@@ -1666,7 +1666,7 @@ describe("main", () => {
               storageState: "/tmp/p1-state.json",
             },
             {
-              email: "agent-member-2@oa-redline-a.fyi",
+              email: "agent-member+2@oa-redline-a.fyi",
               role: "member" as const,
               storageState: "/tmp/p2-state.json",
             },
@@ -1708,7 +1708,7 @@ describe("main", () => {
           storageState: "/tmp/p1-state.json",
         },
         {
-          email: "agent-member-2@oa-redline-a.fyi",
+          email: "agent-member+2@oa-redline-a.fyi",
           role: "member",
           storageState: "/tmp/p2-state.json",
         },

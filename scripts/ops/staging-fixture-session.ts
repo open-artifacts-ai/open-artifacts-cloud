@@ -10,7 +10,7 @@ import {
 
 export const FIXTURE_TEST_DOMAIN = "oa-redline-a.fyi";
 export const FIXTURE_OWNER_EMAIL = `fixture-owner@${FIXTURE_TEST_DOMAIN}`;
-export const FIXTURE_SECOND_MEMBER_EMAIL = `agent-member-2@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_SECOND_MEMBER_EMAIL = `agent-member+2@${FIXTURE_TEST_DOMAIN}`;
 export const FIXTURE_MEMBER_EMAILS = [
   EMAIL,
   FIXTURE_SECOND_MEMBER_EMAIL,
