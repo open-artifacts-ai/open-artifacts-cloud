@@ -93,6 +93,7 @@ describe("staging-test-install.yml", () => {
       "install_id",
       "delete_proof",
       "request_id",
+      "no_domains",
     ]);
     expect(w.permissions).toEqual({ contents: "read" });
     expect(job.environment).toBe("redline-staging");
@@ -125,6 +126,7 @@ describe("staging-test-install.yml", () => {
     try {
       const pauseLog = join(bin, "pauses");
       const reqLog = join(bin, "reqs");
+      const createBodyFile = join(bin, "create-body.json");
       const createPollCount = join(bin, "create-reads");
       const probeMode = join(bin, "probe-mode");
       writeFileSync(
@@ -139,12 +141,14 @@ out=""
 write_code=0
 url=""
 method="GET"
+data=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -w) write_code=1; shift 2 ;;
     -X) method="$2"; shift 2 ;;
-    -H|--data|-K|--max-time) shift 2 ;;
+    --data) data="$2"; shift 2 ;;
+    -H|-K|--max-time) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -165,6 +169,7 @@ case "$method $url" in
     fi
     ;;
   "POST https://api.open-artifacts-staging.app/v1/installs")
+    printf '%s' "$data" > "${createBodyFile}"
     printf '{"job":{"id":"job-create-1","installId":"iabcdefgh234"}}' > "$out"
     code=202
     ;;
@@ -215,6 +220,7 @@ esac
         INSTALL_ID: "",
         DELETE_PROOF: "",
         REQUEST_ID: "",
+        NO_DOMAINS: "false",
         REPOSITORY_ID: "4242",
         RUN_ID: "1",
         RUN_ATTEMPT: "1",
@@ -239,6 +245,17 @@ esac
       });
       expect(res.status, res.stderr || res.stdout).toBe(0);
       expect(existsSync(pauseLog)).toBe(false);
+      expect(JSON.parse(readFileSync(createBodyFile, "utf8"))).toMatchObject({
+        slug: "t-abc",
+        ownerEmail: "fixture-owner@oa-redline-a.fyi",
+        tier: "team",
+        testHooks: true,
+        auth: {
+          providers: ["email"],
+          domains: ["oa-redline-a.fyi"],
+          domainCodes: true,
+        },
+      });
       const reqs = readFileSync(reqLog, "utf8");
       expect(reqs).toContain(
         "GET https://api.open-artifacts-staging.app/v1/jobs/job-create-1?wait=25000",
@@ -255,6 +272,21 @@ esac
         createJob: "job-create-1",
         credsJob: "job-creds-1",
         sealed: "oa-seal-v1.abc.def.ghi",
+      });
+
+      // With NO_DOMAINS=true: sends invite-only email-code auth with empty domains and no domainCodes.
+      rmSync(createPollCount, { force: true });
+      const noDomainsRes = spawnSync("bash", ["-c", run], {
+        env: { ...baseEnv, NO_DOMAINS: "true" },
+        encoding: "utf8",
+      });
+      expect(
+        noDomainsRes.status,
+        noDomainsRes.stderr || noDomainsRes.stdout,
+      ).toBe(0);
+      expect(JSON.parse(readFileSync(createBodyFile, "utf8")).auth).toEqual({
+        providers: ["email"],
+        domains: [],
       });
     } finally {
       rmSync(bin, { recursive: true, force: true });
@@ -290,6 +322,7 @@ esac
           INSTALL_ID: "",
           DELETE_PROOF: "",
           REQUEST_ID: "",
+          NO_DOMAINS: "false",
           REPOSITORY_ID: "4242",
           RUN_ID: "1",
           RUN_ATTEMPT: "1",
@@ -305,8 +338,18 @@ esac
       expect(sh({ OWNER_KEY: "bad" }).status).toBe(1);
       expect(sh({ RECIPIENT_KEY: "bad" }).status).toBe(1);
       expect(sh({ VERSION: "v0.1.2" }).status).toBe(1);
+      expect(sh({ NO_DOMAINS: "maybe" }).status).toBe(1);
       expect(sh({ INSTALL_ID: "iabcdefgh234" }).status).toBe(1);
       expect(sh({ DELETE_PROOF: validProof }).status).toBe(1);
+      expect(
+        sh({
+          ACTION: "delete",
+          RECIPIENT_KEY: "",
+          INSTALL_ID: "iabcdefgh234",
+          DELETE_PROOF: validProof,
+          NO_DOMAINS: "true",
+        }).status,
+      ).toBe(1);
       expect(
         sh({
           ACTION: "delete",
@@ -1715,5 +1758,309 @@ describe("main", () => {
       ],
     });
     expect(await main(["--slug", "t-ppl2", "--delete"], deps)).toBe(0);
+  });
+
+  it("parses --role member|admin and --no-domains, dispatches no_domains=true, passes inviteViaOwner and ownerCookie to --bus without leaking secrets", async () => {
+    const def = fixtureRequest(["--slug", "t-r"], "r");
+    expect(def.action).toBe("create");
+    if (def.action === "create") {
+      expect(def.role).toBe("member");
+      expect(def.noDomains).toBe(false);
+      expect(def.body.auth).toEqual({
+        providers: ["email"],
+        domains: ["oa-redline-a.fyi"],
+        domainCodes: true,
+      });
+    }
+
+    for (const [argv, wantRole, wantNoDomains] of [
+      [["--slug", "t-r", "--role", "member"], "member", false],
+      [["--slug", "t-r", "--role=member"], "member", false],
+      [["--slug", "t-r", "--role", "admin"], "admin", false],
+      [["--slug", "t-r", "--role=admin"], "admin", false],
+      [["--slug", "t-r", "--no-domains"], "member", true],
+      [
+        [
+          "--slug",
+          "t-r",
+          "--no-domains",
+          "--role=admin",
+          "--people=2",
+          "--bus",
+        ],
+        "admin",
+        true,
+      ],
+    ] as const) {
+      const req = fixtureRequest(argv, "r");
+      expect(req.action).toBe("create");
+      if (req.action === "create") {
+        expect(req.role).toBe(wantRole);
+        expect(req.noDomains).toBe(wantNoDomains);
+        expect(req.body.auth).toEqual(
+          wantNoDomains
+            ? { providers: ["email"], domains: [] }
+            : {
+                providers: ["email"],
+                domains: ["oa-redline-a.fyi"],
+                domainCodes: true,
+              },
+        );
+      }
+    }
+
+    for (const bad of [
+      ["--slug", "t-r", "--role"],
+      ["--slug", "t-r", "--role="],
+      ["--slug", "t-r", "--role=owner"],
+      ["--slug", "t-r", "--role", "guest"],
+      ["--slug", "t-r", "--role=admin", "--role=member"],
+      ["--slug", "t-r", "--delete", "--role=admin"],
+      ["--slug", "t-r", "--delete", "--role", "member"],
+      ["--slug", "t-r", "--delete", "--no-domains"],
+    ])
+      expect(() => fixtureRequest(bad, "r"), bad.join(" ")).toThrow();
+
+    const mcpBase = join(receiptBase, "mcp");
+    const lines: string[] = [];
+    const dispatches: string[][] = [];
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        dispatches.push(args);
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          sealedOut = sealFor(
+            rec.slice("inputs[recipient_key]=".length),
+            JSON.stringify({ hookKey: "plain-hk-adm" }),
+          );
+          return "79101\n";
+        }
+        return "79102\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        const slugArg = dispatches
+          .at(-1)
+          ?.find((a) => a.startsWith("inputs[slug]="))
+          ?.slice("inputs[slug]=".length);
+        if (args[2] === "79101")
+          return [
+            "test-install-id: iadm00001234",
+            "test-install-repo-id: 4242",
+            `test-install-slug: ${slugArg}`,
+            `test-install-app-host: ${slugArg}.open-artifacts-staging.app`,
+            "test-install-version: 0.278.0",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+        return [
+          "test-install-id: iadm00001234",
+          `test-install-slug: ${slugArg}`,
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const memberState = vi.fn();
+    const memberSession = vi.fn(
+      async (
+        slug: string,
+        _installId: string,
+        hookKey: string,
+        _dir: string,
+        opts?: {
+          people?: 1 | 2;
+          role?: "member" | "admin";
+          inviteViaOwner?: boolean;
+          mcp?: {
+            count: 1 | 2;
+            mcpDir: string;
+            runId: string;
+            onWritten?: (fileName: string) => void;
+          };
+        },
+      ) => {
+        expect(hookKey).toBe("plain-hk-adm");
+        const mcpConfigs: string[] = [];
+        if (opts?.mcp) {
+          const name = `${slug}-${opts.mcp.runId}-agent-1.json`;
+          const file = join(opts.mcp.mcpDir, name);
+          writeFileSync(file, "{}", { mode: 0o600, flag: "wx" });
+          opts.mcp.onWritten?.(name);
+          mcpConfigs.push(file);
+        }
+        return {
+          storageState: `/tmp/${slug}-p1.json`,
+          people:
+            opts?.people === 2
+              ? [
+                  {
+                    email: "agent-member+admin@oa-redline-a.fyi",
+                    role: "admin" as const,
+                    storageState: `/tmp/${slug}-p1.json`,
+                  },
+                  {
+                    email: "agent-member@oa-redline-a.fyi",
+                    role: "member" as const,
+                    storageState: `/tmp/${slug}-p2.json`,
+                  },
+                ]
+              : [
+                  {
+                    email: "agent-member@oa-redline-a.fyi",
+                    role: "member" as const,
+                    storageState: `/tmp/${slug}-p1.json`,
+                  },
+                ],
+          mcpConfigs,
+          ownerCookie: "secret-owner-cookie",
+        };
+      },
+    );
+    const approveBus = vi.fn(async () => {});
+    const spawnDocker = vi.fn((args: string[]) => {
+      const proc = new EventEmitter() as ReturnType<Deps["spawnDocker"]>;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      Object.assign(proc, { stdout, stderr, kill: vi.fn() });
+      queueMicrotask(() => {
+        if (args.includes("login")) {
+          stdout.write(
+            [
+              "oa-bus 0.278.0",
+              "→  Open this URL on any machine:",
+              "   https://t-adm.open-artifacts-staging.app/bus/approve",
+              "   │  AB12-CD34  │  Your code. Type it on the approval page.",
+            ].join("\n"),
+          );
+        }
+        proc.emit("close", 0);
+      });
+      return proc;
+    });
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker,
+      fetch: vi.fn(
+        async () =>
+          new Response('p.version==="0.278.0"&&p.integrity==="sha512-XYZ=="', {
+            status: 200,
+          }),
+      ),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-adm",
+      tmp,
+      receiptBase,
+      mcpBase,
+      log: (l) => lines.push(l),
+      memberState,
+      memberSession,
+      approveBus,
+    };
+
+    expect(
+      await main(
+        [
+          "--slug",
+          "t-adm",
+          "--no-domains",
+          "--role",
+          "admin",
+          "--people=2",
+          "--bus",
+          "--mcp",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(dispatches[0]).toContain("inputs[no_domains]=true");
+    expect(memberState).not.toHaveBeenCalled();
+    expect(memberSession).toHaveBeenCalledWith(
+      "t-adm",
+      "iadm00001234",
+      "plain-hk-adm",
+      tmp,
+      expect.objectContaining({
+        people: 2,
+        role: "admin",
+        inviteViaOwner: true,
+      }),
+    );
+    expect(approveBus).toHaveBeenCalledWith(
+      "t-adm",
+      "iadm00001234",
+      "plain-hk-adm",
+      "AB12-CD34",
+      deps.fetch,
+      undefined,
+      { ownerCookie: "secret-owner-cookie" },
+    );
+    expect(lines[0]).not.toContain("secret-owner-cookie");
+    expect(lines[0]).not.toContain("plain-hk-adm");
+    expect(readFileSync(join(receiptBase, "t-adm.json"), "utf8")).not.toContain(
+      "secret-owner-cookie",
+    );
+    expect(JSON.parse(lines[0] ?? "{}")).toEqual({
+      slug: "t-adm",
+      installId: "iadm00001234",
+      host: "t-adm.open-artifacts-staging.app",
+      version: "0.278.0",
+      run: "79101",
+      sealedHookKey: expect.stringMatching(/^oa-seal-v1\./),
+      storageState: "/tmp/t-adm-p1.json",
+      role: "admin",
+      noDomains: true,
+      people: [
+        {
+          email: "agent-member+admin@oa-redline-a.fyi",
+          role: "admin",
+          storageState: "/tmp/t-adm-p1.json",
+        },
+        {
+          email: "agent-member@oa-redline-a.fyi",
+          role: "member",
+          storageState: "/tmp/t-adm-p2.json",
+        },
+      ],
+      mcpConfigs: [join(mcpBase, "t-adm-79101-agent-1.json")],
+      bus: {
+        ...busNames("t-adm"),
+        image: "oa-staging-bus:0.278.0",
+        version: "0.278.0",
+      },
+    });
+    expect(await main(["--slug", "t-adm", "--delete"], deps)).toBe(0);
+
+    // --no-domains with default --role member still uses inviteViaOwner (never memberState / /__test/session).
+    memberSession.mockClear();
+    expect(await main(["--slug", "t-nd", "--no-domains"], deps)).toBe(0);
+    expect(dispatches[2]).toContain("inputs[no_domains]=true");
+    expect(memberState).not.toHaveBeenCalled();
+    expect(memberSession).toHaveBeenCalledWith(
+      "t-nd",
+      "iadm00001234",
+      "plain-hk-adm",
+      tmp,
+      expect.objectContaining({
+        people: 1,
+        role: "member",
+        inviteViaOwner: true,
+      }),
+    );
+    const ndOut = JSON.parse(lines[2] ?? "{}") as Record<string, unknown>;
+    expect(ndOut).toEqual({
+      slug: "t-nd",
+      installId: "iadm00001234",
+      host: "t-nd.open-artifacts-staging.app",
+      version: "0.278.0",
+      run: "79101",
+      sealedHookKey: expect.stringMatching(/^oa-seal-v1\./),
+      storageState: "/tmp/t-nd-p1.json",
+      noDomains: true,
+    });
+    expect(await main(["--slug", "t-nd", "--delete"], deps)).toBe(0);
   });
 });

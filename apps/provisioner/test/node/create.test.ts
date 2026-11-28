@@ -1228,6 +1228,31 @@ describe("staging disposable test-install OIDC create", () => {
     });
   });
 
+  it("creates a staging t-* invite-only email-code install with no sign-in domains", async () => {
+    const s = seedCreate(w, {
+      slug: "t-invite-only",
+      actor: "oidc",
+      actorKey: fixtureActor,
+      testHooks: true,
+      version: V1,
+      vars: {
+        AUTH_PROVIDERS: "email",
+        AUTH_DOMAINS: "",
+        TEST_DOMAIN: STAGING_TEST_DOMAIN,
+        TIER: "team",
+      },
+    });
+    const r = await run(w, s.jobId);
+    expect(r.error).toBeNull();
+    expect(w.job(s.jobId)?.status).toBe("done");
+    expect(w.install(s.installId)).toMatchObject({
+      state: "active",
+      slug: "t-invite-only",
+      version: V1,
+      test_hooks: 1,
+    });
+  });
+
   it("refuses delete-mode actorKey, malformed actorKey, wrong auth, non-t- slug, or prod at recheck with zero CF writes", async () => {
     const cases = [
       {
@@ -1300,6 +1325,21 @@ describe("staging disposable test-install OIDC create", () => {
           vars: { ...fixtureVars(), AUTH_DOMAINS: "customer.test" },
         },
       },
+      {
+        name: "no domains with google provider",
+        seed: {
+          slug: "t-bad5",
+          actor: "oidc" as const,
+          actorKey: fixtureActor,
+          testHooks: true,
+          vars: {
+            AUTH_PROVIDERS: "google",
+            AUTH_DOMAINS: "",
+            TEST_DOMAIN: STAGING_TEST_DOMAIN,
+            TIER: "team",
+          },
+        },
+      },
     ];
     for (const c of cases) {
       const writes = w.fake.writes().length;
@@ -1312,5 +1352,26 @@ describe("staging disposable test-install OIDC create", () => {
       });
       expect(w.fake.writes().length, c.name).toBe(writes);
     }
+    const writes = w.fake.writes().length;
+    const s = seedCreate(w, {
+      slug: "t-bad6",
+      actor: "oidc",
+      actorKey: fixtureActor,
+      testHooks: true,
+      vars: {
+        AUTH_PROVIDERS: "email",
+        AUTH_DOMAINS: "",
+        EMAIL_CODE_DOMAIN: "on",
+        TEST_DOMAIN: STAGING_TEST_DOMAIN,
+        TIER: "team",
+      },
+    });
+    const r = await run(w, s.jobId);
+    expect(r.error).not.toBeNull();
+    expect(w.job(s.jobId)).toMatchObject({
+      status: "failed",
+      error_code: "domain_codes_refused",
+    });
+    expect(w.fake.writes().length).toBe(writes);
   });
 });

@@ -379,14 +379,21 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
   });
   if (
     job.actor_kind === "oidc" &&
-    parseTestInstallActorKey(job.actor_key) !== null &&
-    (vars.AUTH_PROVIDERS !== "email" ||
-      vars.EMAIL_CODE_DOMAIN !== "on" ||
-      vars.AUTH_DOMAINS !== vars.TEST_DOMAIN)
-  )
-    throw refused(
-      "fixture installs need domain codes in the staging test domain",
-    );
+    parseTestInstallActorKey(job.actor_key) !== null
+  ) {
+    const domainCodesFixture =
+      vars.AUTH_PROVIDERS === "email" &&
+      vars.EMAIL_CODE_DOMAIN === "on" &&
+      vars.AUTH_DOMAINS === vars.TEST_DOMAIN;
+    const inviteOnlyFixture =
+      vars.AUTH_PROVIDERS === "email" &&
+      vars.EMAIL_CODE_DOMAIN === undefined &&
+      (vars.AUTH_DOMAINS ?? "") === "";
+    if (!domainCodesFixture && !inviteOnlyFixture)
+      throw refused(
+        "fixture installs need domain codes in the staging test domain or invite-only email codes",
+      );
+  }
   const args = argsOf(job);
   const v = args.version ?? s.version ?? null;
   if (v !== null && typeof v !== "string") throw refused("bad version");

@@ -57,6 +57,11 @@ on:
         required: false
         default: ""
         type: string
+      no_domains:
+        description: "Create an invite-only email-code install with no sign-in domains (create only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -86,6 +91,7 @@ jobs:
           INSTALL_ID: ${{ inputs.install_id }}
           DELETE_PROOF: ${{ inputs.delete_proof }}
           REQUEST_ID: ${{ inputs.request_id }}
+          NO_DOMAINS: ${{ inputs.no_domains }}
           REPOSITORY_ID: ${{ github.repository_id }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -180,19 +186,24 @@ jobs:
               if [ -n "$VERSION" ]; then
                 [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]] || { echo "version must be exact X.Y.Z"; exit 1; }
               fi
+              case "${NO_DOMAINS:-false}" in
+                true|false) ;;
+                *) echo "no_domains must be true or false"; exit 1 ;;
+              esac
               probe_held_read
               body="$(jq -nc \
                 --arg r "$RID-create" \
                 --arg s "$SLUG" \
                 --arg d "$TEST_DOMAIN" \
-                --arg v "$VERSION" '
+                --arg v "$VERSION" \
+                --argjson nd "${NO_DOMAINS:-false}" '
                 {
                   requestId: $r,
                   slug: $s,
                   ownerEmail: ("fixture-owner@" + $d),
                   tier: "team",
                   testHooks: true,
-                  auth: { providers: ["email"], domains: [$d], domainCodes: true }
+                  auth: (if $nd then { providers: ["email"], domains: [] } else { providers: ["email"], domains: [$d], domainCodes: true } end)
                 } + (if $v == "" then {} else { version: $v } end)
               ')"
               api_req r4 POST "/v1/installs" "$body"
@@ -230,6 +241,7 @@ jobs:
             delete)
               [ -z "$VERSION" ] || { echo "delete takes no version"; exit 1; }
               [ -z "$RECIPIENT_KEY" ] || { echo "delete takes no recipient_key"; exit 1; }
+              [ "${NO_DOMAINS:-false}" = "false" ] || { echo "delete takes no no_domains"; exit 1; }
               [[ "$INSTALL_ID" =~ ^i[a-z0-9]{11}$ ]] || { echo "delete requires a valid install_id"; exit 1; }
               [[ "$DELETE_PROOF" =~ ^i[a-z0-9]{11}\.[0-9]{1,16}\.[A-Za-z0-9_-]{85}[AQgw]$ ]] || { echo "delete requires a valid delete_proof"; exit 1; }
               [ "${DELETE_PROOF%%.*}" = "$INSTALL_ID" ] || { echo "delete_proof install_id mismatch"; exit 1; }
