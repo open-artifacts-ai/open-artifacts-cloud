@@ -5,6 +5,7 @@ import { expect, test } from "@playwright/test";
 
 import {
   approveFixtureBusInBrowser,
+  FIXTURE_ADMIN_EMAIL,
   FIXTURE_OWNER_EMAIL,
   fixtureHost,
   fixtureMemberSession,
@@ -377,4 +378,194 @@ test("mints 2 member PATs from the real email-code session into distinct 0600 MC
       },
     });
   }
+});
+
+test("invites an admin via real owner email-code login, signs in the admin, and reuses the owner cookie for /bus/approve", async ({
+  browser,
+}) => {
+  const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+  const host = fixtureHost("t-adm");
+  const origin = `https://${host}`;
+  const calls: string[] = [];
+  const invited: { email: string; role: string }[] = [];
+  const busSubmitted: string[] = [];
+  const codes: Record<string, string> = {
+    [FIXTURE_OWNER_EMAIL]: "11110000",
+    [FIXTURE_ADMIN_EMAIL]: "22220000",
+  };
+  const cookieFor: Record<string, string> = {
+    [FIXTURE_OWNER_EMAIL]: "owner-verified",
+    [FIXTURE_ADMIN_EMAIL]: "admin-verified",
+  };
+  const identityFor: Record<string, { email: string; role: string }> = {
+    "owner-verified": { email: FIXTURE_OWNER_EMAIL, role: "owner" },
+    "admin-verified": { email: FIXTURE_ADMIN_EMAIL, role: "admin" },
+  };
+
+  const fetcher = async (url: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(String(url));
+    expect(u.host).toBe(host);
+    expect(init?.redirect).toBe("error");
+    calls.push(u.pathname);
+    const headers = new Headers(init?.headers);
+    switch (u.pathname) {
+      case "/healthz":
+        return Response.json({
+          ok: true,
+          testHooks: true,
+          installId: "fixture-adm",
+        });
+      case "/__test/otp/latest": {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          email: string;
+        };
+        return Response.json({ code: codes[body.email] });
+      }
+      case "/api/v1/members": {
+        expect(init?.method).toBe("POST");
+        expect(headers.get("cookie")).toBe(`${COOKIE}=owner-verified`);
+        expect(headers.get("x-oa-request")).toBe("1");
+        expect(headers.get("origin")).toBe(origin);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          email: string;
+          role: string;
+        };
+        invited.push(body);
+        return Response.json(
+          { id: "u_admin", email: body.email, role: body.role },
+          { status: 201 },
+        );
+      }
+      case "/api/v1/me": {
+        const cookieVal = (headers.get("cookie") ?? "").replace(
+          `${COOKIE}=`,
+          "",
+        );
+        return Response.json({
+          user: identityFor[cookieVal],
+          auth: { expiresAt },
+        });
+      }
+      default:
+        throw new Error(u.pathname);
+    }
+  };
+
+  const launch = async () => ({
+    close: async () => {},
+    newContext: async (options: Parameters<typeof browser.newContext>[0]) => {
+      const ctx = await browser.newContext(options);
+      let pendingEmail = "";
+      await ctx.route("**/*", async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        expect(url.host).toBe(host);
+        if (url.pathname === "/sign-in") {
+          return route.fulfill({
+            contentType: "text/html",
+            body: `
+            <form><input autocomplete="email"><button>Email me a code</button></form>
+            <form hidden><input autocomplete="one-time-code"><button>Verify</button></form>
+            <script>
+            document.forms[0].onsubmit=async e=>{
+              e.preventDefault();
+              await fetch('/auth/code/request',{method:'POST',body:document.forms[0].elements[0].value});
+              document.forms[1].hidden=false;
+            };
+            document.forms[1].onsubmit=async e=>{
+              e.preventDefault();
+              await fetch('/auth/code/verify',{method:'POST',body:document.forms[1].elements[0].value});
+            };
+            </script>`,
+          });
+        }
+        if (url.pathname === "/auth/code/request") {
+          pendingEmail = req.postData() ?? "";
+          return route.fulfill({ status: 202, body: "" });
+        }
+        if (url.pathname === "/auth/code/verify") {
+          expect(req.postData()).toBe(codes[pendingEmail]);
+          return route.fulfill({
+            status: 200,
+            headers: {
+              "set-cookie": `${COOKIE}=${cookieFor[pendingEmail]}; Secure; HttpOnly; Path=/`,
+            },
+            body: "",
+          });
+        }
+        if (url.pathname === "/bus/approve" && req.method() === "GET") {
+          expect(req.headers().cookie).toContain(`${COOKIE}=owner-verified`);
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<form method="post" action="/bus/approve">
+              <input type="hidden" name="step" value="code">
+              <input id="code" name="code" type="text">
+              <button type="submit">Continue</button>
+            </form>`,
+          });
+        }
+        if (url.pathname === "/bus/approve" && req.method() === "POST") {
+          expect(req.headers().cookie).toContain(`${COOKIE}=owner-verified`);
+          const body = req.postData() ?? "";
+          busSubmitted.push(body);
+          if (body.includes("step=code")) {
+            expect(body).toContain("code=EF56-GH78");
+            return route.fulfill({
+              contentType: "text/html",
+              body: `<form method="post" action="/bus/approve">
+                <input type="hidden" name="step" value="decide">
+                <button type="submit" name="decision" value="approve">Approve</button>
+              </form>`,
+            });
+          }
+          return route.fulfill({
+            contentType: "text/html",
+            body: "<h1>Machine connected</h1>",
+          });
+        }
+        return route.abort();
+      });
+      return ctx;
+    },
+  });
+
+  const res = await fixtureMemberSession(
+    "t-adm",
+    "fixture-adm",
+    "key",
+    mkdtempSync(join(tmpdir(), "fixture-adm-")),
+    { fetcher, launch, role: "admin" },
+  );
+  expect(invited).toEqual([{ email: FIXTURE_ADMIN_EMAIL, role: "admin" }]);
+  expect(res.ownerCookie).toBe("owner-verified");
+  expect(res.people).toEqual([
+    {
+      email: FIXTURE_ADMIN_EMAIL,
+      role: "admin",
+      storageState: res.storageState,
+    },
+  ]);
+  expect(statSync(res.storageState).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(readFileSync(res.storageState, "utf8")).cookies).toEqual([
+    expect.objectContaining({
+      name: COOKIE,
+      value: "admin-verified",
+      domain: host,
+    }),
+  ]);
+
+  const callsBeforeBus = calls.length;
+  await approveFixtureBusInBrowser(
+    "t-adm",
+    "fixture-adm",
+    "key",
+    "EF56-GH78",
+    fetcher,
+    launch,
+    { ownerCookie: res.ownerCookie },
+  );
+  // Zero /__test/session calls across the entire flow, and zero second OTP for bus approval.
+  expect(calls).not.toContain("/__test/session");
+  expect(calls.slice(callsBeforeBus)).toEqual(["/healthz", "/api/v1/me"]);
+  expect(busSubmitted).toHaveLength(2);
 });
