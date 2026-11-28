@@ -7,6 +7,7 @@ import {
   approveFixtureBusInBrowser,
   FIXTURE_OWNER_EMAIL,
   fixtureHost,
+  fixtureMemberSession,
   fixtureMemberState,
 } from "../../../scripts/ops/staging-fixture-session.ts";
 import { COOKIE, EMAIL } from "../../../scripts/ops/staging-test-member.ts";
@@ -235,4 +236,145 @@ test("approves a bus device code in the browser as the fixture owner via real em
   // Owner signs in directly without calling /__test/session.
   expect(calls).toEqual(["/healthz", "/__test/otp/latest", "/api/v1/me"]);
   expect(submitted).toHaveLength(2);
+});
+
+test("mints 2 member PATs from the real email-code session into distinct 0600 MCP configs", async ({
+  browser,
+}) => {
+  const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+  const host = fixtureHost("t-mcp");
+  const origin = `https://${host}`;
+  const labels: string[] = [];
+  const writtenNames: string[] = [];
+  let tokenSeq = 0;
+  const fetcher = async (url: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(String(url));
+    expect(u.host).toBe(host);
+    expect(init?.redirect).toBe("error");
+    const headers = new Headers(init?.headers);
+    switch (u.pathname) {
+      case "/healthz":
+        return Response.json({
+          ok: true,
+          testHooks: true,
+          installId: "fixture-mcp",
+        });
+      case "/__test/session":
+        return Response.json({ cookie: "discard" });
+      case "/__test/otp/latest":
+        return Response.json({ code: "11223344" });
+      case "/api/v1/tokens": {
+        expect(init?.method).toBe("POST");
+        expect(headers.get("cookie")).toBe(`${COOKIE}=verified-mcp`);
+        expect(headers.get("x-oa-request")).toBe("1");
+        expect(headers.get("origin")).toBe(origin);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          label?: string;
+        };
+        labels.push(body.label ?? "");
+        tokenSeq++;
+        return Response.json(
+          {
+            id: `tok_${tokenSeq}`,
+            label: body.label,
+            token: `oa_pat_fixture_${tokenSeq}`,
+          },
+          { status: 201 },
+        );
+      }
+      case "/api/v1/me": {
+        const auth = headers.get("authorization");
+        if (auth) {
+          expect(auth).toMatch(/^Bearer oa_pat_fixture_[12]$/);
+          expect(headers.has("cookie")).toBe(false);
+        } else {
+          expect(headers.get("cookie")).toBe(`${COOKIE}=verified-mcp`);
+        }
+        return Response.json({
+          user: { email: EMAIL, role: "member" },
+          auth: { expiresAt },
+        });
+      }
+      default:
+        throw new Error(u.pathname);
+    }
+  };
+  const launch = async () => ({
+    close: async () => {},
+    newContext: async (options: Parameters<typeof browser.newContext>[0]) => {
+      const ctx = await browser.newContext(options);
+      await ctx.route("**/*", async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        expect(url.host).toBe(host);
+        if (url.pathname === "/sign-in") {
+          return route.fulfill({
+            contentType: "text/html",
+            body: `
+            <form><input autocomplete="email"><button>Send code</button></form>
+            <form hidden><input autocomplete="one-time-code"><button>Verify</button></form>
+            <script>
+            document.forms[0].onsubmit=async e=>{
+              e.preventDefault();
+              await fetch('/auth/code/request',{method:'POST',body:document.forms[0].elements[0].value});
+              document.forms[1].hidden=false;
+            };
+            document.forms[1].onsubmit=async e=>{
+              e.preventDefault();
+              await fetch('/auth/code/verify',{method:'POST',body:document.forms[1].elements[0].value});
+            };
+            </script>`,
+          });
+        }
+        if (url.pathname === "/auth/code/request")
+          return route.fulfill({ status: 202, body: "" });
+        if (url.pathname === "/auth/code/verify")
+          return route.fulfill({
+            status: 200,
+            headers: {
+              "set-cookie": `${COOKIE}=verified-mcp; Secure; HttpOnly; Path=/`,
+            },
+            body: "",
+          });
+        return route.abort();
+      });
+      return ctx;
+    },
+  });
+  const mcpDir = mkdtempSync(join(tmpdir(), "fixture-mcp-"));
+  const res = await fixtureMemberSession(
+    "t-mcp",
+    "fixture-mcp",
+    "key",
+    mkdtempSync(join(tmpdir(), "fixture-state-")),
+    {
+      fetcher,
+      launch,
+      mcp: {
+        count: 2,
+        mcpDir,
+        runId: "99001",
+        onWritten: (name) => writtenNames.push(name),
+      },
+    },
+  );
+  expect(labels).toEqual(["fixture-t-mcp-agent-1", "fixture-t-mcp-agent-2"]);
+  expect(writtenNames).toEqual([
+    "t-mcp-99001-agent-1.json",
+    "t-mcp-99001-agent-2.json",
+  ]);
+  expect(res.mcpConfigs).toHaveLength(2);
+  expect(res.mcpConfigs[0]).not.toBe(res.mcpConfigs[1]);
+  for (const [idx, file] of res.mcpConfigs.entries()) {
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      mcpServers: {
+        "oa-t-mcp": {
+          type: "http",
+          url: `${origin}/mcp`,
+          headers: { Authorization: `Bearer oa_pat_fixture_${idx + 1}` },
+        },
+      },
+    });
+  }
 });

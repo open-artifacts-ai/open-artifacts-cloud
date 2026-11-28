@@ -1372,4 +1372,209 @@ describe("main", () => {
     ).toBe(0);
     expect(existsSync(receiptFile)).toBe(false);
   });
+
+  it("parses --mcp[=1|2], rejects invalid counts or --delete --mcp, and refuses git work trees before dispatch", async () => {
+    expect(fixtureRequest(["--slug", "t-m"], "r").action).toBe("create");
+    expect(
+      (
+        fixtureRequest(["--slug", "t-m"], "r") as Extract<
+          ReturnType<typeof fixtureRequest>,
+          { action: "create" }
+        >
+      ).mcp,
+    ).toBe(0);
+    for (const [argv, want] of [
+      [["--slug", "t-m", "--mcp"], 1],
+      [["--slug", "t-m", "--mcp", "--bus"], 1],
+      [["--slug", "t-m", "--mcp=1"], 1],
+      [["--slug", "t-m", "--mcp", "1"], 1],
+      [["--slug", "t-m", "--mcp=2"], 2],
+      [["--slug", "t-m", "--mcp", "2"], 2],
+      [["--bus", "--mcp=2", "--slug", "t-m"], 2],
+    ] as const) {
+      const req = fixtureRequest(argv, "r");
+      expect(req.action).toBe("create");
+      if (req.action === "create") expect(req.mcp).toBe(want);
+    }
+    for (const bad of [
+      ["--slug", "t-m", "--mcp=0"],
+      ["--slug", "t-m", "--mcp=3"],
+      ["--slug", "t-m", "--mcp="],
+      ["--slug", "t-m", "--mcp=abc"],
+      ["--slug", "t-m", "--mcp", "3"],
+      ["--slug", "t-m", "--mcp", "--mcp=2"],
+      ["--slug", "t-m", "--delete", "--mcp"],
+      ["--slug", "t-m", "--delete", "--mcp=2"],
+    ])
+      expect(() => fixtureRequest(bad, "r"), bad.join(" ")).toThrow();
+
+    const gh = vi.fn();
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-git",
+      tmp,
+      receiptBase,
+      mcpBase: join(root, "tmp-inside-git"),
+      log: () => {},
+    };
+    await expect(main(["--slug", "t-gitmcp", "--mcp"], deps)).rejects.toThrow(
+      "inside the git work tree",
+    );
+    expect(gh).not.toHaveBeenCalled();
+    expect(existsSync(join(receiptBase, "t-gitmcp.json"))).toBe(false);
+  });
+
+  it("writes distinct 0600 MCP configs for --mcp=2, never prints PATs, and deletes them on --delete (including partial failure)", async () => {
+    const mcpBase = join(receiptBase, "mcp");
+    const lines: string[] = [];
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          sealedOut = sealFor(
+            rec.slice("inputs[recipient_key]=".length),
+            JSON.stringify({ hookKey: "plain-hk-mcp" }),
+          );
+          return "77101\n";
+        }
+        return "77102\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (args[2] === "77101")
+          return [
+            "test-install-id: imcp00001234",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-mcp2",
+            "test-install-app-host: t-mcp2.open-artifacts-staging.app",
+            "test-install-version: 0.277.0",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+        return [
+          "test-install-id: imcp00001234",
+          "test-install-slug: t-mcp2",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const memberSession = vi.fn(
+      async (
+        slug: string,
+        _installId: string,
+        _hookKey: string,
+        _dir: string,
+        opts?: {
+          mcp?: {
+            count: 1 | 2;
+            mcpDir: string;
+            runId: string;
+            onWritten?: (fileName: string) => void;
+          };
+        },
+      ) => {
+        const configs: string[] = [];
+        if (opts?.mcp) {
+          for (let i = 1; i <= opts.mcp.count; i++) {
+            const name = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
+            const file = join(opts.mcp.mcpDir, name);
+            writeFileSync(
+              file,
+              JSON.stringify({
+                mcpServers: {
+                  [`oa-${slug}`]: {
+                    type: "http",
+                    url: `https://${slug}.open-artifacts-staging.app/mcp`,
+                    headers: { Authorization: `Bearer oa_pat_secret_${i}` },
+                  },
+                },
+              }),
+              { mode: 0o600, flag: "wx" },
+            );
+            opts.mcp.onWritten?.(name);
+            configs.push(file);
+          }
+        }
+        return { storageState: "/tmp/t-mcp2-state.json", mcpConfigs: configs };
+      },
+    );
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-mcp2",
+      tmp,
+      receiptBase,
+      mcpBase,
+      log: (l) => lines.push(l),
+      memberSession,
+    };
+
+    expect(await main(["--slug", "t-mcp2", "--mcp=2"], deps)).toBe(0);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("oa_pat_");
+    const out = JSON.parse(lines[0] as string) as { mcpConfigs: string[] };
+    expect(out.mcpConfigs).toEqual([
+      join(mcpBase, "t-mcp2-77101-agent-1.json"),
+      join(mcpBase, "t-mcp2-77101-agent-2.json"),
+    ]);
+    for (const file of out.mcpConfigs) {
+      expect(existsSync(file)).toBe(true);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+    const saved = JSON.parse(
+      readFileSync(join(receiptBase, "t-mcp2.json"), "utf8"),
+    ) as { mcpConfigs?: string[] };
+    expect(saved.mcpConfigs).toEqual([
+      "t-mcp2-77101-agent-1.json",
+      "t-mcp2-77101-agent-2.json",
+    ]);
+
+    expect(await main(["--slug", "t-mcp2", "--delete"], deps)).toBe(0);
+    for (const file of out.mcpConfigs) expect(existsSync(file)).toBe(false);
+    expect(existsSync(join(receiptBase, "t-mcp2.json"))).toBe(false);
+
+    // Partial failure after agent-1 written: --delete still removes agent-1.
+    const partialSession = vi.fn(
+      async (
+        slug: string,
+        _installId: string,
+        _hookKey: string,
+        _dir: string,
+        opts?: {
+          mcp?: {
+            count: 1 | 2;
+            mcpDir: string;
+            runId: string;
+            onWritten?: (fileName: string) => void;
+          };
+        },
+      ) => {
+        const name = `${slug}-${opts?.mcp?.runId}-agent-1.json`;
+        const file = join(opts?.mcp?.mcpDir ?? mcpBase, name);
+        writeFileSync(file, "{}", { mode: 0o600, flag: "wx" });
+        opts?.mcp?.onWritten?.(name);
+        throw new Error("fixture token mint: HTTP 500");
+      },
+    );
+    await expect(
+      main(["--slug", "t-mcp2", "--mcp=2"], {
+        ...deps,
+        memberSession: partialSession,
+      }),
+    ).rejects.toThrow("fixture token mint: HTTP 500");
+    const firstFile = join(mcpBase, "t-mcp2-77101-agent-1.json");
+    expect(existsSync(firstFile)).toBe(true);
+    expect(await main(["--slug", "t-mcp2", "--delete"], deps)).toBe(0);
+    expect(existsSync(firstFile)).toBe(false);
+  });
 });

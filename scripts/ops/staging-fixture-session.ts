@@ -1,7 +1,12 @@
 // Real email-code sign-in and /bus/approve browser flows for disposable t-*
 // staging test installs.
 import { launchFixtureBrowser } from "../../apps/provisioning/scripts/staging-fixture-browser.ts";
-import { COOKIE, EMAIL, writeState } from "./staging-test-member.ts";
+import {
+  COOKIE,
+  EMAIL,
+  writeMcpFile,
+  writeState,
+} from "./staging-test-member.ts";
 
 export const FIXTURE_TEST_DOMAIN = "oa-redline-a.fyi";
 export const FIXTURE_OWNER_EMAIL = `fixture-owner@${FIXTURE_TEST_DOMAIN}`;
@@ -26,6 +31,20 @@ export function fixtureHost(slug: string): string {
   if (!FIXTURE_SLUG_RE.test(slug))
     throw new Error("expected a t- staging fixture slug");
   return `${slug}.open-artifacts-staging.app`;
+}
+
+/** An MCP client config (staging-test-member's mcpServers shape) for a fixture PAT. */
+export function fixtureMcpConfig(slug: string, pat: string) {
+  const host = fixtureHost(slug);
+  return {
+    mcpServers: {
+      [`oa-${slug}`]: {
+        type: "http",
+        url: `https://${host}/mcp`,
+        headers: { Authorization: `Bearer ${pat}` },
+      },
+    },
+  };
 }
 
 export function parseBusPinFromLlms(llmsText: string): {
@@ -205,6 +224,139 @@ async function signInWithEmailCode(
   return session;
 }
 
+export type FixtureMemberMcpOptions = {
+  count: 1 | 2;
+  mcpDir: string;
+  runId: string;
+  onWritten?: (fileName: string) => void;
+};
+
+export type FixtureMemberSessionResult = {
+  storageState: string;
+  mcpConfigs: string[];
+};
+
+async function mintFixtureMemberPat(
+  fetcher: typeof fetch,
+  origin: string,
+  sessionCookie: string,
+  label: string,
+): Promise<string> {
+  const res = await postJson(
+    fetcher,
+    origin,
+    "/api/v1/tokens",
+    { label },
+    {
+      cookie: `${COOKIE}=${sessionCookie}`,
+      "x-oa-request": "1",
+    },
+  );
+  if (res.status !== 201)
+    throw new Error(`fixture token mint: HTTP ${res.status}`);
+  const minted = (await res.json().catch(() => null)) as {
+    id?: unknown;
+    token?: unknown;
+  } | null;
+  const pat = minted?.token;
+  if (
+    typeof minted?.id !== "string" ||
+    minted.id === "" ||
+    typeof pat !== "string" ||
+    !pat.startsWith("oa_pat_")
+  )
+    throw new Error("fixture token mint: invalid response");
+  const me = await fetcher(`${origin}/api/v1/me`, {
+    redirect: "error",
+    headers: { authorization: `Bearer ${pat}` },
+  });
+  if (!me.ok) throw new Error(`fixture token verify: HTTP ${me.status}`);
+  const { user } = (await me.json().catch(() => ({}))) as {
+    user?: { email?: unknown; role?: unknown };
+  };
+  if (user?.email !== EMAIL || user.role !== "member")
+    throw new Error("fixture token identity mismatch");
+  return pat;
+}
+
+/**
+ * Seeds the fixture member via /__test/session, discards that hook cookie,
+ * signs in through the real email-code browser UI (reading the 8-digit code
+ * from /__test/otp/latest), verifies /api/v1/me, writes a 0600 Playwright
+ * storage state file, and optionally mints 1-2 member PATs into distinct 0600
+ * MCP client configs.
+ */
+export async function fixtureMemberSession(
+  slug: string,
+  installId: string,
+  hookKey: string,
+  dir: string,
+  opts: {
+    fetcher?: typeof fetch;
+    launch?: () => Promise<FixtureBrowser>;
+    mcp?: FixtureMemberMcpOptions;
+  } = {},
+): Promise<FixtureMemberSessionResult> {
+  const fetcher = opts.fetcher ?? fetch;
+  const launch = opts.launch ?? launchFixtureBrowser;
+  const host = fixtureHost(slug);
+  const origin = `https://${host}`;
+  if (opts.mcp) {
+    if (opts.mcp.count !== 1 && opts.mcp.count !== 2)
+      throw new Error("--mcp expects 1 or 2");
+    if (!/^\d+$/.test(opts.mcp.runId))
+      throw new Error("the dispatched run's id is not a number");
+  }
+  await verifyFixtureHealth(host, installId, fetcher);
+  const seed = await postJson(
+    fetcher,
+    origin,
+    "/__test/session",
+    { email: EMAIL, role: "member" },
+    { authorization: `Bearer ${hookKey}` },
+  );
+  if (seed.status !== 200)
+    throw new Error(`/__test/session: HTTP ${seed.status}`);
+  await seed.body?.cancel();
+  const browser = await launch();
+  let session: Awaited<ReturnType<typeof signInWithEmailCode>>;
+  try {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    const page = await context.newPage();
+    session = await signInWithEmailCode(page, context, {
+      host,
+      origin,
+      email: EMAIL,
+      expectedRole: "member",
+      hookKey,
+      fetcher,
+    });
+  } finally {
+    await browser.close();
+  }
+  const storageState = writeState({ cookies: [session], origins: [] }, dir);
+  const mcpConfigs: string[] = [];
+  if (opts.mcp) {
+    for (let i = 1; i <= opts.mcp.count; i++) {
+      const pat = await mintFixtureMemberPat(
+        fetcher,
+        origin,
+        session.value,
+        `fixture-${slug}-agent-${i}`,
+      );
+      const fileName = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
+      const filePath = writeMcpFile(
+        opts.mcp.mcpDir,
+        fileName,
+        fixtureMcpConfig(slug, pat),
+      );
+      opts.mcp.onWritten?.(fileName);
+      mcpConfigs.push(filePath);
+    }
+  }
+  return { storageState, mcpConfigs };
+}
+
 /**
  * Seeds the fixture member via /__test/session, discards that hook cookie,
  * signs in through the real email-code browser UI (reading the 8-digit code
@@ -219,35 +371,14 @@ export async function fixtureMemberState(
   fetcher: typeof fetch = fetch,
   launch: () => Promise<FixtureBrowser> = launchFixtureBrowser,
 ): Promise<string> {
-  const host = fixtureHost(slug);
-  const origin = `https://${host}`;
-  await verifyFixtureHealth(host, installId, fetcher);
-  const seed = await postJson(
-    fetcher,
-    origin,
-    "/__test/session",
-    { email: EMAIL, role: "member" },
-    { authorization: `Bearer ${hookKey}` },
+  const { storageState } = await fixtureMemberSession(
+    slug,
+    installId,
+    hookKey,
+    dir,
+    { fetcher, launch },
   );
-  if (seed.status !== 200)
-    throw new Error(`/__test/session: HTTP ${seed.status}`);
-  await seed.body?.cancel();
-  const browser = await launch();
-  try {
-    const context = await browser.newContext({ serviceWorkers: "block" });
-    const page = await context.newPage();
-    const session = await signInWithEmailCode(page, context, {
-      host,
-      origin,
-      email: EMAIL,
-      expectedRole: "member",
-      hookKey,
-      fetcher,
-    });
-    return writeState({ cookies: [session], origins: [] }, dir);
-  } finally {
-    await browser.close();
-  }
+  return storageState;
 }
 
 /**
