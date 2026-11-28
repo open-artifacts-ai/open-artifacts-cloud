@@ -2,6 +2,8 @@ import { expect, it, vi } from "vitest";
 import {
   approveFixtureBusInBrowser,
   fixtureHost,
+  fixtureMcpConfig,
+  fixtureMemberSession,
   fixtureMemberState,
   parseBusPinFromLlms,
 } from "./staging-fixture-session.ts";
@@ -54,5 +56,35 @@ it("refuses malformed bus approval codes before any network call", async () => {
     await expect(
       approveFixtureBusInBrowser("t-new", "mine", "key", bad, fetcher),
     ).rejects.toThrow("XXXX-XXXX");
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("builds MCP configs in staging-test-member mcpServers shape for t-* slugs only", () => {
+  expect(fixtureMcpConfig("t-push", "oa_pat_secret")).toEqual({
+    mcpServers: {
+      "oa-t-push": {
+        type: "http",
+        url: "https://t-push.open-artifacts-staging.app/mcp",
+        headers: { Authorization: "Bearer oa_pat_secret" },
+      },
+    },
+  });
+  expect(() => fixtureMcpConfig("rl-agents", "oa_pat_secret")).toThrow();
+});
+
+it("validates --mcp count and runId before any network call", async () => {
+  const fetcher = vi.fn();
+  await expect(
+    fixtureMemberSession("t-new", "mine", "key", "unused", {
+      fetcher,
+      mcp: { count: 3 as 1, mcpDir: "unused", runId: "123" },
+    }),
+  ).rejects.toThrow("--mcp expects 1 or 2");
+  await expect(
+    fixtureMemberSession("t-new", "mine", "key", "unused", {
+      fetcher,
+      mcp: { count: 1, mcpDir: "unused", runId: "not-a-run" },
+    }),
+  ).rejects.toThrow("not a number");
   expect(fetcher).not.toHaveBeenCalled();
 });

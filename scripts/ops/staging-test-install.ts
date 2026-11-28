@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Create or delete+purge a disposable staging test install (t-*):
-//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus] [--delete]
+//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus] [--mcp[=1|2]] [--delete]
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
 // person hands over credentials.
 import {
@@ -34,7 +34,8 @@ import {
   FIXTURE_TEST_DOMAIN,
   type FixtureBrowser,
   fixtureHost,
-  fixtureMemberState,
+  fixtureMemberSession,
+  type fixtureMemberState,
   parseBusPinFromLlms,
 } from "./staging-fixture-session.ts";
 import { openSealedNode } from "./staging-test-admin.ts";
@@ -47,11 +48,14 @@ export const WORKFLOW = "staging-test-install.yml";
 export const SEAL_INFO = "oa-redline-creds-v1";
 /** Where fixture receipts live (0700, outside any git work tree). */
 export const RECEIPT_BASE = join(homedir(), ".oa-redline", "fixtures");
+/** Where --mcp writes 0600 MCP client configs (0700, outside any git work tree). */
+export const MCP_BASE = join(RECEIPT_BASE, "mcp");
 export const BUS_CONTAINER_PREFIX = "oa-bus-";
 export const BUS_VOLUME_PREFIX = "oa-bus-home-";
 export const BUS_IMAGE_PREFIX = "oa-staging-bus:";
 const VERSION_RE = /^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/;
 const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+const MCP_CONFIG_FILE_RE = /^t-[a-z0-9-]+-\d+-agent-[12]\.json$/;
 const JOB_ID_RE = "[A-Za-z0-9_-]{1,64}";
 const DELETE_PROOF_DOMAIN = "oa-fixture-delete-v1";
 const DELETE_PROOF_TTL_MS = 25 * 60_000;
@@ -60,7 +64,7 @@ const BUS_DOCKERFILE = join(OPS_DIR, "staging-test-bus.Dockerfile");
 const BUS_HOME_IN_CONTAINER = "/home/node/.oa-bus";
 const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
-export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus]
+export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus] [--mcp[=1|2]]
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
 
 Creates or deletes+purges a disposable staging test install (t-* with test
@@ -71,8 +75,13 @@ hooks, ${FIXTURE_TEST_DOMAIN}, email + domain codes) via ${WORKFLOW} on main.
   --bus              also build & run the released @open-artifacts/bus in Docker
                      against the install and approve the machine in the browser
                      as ${FIXTURE_OWNER_EMAIL}
+  --mcp[=1|2]        also mint 1 or 2 PATs (default 1) for the fixture's member
+                     session (same user as storageState) and write distinct 0600
+                     MCP client configs under ~/.oa-redline/fixtures/mcp/ (0700,
+                     outside git); PATs are never printed and configs are
+                     removed by --delete
   --delete           delete AND purge the original install (and stop/remove any
-                     Docker bus container/volume for this slug)
+                     Docker bus container/volume and --mcp configs for this slug)
   --install-id <id>  with --delete only: override the saved fixture receipt's install ID
   --help             this text
 
@@ -83,6 +92,7 @@ export type FixtureCreateRequest = {
   slug: string;
   host: string;
   bus: boolean;
+  mcp: 0 | 1 | 2;
   version?: string;
   body: {
     requestId: string;
@@ -110,6 +120,50 @@ export type FixtureRequest =
   | FixtureDeleteRequest
   | FixtureHelpRequest;
 
+function parseMcpFlag(argv: readonly string[]): {
+  mcp: 0 | 1 | 2;
+  rest: string[];
+} {
+  let mcp: 0 | 1 | 2 = 0;
+  let seen = false;
+  const rest: string[] = [];
+  const parseCount = (raw: string): 1 | 2 => {
+    if (raw === "1") return 1;
+    if (raw === "2") return 2;
+    throw new Error("--mcp expects 1 or 2");
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] as string;
+    if (a === "--") {
+      rest.push(...argv.slice(i));
+      break;
+    }
+    if (a === "--slug" || a === "--version" || a === "--install-id") {
+      rest.push(a);
+      if (i + 1 < argv.length) rest.push(argv[++i] as string);
+      continue;
+    }
+    if (a === "--mcp" || a.startsWith("--mcp=")) {
+      if (seen) throw new Error("--mcp given twice");
+      seen = true;
+      if (a.startsWith("--mcp=")) {
+        mcp = parseCount(a.slice("--mcp=".length));
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          mcp = parseCount(next);
+          i++;
+        } else {
+          mcp = 1;
+        }
+      }
+      continue;
+    }
+    rest.push(a);
+  }
+  return { mcp, rest };
+}
+
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
@@ -124,8 +178,9 @@ export function fixtureRequest(
   requestId: string,
   allowHelp?: boolean,
 ): FixtureRequest {
+  const { mcp, rest } = parseMcpFlag(argv);
   const { values } = parseArgs({
-    args: [...argv],
+    args: rest,
     options: {
       slug: { type: "string" },
       version: { type: "string" },
@@ -139,7 +194,7 @@ export function fixtureRequest(
   const slug = values.slug ?? "";
   const host = fixtureHost(slug);
   if (values.delete) {
-    if (values.version !== undefined || values.bus)
+    if (values.version !== undefined || values.bus || mcp > 0)
       throw new Error("--delete takes only --slug and optional --install-id");
     const installId = values["install-id"];
     if (installId !== undefined && !INSTALL_ID_RE.test(installId))
@@ -161,6 +216,7 @@ export function fixtureRequest(
     slug,
     host,
     bus: values.bus === true,
+    mcp,
     ...(values.version === undefined ? {} : { version: values.version }),
     body: {
       requestId,
@@ -199,6 +255,7 @@ export type FixtureReceipt = {
   createdAt?: number;
   busRequested?: boolean;
   bus?: FixtureBusInfo;
+  mcpConfigs?: string[];
   remotePurged?: boolean;
 };
 
@@ -823,8 +880,10 @@ export type Deps = {
   requestId: () => string;
   tmp: string;
   receiptBase: string;
+  mcpBase?: string;
   log: (line: string) => void;
   memberState?: typeof fixtureMemberState;
+  memberSession?: typeof fixtureMemberSession;
   approveBus?: typeof approveFixtureBusInBrowser;
   launch?: () => Promise<FixtureBrowser>;
 };
@@ -977,6 +1036,16 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     }
     if (receipt.busRequested || receipt.bus !== undefined)
       await stopFixtureBus(req.slug, d.docker);
+    if (receipt.mcpConfigs && receipt.mcpConfigs.length > 0) {
+      const mcpBase = d.mcpBase ?? join(d.receiptBase, "mcp");
+      if (existsSync(mcpBase)) {
+        const mcpDir = realpathSync(mcpBase);
+        for (const name of receipt.mcpConfigs) {
+          if (MCP_CONFIG_FILE_RE.test(name) && name.startsWith(`${req.slug}-`))
+            rmSync(join(mcpDir, name), { force: true });
+        }
+      }
+    }
     rmSync(receiptPath(receiptDir, req.slug), { force: true });
     d.log(
       JSON.stringify({
@@ -988,6 +1057,11 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     );
     return 0;
   }
+
+  // Validate and prepare --mcp directory BEFORE reserving/dispatching so a bad
+  // path (e.g. inside a git work tree) fails fast without creating a fixture.
+  const mcpDir =
+    req.mcp > 0 ? prepareMcpDir(d.mcpBase ?? join(d.receiptBase, "mcp")) : null;
 
   const { privateKey, publicKey } = generateKeyPairSync("x25519");
   const pub = publicKey.export({ format: "jwk" }).x as string;
@@ -1060,15 +1134,52 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   };
   writeReceipt(receiptDir, receipt);
 
-  const memberStateFn = d.memberState ?? fixtureMemberState;
-  const storageState = await memberStateFn(
-    got.slug,
-    got.installId,
-    hookKey,
-    d.tmp,
-    d.fetch,
-    d.launch,
-  );
+  let storageState: string;
+  let mcpConfigs: string[] = [];
+  if (req.mcp !== 0 && mcpDir) {
+    const memberSessionFn = d.memberSession ?? fixtureMemberSession;
+    const sessionRes = await memberSessionFn(
+      got.slug,
+      got.installId,
+      hookKey,
+      d.tmp,
+      {
+        fetcher: d.fetch,
+        launch: d.launch,
+        mcp: {
+          count: req.mcp,
+          mcpDir,
+          runId,
+          onWritten: (fileName) => {
+            receipt = {
+              ...receipt,
+              mcpConfigs: [...(receipt.mcpConfigs ?? []), fileName],
+            };
+            writeReceipt(receiptDir, receipt);
+          },
+        },
+      },
+    );
+    storageState = sessionRes.storageState;
+    mcpConfigs = sessionRes.mcpConfigs;
+  } else if (d.memberState) {
+    storageState = await d.memberState(
+      got.slug,
+      got.installId,
+      hookKey,
+      d.tmp,
+      d.fetch,
+      d.launch,
+    );
+  } else {
+    const memberSessionFn = d.memberSession ?? fixtureMemberSession;
+    storageState = (
+      await memberSessionFn(got.slug, got.installId, hookKey, d.tmp, {
+        fetcher: d.fetch,
+        launch: d.launch,
+      })
+    ).storageState;
+  }
   let bus: FixtureBusInfo | undefined;
   if (req.bus) {
     // Record bus setup before touching Docker so even a partial start is
@@ -1101,6 +1212,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       run: runId,
       sealedHookKey: got.sealed,
       storageState,
+      ...(mcpConfigs.length > 0 ? { mcpConfigs } : {}),
       ...(bus ? { bus } : {}),
     }),
   );
@@ -1122,6 +1234,7 @@ if (realpathSync(process.argv[1] ?? "") === fileURLToPath(import.meta.url))
     requestId: () => `fixture-${randomUUID()}`,
     tmp: tmpdir(),
     receiptBase: RECEIPT_BASE,
+    mcpBase: MCP_BASE,
     log: (l) => console.log(l),
   }).then(
     (code) => process.exit(code),
