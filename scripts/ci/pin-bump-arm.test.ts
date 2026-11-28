@@ -1542,7 +1542,11 @@ describe("workflow", () => {
     expect(wf.jobs.arm.needs).toBe("plan");
     // The gate opens only when one of its workflows ends, so each one's end re-plans.
     expect(wf.on.workflow_run).toEqual({
-      workflows: ["CI", ...GATE_WORKFLOWS.map((f) => f.replace(/\.yml$/, ""))],
+      workflows: [
+        "CI",
+        "pr-title",
+        ...GATE_WORKFLOWS.map((f) => f.replace(/\.yml$/, "")),
+      ],
       types: ["completed"],
     });
     for (const f of GATE_WORKFLOWS) {
@@ -1622,6 +1626,18 @@ describe("workflow", () => {
       expect(plans(wr("CI", q))).toBe(false);
       expect(plans(wr("CI", "main"))).toBe(false);
       expect(plans(wr("CI", "feature", "failure"))).toBe(false);
+    });
+
+    it("pr-title plans on a bump branch, and never on other branches or queue runs", () => {
+      expect(plans(wr("pr-title", "pin-bump/v1.2.3"))).toBe(true);
+      expect(plans(wr("pr-title", "pin-bump/v1.2.3", "failure"))).toBe(true);
+      expect(plans(wr("pr-title", "feature"))).toBe(false);
+      expect(plans(wr("pr-title", "main"))).toBe(false);
+      expect(
+        plans(
+          wr("pr-title", "gh-readonly-queue/main/pr-12-0123abcd", "failure"),
+        ),
+      ).toBe(false);
     });
 
     it("any gate workflow ending plans, green or red: the gate may be open now", () => {

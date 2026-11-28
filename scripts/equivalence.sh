@@ -153,6 +153,10 @@ ALLOW=(
   scripts/ops/staging-test-bus.Dockerfile
   scripts/ops/staging-test-install.ts
   scripts/ops/staging-test-install.test.ts
+  # Conventional Commits + shipped-path PR title check, named apart from public's pr-title.yml / release-title.ts.
+  .github/workflows/cloud-pr-title.yml
+  scripts/ci/cloud-release-title.ts
+  scripts/ci/cloud-pr-title.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

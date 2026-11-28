@@ -21,6 +21,7 @@ import {
   lockfileSensitive,
   openPr,
   PIN_ONLY_STEP,
+  PR_ONLY_REQUIRED_CHECKS,
   plan,
   planDirect,
   rewritePin,
@@ -2038,6 +2039,16 @@ describe("direct mode: stage, landBranch, land", () => {
       const w = landWorld({ required: [] });
       expect(() => w.one()).toThrow("required checks could not be read");
       expect(writes(w.calls)).toHaveLength(0);
+    });
+
+    it("ignores PR-only required checks (pr-title) in ci.yml's push run, while still requiring every CI check", () => {
+      expect(PR_ONLY_REQUIRED_CHECKS).toEqual(["pr-title"]);
+      const ok = landWorld({ required: [...REQUIRED, "pr-title"] });
+      expect(ok.one()).toEqual({ action: "landed", sha: COMMIT });
+      const onlyPr = landWorld({ required: ["pr-title"] });
+      expect(() => onlyPr.one()).toThrow("required checks could not be read");
+      const other = landWorld({ required: [...REQUIRED, "other-ci-job"] });
+      expect(() => other.one()).toThrow("required job other-ci-job is missing");
     });
 
     it.each([
