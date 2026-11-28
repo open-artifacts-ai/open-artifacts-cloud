@@ -640,6 +640,12 @@ function dropBranch(exec: Exec, repo: string, branch: string) {
 
 /** The workflow whose push run on a pin-land branch is the evidence `land` needs. */
 export const CI_WORKFLOW = ".github/workflows/ci.yml";
+/**
+ * Required checks on main that validate PR metadata outside ci.yml
+ * (cloud-pr-title.yml). Direct-mode pin-land/* branches have no PR; their
+ * commit is the bot's verified `chore(pin): bump PUBLIC_PIN to vX.Y.Z`.
+ */
+export const PR_ONLY_REQUIRED_CHECKS = ["pr-title"];
 /** The step ci.yml's jobs run only on the pin-only short path (scripts/ci/pin-only.ts). */
 export const PIN_ONLY_STEP = "pin-only bot PR";
 
@@ -785,8 +791,10 @@ export function landBranch(o: {
   const sha = resolveSha(o.read, o.publicRepo, tag);
   const files = checkPinCommit(r, parent, head, tag, sha);
 
-  // A full ci.yml push run on this branch at this exact sha, every required job green.
-  const required = requiredChecks(r.api("rules/branches/main"));
+  // A full ci.yml push run on this branch at this exact sha, every required CI job green.
+  const required = requiredChecks(r.api("rules/branches/main")).filter(
+    (name) => !PR_ONLY_REQUIRED_CHECKS.includes(name),
+  );
   if (required.length === 0)
     throw new Error("main's required checks could not be read");
   const notYet = fullCiRun(r, o.branch, head, required);
