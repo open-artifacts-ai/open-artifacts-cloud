@@ -1577,4 +1577,143 @@ describe("main", () => {
     expect(await main(["--slug", "t-mcp2", "--delete"], deps)).toBe(0);
     expect(existsSync(firstFile)).toBe(false);
   });
+
+  it("parses --people=1|2, rejects invalid counts or --delete --people, and returns both member sessions in JSON output", async () => {
+    const def = fixtureRequest(["--slug", "t-p"], "r");
+    expect(def.action).toBe("create");
+    if (def.action === "create") expect(def.people).toBe(1);
+
+    for (const [argv, wantPeople, wantMcp] of [
+      [["--slug", "t-p", "--people=1"], 1, 0],
+      [["--slug", "t-p", "--people=2"], 2, 0],
+      [["--slug", "t-p", "--people", "2"], 2, 0],
+      [["--slug", "t-p", "--people=2", "--mcp"], 2, 1],
+      [["--slug", "t-p", "--mcp", "--people", "2"], 2, 1],
+      [["--people=2", "--mcp=2", "--bus", "--slug", "t-p"], 2, 2],
+    ] as const) {
+      const req = fixtureRequest(argv, "r");
+      expect(req.action).toBe("create");
+      if (req.action === "create") {
+        expect(req.people).toBe(wantPeople);
+        expect(req.mcp).toBe(wantMcp);
+      }
+    }
+
+    for (const bad of [
+      ["--slug", "t-p", "--people"],
+      ["--slug", "t-p", "--people=0"],
+      ["--slug", "t-p", "--people=3"],
+      ["--slug", "t-p", "--people="],
+      ["--slug", "t-p", "--people=abc"],
+      ["--slug", "t-p", "--people", "3"],
+      ["--slug", "t-p", "--people=1", "--people=2"],
+      ["--slug", "t-p", "--delete", "--people=2"],
+    ])
+      expect(() => fixtureRequest(bad, "r"), bad.join(" ")).toThrow();
+
+    const lines: string[] = [];
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          sealedOut = sealFor(
+            rec.slice("inputs[recipient_key]=".length),
+            JSON.stringify({ hookKey: "plain-hk-p2" }),
+          );
+          return "78101\n";
+        }
+        return "78102\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (args[2] === "78101")
+          return [
+            "test-install-id: ippl00001234",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-ppl2",
+            "test-install-app-host: t-ppl2.open-artifacts-staging.app",
+            "test-install-version: 0.277.0",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+        return [
+          "test-install-id: ippl00001234",
+          "test-install-slug: t-ppl2",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const memberState = vi.fn();
+    const memberSession = vi.fn(
+      async (
+        _slug: string,
+        _installId: string,
+        hookKey: string,
+        _dir: string,
+        opts?: { people?: 1 | 2 },
+      ) => {
+        expect(hookKey).toBe("plain-hk-p2");
+        expect(opts?.people).toBe(2);
+        return {
+          storageState: "/tmp/p1-state.json",
+          people: [
+            {
+              email: "agent-member@oa-redline-a.fyi",
+              role: "member" as const,
+              storageState: "/tmp/p1-state.json",
+            },
+            {
+              email: "agent-member+2@oa-redline-a.fyi",
+              role: "member" as const,
+              storageState: "/tmp/p2-state.json",
+            },
+          ],
+          mcpConfigs: [],
+        };
+      },
+    );
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-p2",
+      tmp,
+      receiptBase,
+      log: (l) => lines.push(l),
+      memberState,
+      memberSession,
+    };
+
+    expect(await main(["--slug", "t-ppl2", "--people=2"], deps)).toBe(0);
+    expect(memberState).not.toHaveBeenCalled();
+    expect(memberSession).toHaveBeenCalledTimes(1);
+    expect(lines[0]).not.toContain("plain-hk-p2");
+    expect(JSON.parse(lines[0] ?? "{}")).toEqual({
+      slug: "t-ppl2",
+      installId: "ippl00001234",
+      host: "t-ppl2.open-artifacts-staging.app",
+      version: "0.277.0",
+      run: "78101",
+      sealedHookKey: expect.stringMatching(/^oa-seal-v1\./),
+      storageState: "/tmp/p1-state.json",
+      people: [
+        {
+          email: "agent-member@oa-redline-a.fyi",
+          role: "member",
+          storageState: "/tmp/p1-state.json",
+        },
+        {
+          email: "agent-member+2@oa-redline-a.fyi",
+          role: "member",
+          storageState: "/tmp/p2-state.json",
+        },
+      ],
+    });
+    expect(await main(["--slug", "t-ppl2", "--delete"], deps)).toBe(0);
+  });
 });

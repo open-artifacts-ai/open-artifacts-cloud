@@ -10,6 +10,11 @@ import {
 
 export const FIXTURE_TEST_DOMAIN = "oa-redline-a.fyi";
 export const FIXTURE_OWNER_EMAIL = `fixture-owner@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_SECOND_MEMBER_EMAIL = `agent-member+2@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_MEMBER_EMAILS = [
+  EMAIL,
+  FIXTURE_SECOND_MEMBER_EMAIL,
+] as const;
 const FIXTURE_SLUG_RE = /^t-[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?$/;
 const USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const BUS_PIN_RE =
@@ -231,8 +236,15 @@ export type FixtureMemberMcpOptions = {
   onWritten?: (fileName: string) => void;
 };
 
+export type FixturePersonSession = {
+  email: string;
+  role: "member";
+  storageState: string;
+};
+
 export type FixtureMemberSessionResult = {
   storageState: string;
+  people?: FixturePersonSession[];
   mcpConfigs: string[];
 };
 
@@ -280,11 +292,12 @@ async function mintFixtureMemberPat(
 }
 
 /**
- * Seeds the fixture member via /__test/session, discards that hook cookie,
- * signs in through the real email-code browser UI (reading the 8-digit code
- * from /__test/otp/latest), verifies /api/v1/me, writes a 0600 Playwright
- * storage state file, and optionally mints 1-2 member PATs into distinct 0600
- * MCP client configs.
+ * Seeds 1 or 2 fixture members via /__test/session, discards those hook
+ * cookies, signs each in through the real email-code browser UI in its own
+ * browser context (reading the 8-digit code from /__test/otp/latest), verifies
+ * /api/v1/me, writes a 0600 Playwright storage state file per member, and
+ * optionally mints 1-2 member PATs for person 1 into distinct 0600 MCP client
+ * configs.
  */
 export async function fixtureMemberSession(
   slug: string,
@@ -294,6 +307,7 @@ export async function fixtureMemberSession(
   opts: {
     fetcher?: typeof fetch;
     launch?: () => Promise<FixtureBrowser>;
+    people?: 1 | 2;
     mcp?: FixtureMemberMcpOptions;
   } = {},
 ): Promise<FixtureMemberSessionResult> {
@@ -301,6 +315,9 @@ export async function fixtureMemberSession(
   const launch = opts.launch ?? launchFixtureBrowser;
   const host = fixtureHost(slug);
   const origin = `https://${host}`;
+  const peopleCount = opts.people ?? 1;
+  if (peopleCount !== 1 && peopleCount !== 2)
+    throw new Error("--people expects 1 or 2");
   if (opts.mcp) {
     if (opts.mcp.count !== 1 && opts.mcp.count !== 2)
       throw new Error("--mcp expects 1 or 2");
@@ -308,40 +325,59 @@ export async function fixtureMemberSession(
       throw new Error("the dispatched run's id is not a number");
   }
   await verifyFixtureHealth(host, installId, fetcher);
-  const seed = await postJson(
-    fetcher,
-    origin,
-    "/__test/session",
-    { email: EMAIL, role: "member" },
-    { authorization: `Bearer ${hookKey}` },
-  );
-  if (seed.status !== 200)
-    throw new Error(`/__test/session: HTTP ${seed.status}`);
-  await seed.body?.cancel();
-  const browser = await launch();
-  let session: Awaited<ReturnType<typeof signInWithEmailCode>>;
-  try {
-    const context = await browser.newContext({ serviceWorkers: "block" });
-    const page = await context.newPage();
-    session = await signInWithEmailCode(page, context, {
-      host,
-      origin,
-      email: EMAIL,
-      expectedRole: "member",
-      hookKey,
+  const emails = FIXTURE_MEMBER_EMAILS.slice(0, peopleCount);
+  for (const email of emails) {
+    const seed = await postJson(
       fetcher,
-    });
+      origin,
+      "/__test/session",
+      { email, role: "member" },
+      { authorization: `Bearer ${hookKey}` },
+    );
+    if (seed.status !== 200)
+      throw new Error(`/__test/session: HTTP ${seed.status}`);
+    await seed.body?.cancel();
+  }
+  const browser = await launch();
+  const signedIn: {
+    email: string;
+    session: Awaited<ReturnType<typeof signInWithEmailCode>>;
+  }[] = [];
+  try {
+    for (const email of emails) {
+      const context = await browser.newContext({ serviceWorkers: "block" });
+      try {
+        const page = await context.newPage();
+        const session = await signInWithEmailCode(page, context, {
+          host,
+          origin,
+          email,
+          expectedRole: "member",
+          hookKey,
+          fetcher,
+        });
+        signedIn.push({ email, session });
+      } finally {
+        await context.close?.();
+      }
+    }
   } finally {
     await browser.close();
   }
-  const storageState = writeState({ cookies: [session], origins: [] }, dir);
+  const people: FixturePersonSession[] = signedIn.map(({ email, session }) => ({
+    email,
+    role: "member",
+    storageState: writeState({ cookies: [session], origins: [] }, dir),
+  }));
+  const storageState = people[0]!.storageState;
+  const primaryCookie = signedIn[0]!.session.value;
   const mcpConfigs: string[] = [];
   if (opts.mcp) {
     for (let i = 1; i <= opts.mcp.count; i++) {
       const pat = await mintFixtureMemberPat(
         fetcher,
         origin,
-        session.value,
+        primaryCookie,
         `fixture-${slug}-agent-${i}`,
       );
       const fileName = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
@@ -354,7 +390,7 @@ export async function fixtureMemberSession(
       mcpConfigs.push(filePath);
     }
   }
-  return { storageState, mcpConfigs };
+  return { storageState, people, mcpConfigs };
 }
 
 /**
