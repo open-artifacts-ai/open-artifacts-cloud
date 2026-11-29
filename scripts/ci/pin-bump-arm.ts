@@ -771,6 +771,7 @@ const msg = (e: unknown) => String(e instanceof Error ? e.message : e);
  */
 export function run(o: {
   mode: "plan" | "arm";
+  gateEnded?: boolean;
   exec: Exec;
   repo: string;
   publicRepo: string;
@@ -797,6 +798,7 @@ export function run(o: {
     const ours = view.armed && view.autoMergeBy === BOT;
     let input: Input | undefined;
     let d: Decision;
+    let retry = false;
     try {
       const commits = readCommits(o.exec, o.repo, p.number);
       if (ours && !botOnly(commits))
@@ -804,6 +806,23 @@ export function run(o: {
       else {
         input = gather(o.exec, o.repo, o.publicRepo, p, view, commits);
         d = decide(input);
+        if (o.gateEnded && !view.armed) {
+          const candidate = decide({ ...input, queueRuns: [] });
+          if (candidate.arm) {
+            const ejections = pinEjections(
+              o.exec,
+              o.repo,
+              p.number,
+              input.headOid,
+            );
+            if (ejections?.length === 1) {
+              retry = true;
+              d = candidate;
+            } else if (!ejections || ejections.length > 1) {
+              d = no("pin head changed, is queued, or exhausted its retry");
+            }
+          }
+        }
       }
     } catch (e) {
       d = no(`could not read what it needs: ${msg(e)}`);
@@ -858,6 +877,13 @@ export function run(o: {
         o.log(`#${p.number}: leave: ${wait}`);
         continue;
       }
+      // The queue may have changed while the release gates were read.
+      if (
+        retry &&
+        o.mode === "arm" &&
+        pinEjections(o.exec, o.repo, p.number, input.headOid)?.length !== 1
+      )
+        continue;
       write = true;
       if (o.mode === "arm") {
         gh(
@@ -1035,7 +1061,10 @@ export function recoverPin(
   // the candidate itself, the published tag and bot provenance still apply.
   if (!decide({ ...input, queueRuns: [] }).arm) return;
   const hold = gateRefusal(readGate(exec, repo, input.mainPin));
-  if (hold) throw new Error(hold);
+  if (hold) {
+    console.error(`Pin retry deferred until the release gate clears: ${hold}`);
+    return;
+  }
   const current = readView(exec, repo, number);
   if (current.armed || current.oid !== head) return;
   gh(
@@ -1112,7 +1141,14 @@ function main(argv: string[]) {
     );
     return 2;
   }
+  const event =
+    process.env.GITHUB_EVENT_NAME === "workflow_run"
+      ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH ?? "", "utf8"))
+      : undefined;
   const r = run({
+    gateEnded:
+      event?.action === "completed" &&
+      GATE_WORKFLOWS.includes(event.workflow_run?.path?.split("/").at(-1)),
     mode,
     exec: realExec,
     repo,

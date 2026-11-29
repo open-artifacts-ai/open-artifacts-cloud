@@ -2147,8 +2147,20 @@ describe("dequeued pin", () => {
     name: "overlay",
     details_url: url.replace("141296087526", "141310518800"),
   };
-  function replay(events: object[], checks = [summary, shard]) {
-    const f = fake();
+  function replay(
+    events: object[],
+    checks = [summary, shard],
+    gate?: {
+      mode: "arm" | "plan" | "dequeue";
+      busy?: string;
+      queued?: boolean;
+    },
+  ) {
+    const f = fake({
+      busy: gate?.busy,
+      armed: gate?.queued,
+      queue: [qrun(HEAD_AT.replace("10:00", "10:01"), "failure")],
+    });
     const lines: string[] = [];
     const exec: Exec = (cmd, args) => {
       const a = args.join(" ");
@@ -2166,6 +2178,22 @@ describe("dequeued pin", () => {
             },
           },
         };
+      else if (
+        gate?.queued &&
+        a.startsWith("api graphql") &&
+        a.includes("isInMergeQueue")
+      )
+        value = {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: HEAD,
+                isInMergeQueue: true,
+                autoMergeRequest: null,
+              },
+            },
+          },
+        };
       else if (a.includes(`commits/${group}/check-runs`))
         value = [
           {
@@ -2175,7 +2203,17 @@ describe("dequeued pin", () => {
       else return f.exec(cmd, args);
       return { code: 0, stdout: JSON.stringify(value), stderr: "" };
     };
-    recoverPin(exec, REPO, 7, HEAD, (line) => lines.push(line));
+    if (gate && gate.mode !== "dequeue") {
+      const result = run({
+        mode: gate.mode,
+        gateEnded: true,
+        exec,
+        repo: REPO,
+        publicRepo: PUB,
+        log: () => {},
+      });
+      if (gate.mode === "plan") lines.push(String(result.write));
+    } else recoverPin(exec, REPO, 7, HEAD, (line) => lines.push(line));
     return {
       merges: f.calls.filter((c) => c[1] === "pr" && c[2] === "merge"),
       lines,
@@ -2205,6 +2243,26 @@ describe("dequeued pin", () => {
       merges: [],
       lines: ["tag=v0.182.0", `evidence=Failing job: ${url}`],
     });
+  });
+  it("resumes a gate-deferred retry on completion and ignores repeat completions", () => {
+    const first = [head, added, failed];
+    expect(
+      replay(first, [], { mode: "dequeue", busy: "redline-staging.yml" })
+        .merges,
+    ).toEqual([]);
+    expect(
+      replay(first, [], { mode: "arm", busy: "redline-staging.yml" }).merges,
+    ).toEqual([]);
+    expect(replay(first, [], { mode: "plan" }).lines).toEqual(["true"]);
+    const resumed = replay(first, [], { mode: "arm" }).merges;
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toContain(HEAD);
+    expect(
+      replay([...first, added], [], { mode: "arm", queued: true }).merges,
+    ).toEqual([]);
+    expect(
+      replay([...first, added, failed], [], { mode: "arm" }).merges,
+    ).toEqual([]);
   });
   it("retries other automatic removals and reports missing job evidence", () => {
     const timeout = { ...failed, reason: "required_check_timeout" };
