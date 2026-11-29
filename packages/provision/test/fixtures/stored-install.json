@@ -214,7 +214,7 @@
       }
     ],
     "compatibility_date": "2026-01-01",
-    "compatibility_flags": ["nodejs_compat"],
+    "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
     "keep_bindings": ["secret_text", "secret_key"],
     "main_module": "index.js",
     "observability": {
