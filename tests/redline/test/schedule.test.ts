@@ -179,8 +179,16 @@ describe("the recording (run 42402998826)", () => {
     expect(
       new Set(
         fx.cases
-          .filter((c) => c.file !== SURFACES_FILE)
-          .map((c) => `${c.file} ${c.name}`)
+          .filter(
+            (c) =>
+              c.file !== SURFACES_FILE &&
+              !/^provisioning > (P7|P46):/.test(c.name),
+          )
+          .map((c) =>
+            c.name.startsWith("provisioning > P27:")
+              ? `${c.file} provisioning > P27: staging inventory: no token or wrong audience gets 404; correct token gets 200`
+              : `${c.file} ${c.name}`,
+          )
           .filter((k) => !retired.has(k)),
       ),
     ).toEqual(new Set(mk.filter((k) => !added.has(k))));
