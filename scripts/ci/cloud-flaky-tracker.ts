@@ -1003,7 +1003,11 @@ function createStore(exec: Exec, repo: string): number {
  * comments is closed with a note pointing at a new one, which is then written;
  * the old one is still read.
  */
-type StoreIssue = Issue & { state: string; closedAt?: string | null };
+type StoreIssue = Issue & {
+  state: string;
+  closed_at?: string | null;
+  pull_request?: object;
+};
 
 /**
  * The store issues, oldest first, and the ones to read: open, or closed
@@ -1018,25 +1022,19 @@ function storeIssues(
   const all = (
     JSON.parse(
       gh(exec, [
-        "issue",
-        "list",
-        "--repo",
-        repo,
-        "--label",
-        STORE_LABEL,
-        "--state",
-        "all",
-        "--json",
-        "number,body,state,closedAt",
-        "--limit",
-        "50",
+        // Label-filtered gh issue list uses the search index, which can lag a create.
+        "api",
+        "--paginate",
+        "--slurp",
+        `repos/${repo}/issues?state=all&labels=${STORE_LABEL}&per_page=100`,
       ]),
-    ) as StoreIssue[]
+    ) as StoreIssue[][]
   )
-    .filter((i) => kindOf(i.body) === "store")
+    .flat()
+    .filter((i) => !i.pull_request && kindOf(i.body ?? "") === "store")
     .sort((a, b) => a.number - b.number);
   const read = all
-    .filter((i) => i.state === "OPEN" || Date.parse(i.closedAt ?? "") >= since)
+    .filter((i) => i.state === "open" || Date.parse(i.closed_at ?? "") >= since)
     .map((i) => i.number);
   return { all, read };
 }
@@ -1048,7 +1046,7 @@ export function openStore(
   since = nowMs - WINDOW_DAYS * DAY_MS,
 ): { write: number; read: number[]; notes: string[] } {
   const { all, read } = storeIssues(exec, repo, nowMs, since);
-  const open = all.filter((i) => i.state === "OPEN").pop();
+  const open = all.filter((i) => i.state === "open").pop();
   if (!open) {
     const n = createStore(exec, repo);
     return { write: n, read: [...read, n], notes: [] };

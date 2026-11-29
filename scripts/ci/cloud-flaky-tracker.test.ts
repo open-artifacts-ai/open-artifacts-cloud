@@ -716,16 +716,16 @@ function fakeGh(o: {
       // As gh does: no match prints nothing, not `[]`.
       return ok(labels.has(name ?? "") ? JSON.stringify([{ name }]) : "");
     }
-    if (a.startsWith("issue list") && a.includes(`--label ${STORE_LABEL}`))
+    if (a.includes(`/issues?state=all&labels=${STORE_LABEL}&per_page=100`))
       return ok(
-        JSON.stringify(
+        JSON.stringify([
           stores.map((s) => ({
             number: s.number,
-            state: s.state ?? "OPEN",
-            closedAt: s.closedAt ?? null,
+            state: (s.state ?? "OPEN").toLowerCase(),
+            closed_at: s.closedAt ?? null,
             body: STORE_BODY,
           })),
-        ),
+        ]),
       );
     if (a.startsWith("issue list"))
       return ok(JSON.stringify(o.openAt?.(lists++) ?? o.open ?? []));
@@ -1043,6 +1043,40 @@ describe("track", () => {
     ]);
   });
 
+  it("reads both startup stores and writes only the newest while search is stale", () => {
+    const g = fakeGh({
+      labels: LABELS,
+      stores: [
+        { ...storeWith(joins)[0]!, number: 591 },
+        { number: 592, comments: [] },
+      ],
+    });
+    const exec: Exec = (cmd, args) =>
+      args[0] === "issue" && args[1] === "list" && args.includes(STORE_LABEL)
+        ? { code: 0, stdout: "[]", stderr: "" }
+        : g.exec(cmd, args);
+    const r = track({ exec, run, nowMs: NOW });
+    expect(r.done).toContainEqual({ action: "create", id: joins.id });
+    expect(
+      g.calls
+        .flatMap((c) => c.args)
+        .filter((a) => a.includes("/comments?since")),
+    ).toEqual([
+      expect.stringContaining("/591/comments?"),
+      expect.stringContaining("/592/comments?"),
+    ]);
+    expect(
+      writes(g)
+        .filter((c) => c.args[1] === "comment")
+        .map((c) => c.args[2]),
+    ).toEqual(["592", "592"]);
+    expect(
+      writes(g).some(
+        (c) => c.args.includes(STORE_LABEL) || c.args[1] === "close",
+      ),
+    ).toBe(false);
+  });
+
   it("reads a closed store only while it closed within 7 days, and writes the newest open one", () => {
     const old = storeWith(joins);
     const g = fakeGh({
@@ -1348,7 +1382,7 @@ describe("reconcile", () => {
     );
     // The two listings, then the store's issue list (for its pending list).
     expect(lists).toHaveLength(3);
-    expect(lists[2]).toMatch(/^issue list .*--label flaky-sightings/);
+    expect(lists[2]).toContain("/issues?state=all&labels=flaky-sightings");
     for (const [i, file] of ["ci.yml", "redline-staging.yml"].entries()) {
       expect(lists[i]).toContain(
         `repos/o/cloud/actions/workflows/${file}/runs?status=success&exclude_pull_requests=true&created=${range}&per_page=100&page=1`,
@@ -2070,16 +2104,16 @@ function liveGh(o: {
       labels.add(args[2] ?? "");
       return ok("");
     }
-    if (a.startsWith("issue list") && a.includes(`--label ${STORE_LABEL}`))
+    if (a.includes(`/issues?state=all&labels=${STORE_LABEL}&per_page=100`))
       return ok(
-        JSON.stringify(
+        JSON.stringify([
           stores.map((s) => ({
             number: s.number,
-            state: "OPEN",
-            closedAt: null,
+            state: "open",
+            closed_at: null,
             body: STORE_BODY,
           })),
-        ),
+        ]),
       );
     if (a.startsWith("issue list"))
       return ok(
