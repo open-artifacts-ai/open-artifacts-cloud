@@ -16,12 +16,6 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
       file: "live/bus.test.ts",
       name: "bus > suspend rl-busb: its daemon socket closes within 30 s with 4403, reconnects at 10, 60 and 125 s get dispatch's paused answer and never 101, rl-busa's socket stays open; after the resume the same token connects, the pending mail is there and the hub is intact",
     },
-    // #1299 part 4: P51 passes or fails on a real assertion before and after
-    // the lift (src/bus-gate.ts); it is not an accepted unproven.
-    {
-      file: "live/provisioning.test.ts",
-      name: "provisioning > P51: bus (#1299): suspend closes a long-connected machine socket and refuses a new one; the same token connects again after resume",
-    },
     // #1106: a failed upgrade stays on the new version (staging proof of the forward-fix leg).
     {
       file: "live/provisioning.test.ts",
@@ -31,15 +25,6 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
     {
       file: "live/provisioning.test.ts",
       name: "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version",
-    },
-    // #859: the provisioner probes, run last in the prov lane.
-    {
-      file: "live/provisioner.test.ts",
-      name: "provisioner > a replayed signup creates nothing new",
-    },
-    {
-      file: "live/provisioner.test.ts",
-      name: "provisioner > a signup for a taken slug fails cleanly",
     },
   ];
 

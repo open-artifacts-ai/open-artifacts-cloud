@@ -57,6 +57,7 @@ import {
   type Verdict,
 } from "./refused.ts";
 import type { RouteCoverage } from "./report.ts";
+import { RETIRED_SURFACE_NAMES } from "./retired-surface-names.ts";
 import { retryCase } from "./retry.ts";
 import type { Target } from "./targets.ts";
 
@@ -738,10 +739,12 @@ export const probeCases = (): ProbeCase[] => derive().cases;
 export function surfaceManifestCases(
   d: Derived = derive(),
 ): { file: string; name: string }[] {
-  return d.cases.map((c) => ({
-    file: SURFACES_FILE,
-    name: `${SURFACES_DESCRIBE} > ${c.name}`,
-  }));
+  return d.cases
+    .filter((c) => !RETIRED_SURFACE_NAMES.has(c.name))
+    .map((c) => ({
+      file: SURFACES_FILE,
+      name: `${SURFACES_DESCRIBE} > ${c.name}`,
+    }));
 }
 
 export interface PolicyTables {

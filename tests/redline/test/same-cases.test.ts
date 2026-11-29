@@ -12,6 +12,7 @@ import {
   parseManifest,
 } from "../src/report.ts";
 import { loadManifest } from "../src/reporter.ts";
+import { SPLIT_RETIRED } from "../src/retired-split.ts";
 import { MAX_RETRIED_CASES } from "../src/retry.ts";
 import { SURFACES_FILE } from "../src/surfaces.ts";
 import {
@@ -42,10 +43,13 @@ describe("the same cases", () => {
     const all = m.cases.map((c) => ({ file: c.file, name: c.name }));
     const key = (c: { file: string; name: string }) =>
       `${c.file}\u0000${c.name}`;
+    const retired = new Set(SPLIT_RETIRED.map(key));
     const mainStatic = main.manifest
       .filter(
         (c) =>
-          c.file !== SURFACES_FILE && !/^provisioning > (P7|P46):/.test(c.name),
+          c.file !== SURFACES_FILE &&
+          !retired.has(key(c)) &&
+          !/^provisioning > (P7|P46):/.test(c.name),
       )
       .map((c) =>
         c.name.startsWith("provisioning > P27:")
@@ -88,7 +92,10 @@ describe("the same cases", () => {
       main.manifest.map((c) => `${c.file}\u0000${c.name}`),
     );
     const files = [...new Set(main.manifest.map((c) => c.file))].filter(
-      (f) => f !== "live/surfaces.test.ts" && f !== "live/provisioning.test.ts",
+      (f) =>
+        f !== "live/surfaces.test.ts" &&
+        f !== "live/provisioning.test.ts" &&
+        f !== "live/provisioner.test.ts",
     );
     let literal = 0;
     for (const f of files) {
@@ -104,7 +111,7 @@ describe("the same cases", () => {
         expect(hit, `${f}: "${name}" is not a manifest case`).toBe(true);
       }
     }
-    expect(literal).toBeGreaterThan(30);
+    expect(literal).toBeGreaterThan(10);
   });
 });
 

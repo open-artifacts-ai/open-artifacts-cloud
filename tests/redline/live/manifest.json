@@ -2,15 +2,7 @@
   "cases": [
     {
       "file": "live/guard.test.ts",
-      "name": "guard > both targets report ok, testHooks: true and their own installId"
-    },
-    {
-      "file": "live/guard.test.ts",
       "name": "guard > prod is clean (no test hooks on any prod install)"
-    },
-    {
-      "file": "live/guard.test.ts",
-      "name": "hooks > a: a wrong hook key gets the 404"
     },
     {
       "file": "live/guard.test.ts",
@@ -18,27 +10,7 @@
     },
     {
       "file": "live/guard.test.ts",
-      "name": "hooks > a: the content host has no hooks"
-    },
-    {
-      "file": "live/guard.test.ts",
-      "name": "hooks > a: a hook call is audited"
-    },
-    {
-      "file": "live/guard.test.ts",
-      "name": "hooks > b: a wrong hook key gets the 404"
-    },
-    {
-      "file": "live/guard.test.ts",
       "name": "hooks > b: the content host is served by the content app"
-    },
-    {
-      "file": "live/guard.test.ts",
-      "name": "hooks > b: the content host has no hooks"
-    },
-    {
-      "file": "live/guard.test.ts",
-      "name": "hooks > b: a hook call is audited"
     },
     {
       "file": "live/guard.test.ts",
@@ -49,52 +21,8 @@
       "name": "credentials (harness smoke) > A's session cookie at B: /api/v1/me"
     },
     {
-      "file": "live/guard.test.ts",
-      "name": "credentials (harness smoke) > A's admin PAT at B: the host's own marker artifact"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > A's admin PAT at B: /mcp tools/list"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > A's session cookie at B: replayed under the alternate cookie name"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > B's content host ignores cookies, A's included"
-    },
-    {
       "file": "live/credentials.test.ts",
       "name": "credentials > A's MCP OAuth access token at B: /mcp tools/list"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > A's OAuth client_id in B's /authorize: no auto-grant"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > A's OAuth refresh token at B's /token (A's client_id): no token"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > An unredeemed A authorization code at B's /token (A's client_id): no token"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > A's OAuth refresh token at B's /token (B's client_id): no token"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > An unredeemed A authorization code at B's /token (B's client_id): no token"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > An OAuth refresh straight after the redeem: a new token, on A and on B (#769)"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > OAuth endpoints > A revoked OAuth refresh token is refused within KV's cache window, on A and on B"
     },
     {
       "file": "live/credentials.test.ts",
@@ -102,91 +30,11 @@
     },
     {
       "file": "live/credentials.test.ts",
-      "name": "credentials > A's content signature with B's artifact id at B's content host"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > A's signed upload URL at B"
-    },
-    {
-      "file": "live/credentials.test.ts",
       "name": "credentials > B's private artifact id fetched with A's credentials at A: 404"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > links > A's invite link opened at B by a B member: no membership on B"
-    },
-    {
-      "file": "live/credentials.test.ts",
-      "name": "credentials > links > A's share email link opened at B by a B member: no share on B"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: OIDC state and nonce > A's OIDC state and state cookie (with its nonce) replayed at B: no session"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: OIDC state and nonce > A's OIDC state with B's own state cookie at B: no session"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: ID tokens > an ID token with hd of A at B's callback: no session"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: ID tokens > A's code and broker state at B: no session"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: broker > a tampered install id at the broker callback is refused"
     },
     {
       "file": "live/signin.test.ts",
       "name": "sign-in: Turnstile > a code request with no Turnstile token is refused at each install (400 turnstile_required)"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: one-time codes > a code issued by A, entered at B with B's pending cookie: refused"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: one-time codes > a code issued by A, entered at B with A's pending cookie: refused"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: one-time codes > a code requested at B for an address not invited to B: no code sent, generic response"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: guests > a guest of A invited to B reads on B but can't publish via MCP or the data API there"
-    },
-    {
-      "file": "live/signin.test.ts",
-      "name": "sign-in: guests > the guest's B session is refused at A"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "content host > a: never serves app routes, with the install's own session or PAT"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "content host > a: ignores cookies"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "content host > b: never serves app routes, with the install's own session or PAT"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "content host > b: ignores cookies"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "mapping integrity > X-Forwarded-Host set to the other install is ignored"
-    },
-    {
-      "file": "live/edge.test.ts",
-      "name": "mapping integrity > a host that is neither APP_HOST nor CONTENT_HOST gets the server's own 404"
     },
     {
       "file": "live/edge.test.ts",
@@ -198,55 +46,11 @@
     },
     {
       "file": "live/edge.test.ts",
-      "name": "unmapped host > A's host spelled differently (case, trailing dot, :443) never reaches another install"
-    },
-    {
-      "file": "live/edge.test.ts",
       "name": "unmapped host > a deleted install's old host gets the generic 404"
     },
     {
       "file": "live/live.test.ts",
-      "name": "WebSocket at B with A's credential: no 101 > data-subscribe with A's PAT"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with A's credential: no 101 > data-subscribe with A's session"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with A's credential: no 101 > events with A's PAT"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with A's credential: no 101 > events with A's session"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with B's own session and A's Origin: refused > data-subscribe with Origin = A's app origin"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with B's own session and A's Origin: refused > data-subscribe with Origin = A's content origin"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with B's own session and A's Origin: refused > events with Origin = A's app origin"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "WebSocket at B with B's own session and A's Origin: refused > events with Origin = A's content origin"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "anonymous writes on a B public artifact > the fixture accepts an anonymous write"
-    },
-    {
-      "file": "live/live.test.ts",
       "name": "a public link on B > serves while public, and is refused as soon as the artifact is private"
-    },
-    {
-      "file": "live/live.test.ts",
-      "name": "anonymous writes on a B public artifact > A's PAT sent along does not change the actor to A's user"
     },
     {
       "file": "live/bus.test.ts",
@@ -265,48 +69,12 @@
       "name": "cross-site isolation > every app-host Set-Cookie is __Host- (Secure, Path=/, no Domain), on hook and code sign-in"
     },
     {
-      "file": "live/edge.test.ts",
-      "name": "cross-site isolation > state-changing app requests without X-OA-Request are refused, and accepted with it"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P1: GET /api/v1/me on the admin host, no cookie: 401"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P2: a forged __Host-oa-admin: 401"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P3: the api host with only a Cookie: 401"
-    },
-    {
       "file": "live/provisioning.test.ts",
       "name": "provisioning > P4: the admin host with an OIDC bearer: 401"
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P5: POST /api/v1/installs with Origin https://evil.example: 403 csrf_failed"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P6: OIDC with a wrong aud, tampered, alg none: 401 each"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P8: test user a: list shows its own only; GET rl-a is 404"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P9: test user a: create with ownerEmail or tier: 403"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P10: OIDC: GET and upgrade of an install without rl-: 404"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P11: test user a: upgrade rl-a: 403"
     },
     {
       "file": "live/provisioning.test.ts",
@@ -318,31 +86,7 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P49: R2 q as O never matches by owner email: rl-p's email and its local part find nothing; its slug still finds rl-p (#1033)"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P14: a second create of that slug with a new requestId: 409 slug_taken"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P15: during the create: inventory mode null and public /healthz 404 until route"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P16: upgrade while its create runs: 409 job_in_progress"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P17: create with version 0.0.1: 422 release_not_published"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P18: upgrade to its current version: 409 downgrade_refused"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P19: delete with a wrong confirmSlug: 400; unchanged"
     },
     {
       "file": "live/provisioning.test.ts",
@@ -359,10 +103,6 @@
     {
       "file": "live/provisioning.test.ts",
       "name": "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P51: bus (#1299): suspend closes a long-connected machine socket and refuses a new one; the same token connects again after resume"
     },
     {
       "file": "live/provisioning.test.ts",
@@ -386,10 +126,6 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P26: GET /auth/test-signin: 404 (staging; prod when applicable)"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P27: staging inventory: no token or wrong audience gets 404; correct token gets 200"
     },
     {
@@ -402,15 +138,7 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P30: dispatch only: 5 callbacks with a forged flow cookie are refused; signin_refused_burst opens"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P32: create rl-q-<run> below the floor: failed release_unverified, retry the same, R11 discards; slug free"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P33: R17 for this run's actor: this run's job.accepted rows"
     },
     {
       "file": "live/provisioning.test.ts",
@@ -422,63 +150,20 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P37: POST /mcp, no Authorization: 401 with invalid_token and resource_metadata"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P38: both metadata documents: resource, authorization_endpoint, five scopes, S256"
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P39: /mcp with a forged oat_, a forged opaque bearer, only a Cookie: 401 each"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P40: POST admin /mcp; GET api /oauth/authorize: 404 each"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P41: /mcp with Origin https://evil.example and a valid OIDC bearer: 403"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P42: /mcp with a 40 KiB body: 413"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P44: /oauth/register: foreign redirect URIs 400 invalid_redirect_uri; the listed one 201 with a client_id"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P43: GET /oauth/authorize, no cookie, cross-site: 200 bounce page; with b=1: 200 sign-in page linking /auth/start back to this request, no auto-redirect"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P47: /v1/me with an OAuth-shaped bearer: 401 unauthenticated"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P48: R2 q finds rl-a by its slug, install id, app host and content host (#1033)"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P25: GET /auth/start one at a time (up to 30): a 303 to /sign-in?error=rate_limited, with no flow cookie"
-    },
-    {
-      "file": "live/provisioner.test.ts",
-      "name": "provisioner > a replayed signup creates nothing new"
-    },
-    {
-      "file": "live/provisioner.test.ts",
-      "name": "provisioner > a signup for a taken slug fails cleanly"
     }
   ],
   "notes": [
-    "live/surfaces.test.ts cases are not listed here: loadManifest() derives them directly from public's apps/server/src/auth/route-policy-table.ts, apps/server/test/authz/surfaces.ts and apps/server/src at PUBLIC_PIN (one source), and coverageReport() reports any uncovered or dropped routes without failing pin bumps or CI.",
+    "live/surfaces.test.ts cases are not listed here: loadManifest() derives them directly from public's apps/server/src/auth/route-policy-table.ts, apps/server/test/authz/surfaces.ts and apps/server/src at PUBLIC_PIN (one source), minus the explicitly retired cases in src/retired-surface-names.ts. coverageReport() reports any uncovered or dropped routes without failing pin bumps or CI.",
     "live/surfaces.test.ts runs A's credential at B live only for one smoke per credential kind (SMOKES in src/surfaces.ts: session, PAT, OAuth) and the deny-only cases (real-only and interactive-only routes derived from public); every other case's A at B is the in-server matrix's foreign callers (MATRIX_AT_B), which smokeGaps checks (#1137 group B).",
     "#1235: live/surfaces.test.ts runs A's credential at A only on the session and PAT smokes (SMOKES), as the positive control for their A-at-B leg; every other case runs B's own credential at B, and A_AT_A in src/surfaces.ts names what replaces its A at A. The 17 live cases retired in #1235 are listed with the failure each guarded and their replacements in src/retired.ts, which the fake suite holds to this manifest.",
     "live/provisioning.test.ts no longer runs P35 (a routeless Worker fetches rl-a /healthz): the runner can't stand in for that Worker, so it could only ever be unproven. The gap is #1260; REMOVED_PROBES in src/provisioning.ts records it.",
     "live/provisioning.test.ts no longer runs P50 (the held-sweep snooze owner path on rl-snz): proved live once, and covered by apps/server/test/directory.snooze.test.ts and the authz surface list (apps/server/test/authz/surfaces.ts) (#1078); REMOVED_PROBES in src/provisioning.ts records it.",
+    "live/surfaces.test.ts cases are not listed here: loadManifest() derives them directly from public's apps/server/src/auth/route-policy-table.ts, apps/server/test/authz/surfaces.ts and apps/server/src at PUBLIC_PIN (one source), and coverageReport() reports any uncovered or dropped routes without failing pin bumps or CI.",
     "live/provisioning.test.ts no longer runs P7 or P46 against production (#483). Production refusal of staging credentials is covered offline in provisioning oidc.test.ts, mcp-oidc.test.ts and inventory oidc.test.ts. P27 runs only its staging inventory checks. Neither suite proves the deployed production credential refusals."
   ]
 }
