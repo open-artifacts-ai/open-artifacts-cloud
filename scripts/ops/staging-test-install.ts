@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Create or delete+purge a disposable staging test install (t-*):
-//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus] [--mcp[=1|2]] [--delete]
+//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]] [--delete]
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
 // person hands over credentials.
 import {
@@ -29,13 +29,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import {
+  type ApproveFixtureBusOptions,
   approveFixtureBusInBrowser,
   FIXTURE_ADMIN_EMAIL,
+  FIXTURE_BUS_ACTORS,
   FIXTURE_OWNER_EMAIL,
   FIXTURE_ROLES,
   FIXTURE_SECOND_MEMBER_EMAIL,
   FIXTURE_TEST_DOMAIN,
   type FixtureBrowser,
+  type FixtureBusActor,
   type FixturePersonSession,
   type FixtureRole,
   fixtureHost,
@@ -69,7 +72,7 @@ const BUS_DOCKERFILE = join(OPS_DIR, "staging-test-bus.Dockerfile");
 const BUS_HOME_IN_CONTAINER = "/home/node/.oa-bus";
 const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
-export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus] [--mcp[=1|2]]
+export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]]
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
 
 Creates or deletes+purges a disposable staging test install (t-* with test
@@ -90,7 +93,12 @@ hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
                        storageState (person 1)
   --bus                also build & run the released @open-artifacts/bus in Docker
                        against the install and approve the machine in the browser
-                       as ${FIXTURE_OWNER_EMAIL}
+                       (default: as ${FIXTURE_OWNER_EMAIL})
+  --bus-as=owner|person1|person2
+                       which fixture account approves the Docker bus machine
+                       (requires --bus; default owner); person1/person2 reuse that
+                       member's signed-in session so bus agents belong to a member
+                       with a returned browser storageState; person2 requires --people=2
   --mcp[=1|2]          also mint 1 or 2 PATs (default 1) for person 1's session
                        (same user as storageState) and write distinct 0600 MCP client
                        configs under ~/.oa-redline/fixtures/mcp/ (0700, outside git);
@@ -111,6 +119,7 @@ export type FixtureCreateRequest = {
   slug: string;
   host: string;
   bus: boolean;
+  busAs: FixtureBusActor;
   mcp: 0 | 1 | 2;
   people: 1 | 2;
   role: FixtureRole;
@@ -148,6 +157,8 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   peopleSet: boolean;
   role: FixtureRole;
   roleSet: boolean;
+  busAs: FixtureBusActor;
+  busAsSet: boolean;
   rest: string[];
 } {
   let mcp: 0 | 1 | 2 = 0;
@@ -156,6 +167,8 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   let peopleSeen = false;
   let role: FixtureRole = "member";
   let roleSeen = false;
+  let busAs: FixtureBusActor = "owner";
+  let busAsSeen = false;
   const rest: string[] = [];
   const parseCount = (flag: string, raw: string | undefined): 1 | 2 => {
     if (raw === "1") return 1;
@@ -166,6 +179,11 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     if ((FIXTURE_ROLES as readonly string[]).includes(raw ?? ""))
       return raw as FixtureRole;
     throw new Error("--role expects member or admin");
+  };
+  const parseBusAs = (raw: string | undefined): FixtureBusActor => {
+    if ((FIXTURE_BUS_ACTORS as readonly string[]).includes(raw ?? ""))
+      return raw as FixtureBusActor;
+    throw new Error("--bus-as expects owner, person1, or person2");
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
@@ -218,9 +236,30 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
       }
       continue;
     }
+    if (a === "--bus-as" || a.startsWith("--bus-as=")) {
+      if (busAsSeen) throw new Error("--bus-as given twice");
+      busAsSeen = true;
+      if (a.startsWith("--bus-as=")) {
+        busAs = parseBusAs(a.slice("--bus-as=".length));
+      } else {
+        const next = argv[i + 1];
+        busAs = parseBusAs(next);
+        i++;
+      }
+      continue;
+    }
     rest.push(a);
   }
-  return { mcp, people, peopleSet: peopleSeen, role, roleSet: roleSeen, rest };
+  return {
+    mcp,
+    people,
+    peopleSet: peopleSeen,
+    role,
+    roleSet: roleSeen,
+    busAs,
+    busAsSet: busAsSeen,
+    rest,
+  };
 }
 
 export function fixtureRequest(
@@ -237,7 +276,7 @@ export function fixtureRequest(
   requestId: string,
   allowHelp?: boolean,
 ): FixtureRequest {
-  const { mcp, people, peopleSet, role, roleSet, rest } =
+  const { mcp, people, peopleSet, role, roleSet, busAs, busAsSet, rest } =
     parseMcpAndPeopleFlags(argv);
   const { values } = parseArgs({
     args: rest,
@@ -259,6 +298,7 @@ export function fixtureRequest(
     if (
       values.version !== undefined ||
       values.bus ||
+      busAsSet ||
       mcp > 0 ||
       peopleSet ||
       roleSet ||
@@ -278,6 +318,9 @@ export function fixtureRequest(
   }
   if (values["install-id"] !== undefined)
     throw new Error("--install-id is only valid with --delete");
+  if (busAsSet && !values.bus) throw new Error("--bus-as requires --bus");
+  if (busAs === "person2" && people < 2)
+    throw new Error("--bus-as=person2 requires --people=2");
   if (values.version !== undefined && !VERSION_RE.test(values.version))
     throw new Error("--version expects an exact X.Y.Z release");
   const auth: FixtureCreateAuth = noDomains
@@ -292,6 +335,7 @@ export function fixtureRequest(
     slug,
     host,
     bus: values.bus === true,
+    busAs,
     mcp,
     people,
     role,
@@ -365,6 +409,8 @@ export type FixtureBusInfo = {
   volume: string;
   image: string;
   version: string;
+  as?: FixtureBusActor;
+  email?: string;
 };
 
 type CleanupStep = "delete" | "purge";
@@ -682,11 +728,16 @@ export async function startFixtureBus(
     fetcher: typeof fetch;
     launch?: () => Promise<FixtureBrowser>;
     ownerCookie?: string;
+    busAs?: FixtureBusActor;
+    busAuth?: ApproveFixtureBusOptions;
   },
   runner: BusRunner,
 ): Promise<FixtureBusInfo> {
   const host = fixtureHost(opts.slug);
   const origin = `https://${host}`;
+  const approveOpts: ApproveFixtureBusOptions | undefined =
+    opts.busAuth ??
+    (opts.ownerCookie ? { ownerCookie: opts.ownerCookie } : undefined);
   const llmsRes = await opts.fetcher(`${origin}/llms.txt`, {
     redirect: "error",
   });
@@ -754,7 +805,7 @@ export async function startFixtureBus(
             code,
             opts.fetcher,
             opts.launch,
-            opts.ownerCookie ? { ownerCookie: opts.ownerCookie } : undefined,
+            approveOpts,
           )
           .catch((e: unknown) => {
             fail(e instanceof Error ? e : new Error(String(e)));
@@ -845,7 +896,20 @@ export async function startFixtureBus(
       BUS_HOME_IN_CONTAINER,
     );
 
-    return { container, volume, image, version: pin.version };
+    return {
+      container,
+      volume,
+      image,
+      version: pin.version,
+      ...(opts.busAs && opts.busAs !== "owner"
+        ? {
+            as: opts.busAs,
+            ...(approveOpts?.expectedEmail
+              ? { email: approveOpts.expectedEmail }
+              : {}),
+          }
+        : {}),
+    };
   } catch (e) {
     let cleanupErr: unknown;
     try {
@@ -1214,10 +1278,17 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
 
   let storageState: string;
   let people: FixturePersonSession[] = [];
+  let personCookies: string[] = [];
   let mcpConfigs: string[] = [];
   let ownerCookie: string | undefined;
   const inviteViaOwner = req.role === "admin" || req.noDomains;
-  if (req.mcp !== 0 || req.people > 1 || inviteViaOwner || !d.memberState) {
+  if (
+    req.mcp !== 0 ||
+    req.people > 1 ||
+    inviteViaOwner ||
+    req.busAs !== "owner" ||
+    !d.memberState
+  ) {
     const memberSessionFn = d.memberSession ?? fixtureMemberSession;
     const sessionRes = await memberSessionFn(
       got.slug,
@@ -1250,6 +1321,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     );
     storageState = sessionRes.storageState;
     people = sessionRes.people ?? [];
+    personCookies = sessionRes.personCookies ?? [];
     mcpConfigs = sessionRes.mcpConfigs;
     ownerCookie = sessionRes.ownerCookie;
   } else {
@@ -1264,6 +1336,21 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   }
   let bus: FixtureBusInfo | undefined;
   if (req.bus) {
+    let busAuth: ApproveFixtureBusOptions | undefined;
+    if (req.busAs === "owner") {
+      if (ownerCookie !== undefined) busAuth = { ownerCookie };
+    } else {
+      const idx = req.busAs === "person1" ? 0 : 1;
+      const target = people[idx];
+      if (!target)
+        throw new Error(`fixture session missing for --bus-as=${req.busAs}`);
+      const sessionCookie = personCookies[idx];
+      busAuth = {
+        expectedEmail: target.email,
+        expectedRole: target.role,
+        ...(sessionCookie === undefined ? {} : { sessionCookie }),
+      };
+    }
     // Record bus setup before touching Docker so even a partial start is
     // cleaned up by --delete, while no-bus fixtures never require Docker.
     receipt = { ...receipt, busRequested: true };
@@ -1275,7 +1362,8 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
         hookKey,
         fetcher: d.fetch,
         launch: d.launch,
-        ...(ownerCookie === undefined ? {} : { ownerCookie }),
+        busAs: req.busAs,
+        ...(busAuth === undefined ? {} : { busAuth }),
       },
       {
         docker: d.docker,

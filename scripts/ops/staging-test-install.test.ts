@@ -2063,4 +2063,336 @@ describe("main", () => {
     });
     expect(await main(["--slug", "t-nd", "--delete"], deps)).toBe(0);
   });
+
+  it("parses --bus-as=owner|person1|person2, enforces flag guards, approves bus under the chosen signed-in person without leaking cookies", async () => {
+    const def = fixtureRequest(["--slug", "t-ba", "--bus"], "r");
+    expect(def.action).toBe("create");
+    if (def.action === "create") expect(def.busAs).toBe("owner");
+
+    for (const [argv, wantBusAs, wantPeople] of [
+      [["--slug", "t-ba", "--bus", "--bus-as=owner"], "owner", 1],
+      [["--slug", "t-ba", "--bus", "--bus-as", "owner"], "owner", 1],
+      [["--slug", "t-ba", "--bus", "--bus-as=person1"], "person1", 1],
+      [["--slug", "t-ba", "--bus", "--bus-as", "person1"], "person1", 1],
+      [
+        ["--slug", "t-ba", "--people=2", "--bus", "--bus-as=person2"],
+        "person2",
+        2,
+      ],
+      [
+        ["--slug", "t-ba", "--bus", "--bus-as", "person2", "--people", "2"],
+        "person2",
+        2,
+      ],
+      [
+        [
+          "--slug",
+          "t-ba",
+          "--role=admin",
+          "--people=2",
+          "--bus",
+          "--bus-as=person2",
+        ],
+        "person2",
+        2,
+      ],
+    ] as const) {
+      const req = fixtureRequest(argv, "r");
+      expect(req.action).toBe("create");
+      if (req.action === "create") {
+        expect(req.bus).toBe(true);
+        expect(req.busAs).toBe(wantBusAs);
+        expect(req.people).toBe(wantPeople);
+      }
+    }
+
+    for (const [bad, err] of [
+      [["--slug", "t-ba", "--bus", "--bus-as"], "--bus-as expects"],
+      [["--slug", "t-ba", "--bus", "--bus-as="], "--bus-as expects"],
+      [["--slug", "t-ba", "--bus", "--bus-as=person3"], "--bus-as expects"],
+      [["--slug", "t-ba", "--bus", "--bus-as=admin"], "--bus-as expects"],
+      [
+        ["--slug", "t-ba", "--bus", "--bus-as=owner", "--bus-as=person1"],
+        "--bus-as given twice",
+      ],
+      [["--slug", "t-ba", "--bus-as=owner"], "--bus-as requires --bus"],
+      [
+        ["--slug", "t-ba", "--people=2", "--bus-as=person2"],
+        "--bus-as requires --bus",
+      ],
+      [
+        ["--slug", "t-ba", "--bus", "--bus-as=person2"],
+        "--bus-as=person2 requires --people=2",
+      ],
+      [
+        ["--slug", "t-ba", "--people=1", "--bus", "--bus-as=person2"],
+        "--bus-as=person2 requires --people=2",
+      ],
+      [
+        ["--slug", "t-ba", "--delete", "--bus-as=person1"],
+        "--delete takes only",
+      ],
+    ] as const) {
+      expect(() => fixtureRequest(bad, "r"), bad.join(" ")).toThrow(err);
+    }
+
+    const lines: string[] = [];
+    let currentSlug = "";
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const slugArg = args.find((a) => a.startsWith("inputs[slug]="));
+        if (slugArg) currentSlug = slugArg.slice("inputs[slug]=".length);
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          sealedOut = sealFor(
+            rec.slice("inputs[recipient_key]=".length),
+            JSON.stringify({ hookKey: "plain-hk-ba" }),
+          );
+          return "81101\n";
+        }
+        return "81102\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (args[2] === "81101")
+          return [
+            "test-install-id: ibas00001234",
+            "test-install-repo-id: 4242",
+            `test-install-slug: ${currentSlug}`,
+            `test-install-app-host: ${currentSlug}.open-artifacts-staging.app`,
+            "test-install-version: 0.291.0",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+        return [
+          "test-install-id: ibas00001234",
+          `test-install-slug: ${currentSlug}`,
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const memberState = vi.fn();
+    const memberSession = vi.fn(
+      async (
+        slug: string,
+        _installId: string,
+        _hookKey: string,
+        _dir: string,
+        opts?: { people?: 1 | 2; role?: "member" | "admin" },
+      ) => {
+        if (opts?.role === "admin") {
+          return {
+            storageState: `/tmp/${slug}-p1.json`,
+            people:
+              opts.people === 2
+                ? [
+                    {
+                      email: "agent-member+admin@oa-redline-a.fyi",
+                      role: "admin" as const,
+                      storageState: `/tmp/${slug}-p1.json`,
+                    },
+                    {
+                      email: "agent-member@oa-redline-a.fyi",
+                      role: "member" as const,
+                      storageState: `/tmp/${slug}-p2.json`,
+                    },
+                  ]
+                : [
+                    {
+                      email: "agent-member+admin@oa-redline-a.fyi",
+                      role: "admin" as const,
+                      storageState: `/tmp/${slug}-p1.json`,
+                    },
+                  ],
+            personCookies:
+              opts.people === 2
+                ? ["secret-admin-cookie", "secret-member-cookie"]
+                : ["secret-admin-cookie"],
+            ownerCookie: "secret-owner-cookie",
+            mcpConfigs: [],
+          };
+        }
+        return {
+          storageState: `/tmp/${slug}-p1.json`,
+          people:
+            opts?.people === 2
+              ? [
+                  {
+                    email: "agent-member@oa-redline-a.fyi",
+                    role: "member" as const,
+                    storageState: `/tmp/${slug}-p1.json`,
+                  },
+                  {
+                    email: "agent-member+2@oa-redline-a.fyi",
+                    role: "member" as const,
+                    storageState: `/tmp/${slug}-p2.json`,
+                  },
+                ]
+              : [
+                  {
+                    email: "agent-member@oa-redline-a.fyi",
+                    role: "member" as const,
+                    storageState: `/tmp/${slug}-p1.json`,
+                  },
+                ],
+          personCookies:
+            opts?.people === 2
+              ? ["secret-p1-cookie", "secret-p2-cookie"]
+              : ["secret-p1-cookie"],
+          mcpConfigs: [],
+        };
+      },
+    );
+    const approveBus = vi.fn(async () => {});
+    const spawnDocker = vi.fn((args: string[]) => {
+      const proc = new EventEmitter() as ReturnType<Deps["spawnDocker"]>;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      Object.assign(proc, { stdout, stderr, kill: vi.fn() });
+      queueMicrotask(() => {
+        if (args.includes("login")) {
+          const idx = args.indexOf("--instance");
+          const instOrigin = idx >= 0 ? args[idx + 1] : "";
+          stdout.write(
+            [
+              "oa-bus 0.291.0",
+              "→  Open this URL on any machine:",
+              `   ${instOrigin}/bus/approve`,
+              "   │  AB12-CD34  │  Your code. Type it on the approval page.",
+            ].join("\n"),
+          );
+        }
+        proc.emit("close", 0);
+      });
+      return proc;
+    });
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker,
+      fetch: vi.fn(
+        async () =>
+          new Response('p.version==="0.291.0"&&p.integrity==="sha512-XYZ=="', {
+            status: 200,
+          }),
+      ),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-ba",
+      tmp,
+      receiptBase,
+      log: (l) => lines.push(l),
+      memberState,
+      memberSession,
+      approveBus,
+    };
+
+    // Case 1: --people=2 --bus --bus-as=person2 pairs under person2's signed-in session.
+    expect(
+      await main(
+        ["--slug", "t-ba2", "--people=2", "--bus", "--bus-as=person2"],
+        deps,
+      ),
+    ).toBe(0);
+    expect(memberState).not.toHaveBeenCalled();
+    expect(approveBus).toHaveBeenLastCalledWith(
+      "t-ba2",
+      "ibas00001234",
+      "plain-hk-ba",
+      "AB12-CD34",
+      deps.fetch,
+      undefined,
+      {
+        expectedEmail: "agent-member+2@oa-redline-a.fyi",
+        expectedRole: "member",
+        sessionCookie: "secret-p2-cookie",
+      },
+    );
+    expect(lines[0]).not.toContain("secret-p1-cookie");
+    expect(lines[0]).not.toContain("secret-p2-cookie");
+    const receipt2 = readFileSync(join(receiptBase, "t-ba2.json"), "utf8");
+    expect(receipt2).not.toContain("secret-p1-cookie");
+    expect(receipt2).not.toContain("secret-p2-cookie");
+    expect(JSON.parse(lines[0] ?? "{}")).toMatchObject({
+      slug: "t-ba2",
+      bus: {
+        ...busNames("t-ba2"),
+        image: "oa-staging-bus:0.291.0",
+        version: "0.291.0",
+        as: "person2",
+        email: "agent-member+2@oa-redline-a.fyi",
+      },
+    });
+    expect(await main(["--slug", "t-ba2", "--delete"], deps)).toBe(0);
+
+    // Case 2: --bus --bus-as=person1 with default --people=1 uses memberSession (not memberState).
+    expect(
+      await main(["--slug", "t-ba1", "--bus", "--bus-as=person1"], deps),
+    ).toBe(0);
+    expect(memberState).not.toHaveBeenCalled();
+    expect(approveBus).toHaveBeenLastCalledWith(
+      "t-ba1",
+      "ibas00001234",
+      "plain-hk-ba",
+      "AB12-CD34",
+      deps.fetch,
+      undefined,
+      {
+        expectedEmail: "agent-member@oa-redline-a.fyi",
+        expectedRole: "member",
+        sessionCookie: "secret-p1-cookie",
+      },
+    );
+    expect(JSON.parse(lines[2] ?? "{}")).toMatchObject({
+      slug: "t-ba1",
+      bus: {
+        ...busNames("t-ba1"),
+        as: "person1",
+        email: "agent-member@oa-redline-a.fyi",
+      },
+    });
+    expect(await main(["--slug", "t-ba1", "--delete"], deps)).toBe(0);
+
+    // Case 3: --role=admin --people=2 --bus --bus-as=person2 pairs under person2 (member), not ownerCookie!
+    expect(
+      await main(
+        [
+          "--slug",
+          "t-ba3",
+          "--role=admin",
+          "--people=2",
+          "--bus",
+          "--bus-as=person2",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(approveBus).toHaveBeenLastCalledWith(
+      "t-ba3",
+      "ibas00001234",
+      "plain-hk-ba",
+      "AB12-CD34",
+      deps.fetch,
+      undefined,
+      {
+        expectedEmail: "agent-member@oa-redline-a.fyi",
+        expectedRole: "member",
+        sessionCookie: "secret-member-cookie",
+      },
+    );
+    expect(lines[4]).not.toContain("secret-owner-cookie");
+    expect(lines[4]).not.toContain("secret-member-cookie");
+    expect(JSON.parse(lines[4] ?? "{}")).toMatchObject({
+      slug: "t-ba3",
+      role: "admin",
+      bus: {
+        ...busNames("t-ba3"),
+        as: "person2",
+        email: "agent-member@oa-redline-a.fyi",
+      },
+    });
+    expect(await main(["--slug", "t-ba3", "--delete"], deps)).toBe(0);
+  });
 });

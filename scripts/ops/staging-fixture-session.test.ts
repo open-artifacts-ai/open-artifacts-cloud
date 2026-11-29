@@ -281,6 +281,7 @@ it("signs in 2 real members through separate browser contexts and writes two dis
       email: FIXTURE_SECOND_MEMBER_EMAIL,
       role: "member",
     });
+    expect(res.personCookies).toEqual(["sess-member-1", "sess-member-2"]);
     expect(res.storageState).toBe(res.people?.[0]?.storageState);
     expect(res.people?.[0]?.storageState).not.toBe(
       res.people?.[1]?.storageState,
@@ -512,6 +513,7 @@ it("invites admin (+ optional member) via real owner email-code login and POST /
     expect(contextsClosed).toEqual([1, 2, 3]);
     expect(browserClose).toHaveBeenCalledTimes(1);
     expect(res.ownerCookie).toBe("sess-owner");
+    expect(res.personCookies).toEqual(["sess-admin", "sess-member"]);
     expect(res.people).toHaveLength(2);
     expect(res.people?.[0]).toMatchObject({
       email: FIXTURE_ADMIN_EMAIL,
@@ -721,4 +723,176 @@ it("reuses ownerCookie in approveFixtureBusInBrowser without a second owner OTP,
       { ownerCookie: "admin-sess" },
     ),
   ).rejects.toThrow("staging owner identity mismatch");
+});
+
+it("approves bus as a signed-in member/admin via sessionCookie without a second OTP and validates approver identity", async () => {
+  const host = "t-busas.open-artifacts-staging.app";
+  const origin = `https://${host}`;
+  const visited: string[] = [];
+  const addedCookies: unknown[] = [];
+  const fetcher = vi.fn(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url === `${origin}/healthz`)
+        return Response.json({
+          ok: true,
+          testHooks: true,
+          installId: "ibusas001234",
+        });
+      if (url === `${origin}/api/v1/me`) {
+        const val = (headers.get("cookie") ?? "").replace(`${COOKIE}=`, "");
+        const ident =
+          val === "p2-sess"
+            ? { email: FIXTURE_SECOND_MEMBER_EMAIL, role: "member" }
+            : val === "adm-sess"
+              ? { email: FIXTURE_ADMIN_EMAIL, role: "admin" }
+              : { email: EMAIL, role: "member" };
+        return Response.json({
+          user: ident,
+          auth: { expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  );
+  const launch = vi.fn(async () => ({
+    close: vi.fn(async () => {}),
+    newContext: vi.fn(async () => ({
+      addCookies: vi.fn(async (cookies: unknown[]) => {
+        addedCookies.push(...cookies);
+      }),
+      newPage: vi.fn(async () => ({
+        mainFrame: () => ({}),
+        route: vi.fn(async () => {}),
+        goto: vi.fn(async (u: string) => {
+          visited.push(u);
+        }),
+        locator: () => ({
+          fill: vi.fn(async () => {}),
+          waitFor: vi.fn(async () => {}),
+          click: vi.fn(async () => {}),
+        }),
+        getByRole: () => ({
+          click: vi.fn(async () => {}),
+          waitFor: vi.fn(async () => {}),
+        }),
+      })),
+    })),
+  }));
+
+  await approveFixtureBusInBrowser(
+    "t-busas",
+    "ibusas001234",
+    "hk",
+    "AB12-CD34",
+    fetcher,
+    launch as never,
+    {
+      sessionCookie: "p2-sess",
+      expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+      expectedRole: "member",
+    },
+  );
+  expect(visited).toEqual([`${origin}/bus/approve`]);
+  expect(addedCookies).toEqual([
+    expect.objectContaining({
+      name: COOKIE,
+      value: "p2-sess",
+      domain: host,
+      httpOnly: true,
+      secure: true,
+    }),
+  ]);
+
+  await approveFixtureBusInBrowser(
+    "t-busas",
+    "ibusas001234",
+    "hk",
+    "CD34-EF56",
+    fetcher,
+    launch as never,
+    {
+      sessionCookie: "adm-sess",
+      expectedEmail: FIXTURE_ADMIN_EMAIL,
+      expectedRole: "admin",
+    },
+  );
+
+  // Refuses mismatched member cookie on /api/v1/me readback.
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      fetcher,
+      launch as never,
+      {
+        sessionCookie: "p1-sess",
+        expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+        expectedRole: "member",
+      },
+    ),
+  ).rejects.toThrow("staging member identity mismatch");
+
+  // Refuses invalid option combinations before any network call.
+  const noFetch = vi.fn();
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      launch as never,
+      { ownerCookie: "a", sessionCookie: "b" },
+    ),
+  ).rejects.toThrow("not both");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      launch as never,
+      {
+        ownerCookie: "a",
+        expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+        expectedRole: "member",
+      },
+    ),
+  ).rejects.toThrow("ownerCookie");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      launch as never,
+      {
+        sessionCookie: "p2-sess",
+        expectedEmail: "stranger@example.com",
+        expectedRole: "member",
+      },
+    ),
+  ).rejects.toThrow("fixture account email");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      launch as never,
+      {
+        sessionCookie: "p2-sess",
+        expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+        expectedRole: "owner",
+      },
+    ),
+  ).rejects.toThrow("email/role mismatch");
+  expect(noFetch).not.toHaveBeenCalled();
 });
