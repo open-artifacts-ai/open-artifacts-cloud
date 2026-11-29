@@ -580,7 +580,12 @@ describe("pin-bump.yml", () => {
       "workflow_dispatch",
       "push",
       "workflow_run",
+      "pull_request_target",
     ]);
+    expect(w.on.pull_request_target).toEqual({
+      branches: ["main"],
+      types: ["dequeued"],
+    });
     expect(w.on.schedule).toBeUndefined();
     expect(text).not.toMatch(/\bcron:/);
     // a pin PR merging, or land moving main, changes PUBLIC_PIN on main
@@ -995,10 +1000,10 @@ describe("pin-bump.yml", () => {
     });
   });
 
-  it("is three jobs, in order", () => {
-    expect(Object.keys(jobs)).toEqual(["prepare", "open", "report"]);
+  it("isolates recovery from pin creation", () => {
+    expect(Object.keys(jobs)).toEqual(["prepare", "open", "recover", "report"]);
     expect(jobs.open.needs).toBe("prepare");
-    expect(jobs.report.needs).toEqual(["prepare", "open"]);
+    expect(jobs.report.needs).toEqual(["prepare", "open", "recover"]);
   });
 
   it("grants nothing wide, one run at a time", () => {
@@ -1263,7 +1268,7 @@ describe("pin-bump.yml", () => {
       expect(l.env.LAND_BOT).toBe("${{ steps.app.outputs.app-slug }}[bot]");
     });
 
-    it("only open and land see the App token", () => {
+    it("only trusted open, recovery and land jobs see the App token", () => {
       // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
       const tokened = (js: any) =>
         Object.entries(js)
@@ -1274,7 +1279,9 @@ describe("pin-bump.yml", () => {
             ),
           )
           .map(([k]) => k);
-      expect(tokened(jobs)).toEqual(["open"]);
+      expect(tokened(jobs)).toEqual(["open", "recover"]);
+      expect(jobs.recover.environment).toBe("release-app");
+      expect(stepsOf("recover")[0].with?.ref).toBe("refs/heads/main");
       expect(tokened(landJobs)).toEqual(["land"]);
       expect(jobs.open.environment).toBe("release-app");
     });
@@ -1347,7 +1354,9 @@ describe("pin-bump.yml", () => {
   describe("report", () => {
     const rep = stepsOf("report");
     it("has no checkout and no action, and runs whatever the others did", () => {
-      expect(rep).toHaveLength(1);
+      expect(rep).toHaveLength(2);
+      expect(rep[1].run).toContain("Hosted release blocked: pin $TAG");
+      expect(rep[1].run.trim()).toMatch(/exit 1$/);
       expect(rep[0].uses).toBeUndefined();
       expect(jobs.report.if).toContain("always()");
       // a job past its timeout is reported as cancelled: report must still run
@@ -1414,6 +1423,7 @@ describe("pin-bump.yml", () => {
       `#!/usr/bin/env bash
 echo "$*" >> "${log}"
 case "$1 $2" in
+  "api --paginate") echo "$FAKE_ISSUES" ;;
   "issue list") printf '%s' "\${FAKE_OPEN:-}" ;;
   "label list") printf '%s' "\${FAKE_LABELS:-}" ;;
 esac
@@ -1435,6 +1445,44 @@ esac
       expect(r.status, r.stderr).toBe(0);
       return readFileSync(log, "utf8").trim().split("\n");
     };
+
+    it("creates or reopens one exact blocker and fails the run both times", () => {
+      const tag = "v0.286.0";
+      const job =
+        "https://github.com/" +
+        REPO +
+        "/actions/runs/46246936352/job/141296087526";
+      for (const issues of [
+        [],
+        [
+          {
+            number: 31,
+            title: "Hosted release blocked: pin " + tag,
+            state: "closed",
+          },
+        ],
+      ]) {
+        writeFileSync(log, "");
+        const result = spawnSync("bash", ["-c", rep[1].run], {
+          encoding: "utf8",
+          env: {
+            PATH: bin + ":" + process.env.PATH,
+            GITHUB_REPOSITORY: REPO,
+            TAG: tag,
+            JOB: job,
+            FAKE_ISSUES: JSON.stringify(issues),
+          },
+        });
+        expect(result.status, result.stderr).toBe(1);
+        const writes = readFileSync(log, "utf8").trim().split("\n").slice(1);
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toContain(
+          issues.length ? "issues/31 -f state=open" : "issue create",
+        );
+        expect(writes[0]).toContain(job);
+        expect(writes[0]).not.toContain("@");
+      }
+    });
 
     it("red opens one blocker issue titled 'pin-bump failed' with the run URL", () => {
       const calls = run("failure", { FAKE_LABELS: "blocker\nbug" });
