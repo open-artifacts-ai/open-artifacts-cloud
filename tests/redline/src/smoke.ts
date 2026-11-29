@@ -55,7 +55,7 @@ export const SMOKE_CASES = {
   "smoke/fresh.test.ts": [
     `${F}create: the release under test is listed and installable, then a brand-new install reaches done at it`,
     `${F}health: the shared health check, its content address is the content app's, and the inventory maps both addresses to it`,
-    `${F}isolation canary: its PAT and its test login session work there and are refused at rl-a`,
+    `${F}identity: its PAT and test login session work on the issuing install`,
   ],
   "smoke/standing.test.ts": [
     `${S}health: the shared health check`,
@@ -200,7 +200,7 @@ export const SMOKE_ROWS: readonly SmokeRow[] = [
 export const SMOKE_ADDED: readonly SmokeRow[] = [
   {
     page: "Isolation canary, token and login-session parts (was nightly: guard 'who am I' with a token and with a cookie)",
-    where: fc[2],
+    where: `${fc[2]} (issuing fixture only). Cross-install refusal is checked offline in apps/server/test/redline.foreign-credential.test.ts; the smoke does not measure it live.`,
   },
 ];
 
@@ -893,15 +893,10 @@ export async function freshCreds(
 /** The fresh install's test domain: every staging test install's. */
 export const FRESH_TEST_DOMAIN = STAGING_TEST_DOMAIN;
 
-/**
- * The isolation canary: the fresh install's PAT and a test login session made
- * there both work there (200) and are refused at rl-a. A provisioning bug
- * that reused another install's database or SESSION_SECRET would let one in.
- */
-export async function canary(
+/** Check both identities on the fixture that issued their credentials. */
+export async function checkFreshIdentity(
   f: Fresh,
   c: FreshCreds,
-  rlA: { app: string },
 ): Promise<void> {
   const cookie = await hookSession(
     f.app,
@@ -918,13 +913,6 @@ export async function canary(
     if (own.status !== 200)
       throw new Error(
         `the fresh install's ${what} at itself: ${describeRes(own, ob)}`,
-      );
-    const at = await req(`${rlA.app}/api/v1/me`, { headers: h });
-    const ab = await readBody(at);
-    const bad = refusalProblem(at.status, at.headers.getSetCookie());
-    if (bad)
-      throw new Error(
-        `BREACH: the fresh install's ${what} at rl-a ${bad} (${describeRes(at, ab)})`,
       );
   }
 }

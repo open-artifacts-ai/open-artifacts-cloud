@@ -83,13 +83,7 @@ describe("redline-staging.yml", () => {
     });
     expect(w.on.workflow_dispatch.inputs.tag.required).toBe(true);
     expect(w.permissions).toEqual({ contents: "read" });
-    expect(Object.keys(w.jobs)).toEqual([
-      "preempt",
-      "rl-a-check",
-      "platform-tags",
-      "t19",
-      "redline",
-    ]);
+    expect(Object.keys(w.jobs)).toEqual(["platform-tags", "t19", "redline"]);
     expect(job.environment).toBe("redline-staging");
     // `actions: read` is for the t19 hand-off (this run's artifacts and jobs).
     expect(job.permissions).toEqual({
@@ -98,25 +92,20 @@ describe("redline-staging.yml", () => {
       actions: "read",
     });
     expect(job["timeout-minutes"]).toBe(150);
-    // Gates queue on `redline`; the nightly's call (suite: full) has its own
-    // group, so a gate never waits behind it (cloud #264 step 2).
     expect(w.concurrency).toEqual({
-      group:
-        "${{ inputs.suite == 'full' && 'redline-nightly-suite' || 'redline' }}",
+      group: "redline",
       "cancel-in-progress": false,
     });
   });
 
   it("refuses to start on a stale Worker: platform-tags (main's script, the staging deploy token) runs first (#1040)", () => {
     const pt = w.jobs["platform-tags"];
-    expect(job.needs).toEqual(["rl-a-check", "platform-tags"]);
+    expect(job.needs).toBe("platform-tags");
     expect(t19Job.needs).toBe("platform-tags");
     expect(pt["runs-on"]).toBe("ubuntu-latest");
     expect(pt.environment).toBe("hosted-staging-deploy");
     expect(pt.permissions).toEqual({ contents: "read" });
-    // After the preempt job only (cloud #264 step 2), which always runs.
-    expect(pt.needs).toBe("preempt");
-    expect(pt.if).toBeUndefined();
+    expect(pt.needs).toBeUndefined();
     expect(pt["timeout-minutes"]).toBeLessThanOrEqual(10);
     // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
     const all: Record<string, any>[] = pt.steps;
@@ -552,12 +541,9 @@ describe("redline-staging.yml", () => {
     const both = { live: "x", smoke: "y" };
 
     it("a gate run (no suite input) runs the smoke; the nightly's full runs the long suite", () => {
-      expect(suite().env.SUITE).toBe("${{ inputs.suite }}");
-      expect(w.on.workflow_call.inputs.suite).toEqual({
-        type: "string",
-        required: false,
-        default: "smoke",
-      });
+      expect(suite().env.SUITE).toBe(
+        "${{ inputs.t19_full && 'full' || 'smoke' }}",
+      );
       // A gate dispatch can't pick the suite.
       expect(w.on.workflow_dispatch.inputs.suite).toBeUndefined();
       expect(go("", both).stdout.trim()).toBe(
@@ -590,10 +576,10 @@ describe("redline-staging.yml", () => {
     it("a gate brings up, checks and revokes rl-a only; the nightly both (REDLINE_SIDES)", () => {
       for (const id of ["bringup", "staged"])
         expect(named(id).env.REDLINE_SIDES, id).toBe(
-          "${{ inputs.suite == 'full' && 'ab' || 'a' }}",
+          "${{ inputs.t19_full && 'ab' || 'a' }}",
         );
       expect(named("Revoke this run's R26 credentials").env.REDLINE_SIDES).toBe(
-        "${{ inputs.suite == 'full' && 'ab' || 'a' }}",
+        "${{ inputs.t19_full && 'ab' || 'a' }}",
       );
       // The run commands stay the tag contract's: an older tag ignores the
       // variable and does both, as its long suite needs.
@@ -605,7 +591,7 @@ describe("redline-staging.yml", () => {
     it("every run starts the leftover sweep after the OIDC mint, in the background and never failing", () => {
       const sw = named("smoke-sweep");
       expect(sw["continue-on-error"]).toBe(true);
-      expect(sw.if).toBeUndefined();
+      expect(sw.if).toBe("${{ !inputs.t19_full }}");
       expect(sw.run).toContain("pnpm --filter @oa/redline smoke sweep-start");
       expect(sw.run).toContain(
         "jq -e '.scripts.smoke' tests/redline/package.json",
@@ -618,7 +604,9 @@ describe("redline-staging.yml", () => {
     it("the smoke's purge report runs always after the revoke, never fails the run, and its dir is removed", () => {
       const p = named("smoke-purge");
       expect(p["continue-on-error"]).toBe(true);
-      expect(p.if).toBe("always() && steps.mint.outcome == 'success'");
+      expect(p.if).toBe(
+        "always() && !inputs.t19_full && steps.mint.outcome == 'success'",
+      );
       // It waits for nothing: the purge and sweep never hold the gate.
       expect(p.run).toContain("pnpm --filter @oa/redline smoke purge-report");
       expect(p.run).not.toContain("purge-wait");
@@ -628,136 +616,6 @@ describe("redline-staging.yml", () => {
       expect(named("Remove the secret files").run).toContain(
         '"$RUNNER_TEMP/redline-smoke"',
       );
-    });
-  });
-
-  describe("a gate preempts the nightly (cloud #264 step 2)", () => {
-    const pj = () => w.jobs.preempt;
-    const gateStep = () => pick(pj().steps, "gate");
-    const isGate = (env: Record<string, string>) => {
-      const d = mkdtempSync(join(tmpdir(), "rl-preempt-"));
-      const out = join(d, "out");
-      writeFileSync(out, "");
-      const r = runBash(String(gateStep().run), { ...env, GITHUB_OUTPUT: out });
-      const got = readFileSync(out, "utf8").trim();
-      rmSync(d, { recursive: true, force: true });
-      expect(r.status).toBe(0);
-      return got;
-    };
-    const REPO = "open-artifacts-ai/open-artifacts-cloud";
-    const gate = {
-      EVENT: "workflow_dispatch",
-      REF: "refs/heads/main",
-      REPO,
-      WORKFLOW_REF: `${REPO}/.github/workflows/redline-staging.yml@refs/heads/main`,
-    };
-
-    it("runs first, in every run, holding actions: write alone of this file's jobs", () => {
-      expect(Object.keys(w.jobs)[0]).toBe("preempt");
-      expect(pj().permissions).toEqual({ contents: "read", actions: "write" });
-      expect(pj().needs).toBeUndefined();
-      expect(pj().if).toBeUndefined();
-      expect(pj().environment).toBeUndefined();
-      expect(pj()["timeout-minutes"]).toBeLessThanOrEqual(50);
-      for (const [name, j] of Object.entries(w.jobs) as [string, any][])
-        if (name !== "preempt")
-          expect(j.permissions?.actions ?? "none", name).not.toBe("write");
-      expect(JSON.stringify(pj())).not.toContain("secrets.");
-    });
-
-    it("does anything only in a release gate: every step after the check is gated on it", () => {
-      const [first, ...after] = pj().steps as Record<string, any>[];
-      expect(first?.id).toBe("gate");
-      for (const st of after)
-        expect(st.if, st.name ?? st.uses).toBe(
-          "steps.gate.outputs.gate == 'true'",
-        );
-      const cancel = pick(
-        pj().steps,
-        "Cancel a running nightly (waits for nothing)",
-      );
-      expect(cancel.run).toBe(
-        'node --experimental-strip-types --no-warnings scripts/ci/redline-preempt.ts cancel --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID"',
-      );
-      expect(cancel.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
-      expect(gateStep().env).toEqual({
-        EVENT: "${{ github.event_name }}",
-        REF: "${{ github.ref }}",
-        REPO: "${{ github.repository }}",
-        WORKFLOW_REF: "${{ github.workflow_ref }}",
-      });
-    });
-
-    it("a gate is a dispatch of this file on main in this repository; a called run, another branch or a fork is not", () => {
-      expect(isGate(gate)).toBe("gate=true");
-      for (const bad of [
-        // The nightly's call and the dry run's: github.workflow_ref is the caller's.
-        {
-          WORKFLOW_REF: `${REPO}/.github/workflows/redline-nightly.yml@refs/heads/main`,
-        },
-        {
-          WORKFLOW_REF: `${REPO}/.github/workflows/t19-dry-run.yml@refs/heads/main`,
-        },
-        { EVENT: "schedule" },
-        {
-          REF: "refs/heads/pl/x",
-          WORKFLOW_REF: `${REPO}/.github/workflows/redline-staging.yml@refs/heads/pl/x`,
-        },
-        {
-          REPO: "someone/open-artifacts-cloud",
-          WORKFLOW_REF:
-            "someone/open-artifacts-cloud/.github/workflows/redline-staging.yml@refs/heads/main",
-        },
-      ])
-        expect(isGate({ ...gate, ...bad }), JSON.stringify(bad)).toBe(
-          "gate=false",
-        );
-    });
-
-    it("platform-tags, and so everything else, starts only after it", () => {
-      expect(w.jobs["platform-tags"].needs).toBe("preempt");
-      expect(job.needs).toEqual(["rl-a-check", "platform-tags"]);
-      expect(t19Job.needs).toBe("platform-tags");
-    });
-
-    it("GitHub does the waiting: rl-a-check and redline share the rl-a job group, a gate's entry cancels the nightly's", () => {
-      const group = {
-        group: "rl-a",
-        "cancel-in-progress": "${{ inputs.suite != 'full' }}",
-      };
-      const check = w.jobs["rl-a-check"];
-      expect(check.concurrency).toEqual(group);
-      expect(job.concurrency).toEqual(group);
-      // Gates queue on the workflow's own group, so a gate's cancel in rl-a
-      // can only meet a nightly (its call sits in another workflow group).
-      expect(w.concurrency.group).toContain("'redline'");
-      expect(check.needs).toBe("preempt");
-      expect(check.permissions).toEqual({ contents: "read", actions: "read" });
-      expect(check.outputs).toEqual({
-        reset: "${{ steps.check.outputs.reset }}",
-      });
-      const c = pick(check.steps, "check");
-      expect(c.run).toBe(
-        'node --experimental-strip-types --no-warnings scripts/ci/redline-preempt.ts check --repo "$GITHUB_REPOSITORY" --runs "$RUNS"',
-      );
-      expect(c.env.RUNS).toBe("${{ needs.preempt.outputs.runs }}");
-      for (const st of check.steps as Record<string, any>[])
-        expect(st.if).toBe("needs.preempt.outputs.runs != ''");
-      expect(pj().outputs).toEqual({
-        runs: "${{ steps.preempt-run.outputs.runs }}",
-      });
-      expect(pj()["timeout-minutes"]).toBeLessThanOrEqual(5);
-      // Nothing in the workflow waits on the nightly with a loop of its own.
-      expect(JSON.stringify(pj())).not.toMatch(/sleep|until /);
-    });
-
-    it("a preempted nightly's unrevoked rl-a is revoked before the bring-up", () => {
-      const r = named("reset-rl-a");
-      expect(r.if).toBe("needs.rl-a-check.outputs.reset == 'true'");
-      expect(r.run).toBe("pnpm --filter @oa/redline provisioning revoke");
-      expect(r.env).toEqual({ REDLINE_SIDES: "a" });
-      expect(steps.indexOf(r)).toBeGreaterThan(steps.indexOf(named("mint")));
-      expect(steps.indexOf(r)).toBe(steps.indexOf(named("bringup")) - 1);
     });
   });
 
@@ -819,7 +677,7 @@ describe("redline-staging.yml", () => {
       );
       // Neither job waits for the other through `needs`: they overlap.
       expect(t19Job.needs).toBe("platform-tags");
-      expect(job.needs).toEqual(["rl-a-check", "platform-tags"]);
+      expect(job.needs).toBe("platform-tags");
       // The workflow no longer records a deviation from 4.4, and T19's shell
       // has nothing to unset.
       expect(text).not.toContain("Deviation from 4.4");
@@ -864,7 +722,7 @@ describe("redline-staging.yml", () => {
       expect(t19Steps[0]?.run).toBe(rest[0]?.run);
       expect(t19Steps[1]?.uses).toMatch(/^actions\/checkout@/);
       expect(t19Steps[1]?.with).toEqual(rest[1]?.with);
-      expect(t19Steps[2]).toEqual(rest[2]);
+      expect(t19Steps[2]).toEqual(rest[3]);
     });
 
     it("keeps the pin: T19_EXPECT_VERSION is the staged version.txt handed over with the key, and no file or an empty one stops it (#1251)", () => {
@@ -1633,26 +1491,15 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         "utf8",
       );
       const nw = parse(nightly) as Record<string, any>;
-      // actions: write only for the callee's preempt job (cloud #264 step 2).
       expect(nw.jobs.redline.permissions).toEqual({
         contents: "read",
         "id-token": "write",
-        actions: "write",
+        actions: "read",
       });
       // A called job's permissions can't exceed its caller's.
-      const rank = (v: unknown) => ["none", "read", "write"].indexOf(String(v));
-      for (const j of [
-        w.jobs.preempt,
-        w.jobs["rl-a-check"],
-        w.jobs["platform-tags"],
-        job,
-        t19Job,
-      ])
+      for (const j of [job, t19Job])
         for (const [k, v] of Object.entries(j.permissions as object))
-          expect(
-            rank(nw.jobs.redline.permissions[k]),
-            k,
-          ).toBeGreaterThanOrEqual(rank(v));
+          expect(nw.jobs.redline.permissions[k], k).toBe(v);
     });
   });
 
@@ -1677,7 +1524,6 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       at((s) => s.name === "Set the targets"),
       at((s) => s.id === "mint"),
       at((s) => s.id === "smoke-sweep"),
-      at((s) => s.id === "reset-rl-a"),
       at((s) => s.id === "bringup"),
       at((s) => s.id === "staged"),
       at((s) => s.id === "t19-key"),
@@ -2064,7 +1910,7 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     expect(j.permissions).toEqual({
       contents: "read",
       "id-token": "write",
-      actions: "write",
+      actions: "read",
     });
     expect(j.with).toEqual({
       tag: "${{ inputs.tag }}",
@@ -2250,11 +2096,7 @@ describe("t19 gate tier", () => {
       default: false,
     });
     expect(Object.keys(w.on.workflow_dispatch.inputs)).toEqual(["tag"]);
-    // Only the T19 step reads it.
-    const users = [...text.matchAll(/inputs\.t19_full/g)].length;
-    expect(users).toBe(
-      (JSON.stringify(step).match(/inputs\.t19_full/g) ?? []).length,
-    );
+    expect(step.env.T19_FULL).toBe("${{ inputs.t19_full }}");
     expect(String(step.run)).not.toContain("${{");
   });
 
@@ -2277,12 +2119,13 @@ describe("t19 gate tier", () => {
       expect(src, f).not.toContain("redline-nightly");
       expect(src, f).not.toContain("t19_full");
     }
-    // It reports through its own blocker issue. Its call has its own
-    // concurrency group (suite: full), and a gate run cancels it first, so
-    // they never overlap on rl-a (cloud #264 step 2).
+    // It reports through its own blocker issue and shares the callee's
+    // `redline` concurrency group with a gate run, so they never overlap.
     expect(nightly.jobs.report).toBeDefined();
-    expect(nightly.jobs.redline.with.suite).toBe("full");
-    expect(w.concurrency.group).toContain("inputs.suite == 'full'");
+    expect(w.concurrency).toEqual({
+      group: "redline",
+      "cancel-in-progress": false,
+    });
   });
 
   it("keeps the secret handling: the scrub, the scan and the deep scan still run on every selection", () => {

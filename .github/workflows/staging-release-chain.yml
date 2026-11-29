@@ -3,8 +3,9 @@
 #   hosted-release -> hosted-publish (the staging copy)
 #   hosted-release -> THIS: deploy-hosted-platform (env staging, the
 #     workflow's default targets), beside the copy
-#   copy and deploy both green -> THIS: redline-staging (short smoke gate)
-#     -> prod-release-chain.yml (prod copies, then deploys on completion)
+#   copy and deploy both green -> THIS: redline-staging (the gate)
+#     -> prod-release-chain.yml (prod copies, then deploys, each step on the
+#        previous step's event)
 # Step 4: the staging deploy starts beside the staging copy, not after it,
 # and the gate starts from whichever of the two ends last, only once both
 # succeeded for the tag. A failed copy or deploy never starts the gate, so
@@ -38,9 +39,8 @@
 # a workflow_dispatch run, the event prod-release-chain and
 # staging-first-gate.sh read.
 # The red-line nightly yields to candidates (it skips while any red-line run is
-# going), and a nightly already running never holds the gate: the gate cancels
-# it and waits for its cleanup (redline-staging.yml `preempt`, cloud #264 step
-# 2). A second dispatch still replaces a waiting gate.
+# going), but a nightly already running holds the `redline` group, so the gate
+# waits for it (up to about 150 min), and a second dispatch replaces a waiting one.
 name: staging-release-chain
 
 on:

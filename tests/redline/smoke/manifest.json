@@ -10,7 +10,7 @@
     },
     {
       "file": "smoke/fresh.test.ts",
-      "name": "fresh install > isolation canary: its PAT and its test login session work there and are refused at rl-a"
+      "name": "fresh install > identity: its PAT and test login session work on the issuing install"
     },
     {
       "file": "smoke/standing.test.ts",
