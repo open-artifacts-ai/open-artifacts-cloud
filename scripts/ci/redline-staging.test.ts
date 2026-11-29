@@ -357,9 +357,12 @@ describe("redline-staging.yml", () => {
     // The CLOUD tag goes to _cloud; the overlay action puts it on the public
     // tree at the tag's PUBLIC_PIN and refuses anything but exactly the tag.
     expect(rest[1]?.with?.path).toBe("_cloud");
-    expect(rest[2]?.uses).toBe("./_cloud/.github/actions/overlay");
+    expect(rest[2]).toBe(
+      named("Check tagged suite keeps credential tests off production"),
+    );
+    expect(rest[3]?.uses).toBe("./_cloud/.github/actions/overlay");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(rest[2]?.with).toEqual({ "exact-tag": "${{ inputs.tag }}" });
+    expect(rest[3]?.with).toEqual({ "exact-tag": "${{ inputs.tag }}" });
     // Nothing else may check out a different ref, and the deploy logic stays
     // main's: platform-tags keeps its own checkout of the workflow's commit.
     expect(text.match(/refs\/tags\//g)).toHaveLength(2);
@@ -382,6 +385,31 @@ describe("redline-staging.yml", () => {
       const r = go("v0.82.0", ref);
       expect(r.status).toBe(1);
       expect(r.stdout).toContain("dispatch redline-staging on main");
+    }
+  });
+
+  it("refuses an older tag with any live production credential leg before overlay", () => {
+    const root = mkdtempSync(join(tmpdir(), "rl-tagged-cases-"));
+    const dir = join(root, "_cloud/tests/redline/live");
+    mkdirSync(dir, { recursive: true });
+    try {
+      const step = named(
+        "Check tagged suite keeps credential tests off production",
+      );
+      for (const [name, status] of [
+        ["provisioning > P7: staging OIDC against prod", 1],
+        ["provisioning > P46: staging OIDC on prod", 1],
+        ["provisioning > P27: inventory: staging token on prod", 1],
+        ["provisioning > P27: staging inventory", 0],
+      ] as const) {
+        writeFileSync(
+          join(dir, "manifest.json"),
+          JSON.stringify({ cases: [{ name }] }),
+        );
+        expect(runBash(String(step.run), {}, root).status, name).toBe(status);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

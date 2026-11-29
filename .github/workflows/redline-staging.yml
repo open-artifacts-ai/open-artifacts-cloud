@@ -615,6 +615,17 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           path: _cloud
           persist-credentials: false
+      # Older tags still register authenticated production probes in the full
+      # suite. Refuse those tags before loading credentials or running bring-up.
+      - name: Check tagged suite keeps credential tests off production
+        run: |
+          node -e '
+            const { cases } = require("./_cloud/tests/redline/live/manifest.json");
+            if (cases.some(({ name }) => /^provisioning > (P7|P46):/.test(name) ||
+                (name.startsWith("provisioning > P27:") && name.includes("staging token on prod")))) {
+              throw new Error("This tag still registers live production credential tests");
+            }
+          '
       - uses: ./_cloud/.github/actions/overlay
         with:
           exact-tag: ${{ inputs.tag }}

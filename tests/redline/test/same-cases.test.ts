@@ -42,7 +42,19 @@ describe("the same cases", () => {
     const all = m.cases.map((c) => ({ file: c.file, name: c.name }));
     const key = (c: { file: string; name: string }) =>
       `${c.file}\u0000${c.name}`;
-    const mainStatic = main.manifest.filter((c) => c.file !== SURFACES_FILE);
+    const mainStatic = main.manifest
+      .filter(
+        (c) =>
+          c.file !== SURFACES_FILE && !/^provisioning > (P7|P46):/.test(c.name),
+      )
+      .map((c) =>
+        c.name.startsWith("provisioning > P27:")
+          ? {
+              ...c,
+              name: "provisioning > P27: staging inventory: no token or wrong audience gets 404; correct token gets 200",
+            }
+          : c,
+      );
     const added = new Set(CASES_ADDED_SINCE_1730.map(key));
     const base = new Set(mainStatic.map(key));
     expect(main.manifest).toHaveLength(329);

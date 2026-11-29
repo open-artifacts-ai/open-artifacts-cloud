@@ -57,6 +57,8 @@ export type ProbeId = `P${number}`;
  */
 export const REMOVED_PROBES: Readonly<Partial<Record<ProbeId, string>>> =
   Object.freeze({
+    P7: "#483: production refuses staging credentials; offline coverage in apps/provisioning/test/oidc.test.ts",
+    P46: "#483: production refuses staging credentials; offline coverage in apps/provisioning/test/mcp-oidc.test.ts",
     P35: "#1260: a routeless Worker fetching rl-a /healthz; the runner can't stand in for it, so the case could only ever be unproven",
     P50: "#1078: the held-sweep snooze owner path, proved live once; covered by apps/server/test/directory.snooze.test.ts and the authz surface list (apps/server/test/authz/surfaces.ts)",
   });
@@ -1069,7 +1071,6 @@ export const CHAINS: readonly Chain[] = [
       "P4",
       "P5",
       "P6",
-      "P7",
       "P8",
       "P9",
       "P10",
@@ -1093,7 +1094,6 @@ export const CHAINS: readonly Chain[] = [
       "P42",
       "P44",
       "P43",
-      "P46",
       "P47",
       "P48",
       "P25",
@@ -1768,15 +1768,6 @@ export const PROBES: readonly Probe[] = [
         ["alg none", none],
       ] as const)
         expect(await run.v1("/me", { auth: { bearer } }), 401, `P6 ${what}`);
-      return pass();
-    },
-  },
-  {
-    id: "P7",
-    title: "staging OIDC against prod /v1/me: 401",
-    run: async (run) => {
-      if (!(await prodLive(run))) return na(PRE_PROD_REASON);
-      expect(await run.v1("/me", { host: "prodApi" }), 401, "P7");
       return pass();
     },
   },
@@ -2736,20 +2727,9 @@ export const PROBES: readonly Probe[] = [
   {
     id: "P27",
     title:
-      "inventory: no token, wrong audience, staging token on prod: 404 each; correct 200",
+      "staging inventory: no token or wrong audience gets 404; correct token gets 200",
     run: async (run) => {
       await checkStagingInventory(run);
-      if (!run.c.prodInventory || !run.io.stgInventoryJwt)
-        return unproven(
-          "no prod inventory URL: the staging-token-on-prod leg did not run",
-        );
-      expect(
-        await run.raw(`${run.c.prodInventory}/installs`, {
-          auth: { bearer: await run.io.stgInventoryJwt() },
-        }),
-        404,
-        "P27 staging on prod",
-      );
       return pass();
     },
   },
@@ -3264,16 +3244,6 @@ export const PROBES: readonly Probe[] = [
         if (x !== want)
           throw new ProbeFail("P43 b=1: a sign-in link returns somewhere else");
       return pass(run.s.clientId ? undefined : "no client from P44");
-    },
-  },
-  {
-    id: "P46",
-    title: "staging OIDC on prod /mcp: 401",
-    run: async (run) => {
-      if (!(await prodLive(run))) return na(PRE_PROD_REASON);
-      const r = await mcp(run, "tools/list", {}, { host: "prodApi" });
-      if (r.status !== 401) throw new ProbeFail(`P46: ${desc(r)}`);
-      return pass();
     },
   },
   {
