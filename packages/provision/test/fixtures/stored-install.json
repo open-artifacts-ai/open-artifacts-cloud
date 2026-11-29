@@ -60,6 +60,11 @@
         "type": "plain_text"
       },
       {
+        "name": "AUDIT_TEAM_WINDOW_DAYS",
+        "text": "",
+        "type": "plain_text"
+      },
+      {
         "name": "EMBED_ORIGINS",
         "text": "",
         "type": "plain_text"
