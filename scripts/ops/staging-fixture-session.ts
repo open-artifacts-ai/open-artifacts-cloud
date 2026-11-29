@@ -18,6 +18,14 @@ export const FIXTURE_MEMBER_EMAILS = [
 ] as const;
 export const FIXTURE_ROLES = ["member", "admin"] as const;
 export type FixtureRole = (typeof FIXTURE_ROLES)[number];
+export const FIXTURE_BUS_ACTORS = ["owner", "person1", "person2"] as const;
+export type FixtureBusActor = (typeof FIXTURE_BUS_ACTORS)[number];
+const FIXTURE_APPROVER_EMAILS: readonly string[] = [
+  FIXTURE_OWNER_EMAIL,
+  EMAIL,
+  FIXTURE_ADMIN_EMAIL,
+  FIXTURE_SECOND_MEMBER_EMAIL,
+];
 
 export function fixturePeoplePlan(
   role: FixtureRole,
@@ -268,6 +276,8 @@ export type FixtureMemberSessionResult = {
   people?: FixturePersonSession[];
   mcpConfigs: string[];
   ownerCookie?: string;
+  /** Session cookie values parallel to `people`; never written to stdout or receipts. */
+  personCookies?: string[];
 };
 
 async function inviteFixturePerson(
@@ -509,6 +519,7 @@ export async function fixtureMemberSession(
     storageState,
     people,
     mcpConfigs,
+    personCookies: signedIn.map((s) => s.session.value),
     ...(ownerCookie === undefined ? {} : { ownerCookie }),
   };
 }
@@ -537,9 +548,21 @@ export async function fixtureMemberState(
   return storageState;
 }
 
+export type ApproveFixtureBusOptions = {
+  /** Reuse an already-verified owner session cookie (legacy shorthand). */
+  ownerCookie?: string;
+  /** Reuse an already-verified fixture session cookie (owner, person1, or person2). */
+  sessionCookie?: string;
+  /** Expected approver email (default FIXTURE_OWNER_EMAIL). */
+  expectedEmail?: string;
+  /** Expected approver role (default "owner"). */
+  expectedRole?: "owner" | FixtureRole;
+};
+
 /**
- * Signs in as the fixture's test owner through the real email-code browser UI
- * and approves a pending `oa-bus login` device code at `/bus/approve`.
+ * Signs in as a fixture account (default: test owner; or person1/person2 via
+ * `opts`) — reusing an already-verified session cookie when supplied — and
+ * approves a pending `oa-bus login` device code at `/bus/approve`.
  */
 export async function approveFixtureBusInBrowser(
   slug: string,
@@ -548,25 +571,56 @@ export async function approveFixtureBusInBrowser(
   userCode: string,
   fetcher: typeof fetch = fetch,
   launch: () => Promise<FixtureBrowser> = launchFixtureBrowser,
-  opts: { ownerCookie?: string } = {},
+  opts: ApproveFixtureBusOptions = {},
 ): Promise<void> {
   if (!USER_CODE_RE.test(userCode))
     throw new Error("expected an XXXX-XXXX bus approval code");
+  if (opts.ownerCookie !== undefined && opts.sessionCookie !== undefined)
+    throw new Error("pass either ownerCookie or sessionCookie, not both");
+  if (opts.ownerCookie !== undefined && opts.ownerCookie === "")
+    throw new Error("ownerCookie must be non-empty");
+  if (opts.sessionCookie !== undefined && opts.sessionCookie === "")
+    throw new Error("sessionCookie must be non-empty");
+  const expectedEmail = opts.expectedEmail ?? FIXTURE_OWNER_EMAIL;
+  const expectedRole = opts.expectedRole ?? "owner";
+  if (
+    opts.ownerCookie !== undefined &&
+    (expectedEmail !== FIXTURE_OWNER_EMAIL || expectedRole !== "owner")
+  )
+    throw new Error("ownerCookie is only valid for the fixture owner");
+  if (!FIXTURE_APPROVER_EMAILS.includes(expectedEmail))
+    throw new Error(
+      `expected a fixture account email on ${FIXTURE_TEST_DOMAIN}`,
+    );
+  if (
+    expectedRole !== "owner" &&
+    expectedRole !== "admin" &&
+    expectedRole !== "member"
+  )
+    throw new Error("expected owner, admin, or member role for bus approval");
+  if ((expectedEmail === FIXTURE_OWNER_EMAIL) !== (expectedRole === "owner"))
+    throw new Error("fixture bus approver email/role mismatch");
+  if (expectedRole !== "owner" && !opts.sessionCookie)
+    throw new Error(
+      `non-empty sessionCookie is required to approve bus as ${expectedRole}`,
+    );
+  const cookie = opts.sessionCookie ?? opts.ownerCookie;
   const host = fixtureHost(slug);
   const origin = `https://${host}`;
   await verifyFixtureHealth(host, installId, fetcher);
-  if (opts.ownerCookie) {
+  if (cookie) {
     const me = await fetcher(`${origin}/api/v1/me`, {
       redirect: "error",
-      headers: { cookie: `${COOKIE}=${opts.ownerCookie}` },
+      headers: { cookie: `${COOKIE}=${cookie}` },
     });
-    if (!me.ok) throw new Error(`fixture owner readback: HTTP ${me.status}`);
+    if (!me.ok)
+      throw new Error(`fixture ${expectedRole} readback: HTTP ${me.status}`);
     const { user, auth } = (await me.json()) as {
       user?: { email?: unknown; role?: unknown };
       auth?: { expiresAt?: unknown };
     };
-    if (user?.email !== FIXTURE_OWNER_EMAIL || user.role !== "owner")
-      throw new Error("staging owner identity mismatch");
+    if (user?.email !== expectedEmail || user.role !== expectedRole)
+      throw new Error(`staging ${expectedRole} identity mismatch`);
     if (
       typeof auth?.expiresAt !== "string" ||
       !(Date.parse(auth.expiresAt) > Date.now())
@@ -577,7 +631,7 @@ export async function approveFixtureBusInBrowser(
   try {
     const context = await browser.newContext({ serviceWorkers: "block" });
     const page = await context.newPage();
-    if (opts.ownerCookie) {
+    if (cookie) {
       await page.route("**/*", (route) => {
         const req = route.request();
         if (
@@ -591,7 +645,7 @@ export async function approveFixtureBusInBrowser(
       await context.addCookies([
         {
           name: COOKIE,
-          value: opts.ownerCookie,
+          value: cookie,
           domain: host,
           path: "/",
           httpOnly: true,
@@ -603,8 +657,8 @@ export async function approveFixtureBusInBrowser(
       await signInWithEmailCode(page, context, {
         host,
         origin,
-        email: FIXTURE_OWNER_EMAIL,
-        expectedRole: "owner",
+        email: expectedEmail,
+        expectedRole,
         hookKey,
         fetcher,
       });
