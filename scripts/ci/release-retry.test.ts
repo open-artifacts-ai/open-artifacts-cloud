@@ -1,4 +1,5 @@
 // cloud #264: a failed release-chain run has its failed jobs rerun, at most twice, one layer only.
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -202,14 +203,13 @@ describe("release-retry", () => {
     expect(steps).toHaveLength(1);
     const s = steps[0] as Step;
     expect(s.env?.GH_TOKEN).toBe("${{ github.token }}");
-    expect(s.run).toContain(
-      'gh issue comment 428 --repo "$REPO" --body "Gave up: $NAME ($TITLE) failed on attempt 3, $URL. Needs a person: find the cause in this run."',
-    );
     // No rerun, no wait, no checkout: it only says so.
     expect(s.run).not.toMatch(/gh run rerun|sleep/);
     expect(s.uses).toBeUndefined();
     // The event's own fields, through env, never interpolated into the script.
     expect(s.env).toMatchObject({
+      RUN_ID: "${{ github.event.workflow_run.id }}",
+      CREATED_AT: "${{ github.event.workflow_run.created_at }}",
       URL: "${{ github.event.workflow_run.html_url }}",
       NAME: "${{ github.event.workflow_run.name }}",
       TITLE: "${{ github.event.workflow_run.display_title }}",
@@ -258,5 +258,60 @@ describe("release-retry", () => {
         title: "deploy-hosted-platform prod v0.252.0",
       }),
     ).toBe(false);
+  });
+  it("posts once per exhausted source run across redelivery and refuses to post after a failed lookup", () => {
+    const step = wf.jobs.gave_up.steps[0];
+    expect(wf.concurrency).toEqual({
+      group: "release-retry-${{ github.event.workflow_run.id }}",
+      "cancel-in-progress": false,
+    });
+    let comments: { id: number; body: string; user: { login: string } }[] = [];
+    function deliver(id: string, lookupStatus = 0) {
+      return spawnSync(
+        "bash",
+        [
+          "-c",
+          `
+        gh() {
+          case "$1" in
+            api)
+              [[ "$*" == *"repos/org/repo/issues/428/comments"* && "$*" == *"--paginate"* ]] || return 1
+              printf '%s\\n' "$COMMENTS"
+              return "$LOOKUP_STATUS" ;;
+            issue)
+              [[ "$1 $2 $3 $4 $5 $6" == "issue comment 428 --repo org/repo --body" ]] || return 1
+              printf '%s' "$7" ;;
+            *) return 1 ;;
+          esac
+        }
+        ${step.run}`,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            COMMENTS: JSON.stringify(comments),
+            LOOKUP_STATUS: String(lookupStatus),
+            RUN_ID: id,
+            CREATED_AT: "2026-11-26T18:00:00Z",
+            URL: `https://github.com/org/repo/actions/runs/${id}`,
+            REPO: "org/repo",
+            NAME: "hosted-release",
+            TITLE: "release v1.0.0",
+          },
+        },
+      );
+    }
+    const first = deliver("123");
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain(
+      "Gave up: hosted-release (release v1.0.0) failed on attempt 3, https://github.com/org/repo/actions/runs/123.",
+    );
+    comments = [
+      { id: 1, body: first.stdout, user: { login: "github-actions[bot]" } },
+    ];
+    expect(deliver("123")).toMatchObject({ status: 0, stdout: "" });
+    expect(deliver("124").stdout).toContain("actions/runs/124");
+    expect(deliver("125", 42)).toMatchObject({ status: 42, stdout: "" });
   });
 });

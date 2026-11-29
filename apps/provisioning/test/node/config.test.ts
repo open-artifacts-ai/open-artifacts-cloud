@@ -121,6 +121,21 @@ describe("wrangler.jsonc", () => {
         ]);
       });
 
+      it("binds JobWait on oa-<p>-provisioner (cloud #264, R15's held read); no class of its own", () => {
+        if (env === "prod") expect(e.durable_objects).toBeUndefined();
+        else
+          expect(e.durable_objects).toEqual({
+            bindings: [
+              {
+                name: "JOB_WAIT",
+                class_name: "JobWait",
+                script_name: `${p}provisioner`,
+              },
+            ],
+          });
+        expect(e.migrations).toBeUndefined();
+      });
+
       it("produces to oa-<p>-signups and consumes nothing", () => {
         expect(e.queues).toEqual({
           producers: [{ binding: "SIGNUPS", queue: `${p}signups` }],
@@ -196,6 +211,9 @@ describe("wrangler.jsonc", () => {
         else expect(e.vars).not.toHaveProperty("ADMIN_SESSION_TTL_HOURS");
         if (env === "staging") {
           expect(e.vars.OIDC_AUDIENCE).toBe(`https://api.${APP.staging}`);
+          expect(e.vars.STAGING_BUS_SLUGS).toBe(
+            "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb",
+          );
           // Red-line's, the test admin's (#1053) and the test member's
           // workflows, on main only.
           expect(e.vars.OIDC_JOB_WORKFLOW_REFS.split(",")).toEqual(
@@ -203,11 +221,14 @@ describe("wrangler.jsonc", () => {
               "redline-staging.yml",
               "staging-test-admin.yml",
               "staging-test-member.yml",
+              "staging-test-install.yml",
             ].map(
               (w) =>
                 `open-artifacts-ai/open-artifacts-cloud/.github/workflows/${w}@refs/heads/main`,
             ),
           );
+        } else {
+          expect(e.vars).not.toHaveProperty("STAGING_BUS_SLUGS");
         }
       });
 
@@ -235,6 +256,8 @@ describe("wrangler.jsonc", () => {
           [
             "assets",
             "d1_databases",
+            // JobWait on the provisioner (cloud #264), checked above.
+            ...(env === "staging" ? ["durable_objects"] : []),
             "kv_namespaces",
             "main",
             "name",

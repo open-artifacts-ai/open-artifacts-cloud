@@ -108,9 +108,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CREATED_AT: ${{ github.event.workflow_run.created_at }}
           URL: ${{ github.event.workflow_run.html_url }}
           NAME: ${{ github.event.workflow_run.name }}
           TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           set -euo pipefail
-          gh issue comment 428 --repo "$REPO" --body "Gave up: $NAME ($TITLE) failed on attempt 3, $URL. Needs a person: find the cause in this run."
+          # The workflow concurrency group serializes observers of this source run.
+          marker="<!-- release-retry:gave-up:$RUN_ID -->"
+          existing=$(gh api --method GET "repos/$REPO/issues/428/comments" -f since="$CREATED_AT" -F per_page=100 --paginate |
+            jq -r --arg marker "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | endswith($marker))) | .id')
+          if [[ -n "$existing" ]]; then exit 0; fi
+          gh issue comment 428 --repo "$REPO" --body "Gave up: $NAME ($TITLE) failed on attempt 3, $URL. Needs a person: find the cause in this run.
+
+          $marker"

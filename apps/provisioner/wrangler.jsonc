@@ -65,7 +65,11 @@
         // The tier a self-serve row must carry (2.5 recheck); the API's value.
         "SELF_SERVE_TIER": "trial"
       },
+      // FLEET_WAKE (cloud #264, src/manage.ts fleet_wake): every
+      // ManageInstall job's end posts { jobId } to the scheduler's
+      // oa-s-fleet-wake, the fleet's next event.
       "queues": {
+        "producers": [{ "binding": "FLEET_WAKE", "queue": "oa-s-fleet-wake" }],
         "consumers": [
           {
             "queue": "oa-s-signups",
@@ -88,6 +92,13 @@
           "class_name": "ManageInstall"
         }
       ],
+      // JobWait (cloud #264, src/job-wait.ts): one object per job; a job's
+      // end releases R15's held reads (GET /jobs/:jobId?wait=). The API binds
+      // it with script_name oa-s-provisioner.
+      "durable_objects": {
+        "bindings": [{ "name": "JOB_WAIT", "class_name": "JobWait" }]
+      },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobWait"] }],
       // STAGING ONLY (#1568): billing's BillingProvisionerRpc entrypoint, how the
       // provisioner starts an install's 30-day no-card Solo trial. oa-s-billing
       // must be deployed first (the billing target), and the deploy reads the
@@ -168,7 +179,11 @@
           "entrypoint": "BillingProvisionerRpc"
         }
       ],
+      // FLEET_WAKE (cloud #264, src/manage.ts fleet_wake): every
+      // ManageInstall job's end posts { jobId } to the scheduler's
+      // oa-p-fleet-wake, the fleet's next event.
       "queues": {
+        "producers": [{ "binding": "FLEET_WAKE", "queue": "oa-p-fleet-wake" }],
         "consumers": [
           {
             "queue": "oa-p-signups",
