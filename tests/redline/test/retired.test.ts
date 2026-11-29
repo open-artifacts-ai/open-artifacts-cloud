@@ -63,7 +63,7 @@ describe("retired live cases (#1235)", () => {
       m.some((c) => c.file === file && c.name === name);
     // Public pins can add surfaces. Only the reviewed cases retire.
     expect(m.filter((c) => c.file !== "live/surfaces.test.ts")).toHaveLength(
-      41,
+      39,
     );
     expect(RETIRED_SURFACE_NAMES.size).toBe(203);
     expect(SPLIT_RETIRED).toHaveLength(282);

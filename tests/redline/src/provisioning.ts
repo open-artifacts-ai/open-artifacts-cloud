@@ -57,6 +57,8 @@ export type ProbeId = `P${number}`;
  */
 export const REMOVED_PROBES: Readonly<Partial<Record<ProbeId, string>>> =
   Object.freeze({
+    P7: "#483: production refuses staging credentials; offline coverage in apps/provisioning/test/oidc.test.ts",
+    P46: "#483: production refuses staging credentials; offline coverage in apps/provisioning/test/mcp-oidc.test.ts",
     P35: "#1260: a routeless Worker fetching rl-a /healthz; the runner can't stand in for it, so the case could only ever be unproven",
     P50: "#1078: the held-sweep snooze owner path, proved live once; covered by apps/server/test/directory.snooze.test.ts and the authz surface list (apps/server/test/authz/surfaces.ts)",
   });
@@ -608,6 +610,23 @@ export function errCode(r: Pick<Res, "json">): string | undefined {
   return typeof c === "string" ? c : undefined;
 }
 
+export async function checkStagingInventory(run: Run): Promise<void> {
+  if (!run.c.inventory || !run.io.stgInventoryJwt)
+    throw new ProbeFail("P27: no staging inventory configured");
+  const u = `${run.c.inventory}/installs`;
+  expect(await run.raw(u, { auth: "none" }), 404, "P27 no token");
+  expect(
+    await run.raw(u, { auth: { bearer: await run.io.jwt() } }),
+    404,
+    "P27 wrong audience",
+  );
+  expect(
+    await run.raw(u, { auth: { bearer: await run.io.stgInventoryJwt() } }),
+    200,
+    "P27 correct",
+  );
+}
+
 function expect(r: Res, status: number, what: string, code?: string): void {
   if (r.status !== status || (code !== undefined && errCode(r) !== code))
     throw new ProbeFail(
@@ -1052,7 +1071,6 @@ export const CHAINS: readonly Chain[] = [
       "P4",
       "P5",
       "P6",
-      "P7",
       "P8",
       "P9",
       "P10",
@@ -1076,7 +1094,6 @@ export const CHAINS: readonly Chain[] = [
       "P42",
       "P44",
       "P43",
-      "P46",
       "P47",
       "P48",
       "P25",
@@ -1751,15 +1768,6 @@ export const PROBES: readonly Probe[] = [
         ["alg none", none],
       ] as const)
         expect(await run.v1("/me", { auth: { bearer } }), 401, `P6 ${what}`);
-      return pass();
-    },
-  },
-  {
-    id: "P7",
-    title: "staging OIDC against prod /v1/me: 401",
-    run: async (run) => {
-      if (!(await prodLive(run))) return na(PRE_PROD_REASON);
-      expect(await run.v1("/me", { host: "prodApi" }), 401, "P7");
       return pass();
     },
   },
@@ -2719,33 +2727,9 @@ export const PROBES: readonly Probe[] = [
   {
     id: "P27",
     title:
-      "inventory: no token, wrong audience, staging token on prod: 404 each; correct 200",
+      "staging inventory: no token or wrong audience gets 404; correct token gets 200",
     run: async (run) => {
-      if (!run.c.inventory || !run.io.stgInventoryJwt)
-        throw new ProbeFail("P27: no staging inventory configured");
-      const u = `${run.c.inventory}/installs`;
-      expect(await run.raw(u, { auth: "none" }), 404, "P27 no token");
-      expect(
-        await run.raw(u, { auth: { bearer: await run.io.jwt() } }),
-        404,
-        "P27 wrong audience",
-      );
-      expect(
-        await run.raw(u, { auth: { bearer: await run.io.stgInventoryJwt() } }),
-        200,
-        "P27 correct",
-      );
-      if (!run.c.prodInventory)
-        return unproven(
-          "no prod inventory URL: the staging-token-on-prod leg did not run",
-        );
-      expect(
-        await run.raw(`${run.c.prodInventory}/installs`, {
-          auth: { bearer: await run.io.stgInventoryJwt() },
-        }),
-        404,
-        "P27 staging on prod",
-      );
+      await checkStagingInventory(run);
       return pass();
     },
   },
@@ -3263,16 +3247,6 @@ export const PROBES: readonly Probe[] = [
     },
   },
   {
-    id: "P46",
-    title: "staging OIDC on prod /mcp: 401",
-    run: async (run) => {
-      if (!(await prodLive(run))) return na(PRE_PROD_REASON);
-      const r = await mcp(run, "tools/list", {}, { host: "prodApi" });
-      if (r.status !== 401) throw new ProbeFail(`P46: ${desc(r)}`);
-      return pass();
-    },
-  },
-  {
     id: "P47",
     title: "/v1/me with an OAuth-shaped bearer: 401 unauthenticated",
     run: async (run) => {
@@ -3403,6 +3377,18 @@ export async function p15Check(
 
 // --- Bring-up and teardown (the workflow's R5 and R26 steps) ---------------
 
+/** A standing red-line install: rl-a or rl-b. */
+export type Side = "a" | "b";
+
+/**
+ * Which standing installs this run brings up, checks and revokes (cloud #264
+ * step 2): REDLINE_SIDES=a for a smoke gate, which uses rl-a only; anything
+ * else (the nightly's long suite) both. A tag cut before this ignores the
+ * variable and does both, as its long suite needs.
+ */
+export const sidesOf = (env: Record<string, string | undefined>): Side[] =>
+  env.REDLINE_SIDES === "a" ? ["a"] : ["a", "b"];
+
 export interface CredsOut {
   pat: string;
   hookKey: string;
@@ -3451,11 +3437,15 @@ export async function bringUpgrade(
  * appHost, and /healthz there must name the same installId, so a wrong
  * variable cannot make the record vouch for another host.
  */
-export async function stagedVersion(run: Run): Promise<string> {
+export async function stagedVersion(
+  run: Run,
+  sides: readonly Side[] = ["a", "b"],
+): Promise<string> {
   for (const [slug, t] of [
     ["rl-a", run.c.rlA],
     ["rl-b", run.c.rlB],
   ] as const) {
+    if (!sides.includes(slug === "rl-a" ? "a" : "b")) continue;
     const d = await ownDetail(run, t.id);
     expect(d, 200, `R3 ${slug}`);
     const appHost = (d.json as { appHost?: unknown } | undefined)?.appHost;
