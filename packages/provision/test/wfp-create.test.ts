@@ -107,6 +107,26 @@ import {
 const hostsOf = (slug: string) =>
   hostsOf0(slug, { app: "app.test", content: "content.test" });
 
+/** Upload metadata with random secret values and install id redacted, so /hook/i only checks deterministic metadata (#1356). */
+function metaWithoutRandom(
+  meta:
+    | {
+        bindings: { type: string; text?: string; [k: string]: unknown }[];
+        [k: string]: unknown;
+      }
+    | undefined,
+  installId: string,
+): string {
+  return JSON.stringify({
+    ...meta,
+    bindings: meta?.bindings.map((b) =>
+      b.type === "secret_text" ? { ...b, text: "<secret>" } : b,
+    ),
+  })
+    .split(installId)
+    .join("<id>");
+}
+
 // Every generated secret, PAT and broker private key is captured at the
 // generator, so values that were generated and then discarded (resumes,
 // rotations, superseded PATs) are scanned too.
@@ -1636,7 +1656,7 @@ describe("WfpProvisioner.create", () => {
       expect(names).not.toContain("TEST_HOOKS");
       expect(names).not.toContain("TEST_HOOK_KEY");
       expect(names).not.toContain("TEST_DOMAIN");
-      expect(JSON.stringify(sc?.metadata)).not.toMatch(/hook/i);
+      expect(metaWithoutRandom(sc?.metadata, inst.id)).not.toMatch(/hook/i);
       const audit = s
         .db()
         .prepare(
@@ -2573,15 +2593,15 @@ describe("WfpProvisioner.create", () => {
           row.rl_ns +
             ((t.ratelimits ?? []) as Rl[]).findIndex((r) => r.name === n),
         );
-      return { t, meta, rl, slot };
+      return { t, meta, rl, slot, id: inst.id };
     };
 
     it.each(["staging", "prod"] as const)(
       "a %s release create has no hook binding even when the template has RL_HOOKS",
       async (env) => {
-        const { t, meta, rl, slot } = await created(env, input());
+        const { t, meta, rl, slot, id } = await created(env, input());
         expect(meta.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
-        expect(JSON.stringify(meta)).not.toMatch(/hook/i);
+        expect(metaWithoutRandom(meta, id)).not.toMatch(/hook/i);
         // The other limiters keep their rlNs + index slots.
         const rest = ((t.ratelimits ?? []) as Rl[]).filter(
           (r) => r.name !== "RL_HOOKS",
