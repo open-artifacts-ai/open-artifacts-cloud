@@ -30,7 +30,6 @@ import {
   BOT,
   commitOk,
   gateRefusal,
-  pinEjections,
   readGate,
   requiredChecks,
   WEB_FLOW,
@@ -39,8 +38,6 @@ import {
 export const PUBLIC_REPO = "open-artifacts-ai/open-artifacts";
 /** Every generated bump branch starts with this prefix. */
 export const BRANCH_PREFIX = "pin-bump/";
-/** An open bump PR older than this turns the run red: a stuck PR must not block later tags. */
-export const STALE_PR_MS = 3 * 24 * 3_600_000;
 export const branchOf = (tag: string) => `${BRANCH_PREFIX}${tag}`;
 
 export type { Exec, ExecResult };
@@ -49,9 +46,6 @@ export type Plan = {
   tag: string;
   sha: string;
   why: string;
-  /** An open bump PR this bump replaces (#425): older tag, red, not armed. */
-  supersede?: number;
-  supersedeHead?: string;
 };
 
 const TAG = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
@@ -95,93 +89,8 @@ export function applyPin(dir: string, tag: string, sha: string) {
 }
 
 type Release = { tag_name: string; draft: boolean; prerelease: boolean };
-type Pr = {
-  number: number;
-  headRefName: string;
-  url: string;
-  createdAt?: string;
-  headRefOid: string;
-  author: { login: string; is_bot: boolean };
-  isCrossRepository: boolean;
-};
-
-const ownedPin = (pr: Pr) =>
-  pr.author?.is_bot === true &&
-  pr.author.login === "app/open-artifacts-release" &&
-  pr.isCrossRepository === false;
-
-/** Check conclusions that make a PR red. Cancelled, skipped and neutral give no verdict. */
-const RED = new Set([
-  "FAILURE",
-  "TIMED_OUT",
-  "STARTUP_FAILURE",
-  "ACTION_REQUIRED",
-  "ERROR",
-]);
-type Rollup = {
-  status?: string;
-  conclusion?: string | null;
-  state?: string | null;
-};
-
-const settledCheck = (c: Rollup) =>
-  c.status
-    ? c.status === "COMPLETED" && !!c.conclusion
-    : ["SUCCESS", "ERROR", "FAILURE"].includes(c.state ?? "");
-
-/**
- * Why an open bump PR may be replaced by one for `newest` (#425), or the
- * reason it may not. Only a PR for an older tag, with no auto-merge (so not
- * armed and not in the queue) and at least one red check on its head. A green
- * or armed PR is never touched.
- */
-export function supersedable(o: {
-  exec: Exec;
-  repo: string;
-  pr: Pr;
-  newest: string;
-}): { ok: true; why: string } | { ok: false; why: string } {
-  const tag = o.pr.headRefName.slice(BRANCH_PREFIX.length);
-  if (!TAG.test(tag) || compareTags(tag, o.newest) >= 0)
-    return { ok: false, why: `its tag ${tag} is not older than ${o.newest}` };
-  const v = JSON.parse(
-    gh(o.exec, [
-      "pr",
-      "view",
-      String(o.pr.number),
-      "--repo",
-      o.repo,
-      "--json",
-      "state,autoMergeRequest,headRefOid,statusCheckRollup",
-    ]),
-  ) as {
-    headRefOid: string;
-    state: string;
-    autoMergeRequest: unknown;
-    statusCheckRollup: Rollup[] | null;
-  };
-  if (v.state !== "OPEN") return { ok: false, why: `it is ${v.state}` };
-  if (v.autoMergeRequest) return { ok: false, why: "it is armed" };
-  if (
-    v.headRefOid !== o.pr.headRefOid ||
-    !SHA.test(o.pr.headRefOid) ||
-    pinEjections(o.exec, o.repo, o.pr.number, o.pr.headRefOid)?.length !== 0
-  )
-    return { ok: false, why: "its queue state or head prevents replacement" };
-  if (!v.statusCheckRollup?.every(settledCheck))
-    return { ok: false, why: "checks are incomplete" };
-  const red = (v.statusCheckRollup ?? []).filter(
-    (c) => RED.has(c.conclusion ?? "") || RED.has(c.state ?? ""),
-  );
-  if (red.length === 0) return { ok: false, why: "no check on it is red" };
-  return {
-    ok: true,
-    why: `${tag} is red (${red.length} checks) and not armed`,
-  };
-}
-
 /** The newest stable vX.Y.Z public release, or throws. */
-function newestRelease(exec: Exec, publicRepo: string): string {
+export function newestRelease(exec: Exec, publicRepo: string): string {
   const releases = JSON.parse(
     gh(exec, ["api", `repos/${publicRepo}/releases?per_page=30`]),
   ) as Release[];
@@ -236,156 +145,58 @@ export function planDirect(o: {
   };
 }
 
-function outstandingPins(
+/** The repository's open PR for this exact candidate branch and base. */
+function candidatePr(
   exec: Exec,
   repo: string,
-  current: string,
-  newest: string,
-): Pr[] {
-  const prs = (
-    JSON.parse(
-      gh(exec, [
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--state",
-        "open",
-        "--json",
-        "number,headRefName,url,createdAt,headRefOid,author,isCrossRepository",
-        "--limit",
-        "100",
-      ]),
-    ) as Pr[]
-  ).filter((p) => p.headRefName.startsWith(BRANCH_PREFIX));
-  return prs.filter((pr) => {
-    if (!ownedPin(pr)) return true;
-    const tag = pr.headRefName.slice(BRANCH_PREFIX.length);
-    if (!TAG.test(tag)) return true;
-    if (compareTags(tag, current) <= 0) return false;
-    if (compareTags(tag, newest) >= 0 || !SHA.test(pr.headRefOid)) return true;
-    // One removal belongs to recovery. Two completed removals exhaust its retry.
-    if ((pinEjections(exec, repo, pr.number, pr.headRefOid)?.length ?? 0) < 2)
-      return true;
-    const view = JSON.parse(
-      gh(exec, [
-        "pr",
-        "view",
-        String(pr.number),
-        "--repo",
-        repo,
-        "--json",
-        "headRefOid,statusCheckRollup",
-      ]),
-    );
-    if (
-      view.headRefOid !== pr.headRefOid ||
-      !Array.isArray(view.statusCheckRollup) ||
-      !view.statusCheckRollup.length
-    )
-      return true;
-    return (
-      !view.statusCheckRollup.every(settledCheck) ||
-      !!gateRefusal(readGate(exec, repo, `tag=${current}\n`))
-    );
-  });
+  tag: string,
+): { number: number; url: string } | undefined {
+  const branch = branchOf(tag);
+  const head = encodeURIComponent(`${repo.split("/")[0]}:${branch}`);
+  const prs = JSON.parse(
+    gh(exec, [
+      "api",
+      `repos/${repo}/pulls?state=open&base=main&head=${head}&per_page=100`,
+    ]),
+  ) as {
+    number: number;
+    html_url: string;
+    head: { ref: string; repo: { full_name: string } | null };
+  }[];
+  const pr = prs.find(
+    (p) => p.head.ref === branch && p.head.repo?.full_name === repo,
+  );
+  return pr && { number: pr.number, url: pr.html_url };
 }
 
-/** What tonight does: nothing, or one bump to the newest public release. */
 export function plan(o: {
   exec: Exec;
   repo: string;
   publicRepo: string;
-  pin: string; // PUBLIC_PIN's text
-  now?: number;
+  pin: string;
 }): Plan {
   const current = pinField(o.pin, "tag");
-  parts(current);
-  const none = (why: string, tag = "", sha = ""): Plan => ({
-    bump: false,
-    tag,
-    sha,
-    why,
-  });
-
-  let open: Pr | undefined;
-  const stale = () => {
-    if (!open) return;
-    const opened = Date.parse(open.createdAt ?? "");
-    if (Number.isNaN(opened))
-      throw new Error(
-        `${open.url} has no createdAt; cannot tell if it is stuck`,
-      );
-    if ((o.now ?? Date.now()) - opened > STALE_PR_MS)
-      throw new Error(
-        `${open.url} has been open for over 3 days; merge or close it so later releases are not blocked`,
-      );
-  };
-
-  const releases = JSON.parse(
-    gh(o.exec, ["api", `repos/${o.publicRepo}/releases?per_page=30`]),
-  ) as Release[];
-  const tags = releases
-    .filter((r) => !r.draft && !r.prerelease && TAG.test(r.tag_name))
-    .map((r) => r.tag_name);
-  if (tags.length === 0) {
-    open = outstandingPins(o.exec, o.repo, current, current)[0];
-    stale();
-    throw new Error("no stable vX.Y.Z public release");
-  }
-  const newest = tags.reduce((a, b) => (compareTags(a, b) >= 0 ? a : b));
-  const outstanding = outstandingPins(o.exec, o.repo, current, newest);
-  open = outstanding[0];
-  if (outstanding.length > 1) return none("multiple active pin PRs", newest);
-  if (compareTags(newest, current) <= 0) {
-    stale();
-    return none(`PUBLIC_PIN ${current} is the newest release (${newest})`);
-  }
-
-  let supersede: number | undefined;
-  if (open) {
-    if (!ownedPin(open))
-      return none("pin branch has a different owner", newest);
-    const s = supersedable({ exec: o.exec, repo: o.repo, pr: open, newest });
-    if (!s.ok) {
-      stale();
-      return none(
-        `${open.url} (${open.headRefName}) is open; ${newest} waits for it (${s.why})`,
-        newest,
-      );
-    }
-    supersede = open.number;
-  }
-
-  const seen = JSON.parse(
-    gh(o.exec, [
-      "pr",
-      "list",
-      "--repo",
-      o.repo,
-      "--state",
-      "all",
-      "--head",
-      branchOf(newest),
-      "--json",
-      "number,state",
-    ]),
-  ) as { number: number; state: string }[];
-  if (seen.length > 0)
-    return none(
-      `PR ${seen[0]?.number} (${seen[0]?.state}) already took ${newest}`,
-      newest,
-    );
-
-  const sha = resolveSha(o.exec, o.publicRepo, newest);
+  const tag = newestRelease(o.exec, o.publicRepo);
+  if (compareTags(tag, current) <= 0)
+    return {
+      bump: false,
+      tag: "",
+      sha: "",
+      why: `PUBLIC_PIN ${current} is the newest release (${tag})`,
+    };
+  const pr = candidatePr(o.exec, o.repo, tag);
+  if (pr)
+    return {
+      bump: false,
+      tag,
+      sha: "",
+      why: `${pr.url} already proposes ${tag}`,
+    };
   return {
     bump: true,
-    tag: newest,
-    sha,
-    why: supersede
-      ? `${current} -> ${newest}, replacing #${supersede}`
-      : `${current} -> ${newest}`,
-    ...(supersede ? { supersede, supersedeHead: open?.headRefOid } : {}),
+    tag,
+    sha: resolveSha(o.exec, o.publicRepo, tag),
+    why: `${current} -> ${tag}`,
   };
 }
 
@@ -399,9 +210,6 @@ export function openPr(o: {
   tag: string;
   sha: string;
   branch: string;
-  /** The plan's superseded PR: closed here, after a fresh check, then replaced. */
-  supersede?: number;
-  supersedeHead?: string;
 }): { action: "opened"; url: string } | { action: "left"; url: string } {
   const read = o.read ?? o.exec;
   const current = pinField(
@@ -413,24 +221,13 @@ export function openPr(o: {
       action: "left",
       url: `https://github.com/${o.repo}/blob/main/PUBLIC_PIN`,
     };
-  const outstanding = outstandingPins(read, o.repo, current, o.tag);
-  const open = outstanding[0];
-  if (outstanding.length > 1 && open) return { action: "left", url: open.url };
-  const taken = JSON.parse(
-    gh(read, [
-      "pr",
-      "list",
-      "--repo",
-      o.repo,
-      "--state",
-      "all",
-      "--head",
-      o.branch,
-      "--json",
-      "number,url",
-    ]),
-  );
-  if (taken.length) return { action: "left", url: taken[0].url };
+  const taken = candidatePr(read, o.repo, o.tag);
+  if (taken) return { action: "left", url: taken.url };
+  if (newestRelease(read, o.publicRepo) !== o.tag)
+    return {
+      action: "left",
+      url: `https://github.com/${o.publicRepo}/releases`,
+    };
   if (
     pinField(reader(read, o.repo).raw("PUBLIC_PIN", "main"), "tag") !== current
   )
@@ -443,41 +240,12 @@ export function openPr(o: {
     reader(read, o.repo).sha(`git/ref/heads/${o.branch}`) !== o.expectedHead
   )
     throw new Error("pin branch changed before opening the PR");
-  if (open) {
-    if (
-      !ownedPin(open) ||
-      open.number !== o.supersede ||
-      open.headRefOid !== o.supersedeHead
-    )
-      return { action: "left", url: open.url };
-    // Checked again: someone may have armed or fixed it since the plan.
-    const s = supersedable({
-      exec: read,
-      repo: o.repo,
-      pr: open,
-      newest: o.tag,
-    });
-    if (!s.ok) return { action: "left", url: open.url };
-    gh(
-      o.exec,
-      [
-        "pr",
-        "close",
-        String(open.number),
-        "--repo",
-        o.repo,
-        "--comment",
-        `Replaced by the bump to ${o.tag} (cloud #425): ${s.why}. A newer release carries this one's changes; the new PR runs CI again.`,
-      ],
-      { write: true },
-    );
-  }
   const body = [
     `Bumps PUBLIC_PIN and SYNCED_FROM to the public release ${o.tag} (${o.sha}), with the lockfile regenerated in the overlay (\`pnpm install --lockfile-only\`).`,
     "",
     `Release: https://github.com/${o.publicRepo}/releases/tag/${o.tag}`,
     "",
-    'Opened by the pin-bump workflow. It never arms or merges. CI decides: pin-check (the port check against the base\'s SYNCED_FROM) and equivalence must pass. If public touched a hosted path, port it in this branch (README, "Hand-porting a public fix") before merging.',
+    'Opened by the pin-bump workflow. Before a pin-only PR can queue, pin-check (the port check against the base\'s SYNCED_FROM) and equivalence must pass. If public touched a hosted path, port it in this branch (README, "Hand-porting a public fix") before merging.',
   ].join("\n");
   const url = gh(
     o.exec,
@@ -1031,16 +799,6 @@ const flag = (argv: string[], name: string, fallback?: string) => {
   return v;
 };
 
-/** --supersede: empty (nothing to replace) or a PR number. */
-const supersedeOf = (argv: string[]) => {
-  const i = argv.indexOf("--supersede");
-  const v = i >= 0 ? (argv[i + 1] ?? "") : "";
-  if (v === "") return undefined;
-  if (!/^[1-9]\d{0,6}$/.test(v))
-    throw new Error(`--supersede ${v} isn't a PR number`);
-  return Number(v);
-};
-
 function main(argv: string[]) {
   const [mode] = argv;
   if (mode === "plan") {
@@ -1048,11 +806,11 @@ function main(argv: string[]) {
       exec: realExec,
       repo: flag(argv, "repo"),
       publicRepo: flag(argv, "public", PUBLIC_REPO),
-      pin: readFileSync("PUBLIC_PIN", "utf8"),
+      pin: reader(realExec, flag(argv, "repo")).raw("PUBLIC_PIN", "main"),
     });
     console.error(`pin-bump: bump=${p.bump} ${p.why}`);
     console.log(
-      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}\nsupersede=${p.supersede ?? ""}\nsupersede_head=${p.supersedeHead ?? ""}`,
+      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}`,
     );
     return;
   }
@@ -1065,7 +823,7 @@ function main(argv: string[]) {
     });
     console.error(`pin-bump: bump=${p.bump} ${p.why}`);
     console.log(
-      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}\nsupersede=`,
+      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}`,
     );
     return;
   }
@@ -1117,8 +875,6 @@ function main(argv: string[]) {
       sha: flag(argv, "sha"),
       branch: flag(argv, "branch"),
       expectedHead: process.env.PIN_HEAD,
-      supersede: supersedeOf(argv),
-      supersedeHead: process.env.SUPERSEDE_HEAD,
       read: process.env.READ_TOKEN
         ? execWithToken(process.env.READ_TOKEN)
         : realExec,
