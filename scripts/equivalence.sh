@@ -146,9 +146,6 @@ ALLOW=(
   scripts/ci/fleet-wake.test.ts
   scripts/ci/fleet-wake-capable.sh
   scripts/ci/fleet-wake-capable.test.ts
-  # A release gate preempts the red-line nightly (#264 step 2): its script and test.
-  scripts/ci/redline-preempt.ts
-  scripts/ci/redline-preempt.test.ts
   # Disposable staging test installs (t-*): a workflow, CLI, session helpers, Dockerfile and tests.
   .github/workflows/staging-test-install.yml
   scripts/ops/staging-fixture-session.ts
