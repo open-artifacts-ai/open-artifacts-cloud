@@ -1,5 +1,6 @@
 // The pin-only rule for the self-arm (cloud #264): a pure decision, then the
 // snapshot and arm calls against a fake gh.
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +23,6 @@ import {
   queueMarker,
   queueNotice,
   queueVerdict,
-  recoverPin,
   requiredChecks,
   run,
 } from "./pin-bump-arm.ts";
@@ -1234,12 +1234,18 @@ const fake = (
       return ok(
         JSON.stringify({ object: { type: "commit", sha: o.tagSha ?? NEW } }),
       );
+    if (a.includes(`${PUB}/releases?per_page=`))
+      return ok(
+        JSON.stringify([
+          { tag_name: "v0.182.0", draft: false, prerelease: false },
+        ]),
+      );
     if (a.includes(`${PUB}/releases/tags/`))
       return ok(
         JSON.stringify({ draft: false, prerelease: o.released === false }),
       );
     if (a.startsWith("api graphql")) {
-      expect(a).toContain("pullRequest(number: $n)");
+      expect(a).toMatch(/pullRequest\(number:\s*\$n\)/);
       expect(a).toContain("isInMergeQueue");
       return ok(
         JSON.stringify({
@@ -1247,6 +1253,14 @@ const fake = (
             repository: {
               pullRequest: {
                 headRefOid: o.headNow ?? HEAD,
+                timelineItems: {
+                  nodes: [
+                    {
+                      __typename: "PullRequestCommit",
+                      commit: { oid: o.headNow ?? HEAD },
+                    },
+                  ],
+                },
                 isInMergeQueue: false,
                 autoMergeRequest: o.armed
                   ? {
@@ -1939,189 +1953,80 @@ describe("the release gate in run", () => {
   });
 });
 
-describe("workflow", () => {
-  const dir = dirname(fileURLToPath(import.meta.url));
-  const text = readFileSync(
-    join(dir, "../../.github/workflows/pin-bump-arm.yml"),
-    "utf8",
-  );
-  const wf = parse(text);
-  it("is event-only: CI, the release pipeline gate, bump PRs, a push to main and dispatch; never a schedule, never cancels a run", () => {
-    // cloud #264: no schedule, no timer of any kind
-    expect(Object.keys(wf.on).sort()).toEqual([
-      "pull_request_target",
-      "push",
-      "workflow_dispatch",
-      "workflow_run",
-    ]);
-    expect(wf.on.schedule).toBeUndefined();
-    expect(text).not.toMatch(/\bcron:/);
-    // A push to main and a manual run re-evaluate open bumps; neither takes inputs.
-    expect(wf.on.push).toEqual({ branches: ["main"] });
-    expect(wf.on.workflow_dispatch ?? null).toBeNull();
-    // The event filter lives on the plan job; arm only follows a plan that says write.
-    expect(wf.jobs.arm.needs).toBe("plan");
-    // The gate opens only when one of its workflows ends, so each one's end re-plans.
-    expect(wf.on.workflow_run).toEqual({
-      workflows: [
-        "CI",
-        "pr-title",
-        ...GATE_WORKFLOWS.map((f) => f.replace(/\.yml$/, "")),
-      ],
-      types: ["completed"],
-    });
-    for (const f of GATE_WORKFLOWS) {
-      const g = parse(
-        readFileSync(join(dir, "../../.github/workflows", f), "utf8"),
-      ) as { name: string };
-      expect(g.name).toBe(f.replace(/\.yml$/, ""));
-    }
-    // One plan or arm at a time, on the jobs: a run whose plan is skipped never
-    // takes the group, so it cannot replace a pending run with work to do.
-    expect(wf.concurrency).toBeUndefined();
-    for (const j of ["plan", "arm"])
-      expect(wf.jobs[j].concurrency).toEqual({
-        group: "pin-bump-arm",
-        "cancel-in-progress": false,
-      });
-    expect(wf.permissions).toEqual({});
-  });
-
-  describe("which events plan (cloud #264)", () => {
-    type Ev = {
-      event: string;
-      headRef?: string;
-      wf?: string;
-      branch?: string;
-      conclusion?: string;
-    };
-    const plans = (o: Ev): boolean =>
-      Boolean(
-        new Function(
-          "github",
-          "startsWith",
-          `return ${String(wf.jobs.plan.if)};`,
-        )(
-          {
-            event_name: o.event,
-            head_ref: o.headRef ?? "",
-            event: {
-              workflow_run: {
-                name: o.wf ?? "",
-                head_branch: o.branch ?? "",
-                conclusion: o.conclusion ?? "success",
+describe("reconcile the open pins from current state", () => {
+  // A release arrives and its title check finishes. GitHub can coalesce either
+  // wake, deliver them out of order, or redeliver both after the writes.
+  it.each(
+    [
+      ["release", "pr-title"],
+      ["pr-title", "release"],
+      ["release"],
+      ["pr-title"],
+      ["pr-title", "release", "pr-title"],
+    ].map((wakes) => ({ wakes })),
+  )(
+    "closes the stale pin and queues the newest once on $wakes",
+    ({ wakes }) => {
+      let staleOpen = true;
+      let queued = false;
+      const writes: string[][] = [];
+      const exec: Exec = (cmd, args) => {
+        const response = fake().exec(cmd, args);
+        const a = args.join(" ");
+        if (a.includes("/pulls?state=open")) {
+          const [prs] = JSON.parse(response.stdout);
+          if (staleOpen)
+            prs.push({
+              number: 6,
+              user: { login: BOT },
+              head: {
+                ref: "pin-bump/v0.180.0",
+                sha: OLD,
+                repo: { full_name: REPO },
               },
-            },
-          },
-          (a: string, b: string) => a.startsWith(b),
-        ),
+            });
+          return { ...response, stdout: JSON.stringify([prs]) };
+        }
+        if (a.startsWith("pr close")) {
+          staleOpen = false;
+          writes.push([...args]);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (a.startsWith("pr merge")) {
+          queued = true;
+          writes.push([...args]);
+        }
+        if (queued && a.startsWith("api graphql")) {
+          const json = JSON.parse(response.stdout);
+          json.data.repository.pullRequest.isInMergeQueue = true;
+          return { ...response, stdout: JSON.stringify(json) };
+        }
+        return response;
+      };
+      for (const _wake of wakes) {
+        const options = { exec, repo: REPO, publicRepo: PUB, log: () => {} };
+        if (run({ ...options, mode: "plan" }).write)
+          run({ ...options, mode: "arm" });
+      }
+      expect(writes).toEqual(
+        expect.arrayContaining([
+          ["pr", "close", "6", "--repo", REPO],
+          [
+            "pr",
+            "merge",
+            "7",
+            "--auto",
+            "--squash",
+            "--match-head-commit",
+            HEAD,
+            "--repo",
+            REPO,
+          ],
+        ]),
       );
-    const wr = (wf: string, branch: string, conclusion = "success"): Ev => ({
-      event: "workflow_run",
-      wf,
-      branch,
-      conclusion,
-    });
-
-    it("a push to main and a manual run always plan", () => {
-      expect(plans({ event: "push" })).toBe(true);
-      expect(plans({ event: "workflow_dispatch" })).toBe(true);
-    });
-
-    it("a bump PR opened or pushed plans; another PR does not", () => {
-      expect(
-        plans({ event: "pull_request_target", headRef: "pin-bump/v1.2.3" }),
-      ).toBe(true);
-      expect(plans({ event: "pull_request_target", headRef: "feature" })).toBe(
-        false,
-      );
-    });
-
-    it("CI plans on a bump branch, and in the merge queue only when it did not pass", () => {
-      expect(plans(wr("CI", "pin-bump/v1.2.3"))).toBe(true);
-      expect(plans(wr("CI", "pin-bump/v1.2.3", "failure"))).toBe(true);
-      const q = "gh-readonly-queue/main/pr-12-0123abcd";
-      for (const c of ["failure", "timed_out", "startup_failure", "cancelled"])
-        expect(plans(wr("CI", q, c))).toBe(true);
-      // a pass merges, and that push to main plans
-      expect(plans(wr("CI", q))).toBe(false);
-      expect(plans(wr("CI", "main"))).toBe(false);
-      expect(plans(wr("CI", "feature", "failure"))).toBe(false);
-    });
-
-    it("pr-title plans on a bump branch, and never on other branches or queue runs", () => {
-      expect(plans(wr("pr-title", "pin-bump/v1.2.3"))).toBe(true);
-      expect(plans(wr("pr-title", "pin-bump/v1.2.3", "failure"))).toBe(true);
-      expect(plans(wr("pr-title", "feature"))).toBe(false);
-      expect(plans(wr("pr-title", "main"))).toBe(false);
-      expect(
-        plans(
-          wr("pr-title", "gh-readonly-queue/main/pr-12-0123abcd", "failure"),
-        ),
-      ).toBe(false);
-    });
-
-    it("any gate workflow ending plans, green or red: the gate may be open now", () => {
-      for (const f of GATE_WORKFLOWS)
-        for (const c of ["success", "failure", "cancelled"])
-          expect(plans(wr(f.replace(/\.yml$/, ""), "main", c))).toBe(true);
-    });
-  });
-
-  it("plans read-only with no environment, then mints the App token only in the arm job, and never runs the PR's code", () => {
-    type Step = {
-      id?: string;
-      name?: string;
-      if?: string;
-      uses?: string;
-      with?: Record<string, string>;
-    };
-    const planJob = wf.jobs.plan;
-    const armJob = wf.jobs.arm;
-    expect(planJob.environment).toBeUndefined();
-    expect(planJob.outputs.write).toBe("${{ steps.plan.outputs.write }}");
-    expect(JSON.stringify(planJob)).not.toMatch(
-      /create-github-app-token|RELEASE_APP/,
-    );
-    expect(armJob.needs).toBe("plan");
-    expect(armJob.if).toContain("needs.plan.outputs.write == 'true'");
-    expect(armJob.environment).toBe("release-app");
-    const steps = armJob.steps as Step[];
-    const ids = steps.map((s) => s.id ?? s.name);
-    expect(ids.indexOf("app")).toBeLessThan(ids.indexOf("Arm"));
-    const app = steps.find((s) => s.id === "app")!;
-    expect(app.uses).toMatch(/^actions\/create-github-app-token@[0-9a-f]{40}$/);
-    expect(app.with?.["permission-pull-requests"]).toBe("write");
-    expect(text).not.toMatch(/github\.head_ref\s*\}\}|head_sha/);
-    // pull_request_target runs with secrets: it may only ever check out main.
-    expect(wf.on.pull_request).toBeUndefined();
-    expect(wf.on.pull_request_target.types).toEqual([
-      "opened",
-      "reopened",
-      "synchronize",
-    ]);
-    for (const job of [planJob, armJob]) {
-      const js = job.steps as Step[];
-      const checkouts = js.filter((s) =>
-        s.uses?.startsWith("actions/checkout@"),
-      );
-      expect(checkouts).toHaveLength(1);
-      expect(checkouts[0]?.with).toMatchObject({
-        ref: "${{ github.event.repository.default_branch }}",
-        "persist-credentials": false,
-      });
-      expect(js[0]?.with).toMatchObject({
-        ref: "${{ github.event.repository.default_branch }}",
-      });
-      const runs = JSON.stringify(js);
-      expect(runs).not.toMatch(
-        /pull_request\.head|head_ref\}|github\.event\.pull_request|merge_commit/,
-      );
-      expect(runs).not.toMatch(/pnpm|npm (ci|install)/);
-      expect(js.some((s) => /pnpm|install/.test(s.uses ?? ""))).toBe(false);
-    }
-    expect(planJob.permissions["pull-requests"]).toBe("read");
-  });
+      expect(writes).toHaveLength(2);
+    },
+  );
 });
 
 describe("dequeued pin", () => {
@@ -2147,16 +2052,53 @@ describe("dequeued pin", () => {
     name: "overlay",
     details_url: url.replace("141296087526", "141310518800"),
   };
-  function replay(events: object[], checks = [summary, shard]) {
-    const f = fake();
-    const lines: string[] = [];
+  function replay(
+    events: object[],
+    checks = [summary, shard],
+    gate?: {
+      mode: "arm" | "plan" | "dequeue";
+      busy?: string;
+      queued?: boolean;
+      noFailedRun?: boolean;
+    },
+  ) {
+    const f = fake({
+      busy: gate?.busy,
+      armed: gate?.queued,
+      queue: gate?.noFailedRun
+        ? []
+        : [qrun(HEAD_AT.replace("10:00", "10:01"), "failure")],
+    });
     const exec: Exec = (cmd, args) => {
       const a = args.join(" ");
       let value: unknown;
       if (a.includes("timelineItems"))
         value = {
           data: {
-            repository: { pullRequest: { timelineItems: { nodes: events } } },
+            repository: {
+              pullRequest: {
+                headRefOid: HEAD,
+                isInMergeQueue: false,
+                autoMergeRequest: null,
+                timelineItems: { nodes: events },
+              },
+            },
+          },
+        };
+      else if (
+        gate?.queued &&
+        a.startsWith("api graphql") &&
+        a.includes("isInMergeQueue")
+      )
+        value = {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: HEAD,
+                isInMergeQueue: true,
+                autoMergeRequest: null,
+              },
+            },
           },
         };
       else if (a.includes(`commits/${group}/check-runs`))
@@ -2168,10 +2110,17 @@ describe("dequeued pin", () => {
       else return f.exec(cmd, args);
       return { code: 0, stdout: JSON.stringify(value), stderr: "" };
     };
-    recoverPin(exec, REPO, 7, HEAD, (line) => lines.push(line));
+    const result = run({
+      mode: gate?.mode === "plan" ? "plan" : "arm",
+      exec,
+      repo: REPO,
+      publicRepo: PUB,
+      log: () => {},
+    });
     return {
       merges: f.calls.filter((c) => c[1] === "pr" && c[2] === "merge"),
-      lines,
+      blockers: result.blockers,
+      write: result.write,
     };
   }
   it("requeues the failed exact head once and reports its second failing job", () => {
@@ -2191,29 +2140,126 @@ describe("dequeued pin", () => {
           REPO,
         ],
       ],
-      lines: [],
+      blockers: [],
+      write: true,
     });
-    expect(replay([...first, added])).toEqual({ merges: [], lines: [] });
+    expect(
+      replay([...first, added], [], { mode: "arm", queued: true }).merges,
+    ).toEqual([]);
     expect(replay([...first, added, failed])).toEqual({
       merges: [],
-      lines: ["tag=v0.182.0", `evidence=Failing job: ${url}`],
+      blockers: [{ tag: "v0.182.0", evidence: `Failing job: ${url}` }],
+      write: false,
     });
+  });
+  it("one blocker survives dropped dequeue wakes and redelivery", () => {
+    const workflow = parse(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "../../.github/workflows/pin-bump.yml",
+        ),
+        "utf8",
+      ),
+    );
+    const steps = Object.values(workflow.jobs).flatMap(
+      (job) =>
+        (job as { steps: { env?: { BLOCKERS?: string }; run: string }[] })
+          .steps,
+    );
+    const report = steps.find((step) => step.env?.BLOCKERS)?.run;
+    expect(report).toBeDefined();
+    const issues: {
+      number: number;
+      title: string;
+      body: string;
+      state: string;
+    }[] = [];
+    for (const _wake of ["main push", "late dequeue", "redelivery"]) {
+      const { blockers, merges } = replay(
+        [head, added, failed, added, failed],
+        [summary, shard],
+        { mode: "plan" },
+      );
+      expect(merges).toEqual([]);
+      expect(blockers).toEqual([
+        { tag: "v0.182.0", evidence: `Failing job: ${url}` },
+      ]);
+      const result = spawnSync(
+        "bash",
+        [
+          "-c",
+          `
+        gh() {
+          case "$1 $2" in
+            "api --paginate") printf '%s' "$ISSUES" ;;
+            "issue create") jq -cn --arg title "$6" --arg body "$8" '{number: 42, state: "open", title: $title, body: $body}' ;;
+            *) echo "unexpected gh command" >&2; return 65 ;;
+          esac
+        }
+        ${report}`,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            BLOCKERS: JSON.stringify(blockers),
+            ISSUES: JSON.stringify(issues),
+            GITHUB_REPOSITORY: REPO,
+          },
+        },
+      );
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(1); // the workflow surfaces the release blocker
+      if (result.stdout) issues.push(JSON.parse(result.stdout));
+    }
+    expect(issues).toEqual([
+      {
+        number: 42,
+        state: "open",
+        title: "Hosted release blocked: pin v0.182.0",
+        body: `The pin left the merge queue twice. Failing job: ${url}`,
+      },
+    ]);
+  });
+  it("resumes a gate-deferred retry when a push replaces the completion and leaves the queued head alone", () => {
+    const first = [head, added, failed];
+    expect(
+      replay(first, [], { mode: "dequeue", busy: "redline-staging.yml" })
+        .merges,
+    ).toEqual([]);
+    expect(
+      replay(first, [], { mode: "arm", busy: "redline-staging.yml" }).merges,
+    ).toEqual([]);
+    expect(replay(first, [], { mode: "plan" }).write).toBe(true);
+    const resumed = replay(first, [], { mode: "arm" }).merges;
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toContain(HEAD);
+    expect(
+      replay([...first, added], [], { mode: "arm", queued: true }).merges,
+    ).toEqual([]);
+    expect(
+      replay([...first, added, failed], [], { mode: "arm" }).merges,
+    ).toEqual([]);
   });
   it("retries other automatic removals and reports missing job evidence", () => {
     const timeout = { ...failed, reason: "required_check_timeout" };
     expect(replay([head, added, timeout]).merges).toHaveLength(1);
     expect(replay([head, added, failed, added, timeout], [])).toEqual({
       merges: [],
-      lines: [
-        "tag=v0.182.0",
-        `evidence=No failing job was reported. Checks: https://github.com/${REPO}/commit/${group}/checks`,
+      blockers: [
+        {
+          tag: "v0.182.0",
+          evidence: `No failing job was reported. Checks: https://github.com/${REPO}/commit/${group}/checks`,
+        },
       ],
+      write: false,
     });
     expect(
       replay(
         [head, added, timeout, added, { ...timeout, beforeCommit: null }],
         [],
-      ).lines[1],
+      ).blockers[0]?.evidence,
     ).toContain("/pull/7/checks");
   });
   it("ignores manual removal, replaced heads and incomplete history", () => {
@@ -2230,7 +2276,10 @@ describe("dequeued pin", () => {
       [head, added, failed, { ...head, commit: { oid: OLD } }],
       [added, failed],
     ]) {
-      expect(replay(events)).toEqual({ merges: [], lines: [] });
+      expect(replay(events)).toMatchObject({ merges: [], blockers: [] });
+      expect(
+        replay(events, [], { mode: "arm", noFailedRun: true }),
+      ).toMatchObject({ merges: [], blockers: [] });
     }
   });
 });

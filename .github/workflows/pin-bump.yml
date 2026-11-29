@@ -1,84 +1,22 @@
-# Opens the pin-bump PR (cloud #20): when public has a stable release newer than
-# PUBLIC_PIN, one PR moves PUBLIC_PIN and SYNCED_FROM to it and carries the
-# merged lockfile regenerated in the overlay. The PR is opened with the release
-# App's token, because a PR made with GITHUB_TOKEN starts no CI. CI then judges
-# it as any other: pin-check's port check and equivalence. This workflow never
-# arms or merges, and never opens a second PR: while any pin-bump/* PR is open,
-# or a PR already took the newest tag (open, merged or closed), it does nothing.
-# One exception (#425): an open bump for an older tag that is red and not armed
-# is closed, with a comment, and replaced by the bump to the newest release.
-# CI runs once for the bump: the required checks pass at once on the PR (ci.yml,
-# scripts/ci/pin-only.ts) and the full suite runs in the merge queue, on the commit
-# that lands. The dequeue event retries a failed pin once. A second failure
-# opens or updates the pin-specific blocker and turns the workflow red.
-# An open pin-bump PR older than STALE_PR_MS (3 days) turns the run red, so a
-# stuck PR cannot quietly block later releases.
-#
-# The public tree's install never runs beside the App key:
-# - prepare: no secrets. Plans, moves the pin files, overlays the public tree,
-#   runs `pnpm install --lockfile-only` (it reads the public tree's pnpmfile,
-#   npmrc and workspace config, so it is inside no trust boundary) and uploads
-#   pnpm-lock.yaml, as data, and nothing else.
-# - open: a fresh runner on main's checkout. It never checks out or runs the
-#   public tree, and never installs. It plans again itself (nothing from
-#   prepare but the lockfile is trusted), re-applies the pin files, takes the
-#   lockfile as data, and only then mints the App token to push and open the PR
-#   (or stage on pin-land/<tag> in direct mode).
-# - recover: main checks the dequeued head and uses the release App for the retry.
-# - report: issues: write, no checkout. Red keeps one `blocker` issue titled
-#   "pin-bump failed" open with the run URL; green closes it. A run past its
-#   timeout is reported as cancelled, so cancelled counts as red: anything but
-#   success is red, except an `open` skipped because there was nothing to bump.
-#
-# Direct mode (cloud #264): with the repo variable PIN_BUMP_DIRECT set to `on`,
-# both plans run `plan-direct` (no PR is read) and there is no PR, but CI still
-# gates main. `open` pushes the same App-signed commit to pin-land/<tag>, never to
-# main, and CI runs on it in full. pin-land.yml's `land` job then moves main to
-# it once CI passed there (its header has the rules). plan-direct waits while
-# pin-bump-arm's release pipeline gate is shut (a gate workflow queued or running,
-# or main's pin not yet on prod and not rejected), so a direct bump lands no
-# sooner than an armed PR would. The gate opens only when a gate workflow ends,
-# so in direct mode that end starts the plan again (see Triggers below). Unset
-# (or anything but `on`), the PR path runs exactly as before.
-#
-# Triggers (cloud #264). Event-only: there is no schedule. A stable public
-# release starts this at once (public release-please.yml, cloud-pin-bump:
-# `gh workflow run pin-bump.yml --ref main`). That run does nothing while an
-# older bump is open and green, so when a pin lands on main (a pin PR merges, or
-# land moves main), the push that changes PUBLIC_PIN runs the same plan again at
-# once: a release that waited behind the open bump is bumped then. In direct
-# mode, a release that waited on the release pipeline gate is planned when a
-# gate workflow ends, on any branch (GATE_WORKFLOWS in scripts/ci/pin-bump-arm.ts):
-# readGate counts their queued and running runs on every branch, since a run
-# off main still uses the shared staging and prod environments, so the end of
-# any run it counts can open the gate. The branch is never trusted: the job
-# runs main's checkout and the plan decides from readGate itself. The
-# plan is the same idempotent check whatever starts it, so an event with nothing
-# newer does nothing. A failure is red and files the blocker issue (report,
-# below); no timer retries it. Every job runs only on main of this repo, never
-# on a fork.
-# Pin creation and recovery never move main, and the push never
-# starts the lander. Landing is pin-land.yml, with its own concurrency group.
-# GitHub keeps one pending run per group and a newer event replaces it, so each
-# group holds one kind of work: every run here plans and opens, every run there
-# lands. Whichever run survives in a pending slot does all the work of the one
-# it replaced (a release dispatch is never replaced by a run that only lands).
-# An event no job takes (a workflow_run outside direct mode) runs nothing,
-# report included, so it never closes the blocker issue.
+# Reconcile the newest hosted pin from main, public releases, current PRs,
+# required checks and queue history. Every relevant event runs the same jobs.
+# prepare builds the lockfile without credentials; open revalidates on a fresh
+# runner. The PR-maintenance job only executes trusted code from main.
 name: pin-bump
 
 on:
   workflow_dispatch:
-  # A pin landed on main: plan again for a newer release (see Triggers above).
+  # A main advance can change the pin or invalidate a prepared lockfile.
   push:
     branches: [main]
-    paths: [PUBLIC_PIN]
-  # Direct mode only, from main's copy of this file and script; nothing from the
+  # Both pin modes re-plan from main when a release gate ends. Nothing from the
   # event is used: a release pipeline gate workflow ended, on any branch (the
   # gate counts runs on every branch), so the gate may be open now.
   workflow_run:
     workflows:
       [
+        CI,
+        pr-title,
         hosted-publish,
         staging-release-chain,
         deploy-hosted-platform,
@@ -88,41 +26,49 @@ on:
     types: [completed]
   pull_request_target:
     branches: [main]
-    types: [dequeued]
+    types: [opened, reopened, synchronize, enqueued, dequeued, closed]
 
 permissions: {}
 
-# One run at a time, never cancelled. GitHub keeps one pending run per group,
-# and a newer event replaces it, so every run in this group does the same work:
-# the plan, then open (Triggers above). An event no job takes (a workflow_run
-# outside direct mode) gets a group of its own, so it can never replace a
-# pending run that has work to do. The test for this group is the same as the
-# jobs' `if`s.
+# An irrelevant event must never replace a pending reconciliation.
 concurrency:
-  group: ${{ github.event_name == 'pull_request_target' && format('pin-dequeued-{0}', github.event.number) || (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && 'pin-bump' || format('pin-bump-idle-{0}', github.run_id) }}
+  group: ${{ github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && ((github.event_name != 'pull_request_target' || startsWith(github.head_ref, 'pin-bump/')) && (github.event_name != 'workflow_run' || (github.event.workflow_run.name != 'CI' && github.event.workflow_run.name != 'pr-title') || startsWith(github.event.workflow_run.head_branch, 'pin-bump/') || startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/'))) && 'pin-bump' || format('pin-idle-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    if: github.event_name != 'pull_request_target' && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on')
+    if: ((github.event_name != 'pull_request_target' || startsWith(github.head_ref, 'pin-bump/')) && (github.event_name != 'workflow_run' || (github.event.workflow_run.name != 'CI' && github.event.workflow_run.name != 'pr-title') || startsWith(github.event.workflow_run.head_branch, 'pin-bump/') || startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/'))) && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: read
+      actions: read
       checks: read
       statuses: read
     outputs:
       bump: ${{ steps.plan.outputs.bump }}
+      base: ${{ steps.base.outputs.commit }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      maintain: ${{ steps.inspect.outputs.write }}
+      blockers: ${{ steps.inspect.outputs.blockers }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - id: base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: refs/heads/main
           path: private
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: private/.nvmrc
+      - id: inspect
+        if: vars.PIN_BUMP_DIRECT != 'on'
+        working-directory: private
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types scripts/ci/pin-bump-arm.ts plan --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
       - id: plan
         name: Is there a newer public release to take
         working-directory: private
@@ -170,26 +116,28 @@ jobs:
       - if: steps.plan.outputs.bump == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pin-bump-lock-${{ steps.plan.outputs.tag }}
+          name: pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}
           path: ${{ runner.temp }}/lock/pnpm-lock.yaml
           if-no-files-found: error
           retention-days: 1
 
   open:
     needs: prepare
-    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && needs.prepare.outputs.bump == 'true'
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.prepare.outputs.bump == 'true'
     runs-on: ubuntu-latest
     environment: release-app
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
+      actions: read
       checks: read
       statuses: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - id: base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: refs/heads/main
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -200,7 +148,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ vars.PIN_BUMP_DIRECT == 'on' && 'plan-direct' || 'plan' }}
-        run: node --experimental-strip-types scripts/ci/pin-bump.ts "$MODE" --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+          PREPARED_BASE: ${{ needs.prepare.outputs.base }}
+          PREPARED_TAG: ${{ needs.prepare.outputs.tag }}
+          PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          plan=$(node --experimental-strip-types scripts/ci/pin-bump.ts "$MODE" --repo "$GITHUB_REPOSITORY")
+          if [ "$(git rev-parse HEAD)" = "$PREPARED_BASE" ] &&
+             grep -Fxq "tag=$PREPARED_TAG" <<< "$plan" &&
+             grep -Fxq "sha=$PREPARED_SHA" <<< "$plan"; then
+            echo "$plan" >> "$GITHUB_OUTPUT"
+          else
+            echo "main or the release changed after prepare; a newer event will rebuild the lockfile"
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+          fi
       - if: steps.plan.outputs.bump == 'true'
         name: Move the pin files
         env:
@@ -211,7 +172,7 @@ jobs:
       - if: steps.plan.outputs.bump == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: pin-bump-lock-${{ steps.plan.outputs.tag }}
+          name: pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}
           path: ${{ runner.temp }}/lock
       - if: steps.plan.outputs.bump == 'true'
         name: Take the lockfile as data
@@ -239,7 +200,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ steps.plan.outputs.tag }}
           REPO: ${{ github.repository }}
-          BASE: ${{ github.sha }}
+          BASE: ${{ steps.base.outputs.commit }}
         run: |
           set -euo pipefail
           entries='[]'
@@ -256,58 +217,85 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "committed $commit on $BASE"
       - if: steps.plan.outputs.bump == 'true' && vars.PIN_BUMP_DIRECT != 'on'
+        id: push
         name: Push the branch
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           BRANCH: ${{ steps.plan.outputs.branch }}
           REPO: ${{ github.repository }}
           COMMIT: ${{ steps.commit.outputs.commit }}
+          READ_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
         run: |
           set -euo pipefail
-          commit="$COMMIT"
-          # plan found no PR, open or closed, for this branch, so a leftover
-          # branch from a run that died before opening one is safe to replace.
-          if gh api "repos/$REPO/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$REPO/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true > /dev/null
-          else
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" > /dev/null
+          current_plan=$(GH_TOKEN="$READ_TOKEN" node --experimental-strip-types scripts/ci/pin-bump.ts plan --repo "$REPO")
+          if ! grep -Fxq 'bump=true' <<< "$current_plan" ||
+             ! grep -Fxq "tag=$TAG" <<< "$current_plan" || ! grep -Fxq "sha=$SHA" <<< "$current_plan"; then
+            echo "candidate no longer needs a branch"
+            exit 0
           fi
-          echo "pushed $BRANCH at $commit"
-      - if: steps.plan.outputs.bump == 'true' && vars.PIN_BUMP_DIRECT != 'on'
+          commit="$COMMIT"
+          base=$(git rev-parse HEAD)
+          current=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          if [ "$current" != "$base" ]; then
+            echo "main advanced; its push will plan again"
+            exit 0
+          fi
+          # Match the exact ref; a missing ref is an empty array, while API errors fail the step.
+          existing=$(gh api "repos/$REPO/git/matching-refs/heads/$BRANCH" |
+            jq -r --arg ref "refs/heads/$BRANCH" '.[] | select(.ref == $ref) | .object.sha')
+          if [ -z "$existing" ]; then
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" > /dev/null
+          else
+            # A previous run may have created its signed commit and stopped before opening the PR.
+            # Accept that commit even after main advanced if its parent is on main and applying
+            # this run's three blobs to that parent reproduces the entire orphan tree.
+            orphan=$(gh api "repos/$REPO/commits/$existing")
+            parent=$(jq -er 'select(.author.login == "open-artifacts-release[bot]" and
+              (.committer.login == .author.login or .committer.login == "web-flow") and
+              .commit.verification.verified and (.parents | length == 1)) | .parents[0].sha' <<< "$orphan")
+            ancestor=$(gh api "repos/$REPO/compare/$parent...$base" --jq .merge_base_commit.sha)
+            [ "$ancestor" = "$parent" ] || { echo "::error::pin branch parent is outside main"; exit 1; }
+            parent_tree=$(gh api "repos/$REPO/git/commits/$parent" --jq .tree.sha)
+            jq --arg tree "$parent_tree" '.base_tree = $tree' "$RUNNER_TEMP/tree.json" > "$RUNNER_TEMP/orphan-tree.json"
+            expected=$(gh api "repos/$REPO/git/trees" --input "$RUNNER_TEMP/orphan-tree.json" --jq .sha)
+            [ "$(jq -r .commit.tree.sha <<< "$orphan")" = "$expected" ] || { echo "::error::existing pin branch differs from the prepared pin"; exit 1; }
+            commit="$existing"
+          fi
+          echo "head=$commit" >> "$GITHUB_OUTPUT"
+      - if: steps.push.outputs.head != '' && vars.PIN_BUMP_DIRECT != 'on'
         name: Open the PR (never armed)
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
           BRANCH: ${{ steps.plan.outputs.branch }}
-          SUPERSEDE: ${{ steps.plan.outputs.supersede }}
-        run: node --experimental-strip-types scripts/ci/pin-bump.ts open-pr --repo "$GITHUB_REPOSITORY" --tag "$TAG" --sha "$SHA" --branch "$BRANCH" --supersede "$SUPERSEDE"
+          READ_TOKEN: ${{ github.token }}
+          PIN_HEAD: ${{ steps.push.outputs.head }}
+        run: node --experimental-strip-types scripts/ci/pin-bump.ts open-pr --repo "$GITHUB_REPOSITORY" --tag "$TAG" --sha "$SHA" --branch "$BRANCH"
       # Direct mode: the commit goes to pin-land/<tag> for CI; main does not move here.
       - if: steps.plan.outputs.bump == 'true' && vars.PIN_BUMP_DIRECT == 'on'
         name: Stage the pin for CI (direct mode)
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          BASE: ${{ github.sha }}
+          BASE: ${{ steps.base.outputs.commit }}
           COMMIT: ${{ steps.commit.outputs.commit }}
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo "$GITHUB_REPOSITORY" --base "$BASE" --commit "$COMMIT" --tag "$TAG" --sha "$SHA"
 
-  recover:
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login == 'open-artifacts-release[bot]' &&
-      startsWith(github.head_ref, 'pin-bump/')
+  reconcile:
+    needs: prepare
+    if: needs.prepare.outputs.maintain == 'true' || (needs.prepare.outputs.blockers != '' && needs.prepare.outputs.blockers != '[]')
     outputs:
-      tag: ${{ steps.recovery.outputs.tag }}
-      evidence: ${{ steps.recovery.outputs.evidence }}
+      blockers: ${{ steps.maintain.outputs.blockers }}
     runs-on: ubuntu-latest
     environment: release-app
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
       checks: read
       statuses: read
       pull-requests: read
@@ -326,16 +314,17 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-pull-requests: write
           permission-contents: write
-      - id: recovery
+      - id: maintain
+        name: Reconcile existing pin PRs
         env:
           GH_TOKEN: ${{ github.token }}
           QUEUE_TOKEN: ${{ steps.app.outputs.token }}
-        run: node --experimental-strip-types scripts/ci/pin-bump-arm.ts recover --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+        run: node --experimental-strip-types scripts/ci/pin-bump-arm.ts arm --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
 
   report:
-    needs: [prepare, open, recover]
+    needs: [prepare, open, reconcile]
     # Only when prepare ran: an event no job took reports nothing.
-    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (needs.prepare.result != 'skipped' || (github.event_name == 'pull_request_target' && needs.recover.outputs.tag != '')) }}
+    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.prepare.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -346,7 +335,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RESULT: ${{ (needs.prepare.result == 'failure' || needs.prepare.result == 'cancelled' || needs.open.result == 'failure' || needs.open.result == 'cancelled') && 'failure' || 'success' }}
+          RESULT: ${{ (needs.prepare.result == 'failure' || needs.prepare.result == 'cancelled' || needs.open.result == 'failure' || needs.open.result == 'cancelled' || needs.reconcile.result == 'failure' || needs.reconcile.result == 'cancelled') && 'failure' || 'success' }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -354,7 +343,7 @@ jobs:
           open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\") | .number][0] // empty")
           if [ "$RESULT" = failure ]; then
             if [ -n "$open" ]; then
-              gh issue comment "$open" --repo "$REPO" --body "Failed again: $RUN"
+              echo "Already reported in #$open"
             else
               labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
               grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
@@ -365,20 +354,24 @@ jobs:
           fi
 
       - name: Report a pin ejected twice
-        if: needs.recover.outputs.tag != ''
+        if: always() && needs.reconcile.outputs.blockers != '' && needs.reconcile.outputs.blockers != '[]'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.recover.outputs.tag }}
-          EVIDENCE: ${{ needs.recover.outputs.evidence }}
+          BLOCKERS: ${{ needs.reconcile.outputs.blockers }}
         run: |
           set -euo pipefail
-          title="Hosted release blocked: pin $TAG"
-          body="The pin left the merge queue twice. $EVIDENCE"
-          number=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
-            jq -sr --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first.number // empty')
-          if [ -n "$number" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=open -f body="$body" > /dev/null
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-          fi
+          while IFS= read -r blocker; do
+            TAG=$(jq -r .tag <<< "$blocker")
+            EVIDENCE=$(jq -r .evidence <<< "$blocker")
+            title="Hosted release blocked: pin $TAG"
+            body="The pin left the merge queue twice. $EVIDENCE"
+            issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+              jq -sc --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first // empty')
+            if [ -z "$issue" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            elif ! jq -e --arg body "$body" '.state == "open" and .body == $body' <<< "$issue" > /dev/null; then
+              number=$(jq -r .number <<< "$issue")
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=open -f body="$body" > /dev/null
+            fi
+          done < <(jq -c '.[]' <<< "$BLOCKERS")
           exit 1

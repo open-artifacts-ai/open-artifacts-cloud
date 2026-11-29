@@ -25,7 +25,6 @@ import {
   plan,
   planDirect,
   rewritePin,
-  STALE_PR_MS,
   stage,
 } from "./pin-bump.ts";
 import {
@@ -41,8 +40,6 @@ beforeEach(() => {
 
 const REPO = "open-artifacts-ai/open-artifacts-cloud";
 const PUB = "open-artifacts-ai/open-artifacts";
-const NOW = Date.parse("2026-11-09T12:00:00Z");
-const hoursAgo = (h: number) => new Date(NOW - h * 3_600_000).toISOString();
 const OLD_SHA = "607c02b1bc6e2f918260d657e5032257aa6f8d3f";
 const NEW_SHA = "a".repeat(40);
 const PIN = `# The public open-artifacts release this repo builds on.
@@ -89,23 +86,18 @@ const rel = (tag_name: string, extra: Partial<Rel> = {}) => ({
 
 const world = (o: {
   releases?: Rel[];
+  currentPin?: string;
   open?: {
     number: number;
     headRefName: string;
     url: string;
-    createdAt?: string;
+    repository?: string;
+    state?: string;
   }[];
-  taken?: { number: number; state: string }[];
   sha?: string;
   failApi?: string;
   /** Direct mode: the refs git/matching-refs lists. */
   landRefs?: string[];
-  /** gh pr view's answer for the open PR (#425). */
-  view?: {
-    state?: string;
-    autoMergeRequest?: unknown;
-    statusCheckRollup?: { conclusion?: string; state?: string }[];
-  };
   gate?: GateWorld;
 }) => {
   const calls: string[][] = [];
@@ -125,20 +117,31 @@ const world = (o: {
       return json(o.releases ?? [rel("v0.137.0"), rel("v0.136.1")]);
     if (args[0] === "api" && args[1]?.includes("/git/matching-refs/"))
       return json((o.landRefs ?? []).map((ref) => ({ ref })));
-    if (args[0] === "pr" && args[1] === "list" && args.includes("--head"))
-      return json(o.taken ?? []);
-    if (args[0] === "pr" && args[1] === "list") return json(o.open ?? []);
+    if (args[0] === "api" && args[1]?.includes("/pulls?")) {
+      const query = new URLSearchParams(args[1].split("?")[1]);
+      expect(query.get("state")).toBe("open");
+      expect(query.get("base")).toBe("main");
+      const [owner, branch] = (query.get("head") ?? "").split(":");
+      expect(owner).toBe(REPO.split("/")[0]);
+      return json(
+        (o.open ?? [])
+          .filter(
+            (p) => p.headRefName === branch && (p.state ?? "open") === "open",
+          )
+          .map((p) => ({
+            number: p.number,
+            html_url: p.url,
+            head: {
+              ref: p.headRefName,
+              repo: { full_name: p.repository ?? REPO },
+            },
+          })),
+      );
+    }
+    if (line.includes("contents/PUBLIC_PIN?ref=main"))
+      return { code: 0, stdout: o.currentPin ?? PIN, stderr: "" };
     if (args[0] === "api" && args[1]?.includes("/commits/"))
       return { code: 0, stdout: `${o.sha ?? NEW_SHA}\n`, stderr: "" };
-    if (args[0] === "pr" && args[1] === "view")
-      return json({
-        state: "OPEN",
-        autoMergeRequest: null,
-        statusCheckRollup: [],
-        ...o.view,
-      });
-    if (args[0] === "pr" && args[1] === "close")
-      return { code: 0, stdout: "", stderr: "" };
     if (args[0] === "pr" && args[1] === "create")
       return { code: 0, stdout: `https://github.com/x/y/pull/9\n`, stderr: "" };
     throw new Error(`unexpected ${line}`);
@@ -146,7 +149,7 @@ const world = (o: {
   return { exec, calls };
 };
 const go = (o: Parameters<typeof world>[0], pin = PIN) =>
-  plan({ exec: world(o).exec, repo: REPO, publicRepo: PUB, pin, now: NOW });
+  plan({ exec: world(o).exec, repo: REPO, publicRepo: PUB, pin });
 
 describe("compareTags", () => {
   it("compares numbers, not strings", () => {
@@ -190,18 +193,17 @@ describe("plan", () => {
     expect(r).toMatchObject({ bump: true, tag: "v0.137.0" });
   });
 
-  it("never opens a second PR while a pin-bump PR is open", () => {
+  it("never opens a second PR for the exact candidate", () => {
     const { exec, calls } = world({
       open: [
         {
           number: 3,
-          headRefName: "pin-bump/v0.136.2",
+          headRefName: "pin-bump/v0.137.0",
           url: "u3",
-          createdAt: hoursAgo(1),
         },
       ],
     });
-    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN, now: NOW });
+    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN });
     expect(r.bump).toBe(false);
     expect(r.why).toContain("u3");
     expect(calls.some((c) => c[1] === "create")).toBe(false);
@@ -215,25 +217,29 @@ describe("plan", () => {
             number: 3,
             headRefName: "feature/x",
             url: "u",
-            createdAt: hoursAgo(1),
           },
         ],
       }),
     ).toMatchObject({ bump: true });
   });
 
-  it("a merged or closed PR for the tag keeps it from reopening", () => {
-    for (const state of ["MERGED", "CLOSED"])
-      expect(go({ taken: [{ number: 4, state }] })).toMatchObject({
-        bump: false,
-        tag: "v0.137.0",
-      });
+  it("only an open same-repository candidate blocks a new PR", () => {
+    const candidate = {
+      number: 4,
+      headRefName: branchOf("v0.137.0"),
+      url: "u4",
+    };
+    for (const other of [
+      { state: "closed" },
+      { repository: "fork/open-artifacts-cloud" },
+    ]) {
+      expect(go({ open: [{ ...candidate, ...other }] }).bump).toBe(true);
+    }
   });
 
   it("an API error, no release or a bad sha throws, never a quiet skip", () => {
     expect(() => go({ failApi: "/releases?" })).toThrow("502");
-    expect(() => go({ failApi: "pr list" })).toThrow("502");
-    expect(() => go({ failApi: "--head" })).toThrow("502");
+    expect(() => go({ failApi: "/pulls?" })).toThrow("502");
     expect(() => go({ failApi: "/commits/" })).toThrow("502");
     expect(() => go({ releases: [] })).toThrow("no stable");
     expect(() => go({ sha: "main" })).toThrow("not a full sha");
@@ -261,14 +267,14 @@ describe("plan again once a pin lands on main", () => {
     const { exec, calls } = world({
       releases: [rel("v0.137.0"), rel("v0.136.1")],
     });
-    expect(
-      plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN, now: NOW }),
-    ).toMatchObject({
-      bump: true,
-      tag: "v0.137.0",
-      sha: NEW_SHA,
-      why: "v0.136.1 -> v0.137.0",
-    });
+    expect(plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN })).toMatchObject(
+      {
+        bump: true,
+        tag: "v0.137.0",
+        sha: NEW_SHA,
+        why: "v0.136.1 -> v0.137.0",
+      },
+    );
     expect(writes(calls)).toEqual([]);
   });
 
@@ -276,10 +282,10 @@ describe("plan again once a pin lands on main", () => {
     const { exec, calls } = world({
       releases: [rel("v0.136.1"), rel("v0.136.0")],
     });
-    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN, now: NOW });
+    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN });
     expect(r).toMatchObject({ bump: false });
     expect(r.why).toContain("v0.136.1 is the newest release");
-    expect(calls.some((c) => c.includes("--head"))).toBe(false);
+    expect(calls.some((c) => c[1]?.includes("/pulls?"))).toBe(false);
     expect(calls.some((c) => c[1]?.includes("/commits/"))).toBe(false);
     expect(writes(calls)).toEqual([]);
   });
@@ -290,15 +296,11 @@ describe("plan again once a pin lands on main", () => {
         number: 9,
         headRefName: branchOf("v0.137.0"),
         url: "u9",
-        createdAt: hoursAgo(0),
       },
     ];
     const r = go({ open });
     expect(r).toMatchObject({ bump: false, tag: "v0.137.0" });
     expect(r.why).toContain("u9");
-    expect(go({ taken: [{ number: 9, state: "OPEN" }] })).toMatchObject({
-      bump: false,
-    });
   });
 
   it("direct mode decides the same way", () => {
@@ -319,152 +321,103 @@ describe("plan again once a pin lands on main", () => {
   });
 });
 
-describe("a stuck bump PR", () => {
-  const stuck = (ms: number, extra: object = {}) => ({
-    open: [
-      {
-        number: 3,
-        headRefName: "pin-bump/v0.136.2",
-        url: "u3",
-        createdAt: new Date(NOW - ms).toISOString(),
-        ...extra,
-      },
-    ],
-  });
-
-  it("is three days", () => {
-    expect(STALE_PR_MS).toBe(3 * 24 * 3_600_000);
-  });
-
-  it("turns the run red once it is older than that, even with no newer release", () => {
-    expect(() => go(stuck(STALE_PR_MS + 60_000))).toThrow(
-      "open for over 3 days",
-    );
-    expect(() =>
-      go({ ...stuck(STALE_PR_MS + 60_000), releases: [rel("v0.136.1")] }),
-    ).toThrow("u3");
-  });
-
-  it("a younger one just holds the line", () => {
-    expect(go(stuck(STALE_PR_MS - 60_000))).toMatchObject({ bump: false });
-  });
-
-  it("a PR from another branch is never stuck", () => {
-    expect(
-      go(stuck(STALE_PR_MS * 3, { headRefName: "feature/x" })),
-    ).toMatchObject({ bump: true });
-  });
-
-  it("an unreadable age is an error, not a pass", () => {
-    expect(() => go(stuck(0, { createdAt: undefined }))).toThrow("createdAt");
-  });
-});
-
-describe("a red, unarmed bump for an older tag (#425)", () => {
-  const old = {
-    number: 3,
-    headRefName: "pin-bump/v0.136.2",
-    url: "u3",
-    createdAt: hoursAgo(1),
+describe("superseded pin #585", () => {
+  const original = {
+    number: 585,
+    headRefName: branchOf("v0.286.0"),
+    url: "u585",
   };
-  const red = {
-    statusCheckRollup: [{ conclusion: "SUCCESS" }, { conclusion: "FAILURE" }],
-  };
-
-  it("is replaced by the bump to the newest release", () => {
-    expect(go({ open: [old], view: red })).toMatchObject({
-      bump: true,
-      tag: "v0.137.0",
-      supersede: 3,
-    });
-  });
-
-  it("a commit status in error counts as red too", () => {
-    expect(
-      go({ open: [old], view: { statusCheckRollup: [{ state: "ERROR" }] } }),
-    ).toMatchObject({ bump: true, supersede: 3 });
-  });
-
-  it("a green, pending or cancelled one holds the line", () => {
-    for (const c of [
-      [],
-      [{ conclusion: "SUCCESS" }],
-      [{ conclusion: "" }],
-      [{ conclusion: "CANCELLED" }],
-    ])
-      expect(go({ open: [old], view: { statusCheckRollup: c } })).toMatchObject(
-        {
-          bump: false,
-        },
-      );
-  });
-
-  it("an armed one is never touched, red or not", () => {
-    const r = go({
-      open: [old],
-      view: { ...red, autoMergeRequest: { enabledAt: "x" } },
-    });
-    expect(r).toMatchObject({ bump: false });
-    expect(r.why).toContain("armed");
-  });
-
-  it("one for the newest tag, or a newer one, is never replaced", () => {
-    for (const h of ["pin-bump/v0.137.0", "pin-bump/v0.138.0", "pin-bump/odd"])
-      expect(
-        go({ open: [{ ...old, headRefName: h }], view: red }),
-      ).toMatchObject({
-        bump: false,
-      });
-  });
-
-  it("a stale one that can be replaced is replaced, not a red run", () => {
-    expect(
-      go({ open: [{ ...old, createdAt: hoursAgo(24 * 4) }], view: red }),
-    ).toMatchObject({ bump: true, supersede: 3 });
-  });
-
-  it("open-pr closes it with a comment, then opens the new PR", () => {
-    const { exec, calls } = world({ open: [old] });
-    const r = openPr({
-      exec,
-      repo: REPO,
-      publicRepo: PUB,
-      tag: "v0.137.0",
-      sha: NEW_SHA,
-      branch: branchOf("v0.137.0"),
-      supersede: 3,
-    });
-    expect(r.action).toBe("opened");
-    const close = calls.findIndex((c) => c[0] === "pr" && c[1] === "close");
-    const create = calls.findIndex((c) => c[0] === "pr" && c[1] === "create");
-    expect(close).toBeGreaterThan(-1);
-    expect(close).toBeLessThan(create);
-    expect(calls[close]).toContain("3");
-    expect(calls[close]?.join(" ")).toContain("v0.137.0");
-  });
-
-  it("open-pr leaves it if it was armed since the plan, or is not the one planned", () => {
-    for (const [view, supersede] of [
-      [{ autoMergeRequest: { enabledAt: "x" } }, 3],
-      [{}, 4],
-      [{}, undefined],
-    ] as const) {
-      const { exec, calls } = world({ open: [old], view });
+  const pin = PIN.replace("v0.136.1", "v0.286.0");
+  it.each(["v0.286.3", "v0.286.4", "v0.286.5"])(
+    "opens %s with the original PR still open",
+    (tag) => {
+      const sha = "7d70301f14605dc957fa061a9da53aa9c8e22429";
+      const snapshot = {
+        open: [original],
+        currentPin: pin,
+        releases: [rel(tag)],
+        sha,
+      };
+      expect(go(snapshot, pin)).toMatchObject({ bump: true, tag, sha });
+      const opts = {
+        repo: REPO,
+        publicRepo: PUB,
+        tag,
+        sha,
+        branch: branchOf(tag),
+      };
+      const w = world(snapshot);
+      expect(openPr({ ...opts, exec: w.exec }).action).toBe("opened");
+      expect(w.calls.some((c) => c[1] === "close")).toBe(false);
       expect(
         openPr({
-          exec,
-          repo: REPO,
-          publicRepo: PUB,
-          tag: "v0.137.0",
-          sha: NEW_SHA,
-          branch: branchOf("v0.137.0"),
-          supersede,
-        }),
-      ).toEqual({ action: "left", url: "u3" });
-      expect(calls.some((c) => c[1] === "close" || c[1] === "create")).toBe(
-        false,
-      );
-    }
+          ...opts,
+          exec: world({
+            ...snapshot,
+            open: [
+              original,
+              { number: 599, headRefName: branchOf(tag), url: "u599" },
+            ],
+          }).exec,
+        }).action,
+      ).toBe("left");
+      expect(
+        openPr({
+          ...opts,
+          exec: world({ ...snapshot, currentPin: pin.replace("v0.286.0", tag) })
+            .exec,
+        }).action,
+      ).toBe("left");
+    },
+  );
+  it("rechecks a main advance during open and a moved candidate branch", () => {
+    const w = world({
+      open: [original],
+      currentPin: pin,
+      releases: [rel("v0.286.5")],
+    });
+    const tag = "v0.286.5";
+    const opts = {
+      repo: REPO,
+      publicRepo: PUB,
+      tag,
+      sha: NEW_SHA,
+      branch: branchOf(tag),
+    };
+    let reads = 0;
+    const advanced: Exec = (cmd, args) => {
+      if (
+        args.some((a) => a.includes("contents/PUBLIC_PIN?ref=main")) &&
+        ++reads === 2
+      )
+        return { code: 0, stdout: pin.replace("v0.286.0", tag), stderr: "" };
+      return w.exec(cmd, args);
+    };
+    expect(openPr({ ...opts, exec: advanced }).action).toBe("left");
+    const moved: Exec = (cmd, args) =>
+      args.some((a) => a.includes("git/ref/heads/"))
+        ? { code: 0, stdout: "a".repeat(40), stderr: "" }
+        : w.exec(cmd, args);
+    expect(() =>
+      openPr({ ...opts, expectedHead: "b".repeat(40), exec: moved }),
+    ).toThrow("branch changed");
+    expect(w.calls.some((c) => c[1] === "close" || c[1] === "create")).toBe(
+      false,
+    );
+  });
+  it("ignores an older candidate even while a release gate is busy", () => {
+    const w = world({
+      open: [original],
+      releases: [rel("v0.286.5")],
+      gate: { busy: ["redline-staging.yml"] },
+    });
+    expect(
+      plan({ exec: w.exec, repo: REPO, publicRepo: PUB, pin: PIN }).bump,
+    ).toBe(true);
+    expect(w.calls.every((c) => c[0] === "api")).toBe(true);
+    expect(w.calls.some((c) => c[1]?.includes("/actions/workflows/"))).toBe(
+      false,
+    );
   });
 });
 
@@ -534,7 +487,6 @@ describe("openPr", () => {
           number: 8,
           headRefName: "pin-bump/v0.137.0",
           url: "u8",
-          createdAt: hoursAgo(1),
         },
       ],
     });
@@ -544,7 +496,7 @@ describe("openPr", () => {
 
   it("a gh failure throws", () => {
     expect(() =>
-      openPr({ ...base, exec: world({ failApi: "pr list" }).exec }),
+      openPr({ ...base, exec: world({ failApi: "/pulls?" }).exec }),
     ).toThrow("502");
   });
 });
@@ -584,15 +536,22 @@ describe("pin-bump.yml", () => {
     ]);
     expect(w.on.pull_request_target).toEqual({
       branches: ["main"],
-      types: ["dequeued"],
+      types: [
+        "opened",
+        "reopened",
+        "synchronize",
+        "enqueued",
+        "dequeued",
+        "closed",
+      ],
     });
     expect(w.on.schedule).toBeUndefined();
     expect(text).not.toMatch(/\bcron:/);
     // a pin PR merging, or land moving main, changes PUBLIC_PIN on main
-    expect(w.on.push).toEqual({ branches: ["main"], paths: ["PUBLIC_PIN"] });
+    expect(w.on.push).toEqual({ branches: ["main"] });
     // a gate run on any branch: readGate counts them all (no branch filter)
     expect(w.on.workflow_run).toEqual({
-      workflows: GATES,
+      workflows: ["CI", "pr-title", ...GATES],
       types: ["completed"],
     });
     for (const j of ["prepare", "open", "report"])
@@ -652,6 +611,8 @@ describe("pin-bump.yml", () => {
       ref?: string;
       direct?: string;
       bump?: string;
+      maintain?: string;
+      blockers?: string;
       /** workflow_run: the run that ended, and its branch */
       wf?: string;
       branch?: string;
@@ -671,6 +632,7 @@ describe("pin-bump.yml", () => {
       )(
         {
           event_name: o.event,
+          head_ref: o.branch ?? "",
           repository: o.repo ?? CLOUD,
           ref: o.ref ?? "refs/heads/main",
           run_id: 42,
@@ -681,7 +643,11 @@ describe("pin-bump.yml", () => {
         { PIN_BUMP_DIRECT: o.direct ?? "" },
         {
           prepare: {
-            outputs: { bump: o.bump ?? "true" },
+            outputs: {
+              bump: o.bump ?? "true",
+              maintain: o.maintain ?? "false",
+              blockers: o.blockers ?? "[]",
+            },
             result: o.ran?.prepare ?? "success",
           },
           land: { result: o.ran?.land ?? "success" },
@@ -699,6 +665,8 @@ describe("pin-bump.yml", () => {
     const triggers = (wf: Wf, o: Ev): boolean => {
       if (o.event === "workflow_dispatch") return "workflow_dispatch" in wf.on;
       if (o.event === "push") return "push" in wf.on;
+      if (o.event === "pull_request_target")
+        return "pull_request_target" in wf.on;
       const r = wf.on.workflow_run;
       if (!r || !r.workflows.includes(o.wf)) return false;
       if (!r.branches) return true;
@@ -709,7 +677,11 @@ describe("pin-bump.yml", () => {
       );
     };
     const runsIn = (wf: Wf, j: string, o: Ev): boolean =>
-      triggers(wf, o) && Boolean(evaluate(String(wf.jobs[j].if), o));
+      triggers(wf, o) &&
+      (!wf.jobs[j].needs ||
+        j === "report" ||
+        Boolean(evaluate(String(wf.jobs.prepare.if), o))) &&
+      Boolean(evaluate(String(wf.jobs[j].if), o));
     // report's `if` reads which of prepare and land ran, so bind those first
     const jobsIn = (wf: Wf, o: Ev): string[] => {
       const ran = Object.keys(wf.jobs)
@@ -772,13 +744,13 @@ describe("pin-bump.yml", () => {
 
     it("after CI on a staged pin, only the lander runs (direct mode)", () => {
       expect(landFor(ciOnPin())).toEqual(["land", "report"]);
-      expect(triggers(BUMP, ciOnPin())).toBe(false);
+      expect(triggers(BUMP, ciOnPin())).toBe(true);
       expect(jobsFor(ciOnPin())).toEqual([]);
       // not direct: nothing runs, and report does not close the blocker issue
       expect(landFor(ciOnPin(""))).toEqual([]);
     });
 
-    it("a gate workflow ending on main plans and lands again in direct mode, and does nothing otherwise", () => {
+    it("a gate completion replans both modes and wakes the direct lander", () => {
       for (const wf of GATES) {
         expect(jobsFor(gateEnd(wf))).toEqual(["prepare", "open", "report"]);
         expect(jobsFor({ ...gateEnd(wf), bump: "false" })).toEqual([
@@ -786,8 +758,8 @@ describe("pin-bump.yml", () => {
           "report",
         ]);
         expect(landFor(gateEnd(wf))).toEqual(["land", "report"]);
-        // the PR path does not wait on the gate (pin-bump-arm does): no job
-        expect(jobsFor(gateEnd(wf, ""))).toEqual([]);
+        // The PR path rechecks exhausted pins when the gate opens.
+        expect(jobsFor(gateEnd(wf, ""))).toEqual(["prepare", "open", "report"]);
         expect(landFor(gateEnd(wf, ""))).toEqual([]);
       }
     });
@@ -804,14 +776,18 @@ describe("pin-bump.yml", () => {
           expect(landFor(o), `${wf} on ${branch}`).toEqual(["land", "report"]);
           expect(group(o)).toBe("pin-bump");
           expect(groupIn(LAND, o)).toBe("pin-land");
-          // outside direct mode it still does nothing
-          expect(jobsFor({ ...o, direct: "" })).toEqual([]);
+          // Only the direct lander depends on the mode.
+          expect(jobsFor({ ...o, direct: "" })).toEqual([
+            "prepare",
+            "open",
+            "report",
+          ]);
           expect(landFor({ ...o, direct: "" })).toEqual([]);
         }
       // the branch is never trusted: the jobs read no event field in a step
       // (tested above), run main's checkout, and the plan and land decide
       // from readGate, which counts every branch's runs
-      expect(String(jobs.prepare.if)).not.toContain("head_branch");
+      expect(String(jobs.prepare.if)).not.toContain("head_branch == 'main'");
       expect(String(landJobs.land.if)).not.toContain("head_branch == 'main'");
     });
 
@@ -854,14 +830,42 @@ describe("pin-bump.yml", () => {
       expect(lw.on.workflow_run.branches).toBeUndefined();
     });
 
-    it("CI ending anywhere but pin-land/* runs nothing, in direct mode or not", () => {
+    it("CI ending on main or an unrelated branch starts no pin work", () => {
       for (const direct of ["", "on"])
-        for (const branch of ["main", "feature", "pin-bump/v1.2.3"]) {
+        for (const branch of ["main", "feature"]) {
           const ci = { event: "workflow_run", wf: "CI", branch, direct };
           expect(jobsFor(ci)).toEqual([]);
           expect(landFor(ci)).toEqual([]);
           expect(groupIn(LAND, ci)).toBe("pin-land-idle-42");
         }
+    });
+
+    it("reconciles pin PR events and completed candidate or queue checks on trusted main", () => {
+      for (const wf of ["CI", "pr-title"])
+        for (const branch of ["pin-bump/v1.2.3", "gh-readonly-queue/main/pr-9"])
+          expect(
+            jobsFor({
+              event: "workflow_run",
+              wf,
+              branch,
+              bump: "false",
+              maintain: "true",
+            }),
+          ).toEqual(["prepare", "reconcile", "report"]);
+      expect(
+        jobsFor({
+          event: "pull_request_target",
+          branch: "pin-bump/v1.2.3",
+          maintain: "true",
+        }),
+      ).toEqual(["prepare", "open", "reconcile", "report"]);
+      expect(
+        jobsFor({
+          event: "pull_request_target",
+          branch: "feature",
+          maintain: "true",
+        }),
+      ).toEqual([]);
     });
 
     // Every event either workflow may see, in both modes.
@@ -881,7 +885,7 @@ describe("pin-bump.yml", () => {
 
     it("a run with work takes its workflow's one group; an event no job takes gets its own, so it never replaces a pending run", () => {
       for (const [wf, shared, idle] of [
-        [BUMP, "pin-bump", "pin-bump-idle-42"],
+        [BUMP, "pin-bump", "pin-idle-42"],
         [LAND, "pin-land", "pin-land-idle-42"],
       ] as const)
         for (const o of EVENTS.filter((e) => triggers(wf, e))) {
@@ -1001,17 +1005,28 @@ describe("pin-bump.yml", () => {
   });
 
   it("isolates recovery from pin creation", () => {
-    expect(Object.keys(jobs)).toEqual(["prepare", "open", "recover", "report"]);
+    expect(Object.keys(jobs)).toEqual([
+      "prepare",
+      "open",
+      "reconcile",
+      "report",
+    ]);
     expect(jobs.open.needs).toBe("prepare");
-    expect(jobs.report.needs).toEqual(["prepare", "open", "recover"]);
+    expect(step("prepare", "inspect").if).toBe("vars.PIN_BUMP_DIRECT != 'on'");
+    expect(jobs.reconcile.needs).toBe("prepare");
+    expect(stepsOf("report")[1].env.BLOCKERS).toBe(
+      "${{ needs.reconcile.outputs.blockers }}",
+    );
+    expect(jobs.report.needs).toEqual(["prepare", "open", "reconcile"]);
   });
 
   it("grants nothing wide, one run at a time", () => {
     expect(w.permissions).toEqual({});
-    // checks and statuses read: the plan reads an open bump's checks (#425).
-    for (const j of [jobs.prepare, jobs.open])
+    // Read the release gates and candidate checks. Only the release App writes.
+    for (const j of [jobs.prepare, jobs.open, jobs.reconcile])
       expect(j.permissions).toEqual({
         contents: "read",
+        actions: "read",
         "pull-requests": "read",
         checks: "read",
         statuses: "read",
@@ -1057,7 +1072,7 @@ describe("pin-bump.yml", () => {
     expect(ups[0].with.path).toMatch(/\/pnpm-lock\.yaml$/);
     expect(ups[0].with.name).toBe(
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      "pin-bump-lock-${{ steps.plan.outputs.tag }}",
+      "pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}",
     );
     expect(JSON.stringify(jobs.prepare)).not.toContain("redline-regen");
   });
@@ -1079,10 +1094,10 @@ describe("pin-bump.yml", () => {
     const co = open.filter((s) => s.uses?.startsWith("actions/checkout@"));
     expect(co).toHaveLength(1);
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(co[0].with.ref).toBe("${{ github.sha }}");
+    expect(co[0].with.ref).toBe("refs/heads/main");
   });
 
-  it("open plans again itself and takes only the lockfile by its own tag, as data", () => {
+  it("open plans again and accepts only its lockfile for the base, public SHA and tag", () => {
     const open = stepsOf("open");
     const names = open.map((s) => s.id ?? s.name ?? s.uses);
     expect(names.indexOf("plan")).toBeGreaterThan(-1);
@@ -1092,7 +1107,9 @@ describe("pin-bump.yml", () => {
     expect(dls).toHaveLength(1);
     const dl = dls[0];
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(dl.with.name).toBe("pin-bump-lock-${{ steps.plan.outputs.tag }}");
+    expect(dl.with.name).toBe(
+      "pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}",
+    );
     expect(JSON.stringify(jobs.open)).not.toContain("redline-regen");
     // the token is minted only after the lockfile is in place
     const at = (f: (s: Step) => boolean) => open.findIndex(f);
@@ -1106,6 +1123,52 @@ describe("pin-bump.yml", () => {
     const take = open.find((s) => s.name === "Take the lockfile as data");
     expect(take.run).toContain("-L");
     expect(take.run).toContain("10000000");
+  });
+
+  it("holds the open job when the checked-out main, public tag or public commit moved after prepare", () => {
+    const bin = mkdtempSync(join(tmpdir(), "pin-plan-"));
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh
+printf "%s\\n" "$CURRENT_BASE"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(bin, "node"),
+      `#!/bin/sh
+printf "bump=true\\ntag=%s\\nsha=%s\\n" "$CURRENT_TAG" "$CURRENT_SHA"
+`,
+      { mode: 0o755 },
+    );
+    const env = {
+      PATH: bin + ":" + process.env.PATH,
+      CURRENT_BASE: OLD_SHA,
+      PREPARED_BASE: OLD_SHA,
+      CURRENT_TAG: "v1.2.3",
+      PREPARED_TAG: "v1.2.3",
+      CURRENT_SHA: NEW_SHA,
+      PREPARED_SHA: NEW_SHA,
+      MODE: "plan",
+      GITHUB_REPOSITORY: REPO,
+    };
+    for (const change of [
+      {},
+      { CURRENT_BASE: NEW_SHA },
+      { CURRENT_TAG: "v1.2.4" },
+      { CURRENT_SHA: OLD_SHA },
+    ]) {
+      const output = join(bin, "output");
+      writeFileSync(output, "");
+      const r = spawnSync("bash", ["-c", step("open", "plan").run], {
+        encoding: "utf8",
+        env: { ...env, ...change, GITHUB_OUTPUT: output },
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(readFileSync(output, "utf8")).toContain(
+        Object.keys(change).length ? "bump=false" : "bump=true",
+      );
+    }
   });
 
   it("writes only with the release App's token, scoped to contents and PRs", () => {
@@ -1133,14 +1196,14 @@ describe("pin-bump.yml", () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
     expect(push.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(c.env.BASE).toBe("${{ github.sha }}");
+    expect(c.env.BASE).toBe("${{ steps.base.outputs.commit }}");
     for (const call of ["git/blobs", "git/trees", "git/commits"])
       expect(c.run).toContain(call);
     expect(c.run).toContain('echo "commit=$commit" >> "$GITHUB_OUTPUT"');
     expect(c.run).not.toContain("git/refs");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
     expect(push.env.COMMIT).toBe("${{ steps.commit.outputs.commit }}");
-    for (const call of ["git/refs/heads/$BRANCH", "git/refs"])
+    for (const call of ["git/matching-refs/heads/$BRANCH", "git/refs"])
       expect(push.run).toContain(call);
     // Only the pin files and the lockfile, as regular files, on top of the main
     // sha the job checked out.
@@ -1151,8 +1214,8 @@ describe("pin-bump.yml", () => {
     expect(c.run).toContain("parents: [$p]");
     // No author or committer is set, so GitHub records the App and signs it.
     expect(c.run).not.toMatch(/author|committer/);
-    // An existing branch is moved with force; a new one is created.
-    expect(push.run).toContain("-F force=true");
+    // Reuse a matching branch or create one.
+    expect(push.run).not.toContain("force=true");
     expect(push.run).toContain("-X POST");
     for (const r of [c.run, push.run])
       expect(r).not.toMatch(/\bgit (commit|push|config|switch|add)\b/);
@@ -1176,7 +1239,13 @@ describe("pin-bump.yml", () => {
         `return ${String(expr)
           .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
           .replaceAll("vars.PIN_BUMP_DIRECT", "vars.direct")};`,
-      )({ direct }, { plan: { outputs: { bump: "true" } } });
+      )(
+        { direct },
+        {
+          plan: { outputs: { bump: "true" } },
+          push: { outputs: { head: NEW_SHA } },
+        },
+      );
     const runs = (direct: string | null) =>
       stepsOf("open")
         .filter((s) => !s.if || evalExpr(s.if, direct))
@@ -1194,7 +1263,7 @@ describe("pin-bump.yml", () => {
     it("the PR mode pushes the branch and opens the PR, and stages nothing", () => {
       const names = runs(null);
       expect(names).toContain("commit");
-      expect(names).toContain("Push the branch");
+      expect(names).toContain("push");
       expect(names).toContain("Open the PR (never armed)");
       expect(names).not.toContain(STAGE);
       const push = stepsOf("open").find((s) => s.name === "Push the branch");
@@ -1206,13 +1275,13 @@ describe("pin-bump.yml", () => {
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
       expect(pr.env.BRANCH).toBe("${{ steps.plan.outputs.branch }}");
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(pr.env.SUPERSEDE).toBe("${{ steps.plan.outputs.supersede }}");
+      expect(pr.env.PIN_HEAD).toBe("${{ steps.push.outputs.head }}");
     });
 
     it("the direct mode stages on pin-land and never pushes a PR branch, opens a PR or moves main", () => {
       const names = runs("on");
       expect(names).toContain("commit");
-      expect(names).not.toContain("Push the branch");
+      expect(names).not.toContain("push");
       expect(names).not.toContain("Open the PR (never armed)");
       expect(names).toContain(STAGE);
       for (const j of ["prepare", "open"])
@@ -1226,7 +1295,7 @@ describe("pin-bump.yml", () => {
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
       expect(l.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.BASE).toBe("${{ github.sha }}");
+      expect(l.env.BASE).toBe("${{ steps.base.outputs.commit }}");
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
       expect(l.env.COMMIT).toBe("${{ steps.commit.outputs.commit }}");
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
@@ -1279,9 +1348,9 @@ describe("pin-bump.yml", () => {
             ),
           )
           .map(([k]) => k);
-      expect(tokened(jobs)).toEqual(["open", "recover"]);
-      expect(jobs.recover.environment).toBe("release-app");
-      expect(stepsOf("recover")[0].with?.ref).toBe("refs/heads/main");
+      expect(tokened(jobs)).toEqual(["open", "reconcile"]);
+      expect(jobs.reconcile.environment).toBe("release-app");
+      expect(stepsOf("reconcile")[0].with?.ref).toBe("refs/heads/main");
       expect(tokened(landJobs)).toEqual(["land"]);
       expect(jobs.open.environment).toBe("release-app");
     });
@@ -1331,8 +1400,11 @@ describe("pin-bump.yml", () => {
     for (const j of ["prepare", "open"]) {
       const steps = stepsOf(j);
       const i = steps.findIndex((s) => s.id === "plan");
-      for (const s of steps.slice(i + 1))
-        expect(s.if).toContain("steps.plan.outputs.bump == 'true'");
+      for (const s of steps.slice(i + 1)) {
+        if (s.name === "Open the PR (never armed)")
+          expect(s.if).toContain("steps.push.outputs.head != ''");
+        else expect(s.if).toContain("steps.plan.outputs.bump == 'true'");
+      }
     }
     expect(jobs.open.if).toContain("needs.prepare.outputs.bump == 'true'");
   });
@@ -1366,17 +1438,25 @@ describe("pin-bump.yml", () => {
     // The RESULT expression is plain JS once the needs are bound.
     const resultOf =
       (r: Step) =>
-      (prepare: string, open: string, land = "skipped") => {
+      (
+        prepare: string,
+        open: string,
+        land = "skipped",
+        reconcile = "skipped",
+      ) => {
         const expr = String(r.env.RESULT)
           .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
           .replaceAll("needs.prepare.result", "prepare")
           .replaceAll("needs.open.result", "open")
-          .replaceAll("needs.land.result", "land");
-        return new Function("prepare", "open", "land", `return ${expr};`)(
-          prepare,
-          open,
-          land,
-        );
+          .replaceAll("needs.land.result", "land")
+          .replaceAll("needs.reconcile.result", "reconcile");
+        return new Function(
+          "prepare",
+          "open",
+          "land",
+          "reconcile",
+          `return ${expr};`,
+        )(prepare, open, land, reconcile);
       };
     const result = resultOf(rep[0]);
 
@@ -1388,6 +1468,10 @@ describe("pin-bump.yml", () => {
       expect(result("failure", "skipped")).toBe("failure");
       // a prepare past its timeout is reported cancelled, so it files an issue
       expect(result("cancelled", "skipped")).toBe("failure");
+      for (const outcome of ["failure", "cancelled"])
+        expect(result("success", "skipped", "skipped", outcome)).toBe(
+          "failure",
+        );
       // land is pin-land.yml's: it never colours this report
       expect(rep[0].env.RESULT).not.toContain("needs.land");
     });
@@ -1406,14 +1490,8 @@ describe("pin-bump.yml", () => {
       expect(lrep[0].run).toContain('title="pin-land failed"');
       // never the opener's issue: a green land must not close a red plan's
       expect(lrep[0].run).not.toContain("pin-bump failed");
-      expect(lrep[0].run.replace('title="pin-land failed"', "")).toBe(
-        rep[0].run
-          .replace('title="pin-bump failed"', "")
-          .replace(
-            "The pin-bump workflow failed",
-            "The pin-land workflow failed",
-          ),
-      );
+      expect(lrep[0].run).toContain("The pin-land workflow failed: $RUN");
+      expect(lrep[0].run).toContain('gh issue close "$open"');
     });
 
     const bin = mkdtempSync(join(tmpdir(), "fake-gh-"));
@@ -1468,8 +1546,9 @@ esac
           env: {
             PATH: bin + ":" + process.env.PATH,
             GITHUB_REPOSITORY: REPO,
-            TAG: tag,
-            EVIDENCE: `Failing job: ${job}`,
+            BLOCKERS: JSON.stringify([
+              { tag, evidence: `Failing job: ${job}` },
+            ]),
             FAKE_ISSUES: JSON.stringify(issues),
           },
         });
@@ -1501,10 +1580,10 @@ esac
       );
     });
 
-    it("red with one already open comments on it and opens no second", () => {
+    it("a repeated failure leaves the existing blocker untouched", () => {
       const calls = run("failure", { FAKE_OPEN: "12" });
       expect(calls.some((c) => c.startsWith("issue create"))).toBe(false);
-      expect(calls.some((c) => c.startsWith("issue comment 12"))).toBe(true);
+      expect(calls.every((c) => c.startsWith("issue list"))).toBe(true);
     });
 
     it("green closes the open issue, and does nothing when none is open", () => {
@@ -1552,10 +1631,8 @@ describe("planDirect", () => {
           number: 7,
           headRefName: branchOf("v0.137.0"),
           url: "u",
-          createdAt: hoursAgo(100),
         },
       ],
-      taken: [{ number: 7, state: "CLOSED" }],
     });
     expect(r).toMatchObject({ bump: true, tag: "v0.137.0" });
     expect(w.calls.some((c) => c[0] === "pr")).toBe(false);

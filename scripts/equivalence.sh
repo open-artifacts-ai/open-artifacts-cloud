@@ -66,7 +66,6 @@ ALLOW=(
   scripts/ops/deploy-waves.test.ts
   .github/workflows/hosted-release.yml
   .github/workflows/pin-bump.yml
-  .github/workflows/pin-bump-arm.yml
   .github/workflows/pin-land.yml
   .github/workflows/hosted-release-alert.yml
   .github/workflows/staging-release-chain.yml

@@ -6,12 +6,12 @@
 // on a fresh snapshot and enables auto-merge pinned to that head sha (a push in between
 // makes GitHub refuse). Needs GH_TOKEN; `arm` runs with the release App's token.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
 import {
   BRANCH_PREFIX,
   compareTags,
+  newestRelease,
   PUBLIC_REPO,
   pinField,
   rewritePin,
@@ -446,7 +446,7 @@ function listBumpPrs(exec: Exec, repo: string): Listed[] {
         "api",
         "--paginate",
         "--slurp",
-        `repos/${repo}/pulls?state=open&per_page=100`,
+        `repos/${repo}/pulls?state=open&base=main&per_page=100`,
       ]),
     ).flat() as Listed[]
   ).filter((p) => p.user.login === BOT && p.head.ref.startsWith(BRANCH_PREFIX));
@@ -780,13 +780,50 @@ export function run(o: {
   armed: number[];
   disarmed: number[];
   noticed: number[];
+  blockers: { tag: string; evidence: string }[];
 } {
   const armed: number[] = [];
   const disarmed: number[] = [];
   const noticed: number[] = [];
   let noticeError: unknown;
   let write = false;
-  for (const p of listBumpPrs(o.exec, o.repo)) {
+  const blockers: { tag: string; evidence: string }[] = [];
+  const pins = listBumpPrs(o.exec, o.repo);
+  const latest = pins.length ? newestRelease(o.exec, o.publicRepo) : undefined;
+  let current: string | undefined;
+  if (pins.length) {
+    try {
+      current = pinField(raw(o.exec, o.repo, "PUBLIC_PIN", "main"), "tag");
+    } catch (error) {
+      // Leave stale-PR cleanup for the next event. The armer still rechecks
+      // bot-owned auto-merge requests and disables any it cannot validate.
+      o.log(`cannot read main's pin: ${msg(error)}`);
+    }
+  }
+  for (const p of pins) {
+    const tag = BRANCH.exec(p.head.ref)?.[1];
+    if (!tag || p.head.repo?.full_name !== o.repo) continue;
+    if (current && compareTags(tag, current) <= 0) {
+      write = true;
+      if (o.mode === "arm") {
+        const fresh = listBumpPrs(o.exec, o.repo).find(
+          (pr) => pr.number === p.number,
+        );
+        if (
+          fresh?.head.sha === p.head.sha &&
+          fresh.head.ref === p.head.ref &&
+          fresh.head.repo?.full_name === o.repo &&
+          compareTags(
+            tag,
+            pinField(raw(o.exec, o.repo, "PUBLIC_PIN", "main"), "tag"),
+          ) <= 0
+        )
+          gh(o.exec, ["pr", "close", String(p.number), "--repo", o.repo], {
+            write: true,
+          });
+      }
+      continue;
+    }
     let view: View;
     try {
       view = readView(o.exec, o.repo, p.number);
@@ -794,9 +831,27 @@ export function run(o: {
       o.log(`#${p.number}: leave: cannot read its state: ${msg(e)}`);
       continue;
     }
+    const ejections =
+      !view.armed && view.oid === p.head.sha
+        ? pinEjections(o.exec, o.repo, p.number, view.oid)
+        : undefined;
+    if (ejections && ejections.length >= 2) {
+      blockers.push({
+        tag,
+        evidence: blockedEvidence(
+          o.exec,
+          o.repo,
+          p.number,
+          ejections.at(-1) ?? "",
+        ),
+      });
+      continue;
+    }
+    if (tag !== latest) continue;
     const ours = view.armed && view.autoMergeBy === BOT;
     let input: Input | undefined;
     let d: Decision;
+    let retry = false;
     try {
       const commits = readCommits(o.exec, o.repo, p.number);
       if (ours && !botOnly(commits))
@@ -804,6 +859,17 @@ export function run(o: {
       else {
         input = gather(o.exec, o.repo, o.publicRepo, p, view, commits);
         d = decide(input);
+        if (!view.armed) {
+          const candidate = decide({ ...input, queueRuns: [] });
+          if (candidate.arm) {
+            if (ejections?.length === 1) {
+              retry = true;
+              d = candidate;
+            } else if (!ejections || ejections.length > 1) {
+              d = no("pin head changed, is queued, or exhausted its retry");
+            }
+          }
+        }
       }
     } catch (e) {
       d = no(`could not read what it needs: ${msg(e)}`);
@@ -858,6 +924,13 @@ export function run(o: {
         o.log(`#${p.number}: leave: ${wait}`);
         continue;
       }
+      // The queue may have changed while the release gates were read.
+      if (
+        retry &&
+        o.mode === "arm" &&
+        pinEjections(o.exec, o.repo, p.number, input.headOid)?.length !== 1
+      )
+        continue;
       write = true;
       if (o.mode === "arm") {
         gh(
@@ -901,7 +974,7 @@ export function run(o: {
     }
   }
   if (noticeError) throw noticeError;
-  return { write, armed, disarmed, noticed };
+  return { write, armed, disarmed, noticed, blockers };
 }
 
 type QueueEvent = {
@@ -913,38 +986,34 @@ type QueueEvent = {
 
 /** Queue entries following this head only. A later enqueue, manual removal,
  * or truncated history cannot authorize another retry. */
-export function failedEjections(events: QueueEvent[], head: string): string[] {
+export function failedEjections(
+  events: QueueEvent[],
+  head: string,
+): string[] | undefined {
   const start = events
     .map((e) => e.__typename)
     .lastIndexOf("PullRequestCommit");
-  if (start < 0 || events[start]?.commit?.oid !== head) return [];
+  if (start < 0 || events[start]?.commit?.oid !== head) return undefined;
   const changes = events.slice(start + 1);
   if (changes.some((e) => e.__typename === "HeadRefForcePushedEvent"))
-    return [];
+    return undefined;
   const automatic = (event: QueueEvent | undefined) =>
     event?.__typename === "RemovedFromMergeQueueEvent" &&
     event.actor?.__typename === "Bot" &&
     event.actor.login === "github-merge-queue";
-  if (!automatic(changes.at(-1))) return [];
+  if (changes.length && !automatic(changes.at(-1))) return undefined;
   return changes.filter(automatic).map((e) => e.beforeCommit?.oid ?? "");
 }
 
-export function recoverPin(
+export function pinEjections(
   exec: Exec,
   repo: string,
   number: number,
   head: string,
-  output: (s: string) => void,
-): void {
-  const p = listBumpPrs(exec, repo).find((pr) => pr.number === number);
-  if (!p || p.head.sha !== head || p.head.repo?.full_name !== repo) return;
-  const view = readView(exec, repo, number);
-  if (view.armed || view.oid !== head) return;
-  const tag = BRANCH.exec(p.head.ref)?.[1];
-  if (!tag) return;
+): string[] | undefined {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$n:Int!) {
-    repository(owner:$owner,name:$name){pullRequest(number:$n){
+    repository(owner:$owner,name:$name){pullRequest(number:$n){headRefOid isInMergeQueue autoMergeRequest { enabledAt }
       timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,HEAD_REF_FORCE_PUSHED_EVENT]){
         nodes{__typename ... on PullRequestCommit{commit{oid}} ... on RemovedFromMergeQueueEvent{actor{__typename login} beforeCommit{oid}}}
       }
@@ -964,82 +1033,58 @@ export function recoverPin(
       `n=${number}`,
     ]),
   );
-  const events = failedEjections(
-    history.data.repository.pullRequest.timelineItems.nodes,
-    head,
-  );
-  if (!events.length) return;
-  if (events.length > 1) {
-    const group = events.at(-1) ?? "";
-    const groupKnown = SHA.test(group);
-    const checksUrl = groupKnown
-      ? `https://github.com/${repo}/commit/${group}/checks`
-      : `https://github.com/${repo}/pull/${number}/checks`;
-    let evidence = `No failing job was reported. Checks: ${checksUrl}`;
-    if (groupKnown) {
-      try {
-        const pages: { check_runs: CheckRun[] }[] = JSON.parse(
-          gh(exec, [
-            "api",
-            "--paginate",
-            "--slurp",
-            `repos/${repo}/commits/${group}/check-runs?per_page=100`,
-          ]),
+  const pr = history.data.repository.pullRequest;
+  if (
+    pr.headRefOid !== head ||
+    pr.isInMergeQueue !== false ||
+    pr.autoMergeRequest !== null
+  )
+    return undefined;
+  return failedEjections(pr.timelineItems.nodes, head);
+}
+
+function blockedEvidence(
+  exec: Exec,
+  repo: string,
+  number: number,
+  group: string,
+): string {
+  const groupKnown = SHA.test(group);
+  const checksUrl = groupKnown
+    ? `https://github.com/${repo}/commit/${group}/checks`
+    : `https://github.com/${repo}/pull/${number}/checks`;
+  let evidence = `No failing job was reported. Checks: ${checksUrl}`;
+  if (groupKnown) {
+    try {
+      const pages: { check_runs: CheckRun[] }[] = JSON.parse(
+        gh(exec, [
+          "api",
+          "--paginate",
+          "--slurp",
+          `repos/${repo}/commits/${group}/check-runs?per_page=100`,
+        ]),
+      );
+      const prefix = `https://github.com/${repo}/actions/runs/`;
+      const failed = pages
+        .flatMap((page) => page.check_runs)
+        .filter(
+          (check) =>
+            check.app?.slug === "github-actions" &&
+            check.head_sha === group &&
+            HOLDING.includes(check.conclusion) &&
+            check.details_url?.startsWith(prefix) &&
+            /^\d+\/job\/\d+$/.test(check.details_url.slice(prefix.length)),
         );
-        const prefix = `https://github.com/${repo}/actions/runs/`;
-        const failed = pages
-          .flatMap((page) => page.check_runs)
-          .filter(
-            (check) =>
-              check.app?.slug === "github-actions" &&
-              check.head_sha === group &&
-              HOLDING.includes(check.conclusion) &&
-              check.details_url?.startsWith(prefix) &&
-              /^\d+\/job\/\d+$/.test(check.details_url.slice(prefix.length)),
-          );
-        // CI's overlay job summarizes the matrix. Link the failed shard itself.
-        const job =
-          failed.find((check) => /^overlay \(.+\)$/.test(check.name)) ??
-          failed[0];
-        if (job) evidence = `Failing job: ${job.details_url}`;
-      } catch {
-        evidence = `Could not read the failing job. Checks: ${checksUrl}`;
-      }
+      // CI's overlay job summarizes the matrix. Link the failed shard itself.
+      const job =
+        failed.find((check) => /^overlay \(.+\)$/.test(check.name)) ??
+        failed[0];
+      if (job) evidence = `Failing job: ${job.details_url}`;
+    } catch {
+      evidence = `Could not read the failing job. Checks: ${checksUrl}`;
     }
-    output(`tag=${tag}`);
-    output(`evidence=${evidence}`);
-    return;
   }
-  const input = gather(
-    exec,
-    repo,
-    PUBLIC_REPO,
-    p,
-    view,
-    readCommits(exec, repo, number),
-  );
-  // Only the failed queue verdict is eligible for one retry. All checks on
-  // the candidate itself, the published tag and bot provenance still apply.
-  if (!decide({ ...input, queueRuns: [] }).arm) return;
-  const hold = gateRefusal(readGate(exec, repo, input.mainPin));
-  if (hold) throw new Error(hold);
-  const current = readView(exec, repo, number);
-  if (current.armed || current.oid !== head) return;
-  gh(
-    exec,
-    [
-      "pr",
-      "merge",
-      String(number),
-      "--auto",
-      "--squash",
-      "--match-head-commit",
-      head,
-      "--repo",
-      repo,
-    ],
-    { write: true },
-  );
+  return evidence;
 }
 type CheckRun = {
   name: string;
@@ -1052,7 +1097,9 @@ type CheckRun = {
 const realExec: Exec = (cmd, args) => {
   const r = spawnSync(cmd, args, {
     env:
-      args[0] === "pr" && args[1] === "merge" && process.env.QUEUE_TOKEN
+      ((args[0] === "pr" && ["merge", "close"].includes(args[1] ?? "")) ||
+        args.includes("POST")) &&
+      process.env.QUEUE_TOKEN
         ? { ...process.env, GH_TOKEN: process.env.QUEUE_TOKEN }
         : process.env,
     encoding: "utf8",
@@ -1071,28 +1118,6 @@ function main(argv: string[]) {
   const repo = i >= 0 ? argv[i + 1] : "";
   const j = argv.indexOf("--public");
   const publicRepo = (j >= 0 && argv[j + 1]) || PUBLIC_REPO;
-  if (
-    mode === "recover" &&
-    repo &&
-    process.env.GITHUB_EVENT_NAME === "pull_request_target"
-  ) {
-    const event = JSON.parse(
-      readFileSync(process.env.GITHUB_EVENT_PATH ?? "", "utf8"),
-    );
-    if (
-      event.action === "dequeued" &&
-      event.pull_request?.base?.ref === "main" &&
-      event.pull_request?.state === "open"
-    )
-      recoverPin(
-        realExec,
-        repo,
-        event.number,
-        event.pull_request.head.sha,
-        console.log,
-      );
-    return 0;
-  }
   if ((mode !== "plan" && mode !== "arm") || !repo) {
     console.error(
       "usage: pin-bump-arm.ts <plan|arm> --repo owner/name [--public owner/name]",
@@ -1106,7 +1131,8 @@ function main(argv: string[]) {
     publicRepo,
     log: (s) => console.error(`pin-bump-arm: ${s}`),
   });
-  if (mode === "plan") console.log(`write=${r.write}`);
+  console.log(`write=${r.write}`);
+  console.log(`blockers=${JSON.stringify(r.blockers)}`);
   return 0;
 }
 
