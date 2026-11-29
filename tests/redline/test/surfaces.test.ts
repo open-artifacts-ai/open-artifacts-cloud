@@ -286,7 +286,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     // Known interactive-only routes (direct and via helpers) are detected automatically.
     for (const r of [
       "POST /api/v1/members/:id/erase",
-      "PUT /api/v1/bus/share-notices",
+      "PUT /api/v1/bus/links",
       "PUT /api/v1/bus/roles",
       "DELETE /api/v1/bus/roles/:id",
     ]) {
@@ -365,8 +365,8 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
           "  return user;",
           "}",
           "export function mountA(app) {",
-          '  app.put(R.shareNotices, async (c) => { const user = await twice(c); return c.json({ re: /[{"]/ }); });',
-          "  app.get(R.shareNotices, async (c) => { const user = other(c); return c.json(user); });",
+          '  app.put(R.busLinks, async (c) => { const user = await twice(c); return c.json({ re: /[{"]/ }); });',
+          "  app.get(R.busLinks, async (c) => { const user = other(c); return c.json(user); });",
           "  // Optional browser check for an extra field: NOT interactive-only.",
           '  app.get("/optional-field", async (c) => {',
           "    const user = other(c);",
@@ -431,7 +431,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       "POST /api/v1/bus/machines/x",
       "POST /flag-write",
       "POST /pred-enforced",
-      "PUT /api/v1/bus/share-notices",
+      "PUT /api/v1/bus/links",
       "PUT /y",
     ]);
   });

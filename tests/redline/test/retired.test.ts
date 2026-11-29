@@ -9,7 +9,7 @@ import {
 } from "../src/retired.ts";
 import { SPLIT_RETIRED } from "../src/retired-split.ts";
 import { RETIRED_SURFACE_NAMES } from "../src/retired-surface-names.ts";
-import { readRepoFile } from "../src/surfaces.ts";
+import { probeCases, readRepoFile } from "../src/surfaces.ts";
 
 const manifest = () => {
   const loaded = loadManifest();
@@ -65,8 +65,13 @@ describe("retired live cases (#1235)", () => {
     expect(m.filter((c) => c.file !== "live/surfaces.test.ts")).toHaveLength(
       39,
     );
+    const retiredActive = probeCases().filter((p) =>
+      RETIRED_SURFACE_NAMES.has(p.name),
+    ).length;
     expect(RETIRED_SURFACE_NAMES.size).toBe(203);
-    expect(SPLIT_RETIRED).toHaveLength(282);
+    // 79 non-surface retired cases plus every still-present retired surface probe
+    // (dropping a retired route in public removes it from probeCases() cleanly).
+    expect(SPLIT_RETIRED).toHaveLength(79 + retiredActive);
     for (const r of SPLIT_RETIRED)
       expect(has(r.file, r.name), r.name).toBe(false);
     for (const [file, name] of [
