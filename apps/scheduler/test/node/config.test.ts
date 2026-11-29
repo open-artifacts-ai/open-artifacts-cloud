@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { HOSTED_DOMAINS, NAMESPACES, platformNames } from "@oa/provision";
 import { describe, expect, it } from "vitest";
 import { HOSTED_BUS_LIFTED } from "../../../../tests/redline/src/bus-gate.ts";
+import { FLEET_WAKE_MAX_RETRIES } from "../../src/provapi/wake.ts";
 
 const app = join(dirname(fileURLToPath(import.meta.url)), "../..");
 // Strip // and /* */ comments outside strings.
@@ -48,9 +49,9 @@ describe("wrangler.jsonc", () => {
         FLEET_CANARY: env === "staging" ? "i33m6mbc3zuz" : "ifhx5rpmrhwh",
         // The smoke's token and share target are secrets, never vars: no
         // address is ever committed. No install goes second (cloud #433).
-        // #1343: required on prod, its smoke secrets set; off on staging
-        // until its setup.
-        FLEET_SMOKE: env === "staging" ? "off" : "required",
+        // #1343: required on both, each env's smoke secrets set (staging's
+        // since 2026-11-26, cloud #264).
+        FLEET_SMOKE: "required",
         // The share check is on in both: an explicit, committed choice.
         FLEET_SMOKE_SHARE: "on",
         // #1299: on exactly when red-line's flag says the /bus routes are
@@ -97,10 +98,27 @@ describe("wrangler.jsonc", () => {
         },
       ]);
       // The signups duty's producer (src/provapi/signups.ts), this env's
-      // queue only.
+      // queue only; and the consumer of this env's fleet wake (cloud #264,
+      // src/provapi/wake.ts): delivered at once, one batch at a time.
       expect(e.queues).toEqual({
-        producers: [{ binding: "SIGNUPS", queue: names.signups }],
+        producers: [
+          { binding: "SIGNUPS", queue: names.signups },
+          { binding: "FLEET_WAKE", queue: names.fleetWake },
+        ],
+        consumers: [
+          {
+            queue: names.fleetWake,
+            max_batch_size: 1,
+            max_batch_timeout: 0,
+            // The backoff's budget (wake.ts), pinned to the code's.
+            max_retries: FLEET_WAKE_MAX_RETRIES,
+            max_concurrency: 1,
+          },
+        ],
       });
+      expect(names.fleetWake).toBe(
+        env === "staging" ? "oa-s-fleet-wake" : "oa-p-fleet-wake",
+      );
       // The operator alerts' one sending binding (src/provapi/alerts.ts),
       // restricted to the env's ALERT_TO (the same placeholder as the var).
       expect(e.send_email).toEqual([
@@ -128,13 +146,21 @@ describe("wrangler.jsonc", () => {
       // install ids, fixed categories and counts (pinned in scheduler.test.ts).
       expect(e.observability).toEqual({ enabled: true });
       // Only what the brief lists: no KV, R2 or other bindings.
-      for (const k of [
-        "kv_namespaces",
-        "r2_buckets",
-        "durable_objects",
-        "secrets",
-      ])
+      for (const k of ["kv_namespaces", "r2_buckets", "secrets", "migrations"])
         expect(e).not.toHaveProperty(k);
+      // The one Durable Object binding (cloud #264): the provisioner's
+      // JobWait, no class of its own.
+      if (env === "prod") expect(e.durable_objects).toBeUndefined();
+      else
+        expect(e.durable_objects).toEqual({
+          bindings: [
+            {
+              name: "JOB_WAIT",
+              class_name: "JobWait",
+              script_name: platformNames(env).provisioner,
+            },
+          ],
+        });
     }
     expect(platformNames("staging").scheduler).toBe("oa-s-scheduler");
     expect(platformNames("prod").scheduler).toBe("oa-p-scheduler");
@@ -163,6 +189,7 @@ describe("wrangler.jsonc", () => {
       "services",
       "workflows",
       "send_email",
+      "queues",
     ])
       expect(cfg).not.toHaveProperty(k);
   });

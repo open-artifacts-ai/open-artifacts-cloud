@@ -9,8 +9,11 @@
 // dedicated smoke member. Then every other install that is behind moves at
 // once (cloud #433, Leo: "as soon as we have a healthy probe, we can keep
 // going"; leo goes with the rest). FLEET_CONCURRENCY only bounds how many
-// upgrades are open at a time; while the canary's upgrade is open, the tick
-// re-checks it every FLEET_FAST_POLL_MS (fleetFast). Only serving,
+// upgrades are open at a time. Nothing here waits or polls (cloud #264, Leo:
+// "Everything should be event-based, push, never PULL"): each run is one
+// pass, started by an event (the deploy's wake, and every ManageInstall
+// job's end, wake.ts), and a pass that only time can finish (a probe or
+// smoke to repeat) asks its message back with a backoff. Only serving,
 // active, idle installs with health ok and test hooks off move: a broken
 // install is skipped (version_skew reports it), so it can't halt a release.
 // The exception is an install on a halted version, or one that halted a
@@ -19,15 +22,23 @@
 // install can't halt every release. An install above the target is never
 // downgraded.
 //
-// Settle (the "soaked" marks, so state carries over): every tick probes the
+// Settle (the "soaked" marks, so state carries over): every pass probes the
 // installs upgraded to the target. With the smoke required, one passing probe
-// settles an install (FLEET_SOAK_MS is 0). With the smoke off (staging), its
+// settles an install (FLEET_SOAK_MS is 0). With the smoke off, its
 // probes must pass unbroken for FLEET_SOAK_MIN; a gap over FLEET_SOAK_GAP_MS
-// restarts that clock, as a failure does.
+// restarts that clock, as a failure does. That soak is a timer by design, so
+// where the smoke is off the 2-minute tick keeps its fleet duty
+// (provapi/index.ts tickRunsFleet).
 //
-// Smoke: once the canary has settled, smoke() runs once per tick until it
-// passes (fleet_smoked). The canary answering wrongly halts the version at
-// once; a timeout, network error or 5xx counts once, and a second at least
+// Every pass works from state, never from the message that started it: any
+// event (a job's end, a deploy's wake) re-reads the whole fleet, so one lost
+// message is recovered by the next event of any kind. Where the smoke is
+// required no tick runs the fleet (cloud #264); the 2-minute cron
+// keeps only its alert marks (fleetMarks).
+//
+// Smoke: once the canary has settled, smoke() runs in the same pass, then
+// once per pass until it passes (fleet_smoked). The canary answering wrongly
+// halts the version at once; a timeout, network error or 5xx counts once, and a second at least
 // FLEET_FAIL_GAP_MS later halts. A smoke that can't run as set up (no token, smoke not a plain
 // member, a bad share target) never passes and never halts: fleet_halted names it
 // (smoke_unconfigured). Running out of the tick's time is neither.
@@ -50,15 +61,18 @@ import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
 import type { Condition } from "./conditions.js";
 import { bound, d1, type ProvapiEnv, within } from "./env.js";
 import { type HealthProbe, publicRouteProbe } from "./health.js";
+import { type JobWaitNamespace, jobsChanged } from "./job-wait.js";
 import { insertSystemJob, startJob } from "./jobs.js";
 import { dutyCategory } from "./run.js";
 import {
   SMOKE_BUDGET_MS,
   SMOKE_CALL_MS,
+  type SmokeCheck,
   type SmokeInput,
   type SmokeResult,
   smoke,
 } from "./smoke.js";
+import { claimState, unclaimState } from "./state.js";
 
 /**
  * Open fleet upgrades at a time, the insert's own guard included. After the
@@ -73,17 +87,25 @@ export const FLEET_CONCURRENCY = 50;
 export const FLEET_SOAK_MS = 0;
 /**
  * A second failed probe (or smoke transport failure) of a version halts it
- * only this long after the first: fast polling must not halt on one blip.
+ * only this long after the first: a quick retry must not halt on one blip.
  */
 export const FLEET_FAIL_GAP_MS = 60_000;
-/** While the canary's upgrade is open, the tick re-checks it this often. */
-export const FLEET_FAST_POLL_MS = 3_000;
 /**
- * fleetFast's deadline from the duty's start: the fleet duty's 25 s budget
- * less a 2 s margin. A pass starts only if a slow probe and the smoke's
- * cleanup still fit; the smoke gets only the time left (smokeCanary).
+ * A pass's deadline from its start on the 2-minute tick (smoke off only):
+ * the fleet duty's 25 s budget less a 2 s margin. The smoke gets only the
+ * time left, its cleanup aside (smokeCanary). A wake (wake.ts) passes its own.
  */
-export const FLEET_FAST_DEADLINE_MS = 23_000;
+export const FLEET_TICK_DEADLINE_MS = 23_000;
+/**
+ * The fleet run's lease (platform_state), ported from cloud #458: one run at
+ * a time, the 2-minute tick's fleet duty and the deploy's wake run (wake.ts)
+ * alike, so the two never act side by side. A run that never gives it back
+ * (killed mid-run) holds it this long, longer than the longest run
+ * (FLEET_WAKE_TIMEOUT_MS in wake.ts): the ticks in between skip the fleet,
+ * and the first one after it takes it.
+ */
+export const FLEET_LEASE_KEY = "scheduler_fleet_lease";
+export const FLEET_LEASE_MS = 320_000;
 /** The smoke's cleanup runs past its budget: two calls (unshare, delete). */
 export const FLEET_SMOKE_CLEANUP_MS = 2 * SMOKE_CALL_MS;
 /**
@@ -163,6 +185,16 @@ export const FLEET_BLOCKED_PREFIX = "fleet_blocked:";
 export const FLEET_RETRY_PREFIX = "fleet_retry:";
 /** `fleet_behind:<id>`: when the duty first saw it off the target. */
 export const FLEET_BEHIND_PREFIX = "fleet_behind:";
+/**
+ * `fleet_done:<version>` (cloud #264): when a pass first found the rollout
+ * finished: the canary settled and smoked, nothing open, every upgraded
+ * install settled, and every install it waits for (eligible, busy or not) on
+ * the version or above and idle: a busy install never counts as upgraded. Installs the
+ * fleet leaves out (broken, suspended, paused, red-line) are not waited on;
+ * version_skew reports them. Set once; the next prod deploy records it
+ * (platform-db.ts fleet-done-all).
+ */
+export const FLEET_DONE_PREFIX = "fleet_done:";
 
 /**
  * `platform_verified:<version>` (#1229): written by the platform deploy once
@@ -185,6 +217,7 @@ const VERSIONED_PREFIXES = [
   FLEET_SMOKE_FAIL_PREFIX,
   FLEET_SMOKE_HALT_PREFIX,
   FLEET_SMOKE_CONFIG_PREFIX,
+  FLEET_DONE_PREFIX,
 ] as const;
 
 const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/;
@@ -228,6 +261,11 @@ const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'
 const ON_TRY = `(EXISTS (SELECT 1 FROM platform_state v WHERE v.key GLOB '${FLEET_HALT_PREFIX}' || version || ':*' OR v.key GLOB '${FLEET_HALT_PREFIX}*:' || install_id)
   AND NOT EXISTS (SELECT 1 FROM platform_state t WHERE t.key = '${FLEET_RETRY_PREFIX}' || install_id))`;
 const ELIGIBLE = `state = 'active' AND install_state = 'active' AND active_job_id IS NULL AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
+// The installs a finished rollout waits for (cloud #264): ELIGIBLE, busy or
+// not. A busy one can't be started now, but it is not upgraded either: it
+// keeps fleet_done unwritten until it is on the target and idle.
+const WAITED = `state = 'active' AND install_state = 'active' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
+const UNFINISHED = `SELECT version, active_job_id FROM install_status WHERE ${WAITED} AND install_id <> ?2 AND (version <> ?1 OR active_job_id IS NOT NULL)`;
 const CANARY = `SELECT install_id, version, app_host, state, install_state, serving_mode, active_job_id, test_hooks, health FROM install_status WHERE install_id = ?1`;
 // The canary's latest upgrade to ?2, any actor.
 const CANARY_JOB = `SELECT status, error_code FROM jobs WHERE install_id = ?1 AND kind = 'upgrade' AND json_extract(args, '$.to') = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`;
@@ -287,7 +325,8 @@ const OWE_EMAIL =
 // A started instance stops at its recheck (checkJob: the job is failed), so
 // no terminate. Queued only: one already running finishes.
 const CANCEL_QUEUED = `UPDATE jobs AS j SET status = 'failed', error_code = 'canceled', error_message = 'the fleet rollout of this version halted', finished_at = ?2, updated_at = ?2
-WHERE ${FLEET_UP} AND j.status = 'queued' AND json_extract(j.args, '$.to') = ?1`;
+WHERE ${FLEET_UP} AND j.status = 'queued' AND json_extract(j.args, '$.to') = ?1
+RETURNING id`;
 
 interface CanaryRow {
   install_id: string;
@@ -318,11 +357,16 @@ interface StateRow {
 interface FleetState {
   rows: Map<string, StateRow>;
   behind: Map<string, number>;
+  /** JobWait (cloud #264): the halt's canceled jobs are pushed to it. */
+  jobWait?: JobWaitNamespace;
 }
 
-async function fleetState(db: D1Database): Promise<FleetState> {
+async function fleetState(
+  db: D1Database,
+  jobWait?: JobWaitNamespace,
+): Promise<FleetState> {
   const { results } = await d1(db.prepare(STATE).all<StateRow>());
-  const s: FleetState = { rows: new Map(), behind: new Map() };
+  const s: FleetState = { rows: new Map(), behind: new Map(), jobWait };
   for (const r of results) {
     s.rows.set(r.key, r);
     if (r.key.startsWith(FLEET_BEHIND_PREFIX))
@@ -427,7 +471,7 @@ async function halt(
   id: string,
 ): Promise<void> {
   const key = haltKey(version, id);
-  await d1(
+  const r = await d1(
     db.batch([
       db.prepare(AUDIT).bind(now, id, JSON.stringify({ version }), key),
       db
@@ -437,6 +481,13 @@ async function halt(
       db.prepare(CANCEL_QUEUED).bind(version, now),
     ]),
   );
+  // The canceled jobs ended here: their held R15 reads answer (cloud #264).
+  const canceled = (
+    (r as D1Result<{ id?: unknown }>[] | undefined)?.[3]?.results ?? []
+  )
+    .map((x) => x.id)
+    .filter((x): x is string => typeof x === "string");
+  await jobsChanged(st.jobWait, canceled);
   if (!st.rows.has(key)) st.rows.set(key, { key, value: now, updated_at: now });
   console.log("provapi fleet halted_by", id, version);
 }
@@ -493,11 +544,12 @@ export async function onTarget(
 export interface FleetOptions {
   probe?: HealthProbe;
   timeoutMs?: number;
-  /** Tests only: fleetFast's clock and sleep. */
+  /** Tests only: the pass's clock, for the time left to the smoke. */
   clock?: () => number;
-  sleep?: (ms: number) => Promise<void>;
-  /** fleetFast: the ms left before its deadline; bounds the smoke. */
+  /** The ms left before the run's deadline; bounds the smoke. */
   left?: () => number;
+  /** The run's deadline from its start (default FLEET_TICK_DEADLINE_MS). */
+  deadlineMs?: number;
   /** Tests only: the canary smoke (default smoke() over fetch). */
   smoke?: (i: SmokeInput) => Promise<SmokeResult>;
 }
@@ -507,55 +559,102 @@ export type FleetEnv = ProvapiEnv & { AUTH_BROKER_ORIGIN?: string };
 
 /**
  * What one pass left: "canary" while the canary's upgrade to the target is
- * open or done but not yet settled and smoked (worth a fast re-check), else
- * "idle".
+ * open or done but not yet settled and smoked; "batch" while the rest's
+ * upgrades are open or not yet settled; else "idle". Both only with the
+ * smoke required: the smoke-off soak is a timer by design.
  */
-export type FleetPass = "canary" | "idle";
+export type FleetPass = "canary" | "batch" | "idle";
 
 /**
- * The fleet duty: one pass, then, while the canary is mid-upgrade, a new pass
- * every FLEET_FAST_POLL_MS until it settles and the rest are queued, or the
- * tick's FLEET_FAST_BUDGET_MS is spent (the next tick carries on).
+ * One pass and what it needs next. again: only time can finish what is
+ * left, so the run's message comes back with a backoff (wake.ts): a probe
+ * that failed (the second, FLEET_FAIL_GAP_MS later, halts), a smoke that
+ * neither passed nor halted, the release not yet in the catalog, a failed
+ * insert. Not again: what is left ends with a job, and that job's end is
+ * the next event (ManageInstall posts it).
  */
-export async function fleetFast(
+export interface FleetRun {
+  pass: FleetPass;
+  reason: string;
+  check?: SmokeCheck;
+  again: boolean;
+}
+
+/**
+ * One fleet run: one pass under the lease, so two runs never act at once
+ * (the 2-minute tick beside a wake, a message delivered twice). Without the
+ * lease the run does nothing, logs `provapi fleet overlap` and returns null.
+ * The lease is given back once the pass has ended, even past the run's
+ * timeout. No waits: what is left is the next event's (FleetRun).
+ */
+export async function fleetTick(
   env: FleetEnv,
   now: number,
   o: FleetOptions = {},
-): Promise<void> {
-  const clock = o.clock ?? Date.now;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const t0 = clock();
-  const deadline = t0 + FLEET_FAST_DEADLINE_MS;
-  const pass = { ...o, left: () => deadline - clock() };
-  // The worst pass: a probe at its full timeout, then the smoke's cleanup
-  // (the smoke itself takes only what is left).
-  const worst = FLEET_PROBE_TIMEOUT_MS + FLEET_SMOKE_CLEANUP_MS;
-  for (;;) {
-    const r = await fleetDue(env, now + (clock() - t0), pass);
-    if (r !== "canary" || clock() + FLEET_FAST_POLL_MS + worst > deadline)
-      return;
-    await sleep(FLEET_FAST_POLL_MS);
+): Promise<FleetRun | null> {
+  const db = env.PLATFORM_DB;
+  if (!(await d1(claimState(db, FLEET_LEASE_KEY, now, now - FLEET_LEASE_MS)))) {
+    console.log("provapi fleet overlap");
+    return null;
+  }
+  try {
+    const clock = o.clock ?? Date.now;
+    const deadline = clock() + (o.deadlineMs ?? FLEET_TICK_DEADLINE_MS);
+    return await fleetPass(env, now, { ...o, left: () => deadline - clock() });
+  } finally {
+    // Only while it is still this run's: an expired lease taken by a later
+    // run stays that run's.
+    await unclaimState(db, FLEET_LEASE_KEY, now, null).catch(() =>
+      console.error("provapi fleet lease_release_failed"),
+    );
   }
 }
 
-/** One fleet pass. */
+/** One fleet pass: what it left (FleetPass). */
 export async function fleetDue(
   env: FleetEnv,
   now: number,
   o: FleetOptions = {},
+): Promise<FleetPass> {
+  return (await fleetPass(env, now, o)).pass;
+}
+
+/** One fleet pass, and whether only time can finish what it left. */
+export async function fleetPass(
+  env: FleetEnv,
+  now: number,
+  o: FleetOptions = {},
+): Promise<FleetRun> {
+  const need: Need = { again: false, reason: "no_jobs_queued" };
+  const pass = await onePass(env, now, o, need);
+  return { pass, ...need };
+}
+
+/** Set by a pass when only time can finish what it left (FleetRun). */
+interface Need {
+  reason: string;
+  check?: SmokeCheck;
+  again: boolean;
+}
+
+async function onePass(
+  env: FleetEnv,
+  now: number,
+  o: FleetOptions,
+  need: Need,
 ): Promise<FleetPass> {
   const db = env.PLATFORM_DB;
   const probe = o.probe ?? publicRouteProbe;
   const ms = o.timeoutMs ?? FLEET_PROBE_TIMEOUT_MS;
   const target = fleetTarget(env.CF_VERSION_METADATA);
   const canaryId = fleetCanary(env.FLEET_CANARY);
-  const st = await fleetState(db);
+  const st = await fleetState(db, env.JOB_WAIT);
 
   await haltFailedJobs(db, now, st, canaryId);
   await prune(db, now, st, target);
   if (target === null) {
     // With a canary set, fleet_halted opens for it (fleetConditions).
+    need.reason = "no_target";
     console.log("provapi fleet no_target");
     return "idle";
   }
@@ -575,38 +674,61 @@ export async function fleetDue(
     probe,
     ms,
     mode === "off" ? fleetSoakOffMs(env.FLEET_SOAK_MIN) : FLEET_SOAK_MS,
+    need,
   );
   if (canaryId === null) {
+    need.reason = "no_canary";
     console.log("provapi fleet no_canary");
     return "idle";
   }
   if (!(await verified(db, now, st, target))) {
+    need.reason = "platform_unverified";
     console.log("provapi fleet holding: platform not verified");
     return "idle";
   }
   await trackBehind(db, now, st, target);
   await trackCanary(db, now, st, target, canaryId, mode);
   if (isHalted(st, target)) {
+    need.reason = "fleet_halted";
     console.log("provapi fleet halted", target);
     return "idle";
   }
-  // The canary mid-upgrade or just on the target: a fast re-check can move
-  // it on (fleetFast). Only with the smoke required: the smoke-off soak is a
-  // timer by design.
+  // The canary mid-upgrade or just on the target: its upgrade's end, or a
+  // repeated probe or smoke (need.again), moves it on. Only with the smoke
+  // required: the smoke-off soak is a timer by design.
   const waiting = () =>
     mode === "required" && canaryPending(st, canary, target)
       ? "canary"
       : "idle";
   if (hold) {
+    need.reason = "awaiting_probe";
     console.log("provapi fleet holding");
-    return waiting();
+    // A batch member not yet settled: its job's end, or a repeated probe
+    // (need.again), moves it on.
+    const w = waiting();
+    return w === "idle" && mode === "required" ? "batch" : w;
   }
   const manage = bound(env.MANAGE_INSTALL);
 
-  const ready = await canaryReady(env, now, st, canary, target, manage, o);
+  const ready = await canaryReady(
+    env,
+    now,
+    st,
+    canary,
+    target,
+    manage,
+    o,
+    need,
+  );
   if (!ready) {
     await stamp(db, now, st, target);
-    return waiting();
+    // This pass may have just queued the canary's upgrade: read it again, so
+    // the pass says so (cloud #264: the upgrade's end is the next event).
+    if (mode !== "required") return "idle";
+    const fresh = await d1(
+      db.prepare(CANARY).bind(canaryId).first<CanaryRow>(),
+    );
+    return canaryPending(st, fresh, target) ? "canary" : "idle";
   }
   await clearBlocked(db, st);
 
@@ -615,7 +737,11 @@ export async function fleetDue(
   // later batch (a fleet over the cap) waits for this one. The insert's
   // guards are what hold the cap and the halt.
   const open = await d1(db.prepare(OPEN).first<{ n: number }>());
-  if ((open?.n ?? 0) > 0) return "idle";
+  const settling = mode === "required" ? "batch" : "idle";
+  if ((open?.n ?? 0) > 0) {
+    need.reason = "fleet_jobs_open";
+    return settling;
+  }
   const { results } = await d1(
     db.prepare(BEHIND).bind(target, canaryId).all<{
       install_id: string;
@@ -625,8 +751,8 @@ export async function fleetDue(
     }>(),
   );
   let slots = FLEET_CONCURRENCY;
+  let behind = 0;
   for (const r of results) {
-    if (slots <= 0) break;
     let below: boolean;
     try {
       below = compareVersions(r.version, target) < 0;
@@ -634,13 +760,119 @@ export async function fleetDue(
       continue;
     }
     if (!below) continue;
+    behind++;
+    if (slots <= 0) continue;
     const broken = r.serving_mode !== "serving" || r.health !== "ok";
     if (
-      await upgrade(env, manage, now, r.install_id, r.version, target, broken)
+      await upgrade(
+        env,
+        manage,
+        now,
+        r.install_id,
+        r.version,
+        target,
+        broken,
+        need,
+      )
     )
       slots--;
   }
+  if (behind > 0) {
+    if (slots < FLEET_CONCURRENCY) {
+      need.reason = "fleet_jobs_queued";
+      return settling;
+    }
+    return "idle";
+  }
+  // Done only when every install it waits for is on the target and idle: a
+  // busy one (a settings job, say) still on the old version, or busy on the
+  // new one, is not upgraded yet. Its job's end is the next event.
+  const lagging = await d1(
+    db.prepare(UNFINISHED).bind(target, canaryId).all<{
+      version: string;
+      active_job_id: string | null;
+    }>(),
+  );
+  const waits = lagging.results.some((r) => {
+    if (r.active_job_id !== null) return true;
+    try {
+      return compareVersions(r.version, target) < 0;
+    } catch {
+      return false;
+    }
+  });
+  if (waits) {
+    need.reason = "fleet_jobs_pending";
+    return settling;
+  }
+  await markDone(db, now, st, target);
+  need.reason = "fleet_done";
   return "idle";
+}
+
+/**
+ * The rollout of `target` is finished (FLEET_DONE_PREFIX): its mark, once,
+ * and one log line the first time.
+ */
+async function markDone(
+  db: D1Database,
+  now: number,
+  st: FleetState,
+  target: string,
+): Promise<void> {
+  const key = `${FLEET_DONE_PREFIX}${target}`;
+  if (st.rows.has(key)) return;
+  await d1(db.prepare(SET_ONCE).bind(key, now).run());
+  st.rows.set(key, { key, value: now, updated_at: now });
+  console.log("provapi fleet done", target);
+}
+
+/**
+ * The fleet's alert marks, on every 2-minute tick (the alerts duty), so they
+ * stay current where no tick runs the fleet (cloud #264, smoke required):
+ * `fleet_unverified:` (platform_unverified) while the target has no verified
+ * mark, then the blocked-canary clock and `fleet_behind:` stamps. The same
+ * writes, under the same conditions, as a fleet pass makes, so an install
+ * that falls behind or catches up between releases, and a deploy that never
+ * marked its release verified, alert as before. Moves nothing: no job, no
+ * probe, no lease.
+ */
+export async function fleetMarks(env: FleetEnv, now: number): Promise<void> {
+  const target = fleetTarget(env.CF_VERSION_METADATA);
+  const canary = fleetCanary(env.FLEET_CANARY);
+  if (target === null || canary === null) return;
+  const db = env.PLATFORM_DB;
+  const st = await fleetState(db);
+  if (!(await verified(db, now, st, target))) return;
+  await trackBehind(db, now, st, target);
+  if (
+    fleetSmokeMode(env.FLEET_SMOKE) !== "required" ||
+    st.rows.has(blockedKey(target)) ||
+    isHalted(st, target) ||
+    (st.rows.has(soakedKey(target, canary)) &&
+      st.rows.has(smokedKey(target, canary)))
+  )
+    return;
+  // A wake may settle or halt the canary after our read. Check its marks
+  // in the insert so a late alert tick cannot restart a finished clock.
+  await d1(
+    db
+      .prepare(
+        `INSERT INTO platform_state (key, value, updated_at)
+         SELECT ?1, ?2, ?2
+         WHERE NOT EXISTS (SELECT 1 FROM platform_state WHERE key GLOB ?3)
+           AND (SELECT COUNT(*) FROM platform_state WHERE key IN (?4, ?5)) < 2
+         ON CONFLICT (key) DO NOTHING`,
+      )
+      .bind(
+        blockedKey(target),
+        now,
+        `${FLEET_HALT_PREFIX}${target}:*`,
+        soakedKey(target, canary),
+        smokedKey(target, canary),
+      )
+      .run(),
+  );
 }
 
 /**
@@ -739,9 +971,11 @@ async function canaryReady(
   target: string,
   manage: NonNullable<ProvapiEnv["MANAGE_INSTALL"]>,
   o: FleetOptions,
+  need: Need,
 ): Promise<boolean> {
   const db = env.PLATFORM_DB;
   const stuck = (why: string) => {
+    need.reason = `canary_${why}`;
     console.log("provapi fleet canary_blocked", why);
     return false;
   };
@@ -764,6 +998,7 @@ async function canaryReady(
   const openJob = last?.status === "queued" || last?.status === "running";
   if (canary.install_state !== "active" || canary.active_job_id !== null) {
     if (!openJob) return stuck("busy");
+    need.reason = "canary_job_open";
     console.log("provapi fleet canary_busy");
     return false;
   }
@@ -775,10 +1010,18 @@ async function canaryReady(
   }
   if (c > 0) return stuck("off_target");
   if (c < 0 && canary.health !== "ok" && !exempt) return stuck("unhealthy");
-  if (!(await published(env, target))) return false;
+  if (!(await published(env, target))) {
+    need.reason = "release_unavailable";
+    // The catalog may not have it yet: only time tells.
+    need.again = true;
+    return false;
+  }
   if (c < 0) {
     const broken = canary.serving_mode !== "serving" || canary.health !== "ok";
-    await upgrade(env, manage, now, id, canary.version, target, broken);
+    if (
+      await upgrade(env, manage, now, id, canary.version, target, broken, need)
+    )
+      need.reason = "canary_job_queued";
     return false;
   }
   // On the target, its upgrade (if it had one) done and not just written. A
@@ -788,14 +1031,20 @@ async function canaryReady(
     last.status !== "done" &&
     last.error_code !== "canceled"
   ) {
+    need.reason = "canary_job_incomplete";
     console.log("provapi fleet canary_not_done");
     return false;
   }
-  if (!st.rows.has(soakedKey(target, id))) return false;
+  if (!st.rows.has(soakedKey(target, id))) return stuck("awaiting_probe");
   // FLEET_SMOKE "off": the soak alone, as before the smoke.
   if (fleetSmokeMode(env.FLEET_SMOKE) === "off") return true;
   if (st.rows.has(smokedKey(target, id))) return true;
-  return await smokeCanary(env, now, st, canary, target, o);
+  if (env.FLEET_WAKE) {
+    await env.FLEET_WAKE.send({ kind: "canary_smoke", target, canary: id });
+    need.reason = "smoke_queued";
+    return false;
+  }
+  return await smokeCanary(env, now, st, canary, target, o, need);
 }
 
 const smokedKey = (v: string, id: string) => `${FLEET_SMOKED_PREFIX}${v}:${id}`;
@@ -837,20 +1086,45 @@ async function smokeCanary(
   canary: CanaryRow,
   target: string,
   o: FleetOptions,
+  need: Need,
 ): Promise<boolean> {
-  const db = env.PLATFORM_DB;
-  const id = canary.install_id;
-  // Inside fleetFast, only the time left, its cleanup aside: too little for
-  // one call and the smoke waits for the next pass. Neither a pass nor a fail.
+  // Only the run's time left, its cleanup aside: too little for one call and
+  // the smoke waits for the next pass. Neither a pass nor a fail.
   const budgetMs =
     o.left === undefined
       ? SMOKE_BUDGET_MS
       : Math.min(SMOKE_BUDGET_MS, o.left() - FLEET_SMOKE_CLEANUP_MS);
   if (budgetMs < SMOKE_CALL_MS) {
+    need.reason = "smoke_deferred";
     console.log("provapi fleet smoke deferred");
+    need.again = true;
     return false;
   }
-  const r = await (o.smoke ?? smoke)({
+  return performSmoke(
+    env,
+    now,
+    st,
+    canary,
+    target,
+    need,
+    o.smoke ?? smoke,
+    budgetMs,
+  );
+}
+
+async function performSmoke(
+  env: FleetEnv,
+  now: number,
+  st: FleetState,
+  canary: CanaryRow,
+  target: string,
+  need: Need,
+  execute: typeof smoke,
+  budgetMs?: number,
+): Promise<boolean> {
+  const db = env.PLATFORM_DB;
+  const id = canary.install_id;
+  const r = await execute({
     budgetMs,
     fetch: (url, init) => fetch(url, init),
     installId: id,
@@ -870,8 +1144,13 @@ async function smokeCanary(
     console.log("provapi fleet smoke passed", id, target, ...r.notes);
     return true;
   }
+  need.reason = `smoke_${r.kind}`;
+  need.check = r.check;
   console.log("provapi fleet smoke", r.kind, r.check);
-  if (r.kind === "budget") return false;
+  if (r.kind === "budget") {
+    need.again = true;
+    return false;
+  }
   if (r.kind === "config") {
     await clearFor(db, st, FLEET_SMOKE_CONFIG_PREFIX, target);
     await setOnce(
@@ -895,6 +1174,8 @@ async function smokeCanary(
         `${FLEET_SMOKE_FAIL_PREFIX}${target}:${r.check}`,
         now,
       );
+      // Once more later: a pass, or the second failure that halts.
+      need.again = true;
       return false;
     }
   }
@@ -902,6 +1183,81 @@ async function smokeCanary(
   await setOnce(db, st, `${FLEET_SMOKE_HALT_PREFIX}${target}:${r.check}`, now);
   await halt(db, now, st, target, id);
   return false;
+}
+
+/** One queue job. Derive the host and eligibility from current platform state.
+ * A redelivery after a successful smoke can resend the completion event.
+ */
+export async function runQueuedSmoke(
+  env: FleetEnv,
+  target: unknown,
+  id: unknown,
+  now: number,
+  canRetry: boolean,
+  execute = smoke,
+): Promise<boolean> {
+  if (
+    !env.FLEET_WAKE ||
+    typeof target !== "string" ||
+    target !== fleetTarget(env.CF_VERSION_METADATA) ||
+    typeof id !== "string" ||
+    id !== fleetCanary(env.FLEET_CANARY) ||
+    fleetSmokeMode(env.FLEET_SMOKE) !== "required"
+  )
+    return false;
+  const db = env.PLATFORM_DB;
+  const st = await fleetState(db);
+  if (
+    isHalted(st, target) ||
+    !st.rows.has(FLEET_VERIFIED_PREFIX + target) ||
+    !st.rows.has(soakedKey(target, id))
+  )
+    return false;
+  const canary = await d1(db.prepare(CANARY).bind(id).first<CanaryRow>());
+  if (
+    !canary ||
+    canary.version !== target ||
+    !canary.app_host ||
+    canary.state !== "active" ||
+    canary.install_state !== "active" ||
+    canary.active_job_id !== null ||
+    canary.serving_mode !== "serving" ||
+    (canary.test_hooks ?? 0) !== 0
+  )
+    return false;
+  const alreadyPassed = st.rows.has(smokedKey(target, id));
+  const need: Need = {
+    reason: alreadyPassed ? "smoke_already_passed" : "smoke_passed",
+    again: false,
+  };
+  const passed =
+    alreadyPassed ||
+    (await performSmoke(env, now, st, canary, target, need, execute));
+  await db
+    .prepare(
+      "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?1, ?2, ?3, 'fleet.wake', ?4)",
+    )
+    .bind(
+      Date.now(),
+      SYSTEM_ACTOR.key,
+      id,
+      JSON.stringify({
+        to: target,
+        canary: id,
+        decision: "smoke",
+        retried: need.again && canRetry,
+        reason: need.reason,
+        check: need.check,
+      }),
+    )
+    .run();
+  if (passed)
+    await bound(env.FLEET_WAKE).send({
+      kind: "smoke_finished",
+      target,
+      canary: id,
+    });
+  return need.again && canRetry;
 }
 
 /**
@@ -942,6 +1298,7 @@ async function upgrade(
   from: string,
   to: string,
   broken = false,
+  need?: Need,
 ): Promise<boolean> {
   let id: string | null;
   try {
@@ -963,6 +1320,10 @@ async function upgrade(
     );
   } catch (e) {
     console.error("provapi fleet install_failed", dutyCategory(e), installId);
+    if (need) {
+      need.reason = "job_insert_failed";
+      need.again = true;
+    }
     return false;
   }
   // null: already queued for this target, at the cap, halted, held by the
@@ -972,6 +1333,8 @@ async function upgrade(
       .bind(to)
       .first<{ install_id: string }>()
       .catch(() => null);
+    if (need)
+      need.reason = by ? "previous_batch_unsettled" : "job_insert_guard";
     if (by) console.log(`provapi fleet held by ${by.install_id}`);
     return false;
   }
@@ -1002,6 +1365,7 @@ async function watch(
   probe: HealthProbe,
   ms: number,
   soakMs: number,
+  need: Need,
 ): Promise<boolean> {
   const { results } = await d1(db.prepare(WATCH).bind(target).all<Watched>());
   const all = [...results];
@@ -1033,8 +1397,12 @@ async function watch(
         ? await passed(db, now, st, target, r.install_id, soakMs)
         : await failed(db, now, st, target, r.install_id);
       if (!soaked) hold = true;
+      // A failed probe that didn't halt: probe again later. A passing one
+      // still soaking (smoke off) is the soak's timer, not an event's.
+      if (!verdicts[i] && !soaked) need.again = true;
     } catch (e) {
       hold = true;
+      need.again = true;
       console.error(
         "provapi fleet watch_failed",
         dutyCategory(e),

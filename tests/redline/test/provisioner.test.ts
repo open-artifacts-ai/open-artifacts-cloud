@@ -203,9 +203,9 @@ describe("createTaken", () => {
       "https://api.open-artifacts-staging.app/v1/installs",
     );
     expect(seen[0]?.init.method).toBe("POST");
-    expect(
-      (seen[0]?.init.headers as Record<string, string>).authorization,
-    ).toMatch(/^Bearer ey/);
+    expect(new Headers(seen[0]?.init.headers).get("authorization")).toMatch(
+      /^Bearer ey/,
+    );
     expect(JSON.parse(String(seen[0]?.init.body))).toMatchObject({
       slug: "rl-a",
       requestId: body.requestId,

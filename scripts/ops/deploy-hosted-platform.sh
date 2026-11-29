@@ -37,7 +37,9 @@
 #                    tag declares a BILLING binding, oa-<p>-billing too, #1568)
 #   scheduler        PLATFORM_DB_ID EMAIL_ZONE_TAGS EMAIL_DAILY_LIMIT ALERT_TO ALERT_FROM
 #                    SIGNUP_DAILY_CAP SIGNUPS_ENABLED (both brokers,
-#                    oa-<p>-provisioner and the oa-<p>-signups queue must exist)
+#                    oa-<p>-provisioner and the oa-<p>-signups queue must exist;
+#                    the oa-<p>-fleet-wake queue it consumes is created when
+#                    absent, cloud #264)
 #                    [FLEET_SMOKE_TOKEN FLEET_SMOKE_SHARE_TO] (#1343, the canary
 #                    smoke's secrets: put on this Worker only, when given)
 #   inventory        PLATFORM_DB_ID HOSTS_KV_ID GITHUB_REPOSITORY_ID GITHUB_REPOSITORY
@@ -407,6 +409,30 @@ welcome_declared() {
   [ "$rc" -le 1 ] || { echo "can't read $1's committed wrangler.jsonc" >&2; exit 1; }
   [ "$rc" -ne 0 ] || WELCOME_DECLARED=1
 }
+# jobwait_declared <app> (cloud #264): in the main shell, sets
+# JOBWAIT_DECLARED=1 when the tag's apps/<app>/wrangler.jsonc names the
+# JOB_WAIT Durable Object binding (R15's held read), else "" (an older tag,
+# which must have none live). Unreadable: exit 1.
+JOBWAIT_DECLARED=""
+jobwait_declared() {
+  local declared rc=0
+  JOBWAIT_DECLARED=""
+  grep -q '"JOB_WAIT"' "$root/apps/$1/wrangler.jsonc" || rc=$?
+  [ "$rc" -ne 1 ] || return 0  # older tag, predating the job-wait section
+  [ "$rc" -eq 0 ] || exit 1
+  declared="$(committed "$1" job-wait)" || exit 1
+  if [ "$declared" = true ]; then JOBWAIT_DECLARED=1; fi
+}
+# jobwait_bound <settings json>, after jobwait_declared: when declared, the
+# live binding is the JobWait Durable Object namespace; otherwise none. The
+# read-back's script field is not documented, so only the type and class are
+# checked.
+jobwait_bound() {
+  local want=""
+  [ -z "$JOBWAIT_DECLARED" ] || want="durable_object_namespace JobWait"
+  expect "$1" '[.result.bindings[] | select(.name == "JOB_WAIT") | "\(.type) \(.class_name)"] | join(",")' \
+    "$want" "JOB_WAIT"
+}
 # welcome_bound <settings json>, after welcome_declared: when declared, the live binding is send_email; otherwise none.
 welcome_bound() {
   local want=""
@@ -480,9 +506,20 @@ case "$target" in
     # Unbound it would silently skip the free month, so a tag that declares the
     # binding must not deploy without it (read back below).
     billing_pre provisioner BillingProvisionerRpc
+    # FLEET_WAKE (cloud #264, when the tag declares it): every ManageInstall
+    # job's end posts to the scheduler's oa-<p>-fleet-wake, so that queue
+    # must exist before this deploy binds it. A tag that produces nothing
+    # (from before it) wants nothing; any other producer refuses.
+    produces="$(committed provisioner producers | jq -r 'join(",")')" ||
+      { echo "can't read the provisioner's committed queue producers" >&2; exit 1; }
+    case "$produces" in
+      "") WAKE_DECLARED="" ;;
+      "FLEET_WAKE oa-$P-fleet-wake") WAKE_DECLARED=1 ;;
+      *) echo "the tag's $env provisioner produces to '$produces'; want none or FLEET_WAKE oa-$P-fleet-wake; refusing" >&2; exit 1 ;;
+    esac
     # Check first, create only when absent; a failed listing stops the run.
     queues="$(list_all "/queues?" "list queues" | jq -r '.[].queue_name')"
-    for q in "oa-$P-signups" "oa-$P-signups-dlq"; do
+    for q in "oa-$P-signups" "oa-$P-signups-dlq" ${WAKE_DECLARED:+"oa-$P-fleet-wake"}; do
       grep -qx "$q" <<< "$queues" && continue
       [ -z "$VERIFY_ONLY" ] || { echo "queue $q does not exist" >&2; exit 1; }
       cf_send POST /queues "$(jq -nc --arg n "$q" '{queue_name: $n}')" | must "create queue $q" > /dev/null
@@ -525,7 +562,12 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "MANAGE_INSTALL") | "\(.workflow_name) \(.class_name)"' \
       "oa-$P-manage-install ManageInstall" "MANAGE_INSTALL"
     billing_bound "$S" provisioner BillingProvisionerRpc
-    names_are "$S" "${BILLING_DECLARED:+BILLING,}DISPATCHER,MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${WELCOME_DECLARED:+,WELCOME_EMAIL}"
+    jobwait_declared provisioner
+    jobwait_bound "$S"
+    if [ -n "$WAKE_DECLARED" ]; then
+      expect "$S" '.result.bindings[] | select(.name == "FLEET_WAKE") | "\(.type) \(.queue_name)"' "queue oa-$P-fleet-wake" "FLEET_WAKE"
+    fi
+    names_are "$S" "${BILLING_DECLARED:+BILLING,}DISPATCHER,${WAKE_DECLARED:+FLEET_WAKE,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${WELCOME_DECLARED:+,WELCOME_EMAIL}"
     signups_deployed "$S" oa-$P-provisioner
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
@@ -744,7 +786,9 @@ case "$target" in
       REG_DECLARED=1
       expect "$S" '.result.bindings[] | select(.name == "BROKER_REGISTRY") | .namespace_id' "$BROKER_REGISTRY_ID" "BROKER_REGISTRY"
     fi
-    names_are "$S" "$(jq -r --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end)) | sort | join(",")' <<< "$want")"
+    jobwait_declared provisioning
+    jobwait_bound "$S"
+    names_are "$S" "$(jq -r --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }
@@ -994,6 +1038,26 @@ case "$target" in
     # The retry wait is checked before any deploy: a bad value must not leave
     # the run half done.
     [[ "${PUT_RETRY_SLEEP:-5}" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; exit 1; }
+    # The fleet wake (cloud #264): a tag whose scheduler consumes
+    # oa-<p>-fleet-wake needs that queue before the deploy attaches to it.
+    # Checked first, created only when absent (verify only refuses a missing
+    # one); a failed listing stops the run. A tag that consumes nothing (from
+    # before the wake) wants nothing; any other queue refuses.
+    wake_q="oa-$P-fleet-wake"
+    consumes="$(committed scheduler consumers | jq -r 'join(",")')" ||
+      { echo "can't read the scheduler's committed queue consumers" >&2; exit 1; }
+    case "$consumes" in
+      "") ;;
+      "$wake_q")
+        queues="$(list_all "/queues?" "list queues" | jq -r '.[].queue_name')"
+        if ! grep -qx "$wake_q" <<< "$queues"; then
+          [ -z "$VERIFY_ONLY" ] || { echo "queue $wake_q does not exist" >&2; exit 1; }
+          cf_send POST /queues "$(jq -nc --arg n "$wake_q" '{queue_name: $n}')" | must "create queue $wake_q" > /dev/null
+          echo "queue $wake_q created"
+        fi
+        ;;
+      *) echo "the tag's $env scheduler consumes '$consumes'; want none or $wake_q; refusing" >&2; exit 1 ;;
+    esac
     sched_deploy() {
       PLATFORM_DB_ID="$PLATFORM_DB_ID" EMAIL_ZONE_TAGS="$EMAIL_ZONE_TAGS" EMAIL_DAILY_LIMIT="$EMAIL_DAILY_LIMIT" \
         ALERT_TO="$ALERT_TO" ALERT_FROM="$ALERT_FROM" SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" \
@@ -1045,10 +1109,17 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .entrypoint' ProvisionerRpc "PROVISIONER entrypoint"
     expect "$S" '.result.bindings[] | select(.name == "SIGNUPS") | .type' queue "SIGNUPS type"
     expect "$S" '.result.bindings[] | select(.name == "SIGNUPS") | .queue_name' oa-$P-signups "SIGNUPS"
+    sched_producers="$(committed scheduler producers)" || exit 1
+    if jq -e 'any(.[]; startswith("FLEET_WAKE "))' <<< "$sched_producers" >/dev/null; then
+      expect "$S" '.result.bindings[] | select(.name == "FLEET_WAKE") | "\(.type) \(.queue_name)"' "queue $wake_q" "FLEET_WAKE"
+    fi
     # Workflow bindings: the read-back field names for the workflow's name and
     # script are not documented, so only the type is checked.
     expect "$S" '.result.bindings[] | select(.name == "PROVISION_INSTALL") | .type' workflow "PROVISION_INSTALL"
     expect "$S" '.result.bindings[] | select(.name == "MANAGE_INSTALL") | .type' workflow "MANAGE_INSTALL"
+    # JobWait on the provisioner (cloud #264), when the tag declares it.
+    jobwait_declared scheduler
+    jobwait_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "ALERT_EMAIL") | .type' send_email "ALERT_EMAIL"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
     expect "$S" '.result.bindings[] | select(.name == "DISPATCHER") | .namespace' "$NS" "DISPATCHER"

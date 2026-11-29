@@ -292,7 +292,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     // The constants and the id lookup are main's too, never the tag's.
     expect(use).toContain(
-      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh staging-smoke-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh; do",
+      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh staging-smoke-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
     );
     expect(use).toContain(
       'cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"',
@@ -330,8 +330,12 @@ describe("deploy-hosted-platform.yml", () => {
       i("Resolve the resource ids") - 1,
     );
     // The Email Sending check (#967) is the last gate before the deploy.
+    // Between it and the ids: only the read-only late fleet finish (#264).
     expect(i("Resolve the resource ids")).toBe(
-      i("The senders' domain is onboarded in Email Sending") - 1,
+      i("Read the fleet finish of earlier releases") - 1,
+    );
+    expect(i("Read the fleet finish of earlier releases")).toBe(
+      i("The senders' domain is onboarded in Email Sending") - 2,
     );
     expect(i("The senders' domain is onboarded in Email Sending")).toBe(
       i("Deploy and verify") - 1,
@@ -405,12 +409,14 @@ describe("deploy-hosted-platform.yml", () => {
       "The deploy token is the Environment's",
       "The tag is newer than prod's",
       "Resolve the resource ids",
+      "Read the fleet finish of earlier releases",
       "The senders' domain is onboarded in Email Sending",
       "Deploy and verify",
       "Zones",
       "Scheduler, last",
       "Every platform Worker runs the tag",
       "Mark the platform verified",
+      "Wake the fleet",
       "Clear the platform verified marks (break-glass)",
       "The deploy token's expiry",
     ]);
@@ -954,22 +960,35 @@ describe("deploy-hosted-platform.yml", () => {
     inputs: Record<string, unknown>,
     outcomes: Record<string, string> = {},
     ok = true,
+    outputs: Record<string, Record<string, string>> = {},
   ) =>
     new Function(
       "inputs",
       "steps",
       "success",
       "cancelled",
+      "contains",
+      "format",
       `return (${(step.if as string)
         .replace(/^\$\{\{\s*/, "")
         .replace(/\s*\}\}$/, "")});`,
     )(
       inputs,
-      Object.fromEntries(
-        Object.entries(outcomes).map(([k, v]) => [k, { outcome: v }]),
+      // Any step: its outcome and outputs, none when not given.
+      new Proxy(
+        {},
+        {
+          get: (_t, k: string) => ({
+            outcome: outcomes[k],
+            outputs: outputs[k] ?? {},
+          }),
+        },
       ),
       () => ok,
       () => false,
+      (hay: string, needle: string) => String(hay).includes(needle),
+      (f: string, ...a: unknown[]) =>
+        f.replace(/\{(\d+)\}/g, (_m, n) => String(a[Number(n)])),
     ) as boolean;
   const ran = {
     deploy: "success",
@@ -1017,6 +1036,124 @@ describe("deploy-hosted-platform.yml", () => {
         },
       ),
     ).toBe(false);
+  });
+
+  // cloud #264: one message to the env's oa-<p>-fleet-wake once the mark is
+  // written, the rollout's first event. A wake not sent fails the step and
+  // the run (the Prover's #492 finding: a 503 must not report success).
+  it("wakes the fleet right after the mark, only when the mark ran green, and a failed wake fails the run", () => {
+    const wk = named("Wake the fleet");
+    const i = (n: string) => steps.indexOf(named(n));
+    expect(named("Mark the platform verified").id).toBe("mark_verified");
+    expect(i("The tag's scheduler takes the fleet wake")).toBe(
+      i("Mark the platform verified") + 1,
+    );
+    expect(i("Wake the fleet")).toBe(i("Mark the platform verified") + 2);
+    expect(i("Wake the fleet")).toBeLessThan(i("The deploy token's expiry"));
+    expect(wk.run).toBe(
+      'bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" "$DEPLOY_ENV" "$TAG"',
+    );
+    expect(wk.env).toEqual({
+      DEPLOY_ENV: "${{ inputs.env }}",
+      TAG: "${{ inputs.tag }}",
+      CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    });
+    expect(wk["continue-on-error"]).toBeUndefined();
+    // Five tries, 1 + 2 + 4 + 8 s of backoff, each call bounded at 20 s.
+    expect(wk["timeout-minutes"]).toBeLessThanOrEqual(3);
+    const marked = { ...ran, mark_verified: "success" };
+    const capable = { wake_capable: { capable: "true" } };
+    for (const verify_only of [false, true])
+      for (const targets of [FULL, FULLB])
+        expect(
+          evalIf(wk, { verify_only, targets }, marked, true, capable),
+          targets,
+        ).toBe(true);
+    // The Prover's case: an older tag (a v0.250.0 recovery) with no
+    // fleet-wake consumer gets no wake.
+    for (const c of ["false", ""])
+      expect(
+        evalIf(wk, { verify_only: false, targets: FULL }, marked, true, {
+          wake_capable: { capable: c },
+        }),
+      ).toBe(false);
+    const cap = named("The tag's scheduler takes the fleet wake");
+    expect(cap.id).toBe("wake_capable");
+    expect(cap.run).toBe(
+      'bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts',
+    );
+    expect(cap.env).toEqual({ DEPLOY_ENV: "${{ inputs.env }}" });
+    expect(cap["continue-on-error"]).toBe(true);
+    expect(evalIf(cap, { targets: FULL }, marked)).toBe(true);
+    expect(
+      evalIf(cap, { targets: FULL }, { ...ran, mark_verified: "skipped" }),
+    ).toBe(false);
+    // No mark (a partial list, a failed read-back), or a failed step before
+    // it: no wake.
+    expect(
+      evalIf(
+        wk,
+        { verify_only: false, targets: "scheduler" },
+        { ...ran, mark_verified: "skipped" },
+      ),
+    ).toBe(false);
+    expect(
+      evalIf(
+        wk,
+        { verify_only: false, targets: FULL },
+        { ...ran, mark_verified: "failure" },
+      ),
+    ).toBe(false);
+    expect(
+      evalIf(wk, { verify_only: false, targets: FULL }, marked, false),
+    ).toBe(false);
+  });
+
+  // cloud #264, Leo's pick "No, the next deploy is enough" (2026-11-26): no
+  // run waits for its own rollout's finish, so none holds hosted-platform-prod
+  // polling D1. The next prod run records it (below).
+  it("no step waits for the fleet's done mark: no fleet-done read, no Fleet done step", () => {
+    expect(
+      steps.find(
+        (st) => st.name === "Wait for the fleet to reach every install",
+      ),
+    ).toBeUndefined();
+    expect(steps.find((st) => st.name === "Fleet done")).toBeUndefined();
+    expect(text).not.toMatch(/platform-db\.ts fleet-done "/);
+    expect(text).not.toContain("steps.fleet_done");
+  });
+
+  // Every rollout's finish, even one after the next run's read (the Prover's
+  // case): every prod run, before deploying, reads every mark still held, so
+  // the first run after the finish records it.
+  it("a late fleet finish: every prod run reads every fleet_done mark still held, before deploying, and records them by name", () => {
+    const rd = named("Read the fleet finish of earlier releases");
+    const i = (n: string) => steps.indexOf(named(n));
+    const rec = steps.find((st) =>
+      String(st.name).startsWith("Fleet done of earlier releases"),
+    ) as Record<string, any>;
+    expect(rec.name).toBe(
+      "Fleet done of earlier releases (${{ steps.prev_fleet.outputs.list }})",
+    );
+    expect(rd.id).toBe("prev_fleet");
+    expect(i(rd.name)).toBeGreaterThan(i("Resolve the resource ids"));
+    expect(steps.indexOf(rec)).toBe(i(rd.name) + 1);
+    expect(steps.indexOf(rec)).toBeLessThan(i("Deploy and verify"));
+    expect(rd["continue-on-error"]).toBe(true);
+    expect(rd["timeout-minutes"]).toBeLessThanOrEqual(2);
+    expect(rd.env).toEqual({
+      CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    });
+    // Every mark, not one tag's: no lookup of the release it replaces.
+    expect(rd.run).toContain(
+      "node --experimental-strip-types --no-warnings scripts/ops/platform-db.ts fleet-done-all prod",
+    );
+    expect(rd.run).not.toContain("worker-tag.sh");
+    expect(evalIf(rd, { env: "prod", targets: FULL })).toBe(true);
+    expect(evalIf(rd, { env: "staging", targets: FULL })).toBe(false);
+    expect(evalIf(rd, { env: "prod", targets: "zones" })).toBe(false);
+    expect(rec.if).toBe("${{ steps.prev_fleet.outputs.list != '' }}");
+    expect(JSON.stringify(rec)).not.toContain("secrets.");
   });
 
   it("prod verify_only with the full list runs both staging gates before the mark; partial verify_only runs neither gate nor mark; other runs unchanged", () => {
@@ -1272,7 +1409,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(JSON.stringify(g)).not.toMatch(/\|\|\s*true|continue-on-error/);
     expect(g.shell).toBeUndefined();
     expect(text).toContain(
-      "worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh;",
+      "worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh;",
     );
   });
 

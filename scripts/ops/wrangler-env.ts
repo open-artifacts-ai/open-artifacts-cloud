@@ -44,10 +44,15 @@ export interface RateLimit {
   period: number | undefined;
 }
 interface Block {
+  durable_objects?: { bindings?: { name: string }[] };
   vars?: Record<string, unknown>;
   send_email?: { name?: string; destination_address?: string }[];
   observability?: { enabled?: boolean };
   services?: { binding?: string; service?: string; entrypoint?: string }[];
+  queues?: {
+    consumers?: { queue?: unknown }[];
+    producers?: { binding?: unknown; queue?: unknown }[];
+  };
   ratelimits?: {
     name: string;
     namespace_id: string | number;
@@ -123,6 +128,29 @@ export function committedSignups(
 ): string | null {
   const v = block(src, env).vars?.SIGNUPS_ENABLED;
   return v === undefined ? null : fillVar("SIGNUPS_ENABLED", v, env, values);
+}
+
+/**
+ * The queues the env block consumes, sorted (cloud #264: the scheduler's
+ * oa-<p>-fleet-wake). The deploy creates a declared one when absent, so the
+ * consumer has a queue to attach to; a tag that declares none wants none.
+ */
+export function committedConsumers(src: string, env: Env): string[] {
+  return (block(src, env).queues?.consumers ?? [])
+    .map((c) => String(c.queue ?? ""))
+    .sort();
+}
+
+/**
+ * The queues the env block produces to, as "<binding> <queue>", sorted
+ * (cloud #264: the provisioner's FLEET_WAKE to oa-<p>-fleet-wake). The
+ * deploy creates the fleet wake queue when declared and absent, and reads
+ * the binding back; a tag that declares none wants none.
+ */
+export function committedProducers(src: string, env: Env): string[] {
+  return (block(src, env).queues?.producers ?? [])
+    .map((c) => `${String(c.binding ?? "")} ${String(c.queue ?? "")}`)
+    .sort();
 }
 
 /** The env block's rate limits, sorted by name, ids as strings. */
@@ -230,7 +258,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups|billing|login|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -247,6 +275,13 @@ if (
       out = false;
     } else if (what === "billing") out = committedBilling(src, env);
     else if (what === "login") out = committedLogin(src, env);
+    else if (what === "job-wait")
+      out =
+        block(src, env).durable_objects?.bindings?.some(
+          (b) => b.name === "JOB_WAIT",
+        ) ?? false;
+    else if (what === "consumers") out = committedConsumers(src, env);
+    else if (what === "producers") out = committedProducers(src, env);
     else if (what === "alert-pins") {
       if (!alertWired(src, env)) out = "absent";
       else {

@@ -37,6 +37,13 @@
 //     read-back passed (a rerun keeps the first time; D1 errors are retried);
 //   node scripts/ops/platform-db.ts unmark-verified staging|prod
 //     deletes every `platform_verified:*` key (a break-glass run).
+//   node scripts/ops/platform-db.ts fleet-done-all staging|prod
+//     reads only: every `fleet_done:<version>` the platform D1 still holds
+//     (the scheduler prunes one a week after it is set, once superseded),
+//     oldest first, as `fleet_done_list=vX.Y.Z at <ISO>, ...` (at most
+//     FLEET_DONE_LIST_MAX, the newest). Every prod deploy records them, so a
+//     finish that lands after any one deploy's read is still recorded by the
+//     next one.
 //   The log names the mark and nothing else (no counts).
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -553,6 +560,28 @@ export async function unmarkVerified({
   log("platform_verified marks cleared");
 }
 
+/** fleet-done-all lists at most this many releases, the newest. */
+export const FLEET_DONE_LIST_MAX = 20;
+
+/**
+ * Every release whose rollout the scheduler marked finished
+ * (`fleet_done:<X.Y.Z>`), oldest first, at most FLEET_DONE_LIST_MAX (the
+ * newest), as "vX.Y.Z at <ISO>" entries. Reads only; a key that isn't a
+ * stable version or a value that isn't a time is skipped.
+ */
+export async function fleetDoneAll({ db }: { db: Db }): Promise<string[]> {
+  const rows = await db.all(
+    "SELECT key, value FROM platform_state WHERE key GLOB 'fleet_done:*' ORDER BY value, key",
+  );
+  const out: string[] = [];
+  for (const r of rows) {
+    const v = String(r.key).slice("fleet_done:".length);
+    if (!/^\d+\.\d+\.\d+$/.test(v) || typeof r.value !== "number") continue;
+    out.push(`v${v} at ${new Date(r.value).toISOString()}`);
+  }
+  return out.slice(-FLEET_DONE_LIST_MAX);
+}
+
 /** D1 over the REST API: /query, the token in a header. */
 export function d1({
   token,
@@ -611,7 +640,9 @@ if (
   realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
 ) {
   const mode =
-    process.argv[2] === "mark-verified" || process.argv[2] === "unmark-verified"
+    process.argv[2] === "mark-verified" ||
+    process.argv[2] === "unmark-verified" ||
+    process.argv[2] === "fleet-done-all"
       ? process.argv[2]
       : null;
   const env = mode ? process.argv[3] : process.argv[2];
@@ -621,11 +652,11 @@ if (
   };
   if (env !== "staging" && env !== "prod")
     fail(
-      "usage: platform-db.ts [mark-verified staging|prod vX.Y.Z | unmark-verified staging|prod | staging|prod]",
+      "usage: platform-db.ts [mark-verified staging|prod vX.Y.Z | unmark-verified staging|prod | fleet-done-all staging|prod | staging|prod]",
       2,
     );
   if (mode === "mark-verified" && !process.argv[4])
-    fail("usage: platform-db.ts mark-verified staging|prod vX.Y.Z", 2);
+    fail(`usage: platform-db.ts ${mode} staging|prod vX.Y.Z`, 2);
   const { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, PLATFORM_DB_ID } =
     process.env;
   if (!CLOUDFLARE_API_TOKEN) fail("CLOUDFLARE_API_TOKEN is required", 2);
@@ -646,6 +677,12 @@ if (
       });
       const log = (s: string) => console.log(`oa-${env?.[0]}-platform: ${s}`);
       const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+      if (mode === "fleet-done-all") {
+        const list = await fleetDoneAll({ db });
+        log(`${list.length} fleet_done mark(s)`);
+        console.log(`fleet_done_list=${list.join(", ")}`);
+        process.exit(0);
+      }
       if (mode === "mark-verified")
         await markVerified({
           db,

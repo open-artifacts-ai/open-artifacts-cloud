@@ -22,6 +22,7 @@ import {
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
 import { type ProvapiEnv, provapiTick, writeTick } from "./provapi/index.js";
+import { fleetWake } from "./provapi/wake.js";
 import { emailQuota, type QuotaEnv, type QuotaOutcome } from "./quota.js";
 
 // And to the tier store (see @oa/broker-core/billing-gate).
@@ -816,7 +817,8 @@ export default {
         // directorySync's nightly() already logged a fixed line.
       }
       // The Provisioning API duties, after both, in their own try:
-      // provapiTick isolates each duty and never throws (defense only).
+      // provapiTick isolates each duty and never throws (defense only). The
+      // fleet is not one of them (cloud #264): only queue() below runs it.
       try {
         await provapiTick(env, event.scheduledTime);
       } catch {
@@ -849,5 +851,13 @@ export default {
     } catch {
       console.error("owner-email failed db");
     }
+  },
+  // oa-<p>-fleet-wake (cloud #264), its only queue: the platform deploy's
+  // wake and every ManageInstall job's end; each batch is one fleet pass under
+  // the fleet lease (provapi/wake.ts). Where the smoke is required the
+  // only start of a fleet run; where it is off the tick's fleet duty
+  // also runs one. A failed audit write leaves the batch for redelivery.
+  async queue(batch, env) {
+    await fleetWake(batch, env, Date.now());
   },
 } satisfies ExportedHandler<Env>;

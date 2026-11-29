@@ -1,7 +1,5 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseManifest } from "../src/report.ts";
+import { loadManifest } from "../src/reporter.ts";
 import {
   citedTestGaps,
   HOSTED_MATRIX_CI,
@@ -10,12 +8,14 @@ import {
   retiredGaps,
 } from "../src/retired.ts";
 import { SPLIT_RETIRED } from "../src/retired-split.ts";
+import { RETIRED_SURFACE_NAMES } from "../src/retired-surface-names.ts";
 import { readRepoFile } from "../src/surfaces.ts";
 
-const manifest = () =>
-  parseManifest(
-    readFileSync(join(import.meta.dirname, "../live/manifest.json"), "utf8"),
-  ).cases;
+const manifest = () => {
+  const loaded = loadManifest();
+  if (!loaded) throw new Error("missing required manifest");
+  return loaded.cases;
+};
 
 describe("retired live cases (#1235)", () => {
   it("none is in the manifest, and every replacement resolves", () => {
@@ -61,9 +61,12 @@ describe("retired live cases (#1235)", () => {
     const m = manifest();
     const has = (file: string, name: string) =>
       m.some((c) => c.file === file && c.name === name);
-    // 422 cases before: 283 retired, 139 live (nightly).
-    expect(m).toHaveLength(139);
-    expect(SPLIT_RETIRED).toHaveLength(283);
+    // Public pins can add surfaces. Only the reviewed cases retire.
+    expect(m.filter((c) => c.file !== "live/surfaces.test.ts")).toHaveLength(
+      41,
+    );
+    expect(RETIRED_SURFACE_NAMES.size).toBe(203);
+    expect(SPLIT_RETIRED).toHaveLength(282);
     for (const r of SPLIT_RETIRED)
       expect(has(r.file, r.name), r.name).toBe(false);
     for (const [file, name] of [

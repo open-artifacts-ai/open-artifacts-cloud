@@ -6,6 +6,7 @@ import {
 } from "../../../apps/server/test/authz/surfaces.ts";
 import { PROBES, type ProbeId } from "./provisioning.ts";
 import type { Retired } from "./retired.ts";
+import { RETIRED_SURFACE_NAMES } from "./retired-surface-names.ts";
 import { type Citation, probeCases } from "./surfaces.ts";
 
 // Cloud #264 step 2 (red-line page vZ2GyzVGZ2DCB7oW v3, adopted by Leo
@@ -543,9 +544,9 @@ export const RETIRED_PROBES: Readonly<Partial<Record<ProbeId, Citation[]>>> =
     ],
     P8: [
       c(
-        `${PROV}/test-member.test.ts`,
-        "authz: the test member's allowlist",
-        "staging: exactly R2, R15 and R26, each with own reach; every other route is 403",
+        `${PROV}/reads.test.ts`,
+        "R2 list and R3 detail",
+        "R3: detail; ownerEmail for admin, owner and installs:pii only",
       ),
       c(
         `${PROV}/reads.test.ts`,
@@ -574,9 +575,9 @@ export const RETIRED_PROBES: Readonly<Partial<Record<ProbeId, Citation[]>>> =
     ],
     P11: [
       c(
-        `${PROV}/test-member.test.ts`,
-        "authz: the test member's allowlist",
-        "staging: exactly R2, R15 and R26, each with own reach; every other route is 403",
+        "packages/provisioning-contract/test/authz.test.ts",
+        "authz table",
+        "self-serve user: own installs only, never operator routes",
       ),
     ],
     P14: [
@@ -828,52 +829,21 @@ export function surfaceCiteGaps(name: string, c: SurfaceCite): string[] {
   return out;
 }
 
-/** The pinned live cases: what the page keeps nightly (the session and PAT refusal, OAuth, the grant edit and revoke, the upload). */
-const PINNED = [
-  "artifact rest uploads [session]",
-  "artifact rest uploads [pat]",
-  "artifact mcp create_upload [pat]",
-  "artifact mcp get_artifact [oauth]",
-  "org PATCH /api/v1/oauth-clients/:grantId [session]",
-  "org DELETE /api/v1/oauth-clients/:grantId [session]",
-];
-
-/**
- * The surface probes that stay live (nightly): the pinned ones above, and
- * every case no named matrix test covers (surfaceCite null).
- */
 export const KEPT_SURFACES: ReadonlySet<string> = new Set(
   probeCases()
     .map((p) => p.name)
-    .filter((n) => PINNED.includes(n) || surfaceCite(n) === null),
+    .filter((n) => !RETIRED_SURFACE_NAMES.has(n)),
 );
 
 const SURFACE = "surface probes (cross-install) > ";
-export const SURFACE_COVERAGE =
-  "every ROUTE_POLICY route, MCP tool and content route has a case";
-
+// Main already removed the old static coverage case in #549.
 const SURFACE_CASES: Retired[] = [
-  one(
-    "surfaces.test.ts",
-    `${SURFACE}${SURFACE_COVERAGE}`,
-    `${PR_CI}: a static check with no request, which already runs on every PR`,
-    [
-      c(
-        "tests/redline/test/surfaces.test.ts",
-        "probe cases (derived from Backend's surfaces)",
-        "cover every ROUTE_POLICY route, MCP tool and content route",
-      ),
-      c(
-        MATRIX,
-        "coverage (derived from the router and the registries)",
-        "every mounted app route is listed (artifact surface, instance route or public)",
-      ),
-    ],
-  ),
   ...probeCases()
     .filter((p) => !KEPT_SURFACES.has(p.name))
     .map((p) => {
-      const cite = surfaceCite(p.name) as SurfaceCite;
+      const cite = surfaceCite(p.name);
+      if (!cite)
+        throw new Error(`retired surface has no matrix citation: ${p.name}`);
       return one(
         "surfaces.test.ts",
         `${SURFACE}${p.name}`,
