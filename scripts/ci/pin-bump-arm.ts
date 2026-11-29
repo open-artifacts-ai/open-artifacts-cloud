@@ -771,7 +771,6 @@ const msg = (e: unknown) => String(e instanceof Error ? e.message : e);
  */
 export function run(o: {
   mode: "plan" | "arm";
-  gateEnded?: boolean;
   exec: Exec;
   repo: string;
   publicRepo: string;
@@ -806,7 +805,7 @@ export function run(o: {
       else {
         input = gather(o.exec, o.repo, o.publicRepo, p, view, commits);
         d = decide(input);
-        if (o.gateEnded && !view.armed) {
+        if (!view.armed) {
           const candidate = decide({ ...input, queueRuns: [] });
           if (candidate.arm) {
             const ejections = pinEjections(
@@ -1141,14 +1140,7 @@ function main(argv: string[]) {
     );
     return 2;
   }
-  const event =
-    process.env.GITHUB_EVENT_NAME === "workflow_run"
-      ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH ?? "", "utf8"))
-      : undefined;
   const r = run({
-    gateEnded:
-      event?.action === "completed" &&
-      GATE_WORKFLOWS.includes(event.workflow_run?.path?.split("/").at(-1)),
     mode,
     exec: realExec,
     repo,

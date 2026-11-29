@@ -1239,7 +1239,7 @@ const fake = (
         JSON.stringify({ draft: false, prerelease: o.released === false }),
       );
     if (a.startsWith("api graphql")) {
-      expect(a).toContain("pullRequest(number: $n)");
+      expect(a).toMatch(/pullRequest\(number:\s*\$n\)/);
       expect(a).toContain("isInMergeQueue");
       return ok(
         JSON.stringify({
@@ -1247,6 +1247,14 @@ const fake = (
             repository: {
               pullRequest: {
                 headRefOid: o.headNow ?? HEAD,
+                timelineItems: {
+                  nodes: [
+                    {
+                      __typename: "PullRequestCommit",
+                      commit: { oid: o.headNow ?? HEAD },
+                    },
+                  ],
+                },
                 isInMergeQueue: false,
                 autoMergeRequest: o.armed
                   ? {
@@ -2206,7 +2214,6 @@ describe("dequeued pin", () => {
     if (gate && gate.mode !== "dequeue") {
       const result = run({
         mode: gate.mode,
-        gateEnded: true,
         exec,
         repo: REPO,
         publicRepo: PUB,
@@ -2244,7 +2251,7 @@ describe("dequeued pin", () => {
       lines: ["tag=v0.182.0", `evidence=Failing job: ${url}`],
     });
   });
-  it("resumes a gate-deferred retry on completion and ignores repeat completions", () => {
+  it("resumes a gate-deferred retry when a push replaces the completion and leaves the queued head alone", () => {
     const first = [head, added, failed];
     expect(
       replay(first, [], { mode: "dequeue", busy: "redline-staging.yml" })
