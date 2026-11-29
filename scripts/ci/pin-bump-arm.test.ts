@@ -2156,7 +2156,14 @@ describe("dequeued pin", () => {
       if (a.includes("timelineItems"))
         value = {
           data: {
-            repository: { pullRequest: { timelineItems: { nodes: events } } },
+            repository: {
+              pullRequest: {
+                headRefOid: HEAD,
+                isInMergeQueue: false,
+                autoMergeRequest: null,
+                timelineItems: { nodes: events },
+              },
+            },
           },
         };
       else if (a.includes(`commits/${group}/check-runs`))

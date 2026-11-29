@@ -1,7 +1,7 @@
 // The pin-bump opener (cloud #20). When public has a release newer
 // than PUBLIC_PIN, one PR bumps the pin (and SYNCED_FROM, with the regenerated
 // lockfile); CI's pin-check port check and equivalence check judge it. On the
-// PR path this script never arms or merges anything, and never opens a second PR.
+// PR path this script never arms or merges anything, and opens at most one PR per tag.
 // Direct mode (cloud #264, repo variable PIN_BUMP_DIRECT=on) lands without a PR:
 // `plan-direct` plans with no PR checks, `stage` pushes the pin commit to
 // pin-land/<tag> (never main), and `land` fast-forwards main to that exact sha
@@ -30,13 +30,14 @@ import {
   BOT,
   commitOk,
   gateRefusal,
+  pinEjections,
   readGate,
   requiredChecks,
   WEB_FLOW,
 } from "./pin-bump-arm.ts";
 
 export const PUBLIC_REPO = "open-artifacts-ai/open-artifacts";
-/** Every bump branch starts with this; one open PR from such a branch is the limit. */
+/** Every generated bump branch starts with this prefix. */
 export const BRANCH_PREFIX = "pin-bump/";
 /** An open bump PR older than this turns the run red: a stuck PR must not block later tags. */
 export const STALE_PR_MS = 3 * 24 * 3_600_000;
@@ -50,6 +51,7 @@ export type Plan = {
   why: string;
   /** An open bump PR this bump replaces (#425): older tag, red, not armed. */
   supersede?: number;
+  supersedeHead?: string;
 };
 
 const TAG = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
@@ -98,7 +100,15 @@ type Pr = {
   headRefName: string;
   url: string;
   createdAt?: string;
+  headRefOid: string;
+  author: { login: string; is_bot: boolean };
+  isCrossRepository: boolean;
 };
+
+const ownedPin = (pr: Pr) =>
+  pr.author?.is_bot === true &&
+  pr.author.login === "app/open-artifacts-release" &&
+  pr.isCrossRepository === false;
 
 /** Check conclusions that make a PR red. Cancelled, skipped and neutral give no verdict. */
 const RED = new Set([
@@ -108,7 +118,16 @@ const RED = new Set([
   "ACTION_REQUIRED",
   "ERROR",
 ]);
-type Rollup = { conclusion?: string | null; state?: string | null };
+type Rollup = {
+  status?: string;
+  conclusion?: string | null;
+  state?: string | null;
+};
+
+const settledCheck = (c: Rollup) =>
+  c.status
+    ? c.status === "COMPLETED" && !!c.conclusion
+    : ["SUCCESS", "ERROR", "FAILURE"].includes(c.state ?? "");
 
 /**
  * Why an open bump PR may be replaced by one for `newest` (#425), or the
@@ -119,13 +138,8 @@ type Rollup = { conclusion?: string | null; state?: string | null };
 export function supersedable(o: {
   exec: Exec;
   repo: string;
-  pr: { number: number; headRefName: string };
+  pr: Pr;
   newest: string;
-  /**
-   * false in open-pr's re-check: the App token there has no checks read, and
-   * the plan just found the PR red; armed and closed are what can change.
-   */
-  checks?: boolean;
 }): { ok: true; why: string } | { ok: false; why: string } {
   const tag = o.pr.headRefName.slice(BRANCH_PREFIX.length);
   if (!TAG.test(tag) || compareTags(tag, o.newest) >= 0)
@@ -138,19 +152,24 @@ export function supersedable(o: {
       "--repo",
       o.repo,
       "--json",
-      o.checks === false
-        ? "state,autoMergeRequest"
-        : "state,autoMergeRequest,statusCheckRollup",
+      "state,autoMergeRequest,headRefOid,statusCheckRollup",
     ]),
   ) as {
+    headRefOid: string;
     state: string;
     autoMergeRequest: unknown;
     statusCheckRollup: Rollup[] | null;
   };
   if (v.state !== "OPEN") return { ok: false, why: `it is ${v.state}` };
   if (v.autoMergeRequest) return { ok: false, why: "it is armed" };
-  if (o.checks === false)
-    return { ok: true, why: `${tag} is still open and not armed` };
+  if (
+    v.headRefOid !== o.pr.headRefOid ||
+    !SHA.test(o.pr.headRefOid) ||
+    pinEjections(o.exec, o.repo, o.pr.number, o.pr.headRefOid)?.length !== 0
+  )
+    return { ok: false, why: "its queue state or head prevents replacement" };
+  if (!v.statusCheckRollup?.every(settledCheck))
+    return { ok: false, why: "checks are incomplete" };
   const red = (v.statusCheckRollup ?? []).filter(
     (c) => RED.has(c.conclusion ?? "") || RED.has(c.state ?? ""),
   );
@@ -217,6 +236,61 @@ export function planDirect(o: {
   };
 }
 
+function outstandingPins(
+  exec: Exec,
+  repo: string,
+  current: string,
+  newest: string,
+): Pr[] {
+  const prs = (
+    JSON.parse(
+      gh(exec, [
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "open",
+        "--json",
+        "number,headRefName,url,createdAt,headRefOid,author,isCrossRepository",
+        "--limit",
+        "100",
+      ]),
+    ) as Pr[]
+  ).filter((p) => p.headRefName.startsWith(BRANCH_PREFIX));
+  return prs.filter((pr) => {
+    if (!ownedPin(pr)) return true;
+    const tag = pr.headRefName.slice(BRANCH_PREFIX.length);
+    if (!TAG.test(tag)) return true;
+    if (compareTags(tag, current) <= 0) return false;
+    if (compareTags(tag, newest) >= 0 || !SHA.test(pr.headRefOid)) return true;
+    // One removal belongs to recovery. Two completed removals exhaust its retry.
+    if ((pinEjections(exec, repo, pr.number, pr.headRefOid)?.length ?? 0) < 2)
+      return true;
+    const view = JSON.parse(
+      gh(exec, [
+        "pr",
+        "view",
+        String(pr.number),
+        "--repo",
+        repo,
+        "--json",
+        "headRefOid,statusCheckRollup",
+      ]),
+    );
+    if (
+      view.headRefOid !== pr.headRefOid ||
+      !Array.isArray(view.statusCheckRollup) ||
+      !view.statusCheckRollup.length
+    )
+      return true;
+    return (
+      !view.statusCheckRollup.every(settledCheck) ||
+      !!gateRefusal(readGate(exec, repo, `tag=${current}\n`))
+    );
+  });
+}
+
 /** What tonight does: nothing, or one bump to the newest public release. */
 export function plan(o: {
   exec: Exec;
@@ -234,22 +308,7 @@ export function plan(o: {
     why,
   });
 
-  const open = (
-    JSON.parse(
-      gh(o.exec, [
-        "pr",
-        "list",
-        "--repo",
-        o.repo,
-        "--state",
-        "open",
-        "--json",
-        "number,headRefName,url,createdAt",
-        "--limit",
-        "100",
-      ]),
-    ) as Pr[]
-  ).find((p) => p.headRefName.startsWith(BRANCH_PREFIX));
+  let open: Pr | undefined;
   const stale = () => {
     if (!open) return;
     const opened = Date.parse(open.createdAt ?? "");
@@ -270,10 +329,14 @@ export function plan(o: {
     .filter((r) => !r.draft && !r.prerelease && TAG.test(r.tag_name))
     .map((r) => r.tag_name);
   if (tags.length === 0) {
+    open = outstandingPins(o.exec, o.repo, current, current)[0];
     stale();
     throw new Error("no stable vX.Y.Z public release");
   }
   const newest = tags.reduce((a, b) => (compareTags(a, b) >= 0 ? a : b));
+  const outstanding = outstandingPins(o.exec, o.repo, current, newest);
+  open = outstanding[0];
+  if (outstanding.length > 1) return none("multiple active pin PRs", newest);
   if (compareTags(newest, current) <= 0) {
     stale();
     return none(`PUBLIC_PIN ${current} is the newest release (${newest})`);
@@ -281,6 +344,8 @@ export function plan(o: {
 
   let supersede: number | undefined;
   if (open) {
+    if (!ownedPin(open))
+      return none("pin branch has a different owner", newest);
     const s = supersedable({ exec: o.exec, repo: o.repo, pr: open, newest });
     if (!s.ok) {
       stale();
@@ -320,12 +385,14 @@ export function plan(o: {
     why: supersede
       ? `${current} -> ${newest}, replacing #${supersede}`
       : `${current} -> ${newest}`,
-    ...(supersede ? { supersede } : {}),
+    ...(supersede ? { supersede, supersedeHead: open?.headRefOid } : {}),
   };
 }
 
 /** Opens the PR. Re-checks for an open bump PR first: a race never makes two. */
 export function openPr(o: {
+  read?: Exec;
+  expectedHead?: string;
   exec: Exec;
   repo: string;
   publicRepo: string;
@@ -334,32 +401,61 @@ export function openPr(o: {
   branch: string;
   /** The plan's superseded PR: closed here, after a fresh check, then replaced. */
   supersede?: number;
+  supersedeHead?: string;
 }): { action: "opened"; url: string } | { action: "left"; url: string } {
-  const open = (
-    JSON.parse(
-      gh(o.exec, [
-        "pr",
-        "list",
-        "--repo",
-        o.repo,
-        "--state",
-        "open",
-        "--json",
-        "number,headRefName,url,createdAt",
-        "--limit",
-        "100",
-      ]),
-    ) as Pr[]
-  ).find((p) => p.headRefName.startsWith(BRANCH_PREFIX));
+  const read = o.read ?? o.exec;
+  const current = pinField(
+    reader(read, o.repo).raw("PUBLIC_PIN", "main"),
+    "tag",
+  );
+  if (compareTags(current, o.tag) >= 0)
+    return {
+      action: "left",
+      url: `https://github.com/${o.repo}/blob/main/PUBLIC_PIN`,
+    };
+  const outstanding = outstandingPins(read, o.repo, current, o.tag);
+  const open = outstanding[0];
+  if (outstanding.length > 1 && open) return { action: "left", url: open.url };
+  const taken = JSON.parse(
+    gh(read, [
+      "pr",
+      "list",
+      "--repo",
+      o.repo,
+      "--state",
+      "all",
+      "--head",
+      o.branch,
+      "--json",
+      "number,url",
+    ]),
+  );
+  if (taken.length) return { action: "left", url: taken[0].url };
+  if (
+    pinField(reader(read, o.repo).raw("PUBLIC_PIN", "main"), "tag") !== current
+  )
+    return {
+      action: "left",
+      url: `https://github.com/${o.repo}/blob/main/PUBLIC_PIN`,
+    };
+  if (
+    o.expectedHead &&
+    reader(read, o.repo).sha(`git/ref/heads/${o.branch}`) !== o.expectedHead
+  )
+    throw new Error("pin branch changed before opening the PR");
   if (open) {
-    if (open.number !== o.supersede) return { action: "left", url: open.url };
+    if (
+      !ownedPin(open) ||
+      open.number !== o.supersede ||
+      open.headRefOid !== o.supersedeHead
+    )
+      return { action: "left", url: open.url };
     // Checked again: someone may have armed or fixed it since the plan.
     const s = supersedable({
-      exec: o.exec,
+      exec: read,
       repo: o.repo,
       pr: open,
       newest: o.tag,
-      checks: false,
     });
     if (!s.ok) return { action: "left", url: open.url };
     gh(
@@ -905,6 +1001,20 @@ export function staged(exec: Exec, repo: string, tag: string): boolean {
   ).some((x) => x.ref === want);
 }
 
+const execWithToken =
+  (token: string): Exec =>
+  (cmd, args) => {
+    const r = spawnSync(cmd, args, {
+      encoding: "utf8",
+      env: { ...process.env, GH_TOKEN: token },
+    });
+    return {
+      code: r.status ?? 1,
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+    };
+  };
+
 const realExec: Exec = (cmd, args) => {
   const r = spawnSync(cmd, args, { encoding: "utf8" });
   return {
@@ -942,7 +1052,7 @@ function main(argv: string[]) {
     });
     console.error(`pin-bump: bump=${p.bump} ${p.why}`);
     console.log(
-      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}\nsupersede=${p.supersede ?? ""}`,
+      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}\nsupersede=${p.supersede ?? ""}\nsupersede_head=${p.supersedeHead ?? ""}`,
     );
     return;
   }
@@ -978,17 +1088,7 @@ function main(argv: string[]) {
     if (!token) throw new Error("land reads with READ_TOKEN, which is unset");
     const results = land({
       exec: realExec,
-      read: (cmd, args) => {
-        const r = spawnSync(cmd, args, {
-          encoding: "utf8",
-          env: { ...process.env, GH_TOKEN: token },
-        });
-        return {
-          code: r.status ?? 1,
-          stdout: r.stdout ?? "",
-          stderr: r.stderr ?? "",
-        };
-      },
+      read: execWithToken(token),
       repo: flag(argv, "repo"),
       publicRepo: flag(argv, "public", PUBLIC_REPO),
       landBot: process.env.LAND_BOT || undefined,
@@ -1016,7 +1116,12 @@ function main(argv: string[]) {
       tag: flag(argv, "tag"),
       sha: flag(argv, "sha"),
       branch: flag(argv, "branch"),
+      expectedHead: process.env.PIN_HEAD,
       supersede: supersedeOf(argv),
+      supersedeHead: process.env.SUPERSEDE_HEAD,
+      read: process.env.READ_TOKEN
+        ? execWithToken(process.env.READ_TOKEN)
+        : realExec,
     });
     console.error(`pin-bump: ${r.action} ${r.url}`);
     return;

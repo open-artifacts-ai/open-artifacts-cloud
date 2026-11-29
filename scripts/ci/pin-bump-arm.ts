@@ -929,22 +929,15 @@ export function failedEjections(events: QueueEvent[], head: string): string[] {
   return changes.filter(automatic).map((e) => e.beforeCommit?.oid ?? "");
 }
 
-export function recoverPin(
+export function pinEjections(
   exec: Exec,
   repo: string,
   number: number,
   head: string,
-  output: (s: string) => void,
-): void {
-  const p = listBumpPrs(exec, repo).find((pr) => pr.number === number);
-  if (!p || p.head.sha !== head || p.head.repo?.full_name !== repo) return;
-  const view = readView(exec, repo, number);
-  if (view.armed || view.oid !== head) return;
-  const tag = BRANCH.exec(p.head.ref)?.[1];
-  if (!tag) return;
+): string[] | undefined {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$n:Int!) {
-    repository(owner:$owner,name:$name){pullRequest(number:$n){
+    repository(owner:$owner,name:$name){pullRequest(number:$n){headRefOid isInMergeQueue autoMergeRequest { enabledAt }
       timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,HEAD_REF_FORCE_PUSHED_EVENT]){
         nodes{__typename ... on PullRequestCommit{commit{oid}} ... on RemovedFromMergeQueueEvent{actor{__typename login} beforeCommit{oid}}}
       }
@@ -964,11 +957,31 @@ export function recoverPin(
       `n=${number}`,
     ]),
   );
-  const events = failedEjections(
-    history.data.repository.pullRequest.timelineItems.nodes,
-    head,
-  );
-  if (!events.length) return;
+  const pr = history.data.repository.pullRequest;
+  if (
+    pr.headRefOid !== head ||
+    pr.isInMergeQueue !== false ||
+    pr.autoMergeRequest !== null
+  )
+    return undefined;
+  return failedEjections(pr.timelineItems.nodes, head);
+}
+
+export function recoverPin(
+  exec: Exec,
+  repo: string,
+  number: number,
+  head: string,
+  output: (s: string) => void,
+): void {
+  const p = listBumpPrs(exec, repo).find((pr) => pr.number === number);
+  if (!p || p.head.sha !== head || p.head.repo?.full_name !== repo) return;
+  const view = readView(exec, repo, number);
+  if (view.armed || view.oid !== head) return;
+  const tag = BRANCH.exec(p.head.ref)?.[1];
+  if (!tag) return;
+  const events = pinEjections(exec, repo, number, head);
+  if (!events?.length) return;
   if (events.length > 1) {
     const group = events.at(-1) ?? "";
     const groupKnown = SHA.test(group);

@@ -3,8 +3,8 @@
 # merged lockfile regenerated in the overlay. The PR is opened with the release
 # App's token, because a PR made with GITHUB_TOKEN starts no CI. CI then judges
 # it as any other: pin-check's port check and equivalence. This workflow never
-# arms or merges, and never opens a second PR: while any pin-bump/* PR is open,
-# or a PR already took the newest tag (open, merged or closed), it does nothing.
+# skips bot pins already on main and idle pins whose automatic retry was exhausted.
+# Active pins and tags previously proposed remain protected.
 # One exception (#425): an open bump for an older tag that is red and not armed
 # is closed, with a comment, and replaced by the bump to the newest release.
 # CI runs once for the bump: the required checks pass at once on the PR (ci.yml,
@@ -63,8 +63,6 @@
 # group holds one kind of work: every run here plans and opens, every run there
 # lands. Whichever run survives in a pending slot does all the work of the one
 # it replaced (a release dispatch is never replaced by a run that only lands).
-# An event no job takes (a workflow_run outside direct mode) runs nothing,
-# report included, so it never closes the blocker issue.
 name: pin-bump
 
 on:
@@ -73,7 +71,7 @@ on:
   push:
     branches: [main]
     paths: [PUBLIC_PIN]
-  # Direct mode only, from main's copy of this file and script; nothing from the
+  # Both pin modes re-plan from main when a release gate ends. Nothing from the
   # event is used: a release pipeline gate workflow ended, on any branch (the
   # gate counts runs on every branch), so the gate may be open now.
   workflow_run:
@@ -94,17 +92,14 @@ permissions: {}
 
 # One run at a time, never cancelled. GitHub keeps one pending run per group,
 # and a newer event replaces it, so every run in this group does the same work:
-# the plan, then open (Triggers above). An event no job takes (a workflow_run
-# outside direct mode) gets a group of its own, so it can never replace a
-# pending run that has work to do. The test for this group is the same as the
-# jobs' `if`s.
+# the plan, then open. Dequeue recovery has its own per-PR group.
 concurrency:
-  group: ${{ github.event_name == 'pull_request_target' && format('pin-dequeued-{0}', github.event.number) || (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && 'pin-bump' || format('pin-bump-idle-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'pull_request_target' && format('pin-dequeued-{0}', github.event.number) || 'pin-bump' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    if: github.event_name != 'pull_request_target' && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on')
+    if: github.event_name != 'pull_request_target' && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -177,7 +172,7 @@ jobs:
 
   open:
     needs: prepare
-    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && needs.prepare.outputs.bump == 'true'
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.prepare.outputs.bump == 'true'
     runs-on: ubuntu-latest
     environment: release-app
     timeout-minutes: 10
@@ -256,6 +251,7 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "committed $commit on $BASE"
       - if: steps.plan.outputs.bump == 'true' && vars.PIN_BUMP_DIRECT != 'on'
+        id: push
         name: Push the branch
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
@@ -265,14 +261,19 @@ jobs:
         run: |
           set -euo pipefail
           commit="$COMMIT"
-          # plan found no PR, open or closed, for this branch, so a leftover
-          # branch from a run that died before opening one is safe to replace.
-          if gh api "repos/$REPO/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$REPO/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true > /dev/null
+          # A concurrent main advance will get its own event. Never move an existing pin branch.
+          current=$(gh api "repos/$REPO/contents/PUBLIC_PIN?ref=main" --jq .sha)
+          planned=$(gh api "repos/$REPO/contents/PUBLIC_PIN?ref=$GITHUB_SHA" --jq .sha)
+          [ "$current" = "$planned" ] || { echo "main advanced before opening this pin"; exit 1; }
+          if existing=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha 2>/dev/null); then
+            expected=$(gh api "repos/$REPO/git/commits/$commit" --jq '[.tree.sha,.parents[].sha]')
+            actual=$(gh api "repos/$REPO/git/commits/$existing" --jq '[.tree.sha,.parents[].sha]')
+            commit="$existing"
+            [ "$actual" = "$expected" ] || { echo "existing pin branch has different contents or parent"; exit 1; }
           else
             gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" > /dev/null
           fi
-          echo "pushed $BRANCH at $commit"
+          echo "head=$commit" >> "$GITHUB_OUTPUT"
       - if: steps.plan.outputs.bump == 'true' && vars.PIN_BUMP_DIRECT != 'on'
         name: Open the PR (never armed)
         env:
@@ -280,6 +281,9 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
           BRANCH: ${{ steps.plan.outputs.branch }}
+          READ_TOKEN: ${{ github.token }}
+          PIN_HEAD: ${{ steps.push.outputs.head }}
+          SUPERSEDE_HEAD: ${{ steps.plan.outputs.supersede_head }}
           SUPERSEDE: ${{ steps.plan.outputs.supersede }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts open-pr --repo "$GITHUB_REPOSITORY" --tag "$TAG" --sha "$SHA" --branch "$BRANCH" --supersede "$SUPERSEDE"
       # Direct mode: the commit goes to pin-land/<tag> for CI; main does not move here.
