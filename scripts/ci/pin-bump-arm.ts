@@ -62,10 +62,12 @@ export type Commit = { author: string; committer: string; verified: boolean };
 export type TreeEntry = { path: string; mode: string; type: string };
 /** `app` is the slug of the app that ran the check; only github-actions counts. */
 export type Check = {
+  id?: number;
   name: string;
   status: string;
   conclusion: string | null;
   app?: string;
+  headSha?: string;
 };
 /** A merge-queue (merge_group) CI run for one PR: when it was created and how it ended. */
 export type QueueRun = {
@@ -288,14 +290,28 @@ export function decide(i: Input): Decision {
     return no("the checks are not for the PR's current head");
   for (const name of i.required) {
     const runs = i.checks.filter(
-      (c) => c.name === name && c.app === "github-actions",
+      (c) =>
+        c.name === name &&
+        c.app === "github-actions" &&
+        (c.headSha === undefined || c.headSha === i.headOid),
     );
     if (runs.length === 0)
       return no(`required check ${name} has not run on this head`);
-    if (
-      runs.some((c) => c.status !== "completed" || c.conclusion !== "success")
-    )
+    if (runs.some((c) => c.status !== "completed"))
       return no(`required check ${name} is not green`);
+    // check-runs?filter=latest only deduplicates within a check suite; an edit
+    // or rerun creates a second suite on the same SHA, so judge by highest id
+    // when ids are present and fail closed otherwise.
+    if (runs.every((c) => typeof c.id === "number" && Number.isFinite(c.id))) {
+      const maxId = runs.reduce(
+        (m, c) => Math.max(m, c.id as number),
+        Number.NEGATIVE_INFINITY,
+      );
+      if (runs.some((c) => c.id === maxId && c.conclusion !== "success"))
+        return no(`required check ${name} is not green`);
+    } else if (runs.some((c) => c.conclusion !== "success")) {
+      return no(`required check ${name} is not green`);
+    }
   }
   return {
     arm: true,
@@ -533,14 +549,21 @@ function gather(
         "--slurp",
         `repos/${repo}/commits/${oid}/check-runs?filter=latest&per_page=100`,
       ]),
-    ) as { check_runs: (Check & { app?: { slug?: string } | null })[] }[]
+    ) as {
+      check_runs: (Check & {
+        app?: { slug?: string } | null;
+        head_sha?: string;
+      })[];
+    }[]
   )
     .flatMap((pg) => pg.check_runs)
     .map((c) => ({
+      ...(typeof c.id === "number" ? { id: c.id } : {}),
       name: c.name,
       status: c.status,
       conclusion: c.conclusion,
       app: String(c.app?.slug ?? ""),
+      ...(typeof c.head_sha === "string" ? { headSha: c.head_sha } : {}),
     }));
   const headAt = String(
     JSON.parse(gh(exec, ["api", `repos/${repo}/git/commits/${oid}`])).committer

@@ -275,6 +275,152 @@ describe("decide", () => {
       /lint is not green/,
     );
   });
+  it("judges each required check by its latest run id (superseded cancelled pr-title passes; newer failure, pending, spoofed app, or wrong SHA still block)", () => {
+    const others = green.filter((c) => c.name !== "lint");
+    // Older cancelled run superseded by newer passing run on same head (in either order).
+    for (const prTitleRuns of [
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+      ],
+      [
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+      ],
+    ]) {
+      expect(
+        decide(
+          base({
+            required: [...REQUIRED_CHECKS, "pr-title"],
+            checks: [...green, ...prTitleRuns],
+          }),
+        ).arm,
+      ).toBe(true);
+    }
+    // Newer cancelled/failed run after an older green run blocks.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // An in-progress rerun blocks even if an earlier run succeeded.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "in_progress",
+            conclusion: null,
+            app: "github-actions",
+            headSha: HEAD,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // Another app cannot supersede github-actions' cancelled run.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "evil",
+            headSha: HEAD,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // Wrong head_sha on check-run does not satisfy required check.
+    left(
+      {
+        checks: [
+          ...others,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: OLD,
+          },
+        ],
+      },
+      /lint has not run/,
+    );
+  });
   it("ignores a red check that is not required", () => {
     expect(
       decide(
@@ -1026,6 +1172,51 @@ describe("run", () => {
     const r = go("plan", fake());
     expect(r.write).toBe(true);
     expect(r.merges).toEqual([]);
+  });
+  it("gather preserves check-run id and head_sha so a superseded cancelled run does not block arming", () => {
+    const r = go(
+      "arm",
+      fake({
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+          } as never,
+        ],
+      }),
+    );
+    expect(r.armed).toEqual([7]);
+
+    const wrongSha = go(
+      "arm",
+      fake({
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: OLD,
+          } as never,
+        ],
+      }),
+    );
+    expect(wrongSha.armed).toEqual([]);
   });
   it("arm squash-merges on auto, pinned to the head it judged", () => {
     const r = go("arm", fake());
