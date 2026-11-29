@@ -2394,5 +2394,112 @@ describe("main", () => {
       },
     });
     expect(await main(["--slug", "t-ba3", "--delete"], deps)).toBe(0);
+
+    // Case 4: missing or empty selected member cookie fails BEFORE Docker or bus approval.
+    for (const [slug, argv, cookies] of [
+      [
+        "t-bamiss",
+        ["--slug", "t-bamiss", "--people=2", "--bus", "--bus-as=person2"],
+        undefined,
+      ],
+      [
+        "t-baemp",
+        ["--slug", "t-baemp", "--people=2", "--bus", "--bus-as=person2"],
+        ["secret-p1-cookie", ""],
+      ],
+      ["t-baemp1", ["--slug", "t-baemp1", "--bus", "--bus-as=person1"], [""]],
+    ] as const) {
+      const noDocker = vi.fn(async () => "");
+      const noSpawn = vi.fn();
+      const noApprove = vi.fn(async () => {});
+      const noBusFetch = vi.fn();
+      const badDeps: Deps = {
+        ...deps,
+        docker: noDocker,
+        spawnDocker: noSpawn as never,
+        fetch: noBusFetch,
+        approveBus: noApprove,
+        memberSession: vi.fn(async (s) => ({
+          storageState: `/tmp/${s}-p1.json`,
+          people: [
+            {
+              email: "agent-member@oa-redline-a.fyi",
+              role: "member" as const,
+              storageState: `/tmp/${s}-p1.json`,
+            },
+            {
+              email: "agent-member+2@oa-redline-a.fyi",
+              role: "member" as const,
+              storageState: `/tmp/${s}-p2.json`,
+            },
+          ],
+          ...(cookies === undefined ? {} : { personCookies: [...cookies] }),
+          mcpConfigs: [],
+        })),
+      };
+      await expect(main(argv, badDeps)).rejects.toThrow(
+        "fixture session cookie missing for --bus-as=",
+      );
+      expect(noDocker).not.toHaveBeenCalled();
+      expect(noSpawn).not.toHaveBeenCalled();
+      expect(noApprove).not.toHaveBeenCalled();
+      expect(noBusFetch).not.toHaveBeenCalled();
+      expect(
+        JSON.parse(readFileSync(join(receiptBase, `${slug}.json`), "utf8"))
+          .busRequested,
+      ).toBeUndefined();
+      expect(await main(["--slug", slug, "--delete"], badDeps)).toBe(0);
+    }
+
+    // Direct startFixtureBus guard: refuses missing/empty selected member cookie before fetch/Docker.
+    const directFetch = vi.fn();
+    const directDocker = vi.fn();
+    const directSpawn = vi.fn();
+    const directApprove = vi.fn();
+    await expect(
+      startFixtureBus(
+        {
+          slug: "t-ba4",
+          installId: "ibas00001234",
+          hookKey: "hk",
+          fetcher: directFetch,
+          busAs: "person2",
+          busAuth: {
+            expectedEmail: "agent-member+2@oa-redline-a.fyi",
+            expectedRole: "member",
+          },
+        },
+        {
+          docker: directDocker,
+          spawnDocker: directSpawn as never,
+          approveBus: directApprove,
+        },
+      ),
+    ).rejects.toThrow("non-empty sessionCookie is required");
+    await expect(
+      startFixtureBus(
+        {
+          slug: "t-ba4",
+          installId: "ibas00001234",
+          hookKey: "hk",
+          fetcher: directFetch,
+          busAs: "person2",
+          busAuth: {
+            expectedEmail: "agent-member+2@oa-redline-a.fyi",
+            expectedRole: "member",
+            sessionCookie: "",
+          },
+        },
+        {
+          docker: directDocker,
+          spawnDocker: directSpawn as never,
+          approveBus: directApprove,
+        },
+      ),
+    ).rejects.toThrow("must be non-empty");
+    expect(directFetch).not.toHaveBeenCalled();
+    expect(directDocker).not.toHaveBeenCalled();
+    expect(directSpawn).not.toHaveBeenCalled();
+    expect(directApprove).not.toHaveBeenCalled();
   });
 });

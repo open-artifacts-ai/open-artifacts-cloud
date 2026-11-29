@@ -836,8 +836,10 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
     ),
   ).rejects.toThrow("staging member identity mismatch");
 
-  // Refuses invalid option combinations before any network call.
+  // Refuses invalid option combinations (including absent or empty member cookies)
+  // before any network call or browser sign-in.
   const noFetch = vi.fn();
+  const noLaunch = vi.fn();
   await expect(
     approveFixtureBusInBrowser(
       "t-busas",
@@ -845,7 +847,7 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
       "hk",
       "AB12-CD34",
       noFetch,
-      launch as never,
+      noLaunch as never,
       { ownerCookie: "a", sessionCookie: "b" },
     ),
   ).rejects.toThrow("not both");
@@ -856,7 +858,72 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
       "hk",
       "AB12-CD34",
       noFetch,
-      launch as never,
+      noLaunch as never,
+      { ownerCookie: "" },
+    ),
+  ).rejects.toThrow("ownerCookie must be non-empty");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      noLaunch as never,
+      { sessionCookie: "" },
+    ),
+  ).rejects.toThrow("sessionCookie must be non-empty");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      noLaunch as never,
+      {
+        expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+        expectedRole: "member",
+      },
+    ),
+  ).rejects.toThrow("non-empty sessionCookie is required");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      noLaunch as never,
+      {
+        sessionCookie: "",
+        expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
+        expectedRole: "member",
+      },
+    ),
+  ).rejects.toThrow("sessionCookie must be non-empty");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      noLaunch as never,
+      {
+        expectedEmail: FIXTURE_ADMIN_EMAIL,
+        expectedRole: "admin",
+      },
+    ),
+  ).rejects.toThrow("non-empty sessionCookie is required");
+  await expect(
+    approveFixtureBusInBrowser(
+      "t-busas",
+      "ibusas001234",
+      "hk",
+      "AB12-CD34",
+      noFetch,
+      noLaunch as never,
       {
         ownerCookie: "a",
         expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
@@ -871,7 +938,7 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
       "hk",
       "AB12-CD34",
       noFetch,
-      launch as never,
+      noLaunch as never,
       {
         sessionCookie: "p2-sess",
         expectedEmail: "stranger@example.com",
@@ -886,7 +953,7 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
       "hk",
       "AB12-CD34",
       noFetch,
-      launch as never,
+      noLaunch as never,
       {
         sessionCookie: "p2-sess",
         expectedEmail: FIXTURE_SECOND_MEMBER_EMAIL,
@@ -895,4 +962,5 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
     ),
   ).rejects.toThrow("email/role mismatch");
   expect(noFetch).not.toHaveBeenCalled();
+  expect(noLaunch).not.toHaveBeenCalled();
 });

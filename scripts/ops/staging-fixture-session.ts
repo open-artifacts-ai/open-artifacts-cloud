@@ -577,6 +577,10 @@ export async function approveFixtureBusInBrowser(
     throw new Error("expected an XXXX-XXXX bus approval code");
   if (opts.ownerCookie !== undefined && opts.sessionCookie !== undefined)
     throw new Error("pass either ownerCookie or sessionCookie, not both");
+  if (opts.ownerCookie !== undefined && opts.ownerCookie === "")
+    throw new Error("ownerCookie must be non-empty");
+  if (opts.sessionCookie !== undefined && opts.sessionCookie === "")
+    throw new Error("sessionCookie must be non-empty");
   const expectedEmail = opts.expectedEmail ?? FIXTURE_OWNER_EMAIL;
   const expectedRole = opts.expectedRole ?? "owner";
   if (
@@ -596,6 +600,10 @@ export async function approveFixtureBusInBrowser(
     throw new Error("expected owner, admin, or member role for bus approval");
   if ((expectedEmail === FIXTURE_OWNER_EMAIL) !== (expectedRole === "owner"))
     throw new Error("fixture bus approver email/role mismatch");
+  if (expectedRole !== "owner" && !opts.sessionCookie)
+    throw new Error(
+      `non-empty sessionCookie is required to approve bus as ${expectedRole}`,
+    );
   const cookie = opts.sessionCookie ?? opts.ownerCookie;
   const host = fixtureHost(slug);
   const origin = `https://${host}`;

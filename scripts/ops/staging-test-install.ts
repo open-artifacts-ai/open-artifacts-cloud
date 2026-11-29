@@ -737,7 +737,23 @@ export async function startFixtureBus(
   const origin = `https://${host}`;
   const approveOpts: ApproveFixtureBusOptions | undefined =
     opts.busAuth ??
-    (opts.ownerCookie ? { ownerCookie: opts.ownerCookie } : undefined);
+    (opts.ownerCookie !== undefined
+      ? { ownerCookie: opts.ownerCookie }
+      : undefined);
+  if (
+    (approveOpts?.sessionCookie !== undefined &&
+      approveOpts.sessionCookie === "") ||
+    (approveOpts?.ownerCookie !== undefined && approveOpts.ownerCookie === "")
+  )
+    throw new Error("bus approval session cookie must be non-empty");
+  if (
+    opts.busAs !== undefined &&
+    opts.busAs !== "owner" &&
+    (!approveOpts?.sessionCookie || !approveOpts.expectedEmail)
+  )
+    throw new Error(
+      `non-empty sessionCookie is required for --bus-as=${opts.busAs}`,
+    );
   const llmsRes = await opts.fetcher(`${origin}/llms.txt`, {
     redirect: "error",
   });
@@ -1338,17 +1354,25 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   if (req.bus) {
     let busAuth: ApproveFixtureBusOptions | undefined;
     if (req.busAs === "owner") {
-      if (ownerCookie !== undefined) busAuth = { ownerCookie };
+      if (ownerCookie !== undefined) {
+        if (ownerCookie === "")
+          throw new Error("fixture owner session cookie is empty");
+        busAuth = { ownerCookie };
+      }
     } else {
       const idx = req.busAs === "person1" ? 0 : 1;
       const target = people[idx];
       if (!target)
         throw new Error(`fixture session missing for --bus-as=${req.busAs}`);
       const sessionCookie = personCookies[idx];
+      if (typeof sessionCookie !== "string" || sessionCookie === "")
+        throw new Error(
+          `fixture session cookie missing for --bus-as=${req.busAs}`,
+        );
       busAuth = {
         expectedEmail: target.email,
         expectedRole: target.role,
-        ...(sessionCookie === undefined ? {} : { sessionCookie }),
+        sessionCookie,
       };
     }
     // Record bus setup before touching Docker so even a partial start is
