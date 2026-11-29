@@ -1,5 +1,5 @@
 # Written by scripts/sync-from-public.sh: the public commit the private
 # paths were last copied from.
-sha=4f54688265c71f7dd9b96774737f46881692b623
-tag=v0.279.3
+sha=095aa162758c9146c8fc988244fb9e294a89a7e8
+tag=v0.279.4
 list=public:scripts/ci/private-paths.txt
