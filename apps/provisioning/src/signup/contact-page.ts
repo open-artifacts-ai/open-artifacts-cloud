@@ -81,7 +81,7 @@ export const CONTACT_JS = `(function () {
   var ADDS = [
     ["Google group sync", "People join and leave with your Google groups.", false],
     ["Outside-sharing controls", "Decide who may share pages outside the company.", false],
-    ["Audit log", "Who opened, shared or changed what, and when.", true],
+    ["Audit log", "Read and export the full 400-day history (Team shows the last 30 days).", false],
     ["Custom domain", "Your pages on an address of your own.", true]
   ];
   var NEXT = [

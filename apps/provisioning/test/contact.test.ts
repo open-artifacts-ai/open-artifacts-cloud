@@ -155,6 +155,15 @@ describe("the page", () => {
     expect(CONTACT_JS).not.toMatch(/innerHTML|—/);
     expect(CONTACT_JS).toContain('theme: "auto"');
     expect(CONTACT_JS).toContain('class: "panel cx-done", role: "status"');
+    // open-artifacts#2458: Audit log is live (400 days on Business vs 30 days on
+    // Team); only Custom domain still carries the Soon badge.
+    expect(CONTACT_JS).toContain(
+      '["Audit log", "Read and export the full 400-day history (Team shows the last 30 days).", false]',
+    );
+    expect(CONTACT_JS).not.toMatch(/\["Audit log",[^\]]*,\s*true\]/);
+    expect(CONTACT_JS).toContain(
+      '["Custom domain", "Your pages on an address of your own.", true]',
+    );
   });
 
   it("a GET to the API is 405", async () => {
