@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { InfraError } from "../src/fetch-timeout.ts";
 import type { Run } from "../src/provisioning.ts";
 import {
+  checkFreshIdentity,
   cookieProblems,
   FRESH_FILE,
   freshEmail,
@@ -418,6 +419,34 @@ describe("the smoke's people", () => {
     // T19's own run ids are hex: an `s` never starts one.
     expect(/^t19-[0-9a-f]{6}-/.test(prefix)).toBe(false);
   });
+});
+
+it("keeps all fresh identity requests on the issuing fixture without following redirects", async () => {
+  const app = "https://issuer.test";
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    expect(new URL(url).origin).toBe(app);
+    expect(init.redirect).toBe("manual");
+    const path = new URL(url).pathname;
+    calls.push(path);
+    return Response.json(
+      path === "/__test/session" ? { cookie: "synthetic" } : {},
+    );
+  });
+  try {
+    await checkFreshIdentity(
+      {
+        app,
+        content: "https://content.test",
+        id: "fixture",
+        slug: "t-fixture",
+      },
+      { pat: "synthetic-pat", hookKey: "synthetic-key" },
+    );
+    expect(calls).toEqual(["/__test/session", "/api/v1/me", "/api/v1/me"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("refusalProblem", () => {

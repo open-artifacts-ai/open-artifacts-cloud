@@ -4,10 +4,9 @@ import {
   PROBE_TIMEOUT_MS,
   type Run,
 } from "../src/provisioning.ts";
-import { rawTargets } from "../src/provisioning-live.ts";
 import {
-  canary,
   checkContentApp,
+  checkFreshIdentity,
   checkFreshMapped,
   checkHealth,
   createFresh,
@@ -22,7 +21,7 @@ import {
 // under test, like a new customer. scripts/smoke.ts purges it afterwards in
 // the background; that never holds or fails the gate.
 
-const [CREATE, HEALTH, CANARY] = SMOKE_CASES["smoke/fresh.test.ts"];
+const [CREATE, HEALTH, IDENTITY] = SMOKE_CASES["smoke/fresh.test.ts"];
 const env = process.env;
 let run: Run;
 let dir: string;
@@ -59,11 +58,11 @@ describe("fresh install", () => {
   });
 
   it(
-    CANARY.slice("fresh install > ".length),
+    IDENTITY.slice("fresh install > ".length),
     async () => {
       const f = made();
       const c = await freshCreds(run, f, env);
-      await canary(f, c, { app: rawTargets(env.REDLINE_TARGETS).a.app });
+      await checkFreshIdentity(f, c);
     },
     PROBE_TIMEOUT_MS,
   );
