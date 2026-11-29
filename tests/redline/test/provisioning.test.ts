@@ -56,7 +56,6 @@ import {
   acceptedUnproven,
   caseKey,
   gatePasses,
-  PRE_PROD_NA,
   PRE_PROD_REASON,
   parseManifest,
 } from "../src/report.ts";
@@ -166,7 +165,7 @@ describe("the probes on a conforming staging fake", () => {
       .map((id) => Number(id.slice(1)))
       .sort((a, b) => a - b);
     expect(ids).toEqual(Array.from({ length: 53 }, (_, i) => i + 1));
-    expect(removed.sort()).toEqual(["P35", "P50"]);
+    expect(removed.sort()).toEqual(["P35", "P46", "P50", "P7"]);
     expect(REMOVED_PROBES.P35).toMatch(/^#1260: /);
     expect(REMOVED_PROBES.P50).toMatch(/^#1078: /);
     expect(Object.isFrozen(REMOVED_PROBES)).toBe(true);
@@ -204,14 +203,11 @@ describe("the probes on a conforming staging fake", () => {
     const levels = Object.fromEntries([...out].map(([k, v]) => [k, level(v)]));
     const expected = Object.fromEntries(PROBES.map((p) => [p.id, "pass"]));
     Object.assign(expected, {
-      P7: "not-applicable",
-      P46: "not-applicable",
       P29: "unproven-live",
       P30: "unproven-live",
     });
     expect(levels).toEqual(expected);
-    // #1012: the gate's frozen list is exactly the probes that give the
-    // pre-prod reason.
+    // Historical reports may contain pre-production exemptions. Current runs need none.
     const preProd = [...out]
       .filter(
         ([, v]) =>
@@ -220,9 +216,7 @@ describe("the probes on a conforming staging fake", () => {
           v.reason === PRE_PROD_REASON,
       )
       .map(([k]) => k);
-    expect(preProd.filter((k) => level(out.get(k)) !== "pass")).toEqual([
-      ...PRE_PROD_NA,
-    ]);
+    expect(preProd.filter((k) => level(out.get(k)) !== "pass")).toEqual([]);
   });
 
   // A renamed probe title is a required case that did not run plus a case not
@@ -274,12 +268,20 @@ describe("the probes on a conforming staging fake", () => {
     ).toContain("#1046");
   });
 
-  it("prod probes run once prod admin answers 401", async () => {
+  it("the full plan never sends staging credentials to production even when prod is live", async () => {
     const f = fakeApi();
     f.faults.add("prod_live");
     const out = await runAll(f);
-    expect(level(out.get("P7"))).toBe("pass");
-    expect(level(out.get("P46"))).toBe("pass");
+    expect(
+      f.log.some(
+        (request) =>
+          request.includes(CONFIG.prodApi) ||
+          request.includes(String(CONFIG.prodInventory)),
+      ),
+    ).toBe(false);
+    expect(level(out.get("P27"))).toBe("pass");
+    expect(out.has("P7")).toBe(false);
+    expect(out.has("P46")).toBe(false);
     expect(level(out.get("P26"))).toBe("pass");
   });
 
@@ -328,7 +330,7 @@ describe("each probe fails on the behaviour it guards", () => {
       "P43",
       /no button to \/auth\/start for this request/,
     ],
-    ["prod_resolves_404", "P7", /resolves but is status 404/],
+    ["prod_resolves_404", "P26", /resolves but is status 404/],
     ["p37_no_header", "P37", /WWW-Authenticate lacks/],
     [
       "p38_prm_no_scopes",
@@ -2600,8 +2602,7 @@ describe("the run's cleanup", () => {
 describe("the chains run at once (startChains)", () => {
   const HAPPY: Record<string, string> = {
     ...Object.fromEntries(PROBES.map((p) => [p.id, "pass"])),
-    P7: "not-applicable",
-    P46: "not-applicable",
+
     P29: "unproven-live",
     P30: "unproven-live",
   };

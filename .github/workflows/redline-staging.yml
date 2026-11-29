@@ -491,6 +491,17 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           path: _cloud
           persist-credentials: false
+      # Older tags still register authenticated production probes in the full
+      # suite. Refuse those tags before loading credentials or running bring-up.
+      - name: Check tagged suite keeps credential tests off production
+        run: |
+          node -e '
+            const { cases } = require("./_cloud/tests/redline/live/manifest.json");
+            if (cases.some(({ name }) => /^provisioning > (P7|P46):/.test(name) ||
+                (name.startsWith("provisioning > P27:") && name.includes("staging token on prod")))) {
+              throw new Error("This tag still registers live production credential tests");
+            }
+          '
       - uses: ./_cloud/.github/actions/overlay
         with:
           exact-tag: ${{ inputs.tag }}
@@ -578,14 +589,40 @@ jobs:
       - id: mint
         name: Mint the OIDC JWTs as 0600 files
         run: pnpm --filter @oa/redline provisioning mint-oidc provisioning stagingInventory
+      # Each release gate starts the sweep of rl-n-* installs older
+      # than 2 h (a smoke's fresh install whose purge failed), in the
+      # background, with this run's OIDC token on the staging Provisioning API,
+      # the purge's own mechanism. It never fails or holds the run; the
+      # purge report step at the end prints how it went.
+      - id: smoke-sweep
+        if: ${{ !inputs.t19_full }}
+        name: Start the sweep of leftover rl-n installs (never fails the run)
+        continue-on-error: true
+        env:
+          REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
+        run: |
+          set -euo pipefail
+          if jq -e '.scripts.smoke' tests/redline/package.json > /dev/null; then
+            pnpm --filter @oa/redline smoke sweep-start
+          fi
       - id: bringup
-        name: Upgrade rl-a and rl-b to the tag (R5) and take this run's credentials (R26)
+        name: Upgrade rl-a (and rl-b in the nightly) to the tag (R5) and take this run's credentials (R26)
+        env:
+          # The standing installs this run brings up, checks and revokes
+          # (cloud #264 step 2): a gate's smoke uses rl-a only; the nightly's
+          # long suite both, rl-b upgraded by this same step there
+          # (src/provisioning-live.ts bringUp). A tag cut before the smoke
+          # ignores it and does both.
+          REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
         run: pnpm --filter @oa/redline provisioning bringup
       # The staging-first record (scripts/ci/staging-first-gate.sh): version.txt
       # = X.Y.Z, written only once rl-a's and rl-b's /healthz both report it.
       # The prod deploy gate also requires this run to succeed as a whole.
       - id: staged
-        name: Check rl-a and rl-b report the tag
+        name: Check rl-a (and rl-b in the nightly) report the tag
+        env:
+          # As at bring-up.
+          REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
         run: pnpm --filter @oa/redline provisioning staged-version "$RUNNER_TEMP/redline-staged/version.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.staged.outcome == 'success'
@@ -677,6 +714,10 @@ jobs:
           fi
       - name: Run the suite
         env:
+          # The smoke for a gate run, the long suite for the nightly (above).
+          SUITE: ${{ inputs.t19_full && 'full' || 'smoke' }}
+          # The smoke's fresh install and its background purge (src/smoke.ts).
+          REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
           REDLINE_STG_INVENTORY_URL: ${{ vars.REDLINE_STG_INVENTORY_URL }}
           REDLINE_DELETED_HOSTS: ${{ vars.REDLINE_DELETED_HOSTS }}
           REDLINE_PROD_ACCOUNT_ID: ${{ vars.REDLINE_PROD_ACCOUNT_ID }}
@@ -694,7 +735,18 @@ jobs:
           set -euo pipefail
           export REDLINE_REPORT="$RUNNER_TEMP/redline-report/report.json"
           mkdir -p "$RUNNER_TEMP/redline-report"
-          pnpm --filter @oa/redline live
+          case "${SUITE:-smoke}" in
+            full) pnpm --filter @oa/redline live ;;
+            smoke)
+              if jq -e '.scripts.smoke' tests/redline/package.json > /dev/null; then
+                pnpm --filter @oa/redline smoke
+              else
+                echo "::warning title=red-line smoke::this tag has no smoke: its long suite is the gate"
+                pnpm --filter @oa/redline live
+              fi
+              ;;
+            *) echo "suite must be smoke or full"; exit 1 ;;
+          esac
       # Artifacts are not masked: a secret echoed into a report stops the upload.
       - id: scan-suite
         name: No secret in the red-line report
@@ -751,10 +803,30 @@ jobs:
       # 401 (P36's second half). Runs whatever happened above.
       - name: Revoke this run's R26 credentials
         if: always() && steps.mint.outcome == 'success'
+        env:
+          # As at bring-up.
+          REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
         run: pnpm --filter @oa/redline provisioning revoke
+      # The smoke's fresh install is purged, and leftovers swept, in detached
+      # processes (src/smoke.ts spawnPurge, spawnSweep). The gate never waits
+      # for them: this prints what they have logged so far, waits for
+      # nothing and never fails. If the job's end cuts one off, the next gate
+      # or nightly run's sweep removes what it left (rl-n-* older than 2 h).
+      - id: smoke-purge
+        name: The smoke's background purge and sweep, as far as they got (waits for nothing)
+        if: always() && !inputs.t19_full && steps.mint.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
+        run: |
+          set -euo pipefail
+          if [ -d "$REDLINE_SMOKE_DIR" ]; then
+            pnpm --filter @oa/redline smoke purge-report
+          fi
       - name: Remove the secret files
         if: always()
-        run: rm -rf "$RUNNER_TEMP/redline-secrets" "$RUNNER_TEMP/redline-turnstile-token" "$RUNNER_TEMP/t19-handoff" "$RUNNER_TEMP/t19-nohandoff" "$RUNNER_TEMP/t19-recipient-pub"
+        run: rm -rf "$RUNNER_TEMP/redline-secrets" "$RUNNER_TEMP/redline-smoke" "$RUNNER_TEMP/redline-turnstile-token" "$RUNNER_TEMP/t19-handoff" "$RUNNER_TEMP/t19-nohandoff" "$RUNNER_TEMP/t19-recipient-pub"
       # The last step, so the revoke and the file removal above have run. A run
       # whose key was never handed over (a partial re-run of only this job, a
       # seal or upload that failed) has no T19 result: it is never green.
