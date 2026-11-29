@@ -2869,6 +2869,32 @@ describe("runs whose logs can't be read", () => {
     expect(marks(g)).toEqual(ids.map((id) => `${id}/2`).sort());
   });
 
+  it.each([404, 410])(
+    "drops a missing successful attempt on the third %i",
+    (status) => {
+      const g = liveGh({
+        listed: { "ci.yml": [ci1(900)] },
+        jobAt: { 900: NOW - HOUR },
+        log: CI_LOG,
+      });
+      let reads = 0;
+      const exec: Exec = (cmd, args) => {
+        if (args.some((arg) => arg.endsWith("/runs/900/attempts/2"))) {
+          reads++;
+          return { code: 1, stdout: "", stderr: `HTTP ${status}` };
+        }
+        return g.exec(cmd, args);
+      };
+      for (let e = 0; e < 4; e++) {
+        reconcile({ exec, repo: "o/cloud", nowMs: at(g, NOW + e * HOUR) });
+        expect(reads).toBe(Math.min(e + 1, 3));
+        expect([...unreadableRuns(comments(g))]).toEqual(
+          e >= 2 ? ["900/2"] : [],
+        );
+      }
+    },
+  );
+
   it("a failure that is not a read of the run never drops it", () => {
     const g = liveGh({
       listed: { "ci.yml": [ci1(900)] },

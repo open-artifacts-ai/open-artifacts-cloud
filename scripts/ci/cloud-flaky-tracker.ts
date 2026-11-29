@@ -679,9 +679,6 @@ export function collect(
   error?: Error;
 } {
   const base = `repos/${run.repo}/actions/runs/${run.runId}`;
-  const last = JSON.parse(
-    gh(exec, ["api", `${base}/attempts/${run.attempt}`]),
-  ) as Attempt;
   const found: Found[] = [];
   let earliest: number | undefined;
   const read = new Set(resume?.jobs ?? []);
@@ -691,8 +688,12 @@ export function collect(
   // as text: parseJob() takes test names from them, and inert() makes those
   // safe before they are written anywhere. Nothing from the run is executed.
   try {
+    const last = JSON.parse(
+      gh(exec, ["api", `${base}/attempts/${run.attempt}`]),
+    ) as Attempt;
     for (let a = 1; a < run.attempt; a++)
-      if (readAttempt(a)) return { found, notes, partial: partial() };
+      if (readAttempt(a, last.head_sha))
+        return { found, notes, partial: partial() };
   } catch (e) {
     // A failure part way (a 503 on one log, say): what was read before it is
     // still recorded, and a retry resumes at the read that failed.
@@ -701,12 +702,12 @@ export function collect(
   return { found, notes, earliest };
 
   /** Reads one earlier attempt; true when canRead stopped it. */
-  function readAttempt(a: number): boolean {
+  function readAttempt(a: number, headSha: string): boolean {
     const att = JSON.parse(
       gh(exec, ["api", `${base}/attempts/${a}`]),
     ) as Attempt;
     if (!FAILED.has(att.conclusion ?? "")) return false;
-    if (att.head_sha !== last.head_sha) {
+    if (att.head_sha !== headSha) {
       notes.push(`attempt ${a}: another commit (${att.head_sha}), skipped`);
       return false;
     }
