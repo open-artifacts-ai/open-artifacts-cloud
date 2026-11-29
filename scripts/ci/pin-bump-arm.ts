@@ -6,6 +6,7 @@
 // on a fresh snapshot and enables auto-merge pinned to that head sha (a push in between
 // makes GitHub refuse). Needs GH_TOKEN; `arm` runs with the release App's token.
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
 import {
@@ -209,7 +210,7 @@ export function queueNotice(i: Input, repo: string): string {
     queueMarker(i.headOid),
     `The merge queue run for this pin bump (head ${i.headOid.slice(0, 12)}) ${what}${url ? `: ${url}` : "."}`,
     "",
-    "The checks on this PR were skipped on purpose (the suite runs once, in the merge queue), so it still looks green. pin-bump-arm will not arm this head again. A port or fix is needed. A new commit on this branch, or arming the PR by hand once the cause is fixed, is the way forward.",
+    "The checks on this PR were skipped on purpose (the suite runs once, in the merge queue), so it still looks green. The dequeue workflow retries this head once. A second failed ejection opens a blocker issue with the failing job.",
   ].join("\n");
 }
 
@@ -903,8 +904,157 @@ export function run(o: {
   return { write, armed, disarmed, noticed };
 }
 
+type QueueEvent = {
+  __typename: string;
+  commit?: { oid: string };
+  beforeCommit?: { oid: string };
+  actor?: { __typename: string; login: string } | null;
+};
+
+/** Queue entries following this head only. A later enqueue, manual removal,
+ * or truncated history cannot authorize another retry. */
+export function failedEjections(events: QueueEvent[], head: string): string[] {
+  const start = events
+    .map((e) => e.__typename)
+    .lastIndexOf("PullRequestCommit");
+  if (start < 0 || events[start]?.commit?.oid !== head) return [];
+  const changes = events.slice(start + 1);
+  if (changes.some((e) => e.__typename === "HeadRefForcePushedEvent"))
+    return [];
+  const automatic = (event: QueueEvent | undefined) =>
+    event?.__typename === "RemovedFromMergeQueueEvent" &&
+    event.actor?.__typename === "Bot" &&
+    event.actor.login === "github-merge-queue";
+  if (!automatic(changes.at(-1))) return [];
+  return changes.filter(automatic).map((e) => e.beforeCommit?.oid ?? "");
+}
+
+export function recoverPin(
+  exec: Exec,
+  repo: string,
+  number: number,
+  head: string,
+  output: (s: string) => void,
+): void {
+  const p = listBumpPrs(exec, repo).find((pr) => pr.number === number);
+  if (!p || p.head.sha !== head || p.head.repo?.full_name !== repo) return;
+  const view = readView(exec, repo, number);
+  if (view.armed || view.oid !== head) return;
+  const tag = BRANCH.exec(p.head.ref)?.[1];
+  if (!tag) return;
+  const [owner, name] = repo.split("/");
+  const query = `query($owner:String!,$name:String!,$n:Int!) {
+    repository(owner:$owner,name:$name){pullRequest(number:$n){
+      timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,HEAD_REF_FORCE_PUSHED_EVENT]){
+        nodes{__typename ... on PullRequestCommit{commit{oid}} ... on RemovedFromMergeQueueEvent{actor{__typename login} beforeCommit{oid}}}
+      }
+    }}
+  }`;
+  const history = JSON.parse(
+    gh(exec, [
+      "api",
+      "graphql",
+      "-f",
+      `query=${query}`,
+      "-f",
+      `owner=${owner}`,
+      "-f",
+      `name=${name}`,
+      "-F",
+      `n=${number}`,
+    ]),
+  );
+  const events = failedEjections(
+    history.data.repository.pullRequest.timelineItems.nodes,
+    head,
+  );
+  if (!events.length) return;
+  if (events.length > 1) {
+    const group = events.at(-1) ?? "";
+    const groupKnown = SHA.test(group);
+    const checksUrl = groupKnown
+      ? `https://github.com/${repo}/commit/${group}/checks`
+      : `https://github.com/${repo}/pull/${number}/checks`;
+    let evidence = `No failing job was reported. Checks: ${checksUrl}`;
+    if (groupKnown) {
+      try {
+        const pages: { check_runs: CheckRun[] }[] = JSON.parse(
+          gh(exec, [
+            "api",
+            "--paginate",
+            "--slurp",
+            `repos/${repo}/commits/${group}/check-runs?per_page=100`,
+          ]),
+        );
+        const prefix = `https://github.com/${repo}/actions/runs/`;
+        const failed = pages
+          .flatMap((page) => page.check_runs)
+          .filter(
+            (check) =>
+              check.app?.slug === "github-actions" &&
+              check.head_sha === group &&
+              HOLDING.includes(check.conclusion) &&
+              check.details_url?.startsWith(prefix) &&
+              /^\d+\/job\/\d+$/.test(check.details_url.slice(prefix.length)),
+          );
+        // CI's overlay job summarizes the matrix. Link the failed shard itself.
+        const job =
+          failed.find((check) => /^overlay \(.+\)$/.test(check.name)) ??
+          failed[0];
+        if (job) evidence = `Failing job: ${job.details_url}`;
+      } catch {
+        evidence = `Could not read the failing job. Checks: ${checksUrl}`;
+      }
+    }
+    output(`tag=${tag}`);
+    output(`evidence=${evidence}`);
+    return;
+  }
+  const input = gather(
+    exec,
+    repo,
+    PUBLIC_REPO,
+    p,
+    view,
+    readCommits(exec, repo, number),
+  );
+  // Only the failed queue verdict is eligible for one retry. All checks on
+  // the candidate itself, the published tag and bot provenance still apply.
+  if (!decide({ ...input, queueRuns: [] }).arm) return;
+  const hold = gateRefusal(readGate(exec, repo, input.mainPin));
+  if (hold) throw new Error(hold);
+  const current = readView(exec, repo, number);
+  if (current.armed || current.oid !== head) return;
+  gh(
+    exec,
+    [
+      "pr",
+      "merge",
+      String(number),
+      "--auto",
+      "--squash",
+      "--match-head-commit",
+      head,
+      "--repo",
+      repo,
+    ],
+    { write: true },
+  );
+}
+type CheckRun = {
+  name: string;
+  app?: { slug: string };
+  head_sha: string;
+  conclusion: string;
+  details_url: string;
+};
+
 const realExec: Exec = (cmd, args) => {
   const r = spawnSync(cmd, args, {
+    env:
+      args[0] === "pr" && args[1] === "merge" && process.env.QUEUE_TOKEN
+        ? { ...process.env, GH_TOKEN: process.env.QUEUE_TOKEN }
+        : process.env,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -921,6 +1071,28 @@ function main(argv: string[]) {
   const repo = i >= 0 ? argv[i + 1] : "";
   const j = argv.indexOf("--public");
   const publicRepo = (j >= 0 && argv[j + 1]) || PUBLIC_REPO;
+  if (
+    mode === "recover" &&
+    repo &&
+    process.env.GITHUB_EVENT_NAME === "pull_request_target"
+  ) {
+    const event = JSON.parse(
+      readFileSync(process.env.GITHUB_EVENT_PATH ?? "", "utf8"),
+    );
+    if (
+      event.action === "dequeued" &&
+      event.pull_request?.base?.ref === "main" &&
+      event.pull_request?.state === "open"
+    )
+      recoverPin(
+        realExec,
+        repo,
+        event.number,
+        event.pull_request.head.sha,
+        console.log,
+      );
+    return 0;
+  }
   if ((mode !== "plan" && mode !== "arm") || !repo) {
     console.error(
       "usage: pin-bump-arm.ts <plan|arm> --repo owner/name [--public owner/name]",

@@ -9,12 +9,12 @@
 # is closed, with a comment, and replaced by the bump to the newest release.
 # CI runs once for the bump: the required checks pass at once on the PR (ci.yml,
 # scripts/ci/pin-only.ts) and the full suite runs in the merge queue, on the commit
-# that lands. If that run fails, the PR leaves the queue and stays un-armed
-# (pin-bump-arm.yml); the stale rule below is what finally turns this run red.
+# that lands. The dequeue event retries a failed pin once. A second failure
+# opens or updates the pin-specific blocker and turns the workflow red.
 # An open pin-bump PR older than STALE_PR_MS (3 days) turns the run red, so a
 # stuck PR cannot quietly block later releases.
 #
-# Three jobs, so the public tree's install never runs beside the App key:
+# The public tree's install never runs beside the App key:
 # - prepare: no secrets. Plans, moves the pin files, overlays the public tree,
 #   runs `pnpm install --lockfile-only` (it reads the public tree's pnpmfile,
 #   npmrc and workspace config, so it is inside no trust boundary) and uploads
@@ -24,6 +24,7 @@
 #   prepare but the lockfile is trusted), re-applies the pin files, takes the
 #   lockfile as data, and only then mints the App token to push and open the PR
 #   (or stage on pin-land/<tag> in direct mode).
+# - recover: main checks the dequeued head and uses the release App for the retry.
 # - report: issues: write, no checkout. Red keeps one `blocker` issue titled
 #   "pin-bump failed" open with the run URL; green closes it. A run past its
 #   timeout is reported as cancelled, so cancelled counts as red: anything but
@@ -56,7 +57,7 @@
 # newer does nothing. A failure is red and files the blocker issue (report,
 # below); no timer retries it. Every job runs only on main of this repo, never
 # on a fork.
-# This workflow only plans and opens; it never moves main, and the push never
+# Pin creation and recovery never move main, and the push never
 # starts the lander. Landing is pin-land.yml, with its own concurrency group.
 # GitHub keeps one pending run per group and a newer event replaces it, so each
 # group holds one kind of work: every run here plans and opens, every run there
@@ -85,6 +86,9 @@ on:
         prod-release-chain,
       ]
     types: [completed]
+  pull_request_target:
+    branches: [main]
+    types: [dequeued]
 
 permissions: {}
 
@@ -95,12 +99,12 @@ permissions: {}
 # pending run that has work to do. The test for this group is the same as the
 # jobs' `if`s.
 concurrency:
-  group: ${{ (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && 'pin-bump' || format('pin-bump-idle-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'pull_request_target' && format('pin-dequeued-{0}', github.event.number) || (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on') && 'pin-bump' || format('pin-bump-idle-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on')
+    if: github.event_name != 'pull_request_target' && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || vars.PIN_BUMP_DIRECT == 'on')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -289,16 +293,56 @@ jobs:
           SHA: ${{ steps.plan.outputs.sha }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo "$GITHUB_REPOSITORY" --base "$BASE" --commit "$COMMIT" --tag "$TAG" --sha "$SHA"
 
+  recover:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'open-artifacts-release[bot]' &&
+      startsWith(github.head_ref, 'pin-bump/')
+    outputs:
+      tag: ${{ steps.recovery.outputs.tag }}
+      evidence: ${{ steps.recovery.outputs.evidence }}
+    runs-on: ubuntu-latest
+    environment: release-app
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-contents: write
+      - id: recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_TOKEN: ${{ steps.app.outputs.token }}
+        run: node --experimental-strip-types scripts/ci/pin-bump-arm.ts recover --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+
   report:
-    needs: [prepare, open]
+    needs: [prepare, open, recover]
     # Only when prepare ran: an event no job took reports nothing.
-    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.prepare.result != 'skipped' }}
+    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (needs.prepare.result != 'skipped' || (github.event_name == 'pull_request_target' && needs.recover.outputs.tag != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
       - name: Keep the blocker issue in step
+        if: needs.prepare.result != 'skipped'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -319,3 +363,22 @@ jobs:
           elif [ -n "$open" ]; then
             gh issue close "$open" --repo "$REPO" --comment "Green again: $RUN"
           fi
+
+      - name: Report a pin ejected twice
+        if: needs.recover.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.recover.outputs.tag }}
+          EVIDENCE: ${{ needs.recover.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          title="Hosted release blocked: pin $TAG"
+          body="The pin left the merge queue twice. $EVIDENCE"
+          number=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+            jq -sr --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first.number // empty')
+          if [ -n "$number" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=open -f body="$body" > /dev/null
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+          exit 1

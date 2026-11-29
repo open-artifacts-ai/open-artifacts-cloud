@@ -22,6 +22,7 @@ import {
   queueMarker,
   queueNotice,
   queueVerdict,
+  recoverPin,
   requiredChecks,
   run,
 } from "./pin-bump-arm.ts";
@@ -929,9 +930,8 @@ describe("the failed queue run leaves one visible trace per head", () => {
     expect(call).toContain(`repos/${REPO}/issues/7/comments`);
     expect(call).toContain(queueMarker(HEAD));
     expect(call).toContain(RUN_URL);
-    expect(call).toMatch(/port or fix is needed/);
-    expect(call).toMatch(/new commit/);
-    expect(call).toMatch(/by hand/);
+    expect(call).toContain("retries this head once");
+    expect(call).toContain("blocker issue with the failing job");
     expect(call).not.toContain("\u2014");
   });
   it("posts nothing more once its own marker for this head is there", () => {
@@ -2121,5 +2121,116 @@ describe("workflow", () => {
       expect(js.some((s) => /pnpm|install/.test(s.uses ?? ""))).toBe(false);
     }
     expect(planJob.permissions["pull-requests"]).toBe("read");
+  });
+});
+
+describe("dequeued pin", () => {
+  const group = "6".repeat(40);
+  const url = `https://github.com/${REPO}/actions/runs/46246936352/job/141296087526`;
+  const head = { __typename: "PullRequestCommit", commit: { oid: HEAD } };
+  const added = { __typename: "AddedToMergeQueueEvent" };
+  const failed = {
+    __typename: "RemovedFromMergeQueueEvent",
+    actor: { __typename: "Bot", login: "github-merge-queue" },
+    reason: "failed_checks",
+    beforeCommit: { oid: group },
+  };
+  const shard = {
+    name: "overlay (a)",
+    app: { slug: "github-actions" },
+    head_sha: group,
+    conclusion: "failure",
+    details_url: url,
+  };
+  const summary = {
+    ...shard,
+    name: "overlay",
+    details_url: url.replace("141296087526", "141310518800"),
+  };
+  function replay(events: object[], checks = [summary, shard]) {
+    const f = fake();
+    const lines: string[] = [];
+    const exec: Exec = (cmd, args) => {
+      const a = args.join(" ");
+      let value: unknown;
+      if (a.includes("timelineItems"))
+        value = {
+          data: {
+            repository: { pullRequest: { timelineItems: { nodes: events } } },
+          },
+        };
+      else if (a.includes(`commits/${group}/check-runs`))
+        value = [
+          {
+            check_runs: checks,
+          },
+        ];
+      else return f.exec(cmd, args);
+      return { code: 0, stdout: JSON.stringify(value), stderr: "" };
+    };
+    recoverPin(exec, REPO, 7, HEAD, (line) => lines.push(line));
+    return {
+      merges: f.calls.filter((c) => c[1] === "pr" && c[2] === "merge"),
+      lines,
+    };
+  }
+  it("requeues the failed exact head once and reports its second failing job", () => {
+    const first = [head, added, failed];
+    expect(replay(first)).toEqual({
+      merges: [
+        [
+          "gh",
+          "pr",
+          "merge",
+          "7",
+          "--auto",
+          "--squash",
+          "--match-head-commit",
+          HEAD,
+          "--repo",
+          REPO,
+        ],
+      ],
+      lines: [],
+    });
+    expect(replay([...first, added])).toEqual({ merges: [], lines: [] });
+    expect(replay([...first, added, failed])).toEqual({
+      merges: [],
+      lines: ["tag=v0.182.0", `evidence=Failing job: ${url}`],
+    });
+  });
+  it("retries other automatic removals and reports missing job evidence", () => {
+    const timeout = { ...failed, reason: "required_check_timeout" };
+    expect(replay([head, added, timeout]).merges).toHaveLength(1);
+    expect(replay([head, added, failed, added, timeout], [])).toEqual({
+      merges: [],
+      lines: [
+        "tag=v0.182.0",
+        `evidence=No failing job was reported. Checks: https://github.com/${REPO}/commit/${group}/checks`,
+      ],
+    });
+    expect(
+      replay(
+        [head, added, timeout, added, { ...timeout, beforeCommit: null }],
+        [],
+      ).lines[1],
+    ).toContain("/pull/7/checks");
+  });
+  it("ignores manual removal, replaced heads and incomplete history", () => {
+    for (const events of [
+      [
+        head,
+        added,
+        {
+          ...failed,
+          actor: { __typename: "User", login: "operator" },
+          reason: "manually_dequeued",
+        },
+      ],
+      [head, added, failed, { ...head, commit: { oid: OLD } }],
+      [added, failed],
+    ]) {
+      expect(replay(events)).toEqual({ merges: [], lines: [] });
+    }
   });
 });
