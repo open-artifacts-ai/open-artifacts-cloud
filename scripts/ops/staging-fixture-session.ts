@@ -393,8 +393,27 @@ export async function fixtureMemberSession(
         { email: person.email, role: person.role },
         { authorization: `Bearer ${hookKey}` },
       );
-      if (seed.status !== 200)
-        throw new Error(`/__test/session: HTTP ${seed.status}`);
+      if (seed.status !== 200) {
+        const body =
+          seed.status === 404 ? await seed.json().catch(() => null) : null;
+        const reason = (
+          body as { error?: { details?: { reason?: unknown } } } | null
+        )?.error?.details?.reason;
+        // Only report the session endpoint's documented refusal codes. Bodies can
+        // contain private fixture data, and a bare 404 has no single known cause.
+        const refusal =
+          typeof reason === "string" &&
+          [
+            "bad_route",
+            "bad_input",
+            "spaces_blocked",
+            "user_refused",
+            "grant_refused",
+          ].includes(reason)
+            ? ` (${reason})`
+            : "";
+        throw new Error(`/__test/session: HTTP ${seed.status}${refusal}`);
+      }
       await seed.body?.cancel();
     }
   }

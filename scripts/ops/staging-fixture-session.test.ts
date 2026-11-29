@@ -47,6 +47,28 @@ it.each([
   },
 );
 
+it.each([
+  ["user_refused", " (user_refused)"],
+  ["private fixture detail", ""],
+  [null, ""],
+])(
+  "reports only a documented session refusal and never repeats the write",
+  async (reason, suffix) => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, installId: "mine", testHooks: true }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: { details: { reason } } }, { status: 404 }),
+      );
+    await expect(
+      fixtureMemberState("t-new", "mine", "key", "unused", fetcher),
+    ).rejects.toEqual(new Error(`/__test/session: HTTP 404${suffix}`));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  },
+);
+
 it("parses the exact bus release version and integrity from /llms.txt", () => {
   const llms = [
     "```sh",
