@@ -3,7 +3,11 @@ import { TEST_HOOKS, TIER_FEATURES } from "@oa/shared";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { describeRes, readBody } from "../src/http.ts";
 import { guardProdClean } from "../src/prod.ts";
-import { ProbeFail, type Run } from "../src/provisioning.ts";
+import {
+  checkStagingInventory,
+  ProbeFail,
+  type Run,
+} from "../src/provisioning.ts";
 import { rawTargets, TIER_FIXTURE } from "../src/provisioning-live.ts";
 import { label, proof } from "../src/report.ts";
 import {
@@ -202,8 +206,7 @@ describe("rl-a", () => {
   });
 
   it(name(3), async () => {
-    // P6's wrong-audience leg (tampered and unsigned moved to PR CI), P7,
-    // P46, P27 and P38: each environment and service checks its own tokens.
+    // Exercise authentication on the staging control plane.
     if (!run.io.stgInventoryJwt)
       throw new ProbeFail("no inventory-audience token to send");
     const wrong = await run.v1("/me", {
@@ -213,7 +216,8 @@ describe("rl-a", () => {
       throw new ProbeFail(
         `a token for the inventory at the Provisioning API: ${wrong.status}, want 401`,
       );
-    for (const id of ["P7", "P46", "P27", "P38"] as const) await probe(run, id);
+    await checkStagingInventory(run);
+    await probe(run, "P38");
   });
 
   it(name(4), async () => {

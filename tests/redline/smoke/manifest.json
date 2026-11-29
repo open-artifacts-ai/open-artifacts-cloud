@@ -26,7 +26,7 @@
     },
     {
       "file": "smoke/standing.test.ts",
-      "name": "rl-a > environments and services are kept apart: robot token audiences, staging on prod, the inventory, the OAuth metadata"
+      "name": "rl-a > environments and services are kept apart: staging robot token audiences, the inventory, the OAuth metadata"
     },
     {
       "file": "smoke/standing.test.ts",

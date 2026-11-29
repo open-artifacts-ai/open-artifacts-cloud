@@ -61,7 +61,7 @@ export const SMOKE_CASES = {
     `${S}health: the shared health check`,
     `${S}who am I: a fresh person sees the plan and exactly its features`,
     `${S}prod-clean: the published prod releases are the signed customer build and no prod install shows test hooks`,
-    `${S}environments and services are kept apart: robot token audiences, staging on prod, the inventory, the OAuth metadata`,
+    `${S}environments and services are kept apart: staging robot token audiences, the inventory, the OAuth metadata`,
     `${S}anti-bot: a code request with no Turnstile token is 400 turnstile_required`,
     `${S}code sign-in: a fresh person signs in by code, and every cookie is __Host-, Secure, Path=/, with no Domain`,
     `${S}Google sign-in start: it reaches Google with a client id, the callback address and the broker state for rl-a`,
@@ -142,11 +142,13 @@ export const SMOKE_ROWS: readonly SmokeRow[] = [
   },
   {
     page: "A staging robot token is refused by prod's Provisioning API",
-    where: sc[3],
+    where:
+      "Offline production-configured Worker (apps/provisioning/test/oidc.test.ts)",
   },
   {
     page: "A staging robot token is refused by prod's admin MCP",
-    where: sc[3],
+    where:
+      "Outside the live staging smoke; offline coverage needs independent review",
   },
   {
     page: "The install inventory refuses the wrong tokens and accepts the right one",

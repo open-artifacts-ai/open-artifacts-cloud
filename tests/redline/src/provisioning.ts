@@ -608,6 +608,23 @@ export function errCode(r: Pick<Res, "json">): string | undefined {
   return typeof c === "string" ? c : undefined;
 }
 
+export async function checkStagingInventory(run: Run): Promise<void> {
+  if (!run.c.inventory || !run.io.stgInventoryJwt)
+    throw new ProbeFail("P27: no staging inventory configured");
+  const u = `${run.c.inventory}/installs`;
+  expect(await run.raw(u, { auth: "none" }), 404, "P27 no token");
+  expect(
+    await run.raw(u, { auth: { bearer: await run.io.jwt() } }),
+    404,
+    "P27 wrong audience",
+  );
+  expect(
+    await run.raw(u, { auth: { bearer: await run.io.stgInventoryJwt() } }),
+    200,
+    "P27 correct",
+  );
+}
+
 function expect(r: Res, status: number, what: string, code?: string): void {
   if (r.status !== status || (code !== undefined && errCode(r) !== code))
     throw new ProbeFail(
@@ -2721,21 +2738,8 @@ export const PROBES: readonly Probe[] = [
     title:
       "inventory: no token, wrong audience, staging token on prod: 404 each; correct 200",
     run: async (run) => {
-      if (!run.c.inventory || !run.io.stgInventoryJwt)
-        throw new ProbeFail("P27: no staging inventory configured");
-      const u = `${run.c.inventory}/installs`;
-      expect(await run.raw(u, { auth: "none" }), 404, "P27 no token");
-      expect(
-        await run.raw(u, { auth: { bearer: await run.io.jwt() } }),
-        404,
-        "P27 wrong audience",
-      );
-      expect(
-        await run.raw(u, { auth: { bearer: await run.io.stgInventoryJwt() } }),
-        200,
-        "P27 correct",
-      );
-      if (!run.c.prodInventory)
+      await checkStagingInventory(run);
+      if (!run.c.prodInventory || !run.io.stgInventoryJwt)
         return unproven(
           "no prod inventory URL: the staging-token-on-prod leg did not run",
         );
