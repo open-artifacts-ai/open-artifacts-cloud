@@ -210,7 +210,7 @@ export async function world(
             {
               name: "9002_held.sql",
               bytes: new TextEncoder().encode(
-                "-- oa:non-additive\nCREATE TABLE held_probe (id INTEGER);",
+                "-- oa:non-additive\n-- oa:verify Count the retained rows.\nCREATE TABLE IF NOT EXISTS held_probe (id INTEGER); DELETE FROM held_probe WHERE id = 1;",
               ),
             },
           ],
@@ -299,6 +299,8 @@ export type CreateSeed = {
   tier?: string;
   /** A self-serve signup's owner_sub; default one per job. */
   sub?: string;
+  /** Override jobs.actor_key (default `${actor}:${jobId}`). */
+  actorKey?: string;
   /** A token actor's jobs.token_id; default a live token (seedToken). */
   tokenId?: string | null;
 };
@@ -326,7 +328,7 @@ VALUES (?, 'create', 'provision_install', ?, ?, ?, ?, ?, ?, 'h', ?, 'queued', ?,
     installId,
     jobId,
     actor,
-    `${actor}:${jobId}`,
+    o.actorKey ?? `${actor}:${jobId}`,
     actor,
     `req-${jobId}`,
     JSON.stringify(o.version ? { version: o.version } : {}),

@@ -29,6 +29,7 @@ import {
   releaseGate as gate,
   NAMESPACES,
   names,
+  parseBusSlugs,
   type R2CatalogBucket,
   r2BindingReleaseReader,
   settleFailedStatements,
@@ -37,6 +38,7 @@ import {
 import { settledWith } from "@oa/provision/jobs";
 import {
   bodyHash,
+  parseTestInstallActorKey,
   type WorkflowParams,
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
@@ -46,6 +48,7 @@ import type {
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
 import { codeOf, StepRefusal } from "./errors.js";
+import { type JobWait, jobEnded } from "./job-wait.js";
 import {
   appHostOf,
   cfFor,
@@ -102,6 +105,19 @@ export interface WorkflowEnv extends OpsEnv {
   WELCOME_FROM: string;
   /** A prod_dirty create's purge job starts here (5.2 fail). */
   MANAGE_INSTALL: Workflow<WorkflowParams>;
+  /**
+   * JobWait (cloud #264, job-wait.ts), this Worker's own class: every job's
+   * end releases R15's held reads of it. Unbound (a config from before it),
+   * no step.
+   */
+  JOB_WAIT?: DurableObjectNamespace<JobWait>;
+  /**
+   * oa-<p>-fleet-wake (cloud #264), the scheduler's queue: every
+   * ManageInstall job's end posts { jobId } (manage.ts fleet_wake), so the
+   * fleet's next step starts on that event. Unbound (a config from before
+   * it), no message is sent.
+   */
+  FLEET_WAKE?: Queue<{ jobId: string }>;
 }
 
 /** The rechecked create job (2.5): what the later steps read. */
@@ -246,8 +262,10 @@ export async function runCreate(
         throw new Error(codeOf(f));
       }
     });
+    await jobEnded(ctx.env, step, jobId);
     throw e;
   }
+  await jobEnded(ctx.env, step, jobId);
 }
 
 /** The owner's email (the API wrote it); null once done has deleted it. */
@@ -331,15 +349,26 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     throw refused("only a self-serve owner creates a self-serve install");
   const slug = checkSlug(s.slug);
   const testHooks = s.test_hooks === 1;
-  // The 3.3 testHooks matrix: never self-serve or a token, always OIDC.
+  // Test hooks belong to staging admin-created installs (OIDC, admin, and
+  // token creates for test-install slugs: t-*, bus test fixtures such as
+  // bus1299-b, or exact staging entries in STAGING_BUS_SLUGS such as m2-walk;
+  // rl-* stays reserved, and separately submitted token retries and ordinary
+  // staging slugs stay refused, cloud #84).
+  const tokenTestHookSlugs =
+    env === "staging" ? parseBusSlugs(ctx.env.STAGING_BUS_SLUGS) : [];
   if (
     testHooks &&
-    (s.source === "self-serve" ||
+    (env !== "staging" ||
+      s.source === "self-serve" ||
       job.actor_kind === "user" ||
-      job.actor_kind === "token")
+      (job.actor_kind === "token" &&
+        (kind !== "create" ||
+          slug.startsWith("rl-") ||
+          (!/^(?:t-|bus(?:-|\d))/.test(slug) &&
+            !tokenTestHookSlugs.includes(slug)))))
   )
     throw refused("test hooks are not allowed for this principal");
-  checkOidcScope(job, env, { slug, testHooks });
+  checkOidcScope(job, env, { id: job.install_id, slug, testHooks });
   if (testHooks && s.send_welcome === 1)
     throw refused("a test-hooks install gets no welcome");
   const vars = strictVars(s.vars, {
@@ -348,6 +377,23 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     testHooks,
     env,
   });
+  if (
+    job.actor_kind === "oidc" &&
+    parseTestInstallActorKey(job.actor_key) !== null
+  ) {
+    const domainCodesFixture =
+      vars.AUTH_PROVIDERS === "email" &&
+      vars.EMAIL_CODE_DOMAIN === "on" &&
+      vars.AUTH_DOMAINS === vars.TEST_DOMAIN;
+    const inviteOnlyFixture =
+      vars.AUTH_PROVIDERS === "email" &&
+      vars.EMAIL_CODE_DOMAIN === undefined &&
+      (vars.AUTH_DOMAINS ?? "") === "";
+    if (!domainCodesFixture && !inviteOnlyFixture)
+      throw refused(
+        "fixture installs need domain codes in the staging test domain or invite-only email codes",
+      );
+  }
   const args = argsOf(job);
   const v = args.version ?? s.version ?? null;
   if (v !== null && typeof v !== "string") throw refused("bad version");

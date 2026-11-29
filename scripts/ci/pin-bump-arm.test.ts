@@ -275,6 +275,265 @@ describe("decide", () => {
       /lint is not green/,
     );
   });
+  it("judges each required check by its latest run id (superseded cancelled pr-title passes; newer failure, pending, spoofed app, or wrong SHA still block)", () => {
+    const others = green.filter((c) => c.name !== "lint");
+    // Older cancelled run superseded by newer passing run on same head and workflow (in either order).
+    for (const prTitleRuns of [
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+      ],
+      [
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+      ],
+    ]) {
+      expect(
+        decide(
+          base({
+            required: [...REQUIRED_CHECKS, "pr-title"],
+            checks: [...green, ...prTitleRuns],
+          }),
+        ).arm,
+      ).toBe(true);
+    }
+    // Two distinct Actions workflows sharing a job name: workflow B's pass never supersedes workflow A's failure.
+    left(
+      {
+        checks: [
+          ...others,
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "failure",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 407089119,
+          },
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 999999999,
+          },
+        ],
+      },
+      /lint is not green/,
+    );
+    // Missing workflowId fails closed (cannot prove same-workflow replacement).
+    for (const pair of [
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+      ],
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+      ],
+    ]) {
+      left(
+        {
+          required: [...REQUIRED_CHECKS, "pr-title"],
+          checks: [...green, ...pair],
+        },
+        /pr-title is not green/,
+      );
+    }
+    // Newer cancelled/failed run after an older green run blocks.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // An in-progress rerun blocks even if an earlier run succeeded.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "in_progress",
+            conclusion: null,
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // Another app cannot supersede github-actions' cancelled run.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "evil",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // Missing headSha on newer green run cannot supersede a current-head cancellation.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 434125632,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            workflowId: 434125632,
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
+    // Wrong head_sha on check-run does not satisfy required check.
+    left(
+      {
+        checks: [
+          ...others,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: OLD,
+          },
+        ],
+      },
+      /lint has not run/,
+    );
+  });
   it("ignores a red check that is not required", () => {
     expect(
       decide(
@@ -824,6 +1083,11 @@ const fake = (
     gateRuns?: { t: string; c: string | null; a: number }[];
     tagSha?: string;
     queue?: QueueRun[];
+    workflowRuns?: {
+      check_suite_id?: number;
+      workflow_id?: number;
+      head_sha?: string;
+    }[];
     headAt?: string;
     comments?: { user: { login: string }; body: string }[];
     postFails?: boolean;
@@ -880,6 +1144,10 @@ const fake = (
     }
     if (a.includes("/git/commits/"))
       return ok(JSON.stringify({ committer: { date: o.headAt ?? HEAD_AT } }));
+    if (a.includes("actions/runs?head_sha="))
+      return ok(
+        (o.workflowRuns ?? []).map((r) => JSON.stringify(r)).join("\n"),
+      );
     if (a.includes("actions/workflows/ci.yml/runs?event=merge_group")) {
       expect(a).toContain("per_page=100");
       expect(a).toContain("gh-readonly-queue/main/pr-7-");
@@ -934,6 +1202,7 @@ const fake = (
       return o.rulesFail ? { code: 1, stdout: "", stderr: "403" } : ok(RULES);
     if (a.includes("/check-runs")) {
       const runs = (o.checks ?? green).map((c) => ({
+        head_sha: HEAD,
         ...c,
         app: { slug: c.app },
       }));
@@ -1026,6 +1295,158 @@ describe("run", () => {
     const r = go("plan", fake());
     expect(r.write).toBe(true);
     expect(r.merges).toEqual([]);
+  });
+  it("gather resolves workflow identity, id, and head_sha so only a same-workflow replacement clears a superseded cancellation", () => {
+    const sameWorkflow = [
+      { check_suite_id: 124981897267, workflow_id: 434125632, head_sha: HEAD },
+      { check_suite_id: 124981898746, workflow_id: 434125632, head_sha: HEAD },
+    ];
+    const r = go(
+      "arm",
+      fake({
+        workflowRuns: sameWorkflow,
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(r.armed).toEqual([7]);
+
+    // Two distinct workflows sharing the same job name hold the pin.
+    const twoWorkflows = go(
+      "arm",
+      fake({
+        workflowRuns: [
+          {
+            check_suite_id: 124981897267,
+            workflow_id: 407089119,
+            head_sha: HEAD,
+          },
+          {
+            check_suite_id: 124981898746,
+            workflow_id: 999999999,
+            head_sha: HEAD,
+          },
+        ],
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "failure",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(twoWorkflows.armed).toEqual([]);
+
+    // Unavailable workflow identity (missing check_suite or unmapped suite) fails closed.
+    const missingWorkflow = go(
+      "arm",
+      fake({
+        workflowRuns: [],
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(missingWorkflow.armed).toEqual([]);
+
+    const missingSha = go(
+      "arm",
+      fake({
+        workflowRuns: sameWorkflow,
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: undefined,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(missingSha.armed).toEqual([]);
+
+    const wrongSha = go(
+      "arm",
+      fake({
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: OLD,
+          } as never,
+        ],
+      }),
+    );
+    expect(wrongSha.armed).toEqual([]);
   });
   it("arm squash-merges on auto, pinned to the head it judged", () => {
     const r = go("arm", fake());
@@ -1525,37 +1946,128 @@ describe("workflow", () => {
     "utf8",
   );
   const wf = parse(text);
-  it("triggers on CI completion, bump PRs and a schedule, and never cancels a run", () => {
+  it("is event-only: CI, the release pipeline gate, bump PRs, a push to main and dispatch; never a schedule, never cancels a run", () => {
+    // cloud #264: no schedule, no timer of any kind
     expect(Object.keys(wf.on).sort()).toEqual([
       "pull_request_target",
       "push",
-      "schedule",
       "workflow_dispatch",
       "workflow_run",
     ]);
+    expect(wf.on.schedule).toBeUndefined();
+    expect(text).not.toMatch(/\bcron:/);
     // A push to main and a manual run re-evaluate open bumps; neither takes inputs.
     expect(wf.on.push).toEqual({ branches: ["main"] });
     expect(wf.on.workflow_dispatch ?? null).toBeNull();
     // The event filter lives on the plan job; arm only follows a plan that says write.
     expect(wf.jobs.arm.needs).toBe("plan");
-    const cond = String(wf.jobs.plan.if);
-    for (const ev of ["schedule", "push", "workflow_dispatch"])
-      expect(cond).toContain(`github.event_name == '${ev}'`);
+    // The gate opens only when one of its workflows ends, so each one's end re-plans.
     expect(wf.on.workflow_run).toEqual({
-      workflows: ["CI", "prod-release-chain"],
+      workflows: [
+        "CI",
+        "pr-title",
+        ...GATE_WORKFLOWS.map((f) => f.replace(/\.yml$/, "")),
+      ],
       types: ["completed"],
     });
-    // A bump that waited on an open candidate re-plans when the prod chain ends
-    // (cloud #264): CI only counts on a bump branch, the chain on any branch.
-    expect(cond).toContain(
-      "startsWith(github.event.workflow_run.head_branch, 'pin-bump/')",
-    );
-    expect(cond).toContain(
-      "github.event.workflow_run.name == 'prod-release-chain'",
-    );
-    expect(wf.concurrency["cancel-in-progress"]).toBe(false);
+    for (const f of GATE_WORKFLOWS) {
+      const g = parse(
+        readFileSync(join(dir, "../../.github/workflows", f), "utf8"),
+      ) as { name: string };
+      expect(g.name).toBe(f.replace(/\.yml$/, ""));
+    }
+    // One plan or arm at a time, on the jobs: a run whose plan is skipped never
+    // takes the group, so it cannot replace a pending run with work to do.
+    expect(wf.concurrency).toBeUndefined();
+    for (const j of ["plan", "arm"])
+      expect(wf.jobs[j].concurrency).toEqual({
+        group: "pin-bump-arm",
+        "cancel-in-progress": false,
+      });
     expect(wf.permissions).toEqual({});
   });
+
+  describe("which events plan (cloud #264)", () => {
+    type Ev = {
+      event: string;
+      headRef?: string;
+      wf?: string;
+      branch?: string;
+      conclusion?: string;
+    };
+    const plans = (o: Ev): boolean =>
+      Boolean(
+        new Function(
+          "github",
+          "startsWith",
+          `return ${String(wf.jobs.plan.if)};`,
+        )(
+          {
+            event_name: o.event,
+            head_ref: o.headRef ?? "",
+            event: {
+              workflow_run: {
+                name: o.wf ?? "",
+                head_branch: o.branch ?? "",
+                conclusion: o.conclusion ?? "success",
+              },
+            },
+          },
+          (a: string, b: string) => a.startsWith(b),
+        ),
+      );
+    const wr = (wf: string, branch: string, conclusion = "success"): Ev => ({
+      event: "workflow_run",
+      wf,
+      branch,
+      conclusion,
+    });
+
+    it("a push to main and a manual run always plan", () => {
+      expect(plans({ event: "push" })).toBe(true);
+      expect(plans({ event: "workflow_dispatch" })).toBe(true);
+    });
+
+    it("a bump PR opened or pushed plans; another PR does not", () => {
+      expect(
+        plans({ event: "pull_request_target", headRef: "pin-bump/v1.2.3" }),
+      ).toBe(true);
+      expect(plans({ event: "pull_request_target", headRef: "feature" })).toBe(
+        false,
+      );
+    });
+
+    it("CI plans on a bump branch, and in the merge queue only when it did not pass", () => {
+      expect(plans(wr("CI", "pin-bump/v1.2.3"))).toBe(true);
+      expect(plans(wr("CI", "pin-bump/v1.2.3", "failure"))).toBe(true);
+      const q = "gh-readonly-queue/main/pr-12-0123abcd";
+      for (const c of ["failure", "timed_out", "startup_failure", "cancelled"])
+        expect(plans(wr("CI", q, c))).toBe(true);
+      // a pass merges, and that push to main plans
+      expect(plans(wr("CI", q))).toBe(false);
+      expect(plans(wr("CI", "main"))).toBe(false);
+      expect(plans(wr("CI", "feature", "failure"))).toBe(false);
+    });
+
+    it("pr-title plans on a bump branch, and never on other branches or queue runs", () => {
+      expect(plans(wr("pr-title", "pin-bump/v1.2.3"))).toBe(true);
+      expect(plans(wr("pr-title", "pin-bump/v1.2.3", "failure"))).toBe(true);
+      expect(plans(wr("pr-title", "feature"))).toBe(false);
+      expect(plans(wr("pr-title", "main"))).toBe(false);
+      expect(
+        plans(
+          wr("pr-title", "gh-readonly-queue/main/pr-12-0123abcd", "failure"),
+        ),
+      ).toBe(false);
+    });
+
+    it("any gate workflow ending plans, green or red: the gate may be open now", () => {
+      for (const f of GATE_WORKFLOWS)
+        for (const c of ["success", "failure", "cancelled"])
+          expect(plans(wr(f.replace(/\.yml$/, ""), "main", c))).toBe(true);
+    });
+  });
+
   it("plans read-only with no environment, then mints the App token only in the arm job, and never runs the PR's code", () => {
     type Step = {
       id?: string;

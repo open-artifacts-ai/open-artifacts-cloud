@@ -30,6 +30,10 @@ describe("wrangler.jsonc bus switches (open-artifacts#2325)", () => {
     expect(cfg.env.prod.vars).not.toHaveProperty("STAGING_BUS_ALL");
     expect(cfg.env.prod.vars).not.toHaveProperty("STAGING_BUS_SLUGS");
     expect(cfg.env.staging.vars).not.toHaveProperty("PROD_BUS_ALL");
+    expect(api.env.staging.vars.STAGING_BUS_SLUGS).toBe(
+      cfg.env.staging.vars.STAGING_BUS_SLUGS,
+    );
+    expect(api.env.prod.vars).not.toHaveProperty("STAGING_BUS_SLUGS");
   });
 
   it('with the merged prod config, a prod install gets bus (prodBusAll only, never the staging flags); "0" turns it off', async () => {
@@ -73,6 +77,8 @@ describe("wrangler.jsonc", () => {
       expect(e.compatibility_flags).toEqual(["nodejs_compat"]);
       expect(e.limits).toEqual({ cpu_ms: 300000 });
       expect(e.queues).toEqual({
+        // cloud #264: every ManageInstall job's end wakes the fleet.
+        producers: [{ binding: "FLEET_WAKE", queue: `oa-${p}-fleet-wake` }],
         consumers: [
           {
             queue: `oa-${p}-signups`,
@@ -161,8 +167,29 @@ describe("wrangler.jsonc", () => {
         redact_query_string: true,
         logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
       });
-      for (const k of ["durable_objects", "triggers", "assets"])
-        expect(e).not.toHaveProperty(k);
+      for (const k of ["triggers", "assets"]) expect(e).not.toHaveProperty(k);
+      // The one Durable Object (cloud #264): JobWait, R15's held read. The
+      // API binds it with script_name.
+      if (env === "prod") {
+        expect(e.durable_objects).toBeUndefined();
+        expect(e.migrations).toBeUndefined();
+      } else {
+        expect(e.durable_objects).toEqual({
+          bindings: [{ name: "JOB_WAIT", class_name: "JobWait" }],
+        });
+        expect(e.migrations).toEqual([
+          { tag: "v1", new_sqlite_classes: ["JobWait"] },
+        ]);
+        expect(
+          api.env[env].durable_objects.bindings.find(
+            (b: { name: string }) => b.name === "JOB_WAIT",
+          ),
+        ).toEqual({
+          name: "JOB_WAIT",
+          class_name: "JobWait",
+          script_name: e.name,
+        });
+      }
       // The one service binding (#1568): billing's BillingProvisionerRpc, on
       // both envs, to start an install's Solo trial.
       expect(e.services).toEqual([

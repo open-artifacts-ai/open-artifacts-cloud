@@ -1,6 +1,7 @@
 import type { Env as OaEnv } from "@oa/provision/names";
 import type { ProvisionerRpc } from "@oa/provisioning-contract";
 import type { WorkflowLike } from "@oa/provisioning-contract/workflow";
+import type { JobWaitNamespace } from "./job-wait.js";
 
 /**
  * The Provisioning API duties' bindings (design v7 5.8). Optional: an
@@ -13,6 +14,11 @@ export interface ProvapiEnv {
   PROVISION_INSTALL?: WorkflowLike;
   /** oa-<p>-manage-install (ManageInstall on oa-<p>-provisioner). */
   MANAGE_INSTALL?: WorkflowLike;
+  /**
+   * JobWait on oa-<p>-provisioner (cloud #264): a job this Worker ends
+   * releases R15's held reads of it. Unbound, no push.
+   */
+  JOB_WAIT?: JobWaitNamespace;
   /** oa-<p>-provisioner's ProvisionerRpc entrypoint. */
   PROVISIONER?: ProvisionerRpc;
   /** Cloudflare Email Service; unbound means no destination. */
@@ -29,6 +35,15 @@ export interface ProvapiEnv {
   REMINDER_FROM?: string;
   /** The provisioner's self-serve daily cap; unset or 0 means no cap alert. */
   SIGNUP_DAILY_CAP?: string;
+  /** Sends canary smoke work and completion events to the fleet consumer. */
+  FLEET_WAKE?: Pick<
+    Queue<{
+      kind: "canary_smoke" | "smoke_finished";
+      target: string;
+      canary: string;
+    }>,
+    "send"
+  >;
   /** The producer of oa-<p>-signups (the provisioner consumes it). */
   SIGNUPS?: Queue<{ signupId: string }>;
   /** The provisioner's self-serve gate; see signups.ts signupsOn. */
