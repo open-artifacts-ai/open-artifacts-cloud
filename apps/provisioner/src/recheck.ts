@@ -14,10 +14,13 @@ import {
   canTransition,
   type InstallState,
   type JobKind,
+  parseTestInstallActorKey,
   slugError,
+  TEST_INSTALL,
   TEST_MEMBER,
   type TransitionActor,
   type TransitionFrom,
+  testInstallOwns,
   testMemberOwns,
 } from "@oa/provisioning-contract";
 import { StepRefusal } from "./errors.js";
@@ -86,15 +89,57 @@ export function actorOf(kind: JobRow["actor_kind"]): TransitionActor {
 
 /**
  * OIDC's scope (4.4, 5.1): staging only, and only an `rl-` install with test
- * hooks. TRANSITIONS reads OIDC as A, so this is the rest of its check.
+ * hooks (or a disposable `t-` fixture install owned by the `test-install`
+ * workflow). TRANSITIONS reads OIDC as A, so this is the rest of its check.
  */
 export function checkOidcScope(
   job: JobRow,
   env: DeployEnv,
-  install: { slug: string | null; testHooks: boolean },
+  install: {
+    id?: string;
+    slug: string | null;
+    testHooks: boolean;
+    createdBy?: string | null;
+  },
 ): void {
   if (job.actor_kind !== "oidc") return;
   if (env !== "staging") throw refused("OIDC is staging only");
+  if (job.actor_key.includes(TEST_INSTALL.actorSuffix)) {
+    const scope = parseTestInstallActorKey(job.actor_key);
+    if (!scope) throw refused("malformed fixture actor key");
+    if (job.kind === "create") {
+      if (
+        scope.mode !== "create" ||
+        !(install.slug ?? "").startsWith(TEST_INSTALL.slugPrefix) ||
+        !install.testHooks
+      )
+        throw refused(
+          "the fixture workflow creates only disposable t- test installs",
+        );
+      return;
+    }
+    const owned = testInstallOwns(
+      {
+        id: install.id ?? job.install_id,
+        slug: install.slug ?? "",
+        testHooks: install.testHooks,
+        createdBy: install.createdBy,
+      },
+      scope,
+    );
+    if (job.kind === "redline_creds") {
+      if (scope.mode !== "create" || !owned)
+        throw refused(
+          "the fixture workflow rotates TEST_HOOK_KEY only for its own create run",
+        );
+      return;
+    }
+    if (!["delete", "purge", "discard"].includes(job.kind) || !owned)
+      throw refused(
+        "the fixture workflow acts only on its owned disposable test install",
+      );
+    return;
+  }
   if (!install.slug?.startsWith("rl-") || !install.testHooks)
     throw refused("OIDC acts only on rl- test installs");
   // The staging test member's workflow (authz TEST_MEMBER): one install only.
