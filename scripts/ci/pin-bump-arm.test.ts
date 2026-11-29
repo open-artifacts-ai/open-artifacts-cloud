@@ -277,7 +277,7 @@ describe("decide", () => {
   });
   it("judges each required check by its latest run id (superseded cancelled pr-title passes; newer failure, pending, spoofed app, or wrong SHA still block)", () => {
     const others = green.filter((c) => c.name !== "lint");
-    // Older cancelled run superseded by newer passing run on same head (in either order).
+    // Older cancelled run superseded by newer passing run on same head and workflow (in either order).
     for (const prTitleRuns of [
       [
         {
@@ -287,6 +287,7 @@ describe("decide", () => {
           conclusion: "cancelled",
           app: "github-actions",
           headSha: HEAD,
+          workflowId: 434125632,
         },
         {
           id: 141154324250,
@@ -295,6 +296,7 @@ describe("decide", () => {
           conclusion: "success",
           app: "github-actions",
           headSha: HEAD,
+          workflowId: 434125632,
         },
       ],
       [
@@ -305,6 +307,7 @@ describe("decide", () => {
           conclusion: "success",
           app: "github-actions",
           headSha: HEAD,
+          workflowId: 434125632,
         },
         {
           id: 141154320137,
@@ -313,6 +316,7 @@ describe("decide", () => {
           conclusion: "cancelled",
           app: "github-actions",
           headSha: HEAD,
+          workflowId: 434125632,
         },
       ],
     ]) {
@@ -324,6 +328,82 @@ describe("decide", () => {
           }),
         ).arm,
       ).toBe(true);
+    }
+    // Two distinct Actions workflows sharing a job name: workflow B's pass never supersedes workflow A's failure.
+    left(
+      {
+        checks: [
+          ...others,
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "failure",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 407089119,
+          },
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            headSha: HEAD,
+            workflowId: 999999999,
+          },
+        ],
+      },
+      /lint is not green/,
+    );
+    // Missing workflowId fails closed (cannot prove same-workflow replacement).
+    for (const pair of [
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+      ],
+      [
+        {
+          id: 141154320137,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "cancelled",
+          app: "github-actions",
+          headSha: HEAD,
+          workflowId: 434125632,
+        },
+        {
+          id: 141154324250,
+          name: "pr-title",
+          status: "completed",
+          conclusion: "success",
+          app: "github-actions",
+          headSha: HEAD,
+        },
+      ],
+    ]) {
+      left(
+        {
+          required: [...REQUIRED_CHECKS, "pr-title"],
+          checks: [...green, ...pair],
+        },
+        /pr-title is not green/,
+      );
     }
     // Newer cancelled/failed run after an older green run blocks.
     left(
@@ -338,6 +418,7 @@ describe("decide", () => {
             conclusion: "success",
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
           {
             id: 141154324250,
@@ -346,6 +427,7 @@ describe("decide", () => {
             conclusion: "cancelled",
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
         ],
       },
@@ -364,6 +446,7 @@ describe("decide", () => {
             conclusion: "success",
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
           {
             id: 141154324250,
@@ -372,6 +455,7 @@ describe("decide", () => {
             conclusion: null,
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
         ],
       },
@@ -390,6 +474,7 @@ describe("decide", () => {
             conclusion: "cancelled",
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
           {
             id: 141154324250,
@@ -398,6 +483,7 @@ describe("decide", () => {
             conclusion: "success",
             app: "evil",
             headSha: HEAD,
+            workflowId: 434125632,
           },
         ],
       },
@@ -416,6 +502,7 @@ describe("decide", () => {
             conclusion: "cancelled",
             app: "github-actions",
             headSha: HEAD,
+            workflowId: 434125632,
           },
           {
             id: 141154324250,
@@ -423,6 +510,7 @@ describe("decide", () => {
             status: "completed",
             conclusion: "success",
             app: "github-actions",
+            workflowId: 434125632,
           },
         ],
       },
@@ -995,6 +1083,11 @@ const fake = (
     gateRuns?: { t: string; c: string | null; a: number }[];
     tagSha?: string;
     queue?: QueueRun[];
+    workflowRuns?: {
+      check_suite_id?: number;
+      workflow_id?: number;
+      head_sha?: string;
+    }[];
     headAt?: string;
     comments?: { user: { login: string }; body: string }[];
     postFails?: boolean;
@@ -1051,6 +1144,10 @@ const fake = (
     }
     if (a.includes("/git/commits/"))
       return ok(JSON.stringify({ committer: { date: o.headAt ?? HEAD_AT } }));
+    if (a.includes("actions/runs?head_sha="))
+      return ok(
+        (o.workflowRuns ?? []).map((r) => JSON.stringify(r)).join("\n"),
+      );
     if (a.includes("actions/workflows/ci.yml/runs?event=merge_group")) {
       expect(a).toContain("per_page=100");
       expect(a).toContain("gh-readonly-queue/main/pr-7-");
@@ -1199,10 +1296,15 @@ describe("run", () => {
     expect(r.write).toBe(true);
     expect(r.merges).toEqual([]);
   });
-  it("gather preserves check-run id and head_sha so a superseded cancelled run does not block arming", () => {
+  it("gather resolves workflow identity, id, and head_sha so only a same-workflow replacement clears a superseded cancellation", () => {
+    const sameWorkflow = [
+      { check_suite_id: 124981897267, workflow_id: 434125632, head_sha: HEAD },
+      { check_suite_id: 124981898746, workflow_id: 434125632, head_sha: HEAD },
+    ];
     const r = go(
       "arm",
       fake({
+        workflowRuns: sameWorkflow,
         checks: [
           ...green.filter((c) => c.name !== "lint"),
           {
@@ -1212,6 +1314,7 @@ describe("run", () => {
             conclusion: "cancelled",
             app: "github-actions",
             head_sha: HEAD,
+            check_suite: { id: 124981897267 },
           } as never,
           {
             id: 141154324250,
@@ -1220,15 +1323,59 @@ describe("run", () => {
             conclusion: "success",
             app: "github-actions",
             head_sha: HEAD,
+            check_suite: { id: 124981898746 },
           } as never,
         ],
       }),
     );
     expect(r.armed).toEqual([7]);
 
-    const missingSha = go(
+    // Two distinct workflows sharing the same job name hold the pin.
+    const twoWorkflows = go(
       "arm",
       fake({
+        workflowRuns: [
+          {
+            check_suite_id: 124981897267,
+            workflow_id: 407089119,
+            head_sha: HEAD,
+          },
+          {
+            check_suite_id: 124981898746,
+            workflow_id: 999999999,
+            head_sha: HEAD,
+          },
+        ],
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "failure",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(twoWorkflows.armed).toEqual([]);
+
+    // Unavailable workflow identity (missing check_suite or unmapped suite) fails closed.
+    const missingWorkflow = go(
+      "arm",
+      fake({
+        workflowRuns: [],
         checks: [
           ...green.filter((c) => c.name !== "lint"),
           {
@@ -1238,6 +1385,36 @@ describe("run", () => {
             conclusion: "cancelled",
             app: "github-actions",
             head_sha: HEAD,
+            check_suite: { id: 124981897267 },
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981898746 },
+          } as never,
+        ],
+      }),
+    );
+    expect(missingWorkflow.armed).toEqual([]);
+
+    const missingSha = go(
+      "arm",
+      fake({
+        workflowRuns: sameWorkflow,
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+            check_suite: { id: 124981897267 },
           } as never,
           {
             id: 141154324250,
@@ -1246,6 +1423,7 @@ describe("run", () => {
             conclusion: "success",
             app: "github-actions",
             head_sha: undefined,
+            check_suite: { id: 124981898746 },
           } as never,
         ],
       }),
