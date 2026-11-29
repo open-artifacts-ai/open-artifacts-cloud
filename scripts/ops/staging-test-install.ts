@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Create or delete+purge a disposable staging test install (t-*):
-//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus] [--mcp[=1|2]] [--delete]
+//   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus] [--mcp[=1|2]] [--delete]
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
 // person hands over credentials.
 import {
@@ -30,9 +30,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import {
   approveFixtureBusInBrowser,
+  FIXTURE_ADMIN_EMAIL,
   FIXTURE_OWNER_EMAIL,
+  FIXTURE_ROLES,
+  FIXTURE_SECOND_MEMBER_EMAIL,
   FIXTURE_TEST_DOMAIN,
   type FixtureBrowser,
+  type FixturePersonSession,
+  type FixtureRole,
   fixtureHost,
   fixtureMemberSession,
   type fixtureMemberState,
@@ -64,28 +69,42 @@ const BUS_DOCKERFILE = join(OPS_DIR, "staging-test-bus.Dockerfile");
 const BUS_HOME_IN_CONTAINER = "/home/node/.oa-bus";
 const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
-export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--bus] [--mcp[=1|2]]
+export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus] [--mcp[=1|2]]
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
 
 Creates or deletes+purges a disposable staging test install (t-* with test
-hooks, ${FIXTURE_TEST_DOMAIN}, email + domain codes) via ${WORKFLOW} on main.
+hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
 
-  --slug t-<name>    disposable staging install slug (required)
-  --version X.Y.Z    exact release version on create (default: staging's current release)
-  --bus              also build & run the released @open-artifacts/bus in Docker
-                     against the install and approve the machine in the browser
-                     as ${FIXTURE_OWNER_EMAIL}
-  --mcp[=1|2]        also mint 1 or 2 PATs (default 1) for the fixture's member
-                     session (same user as storageState) and write distinct 0600
-                     MCP client configs under ~/.oa-redline/fixtures/mcp/ (0700,
-                     outside git); PATs are never printed and configs are
-                     removed by --delete
-  --delete           delete AND purge the original install (and stop/remove any
-                     Docker bus container/volume and --mcp configs for this slug)
-  --install-id <id>  with --delete only: override the saved fixture receipt's install ID
-  --help             this text
+  --slug t-<name>      disposable staging install slug (required)
+  --version X.Y.Z      exact release version on create (default: staging's current release)
+  --no-domains         create an invite-only email-code install with no sign-in domains
+                       (like mit-ai) and invite people via the install owner instead of
+                       domain-code seeding
+  --role member|admin  role for the primary session (default member); with admin, the
+                       install owner invites ${FIXTURE_ADMIN_EMAIL} via POST /api/v1/members
+                       and signs it in through real email-code browser login
+  --people=1|2         interactive sessions to sign in via real email-code browser login
+                       (default 1); with 2, signs in a second member (${FIXTURE_SECOND_MEMBER_EMAIL}
+                       for --role member, or agent-member@${FIXTURE_TEST_DOMAIN} for --role admin)
+                       and returns people: [{ email, role, storageState }, ...] alongside
+                       storageState (person 1)
+  --bus                also build & run the released @open-artifacts/bus in Docker
+                       against the install and approve the machine in the browser
+                       as ${FIXTURE_OWNER_EMAIL}
+  --mcp[=1|2]          also mint 1 or 2 PATs (default 1) for person 1's session
+                       (same user as storageState) and write distinct 0600 MCP client
+                       configs under ~/.oa-redline/fixtures/mcp/ (0700, outside git);
+                       PATs are never printed and configs are removed by --delete
+  --delete             delete AND purge the original install (and stop/remove any
+                       Docker bus container/volume and --mcp configs for this slug)
+  --install-id <id>    with --delete only: override the saved fixture receipt's install ID
+  --help               this text
 
 Staging only. Needs gh (signed in); --bus also needs Docker.`;
+
+export type FixtureCreateAuth =
+  | { providers: ["email"]; domains: [string]; domainCodes: true }
+  | { providers: ["email"]; domains: [] };
 
 export type FixtureCreateRequest = {
   action: "create";
@@ -93,6 +112,9 @@ export type FixtureCreateRequest = {
   host: string;
   bus: boolean;
   mcp: 0 | 1 | 2;
+  people: 1 | 2;
+  role: FixtureRole;
+  noDomains: boolean;
   version?: string;
   body: {
     requestId: string;
@@ -100,7 +122,7 @@ export type FixtureCreateRequest = {
     ownerEmail: string;
     tier: "team";
     testHooks: true;
-    auth: { providers: ["email"]; domains: [string]; domainCodes: true };
+    auth: FixtureCreateAuth;
     version?: string;
   };
 };
@@ -120,17 +142,30 @@ export type FixtureRequest =
   | FixtureDeleteRequest
   | FixtureHelpRequest;
 
-function parseMcpFlag(argv: readonly string[]): {
+function parseMcpAndPeopleFlags(argv: readonly string[]): {
   mcp: 0 | 1 | 2;
+  people: 1 | 2;
+  peopleSet: boolean;
+  role: FixtureRole;
+  roleSet: boolean;
   rest: string[];
 } {
   let mcp: 0 | 1 | 2 = 0;
-  let seen = false;
+  let mcpSeen = false;
+  let people: 1 | 2 = 1;
+  let peopleSeen = false;
+  let role: FixtureRole = "member";
+  let roleSeen = false;
   const rest: string[] = [];
-  const parseCount = (raw: string): 1 | 2 => {
+  const parseCount = (flag: string, raw: string | undefined): 1 | 2 => {
     if (raw === "1") return 1;
     if (raw === "2") return 2;
-    throw new Error("--mcp expects 1 or 2");
+    throw new Error(`${flag} expects 1 or 2`);
+  };
+  const parseRole = (raw: string | undefined): FixtureRole => {
+    if ((FIXTURE_ROLES as readonly string[]).includes(raw ?? ""))
+      return raw as FixtureRole;
+    throw new Error("--role expects member or admin");
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
@@ -144,14 +179,14 @@ function parseMcpFlag(argv: readonly string[]): {
       continue;
     }
     if (a === "--mcp" || a.startsWith("--mcp=")) {
-      if (seen) throw new Error("--mcp given twice");
-      seen = true;
+      if (mcpSeen) throw new Error("--mcp given twice");
+      mcpSeen = true;
       if (a.startsWith("--mcp=")) {
-        mcp = parseCount(a.slice("--mcp=".length));
+        mcp = parseCount("--mcp", a.slice("--mcp=".length));
       } else {
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith("-")) {
-          mcp = parseCount(next);
+          mcp = parseCount("--mcp", next);
           i++;
         } else {
           mcp = 1;
@@ -159,9 +194,33 @@ function parseMcpFlag(argv: readonly string[]): {
       }
       continue;
     }
+    if (a === "--people" || a.startsWith("--people=")) {
+      if (peopleSeen) throw new Error("--people given twice");
+      peopleSeen = true;
+      if (a.startsWith("--people=")) {
+        people = parseCount("--people", a.slice("--people=".length));
+      } else {
+        const next = argv[i + 1];
+        people = parseCount("--people", next);
+        i++;
+      }
+      continue;
+    }
+    if (a === "--role" || a.startsWith("--role=")) {
+      if (roleSeen) throw new Error("--role given twice");
+      roleSeen = true;
+      if (a.startsWith("--role=")) {
+        role = parseRole(a.slice("--role=".length));
+      } else {
+        const next = argv[i + 1];
+        role = parseRole(next);
+        i++;
+      }
+      continue;
+    }
     rest.push(a);
   }
-  return { mcp, rest };
+  return { mcp, people, peopleSet: peopleSeen, role, roleSet: roleSeen, rest };
 }
 
 export function fixtureRequest(
@@ -178,13 +237,15 @@ export function fixtureRequest(
   requestId: string,
   allowHelp?: boolean,
 ): FixtureRequest {
-  const { mcp, rest } = parseMcpFlag(argv);
+  const { mcp, people, peopleSet, role, roleSet, rest } =
+    parseMcpAndPeopleFlags(argv);
   const { values } = parseArgs({
     args: rest,
     options: {
       slug: { type: "string" },
       version: { type: "string" },
       bus: { type: "boolean" },
+      "no-domains": { type: "boolean" },
       delete: { type: "boolean" },
       "install-id": { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -193,8 +254,16 @@ export function fixtureRequest(
   if (values.help && allowHelp) return { action: "help" };
   const slug = values.slug ?? "";
   const host = fixtureHost(slug);
+  const noDomains = values["no-domains"] === true;
   if (values.delete) {
-    if (values.version !== undefined || values.bus || mcp > 0)
+    if (
+      values.version !== undefined ||
+      values.bus ||
+      mcp > 0 ||
+      peopleSet ||
+      roleSet ||
+      noDomains
+    )
       throw new Error("--delete takes only --slug and optional --install-id");
     const installId = values["install-id"];
     if (installId !== undefined && !INSTALL_ID_RE.test(installId))
@@ -211,12 +280,22 @@ export function fixtureRequest(
     throw new Error("--install-id is only valid with --delete");
   if (values.version !== undefined && !VERSION_RE.test(values.version))
     throw new Error("--version expects an exact X.Y.Z release");
+  const auth: FixtureCreateAuth = noDomains
+    ? { providers: ["email"], domains: [] }
+    : {
+        providers: ["email"],
+        domains: [FIXTURE_TEST_DOMAIN],
+        domainCodes: true,
+      };
   return {
     action: "create",
     slug,
     host,
     bus: values.bus === true,
     mcp,
+    people,
+    role,
+    noDomains,
     ...(values.version === undefined ? {} : { version: values.version }),
     body: {
       requestId,
@@ -224,11 +303,7 @@ export function fixtureRequest(
       ownerEmail: FIXTURE_OWNER_EMAIL,
       tier: "team",
       testHooks: true,
-      auth: {
-        providers: ["email"],
-        domains: [FIXTURE_TEST_DOMAIN],
-        domainCodes: true,
-      },
+      auth,
       ...(values.version === undefined ? {} : { version: values.version }),
     },
   };
@@ -606,6 +681,7 @@ export async function startFixtureBus(
     hookKey: string;
     fetcher: typeof fetch;
     launch?: () => Promise<FixtureBrowser>;
+    ownerCookie?: string;
   },
   runner: BusRunner,
 ): Promise<FixtureBusInfo> {
@@ -678,6 +754,7 @@ export async function startFixtureBus(
             code,
             opts.fetcher,
             opts.launch,
+            opts.ownerCookie ? { ownerCookie: opts.ownerCookie } : undefined,
           )
           .catch((e: unknown) => {
             fail(e instanceof Error ? e : new Error(String(e)));
@@ -1089,6 +1166,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     recipient_key: pub,
     request_id: rid,
     ...(req.version === undefined ? {} : { version: req.version }),
+    ...(req.noDomains ? { no_domains: "true" } : {}),
   });
   receipt = { ...receipt, runId };
   writeReceipt(receiptDir, receipt);
@@ -1135,8 +1213,11 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   writeReceipt(receiptDir, receipt);
 
   let storageState: string;
+  let people: FixturePersonSession[] = [];
   let mcpConfigs: string[] = [];
-  if (req.mcp !== 0 && mcpDir) {
+  let ownerCookie: string | undefined;
+  const inviteViaOwner = req.role === "admin" || req.noDomains;
+  if (req.mcp !== 0 || req.people > 1 || inviteViaOwner || !d.memberState) {
     const memberSessionFn = d.memberSession ?? fixtureMemberSession;
     const sessionRes = await memberSessionFn(
       got.slug,
@@ -1146,23 +1227,32 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       {
         fetcher: d.fetch,
         launch: d.launch,
-        mcp: {
-          count: req.mcp,
-          mcpDir,
-          runId,
-          onWritten: (fileName) => {
-            receipt = {
-              ...receipt,
-              mcpConfigs: [...(receipt.mcpConfigs ?? []), fileName],
-            };
-            writeReceipt(receiptDir, receipt);
-          },
-        },
+        people: req.people,
+        role: req.role,
+        inviteViaOwner,
+        ...(req.mcp !== 0 && mcpDir
+          ? {
+              mcp: {
+                count: req.mcp,
+                mcpDir,
+                runId,
+                onWritten: (fileName) => {
+                  receipt = {
+                    ...receipt,
+                    mcpConfigs: [...(receipt.mcpConfigs ?? []), fileName],
+                  };
+                  writeReceipt(receiptDir, receipt);
+                },
+              },
+            }
+          : {}),
       },
     );
     storageState = sessionRes.storageState;
+    people = sessionRes.people ?? [];
     mcpConfigs = sessionRes.mcpConfigs;
-  } else if (d.memberState) {
+    ownerCookie = sessionRes.ownerCookie;
+  } else {
     storageState = await d.memberState(
       got.slug,
       got.installId,
@@ -1171,14 +1261,6 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       d.fetch,
       d.launch,
     );
-  } else {
-    const memberSessionFn = d.memberSession ?? fixtureMemberSession;
-    storageState = (
-      await memberSessionFn(got.slug, got.installId, hookKey, d.tmp, {
-        fetcher: d.fetch,
-        launch: d.launch,
-      })
-    ).storageState;
   }
   let bus: FixtureBusInfo | undefined;
   if (req.bus) {
@@ -1193,6 +1275,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
         hookKey,
         fetcher: d.fetch,
         launch: d.launch,
+        ...(ownerCookie === undefined ? {} : { ownerCookie }),
       },
       {
         docker: d.docker,
@@ -1212,6 +1295,9 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       run: runId,
       sealedHookKey: got.sealed,
       storageState,
+      ...(req.role === "admin" ? { role: req.role } : {}),
+      ...(req.noDomains ? { noDomains: true } : {}),
+      ...(people.length > 1 ? { people } : {}),
       ...(mcpConfigs.length > 0 ? { mcpConfigs } : {}),
       ...(bus ? { bus } : {}),
     }),

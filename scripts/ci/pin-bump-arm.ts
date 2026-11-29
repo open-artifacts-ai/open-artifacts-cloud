@@ -62,10 +62,13 @@ export type Commit = { author: string; committer: string; verified: boolean };
 export type TreeEntry = { path: string; mode: string; type: string };
 /** `app` is the slug of the app that ran the check; only github-actions counts. */
 export type Check = {
+  id?: number;
   name: string;
   status: string;
   conclusion: string | null;
   app?: string;
+  headSha?: string;
+  workflowId?: number | string;
 };
 /** A merge-queue (merge_group) CI run for one PR: when it was created and how it ended. */
 export type QueueRun = {
@@ -288,14 +291,52 @@ export function decide(i: Input): Decision {
     return no("the checks are not for the PR's current head");
   for (const name of i.required) {
     const runs = i.checks.filter(
-      (c) => c.name === name && c.app === "github-actions",
+      (c) =>
+        c.name === name &&
+        c.app === "github-actions" &&
+        (c.headSha === undefined || c.headSha === i.headOid),
     );
     if (runs.length === 0)
       return no(`required check ${name} has not run on this head`);
-    if (
-      runs.some((c) => c.status !== "completed" || c.conclusion !== "success")
-    )
+    if (runs.some((c) => c.status !== "completed"))
       return no(`required check ${name} is not green`);
+    // check-runs?filter=latest only deduplicates within a check suite; an edit
+    // or rerun creates a second suite on the same SHA. Group runs by workflowId
+    // so a passing run only supersedes a non-success run from the same workflow,
+    // requiring finite check-run ids and an exact headSha match on the winning
+    // run (failing closed whenever workflowId, id, or headSha is unavailable).
+    if (runs.some((c) => c.conclusion !== "success")) {
+      const byWorkflow = new Map<string, Check[]>();
+      for (const [idx, c] of runs.entries()) {
+        const wf =
+          (typeof c.workflowId === "number" && Number.isFinite(c.workflowId)) ||
+          (typeof c.workflowId === "string" && c.workflowId.length > 0)
+            ? `wf:${c.workflowId}`
+            : `unknown:${idx}`;
+        const group = byWorkflow.get(wf) ?? [];
+        group.push(c);
+        byWorkflow.set(wf, group);
+      }
+      for (const group of byWorkflow.values()) {
+        if (!group.some((c) => c.conclusion !== "success")) continue;
+        if (
+          !group.every((c) => typeof c.id === "number" && Number.isFinite(c.id))
+        )
+          return no(`required check ${name} is not green`);
+        const maxId = group.reduce(
+          (m, c) => Math.max(m, c.id as number),
+          Number.NEGATIVE_INFINITY,
+        );
+        if (
+          group.some(
+            (c) =>
+              c.id === maxId &&
+              (c.conclusion !== "success" || c.headSha !== i.headOid),
+          )
+        )
+          return no(`required check ${name} is not green`);
+      }
+    }
   }
   return {
     arm: true,
@@ -525,7 +566,12 @@ function gather(
     JSON.parse(gh(exec, ["api", `repos/${repo}/git/trees/${oid}`]))
       .tree as TreeEntry[]
   ).map((t) => ({ path: t.path, mode: t.mode, type: t.type }));
-  const checks = (
+  type RawCheck = Check & {
+    app?: { slug?: string } | null;
+    head_sha?: string;
+    check_suite?: { id?: number } | null;
+  };
+  const rawChecks = (
     JSON.parse(
       gh(exec, [
         "api",
@@ -533,15 +579,64 @@ function gather(
         "--slurp",
         `repos/${repo}/commits/${oid}/check-runs?filter=latest&per_page=100`,
       ]),
-    ) as { check_runs: (Check & { app?: { slug?: string } | null })[] }[]
-  )
-    .flatMap((pg) => pg.check_runs)
-    .map((c) => ({
+    ) as { check_runs: RawCheck[] }[]
+  ).flatMap((pg) => pg.check_runs);
+  const nonSuccessNames = new Set<string>();
+  const nameCounts = new Map<string, number>();
+  for (const c of rawChecks) {
+    if (c.app?.slug !== "github-actions") continue;
+    nameCounts.set(c.name, (nameCounts.get(c.name) ?? 0) + 1);
+    if (c.conclusion !== "success") nonSuccessNames.add(c.name);
+  }
+  const suiteWorkflow = new Map<number, number>();
+  if ([...nonSuccessNames].some((n) => (nameCounts.get(n) ?? 0) > 1)) {
+    const wfOut = gh(exec, [
+      "api",
+      "--paginate",
+      `repos/${repo}/actions/runs?head_sha=${oid}&per_page=100`,
+      "--jq",
+      ".workflow_runs[] | {check_suite_id, workflow_id, head_sha} | @json",
+    ]);
+    for (const line of wfOut.split("\n")) {
+      if (!line.trim()) continue;
+      const r = JSON.parse(line) as {
+        check_suite_id?: number;
+        workflow_id?: number;
+        head_sha?: string;
+      };
+      if (
+        r.head_sha === oid &&
+        typeof r.check_suite_id === "number" &&
+        Number.isFinite(r.check_suite_id) &&
+        typeof r.workflow_id === "number" &&
+        Number.isFinite(r.workflow_id)
+      ) {
+        const prev = suiteWorkflow.get(r.check_suite_id);
+        suiteWorkflow.set(
+          r.check_suite_id,
+          prev !== undefined && prev !== r.workflow_id
+            ? Number.NaN
+            : r.workflow_id,
+        );
+      }
+    }
+  }
+  const checks: Check[] = rawChecks.map((c) => {
+    const suiteId = c.check_suite?.id;
+    const wfId =
+      typeof suiteId === "number" ? suiteWorkflow.get(suiteId) : undefined;
+    return {
+      ...(typeof c.id === "number" ? { id: c.id } : {}),
       name: c.name,
       status: c.status,
       conclusion: c.conclusion,
       app: String(c.app?.slug ?? ""),
-    }));
+      headSha: String(c.head_sha ?? ""),
+      ...(typeof wfId === "number" && Number.isFinite(wfId)
+        ? { workflowId: wfId }
+        : {}),
+    };
+  });
   const headAt = String(
     JSON.parse(gh(exec, ["api", `repos/${repo}/git/commits/${oid}`])).committer
       ?.date ?? "",

@@ -10,6 +10,32 @@ import {
 
 export const FIXTURE_TEST_DOMAIN = "oa-redline-a.fyi";
 export const FIXTURE_OWNER_EMAIL = `fixture-owner@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_ADMIN_EMAIL = `agent-member+admin@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_SECOND_MEMBER_EMAIL = `agent-member+2@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_MEMBER_EMAILS = [
+  EMAIL,
+  FIXTURE_SECOND_MEMBER_EMAIL,
+] as const;
+export const FIXTURE_ROLES = ["member", "admin"] as const;
+export type FixtureRole = (typeof FIXTURE_ROLES)[number];
+
+export function fixturePeoplePlan(
+  role: FixtureRole,
+  people: 1 | 2,
+): { email: string; role: FixtureRole }[] {
+  if (role === "admin") {
+    return people === 2
+      ? [
+          { email: FIXTURE_ADMIN_EMAIL, role: "admin" },
+          { email: EMAIL, role: "member" },
+        ]
+      : [{ email: FIXTURE_ADMIN_EMAIL, role: "admin" }];
+  }
+  return FIXTURE_MEMBER_EMAILS.slice(0, people).map((email) => ({
+    email,
+    role: "member" as const,
+  }));
+}
 const FIXTURE_SLUG_RE = /^t-[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?$/;
 const USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const BUS_PIN_RE =
@@ -139,7 +165,7 @@ async function signInWithEmailCode(
     host: string;
     origin: string;
     email: string;
-    expectedRole: "member" | "owner";
+    expectedRole: "member" | "admin" | "owner";
     hookKey: string;
     fetcher: typeof fetch;
   },
@@ -231,16 +257,53 @@ export type FixtureMemberMcpOptions = {
   onWritten?: (fileName: string) => void;
 };
 
+export type FixturePersonSession = {
+  email: string;
+  role: FixtureRole;
+  storageState: string;
+};
+
 export type FixtureMemberSessionResult = {
   storageState: string;
+  people?: FixturePersonSession[];
   mcpConfigs: string[];
+  ownerCookie?: string;
 };
+
+async function inviteFixturePerson(
+  fetcher: typeof fetch,
+  origin: string,
+  ownerCookie: string,
+  email: string,
+  role: FixtureRole,
+): Promise<void> {
+  const res = await postJson(
+    fetcher,
+    origin,
+    "/api/v1/members",
+    { email, role },
+    {
+      cookie: `${COOKIE}=${ownerCookie}`,
+      "x-oa-request": "1",
+    },
+  );
+  if (res.status !== 201 && res.status !== 200)
+    throw new Error(`fixture invite (${role}): HTTP ${res.status}`);
+  const invited = (await res.json().catch(() => null)) as {
+    email?: unknown;
+    role?: unknown;
+  } | null;
+  if (invited?.email !== email || invited.role !== role)
+    throw new Error(`fixture invite (${role}): identity mismatch`);
+}
 
 async function mintFixtureMemberPat(
   fetcher: typeof fetch,
   origin: string,
   sessionCookie: string,
   label: string,
+  expectedEmail: string,
+  expectedRole: FixtureRole,
 ): Promise<string> {
   const res = await postJson(
     fetcher,
@@ -274,17 +337,19 @@ async function mintFixtureMemberPat(
   const { user } = (await me.json().catch(() => ({}))) as {
     user?: { email?: unknown; role?: unknown };
   };
-  if (user?.email !== EMAIL || user.role !== "member")
+  if (user?.email !== expectedEmail || user.role !== expectedRole)
     throw new Error("fixture token identity mismatch");
   return pat;
 }
 
 /**
- * Seeds the fixture member via /__test/session, discards that hook cookie,
- * signs in through the real email-code browser UI (reading the 8-digit code
- * from /__test/otp/latest), verifies /api/v1/me, writes a 0600 Playwright
- * storage state file, and optionally mints 1-2 member PATs into distinct 0600
- * MCP client configs.
+ * Prepares 1 or 2 fixture sessions (either via /__test/session for default
+ * members, or via real owner email-code login + POST /api/v1/members invites
+ * when `role === "admin"` or `inviteViaOwner: true`), signs each person in
+ * through the real email-code browser UI in its own browser context (reading
+ * each 8-digit code from /__test/otp/latest), verifies /api/v1/me, writes a
+ * 0600 Playwright storage state file per person, and optionally mints 1-2 PATs
+ * for person 1 into distinct 0600 MCP client configs.
  */
 export async function fixtureMemberSession(
   slug: string,
@@ -294,6 +359,9 @@ export async function fixtureMemberSession(
   opts: {
     fetcher?: typeof fetch;
     launch?: () => Promise<FixtureBrowser>;
+    people?: 1 | 2;
+    role?: FixtureRole;
+    inviteViaOwner?: boolean;
     mcp?: FixtureMemberMcpOptions;
   } = {},
 ): Promise<FixtureMemberSessionResult> {
@@ -301,63 +369,127 @@ export async function fixtureMemberSession(
   const launch = opts.launch ?? launchFixtureBrowser;
   const host = fixtureHost(slug);
   const origin = `https://${host}`;
+  const peopleCount = opts.people ?? 1;
+  const role: FixtureRole = opts.role ?? "member";
+  if (role !== "member" && role !== "admin")
+    throw new Error("--role expects member or admin");
+  if (peopleCount !== 1 && peopleCount !== 2)
+    throw new Error("--people expects 1 or 2");
   if (opts.mcp) {
     if (opts.mcp.count !== 1 && opts.mcp.count !== 2)
       throw new Error("--mcp expects 1 or 2");
     if (!/^\d+$/.test(opts.mcp.runId))
       throw new Error("the dispatched run's id is not a number");
   }
+  const inviteViaOwner = opts.inviteViaOwner ?? role === "admin";
   await verifyFixtureHealth(host, installId, fetcher);
-  const seed = await postJson(
-    fetcher,
-    origin,
-    "/__test/session",
-    { email: EMAIL, role: "member" },
-    { authorization: `Bearer ${hookKey}` },
-  );
-  if (seed.status !== 200) {
-    const body =
-      seed.status === 404 ? await seed.json().catch(() => null) : null;
-    const reason = body?.error?.details?.reason;
-    // Only report the session endpoint's documented refusal codes. Bodies can
-    // contain private fixture data, and a bare 404 has no single known cause.
-    const refusal = [
-      "bad_route",
-      "bad_input",
-      "spaces_blocked",
-      "user_refused",
-      "grant_refused",
-    ].includes(reason)
-      ? ` (${reason})`
-      : "";
-    throw new Error(`/__test/session: HTTP ${seed.status}${refusal}`);
+  const plan = fixturePeoplePlan(role, peopleCount);
+  if (!inviteViaOwner) {
+    for (const person of plan) {
+      const seed = await postJson(
+        fetcher,
+        origin,
+        "/__test/session",
+        { email: person.email, role: person.role },
+        { authorization: `Bearer ${hookKey}` },
+      );
+      if (seed.status !== 200) {
+        const body =
+          seed.status === 404 ? await seed.json().catch(() => null) : null;
+        const reason = body?.error?.details?.reason;
+        // Only report the session endpoint's documented refusal codes. Bodies can
+        // contain private fixture data, and a bare 404 has no single known cause.
+        const refusal = [
+          "bad_route",
+          "bad_input",
+          "spaces_blocked",
+          "user_refused",
+          "grant_refused",
+        ].includes(reason)
+          ? ` (${reason})`
+          : "";
+        throw new Error(`/__test/session: HTTP ${seed.status}${refusal}`);
+      }
+      await seed.body?.cancel();
+    }
   }
-  await seed.body?.cancel();
   const browser = await launch();
-  let session: Awaited<ReturnType<typeof signInWithEmailCode>>;
+  let ownerCookie: string | undefined;
+  const signedIn: {
+    email: string;
+    role: FixtureRole;
+    session: Awaited<ReturnType<typeof signInWithEmailCode>>;
+  }[] = [];
   try {
-    const context = await browser.newContext({ serviceWorkers: "block" });
-    const page = await context.newPage();
-    session = await signInWithEmailCode(page, context, {
-      host,
-      origin,
-      email: EMAIL,
-      expectedRole: "member",
-      hookKey,
-      fetcher,
-    });
+    if (inviteViaOwner) {
+      const ownerCtx = await browser.newContext({ serviceWorkers: "block" });
+      try {
+        const ownerPage = await ownerCtx.newPage();
+        const ownerSession = await signInWithEmailCode(ownerPage, ownerCtx, {
+          host,
+          origin,
+          email: FIXTURE_OWNER_EMAIL,
+          expectedRole: "owner",
+          hookKey,
+          fetcher,
+        });
+        ownerCookie = ownerSession.value;
+      } finally {
+        await ownerCtx.close?.();
+      }
+      for (const person of plan) {
+        await inviteFixturePerson(
+          fetcher,
+          origin,
+          ownerCookie,
+          person.email,
+          person.role,
+        );
+      }
+    }
+    for (const person of plan) {
+      const context = await browser.newContext({ serviceWorkers: "block" });
+      try {
+        const page = await context.newPage();
+        const session = await signInWithEmailCode(page, context, {
+          host,
+          origin,
+          email: person.email,
+          expectedRole: person.role,
+          hookKey,
+          fetcher,
+        });
+        signedIn.push({ email: person.email, role: person.role, session });
+      } finally {
+        await context.close?.();
+      }
+    }
   } finally {
     await browser.close();
   }
-  const storageState = writeState({ cookies: [session], origins: [] }, dir);
+  const people: FixturePersonSession[] = signedIn.map(
+    ({ email, role: r, session }) => ({
+      email,
+      role: r,
+      storageState: writeState({ cookies: [session], origins: [] }, dir),
+    }),
+  );
+  const firstPerson = people[0];
+  const firstSignedIn = signedIn[0];
+  if (!firstPerson || !firstSignedIn)
+    throw new Error("no fixture sessions created");
+  const storageState = firstPerson.storageState;
+  const primaryCookie = firstSignedIn.session.value;
   const mcpConfigs: string[] = [];
   if (opts.mcp) {
     for (let i = 1; i <= opts.mcp.count; i++) {
       const pat = await mintFixtureMemberPat(
         fetcher,
         origin,
-        session.value,
+        primaryCookie,
         `fixture-${slug}-agent-${i}`,
+        firstSignedIn.email,
+        firstSignedIn.role,
       );
       const fileName = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
       const filePath = writeMcpFile(
@@ -369,7 +501,12 @@ export async function fixtureMemberSession(
       mcpConfigs.push(filePath);
     }
   }
-  return { storageState, mcpConfigs };
+  return {
+    storageState,
+    people,
+    mcpConfigs,
+    ...(ownerCookie === undefined ? {} : { ownerCookie }),
+  };
 }
 
 /**
@@ -407,24 +544,67 @@ export async function approveFixtureBusInBrowser(
   userCode: string,
   fetcher: typeof fetch = fetch,
   launch: () => Promise<FixtureBrowser> = launchFixtureBrowser,
+  opts: { ownerCookie?: string } = {},
 ): Promise<void> {
   if (!USER_CODE_RE.test(userCode))
     throw new Error("expected an XXXX-XXXX bus approval code");
   const host = fixtureHost(slug);
   const origin = `https://${host}`;
   await verifyFixtureHealth(host, installId, fetcher);
+  if (opts.ownerCookie) {
+    const me = await fetcher(`${origin}/api/v1/me`, {
+      redirect: "error",
+      headers: { cookie: `${COOKIE}=${opts.ownerCookie}` },
+    });
+    if (!me.ok) throw new Error(`fixture owner readback: HTTP ${me.status}`);
+    const { user, auth } = (await me.json()) as {
+      user?: { email?: unknown; role?: unknown };
+      auth?: { expiresAt?: unknown };
+    };
+    if (user?.email !== FIXTURE_OWNER_EMAIL || user.role !== "owner")
+      throw new Error("staging owner identity mismatch");
+    if (
+      typeof auth?.expiresAt !== "string" ||
+      !(Date.parse(auth.expiresAt) > Date.now())
+    )
+      throw new Error("fixture session expired");
+  }
   const browser = await launch();
   try {
     const context = await browser.newContext({ serviceWorkers: "block" });
     const page = await context.newPage();
-    await signInWithEmailCode(page, context, {
-      host,
-      origin,
-      email: FIXTURE_OWNER_EMAIL,
-      expectedRole: "owner",
-      hookKey,
-      fetcher,
-    });
+    if (opts.ownerCookie) {
+      await page.route("**/*", (route) => {
+        const req = route.request();
+        if (
+          req.isNavigationRequest() &&
+          req.frame() === page.mainFrame() &&
+          new URL(req.url()).origin !== origin
+        )
+          return route.abort();
+        return route.fallback();
+      });
+      await context.addCookies([
+        {
+          name: COOKIE,
+          value: opts.ownerCookie,
+          domain: host,
+          path: "/",
+          httpOnly: true,
+          secure: true,
+          sameSite: "Lax",
+        },
+      ]);
+    } else {
+      await signInWithEmailCode(page, context, {
+        host,
+        origin,
+        email: FIXTURE_OWNER_EMAIL,
+        expectedRole: "owner",
+        hookKey,
+        fetcher,
+      });
+    }
     await page.goto(`${origin}/bus/approve`);
     await page.locator("#code").fill(userCode);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
