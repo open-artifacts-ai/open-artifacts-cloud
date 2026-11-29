@@ -908,7 +908,7 @@ type QueueEvent = {
   __typename: string;
   commit?: { oid: string };
   beforeCommit?: { oid: string };
-  reason?: string;
+  actor?: { __typename: string; login: string } | null;
 };
 
 /** Queue entries following this head only. A later enqueue, manual removal,
@@ -921,19 +921,12 @@ export function failedEjections(events: QueueEvent[], head: string): string[] {
   const changes = events.slice(start + 1);
   if (changes.some((e) => e.__typename === "HeadRefForcePushedEvent"))
     return [];
-  const last = changes.at(-1);
-  if (
-    last?.__typename !== "RemovedFromMergeQueueEvent" ||
-    last.reason !== "failed_checks"
-  )
-    return [];
-  return changes
-    .filter(
-      (e) =>
-        e.__typename === "RemovedFromMergeQueueEvent" &&
-        e.reason === "failed_checks",
-    )
-    .map((e) => e.beforeCommit?.oid ?? "");
+  const automatic = (event: QueueEvent | undefined) =>
+    event?.__typename === "RemovedFromMergeQueueEvent" &&
+    event.actor?.__typename === "Bot" &&
+    event.actor.login === "github-merge-queue";
+  if (!automatic(changes.at(-1))) return [];
+  return changes.filter(automatic).map((e) => e.beforeCommit?.oid ?? "");
 }
 
 export function recoverPin(
@@ -953,7 +946,7 @@ export function recoverPin(
   const query = `query($owner:String!,$name:String!,$n:Int!) {
     repository(owner:$owner,name:$name){pullRequest(number:$n){
       timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,HEAD_REF_FORCE_PUSHED_EVENT]){
-        nodes{__typename ... on PullRequestCommit{commit{oid}} ... on RemovedFromMergeQueueEvent{reason beforeCommit{oid}}}
+        nodes{__typename ... on PullRequestCommit{commit{oid}} ... on RemovedFromMergeQueueEvent{actor{__typename login} beforeCommit{oid}}}
       }
     }}
   }`;
@@ -975,35 +968,46 @@ export function recoverPin(
     history.data.repository.pullRequest.timelineItems.nodes,
     head,
   );
-  const group = events.at(-1);
-  if (!group || !SHA.test(group)) return;
+  if (!events.length) return;
   if (events.length > 1) {
-    const checks = JSON.parse(
-      gh(exec, [
-        "api",
-        "--paginate",
-        "--slurp",
-        `repos/${repo}/commits/${group}/check-runs?per_page=100`,
-      ]),
-    ).flatMap(
-      (page: { check_runs: CheckRun[] }) => page.check_runs,
-    ) as CheckRun[];
-    const failed = checks.find(
-      (c) =>
-        c.app?.slug === "github-actions" &&
-        c.head_sha === group &&
-        HOLDING.includes(c.conclusion) &&
-        c.details_url?.startsWith(`https://github.com/${repo}/actions/runs/`) &&
-        /^\d+\/job\/\d+$/.test(
-          c.details_url.slice(
-            `https://github.com/${repo}/actions/runs/`.length,
-          ),
-        ),
-    );
-    if (!failed)
-      throw new Error(`No failed job found for merge group ${group}`);
+    const group = events.at(-1) ?? "";
+    const groupKnown = SHA.test(group);
+    const checksUrl = groupKnown
+      ? `https://github.com/${repo}/commit/${group}/checks`
+      : `https://github.com/${repo}/pull/${number}/checks`;
+    let evidence = `No failing job was reported. Checks: ${checksUrl}`;
+    if (groupKnown) {
+      try {
+        const pages: { check_runs: CheckRun[] }[] = JSON.parse(
+          gh(exec, [
+            "api",
+            "--paginate",
+            "--slurp",
+            `repos/${repo}/commits/${group}/check-runs?per_page=100`,
+          ]),
+        );
+        const prefix = `https://github.com/${repo}/actions/runs/`;
+        const failed = pages
+          .flatMap((page) => page.check_runs)
+          .filter(
+            (check) =>
+              check.app?.slug === "github-actions" &&
+              check.head_sha === group &&
+              HOLDING.includes(check.conclusion) &&
+              check.details_url?.startsWith(prefix) &&
+              /^\d+\/job\/\d+$/.test(check.details_url.slice(prefix.length)),
+          );
+        // CI's overlay job summarizes the matrix. Link the failed shard itself.
+        const job =
+          failed.find((check) => /^overlay \(.+\)$/.test(check.name)) ??
+          failed[0];
+        if (job) evidence = `Failing job: ${job.details_url}`;
+      } catch {
+        evidence = `Could not read the failing job. Checks: ${checksUrl}`;
+      }
+    }
     output(`tag=${tag}`);
-    output(`job=${failed.details_url}`);
+    output(`evidence=${evidence}`);
     return;
   }
   const input = gather(
@@ -1038,6 +1042,7 @@ export function recoverPin(
   );
 }
 type CheckRun = {
+  name: string;
   app?: { slug: string };
   head_sha: string;
   conclusion: string;

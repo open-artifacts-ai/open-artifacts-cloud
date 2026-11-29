@@ -2131,10 +2131,23 @@ describe("dequeued pin", () => {
   const added = { __typename: "AddedToMergeQueueEvent" };
   const failed = {
     __typename: "RemovedFromMergeQueueEvent",
+    actor: { __typename: "Bot", login: "github-merge-queue" },
     reason: "failed_checks",
     beforeCommit: { oid: group },
   };
-  function replay(events: object[]) {
+  const shard = {
+    name: "overlay (a)",
+    app: { slug: "github-actions" },
+    head_sha: group,
+    conclusion: "failure",
+    details_url: url,
+  };
+  const summary = {
+    ...shard,
+    name: "overlay",
+    details_url: url.replace("141296087526", "141310518800"),
+  };
+  function replay(events: object[], checks = [summary, shard]) {
     const f = fake();
     const lines: string[] = [];
     const exec: Exec = (cmd, args) => {
@@ -2149,14 +2162,7 @@ describe("dequeued pin", () => {
       else if (a.includes(`commits/${group}/check-runs`))
         value = [
           {
-            check_runs: [
-              {
-                app: { slug: "github-actions" },
-                head_sha: group,
-                conclusion: "failure",
-                details_url: url,
-              },
-            ],
+            check_runs: checks,
           },
         ];
       else return f.exec(cmd, args);
@@ -2190,12 +2196,37 @@ describe("dequeued pin", () => {
     expect(replay([...first, added])).toEqual({ merges: [], lines: [] });
     expect(replay([...first, added, failed])).toEqual({
       merges: [],
-      lines: ["tag=v0.182.0", `job=${url}`],
+      lines: ["tag=v0.182.0", `evidence=Failing job: ${url}`],
     });
+  });
+  it("retries other automatic removals and reports missing job evidence", () => {
+    const timeout = { ...failed, reason: "required_check_timeout" };
+    expect(replay([head, added, timeout]).merges).toHaveLength(1);
+    expect(replay([head, added, failed, added, timeout], [])).toEqual({
+      merges: [],
+      lines: [
+        "tag=v0.182.0",
+        `evidence=No failing job was reported. Checks: https://github.com/${REPO}/commit/${group}/checks`,
+      ],
+    });
+    expect(
+      replay(
+        [head, added, timeout, added, { ...timeout, beforeCommit: null }],
+        [],
+      ).lines[1],
+    ).toContain("/pull/7/checks");
   });
   it("ignores manual removal, replaced heads and incomplete history", () => {
     for (const events of [
-      [head, added, { ...failed, reason: "manually_dequeued" }],
+      [
+        head,
+        added,
+        {
+          ...failed,
+          actor: { __typename: "User", login: "operator" },
+          reason: "manually_dequeued",
+        },
+      ],
       [head, added, failed, { ...head, commit: { oid: OLD } }],
       [added, failed],
     ]) {

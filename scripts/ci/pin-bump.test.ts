@@ -1469,7 +1469,7 @@ esac
             PATH: bin + ":" + process.env.PATH,
             GITHUB_REPOSITORY: REPO,
             TAG: tag,
-            JOB: job,
+            EVIDENCE: `Failing job: ${job}`,
             FAKE_ISSUES: JSON.stringify(issues),
           },
         });

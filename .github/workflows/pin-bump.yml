@@ -302,7 +302,7 @@ jobs:
       startsWith(github.head_ref, 'pin-bump/')
     outputs:
       tag: ${{ steps.recovery.outputs.tag }}
-      job: ${{ steps.recovery.outputs.job }}
+      evidence: ${{ steps.recovery.outputs.evidence }}
     runs-on: ubuntu-latest
     environment: release-app
     timeout-minutes: 10
@@ -369,11 +369,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.recover.outputs.tag }}
-          JOB: ${{ needs.recover.outputs.job }}
+          EVIDENCE: ${{ needs.recover.outputs.evidence }}
         run: |
           set -euo pipefail
           title="Hosted release blocked: pin $TAG"
-          body="The pin left the merge queue twice. Failing job: $JOB"
+          body="The pin left the merge queue twice. $EVIDENCE"
           number=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
             jq -sr --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first.number // empty')
           if [ -n "$number" ]; then
