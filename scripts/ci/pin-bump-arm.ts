@@ -301,16 +301,23 @@ export function decide(i: Input): Decision {
       return no(`required check ${name} is not green`);
     // check-runs?filter=latest only deduplicates within a check suite; an edit
     // or rerun creates a second suite on the same SHA, so judge by highest id
-    // when ids are present and fail closed otherwise.
-    if (runs.every((c) => typeof c.id === "number" && Number.isFinite(c.id))) {
+    // when ids are present and require an exact headSha match on any run used
+    // to supersede a non-success run (failing closed otherwise).
+    if (runs.some((c) => c.conclusion !== "success")) {
+      if (!runs.every((c) => typeof c.id === "number" && Number.isFinite(c.id)))
+        return no(`required check ${name} is not green`);
       const maxId = runs.reduce(
         (m, c) => Math.max(m, c.id as number),
         Number.NEGATIVE_INFINITY,
       );
-      if (runs.some((c) => c.id === maxId && c.conclusion !== "success"))
+      if (
+        runs.some(
+          (c) =>
+            c.id === maxId &&
+            (c.conclusion !== "success" || c.headSha !== i.headOid),
+        )
+      )
         return no(`required check ${name} is not green`);
-    } else if (runs.some((c) => c.conclusion !== "success")) {
-      return no(`required check ${name} is not green`);
     }
   }
   return {
@@ -563,7 +570,7 @@ function gather(
       status: c.status,
       conclusion: c.conclusion,
       app: String(c.app?.slug ?? ""),
-      ...(typeof c.head_sha === "string" ? { headSha: c.head_sha } : {}),
+      headSha: String(c.head_sha ?? ""),
     }));
   const headAt = String(
     JSON.parse(gh(exec, ["api", `repos/${repo}/git/commits/${oid}`])).committer

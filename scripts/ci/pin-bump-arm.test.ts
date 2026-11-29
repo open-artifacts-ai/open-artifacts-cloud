@@ -403,6 +403,31 @@ describe("decide", () => {
       },
       /pr-title is not green/,
     );
+    // Missing headSha on newer green run cannot supersede a current-head cancellation.
+    left(
+      {
+        required: [...REQUIRED_CHECKS, "pr-title"],
+        checks: [
+          ...green,
+          {
+            id: 141154320137,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            headSha: HEAD,
+          },
+          {
+            id: 141154324250,
+            name: "pr-title",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+          },
+        ],
+      },
+      /pr-title is not green/,
+    );
     // Wrong head_sha on check-run does not satisfy required check.
     left(
       {
@@ -1080,6 +1105,7 @@ const fake = (
       return o.rulesFail ? { code: 1, stdout: "", stderr: "403" } : ok(RULES);
     if (a.includes("/check-runs")) {
       const runs = (o.checks ?? green).map((c) => ({
+        head_sha: HEAD,
         ...c,
         app: { slug: c.app },
       }));
@@ -1199,6 +1225,32 @@ describe("run", () => {
       }),
     );
     expect(r.armed).toEqual([7]);
+
+    const missingSha = go(
+      "arm",
+      fake({
+        checks: [
+          ...green.filter((c) => c.name !== "lint"),
+          {
+            id: 141154320137,
+            name: "lint",
+            status: "completed",
+            conclusion: "cancelled",
+            app: "github-actions",
+            head_sha: HEAD,
+          } as never,
+          {
+            id: 141154324250,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            app: "github-actions",
+            head_sha: undefined,
+          } as never,
+        ],
+      }),
+    );
+    expect(missingSha.armed).toEqual([]);
 
     const wrongSha = go(
       "arm",
