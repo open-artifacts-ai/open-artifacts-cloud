@@ -2969,11 +2969,11 @@ describe("a run with more job logs than one reconcile may read", () => {
       "2026-11-19T20:59:55.6142298Z ##[group]test tests/redline",
       vfail("test/big.test.ts", `case ${n}`),
     ].join("\n");
-  it("takes 2 reconciles, never reads more than 25 logs in one, and loses no sighting", () => {
+  const setup = (readLog = logOf, seedLog = CI_LOG) => {
     const g = liveGh({
       listed: { "ci.yml": [ci1(900)] },
-      jobAt: { 900: NOW - HOUR },
-      log: CI_LOG,
+      jobAt: { 899: NOW - 2 * HOUR, 900: NOW - HOUR },
+      log: seedLog,
     });
     let logs = 0;
     const exec: Exec = (cmd, args) => {
@@ -2994,14 +2994,18 @@ describe("a run with more job logs than one reconcile may read", () => {
       const m = /\/actions\/jobs\/(\d+)\/logs/.exec(a);
       if (m) {
         logs++;
-        return { code: 0, stdout: logOf(Number(m[1]) - 100), stderr: "" };
+        return { code: 0, stdout: readLog(Number(m[1]) - 100), stderr: "" };
       }
       return g.exec(cmd, args);
     };
     const comments = () => g.state().stores.flatMap((st) => st.comments);
+    return { g, exec, comments, logs: () => logs, reset: () => (logs = 0) };
+  };
+  it("takes 2 reconciles, never reads more than 25 logs in one, and loses no sighting", () => {
+    const { g, exec, comments, logs, reset } = setup();
     g.clock.now = NOW;
     const first = reconcile({ exec, repo: "o/cloud", nowMs: NOW });
-    expect(logs).toBe(RECONCILE_LOGS);
+    expect(logs()).toBe(RECONCILE_LOGS);
     expect(first.tracked).toEqual([]);
     expect(first.left).toBe(1);
     expect(first.notes).toContain(
@@ -3010,20 +3014,55 @@ describe("a run with more job logs than one reconcile may read", () => {
     // The 25 read are recorded at once; the run is not marked yet.
     expect(parseStore(comments()).size).toBe(RECONCILE_LOGS);
     expect([...storedRuns(comments())]).toEqual([]);
-    logs = 0;
+    reset();
     g.clock.now = NOW + HOUR;
     const second = reconcile({ exec, repo: "o/cloud", nowMs: NOW + HOUR });
-    expect(logs).toBe(JOBS - RECONCILE_LOGS);
+    expect(logs()).toBe(JOBS - RECONCILE_LOGS);
     expect(second.tracked.map((t) => t.run.runId)).toEqual([900]);
     const seen = parseStore(comments());
     expect(seen.size).toBe(JOBS);
     expect([...seen.values()].every((x) => x.length === 1)).toBe(true);
     expect([...storedRuns(comments())]).toEqual(["900/2"]);
     // Done: a later reconcile reads none of its logs.
-    logs = 0;
+    reset();
     g.clock.now = NOW + 2 * HOUR;
     reconcile({ exec, repo: "o/cloud", nowMs: NOW + 2 * HOUR });
-    expect(logs).toBe(0);
+    expect(logs()).toBe(0);
+  });
+  it("files one summary when three tests qualify in each part", () => {
+    const seed = Array.from({ length: 6 }, (_, i) => logOf(i)).join("\n");
+    const { g, exec } = setup(
+      (i) => logOf(i < RECONCILE_LOGS ? i % 3 : 3 + (i % 3)),
+      seed,
+    );
+    track({
+      exec: g.exec,
+      run: { ...run, workflow: "CI", runId: 899 },
+      nowMs: NOW,
+    });
+    const filings = () => g.state().flaky;
+    reconcile({ exec, repo: "o/cloud", nowMs: NOW });
+    expect(filings()).toHaveLength(0);
+    reconcile({ exec, repo: "o/cloud", nowMs: NOW + HOUR });
+    expect(filings()).toHaveLength(1);
+    const body = filings()[0]?.body;
+    for (let i = 0; i < 6; i++) expect(body).toContain(`case ${i}`);
+    expect(body).toContain("/899/");
+    expect(body).toContain("/900/");
+  });
+
+  it("marks a duplicate-only final part and skips its logs on the next event", () => {
+    const { g, exec, logs, reset } = setup(() => logOf(0));
+    for (const expected of [RECONCILE_LOGS, JOBS - RECONCILE_LOGS, 0]) {
+      reset();
+      reconcile({ exec, repo: "o/cloud", nowMs: NOW });
+      expect(logs()).toBe(expected);
+    }
+    const comments = g.state().stores.flatMap((st) => st.comments);
+    expect([...parseStore(comments).values()].flat()).toHaveLength(1);
+    expect(comments.filter((c) => storedRuns([c]).has("900/2"))).toHaveLength(
+      1,
+    );
   });
 });
 

@@ -672,6 +672,7 @@ export function collect(
   /** The tests found in the jobs read this time. */
   found: Found[];
   notes: string[];
+  earliest?: number;
   /** Set when it stopped part way: every job read so far. */
   partial?: Progress;
   /** Why it stopped part way, when a read failed (else canRead stopped it). */
@@ -682,6 +683,7 @@ export function collect(
     gh(exec, ["api", `${base}/attempts/${run.attempt}`]),
   ) as Attempt;
   const found: Found[] = [];
+  let earliest: number | undefined;
   const read = new Set(resume?.jobs ?? []);
   const notes: string[] = [];
   const partial = (): Progress => ({ jobs: [...read] });
@@ -696,7 +698,7 @@ export function collect(
     // still recorded, and a retry resumes at the read that failed.
     return { found, notes, partial: partial(), error: e as Error };
   }
-  return { found, notes };
+  return { found, notes, earliest };
 
   /** Reads one earlier attempt; true when canRead stopped it. */
   function readAttempt(a: number): boolean {
@@ -712,6 +714,8 @@ export function collect(
       FAILED.has(j.conclusion ?? ""),
     );
     for (const j of jobs) {
+      if (j.completed_at)
+        earliest = Math.min(earliest ?? Infinity, Date.parse(j.completed_at));
       if (read.has(j.id)) continue;
       if (!canRead()) return true;
       const fs = parseJob(run.workflow, j.name, jobLog(exec, run.repo, j.id));
@@ -1234,6 +1238,60 @@ function markNoTest(
   return { done: [], notes };
 }
 
+// Save the test identities separately from the compact job cursor. Base64 keeps
+// arbitrary log text inert. Numbered pieces bound even a single very long title.
+function filingParts(run: RunInfo, rows: Found[]): string[] {
+  const data = Buffer.from(JSON.stringify(rows)).toString("base64");
+  const batch = createHash("sha256").update(data).digest("hex");
+  const pieces = data.match(/.{1,48000}/g) ?? [];
+  return pieces.map((piece, index) => {
+    const field = `${run.runId}/${run.attempt} ${batch} ${index}/${pieces.length} ${piece}`;
+    return `Tests from a partial read, saved for filing when the run finishes.\n\n${markerBlock([["filing", field]])}`;
+  });
+}
+
+function earlierTests(run: RunInfo, parts: string[]): Found[] {
+  const batches = new Map<
+    string,
+    { count: number; pieces: Map<number, string> }
+  >();
+  for (const part of parts) {
+    const [key, batch, position, piece] = part.split(" ");
+    if (key !== `${run.runId}/${run.attempt}` || !batch || !position || !piece)
+      continue;
+    const [index, count] = position.split("/").map(Number);
+    if (
+      index === undefined ||
+      count === undefined ||
+      index < 0 ||
+      index >= count
+    )
+      continue;
+    const group = batches.get(batch) ?? {
+      count,
+      pieces: new Map<number, string>(),
+    };
+    group.pieces.set(index, piece);
+    batches.set(batch, group);
+  }
+  const rows: Found[] = [];
+  for (const [batch, group] of batches) {
+    // An interruption before the last piece leaves the job cursor unchanged.
+    if (group.pieces.size !== group.count) continue;
+    const data = [...group.pieces]
+      .sort(([a], [b]) => a - b)
+      .map(([, piece]) => piece)
+      .join("");
+    if (createHash("sha256").update(data).digest("hex") !== batch)
+      throw new Error("Invalid partial filing data");
+    for (const row of JSON.parse(
+      Buffer.from(data, "base64").toString(),
+    ) as Found[])
+      rows.push(row);
+  }
+  return rows;
+}
+
 export function track(o: {
   exec: Exec;
   run: RunInfo;
@@ -1246,19 +1304,19 @@ export function track(o: {
   done: Done[];
   notes: string[];
   /**
-   * Stopped by canRead part way: what it read is recorded (and filed), and
+   * Stopped by canRead part way: what it read is recorded, and
    * the run is not marked yet; save this and resume later.
    */
   partial?: Progress;
 } {
   const got = collect(o.exec, o.run, o.resume, o.canRead);
-  // A run read in parts records (and files) each part's sightings as it is
+  // A run read in parts records each part's sightings as it is
   // read, deduped by run and test like any sighting; it is marked only once
   // every job is read. A part that found nothing writes nothing.
   const whole = !got.partial;
   const r =
     whole || got.found.length
-      ? trackFound(o, got.found, got.notes, whole)
+      ? trackFound(o, got.found, got.notes, whole, got.earliest)
       : { done: [], notes: got.notes };
   if (got.error && got.partial)
     throw new PartialError(got.error.message, got.partial);
@@ -1267,13 +1325,14 @@ export function track(o: {
 
 /** Records and files the tests found; marks the run only when it is whole. */
 function trackFound(
-  o: { exec: Exec; run: RunInfo; nowMs: number },
+  o: { exec: Exec; run: RunInfo; nowMs: number; resume?: Progress },
   found: Found[],
   notes: string[],
   whole: boolean,
+  earliest?: number,
 ): { done: Done[]; notes: string[] } {
   const { exec, run } = o;
-  if (!found.length) return markNoTest(exec, run, o.nowMs, notes);
+  if (!found.length && !o.resume) return markNoTest(exec, run, o.nowMs, notes);
   ensureLabel(
     exec,
     run.repo,
@@ -1289,12 +1348,16 @@ function trackFound(
     "The flaky tracker's record of tests that failed and then passed",
   );
   const done: Done[] = [];
-  const tests = firstSightings(found);
+  let tests = firstSightings(found);
   // The store is read from WINDOW_DAYS before this run's earliest failure,
   // not before now: a run tracked days late still sees the sightings it
   // pairs with (plan() judges by the failures' own times).
   const fromMs =
-    Math.min(o.nowMs, ...tests.map((t) => Date.parse(t.sighting.at))) -
+    Math.min(
+      o.nowMs,
+      earliest ?? o.nowMs,
+      ...tests.map((t) => Date.parse(t.sighting.at)),
+    ) -
     WINDOW_DAYS * DAY_MS;
   // Record first, every sighting: one is kept even when an issue write below
   // fails, and a rerun of the tracker finds this run in the store and adds
@@ -1304,24 +1367,16 @@ function trackFound(
   const comments = storeCommentsIn(exec, run.repo, store.read, o.nowMs, fromMs);
   const stored = parseStore(comments);
   const marked = storedRuns(comments).has(`${run.runId}/${run.attempt}`);
+  if (whole && o.resume) {
+    const parts = comments
+      .filter((c) => c.user === STORE_AUTHOR)
+      .flatMap((c) => readMarkers(c.body)?.get("filing") ?? []);
+    tests = firstSightings([...earlierTests(run, parts), ...tests]);
+  }
   const fresh = tests.filter(
     (t) =>
       !(stored.get(keyOf(t.f.id)) ?? []).some((s) => s.run === t.sighting.run),
   );
-  // Tracker runs are serialized per repo (cloud-flaky-tracker.yml), so one list of
-  // the open issues holds for the whole run.
-  const open = listOpen(exec, run.repo);
-  const actions = tests.map((t) =>
-    plan({ ...t, stored: stored.get(keyOf(t.f.id)) ?? [] }, open),
-  );
-  const filing = actions.filter(
-    (a): a is Filing => a.kind === "create" || a.kind === "bump",
-  );
-  // The run marker says "this run is fully handled": the reconcile skips a
-  // marked run. With nothing to file it rides on the last store part. With
-  // filings it is written last (finish), so a failed create or bump leaves the
-  // run unmarked and the next run's reconcile tracks it again; its sightings are
-  // already stored, so nothing is stored twice, and plan() sees them.
   const post = (body: string) =>
     gh(
       exec,
@@ -1336,12 +1391,30 @@ function trackFound(
       ],
       { write: true },
     );
+  if (!whole) {
+    for (const body of storeComments(run, fresh, false)) post(body);
+    for (const body of filingParts(run, tests)) post(body);
+    return { done, notes };
+  }
+  // Tracker runs are serialized per repo (cloud-flaky-tracker.yml), so one list of
+  // the open issues holds for the whole run.
+  const open = listOpen(exec, run.repo);
+  const actions = tests.map((t) =>
+    plan({ ...t, stored: stored.get(keyOf(t.f.id)) ?? [] }, open),
+  );
+  const filing = actions.filter(
+    (a): a is Filing => a.kind === "create" || a.kind === "bump",
+  );
+  // The run marker says "this run is fully handled": the reconcile skips a
+  // marked run. With nothing to file it rides on the last store part. With
+  // filings it is written last (finish), so a failed create or bump leaves the
+  // run unmarked and the next run's reconcile tracks it again; its sightings are
+  // already stored, so nothing is stored twice, and plan() sees them.
   const finish = () => {
-    if (!marked && filing.length && whole) post(runDoneComment(run));
+    if (!marked && (filing.length || !fresh.length)) post(runDoneComment(run));
     return { done, notes };
   };
-  for (const body of storeComments(run, fresh, !filing.length && whole))
-    post(body);
+  for (const body of storeComments(run, fresh, !filing.length)) post(body);
   const summarize = filing.length > MAX_ISSUES_PER_RUN;
   for (const a of actions) {
     if (a.kind === "record") {
@@ -2088,7 +2161,7 @@ export function pendingFailedAt(
 
 /**
  * A run read in parts: the jobs whose logs were read, and whose sightings are
- * recorded (and filed) already.
+ * recorded already.
  */
 export type Progress = { jobs: number[] };
 
