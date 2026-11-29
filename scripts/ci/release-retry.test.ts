@@ -1,4 +1,5 @@
 // cloud #264: a failed release-chain run has its failed jobs rerun, at most twice, one layer only.
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -175,5 +176,142 @@ describe("release-retry", () => {
     expect(rerun?.run).toMatch(/sleep 30; else sleep 120/);
     for (const s of steps) expect(s.run ?? "").not.toMatch(/--job/);
     expect(job["timeout-minutes"]).toBeGreaterThanOrEqual(3);
+  });
+
+  // Leo, 2026-11-26 18:44:02Z: "Yes, keep only 'gave up'". When the last
+  // allowed attempt fails, one comment on #428, on that event only.
+  it("attempt 3 failed: one 'gave up' comment on #428 with the default token, for the same runs the retry covers", () => {
+    const job = wf.jobs.gave_up;
+    const cond = String(job.if);
+    for (const c of [
+      "github.event.workflow_run.conclusion == 'failure'",
+      "github.event.workflow_run.run_attempt == 3",
+      "github.event.workflow_run.head_branch == 'main'",
+      "!contains(github.event.workflow_run.display_title, '(dry run)')",
+      "github.event.workflow_run.event != 'workflow_dispatch'",
+      "contains(github.event.workflow_run.display_title, ' [sc')",
+      "contains(github.event.workflow_run.display_title, ' [p')",
+      "contains(github.event.workflow_run.display_title, ' [c')",
+    ])
+      expect(cond).toContain(c);
+    expect(cond).not.toContain("run_attempt <= 2");
+    // The retry job never runs on attempt 3, so the two never both act.
+    expect(String(wf.jobs.retry.if)).toContain("run_attempt <= 2");
+    expect(job.permissions).toEqual({ issues: "write" });
+    expect(job).not.toHaveProperty("environment");
+    const steps = job.steps as Step[];
+    expect(steps).toHaveLength(1);
+    const s = steps[0] as Step;
+    expect(s.env?.GH_TOKEN).toBe("${{ github.token }}");
+    // No rerun, no wait, no checkout: it only says so.
+    expect(s.run).not.toMatch(/gh run rerun|sleep/);
+    expect(s.uses).toBeUndefined();
+    // The event's own fields, through env, never interpolated into the script.
+    expect(s.env).toMatchObject({
+      RUN_ID: "${{ github.event.workflow_run.id }}",
+      CREATED_AT: "${{ github.event.workflow_run.created_at }}",
+      URL: "${{ github.event.workflow_run.html_url }}",
+      NAME: "${{ github.event.workflow_run.name }}",
+      TITLE: "${{ github.event.workflow_run.display_title }}",
+    });
+    expect(s.run).not.toContain("${{");
+    // Which runs: the retry's own filter, at attempt 3.
+    const gaveUp = (r: {
+      conclusion: string;
+      attempt: number;
+      event: string;
+      title: string;
+      branch?: string;
+    }) =>
+      r.conclusion === "failure" &&
+      r.attempt === 3 &&
+      (r.branch ?? "main") === "main" &&
+      !r.title.toLowerCase().includes("(dry run)") &&
+      (r.event !== "workflow_dispatch" ||
+        [" [sc", " [p", " [c"].some((m) => r.title.toLowerCase().includes(m)));
+    const third = { conclusion: "failure", attempt: 3 };
+    expect(gaveUp({ ...third, event: "push", title: "hosted-release" })).toBe(
+      true,
+    );
+    expect(
+      gaveUp({
+        ...third,
+        event: "workflow_dispatch",
+        title: "deploy-hosted-platform prod v0.252.0 [c45839289083-1]",
+      }),
+    ).toBe(true);
+    expect(
+      gaveUp({ ...third, attempt: 2, event: "push", title: "hosted-release" }),
+    ).toBe(false);
+    expect(
+      gaveUp({
+        ...third,
+        conclusion: "success",
+        event: "push",
+        title: "hosted-release",
+      }),
+    ).toBe(false);
+    expect(
+      gaveUp({
+        ...third,
+        event: "workflow_dispatch",
+        title: "deploy-hosted-platform prod v0.252.0",
+      }),
+    ).toBe(false);
+  });
+  it("posts once per exhausted source run across redelivery and refuses to post after a failed lookup", () => {
+    const step = wf.jobs.gave_up.steps[0];
+    expect(wf.concurrency).toEqual({
+      group: "release-retry-${{ github.event.workflow_run.id }}",
+      "cancel-in-progress": false,
+    });
+    let comments: { id: number; body: string; user: { login: string } }[] = [];
+    function deliver(id: string, lookupStatus = 0) {
+      return spawnSync(
+        "bash",
+        [
+          "-c",
+          `
+        gh() {
+          case "$1" in
+            api)
+              [[ "$*" == *"repos/org/repo/issues/428/comments"* && "$*" == *"--paginate"* ]] || return 1
+              printf '%s\\n' "$COMMENTS"
+              return "$LOOKUP_STATUS" ;;
+            issue)
+              [[ "$1 $2 $3 $4 $5 $6" == "issue comment 428 --repo org/repo --body" ]] || return 1
+              printf '%s' "$7" ;;
+            *) return 1 ;;
+          esac
+        }
+        ${step.run}`,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            COMMENTS: JSON.stringify(comments),
+            LOOKUP_STATUS: String(lookupStatus),
+            RUN_ID: id,
+            CREATED_AT: "2026-11-26T18:00:00Z",
+            URL: `https://github.com/org/repo/actions/runs/${id}`,
+            REPO: "org/repo",
+            NAME: "hosted-release",
+            TITLE: "release v1.0.0",
+          },
+        },
+      );
+    }
+    const first = deliver("123");
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain(
+      "Gave up: hosted-release (release v1.0.0) failed on attempt 3, https://github.com/org/repo/actions/runs/123.",
+    );
+    comments = [
+      { id: 1, body: first.stdout, user: { login: "github-actions[bot]" } },
+    ];
+    expect(deliver("123")).toMatchObject({ status: 0, stdout: "" });
+    expect(deliver("124").stdout).toContain("actions/runs/124");
+    expect(deliver("125", 42)).toMatchObject({ status: 42, stdout: "" });
   });
 });

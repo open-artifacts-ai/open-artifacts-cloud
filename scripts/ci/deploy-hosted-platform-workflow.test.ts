@@ -330,12 +330,8 @@ describe("deploy-hosted-platform.yml", () => {
       i("Resolve the resource ids") - 1,
     );
     // The Email Sending check (#967) is the last gate before the deploy.
-    // Between it and the ids: only the read-only late fleet finish (#264).
     expect(i("Resolve the resource ids")).toBe(
-      i("Read the fleet finish of earlier releases") - 1,
-    );
-    expect(i("Read the fleet finish of earlier releases")).toBe(
-      i("The senders' domain is onboarded in Email Sending") - 2,
+      i("The senders' domain is onboarded in Email Sending") - 1,
     );
     expect(i("The senders' domain is onboarded in Email Sending")).toBe(
       i("Deploy and verify") - 1,
@@ -409,7 +405,6 @@ describe("deploy-hosted-platform.yml", () => {
       "The deploy token is the Environment's",
       "The tag is newer than prod's",
       "Resolve the resource ids",
-      "Read the fleet finish of earlier releases",
       "The senders' domain is onboarded in Email Sending",
       "Deploy and verify",
       "Zones",
@@ -1111,7 +1106,7 @@ describe("deploy-hosted-platform.yml", () => {
 
   // cloud #264, Leo's pick "No, the next deploy is enough" (2026-11-26): no
   // run waits for its own rollout's finish, so none holds hosted-platform-prod
-  // polling D1. The next prod run records it (below).
+  // polling D1.
   it("no step waits for the fleet's done mark: no fleet-done read, no Fleet done step", () => {
     expect(
       steps.find(
@@ -1121,39 +1116,8 @@ describe("deploy-hosted-platform.yml", () => {
     expect(steps.find((st) => st.name === "Fleet done")).toBeUndefined();
     expect(text).not.toMatch(/platform-db\.ts fleet-done "/);
     expect(text).not.toContain("steps.fleet_done");
-  });
-
-  // Every rollout's finish, even one after the next run's read (the Prover's
-  // case): every prod run, before deploying, reads every mark still held, so
-  // the first run after the finish records it.
-  it("a late fleet finish: every prod run reads every fleet_done mark still held, before deploying, and records them by name", () => {
-    const rd = named("Read the fleet finish of earlier releases");
-    const i = (n: string) => steps.indexOf(named(n));
-    const rec = steps.find((st) =>
-      String(st.name).startsWith("Fleet done of earlier releases"),
-    ) as Record<string, any>;
-    expect(rec.name).toBe(
-      "Fleet done of earlier releases (${{ steps.prev_fleet.outputs.list }})",
-    );
-    expect(rd.id).toBe("prev_fleet");
-    expect(i(rd.name)).toBeGreaterThan(i("Resolve the resource ids"));
-    expect(steps.indexOf(rec)).toBe(i(rd.name) + 1);
-    expect(steps.indexOf(rec)).toBeLessThan(i("Deploy and verify"));
-    expect(rd["continue-on-error"]).toBe(true);
-    expect(rd["timeout-minutes"]).toBeLessThanOrEqual(2);
-    expect(rd.env).toEqual({
-      CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
-    });
-    // Every mark, not one tag's: no lookup of the release it replaces.
-    expect(rd.run).toContain(
-      "node --experimental-strip-types --no-warnings scripts/ops/platform-db.ts fleet-done-all prod",
-    );
-    expect(rd.run).not.toContain("worker-tag.sh");
-    expect(evalIf(rd, { env: "prod", targets: FULL })).toBe(true);
-    expect(evalIf(rd, { env: "staging", targets: FULL })).toBe(false);
-    expect(evalIf(rd, { env: "prod", targets: "zones" })).toBe(false);
-    expect(rec.if).toBe("${{ steps.prev_fleet.outputs.list != '' }}");
-    expect(JSON.stringify(rec)).not.toContain("secrets.");
+    expect(text).not.toContain("fleet-done-all");
+    expect(text).not.toContain("steps.prev_fleet");
   });
 
   it("prod verify_only with the full list runs both staging gates before the mark; partial verify_only runs neither gate nor mark; other runs unchanged", () => {
