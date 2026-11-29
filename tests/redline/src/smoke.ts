@@ -148,11 +148,11 @@ export const SMOKE_ROWS: readonly SmokeRow[] = [
   {
     page: "A staging robot token is refused by prod's admin MCP",
     where:
-      "Outside the live staging smoke; offline coverage needs independent review",
+      "Offline production-configured Worker (apps/provisioning/test/mcp-oidc.test.ts)",
   },
   {
     page: "The install inventory refuses the wrong tokens and accepts the right one",
-    where: sc[3],
+    where: `${sc[3]} (staging); apps/inventory/test/oidc.test.ts (production configuration)`,
   },
   {
     page: "The admin AI connection's sign-in setup documents name the right addresses",
