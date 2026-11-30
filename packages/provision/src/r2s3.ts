@@ -22,8 +22,13 @@ export interface R2Credentials {
 export const r2S3Origin = (accountId: string) =>
   `https://${accountId}.r2.cloudflarestorage.com`;
 
-/** The keys the S3 client touches: release objects, the floor, and probe keys. */
+/** The keys the S3 client touches: release objects, the floor, per-version locks, and probe keys. */
 const PROBE_KEY = /^probe\/[0-9a-f]{32}$/;
+const LOCK_KEY = /^locks\/releases\/([A-Za-z0-9._~@+-]+)$/;
+const lockKey = (key: string) => {
+  const m = LOCK_KEY.exec(key);
+  return m !== null && m[1] !== "." && m[1] !== "..";
+};
 const releaseKey = (key: string) =>
   key.length <= 1024 &&
   key.startsWith("releases/") &&
@@ -65,6 +70,10 @@ export interface R2Releases {
 export const STAGED_KEY =
   /^releases\/\d{1,6}\.\d{1,6}\.\d{1,6}\/release\/(?!record\.sig\.json$).+$/;
 
+/** True iff `key` is a valid staged release object that `deleteStaged` will accept. */
+export const isStagedReleaseKey = (key: string): boolean =>
+  typeof key === "string" && STAGED_KEY.test(key) && releaseKey(key);
+
 const sha256Hex = (b: Uint8Array) =>
   createHash("sha256").update(b).digest("hex");
 const etagOf = (h: Headers) =>
@@ -97,9 +106,12 @@ export function r2S3Client(o: {
     o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
 
   const pathOf = (key: string) => {
-    if (typeof key !== "string" || !(releaseKey(key) || PROBE_KEY.test(key)))
+    if (
+      typeof key !== "string" ||
+      !(releaseKey(key) || PROBE_KEY.test(key) || lockKey(key))
+    )
       throw new Error(
-        "R2 S3 calls are for release keys (releases/...) and probe keys only",
+        "R2 S3 calls are for release keys (releases/...), lock keys and probe keys only",
       );
     return `/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
   };
@@ -212,7 +224,7 @@ export function r2S3Client(o: {
       await call("DELETE", key, {}, [404]);
     },
     async deleteStaged(key) {
-      if (typeof key !== "string" || !STAGED_KEY.test(key) || !releaseKey(key))
+      if (!isStagedReleaseKey(key))
         throw new Error(
           "deleteStaged only deletes a staged release object (releases/<version>/release/<file>, never the record)",
         );

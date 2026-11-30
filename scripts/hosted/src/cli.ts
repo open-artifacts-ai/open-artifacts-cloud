@@ -772,6 +772,7 @@ async function run(
               tar: d.readFile(`${base}.tar`),
               sig: d.readFile(`${base}.sig.json`),
             },
+            ...(d.now ? { now: d.now } : {}),
           });
           c.emit({
             step: "publish",
@@ -797,7 +798,13 @@ async function run(
       const version = (f.tag as string).slice(1);
       const r2 = s3();
       await probeR2Conditionals(r2, env);
-      const r = await cleanPartialRelease({ cf, r2, env, version });
+      const r = await cleanPartialRelease({
+        cf,
+        r2,
+        env,
+        version,
+        ...(d.now ? { now: d.now } : {}),
+      });
       return { ok: true, data: r };
     }
   }

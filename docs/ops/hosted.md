@@ -793,14 +793,14 @@ The squash message is the PR body (repo setting). GitHub appends a `---------` l
 
 `hosted-publish.yml` writes `record.sig.json` last and no longer runs a bucket-wide prune. If an ordinary `publish-prod` run is interrupted before writing `record.sig.json` — or a leftover pre-cutover `stage-prod` upload remained — and a newer version later ships, the hourly `prodclean-monitor.yml` and nightly `redline-nightly.yml` full audits fail `release_dirty` until that partial tag is reconciled:
 
-1. **Identify the tag.** Read the `prodclean` detail in the prod inventory / Admin UI (or `prod-inspect` workflow): `prodClean` reports `release <version>: no record.sig.json and not newer than every recorded version`.
-2. **Confirm no `hosted-publish` run for `v<version>` is in flight**, then reconcile:
+1. **Identify the tag.** Read the `prodclean_failed` alert email sent by the scheduler (from `prodclean_reports.detail`, see `apps/scheduler/src/provapi/alerts.ts`) or the failing nightly `redline-nightly.yml` `guard` case: `prodClean` reports `release <version>: no record.sig.json and not newer than every recorded version`.
+2. **Reconcile the tag.** Both `publish-release` and `clean-partial` acquire the same per-version R2 atomic lock (`locks/releases/<version>`), so an overlapping publish retry is refused cleanly rather than racing on the tag's files:
    - If `v<version>` passed staging red-line and should finish publishing, dispatch `hosted-publish.yml` (`env=prod`, `tag=v<version>`); `publishRelease` resumes byte-identical files and writes `record.sig.json`.
    - If `v<version>` is abandoned (interrupted regular publish superseded by a newer tag, or pre-cutover `stage-prod` leftover), remove only that tag's record-less files from a laptop:
      ```bash
      CLOUDFLARE_ACCOUNT_ID=<prod-account-id> pnpm -s --filter @oa/hosted start clean-partial --env prod --tag v<version>
      ```
-     `clean-partial` lists only `releases/<version>/` (never `releases/`), refuses if `record.sig.json` or any non-`release/` key is present, re-checks `record.sig.json` via `HEAD` before deleting via `r2.deleteStaged`, and writes `cli.clean-partial.start`/`.done` to `hosted_audit`.
+     `clean-partial` holds `locks/releases/<version>`, lists only `releases/<version>/` (never `releases/`), validates every key with `isStagedReleaseKey` before any delete (refusing `record.sig.json`, non-`release/` keys, directory markers, or malformed keys), re-checks `record.sig.json` and the lock before deleting via `r2.deleteStaged`, and writes `cli.clean-partial.start`/`.done` to `hosted_audit`.
 3. **Verify.** Rerun `prodclean-monitor.yml` (or nightly `redline-nightly.yml`) and confirm `prod-clean: pass`.
 - `CLOUDFLARE_ACCOUNT_ID` must be the hosted account id; it also names the S3 endpoint.
 - Audit: every command writes `cli.<command>.start` before it acts and `cli.<command>.done` or `.failed` after, with `actor` set to `git config user.email` (or the CI run URL).
