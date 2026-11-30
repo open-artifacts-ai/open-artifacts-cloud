@@ -477,6 +477,55 @@ describe("platform-db.ts", () => {
     expect(writes(old)).toEqual([]);
   });
 
+  it("fast-path: already-migrated database runs one shape pass (single objects/tracker read, one PRAGMA table_info per table), caps peak in-flight D1 calls <= 8, and still catches drift (#644)", async () => {
+    const done = fakeDb();
+    expect((await go(done)).err).toBe("");
+    done.calls.length = 0;
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const origAll = done.db.all;
+    done.db.all = async (sql, params) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      // Yield a microtask so concurrent calls overlap without timers/sleeps.
+      await Promise.resolve();
+      try {
+        return await origAll(sql, params);
+      } finally {
+        inFlight--;
+      }
+    };
+    const ok = await go(done);
+    expect(ok.err).toBe("");
+    expect(writes(done)).toEqual([]);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
+    const sqls = done.calls;
+    expect(
+      sqls.filter((s) =>
+        s.includes("SELECT type, name, tbl_name FROM sqlite_master"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      sqls.filter((s) =>
+        s.includes("SELECT name, sha256 FROM platform_migrations"),
+      ),
+    ).toHaveLength(1);
+    const tableInfoCalls = sqls.filter((s) =>
+      s.startsWith("PRAGMA table_info("),
+    );
+    expect(new Set(tableInfoCalls).size).toBe(tableInfoCalls.length);
+
+    // Drift on an already-migrated database is still refused.
+    done.sqlite.exec("ALTER TABLE jobs ADD COLUMN drift_col TEXT");
+    const drifted = await go(done);
+    expect(drifted.ok).toBe(false);
+    expect(drifted.err).toContain(
+      "the live schema differs from the migrations",
+    );
+    expect(drifted.err).toContain("jobs has columns");
+  });
+
   it("fails the read-back when an object is gone after the run", async () => {
     const f = fakeDb();
     const real = f.db.exec;
