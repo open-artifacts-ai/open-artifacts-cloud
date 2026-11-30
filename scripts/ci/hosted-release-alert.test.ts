@@ -20,9 +20,12 @@ describe("hosted-release-alert.yml", () => {
   const steps: any[] = w.jobs.report.steps;
   const step = steps[0];
 
-  it("watches hosted-release on main, completed runs only", () => {
+  it("watches hosted-release and cloud-release-stage on main, completed runs only", () => {
     expect(triggers(w)).toEqual(["workflow_run"]);
-    expect(w.on.workflow_run.workflows).toEqual(["hosted-release"]);
+    expect(w.on.workflow_run.workflows).toEqual([
+      "hosted-release",
+      "cloud-release-stage",
+    ]);
     expect(w.on.workflow_run.types).toEqual(["completed"]);
     expect(w.on.workflow_run.branches).toEqual(["main"]);
   });
@@ -89,11 +92,16 @@ if [ "$1 $2" = "issue list" ]; then [ -z "$STUB_FAIL" ] || exit 1; printf '%s' "
   };
 
   it("a dry run counts as nothing, red or green", () => {
-    for (const c of ["failure", "success"]) {
-      const r = alert(c, [issue(7)], "hosted-release (dry run)");
-      expect(r.code).toBe(0);
-      expect(r.writes).toEqual([]);
-      expect(r.out).toContain("dry run");
+    for (const title of [
+      "hosted-release (dry run)",
+      "cloud-release-stage (dry run)",
+    ]) {
+      for (const c of ["failure", "success"]) {
+        const r = alert(c, [issue(7)], title);
+        expect(r.code).toBe(0);
+        expect(r.writes).toEqual([]);
+        expect(r.out).toContain("dry run");
+      }
     }
   });
   it("lists open blocker issues with the exact arguments, once", () => {

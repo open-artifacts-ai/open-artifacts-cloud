@@ -71,6 +71,7 @@ const gateAnswer = (g: GateWorld = {}, path = "") => {
   if (status === "queued" || status === "in_progress")
     return out((g.busy ?? []).includes(wf ?? "") ? 1 : 0);
   if (status === "success") {
+    if (wf === "cloud-release-prod.yml") return out({ n: 0, r: [] });
     const t = g.deployed ?? ON_PROD;
     return out({ n: t.length, t });
   }
@@ -806,6 +807,8 @@ describe("pin-bump.yml", () => {
           if (a.includes("/runs?status=")) {
             if (a.includes("--jq .total_count"))
               return { code: 0, stdout: "0\n", stderr: "" };
+            if (a.includes("cloud-release-prod.yml"))
+              return { code: 0, stdout: '{"n":0,"r":[]}', stderr: "" };
             if (a.includes("display_title | select"))
               return { code: 0, stdout: '{"n":0,"t":[]}', stderr: "" };
             return { code: 0, stdout: "[]", stderr: "" };

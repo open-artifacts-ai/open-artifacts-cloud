@@ -28,7 +28,7 @@ name: hosted-release-alert
 
 on:
   workflow_run:
-    workflows: [hosted-release]
+    workflows: [hosted-release, cloud-release-stage]
     types: [completed]
     branches: [main]
 

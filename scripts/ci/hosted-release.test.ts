@@ -385,9 +385,8 @@ describe("hosted-release.yml (the cloud repo's hosted release)", () => {
     expect(jobs["hosted-built"].permissions).toEqual({});
   });
 
-  it("runs on a push to main that changes PUBLIC_PIN, and on dispatch with dry_run defaulting to true", () => {
-    expect(Object.keys(hr.on)).toEqual(["push", "workflow_dispatch"]);
-    expect(hr.on.push).toEqual({ branches: ["main"], paths: ["PUBLIC_PIN"] });
+  it("runs on dispatch with dry_run defaulting to true (push moved to cloud-release-stage.yml in #642)", () => {
+    expect(Object.keys(hr.on)).toEqual(["workflow_dispatch"]);
     const input = hr.on.workflow_dispatch.inputs;
     expect(Object.keys(input)).toEqual(["dry_run"]);
     expect(input.dry_run.type).toBe("boolean");
@@ -509,12 +508,12 @@ describe("hosted-release.yml (the cloud repo's hosted release)", () => {
   });
 
   it("the mirror checks the public release before any tag", () => {
-    const run = runOf(allSteps("mirror"));
+    const run = runOf(allSteps("mirror")).replace(/^\s*#.*$/gm, "");
     expect(run).toContain("prerelease");
     expect(run).toContain("compare/$main_sha...$PUB_SHA");
     expect(run).toContain("release-please.yml/runs");
-    for (const j of ["release-please", "verify-release"])
-      expect(run).toContain(j);
+    expect(run).toContain("release-please");
+    expect(run).not.toContain("verify-release");
     expect(run).toContain("package.json?ref=$PUB_SHA");
     // The tag it creates is this repo's commit, which must be main's head.
     expect(run).toContain('[ "$main_sha" = "$SHA" ]');

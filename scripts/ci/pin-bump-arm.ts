@@ -345,16 +345,20 @@ export function decide(i: Input): Decision {
   };
 }
 
-/** Workflows that must be idle before a bump is armed (#309). */
+/** Workflows that must be idle before a bump is armed (#309, #642). */
 export const GATE_WORKFLOWS = [
   "hosted-publish.yml",
   "staging-release-chain.yml",
   "deploy-hosted-platform.yml",
   "redline-staging.yml",
   "prod-release-chain.yml",
+  "cloud-release-stage.yml",
+  "cloud-release-prod.yml",
 ];
 export const PROD_DEPLOY_WORKFLOW = "deploy-hosted-platform.yml";
 export const PROD_TITLE = "deploy-hosted-platform prod ";
+export const CLOUD_PROD_WORKFLOW = "cloud-release-prod.yml";
+export const CLOUD_PROD_TITLE = "cloud-release-prod redline-staging ";
 /** Pages of 100 successful dispatched deploy runs to look through for the pin's prod deploy. */
 export const DEPLOY_PAGES = 5;
 export const GATE_WORKFLOW = "redline-staging.yml";
@@ -383,6 +387,13 @@ export function isChainProdDeploy(title: string, tag: string): boolean {
   return (
     title.startsWith(head) && /^c\d+-\d+\]$/.test(title.slice(head.length))
   );
+}
+/**
+ * A full prod deploy of `tag` via cloud-release-prod.yml (#642): its run-name
+ * on a green redline-staging workflow_run is `cloud-release-prod redline-staging vX.Y.Z`.
+ */
+export function isCloudProdDeploy(title: string, tag: string): boolean {
+  return title === `${CLOUD_PROD_TITLE}${tag}`;
 }
 export type Gate = {
   /** Gate workflows with a queued or in_progress run. */
@@ -722,10 +733,44 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
       if (!Number.isInteger(n)) throw new Error(`no count for ${wf} ${status}`);
       if (n > 0 && !busy.includes(wf)) busy.push(wf);
     }
-  // The API cannot filter by title, so page through the successful dispatched runs
-  // (--jq keeps each page small) until main's pin tag shows up, up to a cap. Not
-  // found within the cap means not deployed (fail closed).
+  // The API cannot filter by title, so page through successful runs
+  // (--jq keeps each page small) until main's pin tag shows up, up to a cap.
+  // Check cloud-release-prod.yml first (verifying publish-and-deploy-prod
+  // succeeded so a skipped run when PROD_RELEASE_CHAIN != 'on' never counts),
+  // then fall back to legacy deploy-hosted-platform.yml chain runs.
   let prodDeployed = false;
+  for (let page = 1; page <= DEPLOY_PAGES && !prodDeployed; page++) {
+    const r = JSON.parse(
+      gh(exec, [
+        "api",
+        `repos/${repo}/actions/workflows/${CLOUD_PROD_WORKFLOW}/runs?status=success&event=workflow_run&per_page=100&page=${page}`,
+        "--jq",
+        `{n: (.workflow_runs | length), r: [.workflow_runs[] | select(.display_title | startswith("${CLOUD_PROD_TITLE}")) | {id, t: .display_title}]}`,
+      ]),
+    ) as { n: number; r: { id: number; t: string }[] };
+    if (!Array.isArray(r.r) || !Number.isInteger(r.n))
+      throw new Error("unreadable cloud prod deploy runs");
+    for (const run of r.r) {
+      if (!isCloudProdDeploy(run.t, mainTag)) continue;
+      if (!Number.isSafeInteger(run.id) || run.id <= 0)
+        throw new Error("unreadable cloud prod deploy run id");
+      const ok = Number(
+        gh(exec, [
+          "api",
+          `repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
+          "--jq",
+          '[.jobs[] | select(.name == "publish-and-deploy-prod" and .conclusion == "success")] | length',
+        ]).trim(),
+      );
+      if (!Number.isInteger(ok))
+        throw new Error("unreadable cloud prod deploy jobs");
+      if (ok > 0) {
+        prodDeployed = true;
+        break;
+      }
+    }
+    if (r.n < 100) break;
+  }
   for (let page = 1; page <= DEPLOY_PAGES && !prodDeployed; page++) {
     const r = JSON.parse(
       gh(exec, [

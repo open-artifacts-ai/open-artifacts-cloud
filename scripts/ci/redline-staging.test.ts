@@ -2205,7 +2205,7 @@ echo "RUN $*" >> "$CALLS"
         expect(listCalls).toHaveLength(1);
         expect(r.stdout).toContain("T19 set: gate, 9 tests");
         expect(calls).toBe(
-          "RUN --filter @oa/dashboard exec playwright test -c playwright.staging.config.ts --trace retain-on-failure --grep @gate(\\s|$)\n",
+          "RUN --filter @oa/dashboard exec playwright test -c playwright.staging.config.ts --trace retain-on-failure --grep @gate(\\s|$) --workers=4\n",
         );
       }
     } finally {
@@ -2222,6 +2222,7 @@ echo "RUN $*" >> "$CALLS"
       expect(calls).toBe(
         "RUN --filter @oa/dashboard exec playwright test -c playwright.staging.config.ts --trace retain-on-failure\n",
       );
+      expect(calls).not.toContain("--workers");
     } finally {
       rmSync(sb.dir, { recursive: true, force: true });
     }
@@ -2235,6 +2236,7 @@ echo "RUN $*" >> "$CALLS"
       expect(r.stdout).toContain("no spec is tagged @gate");
       expect(r.stdout).toContain("T19 set: all, 21 tests");
       expect(calls).not.toContain("--grep");
+      expect(calls).not.toContain("--workers");
       expect(calls).toContain("--trace retain-on-failure");
     } finally {
       rmSync(sb.dir, { recursive: true, force: true });

@@ -193,7 +193,7 @@ describe("refusals before any call", () => {
     noCalls(w);
   });
 
-  it("publish-release and clean-partial are refused off hosted-publish.yml before any call", async () => {
+  it("publish-release and clean-partial are refused off allowed workflows before any call", async () => {
     for (const cmd of ["publish-release", "clean-partial"] as const)
       for (const env of ["staging", "prod"] as const) {
         const w = world({ env });
@@ -202,8 +202,12 @@ describe("refusals before any call", () => {
           `${cmd} ${env}`,
         ).toBe(1);
         expect(lastLine(w)).toMatchObject({ step: "args", status: "error" });
-        expect(lastLine(w).message).toContain("hosted-publish.yml");
-        expect(lastLine(w).message).toContain(`hosted-publish-${env}`);
+        expect(lastLine(w).message).toContain(
+          cmd === "clean-partial"
+            ? "hosted-publish.yml"
+            : "release publish workflow",
+        );
+        expect(lastLine(w).message).toContain(`hosted-${env}-deploy`);
         noCalls(w);
       }
   });

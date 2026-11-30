@@ -194,19 +194,14 @@ describe("tag-passed-checks.sh", () => {
       /job hosted-check: failure/,
     ],
     [
-      "deploy-prod failed",
-      extraJob("deploy-prod", "completed", "failure"),
-      /job deploy-prod: failure/,
-    ],
-    [
       "unknown extra job failed",
       extraJob("deploy-new-thing", "completed", "failure"),
       /job deploy-new-thing: failure/,
     ],
     [
-      "extra job still running",
-      extraJob("deploy-landing", "in_progress", null),
-      /job deploy-landing: not completed \(in_progress\)/,
+      "unknown extra job still running",
+      extraJob("deploy-new-thing", "in_progress", null),
+      /job deploy-new-thing: not completed \(in_progress\)/,
     ],
     [
       "runs error",
@@ -217,16 +212,6 @@ describe("tag-passed-checks.sh", () => {
       "jobs error",
       edit((s) => delete s.jobs),
       /release-please jobs: GitHub API error/,
-    ],
-    [
-      "verify-release failed",
-      jobIs("verify-release", "failure"),
-      /job verify-release: failure/,
-    ],
-    [
-      "verify-release skipped",
-      jobIs("verify-release", "skipped"),
-      /job verify-release: skipped/,
     ],
     [
       "required job still running",
@@ -302,7 +287,7 @@ describe("tag-passed-checks.sh", () => {
     expect(r.out).not.toContain("passed every check");
   });
 
-  it("passes when only npm jobs failed, the v0.122.0 case", () => {
+  it("passes when only npm or self-host deploy jobs failed or are still running (#642)", () => {
     for (const run_ of [
       { status: "completed", conclusion: "failure" },
       { status: "in_progress", conclusion: null },
@@ -312,7 +297,18 @@ describe("tag-passed-checks.sh", () => {
         x.jobs.jobs.push(
           { name: "pack-npm", status: "completed", conclusion: "success" },
           { name: "publish-npm", status: "completed", conclusion: "failure" },
+          { name: "deploy-prod", status: "completed", conclusion: "failure" },
           { name: "deploy-demo", status: "completed", conclusion: "skipped" },
+          { name: "deploy-landing", status: "in_progress", conclusion: null },
+        );
+        x.jobs.jobs = x.jobs.jobs.map((j: { name: string }) =>
+          j.name === "verify-release"
+            ? {
+                name: "verify-release",
+                status: "completed",
+                conclusion: "failure",
+              }
+            : j,
         );
       });
       for (const env of ["staging", "prod"]) {
@@ -373,6 +369,7 @@ case "$p" in
   compare/*) k=compare ;;
   contents/PUBLIC_PIN\\?*) k=pin ;;
   actions/workflows/release-please.yml/runs\\?*) k=runs ;;
+  actions/workflows/cloud-release-stage.yml/runs\\?*) k=stage-runs ;;
   actions/workflows/hosted-release.yml/runs\\?*) k=runs ;;
   actions/runs/*/jobs\\?*) k=jobs; id="\${p#actions/runs/}"; id="\${id%%/*}"; [ -f "$STATE/$side-jobs-$id.json" ] && k="jobs-$id" ;;
   *) exit 1 ;;
@@ -530,22 +527,6 @@ cat "$STATE/$k.json"`;
       "no public release-please push run",
       tweak((s) => (s["pub-runs"].workflow_runs = [])),
       /release-please run: no push run/,
-    ],
-    [
-      "public verify-release failed",
-      tweak((s) => {
-        s["pub-jobs"].jobs[1].conclusion = "failure";
-      }),
-      /job verify-release: failure/,
-    ],
-    [
-      "public verify-release missing",
-      tweak((s) => {
-        s["pub-jobs"].jobs = s["pub-jobs"].jobs.filter(
-          (j: { name: string }) => j.name !== "verify-release",
-        );
-      }),
-      /job verify-release: missing/,
     ],
     [
       "the hosted release is a draft",
@@ -871,5 +852,108 @@ cat "$STATE/$k.json"`;
     const r = runTwo(s, "prod", REPO);
     expect(r.code, r.err).toBe(0);
     expect(r.calls.some((c) => c.includes(CLOUD))).toBe(false);
+  });
+
+  it("exempts public self-host deploy jobs (deploy-prod, deploy-demo, deploy-landing, verify-release) while failing closed on unknown jobs", () => {
+    const okState = tweak((s) => {
+      s["pub-jobs"] = {
+        jobs: [
+          {
+            name: "release-please",
+            status: "completed",
+            conclusion: "success",
+          },
+          { name: "deploy-prod", status: "completed", conclusion: "failure" },
+          { name: "deploy-demo", status: "in_progress", conclusion: null },
+          {
+            name: "deploy-landing",
+            status: "completed",
+            conclusion: "skipped",
+          },
+          {
+            name: "verify-release",
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+      };
+    });
+    for (const env of ["staging", "prod"]) {
+      expect(runTwo(okState, env).code).toBe(0);
+    }
+
+    const badState = tweak((s) => {
+      s["pub-jobs"].jobs.push({
+        name: "deploy-new-thing",
+        status: "completed",
+        conclusion: "failure",
+      });
+    });
+    const bad = runTwo(badState, "prod");
+    expect(bad.code).toBe(1);
+    expect(bad.err).toMatch(/job deploy-new-thing: failure/);
+  });
+
+  it("accepts cloud-release-stage.yml runs with STAGE_REQUIRED and staging-only in-flight publish/deploy exemptions", () => {
+    const stageState = (
+      extraJobs: {
+        name: string;
+        status: string;
+        conclusion: string | null;
+      }[] = [],
+    ) => {
+      const s = two();
+      delete s["cloud-runs"];
+      s["cloud-stage-runs"] = runOf(CSHA, {
+        id: 101,
+        display_title: "cloud-release-stage",
+      });
+      s["cloud-jobs-101"] = {
+        jobs: [
+          "hosted-build-and-check",
+          "hosted-sign-staging",
+          "hosted-sign-prod",
+          "hosted-attach-staging",
+          "hosted-attach-prod",
+        ]
+          .map(
+            (
+              name,
+            ): { name: string; status: string; conclusion: string | null } => ({
+              name,
+              status: "completed",
+              conclusion: "success",
+            }),
+          )
+          .concat(extraJobs),
+      };
+      return s;
+    };
+
+    // During staging, publish-staging / deploy-staging / dispatch-redline may still be in flight.
+    const stagingRunning = stageState([
+      { name: "publish-staging", status: "in_progress", conclusion: null },
+      { name: "deploy-staging", status: "in_progress", conclusion: null },
+      { name: "dispatch-redline", status: "queued", conclusion: null },
+    ]);
+    expect(runTwo(stagingRunning, "staging").code).toBe(0);
+    // During prod, none of those jobs may still be in flight or failed.
+    const prodBlocked = runTwo(stagingRunning, "prod");
+    expect(prodBlocked.code).toBe(1);
+    expect(prodBlocked.err).toMatch(/not completed/);
+
+    // When all stage jobs completed, prod passes.
+    const stageDone = stageState([
+      { name: "publish-staging", status: "completed", conclusion: "success" },
+      { name: "deploy-staging", status: "completed", conclusion: "success" },
+      { name: "dispatch-redline", status: "completed", conclusion: "success" },
+    ]);
+    expect(runTwo(stageDone, "prod").code).toBe(0);
+
+    // Non-exempt job failing during staging still fails closed.
+    const badExtra = stageState([
+      { name: "hosted-sign-prod", status: "completed", conclusion: "failure" },
+    ]);
+    expect(runTwo(badExtra, "staging").code).toBe(1);
   });
 });

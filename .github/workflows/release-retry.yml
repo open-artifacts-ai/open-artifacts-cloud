@@ -37,6 +37,8 @@ on:
       - staging-release-chain
       - deploy-hosted-platform
       - prod-release-chain
+      - cloud-release-stage
+      - cloud-release-prod
     types: [completed]
 permissions: {}
 concurrency:

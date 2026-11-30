@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   HOSTED_PUBLISH_CI_ENVIRONMENT,
   HOSTED_PUBLISH_WORKFLOW_REF,
+  HOSTED_PUBLISH_WORKFLOW_REFS,
   main,
 } from "../src/cli.ts";
 import { PUB, SECURITY, signed, world } from "./world.ts";
@@ -244,11 +245,17 @@ describe("prod in CI: credentials from the 0600 files, with the same checks", ()
   });
 });
 
-describe("release-bucket mutations (publish-release and clean-partial) run only in hosted-publish.yml", () => {
+describe("release-bucket mutations (publish-release and clean-partial) run only in allowed workflows", () => {
   const ACTIONS = ["true", "1", undefined];
   const REFS = ["refs/heads/main", "refs/heads/feature", undefined];
+  const CLOUD_STAGE_REF =
+    "open-artifacts-ai/open-artifacts-cloud/.github/workflows/cloud-release-stage.yml@refs/heads/main";
+  const CLOUD_PROD_REF =
+    "open-artifacts-ai/open-artifacts-cloud/.github/workflows/cloud-release-prod.yml@refs/heads/main";
   const WORKFLOW_REFS = [
     HOSTED_PUBLISH_WORKFLOW_REF,
+    CLOUD_STAGE_REF,
+    CLOUD_PROD_REF,
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-backfill.yml@refs/heads/main",
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-publish.yml@refs/heads/feature",
     undefined,
@@ -262,7 +269,7 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
 
   for (const cmd of ["publish-release", "clean-partial"] as const)
     for (const env of ["staging", "prod"] as const) {
-      it(`${cmd} --env ${env} runs only with GITHUB_ACTIONS=true, main, hosted-publish.yml workflow_ref and ${HOSTED_PUBLISH_CI_ENVIRONMENT[env]}`, async () => {
+      it(`${cmd} --env ${env} runs only with GITHUB_ACTIONS=true, main, allowed workflow_ref and ${HOSTED_PUBLISH_CI_ENVIRONMENT[env]}`, async () => {
         let allowed = 0;
         for (const a of ACTIONS)
           for (const ref of REFS)
@@ -277,10 +284,15 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
                 set("GITHUB_REF", ref);
                 set("GITHUB_WORKFLOW_REF", wf);
                 set("OA_HOSTED_ENVIRONMENT", e);
+                const wfOk =
+                  wf !== undefined &&
+                  (cmd === "clean-partial"
+                    ? wf === HOSTED_PUBLISH_WORKFLOW_REF
+                    : HOSTED_PUBLISH_WORKFLOW_REFS[env].includes(wf));
                 const ok =
                   a === "true" &&
                   ref === "refs/heads/main" &&
-                  wf === HOSTED_PUBLISH_WORKFLOW_REF &&
+                  wfOk &&
                   e === HOSTED_PUBLISH_CI_ENVIRONMENT[env];
                 const code = await main(
                   [cmd, "--env", env, "--tag", "v0.34.0"],
@@ -301,7 +313,9 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
                     status: "error",
                   });
                   expect(lastLine(w).message, why).toContain(
-                    "hosted-publish.yml",
+                    cmd === "clean-partial"
+                      ? "hosted-publish.yml"
+                      : "release publish workflow",
                   );
                   expect(w.cfCalls, why).toEqual([]);
                   expect(w.execs, why).toEqual([]);
@@ -309,7 +323,7 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
                   expect(w.fake.r2Log, why).toEqual([]);
                 }
               }
-        expect(allowed).toBe(1);
+        expect(allowed).toBe(cmd === "clean-partial" ? 1 : 2);
       });
     }
 
