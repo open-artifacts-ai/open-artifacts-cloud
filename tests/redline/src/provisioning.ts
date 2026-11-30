@@ -2737,8 +2737,14 @@ export const PROBES: readonly Probe[] = [
     id: "P28",
     title: "GET /releases: the release under test is installable",
     run: async (run) => {
-      run.s.releases = undefined;
-      const r = (await releases(run)).find((x) => x.version === run.c.version);
+      const res = await run.v1(
+        `/releases?version=${encodeURIComponent(run.c.version)}`,
+        { read: true },
+      );
+      expect(res, 200, "P28 GET /releases?version");
+      const r = (res.json as { items: Release[] }).items.find(
+        (x) => x.version === run.c.version,
+      );
       if (!r?.installable)
         throw new ProbeFail(
           `P28: ${run.c.version} is ${r ? "not installable" : "not listed"}`,

@@ -36,7 +36,12 @@ import {
   summaryOf,
 } from "../model.js";
 import type { Principal } from "../principal.js";
-import { platformRelease, releases, tokenStatus } from "../services/cache.js";
+import {
+  platformRelease,
+  releaseOf,
+  releases,
+  tokenStatus,
+} from "../services/cache.js";
 import { ipKeyOf } from "../services/counters.js";
 import { holdJob } from "../services/job-wait.js";
 import { redactAuditEntry } from "../services/pii.js";
@@ -269,9 +274,18 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
 
 /**
  * R16. `platform` is read from env on every request, never cached with the
- * list: it changes with a deploy, not with a publish.
+ * list: it changes with a deploy, not with a publish. When `?version=<v>`
+ * is passed, read that single version in O(1) via `releaseOf` (#641).
  */
 export async function listReleases(a: HandlerArgs): Promise<RouteResult> {
+  const version = q(a).version;
+  if (typeof version === "string") {
+    const found = await releaseOf(a.env, version);
+    return ok({
+      items: found ? [found] : [],
+      platform: platformRelease(a.env),
+    });
+  }
   return ok({ items: await releases(a.env), platform: platformRelease(a.env) });
 }
 

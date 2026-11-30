@@ -61,6 +61,7 @@ import {
   type RotationResult,
   r2ReleaseReader,
   r2S3Client,
+  updateCatalogIndex,
   WfpProvisioner,
 } from "@oa/provision";
 
@@ -786,6 +787,19 @@ async function run(
             variant: r.variant,
             objects: r.keys.length,
             status: r.status,
+          });
+        }
+        if (!f.stageOnly) {
+          const idx = await updateCatalogIndex({
+            r2,
+            env,
+            version,
+            variants: out.map((x) => x.variant),
+          });
+          c.emit({
+            step: "catalog-index",
+            status: "ok",
+            data: { count: idx.entries.length, updated: idx.updated },
           });
         }
         // Once this version has its record, older staged versions (files, no
