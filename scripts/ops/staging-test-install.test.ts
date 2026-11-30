@@ -16,6 +16,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,9 @@ import {
   busNames,
   cleanupFixture,
   type Deps,
+  FIXTURE_HOOKS,
   fixtureRequest,
+  fixtureTestEmail,
   HELP,
   hookKeyOnlyOf,
   main,
@@ -35,6 +38,7 @@ import {
   parseCreateLog,
   parseDeleteLog,
   parsePartialCreateLog,
+  readFixtureCommentEmail,
   SEAL_INFO,
   startFixtureBus,
   stopFixtureBus,
@@ -2502,5 +2506,731 @@ describe("main", () => {
     expect(directDocker).not.toHaveBeenCalled();
     expect(directSpawn).not.toHaveBeenCalled();
     expect(directApprove).not.toHaveBeenCalled();
+  });
+});
+
+describe("fixture --hook comment-email readback (#3564 / #3565)", () => {
+  let tmp: string;
+  let receiptBase: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "oa-ti-hook-"));
+    receiptBase = join(tmp, "receipts");
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it("fixtureRequest accepts only comment-email on t-* fixtures with @oa-redline-a.fyi addresses and refuses secret hooks or mixed flags", () => {
+    expect(FIXTURE_HOOKS).toEqual(["comment-email"]);
+    expect(fixtureTestEmail(" Vic+1@OA-REDLINE-A.FYI ")).toBe(
+      "vic+1@oa-redline-a.fyi",
+    );
+    expect(
+      fixtureRequest(
+        [
+          "--slug",
+          "t-mail",
+          "--hook",
+          "comment-email",
+          "--email",
+          "Vic@OA-REDLINE-A.FYI",
+        ],
+        "rid",
+      ),
+    ).toEqual({
+      action: "hook",
+      slug: "t-mail",
+      host: "t-mail.open-artifacts-staging.app",
+      hook: "comment-email",
+      email: "vic@oa-redline-a.fyi",
+      body: { email: "vic@oa-redline-a.fyi" },
+    });
+    expect(
+      fixtureRequest(
+        [
+          "--slug",
+          "t-mail",
+          "--hook=comment-email",
+          "--email=vic+2@oa-redline-a.fyi",
+        ],
+        "rid",
+      ),
+    ).toEqual({
+      action: "hook",
+      slug: "t-mail",
+      host: "t-mail.open-artifacts-staging.app",
+      hook: "comment-email",
+      email: "vic+2@oa-redline-a.fyi",
+      body: { email: "vic+2@oa-redline-a.fyi" },
+    });
+
+    // Non-t- slugs refused.
+    for (const badSlug of ["rl-agents", "customer1", "prod"]) {
+      expect(() =>
+        fixtureRequest(
+          [
+            "--slug",
+            badSlug,
+            "--hook",
+            "comment-email",
+            "--email",
+            "vic@oa-redline-a.fyi",
+          ],
+          "rid",
+        ),
+      ).toThrow("t- staging fixture slug");
+    }
+
+    // Secret-bearing or unknown hooks refused.
+    for (const badHook of [
+      "session",
+      "otp",
+      "otp-latest",
+      "oauth-client",
+      "audit",
+      "../session",
+      "",
+    ]) {
+      expect(() =>
+        fixtureRequest(
+          [
+            "--slug",
+            "t-mail",
+            "--hook",
+            badHook,
+            "--email",
+            "vic@oa-redline-a.fyi",
+          ],
+          "rid",
+        ),
+      ).toThrow("--hook");
+    }
+
+    // Missing or off-domain emails refused.
+    expect(() =>
+      fixtureRequest(["--slug", "t-mail", "--hook", "comment-email"], "rid"),
+    ).toThrow("--email");
+    for (const badEmail of [
+      "vic@gmail.com",
+      "vic@open-artifacts.app",
+      "vic@oa-redline-a.fyi.evil.test",
+      "a@b@oa-redline-a.fyi",
+      "bad email@oa-redline-a.fyi",
+      "@oa-redline-a.fyi",
+      "",
+    ]) {
+      expect(() =>
+        fixtureRequest(
+          ["--slug", "t-mail", "--hook", "comment-email", "--email", badEmail],
+          "rid",
+        ),
+      ).toThrow("--email");
+    }
+
+    // Duplicate flags and --email without --hook refused.
+    expect(() =>
+      fixtureRequest(
+        [
+          "--slug",
+          "t-mail",
+          "--hook",
+          "comment-email",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        "rid",
+      ),
+    ).toThrow("--hook given twice");
+    expect(() =>
+      fixtureRequest(
+        [
+          "--slug",
+          "t-mail",
+          "--hook",
+          "comment-email",
+          "--email",
+          "a@oa-redline-a.fyi",
+          "--email",
+          "b@oa-redline-a.fyi",
+        ],
+        "rid",
+      ),
+    ).toThrow("--email given twice");
+    expect(() =>
+      fixtureRequest(
+        ["--slug", "t-mail", "--email", "vic@oa-redline-a.fyi"],
+        "rid",
+      ),
+    ).toThrow("--email is only valid with --hook");
+
+    // Mixing --hook with create/delete flags refused.
+    for (const extra of [
+      ["--delete"],
+      ["--install-id", "iabcdefgh234"],
+      ["--version", "0.301.1"],
+      ["--bus"],
+      ["--bus-as", "person1"],
+      ["--mcp"],
+      ["--people=2"],
+      ["--role", "admin"],
+      ["--no-domains"],
+    ]) {
+      expect(() =>
+        fixtureRequest(
+          [
+            "--slug",
+            "t-mail",
+            "--hook",
+            "comment-email",
+            "--email",
+            "vic@oa-redline-a.fyi",
+            ...extra,
+          ],
+          "rid",
+        ),
+      ).toThrow();
+    }
+  });
+
+  it("readFixtureCommentEmail checks /healthz first, strips extra server fields, distinguishes no_email from rejected 404, and never sends hookKey on health mismatch", async () => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const okHealth = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          testHooks: true,
+          installId: "imail0000123",
+        }),
+        { status: 200 },
+      );
+
+    // 200: returns allowlisted fields only (drops unexpected extra/secret keys).
+    const foundFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url === "https://t-mail.open-artifacts-staging.app/healthz")
+        return okHealth();
+      if (
+        url ===
+        "https://t-mail.open-artifacts-staging.app/__test/comment-email/latest"
+      )
+        return new Response(
+          JSON.stringify({
+            email: "vic@oa-redline-a.fyi",
+            reason: "mention",
+            artifactId: "art-1",
+            threadId: "thr-1",
+            at: 1_732_975_000_000,
+            leakedSecret: "must-never-appear",
+          }),
+          { status: 200 },
+        );
+      throw new Error(`unexpected ${url}`);
+    });
+    const found = await readFixtureCommentEmail({
+      slug: "t-mail",
+      installId: "imail0000123",
+      hookKey: "hk-secret-value",
+      email: "Vic@OA-REDLINE-A.FYI",
+      fetcher: foundFetch,
+    });
+    expect(found).toEqual({
+      found: true,
+      latest: {
+        email: "vic@oa-redline-a.fyi",
+        reason: "mention",
+        artifactId: "art-1",
+        threadId: "thr-1",
+        at: 1_732_975_000_000,
+      },
+    });
+    expect(JSON.stringify(found)).not.toContain("must-never-appear");
+    expect(JSON.stringify(found)).not.toContain("hk-secret-value");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.init).toMatchObject({
+      method: "POST",
+      redirect: "error",
+      headers: {
+        origin: "https://t-mail.open-artifacts-staging.app",
+        "content-type": "application/json",
+        authorization: "Bearer hk-secret-value",
+      },
+      body: JSON.stringify({ email: "vic@oa-redline-a.fyi" }),
+    });
+
+    // Authenticated 404 with reason: no_email -> found: false, latest: null.
+    const noEmailFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/healthz")) return okHealth();
+      return new Response(
+        JSON.stringify({
+          error: { code: "not_found", details: { reason: "no_email" } },
+        }),
+        { status: 404 },
+      );
+    });
+    expect(
+      await readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: noEmailFetch,
+      }),
+    ).toEqual({ found: false, latest: null });
+
+    // Uniform 404 (wrong hook key or hooks disabled) must fail, never report found: false.
+    const uniform404Fetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith("/healthz")) return okHealth();
+      return new Response(JSON.stringify({ error: { code: "not_found" } }), {
+        status: 404,
+      });
+    });
+    await expect(
+      readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: uniform404Fetch,
+      }),
+    ).rejects.toThrow("hook key rejected or test hooks disabled");
+
+    // Authenticated refusal like bad_route fails loudly without leaking hookKey.
+    const badRouteFetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith("/healthz")) return okHealth();
+      return new Response(
+        JSON.stringify({
+          error: { code: "not_found", details: { reason: "bad_route" } },
+        }),
+        { status: 404 },
+      );
+    });
+    await expect(
+      readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: badRouteFetch,
+      }),
+    ).rejects.toThrow("refused: bad_route");
+
+    // Mismatched email or 500 fails cleanly without leaking hookKey.
+    const wrongEmailFetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith("/healthz")) return okHealth();
+      return new Response(
+        JSON.stringify({
+          email: "other@oa-redline-a.fyi",
+          reason: "mention",
+          artifactId: "art-1",
+          threadId: "thr-1",
+          at: 1_732_975_000_000,
+        }),
+        { status: 200 },
+      );
+    });
+    await expect(
+      readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: wrongEmailFetch,
+      }),
+    ).rejects.toThrow("malformed response");
+
+    const err500Fetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith("/healthz")) return okHealth();
+      return new Response("boom", { status: 500 });
+    });
+    await expect(
+      readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: err500Fetch,
+      }),
+    ).rejects.toThrow("HTTP 500");
+
+    // Health mismatch refuses BEFORE sending Authorization: Bearer <hookKey>.
+    const mismatchCalls: string[] = [];
+    const mismatchFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      mismatchCalls.push(url);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          testHooks: true,
+          installId: "iother000999",
+        }),
+        { status: 200 },
+      );
+    });
+    await expect(
+      readFixtureCommentEmail({
+        slug: "t-mail",
+        installId: "imail0000123",
+        hookKey: "hk-secret-value",
+        email: "vic@oa-redline-a.fyi",
+        fetcher: mismatchFetch,
+      }),
+    ).rejects.toThrow("fixture identity mismatch");
+    expect(mismatchCalls).toEqual([
+      "https://t-mail.open-artifacts-staging.app/healthz",
+    ]);
+  });
+
+  it("main create -> --hook comment-email -> --delete purges hook key on teardown and prints zero secrets", async () => {
+    const lines: string[] = [];
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          const pub = rec.slice("inputs[recipient_key]=".length);
+          sealedOut = sealFor(
+            pub,
+            JSON.stringify({ hookKey: "plain-hk-comment-42" }),
+          );
+        }
+        return "99101\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (sealedOut) {
+          const log = [
+            "test-install-id: ihook0000123",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-hook",
+            "test-install-app-host: t-hook.open-artifacts-staging.app",
+            "test-install-version: 0.301.1",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+          sealedOut = "";
+          return log;
+        }
+        return [
+          "test-install-id: ihook0000123",
+          "test-install-slug: t-hook",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const docker = vi.fn(async () => "");
+    let commentEmailSent = true;
+    const hookFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://t-hook.open-artifacts-staging.app/healthz") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            testHooks: true,
+            installId: "ihook0000123",
+          }),
+          { status: 200 },
+        );
+      }
+      if (
+        url ===
+        "https://t-hook.open-artifacts-staging.app/__test/comment-email/latest"
+      ) {
+        expect((init?.headers as Record<string, string>)?.authorization).toBe(
+          "Bearer plain-hk-comment-42",
+        );
+        if (!commentEmailSent) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "not_found", details: { reason: "no_email" } },
+            }),
+            { status: 404 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            email: "vic@oa-redline-a.fyi",
+            reason: "mention",
+            artifactId: "art-3564",
+            threadId: "thr-3564",
+            at: 1_732_975_123_000,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const deps: Deps = {
+      gh,
+      docker,
+      spawnDocker: vi.fn(),
+      fetch: hookFetch,
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-hook-1",
+      tmp,
+      receiptBase,
+      log: (l) => lines.push(l),
+      memberState: vi.fn(async () => "/tmp/hook-state.json"),
+    };
+
+    expect(await main(["--slug", "t-hook"], deps)).toBe(0);
+    const receiptFile = join(receiptBase, "t-hook.json");
+    expect(statSync(receiptFile).mode & 0o777).toBe(0o600);
+    const rawReceipt = readFileSync(receiptFile, "utf8");
+    expect(rawReceipt).not.toContain("plain-hk-comment-42");
+    const parsedReceipt = JSON.parse(rawReceipt) as {
+      hook?: { sealed?: string; recipientPrivateKeyPkcs8?: string };
+    };
+    expect(parsedReceipt.hook?.sealed).toMatch(/^oa-seal-v1\./);
+    expect(parsedReceipt.hook?.recipientPrivateKeyPkcs8).toMatch(
+      /^[A-Za-z0-9_-]+$/,
+    );
+    expect(lines[0]).not.toContain("plain-hk-comment-42");
+    expect(lines[0]).not.toContain(
+      parsedReceipt.hook?.recipientPrivateKeyPkcs8 as string,
+    );
+
+    // --hook runs directly against the fixture with zero gh/docker calls.
+    const ghCallsAfterCreate = gh.mock.calls.length;
+    expect(
+      await main(
+        [
+          "--slug",
+          "t-hook",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(gh.mock.calls.length).toBe(ghCallsAfterCreate);
+    expect(docker).not.toHaveBeenCalled();
+    expect(JSON.parse(lines[1] ?? "{}")).toEqual({
+      slug: "t-hook",
+      installId: "ihook0000123",
+      host: "t-hook.open-artifacts-staging.app",
+      hook: "comment-email",
+      email: "vic@oa-redline-a.fyi",
+      found: true,
+      latest: {
+        email: "vic@oa-redline-a.fyi",
+        reason: "mention",
+        artifactId: "art-3564",
+        threadId: "thr-3564",
+        at: 1_732_975_123_000,
+      },
+    });
+    expect(lines[1]).not.toContain("plain-hk-comment-42");
+    expect(lines[1]).not.toContain(
+      parsedReceipt.hook?.recipientPrivateKeyPkcs8 as string,
+    );
+    expect(lines[1]).not.toContain(parsedReceipt.hook?.sealed as string);
+
+    // Authenticated no_email returns exit 0 with found: false, latest: null.
+    commentEmailSent = false;
+    expect(
+      await main(
+        [
+          "--slug",
+          "t-hook",
+          "--hook=comment-email",
+          "--email=vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(lines[2] ?? "{}")).toEqual({
+      slug: "t-hook",
+      installId: "ihook0000123",
+      host: "t-hook.open-artifacts-staging.app",
+      hook: "comment-email",
+      email: "vic@oa-redline-a.fyi",
+      found: false,
+      latest: null,
+    });
+
+    // --delete purges both the remote install and local receipt; subsequent --hook fails.
+    expect(await main(["--slug", "t-hook", "--delete"], deps)).toBe(0);
+    expect(existsSync(receiptFile)).toBe(false);
+    await expect(
+      main(
+        [
+          "--slug",
+          "t-hook",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).rejects.toThrow("no saved receipt for t-hook");
+  });
+
+  it("strips hook unseal material on remote purge even if local Docker cleanup fails, and refuses legacy, loose-mode, or symlinked receipts", async () => {
+    const receiptFile = join(receiptBase, "t-purge.json");
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          const pub = rec.slice("inputs[recipient_key]=".length);
+          sealedOut = sealFor(pub, JSON.stringify({ hookKey: "plain-hk-p" }));
+        }
+        return "99102\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (sealedOut) {
+          const log = [
+            "test-install-id: ipurg0000123",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-purge",
+            "test-install-app-host: t-purge.open-artifacts-staging.app",
+            "test-install-version: 0.301.1",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+          sealedOut = "";
+          return log;
+        }
+        return [
+          "test-install-id: ipurg0000123",
+          "test-install-slug: t-purge",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const noFetch = vi.fn();
+    let failDockerRm = true;
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async (...args: string[]) => {
+        if (args[0] === "rm" && failDockerRm)
+          throw Object.assign(new Error("exit 1"), {
+            stderr: "daemon busy",
+          });
+        return "";
+      }),
+      spawnDocker: vi.fn(),
+      fetch: noFetch,
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-purge-1",
+      tmp,
+      receiptBase,
+      log: () => {},
+      memberState: vi.fn(async () => "/tmp/p-state.json"),
+    };
+
+    expect(await main(["--slug", "t-purge"], deps)).toBe(0);
+    // Simulate a fixture that requested Docker bus so --delete hits docker rm.
+    const before = JSON.parse(readFileSync(receiptFile, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    writeFileSync(
+      receiptFile,
+      `${JSON.stringify({ ...before, busRequested: true }, null, 2)}\n`,
+    );
+    chmodSync(receiptFile, 0o600);
+
+    await expect(main(["--slug", "t-purge", "--delete"], deps)).rejects.toThrow(
+      "daemon busy",
+    );
+    // Remote purge succeeded: hook material must already be stripped from the retained receipt.
+    const retained = JSON.parse(readFileSync(receiptFile, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(retained.remotePurged).toBe(true);
+    expect(retained.hook).toBeUndefined();
+    await expect(
+      main(
+        [
+          "--slug",
+          "t-purge",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).rejects.toThrow("already been purged");
+    expect(noFetch).not.toHaveBeenCalled();
+
+    // Retry cleanup succeeds and deletes the receipt file.
+    failDockerRm = false;
+    expect(await main(["--slug", "t-purge", "--delete"], deps)).toBe(0);
+    expect(existsSync(receiptFile)).toBe(false);
+
+    // Legacy receipt without `hook` fails cleanly with zero fetch calls.
+    const legacyFile = join(receiptBase, "t-legacy.json");
+    const { hook: _drop, ...legacyObj } = before;
+    writeFileSync(
+      legacyFile,
+      `${JSON.stringify({ ...legacyObj, slug: "t-legacy", host: "t-legacy.open-artifacts-staging.app" })}\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(legacyFile, 0o600);
+    await expect(
+      main(
+        [
+          "--slug",
+          "t-legacy",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).rejects.toThrow("no saved hook key");
+    expect(noFetch).not.toHaveBeenCalled();
+
+    // Group/world-readable receipt (0644) is refused before any network call.
+    chmodSync(legacyFile, 0o644);
+    await expect(
+      main(
+        [
+          "--slug",
+          "t-legacy",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).rejects.toThrow("0600");
+    expect(noFetch).not.toHaveBeenCalled();
+
+    // Symlinked receipt is refused (O_NOFOLLOW) before any network call.
+    const targetFile = join(tmp, "target.json");
+    writeFileSync(targetFile, "{}\n", { mode: 0o600 });
+    chmodSync(targetFile, 0o600);
+    const linkFile = join(receiptBase, "t-link.json");
+    symlinkSync(targetFile, linkFile);
+    await expect(
+      main(
+        [
+          "--slug",
+          "t-link",
+          "--hook",
+          "comment-email",
+          "--email",
+          "vic@oa-redline-a.fyi",
+        ],
+        deps,
+      ),
+    ).rejects.toThrow();
+    expect(noFetch).not.toHaveBeenCalled();
   });
 });
