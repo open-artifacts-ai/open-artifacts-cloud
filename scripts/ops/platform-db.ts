@@ -163,16 +163,44 @@ const columns = async (all: All, t: string): Promise<string[]> =>
   (await all(`PRAGMA table_info(${q(t)})`)).map((c) =>
     [c.name, c.type, c.notnull, c.dflt_value, c.pk].map(String).join("|"),
   );
+const SHAPE_CONCURRENCY = 8;
+
+/** Wraps `all` with a single shared semaphore so total in-flight D1 calls stay <= limit (#644). */
+function limitAll(all: All, limit: number): All {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (sql, params) => {
+    if (active < limit) {
+      active++;
+    } else {
+      await new Promise<void>((resolve) => {
+        waiting.push(resolve);
+      });
+    }
+    try {
+      return await all(sql, params);
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
 const indexes = async (all: All, t: string) => {
-  const out: Record<string, string> = {};
-  for (const i of await all(`PRAGMA index_list(${q(t)})`)) {
-    const cols = (await all(`PRAGMA index_info(${q(String(i.name))})`)).map(
-      (c) => `${c.seqno}:${c.name}`,
-    );
-    out[String(i.name)] =
-      `unique=${i.unique} origin=${i.origin} partial=${i.partial} cols=${cols.join(",")}`;
-  }
-  return out;
+  const list = await all(`PRAGMA index_list(${q(t)})`);
+  const entries = await Promise.all(
+    list.map(async (i) => {
+      const cols = (await all(`PRAGMA index_info(${q(String(i.name))})`)).map(
+        (c) => `${c.seqno}:${c.name}`,
+      );
+      return [
+        String(i.name),
+        `unique=${i.unique} origin=${i.origin} partial=${i.partial} cols=${cols.join(",")}`,
+      ] as const;
+    }),
+  );
+  return Object.fromEntries(entries);
 };
 /** An object's sqlite_master.sql, whitespace collapsed; "" when it has none. */
 const sqlOf = async (all: All, name: string): Promise<string> => {
@@ -181,6 +209,20 @@ const sqlOf = async (all: All, name: string): Promise<string> => {
   return typeof v === "string"
     ? v.replace(/\s+/g, " ").trim().replace(/;$/, "")
     : "";
+};
+/** All index and view sqlite_master.sql rows in one query (#644). */
+const allSqls = async (all: All): Promise<Record<string, string>> => {
+  const out: Record<string, string> = {};
+  for (const r of await all(
+    "SELECT name, sql FROM sqlite_master WHERE type IN ('index', 'view')",
+  )) {
+    const v = r.sql;
+    out[String(r.name)] =
+      typeof v === "string"
+        ? v.replace(/\s+/g, " ").trim().replace(/;$/, "")
+        : "";
+  }
+  return out;
 };
 // Names come from sqlite_master of the files we ship; quoted all the same.
 const q = (n: string) => `"${n.replaceAll('"', '""')}"`;
@@ -277,37 +319,50 @@ async function shapeProblems(
   all: All,
   want: Expected,
   strict: boolean,
-): Promise<string[]> {
-  const live = new Map((await objects(all)).map((o) => [o.name, o]));
-  const out: string[] = [];
-  for (const [t, w] of Object.entries(want.shapes)) {
-    if (!live.has(t)) {
-      if (strict) out.push(`${t} is missing`);
-      continue;
-    }
-    const cols = await columns(all, t);
-    if (JSON.stringify(cols) !== JSON.stringify(w.columns))
-      out.push(
-        `${t} has columns ${cols.join(", ")}; want ${w.columns.join(", ")}`,
-      );
-    const idx = await indexes(all, t);
-    for (const [n, s] of Object.entries(idx))
-      if (w.indexes[n] !== s)
-        out.push(
-          w.indexes[n] === undefined
-            ? `${t} has an index ${n} the migrations don't make`
-            : `index ${n} on ${t} is ${s}; want ${w.indexes[n]}`,
+): Promise<{
+  problems: string[];
+  live: Map<string, Obj>;
+  colsByTable: Map<string, string[]>;
+}> {
+  const [objList, liveSqls] = await Promise.all([
+    objects(all),
+    Object.keys(want.sqls).length > 0 ? allSqls(all) : Promise.resolve({}),
+  ]);
+  const live = new Map(objList.map((o) => [o.name, o]));
+  const colsByTable = new Map<string, string[]>();
+  const tableChecks = await Promise.all(
+    Object.entries(want.shapes).map(async ([t, w]) => {
+      const errs: string[] = [];
+      if (!live.has(t)) {
+        if (strict) errs.push(`${t} is missing`);
+        return errs;
+      }
+      const [cols, idx] = await Promise.all([columns(all, t), indexes(all, t)]);
+      colsByTable.set(t, cols);
+      if (JSON.stringify(cols) !== JSON.stringify(w.columns))
+        errs.push(
+          `${t} has columns ${cols.join(", ")}; want ${w.columns.join(", ")}`,
         );
-    if (strict)
-      for (const n of Object.keys(w.indexes))
-        if (idx[n] === undefined) out.push(`index ${n} on ${t} is missing`);
-  }
+      for (const [n, s] of Object.entries(idx))
+        if (w.indexes[n] !== s)
+          errs.push(
+            w.indexes[n] === undefined
+              ? `${t} has an index ${n} the migrations don't make`
+              : `index ${n} on ${t} is ${s}; want ${w.indexes[n]}`,
+          );
+      if (strict)
+        for (const n of Object.keys(w.indexes))
+          if (idx[n] === undefined) errs.push(`index ${n} on ${t} is missing`);
+      return errs;
+    }),
+  );
+  const out = tableChecks.flat();
   for (const [n, w] of Object.entries(want.sqls)) {
     if (!live.has(n)) continue;
-    const got = await sqlOf(all, n);
+    const got = (liveSqls as Record<string, string>)[n] ?? "";
     if (got !== w) out.push(`${n} is \`${got}\`; want \`${w}\``);
   }
-  return out;
+  return { problems: out, live, colsByTable };
 }
 
 /**
@@ -366,7 +421,10 @@ export async function run({
   now: () => number;
   log: (s: string) => void;
 }): Promise<void> {
-  const all: All = (sql, params) => db.all(sql, params);
+  const all: All = limitAll(
+    (sql, params) => db.all(sql, params),
+    SHAPE_CONCURRENCY,
+  );
   const want = await expected(migrations);
   const pins = new Map(migrations.map((m) => [m.name, m.sha256]));
 
@@ -397,31 +455,42 @@ export async function run({
   } else {
     recorded = new Set();
   }
-  bootstrap = await detect(
-    all,
-    migrations.filter((m) => m.name < FIRST_CHECKED && !recorded.has(m.name)),
-    want,
+  const untrackedLegacy = migrations.filter(
+    (m) => m.name < FIRST_CHECKED && !recorded.has(m.name),
   );
-
-  const before = await shapeProblems(
-    all,
-    await priorShapes(migrations, recorded.size + bootstrap.length),
-    false,
-  );
-  if (before.length)
-    throw new Refused(
-      `the live schema differs from the migrations (add a new numbered migration): ${before.join("; ")}`,
-    );
+  bootstrap =
+    untrackedLegacy.length > 0 ? await detect(all, untrackedLegacy, want) : [];
 
   const pending = migrations.filter(
     (m) => !recorded.has(m.name) && !bootstrap.includes(m),
   );
+  // Fast path (#644): when platform_migrations already matches every pinned
+  // migration (names, order and sha256 verified above) and nothing will run,
+  // skip the redundant pre-migration shapeProblems() and second tracked() read
+  // and perform one single strict shape + marker verification pass.
+  const noChanges =
+    rows !== null && bootstrap.length === 0 && pending.length === 0;
+
+  if (!noChanges) {
+    const before = (
+      await shapeProblems(
+        all,
+        await priorShapes(migrations, recorded.size + bootstrap.length),
+        false,
+      )
+    ).problems;
+    if (before.length)
+      throw new Refused(
+        `the live schema differs from the migrations (add a new numbered migration): ${before.join("; ")}`,
+      );
+  }
+
   if (verifyOnly) {
     if (bootstrap.length || pending.length)
       throw new Refused(
         `not migrated: ${[...bootstrap, ...pending].map((m) => m.name).join(", ")} not in the tracker`,
       );
-  } else {
+  } else if (!noChanges) {
     const record = async (m: Migration) => {
       await all(
         "INSERT INTO platform_migrations (name, sha256, applied_at) VALUES (?, ?, ?)",
@@ -450,28 +519,51 @@ export async function run({
     }
   }
 
-  const after = await tracked();
-  const names = (after ?? []).map((r) => r.name).join(",");
-  if (names !== migrations.map((m) => m.name).join(","))
-    throw new Refused(`the tracker lists '${names}' after the run`);
-  for (const r of after ?? [])
-    if (pins.get(r.name) !== r.sha256)
-      throw new Refused(`the tracker's sha256 for ${r.name} is not its pin`);
-  const shapes = await shapeProblems(all, want, true);
-  const live = new Set((await objects(all)).map((o) => `${o.type}:${o.name}`));
+  if (!noChanges) {
+    const after = await tracked();
+    const names = (after ?? []).map((r) => r.name).join(",");
+    if (names !== migrations.map((m) => m.name).join(","))
+      throw new Refused(`the tracker lists '${names}' after the run`);
+    for (const r of after ?? [])
+      if (pins.get(r.name) !== r.sha256)
+        throw new Refused(`the tracker's sha256 for ${r.name} is not its pin`);
+  }
+  const checked = await shapeProblems(all, want, true);
+  const shapes = checked.problems;
+  const live = new Set(
+    [...checked.live.values()].map((o) => `${o.type}:${o.name}`),
+  );
+  const missingMarkerTables = new Set<string>();
   for (const ks of Object.values(want.markers))
     for (const k of ks) {
       if (!k.startsWith("column:")) {
         if (!live.has(k)) shapes.push(`${k} is missing`);
         continue;
       }
+      const [t] = k.slice("column:".length).split(".") as [string, string];
+      if (live.has(`table:${t}`) && !checked.colsByTable.has(t))
+        missingMarkerTables.add(t);
+    }
+  await Promise.all(
+    [...missingMarkerTables].map(async (t) => {
+      checked.colsByTable.set(t, await columns(all, t));
+    }),
+  );
+  for (const ks of Object.values(want.markers))
+    for (const k of ks) {
+      if (!k.startsWith("column:")) continue;
       const [t, c] = k.slice("column:".length).split(".") as [string, string];
       const cs = live.has(`table:${t}`)
-        ? (await columns(all, t)).map((x) => x.split("|")[0])
+        ? (checked.colsByTable.get(t) ?? []).map((x) => x.split("|")[0])
         : [];
       if (!cs.includes(c)) shapes.push(`${k} is missing`);
     }
-  if (shapes.length) throw new Refused(`read back: ${shapes.join("; ")}`);
+  if (shapes.length)
+    throw new Refused(
+      noChanges
+        ? `the live schema differs from the migrations (add a new numbered migration): ${shapes.join("; ")}`
+        : `read back: ${shapes.join("; ")}`,
+    );
   log(`${migrations.length} migrations tracked, shapes match`);
 }
 
