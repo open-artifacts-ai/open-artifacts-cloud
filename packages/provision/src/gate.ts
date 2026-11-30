@@ -31,7 +31,8 @@ export const CATALOG_INDEX_KEY = "catalog/index.json";
 export const CATALOG_LIMIT = 50;
 /** Max R2 LIST pages when catalog/index.json is absent (#641). */
 export const FALLBACK_LIST_PAGES = 1;
-const CATALOG_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+/** Shared byte cap for catalog/index.json enforced by both writer and reader (#641). */
+export const CATALOG_INDEX_MAX_BYTES = 16 * 1024 * 1024;
 
 /** One version in the catalog (the shape of @oa/shared's Release). */
 export interface CatalogRelease {
@@ -71,13 +72,52 @@ export interface CatalogIndexEntry {
   variants: BundleVariant[];
 }
 
+/** Compact on-disk tuple: `[version, publishedAt, variantMask]` (1=release, 2=redline, 3=both). */
+export type CatalogIndexTuple = [string, number | null, 1 | 2 | 3];
+
 /** On-disk shape of `catalog/index.json` (#641). */
 export interface CatalogIndex {
   v: 2;
-  entries: CatalogIndexEntry[];
+  entries: CatalogIndexTuple[];
+}
+
+function variantMaskOf(variants: readonly BundleVariant[]): 1 | 2 | 3 {
+  const m =
+    (variants.includes("release") ? 1 : 0) |
+    (variants.includes("redline") ? 2 : 0);
+  if (m !== 1 && m !== 2 && m !== 3)
+    throw new Error("catalog index entry must carry at least one variant");
+  return m;
+}
+
+function variantsFromMask(mask: unknown): BundleVariant[] | null {
+  if (mask === 1) return ["release"];
+  if (mask === 2) return ["redline"];
+  if (mask === 3) return ["release", "redline"];
+  return null;
+}
+
+/** Encodes verified catalog entries into compact `catalog/index.json` v2 bytes. */
+export function encodeCatalogIndex(
+  entries: readonly CatalogIndexEntry[],
+): Uint8Array {
+  const tuples: CatalogIndexTuple[] = entries.map((e) => [
+    e.version,
+    e.publishedAt,
+    variantMaskOf(e.variants),
+  ]);
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({ v: 2, entries: tuples } satisfies CatalogIndex),
+  );
+  if (bytes.length > CATALOG_INDEX_MAX_BYTES)
+    throw new Error(
+      `catalog/index.json exceeds ${CATALOG_INDEX_MAX_BYTES} bytes (${bytes.length})`,
+    );
+  return bytes;
 }
 
 function parseCatalogIndex(bytes: Uint8Array): CatalogIndexEntry[] | null {
+  if (bytes.length > CATALOG_INDEX_MAX_BYTES) return null;
   try {
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
       v?: unknown;
@@ -86,30 +126,17 @@ function parseCatalogIndex(bytes: Uint8Array): CatalogIndexEntry[] | null {
     if (parsed?.v !== 2 || !Array.isArray(parsed.entries)) return null;
     const byVersion = new Map<string, CatalogIndexEntry>();
     for (const raw of parsed.entries) {
-      if (!raw || typeof raw !== "object") return null;
-      const item = raw as {
-        version?: unknown;
-        publishedAt?: unknown;
-        variants?: unknown;
-      };
-      if (!isCatalogVersion(item.version)) continue;
+      if (!Array.isArray(raw) || raw.length !== 3) return null;
+      const [version, publishedAt, mask] = raw as [unknown, unknown, unknown];
+      if (!isCatalogVersion(version)) continue;
       if (
-        item.publishedAt !== null &&
-        !(
-          typeof item.publishedAt === "number" &&
-          Number.isFinite(item.publishedAt)
-        )
+        publishedAt !== null &&
+        !(typeof publishedAt === "number" && Number.isFinite(publishedAt))
       )
         return null;
-      const rawVariants = item.variants;
-      if (!Array.isArray(rawVariants)) return null;
-      const variants = VARIANTS.filter((v) => rawVariants.includes(v));
-      if (variants.length === 0) continue;
-      byVersion.set(item.version, {
-        version: item.version,
-        publishedAt: item.publishedAt,
-        variants,
-      });
+      const variants = variantsFromMask(mask);
+      if (variants === null) return null;
+      byVersion.set(version, { version, publishedAt, variants });
     }
     return [...byVersion.values()].sort((a, b) =>
       compareVersions(b.version, a.version),
@@ -160,11 +187,28 @@ async function verifyPublishedVersion(
   return { version, publishedAt, variants };
 }
 
+/** Reads the earliest upload time of `version`'s record objects from R2 S3 HEAD. */
+async function recordPublishedAt(
+  r2: R2Releases,
+  version: string,
+  variants: readonly BundleVariant[],
+): Promise<number | null> {
+  let at: number | null = null;
+  for (const variant of variants) {
+    const meta = await r2.head(releaseKey(version, variant, RECORD_FILE));
+    const t = meta?.uploaded ?? null;
+    if (typeof t === "number" && Number.isFinite(t) && (at === null || t < at))
+      at = t;
+  }
+  return at;
+}
+
 /**
- * Adds a verified published release to `catalog/index.json` (v2, newest-first,
- * CAS via If-Match / If-None-Match). When the index does not yet exist, runs a
- * complete paginated bootstrap over `releases/` and indexes ONLY versions with
- * verified signed records (#641).
+ * Adds a verified published release to `catalog/index.json` (v2 compact tuples,
+ * newest-first, CAS via If-Match / If-None-Match). Uses the actual earliest
+ * record object upload time (via R2 HEAD) so delayed retries match keyed lookup.
+ * When the index does not yet exist, runs a complete paginated bootstrap over
+ * `releases/` and indexes ONLY versions with verified signed records (#641).
  */
 export async function updateCatalogIndex(o: {
   r2: R2Releases;
@@ -176,7 +220,10 @@ export async function updateCatalogIndex(o: {
   const cleanVariants = VARIANTS.filter((v) => o.variants.includes(v));
   if (!isCatalogVersion(o.version) || cleanVariants.length === 0)
     return { entries: [], updated: false };
-  const incomingAt = o.publishedAt ?? null;
+  const incomingAt =
+    o.publishedAt !== undefined
+      ? o.publishedAt
+      : await recordPublishedAt(o.r2, o.version, cleanVariants);
   for (let attempt = 0; attempt < 4; attempt++) {
     const cur = await o.r2.get(CATALOG_INDEX_KEY, {
       maxBytes: CATALOG_INDEX_MAX_BYTES,
@@ -240,9 +287,7 @@ export async function updateCatalogIndex(o: {
     const entries = [...byVersion.values()].sort((a, b) =>
       compareVersions(b.version, a.version),
     );
-    const bytes = new TextEncoder().encode(
-      JSON.stringify({ v: 2, entries } satisfies CatalogIndex),
-    );
+    const bytes = encodeCatalogIndex(entries);
     try {
       await o.r2.put(
         CATALOG_INDEX_KEY,

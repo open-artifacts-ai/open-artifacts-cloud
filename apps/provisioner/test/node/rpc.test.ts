@@ -4,6 +4,7 @@
 // carries a token or secret.
 import {
   CATALOG_INDEX_KEY,
+  encodeCatalogIndex,
   FLOOR_KEY,
   RECORD_FILE,
   releaseKey,
@@ -207,25 +208,26 @@ describe("releases()", () => {
     );
     expect(pCorrupt.stats().listCalls).toBe(1);
 
-    // 2. Indexed v2 50,001-prefix bucket with 50 newest redline-only releases ahead of V2 & V1:
+    // 2. Populated 50,001-entry compact v2 index (50 newest redline-only + V2 & V1 + 49,949 older staging entries with both variants and numeric timestamps):
     //    TOTAL R2 OPS = 2 (1 index GET + 1 floor GET; 0 LISTs, 0 record GETs, 0 HEADs),
     //    and V2 is STILL surfaced as latest installable under the current floor!
     const redlineOnlyNewest = Array.from({ length: 50 }, (_, i) => ({
       version: `9.${100 + i}.0`,
-      publishedAt: 1000 + i,
-      variants: ["redline"],
+      publishedAt: 1_790_000_050_000 + i,
+      variants: ["redline"] as ("release" | "redline")[],
     })).reverse();
-    await w.r2.put(
-      CATALOG_INDEX_KEY,
-      JSON.stringify({
-        v: 2,
-        entries: [
-          ...redlineOnlyNewest,
-          { version: V2, publishedAt: 0, variants: ["release", "redline"] },
-          { version: V1, publishedAt: 0, variants: ["release", "redline"] },
-        ],
-      }),
-    );
+    const olderPopulated = Array.from({ length: 49_949 }, (_, i) => ({
+      version: `0.0.${49_949 - i}`,
+      publishedAt: 1_780_000_000_000 + i,
+      variants: ["release", "redline"] as ("release" | "redline")[],
+    }));
+    const indexBytes = encodeCatalogIndex([
+      ...redlineOnlyNewest,
+      { version: V2, publishedAt: 0, variants: ["release", "redline"] },
+      { version: V1, publishedAt: 0, variants: ["release", "redline"] },
+      ...olderPopulated,
+    ]);
+    await w.r2.put(CATALOG_INDEX_KEY, indexBytes);
     const pIdx = wrapPaginated(50_001);
     const res = await listReleases(pIdx.env);
     expect(pIdx.stats()).toEqual({
@@ -243,12 +245,14 @@ describe("releases()", () => {
       latest: true,
     });
 
-    // 3. Direct lookup for older version still works with 0 LISTs and 0 index reads.
+    // 3. Direct lookup for older version still works with 0 LISTs and agrees on publishedAt with the default catalog.
     const pOld = wrapPaginated(50_001);
-    const old = await listReleases(pOld.env, { version: V1 });
+    const old = await listReleases(pOld.env, { version: V2 });
     expect(pOld.stats().listCalls).toBe(0);
     expect(pOld.stats().enumerated).toBe(0);
-    expect(old.map((r) => r.version)).toEqual([V1]);
+    expect(old[0]?.publishedAt).toBe(
+      res.find((r) => r.version === V2)?.publishedAt,
+    );
   });
 });
 

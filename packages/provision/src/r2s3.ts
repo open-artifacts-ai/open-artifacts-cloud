@@ -45,7 +45,11 @@ export interface R2Releases {
     etag: string;
     uploaded?: number | null;
   } | null>;
-  head(key: string): Promise<{ size: number; etag: string } | null>;
+  head(key: string): Promise<{
+    size: number;
+    etag: string;
+    uploaded?: number | null;
+  } | null>;
   /**
    * A conditional PutObject. A failed condition is a CfError with status 412,
    * on any try: a 412 is never taken as success here (the caller decides).
@@ -196,7 +200,12 @@ export function r2S3Client(o: {
       const size = Number(r.headers.get("content-length"));
       if (!Number.isSafeInteger(size) || size < 0)
         throw new CfError("HEAD", `r2s3:${pathOf(key)}`, r.status, "no size");
-      return { size, etag: etagOf(r.headers) };
+      const lm = Date.parse(r.headers.get("last-modified") ?? "");
+      return {
+        size,
+        etag: etagOf(r.headers),
+        uploaded: Number.isFinite(lm) ? lm : null,
+      };
     },
     async put(key, bytes, cond) {
       const headers: Record<string, string> =

@@ -795,7 +795,6 @@ async function run(
             env,
             version,
             variants: out.map((x) => x.variant),
-            publishedAt: Date.now(),
           });
           c.emit({
             step: "catalog-index",

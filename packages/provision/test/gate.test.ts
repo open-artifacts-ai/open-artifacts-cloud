@@ -9,6 +9,8 @@ import {
   bucketVersions,
   CATALOG_CONCURRENCY,
   CATALOG_INDEX_KEY,
+  CATALOG_INDEX_MAX_BYTES,
+  encodeCatalogIndex,
   releaseCatalog,
   releaseGate,
   updateCatalogIndex,
@@ -136,18 +138,21 @@ describe("bucketVersions", () => {
       };
     };
 
-    // Indexed 50,001-prefix bucket: 0 LISTs, 0 enumerated prefixes.
-    const idx = makePaginated(
-      50_001,
-      JSON.stringify({
-        v: 2,
-        entries: [
-          { version: "0.50000.0", publishedAt: 200, variants: ["release"] },
-          { version: "0.49999.0", publishedAt: 100, variants: ["release"] },
-        ],
-      }),
-    );
-    expect(await bucketVersions(idx.b)).toEqual(["0.49999.0", "0.50000.0"]);
+    // Indexed 50,001-prefix bucket with 50,001 populated entries (both variants + numeric timestamps):
+    // compact encoding stays well under CATALOG_INDEX_MAX_BYTES, 0 LISTs, 0 enumerated prefixes.
+    const populated50k = Array.from({ length: 50_001 }, (_, i) => ({
+      version: `0.${50_000 - i}.0`,
+      publishedAt: 1_790_000_000_000 + i,
+      variants: ["release", "redline"] as ("release" | "redline")[],
+    }));
+    const encoded50k = encodeCatalogIndex(populated50k);
+    expect(encoded50k.length).toBeLessThan(2 * 1024 * 1024);
+    expect(encoded50k.length).toBeLessThan(CATALOG_INDEX_MAX_BYTES);
+    const idx = makePaginated(50_001, new TextDecoder().decode(encoded50k));
+    const idxVersions = await bucketVersions(idx.b);
+    expect(idxVersions).toHaveLength(50_001);
+    expect(idxVersions[0]).toBe("0.0.0");
+    expect(idxVersions.at(-1)).toBe("0.50000.0");
     expect(idx.stats()).toEqual({ listCalls: 0, enumerated: 0 });
 
     // Unindexed 501-prefix bucket (non-truncated): 1 LIST, 501 enumerated, all returned.
@@ -198,7 +203,13 @@ describe("bucketVersions", () => {
           return { bytes: rec0000, etag: "r0", uploaded: 100 };
         return null;
       },
-      async head() {
+      async head(key: string) {
+        if (key === releaseKey("2.0.0", "release", RECORD_FILE))
+          return { size: 10, etag: "h200", uploaded: 1_790_000_002_000 };
+        if (key === releaseKey("2.0.1", "release", RECORD_FILE))
+          return { size: 10, etag: "h201r", uploaded: 1_790_000_005_000 };
+        if (key === releaseKey("2.0.1", "redline", RECORD_FILE))
+          return { size: 10, etag: "h201d", uploaded: 1_790_000_001_000 };
         return null;
       },
       async put(
@@ -234,18 +245,21 @@ describe("bucketVersions", () => {
       async deleteProbe() {},
       async deleteStaged() {},
     };
-    // 1. Bootstrap across 2 pages keeps ONLY verified releases (1.999.0 + 0.0.0) + new 2.0.0; drops 1,499 recordless prefixes.
+    // 1. Bootstrap across 2 pages keeps ONLY verified releases (1.999.0 + 0.0.0) + new 2.0.0 (using record HEAD time); drops 1,499 recordless prefixes.
     const r1 = await updateCatalogIndex({
       r2,
       env: "staging",
       version: "2.0.0",
       variants: ["release"],
-      publishedAt: 2000,
     });
     expect(listPages).toBe(2);
     expect(r1.updated).toBe(true);
     expect(r1.entries).toEqual([
-      { version: "2.0.0", publishedAt: 2000, variants: ["release"] },
+      {
+        version: "2.0.0",
+        publishedAt: 1_790_000_002_000,
+        variants: ["release"],
+      },
       { version: "1.999.0", publishedAt: 1999, variants: ["release"] },
       { version: "0.0.0", publishedAt: 100, variants: ["release"] },
     ]);
@@ -258,23 +272,21 @@ describe("bucketVersions", () => {
         env: "staging",
         version: "2.0.1",
         variants: ["release", "redline"],
-        publishedAt: 2001,
       }),
     ).rejects.toThrow(/transient 500/);
     expect(listPages).toBe(2);
 
-    // 3. Idempotent publish retry recovers and makes 2.0.1 discoverable.
+    // 3. Delayed idempotent publish retry recovers and stores the earliest record upload time (matching keyed lookup, never Date.now()).
     const r2Res = await updateCatalogIndex({
       r2,
       env: "staging",
       version: "2.0.1",
       variants: ["release", "redline"],
-      publishedAt: 2001,
     });
     expect(r2Res.updated).toBe(true);
     expect(r2Res.entries[0]).toEqual({
       version: "2.0.1",
-      publishedAt: 2001,
+      publishedAt: 1_790_000_001_000,
       variants: ["release", "redline"],
     });
     expect(listPages).toBe(2);
@@ -285,7 +297,6 @@ describe("bucketVersions", () => {
       env: "staging",
       version: "2.0.1",
       variants: ["release", "redline"],
-      publishedAt: 2001,
     });
     expect(r3.updated).toBe(false);
   });
