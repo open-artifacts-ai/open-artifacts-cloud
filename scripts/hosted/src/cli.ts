@@ -42,6 +42,7 @@ import { parseArgs } from "node:util";
 import {
   type Cf,
   cfClient,
+  cleanPartialRelease,
   DEFAULT_MAX_TOKEN_DAYS,
   type Env,
   googleNewlyEnabled,
@@ -89,6 +90,7 @@ export const COMMANDS = [
   "status",
   "publish-release",
   "publish-floor",
+  "clean-partial",
   ...BACKFILL_COMMANDS,
 ] as const;
 type Command = (typeof COMMANDS)[number];
@@ -99,6 +101,7 @@ Commands:
   status          --install <id>  (read-only)
   publish-release --tag v<version>  (gh release download of oa-release-<env>-*, verified, then uploaded in parallel, the record last)
   publish-floor   --floor <path to floor-<env>-<seq>.sig.json>
+  clean-partial   --tag v<version>  (deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
   backfill-push-keys   [--dry-run] [--detail]  (a browser push key pair on every active install that has none; never rotates a pair)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
                        --dry-run reads only and counts what it would write; --detail lists installs (never in CI: logs are public)
@@ -106,7 +109,7 @@ Commands:
 Install writes (create, upgrade, rollback, update-vars, delete, release-lease,
 owner tokens, red-line creds) go through the Provisioning API.
 Token: keychain item oa-hosted-<env> (account open-artifacts). CI: a 0600 file at OA_HOSTED_TOKEN_FILE.
-R2 (publish-release, publish-floor): keychain item oa-hosted-<env>-r2, <accessKeyId>:<secretAccessKey>. CI: a 0600 file at OA_HOSTED_R2_FILE.
+R2 (publish-release, publish-floor, clean-partial): keychain item oa-hosted-<env>-r2, <accessKeyId>:<secretAccessKey>. CI: a 0600 file at OA_HOSTED_R2_FILE.
 Prod in CI: only with GITHUB_ACTIONS=true, GITHUB_REF=refs/heads/main and OA_HOSTED_ENVIRONMENT=hosted-prod-deploy.
 Exit 3: an AUDIT GAP (the after-row failed twice; recorded under ~/.config/oa-hosted/pending-audit).
 Env: CLOUDFLARE_ACCOUNT_ID (the hosted account id). Output: one JSON line per step.`;
@@ -251,12 +254,12 @@ function parse(
     throw new Refused(`${cmd} takes no --install`);
   if (f.install !== undefined && !isInstallId(f.install))
     throw new Refused("--install is not an install id");
-  if (cmd === "publish-release") {
+  if (cmd === "publish-release" || cmd === "clean-partial") {
     need("tag", "tag");
     if (!/^v\d+\.\d+\.\d+$/.test(f.tag as string))
       throw new Refused("--tag must be a release tag like v1.2.3");
   } else if (f.tag !== undefined)
-    throw new Refused("--tag is for publish-release only");
+    throw new Refused("--tag is for publish-release and clean-partial only");
   const isBackfill = (BACKFILL_COMMANDS as readonly string[]).includes(cmd);
   if (f.dryRun && !isBackfill)
     throw new Refused("--dry-run is for the backfill commands only");
@@ -474,7 +477,11 @@ export async function main(argv: string[], d: Deps): Promise<number> {
     if (!/^[0-9a-f]{32}$/.test(accountId))
       throw new Refused("set CLOUDFLARE_ACCOUNT_ID to the hosted account id");
     cf = d.cf({ accountId, token });
-    if (cmd === "publish-release" || cmd === "publish-floor") {
+    if (
+      cmd === "publish-release" ||
+      cmd === "publish-floor" ||
+      cmd === "clean-partial"
+    ) {
       const credentials = await readR2(d, env);
       secrets.push(credentials.accessKeyId, credentials.secretAccessKey);
       r2 = d.r2({ accountId, env, credentials });
@@ -785,6 +792,13 @@ async function run(
       } finally {
         d.removeTree(dir);
       }
+    }
+    case "clean-partial": {
+      const version = (f.tag as string).slice(1);
+      const r2 = s3();
+      await probeR2Conditionals(r2, env);
+      const r = await cleanPartialRelease({ cf, r2, env, version });
+      return { ok: true, data: r };
     }
   }
 }

@@ -29,6 +29,7 @@ import { type CfError, cfClient } from "../src/cf.js";
 import { platformNames } from "../src/names.js";
 import { canonicalJson } from "../src/platform.js";
 import {
+  cleanPartialRelease,
   FLOOR_KEY,
   PUBLISH_CONCURRENCY,
   PublishRefused,
@@ -2532,14 +2533,151 @@ describe("N6: openReleaseRecord checks the record itself", () => {
   });
 });
 
-describe("pruneStaged and deleteStaged are removed (cloud #641)", () => {
-  it("publish and r2s3 no longer expose pruneStaged, PRUNE_LIST_MAX, STAGED_KEY or deleteStaged", async () => {
+describe("tag-scoped cleanPartialRelease replaces bucket-wide pruneStaged (cloud #641)", () => {
+  const files = [
+    "modules/a.js",
+    "assets/x.css",
+    "template/wrangler.template.jsonc",
+  ];
+  const seed = (
+    s: ReturnType<typeof setup>,
+    v: string,
+    variant = "release",
+  ) => {
+    for (const p of files)
+      s.fake.r2Seed(s.bucket, `releases/${v}/${variant}/${p}`, enc(p));
+  };
+  const record = (s: ReturnType<typeof setup>, v: string) =>
+    s.fake.r2Seed(s.bucket, `releases/${v}/release/record.sig.json`, enc("r"));
+  const has = (s: ReturnType<typeof setup>, k: string) =>
+    s.fake.r2Object(s.bucket, k) !== undefined;
+
+  it("bucket-wide pruneStaged and PRUNE_LIST_MAX stay removed", async () => {
     const pubMod = await import("../src/publish.js");
-    const r2Mod = await import("../src/r2s3.js");
     expect("pruneStaged" in pubMod).toBe(false);
     expect("PRUNE_LIST_MAX" in pubMod).toBe(false);
-    expect("STAGED_KEY" in r2Mod).toBe(false);
-    const s = setup();
-    expect("deleteStaged" in s.r2.staging).toBe(false);
+  });
+
+  it("deletes only the named tag's record-less release files with zero bucket-wide listing", async () => {
+    const s = await probed(setup());
+    seedFloor(s);
+    seed(s, "0.34.0");
+    seed(s, "0.34.1");
+    record(s, "0.34.1");
+    seed(s, "0.35.0");
+    const r = await cleanPartialRelease({
+      cf: s.cf,
+      r2: s.r2.staging,
+      env: "staging",
+      version: "0.34.0",
+    });
+    expect(r).toEqual({ version: "0.34.0", deleted: files.length });
+    for (const p of files)
+      expect(has(s, `releases/0.34.0/release/${p}`)).toBe(false);
+    // Other versions (recorded or newer partial) and the floor stay intact.
+    for (const v of ["0.34.1", "0.35.0"])
+      for (const p of files)
+        expect(has(s, `releases/${v}/release/${p}`)).toBe(true);
+    expect(has(s, "releases/0.34.1/release/record.sig.json")).toBe(true);
+    expect(has(s, FLOOR_KEY)).toBe(true);
+    // Only releases/0.34.0/ was listed — never releases/.
+    const listPrefixes = s.fake.log
+      .filter((e) => e.method === "GET" && e.path.includes("/objects?"))
+      .map((e) => new URL(`https://x${e.path}`).searchParams.get("prefix"));
+    expect(listPrefixes).toEqual(["releases/0.34.0/"]);
+    // Calling again is an idempotent no-op.
+    expect(
+      await cleanPartialRelease({
+        cf: s.cf,
+        r2: s.r2.staging,
+        env: "staging",
+        version: "0.34.0",
+      }),
+    ).toEqual({ version: "0.34.0", deleted: 0 });
+  });
+
+  it("refuses a recorded version, a non-release variant, an odd key, or a non-semver version with zero deletes", async () => {
+    const s = await probed(setup());
+    seed(s, "0.34.1");
+    record(s, "0.34.1");
+    await expect(
+      cleanPartialRelease({
+        cf: s.cf,
+        r2: s.r2.staging,
+        env: "staging",
+        version: "0.34.1",
+      }),
+    ).rejects.toThrow(/already has a record/);
+
+    seed(s, "0.34.2");
+    seed(s, "0.34.2", "redline");
+    await expect(
+      cleanPartialRelease({
+        cf: s.cf,
+        r2: s.r2.staging,
+        env: "staging",
+        version: "0.34.2",
+      }),
+    ).rejects.toThrow(/refusing to clean/);
+
+    s.fake.r2Seed(s.bucket, "releases/0.34.3/stray", enc("x"));
+    await expect(
+      cleanPartialRelease({
+        cf: s.cf,
+        r2: s.r2.staging,
+        env: "staging",
+        version: "0.34.3",
+      }),
+    ).rejects.toThrow(/refusing to clean/);
+
+    for (const bad of ["0.34.0-rc.1", "v0.34.0", "../floor.json", ""])
+      await expect(
+        cleanPartialRelease({
+          cf: s.cf,
+          r2: s.r2.staging,
+          env: "staging",
+          version: bad,
+        }),
+        bad,
+      ).rejects.toThrow(PublishRefused);
+
+    expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
+  });
+
+  it("refuses with zero deletes if a record lands between listing and deletion", async () => {
+    const s = await probed(setup());
+    seed(s, "0.34.0");
+    const list = s.cf.r2ObjectList.bind(s.cf);
+    (s.cf as { r2ObjectList: typeof list }).r2ObjectList = async (b, p, c) => {
+      const out = await list(b, p, c);
+      if (p === "releases/0.34.0/") record(s, "0.34.0");
+      return out;
+    };
+    await expect(
+      cleanPartialRelease({
+        cf: s.cf,
+        r2: s.r2.staging,
+        env: "staging",
+        version: "0.34.0",
+      }),
+    ).rejects.toThrow(/already has a record/);
+    expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
+    for (const p of files)
+      expect(has(s, `releases/0.34.0/release/${p}`)).toBe(true);
+  });
+
+  it("deleteStaged refuses the record, the floor, redline, probe and odd keys before any call", async () => {
+    const s = await probed(setup());
+    for (const k of [
+      "releases/0.196.0/release/record.sig.json",
+      FLOOR_KEY,
+      "releases/0.196.0/redline/modules/a.js",
+      `probe/${"a".repeat(32)}`,
+      "releases/0.196.0-rc.1/release/modules/a.js",
+      "releases/0.196.0/release/",
+      "releases/0.196.0/release/../record.sig.json",
+    ])
+      await expect(s.r2.staging.deleteStaged(k), k).rejects.toThrow(/staged/);
+    expect(s.fake.r2Log).toEqual([]);
   });
 });

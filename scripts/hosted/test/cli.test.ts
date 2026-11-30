@@ -119,6 +119,30 @@ describe("refusals before any call", () => {
     [[...STATUS("iaaaaaaaaaaa"), "--skip-directory-revoke", "x"]],
     [["publish-floor", "--env", "staging"]],
     [["publish-release", "--env", "staging", "--tag", "main"]],
+    [["clean-partial", "--env", "staging"]],
+    [["clean-partial", "--env", "staging", "--tag", "main"]],
+    [
+      [
+        "clean-partial",
+        "--env",
+        "staging",
+        "--tag",
+        "v0.34.0",
+        "--install",
+        "iaaaaaaaaaaa",
+      ],
+    ],
+    [
+      [
+        "clean-partial",
+        "--env",
+        "staging",
+        "--tag",
+        "v0.34.0",
+        "--floor",
+        "/f",
+      ],
+    ],
     [["status", "--env", "staging", "--install", "../etc"]],
     [[...STATUS("iaaaaaaaaaaa"), "--stage-only"]],
     [["publish-floor", "--env", "staging", "--floor", "f", "--stage-only"]],
@@ -144,6 +168,7 @@ describe("refusals before any call", () => {
       "status",
       "publish-release",
       "publish-floor",
+      "clean-partial",
       "backfill-push-keys",
       "backfill-optout-key",
     ]);
@@ -581,6 +606,70 @@ describe("commands", () => {
         .get(bucket)
         ?.has("releases/0.30.0/release/record.sig.json"),
     ).toBe(true);
+  });
+
+  it("clean-partial removes only an interrupted tag's record-less files after a newer release ships", async () => {
+    const w = world({ env: "prod" });
+    const bucket = platformNames("prod").releases;
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const paths = [
+      "modules/index.js",
+      "assets/index.html",
+      "template/wrangler.template.jsonc",
+      "welcome/welcome.md",
+    ];
+    for (const p of paths) {
+      w.fake.r2Seed(bucket, `releases/0.34.0/release/${p}`, enc(p));
+      w.fake.r2Seed(bucket, `releases/0.34.1/release/${p}`, enc(p));
+    }
+    w.fake.r2Seed(bucket, "releases/0.34.1/release/record.sig.json", enc("r"));
+    w.fake.r2Seed(bucket, FLOOR_KEY, enc("f"));
+
+    // Recorded 0.34.1 is refused with zero deletes.
+    expect(
+      await main(
+        ["clean-partial", "--env", "prod", "--tag", "v0.34.1"],
+        w.deps,
+      ),
+    ).toBe(1);
+    expect(w.parsed().find((l) => l.step === "clean-partial")?.message).toMatch(
+      /already has a record/,
+    );
+    expect(
+      w.fake.r2Log.filter(
+        (e) => e.method === "DELETE" && !e.key.startsWith("probe/"),
+      ),
+    ).toEqual([]);
+
+    // Interrupted 0.34.0 is cleaned with only a releases/0.34.0/ listing.
+    w.lines.length = 0;
+    const beforeLog = w.fake.log.length;
+    expect(
+      await main(
+        ["clean-partial", "--env", "prod", "--tag", "v0.34.0"],
+        w.deps,
+      ),
+    ).toBe(0);
+    expect(w.parsed().find((l) => l.step === "clean-partial")?.data).toEqual({
+      version: "0.34.0",
+      deleted: paths.length,
+    });
+    const listPrefixes = w.fake.log
+      .slice(beforeLog)
+      .filter((e) => e.method === "GET" && e.path.includes("/objects?"))
+      .map((e) => new URL(`https://x${e.path}`).searchParams.get("prefix"));
+    expect(listPrefixes).toEqual(["releases/0.34.0/"]);
+    const objs = w.fake.r2Objects.get(bucket);
+    for (const p of paths) {
+      expect(objs?.has(`releases/0.34.0/release/${p}`)).toBe(false);
+      expect(objs?.has(`releases/0.34.1/release/${p}`)).toBe(true);
+    }
+    expect(objs?.has("releases/0.34.1/release/record.sig.json")).toBe(true);
+    expect(objs?.has(FLOOR_KEY)).toBe(true);
+    expect(w.audit().slice(-2)).toEqual([
+      { actor: ACTOR, install_id: "-", action: "cli.clean-partial.start" },
+      { actor: ACTOR, install_id: "-", action: "cli.clean-partial.done" },
+    ]);
   });
 
   it("publish-floor reads the floor file and hands it to publishFloor", async () => {

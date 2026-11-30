@@ -6,7 +6,11 @@ import {
   bundleSha256,
   CfError,
   canonicalJson,
+  cfClient,
+  cleanPartialRelease,
   platformNames,
+  probeR2Conditionals,
+  r2S3Client,
   TEST_HOOKS_DEFINE,
 } from "@oa/provision";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1593,5 +1597,124 @@ describe("prodClean releaseCheck: floor (cloud #641)", () => {
       },
     });
     expect(sawFloorBeforeMint).toBe(true);
+  });
+
+  it("rehearsal: interrupted publish or pre-cutover stage-prod leftover fails full prodClean, then cleanPartialRelease restores pass", async () => {
+    for (const scenario of [
+      { name: "interrupted regular publish", partial: false },
+      { name: "pre-cutover stage-prod leftover", partial: true },
+    ] as const) {
+      const w = floorWorld();
+      publish(w, { version: "0.34.0" });
+      w.objects?.delete("releases/0.34.0/release/record.sig.json");
+      if (scenario.partial)
+        w.objects?.delete("releases/0.34.0/release/modules/index.js");
+      publish(w, { version: "0.34.1" });
+
+      // Floor-only smoke passes; full audit flags 0.34.0 by version.
+      expect(await checkFloorMode(w)).toEqual({
+        level: "pass",
+        releases: 0,
+        installs: 1,
+      });
+      const dirty = await check(w).catch((x: unknown) => x);
+      expect(dirty, scenario.name).toBeInstanceOf(ProdDirty);
+      expect((dirty as ProdDirty).code, scenario.name).toBe("release_dirty");
+      expect((dirty as ProdDirty).message, scenario.name).toContain("0.34.0");
+
+      // Tag-scoped recovery over the same in-memory bucket via real r2S3Client.
+      const { fetch: cfFetch } = await serve(w);
+      const cf = cfClient({ accountId: ACCT, token: "t", fetch: cfFetch });
+      const etags = new Map<string, string>();
+      let seq = 0;
+      const s3Fetch: typeof fetch = async (input, init) => {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        const key = decodeURIComponent(u.pathname.slice(`/${BUCKET}/`.length));
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        const objs = w.objects as Map<string, Uint8Array>;
+        if (method === "GET") {
+          const b = objs.get(key);
+          if (!b) return new Response("", { status: 404 });
+          return new Response(Buffer.from(b), {
+            status: 200,
+            headers: { etag: `"${etags.get(key) ?? "e0"}"` },
+          });
+        }
+        if (method === "HEAD") {
+          const b = objs.get(key);
+          if (!b) return new Response("", { status: 404 });
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "content-length": String(b.length),
+              etag: `"${etags.get(key) ?? "e0"}"`,
+            },
+          });
+        }
+        if (method === "PUT") {
+          if (headers.get("if-none-match") === "*" && objs.has(key))
+            return new Response("<Code>PreconditionFailed</Code>", {
+              status: 412,
+            });
+          const ifMatch = headers.get("if-match")?.replace(/^"|"$/g, "");
+          if (ifMatch !== undefined && etags.get(key) !== ifMatch)
+            return new Response("<Code>PreconditionFailed</Code>", {
+              status: 412,
+            });
+          const raw = init?.body;
+          const bytes =
+            raw instanceof Uint8Array
+              ? new Uint8Array(raw)
+              : new Uint8Array(await new Response(raw).arrayBuffer());
+          const etag = `e${++seq}`;
+          objs.set(key, bytes);
+          etags.set(key, etag);
+          return new Response("", {
+            status: 200,
+            headers: { etag: `"${etag}"` },
+          });
+        }
+        if (method === "DELETE") {
+          objs.delete(key);
+          etags.delete(key);
+          return new Response(null, { status: 204 });
+        }
+        return new Response("", { status: 405 });
+      };
+      const r2 = r2S3Client({
+        accountId: ACCT,
+        env: "prod",
+        credentials: { accessKeyId: "ak", secretAccessKey: "sk" },
+        fetch: s3Fetch,
+        sleep: async () => {},
+      });
+      await probeR2Conditionals(r2, "prod");
+      const beforeUrls = (w.urls ?? []).length;
+      const cleaned = await cleanPartialRelease({
+        cf,
+        r2,
+        env: "prod",
+        version: "0.34.0",
+      });
+      expect(cleaned, scenario.name).toEqual({
+        version: "0.34.0",
+        deleted: scenario.partial ? 1 : 2,
+      });
+      const cleanLists = (w.urls ?? [])
+        .slice(beforeUrls)
+        .filter((u) => u.includes("/objects?"));
+      expect(
+        cleanLists.map((u) => new URL(u).searchParams.get("prefix")),
+        scenario.name,
+      ).toEqual(["releases/0.34.0/"]);
+
+      // Second full audit passes with 0.34.1 and floor intact.
+      expect(await check(w), scenario.name).toEqual({
+        level: "pass",
+        releases: 1,
+        installs: 1,
+      });
+    }
   });
 });

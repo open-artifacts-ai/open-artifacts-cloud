@@ -532,6 +532,53 @@ export async function publishRelease(o: {
 }
 
 /**
+ * Deletes the record-less files of one interrupted or abandoned release tag
+ * (`releases/<version>/release/*`), without scanning the whole bucket.
+ *
+ * Only plain `X.Y.Z` versions whose only keys under `releases/<version>/` are
+ * `release/<file>` with no `record.sig.json` may be cleaned; any recorded
+ * version, other variant (e.g. `redline`), or unexpected key is refused before
+ * any delete. Re-checks `record.sig.json` via `r2.head` right before deleting,
+ * and deletes through `r2.deleteStaged` (which refuses the record and floor).
+ * Needs `probeR2Conditionals(r2, env)` first.
+ */
+export async function cleanPartialRelease(o: {
+  cf: Cf;
+  r2: R2Releases;
+  env: Env;
+  version: string;
+}): Promise<{ version: string; deleted: number }> {
+  const { cf, env, version } = o;
+  const r2 = assertProbed(o.r2, env);
+  if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version))
+    throw new PublishRefused(
+      `version ${JSON.stringify(String(version)).slice(0, 40)} is not a plain release version`,
+    );
+  const bucket = bucketOf(env);
+  const prefix = `releases/${version}/`;
+  const listed = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
+  if (listed.length === 0) return { version, deleted: 0 };
+  for (const x of listed) {
+    const [variant, ...rest] = x.name.split("/");
+    if (variant !== "release" || rest.length === 0)
+      throw new PublishRefused(
+        `release ${version} holds ${x.name.slice(0, 80)}; refusing to clean`,
+      );
+    if (rest.join("/") === RECORD_FILE)
+      throw new PublishRefused(
+        `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
+      );
+  }
+  const recKey = releaseKey(version, "release", RECORD_FILE);
+  if ((await r2.head(recKey)) !== null)
+    throw new PublishRefused(
+      `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
+    );
+  await pool(listed, PUBLISH_CONCURRENCY, (x) => r2.deleteStaged(x.key));
+  return { version, deleted: listed.length };
+}
+
+/**
  * Replaces releases/floor.json with a new signed floor (create-only when
  * there is none, else If-Match on the current etag). The new floor must
  * verify for `env`, have seq >= FLOOR_MIN_SEQ[env] and above the current
