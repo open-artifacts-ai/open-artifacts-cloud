@@ -1475,7 +1475,9 @@ describe("WfpProvisioner.create", () => {
         ...(tpl.browser ? [tpl.browser.binding] : []),
         ...((tpl.send_email ?? []) as { name: string }[]).map((e) => e.name),
         ...(tpl.assets ? [tpl.assets.binding] : []),
-        ...(tpl.durable_objects?.bindings ?? []).map((b) => b.name),
+        ...((tpl.durable_objects?.bindings ?? []) as { name: string }[]).map(
+          (b) => b.name,
+        ),
         ...((tpl.ratelimits ?? []) as { name: string }[])
           .map((r) => r.name)
           .filter((n) => !/hook/i.test(n)),

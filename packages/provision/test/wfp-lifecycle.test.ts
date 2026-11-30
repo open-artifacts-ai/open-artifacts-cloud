@@ -5005,7 +5005,10 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
     expect(gotPassthroughVars).toEqual(expectedPassthroughVars);
 
     const expectedDos: StoredBinding[] = (
-      template.durable_objects?.bindings ?? []
+      (template.durable_objects?.bindings ?? []) as {
+        name: string;
+        class_name: string;
+      }[]
     ).map((d) => ({
       class_name: d.class_name,
       name: d.name,
