@@ -35,13 +35,16 @@ export interface ProvapiEnv {
   REMINDER_FROM?: string;
   /** The provisioner's self-serve daily cap; unset or 0 means no cap alert. */
   SIGNUP_DAILY_CAP?: string;
-  /** Sends canary smoke work and completion events to the fleet consumer. */
+  /** Sends canary smoke work, completion events, and health recovery wakes to the fleet consumer. */
   FLEET_WAKE?: Pick<
-    Queue<{
-      kind: "canary_smoke" | "smoke_finished";
-      target: string;
-      canary: string;
-    }>,
+    Queue<
+      | {
+          kind: "canary_smoke" | "smoke_finished";
+          target: string;
+          canary: string;
+        }
+      | { kind: "health_recovered" }
+    >,
     "send"
   >;
   /** The producer of oa-<p>-signups (the provisioner consumes it). */

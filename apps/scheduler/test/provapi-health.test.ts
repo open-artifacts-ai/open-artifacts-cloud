@@ -312,4 +312,64 @@ describe("health", () => {
     await publicRouteProbe("i00000000001", "s1.app.test");
     expect(seen).toEqual(["https://s1.app.test/healthz"]);
   });
+
+  it("#665: recovering from failing to ok emits one FLEET_WAKE; steady ok or still failing does not", async () => {
+    const a = await mapped();
+    await mapped();
+    const sent: unknown[] = [];
+    const wakeEnv = {
+      ...env,
+      FLEET_WAKE: {
+        send: async (msg: unknown) => {
+          sent.push(msg);
+        },
+      },
+    } as unknown as ProvapiEnv;
+    captureLogs(vi.spyOn);
+    // First round: a fails, b is ok (transitions unknown -> ok, emits wake).
+    await healthDue(wakeEnv, NOW, {
+      probe: fakes((id) => (id === a.id ? "500" : "ok")).probe,
+    });
+    expect(sent).toEqual([{ kind: "health_recovered" }]);
+    sent.length = 0;
+    // Second round: a still failing, b steady ok -> no wake.
+    await healthDue(wakeEnv, NOW + HEALTH_INTERVAL_MS, {
+      probe: fakes((id) => (id === a.id ? "500" : "ok")).probe,
+    });
+    expect(sent).toEqual([]);
+    // Third round: a recovers failing -> ok -> emits one wake, after writing health=ok.
+    await healthDue(wakeEnv, NOW + 2 * HEALTH_INTERVAL_MS, {
+      probe: fakes().probe,
+    });
+    expect((await health(a.id))?.health).toBe("ok");
+    expect(sent).toEqual([{ kind: "health_recovered" }]);
+    sent.length = 0;
+    // Fourth round: both steady ok -> no wake.
+    await healthDue(wakeEnv, NOW + 3 * HEALTH_INTERVAL_MS, {
+      probe: fakes().probe,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("#665: a failing FLEET_WAKE.send on recovery never fails healthDue", async () => {
+    const { id } = await mapped();
+    await db
+      .prepare(
+        "UPDATE install_lifecycle SET health = 'failing' WHERE install_id = ?1",
+      )
+      .bind(id)
+      .run();
+    const wakeEnv = {
+      ...env,
+      FLEET_WAKE: {
+        send: async () => {
+          throw new Error("queue unavailable");
+        },
+      },
+    } as unknown as ProvapiEnv;
+    const lines = captureLogs(vi.spyOn);
+    expect(await healthDue(wakeEnv, NOW, { probe: fakes().probe })).toBe(true);
+    expect((await health(id))?.health).toBe("ok");
+    expect(lines).toContain("provapi health wake_failed");
+  });
 });
