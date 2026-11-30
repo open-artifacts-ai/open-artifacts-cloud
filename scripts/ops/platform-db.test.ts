@@ -477,13 +477,29 @@ describe("platform-db.ts", () => {
     expect(writes(old)).toEqual([]);
   });
 
-  it("fast-path: already-migrated database runs one shape pass (single objects/tracker read, one PRAGMA table_info per table) and still catches drift (#644)", async () => {
+  it("fast-path: already-migrated database runs one shape pass (single objects/tracker read, one PRAGMA table_info per table), caps peak in-flight D1 calls <= 8, and still catches drift (#644)", async () => {
     const done = fakeDb();
     expect((await go(done)).err).toBe("");
     done.calls.length = 0;
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const origAll = done.db.all;
+    done.db.all = async (sql, params) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      // Yield a microtask so concurrent calls overlap without timers/sleeps.
+      await Promise.resolve();
+      try {
+        return await origAll(sql, params);
+      } finally {
+        inFlight--;
+      }
+    };
     const ok = await go(done);
     expect(ok.err).toBe("");
     expect(writes(done)).toEqual([]);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
     const sqls = done.calls;
     expect(
       sqls.filter((s) =>

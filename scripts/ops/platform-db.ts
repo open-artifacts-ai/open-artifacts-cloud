@@ -165,36 +165,41 @@ const columns = async (all: All, t: string): Promise<string[]> =>
   );
 const SHAPE_CONCURRENCY = 8;
 
-async function mapLimit<T, R>(
-  items: readonly T[],
-  limit: number,
-  f: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out: R[] = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await f(items[i] as T);
+/** Wraps `all` with a single shared semaphore so total in-flight D1 calls stay <= limit (#644). */
+function limitAll(all: All, limit: number): All {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (sql, params) => {
+    if (active < limit) {
+      active++;
+    } else {
+      await new Promise<void>((resolve) => {
+        waiting.push(resolve);
+      });
+    }
+    try {
+      return await all(sql, params);
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
     }
   };
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, worker),
-  );
-  return out;
 }
 
 const indexes = async (all: All, t: string) => {
   const list = await all(`PRAGMA index_list(${q(t)})`);
-  const entries = await mapLimit(list, SHAPE_CONCURRENCY, async (i) => {
-    const cols = (await all(`PRAGMA index_info(${q(String(i.name))})`)).map(
-      (c) => `${c.seqno}:${c.name}`,
-    );
-    return [
-      String(i.name),
-      `unique=${i.unique} origin=${i.origin} partial=${i.partial} cols=${cols.join(",")}`,
-    ] as const;
-  });
+  const entries = await Promise.all(
+    list.map(async (i) => {
+      const cols = (await all(`PRAGMA index_info(${q(String(i.name))})`)).map(
+        (c) => `${c.seqno}:${c.name}`,
+      );
+      return [
+        String(i.name),
+        `unique=${i.unique} origin=${i.origin} partial=${i.partial} cols=${cols.join(",")}`,
+      ] as const;
+    }),
+  );
   return Object.fromEntries(entries);
 };
 /** An object's sqlite_master.sql, whitespace collapsed; "" when it has none. */
@@ -325,10 +330,8 @@ async function shapeProblems(
   ]);
   const live = new Map(objList.map((o) => [o.name, o]));
   const colsByTable = new Map<string, string[]>();
-  const tableChecks = await mapLimit(
-    Object.entries(want.shapes),
-    SHAPE_CONCURRENCY,
-    async ([t, w]) => {
+  const tableChecks = await Promise.all(
+    Object.entries(want.shapes).map(async ([t, w]) => {
       const errs: string[] = [];
       if (!live.has(t)) {
         if (strict) errs.push(`${t} is missing`);
@@ -351,7 +354,7 @@ async function shapeProblems(
         for (const n of Object.keys(w.indexes))
           if (idx[n] === undefined) errs.push(`index ${n} on ${t} is missing`);
       return errs;
-    },
+    }),
   );
   const out = tableChecks.flat();
   for (const [n, w] of Object.entries(want.sqls)) {
@@ -418,7 +421,10 @@ export async function run({
   now: () => number;
   log: (s: string) => void;
 }): Promise<void> {
-  const all: All = (sql, params) => db.all(sql, params);
+  const all: All = limitAll(
+    (sql, params) => db.all(sql, params),
+    SHAPE_CONCURRENCY,
+  );
   const want = await expected(migrations);
   const pins = new Map(migrations.map((m) => [m.name, m.sha256]));
 
@@ -538,9 +544,11 @@ export async function run({
       if (live.has(`table:${t}`) && !checked.colsByTable.has(t))
         missingMarkerTables.add(t);
     }
-  await mapLimit([...missingMarkerTables], SHAPE_CONCURRENCY, async (t) => {
-    checked.colsByTable.set(t, await columns(all, t));
-  });
+  await Promise.all(
+    [...missingMarkerTables].map(async (t) => {
+      checked.colsByTable.set(t, await columns(all, t));
+    }),
+  );
   for (const ks of Object.values(want.markers))
     for (const k of ks) {
       if (!k.startsWith("column:")) continue;

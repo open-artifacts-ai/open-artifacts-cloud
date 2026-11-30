@@ -4618,7 +4618,7 @@ describe("the canary smoke's secrets (#1343)", () => {
     );
   });
 
-  it("single-deploy when Worker already exists: auth-broker, provisioning, and scheduler deploy once after secrets (#644)", () => {
+  it("single-deploy when Worker already exists: auth-broker, directory-broker, provisioning, and scheduler deploy once after secrets (#644)", () => {
     // 1. Existing auth-broker deploys once.
     const ab = setup({
       exists: ["oa-p-auth-broker"],
@@ -4631,7 +4631,22 @@ describe("the canary smoke's secrets (#1343)", () => {
       ab.log.filter((l) => l.startsWith("wrapper auth-broker prod ")),
     ).toHaveLength(1);
 
-    // 2. Existing provisioning deploys once.
+    // 2. Existing directory-broker deploys once.
+    const db = setup({
+      exists: ["oa-p-directory-broker"],
+      secrets: {
+        "oa-p-directory-broker": [
+          "DIRECTORY_STATE_KEY",
+          "GOOGLE_DIRECTORY_CLIENT_SECRET",
+        ],
+      },
+    }).run("directory-broker", { DEPLOY_TAG: "v0.295.0" });
+    expect(db.code, db.err).toBe(0);
+    expect(
+      db.log.filter((l) => l.startsWith("wrapper directory-broker prod ")),
+    ).toHaveLength(1);
+
+    // 3. Existing provisioning deploys once.
     const pv = setup({
       exists: ["oa-p-provisioner", "oa-p-auth-broker", "oa-p-provisioning"],
       secrets: {
