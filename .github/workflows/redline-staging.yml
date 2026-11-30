@@ -364,36 +364,48 @@ jobs:
           # with --list first (with --shard, an empty --grep exits 0 on
           # Playwright 1.64.1), and a count of zero fails the step.
           pw() { pnpm --filter @oa/dashboard exec playwright test -c playwright.staging.config.ts "$@"; }
-          # Single --list pass (#644): parses total, @gate count, and rl-a guard
-          # @gate count from one listing instead of booting Playwright 3 times.
-          # A list that fails for any reason but "No tests found" stops the step.
+          # Single --list pass on normal gate and full runs (#644):
+          # Playwright's { tag: "@gate" } is matched by --grep, not printed by --list.
+          # On a gate run, list with --grep "$GATE_RE" first (1 call): parse Total
+          # and count [rl-a guard] lines from that output. Only if no spec matches
+          # (an older tag without @gate), fall back to listing all specs.
           GATE_RE='@gate(\s|$)'
-          rc=0
-          list_out="$(pw --list 2>&1)" || rc=$?
-          if [ "$rc" -eq 0 ]; then
-            total="$(printf '%s\n' "$list_out" | sed -n 's/^Total: \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' | tail -1)"
-            [ -n "$total" ] || { echo "T19: could not list the tests (no total in the list output)"; exit 1; }
-          elif printf '%s\n' "$list_out" | grep -q 'No tests found'; then
-            total=0
-          else
-            echo "T19: could not list the tests (exit $rc)"
-            printf '%s\n' "$list_out" | tail -n 20
-            exit 1
-          fi
-          if [ "$total" -lt 1 ]; then echo "T19: the selection (all) matched no test"; exit 1; fi
+          N=0
+          LIST_OUT=""
+          list() {
+            local rc=0
+            LIST_OUT="$(pw --list "$@" 2>&1)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              N="$(printf '%s\n' "$LIST_OUT" | sed -n 's/^Total: \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' | tail -1)"
+              [ -n "$N" ] || { echo "T19: could not list the tests (no total in the list output)"; exit 1; }
+            elif printf '%s\n' "$LIST_OUT" | grep -q 'No tests found'; then
+              N=0
+            else
+              echo "T19: could not list the tests (exit $rc)"
+              printf '%s\n' "$LIST_OUT" | tail -n 20
+              exit 1
+            fi
+          }
           sel=()
           set_name=all
           if [ "${T19_FULL:-}" != true ]; then
-            gated="$(printf '%s\n' "$list_out" | grep -cE '^[[:space:]]+\[.*\].*@gate([[:space:]]|$)' || true)"
-            if [ "$gated" -gt 0 ]; then
-              guard="$(printf '%s\n' "$list_out" | grep -cE '^[[:space:]]+\[rl-a guard\].*@gate([[:space:]]|$)' || true)"
+            list --grep "$GATE_RE"
+            if [ "$N" -gt 0 ]; then
+              guard="$(printf '%s\n' "$LIST_OUT" | grep -cE '^[[:space:]]+\[rl-a guard\]' || true)"
               if [ "$guard" -lt 1 ]; then echo "T19: the @gate set has no case of the rl-a guard project"; exit 1; fi
               sel=(--grep "$GATE_RE")
               set_name=gate
-              total="$gated"
+              total="$N"
             else
+              list
+              total="$N"
+              if [ "$total" -lt 1 ]; then echo "T19: the selection (all) matched no test"; exit 1; fi
               echo "::warning title=T19 gate set::no spec is tagged @gate in this release's public version; running every spec"
             fi
+          else
+            list
+            total="$N"
+            if [ "$total" -lt 1 ]; then echo "T19: the selection (all) matched no test"; exit 1; fi
           fi
           echo "T19 set: $set_name, $total tests"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "T19 set: $set_name, $total tests" >> "$GITHUB_STEP_SUMMARY"; fi
