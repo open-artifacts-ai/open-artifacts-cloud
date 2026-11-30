@@ -148,7 +148,8 @@ while [ "$#" -gt 0 ]; do
     -w) write_code=1; shift 2 ;;
     -X) method="$2"; shift 2 ;;
     --data) data="$2"; shift 2 ;;
-    -H|-K|--max-time) shift 2 ;;
+    -K) [ "$2" = "-" ] && cat >/dev/null; shift 2 ;;
+    -H|--max-time) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
