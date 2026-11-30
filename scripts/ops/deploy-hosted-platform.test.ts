@@ -240,16 +240,12 @@ function schedulerBindings(
     { type: "workflow", name: "PROVISION_INSTALL" },
     { type: "workflow", name: "MANAGE_INSTALL" },
     // cloud #264: the provisioner's JobWait; the repo's config declares it.
-    ...(p === "s"
-      ? [
-          {
-            type: "durable_object_namespace",
-            name: "JOB_WAIT",
-            class_name: "JobWait",
-            script_name: `oa-${p}-provisioner`,
-          },
-        ]
-      : []),
+    {
+      type: "durable_object_namespace",
+      name: "JOB_WAIT",
+      class_name: "JobWait",
+      script_name: `oa-${p}-provisioner`,
+    },
     alerts
       ? {
           type: "send_email",
@@ -388,15 +384,11 @@ const provisionerSettings = (p = "p", env: "staging" | "prod" = "prod") =>
       class_name: "ManageInstall",
     },
     // cloud #264: R15's held read; the tag declares it.
-    ...(p === "s"
-      ? [
-          {
-            type: "durable_object_namespace",
-            name: "JOB_WAIT",
-            class_name: "JobWait",
-          },
-        ]
-      : []),
+    {
+      type: "durable_object_namespace",
+      name: "JOB_WAIT",
+      class_name: "JobWait",
+    },
     // cloud #264: every ManageInstall job's end wakes the fleet.
     { type: "queue", name: "FLEET_WAKE", queue_name: `oa-${p}-fleet-wake` },
     ...varsOf("provisioner", env),
@@ -427,16 +419,12 @@ const provisioningBindings = (p = "p", env: "staging" | "prod" = "prod") => [
   { type: "queue", name: "SIGNUPS", queue_name: `oa-${p}-signups` },
   { type: "assets", name: "ASSETS" },
   // cloud #264: R15's held read waits on the provisioner's JobWait.
-  ...(p === "s"
-    ? [
-        {
-          type: "durable_object_namespace",
-          name: "JOB_WAIT",
-          class_name: "JobWait",
-          script_name: `oa-${p}-provisioner`,
-        },
-      ]
-    : []),
+  {
+    type: "durable_object_namespace",
+    name: "JOB_WAIT",
+    class_name: "JobWait",
+    script_name: `oa-${p}-provisioner`,
+  },
   // The approval email (#2096): the provisioner's sender.
   { type: "send_email", name: "WELCOME_EMAIL" },
   ...[

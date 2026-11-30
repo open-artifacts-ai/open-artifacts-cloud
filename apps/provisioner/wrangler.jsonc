@@ -206,6 +206,10 @@
           "class_name": "ManageInstall"
         }
       ],
+      "durable_objects": {
+        "bindings": [{ "name": "JOB_WAIT", "class_name": "JobWait" }]
+      },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobWait"] }],
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-prod" }
       ],
