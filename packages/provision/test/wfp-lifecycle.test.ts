@@ -5123,6 +5123,13 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
     const { st, got } = await createNormalized(synthetic);
     const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as StoredSnapshot;
     assertStoredInstall(st, got, fixture, synthetic);
+
+    const noAssets = structuredClone(loadTemplate());
+    delete noAssets.assets;
+    const { st: noAssetsSt, got: noAssetsGot } =
+      await createNormalized(noAssets);
+    assertStoredInstall(noAssetsSt, noAssetsGot, fixture, noAssets);
+    expect(noAssetsGot.metadata.assets).toEqual({ config: {} });
   });
 
   it("fails loudly if OWNER leaks or a cloud-owned field drifts, and never writes invalid fixture (#633)", async () => {
