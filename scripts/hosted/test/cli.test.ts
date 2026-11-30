@@ -651,6 +651,7 @@ describe("commands", () => {
         .get(bucket)
         ?.has("releases/0.30.0/release/record.sig.json"),
     ).toBe(true);
+    expect(w.fake.r2Objects.get(bucket)?.has("catalog/index.json")).toBe(true);
   });
 
   it("clean-partial removes only an interrupted tag's record-less files after a newer release ships", async () => {

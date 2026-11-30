@@ -65,6 +65,7 @@ import {
   type RotationResult,
   r2ReleaseReader,
   r2S3Client,
+  updateCatalogIndex,
   WfpProvisioner,
 } from "@oa/provision";
 
@@ -818,6 +819,17 @@ async function run(
             status: r.status,
           });
         }
+        const idx = await updateCatalogIndex({
+          r2,
+          env,
+          version,
+          variants: out.map((x) => x.variant),
+        });
+        c.emit({
+          step: "catalog-index",
+          status: "ok",
+          data: { count: idx.entries.length, updated: idx.updated },
+        });
         return { ok: true, data: { version, published: out } };
       } finally {
         d.removeTree(dir);

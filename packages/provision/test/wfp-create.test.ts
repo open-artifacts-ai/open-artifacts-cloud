@@ -1468,33 +1468,26 @@ describe("WfpProvisioner.create", () => {
       ).toBe(false);
     const meta = metaOf(uploads(s.fake)[0]?.body as string);
     const t = loadTemplate();
-    const known = new Set<string>([
-      ...HOSTED_ADDED,
-      ...Object.keys(t.vars),
-      "DIRECTORY_TOKEN_KEY",
-      "BROWSER",
-      "EMAIL",
-      "ASSETS",
-      "DB",
-      "FILES",
-      "OAUTH_KV",
-      "ARTIFACT_RUNTIME",
-      // P3 T7b: UserPresence, bound one release after its class tag (v2).
-      "USER_PRESENCE",
-      // P3 T13: DirectorySync (v3) and the directory groups limiter.
-      "DIRECTORY_SYNC",
-      "RL_DIRECTORY",
-      // #1315: BusHub (v4, 0.109.0), bound one release after its class tag.
-      "BUS_HUB",
-      // DocRoom (v5, 0.172.0), bound one release after its class tag (0.179.0).
-      "DOC_ROOM",
-      "RL_ANON",
-      "RL_AUTH",
-      // public #1937: install-wide per-IP ceiling for anonymous writes. Bound
-      // from the template at rlNs + 3 like the other limiters.
-      "RL_ANON_WRITES",
-      "PLAN",
-    ]);
+    const knownFor = (tpl: Template) =>
+      new Set<string>([
+        ...HOSTED_ADDED,
+        ...Object.keys(tpl.vars),
+        ...(tpl.browser ? [tpl.browser.binding] : []),
+        ...((tpl.send_email ?? []) as { name: string }[]).map((e) => e.name),
+        ...(tpl.assets ? [tpl.assets.binding] : []),
+        ...((tpl.durable_objects?.bindings ?? []) as { name: string }[]).map(
+          (b) => b.name,
+        ),
+        ...((tpl.ratelimits ?? []) as { name: string }[])
+          .map((r) => r.name)
+          .filter((n) => !/hook/i.test(n)),
+        "DIRECTORY_TOKEN_KEY",
+        "DB",
+        "FILES",
+        "OAUTH_KV",
+        "PLAN",
+      ]);
+    const known = knownFor(t);
     for (const b of meta.bindings) expect(known.has(b.name), b.name).toBe(true);
     // Public #3200's RL_HOOKS is the test variant's only: a red-line install
     // gets every template hook binding, this release create none.
@@ -1513,6 +1506,59 @@ describe("WfpProvisioner.create", () => {
         n,
       ).not.toContain(n);
     }
+
+    // #633: synthetic template passthroughs (var, compatibility_flag, assets
+    // config, send_email, DO, non-hook ratelimit) pass dynamically without
+    // editing hardcoded lists.
+    const synthetic = structuredClone(t);
+    synthetic.vars = { ...synthetic.vars, SYNTHETIC_VAR: "ok" };
+    synthetic.compatibility_flags = [
+      ...(synthetic.compatibility_flags ?? []),
+      "synthetic_flag",
+    ];
+    if (synthetic.assets) {
+      (synthetic.assets as Record<string, unknown>).html_handling =
+        "auto-trailing-slash";
+    }
+    synthetic.send_email = [
+      ...((synthetic.send_email ?? []) as { name: string }[]),
+      { name: "EMAIL_SYNTHETIC" },
+    ];
+    synthetic.durable_objects = {
+      bindings: [
+        ...(synthetic.durable_objects?.bindings ?? []),
+        { name: "SYNTHETIC_DO", class_name: "SyntheticDo" },
+      ],
+    };
+    synthetic.ratelimits = [
+      ...((synthetic.ratelimits ?? []) as {
+        name: string;
+        namespace_id: string;
+        simple: { limit: number; period: number };
+      }[]),
+      {
+        name: "RL_SYNTHETIC",
+        namespace_id: "99",
+        simple: { limit: 15, period: 60 },
+      },
+    ];
+    const s2 = setup({
+      brokerEnabled: true,
+      release: makeRelease({ template: synthetic }),
+    });
+    await s2.p.create(input());
+    const synMeta = metaOf(uploads(s2.fake)[0]?.body as string);
+    const synKnown = knownFor(synthetic);
+    for (const b of synMeta.bindings)
+      expect(synKnown.has(b.name), b.name).toBe(true);
+    expect(synMeta.compatibility_flags).toContain("synthetic_flag");
+    expect(synMeta.assets?.config?.html_handling).toBe("auto-trailing-slash");
+    expect(
+      synMeta.bindings.some(
+        (b: { type: string; name: string }) =>
+          b.type === "send_email" && b.name === "EMAIL_SYNTHETIC",
+      ),
+    ).toBe(true);
   });
 
   describe("bundle variants and the release record (decision 8, H2)", () => {

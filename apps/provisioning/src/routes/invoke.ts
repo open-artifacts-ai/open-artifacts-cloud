@@ -9,6 +9,7 @@ import {
   type RouteDef,
   ULID_RE,
 } from "@oa/provisioning-contract";
+import { z } from "zod";
 import { type AuditEntry, audit } from "../audit.js";
 import { LazyBody } from "../body.js";
 import type { Env } from "../env.js";
@@ -66,9 +67,17 @@ export const bodyKeys = (def: RouteDef): ReadonlySet<string> =>
 /**
  * Query keys this Worker takes beside the contract's, parsed in the same
  * schema step (after the rate limit and authz): R15's `wait` (cloud #264,
- * services/job-wait.ts).
+ * services/job-wait.ts) and R16's `version` (cloud #641, O(1) single-version lookup).
  */
-const CLOUD_QUERY: Partial<Record<ApiRouteId, typeof R15_QUERY>> = {
+const R16_QUERY = z.object({
+  version: z.string().min(1).max(64).optional(),
+});
+
+const CLOUD_QUERY: Partial<Record<ApiRouteId, z.ZodObject<z.ZodRawShape>>> = {
+  R16: R16_QUERY,
+};
+
+const JOB_WAIT_QUERY: Partial<Record<ApiRouteId, typeof R15_QUERY>> = {
   R15: R15_QUERY,
 };
 
@@ -86,7 +95,9 @@ export function parseInput(
     return undefined;
   };
   const params = one("params", def.params, input.params ?? {});
-  const extra = jobWaitBound ? CLOUD_QUERY[def.id as ApiRouteId] : undefined;
+  const extra =
+    CLOUD_QUERY[def.id as ApiRouteId] ??
+    (jobWaitBound ? JOB_WAIT_QUERY[def.id as ApiRouteId] : undefined);
   const query = one(
     "query",
     extra ? def.query.extend(extra.shape) : def.query,

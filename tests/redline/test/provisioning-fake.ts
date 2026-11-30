@@ -571,10 +571,15 @@ export function fakeApi(): FakeApi {
     if (path === "/me") return ok({ principal: user ? "user" : "oidc" });
     if (path === "/world") return err(403, "forbidden");
     if (path === "/tokens") return err(403, "forbidden");
-    if (path === "/releases")
-      return user
-        ? err(403, "forbidden")
-        : ok({ items: releases, platform: PLATFORM });
+    if (path === "/releases") {
+      if (user) return err(403, "forbidden");
+      const version = url.searchParams.get("version");
+      const items =
+        version === null
+          ? releases
+          : releases.filter((r) => r.version === version);
+      return ok({ items, platform: PLATFORM });
+    }
     if (path === "/audit") {
       const actor = url.searchParams.get("actor");
       const installId = url.searchParams.get("installId");
