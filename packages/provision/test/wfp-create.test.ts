@@ -1472,14 +1472,14 @@ describe("WfpProvisioner.create", () => {
       new Set<string>([
         ...HOSTED_ADDED,
         ...Object.keys(tpl.vars),
+        ...(tpl.browser ? [tpl.browser.binding] : []),
+        ...((tpl.send_email ?? []) as { name: string }[]).map((e) => e.name),
+        ...(tpl.assets ? [tpl.assets.binding] : []),
         ...(tpl.durable_objects?.bindings ?? []).map((b) => b.name),
         ...((tpl.ratelimits ?? []) as { name: string }[])
           .map((r) => r.name)
           .filter((n) => !/hook/i.test(n)),
         "DIRECTORY_TOKEN_KEY",
-        "BROWSER",
-        "EMAIL",
-        "ASSETS",
         "DB",
         "FILES",
         "OAUTH_KV",
@@ -1505,13 +1505,22 @@ describe("WfpProvisioner.create", () => {
       ).not.toContain(n);
     }
 
-    // #633: synthetic template passthroughs (var, compatibility_flag, DO,
-    // non-hook ratelimit) pass dynamically without editing hardcoded lists.
+    // #633: synthetic template passthroughs (var, compatibility_flag, assets
+    // config, send_email, DO, non-hook ratelimit) pass dynamically without
+    // editing hardcoded lists.
     const synthetic = structuredClone(t);
     synthetic.vars = { ...synthetic.vars, SYNTHETIC_VAR: "ok" };
     synthetic.compatibility_flags = [
       ...(synthetic.compatibility_flags ?? []),
       "synthetic_flag",
+    ];
+    if (synthetic.assets) {
+      (synthetic.assets as Record<string, unknown>).html_handling =
+        "auto-trailing-slash";
+    }
+    synthetic.send_email = [
+      ...((synthetic.send_email ?? []) as { name: string }[]),
+      { name: "EMAIL_SYNTHETIC" },
     ];
     synthetic.durable_objects = {
       bindings: [
@@ -1541,6 +1550,13 @@ describe("WfpProvisioner.create", () => {
     for (const b of synMeta.bindings)
       expect(synKnown.has(b.name), b.name).toBe(true);
     expect(synMeta.compatibility_flags).toContain("synthetic_flag");
+    expect(synMeta.assets?.config?.html_handling).toBe("auto-trailing-slash");
+    expect(
+      synMeta.bindings.some(
+        (b: { type: string; name: string }) =>
+          b.type === "send_email" && b.name === "EMAIL_SYNTHETIC",
+      ),
+    ).toBe(true);
   });
 
   describe("bundle variants and the release record (decision 8, H2)", () => {
