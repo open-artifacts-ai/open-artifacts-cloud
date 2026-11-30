@@ -2889,6 +2889,69 @@ describe("#433: no timers, leo with the rest", () => {
     ]);
   });
 
+  it("fleetWake (#665): a stale isolate whose tag is older than the wake body.tag retries with backoff instead of acking", async () => {
+    const canary = await on("0.92.0", { created: 0 });
+    const f = fakes({ canary, tag: "v0.92.0" });
+    const lines = captureLogs(vi.spyOn);
+    // Warm v0.92.0 isolate receives the v0.93.0 deploy wake during propagation.
+    const two = wakeBatch([3, 1], NOW, { env: "prod", tag: "v0.93.0" });
+    expect(await fleetWake(two.batch, f.env, NOW, { fleet: f.opts })).toBe(
+      "stale_version",
+    );
+    expect(two.retried).toEqual([{ i: 1, delaySeconds: wakeBackoffS(1) }]);
+    expect(two.acked).toEqual([0]);
+    expect(await fleetJobs()).toEqual([]);
+    expect(lines).toEqual([
+      "provapi fleet wake stale_version messages=2 retried=1 again=1",
+    ]);
+    // Past max_retries: acked so the queue doesn't loop forever.
+    const last = wakeBatch([FLEET_WAKE_MAX_RETRIES + 1], NOW, {
+      env: "prod",
+      tag: "v0.93.0",
+    });
+    expect(await fleetWake(last.batch, f.env, NOW, { fleet: f.opts })).toBe(
+      "stale_version",
+    );
+    expect(last.retried).toEqual([]);
+    expect(last.acked).toEqual([0]);
+    const audit = await rows(
+      "SELECT detail FROM hosted_audit WHERE action = 'fleet.wake' AND install_id = ? ORDER BY id",
+      canary,
+    );
+    const stale = {
+      to: "0.92.0",
+      requested: "0.93.0",
+      canary,
+      decision: "stale_version",
+      reason: "stale_version",
+    };
+    expect(audit.map((row) => JSON.parse(String(row.detail)))).toEqual([
+      { ...stale, retried: true },
+      { ...stale, retried: false },
+    ]);
+  });
+
+  it("fleetWake (#665): same, older, or untagged wake body runs fleetTick normally", async () => {
+    const canary = await on("0.92.0", { created: 0 });
+    const f = fakes({ canary, tag: "v0.93.0" });
+    captureLogs(vi.spyOn);
+    // Older tag (v0.92.0) on v0.93.0 isolate still runs the fleet pass and queues the canary upgrade.
+    const older = wakeBatch([1], NOW, { env: "prod", tag: "v0.92.0" });
+    expect(await fleetWake(older.batch, f.env, NOW, { fleet: f.opts })).toBe(
+      "ok",
+    );
+    expect(older.retried).toEqual([]);
+    expect(older.acked).toEqual([0]);
+    expect((await fleetJobs()).map((j) => j.install_id)).toEqual([canary]);
+    // Untagged wake (e.g. health_recovered) runs normally too.
+    const untagged = wakeBatch([1], NOW, { kind: "health_recovered" });
+    expect(await fleetWake(untagged.batch, f.env, NOW, { fleet: f.opts })).toBe(
+      "ok",
+    );
+    expect(untagged.retried).toEqual([]);
+    expect(untagged.acked).toEqual([0]);
+  });
+
   it("the backoff: 1 s doubling to FLEET_WAKE_BACKOFF_MAX_S, and the retries outlast the probe's fail gap", () => {
     expect([1, 2, 3, 4, 5, 6, 7, 8, 20].map(wakeBackoffS)).toEqual([
       1, 2, 4, 8, 16, 32, 60, 60, 60,

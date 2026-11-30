@@ -1,12 +1,16 @@
 // A fake oa-<p>-fleet-wake batch (cloud #264): one message per entry of
 // `attempts` (its delivery count), recording each ack and retry.
-export function wakeBatch(attempts: number[] = [1], at = 0) {
+export function wakeBatch(
+  attempts: number[] = [1],
+  at = 0,
+  body: unknown = { env: "staging", tag: "v0.93.0" },
+) {
   const acked: number[] = [];
   const retried: { i: number; delaySeconds: number | undefined }[] = [];
   const messages = attempts.map((a, i) => ({
     id: `m${i}`,
     timestamp: new Date(at),
-    body: { env: "staging", tag: "v0.93.0" },
+    body,
     attempts: a,
     ack: () => {
       acked.push(i);

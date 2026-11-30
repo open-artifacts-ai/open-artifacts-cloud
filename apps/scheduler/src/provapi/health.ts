@@ -31,7 +31,7 @@ export const HEALTH_BUDGET_SLACK_MS = 2_000;
  * checked. Unmapped and null rows never are.
  */
 export const HEALTH_MODES = ["serving"] as const;
-const MAPPED = `SELECT l.install_id AS id, i.app_host AS app_host, i.test_hooks AS test_hooks FROM install_lifecycle l JOIN installs i ON i.id = l.install_id WHERE l.serving_mode IN (${HEALTH_MODES.map((m) => `'${m}'`).join(", ")}) AND (l.health_at IS NULL OR l.health_at < ?1) ORDER BY l.health_at IS NOT NULL, l.health_at, l.install_id`;
+const MAPPED = `SELECT l.install_id AS id, i.app_host AS app_host, i.test_hooks AS test_hooks, l.health AS health FROM install_lifecycle l JOIN installs i ON i.id = l.install_id WHERE l.serving_mode IN (${HEALTH_MODES.map((m) => `'${m}'`).join(", ")}) AND (l.health_at IS NULL OR l.health_at < ?1) ORDER BY l.health_at IS NOT NULL, l.health_at, l.install_id`;
 const WRITE =
   "UPDATE install_lifecycle SET health = ?2, health_at = ?3 WHERE install_id = ?1";
 
@@ -115,20 +115,34 @@ export async function healthDue(
   )
     return false;
   let round: number;
-  let results: { id: unknown; app_host: unknown; test_hooks: unknown }[];
+  let results: {
+    id: unknown;
+    app_host: unknown;
+    test_hooks: unknown;
+    health: unknown;
+  }[];
   try {
     round = (await getState(db, HEALTH_ROUND_KEY)) ?? now;
-    ({ results } = await db
-      .prepare(MAPPED)
-      .bind(round)
-      .all<{ id: unknown; app_host: unknown; test_hooks: unknown }>());
+    ({ results } = await db.prepare(MAPPED).bind(round).all<{
+      id: unknown;
+      app_host: unknown;
+      test_hooks: unknown;
+      health: unknown;
+    }>());
   } catch {
     // Nothing was checked: give the hour back, so the next tick runs it.
     await unclaimState(db, HEALTH_GATE_KEY, now, prev).catch(() => {});
     throw new DutyFailure("db_error");
   }
   const rows = results.filter(
-    (r): r is { id: string; app_host: string; test_hooks: unknown } =>
+    (
+      r,
+    ): r is {
+      id: string;
+      app_host: string;
+      test_hooks: unknown;
+      health: unknown;
+    } =>
       typeof r.id === "string" &&
       isInstallId(r.id) &&
       typeof r.app_host === "string" &&
@@ -136,6 +150,7 @@ export async function healthDue(
   );
   let failing = 0;
   let left = 0;
+  let recovered = 0;
   await lanes(rows, HEALTH_CONCURRENCY, async (r) => {
     // A probe that could end past the budget waits for the next tick.
     if (clock() - started + timeoutMs > budgetMs - HEALTH_BUDGET_SLACK_MS) {
@@ -152,10 +167,18 @@ export async function healthDue(
     if (h === "failing") failing++;
     try {
       await db.prepare(WRITE).bind(r.id, h, now).run();
+      if (h === "ok" && r.health !== "ok") recovered++;
     } catch {
       console.error("provapi health db_error", r.id);
     }
   });
+  if (recovered > 0 && env.FLEET_WAKE) {
+    try {
+      await env.FLEET_WAKE.send({ kind: "health_recovered" });
+    } catch {
+      console.error("provapi health wake_failed");
+    }
+  }
   if (left > 0) {
     // Cut short: keep the round's start and give the hour back, so the next
     // */2 tick checks the rest.

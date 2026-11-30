@@ -30,6 +30,7 @@
 // A canary_smoke message runs outside the bounded fleet pass. A passing job
 // persists its result and sends smoke_finished; that wake reads fleet state.
 
+import { compareVersions } from "@oa/provision/versions";
 import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
 import type { FleetEnv, FleetOptions, FleetRun } from "./fleet.js";
 import {
@@ -78,8 +79,14 @@ export interface WakeOptions {
   timeoutMs?: number;
 }
 
-/** What one batch did: the run's outcome, or "held" when the lease was. */
-export type WakeOutcome = DutyOutcome | "held";
+/** What one batch did: the run's outcome, "held" when the lease was, or "stale_version" when the wake names a newer release than this isolate. */
+export type WakeOutcome = DutyOutcome | "held" | "stale_version";
+
+/** The stable release version named in a deploy wake body (`{ tag: "vX.Y.Z" }`), else null. */
+function wakeTagVersion(body: unknown): string | null {
+  if (!body || typeof body !== "object" || !("tag" in body)) return null;
+  return typeof body.tag === "string" ? fleetTarget({ tag: body.tag }) : null;
+}
 
 /**
  * One batch of oa-<p>-fleet-wake: one fleet pass for the whole batch. When
@@ -119,6 +126,57 @@ export async function fleetWake(
     else message.ack();
   }
   if (wakes.length === 0) return "ok";
+  const selfTarget = fleetTarget(env.CF_VERSION_METADATA);
+  const canary = fleetCanary(env.FLEET_CANARY);
+  if (selfTarget !== null) {
+    let maxRequested: string | null = null;
+    let back: Message<unknown> | undefined;
+    for (const m of wakes) {
+      const requested = wakeTagVersion(m.body);
+      if (requested === null) continue;
+      let newer: boolean;
+      try {
+        newer = compareVersions(requested, selfTarget) > 0;
+      } catch {
+        continue;
+      }
+      if (!newer) continue;
+      if (maxRequested === null || compareVersions(requested, maxRequested) > 0)
+        maxRequested = requested;
+      if (
+        m.attempts <= FLEET_WAKE_MAX_RETRIES &&
+        (back === undefined || m.attempts < back.attempts)
+      )
+        back = m;
+    }
+    if (maxRequested !== null) {
+      const detail = {
+        retried: back !== undefined,
+        to: selfTarget,
+        requested: maxRequested,
+        canary,
+        decision: "stale_version",
+        reason: "stale_version",
+      };
+      await env.PLATFORM_DB.prepare(
+        "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?1, ?2, ?3, 'fleet.wake', ?4)",
+      )
+        .bind(now, SYSTEM_ACTOR.key, canary ?? "-", JSON.stringify(detail))
+        .run();
+      for (const m of wakes) {
+        if (m === back) m.retry({ delaySeconds: wakeBackoffS(m.attempts) });
+        else m.ack();
+      }
+      console.log(
+        "provapi fleet wake",
+        "stale_version",
+        `messages=${wakes.length}`,
+        `retried=${back === undefined ? 0 : 1}`,
+        "again=1",
+      );
+      return "stale_version";
+    }
+  }
   let run: FleetRun | null | undefined;
   const out = await runDuties([
     {
@@ -143,11 +201,10 @@ export async function fleetWake(
         (back === undefined || m.attempts < back.attempts)
       )
         back = m;
-  const canary = fleetCanary(env.FLEET_CANARY);
   const detail = {
     check: run?.check,
     retried: back !== undefined,
-    to: fleetTarget(env.CF_VERSION_METADATA),
+    to: selfTarget,
     canary,
     decision: run?.pass ?? outcome,
     reason: run?.reason ?? (outcome === "held" ? "lease_held" : outcome),
