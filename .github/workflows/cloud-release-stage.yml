@@ -1,0 +1,992 @@
+name: cloud-release-stage
+# Unified staging release workflow (cloud #642, Proposal 2):
+#   hosted-build-and-check -> hosted-sign-{staging,prod} -> hosted-attach-{staging,prod}
+#     -> publish-staging || deploy-staging -> dispatch-redline
+#
+# Replaces the multi-workflow staging hop chain (hosted-release +
+# staging-release-chain + hosted-publish staging + deploy-hosted-platform
+# staging). All jobs are inlined (no workflow_call per
+# deploy-hosted-platform.yml:80-83), every privileged job runs in its own
+# Environment with a fresh checkout, and failed jobs recover via `gh run rerun
+# --failed`. Zero timers or polling loops.
+run-name: ${{ inputs.dry_run && 'cloud-release-stage (dry run)' || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN != 'v2' && 'cloud-release-stage (skipped)' || 'cloud-release-stage') }}
+
+on:
+  push:
+    branches: [main]
+    paths: [PUBLIC_PIN]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: >-
+          Build and sign with the staging key, then stop before creating the tag
+          and release and before staging publish/deploy.
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+env:
+  PUBLIC_REPO: open-artifacts-ai/open-artifacts
+
+concurrency:
+  group: >-
+    ${{ inputs.dry_run
+      && format('cloud-release-stage-dry-{0}', github.run_id)
+      || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN != 'v2'
+          && format('cloud-release-stage-noop-{0}', github.run_id)
+          || 'release-staging') }}
+  cancel-in-progress: false
+
+jobs:
+  # Merged mirror + guard + build + check (#642): checks the public release
+  # (exempting self-host deploy jobs deploy-prod, deploy-demo, deploy-landing,
+  # verify-release), creates the cloud tag/release (not in dry run), revokes
+  # the App token before any untrusted install/build, overlays, builds both
+  # variants, runs release checks, and uploads hosted-release artifact.
+  hosted-build-and-check:
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref == 'refs/heads/main')) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STAGING_RELEASE_CHAIN == 'v2') }}
+    runs-on: ubuntu-latest
+    environment: release-app
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      public_sha: ${{ steps.resolve.outputs.public_sha }}
+      bundle_sha256: ${{ steps.check.outputs.bundle_sha256 }}
+      manifest_sha256: ${{ steps.check.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: private
+          persist-credentials: false
+      - id: pin
+        name: Read PUBLIC_PIN
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's/^tag=//p' private/PUBLIC_PIN)
+          sha=$(sed -n 's/^sha=//p' private/PUBLIC_PIN)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::PUBLIC_PIN tag '$tag' is not a stable vX.Y.Z"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::PUBLIC_PIN sha '$sha' is not a full sha"; exit 1; }
+          { echo "tag=$tag"; echo "public_sha=$sha"; } >> "$GITHUB_OUTPUT"
+      - name: The public release is published, on public main, and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+        run: |
+          set -euo pipefail
+          P="repos/$PUBLIC_REPO"
+          rel=$(gh api "$P/releases/tags/$TAG")
+          [ "$(jq -r .draft <<< "$rel")" = false ] || { echo "::error::public release $TAG is a draft"; exit 1; }
+          [ "$(jq -r .prerelease <<< "$rel")" = false ] || { echo "::error::public release $TAG is a pre-release"; exit 1; }
+          [ -n "$(jq -r '.published_at // empty' <<< "$rel")" ] || { echo "::error::public release $TAG is not published"; exit 1; }
+          ref=$(gh api "$P/git/ref/tags/$TAG")
+          sha=$(jq -r .object.sha <<< "$ref")
+          type=$(jq -r .object.type <<< "$ref")
+          for _ in 1 2 3 4; do
+            [ "$type" = tag ] || break
+            obj=$(gh api "$P/git/tags/$sha")
+            sha=$(jq -r .object.sha <<< "$obj")
+            type=$(jq -r .object.type <<< "$obj")
+          done
+          [ "$type" = commit ] && [ "$sha" = "$PUB_SHA" ] || { echo "::error::public $TAG is $sha, but PUBLIC_PIN says $PUB_SHA"; exit 1; }
+          main_sha=$(gh api "$P/git/ref/heads/main" -q .object.sha)
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read public main"; exit 1; }
+          status=$(gh api "$P/compare/$main_sha...$PUB_SHA" -q .status)
+          case "$status" in
+            behind|identical) ;;
+            *) echo "::error::public $TAG ($PUB_SHA) is not on public main (compare: $status)"; exit 1 ;;
+          esac
+          version=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$PUB_SHA" | jq -r .version)
+          [ "$version" = "${TAG#v}" ] || { echo "::error::public package.json at $PUB_SHA is $version, not ${TAG#v}"; exit 1; }
+          target=$(jq -r '.target_commitish // empty' <<< "$rel")
+          if [[ "$target" =~ ^[0-9a-f]{40}$ ]] && [ "$target" != "$PUB_SHA" ]; then
+            echo "::error::public $TAG points at $PUB_SHA but its release targets $target"; exit 1
+          fi
+          parent=$(gh api "$P/commits/$PUB_SHA" -q '.parents[0].sha')
+          [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the first parent of public $PUB_SHA"; exit 1; }
+          prev=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$parent" | jq -r .version)
+          [ "$prev" != "$version" ] || { echo "::error::public package.json's version did not change in $PUB_SHA; not the release commit"; exit 1; }
+          # Self-host deploy jobs (deploy-prod, deploy-demo, deploy-landing,
+          # verify-release) are decoupled (#642); only release-please is required.
+          runs=$(gh api "$P/actions/workflows/release-please.yml/runs?event=push&branch=main&head_sha=$PUB_SHA&per_page=100")
+          run_id=$(jq -r --arg s "$PUB_SHA" '[.workflow_runs[] | select(.head_sha == $s and .event == "push")] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
+          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "::error::no public release-please push run for $PUB_SHA"; exit 1; }
+          jobs=$(gh api "$P/actions/runs/$run_id/jobs?filter=latest&per_page=100")
+          got=$(jq -r '[.jobs[] | select(.name == "release-please")] | if length == 1 then (.[0].conclusion // "not completed") else "missing" end' <<< "$jobs")
+          [ "$got" = success ] || { echo "::error::public job release-please: $got (run $run_id)"; exit 1; }
+          echo "public $TAG ($PUB_SHA) is published, on main, and green (run $run_id)"
+      - name: Dry run, stopping before the tag
+        if: ${{ inputs.dry_run }}
+        run: echo "dry run, so no tag and no release are created"
+      - id: app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - id: tag
+        name: Create the tag and the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$REPO/git/ref/heads/main" -q .object.sha)
+          tag_err=$(mktemp)
+          tag=found
+          existing=$(gh api "repos/$REPO/git/ref/tags/$TAG" 2> "$tag_err") || tag=error
+          if [ "$tag" = error ]; then
+            if grep -q '(HTTP 404)' "$tag_err"; then
+              tag=missing
+            else
+              cat "$tag_err" >&2
+              echo "::error::could not read tag $TAG (not a 404); nothing was created"
+              exit 1
+            fi
+          fi
+          if [ "$tag" = found ]; then
+            [ "$(jq -r .object.type <<< "$existing")" = commit ] || { echo "::error::tag $TAG is not a lightweight tag on a commit"; exit 1; }
+            tsha=$(jq -r .object.sha <<< "$existing")
+            [[ "$tsha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tag $TAG has no commit"; exit 1; }
+            status=$(gh api "repos/$REPO/compare/$main_sha...$tsha" -q .status)
+            case "$status" in
+              behind|identical) ;;
+              *) echo "::error::tag $TAG ($tsha) is not on main (compare: $status)"; exit 1 ;;
+            esac
+            if [ "$tsha" != "$SHA" ]; then
+              pin=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPO/contents/PUBLIC_PIN?ref=$tsha")
+              [ "$(sed -n 's/^tag=//p' <<< "$pin")" = "$TAG" ] && [ "$(sed -n 's/^sha=//p' <<< "$pin")" = "$PUB_SHA" ] \
+                || { echo "::error::tag $TAG already exists at $tsha, which does not pin $TAG at $PUB_SHA"; exit 1; }
+              echo "tag $TAG already points at $tsha (an earlier main commit pinning the same release); building $tsha"
+            else
+              echo "tag $TAG already points at $SHA"
+            fi
+            echo "sha=$tsha" >> "$GITHUB_OUTPUT"
+            where=(--verify-tag)
+          else
+            [ "$main_sha" = "$SHA" ] || { echo "::error::$SHA is not the head of main ($main_sha); dispatch again from main's head"; exit 1; }
+            where=(--target "$SHA")
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          fi
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" --repo "$REPO" "${where[@]}" --title "$TAG" \
+              --notes "Hosted build of $PUBLIC_REPO $TAG. The signed hosted release files are attached by cloud-release-stage.yml."
+            [ "${where[0]}" = --verify-tag ] || echo "created tag $TAG at $SHA with its release"
+          fi
+      - name: Revoke the release App token before build
+        if: ${{ always() && !inputs.dry_run && steps.app.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh api -X DELETE installation/token > /dev/null 2>&1 || true
+      - id: resolve
+        name: Resolve to one commit on main whose PUBLIC_PIN is the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not a stable vX.Y.Z tag"; exit 1; }
+          sha="${TAG_SHA:-$GITHUB_SHA}"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit $sha"; exit 1; }
+          if [ "$DRY_RUN" != true ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "a real run needs main, not $GITHUB_REF"; exit 1; }
+            pre=$(gh release view "$TAG" --repo "$REPO" --json isPrerelease -q .isPrerelease)
+            [ "$pre" = "false" ] || { echo "$TAG is a pre-release; no hosted release files"; exit 1; }
+            ref=$(gh api "repos/$REPO/git/ref/tags/$TAG")
+            tsha=$(jq -r .object.sha <<< "$ref")
+            type=$(jq -r .object.type <<< "$ref")
+            for _ in 1 2 3 4; do
+              [ "$type" = tag ] || break
+              obj=$(gh api "repos/$REPO/git/tags/$tsha")
+              tsha=$(jq -r .object.sha <<< "$obj")
+              type=$(jq -r .object.type <<< "$obj")
+            done
+            if [ "$type" != commit ] || ! [[ "$tsha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "$TAG does not resolve to a commit"; exit 1
+            fi
+            [ "$tsha" = "$sha" ] || { echo "$TAG is $tsha, not this run's commit $sha"; exit 1; }
+            target=$(gh api "repos/$REPO/releases/tags/$TAG" -q .target_commitish)
+            if [[ "$target" =~ ^[0-9a-f]{40}$ ]] && [ "$target" != "$sha" ]; then
+              echo "$TAG points at $sha but its release targets $target"; exit 1
+            fi
+          fi
+          main_sha=$(gh api "repos/$REPO/git/ref/heads/main" -q .object.sha)
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not read main"; exit 1; }
+          status=$(gh api "repos/$REPO/compare/$main_sha...$sha" -q .status)
+          case "$status" in
+            behind|identical) ;;
+            *) if [ "$DRY_RUN" = true ]; then echo "::warning::$sha is not on main (compare: $status); fine for a dry run"; else echo "$sha is not on main (compare: $status)"; exit 1; fi ;;
+          esac
+          pin=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPO/contents/PUBLIC_PIN?ref=$sha")
+          [ "$(sed -n 's/^tag=//p' <<< "$pin")" = "$TAG" ] || { echo "PUBLIC_PIN at $sha is not $TAG"; exit 1; }
+          [ "$(sed -n 's/^sha=//p' <<< "$pin")" = "$PUB_SHA" ] || { echo "PUBLIC_PIN at $sha is not public commit $PUB_SHA"; exit 1; }
+          { echo "sha=$sha"; echo "public_sha=$PUB_SHA"; echo "tag=$TAG"; echo "version=${TAG#v}"; } >> "$GITHUB_OUTPUT"
+      - name: Re-checkout private at resolved tag commit when rebuilding older commit
+        if: ${{ steps.resolve.outputs.sha != github.sha }}
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ steps.resolve.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: public/package.json
+      # No dependency cache: a main-scoped pnpm store would feed the signed bytes.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - name: pnpm install
+        working-directory: public
+        run: pnpm install --frozen-lockfile
+      - name: Fetch the public release tag
+        working-directory: public
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          PUB_SHA: ${{ steps.resolve.outputs.public_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "$TAG^{commit}")" = "$PUB_SHA"
+      - name: Build both variants and the release files, with manifest.json
+        working-directory: public
+        env:
+          BUS_PIN_REQUIRED: "1"
+          PUB_SHA: ${{ steps.resolve.outputs.public_sha }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          pnpm --filter @oa/provision build
+          node --experimental-strip-types scripts/ci/bus-pin-build.ts "$VERSION" apps/server/src/version.gen.ts -- pnpm --filter @oa/server build
+          node --experimental-strip-types scripts/ci/build-hosted-release.ts "$RUNNER_TEMP/hosted" --commit "$PUB_SHA"
+      - name: The built server reports exactly the release version
+        working-directory: public
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: grep -Fqx "export const VERSION = \"$VERSION\";" apps/server/src/version.gen.ts
+      - id: check
+        name: Verify manifest.json, then no test hooks in the release bundle
+        working-directory: public
+        run: |
+          set -euo pipefail
+          before=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
+          pnpm check-no-test-hooks "$RUNNER_TEMP/hosted/release"
+          pnpm check-no-fake-idp "$RUNNER_TEMP/hosted/release"
+          after=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
+          [ "$before" = "$after" ] || { echo "the artifact changed during the check"; exit 1; }
+          echo "$after" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+          if-no-files-found: error
+          retention-days: 7
+
+  # Names the commit this run built for tag-passed-checks.sh (#459).
+  hosted-built:
+    name: hosted-built ${{ needs.hosted-build-and-check.outputs.tag }} ${{ needs.hosted-build-and-check.outputs.sha }}
+    needs: [hosted-build-and-check]
+    if: ${{ !cancelled() && needs.hosted-build-and-check.result == 'success' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "built ${{ needs.hosted-build-and-check.outputs.tag }} at ${{ needs.hosted-build-and-check.outputs.sha }}"
+
+  hosted-sign-staging:
+    needs: [hosted-build-and-check]
+    if: ${{ !cancelled() && needs.hosted-build-and-check.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: hosted-staging
+    permissions:
+      contents: read
+    concurrency:
+      group: hosted-sign-staging-${{ needs.hosted-build-and-check.outputs.tag }}
+      cancel-in-progress: false
+    outputs:
+      staging_signed: ${{ steps.sign.outputs.staging_signed }}
+      staging_release_signature: ${{ steps.sign.outputs.staging_release_signature }}
+      staging_release_tar_sha256: ${{ steps.sign.outputs.staging_release_tar_sha256 }}
+      staging_release_record_sha256: ${{ steps.sign.outputs.staging_release_record_sha256 }}
+      staging_redline_signature: ${{ steps.sign.outputs.staging_redline_signature }}
+      staging_redline_tar_sha256: ${{ steps.sign.outputs.staging_redline_tar_sha256 }}
+      staging_redline_record_sha256: ${{ steps.sign.outputs.staging_redline_record_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.hosted-build-and-check.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - name: Assert Node 22
+        run: v=$(node --version); case "$v" in v22.*) ;; *) echo "expected Node 22, got $v" >&2; exit 1;; esac
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+      - id: sign
+        name: Sign (the key goes in on stdin only)
+        working-directory: public
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGN_ENV: staging
+          VERSION: ${{ needs.hosted-build-and-check.outputs.version }}
+          PUB_SHA: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          MANIFEST_SHA256: ${{ needs.hosted-build-and-check.outputs.manifest_sha256 }}
+          BUNDLE_SHA256: ${{ needs.hosted-build-and-check.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_SIGNING_KEY" | node scripts/ci/sign-release.mjs --dir "$RUNNER_TEMP/hosted" --env "$SIGN_ENV" --version "$VERSION" --manifest-sha256 "$MANIFEST_SHA256" --bundle-sha256 "$BUNDLE_SHA256" --commit "$PUB_SHA" --lockfile pnpm-lock.yaml --out "$RUNNER_TEMP/signed" >> "$GITHUB_OUTPUT"
+
+  hosted-sign-prod:
+    needs: [hosted-build-and-check]
+    if: ${{ !cancelled() && needs.hosted-build-and-check.result == 'success' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment: hosted-prod
+    permissions:
+      contents: read
+    concurrency:
+      group: hosted-sign-prod-${{ needs.hosted-build-and-check.outputs.tag }}
+      cancel-in-progress: false
+    outputs:
+      prod_signed: ${{ steps.sign.outputs.prod_signed }}
+      prod_release_signature: ${{ steps.sign.outputs.prod_release_signature }}
+      prod_release_tar_sha256: ${{ steps.sign.outputs.prod_release_tar_sha256 }}
+      prod_release_record_sha256: ${{ steps.sign.outputs.prod_release_record_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.hosted-build-and-check.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - name: Assert Node 22
+        run: v=$(node --version); case "$v" in v22.*) ;; *) echo "expected Node 22, got $v" >&2; exit 1;; esac
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+      - id: sign
+        name: Sign (the key goes in on stdin only)
+        working-directory: public
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGN_ENV: prod
+          VERSION: ${{ needs.hosted-build-and-check.outputs.version }}
+          PUB_SHA: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          MANIFEST_SHA256: ${{ needs.hosted-build-and-check.outputs.manifest_sha256 }}
+          BUNDLE_SHA256: ${{ needs.hosted-build-and-check.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_SIGNING_KEY" | node scripts/ci/sign-release.mjs --dir "$RUNNER_TEMP/hosted" --env "$SIGN_ENV" --version "$VERSION" --manifest-sha256 "$MANIFEST_SHA256" --bundle-sha256 "$BUNDLE_SHA256" --commit "$PUB_SHA" --lockfile pnpm-lock.yaml --out "$RUNNER_TEMP/signed" >> "$GITHUB_OUTPUT"
+
+  hosted-attach-staging:
+    needs: [hosted-build-and-check, hosted-sign-staging]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-sign-staging.result == 'success' && needs.hosted-sign-staging.outputs.staging_signed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: hosted-attach-staging-${{ needs.hosted-build-and-check.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.hosted-build-and-check.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+      - name: Attach the signed staging release files to the GitHub release
+        working-directory: public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          VERSION: ${{ needs.hosted-build-and-check.outputs.version }}
+          PUB_SHA: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          MANIFEST_SHA256: ${{ needs.hosted-build-and-check.outputs.manifest_sha256 }}
+          BUNDLE_SHA256: ${{ needs.hosted-build-and-check.outputs.bundle_sha256 }}
+          RELEASE: ${{ needs.hosted-sign-staging.outputs.staging_release_signature }}:${{ needs.hosted-sign-staging.outputs.staging_release_tar_sha256 }}:${{ needs.hosted-sign-staging.outputs.staging_release_record_sha256 }}
+          REDLINE: ${{ needs.hosted-sign-staging.outputs.staging_redline_signature }}:${{ needs.hosted-sign-staging.outputs.staging_redline_tar_sha256 }}:${{ needs.hosted-sign-staging.outputs.staging_redline_record_sha256 }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/assemble-release.mjs --dir "$RUNNER_TEMP/hosted" --env staging --version "$VERSION" --manifest-sha256 "$MANIFEST_SHA256" --bundle-sha256 "$BUNDLE_SHA256" --commit "$PUB_SHA" --lockfile pnpm-lock.yaml --out "$RUNNER_TEMP/signed" --release "$RELEASE" --redline "$REDLINE"
+          existing=$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' | grep '^oa-release-staging-' || true)
+          if [ -n "$existing" ]; then
+            mkdir -p "$RUNNER_TEMP/attached"
+            gh release download "$TAG" --repo "$REPO" --pattern 'oa-release-staging-*' --dir "$RUNNER_TEMP/attached"
+            mine=$(cd "$RUNNER_TEMP/signed" && sha256sum oa-release-staging-* | sort)
+            theirs=$(cd "$RUNNER_TEMP/attached" && sha256sum oa-release-staging-* | sort)
+            [ "$mine" = "$theirs" ] || { echo "the release already has staging assets that differ from this run's: $existing"; exit 1; }
+            echo "the staging assets are already attached and identical to this run's; nothing to upload"
+            exit 0
+          fi
+          gh release upload "$TAG" --repo "$REPO" "$RUNNER_TEMP"/signed/oa-release-staging-*
+
+  hosted-attach-prod:
+    needs: [hosted-build-and-check, hosted-sign-prod]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-sign-prod.result == 'success' && needs.hosted-sign-prod.outputs.prod_signed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: hosted-attach-prod-${{ needs.hosted-build-and-check.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.hosted-build-and-check.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+      - name: Attach the signed prod release files to the GitHub release
+        working-directory: public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          VERSION: ${{ needs.hosted-build-and-check.outputs.version }}
+          PUB_SHA: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          MANIFEST_SHA256: ${{ needs.hosted-build-and-check.outputs.manifest_sha256 }}
+          BUNDLE_SHA256: ${{ needs.hosted-build-and-check.outputs.bundle_sha256 }}
+          RELEASE: ${{ needs.hosted-sign-prod.outputs.prod_release_signature }}:${{ needs.hosted-sign-prod.outputs.prod_release_tar_sha256 }}:${{ needs.hosted-sign-prod.outputs.prod_release_record_sha256 }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/assemble-release.mjs --dir "$RUNNER_TEMP/hosted" --env prod --version "$VERSION" --manifest-sha256 "$MANIFEST_SHA256" --bundle-sha256 "$BUNDLE_SHA256" --commit "$PUB_SHA" --lockfile pnpm-lock.yaml --out "$RUNNER_TEMP/signed" --release "$RELEASE"
+          existing=$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' | grep '^oa-release-prod-' || true)
+          if [ -n "$existing" ]; then
+            mkdir -p "$RUNNER_TEMP/attached"
+            gh release download "$TAG" --repo "$REPO" --pattern 'oa-release-prod-*' --dir "$RUNNER_TEMP/attached"
+            mine=$(cd "$RUNNER_TEMP/signed" && sha256sum oa-release-prod-* | sort)
+            theirs=$(cd "$RUNNER_TEMP/attached" && sha256sum oa-release-prod-* | sort)
+            [ "$mine" = "$theirs" ] || { echo "the release already has prod assets that differ from this run's: $existing"; exit 1; }
+            echo "the prod assets are already attached and identical to this run's; nothing to upload"
+            exit 0
+          fi
+          gh release upload "$TAG" --repo "$REPO" "$RUNNER_TEMP"/signed/oa-release-prod-*
+
+  hosted-dry-run:
+    needs: [hosted-build-and-check, hosted-sign-staging]
+    if: ${{ !cancelled() && inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-sign-staging.result == 'success' && needs.hosted-sign-staging.outputs.staging_signed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.hosted-build-and-check.outputs.sha }}
+          path: private
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          path: public
+          persist-credentials: false
+      - name: Overlay this repo onto the pinned public tree
+        run: private/scripts/overlay.sh --auto-split public private
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release
+          path: ${{ runner.temp }}/hosted
+      - name: Assemble the signed staging release files (no release, no upload to it)
+        working-directory: public
+        env:
+          VERSION: ${{ needs.hosted-build-and-check.outputs.version }}
+          PUB_SHA: ${{ needs.hosted-build-and-check.outputs.public_sha }}
+          MANIFEST_SHA256: ${{ needs.hosted-build-and-check.outputs.manifest_sha256 }}
+          BUNDLE_SHA256: ${{ needs.hosted-build-and-check.outputs.bundle_sha256 }}
+          RELEASE: ${{ needs.hosted-sign-staging.outputs.staging_release_signature }}:${{ needs.hosted-sign-staging.outputs.staging_release_tar_sha256 }}:${{ needs.hosted-sign-staging.outputs.staging_release_record_sha256 }}
+          REDLINE: ${{ needs.hosted-sign-staging.outputs.staging_redline_signature }}:${{ needs.hosted-sign-staging.outputs.staging_redline_tar_sha256 }}:${{ needs.hosted-sign-staging.outputs.staging_redline_record_sha256 }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/assemble-release.mjs --dir "$RUNNER_TEMP/hosted" --env staging --version "$VERSION" --manifest-sha256 "$MANIFEST_SHA256" --bundle-sha256 "$BUNDLE_SHA256" --commit "$PUB_SHA" --lockfile pnpm-lock.yaml --out "$RUNNER_TEMP/signed" --release "$RELEASE" --redline "$REDLINE"
+          ls -l "$RUNNER_TEMP/signed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-signed-staging-dry-run
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 7
+
+  # Parallel staging R2 publish (fresh checkout + Environment hosted-staging-deploy).
+  publish-staging:
+    needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: hosted-staging-deploy
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: hosted-publish-staging
+      cancel-in-progress: false
+    timeout-minutes: 30
+    steps:
+      - name: Runs only from main
+        env:
+          REF: ${{ github.ref }}
+        run: test "$REF" = refs/heads/main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: _cloud
+          persist-credentials: false
+      - uses: ./_cloud/.github/actions/overlay
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @oa/provision build
+      - name: Load the hosted constants
+        run: bash scripts/ci/hosted-constants.sh staging .github/hosted
+      - name: Release gate
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/tag-passed-checks.sh staging "$TAG"
+      - name: Write the token files
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/hosted-publish-secrets"
+          mkdir -m 700 "$dir"
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "CLOUDFLARE_API_TOKEN is not set in this Environment"; exit 1; }
+          printf '%s\n' "$CLOUDFLARE_API_TOKEN" > "$dir/token"
+          bash scripts/ci/hosted-r2-key.sh "$dir/r2"
+      - name: Publish
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          OA_HOSTED_TOKEN_FILE: ${{ runner.temp }}/hosted-publish-secrets/token
+          OA_HOSTED_R2_FILE: ${{ runner.temp }}/hosted-publish-secrets/r2
+          OA_HOSTED_ENVIRONMENT: hosted-staging-deploy
+          GH_TOKEN: ${{ github.token }}
+        run: pnpm -s --filter @oa/hosted start publish-release --env staging --tag "$TAG"
+      - name: Remove the token files
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/hosted-publish-secrets"
+          rm -f "$d/r2" "$d/token"
+          rm -rf "$d"
+          test ! -e "$d"
+
+  # Parallel staging Worker deploy (fresh checkout + Environment hosted-staging-deploy).
+  deploy-staging:
+    needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: hosted-staging-deploy
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    concurrency:
+      group: hosted-platform-staging
+      cancel-in-progress: false
+    env:
+      ALLOW_SIGNUPS: "1"
+      ALLOW_INVITE: ""
+    timeout-minutes: 40
+    steps:
+      - name: Runs only from main
+        env:
+          REF: ${{ github.ref }}
+        run: test "$REF" = refs/heads/main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: .release-gate
+          sparse-checkout: |
+            scripts/ci
+            .github/hosted
+            .nvmrc
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .release-gate/.nvmrc
+      - id: targets
+        name: Resolve staging targets
+        run: node --experimental-strip-types .release-gate/scripts/ci/cloud-release.ts targets --hosted-file .release-gate/.github/hosted/staging.json
+      - name: Check secrets and inputs
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          TARGETS: ${{ steps.targets.outputs.targets }}
+          OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
+          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
+          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+        run: |
+          set -euo pipefail
+          [ -n "$OA_OWNER_EMAIL" ] || { echo "OA_OWNER_EMAIL is not set; the scheduler target needs it"; exit 1; }
+          [[ ! "$OA_OWNER_EMAIL" =~ [[:upper:][:space:]] ]] || { echo "OA_OWNER_EMAIL must be trimmed and lowercase"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z"; exit 1; }
+          case ",$TARGETS," in
+            *,billing,*)
+              [ -n "$STRIPE_SECRET_KEY" ] || { echo "STRIPE_SECRET_KEY is not set in hosted-staging-deploy; the billing target needs it"; exit 1; }
+              [ -n "$STRIPE_WEBHOOK_SECRET" ] || { echo "STRIPE_WEBHOOK_SECRET is not set in hosted-staging-deploy; the billing target needs it"; exit 1; }
+              [[ "$STRIPE_SECRET_KEY" =~ ^(sk|rk)_test_[A-Za-z0-9]{8,255}$ ]] || { echo "STRIPE_SECRET_KEY must be a Stripe test-mode key (sk_test_ or rk_test_) on staging; a live key is refused"; exit 1; }
+              [[ "$STRIPE_WEBHOOK_SECRET" =~ ^whsec_[A-Za-z0-9+/=_-]{8,255}$ ]] || { echo "STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_...)"; exit 1; }
+              ;;
+          esac
+      - name: The tag passed every earlier check
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash .release-gate/scripts/ci/tag-passed-checks.sh staging "$TAG"
+          bash .release-gate/scripts/ci/tag-ci-green.sh "$TAG"
+          rm -rf .release-gate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}
+          path: _cloud
+          persist-credentials: false
+      - uses: ./_cloud/.github/actions/overlay
+        with:
+          exact-tag: ${{ needs.hosted-build-and-check.outputs.tag }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: .deploy-logic
+          sparse-checkout: |
+            scripts/ops
+            scripts/ci
+            packages/provision/src
+            apps/platform-db
+            apps/billing
+            .github/hosted
+          persist-credentials: false
+      - name: Use main's deploy scripts
+        run: |
+          set -euo pipefail
+          for f in deploy-hosted-platform.sh deploy-waves.sh deploy-platform-worker.sh hosted-zones.sh platform-db.ts billing-db.ts check-migration-lock.mjs wrangler-env.ts broker-key.ts; do
+            cp ".deploy-logic/scripts/ops/$f" "scripts/ops/$f"
+          done
+          cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
+          mkdir -p "$RUNNER_TEMP/main-ci"
+          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
+            cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
+          done
+          cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
+          cp .deploy-logic/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-ci/migration-lock.json"
+          cp .deploy-logic/apps/billing/migration-lock.json "$RUNNER_TEMP/main-ci/billing-migration-lock.json"
+          rm -rf .deploy-logic
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - name: Build the Workers being deployed
+        run: pnpm --filter @oa/provision build
+      - name: Load the hosted constants
+        env:
+          OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
+        run: bash "$RUNNER_TEMP/main-ci/hosted-constants.sh" staging "$RUNNER_TEMP/main-ci/hosted"
+      - id: token_identity
+        name: The deploy token is the Environment's
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bash "$RUNNER_TEMP/main-ci/deploy-token-identity.sh" staging "$RUNNER_TEMP/main-ci/hosted"
+      - name: Resolve the resource ids
+        env:
+          TARGETS: ${{ steps.targets.outputs.targets }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bash "$RUNNER_TEMP/main-ci/hosted-resource-ids.sh" staging
+      - name: The senders' domain is onboarded in Email Sending
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          HOSTED_DIR: ${{ runner.temp }}/main-ci/hosted
+        run: bash "$RUNNER_TEMP/main-ci/provapi-token-verify.sh" staging sending
+      - id: deploy
+        name: Deploy and verify
+        env:
+          DEPLOY_ENV: staging
+          DEPLOY_ENVIRONMENT: hosted-staging-deploy
+          TARGETS: ${{ steps.targets.outputs.targets }}
+          VERIFY_ONLY: ""
+          DEPLOY_TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_DIRECTORY_CLIENT_SECRET: ${{ secrets.GOOGLE_DIRECTORY_CLIENT_SECRET }}
+          ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
+          BROKER_PIN_FILE: ${{ runner.temp }}/main-wfp.ts
+          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/migration-lock.json
+          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/billing-migration-lock.json
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
+          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+        run: |
+          set -euo pipefail
+          args=("$TARGETS" build)
+          plan="$(bash scripts/ops/deploy-waves.sh "${args[@]}")"
+          logs="$(mktemp -d)"
+          dump_logs() {
+            local f t
+            for f in "$logs"/*.log; do
+              [ -e "$f" ] || continue
+              t="$(basename "$f" .log)"
+              [ -e "$logs/$t.shown" ] && continue
+              touch "$logs/$t.shown"
+              echo "::group::$DEPLOY_ENV $t (unfinished)"
+              cat "$f"
+              echo "::endgroup::"
+            done
+          }
+          trap dump_logs EXIT
+          trap 'exit 143' TERM INT
+          mkfifo "$logs/done"
+          exec 3<> "$logs/done"
+          T=()
+          N=()
+          S=()
+          B=()
+          while read -r t rest; do
+            case "$t" in zones | scheduler) continue ;; esac
+            T+=("$t")
+            N+=("$rest")
+            S+=("")
+            B+=(0)
+          done <<< "$plan"
+          state_of() {
+            local i
+            for i in "${!T[@]}"; do
+              [ "${T[$i]}" = "$1" ] && { echo "${S[$i]}"; return 0; }
+            done
+            echo unknown
+          }
+          start() {
+            local t="${T[$1]}"
+            S[$1]=running
+            B[$1]=$SECONDS
+            {
+              rc=0
+              if [ "$t" = provisioning-build ]; then
+                pnpm --filter "@oa/provisioning..." build > "$logs/$t.log" 2>&1 3>&- || rc=$?
+              else
+                bash scripts/ops/deploy-hosted-platform.sh "$DEPLOY_ENV" "$t" > "$logs/$t.log" 2>&1 3>&- || rc=$?
+              fi
+              echo "$t $rc" >&3
+            } &
+          }
+          running=0
+          failed=""
+          while :; do
+            if [ -z "$failed" ]; then
+              for i in "${!T[@]}"; do
+                [ -z "${S[$i]}" ] || continue
+                go=1
+                read -ra ns <<< "${N[$i]}"
+                for n in ${ns[@]+"${ns[@]}"}; do
+                  [ "$(state_of "$n")" = ok ] || go=""
+                done
+                [ -n "$go" ] || continue
+                start "$i"
+                running=$((running + 1))
+              done
+            fi
+            [ "$running" -gt 0 ] || break
+            read -r t rc <&3
+            running=$((running - 1))
+            for i in "${!T[@]}"; do [ "${T[$i]}" = "$t" ] && break; done
+            touch "$logs/$t.shown"
+            echo "::group::$DEPLOY_ENV $t ($((SECONDS - B[i])) s)"
+            cat "$logs/$t.log"
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              S[i]=ok
+              [ "$t" != provisioning-build ] || export PROVISIONING_BUILT=1
+            else
+              S[i]=failed
+              echo "::error::$DEPLOY_ENV $t failed (exit $rc)"
+              failed="$failed $t"
+            fi
+          done
+          left=""
+          for i in "${!T[@]}"; do [ -n "${S[$i]}" ] || left="$left ${T[$i]}"; done
+          [ -z "$failed" ] || { echo "failed:$failed; not started:${left:- none}"; exit 1; }
+          [ -z "$left" ] || { echo "never started (a need is missing):$left"; exit 1; }
+      - name: Zones
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bash scripts/ops/hosted-zones.sh staging apply
+      - id: scheduler
+        name: Scheduler, last
+        env:
+          DEPLOY_ENV: staging
+          DEPLOY_ENVIRONMENT: hosted-staging-deploy
+          VERIFY_ONLY: ""
+          DEPLOY_TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          FLEET_SMOKE_TOKEN: ${{ secrets.FLEET_SMOKE_TOKEN }}
+          FLEET_SMOKE_SHARE_TO: ${{ secrets.FLEET_SMOKE_SHARE_TO }}
+        run: bash scripts/ops/deploy-hosted-platform.sh staging scheduler
+      - id: platform_tags
+        name: Every platform Worker runs the tag
+        if: ${{ !cancelled() && (steps.deploy.outcome != 'skipped' || steps.scheduler.outcome != 'skipped') }}
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && '1' || '' }}
+        run: bash "$RUNNER_TEMP/main-ci/platform-tags.sh" staging "$TAG"
+      - id: mark_verified
+        name: Mark the platform verified
+        if: ${{ success() && steps.platform_tags.outcome == 'success' }}
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node --experimental-strip-types --no-warnings scripts/ops/platform-db.ts mark-verified staging "$TAG"
+      - id: wake_capable
+        name: The tag's scheduler takes the fleet wake
+        if: ${{ success() && steps.mark_verified.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" staging apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
+      - name: Wake the fleet
+        if: ${{ success() && steps.mark_verified.outcome == 'success' && steps.wake_capable.outputs.capable == 'true' }}
+        timeout-minutes: 3
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" staging "$TAG"
+      - name: The deploy token's expiry
+        if: ${{ !cancelled() && steps.token_identity.outcome == 'success' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/main-ci/deploy-token-expiry.sh" staging
+
+  # Dispatches redline-staging.yml once both publish-staging and deploy-staging
+  # succeed, using the release App token so redline-staging's completion fires
+  # cloud-release-prod.yml via workflow_run.
+  dispatch-redline:
+    needs: [hosted-build-and-check, publish-staging, deploy-staging]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.publish-staging.result == 'success' && needs.deploy-staging.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: release-app
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: check
+        name: Verify tag is latest and not already gated
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+        run: node --experimental-strip-types scripts/ci/cloud-release.ts dispatch-redline-check --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+      - id: app
+        name: Mint the dispatch token
+        if: steps.check.outputs.go == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-actions: write
+      - name: Dispatch redline-staging
+        if: steps.check.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+        run: gh workflow run redline-staging.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+      - name: Start the rl-agents upgrade for the tag (waits for nothing)
+        if: steps.check.outputs.go == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+        run: |
+          set -uo pipefail
+          [[ "$TAG" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || { echo "::warning title=rl-agents upgrade::not a release tag"; exit 0; }
+          if gh workflow run staging-test-member.yml --repo "$GITHUB_REPOSITORY" --ref main -f upgrade_tag="$TAG"; then
+            echo "rl-agents: upgrade to $TAG dispatched (staging-test-member.yml)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=rl-agents upgrade::the dispatch failed; the next staging release tries again"
+          fi

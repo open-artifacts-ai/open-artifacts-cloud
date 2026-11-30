@@ -13,15 +13,17 @@
 # Two repos (#1056). GITHUB_REPOSITORY is where this gate runs; PUBLIC_REPO
 # (default open-artifacts-ai/open-artifacts) is the public repo.
 #   split mode: GITHUB_REPOSITORY holds a release for the tag. The hosted jobs
-#     (hosted-release.yml: mirror, hosted-guard, hosted-build, hosted-check,
-#     hosted-sign-<env>, hosted-attach-<env>) and the oa-release-<env>-* assets
-#     are read there; the public release, its commit on public main and
-#     public's release-please run (jobs release-please and verify-release) are
-#     read from PUBLIC_REPO. The two are tied: PUBLIC_PIN at the hosted commit
-#     must name the public tag and its commit. A dry run of hosted-release.yml
-#     (run name "(dry run)") never counts. A hosted-release run counts for the
-#     commit it built, not only the commit it ran on (#459): see
-#     check_hosted_run.
+#     (cloud-release-stage.yml: hosted-build-and-check, hosted-sign-<env>,
+#     hosted-attach-<env>; or legacy hosted-release.yml: mirror, hosted-guard,
+#     hosted-build, hosted-check, hosted-sign-<env>, hosted-attach-<env>) and
+#     the oa-release-<env>-* assets are read there; the public release, its
+#     commit on public main and public's release-please run (job release-please;
+#     self-host deploys deploy-prod, deploy-demo, deploy-landing and
+#     verify-release are exempt) are read from PUBLIC_REPO. The two are tied:
+#     PUBLIC_PIN at the hosted commit must name the public tag and its commit. A
+#     dry run of cloud-release-stage.yml / hosted-release.yml (run name "(dry
+#     run)") never counts. A hosted run counts for the commit it built, not
+#     only the commit it ran on (#459): see check_hosted_run.
 #   legacy mode: a tag GITHUB_REPOSITORY has no release for (404), or a gate
 #     running in PUBLIC_REPO itself. Before the split the hosted jobs and
 #     assets live in the public repo's release-please run, so everything is
@@ -96,52 +98,77 @@ check_run() {
   [[ "$run_id" =~ ^[0-9]+$ ]] || fail "$label run: bad id"
 }
 
-# check_hosted_run <sha>: sets `run_id` to the latest non-dry hosted-release
-# run that built commit <sha> (#459). That is a push or dispatch run whose own
-# head is <sha> (it builds the commit it runs on), or a dispatch on main's
-# newer head that rebuilt an existing tag's older commit (#457): its head is
-# not <sha>, but hosted-release.yml's hosted-built job is named
-# "hosted-built <tag> <sha>" with hosted-guard's resolved tag and commit, and
-# succeeded only when the guard did.
-check_hosted_run() {
-  local s="$1" wf=hosted-release.yml head others cand id jobs hit="" skip='["push","workflow_dispatch"]'
-  head="$(api "hosted-release run" "$C/actions/workflows/$wf/runs?branch=main&head_sha=$s&per_page=100" |
-    jq -c --arg s "$s" --argjson ev "$skip" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e))) | select((.display_title // "") | contains("(dry run)") | not) | {id, created_at}] | sort_by(.created_at) | last // empty')"
+# find_hosted_run_in <wf> <sha>: finds the latest non-dry counting run for <sha>
+# in <wf> and sets candidate_id / candidate_at (empty if none or 404). Any
+# non-404 API error fails closed.
+find_hosted_run_in() {
+  local wf="$1" s="$2" label="${1%.yml}"
+  local head_resp head="" since="" others="" id cand hit=""
+  local skip='["push","workflow_dispatch"]'
+  candidate_id=""
+  candidate_at=""
+  if head_resp="$(gh api -X GET "$C/actions/workflows/$wf/runs?branch=main&head_sha=$s&per_page=100" 2>&1)"; then
+    jq -e . > /dev/null 2>&1 <<< "$head_resp" || fail "$label run: unparsable response"
+  elif grep -q "HTTP 404" <<< "$head_resp"; then
+    return 0
+  else
+    fail "$label run: GitHub API error"
+  fi
+  head="$(jq -c --arg s "$s" --argjson ev "$skip" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e))) | select((.display_title // "") | (contains("(dry run)") or contains("(skipped)")) | not) | {id, created_at}] | sort_by(.created_at) | last // empty' <<< "$head_resp")"
   # Only a rebuild newer than the commit's own run can win (see below), so the
   # dispatch list starts there; every page of it is read.
-  since=""
   if [ -n "$head" ]; then
     since="$(jq -r '.created_at' <<< "$head")"
-    [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "hosted-release run: bad created_at"
+    [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "$label run: bad created_at"
   fi
-  others="$(api_pages "hosted-release runs" "$C/actions/workflows/$wf/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100${since:+&created=%3E%3D$since}" |
-    jq -r --arg s "$s" --arg since "$since" '[.workflow_runs[] | select(.head_sha != $s and .event == "workflow_dispatch" and .status == "completed" and .created_at >= $since) | select((.display_title // "") | contains("(dry run)") | not)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.created_at)"')"
+  others="$(api_pages "$label runs" "$C/actions/workflows/$wf/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100${since:+&created=%3E%3D$since}" |
+    jq -r --arg s "$s" --arg since "$since" '[.workflow_runs[] | select(.head_sha != $s and .event == "workflow_dispatch" and .status == "completed" and .created_at >= $since) | select((.display_title // "") | (contains("(dry run)") or contains("(skipped)")) | not)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.created_at)"')"
   # Newest first: the first run whose hosted-built job names this tag and commit.
   while read -r id cand; do
     [ -n "$id" ] || continue
-    [[ "$id" =~ ^[0-9]+$ ]] || fail "hosted-release run: bad id"
-    jobs="$(api "hosted-release jobs" "$C/actions/runs/$id/jobs?filter=latest&per_page=100")"
+    [[ "$id" =~ ^[0-9]+$ ]] || fail "$label run: bad id"
+    jobs="$(api "$label jobs" "$C/actions/runs/$id/jobs?filter=latest&per_page=100")"
     if jq -e --arg n "hosted-built $tag $s" '[.jobs[] | select(.name == $n and .status == "completed" and .conclusion == "success")] | length > 0' > /dev/null <<< "$jobs"; then
       hit="$id $cand"
       break
     fi
   done <<< "$others"
-  # The newer of the two (created_at is ISO 8601, so it sorts as text).
   if [ -n "$head" ] && { [ -z "$hit" ] || [[ "$(jq -r '.created_at' <<< "$head")" > "${hit#* }" ]]; }; then
-    run_id="$(jq -r '.id' <<< "$head")"
+    candidate_id="$(jq -r '.id' <<< "$head")"
+    candidate_at="$(jq -r '.created_at' <<< "$head")"
   elif [ -n "$hit" ]; then
-    run_id="${hit%% *}"
-  else
-    fail "hosted-release run: no push run for $s"
+    candidate_id="${hit%% *}"
+    candidate_at="${hit#* }"
   fi
-  [[ "$run_id" =~ ^[0-9]+$ ]] || fail "hosted-release run: bad id"
+}
+
+# check_hosted_run <sha>: sets `hosted_wf` and `run_id` to the latest non-dry
+# cloud-release-stage.yml or legacy hosted-release.yml run that built commit
+# <sha> (#459, #642).
+check_hosted_run() {
+  local s="$1" wf candidate_id candidate_at best_wf="" best_id="" best_at=""
+  for wf in cloud-release-stage.yml hosted-release.yml; do
+    find_hosted_run_in "$wf" "$s"
+    if [ -n "$candidate_id" ]; then
+      if [ -z "$best_id" ] || [[ "$candidate_at" > "$best_at" ]]; then
+        best_wf="$wf"
+        best_id="$candidate_id"
+        best_at="$candidate_at"
+      fi
+    fi
+  done
+  [ -n "$best_id" ] || fail "hosted-release run: no push run for $s"
+  hosted_wf="$best_wf"
+  run_id="$best_id"
+  [[ "$run_id" =~ ^[0-9]+$ ]] || fail "${hosted_wf%.yml} run: bad id"
 }
 
 # check_jobs <workflow-file> <repo-path> <run-id> <required-job>...: each
 # required job completed with success, and no other job in the run failed
-# (NPM_JOBS excepted).
+# (EXEMPT_JOBS excepted).
+EXEMPT_JOBS=()
 check_jobs() {
-  local wf="$1" r="$2" id="$3" jobs j got bad
+  local wf="$1" r="$2" id="$3" jobs j got bad exempt_json
   shift 3
   local label="${wf%.yml}"
   jobs="$(api "$label jobs" "$r/actions/runs/$id/jobs?filter=latest&per_page=100")"
@@ -151,7 +178,12 @@ check_jobs() {
     got="$(jq -r --arg n "$j" '[.jobs[] | select(.name == $n)] | if length == 1 then (if .[0].status == "completed" then (.[0].conclusion // "unknown") else "not completed (" + (.[0].status // "unknown") + ")" end) else "missing" end' <<< "$jobs")"
     [ "$got" = success ] || fail "job $j: $got"
   done
-  bad="$(jq -r --argjson npm "$(printf '%s\n' "${NPM_JOBS[@]}" | jq -R . | jq -sc .)" '[.jobs[] | select(.name as $n | $npm | index($n) | not) | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped")) | .name + ": " + (if .status != "completed" then "not completed (" + (.status // "unknown") + ")" else (.conclusion // "unknown") end)] | first // empty' <<< "$jobs")" || fail "$label jobs: unreadable"
+  if [ "${#EXEMPT_JOBS[@]}" -eq 0 ]; then
+    exempt_json='[]'
+  else
+    exempt_json="$(printf '%s\n' "${EXEMPT_JOBS[@]}" | jq -R . | jq -sc .)"
+  fi
+  bad="$(jq -r --argjson exempt "$exempt_json" '[.jobs[] | select(.name as $n | $exempt | index($n) | not) | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped")) | .name + ": " + (if .status != "completed" then "not completed (" + (.status // "unknown") + ")" else (.conclusion // "unknown") end)] | first // empty' <<< "$jobs")" || fail "$label jobs: unreadable"
   [ -z "$bad" ] || fail "job $bad"
 }
 
@@ -163,25 +195,43 @@ check_assets() {
 }
 
 # The jobs the deploy depends on. The run's own conclusion is deliberately not
-# required: pack-npm and publish-npm (npm packaging, #1455) are not a
-# dependency of the hosted deploy, so an npm auth hiccup there must not block
-# staging and prod releases (v0.122.0 was blocked that way). Each listed job
-# must be present exactly once, completed, and concluded success; missing,
-# skipped, cancelled, running or unknown statuses all block. Every other job in
-# the run (deploy-prod, deploy-landing, a job added later) must be completed
-# with success or skipped (deploy-demo is skipped when DEMO_ENABLED is off), so
-# the only jobs allowed to fail are NPM_JOBS.
-NPM_JOBS=(pack-npm publish-npm)
+# required: pack-npm, publish-npm (#1455) and public self-host deploys
+# (deploy-prod, deploy-demo, deploy-landing, verify-release — #642) are not a
+# dependency of the hosted deploy, so an npm or self-host hiccup never blocks
+# staging and prod releases. Each listed job must be present exactly once,
+# completed, and concluded success; missing, skipped, cancelled, running or
+# unknown statuses all block. Every other job in the run must be completed with
+# success or skipped, so the only jobs allowed to fail/be in-flight are
+# EXEMPT_JOBS.
+PUBLIC_EXEMPT=(
+  pack-npm
+  publish-npm
+  deploy-prod
+  deploy-demo
+  deploy-landing
+  verify-release
+)
 LEGACY_REQUIRED=(
   release-please
-  verify-release
   hosted-guard
   hosted-build
   hosted-check
   "hosted-sign-$env"
   "hosted-attach-$env"
 )
-PUBLIC_REQUIRED=(release-please verify-release)
+PUBLIC_REQUIRED=(release-please)
+STAGE_REQUIRED=(
+  hosted-build-and-check
+  "hosted-sign-$env"
+  "hosted-attach-$env"
+)
+# When cloud-release-stage.yml's own publish-staging / deploy-staging jobs call
+# this gate for env=staging, those sibling/downstream jobs are still running.
+STAGE_STAGING_EXEMPT=(
+  publish-staging
+  deploy-staging
+  dispatch-redline
+)
 HOSTED_REQUIRED=(
   mirror
   hosted-guard
@@ -209,6 +259,7 @@ if [ -z "$crel" ]; then
   rel="$(api "release $tag" "$P/releases/tags/$tag")"
   check_release "commit of $tag" "$P" "$rel"
   check_run release-please.yml "$P" "$sha" '["push"]' no
+  EXEMPT_JOBS=("${PUBLIC_EXEMPT[@]}")
   check_jobs release-please.yml "$P" "$run_id" "${LEGACY_REQUIRED[@]}"
   check_assets "$rel"
   echo "release gate: $tag passed every check for $env (commit $sha, run $run_id)"
@@ -221,13 +272,24 @@ check_release "commit of $tag" "$P" "$prel"
 psha="$sha"
 check_run release-please.yml "$P" "$psha" '["push"]' no
 prun="$run_id"
+EXEMPT_JOBS=("${PUBLIC_EXEMPT[@]}")
 check_jobs release-please.yml "$P" "$prun" "${PUBLIC_REQUIRED[@]}"
 # ...and the hosted half.
 check_release "commit of $tag in $GITHUB_REPOSITORY" "$C" "$crel"
 csha="$sha"
 check_hosted_run "$csha"
 crun="$run_id"
-check_jobs hosted-release.yml "$C" "$crun" "${HOSTED_REQUIRED[@]}"
+if [ "$hosted_wf" = cloud-release-stage.yml ]; then
+  if [ "$env" = staging ]; then
+    EXEMPT_JOBS=("${STAGE_STAGING_EXEMPT[@]}")
+  else
+    EXEMPT_JOBS=()
+  fi
+  check_jobs cloud-release-stage.yml "$C" "$crun" "${STAGE_REQUIRED[@]}"
+else
+  EXEMPT_JOBS=()
+  check_jobs hosted-release.yml "$C" "$crun" "${HOSTED_REQUIRED[@]}"
+fi
 check_assets "$crel"
 # The hosted commit must be built on exactly this public release.
 pin="$(raw "PUBLIC_PIN at $csha" "$C/contents/PUBLIC_PIN?ref=$csha")"

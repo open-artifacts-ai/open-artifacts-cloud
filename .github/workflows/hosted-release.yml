@@ -25,7 +25,10 @@ name: hosted-release
 # key) and uploaded as the workflow artifact hosted-signed-staging-dry-run.
 # The run is named "(dry run)": tag-passed-checks.sh never counts such a run.
 # dry_run=false needs main and creates the tag and the release.
-run-name: ${{ inputs.dry_run && 'hosted-release (dry run)' || 'hosted-release' }}
+run-name: ${{ inputs.dry_run && 'hosted-release (dry run)' || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN == 'v2' && 'hosted-release (skipped)' || 'hosted-release') }}
+# Slice 2A (#642): push trigger stays active by default (staging-release-chain)
+# and yields to cloud-release-stage.yml when STAGING_RELEASE_CHAIN == 'v2';
+# workflow_dispatch remains active until Slice 2B deletes legacy workflows.
 on:
   push:
     branches: [main]
@@ -54,7 +57,7 @@ jobs:
   # The tag ruleset lets only the release App create tags, and no one change or
   # delete them (rulesets A and B).
   mirror:
-    if: ${{ inputs.dry_run || github.ref == 'refs/heads/main' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref == 'refs/heads/main')) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STAGING_RELEASE_CHAIN != 'v2') }}
     runs-on: ubuntu-latest
     environment: release-app
     permissions:
@@ -127,12 +130,13 @@ jobs:
           [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the first parent of public $PUB_SHA"; exit 1; }
           prev=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$parent" | jq -r .version)
           [ "$prev" != "$version" ] || { echo "::error::public package.json's version did not change in $PUB_SHA; not the release commit"; exit 1; }
-          # The public release run of that commit: release-please and verify-release green.
+          # The public release run of that commit: release-please green (self-host
+          # deploy jobs deploy-prod/demo/landing/verify-release exempt, #642).
           runs=$(gh api "$P/actions/workflows/release-please.yml/runs?event=push&branch=main&head_sha=$PUB_SHA&per_page=100")
           run_id=$(jq -r --arg s "$PUB_SHA" '[.workflow_runs[] | select(.head_sha == $s and .event == "push")] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
           [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "::error::no public release-please push run for $PUB_SHA"; exit 1; }
           jobs=$(gh api "$P/actions/runs/$run_id/jobs?filter=latest&per_page=100")
-          for j in release-please verify-release; do
+          for j in release-please; do
             got=$(jq -r --arg n "$j" '[.jobs[] | select(.name == $n)] | if length == 1 then (.[0].conclusion // "not completed") else "missing" end' <<< "$jobs")
             [ "$got" = success ] || { echo "::error::public job $j: $got (run $run_id)"; exit 1; }
           done

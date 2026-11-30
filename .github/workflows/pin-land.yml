@@ -51,6 +51,8 @@ on:
         deploy-hosted-platform,
         redline-staging,
         prod-release-chain,
+        cloud-release-stage,
+        cloud-release-prod,
       ]
     types: [completed]
 

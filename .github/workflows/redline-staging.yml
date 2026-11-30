@@ -393,7 +393,10 @@ jobs:
             if [ "$N" -gt 0 ]; then
               guard="$(printf '%s\n' "$LIST_OUT" | grep -cE '^[[:space:]]+\[rl-a guard\]' || true)"
               if [ "$guard" -lt 1 ]; then echo "T19: the @gate set has no case of the rl-a guard project"; exit 1; fi
-              sel=(--grep "$GATE_RE")
+              # File-level parallelism across the 4 @gate specs (#642;
+              # fullyParallel stays false in playwright.staging.config.ts, and
+              # nightly later.spec.ts stays isolated at workers: 1).
+              sel=(--grep "$GATE_RE" --workers=4)
               set_name=gate
               total="$N"
             else

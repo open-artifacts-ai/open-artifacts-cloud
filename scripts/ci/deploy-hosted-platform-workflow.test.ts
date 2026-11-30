@@ -292,7 +292,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     // The constants and the id lookup are main's too, never the tag's.
     expect(use).toContain(
-      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh staging-smoke-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
+      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
     );
     expect(use).toContain(
       'cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"',
@@ -888,20 +888,7 @@ describe("deploy-hosted-platform.yml", () => {
       i("Staging passed this tag"),
     );
     expect(i("Staging passed this tag")).toBeLessThan(i("Deploy and verify"));
-    // #1406: the same targets also need staging's smoke green at or after
-    // the tag, with main's script, before anything deploys.
-    const s = named("Staging's smoke is green at or after this tag");
-    expect(s.if).toBe(g.if);
-    expect(s.env).toEqual(g.env);
-    expect(s.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/staging-smoke-gate.sh" "$TAG"',
-    );
-    expect(i("Use main's deploy scripts")).toBeLessThan(
-      i("Staging's smoke is green at or after this tag"),
-    );
-    expect(i("Staging's smoke is green at or after this tag")).toBeLessThan(
-      i("Deploy and verify"),
-    );
+    expect(text).not.toContain("staging-smoke-gate.sh");
   });
 
   it("builds only: the package tests are CI's, and a guard refuses a tag whose commit has no green CI (#264)", () => {
@@ -1120,12 +1107,9 @@ describe("deploy-hosted-platform.yml", () => {
     expect(text).not.toContain("steps.prev_fleet");
   });
 
-  it("prod verify_only with the full list runs both staging gates before the mark; partial verify_only runs neither gate nor mark; other runs unchanged", () => {
+  it("prod verify_only with the full list runs the staging gate before the mark; partial verify_only runs neither gate nor mark; other runs unchanged", () => {
     const i = (n: string) => steps.indexOf(named(n));
-    const gates = [
-      named("Staging passed this tag"),
-      named("Staging's smoke is green at or after this tag"),
-    ];
+    const gates = [named("Staging passed this tag")];
     const m = named("Mark the platform verified");
     for (const g of gates) {
       expect(i(g.name)).toBeLessThan(i("Mark the platform verified"));

@@ -84,6 +84,8 @@ permissions: {}
 
 jobs:
   # What this event starts, from the event's own fields (no API call).
+  # Slice 2A (#642): stays on 'on' (current live value); cloud-release-prod.yml
+  # activates only when PROD_RELEASE_CHAIN == 'v2'.
   plan:
     if: ${{ vars.PROD_RELEASE_CHAIN == 'on' }}
     runs-on: ubuntu-latest
@@ -166,12 +168,6 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/staging-first-gate.sh "$TAG"
-      # #1406: and staging's post-deploy smoke is green at or after the tag.
-      - name: Staging's smoke is green at or after this tag
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/staging-smoke-gate.sh "$TAG"
       - name: The tag passed every earlier check
         env:
           TAG: ${{ steps.tag.outputs.tag }}

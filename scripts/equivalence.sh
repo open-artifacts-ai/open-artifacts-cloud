@@ -156,6 +156,13 @@ ALLOW=(
   scripts/ops/deploy-hosted-platform-provisioning.test.ts
   scripts/ops/deploy-hosted-platform-scheduler.test.ts
   scripts/ops/deploy-hosted-platform-targets.test.ts
+  # Unified 3-workflow release path (#642, Proposal 2): stage + prod workflows, helper and tests.
+  .github/workflows/cloud-release-stage.yml
+  .github/workflows/cloud-release-prod.yml
+  scripts/ci/cloud-release.ts
+  scripts/ci/cloud-release.test.ts
+  scripts/ci/cloud-release-stage.test.ts
+  scripts/ci/cloud-release-prod.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

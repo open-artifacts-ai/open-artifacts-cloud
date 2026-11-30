@@ -17,6 +17,7 @@ import {
   gateRejected,
   type Input,
   isChainProdDeploy,
+  isCloudProdDeploy,
   parseView,
   type QueueRun,
   queueFailure,
@@ -1079,6 +1080,7 @@ const fake = (
     junkCount?: boolean;
     deployTitles?: string[];
     deepDeploy?: boolean;
+    cloudProdRuns?: { id: number; t: string; ok?: number }[];
     /** The completed redline-staging runs, newest first. */
     gateRuns?: { t: string; c: string | null; a: number }[];
     tagSha?: string;
@@ -1113,6 +1115,13 @@ const fake = (
         expect(a).toMatch(/per_page=1\b/);
         expect(a).toContain("--jq");
       }
+      if (wr[1] === "cloud-release-prod.yml" && wr[2] === "success") {
+        expect(a).toMatch(/per_page=100\b/);
+        expect(a).toContain("--jq");
+        if (o.junkCount) return ok("oops");
+        const r = (o.cloudProdRuns ?? []).map(({ id, t }) => ({ id, t }));
+        return ok(JSON.stringify({ n: r.length, r }));
+      }
       if (wr[1] === "deploy-hosted-platform.yml" && wr[2] === "success") {
         const page = Number(/&page=(\d+)/.exec(a)?.[1]);
         expect(a).toMatch(/per_page=100\b/);
@@ -1141,6 +1150,12 @@ const fake = (
           ? "1"
           : "0",
       );
+    }
+    const jobsMatch = /actions\/runs\/(\d+)\/jobs\?filter=latest/.exec(a);
+    if (jobsMatch) {
+      const id = Number(jobsMatch[1]);
+      const match = (o.cloudProdRuns ?? []).find((r) => r.id === id);
+      return ok(String(match?.ok ?? 0));
     }
     if (a.includes("/git/commits/"))
       return ok(JSON.stringify({ committer: { date: o.headAt ?? HEAD_AT } }));
@@ -1855,13 +1870,59 @@ describe("the release gate in run", () => {
     );
     expect(r.armed).toEqual([]);
   });
-  it("names the five workflows", () => {
+  it("recognizes cloud-release-prod.yml deploys only when publish-and-deploy-prod succeeded", () => {
+    expect(
+      isCloudProdDeploy(
+        "cloud-release-prod redline-staging v0.181.0",
+        "v0.181.0",
+      ),
+    ).toBe(true);
+    expect(
+      isCloudProdDeploy(
+        "cloud-release-prod redline-staging v0.181.0 extra",
+        "v0.181.0",
+      ),
+    ).toBe(false);
+    expect(
+      go(
+        "arm",
+        fake({
+          prodDone: false,
+          cloudProdRuns: [
+            {
+              id: 501,
+              t: "cloud-release-prod redline-staging v0.181.0",
+              ok: 1,
+            },
+          ],
+        }),
+      ).armed,
+    ).toEqual([7]);
+    const skipped = go(
+      "arm",
+      fake({
+        prodDone: false,
+        cloudProdRuns: [
+          {
+            id: 502,
+            t: "cloud-release-prod redline-staging v0.181.0",
+            ok: 0,
+          },
+        ],
+      }),
+    );
+    expect(skipped.armed).toEqual([]);
+    expect(skipped.logs.join("\n")).toMatch(/no successful prod deploy/);
+  });
+  it("names the seven gate workflows", () => {
     expect(GATE_WORKFLOWS).toEqual([
       "hosted-publish.yml",
       "staging-release-chain.yml",
       "deploy-hosted-platform.yml",
       "redline-staging.yml",
       "prod-release-chain.yml",
+      "cloud-release-stage.yml",
+      "cloud-release-prod.yml",
     ]);
   });
   it("refuses while any gate workflow is queued or in progress", () => {
@@ -1936,8 +1997,8 @@ describe("the release gate in run", () => {
         (c) =>
           c.includes("/actions/workflows/") && !c.includes("workflows/ci.yml/"),
       );
-    expect(reads.length).toBe(GATE_WORKFLOWS.length * 2 + 1);
-    expect(reads.filter((c) => c.includes("per_page=100")).length).toBe(1);
+    expect(reads.length).toBe(GATE_WORKFLOWS.length * 2 + 2);
+    expect(reads.filter((c) => c.includes("per_page=100")).length).toBe(2);
     for (const c of reads) {
       expect(c).toContain("--jq");
       expect(Number(/per_page=(\d+)/.exec(c)?.[1])).toBeLessThanOrEqual(100);

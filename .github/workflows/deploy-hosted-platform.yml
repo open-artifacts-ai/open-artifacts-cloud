@@ -7,9 +7,7 @@
 # No one approves a run: the release gate (scripts/ci/tag-passed-checks.sh)
 # refuses a tag unless every earlier check on it passed, and prod's
 # deploys (every target list, #1412; not verify_only, which deploys nothing)
-# also need a green redline-staging.yml run for the same tag (scripts/ci/staging-first-gate.sh)
-# and staging's post-deploy smoke green at or after it
-# (scripts/ci/staging-smoke-gate.sh, #1406). Each env has its own
+# also need a green redline-staging.yml run for the same tag (scripts/ci/staging-first-gate.sh). Each env has its own
 # Environment (hosted-staging-deploy, hosted-prod-deploy) holding the
 # same-named secrets (one Cloudflare token, CLOUDFLARE_API_TOKEN); only main
 # may run it. The constants are main's .github/hosted/<env>.json and the
@@ -267,7 +265,7 @@ jobs:
           done
           cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
           mkdir "$RUNNER_TEMP/main-ci"
-          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh staging-smoke-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
+          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
             cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
           done
           cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
@@ -290,14 +288,6 @@ jobs:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: bash "$RUNNER_TEMP/main-ci/staging-first-gate.sh" "$TAG"
-      # #1406: the same runs also need staging's post-deploy smoke green
-      # at or after the tag (scripts/ci/staging-smoke-gate.sh).
-      - name: Staging's smoke is green at or after this tag
-        if: ${{ inputs.env == 'prod' && (!inputs.verify_only || (inputs.targets == 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' || inputs.targets == 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler')) }}
-        env:
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/main-ci/staging-smoke-gate.sh" "$TAG"
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

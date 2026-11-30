@@ -28,7 +28,7 @@ name: hosted-release-alert
 
 on:
   workflow_run:
-    workflows: [hosted-release]
+    workflows: [hosted-release, cloud-release-stage]
     types: [completed]
     branches: [main]
 
@@ -57,8 +57,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$DISPLAY_TITLE" in
-            *"(dry run)")
-              echo "Run $RUN is a dry run: not counted, nothing changed."
+            *"(dry run)" | *"(skipped)")
+              echo "Run $RUN is inactive ($DISPLAY_TITLE): not counted, nothing changed."
               exit 0 ;;
           esac
           case "$CONCLUSION" in

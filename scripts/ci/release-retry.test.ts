@@ -26,6 +26,8 @@ const CHAIN = [
   "staging-release-chain",
   "deploy-hosted-platform",
   "prod-release-chain",
+  "cloud-release-stage",
+  "cloud-release-prod",
 ];
 
 describe("release-retry", () => {
@@ -136,6 +138,23 @@ describe("release-retry", () => {
     expect(retried({ ...fail, event: "push", title: "hosted-release" })).toBe(
       true,
     );
+    expect(
+      retried({ ...fail, event: "push", title: "cloud-release-stage" }),
+    ).toBe(true);
+    expect(
+      retried({
+        ...fail,
+        event: "workflow_dispatch",
+        title: "cloud-release-stage (dry run)",
+      }),
+    ).toBe(false);
+    expect(
+      retried({
+        ...fail,
+        event: "workflow_run",
+        title: "cloud-release-prod redline-staging v0.294.1",
+      }),
+    ).toBe(true);
     expect(
       retried({ ...fail, attempt: 3, event: "push", title: "hosted-release" }),
     ).toBe(false);

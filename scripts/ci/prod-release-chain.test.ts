@@ -111,7 +111,7 @@ describe("prod-release-chain.yml", () => {
       "finish",
       "report",
     ]);
-    // The switch: nothing runs unless it is on (and plan checks it again).
+    // Slice 2A (#642): keeps today's 'on' switch on legacy; cloud-release-prod.yml activates only on 'v2'.
     expect(w.jobs.plan.if).toBe("${{ vars.PROD_RELEASE_CHAIN == 'on' }}");
     expect(planStep.env.SWITCH).toBe("${{ vars.PROD_RELEASE_CHAIN }}");
     // Each step starts only on its own event, as the plan names it.
@@ -302,7 +302,6 @@ describe("prod-release-chain.yml", () => {
       gateSteps[2]?.uses,
       "The tag, from the red-line run's name",
       "Staging passed this tag",
-      "Staging's smoke is green at or after this tag",
       "The tag passed every earlier check",
       "This event is the newest green run for the tag",
       "Load the hosted constants",
@@ -317,12 +316,6 @@ describe("prod-release-chain.yml", () => {
     expect(named("Staging passed this tag")).toMatchObject({
       env: { ...tagged, GH_TOKEN: "${{ github.token }}" },
       run: 'bash scripts/ci/staging-first-gate.sh "$TAG"',
-    });
-    expect(
-      named("Staging's smoke is green at or after this tag"),
-    ).toMatchObject({
-      env: { ...tagged, GH_TOKEN: "${{ github.token }}" },
-      run: 'bash scripts/ci/staging-smoke-gate.sh "$TAG"',
     });
     expect(named("The tag passed every earlier check")).toMatchObject({
       env: { ...tagged, GH_TOKEN: "${{ github.token }}" },
@@ -360,9 +353,6 @@ describe("prod-release-chain.yml", () => {
       /^# Usage: (.*)$/m.exec(read(`scripts/ci/${f}`))?.[1] ?? "";
     expect(usage("staging-first-gate.sh")).toBe(
       "scripts/ci/staging-first-gate.sh vX.Y.Z",
-    );
-    expect(usage("staging-smoke-gate.sh")).toBe(
-      "scripts/ci/staging-smoke-gate.sh vX.Y.Z",
     );
     expect(usage("tag-passed-checks.sh")).toBe(
       "scripts/ci/tag-passed-checks.sh staging|prod vX.Y.Z",

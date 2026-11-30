@@ -76,9 +76,22 @@ describe("W9b: the retired hosted writes stay retired", () => {
           ],
           `${f}: ${cmd}`,
         ).toContain(cmd ?? "(argv)");
-        if (cmd === "publish-release" || cmd === "clean-partial")
+        if (cmd === "clean-partial")
           expect(f, `${f}: ${cmd}`).toBe("hosted-publish.yml");
+        if (cmd === "publish-release")
+          expect(
+            [
+              "hosted-publish.yml",
+              "cloud-release-stage.yml",
+              "cloud-release-prod.yml",
+            ],
+            `${f}: ${cmd}`,
+          ).toContain(f);
       }
+      if (f === "cloud-release-stage.yml")
+        expect(text, f).not.toMatch(/publish-release[^\n]*--env prod/);
+      if (f === "cloud-release-prod.yml")
+        expect(text, f).not.toMatch(/publish-release[^\n]*--env staging/);
     }
   });
 });
