@@ -1,7 +1,11 @@
 // OPS-B: the oa:hosted CLI in CI. Prod in CI only from the hosted-publish
 // workflow's gated job, credentials from 0600 files for prod too.
 import { describe, expect, it, vi } from "vitest";
-import { main } from "../src/cli.ts";
+import {
+  HOSTED_PUBLISH_CI_ENVIRONMENT,
+  HOSTED_PUBLISH_WORKFLOW_REF,
+  main,
+} from "../src/cli.ts";
 import { PUB, SECURITY, signed, world } from "./world.ts";
 
 const G = vi.hoisted(() => ({
@@ -237,5 +241,95 @@ describe("prod in CI: credentials from the 0600 files, with the same checks", ()
     const out = w.lines.join("\n");
     expect(out).not.toContain(w.r2Creds.accessKeyId);
     expect(out).not.toContain(w.r2Creds.secretAccessKey);
+  });
+});
+
+describe("release-bucket mutations (publish-release and clean-partial) run only in hosted-publish.yml", () => {
+  const ACTIONS = ["true", "1", undefined];
+  const REFS = ["refs/heads/main", "refs/heads/feature", undefined];
+  const WORKFLOW_REFS = [
+    HOSTED_PUBLISH_WORKFLOW_REF,
+    "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-backfill.yml@refs/heads/main",
+    "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-publish.yml@refs/heads/feature",
+    undefined,
+  ];
+  const ENVS = [
+    "hosted-staging-deploy",
+    "hosted-prod-deploy",
+    "other",
+    undefined,
+  ];
+
+  for (const cmd of ["publish-release", "clean-partial"] as const)
+    for (const env of ["staging", "prod"] as const) {
+      it(`${cmd} --env ${env} runs only with GITHUB_ACTIONS=true, main, hosted-publish.yml workflow_ref and ${HOSTED_PUBLISH_CI_ENVIRONMENT[env]}`, async () => {
+        let allowed = 0;
+        for (const a of ACTIONS)
+          for (const ref of REFS)
+            for (const wf of WORKFLOW_REFS)
+              for (const e of ENVS) {
+                const w = ciWorld(env);
+                const set = (k: string, v: string | undefined) => {
+                  if (v === undefined) delete w.deps.env[k];
+                  else w.deps.env[k] = v;
+                };
+                set("GITHUB_ACTIONS", a);
+                set("GITHUB_REF", ref);
+                set("GITHUB_WORKFLOW_REF", wf);
+                set("OA_HOSTED_ENVIRONMENT", e);
+                const ok =
+                  a === "true" &&
+                  ref === "refs/heads/main" &&
+                  wf === HOSTED_PUBLISH_WORKFLOW_REF &&
+                  e === HOSTED_PUBLISH_CI_ENVIRONMENT[env];
+                const code = await main(
+                  [cmd, "--env", env, "--tag", "v0.34.0"],
+                  w.deps,
+                );
+                const why = `${cmd} ${env} ${a} ${ref} ${wf} ${JSON.stringify(e)}`;
+                if (ok) {
+                  allowed++;
+                  // Past the parse guard: token verified and execution proceeded.
+                  expect(w.parsed()[0], why).toMatchObject({
+                    step: "token",
+                    status: "ok",
+                  });
+                } else {
+                  expect(code, why).toBe(1);
+                  expect(lastLine(w), why).toMatchObject({
+                    step: "args",
+                    status: "error",
+                  });
+                  expect(lastLine(w).message, why).toContain(
+                    "hosted-publish.yml",
+                  );
+                  expect(w.cfCalls, why).toEqual([]);
+                  expect(w.execs, why).toEqual([]);
+                  expect(w.fake.log, why).toEqual([]);
+                  expect(w.fake.r2Log, why).toEqual([]);
+                }
+              }
+        expect(allowed).toBe(1);
+      });
+    }
+
+  it("laptop runs of publish-release and clean-partial are refused even if workflow vars are set without GITHUB_ACTIONS=true", async () => {
+    for (const cmd of ["publish-release", "clean-partial"] as const)
+      for (const env of ["staging", "prod"] as const) {
+        const w = world({ env });
+        Object.assign(w.deps.env, {
+          GITHUB_REF: "refs/heads/main",
+          GITHUB_WORKFLOW_REF: HOSTED_PUBLISH_WORKFLOW_REF,
+          OA_HOSTED_ENVIRONMENT: HOSTED_PUBLISH_CI_ENVIRONMENT[env],
+        });
+        expect(
+          await main([cmd, "--env", env, "--tag", "v0.34.0"], w.deps),
+          `${cmd} ${env}`,
+        ).toBe(1);
+        expect(lastLine(w)).toMatchObject({ step: "args", status: "error" });
+        expect(w.execs).toEqual([]);
+        expect(w.fake.log).toEqual([]);
+        expect(w.fake.r2Log).toEqual([]);
+      }
   });
 });

@@ -64,17 +64,21 @@ describe("W9b: the retired hosted writes stay retired", () => {
       expect(text, f).not.toMatch(/\bpnpm\b[^\n]*\boa:hosted\b/);
       for (const [, cmd] of text.matchAll(
         /--filter @oa\/hosted start\s+(?:"\$\{[^}]*\}"|([a-z-]+))/g,
-      ))
+      )) {
         expect(
           [
             "status",
             "publish-release",
             "publish-floor",
+            "clean-partial",
             "backfill-push-keys",
             "backfill-optout-key",
           ],
           `${f}: ${cmd}`,
         ).toContain(cmd ?? "(argv)");
+        if (cmd === "publish-release" || cmd === "clean-partial")
+          expect(f, `${f}: ${cmd}`).toBe("hosted-publish.yml");
+      }
     }
   });
 });

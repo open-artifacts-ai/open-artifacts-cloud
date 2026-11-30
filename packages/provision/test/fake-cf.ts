@@ -1025,15 +1025,23 @@ export class FakeCf {
         `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>${code}</Message></Error>`,
         { status, headers: { "content-type": "application/xml", ...headers } },
       );
-    const m = url.pathname.match(/^\/([^/]+)\/(.+)$/);
-    if (!m) return xml(400, "InvalidRequest");
-    const bucket = decodeURIComponent(m[1] as string);
-    const key = m[2]
-      ?.split("/")
-      .map((x) => decodeURIComponent(x))
-      .join("/") as string;
+    const isList =
+      req.method === "GET" && url.searchParams.get("list-type") === "2";
+    const listMatch = isList ? url.pathname.match(/^\/([^/]+)$/) : null;
+    const objMatch = isList ? null : url.pathname.match(/^\/([^/]+)\/(.+)$/);
+    if (!listMatch && !objMatch) return xml(400, "InvalidRequest");
+    const bucket = decodeURIComponent(
+      (listMatch?.[1] ?? objMatch?.[1]) as string,
+    );
+    const key = objMatch
+      ? (objMatch[2]
+          ?.split("/")
+          .map((x) => decodeURIComponent(x))
+          .join("/") as string)
+      : "";
+    const faultPath = isList ? `/r2s3/${bucket}` : `/r2s3/${bucket}/${key}`;
     for (const f of this.faults) {
-      if (f.times > 0 && f.when(req.method, `/r2s3/${bucket}/${key}`)) {
+      if (f.times > 0 && f.when(req.method, faultPath)) {
         if (f.skip > 0) {
           f.skip--;
           continue;
@@ -1075,6 +1083,32 @@ export class FakeCf {
       this.r2Objects.get(bucket) ??
       this.r2Objects.set(bucket, new Map()).get(bucket);
     if (!objs) throw new Error("unreachable");
+    if (isList) {
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const delimiter = url.searchParams.get("delimiter") ?? "";
+      const prefixes = new Set<string>();
+      for (const k of objs.keys()) {
+        if (!k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        const i = delimiter ? rest.indexOf(delimiter) : -1;
+        if (i >= 0) prefixes.add(prefix + rest.slice(0, i + delimiter.length));
+      }
+      this.r2Log.push({
+        api: "s3",
+        method: "GET",
+        bucket,
+        key: `?list-type=2&prefix=${prefix}`,
+        status: 200,
+      });
+      const cpXml = [...prefixes]
+        .sort()
+        .map((p) => `<CommonPrefixes><Prefix>${p}</Prefix></CommonPrefixes>`)
+        .join("");
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>${cpXml}</ListBucketResult>`,
+        { status: 200, headers: { "content-type": "application/xml" } },
+      );
+    }
     const cur = objs.get(key);
     const ifNoneMatch = req.headers.get("if-none-match") ?? undefined;
     const ifMatch = req.headers.get("if-match") ?? undefined;

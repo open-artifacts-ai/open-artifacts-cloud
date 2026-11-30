@@ -71,16 +71,21 @@ export interface R2Releases {
   /** Deletes a probe/<32 hex> key only (probeR2Conditionals); any other key is refused. */
   deleteProbe(key: string): Promise<void>;
   /**
-   * Deletes one object of a staged release variant (pruneStaged): a key
-   * releases/<version>/release/<file> other than the record. The record,
-   * floor.json, a redline object and any other key are refused.
+   * Deletes one object of a partial/record-less release variant
+   * (cleanPartialRelease): a key releases/<version>/release/<file> other than
+   * the record. The record, floor.json, a redline object and any other key are
+   * refused.
    */
   deleteStaged(key: string): Promise<void>;
 }
 
-/** A staged release object pruneStaged may delete: never the record or the floor. */
+/** A partial release object cleanPartialRelease may delete: never the record or the floor. */
 export const STAGED_KEY =
   /^releases\/\d{1,6}\.\d{1,6}\.\d{1,6}\/release\/(?!record\.sig\.json$).+$/;
+
+/** True iff `key` is a valid staged release object that `deleteStaged` will accept. */
+export const isStagedReleaseKey = (key: string): boolean =>
+  typeof key === "string" && STAGED_KEY.test(key) && releaseKey(key);
 
 const sha256Hex = (b: Uint8Array) =>
   createHash("sha256").update(b).digest("hex");
@@ -284,7 +289,7 @@ export function r2S3Client(o: {
       await call("DELETE", key, {}, [404]);
     },
     async deleteStaged(key) {
-      if (typeof key !== "string" || !STAGED_KEY.test(key) || !releaseKey(key))
+      if (!isStagedReleaseKey(key))
         throw new Error(
           "deleteStaged only deletes a staged release object (releases/<version>/release/<file>, never the record)",
         );

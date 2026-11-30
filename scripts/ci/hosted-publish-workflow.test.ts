@@ -30,6 +30,7 @@ describe("hosted-publish.yml", () => {
     });
     expect(Object.keys(w.on.workflow_dispatch.inputs).sort()).toEqual([
       "chain_id",
+      "clean_partial_tag",
       "env",
       "floor_run_id",
       "tag",
@@ -40,6 +41,7 @@ describe("hosted-publish.yml", () => {
       "prod",
     ]);
     expect(w.on.workflow_dispatch.inputs.env.default).toBe("both");
+    expect(w["run-name"]).toContain("inputs.clean_partial_tag");
     expect(Object.keys(w.on).sort()).toEqual([
       "workflow_dispatch",
       "workflow_run",
@@ -61,6 +63,7 @@ describe("hosted-publish.yml", () => {
     expect(what.env.CONCLUSION).toBe(
       "${{ github.event.workflow_run.conclusion }}",
     );
+    expect(what.env.CLEAN_PARTIAL_TAG).toBe("${{ inputs.clean_partial_tag }}");
     expect(Object.keys(j.outputs).sort()).toEqual([
       "floor_run_id",
       "kind",
@@ -134,40 +137,46 @@ describe("hosted-publish.yml", () => {
     );
   });
 
-  it("stage-prod uploads prod's files during staging deploy and the gate, and writes no record", () => {
-    const j = w.jobs["stage-prod"];
-    expect(j.needs).toEqual(["resolve", "publish-staging"]);
-    // Best effort: a failed stage leaves a green run; publish-prod uploads the rest.
-    expect(j["continue-on-error"]).toBe(true);
-    // Only the release-please trigger (prod false), only after staging published.
-    expect(j.if).toContain("needs.resolve.outputs.prod != 'true'");
-    expect(j.if).toContain("needs.publish-staging.result == 'success'");
-    expect(j.if).toContain("needs.resolve.outputs.kind == 'release'");
-    // Not named publish-prod: the chain's "published" check reads that record.
-    expect(j.name).toBe(
-      "stage-prod ${{ needs.resolve.outputs.kind }} ${{ needs.resolve.outputs.tag }}",
-    );
-    expect(j.environment).toBe("hosted-prod-deploy");
-    // Serialized with publish-prod, so the two never race on one bucket.
-    expect(j.concurrency).toEqual(w.jobs["publish-prod"].concurrency);
-    const run = named("stage-prod", "Stage the files (no record)").run;
-    expect(run).toContain('--env prod --tag "$TAG" --stage-only');
-    expect(JSON.stringify(j)).not.toContain("--env staging");
-    expect(JSON.stringify(j)).not.toContain("publish-floor");
-    const i = (n: string) =>
-      steps("stage-prod").indexOf(named("stage-prod", n));
-    expect(i("Release gate")).toBeLessThan(i("Write the token files"));
-    expect(steps("stage-prod").at(-1)?.if).toBe("${{ always() }}");
-  });
-
-  it("publish-prod still runs the record after the red-line gate, with no stage-only flag", () => {
+  it("stage-prod is gone: releases upload only in publish-prod after the red-line gate, with no --stage-only", () => {
+    expect(w.jobs["stage-prod"]).toBeUndefined();
+    expect(Object.keys(w.jobs).sort()).toEqual([
+      "publish-prod",
+      "publish-staging",
+      "resolve",
+    ]);
+    expect(text).not.toContain("stage-prod");
+    expect(text).not.toContain("stage-only");
     expect(named("publish-prod", "Staging passed this tag").run).toBe(
       'bash scripts/ci/staging-first-gate.sh "$TAG"',
     );
-    expect(JSON.stringify(w.jobs["publish-prod"])).not.toContain("stage-only");
-    expect(JSON.stringify(w.jobs["publish-staging"])).not.toContain(
-      "stage-only",
-    );
+  });
+
+  it("clean-partial runs in the same hosted-publish-<env> concurrency group as current and pre-cutover publish runs, skips release/floor gates, and never matches release job names", () => {
+    for (const [job, env] of Object.entries(ENVS)) {
+      const j = w.jobs[job];
+      // Same group + non-cancelling queue as pre-cutover stage-prod/publish-prod reruns.
+      expect(j.concurrency).toEqual({
+        group: `hosted-publish-${env}`,
+        "cancel-in-progress": false,
+      });
+      // Release/floor gates skip when kind == 'clean-partial'.
+      expect(named(job, "Release gate").if).toBe(
+        "${{ needs.resolve.outputs.kind == 'release' }}",
+      );
+      expect(named(job, "Fetch the floor").if).toBe(
+        "${{ needs.resolve.outputs.kind == 'floor' }}",
+      );
+      if (env === "prod")
+        expect(named(job, "Staging passed this tag").if).toBe(
+          "${{ needs.resolve.outputs.kind == 'release' }}",
+        );
+      // Rendered clean-partial job name never matches staged() or release-chain release job names.
+      const rendered = String(j.name)
+        .replace("${{ needs.resolve.outputs.kind }}", "clean-partial")
+        .replace("${{ needs.resolve.outputs.tag }}", "v0.34.0");
+      expect(rendered).toBe(`publish-${env} clean-partial v0.34.0`);
+      expect(rendered).not.toBe(`publish-${env} release v0.34.0`);
+    }
   });
 
   for (const [job, env] of Object.entries(ENVS)) {
@@ -237,6 +246,9 @@ describe("hosted-publish.yml", () => {
         );
         expect(p.run).toContain(
           `floor) pnpm -s --filter @oa/hosted start publish-floor --env ${env} --floor "$FLOOR" ;;`,
+        );
+        expect(p.run).toContain(
+          `clean-partial) pnpm -s --filter @oa/hosted start clean-partial --env ${env} --tag "$TAG" ;;`,
         );
         expect(p.env.OA_HOSTED_ENVIRONMENT).toBe(`hosted-${env}-deploy`);
         const other = env === "prod" ? "staging" : "prod";
