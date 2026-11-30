@@ -40,23 +40,14 @@ jobs:
       - name: Workers do not hardcode settings the hosted env files own
         run: node --experimental-strip-types --no-warnings scripts/ci/check-hosted-owned-vars.ts
 
-  # The overlay's tests in three parallel shards (cloud #264: one job took 13
-  # min, most of a pin bump's queue run). Every shard runs the same prelude
-  # (pin checks, equivalence, install, build), then its own part: a and b split
-  # the private packages (shard-plan below, b also typechecks), c runs the
-  # root-vitest tests and the private tests inside public packages. The
-  # required check is the `overlay` job after it.
-  overlay-shard:
-    name: overlay (${{ matrix.shard }})
+  # Overlay CI split into fast parallel checks and balanced shards:
+  # - overlay-pin: runs pin-check and equivalence once (instead of repeating per shard).
+  # - overlay-typecheck: runs the 12 private package typechecks in parallel.
+  # - overlay-shard: splits the 3 heavy packages (provisioning, provision, redline),
+  #   provisioner, scheduler, admin, remaining private packages, and 5 root-test shards.
+  # The required check is the `overlay` job aggregating all three.
+  overlay-pin:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [a, b, c]
-    env:
-      # Real-build tests fail instead of skipping when the build is missing.
-      OA_REQUIRE_REAL_BUILD: "1"
-      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -220,6 +211,242 @@ jobs:
         name: equivalence (outside the private paths, the overlay equals public at SYNCED_FROM)
         run: private/scripts/equivalence.sh public-synced private
       - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        id: pkgs
+        name: plan (private packages and tests)
+        env:
+          PLAN: ${{ runner.temp }}/plan
+        run: |
+          set -euo pipefail
+          private/scripts/ci-plan.sh public private "$PLAN"
+          echo "count=$(grep -c '' "$PLAN/packages.txt" || true)" >> "$GITHUB_OUTPUT"
+      - name: no private packages yet
+        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count == '0' }}
+        run: |
+          if [ -f private/SYNCED_FROM ]; then
+            echo "::error::SYNCED_FROM exists but there are no private packages; the job must not pass empty"
+            exit 1
+          fi
+          echo "::warning::No private packages in this tree yet (before the sync). Build, typecheck and test are skipped."
+      - name: SYNCED_FROM is required once there are private packages
+        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' && steps.synced.outputs.sha == '' }}
+        run: |
+          echo "::error::the plan found private packages but there is no SYNCED_FROM: no pin tie and no equivalence check would run"
+          exit 1
+
+  overlay-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: private
+          persist-credentials: false
+          fetch-depth: 0   # pin-only.ts diffs base...head
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
+      - id: ro
+        name: pin-only bot PR? (decided by the base commit's script)
+        continue-on-error: true
+        working-directory: private
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pin_only=false
+          if [ "${EVENT_NAME:-}" = pull_request ]; then
+            d="$RUNNER_TEMP/pin-only"
+            mkdir -p "$d"
+            ok=true
+            for f in pin-only pin-bump-arm pin-bump gh-retry; do
+              git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
+            done
+            if [ "$ok" != true ]; then
+              echo "full run: the base commit has no scripts/ci/pin-only.ts yet"
+            else
+              out=$(node --experimental-strip-types --no-warnings "$d/pin-only.ts" 2> "$d/why") || out=""
+              cat "$d/why"
+              if [ "$out" = "pin-only" ]; then
+                pin_only=true
+              else
+                echo "full run: the decision did not answer pin-only"
+              fi
+            fi
+          fi
+          echo "pin_only=$pin_only" >> "$GITHUB_OUTPUT"
+      - name: pin-only bot PR
+        if: ${{ steps.ro.outputs.pin_only == 'true' }}
+        run: echo "pin-only bot PR - the merge queue runs this job in full"
+      - id: pin
+        if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: read PUBLIC_PIN
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's/^tag=//p' private/PUBLIC_PIN)
+          sha=$(sed -n 's/^sha=//p' private/PUBLIC_PIN)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::PUBLIC_PIN tag '$tag' is not vX.Y.Z"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::PUBLIC_PIN sha '$sha' is not a full sha"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: refs/tags/${{ steps.pin.outputs.tag }}
+          path: public
+          persist-credentials: false
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: overlay (checks the pin; pre-split or strict, from the pinned tree)
+        run: private/scripts/overlay.sh --auto-split public private
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: place parked hosted workflows in the overlay tree
+        run: private/scripts/place-workflows.sh private public
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          package_json_file: public/package.json
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: public/.nvmrc
+          cache: pnpm
+          cache-dependency-path: public/pnpm-lock.yaml
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: pnpm install
+        working-directory: public
+        run: pnpm install --frozen-lockfile
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        id: pkgs
+        name: plan (private packages and tests)
+        env:
+          PLAN: ${{ runner.temp }}/plan
+        run: |
+          set -euo pipefail
+          private/scripts/ci-plan.sh public private "$PLAN"
+          echo "count=$(grep -c '' "$PLAN/packages.txt" || true)" >> "$GITHUB_OUTPUT"
+          echo "dir=$PLAN" >> "$GITHUB_OUTPUT"
+      # Each private package must define typecheck and test (ci-plan checks);
+      # run them one by one, without --if-present, so each one visibly runs.
+      - name: typecheck
+        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' }}
+        working-directory: public
+        env:
+          PLAN: ${{ steps.pkgs.outputs.dir }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @oa/server run gen
+          while IFS= read -r d; do
+            echo "::group::typecheck $d"
+            pnpm --filter "./$d" run typecheck
+            echo "::endgroup::"
+            echo "typecheck ran: $d"
+          done < "$PLAN/packages.txt"
+
+  overlay-shard:
+    name: overlay (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - provisioning
+          - provision
+          - redline
+          - provisioner
+          - scheduler
+          - admin
+          - other
+          - root-0
+          - root-1
+          - root-2
+          - root-3
+          - root-4
+    env:
+      # Real-build tests fail instead of skipping when the build is missing.
+      OA_REQUIRE_REAL_BUILD: "1"
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: private
+          persist-credentials: false
+          fetch-depth: 0   # pin-only.ts diffs base...head
+      # The runner's own node is not relied on: the decision step needs Node 22.6+
+      # for --experimental-strip-types (ubuntu-latest ships 22 today).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
+      # Run once for the release bot's pin bumps: decided inside each job (a skipped
+      # or missing job would count as passing a required check). The script comes
+      # from the BASE commit, never from the code under test, and any error or any
+      # output other than exactly "pin-only" means the full run. merge_group, push
+      # and workflow_dispatch are always full. See scripts/ci/pin-only.ts.
+      - id: ro
+        name: pin-only bot PR? (decided by the base commit's script)
+        continue-on-error: true
+        working-directory: private
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pin_only=false
+          if [ "${EVENT_NAME:-}" = pull_request ]; then
+            d="$RUNNER_TEMP/pin-only"
+            mkdir -p "$d"
+            ok=true
+            for f in pin-only pin-bump-arm pin-bump gh-retry; do
+              git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
+            done
+            if [ "$ok" != true ]; then
+              echo "full run: the base commit has no scripts/ci/pin-only.ts yet"
+            else
+              out=$(node --experimental-strip-types --no-warnings "$d/pin-only.ts" 2> "$d/why") || out=""
+              cat "$d/why"
+              if [ "$out" = "pin-only" ]; then
+                pin_only=true
+              else
+                echo "full run: the decision did not answer pin-only"
+              fi
+            fi
+          fi
+          echo "pin_only=$pin_only" >> "$GITHUB_OUTPUT"
+      - name: pin-only bot PR
+        if: ${{ steps.ro.outputs.pin_only == 'true' }}
+        run: echo "pin-only bot PR - the merge queue runs this job in full"
+      - id: pin
+        if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: read PUBLIC_PIN
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's/^tag=//p' private/PUBLIC_PIN)
+          sha=$(sed -n 's/^sha=//p' private/PUBLIC_PIN)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::PUBLIC_PIN tag '$tag' is not vX.Y.Z"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::PUBLIC_PIN sha '$sha' is not a full sha"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: refs/tags/${{ steps.pin.outputs.tag }}
+          path: public
+          persist-credentials: false
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: overlay (checks the pin; pre-split or strict, from the pinned tree)
+        run: private/scripts/overlay.sh --auto-split public private
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: place parked hosted workflows in the overlay tree
+        run: private/scripts/place-workflows.sh private public
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           package_json_file: public/package.json
@@ -247,39 +474,38 @@ jobs:
           private/scripts/ci-plan.sh public private "$PLAN"
           echo "count=$(grep -c '' "$PLAN/packages.txt" || true)" >> "$GITHUB_OUTPUT"
           echo "dir=$PLAN" >> "$GITHUB_OUTPUT"
-      # Shard a takes the slowest packages, b the rest, c none. A name in A
-      # that the plan doesn't hold fails, so a rename can't drop a package
-      # from every shard; b is the plan minus A, so a new package lands in b.
+      # Six heavy packages each get their own shard; `other` takes the rest so
+      # any new private package lands there; `root-*` shards run root-vitest tests.
+      # Explicit names missing from the plan fail loudly.
       - if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' }}
         name: this shard's packages
         env:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: |
           set -euo pipefail
-          A=(apps/provisioning packages/provision tests/redline)
-          for d in "${A[@]}"; do
-            grep -qxF "$d" "$PLAN/packages.txt" || { echo "::error::shard a names $d, which the plan does not hold"; exit 1; }
+          EXPLICIT=(
+            apps/provisioning
+            packages/provision
+            tests/redline
+            apps/provisioner
+            apps/scheduler
+            apps/admin
+          )
+          for d in "${EXPLICIT[@]}"; do
+            grep -qxF "$d" "$PLAN/packages.txt" || { echo "::error::shard plan names $d, which the plan does not hold"; exit 1; }
           done
           case "$SHARD" in
-            a) printf '%s\n' "${A[@]}" > "$PLAN/shard.txt" ;;
-            b) grep -vxF -f <(printf '%s\n' "${A[@]}") "$PLAN/packages.txt" > "$PLAN/shard.txt" || true ;;
-            c) : > "$PLAN/shard.txt" ;;
-            *) echo "::error::unknown shard '$SHARD'"; exit 1 ;;
+            provisioning) printf '%s\n' apps/provisioning > "$PLAN/shard.txt" ;;
+            provision)    printf '%s\n' packages/provision > "$PLAN/shard.txt" ;;
+            redline)      printf '%s\n' tests/redline > "$PLAN/shard.txt" ;;
+            provisioner)  printf '%s\n' apps/provisioner > "$PLAN/shard.txt" ;;
+            scheduler)    printf '%s\n' apps/scheduler > "$PLAN/shard.txt" ;;
+            admin)        printf '%s\n' apps/admin > "$PLAN/shard.txt" ;;
+            other)        grep -vxF -f <(printf '%s\n' "${EXPLICIT[@]}") "$PLAN/packages.txt" > "$PLAN/shard.txt" || true ;;
+            root-*)       : > "$PLAN/shard.txt" ;;
+            *)            echo "::error::unknown shard '$SHARD'"; exit 1 ;;
           esac
           echo "shard $SHARD packages:"; cat "$PLAN/shard.txt"
-      - name: no private packages yet
-        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count == '0' }}
-        run: |
-          if [ -f private/SYNCED_FROM ]; then
-            echo "::error::SYNCED_FROM exists but there are no private packages; the job must not pass empty"
-            exit 1
-          fi
-          echo "::warning::No private packages in this tree yet (before the sync). Build, typecheck and test are skipped."
-      - name: SYNCED_FROM is required once there are private packages
-        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' && steps.synced.outputs.sha == '' }}
-        run: |
-          echo "::error::the plan found private packages but there is no SYNCED_FROM: no pin tie and no equivalence check would run"
-          exit 1
       - name: build
         if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' }}
         working-directory: public
@@ -287,24 +513,19 @@ jobs:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: |
           set -euo pipefail
-          f=()
-          while IFS= read -r d; do f+=(--filter "{./$d}..."); done < "$PLAN/packages.txt"
-          pnpm -r --if-present "${f[@]}" build
-      # Each private package must define typecheck and test (ci-plan checks);
-      # run them one by one, without --if-present, so each one visibly runs.
-      - name: typecheck
-        if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' && matrix.shard == 'b' }}
-        working-directory: public
-        env:
-          PLAN: ${{ steps.pkgs.outputs.dir }}
-        run: |
-          set -euo pipefail
-          while IFS= read -r d; do
-            echo "::group::typecheck $d"
-            pnpm --filter "./$d" run typecheck
-            echo "::endgroup::"
-            echo "typecheck ran: $d"
-          done < "$PLAN/packages.txt"
+          if [ "$SHARD" = provision ]; then
+            f=()
+            while IFS= read -r d; do f+=(--filter "{./$d}..."); done < "$PLAN/shard.txt"
+            pnpm -r --if-present "${f[@]}" build
+          else
+            pnpm --filter @oa/server run gen
+            pnpm --filter @oa/provision build
+            if [ -s "$PLAN/shard.txt" ]; then
+              f=()
+              while IFS= read -r d; do f+=(--filter "./$d"); done < "$PLAN/shard.txt"
+              pnpm -r --if-present "${f[@]}" build
+            fi
+          fi
       - name: test (private packages)
         if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' }}
         working-directory: public
@@ -318,37 +539,48 @@ jobs:
             echo "::endgroup::"
             echo "test ran: $d"
           done < "$PLAN/shard.txt"
-      - if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'c' }}
+      - if: ${{ steps.ro.outputs.pin_only != 'true' && startsWith(matrix.shard, 'root-') }}
         name: test (private scripts/ci, scripts/ops and scripts/audit)
         working-directory: public
         env:
           PLAN: ${{ steps.pkgs.outputs.dir }}
+          ROOT_SHARDS: "5"
         run: |
           set -euo pipefail
-          mapfile -t t < "$PLAN/root-tests.txt"
-          if [ "${#t[@]}" -eq 0 ]; then echo "no private root-vitest tests"; exit 0; fi
+          idx="${SHARD#root-}"
+          t=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && t+=("$f")
+          done < <(LC_ALL=C sort "$PLAN/root-tests.txt" | awk -v i="$idx" -v n="$ROOT_SHARDS" '(NR - 1) % n == i')
+          echo "root shard $idx/$ROOT_SHARDS (${#t[@]} files):"; printf '  %s\n' "${t[@]}"
+          if [ "${#t[@]}" -eq 0 ]; then echo "no root-vitest tests in this shard"; exit 0; fi
           pnpm exec vitest run "${t[@]}"
-      - if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'c' }}
+      - if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'root-0' }}
         name: test (private tests inside public packages)
         working-directory: public
         env:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: ../private/scripts/ci-public-tests.sh . "$PLAN"
 
-  # The required check: green only when every shard succeeded. always() so it
-  # runs, and reports red, when a shard fails or is cancelled: a skipped job
+  # The required check: green only when every overlay check succeeded. always()
+  # so it runs, and reports red, when a job fails or is cancelled: a skipped job
   # would count as passing.
   overlay:
-    needs: [overlay-shard]
+    needs: [overlay-pin, overlay-typecheck, overlay-shard]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: every overlay shard succeeded
+      - name: every overlay check succeeded
         env:
-          RESULT: ${{ needs.overlay-shard.result }}
+          PIN: ${{ needs.overlay-pin.result }}
+          TYPECHECK: ${{ needs.overlay-typecheck.result }}
+          SHARDS: ${{ needs.overlay-shard.result }}
         run: |
-          [ "$RESULT" = success ] || { echo "::error::overlay shards: $RESULT"; exit 1; }
-          echo "every overlay shard succeeded"
+          [ "$PIN" = success ] && [ "$TYPECHECK" = success ] && [ "$SHARDS" = success ] || {
+            echo "::error::overlay checks: pin=$PIN typecheck=$TYPECHECK shards=$SHARDS"
+            exit 1
+          }
+          echo "every overlay check succeeded"
 
   # The overlay prelude the hosted workflows use (.github/actions/overlay),
   # run for real: this repo at _cloud, then the action. Proves the tree lands

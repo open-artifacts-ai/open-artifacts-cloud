@@ -36,11 +36,13 @@ type Step = Record<string, any>;
 const GATE = "steps.ro.outputs.pin_only != 'true'";
 /** The jobs that carry a required check, with the checkout dir their ro step reads. */
 const GATED = {
+  "overlay-pin": "private",
+  "overlay-typecheck": "private",
   "overlay-shard": "private",
   lint: "_cloud",
   e2e: "_cloud",
 } as const;
-/** Overlay steps that stay on the PR: cheap checks of the pin files themselves. */
+/** Overlay-pin steps that stay on the PR: cheap checks of the pin files themselves. */
 const STAYS = ["pin", "synced"];
 
 const steps = (job: string): Step[] => ci.jobs[job].steps;
@@ -73,17 +75,40 @@ describe("ci.yml pin-only gating", () => {
           `${name} must not have a job-level if`,
         ).toBeUndefined();
   });
-  it("overlay is the shards' gate: it always runs and is green only when every shard is", () => {
+  it("overlay is the shards' gate: it always runs and is green only when every overlay check is", () => {
     const o = ci.jobs.overlay;
-    expect(o.needs).toEqual(["overlay-shard"]);
+    expect(o.needs).toEqual([
+      "overlay-pin",
+      "overlay-typecheck",
+      "overlay-shard",
+    ]);
     // always(): a skipped job would count as passing the required check.
     expect(o.if).toBe("${{ always() }}");
     expect(o.steps).toHaveLength(1);
-    expect(o.steps[0].env.RESULT).toBe("${{ needs.overlay-shard.result }}");
-    expect(o.steps[0].run).toContain('[ "$RESULT" = success ] ||');
+    expect(o.steps[0].env).toEqual({
+      PIN: "${{ needs.overlay-pin.result }}",
+      TYPECHECK: "${{ needs.overlay-typecheck.result }}",
+      SHARDS: "${{ needs.overlay-shard.result }}",
+    });
+    expect(o.steps[0].run).toContain('[ "$PIN" = success ]');
+    expect(o.steps[0].run).toContain('[ "$TYPECHECK" = success ]');
+    expect(o.steps[0].run).toContain('[ "$SHARDS" = success ]');
     expect(o.steps[0].run).toContain("exit 1");
     const sh = ci.jobs["overlay-shard"];
-    expect(sh.strategy.matrix.shard).toEqual(["a", "b", "c"]);
+    expect(sh.strategy.matrix.shard).toEqual([
+      "provisioning",
+      "provision",
+      "redline",
+      "provisioner",
+      "scheduler",
+      "admin",
+      "other",
+      "root-0",
+      "root-1",
+      "root-2",
+      "root-3",
+      "root-4",
+    ]);
     expect(sh.strategy["fail-fast"]).toBe(false);
   });
   it("every private package is tested in exactly one shard", () => {
@@ -93,14 +118,22 @@ describe("ci.yml pin-only gating", () => {
     const plan = mkdtempSync(join(tmpdir(), "shard-"));
     const pkgs = [
       "apps/admin",
+      "apps/billing",
+      "apps/dispatch",
+      "apps/inventory",
+      "apps/provisioner",
       "apps/provisioning",
       "apps/scheduler",
+      "packages/billing-core",
+      "packages/gh-oidc",
       "packages/provision",
+      "scripts/hosted",
       "tests/redline",
     ];
     writeFileSync(join(plan, "packages.txt"), `${pkgs.join("\n")}\n`);
     const got: string[] = [];
-    for (const shard of ["a", "b", "c"]) {
+    for (const shard of ci.jobs["overlay-shard"].strategy.matrix
+      .shard as string[]) {
       const r = spawnSync("bash", ["-c", step?.run], {
         env: { ...process.env, PLAN: plan, SHARD: shard },
         encoding: "utf8",
@@ -113,13 +146,57 @@ describe("ci.yml pin-only gating", () => {
       );
     }
     expect(got.sort()).toEqual([...pkgs].sort());
-    // A shard-a name the plan lacks fails rather than dropping it.
+    // An explicit shard package name the plan lacks fails rather than dropping it.
     writeFileSync(join(plan, "packages.txt"), "apps/admin\n");
     const r = spawnSync("bash", ["-c", step?.run], {
-      env: { ...process.env, PLAN: plan, SHARD: "b" },
+      env: { ...process.env, PLAN: plan, SHARD: "other" },
       encoding: "utf8",
     });
     expect(r.status).not.toBe(0);
+    rmSync(plan, { recursive: true, force: true });
+  });
+  it("every root test file is run in exactly one root-* shard", () => {
+    const step = steps("overlay-shard").find(
+      (x) =>
+        x.name === "test (private scripts/ci, scripts/ops and scripts/audit)",
+    );
+    const plan = mkdtempSync(join(tmpdir(), "root-shard-"));
+    const files = [
+      "scripts/ci/a.test.ts",
+      "scripts/ops/deploy-hosted-platform-bindings.test.ts",
+      "scripts/ops/deploy-hosted-platform-provisioning.test.ts",
+      "scripts/ops/deploy-hosted-platform-scheduler.test.ts",
+      "scripts/ops/deploy-hosted-platform-targets.test.ts",
+      "scripts/ops/deploy-hosted-platform.test.ts",
+      "scripts/audit/z.test.ts",
+    ];
+    writeFileSync(join(plan, "root-tests.txt"), `${files.join("\n")}\n`);
+    const rootShards = (
+      ci.jobs["overlay-shard"].strategy.matrix.shard as string[]
+    ).filter((s) => s.startsWith("root-"));
+    const got: string[] = [];
+    for (const shard of rootShards) {
+      const script = String(step?.run).replace(
+        /pnpm exec vitest run "\$\{t\[@\]\}"/,
+        'printf "%s\\n" "${t[@]}" > "$PLAN/got.txt"',
+      );
+      const r = spawnSync("bash", ["-c", script], {
+        env: {
+          ...process.env,
+          PLAN: plan,
+          SHARD: shard,
+          ROOT_SHARDS: String(rootShards.length),
+        },
+        encoding: "utf8",
+      });
+      expect(r.status, r.stderr).toBe(0);
+      got.push(
+        ...readFileSync(join(plan, "got.txt"), "utf8")
+          .split("\n")
+          .filter(Boolean),
+      );
+    }
+    expect(got.sort()).toEqual([...files].sort());
     rmSync(plan, { recursive: true, force: true });
   });
   for (const [job, dir] of Object.entries(GATED)) {
@@ -186,8 +263,7 @@ describe("ci.yml pin-only gating", () => {
         const from = s.findIndex((x) => x.id === "ro") + 2;
         for (const x of s.slice(from)) {
           const label = x.name ?? x.uses ?? x.run ?? x.id;
-          if (STAYS.includes(x.id)) {
-            expect(job, label).toBe("overlay-shard");
+          if (job === "overlay-pin" && STAYS.includes(x.id)) {
             expect(x.if, label).toBeUndefined();
             continue;
           }
@@ -201,18 +277,18 @@ describe("ci.yml pin-only gating", () => {
     });
   }
   it("keeps the pin read and SYNCED_FROM read on the PR, ahead of every gated step", () => {
-    const ids = steps("overlay-shard").map((x) => x.id);
+    const ids = steps("overlay-pin").map((x) => x.id);
     expect(ids.indexOf("pin")).toBeGreaterThan(ids.indexOf("ro"));
     expect(ids.indexOf("synced")).toBeGreaterThan(ids.indexOf("pin"));
-    expect(steps("overlay-shard").find((x) => x.id === "pin")?.run).toContain(
+    expect(steps("overlay-pin").find((x) => x.id === "pin")?.run).toContain(
       "is not vX.Y.Z",
     );
   });
-  it("runs the three decision steps identically", () => {
+  it("runs all five decision steps identically", () => {
     const text = (j: string) =>
       JSON.stringify({ ...roOf(j), "working-directory": 0 });
-    expect(text("lint")).toBe(text("overlay-shard"));
-    expect(text("e2e")).toBe(text("overlay-shard"));
+    for (const j of ["overlay-pin", "overlay-typecheck", "lint", "e2e"])
+      expect(text(j)).toBe(text("overlay-shard"));
   });
   it("leaves the scripts and overlay-action jobs alone", () => {
     for (const j of ["scripts", "overlay-action"]) {
