@@ -4617,4 +4617,58 @@ describe("the canary smoke's secrets (#1343)", () => {
       "oa-p-scheduler has a secret it shouldn't: ADMIN_IDENTITIES",
     );
   });
+
+  it("single-deploy when Worker already exists: auth-broker, provisioning, and scheduler deploy once after secrets (#644)", () => {
+    // 1. Existing auth-broker deploys once.
+    const ab = setup({
+      exists: ["oa-p-auth-broker"],
+      secrets: {
+        "oa-p-auth-broker": ["BROKER_STATE_KEY", "GOOGLE_CLIENT_SECRET"],
+      },
+    }).run("auth-broker", { DEPLOY_TAG: "v0.295.0" });
+    expect(ab.code, ab.err).toBe(0);
+    expect(
+      ab.log.filter((l) => l.startsWith("wrapper auth-broker prod ")),
+    ).toHaveLength(1);
+
+    // 2. Existing provisioning deploys once.
+    const pv = setup({
+      exists: ["oa-p-provisioner", "oa-p-auth-broker", "oa-p-provisioning"],
+      secrets: {
+        "oa-p-provisioning": [
+          "ADMIN_SESSION_KEY",
+          "ADMIN_BROKER_KEY",
+          "ADMIN_IDENTITIES",
+        ],
+      },
+    }).run("provisioning", { DEPLOY_TAG: "v0.295.0" });
+    expect(pv.code, pv.err).toBe(0);
+    expect(
+      pv.log.filter((l) => l.startsWith("wrapper provisioning prod ")),
+    ).toHaveLength(1);
+
+    // 3. Existing scheduler with smoke secret deploys once (after secret put).
+    const sc = setup({
+      exists: [...SCHED_DEPS("p"), "oa-p-scheduler"],
+      secrets: {
+        "oa-p-scheduler": ["FLEET_SMOKE_SHARE_TO"],
+      },
+    }).run("scheduler", {
+      FLEET_SMOKE_SHARE_TO: TO,
+      DEPLOY_TAG: "v0.295.0",
+    });
+    expect(sc.code, sc.err).toBe(0);
+    expect(
+      sc.log.filter((l) => l.startsWith("wrapper scheduler prod ")),
+    ).toHaveLength(1);
+    const lastPut = sc.log.reduce(
+      (m, l, i) => (l.startsWith("stdin-len") ? i : m),
+      -1,
+    );
+    const deployIdx = sc.log.findIndex((l) =>
+      l.startsWith("wrapper scheduler prod "),
+    );
+    expect(lastPut).toBeGreaterThan(-1);
+    expect(deployIdx).toBeGreaterThan(lastPut);
+  });
 });

@@ -2150,12 +2150,20 @@ describe("t19 gate tier", () => {
       `#!/usr/bin/env bash
 case "$*" in
   *--list*)
-    if [[ "$*" == *--project* ]]; then n=${counts.guard}; kind=guard
-    elif [[ "$*" == *"--grep @gate(\\s|$)"* ]]; then n=${counts.gate}; kind=gate
-    else n=${counts.all}; kind=all; fi
-    if [ "$kind" = "${broken}" ]; then echo "Error: browserType.launch crashed"; exit 2; fi
-    if [ "$n" -eq 0 ]; then echo "Error: No tests found"; exit 1; fi
-    echo "Listing tests:"; echo "Total: $n tests in 3 files"; exit 0;;
+    echo "LIST $*" >> "$LIST_CALLS"
+    if [ "${broken}" = "all" ]; then echo "Error: browserType.launch crashed"; exit 2; fi
+    if [ "${counts.all}" -eq 0 ]; then echo "Error: No tests found"; exit 1; fi
+    echo "Listing tests:"
+    for ((i = 0; i < ${counts.guard}; i++)); do
+      echo "  [rl-a guard] › guard.setup.ts:$((i+1)):1 › guard $i @gate"
+    done
+    for ((i = 0; i < $((${counts.gate} - ${counts.guard})); i++)); do
+      echo "  [staging] › gate.spec.ts:$((i+1)):1 › gate $i @gate"
+    done
+    for ((i = 0; i < $((${counts.all} - ${counts.gate})); i++)); do
+      echo "  [staging] › other.spec.ts:$((i+1)):1 › other $i @gated"
+    done
+    echo "Total: ${counts.all} tests in 3 files"; exit 0;;
 esac
 echo "RUN $*" >> "$CALLS"
 `,
@@ -2163,15 +2171,22 @@ echo "RUN $*" >> "$CALLS"
     );
     const run = (env: Record<string, string>) => {
       const calls = join(dir, "calls");
+      const listCalls = join(dir, "list-calls");
       writeFileSync(calls, "");
+      writeFileSync(listCalls, "");
       const r = runBash(String(step.run), {
         RUNNER_TEMP: dir,
         CALLS: calls,
+        LIST_CALLS: listCalls,
         T19_EXPECT_TIER: "team",
         PATH: `${join(dir, "bin")}:${process.env.PATH}`,
         ...env,
       });
-      return { r, calls: readFileSync(calls, "utf8") };
+      return {
+        r,
+        calls: readFileSync(calls, "utf8"),
+        listCalls: readFileSync(listCalls, "utf8").split("\n").filter(Boolean),
+      };
     };
     return { dir, run };
   }
@@ -2185,8 +2200,9 @@ echo "RUN $*" >> "$CALLS"
         { T19_FULL: "" },
       ];
       for (const env of envs) {
-        const { r, calls } = sb.run(env);
+        const { r, calls, listCalls } = sb.run(env);
         expect(r.status, r.stdout + r.stderr).toBe(0);
+        expect(listCalls).toHaveLength(1);
         expect(r.stdout).toContain("T19 set: gate, 9 tests");
         expect(calls).toBe(
           "RUN --filter @oa/dashboard exec playwright test -c playwright.staging.config.ts --trace retain-on-failure --grep @gate(\\s|$)\n",
@@ -2243,27 +2259,20 @@ echo "RUN $*" >> "$CALLS"
   });
 
   it('a list that fails is an error, never zero: no fallback, nothing runs; only "No tests found" counts as zero', () => {
-    for (const broken of ["all", "gate"] as const) {
-      const sb = sandbox({ all: 24, gate: 9, guard: 2 }, broken);
-      try {
-        for (const env of [{}, { T19_FULL: "true" }] as Record<
-          string,
-          string
-        >[]) {
-          const { r, calls } = sb.run(env);
-          // The gate-listing break only matters when the gate lists.
-          if (broken === "gate" && env.T19_FULL) {
-            expect(r.status).toBe(0);
-            continue;
-          }
-          expect(r.status, `${broken} ${JSON.stringify(env)}`).toBe(1);
-          expect(r.stdout).toContain("T19: could not list the tests");
-          expect(r.stdout).not.toContain("running every spec");
-          expect(calls).toBe("");
-        }
-      } finally {
-        rmSync(sb.dir, { recursive: true, force: true });
+    const sb = sandbox({ all: 24, gate: 9, guard: 2 }, "all");
+    try {
+      for (const env of [{}, { T19_FULL: "true" }] as Record<
+        string,
+        string
+      >[]) {
+        const { r, calls } = sb.run(env);
+        expect(r.status, JSON.stringify(env)).toBe(1);
+        expect(r.stdout).toContain("T19: could not list the tests");
+        expect(r.stdout).not.toContain("running every spec");
+        expect(calls).toBe("");
       }
+    } finally {
+      rmSync(sb.dir, { recursive: true, force: true });
     }
   });
 

@@ -668,9 +668,13 @@ case "$target" in
     fi
     [[ "$found" =~ ^[0-9a-f]{32}$ ]] || { echo "KV namespace $ns: want exactly one, with a 32 hex id" >&2; exit 1; }
     OAUTH_KV_ID="$found"
-    PLATFORM_DB_ID="$PLATFORM_DB_ID" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
-      SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
     W="oa-$P-provisioning"
+    # First-time bootstrap only: create the Worker before secret puts; when it
+    # already exists, put secrets first and deploy once with the release tag (#644).
+    if [ -z "$VERIFY_ONLY" ] && ! worker_exists "$W"; then
+      PLATFORM_DB_ID="$PLATFORM_DB_ID" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
+        SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
+    fi
     have="$(secret_names "$W")"
     if ! grep -qx ADMIN_SESSION_KEY <<< "$have" && secret_absent "$W" ADMIN_SESSION_KEY; then
       openssl rand -base64 32 | put_secret "$W" provisioning ADMIN_SESSION_KEY
@@ -843,8 +847,12 @@ case "$target" in
         echo "oa-$P-auth-broker has no GOOGLE_CLIENT_SECRET: set it in the Environment and rerun" >&2; exit 1
       fi
     fi
-    BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
-      deploy auth-broker
+    # First-time bootstrap only: create the Worker before secret puts; when it
+    # already exists, put secrets first and deploy once with the release tag (#644).
+    if [ -z "$VERIFY_ONLY" ] && ! worker_exists oa-$P-auth-broker; then
+      BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
+        deploy auth-broker
+    fi
     # Read first: a failed listing stops here, never reads as "absent" (which
     # would replace a live key). Secrets survive `wrangler deploy`, so the
     # Google secret is put only when given (rotation) or absent.
@@ -858,7 +866,7 @@ case "$target" in
     if ! grep -qx BROKER_STATE_KEY <<< "$have" && secret_absent oa-$P-auth-broker BROKER_STATE_KEY; then
       openssl rand -base64 32 | put_secret oa-$P-auth-broker auth-broker BROKER_STATE_KEY
     fi
-    # Again after the secrets: the serving version carries the tag.
+    # Single tagged deploy (or final tagged deploy after bootstrap secrets).
     BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
       deploy auth-broker
     S="$(settings oa-$P-auth-broker)"
@@ -878,8 +886,12 @@ case "$target" in
         echo "oa-$P-directory-broker has no GOOGLE_DIRECTORY_CLIENT_SECRET: set it in the Environment and rerun" >&2; exit 1
       fi
     fi
-    DIRECTORY_REGISTRY_ID="$DIRECTORY_REGISTRY_ID" GOOGLE_DIRECTORY_CLIENT_ID_PROD="$GOOGLE_DIRECTORY_CLIENT_ID" \
-      deploy directory-broker
+    # First-time bootstrap only: create the Worker before secret puts; when it
+    # already exists, put secrets first and deploy once with the release tag (#644).
+    if [ -z "$VERIFY_ONLY" ] && ! worker_exists oa-$P-directory-broker; then
+      DIRECTORY_REGISTRY_ID="$DIRECTORY_REGISTRY_ID" GOOGLE_DIRECTORY_CLIENT_ID_PROD="$GOOGLE_DIRECTORY_CLIENT_ID" \
+        deploy directory-broker
+    fi
     # Read first: a failed listing stops here, never reads as "absent" (which
     # would replace a live key). Secrets survive `wrangler deploy`, so the
     # Google secret is put only when given (rotation) or absent.
@@ -893,7 +905,7 @@ case "$target" in
     if ! grep -qx DIRECTORY_STATE_KEY <<< "$have" && secret_absent oa-$P-directory-broker DIRECTORY_STATE_KEY; then
       openssl rand -base64 32 | put_secret oa-$P-directory-broker directory-broker DIRECTORY_STATE_KEY
     fi
-    # Again after the secrets: the serving version carries the tag.
+    # Single tagged deploy (or final tagged deploy after bootstrap secrets).
     DIRECTORY_REGISTRY_ID="$DIRECTORY_REGISTRY_ID" GOOGLE_DIRECTORY_CLIENT_ID_PROD="$GOOGLE_DIRECTORY_CLIENT_ID" \
       deploy directory-broker
     S="$(settings oa-$P-directory-broker)"
@@ -1063,17 +1075,18 @@ case "$target" in
         ALERT_TO="$ALERT_TO" ALERT_FROM="$ALERT_FROM" SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" \
         deploy scheduler
     }
-    # The tag order (#1040): a secret put makes an untagged version, so a
-    # tagged deploy follows the puts (deploys keep secrets). The scheduler's
-    # tag is read by the chain (worker-tag.sh exits on an untagged scheduler),
-    # so it must never be left untagged: if a put still fails after its
-    # retries, the last tagged deploy runs anyway (an earlier put may already
-    # have made an untagged version), and then the run is red (#55). That
-    # deploy is retried the same bounded way. The Environment always provides
-    # the values and a secret's value can't be read back (only its name is
-    # listed), so "only when changed" can't be known: they are put every run.
-    sched_deploy
+    # The tag order (#1040, #644): a secret put makes an untagged version, so a
+    # tagged deploy follows the puts (deploys keep secrets). When the scheduler
+    # already exists, skip the pre-secret deploy and deploy once after the puts
+    # (only bootstrap when absent). The scheduler's tag is read by the chain
+    # (worker-tag.sh exits on an untagged scheduler), so it must never be left
+    # untagged: if a put still fails after its retries, the final tagged deploy
+    # runs anyway (an earlier put may already have made an untagged version),
+    # and then the run is red (#55). That deploy is retried the same bounded way.
     if [ -n "$smoke_puts" ]; then
+      if [ -z "$VERIFY_ONLY" ] && ! worker_exists oa-$P-scheduler; then
+        sched_deploy
+      fi
       put_failed=""
       for k in $smoke_puts; do
         if ! printf '%s' "${!k}" | put_secret oa-$P-scheduler scheduler "$k"; then
@@ -1101,6 +1114,8 @@ case "$target" in
         echo "oa-$P-scheduler: the tagged deploy after the secrets failed: the scheduler may serve an untagged version" >&2
         exit 1
       fi
+    else
+      sched_deploy
     fi
     S="$(settings oa-$P-scheduler)"
     billing_bound "$S" scheduler ""
