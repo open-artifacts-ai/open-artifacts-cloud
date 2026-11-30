@@ -518,6 +518,7 @@ jobs:
             while IFS= read -r d; do f+=(--filter "{./$d}..."); done < "$PLAN/shard.txt"
             pnpm -r --if-present "${f[@]}" build
           else
+            pnpm --filter @oa/server run gen
             pnpm --filter @oa/provision build
             if [ -s "$PLAN/shard.txt" ]; then
               f=()
