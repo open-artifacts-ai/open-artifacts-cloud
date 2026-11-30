@@ -22,7 +22,7 @@
     },
     {
       "file": "smoke/standing.test.ts",
-      "name": "rl-a > prod-clean: the published prod releases are the signed customer build and no prod install shows test hooks"
+      "name": "rl-a > prod-clean: the prod release floor verifies and no prod install shows test hooks"
     },
     {
       "file": "smoke/standing.test.ts",

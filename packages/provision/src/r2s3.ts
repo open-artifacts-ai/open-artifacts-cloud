@@ -22,8 +22,9 @@ export interface R2Credentials {
 export const r2S3Origin = (accountId: string) =>
   `https://${accountId}.r2.cloudflarestorage.com`;
 
-/** The keys the S3 client touches: release objects, the floor, and probe keys. */
+/** The keys the S3 client touches: release objects, the floor, catalog index, and probe keys. */
 const PROBE_KEY = /^probe\/[0-9a-f]{32}$/;
+const CATALOG_INDEX_KEY = "catalog/index.json";
 const releaseKey = (key: string) =>
   key.length <= 1024 &&
   key.startsWith("releases/") &&
@@ -39,8 +40,16 @@ export interface R2Releases {
   get(
     key: string,
     opts?: { maxBytes?: number },
-  ): Promise<{ bytes: Uint8Array; etag: string } | null>;
-  head(key: string): Promise<{ size: number; etag: string } | null>;
+  ): Promise<{
+    bytes: Uint8Array;
+    etag: string;
+    uploaded?: number | null;
+  } | null>;
+  head(key: string): Promise<{
+    size: number;
+    etag: string;
+    uploaded?: number | null;
+  } | null>;
   /**
    * A conditional PutObject. A failed condition is a CfError with status 412,
    * on any try: a 412 is never taken as success here (the caller decides).
@@ -50,19 +59,33 @@ export interface R2Releases {
     bytes: Uint8Array,
     cond: R2PutCondition,
   ): Promise<{ etag: string }>;
+  /**
+   * Lists one page of `/`-delimited common prefixes under `prefix`
+   * (ListObjectsV2, up to 1000 per page). Paginated to completion once when
+   * bootstrapping `catalog/index.json` (#641).
+   */
+  listPrefixes?(
+    prefix: string,
+    cursor?: string,
+  ): Promise<{ prefixes: string[]; truncated: boolean; nextCursor?: string }>;
   /** Deletes a probe/<32 hex> key only (probeR2Conditionals); any other key is refused. */
   deleteProbe(key: string): Promise<void>;
   /**
-   * Deletes one object of a staged release variant (pruneStaged): a key
-   * releases/<version>/release/<file> other than the record. The record,
-   * floor.json, a redline object and any other key are refused.
+   * Deletes one object of a partial/record-less release variant
+   * (cleanPartialRelease): a key releases/<version>/release/<file> other than
+   * the record. The record, floor.json, a redline object and any other key are
+   * refused.
    */
   deleteStaged(key: string): Promise<void>;
 }
 
-/** A staged release object pruneStaged may delete: never the record or the floor. */
+/** A partial release object cleanPartialRelease may delete: never the record or the floor. */
 export const STAGED_KEY =
   /^releases\/\d{1,6}\.\d{1,6}\.\d{1,6}\/release\/(?!record\.sig\.json$).+$/;
+
+/** True iff `key` is a valid staged release object that `deleteStaged` will accept. */
+export const isStagedReleaseKey = (key: string): boolean =>
+  typeof key === "string" && STAGED_KEY.test(key) && releaseKey(key);
 
 const sha256Hex = (b: Uint8Array) =>
   createHash("sha256").update(b).digest("hex");
@@ -96,9 +119,12 @@ export function r2S3Client(o: {
     o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
 
   const pathOf = (key: string) => {
-    if (typeof key !== "string" || !(releaseKey(key) || PROBE_KEY.test(key)))
+    if (
+      typeof key !== "string" ||
+      !(releaseKey(key) || key === CATALOG_INDEX_KEY || PROBE_KEY.test(key))
+    )
       throw new Error(
-        "R2 S3 calls are for release keys (releases/...) and probe keys only",
+        "R2 S3 calls are for release keys (releases/...), catalog/index.json, and probe keys only",
       );
     return `/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
   };
@@ -166,7 +192,12 @@ export function r2S3Client(o: {
     async get(key, opts) {
       const r = await call("GET", key, { maxBytes: opts?.maxBytes }, [404]);
       if (r.status === 404) return null;
-      return { bytes: r.bytes ?? new Uint8Array(), etag: etagOf(r.headers) };
+      const lm = Date.parse(r.headers.get("last-modified") ?? "");
+      return {
+        bytes: r.bytes ?? new Uint8Array(),
+        etag: etagOf(r.headers),
+        uploaded: Number.isFinite(lm) ? lm : null,
+      };
     },
     async head(key) {
       const r = await call("HEAD", key, {}, [404]);
@@ -174,7 +205,12 @@ export function r2S3Client(o: {
       const size = Number(r.headers.get("content-length"));
       if (!Number.isSafeInteger(size) || size < 0)
         throw new CfError("HEAD", `r2s3:${pathOf(key)}`, r.status, "no size");
-      return { size, etag: etagOf(r.headers) };
+      const lm = Date.parse(r.headers.get("last-modified") ?? "");
+      return {
+        size,
+        etag: etagOf(r.headers),
+        uploaded: Number.isFinite(lm) ? lm : null,
+      };
     },
     async put(key, bytes, cond) {
       const headers: Record<string, string> =
@@ -201,6 +237,48 @@ export function r2S3Client(o: {
       );
       return { etag: etagOf(r.headers) };
     },
+    async listPrefixes(prefix, cursor) {
+      if (prefix !== "releases/")
+        throw new Error("listPrefixes only lists releases/");
+      const q = new URLSearchParams({
+        delimiter: "/",
+        "list-type": "2",
+        "max-keys": "1000",
+        prefix,
+      });
+      if (cursor) q.set("continuation-token", cursor);
+      const url = `${origin}/${bucket}?${q.toString()}`;
+      const signed = await new AwsV4Signer({
+        method: "GET",
+        url,
+        headers: { "x-amz-content-sha256": sha256Hex(new Uint8Array()) },
+        accessKeyId,
+        secretAccessKey,
+        service: "s3",
+        region: "auto",
+      }).sign();
+      const res = await f(signed.url.toString(), {
+        method: "GET",
+        headers: signed.headers,
+      });
+      const text = await res.text().catch(() => "");
+      if (!res.ok)
+        throw new CfError("GET", `r2s3:/${bucket}`, res.status, s3Code(text));
+      const prefixes: string[] = [];
+      const re =
+        /<CommonPrefixes>\s*<Prefix>([^<]+)<\/Prefix>\s*<\/CommonPrefixes>/g;
+      for (const m of text.matchAll(re)) if (m[1]) prefixes.push(m[1]);
+      const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(text);
+      const nextCursor =
+        /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(
+          text,
+        )?.[1];
+      return {
+        prefixes,
+        truncated,
+        ...(nextCursor ? { nextCursor } : {}),
+      };
+    },
     async deleteProbe(key) {
       // Only probeR2Conditionals' throwaway keys; a release object or
       // floor.json is never deleted through this client.
@@ -211,7 +289,7 @@ export function r2S3Client(o: {
       await call("DELETE", key, {}, [404]);
     },
     async deleteStaged(key) {
-      if (typeof key !== "string" || !STAGED_KEY.test(key) || !releaseKey(key))
+      if (!isStagedReleaseKey(key))
         throw new Error(
           "deleteStaged only deletes a staged release object (releases/<version>/release/<file>, never the record)",
         );

@@ -672,6 +672,27 @@ describe("R16 releases", () => {
       e.provisioner.calls.filter((c) => c.method === "releases").length,
     ).toBe(1);
   });
+
+  it("?version=<v> uses O(1) PROVISIONER.releases({ version }) instead of full catalog (#641)", async () => {
+    const e = fakeEnv();
+    const target = FAKE_RELEASES[0]?.version ?? "1.42.0";
+    const hit = await call(e, ADMIN_P, "R16", { query: { version: target } });
+    expect(hit.status).toBe(200);
+    expect(hit.body).toEqual({
+      items: [{ ...FAKE_RELEASES[0], latest: false }],
+      platform: "1.42.0",
+    });
+    const miss = await call(e, ADMIN_P, "R16", {
+      query: { version: "0.0.1" },
+    });
+    expect(miss.status).toBe(200);
+    expect(miss.body).toEqual({ items: [], platform: "1.42.0" });
+    expect(
+      e.provisioner.calls
+        .filter((c) => c.method === "releases")
+        .map((c) => c.arg),
+    ).toEqual([{ version: target }, { version: "0.0.1" }]);
+  });
 });
 
 describe("R18 slug check", () => {

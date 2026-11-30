@@ -709,3 +709,19 @@ describe("parseTargets for the smoke (rl-a only)", () => {
     expect(secretsOf(t.a).hookKey).toBe("k".repeat(40));
   });
 });
+
+describe("prod-clean scope (cloud #641)", () => {
+  it("staging smoke uses releaseCheck: floor; nightly guard and hourly monitor retain full prodClean", () => {
+    const standing = readFileSync(join(pkg, "smoke/standing.test.ts"), "utf8");
+    expect(standing).toContain('releaseCheck: "floor"');
+    const guard = readFileSync(join(pkg, "live/guard.test.ts"), "utf8");
+    expect(guard).toContain("guardProdClean(T)");
+    expect(guard).not.toContain("releaseCheck");
+    const monitor = readFileSync(
+      join(pkg, "../../apps/inventory/scripts/prodclean-monitor.ts"),
+      "utf8",
+    );
+    expect(monitor).toContain("prodClean(probe, opts)");
+    expect(monitor).not.toContain("releaseCheck");
+  });
+});

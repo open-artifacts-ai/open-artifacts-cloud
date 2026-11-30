@@ -5,9 +5,9 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   bucketPublishedAt,
-  bucketVersions,
   CfError,
   cfClient,
+  indexedReleaseCatalog,
   isCatalogVersion,
   type R2CatalogBucket,
   r2BindingReleaseReader,
@@ -50,14 +50,20 @@ export async function listReleases(
   const e = deployEnv(env.OA_ENV);
   const bucket = env.RELEASES as unknown as R2CatalogBucket;
   if (o.version !== undefined && !isCatalogVersion(o.version)) return [];
-  const versions =
-    o.version === undefined ? await bucketVersions(bucket) : [o.version];
-  return releaseCatalog({
+  if (o.version !== undefined) {
+    return releaseCatalog({
+      release: r2BindingReleaseReader(bucket, e),
+      env: e,
+      versions: [o.version],
+      publishedAt: bucketPublishedAt(bucket),
+      only: o.version,
+    });
+  }
+  return indexedReleaseCatalog({
+    bucket,
     release: r2BindingReleaseReader(bucket, e),
     env: e,
-    versions,
     publishedAt: bucketPublishedAt(bucket),
-    ...(o.version === undefined ? {} : { only: o.version }),
   });
 }
 

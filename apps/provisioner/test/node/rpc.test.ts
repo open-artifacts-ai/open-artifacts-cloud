@@ -2,7 +2,13 @@
 // RELEASES, siteverify with the env widget's secret (or Turnstile's test
 // secret for a staging test user only), and the token's status. No answer
 // carries a token or secret.
-import { FLOOR_KEY, RECORD_FILE, releaseKey } from "@oa/provision";
+import {
+  CATALOG_INDEX_KEY,
+  encodeCatalogIndex,
+  FLOOR_KEY,
+  RECORD_FILE,
+  releaseKey,
+} from "@oa/provision";
 import { ReleaseSchema, TokenStatusSchema } from "@oa/provisioning-contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TEST_PUBKEY } from "../../../../packages/provision/test/fixtures/release.js";
@@ -129,6 +135,124 @@ describe("releases()", () => {
     w.r2.reads.length = 0;
     expect(await listReleases(w.env, { version: "../floor" })).toEqual([]);
     expect(w.r2.reads).toEqual([]);
+  });
+
+  it("RPC listReleases: indexed 50,001-prefix bucket uses <=2 total R2 ops (0 LISTs, 0 record GETs, 0 HEADs) and surfaces older latest; missing/corrupt index on truncated bucket refuses (#641)", async () => {
+    const wrapPaginated = (extraPrefixCount: number) => {
+      const extra = Array.from(
+        { length: extraPrefixCount },
+        (_, i) => `releases/0.${1000 + i}.0/`,
+      );
+      let listCalls = 0;
+      let getCalls = 0;
+      let headCalls = 0;
+      let enumerated = 0;
+      const proxy = {
+        get: (k: string) => {
+          getCalls++;
+          return w.r2.get(k);
+        },
+        head: (k: string) => {
+          headCalls++;
+          return w.r2.head(k);
+        },
+        async list(o: {
+          prefix: string;
+          cursor?: string;
+          limit?: number;
+          delimiter?: string;
+        }) {
+          listCalls++;
+          const base = await w.r2.list(o);
+          const all = [
+            ...new Set([...(base.delimitedPrefixes ?? []), ...extra]),
+          ].sort();
+          const start = o.cursor ? Number(o.cursor) : 0;
+          const lim = o.limit ?? 1000;
+          const slice = all.slice(start, start + lim);
+          enumerated += slice.length;
+          const next = start + slice.length;
+          return {
+            objects: base.objects,
+            truncated: next < all.length,
+            ...(next < all.length ? { cursor: String(next) } : {}),
+            delimitedPrefixes: slice,
+          };
+        },
+      };
+      return {
+        env: { ...w.env, RELEASES: proxy as unknown as R2Bucket },
+        stats: () => ({
+          listCalls,
+          getCalls,
+          headCalls,
+          totalOps: listCalls + getCalls + headCalls,
+          enumerated,
+        }),
+      };
+    };
+
+    // 1. Missing or corrupt index on truncated buckets (5,001 / 50,001): refuses after 1 LIST instead of serving partial page.
+    for (const count of [5_001, 50_001]) {
+      const p = wrapPaginated(count);
+      await expect(listReleases(p.env)).rejects.toThrow(
+        /release catalog index missing or invalid/,
+      );
+      expect(p.stats().listCalls).toBe(1);
+      expect(p.stats().enumerated).toBeLessThanOrEqual(1000);
+    }
+    await w.r2.put(CATALOG_INDEX_KEY, "{not-valid-json");
+    const pCorrupt = wrapPaginated(5_001);
+    await expect(listReleases(pCorrupt.env)).rejects.toThrow(
+      /release catalog index missing or invalid/,
+    );
+    expect(pCorrupt.stats().listCalls).toBe(1);
+
+    // 2. Populated 50,001-entry compact v2 index (50 newest redline-only + V2 & V1 + 49,949 older staging entries with both variants and numeric timestamps):
+    //    TOTAL R2 OPS = 2 (1 index GET + 1 floor GET; 0 LISTs, 0 record GETs, 0 HEADs),
+    //    and V2 is STILL surfaced as latest installable under the current floor!
+    const redlineOnlyNewest = Array.from({ length: 50 }, (_, i) => ({
+      version: `9.${100 + i}.0`,
+      publishedAt: 1_790_000_050_000 + i,
+      variants: ["redline"] as ("release" | "redline")[],
+    })).reverse();
+    const olderPopulated = Array.from({ length: 49_949 }, (_, i) => ({
+      version: `0.0.${49_949 - i}`,
+      publishedAt: 1_780_000_000_000 + i,
+      variants: ["release", "redline"] as ("release" | "redline")[],
+    }));
+    const indexBytes = encodeCatalogIndex([
+      ...redlineOnlyNewest,
+      { version: V2, publishedAt: 0, variants: ["release", "redline"] },
+      { version: V1, publishedAt: 0, variants: ["release", "redline"] },
+      ...olderPopulated,
+    ]);
+    await w.r2.put(CATALOG_INDEX_KEY, indexBytes);
+    const pIdx = wrapPaginated(50_001);
+    const res = await listReleases(pIdx.env);
+    expect(pIdx.stats()).toEqual({
+      listCalls: 0,
+      getCalls: 2,
+      headCalls: 0,
+      totalOps: 2,
+      enumerated: 0,
+    });
+    expect(res.find((r) => r.latest)).toEqual({
+      version: V2,
+      publishedAt: 0,
+      variants: ["release", "redline"],
+      installable: true,
+      latest: true,
+    });
+
+    // 3. Direct lookup for older version still works with 0 LISTs and agrees on publishedAt with the default catalog.
+    const pOld = wrapPaginated(50_001);
+    const old = await listReleases(pOld.env, { version: V2 });
+    expect(pOld.stats().listCalls).toBe(0);
+    expect(pOld.stats().enumerated).toBe(0);
+    expect(old[0]?.publishedAt).toBe(
+      res.find((r) => r.version === V2)?.publishedAt,
+    );
   });
 });
 

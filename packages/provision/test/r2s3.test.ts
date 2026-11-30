@@ -179,10 +179,14 @@ describe("env isolation", () => {
       "releases/a b",
       "releases/../../oa-p-releases/x",
       "releases//x",
+      "locks/releases/0.1.0",
     ])
       await expect(r2.get(k), k).rejects.toThrow(/release keys/);
     await expect(r2.deleteProbe("releases/floor.json")).rejects.toThrow(
       /probe/,
+    );
+    await expect(r2.deleteStaged("locks/releases/0.1.0")).rejects.toThrow(
+      /staged/,
     );
   });
 });

@@ -282,6 +282,15 @@
           "script_name": "oa-p-provisioner"
         }
       ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "JOB_WAIT",
+            "class_name": "JobWait",
+            "script_name": "oa-p-provisioner"
+          }
+        ]
+      },
       // The platform's own release: what an upgrade or create defaults to.
       "version_metadata": { "binding": "CF_VERSION_METADATA" },
       // The approval email (#2096): the provisioner's sender, no fixed destination.

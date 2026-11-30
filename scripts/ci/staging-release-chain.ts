@@ -203,7 +203,7 @@ export function chainDeployGreen(o: {
  * The staging copy of the tag succeeded: the newest hosted-publish run started
  * by hosted-release (event workflow_run, on main) that ran the
  * `publish-staging release <tag>` job decides. Its job succeeded: copied (the
- * run may still be going, stage-prod follows the copy). It failed or was
+ * run may still have other jobs in flight). It failed or was
  * cancelled: not copied, whatever an older run did, so a newer failed copy
  * keeps the gate shut. It has not finished: not yet, since its run's end is
  * the next event. A run that skipped the job, or has none, is passed over.

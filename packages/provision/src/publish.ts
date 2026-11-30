@@ -35,7 +35,7 @@ import {
   platformNames,
 } from "./names.js";
 import { canonicalJson } from "./platform.js";
-import type { R2Releases } from "./r2s3.js";
+import { isStagedReleaseKey, type R2Releases } from "./r2s3.js";
 import {
   ASSET_LIMITS,
   assertAssetLimits,
@@ -323,10 +323,6 @@ async function checkFloor(
  * Files upload and read back PUBLISH_CONCURRENCY at a time. The record is
  * written only after every file's upload (or byte-identical read-back)
  * finished: one failure stops new uploads and the record is never written.
- * `stageOnly` writes the files and stops before the record (status "staged"):
- * with no record nothing can install the version, so a release can be staged
- * ahead of its gate; a later call without it finds the files present and
- * byte-identical, and writes only the record.
  */
 export async function publishRelease(o: {
   cf: Cf;
@@ -334,16 +330,11 @@ export async function publishRelease(o: {
   env: Env;
   version: string;
   files: { tar: Uint8Array; sig: Uint8Array };
-  /** Write the files but not the record (see above). */
-  stageOnly?: boolean;
 }): Promise<{
   variant: BundleVariant;
   keys: string[];
-  /**
-   * "already-published": the identical release was there; nothing written.
-   * "staged": stageOnly wrote the files; keys has no record.
-   */
-  status?: "published" | "already-published" | "staged";
+  /** "already-published": the identical release was there; nothing written. */
+  status?: "published" | "already-published";
 }> {
   const { cf, env, version } = o;
   const bucket = bucketOf(env);
@@ -530,7 +521,6 @@ export async function publishRelease(o: {
     PUBLISH_CONCURRENCY,
     (f) => createOnce(prefix + f.path, f.bytes, "and differs from the tar"),
   );
-  if (o.stageOnly) return { variant, keys, status: "staged" };
   // The record last: a reader that finds it finds every file.
   await createOnce(
     prefix + RECORD_FILE,
@@ -541,95 +531,55 @@ export async function publishRelease(o: {
   return { variant, keys, status: "published" };
 }
 
-/** Most objects pruneStaged lists under releases/ (prodClean's MAX_KEYS). */
-export const PRUNE_LIST_MAX = 200_000;
-
 /**
- * After `published` has its record: deletes every staged version older than
- * it. A staged version is one with files under releases/<v>/release/ and no
- * record (publishRelease stageOnly, the stage-prod job). Once an older one is
- * passed by a recorded release it can never be published cleanly, and
- * prodClean reads it as release_dirty. Only a plain X.Y.Z version strictly
- * below `published` whose only variant is release and that has no record is
- * deleted; anything else (a record, another variant, a prerelease, an odd
- * key) is kept and reported. Each version is listed again right before its
- * deletes, and kept if a record or another object shape has appeared. Deletes
- * go through r2.deleteStaged, which refuses the record and the floor.
+ * Deletes the record-less files of one interrupted or abandoned release tag
+ * (`releases/<version>/release/*`), without scanning the whole bucket.
  *
- * The second listing narrows, but does not close, the gap before the deletes:
- * a stage-prod upload of the same version could still land in between. What
- * closes it is that prod's publishes run one at a time (hosted-publish.yml's
- * hosted-publish-prod concurrency group) and that only a version below the one
- * just published is pruned, which no later stage-prod run uploads again.
+ * Serialization with `publishRelease` (including pre-cutover workflow reruns)
+ * is enforced by running both commands exclusively through `hosted-publish.yml`
+ * under the per-environment `hosted-publish-<env>` concurrency group, with no
+ * abandoned R2 lease on runner crashes. Validates every listed key with
+ * `isStagedReleaseKey` (the exact predicate `r2.deleteStaged` enforces) before
+ * deleting any file, refuses any recorded version, other variant (e.g.
+ * `redline`), directory marker or unexpected key, and re-checks
+ * `record.sig.json` via `r2.head` before deleting through `r2.deleteStaged`.
+ * Needs `probeR2Conditionals(r2, env)` first.
  */
-export async function pruneStaged(o: {
+export async function cleanPartialRelease(o: {
   cf: Cf;
   r2: R2Releases;
   env: Env;
-  published: string;
-}): Promise<{ pruned: string[]; kept: { version: string; why: string }[] }> {
-  const { cf, env, published } = o;
+  version: string;
+}): Promise<{ version: string; deleted: number }> {
+  const { cf, env, version } = o;
   const r2 = assertProbed(o.r2, env);
-  if (!isReleaseVersion(published))
-    throw new PublishRefused(`version ${published} is not a release version`);
-  const bucket = bucketOf(env);
-  const ownRecord = await listAll(
-    cf,
-    bucket,
-    releaseKey(published, "release", RECORD_FILE),
-    10,
-  );
-  if (!ownRecord.some((x) => x.name === ""))
+  if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version))
     throw new PublishRefused(
-      `release ${published} has no record in ${bucket}; nothing is pruned`,
+      `version ${JSON.stringify(String(version)).slice(0, 40)} is not a plain release version`,
     );
-  const byVersion = new Map<string, string[]>();
-  for (const x of await listAll(cf, bucket, "releases/", PRUNE_LIST_MAX)) {
-    if (x.key === FLOOR_KEY) continue;
-    const v = x.name.split("/")[0] ?? "";
-    byVersion.set(v, [...(byVersion.get(v) ?? []), x.name]);
+  const bucket = bucketOf(env);
+  const recKey = releaseKey(version, "release", RECORD_FILE);
+  const prefix = `releases/${version}/`;
+  const listed = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
+  if (listed.length === 0) return { version, deleted: 0 };
+  // Preflight EVERY key with the exact predicate deleteStaged enforces before
+  // any delete starts so a partial batch can never fail mid-way on an odd key.
+  for (const x of listed) {
+    if (x.key === recKey)
+      throw new PublishRefused(
+        `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
+      );
+    if (!isStagedReleaseKey(x.key))
+      throw new PublishRefused(
+        `release ${version} holds ${x.name.slice(0, 80)}; refusing to clean`,
+      );
   }
-  const pruned: string[] = [];
-  const kept: { version: string; why: string }[] = [];
-  /** Why `v` must stay, from its names under releases/; undefined: prune it. */
-  const keepWhy = (names: string[]): string | undefined => {
-    for (const n of names) {
-      const [, variant, ...rest] = n.split("/");
-      if (variant !== "release" || rest.length === 0)
-        return `holds ${n.slice(0, 80)}`;
-      if (rest.join("/") === RECORD_FILE) return "has a record";
-    }
-    return undefined;
-  };
-  for (const [v, names] of [...byVersion].sort((a, b) =>
-    a[0] < b[0] ? -1 : 1,
-  )) {
-    if (v === published) continue;
-    if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v)) {
-      kept.push({
-        version: v.slice(0, 40),
-        why: "not a plain release version",
-      });
-      continue;
-    }
-    if (compareVersions(v, published) >= 0) continue;
-    const why = keepWhy(names);
-    if (why) {
-      if (why !== "has a record") kept.push({ version: v, why });
-      continue;
-    }
-    // Again, right before deleting: a record written meanwhile keeps it.
-    const prefix = `releases/${v}/`;
-    const now = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
-    const again = keepWhy(now.map((x) => `${v}/${x.name}`));
-    if (again) {
-      kept.push({ version: v, why: `${again} (seen just before deleting)` });
-      continue;
-    }
-    await pool(now, PUBLISH_CONCURRENCY, (x) => r2.deleteStaged(x.key));
-    pruned.push(v);
-  }
-  return { pruned, kept };
+  if ((await r2.head(recKey)) !== null)
+    throw new PublishRefused(
+      `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
+    );
+  await pool(listed, PUBLISH_CONCURRENCY, (x) => r2.deleteStaged(x.key));
+  return { version, deleted: listed.length };
 }
 
 /**

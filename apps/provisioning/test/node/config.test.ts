@@ -122,17 +122,15 @@ describe("wrangler.jsonc", () => {
       });
 
       it("binds JobWait on oa-<p>-provisioner (cloud #264, R15's held read); no class of its own", () => {
-        if (env === "prod") expect(e.durable_objects).toBeUndefined();
-        else
-          expect(e.durable_objects).toEqual({
-            bindings: [
-              {
-                name: "JOB_WAIT",
-                class_name: "JobWait",
-                script_name: `${p}provisioner`,
-              },
-            ],
-          });
+        expect(e.durable_objects).toEqual({
+          bindings: [
+            {
+              name: "JOB_WAIT",
+              class_name: "JobWait",
+              script_name: `${p}provisioner`,
+            },
+          ],
+        });
         expect(e.migrations).toBeUndefined();
       });
 
@@ -257,7 +255,7 @@ describe("wrangler.jsonc", () => {
             "assets",
             "d1_databases",
             // JobWait on the provisioner (cloud #264), checked above.
-            ...(env === "staging" ? ["durable_objects"] : []),
+            "durable_objects",
             "kv_namespaces",
             "main",
             "name",

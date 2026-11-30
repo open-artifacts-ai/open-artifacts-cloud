@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The resolve job of hosted-publish.yml (design v7 6.4): what to publish to
-# which env's releases bucket, as GITHUB_OUTPUT lines kind (release, floor or
-# none), tag, floor_run_id, staging and prod (true or false).
+# which env's releases bucket, as GITHUB_OUTPUT lines kind (release, floor,
+# clean-partial or none), tag, floor_run_id, staging and prod (true or false).
 #   workflow_run (release-please on main, any conclusion but cancelled): the
 #     release whose tag's commit is the commit the run built, to staging only: prod
 #     waits for staging's red-line (#1412) and is published by
@@ -11,8 +11,10 @@
 #     fails closed on any required job that did not succeed (v0.122.0: only
 #     publish-npm failed, and the run's conclusion must not block the release).
 #   workflow_dispatch: exactly one of TAG (vX.Y.Z; DEPLOY_ENV both or unset for both;
-#     prod alone needs the tag's staging publish first, see staged) or
-#     FLOOR_RUN_ID (a hosted-floor.yml run id; DEPLOY_ENV required).
+#     prod alone needs the tag's staging publish first, see staged),
+#     FLOOR_RUN_ID (a hosted-floor.yml run id; DEPLOY_ENV required), or
+#     CLEAN_PARTIAL_TAG (vX.Y.Z; DEPLOY_ENV staging or prod alone; deletes one
+#     interrupted/abandoned tag's record-less files under hosted-publish-<env>).
 # Read-only (`gh api`); an API error is exit 1, never "no release".
 #     The built release is the one named by the run's "hosted-built <tag> <sha>"
 #     job (hosted-release.yml, #459): a dispatch on main's head that rebuilt an
@@ -21,7 +23,8 @@
 #     that job (a failed guard, an older run) falls back to the release whose
 #     tag is at its head_sha, read across every page of tags and releases.
 # Env: EVENT, HEAD_SHA, RUN_ID, HEAD_BRANCH, CONCLUSION (workflow_run); TAG,
-# DEPLOY_ENV, FLOOR_RUN_ID (dispatch); GH_TOKEN, GITHUB_REPOSITORY, GITHUB_OUTPUT.
+# DEPLOY_ENV, FLOOR_RUN_ID, CLEAN_PARTIAL_TAG (dispatch); GH_TOKEN,
+# GITHUB_REPOSITORY, GITHUB_OUTPUT.
 set -euo pipefail
 
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
@@ -136,9 +139,17 @@ case "${EVENT:-}" in
   workflow_dispatch)
     tag="${TAG:-}"
     run="${FLOOR_RUN_ID:-}"
+    clean="${CLEAN_PARTIAL_TAG:-}"
     env="${DEPLOY_ENV:-both}"
     case "$env" in both | staging | prod) ;; *) echo "env must be both, staging or prod" >&2; exit 2 ;; esac
-    if [ -n "$tag" ] && [ -n "$run" ]; then echo "give a tag or a floor run id, not both" >&2; exit 2; fi
+    given=0
+    [ -z "$tag" ] || given=$((given + 1))
+    [ -z "$run" ] || given=$((given + 1))
+    [ -z "$clean" ] || given=$((given + 1))
+    if [ "$given" -ne 1 ]; then
+      echo "give exactly one of tag, floor_run_id or clean_partial_tag" >&2
+      exit 2
+    fi
     if [ -n "$tag" ]; then
       [[ "$tag" =~ $stable ]] || { echo "tag must be a stable vX.Y.Z" >&2; exit 2; }
       case "$env" in
@@ -151,8 +162,9 @@ case "${EVENT:-}" in
       [ "$env" != both ] || { echo "a floor is one env's: give env staging or prod" >&2; exit 2; }
       if [ "$env" = staging ]; then out floor "" "$run" true false; else out floor "" "$run" false true; fi
     else
-      echo "give a tag or a floor run id" >&2
-      exit 2
+      [[ "$clean" =~ $stable ]] || { echo "clean_partial_tag must be a stable vX.Y.Z" >&2; exit 2; }
+      [ "$env" != both ] || { echo "clean-partial is one env's: give env staging or prod" >&2; exit 2; }
+      if [ "$env" = staging ]; then out clean-partial "$clean" "" true false; else out clean-partial "$clean" "" false true; fi
     fi
     ;;
   *)
