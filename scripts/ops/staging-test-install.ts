@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Create or delete+purge a disposable staging test install (t-*):
+// Create, run a readback test hook against, or delete+purge a disposable staging test install (t-*):
 //   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]] [--delete]
+//   node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
 // person hands over credentials.
 import {
@@ -17,7 +18,11 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -45,6 +50,7 @@ import {
   fixtureMemberSession,
   type fixtureMemberState,
   parseBusPinFromLlms,
+  verifyFixtureHealth,
 } from "./staging-fixture-session.ts";
 import { openSealedNode } from "./staging-test-admin.ts";
 import { prepareMcpDir } from "./staging-test-member.ts";
@@ -65,6 +71,13 @@ const VERSION_RE = /^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/;
 const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
 const MCP_CONFIG_FILE_RE = /^t-[a-z0-9-]+-\d+-agent-[12]\.json$/;
 const JOB_ID_RE = "[A-Za-z0-9_-]{1,64}";
+const SEALED_RE = /^oa-seal-v1\.[A-Za-z0-9_.-]+$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const FIXTURE_EMAIL_LOCAL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
+const COMMENT_EMAIL_REASON_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const HOOK_REFUSAL_REASON_RE = /^[a-z][a-z0-9_]{0,31}$/;
+export const FIXTURE_HOOKS = ["comment-email"] as const;
+export type FixtureHookName = (typeof FIXTURE_HOOKS)[number];
 const DELETE_PROOF_DOMAIN = "oa-fixture-delete-v1";
 const DELETE_PROOF_TTL_MS = 25 * 60_000;
 const OPS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -73,10 +86,11 @@ const BUS_HOME_IN_CONTAINER = "/home/node/.oa-bus";
 const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
 export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]]
+       node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
 
-Creates or deletes+purges a disposable staging test install (t-* with test
-hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
+Creates, queries a readback test hook on, or deletes+purges a disposable staging
+test install (t-* with test hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
 
   --slug t-<name>      disposable staging install slug (required)
   --version X.Y.Z      exact release version on create (default: staging's current release)
@@ -103,8 +117,13 @@ hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
                        (same user as storageState) and write distinct 0600 MCP client
                        configs under ~/.oa-redline/fixtures/mcp/ (0700, outside git);
                        PATs are never printed and configs are removed by --delete
+  --hook comment-email call POST /__test/comment-email/latest on an existing t-* fixture
+                       using the 0600 receipt's saved unseal key (never prints the hook
+                       key; purged on --delete)
+  --email <addr>       with --hook comment-email: @${FIXTURE_TEST_DOMAIN} recipient address
   --delete             delete AND purge the original install (and stop/remove any
-                       Docker bus container/volume and --mcp configs for this slug)
+                       Docker bus container/volume, --mcp configs, and saved receipt
+                       with its hook unseal key for this slug)
   --install-id <id>    with --delete only: override the saved fixture receipt's install ID
   --help               this text
 
@@ -144,12 +163,34 @@ export type FixtureDeleteRequest = {
   body: { requestId: string; confirmSlug: string };
 };
 
+export type FixtureHookRequest = {
+  action: "hook";
+  slug: string;
+  host: string;
+  hook: FixtureHookName;
+  email: string;
+  body: { email: string };
+};
+
 export type FixtureHelpRequest = { action: "help" };
 
 export type FixtureRequest =
   | FixtureCreateRequest
   | FixtureDeleteRequest
+  | FixtureHookRequest
   | FixtureHelpRequest;
+
+export function fixtureTestEmail(raw: string): string {
+  const email = raw.trim().toLowerCase();
+  const parts = email.split("@");
+  if (
+    parts.length !== 2 ||
+    !FIXTURE_EMAIL_LOCAL_RE.test(parts[0] ?? "") ||
+    parts[1] !== FIXTURE_TEST_DOMAIN
+  )
+    throw new Error(`--email must be a valid @${FIXTURE_TEST_DOMAIN} address`);
+  return email;
+}
 
 function parseMcpAndPeopleFlags(argv: readonly string[]): {
   mcp: 0 | 1 | 2;
@@ -159,6 +200,10 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   roleSet: boolean;
   busAs: FixtureBusActor;
   busAsSet: boolean;
+  hook?: FixtureHookName;
+  hookSet: boolean;
+  email?: string;
+  emailSet: boolean;
   rest: string[];
 } {
   let mcp: 0 | 1 | 2 = 0;
@@ -169,6 +214,10 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   let roleSeen = false;
   let busAs: FixtureBusActor = "owner";
   let busAsSeen = false;
+  let hook: FixtureHookName | undefined;
+  let hookSeen = false;
+  let email: string | undefined;
+  let emailSeen = false;
   const rest: string[] = [];
   const parseCount = (flag: string, raw: string | undefined): 1 | 2 => {
     if (raw === "1") return 1;
@@ -184,6 +233,11 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     if ((FIXTURE_BUS_ACTORS as readonly string[]).includes(raw ?? ""))
       return raw as FixtureBusActor;
     throw new Error("--bus-as expects owner, person1, or person2");
+  };
+  const parseHook = (raw: string | undefined): FixtureHookName => {
+    if ((FIXTURE_HOOKS as readonly string[]).includes(raw ?? ""))
+      return raw as FixtureHookName;
+    throw new Error(`--hook expects ${FIXTURE_HOOKS.join(" or ")}`);
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
@@ -248,6 +302,34 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
       }
       continue;
     }
+    if (a === "--hook" || a.startsWith("--hook=")) {
+      if (hookSeen) throw new Error("--hook given twice");
+      hookSeen = true;
+      if (a.startsWith("--hook=")) {
+        hook = parseHook(a.slice("--hook=".length));
+      } else {
+        const next = argv[i + 1];
+        hook = parseHook(next);
+        i++;
+      }
+      continue;
+    }
+    if (a === "--email" || a.startsWith("--email=")) {
+      if (emailSeen) throw new Error("--email given twice");
+      emailSeen = true;
+      if (a.startsWith("--email=")) {
+        email = a.slice("--email=".length);
+      } else {
+        const next = argv[i + 1];
+        if (next === undefined)
+          throw new Error(
+            `--email must be a valid @${FIXTURE_TEST_DOMAIN} address`,
+          );
+        email = next;
+        i++;
+      }
+      continue;
+    }
     rest.push(a);
   }
   return {
@@ -258,6 +340,10 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     roleSet: roleSeen,
     busAs,
     busAsSet: busAsSeen,
+    ...(hook === undefined ? {} : { hook }),
+    hookSet: hookSeen,
+    ...(email === undefined ? {} : { email }),
+    emailSet: emailSeen,
     rest,
   };
 }
@@ -265,7 +351,7 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
-): FixtureCreateRequest | FixtureDeleteRequest;
+): FixtureCreateRequest | FixtureDeleteRequest | FixtureHookRequest;
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
@@ -276,8 +362,20 @@ export function fixtureRequest(
   requestId: string,
   allowHelp?: boolean,
 ): FixtureRequest {
-  const { mcp, people, peopleSet, role, roleSet, busAs, busAsSet, rest } =
-    parseMcpAndPeopleFlags(argv);
+  const {
+    mcp,
+    people,
+    peopleSet,
+    role,
+    roleSet,
+    busAs,
+    busAsSet,
+    hook,
+    hookSet,
+    email,
+    emailSet,
+    rest,
+  } = parseMcpAndPeopleFlags(argv);
   const { values } = parseArgs({
     args: rest,
     options: {
@@ -294,6 +392,34 @@ export function fixtureRequest(
   const slug = values.slug ?? "";
   const host = fixtureHost(slug);
   const noDomains = values["no-domains"] === true;
+  if (hookSet) {
+    if (
+      values.delete ||
+      values["install-id"] !== undefined ||
+      values.version !== undefined ||
+      values.bus ||
+      busAsSet ||
+      mcp > 0 ||
+      peopleSet ||
+      roleSet ||
+      noDomains
+    )
+      throw new Error("--hook takes only --slug and --email");
+    if (!emailSet || email === undefined)
+      throw new Error(
+        `--hook ${hook} requires --email <addr>@${FIXTURE_TEST_DOMAIN}`,
+      );
+    const normalizedEmail = fixtureTestEmail(email);
+    return {
+      action: "hook",
+      slug,
+      host,
+      hook: hook as FixtureHookName,
+      email: normalizedEmail,
+      body: { email: normalizedEmail },
+    };
+  }
+  if (emailSet) throw new Error("--email is only valid with --hook");
   if (values.delete) {
     if (
       values.version !== undefined ||
@@ -360,6 +486,13 @@ export type FixtureOwnerKey = {
   privateKeyPkcs8: string;
 };
 
+export type FixtureHookReceipt = {
+  /** R26 sealed hookKeyOnly envelope (`oa-seal-v1.<epk>.<iv>.<ct>`). */
+  sealed: string;
+  /** PKCS#8 DER X25519 private key, base64url; stored only in 0600 receipts, stripped on purge and deleted on teardown. */
+  recipientPrivateKeyPkcs8: string;
+};
+
 // The receipt is written before dispatch and updated as IDs and purge state
 // become known so interrupted create/mint/watch/log/cleanup steps remain recoverable.
 export type FixtureReceipt = {
@@ -369,6 +502,7 @@ export type FixtureReceipt = {
   runId?: string | null;
   requestId: string;
   ownerKey: FixtureOwnerKey;
+  hook?: FixtureHookReceipt;
   host?: string;
   version?: string;
   createdAt?: number;
@@ -943,6 +1077,96 @@ export async function startFixtureBus(
   }
 }
 
+export type FixtureCommentEmailRecord = {
+  email: string;
+  reason: string;
+  artifactId: string;
+  threadId: string;
+  at: number;
+};
+
+export type FixtureCommentEmailResult =
+  | { found: true; latest: FixtureCommentEmailRecord }
+  | { found: false; latest: null };
+
+/**
+ * Verifies `/healthz` identity on a `t-*` staging fixture, then calls
+ * `POST /__test/comment-email/latest` with the unsealed hook key.
+ * Returns ONLY explicitly allowlisted non-secret fields; distinguishes
+ * authenticated `no_email` 404 (`found: false`) from rejected/unknown 404s.
+ */
+export async function readFixtureCommentEmail(opts: {
+  slug: string;
+  installId: string;
+  hookKey: string;
+  email: string;
+  fetcher?: typeof fetch;
+}): Promise<FixtureCommentEmailResult> {
+  const host = fixtureHost(opts.slug);
+  const email = fixtureTestEmail(opts.email);
+  if (typeof opts.hookKey !== "string" || opts.hookKey === "")
+    throw new Error("fixture hook key is empty");
+  const fetcher = opts.fetcher ?? fetch;
+  await verifyFixtureHealth(host, opts.installId, fetcher);
+  const origin = `https://${host}`;
+  const res = await fetcher(`${origin}/__test/comment-email/latest`, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      origin,
+      "content-type": "application/json",
+      authorization: `Bearer ${opts.hookKey}`,
+    },
+    body: JSON.stringify({ email }),
+  });
+  if (res.status === 200) {
+    const raw = (await res.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      raw.email !== email ||
+      typeof raw.reason !== "string" ||
+      !COMMENT_EMAIL_REASON_RE.test(raw.reason) ||
+      typeof raw.artifactId !== "string" ||
+      raw.artifactId.length === 0 ||
+      raw.artifactId.length > 128 ||
+      typeof raw.threadId !== "string" ||
+      raw.threadId.length === 0 ||
+      raw.threadId.length > 128 ||
+      typeof raw.at !== "number" ||
+      !Number.isFinite(raw.at) ||
+      raw.at <= 0
+    )
+      throw new Error("/__test/comment-email/latest: malformed response");
+    return {
+      found: true,
+      latest: {
+        email: raw.email,
+        reason: raw.reason,
+        artifactId: raw.artifactId,
+        threadId: raw.threadId,
+        at: raw.at,
+      },
+    };
+  }
+  if (res.status === 404) {
+    const body = (await res.json().catch(() => null)) as {
+      error?: { details?: { reason?: unknown } };
+    } | null;
+    const reason = body?.error?.details?.reason;
+    if (reason === "no_email") return { found: false, latest: null };
+    if (typeof reason === "string" && HOOK_REFUSAL_REASON_RE.test(reason))
+      throw new Error(`/__test/comment-email/latest refused: ${reason}`);
+    throw new Error(
+      "/__test/comment-email/latest: HTTP 404 (hook key rejected or test hooks disabled)",
+    );
+  }
+  throw new Error(`/__test/comment-email/latest: HTTP ${res.status}`);
+}
+
 function receiptPath(dir: string, slug: string): string {
   fixtureHost(slug);
   return join(dir, `${slug}.json`);
@@ -950,10 +1174,27 @@ function receiptPath(dir: string, slug: string): string {
 
 function readReceipt(dir: string, slug: string): FixtureReceipt | null {
   const file = receiptPath(dir, slug);
-  if (!existsSync(file)) return null;
-  const parsed = JSON.parse(
-    readFileSync(file, "utf8"),
-  ) as Partial<FixtureReceipt>;
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === "ENOENT") return null;
+    throw e;
+  }
+  let raw: string;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile())
+      throw new Error(`fixture receipt for ${slug} is not a regular file`);
+    if (typeof process.getuid === "function" && st.uid !== process.getuid())
+      throw new Error(`fixture receipt for ${slug} is not owned by this user`);
+    if ((st.mode & 0o077) !== 0)
+      throw new Error(`fixture receipt for ${slug} must be mode 0600`);
+    raw = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  const parsed = JSON.parse(raw) as Partial<FixtureReceipt>;
   const validInstallId =
     parsed.installId === null ||
     (typeof parsed.installId === "string" &&
@@ -972,6 +1213,14 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
   const validBusRequested =
     parsed.busRequested === undefined ||
     typeof parsed.busRequested === "boolean";
+  const validHook =
+    parsed.hook === undefined ||
+    (typeof parsed.hook === "object" &&
+      parsed.hook !== null &&
+      typeof parsed.hook.sealed === "string" &&
+      SEALED_RE.test(parsed.hook.sealed) &&
+      typeof parsed.hook.recipientPrivateKeyPkcs8 === "string" &&
+      BASE64URL_RE.test(parsed.hook.recipientPrivateKeyPkcs8));
   if (
     parsed.slug !== slug ||
     !validInstallId ||
@@ -979,6 +1228,7 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
     !validRunId ||
     !validRemotePurged ||
     !validBusRequested ||
+    !validHook ||
     typeof parsed.requestId !== "string" ||
     parsed.requestId === "" ||
     typeof parsed.ownerKey?.publicKey !== "string" ||
@@ -1095,6 +1345,52 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     return 0;
   }
   const receiptDir = prepareMcpDir(d.receiptBase);
+  if (req.action === "hook") {
+    const saved = readReceipt(receiptDir, req.slug);
+    if (!saved)
+      throw new Error(
+        `no saved receipt for ${req.slug}; create the fixture first`,
+      );
+    if (saved.remotePurged)
+      throw new Error(`fixture ${req.slug} has already been purged`);
+    if (!saved.installId)
+      throw new Error(
+        `fixture ${req.slug} has no install ID; create may not have completed`,
+      );
+    if (saved.host !== undefined && saved.host !== req.host)
+      throw new Error(`fixture receipt host mismatch for ${req.slug}`);
+    if (!saved.hook)
+      throw new Error(
+        `fixture receipt for ${req.slug} has no saved hook key; re-create the fixture with current staging-test-install.ts`,
+      );
+    const recipientPrivateKey = createPrivateKey({
+      key: Buffer.from(saved.hook.recipientPrivateKeyPkcs8, "base64url"),
+      format: "der",
+      type: "pkcs8",
+    });
+    const hookKey = hookKeyOnlyOf(
+      openSealedNode(recipientPrivateKey, saved.hook.sealed, SEAL_INFO),
+    );
+    const result = await readFixtureCommentEmail({
+      slug: req.slug,
+      installId: saved.installId,
+      hookKey,
+      email: req.email,
+      fetcher: d.fetch,
+    });
+    d.log(
+      JSON.stringify({
+        slug: req.slug,
+        installId: saved.installId,
+        host: req.host,
+        hook: req.hook,
+        email: req.email,
+        found: result.found,
+        latest: result.latest,
+      }),
+    );
+    return 0;
+  }
   if (req.action === "delete") {
     const saved = readReceipt(receiptDir, req.slug);
     if (!saved)
@@ -1186,9 +1482,11 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       if (!parseDeleteLog(run.log, req.slug, installId))
         throw new Error(`run ${run.id}: purge confirmation missing from log`);
       deleteRunId = run.id;
-      // Record remote purge before local Docker cleanup so a volume/container
-      // removal error retains state for retrying local cleanup without re-purging.
-      receipt = { ...receipt, remotePurged: true };
+      // Record remote purge and drop hook unseal material before local Docker
+      // cleanup so a volume/container removal error retains cleanup state
+      // without retaining hook credentials.
+      const { hook: _droppedHook, ...withoutHook } = receipt;
+      receipt = { ...withoutHook, remotePurged: true };
       writeReceipt(receiptDir, receipt);
     }
     if (receipt.busRequested || receipt.bus !== undefined)
@@ -1282,11 +1580,18 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   const hookKey = hookKeyOnlyOf(
     openSealedNode(privateKey, got.sealed, SEAL_INFO),
   );
+  const recipientPrivateKeyPkcs8 = privateKey
+    .export({ format: "der", type: "pkcs8" })
+    .toString("base64url");
   receipt = {
     ...receipt,
     slug: got.slug,
     installId: got.installId,
     repositoryId: got.repositoryId,
+    hook: {
+      sealed: got.sealed,
+      recipientPrivateKeyPkcs8,
+    },
     host: got.host,
     version: got.version,
   };
