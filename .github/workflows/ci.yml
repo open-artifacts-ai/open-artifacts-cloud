@@ -513,12 +513,17 @@ jobs:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: |
           set -euo pipefail
-          if [ -s "$PLAN/shard.txt" ]; then
+          if [ "$SHARD" = provision ]; then
             f=()
             while IFS= read -r d; do f+=(--filter "{./$d}..."); done < "$PLAN/shard.txt"
             pnpm -r --if-present "${f[@]}" build
           else
             pnpm --filter @oa/provision build
+            if [ -s "$PLAN/shard.txt" ]; then
+              f=()
+              while IFS= read -r d; do f+=(--filter "./$d"); done < "$PLAN/shard.txt"
+              pnpm -r --if-present "${f[@]}" build
+            fi
           fi
       - name: test (private packages)
         if: ${{ steps.ro.outputs.pin_only != 'true' && steps.pkgs.outputs.count != '0' }}
