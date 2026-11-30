@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { API_ERROR_CODES } from "@oa/provisioning-contract";
-import { ERROR_CODES } from "@oa/shared";
+import { ERROR_CODES, TEST_HOOK_REFUSALS, TEST_OTP_OUTCOMES } from "@oa/shared";
 import {
   InfraError,
   isNetworkError,
@@ -227,37 +227,15 @@ export async function paceWrongKeyHook(
 }
 
 // Why a hook refused after its key verified: the 404 body's
-// error.details.reason, a fixed enum (keep in sync with @oa/shared
-// TEST_HOOK_REFUSALS; test/surfaces.test.ts asserts they match). Only these
-// words are ever read from a hook body.
-export const HOOK_REFUSALS = [
-  "bad_route",
-  "bad_input",
-  "spaces_blocked",
-  "user_refused",
-  "grant_refused",
-  "no_code",
-] as const;
+// error.details.reason, a fixed enum from @oa/shared. Only these words are
+// ever read from a hook body.
+export const HOOK_REFUSALS = TEST_HOOK_REFUSALS;
 export type HookRefusal = (typeof HOOK_REFUSALS)[number];
 
 // otp/latest's no_code 404 also carries error.details.outcome, the last
-// code-send outcome for that address (keep in sync with @oa/shared
-// TEST_OTP_OUTCOMES; test/surfaces.test.ts asserts they match). Only
-// "pending" means "no code yet".
-export const HOOK_OTP_OUTCOMES = [
-  "pending",
-  "sent",
-  "used",
-  "expired",
-  "none",
-  "email_off",
-  "ineligible",
-  "pool_full",
-  "capped",
-  "resend_wait",
-  "send_failed",
-  "error",
-] as const;
+// code-send outcome for that address, from @oa/shared. Only "pending" means
+// "no code yet".
+export const HOOK_OTP_OUTCOMES = TEST_OTP_OUTCOMES;
 export type HookOtpOutcome = (typeof HOOK_OTP_OUTCOMES)[number];
 
 /** The otp outcome in a hook's 404 body, when it is one of HOOK_OTP_OUTCOMES. */
