@@ -157,9 +157,16 @@ describe("bucketVersions", () => {
     expect(u50001.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
   });
 
-  it("updateCatalogIndex creates and updates catalog/index.json newest-first with CAS (#641)", async () => {
+  it("updateCatalogIndex bootstraps all 1,501+ paginated prefixes without dropping any, and recovers after a failed write (#641)", async () => {
     let stored: { bytes: Uint8Array; etag: string } | null = null;
     let seq = 0;
+    let failNextPut = false;
+    // 1,501 existing prefixes in S3 lexical order, including 1.999.0 on page 2.
+    const allPrefixes = [
+      ...Array.from({ length: 1_500 }, (_, i) => `releases/0.${i}.0/`),
+      "releases/1.999.0/",
+    ].sort();
+    let listPages = 0;
     const r2 = {
       env: "staging" as const,
       bucket: "oa-s-releases",
@@ -176,6 +183,10 @@ describe("bucketVersions", () => {
         cond: { ifNoneMatch?: string; ifMatch?: string },
       ) {
         expect(key).toBe(CATALOG_INDEX_KEY);
+        if (failNextPut) {
+          failNextPut = false;
+          throw Object.assign(new Error("transient 500"), { status: 500 });
+        }
         if (cond.ifNoneMatch === "*" && stored !== null) {
           throw Object.assign(new Error("412"), { status: 412 });
         }
@@ -185,24 +196,43 @@ describe("bucketVersions", () => {
         stored = { bytes: bytes.slice(), etag: `e${++seq}` };
         return { etag: stored.etag };
       },
-      async listPrefixes() {
-        return ["releases/0.20.0/", "releases/0.19.0/"];
+      async listPrefixes(_prefix: string, cursor?: string) {
+        listPages++;
+        const start = cursor ? Number(cursor) : 0;
+        const slice = allPrefixes.slice(start, start + 1000);
+        const next = start + slice.length;
+        return {
+          prefixes: slice,
+          truncated: next < allPrefixes.length,
+          ...(next < allPrefixes.length ? { nextCursor: String(next) } : {}),
+        };
       },
       async deleteProbe() {},
       async deleteStaged() {},
     };
-    const r1 = await updateCatalogIndex({ r2, version: "0.21.0" });
-    expect(r1).toEqual({
-      versions: ["0.21.0", "0.20.0", "0.19.0"],
-      updated: true,
-    });
-    const r2Res = await updateCatalogIndex({ r2, version: "0.22.0" });
-    expect(r2Res).toEqual({
-      versions: ["0.22.0", "0.21.0", "0.20.0", "0.19.0"],
-      updated: true,
-    });
-    // Idempotent when version is already indexed.
-    const r3 = await updateCatalogIndex({ r2, version: "0.22.0" });
+    // 1. Bootstrap across 2 pages keeps all 1,501 existing + new 2.0.0 (including 1.999.0).
+    const r1 = await updateCatalogIndex({ r2, version: "2.0.0" });
+    expect(listPages).toBe(2);
+    expect(r1.updated).toBe(true);
+    expect(r1.versions).toHaveLength(1_502);
+    expect(r1.versions[0]).toBe("2.0.0");
+    expect(r1.versions[1]).toBe("1.999.0");
+
+    // 2. Subsequent publish uses 0 listPages; failed write throws and leaves index intact.
+    failNextPut = true;
+    await expect(updateCatalogIndex({ r2, version: "2.0.1" })).rejects.toThrow(
+      /transient 500/,
+    );
+    expect(listPages).toBe(2);
+
+    // 3. Idempotent publish retry recovers and makes 2.0.1 discoverable.
+    const r2Res = await updateCatalogIndex({ r2, version: "2.0.1" });
+    expect(r2Res.updated).toBe(true);
+    expect(r2Res.versions[0]).toBe("2.0.1");
+    expect(listPages).toBe(2);
+
+    // 4. Re-running when already indexed is a no-op.
+    const r3 = await updateCatalogIndex({ r2, version: "2.0.1" });
     expect(r3.updated).toBe(false);
   });
 });
@@ -621,13 +651,13 @@ describe("releaseCatalog (2.6 releases())", () => {
     expect(b.reads.filter((k) => k.startsWith("head ")).length).toBe(2);
   });
 
-  it("newest prefixes without signed records do not hide the actual latest installable release (#641)", async () => {
+  it("newest prefixes without signed records (even 200+) do not hide the actual latest installable release (#641)", async () => {
     const { b, release } = await bucket([
       ["0.100.0", "release"],
       ["0.101.0", "release"],
     ]);
-    // 60 newer prefixes with staged files only (no record.sig.json).
-    for (let i = 0; i < 60; i++) {
+    // 200 newer prefixes with staged files only (no record.sig.json) ahead of #201 (0.101.0).
+    for (let i = 0; i < 200; i++) {
       await b.put(`releases/0.${200 + i}.0/release/welcome/welcome.md`, "hi");
     }
     const cat = await releaseCatalog({
@@ -640,5 +670,44 @@ describe("releaseCatalog (2.6 releases())", () => {
       { v: "0.101.0", latest: true },
       { v: "0.100.0", latest: false },
     ]);
+  });
+
+  it("50 verified redline-only or revoked releases still surface the actual latest installable release (#641)", async () => {
+    // Case A: 50 newest verified redline-only releases ahead of installable 0.100.0.
+    const redlineOnly: [string, "release" | "redline"][] = [
+      ["0.100.0", "release"],
+      ...Array.from(
+        { length: 50 },
+        (_, i) => [`0.${200 + i}.0`, "redline"] as [string, "redline"],
+      ),
+    ];
+    const a = await bucket(redlineOnly);
+    const catA = await releaseCatalog({
+      release: a.release,
+      env: "staging",
+      versions: await bucketVersions(a.b),
+      publishedAt: bucketPublishedAt(a.b),
+    });
+    expect(catA.find((r) => r.latest)?.version).toBe("0.100.0");
+
+    // Case B: 50 newest verified revoked releases ahead of installable 0.100.0.
+    const revokedVersions = Array.from(
+      { length: 50 },
+      (_, i) => `0.${200 + i}.0`,
+    );
+    const revokedSeed: [string, "release" | "redline"][] = [
+      ["0.100.0", "release"],
+      ...revokedVersions.map((v) => [v, "release"] as [string, "release"]),
+    ];
+    const b = await bucket(revokedSeed, {
+      floor: signFloor(floorOf({ revoked: revokedVersions })),
+    });
+    const catB = await releaseCatalog({
+      release: b.release,
+      env: "staging",
+      versions: await bucketVersions(b.b),
+      publishedAt: bucketPublishedAt(b.b),
+    });
+    expect(catB.find((r) => r.latest)?.version).toBe("0.100.0");
   });
 });

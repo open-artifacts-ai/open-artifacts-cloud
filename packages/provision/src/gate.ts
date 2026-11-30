@@ -31,8 +31,6 @@ export const CATALOG_INDEX_KEY = "catalog/index.json";
 export const CATALOG_LIMIT = 50;
 /** Max R2 LIST pages when catalog/index.json is absent (#641). */
 export const FALLBACK_LIST_PAGES = 1;
-/** Max candidates releaseCatalog inspects when skipping unverified prefixes (#641). */
-export const MAX_CATALOG_SCAN = 200;
 const CATALOG_INDEX_MAX_BYTES = 4 * 1024 * 1024;
 
 /** One version in the catalog (the shape of @oa/shared's Release). */
@@ -112,9 +110,19 @@ export async function updateCatalogIndex(o: {
       };
     }
     if (cur === null && o.r2.listPrefixes) {
-      for (const p of await o.r2.listPrefixes("releases/", 1000)) {
-        const v = p.slice("releases/".length).replace(/\/$/, "");
-        if (isCatalogVersion(v)) set.add(v);
+      let cursor: string | undefined;
+      for (;;) {
+        const page = await o.r2.listPrefixes("releases/", cursor);
+        for (const p of page.prefixes) {
+          const v = p.slice("releases/".length).replace(/\/$/, "");
+          if (isCatalogVersion(v)) set.add(v);
+        }
+        if (!page.truncated) break;
+        if (!page.nextCursor)
+          throw new Error(
+            "catalog/index.json bootstrap listing truncated without cursor",
+          );
+        cursor = page.nextCursor;
       }
     }
     set.add(o.version);
@@ -271,20 +279,30 @@ export async function releaseCatalog(o: {
   }
   const sorted = [...o.versions].sort(compareVersions).reverse();
   const limit = o.limit ?? CATALOG_LIMIT;
-  const maxScan = Math.max(limit * 4, MAX_CATALOG_SCAN);
   const out: CatalogRelease[] = [];
   let cursor = 0;
-  while (cursor < sorted.length && cursor < maxScan && out.length < limit) {
-    const remaining = Math.min(limit - out.length, maxScan - cursor);
-    const batchSize = Math.min(CATALOG_CONCURRENCY, remaining);
+  while (cursor < sorted.length && out.length < limit) {
+    const batchSize = Math.min(CATALOG_CONCURRENCY, limit - out.length);
     const batch = sorted.slice(cursor, cursor + batchSize);
     cursor += batch.length;
     const read = await mapLimit(batch, CATALOG_CONCURRENCY, readOne);
     for (const r of read) if (r !== null) out.push(r);
   }
-  const latest = out.find(
-    (r) => r.installable && r.variants.includes("release"),
-  );
+  const isLatestCandidate = (r: CatalogRelease) =>
+    r.installable && r.variants.includes("release");
+  let latest = out.find(isLatestCandidate);
+  while (!latest && cursor < sorted.length) {
+    const batch = sorted.slice(cursor, cursor + CATALOG_CONCURRENCY);
+    cursor += batch.length;
+    const read = await mapLimit(batch, CATALOG_CONCURRENCY, readOne);
+    for (const r of read) {
+      if (r !== null && isLatestCandidate(r)) {
+        latest = r;
+        out.push(r);
+        break;
+      }
+    }
+  }
   if (latest) latest.latest = true;
   return out;
 }

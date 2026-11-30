@@ -790,20 +790,12 @@ async function run(
           });
         }
         if (!f.stageOnly) {
-          try {
-            const idx = await updateCatalogIndex({ r2, version });
-            c.emit({
-              step: "catalog-index",
-              status: "ok",
-              data: { count: idx.versions.length, updated: idx.updated },
-            });
-          } catch (e) {
-            c.emit({
-              step: "catalog-index",
-              status: "warn",
-              message: `catalog index was not updated: ${String((e as Error)?.message ?? e).slice(0, 200)}`,
-            });
-          }
+          const idx = await updateCatalogIndex({ r2, version });
+          c.emit({
+            step: "catalog-index",
+            status: "ok",
+            data: { count: idx.versions.length, updated: idx.updated },
+          });
         }
         // Once this version has its record, older staged versions (files, no
         // record) can never be published and read as dirty to prodClean:

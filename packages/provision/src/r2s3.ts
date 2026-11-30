@@ -52,11 +52,14 @@ export interface R2Releases {
     cond: R2PutCondition,
   ): Promise<{ etag: string }>;
   /**
-   * Lists one bounded page of `/`-delimited common prefixes under `prefix`
-   * (ListObjectsV2, at most `limit` <= 1000). Used to seed catalog/index.json
-   * once when absent (#641).
+   * Lists one page of `/`-delimited common prefixes under `prefix`
+   * (ListObjectsV2, up to 1000 per page). Paginated to completion once when
+   * bootstrapping `catalog/index.json` (#641).
    */
-  listPrefixes?(prefix: string, limit?: number): Promise<string[]>;
+  listPrefixes?(
+    prefix: string,
+    cursor?: string,
+  ): Promise<{ prefixes: string[]; truncated: boolean; nextCursor?: string }>;
   /** Deletes a probe/<32 hex> key only (probeR2Conditionals); any other key is refused. */
   deleteProbe(key: string): Promise<void>;
   /**
@@ -211,16 +214,16 @@ export function r2S3Client(o: {
       );
       return { etag: etagOf(r.headers) };
     },
-    async listPrefixes(prefix, limit = 1000) {
+    async listPrefixes(prefix, cursor) {
       if (prefix !== "releases/")
         throw new Error("listPrefixes only lists releases/");
-      const maxKeys = Math.max(1, Math.min(1000, Math.trunc(limit)));
       const q = new URLSearchParams({
         delimiter: "/",
         "list-type": "2",
-        "max-keys": String(maxKeys),
+        "max-keys": "1000",
         prefix,
       });
+      if (cursor) q.set("continuation-token", cursor);
       const url = `${origin}/${bucket}?${q.toString()}`;
       const signed = await new AwsV4Signer({
         method: "GET",
@@ -238,11 +241,20 @@ export function r2S3Client(o: {
       const text = await res.text().catch(() => "");
       if (!res.ok)
         throw new CfError("GET", `r2s3:/${bucket}`, res.status, s3Code(text));
-      const out: string[] = [];
+      const prefixes: string[] = [];
       const re =
         /<CommonPrefixes>\s*<Prefix>([^<]+)<\/Prefix>\s*<\/CommonPrefixes>/g;
-      for (const m of text.matchAll(re)) if (m[1]) out.push(m[1]);
-      return out;
+      for (const m of text.matchAll(re)) if (m[1]) prefixes.push(m[1]);
+      const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(text);
+      const nextCursor =
+        /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(
+          text,
+        )?.[1];
+      return {
+        prefixes,
+        truncated,
+        ...(nextCursor ? { nextCursor } : {}),
+      };
     },
     async deleteProbe(key) {
       // Only probeR2Conditionals' throwaway keys; a release object or

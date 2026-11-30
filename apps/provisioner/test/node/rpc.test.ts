@@ -185,10 +185,10 @@ describe("releases()", () => {
       expect(p.stats().enumerated).toBeLessThanOrEqual(1000);
     }
 
-    // 2. Indexed 50,001-prefix bucket with 60 recordless newest prefixes ahead of V2 & V1:
+    // 2. Indexed 50,001-prefix bucket with 200 recordless newest prefixes ahead of V2 & V1 (201+ indexed):
     //    0 LISTs, 0 enumerated prefixes, and V2 is still returned as latest installable.
     const recordlessNewest = Array.from(
-      { length: 60 },
+      { length: 200 },
       (_, i) => `9.${100 + i}.0`,
     ).reverse();
     await w.r2.put(
