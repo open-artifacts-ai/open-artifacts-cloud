@@ -8,8 +8,10 @@ import {
   bucketPublishedAt,
   bucketVersions,
   CATALOG_CONCURRENCY,
+  CATALOG_INDEX_KEY,
   releaseCatalog,
   releaseGate,
+  updateCatalogIndex,
 } from "../src/gate.js";
 import { ProvisionRefused } from "../src/jobs.js";
 import { FLOOR_KEY, r2BindingReleaseReader } from "../src/publish.js";
@@ -81,15 +83,127 @@ describe("bucketVersions", () => {
     expect(await bucketVersions(b)).toEqual(["0.23.0", "0.24.0"]);
   });
 
-  it("handles more than 500 versions without throwing (#641)", async () => {
-    const { b } = await bucket([]);
-    for (let i = 0; i < 520; i++) {
-      await b.put(`releases/0.${i}.0/release/record.sig.json`, "{}");
-    }
-    const versions = await bucketVersions(b);
-    expect(versions).toHaveLength(520);
-    expect(versions[0]).toBe("0.0.0");
-    expect(versions.at(-1)).toBe("0.519.0");
+  it("uses catalog/index.json with 0 LISTs even with 50,001 prefixes, and bounds unindexed fallback without throwing (#641)", async () => {
+    /** Paginated R2 bucket that enforces limit/cursor/truncated on delimitedPrefixes. */
+    const makePaginated = (count: number, indexed?: string[]) => {
+      const prefixes = Array.from(
+        { length: count },
+        (_, i) => `releases/0.${i}.0/`,
+      ).sort();
+      let listCalls = 0;
+      let enumerated = 0;
+      const indexBytes = indexed
+        ? new TextEncoder().encode(JSON.stringify({ v: 1, versions: indexed }))
+        : null;
+      const b: import("../src/gate.js").R2CatalogBucket = {
+        async get(key) {
+          if (key === CATALOG_INDEX_KEY && indexBytes) {
+            return {
+              size: indexBytes.length,
+              arrayBuffer: async () =>
+                indexBytes.buffer.slice(
+                  indexBytes.byteOffset,
+                  indexBytes.byteOffset + indexBytes.length,
+                ),
+            };
+          }
+          return null;
+        },
+        async head() {
+          return null;
+        },
+        async list(o) {
+          listCalls++;
+          const start = o.cursor ? Number(o.cursor) : 0;
+          const lim = o.limit ?? 1000;
+          const slice = prefixes.slice(start, start + lim);
+          enumerated += slice.length;
+          const next = start + slice.length;
+          return {
+            objects: [],
+            truncated: next < prefixes.length,
+            ...(next < prefixes.length ? { cursor: String(next) } : {}),
+            delimitedPrefixes: slice,
+          };
+        },
+      };
+      return {
+        b,
+        stats: () => ({ listCalls, enumerated }),
+      };
+    };
+
+    // Indexed 50,001-prefix bucket: 0 LISTs, 0 enumerated prefixes.
+    const idx = makePaginated(50_001, ["0.50000.0", "0.49999.0"]);
+    expect(await bucketVersions(idx.b)).toEqual(["0.49999.0", "0.50000.0"]);
+    expect(idx.stats()).toEqual({ listCalls: 0, enumerated: 0 });
+
+    // Unindexed 501-prefix bucket: 1 LIST, 501 enumerated, all returned.
+    const u501 = makePaginated(501);
+    const v501 = await bucketVersions(u501.b);
+    expect(v501).toHaveLength(501);
+    expect(u501.stats()).toEqual({ listCalls: 1, enumerated: 501 });
+
+    // Unindexed 5,001-prefix bucket: bounded to 1 LIST / <=1,000 prefixes, no throw.
+    const u5001 = makePaginated(5_001);
+    const v5001 = await bucketVersions(u5001.b);
+    expect(v5001.length).toBeLessThanOrEqual(1000);
+    expect(u5001.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
+
+    // Unindexed 50,001-prefix bucket: bounded to 1 LIST / <=1,000 prefixes, no throw.
+    const u50001 = makePaginated(50_001);
+    const v50001 = await bucketVersions(u50001.b);
+    expect(v50001.length).toBeLessThanOrEqual(1000);
+    expect(u50001.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
+  });
+
+  it("updateCatalogIndex creates and updates catalog/index.json newest-first with CAS (#641)", async () => {
+    let stored: { bytes: Uint8Array; etag: string } | null = null;
+    let seq = 0;
+    const r2 = {
+      env: "staging" as const,
+      bucket: "oa-s-releases",
+      async get(key: string) {
+        expect(key).toBe(CATALOG_INDEX_KEY);
+        return stored;
+      },
+      async head() {
+        return null;
+      },
+      async put(
+        key: string,
+        bytes: Uint8Array,
+        cond: { ifNoneMatch?: string; ifMatch?: string },
+      ) {
+        expect(key).toBe(CATALOG_INDEX_KEY);
+        if (cond.ifNoneMatch === "*" && stored !== null) {
+          throw Object.assign(new Error("412"), { status: 412 });
+        }
+        if (cond.ifMatch !== undefined && stored?.etag !== cond.ifMatch) {
+          throw Object.assign(new Error("412"), { status: 412 });
+        }
+        stored = { bytes: bytes.slice(), etag: `e${++seq}` };
+        return { etag: stored.etag };
+      },
+      async listPrefixes() {
+        return ["releases/0.20.0/", "releases/0.19.0/"];
+      },
+      async deleteProbe() {},
+      async deleteStaged() {},
+    };
+    const r1 = await updateCatalogIndex({ r2, version: "0.21.0" });
+    expect(r1).toEqual({
+      versions: ["0.21.0", "0.20.0", "0.19.0"],
+      updated: true,
+    });
+    const r2Res = await updateCatalogIndex({ r2, version: "0.22.0" });
+    expect(r2Res).toEqual({
+      versions: ["0.22.0", "0.21.0", "0.20.0", "0.19.0"],
+      updated: true,
+    });
+    // Idempotent when version is already indexed.
+    const r3 = await updateCatalogIndex({ r2, version: "0.22.0" });
+    expect(r3.updated).toBe(false);
   });
 });
 
@@ -505,5 +619,26 @@ describe("releaseCatalog (2.6 releases())", () => {
     expect(old.map((r) => r.version)).toEqual(["0.100.0"]);
     expect(b.reads.filter((k) => k.startsWith("get ")).length).toBe(1 + 2);
     expect(b.reads.filter((k) => k.startsWith("head ")).length).toBe(2);
+  });
+
+  it("newest prefixes without signed records do not hide the actual latest installable release (#641)", async () => {
+    const { b, release } = await bucket([
+      ["0.100.0", "release"],
+      ["0.101.0", "release"],
+    ]);
+    // 60 newer prefixes with staged files only (no record.sig.json).
+    for (let i = 0; i < 60; i++) {
+      await b.put(`releases/0.${200 + i}.0/release/welcome/welcome.md`, "hi");
+    }
+    const cat = await releaseCatalog({
+      release,
+      env: "staging",
+      versions: await bucketVersions(b),
+      publishedAt: bucketPublishedAt(b),
+    });
+    expect(cat.map((r) => ({ v: r.version, latest: r.latest }))).toEqual([
+      { v: "0.101.0", latest: true },
+      { v: "0.100.0", latest: false },
+    ]);
   });
 });

@@ -22,8 +22,9 @@ export interface R2Credentials {
 export const r2S3Origin = (accountId: string) =>
   `https://${accountId}.r2.cloudflarestorage.com`;
 
-/** The keys the S3 client touches: release objects, the floor, and probe keys. */
+/** The keys the S3 client touches: release objects, the floor, catalog index, and probe keys. */
 const PROBE_KEY = /^probe\/[0-9a-f]{32}$/;
+const CATALOG_INDEX_KEY = "catalog/index.json";
 const releaseKey = (key: string) =>
   key.length <= 1024 &&
   key.startsWith("releases/") &&
@@ -50,6 +51,12 @@ export interface R2Releases {
     bytes: Uint8Array,
     cond: R2PutCondition,
   ): Promise<{ etag: string }>;
+  /**
+   * Lists one bounded page of `/`-delimited common prefixes under `prefix`
+   * (ListObjectsV2, at most `limit` <= 1000). Used to seed catalog/index.json
+   * once when absent (#641).
+   */
+  listPrefixes?(prefix: string, limit?: number): Promise<string[]>;
   /** Deletes a probe/<32 hex> key only (probeR2Conditionals); any other key is refused. */
   deleteProbe(key: string): Promise<void>;
   /**
@@ -96,9 +103,12 @@ export function r2S3Client(o: {
     o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
 
   const pathOf = (key: string) => {
-    if (typeof key !== "string" || !(releaseKey(key) || PROBE_KEY.test(key)))
+    if (
+      typeof key !== "string" ||
+      !(releaseKey(key) || key === CATALOG_INDEX_KEY || PROBE_KEY.test(key))
+    )
       throw new Error(
-        "R2 S3 calls are for release keys (releases/...) and probe keys only",
+        "R2 S3 calls are for release keys (releases/...), catalog/index.json, and probe keys only",
       );
     return `/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
   };
@@ -200,6 +210,39 @@ export function r2S3Client(o: {
         [],
       );
       return { etag: etagOf(r.headers) };
+    },
+    async listPrefixes(prefix, limit = 1000) {
+      if (prefix !== "releases/")
+        throw new Error("listPrefixes only lists releases/");
+      const maxKeys = Math.max(1, Math.min(1000, Math.trunc(limit)));
+      const q = new URLSearchParams({
+        delimiter: "/",
+        "list-type": "2",
+        "max-keys": String(maxKeys),
+        prefix,
+      });
+      const url = `${origin}/${bucket}?${q.toString()}`;
+      const signed = await new AwsV4Signer({
+        method: "GET",
+        url,
+        headers: { "x-amz-content-sha256": sha256Hex(new Uint8Array()) },
+        accessKeyId,
+        secretAccessKey,
+        service: "s3",
+        region: "auto",
+      }).sign();
+      const res = await f(signed.url.toString(), {
+        method: "GET",
+        headers: signed.headers,
+      });
+      const text = await res.text().catch(() => "");
+      if (!res.ok)
+        throw new CfError("GET", `r2s3:/${bucket}`, res.status, s3Code(text));
+      const out: string[] = [];
+      const re =
+        /<CommonPrefixes>\s*<Prefix>([^<]+)<\/Prefix>\s*<\/CommonPrefixes>/g;
+      for (const m of text.matchAll(re)) if (m[1]) out.push(m[1]);
+      return out;
     },
     async deleteProbe(key) {
       // Only probeR2Conditionals' throwaway keys; a release object or

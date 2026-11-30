@@ -2,7 +2,12 @@
 // RELEASES, siteverify with the env widget's secret (or Turnstile's test
 // secret for a staging test user only), and the token's status. No answer
 // carries a token or secret.
-import { FLOOR_KEY, RECORD_FILE, releaseKey } from "@oa/provision";
+import {
+  CATALOG_INDEX_KEY,
+  FLOOR_KEY,
+  RECORD_FILE,
+  releaseKey,
+} from "@oa/provision";
 import { ReleaseSchema, TokenStatusSchema } from "@oa/provisioning-contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TEST_PUBKEY } from "../../../../packages/provision/test/fixtures/release.js";
@@ -129,6 +134,80 @@ describe("releases()", () => {
     w.r2.reads.length = 0;
     expect(await listReleases(w.env, { version: "../floor" })).toEqual([]);
     expect(w.r2.reads).toEqual([]);
+  });
+
+  it("RPC listReleases: indexed 50,001-prefix bucket uses 0 LISTs; unindexed 5,001/50,001 stays bounded; recordless newest prefixes never hide latest (#641)", async () => {
+    const wrapPaginated = (extraPrefixCount: number) => {
+      const extra = Array.from(
+        { length: extraPrefixCount },
+        (_, i) => `releases/0.${1000 + i}.0/`,
+      );
+      let listCalls = 0;
+      let enumerated = 0;
+      const proxy = {
+        get: (k: string) => w.r2.get(k),
+        head: (k: string) => w.r2.head(k),
+        async list(o: {
+          prefix: string;
+          cursor?: string;
+          limit?: number;
+          delimiter?: string;
+        }) {
+          listCalls++;
+          const base = await w.r2.list(o);
+          const all = [
+            ...new Set([...(base.delimitedPrefixes ?? []), ...extra]),
+          ].sort();
+          const start = o.cursor ? Number(o.cursor) : 0;
+          const lim = o.limit ?? 1000;
+          const slice = all.slice(start, start + lim);
+          enumerated += slice.length;
+          const next = start + slice.length;
+          return {
+            objects: base.objects,
+            truncated: next < all.length,
+            ...(next < all.length ? { cursor: String(next) } : {}),
+            delimitedPrefixes: slice,
+          };
+        },
+      };
+      return {
+        env: { ...w.env, RELEASES: proxy as unknown as R2Bucket },
+        stats: () => ({ listCalls, enumerated }),
+      };
+    };
+
+    // 1. Unindexed 5,001 and 50,001 prefixes: bounded to 1 LIST / <=1,000 prefixes, never throws.
+    for (const count of [5_001, 50_001]) {
+      const p = wrapPaginated(count);
+      await expect(listReleases(p.env)).resolves.toBeInstanceOf(Array);
+      expect(p.stats().listCalls).toBe(1);
+      expect(p.stats().enumerated).toBeLessThanOrEqual(1000);
+    }
+
+    // 2. Indexed 50,001-prefix bucket with 60 recordless newest prefixes ahead of V2 & V1:
+    //    0 LISTs, 0 enumerated prefixes, and V2 is still returned as latest installable.
+    const recordlessNewest = Array.from(
+      { length: 60 },
+      (_, i) => `9.${100 + i}.0`,
+    ).reverse();
+    await w.r2.put(
+      CATALOG_INDEX_KEY,
+      JSON.stringify({ v: 1, versions: [...recordlessNewest, V2, V1] }),
+    );
+    const pIdx = wrapPaginated(50_001);
+    const res = await listReleases(pIdx.env);
+    expect(pIdx.stats()).toEqual({ listCalls: 0, enumerated: 0 });
+    expect(res.map((r) => ({ v: r.version, latest: r.latest }))).toEqual([
+      { v: V2, latest: true },
+      { v: V1, latest: false },
+    ]);
+
+    // 3. Direct lookup for older version still works with 0 LISTs.
+    const pOld = wrapPaginated(50_001);
+    const old = await listReleases(pOld.env, { version: V1 });
+    expect(pOld.stats()).toEqual({ listCalls: 0, enumerated: 0 });
+    expect(old.map((r) => r.version)).toEqual([V1]);
   });
 });
 
