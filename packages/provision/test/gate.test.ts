@@ -80,6 +80,17 @@ describe("bucketVersions", () => {
     await b.put("releases/1.0.0-rc.1/release/record.sig.json", "{}");
     expect(await bucketVersions(b)).toEqual(["0.23.0", "0.24.0"]);
   });
+
+  it("handles more than 500 versions without throwing (#641)", async () => {
+    const { b } = await bucket([]);
+    for (let i = 0; i < 520; i++) {
+      await b.put(`releases/0.${i}.0/release/record.sig.json`, "{}");
+    }
+    const versions = await bucketVersions(b);
+    expect(versions).toHaveLength(520);
+    expect(versions[0]).toBe("0.0.0");
+    expect(versions.at(-1)).toBe("0.519.0");
+  });
 });
 
 describe("releaseGate (5.2 step 4)", () => {
@@ -458,5 +469,41 @@ describe("releaseCatalog (2.6 releases())", () => {
         latest: false,
       },
     ]);
+  });
+
+  it("bounds R2 reads to the newest 50 versions by default, while only still reads older versions (#641)", async () => {
+    const seed = Array.from(
+      { length: 60 },
+      (_, i) => [`0.${100 + i}.0`, "release"] as [string, "release"],
+    );
+    const { b, release } = await bucket(seed);
+    const versions = await bucketVersions(b);
+    b.reads.length = 0;
+    const cat = await releaseCatalog({
+      release,
+      env: "staging",
+      versions,
+      publishedAt: bucketPublishedAt(b),
+    });
+    expect(cat).toHaveLength(50);
+    expect(cat[0]?.version).toBe("0.159.0");
+    expect(cat[0]?.latest).toBe(true);
+    expect(cat.at(-1)?.version).toBe("0.110.0");
+    // 1 floor get + 50 versions * 2 variant record gets = 101 gets; 50 * 2 heads = 100 heads.
+    expect(b.reads.filter((k) => k.startsWith("get ")).length).toBe(1 + 50 * 2);
+    expect(b.reads.filter((k) => k.startsWith("head ")).length).toBe(50 * 2);
+
+    // An older version outside the top 50 is still readable via `only` in O(1).
+    b.reads.length = 0;
+    const old = await releaseCatalog({
+      release,
+      env: "staging",
+      versions,
+      publishedAt: bucketPublishedAt(b),
+      only: "0.100.0",
+    });
+    expect(old.map((r) => r.version)).toEqual(["0.100.0"]);
+    expect(b.reads.filter((k) => k.startsWith("get ")).length).toBe(1 + 2);
+    expect(b.reads.filter((k) => k.startsWith("head ")).length).toBe(2);
   });
 });

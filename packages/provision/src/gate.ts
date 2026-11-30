@@ -24,8 +24,8 @@ const STABLE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 export const isCatalogVersion = (value: unknown): value is string =>
   typeof value === "string" && STABLE.test(value);
 const VARIANTS: readonly BundleVariant[] = ["release", "redline"];
-/** The most versions one listing walks (a bucket holds a few dozen). */
-const MAX_VERSIONS = 500;
+/** The most versions releaseCatalog reads by default, newest first (#641). */
+export const CATALOG_LIMIT = 50;
 
 /** One version in the catalog (the shape of @oa/shared's Release). */
 export interface CatalogRelease {
@@ -72,8 +72,6 @@ export async function bucketVersions(b: R2CatalogBucket): Promise<string[]> {
     for (const p of r.delimitedPrefixes ?? []) {
       const v = p.slice("releases/".length).replace(/\/$/, "");
       if (isCatalogVersion(v)) out.add(v);
-      if (out.size > MAX_VERSIONS)
-        throw new Error(`more than ${MAX_VERSIONS} release versions`);
     }
     if (!r.truncated) return [...out].sort(compareVersions);
     cursor = r.cursor;
@@ -165,12 +163,17 @@ export async function releaseCatalog(o: {
   /** A version's publish time (its release record's upload), or null. */
   publishedAt?: (version: string) => Promise<number | null>;
   only?: string;
+  /** Maximum number of newest versions to read when `only` is unset (default CATALOG_LIMIT). */
+  limit?: number;
 }): Promise<CatalogRelease[]> {
   const floor = await floorOf(o.release, o.env);
   const wanted =
     o.only === undefined ? o.versions : o.versions.filter((v) => v === o.only);
+  const sorted = [...wanted].sort(compareVersions).reverse();
+  const bounded =
+    o.only === undefined ? sorted.slice(0, o.limit ?? CATALOG_LIMIT) : sorted;
   const read = await mapLimit(
-    [...wanted].sort(compareVersions).reverse(),
+    bounded,
     CATALOG_CONCURRENCY,
     async (version): Promise<CatalogRelease | null> => {
       const variants: BundleVariant[] = [];
