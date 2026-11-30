@@ -4963,9 +4963,7 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
       expectedAssetsConfig[k] = v;
     }
     expect(got.metadata.assets).toEqual(
-      Object.keys(expectedAssetsConfig).length > 0
-        ? { config: expectedAssetsConfig }
-        : undefined,
+      template.assets ? { config: expectedAssetsConfig } : undefined,
     );
 
     const expectedBrowser: StoredBinding[] = template.browser
