@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { TEST_HOOKS, TIER_FEATURES } from "@oa/shared";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { describeRes, readBody } from "../src/http.ts";
-import { guardProdClean } from "../src/prod.ts";
+import { guardProdClean, prodClean } from "../src/prod.ts";
 import {
   checkStagingInventory,
   ProbeFail,
@@ -195,10 +195,13 @@ describe("rl-a", () => {
   });
 
   it(name(2), async (ctx) => {
-    // prodClean (src/prod.ts): every published prod release file is the
-    // signed customer build, and no prod install's health page shows test
-    // hooks, a hook key or DOCS_PREVIEW.
-    const r = await guardProdClean(T);
+    // Scoped prodClean (src/prod.ts, cloud #641): the signed prod release
+    // floor verifies, and no prod install's health page or script shows test
+    // hooks, a hook key or DOCS_PREVIEW. Hourly prodclean-monitor.yml and
+    // nightly redline-nightly.yml retain full historical release-bucket scans.
+    const r = await guardProdClean(T, (p) =>
+      prodClean(p, { releaseCheck: "floor" }),
+    );
     if (r === "not-applicable")
       return proof(ctx, "not-applicable", "local mode");
     if (r.level === "not-applicable")

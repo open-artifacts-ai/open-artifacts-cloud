@@ -12,7 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cfClient, NAMESPACES, names } from "@oa/provision";
+import {
+  buildReleaseRecord,
+  cfClient,
+  FLOOR_KEY,
+  NAMESPACES,
+  names,
+  platformNames,
+} from "@oa/provision";
 import { describe, expect, it, vi } from "vitest";
 import {
   COMMANDS,
@@ -115,6 +122,16 @@ describe("refusals before any call", () => {
     [["status", "--env", "staging", "--install", "../etc"]],
     [[...STATUS("iaaaaaaaaaaa"), "--stage-only"]],
     [["publish-floor", "--env", "staging", "--floor", "f", "--stage-only"]],
+    [
+      [
+        "publish-release",
+        "--env",
+        "staging",
+        "--tag",
+        "v0.30.0",
+        "--stage-only",
+      ],
+    ],
   ])("bad flags exit 1 before any call: %j", async (argv) => {
     const w = world();
     expect(await main(argv, w.deps)).toBe(1);
@@ -445,33 +462,125 @@ describe("commands", () => {
     expect(removed).toBe(dir);
   });
 
-  it("publish-release --stage-only is accepted and reaches the same verification (a bad .sig.json is refused before any upload)", async () => {
+  it("publish-release writes only the release objects without listing releases/ to prune staged versions", async () => {
+    const packTar = (entries: { path: string; bytes: Uint8Array }[]) => {
+      const enc = new TextEncoder();
+      const blocks: Uint8Array[] = [];
+      for (const e of entries) {
+        const h = new Uint8Array(512);
+        h.set(enc.encode(e.path), 0);
+        h.set(enc.encode("0000644\0"), 100);
+        h.set(enc.encode("0000000\0"), 108);
+        h.set(enc.encode("0000000\0"), 116);
+        h.set(
+          enc.encode(`${e.bytes.length.toString(8).padStart(11, "0")}\0`),
+          124,
+        );
+        h.set(enc.encode("00000000000\0"), 136);
+        h.fill(32, 148, 156);
+        h[156] = "0".charCodeAt(0);
+        h.set(enc.encode("ustar\0"), 257);
+        h.set(enc.encode("00"), 263);
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += h[i] as number;
+        h.set(enc.encode(`${sum.toString(8).padStart(6, "0")}\0 `), 148);
+        blocks.push(h);
+        const pad = Math.ceil(e.bytes.length / 512) * 512;
+        const body = new Uint8Array(pad);
+        body.set(e.bytes);
+        blocks.push(body);
+      }
+      blocks.push(new Uint8Array(1024));
+      const out = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
+      let off = 0;
+      for (const b of blocks) {
+        out.set(b, off);
+        off += b.length;
+      }
+      return out;
+    };
     const w = world();
+    const bucket = platformNames("staging").releases;
+    const enc = (s: string) => new TextEncoder().encode(s);
+    w.fake.r2Seed(
+      bucket,
+      FLOOR_KEY,
+      enc(
+        JSON.stringify(
+          signed("oa-release-floor-v1", "staging", {
+            env: "staging",
+            seq: 1,
+            minVersion: "0.1.0",
+            revoked: [],
+          }),
+        ),
+      ),
+    );
+    const template = new Uint8Array(
+      readFileSync(
+        new URL(
+          "../../../apps/server/wrangler.template.jsonc",
+          import.meta.url,
+        ),
+      ),
+    );
+    const welcome = enc("# Welcome\n");
+    const mod = enc(
+      "export default { fetch() { return new Response('ok'); } };",
+    );
+    const asset = enc("<!doctype html><p>hi</p>");
+    const rec = buildReleaseRecord({
+      env: "staging",
+      version: "0.30.0",
+      variant: "release",
+      mainModule: "index.js",
+      modules: [{ name: "index.js", type: "esm", bytes: mod }],
+      assets: [{ path: "index.html", bytes: asset }],
+      template,
+      migrations: [],
+      welcome,
+    });
+    const tar = packTar([
+      { path: "modules/index.js", bytes: mod },
+      { path: "assets/index.html", bytes: asset },
+      { path: "template/wrangler.template.jsonc", bytes: template },
+      { path: "welcome/welcome.md", bytes: welcome },
+    ]);
+    const sig = enc(JSON.stringify(signed("oa-release-v1", "staging", rec)));
     const exec = w.deps.execFile;
     w.deps.execFile = async (f, a) => {
       if (f !== "gh") return exec(f, a);
       const dir = a[a.indexOf("--dir") + 1] as string;
-      writeFileSync(join(dir, "oa-release-prod-release-0.30.0.tar"), "x");
-      writeFileSync(join(dir, "oa-release-prod-release-0.30.0.sig.json"), "{}");
+      writeFileSync(join(dir, "oa-release-staging-release-0.30.0.tar"), tar);
+      writeFileSync(
+        join(dir, "oa-release-staging-release-0.30.0.sig.json"),
+        sig,
+      );
       return "";
     };
     w.deps.readFile = (p) => new Uint8Array(readFileSync(p));
     expect(
       await main(
-        [
-          "publish-release",
-          "--env",
-          "staging",
-          "--tag",
-          "v0.30.0",
-          "--stage-only",
-        ],
+        ["publish-release", "--env", "staging", "--tag", "v0.30.0"],
         w.deps,
       ),
-    ).toBe(1);
+    ).toBe(0);
+    expect(w.parsed().some((l) => l.step === "prune")).toBe(false);
+    expect(w.parsed().find((l) => l.step === "publish-release")?.data).toEqual({
+      version: "0.30.0",
+      published: [{ variant: "release", objects: 5, status: "published" }],
+    });
+    const lists = w.fake.log.filter(
+      (e) => e.method === "GET" && e.path.includes("/objects?"),
+    );
+    expect(lists.every((e) => !e.path.includes("prefix=releases%2F&"))).toBe(
+      true,
+    );
     expect(
-      w.parsed().find((l) => l.step === "publish-release")?.message,
-    ).toMatch(/\.sig\.json|tar/);
+      w.fake.r2Objects
+        .get(bucket)
+        ?.has("releases/0.30.0/release/record.sig.json"),
+    ).toBe(true);
   });
 
   it("publish-floor reads the floor file and hands it to publishFloor", async () => {

@@ -6,7 +6,9 @@ import {
   isInstallId,
   NAMESPACES,
   names,
+  openFloor,
   openReleaseRecord,
+  parseStrictJson,
   platformNames,
   RECORD_FILE,
   r2ReleaseReader,
@@ -55,6 +57,7 @@ const PREFIX = "releases/";
 /** Most record-less (staged) versions a clean prod bucket may hold. */
 const MAX_STAGED = 5;
 const FLOOR = "releases/floor.json";
+const FLOOR_MAX_BYTES = 16 * 1024 * 1024;
 const HOOK_NAMES = ["TEST_HOOK_KEY", "TEST_HOOKS"];
 /** Staging-only names (open-artifacts#2641: DOCS_PREVIEW opens doc creation). */
 const STAGING_ONLY_NAMES = ["DOCS_PREVIEW"];
@@ -339,6 +342,49 @@ export interface ProdCleanOpts {
   sleep?: (ms: number) => Promise<void>;
   /** All 429 waits of the scan together (tests; default CF_429_WAIT_BUDGET_MS). */
   waitBudgetMs?: number;
+  /**
+   * Release-bucket check scope: `"all"` (default, used by hourly
+   * prodclean-monitor and nightly guard) lists and verifies every historical
+   * prod release; `"floor"` (per-release staging smoke, cloud #641) verifies
+   * only the signed prod `releases/floor.json` in O(1) with no bucket listing.
+   */
+  releaseCheck?: "all" | "floor";
+}
+
+async function checkFloor(
+  cf: Cf,
+  bucket: string,
+  pubkey: string | readonly string[],
+): Promise<void> {
+  const got = await cf.r2ObjectGet(bucket, FLOOR, {
+    maxBytes: FLOOR_MAX_BYTES,
+  });
+  if (!got) {
+    // r2ObjectGet turns both a missing bucket and a missing object into null;
+    // a single exact-prefix list distinguishes bucket_missing from a missing floor.
+    try {
+      await cf.r2ObjectList(bucket, FLOOR);
+    } catch (e) {
+      if (e instanceof CfError && e.status === 404)
+        throw new ProdDirty(
+          "bucket_missing",
+          `releases bucket ${bucket} missing`,
+        );
+      throw e;
+    }
+    throw new ProdDirty("release_dirty", `release floor (${FLOOR}) is missing`);
+  }
+  try {
+    const stored = parseStrictJson(
+      new TextDecoder("utf-8", { fatal: true }).decode(got.bytes),
+    );
+    openFloor(stored, pubkey, "prod");
+  } catch {
+    throw new ProdDirty(
+      "release_dirty",
+      "release floor: the signed floor does not verify",
+    );
+  }
 }
 
 async function listKeys(cf: Cf, bucket: string): Promise<string[]> {
@@ -449,7 +495,7 @@ function versionCmp(a: string, b: string): number {
   return 0;
 }
 
-/** True when the staged version's files could not all be read yet (stage-prod may still be uploading). */
+/** True when the staged version's files could not all be read yet (an upload may still be in flight). */
 async function checkStaged(cf: Cf, version: string): Promise<boolean> {
   let bundle: Awaited<
     ReturnType<ReturnType<typeof r2ReleaseReader>["modules"]>
@@ -654,74 +700,82 @@ async function scan(
       "prod probe: inventory not configured",
     );
 
-  // 1. Releases: every one must be the signed, hook-free release variant.
+  // 1. Releases: full scan (`"all"`, default) checks every historical prod
+  // release; `"floor"` (per-release staging smoke, cloud #641) checks only the
+  // signed prod floor in O(1) without listing the bucket.
   const r2 = cfClient({ accountId: p.accountId, token: s.r2Token, fetch: f });
   const bucket = platformNames("prod").releases;
-  const keys = await listKeys(r2, bucket);
-  const releases = releasesOf(keys);
-  for (const [version, variants] of releases)
-    for (const v of variants)
-      if (v !== "release")
+  let releaseCount = 0;
+  let staged: string[] = [];
+  if (o.releaseCheck === "floor") {
+    await checkFloor(r2, bucket, pubkey);
+  } else {
+    const keys = await listKeys(r2, bucket);
+    const releases = releasesOf(keys);
+    for (const [version, variants] of releases)
+      for (const v of variants)
+        if (v !== "release")
+          throw new ProdDirty(
+            "release_dirty",
+            `release ${version.slice(0, 40)}: variant ${v.slice(0, 20)} in prod`,
+          );
+    // A version with files but no record is staged: skipped and listed. A record
+    // without its files, or any other odd shape, still fails in checkRelease.
+    const recorded = new Set(keys);
+    staged = [...releases.keys()].filter(
+      (v) => !recorded.has(`releases/${v}/release/${RECORD_FILE}`),
+    );
+    const recordedVs = [...releases.keys()].filter((v) => !staged.includes(v));
+    if (staged.length > MAX_STAGED)
+      throw new ProdDirty(
+        "release_dirty",
+        `releases bucket: ${staged.length} staged versions (max ${MAX_STAGED})`,
+      );
+    for (const v of staged) {
+      const vs = releases.get(v);
+      if (!vs || vs.size !== 1 || !vs.has("release"))
         throw new ProdDirty(
           "release_dirty",
-          `release ${version.slice(0, 40)}: variant ${v.slice(0, 20)} in prod`,
+          `release ${v.slice(0, 40)}: a staged version holds only the release variant`,
         );
-  // A version with files but no record is staged (stage-prod uploads before
-  // the gate; the record is written after it): skipped and listed. A record
-  // without its files, or any other odd shape, still fails in checkRelease.
-  const recorded = new Set(keys);
-  const staged = [...releases.keys()].filter(
-    (v) => !recorded.has(`releases/${v}/release/${RECORD_FILE}`),
-  );
-  const recordedVs = [...releases.keys()].filter((v) => !staged.includes(v));
-  if (staged.length > MAX_STAGED)
-    throw new ProdDirty(
-      "release_dirty",
-      `releases bucket: ${staged.length} staged versions (max ${MAX_STAGED})`,
+    }
+    for (const v of staged)
+      if (recordedVs.some((r) => versionCmp(v, r) <= 0))
+        throw new ProdDirty(
+          "release_dirty",
+          `release ${v.slice(0, 40)}: no ${RECORD_FILE} and not newer than every recorded version`,
+        );
+    const incomplete: string[] = [];
+    await forEachLimit(
+      staged,
+      PROD_CLEAN_CONCURRENCY,
+      async (v) => {
+        if (await checkStaged(r2, v)) incomplete.push(v);
+      },
+      isDirty,
     );
-  for (const v of staged) {
-    const vs = releases.get(v);
-    if (!vs || vs.size !== 1 || !vs.has("release"))
-      throw new ProdDirty(
-        "release_dirty",
-        `release ${v.slice(0, 40)}: a staged version holds only the release variant`,
+    if (incomplete.length)
+      console.log(
+        `prodClean: staged, incomplete: ${incomplete
+          .map((v) => v.slice(0, 40))
+          .sort()
+          .join(", ")}`,
       );
+    if (staged.length)
+      console.log(
+        `prodClean: staged (no record): ${staged
+          .map((v) => v.slice(0, 40))
+          .sort()
+          .join(", ")}`,
+      );
+    await forEachLimit(
+      [...releases.keys()].filter((v) => !staged.includes(v)),
+      PROD_CLEAN_CONCURRENCY,
+      (version) => checkRelease(r2, version, pubkey),
+      isDirty,
+    );
+    releaseCount = releases.size - staged.length;
   }
-  for (const v of staged)
-    if (recordedVs.some((r) => versionCmp(v, r) <= 0))
-      throw new ProdDirty(
-        "release_dirty",
-        `release ${v.slice(0, 40)}: no ${RECORD_FILE} and not newer than every recorded version`,
-      );
-  const incomplete: string[] = [];
-  await forEachLimit(
-    staged,
-    PROD_CLEAN_CONCURRENCY,
-    async (v) => {
-      if (await checkStaged(r2, v)) incomplete.push(v);
-    },
-    isDirty,
-  );
-  if (incomplete.length)
-    console.log(
-      `prodClean: staged, incomplete: ${incomplete
-        .map((v) => v.slice(0, 40))
-        .sort()
-        .join(", ")}`,
-    );
-  if (staged.length)
-    console.log(
-      `prodClean: staged (no record): ${staged
-        .map((v) => v.slice(0, 40))
-        .sort()
-        .join(", ")}`,
-    );
-  await forEachLimit(
-    [...releases.keys()].filter((v) => !staged.includes(v)),
-    PROD_CLEAN_CONCURRENCY,
-    (version) => checkRelease(r2, version, pubkey),
-    isDirty,
-  );
 
   // 2. Installs: no hooks reachable, no hook secret or var. The bearer is
   // read now, not before the scan: the JWT lives 5 minutes (re-minted near
@@ -811,7 +865,7 @@ async function scan(
 
   return {
     level: "pass",
-    releases: releases.size - staged.length,
+    releases: releaseCount,
     installs: rows.length,
     ...(staged.length
       ? { staged: staged.map((v) => v.slice(0, 40)).sort() }

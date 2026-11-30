@@ -33,7 +33,6 @@ import {
   PUBLISH_CONCURRENCY,
   PublishRefused,
   probeR2Conditionals,
-  pruneStaged,
   publishFloor,
   publishRelease,
   type R2ReleaseBucket,
@@ -1031,39 +1030,14 @@ describe("D: publishRelease", () => {
       expect(seen.inFlight).toBe(0);
     });
 
-    it("stageOnly writes every file and no record; the next publish writes only the record", async () => {
+    it("a partial upload (all files present, no record) resumes by writing only the record", async () => {
       const s = await probed(setup());
       seedFloor(s, signFloor(floorOf({ env: "prod" })), "prod");
       const files = good("release", "prod");
-      const staged = await publishRelease({
-        cf: s.cf,
-        r2: s.r2.prod,
-        env: "prod",
-        version: "0.34.0",
-        files,
-        stageOnly: true,
-      });
-      expect(staged.status).toBe("staged");
-      expect(staged.keys).toHaveLength(tarEntries().length);
-      expect(staged.keys).not.toContain(recordKey);
       const bucket = platformNames("prod").releases;
-      expect(s.fake.r2Object(bucket, recordKey)).toBeUndefined();
       for (const e of tarEntries())
-        expect(
-          s.fake.r2Object(bucket, `releases/0.34.0/release/${e.path}`)?.bytes,
-        ).toEqual(e.bytes);
-      // Staging again is a no-op: the files are there, byte-identical.
+        s.fake.r2Seed(bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
       const before = r2Writes(s.fake).length;
-      await publishRelease({
-        cf: s.cf,
-        r2: s.r2.prod,
-        env: "prod",
-        version: "0.34.0",
-        files,
-        stageOnly: true,
-      });
-      expect(r2Writes(s.fake).length).toBe(before);
-      // After the gate: only the record is written.
       const done = await publishRelease({
         cf: s.cf,
         r2: s.r2.prod,
@@ -1078,37 +1052,13 @@ describe("D: publishRelease", () => {
       expect(s.fake.r2Object(bucket, recordKey)?.bytes).toEqual(files.sig);
     });
 
-    it("a failed gate writes no record: the staged files alone are not a release", async () => {
-      const s = await probed(setup());
-      seedFloor(s, signFloor(floorOf({ env: "prod" })), "prod");
-      await publishRelease({
-        cf: s.cf,
-        r2: s.r2.prod,
-        env: "prod",
-        version: "0.34.0",
-        files: good("release", "prod"),
-        stageOnly: true,
-      });
-      // The gate fails: the chain never calls publish without stageOnly.
-      const bucket = platformNames("prod").releases;
-      expect(s.fake.r2Object(bucket, recordKey)).toBeUndefined();
-      const reader = r2ReleaseReader(s.cf, "prod");
-      await expect(reader.record("0.34.0", "release")).resolves.toBeNull();
-    });
-
-    it("a staged object that differs from the tar is refused, with no record", async () => {
+    it("a partial object that differs from the tar is refused, with no record", async () => {
       const s = await probed(setup());
       seedFloor(s, signFloor(floorOf({ env: "prod" })), "prod");
       const files = good("release", "prod");
-      await publishRelease({
-        cf: s.cf,
-        r2: s.r2.prod,
-        env: "prod",
-        version: "0.34.0",
-        files,
-        stageOnly: true,
-      });
       const bucket = platformNames("prod").releases;
+      for (const e of tarEntries())
+        s.fake.r2Seed(bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
       s.fake.r2Seed(
         bucket,
         "releases/0.34.0/release/welcome/welcome.md",
@@ -2582,101 +2532,14 @@ describe("N6: openReleaseRecord checks the record itself", () => {
   });
 });
 
-describe("pruneStaged: older staged versions go once a newer release has its record", () => {
-  const files = [
-    "modules/a.js",
-    "assets/x.css",
-    "template/wrangler.template.jsonc",
-  ];
-  const stage = (
-    s: ReturnType<typeof setup>,
-    v: string,
-    variant = "release",
-  ) => {
-    for (const p of files)
-      s.fake.r2Seed(s.bucket, `releases/${v}/${variant}/${p}`, enc(p));
-  };
-  const record = (s: ReturnType<typeof setup>, v: string) =>
-    s.fake.r2Seed(s.bucket, `releases/${v}/release/record.sig.json`, enc("r"));
-  const has = (s: ReturnType<typeof setup>, k: string) =>
-    s.fake.r2Object(s.bucket, k) !== undefined;
-  const prune = (s: ReturnType<typeof setup>, published = "0.199.3") =>
-    pruneStaged({ cf: s.cf, r2: s.r2.staging, env: "staging", published });
-
-  it("deletes only record-less release versions below the published one", async () => {
-    const s = await probed(setup());
-    seedFloor(s);
-    for (const v of ["0.195.0", "0.199.3"]) {
-      stage(s, v);
-      record(s, v);
-    }
-    for (const v of ["0.196.0", "0.199.0", "0.199.2", "0.200.0"]) stage(s, v);
-    const r = await prune(s);
-    expect(r).toEqual({ pruned: ["0.196.0", "0.199.0", "0.199.2"], kept: [] });
-    for (const v of ["0.196.0", "0.199.0", "0.199.2"])
-      for (const p of files)
-        expect(has(s, `releases/${v}/release/${p}`)).toBe(false);
-    // Recorded releases, a newer staged one and the floor stay.
-    for (const v of ["0.195.0", "0.199.3", "0.200.0"])
-      for (const p of files)
-        expect(has(s, `releases/${v}/release/${p}`)).toBe(true);
-    expect(has(s, "releases/0.195.0/release/record.sig.json")).toBe(true);
-    expect(has(s, FLOOR_KEY)).toBe(true);
-    const dels = s.fake.r2Log.filter((e) => e.method === "DELETE");
-    expect(dels).toHaveLength(9);
-    for (const d of dels) expect(d.key).not.toMatch(/record\.sig\.json$|floor/);
-  });
-
-  it("refuses when the published version has no record: nothing is deleted", async () => {
-    const s = await probed(setup());
-    stage(s, "0.199.3");
-    stage(s, "0.196.0");
-    await expect(prune(s)).rejects.toThrow(/no record/);
-    expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
-    expect(has(s, "releases/0.196.0/release/modules/a.js")).toBe(true);
-  });
-
-  it("keeps and reports an older version with another variant or an odd key", async () => {
-    const s = await probed(setup());
-    stage(s, "0.199.3");
-    record(s, "0.199.3");
-    stage(s, "0.196.0");
-    stage(s, "0.196.0", "redline");
-    s.fake.r2Seed(s.bucket, "releases/0.197.0/stray", enc("x"));
-    const r = await prune(s);
-    expect(r.pruned).toEqual([]);
-    expect(r.kept.map((k) => k.version)).toEqual(["0.196.0", "0.197.0"]);
-    expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
-  });
-
-  it("a record written between the two listings keeps the version", async () => {
-    const s = await probed(setup());
-    stage(s, "0.199.3");
-    record(s, "0.199.3");
-    stage(s, "0.196.0");
-    const list = s.cf.r2ObjectList.bind(s.cf);
-    (s.cf as { r2ObjectList: typeof list }).r2ObjectList = async (b, p, c) => {
-      if (p === "releases/0.196.0/") record(s, "0.196.0");
-      return list(b, p, c);
-    };
-    const r = await prune(s);
-    expect(r.pruned).toEqual([]);
-    expect(r.kept[0]?.version).toBe("0.196.0");
-    expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
-  });
-
-  it("deleteStaged refuses the record, the floor, redline, probe and odd keys before any call", async () => {
-    const s = await probed(setup());
-    for (const k of [
-      "releases/0.196.0/release/record.sig.json",
-      FLOOR_KEY,
-      "releases/0.196.0/redline/modules/a.js",
-      `probe/${"a".repeat(32)}`,
-      "releases/0.196.0-rc.1/release/modules/a.js",
-      "releases/0.196.0/release/",
-      "releases/0.196.0/release/../record.sig.json",
-    ])
-      await expect(s.r2.staging.deleteStaged(k), k).rejects.toThrow(/staged/);
-    expect(s.fake.r2Log).toEqual([]);
+describe("pruneStaged and deleteStaged are removed (cloud #641)", () => {
+  it("publish and r2s3 no longer expose pruneStaged, PRUNE_LIST_MAX, STAGED_KEY or deleteStaged", async () => {
+    const pubMod = await import("../src/publish.js");
+    const r2Mod = await import("../src/r2s3.js");
+    expect("pruneStaged" in pubMod).toBe(false);
+    expect("PRUNE_LIST_MAX" in pubMod).toBe(false);
+    expect("STAGED_KEY" in r2Mod).toBe(false);
+    const s = setup();
+    expect("deleteStaged" in s.r2.staging).toBe(false);
   });
 });

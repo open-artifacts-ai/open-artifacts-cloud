@@ -60,7 +60,7 @@ export const SMOKE_CASES = {
   "smoke/standing.test.ts": [
     `${S}health: the shared health check`,
     `${S}who am I: a fresh person sees the plan and exactly its features`,
-    `${S}prod-clean: the published prod releases are the signed customer build and no prod install shows test hooks`,
+    `${S}prod-clean: the prod release floor verifies and no prod install shows test hooks`,
     `${S}environments and services are kept apart: staging robot token audiences, the inventory, the OAuth metadata`,
     `${S}anti-bot: a code request with no Turnstile token is 400 turnstile_required`,
     `${S}code sign-in: a fresh person signs in by code, and every cookie is __Host-, Secure, Path=/, with no Domain`,

@@ -104,6 +104,30 @@ function signedRecord(o: {
   return new TextEncoder().encode(JSON.stringify({ record, signature }));
 }
 
+function signedFloor(
+  o: {
+    env?: string;
+    seq?: number;
+    minVersion?: string;
+    revoked?: string[];
+    key?: typeof privateKey;
+  } = {},
+) {
+  const env = o.env ?? "prod";
+  const record = canonicalJson({
+    env,
+    minVersion: o.minVersion ?? "0.1.0",
+    revoked: o.revoked ?? [],
+    seq: o.seq ?? 1,
+  });
+  const signature = sign(
+    null,
+    Buffer.from(`oa-release-floor-v1\n${env}\n${record}`),
+    o.key ?? privateKey,
+  ).toString("base64url");
+  return new TextEncoder().encode(JSON.stringify({ record, signature }));
+}
+
 /** One published release: modules/index.js, the template, the signed record. */
 function publish(
   w: World,
@@ -1433,5 +1457,141 @@ describe("a Cloudflare 429 (#64)", () => {
     expect(await run([limited, unreachable])).toBe(unreachable);
     expect(await run([cf0, unreachable, dirty])).toBe(dirty);
     expect(await run([limited, cf0])).toBe(limited);
+  });
+});
+
+describe("prodClean releaseCheck: floor (cloud #641)", () => {
+  const floorWorld = () => {
+    const w = cleanWorld();
+    w.objects?.set("releases/floor.json", signedFloor());
+    return w;
+  };
+  const checkFloorMode = async (
+    w: World,
+    o: {
+      inventory?: boolean;
+      inventoryBearer?: string | (() => Promise<string>);
+    } = {},
+  ) => {
+    const { fetch } = await serve(w);
+    return prodClean(probe(o), {
+      fetch,
+      pubkey: PUB,
+      releaseCheck: "floor",
+      ...(o.inventoryBearer !== undefined
+        ? { inventoryBearer: o.inventoryBearer }
+        : bearerOf(o)),
+    });
+  };
+
+  it("verifies releases/floor.json and active installs with zero R2 bucket listings", async () => {
+    const w = floorWorld();
+    for (let i = 0; i < 5; i++) publish(w, { version: `1.0.${i}` });
+    const r = await checkFloorMode(w);
+    expect(r).toEqual({ level: "pass", releases: 0, installs: 1 });
+    const r2Paths = (w.seen ?? []).filter((p) => p.includes("/r2/buckets/"));
+    expect(r2Paths).toEqual([
+      `/client/v4/accounts/${ACCT}/r2/buckets/${BUCKET}/objects/releases%2Ffloor.json`,
+    ]);
+    expect(w.seen).toContain("/installs");
+    expect(w.seen).toContain("/healthz");
+  });
+
+  it("does not scan historical releases in floor mode (full prodClean still catches them)", async () => {
+    const w = floorWorld();
+    publish(w, { version: "1.0.0", js: `const q = "${HOOK_SQL_MARKERS[0]}";` });
+    expect(await checkFloorMode(w)).toEqual({
+      level: "pass",
+      releases: 0,
+      installs: 1,
+    });
+    expect(await failCode(check(w))).toBe("release_dirty");
+  });
+
+  it("missing bucket fails bucket_missing", async () => {
+    const w = cleanWorld();
+    w.objects = null;
+    expect(await failCode(checkFloorMode(w))).toBe("bucket_missing");
+  });
+
+  it("existing bucket with missing releases/floor.json fails release_dirty without listing releases/", async () => {
+    const w = cleanWorld();
+    publish(w, { version: "1.0.0" });
+    expect(await failCode(checkFloorMode(w))).toBe("release_dirty");
+    const listUrls = (w.urls ?? []).filter(
+      (u) => u.includes("/objects?") && u.includes("prefix="),
+    );
+    expect(listUrls).toHaveLength(1);
+    expect(new URL(listUrls[0] as string).searchParams.get("prefix")).toBe(
+      "releases/floor.json",
+    );
+  });
+
+  it("tampered, wrong-key, wrong-env or malformed releases/floor.json fails release_dirty", async () => {
+    const badFloors = [
+      signedFloor({ key: generateKeyPairSync("ed25519").privateKey }),
+      signedFloor({ env: "staging" }),
+      new TextEncoder().encode("not json"),
+      new TextEncoder().encode("{}"),
+    ];
+    for (const bad of badFloors) {
+      const w = cleanWorld();
+      w.objects?.set("releases/floor.json", bad);
+      expect(await failCode(checkFloorMode(w))).toBe("release_dirty");
+    }
+  });
+
+  it("active prod install hooks, DOCS_PREVIEW, installId mismatch and unreachable /healthz still fail", async () => {
+    const wHook = floorWorld();
+    wHook.healthz = { ok: true, installId: ID, testHooks: true };
+    expect(await failCode(checkFloorMode(wHook))).toBe("install_dirty");
+
+    const wId = floorWorld();
+    wId.healthz = { ok: true, installId: "iother000000" };
+    expect(await failCode(checkFloorMode(wId))).toBe("install_dirty");
+
+    const wKey = floorWorld();
+    wKey.secretNames = ["SESSION_SECRET", "TEST_HOOK_KEY"];
+    expect(await failCode(checkFloorMode(wKey))).toBe("install_dirty");
+
+    const wDocs = floorWorld();
+    wDocs.bindings = ["DB", "DOCS_PREVIEW"];
+    expect(await failCode(checkFloorMode(wDocs))).toBe("install_dirty");
+
+    const wDown = floorWorld();
+    wDown.healthzStatus = 503;
+    expect(await failCode(checkFloorMode(wDown))).toBe("unreachable");
+  });
+
+  it("unconfigured probe fails before any request, and bearer fn runs after floor check", async () => {
+    let calls = 0;
+    const f = (async () => {
+      calls++;
+      throw new Error("no");
+    }) as unknown as typeof fetch;
+    expect(
+      await failCode(prodClean(undefined, { fetch: f, releaseCheck: "floor" })),
+    ).toBe("not_configured");
+    expect(
+      await failCode(
+        prodClean(probe({ inventory: false }), {
+          fetch: f,
+          releaseCheck: "floor",
+        }),
+      ),
+    ).toBe("inventory_unconfigured");
+    expect(calls).toBe(0);
+
+    const w = floorWorld();
+    let sawFloorBeforeMint = false;
+    await checkFloorMode(w, {
+      inventoryBearer: async () => {
+        sawFloorBeforeMint = (w.seen ?? []).some((p) =>
+          p.endsWith("/releases%2Ffloor.json"),
+        );
+        return JWT;
+      },
+    });
+    expect(sawFloorBeforeMint).toBe(true);
   });
 });

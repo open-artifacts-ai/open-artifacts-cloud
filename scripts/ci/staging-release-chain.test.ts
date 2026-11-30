@@ -559,7 +559,7 @@ describe("after the staging deploy: the gate waits for the staging copy", () => 
         ],
       }).go,
     ).toBe(true);
-    // its run may still be going (stage-prod after the copy)
+    // its run may still have another job in flight after the staging copy finished
     expect(
       afterDeploy({
         publishRuns: [
@@ -567,7 +567,7 @@ describe("after the staging deploy: the gate waits for the staging copy", () => 
             id: 123,
             jobs: [
               COPIED,
-              { name: `stage-prod release ${TAG}`, conclusion: null },
+              { name: `publish-prod release ${TAG}`, conclusion: null },
             ],
           },
         ],
