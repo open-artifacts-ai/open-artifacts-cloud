@@ -84,10 +84,10 @@ permissions: {}
 
 jobs:
   # What this event starts, from the event's own fields (no API call).
-  # Slice 2A (#642): gated to 'legacy' so while PROD_RELEASE_CHAIN == 'on',
-  # cloud-release-prod.yml handles redline-staging completions without double-deploying.
+  # Slice 2A (#642): stays on 'on' (current live value); cloud-release-prod.yml
+  # activates only when PROD_RELEASE_CHAIN == 'v2'.
   plan:
-    if: ${{ vars.PROD_RELEASE_CHAIN == 'legacy' }}
+    if: ${{ vars.PROD_RELEASE_CHAIN == 'on' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -25,11 +25,14 @@ name: hosted-release
 # key) and uploaded as the workflow artifact hosted-signed-staging-dry-run.
 # The run is named "(dry run)": tag-passed-checks.sh never counts such a run.
 # dry_run=false needs main and creates the tag and the release.
-run-name: ${{ inputs.dry_run && 'hosted-release (dry run)' || 'hosted-release' }}
-# Slice 2A (#642): push trigger disabled so PUBLIC_PIN pushes run
-# cloud-release-stage.yml alone without double-building; kept on
-# workflow_dispatch until Slice 2B deletes the replaced legacy workflows.
+run-name: ${{ inputs.dry_run && 'hosted-release (dry run)' || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN == 'v2' && 'hosted-release (skipped)' || 'hosted-release') }}
+# Slice 2A (#642): push trigger stays active by default (staging-release-chain)
+# and yields to cloud-release-stage.yml when STAGING_RELEASE_CHAIN == 'v2';
+# workflow_dispatch remains active until Slice 2B deletes legacy workflows.
 on:
+  push:
+    branches: [main]
+    paths: [PUBLIC_PIN]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -54,7 +57,7 @@ jobs:
   # The tag ruleset lets only the release App create tags, and no one change or
   # delete them (rulesets A and B).
   mirror:
-    if: ${{ inputs.dry_run || github.ref == 'refs/heads/main' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref == 'refs/heads/main')) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STAGING_RELEASE_CHAIN != 'v2') }}
     runs-on: ubuntu-latest
     environment: release-app
     permissions:

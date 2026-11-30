@@ -891,7 +891,7 @@ describe("the workflow", () => {
     const release = parse(read(".github/workflows/hosted-release.yml"));
     expect(release.name).toBe("hosted-release");
     expect(release["run-name"]).toBe(
-      "${{ inputs.dry_run && 'hosted-release (dry run)' || 'hosted-release' }}",
+      "${{ inputs.dry_run && 'hosted-release (dry run)' || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN == 'v2' && 'hosted-release (skipped)' || 'hosted-release') }}",
     );
     expect(publish.on.workflow_run.workflows).toEqual(["hosted-release"]);
     expect(deploy.name).toBe("deploy-hosted-platform");
@@ -922,7 +922,7 @@ describe("the workflow", () => {
     expect(text).toContain("github.event.workflow_run.display_title");
     // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
     const step = w.jobs.plan.steps.find((s: any) => s.id === "plan");
-    expect(text).not.toContain("vars.");
+    expect(w.jobs.plan.if).toBe("${{ vars.STAGING_RELEASE_CHAIN != 'v2' }}");
     expect(step.env.WORKFLOW).toBe("${{ github.event.workflow_run.path }}");
     expect(step.env.TITLE).toBe(
       "${{ github.event.workflow_run.display_title }}",

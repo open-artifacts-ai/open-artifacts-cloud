@@ -956,4 +956,43 @@ cat "$STATE/$k.json"`;
     ]);
     expect(runTwo(badExtra, "staging").code).toBe(1);
   });
+
+  it("ignores skipped inactive-path runs on the same commit when choosing hosted-release vs cloud-release-stage", () => {
+    // Active legacy hosted-release run + newer skipped cloud-release-stage push run -> uses hosted-release.
+    const legacyActive = tweak((s) => {
+      s["cloud-stage-runs"] = runOf(CSHA, {
+        id: 201,
+        display_title: "cloud-release-stage (skipped)",
+        created_at: "2026-01-02T00:00:00Z",
+      });
+    });
+    expect(runTwo(legacyActive, "prod").code).toBe(0);
+
+    // Active v2 cloud-release-stage run + newer skipped legacy hosted-release push run -> uses cloud-release-stage.
+    const v2Active = tweak((s) => {
+      s["cloud-runs"] = runOf(CSHA, {
+        id: 202,
+        display_title: "hosted-release (skipped)",
+        created_at: "2026-01-02T00:00:00Z",
+      });
+      s["cloud-stage-runs"] = runOf(CSHA, {
+        id: 101,
+        display_title: "cloud-release-stage",
+        created_at: "2026-01-01T00:00:00Z",
+      });
+      s["cloud-jobs-101"] = {
+        jobs: [
+          "hosted-build-and-check",
+          "hosted-sign-staging",
+          "hosted-sign-prod",
+          "hosted-attach-staging",
+          "hosted-attach-prod",
+          "publish-staging",
+          "deploy-staging",
+          "dispatch-redline",
+        ].map((name) => ({ name, status: "completed", conclusion: "success" })),
+      };
+    });
+    expect(runTwo(v2Active, "prod").code).toBe(0);
+  });
 });

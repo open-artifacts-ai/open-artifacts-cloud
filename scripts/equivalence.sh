@@ -150,6 +150,13 @@ ALLOW=(
   .github/workflows/cloud-pr-title.yml
   scripts/ci/cloud-release-title.ts
   scripts/ci/cloud-pr-title.test.ts
+  # Unified 3-workflow release path (#642, Proposal 2): stage + prod workflows, helper and tests.
+  .github/workflows/cloud-release-stage.yml
+  .github/workflows/cloud-release-prod.yml
+  scripts/ci/cloud-release.ts
+  scripts/ci/cloud-release.test.ts
+  scripts/ci/cloud-release-stage.test.ts
+  scripts/ci/cloud-release-prod.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

@@ -114,7 +114,7 @@ find_hosted_run_in() {
   else
     fail "$label run: GitHub API error"
   fi
-  head="$(jq -c --arg s "$s" --argjson ev "$skip" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e))) | select((.display_title // "") | contains("(dry run)") | not) | {id, created_at}] | sort_by(.created_at) | last // empty' <<< "$head_resp")"
+  head="$(jq -c --arg s "$s" --argjson ev "$skip" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e))) | select((.display_title // "") | (contains("(dry run)") or contains("(skipped)")) | not) | {id, created_at}] | sort_by(.created_at) | last // empty' <<< "$head_resp")"
   # Only a rebuild newer than the commit's own run can win (see below), so the
   # dispatch list starts there; every page of it is read.
   if [ -n "$head" ]; then
@@ -122,7 +122,7 @@ find_hosted_run_in() {
     [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "$label run: bad created_at"
   fi
   others="$(api_pages "$label runs" "$C/actions/workflows/$wf/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100${since:+&created=%3E%3D$since}" |
-    jq -r --arg s "$s" --arg since "$since" '[.workflow_runs[] | select(.head_sha != $s and .event == "workflow_dispatch" and .status == "completed" and .created_at >= $since) | select((.display_title // "") | contains("(dry run)") | not)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.created_at)"')"
+    jq -r --arg s "$s" --arg since "$since" '[.workflow_runs[] | select(.head_sha != $s and .event == "workflow_dispatch" and .status == "completed" and .created_at >= $since) | select((.display_title // "") | (contains("(dry run)") or contains("(skipped)")) | not)] | sort_by(.created_at) | reverse | .[] | "\(.id) \(.created_at)"')"
   # Newest first: the first run whose hosted-built job names this tag and commit.
   while read -r id cand; do
     [ -n "$id" ] || continue

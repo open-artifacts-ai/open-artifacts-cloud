@@ -40,10 +40,14 @@ describe("cloud-release-prod.yml", () => {
     expect(raw).not.toMatch(/\bcron:/);
   });
 
-  it("uses release-pipeline concurrency without cancelling in-progress releases, isolating noop workflow_run events", () => {
+  it("uses release-pipeline concurrency without cancelling in-progress releases, isolating noop workflow_run events behind PROD_RELEASE_CHAIN=v2", () => {
     expect(wf.concurrency["cancel-in-progress"]).toBe(false);
+    expect(wf.concurrency.group).toContain("vars.PROD_RELEASE_CHAIN != 'v2'");
     expect(wf.concurrency.group).toContain("release-pipeline");
     expect(wf.concurrency.group).toContain("cloud-release-prod-noop-");
+    expect(wf.jobs["prod-gate"].if).toContain(
+      "vars.PROD_RELEASE_CHAIN == 'v2'",
+    );
   });
 
   it("pins every external action by 40-char commit SHA", () => {

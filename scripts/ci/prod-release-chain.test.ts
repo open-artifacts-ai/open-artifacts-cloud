@@ -111,8 +111,8 @@ describe("prod-release-chain.yml", () => {
       "finish",
       "report",
     ]);
-    // Slice 2A (#642): gated to 'legacy' so cloud-release-prod.yml runs alone when PROD_RELEASE_CHAIN == 'on'.
-    expect(w.jobs.plan.if).toBe("${{ vars.PROD_RELEASE_CHAIN == 'legacy' }}");
+    // Slice 2A (#642): keeps today's 'on' switch on legacy; cloud-release-prod.yml activates only on 'v2'.
+    expect(w.jobs.plan.if).toBe("${{ vars.PROD_RELEASE_CHAIN == 'on' }}");
     expect(planStep.env.SWITCH).toBe("${{ vars.PROD_RELEASE_CHAIN }}");
     // Each step starts only on its own event, as the plan names it.
     expect(w.jobs.gate.needs).toBe("plan");

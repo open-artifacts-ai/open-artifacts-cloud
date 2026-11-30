@@ -162,6 +162,15 @@ if [ "$1 $2" = "issue list" ]; then [ -z "$STUB_FAIL" ] || exit 1; printf '%s' "
     expect(r.code).toBe(0);
     expect(r.writes).toEqual([]);
   });
+  it.each(["hosted-release (skipped)", "cloud-release-stage (skipped)"])(
+    "inactive push run %j with success does not close an open blocker issue",
+    (title) => {
+      const r = alert("success", [issue(7)], title);
+      expect(r.code).toBe(0);
+      expect(r.writes).toEqual([]);
+      expect(r.out).toContain("not counted");
+    },
+  );
   it.each(["cancelled", "skipped", "neutral", ""])(
     "%j is neither red nor green: nothing changes, and it says so",
     (c) => {

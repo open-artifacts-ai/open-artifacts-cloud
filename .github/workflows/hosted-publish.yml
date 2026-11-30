@@ -75,6 +75,7 @@ permissions: {}
 
 jobs:
   resolve:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.STAGING_RELEASE_CHAIN != 'v2' }}
     runs-on: ubuntu-latest
     # actions: read lets a prod-only release dispatch find the tag's staging
     # publish (a publish-staging job of an earlier run).

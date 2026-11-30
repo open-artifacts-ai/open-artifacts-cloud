@@ -49,8 +49,11 @@ describe("hosted-publish.yml", () => {
     expect(w.permissions).toEqual({});
   });
 
-  it("resolve reads only, from main, through the tested script", () => {
+  it("resolve reads only, from main, through the tested script (skipping push runs when STAGING_RELEASE_CHAIN=v2)", () => {
     const j = w.jobs.resolve;
+    expect(j.if).toBe(
+      "${{ github.event_name == 'workflow_dispatch' || vars.STAGING_RELEASE_CHAIN != 'v2' }}",
+    );
     expect(j.permissions).toEqual({ contents: "read", actions: "read" });
     expect(j.environment).toBeUndefined();
     expect(JSON.stringify(j)).not.toContain("secrets.");

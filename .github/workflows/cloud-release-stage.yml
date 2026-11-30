@@ -9,7 +9,7 @@ name: cloud-release-stage
 # deploy-hosted-platform.yml:80-83), every privileged job runs in its own
 # Environment with a fresh checkout, and failed jobs recover via `gh run rerun
 # --failed`. Zero timers or polling loops.
-run-name: ${{ inputs.dry_run && 'cloud-release-stage (dry run)' || 'cloud-release-stage' }}
+run-name: ${{ inputs.dry_run && 'cloud-release-stage (dry run)' || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN != 'v2' && 'cloud-release-stage (skipped)' || 'cloud-release-stage') }}
 
 on:
   push:
@@ -31,7 +31,12 @@ env:
   PUBLIC_REPO: open-artifacts-ai/open-artifacts
 
 concurrency:
-  group: ${{ inputs.dry_run && format('cloud-release-stage-dry-{0}', github.run_id) || 'release-staging' }}
+  group: >-
+    ${{ inputs.dry_run
+      && format('cloud-release-stage-dry-{0}', github.run_id)
+      || (github.event_name == 'push' && vars.STAGING_RELEASE_CHAIN != 'v2'
+          && format('cloud-release-stage-noop-{0}', github.run_id)
+          || 'release-staging') }}
   cancel-in-progress: false
 
 jobs:
@@ -41,7 +46,7 @@ jobs:
   # the App token before any untrusted install/build, overlays, builds both
   # variants, runs release checks, and uploads hosted-release artifact.
   hosted-build-and-check:
-    if: ${{ inputs.dry_run || github.ref == 'refs/heads/main' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref == 'refs/heads/main')) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STAGING_RELEASE_CHAIN == 'v2') }}
     runs-on: ubuntu-latest
     environment: release-app
     permissions:

@@ -42,7 +42,7 @@ permissions: {}
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_run'
-      && (vars.PROD_RELEASE_CHAIN != 'on'
+      && (vars.PROD_RELEASE_CHAIN != 'v2'
           || github.event.workflow_run.conclusion != 'success'
           || github.event.workflow_run.event != 'workflow_dispatch'
           || github.event.workflow_run.head_branch != 'main')
@@ -58,7 +58,7 @@ jobs:
   prod-gate:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (vars.PROD_RELEASE_CHAIN == 'on' &&
+      (vars.PROD_RELEASE_CHAIN == 'v2' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'workflow_dispatch' &&
       github.event.workflow_run.head_branch == 'main' &&

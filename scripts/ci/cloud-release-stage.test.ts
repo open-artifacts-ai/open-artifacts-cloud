@@ -41,11 +41,16 @@ describe("cloud-release-stage.yml", () => {
     expect(raw).not.toMatch(/\bcron:/);
   });
 
-  it("isolates dry runs in concurrency while serializing real staging releases", () => {
+  it("isolates dry runs and skipped pushes in concurrency while serializing active staging releases", () => {
     expect(wf.concurrency["cancel-in-progress"]).toBe(false);
     expect(wf.concurrency.group).toContain("inputs.dry_run");
+    expect(wf.concurrency.group).toContain("cloud-release-stage-noop-");
     expect(wf.concurrency.group).toContain("release-staging");
     expect(wf["run-name"]).toContain("cloud-release-stage (dry run)");
+    expect(wf["run-name"]).toContain("cloud-release-stage (skipped)");
+    expect(wf.jobs["hosted-build-and-check"].if).toBe(
+      "${{ (github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref == 'refs/heads/main')) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STAGING_RELEASE_CHAIN == 'v2') }}",
+    );
   });
 
   it("pins every external action by 40-char commit SHA", () => {

@@ -53,6 +53,7 @@ permissions: {}
 
 jobs:
   plan:
+    if: ${{ vars.STAGING_RELEASE_CHAIN != 'v2' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
