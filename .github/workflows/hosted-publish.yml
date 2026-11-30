@@ -9,16 +9,20 @@
 # scripts/ci/staging-first-gate.sh for every release, and prod-release-chain.yml
 # dispatches env=prod for the tag once the red-line is green, before it
 # deploys. By hand (workflow_dispatch on main): a tag (both envs, or the one
-# named; prod fails closed without the red-line), or a hosted-floor.yml run id
-# with its env. A floor has no tag and no red-line: it is left as it was.
+# named; prod fails closed without the red-line), a hosted-floor.yml run id
+# with its env, or clean_partial_tag with a single env to delete one
+# interrupted/abandoned tag's record-less files under the same per-env
+# hosted-publish-<env> concurrency group. A floor or partial cleanup has no
+# red-line gate.
 # Each env's job runs in its deploy Environment (hosted-staging-deploy,
 # hosted-prod-deploy: main only, no approval), behind the release gate
 # (scripts/ci/tag-passed-checks.sh: every earlier check on the tag passed),
 # and derives the R2 key from the one Cloudflare token (hosted-r2-key.sh).
 # `oa:hosted publish-release` verifies against RELEASE_PUBKEY[env], writes
-# create-only and record.sig.json last; `publish-floor` verifies the floor.
+# create-only and record.sig.json last; `publish-floor` verifies the floor;
+# `clean-partial` refuses recorded releases and deletes only releases/<v>/.
 name: hosted-publish
-run-name: hosted-publish${{ inputs.env && format(' {0} {1}', inputs.env, inputs.tag || inputs.floor_run_id) || '' }}${{ inputs.chain_id && format(' [{0}]', inputs.chain_id) || '' }}
+run-name: hosted-publish${{ inputs.env && format(' {0} {1}', inputs.env, inputs.tag || inputs.floor_run_id || inputs.clean_partial_tag) || '' }}${{ inputs.chain_id && format(' [{0}]', inputs.chain_id) || '' }}
 
 # The trigger is the hosted-release workflow of this repo (cut-over step C3,
 # not here yet): workflow_run cannot cross repositories, so the public
@@ -32,18 +36,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Stable release tag to publish (vX.Y.Z); empty with floor_run_id"
+        description: "Stable release tag to publish (vX.Y.Z); empty with floor_run_id or clean_partial_tag"
         required: false
         default: ""
         type: string
       env:
-        description: "staging or prod alone (one is required with floor_run_id); both: staging, then prod"
+        description: "staging or prod alone (one is required with floor_run_id or clean_partial_tag); both: staging, then prod"
         required: false
         default: both
         type: choice
         options: [both, staging, prod]
       floor_run_id:
         description: "A hosted-floor.yml run id whose signed floor to publish"
+        required: false
+        default: ""
+        type: string
+      clean_partial_tag:
+        description: "Stable release tag (vX.Y.Z) whose record-less partial upload to delete; requires env staging or prod"
         required: false
         default: ""
         type: string
@@ -100,6 +109,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           DEPLOY_ENV: ${{ inputs.env }}
           FLOOR_RUN_ID: ${{ inputs.floor_run_id }}
+          CLEAN_PARTIAL_TAG: ${{ inputs.clean_partial_tag }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/hosted-publish-resolve.sh
 
@@ -184,6 +194,7 @@ jobs:
           case "$KIND" in
             release) pnpm -s --filter @oa/hosted start publish-release --env staging --tag "$TAG" ;;
             floor) pnpm -s --filter @oa/hosted start publish-floor --env staging --floor "$FLOOR" ;;
+            clean-partial) pnpm -s --filter @oa/hosted start clean-partial --env staging --tag "$TAG" ;;
             *) echo "nothing to publish ($KIND)"; exit 1 ;;
           esac
       - name: Remove the token files
@@ -283,6 +294,7 @@ jobs:
           case "$KIND" in
             release) pnpm -s --filter @oa/hosted start publish-release --env prod --tag "$TAG" ;;
             floor) pnpm -s --filter @oa/hosted start publish-floor --env prod --floor "$FLOOR" ;;
+            clean-partial) pnpm -s --filter @oa/hosted start clean-partial --env prod --tag "$TAG" ;;
             *) echo "nothing to publish ($KIND)"; exit 1 ;;
           esac
       - name: Remove the token files

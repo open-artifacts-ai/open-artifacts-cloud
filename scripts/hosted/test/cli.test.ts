@@ -25,6 +25,8 @@ import {
   COMMANDS,
   DOMAINS,
   HELP,
+  HOSTED_PUBLISH_CI_ENVIRONMENT,
+  HOSTED_PUBLISH_WORKFLOW_REF,
   main,
   maxTokenDays,
   openNoFollow,
@@ -71,6 +73,34 @@ const noCalls = (w: W) => {
   expect(w.fake.log).toEqual([]);
 };
 const lastLine = (w: W) => w.parsed().at(-1);
+
+const CI_ACTOR =
+  "https://github.com/open-artifacts-ai/open-artifacts-cloud/actions/runs/42";
+
+/** A hosted-publish.yml CI world (main, matching deploy Environment, 0600 files). */
+function publishCiWorld(env: "staging" | "prod") {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const w = world({ env, ci: true });
+  const r2 = w.keychain.get(`oa-hosted-${env}-r2`) as string;
+  w.keychain.clear();
+  w.files.set("/ci/token", {
+    bytes: enc(`${w.fake.token}\n`),
+    info: { mode: 0o100600, uid: 501, isFile: true },
+  });
+  w.files.set("/ci/r2", {
+    bytes: enc(`${r2}\n`),
+    info: { mode: 0o100600, uid: 501, isFile: true },
+  });
+  Object.assign(w.deps.env, {
+    GITHUB_ACTIONS: "true",
+    GITHUB_REF: "refs/heads/main",
+    GITHUB_WORKFLOW_REF: HOSTED_PUBLISH_WORKFLOW_REF,
+    OA_HOSTED_ENVIRONMENT: HOSTED_PUBLISH_CI_ENVIRONMENT[env],
+    OA_HOSTED_TOKEN_FILE: "/ci/token",
+    OA_HOSTED_R2_FILE: "/ci/r2",
+  });
+  return w;
+}
 
 async function created(w: W) {
   const id = await w.seed();
@@ -161,6 +191,21 @@ describe("refusals before any call", () => {
     expect(await main(argv, w.deps)).toBe(1);
     expect(lastLine(w)).toMatchObject({ step: "args", status: "error" });
     noCalls(w);
+  });
+
+  it("publish-release and clean-partial are refused off hosted-publish.yml before any call", async () => {
+    for (const cmd of ["publish-release", "clean-partial"] as const)
+      for (const env of ["staging", "prod"] as const) {
+        const w = world({ env });
+        expect(
+          await main([cmd, "--env", env, "--tag", "v0.34.0"], w.deps),
+          `${cmd} ${env}`,
+        ).toBe(1);
+        expect(lastLine(w)).toMatchObject({ step: "args", status: "error" });
+        expect(lastLine(w).message).toContain("hosted-publish.yml");
+        expect(lastLine(w).message).toContain(`hosted-publish-${env}`);
+        noCalls(w);
+      }
   });
 
   it("every documented command is accepted", () => {
@@ -436,7 +481,7 @@ describe("commands", () => {
   });
 
   it("publish-release downloads the env's tar and .sig.json with gh, then hands them to publishRelease", async () => {
-    const w = world();
+    const w = publishCiWorld("staging");
     const exec = w.deps.execFile;
     let dir = "";
     w.deps.execFile = async (f, a) => {
@@ -524,7 +569,7 @@ describe("commands", () => {
       }
       return out;
     };
-    const w = world();
+    const w = publishCiWorld("staging");
     const bucket = platformNames("staging").releases;
     const enc = (s: string) => new TextEncoder().encode(s);
     w.fake.r2Seed(
@@ -609,7 +654,7 @@ describe("commands", () => {
   });
 
   it("clean-partial removes only an interrupted tag's record-less files after a newer release ships", async () => {
-    const w = world({ env: "prod" });
+    const w = publishCiWorld("prod");
     const bucket = platformNames("prod").releases;
     const enc = (s: string) => new TextEncoder().encode(s);
     const paths = [
@@ -667,8 +712,8 @@ describe("commands", () => {
     expect(objs?.has("releases/0.34.1/release/record.sig.json")).toBe(true);
     expect(objs?.has(FLOOR_KEY)).toBe(true);
     expect(w.audit().slice(-2)).toEqual([
-      { actor: ACTOR, install_id: "-", action: "cli.clean-partial.start" },
-      { actor: ACTOR, install_id: "-", action: "cli.clean-partial.done" },
+      { actor: CI_ACTOR, install_id: "-", action: "cli.clean-partial.start" },
+      { actor: CI_ACTOR, install_id: "-", action: "cli.clean-partial.done" },
     ]);
   });
 

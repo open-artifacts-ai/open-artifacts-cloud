@@ -11,12 +11,16 @@
 //   OA_HOSTED_ENVIRONMENT=hosted-prod-deploy); prod on a laptop never reads a
 //   file. The token lives only in this process: never in argv, a file, a
 //   child's environment or the output.
-// - R2 credentials (publish-release, publish-floor only): the env's R2 API
-//   token, keychain item oa-hosted-<env>-r2 holding <accessKeyId>:<secret>;
-//   CI uses a 0600 file named by OA_HOSTED_R2_FILE (derived from the
-//   Environment's CLOUDFLARE_API_TOKEN), under the same prod guard. Same
-//   rules as the token; both halves are redacted. Publish writes go through
-//   R2's S3 API with it, the only endpoint that enforces conditional writes.
+// - R2 credentials (publish-release, publish-floor, clean-partial only): on a
+//   laptop (publish-floor), keychain item oa-hosted-<env>-r2 holding
+//   <accessKeyId>:<secret>; CI uses a 0600 file named by OA_HOSTED_R2_FILE
+//   (derived from the Environment's CLOUDFLARE_API_TOKEN), under the same prod
+//   guard. publish-release and clean-partial are CI-only inside
+//   hosted-publish.yml on main (GITHUB_WORKFLOW_REF + hosted-<env>-deploy) so
+//   every publish and cleanup shares the per-env hosted-publish-<env>
+//   concurrency group. Same rules as the token; both halves are redacted.
+//   Publish writes go through R2's S3 API with it, the only endpoint that
+//   enforces conditional writes.
 // - Audit: a before row and an after row in hosted_audit, with the actor
 //   (git config user.email, or the CI run URL).
 // - Output: one JSON line per step, redacted; no secret, PAT or key is printed.
@@ -99,9 +103,9 @@ export const HELP = `Usage: pnpm -s --filter @oa/hosted start <command> --env st
 
 Commands:
   status          --install <id>  (read-only)
-  publish-release --tag v<version>  (gh release download of oa-release-<env>-*, verified, then uploaded in parallel, the record last)
+  publish-release --tag v<version>  (hosted-publish.yml only: gh release download of oa-release-<env>-*, verified, then uploaded in parallel, the record last)
   publish-floor   --floor <path to floor-<env>-<seq>.sig.json>
-  clean-partial   --tag v<version>  (deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
+  clean-partial   --tag v<version>  (hosted-publish.yml only: deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
   backfill-push-keys   [--dry-run] [--detail]  (a browser push key pair on every active install that has none; never rotates a pair)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
                        --dry-run reads only and counts what it would write; --detail lists installs (never in CI: logs are public)
@@ -271,6 +275,16 @@ function parse(
   if (cmd === "publish-floor") need("floor", "floor");
   else if (f.floor !== undefined)
     throw new Refused("--floor is for publish-floor only");
+  // Release mutations (publish-release and clean-partial) run exclusively in
+  // hosted-publish.yml on main so every current and pre-cutover publish and
+  // cleanup shares the per-env hosted-publish-<env> concurrency group.
+  if (
+    (cmd === "publish-release" || cmd === "clean-partial") &&
+    !hostedPublishCiAllowed(runEnv, env)
+  )
+    throw new Refused(
+      `${cmd} runs only in hosted-publish.yml on main (${HOSTED_PUBLISH_CI_ENVIRONMENT[env]}, concurrency group hosted-publish-${env})`,
+    );
   return { cmd, f };
 }
 
@@ -279,6 +293,22 @@ const inCi = (env: Deps["env"]) =>
 
 /** The Environment the hosted-publish workflow runs prod in (main only). */
 export const PROD_CI_ENVIRONMENT = "hosted-prod-deploy";
+
+/** The Environments hosted-publish.yml runs each env in (main only, serialized by hosted-publish-<env>). */
+export const HOSTED_PUBLISH_CI_ENVIRONMENT: Readonly<Record<Env, string>> =
+  Object.freeze({
+    staging: "hosted-staging-deploy",
+    prod: PROD_CI_ENVIRONMENT,
+  });
+
+/** The GitHub Actions workflow ref that owns release-bucket mutations (publish-release, clean-partial). */
+export const HOSTED_PUBLISH_WORKFLOW_REF = `${REPO}/.github/workflows/hosted-publish.yml@refs/heads/main`;
+
+const hostedPublishCiAllowed = (runEnv: Deps["env"], targetEnv: Env) =>
+  runEnv.GITHUB_ACTIONS === "true" &&
+  runEnv.GITHUB_REF === "refs/heads/main" &&
+  runEnv.GITHUB_WORKFLOW_REF === HOSTED_PUBLISH_WORKFLOW_REF &&
+  runEnv.OA_HOSTED_ENVIRONMENT === HOSTED_PUBLISH_CI_ENVIRONMENT[targetEnv];
 
 /**
  * Prod in CI: only a GitHub Actions job on main in the hosted-prod-deploy
@@ -772,7 +802,6 @@ async function run(
               tar: d.readFile(`${base}.tar`),
               sig: d.readFile(`${base}.sig.json`),
             },
-            ...(d.now ? { now: d.now } : {}),
           });
           c.emit({
             step: "publish",
@@ -798,13 +827,7 @@ async function run(
       const version = (f.tag as string).slice(1);
       const r2 = s3();
       await probeR2Conditionals(r2, env);
-      const r = await cleanPartialRelease({
-        cf,
-        r2,
-        env,
-        version,
-        ...(d.now ? { now: d.now } : {}),
-      });
+      const r = await cleanPartialRelease({ cf, r2, env, version });
       return { ok: true, data: r };
     }
   }

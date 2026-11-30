@@ -1708,6 +1708,11 @@ describe("prodClean releaseCheck: floor (cloud #641)", () => {
         cleanLists.map((u) => new URL(u).searchParams.get("prefix")),
         scenario.name,
       ).toEqual(["releases/0.34.0/"]);
+      // No R2 lock objects are written or left behind.
+      expect(
+        [...(w.objects?.keys() ?? [])].filter((k) => k.startsWith("locks/")),
+        scenario.name,
+      ).toEqual([]);
 
       // Second full audit passes with 0.34.1 and floor intact.
       expect(await check(w), scenario.name).toEqual({

@@ -420,6 +420,10 @@ esac`;
         { runs: { "1": [job("publish-staging release v0.80.0", "failure")] } },
       ],
       ["a floor", { runs: { "1": [job("publish-staging floor ")] } }],
+      [
+        "a clean-partial run",
+        { runs: { "1": [job("publish-staging clean-partial v0.80.0")] } },
+      ],
       ["only prod's", { runs: { "1": [job("publish-prod")] } }],
     ] as [string, Parameters<typeof resolve>[1]][]) {
       const r = resolve(d, state);
@@ -484,6 +488,54 @@ esac`;
       expect(r.o).toEqual({});
     }
     expect(resolve({ EVENT: "push" }).code).toBe(2);
+  });
+
+  it("dispatch with clean_partial_tag: single env, stable tag, skips staging-first check so pre-cutover leftovers clean", () => {
+    const d = { EVENT: "workflow_dispatch" };
+    // Prod clean-partial succeeds with no prior staging publish record (pre-cutover stage-prod leftover).
+    const prod = resolve({
+      ...d,
+      CLEAN_PARTIAL_TAG: "v0.80.0",
+      DEPLOY_ENV: "prod",
+    });
+    expect(prod.code, prod.err).toBe(0);
+    expect(prod.o).toEqual({
+      kind: "clean-partial",
+      tag: "v0.80.0",
+      floor_run_id: "",
+      staging: "false",
+      prod: "true",
+    });
+    expect(prod.log).toEqual([]);
+    const stg = resolve({
+      ...d,
+      CLEAN_PARTIAL_TAG: "v0.80.0",
+      DEPLOY_ENV: "staging",
+    });
+    expect(stg.code, stg.err).toBe(0);
+    expect(stg.o).toEqual({
+      kind: "clean-partial",
+      tag: "v0.80.0",
+      floor_run_id: "",
+      staging: "true",
+      prod: "false",
+    });
+    for (const env of [
+      { CLEAN_PARTIAL_TAG: "v0.80.0" },
+      { CLEAN_PARTIAL_TAG: "v0.80.0", DEPLOY_ENV: "both" },
+      { CLEAN_PARTIAL_TAG: "0.80.0", DEPLOY_ENV: "prod" },
+      { CLEAN_PARTIAL_TAG: "v0.80.0-rc.1", DEPLOY_ENV: "prod" },
+      { TAG: "v0.80.0", CLEAN_PARTIAL_TAG: "v0.80.0", DEPLOY_ENV: "prod" },
+      {
+        FLOOR_RUN_ID: "123",
+        CLEAN_PARTIAL_TAG: "v0.80.0",
+        DEPLOY_ENV: "prod",
+      },
+    ] as Record<string, string>[]) {
+      const r = resolve({ ...d, ...env });
+      expect(r.code, JSON.stringify(env)).toBe(2);
+      expect(r.o).toEqual({});
+    }
   });
 });
 

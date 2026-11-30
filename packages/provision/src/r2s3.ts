@@ -22,13 +22,8 @@ export interface R2Credentials {
 export const r2S3Origin = (accountId: string) =>
   `https://${accountId}.r2.cloudflarestorage.com`;
 
-/** The keys the S3 client touches: release objects, the floor, per-version locks, and probe keys. */
+/** The keys the S3 client touches: release objects, the floor, and probe keys. */
 const PROBE_KEY = /^probe\/[0-9a-f]{32}$/;
-const LOCK_KEY = /^locks\/releases\/([A-Za-z0-9._~@+-]+)$/;
-const lockKey = (key: string) => {
-  const m = LOCK_KEY.exec(key);
-  return m !== null && m[1] !== "." && m[1] !== "..";
-};
 const releaseKey = (key: string) =>
   key.length <= 1024 &&
   key.startsWith("releases/") &&
@@ -106,12 +101,9 @@ export function r2S3Client(o: {
     o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
 
   const pathOf = (key: string) => {
-    if (
-      typeof key !== "string" ||
-      !(releaseKey(key) || PROBE_KEY.test(key) || lockKey(key))
-    )
+    if (typeof key !== "string" || !(releaseKey(key) || PROBE_KEY.test(key)))
       throw new Error(
-        "R2 S3 calls are for release keys (releases/...), lock keys and probe keys only",
+        "R2 S3 calls are for release keys (releases/...) and probe keys only",
       );
     return `/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
   };

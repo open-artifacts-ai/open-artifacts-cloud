@@ -948,9 +948,7 @@ describe("D: publishRelease", () => {
       version: "0.34.0",
       files,
     });
-    const puts = s.fake.r2Log.filter(
-      (e) => e.method === "PUT" && e.key.startsWith("releases/"),
-    );
+    const puts = s.fake.r2Log.filter((e) => e.method === "PUT");
     expect(puts.length).toBe(tarEntries().length + 1);
     for (const p of puts) {
       expect(p.bucket).toBe("oa-s-releases");
@@ -1008,12 +1006,9 @@ describe("D: publishRelease", () => {
       });
       expect(seen.max).toBeGreaterThan(1);
       expect(seen.max).toBeLessThanOrEqual(PUBLISH_CONCURRENCY);
-      const releaseOrder = seen.order.filter((k) => k.startsWith("releases/"));
-      expect(releaseOrder).toHaveLength(tarEntries().length + 1);
-      expect(releaseOrder.at(-1)).toBe(recordKey);
-      expect(releaseOrder.filter((k) => k === recordKey)).toHaveLength(1);
-      expect(seen.order[0]).toBe("locks/releases/0.34.0");
-      expect(seen.order.at(-1)).toBe("locks/releases/0.34.0");
+      expect(seen.order).toHaveLength(tarEntries().length + 1);
+      expect(seen.order.at(-1)).toBe(recordKey);
+      expect(seen.order.filter((k) => k === recordKey)).toHaveLength(1);
     });
 
     it("one failed file upload: no record is written, nothing new starts after it", async () => {
@@ -1052,9 +1047,7 @@ describe("D: publishRelease", () => {
         files,
       });
       expect(done.status).toBe("published");
-      const puts = r2Writes(s.fake)
-        .slice(before)
-        .filter((e) => !e.path.includes("/locks/"));
+      const puts = r2Writes(s.fake).slice(before);
       expect(puts).toHaveLength(1);
       expect(puts[0]?.path).toContain("record.sig.json");
       expect(s.fake.r2Object(bucket, recordKey)?.bytes).toEqual(files.sig);
@@ -2355,7 +2348,7 @@ describe("M2: R2 conditionals, retries and resume", () => {
       s.fake.r2Seed(s.bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
     await publish(s);
     const puts = s.fake.r2Log
-      .filter((e) => e.method === "PUT" && e.key.startsWith("releases/"))
+      .filter((e) => e.method === "PUT")
       .map((e) => e.key);
     for (const e of entries.slice(0, 3))
       expect(puts).not.toContain(`releases/0.34.0/release/${e.path}`);
@@ -2685,198 +2678,39 @@ describe("tag-scoped cleanPartialRelease replaces bucket-wide pruneStaged (cloud
     expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
   });
 
-  it("overlapping publishRelease and cleanPartialRelease serialize on the per-version lock and leave every recorded file intact", async () => {
-    // 1. publishRelease holds the lock mid-upload: overlapping cleanPartialRelease refuses with zero deletes,
-    // and publishRelease completes with every file + record intact.
-    {
-      const s = await probed(setup());
-      seedFloor(s);
-      const files0 = good();
-      const origPut = s.r2.staging.put.bind(s.r2.staging);
-      let entered!: () => void;
-      const inUpload = new Promise<void>((r) => {
-        entered = r;
-      });
-      let resume!: () => void;
-      const gate = new Promise<void>((r) => {
-        resume = r;
-      });
-      let pausedOnce = false;
-      (s.r2.staging as { put: typeof origPut }).put = async (k, b, c) => {
-        if (!pausedOnce && k.startsWith("releases/0.34.0/release/")) {
-          pausedOnce = true;
-          entered();
-          await gate;
-        }
-        return origPut(k, b, c);
-      };
-      const pubP = publishRelease({
-        cf: s.cf,
-        r2: s.r2.staging,
-        env: "staging",
-        version: "0.34.0",
-        files: files0,
-      });
-      await inUpload;
-      await expect(
-        cleanPartialRelease({
-          cf: s.cf,
-          r2: s.r2.staging,
-          env: "staging",
-          version: "0.34.0",
-        }),
-      ).rejects.toThrow(/locked by an active publish/);
-      expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
-      resume();
-      const res = await pubP;
-      expect(res.status).toBe("published");
-      for (const e of tarEntries())
-        expect(
-          s.fake.r2Object(s.bucket, `releases/0.34.0/release/${e.path}`)?.bytes,
-        ).toEqual(e.bytes);
+  it("runner loss leaves no abandoned lease: the first retry resumes and commits every recorded file intact", async () => {
+    const s = await probed(setup());
+    seedFloor(s, signFloor(floorOf({ env: "prod" })), "prod");
+    const files0 = good("release", "prod");
+    const bucket = platformNames("prod").releases;
+    const entries = tarEntries("release");
+    // Simulate a hard runner crash mid-upload: partial files landed, no record, no finally cleanup.
+    for (const e of entries.slice(0, Math.max(1, entries.length - 1)))
+      s.fake.r2Seed(bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
+    // No lock object exists in the bucket.
+    const keys = [...(s.fake.r2Objects.get(bucket)?.keys() ?? [])];
+    expect(keys.some((k) => k.startsWith("locks/"))).toBe(false);
+    // Immediate automatic retry (as release-retry.yml at +30s) succeeds on attempt 1.
+    const res = await publishRelease({
+      cf: s.cf,
+      r2: s.r2.prod,
+      env: "prod",
+      version: "0.34.0",
+      files: files0,
+    });
+    expect(res.status).toBe("published");
+    for (const e of entries)
       expect(
-        s.fake.r2Object(s.bucket, "releases/0.34.0/release/record.sig.json")
-          ?.bytes,
-      ).toEqual(files0.sig);
-    }
-
-    // 2. cleanPartialRelease holds the lock mid-delete: overlapping publishRelease refuses without writing
-    // a record; once cleanup finishes, a subsequent publishRelease writes every file + record intact.
-    {
-      const s = await probed(setup());
-      seedFloor(s);
-      const files0 = good();
-      for (const e of tarEntries())
-        s.fake.r2Seed(s.bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
-      const origDel = s.r2.staging.deleteStaged.bind(s.r2.staging);
-      let entered!: () => void;
-      const inDelete = new Promise<void>((r) => {
-        entered = r;
-      });
-      let resume!: () => void;
-      const gate = new Promise<void>((r) => {
-        resume = r;
-      });
-      let pausedOnce = false;
-      (s.r2.staging as { deleteStaged: typeof origDel }).deleteStaged = async (
-        k,
-      ) => {
-        if (!pausedOnce) {
-          pausedOnce = true;
-          entered();
-          await gate;
-        }
-        return origDel(k);
-      };
-      const cleanP = cleanPartialRelease({
-        cf: s.cf,
-        r2: s.r2.staging,
-        env: "staging",
-        version: "0.34.0",
-      });
-      await inDelete;
-      await expect(
-        publishRelease({
-          cf: s.cf,
-          r2: s.r2.staging,
-          env: "staging",
-          version: "0.34.0",
-          files: files0,
-        }),
-      ).rejects.toThrow(/locked by an active clean-partial/);
-      expect(
-        s.fake.r2Object(s.bucket, "releases/0.34.0/release/record.sig.json"),
-      ).toBeUndefined();
-      resume();
-      expect(await cleanP).toEqual({
-        version: "0.34.0",
-        deleted: tarEntries().length,
-      });
-      // Next publish acquires the released lock and leaves every recorded file intact.
-      const res = await publishRelease({
-        cf: s.cf,
-        r2: s.r2.staging,
-        env: "staging",
-        version: "0.34.0",
-        files: files0,
-      });
-      expect(res.status).toBe("published");
-      for (const e of tarEntries())
-        expect(
-          s.fake.r2Object(s.bucket, `releases/0.34.0/release/${e.path}`)?.bytes,
-        ).toEqual(e.bytes);
-      expect(
-        s.fake.r2Object(s.bucket, "releases/0.34.0/release/record.sig.json")
-          ?.bytes,
-      ).toEqual(files0.sig);
-    }
-
-    // 3. Stalled cleanup past TTL: publishRelease takes over the expired lock and publishes;
-    // the resumed cleanup detects the lost lock before deleting any file.
-    {
-      const s = await probed(setup());
-      seedFloor(s);
-      const files0 = good();
-      for (const e of tarEntries())
-        s.fake.r2Seed(s.bucket, `releases/0.34.0/release/${e.path}`, e.bytes);
-      let clock = 1_000_000;
-      const now = () => clock;
-      const origList = s.cf.r2ObjectList.bind(s.cf);
-      let listed!: () => void;
-      const afterList = new Promise<void>((r) => {
-        listed = r;
-      });
-      let resume!: () => void;
-      const gate = new Promise<void>((r) => {
-        resume = r;
-      });
-      let stalled = false;
-      (s.cf as { r2ObjectList: typeof origList }).r2ObjectList = async (
-        b,
-        p,
-        c,
-      ) => {
-        const out = await origList(b, p, c);
-        if (!stalled && p === "releases/0.34.0/") {
-          stalled = true;
-          listed();
-          await gate;
-        }
-        return out;
-      };
-      const cleanP = cleanPartialRelease({
-        cf: s.cf,
-        r2: s.r2.staging,
-        env: "staging",
-        version: "0.34.0",
-        now,
-      });
-      await afterList;
-      // Advance clock past TTL; publishRelease steals the expired lock and finishes.
-      clock += 15 * 60_000;
-      const res = await publishRelease({
-        cf: s.cf,
-        r2: s.r2.staging,
-        env: "staging",
-        version: "0.34.0",
-        files: files0,
-        now,
-      });
-      expect(res.status).toBe("published");
-      resume();
-      await expect(cleanP).rejects.toThrow(
-        /lost release lock|lock expired|already has a record/,
-      );
-      expect(s.fake.r2Log.filter((e) => e.method === "DELETE")).toEqual([]);
-      for (const e of tarEntries())
-        expect(
-          s.fake.r2Object(s.bucket, `releases/0.34.0/release/${e.path}`)?.bytes,
-        ).toEqual(e.bytes);
-      expect(
-        s.fake.r2Object(s.bucket, "releases/0.34.0/release/record.sig.json")
-          ?.bytes,
-      ).toEqual(files0.sig);
-    }
+        s.fake.r2Object(bucket, `releases/0.34.0/release/${e.path}`)?.bytes,
+      ).toEqual(e.bytes);
+    expect(
+      s.fake.r2Object(bucket, "releases/0.34.0/release/record.sig.json")?.bytes,
+    ).toEqual(files0.sig);
+    expect(
+      [...(s.fake.r2Objects.get(bucket)?.keys() ?? [])].some((k) =>
+        k.startsWith("locks/"),
+      ),
+    ).toBe(false);
   });
 
   it("refuses with zero deletes if a record lands between listing and deletion", async () => {

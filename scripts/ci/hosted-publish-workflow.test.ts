@@ -30,6 +30,7 @@ describe("hosted-publish.yml", () => {
     });
     expect(Object.keys(w.on.workflow_dispatch.inputs).sort()).toEqual([
       "chain_id",
+      "clean_partial_tag",
       "env",
       "floor_run_id",
       "tag",
@@ -40,6 +41,7 @@ describe("hosted-publish.yml", () => {
       "prod",
     ]);
     expect(w.on.workflow_dispatch.inputs.env.default).toBe("both");
+    expect(w["run-name"]).toContain("inputs.clean_partial_tag");
     expect(Object.keys(w.on).sort()).toEqual([
       "workflow_dispatch",
       "workflow_run",
@@ -61,6 +63,7 @@ describe("hosted-publish.yml", () => {
     expect(what.env.CONCLUSION).toBe(
       "${{ github.event.workflow_run.conclusion }}",
     );
+    expect(what.env.CLEAN_PARTIAL_TAG).toBe("${{ inputs.clean_partial_tag }}");
     expect(Object.keys(j.outputs).sort()).toEqual([
       "floor_run_id",
       "kind",
@@ -148,6 +151,34 @@ describe("hosted-publish.yml", () => {
     );
   });
 
+  it("clean-partial runs in the same hosted-publish-<env> concurrency group as current and pre-cutover publish runs, skips release/floor gates, and never matches release job names", () => {
+    for (const [job, env] of Object.entries(ENVS)) {
+      const j = w.jobs[job];
+      // Same group + non-cancelling queue as pre-cutover stage-prod/publish-prod reruns.
+      expect(j.concurrency).toEqual({
+        group: `hosted-publish-${env}`,
+        "cancel-in-progress": false,
+      });
+      // Release/floor gates skip when kind == 'clean-partial'.
+      expect(named(job, "Release gate").if).toBe(
+        "${{ needs.resolve.outputs.kind == 'release' }}",
+      );
+      expect(named(job, "Fetch the floor").if).toBe(
+        "${{ needs.resolve.outputs.kind == 'floor' }}",
+      );
+      if (env === "prod")
+        expect(named(job, "Staging passed this tag").if).toBe(
+          "${{ needs.resolve.outputs.kind == 'release' }}",
+        );
+      // Rendered clean-partial job name never matches staged() or release-chain release job names.
+      const rendered = String(j.name)
+        .replace("${{ needs.resolve.outputs.kind }}", "clean-partial")
+        .replace("${{ needs.resolve.outputs.tag }}", "v0.34.0");
+      expect(rendered).toBe(`publish-${env} clean-partial v0.34.0`);
+      expect(rendered).not.toBe(`publish-${env} release v0.34.0`);
+    }
+  });
+
   for (const [job, env] of Object.entries(ENVS)) {
     describe(job, () => {
       it("runs in the env's deploy Environment, main only, one at a time, actions pinned", () => {
@@ -215,6 +246,9 @@ describe("hosted-publish.yml", () => {
         );
         expect(p.run).toContain(
           `floor) pnpm -s --filter @oa/hosted start publish-floor --env ${env} --floor "$FLOOR" ;;`,
+        );
+        expect(p.run).toContain(
+          `clean-partial) pnpm -s --filter @oa/hosted start clean-partial --env ${env} --tag "$TAG" ;;`,
         );
         expect(p.env.OA_HOSTED_ENVIRONMENT).toBe(`hosted-${env}-deploy`);
         const other = env === "prod" ? "staging" : "prod";

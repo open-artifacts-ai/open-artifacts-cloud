@@ -152,147 +152,6 @@ const same = (a: Uint8Array, b: Uint8Array) =>
 /** How many objects publishRelease uploads or reads back at once. */
 export const PUBLISH_CONCURRENCY = 8;
 
-/** Lease duration for per-version R2 release locks (publish vs clean-partial). */
-const RELEASE_LOCK_TTL_MS = 10 * 60_000;
-/** Refuse destructive or commit steps once the lock is within this margin of expiry. */
-const RELEASE_LOCK_SAFETY_MS = 60_000;
-
-interface ReleaseLock {
-  key: string;
-  owner: string;
-  etag: string;
-  expiresAt: number;
-}
-
-const encUtf8 = (s: string) => new TextEncoder().encode(s);
-
-function parseLock(bytes: Uint8Array): {
-  owner?: string;
-  op?: string;
-  expiresAt?: number;
-} | null {
-  try {
-    const v = parseStrictJson(decode(bytes)) as Record<string, unknown>;
-    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-    return {
-      ...(typeof v.owner === "string" ? { owner: v.owner } : {}),
-      ...(typeof v.op === "string" ? { op: v.op } : {}),
-      ...(typeof v.expiresAt === "number" && Number.isFinite(v.expiresAt)
-        ? { expiresAt: v.expiresAt }
-        : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** Read-only fast-fail if another operation currently holds the version's lock. */
-async function assertNoActiveLock(
-  r2: R2Releases,
-  version: string,
-  now: () => number,
-): Promise<void> {
-  const cur = await r2.get(`locks/releases/${version}`, { maxBytes: 1024 });
-  if (!cur) return;
-  const parsed = parseLock(cur.bytes);
-  if (!parsed || parsed.expiresAt === undefined || parsed.expiresAt > now()) {
-    const holder = parsed?.op ? `an active ${parsed.op}` : "another";
-    throw new PublishRefused(
-      `release ${version} is locked by ${holder} operation`,
-    );
-  }
-}
-
-/**
- * Acquires the exclusive per-version R2 lock (`locks/releases/<version>`,
- * outside `releases/`) via conditional PutObject so publishRelease and
- * cleanPartialRelease never overlap on the same tag. Handles lost-reply 412s
- * by recognizing its own owner token.
- */
-async function acquireReleaseLock(
-  r2: R2Releases,
-  version: string,
-  op: "publish" | "clean-partial",
-  now: () => number,
-): Promise<ReleaseLock> {
-  const key = `locks/releases/${version}`;
-  const owner = randomBytes(16).toString("hex");
-  const expiresAt = now() + RELEASE_LOCK_TTL_MS;
-  const body = encUtf8(JSON.stringify({ owner, op, expiresAt }));
-
-  const takeFromExisting = async (): Promise<ReleaseLock> => {
-    const cur = await r2.get(key, { maxBytes: 1024 });
-    if (!cur) {
-      // Disappeared between 412 and get: one retry on create-once.
-      try {
-        const put = await r2.put(key, body, { ifNoneMatch: "*" });
-        return { key, owner, etag: put.etag, expiresAt };
-      } catch (e) {
-        if (!is412(e)) throw e;
-        throw new PublishRefused(
-          `release ${version} is locked by another operation`,
-        );
-      }
-    }
-    const parsed = parseLock(cur.bytes);
-    if (parsed?.owner === owner)
-      return { key, owner, etag: cur.etag, expiresAt };
-    if (!parsed || parsed.expiresAt === undefined || parsed.expiresAt > now()) {
-      const holder = parsed?.op ? `an active ${parsed.op}` : "another";
-      throw new PublishRefused(
-        `release ${version} is locked by ${holder} operation`,
-      );
-    }
-    try {
-      const put = await r2.put(key, body, { ifMatch: cur.etag });
-      return { key, owner, etag: put.etag, expiresAt };
-    } catch (e) {
-      if (!is412(e)) throw e;
-      const after = await r2.get(key, { maxBytes: 1024 });
-      if (after && parseLock(after.bytes)?.owner === owner)
-        return { key, owner, etag: after.etag, expiresAt };
-      throw new PublishRefused(
-        `release ${version} is locked by another operation`,
-      );
-    }
-  };
-
-  try {
-    const put = await r2.put(key, body, { ifNoneMatch: "*" });
-    return { key, owner, etag: put.etag, expiresAt };
-  } catch (e) {
-    if (!is412(e)) throw e;
-    return takeFromExisting();
-  }
-}
-
-/** Verifies this caller still holds `lock` with enough margin before expiry. */
-async function assertLockHeld(
-  r2: R2Releases,
-  lock: ReleaseLock,
-  version: string,
-  now: () => number,
-): Promise<void> {
-  if (now() + RELEASE_LOCK_SAFETY_MS >= lock.expiresAt)
-    throw new PublishRefused(`release ${version}: lock expired`);
-  const head = await r2.head(lock.key);
-  if (!head || head.etag !== lock.etag)
-    throw new PublishRefused(`release ${version}: lost release lock`);
-}
-
-/** Releases `lock` conditionally on its own etag so a stalled holder never clears another's lock. */
-async function releaseLock(r2: R2Releases, lock: ReleaseLock): Promise<void> {
-  await r2
-    .put(
-      lock.key,
-      encUtf8(
-        JSON.stringify({ owner: lock.owner, released: true, expiresAt: 0 }),
-      ),
-      { ifMatch: lock.etag },
-    )
-    .catch(() => {});
-}
-
 /**
  * Runs `fn` over `items`, at most `limit` at a time. After the first failure
  * nothing new starts; the calls already running finish, then the first error
@@ -471,8 +330,6 @@ export async function publishRelease(o: {
   env: Env;
   version: string;
   files: { tar: Uint8Array; sig: Uint8Array };
-  /** Clock for per-version lock expiry (tests; default Date.now). */
-  now?: () => number;
 }): Promise<{
   variant: BundleVariant;
   keys: string[];
@@ -480,7 +337,6 @@ export async function publishRelease(o: {
   status?: "published" | "already-published";
 }> {
   const { cf, env, version } = o;
-  const now = o.now ?? Date.now;
   const bucket = bucketOf(env);
   const r2 = assertProbed(o.r2, env);
   if (!isReleaseVersion(version))
@@ -590,14 +446,8 @@ export async function publishRelease(o: {
   // Never overwrite. A record means published; anything else present must be
   // a byte-identical object of this tar (a resumed partial publish).
   const prefix = releaseKey(version, variant, "");
-  const checkAlreadyPublished = async (
-    present: { key: string; size: number; name: string }[],
-  ): Promise<{
-    variant: BundleVariant;
-    keys: string[];
-    status: "already-published";
-  } | null> => {
-    if (!present.some((x) => x.name === RECORD_FILE)) return null;
+  const present = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
+  if (present.some((x) => x.name === RECORD_FILE)) {
     // A record means published. Succeed as a no-op only when every object
     // there is byte-identical to this tar's files and the record to the
     // record this publish would write: same names, none extra, none missing.
@@ -627,122 +477,81 @@ export async function publishRelease(o: {
       keys: [...want.keys()].sort().map((n) => prefix + n),
       status: "already-published",
     };
-  };
-
-  const verifyPartial = async (
-    present: { key: string; size: number; name: string }[],
-  ): Promise<Set<string>> => {
-    const byName = new Map(files.map((f) => [f.path, f]));
-    const done = new Set<string>();
-    for (const x of present) {
-      if (!byName.has(x.name))
-        throw new PublishRefused(
-          `release ${version} (${variant}): ${x.key} is in ${bucket} but not in the tar; refusing to resume`,
-        );
-    }
-    await pool(present, PUBLISH_CONCURRENCY, async (x) => {
-      const f = byName.get(x.name) as ReleaseAsset;
-      let cur: { bytes: Uint8Array } | null = null;
-      if (x.size === f.bytes.length)
-        cur = await r2
-          .get(x.key, { maxBytes: f.bytes.length })
-          .catch(() => null);
-      if (!cur || !same(cur.bytes, f.bytes))
-        throw new PublishRefused(
-          `release ${version} (${variant}): ${x.key} differs from the tar; refusing to resume`,
-        );
-      done.add(f.path);
-    });
-    return done;
-  };
-
-  // Fast read-only path: if already published, another op holds the lock, or a
-  // partial object is invalid, return or refuse with zero R2 writes.
-  const initialPresent = await listAll(
-    cf,
-    bucket,
-    prefix,
-    ASSET_LIMITS.files + 2000,
-  );
-  const already = await checkAlreadyPublished(initialPresent);
-  if (already) return already;
-  await assertNoActiveLock(r2, version, now);
-  await verifyPartial(initialPresent);
-
-  // Serialize mutations on this version with cleanPartialRelease for the entire
-  // upload + record-commit span.
-  const lock = await acquireReleaseLock(r2, version, "publish", now);
-  try {
-    const present = await listAll(
-      cf,
-      bucket,
-      prefix,
-      ASSET_LIMITS.files + 2000,
-    );
-    const alreadyLocked = await checkAlreadyPublished(present);
-    if (alreadyLocked) return alreadyLocked;
-
-    const done = await verifyPartial(present);
-    /** Create-once; a 412 is "already exists": byte-identical resumes, else refuse. */
-    const createOnce = async (key: string, bytes: Uint8Array, what: string) => {
-      try {
-        await r2.put(key, bytes, { ifNoneMatch: "*" });
-      } catch (e) {
-        if (!is412(e)) throw e;
-        const cur = await r2
-          .get(key, { maxBytes: bytes.length })
-          .catch(() => null);
-        if (cur && same(cur.bytes, bytes)) return;
-        throw new PublishRefused(
-          `release ${version} (${variant}): ${key} already exists in ${bucket} ${what}; a version is never overwritten`,
-        );
-      }
-    };
-    const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1));
-    const keys = sorted.map((f) => prefix + f.path);
-    // Every file first, in parallel; pool throws on the first failure after the
-    // running uploads settle, so the record below is never reached then.
-    await pool(
-      sorted.filter((f) => !done.has(f.path)),
-      PUBLISH_CONCURRENCY,
-      (f) => createOnce(prefix + f.path, f.bytes, "and differs from the tar"),
-    );
-    await assertLockHeld(r2, lock, version, now);
-    // The record last: a reader that finds it finds every file.
-    await createOnce(
-      prefix + RECORD_FILE,
-      o.files.sig,
-      "with another record (already published)",
-    );
-    keys.push(prefix + RECORD_FILE);
-    return { variant, keys, status: "published" };
-  } finally {
-    await releaseLock(r2, lock);
   }
+  const byName = new Map(files.map((f) => [f.path, f]));
+  const done = new Set<string>();
+  for (const x of present) {
+    if (!byName.has(x.name))
+      throw new PublishRefused(
+        `release ${version} (${variant}): ${x.key} is in ${bucket} but not in the tar; refusing to resume`,
+      );
+  }
+  await pool(present, PUBLISH_CONCURRENCY, async (x) => {
+    const f = byName.get(x.name) as ReleaseAsset;
+    let cur: { bytes: Uint8Array } | null = null;
+    if (x.size === f.bytes.length)
+      cur = await r2.get(x.key, { maxBytes: f.bytes.length }).catch(() => null);
+    if (!cur || !same(cur.bytes, f.bytes))
+      throw new PublishRefused(
+        `release ${version} (${variant}): ${x.key} differs from the tar; refusing to resume`,
+      );
+    done.add(f.path);
+  });
+  /** Create-once; a 412 is "already exists": byte-identical resumes, else refuse. */
+  const createOnce = async (key: string, bytes: Uint8Array, what: string) => {
+    try {
+      await r2.put(key, bytes, { ifNoneMatch: "*" });
+    } catch (e) {
+      if (!is412(e)) throw e;
+      const cur = await r2
+        .get(key, { maxBytes: bytes.length })
+        .catch(() => null);
+      if (cur && same(cur.bytes, bytes)) return;
+      throw new PublishRefused(
+        `release ${version} (${variant}): ${key} already exists in ${bucket} ${what}; a version is never overwritten`,
+      );
+    }
+  };
+  const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1));
+  const keys = sorted.map((f) => prefix + f.path);
+  // Every file first, in parallel; pool throws on the first failure after the
+  // running uploads settle, so the record below is never reached then.
+  await pool(
+    sorted.filter((f) => !done.has(f.path)),
+    PUBLISH_CONCURRENCY,
+    (f) => createOnce(prefix + f.path, f.bytes, "and differs from the tar"),
+  );
+  // The record last: a reader that finds it finds every file.
+  await createOnce(
+    prefix + RECORD_FILE,
+    o.files.sig,
+    "with another record (already published)",
+  );
+  keys.push(prefix + RECORD_FILE);
+  return { variant, keys, status: "published" };
 }
 
 /**
  * Deletes the record-less files of one interrupted or abandoned release tag
  * (`releases/<version>/release/*`), without scanning the whole bucket.
  *
- * Acquires the same per-version R2 lock (`locks/releases/<version>`) as
- * `publishRelease` for the entire operation so cleanup and publishing never
- * overlap on a tag. Validates every listed key with `isStagedReleaseKey`
- * (the exact predicate `r2.deleteStaged` enforces) before deleting any file,
- * refuses any recorded version, other variant (e.g. `redline`), directory
- * marker or unexpected key, and re-checks both `record.sig.json` and the lock
- * before every delete. Needs `probeR2Conditionals(r2, env)` first.
+ * Serialization with `publishRelease` (including pre-cutover workflow reruns)
+ * is enforced by running both commands exclusively through `hosted-publish.yml`
+ * under the per-environment `hosted-publish-<env>` concurrency group, with no
+ * abandoned R2 lease on runner crashes. Validates every listed key with
+ * `isStagedReleaseKey` (the exact predicate `r2.deleteStaged` enforces) before
+ * deleting any file, refuses any recorded version, other variant (e.g.
+ * `redline`), directory marker or unexpected key, and re-checks
+ * `record.sig.json` via `r2.head` before deleting through `r2.deleteStaged`.
+ * Needs `probeR2Conditionals(r2, env)` first.
  */
 export async function cleanPartialRelease(o: {
   cf: Cf;
   r2: R2Releases;
   env: Env;
   version: string;
-  /** Clock for per-version lock expiry (tests; default Date.now). */
-  now?: () => number;
 }): Promise<{ version: string; deleted: number }> {
   const { cf, env, version } = o;
-  const now = o.now ?? Date.now;
   const r2 = assertProbed(o.r2, env);
   if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version))
     throw new PublishRefused(
@@ -750,36 +559,27 @@ export async function cleanPartialRelease(o: {
     );
   const bucket = bucketOf(env);
   const recKey = releaseKey(version, "release", RECORD_FILE);
-  const lock = await acquireReleaseLock(r2, version, "clean-partial", now);
-  try {
-    const prefix = `releases/${version}/`;
-    const listed = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
-    if (listed.length === 0) return { version, deleted: 0 };
-    // Preflight EVERY key with the exact predicate deleteStaged enforces before
-    // any delete starts so a partial batch can never fail mid-way on an odd key.
-    for (const x of listed) {
-      if (x.key === recKey)
-        throw new PublishRefused(
-          `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
-        );
-      if (!isStagedReleaseKey(x.key))
-        throw new PublishRefused(
-          `release ${version} holds ${x.name.slice(0, 80)}; refusing to clean`,
-        );
-    }
-    if ((await r2.head(recKey)) !== null)
+  const prefix = `releases/${version}/`;
+  const listed = await listAll(cf, bucket, prefix, ASSET_LIMITS.files + 2000);
+  if (listed.length === 0) return { version, deleted: 0 };
+  // Preflight EVERY key with the exact predicate deleteStaged enforces before
+  // any delete starts so a partial batch can never fail mid-way on an odd key.
+  for (const x of listed) {
+    if (x.key === recKey)
       throw new PublishRefused(
         `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
       );
-    await assertLockHeld(r2, lock, version, now);
-    await pool(listed, PUBLISH_CONCURRENCY, async (x) => {
-      await assertLockHeld(r2, lock, version, now);
-      await r2.deleteStaged(x.key);
-    });
-    return { version, deleted: listed.length };
-  } finally {
-    await releaseLock(r2, lock);
+    if (!isStagedReleaseKey(x.key))
+      throw new PublishRefused(
+        `release ${version} holds ${x.name.slice(0, 80)}; refusing to clean`,
+      );
   }
+  if ((await r2.head(recKey)) !== null)
+    throw new PublishRefused(
+      `release ${version} already has a record in ${bucket}; refusing to delete a published release`,
+    );
+  await pool(listed, PUBLISH_CONCURRENCY, (x) => r2.deleteStaged(x.key));
+  return { version, deleted: listed.length };
 }
 
 /**
