@@ -64,58 +64,135 @@ export interface R2CatalogBucket extends R2ReleaseBucket {
   }>;
 }
 
-function parseCatalogIndex(bytes: Uint8Array): string[] | null {
+/** One pre-verified release entry stored in `catalog/index.json` (#641). */
+export interface CatalogIndexEntry {
+  version: string;
+  publishedAt: number | null;
+  variants: BundleVariant[];
+}
+
+/** On-disk shape of `catalog/index.json` (#641). */
+export interface CatalogIndex {
+  v: 2;
+  entries: CatalogIndexEntry[];
+}
+
+function parseCatalogIndex(bytes: Uint8Array): CatalogIndexEntry[] | null {
   try {
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
       v?: unknown;
-      versions?: unknown;
+      entries?: unknown;
     };
-    if (parsed?.v !== 1 || !Array.isArray(parsed.versions)) return null;
-    const out = new Set<string>();
-    for (const v of parsed.versions) if (isCatalogVersion(v)) out.add(v);
-    return [...out];
+    if (parsed?.v !== 2 || !Array.isArray(parsed.entries)) return null;
+    const byVersion = new Map<string, CatalogIndexEntry>();
+    for (const raw of parsed.entries) {
+      if (!raw || typeof raw !== "object") return null;
+      const item = raw as {
+        version?: unknown;
+        publishedAt?: unknown;
+        variants?: unknown;
+      };
+      if (!isCatalogVersion(item.version)) continue;
+      if (
+        item.publishedAt !== null &&
+        !(
+          typeof item.publishedAt === "number" &&
+          Number.isFinite(item.publishedAt)
+        )
+      )
+        return null;
+      const rawVariants = item.variants;
+      if (!Array.isArray(rawVariants)) return null;
+      const variants = VARIANTS.filter((v) => rawVariants.includes(v));
+      if (variants.length === 0) continue;
+      byVersion.set(item.version, {
+        version: item.version,
+        publishedAt: item.publishedAt,
+        variants,
+      });
+    }
+    return [...byVersion.values()].sort((a, b) =>
+      compareVersions(b.version, a.version),
+    );
   } catch {
     return null;
   }
 }
 
-/** Reads `catalog/index.json` when present (0 LISTs); returns null when absent/invalid. */
+/** Reads `catalog/index.json` v2 when present (0 LISTs); returns null when absent/invalid. */
 export async function readCatalogIndex(
   b: R2CatalogBucket,
-): Promise<string[] | null> {
+): Promise<CatalogIndexEntry[] | null> {
   const obj = await b.get(CATALOG_INDEX_KEY);
   if (!obj || obj.size > CATALOG_INDEX_MAX_BYTES) return null;
   return parseCatalogIndex(new Uint8Array(await obj.arrayBuffer()));
 }
 
+async function verifyPublishedVersion(
+  r2: R2Releases,
+  env: Env,
+  version: string,
+): Promise<CatalogIndexEntry | null> {
+  const variants: BundleVariant[] = [];
+  let publishedAt: number | null = null;
+  for (const variant of VARIANTS) {
+    const got = await r2.get(releaseKey(version, variant, RECORD_FILE), {
+      maxBytes: CATALOG_INDEX_MAX_BYTES,
+    });
+    if (!got) continue;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(got.bytes)) as unknown;
+      const rec = openReleaseRecord(
+        structuredClone(parsed),
+        acceptedKeys(env),
+        env,
+      );
+      if (rec.version !== version || rec.variant !== variant) continue;
+      variants.push(variant);
+      const t = got.uploaded ?? null;
+      if (typeof t === "number" && (publishedAt === null || t < publishedAt))
+        publishedAt = t;
+    } catch {
+      // Unverified record is ignored.
+    }
+  }
+  if (variants.length === 0) return null;
+  return { version, publishedAt, variants };
+}
+
 /**
- * Adds `version` to `catalog/index.json` (newest-first, CAS via If-Match / If-None-Match).
- * Seeds from one bounded prefix listing only when the index does not yet exist (#641).
+ * Adds a verified published release to `catalog/index.json` (v2, newest-first,
+ * CAS via If-Match / If-None-Match). When the index does not yet exist, runs a
+ * complete paginated bootstrap over `releases/` and indexes ONLY versions with
+ * verified signed records (#641).
  */
 export async function updateCatalogIndex(o: {
   r2: R2Releases;
+  env: Env;
   version: string;
-}): Promise<{ versions: string[]; updated: boolean }> {
-  if (!isCatalogVersion(o.version)) return { versions: [], updated: false };
+  variants: readonly BundleVariant[];
+  publishedAt?: number | null;
+}): Promise<{ entries: CatalogIndexEntry[]; updated: boolean }> {
+  const cleanVariants = VARIANTS.filter((v) => o.variants.includes(v));
+  if (!isCatalogVersion(o.version) || cleanVariants.length === 0)
+    return { entries: [], updated: false };
+  const incomingAt = o.publishedAt ?? null;
   for (let attempt = 0; attempt < 4; attempt++) {
     const cur = await o.r2.get(CATALOG_INDEX_KEY, {
       maxBytes: CATALOG_INDEX_MAX_BYTES,
     });
-    const existing = cur ? (parseCatalogIndex(cur.bytes) ?? []) : [];
-    const set = new Set<string>(existing);
-    if (cur !== null && set.has(o.version)) {
-      return {
-        versions: [...set].sort(compareVersions).reverse(),
-        updated: false,
-      };
-    }
-    if (cur === null && o.r2.listPrefixes) {
+    const parsed = cur ? parseCatalogIndex(cur.bytes) : null;
+    const byVersion = new Map<string, CatalogIndexEntry>();
+    if (parsed !== null) {
+      for (const e of parsed) byVersion.set(e.version, e);
+    } else if (o.r2.listPrefixes) {
+      const candidates = new Set<string>();
       let cursor: string | undefined;
       for (;;) {
         const page = await o.r2.listPrefixes("releases/", cursor);
         for (const p of page.prefixes) {
           const v = p.slice("releases/".length).replace(/\/$/, "");
-          if (isCatalogVersion(v)) set.add(v);
+          if (isCatalogVersion(v)) candidates.add(v);
         }
         if (!page.truncated) break;
         if (!page.nextCursor)
@@ -124,17 +201,55 @@ export async function updateCatalogIndex(o: {
           );
         cursor = page.nextCursor;
       }
+      const verified = await mapLimit(
+        [...candidates].sort(compareVersions).reverse(),
+        CATALOG_CONCURRENCY,
+        (v) => verifyPublishedVersion(o.r2, o.env, v),
+      );
+      for (const e of verified) if (e !== null) byVersion.set(e.version, e);
     }
-    set.add(o.version);
-    const versions = [...set].sort(compareVersions).reverse();
-    const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, versions }));
+    const prev = byVersion.get(o.version);
+    const mergedVariants = VARIANTS.filter(
+      (v) => cleanVariants.includes(v) || (prev?.variants.includes(v) ?? false),
+    );
+    const mergedAt =
+      prev?.publishedAt !== null && prev?.publishedAt !== undefined
+        ? incomingAt !== null
+          ? Math.min(prev.publishedAt, incomingAt)
+          : prev.publishedAt
+        : incomingAt;
+    const unchanged =
+      parsed !== null &&
+      prev !== undefined &&
+      prev.variants.length === mergedVariants.length &&
+      prev.variants.every((v, i) => v === mergedVariants[i]) &&
+      prev.publishedAt === mergedAt;
+    if (unchanged) {
+      return {
+        entries: [...byVersion.values()].sort((a, b) =>
+          compareVersions(b.version, a.version),
+        ),
+        updated: false,
+      };
+    }
+    byVersion.set(o.version, {
+      version: o.version,
+      publishedAt: mergedAt,
+      variants: mergedVariants,
+    });
+    const entries = [...byVersion.values()].sort((a, b) =>
+      compareVersions(b.version, a.version),
+    );
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ v: 2, entries } satisfies CatalogIndex),
+    );
     try {
       await o.r2.put(
         CATALOG_INDEX_KEY,
         bytes,
         cur ? { ifMatch: cur.etag } : { ifNoneMatch: "*" },
       );
-      return { versions, updated: true };
+      return { entries, updated: true };
     } catch (e) {
       if ((e as { status?: number })?.status === 412 && attempt < 3) continue;
       throw e;
@@ -145,12 +260,15 @@ export async function updateCatalogIndex(o: {
 
 /**
  * The stable versions under releases/ (ascending): reads `catalog/index.json`
- * in 1 GET (0 LISTs) when present; otherwise falls back to at most
- * FALLBACK_LIST_PAGES delimited R2 LIST calls without throwing on truncation (#641).
+ * in 1 GET (0 LISTs) when present; otherwise falls back to a single delimited
+ * R2 LIST call. Refuses (throws) if the index is missing/unusable and the
+ * listing is truncated so a partial first lexical page is never reported as
+ * current (#641).
  */
 export async function bucketVersions(b: R2CatalogBucket): Promise<string[]> {
   const indexed = await readCatalogIndex(b);
-  if (indexed !== null) return indexed.sort(compareVersions);
+  if (indexed !== null)
+    return indexed.map((e) => e.version).sort(compareVersions);
   const out = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < FALLBACK_LIST_PAGES; page++) {
@@ -164,10 +282,12 @@ export async function bucketVersions(b: R2CatalogBucket): Promise<string[]> {
       const v = p.slice("releases/".length).replace(/\/$/, "");
       if (isCatalogVersion(v)) out.add(v);
     }
-    if (!r.truncated) break;
+    if (!r.truncated) return [...out].sort(compareVersions);
     cursor = r.cursor;
   }
-  return [...out].sort(compareVersions);
+  throw new Error(
+    "release catalog index missing or invalid for truncated bucket",
+  );
 }
 
 /** The env's floor, verified; null when it is missing or does not verify. */
@@ -305,6 +425,54 @@ export async function releaseCatalog(o: {
   }
   if (latest) latest.latest = true;
   return out;
+}
+
+/**
+ * Serves the default release catalog in O(1) R2 operations (2 GETs:
+ * `catalog/index.json` + `releases/floor.json`, 0 LISTs, 0 record GETs,
+ * 0 HEADs) when the v2 index is present, evaluating `installable` and `latest`
+ * live against the current signed floor (#641). Falls back to `bucketVersions`
+ * + `releaseCatalog` when the index is absent on a small (non-truncated)
+ * bucket, and throws if the bucket listing is truncated without a usable index.
+ */
+export async function indexedReleaseCatalog(o: {
+  bucket: R2CatalogBucket;
+  release: ReleaseReader;
+  env: Env;
+  publishedAt?: (version: string) => Promise<number | null>;
+  limit?: number;
+}): Promise<CatalogRelease[]> {
+  const indexed = await readCatalogIndex(o.bucket);
+  if (indexed !== null) {
+    const floor = await floorOf(o.release, o.env);
+    const limit = o.limit ?? CATALOG_LIMIT;
+    const mapped: CatalogRelease[] = indexed.map((e) => ({
+      version: e.version,
+      publishedAt: e.publishedAt,
+      variants: [...e.variants],
+      installable: admits(floor, o.env, e.version),
+      latest: false,
+    }));
+    const out = mapped.slice(0, limit);
+    const isLatestCandidate = (r: CatalogRelease) =>
+      r.installable && r.variants.includes("release");
+    const latest =
+      out.find(isLatestCandidate) ??
+      mapped.slice(limit).find(isLatestCandidate);
+    if (latest) {
+      latest.latest = true;
+      if (!out.includes(latest)) out.push(latest);
+    }
+    return out;
+  }
+  const versions = await bucketVersions(o.bucket);
+  return releaseCatalog({
+    release: o.release,
+    env: o.env,
+    versions,
+    ...(o.publishedAt ? { publishedAt: o.publishedAt } : {}),
+    ...(o.limit !== undefined ? { limit: o.limit } : {}),
+  });
 }
 
 /** The earliest upload time of a version's record objects, from the bucket. */

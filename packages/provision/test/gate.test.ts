@@ -14,7 +14,12 @@ import {
   updateCatalogIndex,
 } from "../src/gate.js";
 import { ProvisionRefused } from "../src/jobs.js";
-import { FLOOR_KEY, r2BindingReleaseReader } from "../src/publish.js";
+import {
+  FLOOR_KEY,
+  RECORD_FILE,
+  r2BindingReleaseReader,
+  releaseKey,
+} from "../src/publish.js";
 import {
   enc,
   floorOf,
@@ -83,18 +88,16 @@ describe("bucketVersions", () => {
     expect(await bucketVersions(b)).toEqual(["0.23.0", "0.24.0"]);
   });
 
-  it("uses catalog/index.json with 0 LISTs even with 50,001 prefixes, and bounds unindexed fallback without throwing (#641)", async () => {
+  it("uses catalog/index.json v2 with 0 LISTs even with 50,001 prefixes, and refuses truncated buckets without a usable index (#641)", async () => {
     /** Paginated R2 bucket that enforces limit/cursor/truncated on delimitedPrefixes. */
-    const makePaginated = (count: number, indexed?: string[]) => {
+    const makePaginated = (count: number, rawIndex?: string) => {
       const prefixes = Array.from(
         { length: count },
         (_, i) => `releases/0.${i}.0/`,
       ).sort();
       let listCalls = 0;
       let enumerated = 0;
-      const indexBytes = indexed
-        ? new TextEncoder().encode(JSON.stringify({ v: 1, versions: indexed }))
-        : null;
+      const indexBytes = rawIndex ? new TextEncoder().encode(rawIndex) : null;
       const b: import("../src/gate.js").R2CatalogBucket = {
         async get(key) {
           if (key === CATALOG_INDEX_KEY && indexBytes) {
@@ -134,34 +137,51 @@ describe("bucketVersions", () => {
     };
 
     // Indexed 50,001-prefix bucket: 0 LISTs, 0 enumerated prefixes.
-    const idx = makePaginated(50_001, ["0.50000.0", "0.49999.0"]);
+    const idx = makePaginated(
+      50_001,
+      JSON.stringify({
+        v: 2,
+        entries: [
+          { version: "0.50000.0", publishedAt: 200, variants: ["release"] },
+          { version: "0.49999.0", publishedAt: 100, variants: ["release"] },
+        ],
+      }),
+    );
     expect(await bucketVersions(idx.b)).toEqual(["0.49999.0", "0.50000.0"]);
     expect(idx.stats()).toEqual({ listCalls: 0, enumerated: 0 });
 
-    // Unindexed 501-prefix bucket: 1 LIST, 501 enumerated, all returned.
+    // Unindexed 501-prefix bucket (non-truncated): 1 LIST, 501 enumerated, all returned.
     const u501 = makePaginated(501);
     const v501 = await bucketVersions(u501.b);
     expect(v501).toHaveLength(501);
     expect(u501.stats()).toEqual({ listCalls: 1, enumerated: 501 });
 
-    // Unindexed 5,001-prefix bucket: bounded to 1 LIST / <=1,000 prefixes, no throw.
-    const u5001 = makePaginated(5_001);
-    const v5001 = await bucketVersions(u5001.b);
-    expect(v5001.length).toBeLessThanOrEqual(1000);
-    expect(u5001.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
-
-    // Unindexed 50,001-prefix bucket: bounded to 1 LIST / <=1,000 prefixes, no throw.
-    const u50001 = makePaginated(50_001);
-    const v50001 = await bucketVersions(u50001.b);
-    expect(v50001.length).toBeLessThanOrEqual(1000);
-    expect(u50001.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
+    // Missing or corrupt index on truncated bucket (5,001 / 50,001): refuses after 1 LIST instead of returning partial page.
+    for (const [count, raw] of [
+      [5_001, undefined],
+      [50_001, undefined],
+      [5_001, "{corrupt"],
+    ] as const) {
+      const u = makePaginated(count, raw);
+      await expect(bucketVersions(u.b)).rejects.toThrow(
+        /release catalog index missing or invalid/,
+      );
+      expect(u.stats()).toEqual({ listCalls: 1, enumerated: 1000 });
+    }
   });
 
-  it("updateCatalogIndex bootstraps all 1,501+ paginated prefixes without dropping any, and recovers after a failed write (#641)", async () => {
+  it("updateCatalogIndex bootstraps all 1,501+ paginated prefixes, verifies signed records (dropping recordless), and recovers after a failed write (#641)", async () => {
     let stored: { bytes: Uint8Array; etag: string } | null = null;
     let seq = 0;
     let failNextPut = false;
-    // 1,501 existing prefixes in S3 lexical order, including 1.999.0 on page 2.
+    const source = FIX.makeRelease();
+    const rec1999 = new TextEncoder().encode(
+      JSON.stringify(await source.record("1.999.0", "release")),
+    );
+    const rec0000 = new TextEncoder().encode(
+      JSON.stringify(await source.record("0.0.0", "release")),
+    );
+    // 1,501 existing prefixes in S3 lexical order: 1,499 recordless + 2 verified (0.0.0 on page 1, 1.999.0 on page 2).
     const allPrefixes = [
       ...Array.from({ length: 1_500 }, (_, i) => `releases/0.${i}.0/`),
       "releases/1.999.0/",
@@ -171,8 +191,12 @@ describe("bucketVersions", () => {
       env: "staging" as const,
       bucket: "oa-s-releases",
       async get(key: string) {
-        expect(key).toBe(CATALOG_INDEX_KEY);
-        return stored;
+        if (key === CATALOG_INDEX_KEY) return stored;
+        if (key === releaseKey("1.999.0", "release", RECORD_FILE))
+          return { bytes: rec1999, etag: "r1", uploaded: 1999 };
+        if (key === releaseKey("0.0.0", "release", RECORD_FILE))
+          return { bytes: rec0000, etag: "r0", uploaded: 100 };
+        return null;
       },
       async head() {
         return null;
@@ -210,29 +234,59 @@ describe("bucketVersions", () => {
       async deleteProbe() {},
       async deleteStaged() {},
     };
-    // 1. Bootstrap across 2 pages keeps all 1,501 existing + new 2.0.0 (including 1.999.0).
-    const r1 = await updateCatalogIndex({ r2, version: "2.0.0" });
+    // 1. Bootstrap across 2 pages keeps ONLY verified releases (1.999.0 + 0.0.0) + new 2.0.0; drops 1,499 recordless prefixes.
+    const r1 = await updateCatalogIndex({
+      r2,
+      env: "staging",
+      version: "2.0.0",
+      variants: ["release"],
+      publishedAt: 2000,
+    });
     expect(listPages).toBe(2);
     expect(r1.updated).toBe(true);
-    expect(r1.versions).toHaveLength(1_502);
-    expect(r1.versions[0]).toBe("2.0.0");
-    expect(r1.versions[1]).toBe("1.999.0");
+    expect(r1.entries).toEqual([
+      { version: "2.0.0", publishedAt: 2000, variants: ["release"] },
+      { version: "1.999.0", publishedAt: 1999, variants: ["release"] },
+      { version: "0.0.0", publishedAt: 100, variants: ["release"] },
+    ]);
 
     // 2. Subsequent publish uses 0 listPages; failed write throws and leaves index intact.
     failNextPut = true;
-    await expect(updateCatalogIndex({ r2, version: "2.0.1" })).rejects.toThrow(
-      /transient 500/,
-    );
+    await expect(
+      updateCatalogIndex({
+        r2,
+        env: "staging",
+        version: "2.0.1",
+        variants: ["release", "redline"],
+        publishedAt: 2001,
+      }),
+    ).rejects.toThrow(/transient 500/);
     expect(listPages).toBe(2);
 
     // 3. Idempotent publish retry recovers and makes 2.0.1 discoverable.
-    const r2Res = await updateCatalogIndex({ r2, version: "2.0.1" });
+    const r2Res = await updateCatalogIndex({
+      r2,
+      env: "staging",
+      version: "2.0.1",
+      variants: ["release", "redline"],
+      publishedAt: 2001,
+    });
     expect(r2Res.updated).toBe(true);
-    expect(r2Res.versions[0]).toBe("2.0.1");
+    expect(r2Res.entries[0]).toEqual({
+      version: "2.0.1",
+      publishedAt: 2001,
+      variants: ["release", "redline"],
+    });
     expect(listPages).toBe(2);
 
     // 4. Re-running when already indexed is a no-op.
-    const r3 = await updateCatalogIndex({ r2, version: "2.0.1" });
+    const r3 = await updateCatalogIndex({
+      r2,
+      env: "staging",
+      version: "2.0.1",
+      variants: ["release", "redline"],
+      publishedAt: 2001,
+    });
     expect(r3.updated).toBe(false);
   });
 });

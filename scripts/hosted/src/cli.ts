@@ -790,11 +790,17 @@ async function run(
           });
         }
         if (!f.stageOnly) {
-          const idx = await updateCatalogIndex({ r2, version });
+          const idx = await updateCatalogIndex({
+            r2,
+            env,
+            version,
+            variants: out.map((x) => x.variant),
+            publishedAt: Date.now(),
+          });
           c.emit({
             step: "catalog-index",
             status: "ok",
-            data: { count: idx.versions.length, updated: idx.updated },
+            data: { count: idx.entries.length, updated: idx.updated },
           });
         }
         // Once this version has its record, older staged versions (files, no

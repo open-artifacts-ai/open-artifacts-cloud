@@ -40,7 +40,11 @@ export interface R2Releases {
   get(
     key: string,
     opts?: { maxBytes?: number },
-  ): Promise<{ bytes: Uint8Array; etag: string } | null>;
+  ): Promise<{
+    bytes: Uint8Array;
+    etag: string;
+    uploaded?: number | null;
+  } | null>;
   head(key: string): Promise<{ size: number; etag: string } | null>;
   /**
    * A conditional PutObject. A failed condition is a CfError with status 412,
@@ -179,7 +183,12 @@ export function r2S3Client(o: {
     async get(key, opts) {
       const r = await call("GET", key, { maxBytes: opts?.maxBytes }, [404]);
       if (r.status === 404) return null;
-      return { bytes: r.bytes ?? new Uint8Array(), etag: etagOf(r.headers) };
+      const lm = Date.parse(r.headers.get("last-modified") ?? "");
+      return {
+        bytes: r.bytes ?? new Uint8Array(),
+        etag: etagOf(r.headers),
+        uploaded: Number.isFinite(lm) ? lm : null,
+      };
     },
     async head(key) {
       const r = await call("HEAD", key, {}, [404]);

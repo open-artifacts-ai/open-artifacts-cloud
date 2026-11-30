@@ -136,17 +136,25 @@ describe("releases()", () => {
     expect(w.r2.reads).toEqual([]);
   });
 
-  it("RPC listReleases: indexed 50,001-prefix bucket uses 0 LISTs; unindexed 5,001/50,001 stays bounded; recordless newest prefixes never hide latest (#641)", async () => {
+  it("RPC listReleases: indexed 50,001-prefix bucket uses <=2 total R2 ops (0 LISTs, 0 record GETs, 0 HEADs) and surfaces older latest; missing/corrupt index on truncated bucket refuses (#641)", async () => {
     const wrapPaginated = (extraPrefixCount: number) => {
       const extra = Array.from(
         { length: extraPrefixCount },
         (_, i) => `releases/0.${1000 + i}.0/`,
       );
       let listCalls = 0;
+      let getCalls = 0;
+      let headCalls = 0;
       let enumerated = 0;
       const proxy = {
-        get: (k: string) => w.r2.get(k),
-        head: (k: string) => w.r2.head(k),
+        get: (k: string) => {
+          getCalls++;
+          return w.r2.get(k);
+        },
+        head: (k: string) => {
+          headCalls++;
+          return w.r2.head(k);
+        },
         async list(o: {
           prefix: string;
           cursor?: string;
@@ -173,40 +181,73 @@ describe("releases()", () => {
       };
       return {
         env: { ...w.env, RELEASES: proxy as unknown as R2Bucket },
-        stats: () => ({ listCalls, enumerated }),
+        stats: () => ({
+          listCalls,
+          getCalls,
+          headCalls,
+          totalOps: listCalls + getCalls + headCalls,
+          enumerated,
+        }),
       };
     };
 
-    // 1. Unindexed 5,001 and 50,001 prefixes: bounded to 1 LIST / <=1,000 prefixes, never throws.
+    // 1. Missing or corrupt index on truncated buckets (5,001 / 50,001): refuses after 1 LIST instead of serving partial page.
     for (const count of [5_001, 50_001]) {
       const p = wrapPaginated(count);
-      await expect(listReleases(p.env)).resolves.toBeInstanceOf(Array);
+      await expect(listReleases(p.env)).rejects.toThrow(
+        /release catalog index missing or invalid/,
+      );
       expect(p.stats().listCalls).toBe(1);
       expect(p.stats().enumerated).toBeLessThanOrEqual(1000);
     }
+    await w.r2.put(CATALOG_INDEX_KEY, "{not-valid-json");
+    const pCorrupt = wrapPaginated(5_001);
+    await expect(listReleases(pCorrupt.env)).rejects.toThrow(
+      /release catalog index missing or invalid/,
+    );
+    expect(pCorrupt.stats().listCalls).toBe(1);
 
-    // 2. Indexed 50,001-prefix bucket with 200 recordless newest prefixes ahead of V2 & V1 (201+ indexed):
-    //    0 LISTs, 0 enumerated prefixes, and V2 is still returned as latest installable.
-    const recordlessNewest = Array.from(
-      { length: 200 },
-      (_, i) => `9.${100 + i}.0`,
-    ).reverse();
+    // 2. Indexed v2 50,001-prefix bucket with 50 newest redline-only releases ahead of V2 & V1:
+    //    TOTAL R2 OPS = 2 (1 index GET + 1 floor GET; 0 LISTs, 0 record GETs, 0 HEADs),
+    //    and V2 is STILL surfaced as latest installable under the current floor!
+    const redlineOnlyNewest = Array.from({ length: 50 }, (_, i) => ({
+      version: `9.${100 + i}.0`,
+      publishedAt: 1000 + i,
+      variants: ["redline"],
+    })).reverse();
     await w.r2.put(
       CATALOG_INDEX_KEY,
-      JSON.stringify({ v: 1, versions: [...recordlessNewest, V2, V1] }),
+      JSON.stringify({
+        v: 2,
+        entries: [
+          ...redlineOnlyNewest,
+          { version: V2, publishedAt: 0, variants: ["release", "redline"] },
+          { version: V1, publishedAt: 0, variants: ["release", "redline"] },
+        ],
+      }),
     );
     const pIdx = wrapPaginated(50_001);
     const res = await listReleases(pIdx.env);
-    expect(pIdx.stats()).toEqual({ listCalls: 0, enumerated: 0 });
-    expect(res.map((r) => ({ v: r.version, latest: r.latest }))).toEqual([
-      { v: V2, latest: true },
-      { v: V1, latest: false },
-    ]);
+    expect(pIdx.stats()).toEqual({
+      listCalls: 0,
+      getCalls: 2,
+      headCalls: 0,
+      totalOps: 2,
+      enumerated: 0,
+    });
+    expect(res.find((r) => r.latest)).toEqual({
+      version: V2,
+      publishedAt: 0,
+      variants: ["release", "redline"],
+      installable: true,
+      latest: true,
+    });
 
-    // 3. Direct lookup for older version still works with 0 LISTs.
+    // 3. Direct lookup for older version still works with 0 LISTs and 0 index reads.
     const pOld = wrapPaginated(50_001);
     const old = await listReleases(pOld.env, { version: V1 });
-    expect(pOld.stats()).toEqual({ listCalls: 0, enumerated: 0 });
+    expect(pOld.stats().listCalls).toBe(0);
+    expect(pOld.stats().enumerated).toBe(0);
     expect(old.map((r) => r.version)).toEqual([V1]);
   });
 });
