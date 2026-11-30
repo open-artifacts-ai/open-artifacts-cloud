@@ -17,9 +17,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { cfClient, type Target } from "../src/cf.js";
 import { directFetch } from "../src/direct-fetch.js";
+import { loadTemplate } from "../src/internal/template.js";
 import {
   epochBumpSql,
+  HOSTED_ADDED,
   hostedVarProblem,
+  TEMPLATE_BINDINGS_EXCLUDED,
   type Template,
 } from "../src/metadata.js";
 import {
@@ -4857,8 +4860,196 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
   // inputs_hash from this file, so its "nothing holds the email" check runs
   // on what create really stores. Regenerate with UPDATE_FIXTURES=1.
   const FIXTURE = new URL("./fixtures/stored-install.json", import.meta.url);
-  it("matches a fresh google create (ids normalized)", async () => {
-    const s = setup();
+  type StoredBinding = {
+    name: string;
+    type: string;
+    text?: string;
+    class_name?: string;
+    namespace_id?: string;
+    simple?: { limit: number; period: number };
+    [k: string]: unknown;
+  };
+  type StoredSnapshot = {
+    ownerEmail: string;
+    inputsHash: string;
+    version: string;
+    vars: Record<string, string>;
+    metadata: {
+      assets: unknown;
+      bindings: StoredBinding[];
+      compatibility_date: string;
+      compatibility_flags: string[];
+      keep_bindings: string[];
+      main_module: string;
+      observability: unknown;
+      tags: string[];
+    };
+  };
+  const CLOUD_OWNED_PLAIN_VARS = new Set<string>([
+    ...HOSTED_ADDED,
+    "APP_HOST",
+    "CONTENT_HOST",
+    "EMAIL_FROM",
+    "SERVER_THUMBNAILS",
+    "ENVIRONMENT",
+    "PLAN",
+    "WORKER_NAME",
+  ]);
+  const CLOUD_OWNED_RESOURCE_TYPES = new Set<string>([
+    "d1",
+    "r2_bucket",
+    "kv_namespace",
+  ]);
+  const isCloudOwnedBinding = (b: StoredBinding) =>
+    CLOUD_OWNED_RESOURCE_TYPES.has(b.type) ||
+    (b.type === "plain_text" && CLOUD_OWNED_PLAIN_VARS.has(b.name));
+  const projectCloud = (snap: StoredSnapshot) => ({
+    ownerEmail: snap.ownerEmail,
+    inputsHash: snap.inputsHash,
+    version: snap.version,
+    vars: snap.vars,
+    metadata: {
+      bindings: snap.metadata.bindings.filter(isCloudOwnedBinding),
+      keep_bindings: snap.metadata.keep_bindings,
+      main_module: snap.metadata.main_module,
+      observability: snap.metadata.observability,
+      tags: snap.metadata.tags,
+    },
+  });
+  const assertLivePrivacy = (
+    raw: { metadata: string; vars: string },
+    got: StoredSnapshot,
+  ) => {
+    // Live PII/security invariants: the stored copy holds no email, sha256(email), or OWNER_EMAIL binding.
+    const ownerHash = createHash("sha256").update(OWNER).digest("hex");
+    expect(raw.metadata + raw.vars).not.toContain(OWNER);
+    expect(raw.metadata + raw.vars).not.toContain(ownerHash);
+    expect(got.metadata.bindings.some((b) => b.name === "OWNER_EMAIL")).toBe(
+      false,
+    );
+  };
+  const maybeUpdateFixture = (
+    path: URL | string,
+    raw: { metadata: string; vars: string },
+    got: StoredSnapshot,
+    update: boolean,
+  ) => {
+    // Always run live privacy checks BEFORE any fixture write so UPDATE_FIXTURES=1
+    // can never leave disallowed PII in the checkout on a failing run.
+    assertLivePrivacy(raw, got);
+    if (update) writeFileSync(path, `${JSON.stringify(got, null, 2)}\n`);
+  };
+  const assertStoredInstall = (
+    raw: { metadata: string; vars: string },
+    got: StoredSnapshot,
+    fixture: StoredSnapshot,
+    template: Template,
+  ) => {
+    assertLivePrivacy(raw, got);
+    expect(got.inputsHash).toBe(fixture.inputsHash);
+
+    // Cloud-owned overrides (including cloud-supplied resource IDs) match stored-install.json exactly.
+    expect(projectCloud(got)).toEqual(projectCloud(fixture));
+
+    // Public template passthroughs are verified dynamically from loadTemplate().
+    expect(got.metadata.compatibility_date).toBe(template.compatibility_date);
+    expect(got.metadata.compatibility_flags).toEqual(
+      template.compatibility_flags ?? [],
+    );
+
+    const expectedAssetsConfig: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(template.assets ?? {})) {
+      if (k === "directory" || k === "binding") continue;
+      expectedAssetsConfig[k] = v;
+    }
+    expect(got.metadata.assets).toEqual({ config: expectedAssetsConfig });
+
+    const expectedBrowser: StoredBinding[] = template.browser
+      ? [{ name: template.browser.binding, type: "browser" }]
+      : [];
+    expect(got.metadata.bindings.filter((b) => b.type === "browser")).toEqual(
+      expectedBrowser,
+    );
+
+    const expectedSendEmail: StoredBinding[] = (
+      (template.send_email ?? []) as { name: string }[]
+    ).map((e) => ({ name: e.name, type: "send_email" }));
+    expect(
+      got.metadata.bindings.filter((b) => b.type === "send_email"),
+    ).toEqual(expectedSendEmail);
+
+    const expectedAssetsBinding: StoredBinding[] = template.assets
+      ? [{ name: template.assets.binding, type: "assets" }]
+      : [];
+    expect(got.metadata.bindings.filter((b) => b.type === "assets")).toEqual(
+      expectedAssetsBinding,
+    );
+
+    const expectedPassthroughVars: StoredBinding[] = Object.entries(
+      template.vars ?? {},
+    )
+      .filter(
+        ([name]) =>
+          name !== "OWNER_EMAIL" &&
+          !(name in TEMPLATE_BINDINGS_EXCLUDED) &&
+          !CLOUD_OWNED_PLAIN_VARS.has(name),
+      )
+      .map(([name, val]) => ({
+        name,
+        text: String(val),
+        type: "plain_text",
+      }));
+    const gotPassthroughVars = got.metadata.bindings.filter(
+      (b) => b.type === "plain_text" && !CLOUD_OWNED_PLAIN_VARS.has(b.name),
+    );
+    expect(gotPassthroughVars).toEqual(expectedPassthroughVars);
+
+    const expectedDos: StoredBinding[] = (
+      (template.durable_objects?.bindings ?? []) as {
+        name: string;
+        class_name: string;
+      }[]
+    ).map((d) => ({
+      class_name: d.class_name,
+      name: d.name,
+      type: "durable_object_namespace",
+    }));
+    expect(
+      got.metadata.bindings.filter(
+        (b) => b.type === "durable_object_namespace",
+      ),
+    ).toEqual(expectedDos);
+
+    const templateRls = (template.ratelimits ?? []) as {
+      name: string;
+      simple: { limit: number; period: number };
+    }[];
+    const expectedRls: StoredBinding[] = templateRls
+      .map((r, idx) => ({ r, idx }))
+      .filter(({ r }) => !/hook/i.test(r.name))
+      .map(({ r, idx }) => ({
+        name: r.name,
+        namespace_id: String(1_000_000 + idx),
+        simple: r.simple,
+        type: "ratelimit",
+      }));
+    expect(got.metadata.bindings.filter((b) => b.type === "ratelimit")).toEqual(
+      expectedRls,
+    );
+
+    // Completeness: no unexpected binding outside cloud-owned + template passthroughs.
+    const accounted =
+      projectCloud(got).metadata.bindings.length +
+      expectedBrowser.length +
+      expectedSendEmail.length +
+      expectedAssetsBinding.length +
+      expectedPassthroughVars.length +
+      expectedDos.length +
+      expectedRls.length;
+    expect(got.metadata.bindings).toHaveLength(accounted);
+  };
+  const createNormalized = async (template?: Template) => {
+    const s = setup(template ? { specs: { "0.23.0": { template } } } : {});
     const inst = keep(
       await s.p.create(
         input("finqore", {
@@ -4879,18 +5070,108 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
         .join("{{D1_ID}}")
         .split(String(row.kv_id))
         .join("{{KV_ID}}");
-    const got = {
+    const got: StoredSnapshot = {
       ownerEmail: OWNER,
-      inputsHash: row.inputs_hash,
+      inputsHash: String(row.inputs_hash),
       version: "0.23.0",
       vars: JSON.parse(norm(st.vars)),
       metadata: JSON.parse(norm(st.metadata)),
     };
-    // The stored copy holds no email, by construction.
-    expect(st.metadata + st.vars).not.toContain(OWNER);
-    if (process.env.UPDATE_FIXTURES === "1")
-      writeFileSync(FIXTURE, `${JSON.stringify(got, null, 2)}\n`);
-    expect(JSON.parse(readFileSync(FIXTURE, "utf8"))).toEqual(got);
+    return { st, got };
+  };
+
+  it("matches a fresh google create (cloud-owned overrides + dynamic template passthroughs)", async () => {
+    const { st, got } = await createNormalized();
+    maybeUpdateFixture(FIXTURE, st, got, process.env.UPDATE_FIXTURES === "1");
+    const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as StoredSnapshot;
+    assertStoredInstall(st, got, fixture, loadTemplate());
+  });
+
+  it("passes without fixture edits when the public template adds passthrough fields (#633)", async () => {
+    const synthetic = structuredClone(loadTemplate());
+    synthetic.vars = {
+      ...synthetic.vars,
+      SYNTHETIC_PASSTHROUGH_VAR: "synthetic-default",
+    };
+    synthetic.compatibility_flags = [
+      ...(synthetic.compatibility_flags ?? []),
+      "synthetic_passthrough_flag",
+    ];
+    if (synthetic.assets) {
+      (synthetic.assets as Record<string, unknown>).html_handling =
+        "auto-trailing-slash";
+    }
+    synthetic.send_email = [
+      ...((synthetic.send_email ?? []) as { name: string }[]),
+      { name: "EMAIL_SYNTHETIC" },
+    ];
+    synthetic.durable_objects = {
+      bindings: [
+        ...(synthetic.durable_objects?.bindings ?? []),
+        { name: "SYNTHETIC_DO", class_name: "SyntheticDo" },
+      ],
+    };
+    synthetic.ratelimits = [
+      ...((synthetic.ratelimits ?? []) as {
+        name: string;
+        namespace_id: string;
+        simple: { limit: number; period: number };
+      }[]),
+      {
+        name: "RL_SYNTHETIC",
+        namespace_id: "99",
+        simple: { limit: 15, period: 60 },
+      },
+    ];
+    const { st, got } = await createNormalized(synthetic);
+    const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as StoredSnapshot;
+    assertStoredInstall(st, got, fixture, synthetic);
+
+    const noAssets = structuredClone(loadTemplate());
+    delete noAssets.assets;
+    const { st: noAssetsSt, got: noAssetsGot } =
+      await createNormalized(noAssets);
+    assertStoredInstall(noAssetsSt, noAssetsGot, fixture, noAssets);
+    expect(noAssetsGot.metadata.assets).toEqual({ config: {} });
+  });
+
+  it("fails loudly if OWNER leaks or a cloud-owned field drifts, and never writes invalid fixture (#633)", async () => {
+    const { st, got } = await createNormalized();
+    const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as StoredSnapshot;
+    const tmpDir = mkdtempSync(join(tmpdir(), "oa-hdv-fixture-"));
+    const tmpFixture = join(tmpDir, "stored-install.json");
+    writeFileSync(tmpFixture, "ORIGINAL\n");
+    try {
+      expect(() =>
+        maybeUpdateFixture(
+          tmpFixture,
+          { metadata: `${st.metadata}${OWNER}`, vars: st.vars },
+          got,
+          true,
+        ),
+      ).toThrow();
+      expect(readFileSync(tmpFixture, "utf8")).toBe("ORIGINAL\n");
+
+      const withOwnerBinding = structuredClone(got);
+      withOwnerBinding.metadata.bindings.push({
+        name: "OWNER_EMAIL",
+        text: "redacted",
+        type: "plain_text",
+      });
+      expect(() =>
+        maybeUpdateFixture(tmpFixture, st, withOwnerBinding, true),
+      ).toThrow();
+      expect(readFileSync(tmpFixture, "utf8")).toBe("ORIGINAL\n");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const drifted = structuredClone(got);
+    const hosted = drifted.metadata.bindings.find((b) => b.name === "HOSTED");
+    if (hosted) hosted.text = "0";
+    expect(() =>
+      assertStoredInstall(st, drifted, fixture, loadTemplate()),
+    ).toThrow();
   });
 });
 
