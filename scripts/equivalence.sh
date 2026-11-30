@@ -150,6 +150,12 @@ ALLOW=(
   .github/workflows/cloud-pr-title.yml
   scripts/ci/cloud-release-title.ts
   scripts/ci/cloud-pr-title.test.ts
+  # Sharded deploy-hosted-platform tests (cloud #643).
+  scripts/ops/deploy-hosted-platform-harness.ts
+  scripts/ops/deploy-hosted-platform-bindings.test.ts
+  scripts/ops/deploy-hosted-platform-provisioning.test.ts
+  scripts/ops/deploy-hosted-platform-scheduler.test.ts
+  scripts/ops/deploy-hosted-platform-targets.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

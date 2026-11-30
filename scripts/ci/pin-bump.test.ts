@@ -1369,14 +1369,20 @@ printf "bump=true\\ntag=%s\\nsha=%s\\n" "$CURRENT_TAG" "$CURRENT_SHA"
           .find((t) => /^ {2}overlay-action:$/m.test(t)) as string,
       );
       expect(ci.on.push.branches).toContain("pin-land/**");
-      const synced = ci.jobs["overlay-shard"].steps.find(
+      const synced = ci.jobs["overlay-pin"].steps.find(
         // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
         (s: any) => s.id === "synced",
       );
       expect(synced.run).toContain('[[ "$REF" == refs/heads/pin-land/* ]]');
       expect(synced.run).toContain("repos/$REPO/commits/$GITHUB_SHA");
       // land reads the short path off this step: it runs only when pin_only is true.
-      for (const name of ["overlay-shard", "lint", "e2e"]) {
+      for (const name of [
+        "overlay-pin",
+        "overlay-typecheck",
+        "overlay-shard",
+        "lint",
+        "e2e",
+      ]) {
         const short = ci.jobs[name].steps.find(
           // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
           (s: any) => s.name === PIN_ONLY_STEP,
