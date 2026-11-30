@@ -2145,25 +2145,26 @@ describe("t19 gate tier", () => {
     mkdirSync(join(dir, "bin"));
     mkdirSync(join(dir, "t19-sealed"));
     writeFileSync(join(dir, "t19-sealed", "version.txt"), "0.97.0\n");
+    // Mirror real Playwright --list output: { tag: "@gate" } is NOT printed in
+    // --list lines; only --grep "@gate(\s|$)" filters to tagged tests.
     writeFileSync(
       join(dir, "bin", "pnpm"),
       `#!/usr/bin/env bash
 case "$*" in
   *--list*)
     echo "LIST $*" >> "$LIST_CALLS"
-    if [ "${broken}" = "all" ]; then echo "Error: browserType.launch crashed"; exit 2; fi
-    if [ "${counts.all}" -eq 0 ]; then echo "Error: No tests found"; exit 1; fi
+    if [[ "$*" == *"--grep @gate(\\s|$)"* ]]; then n=${counts.gate}; g=${counts.guard}; kind=gate
+    else n=${counts.all}; g=${counts.guard}; kind=all; fi
+    if [ "$kind" = "${broken}" ]; then echo "Error: browserType.launch crashed"; exit 2; fi
+    if [ "$n" -eq 0 ]; then echo "Error: No tests found"; exit 1; fi
     echo "Listing tests:"
-    for ((i = 0; i < ${counts.guard}; i++)); do
-      echo "  [rl-a guard] › guard.setup.ts:$((i+1)):1 › guard $i @gate"
+    for ((i = 0; i < g; i++)); do
+      echo "  [rl-a guard] › rl-a/guard.setup.ts:$((i+1)):1 › guard $i"
     done
-    for ((i = 0; i < $((${counts.gate} - ${counts.guard})); i++)); do
-      echo "  [staging] › gate.spec.ts:$((i+1)):1 › gate $i @gate"
+    for ((i = 0; i < $((n - g)); i++)); do
+      echo "  [rl-a] › rl-a/spec.spec.ts:$((i+1)):1 › case $i"
     done
-    for ((i = 0; i < $((${counts.all} - ${counts.gate})); i++)); do
-      echo "  [staging] › other.spec.ts:$((i+1)):1 › other $i @gated"
-    done
-    echo "Total: ${counts.all} tests in 3 files"; exit 0;;
+    echo "Total: $n tests in 3 files"; exit 0;;
 esac
 echo "RUN $*" >> "$CALLS"
 `,
@@ -2259,20 +2260,30 @@ echo "RUN $*" >> "$CALLS"
   });
 
   it('a list that fails is an error, never zero: no fallback, nothing runs; only "No tests found" counts as zero', () => {
-    const sb = sandbox({ all: 24, gate: 9, guard: 2 }, "all");
-    try {
-      for (const env of [{}, { T19_FULL: "true" }] as Record<
-        string,
-        string
-      >[]) {
-        const { r, calls } = sb.run(env);
-        expect(r.status, JSON.stringify(env)).toBe(1);
-        expect(r.stdout).toContain("T19: could not list the tests");
-        expect(r.stdout).not.toContain("running every spec");
-        expect(calls).toBe("");
+    for (const broken of ["all", "gate"] as const) {
+      const sb = sandbox({ all: 24, gate: 9, guard: 2 }, broken);
+      try {
+        for (const env of [{}, { T19_FULL: "true" }] as Record<
+          string,
+          string
+        >[]) {
+          const { r, calls } = sb.run(env);
+          if (broken === "gate" && env.T19_FULL) {
+            expect(r.status).toBe(0);
+            continue;
+          }
+          if (broken === "all" && !env.T19_FULL) {
+            expect(r.status).toBe(0);
+            continue;
+          }
+          expect(r.status, `${broken} ${JSON.stringify(env)}`).toBe(1);
+          expect(r.stdout).toContain("T19: could not list the tests");
+          expect(r.stdout).not.toContain("running every spec");
+          expect(calls).toBe("");
+        }
+      } finally {
+        rmSync(sb.dir, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(sb.dir, { recursive: true, force: true });
     }
   });
 
