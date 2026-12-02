@@ -214,16 +214,23 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       const key = `oa-p-${app}`;
       const next = JSON.parse(live(key));
       if (app === "provisioning")
-        next.result.bindings = next.result.bindings.filter(
-          // v0.154.0 predates WELCOME_*, BUSINESS_REQUESTS_TO (open-artifacts#2404)
-          // and LOGIN_CHANGE, LOGIN_CHANGE_SLUGS (#2520) and OPTOUT_LIST (#2652).
-          (b: { name: string }) =>
-            !b.name.startsWith("WELCOME_") &&
-            b.name !== "BUSINESS_REQUESTS_TO" &&
-            b.name !== "LOGIN_CHANGE" &&
-            b.name !== "LOGIN_CHANGE_SLUGS" &&
-            b.name !== "OPTOUT_LIST",
-        );
+        next.result.bindings = next.result.bindings
+          .filter(
+            // v0.154.0 predates WELCOME_*, BUSINESS_REQUESTS_TO (open-artifacts#2404)
+            // and LOGIN_CHANGE, LOGIN_CHANGE_SLUGS (#2520) and OPTOUT_LIST (#2652).
+            (b: { name: string }) =>
+              !b.name.startsWith("WELCOME_") &&
+              b.name !== "BUSINESS_REQUESTS_TO" &&
+              b.name !== "LOGIN_CHANGE" &&
+              b.name !== "LOGIN_CHANGE_SLUGS" &&
+              b.name !== "OPTOUT_LIST",
+          )
+          // v0.154.0 predates Antigravity redirect URIs (cloud #678).
+          .map((b: { name: string; text?: string }) =>
+            b.name === "MCP_REDIRECT_URIS"
+              ? { ...b, text: "https://claude.ai/api/mcp/auth_callback" }
+              : b,
+          );
       // v0.154.0 predates PROD_BUS_ALL (open-artifacts#2325) and OAUTH_BORN_D1
       // (open-artifacts#1008): its provisioner has neither var.
       // It predates FLEET_WAKE too (cloud #264).

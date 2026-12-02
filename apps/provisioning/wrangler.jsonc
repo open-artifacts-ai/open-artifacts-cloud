@@ -14,8 +14,8 @@
 // ADMIN_IDENTITIES, the `email:sub` comma list (4.1, #1007), is a secret:
 // the deploy Environment's, put by CI on every deploy, never committed. A
 // var of the same name would conflict, so there is none here.
-// MCP_REDIRECT_URIS: exact redirect URIs besides loopback (9A.3.1); the
-// Claude.ai callback is unverified until acceptance (14.4).
+// MCP_REDIRECT_URIS: exact redirect URIs besides loopback (9A.3.1): Claude.ai
+// and Antigravity local + remote callbacks (#678).
 // SIGNUP_DAILY_CAP: the provisioner's and scheduler's cap, the same
 // placeholder, so R27's signup_cap runs with their value (9A.5).
 // ADMIN_SESSION_TTL_HOURS: staging only (168); adminSessionTtlMs ignores it
@@ -63,7 +63,7 @@
         // The sender of the approval email (#2096), the provisioner's value.
         "WELCOME_FROM": "{{WELCOME_FROM_STAGING}}",
         "BUSINESS_REQUESTS_TO": "hello@open-artifacts.com",
-        "MCP_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback",
+        "MCP_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback,https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback",
         "OIDC_AUDIENCE": "https://api.open-artifacts-staging.app",
         "OIDC_REPOSITORY": "open-artifacts-ai/open-artifacts-cloud",
         "OIDC_REPOSITORY_ID": "{{GITHUB_REPOSITORY_ID_STAGING}}",
@@ -259,7 +259,7 @@
         // The sender of the approval email (#2096), the provisioner's value.
         "WELCOME_FROM": "{{WELCOME_FROM_PROD}}",
         "BUSINESS_REQUESTS_TO": "hello@open-artifacts.com",
-        "MCP_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback"
+        "MCP_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback,https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback"
       },
       "d1_databases": [
         {

@@ -95,7 +95,8 @@ export function fakeEnv(over: Partial<Env> = {}) {
     ADMIN_IDENTITIES: "me@example.com:123",
     SIGNUPS_ENABLED: "false",
     SELF_SERVE_TIER: "trial",
-    MCP_REDIRECT_URIS: "https://claude.ai/api/mcp/auth_callback",
+    MCP_REDIRECT_URIS:
+      "https://claude.ai/api/mcp/auth_callback,https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback",
     ADMIN_SESSION_KEY: "k".repeat(32),
     ADMIN_BROKER_KEY,
     SIGNUP_BROKER_KEY,

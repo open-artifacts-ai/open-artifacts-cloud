@@ -13,6 +13,10 @@ import {
   refreshTtlFor,
 } from "../src/auth/oauth/index.js";
 import { PAGE_CSP } from "../src/auth/oauth/pages.js";
+import {
+  allowedRedirect,
+  redirectAllowlist,
+} from "../src/auth/oauth/server.js";
 import { sessionPrincipal } from "../src/auth/session.js";
 import worker from "../src/index.js";
 import { D1_LIMITS } from "../src/limits.js";
@@ -20,6 +24,8 @@ import { isRefusal } from "../src/principal.js";
 import { mintAgentToken } from "../src/services/tokens.js";
 import { ADMIN, API, ctx } from "./fakes.js";
 import {
+  ANTIGRAVITY_LOCAL,
+  ANTIGRAVITY_REMOTE,
   authorized,
   authorizeUrl,
   CLAUDE_AI,
@@ -39,6 +45,7 @@ import {
   registerRaw,
   rowOf,
   type Tokens,
+  token,
   type World,
 } from "./oauth-helpers.js";
 
@@ -191,6 +198,262 @@ describe("DCR (/oauth/register)", () => {
       expect(n?.n ?? 0).toBeGreaterThan(0);
     },
   );
+
+  it("accepts Antigravity local and remote callbacks (#678) through DCR, consent and token exchange", async () => {
+    const w = await oauthWorld();
+    const res = await registerRaw(w, {
+      client_name: "Google Antigravity",
+      redirect_uris: [ANTIGRAVITY_LOCAL, ANTIGRAVITY_REMOTE],
+      token_endpoint_auth_method: "none",
+    });
+    expect(res.status).toBe(201);
+    const { client_id } = await bodyOf(res);
+    const row = await w.db
+      .prepare("SELECT redirect_hosts FROM oauth_clients WHERE client_id = ?1")
+      .bind(client_id)
+      .first<{ redirect_hosts: string }>();
+    expect(JSON.parse(row?.redirect_hosts ?? "[]")).toEqual([
+      "antigravity.google",
+      "antigravity.google.com",
+    ]);
+
+    const { verifier, challenge } = await pkce();
+    const page = await getConsent(
+      w,
+      authorizeUrl(
+        client_id,
+        challenge,
+        "installs:read audit:read",
+        ANTIGRAVITY_LOCAL,
+      ),
+    );
+    expect(page.status).toBe(200);
+    const html = await page.clone().text();
+    expect(html).toContain(
+      'redirects to <span class="mono">antigravity.google</span>',
+    );
+    const post = await postConsent(w, page, "approve");
+    expect(post.status).toBe(302);
+    const loc = new URL(post.headers.get("location") ?? "");
+    expect(`${loc.origin}${loc.pathname}`).toBe(ANTIGRAVITY_LOCAL);
+    const code = loc.searchParams.get("code") ?? "";
+    expect(code).toBeTruthy();
+
+    // Token exchange with a mismatched redirect_uri is rejected; exact match succeeds.
+    const badEx = await token(w, {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: ANTIGRAVITY_REMOTE,
+      client_id,
+      code_verifier: verifier,
+      resource: RESOURCE,
+    });
+    expect(badEx.status).toBe(400);
+    expect((await bodyOf(badEx)).error).toBe("invalid_grant");
+
+    const okEx = await token(w, {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: ANTIGRAVITY_LOCAL,
+      client_id,
+      code_verifier: verifier,
+      resource: RESOURCE,
+    });
+    expect(okEx.status).toBe(200);
+    const tokens = (await okEx.json()) as Tokens;
+    expect(tokens.access_token).toBeTruthy();
+
+    // Remote Antigravity callback also completes consent and token exchange.
+    const remotePkce = await pkce();
+    const remotePage = await getConsent(
+      w,
+      authorizeUrl(
+        client_id,
+        remotePkce.challenge,
+        "installs:read",
+        ANTIGRAVITY_REMOTE,
+      ),
+    );
+    expect(remotePage.status).toBe(200);
+    expect(await remotePage.clone().text()).toContain(
+      'redirects to <span class="mono">antigravity.google.com</span>',
+    );
+    const remotePost = await postConsent(w, remotePage, "approve");
+    expect(remotePost.status).toBe(302);
+    const remoteLoc = new URL(remotePost.headers.get("location") ?? "");
+    expect(`${remoteLoc.origin}${remoteLoc.pathname}`).toBe(ANTIGRAVITY_REMOTE);
+    const remoteCode = remoteLoc.searchParams.get("code") ?? "";
+    expect(remoteCode).toBeTruthy();
+    const remoteEx = await token(w, {
+      grant_type: "authorization_code",
+      code: remoteCode,
+      redirect_uri: ANTIGRAVITY_REMOTE,
+      client_id,
+      code_verifier: remotePkce.verifier,
+      resource: RESOURCE,
+    });
+    expect(remoteEx.status).toBe(200);
+    expect(((await remoteEx.json()) as Tokens).access_token).toBeTruthy();
+  });
+
+  it("allowedRedirect and redirectAllowlist enforce exact canonical URIs and reject adversarial inputs (#678)", () => {
+    const allow = redirectAllowlist(
+      `${CLAUDE_AI}, ${ANTIGRAVITY_LOCAL}, ${ANTIGRAVITY_REMOTE}, ${ANTIGRAVITY_LOCAL}, http://insecure.example/cb, https://user:pass@evil.example/cb, https://evil.example/cb#frag, https://evil.example:443/cb, https://evil.example/x/../cb, not-a-url`,
+    );
+    expect(allow).toEqual([CLAUDE_AI, ANTIGRAVITY_LOCAL, ANTIGRAVITY_REMOTE]);
+
+    for (const ok of [
+      REDIRECT,
+      "http://127.0.0.1:33418",
+      "http://localhost:9/cb",
+      "http://[::1]:7/cb",
+      CLAUDE_AI,
+      ANTIGRAVITY_LOCAL,
+      ANTIGRAVITY_REMOTE,
+    ]) {
+      expect(allowedRedirect(ok, allow), ok).toBe(true);
+    }
+
+    for (const bad of [
+      "",
+      "https://antigravity.google/other",
+      "https://antigravity.google/oauth-callback/",
+      "https://antigravity.google/oauth-callback?next=https://evil.example",
+      "https://antigravity.google/oauth-callback#frag",
+      "https://antigravity.google/oauth-callback#",
+      "https://antigravity.google/x/../oauth-callback",
+      "https://antigravity.google:443/oauth-callback",
+      "HTTPS://ANTIGRAVITY.GOOGLE/oauth-callback",
+      "https://user@antigravity.google/oauth-callback",
+      "https://@antigravity.google/oauth-callback",
+      "http://antigravity.google/oauth-callback",
+      "https://antigravity.google.evil.example/oauth-callback",
+      "https://sub.antigravity.google/oauth-callback",
+      "https://antigravity.google/oauth/callback",
+      "https://antigravity.google.com/oauth-callback",
+      "https://antigravity.google.com/oauth/callback?x=1",
+      "https://antigravity.google.com/x/../oauth/callback",
+      " https://antigravity.google/oauth-callback",
+      "https://antigravity.google/oauth-callback ",
+      "https://antigravity.google/oauth-callback\r\n",
+      "https://antigravity.google/oauth-callback\t",
+      "antigravity://oauth-callback",
+      "javascript:alert(1)",
+      "http://127.0.0.1/callback",
+      "http://127.0.0.1:80/callback",
+      "http://127.0.0.1:0/callback",
+      "http://127.0.0.1:0033418/callback",
+      "HTTP://127.0.0.1:33418/callback",
+      "http://localhost/callback",
+      "http://[::1]/callback",
+      "http://user:pass@127.0.0.1:33418/callback",
+      "http://@127.0.0.1:33418/callback",
+      "http://@127.0.0.1:33418",
+      "http://127.0.0.1:33418/x/../callback",
+      "http://127.0.0.1:33418/callback#frag",
+      "http://127.0.0.1:33418/callback#",
+      "http://127.0.0.1:33418/callback\n",
+      "http://127.0.0.1.evil.example:33418/callback",
+      "http://localhost.evil.example:33418/callback",
+    ]) {
+      expect(allowedRedirect(bad, allow), bad).toBe(false);
+    }
+
+    // Even if a caller passes a non-https entry directly in `allow`, reject it.
+    expect(
+      allowedRedirect("http://evil.example/cb", ["http://evil.example/cb"]),
+    ).toBe(false);
+  });
+
+  it("authorize-time and consent POST reject portless loopback and removed allowlist URIs while allowing RFC 8252 loopback port changes (#678)", async () => {
+    const w = await oauthWorld();
+    const clientId = await register(w);
+    const { challenge } = await pkce();
+
+    // RFC 8252 §7.3: different explicit loopback port is allowed.
+    const otherPort = await getConsent(
+      w,
+      authorizeUrl(
+        clientId,
+        challenge,
+        "installs:read",
+        "http://127.0.0.1:44444/callback",
+      ),
+    );
+    expect(otherPort.status).toBe(200);
+
+    // Portless loopback must be rejected at authorize-time (no redirect), even
+    // when another parameter (response_type) is invalid and would otherwise
+    // trigger an OAuth error redirect.
+    const portlessUrl = authorizeUrl(
+      clientId,
+      challenge,
+      "installs:read",
+      "http://127.0.0.1/callback",
+    );
+    const portless = await getConsent(w, portlessUrl);
+    expect(portless.status).toBe(400);
+    expect(portless.headers.get("location")).toBeNull();
+
+    portlessUrl.searchParams.set("response_type", "token");
+    const portlessErr = await getConsent(w, portlessUrl);
+    expect(portlessErr.status).toBe(400);
+    expect(portlessErr.headers.get("location")).toBeNull();
+
+    // Removing a previously registered allowlisted URI from MCP_REDIRECT_URIS
+    // immediately blocks GET authorize and POST approve/deny for that client.
+    const reg = await registerRaw(w, {
+      client_name: "Google Antigravity",
+      redirect_uris: [ANTIGRAVITY_LOCAL],
+      token_endpoint_auth_method: "none",
+    });
+    expect(reg.status).toBe(201);
+    const { client_id: agyId } = await bodyOf(reg);
+    const narrowedWorld: World = {
+      ...w,
+      env: { ...w.env, MCP_REDIRECT_URIS: CLAUDE_AI },
+      call: (req: Request) => {
+        if (!req.headers.has("cf-connecting-ip"))
+          req.headers.set("cf-connecting-ip", w.ip);
+        return handle(req, { ...w.env, MCP_REDIRECT_URIS: CLAUDE_AI }, ctx());
+      },
+    };
+    const deniedGet = await getConsent(
+      narrowedWorld,
+      authorizeUrl(agyId, challenge, "installs:read", ANTIGRAVITY_LOCAL),
+    );
+    expect(deniedGet.status).toBe(400);
+    expect(deniedGet.headers.get("location")).toBeNull();
+
+    // Consent page rendered before MCP_REDIRECT_URIS narrowed: POST approve
+    // and POST deny after narrowing must refuse locally without minting or redirecting.
+    const pageForApprove = await getConsent(
+      w,
+      authorizeUrl(agyId, challenge, "installs:read", ANTIGRAVITY_LOCAL),
+    );
+    expect(pageForApprove.status).toBe(200);
+    const narrowedApprove = await postConsent(
+      narrowedWorld,
+      pageForApprove,
+      "approve",
+    );
+    expect(narrowedApprove.status).toBe(400);
+    expect(narrowedApprove.headers.get("location")).toBeNull();
+    const mintedAfterNarrow = await w.db
+      .prepare("SELECT count(*) AS n FROM agent_tokens WHERE client_id = ?1")
+      .bind(agyId)
+      .first<{ n: number }>();
+    expect(mintedAfterNarrow?.n ?? 0).toBe(0);
+
+    const pageForDeny = await getConsent(
+      w,
+      authorizeUrl(agyId, challenge, "installs:read", ANTIGRAVITY_LOCAL),
+    );
+    expect(pageForDeny.status).toBe(200);
+    const narrowedDeny = await postConsent(narrowedWorld, pageForDeny, "deny");
+    expect(narrowedDeny.status).toBe(400);
+    expect(narrowedDeny.headers.get("location")).toBeNull();
+  });
 
   it("10 per ipKey per UTC day; the 11th is refused; another IP is not blocked", async () => {
     const w = await oauthWorld();
