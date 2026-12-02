@@ -237,7 +237,9 @@ export interface WfpOptions {
   /**
    * open-artifacts#2652: the hosted-wide opt-out purpose key. Set (by the
    * provisioner Worker, only when its OPTOUT_LIST is "1"), every render, create
-   * and update, binds it as the install's OPTOUT_HASH_KEY secret_text; unset,
+   * and update, of an install that also holds the broker signing key binds it
+   * as the install's OPTOUT_HASH_KEY secret_text (open-artifacts#3621: without
+   * that key the install cannot sign the call, so the switch stays off); unset,
    * no install gets it. Never logged.
    */
   optoutHashKey?: string;
@@ -2043,6 +2045,7 @@ export class WfpProvisioner {
       mode: "create",
       secrets,
       assetsJwt: "dry-run",
+      broker: this.o.brokerEnabled === true,
     });
 
     if (i.installId === undefined) {
@@ -2489,6 +2492,36 @@ export class WfpProvisioner {
     }
   }
 
+  /**
+   * open-artifacts#3621: the hosted opt-out list is on only where the install
+   * can ask it. The switch makes the install call the platform's list, and
+   * that call is signed with BROKER_SIGNING_KEY (hosted-optout.ts `call()`);
+   * a direct-sign-in install (email codes, no Google) has no broker key, so
+   * with the switch on every outside share email would fail closed as
+   * skipped. Such an install gets none of the three bindings, and the switch
+   * reads as off, which is how every prod install runs today.
+   */
+  private optoutKeyFor(broker: boolean): string | undefined {
+    return broker ? this.o.optoutHashKey : undefined;
+  }
+
+  /**
+   * open-artifacts#3621: an install that renders no OPTOUT_HASH_KEY must not
+   * keep one. An update keeps every secret (keep_bindings) and verify_clean
+   * refuses a secret the render lacks, so one left by an older render is
+   * deleted here, after the upload and before verify_clean, as POSTHOG_KEY is.
+   */
+  private async dropOptoutKey(script: string, broker: boolean): Promise<void> {
+    if (this.optoutKeyFor(broker) !== undefined) return;
+    await this.hold();
+    if (
+      (await this.cf.secretList(this.target, script)).includes(
+        "OPTOUT_HASH_KEY",
+      )
+    )
+      await this.cf.secretDelete(this.target, script, "OPTOUT_HASH_KEY");
+  }
+
   private metadata(
     id: InstallId,
     m: Meta,
@@ -2501,6 +2534,8 @@ export class WfpProvisioner {
       mode: "create" | "update";
       secrets: Record<string, string>;
       assetsJwt: string;
+      /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
+      broker: boolean;
     },
   ): UploadMetadata {
     const known = Object.fromEntries(
@@ -2538,13 +2573,15 @@ export class WfpProvisioner {
       if (v !== undefined)
         meta.bindings.push({ type: "secret_text", name: k, text: v });
     }
-    // open-artifacts#2652: the hosted-wide opt-out key, on every render.
-    if (this.o.optoutHashKey !== undefined) {
-      this.sensitive.add(this.o.optoutHashKey);
+    // open-artifacts#2652: the hosted-wide opt-out key, on every render of an
+    // install that can sign the platform call (open-artifacts#3621).
+    const optoutKey = this.optoutKeyFor(r.broker);
+    if (optoutKey !== undefined) {
+      this.sensitive.add(optoutKey);
       meta.bindings.push({
         type: "secret_text",
         name: "OPTOUT_HASH_KEY",
-        text: this.o.optoutHashKey,
+        text: optoutKey,
       });
       // Its plain vars (public #2665): where the unsubscribe link lands, and
       // that the platform list is on. Hosted renders only, with the key.
@@ -2688,6 +2725,7 @@ export class WfpProvisioner {
         journal: row.do_migration_tag,
         tags,
         send,
+        broker: this.o.brokerEnabled === true,
         out,
       });
       sent = up;
@@ -2742,7 +2780,7 @@ export class WfpProvisioner {
         rec,
         broker: this.o.brokerEnabled === true,
         codes: m.sitekey !== null,
-        optout: this.o.optoutHashKey !== undefined,
+        optout: this.optoutKeyFor(this.o.brokerEnabled === true) !== undefined,
         testHooks,
         lastTag: latest,
         tag,
@@ -2833,6 +2871,8 @@ export class WfpProvisioner {
     send: Record<string, string>;
     probe?: boolean;
     onLive?: (live: string | null) => void;
+    /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
+    broker: boolean;
     /** Filled as the upload goes: the tag reached, and whether it may have landed. */
     out?: UploadOut;
   }): Promise<UploadMetadata> {
@@ -2856,6 +2896,7 @@ export class WfpProvisioner {
           mode: u.exists ? "update" : "create",
           secrets: u.send,
           assetsJwt: jwt,
+          broker: u.broker,
         },
       );
     /** Every script PUT: `maybe` is true from just before it until Cloudflare refuses it. */
@@ -2886,6 +2927,10 @@ export class WfpProvisioner {
         if ((await cf.secretList(target, u.script)).includes(POSTHOG_KEY))
           await cf.secretDelete(target, u.script, POSTHOG_KEY);
       }
+      // The same for the opt-out key an install no longer renders
+      // (open-artifacts#3621): keep_bindings keeps it, and verify_clean
+      // refuses a secret the render lacks.
+      if (u.exists) await this.dropOptoutKey(u.script, u.broker);
       // What the script now runs: the new tag when steps went, else the one sent against.
       if (u.out) u.out.reached = meta.migrations?.new_tag ?? tag;
     };
@@ -4049,6 +4094,7 @@ export class WfpProvisioner {
       mode: "update",
       secrets: {},
       assetsJwt: "dry-run",
+      broker: row.broker_kid !== null,
     });
     const raiseFloor = await this.checkFloorSeq(rel.floor);
     if (m.sitekey !== null) await this.checkWidget(m.sitekey, m.testHooks);
@@ -4097,6 +4143,7 @@ export class WfpProvisioner {
         send: {},
         probe: true,
         onLive: this.doRule(rel.template),
+        broker: row.broker_kid !== null,
         out,
       });
       uploaded = true;
@@ -4130,7 +4177,7 @@ export class WfpProvisioner {
             rec: rel.rec,
             broker: row.broker_kid !== null,
             codes: m.sitekey !== null,
-            optout: this.o.optoutHashKey !== undefined,
+            optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
             testHooks: m.testHooks,
             lastTag: tagsOf(rel.template).at(-1) ?? null,
             tag: reached,
@@ -4372,6 +4419,7 @@ export class WfpProvisioner {
         mode: "update",
         secrets: {},
         assetsJwt: "dry-run",
+        broker: row.broker_kid !== null,
       });
     let fresh: UploadMetadata;
     try {
@@ -4387,6 +4435,11 @@ export class WfpProvisioner {
       "TURNSTILE_SITE_KEY",
       // Platform-rendered (open-artifacts#2479): follows the env, not the version.
       "POSTHOG_HOST",
+      // Platform-rendered (open-artifacts#2652, #3621): the opt-out switch and
+      // its link follow the platform, so a rollback is not refused when the
+      // list is turned on or off between renders.
+      "OPTOUT_PLATFORM",
+      "OPTOUT_UNSUBSCRIBE_URL",
     ]);
     const notVars = (x: Record<string, unknown>) =>
       canonicalJson({
@@ -4484,6 +4537,7 @@ export class WfpProvisioner {
     assertOwnResource(n.script, this.env);
     await this.hold();
     await this.cf.scriptUpload(this.target, n.script, meta, mods.modules);
+    await this.dropOptoutKey(n.script, row.broker_kid !== null);
     try {
       await this.hold();
       await this.platform.putVersion(id, to, {
@@ -4502,7 +4556,7 @@ export class WfpProvisioner {
           rec: rel.rec,
           broker: row.broker_kid !== null,
           codes: p.m.sitekey !== null,
-          optout: this.o.optoutHashKey !== undefined,
+          optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
           testHooks: p.m.testHooks,
           lastTag: tagsOf(rel.template).at(-1) ?? null,
           tag: row.do_migration_tag,
@@ -4636,6 +4690,7 @@ export class WfpProvisioner {
         mode: "update",
         secrets: send,
         assetsJwt: "dry-run",
+        broker: row.broker_kid !== null,
       });
       const raiseFloor = await this.checkFloorSeq(rel.floor);
       if (m.sitekey !== null) await this.checkWidget(m.sitekey, m.testHooks);
@@ -4690,6 +4745,7 @@ export class WfpProvisioner {
           send,
           probe: true,
           onLive: this.doRule(rel.template),
+          broker: row.broker_kid !== null,
           out,
         });
         uploaded = true;
