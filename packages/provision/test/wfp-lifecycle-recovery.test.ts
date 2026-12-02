@@ -1788,6 +1788,89 @@ describe("OAuth namespace: born on d1, and its removal (#1008)", () => {
     });
   });
 
+  // open-artifacts#3621: the switch makes the install call the platform's
+  // opt-out list, and that call is signed with BROKER_SIGNING_KEY. An install
+  // without the key (direct sign-in: email codes, no Google) that got the
+  // switch anyway had every outside share email fail closed as "skipped".
+  describe("the opt-out switch needs the signing key (open-artifacts#3621)", () => {
+    const HK = "optout-hash-key-0123456789abcdefghijklmnop";
+    const bits = (s: S, id: string) => ({
+      key: s.scriptOf(id)?.secrets.get("OPTOUT_HASH_KEY"),
+      signing: s.scriptOf(id)?.secrets.get("BROKER_SIGNING_KEY"),
+      url: bindingsOf(s, id).find((b) => b.name === "OPTOUT_UNSUBSCRIBE_URL")
+        ?.text,
+      platform: bindingsOf(s, id).find((b) => b.name === "OPTOUT_PLATFORM")
+        ?.text,
+      names: bindingsOf(s, id).map((b) => b.name),
+    });
+    const url = `https://signup.${HOSTED_DOMAINS.staging.app}/unsubscribe`;
+
+    it("direct sign-in: no signing key, so no switch, no key and no link, on create or upgrade", async () => {
+      const s = setup();
+      const p = s.mk({ brokerEnabled: false, optoutHashKey: HK });
+      const a = keep(await p.create(input("optdirect", { vars: CODES })));
+      expect(bits(s, a.id).signing).toBeUndefined();
+      expect(bits(s, a.id).key).toBeUndefined();
+      expect(bits(s, a.id).platform).toBeUndefined();
+      expect(bits(s, a.id).url).toBeUndefined();
+      expect(bits(s, a.id).names.filter((n) => n.startsWith("OPTOUT"))).toEqual(
+        [],
+      );
+      expect(s.row(a.id).state).toBe("active");
+      await p.upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).names.filter((n) => n.startsWith("OPTOUT"))).toEqual(
+        [],
+      );
+      expect(s.scriptOf(a.id)?.secrets.has("OPTOUT_HASH_KEY")).toBe(false);
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("broker sign-in: the signing key, the opt-out key, the link and the switch, create and upgrade", async () => {
+      const s = setup();
+      const p = s.mk({ optoutHashKey: HK });
+      const a = keep(await p.create(input("optbroker", { vars: CODES })));
+      expect(bits(s, a.id).signing).toEqual(expect.any(String));
+      expect(bits(s, a.id).key).toBe(HK);
+      expect(bits(s, a.id).url).toBe(url);
+      expect(bits(s, a.id).platform).toBe("on");
+      expect(s.row(a.id).state).toBe("active");
+      await p.upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).key).toBe(HK);
+      expect(bits(s, a.id).url).toBe(url);
+      expect(bits(s, a.id).platform).toBe("on");
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("an install that already held the key from an older render loses it on the next one, and stays active", async () => {
+      const s = setup();
+      const p = s.mk({ brokerEnabled: false, optoutHashKey: HK });
+      const a = keep(await p.create(input("optold", { vars: CODES })));
+      // What a platform rendering the switch on every install left behind.
+      s.scriptOf(a.id)?.secrets.set("OPTOUT_HASH_KEY", HK);
+      await p.upgrade(a.id, "0.24.0");
+      expect(s.scriptOf(a.id)?.secrets.has("OPTOUT_HASH_KEY")).toBe(false);
+      expect(s.row(a.id).state).toBe("active");
+      await s.mk({ brokerEnabled: false }).rollback(a.id);
+      expect(s.scriptOf(a.id)?.secrets.has("OPTOUT_HASH_KEY")).toBe(false);
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("a rollback is not refused when the platform turns the list off between renders", async () => {
+      const s = setup();
+      const on = s.mk({ optoutHashKey: HK });
+      const a = keep(await on.create(input("optrb")));
+      await on.upgrade(a.id, "0.24.0");
+      expect(s.scriptOf(a.id)?.secrets.get("OPTOUT_HASH_KEY")).toBe(HK);
+      const r = keep(await s.mk({}).rollback(a.id));
+      expect(r.ok).toBe(true);
+      expect(s.row(a.id).state).toBe("active");
+      expect(s.scriptOf(a.id)?.secrets.has("OPTOUT_HASH_KEY")).toBe(false);
+      expect(bits(s, a.id).names.filter((n) => n.startsWith("OPTOUT"))).toEqual(
+        [],
+      );
+    });
+  });
+
   describe("the platform PostHog key (open-artifacts#2479)", () => {
     const PK = "phc_platform_key_0123456789";
     const bits = (s: S, id: string) => ({
