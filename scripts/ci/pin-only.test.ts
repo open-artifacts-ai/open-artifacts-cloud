@@ -13,8 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { BOT, PIN_FILES } from "./pin-bump-arm.ts";
 import { changedFiles, decide, type Env, type Git } from "./pin-only.ts";
+import { BOT, PIN_FILES } from "./release-gate.ts";
 
 const BASE = "a".repeat(40);
 const HEAD = "b".repeat(40);
@@ -202,7 +202,7 @@ describe("decide", () => {
     ])
       expect(decide(e, git).why).not.toMatch(/git ran/);
   });
-  it("uses the same bot and file set as pin-bump-arm", () => {
+  it("uses the same bot and file set as the release gate", () => {
     expect(BOT).toBe("open-artifacts-release[bot]");
     expect(PIN_FILES).toEqual(["PUBLIC_PIN", "SYNCED_FROM", "pnpm-lock.yaml"]);
   });

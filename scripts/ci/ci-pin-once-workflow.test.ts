@@ -243,7 +243,7 @@ describe("ci.yml pin-only gating", () => {
         const run: string = roOf(job).run;
         expect(run).toContain('git show "$BASE_SHA:scripts/ci/$f.ts"');
         expect(run).toContain(
-          "for f in pin-only pin-bump-arm pin-bump gh-retry; do",
+          "for f in pin-only release-gate pin-bump gh-retry; do",
         );
         expect(run).toContain('"$d/pin-only.ts"');
         expect(run).not.toMatch(
@@ -331,7 +331,7 @@ describe("the decision step, run as written", () => {
     mkdirSync(join(dir, "scripts/ci"), { recursive: true });
     git(dir, "init", "-q", "-b", "main");
     if (withScripts)
-      for (const f of ["pin-only", "pin-bump-arm", "pin-bump", "gh-retry"])
+      for (const f of ["pin-only", "release-gate", "pin-bump", "gh-retry"])
         copyFileSync(
           join(root, `scripts/ci/${f}.ts`),
           join(dir, `scripts/ci/${f}.ts`),
