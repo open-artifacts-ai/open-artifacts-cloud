@@ -3332,6 +3332,34 @@ describe("#1343: the canary smoke gates the rollout", () => {
     expect(await queued()).toEqual([rest]);
   });
 
+  it("a timeout never halts on its own; three ticks of it do (#685)", async () => {
+    const { canary } = await settled();
+    const t = { ok: false, kind: "timeout", check: "signin" } as const;
+    const f = fakes({ canary, smoke: [t, t, t] });
+    for (let i = 0; i < 2; i++) {
+      await fleetDue(f.env, NOW + i * 2 * MIN, f.opts);
+      expect(await halted(), `tick ${i + 1}`).toEqual([]);
+    }
+    expect(await stateKeys("fleet_smoke_timeout:")).toEqual([
+      `fleet_smoke_timeout:${TARGET}:signin`,
+    ]);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    expect(await halted()).toEqual([`fleet_halt:${TARGET}:${canary}`]);
+  });
+
+  it("a pass between timeouts clears the count (#685)", async () => {
+    const { canary, rest } = await settled();
+    const t = { ok: false, kind: "timeout", check: "read" } as const;
+    const f = fakes({ canary, smoke: [t, { ok: true, notes: [] }, t, t] });
+    await fleetDue(f.env, NOW, f.opts);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await stateKeys("fleet_smoke_timeout:")).toEqual([]);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    await fleetDue(f.env, NOW + 6 * MIN, f.opts);
+    expect(await halted()).toEqual([]);
+    expect(await queued()).toEqual([rest]);
+  });
+
   it("two transport failures in one tick's time are one", async () => {
     const { canary } = await settled();
     const t = { ok: false, kind: "transport", check: "mcp" } as const;
