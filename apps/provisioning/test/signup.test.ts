@@ -36,9 +36,9 @@ import {
   insert,
   jobId,
   resetDb,
-  seedFailedCreate,
   SIGNUP,
   SIGNUP_BROKER_KEY,
+  seedFailedCreate,
   seedInstall,
 } from "./fakes.js";
 
@@ -159,6 +159,37 @@ describe("page and assets", () => {
     expect(js.status).toBe(200);
     expect(js.headers.get("content-type")).toContain("text/javascript");
     expect((await call(e, `${SIGNUP}/app.css`)).status).toBe(200);
+    expect(e.assets).toEqual([]);
+  });
+
+  it("serves the 2x light and dark email mark PNGs (44x44) on signup.<app> (#2452)", async () => {
+    const e = fakeEnv();
+    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const readPng = async (path: string) => {
+      const r = await call(e, `${SIGNUP}${path}`);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("content-type")).toBe("image/png");
+      expect(r.headers.get("cache-control")).toBe("public, max-age=86400");
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      expect([...bytes.slice(0, 8)]).toEqual(pngSig);
+      const view = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      );
+      expect(view.getUint32(16)).toBe(44);
+      expect(view.getUint32(20)).toBe(44);
+      return bytes;
+    };
+    const light = await readPng("/email/mark-light@2x.png");
+    const dark = await readPng("/email/mark-dark@2x.png");
+    expect(
+      light.length !== dark.length || light.some((b, i) => b !== dark[i]),
+    ).toBe(true);
+    expect(
+      (await call(e, `${SIGNUP}/email/mark-light@2x.png`, { method: "HEAD" }))
+        .status,
+    ).toBe(200);
     expect(e.assets).toEqual([]);
   });
 

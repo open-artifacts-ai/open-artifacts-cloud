@@ -6,6 +6,12 @@ import {
   SENDER_NAME,
   sanitizeAddress,
 } from "./approval-email.js";
+import {
+  EMAIL_MARK_DARK_CSS,
+  EMAIL_MARK_OGSC_CSS,
+  emailBrandHeader,
+  emailOrigin,
+} from "./email-header.js";
 
 // The email a person gets when they join the private-beta waitlist (#2460).
 // Same design B as the approval email: brand row, heading, one block, footer.
@@ -85,10 +91,10 @@ export function waitlistEmail(o: {
     .oa-muted { color: #9097A1 !important; }
     .oa-rule { border-color: #2C3037 !important; }
     .oa-soft { background-color: #22262B !important; border-color: #2C3037 !important; }
-    .oa-markframe { border-color: #E9EBEE !important; }
-    .oa-markfill { background-color: #7F9CFF !important; }
+${EMAIL_MARK_DARK_CSS}
     .oa-link { color: #7F9CFF !important; }
   }
+${EMAIL_MARK_OGSC_CSS}
 </style>
 </head>
 <body class="oa-bg" style="margin:0;padding:0;background-color:#EEF0F3;">
@@ -97,10 +103,7 @@ export function waitlistEmail(o: {
   <tr><td class="oa-outer" align="center" style="padding:36px 16px;">
     <table role="presentation" class="oa-card" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;background-color:#FFFFFF;border:1px solid #BEC4CD;border-radius:10px;">
       <tr><td class="oa-pad" style="padding:28px 32px 0 32px;font-family:${FONT};">
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
-          <td valign="middle" style="padding-right:9px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td class="oa-markframe" width="18" height="18" align="center" valign="middle" style="width:18px;height:18px;border:2px solid #15181C;border-radius:6px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td class="oa-markfill" width="10" height="10" bgcolor="#2350D0" style="width:10px;height:10px;background-color:#2350D0;border-radius:2px;font-size:0;line-height:0;">&nbsp;</td></tr></table></td></tr></table></td>
-          <td class="oa-text" valign="middle" style="font-family:${FONT};font-size:15px;line-height:22px;font-weight:600;color:#15181C;">${esc(SENDER_NAME)}</td>
-        </tr></table>
+        ${emailBrandHeader({ origin: emailOrigin(o.host), font: FONT, name: SENDER_NAME })}
         <h1 class="oa-text" style="margin:22px 0 10px 0;font-family:${FONT};font-size:26px;line-height:31px;font-weight:700;letter-spacing:-0.02em;color:#15181C;">${esc(HEADLINE)}</h1>
         <p class="oa-text" style="margin:0;font-size:15px;line-height:24px;color:#15181C;">${esc(BODY)}</p>
       </td></tr>
