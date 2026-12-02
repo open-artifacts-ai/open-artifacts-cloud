@@ -89,6 +89,9 @@ const gateAnswer = (g: GateWorld = {}, path = "") => {
         : { n: 0, r: [] },
     );
   }
+  // #642/#686: only cloud-release-prod deploys prod now, so the legacy
+  // deploy-hosted-platform list is empty (its shape is still read).
+  if (wf === "deploy-hosted-platform.yml") return out({ n: 0, t: [] });
   return out(g.gateRuns ?? []);
 };
 type Rel = { tag_name: string; draft?: boolean; prerelease?: boolean };
