@@ -15,8 +15,6 @@ on:
   workflow_run:
     workflows:
       [
-        CI,
-        pr-title,
         hosted-publish,
         staging-release-chain,
         deploy-hosted-platform,
@@ -178,7 +176,6 @@ jobs:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
-          permission-pull-requests: write
       # The commit is made through the git-data API with the App token, never with
       # local git: GitHub then records the App's bot as author and committer and
       # signs it (verified), and the push needs only the App's contents write.

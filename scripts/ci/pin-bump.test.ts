@@ -230,7 +230,7 @@ describe("pin-bump.yml", () => {
     expect(w.on.push).toEqual({ branches: ["main"] });
     // a gate run on any branch: readGate counts them all (no branch filter)
     expect(w.on.workflow_run).toEqual({
-      workflows: ["CI", "pr-title", ...GATES],
+      workflows: GATES,
       types: ["completed"],
     });
     for (const j of ["prepare", "stage", "report"])
@@ -310,8 +310,9 @@ describe("pin-bump.yml", () => {
         "push",
         "workflow_run",
       ]);
+      // Only a release gate gates; CI and pr-title no longer open a PR path.
       expect(w.on.workflow_run).toEqual({
-        workflows: ["CI", "pr-title", ...GATES],
+        workflows: GATES,
         types: ["completed"],
       });
       expect(w.on.workflow_run.branches).toBeUndefined();
@@ -339,6 +340,8 @@ describe("pin-bump.yml", () => {
       expect(text).not.toContain("PIN_BUMP_DIRECT");
       expect(text).not.toContain("pin-bump-arm");
       expect(text).toContain("pin-bump.ts plan-direct");
+      // Nothing opens a PR, so no job asks the App for pull-request writes.
+      expect(text).not.toContain("permission-pull-requests");
     });
   });
 
