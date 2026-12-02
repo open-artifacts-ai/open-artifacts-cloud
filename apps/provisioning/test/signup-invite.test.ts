@@ -16,6 +16,7 @@ import {
   SIGNUP_FLOW_COOKIE,
 } from "../src/auth/signup-session.js";
 import type { Env } from "../src/env.js";
+import { approvalEmail } from "../src/signup/approval-email.js";
 import { admission, gateOf, isAllowed } from "../src/signup/gate.js";
 import { NOTE_MAX } from "../src/signup/waitlist.js";
 import {
@@ -734,6 +735,7 @@ describe("waitlistEmail render", () => {
     });
     expect(m.html).not.toContain("<script>");
     expect(m.html).toContain("&lt;script&gt;");
+    expect(m.html).not.toContain("<img");
     expect(m.to).not.toMatch(/[\r\n]/);
   });
 
@@ -741,5 +743,35 @@ describe("waitlistEmail render", () => {
     const m = msg("s.test");
     expect(m.html).toContain('href="https://open-artifacts.com/docs/setup/"');
     expect(m.html + m.text).not.toContain("—");
+  });
+
+  it("shares the real 2x light/dark mark header with the approval email (#2452)", () => {
+    const w = msg("signup.open-artifacts.app").html;
+    const a = approvalEmail({
+      from: "n@mail.test",
+      to: "ana@acme.test",
+      appDomain: "open-artifacts.app",
+      billing: false,
+    }).html;
+    expect(w.match(/<img\b/g)).toHaveLength(2);
+    expect(w).toContain(
+      'class="oa-mark-light" src="https://signup.open-artifacts.app/email/mark-light@2x.png" width="22" height="22" alt="Open Artifacts"',
+    );
+    expect(w).toContain(
+      'src="https://signup.open-artifacts.app/email/mark-dark@2x.png" width="22" height="22" alt="Open Artifacts"',
+    );
+    expect(w).not.toContain("oa-markframe");
+    expect(w).not.toContain("oa-markfill");
+    expect(w).toContain(".oa-mark-light { display: none !important; }");
+    expect(w).toContain(".oa-mark-dark { display: block !important;");
+    // Extract the brand header table from both emails: they must be identical.
+    const headerOf = (html: string) => {
+      const m = html.match(
+        /<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>[\s\S]*?<\/tr><\/table>/,
+      );
+      return m?.[0];
+    };
+    expect(headerOf(w)).toBeDefined();
+    expect(headerOf(w)).toBe(headerOf(a));
   });
 });

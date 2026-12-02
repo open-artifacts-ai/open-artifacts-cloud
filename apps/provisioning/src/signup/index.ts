@@ -2,6 +2,12 @@ import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
 import { CLIENT_JS } from "./client.js";
 import { CONTACT_HTML, CONTACT_JS } from "./contact-page.js";
+import {
+  EMAIL_MARK_DARK_PATH,
+  EMAIL_MARK_DARK_PNG,
+  EMAIL_MARK_LIGHT_PATH,
+  EMAIL_MARK_LIGHT_PNG,
+} from "./email-header.js";
 import { gateOf } from "./gate.js";
 import { CSS } from "./style.js";
 
@@ -65,6 +71,18 @@ const asset = (body: string, type: string, cache: string) =>
     },
   });
 
+const binaryAsset = (
+  body: Uint8Array<ArrayBuffer>,
+  type: string,
+  cache: string,
+) =>
+  new Response(body, {
+    headers: {
+      "content-type": type,
+      "cache-control": cache,
+    },
+  });
+
 /** The static document and assets, or null for any other path. */
 export function signupStatic(req: Request, path: string): Response | null {
   if (req.method !== "GET" && req.method !== "HEAD") return null;
@@ -73,6 +91,18 @@ export function signupStatic(req: Request, path: string): Response | null {
     return asset(CLIENT_JS, "text/javascript", "public, max-age=300");
   if (path === "/favicon.svg")
     return asset(FAVICON, "image/svg+xml", "public, max-age=86400");
+  if (path === EMAIL_MARK_LIGHT_PATH)
+    return binaryAsset(
+      EMAIL_MARK_LIGHT_PNG,
+      "image/png",
+      "public, max-age=86400",
+    );
+  if (path === EMAIL_MARK_DARK_PATH)
+    return binaryAsset(
+      EMAIL_MARK_DARK_PNG,
+      "image/png",
+      "public, max-age=86400",
+    );
   if (path === "/contact") return asset(CONTACT_HTML, "text/html", "no-store");
   if (path === "/contact.js")
     return asset(CONTACT_JS, "text/javascript", "public, max-age=300");

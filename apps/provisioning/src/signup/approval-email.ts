@@ -1,7 +1,16 @@
+import {
+  EMAIL_MARK_DARK_CSS,
+  EMAIL_MARK_OGSC_CSS,
+  emailBrandHeader,
+  esc,
+} from "./email-header.js";
+
 // The approval email of the private beta (#2096), sent when an admin approves
 // someone from the waitlist. Design B (open-artifacts#2354): brand row, "You're
 // in.", one button, the paste line, three steps, footer. Words are Product's,
 // final. The link carries no token.
+
+export { esc };
 
 export const REPLY_TO = "hello@open-artifacts.com";
 export const SENDER_NAME = "Open Artifacts";
@@ -18,14 +27,6 @@ export interface ApprovalEmail {
 }
 
 export const APPROVAL_SUBJECT = "You're in: Open Artifacts beta";
-
-export const esc = (s: string): string =>
-  s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 
 /**
  * An address we will send to: printable ASCII only (no controls, spaces or
@@ -91,7 +92,6 @@ export function approvalEmail(o: {
   const headline = "You're in.";
   const button = "Create your Open Artifacts";
   const pasteLead = "Or paste this into your browser:";
-  const pasteUrl = `https://${url.host}`;
   const footer1 = `You're getting this because you joined the Open Artifacts waitlist with ${to}.`;
   const footer2 =
     "Open Artifacts is open source. Questions? Just reply to this email.";
@@ -141,11 +141,11 @@ export function approvalEmail(o: {
     .oa-rule { border-color: #2C3037 !important; }
     .oa-soft { background-color: #22262B !important; border-color: #2C3037 !important; }
     .oa-circle { background-color: #1C1F23 !important; border-color: #3B414A !important; }
-    .oa-markframe { border-color: #E9EBEE !important; }
-    .oa-markfill { background-color: #7F9CFF !important; }
+${EMAIL_MARK_DARK_CSS}
     .oa-btn { background-color: #7F9CFF !important; }
     .oa-btn a { color: #0F1320 !important; }
   }
+${EMAIL_MARK_OGSC_CSS}
 </style>
 </head>
 <body class="oa-bg" style="margin:0;padding:0;background-color:#EEF0F3;">
@@ -154,10 +154,7 @@ export function approvalEmail(o: {
   <tr><td class="oa-outer" align="center" style="padding:36px 16px;">
     <table role="presentation" class="oa-card" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;background-color:#FFFFFF;border:1px solid #BEC4CD;border-radius:10px;">
       <tr><td class="oa-pad" style="padding:28px 32px 0 32px;font-family:${FONT};">
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
-          <td valign="middle" style="padding-right:9px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td class="oa-markframe" width="18" height="18" align="center" valign="middle" style="width:18px;height:18px;border:2px solid #15181C;border-radius:6px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td class="oa-markfill" width="10" height="10" bgcolor="#2350D0" style="width:10px;height:10px;background-color:#2350D0;border-radius:2px;font-size:0;line-height:0;">&nbsp;</td></tr></table></td></tr></table></td>
-          <td class="oa-text" valign="middle" style="font-family:${FONT};font-size:15px;line-height:22px;font-weight:600;color:#15181C;">Open Artifacts</td>
-        </tr></table>
+        ${emailBrandHeader({ origin: url.origin, font: FONT, name: SENDER_NAME })}
         <h1 class="oa-text" style="margin:22px 0 10px 0;font-family:${FONT};font-size:26px;line-height:31px;font-weight:700;letter-spacing:-0.02em;color:#15181C;">${esc(headline)}</h1>
         <p class="oa-text" style="margin:0;font-size:15px;line-height:24px;color:#15181C;">You can create your Open Artifacts now. Sign in with <b style="font-weight:600;color:inherit;text-decoration:none;">${plainAddress(to)}</b>. ${esc(freeLine)}</p>
       </td></tr>

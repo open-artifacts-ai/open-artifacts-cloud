@@ -1075,12 +1075,26 @@ describe("the approval email", () => {
     await call(env, ADMIN_P, "POST", "/waitlist/approve", { subs: ["s1"] });
     expect(m.sent[0]?.text).toContain("Your first 30 days are free.");
   });
-  it("has exactly one link, the button; no images; the address and paste line are not links", () => {
+  it("has exactly one link, the hosted 2x light/dark mark PNGs, and no autolinked address or paste line", () => {
     for (const billing of [true, false]) {
       const h = approvalEmail({ ...o, billing }).html;
       expect(h.match(/<a\b/g)).toHaveLength(1);
       expect(h.match(/href=/g)).toHaveLength(1);
-      expect(h).not.toMatch(/<img|url\(|mailto:/i);
+      expect(h).not.toMatch(/url\(|mailto:/i);
+      // Real 2x hosted mark PNGs (light and dark), never the table-cell stand-in.
+      expect(h.match(/<img\b/g)).toHaveLength(2);
+      expect(h).toContain(
+        'class="oa-mark-light" src="https://signup.open-artifacts.app/email/mark-light@2x.png" width="22" height="22" alt="Open Artifacts"',
+      );
+      expect(h).toContain(
+        'src="https://signup.open-artifacts.app/email/mark-dark@2x.png" width="22" height="22" alt="Open Artifacts"',
+      );
+      expect(h).toContain(".oa-mark-light { display: none !important; }");
+      expect(h).toContain(".oa-mark-dark { display: block !important;");
+      expect(h).not.toContain("oa-markframe");
+      expect(h).not.toContain("oa-markfill");
+      // The name stays in live text beside the mark when images are off.
+      expect(visible(h)).toContain("Open Artifacts");
       // the address is split at the @ so mail apps leave it alone
       expect(h).not.toContain("maya@acme.com");
       expect(h).toContain("<b ");
