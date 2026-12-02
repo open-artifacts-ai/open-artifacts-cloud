@@ -74,6 +74,9 @@ ALLOW=(
   scripts/ci/pin-bump.test.ts
   scripts/ci/release-gate.ts
   scripts/ci/release-gate.test.ts
+  # The manual deploy's require-newer check, split out of prod-release-chain.ts
+  # when the v1 chain went (cloud #642).
+  scripts/ci/require-newer.ts
   scripts/ci/gh-retry.ts
   scripts/ci/gh-retry.test.ts
   scripts/ci/hosted-release-alert.test.ts
