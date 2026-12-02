@@ -15,11 +15,8 @@ on:
   workflow_run:
     workflows:
       [
-        hosted-publish,
-        staging-release-chain,
         deploy-hosted-platform,
         redline-staging,
-        prod-release-chain,
         cloud-release-stage,
         cloud-release-prod,
       ]

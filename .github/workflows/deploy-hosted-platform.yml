@@ -1,5 +1,5 @@
 # Deploys one env's hosted platform Workers (docs/ops/hosted.md) from a stable
-# release tag, by hand or dispatched by prod-release-chain.yml (#1343, always
+# release tag, by hand or dispatched by a release workflow (#1343, always
 # env prod and every target): the platform D1 migrations, the auth and directory
 # brokers, the provision token's read-back, the provisioner, dispatch, the
 # scheduler, the inventory Worker, the Provisioning API and the
@@ -59,8 +59,8 @@ on:
         required: true
         default: false
         type: boolean
-      # The prod release chain's alone (prod-release-chain.yml, #1343): once
-      # this run holds the concurrency group, before anything deploys, the tag
+      # A release workflow's alone (cloud-release-prod.yml, #1343): once this
+      # run holds the concurrency group, before anything deploys, the tag
       # must be newer than the release prod's scheduler runs, so a manual
       # deploy of a newer tag that won the group is never downgraded.
       require_newer:
@@ -265,7 +265,7 @@ jobs:
           done
           cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
           mkdir "$RUNNER_TEMP/main-ci"
-          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
+          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
             cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
           done
           cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
@@ -328,7 +328,7 @@ jobs:
           set -euo pipefail
           [ "$DEPLOY_ENV" = prod ] || { echo "require_newer is for prod only"; exit 1; }
           current="$(bash "$RUNNER_TEMP/main-ci/worker-tag.sh" prod scheduler)"
-          node --experimental-strip-types "$RUNNER_TEMP/main-ci/prod-release-chain.ts" require-newer --tag "$TAG" --current "$current"
+          node --experimental-strip-types "$RUNNER_TEMP/main-ci/require-newer.ts" --tag "$TAG" --current "$current"
       # The D1 and KV ids, the sending zone's tag and the Secrets Store id, by
       # exact name on the account (exactly one each); only for the targets
       # that use them (the store for provision-token and provisioner only).

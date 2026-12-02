@@ -1939,7 +1939,7 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     expect(users).toBe(inStep.length);
   });
 
-  it("the gate and the prod chain count only runs of redline-staging.yml with event workflow_dispatch", () => {
+  it("the gate and the prod release count only runs of redline-staging.yml with event workflow_dispatch", () => {
     const gate = readFileSync(
       join(root, "scripts/ci/staging-first-gate.sh"),
       "utf8",
@@ -1947,13 +1947,10 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     expect(gate).toContain("actions/workflows/redline-staging.yml/runs?");
     expect(gate).toContain('.event == "workflow_dispatch"');
     expect(gate).not.toContain("t19-dry-run");
-    const chain = readFileSync(
-      join(root, "scripts/ci/prod-release-chain.ts"),
-      "utf8",
-    );
-    expect(chain).toContain("actions/workflows/redline-staging.yml/runs?");
-    expect(chain).toContain("event=workflow_dispatch");
-    expect(chain).not.toContain("t19-dry-run");
+    const prod = readFileSync(join(root, "scripts/ci/cloud-release.ts"), "utf8");
+    expect(prod).toContain("actions/workflows/redline-staging.yml/runs?");
+    expect(prod).toContain("event=workflow_dispatch");
+    expect(prod).not.toContain("t19-dry-run");
   });
 
   it("the swap step sits in the t19 job only, after the overlay and before install, and runs only when an input is set", () => {
@@ -2106,14 +2103,13 @@ describe("t19 gate tier", () => {
       readFileSync(join(root, ".github/workflows/t19-dry-run.yml"), "utf8"),
     );
     expect(dry.jobs.redline.with.t19_full).toBe(true);
-    // The gate and the prod chain read runs of redline-staging.yml with event
-    // workflow_dispatch: a called nightly run is neither.
+    // The gate and the two v2 release workflows read runs of redline-staging.yml
+    // with event workflow_dispatch: a called nightly run is neither.
     for (const f of [
       "scripts/ci/staging-first-gate.sh",
-      "scripts/ci/prod-release-chain.ts",
-      "scripts/ci/staging-release-chain.ts",
-      ".github/workflows/prod-release-chain.yml",
-      ".github/workflows/staging-release-chain.yml",
+      "scripts/ci/cloud-release.ts",
+      ".github/workflows/cloud-release-stage.yml",
+      ".github/workflows/cloud-release-prod.yml",
     ]) {
       const src = readFileSync(join(root, f), "utf8");
       expect(src, f).not.toContain("redline-nightly");

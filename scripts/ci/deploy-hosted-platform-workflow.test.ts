@@ -292,7 +292,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     // The constants and the id lookup are main's too, never the tag's.
     expect(use).toContain(
-      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
+      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
     );
     expect(use).toContain(
       'cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"',
@@ -1193,7 +1193,7 @@ describe("deploy-hosted-platform.yml", () => {
     });
   });
 
-  // #1343: prod-release-chain.yml dispatches this file. A called workflow
+  // #1343: a release workflow dispatches this file. A called workflow
   // resolves a secret its caller does not pass to empty even when the job's
   // Environment has it (run 42109047045), so there is no workflow_call: every
   // secret comes from the job's own Environment.
@@ -1315,8 +1315,8 @@ describe("deploy-hosted-platform.yml", () => {
     const dir = mkdtempSync(join(tmpdir(), "require-newer-"));
     mkdirSync(join(dir, "main-ci"));
     copyFileSync(
-      join(root, "scripts/ci/prod-release-chain.ts"),
-      join(dir, "main-ci/prod-release-chain.ts"),
+      join(root, "scripts/ci/require-newer.ts"),
+      join(dir, "main-ci/require-newer.ts"),
     );
     const go = (DEPLOY_ENV: string, TAG: string, current: string) => {
       writeFileSync(
@@ -1357,7 +1357,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(JSON.stringify(g)).not.toMatch(/\|\|\s*true|continue-on-error/);
     expect(g.shell).toBeUndefined();
     expect(text).toContain(
-      "worker-tag.sh prod-release-chain.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh;",
+      "worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh;",
     );
   });
 
