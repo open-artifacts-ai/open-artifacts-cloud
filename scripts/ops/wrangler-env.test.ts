@@ -35,7 +35,9 @@ describe("wrangler-env.ts", () => {
     expect(v.SIGNUPS_ENABLED).toBe("true");
     expect(v.OA_ENV).toBe("staging");
     expect(v.OIDC_REPOSITORY_ID).toBe("123456");
-    expect(v.MCP_REDIRECT_URIS).toBe("https://claude.ai/api/mcp/auth_callback");
+    expect(v.MCP_REDIRECT_URIS).toBe(
+      "https://claude.ai/api/mcp/auth_callback,https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback",
+    );
     expect(JSON.stringify(v)).not.toContain("{{");
     // Prod has no OIDC_* and needs only the cap.
     const p = committedVars(cfg("provisioning"), "prod", {

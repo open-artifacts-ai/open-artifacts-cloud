@@ -10,6 +10,9 @@ import { ADMIN, API, ctx, fakeEnv } from "./fakes.js";
 
 export const REDIRECT = "http://127.0.0.1:33418/callback";
 export const CLAUDE_AI = "https://claude.ai/api/mcp/auth_callback";
+export const ANTIGRAVITY_LOCAL = "https://antigravity.google/oauth-callback";
+export const ANTIGRAVITY_REMOTE =
+  "https://antigravity.google.com/oauth/callback";
 export const RESOURCE = `${API}/mcp`;
 export const HOUR = 3_600_000;
 
@@ -101,11 +104,12 @@ export function authorizeUrl(
   clientId: string,
   challenge: string | null,
   scope = "installs:read audit:read installs:delete installs:pii",
+  redirectUri = REDIRECT,
 ) {
   const u = new URL(`${ADMIN}/oauth/authorize`);
   u.searchParams.set("response_type", "code");
   u.searchParams.set("client_id", clientId);
-  u.searchParams.set("redirect_uri", REDIRECT);
+  u.searchParams.set("redirect_uri", redirectUri);
   u.searchParams.set("scope", scope);
   u.searchParams.set("state", "st-1");
   if (challenge !== null) {

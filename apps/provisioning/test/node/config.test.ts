@@ -198,7 +198,11 @@ describe("wrangler.jsonc", () => {
         expect(e.vars.SIGNUP_DAILY_CAP).toBe(
           `{{SIGNUP_DAILY_CAP_${env.toUpperCase()}}}`,
         );
-        expect(e.vars.MCP_REDIRECT_URIS.length).toBeGreaterThan(0);
+        expect(e.vars.MCP_REDIRECT_URIS.split(",")).toEqual([
+          "https://claude.ai/api/mcp/auth_callback",
+          "https://antigravity.google/oauth-callback",
+          "https://antigravity.google.com/oauth/callback",
+        ]);
         for (const k of OIDC)
           if (env === "staging") expect(e.vars[k]).toBeTruthy();
           else expect(e.vars[k]).toBeUndefined();

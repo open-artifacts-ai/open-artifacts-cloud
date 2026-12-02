@@ -55,29 +55,64 @@ export const refreshTtlFor = (
   now: number,
 ) => Math.min(refreshCapS(env), Math.floor((endsAt - now) / 1000));
 
-/** `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`. */
+const UNSAFE_URI_CHARS =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control chars, spaces, and fragments in redirect URIs
+  /[\u0000-\u0020\u007f-\u009f#]/;
+
+/** `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>` with non-zero port, no userinfo/fragment. */
 export const isLoopbackRedirect = (u: URL) =>
   u.protocol === "http:" &&
   ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) &&
-  u.port !== "";
+  u.port !== "" &&
+  Number(u.port) >= 1 &&
+  u.username === "" &&
+  u.password === "" &&
+  u.hash === "";
 
-/** MCP_REDIRECT_URIS (comma list), each normalized by URL parsing. */
-export const redirectAllowlist = (raw: string | undefined) =>
-  (raw ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => URL.canParse(s))
-    .map((s) => new URL(s).href);
+/** Parses one exact canonical `https:` allowlist entry (no userinfo, fragment, or control/space chars). */
+function parseAllowedHttpsUri(raw: string): string | null {
+  if (!raw || UNSAFE_URI_CHARS.test(raw) || !URL.canParse(raw)) return null;
+  const u = new URL(raw);
+  if (
+    u.protocol !== "https:" ||
+    u.username !== "" ||
+    u.password !== "" ||
+    u.hash !== "" ||
+    u.href !== raw
+  )
+    return null;
+  return u.href;
+}
+
+/** MCP_REDIRECT_URIS (comma list), keeping only exact canonical `https:` URIs. */
+export const redirectAllowlist = (raw: string | undefined): string[] => [
+  ...new Set(
+    (raw ?? "")
+      .split(",")
+      .map((s) => parseAllowedHttpsUri(s.trim()))
+      .filter((s): s is string => s !== null),
+  ),
+];
 
 /**
- * A DCR redirect URI is loopback with an explicit port, or exactly equal,
- * after URL parsing, to an allowlist entry. A host match is not enough:
- * claude.ai has many tenants and hosts user content (9A.3.1).
+ * A DCR or authorize-time redirect URI is either a canonical loopback HTTP URI
+ * with an explicit non-zero port (no userinfo, fragment, or control/space
+ * chars), or byte-for-byte equal to a canonical `https:` allowlist entry.
+ * A host match is not enough: claude.ai and antigravity.google host other
+ * paths and tenants (9A.3.1).
  */
 export function allowedRedirect(raw: unknown, allow: readonly string[]) {
-  if (typeof raw !== "string" || !URL.canParse(raw)) return false;
+  if (typeof raw !== "string" || !raw || UNSAFE_URI_CHARS.test(raw))
+    return false;
+  if (!URL.canParse(raw)) return false;
   const u = new URL(raw);
-  return isLoopbackRedirect(u) || allow.includes(u.href);
+  if (u.username !== "" || u.password !== "" || u.hash !== "") return false;
+  if (isLoopbackRedirect(u))
+    return (
+      u.href === raw ||
+      (u.pathname === "/" && u.search === "" && u.origin === raw)
+    );
+  return u.protocol === "https:" && u.href === raw && allow.includes(raw);
 }
 
 /** oauth_clients.redirect_hosts: loopback as "loopback" (8.3). */

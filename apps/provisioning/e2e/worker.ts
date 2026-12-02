@@ -102,7 +102,9 @@ export async function startWorker(
             ADMIN_IDENTITIES: text(`${EMAIL}:${SUB}`),
             SIGNUPS_ENABLED: text("false"),
             SELF_SERVE_TIER: text("trial"),
-            MCP_REDIRECT_URIS: text("https://claude.ai/api/mcp/auth_callback"),
+            MCP_REDIRECT_URIS: text(
+              "https://claude.ai/api/mcp/auth_callback,https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback",
+            ),
             ADMIN_SESSION_KEY: text(b64url(randomBytes(32))),
             ADMIN_BROKER_KEY: text("unused"),
           },

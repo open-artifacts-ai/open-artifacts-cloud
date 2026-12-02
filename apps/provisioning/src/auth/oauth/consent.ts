@@ -33,7 +33,13 @@ import {
   reauthPage,
   signinPage,
 } from "./pages.js";
-import { authServer, type GrantProps, revokeLibraryGrants } from "./server.js";
+import {
+  allowedRedirect,
+  authServer,
+  type GrantProps,
+  redirectAllowlist,
+  revokeLibraryGrants,
+} from "./server.js";
 
 // GET and POST /oauth/authorize on the admin host (design v7 9A.3.2): the
 // admin session cookie (SameSite=Strict, so a cross-site arrival gets a
@@ -115,10 +121,22 @@ function authorizeReturn(url: URL): string {
 const signInPath = (url: URL) =>
   `/auth/start?return=${encodeURIComponent(authorizeReturn(url))}`;
 
-/** parseAuthRequest/approve/deny failures: a redirect only when the library says it is safe. */
+const invalidRedirectPage = (env: Env) =>
+  messagePage(
+    chrome(env),
+    "Cannot connect this agent",
+    "Invalid redirect URI. Start connecting again from your agent.",
+    400,
+  );
+
+/** parseAuthRequest/approve/deny failures: a redirect only when the library and allowlist both say it is safe. */
 function authorizeError(env: Env, e: unknown): Response {
   if (e instanceof AuthorizationError) {
-    if (e.redirectTo)
+    if (
+      e.redirectTo &&
+      e.redirectUri &&
+      allowedRedirect(e.redirectUri, redirectAllowlist(env.MCP_REDIRECT_URIS))
+    )
       return new Response(null, {
         status: 302,
         headers: { location: e.redirectTo, "cache-control": "no-store" },
@@ -193,8 +211,16 @@ export async function showConsent(req: Request, env: Env): Promise<Response> {
     });
 
   const oauth = authServer(env).getOAuthApi(env);
+  const allowUris = redirectAllowlist(env.MCP_REDIRECT_URIS);
+  // Enforce our redirect policy before parseAuthRequest so portless loopback or
+  // removed allowlist URIs never pass the library's looser check (nor receive
+  // error redirects).
+  if (!allowedRedirect(url.searchParams.get("redirect_uri"), allowUris))
+    return invalidRedirectPage(env);
   try {
     const request = await oauth.parseAuthRequest(req);
+    if (!allowedRedirect(request.redirectUri, allowUris))
+      return invalidRedirectPage(env);
     // The library requires PKCE only for public clients (9A.3.1).
     if (!request.codeChallenge || request.codeChallengeMethod !== "S256")
       return messagePage(
@@ -305,6 +331,13 @@ async function deny(
   handle: string,
 ): Promise<Response> {
   const denied = await oauth.denyConsent(req, handle);
+  if (
+    !allowedRedirect(
+      denied.request.redirectUri,
+      redirectAllowlist(env.MCP_REDIRECT_URIS),
+    )
+  )
+    return invalidRedirectPage(env);
   const client = await oauth.lookupClient(denied.request.clientId);
   await oauthAudit(env, {
     action: "oauth.denied",
@@ -328,6 +361,13 @@ async function allow(
 ): Promise<Response> {
   const approved = await oauth.approveConsent(req, handle, { scope: scopes });
   const request = approved.request;
+  if (
+    !allowedRedirect(
+      request.redirectUri,
+      redirectAllowlist(env.MCP_REDIRECT_URIS),
+    )
+  )
+    return invalidRedirectPage(env);
   const client = await oauth.lookupClient(request.clientId);
   const clientName = client?.clientName ?? null;
   const redirect = new URL(request.redirectUri);
