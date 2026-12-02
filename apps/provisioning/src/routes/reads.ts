@@ -9,6 +9,7 @@ import {
   PAGE_LIMIT,
   PrincipalKindSchema,
   type SlugCheck,
+  signupSlugRule,
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
@@ -304,7 +305,12 @@ export async function checkSlug(a: HandlerArgs): Promise<RouteResult> {
     );
     if (r) throw new ApiError(r.code);
   }
-  const base = slugRule(slug);
+  // A person asking about a name is signing up, so their answer includes
+  // SIGNUP_RESERVED_SLUGS (open-artifacts-cloud#677); the admin, token and OIDC
+  // callers get the plain rule, so they can still ask about a brand name they
+  // intend to create.
+  const base =
+    a.principal.kind === "user" ? signupSlugRule(slug) : slugRule(slug);
   const rule =
     base === "ok" && isFixtureSlugRefused(factsOf(a.principal), a.env, slug)
       ? "reserved"

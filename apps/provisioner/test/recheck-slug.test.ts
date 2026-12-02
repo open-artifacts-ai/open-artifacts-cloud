@@ -71,4 +71,13 @@ describe("checkSlug reserved names", () => {
   it.each(["leo", "rl-a", "rl-b", "demo"])("%s stays valid", (slug) => {
     expect(checkSlug(slug)).toBe(slug);
   });
+
+  // cloud#677: the brand and internal look-alikes are reserved for SIGNUP only,
+  // so an admin-created install or a recheck of one keeps working.
+  it.each(["hq", "oa", "oa-team", "blog", "cloud", "agents", "platform"])(
+    "%s stays valid through recheck (#677)",
+    (slug) => {
+      expect(checkSlug(slug)).toBe(slug);
+    },
+  );
 });
