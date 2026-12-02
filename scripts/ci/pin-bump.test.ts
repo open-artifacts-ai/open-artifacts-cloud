@@ -19,19 +19,17 @@ import {
   landBranch,
   landBranchOf,
   lockfileSensitive,
-  openPr,
   PIN_ONLY_STEP,
   PR_ONLY_REQUIRED_CHECKS,
-  plan,
   planDirect,
   rewritePin,
   stage,
 } from "./pin-bump.ts";
 import {
-  PIN_FILES as ARM_PIN_FILES,
+  PIN_FILES as GATE_PIN_FILES,
   GATE_WORKFLOWS,
   readGate,
-} from "./pin-bump-arm.ts";
+} from "./release-gate.ts";
 
 // A faked 502 would otherwise sleep through the real backoff.
 beforeEach(() => {
@@ -47,34 +45,53 @@ tag=v0.136.1
 sha=${OLD_SHA}
 `;
 /**
- * The release pipeline gate (pin-bump-arm's readGate): which gate workflows are
+ * The release pipeline gate (release-gate.ts readGate): which gate workflows are
  * busy, the successful prod deploy titles, and the newest red-line runs. By
  * default the gate is open: nothing runs and main's pin v0.136.1 is on prod.
  */
 type GateWorld = {
   busy?: string[];
-  deployed?: string[];
+  /** A finished cloud-release-prod run for main's pin, and its prod job's success count. */
+  prod?: { run: boolean; jobs: number };
   gateRuns?: { t: string; c: string | null; a: number }[];
   fail?: boolean;
 };
-const ON_PROD = ["deploy-hosted-platform prod v0.136.1 [c1-1]"];
 const gateAnswer = (g: GateWorld = {}, path = "") => {
-  const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
-  if (!m) return undefined;
-  if (g.fail) return { code: 1, stdout: "", stderr: "HTTP 404" };
-  const [, wf, status] = m;
+  // `fail` is a gate read that 404s, not every call.
+  if (g.fail && path.includes("/actions/"))
+    return { code: 1, stdout: "", stderr: "HTTP 404" };
   const out = (v: unknown) => ({
     code: 0,
     stdout: JSON.stringify(v),
     stderr: "",
   });
+  // The cloud prod run's own job list; CI runs' job lists are the caller's.
+  if (path.includes("actions/runs/501/jobs"))
+    return { code: 0, stdout: `${g.prod?.jobs ?? 1}\n`, stderr: "" };
+  const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
+  if (!m) return undefined;
+  const [, wf, status] = m;
   if (status === "queued" || status === "in_progress")
     return out((g.busy ?? []).includes(wf ?? "") ? 1 : 0);
-  if (status === "success") {
-    if (wf === "cloud-release-prod.yml") return out({ n: 0, r: [] });
-    const t = g.deployed ?? ON_PROD;
-    return out({ n: t.length, t });
+  if (status === "success" && wf === "cloud-release-prod.yml") {
+    const run = g.prod?.run ?? true;
+    return out(
+      run
+        ? {
+            n: 1,
+            r: [
+              {
+                id: 501,
+                t: "cloud-release-prod redline-staging v0.136.1",
+              },
+            ],
+          }
+        : { n: 0, r: [] },
+    );
   }
+  // #642/#686: only cloud-release-prod deploys prod now, so the legacy
+  // deploy-hosted-platform list is empty (its shape is still read).
+  if (wf === "deploy-hosted-platform.yml") return out({ n: 0, t: [] });
   return out(g.gateRuns ?? []);
 };
 type Rel = { tag_name: string; draft?: boolean; prerelease?: boolean };
@@ -149,276 +166,11 @@ const world = (o: {
   };
   return { exec, calls };
 };
-const go = (o: Parameters<typeof world>[0], pin = PIN) =>
-  plan({ exec: world(o).exec, repo: REPO, publicRepo: PUB, pin });
-
 describe("compareTags", () => {
   it("compares numbers, not strings", () => {
     expect(compareTags("v0.136.10", "v0.136.9")).toBeGreaterThan(0);
     expect(compareTags("v1.0.0", "v0.999.999")).toBeGreaterThan(0);
     expect(compareTags("v0.136.1", "v0.136.1")).toBe(0);
-  });
-});
-
-describe("plan", () => {
-  it("bumps to the newest release and resolves its sha", async () => {
-    expect(go({})).toMatchObject({
-      bump: true,
-      tag: "v0.137.0",
-      sha: NEW_SHA,
-    });
-  });
-
-  it("takes the highest version, whatever order the API lists them", () => {
-    const r = go({
-      releases: [rel("v0.136.9"), rel("v0.136.10"), rel("v0.136.2")],
-    });
-    expect(r).toMatchObject({ bump: true, tag: "v0.136.10" });
-  });
-
-  it("does nothing when the pin is the newest, or ahead", () => {
-    expect(go({ releases: [rel("v0.136.1")] })).toMatchObject({ bump: false });
-    expect(go({ releases: [rel("v0.135.0")] })).toMatchObject({ bump: false });
-  });
-
-  it("ignores drafts, prereleases and odd tags", () => {
-    const r = go({
-      releases: [
-        rel("v0.138.0", { draft: true }),
-        rel("v0.139.0", { prerelease: true }),
-        rel("v0.140.0-rc1"),
-        rel("nightly"),
-        rel("v0.137.0"),
-      ],
-    });
-    expect(r).toMatchObject({ bump: true, tag: "v0.137.0" });
-  });
-
-  it("never opens a second PR for the exact candidate", () => {
-    const { exec, calls } = world({
-      open: [
-        {
-          number: 3,
-          headRefName: "pin-bump/v0.137.0",
-          url: "u3",
-        },
-      ],
-    });
-    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN });
-    expect(r.bump).toBe(false);
-    expect(r.why).toContain("u3");
-    expect(calls.some((c) => c[1] === "create")).toBe(false);
-  });
-
-  it("an open PR from another branch is not a pin-bump PR", () => {
-    expect(
-      go({
-        open: [
-          {
-            number: 3,
-            headRefName: "feature/x",
-            url: "u",
-          },
-        ],
-      }),
-    ).toMatchObject({ bump: true });
-  });
-
-  it("only an open same-repository candidate blocks a new PR", () => {
-    const candidate = {
-      number: 4,
-      headRefName: branchOf("v0.137.0"),
-      url: "u4",
-    };
-    for (const other of [
-      { state: "closed" },
-      { repository: "fork/open-artifacts-cloud" },
-    ]) {
-      expect(go({ open: [{ ...candidate, ...other }] }).bump).toBe(true);
-    }
-  });
-
-  it("an API error, no release or a bad sha throws, never a quiet skip", () => {
-    expect(() => go({ failApi: "/releases?" })).toThrow("502");
-    expect(() => go({ failApi: "/pulls?" })).toThrow("502");
-    expect(() => go({ failApi: "/commits/" })).toThrow("502");
-    expect(() => go({ releases: [] })).toThrow("no stable");
-    expect(() => go({ sha: "main" })).toThrow("not a full sha");
-  });
-
-  it("a broken PUBLIC_PIN throws", () => {
-    expect(() => go({}, "sha=abc\n")).toThrow("no tag=");
-    expect(() => go({}, "tag=latest\nsha=x\n")).toThrow("isn't vX.Y.Z");
-  });
-});
-
-// The push trigger (cloud #264): the bump for v0.136.1 just merged, so PUBLIC_PIN
-// on main is v0.136.1 and no pin-bump PR is open. A release that waited behind it
-// is bumped now; with nothing newer the run writes nothing.
-describe("plan again once a pin lands on main", () => {
-  const writes = (calls: string[][]) =>
-    calls.filter(
-      (c) =>
-        (c[0] === "pr" && ["create", "close", "merge"].includes(c[1] ?? "")) ||
-        c.includes("POST") ||
-        c.includes("PATCH"),
-    );
-
-  it("a newer release than the new pin exists, so bump", () => {
-    const { exec, calls } = world({
-      releases: [rel("v0.137.0"), rel("v0.136.1")],
-    });
-    expect(plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN })).toMatchObject(
-      {
-        bump: true,
-        tag: "v0.137.0",
-        sha: NEW_SHA,
-        why: "v0.136.1 -> v0.137.0",
-      },
-    );
-    expect(writes(calls)).toEqual([]);
-  });
-
-  it("nothing newer, so do nothing, and read no PR for a tag", () => {
-    const { exec, calls } = world({
-      releases: [rel("v0.136.1"), rel("v0.136.0")],
-    });
-    const r = plan({ exec, repo: REPO, publicRepo: PUB, pin: PIN });
-    expect(r).toMatchObject({ bump: false });
-    expect(r.why).toContain("v0.136.1 is the newest release");
-    expect(calls.some((c) => c[1]?.includes("/pulls?"))).toBe(false);
-    expect(calls.some((c) => c[1]?.includes("/commits/"))).toBe(false);
-    expect(writes(calls)).toEqual([]);
-  });
-
-  it("is idempotent: once the newer bump is open, a second run does nothing", () => {
-    const open = [
-      {
-        number: 9,
-        headRefName: branchOf("v0.137.0"),
-        url: "u9",
-      },
-    ];
-    const r = go({ open });
-    expect(r).toMatchObject({ bump: false, tag: "v0.137.0" });
-    expect(r.why).toContain("u9");
-  });
-
-  it("direct mode decides the same way", () => {
-    const run = (releases: Rel[]) =>
-      planDirect({
-        exec: world({ releases }).exec,
-        repo: REPO,
-        publicRepo: PUB,
-        pin: PIN,
-      });
-    expect(run([rel("v0.137.0"), rel("v0.136.1")])).toMatchObject({
-      bump: true,
-      tag: "v0.137.0",
-    });
-    expect(run([rel("v0.136.1"), rel("v0.136.0")])).toMatchObject({
-      bump: false,
-    });
-  });
-});
-
-describe("superseded pin #585", () => {
-  const original = {
-    number: 585,
-    headRefName: branchOf("v0.286.0"),
-    url: "u585",
-  };
-  const pin = PIN.replace("v0.136.1", "v0.286.0");
-  it.each(["v0.286.3", "v0.286.4", "v0.286.5"])(
-    "opens %s with the original PR still open",
-    (tag) => {
-      const sha = "7d70301f14605dc957fa061a9da53aa9c8e22429";
-      const snapshot = {
-        open: [original],
-        currentPin: pin,
-        releases: [rel(tag)],
-        sha,
-      };
-      expect(go(snapshot, pin)).toMatchObject({ bump: true, tag, sha });
-      const opts = {
-        repo: REPO,
-        publicRepo: PUB,
-        tag,
-        sha,
-        branch: branchOf(tag),
-      };
-      const w = world(snapshot);
-      expect(openPr({ ...opts, exec: w.exec }).action).toBe("opened");
-      expect(w.calls.some((c) => c[1] === "close")).toBe(false);
-      expect(
-        openPr({
-          ...opts,
-          exec: world({
-            ...snapshot,
-            open: [
-              original,
-              { number: 599, headRefName: branchOf(tag), url: "u599" },
-            ],
-          }).exec,
-        }).action,
-      ).toBe("left");
-      expect(
-        openPr({
-          ...opts,
-          exec: world({ ...snapshot, currentPin: pin.replace("v0.286.0", tag) })
-            .exec,
-        }).action,
-      ).toBe("left");
-    },
-  );
-  it("rechecks a main advance during open and a moved candidate branch", () => {
-    const w = world({
-      open: [original],
-      currentPin: pin,
-      releases: [rel("v0.286.5")],
-    });
-    const tag = "v0.286.5";
-    const opts = {
-      repo: REPO,
-      publicRepo: PUB,
-      tag,
-      sha: NEW_SHA,
-      branch: branchOf(tag),
-    };
-    let reads = 0;
-    const advanced: Exec = (cmd, args) => {
-      if (
-        args.some((a) => a.includes("contents/PUBLIC_PIN?ref=main")) &&
-        ++reads === 2
-      )
-        return { code: 0, stdout: pin.replace("v0.286.0", tag), stderr: "" };
-      return w.exec(cmd, args);
-    };
-    expect(openPr({ ...opts, exec: advanced }).action).toBe("left");
-    const moved: Exec = (cmd, args) =>
-      args.some((a) => a.includes("git/ref/heads/"))
-        ? { code: 0, stdout: "a".repeat(40), stderr: "" }
-        : w.exec(cmd, args);
-    expect(() =>
-      openPr({ ...opts, expectedHead: "b".repeat(40), exec: moved }),
-    ).toThrow("branch changed");
-    expect(w.calls.some((c) => c[1] === "close" || c[1] === "create")).toBe(
-      false,
-    );
-  });
-  it("ignores an older candidate even while a release gate is busy", () => {
-    const w = world({
-      open: [original],
-      releases: [rel("v0.286.5")],
-      gate: { busy: ["redline-staging.yml"] },
-    });
-    expect(
-      plan({ exec: w.exec, repo: REPO, publicRepo: PUB, pin: PIN }).bump,
-    ).toBe(true);
-    expect(w.calls.every((c) => c[0] === "api")).toBe(true);
-    expect(w.calls.some((c) => c[1]?.includes("/actions/workflows/"))).toBe(
-      false,
-    );
   });
 });
 
@@ -456,52 +208,6 @@ describe("rewritePin", () => {
   });
 });
 
-describe("openPr", () => {
-  const base = {
-    repo: REPO,
-    publicRepo: PUB,
-    tag: "v0.137.0",
-    sha: NEW_SHA,
-    branch: branchOf("v0.137.0"),
-  };
-
-  it("opens one PR into main from the bump branch, and never arms it", () => {
-    const { exec, calls } = world({});
-    expect(openPr({ ...base, exec })).toEqual({
-      action: "opened",
-      url: "https://github.com/x/y/pull/9",
-    });
-    const create = calls.find((c) => c[0] === "pr" && c[1] === "create") ?? [];
-    expect(create).toContain("--base");
-    expect(create[create.indexOf("--base") + 1]).toBe("main");
-    expect(create[create.indexOf("--head") + 1]).toBe("pin-bump/v0.137.0");
-    expect(create).toContain("chore(pin): bump PUBLIC_PIN to v0.137.0");
-    expect(calls.some((c) => c.includes("merge") || c.includes("--auto"))).toBe(
-      false,
-    );
-  });
-
-  it("a PR that appeared since the plan is left, not duplicated", () => {
-    const { exec, calls } = world({
-      open: [
-        {
-          number: 8,
-          headRefName: "pin-bump/v0.137.0",
-          url: "u8",
-        },
-      ],
-    });
-    expect(openPr({ ...base, exec })).toEqual({ action: "left", url: "u8" });
-    expect(calls.some((c) => c[1] === "create")).toBe(false);
-  });
-
-  it("a gh failure throws", () => {
-    expect(() =>
-      openPr({ ...base, exec: world({ failApi: "/pulls?" }).exec }),
-    ).toThrow("502");
-  });
-});
-
 describe("pin-bump.yml", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
   const text = readFileSync(
@@ -533,29 +239,17 @@ describe("pin-bump.yml", () => {
       "workflow_dispatch",
       "push",
       "workflow_run",
-      "pull_request_target",
     ]);
-    expect(w.on.pull_request_target).toEqual({
-      branches: ["main"],
-      types: [
-        "opened",
-        "reopened",
-        "synchronize",
-        "enqueued",
-        "dequeued",
-        "closed",
-      ],
-    });
     expect(w.on.schedule).toBeUndefined();
     expect(text).not.toMatch(/\bcron:/);
     // a pin PR merging, or land moving main, changes PUBLIC_PIN on main
     expect(w.on.push).toEqual({ branches: ["main"] });
     // a gate run on any branch: readGate counts them all (no branch filter)
     expect(w.on.workflow_run).toEqual({
-      workflows: ["CI", "pr-title", ...GATES],
+      workflows: GATES,
       types: ["completed"],
     });
-    for (const j of ["prepare", "open", "report"])
+    for (const j of ["prepare", "stage", "report"])
       expect(jobs[j].if).toContain(MAIN);
     // the event's fields are read only in `if`s, never in a step
     for (const j of Object.keys(jobs))
@@ -604,840 +298,73 @@ describe("pin-bump.yml", () => {
     }
   });
 
-  describe("which jobs run, by event (cloud #264)", () => {
-    const CLOUD = "open-artifacts-ai/open-artifacts-cloud";
-    type Ev = {
-      event: string;
-      repo?: string;
-      ref?: string;
-      direct?: string;
-      bump?: string;
-      maintain?: string;
-      blockers?: string;
-      /** workflow_run: the run that ended, and its branch */
-      wf?: string;
-      branch?: string;
-      /** report: which of prepare and land ran */
-      ran?: { prepare: string; land: string };
-    };
-    // A GitHub expression is plain JS once its contexts and functions are bound.
-    const evaluate = (expr: string, o: Ev): unknown =>
-      new Function(
-        "github",
-        "vars",
-        "needs",
-        "always",
-        "startsWith",
-        "format",
-        `return ${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")};`,
-      )(
-        {
-          event_name: o.event,
-          head_ref: o.branch ?? "",
-          repository: o.repo ?? CLOUD,
-          ref: o.ref ?? "refs/heads/main",
-          run_id: 42,
-          event: {
-            workflow_run: { name: o.wf ?? "", head_branch: o.branch ?? "" },
-          },
-        },
-        { PIN_BUMP_DIRECT: o.direct ?? "" },
-        {
-          prepare: {
-            outputs: {
-              bump: o.bump ?? "true",
-              maintain: o.maintain ?? "false",
-              blockers: o.blockers ?? "[]",
-            },
-            result: o.ran?.prepare ?? "success",
-          },
-          land: { result: o.ran?.land ?? "success" },
-        },
-        () => true,
-        (a: string, b: string) => a.startsWith(b),
-        (f: string, ...a: unknown[]) =>
-          f.replace(/\{(\d+)\}/g, (_, i) => String(a[Number(i)])),
-      );
-    // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-    type Wf = { name: string; on: any; jobs: any; concurrency: any };
-    const BUMP: Wf = w;
-    const LAND: Wf = lw;
-    // Whether the workflow runs at all for this event (its `on:` filters).
-    const triggers = (wf: Wf, o: Ev): boolean => {
-      if (o.event === "workflow_dispatch") return "workflow_dispatch" in wf.on;
-      if (o.event === "push") return "push" in wf.on;
-      if (o.event === "pull_request_target")
-        return "pull_request_target" in wf.on;
-      const r = wf.on.workflow_run;
-      if (!r || !r.workflows.includes(o.wf)) return false;
-      if (!r.branches) return true;
-      return r.branches.some((b: string) =>
-        b.endsWith("/**")
-          ? (o.branch ?? "").startsWith(b.slice(0, -2))
-          : b === o.branch,
-      );
-    };
-    const runsIn = (wf: Wf, j: string, o: Ev): boolean =>
-      triggers(wf, o) &&
-      (!wf.jobs[j].needs ||
-        j === "report" ||
-        Boolean(evaluate(String(wf.jobs.prepare.if), o))) &&
-      Boolean(evaluate(String(wf.jobs[j].if), o));
-    // report's `if` reads which of prepare and land ran, so bind those first
-    const jobsIn = (wf: Wf, o: Ev): string[] => {
-      const ran = Object.keys(wf.jobs)
-        .filter((j) => j !== "report")
-        .filter((j) => runsIn(wf, j, o));
-      const r = {
-        prepare: ran.includes("prepare") ? "success" : "skipped",
-        land: ran.includes("land") ? "success" : "skipped",
-      };
-      return runsIn(wf, "report", { ...o, ran: r }) ? [...ran, "report"] : ran;
-    };
-    const jobsFor = (o: Ev) => jobsIn(BUMP, o);
-    const landFor = (o: Ev) => jobsIn(LAND, o);
-    const groupIn = (wf: Wf, o: Ev) =>
-      evaluate(String(wf.concurrency.group), o);
-    const group = (o: Ev) => groupIn(BUMP, o);
-    const gateEnd = (wf: string, direct = "on") => ({
-      event: "workflow_run",
-      wf,
-      branch: "main",
-      direct,
-    });
-    const ciOnPin = (direct = "on"): Ev => ({
-      event: "workflow_run",
-      wf: "CI",
-      branch: "pin-land/v1.2.3",
-      direct,
+  describe("which jobs run, by event", () => {
+    const MAIN = "github.ref == 'refs/heads/main'";
+
+    it("is prepare, stage and report: no PR path and no arming (cloud #643)", () => {
+      expect(Object.keys(jobs)).toEqual(["prepare", "stage", "report"]);
+      expect(jobs.stage.needs).toBe("prepare");
+      expect(jobs.report.needs).toEqual(["prepare", "stage"]);
+      for (const j of Object.keys(jobs)) expect(jobs[j].if).toContain(MAIN);
+      // nothing to queue or arm: the staged commit is decided by CI and landed
+      // by pin-land.yml
+      expect(text).not.toMatch(/gh pr (create|merge|ready)/);
+      expect(text).not.toContain("auto-merge");
+      expect(text).not.toContain("merge_queue");
     });
 
-    it("a pin landing on main plans again at once, the same as a release dispatch", () => {
-      for (const direct of ["", "on"]) {
-        expect(jobsFor({ event: "push", direct })).toEqual(
-          jobsFor({ event: "workflow_dispatch", direct }),
+    it("stages only when the plan found a newer release", () => {
+      for (const st of stepsOf("stage"))
+        expect(st.if ?? "steps.plan.outputs.bump == 'true'").toContain(
+          "steps.plan.outputs.bump == 'true'",
         );
-        expect(jobsFor({ event: "push", direct })).toEqual([
-          "prepare",
-          "open",
-          "report",
-        ]);
-      }
-      // nothing newer: prepare's plan says no bump, and open does not run
-      expect(jobsFor({ event: "push", bump: "false" })).toEqual([
-        "prepare",
-        "report",
+    });
+
+    it("wakes on a dispatch, on a main push, and when a release gate ends", () => {
+      expect(Object.keys(w.on)).toEqual([
+        "workflow_dispatch",
+        "push",
+        "workflow_run",
       ]);
-    });
-
-    it("the lander never runs on the push, in direct mode or not (#481)", () => {
-      for (const direct of ["", "on"]) {
-        expect(triggers(LAND, { event: "push", direct })).toBe(false);
-        expect(landFor({ event: "push", direct })).toEqual([]);
-      }
-      expect(landFor({ event: "workflow_dispatch", direct: "on" })).toEqual([
-        "land",
-        "report",
-      ]);
-      // not direct: a dispatch of the lander does nothing
-      expect(landFor({ event: "workflow_dispatch" })).toEqual([]);
-    });
-
-    it("after CI on a staged pin, only the lander runs (direct mode)", () => {
-      expect(landFor(ciOnPin())).toEqual(["land", "report"]);
-      expect(triggers(BUMP, ciOnPin())).toBe(true);
-      expect(jobsFor(ciOnPin())).toEqual([]);
-      // not direct: nothing runs, and report does not close the blocker issue
-      expect(landFor(ciOnPin(""))).toEqual([]);
-    });
-
-    it("a gate completion replans both modes and wakes the direct lander", () => {
-      for (const wf of GATES) {
-        expect(jobsFor(gateEnd(wf))).toEqual(["prepare", "open", "report"]);
-        expect(jobsFor({ ...gateEnd(wf), bump: "false" })).toEqual([
-          "prepare",
-          "report",
-        ]);
-        expect(landFor(gateEnd(wf))).toEqual(["land", "report"]);
-        // The PR path rechecks exhausted pins when the gate opens.
-        expect(jobsFor(gateEnd(wf, ""))).toEqual(["prepare", "open", "report"]);
-        expect(landFor(gateEnd(wf, ""))).toEqual([]);
-      }
-    });
-
-    it("a gate run ending off main wakes the plan and the lander too: the gate counts it, so its end may open the gate", () => {
-      for (const wf of GATES)
-        for (const branch of ["rehearsal/v0.251.0", "feature", "main"]) {
-          const o = { ...gateEnd(wf), branch };
-          expect(jobsFor(o), `${wf} on ${branch}`).toEqual([
-            "prepare",
-            "open",
-            "report",
-          ]);
-          expect(landFor(o), `${wf} on ${branch}`).toEqual(["land", "report"]);
-          expect(group(o)).toBe("pin-bump");
-          expect(groupIn(LAND, o)).toBe("pin-land");
-          // Only the direct lander depends on the mode.
-          expect(jobsFor({ ...o, direct: "" })).toEqual([
-            "prepare",
-            "open",
-            "report",
-          ]);
-          expect(landFor({ ...o, direct: "" })).toEqual([]);
-        }
-      // the branch is never trusted: the jobs read no event field in a step
-      // (tested above), run main's checkout, and the plan and land decide
-      // from readGate, which counts every branch's runs
-      expect(String(jobs.prepare.if)).not.toContain("head_branch == 'main'");
-      expect(String(landJobs.land.if)).not.toContain("head_branch == 'main'");
-    });
-
-    it("readGate counts queued and running gate runs on every branch, so every one it counts must wake the plan and the lander", () => {
-      const calls: string[] = [];
-      const gate = readGate(
-        (_cmd, args) => {
-          const a = args.join(" ");
-          calls.push(a);
-          // one redline-staging run, off main, in progress
-          if (
-            a.includes("/runs?status=in_progress") &&
-            a.includes("redline-staging.yml")
-          )
-            return { code: 0, stdout: "1\n", stderr: "" };
-          if (a.includes("/runs?status=")) {
-            if (a.includes("--jq .total_count"))
-              return { code: 0, stdout: "0\n", stderr: "" };
-            if (a.includes("cloud-release-prod.yml"))
-              return { code: 0, stdout: '{"n":0,"r":[]}', stderr: "" };
-            if (a.includes("display_title | select"))
-              return { code: 0, stdout: '{"n":0,"t":[]}', stderr: "" };
-            return { code: 0, stdout: "[]", stderr: "" };
-          }
-          return { code: 1, stdout: "", stderr: `unexpected ${a}` };
-        },
-        "o/r",
-        "tag=v1.2.3\nsha=" + "a".repeat(40) + "\n",
-      );
-      expect(gate.busy).toEqual(["redline-staging.yml"]);
-      const counts = calls.filter((c) => c.includes("--jq .total_count"));
-      expect(counts).toHaveLength(GATE_WORKFLOWS.length * 2);
-      // no branch filter in the counts: a run on any branch holds the gate
-      for (const c of counts) expect(c).not.toMatch(/[?&]branch=/);
-      // and every gate workflow wakes both, on any branch
-      for (const f of GATE_WORKFLOWS) {
-        const wf = f.replace(/\.yml$/, "");
-        expect(w.on.workflow_run.workflows).toContain(wf);
-        expect(lw.on.workflow_run.workflows).toContain(wf);
-      }
+      // Only a release gate gates; CI and pr-title no longer open a PR path.
+      expect(w.on.workflow_run).toEqual({
+        workflows: GATES,
+        types: ["completed"],
+      });
       expect(w.on.workflow_run.branches).toBeUndefined();
+      expect(lw.on.workflow_run).toEqual({
+        workflows: ["CI", ...GATES],
+        types: ["completed"],
+      });
       expect(lw.on.workflow_run.branches).toBeUndefined();
+      // the event's fields are read only in `if`s, never in a step
+      for (const j of Object.keys(jobs))
+        for (const st of stepsOf(j))
+          expect(JSON.stringify(st)).not.toContain("github.event");
+      // one group per kind of work, and a run never replaces another
+      for (const j of Object.keys(landJobs))
+        for (const st of landSteps(j))
+          expect(JSON.stringify(st)).not.toContain("github.event");
+      expect(String(w.concurrency.group)).toContain("'pin-bump'");
+      expect(String(lw.concurrency.group)).toContain("'pin-land'");
+      for (const c of [w.concurrency, lw.concurrency])
+        expect(c["cancel-in-progress"]).toBe(false);
     });
 
-    it("CI ending on main or an unrelated branch starts no pin work", () => {
-      for (const direct of ["", "on"])
-        for (const branch of ["main", "feature"]) {
-          const ci = { event: "workflow_run", wf: "CI", branch, direct };
-          expect(jobsFor(ci)).toEqual([]);
-          expect(landFor(ci)).toEqual([]);
-          expect(groupIn(LAND, ci)).toBe("pin-land-idle-42");
-        }
+    it("no mode switch is left in the workflow", () => {
+      // PIN_BUMP_DIRECT only gates the lander now; direct is the only plan
+      expect(text).not.toContain("PIN_BUMP_DIRECT");
+      expect(text).not.toContain("pin-bump-arm");
+      expect(text).toContain("pin-bump.ts plan-direct");
+      // Nothing opens a PR, so no job asks the App for pull-request writes.
+      expect(text).not.toContain("permission-pull-requests");
     });
-
-    it("reconciles pin PR events and completed candidate or queue checks on trusted main", () => {
-      for (const wf of ["CI", "pr-title"])
-        for (const branch of ["pin-bump/v1.2.3", "gh-readonly-queue/main/pr-9"])
-          expect(
-            jobsFor({
-              event: "workflow_run",
-              wf,
-              branch,
-              bump: "false",
-              maintain: "true",
-            }),
-          ).toEqual(["prepare", "reconcile", "report"]);
-      expect(
-        jobsFor({
-          event: "pull_request_target",
-          branch: "pin-bump/v1.2.3",
-          maintain: "true",
-        }),
-      ).toEqual(["prepare", "open", "reconcile", "report"]);
-      expect(
-        jobsFor({
-          event: "pull_request_target",
-          branch: "feature",
-          maintain: "true",
-        }),
-      ).toEqual([]);
-    });
-
-    // Every event either workflow may see, in both modes.
-    const eventsIn = (direct: string): Ev[] => [
-      { event: "push", direct },
-      { event: "workflow_dispatch", direct },
-      ciOnPin(direct),
-      { event: "workflow_run", wf: "CI", branch: "main", direct },
-      ...GATES.map((wf) => gateEnd(wf, direct)),
-      { ...gateEnd("prod-release-chain", direct), branch: "feature" },
-      { ...gateEnd("redline-staging", direct), branch: "rehearsal/v0.251.0" },
-      { event: "workflow_run", wf: "CI", branch: "feature", direct },
-    ];
-    // PIN_BUMP_DIRECT is one repo variable: two events in a row see the same mode.
-    const MODES = ["", "on"];
-    const EVENTS: Ev[] = MODES.flatMap(eventsIn);
-
-    it("a run with work takes its workflow's one group; an event no job takes gets its own, so it never replaces a pending run", () => {
-      for (const [wf, shared, idle] of [
-        [BUMP, "pin-bump", "pin-idle-42"],
-        [LAND, "pin-land", "pin-land-idle-42"],
-      ] as const)
-        for (const o of EVENTS.filter((e) => triggers(wf, e))) {
-          const work = jobsIn(wf, o).length > 0;
-          if (work) expect(groupIn(wf, o), JSON.stringify(o)).toBe(shared);
-          else if (groupIn(wf, o) === shared)
-            // only a lander dispatch outside direct mode: no work, and every
-            // other run in the group has none either
-            expect(o).toEqual({ event: "workflow_dispatch", direct: "" });
-          else expect(groupIn(wf, o)).toBe(idle);
-        }
-      expect(groupIn(BUMP, { event: "push" })).not.toBe(
-        groupIn(LAND, ciOnPin()),
-      );
-    });
-
-    // GitHub keeps one pending run per concurrency group: a newer event in the
-    // group replaces it (cancel-in-progress false cancels the pending one, not
-    // the running one). Replaying that slot must never drop an event's work.
-    const pendingSlot = (wf: Wf, shared: string, events: Ev[]) => {
-      let pending: Ev | undefined;
-      for (const e of events)
-        if (triggers(wf, e) && groupIn(wf, e) === shared) pending = e;
-      return pending;
-    };
-    // All the work one event starts, across both workflows.
-    const work = (o: Ev) => [
-      ...jobsIn(BUMP, o).map((j) => `pin-bump:${j}`),
-      ...jobsIn(LAND, o).map((j) => `pin-land:${j}`),
-    ];
-
-    it("a release dispatch followed by a pin-land CI event: the release is still planned and opened, and the pin landed (direct mode)", () => {
-      const dispatch: Ev = { event: "workflow_dispatch", direct: "on" };
-      const ci: Ev = { ...ciOnPin(), branch: "pin-land/v1.2.2" };
-      // the CI event never takes the dispatch's pending slot
-      expect(pendingSlot(BUMP, "pin-bump", [dispatch, ci])).toBe(dispatch);
-      expect(jobsFor(dispatch)).toEqual(["prepare", "open", "report"]);
-      // and the lander's slot holds the CI event
-      expect(pendingSlot(LAND, "pin-land", [dispatch, ci])).toBe(ci);
-      expect(landFor(ci)).toEqual(["land", "report"]);
-    });
-
-    it("whichever event replaces another in a group does every job the replaced one would there, and no event crosses groups", () => {
-      for (const [wf, shared] of [
-        [BUMP, "pin-bump"],
-        [LAND, "pin-land"],
-      ] as const) {
-        for (const direct of MODES) {
-          const inGroup = eventsIn(direct).filter(
-            (o) => triggers(wf, o) && groupIn(wf, o) === shared,
-          );
-          // outside direct mode the lander's group holds only a dispatch, with no work
-          expect(inGroup.length).toBeGreaterThanOrEqual(
-            wf === LAND && direct === "" ? 1 : 2,
-          );
-          for (const first of inGroup)
-            for (const later of inGroup) {
-              const survivor = pendingSlot(wf, shared, [first, later]) as Ev;
-              expect(survivor).toBe(later);
-              const msg = `${wf.name}: ${JSON.stringify(first)} then ${JSON.stringify(later)}`;
-              for (const j of jobsIn(wf, first))
-                expect(jobsIn(wf, survivor), msg).toContain(j);
-            }
-        }
-      }
-      // each group holds one kind of work: plan/open there, land here
-      for (const o of EVENTS) {
-        for (const j of jobsIn(BUMP, o))
-          expect(["prepare", "open", "report"]).toContain(j);
-        for (const j of jobsIn(LAND, o))
-          expect(["land", "report"]).toContain(j);
-      }
-      // and no event's work is lost: every one with work keeps a pending slot
-      // in each workflow it has work in, whatever event comes after it
-      for (const direct of MODES)
-        for (const first of eventsIn(direct))
-          for (const later of eventsIn(direct)) {
-            const kept = [
-              ...(jobsIn(BUMP, first).length
-                ? jobsIn(
-                    BUMP,
-                    pendingSlot(BUMP, "pin-bump", [first, later]) as Ev,
-                  ).map((j) => `pin-bump:${j}`)
-                : []),
-              ...(jobsIn(LAND, first).length
-                ? jobsIn(
-                    LAND,
-                    pendingSlot(LAND, "pin-land", [first, later]) as Ev,
-                  ).map((j) => `pin-land:${j}`)
-                : []),
-            ];
-            for (const j of work(first))
-              expect(
-                kept,
-                `${JSON.stringify(first)} then ${JSON.stringify(later)}`,
-              ).toContain(j);
-          }
-    });
-
-    it("never runs on a fork or another branch, whatever the event", () => {
-      const events: Ev[] = [
-        { event: "push" },
-        { event: "workflow_dispatch" },
-        ciOnPin(),
-        gateEnd("prod-release-chain"),
-      ];
-      for (const e of events) {
-        for (const o of [
-          { ...e, repo: "someone/open-artifacts-cloud", direct: "on" },
-          { ...e, ref: "refs/heads/feature", direct: "on" },
-        ]) {
-          expect(jobsFor(o)).toEqual([]);
-          expect(landFor(o)).toEqual([]);
-        }
-      }
-    });
-  });
-
-  it("isolates recovery from pin creation", () => {
-    expect(Object.keys(jobs)).toEqual([
-      "prepare",
-      "open",
-      "reconcile",
-      "report",
-    ]);
-    expect(jobs.open.needs).toBe("prepare");
-    expect(step("prepare", "inspect").if).toBe("vars.PIN_BUMP_DIRECT != 'on'");
-    expect(jobs.reconcile.needs).toBe("prepare");
-    expect(stepsOf("report")[1].env.BLOCKERS).toBe(
-      "${{ needs.reconcile.outputs.blockers }}",
-    );
-    expect(jobs.report.needs).toEqual(["prepare", "open", "reconcile"]);
-  });
-
-  it("grants nothing wide, one run at a time", () => {
-    expect(w.permissions).toEqual({});
-    // Read the release gates and candidate checks. Only the release App writes.
-    for (const j of [jobs.prepare, jobs.open, jobs.reconcile])
-      expect(j.permissions).toEqual({
-        contents: "read",
-        actions: "read",
-        "pull-requests": "read",
-        checks: "read",
-        statuses: "read",
-      });
-    expect(jobs.report.permissions).toEqual({ issues: "write" });
-    // actions read: land reads ci.yml's push run and its jobs (cloud #264).
-    expect(landJobs.report.permissions).toEqual({ issues: "write" });
-    expect(landJobs.land.permissions).toEqual({
-      contents: "read",
-      actions: "read",
-      checks: "read",
-      statuses: "read",
-    });
-    // the group itself is tested by event above
-    expect(w.concurrency["cancel-in-progress"]).toBe(false);
-  });
-
-  it("pins every third-party action by full SHA", () => {
-    const uses = Object.values(jobs)
-      // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-      .flatMap((j: any) => j.steps)
-      .map((s: Step) => s.uses)
-      .filter(Boolean) as string[];
-    expect(uses.length).toBeGreaterThan(8);
-    for (const u of uses) expect(u).toMatch(/@[0-9a-f]{40}( |$)/);
-  });
-
-  it("prepare holds no secret and no token that can write", () => {
-    const j = JSON.stringify(jobs.prepare);
-    expect(j).not.toContain("secrets.");
-    expect(j).not.toContain("create-github-app-token");
-    expect(j).not.toContain("id-token");
-    expect(j).not.toContain("steps.app");
-    expect(jobs.prepare.environment).toBeUndefined();
-    expect(jobs.prepare.permissions.contents).toBe("read");
-  });
-
-  it("prepare sends out only the lockfile (no surfaces regeneration)", () => {
-    const ups = stepsOf("prepare").filter((s) =>
-      s.uses?.startsWith("actions/upload-artifact@"),
-    );
-    expect(ups).toHaveLength(1);
-    expect(ups[0].with.path).toMatch(/\/pnpm-lock\.yaml$/);
-    expect(ups[0].with.name).toBe(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      "pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}",
-    );
-    expect(JSON.stringify(jobs.prepare)).not.toContain("redline-regen");
-  });
-
-  it("open never checks out or runs the public tree, and never installs", () => {
-    const open = stepsOf("open");
-    for (const s of open) {
-      expect(s.with?.repository).toBeUndefined();
-      expect(s.uses ?? "").not.toMatch(/pnpm\/action-setup/);
-      expect(s.run ?? "").not.toMatch(
-        /(^|\s)(pnpm|npm|npx|yarn) |overlay\.sh|public\//,
-      );
-      expect(s.working_directory ?? s["working-directory"] ?? "").not.toMatch(
-        /public/,
-      );
-    }
-    expect(JSON.stringify(jobs.open)).not.toContain("path: public");
-    // main's own checkout only
-    const co = open.filter((s) => s.uses?.startsWith("actions/checkout@"));
-    expect(co).toHaveLength(1);
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(co[0].with.ref).toBe("refs/heads/main");
-  });
-
-  it("open plans again and accepts only its lockfile for the base, public SHA and tag", () => {
-    const open = stepsOf("open");
-    const names = open.map((s) => s.id ?? s.name ?? s.uses);
-    expect(names.indexOf("plan")).toBeGreaterThan(-1);
-    const dls = open.filter((s) =>
-      s.uses?.startsWith("actions/download-artifact@"),
-    );
-    expect(dls).toHaveLength(1);
-    const dl = dls[0];
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(dl.with.name).toBe(
-      "pin-bump-lock-${{ steps.base.outputs.commit }}-${{ steps.plan.outputs.sha }}-${{ steps.plan.outputs.tag }}",
-    );
-    expect(JSON.stringify(jobs.open)).not.toContain("redline-regen");
-    // the token is minted only after the lockfile is in place
-    const at = (f: (s: Step) => boolean) => open.findIndex(f);
-    const iApp = at((s) => s.id === "app");
-    expect(iApp).toBeGreaterThan(at((s) => s === dl));
-    expect(iApp).toBeGreaterThan(
-      at((s) => s.name === "Take the lockfile as data"),
-    );
-    expect(iApp).toBeGreaterThan(at((s) => s.id === "plan"));
-    expect(iApp).toBeGreaterThan(at((s) => s.name === "Move the pin files"));
-    const take = open.find((s) => s.name === "Take the lockfile as data");
-    expect(take.run).toContain("-L");
-    expect(take.run).toContain("10000000");
-  });
-
-  it("holds the open job when the checked-out main, public tag or public commit moved after prepare", () => {
-    const bin = mkdtempSync(join(tmpdir(), "pin-plan-"));
-    writeFileSync(
-      join(bin, "git"),
-      `#!/bin/sh
-printf "%s\\n" "$CURRENT_BASE"
-`,
-      { mode: 0o755 },
-    );
-    writeFileSync(
-      join(bin, "node"),
-      `#!/bin/sh
-printf "bump=true\\ntag=%s\\nsha=%s\\n" "$CURRENT_TAG" "$CURRENT_SHA"
-`,
-      { mode: 0o755 },
-    );
-    const env = {
-      PATH: bin + ":" + process.env.PATH,
-      CURRENT_BASE: OLD_SHA,
-      PREPARED_BASE: OLD_SHA,
-      CURRENT_TAG: "v1.2.3",
-      PREPARED_TAG: "v1.2.3",
-      CURRENT_SHA: NEW_SHA,
-      PREPARED_SHA: NEW_SHA,
-      MODE: "plan",
-      GITHUB_REPOSITORY: REPO,
-    };
-    for (const change of [
-      {},
-      { CURRENT_BASE: NEW_SHA },
-      { CURRENT_TAG: "v1.2.4" },
-      { CURRENT_SHA: OLD_SHA },
-    ]) {
-      const output = join(bin, "output");
-      writeFileSync(output, "");
-      const r = spawnSync("bash", ["-c", step("open", "plan").run], {
-        encoding: "utf8",
-        env: { ...env, ...change, GITHUB_OUTPUT: output },
-      });
-      expect(r.status, r.stderr).toBe(0);
-      expect(readFileSync(output, "utf8")).toContain(
-        Object.keys(change).length ? "bump=false" : "bump=true",
-      );
-    }
-  });
-
-  it("writes only with the release App's token, scoped to contents and PRs", () => {
-    const app = step("open", "app");
-    expect(app.uses).toMatch(/^actions\/create-github-app-token@[0-9a-f]{40}/);
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(app.with["app-id"]).toBe("${{ secrets.RELEASE_APP_ID }}");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    const key = "${{ secrets.RELEASE_APP_PRIVATE_KEY }}";
-    expect(app.with["private-key"]).toBe(key);
-    expect(app.with["permission-contents"]).toBe("write");
-    expect(app.with["permission-pull-requests"]).toBe("write");
-    for (const j of ["prepare", "open"]) {
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(step(j, "plan").env.GH_TOKEN).toBe("${{ github.token }}");
-    }
-    expect(JSON.stringify(jobs.report)).not.toContain("secrets.");
-  });
-
-  it("commits through the git-data API with the App token, not local git", () => {
-    const c = step("open", "commit");
-    const push = stepsOf("open").find((s) => s.name === "Push the branch");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(c.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(push.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(c.env.BASE).toBe("${{ steps.base.outputs.commit }}");
-    for (const call of ["git/blobs", "git/trees", "git/commits"])
-      expect(c.run).toContain(call);
-    expect(c.run).toContain('echo "commit=$commit" >> "$GITHUB_OUTPUT"');
-    expect(c.run).not.toContain("git/refs");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(push.env.COMMIT).toBe("${{ steps.commit.outputs.commit }}");
-    for (const call of ["git/matching-refs/heads/$BRANCH", "git/refs"])
-      expect(push.run).toContain(call);
-    // Only the pin files and the lockfile, as regular files, on top of the main
-    // sha the job checked out.
-    expect(c.run).toContain(
-      "for f in PUBLIC_PIN SYNCED_FROM pnpm-lock.yaml; do",
-    );
-    expect(c.run).toContain('mode: "100644"');
-    expect(c.run).toContain("parents: [$p]");
-    // No author or committer is set, so GitHub records the App and signs it.
-    expect(c.run).not.toMatch(/author|committer/);
-    // Reuse a matching branch or create one.
-    expect(push.run).not.toContain("force=true");
-    expect(push.run).toContain("-X POST");
-    for (const r of [c.run, push.run])
-      expect(r).not.toMatch(/\bgit (commit|push|config|switch|add)\b/);
-    expect(text).not.toMatch(/github-actions\[bot\]|x-access-token/);
-    const names = stepsOf("open").map((s) => s.name ?? s.id);
-    expect(names.indexOf(c.name)).toBeGreaterThan(
-      names.indexOf("Take the lockfile as data"),
-    );
-    expect(names.indexOf(c.name)).toBeLessThan(names.indexOf(push.name));
-    expect(names.indexOf(push.name)).toBeLessThan(
-      names.indexOf("Open the PR (never armed)"),
-    );
-  });
-
-  describe("direct mode (PIN_BUMP_DIRECT, cloud #264)", () => {
-    // A step's `if` or a MODE expression is plain JS once its contexts are bound.
-    const evalExpr = (expr: string, direct: string | null) =>
-      new Function(
-        "vars",
-        "steps",
-        `return ${String(expr)
-          .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
-          .replaceAll("vars.PIN_BUMP_DIRECT", "vars.direct")};`,
-      )(
-        { direct },
-        {
-          plan: { outputs: { bump: "true" } },
-          push: { outputs: { head: NEW_SHA } },
-        },
-      );
-    const runs = (direct: string | null) =>
-      stepsOf("open")
-        .filter((s) => !s.if || evalExpr(s.if, direct))
-        .map((s) => s.id ?? s.name ?? s.uses);
-    const STAGE = "Stage the pin for CI (direct mode)";
-
-    it("unset (or not exactly on), the plan is today's PR mode", () => {
-      for (const v of [null, "", "off", "ON"]) {
-        for (const j of ["prepare", "open"])
-          expect(evalExpr(step(j, "plan").env.MODE, v)).toBe("plan");
-      }
-      expect(landJobs.land.if).toContain("vars.PIN_BUMP_DIRECT == 'on'");
-    });
-
-    it("the PR mode pushes the branch and opens the PR, and stages nothing", () => {
-      const names = runs(null);
-      expect(names).toContain("commit");
-      expect(names).toContain("push");
-      expect(names).toContain("Open the PR (never armed)");
-      expect(names).not.toContain(STAGE);
-      const push = stepsOf("open").find((s) => s.name === "Push the branch");
-      const pr = stepsOf("open").find(
-        (s) => s.name === "Open the PR (never armed)",
-      );
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(push.env.BRANCH).toBe("${{ steps.plan.outputs.branch }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(pr.env.BRANCH).toBe("${{ steps.plan.outputs.branch }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(pr.env.PIN_HEAD).toBe("${{ steps.push.outputs.head }}");
-    });
-
-    it("the direct mode stages on pin-land and never pushes a PR branch, opens a PR or moves main", () => {
-      const names = runs("on");
-      expect(names).toContain("commit");
-      expect(names).not.toContain("push");
-      expect(names).not.toContain("Open the PR (never armed)");
-      expect(names).toContain(STAGE);
-      for (const j of ["prepare", "open"])
-        expect(evalExpr(step(j, "plan").env.MODE, "on")).toBe("plan-direct");
-      expect(JSON.stringify(jobs.open)).not.toContain("pin-bump.ts land");
-    });
-
-    it("stages with the App token, after the commit, with the plan's tag and sha", () => {
-      const open = stepsOf("open");
-      const l = open.find((s) => s.name === STAGE);
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.BASE).toBe("${{ steps.base.outputs.commit }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.COMMIT).toBe("${{ steps.commit.outputs.commit }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.TAG).toBe("${{ steps.plan.outputs.tag }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.SHA).toBe("${{ steps.plan.outputs.sha }}");
-      expect(l.run).toBe(
-        'node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo "$GITHUB_REPOSITORY" --base "$BASE" --commit "$COMMIT" --tag "$TAG" --sha "$SHA"',
-      );
-      expect(open.indexOf(l)).toBeGreaterThan(
-        open.findIndex((s) => s.id === "commit"),
-      );
-    });
-
-    it("land reads with the job token, writes with a contents-only App token, from main's checkout", () => {
-      const steps = landSteps("land");
-      const app = steps.find((s) => s.id === "app");
-      expect(app.with["permission-contents"]).toBe("write");
-      expect(app.with["permission-pull-requests"]).toBeUndefined();
-      const l = steps.find((s) => s.run?.includes("pin-bump.ts land"));
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.READ_TOKEN).toBe("${{ github.token }}");
-      const co = steps.filter((s) => s.uses?.startsWith("actions/checkout@"));
-      expect(co).toHaveLength(1);
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(co[0].with.ref).toBe("${{ github.sha }}");
-      // Its own App in its own Environment: the bypass actor on main, never the release App.
-      expect(landJobs.land.environment).toBe("pin-land");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(app.with["app-id"]).toBe("${{ secrets.PIN_LAND_APP_ID }}");
-      expect(app.with["private-key"]).toBe(
-        // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-        "${{ secrets.PIN_LAND_APP_PRIVATE_KEY }}",
-      );
-      expect(JSON.stringify(landJobs.land)).not.toContain("RELEASE_APP_");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-      expect(l.env.LAND_BOT).toBe("${{ steps.app.outputs.app-slug }}[bot]");
-    });
-
-    it("only trusted open, recovery and land jobs see the App token", () => {
-      // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-      const tokened = (js: any) =>
-        Object.entries(js)
-          .filter(([, j]) =>
-            // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-            JSON.stringify((j as any).steps).includes(
-              "steps.app.outputs.token",
-            ),
-          )
-          .map(([k]) => k);
-      expect(tokened(jobs)).toEqual(["open", "reconcile"]);
-      expect(jobs.reconcile.environment).toBe("release-app");
-      expect(stepsOf("reconcile")[0].with?.ref).toBe("refs/heads/main");
-      expect(tokened(landJobs)).toEqual(["land"]);
-      expect(jobs.open.environment).toBe("release-app");
-    });
-
-    it("CI runs in full on a push to pin-land/*, with the commit's parent as the port-check base", () => {
-      // In the overlay tree ci.yml is public's; this repo's sits at ../private
-      // (as in ci-pin-once-workflow.test.ts). This repo's is the one with the
-      // overlay-action job.
-      const ci = parse(
-        [
-          join(root, "../private/.github/workflows/ci.yml"),
-          join(root, ".github/workflows/ci.yml"),
-        ]
-          .filter((f) => existsSync(f))
-          .map((f) => readFileSync(f, "utf8"))
-          .find((t) => /^ {2}overlay-action:$/m.test(t)) as string,
-      );
-      expect(ci.on.push.branches).toContain("pin-land/**");
-      const synced = ci.jobs["overlay-pin"].steps.find(
-        // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-        (s: any) => s.id === "synced",
-      );
-      expect(synced.run).toContain('[[ "$REF" == refs/heads/pin-land/* ]]');
-      expect(synced.run).toContain("repos/$REPO/commits/$GITHUB_SHA");
-      // land reads the short path off this step: it runs only when pin_only is true.
-      for (const name of [
-        "overlay-pin",
-        "overlay-typecheck",
-        "overlay-shard",
-        "lint",
-        "e2e",
-      ]) {
-        const short = ci.jobs[name].steps.find(
-          // biome-ignore lint/suspicious/noExplicitAny: workflow YAML is untyped
-          (s: any) => s.name === PIN_ONLY_STEP,
-        );
-        // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-        expect(short.if).toBe("${{ steps.ro.outputs.pin_only == 'true' }}");
-      }
-    });
-  });
-
-  it("never arms or merges", () => {
-    expect(text).not.toMatch(
-      /gh pr merge|--auto(?![-\w])|--admin|auto-merge|enablePullRequestAutoMerge/,
-    );
-    expect(
-      readFileSync(join(root, "scripts/ci/pin-bump.ts"), "utf8"),
-    ).not.toMatch(/"merge"|--auto(?![-\w])|--admin/);
-  });
-
-  it("after the plan, prepare's and open's steps run only when it says bump", () => {
-    for (const j of ["prepare", "open"]) {
-      const steps = stepsOf(j);
-      const i = steps.findIndex((s) => s.id === "plan");
-      for (const s of steps.slice(i + 1)) {
-        if (s.name === "Open the PR (never armed)")
-          expect(s.if).toContain("steps.push.outputs.head != ''");
-        else expect(s.if).toContain("steps.plan.outputs.bump == 'true'");
-      }
-    }
-    expect(jobs.open.if).toContain("needs.prepare.outputs.bump == 'true'");
-  });
-
-  it("prepare checks out only the pinned sha of public, with no stored credentials", () => {
-    const pub = stepsOf("prepare").find(
-      (s) => s.with?.repository === "open-artifacts-ai/open-artifacts",
-    );
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(pub.with.ref).toBe("${{ steps.plan.outputs.sha }}");
-    expect(pub.with["persist-credentials"]).toBe(false);
-    for (const j of ["prepare", "open"])
-      for (const s of stepsOf(j).filter((s) =>
-        s.uses?.startsWith("actions/checkout@"),
-      ))
-        expect(s.with["persist-credentials"]).toBe(false);
   });
 
   describe("report", () => {
     const rep = stepsOf("report");
     it("has no checkout and no action, and runs whatever the others did", () => {
-      expect(rep).toHaveLength(2);
-      expect(rep[1].run).toContain("Hosted release blocked: pin $TAG");
-      expect(rep[1].run.trim()).toMatch(/exit 1$/);
+      expect(rep).toHaveLength(1);
       expect(rep[0].uses).toBeUndefined();
       expect(jobs.report.if).toContain("always()");
       // a job past its timeout is reported as cancelled: report must still run
@@ -1449,27 +376,27 @@ printf "bump=true\\ntag=%s\\nsha=%s\\n" "$CURRENT_TAG" "$CURRENT_SHA"
       (r: Step) =>
       (
         prepare: string,
-        open: string,
+        stage: string,
         land = "skipped",
         reconcile = "skipped",
       ) => {
         const expr = String(r.env.RESULT)
           .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
           .replaceAll("needs.prepare.result", "prepare")
-          .replaceAll("needs.open.result", "open")
+          .replaceAll("needs.stage.result", "stage")
           .replaceAll("needs.land.result", "land")
           .replaceAll("needs.reconcile.result", "reconcile");
         return new Function(
           "prepare",
-          "open",
+          "stage",
           "land",
           "reconcile",
           `return ${expr};`,
-        )(prepare, open, land, reconcile);
+        )(prepare, stage, land, reconcile);
       };
     const result = resultOf(rep[0]);
 
-    it("anything but success is red; an open skipped for no bump is green", () => {
+    it("anything but success is red; a stage skipped for no bump is green", () => {
       expect(result("success", "success")).toBe("success");
       expect(result("success", "skipped")).toBe("success");
       expect(result("success", "failure")).toBe("failure");
@@ -1477,12 +404,9 @@ printf "bump=true\\ntag=%s\\nsha=%s\\n" "$CURRENT_TAG" "$CURRENT_SHA"
       expect(result("failure", "skipped")).toBe("failure");
       // a prepare past its timeout is reported cancelled, so it files an issue
       expect(result("cancelled", "skipped")).toBe("failure");
-      for (const outcome of ["failure", "cancelled"])
-        expect(result("success", "skipped", "skipped", outcome)).toBe(
-          "failure",
-        );
       // land is pin-land.yml's: it never colours this report
       expect(rep[0].env.RESULT).not.toContain("needs.land");
+      expect(rep[0].env.RESULT).not.toContain("needs.reconcile");
     });
 
     it("pin-land.yml's report: a staged pin that cannot land is red, under its own title", () => {
@@ -1532,45 +456,6 @@ esac
       expect(r.status, r.stderr).toBe(0);
       return readFileSync(log, "utf8").trim().split("\n");
     };
-
-    it("creates or reopens one exact blocker and fails the run both times", () => {
-      const tag = "v0.286.0";
-      const job =
-        "https://github.com/" +
-        REPO +
-        "/actions/runs/46246936352/job/141296087526";
-      for (const issues of [
-        [],
-        [
-          {
-            number: 31,
-            title: "Hosted release blocked: pin " + tag,
-            state: "closed",
-          },
-        ],
-      ]) {
-        writeFileSync(log, "");
-        const result = spawnSync("bash", ["-c", rep[1].run], {
-          encoding: "utf8",
-          env: {
-            PATH: bin + ":" + process.env.PATH,
-            GITHUB_REPOSITORY: REPO,
-            BLOCKERS: JSON.stringify([
-              { tag, evidence: `Failing job: ${job}` },
-            ]),
-            FAKE_ISSUES: JSON.stringify(issues),
-          },
-        });
-        expect(result.status, result.stderr).toBe(1);
-        const writes = readFileSync(log, "utf8").trim().split("\n").slice(1);
-        expect(writes).toHaveLength(1);
-        expect(writes[0]).toContain(
-          issues.length ? "issues/31 -f state=open" : "issue create",
-        );
-        expect(writes[0]).toContain(job);
-        expect(writes[0]).not.toContain("@");
-      }
-    });
 
     it("red opens one blocker issue titled 'pin-bump failed' with the run URL", () => {
       const calls = run("failure", { FAKE_LABELS: "blocker\nbug" });
@@ -1669,9 +554,9 @@ describe("planDirect", () => {
   it("never reads the release pipeline gate (#643)", () => {
     const worlds: GateWorld[] = [
       { busy: ["redline-staging.yml"] },
-      { deployed: ["deploy-hosted-platform prod v0.136.0 [c1-1]"] },
+      { prod: { run: false, jobs: 0 } },
       {
-        deployed: [],
+        prod: { run: false, jobs: 0 },
         gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 1 }],
       },
       // A gate that cannot even be read cannot stall the plan.
@@ -2178,7 +1063,7 @@ describe("direct mode: stage, landBranch, land", () => {
 
     it.each([
       [
-        "a surfaces-port file (pin-bump-arm leaves that for a person)",
+        "a surfaces-port file (a person ports it)",
         {
           files: [
             mod("PUBLIC_PIN"),
@@ -2210,10 +1095,10 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(writes(w.calls)).toHaveLength(0);
     });
 
-    describe("the release pipeline gate (pin-bump-arm's gateRefusal)", () => {
+    describe("the release pipeline gate (release-gate.ts gateRefusal)", () => {
       it.each([
-        ["a gate workflow is busy", { busy: ["prod-release-chain.yml"] }],
-        ["main's pin is not on prod yet", { deployed: [] }],
+        ["a gate workflow is busy", { busy: ["cloud-release-prod.yml"] }],
+        ["main's pin is not on prod yet", { prod: { run: false, jobs: 0 } }],
       ] as [string, GateWorld][])(
         "waits when %s, green or not, and writes nothing",
         (_n, gate) => {
@@ -2228,7 +1113,7 @@ describe("direct mode: stage, landBranch, land", () => {
       it("a moved main is not rebuilt while the gate is shut", () => {
         const w = landWorld({
           mains: [MAIN2],
-          gate: { busy: ["hosted-publish.yml"] },
+          gate: { busy: ["cloud-release-stage.yml"] },
         });
         expect(w.one()).toMatchObject({ action: "waiting" });
         expect(writes(w.calls)).toHaveLength(0);
@@ -2237,7 +1122,7 @@ describe("direct mode: stage, landBranch, land", () => {
       it("main's pin rejected after its retry (#449) lands", () => {
         const w = landWorld({
           gate: {
-            deployed: [],
+            prod: { run: false, jobs: 0 },
             gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 2 }],
           },
         });
@@ -2419,8 +1304,8 @@ describe("direct mode: stage, landBranch, land", () => {
     });
   });
 
-  it("lands only the files pin-bump-arm arms without a person", () => {
-    expect(DIRECT_FILES).toEqual(ARM_PIN_FILES);
+  it("lands only the files a pin-only bump may touch", () => {
+    expect(DIRECT_FILES).toEqual(GATE_PIN_FILES);
   });
 });
 

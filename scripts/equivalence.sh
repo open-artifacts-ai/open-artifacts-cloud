@@ -75,8 +75,8 @@ ALLOW=(
   scripts/ci/bus-pin-build.test.ts
   scripts/ci/pin-bump.ts
   scripts/ci/pin-bump.test.ts
-  scripts/ci/pin-bump-arm.ts
-  scripts/ci/pin-bump-arm.test.ts
+  scripts/ci/release-gate.ts
+  scripts/ci/release-gate.test.ts
   scripts/ci/gh-retry.ts
   scripts/ci/gh-retry.test.ts
   scripts/ci/hosted-release-alert.test.ts

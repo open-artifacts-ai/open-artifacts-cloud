@@ -40,7 +40,7 @@ describe("gh retry", () => {
     expect(s.calls()).toBe(1);
   });
 
-  it("GraphQL's 502 wording is transient too (pin-bump-arm, 11-25)", () => {
+  it("GraphQL's 502 wording is transient too (pin-land, 11-25)", () => {
     const s = script([
       fail('non-200 OK status code: 502 Bad Gateway body: "<html>502</html>"'),
       ok("fine"),
