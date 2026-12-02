@@ -400,13 +400,16 @@ export const VERIFY_CLEAN_REFUSED_BINDING_TYPES = Object.freeze([
  * value nobody holds (#1008).
  */
 /**
- * The install's web push pair (open-artifacts#2775), as the server reads it:
- * the P-256 public key as an uncompressed point and the private scalar, both
- * base64url. Minted once at create and never rotated: a new pair silently
- * breaks every browser that turned notifications on. Optional to verify_clean
- * until backfillPushKeys has run on every install made before this.
+ * The browser push pair hosted used to mint per install (open-artifacts#2775).
+ * Since #3024 the server derives the pair from SESSION_SECRET and ignores these
+ * names, and nothing creates them any more (#3024 step 7). Installs made before
+ * that still carry them, so verify_clean tolerates them (OPTIONAL_SECRETS);
+ * they are removed in step 8, once every install has dropped them.
  */
-export const PUSH_SECRETS = ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY"] as const;
+export const LEGACY_PUSH_SECRETS = [
+  "VAPID_PUBLIC_KEY",
+  "VAPID_PRIVATE_KEY",
+] as const;
 
 /**
  * The install's own opt-out hash key (open-artifacts#2820): 48 random bytes,
@@ -426,7 +429,9 @@ export const POSTHOG_KEY = "POSTHOG_KEY";
 
 const OPTIONAL_SECRETS: readonly string[] = [
   "OAUTH_COPY_KEY",
-  ...PUSH_SECRETS,
+  // Legacy (#3024 step 7): installs made before derive-from-SESSION_SECRET
+  // still hold these; they are never put or required any more.
+  ...LEGACY_PUSH_SECRETS,
   INSTALL_OPTOUT_KEY,
   POSTHOG_KEY,
 ];
@@ -627,7 +632,6 @@ export const CREATE_SECRETS = [
 const EXTRA_SECRETS: readonly string[] = [
   "DIRECTORY_TOKEN_KEY",
   "TURNSTILE_SECRET",
-  ...PUSH_SECRETS,
   INSTALL_OPTOUT_KEY,
 ];
 const SITEKEY_RE = /^[0-9A-Za-z_-]{8,64}$/;
@@ -668,26 +672,6 @@ export function normOwnerEmail(s: string): string | null {
 }
 
 /** 48 bytes from the CSPRNG, base64url. Generated per install, never derived. */
-/** A fresh web push pair (PUSH_SECRETS), never logged. */
-export async function newPushKeys(): Promise<
-  Record<(typeof PUSH_SECRETS)[number], string>
-> {
-  const k = (await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const j = await crypto.subtle.exportKey("jwk", k.privateKey);
-  if (!j.x || !j.y || !j.d) throw new Error("push key export is incomplete");
-  const pub = Buffer.concat([
-    Buffer.from([4]),
-    Buffer.from(j.x, "base64url"),
-    Buffer.from(j.y, "base64url"),
-  ]);
-  if (pub.length !== 65) throw new Error("push public key is not 65 bytes");
-  return { VAPID_PUBLIC_KEY: b64u(pub), VAPID_PRIVATE_KEY: j.d };
-}
-
 export function newSecret(): string {
   return b64u(crypto.getRandomValues(new Uint8Array(SECRET_BYTES)));
 }
@@ -924,9 +908,8 @@ export interface RotationResult {
   id: InstallId;
   ok: boolean;
   /**
-   * False for an install with nothing to do: codes off (Turnstile), or a
-   * push pair already there (backfillPushKeys), or an opt-out key
-   * (backfillOptoutKey).
+   * False for an install with nothing to do: codes off (Turnstile), or an
+   * opt-out key already there (backfillOptoutKey).
    */
   rotated: boolean;
   reason?: string;
@@ -2012,7 +1995,6 @@ export class WfpProvisioner {
     const secrets: Record<string, string> = {};
     for (const k of CREATE_SECRETS) secrets[k] = newSecret();
     if (testHooks) secrets.TEST_HOOK_KEY = newSecret();
-    Object.assign(secrets, await newPushKeys());
     secrets[INSTALL_OPTOUT_KEY] = newSecret();
     for (const v of Object.values(secrets)) this.sensitive.add(v);
     assertSessionSecret(
@@ -2643,9 +2625,9 @@ export class WfpProvisioner {
       ...CREATE_SECRETS,
       ...(testHooks ? ["TEST_HOOK_KEY"] : []),
       ...(m.sitekey !== null ? ["TURNSTILE_SECRET"] : []),
-      // Only on the first upload: an existing script gets its pair from
-      // backfillPushKeys, under the operator's own go (never by a rerun).
-      ...(exists ? [] : [...PUSH_SECRETS, INSTALL_OPTOUT_KEY]),
+      // Only on the first upload. #3024 step 7: no browser push pair is put;
+      // the server derives it from SESSION_SECRET.
+      ...(exists ? [] : [INSTALL_OPTOUT_KEY]),
     ];
     const have = exists ? await cf.secretList(target, n.script) : [];
     const missing = required.filter((k) => !have.includes(k));
@@ -4851,93 +4833,6 @@ export class WfpProvisioner {
               ts.secret,
             );
             await this.logged("turnstile.rotate", { sitekey: ts.sitekey });
-            await this.release("active");
-          } catch (e) {
-            if (!(e instanceof LostLease))
-              await this.releaseQuietly("active", e);
-            throw e;
-          }
-          out.push({ id: row.id, ok: true, rotated: true });
-        } catch (e) {
-          out.push({
-            id: row.id,
-            ok: false,
-            rotated: false,
-            reason: this.reasonOf(e),
-          });
-        }
-      }
-      return out;
-    });
-  }
-
-  /**
-   * open-artifacts#2775: puts a fresh web push pair on every active install of
-   * `env` that has none. An install that holds both keeps them (never
-   * rotated). The private key goes up first and the public key last, so a
-   * lone private key is this method's own interrupted run (no browser can
-   * subscribe without the public key) and a rerun finishes it; a lone public
-   * key was put by someone else and is refused, not overwritten.
-   * Run by an operator, once, on the user's go; create mints its own pair.
-   * `dryRun` reads only (no lease, no secret, no audit row) and marks each
-   * install it would write `planned`.
-   */
-  async backfillPushKeys(
-    env: Env,
-    opts: { dryRun?: boolean } = {},
-  ): Promise<RotationResult[]> {
-    return this.guarded(async () => {
-      this.checkOptions();
-      if (env !== this.env)
-        throw new ProvisionRefused(
-          `this provisioner is for ${this.env}, not ${String(env)}`,
-          "invalid_state",
-        );
-      await this.checkToken();
-      await this.resolvePlatform();
-      const out: RotationResult[] = [];
-      for (const row of await this.platform.inStates([
-        "creating",
-        "active",
-        "upgrading",
-      ])) {
-        try {
-          if (row.state !== "active")
-            throw new ProvisionRefused(
-              `install ${row.id} is ${row.state}; rerun the backfill once it is active`,
-              "invalid_state",
-            );
-          const script = names(row.id, this.env).script;
-          assertOwnResource(script, this.env);
-          const have = (await this.cf.secretList(this.target, script)).filter(
-            (k) => (PUSH_SECRETS as readonly string[]).includes(k),
-          );
-          if (have.length === PUSH_SECRETS.length) {
-            out.push({ id: row.id, ok: true, rotated: false });
-            continue;
-          }
-          if (have.includes("VAPID_PUBLIC_KEY"))
-            throw new ProvisionRefused(
-              `install ${row.id} holds only ${have.join(", ")}; a half pair is never overwritten`,
-              "invalid_state",
-            );
-          if (opts.dryRun) {
-            out.push({ id: row.id, ok: true, rotated: false, planned: true });
-            continue;
-          }
-          await this.claim(row, ["active"], "active", "push_keys");
-          try {
-            const keys = await newPushKeys();
-            for (const v of Object.values(keys)) this.sensitive.add(v);
-            for (const k of [
-              "VAPID_PRIVATE_KEY",
-              "VAPID_PUBLIC_KEY",
-            ] as const) {
-              assertOwnResource(script, this.env);
-              await this.hold();
-              await this.cf.secretPut(this.target, script, k, keys[k]);
-            }
-            await this.logged("push_keys.backfill");
             await this.release("active");
           } catch (e) {
             if (!(e instanceof LostLease))

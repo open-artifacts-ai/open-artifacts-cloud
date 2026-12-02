@@ -85,11 +85,12 @@ export const RETIRED_COMMANDS = [
   "billing-backfill",
 ] as const;
 
-/** The two hosted backfills (open-artifacts#2775, #2820): each puts a secret on the active installs that lack it. */
-export const BACKFILL_COMMANDS = [
-  "backfill-push-keys",
-  "backfill-optout-key",
-] as const;
+/**
+ * The hosted backfills: each puts a secret on the active installs that lack it.
+ * The browser push pair's backfill is gone (#3024 step 7): the key derives from
+ * SESSION_SECRET on the server, so no install needs one.
+ */
+export const BACKFILL_COMMANDS = ["backfill-optout-key"] as const;
 
 export const COMMANDS = [
   "status",
@@ -107,7 +108,6 @@ Commands:
   publish-release --tag v<version>  (hosted-publish.yml only: gh release download of oa-release-<env>-*, verified, then uploaded in parallel, the record last)
   publish-floor   --floor <path to floor-<env>-<seq>.sig.json>
   clean-partial   --tag v<version>  (hosted-publish.yml only: deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
-  backfill-push-keys   [--dry-run] [--detail]  (a browser push key pair on every active install that has none; never rotates a pair)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
                        --dry-run reads only and counts what it would write; --detail lists installs (never in CI: logs are public)
 
@@ -762,13 +762,9 @@ async function run(
   switch (cmd) {
     case "status":
       return { ok: true, data: await prov.status(id) };
-    case "backfill-push-keys":
     case "backfill-optout-key": {
       const dryRun = f.dryRun === true;
-      const results =
-        cmd === "backfill-push-keys"
-          ? await prov.backfillPushKeys(env, { dryRun })
-          : await prov.backfillOptoutKey(env, { dryRun });
+      const results = await prov.backfillOptoutKey(env, { dryRun });
       const sum = summarize(results, dryRun);
       return {
         ok: sum.failed_total === 0,

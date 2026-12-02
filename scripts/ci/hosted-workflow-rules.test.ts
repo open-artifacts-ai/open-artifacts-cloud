@@ -71,7 +71,6 @@ describe("W9b: the retired hosted writes stay retired", () => {
             "publish-release",
             "publish-floor",
             "clean-partial",
-            "backfill-push-keys",
             "backfill-optout-key",
           ],
           `${f}: ${cmd}`,

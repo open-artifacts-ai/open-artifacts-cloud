@@ -218,7 +218,6 @@ describe("refusals before any call", () => {
       "publish-release",
       "publish-floor",
       "clean-partial",
-      "backfill-push-keys",
       "backfill-optout-key",
     ]);
   });
@@ -1245,13 +1244,8 @@ describe("H-S3: R2 credentials for publish", () => {
   });
 });
 
-describe("backfills (open-artifacts#2775, #2820)", () => {
+describe("backfills (open-artifacts#2820)", () => {
   const OPS = [
-    {
-      cmd: "backfill-push-keys",
-      secrets: ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY"],
-      audit: "push_keys.backfill",
-    },
     {
       cmd: "backfill-optout-key",
       secrets: ["INSTALL_OPTOUT_KEY"],
