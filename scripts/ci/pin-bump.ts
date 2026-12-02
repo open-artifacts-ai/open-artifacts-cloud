@@ -13,13 +13,11 @@
 // does not (#643), so a new pin's CI overlaps that deploy. land writes with its
 // own App (PIN_LAND_APP_*), the only bypass actor main's ruleset needs, never
 // with the release App.
-// Usage: node --experimental-strip-types scripts/ci/pin-bump.ts plan --repo owner/name [--public owner/name]
 //        node --experimental-strip-types scripts/ci/pin-bump.ts plan-direct --repo owner/name [--public owner/name]
 //        node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo owner/name --base <sha> --commit <sha> --tag vX.Y.Z --sha <sha>
 //        node --experimental-strip-types scripts/ci/pin-bump.ts land --repo owner/name [--public owner/name]   (READ_TOKEN reads, GH_TOKEN writes, LAND_BOT is the land App's bot)
 //        node --experimental-strip-types scripts/ci/pin-bump.ts apply --tag vX.Y.Z --sha <40 hex> [--dir .]
-//        node --experimental-strip-types scripts/ci/pin-bump.ts open-pr --repo owner/name --tag vX.Y.Z --sha <sha> --branch pin-bump/vX.Y.Z
-// `plan` prints `bump=true|false`, `tag`, `sha`, `branch` for $GITHUB_OUTPUT.
+// `plan-direct` prints `bump=true|false`, `tag`, `sha`, `branch` for $GITHUB_OUTPUT.
 // Any API error throws, so the run is red: a bump never fails quietly.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -27,7 +25,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
-// Used only inside functions: pin-bump-arm.ts imports this module too.
 import {
   BOT,
   commitOk,
@@ -35,12 +32,14 @@ import {
   readGate,
   requiredChecks,
   WEB_FLOW,
-} from "./pin-bump-arm.ts";
+} from "./release-gate.ts";
 
 export const PUBLIC_REPO = "open-artifacts-ai/open-artifacts";
 /** Every generated bump branch starts with this prefix. */
 export const BRANCH_PREFIX = "pin-bump/";
 export const branchOf = (tag: string) => `${BRANCH_PREFIX}${tag}`;
+/** A bump branch's tag: pin-bump/vX.Y.Z. */
+export const BUMP_BRANCH = /^pin-bump\/(v\d{1,6}\.\d{1,6}\.\d{1,6})$/;
 
 export type { Exec, ExecResult };
 export type Plan = {
@@ -148,132 +147,9 @@ export function planDirect(o: {
   };
 }
 
-/** The repository's open PR for this exact candidate branch and base. */
-function candidatePr(
-  exec: Exec,
-  repo: string,
-  tag: string,
-): { number: number; url: string } | undefined {
-  const branch = branchOf(tag);
-  const head = encodeURIComponent(`${repo.split("/")[0]}:${branch}`);
-  const prs = JSON.parse(
-    gh(exec, [
-      "api",
-      `repos/${repo}/pulls?state=open&base=main&head=${head}&per_page=100`,
-    ]),
-  ) as {
-    number: number;
-    html_url: string;
-    head: { ref: string; repo: { full_name: string } | null };
-  }[];
-  const pr = prs.find(
-    (p) => p.head.ref === branch && p.head.repo?.full_name === repo,
-  );
-  return pr && { number: pr.number, url: pr.html_url };
-}
-
-export function plan(o: {
-  exec: Exec;
-  repo: string;
-  publicRepo: string;
-  pin: string;
-}): Plan {
-  const current = pinField(o.pin, "tag");
-  const tag = newestRelease(o.exec, o.publicRepo);
-  if (compareTags(tag, current) <= 0)
-    return {
-      bump: false,
-      tag: "",
-      sha: "",
-      why: `PUBLIC_PIN ${current} is the newest release (${tag})`,
-    };
-  const pr = candidatePr(o.exec, o.repo, tag);
-  if (pr)
-    return {
-      bump: false,
-      tag,
-      sha: "",
-      why: `${pr.url} already proposes ${tag}`,
-    };
-  return {
-    bump: true,
-    tag,
-    sha: resolveSha(o.exec, o.publicRepo, tag),
-    why: `${current} -> ${tag}`,
-  };
-}
-
-/** Opens the PR. Re-checks for an open bump PR first: a race never makes two. */
-export function openPr(o: {
-  read?: Exec;
-  expectedHead?: string;
-  exec: Exec;
-  repo: string;
-  publicRepo: string;
-  tag: string;
-  sha: string;
-  branch: string;
-}): { action: "opened"; url: string } | { action: "left"; url: string } {
-  const read = o.read ?? o.exec;
-  const current = pinField(
-    reader(read, o.repo).raw("PUBLIC_PIN", "main"),
-    "tag",
-  );
-  if (compareTags(current, o.tag) >= 0)
-    return {
-      action: "left",
-      url: `https://github.com/${o.repo}/blob/main/PUBLIC_PIN`,
-    };
-  const taken = candidatePr(read, o.repo, o.tag);
-  if (taken) return { action: "left", url: taken.url };
-  if (newestRelease(read, o.publicRepo) !== o.tag)
-    return {
-      action: "left",
-      url: `https://github.com/${o.publicRepo}/releases`,
-    };
-  if (
-    pinField(reader(read, o.repo).raw("PUBLIC_PIN", "main"), "tag") !== current
-  )
-    return {
-      action: "left",
-      url: `https://github.com/${o.repo}/blob/main/PUBLIC_PIN`,
-    };
-  if (
-    o.expectedHead &&
-    reader(read, o.repo).sha(`git/ref/heads/${o.branch}`) !== o.expectedHead
-  )
-    throw new Error("pin branch changed before opening the PR");
-  const body = [
-    `Bumps PUBLIC_PIN and SYNCED_FROM to the public release ${o.tag} (${o.sha}), with the lockfile regenerated in the overlay (\`pnpm install --lockfile-only\`).`,
-    "",
-    `Release: https://github.com/${o.publicRepo}/releases/tag/${o.tag}`,
-    "",
-    'Opened by the pin-bump workflow. Before a pin-only PR can queue, pin-check (the port check against the base\'s SYNCED_FROM) and equivalence must pass. If public touched a hosted path, port it in this branch (README, "Hand-porting a public fix") before merging.',
-  ].join("\n");
-  const url = gh(
-    o.exec,
-    [
-      "pr",
-      "create",
-      "--repo",
-      o.repo,
-      "--base",
-      "main",
-      "--head",
-      o.branch,
-      "--title",
-      `chore(pin): bump PUBLIC_PIN to ${o.tag}`,
-      "--body",
-      body,
-    ],
-    { write: true },
-  ).trim();
-  return { action: "opened", url };
-}
-
 /**
  * The files a direct-mode pin commit may change, each a plain modification:
- * exactly what pin-bump-arm.ts arms without a person (its PIN_FILES).
+ * exactly what a pin-only bump may touch (release-gate.ts PIN_FILES).
  */
 export const DIRECT_FILES = ["PUBLIC_PIN", "SYNCED_FROM", "pnpm-lock.yaml"];
 const REQUIRED_FILES = ["PUBLIC_PIN", "SYNCED_FROM"];
@@ -608,7 +484,7 @@ function fullCiRun(
  * runs again on what would land; a lockfile-sensitive move drops the branch and
  * throws, so the next pin-bump run regenerates.
  * Before main moves (or the branch is rebuilt), the release pipeline gate
- * (pin-bump-arm's gateRefusal, on main's current pin) must be open; a refusal
+ * (release-gate.ts gateRefusal, on main's current pin) must be open; a refusal
  * waits, and the next run tries again.
  * `exec` writes (the land App token); `read` reads (the job token, actions: read).
  * `landBot` is the land App's bot login: a branch it rebuilt is its commit, not
@@ -804,19 +680,6 @@ const flag = (argv: string[], name: string, fallback?: string) => {
 
 function main(argv: string[]) {
   const [mode] = argv;
-  if (mode === "plan") {
-    const p = plan({
-      exec: realExec,
-      repo: flag(argv, "repo"),
-      publicRepo: flag(argv, "public", PUBLIC_REPO),
-      pin: reader(realExec, flag(argv, "repo")).raw("PUBLIC_PIN", "main"),
-    });
-    console.error(`pin-bump: bump=${p.bump} ${p.why}`);
-    console.log(
-      `bump=${p.bump}\ntag=${p.tag}\nsha=${p.sha}\nbranch=${p.tag ? branchOf(p.tag) : ""}`,
-    );
-    return;
-  }
   if (mode === "plan-direct") {
     const p = planDirect({
       exec: realExec,
@@ -869,25 +732,7 @@ function main(argv: string[]) {
     applyPin(flag(argv, "dir", "."), flag(argv, "tag"), flag(argv, "sha"));
     return;
   }
-  if (mode === "open-pr") {
-    const r = openPr({
-      exec: realExec,
-      repo: flag(argv, "repo"),
-      publicRepo: flag(argv, "public", PUBLIC_REPO),
-      tag: flag(argv, "tag"),
-      sha: flag(argv, "sha"),
-      branch: flag(argv, "branch"),
-      expectedHead: process.env.PIN_HEAD,
-      read: process.env.READ_TOKEN
-        ? execWithToken(process.env.READ_TOKEN)
-        : realExec,
-    });
-    console.error(`pin-bump: ${r.action} ${r.url}`);
-    return;
-  }
-  throw new Error(
-    "usage: pin-bump.ts <plan|plan-direct|stage|land|apply|open-pr> ...",
-  );
+  throw new Error("usage: pin-bump.ts <plan-direct|stage|land|apply> ...");
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href)

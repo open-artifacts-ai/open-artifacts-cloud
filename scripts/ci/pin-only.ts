@@ -4,9 +4,9 @@
 //
 // "pin-only" needs ALL of: the event is pull_request; the head branch is
 // pin-bump/vX.Y.Z in this repo; the PR author is the release App's bot (the same
-// BOT pin-bump-arm.ts uses); and `git diff base...head` shows only plain
+// BOT the release gate uses); and `git diff base...head` shows only plain
 // modifications of the pin files (PUBLIC_PIN and SYNCED_FROM, plus the lockfile,
-// the same set pin-bump-arm.ts allows). merge_group, push and workflow_dispatch
+// the same set release-gate.ts allows). merge_group, push and workflow_dispatch
 // are never pin-only, so the merge queue always runs the whole suite.
 //
 // Usage (in the repo checkout, with the full history):
@@ -16,14 +16,15 @@
 // never the code under test.
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { BOT, BRANCH, PIN_FILES } from "./pin-bump-arm.ts";
+import { BUMP_BRANCH } from "./pin-bump.ts";
+import { BOT, PIN_FILES } from "./release-gate.ts";
 
 export type Verdict = { pinOnly: boolean; why: string };
 export type Git = (args: string[]) => { code: number; stdout: string };
 export type Env = Record<string, string | undefined>;
 
 const SHA = /^[0-9a-f]{40}$/;
-/** The two files every bump moves; the lockfile is optional, as in pin-bump-arm.ts. */
+/** The two files every bump moves; the lockfile is optional, as in release-gate.ts. */
 const REQUIRED = ["PUBLIC_PIN", "SYNCED_FROM"];
 const full = (why: string): Verdict => ({ pinOnly: false, why });
 
@@ -62,7 +63,7 @@ export function decide(env: Env, git: Git): Verdict {
       return full(`event is ${env.EVENT_NAME || "unknown"}, not pull_request`);
     if (!env.AUTHOR || env.AUTHOR !== BOT)
       return full(`author is ${env.AUTHOR || "unknown"}, not ${BOT}`);
-    if (!env.HEAD_REF || !BRANCH.test(env.HEAD_REF))
+    if (!env.HEAD_REF || !BUMP_BRANCH.test(env.HEAD_REF))
       return full(`branch ${env.HEAD_REF || "unknown"} is not pin-bump/vX.Y.Z`);
     if (!env.REPO || env.HEAD_REPO !== env.REPO)
       return full("the head is not in this repository");
