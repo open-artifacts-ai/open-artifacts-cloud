@@ -8,9 +8,11 @@
 // only when a full ci.yml push run on that branch and sha passed, the commit is
 // the bot's verified one and it changes only PUBLIC_PIN, SYNCED_FROM and the
 // lockfile.
-// Both plan-direct and land wait on the release pipeline gate pin-bump-arm uses
-// (readGate, gateRefusal). land writes with its own App (PIN_LAND_APP_*), the
-// only bypass actor main's ruleset needs, never with the release App.
+// land waits on the release pipeline gate (readGate, gateRefusal), so main does
+// not move onto a pin while the previous release is still deploying; the plan
+// does not (#643), so a new pin's CI overlaps that deploy. land writes with its
+// own App (PIN_LAND_APP_*), the only bypass actor main's ruleset needs, never
+// with the release App.
 // Usage: node --experimental-strip-types scripts/ci/pin-bump.ts plan --repo owner/name [--public owner/name]
 //        node --experimental-strip-types scripts/ci/pin-bump.ts plan-direct --repo owner/name [--public owner/name]
 //        node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo owner/name --base <sha> --commit <sha> --tag vX.Y.Z --sha <sha>
@@ -116,10 +118,13 @@ function resolveSha(exec: Exec, publicRepo: string, tag: string): string {
 /**
  * Direct mode's plan (cloud #264): a bump when the newest public release is
  * newer than PUBLIC_PIN and is not already staged on pin-land/<tag> (`land`
- * takes a staged one, or holds it red for a person). No PR is read. The release
- * pipeline gate pin-bump-arm applies (gateRefusal) holds it too: while a gate
- * workflow runs, or main's pin has no prod deploy and was not rejected, nothing
- * is staged. A gate that cannot be read throws (a red run).
+ * takes a staged one, or holds it red for a person). No PR is read.
+ *
+ * The release pipeline gate is deliberately NOT read here (cloud #643): the
+ * gate query walks every run page to get `total_count`, and on a busy release
+ * day that read stalled the bump behind the previous release's deploys. `land`
+ * holds a staged pin on the same gate instead, so a new pin's push CI overlaps
+ * the prior release's staging and prod deploy and main still waits.
  */
 export function planDirect(o: {
   exec: Exec;
@@ -135,8 +140,6 @@ export function planDirect(o: {
     return none(`PUBLIC_PIN ${current} is the newest release (${newest})`);
   if (staged(o.exec, o.repo, newest))
     return none(`${landBranchOf(newest)} is already staged; land takes it`);
-  const wait = gateRefusal(readGate(o.exec, o.repo, o.pin));
-  if (wait) return none(`${newest} waits: ${wait}`);
   return {
     bump: true,
     tag: newest,
