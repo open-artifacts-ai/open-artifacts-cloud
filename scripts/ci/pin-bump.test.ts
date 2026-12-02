@@ -51,27 +51,43 @@ sha=${OLD_SHA}
  */
 type GateWorld = {
   busy?: string[];
-  deployed?: string[];
+  /** A finished cloud-release-prod run for main's pin, and its prod job's success count. */
+  prod?: { run: boolean; jobs: number };
   gateRuns?: { t: string; c: string | null; a: number }[];
   fail?: boolean;
 };
-const ON_PROD = ["deploy-hosted-platform prod v0.136.1 [c1-1]"];
 const gateAnswer = (g: GateWorld = {}, path = "") => {
-  const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
-  if (!m) return undefined;
-  if (g.fail) return { code: 1, stdout: "", stderr: "HTTP 404" };
-  const [, wf, status] = m;
+  // `fail` is a gate read that 404s, not every call.
+  if (g.fail && path.includes("/actions/"))
+    return { code: 1, stdout: "", stderr: "HTTP 404" };
   const out = (v: unknown) => ({
     code: 0,
     stdout: JSON.stringify(v),
     stderr: "",
   });
+  // The cloud prod run's own job list; CI runs' job lists are the caller's.
+  if (path.includes("actions/runs/501/jobs"))
+    return { code: 0, stdout: `${g.prod?.jobs ?? 1}\n`, stderr: "" };
+  const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
+  if (!m) return undefined;
+  const [, wf, status] = m;
   if (status === "queued" || status === "in_progress")
     return out((g.busy ?? []).includes(wf ?? "") ? 1 : 0);
-  if (status === "success") {
-    if (wf === "cloud-release-prod.yml") return out({ n: 0, r: [] });
-    const t = g.deployed ?? ON_PROD;
-    return out({ n: t.length, t });
+  if (status === "success" && wf === "cloud-release-prod.yml") {
+    const run = g.prod?.run ?? true;
+    return out(
+      run
+        ? {
+            n: 1,
+            r: [
+              {
+                id: 501,
+                t: "cloud-release-prod redline-staging v0.136.1",
+              },
+            ],
+          }
+        : { n: 0, r: [] },
+    );
   }
   return out(g.gateRuns ?? []);
 };
@@ -147,9 +163,6 @@ const world = (o: {
   };
   return { exec, calls };
 };
-const go = (o: Parameters<typeof world>[0], pin = PIN) =>
-  plan({ exec: world(o).exec, repo: REPO, publicRepo: PUB, pin });
-
 describe("compareTags", () => {
   it("compares numbers, not strings", () => {
     expect(compareTags("v0.136.10", "v0.136.9")).toBeGreaterThan(0);
@@ -538,9 +551,9 @@ describe("planDirect", () => {
   it("never reads the release pipeline gate (#643)", () => {
     const worlds: GateWorld[] = [
       { busy: ["redline-staging.yml"] },
-      { deployed: ["deploy-hosted-platform prod v0.136.0 [c1-1]"] },
+      { prod: { run: false, jobs: 0 } },
       {
-        deployed: [],
+        prod: { run: false, jobs: 0 },
         gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 1 }],
       },
       // A gate that cannot even be read cannot stall the plan.
@@ -1081,8 +1094,8 @@ describe("direct mode: stage, landBranch, land", () => {
 
     describe("the release pipeline gate (release-gate.ts gateRefusal)", () => {
       it.each([
-        ["a gate workflow is busy", { busy: ["prod-release-chain.yml"] }],
-        ["main's pin is not on prod yet", { deployed: [] }],
+        ["a gate workflow is busy", { busy: ["cloud-release-prod.yml"] }],
+        ["main's pin is not on prod yet", { prod: { run: false, jobs: 0 } }],
       ] as [string, GateWorld][])(
         "waits when %s, green or not, and writes nothing",
         (_n, gate) => {
@@ -1097,7 +1110,7 @@ describe("direct mode: stage, landBranch, land", () => {
       it("a moved main is not rebuilt while the gate is shut", () => {
         const w = landWorld({
           mains: [MAIN2],
-          gate: { busy: ["hosted-publish.yml"] },
+          gate: { busy: ["cloud-release-stage.yml"] },
         });
         expect(w.one()).toMatchObject({ action: "waiting" });
         expect(writes(w.calls)).toHaveLength(0);
@@ -1106,7 +1119,7 @@ describe("direct mode: stage, landBranch, land", () => {
       it("main's pin rejected after its retry (#449) lands", () => {
         const w = landWorld({
           gate: {
-            deployed: [],
+            prod: { run: false, jobs: 0 },
             gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 2 }],
           },
         });
