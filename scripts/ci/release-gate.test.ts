@@ -155,7 +155,10 @@ describe("gateRejected", () => {
 describe("prod deploy titles", () => {
   it("recognizes cloud-release-prod.yml deploys by their whole title", () => {
     expect(
-      isCloudProdDeploy("cloud-release-prod redline-staging v0.181.0", "v0.181.0"),
+      isCloudProdDeploy(
+        "cloud-release-prod redline-staging v0.181.0",
+        "v0.181.0",
+      ),
     ).toBe(true);
     expect(
       isCloudProdDeploy(
@@ -164,7 +167,10 @@ describe("prod deploy titles", () => {
       ),
     ).toBe(false);
     expect(
-      isCloudProdDeploy("cloud-release-prod redline-staging v0.181.0", "v0.181"),
+      isCloudProdDeploy(
+        "cloud-release-prod redline-staging v0.181.0",
+        "v0.181",
+      ),
     ).toBe(false);
   });
 });
@@ -258,8 +264,7 @@ describe("readGate", () => {
     // the job was skipped (PROD_RELEASE_CHAIN != 'on'): the run never counts,
     // so only the legacy chain's own deploy could still make it true
     expect(
-      readGate(fake({ cloud: { jobs: 0 } }).exec, "o/r", PIN)
-        .prodDeployed,
+      readGate(fake({ cloud: { jobs: 0 } }).exec, "o/r", PIN).prodDeployed,
     ).toBe(false);
   });
 

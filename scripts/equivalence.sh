@@ -221,7 +221,10 @@ done < "$plist"
 
 # Every listed path must still exist in CLOUD: at its own path or, for a hosted
 # workflow, under hosted-workflows/ or .github/workflows/. Deletions inside a
-# path stay CLOUD's call. Dropping a whole listed path is not.
+# path stay CLOUD's call, and so is dropping a whole listed path (cloud #642:
+# a replaced workflow is deleted here first, and the list follows at the next
+# pin). A path that is gone from BOTH trees is that deliberate deletion; a path
+# public still has and CLOUD lost is a real divergence.
 missing=0
 for q in "${private[@]}"; do
   if [ -e "$PRIV/$q" ] || [ -L "$PRIV/$q" ]; then continue; fi
@@ -229,8 +232,12 @@ for q in "${private[@]}"; do
     wf="hosted-workflows/${q#.github/workflows/}"
     if [ -e "$PRIV/$wf" ] || [ -L "$PRIV/$wf" ]; then continue; fi
   fi
-  echo "equivalence: DIFF: listed path $q is gone from this repo (CLOUD must keep every listed path)" >&2
-  missing=$((missing + 1))
+  if [ -e "$ref/$q" ] || [ -L "$ref/$q" ]; then
+    echo "equivalence: DIFF: listed path $q is gone from this repo, but public at the pin still has it" >&2
+    missing=$((missing + 1))
+  else
+    echo "equivalence: note: listed path $q is gone from this repo and from public at the pin (a deliberate deletion)" >&2
+  fi
 done
 [ "$missing" -eq 0 ] || die "$missing listed private path(s) missing from this repo"
 

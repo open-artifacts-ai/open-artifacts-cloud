@@ -1947,7 +1947,10 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     expect(gate).toContain("actions/workflows/redline-staging.yml/runs?");
     expect(gate).toContain('.event == "workflow_dispatch"');
     expect(gate).not.toContain("t19-dry-run");
-    const prod = readFileSync(join(root, "scripts/ci/cloud-release.ts"), "utf8");
+    const prod = readFileSync(
+      join(root, "scripts/ci/cloud-release.ts"),
+      "utf8",
+    );
     expect(prod).toContain("actions/workflows/redline-staging.yml/runs?");
     expect(prod).toContain("event=workflow_dispatch");
     expect(prod).not.toContain("t19-dry-run");
