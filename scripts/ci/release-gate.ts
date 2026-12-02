@@ -43,16 +43,11 @@ export const commitOk = (c: Commit) =>
 
 /** Workflows that must be idle before main's pin moves (#309, #642). */
 export const GATE_WORKFLOWS = [
-  "hosted-publish.yml",
-  "staging-release-chain.yml",
   "deploy-hosted-platform.yml",
   "redline-staging.yml",
-  "prod-release-chain.yml",
   "cloud-release-stage.yml",
   "cloud-release-prod.yml",
 ];
-export const PROD_DEPLOY_WORKFLOW = "deploy-hosted-platform.yml";
-export const PROD_TITLE = "deploy-hosted-platform prod ";
 export const CLOUD_PROD_WORKFLOW = "cloud-release-prod.yml";
 export const CLOUD_PROD_TITLE = "cloud-release-prod redline-staging ";
 /** Pages of 100 successful dispatched deploy runs to look through for the pin's prod deploy. */
@@ -70,18 +65,6 @@ type GateRun = { t: string; c: string | null; a: number };
 export function gateRejected(runs: GateRun[], tag: string): boolean {
   const run = runs.find((r) => r.t === `redline-staging ${tag}`);
   return run !== undefined && run.c === "failure" && run.a >= 2;
-}
-/**
- * A full prod deploy of `tag`: the legacy chain's run (prod-release-chain
- * dispatches the full target list, verify_only false, and puts its id in the
- * run-name): `deploy-hosted-platform prod vX.Y.Z [c<digits>-<n>]`. A title
- * without the chain id (a manual or partial run) never counts, and the tag must
- * match whole: v0.18.0 is not v0.18.0x, and a prefix of a longer tag never
- * matches.
- */
-export function isChainProdDeploy(title: string, tag: string): boolean {
-  const head = `${PROD_TITLE}${tag} [`;
-  return title.startsWith(head) && /^c\d+-\d+]$/.test(title.slice(head.length));
 }
 /**
  * A full prod deploy of `tag` via cloud-release-prod.yml (#642): its run-name
@@ -136,9 +119,9 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
     }
   // The API cannot filter by title, so page through successful runs
   // (--jq keeps each page small) until main's pin tag shows up, up to a cap.
-  // Check cloud-release-prod.yml first (verifying publish-and-deploy-prod
-  // succeeded so a skipped run when PROD_RELEASE_CHAIN != 'on' never counts),
-  // then fall back to legacy deploy-hosted-platform.yml chain runs.
+  // Only cloud-release-prod.yml deploys prod now (#642), and its
+  // publish-and-deploy-prod job must have succeeded: a run skipped when the
+  // chain is off never counts.
   let prodDeployed = false;
   for (let page = 1; page <= DEPLOY_PAGES && !prodDeployed; page++) {
     const r = JSON.parse(
@@ -170,20 +153,6 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
         break;
       }
     }
-    if (r.n < 100) break;
-  }
-  for (let page = 1; page <= DEPLOY_PAGES && !prodDeployed; page++) {
-    const r = JSON.parse(
-      gh(exec, [
-        "api",
-        `repos/${repo}/actions/workflows/${PROD_DEPLOY_WORKFLOW}/runs?status=success&event=workflow_dispatch&per_page=100&page=${page}`,
-        "--jq",
-        `{n: (.workflow_runs | length), t: [.workflow_runs[].display_title | select(startswith("${PROD_TITLE}"))]}`,
-      ]),
-    ) as { n: number; t: string[] };
-    if (!Array.isArray(r.t) || !Number.isInteger(r.n))
-      throw new Error("unreadable deploy runs");
-    prodDeployed = r.t.some((t) => isChainProdDeploy(t, mainTag));
     if (r.n < 100) break;
   }
   let rejected = false;

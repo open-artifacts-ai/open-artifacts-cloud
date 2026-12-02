@@ -1,9 +1,10 @@
 # Reruns a failed release-chain run on its own (cloud #264). On 11-25 v0.246.1
 # stalled because hosted-attach-prod failed at "Set up job" (a GitHub download
 # outage) and nothing retried it. This covers every workflow on the path from
-# a public release to prod: hosted-release, hosted-publish,
-# staging-release-chain, deploy-hosted-platform and prod-release-chain
-# (redline-staging has its own, redline-retry.yml, retried once).
+# a public release to prod: hosted-release, deploy-hosted-platform,
+# cloud-release-stage and cloud-release-prod (redline-staging has its own,
+# redline-retry.yml, retried once). The v1 chains and hosted-publish are gone
+# (cloud #642).
 # A failed run on main gets its FAILED jobs rerun (gh run rerun --failed), at
 # most twice: after 30 s when attempt 1 fails, after 120 s when attempt 2
 # fails. Attempt 3 is never retried: red there waits for a person. Not a whole
@@ -12,13 +13,9 @@
 # hosted-attach-staging, which refuses ("the release already has staging
 # assets"), so it could never recover; --failed keeps the jobs that succeeded,
 # their outputs and attachments.
-# One layer only: neither chain waits for what it dispatches (cloud #264), so
-# a chain's children are retried on their own: the staging deploy (" [sc..]"),
-# the prod publish (" [p..]") and the prod deploy (" [c..]"). A rerun of a
-# failed prod-release-chain job never dispatches a child again: the step that
-# read a failed child reads it again by run id, finds the rerun going, and
-# starts nothing (its end is the next event), so a failure never starts two
-# prod deploys.
+# One layer only: a v2 release workflow inlines its publish and deploy (cloud
+# #642), so it has no children to retry; a manual deploy-hosted-platform run
+# (" [sc..]" or " [c..]") is retried on its own, because nothing waits for it.
 # Retried: pushes, workflow_run events, and dispatches whose run-name has
 # " [sc", " [p" or " [c". A hand dispatch, and a hosted-release dry run, are
 # left alone.
@@ -33,10 +30,7 @@ on:
   workflow_run:
     workflows:
       - hosted-release
-      - hosted-publish
-      - staging-release-chain
       - deploy-hosted-platform
-      - prod-release-chain
       - cloud-release-stage
       - cloud-release-prod
     types: [completed]
