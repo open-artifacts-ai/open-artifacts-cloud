@@ -1663,51 +1663,29 @@ describe("planDirect", () => {
     expect(r).toMatchObject({ bump: true, tag: "v0.137.0" });
   });
 
-  describe("the release pipeline gate (pin-bump-arm's gateRefusal)", () => {
-    it("a busy gate workflow stages nothing", () => {
-      const { r } = go({ gate: { busy: ["redline-staging.yml"] } });
-      expect(r).toMatchObject({ bump: false, tag: "", sha: "" });
-      expect(r.why).toContain("candidate open: redline-staging.yml");
-    });
-
-    it("main's pin not yet on prod stages nothing", () => {
-      const { r } = go({
-        gate: { deployed: ["deploy-hosted-platform prod v0.136.0 [c1-1]"] },
+  // #643: the plan does not read the gate. It walks every run page for
+  // `total_count`, and on a busy release day that read held the next pin behind
+  // the previous release's deploys; `land` waits on the same gate instead.
+  it("never reads the release pipeline gate (#643)", () => {
+    const worlds: GateWorld[] = [
+      { busy: ["redline-staging.yml"] },
+      { deployed: ["deploy-hosted-platform prod v0.136.0 [c1-1]"] },
+      {
+        deployed: [],
+        gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 1 }],
+      },
+      // A gate that cannot even be read cannot stall the plan.
+      { fail: true },
+    ];
+    for (const gate of worlds) {
+      const { r, w } = go({ gate });
+      expect(r, JSON.stringify(gate)).toMatchObject({
+        bump: true,
+        tag: "v0.137.0",
+        sha: NEW_SHA,
       });
-      expect(r).toMatchObject({ bump: false, tag: "" });
-      expect(r.why).toContain(
-        "main's pin v0.136.1 has no successful prod deploy yet",
-      );
-    });
-
-    it("main's pin rejected by the gate after its retry (#449) does not hold the bump", () => {
-      const { r } = go({
-        gate: {
-          deployed: [],
-          gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 2 }],
-        },
-      });
-      expect(r).toMatchObject({ bump: true, tag: "v0.137.0", sha: NEW_SHA });
-    });
-
-    it("a first-attempt failure is no rejection: still waits", () => {
-      const { r } = go({
-        gate: {
-          deployed: [],
-          gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 1 }],
-        },
-      });
-      expect(r).toMatchObject({ bump: false });
-    });
-
-    it("a gate that cannot be read throws", () => {
-      expect(() => go({ gate: { fail: true } })).toThrow("404");
-    });
-
-    it("is not read when there is nothing to bump", () => {
-      const { w } = go({ releases: [rel("v0.136.1")], gate: { fail: true } });
       expect(w.calls.some((c) => c[1]?.includes("/actions/"))).toBe(false);
-    });
+    }
   });
 
   it("ignores drafts and prereleases", () => {
