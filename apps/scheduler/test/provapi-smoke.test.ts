@@ -370,20 +370,23 @@ describe("the canary smoke", () => {
     });
   });
 
-  for (const [name, fault] of [
-    ["a 5xx", () => new Response("no", { status: 502 })],
-    ["a 429", () => new Response("slow", { status: 429 })],
-    ["a network error", () => "throw" as const],
-    ["a timeout", () => "hang" as const],
+  // #685: a 5xx or 429 is the canary answering; a timeout or a network error
+  // is the canary not answering. Only the first is `transport`.
+  for (const [name, fault, kind] of [
+    ["a 5xx", () => new Response("no", { status: 502 }), "transport"],
+    ["a 429", () => new Response("slow", { status: 429 }), "transport"],
+    ["a network error", () => "throw" as const, "timeout"],
+    ["a timeout", () => "hang" as const, "timeout"],
   ] as const)
-    it(`transport: ${name} on read counts once, and cleanup still runs`, async () => {
+    it(`${kind}: ${name} on read counts once, and cleanup still runs`, async () => {
       const c = canary({
         fault: (p) => (p.endsWith("/versions") ? fault() : null),
       });
       expect(await smoke(input(c))).toEqual({
         ok: false,
-        kind: "transport",
+        kind,
         check: "read",
+        detail: expect.objectContaining({ path: expect.any(String) }),
       });
       expect(live(c)).toEqual([]);
     });
@@ -527,7 +530,18 @@ describe("the canary smoke", () => {
         headers.resolve();
         await vi.advanceTimersByTimeAsync(1000);
         body.resolve();
-        expect(await result).toEqual({ ok: false, kind: "transport", check });
+        // #685: the deadline passed without an answer: a timeout, not a 5xx.
+        // The check's own failure names the call; the cleanup's does not.
+        expect(await result).toEqual(
+          check === "health"
+            ? {
+                ok: false,
+                kind: "timeout",
+                check,
+                detail: { path: "/healthz", status: 200, ms: 3000 },
+              }
+            : { ok: false, kind: "timeout", check },
+        );
         expect(signal?.aborted).toBe(true);
         expect(live(c)).toEqual([]);
       } finally {
@@ -650,8 +664,9 @@ describe("the canary smoke", () => {
       });
       expect(await smoke(input(c))).toEqual({
         ok: false,
-        kind: "transport",
+        kind: fault === "throw" ? "timeout" : "transport",
         check: "bus",
+        detail: expect.objectContaining({ path: "/api/v1/bus/ping" }),
       });
       expect(live(c)).toEqual([]);
     }
@@ -712,10 +727,10 @@ describe("the canary smoke", () => {
       }
   });
 
-  for (const [name, fault] of [
-    ["a timeout", () => "hang" as const],
-    ["a network error", () => "throw" as const],
-    ["a 502", () => new Response("no", { status: 502 })],
+  for (const [name, fault, kind] of [
+    ["a timeout", () => "hang" as const, "timeout"],
+    ["a network error", () => "throw" as const, "timeout"],
+    ["a 502", () => new Response("no", { status: 502 }), "transport"],
   ] as const)
     it(`a share PUT whose answer is lost (${name}) is still unshared in the finally`, async () => {
       const c = canary();
@@ -735,8 +750,9 @@ describe("the canary smoke", () => {
       };
       expect(await smoke(input(c, { fetch: f }))).toEqual({
         ok: false,
-        kind: "transport",
+        kind,
         check: "share",
+        detail: expect.objectContaining({ path: expect.any(String) }),
       });
       expect(c.arts[0]?.shares).toEqual([]);
       expect(live(c)).toEqual([]);
@@ -746,14 +762,14 @@ describe("the canary smoke", () => {
     ["throws", "throw"],
     ["hangs", "hang"],
   ] as const)
-    it(`an unshare DELETE that ${name} fails a passing run as transport:share, and the delete still runs`, async () => {
+    it(`an unshare DELETE that ${name} fails a passing run as timeout:share, and the delete still runs`, async () => {
       const c = canary({
         fault: (p, m) =>
           m === "DELETE" && p.includes("/shares/") ? fault : null,
       });
       expect(await smoke(input(c))).toEqual({
         ok: false,
-        kind: "transport",
+        kind: "timeout",
         check: "share",
       });
       expect(
