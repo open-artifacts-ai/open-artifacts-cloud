@@ -67,7 +67,6 @@ import { dutyCategory } from "./run.js";
 import {
   SMOKE_BUDGET_MS,
   SMOKE_CALL_MS,
-  SMOKE_CLEANUP_CALL_MS,
   type SmokeCheck,
   type SmokeInput,
   type SmokeResult,
@@ -107,20 +106,8 @@ export const FLEET_TICK_DEADLINE_MS = 23_000;
  */
 export const FLEET_LEASE_KEY = "scheduler_fleet_lease";
 export const FLEET_LEASE_MS = 320_000;
-/**
- * The smoke's cleanup runs past its budget: two calls (unshare, delete), each
- * on SMOKE_CLEANUP_CALL_MS (cloud#685), so it reserves less of the tick than it
- * used to and the checks get the time back.
- */
-export const FLEET_SMOKE_CLEANUP_MS = 2 * SMOKE_CLEANUP_CALL_MS;
-/**
- * A slow call is not a broken canary (cloud#685): a timeout never halts on its
- * own. This many timeouts of the same check on the same version, each a tick
- * apart, halt it; any pass clears the count.
- */
-export const FLEET_SMOKE_TIMEOUT_HALTS = 3;
-/** `fleet_smoke_timeout:<version>:<check>`: a value of that many timeouts so far. */
-export const FLEET_SMOKE_TIMEOUT_PREFIX = "fleet_smoke_timeout:";
+/** The smoke's cleanup runs past its budget: two calls (unshare, delete). */
+export const FLEET_SMOKE_CLEANUP_MS = 2 * SMOKE_CALL_MS;
 /**
  * With the smoke off (FLEET_SMOKE "off"): the passive soak as before #1343's
  * smoke, FLEET_SOAK_MIN minutes per env (staging 15, prod 60), and no smoke.
@@ -1153,24 +1140,13 @@ async function performSmoke(
   });
   if (r.ok) {
     await clearFor(db, st, FLEET_SMOKE_CONFIG_PREFIX, target);
-    // A pass clears the timeouts it follows: they were the canary warming up.
-    await clearFor(db, st, FLEET_SMOKE_TIMEOUT_PREFIX, target);
     await setOnce(db, st, smokedKey(target, id), now);
     console.log("provapi fleet smoke passed", id, target, ...r.notes);
     return true;
   }
   need.reason = `smoke_${r.kind}`;
   need.check = r.check;
-  // cloud#685: name the call, its status and how long it took, so the next
-  // halt says why. Never a body, a token or a query string.
-  console.log(
-    "provapi fleet smoke",
-    r.kind,
-    r.check,
-    ...(r.detail
-      ? [`${r.detail.path} ${r.detail.status ?? "-"} ${r.detail.ms}ms`]
-      : []),
-  );
+  console.log("provapi fleet smoke", r.kind, r.check);
   if (r.kind === "budget") {
     need.again = true;
     return false;
@@ -1186,18 +1162,6 @@ async function performSmoke(
     return false;
   }
   await clearFor(db, st, FLEET_SMOKE_CONFIG_PREFIX, target);
-  if (r.kind === "timeout") {
-    // Slow, not wrong (#685): count it and try again on the next tick. Only
-    // FLEET_SMOKE_TIMEOUT_HALTS in a row halt the version.
-    const key = `${FLEET_SMOKE_TIMEOUT_PREFIX}${target}:${r.check}`;
-    const n = (st.rows.get(key)?.value ?? 0) + 1;
-    await d1(db.prepare(SET_PASS).bind(key, n, now).run());
-    st.rows.set(key, { key, value: n, updated_at: now });
-    if (n < FLEET_SMOKE_TIMEOUT_HALTS) {
-      need.again = true;
-      return false;
-    }
-  }
   if (r.kind === "transport") {
     // The first counts; a second FLEET_FAIL_GAP_MS later halts, as probes do.
     const first = [...st.rows.values()].find((x) =>

@@ -36,24 +36,10 @@ import { within } from "./env.js";
 
 /** Every smoke artifact's title starts with this; the sweep deletes only these. */
 export const SMOKE_TITLE_PREFIX = "fleet-smoke-";
-/**
- * One call's timeout (cloud#685). 3 s was too tight for a canary that has just
- * restarted: a cold isolate or a D1 read right after an upgrade answered past
- * it, and the run counted a `transport` failure it never really had.
- */
-export const SMOKE_CALL_MS = 8_000;
-/**
- * The whole smoke's budget, cleanup aside (cloud#685). ~11 calls at 3 s each
- * (the old call timeout) already sit at 33 s of worst case, so 10 s ended runs
- * as `budget` 80 times a week; 25 s covers a slow run without a second tick.
- */
-export const SMOKE_BUDGET_MS = 25_000;
-/**
- * The unshare and delete in the finally (cloud#685): still short, and timed
- * separately, so a slow cleanup can never eat the budget the checks need. The
- * fleet reserves 2 of these, not 2 full call timeouts.
- */
-export const SMOKE_CLEANUP_CALL_MS = 3_000;
+/** One call's timeout. */
+export const SMOKE_CALL_MS = 3_000;
+/** The whole smoke's budget, cleanup aside. */
+export const SMOKE_BUDGET_MS = 10_000;
 /** The bus check's note with FLEET_SMOKE_BUS off. */
 export const SMOKE_BUS_SKIPPED = "bus: skipped, FLEET_SMOKE_BUS off";
 /** The share check's note with no share target set. */
@@ -79,10 +65,7 @@ export type SmokeCheck =
 /**
  * - pass: every check passed.
  * - assert: the canary answered wrongly: halts the version at once.
- * - transport: a 5xx or a 429: counts once, and a second one halts (#685).
- * - timeout: the call did not answer in time (or the network errored). Kept
- *   apart from `transport` (#685): a cold canary is slow, not broken, so it
- *   takes FLEET_SMOKE_TIMEOUT_HALTS of these to halt, and a pass clears them.
+ * - transport: a timeout, a network error, a 5xx or a 429: counts once.
  * - config: the smoke can't run as set up (no token, a token /me refuses,
  *   smoke not a plain member, a bad share target): never a halt, never a pass.
  * - budget: the scheduler ran out of time: neither; the next tick reruns.
@@ -91,14 +74,8 @@ export type SmokeResult =
   | { ok: true; notes: string[] }
   | {
       ok: false;
-      kind: "assert" | "transport" | "timeout" | "config" | "budget";
+      kind: "assert" | "transport" | "config" | "budget";
       check: SmokeCheck;
-      /**
-       * Which call failed, its status when there was one, and how long it
-       * took (cloud#685): the only way a halt can name its cause. Never a body,
-       * a token or a query string.
-       */
-      detail?: { path: string; status?: number; ms: number };
     };
 
 export type SmokeFetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -136,23 +113,11 @@ export interface SmokeInput {
 }
 
 class Fail extends Error {
-  readonly kind: "assert" | "transport" | "timeout" | "config" | "budget";
-  readonly check: SmokeCheck;
-  readonly path: string;
-  readonly status?: number;
-  readonly ms: number;
-
   constructor(
-    kind: "assert" | "transport" | "timeout" | "config" | "budget",
-    check: SmokeCheck,
-    detail: { path: string; status?: number; ms: number },
+    readonly kind: "assert" | "transport" | "config" | "budget",
+    readonly check: SmokeCheck,
   ) {
     super(`${kind}:${check}`);
-    this.kind = kind;
-    this.check = check;
-    this.path = detail.path;
-    this.status = detail.status;
-    this.ms = detail.ms;
   }
 }
 
@@ -187,27 +152,13 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
     check: SmokeCheck,
     path: string,
     init: RequestInit = {},
-    o2: {
-      auth?: boolean;
-      noBudget?: boolean;
-      discard?: boolean;
-      /** The finally's unshare and delete: shorter, and never counted as slow. */
-      cleanup?: boolean;
-    } = {},
+    o2: { auth?: boolean; noBudget?: boolean; discard?: boolean } = {},
   ) => {
-    const started = clock();
-    const timeout = o2.cleanup ? SMOKE_CLEANUP_CALL_MS : callMs;
-    const detail = (status?: number) => ({
-      path,
-      ...(status === undefined ? {} : { status }),
-      ms: Math.max(0, clock() - started),
-    });
     if (deadline !== undefined && !o2.noBudget && clock() + callMs > deadline)
-      throw new Fail("budget", check, detail());
+      throw new Fail("budget", check);
     const headers = new Headers(init.headers);
     if (o2.auth !== false) headers.set("authorization", `Bearer ${token}`);
     const controller = new AbortController();
-    let status: number | undefined;
     const request = async () => {
       const res = await o.fetch(`${origin}${path}`, {
         ...init,
@@ -215,42 +166,32 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
         redirect: "manual",
         signal: controller.signal,
       });
-      status = res.status;
       let text = "";
       if (!res.ok || o2.discard || init.method === "DELETE") {
         await res.body?.cancel();
       } else {
         text = await res.text();
       }
-      // A 5xx or 429 is the canary answering wrongly; a timeout below is not.
       if (res.status >= 500 || res.status === 429)
-        throw new Fail("transport", check, detail(res.status));
+        throw new Fail("transport", check);
       return { status: res.status, headers: res.headers, text };
     };
     try {
-      return await within(request(), timeout);
-    } catch (e) {
+      return await within(request(), callMs);
+    } catch {
       controller.abort();
-      if (e instanceof Fail) throw e;
-      throw new Fail("timeout", check, detail(status));
+      throw new Fail("transport", check);
     }
   };
   const json = (check: SmokeCheck, res: { text: string }): unknown => {
     try {
       return JSON.parse(res.text);
     } catch {
-      throw new Fail("assert", check, {
-        path: "-",
-        ms: 0,
-      });
+      throw new Fail("assert", check);
     }
   };
   const expect = (check: SmokeCheck, ok: boolean) => {
-    if (!ok)
-      throw new Fail("assert", check, {
-        path: "-",
-        ms: 0,
-      });
+    if (!ok) throw new Fail("assert", check);
   };
   let artifactId: string | null = null;
   let shared = false;
@@ -273,7 +214,7 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
     const me = await call("signin", "/api/v1/me");
     if (me.status === 401 || me.status === 403) {
       // A revoked token, or PAT auth broken by this release: never a pass.
-      throw new Fail("config", "token_rejected", { path: "-", ms: 0 });
+      throw new Fail("config", "token_rejected");
     }
     expect("signin", me.status === 200);
     const user = (json("signin", me) as { user?: Record<string, unknown> })
@@ -283,19 +224,19 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
       typeof user?.id === "string" && typeof user.email === "string",
     );
     if (user?.status !== undefined && user.status !== "active")
-      throw new Fail("config", "smoke_a", { path: "-", ms: 0 });
+      throw new Fail("config", "smoke_a");
     // Least privilege: a plain member, never an admin or owner.
-    if (user?.role !== "member") throw new Fail("config", "smoke_a", { path: "-", ms: 0 });
+    if (user?.role !== "member") throw new Fail("config", "smoke_a");
     const mine = String(user.email).toLowerCase();
     if (sharing) {
-      if (mine === shareTo) throw new Fail("config", "share", { path: "-", ms: 0 });
+      if (mine === shareTo) throw new Fail("config", "share");
       // No mail to an outsider: the target must share smoke's domain,
       // checked before any share is made (the server mails a non-member).
       if (
         mine.slice(mine.lastIndexOf("@")) !==
         shareTo.slice(shareTo.lastIndexOf("@"))
       )
-        throw new Fail("config", "share", { path: "-", ms: 0 });
+        throw new Fail("config", "share");
     }
     const prov = await call("signin", "/auth/providers", {}, { auth: false });
     expect("signin", prov.status === 200);
@@ -485,16 +426,7 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
   } catch (e) {
     result =
       e instanceof Fail
-        ? {
-            ok: false,
-            kind: e.kind,
-            check: e.check,
-            detail: {
-              path: e.path,
-              ...(e.status === undefined ? {} : { status: e.status }),
-              ms: e.ms,
-            },
-          }
+        ? { ok: false, kind: e.kind, check: e.check }
         : // Not the canary's answer: an error of ours counts once, never a halt.
           { ok: false, kind: "transport", check: "signin" };
   } finally {
@@ -511,7 +443,7 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
               "share",
               `${art}/shares/${encodeURIComponent(shareTo)}`,
               { method: "DELETE" },
-              { noBudget: true, cleanup: true },
+              { noBudget: true },
             );
 
             if (result.ok && !(un.status === 204 || un.status === 200))
@@ -531,7 +463,6 @@ export async function smoke(o: SmokeInput): Promise<SmokeResult> {
           { method: "DELETE" },
           {
             noBudget: true,
-            cleanup: true,
           },
         );
 
