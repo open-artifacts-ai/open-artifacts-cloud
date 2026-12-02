@@ -515,6 +515,38 @@ describe("create from the sign-up host (R4, self-serve policy)", () => {
     expect(e.queued).toHaveLength(0);
   });
 
+  // cloud#677: brand and internal look-alikes stay ours. Admin and token
+  // creates may still take them; self-serve may not.
+  it.each(["hq", "oa", "blog", "cloud", "agents", "oa-team"])(
+    "a self-serve create of the brand slug %s is slug_reserved, nothing queued (#677)",
+    async (slug) => {
+      const e = env({ SIGNUPS_ENABLED: "true" });
+      const { sid } = await signIn(e);
+      const r = await create(e, sid, {}, { slug });
+      expect(r.status).toBe(400);
+      expect(((await r.json()) as { error: { code: string } }).error.code).toBe(
+        "slug_reserved",
+      );
+      expect(await db.prepare("SELECT 1 FROM signups").first()).toBeNull();
+      expect(e.queued).toHaveLength(0);
+    },
+  );
+
+  it("the sign-up slug check says reserved for a brand slug and ok for a free one (#677)", async () => {
+    const e = env({ SIGNUPS_ENABLED: "true" });
+    const { sid } = await signIn(e);
+    const headers = { cookie: `${SIGNUP_COOKIE}=${sid}` };
+    const status = async (s: string) =>
+      (
+        (await (
+          await call(e, `${SIGNUP}/api/v1/slugs/${s}`, { headers })
+        ).json()) as { status: string }
+      ).status;
+    expect(await status("hq")).toBe("reserved");
+    expect(await status("oa-team")).toBe("reserved");
+    expect(await status("acme")).toBe("ok");
+  });
+
   it("CSRF: wrong Origin, no token, a token from the admin derivation are all 403", async () => {
     const e = env({ SIGNUPS_ENABLED: "true" });
     const { sid } = await signIn(e);

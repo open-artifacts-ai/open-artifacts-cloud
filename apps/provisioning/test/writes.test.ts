@@ -314,6 +314,31 @@ describe("R4 create by an admin session", () => {
     ).toBe("reserved");
   });
 
+  // cloud#677: SIGNUP_RESERVED_SLUGS block self-serve only. Admin and token
+  // creates may claim a brand name (`hq.<app-domain>`), and R18 for them still
+  // says ok.
+  it.each(["hq", "oa", "blog", "cloud", "agents", "oa-team"])(
+    "brand slug %s is not reserved for admin or token creates (#677)",
+    async (slug) => {
+      const first = fakeEnv();
+      expect(
+        (await call(first, ADMIN_P, "R18", { params: { slug } })).body.status,
+      ).toBe("ok");
+      for (const p of [ADMIN_P, WRITE]) {
+        const e = fakeEnv();
+        // One slug, two principals: the first create takes it, so the second
+        // gets a clean platform first (slug state is the DB, not the env).
+        await resetDb();
+        const { sendWelcome: _s, ...body } = leo({ slug });
+        const r = await call(e, p, "R4", {
+          body: p === ADMIN_P ? { ...body, sendWelcome: true } : body,
+        });
+        expect(r.code, `${slug} as ${p.kind}`).toBeUndefined();
+        expect(r.status).toBe(202);
+      }
+    },
+  );
+
   it("the red-line fixture path (OIDC) still creates rl- installs, and R18 says ok", async () => {
     const e = fakeEnv();
     const r = await call(e, OIDC_P, "R4", {

@@ -7,6 +7,7 @@ import {
   fieldRulesOf,
   type OidcWorkflow,
   parseTestInstallActorKey,
+  signupSlugError,
   slugError,
   type Tier,
 } from "@oa/provisioning-contract";
@@ -67,12 +68,23 @@ export const liveClaim = async (env: Env, sub: string) =>
     .bind(sub)
     .first()) !== null;
 
-function slugRule(slug: string, p: Principal & PrincipalFacts, env: Env) {
-  const e = slugError(slug);
+/**
+ * The slug rule, in the caller's own context. A self-serve signup also gets
+ * SIGNUP_RESERVED_SLUGS (open-artifacts-cloud#677: brand and internal
+ * look-alikes such as `hq` or `blog` are ours to claim), while admin, token and
+ * OIDC creates keep using slugError and may still take those names. `rl-`
+ * stays refused for everyone but the red-line gate.
+ */
+function slugRule(
+  slug: string,
+  p: Principal & PrincipalFacts,
+  env: Env,
+  selfServe: boolean,
+) {
+  const e = selfServe ? signupSlugError(slug) : slugError(slug);
   if (e) throw new ApiError(e);
   if (isFixtureSlugRefused(p, env, slug)) throw new ApiError("slug_reserved");
 }
-
 const GMAIL_DOMAINS = ["gmail.com", "googlemail.com"];
 const isGmailAddress = (email: string): boolean =>
   GMAIL_DOMAINS.includes(email.slice(email.lastIndexOf("@") + 1).toLowerCase());
@@ -173,7 +185,7 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
 
   const user = p.kind === "user";
   const ss = user ? await selfServePolicy(a, p, body) : null;
-  slugRule(body.slug, p, env);
+  slugRule(body.slug, p, env, ss !== null);
   const testHooks = body.testHooks === true;
   // Pinned here, so the provisioner never picks the newest by itself.
   const version = await resolveRelease(
