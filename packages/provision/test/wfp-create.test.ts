@@ -1983,8 +1983,6 @@ describe("WfpProvisioner.create", () => {
       "DIRECTORY_TOKEN_KEY",
       "INSTALL_OPTOUT_KEY",
       "SESSION_SECRET",
-      "VAPID_PRIVATE_KEY",
-      "VAPID_PUBLIC_KEY",
     ]);
   });
 

@@ -24,7 +24,8 @@ describe("hosted-backfill.yml", () => {
     expect(Object.keys(w.on)).toEqual(["workflow_dispatch"]);
     const i = w.on.workflow_dispatch.inputs;
     expect(Object.keys(i).sort()).toEqual(["confirm", "dry_run", "env", "op"]);
-    expect(i.op.options).toEqual(["push-keys", "optout-key"]);
+    // #3024 step 7: the push pair's backfill is gone.
+    expect(i.op.options).toEqual(["optout-key"]);
     expect(i.env.options).toEqual(["staging", "prod"]);
     expect(i.dry_run.default).toBe(true);
     expect(w.permissions).toEqual({ contents: "read" });
@@ -50,12 +51,12 @@ describe("hosted-backfill.yml", () => {
     expect(named("Remove the token file").if).toBe("${{ always() }}");
   });
 
-  it("calls only the two backfill commands, never with --detail", () => {
+  it("calls only the remaining backfill command, never with --detail", () => {
     const run = named("Backfill").run as string;
     const calls = [...run.matchAll(/--filter @oa\/hosted start (\S+)/g)].map(
       (m) => m[1],
     );
-    expect(calls).toEqual(["backfill-push-keys", "backfill-optout-key"]);
+    expect(calls).toEqual(["backfill-optout-key"]);
     expect(run).not.toContain("--detail");
     expect(run).toContain("--dry-run");
     expect(named("Backfill").env.OA_HOSTED_ENVIRONMENT).toBe(
