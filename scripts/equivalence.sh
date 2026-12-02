@@ -68,9 +68,6 @@ ALLOW=(
   .github/workflows/pin-bump.yml
   .github/workflows/pin-land.yml
   .github/workflows/hosted-release-alert.yml
-  .github/workflows/staging-release-chain.yml
-  scripts/ci/staging-release-chain.ts
-  scripts/ci/staging-release-chain.test.ts
   scripts/ci/bus-pin-build.ts
   scripts/ci/bus-pin-build.test.ts
   scripts/ci/pin-bump.ts
