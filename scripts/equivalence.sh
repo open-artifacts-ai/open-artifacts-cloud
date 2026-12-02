@@ -221,10 +221,34 @@ done < "$plist"
 
 # Every listed path must still exist in CLOUD: at its own path or, for a hosted
 # workflow, under hosted-workflows/ or .github/workflows/. Deletions inside a
-# path stay CLOUD's call, and so is dropping a whole listed path (cloud #642:
-# a replaced workflow is deleted here first, and the list follows at the next
-# pin). A path that is gone from BOTH trees is that deliberate deletion; a path
-# public still has and CLOUD lost is a real divergence.
+# path stay CLOUD's call. Dropping a whole listed path is not, with one
+# exception: cloud #642 deletes the replaced release workflows and scripts here
+# before public's list drops their names at the next pin, so they are listed
+# below for exactly that window. Anything else that goes missing still fails,
+# and the list is emptied once the pin carries the shorter list.
+DELETED_PENDING_LIST=(
+  .github/workflows/hosted-publish.yml
+  .github/workflows/prod-release-chain.yml
+  .github/workflows/staging-release-chain.yml
+  scripts/ci/chain-dispatch.test.ts
+  scripts/ci/chain-dispatch.ts
+  scripts/ci/hosted-publish-resolve.sh
+  scripts/ci/hosted-publish-workflow.test.ts
+  scripts/ci/hosted-publish.test.ts
+  scripts/ci/prod-release-chain.test.ts
+  scripts/ci/prod-release-chain.ts
+  scripts/ci/staging-release-chain.test.ts
+  scripts/ci/staging-release-chain.ts
+  scripts/ci/staging-smoke-gate.sh
+  scripts/ci/staging-smoke-gate.test.ts
+)
+deleted_ok() { # a listed path this repo deleted on purpose (#642)
+  local q
+  for q in "${DELETED_PENDING_LIST[@]}"; do
+    [ "$1" = "$q" ] && return 0
+  done
+  return 1
+}
 missing=0
 for q in "${private[@]}"; do
   if [ -e "$PRIV/$q" ] || [ -L "$PRIV/$q" ]; then continue; fi
@@ -232,12 +256,12 @@ for q in "${private[@]}"; do
     wf="hosted-workflows/${q#.github/workflows/}"
     if [ -e "$PRIV/$wf" ] || [ -L "$PRIV/$wf" ]; then continue; fi
   fi
-  if [ -e "$ref/$q" ] || [ -L "$ref/$q" ]; then
-    echo "equivalence: DIFF: listed path $q is gone from this repo, but public at the pin still has it" >&2
-    missing=$((missing + 1))
-  else
-    echo "equivalence: note: listed path $q is gone from this repo and from public at the pin (a deliberate deletion)" >&2
+  if deleted_ok "$q"; then
+    echo "equivalence: note: $q was deleted here on purpose (cloud #642); the list follows at the next pin" >&2
+    continue
   fi
+  echo "equivalence: DIFF: listed path $q is gone from this repo (CLOUD must keep every listed path)" >&2
+  missing=$((missing + 1))
 done
 [ "$missing" -eq 0 ] || die "$missing listed private path(s) missing from this repo"
 
