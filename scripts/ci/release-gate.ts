@@ -230,12 +230,12 @@ export function parkedReport(o: {
     issue: {
       action,
       title,
-      body: `${head}\n\nThe latest run did not succeed, so every later release waits behind it. Recovery is a human pick (see #707). pin-land never retries, reruns or dispatches anything.\n\n${recovery}\n\nThis issue closes when pin-land next lands a pin.`,
+      body: `${head}\n\nThe latest run did not succeed, so every later release waits behind it. Recovery is a human pick (see #707). It links the failed run above and, when one exists, the "hosted-release failed" blocker (the release failure). pin-land never retries, reruns or dispatches anything.\n\n${recovery}\n\nThis issue closes when pin-land next lands a pin.`,
     },
   };
 }
 
-type RunRow = ParkedRun & { at: string; event?: string };
+type RunRow = ParkedRun & { at: string; event?: string; head_sha?: string };
 /** Pure: the newest row by creation time, or null. */
 export function newestRun(rows: RunRow[]): ParkedRun | null {
   const top = [...rows].sort((a, b) =>
@@ -261,7 +261,7 @@ export function readLatestRelease(
   if (!/^v\d+\.\d+\.\d+$/.test(mainTag))
     throw new Error("main's PUBLIC_PIN has no valid tag=");
   const row = (wf: string, filter: string) =>
-    `[.workflow_runs[] | select(${filter}) | {workflow: "${wf}", id, url: .html_url, conclusion, status, at: .created_at, event}]`;
+    `[.workflow_runs[] | select(${filter}) | {workflow: "${wf}", id, url: .html_url, conclusion, status, at: .created_at, event, head_sha}]`;
   const read = (wf: string, filter: string): RunRow[] => {
     const rows = JSON.parse(
       gh(exec, [
@@ -285,10 +285,27 @@ export function readLatestRelease(
       "--jq",
       '[.jobs[] | select(.name == "hosted-dry-run") | .conclusion][0] // ""',
     ]).trim() === "skipped";
+  // Stage run titles carry no tag: a run belongs to main's pin only when
+  // PUBLIC_PIN at its head sha names mainTag.
+  const samePin = (r: RunRow): boolean => {
+    if (!r.head_sha || !/^[0-9a-f]{40}$/.test(r.head_sha)) return false;
+    const b64 = gh(exec, [
+      "api",
+      `repos/${repo}/contents/PUBLIC_PIN?ref=${r.head_sha}`,
+      "--jq",
+      ".content",
+    ]);
+    return (
+      tagOf(Buffer.from(b64.replace(/\s/g, ""), "base64").toString("utf8")) ===
+      mainTag
+    );
+  };
+  // Newest first, at most the 20 rows read; stop at the first real run of this pin.
+  const stage = read(STAGE_WORKFLOW, `.display_title == "cloud-release-stage"`)
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+    .find((r) => real(r) && samePin(r));
   return newestRun([
-    ...read(STAGE_WORKFLOW, `.display_title == "cloud-release-stage"`).filter(
-      real,
-    ),
+    ...(stage ? [stage] : []),
     ...read(
       CLOUD_PROD_WORKFLOW,
       `.display_title == "${CLOUD_PROD_TITLE}${mainTag}" or .display_title == "cloud-release-prod ${mainTag}"`,

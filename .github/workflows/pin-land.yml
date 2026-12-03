@@ -162,9 +162,14 @@ jobs:
           opened=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq "[.[] | select(.title | startswith(\"$prefix\")) | .number][]")
           if [ "$PARKED_ACTION" = open ]; then
             if [ -z "$opened" ]; then
+              # The release-failure blocker (hosted-release-alert.yml): the open one, else the newest in any state.
+              rf=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == "hosted-release failed") | .number][0] // empty')
+              [ -n "$rf" ] || rf=$(gh issue list --repo "$REPO" --state all --label blocker --limit 100 --json number,title,createdAt --jq '[.[] | select(.title == "hosted-release failed")] | sort_by(.createdAt) | last | .number // empty')
+              body="$PARKED_BODY"
+              [ -z "$rf" ] || body="$body"$'\n\n'"Release failure: #$rf"
               labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
               grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-              gh issue create --repo "$REPO" --title "$PARKED_TITLE" --label blocker --body "$PARKED_BODY"$'\n\n'"Seen by: $RUN"
+              gh issue create --repo "$REPO" --title "$PARKED_TITLE" --label blocker --body "$body"$'\n\n'"Seen by: $RUN"
             fi
           elif [ "$LANDED" = true ] && [ "$PARKED_ACTION" != keep ]; then
             for n in $opened; do

@@ -444,6 +444,11 @@ describe("pin-bump.yml", () => {
       expect(run).toContain('prefix="release parked:"');
       expect(run).toContain("gh issue create");
       expect(run).toContain('gh issue close "$n"');
+      // the release-failure blocker is looked up, never hardcoded
+      expect(run).toContain('.title == "hosted-release failed"');
+      expect(run).toContain("--state all");
+      expect(run).toContain("Release failure: #$rf");
+      expect(run).not.toContain("#701");
       expect(run).not.toMatch(/gh workflow run|gh run rerun|sleep/);
       expect(landJobs.land.outputs.parked_action).toContain(
         "steps.land.outputs",
@@ -1403,6 +1408,7 @@ describe("parked release report (#709)", () => {
     expect(r.issue.title.startsWith(PARKED_TITLE_PREFIX)).toBe(true);
     expect(r.issue.body).toContain(run().url);
     expect(r.issue.body).toContain("#707");
+    expect(r.issue.body).toContain("hosted-release failed");
   });
 
   it.each(["cancelled", "timed_out"])("a %s latest run opens an issue", (c) => {
@@ -1467,7 +1473,10 @@ describe("parked release report (#709)", () => {
       event?: string;
       /** conclusion of the run's hosted-dry-run job */
       dry?: string;
+      /** PUBLIC_PIN tag at the run's head sha; main's tag when unset */
+      pin?: string;
     };
+    const sha = (id: number) => String(id).padStart(40, "a");
     const world = (all: Row[]) => {
       const seen: string[] = [];
       const exec = (_c: string, args: string[]) => {
@@ -1480,6 +1489,17 @@ describe("parked release report (#709)", () => {
             stdout: all.find((r) => r.id === Number(jobs[1]))?.dry ?? "",
             stderr: "",
           };
+        const pinAt = /contents\/PUBLIC_PIN\?ref=([0-9a-f]{40})/.exec(path);
+        if (pinAt) {
+          const r = all.find((x) => sha(x.id) === pinAt[1]);
+          return {
+            code: 0,
+            stdout: Buffer.from(
+              `# pin\ntag=${r?.pin ?? "v0.315.0"}\nsha=x\n`,
+            ).toString("base64"),
+            stderr: "",
+          };
+        }
         const wf = /workflows\/([^/]+)\/runs/.exec(path)?.[1];
         const out = all
           .filter((r) => r.wf === wf)
@@ -1491,6 +1511,7 @@ describe("parked release report (#709)", () => {
             status: "completed",
             at: r.at,
             event: r.event ?? "push",
+            head_sha: sha(r.id),
           }));
         return { code: 0, stdout: JSON.stringify(out), stderr: "" };
       };
@@ -1506,12 +1527,12 @@ describe("parked release report (#709)", () => {
       ]);
       const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
       expect(r).toMatchObject({ id: 2, workflow: PROD });
-      expect(w.seen).toHaveLength(3);
+      expect(w.seen).toHaveLength(4);
       expect(w.seen[0]).toContain("branch=main");
-      expect(w.seen[1]).toContain(
+      expect(w.seen[2]).toContain(
         "cloud-release-prod redline-staging v0.315.0",
       );
-      expect(w.seen[2]).toContain('"redline-staging v0.315.0"');
+      expect(w.seen[3]).toContain('"redline-staging v0.315.0"');
       expect(w.seen.every((x) => x.startsWith("api "))).toBe(true);
     });
     it("a dry-run dispatch newer than a failed push run is dropped: the failed run is chosen, action open", () => {
@@ -1537,6 +1558,23 @@ describe("parked release report (#709)", () => {
           latestRun: r,
         }).issue.action,
       ).toBe("open");
+    });
+    it("a newer stage run of another pin is skipped; the older matching one is chosen", () => {
+      const w = world([
+        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
+        { wf: STAGE, id: 5, at: "2026-12-03T08:00:00Z", pin: "v0.318.1" },
+      ]);
+      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toMatchObject({
+        id: 1,
+      });
+      // newest first: the other pin's run is read, then the match, then stop
+      expect(w.seen.filter((x) => x.includes("/contents/"))).toHaveLength(2);
+    });
+    it("no stage run of this pin and no prod or red-line run: null", () => {
+      const w = world([
+        { wf: STAGE, id: 5, at: "2026-12-03T08:00:00Z", pin: "v0.318.1" },
+      ]);
+      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toBeNull();
     });
     it("a dispatched real run (hosted-dry-run skipped) counts", () => {
       const w = world([
