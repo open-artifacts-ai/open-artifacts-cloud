@@ -293,7 +293,10 @@ const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'
 // more than one batch's worth (FLEET_CONCURRENCY) of members failed 'internal'
 // on their first attempt for the version, that is a bug in the release, not
 // memory pressure, and none of them is forgiven. Either way a bug costs one
-// extra failed upgrade per install, then halts. `a` is the jobs alias.
+// extra failed upgrade per install, then halts. Plainly: with FLEET_CONCURRENCY
+// at 50 this bound almost never trips, so in practice the guard is "one retry,
+// then halt"; the retry's own failure is what stops a real bug. `a` is the
+// jobs alias.
 const FORGIVEN = (a: string, canary: string) =>
   `(${a}.error_code = 'internal' AND ${a}.request_id NOT LIKE '%-r1' AND ${a}.install_id <> COALESCE(${canary}, '')
   AND (SELECT COUNT(*) FROM jobs k WHERE k.actor_key = ${SYS} AND k.kind = 'upgrade' AND k.request_id LIKE 'fleet-%' AND k.request_id NOT LIKE '%-r1'
