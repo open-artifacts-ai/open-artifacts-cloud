@@ -1,0 +1,115 @@
+name: cloud-release-prebuild
+# Pre-build the hosted release while pin CI runs (cloud #644, Proposal 5).
+#
+# pin-bump.yml stages the bot's pin commit on pin-land/<tag>; ci.yml runs
+# there; pin-land.yml then fast-forwards main to that exact sha. This workflow
+# builds the hosted release on the same push, in parallel with CI, and uploads
+# it as hosted-release-prebuilt. cloud-release-stage.yml, which runs on main at
+# the same sha, reuses those bytes after re-verifying them (it only reuses a
+# successful run of this very file, on that sha, on a pin-land branch of this
+# repo), so only guard/tag + verify + sign + attach remain on main.
+#
+# No Environment and no secrets: it cannot tag, release, sign or deploy. It is
+# NOT a release gate: it is not in GATE_WORKFLOWS (scripts/ci/release-gate.ts)
+# and not in the workflow_run lists of pin-bump.yml or pin-land.yml, so an
+# in-progress pre-build never shuts the gate or wakes them. No paths filter:
+# land.ts rebuilds the branch on a moved main with a force PATCH whose diff may
+# not touch PUBLIC_PIN. Zero timers or polling loops.
+on:
+  push:
+    branches: ['pin-land/**']
+
+permissions: {}
+
+env:
+  PUBLIC_REPO: open-artifacts-ai/open-artifacts
+
+concurrency:
+  group: cloud-release-prebuild-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prebuild:
+    if: ${{ github.repository == 'open-artifacts-ai/open-artifacts-cloud' && startsWith(github.ref, 'refs/heads/pin-land/') && github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: private
+          persist-credentials: false
+      - id: pin
+        name: Read PUBLIC_PIN
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's/^tag=//p' private/PUBLIC_PIN)
+          sha=$(sed -n 's/^sha=//p' private/PUBLIC_PIN)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::PUBLIC_PIN tag '$tag' is not a stable vX.Y.Z"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::PUBLIC_PIN sha '$sha' is not a full sha"; exit 1; }
+          { echo "tag=$tag"; echo "public_sha=$sha"; } >> "$GITHUB_OUTPUT"
+      - name: The public release is published, on public main, and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+        run: |
+          set -euo pipefail
+          P="repos/$PUBLIC_REPO"
+          rel=$(gh api "$P/releases/tags/$TAG")
+          [ "$(jq -r .draft <<< "$rel")" = false ] || { echo "::error::public release $TAG is a draft"; exit 1; }
+          [ "$(jq -r .prerelease <<< "$rel")" = false ] || { echo "::error::public release $TAG is a pre-release"; exit 1; }
+          [ -n "$(jq -r '.published_at // empty' <<< "$rel")" ] || { echo "::error::public release $TAG is not published"; exit 1; }
+          ref=$(gh api "$P/git/ref/tags/$TAG")
+          sha=$(jq -r .object.sha <<< "$ref")
+          type=$(jq -r .object.type <<< "$ref")
+          for _ in 1 2 3 4; do
+            [ "$type" = tag ] || break
+            obj=$(gh api "$P/git/tags/$sha")
+            sha=$(jq -r .object.sha <<< "$obj")
+            type=$(jq -r .object.type <<< "$obj")
+          done
+          [ "$type" = commit ] && [ "$sha" = "$PUB_SHA" ] || { echo "::error::public $TAG is $sha, but PUBLIC_PIN says $PUB_SHA"; exit 1; }
+          main_sha=$(gh api "$P/git/ref/heads/main" -q .object.sha)
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read public main"; exit 1; }
+          status=$(gh api "$P/compare/$main_sha...$PUB_SHA" -q .status)
+          case "$status" in
+            behind|identical) ;;
+            *) echo "::error::public $TAG ($PUB_SHA) is not on public main (compare: $status)"; exit 1 ;;
+          esac
+          version=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$PUB_SHA" | jq -r .version)
+          [ "$version" = "${TAG#v}" ] || { echo "::error::public package.json at $PUB_SHA is $version, not ${TAG#v}"; exit 1; }
+          target=$(jq -r '.target_commitish // empty' <<< "$rel")
+          if [[ "$target" =~ ^[0-9a-f]{40}$ ]] && [ "$target" != "$PUB_SHA" ]; then
+            echo "::error::public $TAG points at $PUB_SHA but its release targets $target"; exit 1
+          fi
+          parent=$(gh api "$P/commits/$PUB_SHA" -q '.parents[0].sha')
+          [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the first parent of public $PUB_SHA"; exit 1; }
+          prev=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$parent" | jq -r .version)
+          [ "$prev" != "$version" ] || { echo "::error::public package.json's version did not change in $PUB_SHA; not the release commit"; exit 1; }
+          # Self-host deploy jobs (deploy-prod, deploy-demo, deploy-landing,
+          # verify-release) are decoupled (#642); only release-please is required.
+          runs=$(gh api "$P/actions/workflows/release-please.yml/runs?event=push&branch=main&head_sha=$PUB_SHA&per_page=100")
+          run_id=$(jq -r --arg s "$PUB_SHA" '[.workflow_runs[] | select(.head_sha == $s and .event == "push")] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
+          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "::error::no public release-please push run for $PUB_SHA"; exit 1; }
+          jobs=$(gh api "$P/actions/runs/$run_id/jobs?filter=latest&per_page=100")
+          got=$(jq -r '[.jobs[] | select(.name == "release-please")] | if length == 1 then (.[0].conclusion // "not completed") else "missing" end' <<< "$jobs")
+          [ "$got" = success ] || { echo "::error::public job release-please: $got (run $run_id)"; exit 1; }
+          echo "public $TAG ($PUB_SHA) is published, on main, and green (run $run_id)"
+      - id: ver
+        name: The release version
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - id: build
+        name: Build the hosted release
+        uses: ./private/.github/actions/hosted-build
+        with:
+          tag: ${{ steps.pin.outputs.tag }}
+          version: ${{ steps.ver.outputs.version }}
+          public_sha: ${{ steps.pin.outputs.public_sha }}
+          artifact-name: hosted-release-prebuilt
+          retention-days: "1"

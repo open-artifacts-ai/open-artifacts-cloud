@@ -1,0 +1,100 @@
+name: hosted-build
+description: >
+  Builds the hosted release (both variants, manifest.json) from the private
+  checkout at path `private` (the caller checks it out first, at the commit to
+  build) overlaid onto the pinned public commit, checks it, and uploads it as
+  an artifact. Shared by cloud-release-stage.yml (the release run) and
+  cloud-release-prebuild.yml (the pre-build while pin CI runs, #644), so the
+  two build the same way. Holds no secrets and creates no tag; the caller must
+  have revoked any token before this runs (the install and build are untrusted).
+inputs:
+  tag:
+    description: "The public release tag, vX.Y.Z"
+    required: true
+  version:
+    description: "The release version, X.Y.Z"
+    required: true
+  public_sha:
+    description: "The public commit the tag points at (PUBLIC_PIN sha)"
+    required: true
+  artifact-name:
+    description: "Name of the uploaded artifact"
+    required: true
+  retention-days:
+    description: "Retention of the uploaded artifact"
+    required: true
+outputs:
+  bundle_sha256:
+    description: "The release bundleSha256 recomputed from the built bytes"
+    value: ${{ steps.check.outputs.bundle_sha256 }}
+  manifest_sha256:
+    description: "The sha256 of manifest.json"
+    value: ${{ steps.check.outputs.manifest_sha256 }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        repository: open-artifacts-ai/open-artifacts
+        ref: ${{ inputs.public_sha }}
+        path: public
+        persist-credentials: false
+    - name: Overlay this repo onto the pinned public tree
+      shell: bash
+      run: private/scripts/overlay.sh --auto-split public private
+    - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      with:
+        package_json_file: public/package.json
+    # No dependency cache: a main-scoped pnpm store would feed the signed bytes.
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version-file: public/.nvmrc
+    - name: pnpm install
+      shell: bash
+      working-directory: public
+      run: pnpm install --frozen-lockfile
+    - name: Fetch the public release tag
+      shell: bash
+      working-directory: public
+      env:
+        TAG: ${{ inputs.tag }}
+        PUB_SHA: ${{ inputs.public_sha }}
+      run: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
+        test "$(git rev-parse "$TAG^{commit}")" = "$PUB_SHA"
+    - name: Build both variants and the release files, with manifest.json
+      shell: bash
+      working-directory: public
+      env:
+        BUS_PIN_REQUIRED: "1"
+        PUB_SHA: ${{ inputs.public_sha }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        pnpm --filter @oa/provision build
+        node --experimental-strip-types scripts/ci/bus-pin-build.ts "$VERSION" apps/server/src/version.gen.ts -- pnpm --filter @oa/server build
+        node --experimental-strip-types scripts/ci/build-hosted-release.ts "$RUNNER_TEMP/hosted" --commit "$PUB_SHA"
+    - name: The built server reports exactly the release version
+      shell: bash
+      working-directory: public
+      env:
+        VERSION: ${{ inputs.version }}
+      run: grep -Fqx "export const VERSION = \"$VERSION\";" apps/server/src/version.gen.ts
+    - id: check
+      name: Verify manifest.json, then no test hooks in the release bundle
+      shell: bash
+      working-directory: public
+      run: |
+        set -euo pipefail
+        before=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
+        pnpm check-no-test-hooks "$RUNNER_TEMP/hosted/release"
+        pnpm check-no-fake-idp "$RUNNER_TEMP/hosted/release"
+        after=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
+        [ "$before" = "$after" ] || { echo "the artifact changed during the check"; exit 1; }
+        echo "$after" >> "$GITHUB_OUTPUT"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/hosted
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

@@ -19,7 +19,8 @@ const runOf = (j: string) =>
     .join("\n");
 
 const SHA_PIN =
-  /^(\.\/_cloud\/\.github\/actions\/overlay|(actions\/(checkout|download-artifact|upload-artifact|setup-node|create-github-app-token)|pnpm\/action-setup)@[0-9a-f]{40})$/;
+  /^(\.\/_cloud\/\.github\/actions\/overlay|\.\/private\/\.github\/actions\/hosted-build|(actions\/(checkout|download-artifact|upload-artifact|setup-node|create-github-app-token)|pnpm\/action-setup)@[0-9a-f]{40})$/;
+const composite: Step = parse(read(".github/actions/hosted-build/action.yml"));
 const INSTALL = /(^|[\s;|&(`])(pnpm|npm|npx|corepack|yarn)(?=$|[\s;|&)`])/m;
 
 describe("cloud-release-stage.yml", () => {
@@ -76,7 +77,15 @@ describe("cloud-release-stage.yml", () => {
     const revokeIdx = idx((s) =>
       String(s.name ?? "").includes("Revoke the release App token"),
     );
-    const installIdx = idx((s) => String(s.name ?? "") === "pnpm install");
+    // The install and build live in the shared composite action (#644); the
+    // job's own steps hold no install, and the composite runs after the revoke.
+    const installIdx = idx(
+      (s) => s.uses === "./private/.github/actions/hosted-build",
+    );
+    expect(composite.runs.steps.map((s: Step) => s.name)).toContain(
+      "pnpm install",
+    );
+    for (const s of steps) expect(String(s.run ?? "")).not.toMatch(INSTALL);
     expect(appIdx).toBeGreaterThan(-1);
     expect(tagIdx).toBeGreaterThan(appIdx);
     expect(revokeIdx).toBeGreaterThan(tagIdx);
@@ -164,5 +173,92 @@ describe("cloud-release-stage.yml", () => {
         }
       }
     }
+  });
+
+  it("reuses a finished pre-build only for the exact commit, without waiting", () => {
+    const steps = stepsOf("hosted-build-and-check");
+    const at = (id: string) => steps.findIndex((s) => s.id === id);
+    const pre = steps[at("prebuilt")] as Step;
+    expect(at("prebuilt")).toBeGreaterThan(at("resolve"));
+    expect(pre.if).toContain("!inputs.dry_run");
+    expect(pre.env.SHA).toBe("${{ steps.resolve.outputs.sha }}");
+    expect(pre.env.GH_TOKEN).toBe("${{ github.token }}");
+    const run = String(pre.run);
+    expect(run).toContain("cloud-release-prebuild.yml/runs?head_sha=$SHA");
+    expect(run).toContain("event=push&status=success");
+    for (const f of [
+      ".head_sha == $s",
+      '.event == "push"',
+      '.conclusion == "success"',
+      ".path == $wf",
+      ".repository.full_name == $repo",
+      ".head_repository.full_name == $repo",
+      'startswith("pin-land/")',
+    ])
+      expect(run, f).toContain(f);
+    expect(run).toContain("hosted-release-prebuilt");
+    expect(run).toContain(".expired == false");
+    expect(run).not.toMatch(
+      /\b(sleep|watch)\b|gh run (watch|view)|while |until /,
+    );
+    expect(JSON.stringify(steps.slice(at("prebuilt")))).not.toContain(
+      "secrets.",
+    );
+  });
+
+  it("the reuse path downloads by run id, re-verifies with check-hosted-release.ts and uploads the same hosted-release artifact", () => {
+    const steps = stepsOf("hosted-build-and-check");
+    const dl = steps.find((s) =>
+      String(s.uses ?? "").includes("download-artifact"),
+    );
+    expect(dl?.uses).toBe(
+      "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+    );
+    expect(dl?.with).toMatchObject({
+      name: "hosted-release-prebuilt",
+      "run-id": "${{ steps.prebuilt.outputs.run_id }}",
+    });
+    const reused = steps.find((s) => s.id === "reused") as Step;
+    expect(reused.if).toContain("steps.prebuilt.outputs.run_id != ''");
+    expect(reused.run).toContain("private/scripts/ci/check-hosted-release.ts");
+    expect(reused.run).toContain(".variants.release.commit");
+    expect(reused.run).toContain(".version");
+    const ups = steps.filter((s) =>
+      String(s.uses ?? "").includes("upload-artifact"),
+    );
+    expect(ups.map((s) => s.with.name)).toEqual(["hosted-release"]);
+    expect(ups[0]?.if).toContain("steps.prebuilt.outputs.run_id != ''");
+    const build = steps.find((s) => s.id === "build") as Step;
+    expect(build.if).toContain("steps.prebuilt.outputs.run_id == ''");
+    expect(build.with["artifact-name"]).toBe("hosted-release");
+    expect(wf.jobs["hosted-build-and-check"].outputs.bundle_sha256).toContain(
+      "steps.reused.outputs.bundle_sha256",
+    );
+    expect(wf.jobs["hosted-build-and-check"].outputs.manifest_sha256).toContain(
+      "steps.reused.outputs.manifest_sha256",
+    );
+  });
+
+  it("a dry run never reuses: the lookup is skipped, so the build runs here", () => {
+    const steps = stepsOf("hosted-build-and-check");
+    const pre = steps.find((s) => s.id === "prebuilt") as Step;
+    expect(pre.if).toBe("${{ !inputs.dry_run }}");
+    // No run_id output in a dry run, so the build step's condition holds.
+    expect(steps.find((s) => s.id === "build")?.if).toBe(
+      "${{ steps.prebuilt.outputs.run_id == '' }}",
+    );
+  });
+
+  it("the shared composite builds with the same checks and is the only install path", () => {
+    const run = composite.runs.steps.map((s: Step) => s.run ?? "").join("\n");
+    expect(run).toContain("pnpm install --frozen-lockfile");
+    expect(run).toContain("pnpm check-no-test-hooks");
+    expect(run).toContain("pnpm check-no-fake-idp");
+    expect(run).toContain("overlay.sh --auto-split public private");
+    for (const s of composite.runs.steps as Step[]) {
+      if (s.uses) expect(s.uses).toMatch(SHA_PIN);
+      if (s.run) expect(s.shell).toBe("bash");
+    }
+    expect(JSON.stringify(composite)).not.toContain("secrets.");
   });
 });
