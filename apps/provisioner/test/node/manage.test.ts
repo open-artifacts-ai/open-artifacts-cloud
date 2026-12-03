@@ -8,6 +8,7 @@ import {
   leaseJobPart,
   NAMESPACES,
   parseTemplate,
+  WfpProvisioner,
 } from "@oa/provision";
 import { RESUME_JOB_MIN_VERSION } from "@oa/provision/versions";
 import { fakeProvisionerRpc } from "@oa/provisioning-contract/fakes";
@@ -49,6 +50,7 @@ import {
 import { jobHolder } from "../../src/provisioner.js";
 import { KEY_LIVE_WAITS_MS, REDLINE_STEP } from "../../src/redline.js";
 import { openSealed } from "../../src/seal.js";
+import { UPLOAD_SLOTS } from "../../src/upload-slots.js";
 import { runCreate } from "../../src/workflow.js";
 import {
   type CreateSeed,
@@ -197,6 +199,42 @@ function liveToken(installId: string, label: string, id: string) {
 }
 
 describe("upgrade and rollback (5.4)", () => {
+  it("a fleet's concurrent upgrades render UPLOAD_SLOTS at a time (cloud#694)", async () => {
+    const installs = [];
+    for (let i = 0; i < UPLOAD_SLOTS + 3; i++)
+      installs.push(await active({ slug: `slot${i}`, version: V1 }));
+    const real = WfpProvisioner.prototype.upgrade;
+    let inFlight = 0;
+    let max = 0;
+    let calls = 0;
+    const spy = vi
+      .spyOn(WfpProvisioner.prototype, "upgrade")
+      .mockImplementation(async function (this: WfpProvisioner, ...a) {
+        calls++;
+        inFlight++;
+        max = Math.max(max, inFlight);
+        // Let every other job run up to its own render before this one ends.
+        await new Promise((r) => setImmediate(r));
+        try {
+          return await real.apply(this, a);
+        } finally {
+          inFlight--;
+        }
+      });
+    try {
+      const rs = await Promise.all(
+        installs.map((s) =>
+          manage("upgrade", s.installId, { args: { from: V1, to: V2 } }),
+        ),
+      );
+      for (const r of rs) expect(r.error).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toBe(installs.length);
+    expect(max).toBe(UPLOAD_SLOTS);
+  });
+
   it("upgrade: on `to`, google kept (brokerEnabled); a replay of every step changes nothing", async () => {
     const s = await active({ slug: "upco", version: V1 });
     const r = await manage("upgrade", s.installId, {

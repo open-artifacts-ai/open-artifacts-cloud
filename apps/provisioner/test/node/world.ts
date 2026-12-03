@@ -29,6 +29,7 @@ import {
   seedRelease,
 } from "../../../../packages/provision/test/r2-memory.js";
 import { delayMs } from "../../src/steps.js";
+import { resetUploadSlots } from "../../src/upload-slots.js";
 import type { Welcome } from "../../src/welcome.js";
 import type { CreateCtx, WorkflowEnv } from "../../src/workflow.js";
 
@@ -177,6 +178,7 @@ export type World = Awaited<ReturnType<typeof world>>;
 export async function world(
   o: { held?: boolean; releases?: [string, "release" | "redline"][] } = {},
 ) {
+  resetUploadSlots();
   const clock = { t: NOW };
   const fake = new FakeCf({ now: NOW });
   const pdb = fake.seedD1(platformNames(ENV).db, PLATFORM_SQL);

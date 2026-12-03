@@ -91,6 +91,7 @@ import {
   markStep,
   readJob,
 } from "./steps.js";
+import { withUploadSlot } from "./upload-slots.js";
 import {
   type CreateCtx,
   RELEASE_GATE_STEP,
@@ -327,7 +328,7 @@ async function operate(
           }),
         );
         const u = await s("upload", MANAGE_UPLOAD_STEP, () =>
-          render(ctx, job, "upgrade", g.version, run),
+          withUploadSlot(() => render(ctx, job, "upgrade", g.version, run)),
         );
         if (u.dirty) await pauseDirty(ctx, step, job, "upgrade", run);
       }
@@ -336,7 +337,9 @@ async function operate(
     case "rollback":
       if (!job.already) {
         const u = await s("upload", MANAGE_UPLOAD_STEP, () =>
-          render(ctx, job, "rollback", job.args.to as string, run),
+          withUploadSlot(() =>
+            render(ctx, job, "rollback", job.args.to as string, run),
+          ),
         );
         if (u.dirty) await pauseDirty(ctx, step, job, "rollback", run);
       }
@@ -500,7 +503,7 @@ async function operate(
     case "update":
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
-          loginRedeploy(ctx, job, labelOf(job)),
+          withUploadSlot(() => loginRedeploy(ctx, job, labelOf(job))),
         );
       else if (job.oauth?.op === "set")
         await setOAuthStore(ctx, step, job, labelOf(job), job.oauth);
