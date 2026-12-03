@@ -128,7 +128,7 @@ find_hosted_run_in() {
     [ -n "$id" ] || continue
     [[ "$id" =~ ^[0-9]+$ ]] || fail "$label run: bad id"
     jobs="$(api "$label jobs" "$C/actions/runs/$id/jobs?filter=latest&per_page=100")"
-    if jq -e --arg n "hosted-built $tag $s" '[.jobs[] | select(.name == $n and .status == "completed" and .conclusion == "success")] | length > 0' > /dev/null <<< "$jobs"; then
+    if jq -e --arg n "hosted-built $tag $s" 'def finished: .status == "completed" or ((.conclusion | type == "string" and . != "") and (.completed_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))); [.jobs[] | select(.name == $n and finished and .conclusion == "success")] | length > 0' > /dev/null <<< "$jobs"; then
       hit="$id $cand"
       break
     fi
@@ -163,6 +163,10 @@ check_hosted_run() {
   [[ "$run_id" =~ ^[0-9]+$ ]] || fail "${hosted_wf%.yml} run: bad id"
 }
 
+# A job counts as finished when its status is completed, or when it carries a
+# string conclusion and an ISO-8601 UTC completed_at: GitHub's jobs API can
+# leave a stale status "in_progress" on a finished job (#705, #702; the same
+# rule as jobs_state in tag-ci-green.sh). Anything else fails closed.
 # check_jobs <workflow-file> <repo-path> <run-id> <required-job>...: each
 # required job completed with success, and no other job in the run failed
 # (EXEMPT_JOBS excepted).
@@ -175,7 +179,7 @@ check_jobs() {
   # One page of 100 must hold every job; otherwise a required job could hide on a later page.
   jq -e '(.total_count // -1) <= (.jobs | length)' > /dev/null <<< "$jobs" || fail "$label jobs: more than one page of jobs"
   for j in "$@"; do
-    got="$(jq -r --arg n "$j" '[.jobs[] | select(.name == $n)] | if length == 1 then (if .[0].status == "completed" then (.[0].conclusion // "unknown") else "not completed (" + (.[0].status // "unknown") + ")" end) else "missing" end' <<< "$jobs")"
+    got="$(jq -r --arg n "$j" 'def finished: .status == "completed" or ((.conclusion | type == "string" and . != "") and (.completed_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))); [.jobs[] | select(.name == $n)] | if length == 1 then (if (.[0] | finished) then (.[0].conclusion // "unknown") else "not completed (" + (.[0].status // "unknown") + ")" end) else "missing" end' <<< "$jobs")"
     [ "$got" = success ] || fail "job $j: $got"
   done
   if [ "${#EXEMPT_JOBS[@]}" -eq 0 ]; then
@@ -183,7 +187,7 @@ check_jobs() {
   else
     exempt_json="$(printf '%s\n' "${EXEMPT_JOBS[@]}" | jq -R . | jq -sc .)"
   fi
-  bad="$(jq -r --argjson exempt "$exempt_json" '[.jobs[] | select(.name as $n | $exempt | index($n) | not) | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped")) | .name + ": " + (if .status != "completed" then "not completed (" + (.status // "unknown") + ")" else (.conclusion // "unknown") end)] | first // empty' <<< "$jobs")" || fail "$label jobs: unreadable"
+  bad="$(jq -r --argjson exempt "$exempt_json" 'def finished: .status == "completed" or ((.conclusion | type == "string" and . != "") and (.completed_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))); [.jobs[] | select(.name as $n | $exempt | index($n) | not) | select((finished | not) or (.conclusion != "success" and .conclusion != "skipped")) | .name + ": " + (if (finished | not) then "not completed (" + (.status // "unknown") + ")" else (.conclusion // "unknown") end)] | first // empty' <<< "$jobs")" || fail "$label jobs: unreadable"
   [ -z "$bad" ] || fail "job $bad"
 }
 
