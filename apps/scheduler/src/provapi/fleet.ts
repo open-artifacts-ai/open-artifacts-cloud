@@ -196,6 +196,12 @@ export const FLEET_SMOKE_CONFIG_PREFIX = "fleet_smoke_config:";
 export const FLEET_BLOCKED_PREFIX = "fleet_blocked:";
 /** `fleet_retry:<id>`: it spent its one try while broken. Soaking clears it. */
 export const FLEET_RETRY_PREFIX = "fleet_retry:";
+/**
+ * `fleet_internal_retry:<version>:<id>` (cloud #697): the install's first
+ * upgrade to the version failed `internal` and its one retry was queued. An
+ * audit mark: the retry's request id, not this, makes it once-only.
+ */
+export const FLEET_INTERNAL_RETRY_PREFIX = "fleet_internal_retry:";
 /** `fleet_behind:<id>`: when the duty first saw it off the target. */
 export const FLEET_BEHIND_PREFIX = "fleet_behind:";
 /**
@@ -231,6 +237,7 @@ const VERSIONED_PREFIXES = [
   FLEET_SMOKE_HALT_PREFIX,
   FLEET_SMOKE_CONFIG_PREFIX,
   FLEET_DONE_PREFIX,
+  FLEET_INTERNAL_RETRY_PREFIX,
 ] as const;
 
 const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/;
@@ -248,11 +255,20 @@ export const fleetCanary = (v: string | undefined): string | null => {
   return isInstallId(id) ? id : null;
 };
 
-/** A fleet upgrade's request id: one per install and target. */
-export function fleetRequestId(installId: string, to: string): string {
+/**
+ * A fleet upgrade's request id: one per install and target. `retry` is the
+ * one automatic retry of a first attempt that failed `internal` (cloud #697):
+ * the suffix `-r1` makes it a second row, and the UNIQUE request id makes it
+ * the only one.
+ */
+export function fleetRequestId(
+  installId: string,
+  to: string,
+  retry = false,
+): string {
   if (!isInstallId(installId) || !/^\d+\.\d+\.\d+$/.test(to))
     throw new Error("fleet request id: bad install id or version");
-  return `fleet-${installId}-${to.replaceAll(".", "_")}`;
+  return `fleet-${installId}-${to.replaceAll(".", "_")}${retry ? "-r1" : ""}`;
 }
 
 const haltKey = (v: string, id: string) => `${FLEET_HALT_PREFIX}${v}:${id}`;
@@ -268,6 +284,21 @@ const SYS = `'${SYSTEM_ACTOR.key}'`;
 const FLEET_UP = `j.actor_key = ${SYS} AND j.kind = 'upgrade' AND j.request_id LIKE 'fleet-%'`;
 // A failure of the release: an operator's cancel, or the halt's own, is not.
 const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'`;
+// A forgiven failure (cloud #697): a first fleet attempt that ended 'internal'
+// (the provisioner ran out of memory, an unclassified step error) on a member.
+// It doesn't halt the version: the pass queues one retry ('-r1' request id),
+// and the retry's own failure, of any code, halts as any failure does. Never
+// the canary (its failure halts at once: a release bug shows there first;
+// `canary` is its id as a quoted literal, or NULL). And never a flood: when
+// more than one batch's worth (FLEET_CONCURRENCY) of members failed 'internal'
+// on their first attempt for the version, that is a bug in the release, not
+// memory pressure, and none of them is forgiven. Either way a bug costs one
+// extra failed upgrade per install, then halts. `a` is the jobs alias.
+const FORGIVEN = (a: string, canary: string) =>
+  `(${a}.error_code = 'internal' AND ${a}.request_id NOT LIKE '%-r1' AND ${a}.install_id <> COALESCE(${canary}, '')
+  AND (SELECT COUNT(*) FROM jobs k WHERE k.actor_key = ${SYS} AND k.kind = 'upgrade' AND k.request_id LIKE 'fleet-%' AND k.request_id NOT LIKE '%-r1'
+    AND k.status = 'failed' AND k.error_code = 'internal' AND k.install_id <> COALESCE(${canary}, '')
+    AND json_extract(k.args, '$.to') = json_extract(${a}.args, '$.to')) <= ${FLEET_CONCURRENCY})`;
 // What the duty may upgrade: active (not suspended, not upgrading), idle, test
 // hooks off, and either serving and healthy or on its one try: on a halted
 // version, or having halted one, with no try spent.
@@ -300,7 +331,13 @@ const HELD = `${BATCH("?1")} LIMIT 1`;
 // migration only a person may cross doesn't halt it: it stays behind, version_skew
 // shows it, and the rollout carries on. The canary's hold (?1) still halts.
 const HALT_JOBS = `SELECT j.install_id AS install_id, j.id AS job_id, j.kind AS job_kind, j.error_code AS code, substr(j.error_message, 1, 200) AS message, COALESCE(j.finished_at, j.updated_at) AS since, json_extract(j.args, '$.to') AS version
-FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND (COALESCE(j.error_code, '') <> 'migration_held' OR j.install_id = ?1)`;
+FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND (COALESCE(j.error_code, '') <> 'migration_held' OR j.install_id = ?1)
+AND NOT ${FORGIVEN("j", "?1")}`;
+// Forgiven first attempts of ?2 (the version) not yet soaked there: a retry is
+// due or in flight. ?1 is the canary (or NULL). Its install, for the retry.
+const RETRIES = `SELECT DISTINCT j.install_id AS install_id FROM jobs j
+WHERE ${FLEET_UP} AND ${FAILED} AND json_extract(j.args, '$.to') = ?2 AND ${FORGIVEN("j", "?1")}
+  AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key = '${FLEET_SOAKED_PREFIX}' || ?2 || ':' || j.install_id)`;
 // The fleet upgrade behind a mark, for the alert.
 const MARK_JOB = `SELECT j.id AS id, j.kind AS kind FROM jobs j WHERE ${FLEET_UP} AND j.install_id = ?1 AND json_extract(j.args, '$.to') = ?2 LIMIT 1`;
 const STATE = `SELECT key, value, updated_at FROM platform_state WHERE key GLOB 'fleet_*' OR key GLOB 'platform_verified:*'`;
@@ -322,8 +359,10 @@ const STILL_ON = `EXISTS (SELECT 1 FROM install_status WHERE install_id = ?3 AND
 const UNDER_CAP = `(SELECT COUNT(*) FROM jobs j WHERE ${FLEET_UP} AND j.status IN ('queued', 'running')) < ${FLEET_CONCURRENCY}`;
 // A held job isn't a failure of the release here: on the canary, the tick's
 // haltFailedJobs has already marked the version, and the first line stops it.
-const NOT_HALTED = `NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key GLOB '${FLEET_HALT_PREFIX}' || json_extract(?10, '$.to') || ':*')
-AND NOT EXISTS (SELECT 1 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND COALESCE(j.error_code, '') <> 'migration_held' AND json_extract(j.args, '$.to') = json_extract(?10, '$.to'))
+const NOT_HALTED = (
+  canary: string,
+) => `NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key GLOB '${FLEET_HALT_PREFIX}' || json_extract(?10, '$.to') || ':*')
+AND NOT EXISTS (SELECT 1 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND COALESCE(j.error_code, '') <> 'migration_held' AND json_extract(j.args, '$.to') = json_extract(?10, '$.to') AND NOT ${FORGIVEN("j", canary)})
 AND NOT EXISTS (${BATCH("json_extract(?10, '$.to')")})`;
 const SET_ONCE =
   "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2) ON CONFLICT (key) DO NOTHING";
@@ -763,6 +802,22 @@ async function onePass(
       health: string | null;
     }>(),
   );
+  // The members whose first attempt failed 'internal' (forgiven, cloud #697)
+  // go first: the one retry is part of this batch, not behind the next one.
+  const retries = new Set(
+    (
+      await d1(
+        db
+          .prepare(RETRIES)
+          .bind(canaryId, target)
+          .all<{ install_id: string }>(),
+      )
+    ).results.map((r) => r.install_id),
+  );
+  results.sort(
+    (a, b) =>
+      Number(retries.has(b.install_id)) - Number(retries.has(a.install_id)),
+  );
   let slots = FLEET_CONCURRENCY;
   let behind = 0;
   for (const r of results) {
@@ -786,6 +841,7 @@ async function onePass(
         target,
         broken,
         need,
+        retries.has(r.install_id),
       )
     )
       slots--;
@@ -1335,8 +1391,10 @@ async function upgrade(
   to: string,
   broken = false,
   need?: Need,
+  retry = false,
 ): Promise<boolean> {
   let id: string | null;
+  const canary = fleetCanary(env.FLEET_CANARY);
   try {
     id = await insertSystemJob(
       env.PLATFORM_DB,
@@ -1345,12 +1403,12 @@ async function upgrade(
         installId,
         signupId: null,
         parentJobId: null,
-        requestId: fleetRequestId(installId, to),
+        requestId: fleetRequestId(installId, to, retry),
         args: { from, to },
       },
       now,
       {
-        sql: `${STILL_ON} AND ${UNDER_CAP} AND ${NOT_HALTED}`,
+        sql: `${STILL_ON} AND ${UNDER_CAP} AND ${NOT_HALTED(canary === null ? "NULL" : `'${canary}'`)}`,
         params: [from],
       },
     );
@@ -1378,6 +1436,20 @@ async function upgrade(
     await d1(
       env.PLATFORM_DB.prepare(SET_ONCE).bind(retryKey(installId), now).run(),
     ).catch(() => console.error("provapi fleet retry_mark_failed", installId));
+  if (retry) {
+    // cloud #697: the audit mark of the one retry, for the alert and the log.
+    await d1(
+      env.PLATFORM_DB.prepare(SET_ONCE)
+        .bind(`${FLEET_INTERNAL_RETRY_PREFIX}${to}:${installId}`, now)
+        .run(),
+    ).catch(() => console.error("provapi fleet retry_mark_failed", installId));
+    console.log(
+      "provapi fleet internal_retry queued",
+      installId,
+      id,
+      `to=${to}`,
+    );
+  }
   console.log("provapi fleet upgrade queued", installId, id, `to=${to}`);
   try {
     await startJob(manage, id);
@@ -1574,8 +1646,12 @@ async function named(db: D1Database, id: string, version: string | null) {
   return { version, job_id: job?.id ?? null, job_kind: job?.kind ?? null };
 }
 
-const isHeld = async (db: D1Database, target: string) =>
-  (await d1(db.prepare(HELD).bind(target).first())) !== null;
+// A batch still unsoaked, or a forgiven 'internal' failure whose retry hasn't
+// soaked (cloud #697): an open member, so no all-clear and no halt yet.
+const isHeld = async (db: D1Database, target: string, canary: string | null) =>
+  (await d1(db.prepare(HELD).bind(target).first())) !== null ||
+  (await d1(db.prepare(`${RETRIES} LIMIT 1`).bind(canary, target).first())) !==
+    null;
 
 /**
  * fleet_halted and version_skew for this tick.
@@ -1680,7 +1756,9 @@ export async function fleetConditions(
       rows.push(row({ code: "no_target", since: now }));
     // Nothing to report, but a batch still unsoaked: no all-clear yet.
     const held =
-      rows.length === 0 && target !== null && (await isHeld(db, target));
+      rows.length === 0 &&
+      target !== null &&
+      (await isHeld(db, target, canary));
     fleet_halted = held ? unknown : { open: rows.length > 0, rows };
   } catch {
     console.error("provapi alert fleet query_error");

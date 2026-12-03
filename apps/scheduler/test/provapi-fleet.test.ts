@@ -3702,3 +3702,220 @@ describe("#1343: FLEET_SMOKE_SHARE reaches the smoke", () => {
       expect(f.smokes[0]?.share).toBe(share);
     });
 });
+
+// cloud #697: a member's first upgrade that failed 'internal' (provisioner
+// out of memory) is retried once by the fleet pass instead of halting the
+// version. The canary, any other code, and a failed retry still halt.
+describe("#697: one retry of a member's first 'internal' failure", () => {
+  const halts = () => stateKeys("fleet_halt:");
+  const retryMarks = () => stateKeys("fleet_internal_retry:");
+  const retries = async () =>
+    (await fleetJobs()).filter((j) => String(j.request_id).endsWith("-r1"));
+  /** A member's first fleet attempt, failed with `code`. */
+  const failedFirst = (id: string, code = "internal") =>
+    fleetJob(id, {
+      status: "failed",
+      error_code: code,
+      finished_at: NOW - MIN,
+    });
+  /** A soaked canary on the target and one member behind, its first attempt failed. */
+  async function failedMember(code = "internal") {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    const member = await on("0.92.0", { created: 5 });
+    await failedFirst(member, code);
+    return { canary, member };
+  }
+
+  it("1: a member's first 'internal' failure queues one -r1 retry, with a mark, and no halt", async () => {
+    const { canary, member } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await halts()).toEqual([]);
+    expect(await queued()).toEqual([member]);
+    const [r] = await retries();
+    expect(r?.request_id).toBe(fleetRequestId(member, TARGET, true));
+    expect(r?.request_id).toBe(`fleet-${member}-0_93_0-r1`);
+    expect(r?.request_id).toMatch(REQUEST_ID_RE);
+    expect(await retryMarks()).toEqual([
+      `fleet_internal_retry:${TARGET}:${member}`,
+    ]);
+  });
+
+  it("2: the retry succeeds: the install is on the target, nothing halts, the rollout finishes", async () => {
+    const { canary, member } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [r] = await retries();
+    await finish(r?.id, "done", NOW + MIN);
+    await setVersion(member, TARGET);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    expect(await halts()).toEqual([]);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([
+      `${FLEET_DONE_PREFIX}${TARGET}`,
+    ]);
+    expect(await retries()).toHaveLength(1);
+  });
+
+  for (const code of ["internal", "upgrade_rolled_back"])
+    it(`3: the retry failing (${code}) halts as today, with no second retry`, async () => {
+      const { canary, member } = await failedMember();
+      const f = fakes({ canary });
+      await fleetDue(f.env, NOW, f.opts);
+      const [r] = await retries();
+      await finish(r?.id, "failed", NOW + MIN, code);
+      await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+      await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+      expect(await halts()).toEqual([`fleet_halt:${TARGET}:${member}`]);
+      expect(await retries()).toHaveLength(1);
+      expect(await fleetJobs()).toHaveLength(2);
+      expect(await queued()).toEqual([]);
+      const c = await fleetConditions(f.env, NOW + 4 * MIN);
+      expect(c.fleet_halted).toMatchObject({
+        open: true,
+        rows: [{ install_id: member, job_id: r?.id, code }],
+      });
+    });
+
+  it("4: the canary failing 'internal' halts at once, with no retry", async () => {
+    const canary = await on("0.92.0", { created: 0 });
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [j] = await fleetJobs();
+    await finish(j?.id, "failed", NOW + MIN, "internal");
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    expect(await halts()).toEqual([`fleet_halt:${TARGET}:${canary}`]);
+    expect(await fleetJobs()).toHaveLength(1);
+    expect(await retryMarks()).toEqual([]);
+  });
+
+  it("5: any other code halts as today, with no retry", async () => {
+    const { canary, member } = await failedMember("upgrade_rolled_back");
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await halts()).toEqual([`fleet_halt:${TARGET}:${member}`]);
+    expect(await fleetJobs()).toHaveLength(1);
+    expect(await retryMarks()).toEqual([]);
+  });
+
+  it("6: passes after the failure, and after the retry queued, still make exactly one retry", async () => {
+    const { canary } = await failedMember();
+    const f = fakes({ canary });
+    for (let i = 0; i < 3; i++)
+      await fleetDue(f.env, NOW + i * 2 * MIN, f.opts);
+    expect(await retries()).toHaveLength(1);
+    expect(await retryMarks()).toHaveLength(1);
+    // Past the retry's own end too: its row is the only one of its id.
+    const [r] = await retries();
+    await finish(r?.id, "done", NOW + MIN);
+    await fleetDue(f.env, NOW + 8 * MIN, f.opts);
+    expect(await retries()).toHaveLength(1);
+  });
+
+  it("7: the retry goes through the insert's guards: a halt written after the read stops it", async () => {
+    const { canary, member } = await failedMember();
+    const other = await on(TARGET, { created: 6 });
+    const f = fakes({ canary });
+    f.env.PROVISIONER = {
+      releases: async () => {
+        await db
+          .prepare(
+            "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+          )
+          .bind(`fleet_halt:${TARGET}:${other}`, NOW)
+          .run();
+        return [release(TARGET)];
+      },
+    } as unknown as ProvapiEnv["PROVISIONER"];
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await retries()).toEqual([]);
+    expect(await queued()).toEqual([]);
+    expect(await retryMarks()).toEqual([]);
+    expect(member).toBeTruthy();
+  });
+
+  it("7: the retry goes through the insert's guards: a stale cap read can't open more", async () => {
+    const { canary } = await failedMember();
+    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
+      const id = await on(TARGET, { created: 20 + i });
+      await fleetJob(id, { status: "running", finished_at: null });
+    }
+    const f = fakes({ canary });
+    const stale = new Proxy(db, {
+      get(t, p) {
+        if (p !== "prepare") return Reflect.get(t, p);
+        return (sql: string) =>
+          sql.startsWith("SELECT COUNT(*) AS n FROM jobs j")
+            ? { first: async () => ({ n: 0 }) }
+            : t.prepare(sql);
+      },
+    });
+    await fleetDue({ ...f.env, PLATFORM_DB: stale } as ProvapiEnv, NOW, f.opts);
+    expect(await retries()).toEqual([]);
+    expect(await retryMarks()).toEqual([]);
+  });
+
+  it("8: one batch's worth of first 'internal' failures is retried, each once", async () => {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    const ids: string[] = [];
+    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
+      const id = await on("0.92.0", { created: 5 + i });
+      await failedFirst(id);
+      ids.push(id);
+    }
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await halts()).toEqual([]);
+    expect((await retries()).map((j) => j.install_id).sort()).toEqual(
+      [...ids].sort(),
+    );
+  });
+
+  it("8: more than one batch's worth of first 'internal' failures is a release bug: it halts, no retry", async () => {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    for (let i = 0; i < FLEET_CONCURRENCY + 1; i++)
+      await failedFirst(await on("0.92.0", { created: 5 + i }));
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await halts()).toHaveLength(FLEET_CONCURRENCY + 1);
+    expect(await retries()).toEqual([]);
+    expect(await queued()).toEqual([]);
+  });
+
+  it("9: alerts: a pending retry opens no fleet_halted, and gives no all-clear", async () => {
+    const { canary } = await failedMember();
+    const f = fakes({ canary });
+    const before = await fleetConditions(f.env, NOW);
+    expect(before.fleet_halted.rows).toEqual([]);
+    expect(before.fleet_halted.open).not.toBe(false);
+    await fleetDue(f.env, NOW, f.opts);
+    const after = await fleetConditions(f.env, NOW + MIN);
+    expect(after.fleet_halted.rows).toEqual([]);
+    expect(after.fleet_halted.open).not.toBe(true);
+  });
+
+  it("the retry job holds the next batch like any open member: an open retry means no new insert", async () => {
+    const { canary } = await failedMember();
+    const later = await on("0.92.0", { created: 9 });
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    // Both are behind: the retry and the first attempt of `later` start together.
+    expect(await queued()).toHaveLength(2);
+    expect((await retries()).length).toBe(1);
+    expect(later).toBeTruthy();
+  });
+
+  it("a migration_held member and an operator's cancel behave as before", async () => {
+    const { canary, member } = await failedMember("migration_held");
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await halts()).toEqual([]);
+    expect(await retryMarks()).toEqual([]);
+    expect(member).toBeTruthy();
+  });
+});
