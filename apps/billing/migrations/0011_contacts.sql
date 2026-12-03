@@ -18,11 +18,14 @@ CREATE TABLE IF NOT EXISTS contacts (
   -- confirmed to hold (-1: dirty, a write may have left it behind);
   -- stripe_gen counts writers and dirty marks, so a confirmation only stands
   -- if none came after it; stripe_tried_at orders settle (least recent
-  -- first); stripe_verify_at is a read-back due later.
+  -- first); stripe_verify_at is a read-back due later; stripe_customer is
+  -- the customer the confirmation was for (NULL: none mapped then), so a
+  -- customer mapped after a handover makes the install due again.
   stripe_seq INTEGER NOT NULL DEFAULT 0,
   stripe_gen INTEGER NOT NULL DEFAULT 0,
   stripe_tried_at INTEGER,
-  stripe_verify_at INTEGER
+  stripe_verify_at INTEGER,
+  stripe_customer TEXT
 );
 
 CREATE INDEX IF NOT EXISTS contacts_seq ON contacts (seq);

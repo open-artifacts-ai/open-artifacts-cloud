@@ -176,7 +176,7 @@ const rid = () => `req${String(++n).padStart(13, "0")}`;
 
 async function contact(
   body: Record<string, unknown>,
-  o: { install?: string; signer?: string } = {},
+  o: { install?: string; signer?: string; env?: typeof env } = {},
 ) {
   const install = o.install ?? A;
   const text = JSON.stringify({ install, ts: Date.now(), ...body });
@@ -193,7 +193,7 @@ async function contact(
       },
       body: text,
     }) as Parameters<typeof billing.fetch>[0],
-    env,
+    o.env ?? env,
   );
 }
 
@@ -492,6 +492,71 @@ describe("POST /contact (cloud #721)", () => {
     const r = await hand(id, OWNER, SECOND);
     expect(r.status).toBe(200);
     expect(await contactOf(A)).toBe(SECOND);
+    expect(stripe).toEqual([]);
+  });
+
+  it("a handover before the Stripe customer exists reaches the customer once it is mapped, with no second handover", async () => {
+    const stripe = fakeStripe();
+    const id = rid();
+    expect((await hand(id, OWNER, SECOND)).status).toBe(200);
+    expect(stripe).toEqual([]);
+    // First checkout maps a customer later (customerFor makes it with no
+    // email; checkout may fill one in).
+    await seedCustomer(A, "cus_A1");
+    stripe.emails.set("cus_A1", OWNER);
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
+  });
+
+  it("the replayed request after the customer is mapped writes it too", async () => {
+    const stripe = fakeStripe();
+    const id = rid();
+    expect((await hand(id, OWNER, SECOND)).status).toBe(200);
+    await seedCustomer(A, "cus_A1");
+    const r = await hand(id, OWNER, SECOND);
+    expect(r.status).toBe(200);
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+  });
+
+  it("a customer mapped while a no-customer confirmation is under way is not erased by it", async () => {
+    const stripe = fakeStripe();
+    // The customer is mapped right before the writer's confirmation runs.
+    let mapped = false;
+    const raced = {
+      ...env,
+      BILLING_DB: new Proxy(env.BILLING_DB, {
+        get(t, k) {
+          if (k !== "prepare") return Reflect.get(t, k).bind(t);
+          return (sql: string) => {
+            const st = t.prepare(sql);
+            if (!/^UPDATE contacts SET stripe_seq = \?3/.test(sql) || mapped)
+              return st;
+            return {
+              bind: (...a: unknown[]) => ({
+                run: async () => {
+                  mapped = true;
+                  await seedCustomer(A, "cus_A1");
+                  return st.bind(...a).run();
+                },
+              }),
+            };
+          };
+        },
+      }),
+    } as typeof env;
+    const r = await hand(rid(), OWNER, SECOND, { env: raced });
+    expect(mapped).toBe(true);
+    expect(r.status).toBe(503);
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+  });
+
+  it("a seeded install that never handed over is not written to Stripe when its customer is mapped", async () => {
+    const stripe = fakeStripe();
+    await seedCustomer(A, "cus_A1");
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
     expect(stripe).toEqual([]);
   });
 

@@ -1868,9 +1868,10 @@ const CONTACTS_MAX = 500;
 /** Each Stripe call a contact writer makes is cut off here. */
 const STRIPE_TIMEOUT_MS = 20_000;
 /**
- * A confirmed write is read back again this long after (settle): a request
- * of a writer that stopped without reading back, applied by Stripe after
- * the confirmation, is caught then.
+ * A confirmed write is read back again this long after (settle), once. The
+ * bound: a stale write of a writer that stopped without reading back is
+ * repaired if Stripe applies it within this window of the confirmation; one
+ * applied later is not (each call is aborted at STRIPE_TIMEOUT_MS).
  */
 const STRIPE_VERIFY_MS = 10 * 60_000;
 /** Installs POST /contacts/settle takes per call, least recently tried first. */
@@ -1896,7 +1897,7 @@ const CONTACT_READ_SQL = `SELECT from_email, to_email FROM contact_requests
   WHERE install_id = ?1 AND request_id = ?2`;
 const CONTACT_KNOWN_SQL = "SELECT 1 FROM contacts WHERE install_id = ?1";
 const CONTACT_LATEST_SQL = `SELECT c.email, c.request_id, c.seq, c.stripe_seq,
-    t.stripe_customer_id AS customer
+    c.stripe_gen, c.stripe_customer, t.stripe_customer_id AS customer
   FROM contacts c LEFT JOIN tiers t ON t.install_id = c.install_id
   WHERE c.install_id = ?1`;
 // A writer starts: the install is dirty until a read-back confirms it, and
@@ -1905,22 +1906,29 @@ const STRIPE_START_SQL = `UPDATE contacts SET stripe_gen = stripe_gen + 1,
     stripe_seq = -1, stripe_tried_at = ?2
   WHERE install_id = ?1 RETURNING stripe_gen`;
 // Confirmed only if Stripe was read holding the latest contact, that contact
-// is still the latest, and no writer started (or marked dirty) since.
-const STRIPE_CONFIRM_SQL = `UPDATE contacts SET stripe_seq = ?3, stripe_verify_at = ?4
-  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3`;
+// is still the latest, no writer started (or marked dirty) since, and the
+// customer written is still the one mapped (none: still none).
+const STRIPE_CONFIRM_SQL = `UPDATE contacts SET stripe_seq = ?3, stripe_verify_at = ?4,
+    stripe_customer = ?5
+  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3
+    AND (SELECT stripe_customer_id FROM tiers WHERE install_id = ?1) IS ?5`;
 // A read-back that did not match: dirty, and any confirmation made in the
 // meantime is void (the generation moves).
 const STRIPE_DIRTY_SQL = `UPDATE contacts SET stripe_gen = stripe_gen + 1, stripe_seq = -1
   WHERE install_id = ?1`;
-const STRIPE_STATE_SQL = `SELECT stripe_gen, stripe_seq, seq, stripe_verify_at FROM contacts
-  WHERE install_id = ?1`;
 const STRIPE_VERIFIED_SQL = `UPDATE contacts SET stripe_verify_at = NULL, stripe_tried_at = ?4
-  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3 AND stripe_seq = ?3`;
+  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3 AND stripe_seq = ?3
+    AND stripe_customer IS ?5
+    AND (SELECT stripe_customer_id FROM tiers WHERE install_id = ?1) IS ?5`;
 const STRIPE_TRIED_SQL =
   "UPDATE contacts SET stripe_tried_at = ?2 WHERE install_id = ?1";
-const STRIPE_DUE_SQL = `SELECT install_id FROM contacts
-  WHERE stripe_seq < seq OR stripe_verify_at <= ?1
-  ORDER BY stripe_tried_at, install_id LIMIT ?2`;
+// Due: dirty, a read-back due, or (after a handover) a customer mapped that
+// the confirmation was not for.
+const STRIPE_DUE_SQL = `SELECT c.install_id FROM contacts c
+  LEFT JOIN tiers t ON t.install_id = c.install_id
+  WHERE c.stripe_seq < c.seq OR c.stripe_verify_at <= ?1
+    OR (c.seq > 0 AND c.stripe_customer IS NOT t.stripe_customer_id)
+  ORDER BY c.stripe_tried_at, c.install_id LIMIT ?2`;
 const CONTACTS_SQL =
   "SELECT install_id, email, from_email, seq FROM contacts WHERE seq > ?1 ORDER BY seq LIMIT ?2";
 const CONTACT_SEED_SQL = `INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq)
@@ -1999,8 +2007,14 @@ type Latest = {
   request_id: string;
   seq: number;
   stripe_seq: number;
+  stripe_gen: number;
+  stripe_customer: string | null;
   customer: string | null;
 };
+
+/** Stripe confirmed on the latest contact, for the customer mapped now. */
+const settled = (c: Latest) =>
+  c.seq === 0 || (c.stripe_seq >= c.seq && c.stripe_customer === c.customer);
 
 function contactStripe(env: Env): StripeConfig {
   return {
@@ -2039,7 +2053,7 @@ async function writeStripe(
     .bind(install)
     .first<Latest>();
   if (!first) return true;
-  if (first.stripe_seq >= first.seq) return true;
+  if (settled(first)) return true;
   const start = await db
     .prepare(STRIPE_START_SQL)
     .bind(install, now)
@@ -2055,7 +2069,7 @@ async function writeStripe(
   if (!customerId) {
     const ok = await db
       .prepare(STRIPE_CONFIRM_SQL)
-      .bind(install, gen, cur.seq, null)
+      .bind(install, gen, cur.seq, null, null)
       .run();
     return ok.meta.changes > 0;
   }
@@ -2086,7 +2100,7 @@ async function writeStripe(
   if (latest && sameEmail(held, latest.email)) {
     const ok = await db
       .prepare(STRIPE_CONFIRM_SQL)
-      .bind(install, gen, latest.seq, now0() + STRIPE_VERIFY_MS)
+      .bind(install, gen, latest.seq, now0() + STRIPE_VERIFY_MS, customerId)
       .run();
     if (ok.meta.changes > 0) return true;
     return false;
@@ -2102,19 +2116,13 @@ async function writeStripe(
  */
 async function verifyStripe(env: Env, install: string, now: number) {
   const db = env.BILLING_DB;
-  const st = await db.prepare(STRIPE_STATE_SQL).bind(install).first<{
-    stripe_gen: number;
-    stripe_seq: number;
-    seq: number;
-  }>();
-  if (!st) return true;
-  if (st.stripe_seq < st.seq) return writeStripe(env, install, now);
-  await db.prepare(STRIPE_TRIED_SQL).bind(install, now).run();
   const cur = await db
     .prepare(CONTACT_LATEST_SQL)
     .bind(install)
     .first<Latest>();
   if (!cur) return true;
+  if (!settled(cur)) return writeStripe(env, install, now);
+  await db.prepare(STRIPE_TRIED_SQL).bind(install, now).run();
   const customerId = cur.customer;
   const held = customerId
     ? await stripe(install, () =>
@@ -2124,7 +2132,7 @@ async function verifyStripe(env: Env, install: string, now: number) {
   if (sameEmail(held, cur.email)) {
     const ok = await db
       .prepare(STRIPE_VERIFIED_SQL)
-      .bind(install, st.stripe_gen, cur.seq, now)
+      .bind(install, cur.stripe_gen, cur.seq, now, customerId)
       .run();
     if (ok.meta.changes > 0) return true;
   }
