@@ -39,6 +39,7 @@ export {
   StripeConfigError,
   type StripeSession,
   seatJumpLimit,
+  setCustomerEmail,
   setSeatQuantity,
   setSubscriptionQuantity,
 } from "./sessions.js";

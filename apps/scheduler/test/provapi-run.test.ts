@@ -94,6 +94,7 @@ describe("runDuties", () => {
       "sweep",
       "signups",
       "reminders",
+      "contacts",
       "purge",
       "health",
       "fleet",

@@ -406,6 +406,7 @@ describe("scheduled() and the provapi duties", () => {
       sweep: "ok",
       signups: "ok",
       reminders: "ok",
+      contacts: "ok",
       purge: "ok",
       health: "ok",
       alerts: "timeout",

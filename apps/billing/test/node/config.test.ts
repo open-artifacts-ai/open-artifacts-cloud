@@ -117,7 +117,7 @@ describe("wrangler.jsonc", () => {
 });
 
 describe("migrations", () => {
-  it("0001_init, 0002_solo_tier, 0003_solo_checked_out, 0004_test_clock, 0005_usage_applied, 0006_overage, 0007_retry, 0008_cancels_at, 0009_seats and 0010_seat_jump are the migrations; 0001 creates the three tables", () => {
+  it("0001_init, 0002_solo_tier, 0003_solo_checked_out, 0004_test_clock, 0005_usage_applied, 0006_overage, 0007_retry, 0008_cancels_at, 0009_seats, 0010_seat_jump and 0011_contacts are the migrations; 0001 creates the three tables", () => {
     const dir = join(app, "migrations");
     expect(readdirSync(dir).sort()).toEqual([
       "0001_init.sql",
@@ -130,6 +130,7 @@ describe("migrations", () => {
       "0008_cancels_at.sql",
       "0009_seats.sql",
       "0010_seat_jump.sql",
+      "0011_contacts.sql",
     ]);
     const sql = readFileSync(join(dir, "0001_init.sql"), "utf8");
     for (const t of ["tiers", "stripe_events", "usage"])
@@ -201,6 +202,15 @@ describe("migrations", () => {
     expect(sql).toMatch(
       /ALTER TABLE seats ADD COLUMN correction_pending INTEGER NOT NULL DEFAULT 0;/,
     );
+  });
+
+  it("0011 creates contacts and contact_requests (cloud #721)", () => {
+    const sql = readFileSync(join(app, "migrations/0011_contacts.sql"), "utf8");
+    expect(sql).toMatch(
+      /CREATE TABLE IF NOT EXISTS contacts \(\n {2}install_id TEXT PRIMARY KEY,/,
+    );
+    expect(sql).toMatch(/PRIMARY KEY \(install_id, request_id\)/);
+    expect(sql).not.toMatch(/ALTER|DROP|DELETE|UPDATE/);
   });
 
   it("0009 creates the seats table keyed by install (#2580)", () => {
