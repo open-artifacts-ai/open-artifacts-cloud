@@ -162,6 +162,9 @@ ALLOW=(
   scripts/ci/cloud-release.ts
   scripts/ci/cloud-release.test.ts
   scripts/ci/cloud-release-stage.test.ts
+  # Pre-build while pin CI runs (#644, Proposal 5).
+  .github/workflows/cloud-release-prebuild.yml
+  scripts/ci/cloud-release-prebuild.test.ts
   scripts/ci/cloud-release-prod.test.ts
 )
 

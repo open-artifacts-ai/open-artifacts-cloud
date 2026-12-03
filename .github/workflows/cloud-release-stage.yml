@@ -58,8 +58,8 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       sha: ${{ steps.resolve.outputs.sha }}
       public_sha: ${{ steps.resolve.outputs.public_sha }}
-      bundle_sha256: ${{ steps.check.outputs.bundle_sha256 }}
-      manifest_sha256: ${{ steps.check.outputs.manifest_sha256 }}
+      bundle_sha256: ${{ steps.build.outputs.bundle_sha256 || steps.reused.outputs.bundle_sha256 }}
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 || steps.reused.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -246,65 +246,80 @@ jobs:
           ref: ${{ steps.resolve.outputs.sha }}
           path: private
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: open-artifacts-ai/open-artifacts
-          ref: ${{ steps.resolve.outputs.public_sha }}
-          path: public
-          persist-credentials: false
-      - name: Overlay this repo onto the pinned public tree
-        run: private/scripts/overlay.sh --auto-split public private
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        with:
-          package_json_file: public/package.json
-      # No dependency cache: a main-scoped pnpm store would feed the signed bytes.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: public/.nvmrc
-      - name: pnpm install
-        working-directory: public
-        run: pnpm install --frozen-lockfile
-      - name: Fetch the public release tag
-        working-directory: public
+      # Reuse the build cloud-release-prebuild.yml did on pin-land/<tag> while
+      # pin CI ran (#644). Safe because main == that sha after the fast-forward:
+      # the prebuild ran main's own workflow and scripts on the same commit, and
+      # the artifact is data, never executed here; it is re-verified below.
+      # No waiting, no polling: no finished prebuild means build here as before.
+      - id: prebuilt
+        name: Find a finished pre-build of this exact commit
+        if: ${{ !inputs.dry_run }}
         env:
-          TAG: ${{ steps.resolve.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          WF=.github/workflows/cloud-release-prebuild.yml
+          runs=$(gh api "repos/$REPO/actions/workflows/cloud-release-prebuild.yml/runs?head_sha=$SHA&event=push&status=success&per_page=100") || { echo "no pre-build lookup; building here"; exit 0; }
+          run_id=$(jq -r --arg s "$SHA" --arg repo "$REPO" --arg wf "$WF" '[.workflow_runs[] | select(.head_sha == $s and .event == "push" and .conclusion == "success" and .path == $wf and .repository.full_name == $repo and .head_repository.full_name == $repo and (.head_branch | startswith("pin-land/")))] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
+          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "no finished pre-build of $SHA; building here"; exit 0; }
+          arts=$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?name=hosted-release-prebuilt&per_page=100") || { echo "no artifact lookup; building here"; exit 0; }
+          n=$(jq -r '[.artifacts[] | select(.name == "hosted-release-prebuilt" and .expired == false)] | length' <<< "$arts")
+          [ "$n" = 1 ] || { echo "pre-build run $run_id has $n live hosted-release-prebuilt artifacts; building here"; exit 0; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - name: Download the pre-built release
+        if: ${{ steps.prebuilt.outputs.run_id != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hosted-release-prebuilt
+          path: ${{ runner.temp }}/hosted
+          run-id: ${{ steps.prebuilt.outputs.run_id }}
+          github-token: ${{ github.token }}
+      # check-hosted-release.ts needs node with --experimental-strip-types; the
+      # composite's setup-node is skipped on this path.
+      - name: Set up node for the re-verification
+        if: ${{ steps.prebuilt.outputs.run_id != '' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
+      - id: reused
+        name: Re-verify the pre-built release against this release
+        if: ${{ steps.prebuilt.outputs.run_id != '' }}
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
           PUB_SHA: ${{ steps.resolve.outputs.public_sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
-          test "$(git rev-parse "$TAG^{commit}")" = "$PUB_SHA"
-      - name: Build both variants and the release files, with manifest.json
-        working-directory: public
-        env:
-          BUS_PIN_REQUIRED: "1"
-          PUB_SHA: ${{ steps.resolve.outputs.public_sha }}
-          VERSION: ${{ steps.resolve.outputs.version }}
-        run: |
-          pnpm --filter @oa/provision build
-          node --experimental-strip-types scripts/ci/bus-pin-build.ts "$VERSION" apps/server/src/version.gen.ts -- pnpm --filter @oa/server build
-          node --experimental-strip-types scripts/ci/build-hosted-release.ts "$RUNNER_TEMP/hosted" --commit "$PUB_SHA"
-      - name: The built server reports exactly the release version
-        working-directory: public
-        env:
-          VERSION: ${{ steps.resolve.outputs.version }}
-        run: grep -Fqx "export const VERSION = \"$VERSION\";" apps/server/src/version.gen.ts
-      - id: check
-        name: Verify manifest.json, then no test hooks in the release bundle
-        working-directory: public
-        run: |
-          set -euo pipefail
-          before=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
-          pnpm check-no-test-hooks "$RUNNER_TEMP/hosted/release"
-          pnpm check-no-fake-idp "$RUNNER_TEMP/hosted/release"
-          after=$(node --experimental-strip-types --no-warnings scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted")
-          [ "$before" = "$after" ] || { echo "the artifact changed during the check"; exit 1; }
-          echo "$after" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          m="$RUNNER_TEMP/hosted/manifest.json"
+          [ "$(jq -r .version "$m")" = "$VERSION" ] || { echo "::error::pre-built manifest version is not $VERSION"; exit 1; }
+          [ "$(jq -r .variants.release.commit "$m")" = "$PUB_SHA" ] || { echo "::error::pre-built release commit is not $PUB_SHA"; exit 1; }
+          [ "$(jq -r .variants.redline.commit "$m")" = "$PUB_SHA" ] || { echo "::error::pre-built redline commit is not $PUB_SHA"; exit 1; }
+          node --experimental-strip-types --no-warnings private/scripts/ci/check-hosted-release.ts "$RUNNER_TEMP/hosted" >> "$GITHUB_OUTPUT"
+      - name: Upload the reused release as this run's hosted-release
+        if: ${{ steps.prebuilt.outputs.run_id != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hosted-release
           path: ${{ runner.temp }}/hosted
           if-no-files-found: error
           retention-days: 7
+      # Overlay, install, build and check, shared with the pre-build.
+      - id: build
+        name: Build the hosted release here
+        if: ${{ steps.prebuilt.outputs.run_id == '' }}
+        uses: ./private/.github/actions/hosted-build
+        with:
+          tag: ${{ steps.resolve.outputs.tag }}
+          version: ${{ steps.resolve.outputs.version }}
+          public_sha: ${{ steps.resolve.outputs.public_sha }}
+          artifact-name: hosted-release
+          retention-days: "7"
+      - name: Say where the release files came from
+        run: |
+          if [ -n "$RUN_ID" ]; then echo "reused prebuild run $RUN_ID" >> "$GITHUB_STEP_SUMMARY"; else echo "built here" >> "$GITHUB_STEP_SUMMARY"; fi
+        env:
+          RUN_ID: ${{ steps.prebuilt.outputs.run_id }}
 
   # Names the commit this run built for tag-passed-checks.sh (#459).
   hosted-built:
