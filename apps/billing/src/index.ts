@@ -59,6 +59,7 @@ import {
   findOverageItem,
   handleStripeWebhook,
   pruneStripeEvents,
+  retrieveCustomerEmail,
   retrieveCustomerPaymentMethod,
   retrieveInvoiceStatus,
   SET_TIER_TIERS,
@@ -75,6 +76,7 @@ import {
   StripeConfigError,
   SUBSCRIPTION_LIVE_SQL,
   seatJumpLimit,
+  setCustomerEmail,
   setSeatQuantity,
   setSubscriptionQuantity,
   TIERS_OF_MAX,
@@ -407,6 +409,7 @@ const BODY_KEYS: Readonly<Record<string, readonly string[]>> = {
   "/trial/start": ["install", "ts"],
   "/usage": ["install", "ts", "month", "creators", "count"],
   "/seats": ["install", "ts", "members", "jumpAck"],
+  "/contact": ["install", "ts", "requestId", "fromEmail", "toEmail"],
 };
 /** Only a Stripe-hosted page is ever passed back. */
 const CHECKOUT_URL = /^https:\/\/checkout\.stripe\.com\//;
@@ -1855,6 +1858,377 @@ async function applySeats(
 /** Outcomes after which the instance should resend soon (#2580). */
 const SEATS_RETRY = new Set(["failed"]);
 
+// ------------------------------------------- billing contact (cloud #721)
+
+/** The instance's request id (@oa/shared newId: base58, 16), with room. */
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
+/** An address as the instance stores it; compared and kept lowercased. */
+const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
+const CONTACTS_MAX = 500;
+/** Each Stripe call a contact writer makes is cut off here. */
+const STRIPE_TIMEOUT_MS = 20_000;
+/**
+ * A confirmed write is read back again this long after (settle), once. The
+ * bound: a stale write of a writer that stopped without reading back is
+ * repaired if Stripe applies it within this window of the confirmation; one
+ * applied later is not (each call is aborted at STRIPE_TIMEOUT_MS).
+ */
+const STRIPE_VERIFY_MS = 10 * 60_000;
+/** Installs POST /contacts/settle takes per call, least recently tried first. */
+const SETTLE_MAX = 50;
+const now0 = () => Date.now();
+
+// Compare-and-set and the request record in one statement: a handover is
+// recorded only while the install's stored contact is fromEmail. The stored
+// contact starts as the platform's installs.owner_email (POST /contacts/seed
+// by the scheduler), never the caller's word; with no row nothing is
+// recorded. A repeat id conflicts and records nothing.
+const CONTACT_REQUEST_SQL = `INSERT INTO contact_requests (install_id, request_id, from_email, to_email, at)
+  SELECT ?1, ?2, ?3, ?4, ?5
+  WHERE (SELECT email FROM contacts WHERE install_id = ?1) = ?3
+  ON CONFLICT (install_id, request_id) DO NOTHING`;
+// Only right after the line above recorded this request: the contact moves to
+// the next seq (D1 runs one write at a time, so seqs commit in order).
+const CONTACT_SET_SQL = `UPDATE contacts SET email = ?4, from_email = ?3,
+    request_id = ?2, changed_at = ?5,
+    seq = (SELECT coalesce(max(seq), 0) + 1 FROM contacts)
+  WHERE install_id = ?1 AND changes() = 1`;
+const CONTACT_READ_SQL = `SELECT from_email, to_email FROM contact_requests
+  WHERE install_id = ?1 AND request_id = ?2`;
+const CONTACT_KNOWN_SQL = "SELECT 1 FROM contacts WHERE install_id = ?1";
+const CONTACT_LATEST_SQL = `SELECT c.email, c.request_id, c.seq, c.stripe_seq,
+    c.stripe_gen, c.stripe_customer, t.stripe_customer_id AS customer
+  FROM contacts c LEFT JOIN tiers t ON t.install_id = c.install_id
+  WHERE c.install_id = ?1`;
+// A writer starts: the install is dirty until a read-back confirms it, and
+// the bumped generation voids any confirmation still in flight.
+const STRIPE_START_SQL = `UPDATE contacts SET stripe_gen = stripe_gen + 1,
+    stripe_seq = -1, stripe_tried_at = ?2
+  WHERE install_id = ?1 RETURNING stripe_gen`;
+// Confirmed only if Stripe was read holding the latest contact, that contact
+// is still the latest, no writer started (or marked dirty) since, and the
+// customer written is still the one mapped (none: still none).
+const STRIPE_CONFIRM_SQL = `UPDATE contacts SET stripe_seq = ?3, stripe_verify_at = ?4,
+    stripe_customer = ?5
+  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3
+    AND (SELECT stripe_customer_id FROM tiers WHERE install_id = ?1) IS ?5`;
+// A read-back that did not match: dirty, and any confirmation made in the
+// meantime is void (the generation moves).
+const STRIPE_DIRTY_SQL = `UPDATE contacts SET stripe_gen = stripe_gen + 1, stripe_seq = -1
+  WHERE install_id = ?1`;
+const STRIPE_VERIFIED_SQL = `UPDATE contacts SET stripe_verify_at = NULL, stripe_tried_at = ?4
+  WHERE install_id = ?1 AND stripe_gen = ?2 AND seq = ?3 AND stripe_seq = ?3
+    AND stripe_customer IS ?5
+    AND (SELECT stripe_customer_id FROM tiers WHERE install_id = ?1) IS ?5`;
+const STRIPE_TRIED_SQL =
+  "UPDATE contacts SET stripe_tried_at = ?2 WHERE install_id = ?1";
+// Due: dirty, a read-back due, or (after a handover) a customer mapped that
+// the confirmation was not for.
+const STRIPE_DUE_SQL = `SELECT c.install_id FROM contacts c
+  LEFT JOIN tiers t ON t.install_id = c.install_id
+  WHERE c.stripe_seq < c.seq OR c.stripe_verify_at <= ?1
+    OR (c.seq > 0 AND c.stripe_customer IS NOT t.stripe_customer_id)
+  ORDER BY c.stripe_tried_at, c.install_id LIMIT ?2`;
+const CONTACTS_SQL =
+  "SELECT install_id, email, from_email, seq FROM contacts WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+const CONTACT_SEED_SQL = `INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq)
+  VALUES (?1, ?2, '', '', ?3, 0) ON CONFLICT (install_id) DO NOTHING`;
+
+const address = (v: unknown): string | null => {
+  if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase();
+  return e.length <= 254 && EMAIL.test(e) ? e : null;
+};
+
+/**
+ * POST /contact { requestId, fromEmail, toEmail } -> { requestId, email }:
+ * the instance hands its billing contact to another owner (cloud #721). The
+ * instance is the only one that knows its owners: it asserts toEmail is an
+ * active owner (it reserves both owners before it calls, open-artifacts
+ * #3758) and signs the request. Billing compares fromEmail with the stored
+ * contact, seeded from installs.owner_email (409 stale_contact; not seeded
+ * yet: 409 contact_unknown, nothing written), keeps each requestId's first
+ * result (a repeat answers it; other addresses under the same id are 409
+ * request_mismatch), then leaves the Stripe customer on the latest contact
+ * (stripeContact). A Stripe failure answers the failure: the instance
+ * retries with the same requestId, which finishes it. The scheduler makes
+ * installs.owner_email follow (GET /contacts).
+ */
+async function contact(
+  env: Env,
+  install: string,
+  body: Record<string, unknown>,
+  now: number,
+): Promise<Response> {
+  if (mismatched(body, install)) return bad("install_mismatch", 403);
+  const { requestId } = body;
+  const from = address(body.fromEmail);
+  const to = address(body.toEmail);
+  if (
+    typeof requestId !== "string" ||
+    !REQUEST_ID.test(requestId) ||
+    from === null ||
+    to === null ||
+    from === to
+  )
+    return bad("bad_body");
+  const db = env.BILLING_DB;
+  const [, , read, known] = await db.batch([
+    db.prepare(CONTACT_REQUEST_SQL).bind(install, requestId, from, to, now),
+    db.prepare(CONTACT_SET_SQL).bind(install, requestId, from, to, now),
+    db.prepare(CONTACT_READ_SQL).bind(install, requestId),
+    db.prepare(CONTACT_KNOWN_SQL).bind(install),
+  ]);
+  const row = read?.results[0] as
+    | { from_email: string; to_email: string }
+    | undefined;
+  if (!row) {
+    if (!known?.results.length) {
+      console.log("billing contact unknown", install);
+      return bad("contact_unknown", 409);
+    }
+    console.log("billing contact stale", install);
+    return bad("stale_contact", 409);
+  }
+  if (row.from_email !== from || row.to_email !== to)
+    return bad("request_mismatch", 409);
+  // Never a 200 while Stripe is behind the contact: the instance retries the
+  // same requestId, and the scheduler's settle finishes it meanwhile.
+  if (!(await writeStripe(env, install, now))) {
+    console.log("billing contact pending", install);
+    return bad("contact_pending", 503);
+  }
+  console.log("billing contact ok", install);
+  return Response.json({ requestId, email: to });
+}
+
+type Latest = {
+  email: string;
+  request_id: string;
+  seq: number;
+  stripe_seq: number;
+  stripe_gen: number;
+  stripe_customer: string | null;
+  customer: string | null;
+};
+
+/** Stripe confirmed on the latest contact, for the customer mapped now. */
+const settled = (c: Latest) =>
+  c.seq === 0 || (c.stripe_seq >= c.seq && c.stripe_customer === c.customer);
+
+function contactStripe(env: Env): StripeConfig {
+  return {
+    ...stripeConfig(env),
+    fetch: (input, init) =>
+      fetch(input, { ...init, signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS) }),
+  };
+}
+
+const sameEmail = (a: string | null, b: string) =>
+  a !== null && a.toLowerCase() === b;
+
+/**
+ * Moves the install's Stripe customer email to its latest contact; true only
+ * when this writer itself confirmed Stripe holds the latest (or it already
+ * was confirmed, or there is no customer). No lease: any number of writers
+ * may run. Each one marks the install dirty and bumps its generation, writes
+ * the contact it read, reads Stripe back, and confirms that seq only if
+ * Stripe holds the latest contact and no writer started since. A read-back
+ * that does not match, or a failed call (its write may still have landed),
+ * marks the install dirty again after its own write. So a writer whose stale
+ * write lands last always undoes any confirmation made before it landed; a
+ * writer that stopped before reading back is caught by the later read-back
+ * (stripe_verify_at) every confirmation schedules. Dirty installs are
+ * finished by POST /contacts/settle (the scheduler, each tick) or the
+ * instance's retry.
+ */
+async function writeStripe(
+  env: Env,
+  install: string,
+  now: number,
+): Promise<boolean> {
+  const db = env.BILLING_DB;
+  const first = await db
+    .prepare(CONTACT_LATEST_SQL)
+    .bind(install)
+    .first<Latest>();
+  if (!first) return true;
+  if (settled(first)) return true;
+  const start = await db
+    .prepare(STRIPE_START_SQL)
+    .bind(install, now)
+    .first<{ stripe_gen: number }>();
+  if (!start) return true;
+  const gen = start.stripe_gen;
+  const cur = await db
+    .prepare(CONTACT_LATEST_SQL)
+    .bind(install)
+    .first<Latest>();
+  if (!cur) return true;
+  const customerId = cur.customer;
+  if (!customerId) {
+    const ok = await db
+      .prepare(STRIPE_CONFIRM_SQL)
+      .bind(install, gen, cur.seq, null, null)
+      .run();
+    return ok.meta.changes > 0;
+  }
+  const cfg = contactStripe(env);
+  let held: string | null;
+  try {
+    await stripe(install, () =>
+      setCustomerEmail(
+        {
+          customerId,
+          email: cur.email,
+          idempotencyKey: `contact-${install}-${cur.request_id}-${cur.seq}-g${gen}`,
+        },
+        cfg,
+      ),
+    );
+    held = await stripe(install, () =>
+      retrieveCustomerEmail({ customerId }, cfg),
+    );
+  } catch (e) {
+    await db.prepare(STRIPE_DIRTY_SQL).bind(install).run();
+    throw e;
+  }
+  const latest = await db
+    .prepare(CONTACT_LATEST_SQL)
+    .bind(install)
+    .first<Latest>();
+  if (latest && sameEmail(held, latest.email)) {
+    const ok = await db
+      .prepare(STRIPE_CONFIRM_SQL)
+      .bind(install, gen, latest.seq, now0() + STRIPE_VERIFY_MS, customerId)
+      .run();
+    if (ok.meta.changes > 0) return true;
+    return false;
+  }
+  await db.prepare(STRIPE_DIRTY_SQL).bind(install).run();
+  console.error("billing contact stripe_behind", install);
+  return false;
+}
+
+/**
+ * A confirmed install's later read-back: true when Stripe still holds the
+ * latest contact (the read-back is cleared); otherwise it is written again.
+ */
+async function verifyStripe(env: Env, install: string, now: number) {
+  const db = env.BILLING_DB;
+  const cur = await db
+    .prepare(CONTACT_LATEST_SQL)
+    .bind(install)
+    .first<Latest>();
+  if (!cur) return true;
+  if (!settled(cur)) return writeStripe(env, install, now);
+  await db.prepare(STRIPE_TRIED_SQL).bind(install, now).run();
+  const customerId = cur.customer;
+  const held = customerId
+    ? await stripe(install, () =>
+        retrieveCustomerEmail({ customerId }, contactStripe(env)),
+      )
+    : cur.email;
+  if (sameEmail(held, cur.email)) {
+    const ok = await db
+      .prepare(STRIPE_VERIFIED_SQL)
+      .bind(install, cur.stripe_gen, cur.seq, now, customerId)
+      .run();
+    if (ok.meta.changes > 0) return true;
+  }
+  await db.prepare(STRIPE_DIRTY_SQL).bind(install).run();
+  return writeStripe(env, install, now);
+}
+
+/**
+ * POST /contacts/settle -> { settled, pending }: the scheduler's tick
+ * finishes installs whose Stripe email is dirty or due a read-back,
+ * SETTLE_MAX at a time, least recently tried first (each try stamps it), so
+ * installs that keep failing go to the back and never starve the rest.
+ */
+async function contactsSettle(env: Env) {
+  const { results } = await env.BILLING_DB.prepare(STRIPE_DUE_SQL)
+    .bind(now0(), SETTLE_MAX)
+    .all<{ install_id: string }>();
+  let settled = 0;
+  let pending = 0;
+  for (const r of results) {
+    let ok = false;
+    try {
+      ok = await verifyStripe(env, r.install_id, now0());
+    } catch {
+      ok = false;
+    }
+    if (ok) settled++;
+    else pending++;
+  }
+  return Response.json({ settled, pending });
+}
+
+/** GET /contacts?after=<seq>&limit=: each handover after the cursor, by seq. */
+async function contactsList(db: D1Database, q: URLSearchParams) {
+  const after = q.get("after");
+  const raw = q.get("limit");
+  const limit =
+    raw === null ? CONTACTS_MAX : /^\d{1,4}$/.test(raw) ? Number(raw) : 0;
+  if (
+    after === null ||
+    !/^\d{1,15}$/.test(after) ||
+    limit < 1 ||
+    limit > CONTACTS_MAX
+  )
+    return bad("bad_query");
+  const { results } = await db
+    .prepare(CONTACTS_SQL)
+    .bind(Number(after), limit)
+    .all<{
+      install_id: string;
+      email: string;
+      from_email: string;
+      seq: number;
+    }>();
+  return Response.json({
+    contacts: results.map((r) => ({
+      installId: r.install_id,
+      email: r.email,
+      fromEmail: r.from_email,
+      seq: r.seq,
+    })),
+    next: results.length === limit ? (results.at(-1)?.seq ?? null) : null,
+  });
+}
+
+/**
+ * POST /contacts/seed { contacts: [{ installId, email }] }: the scheduler
+ * copies installs.owner_email here, the baseline a first handover compares
+ * against. Never overwrites a stored contact.
+ */
+async function contactsSeed(db: D1Database, req: Request, now: number) {
+  const text = await bodyText(req);
+  const body = text === null ? null : jsonObject(text);
+  const list = body?.contacts;
+  if (!Array.isArray(list) || list.length > CONTACTS_MAX)
+    return bad("bad_body");
+  const rows: [string, string][] = [];
+  for (const c of list as { installId?: unknown; email?: unknown }[]) {
+    const email = address(c?.email);
+    if (
+      typeof c?.installId !== "string" ||
+      !INSTALL_ID.test(c.installId) ||
+      email === null
+    )
+      return bad("bad_body");
+    rows.push([c.installId, email]);
+  }
+  if (rows.length)
+    await db.batch(
+      rows.map(([id, email]) =>
+        db.prepare(CONTACT_SEED_SQL).bind(id, email, now),
+      ),
+    );
+  return Response.json({ seeded: rows.length });
+}
+
 async function seats(
   env: Env,
   install: string,
@@ -2141,11 +2515,15 @@ const GATE = new Set([
   "GET /tier",
   "GET /health",
   "GET /solo/trial-ending",
+  "GET /contacts",
+  "POST /contacts/seed",
+  "POST /contacts/settle",
   "POST /trial/start",
   "POST /usage",
   "POST /seats",
   "POST /checkout",
   "POST /portal",
+  "POST /contact",
 ]);
 
 /** True when two of the configured Team/Business price ids are the same (unset ones are skipped). */
@@ -2338,6 +2716,23 @@ export default {
     if (route === "GET /health") return Response.json({ ok: true });
     // The scheduler's trial-reminder read (no install: it lists them). The
     // gate's allowlist never forwards this path, so only a raw binding gets here.
+    // The scheduler's contact feed and seed (cloud #721): binding only, never
+    // on the gate's allowlist, like the trial-ending read below.
+    if (
+      route === "GET /contacts" ||
+      route === "POST /contacts/seed" ||
+      route === "POST /contacts/settle"
+    ) {
+      try {
+        if (route === "POST /contacts/settle") return await contactsSettle(env);
+        return route === "GET /contacts"
+          ? await contactsList(env.BILLING_DB, url.searchParams)
+          : await contactsSeed(env.BILLING_DB, req, now0());
+      } catch {
+        console.error("billing db_error");
+        return bad("unavailable", 503);
+      }
+    }
     if (route === "GET /solo/trial-ending") {
       try {
         return await soloTrialEnding(env.BILLING_DB, url.searchParams);
@@ -2381,6 +2776,14 @@ export default {
       if (route === "POST /trial/start")
         return await trialStart(env, install, body, now);
       if (route === "POST /seats") return await seats(env, install, body, now);
+      if (route === "POST /contact") {
+        try {
+          return await contact(env, install, body, now);
+        } catch (e) {
+          if (e instanceof StripeFailure) return e.res;
+          throw e;
+        }
+      }
       return await usage(env, install, body, now);
     } catch {
       // Never the error text: it can carry a D1 message.

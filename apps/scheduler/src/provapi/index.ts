@@ -8,6 +8,7 @@ import { ALERT_KEYS } from "@oa/provisioning-contract/enum-values";
 import { trialRemindersDue } from "../trial-reminder.js";
 import { alertFor, factsOf, prodcleanReport, stepAlert } from "./alerts.js";
 import { alertConditions, signupDailyCap } from "./conditions.js";
+import { contactsDue } from "./contacts.js";
 import type { ProvapiEnv } from "./env.js";
 import {
   type FleetOptions,
@@ -28,7 +29,7 @@ export type { ProvapiEnv } from "./env.js";
 export { writeTick } from "./run.js";
 
 /**
- * Each duty's budget: 115 s together, inside the 2 minutes (the fleet's 25 s
+ * Each duty's budget: 115 s together (contacts took 5 s from alerts), inside the 2 minutes (the fleet's 25 s
  * only where the smoke is off). Ticks may still overlap (a slow D1 call);
  * every duty's writes are guarded for that.
  */
@@ -36,10 +37,11 @@ export const DUTY_TIMEOUT_MS = {
   sweep: 20_000,
   signups: 5_000,
   reminders: 4_500,
+  contacts: 5_000,
   purge: 10_000,
   health: 20_000,
   fleet: 25_000,
-  alerts: 30_000,
+  alerts: 25_000,
   prune: 5_000,
 } as const satisfies Record<Duty["name"], number>;
 
@@ -101,7 +103,7 @@ export interface ProvapiOptions extends SweepDeps {
 }
 
 /**
- * Sweep, signups, trial reminders, purge, health, fleet (smoke off only,
+ * Sweep, signups, trial reminders, contacts, purge, health, fleet (smoke off only,
  * tickRunsFleet), alerts, prune: in that order, so the alerts read the tick's
  * own writes. Never throws.
  */
@@ -129,6 +131,12 @@ export function provapiTick(
       name: "reminders",
       timeoutMs: t.reminders,
       run: () => trialRemindersDue(env, now),
+    },
+    // Cloud #721: installs.owner_email follows the billing contact.
+    {
+      name: "contacts",
+      timeoutMs: t.contacts,
+      run: () => contactsDue(env, now),
     },
     { name: "purge", timeoutMs: t.purge, run: () => purgeDue(env, now) },
     {

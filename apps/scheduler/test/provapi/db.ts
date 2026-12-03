@@ -29,6 +29,7 @@ const TABLES = [
   "prodclean_reports",
   "install_versions",
   "hosts",
+  "install_contacts",
   "installs",
 ];
 

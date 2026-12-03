@@ -107,6 +107,13 @@ describe("BillingGate: allowed calls", () => {
       "/checkout": JSON.stringify({ install: A, ts: 1, plan: "team" }),
       "/portal": JSON.stringify({ install: A, ts: 1 }),
       "/seats": JSON.stringify({ install: A, ts: 1, members: 3 }),
+      "/contact": JSON.stringify({
+        install: A,
+        ts: 1,
+        requestId: "r1",
+        fromEmail: "a@x.test",
+        toEmail: "b@x.test",
+      }),
     } as Record<string, string>;
     for (const path of BILLING_GATE_ROUTES.POST) {
       const r = await passBillingGate(
@@ -133,13 +140,14 @@ describe("BillingGate: allowed calls", () => {
     );
   });
 
-  // #2580: public #3693 adds POST /seats (the per-member count). Until the pin
-  // is past it, either list passes; after the bump, drop the first.
-  it("the allowlist is exactly the fixed routes (with or without /seats)", () => {
+  // Cloud #721: public open-artifacts#3758 adds POST /contact (the billing
+  // contact handover). Until the pin is past it, either list passes; after
+  // the bump, drop the first. (The pin is past #3693's /seats.)
+  it("the allowlist is exactly the fixed routes (with or without /contact)", () => {
     expect(BILLING_GATE_ROUTES.GET).toEqual(["/tier", "/health"]);
     expect([
-      ["/trial/start", "/usage", "/checkout", "/portal"],
       ["/trial/start", "/usage", "/seats", "/checkout", "/portal"],
+      ["/trial/start", "/usage", "/seats", "/checkout", "/portal", "/contact"],
     ]).toContainEqual([...BILLING_GATE_ROUTES.POST]);
   });
 

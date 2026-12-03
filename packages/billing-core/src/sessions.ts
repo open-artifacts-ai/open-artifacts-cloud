@@ -292,6 +292,45 @@ export async function createCustomer(
 }
 
 /**
+ * Sets the customer's email (cloud #721: the billing contact handed to
+ * another owner). The caller's Idempotency-Key (contact-<install>-<request>)
+ * makes a retry the same write; Stripe's answer must name the customer.
+ */
+export async function setCustomerEmail(
+  input: { customerId: string; email: string; idempotencyKey: string },
+  cfg: StripeConfig,
+): Promise<void> {
+  const id = check(CUSTOMER, "customerId", input.customerId);
+  const { status, out } = await post(
+    cfg,
+    `/v1/customers/${id}`,
+    { email: input.email },
+    input.idempotencyKey,
+  );
+  if (out?.id !== id) throw new StripeApiError(status, "bad_answer");
+}
+
+/**
+ * The customer's email as Stripe holds it now (cloud #721: the read-back
+ * after a contact write). null when it has none.
+ */
+export async function retrieveCustomerEmail(
+  input: { customerId: string },
+  cfg: StripeConfig,
+): Promise<string | null> {
+  const id = check(CUSTOMER, "customerId", input.customerId);
+  const { status, out } = await send(
+    cfg,
+    "GET",
+    `/v1/customers/${id}`,
+    null,
+    null,
+  );
+  if (out?.id !== id) throw new StripeApiError(status, "bad_answer");
+  return typeof out.email === "string" ? out.email : null;
+}
+
+/**
  * A Stripe test clock frozen at `frozenTime` (epoch seconds), named for the
  * install. Test mode only (the key check); a live key can't make one. Answers
  * the clock_ id only.

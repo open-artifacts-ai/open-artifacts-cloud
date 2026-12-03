@@ -23,6 +23,7 @@ export const DUTY_NAMES = [
   "sweep",
   "signups",
   "reminders",
+  "contacts",
   "purge",
   "health",
   "fleet",
