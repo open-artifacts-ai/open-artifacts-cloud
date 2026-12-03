@@ -338,11 +338,14 @@ FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND (COALESCE(j.error_code, '') <> '
 AND NOT ${FORGIVEN("j", "?1")}`;
 // Forgiven first attempts of ?2 (the version) whose retry is still open: due,
 // in flight, or awaiting its soak. ?1 is the canary (or NULL). Its install, for
-// the retry. A retry that ended otherwise (canceled, held by a migration, the
+// the retry; `due` marks one not queued yet, and the caller keeps it only
+// while `version` is strictly below ?2 (compareVersions, as admission does).
+// A retry that ended otherwise (canceled, held by a migration, the
 // install gone or ineligible with no retry queued) is not open: the existing
 // rules for that ending apply, as for any member (a failed retry halts).
 const RETRY_JOB = `r.actor_key = ${SYS} AND r.kind = 'upgrade' AND r.request_id LIKE 'fleet-%-r1' AND r.install_id = j.install_id AND json_extract(r.args, '$.to') = ?2`;
-const RETRIES = `SELECT DISTINCT j.install_id AS install_id FROM jobs j
+const RETRIES = `SELECT DISTINCT j.install_id AS install_id, (SELECT version FROM install_status WHERE install_id = j.install_id) AS version,
+  NOT EXISTS (SELECT 1 FROM jobs r WHERE ${RETRY_JOB}) AS due FROM jobs j
 WHERE ${FLEET_UP} AND ${FAILED} AND json_extract(j.args, '$.to') = ?2 AND ${FORGIVEN("j", "?1")}
   AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key = '${FLEET_SOAKED_PREFIX}' || ?2 || ':' || j.install_id)
   AND (
@@ -1661,10 +1664,27 @@ async function named(db: D1Database, id: string, version: string | null) {
 
 // A batch still unsoaked, or a forgiven 'internal' failure whose retry hasn't
 // soaked (cloud #697): an open member, so no all-clear and no halt yet.
-const isHeld = async (db: D1Database, target: string, canary: string | null) =>
-  (await d1(db.prepare(HELD).bind(target).first())) !== null ||
-  (await d1(db.prepare(`${RETRIES} LIMIT 1`).bind(canary, target).first())) !==
-    null;
+const isHeld = async (
+  db: D1Database,
+  target: string,
+  canary: string | null,
+) => {
+  if ((await d1(db.prepare(HELD).bind(target).first())) !== null) return true;
+  const { results } = await d1(
+    db.prepare(RETRIES).bind(canary, target).all<{
+      version: string | null;
+      due: number;
+    }>(),
+  );
+  return results.some((r) => {
+    if (!r.due) return true;
+    try {
+      return r.version !== null && compareVersions(r.version, target) < 0;
+    } catch {
+      return false;
+    }
+  });
+};
 
 /**
  * fleet_halted and version_skew for this tick.

@@ -4006,6 +4006,30 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
     expect(c.fleet_halted).toEqual({ open: false, rows: [] });
   });
 
+  it("15: a member that moved above the target before its retry: no retry, fleet_done written, all-clear", async () => {
+    const { canary, member } = await failedMember();
+    await setVersion(member, "0.94.0");
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await retries()).toEqual([]);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([
+      `${FLEET_DONE_PREFIX}${TARGET}`,
+    ]);
+    const c = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(c.fleet_halted.open).toBe(false);
+  });
+
+  it("15: a member that moved to another version below the target is still due", async () => {
+    const { canary, member } = await failedMember();
+    await setVersion(member, "0.9.0");
+    const f = fakes({ canary });
+    const c = await fleetConditions(f.env, NOW);
+    expect(c.fleet_halted.open).toBe(null);
+    await fleetDue(f.env, NOW, f.opts);
+    expect((await retries()).map((j) => j.install_id)).toEqual([member]);
+  });
+
   it("14: a retry that is done and awaiting its soak holds, and soaking clears it", async () => {
     const { canary, member } = await failedMember();
     const f = fakes({ canary });
