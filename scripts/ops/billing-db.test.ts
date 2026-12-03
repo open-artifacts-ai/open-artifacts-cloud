@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { run } from "./billing-db.ts";
+import { run, TABLES } from "./billing-db.ts";
 import { loadMigrations } from "./platform-db.ts";
 
 // billing-db.ts (the billing target's migrations) against a local SQLite
@@ -139,6 +139,44 @@ describe("billing-db.ts", () => {
       expect.stringContaining("CREATE TABLE IF NOT EXISTS billing_migrations"),
     ]);
     expect(JSON.stringify(tracked(f))).toBe(before);
+  });
+
+  it("a tag without a migration main pins (skipped) is not asked for that migration's tables (#725)", async () => {
+    // The prod run of v0.327.0: main's script and lock, the tag's files,
+    // which stop before 0011_contacts.
+    const f = fakeDb();
+    const tag = migrations.filter((m) => m.name !== "0011_contacts.sql");
+    const r = await go(f, { migrations: tag });
+    expect(r.err).toBe("");
+    expect(r.log.at(-1)).toBe("10 migrations tracked, tables present");
+    // The same database passes verify only too, then takes 0011 later.
+    expect((await go(f, { migrations: tag, verifyOnly: true })).err).toBe("");
+    const later = await go(f);
+    expect(later.err).toBe("");
+    expect(later.log).toEqual([
+      "0011_contacts.sql applied",
+      "11 migrations tracked, tables present",
+    ]);
+  });
+
+  it("a migration in the tag still has its tables read back: one missing refuses", async () => {
+    const f = fakeDb();
+    expect((await go(f)).err).toBe("");
+    f.sqlite.exec("DROP TABLE contact_requests");
+    expect((await go(f)).err).toBe("read back: contact_requests missing");
+    expect((await go(f, { verifyOnly: true })).err).toBe(
+      "read back: contact_requests missing",
+    );
+  });
+
+  it("every read-back table names the pinned file that creates it", () => {
+    for (const [t, file] of Object.entries(TABLES)) {
+      const m = migrations.find((x) => x.name === file);
+      expect(m, `${t}: ${file}`).toBeDefined();
+      expect(m?.sql).toMatch(
+        new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?${t}\\b`),
+      );
+    }
   });
 
   it("a file added later is applied alone; the earlier ones are not run again", async () => {
