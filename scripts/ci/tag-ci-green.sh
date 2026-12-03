@@ -64,14 +64,17 @@ api() {
 }
 
 # jobs_state <repo-path> <run-id> <required-job>...: prints "ok" or the first
-# problem; the latest attempt's jobs only.
+# problem; the latest attempt's jobs only. A job counts as finished when its
+# status is completed, or when it carries a conclusion and a completed_at:
+# GitHub's jobs API can leave a stale status "in_progress" on a finished job
+# inside a completed run (#702). Its conclusion must still be success.
 jobs_state() {
   local r="$1" id="$2" jobs j got
   shift 2
   jobs="$(gh api -X GET "$r/actions/runs/$id/jobs?filter=latest&per_page=100" 2> /dev/null)" || { echo "jobs: GitHub API error"; return 0; }
   jq -e '(.total_count // -1) <= (.jobs | length)' > /dev/null 2>&1 <<< "$jobs" || { echo "jobs: more than one page, or unreadable"; return 0; }
   for j in "$@"; do
-    got="$(jq -r --arg n "$j" '[.jobs[] | select(.name == $n)] | if length == 1 then (if .[0].status == "completed" then (.[0].conclusion // "unknown") else "not completed" end) else "missing" end' <<< "$jobs" 2> /dev/null)" || got=unreadable
+    got="$(jq -r --arg n "$j" '[.jobs[] | select(.name == $n)] | if length == 1 then (if (.[0].status == "completed" or ((.[0].conclusion // "") != "" and .[0].completed_at != null)) then (.[0].conclusion // "unknown") else "not completed" end) else "missing" end' <<< "$jobs" 2> /dev/null)" || got=unreadable
     [ "$got" = success ] || { echo "job $j: $got"; return 0; }
   done
   echo ok
