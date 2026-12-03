@@ -89,6 +89,9 @@ ALLOW=(
   .github/workflows/staging-solo-clock.yml
   scripts/ops/staging-solo-clock.ts
   scripts/ops/staging-solo-clock.test.ts
+  .github/workflows/staging-member-clock.yml
+  scripts/ops/staging-member-clock.ts
+  scripts/ops/staging-member-clock.test.ts
   .github/workflows/staging-team-proof.yml
   scripts/ops/staging-team-proof.ts
   scripts/ops/staging-team-proof.test.ts
