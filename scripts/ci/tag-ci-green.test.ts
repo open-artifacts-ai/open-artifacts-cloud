@@ -462,6 +462,15 @@ describe("tag-ci-green.sh", () => {
         expect(r.err).toContain("job no-test-hooks: not completed");
       });
 
+      it.each(["", false, "garbage"])(
+        "fails when completed_at is %j",
+        (completed_at) => {
+          const r = run(stale({ conclusion: "success", completed_at }));
+          expect(r.code).toBe(1);
+          expect(r.err).toContain("job no-test-hooks: not completed");
+        },
+      );
+
       it("fails naming the conclusion when it is not success", () => {
         const r = run(
           stale({
