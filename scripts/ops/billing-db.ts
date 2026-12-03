@@ -15,7 +15,9 @@
 //      file applied and unrecorded. (A migration here is not IF NOT EXISTS: it
 //      is applied once.)
 //   4. Read back: the tracker lists every pinned file with its pin, and the
-//      tables the files build exist.
+//      tables the files build exist: only the files in this tag (main's
+//      script runs on the tag's files, and a file main pins ahead of the tag
+//      is skipped, so its tables are not asked for; #725).
 // VERIFY_ONLY=1 reads and compares only, and fails while a file is pending.
 // The token goes in a request header, never argv, and is never printed.
 // Usage: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID BILLING_DB_ID
@@ -36,16 +38,16 @@ export { Refused };
 
 const TRACKER_SQL =
   "CREATE TABLE IF NOT EXISTS billing_migrations (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at INTEGER NOT NULL)";
-/** What the pinned files build (read back). */
-const TABLES = [
-  "tiers",
-  "stripe_events",
-  "usage",
-  "pending_cancels",
-  "seats",
-  "contacts",
-  "contact_requests",
-];
+/** What the pinned files build (read back): table -> the file that creates it. */
+export const TABLES: Record<string, string> = {
+  tiers: "0001_init.sql",
+  stripe_events: "0001_init.sql",
+  usage: "0001_init.sql",
+  pending_cancels: "0002_solo_tier.sql",
+  seats: "0009_seats.sql",
+  contacts: "0011_contacts.sql",
+  contact_requests: "0011_contacts.sql",
+};
 const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
 export async function run(o: {
@@ -106,7 +108,10 @@ export async function run(o: {
       (r) => String(r.name),
     ),
   );
-  const missing = TABLES.filter((t) => !live.has(t));
+  // Only tables whose file is in this run's (the tag's) migrations.
+  const missing = Object.entries(TABLES)
+    .filter(([t, file]) => pins.has(file) && !live.has(t))
+    .map(([t]) => t);
   if (missing.length)
     throw new Refused(`read back: ${missing.join(", ")} missing`);
   log(`${migrations.length} migrations tracked, tables present`);
