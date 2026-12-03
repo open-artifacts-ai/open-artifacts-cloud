@@ -1,5 +1,5 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -20,7 +20,15 @@ const runOf = (j: string) =>
 
 const SHA_PIN =
   /^(\.\/_cloud\/\.github\/actions\/overlay|\.\/private\/\.github\/actions\/hosted-build|(actions\/(checkout|download-artifact|upload-artifact|setup-node|create-github-app-token)|pnpm\/action-setup)@[0-9a-f]{40})$/;
-const composite: Step = parse(read(".github/actions/hosted-build/action.yml"));
+// The overlay never copies .github/actions/* (overlay.sh rule 5): in the
+// overlay tree this repo's checkout sits beside it at ../private; run from this
+// repo alone, the action is root's own.
+const ACTION = ".github/actions/hosted-build/action.yml";
+const actionPath = [join(root, "../private", ACTION), join(root, ACTION)].find(
+  (f) => existsSync(f),
+);
+if (!actionPath) throw new Error(`${ACTION} not found in either layout`);
+const composite: Step = parse(readFileSync(actionPath, "utf8"));
 const INSTALL = /(^|[\s;|&(`])(pnpm|npm|npx|corepack|yarn)(?=$|[\s;|&)`])/m;
 
 describe("cloud-release-stage.yml", () => {
