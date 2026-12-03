@@ -242,6 +242,8 @@
       },
       "vars": {
         "OA_ENV": "prod",
+        // Prod PostHog project is on EU cloud (open-artifacts#2879); inert without POSTHOG_KEY.
+        "POSTHOG_HOST": "https://eu.i.posthog.com",
         "APP_DOMAIN": "open-artifacts.app",
         // The prod.json value, filled at deploy like staging's: the provisioner and the
         // scheduler take it from there too, and a literal here left provisioning on
