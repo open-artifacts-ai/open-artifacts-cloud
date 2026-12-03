@@ -80,7 +80,6 @@ import {
   jobStep,
   readJob,
 } from "./steps.js";
-import { withUploadSlot } from "./upload-slots.js";
 import { type Welcome, welcomeEmail } from "./welcome.js";
 
 // What BillingProvisionerRpc.soloStart answers is Billing's contract, imported
@@ -230,7 +229,7 @@ export async function runCreate(
       jobId,
       "create",
       CREATE_STEP,
-      () => withUploadSlot(() => create(ctx, job, installId, g)),
+      () => create(ctx, job, installId, g),
       // jobs.step holds JOB_STEPS values only; onStep reports the rest.
       "upload",
     );
