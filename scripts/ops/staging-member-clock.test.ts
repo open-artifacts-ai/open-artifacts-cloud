@@ -6,6 +6,8 @@ import {
   getOnly,
   type Input,
   type Io,
+  invoiceLines,
+  proration,
   Refused,
   run,
   stripeClient,
@@ -274,5 +276,66 @@ describe("staging-member-clock.yml", () => {
     expect(w.permissions).toEqual({ contents: "read" });
     expect(w.jobs.clock.environment).toBe("hosted-staging-deploy");
     expect(w.jobs.clock.steps[0].run).toContain("refs/heads/main");
+  });
+});
+
+describe("invoice lines", () => {
+  it("follows the line cursor: a proration only on page two is printed", async () => {
+    const paths: string[] = [];
+    const f = (async (url: string, init: RequestInit) => {
+      paths.push(
+        `${String(init.method)} ${new URL(url).pathname}${new URL(url).search}`,
+      );
+      return Response.json({
+        data: [
+          {
+            id: "il_3",
+            amount: 250,
+            parent: { subscription_item_details: { proration: true } },
+          },
+        ],
+        has_more: false,
+      });
+    }) as unknown as typeof fetch;
+    const inv = {
+      id: "in_1",
+      lines: { data: [{ id: "il_1" }, { id: "il_2" }], has_more: true },
+    };
+    const lines = await invoiceLines(stripeClient(KEY, getOnly(f)), inv);
+    expect(lines.map((l) => l.id)).toEqual(["il_1", "il_2", "il_3"]);
+    expect(proration(lines[2] as Record<string, unknown>)).toBe(true);
+    expect(paths).toEqual([
+      "GET /v1/invoices/in_1/lines?limit=100&starting_after=il_2",
+    ]);
+  });
+
+  it("one page makes no extra call", async () => {
+    const f = (async () => {
+      throw new Error("no call expected");
+    }) as unknown as typeof fetch;
+    const lines = await invoiceLines(stripeClient(KEY, f), {
+      id: "in_1",
+      lines: { data: [{ id: "il_1" }], has_more: false },
+    });
+    expect(lines).toHaveLength(1);
+  });
+
+  it("reads every proration shape and keeps an explicit false", () => {
+    expect(proration({ proration: false })).toBe(false);
+    expect(
+      proration({ parent: { subscription_item_details: { proration: true } } }),
+    ).toBe(true);
+    expect(
+      proration({
+        parent: { subscription_item_details: { proration: false } },
+      }),
+    ).toBe(false);
+    expect(
+      proration({ parent: { invoice_item_details: { proration: true } } }),
+    ).toBe(true);
+    expect(
+      proration({ parent: { invoice_item_details: { proration: false } } }),
+    ).toBe(false);
+    expect(proration({})).toBe(null);
   });
 });

@@ -212,16 +212,45 @@ export async function cancel(io: Io, call: Call, i: Input): Promise<void> {
   io.log(`cancelled ${str(s, "id")}: status ${String(s.status)}`);
 }
 
-const proration = (l: Obj): unknown =>
-  l.proration ??
-  ((l.parent as Obj | undefined)?.subscription_item_details as Obj | undefined)
-    ?.proration ??
-  null;
+/**
+ * A line's proration flag in any of Stripe's shapes: the legacy top-level
+ * `proration`, or the newer `parent.subscription_item_details` or
+ * `parent.invoice_item_details`. An explicit false is kept; null only when no
+ * shape has a boolean.
+ */
+export const proration = (l: Obj): boolean | null => {
+  const parent = (l.parent ?? {}) as Obj;
+  for (const v of [
+    l.proration,
+    (parent.subscription_item_details as Obj | undefined)?.proration,
+    (parent.invoice_item_details as Obj | undefined)?.proration,
+  ])
+    if (typeof v === "boolean") return v;
+  return null;
+};
 
 const lineText = (l: Obj) => {
   const p = (l.period ?? {}) as Obj;
   return `amount ${String(l.amount)}, quantity ${String(l.quantity ?? null)}, proration ${String(proration(l))}, period ${iso(p.start)}..${iso(p.end)}, "${String(l.description ?? "")}"`;
 };
+
+/** Every line of an invoice: the embedded page, then the line cursor (GET only). */
+export async function invoiceLines(call: Call, inv: Obj): Promise<Obj[]> {
+  const first = (inv.lines ?? {}) as { data?: Obj[]; has_more?: unknown };
+  const out = [...(first.data ?? [])];
+  let more = first.has_more === true;
+  while (more) {
+    const last = out.at(-1)?.id;
+    if (typeof last !== "string") throw new Refused("no line id to page from");
+    const page = await call(
+      "GET",
+      `/v1/invoices/${str(inv, "id")}/lines?limit=100&starting_after=${last}`,
+    );
+    out.push(...((page.data as Obj[] | undefined) ?? []));
+    more = page.has_more === true;
+  }
+  return out;
+}
 
 export async function inspect(io: Io, call: Call, i: Input): Promise<void> {
   const db = selectOnly(io.db);
@@ -261,9 +290,7 @@ export async function inspect(io: Io, call: Call, i: Input): Promise<void> {
     log(
       `invoice ${String(inv.id)}: billing_reason ${String(inv.billing_reason)}, status ${String(inv.status)}, total ${String(inv.total)}, amount_paid ${String(inv.amount_paid)}, starting_balance ${String(inv.starting_balance)}, created ${iso(inv.created)}`,
     );
-    for (const l of ((inv.lines as { data?: Obj[] } | undefined)?.data ??
-      []) as Obj[])
-      log(`  line ${lineText(l)}`);
+    for (const l of await invoiceLines(call, inv)) log(`  line ${lineText(l)}`);
   }
   const pending = await call(
     "GET",
