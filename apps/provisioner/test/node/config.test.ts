@@ -154,6 +154,8 @@ describe("wrangler.jsonc", () => {
         // open-artifacts#1008: born on d1 in staging, off in prod.
         OAUTH_BORN_D1: env === "staging" ? "1" : "0",
         OPTOUT_LIST: env === "staging" ? "1" : "0",
+        // open-artifacts#2879: prod's PostHog project is on EU cloud; staging has none.
+        ...(env === "prod" ? { POSTHOG_HOST: "https://eu.i.posthog.com" } : {}),
         // Literal: the recheck's tier for self-serve rows (2.5), the API's.
         SELF_SERVE_TIER: "trial",
       });
