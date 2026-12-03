@@ -219,6 +219,13 @@ describe("cloud-release-stage.yml", () => {
       "run-id": "${{ steps.prebuilt.outputs.run_id }}",
     });
     const reused = steps.find((s) => s.id === "reused") as Step;
+    const node = steps.findIndex((s) =>
+      String(s.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    expect(node).toBeGreaterThan(-1);
+    expect(node).toBeLessThan(steps.indexOf(reused));
+    expect(steps[node]?.if).toContain("steps.prebuilt.outputs.run_id != ''");
+    expect(steps[node]?.with["node-version-file"]).toBe("private/.nvmrc");
     expect(reused.if).toContain("steps.prebuilt.outputs.run_id != ''");
     expect(reused.run).toContain("private/scripts/ci/check-hosted-release.ts");
     expect(reused.run).toContain(".variants.release.commit");

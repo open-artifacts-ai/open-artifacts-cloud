@@ -276,6 +276,13 @@ jobs:
           path: ${{ runner.temp }}/hosted
           run-id: ${{ steps.prebuilt.outputs.run_id }}
           github-token: ${{ github.token }}
+      # check-hosted-release.ts needs node with --experimental-strip-types; the
+      # composite's setup-node is skipped on this path.
+      - name: Set up node for the re-verification
+        if: ${{ steps.prebuilt.outputs.run_id != '' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
       - id: reused
         name: Re-verify the pre-built release against this release
         if: ${{ steps.prebuilt.outputs.run_id != '' }}
