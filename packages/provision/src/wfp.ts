@@ -615,7 +615,6 @@ export function codesOn(vars: Record<string, string>): boolean {
 interface Checked {
   rec: ReleaseRecord;
   mainModule: string;
-  modules: Module[];
   template: Template;
   migrations: ReleaseFile[];
   /** The env's signed floor, checked against FLOOR_MIN_SEQ and the version. */
@@ -1167,7 +1166,6 @@ export class WfpProvisioner {
   readonly notes: string[] = [];
   /** Each verified asset's assetHash, by its record sha256 and path. */
   private readonly assetHashes = new Map<string, string>();
-  private readonly assetBytes = new Map<string, Uint8Array>();
   private readonly cf: Cf;
   private readonly env: Env;
   private readonly target: Target;
@@ -1533,7 +1531,7 @@ export class WfpProvisioner {
    * copy checked against the record's size and sha256, so a file changed
    * since an earlier read is refused. Each file's assetHash comes from its
    * verify read: with `verify` (pre-flight, rollback apply) every file is
-   * read and checked now, 8 at a time, and kept for the upload; without, only a file
+   * read and checked now, 8 at a time, and dropped; without, only a file
    * not verified yet in this run is.
    */
   private async readAssets(
@@ -1557,22 +1555,18 @@ export class WfpProvisioner {
     }
     if (canonicalJson(got) !== canonicalJson(rec.assets))
       this.refuse(rec, "assets", "an extra, missing or changed file");
-    // A verify pass starts from nothing kept: it fetches every file again.
-    if (verify) this.assetBytes.clear();
-    // Every file is fetched and checked once per run: the checked bytes are
-    // kept and are the very bytes the upload sends (the upload still checks
-    // them against the manifest hash).
+    // #697: no asset bytes are kept between reads. Every read is a fresh
+    // private copy checked against the record's size and sha256; the verify
+    // pass hashes and drops it, and the upload reads each file it sends
+    // again and checks the same record (cf.assetsUpload re-checks the
+    // manifest hash too), so the bytes sent are the bytes checked.
     const read = async (a: ReleaseAssetEntry) => {
-      const key = `${a.sha256}\0${a.path}`;
-      const kept = this.assetBytes.get(key);
-      if (kept) return kept;
       const bytes = new Uint8Array(
         (await this.o.release.assetBytes(rec.version, rec.variant, a.path)) ??
           [],
       );
       if (bytes.byteLength !== a.size || sha256Hex(bytes) !== a.sha256)
         this.refuse(rec, "assets", `${a.path} changed`);
-      this.assetBytes.set(key, bytes);
       return bytes;
     };
     // Reads run ASSET_READ_CONCURRENCY at a time; the error thrown is the
@@ -1670,12 +1664,15 @@ export class WfpProvisioner {
       throw new ProvisionRefused("no release reader", "invalid_state");
     const rec = await this.readRecord(i);
     const floor = await this.readFloor(rec);
-    const { mainModule, modules } = await this.readModules(rec);
+    // #697: the modules are checked here and dropped; upload() reads and
+    // checks them again, so the bytes hashed are the bytes sent and none are
+    // held for the rest of the operation.
+    const { mainModule } = await this.readModules(rec);
     await this.readAssets(rec, true);
     const template = await this.readTemplate(rec);
     const migrations = await this.readMigrations(rec);
     await this.readWelcome(rec);
-    return { rec, mainModule, modules, template, migrations, floor };
+    return { rec, mainModule, template, migrations, floor };
   }
 
   /**

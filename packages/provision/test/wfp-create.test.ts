@@ -2330,7 +2330,7 @@ describe("WfpProvisioner.create", () => {
       };
     };
 
-    it("assets are read at most 8 at a time, each exactly once on create", async () => {
+    it("assets are read at most 8 at a time, each once to verify and once more to upload on create (#697: none kept)", async () => {
       const files = Array.from({ length: 40 }, (_, i) => ({
         path: `f${String(i).padStart(2, "0")}.bin`,
         bytes: enc(`asset ${i}`),
@@ -2358,7 +2358,7 @@ describe("WfpProvisioner.create", () => {
       expect(maxInFlight).toBeGreaterThan(1);
       expect(maxInFlight).toBeLessThanOrEqual(8);
       expect(Object.fromEntries(r.reads)).toEqual(
-        Object.fromEntries(files.map((f) => [f.path, 1])),
+        Object.fromEntries(files.map((f) => [f.path, 2])),
       );
     });
 
@@ -2409,7 +2409,7 @@ describe("WfpProvisioner.create", () => {
       ["10 missing, in one bucket", 10],
       ["none missing", 0],
     ])(
-      "152 assets with %s are read 152 times: once, the bytes verified are the bytes uploaded",
+      "152 assets with %s are read 152 times to verify, plus once more each when uploaded: the bytes sent are checked again",
       async (_n, missing) => {
         const files = Array.from({ length: 152 }, (_, i) => ({
           path: `a${String(i).padStart(3, "0")}.js`,
@@ -2421,7 +2421,7 @@ describe("WfpProvisioner.create", () => {
         s.fake.assetsPerBucket = 10;
         await s.p.create(input());
         const c = (s.release as ReturnType<typeof makeRelease>).calls;
-        expect(c.assetBytes).toBe(152);
+        expect(c.assetBytes).toBe(152 + missing);
         expect(
           s.fake.log.filter((e) => e.path.includes("/workers/assets/upload"))
             .length,
