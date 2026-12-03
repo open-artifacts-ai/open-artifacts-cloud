@@ -41,11 +41,15 @@
         // Customer Portal configuration (bpc_...): seats and plan changes off. Empty: Stripe's default.
         "STRIPE_PORTAL_CONFIG": "{{STRIPE_PORTAL_CONFIG_STAGING}}",
         // Per-member billing start (#2580), epoch ms; empty = off. Only
-        // subscriptions created at or after it bill per member.
-        "PER_MEMBER_FROM": "",
+        // subscriptions created at or after it bill per member. Staging is
+        // on from 2026-12-03 00:00Z for the #2580 done-when run (Stripe test
+        // mode only: every staging deploy refuses a non-test key). Prod
+        // stays "" until Leo switches it on.
+        "PER_MEMBER_FROM": "1796256000000",
         // Exact install ids whose customer is made on a Stripe test clock
         // (M2 step 8; test-clock.ts), by install id or slug. Staging only.
-        "STAGING_TEST_CLOCK_INSTALLS": "m2-walk"
+        // t-seats-2580: the #2580 per-member done-when install.
+        "STAGING_TEST_CLOCK_INSTALLS": "m2-walk,t-seats-2580"
       },
       "workers_dev": false,
       "preview_urls": false,
