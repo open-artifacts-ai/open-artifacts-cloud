@@ -885,7 +885,7 @@ describe("0017_email_optouts (the hosted email opt-out list, open-artifacts#2652
 
 describe("0018_email_optout_undo (recipient undo, open-artifacts#2665)", () => {
   it("follows 0017 and only adds the nullable undo_key column to both opt-out tables", () => {
-    expect(migrationFiles.slice(16)).toEqual([
+    expect(migrationFiles.slice(16, 18)).toEqual([
       "0017_email_optouts.sql",
       "0018_email_optout_undo.sql",
     ]);
@@ -901,5 +901,26 @@ describe("0018_email_optout_undo (recipient undo, open-artifacts#2665)", () => {
       "ALTER TABLE email_optouts ADD COLUMN undo_key TEXT",
       "ALTER TABLE email_optouts_install ADD COLUMN undo_key TEXT",
     ]);
+  });
+});
+
+describe("0019_install_contacts (cloud #721)", () => {
+  it("follows 0018 and only creates install_contacts, with no address column", () => {
+    expect(migrationFiles.slice(17)).toEqual([
+      "0018_email_optout_undo.sql",
+      "0019_install_contacts.sql",
+    ]);
+    const sql = migrationSql("0019_install_contacts.sql")
+      .replace(/--[^\n]*/g, "")
+      .trim();
+    expect(sql).not.toMatch(/\b(?:DROP|RENAME|DELETE|ALTER|UPDATE)\b/i);
+    const db = platformDb();
+    expect(
+      (
+        db.prepare("PRAGMA table_info(install_contacts)").all() as {
+          name: string;
+        }[]
+      ).map((c) => c.name),
+    ).toEqual(["install_id", "seq", "applied_at"]);
   });
 });

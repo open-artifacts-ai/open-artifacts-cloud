@@ -1864,8 +1864,18 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 /** An address as the instance stores it; compared and kept lowercased. */
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
 const CONTACTS_MAX = 500;
-/** Stripe writes one handover may make to leave Stripe on the latest. */
+/** Stripe writes one lease holder makes before it gives the rest to settle. */
 const STRIPE_SYNC_MAX = 4;
+/**
+ * One writer per install at a time moves the Stripe email: it holds this
+ * lease, and each Stripe call it makes is cut off at STRIPE_TIMEOUT_MS, well
+ * inside the lease, so no write of an earlier holder can still be on its way
+ * when the next holder starts.
+ */
+const STRIPE_LEASE_MS = 60_000;
+const STRIPE_TIMEOUT_MS = 20_000;
+/** Installs POST /contacts/settle takes per call (the scheduler's tick). */
+const SETTLE_MAX = 50;
 const now0 = () => Date.now();
 
 // Compare-and-set and the request record in one statement: a handover is
@@ -1886,9 +1896,22 @@ const CONTACT_SET_SQL = `UPDATE contacts SET email = ?4, from_email = ?3,
 const CONTACT_READ_SQL = `SELECT from_email, to_email FROM contact_requests
   WHERE install_id = ?1 AND request_id = ?2`;
 const CONTACT_KNOWN_SQL = "SELECT 1 FROM contacts WHERE install_id = ?1";
-const CONTACT_LATEST_SQL = `SELECT c.email, c.request_id, t.stripe_customer_id AS customer
+const CONTACT_LATEST_SQL = `SELECT c.email, c.request_id, c.seq, c.stripe_seq,
+    t.stripe_customer_id AS customer
   FROM contacts c LEFT JOIN tiers t ON t.install_id = c.install_id
   WHERE c.install_id = ?1`;
+const STRIPE_ACQUIRE_SQL = `UPDATE contacts SET stripe_lease = ?2, stripe_lease_by = ?3
+  WHERE install_id = ?1 AND stripe_seq < seq
+    AND (stripe_lease IS NULL OR stripe_lease <= ?4)
+  RETURNING install_id`;
+// Settled only if no newer handover moved the contact while Stripe was
+// written: the seq written must still be the contact's.
+const STRIPE_DONE_SQL = `UPDATE contacts SET stripe_seq = ?2
+  WHERE install_id = ?1 AND stripe_lease_by = ?3 AND seq = ?2`;
+const STRIPE_RELEASE_SQL = `UPDATE contacts SET stripe_lease = NULL, stripe_lease_by = NULL
+  WHERE install_id = ?1 AND stripe_lease_by = ?2`;
+const UNSETTLED_SQL = `SELECT install_id FROM contacts WHERE stripe_seq < seq
+  ORDER BY install_id LIMIT ?1`;
 const CONTACTS_SQL =
   "SELECT install_id, email, from_email, seq FROM contacts WHERE seq > ?1 ORDER BY seq LIMIT ?2";
 const CONTACT_SEED_SQL = `INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq)
@@ -1952,45 +1975,110 @@ async function contact(
   }
   if (row.from_email !== from || row.to_email !== to)
     return bad("request_mismatch", 409);
-  await stripeContact(env, install, requestId);
+  // Never a 200 while Stripe is behind the contact: the instance retries the
+  // same requestId, and the scheduler's settle finishes it meanwhile.
+  if (!(await settleStripe(env, install, now))) {
+    console.log("billing contact pending", install);
+    return bad("contact_pending", 503);
+  }
   console.log("billing contact ok", install);
   return Response.json({ requestId, email: to });
 }
 
 /**
- * Leaves the install's Stripe customer on the latest stored contact, however
- * handovers overlap. Each write sends the contact read just before it; after
- * it lands the contact is read again, and if a newer handover moved it in the
- * meantime that one is written too. So the last write to land is always
- * followed by a read that finds it current: an older write that lands late
- * is put right by its own caller. The first write for this request uses
- * contact-<install>-<requestId> (a retry replays it); a correction gets its
- * own key, because Stripe replays a used key without writing again. No
- * customer yet: nothing to do (Checkout makes it later).
+ * Moves the install's Stripe customer email to its latest contact; true when
+ * Stripe holds it (or there is no customer: nothing to hold). One writer at a
+ * time: the caller takes the install's lease (none free: false, another
+ * writer is on it). Holding it, it writes the contact it reads, then marks
+ * that seq settled only if the contact is still that seq; a newer handover
+ * that landed meanwhile is written next. Past STRIPE_SYNC_MAX writes, or on a
+ * Stripe failure (thrown), it lets the lease go unsettled: POST
+ * /contacts/settle (the scheduler, each tick) or the instance's retry
+ * finishes it. A writer that died mid-call leaves its lease to run out; its
+ * Stripe call was cut off long before, so the next holder's write is last.
+ * Each write has its own key (seq and lease): Stripe replays a used key
+ * without writing, and a correction must write.
  */
-async function stripeContact(env: Env, install: string, requestId: string) {
+async function settleStripe(
+  env: Env,
+  install: string,
+  now: number,
+): Promise<boolean> {
   const db = env.BILLING_DB;
-  let written: string | null = null;
-  for (let i = 0; i < STRIPE_SYNC_MAX; i++) {
-    const cur = await db
+  const token = crypto.randomUUID().replace(/-/g, "");
+  const got = await db
+    .prepare(STRIPE_ACQUIRE_SQL)
+    .bind(install, now + STRIPE_LEASE_MS, token, now)
+    .first();
+  if (!got) {
+    const s = await db
       .prepare(CONTACT_LATEST_SQL)
       .bind(install)
-      .first<{ email: string; request_id: string; customer: string | null }>();
-    if (!cur?.customer || cur.request_id === written) return;
-    const key =
-      i === 0 && cur.request_id === requestId
-        ? `contact-${install}-${requestId}`
-        : `contact-${install}-${cur.request_id}-by-${requestId}-${i}`;
-    const customerId = cur.customer;
-    await stripe(install, () =>
-      setCustomerEmail(
-        { customerId, email: cur.email, idempotencyKey: key },
-        stripeConfig(env),
-      ),
-    );
-    written = cur.request_id;
+      .first<{ seq: number; stripe_seq: number }>();
+    return !s || s.stripe_seq >= s.seq;
   }
-  console.error("billing contact stripe_unsettled", install);
+  const cfg: StripeConfig = {
+    ...stripeConfig(env),
+    fetch: (input, init) =>
+      fetch(input, { ...init, signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS) }),
+  };
+  try {
+    for (let i = 0; i < STRIPE_SYNC_MAX; i++) {
+      const cur = await db.prepare(CONTACT_LATEST_SQL).bind(install).first<{
+        email: string;
+        request_id: string;
+        seq: number;
+        customer: string | null;
+      }>();
+      if (!cur) return true;
+      if (cur.customer) {
+        const customerId = cur.customer;
+        await stripe(install, () =>
+          setCustomerEmail(
+            {
+              customerId,
+              email: cur.email,
+              idempotencyKey: `contact-${install}-${cur.request_id}-${cur.seq}-${token}`,
+            },
+            cfg,
+          ),
+        );
+      }
+      const done = await db
+        .prepare(STRIPE_DONE_SQL)
+        .bind(install, cur.seq, token)
+        .run();
+      if (done.meta.changes > 0) return true;
+    }
+    console.error("billing contact stripe_unsettled", install);
+    return false;
+  } finally {
+    await db.prepare(STRIPE_RELEASE_SQL).bind(install, token).run();
+  }
+}
+
+/**
+ * POST /contacts/settle -> { settled, pending }: the scheduler's tick
+ * finishes any install whose Stripe email is behind its contact (a writer
+ * interrupted, contact_pending, a Stripe failure), SETTLE_MAX at a time.
+ */
+async function contactsSettle(env: Env, now: number) {
+  const { results } = await env.BILLING_DB.prepare(UNSETTLED_SQL)
+    .bind(SETTLE_MAX)
+    .all<{ install_id: string }>();
+  let settled = 0;
+  let pending = 0;
+  for (const r of results) {
+    let ok = false;
+    try {
+      ok = await settleStripe(env, r.install_id, now);
+    } catch {
+      ok = false;
+    }
+    if (ok) settled++;
+    else pending++;
+  }
+  return Response.json({ settled, pending });
 }
 
 /** GET /contacts?after=<seq>&limit=: each handover after the cursor, by seq. */
@@ -2345,6 +2433,7 @@ const GATE = new Set([
   "GET /solo/trial-ending",
   "GET /contacts",
   "POST /contacts/seed",
+  "POST /contacts/settle",
   "POST /trial/start",
   "POST /usage",
   "POST /seats",
@@ -2545,8 +2634,14 @@ export default {
     // gate's allowlist never forwards this path, so only a raw binding gets here.
     // The scheduler's contact feed and seed (cloud #721): binding only, never
     // on the gate's allowlist, like the trial-ending read below.
-    if (route === "GET /contacts" || route === "POST /contacts/seed") {
+    if (
+      route === "GET /contacts" ||
+      route === "POST /contacts/seed" ||
+      route === "POST /contacts/settle"
+    ) {
       try {
+        if (route === "POST /contacts/settle")
+          return await contactsSettle(env, now0());
         return route === "GET /contacts"
           ? await contactsList(env.BILLING_DB, url.searchParams)
           : await contactsSeed(env.BILLING_DB, req, now0());

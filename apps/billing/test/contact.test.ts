@@ -205,6 +205,21 @@ const seed = (contacts: unknown) =>
     }) as Parameters<typeof billing.fetch>[0],
     env,
   );
+const settle = () =>
+  billing.fetch(
+    new Request(`${ORIGIN}/contacts/settle`, {
+      method: "POST",
+    }) as Parameters<typeof billing.fetch>[0],
+    env,
+  );
+const col = (c: string) => (install: string) =>
+  db
+    .prepare(`SELECT ${c} AS v FROM contacts WHERE install_id = ?1`)
+    .bind(install)
+    .first<{ v: number }>()
+    .then((r) => r?.v);
+const seqOf = col("seq");
+const stripeSeq = col("stripe_seq");
 const requestCount = async () =>
   (
     await db
@@ -232,10 +247,11 @@ describe("POST /contact (cloud #721)", () => {
     expect(stripe).toEqual([
       {
         path: "/v1/customers/cus_A1",
-        key: `contact-${A}-${id}`,
+        key: expect.stringMatching(new RegExp(`^contact-${A}-${id}-`)),
         email: SECOND,
       },
     ]);
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
   });
 
   it("a repeat with the same requestId returns the first result and changes nothing", async () => {
@@ -247,10 +263,8 @@ describe("POST /contact (cloud #721)", () => {
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({ requestId: id, email: SECOND });
     expect(await contactOf(A)).toBe(SECOND);
-    // Same key: Stripe replays the first answer, never a second change.
-    expect(new Set(stripe.map((c) => c.key))).toEqual(
-      new Set([`contact-${A}-${id}`]),
-    );
+    // Already settled: the repeat makes no Stripe call at all.
+    expect(stripe).toHaveLength(1);
     expect(await requestCount()).toBe(1);
   });
 
@@ -335,13 +349,74 @@ describe("POST /contact (cloud #721)", () => {
     });
     const ab = hand(rid(), OWNER, SECOND);
     await started.p;
-    const bc = await hand(rid(), SECOND, THIRD);
-    expect(bc.status).toBe(200);
-    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
-    release.fire();
-    expect((await ab).status).toBe(200);
+    // B -> C is recorded, but A -> B holds the install's Stripe lease: no
+    // second writer, so no 200 until Stripe holds C.
+    const bcId = rid();
+    const bc = await hand(bcId, SECOND, THIRD);
+    expect(bc.status).toBe(503);
+    expect(await bc.json()).toEqual({ error: "contact_pending" });
     expect(await contactOf(A)).toBe(THIRD);
+    release.fire();
+    // A -> B's write lands, then its holder reads C and writes it too.
+    expect((await ab).status).toBe(200);
     expect(stripe.emails.get("cus_A1")).toBe(THIRD);
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
+    // The retry of B -> C finds Stripe settled.
+    const retry = await hand(bcId, SECOND, THIRD);
+    expect(retry.status).toBe(200);
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
+  });
+
+  it("an interrupted writer (Stripe took a stale address, then the worker died) is finished by POST /contacts/settle", async () => {
+    await seedCustomer(A, "cus_A1");
+    const stripe = fakeStripe();
+    expect((await hand(rid(), OWNER, SECOND)).status).toBe(200);
+    // Recorded B -> C; its writer got the lease, Stripe took the older B,
+    // then the worker died: the lease is left behind, Stripe is behind.
+    await db
+      .prepare(
+        "UPDATE contacts SET email = ?2, from_email = ?3, request_id = 'reqDEAD000000001', seq = seq + 1, stripe_lease = ?4, stripe_lease_by = 'dead' WHERE install_id = ?1",
+      )
+      .bind(A, THIRD, SECOND, Date.now() + 60_000)
+      .run();
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+    // While the dead writer's lease runs, nothing else writes.
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 1 });
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+    // Its lease runs out: the next settle writes the newest contact.
+    await db
+      .prepare("UPDATE contacts SET stripe_lease = 1 WHERE install_id = ?1")
+      .bind(A)
+      .run();
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
+  });
+
+  it("never answers 200 while Stripe is behind: contacts moving under every write leave it contact_pending, and settle finishes it", async () => {
+    await seedCustomer(A, "cus_A1");
+    // Every Stripe write sees a newer handover land in the meantime.
+    let moving = true;
+    let k = 0;
+    const stripe = fakeStripe(undefined, async () => {
+      if (!moving) return;
+      k++;
+      await db
+        .prepare(
+          "UPDATE contacts SET email = ?2, request_id = ?3, seq = seq + 1 WHERE install_id = ?1",
+        )
+        .bind(A, `moved${k}@acme.test`, `reqMOVE${String(k).padStart(9, "0")}`)
+        .run();
+    });
+    const r = await hand(rid(), OWNER, SECOND);
+    expect(r.status).toBe(503);
+    expect(await r.json()).toEqual({ error: "contact_pending" });
+    expect(await stripeSeq(A)).toBeLessThan((await seqOf(A)) as number);
+    moving = false;
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
+    expect(stripe.emails.get("cus_A1")).toBe(await contactOf(A));
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
   });
 
   it("no Stripe customer yet: the contact is stored, no Stripe call", async () => {
@@ -378,9 +453,10 @@ describe("POST /contact (cloud #721)", () => {
     expect(await retry.json()).toEqual({ requestId: id, email: SECOND });
     expect(stripe.at(-1)).toEqual({
       path: "/v1/customers/cus_A1",
-      key: `contact-${A}-${id}`,
+      key: expect.stringMatching(new RegExp(`^contact-${A}-${id}-`)),
       email: SECOND,
     });
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
   });
 
   it("one install never reads or moves another's contact", async () => {
@@ -503,6 +579,10 @@ describe("GET /contacts and POST /contacts/seed: the scheduler's side (cloud #72
         method: "POST",
         headers: { "cf-connecting-ip": "1.2.3.4" },
         body: JSON.stringify({ contacts: [] }),
+      }),
+      new Request(`${ORIGIN}/contacts/settle`, {
+        method: "POST",
+        headers: { "cf-connecting-ip": "1.2.3.4" },
       }),
     ]) {
       const r = await billing.fetch(

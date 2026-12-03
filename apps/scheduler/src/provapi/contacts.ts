@@ -16,7 +16,13 @@
 //    install, with a hosted_audit row (install.contact) that holds no
 //    address (matched: whether the record was the handover's fromEmail; a
 //    record that was not still follows, billing holding the instance's signed
-//    word, and is logged). The next upgrade renders OWNER_EMAIL from it.
+//    word, and is logged). Each write is guarded by the change's seq against
+//    the seq last applied to that install (install_contacts), in the same
+//    batch that records it and raises the cursor: a tick that read an older
+//    change while a newer tick applied a later one writes nothing. The next
+//    upgrade renders OWNER_EMAIL from it.
+// 3. Settle: POST /contacts/settle asks billing to finish any Stripe email
+//    still behind its contact (an interrupted or pending writer).
 import { BILLING_ORIGIN } from "@oa/broker-core/billing-gate";
 import { isInstallId } from "@oa/provision/names";
 import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
@@ -32,18 +38,38 @@ export const CONTACT_PAGE = 200;
 export const CONTACT_MAX_PAGES = 10;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
 
-type Change = { installId: string; email: string; fromEmail: string };
+type Change = {
+  installId: string;
+  email: string;
+  fromEmail: string;
+  seq: number;
+};
 
 const SEED_SQL =
   "SELECT rowid AS r, id, owner_email, state FROM installs WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-// The audit row first, under the same condition as the write, in one batch.
+// Newer than what this install last applied (no row: nothing applied).
+const NEWER =
+  "coalesce((SELECT seq FROM install_contacts WHERE install_id = ?2), 0) < ?5";
+// The audit row first, under the same condition as the write, then the seq
+// applied, all in one batch with the cursor.
 const AUDIT = `INSERT INTO hosted_audit (at, actor, install_id, action, detail)
   SELECT ?1, '${SYSTEM_ACTOR.key}', id, 'install.contact',
     json_object('matched', json(CASE WHEN lower(owner_email) = ?4 THEN 'true' ELSE 'false' END))
   FROM installs WHERE id = ?2 AND lower(owner_email) <> ?3 AND state <> 'deleted'
+    AND ${NEWER}
   RETURNING detail`;
 const SET = `UPDATE installs SET owner_email = ?3, updated_at = ?1
-  WHERE id = ?2 AND lower(owner_email) <> ?3 AND state <> 'deleted'`;
+  WHERE id = ?2 AND lower(owner_email) <> ?3 AND state <> 'deleted'
+    AND ${NEWER}`;
+const APPLIED = `INSERT INTO install_contacts (install_id, seq, applied_at)
+  SELECT ?2, ?3, ?1
+  WHERE coalesce((SELECT seq FROM install_contacts WHERE install_id = ?2), 0) < ?3
+  ON CONFLICT (install_id) DO UPDATE SET seq = excluded.seq,
+    applied_at = excluded.applied_at
+  WHERE excluded.seq > install_contacts.seq`;
+const RAISE = `INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+  ON CONFLICT (key) DO UPDATE SET value = MAX(platform_state.value, excluded.value),
+    updated_at = excluded.updated_at`;
 
 const lower = (v: unknown) => (typeof v === "string" ? v.toLowerCase() : "");
 const isAddress = (e: string) => e.length <= 254 && EMAIL.test(e);
@@ -119,8 +145,8 @@ async function sync(
     const changes: Change[] = [];
     let last = after;
     for (const c of list) {
-      if (typeof c?.seq === "number" && Number.isSafeInteger(c.seq))
-        last = Math.max(last, c.seq);
+      if (typeof c?.seq !== "number" || !Number.isSafeInteger(c.seq)) continue;
+      last = Math.max(last, c.seq);
       const email = lower(c?.email);
       if (
         typeof c?.installId === "string" &&
@@ -131,26 +157,29 @@ async function sync(
           installId: c.installId,
           email,
           fromEmail: lower(c.fromEmail),
+          seq: c.seq,
         });
     }
-    if (changes.length) {
+    if (last > after) {
       const res = await d1(
-        db.batch(
-          changes.flatMap((c) => [
-            db.prepare(AUDIT).bind(now, c.installId, c.email, c.fromEmail),
-            db.prepare(SET).bind(now, c.installId, c.email),
-          ]),
-        ),
+        db.batch([
+          ...changes.flatMap((c) => {
+            const args = [now, c.installId, c.email, c.fromEmail, c.seq];
+            return [
+              db.prepare(AUDIT).bind(...args),
+              db.prepare(SET).bind(...args),
+              db.prepare(APPLIED).bind(now, c.installId, c.seq),
+            ];
+          }),
+          db.prepare(RAISE).bind(CONTACTS_SYNC_KEY, last, now),
+        ]),
       );
-      for (let i = 0; i < res.length; i += 2) {
+      for (let i = 0; i < changes.length * 3; i += 3) {
         const audit = res[i]?.results[0] as { detail?: string } | undefined;
         if (!audit) continue;
         synced++;
         if (audit.detail !== JSON.stringify({ matched: true })) unmatched++;
       }
-    }
-    if (last > after) {
-      await d1(raiseState(db, CONTACTS_SYNC_KEY, last, now));
       after = last;
     }
     if (typeof body.next !== "number" || list.length === 0) break;
@@ -173,4 +202,5 @@ export async function contactsDue(
   };
   await seed(env, billing, now, opts);
   await sync(env, billing, now, opts);
+  await call(billing, `${BILLING_ORIGIN}/contacts/settle`, { method: "POST" });
 }

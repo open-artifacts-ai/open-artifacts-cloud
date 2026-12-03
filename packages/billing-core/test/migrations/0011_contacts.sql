@@ -13,10 +13,17 @@ CREATE TABLE IF NOT EXISTS contacts (
   from_email TEXT NOT NULL,
   request_id TEXT NOT NULL,
   changed_at INTEGER NOT NULL,
-  seq INTEGER NOT NULL DEFAULT 0
+  seq INTEGER NOT NULL DEFAULT 0,
+  -- The seq the Stripe customer's email is known to hold, and the one
+  -- writer's lease while it moves it (/contact or POST /contacts/settle).
+  stripe_seq INTEGER NOT NULL DEFAULT 0,
+  stripe_lease INTEGER,
+  stripe_lease_by TEXT
 );
 
 CREATE INDEX IF NOT EXISTS contacts_seq ON contacts (seq);
+CREATE INDEX IF NOT EXISTS contacts_unsettled ON contacts (install_id)
+  WHERE stripe_seq < seq;
 
 CREATE TABLE IF NOT EXISTS contact_requests (
   install_id TEXT NOT NULL,

@@ -48,12 +48,19 @@ type Change = {
 
 /** Billing's /contacts feed and /contacts/seed, as far as the duty uses them. */
 function billing(
-  o: { status?: number; bad?: boolean; seedStatus?: number } = {},
+  o: {
+    status?: number;
+    bad?: boolean;
+    seedStatus?: number;
+    /** Awaited after a feed page is read, before it is returned. */
+    holdRead?: () => Promise<void> | undefined;
+  } = {},
 ) {
   const changes: Change[] = [];
   const seeded = new Map<string, string>();
   const reads: string[] = [];
   const seeds: number[] = [];
+  let settles = 0;
   const BILLING = {
     fetch: async (input: string, init?: RequestInit) => {
       const u = new URL(input);
@@ -68,6 +75,11 @@ function billing(
           if (!seeded.has(c.installId)) seeded.set(c.installId, c.email);
         return Response.json({ seeded: body.contacts.length });
       }
+      if (u.pathname === "/contacts/settle") {
+        expect(init?.method).toBe("POST");
+        settles++;
+        return Response.json({ settled: 0, pending: 0 });
+      }
       expect(u.pathname).toBe("/contacts");
       reads.push(u.search);
       if (o.status) return new Response("x", { status: o.status });
@@ -75,6 +87,7 @@ function billing(
       const after = Number(u.searchParams.get("after"));
       const limit = Number(u.searchParams.get("limit"));
       const page = changes.filter((c) => c.seq > after).slice(0, limit);
+      await o.holdRead?.();
       return Response.json({
         contacts: page,
         next: page.length === limit ? (page.at(-1)?.seq ?? null) : null,
@@ -89,7 +102,7 @@ function billing(
     changes.push({ installId: id, email, fromEmail, seq: ++seq });
   };
   const env = { PLATFORM_DB: db, OA_ENV: "staging", BILLING } as ProvapiEnv;
-  return { env, hand, seeded, reads, seeds };
+  return { env, hand, seeded, reads, seeds, settles: () => settles };
 }
 
 const ownerOf = async (id: string) =>
@@ -100,6 +113,15 @@ const audits = (id: string) =>
     "SELECT actor, action, detail FROM hosted_audit WHERE install_id = ?1 AND action = 'install.contact'",
     id,
   );
+/** A promise and its resolver: a signal, never a sleep. */
+function signal() {
+  let fire = () => {};
+  const p = new Promise<void>((r) => {
+    fire = r;
+  });
+  return { p, fire };
+}
+
 const cursor = async (key: string) =>
   (await rows("SELECT value FROM platform_state WHERE key = ?1", key))[0]
     ?.value;
@@ -211,6 +233,47 @@ describe("contactsDue: the sync (cloud #721)", () => {
     await contactsDue(b.env, NOW + 240_000, { page: 2, maxPages: 1 });
     for (const id of ids) expect(await ownerOf(id)).toBe("b@x.test");
     expect(await cursor(CONTACTS_SYNC_KEY)).toBe(5);
+  });
+
+  it("two overlapping ticks: the older tick's stale change never restores the old owner", async () => {
+    const id = installId();
+    await install(id, { owner_email: "a@x.test" });
+    // The older tick reads change 1 (a -> b) and pauses; meanwhile change 2
+    // (b -> c) lands and a newer tick applies it; then the older resumes.
+    const read = signal();
+    const release = signal();
+    let first = true;
+    const older = billing({
+      holdRead: () => {
+        if (!first) return undefined;
+        first = false;
+        read.fire();
+        return release.p;
+      },
+    });
+    older.hand(id, "a@x.test", "b@x.test");
+    const tick1 = contactsDue(older.env, NOW);
+    await read.p;
+    older.hand(id, "b@x.test", "c@x.test");
+    await contactsDue(older.env, NOW + 1);
+    expect(await ownerOf(id)).toBe("c@x.test");
+    release.fire();
+    await tick1;
+    expect(await ownerOf(id)).toBe("c@x.test");
+    expect(await cursor(CONTACTS_SYNC_KEY)).toBe(2);
+    // One audit row, the newer change's: none for the stale one.
+    expect(await audits(id)).toHaveLength(1);
+    // The next tick finds nothing to change.
+    await contactsDue(older.env, NOW + 120_000);
+    expect(await ownerOf(id)).toBe("c@x.test");
+    expect(await audits(id)).toHaveLength(1);
+  });
+
+  it("asks billing to settle Stripe every tick", async () => {
+    const b = billing();
+    await contactsDue(b.env, NOW);
+    await contactsDue(b.env, NOW + 120_000);
+    expect(b.settles()).toBe(2);
   });
 
   it("compares the stored address case-insensitively", async () => {
