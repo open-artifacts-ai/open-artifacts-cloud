@@ -235,7 +235,7 @@ export function parkedReport(o: {
   };
 }
 
-type RunRow = ParkedRun & { at: string };
+type RunRow = ParkedRun & { at: string; event?: string };
 /** Pure: the newest row by creation time, or null. */
 export function newestRun(rows: RunRow[]): ParkedRun | null {
   const top = [...rows].sort((a, b) =>
@@ -247,8 +247,9 @@ export function newestRun(rows: RunRow[]): ParkedRun | null {
 }
 
 /**
- * One read per workflow: the newest non-dry-run stage run on main, and the newest
- * prod deploy run titled for main's pin tag. Stage run titles carry no tag, and
+ * One read per workflow (stage, prod, red-line) plus one jobs read per dispatched
+ * stage run: the newest real (non-dry-run) stage run on main, and the newest prod
+ * deploy or red-line run titled for main's pin tag. Stage run titles carry no tag, and
  * main's pin is the newest, so the newest stage run is the best match. Throws on
  * an unreadable answer.
  */
@@ -260,7 +261,7 @@ export function readLatestRelease(
   if (!/^v\d+\.\d+\.\d+$/.test(mainTag))
     throw new Error("main's PUBLIC_PIN has no valid tag=");
   const row = (wf: string, filter: string) =>
-    `[.workflow_runs[] | select(${filter}) | {workflow: "${wf}", id, url: .html_url, conclusion, status, at: .created_at}]`;
+    `[.workflow_runs[] | select(${filter}) | {workflow: "${wf}", id, url: .html_url, conclusion, status, at: .created_at, event}]`;
   const read = (wf: string, filter: string): RunRow[] => {
     const rows = JSON.parse(
       gh(exec, [
@@ -273,11 +274,25 @@ export function readLatestRelease(
     if (!Array.isArray(rows)) throw new Error(`unreadable ${wf} runs`);
     return rows;
   };
+  // A dispatched stage run may be a dry run: it is titled the same, succeeds and
+  // deploys nothing, so it would hide a failed release. A real run has its
+  // hosted-dry-run job skipped; any other run of it is dropped.
+  const real = (r: RunRow): boolean =>
+    r.event !== "workflow_dispatch" ||
+    gh(exec, [
+      "api",
+      `repos/${repo}/actions/runs/${r.id}/jobs?filter=latest&per_page=100`,
+      "--jq",
+      '[.jobs[] | select(.name == "hosted-dry-run") | .conclusion][0] // ""',
+    ]).trim() === "skipped";
   return newestRun([
-    ...read(STAGE_WORKFLOW, `.display_title == "cloud-release-stage"`),
+    ...read(STAGE_WORKFLOW, `.display_title == "cloud-release-stage"`).filter(
+      real,
+    ),
     ...read(
       CLOUD_PROD_WORKFLOW,
       `.display_title == "${CLOUD_PROD_TITLE}${mainTag}" or .display_title == "cloud-release-prod ${mainTag}"`,
     ),
+    ...read(GATE_WORKFLOW, `.display_title == "redline-staging ${mainTag}"`),
   ]);
 }

@@ -1459,30 +1459,120 @@ describe("parked release report (#709)", () => {
           at,
         },
       ]);
-    it("reads each workflow once and takes the newest", () => {
+    type Row = {
+      wf: string;
+      id: number;
+      at: string;
+      conclusion?: string | null;
+      event?: string;
+      /** conclusion of the run's hosted-dry-run job */
+      dry?: string;
+    };
+    const world = (all: Row[]) => {
       const seen: string[] = [];
       const exec = (_c: string, args: string[]) => {
+        const path = args[1] ?? "";
         seen.push(args.join(" "));
-        const stage = args[1]?.includes("cloud-release-stage.yml");
-        return {
-          code: 0,
-          stdout: stage
-            ? rows("cloud-release-stage.yml", "2026-12-03T05:49:00Z", 1)
-            : rows(
-                "cloud-release-prod.yml",
-                "2026-12-03T06:10:00Z",
-                2,
-                "success",
-              ),
-          stderr: "",
-        };
+        const jobs = /actions\/runs\/(\d+)\/jobs/.exec(path);
+        if (jobs)
+          return {
+            code: 0,
+            stdout: all.find((r) => r.id === Number(jobs[1]))?.dry ?? "",
+            stderr: "",
+          };
+        const wf = /workflows\/([^/]+)\/runs/.exec(path)?.[1];
+        const out = all
+          .filter((r) => r.wf === wf)
+          .map((r) => ({
+            workflow: r.wf,
+            id: r.id,
+            url: `u${r.id}`,
+            conclusion: r.conclusion === undefined ? "failure" : r.conclusion,
+            status: "completed",
+            at: r.at,
+            event: r.event ?? "push",
+          }));
+        return { code: 0, stdout: JSON.stringify(out), stderr: "" };
       };
-      const r = readLatestRelease(exec, "o/r", "v0.315.0");
-      expect(r).toMatchObject({ id: 2, workflow: "cloud-release-prod.yml" });
-      expect(seen).toHaveLength(2);
-      expect(seen[0]).toContain("branch=main");
-      expect(seen[1]).toContain("cloud-release-prod redline-staging v0.315.0");
-      expect(seen.every((x) => x.startsWith("api "))).toBe(true);
+      return { exec, seen };
+    };
+    const STAGE = "cloud-release-stage.yml";
+    const PROD = "cloud-release-prod.yml";
+    const RED = "redline-staging.yml";
+    it("reads each workflow once and takes the newest", () => {
+      const w = world([
+        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
+        { wf: PROD, id: 2, at: "2026-12-03T06:10:00Z", conclusion: "success" },
+      ]);
+      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
+      expect(r).toMatchObject({ id: 2, workflow: PROD });
+      expect(w.seen).toHaveLength(3);
+      expect(w.seen[0]).toContain("branch=main");
+      expect(w.seen[1]).toContain(
+        "cloud-release-prod redline-staging v0.315.0",
+      );
+      expect(w.seen[2]).toContain('"redline-staging v0.315.0"');
+      expect(w.seen.every((x) => x.startsWith("api "))).toBe(true);
+    });
+    it("a dry-run dispatch newer than a failed push run is dropped: the failed run is chosen, action open", () => {
+      const w = world([
+        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
+        {
+          wf: STAGE,
+          id: 3,
+          at: "2026-12-03T07:00:00Z",
+          conclusion: "success",
+          event: "workflow_dispatch",
+          dry: "success",
+        },
+      ]);
+      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
+      expect(r).toMatchObject({ id: 1, conclusion: "failure" });
+      // one jobs read, for the dispatched run only
+      expect(w.seen.filter((x) => x.includes("/jobs"))).toHaveLength(1);
+      expect(
+        parkedReport({
+          parkedTag: "v0.315.1",
+          mainTag: "v0.315.0",
+          latestRun: r,
+        }).issue.action,
+      ).toBe("open");
+    });
+    it("a dispatched real run (hosted-dry-run skipped) counts", () => {
+      const w = world([
+        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
+        {
+          wf: STAGE,
+          id: 3,
+          at: "2026-12-03T07:00:00Z",
+          conclusion: "success",
+          event: "workflow_dispatch",
+          dry: "skipped",
+        },
+      ]);
+      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toMatchObject({
+        id: 3,
+      });
+    });
+    it("a failed red-line for main's tag, newest, opens an issue", () => {
+      const w = world([
+        { wf: STAGE, id: 1, at: "2026-12-03T05:00:00Z", conclusion: "success" },
+        {
+          wf: RED,
+          id: 4,
+          at: "2026-12-03T06:00:00Z",
+          event: "workflow_dispatch",
+        },
+      ]);
+      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
+      expect(r).toMatchObject({ id: 4, workflow: RED, conclusion: "failure" });
+      expect(
+        parkedReport({
+          parkedTag: "v0.315.1",
+          mainTag: "v0.315.0",
+          latestRun: r,
+        }).issue.action,
+      ).toBe("open");
     });
     it("rejects a pin without a valid tag and unreadable answers", () => {
       const exec = () => ({ code: 0, stdout: "{}", stderr: "" });
