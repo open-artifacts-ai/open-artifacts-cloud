@@ -873,7 +873,7 @@ describe("rollback", () => {
     });
   });
 
-  it("rollback uploads the bytes it verified: a file changed after the plan is not fetched again", async () => {
+  it("rollback checks the bytes it uploads again: a file read for upload is re-verified, not kept (#697)", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
     await s.p.upgrade(inst.id, "0.24.0");
@@ -887,7 +887,7 @@ describe("rollback", () => {
     };
     const r = keep(await s.p.rollback(inst.id));
     expect(r).toMatchObject({ ok: true, rolledBack: true, to: "0.23.0" });
-    expect(Object.fromEntries(reads)).toEqual({ "index.html": 1, "app.js": 1 });
+    expect(Object.fromEntries(reads)).toEqual({ "index.html": 2, "app.js": 2 });
   });
 
   it("#882: rollback reads each asset once (the plan's verify), not again at apply", async () => {

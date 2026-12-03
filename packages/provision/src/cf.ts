@@ -635,9 +635,18 @@ export function cfClient(o: {
           // The part's Content-Type is what Cloudflare serves the asset with.
           form.append(
             h,
-            new Blob([Buffer.from(bytes).toString("base64")], {
-              type: assetContentType(file.path),
-            }),
+            new Blob(
+              [
+                Buffer.from(
+                  bytes.buffer,
+                  bytes.byteOffset,
+                  bytes.byteLength,
+                ).toString("base64"),
+              ],
+              {
+                type: assetContentType(file.path),
+              },
+            ),
             h,
           );
         }
