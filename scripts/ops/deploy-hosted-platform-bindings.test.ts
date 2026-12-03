@@ -217,13 +217,14 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
         next.result.bindings = next.result.bindings
           .filter(
             // v0.154.0 predates WELCOME_*, BUSINESS_REQUESTS_TO (open-artifacts#2404)
-            // and LOGIN_CHANGE, LOGIN_CHANGE_SLUGS (#2520) and OPTOUT_LIST (#2652).
+            // and LOGIN_CHANGE, LOGIN_CHANGE_SLUGS (#2520) and OPTOUT_LIST (#2652), and POSTHOG_HOST (open-artifacts#2879).
             (b: { name: string }) =>
               !b.name.startsWith("WELCOME_") &&
               b.name !== "BUSINESS_REQUESTS_TO" &&
               b.name !== "LOGIN_CHANGE" &&
               b.name !== "LOGIN_CHANGE_SLUGS" &&
-              b.name !== "OPTOUT_LIST",
+              b.name !== "OPTOUT_LIST" &&
+              b.name !== "POSTHOG_HOST",
           )
           // v0.154.0 predates Antigravity redirect URIs (cloud #678).
           .map((b: { name: string; text?: string }) =>
@@ -240,7 +241,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
             b.name !== "FLEET_WAKE" &&
             b.name !== "PROD_BUS_ALL" &&
             b.name !== "OAUTH_BORN_D1" &&
-            b.name !== "OPTOUT_LIST",
+            b.name !== "OPTOUT_LIST" &&
+            b.name !== "POSTHOG_HOST",
         );
       return JSON.stringify(next);
     };

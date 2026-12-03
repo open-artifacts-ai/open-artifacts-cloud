@@ -156,6 +156,9 @@
         "ACCOUNT_ID": "{{ACCOUNT_ID_PROD}}",
         // The Workflow's env: it refuses any other value.
         "OA_ENV": "prod",
+        // Prod PostHog project is on EU cloud; installs default to the US host (open-artifacts#2879).
+        // Passed to installs only when POSTHOG_KEY is also bound.
+        "POSTHOG_HOST": "https://eu.i.posthog.com",
         // open-artifacts#2325: "1" gives every prod install the bus feature (red-line
         // fixtures, slugs starting rl-, never). ON: flipped by a reviewed PR after the hosted
         // isolation red-line cases passed; "0" turns it off again at the next render.
