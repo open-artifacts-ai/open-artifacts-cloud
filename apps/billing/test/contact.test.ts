@@ -18,8 +18,10 @@ import billing, { type Env } from "../src/index.js";
 // hosted billing contact to another owner with a signed POST /contact
 // { requestId, fromEmail, toEmail } over BillingGate. Billing keeps the
 // contact (compare-and-set on fromEmail, idempotent on requestId), moves the
-// Stripe customer's email, and lists the contacts on GET /contacts for the
-// scheduler, which makes installs.owner_email follow (provapi/contacts.ts).
+// Stripe customer's email, and lists each change on GET /contacts (by seq)
+// for the scheduler, which makes installs.owner_email follow. The baseline
+// contact is the platform's installs.owner_email, seeded by the scheduler
+// (POST /contacts/seed): billing never takes the caller's word for it.
 
 const db = (testEnv as unknown as { BILLING_DB: D1Database }).BILLING_DB;
 const registry = (testEnv as unknown as { BROKER_REGISTRY: KVNamespace })
@@ -44,6 +46,7 @@ const ORIGIN = "https://billing.oa.internal";
 const OWNER = "founder@acme.test";
 const SECOND = "second@acme.test";
 const THIRD = "third@acme.test";
+const B_OWNER = "b-owner@beta.test";
 
 const pk = (fill: number) =>
   b64u(
@@ -85,15 +88,30 @@ beforeEach(async () => {
       }),
     );
   }
+  const r = await seed([
+    { installId: A, email: OWNER },
+    { installId: B, email: B_OWNER },
+  ]);
+  expect(r.status).toBe(200);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Stripe's customer update, recorded; a repeated Idempotency-Key replays. */
-function fakeStripe(fail?: () => Response | undefined) {
+/**
+ * Stripe's customer update, recorded. Like Stripe, a repeated
+ * Idempotency-Key replays the first answer and changes nothing; `emails`
+ * is each customer's email as Stripe holds it, in the order writes land.
+ * `hold(email)` may return a promise the write waits on before it lands.
+ */
+function fakeStripe(
+  fail?: () => Response | undefined,
+  hold?: (email: string | undefined) => Promise<void> | undefined,
+) {
   const calls: { path: string; key: string | null; email?: string }[] = [];
+  const emails = new Map<string, string>();
+  const seen = new Set<string>();
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(
       typeof input === "string" || input instanceof URL
@@ -110,10 +128,27 @@ function fakeStripe(fail?: () => Response | undefined) {
     });
     const f = fail?.();
     if (f) return f;
-    const id = url.pathname.split("/")[3];
+    const id = url.pathname.split("/")[3] as string;
+    const key = new Headers(init?.headers).get("idempotency-key") ?? "";
+    await hold?.(form.email);
+    if (!seen.has(key)) {
+      seen.add(key);
+      if (form.email !== undefined) emails.set(id, form.email);
+    }
     return Response.json({ id, object: "customer", email: form.email });
   });
-  return calls;
+  // Not enumerable: toEqual on the calls still compares only the calls.
+  Object.defineProperty(calls, "emails", { value: emails });
+  return calls as typeof calls & { emails: Map<string, string> };
+}
+
+/** A promise and its resolver: a signal, never a sleep. */
+function signal() {
+  let fire = () => {};
+  const p = new Promise<void>((r) => {
+    fire = r;
+  });
+  return { p, fire };
 }
 
 let n = 0;
@@ -161,6 +196,22 @@ const contactOf = (install: string) =>
     .first<{ email: string }>()
     .then((r) => r?.email ?? null);
 
+const seed = (contacts: unknown) =>
+  billing.fetch(
+    new Request(`${ORIGIN}/contacts/seed`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ contacts }),
+    }) as Parameters<typeof billing.fetch>[0],
+    env,
+  );
+const requestCount = async () =>
+  (
+    await db
+      .prepare("SELECT COUNT(*) AS n FROM contact_requests")
+      .first<{ n: number }>()
+  )?.n;
+
 const list = async (qs = "") =>
   billing.fetch(
     new Request(`${ORIGIN}/contacts${qs}`) as Parameters<
@@ -200,10 +251,7 @@ describe("POST /contact (cloud #721)", () => {
     expect(new Set(stripe.map((c) => c.key))).toEqual(
       new Set([`contact-${A}-${id}`]),
     );
-    const rows = await db
-      .prepare("SELECT COUNT(*) AS n FROM contact_requests")
-      .first<{ n: number }>();
-    expect(rows?.n).toBe(1);
+    expect(await requestCount()).toBe(1);
   });
 
   it("a stale fromEmail is refused 409 stale_contact, and nothing changes", async () => {
@@ -215,6 +263,32 @@ describe("POST /contact (cloud #721)", () => {
     expect(await stale.json()).toEqual({ error: "stale_contact" });
     expect(await contactOf(A)).toBe(SECOND);
     expect(stripe).toHaveLength(1);
+  });
+
+  it("the first handover compares against the seeded owner of record: a stale fromEmail writes nothing", async () => {
+    await seedCustomer(A, "cus_A1");
+    const stripe = fakeStripe();
+    const r = await hand(rid(), "someone-else@acme.test", SECOND);
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: "stale_contact" });
+    expect(await contactOf(A)).toBe(OWNER);
+    expect(await requestCount()).toBe(0);
+    expect(stripe).toEqual([]);
+    expect(await (await list("?after=0")).json()).toEqual({
+      contacts: [],
+      next: null,
+    });
+  });
+
+  it("an install not yet seeded is 409 contact_unknown and writes nothing", async () => {
+    await db.prepare("DELETE FROM contacts").run();
+    const stripe = fakeStripe();
+    const r = await hand(rid(), OWNER, SECOND);
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: "contact_unknown" });
+    expect(await contactOf(A)).toBeNull();
+    expect(await requestCount()).toBe(0);
+    expect(stripe).toEqual([]);
   });
 
   it("the next handover compares against the new contact", async () => {
@@ -241,12 +315,33 @@ describe("POST /contact (cloud #721)", () => {
     const first = rid();
     expect((await hand(first, OWNER, SECOND)).status).toBe(200);
     expect((await hand(rid(), SECOND, THIRD)).status).toBe(200);
-    const before = stripe.length;
     const r = await hand(first, OWNER, SECOND);
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ requestId: first, email: SECOND });
     expect(await contactOf(A)).toBe(THIRD);
-    expect(stripe).toHaveLength(before);
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
+  });
+
+  it("overlapping handovers: an older Stripe write that lands last is put right, so Stripe ends on the newest contact", async () => {
+    await seedCustomer(A, "cus_A1");
+    // A -> B's Stripe write starts, then waits; B -> C runs to the end; then
+    // A -> B's write lands (out of order).
+    const started = signal();
+    const release = signal();
+    const stripe = fakeStripe(undefined, (email) => {
+      if (email !== SECOND) return undefined;
+      started.fire();
+      return release.p;
+    });
+    const ab = hand(rid(), OWNER, SECOND);
+    await started.p;
+    const bc = await hand(rid(), SECOND, THIRD);
+    expect(bc.status).toBe(200);
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
+    release.fire();
+    expect((await ab).status).toBe(200);
+    expect(await contactOf(A)).toBe(THIRD);
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
   });
 
   it("no Stripe customer yet: the contact is stored, no Stripe call", async () => {
@@ -291,9 +386,9 @@ describe("POST /contact (cloud #721)", () => {
   it("one install never reads or moves another's contact", async () => {
     fakeStripe();
     expect((await hand(rid(), OWNER, SECOND)).status).toBe(200);
-    expect(
-      (await hand(rid(), "b-owner@beta.test", THIRD, { install: B })).status,
-    ).toBe(200);
+    expect((await hand(rid(), B_OWNER, THIRD, { install: B })).status).toBe(
+      200,
+    );
     expect(await contactOf(A)).toBe(SECOND);
     expect(await contactOf(B)).toBe(THIRD);
   });
@@ -324,7 +419,8 @@ describe("POST /contact (cloud #721)", () => {
       toEmail: SECOND,
     });
     expect(other.status).toBe(403);
-    expect(await contactOf(A)).toBeNull();
+    expect(await contactOf(A)).toBe(OWNER);
+    expect(await requestCount()).toBe(0);
     expect(stripe).toEqual([]);
   });
 
@@ -332,7 +428,7 @@ describe("POST /contact (cloud #721)", () => {
     fakeStripe();
     const r = await hand(rid(), OWNER, SECOND, { signer: B });
     expect(r.status).toBe(401);
-    expect(await contactOf(A)).toBeNull();
+    expect(await contactOf(A)).toBe(OWNER);
   });
 
   it("an internet request (cf-connecting-ip) is 404", async () => {
@@ -348,41 +444,75 @@ describe("POST /contact (cloud #721)", () => {
   });
 });
 
-describe("GET /contacts: the scheduler's read (cloud #721)", () => {
-  it("lists every stored contact by install, paged", async () => {
+describe("GET /contacts and POST /contacts/seed: the scheduler's side (cloud #721)", () => {
+  type Page = {
+    contacts: {
+      installId: string;
+      email: string;
+      fromEmail: string;
+      seq: number;
+    }[];
+    next: number | null;
+  };
+  it("lists each handover by seq after a cursor, never a seeded row, paged", async () => {
+    fakeStripe();
+    expect((await hand(rid(), OWNER, SECOND)).status).toBe(200);
+    expect((await hand(rid(), B_OWNER, THIRD, { install: B })).status).toBe(
+      200,
+    );
+    const p1 = (await (await list("?after=0&limit=1")).json()) as Page;
+    expect(p1.contacts).toEqual([
+      { installId: A, email: SECOND, fromEmail: OWNER, seq: 1 },
+    ]);
+    expect(p1.next).toBe(1);
+    const p2 = (await (await list("?after=1&limit=1")).json()) as Page;
+    expect(p2.contacts).toEqual([
+      { installId: B, email: THIRD, fromEmail: B_OWNER, seq: 2 },
+    ]);
+    // An install changed again moves to a new seq, past the cursor.
+    expect((await hand(rid(), SECOND, OWNER)).status).toBe(200);
+    const p3 = (await (await list("?after=2")).json()) as Page;
+    expect(p3).toEqual({
+      contacts: [{ installId: A, email: OWNER, fromEmail: SECOND, seq: 3 }],
+      next: null,
+    });
+  });
+
+  it("a seed never overwrites a stored contact, and refuses a bad body", async () => {
     fakeStripe();
     expect((await hand(rid(), OWNER, SECOND)).status).toBe(200);
     expect(
-      (await hand(rid(), "b-owner@beta.test", THIRD, { install: B })).status,
+      (await seed([{ installId: A, email: "OTHER@acme.test" }])).status,
     ).toBe(200);
-    const r = await list("?limit=1");
-    expect(r.status).toBe(200);
-    const page1 = (await r.json()) as {
-      contacts: { installId: string; email: string; fromEmail: string }[];
-      next?: string;
-    };
-    expect(page1.contacts).toEqual([
-      { installId: A, email: SECOND, fromEmail: OWNER },
-    ]);
-    expect(page1.next).toBe(A);
-    const page2 = (await (await list(`?limit=1&after=${A}`)).json()) as {
-      contacts: unknown[];
-      next?: string;
-    };
-    expect(page2.contacts).toEqual([
-      { installId: B, email: THIRD, fromEmail: "b-owner@beta.test" },
-    ]);
+    expect(await contactOf(A)).toBe(SECOND);
+    for (const bad of [
+      [{ installId: "nope", email: OWNER }],
+      [{ installId: A, email: "not an address" }],
+      "x",
+      Array.from({ length: 501 }, () => ({ installId: A, email: OWNER })),
+    ])
+      expect((await seed(bad)).status).toBe(400);
   });
 
   it("is never reachable from the internet, and refuses a bad query", async () => {
-    const r = await billing.fetch(
-      new Request(`${ORIGIN}/contacts`, {
+    for (const req of [
+      new Request(`${ORIGIN}/contacts?after=0`, {
         headers: { "cf-connecting-ip": "1.2.3.4" },
-      }) as Parameters<typeof billing.fetch>[0],
-      env,
-    );
-    expect(r.status).toBe(404);
-    expect((await list("?limit=0")).status).toBe(400);
+      }),
+      new Request(`${ORIGIN}/contacts/seed`, {
+        method: "POST",
+        headers: { "cf-connecting-ip": "1.2.3.4" },
+        body: JSON.stringify({ contacts: [] }),
+      }),
+    ]) {
+      const r = await billing.fetch(
+        req as Parameters<typeof billing.fetch>[0],
+        env,
+      );
+      expect(r.status).toBe(404);
+    }
+    expect((await list("?after=0&limit=0")).status).toBe(400);
     expect((await list("?after=nope")).status).toBe(400);
+    expect((await list("")).status).toBe(400);
   });
 });

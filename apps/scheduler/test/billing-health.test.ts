@@ -269,7 +269,7 @@ describe("the 2-minute tick", () => {
     // Health first; the provapi contacts duty (cloud #721) reads after.
     expect(b.urls).toEqual([
       "https://billing.oa.internal/health",
-      "https://billing.oa.internal/contacts?limit=200",
+      "https://billing.oa.internal/contacts?after=0&limit=200",
     ]);
     expect(await state(BILLING_OK_KEY)).toBe(T0);
   });

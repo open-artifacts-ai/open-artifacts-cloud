@@ -29,7 +29,7 @@ export type { ProvapiEnv } from "./env.js";
 export { writeTick } from "./run.js";
 
 /**
- * Each duty's budget: 115 s together (contacts took 3 s from alerts), inside the 2 minutes (the fleet's 25 s
+ * Each duty's budget: 115 s together (contacts took 5 s from alerts), inside the 2 minutes (the fleet's 25 s
  * only where the smoke is off). Ticks may still overlap (a slow D1 call);
  * every duty's writes are guarded for that.
  */
@@ -37,11 +37,11 @@ export const DUTY_TIMEOUT_MS = {
   sweep: 20_000,
   signups: 5_000,
   reminders: 4_500,
-  contacts: 3_000,
+  contacts: 5_000,
   purge: 10_000,
   health: 20_000,
   fleet: 25_000,
-  alerts: 27_000,
+  alerts: 25_000,
   prune: 5_000,
 } as const satisfies Record<Duty["name"], number>;
 

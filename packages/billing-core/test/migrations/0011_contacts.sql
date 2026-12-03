@@ -1,16 +1,22 @@
 -- The hosted billing contact (cloud #721, open-artifacts#3118): with several
 -- instance owners, the instance hands billing to another owner with a signed
--- POST /contact. contacts holds each install's current contact (lowercased);
--- an install with no row has never handed over. contact_requests keeps every
--- handover by its requestId, so a repeat answers its first result.
+-- POST /contact. contacts holds each install's current contact (lowercased).
+-- The scheduler seeds it from the platform's installs.owner_email (seq 0); a
+-- handover compares against it and moves it to a new seq, the change feed the
+-- scheduler reads back (GET /contacts?after=<seq>). An install with no row is
+-- not seeded yet and can't hand over. contact_requests keeps every handover
+-- by its requestId, so a repeat answers its first result.
 -- Additive: two new tables, no existing row changes.
 CREATE TABLE IF NOT EXISTS contacts (
   install_id TEXT PRIMARY KEY,
   email TEXT NOT NULL,
   from_email TEXT NOT NULL,
   request_id TEXT NOT NULL,
-  changed_at INTEGER NOT NULL
+  changed_at INTEGER NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS contacts_seq ON contacts (seq);
 
 CREATE TABLE IF NOT EXISTS contact_requests (
   install_id TEXT NOT NULL,

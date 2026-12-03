@@ -1864,27 +1864,35 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 /** An address as the instance stores it; compared and kept lowercased. */
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
 const CONTACTS_MAX = 500;
+/** Stripe writes one handover may make to leave Stripe on the latest. */
+const STRIPE_SYNC_MAX = 4;
+const now0 = () => Date.now();
 
 // Compare-and-set and the request record in one statement: a handover is
-// recorded only while the install's contact is fromEmail (no row yet: the
-// instance's own owner of record, which it reads from OWNER_EMAIL, the
-// platform's installs.owner_email). A repeat id conflicts and records nothing.
+// recorded only while the install's stored contact is fromEmail. The stored
+// contact starts as the platform's installs.owner_email (POST /contacts/seed
+// by the scheduler), never the caller's word; with no row nothing is
+// recorded. A repeat id conflicts and records nothing.
 const CONTACT_REQUEST_SQL = `INSERT INTO contact_requests (install_id, request_id, from_email, to_email, at)
   SELECT ?1, ?2, ?3, ?4, ?5
-  WHERE coalesce((SELECT email FROM contacts WHERE install_id = ?1), ?3) = ?3
+  WHERE (SELECT email FROM contacts WHERE install_id = ?1) = ?3
   ON CONFLICT (install_id, request_id) DO NOTHING`;
-// Only right after the line above recorded this request.
-const CONTACT_SET_SQL = `INSERT INTO contacts (install_id, email, from_email, request_id, changed_at)
-  SELECT ?1, ?4, ?3, ?2, ?5 WHERE changes() = 1
-  ON CONFLICT (install_id) DO UPDATE SET email = excluded.email,
-    from_email = excluded.from_email, request_id = excluded.request_id,
-    changed_at = excluded.changed_at`;
-const CONTACT_READ_SQL = `SELECT r.from_email, r.to_email,
-    (SELECT c.request_id FROM contacts c WHERE c.install_id = ?1) AS current,
-    (SELECT t.stripe_customer_id FROM tiers t WHERE t.install_id = ?1) AS customer
-  FROM contact_requests r WHERE r.install_id = ?1 AND r.request_id = ?2`;
+// Only right after the line above recorded this request: the contact moves to
+// the next seq (D1 runs one write at a time, so seqs commit in order).
+const CONTACT_SET_SQL = `UPDATE contacts SET email = ?4, from_email = ?3,
+    request_id = ?2, changed_at = ?5,
+    seq = (SELECT coalesce(max(seq), 0) + 1 FROM contacts)
+  WHERE install_id = ?1 AND changes() = 1`;
+const CONTACT_READ_SQL = `SELECT from_email, to_email FROM contact_requests
+  WHERE install_id = ?1 AND request_id = ?2`;
+const CONTACT_KNOWN_SQL = "SELECT 1 FROM contacts WHERE install_id = ?1";
+const CONTACT_LATEST_SQL = `SELECT c.email, c.request_id, t.stripe_customer_id AS customer
+  FROM contacts c LEFT JOIN tiers t ON t.install_id = c.install_id
+  WHERE c.install_id = ?1`;
 const CONTACTS_SQL =
-  "SELECT install_id, email, from_email FROM contacts WHERE install_id > ?1 ORDER BY install_id LIMIT ?2";
+  "SELECT install_id, email, from_email, seq FROM contacts WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+const CONTACT_SEED_SQL = `INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq)
+  VALUES (?1, ?2, '', '', ?3, 0) ON CONFLICT (install_id) DO NOTHING`;
 
 const address = (v: unknown): string | null => {
   if (typeof v !== "string") return null;
@@ -1898,12 +1906,13 @@ const address = (v: unknown): string | null => {
  * instance is the only one that knows its owners: it asserts toEmail is an
  * active owner (it reserves both owners before it calls, open-artifacts
  * #3758) and signs the request. Billing compares fromEmail with the stored
- * contact (409 stale_contact), keeps each requestId's first result (a repeat
- * answers it; other addresses under the same id are 409 request_mismatch),
- * and moves the Stripe customer's email while the request is still the
- * latest, keyed contact-<install>-<requestId>. A Stripe failure answers the
- * failure: the instance retries with the same requestId, which finishes it.
- * The scheduler makes installs.owner_email follow (GET /contacts).
+ * contact, seeded from installs.owner_email (409 stale_contact; not seeded
+ * yet: 409 contact_unknown, nothing written), keeps each requestId's first
+ * result (a repeat answers it; other addresses under the same id are 409
+ * request_mismatch), then leaves the Stripe customer on the latest contact
+ * (stripeContact). A Stripe failure answers the failure: the instance
+ * retries with the same requestId, which finishes it. The scheduler makes
+ * installs.owner_email follow (GET /contacts).
  */
 async function contact(
   env: Env,
@@ -1924,69 +1933,128 @@ async function contact(
   )
     return bad("bad_body");
   const db = env.BILLING_DB;
-  const [, , read] = await db.batch([
+  const [, , read, known] = await db.batch([
     db.prepare(CONTACT_REQUEST_SQL).bind(install, requestId, from, to, now),
     db.prepare(CONTACT_SET_SQL).bind(install, requestId, from, to, now),
     db.prepare(CONTACT_READ_SQL).bind(install, requestId),
+    db.prepare(CONTACT_KNOWN_SQL).bind(install),
   ]);
   const row = read?.results[0] as
-    | {
-        from_email: string;
-        to_email: string;
-        current: string | null;
-        customer: string | null;
-      }
+    | { from_email: string; to_email: string }
     | undefined;
   if (!row) {
+    if (!known?.results.length) {
+      console.log("billing contact unknown", install);
+      return bad("contact_unknown", 409);
+    }
     console.log("billing contact stale", install);
     return bad("stale_contact", 409);
   }
   if (row.from_email !== from || row.to_email !== to)
     return bad("request_mismatch", 409);
-  // A later handover already moved the contact on: answer this request's
-  // first result and leave Stripe on the newer address.
-  if (row.current === requestId && row.customer) {
-    const customerId = row.customer;
-    await stripe(install, () =>
-      setCustomerEmail(
-        {
-          customerId,
-          email: to,
-          idempotencyKey: `contact-${install}-${requestId}`,
-        },
-        stripeConfig(env),
-      ),
-    );
-  }
+  await stripeContact(env, install, requestId);
   console.log("billing contact ok", install);
   return Response.json({ requestId, email: to });
 }
 
-/** GET /contacts?after=&limit=: every stored contact, by install id. */
+/**
+ * Leaves the install's Stripe customer on the latest stored contact, however
+ * handovers overlap. Each write sends the contact read just before it; after
+ * it lands the contact is read again, and if a newer handover moved it in the
+ * meantime that one is written too. So the last write to land is always
+ * followed by a read that finds it current: an older write that lands late
+ * is put right by its own caller. The first write for this request uses
+ * contact-<install>-<requestId> (a retry replays it); a correction gets its
+ * own key, because Stripe replays a used key without writing again. No
+ * customer yet: nothing to do (Checkout makes it later).
+ */
+async function stripeContact(env: Env, install: string, requestId: string) {
+  const db = env.BILLING_DB;
+  let written: string | null = null;
+  for (let i = 0; i < STRIPE_SYNC_MAX; i++) {
+    const cur = await db
+      .prepare(CONTACT_LATEST_SQL)
+      .bind(install)
+      .first<{ email: string; request_id: string; customer: string | null }>();
+    if (!cur?.customer || cur.request_id === written) return;
+    const key =
+      i === 0 && cur.request_id === requestId
+        ? `contact-${install}-${requestId}`
+        : `contact-${install}-${cur.request_id}-by-${requestId}-${i}`;
+    const customerId = cur.customer;
+    await stripe(install, () =>
+      setCustomerEmail(
+        { customerId, email: cur.email, idempotencyKey: key },
+        stripeConfig(env),
+      ),
+    );
+    written = cur.request_id;
+  }
+  console.error("billing contact stripe_unsettled", install);
+}
+
+/** GET /contacts?after=<seq>&limit=: each handover after the cursor, by seq. */
 async function contactsList(db: D1Database, q: URLSearchParams) {
-  const after = q.get("after") ?? "";
+  const after = q.get("after");
   const raw = q.get("limit");
   const limit =
     raw === null ? CONTACTS_MAX : /^\d{1,4}$/.test(raw) ? Number(raw) : 0;
   if (
+    after === null ||
+    !/^\d{1,15}$/.test(after) ||
     limit < 1 ||
-    limit > CONTACTS_MAX ||
-    (after !== "" && !INSTALL_ID.test(after))
+    limit > CONTACTS_MAX
   )
     return bad("bad_query");
   const { results } = await db
     .prepare(CONTACTS_SQL)
-    .bind(after, limit)
-    .all<{ install_id: string; email: string; from_email: string }>();
+    .bind(Number(after), limit)
+    .all<{
+      install_id: string;
+      email: string;
+      from_email: string;
+      seq: number;
+    }>();
   return Response.json({
     contacts: results.map((r) => ({
       installId: r.install_id,
       email: r.email,
       fromEmail: r.from_email,
+      seq: r.seq,
     })),
-    next:
-      results.length === limit ? (results.at(-1)?.install_id ?? null) : null,
+    next: results.length === limit ? (results.at(-1)?.seq ?? null) : null,
   });
+}
+
+/**
+ * POST /contacts/seed { contacts: [{ installId, email }] }: the scheduler
+ * copies installs.owner_email here, the baseline a first handover compares
+ * against. Never overwrites a stored contact.
+ */
+async function contactsSeed(db: D1Database, req: Request, now: number) {
+  const text = await bodyText(req);
+  const body = text === null ? null : jsonObject(text);
+  const list = body?.contacts;
+  if (!Array.isArray(list) || list.length > CONTACTS_MAX)
+    return bad("bad_body");
+  const rows: [string, string][] = [];
+  for (const c of list as { installId?: unknown; email?: unknown }[]) {
+    const email = address(c?.email);
+    if (
+      typeof c?.installId !== "string" ||
+      !INSTALL_ID.test(c.installId) ||
+      email === null
+    )
+      return bad("bad_body");
+    rows.push([c.installId, email]);
+  }
+  if (rows.length)
+    await db.batch(
+      rows.map(([id, email]) =>
+        db.prepare(CONTACT_SEED_SQL).bind(id, email, now),
+      ),
+    );
+  return Response.json({ seeded: rows.length });
 }
 
 async function seats(
@@ -2276,6 +2344,7 @@ const GATE = new Set([
   "GET /health",
   "GET /solo/trial-ending",
   "GET /contacts",
+  "POST /contacts/seed",
   "POST /trial/start",
   "POST /usage",
   "POST /seats",
@@ -2474,11 +2543,13 @@ export default {
     if (route === "GET /health") return Response.json({ ok: true });
     // The scheduler's trial-reminder read (no install: it lists them). The
     // gate's allowlist never forwards this path, so only a raw binding gets here.
-    // The scheduler's contact read (cloud #721): binding only, never on the
-    // gate's allowlist, like the trial-ending read above it.
-    if (route === "GET /contacts") {
+    // The scheduler's contact feed and seed (cloud #721): binding only, never
+    // on the gate's allowlist, like the trial-ending read below.
+    if (route === "GET /contacts" || route === "POST /contacts/seed") {
       try {
-        return await contactsList(env.BILLING_DB, url.searchParams);
+        return route === "GET /contacts"
+          ? await contactsList(env.BILLING_DB, url.searchParams)
+          : await contactsSeed(env.BILLING_DB, req, now0());
       } catch {
         console.error("billing db_error");
         return bad("unavailable", 503);
