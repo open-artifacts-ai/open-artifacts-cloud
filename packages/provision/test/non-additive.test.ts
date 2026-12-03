@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { nonAdditiveReason } from "../src/non-additive.ts";
+import { NON_ADDITIVE_MARK, nonAdditiveReason } from "../src/non-additive.ts";
 
 describe("nonAdditiveReason", () => {
   it("additive SQL passes", () => {
@@ -222,7 +222,7 @@ describe("nonAdditiveReason", () => {
       expect(nonAdditiveReason(sql)).toBe("unreadable");
   });
 
-  it("every shipped migration: only 0017 and 0053 are held", () => {
+  it("every shipped migration: only 0017, 0053 and 0068 are held", () => {
     const dir = join(import.meta.dirname, "../../../apps/server/migrations");
     const files = readdirSync(dir).filter((f) => f.endsWith(".sql"));
     const held = files.filter((f) =>
@@ -234,11 +234,29 @@ describe("nonAdditiveReason", () => {
     // https://artifacts.leourbina.com/a/28NbnvQaK2DSXSnJ#thread-f1YEJwHSHHf9rY3q
     // Before v0.253.1 the file isn't there, so it isn't expected; any other
     // held file still fails.
+    //
+    // 0068 (public #3024 step 8, from v0.316.0) is held. A fleet upgrade
+    // crosses it only via the reviewed marker plus oa:verify, with a D1
+    // bookmark taken first (wfp.ts migrationHold). Leo picked the drop on
+    // 2026-12-03. Same rule: absent before v0.316.0, so not expected there.
     const expected = ["0017_image_format.sql"];
     if (files.includes("0053_account_push.sql")) {
       expected.push("0053_account_push.sql");
       const sql = readFileSync(join(dir, "0053_account_push.sql"), "utf8");
       expect(nonAdditiveReason(sql)).toBe("delete_all");
+    }
+    if (files.includes("0068_drop_old_notification_columns.sql")) {
+      expected.push("0068_drop_old_notification_columns.sql");
+      const sql = readFileSync(
+        join(dir, "0068_drop_old_notification_columns.sql"),
+        "utf8",
+      );
+      expect(nonAdditiveReason(sql)).toBe("marker");
+      // Qualifies for the reviewed fleet path as wfp.ts migrationHold
+      // defines it: marker on the first line, oa:verify in the header.
+      const header = /^(?:--[^\n]*(?:\n|$)|[ \t]*\n)*/.exec(sql)?.[0] ?? "";
+      expect(sql.split("\n", 1)[0]).toBe(NON_ADDITIVE_MARK);
+      expect(header).toMatch(/^-- oa:verify[ \t]+\S/m);
     }
     expect(held).toEqual(expected);
   });

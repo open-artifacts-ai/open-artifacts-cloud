@@ -430,6 +430,59 @@ describe("tag-ci-green.sh", () => {
       expect(r.code, r.err).toBe(0);
     });
 
+    describe("a finished job GitHub still marks in_progress (#702)", () => {
+      const stale = (over: object) =>
+        edit((s) => {
+          Object.assign(
+            s["pub-jobs"].jobs.find(
+              (j: { name: string }) => j.name === "no-test-hooks",
+            ),
+            { status: "in_progress", ...over },
+          );
+        });
+
+      it("passes when it has a success conclusion and completed_at", () => {
+        const r = run(
+          stale({
+            conclusion: "success",
+            completed_at: "2026-11-15T00:05:00Z",
+          }),
+        );
+        expect(r.code).toBe(0);
+      });
+
+      it("fails when it has no conclusion and no completed_at", () => {
+        const r = run(stale({ conclusion: null, completed_at: null }));
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("job no-test-hooks: not completed");
+      });
+
+      it("fails when it has a conclusion but no completed_at", () => {
+        const r = run(stale({ conclusion: "success", completed_at: null }));
+        expect(r.err).toContain("job no-test-hooks: not completed");
+      });
+
+      it.each(["", false, "garbage"])(
+        "fails when completed_at is %j",
+        (completed_at) => {
+          const r = run(stale({ conclusion: "success", completed_at }));
+          expect(r.code).toBe(1);
+          expect(r.err).toContain("job no-test-hooks: not completed");
+        },
+      );
+
+      it("fails naming the conclusion when it is not success", () => {
+        const r = run(
+          stale({
+            conclusion: "failure",
+            completed_at: "2026-11-15T00:05:00Z",
+          }),
+        );
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("job no-test-hooks: failure");
+      });
+    });
+
     it("refuses a red or missing public job", () => {
       for (const name of PJOBS) {
         const red = run(

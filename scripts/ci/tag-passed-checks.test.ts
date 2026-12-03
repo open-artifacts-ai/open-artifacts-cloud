@@ -108,9 +108,35 @@ const jobIs = (name: string, conclusion: string | null) =>
     );
   });
 
-const extraJob = (name: string, status: string, conclusion: string | null) =>
+const extraJob = (
+  name: string,
+  status: string,
+  conclusion: string | null,
+  completed_at?: unknown,
+) =>
   // biome-ignore lint/suspicious/noExplicitAny: test fixtures
-  edit((s: any) => s.jobs.jobs.push({ name, status, conclusion }));
+  edit((s: any) =>
+    s.jobs.jobs.push({ name, status, conclusion, completed_at }),
+  );
+
+// #705 (same stale-status case as #702): GitHub's jobs API can leave status
+// "in_progress" on a finished job. It counts as finished with a string
+// conclusion and an ISO-8601 UTC completed_at; anything else fails closed.
+const STALE_AT = "2026-10-30T00:05:00Z";
+const staleJob = (
+  name: string,
+  completed_at: unknown,
+  conclusion = "success",
+) =>
+  // biome-ignore lint/suspicious/noExplicitAny: test fixtures
+  edit((s: any) => {
+    s.jobs.jobs = s.jobs.jobs.map((j: { name: string }) =>
+      j.name === name
+        ? { name, status: "in_progress", conclusion, completed_at }
+        : j,
+    );
+  });
+const BAD_AT = ["", false, "garbage"];
 
 describe("tag-passed-checks.sh", () => {
   it("passes when every check holds, for both envs, reading only", () => {
@@ -124,6 +150,40 @@ describe("tag-passed-checks.sh", () => {
     // identical (the tag is main's head) is on main too.
     expect(run(edit((s) => (s.compare.status = "identical"))).code).toBe(0);
   });
+
+  it("a required job still marked in_progress but finished passes (#705)", () => {
+    const r = run(staleJob("hosted-build", STALE_AT));
+    expect(r.code, r.err).toBe(0);
+  });
+  it.each(BAD_AT)(
+    "a required job in_progress with completed_at %j is not completed (#705)",
+    (at) => {
+      const r = run(staleJob("hosted-build", at));
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(/job hosted-build: not completed \(in_progress\)/);
+    },
+  );
+  it("a stale in_progress job with a failure conclusion still fails (#705)", () => {
+    const r = run(staleJob("hosted-build", STALE_AT, "failure"));
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/job hosted-build: failure/);
+  });
+  it("another job still marked in_progress but finished passes (#705)", () => {
+    const r = run(
+      extraJob("deploy-new-thing", "in_progress", "success", STALE_AT),
+    );
+    expect(r.code, r.err).toBe(0);
+  });
+  it.each(BAD_AT)(
+    "another job in_progress with completed_at %j is not completed (#705)",
+    (at) => {
+      const r = run(extraJob("deploy-new-thing", "in_progress", "success", at));
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(
+        /job deploy-new-thing: not completed \(in_progress\)/,
+      );
+    },
+  );
 
   const cases: [string, State, RegExp][] = [
     [
@@ -744,6 +804,29 @@ cat "$STATE/$k.json"`;
     jobsIn(s, "cloud-jobs-77").jobs[2].conclusion = "failure";
     expect(runTwo(s).code).toBe(1);
   });
+  it("a hosted-built job still marked in_progress but finished counts (#705)", () => {
+    const s = redThenRebuilt();
+    Object.assign(jobsIn(s, "cloud-jobs-77").jobs[2], {
+      status: "in_progress",
+      completed_at: STALE_AT,
+    });
+    const r = runTwo(s);
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toContain("run 77");
+  });
+  it.each(BAD_AT)(
+    "a hosted-built job in_progress with completed_at %j does not count (#705)",
+    (at) => {
+      const s = redThenRebuilt();
+      Object.assign(jobsIn(s, "cloud-jobs-77").jobs[2], {
+        status: "in_progress",
+        completed_at: at,
+      });
+      const r = runTwo(s);
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(/job hosted-build: failure/);
+    },
+  );
   it("the newest of two counting runs is read", () => {
     const s = redThenRebuilt();
     runsIn(s).workflow_runs.push(

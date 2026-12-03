@@ -62,7 +62,7 @@ describe("wrangler.jsonc", () => {
       const up = env.toUpperCase();
       expect(e.vars).toEqual({
         ...(env === "staging"
-          ? { STAGING_TEST_CLOCK_INSTALLS: "m2-walk" }
+          ? { STAGING_TEST_CLOCK_INSTALLS: "m2-walk,t-seats-2580" }
           : {}),
         OA_ENV: env,
         STRIPE_PRICE_TEAM: `{{STRIPE_PRICE_TEAM_${up}}}`,
@@ -72,7 +72,9 @@ describe("wrangler.jsonc", () => {
         STRIPE_PRICE_TEAM_YEARLY: `{{STRIPE_PRICE_TEAM_YEARLY_${up}}}`,
         STRIPE_PRICE_BUSINESS_YEARLY: `{{STRIPE_PRICE_BUSINESS_YEARLY_${up}}}`,
         STRIPE_PORTAL_CONFIG: `{{STRIPE_PORTAL_CONFIG_${up}}}`,
-        PER_MEMBER_FROM: "",
+        // #2580: staging bills per member for the done-when run; prod is
+        // off until Leo switches it on (see the test below).
+        PER_MEMBER_FROM: env === "staging" ? "1796256000000" : "",
       });
       for (const k of [
         "services",
@@ -85,6 +87,11 @@ describe("wrangler.jsonc", () => {
     }
     expect(platformNames("staging").billing).toBe("oa-s-billing");
     expect(platformNames("prod").billing).toBe("oa-p-billing");
+  });
+
+  it("#2580: per-member billing is off in prod; switching it on is Leo's call, never a side effect", () => {
+    expect(cfg.env.prod.vars.PER_MEMBER_FROM).toBe("");
+    expect(cfg.vars?.PER_MEMBER_FROM).toBeUndefined();
   });
 
   it("has no routes, custom domains or workers.dev, at the top or in any env", () => {
