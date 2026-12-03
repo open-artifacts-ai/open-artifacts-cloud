@@ -24,7 +24,7 @@
 // 3. Settle: POST /contacts/settle asks billing to finish any Stripe email
 //    still behind its contact (an interrupted or pending writer).
 import { BILLING_ORIGIN } from "@oa/broker-core/billing-gate";
-import { isInstallId } from "@oa/provision/names";
+import { isInstallId, ownerEmailOf } from "@oa/provision/names";
 import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
 import { DutyFailure, d1, type ProvapiEnv } from "./env.js";
 import { getState, raiseState } from "./state.js";
@@ -97,15 +97,16 @@ async function seed(
   let after = (await d1(getState(db, CONTACTS_SEED_KEY))) ?? 0;
   for (let p = 0; p < o.maxPages; p++) {
     const { results } = await d1(
-      db
-        .prepare(SEED_SQL)
-        .bind(after, o.page)
-        .all<{ r: number; id: string; owner_email: string; state: string }>(),
+      db.prepare(SEED_SQL).bind(after, o.page).all<Record<string, unknown>>(),
     );
     if (!results.length) return;
     const contacts = results
       .filter((i) => i.state !== "deleted")
-      .map((i) => ({ installId: i.id, email: lower(i.owner_email) }))
+      // The installs read goes through ownerEmailOf (a source test pins it).
+      .map((i) => ({
+        installId: String(i.id),
+        email: lower(ownerEmailOf(i)),
+      }))
       .filter((c) => isInstallId(c.installId) && isAddress(c.email));
     if (contacts.length)
       await call(billing, `${BILLING_ORIGIN}/contacts/seed`, {
@@ -113,7 +114,7 @@ async function seed(
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ contacts }),
       });
-    after = results.at(-1)?.r ?? after;
+    after = Number(results.at(-1)?.r ?? after);
     await d1(raiseState(db, CONTACTS_SEED_KEY, after, now));
     if (results.length < o.page) return;
   }

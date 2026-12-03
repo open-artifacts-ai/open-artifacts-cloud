@@ -84,6 +84,16 @@ const ALLOWED: Record<string, RegExp[]> = {
     /^WHERE s\.owner_sub IS NOT NULL AND lower\(i\.owner_email\) = lower\(\?1\)$/,
     /^WHERE s\.owner_sub IS NOT NULL AND lower\(k\.owner_email\) = lower\(\?1\)`,$/,
   ],
+  // Cloud #721: the billing contact's change feed. The seed's read goes
+  // through ownerEmailOf; these lines only select it into that, match it in
+  // SQL (never reading it out; deleted, purged rows excluded) or write it.
+  "apps/scheduler/src/provapi/contacts.ts": [
+    /^\s*"SELECT rowid AS r, id, owner_email, state FROM installs WHERE rowid > \?1 ORDER BY rowid LIMIT \?2";$/,
+    /^\s*json_object\('matched', json\(CASE WHEN lower\(owner_email\) = \?4 THEN 'true' ELSE 'false' END\)\)$/,
+    /^\s*FROM installs WHERE id = \?2 AND lower\(owner_email\) <> \?3 AND state <> 'deleted'$/,
+    /^const SET = `UPDATE installs SET owner_email = \?3, updated_at = \?1$/,
+    /^\s*WHERE id = \?2 AND lower\(owner_email\) <> \?3 AND state <> 'deleted'$/,
+  ],
   "apps/provisioning/src/routes/create.ts": [
     // The create's write of the signup's email.
     /^\s*"INSERT INTO signup_secret \(signup_id, owner_email\) VALUES \(\?1, \?2\)",$/,

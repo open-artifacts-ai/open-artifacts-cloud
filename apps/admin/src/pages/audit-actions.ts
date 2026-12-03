@@ -31,6 +31,7 @@ const VERB: Record<string, string> = {
   "test_admin.session": "started a test admin session",
   "signup_claim.free": "freed a sign-up claim",
   "install.tier_set": "set the install's billing tier",
+  "install.contact": "moved the install's owner to the new billing contact",
   "beta.approve": "approved someone from the waitlist",
   "beta.decline": "declined someone on the waitlist",
   "beta.allow_add": "allowed an email or domain to sign up",
