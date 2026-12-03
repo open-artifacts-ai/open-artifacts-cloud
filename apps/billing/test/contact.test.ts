@@ -106,12 +106,16 @@ afterEach(() => {
  * `hold(email)` may return a promise the write waits on before it lands.
  */
 function fakeStripe(
-  fail?: () => Response | undefined,
+  fail?: (customer: string, method: string) => Response | undefined,
   hold?: (email: string | undefined) => Promise<void> | undefined,
+  /** Awaited after a write is applied, before its answer (or a throw). */
+  after?: (email: string | undefined) => Promise<void> | undefined,
 ) {
+  // POST writes only; GETs (the read-back) are counted in `gets`.
   const calls: { path: string; key: string | null; email?: string }[] = [];
   const emails = new Map<string, string>();
   const seen = new Set<string>();
+  let gets = 0;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(
       typeof input === "string" || input instanceof URL
@@ -120,26 +124,42 @@ function fakeStripe(
     );
     if (url.origin !== "https://api.stripe.com")
       throw new Error(`unexpected fetch ${url.origin}`);
+    const id = url.pathname.split("/")[3] as string;
+    const method = init?.method ?? "GET";
+    if (method === "GET") {
+      gets++;
+      const f = fail?.(id, method);
+      if (f) return f;
+      return Response.json({
+        id,
+        object: "customer",
+        email: emails.get(id) ?? null,
+      });
+    }
     const form = Object.fromEntries(new URLSearchParams(String(init?.body)));
     calls.push({
       path: url.pathname,
       key: new Headers(init?.headers).get("idempotency-key"),
       ...(form.email === undefined ? {} : { email: form.email }),
     });
-    const f = fail?.();
+    const f = fail?.(id, method);
     if (f) return f;
-    const id = url.pathname.split("/")[3] as string;
     const key = new Headers(init?.headers).get("idempotency-key") ?? "";
     await hold?.(form.email);
     if (!seen.has(key)) {
       seen.add(key);
       if (form.email !== undefined) emails.set(id, form.email);
     }
+    await after?.(form.email);
     return Response.json({ id, object: "customer", email: form.email });
   });
   // Not enumerable: toEqual on the calls still compares only the calls.
   Object.defineProperty(calls, "emails", { value: emails });
-  return calls as typeof calls & { emails: Map<string, string> };
+  Object.defineProperty(calls, "gets", { get: () => gets });
+  return calls as typeof calls & {
+    emails: Map<string, string>;
+    readonly gets: number;
+  };
 }
 
 /** A promise and its resolver: a signal, never a sleep. */
@@ -220,6 +240,7 @@ const col = (c: string) => (install: string) =>
     .then((r) => r?.v);
 const seqOf = col("seq");
 const stripeSeq = col("stripe_seq");
+const verifyAt = col("stripe_verify_at");
 const requestCount = async () =>
   (
     await db
@@ -336,10 +357,10 @@ describe("POST /contact (cloud #721)", () => {
     expect(stripe.emails.get("cus_A1")).toBe(THIRD);
   });
 
-  it("overlapping handovers: an older Stripe write that lands last is put right, so Stripe ends on the newest contact", async () => {
+  it("overlapping handovers: the older Stripe write lands last, so the install is left dirty (503), and settle puts the newest back", async () => {
     await seedCustomer(A, "cus_A1");
-    // A -> B's Stripe write starts, then waits; B -> C runs to the end; then
-    // A -> B's write lands (out of order).
+    // A -> B's Stripe write starts and waits; B -> C runs to the end; then
+    // A -> B's write lands (out of order) and its writer reads Stripe back.
     const started = signal();
     const release = signal();
     const stripe = fakeStripe(undefined, (email) => {
@@ -349,74 +370,120 @@ describe("POST /contact (cloud #721)", () => {
     });
     const ab = hand(rid(), OWNER, SECOND);
     await started.p;
-    // B -> C is recorded, but A -> B holds the install's Stripe lease: no
-    // second writer, so no 200 until Stripe holds C.
-    const bcId = rid();
-    const bc = await hand(bcId, SECOND, THIRD);
-    expect(bc.status).toBe(503);
-    expect(await bc.json()).toEqual({ error: "contact_pending" });
-    expect(await contactOf(A)).toBe(THIRD);
+    const bc = await hand(rid(), SECOND, THIRD);
+    expect(bc.status).toBe(200);
+    expect(stripe.emails.get("cus_A1")).toBe(THIRD);
     release.fire();
-    // A -> B's write lands, then its holder reads C and writes it too.
-    expect((await ab).status).toBe(200);
+    const late = await ab;
+    expect(late.status).toBe(503);
+    expect(await late.json()).toEqual({ error: "contact_pending" });
+    // Stripe holds the stale B; the install is marked dirty, not settled.
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+    expect(await stripeSeq(A)).toBeLessThan((await seqOf(A)) as number);
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
     expect(stripe.emails.get("cus_A1")).toBe(THIRD);
     expect(await stripeSeq(A)).toBe(await seqOf(A));
-    // The retry of B -> C finds Stripe settled.
-    const retry = await hand(bcId, SECOND, THIRD);
-    expect(retry.status).toBe(200);
+  });
+
+  it("a stale write whose answer is lost (the writer sees an error) still leaves the install dirty", async () => {
+    await seedCustomer(A, "cus_A1");
+    const started = signal();
+    const release = signal();
+    const stripe = fakeStripe(
+      undefined,
+      (email) => {
+        if (email !== SECOND) return undefined;
+        started.fire();
+        return release.p;
+      },
+      async (email) => {
+        if (email === SECOND) throw new Error("connection reset");
+      },
+    );
+    const ab = hand(rid(), OWNER, SECOND);
+    await started.p;
+    expect((await hand(rid(), SECOND, THIRD)).status).toBe(200);
+    release.fire();
+    expect((await ab).ok).toBe(false);
+    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
+    expect(await stripeSeq(A)).toBeLessThan((await seqOf(A)) as number);
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
     expect(stripe.emails.get("cus_A1")).toBe(THIRD);
   });
 
-  it("an interrupted writer (Stripe took a stale address, then the worker died) is finished by POST /contacts/settle", async () => {
+  it("a stale write that lands after a newer handover settled, its writer gone, is caught by settle's read-back once due", async () => {
     await seedCustomer(A, "cus_A1");
     const stripe = fakeStripe();
     expect((await hand(rid(), OWNER, SECOND)).status).toBe(200);
-    // Recorded B -> C; its writer got the lease, Stripe took the older B,
-    // then the worker died: the lease is left behind, Stripe is behind.
-    await db
-      .prepare(
-        "UPDATE contacts SET email = ?2, from_email = ?3, request_id = 'reqDEAD000000001', seq = seq + 1, stripe_lease = ?4, stripe_lease_by = 'dead' WHERE install_id = ?1",
-      )
-      .bind(A, THIRD, SECOND, Date.now() + 60_000)
-      .run();
+    expect((await hand(rid(), SECOND, THIRD)).status).toBe(200);
+    expect(await stripeSeq(A)).toBe(await seqOf(A));
+    // The older writer's request lands now and the writer has stopped: no
+    // read-back, no dirty mark from it.
+    stripe.emails.set("cus_A1", SECOND);
+    // Before the read-back is due, settle leaves it alone.
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
     expect(stripe.emails.get("cus_A1")).toBe(SECOND);
-    // While the dead writer's lease runs, nothing else writes.
-    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 1 });
-    expect(stripe.emails.get("cus_A1")).toBe(SECOND);
-    // Its lease runs out: the next settle writes the newest contact.
     await db
-      .prepare("UPDATE contacts SET stripe_lease = 1 WHERE install_id = ?1")
+      .prepare("UPDATE contacts SET stripe_verify_at = 1 WHERE install_id = ?1")
       .bind(A)
       .run();
     expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
     expect(stripe.emails.get("cus_A1")).toBe(THIRD);
-    expect(await stripeSeq(A)).toBe(await seqOf(A));
+    // Its own write gets a read-back too; once that passes, nothing is due.
+    await db
+      .prepare("UPDATE contacts SET stripe_verify_at = 1 WHERE install_id = ?1")
+      .bind(A)
+      .run();
+    const writes = stripe.length;
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
+    expect(stripe.length).toBe(writes);
+    expect(await verifyAt(A)).toBeNull();
     expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
   });
 
-  it("never answers 200 while Stripe is behind: contacts moving under every write leave it contact_pending, and settle finishes it", async () => {
+  it("never answers 200 while Stripe is behind: a contact that moves during the write leaves it contact_pending, and settle finishes it", async () => {
     await seedCustomer(A, "cus_A1");
-    // Every Stripe write sees a newer handover land in the meantime.
     let moving = true;
-    let k = 0;
     const stripe = fakeStripe(undefined, async () => {
       if (!moving) return;
-      k++;
+      moving = false;
       await db
         .prepare(
-          "UPDATE contacts SET email = ?2, request_id = ?3, seq = seq + 1 WHERE install_id = ?1",
+          "UPDATE contacts SET email = 'moved@acme.test', request_id = 'reqMOVE000000001', seq = seq + 1 WHERE install_id = ?1",
         )
-        .bind(A, `moved${k}@acme.test`, `reqMOVE${String(k).padStart(9, "0")}`)
+        .bind(A)
         .run();
     });
     const r = await hand(rid(), OWNER, SECOND);
     expect(r.status).toBe(503);
     expect(await r.json()).toEqual({ error: "contact_pending" });
     expect(await stripeSeq(A)).toBeLessThan((await seqOf(A)) as number);
-    moving = false;
     expect(await (await settle()).json()).toEqual({ settled: 1, pending: 0 });
-    expect(stripe.emails.get("cus_A1")).toBe(await contactOf(A));
+    expect(stripe.emails.get("cus_A1")).toBe("moved@acme.test");
     expect(await stripeSeq(A)).toBe(await seqOf(A));
+  });
+
+  it("settle never starves: 51 installs failing every time do not keep a healthy one from being reached", async () => {
+    const ids = Array.from(
+      { length: 51 },
+      (_, i) => `inst_fail${String(i).padStart(4, "0")}`,
+    );
+    const healthy = "inst_zzhealthy";
+    for (const [i, id] of [...ids, healthy].entries()) {
+      await seedCustomer(id, `cus_S${i}`);
+      await db
+        .prepare(
+          "INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq, stripe_seq) VALUES (?1, ?2, ?2, 'reqSEED000000001', 0, ?3, -1)",
+        )
+        .bind(id, `o${i}@acme.test`, 1000 + i)
+        .run();
+    }
+    const stripe = fakeStripe((customer) =>
+      customer === "cus_S51" ? undefined : new Response("{}", { status: 500 }),
+    );
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 50 });
+    expect(await (await settle()).json()).toEqual({ settled: 1, pending: 49 });
+    expect(stripe.emails.get("cus_S51")).toBe("o51@acme.test");
   });
 
   it("no Stripe customer yet: the contact is stored, no Stripe call", async () => {

@@ -14,16 +14,20 @@ CREATE TABLE IF NOT EXISTS contacts (
   request_id TEXT NOT NULL,
   changed_at INTEGER NOT NULL,
   seq INTEGER NOT NULL DEFAULT 0,
-  -- The seq the Stripe customer's email is known to hold, and the one
-  -- writer's lease while it moves it (/contact or POST /contacts/settle).
+  -- Stripe's customer email: stripe_seq is the contact seq it was last
+  -- confirmed to hold (-1: dirty, a write may have left it behind);
+  -- stripe_gen counts writers and dirty marks, so a confirmation only stands
+  -- if none came after it; stripe_tried_at orders settle (least recent
+  -- first); stripe_verify_at is a read-back due later.
   stripe_seq INTEGER NOT NULL DEFAULT 0,
-  stripe_lease INTEGER,
-  stripe_lease_by TEXT
+  stripe_gen INTEGER NOT NULL DEFAULT 0,
+  stripe_tried_at INTEGER,
+  stripe_verify_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS contacts_seq ON contacts (seq);
-CREATE INDEX IF NOT EXISTS contacts_unsettled ON contacts (install_id)
-  WHERE stripe_seq < seq;
+CREATE INDEX IF NOT EXISTS contacts_stripe_due ON contacts (stripe_tried_at)
+  WHERE stripe_seq < seq OR stripe_verify_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS contact_requests (
   install_id TEXT NOT NULL,

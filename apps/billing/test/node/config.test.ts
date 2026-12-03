@@ -342,8 +342,9 @@ describe("bundle", () => {
       // 72 KB until per-creator quantity (#2123: the usage apply path);
       // 80 KB until the yearly overage invoice (#2235);
       // 128 KB with per-member seats (#2580);
+      // 144 KB with the contact handover and its Stripe settle (#721);
       // 96 KB until the cron retry and overage payment state (#2210, #2246).
-      expect(bytes).toBeLessThan(128 * 1024);
+      expect(bytes).toBeLessThan(144 * 1024);
     }
   });
 });

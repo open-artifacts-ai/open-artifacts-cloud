@@ -27,6 +27,7 @@ export {
   type PortalInput,
   type QuantityInput,
   type QuantityOutcome,
+  retrieveCustomerEmail,
   retrieveCustomerPaymentMethod,
   retrieveInvoiceStatus,
   retrieveSubscription,
