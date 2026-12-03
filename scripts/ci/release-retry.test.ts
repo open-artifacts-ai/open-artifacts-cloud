@@ -22,10 +22,7 @@ type Step = {
 };
 const CHAIN = [
   "hosted-release",
-  "hosted-publish",
-  "staging-release-chain",
   "deploy-hosted-platform",
-  "prod-release-chain",
   "cloud-release-stage",
   "cloud-release-prod",
 ];
@@ -158,18 +155,6 @@ describe("release-retry", () => {
     expect(
       retried({ ...fail, attempt: 3, event: "push", title: "hosted-release" }),
     ).toBe(false);
-  });
-
-  it("the prod chain waits on nothing, and a failed child's step reads the child again rather than dispatching it", () => {
-    const chain = readFileSync(
-      join(dir, "../../.github/workflows/prod-release-chain.yml"),
-      "utf8",
-    );
-    expect(chain).not.toMatch(/and wait for its run/);
-    expect(chain).toContain("prod-release-chain.ts child");
-    expect(text).toContain(
-      "A rerun of a\n# failed prod-release-chain job never dispatches a child again",
-    );
   });
 
   it("backs off, then reruns only the failed jobs with an App token narrowed to actions, and never checks out code", () => {

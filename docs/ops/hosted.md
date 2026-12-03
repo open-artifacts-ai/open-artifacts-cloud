@@ -416,9 +416,15 @@ Both fleet alerts are decided in the scheduler only (`SCHEDULER_ALERT_KEYS`); R2
 
 What each alert means and what to do about it: [alerts.md](alerts.md).
 
-## Prod release chain (#1343)
+## Prod release (#1343)
 
-When red-line passes for an exact release tag, prod takes that tag with no human step: `prod-release-chain.yml` deploys the prod platform, and the fleet duty above then upgrades the canary, smokes it, then upgrades leo and the rest, each pinned to that version (the scheduler's own tag) and each settling first. Nothing rolls back. Destructive admin ops (delete, purge, secrets, DNS) still need the user's yes for each op.
+> The v1 `prod-release-chain.yml` and `hosted-publish.yml` were replaced by
+> `cloud-release-prod.yml`, which publishes and deploys inline in one run
+> (cloud #642). The mechanics below describe the v1 chain and are kept as
+> history; the switches and gates they name still apply where the v2 workflow
+> reads them.
+
+When red-line passes for an exact release tag, prod takes that tag with no human step: `cloud-release-prod.yml` deploys the prod platform, and the fleet duty above then upgrades the canary, smokes it, then upgrades leo and the rest, each pinned to that version (the scheduler's own tag) and each settling first. Nothing rolls back. Destructive admin ops (delete, purge, secrets, DNS) still need the user's yes for each op.
 
 **Two switches.** An independent review came before each was turned on.
 

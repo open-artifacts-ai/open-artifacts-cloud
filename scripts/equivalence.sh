@@ -68,15 +68,15 @@ ALLOW=(
   .github/workflows/pin-bump.yml
   .github/workflows/pin-land.yml
   .github/workflows/hosted-release-alert.yml
-  .github/workflows/staging-release-chain.yml
-  scripts/ci/staging-release-chain.ts
-  scripts/ci/staging-release-chain.test.ts
   scripts/ci/bus-pin-build.ts
   scripts/ci/bus-pin-build.test.ts
   scripts/ci/pin-bump.ts
   scripts/ci/pin-bump.test.ts
   scripts/ci/release-gate.ts
   scripts/ci/release-gate.test.ts
+  # The manual deploy's require-newer check, split out of prod-release-chain.ts
+  # when the v1 chain went (cloud #642).
+  scripts/ci/require-newer.ts
   scripts/ci/gh-retry.ts
   scripts/ci/gh-retry.test.ts
   scripts/ci/hosted-release-alert.test.ts
@@ -224,13 +224,44 @@ done < "$plist"
 
 # Every listed path must still exist in CLOUD: at its own path or, for a hosted
 # workflow, under hosted-workflows/ or .github/workflows/. Deletions inside a
-# path stay CLOUD's call. Dropping a whole listed path is not.
+# path stay CLOUD's call. Dropping a whole listed path is not, with one
+# exception: cloud #642 deletes the replaced release workflows and scripts here
+# before public's list drops their names at the next pin, so they are listed
+# below for exactly that window. Anything else that goes missing still fails,
+# and the list is emptied once the pin carries the shorter list.
+DELETED_PENDING_LIST=(
+  .github/workflows/hosted-publish.yml
+  .github/workflows/prod-release-chain.yml
+  .github/workflows/staging-release-chain.yml
+  scripts/ci/chain-dispatch.test.ts
+  scripts/ci/chain-dispatch.ts
+  scripts/ci/hosted-publish-resolve.sh
+  scripts/ci/hosted-publish-workflow.test.ts
+  scripts/ci/hosted-publish.test.ts
+  scripts/ci/prod-release-chain.test.ts
+  scripts/ci/prod-release-chain.ts
+  scripts/ci/staging-release-chain.test.ts
+  scripts/ci/staging-release-chain.ts
+  scripts/ci/staging-smoke-gate.sh
+  scripts/ci/staging-smoke-gate.test.ts
+)
+deleted_ok() { # a listed path this repo deleted on purpose (#642)
+  local q
+  for q in "${DELETED_PENDING_LIST[@]}"; do
+    [ "$1" = "$q" ] && return 0
+  done
+  return 1
+}
 missing=0
 for q in "${private[@]}"; do
   if [ -e "$PRIV/$q" ] || [ -L "$PRIV/$q" ]; then continue; fi
   if [[ "$q" == .github/workflows/* ]]; then
     wf="hosted-workflows/${q#.github/workflows/}"
     if [ -e "$PRIV/$wf" ] || [ -L "$PRIV/$wf" ]; then continue; fi
+  fi
+  if deleted_ok "$q"; then
+    echo "equivalence: note: $q was deleted here on purpose (cloud #642); the list follows at the next pin" >&2
+    continue
   fi
   echo "equivalence: DIFF: listed path $q is gone from this repo (CLOUD must keep every listed path)" >&2
   missing=$((missing + 1))

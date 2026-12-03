@@ -5,7 +5,6 @@ import {
   GATE_WORKFLOWS,
   gateRefusal,
   gateRejected,
-  isChainProdDeploy,
   isCloudProdDeploy,
   readGate,
   requiredChecks,
@@ -154,31 +153,6 @@ describe("gateRejected", () => {
 });
 
 describe("prod deploy titles", () => {
-  it("counts the legacy chain's run of exactly that tag, never a prefix", () => {
-    const t = (title: string, tag: string) => isChainProdDeploy(title, tag);
-    expect(
-      t("deploy-hosted-platform prod v0.183.0 [c43692402507-1]", "v0.183.0"),
-    ).toBe(true);
-    expect(
-      t("deploy-hosted-platform prod v0.184.0 [c43692402507-1]", "v0.18.0"),
-    ).toBe(false);
-    expect(t("deploy-hosted-platform prod v0.18.0 [c1-1]", "v0.18.0")).toBe(
-      true,
-    );
-    expect(t("deploy-hosted-platform prod v0.18.04 [c1-1]", "v0.18.0")).toBe(
-      false,
-    );
-  });
-
-  it("does not count a run without a chain id, another env, or trailing text", () => {
-    const t = (title: string) => isChainProdDeploy(title, "v0.183.0");
-    expect(t("deploy-hosted-platform prod v0.183.0")).toBe(false);
-    expect(t("deploy-hosted-platform prod v0.183.0 [manual]")).toBe(false);
-    expect(t("deploy-hosted-platform prod v0.183.0 [c1-1] extra")).toBe(false);
-    expect(t("deploy-hosted-platform staging v0.183.0 [c1-1]")).toBe(false);
-    expect(t("deploy-hosted-platform prod v0.183.0 [c1-1")).toBe(false);
-  });
-
   it("recognizes cloud-release-prod.yml deploys by their whole title", () => {
     expect(
       isCloudProdDeploy(
@@ -208,7 +182,6 @@ describe("readGate", () => {
   function fake(
     o: {
       busy?: string;
-      prodDeploy?: boolean;
       gateRuns?: { t: string; c: string | null; a: number }[];
       junk?: boolean;
       notFound?: string;
@@ -249,27 +222,15 @@ describe("readGate", () => {
               : { n: 0, r: [] },
           ),
         );
-      // the legacy chain's deploy list
-      return ok(
-        JSON.stringify({
-          n: 1,
-          t:
-            o.prodDeploy === false
-              ? ["deploy-hosted-platform prod v0.180.0 [c1-1]"]
-              : ["deploy-hosted-platform prod v0.181.0 [c1-1]"],
-        }),
-      );
+      return ok(JSON.stringify({ n: 0, t: [] }));
     };
     return { exec, calls };
   }
 
   it("names the gate workflows, and counts each one queued and in progress", () => {
     expect(GATE_WORKFLOWS).toEqual([
-      "hosted-publish.yml",
-      "staging-release-chain.yml",
       "deploy-hosted-platform.yml",
       "redline-staging.yml",
-      "prod-release-chain.yml",
       "cloud-release-stage.yml",
       "cloud-release-prod.yml",
     ]);
@@ -290,8 +251,8 @@ describe("readGate", () => {
     expect(gateRefusal(gate)).toMatch(/candidate open: redline-staging.yml/);
   });
 
-  it("finds main's pin on prod through the legacy chain's run", () => {
-    const gate = readGate(fake().exec, "o/r", PIN);
+  it("finds main's pin on prod through its cloud-release-prod run", () => {
+    const gate = readGate(fake({ cloud: { jobs: 1 } }).exec, "o/r", PIN);
     expect(gate).toMatchObject({ prodDeployed: true, rejected: false });
     expect(gateRefusal(gate)).toBeUndefined();
   });
@@ -303,13 +264,12 @@ describe("readGate", () => {
     // the job was skipped (PROD_RELEASE_CHAIN != 'on'): the run never counts,
     // so only the legacy chain's own deploy could still make it true
     expect(
-      readGate(fake({ cloud: { jobs: 0 }, prodDeploy: false }).exec, "o/r", PIN)
-        .prodDeployed,
+      readGate(fake({ cloud: { jobs: 0 } }).exec, "o/r", PIN).prodDeployed,
     ).toBe(false);
   });
 
   it("does not read the gate runs when main's pin is on prod", () => {
-    const { exec, calls } = fake();
+    const { exec, calls } = fake({ cloud: { jobs: 1 } });
     readGate(exec, "o/r", PIN);
     expect(
       calls.some((c) =>
@@ -321,7 +281,6 @@ describe("readGate", () => {
   it("reads the completed gate runs only when prod lacks main's pin, and sees a spent retry", () => {
     const gate = readGate(
       fake({
-        prodDeploy: false,
         gateRuns: [{ t: "redline-staging v0.181.0", c: "failure", a: 2 }],
       }).exec,
       "o/r",
@@ -334,7 +293,6 @@ describe("readGate", () => {
   it("still waits while the gate for main's pin failed only once", () => {
     const gate = readGate(
       fake({
-        prodDeploy: false,
         gateRuns: [{ t: "redline-staging v0.181.0", c: "failure", a: 1 }],
       }).exec,
       "o/r",
