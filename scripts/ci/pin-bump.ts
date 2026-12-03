@@ -20,7 +20,12 @@
 // `plan-direct` prints `bump=true|false`, `tag`, `sha`, `branch` for $GITHUB_OUTPUT.
 // Any API error throws, so the run is red: a bump never fails quietly.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,7 +34,11 @@ import {
   BOT,
   commitOk,
   gateRefusal,
+  type ParkedReport,
+  type ParkedRun,
+  parkedReport,
   readGate,
+  readLatestRelease,
   requiredChecks,
   WEB_FLOW,
 } from "./release-gate.ts";
@@ -345,7 +354,12 @@ export function stage(o: {
 export type LandResult =
   | { action: "landed"; sha: string }
   | { action: "retest"; sha: string; why: string }
-  | { action: "waiting"; why: string }
+  | {
+      action: "waiting";
+      why: string;
+      /** Set only when main's pin has no successful prod deploy (not merely busy): the pin is parked (#709). */
+      parked?: { mainTag: string };
+    }
   | { action: "already"; why: string };
 
 /**
@@ -543,8 +557,16 @@ export function landBranch(o: {
   const notYet = fullCiRun(r, o.branch, head, required);
   if (notYet) return { action: "waiting", why: notYet };
   // The same release pipeline gate a PR bump waits on before it is armed.
-  const wait = gateRefusal(readGate(o.read, o.repo, mainPin));
-  if (wait) return { action: "waiting", why: wait };
+  const gate = readGate(o.read, o.repo, mainPin);
+  const wait = gateRefusal(gate);
+  if (wait)
+    return {
+      action: "waiting",
+      why: wait,
+      ...(gate.busy.length === 0 && !gate.prodDeployed && !gate.rejected
+        ? { parked: { mainTag: gate.mainTag } }
+        : {}),
+    };
 
   if (main === parent) {
     try {
@@ -648,6 +670,50 @@ export function staged(exec: Exec, repo: string, tag: string): boolean {
   ).some((x) => x.ref === want);
 }
 
+type LandRow = { branch: string; result?: LandResult; error?: string };
+/**
+ * Pure: what `land` tells the workflow (#709). `summary` and `warnings` for the
+ * step summary and ::warning lines; `outputs` is $GITHUB_OUTPUT text:
+ * landed=true|false, and for the first parked pin (one whose latest release run
+ * failed, if any) parked_action, parked_title, and parked_body as a multi-line
+ * value. `latest` reads the newest release run for main's pin; it may throw.
+ */
+export function landReport(
+  rows: LandRow[],
+  latest: (mainTag: string) => ParkedRun | null,
+): { summary: string; warnings: string[]; outputs: string } {
+  const landed = rows.some((x) => x.result?.action === "landed");
+  const reports: ParkedReport[] = [];
+  for (const x of rows) {
+    const parked = x.result?.action === "waiting" ? x.result.parked : undefined;
+    if (!parked) continue;
+    let latestRun: ParkedRun | null = null;
+    try {
+      latestRun = latest(parked.mainTag);
+    } catch {
+      // an unreadable run is reported as none found; the wait stays green
+    }
+    reports.push(
+      parkedReport({
+        parkedTag: x.branch.slice(LAND_PREFIX.length),
+        mainTag: parked.mainTag,
+        latestRun,
+      }),
+    );
+  }
+  const chosen = reports.find((r) => r.issue.action === "open") ?? reports[0];
+  let outputs = `landed=${landed}\nparked_action=${chosen?.issue.action ?? "none"}\n`;
+  if (chosen)
+    outputs += `parked_title=${chosen.issue.title}\nparked_body<<PARKED_BODY_EOF\n${chosen.issue.body}\nPARKED_BODY_EOF\n`;
+  return {
+    summary: reports.map((r) => r.summary).join("\n"),
+    warnings: reports.map(
+      (r) => `::warning::${r.warning.replaceAll("\n", " ")}`,
+    ),
+    outputs,
+  };
+}
+
 const execWithToken =
   (token: string): Exec =>
   (cmd, args) => {
@@ -724,6 +790,14 @@ function main(argv: string[]) {
           : `pin-bump: ${x.branch}: ${x.result?.action} ${JSON.stringify(x.result)}`,
       );
     if (results.length === 0) console.error("pin-bump: nothing staged");
+    const rep = landReport(results, (tag) =>
+      readLatestRelease(execWithToken(token), flag(argv, "repo"), tag),
+    );
+    for (const w of rep.warnings) console.log(w);
+    const summaryFile = process.env.GITHUB_STEP_SUMMARY;
+    if (summaryFile && rep.summary) appendFileSync(summaryFile, rep.summary);
+    const outFile = process.env.GITHUB_OUTPUT;
+    if (outFile) appendFileSync(outFile, rep.outputs);
     if (results.some((x) => x.error))
       throw new Error("a staged pin could not land (above)");
     return;
