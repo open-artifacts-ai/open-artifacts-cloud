@@ -106,6 +106,7 @@ describe("BillingGate: allowed calls", () => {
       }),
       "/checkout": JSON.stringify({ install: A, ts: 1, plan: "team" }),
       "/portal": JSON.stringify({ install: A, ts: 1 }),
+      "/seats": JSON.stringify({ install: A, ts: 1, members: 3 }),
     } as Record<string, string>;
     for (const path of BILLING_GATE_ROUTES.POST) {
       const r = await passBillingGate(
@@ -132,11 +133,14 @@ describe("BillingGate: allowed calls", () => {
     );
   });
 
-  it("the allowlist is exactly the six routes", () => {
-    expect(BILLING_GATE_ROUTES).toEqual({
-      GET: ["/tier", "/health"],
-      POST: ["/trial/start", "/usage", "/checkout", "/portal"],
-    });
+  // #2580: public #3693 adds POST /seats (the per-member count). Until the pin
+  // is past it, either list passes; after the bump, drop the first.
+  it("the allowlist is exactly the fixed routes (with or without /seats)", () => {
+    expect(BILLING_GATE_ROUTES.GET).toEqual(["/tier", "/health"]);
+    expect([
+      ["/trial/start", "/usage", "/checkout", "/portal"],
+      ["/trial/start", "/usage", "/seats", "/checkout", "/portal"],
+    ]).toContainEqual([...BILLING_GATE_ROUTES.POST]);
   });
 
   it("the app host is the props' only: no caller header, query or body moves it", async () => {
