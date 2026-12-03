@@ -3910,6 +3910,119 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
     expect(later).toBeTruthy();
   });
 
+  it("10: a first failure with a NULL error code is not forgiven: it reports as a halt, with no all-clear", async () => {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    const member = await on("0.92.0", { created: 5 });
+    await fleetJob(member, {
+      status: "failed",
+      error_code: null,
+      finished_at: NOW - MIN,
+    });
+    const f = fakes({ canary });
+    const c = await fleetConditions(f.env, NOW);
+    expect(c.fleet_halted.open).toBe(true);
+    expect(c.fleet_halted.rows).toMatchObject([{ install_id: member }]);
+  });
+
+  it("10: a first failure with a NULL error code halts admission: the next pass queues nothing", async () => {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    const member = await on("0.92.0", { created: 5 });
+    const later = await on("0.92.0", { created: 6 });
+    await fleetJob(member, {
+      status: "failed",
+      error_code: null,
+      finished_at: NOW - MIN,
+    });
+    const f = fakes({ canary });
+    // Raced past the pass's own halt write: only the insert guard stops it.
+    await fleetDue(f.env, NOW, f.opts);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await queued()).toEqual([]);
+    expect(await retries()).toEqual([]);
+    expect(await retryMarks()).toEqual([]);
+    expect(await halts()).toContain(`fleet_halt:${TARGET}:${member}`);
+    expect(later).toBeTruthy();
+  });
+
+  it("11: the install deleted after its first 'internal' failure: no retry, and the fleet reaches all-clear", async () => {
+    const { canary, member } = await failedMember();
+    await db
+      .prepare(
+        "UPDATE install_lifecycle SET deleted_at = ?2, purge_at = ?2 WHERE install_id = ?1",
+      )
+      .bind(member, NOW)
+      .run();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await retries()).toEqual([]);
+    expect(await halts()).toEqual([]);
+    const c = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(c.fleet_halted).toEqual({ open: false, rows: [] });
+  });
+
+  it("12: the retry canceled before reaching the target no longer holds: no halt, all-clear, no second retry", async () => {
+    const { canary } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [r] = await retries();
+    await finish(r?.id, "failed", NOW + MIN, "canceled");
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    expect(await halts()).toEqual([]);
+    expect(await retries()).toHaveLength(1);
+    expect(await queued()).toEqual([]);
+    const c = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(c.fleet_halted).toEqual({ open: false, rows: [] });
+  });
+
+  it("12: the retry canceled after the install reached the target still holds the batch, as a canceled member does", async () => {
+    const { canary, member } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [r] = await retries();
+    await finish(r?.id, "failed", NOW + MIN, "canceled");
+    await setVersion(member, TARGET);
+    const c = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(c.fleet_halted).toEqual({ open: null, rows: [] });
+    await soaked(member);
+    const after = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(after.fleet_halted).toEqual({ open: false, rows: [] });
+  });
+
+  it("13: the retry ending migration_held does not halt and no longer holds: all-clear", async () => {
+    const { canary } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [r] = await retries();
+    await finish(r?.id, "failed", NOW + MIN, "migration_held");
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    await fleetDue(f.env, NOW + 4 * MIN, f.opts);
+    expect(await halts()).toEqual([]);
+    expect(await retries()).toHaveLength(1);
+    const c = await fleetConditions(f.env, NOW + 4 * MIN);
+    expect(c.fleet_halted).toEqual({ open: false, rows: [] });
+  });
+
+  it("14: a retry that is done and awaiting its soak holds, and soaking clears it", async () => {
+    const { canary, member } = await failedMember();
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    const [r] = await retries();
+    await finish(r?.id, "done", NOW + MIN);
+    await setVersion(member, TARGET);
+    expect(
+      (await fleetConditions(f.env, NOW + 2 * MIN)).fleet_halted.open,
+    ).toBe(null);
+    await soaked(member);
+    expect((await fleetConditions(f.env, NOW + 2 * MIN)).fleet_halted).toEqual({
+      open: false,
+      rows: [],
+    });
+  });
+
   it("a migration_held member and an operator's cancel behave as before", async () => {
     const { canary, member } = await failedMember("migration_held");
     const f = fakes({ canary });

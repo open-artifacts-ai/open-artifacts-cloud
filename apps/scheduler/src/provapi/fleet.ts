@@ -298,10 +298,10 @@ const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'
 // then halt"; the retry's own failure is what stops a real bug. `a` is the
 // jobs alias.
 const FORGIVEN = (a: string, canary: string) =>
-  `(${a}.error_code = 'internal' AND ${a}.request_id NOT LIKE '%-r1' AND ${a}.install_id <> COALESCE(${canary}, '')
+  `COALESCE((COALESCE(${a}.error_code, '') = 'internal' AND ${a}.request_id NOT LIKE '%-r1' AND ${a}.install_id <> COALESCE(${canary}, '')
   AND (SELECT COUNT(*) FROM jobs k WHERE k.actor_key = ${SYS} AND k.kind = 'upgrade' AND k.request_id LIKE 'fleet-%' AND k.request_id NOT LIKE '%-r1'
-    AND k.status = 'failed' AND k.error_code = 'internal' AND k.install_id <> COALESCE(${canary}, '')
-    AND json_extract(k.args, '$.to') = json_extract(${a}.args, '$.to')) <= ${FLEET_CONCURRENCY})`;
+    AND k.status = 'failed' AND COALESCE(k.error_code, '') = 'internal' AND k.install_id <> COALESCE(${canary}, '')
+    AND json_extract(k.args, '$.to') = json_extract(${a}.args, '$.to')) <= ${FLEET_CONCURRENCY}), 0)`;
 // What the duty may upgrade: active (not suspended, not upgrading), idle, test
 // hooks off, and either serving and healthy or on its one try: on a halted
 // version, or having halted one, with no try spent.
@@ -336,11 +336,21 @@ const HELD = `${BATCH("?1")} LIMIT 1`;
 const HALT_JOBS = `SELECT j.install_id AS install_id, j.id AS job_id, j.kind AS job_kind, j.error_code AS code, substr(j.error_message, 1, 200) AS message, COALESCE(j.finished_at, j.updated_at) AS since, json_extract(j.args, '$.to') AS version
 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND (COALESCE(j.error_code, '') <> 'migration_held' OR j.install_id = ?1)
 AND NOT ${FORGIVEN("j", "?1")}`;
-// Forgiven first attempts of ?2 (the version) not yet soaked there: a retry is
-// due or in flight. ?1 is the canary (or NULL). Its install, for the retry.
+// Forgiven first attempts of ?2 (the version) whose retry is still open: due,
+// in flight, or awaiting its soak. ?1 is the canary (or NULL). Its install, for
+// the retry. A retry that ended otherwise (canceled, held by a migration, the
+// install gone or ineligible with no retry queued) is not open: the existing
+// rules for that ending apply, as for any member (a failed retry halts).
+const RETRY_JOB = `r.actor_key = ${SYS} AND r.kind = 'upgrade' AND r.request_id LIKE 'fleet-%-r1' AND r.install_id = j.install_id AND json_extract(r.args, '$.to') = ?2`;
 const RETRIES = `SELECT DISTINCT j.install_id AS install_id FROM jobs j
 WHERE ${FLEET_UP} AND ${FAILED} AND json_extract(j.args, '$.to') = ?2 AND ${FORGIVEN("j", "?1")}
-  AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key = '${FLEET_SOAKED_PREFIX}' || ?2 || ':' || j.install_id)`;
+  AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key = '${FLEET_SOAKED_PREFIX}' || ?2 || ':' || j.install_id)
+  AND (
+    EXISTS (SELECT 1 FROM jobs r WHERE ${RETRY_JOB} AND (r.status IN ('queued', 'running')
+      OR (r.status = 'done' AND EXISTS (SELECT 1 FROM install_status s WHERE s.install_id = j.install_id AND s.state NOT IN ('deleting', 'deleted')))))
+    OR (NOT EXISTS (SELECT 1 FROM jobs r WHERE ${RETRY_JOB})
+      AND EXISTS (SELECT 1 FROM install_status WHERE install_id = j.install_id AND ${ELIGIBLE} AND version <> ?2))
+  )`;
 // The fleet upgrade behind a mark, for the alert.
 const MARK_JOB = `SELECT j.id AS id, j.kind AS kind FROM jobs j WHERE ${FLEET_UP} AND j.install_id = ?1 AND json_extract(j.args, '$.to') = ?2 LIMIT 1`;
 const STATE = `SELECT key, value, updated_at FROM platform_state WHERE key GLOB 'fleet_*' OR key GLOB 'platform_verified:*'`;
