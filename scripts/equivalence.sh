@@ -177,6 +177,7 @@ ALLOW=(
   .github/workflows/release-watch.yml
   scripts/ci/release-workflow.test.ts
   scripts/ci/release-watch.ts
+  scripts/ci/gh-reading.ts
   scripts/ci/release-watch.test.ts
   scripts/ci/attach-release.sh
   scripts/ci/attach-release.test.ts

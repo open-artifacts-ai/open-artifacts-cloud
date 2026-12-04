@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
 
 export type FailedJob = { name: string; failedStep: string };
@@ -33,27 +34,7 @@ export type Decision = {
   log: string;
 };
 
-export type Reading = "success" | "failed" | "skipped" | "unknown";
-const FAILED_CONCLUSIONS = new Set([
-  "failure",
-  "timed_out",
-  "cancelled",
-  "startup_failure",
-]);
-/**
- * The one reading of a run, job or step result. Mirrors pin-bump.ts's
- * reading() (cloud #739, 229213a1); it should become one shared module once
- * #739 lands. Only an explicit result acts. Anything else is unknown: change
- * nothing, say so, and leave it to the next event.
- */
-export function reading(status: unknown, conclusion: unknown): Reading {
-  if (status !== "completed") return "unknown";
-  if (conclusion === "success") return "success";
-  if (conclusion === "skipped") return "skipped";
-  if (typeof conclusion === "string" && FAILED_CONCLUSIONS.has(conclusion))
-    return "failed";
-  return "unknown";
-}
+export { type Reading, reading };
 
 /** The run-name is `release` or `release (drill)` (it cannot hold the tag). */
 export function parseRunName(name: string): { drill: boolean } {
