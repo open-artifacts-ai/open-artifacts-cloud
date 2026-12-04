@@ -30,6 +30,19 @@
 #                 (deploy-hosted-platform.sh builds it first)
 # Only the provisioner may bind the provision token (oa-<p>-provision-token),
 # and it binds no other secret.
+#
+# WRANGLER_MODE (cloud #732, prepare every Worker, then promote):
+#   (unset)   wrangler deploy, as above
+#   upload    wrangler versions upload: a version that serves no traffic.
+#             Needs DEPLOY_TAG, RELEASE_NONCE (the version's message is
+#             "<DEPLOY_TAG> <RELEASE_NONCE>") and VERSION_OUT (a file: the
+#             version id, read from wrangler's output file, never from stdout).
+#             SECRETS_FILE (optional, an existing JSON file of secret names and
+#             values) goes to --secrets-file; its content is never read here.
+#             The filled config is kept as wrangler.promote.jsonc for the promote.
+#   promote   wrangler versions deploy $VERSION_ID@100% --yes, then wrangler
+#             triggers deploy, both from the kept wrangler.promote.jsonc
+#   rollback  wrangler versions deploy $VERSION_ID@100% --yes only
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -45,6 +58,12 @@ case "$env" in
     echo "env must be staging or prod" >&2
     exit 2
     ;;
+esac
+
+mode="${WRANGLER_MODE:-}"
+case "$mode" in
+  "" | upload | promote | rollback) ;;
+  *) echo "WRANGLER_MODE must be upload, promote or rollback" >&2; exit 2 ;;
 esac
 
 # The release tag each deployed version carries. In CI it is required (fail
@@ -96,8 +115,51 @@ esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here/../../$dir"
 
+# A transient "fetch failed" from wrangler is retried once, after
+# WRANGLER_RETRY_SLEEP seconds (default 5); any other failure fails at once.
+# The output still reaches the log (tee) and stays on its own stream.
+nap="${WRANGLER_RETRY_SLEEP:-5}"
+[[ "$nap" =~ ^[0-9]{1,2}$ ]] || { echo "WRANGLER_RETRY_SLEEP must be 0-99 seconds" >&2; exit 2; }
+outf="$(mktemp)"
+promote_copy=wrangler.promote.jsonc
 copy=wrangler.deploy.jsonc
-trap 'command rm -f "$copy" "$copy.bak"' EXIT
+trap 'command rm -f "$copy" "$copy.bak" "$outf"' EXIT
+# run_wrangler <wrangler args...>: one wrangler call, retried once on "fetch failed".
+run_wrangler() {
+  local rc=0
+  pnpm exec wrangler "$@" 2>&1 | tee "$outf" || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  grep -q "fetch failed" "$outf" || return 1
+  echo "wrangler printed \"fetch failed\"; retrying once in ${nap}s" >&2
+  sleep "$nap"
+  rc=0
+  pnpm exec wrangler "$@" 2>&1 | tee "$outf" || rc=$?
+  return "$rc"
+}
+
+# promote and rollback: no fill, no bundle. The config is the one the upload
+# filled and kept, so the version that is promoted is the one that was verified.
+if [ "$mode" = promote ] || [ "$mode" = rollback ]; then
+  [[ "${VERSION_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    { echo "VERSION_ID must be a version uuid" >&2; exit 2; }
+  [[ "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { echo "DEPLOY_TAG must be a stable vX.Y.Z release tag" >&2; exit 2; }
+  [ -f "$promote_copy" ] ||
+    { echo "$dir has no prepared config ($promote_copy): upload first" >&2; exit 1; }
+  run_wrangler versions deploy "$VERSION_ID@100%" -c "$promote_copy" --env "$env" --yes --message "$DEPLOY_TAG $mode" || exit 1
+  if [ "$mode" = promote ]; then
+    run_wrangler triggers deploy -c "$promote_copy" --env "$env" || exit 1
+  fi
+  exit 0
+fi
+if [ "$mode" = upload ]; then
+  [ -n "${DEPLOY_TAG:-}" ] || { echo "DEPLOY_TAG is required for an upload" >&2; exit 2; }
+  [ -n "${RELEASE_NONCE:-}" ] || { echo "RELEASE_NONCE is required for an upload" >&2; exit 2; }
+  [[ "$RELEASE_NONCE" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || { echo "RELEASE_NONCE is malformed" >&2; exit 2; }
+  [ -n "${VERSION_OUT:-}" ] || { echo "VERSION_OUT is required for an upload" >&2; exit 2; }
+  # A kept config from an earlier run must never stand in for this upload's.
+  command rm -f "$promote_copy"
+fi
 
 # fill <placeholder> <value> <regex>: the value must match, so it can't carry sed syntax.
 fill() {
@@ -285,21 +347,29 @@ if [ "$app" = provisioning ] && [ ! -f dist-assets/index.html ]; then
   exit 1
 fi
 
-# A transient "fetch failed" from wrangler is retried once, after
-# WRANGLER_RETRY_SLEEP seconds (default 5); any other failure fails at once.
-# The output still reaches the log (tee) and stays on its own stream.
-nap="${WRANGLER_RETRY_SLEEP:-5}"
-[[ "$nap" =~ ^[0-9]{1,2}$ ]] || { echo "WRANGLER_RETRY_SLEEP must be 0-99 seconds" >&2; exit 2; }
-outf="$(mktemp)"
-trap 'command rm -f "$copy" "$copy.bak" "$outf"' EXIT
+if [ "$mode" = upload ]; then
+  wout="$(mktemp)"
+  trap 'command rm -f "$copy" "$copy.bak" "$outf" "$wout"' EXIT
+  secrets_args=()
+  if [ -n "${SECRETS_FILE:-}" ] && [ -f "$SECRETS_FILE" ]; then secrets_args=(--secrets-file "$SECRETS_FILE"); fi
+  upload() {
+    : > "$wout"
+    WRANGLER_OUTPUT_FILE_PATH="$wout" run_wrangler versions upload -c "$copy" --env "$env" --tag "$DEPLOY_TAG" \
+      --message "$DEPLOY_TAG $RELEASE_NONCE" ${secrets_args[@]+"${secrets_args[@]}"}
+  }
+  upload
+  # The id is wrangler's own record, not its stdout.
+  vid="$(jq -rs '[.[] | select(.type == "version-upload") | .version_id] | last // ""' "$wout" 2> /dev/null || true)"
+  [[ "$vid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    { echo "wrangler wrote no version id (a version-upload record) to its output file" >&2; exit 1; }
+  # Kept for the promote: this exact filled config (ids, no secrets).
+  cp "$copy" "$promote_copy"
+  printf '%s' "$vid" > "$VERSION_OUT"
+  exit 0
+fi
+
 deploy() {
   # bash 3.2 (macOS) treats an empty "${a[@]}" as unset under set -u.
-  pnpm exec wrangler deploy -c "$copy" --env "$env" ${tag_args[@]+"${tag_args[@]}"} 2>&1 | tee "$outf"
-  return "${PIPESTATUS[0]}"
+  run_wrangler deploy -c "$copy" --env "$env" ${tag_args[@]+"${tag_args[@]}"}
 }
-if ! deploy; then
-  grep -q "fetch failed" "$outf" || exit 1
-  echo "wrangler printed \"fetch failed\"; retrying the deploy once in ${nap}s" >&2
-  sleep "$nap"
-  deploy
-fi
+deploy

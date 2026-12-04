@@ -1,4 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -127,6 +133,11 @@ case "$path" in
       ok 'null'
     else echo '{"success":false,"errors":[{"code":10056}]}'; fi
     exit 0 ;;
+  # A Worker version (cloud #732): written by the upload-mode wrapper stub.
+  workers/scripts/*/versions/*) id="\${path##*/}"
+    if [ -f "$STATE/version-$id.json" ]; then cat "$STATE/version-$id.json"
+    else echo '{"success":false,"errors":[{"code":100146,"message":"version not found"}]}'; fi
+    exit 0 ;;
   workers/scripts/*/content/v2) w="\${path#workers/scripts/}"; w="\${w%%/*}"
     if [ -f "$STATE/fail-content" ]; then echo '{"success":false,"errors":[{"code":10000}]}'; [ -z "$wcode" ] || printf '\\n403'
     else cat "$STATE/$w.content" 2>/dev/null || echo 'export default {};'; [ -z "$wcode" ] || printf '\\n200'; fi
@@ -158,6 +169,29 @@ export const wrapperStub = (dir: string) => {
   writeFileSync(
     p,
     `#!/usr/bin/env bash
+if [ "\${WRANGLER_MODE:-}" = upload ]; then
+  # cloud #732: a version that serves no traffic. The live Worker is untouched.
+  w="oa-$([ "$2" = staging ] && echo s || echo p)-$1"
+  keys=""; [ -z "\${SECRETS_FILE:-}" ] || keys="$(jq -r 'keys | join(",")' "$SECRETS_FILE")"
+  echo "wrapper-upload $1 $2 nonce=\${RELEASE_NONCE:-} tag=\${DEPLOY_TAG:-} secrets=$keys file=\${SECRETS_FILE:+yes} reg=\${BROKER_REGISTRY_ID:-}\${DIRECTORY_REGISTRY_ID:-} client=\${GOOGLE_CLIENT_ID_PROD:-}\${GOOGLE_DIRECTORY_CLIENT_ID_PROD:-} hosts=\${HOSTS_KV_ID:-}" >> "$STUB_LOG"
+  [ ! -f "$STATE/fail-upload-$1" ] || exit 1
+  n=$(( $(cat "$STATE/upload-count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/upload-count"
+  id="$(printf 'ffffffff-ffff-4fff-8fff-%012d' "$n")"
+  tag="\${DEPLOY_TAG:-}"; msg="$tag \${RELEASE_NONCE:-}"
+  [ ! -f "$STATE/bad-tag-$1" ] || tag="v9.9.9"
+  [ ! -f "$STATE/bad-message-$1" ] || msg="$tag another-run"
+  base='{"success":true,"result":{"bindings":[]}}'
+  [ ! -f "$STATE/$w.next.json" ] || base="$(cat "$STATE/$w.next.json")"
+  # Secrets the Worker already has stay on the version (versions upload keeps them); the file adds its own.
+  carried='[]'; [ ! -f "$STATE/$w.secrets" ] || carried="$(jq -R . "$STATE/$w.secrets" | jq -sc 'map({type: "secret_text", name: .})')"
+  added='[]'; [ -z "\${SECRETS_FILE:-}" ] || added="$(jq -c 'keys | map({type: "secret_text", name: .})' "$SECRETS_FILE")"
+  [ ! -f "$STATE/no-secret-bindings-$1" ] || { carried='[]'; added='[]'; }
+  jq -c --arg tag "$tag" --arg msg "$msg" --argjson c "$carried" --argjson a "$added" \\
+    '.result.bindings as $b | {success: true, result: {annotations: {"workers/tag": $tag, "workers/message": $msg},
+      resources: {script_runtime: {}, bindings: (($b | map(select(.type != "secret_text"))) + ((($b | map(select(.type == "secret_text"))) + $c + $a) | unique_by(.name)))}}}' <<< "$base" > "$STATE/version-$id.json"
+  printf '%s' "$id" > "$VERSION_OUT"
+  exit 0
+fi
 echo "wrapper $* reg=\${BROKER_REGISTRY_ID:-}\${DIRECTORY_REGISTRY_ID:-} client=\${GOOGLE_CLIENT_ID_PROD:-}\${GOOGLE_DIRECTORY_CLIENT_ID_PROD:-} hosts=\${HOSTS_KV_ID:-} db=\${PLATFORM_DB_ID:-} bdb=\${BILLING_DB_ID:-} tag=\${DEPLOY_TAG:-}" >> "$STUB_LOG"
 w="oa-$([ "$2" = staging ] && echo s || echo p)-$1"
 n=$(( $(cat "$STATE/wrapper-count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/wrapper-count"
@@ -691,8 +725,38 @@ export const setup = (
     const log = sb.log();
     return { ...r, log, writes: log.filter((l) => l.startsWith("WRITE")) };
   };
-  return { run, state, sb };
+  // cloud #732: the same target in DEPLOY_MODE=upload (a version that serves no
+  // traffic), its version id read back from VERSIONS_DIR/<target>.
+  const upload = (
+    target: string,
+    env: Record<string, string> = {},
+    envName = "prod",
+  ) => {
+    const versions = join(sb.dir, "versions");
+    mkdirSync(versions, { recursive: true });
+    const r = run(
+      target,
+      {
+        DEPLOY_MODE: "upload",
+        VERSIONS_DIR: versions,
+        RELEASE_NONCE: NONCE,
+        DEPLOY_TAG: UPLOAD_TAG,
+        ...env,
+      },
+      envName,
+    );
+    const f = join(versions, target);
+    return {
+      ...r,
+      id: existsSync(f) ? readFileSync(f, "utf8") : null,
+      uploads: r.log.filter((l) => l.startsWith("wrapper-upload ")),
+      pnpm: r.log.filter((l) => l.startsWith("pnpm exec")),
+    };
+  };
+  return { run, upload, state, sb };
 };
+export const NONCE = "run1.1.abc123";
+export const UPLOAD_TAG = "v1.2.3";
 // Nothing secret in any argv, stdout or stderr.
 export const clean = (r: { out: string; err: string; log: string[] }) => {
   const all = [r.out, r.err, ...r.log].join("\n");

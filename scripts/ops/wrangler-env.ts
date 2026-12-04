@@ -45,6 +45,7 @@ export interface RateLimit {
 }
 interface Block {
   durable_objects?: { bindings?: { name: string }[] };
+  migrations?: { tag?: unknown }[];
   vars?: Record<string, unknown>;
   send_email?: { name?: string; destination_address?: string }[];
   observability?: { enabled?: boolean };
@@ -58,6 +59,20 @@ interface Block {
     namespace_id: string | number;
     simple?: { limit?: number; period?: number };
   }[];
+}
+
+/**
+ * The tag of the env block's last Durable Object migration (cloud #732: a
+ * migration, with the class change it carries, is applied only by wrangler
+ * deploy), or null when the block has none. A migration without a tag is refused.
+ */
+export function committedMigrationTag(src: string, env: Env): string | null {
+  const m = block(src, env).migrations ?? [];
+  if (m.length === 0) return null;
+  const tag = m[m.length - 1]?.tag;
+  if (typeof tag !== "string" || tag === "")
+    throw new Error("the last migration has no tag");
+  return tag;
 }
 
 /** Whether the env block turns observability on (false when it says nothing). */
@@ -258,7 +273,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -280,6 +295,7 @@ if (
         block(src, env).durable_objects?.bindings?.some(
           (b) => b.name === "JOB_WAIT",
         ) ?? false;
+    else if (what === "migration-tag") out = committedMigrationTag(src, env);
     else if (what === "consumers") out = committedConsumers(src, env);
     else if (what === "producers") out = committedProducers(src, env);
     else if (what === "alert-pins") {

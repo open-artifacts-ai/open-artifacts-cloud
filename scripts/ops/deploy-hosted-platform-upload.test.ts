@@ -1,0 +1,489 @@
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  clean,
+  DB,
+  ENV,
+  HOSTS,
+  NEXT,
+  NONCE,
+  REG,
+  REPO_ID,
+  root,
+  SCHED_DEPS,
+  settings,
+  setup,
+  UPLOAD_TAG,
+  wrapperStub,
+  write,
+} from "./deploy-hosted-platform-harness.ts";
+import { committedVars } from "./wrangler-env.ts";
+
+// deploy-hosted-platform.sh with DEPLOY_MODE=upload (cloud #732, prepare every
+// Worker, then promote): every check and additive step as before, then a
+// version that serves no traffic (wrapper in WRANGLER_MODE=upload) with the
+// secrets in a --secrets-file, read back and verified, its id left in
+// VERSIONS_DIR/<target>. No secret put, no deploy, no live write.
+const MARK = "SHOULD-NEVER-APPEAR";
+const none = (r: { pnpm: string[] }) =>
+  r.pnpm.filter((l) => !l.startsWith("pnpm --filter"));
+
+describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
+  describe("auth-broker", () => {
+    const exists = ["oa-p-auth-broker"];
+    it("uploads once with the secrets in a file: no secret put, no deploy, no live write", () => {
+      const r = setup({ exists }).upload("auth-broker");
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain(`nonce=${NONCE}`);
+      expect(r.uploads[0]).toContain(`tag=${UPLOAD_TAG}`);
+      expect(r.uploads[0]).toContain(
+        "secrets=BROKER_STATE_KEY,GOOGLE_CLIENT_SECRET",
+      );
+      expect(r.uploads[0]).toContain("file=yes");
+      // The wrapper in deploy mode never ran; pnpm never ran a secret put.
+      expect(r.log.filter((l) => l.startsWith("wrapper "))).toEqual([]);
+      expect(none(r)).toEqual([]);
+      expect(r.log.filter((l) => l.startsWith("stdin-len"))).toEqual([]);
+      expect(r.writes).toEqual([]);
+      expect(r.out).toContain("prod auth-broker: uploaded and verified");
+      expect(r.id).toMatch(/^ffffffff-ffff-4fff-8fff-0{11}1$/);
+      clean(r);
+    });
+
+    it("keeps every rule about when a secret is set: a present state key and no given secret add nothing", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": ["BROKER_STATE_KEY", "GOOGLE_CLIENT_SECRET"],
+        },
+      }).upload("auth-broker", { GOOGLE_CLIENT_SECRET: "" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads[0]).toContain("secrets= file= ");
+    });
+
+    it("a re-run with the Google secret given adds only it", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": ["BROKER_STATE_KEY", "GOOGLE_CLIENT_SECRET"],
+        },
+      }).upload("auth-broker");
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads[0]).toContain("secrets=GOOGLE_CLIENT_SECRET ");
+    });
+
+    it("refuses a Worker that does not exist: a first deploy is a bootstrap, not a release", () => {
+      const r = setup().upload("auth-broker");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "oa-p-auth-broker does not exist; a first deploy is a bootstrap, not a release",
+      );
+      expect(r.uploads).toEqual([]);
+      expect(r.id).toBeNull();
+    });
+
+    it("verifies the version's tag: a wrong one fails, and no id is left", () => {
+      const r = setup({ exists, files: { "bad-tag-auth-broker": "" } }).upload(
+        "auth-broker",
+      );
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("tagged 'v9.9.9', want v1.2.3");
+      expect(r.id).toBeNull();
+    });
+
+    it("verifies the version's message: another run's nonce fails", () => {
+      const r = setup({
+        exists,
+        files: { "bad-message-auth-broker": "" },
+      }).upload("auth-broker");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(`want 'v1.2.3 ${NONCE}'`);
+      expect(r.id).toBeNull();
+    });
+
+    it("a version the API can't read fails after the bounded retries", () => {
+      const r = setup({
+        exists,
+        files: { "fail-upload-auth-broker": "" },
+      }).upload("auth-broker");
+      expect(r.code).not.toBe(0);
+      expect(r.id).toBeNull();
+    });
+
+    it("reads the CANDIDATE: a good candidate passes though the live settings are wrong, a bad one fails", () => {
+      const wrongLive = NEXT["oa-p-auth-broker"]?.replace(
+        REG,
+        "f".repeat(32),
+      ) as string;
+      const ok = setup({
+        exists,
+        files: { "oa-p-auth-broker.settings.json": wrongLive },
+      }).upload("auth-broker");
+      expect(ok.code, ok.err).toBe(0);
+      const bad = setup({
+        exists,
+        next: { "oa-p-auth-broker": wrongLive },
+      }).upload("auth-broker");
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain("BROKER_REGISTRY: got");
+      expect(bad.id).toBeNull();
+    });
+
+    it("the secret read-back is the candidate's bindings", () => {
+      const r = setup({
+        exists,
+        files: { "no-secret-bindings-auth-broker": "" },
+      }).upload("auth-broker");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("oa-p-auth-broker secrets are ''");
+    });
+
+    it("refuses VERIFY_ONLY, a missing VERSIONS_DIR and a missing nonce, before any call", () => {
+      const cases: Record<string, string>[] = [
+        { VERIFY_ONLY: "1" },
+        { VERSIONS_DIR: "" },
+        { RELEASE_NONCE: "" },
+        { DEPLOY_TAG: "" },
+        { DEPLOY_MODE: "bogus" },
+      ];
+      for (const env of cases) {
+        const r = setup({ exists }).upload("auth-broker", env);
+        expect(r.code, JSON.stringify(env)).not.toBe(0);
+        expect(r.uploads, JSON.stringify(env)).toEqual([]);
+      }
+    });
+  });
+
+  describe("directory-broker", () => {
+    it("uploads with its secrets in a file", () => {
+      const r = setup({ exists: ["oa-p-directory-broker"] }).upload(
+        "directory-broker",
+      );
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads[0]).toContain(
+        "secrets=DIRECTORY_STATE_KEY,GOOGLE_DIRECTORY_CLIENT_SECRET",
+      );
+      expect(none(r)).toEqual([]);
+      expect(r.writes).toEqual([]);
+    });
+  });
+
+  describe("billing", () => {
+    it("puts both Stripe secrets in the file and uploads once; no second deploy, no schedules read", () => {
+      const r = setup({ exists: ["oa-p-billing"], node: "billing" }).upload(
+        "billing",
+        {
+          STRIPE_SECRET_KEY: "rk_live_NEVERAPPEAR01234",
+        },
+      );
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain(
+        "secrets=STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET",
+      );
+      expect(none(r)).toEqual([]);
+      // Live state is read only after the promote (post-promote mode).
+      expect(r.log.filter((l) => l.includes("/schedules"))).toEqual([]);
+      clean(r);
+    });
+  });
+
+  describe("provisioning", () => {
+    const brokers = [
+      "oa-p-provisioner",
+      "oa-p-auth-broker",
+      "oa-p-provisioning",
+    ];
+    it("builds, makes its keys, uploads once; no bundle read, no secret put", () => {
+      const r = setup({ exists: brokers }).upload("provisioning");
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain(
+        "secrets=ADMIN_BROKER_KEY,ADMIN_IDENTITIES,ADMIN_SESSION_KEY",
+      );
+      expect(r.log.filter((l) => l.startsWith("pnpm --filter"))).toEqual([
+        "pnpm --filter @oa/provisioning... build",
+      ]);
+      expect(r.log.filter((l) => l.includes("content/v2"))).toEqual([]);
+      expect(r.log.filter((l) => l.startsWith("stdin-len"))).toEqual([]);
+      // Only the additive writes: the OAuth namespace and the admin registry entry.
+      expect(r.writes.map((w) => w.split(" ").slice(0, 3).join(" "))).toEqual([
+        "WRITE POST /storage/kv/namespaces",
+        `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i000000admin`,
+      ]);
+      expect(r.out).not.toContain(MARK);
+      clean(r);
+    });
+    it("refuses a Worker that does not exist before building or writing anything", () => {
+      const r = setup({
+        exists: ["oa-p-provisioner", "oa-p-auth-broker"],
+      }).upload("provisioning");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "oa-p-provisioning does not exist; a first deploy is a bootstrap, not a release",
+      );
+      expect(r.writes).toEqual([]);
+      expect(r.log.filter((l) => l.startsWith("pnpm"))).toEqual([]);
+    });
+  });
+
+  describe("provisioner", () => {
+    it("uploads with no secret (the tag wants none) and creates nothing it need not", () => {
+      const r = setup({ exists: ["oa-p-provisioner"] }).upload("provisioner");
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(none(r)).toEqual([]);
+    });
+  });
+
+  describe("scheduler", () => {
+    const exists = [...SCHED_DEPS("p"), "oa-p-scheduler"];
+    it("the canary smoke's secrets go in the file; one upload; no schedules read", () => {
+      const r = setup({ exists }).upload("scheduler", {
+        FLEET_SMOKE_TOKEN: `smoke-token-${MARK}`.slice(0, 40),
+        FLEET_SMOKE_SHARE_TO: "a@b.co",
+      });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain(
+        "secrets=FLEET_SMOKE_SHARE_TO,FLEET_SMOKE_TOKEN",
+      );
+      expect(none(r)).toEqual([]);
+      expect(r.log.filter((l) => l.includes("/schedules"))).toEqual([]);
+      expect([r.out, r.err, ...r.log].join("\n")).not.toContain("smoke-token-");
+    });
+    it("without them: one upload and no file", () => {
+      const r = setup({ exists }).upload("scheduler");
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads[0]).toContain("file= ");
+    });
+  });
+
+  describe("dispatch", () => {
+    it("uploads and reads the candidate's bindings", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker", "oa-p-directory-broker", "oa-p-dispatch"],
+      }).upload("dispatch");
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+    });
+  });
+
+  describe("targets that are no Worker", () => {
+    it("platform-db and provision-token upload nothing and leave no id", () => {
+      for (const t of ["platform-db", "provision-token"]) {
+        const r = setup({
+          node: true,
+          files: {
+            "store-secrets.json": JSON.stringify([
+              { name: "oa-p-provision-token", modified: "2026-01-01" },
+            ]),
+          },
+        }).upload(t);
+        expect(r.uploads, t).toEqual([]);
+        expect(r.id, t).toBeNull();
+      }
+    });
+  });
+});
+
+describe("deploy-hosted-platform.sh DEPLOY_MODE=upload: inventory", () => {
+  type Env = "staging" | "prod";
+  const W8 = readFileSync(
+    join(root, "scripts/ops/testdata/inventory-w8.wrangler.jsonc"),
+    "utf8",
+  );
+  const vars = (env: Env) =>
+    committedVars(W8, env, { GITHUB_REPOSITORY_ID: REPO_ID });
+  const tree = () => {
+    const t = mkdtempSync(join(tmpdir(), "oa-hosted-tree-"));
+    for (const f of ["deploy-hosted-platform.sh", "wrangler-env.ts"])
+      write(
+        join(t, "scripts/ops", f),
+        readFileSync(join(root, "scripts/ops", f), "utf8"),
+      );
+    write(join(t, "apps/inventory/wrangler.jsonc"), W8);
+    return join(t, "scripts/ops/deploy-hosted-platform.sh");
+  };
+  const deployed = (env: Env) =>
+    settings([
+      { type: "d1", name: "PLATFORM_DB", id: DB },
+      { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
+      ...Object.entries(vars(env)).map(([name, text]) => ({
+        type: "plain_text",
+        name,
+        text,
+      })),
+    ]);
+  const go = (env: Env, secrets: string[] = []) => {
+    const w = `oa-${env[0]}-inventory`;
+    const s = setup({
+      exists: [w],
+      next: { [w]: deployed(env) },
+      secrets: secrets.length ? { [w]: secrets } : undefined,
+    });
+    const versions = join(s.sb.dir, "versions");
+    write(join(versions, ".keep"), "");
+    const r = s.sb.run(["bash", tree(), env, "inventory"], {
+      env: {
+        ...ENV,
+        STATE: s.state,
+        DEPLOY_WRAPPER: wrapperStub(s.sb.dir),
+        BROKER_PIN_FILE: "/dev/null",
+        GITHUB_REPOSITORY: vars(env).OIDC_REPOSITORY ?? "o/r",
+        DEPLOY_MODE: "upload",
+        VERSIONS_DIR: versions,
+        RELEASE_NONCE: NONCE,
+        DEPLOY_TAG: UPLOAD_TAG,
+      },
+    });
+    const log = s.sb.log();
+    return {
+      ...r,
+      log,
+      writes: log.filter((l) => l.startsWith("WRITE ")),
+      s,
+      versions,
+    };
+  };
+
+  it("staging: the retired INVENTORY_KEY is not deleted by the upload, and does not stop it", () => {
+    const r = go("staging", ["INVENTORY_KEY"]);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.writes).toEqual([]);
+    expect(r.out).toContain("staging inventory: uploaded and verified");
+  });
+
+  it("staging: any other secret still stops it", () => {
+    const r = go("staging", ["INVENTORY_KEY", "LEAK"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("LEAK");
+    expect(r.writes).toEqual([]);
+  });
+
+  it("prod: INVENTORY_KEY still stops it, and nothing is deleted (#968)", () => {
+    const r = go("prod", ["INVENTORY_KEY"]);
+    expect(r.code).toBe(1);
+    expect(r.writes).toEqual([]);
+    expect(r.err).toContain("INVENTORY_KEY");
+  });
+
+  it("a clean prod upload leaves its version id", () => {
+    const r = go("prod");
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(readFileSync(join(r.versions, "inventory"), "utf8")).toMatch(
+      /^ffffffff-/,
+    );
+  });
+});
+
+describe("deploy-hosted-platform.sh DEPLOY_MODE=post-promote", () => {
+  const post = (
+    s: ReturnType<typeof setup>,
+    target: string,
+    env: Record<string, string> = {},
+    envName = "prod",
+  ) => s.run(target, { DEPLOY_MODE: "post-promote", ...env }, envName);
+
+  it("inventory, staging: deletes the retired INVENTORY_KEY, once", () => {
+    const s = setup({
+      exists: ["oa-s-inventory"],
+      secrets: { "oa-s-inventory": ["INVENTORY_KEY"] },
+    });
+    const r = post(s, "inventory", {}, "staging");
+    expect(r.code, r.err).toBe(0);
+    expect(r.writes).toEqual([
+      "WRITE DELETE /workers/scripts/oa-s-inventory/secrets/INVENTORY_KEY ",
+    ]);
+    expect(r.out).toContain("oa-s-inventory: retired INVENTORY_KEY deleted");
+    const again = post(s, "inventory", {}, "staging");
+    expect(again.code).toBe(0);
+    expect(again.writes).toHaveLength(1);
+  });
+
+  it("inventory, prod: never deletes a secret", () => {
+    const r = post(
+      setup({
+        exists: ["oa-p-inventory"],
+        secrets: { "oa-p-inventory": ["INVENTORY_KEY"] },
+      }),
+      "inventory",
+    );
+    expect(r.code, r.err).toBe(0);
+    expect(r.writes).toEqual([]);
+  });
+
+  it("inventory: a refused delete fails", () => {
+    const r = post(
+      setup({
+        exists: ["oa-s-inventory"],
+        secrets: { "oa-s-inventory": ["INVENTORY_KEY"] },
+        files: { "fail-delete": "" },
+      }),
+      "inventory",
+      {},
+      "staging",
+    );
+    expect(r.code).not.toBe(0);
+  });
+
+  it("provisioning: the live bundle must not contain test-signin", () => {
+    const ok = post(setup({ exists: ["oa-p-provisioning"] }), "provisioning");
+    expect(ok.code, ok.err).toBe(0);
+    const bad = post(
+      setup({
+        exists: ["oa-p-provisioning"],
+        files: { "oa-p-provisioning.content": "x test-signin y" },
+      }),
+      "provisioning",
+    );
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain("bundle contains test-signin");
+  });
+
+  it("billing and scheduler: the live cron triggers must be the committed ones", () => {
+    for (const [t, exists] of [
+      ["billing", ["oa-p-billing"]],
+      ["scheduler", ["oa-p-scheduler"]],
+    ] as const) {
+      const ok = post(setup({ exists: [...exists] }), t);
+      expect(ok.code, `${t}: ${ok.err}`).toBe(0);
+      const bad = post(
+        setup({
+          exists: [...exists],
+          files: {
+            [`oa-p-${t}.schedules.json`]: JSON.stringify({
+              success: true,
+              result: { schedules: [{ cron: "1 1 * * *" }] },
+            }),
+          },
+        }),
+        t,
+      );
+      expect(bad.code, t).toBe(1);
+      expect(bad.err, t).toContain(`oa-p-${t} schedules are '1 1 * * *'`);
+    }
+  });
+
+  it("every other target has nothing to do after the promote", () => {
+    for (const t of [
+      "auth-broker",
+      "directory-broker",
+      "provisioner",
+      "dispatch",
+    ]) {
+      const r = post(setup({ exists: [`oa-p-${t}`] }), t);
+      expect(r.code, `${t}: ${r.err}`).toBe(0);
+      expect(r.writes).toEqual([]);
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+    }
+  });
+});

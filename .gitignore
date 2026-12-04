@@ -1,4 +1,5 @@
 apps/*/wrangler.deploy.jsonc
+apps/*/wrangler.promote.jsonc
 node_modules/
 dist/
 dist-assets/

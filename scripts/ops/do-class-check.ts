@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// A Durable Object class change, found before the release prepares anything
+// (cloud #732, prepare every Worker, then promote). Cloudflare applies a
+// Durable Object migration only with wrangler deploy, so a Worker whose config
+// carries one the live Worker does not cannot be uploaded as a version that
+// serves no traffic. This compares each Worker's committed last migration tag
+// (the env block of apps/<app>/wrangler.jsonc) with the migration tag of the
+// live, active version (resources.script_runtime.migration_tag of the version
+// the newest deployment sends 100% to). Any difference, a config with
+// migrations against a live Worker with none included, refuses the release:
+// exit 1 and the stated path, before the first upload, with nothing changed.
+// Read-only: GETs only. A Worker that does not exist is skipped (the upload
+// refuses a first deploy). The Workers read are the ones in TARGETS.
+// Usage: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TARGETS node scripts/ops/do-class-check.ts staging|prod
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { committedMigrationTag, type Env } from "./wrangler-env.ts";
+
+const WORKERS = [
+  "auth-broker",
+  "directory-broker",
+  "billing",
+  "provisioner",
+  "provisioning",
+  "dispatch",
+  "inventory",
+  "scheduler",
+];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type FetchFn = (
+  url: string,
+  init: { method: "GET"; headers: Record<string, string> },
+) => Promise<Response>;
+
+export interface CheckInput {
+  env: Env;
+  /** The release's targets (TARGETS); only its Workers are read. */
+  targets: string[];
+  /** The repo root: apps/<app>/wrangler.jsonc beneath it. */
+  root: string;
+  account: string;
+  token: string;
+  fetchFn?: FetchFn;
+}
+
+/** The live active version's migration tag, "absent" for a Worker that is not there. */
+async function liveTag(
+  get: (
+    path: string,
+  ) => Promise<{ ok: boolean; body: Record<string, unknown> }>,
+  worker: string,
+): Promise<string | null | "absent"> {
+  const dep = await get(`/workers/scripts/${worker}/deployments`);
+  const errs = (dep.body.errors ?? []) as { code?: number }[];
+  if (!dep.ok && errs.some((e) => e.code === 10007)) return "absent";
+  if (!dep.ok) throw new Error(`${worker}: can't read its deployments`);
+  const list = ((dep.body.result as { deployments?: unknown[] })?.deployments ??
+    []) as {
+    created_on: string;
+    versions: { version_id: string; percentage: number }[];
+  }[];
+  const newest = [...list]
+    .sort((a, b) => (a.created_on < b.created_on ? -1 : 1))
+    .at(-1);
+  if (!newest) throw new Error(`${worker}: has no deployment`);
+  if (newest.versions.length !== 1 || newest.versions[0]?.percentage !== 100)
+    throw new Error(
+      `${worker}: runs a split deployment, not one version at 100%; can't tell its migration tag`,
+    );
+  const id = newest.versions[0].version_id;
+  if (!UUID.test(id)) throw new Error(`${worker}: unexpected version id`);
+  const ver = await get(`/workers/scripts/${worker}/versions/${id}`);
+  if (!ver.ok)
+    throw new Error(`${worker}: can't read version ${id.slice(0, 8)}`);
+  const tag = (
+    ver.body.result as {
+      resources?: { script_runtime?: { migration_tag?: unknown } };
+    }
+  )?.resources?.script_runtime?.migration_tag;
+  return typeof tag === "string" && tag !== "" ? tag : null;
+}
+
+/** The problems, one message per Worker with a class change; throws on any read it cannot make. */
+export async function doClassCheck(
+  i: CheckInput,
+): Promise<{ problems: string[] }> {
+  const p = i.env === "prod" ? "p" : "s";
+  const f: FetchFn = i.fetchFn ?? ((url, init) => fetch(url, init));
+  const get = async (path: string) => {
+    const r = await f(
+      `https://api.cloudflare.com/client/v4/accounts/${i.account}${path}`,
+      { method: "GET", headers: { authorization: `Bearer ${i.token}` } },
+    );
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await r.json()) as Record<string, unknown>;
+    } catch {
+      // An unparsable answer is not ok.
+    }
+    return { ok: r.ok && body.success === true, body };
+  };
+  const problems: string[] = [];
+  for (const app of WORKERS) {
+    if (!i.targets.includes(app)) continue;
+    const worker = `oa-${p}-${app}`;
+    const want = committedMigrationTag(
+      readFileSync(join(i.root, "apps", app, "wrangler.jsonc"), "utf8"),
+      i.env,
+    );
+    const live = await liveTag(get, worker);
+    if (live === "absent") continue;
+    if (live !== want)
+      problems.push(
+        `Durable Object class change on ${worker} (live migration tag ${live ?? "none"}, this release ${want ?? "none"}): prepare-then-promote can't pre-upload it (Cloudflare applies class changes only with wrangler deploy). This release stops before preparing; nothing was uploaded or changed. Ship the class change on its own: see cloud#732.`,
+      );
+  }
+  return { problems };
+}
+
+if (
+  process.argv[1] &&
+  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+) {
+  const env = process.argv[2];
+  if ((env !== "staging" && env !== "prod") || process.argv.length !== 3) {
+    console.error("usage: do-class-check.ts staging|prod");
+    process.exit(2);
+  }
+  const { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: account } =
+    process.env;
+  if (!token || !account || !/^[0-9a-f]{32}$/.test(account)) {
+    console.error(
+      "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (32 hex) are required",
+    );
+    process.exit(1);
+  }
+  const root = join(import.meta.dirname, "../..");
+  try {
+    const { problems } = await doClassCheck({
+      env,
+      targets: (process.env.TARGETS ?? "").split(",").filter(Boolean),
+      root,
+      account,
+      token,
+    });
+    for (const m of problems) console.error(m);
+    if (problems.length) process.exit(1);
+    console.log(`no Durable Object class change in ${env}`);
+  } catch (e) {
+    console.error(`do-class-check: ${(e as Error).message}`);
+    process.exit(1);
+  }
+}
