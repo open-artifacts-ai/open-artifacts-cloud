@@ -191,6 +191,15 @@ ALLOW=(
   scripts/ops/deploy-env.sh
   scripts/ops/deploy-env.test.ts
   scripts/ops/migration-preflight.test.ts
+  # Prepare every Worker, then promote (cloud #732): the upload, promote and
+  # rollback scripts, the Durable Object class check, and their tests.
+  scripts/ops/deploy-hosted-platform-upload.test.ts
+  scripts/ops/deploy-platform-worker-versions.test.ts
+  scripts/ops/do-class-check.ts
+  scripts/ops/do-class-check.test.ts
+  scripts/ops/promote-worker.sh
+  scripts/ops/promote-worker.test.ts
+  scripts/ops/rollback-worker.sh
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }
