@@ -364,9 +364,9 @@ check "nothing removed through the symlink" [ -e "$T/pg/apps/hosted/src/index.ts
 # A synced cloud dir for a hosted public repo, built with the real sync.
 add_overlay_only() { # dest
   local f
-  for f in $(sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep '^  scripts/'); do
+  while read -r f; do
     mkdir -p "$1/$(dirname "$f")"; echo "cloud only $f" > "$1/$f"
-  done
+  done < <(sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep '^  scripts/')
 }
 mkcloud() { # pubdir dest
   mkdir -p "$2/scripts"; cp "$SYNC" "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$2/scripts/"

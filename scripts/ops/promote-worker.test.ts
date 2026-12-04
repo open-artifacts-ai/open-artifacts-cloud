@@ -288,7 +288,11 @@ describe("rollback-worker.sh", () => {
     });
 
     // Before any wrapper call the live deployment must be positively identified.
-    const noWrite = (r: { log: string[]; code: number; out: string }) => {
+    const noWrite = (r: {
+      log: string[];
+      code: number | null;
+      out: string;
+    }) => {
       expect(r.code).not.toBe(0);
       expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
       expect(r.out).not.toContain("ROLLED_BACK_TO");
