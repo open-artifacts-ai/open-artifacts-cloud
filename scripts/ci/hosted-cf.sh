@@ -12,12 +12,34 @@ CF=https://api.cloudflare.com/client/v4
 
 # cf_ok <path> <what> [lag code]: the body of GET $CF<path> when .success is
 # true; else names <what> with Cloudflare's errors (never a token) and exits 1.
+# One transient failure (a network error, an HTTP 5xx or 429) is retried once
+# after CF_RETRY_SLEEP seconds (default 2), one stderr line naming it.
 # With [lag code] (a number), an answer whose errors all carry that code exits 3
 # instead, after the same message: read-after-write lag a caller may retry.
 cf_ok() {
-  local body
-  body="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl -sS -K - "$CF$1")" ||
-    { echo "$2 failed: network error" >&2; exit 1; }
+  local body out code attempt why
+  # Seconds between the one retry; tests set 0.
+  local nap="${CF_RETRY_SLEEP:-2}"
+  [[ "$nap" =~ ^[0-9]{1,2}$ ]] || { echo "CF_RETRY_SLEEP must be 0-99 seconds" >&2; exit 1; }
+  for attempt in 1 2; do
+    why=""
+    # The status code rides on the last line (write-out, in the stdin config).
+    if out="$(printf 'header = "Authorization: Bearer %s"\nwrite-out = "\\n%%{http_code}"\n' "$CLOUDFLARE_API_TOKEN" | curl -sS -K - "$CF$1")"; then
+      code="${out##*$'\n'}"
+      if [[ "$code" =~ ^[0-9]{3}$ ]]; then body="${out%$'\n'*}"; else code=""; body="$out"; fi
+      # Only a 5xx or 429 is transient; any other answer is final.
+      if [[ "$code" =~ ^5[0-9][0-9]$ || "$code" = 429 ]]; then why="HTTP $code"; else break; fi
+    else
+      why="network error"
+    fi
+    if [ "$attempt" = 1 ]; then
+      echo "$2: $why, retrying once in ${nap}s" >&2
+      sleep "$nap"
+    else
+      # Still failing: a 5xx/429 answer falls through to the answer check below.
+      [ "$why" = "network error" ] && { echo "$2 failed: network error" >&2; exit 1; }
+    fi
+  done
   if [ "$(jq -r '.success' <<< "$body" 2> /dev/null)" != true ]; then
     echo "$2 failed: $(jq -c '.errors' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
     if [[ "${3:-}" =~ ^[0-9]+$ ]] &&

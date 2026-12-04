@@ -285,5 +285,21 @@ if [ "$app" = provisioning ] && [ ! -f dist-assets/index.html ]; then
   exit 1
 fi
 
-# bash 3.2 (macOS) treats an empty "${a[@]}" as unset under set -u.
-pnpm exec wrangler deploy -c "$copy" --env "$env" ${tag_args[@]+"${tag_args[@]}"}
+# A transient "fetch failed" from wrangler is retried once, after
+# WRANGLER_RETRY_SLEEP seconds (default 5); any other failure fails at once.
+# The output still reaches the log (tee) and stays on its own stream.
+nap="${WRANGLER_RETRY_SLEEP:-5}"
+[[ "$nap" =~ ^[0-9]{1,2}$ ]] || { echo "WRANGLER_RETRY_SLEEP must be 0-99 seconds" >&2; exit 2; }
+outf="$(mktemp)"
+trap 'command rm -f "$copy" "$copy.bak" "$outf"' EXIT
+deploy() {
+  # bash 3.2 (macOS) treats an empty "${a[@]}" as unset under set -u.
+  pnpm exec wrangler deploy -c "$copy" --env "$env" ${tag_args[@]+"${tag_args[@]}"} 2>&1 | tee "$outf"
+  return "${PIPESTATUS[0]}"
+}
+if ! deploy; then
+  grep -q "fetch failed" "$outf" || exit 1
+  echo "wrangler printed \"fetch failed\"; retrying the deploy once in ${nap}s" >&2
+  sleep "$nap"
+  deploy
+fi

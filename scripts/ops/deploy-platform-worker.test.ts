@@ -1356,3 +1356,72 @@ describe("deploy-platform-worker.sh", () => {
     });
   });
 });
+
+// A wrangler deploy that prints "fetch failed" is retried once (a transient
+// network error); any other failure fails at once. The pnpm stub plays one
+// line of $STATE/seq per call: FETCH (prints it, exits 1), OTHER, OK.
+describe("deploy-platform-worker.sh wrangler retry", () => {
+  const retryPnpm = `n=$(( $(cat "$STATE/n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/n"
+step="$(sed -n "\${n}p" "$STATE/seq")"
+case "$step" in
+  FETCH) echo "TypeError: fetch failed"; exit 1 ;;
+  OTHER) echo "Authentication error [code: 10000]" >&2; exit 1 ;;
+  *) echo "deployed" ;;
+esac`;
+  const go = (seq: string[], env: Record<string, string> = {}) => {
+    const sb = sandbox({ pnpm: retryPnpm });
+    writeFileSync(join(sb.dir, "seq"), `${seq.join("\n")}\n`);
+    const mir = mirror("auth-broker");
+    const r = sb.run(
+      [
+        "bash",
+        join(mir, "scripts/ops/deploy-platform-worker.sh"),
+        "auth-broker",
+        "staging",
+      ],
+      {
+        cwd: sb.dir,
+        env: {
+          ...HERMETIC,
+          STATE: sb.dir,
+          BROKER_REGISTRY_ID: REG,
+          WRANGLER_RETRY_SLEEP: "0",
+          ...env,
+        },
+      },
+    );
+    return {
+      ...r,
+      calls: sb.log().filter((l) => l.startsWith("pnpm ")).length,
+    };
+  };
+
+  it("fetch failed once, then success: the deploy passes with 2 deploy calls", () => {
+    const r = go(["FETCH", "OK"]);
+    expectCode(r, 0);
+    expect(r.calls).toBe(2);
+    expect(r.out).toContain("fetch failed");
+    expect(r.out).toContain("deployed");
+    expect(r.err).toContain("retry");
+  });
+
+  it("fetch failed twice: fails after 2 calls", () => {
+    const r = go(["FETCH", "FETCH", "OK"]);
+    expect(r.code).not.toBe(0);
+    expect(r.calls).toBe(2);
+  });
+
+  it("another wrangler error fails after 1 call", () => {
+    const r = go(["OTHER", "OK"]);
+    expect(r.code).not.toBe(0);
+    expect(r.calls).toBe(1);
+    expect(r.out + r.err).toContain("Authentication error");
+  });
+
+  it("a bad WRANGLER_RETRY_SLEEP is refused before any deploy", () => {
+    const r = go(["OK"], { WRANGLER_RETRY_SLEEP: "abc" });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("WRANGLER_RETRY_SLEEP");
+    expect(r.calls).toBe(0);
+  });
+});

@@ -902,14 +902,20 @@ describe("redline-staging.yml", () => {
       const names = (list: Record<string, any>[]) =>
         uploads(list).map((u) => String(u.with.name));
       const per = "${{ github.run_id }}-${{ github.run_attempt }}";
-      expect(names(t19Steps)).toEqual([`t19-recipient-${per}`, "t19-report"]);
+      expect(names(t19Steps)).toEqual([
+        `t19-up-${per}`,
+        `t19-recipient-${per}`,
+        "t19-report",
+        `t19-result-${per}`,
+      ]);
       expect(names(steps)).toEqual([
+        `redline-up-${per}`,
         "redline-staged-version",
         `t19-handoff-${per}`,
         `t19-handoff-${per}`,
         "redline-report",
       ]);
-      const pub = uploads(t19Steps)[0];
+      const pub = uploads(t19Steps)[1];
       expect(pub?.with.path).toBe(
         "${{ runner.temp }}/t19-recipient/public-key",
       );
@@ -930,7 +936,9 @@ describe("redline-staging.yml", () => {
 
     it("the redline job seals only after rl-a and rl-b report the tag, to the public key the t19 job uploaded", () => {
       const key = named("t19-key");
-      expect(key.if).toBe("steps.staged.outcome == 'success'");
+      expect(key.if).toBe(
+        "steps.staged.outcome == 'success' && steps.t19-prior.outputs.alone != 'true'",
+      );
       expect(steps.indexOf(key)).toBeGreaterThan(
         steps.indexOf(named("staged")),
       );
@@ -943,7 +951,10 @@ describe("redline-staging.yml", () => {
       expect(key.run).toContain(
         'cp "$RUNNER_TEMP/redline-staged/version.txt" "$out/version.txt"',
       );
-      expect(key.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+      expect(key.env).toEqual({
+        GH_TOKEN: "${{ github.token }}",
+        T19_ABSENT: "${{ steps.t19-prior.outputs.absent }}",
+      });
     });
 
     /** A fake `gh`: each `gh run download` and `gh api` answers from a script of files. */
@@ -959,6 +970,20 @@ describe("redline-staging.yml", () => {
 case "$*" in *run_started_at*)
   case "\${RUN_STARTED_MODE:-}" in fail) exit 1;; empty) echo ""; exit 0;; esac
   echo "\${RUN_STARTED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"; exit 0;; esac
+if [ "$1" = run ] && [ "$2" = download ]; then
+  name=""; prev=""; d=""
+  for a in "$@"; do [ "$prev" = -n ] && name="$a"; [ "$prev" = -D ] && d="$a"; prev="$a"; done
+  case "$name" in *-up-*|*-result-*)
+    echo "$*" >> "$GH_STATE/log.art"
+    c=$(( $(cat "$GH_STATE/calls.art.$name" 2>/dev/null || echo 0) + 1 ))
+    echo "$c" > "$GH_STATE/calls.art.$name"
+    [ -d "$GH_STATE/store/$name" ] || exit 1
+    [ "$c" -ge "$(cat "$GH_STATE/appear.$name" 2>/dev/null || echo 1)" ] || exit 1
+    [ -z "$(ls "$GH_STATE/store/$name")" ] && exit 1
+    [ "$(cat "$GH_STATE/unreadable.$name" 2>/dev/null)" != yes ] || exit 1
+    mkdir -p "$d"; cp -r "$GH_STATE/store/$name/." "$d/"; exit 0;;
+  esac
+fi
 kind=api; [ "$1" = run ] && kind=download
 n=$(( $(cat "$GH_STATE/calls.$kind" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$GH_STATE/calls.$kind"
@@ -1023,7 +1048,39 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       });
       const read = (f: string) =>
         existsSync(join(state, f)) ? readFileSync(join(state, f), "utf8") : "";
-      return { dir, temp, state, env, read };
+      // Run artifacts the two jobs leave for each other (a presence marker or a
+      // result), by name, in a store that persists across attempts.
+      const put = (name: string, file = "up", body = "up") => {
+        mkdirSync(join(state, "store", name), { recursive: true });
+        writeFileSync(join(state, "store", name, file), body);
+      };
+      const putUp = (job: "redline" | "t19", attempt = 2) =>
+        put(`${job}-up-42-${attempt}`);
+      const putResult = (value: string, attempt = 2) =>
+        put(`t19-result-42-${attempt}`, "result", value);
+      // Nothing may list this run's jobs.
+      const noJobReads = () => {
+        const all = `${read("log")}\n${read("log.art")}`;
+        expect(all).not.toMatch(/\/jobs|run view|run watch/);
+      };
+      // The artifact becomes visible only at its n-th download attempt.
+      const appearAt = (name: string, n: number) =>
+        writeFileSync(join(state, `appear.${name}`), String(n));
+      // A normal attempt: both jobs have said they are up.
+      put("redline-up-42-2");
+      put("t19-up-42-2");
+      return {
+        dir,
+        temp,
+        state,
+        env,
+        read,
+        put,
+        putUp,
+        putResult,
+        noJobReads,
+        appearAt,
+      };
     }
 
     it("t19 waits for the sealed key, opens nothing until it has it, and fails for a marker or a timeout", () => {
@@ -1075,70 +1132,51 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       }
     });
 
-    it("a partial re-run (only one of the two jobs in the attempt) fails fast on both sides, never waiting", () => {
-      const only = (name: string) =>
-        `{"jobs":[{"name":"${name}","status":"in_progress"}]}\n`;
-      // t19 re-run alone: no redline job in the attempt.
+    it("a partial re-run of the t19 job alone refuses fast once the redline job's presence artifact does not show", () => {
       const sb = sandbox();
       try {
-        writeFileSync(join(sb.state, "statuses"), only("t19"));
+        rmSync(join(sb.state, "store", "redline-up-42-2"), { recursive: true });
         const r = runBash(
           String(t19Named("wait").run),
-          sb.env({ FAIL_N: "999" }),
+          sb.env({ FAIL_N: "999", PRESENCE_WAIT_S: "0" }),
           undefined,
           8000,
         );
         expect(r.status).toBe(1);
         expect(r.stdout).toContain("re-run all jobs");
         expect(sb.read("log")).not.toContain("run download");
+        sb.noJobReads();
       } finally {
         rmSync(sb.dir, { recursive: true, force: true });
       }
-      // redline re-run alone: no t19 job in the attempt (a nightly's names too).
-      for (const name of ["redline", "redline / redline"]) {
-        const sb2 = sandbox();
-        try {
-          mkdirSync(join(sb2.temp, "redline-staged"));
-          writeFileSync(
-            join(sb2.temp, "redline-staged", "version.txt"),
-            "1.2.3\n",
-          );
-          writeFileSync(join(sb2.state, "statuses"), only(name));
-          const r = runBash(
-            String(named("t19-key").run),
-            sb2.env({ FAIL_N: "999" }),
-            undefined,
-            8000,
-          );
-          expect(r.status, name).toBe(1);
-          expect(r.stdout).toContain("re-run all jobs");
-          expect(sb2.read("log")).not.toContain("run download");
-          expect(sb2.read("pnpm")).toBe("");
-        } finally {
-          rmSync(sb2.dir, { recursive: true, force: true });
-        }
-      }
       // Both jobs present (a full run, or a nightly's names): it goes on to wait.
-      for (const [t, r] of [
-        ["t19", "redline"],
-        ["redline / t19", "redline / redline"],
-      ] as const) {
-        const sb3 = sandbox();
-        try {
-          writeFileSync(
-            join(sb3.state, "statuses"),
-            `{"jobs":[{"name":"${t}","status":"in_progress"},{"name":"${r}","status":"in_progress"}]}\n`,
-          );
-          const w = runBash(
-            String(t19Named("wait").run),
-            sb3.env({ FILES: "sealed version.txt targets.json" }),
-            undefined,
-            8000,
-          );
-          expect(w.status, t).toBe(0);
-        } finally {
-          rmSync(sb3.dir, { recursive: true, force: true });
-        }
+      const sb2 = sandbox();
+      try {
+        const w = runBash(
+          String(t19Named("wait").run),
+          sb2.env({ FILES: "sealed version.txt targets.json" }),
+          undefined,
+          8000,
+        );
+        expect(w.status, w.stdout + w.stderr).toBe(0);
+        sb2.noJobReads();
+      } finally {
+        rmSync(sb2.dir, { recursive: true, force: true });
+      }
+      // The redline job's presence shows late: the t19 job waits for it.
+      const sb3 = sandbox();
+      try {
+        sb3.appearAt("redline-up-42-2", 3);
+        const w = runBash(
+          String(t19Named("wait").run),
+          sb3.env({ FILES: "sealed version.txt targets.json" }),
+          undefined,
+          8000,
+        );
+        expect(w.status, w.stdout + w.stderr).toBe(0);
+        expect(sb3.read("calls.art.redline-up-42-2").trim()).toBe("3");
+      } finally {
+        rmSync(sb3.dir, { recursive: true, force: true });
       }
     });
 
@@ -1146,7 +1184,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       const last = steps.at(-1) ?? {};
       expect(last.name).toBe("Fail when the t19 hand-off did not happen");
       expect(last.if).toBe(
-        "always() && steps.staged.outcome == 'success' && steps.handoff-up.outcome != 'success'",
+        "always() && steps.staged.outcome == 'success' && steps.handoff-up.outcome != 'success' && steps.t19-prior.outputs.alone != 'true'",
       );
       expect(steps.indexOf(last)).toBeGreaterThan(
         steps.indexOf(named("Revoke this run's R26 credentials")),
@@ -1168,79 +1206,447 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       expect(holds("success", "success")).toBe(false);
     });
 
-    it("the redline job stops waiting once the t19 job has ended without a key, and otherwise keeps waiting", () => {
-      const key = named("t19-key");
-      const running =
-        '{"jobs":[{"name":"t19","status":"in_progress","conclusion":null}]}';
-      const failed =
-        '{"jobs":[{"name":"t19","status":"completed","conclusion":"failure"}]}';
-      const statuses =
-        (...lines: string[]) =>
-        (sb: ReturnType<typeof sandbox>) =>
-          writeFileSync(join(sb.state, "statuses"), `${lines.join("\n")}\n`);
-      const tryKey = (lines: string[], env: Record<string, string>) => {
+    describe("a failed-jobs-only re-run can always go green: every signal is a run artifact", () => {
+      const keyEnv = {
+        REDLINE_TARGETS: JSON.stringify({
+          mode: "staging",
+          a: { name: "a", installId: "i", app: "u", testDomain: "d" },
+          b: { name: "b", installId: "j", app: "v" },
+        }),
+      };
+      /** Runs one redline-job step in a sandbox the caller has set up. */
+      const run = (
+        sb: ReturnType<typeof sandbox>,
+        step: Record<string, any>,
+        env: Record<string, string> = {},
+      ) => {
+        mkdirSync(join(sb.temp, "redline-staged"), { recursive: true });
+        writeFileSync(join(sb.temp, "redline-staged", "version.txt"), "1\n");
+        const out = join(sb.temp, "gh-output");
+        writeFileSync(out, "");
+        const r = runBash(
+          String(step.run),
+          sb.env({ GITHUB_OUTPUT: out, ...keyEnv, ...env }),
+          undefined,
+          8000,
+        );
+        return { r, output: readFileSync(out, "utf8") };
+      };
+      const withSandbox = (f: (sb: ReturnType<typeof sandbox>) => void) => {
         const sb = sandbox();
         try {
-          statuses(...lines)(sb);
-          mkdirSync(join(sb.temp, "redline-staged"));
-          writeFileSync(join(sb.temp, "redline-staged", "version.txt"), "1\n");
-          const r = runBash(
-            String(key.run),
-            sb.env({
-              REDLINE_TARGETS: JSON.stringify({
-                mode: "staging",
-                a: { name: "a", installId: "i", app: "u", testDomain: "d" },
-                b: { name: "b", installId: "j", app: "v" },
-              }),
-              ...env,
-            }),
-          );
-          return { r, log: sb.read("log"), pnpm: sb.read("pnpm") };
+          f(sb);
         } finally {
           rmSync(sb.dir, { recursive: true, force: true });
         }
       };
-      const downloads = (log: string) =>
-        log.split("\n").filter((l) => l.startsWith("run download")).length;
-      // t19 failed (call 1 is the partial-re-run check): ends early, with a note.
-      const early = tryKey([running, failed], { FAIL_N: "999", WAIT_S: "600" });
-      expect(early.r.status).toBe(1);
-      expect(early.r.stdout).toContain("ended without sending a public key");
-      expect(early.r.stdout).not.toContain("within");
-      expect(early.pnpm).toBe("");
-      // The key lands in the same poll the job ends: it is taken, not dropped.
-      const late = tryKey([running, failed], {
-        FAIL_N: "1",
-        FILES: "public-key",
+      const dropArtifact = (sb: ReturnType<typeof sandbox>, name: string) =>
+        rmSync(join(sb.state, "store", name), { recursive: true, force: true });
+
+      it("no step of either job lists the run's jobs; presence and result are artifacts named per run and attempt", () => {
+        const all = JSON.stringify([...steps, ...t19Steps]);
+        expect(all).not.toMatch(/\/jobs\b|gh run view|gh run watch/);
+        const per = "${{ github.run_id }}-${{ github.run_attempt }}";
+        const up = (list: Record<string, any>[], job: string) =>
+          list.filter((s) => s.with?.name === `${job}-up-${per}`);
+        expect(up(steps, "redline")).toHaveLength(1);
+        expect(up(t19Steps, "t19")).toHaveLength(1);
+        // The result is the t19 job's last upload, always(), after the hook key is removed.
+        const res = t19Steps.at(-1) ?? {};
+        expect(res.with?.name).toBe(`t19-result-${per}`);
+        expect(res.if).toBe("always()");
+        const write = t19Steps.at(-2) ?? {};
+        expect(write.if).toBe("always()");
+        expect(write.env).toEqual({ JOB_STATUS: "${{ job.status }}" });
+        const rm = t19Named("Remove the hook key and the private key");
+        expect(t19Steps.indexOf(write)).toBeGreaterThan(t19Steps.indexOf(rm));
+        // The write step makes exactly `success` or `failure`.
+        for (const [status, want] of [
+          ["success", "success"],
+          ["failure", "failure"],
+          ["cancelled", "failure"],
+          ["", "failure"],
+        ] as const) {
+          const sb = sandbox();
+          try {
+            const r = runBash(
+              String(write.run),
+              sb.env({ JOB_STATUS: status }),
+            );
+            expect(r.status).toBe(0);
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "result"), "utf8"),
+            ).toBe(want);
+          } finally {
+            rmSync(sb.dir, { recursive: true, force: true });
+          }
+        }
       });
-      expect(late.r.status, late.r.stdout + late.r.stderr).toBe(0);
-      expect(late.pnpm).toContain("t19-seal");
-      // t19 still running: keeps waiting until the deadline.
-      const wait = tryKey([running], { FAIL_N: "999", WAIT_S: "0" });
-      expect(wait.r.stdout).toContain(
-        "no public key from the t19 job within 0 s",
-      );
-      const polls = tryKey([running, running, running, failed], {
-        FAIL_N: "999",
-        WAIT_S: "600",
+
+      it("the normal pair in one attempt: t19 gets the key, redline seals it and passes once t19's result is success", () => {
+        withSandbox((sb) => {
+          const w = runBash(
+            String(t19Named("wait").run),
+            sb.env({ FILES: "sealed version.txt targets.json" }),
+            undefined,
+            8000,
+          );
+          expect(w.status, w.stdout + w.stderr).toBe(0);
+          const prior = run(sb, named("t19-prior"));
+          expect(prior.r.status).toBe(0);
+          expect(prior.output).toBe("");
+          const key = run(sb, named("t19-key"), { FILES: "public-key" });
+          expect(key.r.status, key.r.stdout + key.r.stderr).toBe(0);
+          expect(sb.read("pnpm")).toContain("t19-seal");
+          sb.putResult("success");
+          const done = run(sb, named("t19-done"));
+          expect(done.r.status, done.r.stdout).toBe(0);
+          expect(done.r.stdout).toContain("the t19 job has ended: success");
+          sb.noJobReads();
+        });
       });
-      expect(polls.r.stdout).toContain("ended without sending");
-      expect(downloads(polls.log)).toBeGreaterThan(3);
-      // An API error is not an end: keeps waiting, then times out as before.
-      const err = tryKey([running, "ERROR", "ERROR"], {
-        FAIL_N: "999",
-        WAIT_S: "0",
+
+      it("t19 fails: the redline job fails too (after the revoke and cleanup, which are always); both then rerun in attempt 2 and the hand-off works", () => {
+        withSandbox((sb) => {
+          // Attempt 1: the redline job got its key to t19, which then failed.
+          sb.put("redline-up-42-1");
+          sb.put("t19-up-42-1");
+          sb.putResult("failure", 1);
+          const bad = run(sb, named("t19-done"), {
+            GITHUB_RUN_ATTEMPT: "1",
+          });
+          expect(bad.r.status).toBe(1);
+          expect(bad.r.stdout).toContain(
+            "t19 failed: this job fails too, so a failed-jobs rerun runs both",
+          );
+          const revoke = named("Revoke this run's R26 credentials");
+          expect(revoke.if).toContain("always()");
+          expect(named("Remove the secret files").if).toBe("always()");
+          expect(named("smoke-purge").if).toContain("always()");
+          expect(steps.indexOf(revoke)).toBeGreaterThan(
+            steps.indexOf(named("t19-done")),
+          );
+          // Attempt 2 (both jobs rerun): presence, key, seal, result success.
+          const w = runBash(
+            String(t19Named("wait").run),
+            sb.env({ FILES: "sealed version.txt targets.json" }),
+            undefined,
+            8000,
+          );
+          expect(w.status, w.stdout + w.stderr).toBe(0);
+          const prior = run(sb, named("t19-prior"));
+          expect(prior.output).toBe("");
+          const key = run(sb, named("t19-key"), { FILES: "public-key" });
+          expect(key.r.status, key.r.stdout + key.r.stderr).toBe(0);
+          sb.putResult("success");
+          const done = run(sb, named("t19-done"));
+          expect(done.r.status, done.r.stdout).toBe(0);
+          sb.noJobReads();
+        });
       });
-      expect(err.r.stdout).toContain(
-        "no public key from the t19 job within 0 s",
-      );
-      // The key arrives: unchanged.
-      const ok = tryKey([running, running], {
-        FAIL_N: "1",
-        FILES: "public-key",
+
+      it("the redline job alone in attempt 2 after a t19 pass in attempt 1: runs the suite alone, no hand-off, no failure", () => {
+        withSandbox((sb) => {
+          sb.putResult("success", 1);
+          dropArtifact(sb, "t19-up-42-2");
+          const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
+          expect(prior.r.status, prior.r.stdout + prior.r.stderr).toBe(0);
+          expect(prior.r.stdout).toContain(
+            "t19 passed in attempt 1; this rerun runs the red-line suite alone",
+          );
+          expect(prior.output).toContain("alone=true");
+          // The hand-off steps and the closing failure all key off it.
+          const alone = "steps.t19-prior.outputs.alone != 'true'";
+          for (const st of [
+            named("t19-key"),
+            named("Tell the t19 job no key is coming"),
+            named("marker-up"),
+            steps.at(-1) ?? {},
+          ])
+            expect(String(st.if)).toContain(alone);
+          // The wait for t19's result needs a hand-off that did not happen.
+          expect(named("t19-done").if).toBe(
+            "always() && steps.handoff-up.outcome == 'success'",
+          );
+          expect(named("t19-key").if).toContain(
+            "steps.staged.outcome == 'success'",
+          );
+          sb.noJobReads();
+        });
       });
-      expect(ok.r.status, ok.r.stdout + ok.r.stderr).toBe(0);
-    }, 30_000);
+
+      it("the redline job alone without an earlier t19 pass refuses fast; an earlier failure, no result or an unreadable one is no pass", () => {
+        const earlier: [string, (sb: ReturnType<typeof sandbox>) => void][] = [
+          ["none", () => {}],
+          ["failure", (sb) => sb.putResult("failure", 1)],
+          ["junk", (sb) => sb.putResult("successful", 1)],
+          ["empty", (sb) => sb.putResult("", 1)],
+          [
+            "unreadable",
+            (sb) => {
+              sb.putResult("success", 1);
+              writeFileSync(
+                join(sb.state, "unreadable.t19-result-42-1"),
+                "yes",
+              );
+            },
+          ],
+        ];
+        for (const [label, setup] of earlier)
+          withSandbox((sb) => {
+            dropArtifact(sb, "t19-up-42-2");
+            setup(sb);
+            const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
+            expect(prior.r.status, label).toBe(0);
+            expect(prior.output, label).toContain("absent=true");
+            expect(prior.output, label).not.toContain("alone=true");
+            const key = run(sb, named("t19-key"), {
+              T19_ABSENT: "true",
+              FAIL_N: "999",
+            });
+            expect(key.r.status, label).toBe(1);
+            expect(key.r.stdout, label).toContain("re-run all jobs");
+            expect(sb.read("log"), label).not.toContain("run download");
+            expect(sb.read("pnpm"), label).toBe("");
+            sb.noJobReads();
+          });
+      });
+
+      it("a t19 job whose presence shows late is waited for, and its result alone also counts as present", () => {
+        withSandbox((sb) => {
+          sb.appearAt("t19-up-42-2", 3);
+          const r = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "600" });
+          expect(r.r.status).toBe(0);
+          expect(r.output).toBe("");
+          expect(sb.read("calls.art.t19-up-42-2").trim()).toBe("3");
+        });
+        withSandbox((sb) => {
+          dropArtifact(sb, "t19-up-42-2");
+          sb.putResult("failure");
+          const r = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
+          expect(r.output).toBe("");
+        });
+      });
+
+      it("an unreadable or missing result never makes the redline job green", () => {
+        for (const [label, setup] of [
+          [
+            "failure",
+            (sb: ReturnType<typeof sandbox>) => sb.putResult("failure"),
+          ],
+          [
+            "junk",
+            (sb: ReturnType<typeof sandbox>) => sb.putResult("success!?"),
+          ],
+          ["empty", (sb: ReturnType<typeof sandbox>) => sb.putResult("")],
+          [
+            "cancelled",
+            (sb: ReturnType<typeof sandbox>) => sb.putResult("cancelled"),
+          ],
+          [
+            "download fails",
+            (sb: ReturnType<typeof sandbox>) => {
+              sb.putResult("success");
+              writeFileSync(
+                join(sb.state, "unreadable.t19-result-42-2"),
+                "yes",
+              );
+            },
+          ],
+          ["missing", () => {}],
+        ] as const)
+          withSandbox((sb) => {
+            setup(sb);
+            const r = run(sb, named("t19-done"), { WAIT_S: "0" });
+            expect(r.r.status, label).toBe(1);
+            expect(r.r.stdout, label).not.toContain("has ended: success");
+          });
+      });
+
+      it("the wait for the result polls until it shows, and stops at the deadline counted from the run's start", () => {
+        withSandbox((sb) => {
+          sb.putResult("success");
+          sb.appearAt("t19-result-42-2", 3);
+          const r = run(sb, named("t19-done"));
+          expect(r.r.status, r.r.stdout).toBe(0);
+          expect(sb.read("calls.art.t19-result-42-2").trim()).toBe("3");
+        });
+        // A failed or empty run_started_at is the step's own start, never midnight.
+        for (const mode of ["fail", "empty"])
+          withSandbox((sb) => {
+            sb.putResult("success");
+            sb.appearAt("t19-result-42-2", 3);
+            const r = run(sb, named("t19-done"), { RUN_STARTED_MODE: mode });
+            expect(r.r.status, mode).toBe(0);
+          });
+        // A run that started long ago has none of the wait left.
+        withSandbox((sb) => {
+          const r = run(sb, named("t19-done"), {
+            RUN_STARTED: "2000-01-01T00:00:00Z",
+          });
+          expect(r.r.status).toBe(1);
+          expect(r.r.stdout).toContain("no t19 result at its wait limit");
+          expect(sb.read("calls.art.t19-result-42-2").trim()).toBe("1");
+        });
+        // The cap from the run's start: a run 120 min old goes ahead at once.
+        withSandbox((sb) => {
+          const r = run(sb, named("t19-done"), {
+            RUN_STARTED: new Date(Date.now() - 120 * 60_000).toISOString(),
+          });
+          expect(r.r.status).toBe(1);
+          expect(r.r.stdout).toContain("no t19 result at its wait limit");
+        });
+      });
+
+      it("a stale signal never counts: only names carrying the current attempt, and for alone mode only an earlier explicit success", () => {
+        // Earlier attempt's presence and result, none for attempt 2.
+        withSandbox((sb) => {
+          dropArtifact(sb, "t19-up-42-2");
+          dropArtifact(sb, "redline-up-42-2");
+          sb.put("t19-up-42-1");
+          sb.put("redline-up-42-1");
+          sb.putResult("failure", 1);
+          const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
+          expect(prior.output).toContain("absent=true");
+          // t19 does not take attempt 1's redline presence as this attempt's.
+          const w = runBash(
+            String(t19Named("wait").run),
+            sb.env({ FAIL_N: "999", PRESENCE_WAIT_S: "0" }),
+            undefined,
+            8000,
+          );
+          expect(w.status).toBe(1);
+          expect(w.stdout).toContain("re-run all jobs");
+          expect(sb.read("log")).not.toContain("run download");
+        });
+        // An earlier success result is not this attempt's result: the wait fails.
+        withSandbox((sb) => {
+          sb.putResult("success", 1);
+          const r = run(sb, named("t19-done"), { WAIT_S: "0" });
+          expect(r.r.status).toBe(1);
+          expect(r.r.stdout).not.toContain("has ended: success");
+          // And it does not end the key wait either.
+          const k = run(sb, named("t19-key"), { FAIL_N: "999", WAIT_S: "0" });
+          expect(k.r.stdout).toContain(
+            "no public key from the t19 job within 0 s",
+          );
+        });
+        // Every hand-off download names the current attempt only.
+        withSandbox((sb) => {
+          sb.putResult("success", 1);
+          sb.put("t19-up-42-1");
+          const w = runBash(
+            String(t19Named("wait").run),
+            sb.env({ FILES: "sealed version.txt targets.json" }),
+            undefined,
+            8000,
+          );
+          expect(w.status).toBe(0);
+          const k = run(sb, named("t19-key"), { FILES: "public-key" });
+          expect(k.r.status).toBe(0);
+          const log = `${sb.read("log")}\n${sb.read("log.art")}`;
+          expect(log).toMatch(/-n t19-handoff-42-2\b/);
+          expect(log).toMatch(/-n t19-recipient-42-2\b/);
+          expect(log).not.toMatch(/-n \S+-42-1\b/);
+        });
+        // Only an earlier attempt below the current one counts, never a later one.
+        withSandbox((sb) => {
+          dropArtifact(sb, "t19-up-42-2");
+          sb.putResult("success", 3);
+          const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
+          expect(prior.output).not.toContain("alone=true");
+        });
+      });
+
+      it("a delayed signal inside the bound is accepted: the result and the public key", () => {
+        withSandbox((sb) => {
+          sb.putResult("success");
+          sb.appearAt("t19-result-42-2", 2);
+          const r = run(sb, named("t19-done"));
+          expect(r.r.status, r.r.stdout).toBe(0);
+        });
+        withSandbox((sb) => {
+          const k = run(sb, named("t19-key"), {
+            FAIL_N: "3",
+            FILES: "public-key",
+            WAIT_S: "600",
+          });
+          expect(k.r.status, k.r.stdout + k.r.stderr).toBe(0);
+          expect(sb.read("pnpm")).toContain("t19-seal");
+        });
+      });
+
+      it("the redline job stops waiting for the public key once t19's result is up, and otherwise keeps waiting", () => {
+        const downloads = (sb: ReturnType<typeof sandbox>) =>
+          sb
+            .read("log")
+            .split("\n")
+            .filter((l) => l.startsWith("run download")).length;
+        // t19 ended with no key: ends early, with a note.
+        withSandbox((sb) => {
+          sb.putResult("failure");
+          const early = run(sb, named("t19-key"), {
+            FAIL_N: "999",
+            WAIT_S: "600",
+          });
+          expect(early.r.status).toBe(1);
+          expect(early.r.stdout).toContain(
+            "ended without sending a public key",
+          );
+          expect(early.r.stdout).not.toContain("within");
+          expect(sb.read("pnpm")).toBe("");
+        });
+        // The key lands in the same poll the job ends: it is taken, not dropped.
+        withSandbox((sb) => {
+          sb.putResult("failure");
+          const late = run(sb, named("t19-key"), {
+            FAIL_N: "1",
+            FILES: "public-key",
+          });
+          expect(late.r.status, late.r.stdout + late.r.stderr).toBe(0);
+          expect(sb.read("pnpm")).toContain("t19-seal");
+        });
+        // No result yet: keeps waiting until the deadline.
+        withSandbox((sb) => {
+          const wait = run(sb, named("t19-key"), {
+            FAIL_N: "999",
+            WAIT_S: "0",
+          });
+          expect(wait.r.stdout).toContain(
+            "no public key from the t19 job within 0 s",
+          );
+        });
+        // The result shows up on the third poll: stops there.
+        withSandbox((sb) => {
+          sb.putResult("failure");
+          sb.appearAt("t19-result-42-2", 3);
+          const polls = run(sb, named("t19-key"), {
+            FAIL_N: "999",
+            WAIT_S: "600",
+          });
+          expect(polls.r.stdout).toContain("ended without sending");
+          expect(downloads(sb)).toBeGreaterThan(3);
+        });
+        // An unreadable result is not an end: keeps waiting, then times out.
+        withSandbox((sb) => {
+          sb.putResult("failure");
+          writeFileSync(join(sb.state, "unreadable.t19-result-42-2"), "yes");
+          const err = run(sb, named("t19-key"), { FAIL_N: "999", WAIT_S: "0" });
+          expect(err.r.stdout).toContain(
+            "no public key from the t19 job within 0 s",
+          );
+        });
+        // The key arrives: unchanged.
+        withSandbox((sb) => {
+          const ok = run(sb, named("t19-key"), {
+            FAIL_N: "1",
+            FILES: "public-key",
+          });
+          expect(ok.r.status, ok.r.stdout + ok.r.stderr).toBe(0);
+          expect(sb.read("pnpm")).toContain("t19-seal");
+        });
+      });
+    });
 
     it("the redline job seals to the downloaded public key and copies the staged version; no public key fails the step", () => {
       const key = named("t19-key");
@@ -1327,7 +1733,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       expect(real?.id).toBe("handoff-up");
       expect(real?.if).toBe("steps.t19-key.outcome == 'success'");
       expect(marker?.if).toBe(
-        "always() && steps.handoff-up.outcome != 'success'",
+        "always() && steps.handoff-up.outcome != 'success' && steps.t19-prior.outputs.alone != 'true'",
       );
       expect(real?.with.name).toBe(marker?.with.name);
       const mk = named("Tell the t19 job no key is coming");
@@ -1342,147 +1748,13 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       }
     });
 
-    it("the revoke can't cut T19 off: it comes after a wait for the t19 job, which only a finished job or the deadline ends", () => {
+    it("the revoke can't cut T19 off: it comes right after the wait for the t19 result, which only a result or the deadline ends", () => {
       const done = named("t19-done");
       const revoke = named("Revoke this run's R26 credentials");
       expect(steps.indexOf(done)).toBe(steps.indexOf(revoke) - 1);
       expect(done.if).toBe("always() && steps.handoff-up.outcome == 'success'");
       expect(revoke.if).toBe("always() && steps.mint.outcome == 'success'");
-      const sb = sandbox();
-      try {
-        writeFileSync(
-          join(sb.state, "statuses"),
-          [
-            '{"jobs":[{"name":"platform-tags","status":"completed"},{"name":"t19","status":"queued"}]}',
-            "ERROR",
-            '{"jobs":[{"name":"t19","status":"in_progress"}]}',
-            '{"jobs":[{"name":"x / t19","status":"completed"}]}',
-          ].join("\n") + "\n",
-        );
-        const ok = runBash(String(done.run), sb.env());
-        expect(ok.status, ok.stdout + ok.stderr).toBe(0);
-        expect(ok.stdout).toContain("the t19 job has ended");
-        // queued, an API error, in progress, then completed: four polls.
-        expect(sb.read("log").split("\n").filter(Boolean)).toHaveLength(4);
-        expect(sb.read("log")).toContain(
-          "repos/o/r/actions/runs/42/attempts/2/jobs",
-        );
-      } finally {
-        rmSync(sb.dir, { recursive: true, force: true });
-      }
-      // Never completed, deadline reached: it warns and lets the revoke go.
-      const sb2 = sandbox();
-      try {
-        writeFileSync(
-          join(sb2.state, "statuses"),
-          '{"jobs":[{"name":"t19","status":"in_progress"}]}\n',
-        );
-        const late = runBash(String(done.run), sb2.env({ WAIT_S: "0" }));
-        expect(late.status).toBe(0);
-        expect(late.stdout).toContain(
-          "::warning::the t19 job is still in_progress at its wait limit: revoking anyway",
-        );
-      } finally {
-        rmSync(sb2.dir, { recursive: true, force: true });
-      }
-      // The deadline is counted from the run's start, not from this step: a
-      // run that started long ago has none of the wait left, and the revoke goes.
-      const sb4 = sandbox();
-      try {
-        writeFileSync(
-          join(sb4.state, "statuses"),
-          '{"jobs":[{"name":"t19","status":"in_progress"}]}\n',
-        );
-        const old = runBash(
-          String(done.run),
-          sb4.env({ RUN_STARTED: "2000-01-01T00:00:00Z" }),
-          undefined,
-          5000,
-        );
-        expect(old.status).toBe(0);
-        expect(old.stdout).toContain("revoking anyway");
-      } finally {
-        rmSync(sb4.dir, { recursive: true, force: true });
-      }
-      const iso = (minAgo: number) =>
-        new Date(Date.now() - minAgo * 60_000).toISOString();
-      const running = (startedAt: string) =>
-        `{"jobs":[{"name":"t19","status":"in_progress","started_at":"${startedAt}"}]}`;
-      const completedSoon = [
-        running(iso(1)),
-        running(iso(1)),
-        '{"jobs":[{"name":"t19","status":"completed"}]}',
-      ];
-      const scenario = (
-        lines: string[],
-        env: Record<string, string>,
-      ): { out: string; status: number | null; polls: number } => {
-        const sbx = sandbox();
-        try {
-          writeFileSync(join(sbx.state, "statuses"), `${lines.join("\n")}\n`);
-          const r = runBash(String(done.run), sbx.env(env), undefined, 8000);
-          return {
-            out: r.stdout,
-            status: r.status,
-            polls: sbx
-              .read("log")
-              .split("\n")
-              .filter((l) => /attempts/.test(l)).length,
-          };
-        } finally {
-          rmSync(sbx.dir, { recursive: true, force: true });
-        }
-      };
-      // A failed or empty run_started_at is the step's own start, never
-      // midnight 1970: the wait goes on until the t19 job ends.
-      for (const mode of ["fail", "empty"]) {
-        const r = scenario(completedSoon, { RUN_STARTED_MODE: mode });
-        expect(r.status, mode).toBe(0);
-        expect(r.out, mode).toContain("the t19 job has ended");
-        expect(r.out, mode).not.toContain("revoking anyway");
-        expect(r.polls, mode).toBe(3);
-      }
-      // From the t19 job's own start, not the run's: a t19 job that started
-      // long ago has used its wait, though the run is young.
-      const own = scenario([running(iso(130))], {});
-      expect(own.status).toBe(0);
-      expect(own.out).toContain("revoking anyway");
-      // A t19 job that started late is not cut off at the run's wait: the run
-      // is 100 min old, the t19 job 5 min.
-      const late = scenario(
-        completedSoon.map((l, i) => (i < 2 ? running(iso(5)) : l)),
-        {
-          RUN_STARTED: iso(100),
-        },
-      );
-      expect(late.out).toContain("the t19 job has ended");
-      expect(late.polls).toBe(3);
-      // The cap from the run's start: a run 120 min old goes ahead at once
-      // even though the t19 job started just now (the revoke must still fit).
-      const capped = scenario([running(iso(1))], { RUN_STARTED: iso(120) });
-      expect(capped.status).toBe(0);
-      expect(capped.out).toContain("revoking anyway");
-      // A queued t19 job (no started_at) counts from now, so its wait is not over.
-      const queued = scenario(
-        [
-          '{"jobs":[{"name":"t19","status":"queued","started_at":null}]}',
-          '{"jobs":[{"name":"t19","status":"completed"}]}',
-        ],
-        {},
-      );
-      expect(queued.out).toContain("the t19 job has ended");
-      // A job whose name merely ends in t19 text elsewhere is not it.
-      const sb3 = sandbox();
-      try {
-        writeFileSync(
-          join(sb3.state, "statuses"),
-          '{"jobs":[{"name":"redline-t19x","status":"completed"}]}\n',
-        );
-        const other = runBash(String(done.run), sb3.env({ WAIT_S: "0" }));
-        expect(other.stdout).toContain("still none");
-      } finally {
-        rmSync(sb3.dir, { recursive: true, force: true });
-      }
+      expect(String(done.run)).toContain("t19-result-${GITHUB_RUN_ID}");
     });
 
     it("the nightly's caller grants what the called jobs need: actions read beside id-token", () => {
@@ -1586,8 +1858,10 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       "pnpm --filter @oa/redline provisioning t19-open",
     );
     // The hook key and the private key are removed at the end, whatever happened.
-    expect(t19Steps.at(-1)?.if).toBe("always()");
-    expect(t19Steps.at(-1)?.run).toBe(
+    expect(t19Named("Remove the hook key and the private key").if).toBe(
+      "always()",
+    );
+    expect(t19Named("Remove the hook key and the private key").run).toBe(
       'rm -rf "$RUNNER_TEMP/redline-secrets" "$RUNNER_TEMP/t19-recipient" "$RUNNER_TEMP/t19-sealed"',
     );
     // The playwright command is main's contract with the tag's config.
@@ -2131,7 +2405,9 @@ describe("t19 gate tier", () => {
     for (const id of ["trace", "scan", "deep"]) {
       expect(String(t19Named(id).if)).toContain("always()");
     }
-    expect(t19Steps.at(-1)?.run).toContain("redline-secrets");
+    expect(t19Named("Remove the hook key and the private key").run).toContain(
+      "redline-secrets",
+    );
   });
 
   /** A fake pnpm: lists `list` tests for a selection and logs real runs. */

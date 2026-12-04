@@ -83,6 +83,7 @@ describe("W9b: the retired hosted writes stay retired", () => {
               "hosted-publish.yml",
               "cloud-release-stage.yml",
               "cloud-release-prod.yml",
+              "release.yml",
             ],
             `${f}: ${cmd}`,
           ).toContain(f);

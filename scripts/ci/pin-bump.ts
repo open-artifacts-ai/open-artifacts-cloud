@@ -24,6 +24,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { reading } from "./gh-reading.ts";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
 import {
   BOT,
@@ -419,31 +420,6 @@ type CiJob = {
  * Returns why to wait (no such run yet, or still running); throws when the run
  * failed or was not full (landBranch rebuilds the branch once main moves).
  */
-/**
- * The one reading of a GitHub run, job or step result that pin-land acts on
- * (#729). Only an explicit result acts: `completed` with `success`, or with a
- * conclusion that says it did not succeed (`failure`, `timed_out`,
- * `cancelled`, `startup_failure`), or `skipped`. Anything else (a status other
- * than `completed`, a null, missing or unrecognized conclusion, `neutral`,
- * `action_required`, `stale`) is unknown: change nothing, read again later,
- * and say so. GitHub can report a finished job's step as pending with no
- * conclusion for a while (run 47244194417), so unknown must never act.
- */
-export type Reading = "success" | "failed" | "skipped" | "unknown";
-const FAILED_CONCLUSIONS = new Set([
-  "failure",
-  "timed_out",
-  "cancelled",
-  "startup_failure",
-]);
-export function reading(status: unknown, conclusion: unknown): Reading {
-  if (status !== "completed") return "unknown";
-  if (conclusion === "success") return "success";
-  if (conclusion === "skipped") return "skipped";
-  if (typeof conclusion === "string" && FAILED_CONCLUSIONS.has(conclusion))
-    return "failed";
-  return "unknown";
-}
 
 /** fullCiRun's answer: land, the branch is red (a verdict read in full), or not known yet. */
 export type CiVerdict =

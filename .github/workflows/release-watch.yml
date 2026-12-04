@@ -1,0 +1,119 @@
+# Watches the `release` workflow (cloud #729): one release is one run, so one
+# watcher covers it. Replaces release-retry, redline-retry and
+# hosted-release-alert for that path.
+# Attempt 1 fails: one message on the issue "release failed: <tag>" (label
+# blocker; the tag comes from PUBLIC_PIN at the run's head sha, because the
+# run-name is only `release` or `release (drill)`), and the failed jobs are rerun once. Attempt 2 fails: "gave up" on
+# the same issue, nothing is rerun. A green attempt closes the issue. A
+# cancelled run is left alone. A drill run (run-name ends "(drill)") is watched
+# the same way under the title "release drill failed: <tag>".
+# The rerun uses the release App token from the main-only release-app
+# Environment, so its completion fires this workflow again as a person's rerun
+# does. Issue writes use the default token. No new secret.
+name: release-watch
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: release-watch-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  decide:
+    if: >-
+      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      tag: ${{ steps.decide.outputs.tag }}
+      title: ${{ steps.decide.outputs.title }}
+      body: ${{ steps.decide.outputs.body }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/ci
+            .nvmrc
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: decide
+        name: Decide from the run's jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          STATUS: ${{ github.event.workflow_run.status }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_NAME: ${{ github.event.workflow_run.display_title }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: node --experimental-strip-types scripts/ci/release-watch.ts decide
+
+  issue:
+    needs: decide
+    if: >-
+      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
+      contains(fromJSON('["rerun","gaveup","close"]'), needs.decide.outputs.action)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Keep the issue for this tag in step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ needs.decide.outputs.action }}
+          TITLE: ${{ needs.decide.outputs.title }}
+          BODY: ${{ needs.decide.outputs.body }}
+        run: |
+          set -euo pipefail
+          open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')
+          case "$ACTION" in
+            close)
+              if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi
+              ;;
+            rerun|gaveup)
+              if [ -n "$open" ]; then
+                gh issue comment "$open" --repo "$REPO" --body "$BODY"
+              else
+                labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
+                grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
+                gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body "$BODY"
+              fi
+              ;;
+            *) echo "action is '$ACTION': nothing to write" ;;
+          esac
+
+  rerun:
+    needs: decide
+    if: >-
+      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
+      needs.decide.outputs.action == 'rerun'
+    runs-on: ubuntu-latest
+    environment: release-app
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-actions: write
+      - name: Rerun the failed jobs once
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --failed --repo "$REPO"
