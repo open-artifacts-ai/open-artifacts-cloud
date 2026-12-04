@@ -376,9 +376,9 @@ while IFS= read -r line; do
     done < <(cd "$work/$path" && find . \( -type f -o -type l \) -print | sed 's|^\./||')
     if [ "$own" -eq 1 ]; then owned=$((owned + 1)); continue; fi
   fi
-  seen=$((seen + 1))
-  # Judged below, by what public has at the path, not by what differs.
+  # Judged apart, by what is at the path in each tree, not by what differs.
   if overlay_only "$path"; then continue; fi
+  seen=$((seen + 1))
   if allowed "$path"; then
     if [ "$path" = pnpm-lock.yaml ]; then check_lock || bad=$((bad + 1)); fi
     continue
@@ -388,9 +388,14 @@ while IFS= read -r line; do
 done <<< "$diffs"
 
 # OVERLAY_ONLY entries: a regular file in the overlay (public having nothing at
-# the path was checked before the overlay was built).
+# the path was checked before the overlay was built); an entry in neither tree
+# is stale and fails, so the list cannot rot.
 for q in "${OVERLAY_ONLY[@]}"; do
-  if [ -L "$PRIV/$q" ] || { [ -e "$PRIV/$q" ] && [ ! -f "$PRIV/$q" ]; }; then
+  if [ ! -e "$work/$q" ] && [ ! -L "$work/$q" ]; then
+    # In neither tree (public's was checked above): a stale entry.
+    echo "equivalence: DIFF: $q is on OVERLAY_ONLY but not in the overlay; remove it" >&2
+    bad=$((bad + 1))
+  elif [ -L "$work/$q" ] || [ ! -f "$work/$q" ]; then
     echo "equivalence: DIFF: $q is on OVERLAY_ONLY and must be a regular file in this repo" >&2
     bad=$((bad + 1))
   fi
