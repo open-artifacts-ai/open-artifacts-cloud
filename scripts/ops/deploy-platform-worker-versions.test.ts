@@ -156,6 +156,23 @@ describe("deploy-platform-worker.sh WRANGLER_MODE=upload", () => {
     expect(kept).not.toContain("{{BROKER_REGISTRY_ID_STAGING}}");
   });
 
+  it("the kept copy holds ids only: no token, no secret value, nothing from SECRETS_FILE", () => {
+    const sb = sandbox({});
+    const f = join(sb.dir, "secrets.json");
+    writeFileSync(f, JSON.stringify({ A_KEY: "marked-secret-VALUE-1" }));
+    const r = go("upload", {
+      SECRETS_FILE: f,
+      CLOUDFLARE_API_TOKEN: "marked-token-VALUE-2",
+      GOOGLE_CLIENT_SECRET: "marked-google-VALUE-3",
+      STRIPE_SECRET_KEY: "marked-stripe-VALUE-4",
+    });
+    expect(r.code, r.out + r.err).toBe(0);
+    const kept = readFileSync(join(r.app, "wrangler.promote.jsonc"), "utf8");
+    for (const v of ["VALUE-1", "VALUE-2", "VALUE-3", "VALUE-4"])
+      expect(kept).not.toContain(v);
+    expect(kept).not.toContain("secrets.json");
+  });
+
   it("a failed upload keeps no promote copy", () => {
     const r = go("upload", {}, { "fail-versions-upload": "" });
     expect(r.code).not.toBe(0);

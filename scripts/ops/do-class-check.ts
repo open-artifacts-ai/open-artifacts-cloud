@@ -3,12 +3,15 @@
 // (cloud #732, prepare every Worker, then promote). Cloudflare applies a
 // Durable Object migration only with wrangler deploy, so a Worker whose config
 // carries one the live Worker does not cannot be uploaded as a version that
-// serves no traffic. This compares each Worker's committed last migration tag
-// (the env block of apps/<app>/wrangler.jsonc) with the migration tag of the
-// live, active version (resources.script_runtime.migration_tag of the version
-// the newest deployment sends 100% to). Any difference, a config with
-// migrations against a live Worker with none included, refuses the release:
-// exit 1 and the stated path, before the first upload, with nothing changed.
+// serves no traffic: that release deploys in order instead (no prepare). This
+// compares each Worker's committed last migration tag (the env block of
+// apps/<app>/wrangler.jsonc) with the migration tag of the live, active version
+// (resources.script_runtime.migration_tag of the version the newest deployment
+// sends 100% to). Any difference, a config with migrations against a live
+// Worker with none included, is a change. Exit codes: 0 no change, 4 a change
+// (one "DO class change in oa-<p>-<x>: this release deploys in order (no
+// prepare) (...)" line per Worker on stdout), 1 a read it could not make (the
+// run fails: it never picks a path on a guess), 2 usage.
 // Read-only: GETs only. A Worker that does not exist is skipped (the upload
 // refuses a first deploy). The Workers read are the ones in TARGETS.
 // Usage: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TARGETS node scripts/ops/do-class-check.ts staging|prod
@@ -113,7 +116,7 @@ export async function doClassCheck(
     if (live === "absent") continue;
     if (live !== want)
       problems.push(
-        `Durable Object class change on ${worker} (live migration tag ${live ?? "none"}, this release ${want ?? "none"}): prepare-then-promote can't pre-upload it (Cloudflare applies class changes only with wrangler deploy). This release stops before preparing; nothing was uploaded or changed. Ship the class change on its own: see cloud#732.`,
+        `DO class change in ${worker}: this release deploys in order (no prepare) (live migration tag ${live ?? "none"}, this release ${want ?? "none"})`,
       );
   }
   return { problems };
@@ -145,8 +148,10 @@ if (
       account,
       token,
     });
-    for (const m of problems) console.error(m);
-    if (problems.length) process.exit(1);
+    if (problems.length) {
+      for (const m of problems) console.log(m);
+      process.exit(4);
+    }
     console.log(`no Durable Object class change in ${env}`);
   } catch (e) {
     console.error(`do-class-check: ${(e as Error).message}`);

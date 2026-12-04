@@ -195,7 +195,13 @@ describe("rollback-worker.sh", () => {
       const s = setup(
         [
           DEPS[1] as Dep,
-          { at: "2026-02-15T00:00:00Z", versions: [[OLDER, 50], [NEW, 50]] },
+          {
+            at: "2026-02-15T00:00:00Z",
+            versions: [
+              [OLDER, 50],
+              [NEW, 50],
+            ],
+          },
           DEPS[3] as Dep,
         ],
         TAGS,
@@ -230,7 +236,9 @@ describe("rollback-worker.sh", () => {
     });
 
     it("unknown: nothing earlier than this release's own versions", () => {
-      const r = read(setup([DEPS[2] as Dep, DEPS[3] as Dep], { [NEW1]: TAG, [NEW]: TAG }));
+      const r = read(
+        setup([DEPS[2] as Dep, DEPS[3] as Dep], { [NEW1]: TAG, [NEW]: TAG }),
+      );
       expect(r.code).toBe(3);
       expect(r.err).toContain("previous release unknown (");
     });
@@ -239,7 +247,10 @@ describe("rollback-worker.sh", () => {
   describe("with a recorded target: <id> <tag>", () => {
     it("deploys exactly that version through the wrapper and reads back 100% on it", () => {
       const s = setup(DEPS, TAGS);
-      s.after([...DEPS, { at: "2026-03-03T00:00:00Z", versions: [[OLD, 100]] }]);
+      s.after([
+        ...DEPS,
+        { at: "2026-03-03T00:00:00Z", versions: [[OLD, 100]] },
+      ]);
       const r = s.run(ROLLBACK, ["prod", "provisioner", OLD, "v1.2.2"]);
       expect(r.code, r.all).toBe(0);
       expect(r.log).toContain(

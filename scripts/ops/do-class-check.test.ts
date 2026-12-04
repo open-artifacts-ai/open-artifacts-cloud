@@ -108,29 +108,29 @@ describe("doClassCheck", () => {
     expect(r.problems).toEqual([]);
   });
 
-  it("a live tag unlike the config's refuses, naming the Worker, both tags and the path", async () => {
+  it("a live tag unlike the config's is a class change, naming the Worker, the path and both tags", async () => {
     const r = await check({ provisioner: { tag: "v0" } });
     expect(r.problems).toEqual([
-      "Durable Object class change on oa-p-provisioner (live migration tag v0, this release v1): prepare-then-promote can't pre-upload it (Cloudflare applies class changes only with wrangler deploy). This release stops before preparing; nothing was uploaded or changed. Ship the class change on its own: see cloud#732.",
+      "DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)",
     ]);
   });
 
-  it("a config with migrations against a live Worker with none refuses", async () => {
+  it("a config with migrations against a live Worker with none is a class change", async () => {
     const r = await check({ provisioner: {} }, FULL, "staging");
     expect(r.problems).toHaveLength(1);
     expect(r.problems[0]).toContain(
-      "oa-s-provisioner (live migration tag none, this release v1)",
+      "oa-s-provisioner: this release deploys in order (no prepare) (live migration tag none, this release v1)",
     );
   });
 
-  it("a live migration the config no longer has refuses too", async () => {
+  it("a live migration the config no longer has is a class change too", async () => {
     const r = await check({
       provisioner: { tag: "v1" },
       dispatch: { tag: "v1" },
     });
     expect(r.problems).toHaveLength(1);
     expect(r.problems[0]).toContain(
-      "oa-p-dispatch (live migration tag v1, this release none)",
+      "oa-p-dispatch: this release deploys in order (no prepare) (live migration tag v1, this release none)",
     );
   });
 
@@ -211,16 +211,19 @@ describe("do-class-check.ts as a script", () => {
       },
     );
   };
-  it("exits 0 when nothing changes, 1 with the stated-path message when a class does", () => {
+  it("exits 0 when nothing changes, 4 with the in-order line when a class does (never 1, which is a read error)", () => {
     const ok = run("v1");
     expect(ok.status, ok.stderr).toBe(0);
     const bad = run("v0");
-    expect(bad.status).toBe(1);
-    expect(bad.stderr).toContain(
-      "Durable Object class change on oa-p-provisioner",
+    expect(bad.status).toBe(4);
+    expect(bad.stdout).toContain(
+      "DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)",
     );
-    expect(bad.stderr).toContain("see cloud#732");
     expect(bad.stdout + bad.stderr).not.toContain(TOKEN);
+  });
+  it("a read error exits 1, never 0 or 4", () => {
+    const r = run("v1", { CLOUDFLARE_API_TOKEN: "" });
+    expect(r.status).toBe(1);
   });
   it("refuses a bad env and a missing token", () => {
     const sb = spawnSync(

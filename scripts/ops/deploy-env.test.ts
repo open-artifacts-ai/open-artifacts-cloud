@@ -5,11 +5,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { sandbox, write } from "../ci/stubs.ts";
 import { loadMigrations } from "./platform-db.ts";
 
@@ -233,7 +234,16 @@ echo "target $1 $2" >> "$STUB_LOG"
   echo "VERSIONS_DIR_SET=$([ -d "\${VERSIONS_DIR:-/nonexistent}" ] && echo 1)"
 } > "$STATE/env-$2.txt"
 [ ! -f "$STATE/fail-target-$2" ] || exit 1
-# A Worker's upload leaves its version id for the promote.
+# In order (no DEPLOY_MODE), a Worker's deploy is live at once.
+case "$2" in
+  platform-db | provision-token | zones) ;;
+  *) [ -n "\${DEPLOY_MODE:-}" ] || touch "$STATE/promoted-oa-$([ "$1" = staging ] && echo s || echo p)-$2" ;;
+esac
+# A Worker's upload leaves its version id for the promote (in-order: nothing).
+case "$2" in
+  platform-db | provision-token) ;;
+  *) [ -n "\${VERSIONS_DIR:-}" ] || exit 0 ;;
+esac
 case "$2" in
   platform-db | provision-token) ;;
   *)
@@ -250,18 +260,34 @@ echo "promote $1 $2 $3" >> "$STUB_LOG"
 touch "$STATE/promoted-oa-$([ "$1" = staging ] && echo s || echo p)-$2"
 echo "oa-$2 is on $3"
 `,
+  // --read is a read only (the recorded target, taken in prepare); the other form rolls back to it.
   "scripts/ops/rollback-worker.sh": `#!/usr/bin/env bash
-echo "rollback $1 $2" >> "$STUB_LOG"
+w="oa-$([ "$1" = staging ] && echo s || echo p)-$2"
+if [ "$3" = "--read" ]; then
+  echo "rollback-read $1 $2" >> "$STUB_LOG"
+  if [ -f "$STATE/unknown-rollback-$2" ]; then
+    echo "$w: previous release unknown ($(cat "$STATE/unknown-rollback-$2"))" >&2
+    exit 3
+  fi
+  echo "$w aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}"
+  exit 0
+fi
+echo "rollback $1 $2 $3 $4" >> "$STUB_LOG"
 [ ! -f "$STATE/fail-rollback-$2" ] || { echo "rollback of $2 failed" >&2; exit 1; }
-touch "$STATE/rolled-oa-$([ "$1" = staging ] && echo s || echo p)-$2"
-echo "ROLLED_BACK_TO ${OLD} aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+touch "$STATE/rolled-$w"
+echo "ROLLED_BACK_TO $4 $3"
 `,
   // The Durable Object class check: a node script (deploy-env.sh runs it with node).
+  // Exit 0 no change, 4 a change (the line on stdout), 1 a read error.
   "scripts/ops/do-class-check.ts": `import { appendFileSync, existsSync } from "node:fs";
 appendFileSync(process.env.STUB_LOG, "do-class-check " + process.argv.slice(2).join(" ") + "\\n");
-if (existsSync(process.env.STATE + "/do-change")) {
-  console.error("Durable Object class change on oa-p-provisioner (live migration tag v0, this release v1): prepare-then-promote can't pre-upload it (Cloudflare applies class changes only with wrangler deploy). This release stops before preparing; nothing was uploaded or changed. Ship the class change on its own: see cloud#732.");
+if (existsSync(process.env.STATE + "/do-read-error")) {
+  console.error("do-class-check: oa-p-dispatch: can't read its deployments");
   process.exit(1);
+}
+if (existsSync(process.env.STATE + "/do-change")) {
+  console.log("DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)");
+  process.exit(4);
 }
 `,
 };
@@ -293,6 +319,10 @@ interface Opts {
   failPost?: string[];
   /** The Durable Object class check finds a change. */
   doChange?: boolean;
+  /** The Durable Object class check can't read a Worker. */
+  doReadError?: boolean;
+  /** Workers whose rollback target can't be read (the reason given). */
+  unknownRollback?: Record<string, string>;
 }
 const go = (o: Opts = {}) => {
   const env = o.env ?? "prod";
@@ -328,6 +358,9 @@ const go = (o: Opts = {}) => {
   for (const t of o.failRollback ?? []) put(`fail-rollback-${t}`, "");
   for (const t of o.failPost ?? []) put(`fail-post-${t}`, "");
   if (o.doChange) put("do-change", "");
+  if (o.doReadError) put("do-read-error", "");
+  for (const [w, why] of Object.entries(o.unknownRollback ?? {}))
+    put(`unknown-rollback-${w}`, why);
   const fake = join(sb.dir, "fake");
   for (const [f, body] of Object.entries(FAKE)) {
     write(join(fake, f), body);
@@ -434,7 +467,7 @@ describe("deploy-env.sh", () => {
       const from = lines.findIndex((l) =>
         /^(target |pnpm --filter @oa\/provisioning\.\.\. build)/.test(l),
       );
-      const to = lines.findIndex((l) => l.startsWith("promote "));
+      const to = lines.findIndex((l) => l.startsWith("rollback-read "));
       expect(from).toBeGreaterThan(0);
       expect(to).toBeGreaterThan(from);
       return {
@@ -458,6 +491,24 @@ describe("deploy-env.sh", () => {
       "provapi-token-verify",
       "do-class-check",
     ]);
+    // Then the rollback targets, read once per Worker (prepare, read-only),
+    // before the first promote.
+    expect(
+      s.after.slice(0, 8).map((l) => l.split(" ").slice(0, 3).join(" ")),
+    ).toEqual(
+      [
+        "auth-broker",
+        "directory-broker",
+        "billing",
+        "inventory",
+        "provisioner",
+        "provisioning",
+        "dispatch",
+        "scheduler",
+      ].map((w) => `rollback-read ENV ${w}`),
+    );
+    s.after.splice(0, 8);
+    p.after.splice(0, 8);
     // The provisioning build and the 10 targets (every one but the zones, the scheduler in).
     expect(s.wave).toHaveLength(11);
     expect(s.wave).toContain("target ENV scheduler");
@@ -609,14 +660,20 @@ describe("deploy-env.sh", () => {
       );
       const r = go({ env_: { GITHUB_STEP_SUMMARY: summary } });
       expect(r.code, r.err).toBe(0);
-      expect(r.out).toMatch(/^promote window: \d+ s$/m);
-      expect(readFileSync(summary, "utf8")).toMatch(/promote window: \d+ s/);
+      expect(r.out).toMatch(
+        /^promote window: \d+ s \(first versions deploy to last promote end\)$/m,
+      );
+      expect(readFileSync(summary, "utf8")).toMatch(
+        /promote window: \d+ s \(first versions deploy to last promote end\)/,
+      );
     });
 
     it("the window is printed when a promote fails too", () => {
       const r = go({ failPromote: ["directory-broker"] });
       expect(r.code).not.toBe(0);
-      expect(r.out).toMatch(/^promote window: \d+ s$/m);
+      expect(r.out).toMatch(
+        /^promote window: \d+ s \(first versions deploy to last promote end\)$/m,
+      );
     });
 
     it("the Workers' promoted tag is what the versions file says, and the rest says the id it uploaded", () => {
@@ -683,6 +740,87 @@ describe("deploy-env.sh", () => {
       expect(marks(r.log)).toEqual([]);
     });
 
+    it("takes each Worker's rollback target in prepare: one read per Worker, after the uploads and before the first promote", () => {
+      const r = recover({ env_: { GITHUB_RUN_ATTEMPT: "1" } });
+      expect(r.code, r.err).toBe(0);
+      const reads = called(r.log, "rollback-read ").map((l) => l.split(" ")[2]);
+      expect(reads.sort()).toEqual([...PROMOTE_ORDER].sort());
+      const firstPromote = r.log.findIndex((l) => l.startsWith("promote "));
+      const lastRead = r.log
+        .map((l) => l.startsWith("rollback-read "))
+        .lastIndexOf(true);
+      const lastUpload = r.log
+        .map((l) => l.startsWith("target "))
+        .lastIndexOf(true);
+      expect(lastRead).toBeLessThan(firstPromote);
+      expect(lastRead).toBeGreaterThan(lastUpload);
+      expect(called(r.log, "rollback ")).toEqual([]);
+    });
+
+    it("attempt 2: a positive read rolls back to exactly the recorded version and tag", () => {
+      const r = recover({
+        failPromote: ["billing"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(called(r.log, "rollback ")).toEqual([
+        `rollback staging billing aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
+        `rollback staging directory-broker aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
+        `rollback staging auth-broker aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
+      ]);
+    });
+
+    it("attempt 2: an unknown target (a failed deployments read) changes nothing for that Worker, is logged, and the run still fails", () => {
+      const r = recover({
+        failPromote: ["provisioner"],
+        unknownRollback: { provisioner: "deployments read failed" },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      // The Worker whose promote failed is covered too: nothing for it.
+      expect(rolledBack(r.log)).toEqual([
+        "inventory",
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      expect(r.all).toContain(
+        "rollback skipped for provisioner: previous release unknown (deployments read failed)",
+      );
+      expect(r.versions).not.toContain(`provisioner: rolled back to ${OLD}`);
+      expect(r.versions).toContain(`billing: rolled back to ${OLD}`);
+    });
+
+    it("attempt 2: a Worker with a missing tag is skipped the same way, a promoted one included", () => {
+      const r = recover({
+        failPromote: ["provisioner"],
+        unknownRollback: {
+          billing: "version aaaaaaaa tag 'missing' is not a release tag",
+        },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "provisioner",
+        "inventory",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      expect(r.all).toContain(
+        "rollback skipped for billing: previous release unknown (version aaaaaaaa tag 'missing' is not a release tag)",
+      );
+      expect(r.versions).toContain(`billing: ${TAG}`);
+    });
+
+    it("an unknown read does not stop attempt 1 or the run: nothing is rolled back there anyway", () => {
+      const r = recover({
+        unknownRollback: { scheduler: "no earlier release version found" },
+        env_: { GITHUB_RUN_ATTEMPT: "1" },
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(rolledBack(r.log)).toEqual([]);
+    });
+
     it("a rollback that fails is said loudly, with every Worker's live tag, the others are still rolled back, and the run fails", () => {
       const r = recover({
         failPromote: ["dispatch"],
@@ -740,31 +878,160 @@ describe("deploy-env.sh", () => {
     });
   });
 
-  describe("a Durable Object class change", () => {
-    it("is refused before anything is prepared: no upload, no migration, no write; the message names the Worker and the path", () => {
-      const r = go({ doChange: true });
-      expect(r.code).toBe(1);
-      expect(r.err).toContain(
-        "Durable Object class change on oa-p-provisioner",
+  describe("the kept promote configs (ids only) are removed by the EXIT trap, whatever the exit", () => {
+    // A leftover in the checkout, as an upload leaves it for the promote.
+    const keep = () => {
+      const files = ["auth-broker", "scheduler"].map((a) =>
+        join(root, "apps", a, "wrangler.promote.jsonc"),
       );
-      expect(r.err).toContain("see cloud#732");
-      expect(targetsRun(r.log)).toEqual([]);
-      expect(r.writes).toEqual([]);
-      // The provisioning build is part of the wave: it never started.
-      expect(called(r.log, "pnpm --filter @oa/provisioning")).toEqual([]);
-      expect(promoted(r.log)).toEqual([]);
+      for (const f of files) writeFileSync(f, '{"name": "kept"}');
+      return files;
+    };
+    const gone = (files: string[]) => {
+      for (const f of files) expect(existsSync(f), f).toBe(false);
+    };
+    afterEach(() => {
+      for (const a of ["auth-broker", "scheduler"])
+        rmSync(join(root, "apps", a, "wrangler.promote.jsonc"), {
+          force: true,
+        });
     });
 
-    it("no change passes, and the check ran once, with the env", () => {
+    it("after a green run", () => {
+      const files = keep();
       const r = go();
       expect(r.code, r.err).toBe(0);
+      gone(files);
+    });
+    it("after a failed upload, a failed promote, a failed rollback and a failed final check", () => {
+      for (const o of [
+        { failTargets: ["dispatch"] },
+        { failPromote: ["billing"] },
+        {
+          failPromote: ["billing"],
+          failRollback: ["auth-broker"],
+          env_: { GITHUB_RUN_ATTEMPT: "2" },
+        },
+        { wakeFail: true },
+        { doReadError: true },
+      ] as Opts[]) {
+        const files = keep();
+        const r = go(o);
+        expect(r.code, JSON.stringify(o)).not.toBe(0);
+        gone(files);
+      }
+    });
+    it("after a drill fault, and a preflight", () => {
+      for (const o of [
+        {
+          env: "staging",
+          env_: { DRILL_FAULT: "start", GITHUB_RUN_ATTEMPT: "1" },
+        },
+        {
+          env: "staging",
+          env_: { DRILL_FAULT: "upload:last", GITHUB_RUN_ATTEMPT: "1" },
+        },
+        { args: ["--preflight"] },
+      ] as Opts[]) {
+        const files = keep();
+        go(o);
+        gone(files);
+      }
+    });
+  });
+
+  describe("a Durable Object class change", () => {
+    const LINE =
+      "DO class change in oa-p-provisioner: this release deploys in order (no prepare)";
+    const NOPREP = FULL.split(",").filter((t) => t !== "zones");
+
+    it("prints the line, with both migration tags, and takes the in-order path to a green run", () => {
+      const r = go({ doChange: true });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain(LINE);
+      expect(r.out).toContain("live migration tag v0, this release v1");
+      // Read-only first: the check ran once, with the env.
       expect(called(r.log, "do-class-check")).toEqual(["do-class-check prod"]);
     });
 
-    it("the preflight runs it too (read-only)", () => {
-      const r = go({ args: ["--preflight"], doChange: true });
+    it("deploys in order: wrangler deploy (no versions upload), no prepare and no promote, then zones, the scheduler last, the same final check", () => {
+      const r = go({
+        doChange: true,
+        env_: {
+          FLEET_SMOKE_TOKEN: "smoke-tok",
+          FLEET_SMOKE_SHARE_TO: "a@b.co",
+        },
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(targetsRun(r.log).sort()).toEqual(
+        NOPREP.filter(() => true).sort(),
+      );
+      for (const t of NOPREP) {
+        const e = r.targetEnv(t);
+        // Today's mode: DEPLOY_MODE unset, so wrangler deploy plus secret puts.
+        expect(e.DEPLOY_MODE, t).toBe("");
+        expect(e.RELEASE_NONCE, t).toBe("");
+        expect(e.VERSIONS_DIR_SET, t).toBe("");
+      }
+      expect(promoted(r.log)).toEqual([]);
+      expect(called(r.log, "post-promote ")).toEqual([]);
+      expect(called(r.log, "rollback")).toEqual([]);
+      const at = (l: string) => r.log.indexOf(l);
+      const zones = r.log.findIndex((l) => l.startsWith("zones "));
+      const last = r.log.findIndex((l) => l === "target prod scheduler");
+      expect(zones).toBeGreaterThan(-1);
+      for (const t of NOPREP.filter((x) => x !== "scheduler"))
+        expect(at(`target prod ${t}`), t).toBeLessThan(zones);
+      expect(last).toBeGreaterThan(zones);
+      // The same final check, after the scheduler.
+      expect(marks(r.log)).toHaveLength(1);
+      expect(wakes(r.log)).toHaveLength(1);
+      expect(
+        r.log.findIndex((l) => l.startsWith("fleet-wake-capable ")),
+      ).toBeGreaterThan(last);
+      expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
+      // The canary smoke's secrets reach the scheduler alone, as before.
+      expect(r.targetEnv("scheduler").FLEET_SMOKE_TOKEN).not.toBe("");
+      expect(r.targetEnv("billing").FLEET_SMOKE_TOKEN).toBe("");
+    });
+
+    it("a failed in-order Worker stops the release, with no rollback and no final check", () => {
+      const r = go({ doChange: true, failTargets: ["dispatch"] });
+      expect(r.code).not.toBe(0);
+      expect(called(r.log, "zones ")).toEqual([]);
+      expect(marks(r.log)).toEqual([]);
+      expect(rolledBack(r.log)).toEqual([]);
+      expect(r.versions?.join("|")).toMatch(/dispatch: failed/);
+    });
+
+    it("no change takes the prepare and promote path: uploads, then one promote per Worker", () => {
+      const r = go();
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).not.toContain("DO class change");
+      expect(r.targetEnv("provisioner").DEPLOY_MODE).toBe("upload");
+      expect(promoted(r.log)).toEqual(PROMOTE_ORDER);
+      expect(called(r.log, "do-class-check")).toEqual(["do-class-check prod"]);
+    });
+
+    it("a read error fails the run before anything: it never picks a path", () => {
+      const r = go({ doReadError: true });
       expect(r.code).toBe(1);
+      expect(r.err).toContain("can't read its deployments");
+      expect(r.out).not.toContain("DO class change");
+      expect(targetsRun(r.log)).toEqual([]);
+      expect(promoted(r.log)).toEqual([]);
       expect(r.writes).toEqual([]);
+    });
+
+    it("the preflight: a change is reported and the preflight passes (it only reads); a read error fails it", () => {
+      const c = go({ args: ["--preflight"], doChange: true });
+      expect(c.code, c.err).toBe(0);
+      expect(c.out).toContain(LINE);
+      expect(c.writes).toEqual([]);
+      expect(targetsRun(c.log)).toEqual([]);
+      const e = go({ args: ["--preflight"], doReadError: true });
+      expect(e.code).toBe(1);
+      expect(e.writes).toEqual([]);
     });
   });
 
@@ -1128,7 +1395,7 @@ describe("deploy-env.sh", () => {
       expect(p.log).toEqual([]);
     });
 
-    it("refuses a form it does not know (deploy:N is gone)", () => {
+    it("refuses a form it does not know", () => {
       for (const fault of [
         "bogus",
         "promote:",
@@ -1137,7 +1404,9 @@ describe("deploy-env.sh", () => {
         "promote:x",
         "upload:1",
         "upload:",
-        "deploy:3",
+        "deploy:",
+        "deploy:0",
+        "deploy:9",
         "start:1",
       ]) {
         const r = drill(fault, "1");
@@ -1217,6 +1486,28 @@ describe("deploy-env.sh", () => {
           expect(r.versions).toContain(`${w}: uploaded ${vid(w)}`);
       });
     }
+
+    it("deploy:N is an alias of promote:N", () => {
+      for (const attempt of ["1", "2"]) {
+        const a = drill("deploy:3", attempt);
+        const b = drill("promote:3", attempt);
+        expect(a.code, attempt).toBe(b.code);
+        expect(a.code).toBe(1);
+        expect(promoted(a.log)).toEqual(PROMOTE_ORDER.slice(0, 3));
+        expect(rolledBack(a.log)).toEqual(rolledBack(b.log));
+        expect(a.all).toContain("drill fault");
+        expect(a.versions).toEqual(b.versions);
+      }
+      const late = drill("deploy:3", "3");
+      expect(late.code, late.err).toBe(0);
+      expect(late.all).not.toContain("drill fault");
+      const prod = go({
+        env: "prod",
+        env_: { DRILL_FAULT: "deploy:3", GITHUB_RUN_ATTEMPT: "1" },
+      });
+      expect(prod.code).not.toBe(0);
+      expect(prod.log).toEqual([]);
+    });
 
     it("promote:3 on attempt 2: the three roll back, in reverse order, to the previous release; exit 1", () => {
       const r = drill("promote:3", "2");
