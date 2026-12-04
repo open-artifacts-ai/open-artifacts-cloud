@@ -30,8 +30,12 @@
 #            is rolled back and the rerun finishes forward (it prepares again and
 #            promotes every Worker); on attempt 2 or later every Worker promoted
 #            in this attempt is rolled back, in reverse order, to the release it
-#            ran before (rollback-worker.sh). A failure after the promote loop
-#            (the zones, the final check) always finishes forward. The seconds
+#            ran before (rollback-worker.sh). A failure of the inventory cleanup or
+#            the zones, before the scheduler's promote, is recovered the same
+#            way; one after the scheduler's promote (the post-promote checks,
+#            the final check) always finishes forward. A rollback that is not
+#            complete says "ROLLBACK INCOMPLETE" (log and step summary), names
+#            every Worker left as is with its live state, and the run fails. The seconds
 #            from the first promote to the last are printed as "promote window".
 #
 # --preflight (prod, beside the red-line, before any write): prepare, then the
@@ -683,15 +687,18 @@ rollback_promoted() {
     fi
     write_results
   done
-  if [ "${#skipped[@]}" -gt 0 ]; then
-    echo "::error::NOT ROLLED BACK (previous release unknown): ${skipped[*]}. What each Worker of this attempt runs now:"
-    for w in ${list[@]+"${list[@]}"}; do echo "  $w: $(live_of "$w" | sed 's/^; //')"; done
+  if [ "${#skipped[@]}" -gt 0 ] || [ "${#bad[@]}" -gt 0 ]; then
+    [ "${#bad[@]}" -eq 0 ] || echo "::error::ROLLBACK FAILED for: ${bad[*]}"
+    local msg="ROLLBACK INCOMPLETE on $ENV_NAME $DEPLOY_TAG. Left as is (no rollback was made, or it failed):"
+    for w in ${skipped[@]+"${skipped[@]}"} ${bad[@]+"${bad[@]}"}; do
+      msg+=$'\n'"  $w: $(live_of "$w" | sed 's/^; //')"
+    done
+    msg+=$'\n'"What every other Worker of this attempt runs now:"
+    for w in ${list[@]+"${list[@]}"}; do msg+=$'\n'"  $w: $(live_of "$w" | sed 's/^; //')"; done
+    echo "::error::$msg"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+    return 1
   fi
-  if [ "${#bad[@]}" -gt 0 ]; then
-    echo "::error::ROLLBACK FAILED for: ${bad[*]}. What each Worker of this attempt runs now:"
-    for w in ${list[@]+"${list[@]}"}; do echo "  $w: $(live_of "$w" | sed 's/^; //')"; done
-  fi
-  [ "${#bad[@]}" -eq 0 ] && [ "${#skipped[@]}" -eq 0 ]
 }
 
 # recover: a promote failed (or the drill fired). Says who is promoted and who
@@ -708,8 +715,11 @@ recover() {
   echo "promoted: ${PROMOTED[*]:-none}"
   echo "not promoted: ${left[*]:-none}"
   if [[ "$attempt" =~ ^[0-9]+$ ]] && [ "$attempt" -ge 2 ]; then
-    rollback_promoted || true
-    echo "attempt $attempt: this attempt's promotes were rolled back (see above); the run fails"
+    if rollback_promoted; then
+      echo "attempt $attempt: this attempt's promotes were rolled back (see above); the run fails"
+    else
+      echo "attempt $attempt: ROLLBACK INCOMPLETE (see above); the run fails"
+    fi
   else
     echo "attempt ${attempt}: nothing is rolled back; the rerun finishes forward (it prepares again and promotes every Worker)"
   fi
@@ -730,8 +740,9 @@ post_promote() {
 }
 
 # promote_workers: the live steps, up to and including the scheduler and the
-# checks on the live Workers. A failure of a promote is recovered here; a
-# failure after the Workers' loop finishes forward on the rerun.
+# checks on the live Workers. A failure of a promote, of the inventory cleanup
+# or of the zones (all before the scheduler's promote) is recovered here;
+# a failure after the scheduler's promote finishes forward on the rerun.
 promote_workers() {
   local w
   for w in "${PROMOTE_ORDER[@]}"; do
@@ -739,10 +750,10 @@ promote_workers() {
     promote_one "$w" || { recover; return 1; }
   done
   # The retired inventory key goes once the inventory runs the new release.
-  post_promote inventory || return 1
+  post_promote inventory || { recover; return 1; }
   # After every target above passed, so a route never sends traffic to a
   # Worker before its new release is ready.
-  step zones bash "$(path scripts/ops/hosted-zones.sh)" "$ENV_NAME" apply || return 1
+  step zones bash "$(path scripts/ops/hosted-zones.sh)" "$ENV_NAME" apply || { recover; return 1; }
   # The scheduler, last: its tag is the fleet's target, so it moves only once
   # every other target, the zones included, has succeeded.
   promote_one scheduler || { recover; return 1; }

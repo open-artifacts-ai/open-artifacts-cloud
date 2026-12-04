@@ -945,21 +945,79 @@ describe("deploy-env.sh", () => {
       expect(marks(r.log)).toEqual([]);
     });
 
-    it("a failure after the loop (the zones) finishes forward: no rollback, even on attempt 2", () => {
-      const r = recover({ failZones: true, env_: { GITHUB_RUN_ATTEMPT: "2" } });
-      expect(r.code).not.toBe(0);
-      expect(rolledBack(r.log)).toEqual([]);
-      expect(promoted(r.log)).not.toContain("scheduler");
-    });
-
-    it("a failed post-promote step finishes forward too", () => {
-      const r = recover({
+    const SEVEN = [
+      "dispatch",
+      "provisioning",
+      "provisioner",
+      "inventory",
+      "billing",
+      "directory-broker",
+      "auth-broker",
+    ];
+    it("a failed inventory cleanup is recovered like a failed promote: attempt 2 rolls the seven back, attempt 1 finishes forward", () => {
+      const a2 = recover({
         failPost: ["inventory"],
         env_: { GITHUB_RUN_ATTEMPT: "2" },
       });
-      expect(r.code).not.toBe(0);
-      expect(rolledBack(r.log)).toEqual([]);
-      expect(called(r.log, "zones ")).toEqual([]);
+      expect(a2.code).toBe(1);
+      expect(rolledBack(a2.log)).toEqual(SEVEN);
+      expect(called(a2.log, "zones ")).toEqual([]);
+      expect(promoted(a2.log)).not.toContain("scheduler");
+      const a1 = recover({
+        failPost: ["inventory"],
+        env_: { GITHUB_RUN_ATTEMPT: "1" },
+      });
+      expect(a1.code).toBe(1);
+      expect(rolledBack(a1.log)).toEqual([]);
+      expect(a1.all).toContain("the rerun finishes forward");
+    });
+
+    it("a failed zones apply before the scheduler is recovered the same way", () => {
+      const a2 = recover({
+        failZones: true,
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(a2.code).toBe(1);
+      expect(rolledBack(a2.log)).toEqual(SEVEN);
+      expect(promoted(a2.log)).not.toContain("scheduler");
+      const a1 = recover({
+        failZones: true,
+        env_: { GITHUB_RUN_ATTEMPT: "1" },
+      });
+      expect(a1.code).toBe(1);
+      expect(rolledBack(a1.log)).toEqual([]);
+      expect(a1.all).toContain("the rerun finishes forward");
+    });
+
+    it("an incomplete rollback says so in the log and the step summary, naming every Worker left as is with its live state, and never claims it rolled back", () => {
+      const summary = join(
+        mkdtempSync(join(tmpdir(), "oa-summary-")),
+        "summary.md",
+      );
+      const r = recover({
+        failPromote: ["dispatch"],
+        failRollback: ["billing"],
+        unknownRollback: { inventory: "deployments read failed" },
+        env_: { GITHUB_RUN_ATTEMPT: "2", GITHUB_STEP_SUMMARY: summary },
+      });
+      expect(r.code).toBe(1);
+      const text = readFileSync(summary, "utf8");
+      for (const t of [r.all, text]) {
+        expect(t).toContain("ROLLBACK INCOMPLETE");
+        expect(t).toMatch(/billing[^\n]*live/);
+        expect(t).toMatch(/inventory[^\n]*live/);
+      }
+      expect(r.all).not.toContain("promotes were rolled back");
+    });
+
+    it("a complete rollback says so, and no INCOMPLETE line is printed", () => {
+      const r = recover({
+        failPromote: ["dispatch"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(r.all).not.toContain("ROLLBACK INCOMPLETE");
+      expect(r.all).toContain("promotes were rolled back");
     });
 
     it("a failed final check finishes forward: no rollback", () => {
