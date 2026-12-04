@@ -85,6 +85,7 @@ describe("commitOk", () => {
 const run = (o: Partial<ReleaseRun> = {}): ReleaseRun => ({
   workflow: "release.yml",
   id: 7,
+  status: "completed",
   conclusion: "success",
   attempt: 1,
   event: "push",
@@ -278,5 +279,23 @@ describe("readGate", () => {
         PIN,
       ),
     ).toThrow(/404/);
+  });
+});
+
+describe("the gate reads through gh-reading.ts", () => {
+  it("an unknown newest run refuses the gate and lets nothing land", () => {
+    for (const newest of [
+      run({ conclusion: null }),
+      run({ conclusion: "neutral" }),
+      run({ status: "in_progress", conclusion: null }),
+      run({ status: null }),
+    ])
+      expect(
+        gateRefusal({ busy: [], mainTag: "v0.327.0", newest }),
+        JSON.stringify(newest),
+      ).toMatch(/no readable result yet/);
+  });
+  it("a cancelled attempt 1 is failed but awaits no rerun", () => {
+    expect(rerunComing(run({ conclusion: "cancelled" }))).toBe(false);
   });
 });

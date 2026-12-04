@@ -6,6 +6,7 @@
 //
 // This was the surviving part of pin-bump-arm.ts (cloud #643, Slice 3B). The
 // arming rules went with direct mode: `land` in pin-bump.ts replaces them.
+import { reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
 
 export const BOT = "open-artifacts-release[bot]";
@@ -48,6 +49,8 @@ export const GATE_WORKFLOWS = [RELEASE_WORKFLOW, "deploy-hosted-platform.yml"];
 export type ReleaseRun = {
   workflow: string;
   id: number;
+  /** From readGate's completed query; anything but "completed" reads as unknown. */
+  status: string | null;
   conclusion: string | null;
   attempt: number;
   event: string;
@@ -64,9 +67,12 @@ export type ReleaseRun = {
  * manual deploy is not rerun, so its failure never holds it.
  */
 export function rerunComing(r: ReleaseRun): boolean {
+  // A cancelled run reads as failed, but the watcher reruns none, so none is
+  // awaited here.
   return (
     r.workflow === RELEASE_WORKFLOW &&
-    r.conclusion === "failure" &&
+    reading(r.status, r.conclusion) === "failed" &&
+    r.conclusion !== "cancelled" &&
     r.branch === "main" &&
     r.attempt === 1
   );
@@ -90,6 +96,9 @@ export function gateRefusal(g: Gate): string | undefined {
   if (g.busy.length > 0)
     return `candidate open: ${g.busy.join(", ")} queued or in progress`;
   const n = g.newest;
+  // An unknown run is still in flight as far as we can tell: never land.
+  if (n && reading(n.status, n.conclusion) === "unknown")
+    return `candidate open: ${n.workflow} run ${n.id} has no readable result yet (status ${String(n.status)}, conclusion ${String(n.conclusion)}); reading again later`;
   if (n && rerunComing(n))
     return `candidate open: ${n.workflow} run ${n.id} failed on attempt ${n.attempt}; its automatic rerun is still to come`;
   return undefined;
@@ -124,7 +133,7 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
         "api",
         `repos/${repo}/actions/workflows/${wf}/runs?status=completed&branch=main&per_page=1`,
         "--jq",
-        "[.workflow_runs[] | {id, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
+        "[.workflow_runs[] | {id, status, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
       ]),
     ) as Omit<ReleaseRun, "workflow">[];
     if (!Array.isArray(rows)) throw new Error(`unreadable ${wf} runs`);
