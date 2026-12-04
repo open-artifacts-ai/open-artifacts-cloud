@@ -459,14 +459,27 @@ export function userWorkerMetadata(
       ((r.busAll === true && !slug.startsWith("rl-")) ||
         (busSlugOk(slug) && (r.busSlugs ?? []).includes(slug)))) ||
     (r.env === "prod" && r.busAllProd === true && !slug.startsWith("rl-"));
+  // open-artifacts#3910: page chat is on for staging and test-hook installs;
+  // prod non-test installs omit it and refuse caller injection via FEATURES.
+  const pageChat = i.testHooks || r.env === "staging";
+  const baseFeatures = (
+    tier ? TIER_FEATURES[tier].join(",") : (i.vars.FEATURES ?? "")
+  )
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (!pageChat && baseFeatures.includes("page_chat"))
+    throw new Error("page_chat is staging only; prod refuses it");
   const features = [
     ...new Set(
-      (tier ? TIER_FEATURES[tier].join(",") : (i.vars.FEATURES ?? ""))
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean)
+      baseFeatures
         // Hosted M1 is the spaces product (Manager ruling 2026-10-26): always on.
-        .concat("spaces", "usage_off", ...(bus ? ["bus"] : [])),
+        .concat(
+          "spaces",
+          "usage_off",
+          ...(pageChat ? ["page_chat"] : []),
+          ...(bus ? ["bus"] : []),
+        ),
     ),
   ].join(",");
 
