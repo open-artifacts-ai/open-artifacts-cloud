@@ -132,7 +132,9 @@ describe("cloud-release-stage.yml", () => {
         "hosted-build-and-check",
         "hosted-attach-staging",
         "hosted-attach-prod",
+        "staging-gate",
       ]);
+      expect(job.if).toContain("needs.staging-gate.result == 'success'");
       expect(job.environment).toBe("hosted-staging-deploy");
       expect(job.if).toContain("!inputs.dry_run");
       expect(
@@ -166,8 +168,79 @@ describe("cloud-release-stage.yml", () => {
     expect(run).toContain("gh workflow run staging-test-member.yml");
   });
 
+  it("a dispatched release whose red-line dispatch is skipped for an existing run ends red (#727)", () => {
+    const steps = stepsOf("dispatch-redline");
+    const i = steps.findIndex(
+      (s) =>
+        s.name ===
+        "A dispatched release is not skipped for an existing red-line run",
+    );
+    expect(i).toBe(steps.findIndex((s) => s.id === "check") + 1);
+    const red = steps[i] as Step;
+    expect(red.if).toBe(
+      "${{ github.event_name == 'workflow_dispatch' && steps.check.outputs.go != 'true' && startsWith(steps.check.outputs.why, 'redline-staging already exists') }}",
+    );
+    expect(red.run).toMatch(/exit 1\s*$/);
+    expect(red["continue-on-error"]).toBeUndefined();
+  });
+
+  it("staging-gate runs main's release gate with no deploy credentials and hands on only main's locks (#727)", () => {
+    const job = wf.jobs["staging-gate"];
+    expect(job.environment).toBeUndefined();
+    expect(job.permissions).toEqual({ contents: "read", actions: "read" });
+    expect(JSON.stringify(job)).not.toContain("secrets.");
+    expect(job.needs).toEqual([
+      "hosted-build-and-check",
+      "hosted-attach-staging",
+      "hosted-attach-prod",
+    ]);
+    expect(job.outputs).toEqual({
+      main_platform_lock: "${{ steps.locks.outputs.main_platform_lock }}",
+      main_billing_lock: "${{ steps.locks.outputs.main_billing_lock }}",
+    });
+    const co = stepsOf("staging-gate").filter((s) =>
+      String(s.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(co).toHaveLength(1);
+    expect(co[0]?.with).toEqual({
+      ref: "${{ github.sha }}",
+      "sparse-checkout":
+        "/scripts/ci/tag-passed-checks.sh\n/scripts/ci/tag-ci-green.sh\n/apps/billing/migration-lock.json\n/apps/platform-db/migration-lock.json\n",
+      "sparse-checkout-cone-mode": false,
+      "persist-credentials": false,
+    });
+    const run = runOf("staging-gate");
+    expect(run).toContain(
+      'bash scripts/ci/tag-passed-checks.sh staging "$TAG"',
+    );
+    expect(run).toContain('bash scripts/ci/tag-ci-green.sh "$TAG"');
+    // publish-staging no longer runs a gate of its own: it needs this one.
+    expect(runOf("publish-staging")).not.toContain("tag-passed-checks.sh");
+  });
+
+  it("deploy-staging resolves its targets from the tag's staging.json, after the tag's checkout (#727)", () => {
+    const steps = stepsOf("deploy-staging");
+    const tagAt = steps.findIndex(
+      (s) =>
+        s.with?.ref ===
+        "refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}",
+    );
+    const t = steps.findIndex((s) => s.id === "targets");
+    const check = steps.findIndex((s) => s.name === "Check secrets and inputs");
+    expect(tagAt).toBeGreaterThan(-1);
+    expect(t).toBeGreaterThan(tagAt);
+    expect(check).toBe(t + 1);
+    expect(steps[t]?.run).toBe(
+      "node --experimental-strip-types scripts/ci/cloud-release.ts targets --hosted-file .github/hosted/staging.json",
+    );
+    expect(raw).not.toMatch(/release-gate\/\.github\/hosted/);
+    for (const s of steps.slice(0, t))
+      expect(JSON.stringify(s)).not.toContain("steps.targets");
+  });
+
   it("keeps job names matching STAGE_STAGING_EXEMPT and never redirects cloud-release.ts into GITHUB_OUTPUT", () => {
     for (const name of [
+      "staging-gate",
       "publish-staging",
       "deploy-staging",
       "dispatch-redline",

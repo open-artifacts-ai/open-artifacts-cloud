@@ -1013,8 +1013,10 @@ cat "$STATE/$k.json"`;
       return s;
     };
 
-    // During staging, publish-staging / deploy-staging / dispatch-redline may still be in flight.
+    // During staging, staging-gate (the caller, #727) / publish-staging /
+    // deploy-staging / dispatch-redline may still be in flight.
     const stagingRunning = stageState([
+      { name: "staging-gate", status: "in_progress", conclusion: null },
       { name: "publish-staging", status: "in_progress", conclusion: null },
       { name: "deploy-staging", status: "in_progress", conclusion: null },
       { name: "dispatch-redline", status: "queued", conclusion: null },
@@ -1027,6 +1029,7 @@ cat "$STATE/$k.json"`;
 
     // When all stage jobs completed, prod passes.
     const stageDone = stageState([
+      { name: "staging-gate", status: "completed", conclusion: "success" },
       { name: "publish-staging", status: "completed", conclusion: "success" },
       { name: "deploy-staging", status: "completed", conclusion: "success" },
       { name: "dispatch-redline", status: "completed", conclusion: "success" },

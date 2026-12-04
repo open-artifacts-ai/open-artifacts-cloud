@@ -10,9 +10,9 @@
 # also need a green redline-staging.yml run for the same tag (scripts/ci/staging-first-gate.sh). Each env has its own
 # Environment (hosted-staging-deploy, hosted-prod-deploy) holding the
 # same-named secrets (one Cloudflare token, CLOUDFLARE_API_TOKEN); only main
-# may run it. The constants are main's .github/hosted/<env>.json and the
-# resource ids are looked up by name in the run. The code deployed is the
-# tag's, never the branch's. verify_only deploys and sets nothing: it reads the
+# may run it. The constants are the tag's .github/hosted/<env>.json and the
+# resource ids are looked up by name in the run. Everything the deploy job
+# runs is the tag's, never the branch's (cloud #727). verify_only deploys and sets nothing: it reads the
 # live Workers back and runs every check, and the zones stay plan only. Every
 # run also reads back the token's own end date and opens an issue 30 days
 # ahead (scripts/ci/deploy-token-expiry.sh). Once a run marks the platform
@@ -99,7 +99,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The release gate, main's own check that the tag may deploy at all (the tag
+  # can't vouch for itself), in a job with no deploy credentials (cloud #727).
+  # It hands the deploy nothing but named outputs: main's two migration locks
+  # as data. The deploy checks out only the tag.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
+      main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/ci/tag-passed-checks.sh
+            /scripts/ci/tag-ci-green.sh
+            /apps/billing/migration-lock.json
+            /apps/platform-db/migration-lock.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The tag passed every earlier check
+        env:
+          DEPLOY_ENV: ${{ inputs.env }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_ENV" in staging | prod) ;; *) echo "env must be staging or prod"; exit 1 ;; esac
+          bash scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"
+          # The deploy does not re-run the Workers' package tests: CI did, on
+          # this exact commit. No green CI push run on main for the tag's
+          # commit, no deploy (unreadable counts as no).
+          bash scripts/ci/tag-ci-green.sh "$TAG"
+      - id: locks
+        name: Hand main's migration locks to the deploy (data only)
+        run: |
+          set -euo pipefail
+          for x in platform:apps/platform-db billing:apps/billing; do
+            f="${x#*:}/migration-lock.json"
+            jq -e '.pins | type == "object"' "$f" > /dev/null
+            echo "main_${x%%:*}_lock=$(base64 -w0 "$f")" >> "$GITHUB_OUTPUT"
+          done
+
   deploy:
+    needs: [gate]
     runs-on: ubuntu-latest
     environment: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
     env:
@@ -188,27 +233,6 @@ jobs:
           fi
           [ "${#REASON}" -le 500 ] || { echo "reason: 500 characters at most"; exit 1; }
           [[ "$REASON" != *$'\n'* && "$REASON" != *$'\r'* ]] || { echo "reason: one line"; exit 1; }
-      # The gate is main's, like the deploy scripts; it runs before the tag's
-      # code is checked out.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .release-gate
-          sparse-checkout: scripts/ci
-          persist-credentials: false
-      - name: The tag passed every earlier check
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bash .release-gate/scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"
-          # The deploy does not re-run the Workers' package tests: CI did, on
-          # this exact commit. No green CI push run on main for the tag's
-          # commit, no deploy (unreadable counts as no).
-          bash .release-gate/scripts/ci/tag-ci-green.sh "$TAG"
-          rm -rf .release-gate
       - name: Prod runs only from main
         if: ${{ inputs.env == 'prod' }}
         env:
@@ -242,26 +266,20 @@ jobs:
         with:
           exact-tag: ${{ inputs.tag }}
       # Everything this job runs is the tag's own (cloud #727): its scripts,
-      # helpers, locks, migrations and constants, from the overlay above. From
-      # main only this workflow file and main's two migration locks, read as
-      # data by the guard that refuses a tag which edits or drops a migration
-      # main pins.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .main-locks
-          sparse-checkout: |
-            apps/billing/migration-lock.json
-            apps/platform-db/migration-lock.json
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
+      # helpers, locks, migrations and constants, from the overlay above; the
+      # tag is this job's only checkout. From main only this workflow file,
+      # and main's two migration locks as data from the gate job, for the
+      # guard that refuses a tag which edits or drops a migration main pins.
       - name: Keep main's migration locks (data only)
+        env:
+          PLATFORM_LOCK: ${{ needs.gate.outputs.main_platform_lock }}
+          BILLING_LOCK: ${{ needs.gate.outputs.main_billing_lock }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/main-locks"
-          cp .main-locks/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-locks/migration-lock.json"
-          cp .main-locks/apps/billing/migration-lock.json "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
-          rm -rf .main-locks
+          printf '%s' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"
+          printf '%s' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
+          jq -e '.pins | type == "object"' "$RUNNER_TEMP/main-locks/migration-lock.json" "$RUNNER_TEMP/main-locks/billing-migration-lock.json" > /dev/null
       # Staging first, automatic: EVERY prod deploy, whatever its target list
       # (#1412), deploys a tag only after redline-staging.yml passed it (within
       # 7 days; scripts/ci/staging-first-gate.sh states the contract). A

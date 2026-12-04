@@ -26,9 +26,12 @@
 #   so the end of any run it counts may open the gate. The branch is never
 #   trusted: land runs main's checkout and decides from readGate itself;
 # - on dispatch, by hand.
-# It lands every staged pin that passed, whatever started it, so every run in
-# its concurrency group does the same work: a pending run replaced by a newer
-# event loses nothing. Planning and opening are pin-bump.yml, in a group of
+# It lands the newest staged pin and drops every older one (cloud #727),
+# whatever started it, so every run in its concurrency group does the same
+# work: a pending run replaced by a newer event loses nothing. A failed release
+# never parks the next pin: the gate waits only while a release run is queued
+# or in progress, or while the newest one failed and its automatic rerun is
+# still to come (release-gate.ts gateRefusal). Planning and opening are pin-bump.yml, in a group of
 # their own, so a run that only lands never takes a release dispatch's pending
 # slot. A failure is red and keeps one blocker issue "pin-land failed" open
 # (report, below); no timer retries it. Every job runs only on main of this
@@ -77,12 +80,6 @@ jobs:
       actions: read
       checks: read
       statuses: read
-    # What land tells report: whether a pin landed, and a parked release (#709).
-    outputs:
-      landed: ${{ steps.land.outputs.landed }}
-      parked_action: ${{ steps.land.outputs.parked_action }}
-      parked_title: ${{ steps.land.outputs.parked_title }}
-      parked_body: ${{ steps.land.outputs.parked_body }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -97,7 +94,7 @@ jobs:
           app-id: ${{ secrets.PIN_LAND_APP_ID }}
           private-key: ${{ secrets.PIN_LAND_APP_PRIVATE_KEY }}
           permission-contents: write
-      - name: Land every staged pin that CI passed
+      - name: Land the newest staged pin that CI passed
         id: land
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
@@ -134,45 +131,4 @@ jobs:
             fi
           elif [ -n "$open" ]; then
             gh issue close "$open" --repo "$REPO" --comment "Green again: $RUN"
-          fi
-
-  # A pin waiting behind a main pin with no prod deploy (#709): keep one open
-  # blocker while the latest release run failed; close it when a pin lands.
-  # Reporting only: nothing here retries, reruns or dispatches a workflow.
-  parked:
-    needs: [land]
-    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.land.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - name: Keep the parked-release issue in step
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          LANDED: ${{ needs.land.outputs.landed }}
-          PARKED_ACTION: ${{ needs.land.outputs.parked_action }}
-          PARKED_TITLE: ${{ needs.land.outputs.parked_title }}
-          PARKED_BODY: ${{ needs.land.outputs.parked_body }}
-        run: |
-          set -euo pipefail
-          prefix="release parked:"
-          opened=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq "[.[] | select(.title | startswith(\"$prefix\")) | .number][]")
-          if [ "$PARKED_ACTION" = open ]; then
-            if [ -z "$opened" ]; then
-              # The release-failure blocker (hosted-release-alert.yml): the open one, else the newest in any state.
-              rf=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == "hosted-release failed") | .number][0] // empty')
-              [ -n "$rf" ] || rf=$(gh issue list --repo "$REPO" --state all --label blocker --limit 100 --json number,title,createdAt --jq '[.[] | select(.title == "hosted-release failed")] | sort_by(.createdAt) | last | .number // empty')
-              body="$PARKED_BODY"
-              [ -z "$rf" ] || body="$body"$'\n\n'"Release failure: #$rf"
-              labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
-              grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-              gh issue create --repo "$REPO" --title "$PARKED_TITLE" --label blocker --body "$body"$'\n\n'"Seen by: $RUN"
-            fi
-          elif [ "$LANDED" = true ] && [ "$PARKED_ACTION" != keep ]; then
-            for n in $opened; do
-              gh issue close "$n" --repo "$REPO" --comment "A pin landed: $RUN"
-            done
           fi

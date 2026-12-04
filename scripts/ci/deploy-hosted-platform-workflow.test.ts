@@ -28,6 +28,14 @@ const job = w.jobs.deploy;
 const steps: Record<string, any>[] = job.steps;
 const named = (n: string) =>
   steps.find((s) => s.name === n) as Record<string, any>;
+// The release gate's own job (cloud #727): no deploy credentials, main's gate
+// scripts, main's two migration locks handed on as data.
+const gateJob = w.jobs.gate;
+// biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+const gateSteps: Record<string, any>[] = gateJob.steps;
+const gateNamed = (n: string) =>
+  // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+  gateSteps.find((s) => s.name === n) as Record<string, any>;
 
 describe("ALLOW_SIGNUPS", () => {
   it("is set once at job level, for staging only, so every step that reads the signups constant sees it; prod gets none", () => {
@@ -258,34 +266,37 @@ describe("deploy-hosted-platform.yml", () => {
     const outs = steps.filter((s) =>
       String(s.uses).startsWith("actions/checkout@"),
     );
-    expect(outs).toHaveLength(3);
+    // The tag is the deploy's only checkout (#727).
+    expect(outs).toHaveLength(1);
     // The CLOUD tag goes to _cloud; the overlay action puts it on the public
     // tree at the tag's PUBLIC_PIN and refuses anything but exactly the tag.
-    expect(outs[1]?.with).toEqual({
+    expect(outs[0]?.with).toEqual({
       ref: "refs/tags/${{ inputs.tag }}",
       path: "_cloud",
       "persist-credentials": false,
     });
     const overlay =
-      steps[steps.indexOf(outs[1] as Record<string, unknown>) + 1];
+      steps[steps.indexOf(outs[0] as Record<string, unknown>) + 1];
     expect(overlay?.uses).toBe("./_cloud/.github/actions/overlay");
     expect(overlay?.with).toEqual({ "exact-tag": "${{ inputs.tag }}" });
-    // Everything run is the tag's (#727): main only for its two locks, as data.
-    expect(outs[2]?.with).toMatchObject({
-      ref: "${{ github.sha }}",
-      path: ".main-locks",
-      "sparse-checkout":
-        "apps/billing/migration-lock.json\napps/platform-db/migration-lock.json\n",
-      "sparse-checkout-cone-mode": false,
+    // main's two locks arrive as data, outputs of the gate job.
+    expect(job.needs).toEqual(["gate"]);
+    const keep = named("Keep main's migration locks (data only)");
+    expect(keep.env).toEqual({
+      PLATFORM_LOCK: "${{ needs.gate.outputs.main_platform_lock }}",
+      BILLING_LOCK: "${{ needs.gate.outputs.main_billing_lock }}",
     });
-    const keep = named("Keep main's migration locks (data only)").run as string;
-    expect(keep).toContain(
-      'cp .main-locks/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-locks/migration-lock.json"',
+    expect(keep.run).toContain(
+      'printf \'%s\' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"',
     );
-    expect(keep).toContain(
-      'cp .main-locks/apps/billing/migration-lock.json "$RUNNER_TEMP/main-locks/billing-migration-lock.json"',
+    expect(keep.run).toContain(
+      'printf \'%s\' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"',
     );
-    expect(keep).not.toMatch(/scripts\/|wfp\.ts|\.github\/hosted/);
+    expect(keep.run).not.toMatch(/scripts\/|wfp\.ts|\.github\/hosted/);
+    expect(gateJob.outputs).toEqual({
+      main_platform_lock: "${{ steps.locks.outputs.main_platform_lock }}",
+      main_billing_lock: "${{ steps.locks.outputs.main_billing_lock }}",
+    });
     // The broker's Google client pin is the tag's own provision.
     expect(named("Deploy and verify").env.BROKER_PIN_FILE).toBe(
       "${{ github.workspace }}/packages/provision/src/wfp.ts",
@@ -473,16 +484,18 @@ describe("deploy-hosted-platform.yml", () => {
     );
   });
 
-  it("the release gate runs main's script right after the input check, before the tag checkout, for both envs", () => {
-    const gate = named("The tag passed every earlier check");
-    const i = steps.indexOf(gate);
-    expect(steps.indexOf(named("Check the inputs"))).toBe(i - 2);
-    expect(steps[i - 1]?.with).toMatchObject({
+  it("the release gate runs main's scripts in its own job, before the deploy job, for both envs (#727)", () => {
+    // No Environment: the gate holds no deploy credentials.
+    expect(gateJob.environment).toBeUndefined();
+    expect(gateSteps.filter((s) => s.uses)).toHaveLength(1);
+    expect(gateSteps[0]?.with).toEqual({
       ref: "${{ github.sha }}",
-      path: ".release-gate",
-      "sparse-checkout": "scripts/ci",
+      "sparse-checkout":
+        "/scripts/ci/tag-passed-checks.sh\n/scripts/ci/tag-ci-green.sh\n/apps/billing/migration-lock.json\n/apps/platform-db/migration-lock.json\n",
+      "sparse-checkout-cone-mode": false,
       "persist-credentials": false,
     });
+    const gate = gateNamed("The tag passed every earlier check");
     expect(gate.if).toBeUndefined();
     expect(gate.env).toEqual({
       DEPLOY_ENV: "${{ inputs.env }}",
@@ -490,14 +503,9 @@ describe("deploy-hosted-platform.yml", () => {
       GH_TOKEN: "${{ github.token }}",
     });
     expect(gate.run).toContain(
-      'bash .release-gate/scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"',
+      'bash scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"',
     );
-    const tagOut = steps.find(
-      (s) =>
-        String(s.uses).startsWith("actions/checkout@") &&
-        s.with.ref === "refs/tags/${{ inputs.tag }}",
-    );
-    expect(i).toBeLessThan(steps.indexOf(tagOut as Record<string, unknown>));
+    expect(named("The tag passed every earlier check")).toBeUndefined();
   });
 
   it("zones apply (which plans first) in the same job; verify_only stays plan only", () => {
@@ -883,12 +891,10 @@ describe("deploy-hosted-platform.yml", () => {
     expect(text).not.toContain("Build and test the Workers");
     for (const st of steps)
       expect(String(st.run ?? ""), st.name).not.toMatch(/pnpm .*\btest\b/);
-    // The guard is main's copy, in the release gate step, so it runs before the
-    // tag's code is checked out and for every run, verify_only included.
-    const gate = named("The tag passed every earlier check");
-    expect(gate.run).toContain(
-      'bash .release-gate/scripts/ci/tag-ci-green.sh "$TAG"',
-    );
+    // The guard is main's copy, in the gate job's release gate step, so it
+    // runs before the deploy job starts and for every run, verify_only included.
+    const gate = gateNamed("The tag passed every earlier check");
+    expect(gate.run).toContain('bash scripts/ci/tag-ci-green.sh "$TAG"');
     expect(gate.run.indexOf("tag-passed-checks.sh")).toBeLessThan(
       gate.run.indexOf("tag-ci-green.sh"),
     );

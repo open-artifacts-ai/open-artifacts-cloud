@@ -1,7 +1,7 @@
 name: cloud-release-stage
 # Unified staging release workflow (cloud #642, Proposal 2):
 #   hosted-build-and-check -> hosted-sign-{staging,prod} -> hosted-attach-{staging,prod}
-#     -> publish-staging || deploy-staging -> dispatch-redline
+#     -> staging-gate -> publish-staging || deploy-staging -> dispatch-redline
 #
 # Replaces the multi-workflow staging hop chain (hosted-release +
 # staging-release-chain + hosted-publish staging + deploy-hosted-platform
@@ -598,10 +598,58 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Parallel staging R2 publish (fresh checkout + Environment hosted-staging-deploy).
-  publish-staging:
+  # The release gate, main's own check that the tag may release at all (the
+  # tag can't vouch for itself), in a job with no deploy credentials (cloud
+  # #727). It hands the deploy jobs nothing but named outputs: main's two
+  # migration locks as data. The deploy jobs check out only the tag.
+  staging-gate:
     needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod]
     if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    outputs:
+      main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
+      main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
+    steps:
+      - name: Runs only from main
+        env:
+          REF: ${{ github.ref }}
+        run: test "$REF" = refs/heads/main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/ci/tag-passed-checks.sh
+            /scripts/ci/tag-ci-green.sh
+            /apps/billing/migration-lock.json
+            /apps/platform-db/migration-lock.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The tag passed every earlier check
+        env:
+          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/tag-passed-checks.sh staging "$TAG"
+          bash scripts/ci/tag-ci-green.sh "$TAG"
+      - id: locks
+        name: Hand main's migration locks to the deploy (data only)
+        run: |
+          set -euo pipefail
+          for x in platform:apps/platform-db billing:apps/billing; do
+            f="${x#*:}/migration-lock.json"
+            jq -e '.pins | type == "object"' "$f" > /dev/null
+            echo "main_${x%:*}_lock=$(base64 -w0 "$f")" >> "$GITHUB_OUTPUT"
+          done
+
+  # Parallel staging R2 publish (the tag only + Environment hosted-staging-deploy).
+  publish-staging:
+    needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod, staging-gate]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' && needs.staging-gate.result == 'success' }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:
@@ -616,12 +664,15 @@ jobs:
         env:
           REF: ${{ github.ref }}
         run: test "$REF" = refs/heads/main
+      # The tag's own workspace (cloud #727): its scripts, constants and code.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}
           path: _cloud
           persist-credentials: false
       - uses: ./_cloud/.github/actions/overlay
+        with:
+          exact-tag: ${{ needs.hosted-build-and-check.outputs.tag }}
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -630,11 +681,6 @@ jobs:
       - run: pnpm --filter @oa/provision build
       - name: Load the hosted constants
         run: bash scripts/ci/hosted-constants.sh staging .github/hosted
-      - name: Release gate
-        env:
-          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/tag-passed-checks.sh staging "$TAG"
       - name: Write the token files
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -664,10 +710,10 @@ jobs:
           rm -rf "$d"
           test ! -e "$d"
 
-  # Parallel staging Worker deploy (fresh checkout + Environment hosted-staging-deploy).
+  # Parallel staging Worker deploy (the tag only + Environment hosted-staging-deploy).
   deploy-staging:
-    needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod]
-    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' }}
+    needs: [hosted-build-and-check, hosted-attach-staging, hosted-attach-prod, staging-gate]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.hosted-build-and-check.result == 'success' && needs.hosted-attach-staging.result == 'success' && needs.hosted-attach-prod.result == 'success' && needs.staging-gate.result == 'success' }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:
@@ -688,19 +734,37 @@ jobs:
         run: test "$REF" = refs/heads/main
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
-          path: .release-gate
-          sparse-checkout: |
-            scripts/ci
-            .github/hosted
-            .nvmrc
+          ref: refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}
+          path: _cloud
           persist-credentials: false
+      - uses: ./_cloud/.github/actions/overlay
+        with:
+          exact-tag: ${{ needs.hosted-build-and-check.outputs.tag }}
+      # Everything this job runs is the tag's own (cloud #727): its scripts,
+      # helpers, target list, locks, migrations and constants, from the
+      # overlay above; the tag is this job's only checkout. From main only this
+      # workflow file, and main's two migration locks as data from
+      # staging-gate, for the guard that refuses a tag which edits or drops a
+      # migration main pins.
+      - name: Keep main's migration locks (data only)
+        env:
+          PLATFORM_LOCK: ${{ needs.staging-gate.outputs.main_platform_lock }}
+          BILLING_LOCK: ${{ needs.staging-gate.outputs.main_billing_lock }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/main-locks"
+          printf '%s' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"
+          printf '%s' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
+          jq -e '.pins | type == "object"' "$RUNNER_TEMP/main-locks/migration-lock.json" "$RUNNER_TEMP/main-locks/billing-migration-lock.json" > /dev/null
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version-file: .release-gate/.nvmrc
+          node-version-file: .nvmrc
+      # The target list is the tag's own .github/hosted/staging.json (cloud
+      # #727): the same tag deploys the same services, whatever main lists later.
       - id: targets
-        name: Resolve staging targets
-        run: node --experimental-strip-types .release-gate/scripts/ci/cloud-release.ts targets --hosted-file .release-gate/.github/hosted/staging.json
+        name: Resolve staging targets from the tag
+        run: node --experimental-strip-types scripts/ci/cloud-release.ts targets --hosted-file .github/hosted/staging.json
       - name: Check secrets and inputs
         env:
           TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
@@ -721,48 +785,6 @@ jobs:
               [[ "$STRIPE_WEBHOOK_SECRET" =~ ^whsec_[A-Za-z0-9+/=_-]{8,255}$ ]] || { echo "STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_...)"; exit 1; }
               ;;
           esac
-      - name: The tag passed every earlier check
-        env:
-          TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bash .release-gate/scripts/ci/tag-passed-checks.sh staging "$TAG"
-          bash .release-gate/scripts/ci/tag-ci-green.sh "$TAG"
-          rm -rf .release-gate
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}
-          path: _cloud
-          persist-credentials: false
-      - uses: ./_cloud/.github/actions/overlay
-        with:
-          exact-tag: ${{ needs.hosted-build-and-check.outputs.tag }}
-      # Everything this job runs is the tag's own (cloud #727): its scripts,
-      # helpers, locks, migrations and constants, from the overlay above. From
-      # main only this workflow file and main's two migration locks, read as
-      # data by the guard that refuses a tag which edits or drops a migration
-      # main pins.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .main-locks
-          sparse-checkout: |
-            apps/billing/migration-lock.json
-            apps/platform-db/migration-lock.json
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Keep main's migration locks (data only)
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/main-locks"
-          cp .main-locks/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-locks/migration-lock.json"
-          cp .main-locks/apps/billing/migration-lock.json "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
-          rm -rf .main-locks
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
       - name: Build the Workers being deployed
         run: pnpm --filter @oa/provision build
@@ -970,6 +992,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
         run: node --experimental-strip-types scripts/ci/cloud-release.ts dispatch-redline-check --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+      # A dispatched run is a person asking for this release now. Skipping it
+      # because a red-line run for the tag already exists (whatever that run's
+      # result) would end green with nothing gated: say so in red instead
+      # (cloud #727, temporary: the single release run deletes this job).
+      - name: A dispatched release is not skipped for an existing red-line run
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.check.outputs.go != 'true' && startsWith(steps.check.outputs.why, 'redline-staging already exists') }}
+        env:
+          WHY: ${{ steps.check.outputs.why }}
+        run: |
+          echo "::error title=Redline not dispatched::$WHY; this dispatched release gated nothing. Rerun that red-line run's failed jobs instead."
+          exit 1
       - id: app
         name: Mint the dispatch token
         if: steps.check.outputs.go == 'true'

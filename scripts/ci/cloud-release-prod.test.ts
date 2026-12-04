@@ -97,6 +97,31 @@ describe("cloud-release-prod.yml", () => {
     expect(run).toContain("fleet-wake.sh");
   });
 
+  it("the target list is the tag's prod.json, resolved after the tag's checkout; prod-gate hands on only main's locks (#727)", () => {
+    expect(wf.jobs["prod-gate"].outputs).toEqual({
+      tag: "${{ steps.tag.outputs.tag }}",
+      go: "${{ steps.fresh.outputs.go }}",
+      main_platform_lock: "${{ steps.locks.outputs.main_platform_lock }}",
+      main_billing_lock: "${{ steps.locks.outputs.main_billing_lock }}",
+    });
+    expect(runOf("prod-gate")).not.toContain("cloud-release.ts targets");
+    expect(raw).not.toContain("needs.prod-gate.outputs.targets");
+    const steps = stepsOf("publish-and-deploy-prod");
+    const tagAt = steps.findIndex(
+      (s) => s.with?.ref === "refs/tags/${{ needs.prod-gate.outputs.tag }}",
+    );
+    const t = steps.findIndex((s) => s.id === "targets");
+    const check = steps.findIndex((s) => s.name === "Check secrets and inputs");
+    expect(tagAt).toBeGreaterThan(-1);
+    expect(t).toBeGreaterThan(tagAt);
+    expect(check).toBe(t + 1);
+    expect(steps[t]?.run).toBe(
+      "node --experimental-strip-types scripts/ci/cloud-release.ts targets --hosted-file .github/hosted/prod.json",
+    );
+    for (const s of steps.slice(0, t))
+      expect(JSON.stringify(s)).not.toContain("steps.targets");
+  });
+
   it("report delegates to cloud-release.ts report so cancelled and neutral skips are ignored", () => {
     const job = wf.jobs.report;
     expect(job.needs).toEqual(["prod-gate", "publish-and-deploy-prod"]);
