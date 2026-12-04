@@ -788,6 +788,32 @@ describe("deploy-env.sh", () => {
       ]);
     });
 
+    it("attempt 1 promoted three and failed; attempt 2 promotes one and fails: all four roll back, none to the release's own tag", () => {
+      // Live on the tag from attempt 1: billing, inventory and (below) the
+      // failed Worker's neighbours; attempt 2 promotes auth-broker, then
+      // directory-broker fails.
+      const r = recover({
+        failPromote: ["directory-broker"],
+        tags: { billing: TAG, inventory: TAG },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "directory-broker",
+        "inventory",
+        "billing",
+        "auth-broker",
+      ]);
+      const calls = called(r.log, "rollback ");
+      expect(calls).toHaveLength(4);
+      for (const c of calls) {
+        const [, , , id, tag] = c.split(" ");
+        expect(tag, c).not.toBe(TAG);
+        expect(tag, c).toMatch(/^v\d+\.\d+\.\d+$/);
+        expect(id, c).toMatch(/^[0-9a-f-]{36}$/);
+      }
+    });
+
     it("attempt 2: one of those with no positive read is left as is and said; the run still fails", () => {
       const r = recover({
         failPromote: ["billing"],
