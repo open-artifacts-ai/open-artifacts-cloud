@@ -171,13 +171,8 @@ describe("redline-staging.yml", () => {
     );
   });
 
-  it("names each run after its tag, the shape staging-first-gate.sh matches", () => {
+  it("names each run after its tag", () => {
     expect(w["run-name"]).toBe("redline-staging ${{ inputs.tag }}");
-    const gateTest = readFileSync(
-      join(root, "scripts/ci/staging-first-gate.test.ts"),
-      "utf8",
-    );
-    expect(gateTest).toContain("display_title: `redline-staging ${TAG}`");
   });
 
   it("pins every action by SHA and keeps no git credentials", () => {
@@ -2380,23 +2375,6 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     expect(users).toBe(inStep.length);
   });
 
-  it("the gate and the prod release count only runs of redline-staging.yml with event workflow_dispatch", () => {
-    const gate = readFileSync(
-      join(root, "scripts/ci/staging-first-gate.sh"),
-      "utf8",
-    );
-    expect(gate).toContain("actions/workflows/redline-staging.yml/runs?");
-    expect(gate).toContain('.event == "workflow_dispatch"');
-    expect(gate).not.toContain("t19-dry-run");
-    const prod = readFileSync(
-      join(root, "scripts/ci/cloud-release.ts"),
-      "utf8",
-    );
-    expect(prod).toContain("actions/workflows/redline-staging.yml/runs?");
-    expect(prod).toContain("event=workflow_dispatch");
-    expect(prod).not.toContain("t19-dry-run");
-  });
-
   it("the swap step sits in the t19 job only, after the overlay and before install, and runs only when an input is set", () => {
     const i = t19Steps.indexOf(swap);
     const overlay = t19Steps.findIndex((s) =>
@@ -2547,13 +2525,12 @@ describe("t19 gate tier", () => {
       readFileSync(join(root, ".github/workflows/t19-dry-run.yml"), "utf8"),
     );
     expect(dry.jobs.redline.with.t19_full).toBe(true);
-    // The gate and the two v2 release workflows read runs of redline-staging.yml
-    // with event workflow_dispatch: a called nightly run is neither.
+    // The release workflow calls redline-staging.yml and the release gate reads
+    // release.yml's runs only; neither names the nightly or t19_full.
     for (const f of [
-      "scripts/ci/staging-first-gate.sh",
       "scripts/ci/cloud-release.ts",
-      ".github/workflows/cloud-release-stage.yml",
-      ".github/workflows/cloud-release-prod.yml",
+      "scripts/ci/release-gate.ts",
+      ".github/workflows/release.yml",
     ]) {
       const src = readFileSync(join(root, f), "utf8");
       expect(src, f).not.toContain("redline-nightly");

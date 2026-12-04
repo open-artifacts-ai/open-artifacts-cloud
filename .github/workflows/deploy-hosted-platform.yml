@@ -1,36 +1,22 @@
-# Deploys one env's hosted platform Workers (docs/ops/hosted.md) from a stable
-# release tag, by hand or dispatched by a release workflow (#1343, always
-# env prod and every target): the platform D1 migrations, the auth and directory
+# Deploys one env's whole hosted platform from a stable release tag, by hand
+# (docs/ops/hosted.md). The deploy is scripts/ops/deploy-env.sh, the same one
+# the release workflow runs (cloud #729): the platform D1 migrations, the
 # brokers, the provision token's read-back, the provisioner, dispatch, the
-# scheduler, the inventory Worker, the Provisioning API and the
-# zone wiring (DNS, routes, settings: planned, then applied in the same run).
-# No one approves a run: the release gate (scripts/ci/tag-passed-checks.sh)
-# refuses a tag unless every earlier check on it passed, and prod's
-# deploys (every target list, #1412; not verify_only, which deploys nothing)
-# also need a green redline-staging.yml run for the same tag (scripts/ci/staging-first-gate.sh). Each env has its own
-# Environment (hosted-staging-deploy, hosted-prod-deploy) holding the
+# inventory Worker, the Provisioning API, the zone wiring, the scheduler last,
+# then the final check: every Worker reports the tag, the platform is marked
+# verified and the fleet is woken. It ends green only if all of that ran.
+# A release does not use this file; a push to PUBLIC_PIN starts release.yml.
+# No one approves a run: the CI guard (scripts/ci/tag-ci-green.sh) refuses a tag
+# whose commit has no finished green CI run on cloud and public. Each env has
+# its own Environment (hosted-staging-deploy, hosted-prod-deploy) holding the
 # same-named secrets (one Cloudflare token, CLOUDFLARE_API_TOKEN); only main
 # may run it. The constants are the tag's .github/hosted/<env>.json and the
 # resource ids are looked up by name in the run. Everything the deploy job
-# runs is the tag's, never the branch's (cloud #727). verify_only deploys and sets nothing: it reads the
-# live Workers back and runs every check, and the zones stay plan only. Every
-# run also reads back the token's own end date and opens an issue 30 days
-# ahead (scripts/ci/deploy-token-expiry.sh). Once a run marks the platform
-# verified, it wakes the fleet (cloud #264): one message to the env's
-# oa-<p>-fleet-wake queue, the rollout's first event; a wake not sent after
-# its retries fails the run.
-# One version everywhere (#1040): the default is every target, in order. Any
-# other list is break-glass: it needs a reason and opens an issue naming the
-# run (verify_only is a check, so it needs neither). `billing` (the Stripe
-# billing service, #1568) sits between directory-broker and provision-token, on
-# staging (Stripe test mode) and on prod (Stripe live mode, a restricted
-# rk_live_ key). The full list with billing is the one-version list on either
-# env (no reason needed); the default list without it leaves billing on its own
-# tag (the tag read-back checks billing only when the run included it). Every Worker version is
-# tagged with the release (the "workers/tag" annotation), which
-# redline-staging.yml checks before it starts (scripts/ci/platform-tags.sh).
+# runs is the tag's, never the branch's (cloud #727): the tag is its only
+# checkout. The targets are the whole release, with or without billing
+# (one version everywhere, #1040); deploy-env.sh refuses any other list.
 name: deploy-hosted-platform
-run-name: deploy-hosted-platform ${{ inputs.env }} ${{ inputs.tag }}${{ inputs.chain_id && format(' [{0}]', inputs.chain_id) || '' }}
+run-name: deploy-hosted-platform ${{ inputs.env }} ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
@@ -45,50 +31,22 @@ on:
         required: true
         type: string
       targets:
-        description: "Comma-separated, in order: platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler"
+        description: "The whole release, in order, with or without billing"
         required: true
         default: "platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler"
-        type: string
-      reason:
-        description: "Break-glass only: why not every target (required unless targets is the full list or verify_only)"
-        required: false
-        default: ""
-        type: string
-      verify_only:
-        description: "Read back and check only; deploy and set nothing"
-        required: true
-        default: false
-        type: boolean
-      # A release workflow's alone (cloud-release-prod.yml, #1343): once this
-      # run holds the concurrency group, before anything deploys, the tag
-      # must be newer than the release prod's scheduler runs, so a manual
-      # deploy of a newer tag that won the group is never downgraded.
-      require_newer:
-        description: "Release chain only: refuse unless the tag is newer than prod's scheduler"
-        required: false
-        default: false
-        type: boolean
-      # The chain's own id: the run-name carries it, so the chain finds
-      # exactly the run it dispatched (scripts/ci/chain-dispatch.ts).
-      chain_id:
-        description: "Release chain only: the chain run's id, shown in the run name"
-        required: false
-        default: ""
         type: string
     # No workflow_call: a called workflow resolves a secret its caller does
     # not pass to an empty string, even when the job's Environment has it
     # (run 42109047045). A dispatched run reads every secret from its own
     # job's Environment (hosted-<env>-deploy), plus the repo's OA_OWNER_EMAIL.
 
-# The public repo: the release and smoke gates read its releases, its tag
-# commit, its release-please run and its deploy-staging.yml smoke from here;
-# everything hosted (jobs, assets, red-line runs) is this repo's own.
+# The public repo: the CI guard reads its CI run at the pinned commit from
+# here; everything hosted (jobs, assets) is this repo's own.
 env:
   PUBLIC_REPO: open-artifacts-ai/open-artifacts
 
-# actions: read lets the release gate read release-please.yml's run and jobs
-# (and the staging-first gate redline-staging.yml's runs); issues: write lets
-# the token read-back open its expiry issue and a break-glass run its record.
+# actions: read lets the CI guard read ci.yml's runs and jobs; issues: write
+# lets the token read-back open its expiry issue.
 permissions:
   contents: read
   actions: read
@@ -99,10 +57,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The release gate, main's own check that the tag may deploy at all (the tag
+  # The CI guard, main's own check that the tag may deploy at all (the tag
   # can't vouch for itself), in a job with no deploy credentials (cloud #727).
-  # It hands the deploy nothing but named outputs: main's two migration locks
-  # as data. The deploy checks out only the tag.
+  # It hands the deploy nothing but the tag it approved.
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -110,21 +67,16 @@ jobs:
       # The one tag this gate approved: the deploy job checks out and overlays
       # exactly this value (scripts/ci/deploy-from-tag.test.ts).
       tag: ${{ steps.gate.outputs.tag }}
-      main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
-      main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           sparse-checkout: |
-            /scripts/ci/tag-passed-checks.sh
             /scripts/ci/tag-ci-green.sh
-            /apps/billing/migration-lock.json
-            /apps/platform-db/migration-lock.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: gate
-        name: The tag passed every earlier check
+        name: The tag has a green CI run
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           TAG: ${{ inputs.tag }}
@@ -132,134 +84,36 @@ jobs:
         run: |
           set -euo pipefail
           case "$DEPLOY_ENV" in staging | prod) ;; *) echo "env must be staging or prod"; exit 1 ;; esac
-          bash scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"
           # The deploy does not re-run the Workers' package tests: CI did, on
-          # this exact commit. No green CI push run on main for the tag's
-          # commit, no deploy (unreadable counts as no).
+          # this exact commit. No finished green CI run on main for the tag's
+          # commit, no deploy (unreadable counts as no). Nothing waits.
           bash scripts/ci/tag-ci-green.sh "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      - id: locks
-        name: Hand main's migration locks to the deploy (data only)
-        run: |
-          set -euo pipefail
-          for x in platform:apps/platform-db billing:apps/billing; do
-            f="${x#*:}/migration-lock.json"
-            jq -e '.pins | type == "object"' "$f" > /dev/null
-            echo "main_${x%%:*}_lock=$(base64 -w0 "$f")" >> "$GITHUB_OUTPUT"
-          done
 
   deploy:
     needs: [gate]
     runs-on: ubuntu-latest
     environment: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
-    env:
-      # Staging sign-ups are open for the M2 walk (user decision 2026-11-10,
-      # cap 20/day); prod never gets it, so prod's true still refuses. Job
-      # level: every step that reads the signups constant (Deploy and verify,
-      # Scheduler, last) sees it.
-      ALLOW_SIGNUPS: ${{ inputs.env == 'staging' && '1' || '' }}
-      # Prod may deploy SIGNUPS_ENABLED=invite (the private beta, #2096) and
-      # nothing more open: ALLOW_INVITE admits invite only, never true or
-      # test-users. The committed prod.json stays false until it is flipped.
-      ALLOW_INVITE: ${{ inputs.env == 'prod' && '1' || '' }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - name: Check the inputs
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           TAG: ${{ inputs.tag }}
           TARGETS: ${{ inputs.targets }}
-          REASON: ${{ inputs.reason }}
-          VERIFY_ONLY: ${{ inputs.verify_only }}
-          OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-          # Billing's Stripe secrets (#1568): only a run that includes the billing
-          # target holds them (staging: test key; prod: restricted live key); any
-          # other run gets neither, whatever its Environment has.
-          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
-          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
         run: |
           set -euo pipefail
           # Defense in depth: the env is checked here too.
           case "$DEPLOY_ENV" in staging | prod) ;; *) echo "env must be staging or prod"; exit 1 ;; esac
-          # #1084: the scheduler needs the alert address. Refuse here, before
-          # any target runs, so a run never stops halfway through the list.
-          # Logs print the address normalized, and only the exact stored value
-          # is masked, so it must already be in that form.
-          case ",$TARGETS," in
-            *,scheduler,*) [ -n "$OA_OWNER_EMAIL" ] || { echo "OA_OWNER_EMAIL is not set; the scheduler target needs it"; exit 1; } ;;
-          esac
-          # #1568: the billing target needs both Stripe secrets: a test-mode key
-          # on staging, a restricted live key (rk_live_, never sk_live_) on prod.
-          # This check runs before any target, so a run that includes billing
-          # without them (or with the other mode's key) fails here, not after the earlier
-          # targets deployed; verify only reads, so it needs neither. It checks
-          # the secrets only: a tag cut before the billing migration lock was
-          # frozen is refused later, at the billing target (billing-db.ts), after
-          # the targets before it have deployed.
-          case ",$TARGETS," in
-            *,billing,*)
-              if [ "${VERIFY_ONLY:-}" != true ]; then
-                [ -n "$STRIPE_SECRET_KEY" ] || { echo "STRIPE_SECRET_KEY is not set in hosted-$DEPLOY_ENV-deploy; the billing target needs it"; exit 1; }
-                [ -n "$STRIPE_WEBHOOK_SECRET" ] || { echo "STRIPE_WEBHOOK_SECRET is not set in hosted-$DEPLOY_ENV-deploy; the billing target needs it"; exit 1; }
-                if [ "$DEPLOY_ENV" = prod ]; then
-                  [[ "$STRIPE_SECRET_KEY" =~ ^rk_live_[A-Za-z0-9]{8,255}$ ]] || { echo "STRIPE_SECRET_KEY must be a restricted live key (rk_live_) on prod; a test key or sk_live_ is refused"; exit 1; }
-                else
-                  [[ "$STRIPE_SECRET_KEY" =~ ^(sk|rk)_test_[A-Za-z0-9]{8,255}$ ]] || { echo "STRIPE_SECRET_KEY must be a Stripe test-mode key (sk_test_ or rk_test_) on staging; a live key is refused"; exit 1; }
-                fi
-                [[ "$STRIPE_WEBHOOK_SECRET" =~ ^whsec_[A-Za-z0-9+/=_-]{8,255}$ ]] || { echo "STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_...)"; exit 1; }
-              fi ;;
-          esac
-          [[ ! "$OA_OWNER_EMAIL" =~ [[:upper:][:space:]] ]] || { echo "OA_OWNER_EMAIL must be trimmed and lowercase"; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z"; exit 1; }
-          # Known targets only, each once, in dependency order: every bound
-          # target before its binder (design v7 10.2). The scheduler is last
-          # (#1343): nothing binds it, and its tag is the fleet's target, so a
-          # run that stops before the scheduler step never moves the fleet; once
-          # that step's first deploy has run, the fleet follows even if the run
-          # goes red afterwards (#55).
-          order="platform-db auth-broker directory-broker billing provision-token provisioner provisioning dispatch inventory zones scheduler"
-          last=-1
-          seen=""
-          IFS=, read -ra list <<< "$TARGETS"
-          [ "${#list[@]}" -gt 0 ] || { echo "no targets"; exit 1; }
-          for t in "${list[@]}"; do
-            i=0; pos=-1
-            for o in $order; do [ "$o" = "$t" ] && pos=$i; i=$((i + 1)); done
-            [ "$pos" -ge 0 ] || { echo "unknown target: $t"; exit 1; }
-            case " $seen " in *" $t "*) echo "duplicate target: $t"; exit 1 ;; esac
-            [ "$pos" -gt "$last" ] || { echo "targets out of order: $TARGETS"; exit 1; }
-            last=$pos; seen="$seen $t"
-          done
-          # One version everywhere (#1040): fewer targets is break-glass and
-          # needs a reason (the issue step records it); verify_only is a check.
-          REASON="${REASON:-}"
-          if [ "$TARGETS" != "platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler" ] && [ "$TARGETS" != "platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler" ] && [ "${VERIFY_ONLY:-}" != true ]; then
-            [ -n "${REASON//[[:space:]]/}" ] || { echo "targets other than the full list need a reason (break-glass)"; exit 1; }
-          fi
-          [ "${#REASON}" -le 500 ] || { echo "reason: 500 characters at most"; exit 1; }
-          [[ "$REASON" != *$'\n'* && "$REASON" != *$'\r'* ]] || { echo "reason: one line"; exit 1; }
+          # One version everywhere (#1040): the whole release or nothing.
+          # deploy-env.sh checks the secrets each target needs, by name.
+          [ "$TARGETS" = "platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler" ] || [ "$TARGETS" = "platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler" ] || { echo "targets must be the whole release, in order"; exit 1; }
       - name: Prod runs only from main
         if: ${{ inputs.env == 'prod' }}
         env:
           REF: ${{ github.ref }}
         run: test "$REF" = refs/heads/main
-      # A break-glass deploy (fewer than every target) leaves a record: an
-      # issue with the reason, the run and the actor; no secret, no email.
-      - name: Record the break-glass deploy
-        if: ${{ !inputs.verify_only && inputs.targets != 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' && inputs.targets != 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          TARGETS: ${{ inputs.targets }}
-          REASON: ${{ inputs.reason }}
-          ACTOR: ${{ github.actor }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          body="$RUNNER_TEMP/break-glass.md"
-          printf 'Reason: %s\n\nRun: %s\n\nActor: %s\n' "$REASON" "$RUN_URL" "$ACTOR" > "$body"
-          gh issue create --repo "$GITHUB_REPOSITORY" --title "Break-glass platform deploy: $DEPLOY_ENV $TAG $TARGETS" --body-file "$body"
       # The CLOUD tag, overlaid on the public tree at the tag's PUBLIC_PIN.
       # The action refuses a checkout that is not exactly the tag.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -270,336 +124,36 @@ jobs:
       - uses: ./_cloud/.github/actions/overlay
         with:
           exact-tag: ${{ needs.gate.outputs.tag }}
-      # Everything this job runs is the tag's own (cloud #727): its scripts,
-      # helpers, locks, migrations and constants, from the overlay above; the
-      # tag is this job's only checkout. From main only this workflow file,
-      # and main's two migration locks as data from the gate job, for the
-      # guard that refuses a tag which edits or drops a migration main pins.
-      - name: Keep main's migration locks (data only)
-        env:
-          PLATFORM_LOCK: ${{ needs.gate.outputs.main_platform_lock }}
-          BILLING_LOCK: ${{ needs.gate.outputs.main_billing_lock }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/main-locks"
-          printf '%s' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"
-          printf '%s' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
-          jq -e '.pins | type == "object"' "$RUNNER_TEMP/main-locks/migration-lock.json" "$RUNNER_TEMP/main-locks/billing-migration-lock.json" > /dev/null
-      # Staging first, automatic: EVERY prod deploy, whatever its target list
-      # (#1412), deploys a tag only after redline-staging.yml passed it (within
-      # 7 days; scripts/ci/staging-first-gate.sh states the contract). A
-      # verify_only run with a partial list skips the gates: it deploys and sets
-      # nothing (it reads the live Workers back), so it must stay usable to
-      # check prod when the tag has no red-line, e.g. after an incident. A
-      # verify_only run with the FULL list does not skip them (#1229): it can
-      # write the fleet's platform_verified mark below, and a mark is a go for
-      # the rollout, so the same gates stand before it.
-      - name: Staging passed this tag
-        if: ${{ inputs.env == 'prod' && (!inputs.verify_only || (inputs.targets == 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' || inputs.targets == 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler')) }}
-        env:
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/staging-first-gate.sh "$TAG"
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
-      # Build only: the package tests are CI's (tag-ci-green.sh above refuses a
-      # tag whose commit has no green CI run). provisioning's own build runs in
-      # the deploy step, beside the migrations.
-      - name: Build the Workers being deployed
-        run: pnpm --filter @oa/provision build
-      # main's committed constants (account id, email, Google client ids),
-      # and the alert address from the OA_OWNER_EMAIL secret (#1084: never
-      # committed, masked in the log).
-      - name: Load the hosted constants
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-        run: bash scripts/ci/hosted-constants.sh "$DEPLOY_ENV" .github/hosted
-      # Before any Cloudflare read or write: the token must be the one pinned
-      # as deploy_token_id in <env>.json (the Environment's, not a repo-level
-      # fallback), and active.
-      - name: The deploy token is the Environment's
-        id: token_identity
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash scripts/ci/deploy-token-identity.sh "$DEPLOY_ENV" .github/hosted
-      # The release chain (#1343) re-checks here, holding the concurrency
-      # group and before anything deploys: prod's scheduler (the fleet's
-      # target) must run an older release than the tag.
-      - name: The tag is newer than prod's
-        if: ${{ inputs.require_newer }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          [ "$DEPLOY_ENV" = prod ] || { echo "require_newer is for prod only"; exit 1; }
-          current="$(bash scripts/ci/worker-tag.sh prod scheduler)"
-          node --experimental-strip-types scripts/ci/require-newer.ts --tag "$TAG" --current "$current"
-      # The D1 and KV ids, the sending zone's tag and the Secrets Store id, by
-      # exact name on the account (exactly one each); only for the targets
-      # that use them (the store for provision-token and provisioner only).
-      - name: Resolve the resource ids
-        if: ${{ contains(format(',{0},', inputs.targets), ',platform-db,') || contains(format(',{0},', inputs.targets), ',auth-broker,') || contains(format(',{0},', inputs.targets), ',billing,') || contains(format(',{0},', inputs.targets), ',directory-broker,') || contains(format(',{0},', inputs.targets), ',provision-token,') || contains(format(',{0},', inputs.targets), ',provisioner,') || contains(format(',{0},', inputs.targets), ',dispatch,') || contains(format(',{0},', inputs.targets), ',scheduler,') || contains(format(',{0},', inputs.targets), ',inventory,') || contains(format(',{0},', inputs.targets), ',provisioning,') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TARGETS: ${{ inputs.targets }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash scripts/ci/hosted-resource-ids.sh "$DEPLOY_ENV"
-      # Read-only (GETs), before any target deploys, verify_only too (#967):
-      # each sender's domain in <env>.json must be onboarded in Email Sending.
-      - name: The senders' domain is onboarded in Email Sending
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HOSTED_DIR: ${{ github.workspace }}/.github/hosted
-        run: bash scripts/ci/provapi-token-verify.sh "$DEPLOY_ENV" sending
+      # Everything this job runs is the tag's own (cloud #727): its scripts,
+      # helpers, locks, migrations and constants, from the overlay above; the
+      # tag is this job's only checkout. The deploy, the zones, the scheduler
+      # last and the final check are one script, run to its end.
       - id: deploy
         name: Deploy and verify
         env:
           DEPLOY_ENV: ${{ inputs.env }}
-          DEPLOY_ENVIRONMENT: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
+          DEPLOY_TAG: ${{ needs.gate.outputs.tag }}
           TARGETS: ${{ inputs.targets }}
-          VERIFY_ONLY: ${{ inputs.verify_only && '1' || '' }}
-          # Every Worker version is tagged with the release (workers/tag).
-          DEPLOY_TAG: ${{ inputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_DIRECTORY_CLIENT_SECRET: ${{ secrets.GOOGLE_DIRECTORY_CLIENT_SECRET }}
           # The admin allowlist, `email:sub,...` (#1007): only the provisioning
           # target reads it, and refuses without it.
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
-          BROKER_PIN_FILE: ${{ github.workspace }}/packages/provision/src/wfp.ts
-          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/migration-lock.json
-          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/billing-migration-lock.json
+          FLEET_SMOKE_TOKEN: ${{ secrets.FLEET_SMOKE_TOKEN }}
+          FLEET_SMOKE_SHARE_TO: ${{ secrets.FLEET_SMOKE_SHARE_TO }}
           # The OIDC principal's repository (inventory, staging's provisioning);
           # GITHUB_REPOSITORY (owner/repo) is the runner's own.
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GH_TOKEN: ${{ github.token }}
           # Billing's Stripe secrets (#1568): only a run that includes the
-          # billing target holds them; the target refuses without them and puts
-          # them on the env's billing Worker alone.
+          # billing target holds them.
           STRIPE_SECRET_KEY: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
           STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
-        run: |
-          set -euo pipefail
-          # Each target starts as soon as every target it needs has succeeded
-          # (scripts/ops/deploy-waves.sh holds the dependencies), with its own
-          # log, shown under its own group when it finishes. Every target keeps
-          # its read-back and verify steps. On the first failure nothing new
-          # starts; the targets already deploying finish, and the run fails.
-          # provisioning's build runs first, beside platform-db and
-          # provision-token: it needs no deploy, and every target that bundles
-          # workspace code waits for it. verify_only builds nothing, as before.
-          args=("$TARGETS")
-          case ",$TARGETS," in *,provisioning,*) [ -n "$VERIFY_ONLY" ] || args+=(build) ;; esac
-          plan="$(bash scripts/ops/deploy-waves.sh "${args[@]}")"
-          logs="$(mktemp -d)"
-          # A cancel or timeout mid-run still shows each running target's
-          # buffered log (under its own group), whatever the exit.
-          dump_logs() {
-            local f t
-            for f in "$logs"/*.log; do
-              [ -e "$f" ] || continue
-              t="$(basename "$f" .log)"
-              [ -e "$logs/$t.shown" ] && continue
-              touch "$logs/$t.shown"
-              echo "::group::$DEPLOY_ENV $t (unfinished)"
-              cat "$f"
-              echo "::endgroup::"
-            done
-          }
-          trap dump_logs EXIT
-          trap 'exit 143' TERM INT
-          # A finished target writes "<target> <exit code>" to this fifo; the
-          # loop below blocks on it (no polling).
-          mkfifo "$logs/done"
-          exec 3<> "$logs/done"
-          T=()
-          N=()
-          S=()
-          B=()
-          while read -r t rest; do
-            # Zones and the scheduler have steps of their own, after this one.
-            case "$t" in zones | scheduler) continue ;; esac
-            T+=("$t")
-            N+=("$rest")
-            S+=("")
-            B+=(0)
-          done <<< "$plan"
-          state_of() {
-            local i
-            for i in "${!T[@]}"; do
-              [ "${T[$i]}" = "$1" ] && { echo "${S[$i]}"; return 0; }
-            done
-            echo unknown
-          }
-          start() {
-            local t="${T[$1]}"
-            S[$1]=running
-            B[$1]=$SECONDS
-            {
-              rc=0
-              if [ "$t" = provisioning-build ]; then
-                pnpm --filter "@oa/provisioning..." build > "$logs/$t.log" 2>&1 3>&- || rc=$?
-              else
-                bash scripts/ops/deploy-hosted-platform.sh "$DEPLOY_ENV" "$t" > "$logs/$t.log" 2>&1 3>&- || rc=$?
-              fi
-              echo "$t $rc" >&3
-            } &
-          }
-          running=0
-          failed=""
-          while :; do
-            if [ -z "$failed" ]; then
-              for i in "${!T[@]}"; do
-                [ -z "${S[$i]}" ] || continue
-                go=1
-                read -ra ns <<< "${N[$i]}"
-                for n in ${ns[@]+"${ns[@]}"}; do
-                  [ "$(state_of "$n")" = ok ] || go=""
-                done
-                [ -n "$go" ] || continue
-                start "$i"
-                running=$((running + 1))
-              done
-            fi
-            [ "$running" -gt 0 ] || break
-            read -r t rc <&3
-            running=$((running - 1))
-            for i in "${!T[@]}"; do [ "${T[$i]}" = "$t" ] && break; done
-            touch "$logs/$t.shown"
-            echo "::group::$DEPLOY_ENV $t ($((SECONDS - B[i])) s)"
-            cat "$logs/$t.log"
-            echo "::endgroup::"
-            if [ "$rc" -eq 0 ]; then
-              S[i]=ok
-              # provisioning skips its own build (deploy-hosted-platform.sh).
-              [ "$t" != provisioning-build ] || export PROVISIONING_BUILT=1
-            else
-              S[i]=failed
-              echo "::error::$DEPLOY_ENV $t failed (exit $rc)"
-              failed="$failed $t"
-            fi
-          done
-          left=""
-          for i in "${!T[@]}"; do [ -n "${S[$i]}" ] || left="$left ${T[$i]}"; done
-          [ -z "$failed" ] || { echo "failed:$failed; not started:${left:- none}"; exit 1; }
-          [ -z "$left" ] || { echo "never started (a need is missing):$left"; exit 1; }
-      # After every target above passed, so a route never sends traffic to a
-      # Worker before its new release is ready (dispatch, both brokers,
-      # provisioning and billing are its targets). apply plans first (the same
-      # reads and refusals as plan, hosted-zones.sh), refuses anything outside
-      # its fixed set and reads every change back; verify_only stays plan only.
-      # Both go to the job summary.
-      - name: Zones
-        if: ${{ contains(format(',{0},', inputs.targets), ',zones,') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          VERIFY_ONLY: ${{ inputs.verify_only && '1' || '' }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -n "$VERIFY_ONLY" ]; then
-            bash scripts/ops/hosted-zones.sh "$DEPLOY_ENV" plan
-          else
-            bash scripts/ops/hosted-zones.sh "$DEPLOY_ENV" apply
-          fi
-      # The scheduler, last (#1343): its tag is the fleet's target, so it moves
-      # only once every other target, the zones included, has succeeded. The
-      # canary smoke's two secrets (#1343) reach this step, and so only the
-      # scheduler: the Environment's, put on oa-<p>-scheduler when set.
-      - id: scheduler
-        name: Scheduler, last
-        if: ${{ contains(format(',{0},', inputs.targets), ',scheduler,') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          DEPLOY_ENVIRONMENT: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
-          VERIFY_ONLY: ${{ inputs.verify_only && '1' || '' }}
-          DEPLOY_TAG: ${{ inputs.tag }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          FLEET_SMOKE_TOKEN: ${{ secrets.FLEET_SMOKE_TOKEN }}
-          FLEET_SMOKE_SHARE_TO: ${{ secrets.FLEET_SMOKE_SHARE_TO }}
-        run: bash scripts/ops/deploy-hosted-platform.sh "$DEPLOY_ENV" scheduler
-      # One version everywhere (#1040, #1064): read every Worker's
-      # "workers/tag" back after a full-list run, on prod as on staging. A
-      # break-glass run (fewer targets) leaves the others on their own tag,
-      # so it is not checked here.
-      # It also runs when the deploy or the scheduler step failed (#55): the
-      # scheduler's tag is the fleet's target, so a red run must say whether it
-      # moved. Only after a deploy step ran, never after an earlier gate failed
-      # or the run was cancelled.
-      - id: platform_tags
-        name: Every platform Worker runs the tag
-        if: ${{ !cancelled() && (steps.deploy.outcome != 'skipped' || steps.scheduler.outcome != 'skipped') && (inputs.targets == 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' || inputs.targets == 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          # Staging's full list with billing: its Worker is read back too.
-          PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', inputs.targets), ',billing,') && '1' || '' }}
-        run: bash scripts/ci/platform-tags.sh "$DEPLOY_ENV" "$TAG"
-      # The fleet's gate (#1229): only once every step above succeeded, the
-      # scheduler's included, and the read-back passed, the platform D1 gets
-      # platform_verified:<version>. The scheduler's fleet duty starts no job
-      # for a target without it. A verify_only run with the FULL list marks too
-      # (it deploys nothing, but its read-back proved the Workers serve the tag,
-      # so it is how a stalled version is recovered); on prod it first passed
-      # the two staging gates above, and a failed gate means no mark. A partial
-      # verify_only run is ungated and never marks (the full-list condition).
-      - id: mark_verified
-        name: Mark the platform verified
-        if: ${{ success() && steps.platform_tags.outcome == 'success' && (inputs.targets == 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' || inputs.targets == 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: node --experimental-strip-types --no-warnings scripts/ops/platform-db.ts mark-verified "$DEPLOY_ENV" "$TAG"
-      # The fleet wake (cloud #264), only for a tag whose scheduler consumes
-      # the env's oa-<p>-fleet-wake (an older tag, a recovery deploy say,
-      # skips the wake and the wait with one log line; the tick moves it).
-      # Once the mark is written, one message to
-      # the env's oa-<p>-fleet-wake queue: the rollout's first event (each
-      # ManageInstall job's end is the next). A wake not sent fails this step
-      # and the run (the script retries a failed listing or post with a
-      # backoff first; the Prover's #492 finding: a 503 must not exit 0), so
-      # the run's own rerun sends it. Main's copy, like the others.
-      - id: wake_capable
-        name: The tag's scheduler takes the fleet wake
-        if: ${{ success() && steps.mark_verified.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-        run: bash scripts/ci/fleet-wake-capable.sh "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
-      - name: Wake the fleet
-        if: ${{ success() && steps.mark_verified.outcome == 'success' && steps.wake_capable.outputs.capable == 'true' }}
-        timeout-minutes: 3
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash scripts/ci/fleet-wake.sh "$DEPLOY_ENV" "$TAG"
-      # A break-glass run (a partial list that deployed something) clears every
-      # platform_verified mark, whatever its outcome: the platform is no longer
-      # known to be one verified release, so the fleet holds until a full green
-      # run marks it again. verify_only deploys nothing and never clears.
-      - name: Clear the platform verified marks (break-glass)
-        if: ${{ !cancelled() && !inputs.verify_only && inputs.targets != 'zones' && (steps.deploy.outcome != 'skipped' || steps.scheduler.outcome != 'skipped') && !(inputs.targets == 'platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler' || inputs.targets == 'platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler') }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: node --experimental-strip-types --no-warnings scripts/ops/platform-db.ts unmark-verified "$DEPLOY_ENV"
-      # The token's own end date (provision's checkToken never sees it): an
-      # issue naming only the secret, 30 days ahead.
-      - name: The deploy token's expiry
-        if: ${{ !cancelled() && steps.token_identity.outcome == 'success' }}
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/deploy-token-expiry.sh "$DEPLOY_ENV"
+        run: bash scripts/ops/deploy-env.sh "$DEPLOY_ENV"

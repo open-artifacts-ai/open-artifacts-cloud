@@ -8,7 +8,7 @@
 # tag's sha. Red stays red until main moves (#729), then, like a green one, a main that moved
 # meanwhile gets the same blobs on its head, pushed to the branch for CI to run
 # again, unless it moved on a lockfile-sensitive path (the branch is dropped,
-# the run goes red, which files the blocker issue, and the next plan
+# the run goes red, which release-watch.yml reports, and the next plan
 # regenerates). land waits while the release pipeline gate is shut,
 # so a direct bump lands no sooner than an armed PR would.
 # land writes with its own App, never the release App: its id and key are the
@@ -35,11 +35,11 @@
 # or in progress, or while the newest one failed and its automatic rerun is
 # still to come (release-gate.ts gateRefusal). Planning and opening are pin-bump.yml, in a group of
 # their own, so a run that only lands never takes a release dispatch's pending
-# slot. A failure is red and keeps one blocker issue "pin-land failed" open
-# (report, below); no timer retries it. Every job runs only on main of this
-# repo, never on a fork. An event no job takes (CI on any branch but
-# pin-land/*, or a workflow_run outside direct mode) runs nothing, report included, so it never closes the
-# blocker issue.
+# slot. A failure is red; release-watch.yml keeps one issue "pin failed:
+# pin-land" open for it and closes it on a green run. No timer retries it.
+# Every job runs only on main of this repo, never on a fork. An event no job
+# takes (CI on any branch but pin-land/*, or a workflow_run outside direct
+# mode) runs nothing.
 name: pin-land
 
 on:
@@ -51,10 +51,8 @@ on:
     workflows:
       [
         CI,
+        release,
         deploy-hosted-platform,
-        redline-staging,
-        cloud-release-stage,
-        cloud-release-prod,
       ]
     types: [completed]
 
@@ -103,34 +101,3 @@ jobs:
           READ_TOKEN: ${{ github.token }}
           LAND_BOT: ${{ steps.app.outputs.app-slug }}[bot]
         run: node --experimental-strip-types scripts/ci/pin-bump.ts land --repo "$GITHUB_REPOSITORY"
-
-  report:
-    needs: [land]
-    # Only when land ran: an event no job took reports nothing.
-    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.land.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - name: Keep the blocker issue in step
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RESULT: ${{ (needs.land.result == 'failure' || needs.land.result == 'cancelled') && 'failure' || 'success' }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          title="pin-land failed"
-          open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\") | .number][0] // empty")
-          if [ "$RESULT" = failure ]; then
-            if [ -n "$open" ]; then
-              gh issue comment "$open" --repo "$REPO" --body "Failed again: $RUN"
-            else
-              labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
-              grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-              gh issue create --repo "$REPO" --title "$title" --label blocker --body "The pin-land workflow failed: $RUN"
-            fi
-          elif [ -n "$open" ]; then
-            gh issue close "$open" --repo "$REPO" --comment "Green again: $RUN"
-          fi

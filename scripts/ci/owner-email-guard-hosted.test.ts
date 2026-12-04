@@ -28,43 +28,43 @@ const bash = (script: string, env: Record<string, string>) => {
 const BAD = ["Me@Test.Invalid", " me@test.invalid", "me@test.invalid\n"];
 
 describe("deploy-hosted-platform.yml refuses before any target runs", () => {
-  const steps = jobSteps("deploy-hosted-platform.yml", "deploy");
-  const check = steps[0] as Step;
+  const deploy = jobSteps("deploy-hosted-platform.yml", "deploy").find(
+    (s) => s.id === "deploy",
+  ) as Step;
   const FULL =
     "platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler";
-  const run = (TARGETS: string, OA_OWNER_EMAIL: string) =>
-    bash(check.run, {
-      DEPLOY_ENV: "prod",
-      TAG: "v1.2.3",
-      TARGETS,
-      REASON: TARGETS === FULL ? "" : "a reason",
-      VERIFY_ONLY: "false",
-      OA_OWNER_EMAIL,
+  // deploy-env.sh checks its inputs first, before it builds or reads anything.
+  const run = (OA_OWNER_EMAIL: string) =>
+    spawnSync("bash", [join(root, "scripts/ops/deploy-env.sh"), "prod"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        TARGETS: FULL,
+        DEPLOY_TAG: "v1.2.3",
+        CLOUDFLARE_API_TOKEN: "t",
+        GOOGLE_CLIENT_SECRET: "g",
+        GOOGLE_DIRECTORY_CLIENT_SECRET: "g",
+        ADMIN_IDENTITIES: "a@b.invalid:1",
+        OA_OWNER_EMAIL,
+      },
     });
+  const out = (r: ReturnType<typeof run>) => `${r.stdout}${r.stderr}`;
 
-  it("is the job's first step", () => {
-    expect(check.name).toBe("Check the inputs");
-    expect(check.env.OA_OWNER_EMAIL).toBe(SECRET);
+  it("the one deploy step hands the secret to deploy-env.sh", () => {
+    expect(deploy.env.OA_OWNER_EMAIL).toBe(SECRET);
+    expect(deploy.run).toContain("scripts/ops/deploy-env.sh");
   });
-  it("unset: refused when the targets include the scheduler", () => {
-    for (const t of [FULL, "scheduler"]) {
-      const r = run(t, "");
-      expect(r.code, t).toBe(1);
-      expect(r.out).toContain("OA_OWNER_EMAIL is not set");
-    }
+  it("unset: refused, naming the input", () => {
+    const r = run("");
+    expect(r.status).toBe(1);
+    expect(out(r)).toContain("OA_OWNER_EMAIL is not set");
   });
-  it("unset: fine for targets without the scheduler", () => {
-    expect(run("dispatch", "").code).toBe(0);
-  });
-  it("set and normalized: passes", () => {
-    expect(run(FULL, "me@test.invalid").code).toBe(0);
-  });
-  it("unnormalized: refused for any target, without printing it", () => {
+  it("unnormalized: refused, without printing it", () => {
     for (const v of BAD) {
-      const r = run("dispatch", v);
-      expect(r.code, JSON.stringify(v)).toBe(1);
-      expect(r.out).toContain("must be trimmed and lowercase");
-      expect(r.out).not.toContain("test.invalid");
+      const r = run(v);
+      expect(r.status, JSON.stringify(v)).toBe(1);
+      expect(out(r)).toContain("must be trimmed and lowercase");
+      expect(out(r)).not.toContain("test.invalid");
     }
   });
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One env's whole platform deploy, from one commit (cloud #729). It replaces
-# the three inline copies of one loop (cloud-release-stage.yml's deploy-staging,
-# cloud-release-prod.yml's publish-and-deploy-prod, deploy-hosted-platform.yml).
+# the three inline copies of one loop (the old stage and prod release
+# workflows and deploy-hosted-platform.yml, which now call this one).
 # Every script it runs is this commit's own: the constants, the migration locks
 # (MAIN_MIGRATION_LOCK, MAIN_BILLING_MIGRATION_LOCK) and the broker pin
 # (BROKER_PIN_FILE, packages/provision/src/wfp.ts) are the files beside this

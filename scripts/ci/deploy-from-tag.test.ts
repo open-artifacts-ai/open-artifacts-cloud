@@ -8,21 +8,16 @@ import { parse } from "yaml";
 // cloud #727 (after #725): a job that deploys or publishes a release runs
 // everything from the tag it releases: scripts, helpers, the target list,
 // constants, locks, migrations and code. Its only checkout is the tag. What it
-// takes from main arrives as named outputs of a job that holds no deploy
-// credentials: the tag, the go, and main's two migration locks as data (the
-// guard that refuses a tag which edits or drops a migration main pins). The
-// release gate, main's own check that the tag may release at all, runs in
-// that other job, so none of its files can reach a deploy. Only the workflow
-// file itself is main's (closed by the single release run, PR 3 of the plan
-// on cloud #729).
+// takes from main arrives as the named output of a job that holds no deploy
+// credentials: the tag. The CI guard, main's own check that the tag may
+// release at all, runs in that other job, so none of its files can reach a
+// deploy. Only the workflow file itself is main's. The release run
+// (release.yml, cloud #729) is no part of this rule: it checks out its own
+// commit in every job, which release-workflow.test.ts holds.
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const DIR = join(root, ".github/workflows");
-/** The workflows that release a tag to an env. */
-const RELEASE = [
-  "cloud-release-stage.yml",
-  "cloud-release-prod.yml",
-  "deploy-hosted-platform.yml",
-];
+/** The workflows that release a tag to an env by hand. */
+const RELEASE = ["deploy-hosted-platform.yml"];
 /** Actions a releasing job may use besides the tag checkout. */
 const USES = [
   "actions/checkout@",
@@ -31,7 +26,7 @@ const USES = [
   "actions/setup-node@",
 ];
 /** Outputs of other jobs a releasing job may read. */
-const OUTPUTS = ["tag", "go", "main_platform_lock", "main_billing_lock"];
+const OUTPUTS = ["tag"];
 /** Ways a step can read a file that is not the tag's, wherever it lands. */
 const READS = [
   /\bgit\s+(?:-C\s+\S+\s+)?(?:fetch|show|checkout|switch|restore|worktree|archive|cat-file|clone)\b/,
@@ -62,8 +57,6 @@ type Job = {
  * else: not an input, an env, another job's tag or a literal.
  */
 const GATE_OF: Record<string, string> = {
-  "cloud-release-stage.yml": "staging-gate",
-  "cloud-release-prod.yml": "prod-gate",
   "deploy-hosted-platform.yml": "gate",
 };
 
@@ -150,11 +143,6 @@ const OVERLAY: Step = {
 const cleanSteps: Step[] = [
   TAG_CHECKOUT,
   OVERLAY,
-  {
-    name: "Keep main's migration locks (data only)",
-    env: { LOCK: "${{ needs.gate.outputs.main_billing_lock }}" },
-    run: 'printf %s "$LOCK" | base64 -d > "$RUNNER_TEMP/l.json"',
-  },
   { run: "bash scripts/ci/hosted-constants.sh staging .github/hosted" },
 ];
 const clean: Job = {
@@ -172,14 +160,7 @@ describe("a releasing job reads only the tag (#727)", () => {
     const ids = RELEASE.flatMap((f) =>
       releasingJobs(load(f)).map(([n]) => `${f}#${n}`),
     );
-    expect(ids.sort()).toEqual(
-      [
-        "cloud-release-prod.yml#publish-and-deploy-prod",
-        "cloud-release-stage.yml#deploy-staging",
-        "cloud-release-stage.yml#publish-staging",
-        "deploy-hosted-platform.yml#deploy",
-      ].sort(),
-    );
+    expect(ids.sort()).toEqual(["deploy-hosted-platform.yml#deploy"].sort());
   });
 
   it("every one of them reads only the tag its workflow's gate approved", () => {

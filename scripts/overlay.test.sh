@@ -398,15 +398,15 @@ mkcloud "$T/e1" "$T/ebd"
 mkdir -p "$T/ebd/.github/ISSUE_TEMPLATE"; echo 'name: Blocker' > "$T/ebd/.github/ISSUE_TEMPLATE/blocker.yml"
 expect_exit "a blocker.yml that public lacks fails" 1 "$T/ebd/scripts/equivalence.sh" "$T/e1" "$T/ebd"
 
-# hosted-release.yml is this repo's own workflow (C3): public has none, so it is
-# an allowlisted extra. Any other new workflow still fails.
+# pin-land.yml is this repo's own workflow: public has none, so it is an
+# allowlisted extra. Any other new workflow still fails.
 mkdir -p "$T/ec1/.github/workflows"
-echo 'name: hosted-release' > "$T/ec1/.github/workflows/hosted-release.yml"
-expect_exit "this repo's hosted-release.yml is an allowed extra" 0 "$T/ec1/scripts/equivalence.sh" "$T/e1" "$T/ec1"
+echo 'name: pin-land' > "$T/ec1/.github/workflows/pin-land.yml"
+expect_exit "this repo's pin-land.yml is an allowed extra" 0 "$T/ec1/scripts/equivalence.sh" "$T/e1" "$T/ec1"
 echo 'name: other' > "$T/ec1/.github/workflows/other.yml"
 expect_exit "another new workflow fails" 1 "$T/ec1/scripts/equivalence.sh" "$T/e1" "$T/ec1"
 check "the other workflow is named" grep -q 'other.yml (only in overlay (extra))' "$T/out"
-rm "$T/ec1/.github/workflows/other.yml" "$T/ec1/.github/workflows/hosted-release.yml"
+rm "$T/ec1/.github/workflows/other.yml" "$T/ec1/.github/workflows/pin-land.yml"
 
 # CLOUD owns the private paths: edits, deletions and additions inside them pass.
 rm "$T/ec1/apps/hosted/src/index.ts"
