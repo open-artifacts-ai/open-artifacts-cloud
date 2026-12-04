@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   assertNoHookBindings,
@@ -54,6 +55,55 @@ const res = (o: Partial<ResourceMetaInput> = {}): ResourceMetaInput => ({
 const text = (b: Binding[], name: string) =>
   b.find((x) => x.name === name && x.type === "plain_text")?.text;
 
+// Recall by meaning (public #3857): the template's optional Workers AI and
+// Vectorize bindings. Hosted excludes both (cloud #744, Leo's later call).
+const RECALL = ["ai", "vectorize"];
+
+describe("recall by meaning stays off on hosted (cloud #744)", () => {
+  it("ai and vectorize are explicitly excluded, with the issue in the reason", () => {
+    for (const k of RECALL) {
+      expect(TEMPLATE_BINDINGS_EXCLUDED[k], k).toContain("cloud#744");
+      expect(TEMPLATE_BINDINGS_EXCLUDED[k], k).toContain("keyword search");
+    }
+  });
+
+  it("a template with the recall bindings uploads neither, and no ai or vectorize binding type", () => {
+    const withRecall = {
+      ...tpl,
+      ai: { binding: "AI" },
+      vectorize: [{ binding: "RECALL_INDEX", index_name: "{{RECALL_INDEX}}" }],
+    };
+    const m = userWorkerMetadata(inst(), res({ template: withRecall }));
+    const names = m.bindings.map((b) => b.name);
+    expect(names).not.toContain("AI");
+    expect(names).not.toContain("RECALL_INDEX");
+    for (const b of m.bindings)
+      expect(["ai", "vectorize"], b.name).not.toContain(b.type);
+  });
+
+  it("the pinned server reads neither binding, so its absence is safe (re-checked on every pin)", async () => {
+    // A later pin that starts reading env.AI or env.RECALL_INDEX must show it
+    // treats them as optional before hosted keeps excluding them.
+    const { execFileSync } = await import("node:child_process");
+    const src = fileURLToPath(
+      new URL("../../../apps/server/src", import.meta.url),
+    );
+    const hits = (() => {
+      try {
+        return execFileSync(
+          "grep",
+          ["-rnE", "\\bRECALL_INDEX\\b|\\benv\\.AI\\b|\\bAI\\??:", src],
+          { encoding: "utf8" },
+        );
+      } catch (e) {
+        if ((e as { status?: number }).status === 1) return "";
+        throw e;
+      }
+    })();
+    expect(hits).toBe("");
+  });
+});
+
 describe("userWorkerMetadata", () => {
   it("every template binding and var is mapped or explicitly excluded", () => {
     const m = userWorkerMetadata(inst(), res({ template: tpl }));
@@ -79,7 +129,9 @@ describe("userWorkerMetadata", () => {
     for (const n of have) expect(/hook/i.test(n), n).toBe(false);
     for (const n of Object.keys(TEMPLATE_BINDINGS_EXCLUDED)) {
       expect(have.has(n), `${n} must not be uploaded`).toBe(false);
-      if (!["ANALYTICS_TOKEN", "ACCESS_CLIENT_SECRET"].includes(n))
+      // ai and vectorize (public #3857) are in templates from v0.334.0 on;
+      // an older pin's template has neither.
+      if (!["ANALYTICS_TOKEN", "ACCESS_CLIENT_SECRET", ...RECALL].includes(n))
         expect(Object.keys(tpl).includes(n) || n in tpl.vars, n).toBe(true);
     }
     // top-level template keys are all known
