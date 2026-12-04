@@ -25,6 +25,13 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import {
+  FIXTURE_GUEST_EMAIL,
+  FIXTURE_OWNER_EMAIL,
+  FIXTURE_SHARE_ROLES,
+  fetchLatestOtp,
+  fixtureGuestSession,
+} from "./staging-fixture-session.ts";
+import {
   busNames,
   cleanupFixture,
   type Deps,
@@ -44,6 +51,7 @@ import {
   stopFixtureBus,
   WORKFLOW,
 } from "./staging-test-install.ts";
+import { COOKIE } from "./staging-test-member.ts";
 
 const root = join(import.meta.dirname, "../..");
 const wfText = readFileSync(join(root, ".github/workflows", WORKFLOW), "utf8");
@@ -422,6 +430,7 @@ describe("fixtureRequest", () => {
       },
     });
     const plain = fixtureRequest(["--slug", "t-abc"], "id");
+    if (plain.action !== "create") throw new Error("expected create");
     expect(plain.body).not.toHaveProperty("version");
     expect(plain).toMatchObject({ bus: false });
   });
@@ -436,7 +445,9 @@ describe("fixtureRequest", () => {
   );
 
   it("keeps delete specific to a single fixture", () => {
-    expect(fixtureRequest(["--slug", "t-abc", "--delete"], "id").body).toEqual({
+    const del = fixtureRequest(["--slug", "t-abc", "--delete"], "id");
+    if (del.action !== "delete") throw new Error("expected delete");
+    expect(del.body).toEqual({
       requestId: "id",
       confirmSlug: "t-abc",
     });
@@ -3232,5 +3243,520 @@ describe("fixture --hook comment-email readback (#3564 / #3565)", () => {
       ),
     ).rejects.toThrow();
     expect(noFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("fixture --guest signed-in storageState (#751)", () => {
+  describe("fixtureRequest --guest", () => {
+    it("requires --slug and --artifact and defaults --share-role to viewer", () => {
+      expect(
+        fixtureRequest(
+          ["--slug", "t-g", "--guest", "--artifact", "art-1"],
+          "r",
+        ),
+      ).toEqual({
+        action: "guest",
+        slug: "t-g",
+        host: "t-g.open-artifacts-staging.app",
+        artifactId: "art-1",
+        shareRole: "viewer",
+      });
+      expect(
+        fixtureRequest(
+          [
+            "--slug",
+            "t-g",
+            "--guest",
+            "--artifact=art-1",
+            "--share-role=commenter",
+          ],
+          "r",
+        ),
+      ).toMatchObject({
+        action: "guest",
+        artifactId: "art-1",
+        shareRole: "commenter",
+      });
+      expect(
+        fixtureRequest(
+          [
+            "--guest",
+            "--artifact",
+            "art-1",
+            "--share-role",
+            "editor",
+            "--slug",
+            "t-g",
+          ],
+          "r",
+        ),
+      ).toMatchObject({ action: "guest", shareRole: "editor" });
+      expect(FIXTURE_SHARE_ROLES).toEqual(["viewer", "commenter", "editor"]);
+    });
+
+    it("rejects a missing or empty --artifact and non-t- slugs", () => {
+      expect(() => fixtureRequest(["--slug", "t-g", "--guest"], "r")).toThrow(
+        "--guest requires --artifact",
+      );
+      expect(() =>
+        fixtureRequest(["--slug", "t-g", "--guest", "--artifact", ""], "r"),
+      ).toThrow("--guest requires --artifact");
+      expect(() =>
+        fixtureRequest(["--guest", "--artifact", "art-1"], "r"),
+      ).toThrow("t- staging fixture slug");
+      expect(() =>
+        fixtureRequest(
+          ["--slug", "rl-agents", "--guest", "--artifact", "art-1"],
+          "r",
+        ),
+      ).toThrow("t- staging fixture slug");
+    });
+
+    it("validates --share-role and rejects unknown roles", () => {
+      for (const bad of [
+        [
+          "--slug",
+          "t-g",
+          "--guest",
+          "--artifact",
+          "art-1",
+          "--share-role",
+          "owner",
+        ],
+        [
+          "--slug",
+          "t-g",
+          "--guest",
+          "--artifact",
+          "art-1",
+          "--share-role",
+          "manager",
+        ],
+        ["--slug", "t-g", "--guest", "--artifact", "art-1", "--share-role="],
+        ["--slug", "t-g", "--guest", "--artifact", "art-1", "--share-role", ""],
+      ])
+        expect(() => fixtureRequest(bad, "r"), bad.join(" ")).toThrow(
+          "--share-role expects viewer, commenter, or editor",
+        );
+    });
+
+    it("rejects --guest with any other action flag, duplicate flags, and stray --artifact/--share-role", () => {
+      for (const extra of [
+        ["--delete"],
+        ["--install-id", "iabcdefgh234"],
+        ["--version", "0.301.1"],
+        ["--bus"],
+        ["--bus-as", "person1"],
+        ["--mcp"],
+        ["--people=2"],
+        ["--role", "admin"],
+        ["--no-domains"],
+        ["--hook", "comment-email", "--email", "a@oa-redline-a.fyi"],
+        ["--email", "a@oa-redline-a.fyi"],
+      ]) {
+        expect(() =>
+          fixtureRequest(
+            ["--slug", "t-g", "--guest", "--artifact", "art-1", ...extra],
+            "r",
+          ),
+        ).toThrow();
+      }
+      expect(() =>
+        fixtureRequest(
+          ["--slug", "t-g", "--guest", "--guest", "--artifact", "art-1"],
+          "r",
+        ),
+      ).toThrow("--guest given twice");
+      expect(() =>
+        fixtureRequest(
+          ["--slug", "t-g", "--guest", "--artifact", "a", "--artifact", "b"],
+          "r",
+        ),
+      ).toThrow("--artifact given twice");
+      expect(() =>
+        fixtureRequest(
+          [
+            "--slug",
+            "t-g",
+            "--guest",
+            "--artifact",
+            "art-1",
+            "--share-role",
+            "viewer",
+            "--share-role",
+            "editor",
+          ],
+          "r",
+        ),
+      ).toThrow("--share-role given twice");
+      expect(() =>
+        fixtureRequest(["--slug", "t-g", "--artifact", "art-1"], "r"),
+      ).toThrow("--artifact and --share-role are only valid with --guest");
+      expect(() =>
+        fixtureRequest(["--slug", "t-g", "--share-role", "viewer"], "r"),
+      ).toThrow("--artifact and --share-role are only valid with --guest");
+    });
+  });
+
+  describe("fetchLatestOtp code-request cap", () => {
+    const origin = "https://t-cap.open-artifacts-staging.app";
+    const email = "agent-member+guest@oa-redline-a.fyi";
+    const noCode = (outcome: string) =>
+      new Response(
+        JSON.stringify({
+          error: { code: "not_found", details: { reason: "no_code", outcome } },
+        }),
+        { status: 404 },
+      );
+
+    it("fails at once with a clear message naming the 3-codes/10m cap", async () => {
+      const fetcher = vi.fn(async () => noCode("capped"));
+      await expect(
+        fetchLatestOtp(fetcher, origin, email, "hk-secret"),
+      ).rejects.toThrow("3 codes per email+IP per 10 minutes");
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails at once on a final non-pending outcome without hanging", async () => {
+      const fetcher = vi.fn(async () => noCode("expired"));
+      await expect(
+        fetchLatestOtp(fetcher, origin, email, "hk-secret"),
+      ).rejects.toThrow("no OTP (expired)");
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it("bounded-poll retries pending, then fails clearly when no fresh OTP arrives", async () => {
+      const fetcher = vi.fn(async () => noCode("pending"));
+      await expect(
+        fetchLatestOtp(fetcher, origin, email, "hk-secret"),
+      ).rejects.toThrow("remained pending");
+      expect(fetcher).toHaveBeenCalledTimes(4);
+    });
+
+    it("returns a valid 8-digit code", async () => {
+      const fetcher = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ code: "12345678" }), { status: 200 }),
+      );
+      await expect(
+        fetchLatestOtp(fetcher, origin, email, "hk-secret"),
+      ).resolves.toBe("12345678");
+    });
+  });
+
+  it("fixtureGuestSession shares as owner, signs the guest in, writes a 0600 state, and never writes the hook key", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oa-ti-guest-"));
+    const host = "t-guest.open-artifacts-staging.app";
+    const origin = `https://${host}`;
+    const codes = new Map<string, string>([
+      [FIXTURE_OWNER_EMAIL, "11112222"],
+      [FIXTURE_GUEST_EMAIL, "33334444"],
+    ]);
+    const cookiesByEmail = new Map<string, string>([
+      [FIXTURE_OWNER_EMAIL, "sess-owner"],
+      [FIXTURE_GUEST_EMAIL, "sess-guest"],
+    ]);
+    const identityByCookie = new Map<string, { email: string; role: string }>([
+      ["sess-owner", { email: FIXTURE_OWNER_EMAIL, role: "owner" }],
+      ["sess-guest", { email: FIXTURE_GUEST_EMAIL, role: "guest" }],
+    ]);
+    const shareCalls: { email: string; role: string; cookie: string }[] = [];
+    const otpEmails: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === `${origin}/healthz`)
+          return Response.json({
+            ok: true,
+            testHooks: true,
+            installId: "iguest000123",
+          });
+        if (url === `${origin}/__test/otp/latest`) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            email: string;
+          };
+          otpEmails.push(body.email);
+          return Response.json({ code: codes.get(body.email) });
+        }
+        if (url === `${origin}/api/v1/artifacts/art-1/shares`) {
+          expect(init?.method).toBe("PUT");
+          expect(headers.get("cookie")).toBe(`${COOKIE}=sess-owner`);
+          expect(headers.get("x-oa-request")).toBe("1");
+          expect(headers.get("origin")).toBe(origin);
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            email: string;
+            role: string;
+          };
+          shareCalls.push({
+            email: body.email,
+            role: body.role,
+            cookie: headers.get("cookie") ?? "",
+          });
+          return Response.json({
+            email: body.email,
+            role: body.role,
+            createdAt: new Date().toISOString(),
+            emailed: false,
+          });
+        }
+        if (url === `${origin}/api/v1/me`) {
+          const cookieVal = (headers.get("cookie") ?? "").replace(
+            `${COOKIE}=`,
+            "",
+          );
+          return Response.json({
+            user: identityByCookie.get(cookieVal),
+            auth: {
+              expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+            },
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+    );
+
+    const contextsCreated: number[] = [];
+    const contextsClosed: number[] = [];
+    const browserClose = vi.fn(async () => {});
+    const launch = vi.fn(async () => ({
+      close: browserClose,
+      newContext: vi.fn(async () => {
+        const idx = contextsCreated.length + 1;
+        contextsCreated.push(idx);
+        let typedEmail = "";
+        let typedCode = "";
+        return {
+          close: vi.fn(async () => {
+            contextsClosed.push(idx);
+          }),
+          storageState: vi.fn(async () => ({
+            cookies: [
+              {
+                name: COOKIE,
+                value: cookiesByEmail.get(typedEmail) ?? "",
+                domain: host,
+                path: "/",
+                expires: Math.floor(Date.now() / 1000) + 3600,
+                httpOnly: true,
+                secure: true,
+                sameSite: "Lax" as const,
+              },
+            ],
+            origins: [],
+          })),
+          newPage: vi.fn(async () => ({
+            mainFrame: () => ({}),
+            route: vi.fn(async () => {}),
+            goto: vi.fn(async () => {}),
+            locator: (sel: string) => ({
+              count: async () => 0,
+              fill: async (val: string) => {
+                if (sel.includes("email")) typedEmail = val;
+                if (sel.includes("one-time-code")) typedCode = val;
+              },
+            }),
+            waitForFunction: vi.fn(async () => {}),
+            waitForResponse: vi.fn(
+              async (
+                pred: (r: {
+                  url: () => string;
+                  request: () => { method: () => string };
+                }) => boolean,
+              ) => {
+                const isReq = pred({
+                  url: () => `${origin}/auth/code/request`,
+                  request: () => ({ method: () => "POST" }),
+                });
+                if (isReq) return { status: () => 202, ok: () => true };
+                expect(typedCode).toBe(codes.get(typedEmail));
+                return { status: () => 200, ok: () => true };
+              },
+            ),
+            getByRole: () => ({ click: vi.fn(async () => {}) }),
+          })),
+        };
+      }),
+    }));
+
+    try {
+      const res = await fixtureGuestSession(
+        "t-guest",
+        "iguest000123",
+        "hk-guest-secret",
+        dir,
+        {
+          artifactId: "art-1",
+          fetcher,
+          launch: launch as never,
+        },
+      );
+      expect(shareCalls).toEqual([
+        {
+          email: FIXTURE_GUEST_EMAIL,
+          role: "viewer",
+          cookie: `${COOKIE}=sess-owner`,
+        },
+      ]);
+      expect(otpEmails).toEqual([FIXTURE_OWNER_EMAIL, FIXTURE_GUEST_EMAIL]);
+      expect(contextsCreated).toEqual([1, 2]);
+      expect(contextsClosed).toEqual([1, 2]);
+      expect(browserClose).toHaveBeenCalledTimes(1);
+      expect(res).toEqual({
+        email: FIXTURE_GUEST_EMAIL,
+        role: "guest",
+        storageState: expect.stringContaining("storage-state.json"),
+        shareRole: "viewer",
+        artifactId: "art-1",
+      });
+      expect(existsSync(res.storageState)).toBe(true);
+      expect(statSync(res.storageState).mode & 0o777).toBe(0o600);
+      const state = JSON.parse(readFileSync(res.storageState, "utf8")) as {
+        cookies: { value: string }[];
+      };
+      expect(state.cookies[0]?.value).toBe("sess-guest");
+      expect(readFileSync(res.storageState, "utf8")).not.toContain(
+        "hk-guest-secret",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fixtureGuestSession validates its inputs before any network call", async () => {
+    const fetcher = vi.fn();
+    const launch = vi.fn();
+    await expect(
+      fixtureGuestSession("t-guest", "iguest000123", "hk", "unused", {
+        artifactId: "",
+        fetcher,
+        launch: launch as never,
+      }),
+    ).rejects.toThrow("--artifact expects a non-empty artifact id");
+    await expect(
+      fixtureGuestSession("t-guest", "iguest000123", "hk", "unused", {
+        artifactId: "art-1",
+        shareRole: "manager" as never,
+        fetcher,
+        launch: launch as never,
+      }),
+    ).rejects.toThrow("--share-role expects viewer, commenter, or editor");
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("main --guest signs in on an existing fixture, never leaks the hook key, and --delete removes the guest state", async () => {
+    const lines: string[] = [];
+    const receiptBase = join(tmpdir(), `oa-ti-guest-receipts-${Date.now()}`);
+    let sealedOut = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec)
+          sealedOut = sealFor(
+            rec.slice("inputs[recipient_key]=".length),
+            JSON.stringify({ hookKey: "plain-hk-guest" }),
+          );
+        return "99101\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        if (sealedOut) {
+          const log = [
+            "test-install-id: iguest000123",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-guest",
+            "test-install-app-host: t-guest.open-artifacts-staging.app",
+            "test-install-version: 0.301.1",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+          sealedOut = "";
+          return log;
+        }
+        return [
+          "test-install-id: iguest000123",
+          "test-install-slug: t-guest",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const guestDir = mkdtempSync(join(tmpdir(), "oa-test-member-"));
+    const guestFile = join(guestDir, "storage-state.json");
+    writeFileSync(guestFile, "{}", { mode: 0o600 });
+    chmodSync(guestFile, 0o600);
+    const guestSession = vi.fn(
+      async (
+        _slug: string,
+        _installId: string,
+        hk: string,
+        _dir: string,
+        opts?: { artifactId: string; shareRole?: string },
+      ) => {
+        expect(hk).toBe("plain-hk-guest");
+        expect(opts).toMatchObject({
+          artifactId: "art-1",
+          shareRole: "viewer",
+        });
+        return {
+          email: FIXTURE_GUEST_EMAIL,
+          role: "guest" as const,
+          storageState: guestFile,
+          shareRole: "viewer" as const,
+          artifactId: "art-1",
+        };
+      },
+    );
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-guest",
+      tmp: tmpdir(),
+      receiptBase,
+      log: (l) => lines.push(l),
+      memberState: vi.fn(async () => "/tmp/fake-state.json"),
+      guestSession,
+    };
+
+    try {
+      expect(await main(["--slug", "t-guest"], deps)).toBe(0);
+      expect(
+        await main(
+          ["--slug", "t-guest", "--guest", "--artifact", "art-1"],
+          deps,
+        ),
+      ).toBe(0);
+      expect(JSON.parse(lines[1] ?? "{}")).toEqual({
+        email: FIXTURE_GUEST_EMAIL,
+        role: "guest",
+        storageState: guestFile,
+      });
+      expect(lines[1]).not.toContain("plain-hk-guest");
+      const receiptFile = join(receiptBase, "t-guest.json");
+      const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as {
+        guest?: { storageState: string };
+      };
+      expect(receipt.guest?.storageState).toBe(guestFile);
+      expect(readFileSync(receiptFile, "utf8")).not.toContain("plain-hk-guest");
+
+      // Missing fixture refuses before any guest call.
+      await expect(
+        main(["--slug", "t-nope", "--guest", "--artifact", "art-1"], deps),
+      ).rejects.toThrow("no saved receipt for t-nope");
+
+      expect(await main(["--slug", "t-guest", "--delete"], deps)).toBe(0);
+      expect(existsSync(guestFile)).toBe(false);
+      expect(existsSync(guestDir)).toBe(false);
+      expect(existsSync(receiptFile)).toBe(false);
+    } finally {
+      rmSync(receiptBase, { recursive: true, force: true });
+      rmSync(guestDir, { recursive: true, force: true });
+    }
   });
 });
