@@ -1,7 +1,6 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   assertNoHookBindings,
@@ -80,28 +79,8 @@ describe("recall by meaning stays off on hosted (cloud #744)", () => {
     for (const b of m.bindings)
       expect(["ai", "vectorize"], b.name).not.toContain(b.type);
   });
-
-  it("the pinned server reads neither binding, so its absence is safe (re-checked on every pin)", async () => {
-    // A later pin that starts reading env.AI or env.RECALL_INDEX must show it
-    // treats them as optional before hosted keeps excluding them.
-    const { execFileSync } = await import("node:child_process");
-    const src = fileURLToPath(
-      new URL("../../../apps/server/src", import.meta.url),
-    );
-    const hits = (() => {
-      try {
-        return execFileSync(
-          "grep",
-          ["-rnE", "\\bRECALL_INDEX\\b|\\benv\\.AI\\b|\\bAI\\??:", src],
-          { encoding: "utf8" },
-        );
-      } catch (e) {
-        if ((e as { status?: number }).status === 1) return "";
-        throw e;
-      }
-    })();
-    expect(hits).toBe("");
-  });
+  // That the pinned server works without them (keyword fallback) is checked
+  // by behaviour on every pin: scripts/ci/recall-absent-guard.sh.
 });
 
 describe("userWorkerMetadata", () => {

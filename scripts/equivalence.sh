@@ -181,6 +181,9 @@ ALLOW=(
   scripts/ci/gh-reading.test.ts
   scripts/ci/release-watch.test.ts
   scripts/ci/attach-release.sh
+  # Hosted runs without the recall bindings (cloud#744).
+  scripts/ci/recall-absent-guard.sh
+  scripts/ci/recall-absent-guard.test.ts
   scripts/ci/drill-suite-check.sh
   scripts/ci/drill-suite-check.test.ts
   scripts/ci/attach-release.test.ts
