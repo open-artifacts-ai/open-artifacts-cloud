@@ -522,10 +522,14 @@ jobs:
     uses: ./.github/workflows/redline-staging.yml
     with:
       tag: ${{ needs.build.outputs.tag }}
+      # A drill is staging only: no prod probe, no prod token, no prod entry
+      # in the target list (the suite accepts prod-clean as not-applicable
+      # only on such a run). A normal release keeps the read-only prod probe.
+      prod_inventory: ${{ !inputs.drill }}
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      REDLINE_PROD_R2_TOKEN: ${{ secrets.REDLINE_PROD_R2_TOKEN }}
-      REDLINE_PROD_SCRIPTS_TOKEN: ${{ secrets.REDLINE_PROD_SCRIPTS_TOKEN }}
+      REDLINE_PROD_R2_TOKEN: ${{ !inputs.drill && secrets.REDLINE_PROD_R2_TOKEN || '' }}
+      REDLINE_PROD_SCRIPTS_TOKEN: ${{ !inputs.drill && secrets.REDLINE_PROD_SCRIPTS_TOKEN || '' }}
       REDLINE_STG_PROVISIONER_TOKEN: ${{ secrets.REDLINE_STG_PROVISIONER_TOKEN }}
 
   # Drill only: the redline stage fails after the suite passed.

@@ -202,9 +202,17 @@ describe("redline-staging.yml", () => {
     expect(withSecrets).toHaveLength(1);
     const st = withSecrets[0] as Record<string, any>;
     expect(st.run).not.toContain("secrets.");
+    // The prod probe's two only when the caller left prod_inventory on (#729).
     expect(Object.values(st.env as object).sort()).toEqual(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expressions
-      SECRETS.map((n) => "${{ secrets." + n + " }}").sort(),
+      SECRETS.map((n) =>
+        n.startsWith("REDLINE_PROD_")
+          ? // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expressions
+            "${{ toJSON(inputs.prod_inventory) != 'false' && secrets." +
+            n +
+            " || '' }}"
+          : // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expressions
+            "${{ secrets." + n + " }}",
+      ).sort(),
     );
     expect(st.run).toMatch(/^set -euo pipefail\numask 077\n/);
     for (const n of SECRETS) expect(st.run).toContain(`> "$d/${n}"`);
@@ -511,6 +519,125 @@ describe("redline-staging.yml", () => {
     expect(t2.prod).toBeUndefined();
   });
 
+  // cloud #729: a release drill is staging only. The caller turns the prod
+  // probe off (prod_inventory false); then no prod token, prod inventory
+  // origin, prod account id or prod inventory JWT reaches the suite, and the
+  // target list has no prod entry. A gate dispatch can't turn it off.
+  describe("prod_inventory: off means no production entry and no production credential", () => {
+    const OFF =
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
+      "${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}";
+    it("a called run defaults it off; a dispatch has no such input, so the gate always probes prod", () => {
+      expect(w.on.workflow_call.inputs.prod_inventory).toEqual({
+        type: "boolean",
+        required: false,
+        default: false,
+      });
+      expect(w.on.workflow_dispatch.inputs.prod_inventory).toBeUndefined();
+    });
+
+    it("the targets, mint and suite steps read REDLINE_NO_PROD from the input", () => {
+      for (const n of [
+        "Set the targets",
+        "Mint the prod inventory OIDC JWT",
+        "Run the suite",
+      ])
+        expect(named(n).env?.REDLINE_NO_PROD, n).toBe(OFF);
+      const suite = named("Run the suite").env;
+      expect(suite.REDLINE_PROD_ACCOUNT_ID).toBe(
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
+        "${{ toJSON(inputs.prod_inventory) != 'false' && vars.REDLINE_PROD_ACCOUNT_ID || '' }}",
+      );
+      expect(suite.REDLINE_PROD_INVENTORY_URL).toBe(
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
+        "${{ toJSON(inputs.prod_inventory) != 'false' && vars.REDLINE_PROD_INVENTORY_URL || '' }}",
+      );
+    });
+
+    const targets = (noProd: string) => {
+      const tmp = mkdtempSync(join(tmpdir(), "rl-noprod-"));
+      const ghEnv = join(tmp, "env");
+      writeFileSync(ghEnv, "");
+      // The worst case: prod token files on disk and the origin set.
+      mkdirSync(join(tmp, "redline-secrets"));
+      writeFileSync(join(tmp, "redline-secrets", "REDLINE_PROD_R2_TOKEN"), "r");
+      try {
+        const r = runBash(String(named("Set the targets").run), {
+          RUNNER_TEMP: tmp,
+          GITHUB_ENV: ghEnv,
+          REDLINE_TARGETS_BASE:
+            '{"mode":"staging","a":{"name":"rl-a"},"b":{"name":"rl-b"}}',
+          RUN_ID: "123-1",
+          TAG: "v0.82.0",
+          REDLINE_PROD_INVENTORY_URL: "https://inv.p",
+          REDLINE_NO_PROD: noProd,
+        });
+        expect(r.status, r.stdout + r.stderr).toBe(0);
+        const line = readFileSync(ghEnv, "utf8").match(
+          /^REDLINE_TARGETS=(.*)$/m,
+        ) as RegExpMatchArray;
+        return JSON.parse(line[1] as string);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+    it("a drill's target list has no prod entry, even with prod token files present", () => {
+      const t = targets("1");
+      expect(t.prod).toBeUndefined();
+      expect(JSON.stringify(t)).not.toContain("inv.p");
+    });
+    it("a normal release keeps today's prod entry", () => {
+      expect(targets("").prod).toEqual({ inventoryUrl: "https://inv.p" });
+    });
+
+    it("off: the prod inventory JWT is not minted, even with a token file", () => {
+      const run = String(named("Mint the prod inventory OIDC JWT").run);
+      const mint = (noProd: string) => {
+        const tmp = mkdtempSync(join(tmpdir(), "rl-mint-"));
+        try {
+          mkdirSync(join(tmp, "redline-secrets"));
+          mkdirSync(join(tmp, "bin"));
+          writeFileSync(
+            join(tmp, "redline-secrets", "REDLINE_PROD_R2_TOKEN"),
+            "r",
+          );
+          const log = join(tmp, "pnpm.log");
+          writeFileSync(
+            join(tmp, "bin", "pnpm"),
+            `#!/bin/sh\necho "$*" >> "${log}"\n`,
+            { mode: 0o755 },
+          );
+          const r = spawnSync("bash", ["-c", run], {
+            env: {
+              PATH: `${join(tmp, "bin")}:${process.env.PATH}`,
+              RUNNER_TEMP: tmp,
+              REDLINE_NO_PROD: noProd,
+            },
+            encoding: "utf8",
+          });
+          expect(r.status, r.stderr).toBe(0);
+          return existsSync(log) ? readFileSync(log, "utf8") : "";
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      };
+      expect(mint("1")).toBe("");
+      expect(mint("")).toContain("mint-oidc prodInventory");
+    });
+
+    it("the nightly and the T19 dry run keep the prod probe on", () => {
+      for (const f of ["redline-nightly.yml", "t19-dry-run.yml"]) {
+        const c: any = parse(
+          readFileSync(join(root, ".github/workflows", f), "utf8"),
+        );
+        const call = Object.values(c.jobs).find(
+          (j: any) => j.uses === "./.github/workflows/redline-staging.yml",
+        ) as any;
+        expect(call.with.prod_inventory, f).toBe(true);
+      }
+    });
+  });
+
   describe("the gate runs the smoke, the nightly the long suite (cloud #264 step 2)", () => {
     const suite = () => named("Run the suite");
     // Runs the step with a stub pnpm that prints its arguments, in a dir
@@ -625,7 +752,7 @@ describe("redline-staging.yml", () => {
     );
     const prodMint = named("Mint the prod inventory OIDC JWT");
     expect(prodMint.run).toContain(
-      'if [ -s "$RUNNER_TEMP/redline-secrets/REDLINE_PROD_R2_TOKEN" ]; then',
+      'if [ "${REDLINE_NO_PROD:-}" != 1 ] && [ -s "$RUNNER_TEMP/redline-secrets/REDLINE_PROD_R2_TOKEN" ]; then',
     );
     expect(prodMint.run).toContain("mint-oidc prodInventory");
     expect(steps.indexOf(prodMint)).toBeGreaterThan(
@@ -2187,6 +2314,7 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
       actions: "read",
     });
     expect(j.with).toEqual({
+      prod_inventory: true,
       tag: "${{ inputs.tag }}",
       t19_public_branch: "${{ inputs.public_branch }}",
       t19_public_sha: "${{ inputs.public_sha }}",

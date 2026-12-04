@@ -94,6 +94,16 @@ on:
         type: boolean
         required: false
         default: false
+      # cloud #729: the read-only prod probe (prod-clean). Off unless the caller
+      # turns it on: the nightly and the T19 dry run pass true, release.yml
+      # passes `!inputs.drill`, so a release drill gets no prod token, no prod
+      # inventory origin or JWT, and no prod entry in the target list.
+      # workflow_dispatch has no such input: a gate dispatch always probes
+      # prod (toJSON of the missing input is "null", not "false").
+      prod_inventory:
+        type: boolean
+        required: false
+        default: false
     # The four secrets this file names, each declared so a called run's jobs
     # can resolve it (without a declaration, t19-dry-run 43183209806 got an
     # empty CLOUDFLARE_API_TOKEN). The jobs that use them declare their
@@ -580,8 +590,10 @@ jobs:
         env:
           # The "prod is clean" probe: read-only tokens, both or none (its
           # inventory bearer is the OIDC JWT minted below).
-          PROD_R2_TOKEN: ${{ secrets.REDLINE_PROD_R2_TOKEN }}
-          PROD_SCRIPTS_TOKEN: ${{ secrets.REDLINE_PROD_SCRIPTS_TOKEN }}
+          # The job's Environment (redline-staging) holds both, so blanking them
+          # at the call is not enough: read only with prod_inventory on.
+          PROD_R2_TOKEN: ${{ toJSON(inputs.prod_inventory) != 'false' && secrets.REDLINE_PROD_R2_TOKEN || '' }}
+          PROD_SCRIPTS_TOKEN: ${{ toJSON(inputs.prod_inventory) != 'false' && secrets.REDLINE_PROD_SCRIPTS_TOKEN || '' }}
           # The provisioner probes (live/provisioner.test.ts, #859): a staging
           # Cloudflare token, D1 Edit on oa-s-platform and Queues Write on
           # oa-s-signups. Unset, the probes are unproven-live.
@@ -611,6 +623,7 @@ jobs:
           # replaySignupId); the token file's path is built below, not a var.
           REDLINE_STG_PROVISIONER_BASE: ${{ vars.REDLINE_STG_PROVISIONER }}
           REDLINE_PROD_INVENTORY_URL: ${{ vars.REDLINE_PROD_INVENTORY_URL }}
+          REDLINE_NO_PROD: ${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}
           RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -626,7 +639,8 @@ jobs:
           # The prod probe reads its files from secretsDir; the inventory
           # origin is the only prod field it needs from here. Only with its
           # tokens: a .prod without them fails loadTargets for the whole suite.
-          if [ -n "${REDLINE_PROD_INVENTORY_URL:-}" ] && [ -s "$d/REDLINE_PROD_R2_TOKEN" ]; then
+          # Never with the prod probe off (a release drill, #729).
+          if [ "${REDLINE_NO_PROD:-}" != 1 ] && [ -n "${REDLINE_PROD_INVENTORY_URL:-}" ] && [ -s "$d/REDLINE_PROD_R2_TOKEN" ]; then
             targets=$(jq -c --arg u "$REDLINE_PROD_INVENTORY_URL" '.prod = {inventoryUrl: $u}' <<< "$targets")
           fi
           # The provisioner probes' config: the var's ids plus the token file
@@ -804,9 +818,11 @@ jobs:
       # After bring-up (up to 4 jobs of 20 min), only with the prod tokens;
       # the suite re-mints it near expiry (600 s at most) like the others.
       - name: Mint the prod inventory OIDC JWT
+        env:
+          REDLINE_NO_PROD: ${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}
         run: |
           set -euo pipefail
-          if [ -s "$RUNNER_TEMP/redline-secrets/REDLINE_PROD_R2_TOKEN" ]; then
+          if [ "${REDLINE_NO_PROD:-}" != 1 ] && [ -s "$RUNNER_TEMP/redline-secrets/REDLINE_PROD_R2_TOKEN" ]; then
             pnpm --filter @oa/redline provisioning mint-oidc prodInventory
           fi
       - name: Run the suite
@@ -817,8 +833,11 @@ jobs:
           REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
           REDLINE_STG_INVENTORY_URL: ${{ vars.REDLINE_STG_INVENTORY_URL }}
           REDLINE_DELETED_HOSTS: ${{ vars.REDLINE_DELETED_HOSTS }}
-          REDLINE_PROD_ACCOUNT_ID: ${{ vars.REDLINE_PROD_ACCOUNT_ID }}
-          REDLINE_PROD_INVENTORY_URL: ${{ vars.REDLINE_PROD_INVENTORY_URL }}
+          REDLINE_PROD_ACCOUNT_ID: ${{ toJSON(inputs.prod_inventory) != 'false' && vars.REDLINE_PROD_ACCOUNT_ID || '' }}
+          REDLINE_PROD_INVENTORY_URL: ${{ toJSON(inputs.prod_inventory) != 'false' && vars.REDLINE_PROD_INVENTORY_URL || '' }}
+          # 1 with the prod probe off: the suite refuses a prod entry and the
+          # gate accepts prod-clean as not-applicable on this run only.
+          REDLINE_NO_PROD: ${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}
           REDLINE_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
           # The plan: unset or empty is the 5-lane plan, `serial` the plan of
           # before #1730 (a settings flip, no code change). Anything else

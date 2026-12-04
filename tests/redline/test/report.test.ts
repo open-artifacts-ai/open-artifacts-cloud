@@ -32,6 +32,8 @@ import {
   levelOf,
   NIGHTLY_NA_FILE,
   NIGHTLY_NA_REASON,
+  NO_PROD_CASES,
+  NO_PROD_REASON,
   PRE_PROD_GUARD,
   PRE_PROD_GUARD_REASON,
   PRE_PROD_NA,
@@ -42,6 +44,7 @@ import {
   runKindOf,
 } from "../src/report.ts";
 import { bindingOf, loadManifest } from "../src/reporter.ts";
+import { SMOKE_CASES } from "../src/smoke.ts";
 import { SURFACES_FILE, surfaceManifestCases } from "../src/surfaces.ts";
 
 const c = (name: string, level: Level, reason?: string): CaseResult => ({
@@ -1011,5 +1014,56 @@ describe("the reporter's file for P30 (#1137)", () => {
       NIGHTLY_NA_FILE,
     );
     expect(existsSync(join(root, NIGHTLY_NA_FILE))).toBe(true);
+  });
+});
+
+// cloud #729: a release drill calls the suite with prod_inventory false, so
+// it has no production access and the prod-clean case can't run. Only such a
+// run (REDLINE_NO_PROD=1) accepts that case as not-applicable, with the exact
+// reason; any other run, including every gate dispatch, still fails on it.
+describe("no-prod: the prod-clean case is accepted only on a run with the prod probe off (#729)", () => {
+  const OK: CaseResult = { name: "x", level: "pass" };
+  const na = (k: { file: string; name: string }, reason = NO_PROD_REASON) =>
+    ({ ...k, level: "not-applicable", reason }) as CaseResult;
+  const NO_PROD = runKindOf({ REDLINE_NO_PROD: "1" });
+
+  it("names exactly the guard's and the smoke's prod-clean cases", () => {
+    expect(NO_PROD_CASES).toEqual([
+      PRE_PROD_GUARD,
+      {
+        file: "smoke/standing.test.ts",
+        name: SMOKE_CASES["smoke/standing.test.ts"][2],
+      },
+    ]);
+    expect(SMOKE_CASES["smoke/standing.test.ts"][2]).toContain("prod-clean");
+  });
+
+  it("a no-prod run accepts each, with the exact reason", () => {
+    expect(NO_PROD.noProd).toBe(true);
+    for (const k of NO_PROD_CASES)
+      expect(gatePasses([OK, na(k)], NO_PROD), k.name).toBe(true);
+  });
+
+  it("fails closed: any other run, reason, level, case or file", () => {
+    for (const run of [
+      {},
+      runKindOf({}),
+      runKindOf({ REDLINE_NO_PROD: "" }),
+      runKindOf({ REDLINE_NO_PROD: "true" }),
+      runKindOf({
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        REDLINE_DISPATCH: "1",
+      }),
+    ])
+      for (const k of NO_PROD_CASES)
+        expect(gatePasses([OK, na(k)], run)).toBe(false);
+    const k = NO_PROD_CASES[0] as { file: string; name: string };
+    for (const bad of [
+      na(k, "skipped"),
+      { ...na(k), level: "fail" } as CaseResult,
+      na({ ...k, name: "guard > something else" }),
+      na({ ...k, file: "live/other.test.ts" }),
+    ])
+      expect(gatePasses([OK, bad], NO_PROD)).toBe(false);
   });
 });
