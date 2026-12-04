@@ -71,7 +71,8 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       go: ${{ steps.fresh.outputs.go }}
-      targets: ${{ steps.targets.outputs.targets }}
+      main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
+      main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
     steps:
       - name: On main
         env:
@@ -81,9 +82,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           sparse-checkout: |
-            scripts/ci
-            .github/hosted
-            .nvmrc
+            /scripts/ci/
+            /.nvmrc
+            /apps/billing/migration-lock.json
+            /apps/platform-db/migration-lock.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -101,9 +104,18 @@ jobs:
           else
             node --experimental-strip-types scripts/ci/cloud-release.ts tag --title "$TITLE"
           fi
-      - id: targets
-        name: Resolve prod targets
-        run: node --experimental-strip-types scripts/ci/cloud-release.ts targets --hosted-file .github/hosted/prod.json
+      # main's two migration locks, handed to the deploy as data (cloud #727):
+      # the guard that refuses a tag which edits or drops a migration main
+      # pins. The deploy job checks out nothing but the tag.
+      - id: locks
+        name: Hand main's migration locks to the deploy (data only)
+        run: |
+          set -euo pipefail
+          for x in platform:apps/platform-db billing:apps/billing; do
+            f="${x#*:}/migration-lock.json"
+            jq -e '.pins | type == "object"' "$f" > /dev/null
+            echo "main_${x%%:*}_lock=$(base64 -w0 "$f")" >> "$GITHUB_OUTPUT"
+          done
       - name: Staging passed this tag
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -161,13 +173,46 @@ jobs:
         env:
           REF: ${{ github.ref }}
         run: test "$REF" = refs/heads/main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ needs.prod-gate.outputs.tag }}
+          path: _cloud
+          persist-credentials: false
+      - uses: ./_cloud/.github/actions/overlay
+        with:
+          exact-tag: ${{ needs.prod-gate.outputs.tag }}
+      # Everything this job runs is the tag's own (cloud #727): its scripts,
+      # helpers, target list, locks, migrations and constants, from the
+      # overlay above; the tag is this job's only checkout. From main only this
+      # workflow file, and main's two migration locks as data from prod-gate,
+      # for the guard that refuses a tag which edits or drops a migration main
+      # pins.
+      - name: Keep main's migration locks (data only)
+        env:
+          PLATFORM_LOCK: ${{ needs.prod-gate.outputs.main_platform_lock }}
+          BILLING_LOCK: ${{ needs.prod-gate.outputs.main_billing_lock }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/main-locks"
+          printf '%s' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"
+          printf '%s' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
+          jq -e '.pins | type == "object"' "$RUNNER_TEMP/main-locks/migration-lock.json" "$RUNNER_TEMP/main-locks/billing-migration-lock.json" > /dev/null
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      # The target list is the tag's own .github/hosted/prod.json (cloud #727):
+      # the same tag deploys the same services, whatever main lists later.
+      - id: targets
+        name: Resolve prod targets from the tag
+        run: node --experimental-strip-types scripts/ci/cloud-release.ts targets --hosted-file .github/hosted/prod.json
       - name: Check secrets and inputs
         env:
           TAG: ${{ needs.prod-gate.outputs.tag }}
-          TARGETS: ${{ needs.prod-gate.outputs.targets }}
+          TARGETS: ${{ steps.targets.outputs.targets }}
           OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', needs.prod-gate.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
-          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', needs.prod-gate.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
+          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
         run: |
           set -euo pipefail
           [ -n "$OA_OWNER_EMAIL" ] || { echo "OA_OWNER_EMAIL is not set; the scheduler target needs it"; exit 1; }
@@ -181,59 +226,18 @@ jobs:
               [[ "$STRIPE_WEBHOOK_SECRET" =~ ^whsec_[A-Za-z0-9+/=_-]{8,255}$ ]] || { echo "STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_...)"; exit 1; }
               ;;
           esac
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: refs/tags/${{ needs.prod-gate.outputs.tag }}
-          path: _cloud
-          persist-credentials: false
-      - uses: ./_cloud/.github/actions/overlay
-        with:
-          exact-tag: ${{ needs.prod-gate.outputs.tag }}
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .deploy-logic
-          sparse-checkout: |
-            scripts/ops
-            scripts/ci
-            scripts/hosted/src
-            packages/provision/src
-            apps/platform-db
-            apps/billing
-            .github/hosted
-          persist-credentials: false
-      - name: Use main's deploy and publish scripts
-        run: |
-          set -euo pipefail
-          for f in deploy-hosted-platform.sh deploy-waves.sh deploy-platform-worker.sh hosted-zones.sh platform-db.ts billing-db.ts check-migration-lock.mjs wrangler-env.ts broker-key.ts; do
-            cp ".deploy-logic/scripts/ops/$f" "scripts/ops/$f"
-          done
-          cp -R .deploy-logic/scripts/hosted/src/. scripts/hosted/src/
-          cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
-          mkdir -p "$RUNNER_TEMP/main-ci"
-          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh hosted-r2-key.sh cloud-release.ts deploy-token-expiry.sh platform-tags.sh worker-tag.sh deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
-            cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
-          done
-          cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
-          cp .deploy-logic/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-ci/migration-lock.json"
-          cp .deploy-logic/apps/billing/migration-lock.json "$RUNNER_TEMP/main-ci/billing-migration-lock.json"
-          rm -rf .deploy-logic
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
       - name: Build the Workers being deployed
         run: pnpm --filter @oa/provision build
       - name: Load the hosted constants
         env:
           OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-constants.sh" prod "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/hosted-constants.sh prod .github/hosted
       - id: token_identity
         name: The deploy token is the Environment's
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-identity.sh" prod "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/deploy-token-identity.sh prod .github/hosted
       - id: newer
         name: The tag is newer than prod's
         env:
@@ -247,8 +251,8 @@ jobs:
             echo "go=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          current="$(bash "$RUNNER_TEMP/main-ci/worker-tag.sh" prod scheduler)"
-          node --experimental-strip-types "$RUNNER_TEMP/main-ci/cloud-release.ts" newer --tag "$TAG" --current "$current"
+          current="$(bash scripts/ci/worker-tag.sh prod scheduler)"
+          node --experimental-strip-types scripts/ci/cloud-release.ts newer --tag "$TAG" --current "$current"
       - name: Write the publish token files
         if: ${{ steps.newer.outputs.go == 'true' }}
         env:
@@ -261,7 +265,7 @@ jobs:
           mkdir -m 700 "$dir"
           [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "CLOUDFLARE_API_TOKEN is not set in this Environment"; exit 1; }
           printf '%s\n' "$CLOUDFLARE_API_TOKEN" > "$dir/token"
-          bash "$RUNNER_TEMP/main-ci/hosted-r2-key.sh" "$dir/r2"
+          bash scripts/ci/hosted-r2-key.sh "$dir/r2"
       - name: Publish release to prod R2
         if: ${{ steps.newer.outputs.go == 'true' }}
         env:
@@ -282,34 +286,34 @@ jobs:
       - name: Resolve the resource ids
         if: ${{ steps.newer.outputs.go == 'true' }}
         env:
-          TARGETS: ${{ needs.prod-gate.outputs.targets }}
+          TARGETS: ${{ steps.targets.outputs.targets }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-resource-ids.sh" prod
+        run: bash scripts/ci/hosted-resource-ids.sh prod
       - name: The senders' domain is onboarded in Email Sending
         if: ${{ steps.newer.outputs.go == 'true' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HOSTED_DIR: ${{ runner.temp }}/main-ci/hosted
-        run: bash "$RUNNER_TEMP/main-ci/provapi-token-verify.sh" prod sending
+          HOSTED_DIR: ${{ github.workspace }}/.github/hosted
+        run: bash scripts/ci/provapi-token-verify.sh prod sending
       - id: deploy
         name: Deploy and verify
         if: ${{ steps.newer.outputs.go == 'true' }}
         env:
           DEPLOY_ENV: prod
           DEPLOY_ENVIRONMENT: hosted-prod-deploy
-          TARGETS: ${{ needs.prod-gate.outputs.targets }}
+          TARGETS: ${{ steps.targets.outputs.targets }}
           VERIFY_ONLY: ""
           DEPLOY_TAG: ${{ needs.prod-gate.outputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_DIRECTORY_CLIENT_SECRET: ${{ secrets.GOOGLE_DIRECTORY_CLIENT_SECRET }}
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
-          BROKER_PIN_FILE: ${{ runner.temp }}/main-wfp.ts
-          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/migration-lock.json
-          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/billing-migration-lock.json
+          BROKER_PIN_FILE: ${{ github.workspace }}/packages/provision/src/wfp.ts
+          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/migration-lock.json
+          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/billing-migration-lock.json
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
-          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', needs.prod-gate.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
-          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', needs.prod-gate.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+          STRIPE_SECRET_KEY: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
+          STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
         run: |
           set -euo pipefail
           args=("$TARGETS" build)
@@ -423,8 +427,8 @@ jobs:
         env:
           TAG: ${{ needs.prod-gate.outputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', needs.prod-gate.outputs.targets), ',billing,') && '1' || '' }}
-        run: bash "$RUNNER_TEMP/main-ci/platform-tags.sh" prod "$TAG"
+          PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && '1' || '' }}
+        run: bash scripts/ci/platform-tags.sh prod "$TAG"
       - id: mark_verified
         name: Mark the platform verified
         if: ${{ success() && steps.platform_tags.outcome == 'success' }}
@@ -437,20 +441,20 @@ jobs:
         if: ${{ success() && steps.mark_verified.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 2
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" prod apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
+        run: bash scripts/ci/fleet-wake-capable.sh prod apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
       - name: Wake the fleet
         if: ${{ success() && steps.mark_verified.outcome == 'success' && steps.wake_capable.outputs.capable == 'true' }}
         timeout-minutes: 3
         env:
           TAG: ${{ needs.prod-gate.outputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" prod "$TAG"
+        run: bash scripts/ci/fleet-wake.sh prod "$TAG"
       - name: The deploy token's expiry
         if: ${{ !cancelled() && steps.token_identity.outcome == 'success' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-expiry.sh" prod
+        run: bash scripts/ci/deploy-token-expiry.sh prod
 
   report:
     needs: [prod-gate, publish-and-deploy-prod]

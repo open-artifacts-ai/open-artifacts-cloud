@@ -1,9 +1,17 @@
 import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { run, TABLES } from "./billing-db.ts";
-import { loadMigrations } from "./platform-db.ts";
+import { loadMigrations, pinDrift } from "./platform-db.ts";
 
 // billing-db.ts (the billing target's migrations) against a local SQLite
 // standing in for D1: every pinned file applied once, in order, each recorded
@@ -157,6 +165,73 @@ describe("billing-db.ts", () => {
       "0011_contacts.sql applied",
       "11 migrations tracked, tables present",
     ]);
+  });
+
+  it("cloud #725 from the tag (#727): a tag with ten billing migrations, main's lock with eleven; the tag's own script passes", async () => {
+    // v0.327.0 as prod ran it: its files stop before 0011_contacts. The tag's
+    // lock is main's first ten pins (pins never change once frozen).
+    const tagDir = mkdtempSync(join(tmpdir(), "oa-billing-725-"));
+    mkdirSync(join(tagDir, "migrations"));
+    const lock = JSON.parse(readFileSync(LOCK, "utf8")) as {
+      pins: Record<string, string>;
+    };
+    const ten = Object.keys(lock.pins).filter((n) => n < "0011");
+    expect(ten).toHaveLength(10);
+    for (const n of ten)
+      copyFileSync(join(DIR, n), join(tagDir, "migrations", n));
+    const tagLock = join(tagDir, "migration-lock.json");
+    writeFileSync(
+      tagLock,
+      JSON.stringify({
+        ...lock,
+        pins: Object.fromEntries(ten.map((n) => [n, lock.pins[n]])),
+      }),
+    );
+    expect(Object.keys(lock.pins)).toHaveLength(11);
+    // The guard on main's lock: nothing edited or dropped, 0011 only ahead.
+    expect(pinDrift(LOCK, tagLock)).toEqual({
+      problems: [],
+      aheadOnMain: ["0011_contacts.sql"],
+    });
+    const tagFiles = loadMigrations(join(tagDir, "migrations"), tagLock);
+    // A script from the fixtures, beside this checkout's platform-db.ts
+    // (unchanged since v0.327.0) as its own import.
+    const scriptOf = async (fixture: string) => {
+      const dir = mkdtempSync(join(tmpdir(), "oa-billing-script-"));
+      for (const f of ["platform-db.ts", "check-migration-lock.mjs"])
+        copyFileSync(join(import.meta.dirname, f), join(dir, f));
+      copyFileSync(
+        join(import.meta.dirname, "test-fixtures", fixture),
+        join(dir, "billing-db.ts"),
+      );
+      return (await import(join(dir, "billing-db.ts"))) as {
+        run: typeof run;
+      };
+    };
+    const apply = async (script: { run: typeof run }) => {
+      const f = fakeDb();
+      const log: string[] = [];
+      try {
+        await script.run({
+          db: f.db,
+          migrations: tagFiles,
+          verifyOnly: false,
+          now: () => 1_700_000_000_000,
+          log: (x) => log.push(x),
+        });
+        return { err: "", log };
+      } catch (e) {
+        return { err: (e as Error).message, log };
+      }
+    };
+    // The tag's own script (v0.327.0's billing-db.ts): passes.
+    const own = await apply(await scriptOf("billing-db-v0.327.0.ts.txt"));
+    expect(own.err).toBe("");
+    expect(own.log.at(-1)).toBe("10 migrations tracked, tables present");
+    // #725 itself, PR 728's fixture: main's script of the time (b360173) on
+    // the same tag asked for 0011's tables and refused.
+    const mains = await apply(await scriptOf("billing-db-b360173.ts.txt"));
+    expect(mains.err).toBe("read back: contacts, contact_requests missing");
   });
 
   it("a migration in the tag still has its tables read back: one missing refuses", async () => {
