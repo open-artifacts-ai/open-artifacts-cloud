@@ -22,6 +22,8 @@ import {
   PIN_ONLY_STEP,
   PR_ONLY_REQUIRED_CHECKS,
   planDirect,
+  type Reading,
+  reading,
   rewritePin,
   stage,
 } from "./pin-bump.ts";
@@ -622,9 +624,14 @@ describe("direct mode: stage, landBranch, land", () => {
     steps: [
       {
         name: "pin-only bot PR? (decided by the base commit's script)",
+        status: "completed",
         conclusion: "success",
       },
-      { name: PIN_ONLY_STEP, conclusion: o.short ? "success" : "skipped" },
+      {
+        name: PIN_ONLY_STEP,
+        status: "completed",
+        conclusion: o.short ? "success" : "skipped",
+      },
     ],
   });
   type LandWorld = {
@@ -1038,6 +1045,34 @@ describe("direct mode: stage, landBranch, land", () => {
       },
     );
 
+    // #739 review: a required job GitHub reports with no conclusion (or not
+    // completed) on a finished run is no verdict: wait and read again, never
+    // drop or rebuild the staged branch.
+    it.each([
+      [{ status: "completed", conclusion: null }, ["pnpm-lock.yaml"]],
+      [{ status: "completed", conclusion: null }, ["apps/x.ts"]],
+      [{ status: "in_progress", conclusion: null }, ["pnpm-lock.yaml"]],
+    ] as [Record<string, unknown>, string[]][])(
+      "a required job read as %o on a moved main (%#) waits and writes nothing",
+      (state, files) => {
+        const w = landWorld({
+          jobs: {
+            [RUN]: [
+              job("scripts"),
+              { ...job("overlay"), ...state } as unknown as ReturnType<
+                typeof job
+              >,
+              job("lint"),
+            ],
+          },
+          mains: [MAIN2],
+          moved: { files },
+        });
+        expect(w.one()).toMatchObject({ action: "waiting" });
+        expect(writes(w.calls)).toHaveLength(0);
+      },
+    );
+
     it("a red run on a moved main still waits while the release gate is shut", () => {
       const w = landWorld({
         runs: [ciRun({ conclusion: "failure" })],
@@ -1080,11 +1115,6 @@ describe("direct mode: stage, landBranch, land", () => {
         "required job lint is failure",
       ],
       [
-        "a required job is not in the run",
-        [job("scripts"), job("overlay")],
-        "required job lint is missing",
-      ],
-      [
         "a required job took the pin-only short path",
         [job("scripts"), job("overlay"), job("lint", { short: true })],
         "job lint in ci.yml run 7",
@@ -1103,18 +1133,18 @@ describe("direct mode: stage, landBranch, land", () => {
       },
     );
 
-    // #729: GitHub can report a finished job's steps as status "pending" with
-    // conclusion null (run 47244194417 at 26a3da1e: overlay-typecheck at land
-    // time, overlay (root-0) and others later). A step that never reported is
-    // no evidence the short path ran; pin-land run 47247375710 refused v0.330.1
-    // on exactly this.
-    it("a step GitHub left pending (conclusion null) is not the short path: lands", () => {
+    // #729: GitHub can report a finished job's step as status "pending" with
+    // conclusion null for a while (run 47244194417: overlay-typecheck at land
+    // time, later read "skipped"). Unknown is never a verdict: land waits,
+    // writes nothing and logs why; once the step reads skipped, it lands.
+    it("a step GitHub left pending (conclusion null) is unknown: waits, writes nothing, then lands once it reads skipped", () => {
       const pending = (name: string) =>
         ({
           ...job(name),
           steps: [
             {
               name: "pin-only bot PR? (decided by the base commit's script)",
+              status: "completed",
               conclusion: "success",
             },
             { name: PIN_ONLY_STEP, status: "pending", conclusion: null },
@@ -1127,8 +1157,25 @@ describe("direct mode: stage, landBranch, land", () => {
             pending("overlay (root-0)"),
           ],
         },
+        mains: [MAIN2],
+        moved: { files: ["pnpm-lock.yaml"] },
       });
-      expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+      expect(w.one()).toMatchObject({ action: "waiting" });
+      expect(writes(w.calls)).toHaveLength(0);
+      expect(landWorld({}).one()).toEqual({ action: "landed", sha: COMMIT });
+    });
+
+    it("a required job missing from the run is unknown: waits, writes nothing", () => {
+      const w = landWorld({
+        jobs: { [RUN]: [job("scripts"), job("overlay")] },
+        mains: [MAIN2],
+        moved: { files: ["pnpm-lock.yaml"] },
+      });
+      expect(w.one()).toMatchObject({
+        action: "waiting",
+        why: expect.stringContaining("required job lint is missing"),
+      });
+      expect(writes(w.calls)).toHaveLength(0);
     });
 
     it("fails closed when main's required checks cannot be read", () => {
@@ -1144,7 +1191,12 @@ describe("direct mode: stage, landBranch, land", () => {
       const onlyPr = landWorld({ required: ["pr-title"] });
       expect(() => onlyPr.one()).toThrow("required checks could not be read");
       const other = landWorld({ required: [...REQUIRED, "other-ci-job"] });
-      expect(() => other.one()).toThrow("required job other-ci-job is missing");
+      // missing is unknown (#729): it waits, writes nothing, and never lands
+      expect(other.one()).toMatchObject({
+        action: "waiting",
+        why: expect.stringContaining("required job other-ci-job is missing"),
+      });
+      expect(writes(other.calls)).toHaveLength(0);
     });
 
     it.each([
@@ -1502,5 +1554,64 @@ describe("lockfileSensitive", () => {
       "scripts/ci/private-paths.txt.bak",
     ])
       expect(lockfileSensitive(p)).toBe(false);
+  });
+});
+
+// #729: the one reading every pin-land decision goes through, over every
+// status and conclusion the GitHub API can return for a run, job or step, and
+// a few it cannot. Only an explicit result acts; everything else is unknown.
+describe("reading (#729)", () => {
+  const STATUSES = [
+    "completed",
+    "in_progress",
+    "queued",
+    "requested",
+    "waiting",
+    "pending",
+    null,
+    undefined,
+    "something-new",
+  ];
+  const CONCLUSIONS = [
+    "success",
+    "failure",
+    "timed_out",
+    "cancelled",
+    "startup_failure",
+    "skipped",
+    "neutral",
+    "action_required",
+    "stale",
+    null,
+    undefined,
+    "",
+    "something-new",
+  ];
+  const expected = (st: unknown, c: unknown): Reading => {
+    if (st !== "completed") return "unknown";
+    if (c === "success") return "success";
+    if (c === "skipped") return "skipped";
+    if (
+      c === "failure" ||
+      c === "timed_out" ||
+      c === "cancelled" ||
+      c === "startup_failure"
+    )
+      return "failed";
+    return "unknown";
+  };
+  const cases = STATUSES.flatMap((st) =>
+    CONCLUSIONS.map((c) => [String(st), String(c), st, c] as const),
+  );
+  it.each(cases)("status %s, conclusion %s", (_a, _b, st, c) => {
+    expect(reading(st, c)).toBe(expected(st, c));
+  });
+  it("acts only on completed", () => {
+    for (const st of STATUSES.filter((x) => x !== "completed"))
+      for (const c of CONCLUSIONS) expect(reading(st, c)).toBe("unknown");
+  });
+  it("a non-string conclusion is unknown", () => {
+    for (const c of [0, 1, true, {}, []])
+      expect(reading("completed", c)).toBe("unknown");
   });
 });

@@ -407,7 +407,7 @@ type CiJob = {
   name: string;
   status: string;
   conclusion: string | null;
-  steps?: { name: string; conclusion: string | null }[];
+  steps?: { name: string; status?: string; conclusion: string | null }[];
 };
 
 /**
@@ -419,16 +419,46 @@ type CiJob = {
  * Returns why to wait (no such run yet, or still running); throws when the run
  * failed or was not full (landBranch rebuilds the branch once main moves).
  */
-/** A CI verdict read in full that is not green (#729): red, skipped or the short path. */
-class CiRed extends Error {}
+/**
+ * The one reading of a GitHub run, job or step result that pin-land acts on
+ * (#729). Only an explicit result acts: `completed` with `success`, or with a
+ * conclusion that says it did not succeed (`failure`, `timed_out`,
+ * `cancelled`, `startup_failure`), or `skipped`. Anything else (a status other
+ * than `completed`, a null, missing or unrecognized conclusion, `neutral`,
+ * `action_required`, `stale`) is unknown: change nothing, read again later,
+ * and say so. GitHub can report a finished job's step as pending with no
+ * conclusion for a while (run 47244194417), so unknown must never act.
+ */
+export type Reading = "success" | "failed" | "skipped" | "unknown";
+const FAILED_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "startup_failure",
+]);
+export function reading(status: unknown, conclusion: unknown): Reading {
+  if (status !== "completed") return "unknown";
+  if (conclusion === "success") return "success";
+  if (conclusion === "skipped") return "skipped";
+  if (typeof conclusion === "string" && FAILED_CONCLUSIONS.has(conclusion))
+    return "failed";
+  return "unknown";
+}
+
+/** fullCiRun's answer: land, the branch is red (a verdict read in full), or not known yet. */
+export type CiVerdict =
+  | { kind: "green" }
+  | { kind: "red"; why: string }
+  | { kind: "unknown"; why: string };
 
 function fullCiRun(
   r: ReturnType<typeof reader>,
   branch: string,
   head: string,
   required: string[],
-): string | undefined {
+): CiVerdict {
   const wf = CI_WORKFLOW.split("/").pop();
+  // A failed read throws here, before any write.
   const runs = r
     .json<{ workflow_runs?: CiRun[] }>(
       `actions/workflows/${wf}/runs?event=push&branch=${encodeURIComponent(branch)}&head_sha=${head}&per_page=100`,
@@ -442,14 +472,24 @@ function fullCiRun(
     )
     .sort((a, b) => b.id - a.id);
   const run = runs?.[0];
-  if (!run) return `no ${wf} push run on ${branch} at ${head} yet`;
-  if (run.status !== "completed")
-    return `${wf} run ${run.id} on ${branch} at ${head} is ${run.status}`;
+  const at = `${wf} run ${run?.id} on ${branch} at ${head}`;
+  if (!run)
+    return {
+      kind: "unknown",
+      why: `no ${wf} push run on ${branch} at ${head} yet`,
+    };
   const left = `${branch} is rebuilt on main's head when main moves (a port), and CI decides again`;
-  if (run.conclusion !== "success")
-    throw new CiRed(
-      `${wf} run ${run.id} on ${branch} at ${head} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
-    );
+  const rr = reading(run.status, run.conclusion);
+  if (rr === "unknown")
+    return {
+      kind: "unknown",
+      why: `${at} is ${run.status}/${run.conclusion}: not known yet, read again later`,
+    };
+  if (rr !== "success")
+    return {
+      kind: "red",
+      why: `${at} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
+    };
   const jobs = (
     JSON.parse(
       r.api(`actions/runs/${run.id}/jobs?filter=latest&per_page=100`, [
@@ -460,27 +500,36 @@ function fullCiRun(
   ).flatMap((pg) => pg.jobs);
   for (const name of required) {
     const job = jobs.find((j) => j.name === name);
-    if (job?.status !== "completed" || job.conclusion !== "success")
-      throw new CiRed(
-        `required job ${name} is ${job ? job.conclusion : "missing"} in ${wf} run ${run.id} at ${head}; ${left}`,
-      );
+    const jr = job ? reading(job.status, job.conclusion) : "unknown";
+    if (jr === "unknown")
+      return {
+        kind: "unknown",
+        why: `required job ${name} is ${job ? `${job.status}/${job.conclusion}` : "missing"} in ${at}: not known yet, read again later`,
+      };
+    if (jr !== "success")
+      return {
+        kind: "red",
+        why: `required job ${name} is ${job?.conclusion} in ${at}; ${left}`,
+      };
   }
-  // A step that ran has a conclusion. GitHub can leave a finished job's
-  // steps "pending" with conclusion null (#729, run 47244194417); that is no
-  // evidence the short path ran, and the required jobs above already passed.
-  const short = jobs.find((j) =>
-    (j.steps ?? []).some(
-      (s) =>
-        s.name === PIN_ONLY_STEP &&
-        s.conclusion !== null &&
-        s.conclusion !== "skipped",
-    ),
-  );
-  if (short)
-    throw new CiRed(
-      `job ${short.name} in ${wf} run ${run.id} at ${head} took the pin-only short path, not a full run; ${left}`,
-    );
-  return undefined;
+  // The pin-only short path: its step ran (success or failed) means not a
+  // full run; skipped means it did not; anything else is not known yet.
+  for (const j of jobs)
+    for (const st of j.steps ?? []) {
+      if (st.name !== PIN_ONLY_STEP) continue;
+      const sr = reading(st.status, st.conclusion);
+      if (sr === "skipped") continue;
+      if (sr === "unknown")
+        return {
+          kind: "unknown",
+          why: `job ${j.name}'s ${PIN_ONLY_STEP} step in ${at} is ${st.status}/${st.conclusion}: not known yet, read again later`,
+        };
+      return {
+        kind: "red",
+        why: `job ${j.name} in ${at} took the pin-only short path, not a full run; ${left}`,
+      };
+    }
+  return { kind: "green" };
 }
 
 /**
@@ -556,22 +605,18 @@ export function landBranch(o: {
   // (red, the blocker issue) and waits; once main has moved (a port merged),
   // the branch is rebuilt on main's head below, like a green one, and CI
   // decides again. Nothing waits for a person.
-  let red: unknown;
-  let notYet: string | undefined;
-  try {
-    notYet = fullCiRun(r, o.branch, head, required);
-  } catch (e) {
-    // Only a verdict read in full is red; a failed read throws before any write.
-    if (!(e instanceof CiRed)) throw e;
-    red = e;
+  const ci = fullCiRun(r, o.branch, head, required);
+  if (ci.kind === "unknown") {
+    console.log(`pin-land: ${ci.why}`);
+    return { action: "waiting", why: ci.why };
   }
-  if (notYet) return { action: "waiting", why: notYet };
-  if (red !== undefined && main === parent) throw red;
+  const red = ci.kind === "red";
+  if (red && main === parent) throw new Error(ci.why);
   // The same release pipeline gate a PR bump waits on before it is armed.
   const wait = gateRefusal(readGate(o.read, o.repo, mainPin));
   if (wait) return { action: "waiting", why: wait };
 
-  if (red === undefined && main === parent) {
+  if (!red && main === parent) {
     try {
       // force=false: GitHub refuses anything but a fast-forward.
       gh(
