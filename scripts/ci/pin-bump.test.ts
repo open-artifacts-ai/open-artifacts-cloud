@@ -18,7 +18,6 @@ import {
   land,
   landBranch,
   landBranchOf,
-  landReport,
   lockfileSensitive,
   PIN_ONLY_STEP,
   PR_ONLY_REQUIRED_CHECKS,
@@ -29,13 +28,7 @@ import {
 import {
   PIN_FILES as GATE_PIN_FILES,
   GATE_WORKFLOWS,
-  newestRun,
-  PARKED_TITLE_PREFIX,
-  type ParkedRun,
-  parkedReport,
-  RECOVERY_COMMAND,
-  readGate,
-  readLatestRelease,
+  type ReleaseRun,
 } from "./release-gate.ts";
 
 // A faked 502 would otherwise sleep through the real backoff.
@@ -53,14 +46,12 @@ sha=${OLD_SHA}
 `;
 /**
  * The release pipeline gate (release-gate.ts readGate): which gate workflows are
- * busy, the successful prod deploy titles, and the newest red-line runs. By
- * default the gate is open: nothing runs and main's pin v0.136.1 is on prod.
+ * busy, and the newest completed release run on main. By default the gate is
+ * open: nothing runs and the newest run (stage, green) has nothing to rerun.
  */
 type GateWorld = {
   busy?: string[];
-  /** A finished cloud-release-prod run for main's pin, and its prod job's success count. */
-  prod?: { run: boolean; jobs: number };
-  gateRuns?: { t: string; c: string | null; a: number }[];
+  newest?: Partial<ReleaseRun>;
   fail?: boolean;
 };
 const gateAnswer = (g: GateWorld = {}, path = "") => {
@@ -72,34 +63,25 @@ const gateAnswer = (g: GateWorld = {}, path = "") => {
     stdout: JSON.stringify(v),
     stderr: "",
   });
-  // The cloud prod run's own job list; CI runs' job lists are the caller's.
-  if (path.includes("actions/runs/501/jobs"))
-    return { code: 0, stdout: `${g.prod?.jobs ?? 1}\n`, stderr: "" };
   const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
   if (!m) return undefined;
   const [, wf, status] = m;
   if (status === "queued" || status === "in_progress")
     return out((g.busy ?? []).includes(wf ?? "") ? 1 : 0);
-  if (status === "success" && wf === "cloud-release-prod.yml") {
-    const run = g.prod?.run ?? true;
-    return out(
-      run
-        ? {
-            n: 1,
-            r: [
-              {
-                id: 501,
-                t: "cloud-release-prod redline-staging v0.136.1",
-              },
-            ],
-          }
-        : { n: 0, r: [] },
-    );
-  }
-  // #642/#686: only cloud-release-prod deploys prod now, so the legacy
-  // deploy-hosted-platform list is empty (its shape is still read).
-  if (wf === "deploy-hosted-platform.yml") return out({ n: 0, t: [] });
-  return out(g.gateRuns ?? []);
+  const n = {
+    workflow: "cloud-release-stage.yml",
+    id: 9,
+    conclusion: "success",
+    attempt: 1,
+    event: "push",
+    title: "cloud-release-stage",
+    branch: "main",
+    at: "2026-12-04T00:00:00Z",
+    ...g.newest,
+  };
+  if (wf !== n.workflow) return out([]);
+  const { workflow: _w, ...row } = n;
+  return out([row]);
 };
 type Rel = { tag_name: string; draft?: boolean; prerelease?: boolean };
 const rel = (tag_name: string, extra: Partial<Rel> = {}) => ({
@@ -275,10 +257,12 @@ describe("pin-bump.yml", () => {
       workflows: ["CI", ...GATES],
       types: ["completed"],
     });
-    expect(Object.keys(landJobs)).toEqual(["land", "report", "parked"]);
+    // No parked job (cloud #727): a failed release never parks the next one.
+    expect(Object.keys(landJobs)).toEqual(["land", "report"]);
+    expect(landText).not.toMatch(/parked|release parked:|RECOVERY/);
+    expect(landJobs.land.outputs).toBeUndefined();
     expect(landJobs.report.needs).toEqual(["land"]);
-    for (const j of ["land", "report", "parked"])
-      expect(landJobs[j].if).toContain(MAIN);
+    for (const j of ["land", "report"]) expect(landJobs[j].if).toContain(MAIN);
     for (const j of Object.keys(landJobs))
       for (const st of landSteps(j))
         expect(JSON.stringify(st)).not.toContain("github.event");
@@ -435,26 +419,6 @@ describe("pin-bump.yml", () => {
       expect(lrep[0].run).toContain('gh issue close "$open"');
     });
 
-    it("pin-land.yml's parked job: one open blocker while the latest run failed, closed when a pin lands, nothing dispatched (#709)", () => {
-      const steps = landSteps("parked");
-      expect(steps).toHaveLength(1);
-      expect(landJobs.parked.permissions).toEqual({ issues: "write" });
-      expect(landJobs.parked.needs).toEqual(["land"]);
-      const run = String(steps[0].run);
-      expect(run).toContain('prefix="release parked:"');
-      expect(run).toContain("gh issue create");
-      expect(run).toContain('gh issue close "$n"');
-      // the release-failure blocker is looked up, never hardcoded
-      expect(run).toContain('.title == "hosted-release failed"');
-      expect(run).toContain("--state all");
-      expect(run).toContain("Release failure: #$rf");
-      expect(run).not.toContain("#701");
-      expect(run).not.toMatch(/gh workflow run|gh run rerun|sleep/);
-      expect(landJobs.land.outputs.parked_action).toContain(
-        "steps.land.outputs",
-      );
-    });
-
     const bin = mkdtempSync(join(tmpdir(), "fake-gh-"));
     const log = join(bin, "log");
     writeFileSync(
@@ -582,11 +546,7 @@ describe("planDirect", () => {
   it("never reads the release pipeline gate (#643)", () => {
     const worlds: GateWorld[] = [
       { busy: ["redline-staging.yml"] },
-      { prod: { run: false, jobs: 0 } },
-      {
-        prod: { run: false, jobs: 0 },
-        gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 1 }],
-      },
+      { newest: { conclusion: "failure", attempt: 1 } },
       // A gate that cannot even be read cannot stall the plan.
       { fail: true },
     ];
@@ -1060,6 +1020,34 @@ describe("direct mode: stage, landBranch, land", () => {
       },
     );
 
+    // #729: GitHub can report a finished job's steps as status "pending" with
+    // conclusion null (run 47244194417 at 26a3da1e: overlay-typecheck at land
+    // time, overlay (root-0) and others later). A step that never reported is
+    // no evidence the short path ran; pin-land run 47247375710 refused v0.330.1
+    // on exactly this.
+    it("a step GitHub left pending (conclusion null) is not the short path: lands", () => {
+      const pending = (name: string) =>
+        ({
+          ...job(name),
+          steps: [
+            {
+              name: "pin-only bot PR? (decided by the base commit's script)",
+              conclusion: "success",
+            },
+            { name: PIN_ONLY_STEP, status: "pending", conclusion: null },
+          ],
+        }) as unknown as ReturnType<typeof job>;
+      const w = landWorld({
+        jobs: {
+          [RUN]: [
+            ...REQUIRED.map((n) => (n === "overlay" ? pending(n) : job(n))),
+            pending("overlay (root-0)"),
+          ],
+        },
+      });
+      expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+    });
+
     it("fails closed when main's required checks cannot be read", () => {
       const w = landWorld({ required: [] });
       expect(() => w.one()).toThrow("required checks could not be read");
@@ -1126,34 +1114,21 @@ describe("direct mode: stage, landBranch, land", () => {
     describe("the release pipeline gate (release-gate.ts gateRefusal)", () => {
       it.each([
         ["a gate workflow is busy", { busy: ["cloud-release-prod.yml"] }],
-        ["main's pin is not on prod yet", { prod: { run: false, jobs: 0 } }],
+        [
+          "the newest release run failed and its rerun is still to come",
+          { newest: { conclusion: "failure", attempt: 1 } },
+        ],
       ] as [string, GateWorld][])(
-        "waits when %s, green or not, and writes nothing",
+        "waits when %s, and writes nothing",
         (_n, gate) => {
           const w = landWorld({ gate });
           const r = w.one();
           expect(r).toMatchObject({ action: "waiting" });
           expect(r.action === "waiting" && r.why).toContain("candidate open");
+          expect(r).not.toHaveProperty("parked");
           expect(writes(w.calls)).toHaveLength(0);
         },
       );
-
-      it("marks a pin parked only when main's pin has no prod deploy, not when merely busy (#709)", () => {
-        const parked = landWorld({ gate: { prod: { run: false, jobs: 0 } } });
-        expect(parked.one()).toMatchObject({
-          action: "waiting",
-          parked: { mainTag: expect.stringMatching(/^v\d+\.\d+\.\d+$/) },
-        });
-        const busy = landWorld({ gate: { busy: ["cloud-release-prod.yml"] } });
-        expect(busy.one()).not.toHaveProperty("parked");
-        const both = landWorld({
-          gate: {
-            busy: ["cloud-release-prod.yml"],
-            prod: { run: false, jobs: 0 },
-          },
-        });
-        expect(both.one()).not.toHaveProperty("parked");
-      });
 
       it("a moved main is not rebuilt while the gate is shut", () => {
         const w = landWorld({
@@ -1164,16 +1139,34 @@ describe("direct mode: stage, landBranch, land", () => {
         expect(writes(w.calls)).toHaveLength(0);
       });
 
-      it("main's pin rejected after its retry (#449) lands", () => {
-        const w = landWorld({
-          gate: {
-            prod: { run: false, jobs: 0 },
-            gateRuns: [{ t: "redline-staging v0.136.1", c: "failure", a: 2 }],
+      it.each([
+        [
+          "prod failed on its last attempt",
+          {
+            workflow: "cloud-release-prod.yml",
+            event: "workflow_run",
+            title: "cloud-release-prod redline-staging v0.136.1",
+            conclusion: "failure",
+            attempt: 3,
           },
-        });
-        expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
-        expect(mainMoves(w.calls)).toHaveLength(1);
-      });
+        ],
+        [
+          "stage failed on its last attempt",
+          { conclusion: "failure", attempt: 3 },
+        ],
+        ["stage green with no red-line started", { conclusion: "success" }],
+      ] as [string, Partial<ReleaseRun>][])(
+        "a failed release never parks the next pin (#727): %s, it lands",
+        (_n, newest) => {
+          const w = landWorld({ gate: { newest } });
+          expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+          expect(mainMoves(w.calls)).toHaveLength(1);
+          // No search for a prod deploy of main's pin.
+          expect(
+            w.calls.some((c) => c.args.some((a) => /status=success/.test(a))),
+          ).toBe(false);
+        },
+      );
 
       it("reads the gate with the read token, on main's current pin", () => {
         const w = landWorld({});
@@ -1342,6 +1335,56 @@ describe("direct mode: stage, landBranch, land", () => {
       });
     });
 
+    it("with three pins staged, only the newest is landed; the others are dropped and nothing is red (#727)", () => {
+      const older = ["pin-land/v0.136.10", "pin-land/v0.136.9"];
+      const w = landWorld({
+        refs: [...older, BRANCH].map((b) => `refs/heads/${b}`),
+      });
+      const r = w.all();
+      expect(r).toEqual([
+        {
+          branch: older[0],
+          result: { action: "dropped", why: `superseded by ${TAG}` },
+        },
+        {
+          branch: older[1],
+          result: { action: "dropped", why: `superseded by ${TAG}` },
+        },
+        { branch: BRANCH, result: { action: "landed", sha: COMMIT } },
+      ]);
+      expect(r.some((x) => x.error)).toBe(false);
+      const deletes = writes(w.calls).filter((a) => a[2] === "DELETE");
+      expect(deletes.map((a) => a[3])).toEqual(
+        [...older, BRANCH].map((b) => `repos/${REPO}/git/refs/heads/${b}`),
+      );
+      // The older pins are never read, rebuilt or landed.
+      for (const b of older)
+        expect(
+          w.calls.some((c) =>
+            c.args.some((a) => a.endsWith(`git/ref/heads/${b}`)),
+          ),
+        ).toBe(false);
+      expect(mainMoves(w.calls)).toHaveLength(1);
+    });
+
+    it("with three pins staged on a moved main, only the newest is rebuilt", () => {
+      const older = ["pin-land/v0.136.10", "pin-land/v0.136.9"];
+      const w = landWorld({
+        mains: [MAIN2],
+        refs: [BRANCH, ...older].map((b) => `refs/heads/${b}`),
+      });
+      const r = w.all();
+      expect(r.filter((x) => x.result?.action === "dropped")).toHaveLength(2);
+      expect(r.find((x) => x.branch === BRANCH)?.result).toMatchObject({
+        action: "retest",
+        sha: REBUILT,
+      });
+      expect(r.some((x) => x.error)).toBe(false);
+      expect(
+        w.bodies.filter((b) => (b as { base_tree?: unknown }).base_tree),
+      ).toHaveLength(1);
+    });
+
     it("nothing staged is nothing to do", () => {
       const w = landWorld({ refs: [] });
       expect(w.all()).toEqual([]);
@@ -1376,306 +1419,5 @@ describe("lockfileSensitive", () => {
       "scripts/ci/private-paths.txt.bak",
     ])
       expect(lockfileSensitive(p)).toBe(false);
-  });
-});
-
-describe("parked release report (#709)", () => {
-  const run = (o: Partial<ParkedRun> = {}): ParkedRun => ({
-    workflow: "cloud-release-stage.yml",
-    id: 47044786640,
-    url: "https://github.com/o/r/actions/runs/47044786640",
-    conclusion: "failure",
-    status: "completed",
-    ...o,
-  });
-  const report = (latestRun: ParkedRun | null) =>
-    parkedReport({ parkedTag: "v0.315.1", mainTag: "v0.315.0", latestRun });
-
-  it("a failed latest run: names both tags and the run, prints the recovery command, opens an issue", () => {
-    const r = report(run());
-    for (const text of [r.summary, r.warning]) {
-      expect(text).toContain("v0.315.1");
-      expect(text).toContain("v0.315.0");
-      expect(text).toContain("47044786640");
-      expect(text).toContain("failure");
-      expect(text).toContain(RECOVERY_COMMAND);
-    }
-    expect(RECOVERY_COMMAND).toBe(
-      "gh workflow run cloud-release-stage.yml -R open-artifacts-ai/open-artifacts-cloud --ref main -f dry_run=false",
-    );
-    expect(r.issue.action).toBe("open");
-    expect(r.issue.title).toBe("release parked: v0.315.1 behind v0.315.0");
-    expect(r.issue.title.startsWith(PARKED_TITLE_PREFIX)).toBe(true);
-    expect(r.issue.body).toContain(run().url);
-    expect(r.issue.body).toContain("#707");
-    expect(r.issue.body).toContain("hosted-release failed");
-  });
-
-  it.each(["cancelled", "timed_out"])("a %s latest run opens an issue", (c) => {
-    expect(report(run({ conclusion: c })).issue.action).toBe("open");
-  });
-
-  it("a successful latest run: reported, but no issue", () => {
-    const r = report(run({ conclusion: "success" }));
-    expect(r.issue.action).toBe("none");
-    expect(r.summary).toContain("success");
-  });
-
-  it("an in-progress latest run: reported, any open issue left alone", () => {
-    const r = report(run({ conclusion: null, status: "in_progress" }));
-    expect(r.issue.action).toBe("keep");
-    expect(r.summary).toContain("in_progress");
-  });
-
-  it("no latest run found: reported, no issue", () => {
-    const r = report(null);
-    expect(r.issue.action).toBe("none");
-    expect(r.warning).toContain(
-      "no cloud-release-stage or cloud-release-prod run",
-    );
-  });
-
-  it("no user-facing text holds an em dash", () => {
-    for (const l of [
-      run(),
-      null,
-      run({ conclusion: null, status: "queued" }),
-    ]) {
-      const r = report(l);
-      expect(JSON.stringify(r)).not.toContain("\u2014");
-    }
-  });
-
-  it("newestRun takes the latest by creation time", () => {
-    const a = { ...run({ id: 1 }), at: "2026-12-03T05:00:00Z" };
-    const b = { ...run({ id: 2 }), at: "2026-12-03T06:00:00Z" };
-    expect(newestRun([a, b])?.id).toBe(2);
-    expect(newestRun([])).toBeNull();
-  });
-
-  describe("readLatestRelease", () => {
-    const rows = (wf: string, at: string, id: number, conclusion = "failure") =>
-      JSON.stringify([
-        {
-          workflow: wf,
-          id,
-          url: `u${id}`,
-          conclusion,
-          status: "completed",
-          at,
-        },
-      ]);
-    type Row = {
-      wf: string;
-      id: number;
-      at: string;
-      conclusion?: string | null;
-      event?: string;
-      /** conclusion of the run's hosted-dry-run job */
-      dry?: string;
-      /** PUBLIC_PIN tag at the run's head sha; main's tag when unset */
-      pin?: string;
-    };
-    const sha = (id: number) => String(id).padStart(40, "a");
-    const world = (all: Row[]) => {
-      const seen: string[] = [];
-      const exec = (_c: string, args: string[]) => {
-        const path = args[1] ?? "";
-        seen.push(args.join(" "));
-        const jobs = /actions\/runs\/(\d+)\/jobs/.exec(path);
-        if (jobs)
-          return {
-            code: 0,
-            stdout: all.find((r) => r.id === Number(jobs[1]))?.dry ?? "",
-            stderr: "",
-          };
-        const pinAt = /contents\/PUBLIC_PIN\?ref=([0-9a-f]{40})/.exec(path);
-        if (pinAt) {
-          const r = all.find((x) => sha(x.id) === pinAt[1]);
-          return {
-            code: 0,
-            stdout: Buffer.from(
-              `# pin\ntag=${r?.pin ?? "v0.315.0"}\nsha=x\n`,
-            ).toString("base64"),
-            stderr: "",
-          };
-        }
-        const wf = /workflows\/([^/]+)\/runs/.exec(path)?.[1];
-        const out = all
-          .filter((r) => r.wf === wf)
-          .map((r) => ({
-            workflow: r.wf,
-            id: r.id,
-            url: `u${r.id}`,
-            conclusion: r.conclusion === undefined ? "failure" : r.conclusion,
-            status: "completed",
-            at: r.at,
-            event: r.event ?? "push",
-            head_sha: sha(r.id),
-          }));
-        return { code: 0, stdout: JSON.stringify(out), stderr: "" };
-      };
-      return { exec, seen };
-    };
-    const STAGE = "cloud-release-stage.yml";
-    const PROD = "cloud-release-prod.yml";
-    const RED = "redline-staging.yml";
-    it("reads each workflow once and takes the newest", () => {
-      const w = world([
-        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
-        { wf: PROD, id: 2, at: "2026-12-03T06:10:00Z", conclusion: "success" },
-      ]);
-      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
-      expect(r).toMatchObject({ id: 2, workflow: PROD });
-      expect(w.seen).toHaveLength(4);
-      expect(w.seen[0]).toContain("branch=main");
-      expect(w.seen[2]).toContain(
-        "cloud-release-prod redline-staging v0.315.0",
-      );
-      expect(w.seen[3]).toContain('"redline-staging v0.315.0"');
-      expect(w.seen.every((x) => x.startsWith("api "))).toBe(true);
-    });
-    it("a dry-run dispatch newer than a failed push run is dropped: the failed run is chosen, action open", () => {
-      const w = world([
-        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
-        {
-          wf: STAGE,
-          id: 3,
-          at: "2026-12-03T07:00:00Z",
-          conclusion: "success",
-          event: "workflow_dispatch",
-          dry: "success",
-        },
-      ]);
-      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
-      expect(r).toMatchObject({ id: 1, conclusion: "failure" });
-      // one jobs read, for the dispatched run only
-      expect(w.seen.filter((x) => x.includes("/jobs"))).toHaveLength(1);
-      expect(
-        parkedReport({
-          parkedTag: "v0.315.1",
-          mainTag: "v0.315.0",
-          latestRun: r,
-        }).issue.action,
-      ).toBe("open");
-    });
-    it("a newer stage run of another pin is skipped; the older matching one is chosen", () => {
-      const w = world([
-        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
-        { wf: STAGE, id: 5, at: "2026-12-03T08:00:00Z", pin: "v0.318.1" },
-      ]);
-      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toMatchObject({
-        id: 1,
-      });
-      // newest first: the other pin's run is read, then the match, then stop
-      expect(w.seen.filter((x) => x.includes("/contents/"))).toHaveLength(2);
-    });
-    it("no stage run of this pin and no prod or red-line run: null", () => {
-      const w = world([
-        { wf: STAGE, id: 5, at: "2026-12-03T08:00:00Z", pin: "v0.318.1" },
-      ]);
-      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toBeNull();
-    });
-    it("a dispatched real run (hosted-dry-run skipped) counts", () => {
-      const w = world([
-        { wf: STAGE, id: 1, at: "2026-12-03T05:49:00Z" },
-        {
-          wf: STAGE,
-          id: 3,
-          at: "2026-12-03T07:00:00Z",
-          conclusion: "success",
-          event: "workflow_dispatch",
-          dry: "skipped",
-        },
-      ]);
-      expect(readLatestRelease(w.exec, "o/r", "v0.315.0")).toMatchObject({
-        id: 3,
-      });
-    });
-    it("a failed red-line for main's tag, newest, opens an issue", () => {
-      const w = world([
-        { wf: STAGE, id: 1, at: "2026-12-03T05:00:00Z", conclusion: "success" },
-        {
-          wf: RED,
-          id: 4,
-          at: "2026-12-03T06:00:00Z",
-          event: "workflow_dispatch",
-        },
-      ]);
-      const r = readLatestRelease(w.exec, "o/r", "v0.315.0");
-      expect(r).toMatchObject({ id: 4, workflow: RED, conclusion: "failure" });
-      expect(
-        parkedReport({
-          parkedTag: "v0.315.1",
-          mainTag: "v0.315.0",
-          latestRun: r,
-        }).issue.action,
-      ).toBe("open");
-    });
-    it("rejects a pin without a valid tag and unreadable answers", () => {
-      const exec = () => ({ code: 0, stdout: "{}", stderr: "" });
-      expect(() => readLatestRelease(exec, "o/r", "main")).toThrow(
-        "no valid tag",
-      );
-      expect(() => readLatestRelease(exec, "o/r", "v1.2.3")).toThrow();
-    });
-  });
-
-  describe("landReport (the land CLI's output)", () => {
-    const parkedRow = {
-      branch: "pin-land/v0.315.1",
-      result: {
-        action: "waiting" as const,
-        why: "candidate open: main's pin v0.315.0 has no successful prod deploy yet",
-        parked: { mainTag: "v0.315.0" },
-      },
-    };
-    it("a parked pin whose latest run failed: warning, summary and outputs", () => {
-      const asked: string[] = [];
-      const out = landReport([parkedRow], (t) => {
-        asked.push(t);
-        return run();
-      });
-      expect(asked).toEqual(["v0.315.0"]);
-      expect(out.warnings).toHaveLength(1);
-      expect(out.warnings[0]).toMatch(/^::warning::/);
-      expect(out.warnings[0]).not.toContain("\n");
-      expect(out.summary).toContain("v0.315.1");
-      expect(out.outputs).toContain("landed=false\n");
-      expect(out.outputs).toContain("parked_action=open\n");
-      expect(out.outputs).toContain(
-        "parked_title=release parked: v0.315.1 behind v0.315.0\n",
-      );
-      expect(out.outputs).toContain("parked_body<<PARKED_BODY_EOF\n");
-      expect(out.outputs.endsWith("\nPARKED_BODY_EOF\n")).toBe(true);
-    });
-    it("a busy wait or a landed pin reads nothing and reports nothing parked", () => {
-      const never = () => {
-        throw new Error("must not read");
-      };
-      const busy = {
-        branch: "pin-land/v0.315.1",
-        result: { action: "waiting" as const, why: "candidate open: x" },
-      };
-      expect(landReport([busy], never)).toEqual({
-        summary: "",
-        warnings: [],
-        outputs: "landed=false\nparked_action=none\n",
-      });
-      const landed = {
-        branch: "pin-land/v0.315.1",
-        result: { action: "landed" as const, sha: "a".repeat(40) },
-      };
-      expect(landReport([landed], never).outputs).toBe(
-        "landed=true\nparked_action=none\n",
-      );
-    });
-    it("an unreadable latest run is reported as none found, never fatal", () => {
-      const out = landReport([parkedRow], () => {
-        throw new Error("boom");
-      });
-      expect(out.outputs).toContain("parked_action=none\n");
-      expect(out.warnings[0]).toContain("no cloud-release-stage");
-    });
   });
 });

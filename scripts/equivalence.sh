@@ -137,6 +137,8 @@ ALLOW=(
   scripts/ci/cloud-flaky-tracker.test.ts
   .github/workflows/release-retry.yml
   scripts/ci/release-retry.test.ts
+  # The release jobs read only the tag (cloud #727): the test of that rule.
+  scripts/ci/deploy-from-tag.test.ts
   # The platform deploy's fleet wake (cloud #264), this repo's own.
   scripts/ci/fleet-wake.sh
   scripts/ci/fleet-wake.test.ts

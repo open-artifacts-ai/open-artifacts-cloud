@@ -229,9 +229,10 @@ STAGE_REQUIRED=(
   "hosted-sign-$env"
   "hosted-attach-$env"
 )
-# When cloud-release-stage.yml's own publish-staging / deploy-staging jobs call
-# this gate for env=staging, those sibling/downstream jobs are still running.
+# When cloud-release-stage.yml's own staging-gate job calls this gate for
+# env=staging, it and the jobs after it are still running.
 STAGE_STAGING_EXEMPT=(
+  staging-gate
   publish-staging
   deploy-staging
   dispatch-redline

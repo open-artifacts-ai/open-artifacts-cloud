@@ -55,6 +55,8 @@ const identity = (email: string, subject: string) => ({
   provider: "google" as const,
   subject,
   email,
+  // Google's email_verified, which redeem requires (public #3087).
+  emailVerified: true,
   name: null,
   // A Gmail account carries no hd; the server must not need one.
   tenant: null,

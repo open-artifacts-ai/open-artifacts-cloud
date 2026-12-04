@@ -10,9 +10,9 @@
 # also need a green redline-staging.yml run for the same tag (scripts/ci/staging-first-gate.sh). Each env has its own
 # Environment (hosted-staging-deploy, hosted-prod-deploy) holding the
 # same-named secrets (one Cloudflare token, CLOUDFLARE_API_TOKEN); only main
-# may run it. The constants are main's .github/hosted/<env>.json and the
-# resource ids are looked up by name in the run. The code deployed is the
-# tag's, never the branch's. verify_only deploys and sets nothing: it reads the
+# may run it. The constants are the tag's .github/hosted/<env>.json and the
+# resource ids are looked up by name in the run. Everything the deploy job
+# runs is the tag's, never the branch's (cloud #727). verify_only deploys and sets nothing: it reads the
 # live Workers back and runs every check, and the zones stay plan only. Every
 # run also reads back the token's own end date and opens an issue 30 days
 # ahead (scripts/ci/deploy-token-expiry.sh). Once a run marks the platform
@@ -99,7 +99,57 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The release gate, main's own check that the tag may deploy at all (the tag
+  # can't vouch for itself), in a job with no deploy credentials (cloud #727).
+  # It hands the deploy nothing but named outputs: main's two migration locks
+  # as data. The deploy checks out only the tag.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # The one tag this gate approved: the deploy job checks out and overlays
+      # exactly this value (scripts/ci/deploy-from-tag.test.ts).
+      tag: ${{ steps.gate.outputs.tag }}
+      main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
+      main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/ci/tag-passed-checks.sh
+            /scripts/ci/tag-ci-green.sh
+            /apps/billing/migration-lock.json
+            /apps/platform-db/migration-lock.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: gate
+        name: The tag passed every earlier check
+        env:
+          DEPLOY_ENV: ${{ inputs.env }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_ENV" in staging | prod) ;; *) echo "env must be staging or prod"; exit 1 ;; esac
+          bash scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"
+          # The deploy does not re-run the Workers' package tests: CI did, on
+          # this exact commit. No green CI push run on main for the tag's
+          # commit, no deploy (unreadable counts as no).
+          bash scripts/ci/tag-ci-green.sh "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - id: locks
+        name: Hand main's migration locks to the deploy (data only)
+        run: |
+          set -euo pipefail
+          for x in platform:apps/platform-db billing:apps/billing; do
+            f="${x#*:}/migration-lock.json"
+            jq -e '.pins | type == "object"' "$f" > /dev/null
+            echo "main_${x%%:*}_lock=$(base64 -w0 "$f")" >> "$GITHUB_OUTPUT"
+          done
+
   deploy:
+    needs: [gate]
     runs-on: ubuntu-latest
     environment: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
     env:
@@ -188,27 +238,6 @@ jobs:
           fi
           [ "${#REASON}" -le 500 ] || { echo "reason: 500 characters at most"; exit 1; }
           [[ "$REASON" != *$'\n'* && "$REASON" != *$'\r'* ]] || { echo "reason: one line"; exit 1; }
-      # The gate is main's, like the deploy scripts; it runs before the tag's
-      # code is checked out.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .release-gate
-          sparse-checkout: scripts/ci
-          persist-credentials: false
-      - name: The tag passed every earlier check
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bash .release-gate/scripts/ci/tag-passed-checks.sh "$DEPLOY_ENV" "$TAG"
-          # The deploy does not re-run the Workers' package tests: CI did, on
-          # this exact commit. No green CI push run on main for the tag's
-          # commit, no deploy (unreadable counts as no).
-          bash .release-gate/scripts/ci/tag-ci-green.sh "$TAG"
-          rm -rf .release-gate
       - name: Prod runs only from main
         if: ${{ inputs.env == 'prod' }}
         env:
@@ -235,44 +264,27 @@ jobs:
       # The action refuses a checkout that is not exactly the tag.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: refs/tags/${{ needs.gate.outputs.tag }}
           path: _cloud
           persist-credentials: false
       - uses: ./_cloud/.github/actions/overlay
         with:
-          exact-tag: ${{ inputs.tag }}
-      # The deploy logic is this workflow's own commit on main (reviewed, and
-      # the Environment allows only main); what it deploys is the tag's.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          path: .deploy-logic
-          sparse-checkout: |
-            scripts/ops
-            scripts/ci
-            packages/provision/src
-            apps/platform-db
-            apps/billing
-            .github/hosted
-          persist-credentials: false
-      # main's provision pins the broker's Google client; the auth-broker
-      # target refuses any other.
-      - name: Use main's deploy scripts
+          exact-tag: ${{ needs.gate.outputs.tag }}
+      # Everything this job runs is the tag's own (cloud #727): its scripts,
+      # helpers, locks, migrations and constants, from the overlay above; the
+      # tag is this job's only checkout. From main only this workflow file,
+      # and main's two migration locks as data from the gate job, for the
+      # guard that refuses a tag which edits or drops a migration main pins.
+      - name: Keep main's migration locks (data only)
+        env:
+          PLATFORM_LOCK: ${{ needs.gate.outputs.main_platform_lock }}
+          BILLING_LOCK: ${{ needs.gate.outputs.main_billing_lock }}
         run: |
           set -euo pipefail
-          for f in deploy-hosted-platform.sh deploy-waves.sh deploy-platform-worker.sh hosted-zones.sh platform-db.ts billing-db.ts check-migration-lock.mjs wrangler-env.ts broker-key.ts; do
-            cp ".deploy-logic/scripts/ops/$f" "scripts/ops/$f"
-          done
-          cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
-          mkdir "$RUNNER_TEMP/main-ci"
-          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
-            cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
-          done
-          cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
-          # main's migration pins: the tag may add a migration, never re-pin one.
-          cp .deploy-logic/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-ci/migration-lock.json"
-          cp .deploy-logic/apps/billing/migration-lock.json "$RUNNER_TEMP/main-ci/billing-migration-lock.json"
-          rm -rf .deploy-logic
+          mkdir -p "$RUNNER_TEMP/main-locks"
+          printf '%s' "$PLATFORM_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/migration-lock.json"
+          printf '%s' "$BILLING_LOCK" | base64 -d > "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
+          jq -e '.pins | type == "object"' "$RUNNER_TEMP/main-locks/migration-lock.json" "$RUNNER_TEMP/main-locks/billing-migration-lock.json" > /dev/null
       # Staging first, automatic: EVERY prod deploy, whatever its target list
       # (#1412), deploys a tag only after redline-staging.yml passed it (within
       # 7 days; scripts/ci/staging-first-gate.sh states the contract). A
@@ -287,7 +299,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/main-ci/staging-first-gate.sh" "$TAG"
+        run: bash scripts/ci/staging-first-gate.sh "$TAG"
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -305,7 +317,7 @@ jobs:
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-constants.sh" "$DEPLOY_ENV" "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/hosted-constants.sh "$DEPLOY_ENV" .github/hosted
       # Before any Cloudflare read or write: the token must be the one pinned
       # as deploy_token_id in <env>.json (the Environment's, not a repo-level
       # fallback), and active.
@@ -314,7 +326,7 @@ jobs:
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-identity.sh" "$DEPLOY_ENV" "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/deploy-token-identity.sh "$DEPLOY_ENV" .github/hosted
       # The release chain (#1343) re-checks here, holding the concurrency
       # group and before anything deploys: prod's scheduler (the fleet's
       # target) must run an older release than the tag.
@@ -327,8 +339,8 @@ jobs:
         run: |
           set -euo pipefail
           [ "$DEPLOY_ENV" = prod ] || { echo "require_newer is for prod only"; exit 1; }
-          current="$(bash "$RUNNER_TEMP/main-ci/worker-tag.sh" prod scheduler)"
-          node --experimental-strip-types "$RUNNER_TEMP/main-ci/require-newer.ts" --tag "$TAG" --current "$current"
+          current="$(bash scripts/ci/worker-tag.sh prod scheduler)"
+          node --experimental-strip-types scripts/ci/require-newer.ts --tag "$TAG" --current "$current"
       # The D1 and KV ids, the sending zone's tag and the Secrets Store id, by
       # exact name on the account (exactly one each); only for the targets
       # that use them (the store for provision-token and provisioner only).
@@ -338,15 +350,15 @@ jobs:
           DEPLOY_ENV: ${{ inputs.env }}
           TARGETS: ${{ inputs.targets }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-resource-ids.sh" "$DEPLOY_ENV"
+        run: bash scripts/ci/hosted-resource-ids.sh "$DEPLOY_ENV"
       # Read-only (GETs), before any target deploys, verify_only too (#967):
       # each sender's domain in <env>.json must be onboarded in Email Sending.
       - name: The senders' domain is onboarded in Email Sending
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HOSTED_DIR: ${{ runner.temp }}/main-ci/hosted
-        run: bash "$RUNNER_TEMP/main-ci/provapi-token-verify.sh" "$DEPLOY_ENV" sending
+          HOSTED_DIR: ${{ github.workspace }}/.github/hosted
+        run: bash scripts/ci/provapi-token-verify.sh "$DEPLOY_ENV" sending
       - id: deploy
         name: Deploy and verify
         env:
@@ -362,9 +374,9 @@ jobs:
           # The admin allowlist, `email:sub,...` (#1007): only the provisioning
           # target reads it, and refuses without it.
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
-          BROKER_PIN_FILE: ${{ runner.temp }}/main-wfp.ts
-          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/migration-lock.json
-          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/billing-migration-lock.json
+          BROKER_PIN_FILE: ${{ github.workspace }}/packages/provision/src/wfp.ts
+          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/migration-lock.json
+          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/billing-migration-lock.json
           # The OIDC principal's repository (inventory, staging's provisioning);
           # GITHUB_REPOSITORY (owner/repo) is the runner's own.
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
@@ -530,7 +542,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # Staging's full list with billing: its Worker is read back too.
           PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', inputs.targets), ',billing,') && '1' || '' }}
-        run: bash "$RUNNER_TEMP/main-ci/platform-tags.sh" "$DEPLOY_ENV" "$TAG"
+        run: bash scripts/ci/platform-tags.sh "$DEPLOY_ENV" "$TAG"
       # The fleet's gate (#1229): only once every step above succeeded, the
       # scheduler's included, and the read-back passed, the platform D1 gets
       # platform_verified:<version>. The scheduler's fleet duty starts no job
@@ -563,7 +575,7 @@ jobs:
         timeout-minutes: 2
         env:
           DEPLOY_ENV: ${{ inputs.env }}
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
+        run: bash scripts/ci/fleet-wake-capable.sh "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
       - name: Wake the fleet
         if: ${{ success() && steps.mark_verified.outcome == 'success' && steps.wake_capable.outputs.capable == 'true' }}
         timeout-minutes: 3
@@ -571,7 +583,7 @@ jobs:
           DEPLOY_ENV: ${{ inputs.env }}
           TAG: ${{ inputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" "$DEPLOY_ENV" "$TAG"
+        run: bash scripts/ci/fleet-wake.sh "$DEPLOY_ENV" "$TAG"
       # A break-glass run (a partial list that deployed something) clears every
       # platform_verified mark, whatever its outcome: the platform is no longer
       # known to be one verified release, so the fleet holds until a full green
@@ -590,4 +602,4 @@ jobs:
           DEPLOY_ENV: ${{ inputs.env }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-expiry.sh" "$DEPLOY_ENV"
+        run: bash scripts/ci/deploy-token-expiry.sh "$DEPLOY_ENV"
