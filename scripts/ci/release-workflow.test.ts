@@ -1,5 +1,7 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -337,7 +339,96 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     const check = stepsOf(w.jobs.build).find((s) =>
       /drill input/i.test(s.name ?? ""),
     );
-    expect(check?.run).toMatch(/prod-deploy:/);
+    expect(check?.run).toMatch(/promote:/);
+    expect(check?.run).toMatch(/upload:last/);
+    expect(check?.run).not.toMatch(/prod-deploy/);
+  });
+
+  // cloud #732: the prod job's faults are upload:last (every Worker uploaded and
+  // verified, none promoted) and promote:N (right after the Nth promote).
+  describe("fail_at for the prod job (cloud #732)", () => {
+    const input = wf().on.workflow_dispatch.inputs.fail_at;
+    const checkStep = stepsOf(wf().jobs.build).find((s) =>
+      /drill input/i.test(s.name ?? ""),
+    );
+    const checks = (failAt: string, drill = "true") => {
+      const r = spawnSync("bash", ["-c", checkStep.run], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          DRILL: drill,
+          FAIL_AT: failAt,
+          REF: "refs/heads/main",
+        },
+      });
+      return r.status;
+    };
+    it("the input says so, and prod-deploy:N is gone from the whole file", () => {
+      expect(input.description).toContain("upload:last");
+      expect(input.description).toContain("promote:N");
+      expect(input.description).not.toContain("prod-deploy");
+      expect(readFileSync(FILE, "utf8")).not.toMatch(/prod-deploy:/);
+    });
+    it("the up-front check accepts the old stages, upload:last and promote:1 to 8, and nothing else", () => {
+      for (const ok of [
+        "",
+        "build",
+        "staging",
+        "redline",
+        "prod-preflight",
+        "upload:last",
+        "promote:1",
+        "promote:8",
+      ])
+        expect(checks(ok), ok).toBe(0);
+      for (const bad of [
+        "prod-deploy:3",
+        "deploy:3",
+        "promote:",
+        "promote:0",
+        "promote:9",
+        "promote:10",
+        "promote:x",
+        "upload",
+        "upload:first",
+        "promote:3; echo hi",
+      ])
+        expect(checks(bad), bad).not.toBe(0);
+    });
+    it("is refused without a drill", () => {
+      expect(checks("upload:last", "false")).not.toBe(0);
+    });
+    it("the prod job maps them to DRILL_FAULT as they are, and the staging job never gets them", () => {
+      const run = (failAt: string, job: "staging" | "prod") => {
+        const step = stepsOf(wf().jobs[job]).find((x) =>
+          /^Deploy (staging|prod)$/.test(x.name ?? ""),
+        );
+        const dir = mkdtempSync(join(tmpdir(), "oa-release-"));
+        mkdirSync(join(dir, "scripts/ops"), { recursive: true });
+        writeFileSync(
+          join(dir, "scripts/ops/deploy-env.sh"),
+          'echo "DRILL_FAULT=[$DRILL_FAULT]"\n',
+        );
+        const r = spawnSync("bash", ["-c", step.run], {
+          cwd: dir,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            FAIL_AT: failAt,
+            DEPLOY_ENV: "staging",
+          },
+        });
+        return r.stdout.trim();
+      };
+      expect(run("upload:last", "prod")).toBe("DRILL_FAULT=[upload:last]");
+      expect(run("promote:3", "prod")).toBe("DRILL_FAULT=[promote:3]");
+      expect(run("prod-preflight", "prod")).toBe("DRILL_FAULT=[]");
+      expect(run("", "prod")).toBe("DRILL_FAULT=[]");
+      // The staging job's only fault is start.
+      expect(run("staging", "staging")).toBe("DRILL_FAULT=[start]");
+      expect(run("upload:last", "staging")).toBe("DRILL_FAULT=[]");
+      expect(run("promote:3", "staging")).toBe("DRILL_FAULT=[]");
+    });
   });
 
   it("every action is pinned to a full commit", () => {

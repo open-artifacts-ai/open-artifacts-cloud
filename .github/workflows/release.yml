@@ -15,9 +15,11 @@ name: release
 # prove recovery. No job runs in a production Environment, no tag or release is
 # created and no release asset is attached; the cloud tag of PUBLIC_PIN must
 # already exist. fail_at sets a fault that fires on attempts 1 and 2 and not
-# on attempt 3: build, staging, redline, prod-preflight or prod-deploy:N (the
-# prod job stops right after its Nth target). deploy-env.sh refuses the fault
-# on any env but staging. The reviewer runs the drill by hand; it is no
+# on attempt 3: build, staging, redline, prod-preflight, upload:last (the prod
+# job fails after every Worker is uploaded and verified, before any promote)
+# or promote:N (the prod job fails right after its Nth promote; on attempt 2
+# the promoted Workers are rolled back). deploy-env.sh refuses the fault on any
+# env but staging. The reviewer runs the drill by hand; it is no
 # scheduled job.
 #
 # A red run is watched by release-watch.yml: one automatic rerun of the failed
@@ -34,7 +36,7 @@ on:
         type: boolean
         default: false
       fail_at:
-        description: "Drill only: build, staging, redline, prod-preflight or prod-deploy:N"
+        description: "Drill only: build, staging, redline, prod-preflight, upload:last or promote:N"
         required: false
         type: string
         default: ""
@@ -77,8 +79,8 @@ jobs:
           set -euo pipefail
           [ "$REF" = refs/heads/main ] || { echo "::error::a release runs from main, not $REF"; exit 1; }
           [ -z "$FAIL_AT" ] || [ "$DRILL" = true ] || { echo "::error::fail_at is for a drill only"; exit 1; }
-          [[ -z "$FAIL_AT" || "$FAIL_AT" =~ ^(build|staging|redline|prod-preflight|prod-deploy:[1-9][0-9]?)$ ]] \
-            || { echo "::error::fail_at must be build, staging, redline, prod-preflight or prod-deploy:N"; exit 1; }
+          [[ -z "$FAIL_AT" || "$FAIL_AT" =~ ^(build|staging|redline|prod-preflight|upload:last|promote:[1-8])$ ]] \
+            || { echo "::error::fail_at must be build, staging, redline, prod-preflight, upload:last or promote:N (1 to 8)"; exit 1; }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
@@ -691,7 +693,7 @@ jobs:
         run: |
           set -euo pipefail
           fault=""
-          case "$FAIL_AT" in prod-deploy:*) fault="deploy:${FAIL_AT#prod-deploy:}" ;; esac
+          case "$FAIL_AT" in upload:last | promote:*) fault="$FAIL_AT" ;; esac
           DRILL_FAULT="$fault" bash scripts/ops/deploy-env.sh "$DEPLOY_ENV"
       - name: Keep the per-Worker versions for the watcher
         if: ${{ always() }}

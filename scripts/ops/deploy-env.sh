@@ -8,13 +8,31 @@
 # script, because what is deployed and the logic that deploys it are one tree,
 # so there is no other main to compare a pin with.
 #
-#   prepare  builds the Workers, loads the constants, checks the deploy token,
-#            resolves the resource ids and checks the senders' domain. Every
-#            check in it only reads.
-#   promote  the live writes: the wave deploy (each target as soon as what it
-#            needs has succeeded), zones, the scheduler last, then the final
-#            check: every Worker reports the tag, the platform is marked
-#            verified, the fleet is woken. A run that ends green ran all of it.
+#   prepare  everything that serves no traffic and changes nothing live. The
+#            read-only checks (the constants, the deploy token, the resource ids,
+#            the senders' domain, the Durable Object class check) and the
+#            additive steps (the database migrations, the provision-token check,
+#            the provisioning build, a resource made when absent), then every
+#            Worker (the scheduler too) uploaded as a version that serves no
+#            traffic and verified: its tag and this run's nonce, its bindings and
+#            secret names, read back from the version itself (deploy-hosted-
+#            platform.sh in DEPLOY_MODE=upload). Prepare runs no secret put, no
+#            deploy, no route, consumer or cron change, no zones apply and no
+#            secret delete: a failure anywhere in it leaves production wholly on
+#            the old release.
+#   promote  one live step per Worker, in dependency order (promote-worker.sh:
+#            versions deploy at 100%, then triggers deploy, read back), the
+#            retired inventory key's cleanup, the zones, the scheduler last, the
+#            checks that need the live Worker (post-promote), then final_check:
+#            every Worker reports the tag, the platform is marked verified, the
+#            fleet is woken. A run that ends green ran all of it. A failure
+#            between two promotes is recovered by the run: on attempt 1 nothing
+#            is rolled back and the rerun finishes forward (it prepares again and
+#            promotes every Worker); on attempt 2 or later every Worker promoted
+#            in this attempt is rolled back, in reverse order, to the release it
+#            ran before (rollback-worker.sh). A failure after the promote loop
+#            (the zones, the final check) always finishes forward. The seconds
+#            from the first promote to the last are printed as "promote window".
 #
 # --preflight (prod, beside the red-line, before any write): prepare, then the
 # database trackers (platform_migrations and billing_migrations must be a
@@ -41,21 +59,29 @@
 #   GITHUB_REPOSITORY, GITHUB_REPOSITORY_ID   the runner's own
 #   GH_TOKEN                        for the token-expiry issue
 #   WORKER_VERSIONS_FILE            optional: one line per target, "<target>:
-#                                   <tag|failed|not started>", kept current and
-#                                   written on any exit. A Worker that failed or
-#                                   did not start also gets "; live <tag>" (read
-#                                   with scripts/ci/worker-tag.sh) or "; live
-#                                   unreadable"; a failed read never changes the
-#                                   exit code
+#                                   <status>", kept current and written on any
+#                                   exit. A Worker's status: "uploaded <version
+#                                   id>" once uploaded and verified, the tag
+#                                   once promoted, "rolled back to <tag>",
+#                                   "failed" or "not started". A Worker that
+#                                   failed or did not start also gets "; live
+#                                   <tag>" (read with scripts/ci/worker-tag.sh)
+#                                   or "; live unreadable"; a failed read never
+#                                   changes the exit code
 #   DRILL_FAULT                     staging only (refused elsewhere): "start"
-#                                   fails before any call. "deploy:N" (1 to 8)
-#                                   counts Workers only (auth-broker,
-#                                   directory-broker, billing, provisioner,
-#                                   provisioning, dispatch, inventory, then the
-#                                   scheduler as the 8th): no Worker starts once
-#                                   N have started, and the run fails once
-#                                   exactly N have finished. Only on
-#                                   GITHUB_RUN_ATTEMPT 1 or 2.
+#                                   fails before any call. "upload:last" fails
+#                                   after the last Worker is uploaded and
+#                                   verified, before any promote. "promote:N"
+#                                   (1 to 8) counts the Workers in promote order
+#                                   (auth-broker, directory-broker, billing,
+#                                   inventory, provisioner, provisioning,
+#                                   dispatch, then the scheduler as the 8th, 7
+#                                   without billing) and fails right after the
+#                                   Nth promote. Only on GITHUB_RUN_ATTEMPT 1
+#                                   or 2.
+#   GITHUB_RUN_ATTEMPT              1 (or unset): a failure between promotes
+#                                   rolls nothing back; 2 or more: it rolls back
+#                                   this attempt's promotes
 #   DEPLOY_ENV_OVERRIDE             tests only: a tree whose files stand in, one
 #                                   by one, for this one's (same relative path)
 # Waits are the called scripts' own (PLATFORM_TAGS_*, WAKE_*, CF_RETRY_SLEEP).
@@ -80,11 +106,11 @@ esac
 DRILL=""
 if [ -n "${DRILL_FAULT:-}" ]; then
   [ "$ENV_NAME" = staging ] || { echo "DRILL_FAULT is set and the env is $ENV_NAME; a drill runs on staging only; refusing" >&2; exit 2; }
-  [[ "$DRILL_FAULT" =~ ^(start|deploy:[1-8])$ ]] || { echo "DRILL_FAULT must be start or deploy:N; refusing" >&2; exit 2; }
+  [[ "$DRILL_FAULT" =~ ^(start|upload:last|promote:[1-8])$ ]] || { echo "DRILL_FAULT must be start, upload:last or promote:N; refusing" >&2; exit 2; }
   case "${GITHUB_RUN_ATTEMPT:-}" in 1 | 2) DRILL="$DRILL_FAULT" ;; esac
-  # deploy:N counts the Workers in this target list; the last is the
+  # promote:N counts the Workers in this target list; the last is the
   # scheduler. An N past it would never fire, so it is refused.
-  if [[ "$DRILL_FAULT" =~ ^deploy:([1-8])$ ]]; then
+  if [[ "$DRILL_FAULT" =~ ^promote:([1-8])$ ]]; then
     want="${BASH_REMATCH[1]}"
     n_workers=0
     all_workers=" auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler "
@@ -93,7 +119,6 @@ if [ -n "${DRILL_FAULT:-}" ]; then
       case "$all_workers" in *" $_x "*) n_workers=$((n_workers + 1)) ;; esac
     done
     [ "$want" -le "$n_workers" ] || { echo "DRILL_FAULT $DRILL_FAULT is past the $n_workers Workers of TARGETS; refusing" >&2; exit 2; }
-    DRILL_LAST_WORKER="$n_workers"
   fi
 fi
 
@@ -155,6 +180,13 @@ export GITHUB_ENV="$WORK/env"
 : > "$GITHUB_ENV"
 LOGS="$WORK/logs"
 mkdir "$LOGS"
+# Where each target's upload leaves its version id (<target>), for the promote.
+VERSIONS_DIR="$WORK/versions"
+mkdir "$VERSIONS_DIR"
+# This attempt's own mark on every version it uploads: a version's message is
+# "<tag> <nonce>", and the read-back accepts no other, so a version from
+# another run or attempt can't pass for this one.
+RELEASE_NONCE="${GITHUB_RUN_ID:-local}.${GITHUB_RUN_ATTEMPT:-0}.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 IDENTITY_OK=""
 DONE=""
 dump_logs() {
@@ -179,6 +211,8 @@ on_exit() {
   if [ "$PREFLIGHT" = 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ -n "$IDENTITY_OK" ] && [ -z "$DONE" ]; then
     bash "$(path scripts/ci/deploy-token-expiry.sh)" "$ENV_NAME" || true
   fi
+  # The configs the uploads kept for the promotes (ids, no secrets).
+  command rm -f "$ROOT"/apps/*/wrangler.promote.jsonc || true
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -253,6 +287,11 @@ prepare() {
   load_env
   HOSTED_DIR="$ROOT/.github/hosted" bash "$(path scripts/ci/provapi-token-verify.sh)" "$ENV_NAME" sending
   PLAN="$(bash "$(path scripts/ops/deploy-waves.sh)" "$TARGETS" build)"
+  # A Durable Object class change can't be uploaded as a version (Cloudflare
+  # applies it only with wrangler deploy): refused here, before anything is
+  # prepared. Read-only.
+  "${NODE_TS[@]}" "$(path scripts/ops/do-class-check.ts)" "$ENV_NAME" ||
+    { echo "refusing: a Durable Object class change can't be prepared and promoted" >&2; exit 1; }
 }
 
 # --preflight's reads: every check runs, then the run fails if any did.
@@ -284,25 +323,29 @@ step() {
   fi
 }
 
-# wave_deploy: each target starts as soon as every target it needs has
+# upload_wave: each target starts as soon as every target it needs has
 # succeeded (deploy-waves.sh holds the needs), with its own log, shown under
-# its own group when it finishes. On the first failure nothing new starts; the
-# targets already deploying finish, and the run fails. provisioning's build
-# runs first, beside platform-db and provision-token: every target that
-# bundles workspace code waits for it.
-wave_deploy() {
-  local T=() N=() S=() B=() t rest i go ns n running=0 failed="" left="" rc finished=0 drilled="" started=0 cap=""
-  # The drill: no Worker starts once N have started, so exactly N finish.
-  case "$DRILL" in deploy:*) cap="${DRILL#deploy:}" ;; esac
+# its own group when it finishes. It is the prepare step: a Worker's target
+# uploads a version that serves no traffic (DEPLOY_MODE=upload) and leaves its
+# id in $VERSIONS_DIR/<target>; platform-db's migrations and the provision-
+# token check run as they did. The zones wait for the promote, and the
+# scheduler uploads here too (the zones, which it would wait for, are not part
+# of this step). On the first failure nothing new starts; the targets already
+# running finish, and the run fails. provisioning's build runs first, beside
+# platform-db and provision-token: every target that bundles workspace code
+# waits for it.
+upload_wave() {
+  local T=() N=() S=() B=() t rest i go ns n running=0 failed="" left="" rc id extra
   # A finished target writes "<target> <exit code>" to this fifo; the loop
   # below blocks on it (no polling).
   mkfifo "$LOGS/done"
   exec 3<> "$LOGS/done"
   while read -r t rest; do
-    # Zones and the scheduler have steps of their own, after this one.
-    case "$t" in zones | scheduler) continue ;; esac
+    # The zones are a step of their own, in the promote.
+    [ "$t" != zones ] || continue
     T+=("$t")
-    N+=("$rest")
+    # What it needs, without the zones (the scheduler's list names them).
+    N+=("$(tr ' ' '\n' <<< "$rest" | grep -vx zones | tr '\n' ' ' || true)")
     S+=("")
     B+=(0)
   done <<< "$PLAN"
@@ -318,12 +361,16 @@ wave_deploy() {
     S[$1]=running
     B[$1]=$SECONDS
     [ "$tt" = provisioning-build ] || RES[$tt]=running
+    # The canary smoke's two secrets reach the scheduler alone.
+    extra=()
+    [ "$tt" != scheduler ] || extra=(FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE")
     {
       local r=0
       if [ "$tt" = provisioning-build ]; then
         pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
       else
-        bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
+        env DEPLOY_MODE=upload VERSIONS_DIR="$VERSIONS_DIR" RELEASE_NONCE="$RELEASE_NONCE" ${extra[@]+"${extra[@]}"} \
+          bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
       fi
       echo "$tt $r" >&3
     } &
@@ -332,7 +379,6 @@ wave_deploy() {
     if [ -z "$failed" ]; then
       for i in "${!T[@]}"; do
         [ -z "${S[$i]}" ] || continue
-        if [ -n "$cap" ] && is_worker "${T[$i]}" && [ "$started" -ge "$cap" ]; then continue; fi
         go=1
         read -ra ns <<< "${N[$i]}"
         for n in ${ns[@]+"${ns[@]}"}; do
@@ -341,7 +387,6 @@ wave_deploy() {
         [ -n "$go" ] || continue
         start "$i"
         running=$((running + 1))
-        ! is_worker "${T[$i]}" || started=$((started + 1))
       done
       write_results
     fi
@@ -353,20 +398,20 @@ wave_deploy() {
     echo "::group::$ENV_NAME $t ($((SECONDS - B[i])) s)"
     cat "$LOGS/$t.log"
     echo "::endgroup::"
+    if [ "$rc" -eq 0 ] && is_worker "$t"; then
+      # A Worker that uploaded and verified left the id it will be promoted by.
+      id="$(cat "$VERSIONS_DIR/$t" 2> /dev/null || true)"
+      [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::$ENV_NAME $t left no version id"; rc=1; }
+    fi
     if [ "$rc" -eq 0 ]; then
       S[i]=ok
       # provisioning skips its own build (deploy-hosted-platform.sh).
       if [ "$t" = provisioning-build ]; then
         export PROVISIONING_BUILT=1
+      elif is_worker "$t"; then
+        RES[$t]="uploaded $id"
       else
         RES[$t]="$DEPLOY_TAG"
-        ! is_worker "$t" || finished=$((finished + 1))
-        # The drill: fail once exactly N Workers have finished.
-        if is_worker "$t" && [ -z "$drilled" ] && [ "$DRILL" = "deploy:$finished" ]; then
-          echo "::error::drill fault: $DRILL_FAULT fired after $t (Worker $finished finished); nothing new starts"
-          drilled=1
-          failed="$failed drill-fault"
-        fi
       fi
     else
       S[i]=failed
@@ -396,21 +441,146 @@ final_check() {
   bash "$(path scripts/ci/fleet-wake.sh)" "$ENV_NAME" "$DEPLOY_TAG"
 }
 
-promote() {
-  wave_deploy
-  # After every target above passed, so a route never sends traffic to a
-  # Worker before its new release is ready.
-  step zones bash "$(path scripts/ops/hosted-zones.sh)" "$ENV_NAME" apply
-  # The scheduler, last: its tag is the fleet's target, so it moves only once
-  # every other target, the zones included, has succeeded.
-  step scheduler env FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE" \
-    bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" scheduler
-  # The drill's last Worker is the scheduler (8 with billing, 7 without):
-  # fail before the final check.
-  if [ -n "${DRILL_LAST_WORKER:-}" ] && [ "$DRILL" = "deploy:$DRILL_LAST_WORKER" ]; then
-    echo "::error::drill fault: $DRILL_FAULT fired after scheduler (Worker $DRILL_LAST_WORKER finished)"
+# The Workers in promote order: each after what it needs (auth-broker and
+# directory-broker, billing, the inventory, then provisioner, provisioning,
+# dispatch), the scheduler after the zones.
+PROMOTE_ORDER=(auth-broker directory-broker billing inventory provisioner provisioning dispatch)
+PROMOTED=()
+FAILED_APP=""
+PROMOTE_T0=""
+PROMOTE_T1=""
+
+in_targets() { case ",$TARGETS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+
+# promote_one <worker>: its one live step, the version its upload left. Returns
+# 1 when it fails (FAILED_APP names it) or when the drill fires after it.
+promote_one() {
+  local app="$1" id
+  FAILED_APP=""
+  id="$(cat "$VERSIONS_DIR/$app" 2> /dev/null || true)"
+  if ! [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "::error::$ENV_NAME $app has no verified version to promote"
+    RES[$app]=failed
+    write_results
     return 1
   fi
+  RES[$app]=running
+  write_results
+  [ -n "$PROMOTE_T0" ] || PROMOTE_T0=$SECONDS
+  if bash "$(path scripts/ops/promote-worker.sh)" "$ENV_NAME" "$app" "$id"; then
+    PROMOTE_T1=$SECONDS
+    RES[$app]="$DEPLOY_TAG"
+    PROMOTED+=("$app")
+    write_results
+  else
+    PROMOTE_T1=$SECONDS
+    RES[$app]=failed
+    FAILED_APP="$app"
+    write_results
+    echo "::error::$ENV_NAME $app: the promote failed"
+    return 1
+  fi
+  # The drill: fail right after the Nth Worker's promote.
+  if [ "$DRILL" = "promote:${#PROMOTED[@]}" ]; then
+    echo "::error::drill fault: $DRILL_FAULT fired after $app (Worker ${#PROMOTED[@]} promoted)"
+    return 1
+  fi
+}
+
+# rollback_promoted: every Worker promoted in this attempt (the one that failed
+# first: its promote may have gone through before it failed), in reverse order,
+# back to the release it ran before. Each is read back by rollback-worker.sh.
+# One that can't be is said loudly with every Worker's live release, and the
+# rest are still rolled back.
+rollback_promoted() {
+  local list=() i w out rc tag bad=()
+  [ -z "$FAILED_APP" ] || list+=("$FAILED_APP")
+  for ((i = ${#PROMOTED[@]} - 1; i >= 0; i--)); do list+=("${PROMOTED[$i]}"); done
+  echo "rolling back, in reverse order: ${list[*]:-nothing}"
+  for w in ${list[@]+"${list[@]}"}; do
+    rc=0
+    out="$(bash "$(path scripts/ops/rollback-worker.sh)" "$ENV_NAME" "$w" 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    tag="$(grep '^ROLLED_BACK_TO ' <<< "$out" | tail -1 | cut -d' ' -f2 || true)"
+    if [ "$rc" -eq 0 ] && [ -n "$tag" ]; then
+      RES[$w]="rolled back to $tag"
+    else
+      RES[$w]=failed
+      bad+=("$w")
+    fi
+    write_results
+  done
+  if [ "${#bad[@]}" -gt 0 ]; then
+    echo "::error::ROLLBACK FAILED for: ${bad[*]}. What each Worker of this attempt runs now:"
+    for w in ${list[@]+"${list[@]}"}; do echo "  $w: $(live_of "$w" | sed 's/^; //')"; done
+    return 1
+  fi
+}
+
+# recover: a promote failed (or the drill fired). Says who is promoted and who
+# is not; attempt 1 stops there (the rerun finishes forward), attempt 2 or
+# later rolls this attempt's promotes back.
+recover() {
+  local attempt="${GITHUB_RUN_ATTEMPT:-1}" left=() w p found
+  for w in "${PROMOTE_ORDER[@]}" scheduler; do
+    in_targets "$w" || continue
+    found=""
+    for p in ${PROMOTED[@]+"${PROMOTED[@]}"}; do [ "$p" != "$w" ] || found=1; done
+    [ -n "$found" ] || left+=("$w")
+  done
+  echo "promoted: ${PROMOTED[*]:-none}"
+  echo "not promoted: ${left[*]:-none}"
+  if [[ "$attempt" =~ ^[0-9]+$ ]] && [ "$attempt" -ge 2 ]; then
+    rollback_promoted || true
+    echo "attempt $attempt: this attempt's promotes were rolled back (see above); the run fails"
+  else
+    echo "attempt ${attempt}: nothing is rolled back; the rerun finishes forward (it prepares again and promotes every Worker)"
+  fi
+}
+
+# promote_window: from the first promote's start to the last one's end.
+promote_window() {
+  [ -n "$PROMOTE_T0" ] || return 0
+  local line="promote window: $((PROMOTE_T1 - PROMOTE_T0)) s"
+  echo "$line"
+  [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$line" >> "$GITHUB_STEP_SUMMARY"
+}
+
+# post_promote <target>: what needs the live Worker, after its promote
+# (deploy-hosted-platform.sh, DEPLOY_MODE=post-promote).
+post_promote() {
+  DEPLOY_MODE=post-promote bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$1"
+}
+
+# promote_workers: the live steps, up to and including the scheduler and the
+# checks on the live Workers. A failure of a promote is recovered here; a
+# failure after the Workers' loop finishes forward on the rerun.
+promote_workers() {
+  local w
+  for w in "${PROMOTE_ORDER[@]}"; do
+    in_targets "$w" || continue
+    promote_one "$w" || { recover; return 1; }
+  done
+  # The retired inventory key goes once the inventory runs the new release.
+  post_promote inventory || return 1
+  # After every target above passed, so a route never sends traffic to a
+  # Worker before its new release is ready.
+  step zones bash "$(path scripts/ops/hosted-zones.sh)" "$ENV_NAME" apply || return 1
+  # The scheduler, last: its tag is the fleet's target, so it moves only once
+  # every other target, the zones included, has succeeded.
+  promote_one scheduler || { recover; return 1; }
+  # What an upload could not read: the live bundle and cron triggers.
+  for w in billing provisioning scheduler; do
+    in_targets "$w" || continue
+    post_promote "$w" || return 1
+  done
+}
+
+promote() {
+  local rc=0
+  promote_workers || rc=$?
+  promote_window
+  [ "$rc" -eq 0 ] || return "$rc"
   final_check
 }
 
@@ -424,6 +594,12 @@ main() {
     preflight_checks
     echo "preflight ok: $ENV_NAME $DEPLOY_TAG"
     return
+  fi
+  upload_wave
+  # The drill: every Worker is uploaded and verified, none is promoted.
+  if [ "$DRILL" = upload:last ]; then
+    echo "::error::drill fault: $DRILL_FAULT fired after the last upload; nothing is promoted"
+    return 1
   fi
   promote
   DONE=1

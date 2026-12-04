@@ -2,9 +2,12 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { sandbox, write } from "../ci/stubs.ts";
@@ -23,6 +26,32 @@ const root = join(import.meta.dirname, "../..");
 const SCRIPT = join(root, "scripts/ops/deploy-env.sh");
 
 const TAG = "v1.2.3";
+// The release every Worker runs before this one.
+const OLD = "v1.2.2";
+// The version id the stub upload leaves for a target; the promote is handed the same.
+const IDX = [
+  "auth-broker",
+  "directory-broker",
+  "billing",
+  "provisioner",
+  "provisioning",
+  "dispatch",
+  "inventory",
+  "scheduler",
+];
+const vid = (t: string) =>
+  `bbbbbbbb-bbbb-4bbb-8bbb-${String(IDX.indexOf(t) + 1).padStart(12, "0")}`;
+// The dependency order of the promote; the scheduler comes last (after the zones).
+const PROMOTE_ORDER = [
+  "auth-broker",
+  "directory-broker",
+  "billing",
+  "inventory",
+  "provisioner",
+  "provisioning",
+  "dispatch",
+  "scheduler",
+];
 const ACCT = "26ac346086d4405f7a976d48747a2a75";
 const PDB = "6ca9103e-507e-4541-b3bb-2485e699512b";
 const BDB = "7d7d7d7d-7d7d-4d7d-8d7d-7d7d7d7d7d7d";
@@ -83,7 +112,11 @@ case "$m $path" in
     ok '{"deployments":[{"created_on":"2026-01-01T00:00:00Z","versions":[{"version_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","percentage":100}]}]}' ;;
   GET*/workers/scripts/*/versions/*)
     w="\${path#*/workers/scripts/}"; w="\${w%%/*}"
-    t="$DEPLOY_TAG"; [ ! -f "$STATE/tag-$w" ] || t="$(cat "$STATE/tag-$w")"
+    # An explicit tag wins; else what a promote or rollback stub left; else the old release.
+    t="${OLD}"
+    [ ! -f "$STATE/promoted-$w" ] || t="$DEPLOY_TAG"
+    [ ! -f "$STATE/rolled-$w" ] || t="${OLD}"
+    [ ! -f "$STATE/tag-$w" ] || t="$(cat "$STATE/tag-$w")"
     ok "{\\"annotations\\":{\\"workers/tag\\":\\"$t\\"}}" ;;
   GET*/queues\\?*)
     printf '%s%s' '{"success":true,"result":[{"queue_name":"oa-s-fleet-wake","queue_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},{"queue_name":"oa-p-fleet-wake","queue_id":"0123456789abcdef0123456789abcdef"}],"result_info":{"total_pages":1}}' "$code" ;;
@@ -187,14 +220,49 @@ exec bash "$REAL_ROOT/scripts/ci/worker-tag.sh" "$@"
     `[ ! -f "$STATE/fail-zones" ] || exit 1`,
   ),
   "scripts/ops/deploy-hosted-platform.sh": `#!/usr/bin/env bash
+if [ "\${DEPLOY_MODE:-}" = post-promote ]; then
+  echo "post-promote $1 $2" >> "$STUB_LOG"
+  [ ! -f "$STATE/fail-post-$2" ] || exit 1
+  exit 0
+fi
 echo "target $1 $2" >> "$STUB_LOG"
 {
-  for v in ALLOW_SIGNUPS ALLOW_INVITE DEPLOY_ENVIRONMENT DEPLOY_TAG VERIFY_ONLY MAIN_MIGRATION_LOCK MAIN_BILLING_MIGRATION_LOCK BROKER_PIN_FILE PROVISIONING_BUILT FLEET_SMOKE_TOKEN FLEET_SMOKE_SHARE_TO GITHUB_REPOSITORY_ID; do
+  for v in ALLOW_SIGNUPS ALLOW_INVITE DEPLOY_ENVIRONMENT DEPLOY_TAG VERIFY_ONLY MAIN_MIGRATION_LOCK MAIN_BILLING_MIGRATION_LOCK BROKER_PIN_FILE PROVISIONING_BUILT FLEET_SMOKE_TOKEN FLEET_SMOKE_SHARE_TO GITHUB_REPOSITORY_ID DEPLOY_MODE RELEASE_NONCE; do
     echo "$v=\${!v-}"
   done
+  echo "VERSIONS_DIR_SET=$([ -d "\${VERSIONS_DIR:-/nonexistent}" ] && echo 1)"
 } > "$STATE/env-$2.txt"
 [ ! -f "$STATE/fail-target-$2" ] || exit 1
+# A Worker's upload leaves its version id for the promote.
+case "$2" in
+  platform-db | provision-token) ;;
+  *)
+    n=0; i=0
+    for w in auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler; do i=$((i + 1)); [ "$w" != "$2" ] || n=$i; done
+    printf '%s' "bbbbbbbb-bbbb-4bbb-8bbb-$(printf '%012d' "$n")" > "$VERSIONS_DIR/$2" ;;
+esac
 exit 0
+`,
+  // The promote and the rollback: logged, and they move what the live read says.
+  "scripts/ops/promote-worker.sh": `#!/usr/bin/env bash
+echo "promote $1 $2 $3" >> "$STUB_LOG"
+[ ! -f "$STATE/fail-promote-$2" ] || exit 1
+touch "$STATE/promoted-oa-$([ "$1" = staging ] && echo s || echo p)-$2"
+echo "oa-$2 is on $3"
+`,
+  "scripts/ops/rollback-worker.sh": `#!/usr/bin/env bash
+echo "rollback $1 $2" >> "$STUB_LOG"
+[ ! -f "$STATE/fail-rollback-$2" ] || { echo "rollback of $2 failed" >&2; exit 1; }
+touch "$STATE/rolled-oa-$([ "$1" = staging ] && echo s || echo p)-$2"
+echo "ROLLED_BACK_TO ${OLD} aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+`,
+  // The Durable Object class check: a node script (deploy-env.sh runs it with node).
+  "scripts/ops/do-class-check.ts": `import { appendFileSync, existsSync } from "node:fs";
+appendFileSync(process.env.STUB_LOG, "do-class-check " + process.argv.slice(2).join(" ") + "\\n");
+if (existsSync(process.env.STATE + "/do-change")) {
+  console.error("Durable Object class change on oa-p-provisioner (live migration tag v0, this release v1): prepare-then-promote can't pre-upload it (Cloudflare applies class changes only with wrangler deploy). This release stops before preparing; nothing was uploaded or changed. Ship the class change on its own: see cloud#732.");
+  process.exit(1);
+}
 `,
 };
 
@@ -217,6 +285,14 @@ interface Opts {
   failTargets?: string[];
   failZones?: boolean;
   failWorkerTag?: boolean;
+  /** Workers whose promote fails. */
+  failPromote?: string[];
+  /** Workers whose rollback fails. */
+  failRollback?: string[];
+  /** Targets whose post-promote step fails. */
+  failPost?: string[];
+  /** The Durable Object class check finds a change. */
+  doChange?: boolean;
 }
 const go = (o: Opts = {}) => {
   const env = o.env ?? "prod";
@@ -248,6 +324,10 @@ const go = (o: Opts = {}) => {
   for (const [w, t] of Object.entries(o.tags ?? {}))
     put(`tag-oa-${env === "prod" ? "p" : "s"}-${w}`, t);
   for (const t of o.failTargets ?? []) put(`fail-target-${t}`, "");
+  for (const t of o.failPromote ?? []) put(`fail-promote-${t}`, "");
+  for (const t of o.failRollback ?? []) put(`fail-rollback-${t}`, "");
+  for (const t of o.failPost ?? []) put(`fail-post-${t}`, "");
+  if (o.doChange) put("do-change", "");
   const fake = join(sb.dir, "fake");
   for (const [f, body] of Object.entries(FAKE)) {
     write(join(fake, f), body);
@@ -317,6 +397,11 @@ const called = (log: string[], prefix: string) =>
   log.filter((l) => l.startsWith(prefix));
 const targetsRun = (log: string[]) =>
   called(log, "target ").map((l) => l.split(" ")[2] as string);
+const promoted = (log: string[]) =>
+  called(log, "promote ").map((l) => l.split(" ")[2] as string);
+const rolledBack = (log: string[]) =>
+  called(log, "rollback ").map((l) => l.split(" ")[2] as string);
+const WORKER_TARGETS = PROMOTE_ORDER;
 const marks = (log: string[]) =>
   log.filter((l) =>
     /^WRITE POST d1 platform INSERT INTO platform_state/.test(l),
@@ -345,11 +430,11 @@ describe("deploy-env.sh", () => {
       expect(r.code, r.err + r.out).toBe(0);
       expect(r.all).not.toContain("UNSTUBBED");
       const lines = r.log.map(norm);
-      // The wave deploy runs in parallel: its lines are a set, the rest an order.
+      // The upload wave runs in parallel: its lines are a set, the rest an order.
       const from = lines.findIndex((l) =>
         /^(target |pnpm --filter @oa\/provisioning\.\.\. build)/.test(l),
       );
-      const to = lines.findIndex((l) => l.startsWith("zones "));
+      const to = lines.findIndex((l) => l.startsWith("promote "));
       expect(from).toBeGreaterThan(0);
       expect(to).toBeGreaterThan(from);
       return {
@@ -363,24 +448,46 @@ describe("deploy-env.sh", () => {
     expect(p.before).toEqual(s.before);
     expect(p.wave).toEqual(s.wave);
     expect(p.after).toEqual(s.after);
-    // And it is the whole release, in order.
+    // And it is the whole release, in order: the read-only checks, then the
+    // Durable Object class check, before anything is prepared.
     expect(s.before.map((l) => l.split(" ")[0])).toEqual([
       "pnpm",
       "hosted-constants",
       "deploy-token-identity",
       "hosted-resource-ids",
       "provapi-token-verify",
+      "do-class-check",
     ]);
-    expect(s.wave).toHaveLength(10);
-    const tail = s.after.map((l) => l.split(" ").slice(0, 2).join(" "));
-    expect(tail[0]).toBe("zones ENV");
-    expect(tail[1]).toBe("target ENV");
-    expect(s.after[1]).toBe("target ENV scheduler");
-    const rest = s.after.slice(2);
+    // The provisioning build and the 10 targets (every one but the zones, the scheduler in).
+    expect(s.wave).toHaveLength(11);
+    expect(s.wave).toContain("target ENV scheduler");
+    // Then one promote per Worker in dependency order, the inventory's
+    // cleanup, the zones, the scheduler last, then the final check.
+    const after = s.after.map((l) => l.split(" ").slice(0, 3).join(" "));
+    const order = [
+      "promote ENV auth-broker",
+      "promote ENV directory-broker",
+      "promote ENV billing",
+      "promote ENV inventory",
+      "promote ENV provisioner",
+      "promote ENV provisioning",
+      "promote ENV dispatch",
+      "post-promote ENV inventory",
+      "zones ENV apply",
+      "promote ENV scheduler",
+    ];
+    expect(after.slice(0, order.length)).toEqual(order);
+    const rest = s.after.slice(order.length);
     const idx = (re: RegExp) => rest.findIndex((l) => re.test(l));
+    // The post-promote checks of the Workers that need the live state.
+    expect(rest.slice(0, 3)).toEqual([
+      "post-promote ENV billing",
+      "post-promote ENV provisioning",
+      "post-promote ENV scheduler",
+    ]);
     expect(
       idx(/\/workers\/scripts\/oa-X-auth-broker\/deployments/),
-    ).toBeGreaterThan(-1);
+    ).toBeGreaterThan(2);
     expect(
       idx(/^WRITE POST d1 platform INSERT INTO platform_state/),
     ).toBeGreaterThan(idx(/\/workers\/scripts\/oa-X-provisioning\/versions/));
@@ -393,18 +500,272 @@ describe("deploy-env.sh", () => {
     expect(rest.at(-1)).toBe("deploy-token-expiry ENV");
   });
 
-  it("deploys every target even when every Worker already runs the tag (no skip)", () => {
-    const r = go();
-    expect(r.code, r.err).toBe(0);
-    expect(targetsRun(r.log).sort()).toEqual(
-      FULL.split(",")
-        .filter((t) => t !== "zones")
-        .sort(),
-    );
-    expect(called(r.log, "zones ")).toHaveLength(1);
-    expect(marks(r.log)).toHaveLength(1);
-    expect(wakes(r.log)).toHaveLength(1);
-    clean(r);
+  describe("prepare: every Worker is uploaded, none promoted", () => {
+    it("uploads each target once, with the mode, the versions dir and one nonce for the run; nothing live runs before the first promote", () => {
+      const r = go();
+      expect(r.code, r.err).toBe(0);
+      expect(targetsRun(r.log).sort()).toEqual(
+        FULL.split(",")
+          .filter((t) => t !== "zones")
+          .sort(),
+      );
+      const firstPromote = r.log.findIndex((l) => l.startsWith("promote "));
+      const before = r.log.slice(0, firstPromote);
+      for (const live of [
+        "zones ",
+        "post-promote ",
+        "rollback ",
+        "fleet-wake-capable",
+        "fleet-wake ",
+      ])
+        expect(called(before, live), live).toEqual([]);
+      expect(
+        before.filter((l) => l.startsWith("WRITE POST d1 platform INSERT")),
+      ).toEqual([]);
+      expect(before.filter((l) => /^WRITE POST .*\/messages/.test(l))).toEqual(
+        [],
+      );
+      // Upload mode and one nonce, the same for every target of one run.
+      const nonces = new Set<string>();
+      for (const t of FULL.split(",").filter((x) => x !== "zones")) {
+        const e = r.targetEnv(t);
+        expect(e.DEPLOY_MODE, t).toBe("upload");
+        expect(e.VERSIONS_DIR_SET, t).toBe("1");
+        expect(e.RELEASE_NONCE, t).toMatch(/^[A-Za-z0-9._-]{8,60}$/);
+        nonces.add(e.RELEASE_NONCE as string);
+      }
+      expect(nonces.size).toBe(1);
+      // A second run has its own.
+      const again = go();
+      expect(again.targetEnv("dispatch").RELEASE_NONCE).not.toBe(
+        [...nonces][0],
+      );
+      clean(r);
+    });
+
+    it("a failing upload promotes nothing, and says what is live", () => {
+      const r = go({ failTargets: ["dispatch"] });
+      expect(r.code).not.toBe(0);
+      expect(promoted(r.log)).toEqual([]);
+      expect(called(r.log, "zones ")).toEqual([]);
+      expect(r.versions).toContain(`dispatch: failed; live ${OLD}`);
+      expect(marks(r.log)).toEqual([]);
+    });
+
+    it("the scheduler uploads in the wave, with the smoke secrets it alone sees", () => {
+      const r = go({
+        env_: {
+          FLEET_SMOKE_TOKEN: "smoke-tok",
+          FLEET_SMOKE_SHARE_TO: "a@b.co",
+        },
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(r.targetEnv("scheduler").FLEET_SMOKE_TOKEN).toBe("smoke-tok");
+      expect(r.targetEnv("auth-broker").FLEET_SMOKE_TOKEN).toBe("");
+    });
+  });
+
+  describe("promote: one step per Worker, in dependency order", () => {
+    it("promotes the id each upload left, in the stated order, the scheduler last, then the final check", () => {
+      const r = go();
+      expect(r.code, r.err).toBe(0);
+      expect(promoted(r.log)).toEqual(PROMOTE_ORDER);
+      for (const w of PROMOTE_ORDER)
+        expect(r.log).toContain(`promote prod ${w} ${vid(w)}`);
+      // The cleanup of the inventory is after the inventory's promote, before the zones.
+      const at = (l: string) => r.log.indexOf(l);
+      expect(at("post-promote prod inventory")).toBeGreaterThan(
+        at(`promote prod dispatch ${vid("dispatch")}`),
+      );
+      expect(at("post-promote prod inventory")).toBeLessThan(
+        r.log.findIndex((l) => l.startsWith("zones ")),
+      );
+      expect(r.log.findIndex((l) => l.startsWith("zones "))).toBeLessThan(
+        at(`promote prod scheduler ${vid("scheduler")}`),
+      );
+      // The final check comes after the last promote.
+      expect(
+        r.log.findIndex((l) => /\/oa-p-auth-broker\/deployments/.test(l)),
+      ).toBeGreaterThan(at(`promote prod scheduler ${vid("scheduler")}`));
+      expect(marks(r.log)).toHaveLength(1);
+      expect(wakes(r.log)).toHaveLength(1);
+      expect(rolledBack(r.log)).toEqual([]);
+      clean(r);
+    });
+
+    it("without billing: seven Workers, billing neither uploaded nor promoted", () => {
+      const r = go({ targets: NOBILLING });
+      expect(r.code, r.err).toBe(0);
+      expect(promoted(r.log)).toEqual(
+        PROMOTE_ORDER.filter((w) => w !== "billing"),
+      );
+      expect(targetsRun(r.log)).not.toContain("billing");
+    });
+
+    it("prints the promote window and adds it to the step summary", () => {
+      const summary = join(
+        mkdtempSync(join(tmpdir(), "oa-summary-")),
+        "summary.md",
+      );
+      const r = go({ env_: { GITHUB_STEP_SUMMARY: summary } });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toMatch(/^promote window: \d+ s$/m);
+      expect(readFileSync(summary, "utf8")).toMatch(/promote window: \d+ s/);
+    });
+
+    it("the window is printed when a promote fails too", () => {
+      const r = go({ failPromote: ["directory-broker"] });
+      expect(r.code).not.toBe(0);
+      expect(r.out).toMatch(/^promote window: \d+ s$/m);
+    });
+
+    it("the Workers' promoted tag is what the versions file says, and the rest says the id it uploaded", () => {
+      const r = go();
+      expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
+      const f = go({ failZones: true });
+      expect(f.versions).toContain(`zones: failed`);
+      expect(f.versions).toContain(`scheduler: uploaded ${vid("scheduler")}`);
+      expect(f.versions).toContain(`dispatch: ${TAG}`);
+    });
+  });
+
+  describe("recovery between promotes", () => {
+    const recover = (o: Opts) => go({ env: "staging", ...o });
+    it("attempt 1: a failed promote rolls nothing back, names who is promoted and who is not, and says the rerun finishes forward", () => {
+      const r = recover({
+        failPromote: ["provisioner"],
+        env_: { GITHUB_RUN_ATTEMPT: "1" },
+      });
+      expect(r.code).toBe(1);
+      expect(promoted(r.log)).toEqual([
+        "auth-broker",
+        "directory-broker",
+        "billing",
+        "inventory",
+        "provisioner",
+      ]);
+      expect(rolledBack(r.log)).toEqual([]);
+      expect(r.all).toContain("the rerun finishes forward");
+      expect(r.all).toMatch(
+        /promoted: auth-broker directory-broker billing inventory/,
+      );
+      expect(r.all).toMatch(
+        /not promoted: provisioner provisioning dispatch scheduler/,
+      );
+      expect(called(r.log, "zones ")).toEqual([]);
+      expect(marks(r.log)).toEqual([]);
+      expect(r.versions).toContain(`billing: ${TAG}`);
+      expect(r.versions).toContain(`provisioner: failed; live ${OLD}`);
+      expect(r.versions).toContain(
+        `provisioning: uploaded ${vid("provisioning")}`,
+      );
+    });
+
+    it("attempt 2: it rolls back every Worker promoted in this attempt, in reverse order, the failed one first", () => {
+      const r = recover({
+        failPromote: ["provisioner"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "provisioner",
+        "inventory",
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      expect(r.versions).toContain(`billing: rolled back to ${OLD}`);
+      expect(r.versions).toContain(`auth-broker: rolled back to ${OLD}`);
+      expect(r.versions).toContain(
+        `provisioning: uploaded ${vid("provisioning")}`,
+      );
+      expect(called(r.log, "zones ")).toEqual([]);
+      expect(marks(r.log)).toEqual([]);
+    });
+
+    it("a rollback that fails is said loudly, with every Worker's live tag, the others are still rolled back, and the run fails", () => {
+      const r = recover({
+        failPromote: ["dispatch"],
+        failRollback: ["billing"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toHaveLength(7);
+      expect(r.all).toContain("ROLLBACK FAILED");
+      expect(r.all).toMatch(/oa-s-billing[^\n]*v1\.2\.3|billing[^\n]*v1\.2\.3/);
+      expect(r.versions).toContain(`billing: failed; live ${TAG}`);
+      expect(r.versions).toContain(`auth-broker: rolled back to ${OLD}`);
+    });
+
+    it("the scheduler is in the loop: its failure rolls back the seven before it and the scheduler itself", () => {
+      const r = recover({
+        failPromote: ["scheduler"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "scheduler",
+        "dispatch",
+        "provisioning",
+        "provisioner",
+        "inventory",
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      expect(marks(r.log)).toEqual([]);
+    });
+
+    it("a failure after the loop (the zones) finishes forward: no rollback, even on attempt 2", () => {
+      const r = recover({ failZones: true, env_: { GITHUB_RUN_ATTEMPT: "2" } });
+      expect(r.code).not.toBe(0);
+      expect(rolledBack(r.log)).toEqual([]);
+      expect(promoted(r.log)).not.toContain("scheduler");
+    });
+
+    it("a failed post-promote step finishes forward too", () => {
+      const r = recover({
+        failPost: ["inventory"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).not.toBe(0);
+      expect(rolledBack(r.log)).toEqual([]);
+      expect(called(r.log, "zones ")).toEqual([]);
+    });
+
+    it("a failed final check finishes forward: no rollback", () => {
+      const r = recover({ wakeFail: true, env_: { GITHUB_RUN_ATTEMPT: "2" } });
+      expect(r.code).not.toBe(0);
+      expect(rolledBack(r.log)).toEqual([]);
+    });
+  });
+
+  describe("a Durable Object class change", () => {
+    it("is refused before anything is prepared: no upload, no migration, no write; the message names the Worker and the path", () => {
+      const r = go({ doChange: true });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "Durable Object class change on oa-p-provisioner",
+      );
+      expect(r.err).toContain("see cloud#732");
+      expect(targetsRun(r.log)).toEqual([]);
+      expect(r.writes).toEqual([]);
+      // The provisioning build is part of the wave: it never started.
+      expect(called(r.log, "pnpm --filter @oa/provisioning")).toEqual([]);
+      expect(promoted(r.log)).toEqual([]);
+    });
+
+    it("no change passes, and the check ran once, with the env", () => {
+      const r = go();
+      expect(r.code, r.err).toBe(0);
+      expect(called(r.log, "do-class-check")).toEqual(["do-class-check prod"]);
+    });
+
+    it("the preflight runs it too (read-only)", () => {
+      const r = go({ args: ["--preflight"], doChange: true });
+      expect(r.code).toBe(1);
+      expect(r.writes).toEqual([]);
+    });
   });
 
   it("hands each target this commit's own files, one scoped secret and VERIFY_ONLY off", () => {
@@ -443,7 +804,7 @@ describe("deploy-env.sh", () => {
     );
   });
 
-  it("writes one line per target to WORKER_VERSIONS_FILE: the tag when deployed", () => {
+  it("writes one line per target to WORKER_VERSIONS_FILE: the tag when promoted", () => {
     const r = go();
     expect(r.code, r.err).toBe(0);
     expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
@@ -464,14 +825,14 @@ describe("deploy-env.sh", () => {
     expect(Object.keys(v)).toEqual(FULL.split(","));
     // A Worker that failed or did not start also says what is live there now;
     // zones is no Worker.
-    expect(v.provisioner).toBe(`failed; live ${TAG}`);
+    expect(v.provisioner).toBe(`failed; live ${OLD}`);
     for (const t of ["dispatch", "scheduler"])
-      expect(v[t]).toBe(`not started; live ${TAG}`);
+      expect(v[t]).toBe(`not started; live ${OLD}`);
     expect(v.zones).toBe("not started");
     expect(r.versions).toContain(`platform-db: ${TAG}`);
-    // Nothing after the wave deploy ran.
+    // Nothing after the upload wave ran.
     expect(called(r.log, "zones ")).toEqual([]);
-    expect(targetsRun(r.log)).not.toContain("scheduler");
+    expect(promoted(r.log)).toEqual([]);
     expect(marks(r.log)).toEqual([]);
     expect(wakes(r.log)).toEqual([]);
   });
@@ -486,20 +847,21 @@ describe("deploy-env.sh", () => {
     expect(b.versions).toContain(`platform-db: ${TAG}`);
   });
 
-  it("a failing zones step stops before the scheduler and the final step", () => {
+  it("a failing zones step stops before the scheduler's promote and the final step", () => {
     const r = go({ failZones: true });
     expect(r.code).not.toBe(0);
-    expect(targetsRun(r.log)).not.toContain("scheduler");
+    expect(promoted(r.log)).not.toContain("scheduler");
     expect(marks(r.log)).toEqual([]);
     expect(wakes(r.log)).toEqual([]);
     expect(r.versions).toContain("zones: failed");
-    expect(r.versions).toContain(`scheduler: not started; live ${TAG}`);
+    // Uploaded and verified, not promoted: its version id is the status.
+    expect(r.versions).toContain(`scheduler: uploaded ${vid("scheduler")}`);
     // A full deploy that fails still reports the token's end date.
     expect(called(r.log, "deploy-token-expiry")).toHaveLength(1);
   });
 
-  it("a failing scheduler leaves no mark and no wake", () => {
-    const r = go({ failTargets: ["scheduler"] });
+  it("a failing scheduler promote leaves no mark and no wake", () => {
+    const r = go({ failPromote: ["scheduler"] });
     expect(r.code).not.toBe(0);
     expect(marks(r.log)).toEqual([]);
     expect(wakes(r.log)).toEqual([]);
@@ -747,7 +1109,7 @@ describe("deploy-env.sh", () => {
       });
 
     it("is refused on prod, before anything", () => {
-      for (const fault of ["start", "deploy:3"]) {
+      for (const fault of ["start", "upload:last", "promote:3"]) {
         const r = go({
           env: "prod",
           env_: { DRILL_FAULT: fault, GITHUB_RUN_ATTEMPT: "1" },
@@ -766,12 +1128,16 @@ describe("deploy-env.sh", () => {
       expect(p.log).toEqual([]);
     });
 
-    it("refuses a form it does not know", () => {
+    it("refuses a form it does not know (deploy:N is gone)", () => {
       for (const fault of [
         "bogus",
-        "deploy:",
-        "deploy:0",
-        "deploy:x",
+        "promote:",
+        "promote:0",
+        "promote:9",
+        "promote:x",
+        "upload:1",
+        "upload:",
+        "deploy:3",
         "start:1",
       ]) {
         const r = drill(fault, "1");
@@ -792,79 +1158,98 @@ describe("deploy-env.sh", () => {
     }
     for (const attempt of ["3", "4", "10"]) {
       it(`does not fire on attempt ${attempt}`, () => {
-        const r = drill("start", attempt);
-        expect(r.code, r.err).toBe(0);
-        expect(r.all).not.toContain("drill fault");
-        expect(marks(r.log)).toHaveLength(1);
+        for (const fault of ["start", "upload:last", "promote:3"]) {
+          const r = drill(fault, attempt);
+          expect(r.code, `${fault}: ${r.err}`).toBe(0);
+          expect(r.all).not.toContain("drill fault");
+          expect(marks(r.log)).toHaveLength(1);
+        }
       });
     }
     it("does not fire when the attempt is unknown", () => {
-      const r = drill("deploy:3", undefined);
+      const r = drill("promote:3", undefined);
       expect(r.code, r.err).toBe(0);
       expect(r.all).not.toContain("drill fault");
     });
 
-    // The Workers that deploy in order of readiness: auth-broker,
-    // directory-broker, billing and inventory need only platform-db; the
-    // provisioner needs billing; provisioning needs the provisioner.
-    const WAVE_WORKERS = [
-      "auth-broker",
-      "directory-broker",
-      "billing",
-      "provisioner",
-      "provisioning",
-      "dispatch",
-      "inventory",
-    ];
-    for (const [n, want] of [
-      [1, ["auth-broker"]],
-      [3, ["auth-broker", "directory-broker", "billing"]],
-      [
-        5,
-        [
-          "auth-broker",
-          "directory-broker",
-          "billing",
-          "inventory",
-          "provisioner",
-        ],
-      ],
-    ] as const) {
-      for (const attempt of ["1", "2"]) {
-        it(`deploy:${n} on attempt ${attempt}: exactly ${n} Workers finish, no later step, no mark`, () => {
-          const r = drill(`deploy:${n}`, attempt);
-          expect(r.code).not.toBe(0);
-          expect(r.all).toContain("drill fault");
-          // No Worker starts once N have started, so exactly N ran.
-          const ran = targetsRun(r.log).filter((t) => WAVE_WORKERS.includes(t));
-          expect([...ran].sort()).toEqual([...want].sort());
-          const done = (r.versions ?? [])
-            .filter((l) => l.endsWith(`: ${TAG}`))
-            .map((l) => l.split(":")[0] as string)
-            .filter((t) => WAVE_WORKERS.includes(t));
-          expect([...done].sort()).toEqual([...want].sort());
-          // The other Workers did not start, and say what is live.
-          for (const t of WAVE_WORKERS.filter(
-            (w) => !want.includes(w as never),
-          ))
-            expect(r.versions).toContain(`${t}: not started; live ${TAG}`);
-          expect(r.versions).toContain(`scheduler: not started; live ${TAG}`);
-          expect(called(r.log, "zones ")).toEqual([]);
-          expect(targetsRun(r.log)).not.toContain("scheduler");
-          expect(marks(r.log)).toEqual([]);
-          expect(wakes(r.log)).toEqual([]);
-          expect(called(r.log, "fleet-wake-capable")).toEqual([]);
-        });
-      }
+    for (const attempt of ["1", "2"]) {
+      it(`upload:last on attempt ${attempt}: every Worker uploaded, none promoted, production wholly on the old release`, () => {
+        const r = drill("upload:last", attempt);
+        expect(r.code).toBe(1);
+        expect(r.all).toContain("drill fault");
+        expect(targetsRun(r.log).sort()).toEqual(
+          FULL.split(",")
+            .filter((t) => t !== "zones")
+            .sort(),
+        );
+        expect(promoted(r.log)).toEqual([]);
+        expect(rolledBack(r.log)).toEqual([]);
+        expect(called(r.log, "zones ")).toEqual([]);
+        expect(called(r.log, "post-promote ")).toEqual([]);
+        expect(marks(r.log)).toEqual([]);
+        expect(wakes(r.log)).toEqual([]);
+        // The live tag every Worker reads through the stubs is still the old one:
+        // nothing marked a Worker promoted.
+        expect(
+          readdirSync(r.state).filter((f) => f.startsWith("promoted-")),
+        ).toEqual([]);
+        for (const w of WORKER_TARGETS)
+          expect(r.versions).toContain(`${w}: uploaded ${vid(w)}`);
+      });
     }
-    it("deploy:8 fails after the scheduler, before the final check", () => {
-      const r = drill("deploy:8", "1");
-      expect(r.code).not.toBe(0);
-      expect(r.all).toContain("drill fault");
-      expect(targetsRun(r.log)).toContain("scheduler");
+
+    // promote:N: the Nth Worker of the promote order, the scheduler last.
+    for (const n of [1, 3, 5, 7]) {
+      it(`promote:${n} on attempt 1: ${n} promoted, the rest not, no rollback, exit 1`, () => {
+        const r = drill(`promote:${n}`, "1");
+        expect(r.code).toBe(1);
+        expect(r.all).toContain("drill fault");
+        expect(promoted(r.log)).toEqual(PROMOTE_ORDER.slice(0, n));
+        expect(rolledBack(r.log)).toEqual([]);
+        expect(r.all).toContain("the rerun finishes forward");
+        expect(called(r.log, "zones ")).toEqual(n < 7 ? [] : []);
+        expect(marks(r.log)).toEqual([]);
+        expect(wakes(r.log)).toEqual([]);
+        expect(called(r.log, "fleet-wake-capable")).toEqual([]);
+        for (const w of PROMOTE_ORDER.slice(0, n))
+          expect(r.versions).toContain(`${w}: ${TAG}`);
+        for (const w of PROMOTE_ORDER.slice(n))
+          expect(r.versions).toContain(`${w}: uploaded ${vid(w)}`);
+      });
+    }
+
+    it("promote:3 on attempt 2: the three roll back, in reverse order, to the previous release; exit 1", () => {
+      const r = drill("promote:3", "2");
+      expect(r.code).toBe(1);
+      expect(promoted(r.log)).toEqual(PROMOTE_ORDER.slice(0, 3));
+      expect(rolledBack(r.log)).toEqual([
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      for (const w of ["auth-broker", "directory-broker", "billing"])
+        expect(r.versions).toContain(`${w}: rolled back to ${OLD}`);
       expect(marks(r.log)).toEqual([]);
       expect(wakes(r.log)).toEqual([]);
     });
+
+    it("promote:3 on attempt 3: the drill does not fire, everything is promoted and the final check passes", () => {
+      const r = drill("promote:3", "3");
+      expect(r.code, r.err).toBe(0);
+      expect(promoted(r.log)).toEqual(PROMOTE_ORDER);
+      expect(marks(r.log)).toHaveLength(1);
+      expect(wakes(r.log)).toHaveLength(1);
+    });
+
+    it("the whole drill: attempt 1 promotes three, attempt 2 rolls them back, attempt 3 finishes", () => {
+      const a1 = drill("promote:3", "1");
+      expect(promoted(a1.log)).toHaveLength(3);
+      const a2 = drill("promote:3", "2");
+      expect(rolledBack(a2.log)).toHaveLength(3);
+      const a3 = drill("promote:3", "3");
+      expect(a3.code, a3.err).toBe(0);
+    });
+
     // Every N up to the target list's Worker count fires before the final
     // check: the last Worker is the scheduler, 8 with billing, 7 without.
     for (const [list, targets, count] of [
@@ -872,28 +1257,24 @@ describe("deploy-env.sh", () => {
       ["without billing", NOBILLING, 7],
     ] as const) {
       for (let n = 1; n <= count; n++) {
-        it(`${list}: deploy:${n} never reaches the mark or the wake`, () => {
-          const r = drill(`deploy:${n}`, "1", { targets });
+        it(`${list}: promote:${n} never reaches the mark or the wake`, () => {
+          const r = drill(`promote:${n}`, "1", { targets });
           expect(r.code).not.toBe(0);
           expect(r.all).toContain("drill fault");
           expect(marks(r.log)).toEqual([]);
           expect(wakes(r.log)).toEqual([]);
           expect(called(r.log, "fleet-wake-capable")).toEqual([]);
-          if (n === count) expect(targetsRun(r.log)).toContain("scheduler");
-          else expect(targetsRun(r.log)).not.toContain("scheduler");
+          expect(promoted(r.log)).toHaveLength(n);
+          if (n === count) expect(promoted(r.log)).toContain("scheduler");
+          else expect(promoted(r.log)).not.toContain("scheduler");
         });
       }
-      it(`${list}: deploy:${count + 1} is refused before any call`, () => {
-        const r = drill(`deploy:${count + 1}`, "1", { targets });
+      it(`${list}: promote:${count + 1} is refused before any call`, () => {
+        const r = drill(`promote:${count + 1}`, "1", { targets });
         expect(r.code).not.toBe(0);
         expect(r.err).toContain("DRILL_FAULT");
         expect(r.log).toEqual([]);
       });
     }
-    it("deploy:3 does not fire on attempt 3", () => {
-      const r = drill("deploy:3", "3");
-      expect(r.code, r.err).toBe(0);
-      expect(marks(r.log)).toHaveLength(1);
-    });
   });
 });
