@@ -649,6 +649,9 @@ describe("direct mode: stage, landBranch, land", () => {
     runs?: ReturnType<typeof ciRun>[];
     /** the jobs of each run, by id; a run not listed has REQUIRED, all full. */
     jobs?: Record<number, ReturnType<typeof job>[]>;
+    /** stderr of a failed read of ci.yml's runs, or of a run's jobs. */
+    runsError?: string;
+    jobsError?: string;
     refs?: string[];
     gate?: GateWorld;
     landBot?: string;
@@ -744,8 +747,11 @@ describe("direct mode: stage, landBranch, land", () => {
           },
         ]);
       if (path.includes("actions/workflows/ci.yml/runs?"))
-        return ok({ workflow_runs: o.runs ?? [ciRun()] });
+        return o.runsError
+          ? fail(o.runsError)
+          : ok({ workflow_runs: o.runs ?? [ciRun()] });
       const jr = /actions\/runs\/(\d+)\/jobs\?/.exec(path);
+      if (jr && o.jobsError) return fail(o.jobsError);
       if (jr)
         return ok([
           {
@@ -1015,6 +1021,22 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(() => w.one()).toThrow("lockfile-sensitive");
       expect(writes(w.calls).map((a) => a[2])).toEqual(["DELETE"]);
     });
+
+    // #739 review: only a CI verdict read in full is red. A failed read of the
+    // runs or jobs is an error before any ref write, never a drop or rebuild.
+    it.each([
+      ["the runs read", { runsError: "gh: HTTP 403" }, ["pnpm-lock.yaml"]],
+      ["the runs read", { runsError: "gh: HTTP 403" }, ["apps/x.ts"]],
+      ["the jobs read", { jobsError: "gh: HTTP 403" }, ["pnpm-lock.yaml"]],
+      ["the jobs read", { jobsError: "gh: HTTP 403" }, ["apps/x.ts"]],
+    ] as [string, Partial<LandWorld>, string[]][])(
+      "a failed %s on a moved main (%#) throws that error and writes nothing",
+      (_n, o, files) => {
+        const w = landWorld({ ...o, mains: [MAIN2], moved: { files } });
+        expect(() => w.one()).toThrow("HTTP 403");
+        expect(writes(w.calls)).toHaveLength(0);
+      },
+    );
 
     it("a red run on a moved main still waits while the release gate is shut", () => {
       const w = landWorld({

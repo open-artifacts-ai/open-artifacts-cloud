@@ -419,6 +419,9 @@ type CiJob = {
  * Returns why to wait (no such run yet, or still running); throws when the run
  * failed or was not full (landBranch rebuilds the branch once main moves).
  */
+/** A CI verdict read in full that is not green (#729): red, skipped or the short path. */
+class CiRed extends Error {}
+
 function fullCiRun(
   r: ReturnType<typeof reader>,
   branch: string,
@@ -444,7 +447,7 @@ function fullCiRun(
     return `${wf} run ${run.id} on ${branch} at ${head} is ${run.status}`;
   const left = `${branch} is rebuilt on main's head when main moves (a port), and CI decides again`;
   if (run.conclusion !== "success")
-    throw new Error(
+    throw new CiRed(
       `${wf} run ${run.id} on ${branch} at ${head} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
     );
   const jobs = (
@@ -458,7 +461,7 @@ function fullCiRun(
   for (const name of required) {
     const job = jobs.find((j) => j.name === name);
     if (job?.status !== "completed" || job.conclusion !== "success")
-      throw new Error(
+      throw new CiRed(
         `required job ${name} is ${job ? job.conclusion : "missing"} in ${wf} run ${run.id} at ${head}; ${left}`,
       );
   }
@@ -474,7 +477,7 @@ function fullCiRun(
     ),
   );
   if (short)
-    throw new Error(
+    throw new CiRed(
       `job ${short.name} in ${wf} run ${run.id} at ${head} took the pin-only short path, not a full run; ${left}`,
     );
   return undefined;
@@ -558,6 +561,8 @@ export function landBranch(o: {
   try {
     notYet = fullCiRun(r, o.branch, head, required);
   } catch (e) {
+    // Only a verdict read in full is red; a failed read throws before any write.
+    if (!(e instanceof CiRed)) throw e;
     red = e;
   }
   if (notYet) return { action: "waiting", why: notYet };
