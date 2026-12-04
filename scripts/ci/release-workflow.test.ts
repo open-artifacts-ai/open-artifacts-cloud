@@ -82,10 +82,7 @@ function calledWorkflows(
   return out;
 }
 /** selfReads over a workflow and everything it calls. */
-function allSelfReads(
-  w: Any,
-  read?: (f: string) => Any,
-): string[] {
+function allSelfReads(w: Any, read?: (f: string) => Any): string[] {
   return [
     ...selfReads(w),
     ...calledWorkflows(w, read).flatMap(([f, sub]) =>
@@ -308,7 +305,10 @@ describe("the shape checks catch what they claim", () => {
     // A clean called workflow adds nothing.
     expect(
       allSelfReads(w, (f) => ({
-        jobs: f === "mid.yml" ? { m: { uses: "./.github/workflows/ok.yml" } } : { o: { steps: [{ run: "echo hi" }] } },
+        jobs:
+          f === "mid.yml"
+            ? { m: { uses: "./.github/workflows/ok.yml" } }
+            : { o: { steps: [{ run: "echo hi" }] } },
       })),
     ).toEqual([]);
   });

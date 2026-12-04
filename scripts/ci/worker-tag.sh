@@ -7,6 +7,7 @@
 # any API error fails (exit 1) and prints nothing on stdout. No retry: a read
 # that lags just after a deploy fails closed, and the chain halts. The token
 # reaches curl on stdin (hosted-cf.sh), never argv.
+# The billing service is read too, as platform-tags.sh does (cloud #729).
 # Usage: CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=<32 hex> scripts/ci/worker-tag.sh staging|prod <app>
 set -euo pipefail
 
@@ -17,7 +18,7 @@ case "$1" in
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
 case "$2" in
-  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning) ;;
+  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing) ;;
   *) echo "app must be a platform Worker" >&2; exit 2 ;;
 esac
 : "${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}"

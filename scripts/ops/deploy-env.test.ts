@@ -847,9 +847,7 @@ describe("deploy-env.sh", () => {
           for (const t of WAVE_WORKERS.filter(
             (w) => !want.includes(w as never),
           ))
-            expect(r.versions).toContain(
-              `${t}: not started; live ${t === "billing" ? "unreadable" : TAG}`,
-            );
+            expect(r.versions).toContain(`${t}: not started; live ${TAG}`);
           expect(r.versions).toContain(`scheduler: not started; live ${TAG}`);
           expect(called(r.log, "zones ")).toEqual([]);
           expect(targetsRun(r.log)).not.toContain("scheduler");
