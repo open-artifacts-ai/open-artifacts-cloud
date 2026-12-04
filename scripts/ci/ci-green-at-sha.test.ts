@@ -16,7 +16,13 @@ const job = (
   name: string,
   status: unknown = "completed",
   conclusion: unknown = "success",
-) => ({ name, status, conclusion });
+) => ({
+  name,
+  status,
+  conclusion,
+  run_attempt: 1,
+  started_at: "2026-12-04T00:01:00Z",
+});
 const green = () => REQ.map((n) => job(n));
 const run = (id: number, o: Record<string, unknown> = {}) => ({
   id,
@@ -26,6 +32,8 @@ const run = (id: number, o: Record<string, unknown> = {}) => ({
   status: "completed",
   conclusion: "success",
   created_at: "2026-12-04T00:00:00Z",
+  run_attempt: 1,
+  run_started_at: "2026-12-04T00:00:00Z",
   ...o,
 });
 type World = { runs: unknown[]; jobs: Record<number, unknown> };
@@ -149,6 +157,74 @@ describe("ciGreenAtSha", () => {
     expect(
       go({ runs: [run(1, { conclusion: null })], jobs: { 1: green() } }).ok,
     ).toBe(false);
+  });
+
+  it("red then green passes: an earlier red run never vetoes a later fully green one", () => {
+    const red = [
+      job("scripts"),
+      job("lint", "completed", "failure"),
+      job("e2e (admin)"),
+    ];
+    const w: World = {
+      runs: [
+        run(1, { conclusion: "failure", created_at: "2026-12-04T00:00:00Z" }),
+        run(2, {
+          head_branch: "pin-land/v1",
+          created_at: "2026-12-04T01:00:00Z",
+        }),
+      ],
+      jobs: { 1: red, 2: green() },
+    };
+    expect(go(w)).toEqual({ ok: true, run: 2 });
+    // and a green run followed by a red one passes too
+    w.runs = [
+      run(1, { created_at: "2026-12-04T00:00:00Z" }),
+      run(2, { conclusion: "failure", created_at: "2026-12-04T01:00:00Z" }),
+    ];
+    w.jobs = { 1: green(), 2: red };
+    expect(go(w)).toEqual({ ok: true, run: 1 });
+  });
+
+  describe("reruns", () => {
+    const at = (attempt: number, started: string) => (n: string) => ({
+      ...job(n),
+      run_attempt: attempt,
+      started_at: started,
+    });
+    const rerun = { run_attempt: 2, run_started_at: "2026-12-04T02:00:00Z" };
+    it("a whole-workflow rerun counts: every required job ran in the latest attempt", () => {
+      const jobs = REQ.map(at(2, "2026-12-04T02:00:30Z"));
+      expect(go({ runs: [run(1, rerun)], jobs: { 1: jobs } })).toEqual({
+        ok: true,
+        run: 1,
+      });
+    });
+    it("a failed-only rerun refuses: a required job carried from an earlier attempt", () => {
+      const jobs = [
+        at(1, "2026-12-04T00:01:00Z")("scripts"),
+        at(2, "2026-12-04T02:00:30Z")("lint"),
+        at(1, "2026-12-04T00:01:00Z")("e2e (admin)"),
+      ];
+      const r = go({ runs: [run(1, rerun)], jobs: { 1: jobs } });
+      expect(r.ok).toBe(false);
+      expect(JSON.stringify(r)).toContain("failed-only rerun");
+    });
+    it("a job whose attempt matches but that started before the latest attempt refuses", () => {
+      const jobs = REQ.map(at(2, "2026-12-04T00:01:00Z"));
+      expect(go({ runs: [run(1, rerun)], jobs: { 1: jobs } }).ok).toBe(false);
+    });
+    it("a missing attempt or start time refuses", () => {
+      for (const drop of ["run_attempt", "started_at"]) {
+        const jobs = green().map((j) => ({ ...j, [drop]: undefined }));
+        expect(go({ runs: [run(1)], jobs: { 1: jobs } }).ok, drop).toBe(false);
+      }
+      expect(
+        go({
+          runs: [run(1, { run_started_at: undefined })],
+          jobs: { 1: green() },
+        }).ok,
+      ).toBe(false);
+    });
   });
 
   it("a different sha refuses", () => {
