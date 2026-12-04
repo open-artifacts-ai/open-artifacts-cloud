@@ -22,6 +22,9 @@
 // The token goes in a request header, never argv, and is never printed.
 // Usage: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID BILLING_DB_ID
 //   MAIN_BILLING_MIGRATION_LOCK [VERIFY_ONLY]  node scripts/ops/billing-db.ts staging|prod
+// `billing-db.ts preflight staging|prod` (deploy-env.sh --preflight) only reads:
+// the tracker must be a prefix of the pinned files with their pins; pending
+// files pass; no tracker counts as none (an empty D1). Only SELECTs.
 import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +34,7 @@ import {
   loadMigrations,
   type Migration,
   pinDrift,
+  preflightTracker,
   Refused,
 } from "./platform-db.ts";
 
@@ -126,9 +130,10 @@ if (
     console.error(msg);
     process.exit(code);
   };
-  const env = process.argv[2];
+  const preflight = process.argv[2] === "preflight";
+  const env = preflight ? process.argv[3] : process.argv[2];
   if (env !== "staging" && env !== "prod")
-    fail("usage: billing-db.ts staging|prod", 2);
+    fail("usage: billing-db.ts [preflight] staging|prod", 2);
   const worker = `oa-${env === "prod" ? "p" : "s"}-billing`;
   const { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, BILLING_DB_ID } =
     process.env;
@@ -154,6 +159,24 @@ if (
     if (drift.problems.length) throw new Refused(drift.problems.join("; "));
     for (const n of drift.aheadOnMain)
       console.error(`${worker}: main pins ${n}, not in this tag yet; skipped`);
+    if (preflight) {
+      const r = await preflightTracker({
+        db: d1({
+          token: CLOUDFLARE_API_TOKEN as string,
+          accountId: CLOUDFLARE_ACCOUNT_ID as string,
+          databaseId: BILLING_DB_ID as string,
+        }),
+        migrations: loadMigrations(
+          join(root, "apps/billing/migrations"),
+          lockFile,
+        ),
+        table: "billing_migrations",
+      });
+      console.log(
+        `${worker}: preflight ok, ${r.tracked} tracked, ${r.pending} pending`,
+      );
+      process.exit(0);
+    }
     await run({
       db: d1({
         token: CLOUDFLARE_API_TOKEN as string,

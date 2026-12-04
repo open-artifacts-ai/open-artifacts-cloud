@@ -169,6 +169,19 @@ ALLOW=(
   .github/workflows/cloud-release-prebuild.yml
   scripts/ci/cloud-release-prebuild.test.ts
   scripts/ci/cloud-release-prod.test.ts
+  # One release run at one commit (cloud #729, PR 2): the run, its watcher,
+  # the shared deploy script and their helpers and tests.
+  .github/workflows/release.yml
+  .github/workflows/release-watch.yml
+  scripts/ci/release-workflow.test.ts
+  scripts/ci/release-watch.ts
+  scripts/ci/release-watch.test.ts
+  scripts/ci/attach-release.sh
+  scripts/ci/attach-release.test.ts
+  scripts/ci/hosted-cf-retry.test.ts
+  scripts/ops/deploy-env.sh
+  scripts/ops/deploy-env.test.ts
+  scripts/ops/migration-preflight.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

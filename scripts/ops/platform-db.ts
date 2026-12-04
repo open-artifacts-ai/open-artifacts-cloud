@@ -38,6 +38,12 @@
 //   node scripts/ops/platform-db.ts unmark-verified staging|prod
 //     deletes every `platform_verified:*` key (a break-glass run).
 //   The log names the mark and nothing else (no counts).
+// The read-only check before a release writes anything (deploy-env.sh
+// --preflight): same token, ids and MAIN_MIGRATION_LOCK; only SELECTs.
+//   node scripts/ops/platform-db.ts preflight staging|prod
+//     the tracker must be a prefix of this commit's pinned files, each with its
+//     pin (a row the commit lacks, or another sha256, refuses); files the
+//     tracker lacks are pending, which passes; a missing tracker counts as none.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -567,6 +573,44 @@ export async function run({
   log(`${migrations.length} migrations tracked, shapes match`);
 }
 
+/**
+ * The read-only check before a deploy writes anything: the tracker table's rows
+ * must be a prefix of the pinned files, each with its pin. Pending files pass
+ * (additive migrations are the deploy's to apply), and a database without the
+ * tracker counts as none applied. Only SELECTs. Returns the counts.
+ */
+export async function preflightTracker({
+  db,
+  migrations,
+  table,
+}: {
+  db: Db;
+  migrations: Migration[];
+  table: "platform_migrations" | "billing_migrations";
+}): Promise<{ tracked: number; pending: number }> {
+  const exists = await db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+    [table],
+  );
+  const rows = exists.length
+    ? (await db.all(`SELECT name, sha256 FROM ${table} ORDER BY name`)).map(
+        (r) => ({ name: String(r.name), sha256: String(r.sha256) }),
+      )
+    : [];
+  const pins = new Map(migrations.map((m) => [m.name, m.sha256]));
+  rows.forEach((r, i) => {
+    if (!pins.has(r.name))
+      throw new Refused(`the tracker lists ${r.name}, which is not pinned`);
+    if (pins.get(r.name) !== r.sha256)
+      throw new Refused(`the tracker's sha256 for ${r.name} is not its pin`);
+    if (migrations[i]?.name !== r.name)
+      throw new Refused(
+        `the tracker is not a prefix of the pinned files (at ${r.name})`,
+      );
+  });
+  return { tracked: rows.length, pending: migrations.length - rows.length };
+}
+
 const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/;
 /** D1 errors are retried: this many attempts, backing off 1 s, then 2 s. */
 export const MARK_ATTEMPTS = 3;
@@ -703,7 +747,9 @@ if (
   realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
 ) {
   const mode =
-    process.argv[2] === "mark-verified" || process.argv[2] === "unmark-verified"
+    process.argv[2] === "mark-verified" ||
+    process.argv[2] === "unmark-verified" ||
+    process.argv[2] === "preflight"
       ? process.argv[2]
       : null;
   const env = mode ? process.argv[3] : process.argv[2];
@@ -713,7 +759,7 @@ if (
   };
   if (env !== "staging" && env !== "prod")
     fail(
-      "usage: platform-db.ts [mark-verified staging|prod vX.Y.Z | unmark-verified staging|prod | staging|prod]",
+      "usage: platform-db.ts [mark-verified staging|prod vX.Y.Z | unmark-verified staging|prod | preflight staging|prod | staging|prod]",
       2,
     );
   if (mode === "mark-verified" && !process.argv[4])
@@ -729,7 +775,7 @@ if (
     )
   )
     fail("PLATFORM_DB_ID must be a uuid", 2);
-  if (mode) {
+  if (mode && mode !== "preflight") {
     try {
       const db = d1({
         token: CLOUDFLARE_API_TOKEN as string,
@@ -737,7 +783,11 @@ if (
         databaseId: PLATFORM_DB_ID as string,
       });
       const log = (s: string) => console.log(`oa-${env?.[0]}-platform: ${s}`);
-      const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+      // MARK_SLEEP_MS=0 (tests): the retries' waits cost nothing.
+      const sleep = (ms: number) =>
+        new Promise<void>((r) =>
+          setTimeout(r, process.env.MARK_SLEEP_MS === "0" ? 0 : ms),
+        );
       if (mode === "mark-verified")
         await markVerified({
           db,
@@ -768,6 +818,24 @@ if (
       console.error(
         `oa-${env?.[0]}-platform: main pins ${n}, not in this tag yet; skipped`,
       );
+    if (mode === "preflight") {
+      const r = await preflightTracker({
+        db: d1({
+          token: CLOUDFLARE_API_TOKEN as string,
+          accountId: CLOUDFLARE_ACCOUNT_ID as string,
+          databaseId: PLATFORM_DB_ID as string,
+        }),
+        migrations: loadMigrations(
+          join(root, "apps/platform-db/migrations"),
+          lockFile,
+        ),
+        table: "platform_migrations",
+      });
+      console.log(
+        `oa-${env?.[0]}-platform: preflight ok, ${r.tracked} tracked, ${r.pending} pending`,
+      );
+      process.exit(0);
+    }
     await run({
       db: d1({
         token: CLOUDFLARE_API_TOKEN as string,
