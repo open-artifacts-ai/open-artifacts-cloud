@@ -240,6 +240,16 @@ describe("pin-bump and pin-land runs", () => {
   });
 });
 
+describe("reading in the watcher", () => {
+  it("an unreadable conclusion changes nothing", () => {
+    for (const conclusion of ["", "neutral", "stale", "weird"])
+      expect(decide({ ...base, conclusion }).action, conclusion).toBe("none");
+    expect(decide({ ...base, conclusion: "startup_failure" }).action).toBe(
+      "rerun",
+    );
+  });
+});
+
 describe("collect", () => {
   const jobs = {
     jobs: [

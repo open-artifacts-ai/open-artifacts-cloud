@@ -71,6 +71,7 @@ const gateAnswer = (g: GateWorld = {}, path = "") => {
   const n = {
     workflow: "release.yml",
     id: 9,
+    status: "completed",
     conclusion: "success",
     attempt: 1,
     event: "push",
