@@ -91,7 +91,8 @@ describe("cloud-release-prod.yml", () => {
     const run = runOf("publish-and-deploy-prod");
     expect(run).toContain('publish-release --env prod --tag "$TAG"');
     expect(run).not.toContain("--env staging");
-    expect(run).toContain("scripts/hosted/src/");
+    // The tag's own publish CLI, never a copy of main's (#727).
+    expect(run).not.toContain(".deploy-logic");
     expect(run).toContain("mark-verified prod");
     expect(run).toContain("fleet-wake.sh");
   });

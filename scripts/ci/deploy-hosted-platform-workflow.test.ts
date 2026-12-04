@@ -254,7 +254,7 @@ describe("deploy-hosted-platform.yml", () => {
     }
   });
 
-  it("deploys the tag's code with main's deploy scripts", () => {
+  it("deploys the tag's code with the tag's own scripts (#727)", () => {
     const outs = steps.filter((s) =>
       String(s.uses).startsWith("actions/checkout@"),
     );
@@ -270,52 +270,40 @@ describe("deploy-hosted-platform.yml", () => {
       steps[steps.indexOf(outs[1] as Record<string, unknown>) + 1];
     expect(overlay?.uses).toBe("./_cloud/.github/actions/overlay");
     expect(overlay?.with).toEqual({ "exact-tag": "${{ inputs.tag }}" });
+    // Everything run is the tag's (#727): main only for its two locks, as data.
     expect(outs[2]?.with).toMatchObject({
       ref: "${{ github.sha }}",
-      path: ".deploy-logic",
+      path: ".main-locks",
       "sparse-checkout":
-        "scripts/ops\nscripts/ci\npackages/provision/src\napps/platform-db\napps/billing\n.github/hosted\n",
+        "apps/billing/migration-lock.json\napps/platform-db/migration-lock.json\n",
+      "sparse-checkout-cone-mode": false,
     });
-    const use = named("Use main's deploy scripts").run as string;
-    expect(use).toContain(
-      "for f in deploy-hosted-platform.sh deploy-waves.sh deploy-platform-worker.sh hosted-zones.sh platform-db.ts billing-db.ts check-migration-lock.mjs wrangler-env.ts broker-key.ts; do",
+    const keep = named("Keep main's migration locks (data only)").run as string;
+    expect(keep).toContain(
+      'cp .main-locks/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-locks/migration-lock.json"',
     );
-    // The broker's Google client pin is main's, never the tag's.
-    expect(use).toContain(
-      'cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"',
+    expect(keep).toContain(
+      'cp .main-locks/apps/billing/migration-lock.json "$RUNNER_TEMP/main-locks/billing-migration-lock.json"',
     );
+    expect(keep).not.toMatch(/scripts\/|wfp\.ts|\.github\/hosted/);
+    // The broker's Google client pin is the tag's own provision.
     expect(named("Deploy and verify").env.BROKER_PIN_FILE).toBe(
-      "${{ runner.temp }}/main-wfp.ts",
+      "${{ github.workspace }}/packages/provision/src/wfp.ts",
     );
-    expect(steps.indexOf(named("Use main's deploy scripts"))).toBeLessThan(
-      steps.indexOf(named("Deploy and verify")),
-    );
-    // The constants and the id lookup are main's too, never the tag's.
-    expect(use).toContain(
-      "for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh staging-first-gate.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do",
-    );
-    expect(use).toContain(
-      'cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"',
-    );
-    // main's migration pins, never the tag's own lock alone.
-    expect(use).toContain(
-      'cp .deploy-logic/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-ci/migration-lock.json"',
-    );
+    expect(
+      steps.indexOf(named("Keep main's migration locks (data only)")),
+    ).toBeLessThan(steps.indexOf(named("Deploy and verify")));
     expect(named("Deploy and verify").env.MAIN_MIGRATION_LOCK).toBe(
-      "${{ runner.temp }}/main-ci/migration-lock.json",
-    );
-    // The billing database's pins are main's too (staging's billing target).
-    expect(use).toContain(
-      'cp .deploy-logic/apps/billing/migration-lock.json "$RUNNER_TEMP/main-ci/billing-migration-lock.json"',
+      "${{ runner.temp }}/main-locks/migration-lock.json",
     );
     expect(named("Deploy and verify").env.MAIN_BILLING_MIGRATION_LOCK).toBe(
-      "${{ runner.temp }}/main-ci/billing-migration-lock.json",
+      "${{ runner.temp }}/main-locks/billing-migration-lock.json",
     );
   });
 
-  it("loads main's committed constants, then resolves the resource ids, before deploying; no variables", () => {
+  it("loads the tag's committed constants, then resolves the resource ids, before deploying; no variables", () => {
     const i = (n: string) => steps.indexOf(named(n));
-    expect(i("Use main's deploy scripts")).toBeLessThan(
+    expect(i("Keep main's migration locks (data only)")).toBeLessThan(
       i("Load the hosted constants"),
     );
     // The release chain's re-check (#1343) sits between: it needs the
@@ -338,7 +326,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     expect(named("Load the hosted constants")).toMatchObject({
       env: { DEPLOY_ENV: "${{ inputs.env }}" },
-      run: 'bash "$RUNNER_TEMP/main-ci/hosted-constants.sh" "$DEPLOY_ENV" "$RUNNER_TEMP/main-ci/hosted"',
+      run: 'bash scripts/ci/hosted-constants.sh "$DEPLOY_ENV" .github/hosted',
     });
     expect(named("Resolve the resource ids")).toMatchObject({
       env: {
@@ -347,7 +335,7 @@ describe("deploy-hosted-platform.yml", () => {
         TARGETS: "${{ inputs.targets }}",
         CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
       },
-      run: 'bash "$RUNNER_TEMP/main-ci/hosted-resource-ids.sh" "$DEPLOY_ENV"',
+      run: 'bash scripts/ci/hosted-resource-ids.sh "$DEPLOY_ENV"',
     });
     expect(Object.keys(named("Resolve the resource ids").env)).toHaveLength(3);
     expect(named("Load the hosted constants").if).toBeUndefined();
@@ -856,9 +844,7 @@ describe("deploy-hosted-platform.yml", () => {
 
   it("every prod deploy waits for a green staging run of the tag, whatever its targets, before anything deploys (#1412)", () => {
     const g = named("Staging passed this tag");
-    expect(g.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/staging-first-gate.sh" "$TAG"',
-    );
+    expect(g.run).toBe('bash scripts/ci/staging-first-gate.sh "$TAG"');
     expect(g.env).toEqual({
       TAG: "${{ inputs.tag }}",
       GH_TOKEN: "${{ github.token }}",
@@ -884,7 +870,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(runsFor("staging", false)).toBe(false);
     expect(runsFor("staging", true)).toBe(false);
     const i = (n: string) => steps.indexOf(named(n));
-    expect(i("Use main's deploy scripts")).toBeLessThan(
+    expect(i("Keep main's migration locks (data only)")).toBeLessThan(
       i("Staging passed this tag"),
     );
     expect(i("Staging passed this tag")).toBeLessThan(i("Deploy and verify"));
@@ -910,7 +896,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(gate["continue-on-error"]).toBeUndefined();
   });
 
-  it("reads every Worker's tag back with main's script after a full-list run (#1064)", () => {
+  it("reads every Worker's tag back with the tag's script after a full-list run (#1064)", () => {
     const t = named("Every platform Worker runs the tag");
     // The condition follows the input's default, read from the YAML: a target
     // added to the default without the condition fails here, never silently
@@ -919,9 +905,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(t.if).toBe(
       `\${{ !cancelled() && (steps.deploy.outcome != 'skipped' || steps.scheduler.outcome != 'skipped') && (inputs.targets == '${w.on.workflow_dispatch.inputs.targets.default}' || inputs.targets == '${FULLB}') }}`,
     );
-    expect(t.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/platform-tags.sh" "$DEPLOY_ENV" "$TAG"',
-    );
+    expect(t.run).toBe('bash scripts/ci/platform-tags.sh "$DEPLOY_ENV" "$TAG"');
     expect(t.env).toEqual({
       DEPLOY_ENV: "${{ inputs.env }}",
       TAG: "${{ inputs.tag }}",
@@ -995,7 +979,7 @@ describe("deploy-hosted-platform.yml", () => {
       TAG: "${{ inputs.tag }}",
       CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
     });
-    // platform-db.ts is already main's copy (the deploy-scripts loop).
+    // platform-db.ts is the tag's own (#727).
     expect(text).not.toContain("platform-verified");
     for (const verify_only of [false, true])
       for (const targets of [FULL, FULLB])
@@ -1032,9 +1016,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     expect(i("Wake the fleet")).toBe(i("Mark the platform verified") + 2);
     expect(i("Wake the fleet")).toBeLessThan(i("The deploy token's expiry"));
-    expect(wk.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" "$DEPLOY_ENV" "$TAG"',
-    );
+    expect(wk.run).toBe('bash scripts/ci/fleet-wake.sh "$DEPLOY_ENV" "$TAG"');
     expect(wk.env).toEqual({
       DEPLOY_ENV: "${{ inputs.env }}",
       TAG: "${{ inputs.tag }}",
@@ -1062,7 +1044,7 @@ describe("deploy-hosted-platform.yml", () => {
     const cap = named("The tag's scheduler takes the fleet wake");
     expect(cap.id).toBe("wake_capable");
     expect(cap.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts',
+      'bash scripts/ci/fleet-wake-capable.sh "$DEPLOY_ENV" apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts',
     );
     expect(cap.env).toEqual({ DEPLOY_ENV: "${{ inputs.env }}" });
     expect(cap["continue-on-error"]).toBe(true);
@@ -1183,9 +1165,7 @@ describe("deploy-hosted-platform.yml", () => {
     expect(e.if).toBe(
       "${{ !cancelled() && steps.token_identity.outcome == 'success' }}",
     );
-    expect(e.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/deploy-token-expiry.sh" "$DEPLOY_ENV"',
-    );
+    expect(e.run).toBe('bash scripts/ci/deploy-token-expiry.sh "$DEPLOY_ENV"');
     expect(e.env).toEqual({
       DEPLOY_ENV: "${{ inputs.env }}",
       CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
@@ -1307,23 +1287,24 @@ describe("deploy-hosted-platform.yml", () => {
       TAG: "${{ inputs.tag }}",
       CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
     });
-    // main's copies, never the tag's.
+    // The tag's own helpers (#727).
     expect(s.run).toContain(
-      'current="$(bash "$RUNNER_TEMP/main-ci/worker-tag.sh" prod scheduler)"',
+      'current="$(bash scripts/ci/worker-tag.sh prod scheduler)"',
     );
     // Run it with worker-tag.sh stubbed to print prod's current tag.
     const dir = mkdtempSync(join(tmpdir(), "require-newer-"));
-    mkdirSync(join(dir, "main-ci"));
+    mkdirSync(join(dir, "scripts/ci"), { recursive: true });
     copyFileSync(
       join(root, "scripts/ci/require-newer.ts"),
-      join(dir, "main-ci/require-newer.ts"),
+      join(dir, "scripts/ci/require-newer.ts"),
     );
     const go = (DEPLOY_ENV: string, TAG: string, current: string) => {
       writeFileSync(
-        join(dir, "main-ci/worker-tag.sh"),
+        join(dir, "scripts/ci/worker-tag.sh"),
         `[ "$*" = "prod scheduler" ] || exit 9\n${current ? `echo ${current}` : "exit 1"}\n`,
       );
       return spawnSync("bash", ["-c", s.run], {
+        cwd: dir,
         env: { PATH: process.env.PATH, RUNNER_TEMP: dir, DEPLOY_ENV, TAG },
         encoding: "utf8",
       }).status;
@@ -1350,15 +1331,14 @@ describe("deploy-hosted-platform.yml", () => {
     const g = steps[at];
     expect(g.id).toBe("token_identity");
     expect(g.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/deploy-token-identity.sh" "$DEPLOY_ENV" "$RUNNER_TEMP/main-ci/hosted"',
+      'bash scripts/ci/deploy-token-identity.sh "$DEPLOY_ENV" .github/hosted',
     );
     expect(g.if).toBeUndefined();
     expect(g["continue-on-error"]).toBeUndefined();
     expect(JSON.stringify(g)).not.toMatch(/\|\|\s*true|continue-on-error/);
     expect(g.shell).toBeUndefined();
-    expect(text).toContain(
-      "worker-tag.sh require-newer.ts deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh;",
-    );
+    // The tag's own helper (#727), never a copy of main's.
+    expect(text).not.toContain("main-ci");
   });
 
   it("proves the senders' domain is onboarded in Email Sending before the first target, verify_only included (#967)", () => {
@@ -1374,12 +1354,12 @@ describe("deploy-hosted-platform.yml", () => {
     // main's copy of the script and constants, GETs through the deploy token,
     // and no condition that would skip it: verify_only runs it too.
     expect(g.run).toBe(
-      'bash "$RUNNER_TEMP/main-ci/provapi-token-verify.sh" "$DEPLOY_ENV" sending',
+      'bash scripts/ci/provapi-token-verify.sh "$DEPLOY_ENV" sending',
     );
     expect(g.env).toEqual({
       DEPLOY_ENV: "${{ inputs.env }}",
       CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
-      HOSTED_DIR: "${{ runner.temp }}/main-ci/hosted",
+      HOSTED_DIR: "${{ github.workspace }}/.github/hosted",
     });
     expect(g.if).toBeUndefined();
     expect(g["continue-on-error"]).toBeUndefined();

@@ -738,33 +738,27 @@ jobs:
       - uses: ./_cloud/.github/actions/overlay
         with:
           exact-tag: ${{ needs.hosted-build-and-check.outputs.tag }}
+      # Everything this job runs is the tag's own (cloud #727): its scripts,
+      # helpers, locks, migrations and constants, from the overlay above. From
+      # main only this workflow file and main's two migration locks, read as
+      # data by the guard that refuses a tag which edits or drops a migration
+      # main pins.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
-          path: .deploy-logic
+          path: .main-locks
           sparse-checkout: |
-            scripts/ops
-            scripts/ci
-            packages/provision/src
-            apps/platform-db
-            apps/billing
-            .github/hosted
+            apps/billing/migration-lock.json
+            apps/platform-db/migration-lock.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Use main's deploy scripts
+      - name: Keep main's migration locks (data only)
         run: |
           set -euo pipefail
-          for f in deploy-hosted-platform.sh deploy-waves.sh deploy-platform-worker.sh hosted-zones.sh platform-db.ts billing-db.ts check-migration-lock.mjs wrangler-env.ts broker-key.ts; do
-            cp ".deploy-logic/scripts/ops/$f" "scripts/ops/$f"
-          done
-          cp .deploy-logic/packages/provision/src/wfp.ts "$RUNNER_TEMP/main-wfp.ts"
-          mkdir -p "$RUNNER_TEMP/main-ci"
-          for f in hosted-cf.sh hosted-constants.sh hosted-resource-ids.sh deploy-token-expiry.sh platform-tags.sh worker-tag.sh deploy-token-identity.sh provapi-token-verify.sh fleet-wake.sh fleet-wake-capable.sh; do
-            cp ".deploy-logic/scripts/ci/$f" "$RUNNER_TEMP/main-ci/$f"
-          done
-          cp -R .deploy-logic/.github/hosted "$RUNNER_TEMP/main-ci/hosted"
-          cp .deploy-logic/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-ci/migration-lock.json"
-          cp .deploy-logic/apps/billing/migration-lock.json "$RUNNER_TEMP/main-ci/billing-migration-lock.json"
-          rm -rf .deploy-logic
+          mkdir -p "$RUNNER_TEMP/main-locks"
+          cp .main-locks/apps/platform-db/migration-lock.json "$RUNNER_TEMP/main-locks/migration-lock.json"
+          cp .main-locks/apps/billing/migration-lock.json "$RUNNER_TEMP/main-locks/billing-migration-lock.json"
+          rm -rf .main-locks
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -775,22 +769,22 @@ jobs:
       - name: Load the hosted constants
         env:
           OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-constants.sh" staging "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/hosted-constants.sh staging .github/hosted
       - id: token_identity
         name: The deploy token is the Environment's
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-identity.sh" staging "$RUNNER_TEMP/main-ci/hosted"
+        run: bash scripts/ci/deploy-token-identity.sh staging .github/hosted
       - name: Resolve the resource ids
         env:
           TARGETS: ${{ steps.targets.outputs.targets }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/hosted-resource-ids.sh" staging
+        run: bash scripts/ci/hosted-resource-ids.sh staging
       - name: The senders' domain is onboarded in Email Sending
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HOSTED_DIR: ${{ runner.temp }}/main-ci/hosted
-        run: bash "$RUNNER_TEMP/main-ci/provapi-token-verify.sh" staging sending
+          HOSTED_DIR: ${{ github.workspace }}/.github/hosted
+        run: bash scripts/ci/provapi-token-verify.sh staging sending
       - id: deploy
         name: Deploy and verify
         env:
@@ -803,9 +797,9 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_DIRECTORY_CLIENT_SECRET: ${{ secrets.GOOGLE_DIRECTORY_CLIENT_SECRET }}
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
-          BROKER_PIN_FILE: ${{ runner.temp }}/main-wfp.ts
-          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/migration-lock.json
-          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-ci/billing-migration-lock.json
+          BROKER_PIN_FILE: ${{ github.workspace }}/packages/provision/src/wfp.ts
+          MAIN_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/migration-lock.json
+          MAIN_BILLING_MIGRATION_LOCK: ${{ runner.temp }}/main-locks/billing-migration-lock.json
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
           STRIPE_SECRET_KEY: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
           STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
@@ -921,7 +915,7 @@ jobs:
           TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PLATFORM_TAGS_BILLING: ${{ contains(format(',{0},', steps.targets.outputs.targets), ',billing,') && '1' || '' }}
-        run: bash "$RUNNER_TEMP/main-ci/platform-tags.sh" staging "$TAG"
+        run: bash scripts/ci/platform-tags.sh staging "$TAG"
       - id: mark_verified
         name: Mark the platform verified
         if: ${{ success() && steps.platform_tags.outcome == 'success' }}
@@ -934,20 +928,20 @@ jobs:
         if: ${{ success() && steps.mark_verified.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 2
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake-capable.sh" staging apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
+        run: bash scripts/ci/fleet-wake-capable.sh staging apps/scheduler/wrangler.jsonc scripts/ops/wrangler-env.ts
       - name: Wake the fleet
         if: ${{ success() && steps.mark_verified.outcome == 'success' && steps.wake_capable.outputs.capable == 'true' }}
         timeout-minutes: 3
         env:
           TAG: ${{ needs.hosted-build-and-check.outputs.tag }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash "$RUNNER_TEMP/main-ci/fleet-wake.sh" staging "$TAG"
+        run: bash scripts/ci/fleet-wake.sh staging "$TAG"
       - name: The deploy token's expiry
         if: ${{ !cancelled() && steps.token_identity.outcome == 'success' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/main-ci/deploy-token-expiry.sh" staging
+        run: bash scripts/ci/deploy-token-expiry.sh staging
 
   # Dispatches redline-staging.yml once both publish-staging and deploy-staging
   # succeed, using the release App token so redline-staging's completion fires
