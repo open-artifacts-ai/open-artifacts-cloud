@@ -5,7 +5,7 @@
 # (every job main's ruleset requires green, none skipped, none on the pin-only
 # short path), the commit is the bot's verified one, it changes only
 # PUBLIC_PIN, SYNCED_FROM and pnpm-lock.yaml, and both pin files name the public
-# tag's sha. Red stays red and the branch waits for a person; a main that moved
+# tag's sha. Red stays red until main moves (#729), then, like a green one, a main that moved
 # meanwhile gets the same blobs on its head, pushed to the branch for CI to run
 # again, unless it moved on a lockfile-sensitive path (the branch is dropped,
 # the run goes red, which files the blocker issue, and the next plan
@@ -20,6 +20,8 @@
 # Triggers (cloud #264). Event-only: there is no schedule, and no push trigger,
 # so a pin landing on main never starts the lander. land runs:
 # - after CI on a staged pin (pin-land/*): it may land now;
+# - after CI on main (#729): a red staged pin is rebuilt on the new main, so a
+#   merged port lands it with no person;
 # - when a release pipeline gate workflow ends, on any branch (GATE_WORKFLOWS
 #   in scripts/ci/release-gate.ts): readGate counts their runs on every branch,
 #   since a run off main still uses the shared staging and prod environments,
@@ -63,13 +65,13 @@ permissions: {}
 # takes gets a group of its own, so it can never replace a pending run that has
 # work to do. The test for this group is the same as land's `if`.
 concurrency:
-  group: ${{ (github.event_name != 'workflow_run' || (vars.PIN_BUMP_DIRECT == 'on' && (github.event.workflow_run.name != 'CI' || startsWith(github.event.workflow_run.head_branch, 'pin-land/')))) && 'pin-land' || format('pin-land-idle-{0}', github.run_id) }}
+  group: ${{ (github.event_name != 'workflow_run' || (vars.PIN_BUMP_DIRECT == 'on' && (github.event.workflow_run.name != 'CI' || startsWith(github.event.workflow_run.head_branch, 'pin-land/') || github.event.workflow_run.head_branch == 'main'))) && 'pin-land' || format('pin-land-idle-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   # main moves to a staged pin only once a full CI push run passed on that exact sha.
   land:
-    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && vars.PIN_BUMP_DIRECT == 'on' && (github.event_name != 'workflow_run' || (vars.PIN_BUMP_DIRECT == 'on' && (github.event.workflow_run.name != 'CI' || startsWith(github.event.workflow_run.head_branch, 'pin-land/'))))
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && vars.PIN_BUMP_DIRECT == 'on' && (github.event_name != 'workflow_run' || (vars.PIN_BUMP_DIRECT == 'on' && (github.event.workflow_run.name != 'CI' || startsWith(github.event.workflow_run.head_branch, 'pin-land/') || github.event.workflow_run.head_branch == 'main')))
     runs-on: ubuntu-latest
     # Its own App and Environment: the bypass actor on main's ruleset is used here only.
     environment: pin-land
