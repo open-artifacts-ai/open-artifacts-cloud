@@ -5,7 +5,7 @@ import { sandbox, script } from "./stubs.ts";
 
 // tag-ci-green.sh: a deploy that does not re-run the package tests needs cloud
 // CI and public CI to have run them, green, on exactly the code deployed.
-// Anything missing, red, running (past the wait) or unreadable is a refusal.
+// Anything missing, red, running or unreadable is a refusal; it never waits.
 const SCRIPT = script("tag-ci-green.sh");
 const TAG = "v0.200.0";
 const SHA = "d".repeat(40);
@@ -95,9 +95,6 @@ const run = (state: State, tag = TAG) => {
       );
   const r = sb.run(["bash", SCRIPT, tag], {
     env: {
-      CI_POLL_SECS: "60",
-      CI_WAIT_CAP_SECS: "180",
-      CI_APPEAR_SECS: "120",
       STATE: dir,
       GH_TOKEN: "gh-token-SHOULD-NEVER-APPEAR",
       GITHUB_REPOSITORY: REPO,
@@ -112,8 +109,9 @@ const edit = (f: (s: any) => void) => {
   f(s);
   return s;
 };
-const sleeps = (r: { calls: string[] }) =>
-  r.calls.filter((c) => c === "sleep 60").length;
+// Anything but a gh read is a wait: the script has nothing else to run.
+const waits = (r: { calls: string[] }) =>
+  r.calls.filter((c) => !c.startsWith("gh ")).length;
 const running = (
   sha: string,
   status: string,
@@ -126,11 +124,7 @@ describe("tag-ci-green.sh", () => {
     const r = run(good());
     expect(r.code).toBe(0);
     expect(r.out).toContain("passed cloud CI and public CI");
-    expect(
-      r.calls.every(
-        (c) => c.startsWith("gh api -X GET") || c.startsWith("sleep"),
-      ),
-    ).toBe(true);
+    expect(r.calls.every((c) => c.startsWith("gh api -X GET"))).toBe(true);
   });
 
   it("L1: resolves the tag through its ref, never a commit lookup by name, and peels an annotated tag", () => {
@@ -171,61 +165,34 @@ describe("tag-ci-green.sh", () => {
       );
       expect(r.code, conclusion).toBe(1);
       expect(r.err).toContain(`cloud CI run 77 for ${SHA}: ${conclusion}`);
-      expect(sleeps(r)).toBe(0);
+      expect(waits(r)).toBe(0);
     }
   });
 
-  it("waits while the cloud run is queued or in progress, then proceeds when it completes green", () => {
-    const s = good();
-    s["runs-1"] = running(SHA, "queued");
-    s["runs-2"] = running(SHA, "in_progress");
-    s["runs-3"] = runOf(77, SHA);
-    const r = run(s);
-    expect(r.code).toBe(0);
-    expect(sleeps(r)).toBe(2);
-    expect(r.out).toContain("waiting 60s");
-  });
-
-  it("waits, then refuses at once when the run completes red", () => {
-    const s = good();
-    s["runs-1"] = running(SHA, "in_progress");
-    s["runs-2"] = running(SHA, "completed", "failure");
-    const r = run(s);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("failure");
-    expect(sleeps(r)).toBe(1);
-  });
-
-  it("waits for a run that appears late, and refuses one that never appears", () => {
-    const late = good();
-    late["runs-1"] = { workflow_runs: [] };
-    late["runs-2"] = { workflow_runs: [] };
-    late["runs-3"] = runOf(77, SHA);
-    expect(run(late).code).toBe(0);
+  it("never waits: a cloud run that is queued, in progress or missing is refused at once", () => {
+    for (const status of ["queued", "in_progress"]) {
+      const r = run(
+        edit((s) => {
+          s.runs = running(SHA, status);
+        }),
+      );
+      expect(r.code, status).toBe(1);
+      expect(r.err).toContain(`is ${status}, not finished`);
+      expect(waits(r)).toBe(0);
+      expect(r.out + r.err).not.toContain("waiting");
+    }
     const never = edit((s) => {
       s.runs = { workflow_runs: [] };
     });
     const r = run(never);
     expect(r.code).toBe(1);
     expect(r.err).toContain("no cloud CI push/merge-queue run");
-    expect(sleeps(r)).toBe(2);
-  });
-
-  it("refuses when the run is still going at the cap", () => {
-    const r = run(
-      edit((s) => {
-        s.runs = running(SHA, "in_progress");
-      }),
-    );
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("still in_progress after 180s");
-    expect(sleeps(r)).toBe(3);
+    expect(waits(r)).toBe(0);
   });
 
   it("counts a successful re-run: the latest attempt's status and jobs decide", () => {
     const s = good();
-    s["runs-1"] = running(SHA, "in_progress", null, { run_attempt: 2 });
-    s["runs-2"] = runOf(77, SHA, { run_attempt: 2 });
+    s.runs = runOf(77, SHA, { run_attempt: 2 });
     expect(run(s).code).toBe(0);
   });
 
@@ -346,28 +313,28 @@ describe("tag-ci-green.sh", () => {
       const r = run(mg());
       expect(r.code).toBe(0);
       expect(r.out).toContain("merge-queue CI run 88");
-      expect(sleeps(r)).toBe(0);
+      expect(waits(r)).toBe(0);
       expect(r.calls.some((c) => c.includes("branch=main"))).toBe(false);
     });
 
     it("falls back to the push run when the tree differs", () => {
       const r = run(mg({ tree: "c".repeat(40) }));
       expect(r.code).toBe(1);
-      expect(r.err).toContain("still in_progress after 180s");
+      expect(r.err).toContain("is in_progress, not finished");
     });
 
     it("falls back, never proceeds, on a red merge-queue run or a red required job", () => {
       for (const o of [{ conclusion: "failure" }, { jobRed: true }]) {
         const r = run(mg(o));
         expect(r.code, JSON.stringify(o)).toBe(1);
-        expect(r.err).toContain("still in_progress after 180s");
+        expect(r.err).toContain("is in_progress, not finished");
       }
     });
 
     it("falls back when the merge-queue lookup is unreadable", () => {
       const s = mg();
       s.mgruns = undefined;
-      expect(run(s).err).toContain("still in_progress after 180s");
+      expect(run(s).err).toContain("is in_progress, not finished");
     });
 
     it("still needs public CI green", () => {
@@ -506,27 +473,16 @@ describe("tag-ci-green.sh", () => {
       }
     });
 
-    it("waits for a running public run, sharing one cap with the cloud wait", () => {
+    it("refuses a public run that is still running, without waiting", () => {
       const s = good();
-      s["pub-runs-1"] = running(PSHA, "in_progress", null, {
+      s["pub-runs"] = running(PSHA, "in_progress", null, {
         event: "merge_group",
       });
-      s["pub-runs-2"] = runOf(55, PSHA, { event: "merge_group" });
       const r = run(s);
-      expect(r.code).toBe(0);
-      expect(sleeps(r)).toBe(1);
-      // Two cloud polls plus public polls past the 3-poll cap refuse.
-      const slow = good();
-      slow["runs-1"] = running(SHA, "in_progress");
-      slow["runs-2"] = running(SHA, "in_progress");
-      slow["runs-3"] = runOf(77, SHA);
-      slow["pub-runs"] = running(PSHA, "in_progress", null, {
-        event: "merge_group",
-      });
-      const r2 = run(slow);
-      expect(r2.code).toBe(1);
-      expect(r2.err).toContain("public CI run 77");
-      expect(r2.err).toContain("after 180s");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("public CI run 77");
+      expect(r.err).toContain("is in_progress, not finished");
+      expect(waits(r)).toBe(0);
     });
   });
 });

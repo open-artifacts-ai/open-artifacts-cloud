@@ -34,13 +34,12 @@ set -uo pipefail
 # public's byte for byte. The packages/snapshots sections are not compared:
 # they follow from the importers and are pnpm's to resolve.
 #
-# .github/workflows/hosted-release.yml is this repo's own workflow (#1056 C3):
-# public has no such file, so it is an extra in the overlay tree by design. It
-# is listed by exact path so that any other new workflow still fails.
+# Each workflow below is this repo's own (#1056 C3): public has no such file,
+# so it is an extra in the overlay tree by design. It is listed by exact path so
+# that any other new workflow still fails.
 # The same holds for the pin-bump opener (cloud #20): a workflow, its script and
 # its test that public never had and the private-paths list (public's, at S)
-# does not name. So does the hosted-release alert (#1782), named apart from
-# public's release-alert.yml so the two never share a path in the overlay.
+# does not name.
 # And the billing database's migration runner for the staging deploy (#1568):
 # a script and its test that public never had (the deploy scripts that call it
 # are in the private list, this pair is not). And prod's bring-up guards (the
@@ -64,22 +63,16 @@ ALLOW=(
   scripts/ci/tag-ci-green.test.ts
   scripts/ops/deploy-waves.sh
   scripts/ops/deploy-waves.test.ts
-  .github/workflows/hosted-release.yml
   .github/workflows/pin-bump.yml
   .github/workflows/pin-land.yml
-  .github/workflows/hosted-release-alert.yml
   scripts/ci/bus-pin-build.ts
   scripts/ci/bus-pin-build.test.ts
   scripts/ci/pin-bump.ts
   scripts/ci/pin-bump.test.ts
   scripts/ci/release-gate.ts
   scripts/ci/release-gate.test.ts
-  # The manual deploy's require-newer check, split out of prod-release-chain.ts
-  # when the v1 chain went (cloud #642).
-  scripts/ci/require-newer.ts
   scripts/ci/gh-retry.ts
   scripts/ci/gh-retry.test.ts
-  scripts/ci/hosted-release-alert.test.ts
   scripts/ops/billing-db.ts
   scripts/ops/billing-db.test.ts
   scripts/ops/billing-tier-check.ts
@@ -128,15 +121,10 @@ ALLOW=(
   # The read-only Cloudflare log read (cf-read env): a workflow and its test.
   .github/workflows/cf-logs.yml
   scripts/ci/cf-logs-workflow.test.ts
-  # The one automatic rerun of a red release gate (#428): a workflow and its test.
-  .github/workflows/redline-retry.yml
-  scripts/ci/redline-retry.test.ts
   # The flaky tracker (#447): a workflow, its script and its test.
   .github/workflows/cloud-flaky-tracker.yml
   scripts/ci/cloud-flaky-tracker.ts
   scripts/ci/cloud-flaky-tracker.test.ts
-  .github/workflows/release-retry.yml
-  scripts/ci/release-retry.test.ts
   # The release jobs read only the tag (cloud #727): the test of that rule.
   scripts/ci/deploy-from-tag.test.ts
   # The platform deploy's fleet wake (cloud #264), this repo's own.
@@ -161,16 +149,12 @@ ALLOW=(
   scripts/ops/deploy-hosted-platform-provisioning.test.ts
   scripts/ops/deploy-hosted-platform-scheduler.test.ts
   scripts/ops/deploy-hosted-platform-targets.test.ts
-  # Unified 3-workflow release path (#642, Proposal 2): stage + prod workflows, helper and tests.
-  .github/workflows/cloud-release-stage.yml
-  .github/workflows/cloud-release-prod.yml
+  # The release target lists (#642, #729): the helper and its test.
   scripts/ci/cloud-release.ts
   scripts/ci/cloud-release.test.ts
-  scripts/ci/cloud-release-stage.test.ts
   # Pre-build while pin CI runs (#644, Proposal 5).
   .github/workflows/cloud-release-prebuild.yml
   scripts/ci/cloud-release-prebuild.test.ts
-  scripts/ci/cloud-release-prod.test.ts
   # One release run at one commit (cloud #729, PR 2): the run, its watcher,
   # the shared deploy script and their helpers and tests.
   .github/workflows/release.yml

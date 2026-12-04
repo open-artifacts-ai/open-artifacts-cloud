@@ -12,7 +12,7 @@ const raw = read(".github/workflows/cloud-release-prebuild.yml");
 // biome-ignore lint/suspicious/noExplicitAny: untyped workflow YAML
 type Any = Record<string, any>;
 const wf: Any = parse(raw);
-const stage: Any = parse(read(".github/workflows/cloud-release-stage.yml"));
+const stage: Any = parse(read(".github/workflows/release.yml"));
 const steps: Any[] = wf.jobs.prebuild.steps;
 
 const SHA_PIN =
@@ -61,8 +61,8 @@ describe("cloud-release-prebuild.yml", () => {
     for (const s of steps) if (s.uses) expect(s.uses).toMatch(SHA_PIN);
   });
 
-  it("uses the same pin read and public-release guard as cloud-release-stage, then the shared build into hosted-release-prebuilt", () => {
-    const stageSteps: Any[] = stage.jobs["hosted-build-and-check"].steps;
+  it("uses the same pin read and public-release guard as release.yml, then the shared build into hosted-release-prebuilt", () => {
+    const stageSteps: Any[] = stage.jobs.build.steps;
     for (const id of ["pin"]) {
       expect(steps.find((s) => s.id === id)?.run).toBe(
         stageSteps.find((s) => s.id === id)?.run,
@@ -86,7 +86,7 @@ describe("cloud-release-prebuild.yml", () => {
     expect(GATE_WORKFLOWS).not.toContain("cloud-release-prebuild.yml");
     for (const f of ["pin-bump.yml", "pin-land.yml"]) {
       const w: Any = parse(read(`.github/workflows/${f}`));
-      expect(w.on.workflow_run.workflows, f).not.toContain(
+      expect(w.on.workflow_run?.workflows ?? [], f).not.toContain(
         "cloud-release-prebuild",
       );
     }

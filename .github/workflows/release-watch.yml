@@ -1,6 +1,8 @@
 # Watches the `release` workflow (cloud #729): one release is one run, so one
-# watcher covers it. Replaces release-retry, redline-retry and
-# hosted-release-alert for that path.
+# watcher covers it. It also watches pin-bump and pin-land: a red run of
+# either writes a message on one open issue "pin failed: <workflow>" and
+# reruns nothing; a later green run of the same workflow closes it. A green
+# run in which no job ran (an idle event) closes nothing.
 # Attempt 1 fails: one message on the issue "release failed: <tag>" (label
 # blocker; the tag comes from PUBLIC_PIN at the run's head sha, because the
 # run-name is only `release` or `release (drill)`), and the failed jobs are rerun once. Attempt 2 fails: "gave up" on
@@ -13,7 +15,7 @@
 name: release-watch
 on:
   workflow_run:
-    workflows: [release]
+    workflows: [release, pin-bump, pin-land]
     types: [completed]
 permissions: {}
 concurrency:
@@ -55,6 +57,7 @@ jobs:
           STATUS: ${{ github.event.workflow_run.status }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_NAME: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
         run: node --experimental-strip-types scripts/ci/release-watch.ts decide

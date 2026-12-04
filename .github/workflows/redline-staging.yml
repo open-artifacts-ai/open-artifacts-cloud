@@ -51,8 +51,8 @@
 # reaches a candidate only in a new release. Release tags can't be moved, and
 # platform-tags passes only for a tag a gated deploy put on every staging Worker.
 #
-# staging-first-gate.sh reads only the run's conclusion: the run passes only if
-# every job does, t19 included.
+# The release's prod job needs this run to succeed as a whole: the run passes
+# only if every job does, t19 included.
 #
 # T19 with a public branch's specs (t19-dry-run.yml, never gate evidence): a
 # CALLED run may set t19_public_branch and t19_public_sha. Then only the t19
@@ -62,7 +62,7 @@
 # (git ls-remote), fetched with no credentials. workflow_dispatch has no such
 # inputs, so a gate run can't set them; empty inputs change nothing.
 name: redline-staging
-# scripts/ci/staging-first-gate.sh finds this run by the tag in its name.
+# The run is named after its tag.
 run-name: redline-staging ${{ inputs.tag }}
 
 on:
@@ -534,7 +534,7 @@ jobs:
       - name: On main, for a release tag
         env:
           TAG: ${{ inputs.tag }}
-          # staging-first-gate.sh only counts runs of main's workflow.
+          # Only a run of main's workflow counts.
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
@@ -695,7 +695,7 @@ jobs:
           # ignores it and does both.
           REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
         run: pnpm --filter @oa/redline provisioning bringup
-      # The staging-first record (scripts/ci/staging-first-gate.sh): version.txt
+      # The staging-first record: version.txt
       # = X.Y.Z, written only once rl-a's and rl-b's /healthz both report it.
       # The prod deploy gate also requires this run to succeed as a whole.
       - id: staged
@@ -854,8 +854,8 @@ jobs:
           # fails the run before any case starts (tests/redline/src/lanes.ts).
           REDLINE_PLAN: ${{ vars.REDLINE_PLAN }}
           # The gate, enforced: the run fails unless every case passes or is
-          # one the report accepts by name. staging-first-gate.sh reads only
-          # the run's conclusion, so without this the rule was only printed.
+          # one the report accepts by name. The release reads only the run's
+          # conclusion, so without this the rule was only printed.
           REDLINE_GATE: "1"
         run: |
           set -euo pipefail

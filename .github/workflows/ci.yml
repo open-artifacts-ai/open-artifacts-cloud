@@ -597,7 +597,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f package.json
-          test -f scripts/ci/tag-passed-checks.sh
+          test -f scripts/ci/tag-ci-green.sh
           test -f .github/workflows/deploy-hosted-platform.yml
           test -f .github/hosted/staging.json
           test -d apps/provisioning
