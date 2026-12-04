@@ -82,6 +82,19 @@ if [ -n "${DRILL_FAULT:-}" ]; then
   [ "$ENV_NAME" = staging ] || { echo "DRILL_FAULT is set and the env is $ENV_NAME; a drill runs on staging only; refusing" >&2; exit 2; }
   [[ "$DRILL_FAULT" =~ ^(start|deploy:[1-8])$ ]] || { echo "DRILL_FAULT must be start or deploy:N; refusing" >&2; exit 2; }
   case "${GITHUB_RUN_ATTEMPT:-}" in 1 | 2) DRILL="$DRILL_FAULT" ;; esac
+  # deploy:N counts the Workers in this target list; the last is the
+  # scheduler. An N past it would never fire, so it is refused.
+  if [[ "$DRILL_FAULT" =~ ^deploy:([1-8])$ ]]; then
+    want="${BASH_REMATCH[1]}"
+    n_workers=0
+    all_workers=" auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler "
+    IFS=, read -ra _t <<< "${TARGETS:-}"
+    for _x in ${_t[@]+"${_t[@]}"}; do
+      case "$all_workers" in *" $_x "*) n_workers=$((n_workers + 1)) ;; esac
+    done
+    [ "$want" -le "$n_workers" ] || { echo "DRILL_FAULT $DRILL_FAULT is past the $n_workers Workers of TARGETS; refusing" >&2; exit 2; }
+    DRILL_LAST_WORKER="$n_workers"
+  fi
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -392,9 +405,10 @@ promote() {
   # every other target, the zones included, has succeeded.
   step scheduler env FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE" \
     bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" scheduler
-  # The drill's 8th Worker is the scheduler: fail before the final check.
-  if [ "$DRILL" = deploy:8 ]; then
-    echo "::error::drill fault: $DRILL_FAULT fired after scheduler (Worker 8 finished)"
+  # The drill's last Worker is the scheduler (8 with billing, 7 without):
+  # fail before the final check.
+  if [ -n "${DRILL_LAST_WORKER:-}" ] && [ "$DRILL" = "deploy:$DRILL_LAST_WORKER" ]; then
+    echo "::error::drill fault: $DRILL_FAULT fired after scheduler (Worker $DRILL_LAST_WORKER finished)"
     return 1
   fi
   final_check

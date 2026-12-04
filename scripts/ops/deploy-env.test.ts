@@ -867,6 +867,31 @@ describe("deploy-env.sh", () => {
       expect(marks(r.log)).toEqual([]);
       expect(wakes(r.log)).toEqual([]);
     });
+    // Every N up to the target list's Worker count fires before the final
+    // check: the last Worker is the scheduler, 8 with billing, 7 without.
+    for (const [list, targets, count] of [
+      ["with billing", FULL, 8],
+      ["without billing", NOBILLING, 7],
+    ] as const) {
+      for (let n = 1; n <= count; n++) {
+        it(`${list}: deploy:${n} never reaches the mark or the wake`, () => {
+          const r = drill(`deploy:${n}`, "1", { targets });
+          expect(r.code).not.toBe(0);
+          expect(r.all).toContain("drill fault");
+          expect(marks(r.log)).toEqual([]);
+          expect(wakes(r.log)).toEqual([]);
+          expect(called(r.log, "fleet-wake-capable")).toEqual([]);
+          if (n === count) expect(targetsRun(r.log)).toContain("scheduler");
+          else expect(targetsRun(r.log)).not.toContain("scheduler");
+        });
+      }
+      it(`${list}: deploy:${count + 1} is refused before any call`, () => {
+        const r = drill(`deploy:${count + 1}`, "1", { targets });
+        expect(r.code).not.toBe(0);
+        expect(r.err).toContain("DRILL_FAULT");
+        expect(r.log).toEqual([]);
+      });
+    }
     it("deploy:3 does not fire on attempt 3", () => {
       const r = drill("deploy:3", "3");
       expect(r.code, r.err).toBe(0);
