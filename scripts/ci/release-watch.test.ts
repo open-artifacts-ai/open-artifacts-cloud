@@ -4,14 +4,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { reading } from "./gh-reading.ts";
 import type { Exec } from "./gh-retry.ts";
-import {
-  collect,
-  decide,
-  parsePin,
-  parseRunName,
-  reading,
-} from "./release-watch.ts";
+import { collect, decide, parsePin, parseRunName } from "./release-watch.ts";
 
 const RUN = "https://github.com/o/r/actions/runs/42";
 const base = {
@@ -124,30 +119,6 @@ const CONCLUSIONS = [
   undefined,
   "garbage",
 ];
-
-describe("reading", () => {
-  it("is explicit only for a completed status with a known conclusion", () => {
-    for (const st of STATUSES)
-      for (const c of CONCLUSIONS) {
-        const want =
-          st !== "completed"
-            ? "unknown"
-            : c === "success"
-              ? "success"
-              : c === "skipped"
-                ? "skipped"
-                : [
-                      "failure",
-                      "timed_out",
-                      "cancelled",
-                      "startup_failure",
-                    ].includes(c as string)
-                  ? "failed"
-                  : "unknown";
-        expect(reading(st, c), `${st} ${c}`).toBe(want);
-      }
-  });
-});
 
 describe("decide over every reading", () => {
   it("acts only on an explicit result, for attempts 1, 2 and 3", () => {
