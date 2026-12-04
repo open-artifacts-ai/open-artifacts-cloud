@@ -272,6 +272,32 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     );
   });
 
+  it("a drill refuses, in build before any deploy, a tag whose red-line suite lacks no-prod (#741)", () => {
+    const b = wf().jobs.build;
+    const names = stepsOf(b).map((s: Any) => s.id ?? s.name);
+    const i = stepsOf(b).findIndex(
+      (s: Any) => s.name === "A drill's tag has the no-prod red-line suite",
+    );
+    expect(i, names.join(", ")).toBeGreaterThan(names.indexOf("resolve"));
+    const st = stepsOf(b)[i];
+    expect(st.if).toBe("${{ inputs.drill }}");
+    expect(st.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
+      REPO: "${{ github.repository }}",
+      TAG: "${{ steps.resolve.outputs.tag }}",
+      TAG_SHA: "${{ steps.resolve.outputs.tag_sha }}",
+    });
+    expect(st.run).toBe(
+      'bash private/scripts/ci/drill-suite-check.sh "$REPO" "$TAG" "$TAG_SHA"\n',
+    );
+    // resolve writes the tag's commit.
+    const resolve = stepsOf(b).find((s: Any) => s.id === "resolve");
+    expect(resolve.run).toContain('echo "tag_sha=$tsha"');
+    // Nothing deploys before build: every deploying job needs it.
+    for (const j of ["staging", "prod-preflight", "prod"])
+      expect(needsOf(wf().jobs[j]), j).toContain("build");
+  });
+
   it("the prod deploy step always runs deploy-env.sh to its end", () => {
     const w = wf();
     const steps = stepsOf(w.jobs.prod).filter((s) =>

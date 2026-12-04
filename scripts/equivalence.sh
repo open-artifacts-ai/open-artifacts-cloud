@@ -181,6 +181,8 @@ ALLOW=(
   scripts/ci/gh-reading.test.ts
   scripts/ci/release-watch.test.ts
   scripts/ci/attach-release.sh
+  scripts/ci/drill-suite-check.sh
+  scripts/ci/drill-suite-check.test.ts
   scripts/ci/attach-release.test.ts
   scripts/ci/hosted-cf-retry.test.ts
   scripts/ops/deploy-env.sh

@@ -625,6 +625,45 @@ describe("redline-staging.yml", () => {
       expect(mint("")).toContain("mint-oidc prodInventory");
     });
 
+    it("off: the tagged suite must claim noProd before any credential or bring-up (#741)", () => {
+      const i = steps.findIndex(
+        (s) => s.name === "Check the tagged suite supports the prod probe off",
+      );
+      const creds = steps.findIndex(
+        (s) => s.name === "Write the suite's secrets as 0600 files",
+      );
+      expect(i).toBeGreaterThan(-1);
+      expect(i).toBeLessThan(creds);
+      const st = steps[i] as Record<string, any>;
+      expect(st.env).toEqual({
+        REDLINE_NO_PROD:
+          // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
+          "${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}",
+      });
+      const check = (noProd: string, caps?: string) => {
+        const tmp = mkdtempSync(join(tmpdir(), "rl-caps-"));
+        try {
+          mkdirSync(join(tmp, "_cloud/tests/redline"), { recursive: true });
+          if (caps !== undefined)
+            writeFileSync(
+              join(tmp, "_cloud/tests/redline/capabilities.json"),
+              caps,
+            );
+          return runBash(String(st.run), { REDLINE_NO_PROD: noProd }, tmp)
+            .status;
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      };
+      // Mixed versions: an older tag has no capabilities file.
+      expect(check("1")).toBe(1);
+      expect(check("1", "{}")).toBe(1);
+      expect(check("1", "nope")).toBe(1);
+      expect(check("1", '{"noProd":true}')).toBe(0);
+      // Prod probe on (today's runs): any tag, as before.
+      expect(check("")).toBe(0);
+    });
+
     it("the nightly and the T19 dry run keep the prod probe on", () => {
       for (const f of ["redline-nightly.yml", "t19-dry-run.yml"]) {
         const c: any = parse(

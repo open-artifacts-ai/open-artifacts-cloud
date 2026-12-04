@@ -586,6 +586,16 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @oa/provision build && pnpm --filter @oa/shared build
+      # The prod probe off (a release drill, cloud #729) needs a suite that
+      # supports it (#741). Refuse an older tag before any credential.
+      - name: Check the tagged suite supports the prod probe off
+        env:
+          REDLINE_NO_PROD: ${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          [ "${REDLINE_NO_PROD:-}" = 1 ] || exit 0
+          jq -e '.noProd == true' _cloud/tests/redline/capabilities.json > /dev/null 2>&1 \
+            || { echo "::error::this tag's red-line suite has no no-prod support (cloud #741); drill a newer tag"; exit 1; }
       - name: Write the suite's secrets as 0600 files
         env:
           # The "prod is clean" probe: read-only tokens, both or none (its

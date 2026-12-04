@@ -199,7 +199,20 @@ jobs:
           else
             [ "$tsha" = "$SHA" ] || { echo "::error::$TAG is $tsha, not this run's commit $SHA"; exit 1; }
           fi
-          { echo "public_sha=$PUB_SHA"; echo "tag=$TAG"; echo "version=${TAG#v}"; } >> "$GITHUB_OUTPUT"
+          { echo "public_sha=$PUB_SHA"; echo "tag=$TAG"; echo "tag_sha=$tsha"; echo "version=${TAG#v}"; } >> "$GITHUB_OUTPUT"
+      # A drill runs the TAG's red-line suite with the prod probe off. A tag
+      # whose suite predates that support (cloud #741; v0.333.0 and older)
+      # would deploy staging, then fail red-line on prod-clean. Refuse it here,
+      # before any deploy. Read-only: one file at the tag's commit.
+      - name: A drill's tag has the no-prod red-line suite
+        if: ${{ inputs.drill }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG_SHA: ${{ steps.resolve.outputs.tag_sha }}
+        run: |
+          bash private/scripts/ci/drill-suite-check.sh "$REPO" "$TAG" "$TAG_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: private/.nvmrc
