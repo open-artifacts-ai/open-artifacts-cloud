@@ -74,6 +74,7 @@ jobs:
           sparse-checkout: |
             /scripts/ci/tag-ci-green.sh
             /scripts/ci/ci-green-at-sha.ts
+            /scripts/ci/pin-only-step.ts
             /scripts/ci/tag-redline-green.ts
             /scripts/ci/gh-retry.ts
             /scripts/ci/gh-reading.ts
