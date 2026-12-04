@@ -166,7 +166,7 @@ describe("promote-worker.sh", () => {
 });
 
 describe("rollback-worker.sh", () => {
-  // Newest last in time: the old release, then this release's versions.
+  // Oldest first: an old release, the previous one, then this release's versions.
   const DEPS: Dep[] = [
     { at: "2026-01-01T00:00:00Z", versions: [[OLDER, 100]] },
     { at: "2026-02-01T00:00:00Z", versions: [[OLD, 100]] },
@@ -174,80 +174,105 @@ describe("rollback-worker.sh", () => {
     { at: "2026-03-02T00:00:00Z", versions: [[NEW, 100]] },
   ];
   const TAGS = { [OLDER]: "v1.2.0", [OLD]: "v1.2.2", [NEW1]: TAG, [NEW]: TAG };
+  const read = (s: ReturnType<typeof setup>) =>
+    s.run(ROLLBACK, ["prod", "provisioner", "--read"]);
 
-  it("rolls back to the most recent deployment whose version is not the release's own tag", () => {
-    const s = setup(DEPS, TAGS);
-    s.after([...DEPS, { at: "2026-03-03T00:00:00Z", versions: [[OLD, 100]] }]);
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.log).toContain(
-      `wrapper provisioner prod mode=rollback version=${OLD} tag=${TAG}`,
-    );
-    expect(r.log.filter((l) => l.startsWith("wrapper"))).toHaveLength(1);
-  });
-
-  it("never picks a version with the release's own tag, an earlier attempt's included", () => {
-    const s = setup(DEPS, { ...TAGS, [OLD]: TAG });
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.log).toContain(
-      `wrapper provisioner prod mode=rollback version=${OLDER} tag=${TAG}`,
-    );
-    for (const l of r.log.filter((x) => x.startsWith("wrapper")))
-      expect(l).not.toContain(`version=${NEW}`);
-  });
-
-  it("skips split deployments", () => {
-    const s = setup(
-      [
-        DEPS[1] as Dep,
-        {
-          at: "2026-02-15T00:00:00Z",
-          versions: [
-            [OLDER, 50],
-            [NEW, 50],
-          ],
-        },
-        DEPS[3] as Dep,
-      ],
-      TAGS,
-    );
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.log).toContain(
-      `wrapper provisioner prod mode=rollback version=${OLD} tag=${TAG}`,
-    );
-  });
-
-  it("fails when no earlier deployment carries another tag", () => {
-    const s = setup([DEPS[2] as Dep, DEPS[3] as Dep], {
-      [NEW1]: TAG,
-      [NEW]: TAG,
+  describe("--read: a positive read of the rollback target, taken before any promote", () => {
+    it("prints '<worker> <version id> <tag>' for the newest 100% version tagged with another vX.Y.Z", () => {
+      const r = read(setup(DEPS, TAGS));
+      expect(r.code, r.all).toBe(0);
+      expect(r.out.trim()).toBe(`oa-p-provisioner ${OLD} v1.2.2`);
+      // A read: no wrapper, no write.
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
     });
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("no earlier version");
-    expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+
+    it("never picks a version with the release's own tag, an earlier attempt's included", () => {
+      const r = read(setup(DEPS, { ...TAGS, [OLD]: TAG }));
+      expect(r.out.trim()).toBe(`oa-p-provisioner ${OLDER} v1.2.0`);
+    });
+
+    it("skips split deployments", () => {
+      const s = setup(
+        [
+          DEPS[1] as Dep,
+          { at: "2026-02-15T00:00:00Z", versions: [[OLDER, 50], [NEW, 50]] },
+          DEPS[3] as Dep,
+        ],
+        TAGS,
+      );
+      expect(read(s).out.trim()).toBe(`oa-p-provisioner ${OLD} v1.2.2`);
+    });
+
+    it("unknown: a failed deployments read says so and exits 3", () => {
+      const s = setup(DEPS, TAGS);
+      writeFileSync(
+        join(s.state, "deployments.json"),
+        '{"success":false,"errors":[{"code":1}]}',
+      );
+      const r = read(s);
+      expect(r.code).toBe(3);
+      expect(r.err).toContain("previous release unknown (");
+      expect(r.out.trim()).toBe("");
+    });
+
+    it("unknown: a version that can't be read", () => {
+      const r = read(setup(DEPS, { [NEW]: TAG }));
+      expect(r.code).toBe(3);
+      expect(r.err).toContain("previous release unknown (");
+    });
+
+    it("unknown: a missing tag, and a tag that is not vX.Y.Z", () => {
+      for (const t of [null, "not-a-release", "v1.2"]) {
+        const r = read(setup(DEPS, { ...TAGS, [OLD]: t }));
+        expect(r.code, String(t)).toBe(3);
+        expect(r.err, String(t)).toContain("previous release unknown (");
+      }
+    });
+
+    it("unknown: nothing earlier than this release's own versions", () => {
+      const r = read(setup([DEPS[2] as Dep, DEPS[3] as Dep], { [NEW1]: TAG, [NEW]: TAG }));
+      expect(r.code).toBe(3);
+      expect(r.err).toContain("previous release unknown (");
+    });
   });
 
-  it("a Worker not on the release's tag is already on the previous release: no wrapper call", () => {
-    const s = setup([DEPS[0] as Dep, DEPS[1] as Dep], TAGS);
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.code, r.all).toBe(0);
-    expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
-    expect(r.out).toContain(`ROLLED_BACK_TO v1.2.2 ${OLD}`);
-  });
+  describe("with a recorded target: <id> <tag>", () => {
+    it("deploys exactly that version through the wrapper and reads back 100% on it", () => {
+      const s = setup(DEPS, TAGS);
+      s.after([...DEPS, { at: "2026-03-03T00:00:00Z", versions: [[OLD, 100]] }]);
+      const r = s.run(ROLLBACK, ["prod", "provisioner", OLD, "v1.2.2"]);
+      expect(r.code, r.all).toBe(0);
+      expect(r.log).toContain(
+        `wrapper provisioner prod mode=rollback version=${OLD} tag=${TAG}`,
+      );
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toHaveLength(1);
+      expect(r.out).toContain(`ROLLED_BACK_TO v1.2.2 ${OLD}`);
+    });
 
-  it("on success prints ROLLED_BACK_TO <tag> <id> after reading back 100% on it", () => {
-    const s = setup(DEPS, TAGS);
-    s.after([...DEPS, { at: "2026-03-03T00:00:00Z", versions: [[OLD, 100]] }]);
-    const r = s.run(ROLLBACK, ["prod", "provisioner"]);
-    expect(r.code, r.all).toBe(0);
-    expect(r.out).toContain(`ROLLED_BACK_TO v1.2.2 ${OLD}`);
-  });
+    it("refuses a target whose tag is the release's own, or not vX.Y.Z, before the wrapper", () => {
+      const s = setup(DEPS, TAGS);
+      for (const t of [TAG, "latest", ""]) {
+        const r = s.run(ROLLBACK, ["prod", "provisioner", OLD, t]);
+        expect(r.code, t).not.toBe(0);
+        expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+      }
+      const bad = s.run(ROLLBACK, ["prod", "provisioner", "nope", "v1.2.2"]);
+      expect(bad.code).not.toBe(0);
+    });
 
-  it("a failing wrapper fails the rollback", () => {
-    const s = setup(DEPS, TAGS);
-    writeFileSync(join(s.state, "fail-wrapper"), "");
-    const r = s.run(ROLLBACK, ["staging", "dispatch"]);
-    expect(r.code).not.toBe(0);
-    expect(r.out).not.toContain("ROLLED_BACK_TO");
+    it("fails when the read-back is not 100% on it", () => {
+      const s = setup(DEPS, TAGS);
+      const r = s.run(ROLLBACK, ["prod", "provisioner", OLD, "v1.2.2"]);
+      expect(r.code).toBe(1);
+      expect(r.out).not.toContain("ROLLED_BACK_TO");
+    });
+
+    it("a failing wrapper fails the rollback", () => {
+      const s = setup(DEPS, TAGS);
+      writeFileSync(join(s.state, "fail-wrapper"), "");
+      const r = s.run(ROLLBACK, ["staging", "dispatch", OLD, "v1.2.2"]);
+      expect(r.code).not.toBe(0);
+      expect(r.out).not.toContain("ROLLED_BACK_TO");
+    });
   });
 });
