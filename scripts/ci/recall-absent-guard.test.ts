@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -149,7 +150,7 @@ describe("recall-absent-guard.sh (cloud#744)", () => {
         "apps/server/src/env.ts": "export interface Env {}\n",
         "apps/server/src/a.ts": 'const x = (b: any) => b["AI"];\n',
       },
-    ]) {
+    ] as Tree[]) {
       const r = run(tree, { code: 0, passed: 2 });
       expect(r.code, JSON.stringify(tree)).toBe(1);
       expect(r.out).not.toContain("reads neither");
@@ -207,9 +208,18 @@ describe("recall-absent-guard.sh (cloud#744)", () => {
   });
 
   it("CI runs it in the root-0 overlay shard, after the server is generated", () => {
-    const ci = parse(
-      readFileSync(join(root, ".github/workflows/ci.yml"), "utf8"),
-    );
+    // In the overlay tree ci.yml is public's (the overlay never copies this
+    // repo's); this repo's checkout sits beside it at ../private. The private
+    // one is the file with the overlay-shard job.
+    const src = [
+      join(root, "../private/.github/workflows/ci.yml"),
+      join(root, ".github/workflows/ci.yml"),
+    ]
+      .filter((f) => existsSync(f))
+      .map((f) => readFileSync(f, "utf8"))
+      .find((t) => /^ {2}overlay-shard:$/m.test(t));
+    expect(src, "this repo's ci.yml").toBeDefined();
+    const ci = parse(src as string);
     const steps: Record<string, any>[] = ci.jobs["overlay-shard"].steps;
     const st = steps.find(
       (s) => s.name === "recall bindings absent: the pinned server still works",
