@@ -4419,8 +4419,6 @@ export class WfpProvisioner {
       // list is turned on or off between renders.
       "OPTOUT_PLATFORM",
       "OPTOUT_UNSUBSCRIBE_URL",
-      // Platform-rendered (open-artifacts#3910): follows the env, not the version.
-      "PAGE_CHAT",
     ]);
     const notVars = (x: Record<string, unknown>) =>
       canonicalJson({

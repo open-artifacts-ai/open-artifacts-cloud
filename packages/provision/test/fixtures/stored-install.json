@@ -91,7 +91,7 @@
       },
       {
         "name": "FEATURES",
-        "text": "spaces,usage_off",
+        "text": "spaces,usage_off,page_chat",
         "type": "plain_text"
       },
       {
@@ -122,11 +122,6 @@
       {
         "name": "DIRECTORY_BROKER_URL",
         "text": "https://directory.open-artifacts-staging.app",
-        "type": "plain_text"
-      },
-      {
-        "name": "PAGE_CHAT",
-        "text": "on",
         "type": "plain_text"
       },
       {
