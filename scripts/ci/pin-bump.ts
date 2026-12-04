@@ -117,7 +117,7 @@ function resolveSha(exec: Exec, publicRepo: string, tag: string): string {
 /**
  * Direct mode's plan (cloud #264): a bump when the newest public release is
  * newer than PUBLIC_PIN and is not already staged on pin-land/<tag> (`land`
- * takes a staged one, or holds it red for a person). No PR is read.
+ * takes a staged one, or rebuilds a red one once main moves, #729). No PR is read.
  *
  * The release pipeline gate is deliberately NOT read here (cloud #643): the
  * gate query walks every run page to get `total_count`, and on a busy release
@@ -417,7 +417,7 @@ type CiJob = {
  * count), and no job took the pin-only short path. Check names on the sha alone
  * are not enough: a pin PR's run reports them green with lint and e2e skipped.
  * Returns why to wait (no such run yet, or still running); throws when the run
- * failed or was not full, and the branch stays for a person.
+ * failed or was not full (landBranch rebuilds the branch once main moves).
  */
 function fullCiRun(
   r: ReturnType<typeof reader>,
@@ -442,7 +442,7 @@ function fullCiRun(
   if (!run) return `no ${wf} push run on ${branch} at ${head} yet`;
   if (run.status !== "completed")
     return `${wf} run ${run.id} on ${branch} at ${head} is ${run.status}`;
-  const left = `the branch stays for a person`;
+  const left = `${branch} is rebuilt on main's head when main moves (a port), and CI decides again`;
   if (run.conclusion !== "success")
     throw new Error(
       `${wf} run ${run.id} on ${branch} at ${head} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
@@ -486,7 +486,8 @@ function fullCiRun(
  * only DIRECT_FILES to the public tag's sha, and a full ci.yml push run on
  * that branch at that exact sha must have passed, every job main's ruleset
  * requires green in it (fullCiRun: no run yet or running waits; red, skipped or
- * the pin-only short path throws, and the branch stays for a person). Then main fast-forwards to it, never with force.
+ * the pin-only short path throws while main is still the parent, and is
+ * rebuilt on main's head once main moves, #729). Then main fast-forwards to it, never with force.
  * When main has moved off the parent on paths that cannot touch the lockfile,
  * the same blobs are committed on main's head and pushed to the branch, so CI
  * runs again on what would land; a lockfile-sensitive move drops the branch and
@@ -548,13 +549,24 @@ export function landBranch(o: {
   );
   if (required.length === 0)
     throw new Error("main's required checks could not be read");
-  const notYet = fullCiRun(r, o.branch, head, required);
+  // #729: a red run is not the end. While main is still the parent it throws
+  // (red, the blocker issue) and waits; once main has moved (a port merged),
+  // the branch is rebuilt on main's head below, like a green one, and CI
+  // decides again. Nothing waits for a person.
+  let red: unknown;
+  let notYet: string | undefined;
+  try {
+    notYet = fullCiRun(r, o.branch, head, required);
+  } catch (e) {
+    red = e;
+  }
   if (notYet) return { action: "waiting", why: notYet };
+  if (red !== undefined && main === parent) throw red;
   // The same release pipeline gate a PR bump waits on before it is armed.
   const wait = gateRefusal(readGate(o.read, o.repo, mainPin));
   if (wait) return { action: "waiting", why: wait };
 
-  if (main === parent) {
+  if (red === undefined && main === parent) {
     try {
       // force=false: GitHub refuses anything but a fast-forward.
       gh(

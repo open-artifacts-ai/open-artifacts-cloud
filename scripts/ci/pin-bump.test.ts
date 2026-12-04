@@ -252,7 +252,7 @@ describe("pin-bump.yml", () => {
     expect(lw.on.schedule).toBeUndefined();
     expect(landText).not.toMatch(/\bcron:/);
     // no branch filter: a gate run on any branch wakes it; land's `if` takes
-    // CI only on pin-land/*
+    // CI on pin-land/* and on main (#729: a merged port retests a red pin)
     expect(lw.on.workflow_run).toEqual({
       workflows: ["CI", ...GATES],
       types: ["completed"],
@@ -266,6 +266,10 @@ describe("pin-bump.yml", () => {
     for (const j of Object.keys(landJobs))
       for (const st of landSteps(j))
         expect(JSON.stringify(st)).not.toContain("github.event");
+    const ciTaken =
+      "(github.event.workflow_run.name != 'CI' || startsWith(github.event.workflow_run.head_branch, 'pin-land/') || github.event.workflow_run.head_branch == 'main')";
+    expect(landJobs.land.if).toContain(ciTaken);
+    expect(lw.concurrency.group).toContain(ciTaken);
     expect(lw.permissions).toEqual({});
     expect(lw.concurrency["cancel-in-progress"]).toBe(false);
     // the lander is only here: pin-bump.yml never moves main
@@ -955,15 +959,72 @@ describe("direct mode: stage, landBranch, land", () => {
     );
 
     it.each(["failure", "cancelled", "timed_out"])(
-      "a push run that ended %s throws, and the branch stays for a person",
+      "a push run that ended %s on an unmoved main throws (red, the blocker issue), and waits for main to move",
       (conclusion) => {
         const w = landWorld({ runs: [ciRun({ conclusion })] });
         expect(() => w.one()).toThrow(
           `ci.yml run ${RUN} on ${BRANCH} at ${COMMIT} is ${conclusion}`,
         );
+        expect(() => w.one()).toThrow("when main moves");
+        expect(() => w.one()).not.toThrow("for a person");
         expect(writes(w.calls)).toHaveLength(0);
       },
     );
+
+    // #729: pin-land/v0.331.0 went red (a public type change needed a cloud
+    // port); the port merged (cloud #737), but the red branch was never
+    // retested, so the pin stayed for a person. A red branch whose main has
+    // moved is rebuilt on main's head, like a green one, and CI decides again.
+    it.each([
+      ["a failed run", { runs: [ciRun({ conclusion: "failure" })] }],
+      [
+        "a required job that failed",
+        {
+          jobs: {
+            [RUN]: [
+              job("scripts"),
+              job("overlay", { conclusion: "failure" }),
+              job("lint"),
+            ],
+          },
+        },
+      ],
+    ] as [string, Partial<LandWorld>][])(
+      "%s on a moved main: rebuilt on main's head for CI, main does not move",
+      (_n, o) => {
+        const w = landWorld({
+          ...o,
+          mains: [MAIN2],
+          createRef: "gh: Reference already exists (HTTP 422)",
+        });
+        expect(w.one()).toMatchObject({ action: "retest", sha: REBUILT });
+        expect(mainMoves(w.calls)).toHaveLength(0);
+        const moved = writes(w.calls).find(
+          (a) => a[2] === "PATCH" && a[3]?.endsWith(BRANCH),
+        );
+        expect(moved).toContain(`sha=${REBUILT}`);
+      },
+    );
+
+    it("a red run on a main moved under a lockfile-sensitive path drops the branch, so the next run regenerates", () => {
+      const w = landWorld({
+        runs: [ciRun({ conclusion: "failure" })],
+        mains: [MAIN2],
+        moved: { files: ["pnpm-lock.yaml"] },
+      });
+      expect(() => w.one()).toThrow("lockfile-sensitive");
+      expect(writes(w.calls).map((a) => a[2])).toEqual(["DELETE"]);
+    });
+
+    it("a red run on a moved main still waits while the release gate is shut", () => {
+      const w = landWorld({
+        runs: [ciRun({ conclusion: "failure" })],
+        mains: [MAIN2],
+        gate: { busy: ["cloud-release-stage.yml"] },
+      });
+      expect(w.one()).toMatchObject({ action: "waiting" });
+      expect(writes(w.calls)).toHaveLength(0);
+    });
 
     it("the newest push run on the sha decides: an older green one does not count", () => {
       const w = landWorld({
