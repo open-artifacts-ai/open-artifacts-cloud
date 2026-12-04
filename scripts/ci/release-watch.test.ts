@@ -5,10 +5,17 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import type { Exec } from "./gh-retry.ts";
-import { collect, decide, parsePin, parseRunName } from "./release-watch.ts";
+import {
+  collect,
+  decide,
+  parsePin,
+  parseRunName,
+  reading,
+} from "./release-watch.ts";
 
 const RUN = "https://github.com/o/r/actions/runs/42";
 const base = {
+  status: "completed",
   conclusion: "failure",
   attempt: 1,
   runName: "release",
@@ -58,9 +65,18 @@ describe("decide", () => {
     expect(d.action).toBe("close");
   });
 
-  it("does nothing for a cancelled run", () => {
-    expect(decide({ ...base, conclusion: "cancelled" }).action).toBe("none");
+  it("does nothing for a cancelled run, and says so", () => {
+    const d = decide({ ...base, conclusion: "cancelled" });
+    expect(d.action).toBe("none");
+    expect(d.log).toBe("cancelled: left alone");
     expect(decide({ ...base, conclusion: "skipped" }).action).toBe("none");
+  });
+
+  it("names the raw values when it does nothing for an unknown reading", () => {
+    const d = decide({ ...base, status: "in_progress", conclusion: null });
+    expect(d.action).toBe("none");
+    expect(d.log).toContain("in_progress");
+    expect(d.log).toContain("null");
   });
 
   it("titles a drill run apart", () => {
@@ -84,20 +100,102 @@ describe("decide", () => {
   });
 });
 
+const STATUSES = [
+  "completed",
+  "in_progress",
+  "queued",
+  "waiting",
+  "requested",
+  "pending",
+  null,
+  undefined,
+];
+const CONCLUSIONS = [
+  "success",
+  "failure",
+  "timed_out",
+  "cancelled",
+  "startup_failure",
+  "skipped",
+  "neutral",
+  "action_required",
+  "stale",
+  null,
+  undefined,
+  "garbage",
+];
+
+describe("reading", () => {
+  it("is explicit only for a completed status with a known conclusion", () => {
+    for (const st of STATUSES)
+      for (const c of CONCLUSIONS) {
+        const want =
+          st !== "completed"
+            ? "unknown"
+            : c === "success"
+              ? "success"
+              : c === "skipped"
+                ? "skipped"
+                : [
+                      "failure",
+                      "timed_out",
+                      "cancelled",
+                      "startup_failure",
+                    ].includes(c as string)
+                  ? "failed"
+                  : "unknown";
+        expect(reading(st, c), `${st} ${c}`).toBe(want);
+      }
+  });
+});
+
+describe("decide over every reading", () => {
+  it("acts only on an explicit result, for attempts 1, 2 and 3", () => {
+    for (const st of STATUSES)
+      for (const c of CONCLUSIONS)
+        for (const attempt of [1, 2, 3]) {
+          const r = reading(st, c);
+          const want =
+            r === "success"
+              ? "close"
+              : r === "failed" && c !== "cancelled"
+                ? attempt === 1
+                  ? "rerun"
+                  : "gaveup"
+                : "none";
+          const d = decide({ ...base, status: st, conclusion: c, attempt });
+          expect(d.action, `${st} ${c} ${attempt}`).toBe(want);
+          if (want === "none") expect(d.log).not.toBe("");
+        }
+  });
+
+  it("treats an attempt that is not a positive integer as unknown", () => {
+    for (const attempt of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])
+      for (const c of ["success", "failure"])
+        expect(decide({ ...base, conclusion: c, attempt }).action).toBe("none");
+  });
+});
+
 describe("collect", () => {
   const jobs = {
     jobs: [
       {
         name: "build",
+        status: "completed",
         conclusion: "success",
         steps: [{ name: "Build", conclusion: "success" }],
       },
       {
         name: "staging",
+        status: "completed",
         conclusion: "failure",
         steps: [
-          { name: "Set up job", conclusion: "success" },
-          { name: "Deploy workers", conclusion: "failure" },
+          { name: "Set up job", status: "completed", conclusion: "success" },
+          {
+            name: "Deploy workers",
+            status: "completed",
+            conclusion: "failure",
+          },
         ],
       },
     ],
@@ -105,7 +203,8 @@ describe("collect", () => {
   const input = {
     repo: "o/r",
     runId: "42",
-    conclusion: "failure",
+    status: "completed",
+    conclusion: "failure" as string | null,
     attempt: 1,
     runName: "release",
     runUrl: RUN,
@@ -160,17 +259,95 @@ describe("collect", () => {
     expect(calls.flat().join(" ")).not.toContain("/jobs");
   });
 
-  it("throws on an unreadable answer", () => {
-    const bad: Exec = () => ({ code: 0, stdout: "not json", stderr: "" });
-    expect(() => collect(input, bad, () => "x")).toThrow();
+  const jobsExec =
+    (body: string): Exec =>
+    (_c, args) => {
+      const url = args.join(" ");
+      if (url.includes("contents/PUBLIC_PIN"))
+        return { code: 0, stdout: "tag=v0.330.0\n", stderr: "" };
+      if (url.includes("/jobs")) return { code: 0, stdout: body, stderr: "" };
+      return { code: 0, stdout: '{"artifacts":[]}', stderr: "" };
+    };
+  const verdict = (body: string) => {
+    const out = collect(input, jobsExec(body), () => "x");
+    return decide({ ...out, attempt: 1 });
+  };
+
+  it("does not rerun for a job completed with a null conclusion", () => {
+    const body = JSON.stringify({
+      jobs: [{ name: "staging", status: "completed", conclusion: null }],
+    });
+    const d = verdict(body);
+    expect(d.action).toBe("none");
+    expect(d.log).not.toBe("");
+  });
+
+  it("does not rerun for a pending step with no conclusion", () => {
+    const body = JSON.stringify({
+      jobs: [
+        {
+          name: "staging",
+          status: "in_progress",
+          conclusion: null,
+          steps: [{ name: "Deploy workers", status: "pending" }],
+        },
+      ],
+    });
+    expect(verdict(body).action).toBe("none");
+  });
+
+  it("names a failed job whose failed step is unreadable as unknown, still rerunning", () => {
+    const body = JSON.stringify({
+      jobs: [
+        {
+          name: "staging",
+          status: "completed",
+          conclusion: "failure",
+          steps: [{ name: "Deploy workers", status: "pending" }],
+        },
+      ],
+    });
+    const d = verdict(body);
+    expect(d.action).toBe("rerun");
+    expect(d.body).toContain("failed step: unknown");
+  });
+
+  it("does not rerun for an unreadable or wrongly shaped job list", () => {
+    for (const body of ["not json", "{}", '{"jobs":"x"}', "[]", '{"jobs":[]}'])
+      expect(verdict(body).action, body).toBe("none");
+    const broken: Exec = (_c, args) =>
+      args.join(" ").includes("PUBLIC_PIN")
+        ? { code: 0, stdout: "tag=v0.330.0\n", stderr: "" }
+        : { code: 1, stdout: "", stderr: "boom" };
+    const out = collect(input, broken, () => "x");
+    expect(decide({ ...out, attempt: 1 }).action).toBe("none");
+  });
+
+  it("keeps the action when the artifact cannot be read", () => {
+    const arts = {
+      artifacts: [{ id: 9, name: "worker-versions-staging", expired: false }],
+    };
+    const out = collect(input, fake(arts), () => {
+      throw new Error("download failed");
+    });
+    expect(out.versions).toBeUndefined();
+    expect(decide({ ...out, attempt: 1 }).action).toBe("rerun");
+    const noList: Exec = (_c, args) => {
+      const u = args.join(" ");
+      if (u.includes("PUBLIC_PIN"))
+        return { code: 0, stdout: "tag=v0.330.0\n", stderr: "" };
+      if (u.includes("/jobs"))
+        return { code: 0, stdout: JSON.stringify(jobs), stderr: "" };
+      return { code: 0, stdout: "junk", stderr: "" };
+    };
+    const o2 = collect(input, noList, () => "x");
+    expect(decide({ ...o2, attempt: 1 }).action).toBe("rerun");
+    expect(decide({ ...o2, attempt: 1 }).body).toContain("not recorded");
+  });
+
+  it("throws only when the tag cannot be read", () => {
     const badPin: Exec = () => ({ code: 0, stdout: "junk", stderr: "" });
     expect(() => collect(input, badPin, () => "x")).toThrow();
-    const none: Exec = () => ({
-      code: 0,
-      stdout: JSON.stringify({ jobs: [] }),
-      stderr: "",
-    });
-    expect(() => collect(input, none, () => "x")).toThrow();
   });
 });
 
@@ -216,6 +393,12 @@ describe("release-watch.yml", () => {
   it("reruns only failed jobs, only when the action is rerun", () => {
     const job = wf.jobs.rerun;
     expect(String(job.if)).toContain("== 'rerun'");
+    expect(String(wf.jobs.decide.steps[2].env.STATUS)).toContain(
+      "workflow_run.status",
+    );
+    for (const a of ["rerun", "gaveup", "close"])
+      expect(String(wf.jobs.issue.if)).toContain(a);
+    expect(String(wf.jobs.issue.if)).not.toContain("!= 'none'");
     expect(job.environment).toBe("release-app");
     const steps = job.steps as Step[];
     const app = steps.find((s) => s.id === "app");

@@ -13,7 +13,10 @@ import { type Exec, gh } from "./gh-retry.ts";
 
 export type FailedJob = { name: string; failedStep: string };
 export type DecideInput = {
-  conclusion: string;
+  status?: unknown;
+  conclusion: unknown;
+  /** Why collect() could not read the run; the run then reads as unknown. */
+  note?: string;
   attempt: number;
   runName: string;
   tag: string;
@@ -26,7 +29,31 @@ export type Decision = {
   tag: string;
   title: string;
   body: string;
+  /** One line for the step log: why nothing was done, when nothing was. */
+  log: string;
 };
+
+export type Reading = "success" | "failed" | "skipped" | "unknown";
+const FAILED_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "startup_failure",
+]);
+/**
+ * The one reading of a run, job or step result. Mirrors pin-bump.ts's
+ * reading() (cloud #739, 229213a1); it should become one shared module once
+ * #739 lands. Only an explicit result acts. Anything else is unknown: change
+ * nothing, say so, and leave it to the next event.
+ */
+export function reading(status: unknown, conclusion: unknown): Reading {
+  if (status !== "completed") return "unknown";
+  if (conclusion === "success") return "success";
+  if (conclusion === "skipped") return "skipped";
+  if (typeof conclusion === "string" && FAILED_CONCLUSIONS.has(conclusion))
+    return "failed";
+  return "unknown";
+}
 
 /** The run-name is `release` or `release (drill)` (it cannot hold the tag). */
 export function parseRunName(name: string): { drill: boolean } {
@@ -61,35 +88,52 @@ export function decide(i: DecideInput): Decision {
   const { drill } = parseRunName(i.runName);
   const tag = parsePin(`tag=${i.tag}`);
   const title = `${drill ? "release drill failed" : "release failed"}: ${tag}`;
-  const none: Decision = { action: "none", tag, title, body: "" };
-  if (i.conclusion === "success")
+  const none = (log: string): Decision => ({
+    action: "none",
+    tag,
+    title,
+    body: "",
+    log,
+  });
+  const raw = `status=${String(i.status)} conclusion=${String(i.conclusion)} attempt=${String(i.attempt)}`;
+  if (!Number.isInteger(i.attempt) || i.attempt < 1)
+    return none(`unknown: attempt is not a positive integer (${raw})`);
+  if (i.note) return none(`unknown: ${i.note} (${raw})`);
+  const r = reading(i.status, i.conclusion);
+  if (r === "success")
     return {
       action: "close",
       tag,
       title,
       body: `Green: ${i.runUrl} (attempt ${i.attempt}). Closing.`,
+      log: "success: closing the issue if one is open",
     };
-  if (i.conclusion !== "failure" && i.conclusion !== "timed_out") return none;
+  if (r === "skipped") return none(`skipped: nothing to do (${raw})`);
+  if (r === "unknown") return none(`unknown: changing nothing (${raw})`);
+  if (i.conclusion === "cancelled") return none("cancelled: left alone");
   const facts = describeFailure(i, tag);
-  if (i.attempt <= 1)
+  if (i.attempt === 1)
     return {
       action: "rerun",
       tag,
       title,
       body: `attempt 1 failed, rerunning the failed jobs once.\n\n${facts}`,
+      log: "attempt 1 failed: rerunning the failed jobs once",
     };
   return {
     action: "gaveup",
     tag,
     title,
     body: `gave up: attempt ${i.attempt} failed too, nothing is rerun. A person picks it up.\n\n${facts}`,
+    log: "gave up: nothing is rerun",
   };
 }
 
 type Job = {
-  name: string;
-  conclusion: string | null;
-  steps?: { name: string; conclusion: string | null }[];
+  name?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+  steps?: { name?: unknown; status?: unknown; conclusion?: unknown }[];
 };
 
 function json<T>(text: string, what: string): T {
@@ -103,20 +147,27 @@ function json<T>(text: string, what: string): T {
 export type CollectInput = {
   repo: string;
   runId: string;
-  conclusion: string;
+  status: unknown;
+  conclusion: unknown;
   attempt: number;
   runName: string;
   runUrl: string;
   headSha: string;
 };
 
-/** Reads failed jobs and the versions text. A success reads nothing. */
+/**
+ * Reads the tag, and for a failed run its failed jobs and versions text. Any
+ * job list that is unreadable, wrongly shaped or has no job reading failed
+ * gives a `note`, so decide() reads the run as unknown and reruns nothing. An
+ * artifact error only makes versions "not recorded".
+ */
 export function collect(
   c: CollectInput,
   exec: Exec,
   readArtifact: (id: number) => string,
 ): DecideInput {
   const out: DecideInput = {
+    status: c.status,
     conclusion: c.conclusion,
     attempt: c.attempt,
     runName: c.runName,
@@ -131,44 +182,62 @@ export function collect(
     runUrl: c.runUrl,
     failedJobs: [],
   };
-  if (c.conclusion !== "failure" && c.conclusion !== "timed_out") return out;
+  if (
+    reading(c.status, c.conclusion) !== "failed" ||
+    c.conclusion === "cancelled"
+  )
+    return out;
   const api = `repos/${c.repo}/actions/runs/${c.runId}`;
-  const jobsText = gh(exec, [
-    "api",
-    `${api}/jobs?filter=latest&per_page=100`,
-    "--paginate",
-    "--jq",
-    "{jobs: .jobs}",
-  ]);
-  // --paginate with --jq prints one object per page; accept either shape.
-  const pages = jobsText
-    .trim()
-    .split(/\n(?=\{)/)
-    .map((p) => json<{ jobs?: Job[] }>(p, "jobs list"));
-  const jobs = pages.flatMap((p) => p.jobs ?? []);
-  const failed = jobs.filter(
-    (j) => j.conclusion === "failure" || j.conclusion === "timed_out",
-  );
-  if (failed.length === 0)
-    throw new Error("release-watch: the run failed but no job did");
-  out.failedJobs = failed.map((j) => ({
-    name: j.name,
-    failedStep:
-      j.steps?.find((s) => s.conclusion === "failure")?.name ?? "unknown",
-  }));
-  const list = json<{
-    artifacts?: { id: number; name: string; expired?: boolean }[];
-  }>(gh(exec, ["api", `${api}/artifacts?per_page=100`]), "artifact list");
-  if (!Array.isArray(list.artifacts))
-    throw new Error("release-watch: unreadable artifact list");
-  const texts: string[] = [];
-  for (const j of failed) {
-    const a = list.artifacts.find(
-      (x) => x.name === `worker-versions-${j.name}` && !x.expired,
-    );
-    if (a) texts.push(`${j.name}:\n${readArtifact(a.id).trim()}`);
+  let failed: Job[];
+  try {
+    const jobsText = gh(exec, [
+      "api",
+      `${api}/jobs?filter=latest&per_page=100`,
+      "--paginate",
+      "--jq",
+      "{jobs: .jobs}",
+    ]);
+    // --paginate with --jq prints one object per page.
+    const jobs: Job[] = [];
+    for (const page of jobsText.trim().split(/\n(?=\{)/)) {
+      const parsed = json<{ jobs?: unknown }>(page, "jobs list");
+      if (!parsed || !Array.isArray(parsed.jobs))
+        throw new Error("release-watch: jobs list has the wrong shape");
+      jobs.push(...(parsed.jobs as Job[]));
+    }
+    failed = jobs.filter((j) => reading(j.status, j.conclusion) === "failed");
+  } catch (e) {
+    out.note = `the job list is unreadable (${(e as Error).message})`;
+    return out;
   }
-  if (texts.length) out.versions = texts.join("\n");
+  if (failed.length === 0) {
+    out.note = "the run failed but no job reads as failed";
+    return out;
+  }
+  out.failedJobs = failed.map((j) => ({
+    name: String(j.name),
+    failedStep: String(
+      j.steps?.find((s) => reading(s.status, s.conclusion) === "failed")
+        ?.name ?? "unknown",
+    ),
+  }));
+  try {
+    const list = json<{
+      artifacts?: { id: number; name: string; expired?: boolean }[];
+    }>(gh(exec, ["api", `${api}/artifacts?per_page=100`]), "artifact list");
+    if (!Array.isArray(list.artifacts))
+      throw new Error("release-watch: unreadable artifact list");
+    const texts: string[] = [];
+    for (const j of failed) {
+      const a = list.artifacts.find(
+        (x) => x.name === `worker-versions-${String(j.name)}` && !x.expired,
+      );
+      if (a) texts.push(`${String(j.name)}:\n${readArtifact(a.id).trim()}`);
+    }
+    if (texts.length) out.versions = texts.join("\n");
+  } catch {
+    // Versions are a courtesy; the action never depends on them.
+  }
   return out;
 }
 
@@ -216,14 +285,13 @@ function need(name: string): string {
 export function main(argv: string[]): void {
   if (argv[0] !== "decide") throw new Error("usage: release-watch.ts decide");
   const repo = need("REPO");
-  const attempt = Number(need("ATTEMPT"));
-  if (!Number.isInteger(attempt) || attempt < 1)
-    throw new Error("release-watch: unreadable ATTEMPT");
+  const attempt = Number(process.env.ATTEMPT);
   const input = collect(
     {
       repo,
       runId: need("RUN_ID"),
-      conclusion: need("CONCLUSION"),
+      status: process.env.STATUS,
+      conclusion: process.env.CONCLUSION,
       attempt,
       runName: need("RUN_NAME"),
       runUrl: need("RUN_URL"),
@@ -233,6 +301,7 @@ export function main(argv: string[]): void {
     readArtifactReal(repo),
   );
   const d = decide(input);
+  process.stderr.write(`release-watch: ${d.action}: ${d.log}\n`);
   const delim = `EOF_${Math.random().toString(36).slice(2)}`;
   const text = `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\nbody<<${delim}\n${d.body}\n${delim}\n`;
   const file = process.env.GITHUB_OUTPUT;

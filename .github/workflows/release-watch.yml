@@ -52,6 +52,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          STATUS: ${{ github.event.workflow_run.status }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_NAME: ${{ github.event.workflow_run.display_title }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -62,7 +63,7 @@ jobs:
     needs: decide
     if: >-
       github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      needs.decide.outputs.action != 'none'
+      contains(fromJSON('["rerun","gaveup","close"]'), needs.decide.outputs.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -78,15 +79,21 @@ jobs:
         run: |
           set -euo pipefail
           open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')
-          if [ "$ACTION" = close ]; then
-            if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi
-          elif [ -n "$open" ]; then
-            gh issue comment "$open" --repo "$REPO" --body "$BODY"
-          else
-            labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
-            grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-            gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body "$BODY"
-          fi
+          case "$ACTION" in
+            close)
+              if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi
+              ;;
+            rerun|gaveup)
+              if [ -n "$open" ]; then
+                gh issue comment "$open" --repo "$REPO" --body "$BODY"
+              else
+                labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
+                grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
+                gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body "$BODY"
+              fi
+              ;;
+            *) echo "action is '$ACTION': nothing to write" ;;
+          esac
 
   rerun:
     needs: decide
