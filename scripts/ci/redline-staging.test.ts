@@ -930,7 +930,9 @@ describe("redline-staging.yml", () => {
 
     it("the redline job seals only after rl-a and rl-b report the tag, to the public key the t19 job uploaded", () => {
       const key = named("t19-key");
-      expect(key.if).toBe("steps.staged.outcome == 'success'");
+      expect(key.if).toBe(
+        "steps.staged.outcome == 'success' && steps.t19-prior.outputs.alone != 'true'",
+      );
       expect(steps.indexOf(key)).toBeGreaterThan(
         steps.indexOf(named("staged")),
       );
@@ -1146,7 +1148,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       const last = steps.at(-1) ?? {};
       expect(last.name).toBe("Fail when the t19 hand-off did not happen");
       expect(last.if).toBe(
-        "always() && steps.staged.outcome == 'success' && steps.handoff-up.outcome != 'success'",
+        "always() && steps.staged.outcome == 'success' && steps.handoff-up.outcome != 'success' && steps.t19-prior.outputs.alone != 'true'",
       );
       expect(steps.indexOf(last)).toBeGreaterThan(
         steps.indexOf(named("Revoke this run's R26 credentials")),
@@ -1166,6 +1168,145 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       // Bring-up failed (job already red) or the hand-off worked: nothing to add.
       expect(holds("skipped", "skipped")).toBe(false);
       expect(holds("success", "success")).toBe(false);
+    });
+
+    describe("a failed-jobs-only re-run can always go green", () => {
+      const jobsJson = (...jobs: [string, string, string?][]) =>
+        JSON.stringify({
+          jobs: jobs.map(([name, status, conclusion]) => ({
+            name,
+            status,
+            conclusion: conclusion ?? null,
+          })),
+        });
+      const runStep = (
+        step: Record<string, any>,
+        lines: string[],
+        env: Record<string, string> = {},
+      ) => {
+        const sb = sandbox();
+        try {
+          writeFileSync(join(sb.state, "statuses"), `${lines.join("\n")}\n`);
+          mkdirSync(join(sb.temp, "redline-staged"));
+          writeFileSync(join(sb.temp, "redline-staged", "version.txt"), "1\n");
+          const out = join(sb.temp, "gh-output");
+          writeFileSync(out, "");
+          const r = runBash(
+            String(step.run),
+            sb.env({ GITHUB_OUTPUT: out, ...env }),
+            undefined,
+            8000,
+          );
+          return {
+            r,
+            log: sb.read("log"),
+            output: readFileSync(out, "utf8"),
+            polls: sb
+              .read("log")
+              .split("\n")
+              .filter((l) => /attempts/.test(l)).length,
+          };
+        } finally {
+          rmSync(sb.dir, { recursive: true, force: true });
+        }
+      };
+
+      it("t19 failed: the redline job's wait step fails the job (revoke and removal are always)", () => {
+        const done = named("t19-done");
+        const bad = runStep(done, [jobsJson(["t19", "completed", "failure"])]);
+        expect(bad.r.status).toBe(1);
+        expect(bad.r.stdout).toContain(
+          "t19 failed (conclusion failure): this job fails too, so a failed-jobs rerun runs both",
+        );
+        // Nightly names and cancelled count too.
+        const nightly = runStep(done, [
+          jobsJson(["x / t19", "completed", "cancelled"]),
+        ]);
+        expect(nightly.r.status).toBe(1);
+        expect(nightly.r.stdout).toContain("conclusion cancelled");
+        // The revoke, the purge report and the removal still run after it.
+        const revoke = named("Revoke this run's R26 credentials");
+        expect(revoke.if).toContain("always()");
+        expect(named("Remove the secret files").if).toBe("always()");
+        expect(named("smoke-purge").if).toContain("always()");
+        expect(steps.indexOf(revoke)).toBeGreaterThan(steps.indexOf(done));
+      });
+
+      it("t19 succeeded: unchanged, the step passes", () => {
+        const ok = runStep(named("t19-done"), [
+          jobsJson(["t19", "completed", "success"]),
+        ]);
+        expect(ok.r.status).toBe(0);
+        expect(ok.r.stdout).toContain("the t19 job has ended");
+        expect(ok.r.stdout).not.toContain("fails too");
+      });
+
+      it("no t19 job in the attempt: the wait returns at once, in one poll", () => {
+        const none = runStep(
+          named("t19-done"),
+          [jobsJson(["redline", "in_progress"])],
+          { WAIT_S: "6900" },
+        );
+        expect(none.r.status).toBe(0);
+        expect(none.r.stdout).toContain("no t19 job in this attempt");
+        expect(none.polls).toBe(1);
+      });
+
+      it("redline-only re-run with t19 passed in an earlier attempt: no refusal, no hand-off, no failure", () => {
+        const prior = named("t19-prior");
+        expect(prior.if).toBe("steps.staged.outcome == 'success'");
+        expect(steps.indexOf(prior)).toBe(steps.indexOf(named("t19-key")) - 1);
+        const r = runStep(prior, [
+          jobsJson(["redline", "in_progress"]),
+          jobsJson(
+            ["redline", "completed", "failure"],
+            ["t19", "completed", "success"],
+          ),
+        ]);
+        expect(r.r.status, r.r.stdout + r.r.stderr).toBe(0);
+        expect(r.r.stdout).toContain(
+          "t19 passed in attempt 1; this rerun runs the red-line suite alone",
+        );
+        expect(r.output).toContain("alone=true");
+        expect(r.log).toContain("attempts/1/jobs");
+        // The hand-off steps and the final failure all key off it.
+        const alone = "steps.t19-prior.outputs.alone != 'true'";
+        for (const s of [
+          named("t19-key"),
+          named("Tell the t19 job no key is coming"),
+          named("marker-up"),
+          steps.at(-1) ?? {},
+        ])
+          expect(String(s.if)).toContain(alone);
+      });
+
+      it("redline-only re-run without an earlier t19 success: not alone, the fast refusal stays", () => {
+        const prior = named("t19-prior");
+        for (const earlier of [
+          jobsJson(["t19", "completed", "failure"]),
+          jobsJson(["redline", "completed", "failure"]),
+        ]) {
+          const r = runStep(prior, [
+            jobsJson(["redline", "in_progress"]),
+            earlier,
+          ]);
+          expect(r.r.status).toBe(0);
+          expect(r.output).not.toContain("alone=true");
+        }
+        // t19 present in this attempt: not even looked for earlier.
+        const full = runStep(prior, [
+          jobsJson(["t19", "in_progress"], ["redline", "in_progress"]),
+        ]);
+        expect(full.output).not.toContain("alone=true");
+        expect(full.log).not.toContain("attempts/1/");
+        const refused = runStep(
+          named("t19-key"),
+          [jobsJson(["redline", "in_progress"])],
+          { FAIL_N: "999", REDLINE_TARGETS: "{}" },
+        );
+        expect(refused.r.status).toBe(1);
+        expect(refused.r.stdout).toContain("re-run all jobs");
+      });
     });
 
     it("the redline job stops waiting once the t19 job has ended without a key, and otherwise keeps waiting", () => {
@@ -1327,7 +1468,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       expect(real?.id).toBe("handoff-up");
       expect(real?.if).toBe("steps.t19-key.outcome == 'success'");
       expect(marker?.if).toBe(
-        "always() && steps.handoff-up.outcome != 'success'",
+        "always() && steps.handoff-up.outcome != 'success' && steps.t19-prior.outputs.alone != 'true'",
       );
       expect(real?.with.name).toBe(marker?.with.name);
       const mk = named("Tell the t19 job no key is coming");
@@ -1353,10 +1494,10 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         writeFileSync(
           join(sb.state, "statuses"),
           [
-            '{"jobs":[{"name":"platform-tags","status":"completed"},{"name":"t19","status":"queued"}]}',
+            '{"jobs":[{"name":"platform-tags","status":"completed","conclusion":"success"},{"name":"t19","status":"queued"}]}',
             "ERROR",
             '{"jobs":[{"name":"t19","status":"in_progress"}]}',
-            '{"jobs":[{"name":"x / t19","status":"completed"}]}',
+            '{"jobs":[{"name":"x / t19","status":"completed","conclusion":"success"}]}',
           ].join("\n") + "\n",
         );
         const ok = runBash(String(done.run), sb.env());
@@ -1411,7 +1552,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       const completedSoon = [
         running(iso(1)),
         running(iso(1)),
-        '{"jobs":[{"name":"t19","status":"completed"}]}',
+        '{"jobs":[{"name":"t19","status":"completed","conclusion":"success"}]}',
       ];
       const scenario = (
         lines: string[],
@@ -1466,7 +1607,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       const queued = scenario(
         [
           '{"jobs":[{"name":"t19","status":"queued","started_at":null}]}',
-          '{"jobs":[{"name":"t19","status":"completed"}]}',
+          '{"jobs":[{"name":"t19","status":"completed","conclusion":"success"}]}',
         ],
         {},
       );
@@ -1476,10 +1617,10 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       try {
         writeFileSync(
           join(sb3.state, "statuses"),
-          '{"jobs":[{"name":"redline-t19x","status":"completed"}]}\n',
+          '{"jobs":[{"name":"redline-t19x","status":"completed","conclusion":"success"}]}\n',
         );
         const other = runBash(String(done.run), sb3.env({ WAIT_S: "0" }));
-        expect(other.stdout).toContain("still none");
+        expect(other.stdout).toContain("no t19 job in this attempt");
       } finally {
         rmSync(sb3.dir, { recursive: true, force: true });
       }
