@@ -531,9 +531,11 @@ describe("deploy-env.sh", () => {
     const rest = s.after.slice(order.length);
     const idx = (re: RegExp) => rest.findIndex((l) => re.test(l));
     // The post-promote checks of the Workers that need the live state.
-    expect(rest.slice(0, 3)).toEqual([
+    expect(rest.slice(0, 5)).toEqual([
       "post-promote ENV billing",
+      "post-promote ENV provisioner",
       "post-promote ENV provisioning",
+      "post-promote ENV dispatch",
       "post-promote ENV scheduler",
     ]);
     expect(
@@ -768,6 +770,69 @@ describe("deploy-env.sh", () => {
         `rollback staging directory-broker aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
         `rollback staging auth-broker aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
       ]);
+    });
+
+    it("attempt 2: a Worker promoted in attempt 1 (its live version carries the tag) is rolled back too, after the failed one and in reverse order", () => {
+      const r = recover({
+        failPromote: ["billing"],
+        tags: { dispatch: TAG, inventory: TAG },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "billing",
+        "dispatch",
+        "inventory",
+        "directory-broker",
+        "auth-broker",
+      ]);
+    });
+
+    it("attempt 2: one of those with no positive read is left as is and said; the run still fails", () => {
+      const r = recover({
+        failPromote: ["billing"],
+        tags: { dispatch: TAG },
+        unknownRollback: { dispatch: "deployments read failed" },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).not.toContain("dispatch");
+      expect(r.all).toContain("dispatch: rollback target unknown; left as is");
+    });
+
+    it("attempt 2: this attempt's own promotes are rolled back even when the live tag can't be read", () => {
+      const r = recover({
+        failPromote: ["billing"],
+        failWorkerTag: true,
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+    });
+
+    it("attempt 2: the failed-promote Worker with a known target is rolled back to it; with an unknown one nothing changes and it is said", () => {
+      const known = recover({
+        failPromote: ["provisioner"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(rolledBack(known.log)[0]).toBe("provisioner");
+      expect(called(known.log, "rollback staging provisioner ")).toEqual([
+        `rollback staging provisioner aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ${OLD}`,
+      ]);
+      const unknown = recover({
+        failPromote: ["provisioner"],
+        unknownRollback: { provisioner: "version aaaaaaaa read failed" },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(unknown.code).toBe(1);
+      expect(rolledBack(unknown.log)).not.toContain("provisioner");
+      expect(unknown.all).toContain(
+        "provisioner: rollback target unknown; left as is",
+      );
     });
 
     it("attempt 2: an unknown target (a failed deployments read) changes nothing for that Worker, is logged, and the run still fails", () => {

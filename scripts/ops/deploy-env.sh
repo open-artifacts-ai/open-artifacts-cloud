@@ -623,6 +623,7 @@ read_rollback_targets() {
       [ "${BASH_REMATCH[2]}" != "$DEPLOY_TAG" ]; then
       ROLLBACK_TO[$w]="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
       echo "$w ${ROLLBACK_TO[$w]}" >> "$VERSIONS_DIR/rollback-targets"
+      echo "${ROLLBACK_TO[$w]}" > "$VERSIONS_DIR/$w.prev"
       echo "rollback target of $w: ${BASH_REMATCH[2]} (${BASH_REMATCH[1]:0:8})"
     else
       why="$(sed -n 's/.*previous release unknown (\(.*\))[^)]*$/\1/p' "$WORK/rollback-read.err" | tail -1)"
@@ -639,19 +640,39 @@ read_rollback_targets() {
 # Each rollback is read back by rollback-worker.sh. One that can't be is said
 # loudly with every Worker's live release, and the rest are still rolled back.
 rollback_promoted() {
-  local list=() i w out rc tag bad=() skipped=()
+  local list=() i w p found prev out rc tag bad=() skipped=() live
   [ -z "$FAILED_APP" ] || list+=("$FAILED_APP")
-  for ((i = ${#PROMOTED[@]} - 1; i >= 0; i--)); do list+=("${PROMOTED[$i]}"); done
+  # Every Worker that runs this release's tag, not only this attempt's
+  # promotes: one promoted in attempt 1 is rolled back too. In reverse promote
+  # order; each still needs its own target read in this attempt's prepare.
+  for ((i = ${#PROMOTE_ORDER[@]}; i >= 0; i--)); do
+    if [ "$i" -eq "${#PROMOTE_ORDER[@]}" ]; then w=scheduler; else w="${PROMOTE_ORDER[$i]}"; fi
+    in_targets "$w" || continue
+    [ "$w" != "$FAILED_APP" ] || continue
+    # This attempt's own promotes are known; the others are read.
+    found=""
+    for p in ${PROMOTED[@]+"${PROMOTED[@]}"}; do [ "$p" != "$w" ] || found=1; done
+    if [ -n "$found" ]; then
+      list+=("$w")
+    elif live="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$w" 2> /dev/null)" && [[ "$live" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      [ "$live" != "$DEPLOY_TAG" ] || list+=("$w")
+    else
+      echo "$w: live release unreadable; not rolled back (left as is)"
+    fi
+  done
   echo "rolling back, in reverse order: ${list[*]:-nothing}"
   for w in ${list[@]+"${list[@]}"}; do
-    if [ -z "${ROLLBACK_TO[$w]:-}" ]; then
+    # The target is the one recorded in this attempt's prepare, read back from its file.
+    prev="$(cat "$VERSIONS_DIR/$w.prev" 2> /dev/null || true)"
+    if ! [[ "$prev" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       echo "rollback skipped for $w: previous release unknown (${ROLLBACK_WHY[$w]:-no read was taken})"
+      echo "$w: rollback target unknown; left as is"
       skipped+=("$w")
       continue
     fi
     rc=0
     # shellcheck disable=SC2086 # the recorded "<id> <tag>" is two words
-    out="$(bash "$(path scripts/ops/rollback-worker.sh)" "$ENV_NAME" "$w" ${ROLLBACK_TO[$w]} 2>&1)" || rc=$?
+    out="$(bash "$(path scripts/ops/rollback-worker.sh)" "$ENV_NAME" "$w" $prev 2>&1)" || rc=$?
     printf '%s\n' "$out"
     tag="$(grep '^ROLLED_BACK_TO ' <<< "$out" | tail -1 | cut -d' ' -f2 || true)"
     if [ "$rc" -eq 0 ] && [ -n "$tag" ]; then
@@ -725,8 +746,8 @@ promote_workers() {
   # The scheduler, last: its tag is the fleet's target, so it moves only once
   # every other target, the zones included, has succeeded.
   promote_one scheduler || { recover; return 1; }
-  # What an upload could not read: the live bundle and cron triggers.
-  for w in billing provisioning scheduler; do
+  # What an upload could not read: the live bundle, cron triggers and Workers Logs.
+  for w in billing provisioner provisioning dispatch scheduler; do
     in_targets "$w" || continue
     post_promote "$w" || return 1
   done

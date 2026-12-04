@@ -66,7 +66,9 @@
 #   post-promote  after the Worker was promoted: the live-state checks and
 #                 cleanups an upload can't make (inventory's retired
 #                 INVENTORY_KEY, provisioning's bundle, billing's and the
-#                 scheduler's cron triggers). Nothing else.
+#                 scheduler's cron triggers, and the Workers Logs setting of
+#                 the provisioner, provisioning and dispatch: an upload can only
+#                 read the live Worker's, so that check moved here). Nothing else.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -569,6 +571,12 @@ welcome_bound() {
 # observability_is <settings json> <app>
 observability_is() {
   local c
+  # Upload mode reads the candidate version, which has no observability field
+  # (it is a script setting): the only value to read is the live Worker's,
+  # which is still the old release's, so on the first release that turns Workers
+  # Logs on it would fail a good upload. It is checked after the promote
+  # (DEPLOY_MODE=post-promote), against the live settings.
+  [ "$DEPLOY_MODE" != upload ] || return 0
   c="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/wrangler-env.ts" "$root/apps/$2/wrangler.jsonc" "$env" observability)" ||
     { echo "can't read $2's committed observability" >&2; exit 1; }
   if [ "$c" = true ]; then
@@ -622,6 +630,13 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       # The sign-in stub never reaches a deployed bundle (12.1).
       bundle="$(bundle_get "oa-$P-provisioning")" || exit 1
       if grep -q 'test-signin' <<< "$bundle"; then echo "oa-$P-provisioning's bundle contains test-signin" >&2; exit 1; fi
+      S="$(cf_get "/workers/scripts/oa-$P-provisioning/settings" | must "read oa-$P-provisioning settings")" || exit 1
+      observability_is "$S" provisioning
+      ;;
+    provisioner | dispatch)
+      # Workers Logs: the committed setting must be the live one (upload can't read it).
+      S="$(cf_get "/workers/scripts/oa-$P-$target/settings" | must "read oa-$P-$target settings")" || exit 1
+      observability_is "$S" "$target"
       ;;
     billing | scheduler)
       want_crons="17 3 * * *"
@@ -629,7 +644,7 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       crons="$(cf_get "/workers/scripts/oa-$P-$target/schedules" | must "read oa-$P-$target schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
       [ "$crons" = "$want_crons" ] || { echo "oa-$P-$target schedules are '$crons'" >&2; exit 1; }
       ;;
-    auth-broker | directory-broker | provisioner | dispatch) ;;
+    auth-broker | directory-broker) ;;
     *) echo "post-promote: $target is no Worker" >&2; exit 2 ;;
   esac
   echo "$env $target: post-promote checks passed"

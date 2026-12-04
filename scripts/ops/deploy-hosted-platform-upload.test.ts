@@ -114,6 +114,16 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(r.id).toBeNull();
     });
 
+    it("does not check Workers Logs in an upload: the version has none, and the live setting is the old release's", () => {
+      // The provisioner's committed setting is on; the live Worker has it off.
+      const r = setup({
+        exists: ["oa-p-provisioner"],
+        files: { "oa-p-provisioner.settings.json": settings([], false) },
+      }).upload("provisioner");
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).not.toContain("observability");
+    });
+
     it("reads the CANDIDATE: a good candidate passes though the live settings are wrong, a bad one fails", () => {
       const wrongLive = NEXT["oa-p-auth-broker"]?.replace(
         REG,
@@ -473,13 +483,30 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=post-promote", () => {
     }
   });
 
+  it("provisioner, provisioning and dispatch: the live Workers Logs setting must be the committed one", () => {
+    // Committed in prod: on for all three.
+    for (const [t, good, bad] of [
+      ["provisioner", settings([], true), settings([], false)],
+      ["provisioning", settings([], true), settings([], false)],
+      ["dispatch", settings([], true), settings([], false)],
+    ] as const) {
+      const w = `oa-p-${t}`;
+      const ok = post(
+        setup({ exists: [w], files: { [`${w}.settings.json`]: good } }),
+        t,
+      );
+      expect(ok.code, `${t}: ${ok.err}`).toBe(0);
+      const no = post(
+        setup({ exists: [w], files: { [`${w}.settings.json`]: bad } }),
+        t,
+      );
+      expect(no.code, t).toBe(1);
+      expect(no.err, t).toContain("observability");
+    }
+  });
+
   it("every other target has nothing to do after the promote", () => {
-    for (const t of [
-      "auth-broker",
-      "directory-broker",
-      "provisioner",
-      "dispatch",
-    ]) {
+    for (const t of ["auth-broker", "directory-broker"]) {
       const r = post(setup({ exists: [`oa-p-${t}`] }), t);
       expect(r.code, `${t}: ${r.err}`).toBe(0);
       expect(r.writes).toEqual([]);
