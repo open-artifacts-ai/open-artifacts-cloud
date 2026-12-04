@@ -10,7 +10,7 @@
 import { spawnSync } from "node:child_process";
 import { reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
-import { PIN_ONLY_STEP } from "./pin-only-step.ts";
+import { PIN_ONLY_STEP, pinOnlyReading } from "./pin-only-step.ts";
 
 export type Result = { ok: true; run: number } | { ok: false; why: string };
 
@@ -81,17 +81,12 @@ function jobsProblem(
     )
       return `job ${n} did not start in the run's latest attempt (a failed-only rerun, or unreadable times)`;
   }
-  // Full CI only: a job whose pin-only step ran means the short path (skipped
-  // means it did not; anything else is not known yet), pin-bump.ts's rule.
-  for (const j of jobs)
-    for (const st of j.steps ?? []) {
-      if (st.name !== PIN_ONLY_STEP) continue;
-      const sr = reading(st.status, st.conclusion);
-      if (sr === "skipped") continue;
-      if (sr === "unknown")
-        return `job ${String(j.name)}'s ${PIN_ONLY_STEP} step is ${String(st.status)}/${String(st.conclusion)}: not known yet`;
-      return `job ${String(j.name)} took the pin-only short path, not a full run`;
-    }
+  // Full CI only (pin-only-step.ts: the one rule, shared with pin-bump.ts).
+  const po = pinOnlyReading(jobs);
+  if (po.kind === "short")
+    return `job ${po.job} took the pin-only short path, not a full run`;
+  if (po.kind === "unknown")
+    return `job ${po.job}'s ${PIN_ONLY_STEP} step is ${po.status}/${po.conclusion}: not known yet`;
   return undefined;
 }
 
