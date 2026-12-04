@@ -11,7 +11,9 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   localT19Of,
+  parseJsonc,
   requireT19Assets,
+  stripJsonc,
   T19_ASSETS,
   T19_IDP_CLIENT,
   T19_IDP_TENANTS,
@@ -36,9 +38,9 @@ const text = (v: unknown) =>
 const fixture = (name: string) =>
   readFileSync(join(FIXTURES, `${name}.txt`), "utf8");
 // The pinned public tree's own test config, which wranglerConfig starts from.
-const PUBLIC = JSON.parse(
-  readFileSync(join(ROOT, "apps", "server", "wrangler.test.jsonc"), "utf8"),
-) as Record<string, unknown> & { vars?: Record<string, unknown> };
+const PUBLIC = parseJsonc<
+  Record<string, unknown> & { vars?: Record<string, unknown> }
+>(readFileSync(join(ROOT, "apps", "server", "wrangler.test.jsonc"), "utf8"));
 const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 /**
@@ -155,11 +157,7 @@ describe("local pair config, T19 flag on", () => {
       join(ROOT, "apps", "server", "wrangler.template.jsonc"),
       "utf8",
     );
-    const json = raw
-      .split("\n")
-      .filter((l) => !/^\s*\/\//.test(l))
-      .join("\n");
-    const tpl = JSON.parse(json) as { assets: Record<string, unknown> };
+    const tpl = parseJsonc<{ assets: Record<string, unknown> }>(raw);
     expect({ ...t19Assets(), directory: tpl.assets.directory }).toEqual(
       tpl.assets,
     );
@@ -194,6 +192,39 @@ const reaches = (host: string, port: number) =>
     });
     s.once("error", () => res(false));
   });
+
+describe("stripJsonc / parseJsonc", () => {
+  it("strips line/block comments and trailing commas without mangling URLs or strings", () => {
+    const src = `{
+      // Server tests exercise chat; the install default is off (#3910).
+      "vars": {
+        "CHAT_ENABLED": "1", // inline comment
+        "URL": "https://example.com/a//b",
+        "BLOCK_IN_STR": "keep /* not a comment */ intact",
+        "ESCAPED": "quote \\" // still inside string",
+        "TRAILING_BS": "path\\\\", // comment right after escaped backslash
+        "COMMA_IN_STR": "foo, }",
+      },
+      /* multi-line
+         block comment */
+      "list": [1, 2, /* c */ ],
+    }// eof comment without newline`;
+    expect(parseJsonc(src)).toEqual({
+      vars: {
+        CHAT_ENABLED: "1",
+        URL: "https://example.com/a//b",
+        BLOCK_IN_STR: "keep /* not a comment */ intact",
+        ESCAPED: 'quote " // still inside string',
+        TRAILING_BS: "path\\",
+        COMMA_IN_STR: "foo, }",
+      },
+      list: [1, 2],
+    });
+    expect(stripJsonc('{"a":"https://example.com"}')).toBe(
+      '{"a":"https://example.com"}',
+    );
+  });
+});
 
 describe("T19's fake IdP", () => {
   it("is never started with the flag off", async () => {
