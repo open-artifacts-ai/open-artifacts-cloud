@@ -27,6 +27,13 @@ export const TEMPLATE_BINDINGS_EXCLUDED: Record<string, string> = {
   ACCESS_CLIENT_SECRET: "hosted signs in directly, without Access (P2)",
   CF_ACCOUNT_ID: "only feeds the Usage page, which is off in hosted",
   OAUTH_KV_ID: "only feeds the Usage page, which is off in hosted",
+  // Recall by meaning (public #3857, v0.334.0): optional in the template, and
+  // the server reads neither binding at the pin (metadata.test.ts re-checks
+  // that on every pin). Hosted does not turn it on: a per-install Vectorize
+  // index and Workers AI cost are Leo's later call (cloud#744).
+  ai: "recall by meaning stays off on hosted (cloud#744): hosted keeps keyword search; no Workers AI binding, so nothing new is provisioned or billed",
+  vectorize:
+    "recall by meaning stays off on hosted (cloud#744): hosted keeps keyword search; no per-install Vectorize index is created, bound or billed",
 };
 
 /**
