@@ -13,8 +13,14 @@
 #     through the wrapper in WRANGLER_MODE=rollback (versions deploy only: the
 #     triggers stay as the promote left them), reads back that the newest
 #     deployment is 100% on it, and prints "ROLLED_BACK_TO <tag> <version id>"
-#     as its last line. A Worker whose newest deployment is already another
-#     release's is already rolled back: no wrangler call, same line.
+#     as its last line. A Worker already running the recorded target is already
+#     rolled back: no wrangler call, same line.
+# Nothing is written on an unknown state: before any wrapper call the live
+# deployment must be positively identified (the newest one is exactly one
+# version at 100% with a valid id), and it must be the release's own version
+# (tagged DEPLOY_TAG) or already the recorded target. An empty, missing,
+# malformed or split newest deployment, or a live version that is another
+# release's or untagged, stops with a non-zero exit and a clear line.
 # Only the 100 newest versions of a Worker can be deployed (Cloudflare).
 # Usage: DEPLOY_TAG=vX.Y.Z CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=<32 hex> \
 #          scripts/ops/rollback-worker.sh staging|prod <app> --read
@@ -56,21 +62,27 @@ unknown() { echo "$w: previous release unknown ($1)" >&2; exit 3; }
 
 if [ "$3" = "--read" ]; then
   body="$(cf_ok "$acct/$w/deployments" "$w: list deployments")" || unknown "deployments read failed"
-  # Newest first: each deployment that sends 100% to one version, that version.
-  ids="$(jq -r '(.result.deployments // []) | sort_by(.created_on) | reverse
-    | .[] | select((.versions | length) == 1 and .versions[0].percentage == 100) | .versions[0].version_id' <<< "$body")" ||
+  # Newest first, each deployment judged: "ok <version id>" when it is exactly one
+  # version at 100% with a valid id, "bad" otherwise. The walk goes through
+  # positively identified deployments only: a bad one stops it (it never falls
+  # through to an older 100% deployment).
+  ids="$(jq -r --arg re "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" '(.result.deployments // []) | sort_by(.created_on) | reverse
+    | .[] | if (.versions | length) == 1 and .versions[0].percentage == 100 and (.versions[0].version_id | type == "string" and test($re))
+        then "ok \(.versions[0].version_id)" else "bad" end' <<< "$body")" ||
     unknown "deployments unparsable"
   n=0
-  for v in $ids; do
+  while read -r st v; do
+    [ -n "$st" ] || continue
     n=$((n + 1))
     [ "$n" -le 25 ] || break
+    [ "$st" = ok ] || unknown "deployment $n back is not one version at 100%; the walk stops there"
     ver="$(cf_ok "$acct/$w/versions/$v" "$w: read version ${v:0:8}")" || unknown "version ${v:0:8} read failed"
     t="$(jq -r '.result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || unknown "version ${v:0:8} unparsable"
     [ "$t" != "$DEPLOY_TAG" ] || continue
     [[ "$t" =~ $V_RE ]] || unknown "version ${v:0:8} tag '${t:-missing}' is not a release tag"
     echo "$w $v $t"
     exit 0
-  done
+  done <<< "$ids"
   unknown "no earlier release version found"
 fi
 
@@ -81,20 +93,29 @@ target_tag="$4"
   { echo "target tag must be a vX.Y.Z release other than $DEPLOY_TAG" >&2; exit 2; }
 
 body="$(cf_ok "$acct/$w/deployments" "$w: list deployments")" || exit 1
-newest="$(jq -r '(.result.deployments // []) | sort_by(.created_on) | last
+# The live deployment, positively identified: the newest, exactly one version at
+# 100% with a valid id. Anything else (none, split, malformed) stops before any write.
+newest="$(jq -r --arg re "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" '(.result.deployments // []) | sort_by(.created_on) | last
   | if . == null then "none"
-    elif (.versions | length) == 1 and .versions[0].percentage == 100 then .versions[0].version_id
-    else "split" end' <<< "$body")" || { echo "$w: unparsable deployments" >&2; exit 1; }
+    elif (.versions | length) == 1 and .versions[0].percentage == 100 and (.versions[0].version_id | type == "string" and test($re))
+      then .versions[0].version_id
+    else "unidentified" end' <<< "$body")" || { echo "$w: unparsable deployments; nothing changed" >&2; exit 1; }
+[[ "$newest" =~ ^[0-9a-f-]{36}$ ]] ||
+  { echo "$w: the live deployment can't be identified ($newest: not exactly one version at 100%); nothing changed" >&2; exit 1; }
 
-# The newest deployment already on another release: nothing was promoted here.
-if [[ "$newest" =~ ^[0-9a-f-]{36}$ ]]; then
-  ver="$(cf_ok "$acct/$w/versions/$newest" "$w: read version ${newest:0:8}")" || exit 1
-  cur_tag="$(jq -r '.result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version" >&2; exit 1; }
-  if [ "$cur_tag" != "$DEPLOY_TAG" ]; then
-    echo "$w already runs ${cur_tag:-an untagged version} (${newest:0:8}), not $DEPLOY_TAG: nothing to roll back"
-    echo "ROLLED_BACK_TO ${cur_tag:-untagged} $newest"
-    exit 0
-  fi
+# Already the recorded target: nothing to do. Only that counts as restored.
+if [ "$newest" = "$target" ]; then
+  echo "$w already runs the recorded target $target_tag (${target:0:8}): nothing to roll back"
+  echo "ROLLED_BACK_TO $target_tag $target"
+  exit 0
+fi
+# Otherwise the live version must be this release's own: another version, an
+# untagged one or another release's is a state this script does not know.
+ver="$(cf_ok "$acct/$w/versions/$newest" "$w: read version ${newest:0:8}")" || exit 1
+cur_tag="$(jq -r '.result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version; nothing changed" >&2; exit 1; }
+if [ "$cur_tag" != "$DEPLOY_TAG" ]; then
+  echo "$w: live version ${newest:0:8} is tagged '${cur_tag:-none}', not the release being rolled back ($DEPLOY_TAG), and is not the recorded target; nothing changed" >&2
+  exit 1
 fi
 
 WRANGLER_MODE=rollback VERSION_ID="$target" DEPLOY_TAG="$DEPLOY_TAG" bash "$wrapper" "$app" "$env"

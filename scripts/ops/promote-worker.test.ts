@@ -191,8 +191,8 @@ describe("rollback-worker.sh", () => {
       expect(r.out.trim()).toBe(`oa-p-provisioner ${OLDER} v1.2.0`);
     });
 
-    it("skips split deployments", () => {
-      const s = setup(
+    it("a split deployment stops the walk: it never falls through to an older 100% one", () => {
+      const mid = setup(
         [
           DEPS[1] as Dep,
           {
@@ -206,7 +206,27 @@ describe("rollback-worker.sh", () => {
         ],
         TAGS,
       );
-      expect(read(s).out.trim()).toBe(`oa-p-provisioner ${OLD} v1.2.2`);
+      const r = read(mid);
+      expect(r.code).toBe(3);
+      expect(r.err).toContain("previous release unknown (");
+      expect(r.out.trim()).toBe("");
+      // Newest 50/50, an older 100% on another release: still unknown.
+      const newest = setup(
+        [
+          DEPS[1] as Dep,
+          {
+            at: "2026-04-01T00:00:00Z",
+            versions: [
+              [OLD, 50],
+              [NEW, 50],
+            ],
+          },
+        ],
+        TAGS,
+      );
+      const n = read(newest);
+      expect(n.code).toBe(3);
+      expect(n.out.trim()).toBe("");
     });
 
     it("unknown: a failed deployments read says so and exits 3", () => {
@@ -262,6 +282,97 @@ describe("rollback-worker.sh", () => {
       expect(r.out).toContain(
         "triggers (routes, crons) stay as the promote left them",
       );
+      expect(r.out.trim().split("\n").at(-1)).toBe(
+        `ROLLED_BACK_TO v1.2.2 ${OLD}`,
+      );
+    });
+
+    // Before any wrapper call the live deployment must be positively identified.
+    const noWrite = (r: { log: string[]; code: number; out: string }) => {
+      expect(r.code).not.toBe(0);
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+      expect(r.out).not.toContain("ROLLED_BACK_TO");
+    };
+    const rb = (s: ReturnType<typeof setup>) =>
+      s.run(ROLLBACK, ["prod", "provisioner", OLD, "v1.2.2"]);
+
+    it("an empty deployments list stops before the wrapper", () => {
+      noWrite(rb(setup([], TAGS)));
+    });
+
+    it("malformed or unparsable deployments stop before the wrapper", () => {
+      for (const body of [
+        "not json",
+        "{}",
+        '{"success":true,"result":[]}',
+        "",
+      ]) {
+        const s = setup(DEPS, TAGS);
+        writeFileSync(join(s.state, "deployments.json"), body);
+        noWrite(rb(s));
+      }
+    });
+
+    it("a split newest deployment stops before the wrapper", () => {
+      noWrite(
+        rb(
+          setup(
+            [
+              DEPS[1] as Dep,
+              {
+                at: "2026-04-01T00:00:00Z",
+                versions: [
+                  [OLD, 50],
+                  [NEW, 50],
+                ],
+              },
+            ],
+            TAGS,
+          ),
+        ),
+      );
+    });
+
+    it("a newest deployment whose version id is not a UUID stops before the wrapper", () => {
+      noWrite(
+        rb(
+          setup(
+            [{ at: "2026-04-01T00:00:00Z", versions: [["nope", 100]] }],
+            TAGS,
+          ),
+        ),
+      );
+    });
+
+    it("live on an unrelated version, an untagged one or another release's stops before the wrapper, with a clear line", () => {
+      for (const tag of ["v9.9.9", null, "latest"]) {
+        const s = setup(DEPS, { ...TAGS, [NEW]: tag });
+        const r = rb(s);
+        noWrite(r);
+        expect(r.err, String(tag)).toContain(
+          "not the release being rolled back",
+        );
+      }
+      // Live on a third version that carries another release's tag.
+      const THIRD = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+      const t = setup(
+        [...DEPS, { at: "2026-05-01T00:00:00Z", versions: [[THIRD, 100]] }],
+        {
+          ...TAGS,
+          [THIRD]: "v1.2.9",
+        },
+      );
+      noWrite(rb(t));
+    });
+
+    it("already restored only when the live version is the recorded target: exit 0, no wrapper", () => {
+      const s = setup(
+        [...DEPS, { at: "2026-05-01T00:00:00Z", versions: [[OLD, 100]] }],
+        TAGS,
+      );
+      const r = rb(s);
+      expect(r.code, r.all).toBe(0);
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
       expect(r.out.trim().split("\n").at(-1)).toBe(
         `ROLLED_BACK_TO v1.2.2 ${OLD}`,
       );
