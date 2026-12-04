@@ -92,7 +92,7 @@ const good = (): State => ({
 });
 
 const run = (state: State, tag = TAG) => {
-  const sb = sandbox({ gh, sleep: "true" });
+  const sb = sandbox({ gh });
   const dir = join(sb.dir, "state");
   mkdirSync(dir);
   for (const [k, v] of Object.entries(state))
