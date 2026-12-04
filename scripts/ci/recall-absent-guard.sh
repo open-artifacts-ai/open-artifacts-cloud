@@ -4,7 +4,9 @@
 # Hosted uploads neither recall binding (AI, RECALL_INDEX; cloud#744), so the
 # pinned server must work without them and fall back to keyword search. This
 # checks that by behaviour on every pin:
-#   - the server reads neither binding (pins before public #3856): pass;
+#   - absence shown (pins before public #3856): env.ts declares neither
+#     binding and no source under apps/server/src names either one, through
+#     any receiver; a read error is never taken for absence: pass;
 #   - it reads them: both are optional in apps/server/src/env.ts, and the
 #     public suite's own no-bindings tests in
 #     apps/server/test/user-words.recall.test.ts ("no bindings means keyword
@@ -18,12 +20,23 @@ OVL=$(cd "$1" 2> /dev/null && pwd -P) || { echo "::error::overlay dir not found:
 SRV="$OVL/apps/server"
 [ -d "$SRV/src" ] || { echo "::error::no apps/server/src in $OVL"; exit 1; }
 
-if ! grep -rqE '\benv\.(AI|RECALL_INDEX)\b|\bRECALL_INDEX\b' "$SRV/src"; then
-  echo "recall guard: the pinned server reads neither AI nor RECALL_INDEX; nothing to run"
+fail() { echo "::error::recall guard: $*"; exit 1; }
+[ -r "$SRV/src/env.ts" ] || fail "apps/server/src/env.ts is missing or unreadable"
+
+# The shortcut needs absence shown, not assumed: env.ts declares neither
+# binding AND no source names either one as a property or key, through any
+# receiver (env.AI, bindings.AI, b["AI"], ...). grep: 0 found, 1 none, 2 a read
+# error, which fails (never "none").
+grep -qE '^[[:space:]]*(readonly[[:space:]]+)?(AI|RECALL_INDEX)[[:space:]]*\??[[:space:]]*:' "$SRV/src/env.ts"
+decl=$?
+[ "$decl" -le 1 ] || fail "could not read apps/server/src/env.ts"
+grep -rqE "\.(AI|RECALL_INDEX)\b|\[[[:space:]]*[\"'\`](AI|RECALL_INDEX)[\"'\`][[:space:]]*\]|\bRECALL_INDEX\b" "$SRV/src"
+reads=$?
+[ "$reads" -le 1 ] || fail "could not read every file under apps/server/src"
+if [ "$decl" = 1 ] && [ "$reads" = 1 ]; then
+  echo "recall guard: the pinned server reads neither AI nor RECALL_INDEX (env.ts declares neither, no source names them); nothing to run"
   exit 0
 fi
-
-fail() { echo "::error::recall guard: $*"; exit 1; }
 for b in AI RECALL_INDEX; do
   grep -qE "^\s*${b}\?:" "$SRV/src/env.ts" \
     || fail "$b is not optional in apps/server/src/env.ts; hosted uploads no $b (cloud#744)"

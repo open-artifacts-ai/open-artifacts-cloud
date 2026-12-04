@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -34,6 +35,7 @@ type Tree = Record<string, string>;
 function run(
   tree: Tree,
   vitest: { code: number; passed: number; names?: string[] } | null,
+  prep?: (ovl: string) => void,
 ) {
   const dir = mkdtempSync(join(tmpdir(), "recall-guard-"));
   try {
@@ -41,6 +43,7 @@ function run(
       mkdirSync(dirname(join(dir, "ovl", f)), { recursive: true });
       writeFileSync(join(dir, "ovl", f), body);
     }
+    prep?.(join(dir, "ovl"));
     mkdirSync(join(dir, "bin"));
     // Fake pnpm: logs its args, writes vitest's JSON report where asked.
     const names = vitest?.names ?? [
@@ -111,6 +114,63 @@ describe("recall-absent-guard.sh (cloud#744)", () => {
     expect(r.log).toContain(
       "-t no bindings means keyword mode|never throws, without the bindings",
     );
+  });
+
+  // Review hold at 9f6bdf52: the shortcut matched only `env.AI`, so a server
+  // declaring a required AI and calling `bindings.AI.run` passed as "reads
+  // neither", and grep read errors counted as no match.
+  it("regression: a required AI read through another receiver, with no RECALL_INDEX, fails", () => {
+    const r = run(
+      {
+        "apps/server/src/env.ts": "export interface Env {\n  AI: Ai;\n}\n",
+        "apps/server/src/services/recall.ts":
+          "export const f = (bindings: Env) => bindings.AI.run('m', {});\n",
+        "apps/server/test/user-words.recall.test.ts": TESTS,
+      },
+      { code: 0, passed: 2 },
+    );
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).not.toContain("reads neither");
+  });
+
+  it("the shortcut needs absence shown: any AI or RECALL_INDEX in env.ts or a source read takes the full check", () => {
+    for (const tree of [
+      // Declared but not (yet) read.
+      {
+        "apps/server/src/env.ts":
+          "export interface Env {\n  RECALL_INDEX: Vectorize;\n}\n",
+      },
+      // Read without a declaration in env.ts, by property or by key.
+      {
+        "apps/server/src/env.ts": "export interface Env {}\n",
+        "apps/server/src/a.ts": "const x = (b: any) => b.AI;\n",
+      },
+      {
+        "apps/server/src/env.ts": "export interface Env {}\n",
+        "apps/server/src/a.ts": 'const x = (b: any) => b["AI"];\n',
+      },
+    ]) {
+      const r = run(tree, { code: 0, passed: 2 });
+      expect(r.code, JSON.stringify(tree)).toBe(1);
+      expect(r.out).not.toContain("reads neither");
+    }
+  });
+
+  it("fails on a read error, never treating it as no match", () => {
+    const r = run(
+      {
+        "apps/server/src/env.ts": "export interface Env {}\n",
+        "apps/server/src/locked.ts": "export {};\n",
+      },
+      null,
+      (ovl) => chmodSync(join(ovl, "apps/server/src/locked.ts"), 0o000),
+    );
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).not.toContain("reads neither");
+  });
+
+  it("fails when apps/server/src/env.ts is missing", () => {
+    expect(run({ "apps/server/src/a.ts": "export {};\n" }, null).code).toBe(1);
   });
 
   it("fails when a binding is required (not optional) in env.ts", () => {
