@@ -1020,6 +1020,34 @@ describe("direct mode: stage, landBranch, land", () => {
       },
     );
 
+    // #729: GitHub can report a finished job's steps as status "pending" with
+    // conclusion null (run 47244194417 at 26a3da1e: overlay-typecheck at land
+    // time, overlay (root-0) and others later). A step that never reported is
+    // no evidence the short path ran; pin-land run 47247375710 refused v0.330.1
+    // on exactly this.
+    it("a step GitHub left pending (conclusion null) is not the short path: lands", () => {
+      const pending = (name: string) =>
+        ({
+          ...job(name),
+          steps: [
+            {
+              name: "pin-only bot PR? (decided by the base commit's script)",
+              conclusion: "success",
+            },
+            { name: PIN_ONLY_STEP, status: "pending", conclusion: null },
+          ],
+        }) as unknown as ReturnType<typeof job>;
+      const w = landWorld({
+        jobs: {
+          [RUN]: [
+            ...REQUIRED.map((n) => (n === "overlay" ? pending(n) : job(n))),
+            pending("overlay (root-0)"),
+          ],
+        },
+      });
+      expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+    });
+
     it("fails closed when main's required checks cannot be read", () => {
       const w = landWorld({ required: [] });
       expect(() => w.one()).toThrow("required checks could not be read");

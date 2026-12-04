@@ -462,9 +462,15 @@ function fullCiRun(
         `required job ${name} is ${job ? job.conclusion : "missing"} in ${wf} run ${run.id} at ${head}; ${left}`,
       );
   }
+  // A step that ran has a conclusion. GitHub can leave a finished job's
+  // steps "pending" with conclusion null (#729, run 47244194417); that is no
+  // evidence the short path ran, and the required jobs above already passed.
   const short = jobs.find((j) =>
     (j.steps ?? []).some(
-      (s) => s.name === PIN_ONLY_STEP && s.conclusion !== "skipped",
+      (s) =>
+        s.name === PIN_ONLY_STEP &&
+        s.conclusion !== null &&
+        s.conclusion !== "skipped",
     ),
   );
   if (short)
