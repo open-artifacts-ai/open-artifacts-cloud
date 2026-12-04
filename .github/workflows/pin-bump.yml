@@ -197,35 +197,3 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo "$GITHUB_REPOSITORY" --base "$BASE" --commit "$COMMIT" --tag "$TAG" --sha "$SHA"
-
-  report:
-    needs: [prepare, stage]
-    # Only when prepare ran: an event no job took reports nothing.
-    if: ${{ always() && github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.prepare.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - name: Keep the blocker issue in step
-        if: needs.prepare.result != 'skipped'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RESULT: ${{ (needs.prepare.result == 'failure' || needs.prepare.result == 'cancelled' || needs.stage.result == 'failure' || needs.stage.result == 'cancelled') && 'failure' || 'success' }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          title="pin-bump failed"
-          open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\") | .number][0] // empty")
-          if [ "$RESULT" = failure ]; then
-            if [ -n "$open" ]; then
-              echo "Already reported in #$open"
-            else
-              labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
-              grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-              gh issue create --repo "$REPO" --title "$title" --label blocker --body "The pin-bump workflow failed: $RUN"
-            fi
-          elif [ -n "$open" ]; then
-            gh issue close "$open" --repo "$REPO" --comment "Green again: $RUN"
-          fi
