@@ -59,7 +59,13 @@ if [ -n "$q" ]; then jq -r "$q" "$f"; else cat "$f"; fi`;
 type State = Record<string, unknown>;
 const jobsOf = (names: string[], conclusion = "success") => ({
   total_count: names.length,
-  jobs: names.map((name) => ({ name, status: "completed", conclusion })),
+  jobs: names.map((name) => ({
+    name,
+    status: "completed",
+    conclusion,
+    run_attempt: 1,
+    started_at: "2026-11-15T00:01:00Z",
+  })),
 });
 const runOf = (id: number, sha: string, extra: object = {}) => ({
   workflow_runs: [
@@ -70,6 +76,8 @@ const runOf = (id: number, sha: string, extra: object = {}) => ({
       status: "completed",
       conclusion: "success",
       created_at: "2026-11-15T00:00:00Z",
+      run_attempt: 1,
+      run_started_at: "2026-11-15T00:00:00Z",
       ...extra,
     },
   ],
@@ -204,6 +212,8 @@ describe("tag-ci-green.sh", () => {
               status: "completed",
               conclusion: "failure",
               created_at: "2026-11-15T01:00:00Z",
+              run_attempt: 1,
+              run_started_at: "2026-11-15T00:00:00Z",
             },
             {
               id: PL,
@@ -213,6 +223,8 @@ describe("tag-ci-green.sh", () => {
               status: "completed",
               conclusion: "success",
               created_at: "2026-11-15T00:00:00Z",
+              run_attempt: 1,
+              run_started_at: "2026-11-15T00:00:00Z",
             },
           ],
         };
@@ -227,7 +239,9 @@ describe("tag-ci-green.sh", () => {
     it("a red-only SHA refuses", () => {
       const s = redMain();
       s[`jobs-${PL}`] = jobsOf(JOBS, "failure");
-      (s.runs as { workflow_runs: { id: number; conclusion: string }[] }).workflow_runs[1].conclusion = "failure";
+      (
+        s.runs as { workflow_runs: { id: number; conclusion: string }[] }
+      ).workflow_runs[1].conclusion = "failure";
       expect(run(s).code).toBe(1);
     });
     it("an unknown required job refuses", () => {
@@ -238,6 +252,8 @@ describe("tag-ci-green.sh", () => {
           name,
           status: i === 3 ? "in_progress" : "completed",
           conclusion: i === 3 ? null : "success",
+          run_attempt: 1,
+          started_at: "2026-11-15T00:01:00Z",
         })),
       };
       const r = run(s);
@@ -246,15 +262,35 @@ describe("tag-ci-green.sh", () => {
     });
     it("a green run at a different SHA refuses", () => {
       const s = redMain();
-      (s.runs as { workflow_runs: { head_sha: string }[] }).workflow_runs[1].head_sha = "e".repeat(40);
+      (
+        s.runs as { workflow_runs: { head_sha: string }[] }
+      ).workflow_runs[1].head_sha = "e".repeat(40);
       expect(run(s).code).toBe(1);
     });
   });
 
-  it("counts a successful re-run: the latest attempt's status and jobs decide", () => {
-    const s = good();
-    s.runs = runOf(77, SHA, { run_attempt: 2 });
-    expect(run(s).code).toBe(0);
+  it("counts a whole-workflow rerun and refuses a failed-only one", () => {
+    const rerun = { run_attempt: 2, run_started_at: "2026-11-15T02:00:00Z" };
+    const whole = good();
+    whole.runs = runOf(77, SHA, rerun);
+    whole.jobs = {
+      total_count: JOBS.length,
+      jobs: JOBS.map((name) => ({
+        name,
+        status: "completed",
+        conclusion: "success",
+        run_attempt: 2,
+        started_at: "2026-11-15T02:00:30Z",
+      })),
+    };
+    expect(run(whole).code).toBe(0);
+    const failedOnly = good();
+    failedOnly.runs = runOf(77, SHA, rerun);
+    failedOnly.jobs.jobs[0].run_attempt = 2;
+    failedOnly.jobs.jobs[0].started_at = "2026-11-15T02:00:30Z";
+    const r = run(failedOnly);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("failed-only rerun");
   });
 
   it("refuses when a required job is red, missing, skipped or duplicated", () => {
@@ -345,16 +381,14 @@ describe("tag-ci-green.sh", () => {
     expect(r.calls).toEqual([]);
   });
 
-  describe("merge-queue tree match", () => {
+  describe("a different commit never proves this one, tree-equal or not", () => {
     const MG_HEAD = "a".repeat(40);
     const TREE = "b".repeat(40);
-    const mg = (
-      over: { tree?: string; conclusion?: string; jobRed?: boolean } = {},
-    ) => {
+    it("refuses when only a green merge-queue run at another commit with the same tree exists", () => {
       const s = good();
       s.runs = running(SHA, "in_progress"); // the push run is still going
       s.gitcommit = { tree: { sha: TREE } };
-      s[`gitcommit-${MG_HEAD}`] = { tree: { sha: over.tree ?? TREE } };
+      s[`gitcommit-${MG_HEAD}`] = { tree: { sha: TREE } };
       s.mgruns = {
         workflow_runs: [
           {
@@ -362,48 +396,19 @@ describe("tag-ci-green.sh", () => {
             head_sha: MG_HEAD,
             event: "merge_group",
             status: "completed",
-            conclusion: over.conclusion ?? "success",
+            conclusion: "success",
           },
         ],
       };
-      const j = jobsOf(JOBS);
-      if (over.jobRed) j.jobs[3].conclusion = "failure";
-      s["jobs-88"] = j;
-      return s;
-    };
-
-    it("proceeds at once on a green merge-queue run whose head has the tag commit's tree", () => {
-      const r = run(mg());
-      expect(r.code).toBe(0);
-      expect(r.out).toContain("merge-queue CI run 88");
-      expect(waits(r)).toBe(0);
-      expect(r.calls.some((c) => c.includes("branch=main"))).toBe(false);
-    });
-
-    it("falls back to the push run when the tree differs", () => {
-      const r = run(mg({ tree: "c".repeat(40) }));
+      s["jobs-88"] = jobsOf(JOBS);
+      const r = run(s);
       expect(r.code).toBe(1);
-      expect(r.err).toContain("is in_progress, not finished");
+      expect(r.err).toContain("run 77 is in_progress, not finished");
+      expect(r.calls.some((c) => c.includes("merge_group"))).toBe(false);
     });
-
-    it("falls back, never proceeds, on a red merge-queue run or a red required job", () => {
-      for (const o of [{ conclusion: "failure" }, { jobRed: true }]) {
-        const r = run(mg(o));
-        expect(r.code, JSON.stringify(o)).toBe(1);
-        expect(r.err).toContain("is in_progress, not finished");
-      }
-    });
-
-    it("falls back when the merge-queue lookup is unreadable", () => {
-      const s = mg();
-      s.mgruns = undefined;
-      expect(run(s).err).toContain("is in_progress, not finished");
-    });
-
-    it("still needs public CI green", () => {
-      const s = mg();
-      (s["pub-jobs"] as { jobs: { conclusion: string }[] }).jobs[0].conclusion =
-        "failure";
+    it("refuses a green run whose head sha is another commit", () => {
+      const s = good();
+      s.runs = runOf(77, MG_HEAD);
       expect(run(s).code).toBe(1);
     });
   });

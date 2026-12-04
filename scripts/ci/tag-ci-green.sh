@@ -6,16 +6,15 @@
 # BOTH hold:
 #   1. cloud CI (this repo, ci.yml) is green on the tag's commit, which is on
 #      main: the private Workers (provisioner, provisioning, dispatch,
-#      scheduler, inventory, billing, admin) and their scripts. Either
-#        - any completed ci.yml run at the EXACT commit sha, on any branch or
-#          event (the pin-land/* run that put the commit on main included),
-#          whose every required job reads success through gh-reading.ts
-#          (scripts/ci/ci-green-at-sha.ts). A flake on main's push run can't
-#          strand a commit that already passed CI in full; unknown or missing
-#          refuses, and red refuses unless another run at the sha is green; or
-#        - a completed green merge-queue run (event merge_group) whose head
-#          commit has the SAME TREE as the tag's commit (same files, same
-#          result);
+#      scheduler, inventory, billing, admin) and their scripts. Any completed
+#      ci.yml run whose head sha is EXACTLY the tag's commit counts, on any
+#      branch or event (the pin-land/* run that put the commit on main
+#      included), if every required job reads success through gh-reading.ts and
+#      ran in the run's latest attempt (scripts/ci/ci-green-at-sha.ts). Not a
+#      tree-equal commit, not a subset of jobs, not a failed-only rerun. A
+#      flake on main's push run can't strand a commit that already passed CI
+#      in full; unknown or missing refuses, and red refuses unless another run
+#      at the same sha is green;
 #   2. public CI (PUBLIC_REPO, ci.yml) is green on the exact commit PUBLIC_PIN
 #      names at the tag's commit (push or merge_group run, that head_sha): the
 #      public Workers cloud CI never tests (auth-broker, directory-broker) and
@@ -113,33 +112,11 @@ sha="$(jq -r '.sha // empty' <<< "$obj")"
 cmp="$(api "$tag on main" "$C/compare/main...$sha" | jq -r '.status // empty')"
 case "$cmp" in identical | behind) ;; *) fail "$tag on main: $sha is not on main ($cmp)" ;; esac
 
-# Same files, same result: a green merge-queue run whose head commit has the
-# SAME TREE as the tag's commit tested exactly the tag's files. Any problem
-# reading it, or no match, falls back to the push run; this only adds a pass.
-mg_green() {
-  local tree runs rid head htree st
-  tree="$(gh api -X GET --jq '.tree.sha // empty' "$C/git/commits/$sha" 2> /dev/null)" || return 1
-  [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || return 1
-  runs="$(gh api -X GET --jq '[.workflow_runs[] | select(.event == "merge_group" and .status == "completed" and .conclusion == "success") | {id, head_sha}] | .[:30][] | "\(.id) \(.head_sha)"' "$C/actions/workflows/ci.yml/runs?event=merge_group&status=success&per_page=30" 2> /dev/null)" || return 1
-  while read -r rid head; do
-    [[ "$rid" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]] || continue
-    htree="$(gh api -X GET --jq '.tree.sha // empty' "$C/git/commits/$head" 2> /dev/null)" || continue
-    [ "$htree" = "$tree" ] || continue
-    st="$(jobs_state "$C" "$rid" "${REQUIRED[@]}")"
-    [ "$st" = ok ] || continue
-    echo "CI guard: $tag ($sha) has the tree $tree that merge-queue CI run $rid (head $head) passed"
-    return 0
-  done <<< "$runs"
-  return 1
-}
 here="$(dirname "${BASH_SOURCE[0]}")"
-if ! cloud_out="$(node --experimental-strip-types --no-warnings "$here/ci-green-at-sha.ts" "$GITHUB_REPOSITORY" "$sha" "${REQUIRED[@]}" 2>&1)"; then
-  if ! mg_green; then
-    fail "cloud CI: $cloud_out"
-  fi
-else
-  echo "CI guard: cloud CI: $cloud_out"
-fi
+# Exact sha only: not a tree-equal commit, not a subset of jobs, not a failed-only rerun.
+cloud_out="$(node --experimental-strip-types --no-warnings "$here/ci-green-at-sha.ts" "$GITHUB_REPOSITORY" "$sha" "${REQUIRED[@]}" 2>&1)" ||
+  fail "cloud CI: $cloud_out"
+echo "CI guard: cloud CI: $cloud_out"
 
 # Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
 # at the tag's commit). Public has no push to main: its main commits are the

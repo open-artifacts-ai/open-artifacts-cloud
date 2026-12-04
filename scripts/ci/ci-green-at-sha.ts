@@ -19,17 +19,27 @@ type Run = {
   status?: string;
   conclusion?: string | null;
   created_at?: string;
+  /** The latest attempt's number and start. */
+  run_attempt?: number;
+  run_started_at?: string;
 };
-type Job = { name?: unknown; status?: unknown; conclusion?: unknown };
+type Job = {
+  name?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+  run_attempt?: unknown;
+  started_at?: unknown;
+};
 
 const SHA = /^[0-9a-f]{40}$/;
 
 function jobsProblem(
   exec: Exec,
   repo: string,
-  id: number,
+  run: Run,
   required: string[],
 ): string | undefined {
+  const id = run.id as number;
   let body: { total_count?: number; jobs?: Job[] };
   try {
     body = JSON.parse(
@@ -56,6 +66,18 @@ function jobsProblem(
     const r = reading(j.status, j.conclusion);
     if (r !== "success")
       return `job ${n} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`;
+    // A whole-workflow rerun counts; a failed-only rerun does not: it carries
+    // the earlier attempt's green jobs, which the run's latest attempt never
+    // ran. Such a job has an older run_attempt and started before the latest
+    // attempt did.
+    if (j.run_attempt !== run.run_attempt)
+      return `job ${n} ran in attempt ${String(j.run_attempt)}, the run's latest is ${String(run.run_attempt)} (a failed-only rerun)`;
+    if (
+      typeof j.started_at !== "string" ||
+      typeof run.run_started_at !== "string" ||
+      j.started_at < run.run_started_at
+    )
+      return `job ${n} did not start in the run's latest attempt (a failed-only rerun, or unreadable times)`;
   }
   return undefined;
 }
@@ -98,7 +120,7 @@ export function ciGreenAtSha(
       whys.push(`run ${r.id}: conclusion ${String(r.conclusion)}`);
       continue;
     }
-    const p = jobsProblem(exec, repo, r.id as number, required);
+    const p = jobsProblem(exec, repo, r, required);
     if (!p) return { ok: true, run: r.id as number };
     whys.push(`run ${r.id}: ${p}`);
   }
