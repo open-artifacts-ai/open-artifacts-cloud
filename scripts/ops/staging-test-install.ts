@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Create, run a readback test hook against, or delete+purge a disposable staging test install (t-*):
+// Create, run a readback test hook against, sign a guest in for a shared page on, or delete+purge a disposable staging test install (t-*):
 //   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]] [--delete]
 //   node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
+//   node scripts/ops/staging-test-install.ts --slug t-<name> --guest --artifact <id> [--share-role viewer|commenter|editor]
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
 // person hands over credentials.
 import {
@@ -30,7 +31,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import {
@@ -41,11 +42,15 @@ import {
   FIXTURE_OWNER_EMAIL,
   FIXTURE_ROLES,
   FIXTURE_SECOND_MEMBER_EMAIL,
+  FIXTURE_SHARE_ROLES,
   FIXTURE_TEST_DOMAIN,
   type FixtureBrowser,
   type FixtureBusActor,
+  type FixtureGuestSessionResult,
   type FixturePersonSession,
   type FixtureRole,
+  type FixtureShareRole,
+  fixtureGuestSession,
   fixtureHost,
   fixtureMemberSession,
   type fixtureMemberState,
@@ -87,6 +92,7 @@ const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
 export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]]
        node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
+       node scripts/ops/staging-test-install.ts --slug t-<name> --guest --artifact <id> [--share-role viewer|commenter|editor]
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
 
 Creates, queries a readback test hook on, or deletes+purges a disposable staging
@@ -121,6 +127,13 @@ test install (t-* with test hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WO
                        using the 0600 receipt's saved unseal key (never prints the hook
                        key; purged on --delete)
   --email <addr>       with --hook comment-email: @${FIXTURE_TEST_DOMAIN} recipient address
+  --guest              on an existing t-* fixture: the owner shares --artifact with
+                       agent-member+guest@${FIXTURE_TEST_DOMAIN} and signs that guest in
+                       through the real email-code browser flow (the hook key is
+                       unsealed in memory only, never printed); writes a 0600 guest
+                       storageState and prints { email, role: "guest", storageState }
+  --artifact <id>      with --guest: the artifact id the owner shares with the guest
+  --share-role <role>  with --guest: viewer, commenter, or editor (default viewer)
   --delete             delete AND purge the original install (and stop/remove any
                        Docker bus container/volume, --mcp configs, and saved receipt
                        with its hook unseal key for this slug)
@@ -172,12 +185,21 @@ export type FixtureHookRequest = {
   body: { email: string };
 };
 
+export type FixtureGuestRequest = {
+  action: "guest";
+  slug: string;
+  host: string;
+  artifactId: string;
+  shareRole: FixtureShareRole;
+};
+
 export type FixtureHelpRequest = { action: "help" };
 
 export type FixtureRequest =
   | FixtureCreateRequest
   | FixtureDeleteRequest
   | FixtureHookRequest
+  | FixtureGuestRequest
   | FixtureHelpRequest;
 
 export function fixtureTestEmail(raw: string): string {
@@ -204,6 +226,12 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   hookSet: boolean;
   email?: string;
   emailSet: boolean;
+  guest: boolean;
+  guestSet: boolean;
+  artifact?: string;
+  artifactSet: boolean;
+  shareRole: FixtureShareRole;
+  shareRoleSet: boolean;
   rest: string[];
 } {
   let mcp: 0 | 1 | 2 = 0;
@@ -218,6 +246,12 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   let hookSeen = false;
   let email: string | undefined;
   let emailSeen = false;
+  let guest = false;
+  let guestSeen = false;
+  let artifact: string | undefined;
+  let artifactSeen = false;
+  let shareRole: FixtureShareRole = "viewer";
+  let shareRoleSeen = false;
   const rest: string[] = [];
   const parseCount = (flag: string, raw: string | undefined): 1 | 2 => {
     if (raw === "1") return 1;
@@ -238,6 +272,11 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     if ((FIXTURE_HOOKS as readonly string[]).includes(raw ?? ""))
       return raw as FixtureHookName;
     throw new Error(`--hook expects ${FIXTURE_HOOKS.join(" or ")}`);
+  };
+  const parseShareRole = (raw: string | undefined): FixtureShareRole => {
+    if ((FIXTURE_SHARE_ROLES as readonly string[]).includes(raw ?? ""))
+      return raw as FixtureShareRole;
+    throw new Error("--share-role expects viewer, commenter, or editor");
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
@@ -330,6 +369,38 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
       }
       continue;
     }
+    if (a === "--guest") {
+      if (guestSeen) throw new Error("--guest given twice");
+      guestSeen = true;
+      guest = true;
+      continue;
+    }
+    if (a === "--artifact" || a.startsWith("--artifact=")) {
+      if (artifactSeen) throw new Error("--artifact given twice");
+      artifactSeen = true;
+      if (a.startsWith("--artifact=")) {
+        artifact = a.slice("--artifact=".length);
+      } else {
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith("-"))
+          throw new Error("--artifact expects an artifact id");
+        artifact = next;
+        i++;
+      }
+      continue;
+    }
+    if (a === "--share-role" || a.startsWith("--share-role=")) {
+      if (shareRoleSeen) throw new Error("--share-role given twice");
+      shareRoleSeen = true;
+      if (a.startsWith("--share-role=")) {
+        shareRole = parseShareRole(a.slice("--share-role=".length));
+      } else {
+        const next = argv[i + 1];
+        shareRole = parseShareRole(next);
+        i++;
+      }
+      continue;
+    }
     rest.push(a);
   }
   return {
@@ -344,6 +415,12 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     hookSet: hookSeen,
     ...(email === undefined ? {} : { email }),
     emailSet: emailSeen,
+    guest,
+    guestSet: guestSeen,
+    ...(artifact === undefined ? {} : { artifact }),
+    artifactSet: artifactSeen,
+    shareRole,
+    shareRoleSet: shareRoleSeen,
     rest,
   };
 }
@@ -351,7 +428,11 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
-): FixtureCreateRequest | FixtureDeleteRequest | FixtureHookRequest;
+):
+  | FixtureCreateRequest
+  | FixtureDeleteRequest
+  | FixtureHookRequest
+  | FixtureGuestRequest;
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
@@ -374,6 +455,11 @@ export function fixtureRequest(
     hookSet,
     email,
     emailSet,
+    guestSet,
+    artifact,
+    artifactSet,
+    shareRole,
+    shareRoleSet,
     rest,
   } = parseMcpAndPeopleFlags(argv);
   const { values } = parseArgs({
@@ -402,7 +488,10 @@ export function fixtureRequest(
       mcp > 0 ||
       peopleSet ||
       roleSet ||
-      noDomains
+      noDomains ||
+      guestSet ||
+      artifactSet ||
+      shareRoleSet
     )
       throw new Error("--hook takes only --slug and --email");
     if (!emailSet || email === undefined)
@@ -420,6 +509,35 @@ export function fixtureRequest(
     };
   }
   if (emailSet) throw new Error("--email is only valid with --hook");
+  if (guestSet) {
+    if (
+      values.delete ||
+      values["install-id"] !== undefined ||
+      values.version !== undefined ||
+      values.bus ||
+      busAsSet ||
+      mcp > 0 ||
+      peopleSet ||
+      roleSet ||
+      noDomains ||
+      hookSet ||
+      emailSet
+    )
+      throw new Error(
+        "--guest takes only --slug, --artifact, and optional --share-role",
+      );
+    if (!artifactSet || artifact === undefined || artifact === "")
+      throw new Error("--guest requires --artifact <id>");
+    return {
+      action: "guest",
+      slug,
+      host,
+      artifactId: artifact,
+      shareRole,
+    };
+  }
+  if (artifactSet || shareRoleSet)
+    throw new Error("--artifact and --share-role are only valid with --guest");
   if (values.delete) {
     if (
       values.version !== undefined ||
@@ -509,6 +627,7 @@ export type FixtureReceipt = {
   busRequested?: boolean;
   bus?: FixtureBusInfo;
   mcpConfigs?: string[];
+  guest?: FixtureGuestSessionResult;
   remotePurged?: boolean;
 };
 
@@ -1221,6 +1340,20 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
       SEALED_RE.test(parsed.hook.sealed) &&
       typeof parsed.hook.recipientPrivateKeyPkcs8 === "string" &&
       BASE64URL_RE.test(parsed.hook.recipientPrivateKeyPkcs8));
+  const validGuest =
+    parsed.guest === undefined ||
+    (typeof parsed.guest === "object" &&
+      parsed.guest !== null &&
+      typeof parsed.guest.email === "string" &&
+      parsed.guest.email !== "" &&
+      parsed.guest.role === "guest" &&
+      (FIXTURE_SHARE_ROLES as readonly string[]).includes(
+        parsed.guest.shareRole ?? "",
+      ) &&
+      typeof parsed.guest.artifactId === "string" &&
+      parsed.guest.artifactId !== "" &&
+      typeof parsed.guest.storageState === "string" &&
+      parsed.guest.storageState !== "");
   if (
     parsed.slug !== slug ||
     !validInstallId ||
@@ -1229,6 +1362,7 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
     !validRemotePurged ||
     !validBusRequested ||
     !validHook ||
+    !validGuest ||
     typeof parsed.requestId !== "string" ||
     parsed.requestId === "" ||
     typeof parsed.ownerKey?.publicKey !== "string" ||
@@ -1275,6 +1409,23 @@ function writeReceipt(dir: string, receipt: FixtureReceipt): string {
   return file;
 }
 
+/** The mkdtemp prefix and file name `writeState` uses for a storage state. */
+const STATE_DIR_PREFIX = "oa-test-member-";
+const STATE_FILE_NAME = "storage-state.json";
+
+/**
+ * Removes a Playwright storageState file and its private mkdtemp directory
+ * when it is one this script's `writeState` wrote (a `storage-state.json`
+ * inside an `oa-test-member-*` directory); anything else is left untouched.
+ */
+function removeFixtureStateFile(storageState: string): void {
+  if (basename(storageState) !== STATE_FILE_NAME) return;
+  const dir = dirname(storageState);
+  if (!basename(dir).startsWith(STATE_DIR_PREFIX)) return;
+  rmSync(storageState, { force: true });
+  rmSync(dir, { recursive: true, force: true });
+}
+
 export type Deps = {
   gh: (...args: string[]) => Promise<string>;
   docker: (...args: string[]) => Promise<string>;
@@ -1291,6 +1442,7 @@ export type Deps = {
   log: (line: string) => void;
   memberState?: typeof fixtureMemberState;
   memberSession?: typeof fixtureMemberSession;
+  guestSession?: typeof fixtureGuestSession;
   approveBus?: typeof approveFixtureBusInBrowser;
   launch?: () => Promise<FixtureBrowser>;
 };
@@ -1387,6 +1539,55 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
         email: req.email,
         found: result.found,
         latest: result.latest,
+      }),
+    );
+    return 0;
+  }
+  if (req.action === "guest") {
+    const saved = readReceipt(receiptDir, req.slug);
+    if (!saved)
+      throw new Error(
+        `no saved receipt for ${req.slug}; create the fixture first`,
+      );
+    if (saved.remotePurged)
+      throw new Error(`fixture ${req.slug} has already been purged`);
+    if (!saved.installId)
+      throw new Error(
+        `fixture ${req.slug} has no install ID; create may not have completed`,
+      );
+    if (saved.host !== undefined && saved.host !== req.host)
+      throw new Error(`fixture receipt host mismatch for ${req.slug}`);
+    if (!saved.hook)
+      throw new Error(
+        `fixture receipt for ${req.slug} has no saved hook key; re-create the fixture with current staging-test-install.ts`,
+      );
+    const recipientPrivateKey = createPrivateKey({
+      key: Buffer.from(saved.hook.recipientPrivateKeyPkcs8, "base64url"),
+      format: "der",
+      type: "pkcs8",
+    });
+    const hookKey = hookKeyOnlyOf(
+      openSealedNode(recipientPrivateKey, saved.hook.sealed, SEAL_INFO),
+    );
+    const guestSession = d.guestSession ?? fixtureGuestSession;
+    const result = await guestSession(
+      req.slug,
+      saved.installId,
+      hookKey,
+      d.tmp,
+      {
+        artifactId: req.artifactId,
+        shareRole: req.shareRole,
+        fetcher: d.fetch,
+        launch: d.launch,
+      },
+    );
+    writeReceipt(receiptDir, { ...saved, guest: result });
+    d.log(
+      JSON.stringify({
+        email: result.email,
+        role: "guest",
+        storageState: result.storageState,
       }),
     );
     return 0;
@@ -1501,6 +1702,8 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
         }
       }
     }
+    if (receipt.guest?.storageState)
+      removeFixtureStateFile(receipt.guest.storageState);
     rmSync(receiptPath(receiptDir, req.slug), { force: true });
     d.log(
       JSON.stringify({

@@ -12,6 +12,10 @@ export const FIXTURE_TEST_DOMAIN = "oa-redline-a.fyi";
 export const FIXTURE_OWNER_EMAIL = `fixture-owner@${FIXTURE_TEST_DOMAIN}`;
 export const FIXTURE_ADMIN_EMAIL = `agent-member+admin@${FIXTURE_TEST_DOMAIN}`;
 export const FIXTURE_SECOND_MEMBER_EMAIL = `agent-member+2@${FIXTURE_TEST_DOMAIN}`;
+/** The guest the owner shares a page with (a share that makes a guest at first sign-in). */
+export const FIXTURE_GUEST_EMAIL = `agent-member+guest@${FIXTURE_TEST_DOMAIN}`;
+export const FIXTURE_SHARE_ROLES = ["viewer", "commenter", "editor"] as const;
+export type FixtureShareRole = (typeof FIXTURE_SHARE_ROLES)[number];
 export const FIXTURE_MEMBER_EMAILS = [
   EMAIL,
   FIXTURE_SECOND_MEMBER_EMAIL,
@@ -51,6 +55,11 @@ const BUS_PIN_RE =
 const SEND_CODE_BUTTON_RE = /^(Send code|Email me a code)$/;
 const OTP_HOLD_MS = 8_000;
 const OTP_MAX_ATTEMPTS = 4;
+// /__test/otp/latest's no_code 404 carries error.details.outcome (the last
+// code-send outcome, from @oa/shared's TEST_OTP_OUTCOMES). Only "pending"
+// means "no code yet, ask again"; every other value is final for that request.
+const OTP_OUTCOME_PENDING = "pending";
+const OTP_OUTCOME_CAPPED = "capped";
 
 export type FixtureBrowser = Pick<
   Awaited<ReturnType<typeof launchFixtureBrowser>>,
@@ -131,7 +140,13 @@ async function postJson(
   });
 }
 
-async function fetchLatestOtp(
+/**
+ * Reads the latest 8-digit OTP for `email` from /__test/otp/latest, holding
+ * up to OTP_HOLD_MS per attempt while the send is pending. A final no_code
+ * outcome fails at once ("capped" names the 3-codes/10-min rate cap); only
+ * "pending" retries, at most OTP_MAX_ATTEMPTS times.
+ */
+export async function fetchLatestOtp(
   fetcher: typeof fetch,
   origin: string,
   email: string,
@@ -155,15 +170,21 @@ async function fetchLatestOtp(
       const body = (await res.json().catch(() => null)) as {
         error?: { details?: { reason?: unknown; outcome?: unknown } };
       } | null;
-      if (
-        body?.error?.details?.reason === "no_code" &&
-        body.error.details.outcome === "pending"
-      )
-        continue;
+      const reason = body?.error?.details?.reason;
+      const outcome = body?.error?.details?.outcome;
+      if (reason === "no_code" && outcome === OTP_OUTCOME_PENDING) continue;
+      if (reason === "no_code" && outcome === OTP_OUTCOME_CAPPED)
+        throw new Error(
+          "fixture code-request cap: 3 codes per email+IP per 10 minutes (the request answered 202 but no new OTP was issued); wait, or reset the cap, and retry",
+        );
+      if (reason === "no_code" && typeof outcome === "string")
+        throw new Error(`fixture code request produced no OTP (${outcome})`);
     }
     throw new Error(`/__test/otp/latest: HTTP ${res.status}`);
   }
-  throw new Error("staging fixture code remained pending");
+  throw new Error(
+    "staging fixture code remained pending: no fresh OTP arrived (possibly the 3-codes/10-minute code-request cap)",
+  );
 }
 
 async function signInWithEmailCode(
@@ -173,7 +194,7 @@ async function signInWithEmailCode(
     host: string;
     origin: string;
     email: string;
-    expectedRole: "member" | "admin" | "owner";
+    expectedRole: "member" | "admin" | "owner" | "guest";
     hookKey: string;
     fetcher: typeof fetch;
   },
@@ -546,6 +567,135 @@ export async function fixtureMemberState(
     { fetcher, launch },
   );
   return storageState;
+}
+
+/** Shares an artifact with one address as the owner's signed-in session. */
+async function shareFixtureArtifact(opts: {
+  fetcher: typeof fetch;
+  origin: string;
+  ownerCookie: string;
+  artifactId: string;
+  email: string;
+  role: FixtureShareRole;
+}): Promise<void> {
+  const res = await opts.fetcher(
+    `${opts.origin}/api/v1/artifacts/${encodeURIComponent(opts.artifactId)}/shares`,
+    {
+      method: "PUT",
+      redirect: "error",
+      headers: {
+        origin: opts.origin,
+        "content-type": "application/json",
+        cookie: `${COOKIE}=${opts.ownerCookie}`,
+        "x-oa-request": "1",
+      },
+      body: JSON.stringify({ email: opts.email, role: opts.role }),
+    },
+  );
+  if (res.status !== 200 && res.status !== 201)
+    throw new Error(`fixture share (${opts.role}): HTTP ${res.status}`);
+  const shared = (await res.json().catch(() => null)) as {
+    email?: unknown;
+    role?: unknown;
+  } | null;
+  if (shared?.email !== opts.email || shared.role !== opts.role)
+    throw new Error(`fixture share (${opts.role}): identity mismatch`);
+}
+
+export type FixtureGuestSessionResult = {
+  email: string;
+  role: "guest";
+  storageState: string;
+  shareRole: FixtureShareRole;
+  artifactId: string;
+};
+
+/**
+ * Signs the fixture owner in, shares `artifactId` with the guest address at
+ * `shareRole` (PUT /api/v1/artifacts/:id/shares), signs the guest in through
+ * the real email-code browser UI (reading the 8-digit code from
+ * /__test/otp/latest), verifies /api/v1/me reports the guest role, and writes
+ * a 0600 Playwright storage state file. The hook key stays in memory.
+ */
+export async function fixtureGuestSession(
+  slug: string,
+  installId: string,
+  hookKey: string,
+  dir: string,
+  opts: {
+    artifactId: string;
+    shareRole?: FixtureShareRole;
+    fetcher?: typeof fetch;
+    launch?: () => Promise<FixtureBrowser>;
+  },
+): Promise<FixtureGuestSessionResult> {
+  const fetcher = opts.fetcher ?? fetch;
+  const launch = opts.launch ?? launchFixtureBrowser;
+  const host = fixtureHost(slug);
+  const origin = `https://${host}`;
+  const artifactId = opts.artifactId;
+  if (typeof artifactId !== "string" || artifactId === "")
+    throw new Error("--artifact expects a non-empty artifact id");
+  const shareRole: FixtureShareRole = opts.shareRole ?? "viewer";
+  if (!(FIXTURE_SHARE_ROLES as readonly string[]).includes(shareRole))
+    throw new Error("--share-role expects viewer, commenter, or editor");
+  await verifyFixtureHealth(host, installId, fetcher);
+  const browser = await launch();
+  try {
+    // The owner has no persisted session cookie: sign in to share.
+    const ownerCtx = await browser.newContext({ serviceWorkers: "block" });
+    let ownerCookie: string;
+    try {
+      const ownerPage = await ownerCtx.newPage();
+      const ownerSession = await signInWithEmailCode(ownerPage, ownerCtx, {
+        host,
+        origin,
+        email: FIXTURE_OWNER_EMAIL,
+        expectedRole: "owner",
+        hookKey,
+        fetcher,
+      });
+      ownerCookie = ownerSession.value;
+    } finally {
+      await ownerCtx.close?.();
+    }
+    await shareFixtureArtifact({
+      fetcher,
+      origin,
+      ownerCookie,
+      artifactId,
+      email: FIXTURE_GUEST_EMAIL,
+      role: shareRole,
+    });
+    const guestCtx = await browser.newContext({ serviceWorkers: "block" });
+    let guestSession: Awaited<ReturnType<typeof signInWithEmailCode>>;
+    try {
+      const guestPage = await guestCtx.newPage();
+      guestSession = await signInWithEmailCode(guestPage, guestCtx, {
+        host,
+        origin,
+        email: FIXTURE_GUEST_EMAIL,
+        expectedRole: "guest",
+        hookKey,
+        fetcher,
+      });
+    } finally {
+      await guestCtx.close?.();
+    }
+    const storageState = writeState(
+      { cookies: [guestSession], origins: [] },
+      dir,
+    );
+    return {
+      email: FIXTURE_GUEST_EMAIL,
+      role: "guest",
+      storageState,
+      shareRole,
+      artifactId,
+    };
+  } finally {
+    await browser.close();
+  }
 }
 
 export type ApproveFixtureBusOptions = {
