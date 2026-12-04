@@ -55,6 +55,12 @@ export interface Targets {
   /** Staging mode only: present when the prod credentials are configured. */
   prod?: ProdProbe;
   /**
+   * Staging mode only: the prod probe is off (REDLINE_NO_PROD=1, a release
+   * drill, cloud #729). Then there is no prod entry: a REDLINE_TARGETS.prod
+   * is refused and prod token files are ignored.
+   */
+  noProd?: true;
+  /**
    * Staging mode only: Platform's inventory Worker for this env (GitHub OIDC
    * bearer): GET /hosts, GET /hosts?host=, GET /installs. From
    * REDLINE_TARGETS.inventory, else env REDLINE_STG_INVENTORY_URL with
@@ -397,6 +403,23 @@ export function parseProd(
 }
 
 /** Parses REDLINE_TARGETS and reads every secret file. No network. */
+/** The prod probe, unless REDLINE_NO_PROD=1 turns it off (cloud #729). */
+function prodOf(
+  rawProd: Record<string, unknown> | undefined,
+  secretsDir: string | undefined,
+  env: Record<string, string | undefined>,
+): { prod?: ProdProbe; noProd?: true } {
+  if (env.REDLINE_NO_PROD !== "1") {
+    const prod = parseProd(rawProd, secretsDir, env);
+    return prod ? { prod } : {};
+  }
+  if (rawProd)
+    throw new Error(
+      "REDLINE_TARGETS: prod is set but REDLINE_NO_PROD is 1 (the prod probe is off)",
+    );
+  return { noProd: true };
+}
+
 export function parseTargets(
   env: Record<string, string | undefined> = process.env,
   o: { onlyA?: boolean } = {},
@@ -431,8 +454,7 @@ export function parseTargets(
         raw.prod === undefined || raw.prod === null
           ? undefined
           : obj(raw.prod, "prod");
-      const prod = parseProd(rawProd, secretsDir, env);
-      if (prod) out.prod = prod;
+      Object.assign(out, prodOf(rawProd, secretsDir, env));
       const inv = parseInventory(raw.inventory, secretsDir, env);
       if (inv) out.inventory = inv;
     }
@@ -463,8 +485,7 @@ export function parseTargets(
   if (rawProd && mode !== "staging")
     throw new Error("REDLINE_TARGETS: prod is staging mode only");
   if (mode === "staging") {
-    const prod = parseProd(rawProd, secretsDir, env);
-    if (prod) out.prod = prod;
+    Object.assign(out, prodOf(rawProd, secretsDir, env));
     const inv = parseInventory(raw.inventory, secretsDir, env);
     if (inv) out.inventory = inv;
     const del = parseDeletedHosts(

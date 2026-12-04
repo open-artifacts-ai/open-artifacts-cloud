@@ -553,6 +553,28 @@ export const PRE_PROD_GUARD = Object.freeze({
 export const PRE_PROD_GUARD_REASON =
   "pre-prod: prod admin host does not resolve yet and the prod inventory schema is missing";
 
+/**
+ * cloud #729: a release drill runs the suite with the prod probe off
+ * (REDLINE_NO_PROD=1), so it has no production access and its prod-clean
+ * cases can't run. On such a run only, the gate accepts exactly these two
+ * cases as not-applicable with exactly NO_PROD_REASON. Every other run, a gate
+ * dispatch included (it can't turn the probe off), still fails on them.
+ */
+export const NO_PROD_REASON =
+  "prod probe off: a release drill (prod_inventory false) has no production access";
+export const NO_PROD_CASES: readonly { file: string; name: string }[] =
+  Object.freeze([
+    PRE_PROD_GUARD,
+    Object.freeze({
+      file: "smoke/standing.test.ts",
+      name: "rl-a > prod-clean: the prod release floor verifies and no prod install shows test hooks",
+    }),
+  ]);
+const noProdNa = (c: CaseResult) =>
+  c.level === "not-applicable" &&
+  c.reason === NO_PROD_REASON &&
+  NO_PROD_CASES.some((k) => k.file === c.file && k.name === c.name);
+
 /** The guard's pre-prod not-applicable the gate accepts. */
 export function preProdGuardNa(c: CaseResult): boolean {
   return (
@@ -664,6 +686,8 @@ export const NIGHTLY_NA_FILE = "live/provisioning.test.ts";
 /** What the gate knows about the run itself. The default is a candidate's. */
 export interface RunKind {
   scheduled?: boolean;
+  /** The prod probe is off (REDLINE_NO_PROD=1, a release drill, #729). */
+  noProd?: boolean;
 }
 
 /** Scheduled only when GitHub says so and the workflow didn't mark a dispatch. */
@@ -671,6 +695,7 @@ export function runKindOf(env: Record<string, string | undefined>): RunKind {
   return {
     scheduled:
       env.GITHUB_EVENT_NAME === "schedule" && env.REDLINE_DISPATCH !== "1",
+    noProd: env.REDLINE_NO_PROD === "1",
   };
 }
 
@@ -688,12 +713,13 @@ export function nightlyNa(c: CaseResult): boolean {
 const nightlyOnly = (c: CaseResult, run: RunKind) =>
   run.scheduled === true && nightlyNa(c);
 
-/** A non-pass the gate accepts: a pre-prod not-applicable, a listed unproven-live, or nightly-only. */
+/** A non-pass the gate accepts: a pre-prod not-applicable, a listed unproven-live, nightly-only, or no-prod on a no-prod run. */
 const accepted = (c: CaseResult, run: RunKind) =>
   preProdNa(c) ||
   preProdGuardNa(c) ||
   acceptedUnproven(c) !== undefined ||
-  nightlyOnly(c, run);
+  nightlyOnly(c, run) ||
+  (run.noProd === true && noProdNa(c));
 
 /** The cases that keep the gate from passing: every non-pass the gate does not accept. */
 export function gateFailures(

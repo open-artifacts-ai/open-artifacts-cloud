@@ -64,6 +64,8 @@ jobs:
       actions: read
     uses: ./.github/workflows/redline-staging.yml
     with:
+      # The read-only prod probe, as before #729 made it opt-in.
+      prod_inventory: true
       tag: ${{ inputs.tag }}
       t19_public_branch: ${{ inputs.public_branch }}
       t19_public_sha: ${{ inputs.public_sha }}

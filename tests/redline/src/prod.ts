@@ -30,6 +30,7 @@ import {
 import { describeRes } from "./http.ts";
 import { note } from "./notes.ts";
 import {
+  NO_PROD_REASON,
   PRE_PROD_GUARD_REASON,
   RECOVERED_SUFFIX,
   RETRIED_REQUEST_PREFIX,
@@ -888,7 +889,7 @@ export function prodAdminOrigin(
 /** The guard's frozen pre-prod answer (see report.ts PRE_PROD_GUARD). */
 export type PreProdNa = {
   level: "not-applicable";
-  reason: typeof PRE_PROD_GUARD_REASON;
+  reason: typeof PRE_PROD_GUARD_REASON | typeof NO_PROD_REASON;
 };
 
 export interface GuardOpts {
@@ -910,11 +911,13 @@ export interface GuardOpts {
  * other DNS or network error, or any other inventory answer keeps the fail.
  */
 export async function guardProdClean(
-  t: { mode: "local" | "staging"; prod?: ProdProbe },
+  t: { mode: "local" | "staging"; prod?: ProdProbe; noProd?: true },
   check: (p: ProdProbe | undefined) => Promise<ProdResult> = prodClean,
   o: GuardOpts = {},
 ): Promise<"not-applicable" | PreProdNa | ProdResult> {
   if (t.mode !== "staging") return "not-applicable";
+  // The prod probe is off (a release drill, #729): no request, no verdict.
+  if (t.noProd) return { level: "not-applicable", reason: NO_PROD_REASON };
   try {
     return await check(t.prod);
   } catch (e) {

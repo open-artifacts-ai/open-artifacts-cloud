@@ -34,6 +34,7 @@ import {
   buildReport,
   gatePasses,
   levelOf,
+  NO_PROD_REASON,
   PRE_PROD_GUARD,
   PRE_PROD_GUARD_REASON,
 } from "../src/report.ts";
@@ -1721,5 +1722,67 @@ describe("prodClean releaseCheck: floor (cloud #641)", () => {
         installs: 1,
       });
     }
+  });
+});
+
+// cloud #729: with the prod probe off (REDLINE_NO_PROD=1, a release drill) the
+// target list never has a prod entry, prod token files on disk are ignored,
+// and the prod-clean guard answers not-applicable without a single request.
+describe("REDLINE_NO_PROD=1: no production entry (#729)", () => {
+  const t = (n: string, d: string) => ({
+    name: n,
+    installId: n,
+    app: `https://${n}.open-artifacts-staging.app`,
+    content: `https://${n}.open-artifacts-staging.page`,
+    testDomain: d,
+  });
+  const targets = (prod: boolean, env: Record<string, string>) => {
+    const s = secretDir({
+      REDLINE_RL_A_HOOK_KEY: "a".repeat(40),
+      REDLINE_RL_B_HOOK_KEY: "b".repeat(40),
+      REDLINE_PROD_R2_TOKEN: "r2-token",
+      REDLINE_PROD_SCRIPTS_TOKEN: "scripts-token",
+    });
+    try {
+      return parseTargets({
+        REDLINE_PROD_ACCOUNT_ID: ACCT,
+        ...env,
+        REDLINE_TARGETS: JSON.stringify({
+          secretsDir: s.dir,
+          a: t("rl-a", "oa-redline-a.fyi"),
+          b: t("rl-b", "oa-redline-c.fyi"),
+          ...(prod
+            ? { prod: { inventoryUrl: "https://inventory.example" } }
+            : {}),
+        }),
+      });
+    } finally {
+      s.cleanup();
+    }
+  };
+
+  it("today: the token files alone make a prod probe", () => {
+    expect(targets(false, {}).prod).toBeDefined();
+    expect(targets(false, {}).noProd).toBeUndefined();
+  });
+
+  it("off: the token files are ignored and there is no prod entry", () => {
+    const T = targets(false, { REDLINE_NO_PROD: "1" });
+    expect(T.prod).toBeUndefined();
+    expect(T.noProd).toBe(true);
+  });
+
+  it("off: a prod entry in REDLINE_TARGETS is refused", () => {
+    expect(() => targets(true, { REDLINE_NO_PROD: "1" })).toThrow(
+      /prod.*REDLINE_NO_PROD/,
+    );
+  });
+
+  it("off: the guard is not-applicable with the exact reason and never calls the check", async () => {
+    const check = vi.fn();
+    expect(
+      await guardProdClean({ mode: "staging", noProd: true }, check),
+    ).toEqual({ level: "not-applicable", reason: NO_PROD_REASON });
+    expect(check).not.toHaveBeenCalled();
   });
 });

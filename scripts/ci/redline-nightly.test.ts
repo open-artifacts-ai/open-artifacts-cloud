@@ -260,6 +260,7 @@ describe("redline-nightly.yml", () => {
     expect(j.if).toBe("needs.pick.outputs.run == 'true'");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
     expect(j.with).toEqual({
+      prod_inventory: true,
       tag: "${{ needs.pick.outputs.tag }}",
       // The nightly runs every dashboard spec; a gate run only the @gate ones.
       t19_full: true,

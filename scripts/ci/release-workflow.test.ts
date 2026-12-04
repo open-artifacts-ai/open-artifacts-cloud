@@ -116,6 +116,97 @@ function drillProd(w: Any): string[] {
     .map(([n, e]) => `${n}: ${e}`);
 }
 
+/** Every `${{ … }}` expression anywhere in a value that reads a secret. */
+function secretExprs(v: Any): string[] {
+  if (typeof v === "string")
+    return [...v.matchAll(/\$\{\{[^}]*\bsecrets\.[^}]*\}\}/g)].map((m) => m[0]);
+  if (v && typeof v === "object") return Object.values(v).flatMap(secretExprs);
+  return [];
+}
+/** A secret is a production credential when its name says PROD. */
+const PROD_SECRET = /\bsecrets\.([A-Z0-9_]*PROD[A-Z0-9_]*)\b/;
+const offInDrill = (x: Any) => /!\s*inputs\.drill\b/.test(String(x?.if ?? ""));
+const CALL = /^\.\/\.github\/workflows\/([A-Za-z0-9._-]+\.ya?ml)$/;
+
+/**
+ * What a drill hands production (cloud #729: the drill is staging only).
+ * In release.yml, for every job and step that runs in a drill: no `secrets:
+ * inherit`, and a PROD secret only as exactly `${{ !inputs.drill &&
+ * secrets.X || '' }}` (empty in a drill). A called workflow gets every
+ * `prod*` input as exactly `${{ !inputs.drill }}` (false in a drill); inside
+ * it, a PROD secret only as `${{ toJSON(inputs.<one of those>) != 'false' &&
+ * secrets.X || '' }}` (empty when the input is false; the callee's job Environment may hold the secret itself, so blanking it at
+ * the call is not enough), no inherit, and no job in a prod Environment.
+ */
+function drillProdCreds(
+  w: Any,
+  read: (f: string) => Any = (f) => parse(readFileSync(join(DIR, f), "utf8")),
+): string[] {
+  const out: string[] = [];
+  const check = (where: string, v: Any, ok: (name: string) => string[]) => {
+    for (const e of secretExprs(v)) {
+      const m = PROD_SECRET.exec(e);
+      if (m && !ok(m[1] as string).includes(e)) out.push(`${where}: ${e}`);
+    }
+  };
+  const offInputs = (job: Any, isOff: (v: unknown) => boolean, at: string) => {
+    const off: string[] = [];
+    for (const [k, v] of Object.entries(job.with ?? {})) {
+      if (!/prod/i.test(k)) continue;
+      if (isOff(v)) off.push(k);
+      else
+        out.push(
+          `${at}: with ${k}: ${JSON.stringify(v)} is not off in a drill`,
+        );
+    }
+    return off;
+  };
+  const callee = (f: string, off: string[], seen: Set<string>) => {
+    if (seen.has(f)) return;
+    seen.add(f);
+    const ok = (n: string) =>
+      off.map(
+        (k) => `\${{ toJSON(inputs.${k}) != 'false' && secrets.${n} || '' }}`,
+      );
+    for (const [name, job] of jobsOf(read(f))) {
+      const at = `${f}: ${name}`;
+      if (job.secrets === "inherit") out.push(`${at}: secrets: inherit`);
+      const env = job.environment;
+      const envName = String((typeof env === "string" ? env : env?.name) ?? "");
+      if (/prod/.test(envName)) out.push(`${at}: environment ${envName}`);
+      check(at, job, ok);
+      const m = CALL.exec(String(job.uses ?? ""));
+      if (m) {
+        const passOn = offInputs(
+          job,
+          (v) => v === false || off.some((o) => v === `\${{ inputs.${o} }}`),
+          at,
+        );
+        callee(m[1] as string, passOn, seen);
+      }
+    }
+  };
+  const ok = (n: string) => [`\${{ !inputs.drill && secrets.${n} || '' }}`];
+  for (const [name, job] of jobsOf(w)) {
+    if (offInDrill(job)) continue;
+    if (job.secrets === "inherit") out.push(`${name}: secrets: inherit`);
+    const { steps, ...rest } = job;
+    check(name, rest, ok);
+    for (const s of steps ?? [])
+      if (!offInDrill(s))
+        check(`${name}: ${s.name ?? s.uses ?? "step"}`, s, ok);
+    const m = CALL.exec(String(job.uses ?? ""));
+    if (!m) continue;
+    const off = offInputs(
+      job,
+      (v) => v === false || v === "${{ !inputs.drill }}",
+      name,
+    );
+    callee(m[1] as string, off, new Set());
+  }
+  return out;
+}
+
 describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
   it("is dispatch only while switched off: no push, no workflow_run", () => {
     const on = wf().on;
@@ -165,6 +256,46 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     );
     for (const [n, j] of jobsOf(callee))
       expect(String(j.environment ?? ""), n).not.toMatch(/prod/);
+  });
+
+  it("with drill set, no job or called workflow gets a production credential", () => {
+    expect(drillProdCreds(wf())).toEqual([]);
+    // The red-line call turns the prod probe off in a drill, on otherwise.
+    const r = wf().jobs.redline;
+    expect(r.with.prod_inventory).toBe("${{ !inputs.drill }}");
+    // A normal release still hands the suite its two read-only prod tokens.
+    expect(r.secrets.REDLINE_PROD_R2_TOKEN).toBe(
+      "${{ !inputs.drill && secrets.REDLINE_PROD_R2_TOKEN || '' }}",
+    );
+    expect(r.secrets.REDLINE_PROD_SCRIPTS_TOKEN).toBe(
+      "${{ !inputs.drill && secrets.REDLINE_PROD_SCRIPTS_TOKEN || '' }}",
+    );
+  });
+
+  it("a drill refuses, in build before any deploy, a tag whose red-line suite lacks no-prod (#741)", () => {
+    const b = wf().jobs.build;
+    const names = stepsOf(b).map((s: Any) => s.id ?? s.name);
+    const i = stepsOf(b).findIndex(
+      (s: Any) => s.name === "A drill's tag has the no-prod red-line suite",
+    );
+    expect(i, names.join(", ")).toBeGreaterThan(names.indexOf("resolve"));
+    const st = stepsOf(b)[i];
+    expect(st.if).toBe("${{ inputs.drill }}");
+    expect(st.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
+      REPO: "${{ github.repository }}",
+      TAG: "${{ steps.resolve.outputs.tag }}",
+      TAG_SHA: "${{ steps.resolve.outputs.tag_sha }}",
+    });
+    expect(st.run).toBe(
+      'bash private/scripts/ci/drill-suite-check.sh "$REPO" "$TAG" "$TAG_SHA"\n',
+    );
+    // resolve writes the tag's commit.
+    const resolve = stepsOf(b).find((s: Any) => s.id === "resolve");
+    expect(resolve.run).toContain('echo "tag_sha=$tsha"');
+    // Nothing deploys before build: every deploying job needs it.
+    for (const j of ["staging", "prod-preflight", "prod"])
+      expect(needsOf(wf().jobs[j]), j).toContain("build");
   });
 
   it("the prod deploy step always runs deploy-env.sh to its end", () => {
@@ -312,6 +443,100 @@ describe("the shape checks catch what they claim", () => {
       })),
     ).toEqual([]);
   });
+  it("a production credential reaching a drill is caught, in release.yml or a called workflow", () => {
+    const G = "${{ !inputs.drill && secrets.REDLINE_PROD_R2_TOKEN || '' }}";
+    const read =
+      (callee: Any) =>
+      (f: string): Any =>
+        f === "c.yml" ? callee : { jobs: {} };
+    const clean: Any = {
+      jobs: {
+        r: {
+          steps: [
+            {
+              env: {
+                T: "${{ toJSON(inputs.prod_inventory) != 'false' && secrets.REDLINE_PROD_R2_TOKEN || '' }}",
+              },
+            },
+          ],
+        },
+      },
+    };
+    const call = (over: Any = {}) => ({
+      jobs: {
+        c: {
+          uses: "./.github/workflows/c.yml",
+          with: { prod_inventory: "${{ !inputs.drill }}" },
+          secrets: { REDLINE_PROD_R2_TOKEN: G },
+          ...over,
+        },
+      },
+    });
+    expect(drillProdCreds(call(), read(clean))).toEqual([]);
+    // Passed ungated at the call.
+    expect(
+      drillProdCreds(
+        call({
+          secrets: {
+            REDLINE_PROD_R2_TOKEN: "${{ secrets.REDLINE_PROD_R2_TOKEN }}",
+          },
+        }),
+        read(clean),
+      ),
+    ).toHaveLength(1);
+    // Inherited.
+    expect(
+      drillProdCreds(call({ secrets: "inherit" }), read(clean)),
+    ).toHaveLength(1);
+    // The prod input left on in a drill.
+    // (and the callee's gated read is then not off either).
+    expect(
+      drillProdCreds(call({ with: { prod_inventory: true } }), read(clean)),
+    ).toEqual([
+      "c: with prod_inventory: true is not off in a drill",
+      "c.yml: r: ${{ toJSON(inputs.prod_inventory) != 'false' && secrets.REDLINE_PROD_R2_TOKEN || '' }}",
+    ]);
+    // The callee reads its Environment's prod secret without the input.
+    const ungated: Any = {
+      jobs: {
+        r: {
+          environment: "redline-staging",
+          steps: [{ env: { T: "${{ secrets.REDLINE_PROD_R2_TOKEN }}" } }],
+        },
+      },
+    };
+    expect(drillProdCreds(call(), read(ungated))).toEqual([
+      "c.yml: r: ${{ secrets.REDLINE_PROD_R2_TOKEN }}",
+    ]);
+    // A callee job in a prod Environment.
+    expect(
+      drillProdCreds(
+        call(),
+        read({ jobs: { r: { environment: "hosted-prod-deploy" } } }),
+      ),
+    ).toEqual(["c.yml: r: environment hosted-prod-deploy"]);
+    // In release.yml: a step that runs in a drill with a prod secret.
+    const step = (s: Any): Any => ({ jobs: { j: { steps: [s] } } });
+    expect(
+      drillProdCreds(step({ env: { T: "${{ secrets.X_PROD_KEY }}" } })),
+    ).toHaveLength(1);
+    expect(
+      drillProdCreds(
+        step({
+          if: "${{ !inputs.drill }}",
+          env: { T: "${{ secrets.X_PROD_KEY }}" },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      drillProdCreds(
+        step({
+          env: { T: "${{ !inputs.drill && secrets.X_PROD_KEY || '' }}" },
+        }),
+      ),
+    ).toEqual([]);
+  });
+
   it("a prod Environment in a drill is caught", () => {
     const w: Any = base();
     w.jobs.p = { environment: "hosted-prod-deploy" };
