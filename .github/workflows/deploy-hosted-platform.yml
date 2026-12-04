@@ -107,6 +107,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      # The one tag this gate approved: the deploy job checks out and overlays
+      # exactly this value (scripts/ci/deploy-from-tag.test.ts).
+      tag: ${{ steps.gate.outputs.tag }}
       main_platform_lock: ${{ steps.locks.outputs.main_platform_lock }}
       main_billing_lock: ${{ steps.locks.outputs.main_billing_lock }}
     steps:
@@ -120,7 +123,8 @@ jobs:
             /apps/platform-db/migration-lock.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: The tag passed every earlier check
+      - id: gate
+        name: The tag passed every earlier check
         env:
           DEPLOY_ENV: ${{ inputs.env }}
           TAG: ${{ inputs.tag }}
@@ -133,6 +137,7 @@ jobs:
           # this exact commit. No green CI push run on main for the tag's
           # commit, no deploy (unreadable counts as no).
           bash scripts/ci/tag-ci-green.sh "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - id: locks
         name: Hand main's migration locks to the deploy (data only)
         run: |
@@ -259,12 +264,12 @@ jobs:
       # The action refuses a checkout that is not exactly the tag.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: refs/tags/${{ needs.gate.outputs.tag }}
           path: _cloud
           persist-credentials: false
       - uses: ./_cloud/.github/actions/overlay
         with:
-          exact-tag: ${{ inputs.tag }}
+          exact-tag: ${{ needs.gate.outputs.tag }}
       # Everything this job runs is the tag's own (cloud #727): its scripts,
       # helpers, locks, migrations and constants, from the overlay above; the
       # tag is this job's only checkout. From main only this workflow file,

@@ -142,6 +142,23 @@ describe("gateRefusal", () => {
     ).toBeUndefined();
   });
 
+  it("an attempt-2 failure with nothing queued or running: the next pin may land", () => {
+    for (const newest of [
+      run({ conclusion: "failure", attempt: 2 }),
+      run({ ...PROD, conclusion: "failure", attempt: 2 }),
+      run({ ...REDLINE, conclusion: "failure", attempt: 2 }),
+    ])
+      expect(gateRefusal({ ...idle, newest })).toBeUndefined();
+    // Once that run's retry is queued or running, the busy rule holds the pin.
+    expect(
+      gateRefusal({
+        ...idle,
+        busy: ["cloud-release-stage.yml"],
+        newest: run({ conclusion: "failure", attempt: 2 }),
+      }),
+    ).toMatch(/queued or in progress/);
+  });
+
   it("refuses while the newest release run failed and its rerun is still to come", () => {
     for (const newest of [
       run({ conclusion: "failure", attempt: 1 }),
@@ -157,7 +174,7 @@ describe("gateRefusal", () => {
 });
 
 describe("rerunComing (release-retry.yml and redline-retry.yml)", () => {
-  it("a failed release run on main is rerun after attempts 1 and 2, never after 3", () => {
+  it("only a failed attempt 1 holds the pin (the plan's line 4): an attempt 2 or 3 failure never does", () => {
     for (const w of [
       "cloud-release-stage.yml",
       "cloud-release-prod.yml",
@@ -166,12 +183,10 @@ describe("rerunComing (release-retry.yml and redline-retry.yml)", () => {
       expect(rerunComing(run({ workflow: w, conclusion: "failure" }))).toBe(
         true,
       );
-      expect(
-        rerunComing(run({ workflow: w, conclusion: "failure", attempt: 2 })),
-      ).toBe(true);
-      expect(
-        rerunComing(run({ workflow: w, conclusion: "failure", attempt: 3 })),
-      ).toBe(false);
+      for (const attempt of [2, 3])
+        expect(
+          rerunComing(run({ workflow: w, conclusion: "failure", attempt })),
+        ).toBe(false);
     }
   });
 

@@ -62,17 +62,20 @@ export type ReleaseRun = {
   at: string;
 };
 /**
- * Pure: whether an automatic rerun of `r` is still to come, per the two retry
- * workflows as they stand. redline-retry.yml reruns a red-line run dispatched on
- * main once, after attempt 1. release-retry.yml reruns the failed jobs of every
- * other release workflow on main after attempts 1 and 2, but not a dry run nor a
- * hand dispatch (its run-name has no " [sc", " [p" or " [c").
+ * Pure: whether `r` failed on attempt 1 with its automatic rerun still to come
+ * (the plan on cloud #729, PR 1, line 4). Only a failed attempt 1 holds the next
+ * pin: redline-retry.yml reruns a red-line run dispatched on main after attempt
+ * 1, and release-retry.yml reruns the failed jobs of every other release
+ * workflow on main after attempt 1, but not a dry run nor a hand dispatch (its
+ * run-name has no " [sc", " [p" or " [c"). A later failure never holds it, even
+ * when release-retry will try once more: while that rerun is queued or running,
+ * the busy rule holds the pin instead.
  */
 export function rerunComing(r: ReleaseRun): boolean {
-  if (r.conclusion !== "failure" || r.branch !== "main") return false;
-  if (r.workflow === GATE_WORKFLOW)
-    return r.event === "workflow_dispatch" && r.attempt === 1;
-  if (r.attempt > 2 || r.title.includes("(dry run)")) return false;
+  if (r.conclusion !== "failure" || r.branch !== "main" || r.attempt !== 1)
+    return false;
+  if (r.workflow === GATE_WORKFLOW) return r.event === "workflow_dispatch";
+  if (r.title.includes("(dry run)")) return false;
   return (
     r.event !== "workflow_dispatch" ||
     [" [sc", " [p", " [c"].some((m) => r.title.includes(m))
@@ -90,7 +93,7 @@ export type Gate = {
  * Pure: why a qualifying pin must wait, or undefined when main may move. A
  * failed release never parks the next one (cloud #727): the gate shuts only
  * while a release run is queued or in progress, or while the newest one failed
- * and its automatic rerun is still to come. Whether the last release reached
+ * on attempt 1 and its automatic rerun is still to come. Whether the last release reached
  * prod is not asked: the next release deploys every target.
  */
 export function gateRefusal(g: Gate): string | undefined {

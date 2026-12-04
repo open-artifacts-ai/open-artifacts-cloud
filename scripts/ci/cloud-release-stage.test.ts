@@ -195,9 +195,18 @@ describe("cloud-release-stage.yml", () => {
       "hosted-attach-prod",
     ]);
     expect(job.outputs).toEqual({
+      tag: "${{ steps.gate.outputs.tag }}",
       main_platform_lock: "${{ steps.locks.outputs.main_platform_lock }}",
       main_billing_lock: "${{ steps.locks.outputs.main_billing_lock }}",
     });
+    // The tag it hands on is the one it checked, only after both checks pass.
+    const gate = stepsOf("staging-gate").find((s) => s.id === "gate") as Step;
+    expect(gate.env.TAG).toBe(
+      "${{ needs.hosted-build-and-check.outputs.tag }}",
+    );
+    expect(String(gate.run).trim().split("\n").at(-1)).toBe(
+      'echo "tag=$TAG" >> "$GITHUB_OUTPUT"',
+    );
     const co = stepsOf("staging-gate").filter((s) =>
       String(s.uses ?? "").startsWith("actions/checkout@"),
     );
@@ -221,9 +230,7 @@ describe("cloud-release-stage.yml", () => {
   it("deploy-staging resolves its targets from the tag's staging.json, after the tag's checkout (#727)", () => {
     const steps = stepsOf("deploy-staging");
     const tagAt = steps.findIndex(
-      (s) =>
-        s.with?.ref ===
-        "refs/tags/${{ needs.hosted-build-and-check.outputs.tag }}",
+      (s) => s.with?.ref === "refs/tags/${{ needs.staging-gate.outputs.tag }}",
     );
     const t = steps.findIndex((s) => s.id === "targets");
     const check = steps.findIndex((s) => s.name === "Check secrets and inputs");

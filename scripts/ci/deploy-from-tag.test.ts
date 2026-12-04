@@ -49,7 +49,23 @@ type Step = {
   with?: Record<string, unknown>;
   env?: Record<string, unknown>;
 };
-type Job = { environment?: unknown; steps?: Step[] };
+type Job = {
+  environment?: unknown;
+  needs?: string | string[];
+  outputs?: Record<string, unknown>;
+  steps?: Step[];
+};
+/**
+ * Each release workflow's gate job: main's release gate, which hands on the
+ * one tag it approved as its output `tag`. A releasing job checks out and
+ * overlays exactly that value (`${{ needs.<gate>.outputs.tag }}`), nothing
+ * else: not an input, an env, another job's tag or a literal.
+ */
+const GATE_OF: Record<string, string> = {
+  "cloud-release-stage.yml": "staging-gate",
+  "cloud-release-prod.yml": "prod-gate",
+  "deploy-hosted-platform.yml": "gate",
+};
 
 /** Jobs that hold an env's deploy credentials (they deploy or publish). */
 const releasingJobs = (jobs: Record<string, Job>): [string, Job][] =>
@@ -58,14 +74,18 @@ const releasingJobs = (jobs: Record<string, Job>): [string, Job][] =>
   );
 
 /**
- * Pure: every way `job` could read a file that is not the tag's. A checkout
- * that is not refs/tags/<the tag> (whatever its path), an overlay without
- * exact-tag, any other action, a git or API read, or another job's output
- * that is not a named one.
+ * Pure: every way `job` could read a file that is not the approved tag's,
+ * where `gate` is the job that approved it. A checkout that is not
+ * refs/tags/<the gate's tag> (whatever its path), an overlay whose exact-tag
+ * is not the gate's tag, any other action, a git or API read, or another job's
+ * output that is not a named one.
  */
-function leaks(job: Job): string[] {
+function leaks(job: Job, gate: string): string[] {
   const out: string[] = [];
   const steps = job.steps ?? [];
+  const tag = `\${{ needs.${gate}.outputs.tag }}`;
+  const needs = [job.needs ?? []].flat();
+  if (!needs.includes(gate)) out.push(`does not need ${gate}`);
   for (const [i, s] of steps.entries()) {
     const at = `step ${i + 1} (${s.name ?? s.uses ?? "run"})`;
     const uses = String(s.uses ?? "");
@@ -73,16 +93,18 @@ function leaks(job: Job): string[] {
       out.push(`${at}: uses ${uses}`);
     if (uses.startsWith("actions/checkout@")) {
       const ref = String(s.with?.ref ?? "");
-      if (!/^refs\/tags\/\$\{\{ [^}]+ \}\}$/.test(ref))
+      if (ref !== `refs/tags/${tag}`)
         out.push(`${at}: checks out ${ref || "the event's commit"}`);
       if (s.with?.repository !== undefined)
         out.push(`${at}: checks out ${String(s.with.repository)}`);
     }
     if (
       uses.startsWith("./_cloud/.github/actions/overlay") &&
-      !s.with?.["exact-tag"]
+      s.with?.["exact-tag"] !== tag
     )
-      out.push(`${at}: overlay without exact-tag`);
+      out.push(
+        `${at}: overlay ${s.with?.["exact-tag"] ? `of ${String(s.with["exact-tag"])}` : "without exact-tag"}`,
+      );
     const text = JSON.stringify(s);
     for (const re of READS)
       if (re.test(text)) out.push(`${at}: reads ${re.source}`);
@@ -99,12 +121,15 @@ function leaks(job: Job): string[] {
     !steps.some(
       (s) =>
         String(s.uses ?? "").startsWith("./_cloud/.github/actions/overlay") &&
-        s.with?.["exact-tag"],
+        s.with?.["exact-tag"] === tag,
     )
   )
-    out.push("no exact-tag overlay");
+    out.push("no exact-tag overlay of the gate's tag");
   return out;
 }
+
+/** The synthetic jobs below are approved by a job named `gate`. */
+const leaks_ = (j: Job) => leaks(j, "gate");
 
 const load = (f: string) =>
   (parse(readFileSync(join(DIR, f), "utf8")).jobs ?? {}) as Record<string, Job>;
@@ -132,7 +157,11 @@ const cleanSteps: Step[] = [
   },
   { run: "bash scripts/ci/hosted-constants.sh staging .github/hosted" },
 ];
-const clean: Job = { environment: "hosted-staging-deploy", steps: cleanSteps };
+const clean: Job = {
+  environment: "hosted-staging-deploy",
+  needs: ["build", "gate"],
+  steps: cleanSteps,
+};
 const withStep = (s: Step, at = 2): Job => ({
   ...clean,
   steps: [...cleanSteps.slice(0, at), s, ...cleanSteps.slice(at)],
@@ -153,17 +182,33 @@ describe("a releasing job reads only the tag (#727)", () => {
     );
   });
 
-  it("every one of them reads only the tag", () => {
-    const bad = RELEASE.flatMap((f) =>
-      releasingJobs(load(f)).flatMap(([n, j]) =>
-        leaks(j).map((l) => `${f}#${n}: ${l}`),
-      ),
-    );
+  it("every one of them reads only the tag its workflow's gate approved", () => {
+    const bad = RELEASE.flatMap((f) => {
+      const gate = GATE_OF[f] ?? "";
+      const jobs = load(f);
+      // The gate job hands on the tag it approved, and holds no deploy
+      // credentials.
+      const g = jobs[gate];
+      const own = [
+        ...(String(g?.outputs?.tag ?? "").startsWith("${{ steps.")
+          ? []
+          : [`${f}#${gate}: no tag output of its own`]),
+        ...(g?.environment === undefined
+          ? []
+          : [`${f}#${gate}: has an Environment`]),
+      ];
+      return [
+        ...own,
+        ...releasingJobs(jobs).flatMap(([n, j]) =>
+          leaks(j, gate).map((l) => `${f}#${n}: ${l}`),
+        ),
+      ];
+    });
     expect(bad).toEqual([]);
   });
 
   it("the guard passes a job that reads only the tag", () => {
-    expect(leaks(clean)).toEqual([]);
+    expect(leaks(clean, "gate")).toEqual([]);
   });
 
   it("a second checkout fails, whatever it is named and whatever it checks out", () => {
@@ -176,17 +221,80 @@ describe("a releasing job reads only the tag (#727)", () => {
           "sparse-checkout": "apps/billing/migration-lock.json",
         },
       };
-      expect(leaks(withStep(s, 0))).not.toEqual([]);
-      expect(leaks(withStep(s, 3))).not.toEqual([]);
+      expect(leaks_(withStep(s, 0))).not.toEqual([]);
+      expect(leaks_(withStep(s, 3))).not.toEqual([]);
     }
     // main by name, or another tag by name, is not the tag either.
     for (const ref of ["refs/heads/main", "main", "v0.327.0"])
       expect(
-        leaks({
+        leaks_({
           ...clean,
           steps: [{ ...TAG_CHECKOUT, with: { ref } }, OVERLAY],
         }),
       ).toContain(`step 1 (${CHECKOUT}): checks out ${ref}`);
+  });
+
+  it("a checkout and overlay that agree on any tag but the gate's fail (the prover's case on 16d3cd9e)", () => {
+    const both = (expr: string, env?: Record<string, string>): Job =>
+      ({
+        ...clean,
+        ...(env ? { env } : {}),
+        steps: [
+          {
+            ...TAG_CHECKOUT,
+            with: { ...TAG_CHECKOUT.with, ref: `refs/tags/${expr}` },
+          },
+          { ...OVERLAY, with: { "exact-tag": expr } },
+          ...cleanSteps.slice(2),
+        ],
+      }) as Job;
+    for (const [expr, env] of [
+      // A job-level env pinned to an older release.
+      ["${{ env.RELEASE }}", { RELEASE: "v0.326.0" }],
+      ["${{ inputs.tag }}", undefined],
+      ["${{ needs.build.outputs.tag }}", undefined],
+      ["${{ needs.gate.outputs.tag || 'v0.326.0' }}", undefined],
+      ["v0.326.0", undefined],
+    ] as [string, Record<string, string> | undefined][]) {
+      const l = leaks_(both(expr, env));
+      expect(l, expr).toContain(
+        `step 1 (${CHECKOUT}): checks out refs/tags/${expr}`,
+      );
+      expect(l, expr).toContain(
+        `step 2 (./_cloud/.github/actions/overlay): overlay of ${expr}`,
+      );
+    }
+    // Either one alone off the gate's tag fails too.
+    expect(
+      leaks_({
+        ...clean,
+        steps: [
+          TAG_CHECKOUT,
+          { ...OVERLAY, with: { "exact-tag": "${{ inputs.tag }}" } },
+          ...cleanSteps.slice(2),
+        ],
+      }),
+    ).toContain(
+      "step 2 (./_cloud/.github/actions/overlay): overlay of ${{ inputs.tag }}",
+    );
+    expect(
+      leaks_({
+        ...clean,
+        steps: [
+          {
+            ...TAG_CHECKOUT,
+            with: { ...TAG_CHECKOUT.with, ref: "refs/tags/${{ inputs.tag }}" },
+          },
+          ...cleanSteps.slice(1),
+        ],
+      }),
+    ).toContain(
+      `step 1 (${CHECKOUT}): checks out refs/tags/\${{ inputs.tag }}`,
+    );
+    // A job that does not wait for the gate fails.
+    expect(leaks_({ ...clean, needs: ["build"] })).toContain(
+      "does not need gate",
+    );
   });
 
   it("a copy of a gate file carried forward fails (the prover's case on #730)", () => {
@@ -209,7 +317,7 @@ describe("a releasing job reads only the tag (#727)", () => {
         ...cleanSteps,
       ],
     };
-    const l = leaks(gated);
+    const l = leaks_(gated);
     expect(l).toContain(`step 1 (${CHECKOUT}): checks out \${{ github.sha }}`);
     expect(l.some((x) => /^step 2 .*release-gate/.test(x))).toBe(true);
   });
@@ -222,11 +330,11 @@ describe("a releasing job reads only the tag (#727)", () => {
         { uses: "./_cloud/.github/actions/overlay" },
       ],
     };
-    expect(leaks(j)).toEqual(
+    expect(leaks_(j)).toEqual(
       expect.arrayContaining([
         `step 1 (${CHECKOUT}): checks out \${{ github.sha }}`,
         "step 2 (./_cloud/.github/actions/overlay): overlay without exact-tag",
-        "no exact-tag overlay",
+        "no exact-tag overlay of the gate's tag",
       ]),
     );
   });
@@ -249,6 +357,6 @@ describe("a releasing job reads only the tag (#727)", () => {
         run: 'echo "$T"',
       },
     ];
-    for (const s of cases) expect(leaks(withStep(s))).not.toEqual([]);
+    for (const s of cases) expect(leaks_(withStep(s))).not.toEqual([]);
   });
 });

@@ -271,14 +271,16 @@ describe("deploy-hosted-platform.yml", () => {
     // The CLOUD tag goes to _cloud; the overlay action puts it on the public
     // tree at the tag's PUBLIC_PIN and refuses anything but exactly the tag.
     expect(outs[0]?.with).toEqual({
-      ref: "refs/tags/${{ inputs.tag }}",
+      ref: "refs/tags/${{ needs.gate.outputs.tag }}",
       path: "_cloud",
       "persist-credentials": false,
     });
     const overlay =
       steps[steps.indexOf(outs[0] as Record<string, unknown>) + 1];
     expect(overlay?.uses).toBe("./_cloud/.github/actions/overlay");
-    expect(overlay?.with).toEqual({ "exact-tag": "${{ inputs.tag }}" });
+    expect(overlay?.with).toEqual({
+      "exact-tag": "${{ needs.gate.outputs.tag }}",
+    });
     // main's two locks arrive as data, outputs of the gate job.
     expect(job.needs).toEqual(["gate"]);
     const keep = named("Keep main's migration locks (data only)");
@@ -294,6 +296,7 @@ describe("deploy-hosted-platform.yml", () => {
     );
     expect(keep.run).not.toMatch(/scripts\/|wfp\.ts|\.github\/hosted/);
     expect(gateJob.outputs).toEqual({
+      tag: "${{ steps.gate.outputs.tag }}",
       main_platform_lock: "${{ steps.locks.outputs.main_platform_lock }}",
       main_billing_lock: "${{ steps.locks.outputs.main_billing_lock }}",
     });
