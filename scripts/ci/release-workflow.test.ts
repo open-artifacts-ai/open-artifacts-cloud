@@ -44,11 +44,15 @@ function badCheckouts(w: Any): string[] {
   return out;
 }
 
-/** Steps that read the job list or run state of this run from the API. */
+/**
+ * Real job-list reads of a run: an API path to this run's jobs (by
+ * GITHUB_RUN_ID or github.run_id), any attempt's jobs, `gh run view` and
+ * `gh run watch`. GITHUB_RUN_ID in an artifact name or a download is fine.
+ */
 const SELF_READS = [
-  /\bgithub\.run_id\b/,
-  /\bGITHUB_RUN_ID\b/,
-  /\bgh\s+run\s+(view|list|watch)\b/,
+  /actions\/runs\/(\$\{?GITHUB_RUN_ID\}?|\$\{\{\s*github\.run_id\s*\}\})[^\s"']*\/jobs\b/,
+  /\/attempts\/[^\s"'/]+\/jobs\b/,
+  /\bgh\s+run\s+(view|watch)\b/,
 ];
 function selfReads(w: Any): string[] {
   const out: string[] = [];
@@ -57,6 +61,37 @@ function selfReads(w: Any): string[] {
       if (SELF_READS.some((re) => re.test(text(s))))
         out.push(`${name}: ${s.name ?? s.uses ?? s.run}`);
   return out;
+}
+
+/** The workflows a workflow calls through `uses: ./.github/workflows/<f>.yml`, recursively. */
+function calledWorkflows(
+  w: Any,
+  read: (f: string) => Any = (f) => parse(readFileSync(join(DIR, f), "utf8")),
+  seen: Set<string> = new Set(),
+): [string, Any][] {
+  const out: [string, Any][] = [];
+  for (const [, job] of jobsOf(w)) {
+    const m = /^\.\/\.github\/workflows\/([A-Za-z0-9._-]+\.ya?ml)$/.exec(
+      String(job.uses ?? ""),
+    );
+    if (!m || seen.has(m[1] as string)) continue;
+    seen.add(m[1] as string);
+    const sub = read(m[1] as string);
+    out.push([m[1] as string, sub], ...calledWorkflows(sub, read, seen));
+  }
+  return out;
+}
+/** selfReads over a workflow and everything it calls. */
+function allSelfReads(
+  w: Any,
+  read?: (f: string) => Any,
+): string[] {
+  return [
+    ...selfReads(w),
+    ...calledWorkflows(w, read).flatMap(([f, sub]) =>
+      selfReads(sub).map((r) => `${f}: ${r}`),
+    ),
+  ];
 }
 
 /**
@@ -110,8 +145,12 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     expect(badCheckouts(wf())).toEqual([]);
   });
 
-  it("no step lists its own run's jobs", () => {
-    expect(selfReads(wf())).toEqual([]);
+  it("no step lists its own run's jobs, in release.yml or any workflow it calls", () => {
+    expect(allSelfReads(wf())).toEqual([]);
+    // The called red-line workflow is really reached.
+    expect(calledWorkflows(wf()).map(([f]) => f)).toContain(
+      "redline-staging.yml",
+    );
   });
 
   it("with drill set, no job resolves to an Environment naming prod", () => {
@@ -215,13 +254,63 @@ describe("the shape checks catch what they claim", () => {
   it("a step reading this run's jobs is caught", () => {
     for (const run of [
       'gh api "repos/$R/actions/runs/$GITHUB_RUN_ID/jobs"',
+      'gh api "repos/$R/actions/runs/${GITHUB_RUN_ID}/attempts/2/jobs?per_page=100"',
+      'gh api "repos/$R/actions/runs/${{ github.run_id }}/jobs"',
+      'gh api "repos/$R/actions/runs/9/attempts/$N/jobs"',
       "gh run view 1 --json jobs",
-      "echo ${{ github.run_id }}",
+      "gh run watch 1",
     ]) {
       const w: Any = base();
       w.jobs.build.steps.push({ run });
       expect(selfReads(w), run).toHaveLength(1);
     }
+  });
+  it("this run's id in an artifact name or a download, or its start time, is not a job-list read", () => {
+    for (const run of [
+      'gh run download "$GITHUB_RUN_ID" -R "$R" -n "t19-up-${GITHUB_RUN_ID}-1" -D d',
+      'gh api "repos/$R/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at',
+      "echo ${{ github.run_id }}",
+    ]) {
+      const w: Any = base();
+      w.jobs.build.steps.push({ run });
+      expect(selfReads(w), run).toEqual([]);
+    }
+  });
+  it("a job-list read inside a called workflow is caught, however deep", () => {
+    const read = (f: string): Any =>
+      f === "mid.yml"
+        ? {
+            on: { workflow_call: {} },
+            jobs: { m: { uses: "./.github/workflows/leaf.yml" } },
+          }
+        : {
+            on: { workflow_call: {} },
+            jobs: {
+              l: {
+                steps: [
+                  {
+                    name: "peek",
+                    run: 'gh api "repos/$R/actions/runs/$GITHUB_RUN_ID/attempts/$A/jobs"',
+                  },
+                ],
+              },
+            },
+          };
+    const w: Any = {
+      ...base(),
+      jobs: { c: { uses: "./.github/workflows/mid.yml" } },
+    };
+    expect(calledWorkflows(w, read).map(([f]) => f)).toEqual([
+      "mid.yml",
+      "leaf.yml",
+    ]);
+    expect(allSelfReads(w, read)).toEqual(["leaf.yml: l: peek"]);
+    // A clean called workflow adds nothing.
+    expect(
+      allSelfReads(w, (f) => ({
+        jobs: f === "mid.yml" ? { m: { uses: "./.github/workflows/ok.yml" } } : { o: { steps: [{ run: "echo hi" }] } },
+      })),
+    ).toEqual([]);
   });
   it("a prod Environment in a drill is caught", () => {
     const w: Any = base();
