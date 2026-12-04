@@ -1,0 +1,224 @@
+import { describe, expect, it } from "vitest";
+import { ciGreenAtSha, main } from "./ci-green-at-sha.ts";
+import type { Exec } from "./gh-retry.ts";
+
+// A flaky CI on main's push must not strand a commit that already passed CI in
+// full: any completed ci.yml run at the EXACT sha, on any branch (the pin-land
+// run that put the commit on main included), with every required job reading
+// success through gh-reading.ts, proves it (cloud #729). Unknown or missing
+// refuses.
+
+const REPO = "o/cloud";
+const SHA = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const REQ = ["scripts", "lint", "e2e (admin)"];
+const job = (
+  name: string,
+  status: unknown = "completed",
+  conclusion: unknown = "success",
+) => ({ name, status, conclusion });
+const green = () => REQ.map((n) => job(n));
+const run = (id: number, o: Record<string, unknown> = {}) => ({
+  id,
+  head_sha: SHA,
+  head_branch: "main",
+  event: "push",
+  status: "completed",
+  conclusion: "success",
+  created_at: "2026-12-04T00:00:00Z",
+  ...o,
+});
+type World = { runs: unknown[]; jobs: Record<number, unknown> };
+function fake(w: World): { exec: Exec; calls: string[] } {
+  const calls: string[] = [];
+  const exec: Exec = (_c, args) => {
+    const p = args.at(-1) ?? "";
+    calls.push(p);
+    if (p.includes("/workflows/ci.yml/runs"))
+      return {
+        code: 0,
+        stdout: JSON.stringify({ workflow_runs: w.runs }),
+        stderr: "",
+      };
+    const m = /actions\/runs\/(\d+)\/jobs/.exec(p);
+    if (m && w.jobs[Number(m[1])] !== undefined) {
+      const jobs = w.jobs[Number(m[1])] as unknown[];
+      return {
+        code: 0,
+        stdout: JSON.stringify({ total_count: jobs.length, jobs }),
+        stderr: "",
+      };
+    }
+    return { code: 1, stdout: "", stderr: "HTTP 404" };
+  };
+  return { exec, calls };
+}
+const go = (w: World, sha = SHA) => ciGreenAtSha(fake(w).exec, REPO, sha, REQ);
+
+describe("ciGreenAtSha", () => {
+  it("passes on main's own green push run", () => {
+    expect(go({ runs: [run(1)], jobs: { 1: green() } })).toEqual({
+      ok: true,
+      run: 1,
+    });
+  });
+
+  it("a green pin-land run at the same sha passes while main's push run is red", () => {
+    const w: World = {
+      runs: [
+        run(2, {
+          head_branch: "main",
+          conclusion: "failure",
+          created_at: "2026-12-04T01:00:00Z",
+        }),
+        run(1, { head_branch: "pin-land/v0.336.2", event: "push" }),
+      ],
+      jobs: {
+        2: [
+          job("scripts"),
+          job("lint", "completed", "failure"),
+          job("e2e (admin)"),
+        ],
+        1: green(),
+      },
+    };
+    expect(go(w)).toEqual({ ok: true, run: 1 });
+  });
+
+  it("accepts a run on any branch and any event", () => {
+    for (const o of [
+      { head_branch: "feature" },
+      { event: "pull_request" },
+      { event: "merge_group" },
+    ])
+      expect(
+        go({ runs: [run(1, o)], jobs: { 1: green() } }).ok,
+        JSON.stringify(o),
+      ).toBe(true);
+  });
+
+  it("a red-only sha refuses", () => {
+    const red = [
+      job("scripts"),
+      job("lint", "completed", "failure"),
+      job("e2e (admin)"),
+    ];
+    expect(
+      go({
+        runs: [
+          run(1, { conclusion: "failure" }),
+          run(2, { conclusion: "failure" }),
+        ],
+        jobs: { 1: red, 2: red },
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("an unknown required job refuses", () => {
+    for (const j of [
+      job("lint", "in_progress", null),
+      job("lint", "completed", null),
+      job("lint", "completed", "neutral"),
+      job("lint", "completed", "skipped"),
+      job("lint", null, null),
+      job("lint", "queued", null),
+    ])
+      expect(
+        go({
+          runs: [run(1)],
+          jobs: { 1: [job("scripts"), j, job("e2e (admin)")] },
+        }).ok,
+        JSON.stringify(j),
+      ).toBe(false);
+  });
+
+  it("a missing or duplicated required job refuses", () => {
+    expect(
+      go({ runs: [run(1)], jobs: { 1: [job("scripts"), job("lint")] } }).ok,
+    ).toBe(false);
+    expect(
+      go({ runs: [run(1)], jobs: { 1: [...green(), job("lint")] } }).ok,
+    ).toBe(false);
+  });
+
+  it("a run that concluded red refuses even when the required jobs read green", () => {
+    expect(
+      go({ runs: [run(1, { conclusion: "failure" })], jobs: { 1: green() } })
+        .ok,
+    ).toBe(false);
+    expect(
+      go({ runs: [run(1, { conclusion: null })], jobs: { 1: green() } }).ok,
+    ).toBe(false);
+  });
+
+  it("a different sha refuses", () => {
+    expect(
+      go({ runs: [run(1, { head_sha: OTHER })], jobs: { 1: green() } }).ok,
+    ).toBe(false);
+    expect(go({ runs: [run(1)], jobs: { 1: green() } }, OTHER).ok).toBe(false);
+  });
+
+  it("a run that is not completed refuses, even with green jobs so far", () => {
+    expect(
+      go({
+        runs: [run(1, { status: "in_progress", conclusion: null })],
+        jobs: { 1: green() },
+      }).ok,
+    ).toBe(false);
+    expect(
+      go({
+        runs: [run(1, { status: "queued", conclusion: null })],
+        jobs: { 1: green() },
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("no run, an API error or an unreadable job list refuses", () => {
+    expect(go({ runs: [], jobs: {} }).ok).toBe(false);
+    expect(go({ runs: [run(1)], jobs: {} }).ok).toBe(false);
+    const bad: Exec = () => ({ code: 1, stdout: "", stderr: "HTTP 500 boom" });
+    expect(ciGreenAtSha(bad, REPO, SHA, REQ).ok).toBe(false);
+  });
+
+  it("a job list that spans pages refuses", () => {
+    const exec: Exec = (_c, args) =>
+      (args.at(-1) ?? "").includes("/jobs")
+        ? {
+            code: 0,
+            stdout: JSON.stringify({ total_count: 150, jobs: green() }),
+            stderr: "",
+          }
+        : {
+            code: 0,
+            stdout: JSON.stringify({ workflow_runs: [run(1)] }),
+            stderr: "",
+          };
+    expect(ciGreenAtSha(exec, REPO, SHA, REQ).ok).toBe(false);
+  });
+
+  it("asks for runs at the exact sha, any branch, latest attempt's jobs", () => {
+    const { exec, calls } = fake({ runs: [run(1)], jobs: { 1: green() } });
+    ciGreenAtSha(exec, REPO, SHA, REQ);
+    expect(calls[0]).toContain(`head_sha=${SHA}`);
+    expect(calls[0]).not.toContain("branch=");
+    expect(calls.some((c) => c.includes("/jobs?filter=latest"))).toBe(true);
+  });
+});
+
+describe("main", () => {
+  it("exits 0 on green, 1 on refusal, 2 on a bad call", () => {
+    expect(
+      main(
+        [REPO, SHA, ...REQ],
+        fake({ runs: [run(1)], jobs: { 1: green() } }).exec,
+      ),
+    ).toBe(0);
+    expect(main([REPO, SHA, ...REQ], fake({ runs: [], jobs: {} }).exec)).toBe(
+      1,
+    );
+    expect(main([REPO], fake({ runs: [], jobs: {} }).exec)).toBe(2);
+    expect(
+      main([REPO, "nope", ...REQ], fake({ runs: [], jobs: {} }).exec),
+    ).toBe(2);
+  });
+});
