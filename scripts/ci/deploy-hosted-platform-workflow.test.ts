@@ -114,6 +114,7 @@ describe("deploy-hosted-platform.yml", () => {
     ) as Step;
     for (const f of [
       "/scripts/ci/ci-green-at-sha.ts",
+      "/scripts/ci/pin-only-step.ts",
       "/scripts/ci/tag-redline-green.ts",
       "/scripts/ci/gh-retry.ts",
       "/scripts/ci/gh-reading.ts",

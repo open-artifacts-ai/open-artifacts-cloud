@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ciGreenAtSha, main } from "./ci-green-at-sha.ts";
 import type { Exec } from "./gh-retry.ts";
+import { PIN_ONLY_STEP } from "./pin-only-step.ts";
 
 // A flaky CI on main's push must not strand a commit that already passed CI in
 // full: any completed ci.yml run at the EXACT sha, on any branch (the pin-land
@@ -224,6 +225,56 @@ describe("ciGreenAtSha", () => {
           jobs: { 1: green() },
         }).ok,
       ).toBe(false);
+    });
+  });
+
+  describe("the run must be the full ci.yml, not the pin-only short path", () => {
+    const withStep = (st: { status?: unknown; conclusion?: unknown }) =>
+      green().map((j, i) => ({
+        ...j,
+        steps: [
+          { name: "Set up job", status: "completed", conclusion: "success" },
+          ...(i === 0 ? [{ name: PIN_ONLY_STEP, ...st }] : []),
+        ],
+      }));
+    it("passes when the pin-only step was skipped", () => {
+      const jobs = withStep({ status: "completed", conclusion: "skipped" });
+      expect(go({ runs: [run(1)], jobs: { 1: jobs } }).ok).toBe(true);
+    });
+    it("refuses when the pin-only step ran, green or red", () => {
+      for (const conclusion of ["success", "failure"]) {
+        const r = go({
+          runs: [run(1)],
+          jobs: { 1: withStep({ status: "completed", conclusion }) },
+        });
+        expect(r.ok, conclusion).toBe(false);
+        expect(JSON.stringify(r)).toContain("pin-only");
+      }
+    });
+    it("refuses when the pin-only step is unknown", () => {
+      for (const st of [
+        { status: "pending", conclusion: null },
+        { status: "completed", conclusion: null },
+        { status: "in_progress", conclusion: null },
+        {},
+      ])
+        expect(
+          go({ runs: [run(1)], jobs: { 1: withStep(st) } }).ok,
+          JSON.stringify(st),
+        ).toBe(false);
+    });
+    it("a pin-only run does not veto a later full green one", () => {
+      const w: World = {
+        runs: [
+          run(1, { created_at: "2026-12-04T00:00:00Z" }),
+          run(2, { created_at: "2026-12-04T01:00:00Z" }),
+        ],
+        jobs: {
+          1: withStep({ status: "completed", conclusion: "success" }),
+          2: green(),
+        },
+      };
+      expect(go(w)).toEqual({ ok: true, run: 2 });
     });
   });
 

@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { reading } from "./gh-reading.ts";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
+import { PIN_ONLY_STEP } from "./pin-only-step.ts";
 import {
   BOT,
   commitOk,
@@ -393,7 +394,7 @@ export const CI_WORKFLOW = ".github/workflows/ci.yml";
  */
 export const PR_ONLY_REQUIRED_CHECKS = ["pr-title"];
 /** The step ci.yml's jobs run only on the pin-only short path (scripts/ci/pin-only.ts). */
-export const PIN_ONLY_STEP = "pin-only bot PR";
+export { PIN_ONLY_STEP };
 
 type CiRun = {
   id: number;

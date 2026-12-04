@@ -269,6 +269,23 @@ describe("tag-ci-green.sh", () => {
     });
   });
 
+  it("refuses a run in which the pin-only short path ran, and an unknown pin-only step", () => {
+    const withStep = (st: object) => {
+      const s = good();
+      s.jobs.jobs[0].steps = [{ name: "pin-only bot PR", ...st }];
+      return s;
+    };
+    expect(
+      run(withStep({ status: "completed", conclusion: "skipped" })).code,
+    ).toBe(0);
+    const ran = run(withStep({ status: "completed", conclusion: "success" }));
+    expect(ran.code).toBe(1);
+    expect(ran.err).toContain("pin-only short path");
+    const unknown = run(withStep({ status: "pending", conclusion: null }));
+    expect(unknown.code).toBe(1);
+    expect(unknown.err).toContain("not known yet");
+  });
+
   it("counts a whole-workflow rerun and refuses a failed-only one", () => {
     const rerun = { run_attempt: 2, run_started_at: "2026-11-15T02:00:00Z" };
     const whole = good();
