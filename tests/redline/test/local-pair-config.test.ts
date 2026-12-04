@@ -22,6 +22,7 @@ import {
   t19Assets,
   t19Idp,
   wranglerConfig,
+  wranglerVars,
 } from "../src/local-pair.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..", "..");
@@ -78,6 +79,28 @@ describe("local pair config, T19 flag off", () => {
     expect(part(wranglerConfig(I, 8787, undefined, "base", "d1"))).toBe(
       fixture("base-d1"),
     );
+  });
+
+  it("keeps generated vars byte-identical when the public file pre-populates FEATURES", () => {
+    for (const [mode, store, t19] of [
+      ["base", "kv", false],
+      ["google", "kv", false],
+      ["base", "d1", false],
+      ["base", "kv", true],
+    ] as const) {
+      const plain = wranglerVars({}, I, 8787, undefined, mode, store, t19);
+      const pre = wranglerVars(
+        { FEATURES: "page_chat" },
+        I,
+        8787,
+        undefined,
+        mode,
+        store,
+        t19,
+      );
+      expect(Object.keys(pre)).toEqual(Object.keys(plain));
+      expect(JSON.stringify(pre)).toBe(JSON.stringify(plain));
+    }
   });
 
   it("passes every other public key and var through unchanged", () => {
