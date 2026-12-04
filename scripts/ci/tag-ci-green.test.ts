@@ -164,7 +164,7 @@ describe("tag-ci-green.sh", () => {
         }),
       );
       expect(r.code, conclusion).toBe(1);
-      expect(r.err).toContain(`cloud CI run 77 for ${SHA}: ${conclusion}`);
+      expect(r.err).toContain(`run 77: conclusion ${conclusion}`);
       expect(waits(r)).toBe(0);
     }
   });
@@ -177,7 +177,7 @@ describe("tag-ci-green.sh", () => {
         }),
       );
       expect(r.code, status).toBe(1);
-      expect(r.err).toContain(`is ${status}, not finished`);
+      expect(r.err).toContain(`run 77 is ${status}, not finished`);
       expect(waits(r)).toBe(0);
       expect(r.out + r.err).not.toContain("waiting");
     }
@@ -186,8 +186,69 @@ describe("tag-ci-green.sh", () => {
     });
     const r = run(never);
     expect(r.code).toBe(1);
-    expect(r.err).toContain("no cloud CI push/merge-queue run");
+    expect(r.err).toContain(`no ci.yml run at ${SHA}`);
     expect(waits(r)).toBe(0);
+  });
+
+  describe("a run at the same commit on any branch proves it (cloud #729)", () => {
+    const PL = 88;
+    const redMain = (): State =>
+      edit((s) => {
+        s.runs = {
+          workflow_runs: [
+            {
+              id: 77,
+              head_sha: SHA,
+              head_branch: "main",
+              event: "push",
+              status: "completed",
+              conclusion: "failure",
+              created_at: "2026-11-15T01:00:00Z",
+            },
+            {
+              id: PL,
+              head_sha: SHA,
+              head_branch: "pin-land/v0.200.0",
+              event: "push",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-11-15T00:00:00Z",
+            },
+          ],
+        };
+        s["jobs-77"] = jobsOf(JOBS, "failure");
+        s[`jobs-${PL}`] = jobsOf(JOBS);
+      });
+    it("a green pin-land run at the same SHA passes while main's push run is red", () => {
+      const r = run(redMain());
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("passed cloud CI and public CI");
+    });
+    it("a red-only SHA refuses", () => {
+      const s = redMain();
+      s[`jobs-${PL}`] = jobsOf(JOBS, "failure");
+      (s.runs as { workflow_runs: { id: number; conclusion: string }[] }).workflow_runs[1].conclusion = "failure";
+      expect(run(s).code).toBe(1);
+    });
+    it("an unknown required job refuses", () => {
+      const s = redMain();
+      s[`jobs-${PL}`] = {
+        total_count: JOBS.length,
+        jobs: JOBS.map((name, i) => ({
+          name,
+          status: i === 3 ? "in_progress" : "completed",
+          conclusion: i === 3 ? null : "success",
+        })),
+      };
+      const r = run(s);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("reads unknown");
+    });
+    it("a green run at a different SHA refuses", () => {
+      const s = redMain();
+      (s.runs as { workflow_runs: { head_sha: string }[] }).workflow_runs[1].head_sha = "e".repeat(40);
+      expect(run(s).code).toBe(1);
+    });
   });
 
   it("counts a successful re-run: the latest attempt's status and jobs decide", () => {
@@ -207,7 +268,9 @@ describe("tag-ci-green.sh", () => {
           }),
         );
         expect(r.code, `${name} ${conclusion}`).toBe(1);
-        expect(r.err).toContain(`job ${name}: ${conclusion}`);
+        expect(r.err).toContain(
+          `job ${name} reads ${conclusion === "failure" ? "failed" : "skipped"}`,
+        );
       }
       const gone = run(
         edit((s) => {
@@ -231,7 +294,7 @@ describe("tag-ci-green.sh", () => {
       }),
     );
     expect(dup.code).toBe(1);
-    expect(dup.err).toContain("job lint: missing");
+    expect(dup.err).toContain("job lint: more than one");
   });
 
   it("refuses a commit that is not on main", () => {

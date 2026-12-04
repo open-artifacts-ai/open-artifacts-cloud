@@ -113,6 +113,7 @@ describe("deploy-hosted-platform.yml", () => {
       String(s.uses).startsWith("actions/checkout@"),
     ) as Step;
     for (const f of [
+      "/scripts/ci/ci-green-at-sha.ts",
       "/scripts/ci/tag-redline-green.ts",
       "/scripts/ci/gh-retry.ts",
       "/scripts/ci/gh-reading.ts",

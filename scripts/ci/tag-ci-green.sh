@@ -7,11 +7,15 @@
 #   1. cloud CI (this repo, ci.yml) is green on the tag's commit, which is on
 #      main: the private Workers (provisioner, provisioning, dispatch,
 #      scheduler, inventory, billing, admin) and their scripts. Either
+#        - any completed ci.yml run at the EXACT commit sha, on any branch or
+#          event (the pin-land/* run that put the commit on main included),
+#          whose every required job reads success through gh-reading.ts
+#          (scripts/ci/ci-green-at-sha.ts). A flake on main's push run can't
+#          strand a commit that already passed CI in full; unknown or missing
+#          refuses, and red refuses unless another run at the sha is green; or
 #        - a completed green merge-queue run (event merge_group) whose head
 #          commit has the SAME TREE as the tag's commit (same files, same
-#          result), accepted at once; or
-#        - the ci.yml push run on main for the tag's commit, already finished
-#          and green;
+#          result);
 #   2. public CI (PUBLIC_REPO, ci.yml) is green on the exact commit PUBLIC_PIN
 #      names at the tag's commit (push or merge_group run, that head_sha): the
 #      public Workers cloud CI never tests (auth-broker, directory-broker) and
@@ -128,8 +132,13 @@ mg_green() {
   done <<< "$runs"
   return 1
 }
-if ! mg_green; then
-  check_green "cloud CI" "$C" "$sha" "branch=main&event=push" '["push"]' "${REQUIRED[@]}"
+here="$(dirname "${BASH_SOURCE[0]}")"
+if ! cloud_out="$(node --experimental-strip-types --no-warnings "$here/ci-green-at-sha.ts" "$GITHUB_REPOSITORY" "$sha" "${REQUIRED[@]}" 2>&1)"; then
+  if ! mg_green; then
+    fail "cloud CI: $cloud_out"
+  fi
+else
+  echo "CI guard: cloud CI: $cloud_out"
 fi
 
 # Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
