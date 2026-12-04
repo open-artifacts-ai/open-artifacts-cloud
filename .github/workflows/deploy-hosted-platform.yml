@@ -73,8 +73,25 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: |
             /scripts/ci/tag-ci-green.sh
+            /scripts/ci/tag-redline-green.ts
+            /scripts/ci/gh-retry.ts
+            /scripts/ci/gh-reading.ts
+            /.nvmrc
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      # Staging first: a prod deploy of a tag needs that exact tag's staging
+      # red-line green, in the release.yml push run at the tag's commit
+      # (scripts/ci/tag-redline-green.ts; unknown or missing refuses). The
+      # release run's prod job runs the same check.
+      - name: The tag has a green staging red-line
+        if: ${{ inputs.env == 'prod' }}
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types scripts/ci/tag-redline-green.ts "$TAG"
       - id: gate
         name: The tag has a green CI run
         env:

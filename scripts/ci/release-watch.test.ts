@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 // The release watcher: one automatic rerun of failed jobs, one issue per tag.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -210,7 +211,7 @@ describe("pin-bump and pin-land runs", () => {
                 name: "land",
                 status: "completed",
                 conclusion: "failure",
-                steps: [{ name: "Land", conclusion: "failure" }],
+                steps: [{ name: "Land", status: "completed", conclusion: "failure" }],
               },
             ],
           }),

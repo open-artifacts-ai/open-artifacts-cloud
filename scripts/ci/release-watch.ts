@@ -93,7 +93,8 @@ function decidePin(i: DecideInput, workflow: Watched): Decision {
   if (i.note) return none(`unknown: ${i.note} (${raw})`);
   const r = reading(i.status, i.conclusion);
   if (r === "success") {
-    if (i.ranAJob === false) return none("green but no job ran: nothing to close");
+    if (i.ranAJob === false)
+      return none("green but no job ran: nothing to close");
     return {
       action: "close",
       tag: "",
@@ -252,10 +253,14 @@ export function collect(
   }
   if (!failedRun) {
     // A green pin run that ran no job (an idle event) closes nothing.
-    out.ranAJob = jobs.some((j) => reading(j.status, j.conclusion) === "success");
+    out.ranAJob = jobs.some(
+      (j) => reading(j.status, j.conclusion) === "success",
+    );
     return out;
   }
-  const failed = jobs.filter((j) => reading(j.status, j.conclusion) === "failed");
+  const failed = jobs.filter(
+    (j) => reading(j.status, j.conclusion) === "failed",
+  );
   if (failed.length === 0) {
     out.note = "the run failed but no job reads as failed";
     return out;

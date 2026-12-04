@@ -794,6 +794,34 @@ describe("the old release chain is gone (cloud #729 PR 3)", () => {
     ]);
   });
 
+  it("prod's first step is the same red-line check the hand path runs, judging needs.redline", () => {
+    const prod = wf().jobs.prod;
+    const step = stepsOf(prod).find((s) =>
+      String(s.run ?? "").includes("tag-redline-green.ts"),
+    );
+    expect(step).toBeDefined();
+    // Before any deploy step; the run never reads its own jobs (--needs).
+    const i = stepsOf(prod).indexOf(step);
+    expect(
+      stepsOf(prod).findIndex((s) =>
+        String(s.run ?? "").includes("deploy-env.sh"),
+      ),
+    ).toBeGreaterThan(i);
+    expect(step.run).toContain('--needs "$REDLINE"');
+    expect(step.env.REDLINE).toBe("${{ needs.redline.result }}");
+    expect(step.run).not.toMatch(/gh api|actions\/runs/);
+  });
+
+  it("one issue per failure: pin-bump and pin-land have no report job of their own", () => {
+    for (const f of ["pin-bump.yml", "pin-land.yml"]) {
+      const w = parse(readFileSync(join(DIR, f), "utf8"));
+      expect(Object.keys(w.jobs)).not.toContain("report");
+      expect(readFileSync(join(DIR, f), "utf8")).not.toMatch(
+        /title="pin-(bump|land) failed"/,
+      );
+    }
+  });
+
   it("pin-land lands when CI, a release or a manual deploy ends", () => {
     const on = parse(readFileSync(join(DIR, "pin-land.yml"), "utf8")).on;
     expect(on.workflow_run.workflows).toEqual([

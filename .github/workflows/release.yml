@@ -644,6 +644,15 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
+      # Staging first, belt and braces: the needs: above already hold prod
+      # behind redline; this is the same check the hand path runs
+      # (scripts/ci/tag-redline-green.ts), judging the result this run was
+      # handed. A run never reads its own jobs.
+      - name: Staging red-line is green for this tag
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          REDLINE: ${{ needs.redline.result }}
+        run: node --experimental-strip-types scripts/ci/tag-redline-green.ts "$TAG" --needs "$REDLINE"
       - name: Load the hosted constants
         if: ${{ !inputs.drill }}
         env:

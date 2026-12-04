@@ -1,7 +1,6 @@
 // The pin-bump PR opener: one PR for the newest public release, never a
 // second, never armed, and any API error is a thrown error (a red run).
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,7 +209,6 @@ describe("pin-bump.yml", () => {
   type Step = any;
   const jobs = w.jobs;
   const stepsOf = (j: string): Step[] => jobs[j].steps;
-  const step = (j: string, id: string) => stepsOf(j).find((s) => s.id === id);
   const MAIN = "github.ref == 'refs/heads/main'";
   // Direct mode's lander, split out so each workflow's group holds one kind of work.
   const landText = readFileSync(
@@ -233,8 +231,7 @@ describe("pin-bump.yml", () => {
     // Staging a pin never reads the release gate (only land does), so the end
     // of a release does not wake it; pin-land.yml lands the newest staged pin.
     expect(w.on.workflow_run).toBeUndefined();
-    for (const j of ["prepare", "stage", "report"])
-      expect(jobs[j].if).toContain(MAIN);
+    for (const j of ["prepare", "stage"]) expect(jobs[j].if).toContain(MAIN);
     // the event's fields are read only in `if`s, never in a step
     for (const j of Object.keys(jobs))
       for (const st of stepsOf(j))
@@ -292,10 +289,9 @@ describe("pin-bump.yml", () => {
   describe("which jobs run, by event", () => {
     const MAIN = "github.ref == 'refs/heads/main'";
 
-    it("is prepare, stage and report: no PR path and no arming (cloud #643)", () => {
-      expect(Object.keys(jobs)).toEqual(["prepare", "stage", "report"]);
+    it("is prepare and stage: no PR path, no arming, no report job (one issue per failure: the watcher's)", () => {
+      expect(Object.keys(jobs)).toEqual(["prepare", "stage"]);
       expect(jobs.stage.needs).toBe("prepare");
-      expect(jobs.report.needs).toEqual(["prepare", "stage"]);
       for (const j of Object.keys(jobs)) expect(jobs[j].if).toContain(MAIN);
       // nothing to queue or arm: the staged commit is decided by CI and landed
       // by pin-land.yml
@@ -340,122 +336,6 @@ describe("pin-bump.yml", () => {
       expect(text).toContain("pin-bump.ts plan-direct");
       // Nothing opens a PR, so no job asks the App for pull-request writes.
       expect(text).not.toContain("permission-pull-requests");
-    });
-  });
-
-  describe("report", () => {
-    const rep = stepsOf("report");
-    it("has no checkout and no action, and runs whatever the others did", () => {
-      expect(rep).toHaveLength(1);
-      expect(rep[0].uses).toBeUndefined();
-      expect(jobs.report.if).toContain("always()");
-      // a job past its timeout is reported as cancelled: report must still run
-      expect(jobs.report.if).not.toContain("cancelled");
-    });
-
-    // The RESULT expression is plain JS once the needs are bound.
-    const resultOf =
-      (r: Step) =>
-      (
-        prepare: string,
-        stage: string,
-        land = "skipped",
-        reconcile = "skipped",
-      ) => {
-        const expr = String(r.env.RESULT)
-          .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
-          .replaceAll("needs.prepare.result", "prepare")
-          .replaceAll("needs.stage.result", "stage")
-          .replaceAll("needs.land.result", "land")
-          .replaceAll("needs.reconcile.result", "reconcile");
-        return new Function(
-          "prepare",
-          "stage",
-          "land",
-          "reconcile",
-          `return ${expr};`,
-        )(prepare, stage, land, reconcile);
-      };
-    const result = resultOf(rep[0]);
-
-    it("anything but success is red; a stage skipped for no bump is green", () => {
-      expect(result("success", "success")).toBe("success");
-      expect(result("success", "skipped")).toBe("success");
-      expect(result("success", "failure")).toBe("failure");
-      expect(result("success", "cancelled")).toBe("failure");
-      expect(result("failure", "skipped")).toBe("failure");
-      // a prepare past its timeout is reported cancelled, so it files an issue
-      expect(result("cancelled", "skipped")).toBe("failure");
-      // land is pin-land.yml's: it never colours this report
-      expect(rep[0].env.RESULT).not.toContain("needs.land");
-      expect(rep[0].env.RESULT).not.toContain("needs.reconcile");
-    });
-
-    const bin = mkdtempSync(join(tmpdir(), "fake-gh-"));
-    const log = join(bin, "log");
-    writeFileSync(
-      join(bin, "gh"),
-      `#!/usr/bin/env bash
-echo "$*" >> "${log}"
-case "$1 $2" in
-  "api --paginate") echo "$FAKE_ISSUES" ;;
-  "issue list") printf '%s' "\${FAKE_OPEN:-}" ;;
-  "label list") printf '%s' "\${FAKE_LABELS:-}" ;;
-esac
-`,
-      { mode: 0o755 },
-    );
-    const run = (result: string, env: Record<string, string> = {}) => {
-      writeFileSync(log, "");
-      const r = spawnSync("bash", ["-c", rep[0].run], {
-        encoding: "utf8",
-        env: {
-          PATH: `${bin}:${process.env.PATH}`,
-          REPO,
-          RESULT: result,
-          RUN: "https://github.com/x/y/actions/runs/1",
-          ...env,
-        },
-      });
-      expect(r.status, r.stderr).toBe(0);
-      return readFileSync(log, "utf8").trim().split("\n");
-    };
-
-    it("red opens one blocker issue titled 'pin-bump failed' with the run URL", () => {
-      const calls = run("failure", { FAKE_LABELS: "blocker\nbug" });
-      const create = calls.find((c) => c.startsWith("issue create")) ?? "";
-      expect(create).toContain("--title pin-bump failed");
-      expect(create).toContain("--label blocker");
-      expect(create).toContain("actions/runs/1");
-      expect(calls.filter((c) => c.startsWith("issue create"))).toHaveLength(1);
-      expect(calls.some((c) => c.startsWith("label create"))).toBe(false);
-    });
-
-    it("creates the blocker label only when it is missing", () => {
-      const calls = run("failure", { FAKE_LABELS: "bug" });
-      expect(calls.some((c) => c.startsWith("label create blocker"))).toBe(
-        true,
-      );
-    });
-
-    it("a repeated failure leaves the existing blocker untouched", () => {
-      const calls = run("failure", { FAKE_OPEN: "12" });
-      expect(calls.some((c) => c.startsWith("issue create"))).toBe(false);
-      expect(calls.every((c) => c.startsWith("issue list"))).toBe(true);
-    });
-
-    it("green closes the open issue, and does nothing when none is open", () => {
-      const closed = run("success", { FAKE_OPEN: "12" });
-      expect(closed.some((c) => c.startsWith("issue close 12"))).toBe(true);
-      const none = run("success");
-      expect(none.every((c) => c.startsWith("issue list"))).toBe(true);
-    });
-
-    it("looks only among open issues labelled blocker, by the exact title", () => {
-      const list = run("success")[0] ?? "";
-      expect(list).toContain("--state open");
-      expect(list).toContain("--label blocker");
-      expect(list).toContain("pin-bump failed");
     });
   });
 });
@@ -1043,7 +923,7 @@ describe("direct mode: stage, landBranch, land", () => {
       const w = landWorld({
         runs: [ciRun({ conclusion: "failure" })],
         mains: [MAIN2],
-        gate: { busy: ["cloud-release-stage.yml"] },
+        gate: { busy: ["release.yml"] },
       });
       expect(w.one()).toMatchObject({ action: "waiting" });
       expect(writes(w.calls)).toHaveLength(0);

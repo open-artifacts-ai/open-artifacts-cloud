@@ -94,6 +94,37 @@ describe("deploy-hosted-platform.yml", () => {
     expect(Object.keys(gateJob.outputs)).toEqual(["tag"]);
   });
 
+  it("a prod deploy of a tag refuses unless the tag's staging red-line is green (staging first)", () => {
+    const rl = gateSteps.find(
+      (s) => s.name === "The tag has a green staging red-line",
+    ) as Step;
+    expect(rl).toBeDefined();
+    // Prod only, in the credential-free gate job, before the tag is handed on.
+    expect(rl.if).toBe("${{ inputs.env == 'prod' }}");
+    expect(rl.run).toContain(
+      'node --experimental-strip-types scripts/ci/tag-redline-green.ts "$TAG"',
+    );
+    expect(gateSteps.indexOf(rl)).toBeLessThan(
+      gateSteps.findIndex((s) => s.id === "gate"),
+    );
+    expect(rl.env.GH_TOKEN).toBe("${{ github.token }}");
+    // The gate checks out the check and what it imports.
+    const co = gateSteps.find((s) =>
+      String(s.uses).startsWith("actions/checkout@"),
+    ) as Step;
+    for (const f of [
+      "/scripts/ci/tag-redline-green.ts",
+      "/scripts/ci/gh-retry.ts",
+      "/scripts/ci/gh-reading.ts",
+    ])
+      expect(co.with["sparse-checkout"]).toContain(f);
+    // It is not a continue-on-error step, and the old gates stay gone.
+    expect(rl["continue-on-error"]).toBeUndefined();
+    expect(text).not.toMatch(
+      /staging-first-gate|tag-passed-checks|verify_only|require_newer/,
+    );
+  });
+
   it("deploys the tag's code: its only checkout is the tag, overlaid exactly", () => {
     const checkouts = steps.filter((s) =>
       String(s.uses ?? "").startsWith("actions/checkout@"),
