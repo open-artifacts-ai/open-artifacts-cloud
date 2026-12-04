@@ -176,6 +176,12 @@ if [ -f "$STATE/not-capable" ]; then
 fi
 exec bash "$REAL_ROOT/scripts/ci/fleet-wake-capable.sh" "$@"
 `,
+  // The live read of a Worker's release: the real script, unless told to fail.
+  "scripts/ci/worker-tag.sh": `#!/usr/bin/env bash
+echo "worker-tag $*" >> "$STUB_LOG"
+[ ! -f "$STATE/fail-worker-tag" ] || exit 1
+exec bash "$REAL_ROOT/scripts/ci/worker-tag.sh" "$@"
+`,
   "scripts/ops/hosted-zones.sh": ci(
     "zones",
     `[ ! -f "$STATE/fail-zones" ] || exit 1`,
@@ -210,6 +216,7 @@ interface Opts {
   /** Target scripts that fail. */
   failTargets?: string[];
   failZones?: boolean;
+  failWorkerTag?: boolean;
 }
 const go = (o: Opts = {}) => {
   const env = o.env ?? "prod";
@@ -237,6 +244,7 @@ const go = (o: Opts = {}) => {
   if (o.wakeFail) put("wake-fail", "");
   if (o.notCapable) put("not-capable", "");
   if (o.failZones) put("fail-zones", "");
+  if (o.failWorkerTag) put("fail-worker-tag", "");
   for (const [w, t] of Object.entries(o.tags ?? {}))
     put(`tag-oa-${env === "prod" ? "p" : "s"}-${w}`, t);
   for (const t of o.failTargets ?? []) put(`fail-target-${t}`, "");
@@ -429,7 +437,7 @@ describe("deploy-env.sh", () => {
   it("writes one line per target to WORKER_VERSIONS_FILE: the tag when deployed", () => {
     const r = go();
     expect(r.code, r.err).toBe(0);
-    expect(r.versions).toEqual(FULL.split(",").map((t) => `${t} ${TAG}`));
+    expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
   });
 
   it("writes failed and not started to WORKER_VERSIONS_FILE when a target fails", () => {
@@ -438,22 +446,35 @@ describe("deploy-env.sh", () => {
     const v = Object.fromEntries(
       (r.versions ?? []).map(
         (l) =>
-          [l.slice(0, l.indexOf(" ")), l.slice(l.indexOf(" ") + 1)] as [
+          [l.slice(0, l.indexOf(": ")), l.slice(l.indexOf(": ") + 2)] as [
             string,
             string,
           ],
       ),
     );
     expect(Object.keys(v)).toEqual(FULL.split(","));
-    expect(v.provisioner).toBe("failed");
-    for (const t of ["dispatch", "zones", "scheduler"])
-      expect(v[t]).toBe("not started");
-    expect(r.versions).toContain(`platform-db ${TAG}`);
+    // A Worker that failed or did not start also says what is live there now;
+    // zones is no Worker.
+    expect(v.provisioner).toBe(`failed; live ${TAG}`);
+    for (const t of ["dispatch", "scheduler"])
+      expect(v[t]).toBe(`not started; live ${TAG}`);
+    expect(v.zones).toBe("not started");
+    expect(r.versions).toContain(`platform-db: ${TAG}`);
     // Nothing after the wave deploy ran.
     expect(called(r.log, "zones ")).toEqual([]);
     expect(targetsRun(r.log)).not.toContain("scheduler");
     expect(marks(r.log)).toEqual([]);
     expect(wakes(r.log)).toEqual([]);
+  });
+
+  it("an unreadable live version is written as such and never changes the exit code", () => {
+    const a = go({ failTargets: ["provisioner"] });
+    const b = go({ failTargets: ["provisioner"], failWorkerTag: true });
+    expect(b.code).toBe(a.code);
+    expect(b.code).not.toBe(0);
+    expect(b.versions).toContain("provisioner: failed; live unreadable");
+    expect(b.versions).toContain("dispatch: not started; live unreadable");
+    expect(b.versions).toContain(`platform-db: ${TAG}`);
   });
 
   it("a failing zones step stops before the scheduler and the final step", () => {
@@ -462,8 +483,10 @@ describe("deploy-env.sh", () => {
     expect(targetsRun(r.log)).not.toContain("scheduler");
     expect(marks(r.log)).toEqual([]);
     expect(wakes(r.log)).toEqual([]);
-    expect(r.versions).toContain("zones failed");
-    expect(r.versions).toContain("scheduler not started");
+    expect(r.versions).toContain("zones: failed");
+    expect(r.versions).toContain(`scheduler: not started; live ${TAG}`);
+    // A full deploy that fails still reports the token's end date.
+    expect(called(r.log, "deploy-token-expiry")).toHaveLength(1);
   });
 
   it("a failing scheduler leaves no mark and no wake", () => {
@@ -553,7 +576,7 @@ describe("deploy-env.sh", () => {
   describe("--preflight (prod, before red-line)", () => {
     const pre = (o: Opts = {}) => go({ ...o, args: ["--preflight"] });
 
-    it("passes, reads the databases and Stripe, and makes no non-GET call", () => {
+    it("passes, reads the databases and Stripe, and makes only read-only SQL and GET calls", () => {
       const r = pre();
       expect(r.code, r.err + r.out).toBe(0);
       expect(r.writes).toEqual([]);
@@ -593,7 +616,7 @@ describe("deploy-env.sh", () => {
       expect(r.writes).toEqual([]);
     });
 
-    it("(a) fails on a platform tracker row the commit lacks, with zero non-GET calls", () => {
+    it("(a) fails on a platform tracker row the commit lacks, with read-only SQL and no write call", () => {
       const r = pre({
         platformTracker: [
           ...rows(platformPins),
@@ -603,9 +626,11 @@ describe("deploy-env.sh", () => {
       expect(r.code).not.toBe(0);
       expect(r.err).toContain("9999_newer.sql, which is not pinned");
       expect(r.writes).toEqual([]);
+      // A failed preflight never reaches the expiry helper (it can open an issue).
+      expect(called(r.log, "deploy-token-expiry")).toEqual([]);
     });
 
-    it("(a) fails on a billing tracker row the commit lacks, with zero non-GET calls", () => {
+    it("(a) fails on a billing tracker row the commit lacks, with read-only SQL and no write call", () => {
       const r = pre({
         billingTracker: [
           ...rows(billingPins),
@@ -635,7 +660,7 @@ describe("deploy-env.sh", () => {
       "STRIPE_SECRET_KEY",
       "STRIPE_WEBHOOK_SECRET",
     ]) {
-      it(`(b) fails naming ${name} when it is missing, with zero non-GET calls`, () => {
+      it(`(b) fails naming ${name} when it is missing, with read-only SQL and no write call`, () => {
         const r = pre({ env_: { [name]: undefined } });
         expect(r.code).not.toBe(0);
         expect(r.err).toContain(name);
@@ -677,11 +702,12 @@ describe("deploy-env.sh", () => {
       expect(b.err).toContain("STRIPE_SECRET_KEY");
     });
 
-    it("(c) fails on a test-mode price, naming the variable, with zero non-GET calls", () => {
+    it("(c) fails on a test-mode price, naming the variable, with read-only SQL and no write call", () => {
       const r = pre({ priceMode: "test" });
       expect(r.code).not.toBe(0);
       expect(r.err).toContain("STRIPE_PRICE_TEAM: the price is not live mode");
       expect(r.writes).toEqual([]);
+      expect(called(r.log, "deploy-token-expiry")).toEqual([]);
       clean(r);
     });
 
@@ -750,7 +776,9 @@ describe("deploy-env.sh", () => {
         const r = drill("start", attempt);
         expect(r.code).not.toBe(0);
         expect(r.all).toContain("drill fault");
-        expect(r.log).toEqual([]);
+        // Nothing ran; only the exit's read of what is live (no write).
+        expect(r.log.filter((l) => !l.startsWith("worker-tag "))).toEqual([]);
+        expect(r.writes).toEqual([]);
       });
     }
     for (const attempt of ["3", "4", "10"]) {
@@ -767,26 +795,69 @@ describe("deploy-env.sh", () => {
       expect(r.all).not.toContain("drill fault");
     });
 
-    for (const attempt of ["1", "2"]) {
-      it(`deploy:3 stops after the third target on attempt ${attempt}: no later step, no mark`, () => {
-        const r = drill("deploy:3", attempt);
-        expect(r.code).not.toBe(0);
-        expect(r.all).toContain("drill fault");
-        // The third finished target is the last the wave deploy waits for.
-        const done = (r.versions ?? []).filter((l) => l.endsWith(` ${TAG}`));
-        expect(done.length).toBeGreaterThanOrEqual(3);
-        // Targets that needed more than three finished ones never started.
-        expect(targetsRun(r.log)).not.toContain("dispatch");
-        expect(targetsRun(r.log)).not.toContain("scheduler");
-        expect(r.versions).toContain("dispatch not started");
-        expect(r.versions).toContain("scheduler not started");
-        expect(called(r.log, "zones ")).toEqual([]);
-        expect(r.log.some((l) => l.includes("/workers/scripts/"))).toBe(false);
-        expect(marks(r.log)).toEqual([]);
-        expect(wakes(r.log)).toEqual([]);
-        expect(called(r.log, "fleet-wake-capable")).toEqual([]);
-      });
+    // The Workers that deploy in order of readiness: auth-broker,
+    // directory-broker, billing and inventory need only platform-db; the
+    // provisioner needs billing; provisioning needs the provisioner.
+    const WAVE_WORKERS = [
+      "auth-broker",
+      "directory-broker",
+      "billing",
+      "provisioner",
+      "provisioning",
+      "dispatch",
+      "inventory",
+    ];
+    for (const [n, want] of [
+      [1, ["auth-broker"]],
+      [3, ["auth-broker", "directory-broker", "billing"]],
+      [
+        5,
+        [
+          "auth-broker",
+          "directory-broker",
+          "billing",
+          "inventory",
+          "provisioner",
+        ],
+      ],
+    ] as const) {
+      for (const attempt of ["1", "2"]) {
+        it(`deploy:${n} on attempt ${attempt}: exactly ${n} Workers finish, no later step, no mark`, () => {
+          const r = drill(`deploy:${n}`, attempt);
+          expect(r.code).not.toBe(0);
+          expect(r.all).toContain("drill fault");
+          // No Worker starts once N have started, so exactly N ran.
+          const ran = targetsRun(r.log).filter((t) => WAVE_WORKERS.includes(t));
+          expect([...ran].sort()).toEqual([...want].sort());
+          const done = (r.versions ?? [])
+            .filter((l) => l.endsWith(`: ${TAG}`))
+            .map((l) => l.split(":")[0] as string)
+            .filter((t) => WAVE_WORKERS.includes(t));
+          expect([...done].sort()).toEqual([...want].sort());
+          // The other Workers did not start, and say what is live.
+          for (const t of WAVE_WORKERS.filter(
+            (w) => !want.includes(w as never),
+          ))
+            expect(r.versions).toContain(
+              `${t}: not started; live ${t === "billing" ? "unreadable" : TAG}`,
+            );
+          expect(r.versions).toContain(`scheduler: not started; live ${TAG}`);
+          expect(called(r.log, "zones ")).toEqual([]);
+          expect(targetsRun(r.log)).not.toContain("scheduler");
+          expect(marks(r.log)).toEqual([]);
+          expect(wakes(r.log)).toEqual([]);
+          expect(called(r.log, "fleet-wake-capable")).toEqual([]);
+        });
+      }
     }
+    it("deploy:8 fails after the scheduler, before the final check", () => {
+      const r = drill("deploy:8", "1");
+      expect(r.code).not.toBe(0);
+      expect(r.all).toContain("drill fault");
+      expect(targetsRun(r.log)).toContain("scheduler");
+      expect(marks(r.log)).toEqual([]);
+      expect(wakes(r.log)).toEqual([]);
+    });
     it("deploy:3 does not fire on attempt 3", () => {
       const r = drill("deploy:3", "3");
       expect(r.code, r.err).toBe(0);

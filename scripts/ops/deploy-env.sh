@@ -19,8 +19,10 @@
 # --preflight (prod, beside the red-line, before any write): prepare, then the
 # database trackers (platform_migrations and billing_migrations must be a
 # prefix of this commit's pinned files; pending additive files pass) and, on
-# prod with billing, the Stripe prices' livemode. Nothing else runs; every call
-# is a read.
+# prod with billing, the Stripe prices' livemode. Nothing else runs, on any exit
+# path: no deploy, no mark, no wake, no token-expiry issue. D1 reads are SQL
+# SELECTs sent as HTTP POST to /query, so "read-only" means read-only SQL plus
+# GETs; the tests count any non-SELECT SQL and any other non-GET call as a write.
 #
 # Inputs (the secrets are marked; a missing one is refused by name, never value):
 #   TARGETS                         the whole release, with or without billing
@@ -38,13 +40,22 @@
 #                                   alone sees them
 #   GITHUB_REPOSITORY, GITHUB_REPOSITORY_ID   the runner's own
 #   GH_TOKEN                        for the token-expiry issue
-#   WORKER_VERSIONS_FILE            optional: one line per target, "<target>
+#   WORKER_VERSIONS_FILE            optional: one line per target, "<target>:
 #                                   <tag|failed|not started>", kept current and
-#                                   written on any exit
+#                                   written on any exit. A Worker that failed or
+#                                   did not start also gets "; live <tag>" (read
+#                                   with scripts/ci/worker-tag.sh) or "; live
+#                                   unreadable"; a failed read never changes the
+#                                   exit code
 #   DRILL_FAULT                     staging only (refused elsewhere): "start"
-#                                   fails before any call, "deploy:N" right
-#                                   after the Nth target of the wave deploy
-#                                   finishes. Only on GITHUB_RUN_ATTEMPT 1 or 2.
+#                                   fails before any call. "deploy:N" (1 to 8)
+#                                   counts Workers only (auth-broker,
+#                                   directory-broker, billing, provisioner,
+#                                   provisioning, dispatch, inventory, then the
+#                                   scheduler as the 8th): no Worker starts once
+#                                   N have started, and the run fails once
+#                                   exactly N have finished. Only on
+#                                   GITHUB_RUN_ATTEMPT 1 or 2.
 #   DEPLOY_ENV_OVERRIDE             tests only: a tree whose files stand in, one
 #                                   by one, for this one's (same relative path)
 # Waits are the called scripts' own (PLATFORM_TAGS_*, WAKE_*, CF_RETRY_SLEEP).
@@ -69,7 +80,7 @@ esac
 DRILL=""
 if [ -n "${DRILL_FAULT:-}" ]; then
   [ "$ENV_NAME" = staging ] || { echo "DRILL_FAULT is set and the env is $ENV_NAME; a drill runs on staging only; refusing" >&2; exit 2; }
-  [[ "$DRILL_FAULT" =~ ^(start|deploy:[1-9][0-9]?)$ ]] || { echo "DRILL_FAULT must be start or deploy:N; refusing" >&2; exit 2; }
+  [[ "$DRILL_FAULT" =~ ^(start|deploy:[1-8])$ ]] || { echo "DRILL_FAULT must be start or deploy:N; refusing" >&2; exit 2; }
   case "${GITHUB_RUN_ATTEMPT:-}" in 1 | 2) DRILL="$DRILL_FAULT" ;; esac
 fi
 
@@ -82,6 +93,21 @@ path() {
   else
     echo "$ROOT/$1"
   fi
+}
+# The Workers the drill counts (deploy-waves.sh's targets that deploy a Worker).
+WORKERS=" auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler "
+is_worker() { case "$WORKERS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# live_of <target>: "; live vX.Y.Z" or "; live unreadable" for a Worker, else
+# nothing. Read-only, and never fails.
+live_of() {
+  local v
+  is_worker "$1" || return 0
+  if v="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$1" 2> /dev/null)" && [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "; live $v"
+  else
+    echo "; live unreadable"
+  fi
+  return 0
 }
 NODE_TS=(node --experimental-strip-types --no-warnings)
 
@@ -103,7 +129,10 @@ write_results() {
       v="${RES[$t]}"
       # A target still running when the script ends did not finish.
       [ "${1:-}" != final ] || [ "$v" != running ] || v=failed
-      echo "$t $v"
+      if [ "${1:-}" = final ] && { [ "$v" = failed ] || [ "$v" = "not started" ]; }; then
+        v="$v$(live_of "$t" || true)"
+      fi
+      echo "$t: $v"
     done
   } > "$WORKER_VERSIONS_FILE.tmp" && mv "$WORKER_VERSIONS_FILE.tmp" "$WORKER_VERSIONS_FILE"
 }
@@ -133,7 +162,8 @@ on_exit() {
   dump_logs || true
   write_results final || true
   # The token's end date, also after a failed run (not a cancelled or killed one).
-  if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ -n "$IDENTITY_OK" ] && [ -z "$DONE" ]; then
+  # Never in a preflight: the helper can open an issue.
+  if [ "$PREFLIGHT" = 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && [ -n "$IDENTITY_OK" ] && [ -z "$DONE" ]; then
     bash "$(path scripts/ci/deploy-token-expiry.sh)" "$ENV_NAME" || true
   fi
   rm -rf "$WORK"
@@ -248,7 +278,9 @@ step() {
 # runs first, beside platform-db and provision-token: every target that
 # bundles workspace code waits for it.
 wave_deploy() {
-  local T=() N=() S=() B=() t rest i go ns n running=0 failed="" left="" rc finished=0 drilled=""
+  local T=() N=() S=() B=() t rest i go ns n running=0 failed="" left="" rc finished=0 drilled="" started=0 cap=""
+  # The drill: no Worker starts once N have started, so exactly N finish.
+  case "$DRILL" in deploy:*) cap="${DRILL#deploy:}" ;; esac
   # A finished target writes "<target> <exit code>" to this fifo; the loop
   # below blocks on it (no polling).
   mkfifo "$LOGS/done"
@@ -287,6 +319,7 @@ wave_deploy() {
     if [ -z "$failed" ]; then
       for i in "${!T[@]}"; do
         [ -z "${S[$i]}" ] || continue
+        if [ -n "$cap" ] && is_worker "${T[$i]}" && [ "$started" -ge "$cap" ]; then continue; fi
         go=1
         read -ra ns <<< "${N[$i]}"
         for n in ${ns[@]+"${ns[@]}"}; do
@@ -295,6 +328,7 @@ wave_deploy() {
         [ -n "$go" ] || continue
         start "$i"
         running=$((running + 1))
+        ! is_worker "${T[$i]}" || started=$((started + 1))
       done
       write_results
     fi
@@ -313,10 +347,10 @@ wave_deploy() {
         export PROVISIONING_BUILT=1
       else
         RES[$t]="$DEPLOY_TAG"
-        finished=$((finished + 1))
-        # The drill: stop right after the Nth target finishes.
-        if [ -z "$drilled" ] && [ "$DRILL" = "deploy:$finished" ]; then
-          echo "::error::drill fault: $DRILL_FAULT fired after $t (the $finished. target finished); nothing new starts"
+        ! is_worker "$t" || finished=$((finished + 1))
+        # The drill: fail once exactly N Workers have finished.
+        if is_worker "$t" && [ -z "$drilled" ] && [ "$DRILL" = "deploy:$finished" ]; then
+          echo "::error::drill fault: $DRILL_FAULT fired after $t (Worker $finished finished); nothing new starts"
           drilled=1
           failed="$failed drill-fault"
         fi
@@ -358,6 +392,11 @@ promote() {
   # every other target, the zones included, has succeeded.
   step scheduler env FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE" \
     bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" scheduler
+  # The drill's 8th Worker is the scheduler: fail before the final check.
+  if [ "$DRILL" = deploy:8 ]; then
+    echo "::error::drill fault: $DRILL_FAULT fired after scheduler (Worker 8 finished)"
+    return 1
+  fi
   final_check
 }
 
