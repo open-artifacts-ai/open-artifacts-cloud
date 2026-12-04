@@ -644,7 +644,7 @@ read_rollback_targets() {
 # Each rollback is read back by rollback-worker.sh. One that can't be is said
 # loudly with every Worker's live release, and the rest are still rolled back.
 rollback_promoted() {
-  local list=() i w p found prev out rc tag bad=() skipped=() live
+  local list=() i w p found prev out rc tag bad=() skipped=() unreadable=() live
   [ -z "$FAILED_APP" ] || list+=("$FAILED_APP")
   # Every Worker that runs this release's tag, not only this attempt's
   # promotes: one promoted in attempt 1 is rolled back too. In reverse promote
@@ -661,7 +661,8 @@ rollback_promoted() {
     elif live="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$w" 2> /dev/null)" && [[ "$live" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       [ "$live" != "$DEPLOY_TAG" ] || list+=("$w")
     else
-      echo "$w: live release unreadable; not rolled back (left as is)"
+      echo "$w: live release unreadable; left as is"
+      unreadable+=("$w")
     fi
   done
   echo "rolling back, in reverse order: ${list[*]:-nothing}"
@@ -687,12 +688,13 @@ rollback_promoted() {
     fi
     write_results
   done
-  if [ "${#skipped[@]}" -gt 0 ] || [ "${#bad[@]}" -gt 0 ]; then
+  if [ "${#skipped[@]}" -gt 0 ] || [ "${#bad[@]}" -gt 0 ] || [ "${#unreadable[@]}" -gt 0 ]; then
     [ "${#bad[@]}" -eq 0 ] || echo "::error::ROLLBACK FAILED for: ${bad[*]}"
     local msg="ROLLBACK INCOMPLETE on $ENV_NAME $DEPLOY_TAG. Left as is (no rollback was made, or it failed):"
     for w in ${skipped[@]+"${skipped[@]}"} ${bad[@]+"${bad[@]}"}; do
       msg+=$'\n'"  $w: $(live_of "$w" | sed 's/^; //')"
     done
+    for w in ${unreadable[@]+"${unreadable[@]}"}; do msg+=$'\n'"  $w: live release unreadable; left as is"; done
     msg+=$'\n'"What every other Worker of this attempt runs now:"
     for w in ${list[@]+"${list[@]}"}; do msg+=$'\n'"  $w: $(live_of "$w" | sed 's/^; //')"; done
     echo "::error::$msg"

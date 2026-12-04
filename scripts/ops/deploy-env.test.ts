@@ -214,6 +214,7 @@ exec bash "$REAL_ROOT/scripts/ci/fleet-wake-capable.sh" "$@"
   "scripts/ci/worker-tag.sh": `#!/usr/bin/env bash
 echo "worker-tag $*" >> "$STUB_LOG"
 [ ! -f "$STATE/fail-worker-tag" ] || exit 1
+[ ! -f "$STATE/fail-worker-tag-$2" ] || exit 1
 exec bash "$REAL_ROOT/scripts/ci/worker-tag.sh" "$@"
 `,
   "scripts/ops/hosted-zones.sh": ci(
@@ -311,6 +312,8 @@ interface Opts {
   failTargets?: string[];
   failZones?: boolean;
   failWorkerTag?: boolean;
+  /** Workers whose live tag can't be read. */
+  failWorkerTagFor?: string[];
   /** Workers whose promote fails. */
   failPromote?: string[];
   /** Workers whose rollback fails. */
@@ -351,6 +354,7 @@ const go = (o: Opts = {}) => {
   if (o.notCapable) put("not-capable", "");
   if (o.failZones) put("fail-zones", "");
   if (o.failWorkerTag) put("fail-worker-tag", "");
+  for (const w of o.failWorkerTagFor ?? []) put(`fail-worker-tag-${w}`, "");
   for (const [w, t] of Object.entries(o.tags ?? {}))
     put(`tag-oa-${env === "prod" ? "p" : "s"}-${w}`, t);
   for (const t of o.failTargets ?? []) put(`fail-target-${t}`, "");
@@ -1006,6 +1010,34 @@ describe("deploy-env.sh", () => {
         expect(t).toContain("ROLLBACK INCOMPLETE");
         expect(t).toMatch(/billing[^\n]*live/);
         expect(t).toMatch(/inventory[^\n]*live/);
+      }
+      expect(r.all).not.toContain("promotes were rolled back");
+    });
+
+    it("a Worker whose live tag can't be read is left as is and makes the rollback INCOMPLETE, named, in the log and the step summary", () => {
+      const summary = join(
+        mkdtempSync(join(tmpdir(), "oa-summary-")),
+        "summary.md",
+      );
+      // Attempt 1 promoted through inventory; attempt 2 promotes two Workers
+      // and fails at billing. Inventory's live tag can't be read.
+      const r = recover({
+        failPromote: ["billing"],
+        tags: { inventory: TAG },
+        failWorkerTagFor: ["inventory"],
+        env_: { GITHUB_RUN_ATTEMPT: "2", GITHUB_STEP_SUMMARY: summary },
+      });
+      expect(r.code).toBe(1);
+      // No write for inventory; the known Workers are still rolled back.
+      expect(rolledBack(r.log)).toEqual([
+        "billing",
+        "directory-broker",
+        "auth-broker",
+      ]);
+      const text = readFileSync(summary, "utf8");
+      for (const t of [r.all, text]) {
+        expect(t).toContain("ROLLBACK INCOMPLETE");
+        expect(t).toContain("inventory: live release unreadable; left as is");
       }
       expect(r.all).not.toContain("promotes were rolled back");
     });
