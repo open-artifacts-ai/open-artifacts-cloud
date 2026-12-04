@@ -1,0 +1,62 @@
+# The release rehearsal (cloud #727, after cloud #725): a release runs main's
+# database scripts and locks on an older tag's files, so a pull request that
+# changes them first meets that pairing in production. This runs the pairing
+# on the pull request: the PR's scripts and locks against (a) the newest
+# release tag (what the next release deploys) and (b) the tag prod runs (the
+# newest successful cloud-release-prod run's), from a local SQLite that holds
+# what prod's tag built (scripts/ci/release-rehearsal.ts). Pull requests only,
+# path-filtered, beside the rest of CI. No Cloudflare call, no secret: the
+# token only reads this repo's releases and runs.
+name: release-rehearsal
+
+on:
+  pull_request:
+    paths:
+      - "scripts/ops/**"
+      - "scripts/ci/release-rehearsal.ts"
+      - "apps/billing/migrations/**"
+      - "apps/billing/migration-lock.json"
+      - "apps/platform-db/migrations/**"
+      - "apps/platform-db/migration-lock.json"
+      - ".github/workflows/cloud-release-*.yml"
+      - ".github/workflows/deploy-hosted-platform.yml"
+      - ".github/workflows/release-rehearsal.yml"
+
+permissions: {}
+
+concurrency:
+  group: release-rehearsal-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Find the next and prod tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          next="$(gh release view -R "$REPO" --json tagName --jq .tagName)"
+          prod="$(gh run list -R "$REPO" --workflow cloud-release-prod.yml --status success --limit 30 --json displayTitle --jq '.[].displayTitle' \
+            | node --experimental-strip-types --no-warnings scripts/ci/release-rehearsal.ts prod-tag)"
+          echo "next=$next prod=$prod"
+          git fetch --no-tags --depth=1 origin "refs/tags/$next:refs/tags/$next" "refs/tags/$prod:refs/tags/$prod"
+          { echo "next=$next"; echo "prod=$prod"; } >> "$GITHUB_OUTPUT"
+      - name: Rehearse the release's database steps
+        env:
+          NEXT: ${{ steps.tags.outputs.next }}
+          PROD: ${{ steps.tags.outputs.prod }}
+        run: node --experimental-strip-types --no-warnings scripts/ci/release-rehearsal.ts --prod "$PROD" --tag "$NEXT" --tag "$PROD"
