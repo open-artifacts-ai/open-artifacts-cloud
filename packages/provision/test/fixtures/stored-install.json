@@ -125,6 +125,11 @@
         "type": "plain_text"
       },
       {
+        "name": "PAGE_CHAT",
+        "text": "on",
+        "type": "plain_text"
+      },
+      {
         "name": "BROWSER",
         "type": "browser"
       },

@@ -1111,3 +1111,76 @@ describe("DOCS_PREVIEW var (staging only)", () => {
       ).toBe(false);
   });
 });
+
+// open-artifacts#3910: PAGE_CHAT is platform-rendered on staging and test-hook
+// installs, omitted on prod non-test installs, and refused from callers.
+describe("PAGE_CHAT var (staging and test-hook installs only)", () => {
+  const binding = (
+    i: Partial<InstallMetaInput> = {},
+    r: Partial<ResourceMetaInput> = {},
+  ) =>
+    userWorkerMetadata(inst(i), res(r)).bindings.find(
+      (b) => b.name === "PAGE_CHAT",
+    );
+
+  it("staging install gets PAGE_CHAT=on on create and update", () => {
+    for (const mode of ["create", "update"] as const)
+      expect(binding({}, { env: "staging", mode })).toEqual({
+        type: "plain_text",
+        name: "PAGE_CHAT",
+        text: "on",
+      });
+  });
+
+  it("staging test-hook install gets PAGE_CHAT=on on create and update", () => {
+    for (const mode of ["create", "update"] as const)
+      expect(
+        binding(
+          { testHooks: true },
+          {
+            env: "staging",
+            mode,
+            secrets:
+              mode === "create"
+                ? {
+                    SESSION_SECRET: "s",
+                    CONTENT_SIGNING_KEY: "c",
+                    TEST_HOOK_KEY: "k".repeat(32),
+                  }
+                : {},
+          },
+        ),
+      ).toEqual({
+        type: "plain_text",
+        name: "PAGE_CHAT",
+        text: "on",
+      });
+  });
+
+  it("prod non-test install has no PAGE_CHAT binding on create or update", () => {
+    for (const mode of ["create", "update"] as const)
+      expect(binding({}, { env: "prod", mode })).toBeUndefined();
+  });
+
+  it("prod refuses testHooks", () => {
+    expect(() =>
+      userWorkerMetadata(inst({ testHooks: true }), res({ env: "prod" })),
+    ).toThrow(/test hooks are not allowed in prod/);
+  });
+
+  it("caller-passed PAGE_CHAT is refused on prod and staging", () => {
+    expect(HOSTED_ADDED).toContain("PAGE_CHAT");
+    for (const env of ["prod", "staging"] as const)
+      for (const v of ["on", "off", "1", ""])
+        expect(() =>
+          userWorkerMetadata(inst({ vars: { PAGE_CHAT: v } }), res({ env })),
+        ).toThrow(/unknown var "PAGE_CHAT"/);
+  });
+
+  it("prod refuses PAGE_CHAT from the release template's vars too", () => {
+    const t = { ...tpl, vars: { ...tpl.vars, PAGE_CHAT: "on" } };
+    expect(() =>
+      userWorkerMetadata(inst(), res({ env: "prod", template: t })),
+    ).toThrow(/PAGE_CHAT is staging only/);
+  });
+});
