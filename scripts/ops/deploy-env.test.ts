@@ -278,9 +278,18 @@ const go = (o: Opts = {}) => {
     DRILL_FAULT: "",
     ...o.env_,
   };
-  const envv = Object.fromEntries(
-    Object.entries(base).filter(([, v]) => v !== undefined),
-  ) as Record<string, string>;
+  // An undefined value is set empty, never dropped: sb.run adds the runner's
+  // own env, and CI's GITHUB_RUN_ATTEMPT=1 must not reach the script.
+  // The runner's other GITHUB_* and RUNNER_* vars are blanked the same way
+  // unless a test sets them.
+  const envv = {
+    ...Object.fromEntries(
+      Object.keys(process.env)
+        .filter((k) => /^(GITHUB_|RUNNER_)/.test(k))
+        .map((k) => [k, ""]),
+    ),
+    ...Object.fromEntries(Object.entries(base).map(([k, v]) => [k, v ?? ""])),
+  } as Record<string, string>;
   const r = sb.run(["bash", SCRIPT, env, ...(o.args ?? [])], { env: envv });
   const log = sb.log();
   return {
