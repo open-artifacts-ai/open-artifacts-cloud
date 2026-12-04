@@ -111,4 +111,5 @@ for ((a = 1; a <= attempts; a++)); do
   [ "$a" -ge "$attempts" ] || sleep "$nap"
 done
 [ "$got" = "$target" ] || { echo "$w: after the rollback the newest deployment is $got, not 100% on $target" >&2; exit 1; }
+echo "$w rolled back to $target_tag: triggers (routes, crons) stay as the promote left them"
 echo "ROLLED_BACK_TO $target_tag $target"

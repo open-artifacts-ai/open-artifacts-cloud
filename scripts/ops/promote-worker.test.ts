@@ -258,6 +258,13 @@ describe("rollback-worker.sh", () => {
       );
       expect(r.log.filter((l) => l.startsWith("wrapper"))).toHaveLength(1);
       expect(r.out).toContain(`ROLLED_BACK_TO v1.2.2 ${OLD}`);
+      // The caveat, before the last line.
+      expect(r.out).toContain(
+        "triggers (routes, crons) stay as the promote left them",
+      );
+      expect(r.out.trim().split("\n").at(-1)).toBe(
+        `ROLLED_BACK_TO v1.2.2 ${OLD}`,
+      );
     });
 
     it("refuses a target whose tag is the release's own, or not vX.Y.Z, before the wrapper", () => {
