@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { reading } from "./gh-reading.ts";
 import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
-import { PIN_ONLY_STEP } from "./pin-only-step.ts";
+import { PIN_ONLY_STEP, pinOnlyReading } from "./pin-only-step.ts";
 import {
   BOT,
   commitOk,
@@ -489,23 +489,19 @@ function fullCiRun(
         why: `required job ${name} is ${job?.conclusion} in ${at}; ${left}`,
       };
   }
-  // The pin-only short path: its step ran (success or failed) means not a
+  // The pin-only short path (pin-only-step.ts, the one rule): ran means not a
   // full run; skipped means it did not; anything else is not known yet.
-  for (const j of jobs)
-    for (const st of j.steps ?? []) {
-      if (st.name !== PIN_ONLY_STEP) continue;
-      const sr = reading(st.status, st.conclusion);
-      if (sr === "skipped") continue;
-      if (sr === "unknown")
-        return {
-          kind: "unknown",
-          why: `job ${j.name}'s ${PIN_ONLY_STEP} step in ${at} is ${st.status}/${st.conclusion}: not known yet, read again later`,
-        };
-      return {
-        kind: "red",
-        why: `job ${j.name} in ${at} took the pin-only short path, not a full run; ${left}`,
-      };
-    }
+  const po = pinOnlyReading(jobs);
+  if (po.kind === "unknown")
+    return {
+      kind: "unknown",
+      why: `job ${po.job}'s ${PIN_ONLY_STEP} step in ${at} is ${po.status}/${po.conclusion}: not known yet, read again later`,
+    };
+  if (po.kind === "short")
+    return {
+      kind: "red",
+      why: `job ${po.job} in ${at} took the pin-only short path, not a full run; ${left}`,
+    };
   return { kind: "green" };
 }
 
