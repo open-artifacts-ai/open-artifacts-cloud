@@ -6,6 +6,7 @@ import {
   HOSTED_PUBLISH_WORKFLOW_REF,
   HOSTED_PUBLISH_WORKFLOW_REFS,
   main,
+  RELEASE_WORKFLOW_REF,
 } from "../src/cli.ts";
 import { PUB, SECURITY, signed, world } from "./world.ts";
 
@@ -256,6 +257,8 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
     HOSTED_PUBLISH_WORKFLOW_REF,
     CLOUD_STAGE_REF,
     CLOUD_PROD_REF,
+    RELEASE_WORKFLOW_REF,
+    "open-artifacts-ai/open-artifacts-cloud/.github/workflows/release.yml@refs/heads/feature",
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-backfill.yml@refs/heads/main",
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-publish.yml@refs/heads/feature",
     undefined,
@@ -323,7 +326,7 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
                   expect(w.fake.r2Log, why).toEqual([]);
                 }
               }
-        expect(allowed).toBe(cmd === "clean-partial" ? 1 : 2);
+        expect(allowed).toBe(cmd === "clean-partial" ? 1 : 3);
       });
     }
 
