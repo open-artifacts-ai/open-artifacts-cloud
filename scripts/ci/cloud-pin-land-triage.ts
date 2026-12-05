@@ -17,7 +17,8 @@ export const LAND_PREFIX = "pin-land/";
 export const DEFAULT_MAX_COMMITS = 25;
 export const MAX_COMMITS = 25;
 export const MAX_INLINE_TEXT_LENGTH = 120;
-export const MAX_BODY_LENGTH = 60_000;
+export const MAX_BODY_BYTES = 60_000;
+export const MAX_BODY_LENGTH = MAX_BODY_BYTES;
 export const TRIAGE_CONTEXT_ARTIFACT = "pin-land-triage";
 export const TRIAGE_CONTEXT_FILE = "pin-land-triage.json";
 
@@ -25,8 +26,6 @@ const TAG_RE = /^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 const LAND_BRANCH_RE = /^pin-land\/(v\d{1,6}\.\d{1,6}\.\d{1,6})$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const HTTPS_URL_RE = /^https:\/\/[^\s]+$/;
-const MAX_PRIOR_ATTEMPTS_TO_PROBE = 5;
-const MAX_STAGED_BRANCHES_TO_PROBE = 5;
 
 const TRUNCATION_NOTE =
   "\n\n_(Report truncated to fit GitHub issue body limit.)_";
@@ -47,6 +46,7 @@ export type FailedCiJob = {
 };
 
 export type PinLandTriageContext = {
+  runAttempt?: number;
   branch?: string;
   branchHeadSha?: string;
   ciRunId?: number;
@@ -139,6 +139,26 @@ export function parsePinRef(text: string): PinRef | undefined {
   return { ...(tag ? { tag } : {}), ...(sha ? { sha } : {}) };
 }
 
+/** Returns the attempt-scoped triage context artifact name. */
+export function triageContextArtifactName(attempt?: number): string {
+  const a = positiveInt(attempt);
+  return a !== undefined
+    ? `${TRIAGE_CONTEXT_ARTIFACT}-${a}`
+    : TRIAGE_CONTEXT_ARTIFACT;
+}
+
+/** Appends /attempts/<attempt> to a GitHub Actions run URL when attempt is known. */
+export function withRunAttemptUrl(baseUrl: string, attempt?: number): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  const a = positiveInt(attempt);
+  if (a === undefined) return trimmed;
+  if (/\/actions\/runs\/\d+\/attempts\/\d+$/.test(trimmed)) return trimmed;
+  if (/\/actions\/runs\/\d+$/.test(trimmed)) {
+    return `${trimmed}/attempts/${a}`;
+  }
+  return trimmed;
+}
+
 /** Parses optional JSON context recorded by the failed pin-land run. */
 export function parsePinLandTriageContext(
   text: string,
@@ -151,6 +171,7 @@ export function parsePinLandTriageContext(
   }
   if (!raw || typeof raw !== "object") return undefined;
   const obj = raw as Record<string, unknown>;
+  const runAttempt = positiveInt(obj.runAttempt);
   const branch =
     typeof obj.branch === "string" && LAND_BRANCH_RE.test(obj.branch)
       ? obj.branch
@@ -175,10 +196,18 @@ export function parsePinLandTriageContext(
     typeof obj.ciRunUrl === "string" && HTTPS_URL_RE.test(obj.ciRunUrl.trim())
       ? obj.ciRunUrl.trim()
       : undefined;
-  if (!branch && !branchHeadSha && !ciRunId && !ciRunAttempt && !ciRunUrl) {
+  if (
+    runAttempt === undefined &&
+    !branch &&
+    !branchHeadSha &&
+    !ciRunId &&
+    !ciRunAttempt &&
+    !ciRunUrl
+  ) {
     return undefined;
   }
   return {
+    ...(runAttempt !== undefined ? { runAttempt } : {}),
     ...(branch ? { branch } : {}),
     ...(branchHeadSha ? { branchHeadSha } : {}),
     ...(ciRunId !== undefined ? { ciRunId } : {}),
@@ -304,7 +333,7 @@ function truncateText(text: string, maxLen: number): string {
 /**
  * Sanitizes untrusted strings into bounded, single-line literal Markdown text:
  * collapses newlines/tabs/control chars to spaces, caps length, neutralizes
- * @mentions with a zero-width space, and escapes Markdown syntax characters.
+ * @mentions and bare URLs with zero-width spaces, and escapes Markdown syntax.
  */
 export function sanitizeInlineText(
   raw: string,
@@ -313,7 +342,11 @@ export function sanitizeInlineText(
   const collapsed = collapseSingleLine(raw);
   if (!collapsed) return "unknown";
   const bounded = truncateText(collapsed, maxLen);
-  return bounded.replace(/@/g, "@\u200b").replace(/([\\`*_[\]<>~|#])/g, "\\$1");
+  return bounded
+    .replace(/@/g, "@\u200b")
+    .replace(/(https?):\/\//gi, "$1:\u200b//")
+    .replace(/\b(www)\./gi, "$1\u200b.")
+    .replace(/([\\`*_[\]<>~|#])/g, "\\$1");
 }
 
 /**
@@ -340,31 +373,29 @@ export function formatReproCommand(
   const safeBranch = branch && LAND_BRANCH_RE.test(branch) ? branch : undefined;
   const safeTag = tag && TAG_RE.test(tag) ? tag : undefined;
   const safeSha = sha && SHA_RE.test(sha) ? sha : undefined;
-  const checkoutTarget = safeSha ?? "FETCH_HEAD";
-  if (safeBranch && safeTag) {
-    return [
+  const lines: string[] = [];
+  if (safeSha) {
+    lines.push(
+      `git fetch origin ${safeSha}`,
+      `git checkout --detach ${safeSha}`,
+    );
+  } else if (safeBranch) {
+    lines.push(
       `git fetch origin ${safeBranch}`,
-      `git checkout --detach ${checkoutTarget}`,
-      `git -C "\${OA_PUBLIC_REPO:-$HOME/code/open-artifacts}" fetch origin tag ${safeTag}`,
-      `scripts/dev-overlay.sh /tmp/oa-overlay-${safeTag}`,
-    ].join("\n");
-  }
-  if (safeBranch) {
-    return [
-      `git fetch origin ${safeBranch}`,
-      `git checkout --detach ${checkoutTarget}`,
-      "scripts/dev-overlay.sh /tmp/oa-overlay",
-    ].join("\n");
+      "git checkout --detach FETCH_HEAD",
+    );
+  } else if (!safeTag) {
+    lines.push("git fetch origin");
   }
   if (safeTag) {
-    return [
+    lines.push(
       `git -C "\${OA_PUBLIC_REPO:-$HOME/code/open-artifacts}" fetch origin tag ${safeTag}`,
       `scripts/dev-overlay.sh /tmp/oa-overlay-${safeTag}`,
-    ].join("\n");
+    );
+  } else {
+    lines.push("scripts/dev-overlay.sh /tmp/oa-overlay");
   }
-  return ["git fetch origin", "scripts/dev-overlay.sh /tmp/oa-overlay"].join(
-    "\n",
-  );
+  return lines.join("\n");
 }
 
 function formatPinEndpoint(pin?: PinRef): string {
@@ -482,10 +513,13 @@ export function formatPinLandTriageBody(input: FormatTriageInput): string {
   sections.push(`### Reproduce locally\n\`\`\`bash\n${repro}\n\`\`\``);
 
   let body = sections.join("\n\n");
-  if (body.length > MAX_BODY_LENGTH) {
+  if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
     const fenceClose = "\n```";
-    const budget = MAX_BODY_LENGTH - TRUNCATION_NOTE.length - fenceClose.length;
-    let prefix = body.slice(0, Math.max(0, budget)).trimEnd();
+    const budget =
+      MAX_BODY_BYTES -
+      Buffer.byteLength(TRUNCATION_NOTE, "utf8") -
+      Buffer.byteLength(fenceClose, "utf8");
+    let prefix = truncateUtf8Bytes(body, Math.max(0, budget)).trimEnd();
     const fenceCount = (prefix.match(/```/g) ?? []).length;
     if (fenceCount % 2 === 1) {
       prefix += fenceClose;
@@ -493,6 +527,20 @@ export function formatPinLandTriageBody(input: FormatTriageInput): string {
     body = `${prefix}${TRUNCATION_NOTE}`;
   }
   return body;
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return text.slice(0, end);
 }
 
 function shortError(e: unknown): string {
@@ -538,10 +586,9 @@ function fetchJobsForRunAttempt(
 }
 
 /**
- * Looks up the failing ci.yml push run & attempt on a staged branch/SHA.
- * Prefers a currently failing run; if all runs on this SHA are now green,
- * probes prior attempts of rerun runs so a later green rerun does not erase
- * the failed attempt's evidence.
+ * Looks up the currently failing newest ci.yml push run on a staged branch/SHA.
+ * Never reports a historical failed attempt whose later rerun passed, and never
+ * selects an older failed run when a newer run on the same SHA passed.
  */
 function lookupFailingCiRun(
   repo: string,
@@ -570,62 +617,33 @@ function lookupFailingCiRun(
           .sort((a, b) => Number(b.id) - Number(a.id))
       : [];
 
-    // 1. Prefer the newest run whose latest state is failed.
-    const failedRun = runs.find(
-      (r) => reading(r.status, r.conclusion) === "failed",
-    );
-    if (failedRun && typeof failedRun.id === "number") {
-      const ciRunUrl =
-        typeof failedRun.html_url === "string" && failedRun.html_url
-          ? failedRun.html_url
-          : undefined;
-      const attempt = positiveInt(failedRun.run_attempt);
+    const latestRun = runs[0];
+    if (
+      latestRun &&
+      typeof latestRun.id === "number" &&
+      reading(latestRun.status, latestRun.conclusion) === "failed"
+    ) {
+      const attempt = positiveInt(latestRun.run_attempt);
+      const rawUrl =
+        typeof latestRun.html_url === "string" && latestRun.html_url
+          ? latestRun.html_url
+          : `https://github.com/${repo}/actions/runs/${latestRun.id}`;
+      const ciRunUrl = withRunAttemptUrl(rawUrl, attempt);
       try {
         const failedCiJobs = extractFailedCiJobs(
-          fetchJobsForRunAttempt(repo, failedRun.id, attempt, exec),
+          fetchJobsForRunAttempt(repo, latestRun.id, attempt, exec),
         );
         return {
-          ...(ciRunUrl ? { ciRunUrl } : {}),
+          ciRunUrl,
           failedCiJobs,
           foundFailing: true,
         };
       } catch (e) {
         return {
-          ...(ciRunUrl ? { ciRunUrl } : {}),
+          ciRunUrl,
           ciJobsError: shortError(e),
           foundFailing: true,
         };
-      }
-    }
-
-    // 2. A failing run may have been rerun to green: probe prior attempts.
-    for (const r of runs) {
-      if (typeof r.id !== "number") continue;
-      const latestAttempt = positiveInt(r.run_attempt);
-      if (!latestAttempt || latestAttempt <= 1) continue;
-      const minAttempt = Math.max(
-        1,
-        latestAttempt - MAX_PRIOR_ATTEMPTS_TO_PROBE,
-      );
-      for (let attempt = latestAttempt - 1; attempt >= minAttempt; attempt--) {
-        try {
-          const failedCiJobs = extractFailedCiJobs(
-            fetchJobsForRunAttempt(repo, r.id, attempt, exec),
-          );
-          if (failedCiJobs.length > 0) {
-            const ciRunUrl =
-              typeof r.html_url === "string" && r.html_url
-                ? r.html_url
-                : undefined;
-            return {
-              ...(ciRunUrl ? { ciRunUrl } : {}),
-              failedCiJobs,
-              foundFailing: true,
-            };
-          }
-        } catch {
-          // Keep probing older attempts.
-        }
       }
     }
 
@@ -666,10 +684,9 @@ export function collectPinLandTriage(
   }
 
   // 2. Target staged pin-land/<tag> branch and its PUBLIC_PIN.
-  // Prefer the exact branch/SHA recorded by the failed pin-land run so a newer
-  // pin staged later cannot overwrite this failure's evidence.
+  // Only use the exact branch/SHA recorded by the failed pin-land run; never
+  // search unrelated current staged branches when context is missing.
   let selected: StagedBranch | undefined;
-  let cachedCi: CiLookupResult | undefined;
 
   const ctxBranch =
     opts.context?.branch && LAND_BRANCH_RE.test(opts.context.branch)
@@ -704,41 +721,6 @@ export function collectPinLandTriage(
         tag,
         ...(headSha ? { headSha } : {}),
       };
-    }
-  } else {
-    try {
-      const refsJson = JSON.parse(
-        gh(exec, [
-          "api",
-          `repos/${opts.repo}/git/matching-refs/heads/${LAND_PREFIX}`,
-        ]),
-      ) as unknown;
-      const staged = listStagedBranches(refsJson);
-      if (staged.length === 1) {
-        selected = staged[0];
-      } else if (staged.length > 1) {
-        // When multiple staged pins exist without explicit context, prefer the
-        // newest staged branch that actually has a failing CI run/attempt.
-        for (const candidate of staged.slice(0, MAX_STAGED_BRANCHES_TO_PROBE)) {
-          if (!candidate.headSha) continue;
-          const ci = lookupFailingCiRun(
-            opts.repo,
-            candidate.branch,
-            candidate.headSha,
-            exec,
-          );
-          if (ci.foundFailing) {
-            selected = candidate;
-            cachedCi = ci;
-            break;
-          }
-        }
-        if (!selected) {
-          selected = staged[0];
-        }
-      }
-    } catch {
-      // Fail open.
     }
   }
 
@@ -790,9 +772,10 @@ export function collectPinLandTriage(
   const ctxRunId = positiveInt(opts.context?.ciRunId);
   const ctxRunAttempt = positiveInt(opts.context?.ciRunAttempt);
   if (ctxRunId !== undefined) {
-    triage.ciRunUrl =
+    const baseUrl =
       opts.context?.ciRunUrl ??
       `https://github.com/${opts.repo}/actions/runs/${ctxRunId}`;
+    triage.ciRunUrl = withRunAttemptUrl(baseUrl, ctxRunAttempt);
     try {
       triage.failedCiJobs = extractFailedCiJobs(
         fetchJobsForRunAttempt(opts.repo, ctxRunId, ctxRunAttempt, exec),
@@ -800,10 +783,6 @@ export function collectPinLandTriage(
     } catch (e) {
       triage.ciJobsError = shortError(e);
     }
-  } else if (cachedCi) {
-    if (cachedCi.ciRunUrl) triage.ciRunUrl = cachedCi.ciRunUrl;
-    if (cachedCi.failedCiJobs) triage.failedCiJobs = cachedCi.failedCiJobs;
-    if (cachedCi.ciJobsError) triage.ciJobsError = cachedCi.ciJobsError;
   } else if (triage.branch && triage.branchHeadSha) {
     const ci = lookupFailingCiRun(
       opts.repo,

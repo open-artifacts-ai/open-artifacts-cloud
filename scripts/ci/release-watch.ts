@@ -20,6 +20,8 @@ import {
   parsePinLandTriageContext,
   TRIAGE_CONTEXT_ARTIFACT,
   TRIAGE_CONTEXT_FILE,
+  triageContextArtifactName,
+  withRunAttemptUrl,
 } from "./cloud-pin-land-triage.ts";
 import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
@@ -243,18 +245,22 @@ export function collect(
             `repos/${c.repo}/contents/PUBLIC_PIN?ref=${c.headSha}`,
           ]),
         ),
-    runUrl: c.runUrl,
+    runUrl: withRunAttemptUrl(c.runUrl, c.attempt),
     failedJobs: [],
   };
   const r = reading(c.status, c.conclusion);
   const failedRun = r === "failed" && c.conclusion !== "cancelled";
   if (!failedRun && !(pinRun && r === "success")) return out;
   const api = `repos/${c.repo}/actions/runs/${c.runId}`;
+  const validAttempt = Number.isInteger(c.attempt) && c.attempt >= 1;
+  const jobsPath = validAttempt
+    ? `${api}/attempts/${c.attempt}/jobs?per_page=100`
+    : `${api}/jobs?filter=latest&per_page=100`;
   let jobs: Job[];
   try {
     const jobsText = gh(exec, [
       "api",
-      `${api}/jobs?filter=latest&per_page=100`,
+      jobsPath,
       "--paginate",
       "--jq",
       "{jobs: .jobs}",
@@ -299,15 +305,31 @@ export function collect(
         const list = json<{
           artifacts?: { id: number; name: string; expired?: boolean }[];
         }>(gh(exec, ["api", `${api}/artifacts?per_page=100`]), "artifact list");
-        const ctxArt = Array.isArray(list.artifacts)
-          ? list.artifacts.find(
-              (x) => x.name === TRIAGE_CONTEXT_ARTIFACT && !x.expired,
-            )
-          : undefined;
+        const expectedName = triageContextArtifactName(c.attempt);
+        const artifacts = Array.isArray(list.artifacts) ? list.artifacts : [];
+        const scopedArt = artifacts.find(
+          (x) => x.name === expectedName && !x.expired,
+        );
+        const legacyArt =
+          !scopedArt && expectedName !== TRIAGE_CONTEXT_ARTIFACT
+            ? artifacts.find(
+                (x) => x.name === TRIAGE_CONTEXT_ARTIFACT && !x.expired,
+              )
+            : undefined;
+        const ctxArt = scopedArt ?? legacyArt;
         if (ctxArt) {
-          context = parsePinLandTriageContext(
+          const parsed = parsePinLandTriageContext(
             readArtifact(ctxArt.id, TRIAGE_CONTEXT_FILE),
           );
+          if (parsed) {
+            const matchesAttempt =
+              !validAttempt ||
+              (scopedArt !== undefined
+                ? parsed.runAttempt === undefined ||
+                  parsed.runAttempt === c.attempt
+                : parsed.runAttempt === c.attempt);
+            if (matchesAttempt) context = parsed;
+          }
         }
       } catch {
         // Triage context artifact is optional; fall back to API lookup.
@@ -407,8 +429,14 @@ export function main(argv: string[]): void {
   );
   const d = decide(input);
   process.stderr.write(`release-watch: ${d.action}: ${d.log}\n`);
+  const bodyFile = process.env.BODY_FILE;
+  if (bodyFile) {
+    writeFileSync(bodyFile, d.body, "utf8");
+  }
   const delim = `EOF_${Math.random().toString(36).slice(2)}`;
-  const text = `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\nbody<<${delim}\n${d.body}\n${delim}\n`;
+  const text = bodyFile
+    ? `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\n`
+    : `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\nbody<<${delim}\n${d.body}\n${delim}\n`;
   const file = process.env.GITHUB_OUTPUT;
   if (file) appendFileSync(file, text);
   else process.stdout.write(text);

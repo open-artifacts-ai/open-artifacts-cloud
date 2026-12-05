@@ -437,6 +437,7 @@ export type CiVerdict =
   | { kind: "unknown"; why: string };
 
 export type PinLandTriageContext = {
+  runAttempt?: number;
   branch: string;
   branchHeadSha?: string;
   ciRunId?: number;
@@ -845,7 +846,14 @@ function main(argv: string[]) {
       const triageOut = process.env.PIN_LAND_TRIAGE_OUT;
       if (triageOut && triageCtx) {
         try {
-          writeFileSync(triageOut, JSON.stringify(triageCtx));
+          const rawAttempt = Number(
+            process.env.PIN_LAND_RUN_ATTEMPT ?? process.env.GITHUB_RUN_ATTEMPT,
+          );
+          const payload: PinLandTriageContext =
+            Number.isInteger(rawAttempt) && rawAttempt >= 1
+              ? { ...triageCtx, runAttempt: rawAttempt }
+              : triageCtx;
+          writeFileSync(triageOut, JSON.stringify(payload));
         } catch {
           // Best-effort triage context; never mask the land error.
         }

@@ -1,6 +1,14 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 // The release watcher: one automatic rerun of failed jobs, one issue per tag.
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -263,7 +271,7 @@ describe("pin-bump and pin-land runs", () => {
     expect(decided.body).toContain(RUN);
     expect(decided.body).toContain("scripts/dev-overlay.sh");
   });
-  it("reads the pin-land-triage context artifact and queries that exact CI run attempt", () => {
+  it("reads the attempt-scoped pin-land-triage context artifact and queries that exact CI run attempt", () => {
     const calls: string[][] = [];
     const branchSha = "b".repeat(40);
     const oldPinSha = "1".repeat(40);
@@ -271,7 +279,7 @@ describe("pin-bump and pin-land runs", () => {
     const ex: Exec = (_c, args) => {
       calls.push(args);
       const url = args.join(" ");
-      if (url.includes("/actions/runs/42/jobs")) {
+      if (url.includes("/actions/runs/42/attempts/2/jobs")) {
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -293,7 +301,10 @@ describe("pin-bump and pin-land runs", () => {
         return {
           code: 0,
           stdout: JSON.stringify({
-            artifacts: [{ id: 77, name: "pin-land-triage", expired: false }],
+            artifacts: [
+              { id: 76, name: "pin-land-triage-1", expired: false },
+              { id: 77, name: "pin-land-triage-2", expired: false },
+            ],
           }),
           stderr: "",
         };
@@ -347,6 +358,7 @@ describe("pin-bump and pin-land runs", () => {
       expect(id).toBe(77);
       expect(file).toBe("pin-land-triage.json");
       return JSON.stringify({
+        runAttempt: 2,
         branch: "pin-land/v0.351.0",
         branchHeadSha: branchSha,
         ciRunId: 9000,
@@ -360,7 +372,7 @@ describe("pin-bump and pin-land runs", () => {
         runId: "42",
         status: "completed",
         conclusion: "failure",
-        attempt: 1,
+        attempt: 2,
         runName: "pin-land",
         workflow: "pin-land",
         runUrl: RUN,
@@ -369,15 +381,84 @@ describe("pin-bump and pin-land runs", () => {
       ex,
       readArt,
     );
+    expect(out.runUrl).toBe(`${RUN}/attempts/2`);
     expect(out.pinLandTriage?.branch).toBe("pin-land/v0.351.0");
     expect(out.pinLandTriage?.branchHeadSha).toBe(branchSha);
+    expect(out.pinLandTriage?.ciRunUrl).toBe(
+      "https://github.com/o/r/actions/runs/9000/attempts/1",
+    );
     expect(out.pinLandTriage?.failedCiJobs).toEqual([
       { name: "typecheck", failedStep: "Run tsc" },
     ]);
     expect(calls.flat().join(" ")).toContain(
+      "/actions/runs/42/attempts/2/jobs",
+    );
+    expect(calls.flat().join(" ")).toContain(
       "/actions/runs/9000/attempts/1/jobs",
     );
     expect(calls.flat().join(" ")).not.toContain("git/matching-refs");
+  });
+
+  it("ignores a triage context artifact whose runAttempt does not match the watched attempt", () => {
+    const ex: Exec = (_c, args) => {
+      const url = args.join(" ");
+      if (url.includes("/actions/runs/42/attempts/2/jobs")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              {
+                name: "land",
+                status: "completed",
+                conclusion: "failure",
+                steps: [
+                  { name: "Land", status: "completed", conclusion: "failure" },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (url.includes("/actions/runs/42/artifacts")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            artifacts: [{ id: 76, name: "pin-land-triage", expired: false }],
+          }),
+          stderr: "",
+        };
+      }
+      if (url.includes("contents/PUBLIC_PIN")) {
+        return {
+          code: 0,
+          stdout: `tag=v0.350.0\nsha=${"1".repeat(40)}\n`,
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected: ${url}` };
+    };
+    const out = collect(
+      {
+        repo: "o/r",
+        runId: "42",
+        status: "completed",
+        conclusion: "failure",
+        attempt: 2,
+        runName: "pin-land",
+        workflow: "pin-land",
+        runUrl: RUN,
+        headSha: "a".repeat(40),
+      },
+      ex,
+      () =>
+        JSON.stringify({
+          runAttempt: 1,
+          branch: "pin-land/v0.351.0",
+          branchHeadSha: "b".repeat(40),
+        }),
+    );
+    expect(out.pinLandTriage?.branch).toBeUndefined();
   });
 });
 
@@ -454,7 +535,10 @@ describe("collect", () => {
     expect(out.tag).toBe("v0.330.0");
     expect(calls.flat().join(" ")).toContain(`ref=${"a".repeat(40)}`);
     expect(calls.flat().join(" ")).toContain("vnd.github.raw+json");
-    expect(calls.flat().join(" ")).toContain("filter=latest");
+    expect(calls.flat().join(" ")).toContain(
+      "/actions/runs/42/attempts/1/jobs",
+    );
+    expect(out.runUrl).toBe(`${RUN}/attempts/1`);
   });
 
   it("leaves versions empty when no artifact exists", () => {
@@ -645,15 +729,139 @@ describe("release-watch.yml", () => {
     expect(step?.run).toContain("gh label create blocker");
   });
 
-  it("paginates open blocker issues beyond 100 and excludes pull requests when deduplicating", () => {
+  it("paginates open blocker issues via slurp piped to jq (never --slurp with --jq) and delivers body via --body-file", () => {
     const job = wf.jobs.issue;
     const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
     const run = step?.run ?? "";
     expect(run).toContain("gh api --paginate --slurp");
+    expect(run).toContain("| jq -r");
+    expect(run).not.toMatch(/gh api[^\n]*--slurp[^\n]*--jq/);
     expect(run).toContain("issues?state=open&labels=blocker&per_page=100");
     expect(run).toContain(".pull_request == null");
     expect(run).toContain(".title == env.TITLE");
     expect(run).not.toMatch(/gh issue list[^\n]*--limit 100/);
+    expect(step?.env?.BODY).toBeUndefined();
+    expect(step?.env?.BODY_FILE).toBeDefined();
+    expect(run).toContain('--body-file "$BODY_FILE"');
+    expect(run).not.toContain('--body "$BODY"');
+    expect(run).not.toContain('--comment "$BODY"');
+  });
+
+  it("executes the exact issue-step shell script against a strict gh stub that rejects --slurp with --jq", () => {
+    const job = wf.jobs.issue;
+    const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
+    const run = step?.run ?? "";
+    const dir = mkdtempSync(join(tmpdir(), "release-watch-shell-"));
+    try {
+      const logFile = join(dir, "gh.log");
+      const bodyFile = join(dir, "body.md");
+      writeFileSync(bodyFile, "pin-land failed body\nwith multiple lines\n");
+      const fakeGh = join(dir, "gh");
+      writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
+if [ "$1" = "api" ]; then
+  has_slurp=0
+  has_jq=0
+  for arg in "$@"; do
+    [ "$arg" = "--slurp" ] && has_slurp=1
+    [ "$arg" = "--jq" ] && has_jq=1
+  done
+  if [ "$has_slurp" -eq 1 ] && [ "$has_jq" -eq 1 ]; then
+    echo "cannot use --slurp with --jq" >&2
+    exit 1
+  fi
+  printf '%s' "$FAKE_GH_PAGES"
+  exit 0
+fi
+if [ "$1" = "label" ] && [ "$2" = "list" ]; then
+  printf 'blocker\\n'
+  exit 0
+fi
+exit 0
+`,
+      );
+      chmodSync(fakeGh, 0o755);
+
+      const pagesWithMatch = JSON.stringify([
+        [
+          {
+            number: 10,
+            title: "pin failed: pin-land",
+            pull_request: { url: "https://api.github.com/repos/o/r/pulls/10" },
+          },
+          { number: 11, title: "other issue" },
+        ],
+        [{ number: 42, title: "pin failed: pin-land" }],
+      ]);
+
+      // 1. Existing issue on page 2 -> comments via --body-file (skipping PR #10)
+      const r1 = spawnSync("bash", ["-c", run], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH ?? ""}`,
+          REPO: "o/r",
+          ACTION: "pinfailed",
+          TITLE: "pin failed: pin-land",
+          BODY_FILE: bodyFile,
+          FAKE_GH_LOG: logFile,
+          FAKE_GH_PAGES: pagesWithMatch,
+        },
+      });
+      expect(r1.status, r1.stderr).toBe(0);
+      const log1 = readFileSync(logFile, "utf8");
+      expect(log1).toContain(
+        `issue comment 42 --repo o/r --body-file ${bodyFile}`,
+      );
+
+      // 2. No matching issue -> creates via --body-file
+      writeFileSync(logFile, "");
+      const r2 = spawnSync("bash", ["-c", run], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH ?? ""}`,
+          REPO: "o/r",
+          ACTION: "pinfailed",
+          TITLE: "pin failed: pin-land",
+          BODY_FILE: bodyFile,
+          FAKE_GH_LOG: logFile,
+          FAKE_GH_PAGES: JSON.stringify([[]]),
+        },
+      });
+      expect(r2.status, r2.stderr).toBe(0);
+      const log2 = readFileSync(logFile, "utf8");
+      expect(log2).toContain(
+        `issue create --repo o/r --title pin failed: pin-land --label blocker --body-file ${bodyFile}`,
+      );
+
+      // 3. Close action -> comments via --body-file and closes issue #42
+      writeFileSync(logFile, "");
+      const r3 = spawnSync("bash", ["-c", run], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH ?? ""}`,
+          REPO: "o/r",
+          ACTION: "close",
+          TITLE: "pin failed: pin-land",
+          BODY_FILE: bodyFile,
+          FAKE_GH_LOG: logFile,
+          FAKE_GH_PAGES: pagesWithMatch,
+        },
+      });
+      expect(r3.status, r3.stderr).toBe(0);
+      const log3 = readFileSync(logFile, "utf8");
+      expect(log3).toContain(
+        `issue comment 42 --repo o/r --body-file ${bodyFile}`,
+      );
+      expect(log3).toContain("issue close 42 --repo o/r");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("has no sleep, pins every action by sha, and keeps event fields out of run text", () => {
