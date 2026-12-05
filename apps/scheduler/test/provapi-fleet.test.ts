@@ -1217,16 +1217,19 @@ describe("halts", () => {
         const f = fakes({ canary });
         await fleetDue(f.env, NOW, f.opts);
         const batch = await fleetJobs();
-        // #433: everything behind at once.
-        expect(batch.map((x) => x.install_id)).toEqual([m, ...peers]);
+        // #694: FLEET_CONCURRENCY of what is behind, oldest first.
+        expect(batch.map((x) => x.install_id)).toEqual(
+          [m, ...peers].slice(0, FLEET_CONCURRENCY),
+        );
         const j = batch.find((x) => x.install_id === m);
         await refuse(j?.id, NOW + MIN);
         const later = await on("0.92.0", { created: 8 });
         await ticks(f, NOW + 2 * MIN, NOW + 60 * MIN);
         expect(await marks()).toEqual([`fleet_halt:${TARGET}:${m}`]);
         const after = await fleetJobs();
-        expect(after).toHaveLength(3);
+        expect(after).toHaveLength(FLEET_CONCURRENCY);
         expect(after.some((x) => x.install_id === later)).toBe(false);
+        expect(after.some((x) => x.install_id === peers[1])).toBe(false);
         for (const x of after.filter((x) => x.install_id !== m))
           expect(x).toMatchObject({ status: "failed", error_code: "canceled" });
         const c = await fleetConditions(f.env, NOW + 60 * MIN);
@@ -2404,7 +2407,8 @@ describe("#433: no timers, leo with the rest", () => {
     await fleetDue(f.env, NOW, f.opts);
     expect(f.smokes).toHaveLength(1);
     expect(f.smokes[0]).toMatchObject({ installId: canary, version: TARGET });
-    expect(await queued()).toEqual([...old, leo]);
+    // cloud #694: FLEET_CONCURRENCY at a time, oldest first.
+    expect(await queued()).toEqual([...old, leo].slice(0, FLEET_CONCURRENCY));
     // The smoke ran once for the version: a passed smoke is never rerun.
     await fleetDue(f.env, NOW + 2 * MIN, f.opts);
     expect(f.smokes).toHaveLength(1);
@@ -2419,6 +2423,35 @@ describe("#433: no timers, leo with the rest", () => {
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect(await queued()).toEqual(ids.slice(0, FLEET_CONCURRENCY));
+  });
+
+  it("cloud #694: 10 behind, one pass queues FLEET_CONCURRENCY; the next group goes once the open ones have ended and are healthy; a canceled job holds no slot", async () => {
+    const canary = await on(TARGET, { created: 0 });
+    await soaked(canary);
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++)
+      ids.push(await on("0.92.0", { created: 1 + i }));
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await queued()).toEqual(ids.slice(0, FLEET_CONCURRENCY));
+    // A second pass with nothing finished queues nothing.
+    await fleetDue(f.env, NOW + MIN, f.opts);
+    expect(await queued()).toEqual(ids.slice(0, FLEET_CONCURRENCY));
+    // One ends (done) and is healthy: its peer is still open, and the watch
+    // holds the next group for the whole batch, so nothing more is queued.
+    const [a, b] = await fleetJobs();
+    await setVersion(ids[0] as string, TARGET);
+    await soaked(ids[0] as string);
+    await finish(a?.id, "done", NOW + 2 * MIN);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await queued()).toEqual([ids[1]]);
+    // The peer is canceled (not a failure of the release): it holds no slot,
+    // and the next pass queues the next FLEET_CONCURRENCY.
+    await finish(b?.id, "failed", NOW + 3 * MIN, "canceled");
+    await fleetDue(f.env, NOW + 3 * MIN, f.opts);
+    const open = await queued();
+    expect(open).toHaveLength(FLEET_CONCURRENCY);
+    expect(open).not.toContain(ids[0]);
   });
 
   it("a canary just upgraded whose probe fails asks again; the pass on the retry moves the rest, no halt", async () => {
@@ -2630,36 +2663,40 @@ describe("#433: no timers, leo with the rest", () => {
       await setVersion(canary, TARGET);
       await finish(c?.id, "done", CANARY_END);
       await deliver(CANARY_END);
-      // That one pass probed it, ran the smoke and queued every other
-      // install: no gap after the canary's job (measured: 4 min 19 s).
+      // That one pass probed it, ran the smoke and queued the first
+      // FLEET_CONCURRENCY of the rest (cloud #694): no gap after the canary.
       expect(f.smokes).toHaveLength(1);
-      const restJobs = (await fleetJobs()).filter(
-        (j) => j.install_id !== canary,
+      const others = () =>
+        fleetJobs().then((js) => js.filter((j) => j.install_id !== canary));
+      const first = await others();
+      expect(first.map((j) => j.install_id)).toEqual(
+        rest.slice(0, FLEET_CONCURRENCY),
       );
-      expect(restJobs.map((j) => j.install_id).sort()).toEqual(
-        [...rest].sort(),
-      );
-      expect(new Set(restJobs.map((j) => j.created_at))).toEqual(
+      expect(new Set(first.map((j) => j.created_at))).toEqual(
         new Set([CANARY_END]),
       );
-      // Each of the rest's ends is a message; only the last finds it done.
-      let lastEnd = 0;
-      for (const [i, j] of restJobs.entries()) {
-        lastEnd = CANARY_END + REST_JOB_MS + i * 100;
-        await setVersion(j.install_id as string, TARGET);
-        await finish(j.id, "done", lastEnd);
+      // Each end is a message that queues the next one; only the last finds
+      // the fleet done. Never more than FLEET_CONCURRENCY are open.
+      let lastEnd = CANARY_END;
+      let ended = 0;
+      while (ended < rest.length) {
+        const open = (await others()).filter((j) => j.status === "queued");
+        expect(open.length).toBeLessThanOrEqual(FLEET_CONCURRENCY);
+        const j = open[0];
+        lastEnd += REST_JOB_MS;
+        await setVersion(j?.install_id as string, TARGET);
+        await finish(j?.id, "done", lastEnd);
         await deliver(lastEnd);
-        if (i < restJobs.length - 1)
+        ended++;
+        if (ended < rest.length)
           expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([]);
       }
+      expect(await others()).toHaveLength(rest.length);
       // fleet_done at the last job's end (measured: 50.7 s after it).
       expect(await getState(db, `${FLEET_DONE_PREFIX}${TARGET}`)).toBe(lastEnd);
       // Nothing asked to come back, so nothing waited.
       expect(retried).toEqual([]);
-      // Wake to done: 2 min 33.9 s on the measured job times (83 s to the
-      // canary's end, 70 s for the rest, 0.9 s between their ends here),
-      // against the measured 7 min 42.7 s.
-      expect(lastEnd - WAKE_AT).toBe(153_900);
+      // Measured on the old all-at-once rollout: wake to done 7 min 42.7 s.
       expect(MEASURED_DONE - WAKE_AT).toBe(462_732);
       expect(await getState(db, FLEET_LEASE_KEY)).toBeNull();
       // A wake pass fits the queue's bound, under the lease.
