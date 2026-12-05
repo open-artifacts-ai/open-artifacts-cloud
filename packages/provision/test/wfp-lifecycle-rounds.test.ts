@@ -2,7 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { epochBumpSql } from "../src/metadata.js";
-import { platformNames, registryKey } from "../src/names.js";
+import {
+  HOSTED_DEFAULT_VARS,
+  platformNames,
+  registryKey,
+} from "../src/names.js";
 import { canonicalJson } from "../src/platform.js";
 import {
   BROKER_GOOGLE_CLIENT_ID,
@@ -38,6 +42,7 @@ vi.mock("@oa/shared", async (orig) =>
 );
 
 import {
+  BASE_TEMPLATE,
   CODES,
   callsTo,
   EMAILS,
@@ -1680,5 +1685,402 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
     const rb = keep(await p.rollback(inst.id));
     expect(rb).toMatchObject({ ok: true, rolledBack: true });
     expect(renderedEnv(s, inst.id).GOOGLE_CLIENT_ID).toBe(STAGING_CLIENT);
+  });
+});
+
+describe("validateHostedEnv across install variants", () => {
+  const OPTOUT_KEY = "optout-hash-key-0123456789abcdefghijklmnop";
+  const renderedEnv = (s: S, id: string): Record<string, unknown> => {
+    const sc = s.scriptOf(id);
+    const env: Record<string, unknown> = {};
+    for (const b of (sc?.metadata.bindings ?? []) as {
+      name: string;
+      type: string;
+      text?: string;
+    }[]) {
+      if (b.type === "plain_text" || b.type === "secret_text") {
+        env[b.name] = b.text;
+      } else {
+        // Preserve every real uploaded resource binding (d1, r2_bucket,
+        // kv_namespace, durable_object_namespace, ratelimit, browser,
+        // send_email, assets, and any accidental ai/vectorize binding).
+        env[b.name] = b;
+      }
+    }
+    for (const [k, v] of sc?.secrets ?? []) env[k] = v;
+    return env;
+  };
+  const loadValidator = async () =>
+    (await import(
+      /* @vite-ignore */ new URL("apps/server/src/hosted-env.ts", ROOT).href
+    )) as {
+      validateHostedEnv(env: Record<string, unknown>): string[];
+    };
+
+  const withRecallAndAccess = (plan: "free" | "paid") => ({
+    ...BASE_TEMPLATE,
+    ai: { binding: "AI" },
+    vectorize: [{ binding: "RECALL_INDEX", index_name: "{{RECALL_INDEX}}" }],
+    vars: {
+      ...BASE_TEMPLATE.vars,
+      PLAN: plan,
+      // Survives metadata.ts rendering (which normalizes PLAN to "paid") so
+      // tests can prove free/trial vs paid release fixtures are distinct on
+      // both create and upgrade.
+      RELEASE_FIXTURE_KIND: plan,
+      ACCESS_TEAM_DOMAIN: "{{ACCESS_TEAM_DOMAIN}}",
+      ACCESS_CLIENT_ID: "{{ACCESS_CLIENT_ID}}",
+    },
+  });
+  const FREE_TRIAL_SPECS = {
+    "0.23.0": { template: withRecallAndAccess("free") },
+    "0.24.0": {
+      template: withRecallAndAccess("free"),
+      assets: [
+        { path: "index.html", bytes: enc("<!doctype html><p>free-v24</p>") },
+      ],
+    },
+  };
+  const PAID_SPECS = {
+    "0.23.0": { template: withRecallAndAccess("paid") },
+    "0.24.0": {
+      template: withRecallAndAccess("paid"),
+      assets: [
+        { path: "index.html", bytes: enc("<!doctype html><p>paid-v24</p>") },
+      ],
+    },
+  };
+
+  const assertHostedBindingsAndExclusions = (
+    s: S,
+    id: string,
+    env: Record<string, unknown>,
+    label: string,
+  ) => {
+    const bindings = (s.scriptOf(id)?.metadata.bindings ?? []) as {
+      name: string;
+      type: string;
+    }[];
+    // Required resource bindings are preserved on env, not discarded.
+    for (const req of [
+      "DB",
+      "FILES",
+      "ASSETS",
+      "ARTIFACT_RUNTIME",
+      "RL_ANON",
+      "RL_AUTH",
+    ]) {
+      expect(
+        env[req],
+        `${label}: missing resource binding ${req}`,
+      ).toBeDefined();
+    }
+    // Hosted-excluded recall bindings must never be uploaded.
+    expect(env.AI, `${label}: AI must stay absent`).toBeUndefined();
+    expect(
+      env.RECALL_INDEX,
+      `${label}: RECALL_INDEX must stay absent`,
+    ).toBeUndefined();
+    expect(
+      bindings.filter((b) => b.type === "ai" || b.type === "vectorize"),
+      `${label}: no ai/vectorize binding types`,
+    ).toEqual([]);
+    // Hosted-excluded Cloudflare Access bindings must never be uploaded.
+    expect(
+      env.ACCESS_TEAM_DOMAIN,
+      `${label}: ACCESS_TEAM_DOMAIN must stay absent`,
+    ).toBeUndefined();
+    expect(
+      env.ACCESS_CLIENT_ID,
+      `${label}: ACCESS_CLIENT_ID must stay absent`,
+    ).toBeUndefined();
+    expect(
+      env.ACCESS_CLIENT_SECRET,
+      `${label}: ACCESS_CLIENT_SECRET must stay absent`,
+    ).toBeUndefined();
+  };
+
+  type Variant = {
+    name: string;
+    env?: "staging" | "prod";
+    releaseKind: "free" | "trial" | "paid";
+    brokerEnabled?: boolean;
+    optoutHashKey?: string;
+    vars: Record<string, string>;
+    googleWithoutDomains?: boolean;
+    expectDirBroker: boolean;
+    expectOptout: boolean;
+  };
+
+  const VARIANTS: Variant[] = [
+    {
+      name: "free (solo defaults) / email / optout off / broker off",
+      releaseKind: "free",
+      brokerEnabled: false,
+      vars: { ...CODES },
+      expectDirBroker: false,
+      expectOptout: false,
+    },
+    {
+      name: "free (solo defaults) / google without domains / optout on",
+      releaseKind: "free",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { AUTH_PROVIDERS: "google" },
+      googleWithoutDomains: true,
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "trial / email / optout off / broker off",
+      releaseKind: "trial",
+      brokerEnabled: false,
+      vars: { ...CODES, TIER: "trial" },
+      expectDirBroker: false,
+      expectOptout: false,
+    },
+    {
+      name: "trial / email / optout on / broker on",
+      releaseKind: "trial",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { ...CODES, TIER: "trial" },
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "team (paid) / email / optout on / broker on",
+      releaseKind: "paid",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { ...CODES, TIER: "team" },
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "trial / google + domains / optout off / directory broker on",
+      releaseKind: "trial",
+      brokerEnabled: true,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "trial",
+      },
+      expectDirBroker: true,
+      expectOptout: false,
+    },
+    {
+      name: "team (paid) / google + domains / optout on / directory broker on",
+      releaseKind: "paid",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "team",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+    {
+      name: "business (paid) / google,email + domains / optout on / directory broker on",
+      releaseKind: "paid",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "business",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+    {
+      name: "trial / google without domains (Gmail self-serve) / optout off",
+      releaseKind: "trial",
+      brokerEnabled: true,
+      vars: { AUTH_PROVIDERS: "google", TIER: "trial" },
+      googleWithoutDomains: true,
+      expectDirBroker: false,
+      expectOptout: false,
+    },
+    {
+      name: "trial / google,email without domains (Gmail self-serve) / optout on",
+      releaseKind: "trial",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { AUTH_PROVIDERS: "google,email", TIER: "trial" },
+      googleWithoutDomains: true,
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "prod / team (paid) / google + domains / optout on / directory broker on",
+      env: "prod",
+      releaseKind: "paid",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "team",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+  ];
+
+  it.each(VARIANTS)(
+    "rendered env passes validateHostedEnv(): $name",
+    async (v) => {
+      const { validateHostedEnv } = await loadValidator();
+      const targetEnv = v.env ?? "staging";
+      const s = setup({
+        env: targetEnv,
+        specs: v.releaseKind === "paid" ? PAID_SPECS : FREE_TRIAL_SPECS,
+      });
+      const p = s.mk({
+        brokerEnabled: v.brokerEnabled,
+        optoutHashKey: v.optoutHashKey,
+        defaultVars:
+          v.releaseKind === "paid" ? {} : HOSTED_DEFAULT_VARS[targetEnv],
+      });
+      const inst = keep(
+        await p.create({
+          ...input("variant", { vars: v.vars }),
+          ...(v.googleWithoutDomains ? { googleWithoutDomains: true } : {}),
+        }),
+      );
+      const expectedFixtureKind = v.releaseKind === "paid" ? "paid" : "free";
+      const env = renderedEnv(s, inst.id);
+      expect(env.HOSTED).toBe("1");
+      expect(env.RELEASE_FIXTURE_KIND).toBe(expectedFixtureKind);
+      if (v.releaseKind === "free") {
+        expect(env.TIER).toBeUndefined();
+        expect(env.FREE_STORAGE_BYTES).toBe(
+          HOSTED_DEFAULT_VARS[targetEnv].FREE_STORAGE_BYTES,
+        );
+      } else if (v.releaseKind === "trial") {
+        expect(env.TIER).toBe("trial");
+        expect(env.FREE_STORAGE_BYTES).toBe(
+          HOSTED_DEFAULT_VARS[targetEnv].FREE_STORAGE_BYTES,
+        );
+      } else {
+        expect(["team", "business"]).toContain(env.TIER);
+        expect(env.FREE_STORAGE_BYTES).toBeUndefined();
+      }
+      if (v.expectDirBroker) {
+        expect(env.DIRECTORY_BROKER_URL).toBeTruthy();
+      } else {
+        expect(env.DIRECTORY_BROKER_URL).toBeUndefined();
+      }
+      if (v.expectOptout) {
+        expect(env.OPTOUT_PLATFORM).toBe("on");
+      } else {
+        expect(env.OPTOUT_PLATFORM).toBeUndefined();
+      }
+      assertHostedBindingsAndExclusions(s, inst.id, env, v.name);
+      expect(validateHostedEnv(env), v.name).toEqual([]);
+
+      // Re-rendering via upgrade keeps the hosted env valid and exclusions intact too.
+      const up = keep(await p.upgrade(inst.id, "0.24.0"));
+      expect(up.ok).toBe(true);
+      const upgradedEnv = renderedEnv(s, inst.id);
+      expect(upgradedEnv.RELEASE_FIXTURE_KIND).toBe(expectedFixtureKind);
+      assertHostedBindingsAndExclusions(
+        s,
+        inst.id,
+        upgradedEnv,
+        `${v.name} (after upgrade)`,
+      );
+      expect(
+        validateHostedEnv(upgradedEnv),
+        `${v.name} (after upgrade)`,
+      ).toEqual([]);
+    },
+  );
+
+  it("refuses hosted-excluded Access and recall vars, and preserves resource bindings so accidental uploads are caught", async () => {
+    const s = setup({ specs: FREE_TRIAL_SPECS });
+    const p = s.mk({ brokerEnabled: false });
+
+    // Caller attempting to pass hosted-excluded Access or recall vars is refused.
+    for (const forbidden of [
+      "ACCESS_TEAM_DOMAIN",
+      "ACCESS_CLIENT_ID",
+      "ACCESS_CLIENT_SECRET",
+      "AI",
+      "RECALL_INDEX",
+    ]) {
+      const err = await fails(
+        p.create(
+          input(`forbid-${forbidden.toLowerCase().replace(/_/g, "")}`, {
+            vars: { ...CODES, [forbidden]: "forbidden-value" },
+          }),
+        ),
+      );
+      expect(err.message, forbidden).toMatch(/unknown var/);
+    }
+
+    // Release template with recall ON and Access vars present uploads neither.
+    const inst = keep(
+      await p.create(input("recall-access-off", { vars: CODES })),
+    );
+    const env = renderedEnv(s, inst.id);
+    assertHostedBindingsAndExclusions(s, inst.id, env, "recall-access-off");
+
+    // Prove renderedEnv() preserves non-plain_text resource bindings: an
+    // accidental ai/vectorize binding on the uploaded script is surfaced, not discarded.
+    const sc = s.scriptOf(inst.id);
+    expect(sc).toBeDefined();
+    sc?.metadata.bindings.push(
+      { type: "ai", name: "AI" },
+      { type: "vectorize", name: "RECALL_INDEX", index_name: "leaked-idx" },
+    );
+    const polluted = renderedEnv(s, inst.id);
+    expect(polluted.AI).toEqual({ type: "ai", name: "AI" });
+    expect(polluted.RECALL_INDEX).toEqual({
+      type: "vectorize",
+      name: "RECALL_INDEX",
+      index_name: "leaked-idx",
+    });
+  });
+
+  it("catches cross-field hosted config mismatches when a required binding is missing or forbidden", async () => {
+    const { validateHostedEnv } = await loadValidator();
+    const s = setup();
+    const p = s.mk({ brokerEnabled: true, optoutHashKey: OPTOUT_KEY });
+    const inst = keep(
+      await p.create(
+        input("mismatch", {
+          vars: {
+            AUTH_PROVIDERS: "google",
+            AUTH_DOMAINS: "finqore.test",
+            TIER: "team",
+          },
+        }),
+      ),
+    );
+    const env = renderedEnv(s, inst.id);
+    expect(validateHostedEnv(env)).toEqual([]);
+
+    const { BROKER_SIGNING_KEY: _k, ...noBrokerKey } = env;
+    expect(validateHostedEnv(noBrokerKey).length).toBeGreaterThan(0);
+
+    const { OPTOUT_HASH_KEY: _o, ...noOptoutKey } = env;
+    expect(validateHostedEnv(noOptoutKey)).toContain(
+      "OPTOUT_PLATFORM=on requires OPTOUT_HASH_KEY",
+    );
+
+    const { DIRECTORY_TOKEN_KEY: _d, ...noDirKey } = env;
+    expect(
+      validateHostedEnv(noDirKey).some((e) => /DIRECTORY_TOKEN_KEY/.test(e)),
+    ).toBe(true);
+
+    expect(
+      validateHostedEnv({ ...env, GOOGLE_DIRECTORY_CLIENT_ID: "leaked" }).some(
+        (e) => /GOOGLE_DIRECTORY_CLIENT_ID/.test(e),
+      ),
+    ).toBe(true);
   });
 });

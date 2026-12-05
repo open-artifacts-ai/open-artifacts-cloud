@@ -28,8 +28,8 @@ export const TEMPLATE_BINDINGS_EXCLUDED: Record<string, string> = {
   CF_ACCOUNT_ID: "only feeds the Usage page, which is off in hosted",
   OAUTH_KV_ID: "only feeds the Usage page, which is off in hosted",
   // Recall by meaning (public #3857, v0.334.0): optional in the template; the
-  // server falls back to keyword search without them, which CI proves on
-  // every pin (scripts/ci/recall-absent-guard.sh). Hosted does not turn it on: a per-install Vectorize
+  // server falls back to keyword search without them, which public proves in
+  // apps/server/test/minimal-env.test.ts. Hosted does not turn it on: a per-install Vectorize
   // index and Workers AI cost are Leo's later call (cloud#744).
   ai: "recall by meaning stays off on hosted (cloud#744): hosted keeps keyword search; no Workers AI binding, so nothing new is provisioned or billed",
   vectorize:

@@ -952,8 +952,6 @@ check_cloud_naming() { # repo-root
         scripts/ci/provapi-spikes.sh|\
         scripts/ci/provapi-spikes.test.ts|\
         scripts/ci/provapi-token-verify.sh|\
-        scripts/ci/recall-absent-guard.sh|\
-        scripts/ci/recall-absent-guard.test.ts|\
         scripts/ci/redline-nightly.test.ts|\
         scripts/ci/redline-nightly.ts|\
         scripts/ci/redline-retry.test.ts|\

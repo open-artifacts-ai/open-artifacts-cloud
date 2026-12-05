@@ -25,7 +25,81 @@ const TEMPLATE_PATH = new URL(
   "../../../apps/server/wrangler.template.jsonc",
   import.meta.url,
 );
+const MANIFEST_PATH = new URL(
+  "../../../apps/server/bindings.manifest.json",
+  import.meta.url,
+);
+type BindingCategory =
+  | "required"
+  | "optional_provisioned"
+  | "optional_zero_cost"
+  | "test_only";
+type ManifestEntry = {
+  category: BindingCategory;
+  section: string;
+  reason: string;
+};
+type BindingsManifest = {
+  version: number;
+  bindings: Record<string, ManifestEntry>;
+};
 const tpl = parseTemplate(await readFile(TEMPLATE_PATH, "utf8"));
+const manifest = JSON.parse(
+  await readFile(MANIFEST_PATH, "utf8"),
+) as BindingsManifest;
+
+// Explicit binding-name allowlist for section-level exclusions (e.g. cloud#744).
+// A brand-new binding in `ai` or `vectorize` must NEVER silently inherit an
+// existing section exclusion; it fails the audit until explicitly reviewed here.
+const EXCLUDED_SECTION_BINDINGS: Readonly<Record<string, ReadonlySet<string>>> =
+  {
+    ai: new Set(["AI"]),
+    vectorize: new Set(["RECALL_INDEX"]),
+  };
+
+function auditTemplateBindings(opts: {
+  have: ReadonlySet<string>;
+  want: readonly string[];
+  manifest: BindingsManifest;
+  excluded: Readonly<Record<string, string>>;
+  excludedSectionBindings?: Readonly<Record<string, ReadonlySet<string>>>;
+}): { unmapped: string[]; unclassified: string[]; missingIssue: string[] } {
+  const unmapped: string[] = [];
+  const unclassified: string[] = [];
+  const missingIssue: string[] = [];
+  for (const name of opts.want) {
+    const entry = opts.manifest.bindings[name];
+    if (!entry) {
+      unclassified.push(name);
+      continue;
+    }
+    if (
+      entry.category === "optional_zero_cost" ||
+      entry.category === "test_only"
+    )
+      continue;
+    if (opts.have.has(name)) continue;
+    if (entry.category === "required") {
+      unmapped.push(`${name} (required)`);
+      continue;
+    }
+    // optional_provisioned: must be explicitly excluded by binding name, or by
+    // an allowlisted section+binding pair, with a tracking issue (#745).
+    const sectionAllowed =
+      opts.excludedSectionBindings?.[entry.section]?.has(name) ?? false;
+    const reason =
+      opts.excluded[name] ??
+      (sectionAllowed ? opts.excluded[entry.section] : undefined);
+    if (!reason) {
+      unmapped.push(
+        `${name} (optional_provisioned, section: ${entry.section})`,
+      );
+    } else if (!/#\d+/.test(reason)) {
+      missingIssue.push(`${name}: ${reason}`);
+    }
+  }
+  return { unmapped, unclassified, missingIssue };
+}
 
 const inst = (o: Partial<InstallMetaInput> = {}): InstallMetaInput => ({
   id: "iabcdefghjk2",
@@ -79,17 +153,32 @@ describe("recall by meaning stays off on hosted (cloud #744)", () => {
     for (const b of m.bindings)
       expect(["ai", "vectorize"], b.name).not.toContain(b.type);
   });
-  // That the pinned server works without them (keyword fallback) is checked
-  // by behaviour on every pin: scripts/ci/recall-absent-guard.sh.
+  it("public minimal-env.test.ts exists and covers AI/RECALL_INDEX omission + keyword fallback", async () => {
+    const minEnvPath = new URL(
+      "../../../apps/server/test/minimal-env.test.ts",
+      import.meta.url,
+    );
+    const src = await readFile(minEnvPath, "utf8");
+    expect(src).toContain("minimalEnv.AI");
+    expect(src).toContain("minimalEnv.RECALL_INDEX");
+    expect(src).toContain("recallBound(minimalEnv)");
+    expect(src).toContain('"keyword"');
+  });
 });
 
 describe("userWorkerMetadata", () => {
-  it("every template binding and var is mapped or explicitly excluded", () => {
+  it("every required or optional_provisioned manifest binding is mapped or explicitly excluded; optional_zero_cost and test_only pass unmapped", () => {
     const m = userWorkerMetadata(inst(), res({ template: tpl }));
     const have = new Set(m.bindings.map((b) => b.name));
+    const rawTpl = tpl as Template & {
+      ai?: { binding: string };
+      vectorize?: { binding: string }[];
+    };
     const want = [
       ...(tpl.browser ? [tpl.browser.binding] : []),
       ...tpl.send_email.map((e: { name: string }) => e.name),
+      ...(rawTpl.ai ? [rawTpl.ai.binding] : []),
+      ...(rawTpl.vectorize?.map((e) => e.binding) ?? []),
       tpl.assets.binding,
       ...tpl.d1_databases.map((e: { binding: string }) => e.binding),
       ...tpl.r2_buckets.map((e: { binding: string }) => e.binding),
@@ -98,13 +187,45 @@ describe("userWorkerMetadata", () => {
       ...tpl.ratelimits.map((e: { name: string }) => e.name),
       ...Object.keys(tpl.vars),
     ];
-    // A hook binding (public #3200's RL_HOOKS) is the test variant's only:
-    // checked on the full render below.
-    for (const n of want)
+    expect(manifest.version).toBe(1);
+    for (const excludedBinding of [
+      "CF_ACCOUNT_ID",
+      "OAUTH_KV_ID",
+      "ACCESS_TEAM_DOMAIN",
+      "ACCESS_CLIENT_ID",
+      "AI",
+      "RECALL_INDEX",
+    ]) {
       expect(
-        have.has(n) || n in TEMPLATE_BINDINGS_EXCLUDED || /hook/i.test(n),
-        n,
-      ).toBe(true);
+        manifest.bindings[excludedBinding],
+        `${excludedBinding} must be classified in bindings.manifest.json`,
+      ).toBeDefined();
+    }
+    const audit = auditTemplateBindings({
+      have,
+      want,
+      manifest,
+      excluded: TEMPLATE_BINDINGS_EXCLUDED,
+      excludedSectionBindings: EXCLUDED_SECTION_BINDINGS,
+    });
+    expect(
+      audit.unmapped,
+      "unmapped required/optional_provisioned bindings",
+    ).toEqual([]);
+    expect(
+      audit.unclassified,
+      "template bindings missing from bindings.manifest.json",
+    ).toEqual([]);
+    expect(
+      audit.missingIssue,
+      "excluded optional_provisioned bindings must cite a tracking issue",
+    ).toEqual([]);
+
+    // test_only bindings (e.g. RL_HOOKS) must never be uploaded on production renders.
+    for (const [name, entry] of Object.entries(manifest.bindings)) {
+      if (entry.category === "test_only")
+        expect(have.has(name), `${name} is test_only`).toBe(false);
+    }
     for (const n of have) expect(/hook/i.test(n), n).toBe(false);
     for (const n of Object.keys(TEMPLATE_BINDINGS_EXCLUDED)) {
       expect(have.has(n), `${n} must not be uploaded`).toBe(false);
@@ -113,7 +234,7 @@ describe("userWorkerMetadata", () => {
       if (!["ANALYTICS_TOKEN", "ACCESS_CLIENT_SECRET", ...RECALL].includes(n))
         expect(Object.keys(tpl).includes(n) || n in tpl.vars, n).toBe(true);
     }
-    // top-level template keys are all known
+    // top-level template keys are all known, excluded, or exclusively optional_zero_cost/test_only in the manifest
     const known = new Set([
       "name",
       "main",
@@ -133,8 +254,26 @@ describe("userWorkerMetadata", () => {
       "vars",
       "observability",
     ]);
+    const zeroCostOnlySections = new Set(
+      Object.values(manifest.bindings)
+        .map((e) => e.section)
+        .filter((sec) =>
+          Object.values(manifest.bindings)
+            .filter((e) => e.section === sec)
+            .every(
+              (e) =>
+                e.category === "optional_zero_cost" ||
+                e.category === "test_only",
+            ),
+        ),
+    );
     for (const k of Object.keys(tpl))
-      expect(known.has(k) || k in TEMPLATE_BINDINGS_EXCLUDED, k).toBe(true);
+      expect(
+        known.has(k) ||
+          k in TEMPLATE_BINDINGS_EXCLUDED ||
+          zeroCostOnlySections.has(k),
+        k,
+      ).toBe(true);
     // every uploaded name is a template binding/var or a hosted addition
     const allowed = new Set<string>([...want, ...HOSTED_ADDED]);
     const full = userWorkerMetadata(
@@ -157,6 +296,155 @@ describe("userWorkerMetadata", () => {
     expect(HOSTED_ADDED).toContain("TEST_HOOK_KEY");
     for (const [, why] of Object.entries(TEMPLATE_BINDINGS_EXCLUDED))
       expect(why.length).toBeGreaterThan(5);
+  });
+
+  it("manifest gate fails on unmapped required or optional_provisioned bindings, and allows unmapped optional_zero_cost or test_only", () => {
+    const syntheticManifest: BindingsManifest = {
+      version: 1,
+      bindings: {
+        NEW_REQUIRED_DB: {
+          category: "required",
+          section: "d1_databases",
+          reason: "Hypothetical required D1 database.",
+        },
+        NEW_PAID_INDEX: {
+          category: "optional_provisioned",
+          section: "vectorize_v2",
+          reason: "Hypothetical paid Vectorize index.",
+        },
+        EXCLUDED_PAID_NO_ISSUE: {
+          category: "optional_provisioned",
+          section: "queues",
+          reason: "Hypothetical paid queue.",
+        },
+        EXCLUDED_PAID_WITH_ISSUE: {
+          category: "optional_provisioned",
+          section: "hyperdrive",
+          reason: "Hypothetical paid hyperdrive.",
+        },
+        NEW_ZERO_COST_FLAG: {
+          category: "optional_zero_cost",
+          section: "vars",
+          reason: "Optional feature flag; defaults off when unset.",
+        },
+        NEW_TEST_LIMITER: {
+          category: "test_only",
+          section: "ratelimits",
+          reason: "Test-only rate limiter.",
+        },
+        RECALL_INDEX: {
+          category: "optional_provisioned",
+          section: "vectorize",
+          reason: "Recall Vectorize index.",
+        },
+        NEW_VECTORIZE_INDEX: {
+          category: "optional_provisioned",
+          section: "vectorize",
+          reason: "Hypothetical brand-new Vectorize index.",
+        },
+      },
+    };
+    const excluded = {
+      EXCLUDED_PAID_NO_ISSUE: "not enabled on hosted yet",
+      hyperdrive: "not enabled on hosted yet (cloud#999)",
+      vectorize: "recall stays off on hosted (cloud#744)",
+      MISSING_FROM_MANIFEST_BUT_EXCLUDED:
+        "excluded locally but never classified in manifest (cloud#999)",
+    };
+    const excludedSectionBindings = {
+      hyperdrive: new Set(["EXCLUDED_PAID_WITH_ISSUE"]),
+      vectorize: new Set(["RECALL_INDEX"]),
+    };
+
+    // Unmapped required fails loudly
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["NEW_REQUIRED_DB"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unmapped,
+    ).toEqual(["NEW_REQUIRED_DB (required)"]);
+
+    // Unmapped optional_provisioned fails loudly
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["NEW_PAID_INDEX"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unmapped,
+    ).toEqual(["NEW_PAID_INDEX (optional_provisioned, section: vectorize_v2)"]);
+
+    // Binding missing from manifest fails in unclassified even if present in excluded
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["MISSING_FROM_MANIFEST_BUT_EXCLUDED"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unclassified,
+    ).toEqual(["MISSING_FROM_MANIFEST_BUT_EXCLUDED"]);
+
+    // Arbitrary new Vectorize binding must NOT silently inherit vectorize's cloud#744 exclusion
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["NEW_VECTORIZE_INDEX"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unmapped,
+    ).toEqual([
+      "NEW_VECTORIZE_INDEX (optional_provisioned, section: vectorize)",
+    ]);
+
+    // Explicitly allowlisted RECALL_INDEX in section vectorize passes
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["RECALL_INDEX"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }),
+    ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
+
+    // Excluded optional_provisioned without a tracking issue fails
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["EXCLUDED_PAID_NO_ISSUE"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).missingIssue,
+    ).toEqual(["EXCLUDED_PAID_NO_ISSUE: not enabled on hosted yet"]);
+
+    // Excluded optional_provisioned with a tracking issue (matched by allowlisted section) passes
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["EXCLUDED_PAID_WITH_ISSUE"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }),
+    ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
+
+    // Unmapped optional_zero_cost and test_only pass without cloud port PR
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["NEW_ZERO_COST_FLAG", "NEW_TEST_LIMITER"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }),
+    ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
   });
 
   it("maps binding types exactly", () => {

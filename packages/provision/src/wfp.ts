@@ -33,6 +33,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import { parseDomains } from "@oa/auth-core/domains";
 import { newId, newPat } from "@oa/shared";
 import {
   bindingIdProblems,
@@ -1722,11 +1723,16 @@ export class WfpProvisioner {
       refuse(
         `GOOGLE_CLIENT_ID must be ${client}, the ${this.env} broker's client`,
       );
-    const { GOOGLE_CLIENT_ID: _old, ...rest } = vars;
+    const hasDomains = parseDomains(vars.AUTH_DOMAINS ?? "").domains.length > 0;
+    const {
+      GOOGLE_CLIENT_ID: _old,
+      DIRECTORY_BROKER_URL: _oldDir,
+      ...rest
+    } = vars;
     return {
       ...rest,
       AUTH_BROKER_URL: want,
-      DIRECTORY_BROKER_URL: wantDir,
+      ...(hasDomains ? { DIRECTORY_BROKER_URL: wantDir } : {}),
       ...(client ? { GOOGLE_CLIENT_ID: client } : {}),
     };
   }
@@ -4416,6 +4422,9 @@ export class WfpProvisioner {
       // list is turned on or off between renders.
       "OPTOUT_PLATFORM",
       "OPTOUT_UNSUBSCRIBE_URL",
+      // Derived from AUTH_DOMAINS + brokerEnabled: follows current vars so
+      // adding or removing AUTH_DOMAINS never blocks a rollback.
+      "DIRECTORY_BROKER_URL",
     ]);
     const notVars = (x: Record<string, unknown>) =>
       canonicalJson({
