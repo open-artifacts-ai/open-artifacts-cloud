@@ -5,7 +5,7 @@ import { sandbox, script } from "./stubs.ts";
 
 // tag-ci-green.sh: a deploy that does not re-run the package tests needs cloud
 // CI and public CI to have run them, green, on exactly the code deployed.
-// Anything missing, red, running (past the wait) or unreadable is a refusal.
+// Anything missing, red, running or unreadable is a refusal; it never waits.
 const SCRIPT = script("tag-ci-green.sh");
 const TAG = "v0.200.0";
 const SHA = "d".repeat(40);
@@ -57,9 +57,32 @@ f="$STATE/\${pre}$k.json"
 if [ -n "$q" ]; then jq -r "$q" "$f"; else cat "$f"; fi`;
 
 type State = Record<string, unknown>;
-const jobsOf = (names: string[], conclusion = "success") => ({
+type JobFixture = {
+  name: string;
+  status: string;
+  conclusion: string;
+  run_attempt: number;
+  started_at: string;
+  steps?: { name: string; status?: unknown; conclusion?: unknown }[];
+};
+type JobsFixture = { total_count: number; jobs: JobFixture[] };
+type GoodState = State & { jobs: JobsFixture };
+const jobsOf = (names: string[], conclusion = "success"): JobsFixture => ({
   total_count: names.length,
-  jobs: names.map((name) => ({ name, status: "completed", conclusion })),
+  jobs: names.map((name) => ({
+    name,
+    status: "completed",
+    conclusion,
+    run_attempt: 1,
+    started_at: "2026-11-15T00:01:00Z",
+    steps: [
+      {
+        name: "pin-only bot PR",
+        status: "completed",
+        conclusion: "skipped",
+      },
+    ],
+  })),
 });
 const runOf = (id: number, sha: string, extra: object = {}) => ({
   workflow_runs: [
@@ -70,11 +93,13 @@ const runOf = (id: number, sha: string, extra: object = {}) => ({
       status: "completed",
       conclusion: "success",
       created_at: "2026-11-15T00:00:00Z",
+      run_attempt: 1,
+      run_started_at: "2026-11-15T00:00:00Z",
       ...extra,
     },
   ],
 });
-const good = (): State => ({
+const good = (): GoodState => ({
   ref: { object: { type: "commit", sha: SHA } },
   compare: { status: "identical" },
   runs: runOf(77, SHA),
@@ -84,7 +109,7 @@ const good = (): State => ({
 });
 
 const run = (state: State, tag = TAG) => {
-  const sb = sandbox({ gh, sleep: "true" });
+  const sb = sandbox({ gh });
   const dir = join(sb.dir, "state");
   mkdirSync(dir);
   for (const [k, v] of Object.entries(state))
@@ -95,9 +120,6 @@ const run = (state: State, tag = TAG) => {
       );
   const r = sb.run(["bash", SCRIPT, tag], {
     env: {
-      CI_POLL_SECS: "60",
-      CI_WAIT_CAP_SECS: "180",
-      CI_APPEAR_SECS: "120",
       STATE: dir,
       GH_TOKEN: "gh-token-SHOULD-NEVER-APPEAR",
       GITHUB_REPOSITORY: REPO,
@@ -112,8 +134,9 @@ const edit = (f: (s: any) => void) => {
   f(s);
   return s;
 };
-const sleeps = (r: { calls: string[] }) =>
-  r.calls.filter((c) => c === "sleep 60").length;
+// Anything but a gh read is a wait: the script has nothing else to run.
+const waits = (r: { calls: string[] }) =>
+  r.calls.filter((c) => !c.startsWith("gh ")).length;
 const running = (
   sha: string,
   status: string,
@@ -126,11 +149,7 @@ describe("tag-ci-green.sh", () => {
     const r = run(good());
     expect(r.code).toBe(0);
     expect(r.out).toContain("passed cloud CI and public CI");
-    expect(
-      r.calls.every(
-        (c) => c.startsWith("gh api -X GET") || c.startsWith("sleep"),
-      ),
-    ).toBe(true);
+    expect(r.calls.every((c) => c.startsWith("gh api -X GET"))).toBe(true);
   });
 
   it("L1: resolves the tag through its ref, never a commit lookup by name, and peels an annotated tag", () => {
@@ -170,63 +189,149 @@ describe("tag-ci-green.sh", () => {
         }),
       );
       expect(r.code, conclusion).toBe(1);
-      expect(r.err).toContain(`cloud CI run 77 for ${SHA}: ${conclusion}`);
-      expect(sleeps(r)).toBe(0);
+      expect(r.err).toContain(`run 77: conclusion ${conclusion}`);
+      expect(waits(r)).toBe(0);
     }
   });
 
-  it("waits while the cloud run is queued or in progress, then proceeds when it completes green", () => {
-    const s = good();
-    s["runs-1"] = running(SHA, "queued");
-    s["runs-2"] = running(SHA, "in_progress");
-    s["runs-3"] = runOf(77, SHA);
-    const r = run(s);
-    expect(r.code).toBe(0);
-    expect(sleeps(r)).toBe(2);
-    expect(r.out).toContain("waiting 60s");
-  });
-
-  it("waits, then refuses at once when the run completes red", () => {
-    const s = good();
-    s["runs-1"] = running(SHA, "in_progress");
-    s["runs-2"] = running(SHA, "completed", "failure");
-    const r = run(s);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("failure");
-    expect(sleeps(r)).toBe(1);
-  });
-
-  it("waits for a run that appears late, and refuses one that never appears", () => {
-    const late = good();
-    late["runs-1"] = { workflow_runs: [] };
-    late["runs-2"] = { workflow_runs: [] };
-    late["runs-3"] = runOf(77, SHA);
-    expect(run(late).code).toBe(0);
+  it("never waits: a cloud run that is queued, in progress or missing is refused at once", () => {
+    for (const status of ["queued", "in_progress"]) {
+      const r = run(
+        edit((s) => {
+          s.runs = running(SHA, status);
+        }),
+      );
+      expect(r.code, status).toBe(1);
+      expect(r.err).toContain(`run 77 is ${status}, not finished`);
+      expect(waits(r)).toBe(0);
+      expect(r.out + r.err).not.toContain("waiting");
+    }
     const never = edit((s) => {
       s.runs = { workflow_runs: [] };
     });
     const r = run(never);
     expect(r.code).toBe(1);
-    expect(r.err).toContain("no cloud CI push/merge-queue run");
-    expect(sleeps(r)).toBe(2);
+    expect(r.err).toContain(`no ci.yml run at ${SHA}`);
+    expect(waits(r)).toBe(0);
   });
 
-  it("refuses when the run is still going at the cap", () => {
-    const r = run(
+  describe("a run at the same commit on any branch proves it (cloud #729)", () => {
+    const PL = 88;
+    const redMain = (): State =>
       edit((s) => {
-        s.runs = running(SHA, "in_progress");
-      }),
-    );
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("still in_progress after 180s");
-    expect(sleeps(r)).toBe(3);
+        s.runs = {
+          workflow_runs: [
+            {
+              id: 77,
+              head_sha: SHA,
+              head_branch: "main",
+              event: "push",
+              status: "completed",
+              conclusion: "failure",
+              created_at: "2026-11-15T01:00:00Z",
+              run_attempt: 1,
+              run_started_at: "2026-11-15T00:00:00Z",
+            },
+            {
+              id: PL,
+              head_sha: SHA,
+              head_branch: "pin-land/v0.200.0",
+              event: "push",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-11-15T00:00:00Z",
+              run_attempt: 1,
+              run_started_at: "2026-11-15T00:00:00Z",
+            },
+          ],
+        };
+        s["jobs-77"] = jobsOf(JOBS, "failure");
+        s[`jobs-${PL}`] = jobsOf(JOBS);
+      });
+    it("a green pin-land run at the same SHA passes while main's push run is red", () => {
+      const r = run(redMain());
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("passed cloud CI and public CI");
+    });
+    it("a red-only SHA refuses", () => {
+      const s = redMain();
+      s[`jobs-${PL}`] = jobsOf(JOBS, "failure");
+      (
+        s.runs as { workflow_runs: { id: number; conclusion: string }[] }
+      ).workflow_runs[1].conclusion = "failure";
+      expect(run(s).code).toBe(1);
+    });
+    it("an unknown required job refuses", () => {
+      const s = redMain();
+      s[`jobs-${PL}`] = {
+        total_count: JOBS.length,
+        jobs: JOBS.map((name, i) => ({
+          name,
+          status: i === 3 ? "in_progress" : "completed",
+          conclusion: i === 3 ? null : "success",
+          run_attempt: 1,
+          started_at: "2026-11-15T00:01:00Z",
+        })),
+      };
+      const r = run(s);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("reads unknown");
+    });
+    it("a green run at a different SHA refuses", () => {
+      const s = redMain();
+      (
+        s.runs as { workflow_runs: { head_sha: string }[] }
+      ).workflow_runs[1].head_sha = "e".repeat(40);
+      expect(run(s).code).toBe(1);
+    });
   });
 
-  it("counts a successful re-run: the latest attempt's status and jobs decide", () => {
-    const s = good();
-    s["runs-1"] = running(SHA, "in_progress", null, { run_attempt: 2 });
-    s["runs-2"] = runOf(77, SHA, { run_attempt: 2 });
-    expect(run(s).code).toBe(0);
+  it("refuses a run in which the pin-only short path ran, and an unknown pin-only step", () => {
+    const withStep = (st: object) => {
+      const s = good();
+      s.jobs.jobs[0].steps = [{ name: "pin-only bot PR", ...st }];
+      return s;
+    };
+    expect(
+      run(withStep({ status: "completed", conclusion: "skipped" })).code,
+    ).toBe(0);
+    const ran = run(withStep({ status: "completed", conclusion: "success" }));
+    expect(ran.code).toBe(1);
+    expect(ran.err).toContain("pin-only short path");
+    const unknown = run(withStep({ status: "pending", conclusion: null }));
+    expect(unknown.code).toBe(1);
+    expect(unknown.err).toContain("not known yet");
+  });
+
+  it("counts a whole-workflow rerun and refuses a failed-only one", () => {
+    const rerun = { run_attempt: 2, run_started_at: "2026-11-15T02:00:00Z" };
+    const whole = good();
+    whole.runs = runOf(77, SHA, rerun);
+    whole.jobs = {
+      total_count: JOBS.length,
+      jobs: JOBS.map((name) => ({
+        name,
+        status: "completed",
+        conclusion: "success",
+        run_attempt: 2,
+        started_at: "2026-11-15T02:00:30Z",
+        steps: [
+          {
+            name: "pin-only bot PR",
+            status: "completed",
+            conclusion: "skipped",
+          },
+        ],
+      })),
+    };
+    expect(run(whole).code).toBe(0);
+    const failedOnly = good();
+    failedOnly.runs = runOf(77, SHA, rerun);
+    failedOnly.jobs.jobs[0].run_attempt = 2;
+    failedOnly.jobs.jobs[0].started_at = "2026-11-15T02:00:30Z";
+    const r = run(failedOnly);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("failed-only rerun");
   });
 
   it("refuses when a required job is red, missing, skipped or duplicated", () => {
@@ -240,7 +345,9 @@ describe("tag-ci-green.sh", () => {
           }),
         );
         expect(r.code, `${name} ${conclusion}`).toBe(1);
-        expect(r.err).toContain(`job ${name}: ${conclusion}`);
+        expect(r.err).toContain(
+          `job ${name} reads ${conclusion === "failure" ? "failed" : "skipped"}`,
+        );
       }
       const gone = run(
         edit((s) => {
@@ -264,7 +371,7 @@ describe("tag-ci-green.sh", () => {
       }),
     );
     expect(dup.code).toBe(1);
-    expect(dup.err).toContain("job lint: missing");
+    expect(dup.err).toContain("job lint: more than one");
   });
 
   it("refuses a commit that is not on main", () => {
@@ -315,16 +422,14 @@ describe("tag-ci-green.sh", () => {
     expect(r.calls).toEqual([]);
   });
 
-  describe("merge-queue tree match", () => {
+  describe("a different commit never proves this one, tree-equal or not", () => {
     const MG_HEAD = "a".repeat(40);
     const TREE = "b".repeat(40);
-    const mg = (
-      over: { tree?: string; conclusion?: string; jobRed?: boolean } = {},
-    ) => {
+    it("refuses when only a green merge-queue run at another commit with the same tree exists", () => {
       const s = good();
       s.runs = running(SHA, "in_progress"); // the push run is still going
       s.gitcommit = { tree: { sha: TREE } };
-      s[`gitcommit-${MG_HEAD}`] = { tree: { sha: over.tree ?? TREE } };
+      s[`gitcommit-${MG_HEAD}`] = { tree: { sha: TREE } };
       s.mgruns = {
         workflow_runs: [
           {
@@ -332,48 +437,19 @@ describe("tag-ci-green.sh", () => {
             head_sha: MG_HEAD,
             event: "merge_group",
             status: "completed",
-            conclusion: over.conclusion ?? "success",
+            conclusion: "success",
           },
         ],
       };
-      const j = jobsOf(JOBS);
-      if (over.jobRed) j.jobs[3].conclusion = "failure";
-      s["jobs-88"] = j;
-      return s;
-    };
-
-    it("proceeds at once on a green merge-queue run whose head has the tag commit's tree", () => {
-      const r = run(mg());
-      expect(r.code).toBe(0);
-      expect(r.out).toContain("merge-queue CI run 88");
-      expect(sleeps(r)).toBe(0);
-      expect(r.calls.some((c) => c.includes("branch=main"))).toBe(false);
-    });
-
-    it("falls back to the push run when the tree differs", () => {
-      const r = run(mg({ tree: "c".repeat(40) }));
+      s["jobs-88"] = jobsOf(JOBS);
+      const r = run(s);
       expect(r.code).toBe(1);
-      expect(r.err).toContain("still in_progress after 180s");
+      expect(r.err).toContain("run 77 is in_progress, not finished");
+      expect(r.calls.some((c) => c.includes("merge_group"))).toBe(false);
     });
-
-    it("falls back, never proceeds, on a red merge-queue run or a red required job", () => {
-      for (const o of [{ conclusion: "failure" }, { jobRed: true }]) {
-        const r = run(mg(o));
-        expect(r.code, JSON.stringify(o)).toBe(1);
-        expect(r.err).toContain("still in_progress after 180s");
-      }
-    });
-
-    it("falls back when the merge-queue lookup is unreadable", () => {
-      const s = mg();
-      s.mgruns = undefined;
-      expect(run(s).err).toContain("still in_progress after 180s");
-    });
-
-    it("still needs public CI green", () => {
-      const s = mg();
-      (s["pub-jobs"] as { jobs: { conclusion: string }[] }).jobs[0].conclusion =
-        "failure";
+    it("refuses a green run whose head sha is another commit", () => {
+      const s = good();
+      s.runs = runOf(77, MG_HEAD);
       expect(run(s).code).toBe(1);
     });
   });
@@ -506,27 +582,59 @@ describe("tag-ci-green.sh", () => {
       }
     });
 
-    it("waits for a running public run, sharing one cap with the cloud wait", () => {
+    it("refuses a public run that is still running, without waiting", () => {
       const s = good();
-      s["pub-runs-1"] = running(PSHA, "in_progress", null, {
+      s["pub-runs"] = running(PSHA, "in_progress", null, {
         event: "merge_group",
       });
-      s["pub-runs-2"] = runOf(55, PSHA, { event: "merge_group" });
       const r = run(s);
-      expect(r.code).toBe(0);
-      expect(sleeps(r)).toBe(1);
-      // Two cloud polls plus public polls past the 3-poll cap refuse.
-      const slow = good();
-      slow["runs-1"] = running(SHA, "in_progress");
-      slow["runs-2"] = running(SHA, "in_progress");
-      slow["runs-3"] = runOf(77, SHA);
-      slow["pub-runs"] = running(PSHA, "in_progress", null, {
-        event: "merge_group",
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("public CI run 77");
+      expect(r.err).toContain("is in_progress, not finished");
+      expect(waits(r)).toBe(0);
+    });
+  });
+
+  describe("--sha mode (used by release.yml before tagging)", () => {
+    const runSha = (state: State, args: string[]) => {
+      const sb = sandbox({ gh });
+      const dir = join(sb.dir, "state");
+      mkdirSync(dir);
+      for (const [k, v] of Object.entries(state))
+        if (v !== undefined)
+          writeFileSync(
+            join(dir, `${k}.json`),
+            typeof v === "string" ? v : JSON.stringify(v),
+          );
+      return sb.run(["bash", SCRIPT, ...args], {
+        env: {
+          STATE: dir,
+          GH_TOKEN: "gh-token-SHOULD-NEVER-APPEAR",
+          GITHUB_REPOSITORY: REPO,
+        },
       });
-      const r2 = run(slow);
-      expect(r2.code).toBe(1);
-      expect(r2.err).toContain("public CI run 77");
-      expect(r2.err).toContain("after 180s");
+    };
+
+    it("passes without resolving a tag when both cloud CI and public CI are green", () => {
+      const s = good();
+      s.ref = undefined;
+      const r = runSha(s, ["--sha", SHA, PSHA]);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("passed cloud CI and public CI");
+    });
+
+    it("refuses when cloud CI or public CI is red, and exits 2 on bad sha", () => {
+      const noCloud = edit((s) => {
+        s.ref = undefined;
+        s.runs = { workflow_runs: [] };
+      });
+      expect(runSha(noCloud, ["--sha", SHA, PSHA]).code).toBe(1);
+      const noPub = edit((s) => {
+        s.ref = undefined;
+        s["pub-runs"] = { workflow_runs: [] };
+      });
+      expect(runSha(noPub, ["--sha", SHA, PSHA]).code).toBe(1);
+      expect(runSha(good(), ["--sha", "short", PSHA]).code).toBe(2);
     });
   });
 });

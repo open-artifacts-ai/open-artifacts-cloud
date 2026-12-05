@@ -4,15 +4,15 @@ name: cloud-release-prebuild
 # pin-bump.yml stages the bot's pin commit on pin-land/<tag>; ci.yml runs
 # there; pin-land.yml then fast-forwards main to that exact sha. This workflow
 # builds the hosted release on the same push, in parallel with CI, and uploads
-# it as hosted-release-prebuilt. cloud-release-stage.yml, which runs on main at
+# it as hosted-release-prebuilt. release.yml, which runs on main at
 # the same sha, reuses those bytes after re-verifying them (it only reuses a
 # successful run of this very file, on that sha, on a pin-land branch of this
 # repo), so only guard/tag + verify + sign + attach remain on main.
 #
 # No Environment and no secrets: it cannot tag, release, sign or deploy. It is
 # NOT a release gate: it is not in GATE_WORKFLOWS (scripts/ci/release-gate.ts)
-# and not in the workflow_run lists of pin-bump.yml or pin-land.yml, so an
-# in-progress pre-build never shuts the gate or wakes them. No paths filter:
+# and not in the workflow_run list of pin-land.yml, so an
+# in-progress pre-build never shuts the gate or wakes it. No paths filter:
 # land.ts rebuilds the branch on a moved main with a force PATCH whose diff may
 # not touch PUBLIC_PIN. Zero timers or polling loops.
 on:

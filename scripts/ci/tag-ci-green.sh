@@ -6,12 +6,15 @@
 # BOTH hold:
 #   1. cloud CI (this repo, ci.yml) is green on the tag's commit, which is on
 #      main: the private Workers (provisioner, provisioning, dispatch,
-#      scheduler, inventory, billing, admin) and their scripts. Either
-#        - a completed green merge-queue run (event merge_group) whose head
-#          commit has the SAME TREE as the tag's commit (same files, same
-#          result), accepted at once; or
-#        - the ci.yml push run on main for the tag's commit, waited for while
-#          it is queued or running, and green;
+#      scheduler, inventory, billing, admin) and their scripts. Any completed
+#      ci.yml run whose head sha is EXACTLY the tag's commit counts, on any
+#      branch or event (the pin-land/* run that put the commit on main
+#      included), if every required job reads success through gh-reading.ts and
+#      ran in the run's latest attempt (scripts/ci/ci-green-at-sha.ts). Not a
+#      tree-equal commit, not a subset of jobs, not a failed-only rerun. A
+#      flake on main's push run can't strand a commit that already passed CI
+#      in full; unknown or missing refuses, and red refuses unless another run
+#      at the same sha is green;
 #   2. public CI (PUBLIC_REPO, ci.yml) is green on the exact commit PUBLIC_PIN
 #      names at the tag's commit (push or merge_group run, that head_sha): the
 #      public Workers cloud CI never tests (auth-broker, directory-broker) and
@@ -23,15 +26,30 @@
 # A missing, red or unreadable run, or any API error, is a refusal, never a pass.
 # The tag resolves through its ref (peeling an annotated tag), never through a
 # commit lookup by name.
-# Polling: every CI_POLL_SECS (60), up to CI_WAIT_CAP_SECS (1500) in all, while
-# a run is queued or in progress; refuse at once when a run completes non-green;
-# refuse when a run does not appear within CI_APPEAR_SECS (300).
+# No waiting (cloud #729): a run that is missing, queued or still running is a
+# refusal at once; run the guard again when CI has finished.
 # Usage: scripts/ci/tag-ci-green.sh vX.Y.Z
+#        scripts/ci/tag-ci-green.sh --sha <cloud-sha> <public-sha>
 set -euo pipefail
 
-[ "$#" -eq 1 ] || { echo "usage: $0 vX.Y.Z" >&2; exit 2; }
-tag="$1"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z" >&2; exit 2; }
+mode=""
+tag=""
+sha=""
+psha=""
+if [ "$#" -eq 1 ]; then
+  mode=tag
+  tag="$1"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z" >&2; exit 2; }
+elif [ "$#" -eq 3 ] && [ "$1" = --sha ]; then
+  mode=sha
+  sha="$2"
+  psha="$3"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "cloud sha must be a full 40-char hex sha" >&2; exit 2; }
+  [[ "$psha" =~ ^[0-9a-f]{40}$ ]] || { echo "public sha must be a full 40-char hex sha" >&2; exit 2; }
+else
+  echo "usage: $0 vX.Y.Z | --sha <cloud-sha> <public-sha>" >&2
+  exit 2
+fi
 : "${GH_TOKEN:?GH_TOKEN is required}"
 : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 PUBLIC_REPO="${PUBLIC_REPO:-open-artifacts-ai/open-artifacts}"
@@ -46,14 +64,7 @@ REQUIRED=(scripts overlay overlay-action lint "e2e (provisioning)" "e2e (admin)"
 # Public ci.yml's required checks (its test and e2e jobs aggregate the shards).
 PUBLIC_REQUIRED=(lint typecheck test authz-matrix build no-test-hooks released-migrations-frozen e2e)
 
-POLL="${CI_POLL_SECS:-60}"
-CAP="${CI_WAIT_CAP_SECS:-1500}"
-APPEAR="${CI_APPEAR_SECS:-300}"
-[[ "$POLL" =~ ^[1-9][0-9]*$ && "$CAP" =~ ^[0-9]+$ && "$APPEAR" =~ ^[0-9]+$ ]] || { echo "bad CI_POLL_SECS, CI_WAIT_CAP_SECS or CI_APPEAR_SECS" >&2; exit 2; }
-max_polls=$((CAP / POLL))
-appear_polls=$((APPEAR / POLL))
 judge_run=1 # 1: the run's overall conclusion must be success; 0: only the required jobs
-polls=0 # shared by both repos' waits: the cap is for the whole guard
 
 fail() { echo "CI guard failed: $1" >&2; exit 1; }
 api() {
@@ -80,86 +91,63 @@ jobs_state() {
   echo ok
 }
 
-# wait_green <label> <repo-path> <sha> <runs-query> <events-json> <required-job>...:
-# the latest ci.yml run at <sha> of one of the events must complete green with
-# every required job green; waits while it is queued or running.
-wait_green() {
-  local label="$1" r="$2" s="$3" q="$4" events="$5" run id status st appear=0
+# check_green <label> <repo-path> <sha> <runs-query> <events-json> <required-job>...:
+# the latest ci.yml run at <sha> of one of the events must already be complete
+# and green, with every required job green. One read, no waiting.
+check_green() {
+  local label="$1" r="$2" s="$3" q="$4" events="$5" run id status st
   shift 5
-  while :; do
-    run="$(api "$label run" "$r/actions/workflows/ci.yml/runs?$q&head_sha=$s&per_page=100" |
-      jq -c --arg s "$s" --argjson ev "$events" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e)))] | sort_by(.created_at) | last // empty')" ||
-      fail "$label run: unreadable"
-    if [ -z "$run" ]; then
-      [ "$appear" -lt "$appear_polls" ] || fail "no $label push/merge-queue run for $s after ${APPEAR}s"
-      appear=$((appear + 1))
-    else
-      id="$(jq -r '.id' <<< "$run")"
-      [[ "$id" =~ ^[0-9]+$ ]] || fail "$label run: bad id"
-      status="$(jq -r '.status' <<< "$run")"
-      if [ "$status" = completed ]; then
-        # Cloud: every job is required, so the run's overall result counts.
-        # Public: only PUBLIC_REQUIRED jobs count (a non-required job such as
-        # public-only may fail the run without blocking main).
-        if [ "$judge_run" = 1 ]; then
-          [ "$(jq -r '.conclusion' <<< "$run")" = success ] || fail "$label run $id for $s: $(jq -r '.conclusion' <<< "$run")"
-        fi
-        st="$(jobs_state "$r" "$id" "$@")"
-        [ "$st" = ok ] || fail "$label run $id for $s: $st"
-        echo "CI guard: $label run $id is green on $s"
-        return 0
-      fi
-      case "$status" in queued | in_progress | waiting | pending | requested) ;; *) fail "$label run $id for $s: unexpected status $status" ;; esac
-      [ "$polls" -lt "$max_polls" ] || fail "$label run $id for $s still $status after ${CAP}s"
-      echo "CI guard: $label run $id for $s is $status; waiting ${POLL}s"
-    fi
-    polls=$((polls + 1))
-    sleep "$POLL"
+  run="$(api "$label run" "$r/actions/workflows/ci.yml/runs?$q&head_sha=$s&per_page=100" |
+    jq -c --arg s "$s" --argjson ev "$events" '[.workflow_runs[] | select(.head_sha == $s and (.event as $e | $ev | index($e)))] | sort_by(.created_at) | last // empty')" ||
+    fail "$label run: unreadable"
+  [ -n "$run" ] || fail "no $label push/merge-queue run for $s"
+  id="$(jq -r '.id' <<< "$run")"
+  [[ "$id" =~ ^[0-9]+$ ]] || fail "$label run: bad id"
+  status="$(jq -r '.status' <<< "$run")"
+  [ "$status" = completed ] || fail "$label run $id for $s is $status, not finished"
+  # Cloud: every job is required, so the run's overall result counts.
+  # Public: only PUBLIC_REQUIRED jobs count (a non-required job such as
+  # public-only may fail the run without blocking main).
+  if [ "$judge_run" = 1 ]; then
+    [ "$(jq -r '.conclusion' <<< "$run")" = success ] || fail "$label run $id for $s: $(jq -r '.conclusion' <<< "$run")"
+  fi
+  st="$(jobs_state "$r" "$id" "$@")"
+  [ "$st" = ok ] || fail "$label run $id for $s: $st"
+  echo "CI guard: $label run $id is green on $s"
+}
+
+if [ "$mode" = tag ]; then
+  # The tag's commit, through the tag ref; an annotated tag is peeled to its commit.
+  obj="$(api "ref of $tag" "$C/git/ref/tags/$tag" | jq -c '.object // empty')"
+  for _ in 1 2 3; do
+    [ "$(jq -r '.type // empty' <<< "$obj")" = tag ] || break
+    obj="$(api "tag object of $tag" "$C/git/tags/$(jq -r '.sha // empty' <<< "$obj")" | jq -c '.object // empty')"
   done
-}
-
-# The tag's commit, through the tag ref; an annotated tag is peeled to its commit.
-obj="$(api "ref of $tag" "$C/git/ref/tags/$tag" | jq -c '.object // empty')"
-for _ in 1 2 3; do
-  [ "$(jq -r '.type // empty' <<< "$obj")" = tag ] || break
-  obj="$(api "tag object of $tag" "$C/git/tags/$(jq -r '.sha // empty' <<< "$obj")" | jq -c '.object // empty')"
-done
-[ "$(jq -r '.type // empty' <<< "$obj")" = commit ] || fail "$tag: does not point at a commit"
-sha="$(jq -r '.sha // empty' <<< "$obj")"
-[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "commit of $tag: not found"
-cmp="$(api "$tag on main" "$C/compare/main...$sha" | jq -r '.status // empty')"
-case "$cmp" in identical | behind) ;; *) fail "$tag on main: $sha is not on main ($cmp)" ;; esac
-
-# Same files, same result: a green merge-queue run whose head commit has the
-# SAME TREE as the tag's commit tested exactly the tag's files. Any problem
-# reading it, or no match, falls back to the push run; this only adds a pass.
-mg_green() {
-  local tree runs rid head htree st
-  tree="$(gh api -X GET --jq '.tree.sha // empty' "$C/git/commits/$sha" 2> /dev/null)" || return 1
-  [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || return 1
-  runs="$(gh api -X GET --jq '[.workflow_runs[] | select(.event == "merge_group" and .status == "completed" and .conclusion == "success") | {id, head_sha}] | .[:30][] | "\(.id) \(.head_sha)"' "$C/actions/workflows/ci.yml/runs?event=merge_group&status=success&per_page=30" 2> /dev/null)" || return 1
-  while read -r rid head; do
-    [[ "$rid" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]] || continue
-    htree="$(gh api -X GET --jq '.tree.sha // empty' "$C/git/commits/$head" 2> /dev/null)" || continue
-    [ "$htree" = "$tree" ] || continue
-    st="$(jobs_state "$C" "$rid" "${REQUIRED[@]}")"
-    [ "$st" = ok ] || continue
-    echo "CI guard: $tag ($sha) has the tree $tree that merge-queue CI run $rid (head $head) passed"
-    return 0
-  done <<< "$runs"
-  return 1
-}
-if ! mg_green; then
-  wait_green "cloud CI" "$C" "$sha" "branch=main&event=push" '["push"]' "${REQUIRED[@]}"
+  [ "$(jq -r '.type // empty' <<< "$obj")" = commit ] || fail "$tag: does not point at a commit"
+  sha="$(jq -r '.sha // empty' <<< "$obj")"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "commit of $tag: not found"
+  label="$tag"
+else
+  label="$sha"
 fi
+cmp="$(api "$label on main" "$C/compare/main...$sha" | jq -r '.status // empty')"
+case "$cmp" in identical | behind) ;; *) fail "$label on main: $sha is not on main ($cmp)" ;; esac
 
-# Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
-# at the tag's commit). Public has no push to main: its main commits are the
-# merge queue's commits, so a merge_group run (or a push run) at that sha counts.
-pin="$(gh api -X GET -H "Accept: application/vnd.github.raw+json" "$C/contents/PUBLIC_PIN?ref=$sha" 2> /dev/null)" || fail "PUBLIC_PIN at $sha: GitHub API error"
-psha="$(printf '%s\n' "$pin" | sed -n 's/^sha=//p')"
-[[ "$psha" =~ ^[0-9a-f]{40}$ ]] || fail "PUBLIC_PIN at $sha: no sha"
+here="$(dirname "${BASH_SOURCE[0]}")"
+# Exact sha only: not a tree-equal commit, not a subset of jobs, not a failed-only rerun.
+cloud_out="$(node --experimental-strip-types --no-warnings "$here/ci-green-at-sha.ts" "$GITHUB_REPOSITORY" "$sha" "${REQUIRED[@]}" 2>&1)" ||
+  fail "cloud CI: $cloud_out"
+echo "CI guard: cloud CI: $cloud_out"
+
+if [ "$mode" = tag ]; then
+  # Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
+  # at the tag's commit). Public has no push to main: its main commits are the
+  # merge queue's commits, so a merge_group run (or a push run) at that sha counts.
+  pin="$(gh api -X GET -H "Accept: application/vnd.github.raw+json" "$C/contents/PUBLIC_PIN?ref=$sha" 2> /dev/null)" || fail "PUBLIC_PIN at $sha: GitHub API error"
+  psha="$(printf '%s\n' "$pin" | sed -n 's/^sha=//p')"
+  [[ "$psha" =~ ^[0-9a-f]{40}$ ]] || fail "PUBLIC_PIN at $sha: no sha"
+fi
 judge_run=0
-wait_green "public CI" "$P" "$psha" "per_page=100" '["push","merge_group"]' "${PUBLIC_REQUIRED[@]}"
+check_green "public CI" "$P" "$psha" "per_page=100" '["push","merge_group"]' "${PUBLIC_REQUIRED[@]}"
 
-echo "CI guard: $tag ($sha) passed cloud CI and public CI ($psha)"
+echo "CI guard: $label ($sha) passed cloud CI and public CI ($psha)"

@@ -249,15 +249,15 @@ describe("prod in CI: credentials from the 0600 files, with the same checks", ()
 describe("release-bucket mutations (publish-release and clean-partial) run only in allowed workflows", () => {
   const ACTIONS = ["true", "1", undefined];
   const REFS = ["refs/heads/main", "refs/heads/feature", undefined];
-  const CLOUD_STAGE_REF =
+  const OLD_STAGE_REF =
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/cloud-release-stage.yml@refs/heads/main";
-  const CLOUD_PROD_REF =
+  const OLD_PROD_REF =
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/cloud-release-prod.yml@refs/heads/main";
   const WORKFLOW_REFS = [
     HOSTED_PUBLISH_WORKFLOW_REF,
-    CLOUD_STAGE_REF,
-    CLOUD_PROD_REF,
     RELEASE_WORKFLOW_REF,
+    OLD_STAGE_REF,
+    OLD_PROD_REF,
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/release.yml@refs/heads/feature",
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-backfill.yml@refs/heads/main",
     "open-artifacts-ai/open-artifacts-cloud/.github/workflows/hosted-publish.yml@refs/heads/feature",
@@ -326,7 +326,7 @@ describe("release-bucket mutations (publish-release and clean-partial) run only 
                   expect(w.fake.r2Log, why).toEqual([]);
                 }
               }
-        expect(allowed).toBe(cmd === "clean-partial" ? 1 : 3);
+        expect(allowed).toBe(cmd === "clean-partial" ? 1 : 2);
       });
     }
 
