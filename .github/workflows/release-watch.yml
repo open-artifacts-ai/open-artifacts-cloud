@@ -81,7 +81,7 @@ jobs:
           BODY: ${{ needs.decide.outputs.body }}
         run: |
           set -euo pipefail
-          open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')
+          open=$(gh api --paginate --slurp "repos/$REPO/issues?state=open&labels=blocker&per_page=100" --jq '[.[][] | select(.pull_request == null and .title == env.TITLE) | .number][0] // empty')
           case "$ACTION" in
             close)
               if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi

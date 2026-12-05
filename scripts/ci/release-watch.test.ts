@@ -263,6 +263,122 @@ describe("pin-bump and pin-land runs", () => {
     expect(decided.body).toContain(RUN);
     expect(decided.body).toContain("scripts/dev-overlay.sh");
   });
+  it("reads the pin-land-triage context artifact and queries that exact CI run attempt", () => {
+    const calls: string[][] = [];
+    const branchSha = "b".repeat(40);
+    const oldPinSha = "1".repeat(40);
+    const newPinSha = "2".repeat(40);
+    const ex: Exec = (_c, args) => {
+      calls.push(args);
+      const url = args.join(" ");
+      if (url.includes("/actions/runs/42/jobs")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              {
+                name: "land",
+                status: "completed",
+                conclusion: "failure",
+                steps: [
+                  { name: "Land", status: "completed", conclusion: "failure" },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (url.includes("/actions/runs/42/artifacts")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            artifacts: [{ id: 77, name: "pin-land-triage", expired: false }],
+          }),
+          stderr: "",
+        };
+      }
+      if (url.includes(`contents/PUBLIC_PIN?ref=${"a".repeat(40)}`)) {
+        return {
+          code: 0,
+          stdout: `tag=v0.350.0\nsha=${oldPinSha}\n`,
+          stderr: "",
+        };
+      }
+      if (url.includes(`contents/PUBLIC_PIN?ref=${branchSha}`)) {
+        return {
+          code: 0,
+          stdout: `tag=v0.351.0\nsha=${newPinSha}\n`,
+          stderr: "",
+        };
+      }
+      if (url.includes("/compare/")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ total_commits: 0, commits: [] }),
+          stderr: "",
+        };
+      }
+      if (url.includes("/actions/runs/9000/attempts/1/jobs")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              {
+                name: "typecheck",
+                status: "completed",
+                conclusion: "failure",
+                steps: [
+                  {
+                    name: "Run tsc",
+                    status: "completed",
+                    conclusion: "failure",
+                  },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected: ${url}` };
+    };
+    const readArt = (id: number, file?: string) => {
+      expect(id).toBe(77);
+      expect(file).toBe("pin-land-triage.json");
+      return JSON.stringify({
+        branch: "pin-land/v0.351.0",
+        branchHeadSha: branchSha,
+        ciRunId: 9000,
+        ciRunAttempt: 1,
+        ciRunUrl: "https://github.com/o/r/actions/runs/9000",
+      });
+    };
+    const out = collect(
+      {
+        repo: "o/r",
+        runId: "42",
+        status: "completed",
+        conclusion: "failure",
+        attempt: 1,
+        runName: "pin-land",
+        workflow: "pin-land",
+        runUrl: RUN,
+        headSha: "a".repeat(40),
+      },
+      ex,
+      readArt,
+    );
+    expect(out.pinLandTriage?.branch).toBe("pin-land/v0.351.0");
+    expect(out.pinLandTriage?.branchHeadSha).toBe(branchSha);
+    expect(out.pinLandTriage?.failedCiJobs).toEqual([
+      { name: "typecheck", failedStep: "Run tsc" },
+    ]);
+    expect(calls.flat().join(" ")).toContain(
+      "/actions/runs/9000/attempts/1/jobs",
+    );
+    expect(calls.flat().join(" ")).not.toContain("git/matching-refs");
+  });
 });
 
 describe("reading in the watcher", () => {
@@ -527,6 +643,17 @@ describe("release-watch.yml", () => {
     expect(step?.env?.GH_TOKEN).toBe("${{ github.token }}");
     expect(step?.run).toContain("--label blocker");
     expect(step?.run).toContain("gh label create blocker");
+  });
+
+  it("paginates open blocker issues beyond 100 and excludes pull requests when deduplicating", () => {
+    const job = wf.jobs.issue;
+    const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
+    const run = step?.run ?? "";
+    expect(run).toContain("gh api --paginate --slurp");
+    expect(run).toContain("issues?state=open&labels=blocker&per_page=100");
+    expect(run).toContain(".pull_request == null");
+    expect(run).toContain(".title == env.TITLE");
+    expect(run).not.toMatch(/gh issue list[^\n]*--limit 100/);
   });
 
   it("has no sleep, pins every action by sha, and keeps event fields out of run text", () => {

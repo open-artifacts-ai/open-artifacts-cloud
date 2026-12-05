@@ -16,6 +16,10 @@ import {
   collectPinLandTriage,
   formatPinLandTriageBody,
   type PinLandTriage,
+  type PinLandTriageContext,
+  parsePinLandTriageContext,
+  TRIAGE_CONTEXT_ARTIFACT,
+  TRIAGE_CONTEXT_FILE,
 } from "./cloud-pin-land-triage.ts";
 import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
@@ -219,7 +223,7 @@ export type CollectInput = {
 export function collect(
   c: CollectInput,
   exec: Exec,
-  readArtifact: (id: number) => string,
+  readArtifact: (id: number, file?: string) => string,
 ): DecideInput {
   const workflow = c.workflow ?? "release";
   const pinRun = workflow !== "release";
@@ -290,9 +294,31 @@ export function collect(
   }));
   if (pinRun) {
     if (workflow === "pin-land") {
+      let context: PinLandTriageContext | undefined;
+      try {
+        const list = json<{
+          artifacts?: { id: number; name: string; expired?: boolean }[];
+        }>(gh(exec, ["api", `${api}/artifacts?per_page=100`]), "artifact list");
+        const ctxArt = Array.isArray(list.artifacts)
+          ? list.artifacts.find(
+              (x) => x.name === TRIAGE_CONTEXT_ARTIFACT && !x.expired,
+            )
+          : undefined;
+        if (ctxArt) {
+          context = parsePinLandTriageContext(
+            readArtifact(ctxArt.id, TRIAGE_CONTEXT_FILE),
+          );
+        }
+      } catch {
+        // Triage context artifact is optional; fall back to API lookup.
+      }
       try {
         out.pinLandTriage = collectPinLandTriage(
-          { repo: c.repo, headSha: c.headSha },
+          {
+            repo: c.repo,
+            headSha: c.headSha,
+            ...(context ? { context } : {}),
+          },
           exec,
         );
       } catch {
@@ -330,9 +356,9 @@ const realExec: Exec = (cmd, args) => {
   };
 };
 
-/** Downloads the artifact zip and returns worker-versions.txt from it. */
-function readArtifactReal(repo: string): (id: number) => string {
-  return (id) => {
+/** Downloads the artifact zip and returns the requested file from it. */
+function readArtifactReal(repo: string): (id: number, file?: string) => string {
+  return (id, file = "worker-versions.txt") => {
     const dir = mkdtempSync(join(tmpdir(), "release-watch-"));
     const zip = join(dir, "a.zip");
     const dl = spawnSync(
@@ -345,13 +371,11 @@ function readArtifactReal(repo: string): (id: number) => string {
     if (dl.status !== 0)
       throw new Error(`release-watch: artifact ${id} download failed`);
     writeFileSync(zip, dl.stdout);
-    const un = spawnSync("unzip", ["-p", zip, "worker-versions.txt"], {
+    const un = spawnSync("unzip", ["-p", zip, file], {
       encoding: "utf8",
     });
     if (un.status !== 0)
-      throw new Error(
-        `release-watch: artifact ${id} has no worker-versions.txt`,
-      );
+      throw new Error(`release-watch: artifact ${id} has no ${file}`);
     return un.stdout;
   };
 }

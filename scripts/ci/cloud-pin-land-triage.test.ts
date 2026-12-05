@@ -8,9 +8,15 @@ import {
   extractPublicCommits,
   formatPinLandTriageBody,
   formatReproCommand,
+  MAX_BODY_LENGTH,
+  MAX_COMMITS,
+  MAX_INLINE_TEXT_LENGTH,
   PUBLIC_REPO,
+  parsePinLandTriageContext,
   parsePinRef,
   pickNewestStagedBranch,
+  sanitizeCodeSpan,
+  sanitizeInlineText,
 } from "./cloud-pin-land-triage.ts";
 import type { Exec } from "./gh-retry.ts";
 
@@ -175,19 +181,85 @@ describe("extractFailedCiJobs", () => {
   });
 });
 
+describe("parsePinLandTriageContext", () => {
+  it("parses valid triage context JSON and drops invalid fields", () => {
+    expect(
+      parsePinLandTriageContext(
+        JSON.stringify({
+          branch: "pin-land/v0.351.0",
+          branchHeadSha: BRANCH_HEAD_SHA,
+          ciRunId: 9000,
+          ciRunAttempt: 1,
+          ciRunUrl: CI_RUN_URL,
+        }),
+      ),
+    ).toEqual({
+      branch: "pin-land/v0.351.0",
+      branchHeadSha: BRANCH_HEAD_SHA,
+      ciRunId: 9000,
+      ciRunAttempt: 1,
+      ciRunUrl: CI_RUN_URL,
+    });
+    expect(parsePinLandTriageContext("not json")).toBeUndefined();
+    expect(
+      parsePinLandTriageContext(
+        JSON.stringify({ branch: "main", ciRunId: 0, ciRunAttempt: -1 }),
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("sanitizeInlineText and sanitizeCodeSpan", () => {
+  it("collapses whitespace/newlines, escapes markdown, neutralizes mentions, and bounds length", () => {
+    const malicious =
+      "line1\n# heading\r\n[link](http://evil)\t`code` @user <tag>";
+    const clean = sanitizeInlineText(malicious);
+    expect(clean).not.toMatch(/[\r\n\t]/);
+    expect(clean).toContain("\\# heading");
+    expect(clean).toContain("\\[link\\](http://evil)");
+    expect(clean).toContain("\\`code\\`");
+    expect(clean).toContain("@\u200buser");
+    expect(clean).not.toContain("@user");
+    expect(clean).toContain("\\<tag\\>");
+
+    const long = "a".repeat(300);
+    expect(sanitizeInlineText(long).length).toBeLessThanOrEqual(
+      MAX_INLINE_TEXT_LENGTH,
+    );
+    expect(sanitizeInlineText(long).endsWith("...")).toBe(true);
+
+    const span = sanitizeCodeSpan("step\n`rm -rf`\t@admin");
+    expect(span).not.toMatch(/[\r\n\t`]/);
+    expect(span).toContain("@\u200badmin");
+    expect(span).not.toContain("@admin");
+  });
+});
+
 describe("formatReproCommand", () => {
-  it("formats branch + tag commands targeting the failing pin", () => {
-    const cmd = formatReproCommand("pin-land/v0.351.0", "v0.351.0");
+  it("checks out exact failing SHA in detached HEAD mode when sha is provided", () => {
+    const cmd = formatReproCommand(
+      "pin-land/v0.351.0",
+      "v0.351.0",
+      BRANCH_HEAD_SHA,
+    );
     expect(cmd).toContain("git fetch origin pin-land/v0.351.0");
-    expect(cmd).toContain("git checkout pin-land/v0.351.0");
+    expect(cmd).toContain(`git checkout --detach ${BRANCH_HEAD_SHA}`);
+    expect(cmd).not.toContain("git checkout pin-land/");
     expect(cmd).toContain("fetch origin tag v0.351.0");
     expect(cmd).toContain("scripts/dev-overlay.sh /tmp/oa-overlay-v0.351.0");
   });
 
+  it("checks out FETCH_HEAD in detached HEAD mode when sha is missing or invalid", () => {
+    const cmd = formatReproCommand("pin-land/v0.351.0", "v0.351.0", "not-sha");
+    expect(cmd).toContain("git fetch origin pin-land/v0.351.0");
+    expect(cmd).toContain("git checkout --detach FETCH_HEAD");
+    expect(cmd).not.toContain("git checkout pin-land/");
+  });
+
   it("falls back cleanly when branch or tag is missing or invalid", () => {
-    expect(formatReproCommand("pin-land/v0.351.0", undefined)).toContain(
-      "scripts/dev-overlay.sh /tmp/oa-overlay",
-    );
+    const branchOnly = formatReproCommand("pin-land/v0.351.0", undefined);
+    expect(branchOnly).toContain("git checkout --detach FETCH_HEAD");
+    expect(branchOnly).toContain("scripts/dev-overlay.sh /tmp/oa-overlay");
     expect(formatReproCommand("bad; rm -rf /", "bad")).toBe(
       "git fetch origin\nscripts/dev-overlay.sh /tmp/oa-overlay",
     );
@@ -230,15 +302,16 @@ describe("formatPinLandTriageBody", () => {
     expect(body).toContain("`v0.350.2..v0.351.0`");
     expect(body).toContain(COMPARE_URL);
     expect(body).toContain("Staged branch: `pin-land/v0.351.0`");
-    expect(body).toContain("- `abc1234` feat: public change (#4001)");
-    expect(body).toContain("- `def5678` fix: another change (#4002)");
+    expect(body).toContain("- `abc1234` feat: public change (\\#4001)");
+    expect(body).toContain("- `def5678` fix: another change (\\#4002)");
     expect(body).toContain(`CI run: ${CI_RUN_URL}`);
     expect(body).toContain("- **overlay-tests** (failed step: `Run vitest`)");
     expect(body).toContain("- **e2e**");
+    expect(body).toContain(`git checkout --detach ${BRANCH_HEAD_SHA}`);
     expect(body).toContain("scripts/dev-overlay.sh /tmp/oa-overlay-v0.351.0");
   });
 
-  it("caps public commits at 25 by default and appends +N more", () => {
+  it("caps public commits at 25 by default, clamps maxCommits <= 25, and appends +N more", () => {
     const commits = Array.from({ length: 30 }, (_, idx) => ({
       sha: String(idx).padStart(7, "0"),
       title: `commit #${idx + 1}`,
@@ -247,6 +320,7 @@ describe("formatPinLandTriageBody", () => {
       attempt: 1,
       runUrl: RUN_URL,
       pinLandFailedJobs: [{ name: "land", failedStep: "Land" }],
+      maxCommits: 100,
       triage: {
         oldPin: { tag: "v0.350.2", sha: OLD_SHA },
         newPin: { tag: "v0.351.0", sha: NEW_SHA },
@@ -257,9 +331,95 @@ describe("formatPinLandTriageBody", () => {
     });
 
     expect(DEFAULT_MAX_COMMITS).toBe(25);
-    expect(body).toContain("commit #25");
-    expect(body).not.toContain("commit #26");
+    expect(MAX_COMMITS).toBe(25);
+    expect(body).toContain("commit \\#25");
+    expect(body).not.toContain("commit \\#26");
     expect(body).toContain(`_+15 more_ ([full diff](${COMPARE_URL}))`);
+  });
+
+  it("sanitizes malicious commit titles, job names, and step names", () => {
+    const body = formatPinLandTriageBody({
+      attempt: 1,
+      runUrl: RUN_URL,
+      pinLandFailedJobs: [
+        {
+          name: "land\n# evil-job @ops",
+          failedStep: "step [click](http://evil) `cmd` @team",
+        },
+      ],
+      triage: {
+        oldPin: { tag: "v0.350.2", sha: OLD_SHA },
+        newPin: { tag: "v0.351.0", sha: NEW_SHA },
+        commits: [
+          {
+            sha: "abc1234",
+            title: "feat: bad\n# heading\n[link](http://evil) `code` @user",
+          },
+        ],
+        totalCommits: 1,
+        ciRunUrl: CI_RUN_URL,
+        failedCiJobs: [
+          {
+            name: "ci\n[evil](http://evil) @sec",
+            failedStep: "Run\n`bad` @bot",
+          },
+        ],
+      },
+    });
+
+    expect(body).not.toContain("\n# heading");
+    expect(body).not.toContain("\n# evil-job");
+    expect(body).not.toContain("[link](http://evil)");
+    expect(body).not.toContain("[click](http://evil)");
+    expect(body).not.toContain("[evil](http://evil)");
+    expect(body).not.toContain("@user");
+    expect(body).not.toContain("@ops");
+    expect(body).not.toContain("@team");
+    expect(body).not.toContain("@sec");
+    expect(body).not.toContain("@bot");
+    expect(body).toContain("@\u200buser");
+    expect(body).toContain("\\[link\\](http://evil)");
+    expect(body).toContain("\\# heading");
+    expect(body).toContain("\\`code\\`");
+  });
+
+  it("enforces body length <= 60_000 for 25 titles of 3,000 chars each and for oversized job lists", () => {
+    const hugeCommits = Array.from({ length: 25 }, (_, idx) => ({
+      sha: String(idx).padStart(7, "0"),
+      title: `title-${idx}-${"x".repeat(3000)}`,
+    }));
+    const bodyFromCommits = formatPinLandTriageBody({
+      attempt: 1,
+      runUrl: RUN_URL,
+      pinLandFailedJobs: [{ name: "land", failedStep: "Land" }],
+      triage: {
+        oldPin: { tag: "v0.350.2", sha: OLD_SHA },
+        newPin: { tag: "v0.351.0", sha: NEW_SHA },
+        commits: hugeCommits,
+        totalCommits: 25,
+      },
+    });
+    expect(bodyFromCommits.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+
+    const manyJobs = Array.from({ length: 700 }, (_, idx) => ({
+      name: `job-${idx}-${"j".repeat(120)}`,
+      failedStep: `step-${idx}-${"s".repeat(120)}`,
+    }));
+    const bodyFromJobs = formatPinLandTriageBody({
+      attempt: 1,
+      runUrl: RUN_URL,
+      pinLandFailedJobs: [{ name: "land", failedStep: "Land" }],
+      triage: {
+        oldPin: { tag: "v0.350.2", sha: OLD_SHA },
+        newPin: { tag: "v0.351.0", sha: NEW_SHA },
+        ciRunUrl: CI_RUN_URL,
+        failedCiJobs: manyJobs,
+      },
+    });
+    expect(bodyFromJobs.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+    expect(bodyFromJobs).toContain(
+      "Report truncated to fit GitHub issue body limit.",
+    );
   });
 
   it("renders gracefully when optional enrichment is missing or errored", () => {
@@ -351,6 +511,9 @@ describe("collectPinLandTriage", () => {
                 event: "push",
                 head_branch: "pin-land/v0.351.0",
                 head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "failure",
+                run_attempt: 1,
                 html_url: "https://github.com/o/r/actions/runs/8999",
               },
               {
@@ -359,6 +522,9 @@ describe("collectPinLandTriage", () => {
                 event: "push",
                 head_branch: "pin-land/v0.351.0",
                 head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "failure",
+                run_attempt: 1,
                 html_url: CI_RUN_URL,
               },
             ],
@@ -366,7 +532,7 @@ describe("collectPinLandTriage", () => {
           stderr: "",
         };
       }
-      if (joined.includes("actions/runs/9000/jobs")) {
+      if (joined.includes("actions/runs/9000/attempts/1/jobs")) {
         const page1 = JSON.stringify({
           jobs: [{ name: "lint", status: "completed", conclusion: "success" }],
         });
@@ -433,7 +599,7 @@ describe("collectPinLandTriage", () => {
     const out = collectPinLandTriage(
       { repo, headSha: MAIN_SHA },
       makeExec({
-        "actions/runs/9000/jobs": () => ({
+        "actions/runs/9000/attempts/1/jobs": () => ({
           code: 1,
           stdout: "",
           stderr: "HTTP 403 Forbidden",
@@ -444,6 +610,258 @@ describe("collectPinLandTriage", () => {
     expect(out.ciRunUrl).toBe(CI_RUN_URL);
     expect(out.failedCiJobs).toBeUndefined();
     expect(out.ciJobsError).toContain("HTTP 403");
+  });
+
+  it("preserves failed attempt evidence when a later green rerun completes on the same CI run", () => {
+    const out = collectPinLandTriage(
+      { repo, headSha: MAIN_SHA },
+      makeExec({
+        "actions/workflows/ci.yml/runs": () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: [
+              {
+                id: 9000,
+                path: CI_WORKFLOW,
+                event: "push",
+                head_branch: "pin-land/v0.351.0",
+                head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "success",
+                run_attempt: 2,
+                html_url: CI_RUN_URL,
+              },
+            ],
+          }),
+          stderr: "",
+        }),
+        "actions/runs/9000/attempts/2/jobs": () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              { name: "typecheck", status: "completed", conclusion: "success" },
+            ],
+          }),
+          stderr: "",
+        }),
+      }),
+    );
+    expect(out.ciRunUrl).toBe(CI_RUN_URL);
+    expect(out.failedCiJobs).toEqual([
+      { name: "typecheck", failedStep: "Typecheck cloud" },
+    ]);
+  });
+
+  it("selects the failing CI run rather than a later green CI run on the same SHA", () => {
+    const out = collectPinLandTriage(
+      { repo, headSha: MAIN_SHA },
+      makeExec({
+        "actions/workflows/ci.yml/runs": () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: [
+              {
+                id: 9000,
+                path: CI_WORKFLOW,
+                event: "push",
+                head_branch: "pin-land/v0.351.0",
+                head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "failure",
+                run_attempt: 1,
+                html_url: CI_RUN_URL,
+              },
+              {
+                id: 9005,
+                path: CI_WORKFLOW,
+                event: "push",
+                head_branch: "pin-land/v0.351.0",
+                head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "success",
+                run_attempt: 1,
+                html_url: "https://github.com/o/r/actions/runs/9005",
+              },
+            ],
+          }),
+          stderr: "",
+        }),
+      }),
+    );
+    expect(out.ciRunUrl).toBe(CI_RUN_URL);
+    expect(out.failedCiJobs).toEqual([
+      { name: "typecheck", failedStep: "Typecheck cloud" },
+    ]);
+  });
+
+  it("does not let a newer green staged pin overwrite the failing pin (with or without explicit context)", () => {
+    const NEWER_BRANCH_SHA = "cccccccccccccccccccccccccccccccccccccccc";
+    const NEWER_PIN_SHA = "3333333333333333333333333333333333333333";
+    const execWithNewerPin: Exec = (_cmd, args) => {
+      const joined = args.join(" ");
+      if (joined.includes(`contents/PUBLIC_PIN?ref=${MAIN_SHA}`)) {
+        return {
+          code: 0,
+          stdout: `tag=v0.350.2\nsha=${OLD_SHA}\n`,
+          stderr: "",
+        };
+      }
+      if (joined.includes("git/matching-refs/heads/pin-land/")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            {
+              ref: "refs/heads/pin-land/v0.351.0",
+              object: { sha: BRANCH_HEAD_SHA },
+            },
+            {
+              ref: "refs/heads/pin-land/v0.352.0",
+              object: { sha: NEWER_BRANCH_SHA },
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      if (joined.includes(`contents/PUBLIC_PIN?ref=${BRANCH_HEAD_SHA}`)) {
+        return {
+          code: 0,
+          stdout: `tag=v0.351.0\nsha=${NEW_SHA}\n`,
+          stderr: "",
+        };
+      }
+      if (joined.includes(`contents/PUBLIC_PIN?ref=${NEWER_BRANCH_SHA}`)) {
+        return {
+          code: 0,
+          stdout: `tag=v0.352.0\nsha=${NEWER_PIN_SHA}\n`,
+          stderr: "",
+        };
+      }
+      if (
+        joined.includes(`repos/${PUBLIC_REPO}/compare/${OLD_SHA}...${NEW_SHA}`)
+      ) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            html_url: COMPARE_URL,
+            total_commits: 1,
+            commits: [
+              {
+                sha: NEW_SHA,
+                commit: { message: "feat: breaking v0.351.0" },
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (
+        joined.includes("actions/workflows/ci.yml/runs") &&
+        joined.includes(NEWER_BRANCH_SHA)
+      ) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: [
+              {
+                id: 9100,
+                path: CI_WORKFLOW,
+                event: "push",
+                head_branch: "pin-land/v0.352.0",
+                head_sha: NEWER_BRANCH_SHA,
+                status: "completed",
+                conclusion: "success",
+                run_attempt: 1,
+                html_url: "https://github.com/o/r/actions/runs/9100",
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (
+        joined.includes("actions/workflows/ci.yml/runs") &&
+        joined.includes(BRANCH_HEAD_SHA)
+      ) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: [
+              {
+                id: 9000,
+                path: CI_WORKFLOW,
+                event: "push",
+                head_branch: "pin-land/v0.351.0",
+                head_sha: BRANCH_HEAD_SHA,
+                status: "completed",
+                conclusion: "failure",
+                run_attempt: 1,
+                html_url: CI_RUN_URL,
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (joined.includes("actions/runs/9000/attempts/1/jobs")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              {
+                name: "typecheck",
+                status: "completed",
+                conclusion: "failure",
+                steps: [
+                  {
+                    name: "Typecheck cloud",
+                    status: "completed",
+                    conclusion: "failure",
+                  },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected call: ${joined}` };
+    };
+
+    // 1. With explicit context from the failed pin-land run (exact run & attempt)
+    const withCtx = collectPinLandTriage(
+      {
+        repo,
+        headSha: MAIN_SHA,
+        context: {
+          branch: "pin-land/v0.351.0",
+          branchHeadSha: BRANCH_HEAD_SHA,
+          ciRunId: 9000,
+          ciRunAttempt: 1,
+          ciRunUrl: CI_RUN_URL,
+        },
+      },
+      execWithNewerPin,
+    );
+    expect(withCtx.branch).toBe("pin-land/v0.351.0");
+    expect(withCtx.branchHeadSha).toBe(BRANCH_HEAD_SHA);
+    expect(withCtx.newPin).toEqual({ tag: "v0.351.0", sha: NEW_SHA });
+    expect(withCtx.ciRunUrl).toBe(CI_RUN_URL);
+    expect(withCtx.failedCiJobs).toEqual([
+      { name: "typecheck", failedStep: "Typecheck cloud" },
+    ]);
+
+    // 2. Without explicit context: probes staged branches and picks the failing pin
+    const withoutCtx = collectPinLandTriage(
+      { repo, headSha: MAIN_SHA },
+      execWithNewerPin,
+    );
+    expect(withoutCtx.branch).toBe("pin-land/v0.351.0");
+    expect(withoutCtx.branchHeadSha).toBe(BRANCH_HEAD_SHA);
+    expect(withoutCtx.newPin).toEqual({ tag: "v0.351.0", sha: NEW_SHA });
+    expect(withoutCtx.ciRunUrl).toBe(CI_RUN_URL);
+    expect(withoutCtx.failedCiJobs).toEqual([
+      { name: "typecheck", failedStep: "Typecheck cloud" },
+    ]);
   });
 
   it("never throws when every enrichment API call fails", () => {
