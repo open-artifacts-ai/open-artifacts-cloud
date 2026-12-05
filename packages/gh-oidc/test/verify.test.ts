@@ -542,6 +542,80 @@ describe("JWKS cache (4.4: 10 min; unknown kid refetch once per 60 s)", () => {
       spy.mockRestore();
     }
   });
+
+  it("publishes refreshed keys, generation, and imported.clear() atomically across a deferred cache.put", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    let keys = [key.jwk];
+    const srv = jwksServer(() => keys);
+    const jwks = new JwksCache();
+
+    const store = new Map<string, Response>();
+    const url = (r: RequestInfo) => (r instanceof Request ? r.url : String(r));
+    let putCalls = 0;
+    let signalSecondPut!: () => void;
+    const secondPutStarted = new Promise<void>((r) => {
+      signalSecondPut = r;
+    });
+    let releaseSecondPut!: () => void;
+    const secondPutGate = new Promise<void>((r) => {
+      releaseSecondPut = r;
+    });
+
+    const cache = {
+      match: async (r: RequestInfo) => store.get(url(r))?.clone(),
+      put: async (r: RequestInfo, res: Response) => {
+        putCalls++;
+        if (putCalls === 2) {
+          signalSecondPut();
+          await secondPutGate;
+        }
+        store.set(url(r), res.clone());
+      },
+    } as unknown as Cache;
+
+    const o = (now: number) => ({
+      fetch: srv.fetch,
+      now: () => now,
+      jwks,
+      cache,
+    });
+
+    const jwtOldK1 = await sign(good(), key);
+    const jwtNewK1 = await sign(good(), rotatedSameKid);
+    const jwtK2 = await sign(good(), other);
+
+    try {
+      // Prime isolate cache with k1 (old key material).
+      await expect(verify(jwtOldK1, pins, o(T))).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(1);
+      expect(jwks.imported.has(key.jwk.kid)).toBe(true);
+
+      // Rotate k1's key material and add k2, then trigger a forced refresh via k2.
+      keys = [rotatedSameKid.jwk, other.jwk];
+      const refreshReq = verify(jwtK2, pins, o(T + 1_000));
+      await secondPutStarted;
+
+      // While cache.put is pending, the new JWKS must not be published alongside
+      // the stale imported key: keys/generation/imported stay on the prior snapshot.
+      expect(jwks.keys).toEqual([key.jwk]);
+      expect(jwks.generation).toBe(1);
+      expect(await codeOf(verify(jwtK2, pins, o(T + 1_001)))).toBe("kid");
+
+      // Once cache.put finishes, keys, generation, and imported.clear() publish together.
+      releaseSecondPut();
+      await expect(refreshReq).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(2);
+      await expect(verify(jwtNewK1, pins, o(T + 1_002))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldK1, pins, o(T + 1_002)))).toBe(
+        "signature",
+      );
+    } finally {
+      releaseSecondPut();
+    }
+  });
 });
 
 describe("pinsFromEnv (4.4, 6.3)", () => {

@@ -195,6 +195,7 @@ async function loadJwks(
       fetchedAt = at;
     else res = undefined;
   }
+  let keys: Jwk[];
   if (!res) {
     try {
       res = await o.fetch(GITHUB_OIDC_JWKS_URL);
@@ -211,7 +212,7 @@ async function loadJwks(
     } catch {
       throw new OidcError("jwks");
     }
-    j.keys = parseJwks(body);
+    keys = parseJwks(body);
     if (o.cache)
       await o.cache
         .put(
@@ -226,8 +227,9 @@ async function loadJwks(
         )
         .catch(() => {});
   } else {
-    j.keys = parseJwks(await res.json().catch(() => null));
+    keys = parseJwks(await res.json().catch(() => null));
   }
+  j.keys = keys;
   j.fetchedAt = fetchedAt;
   j.generation++;
   j.imported.clear();
