@@ -1724,6 +1724,10 @@ describe("validateHostedEnv across install variants", () => {
     vars: {
       ...BASE_TEMPLATE.vars,
       PLAN: plan,
+      // Survives metadata.ts rendering (which normalizes PLAN to "paid") so
+      // tests can prove free/trial vs paid release fixtures are distinct on
+      // both create and upgrade.
+      RELEASE_FIXTURE_KIND: plan,
       ACCESS_TEAM_DOMAIN: "{{ACCESS_TEAM_DOMAIN}}",
       ACCESS_CLIENT_ID: "{{ACCESS_CLIENT_ID}}",
     },
@@ -1947,8 +1951,10 @@ describe("validateHostedEnv across install variants", () => {
           ...(v.googleWithoutDomains ? { googleWithoutDomains: true } : {}),
         }),
       );
+      const expectedFixtureKind = v.releaseKind === "paid" ? "paid" : "free";
       const env = renderedEnv(s, inst.id);
       expect(env.HOSTED).toBe("1");
+      expect(env.RELEASE_FIXTURE_KIND).toBe(expectedFixtureKind);
       if (v.releaseKind === "free") {
         expect(env.TIER).toBeUndefined();
         expect(env.FREE_STORAGE_BYTES).toBe(
@@ -1980,6 +1986,7 @@ describe("validateHostedEnv across install variants", () => {
       const up = keep(await p.upgrade(inst.id, "0.24.0"));
       expect(up.ok).toBe(true);
       const upgradedEnv = renderedEnv(s, inst.id);
+      expect(upgradedEnv.RELEASE_FIXTURE_KIND).toBe(expectedFixtureKind);
       assertHostedBindingsAndExclusions(
         s,
         inst.id,

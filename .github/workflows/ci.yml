@@ -574,16 +574,16 @@ jobs:
           out=$(mktemp)
           trap 'rm -f "$out"' EXIT
           pnpm exec vitest run test/minimal-env.test.ts --reporter=verbose --reporter=json --outputFile="$out"
-          node -e '
-            const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-            const tests = r.testResults.flatMap((f) => f.assertionResults);
-            const passed = tests.filter((a) => a.status === "passed");
-            const skipped = tests.filter((a) => a.status === "skipped" || a.status === "pending" || a.status === "todo");
-            if (passed.length === 0) { console.error("::error::minimal-env.test.ts ran 0 passing tests"); process.exit(1); }
-            if (skipped.length > 0) { console.error("::error::minimal-env.test.ts had skipped tests:", skipped.map((a) => a.fullName)); process.exit(1); }
-            if (!passed.some((a) => /recall|keyword/i.test(a.fullName))) { console.error("::error::minimal-env.test.ts passed no recall/keyword fallback test"); process.exit(1); }
-            console.log(`minimal-env proof: ${passed.length} tests passed (0 skipped)`);
-          ' "$out"
+          node - "$out" <<'NODE'
+          const r = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+          const tests = r.testResults.flatMap((f) => f.assertionResults);
+          const passed = tests.filter((a) => a.status === "passed");
+          const skipped = tests.filter((a) => a.status === "skipped" || a.status === "pending" || a.status === "todo");
+          if (passed.length === 0) { console.error("::error::minimal-env.test.ts ran 0 passing tests"); process.exit(1); }
+          if (skipped.length > 0) { console.error("::error::minimal-env.test.ts had skipped tests:", skipped.map((a) => a.fullName)); process.exit(1); }
+          if (!passed.some((a) => /recall|keyword/i.test(a.fullName))) { console.error("::error::minimal-env.test.ts passed no recall/keyword fallback test"); process.exit(1); }
+          console.log(`minimal-env proof: ${passed.length} tests passed (0 skipped)`);
+          NODE
 
   # The required check: green only when every overlay check succeeded. always()
   # so it runs, and reports red, when a job fails or is cancelled: a skipped job
