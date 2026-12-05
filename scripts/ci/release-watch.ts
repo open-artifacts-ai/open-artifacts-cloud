@@ -12,6 +12,11 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  collectPinLandTriage,
+  formatPinLandTriageBody,
+  type PinLandTriage,
+} from "./cloud-pin-land-triage.ts";
 import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
 
@@ -32,6 +37,8 @@ export type DecideInput = {
   versions?: string;
   /** A pin run: whether any of its jobs ran (an idle run has none). Default true. */
   ranAJob?: boolean;
+  /** Optional structured triage enrichment for a failed pin-land run. */
+  pinLandTriage?: PinLandTriage;
 };
 export type Decision = {
   action: "rerun" | "gaveup" | "pinfailed" | "close" | "none";
@@ -112,11 +119,20 @@ function decidePin(i: DecideInput, workflow: Watched): Decision {
   const stages = jobs
     .map((j) => `- job: ${j.name}, failed step: ${j.failedStep}`)
     .join("\n");
+  const body =
+    workflow === "pin-land"
+      ? formatPinLandTriageBody({
+          attempt: i.attempt,
+          runUrl: i.runUrl,
+          pinLandFailedJobs: jobs,
+          triage: i.pinLandTriage,
+        })
+      : `${workflow} failed (attempt ${i.attempt}); nothing is rerun. A person picks it up.\n\n${stages}\nrun: ${i.runUrl}`;
   return {
     action: "pinfailed",
     tag: "",
     title,
-    body: `${workflow} failed (attempt ${i.attempt}); nothing is rerun. A person picks it up.\n\n${stages}\nrun: ${i.runUrl}`,
+    body,
     log: "pin run failed: one issue, nothing is rerun",
   };
 }
@@ -272,7 +288,19 @@ export function collect(
         ?.name ?? "unknown",
     ),
   }));
-  if (pinRun) return out;
+  if (pinRun) {
+    if (workflow === "pin-land") {
+      try {
+        out.pinLandTriage = collectPinLandTriage(
+          { repo: c.repo, headSha: c.headSha },
+          exec,
+        );
+      } catch {
+        // Enrichment always fails open; never block issue reporting.
+      }
+    }
+    return out;
+  }
   try {
     const list = json<{
       artifacts?: { id: number; name: string; expired?: boolean }[];

@@ -197,7 +197,7 @@ describe("pin-bump and pin-land runs", () => {
     expect(workflowOf(".github/workflows/release.yml")).toBe("release");
     expect(() => workflowOf(".github/workflows/ci.yml")).toThrow();
   });
-  it("collect reads no PUBLIC_PIN for them, and the jobs of a green run", () => {
+  it("collect reads no PUBLIC_PIN for pin-bump, and fails open on pin-land triage enrichment", () => {
     const calls: string[][] = [];
     const ex: Exec = (_c, args) => {
       calls.push(args);
@@ -223,7 +223,25 @@ describe("pin-bump and pin-land runs", () => {
         return { code: 0, stdout: '{"artifacts":[]}', stderr: "" };
       return { code: 1, stdout: "", stderr: "unexpected" };
     };
-    const out = collect(
+    const bumpOut = collect(
+      {
+        repo: "o/r",
+        runId: "41",
+        status: "completed",
+        conclusion: "failure",
+        attempt: 1,
+        runName: "pin-bump",
+        workflow: "pin-bump",
+        runUrl: RUN,
+        headSha: "a".repeat(40),
+      },
+      ex,
+      () => "x",
+    );
+    expect(bumpOut.failedJobs).toEqual([{ name: "land", failedStep: "Land" }]);
+    expect(calls.flat().join(" ")).not.toContain("PUBLIC_PIN");
+
+    const landOut = collect(
       {
         repo: "o/r",
         runId: "42",
@@ -238,8 +256,12 @@ describe("pin-bump and pin-land runs", () => {
       ex,
       () => "x",
     );
-    expect(out.failedJobs).toEqual([{ name: "land", failedStep: "Land" }]);
-    expect(calls.flat().join(" ")).not.toContain("PUBLIC_PIN");
+    expect(landOut.failedJobs).toEqual([{ name: "land", failedStep: "Land" }]);
+    expect(landOut.pinLandTriage).toEqual({});
+    const decided = decide(landOut);
+    expect(decided.action).toBe("pinfailed");
+    expect(decided.body).toContain(RUN);
+    expect(decided.body).toContain("scripts/dev-overlay.sh");
   });
 });
 
@@ -480,7 +502,7 @@ describe("release-watch.yml", () => {
     expect(String(wf.jobs.decide.steps[2].env.STATUS)).toContain(
       "workflow_run.status",
     );
-    for (const a of ["rerun", "gaveup", "close"])
+    for (const a of ["rerun", "gaveup", "pinfailed", "close"])
       expect(String(wf.jobs.issue.if)).toContain(a);
     expect(String(wf.jobs.issue.if)).not.toContain("!= 'none'");
     expect(job.environment).toBe("release-app");

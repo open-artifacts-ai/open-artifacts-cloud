@@ -66,7 +66,7 @@ jobs:
     needs: decide
     if: >-
       github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      contains(fromJSON('["rerun","gaveup","close"]'), needs.decide.outputs.action)
+      contains(fromJSON('["rerun","gaveup","pinfailed","close"]'), needs.decide.outputs.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -86,7 +86,7 @@ jobs:
             close)
               if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi
               ;;
-            rerun|gaveup)
+            rerun|gaveup|pinfailed)
               if [ -n "$open" ]; then
                 gh issue comment "$open" --repo "$REPO" --body "$BODY"
               else
