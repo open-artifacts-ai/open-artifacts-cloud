@@ -862,15 +862,20 @@ check "N5: the provision package's test script runs vitest" \
 # in the overlay. Pre-guard legacy filenames are explicitly allowlisted below;
 # do not add new entries — prefix new files with cloud- or hosted- instead.
 check_cloud_naming() { # repo-root
-  local root=$1 dir f sub top rel bad=0
+  local root=$1 dir f sub top base rel bad=0
   for dir in .github/workflows scripts/ci; do
     [ -d "$root/$dir" ] || continue
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       sub="${f#"$root/$dir"/}"
       top="${sub%%/*}"
+      base="${sub##*/}"
       case "$top" in
-        cloud-*|hosted-*) continue ;;
+        cloud-*|hosted-*)
+          case "$base" in
+            cloud-*|hosted-*) continue ;;
+          esac
+          ;;
       esac
       rel="$dir/$sub"
       case "$rel" in
@@ -988,7 +993,7 @@ mkdir -p "$T/ng/.github/workflows" "$T/ng/scripts/ci"
 : > "$T/ng/.github/workflows/hosted-new.yml"
 : > "$T/ng/scripts/ci/cloud-new.ts"
 mkdir -p "$T/ng/scripts/ci/cloud-helpers"
-: > "$T/ng/scripts/ci/cloud-helpers/helper.ts"
+: > "$T/ng/scripts/ci/cloud-helpers/cloud-helper.ts"
 ln -s cloud-new.ts "$T/ng/scripts/ci/cloud-link.ts"
 expect_exit "naming guard accepts new cloud- and hosted- files, nested dirs, and symlinks" 0 check_cloud_naming "$T/ng"
 : > "$T/ng/scripts/ci/new-collision.ts"

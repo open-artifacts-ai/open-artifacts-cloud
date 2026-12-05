@@ -295,12 +295,10 @@ describe("nonAdditiveReason", () => {
       "0017_image_format.sql",
       "0021_removed_by_sync.sql",
       "0049_push.sql",
+      "0053_account_push.sql",
     ];
-    if (files.includes("0053_account_push.sql")) {
-      expected.push("0053_account_push.sql");
-      const sql = readFileSync(join(dir, "0053_account_push.sql"), "utf8");
-      expect(nonAdditiveReason(sql, true)).toBe("delete_all");
-    }
+    const sql0053 = readFileSync(join(dir, "0053_account_push.sql"), "utf8");
+    expect(nonAdditiveReason(sql0053, true)).toBe("delete_all");
     expect(unreviewedHeld).toEqual(expected);
   });
 });
