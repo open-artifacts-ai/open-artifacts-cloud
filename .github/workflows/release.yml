@@ -431,8 +431,8 @@ jobs:
 
   # Publish to staging R2, then deploy-env.sh staging.
   staging:
-    needs: [build, attach]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}
+    needs: [build, sign-staging, attach]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.sign-staging.result == 'success' && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:

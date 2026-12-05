@@ -52,6 +52,7 @@ function evalJobIf(w: Any, jobName: string, ctx: EvalCtx): boolean {
   const job = w.jobs?.[jobName];
   if (!job) throw new Error(`unknown job: ${jobName}`);
   const cancelled = ctx.cancelled ?? false;
+  const directNeeds = new Set(needsOf(job));
   const ancestors = ancestorsOf(w, jobName);
   const allAncestorsSucceeded =
     !cancelled && ancestors.every((a) => ctx.results[a] === "success");
@@ -86,7 +87,10 @@ function evalJobIf(w: Any, jobName: string, ctx: EvalCtx): boolean {
     if (t === "inputs.drill") return Boolean(ctx.inputs?.drill);
     if (t === "inputs.fail_at") return ctx.inputs?.fail_at ?? "";
     const m = /^needs\.([A-Za-z0-9_-]+)\.result$/.exec(t);
-    if (m) return ctx.results[m[1] as string] ?? "";
+    if (m) {
+      const dep = m[1] as string;
+      return directNeeds.has(dep) ? (ctx.results[dep] ?? "") : "";
+    }
     throw new Error(`unsupported token '${t}' in: ${expr}`);
   };
   const parsePrimary = (): boolean | string => {
@@ -544,8 +548,28 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       }),
     ).toBe(false);
 
+    // staging must directly need sign-staging so a drill cannot advance when
+    // sign-staging fails, cancels, or is skipped.
+    expect(needsOf(w.jobs.staging)).toEqual(
+      expect.arrayContaining(["build", "sign-staging", "attach"]),
+    );
+
     // Fail-closed on cancellation or any non-success direct dependency.
     for (const bad of ["failure", "cancelled", "skipped"] as const) {
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: true },
+          results: { ...drillBase, "sign-staging": bad },
+        }),
+        `staging with sign-staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: true },
+          results: { ...drillBase, build: bad },
+        }),
+        `staging with build=${bad}`,
+      ).toBe(false);
       expect(
         evalJobIf(w, "redline", {
           inputs: { drill: true },
@@ -587,7 +611,7 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
         `prod with prod-preflight=${bad}`,
       ).toBe(false);
     }
-    for (const name of ["redline", "redline-fault", "prod"]) {
+    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
       expect(
         evalJobIf(w, name, {
           cancelled: true,
@@ -599,6 +623,83 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
           },
         }),
         `${name} when cancelled`,
+      ).toBe(false);
+    }
+
+    // Normal release (drill: false): successful attach permits staging,
+    // redline, and prod; redline-fault stays skipped; failed/cancelled/skipped
+    // attach blocks release.
+    const releaseBase: Record<string, JobResult> = {
+      build: "success",
+      "sign-staging": "success",
+      "sign-prod": "success",
+      attach: "success",
+      staging: "success",
+      "prod-preflight": "success",
+    };
+    expect(
+      evalJobIf(w, "staging", {
+        inputs: { drill: false },
+        results: releaseBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline", {
+        inputs: { drill: false },
+        results: releaseBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: false, fail_at: "redline" },
+        results: { ...releaseBase, redline: "success" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: false },
+        results: {
+          ...releaseBase,
+          redline: "success",
+          "redline-fault": "skipped",
+        },
+      }),
+    ).toBe(true);
+
+    for (const bad of ["failure", "cancelled", "skipped"] as const) {
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: false },
+          results: { ...releaseBase, attach: bad },
+        }),
+        `normal release staging with attach=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: false },
+          results: { ...releaseBase, "sign-staging": bad },
+        }),
+        `normal release staging with sign-staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: false },
+          results: { ...releaseBase, attach: bad, staging: "skipped" },
+        }),
+        `normal release redline blocked when attach=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: false },
+          results: {
+            ...releaseBase,
+            attach: bad,
+            staging: "skipped",
+            redline: "skipped",
+            "redline-fault": "skipped",
+          },
+        }),
+        `normal release prod blocked when attach=${bad}`,
       ).toBe(false);
     }
   });
@@ -829,5 +930,35 @@ describe("the shape checks catch what they claim", () => {
         results,
       }),
     ).toBe(false);
+  });
+
+  it("evalJobIf scopes needs.<job>.result strictly to declared direct needs", () => {
+    const w: Any = {
+      jobs: {
+        a: {},
+        b: { needs: ["a"] },
+        // `a` is a transitive ancestor of `c`, not a direct `needs` of `c`.
+        c: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result == 'success' && needs.b.result == 'success' }}",
+        },
+        // Undeclared `needs.a.result` evaluates to empty/falsy.
+        d: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result }}",
+        },
+        e: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result == '' }}",
+        },
+      },
+    };
+    const results: Record<string, JobResult> = { a: "success", b: "success" };
+    expect(evalJobIf(w, "c", { results })).toBe(false);
+    expect(evalJobIf(w, "d", { results })).toBe(false);
+    expect(evalJobIf(w, "e", { results })).toBe(true);
+    // Declaring `a` in direct `needs` allows the lookup to succeed.
+    w.jobs.c.needs = ["a", "b"];
+    expect(evalJobIf(w, "c", { results })).toBe(true);
   });
 });
