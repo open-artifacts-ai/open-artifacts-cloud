@@ -35,7 +35,6 @@ jobs:
       action: ${{ steps.decide.outputs.action }}
       tag: ${{ steps.decide.outputs.tag }}
       title: ${{ steps.decide.outputs.title }}
-      body: ${{ steps.decide.outputs.body }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -60,39 +59,55 @@ jobs:
           WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
+          BODY_FILE: ${{ runner.temp }}/release-watch-body.md
         run: node --experimental-strip-types scripts/ci/release-watch.ts decide
+      - name: Upload issue body
+        if: contains(fromJSON('["rerun","gaveup","pinfailed","close"]'), steps.decide.outputs.action)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-watch-body
+          path: ${{ runner.temp }}/release-watch-body.md
+          retention-days: 7
 
   issue:
     needs: decide
     if: >-
       github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      contains(fromJSON('["rerun","gaveup","close"]'), needs.decide.outputs.action)
+      contains(fromJSON('["rerun","gaveup","pinfailed","close"]'), needs.decide.outputs.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
+      - name: Download issue body
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-watch-body
+          path: ${{ runner.temp }}/release-watch-body
       - name: Keep the issue for this tag in step
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ACTION: ${{ needs.decide.outputs.action }}
           TITLE: ${{ needs.decide.outputs.title }}
-          BODY: ${{ needs.decide.outputs.body }}
+          BODY_FILE: ${{ runner.temp }}/release-watch-body/release-watch-body.md
         run: |
           set -euo pipefail
-          open=$(gh issue list --repo "$REPO" --state open --label blocker --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')
+          open=$(gh api --paginate --slurp "repos/$REPO/issues?state=open&labels=blocker&per_page=100" | jq -r '[.[][] | select(.pull_request == null and .title == env.TITLE) | .number][0] // empty')
           case "$ACTION" in
             close)
-              if [ -n "$open" ]; then gh issue close "$open" --repo "$REPO" --comment "$BODY"; fi
-              ;;
-            rerun|gaveup)
               if [ -n "$open" ]; then
-                gh issue comment "$open" --repo "$REPO" --body "$BODY"
+                gh issue comment "$open" --repo "$REPO" --body-file "$BODY_FILE"
+                gh issue close "$open" --repo "$REPO"
+              fi
+              ;;
+            rerun|gaveup|pinfailed)
+              if [ -n "$open" ]; then
+                gh issue comment "$open" --repo "$REPO" --body-file "$BODY_FILE"
               else
                 labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
                 grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-                gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body "$BODY"
+                gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body-file "$BODY_FILE"
               fi
               ;;
             *) echo "action is '$ACTION': nothing to write" ;;

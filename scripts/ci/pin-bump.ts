@@ -404,6 +404,8 @@ type CiRun = {
   head_sha: string;
   status: string;
   conclusion: string | null;
+  run_attempt?: number;
+  html_url?: string;
 };
 type CiJob = {
   name: string;
@@ -425,8 +427,23 @@ type CiJob = {
 /** fullCiRun's answer: land, the branch is red (a verdict read in full), or not known yet. */
 export type CiVerdict =
   | { kind: "green" }
-  | { kind: "red"; why: string }
+  | {
+      kind: "red";
+      why: string;
+      ciRunId?: number;
+      ciRunAttempt?: number;
+      ciRunUrl?: string;
+    }
   | { kind: "unknown"; why: string };
+
+export type PinLandTriageContext = {
+  runAttempt?: number;
+  branch: string;
+  branchHeadSha?: string;
+  ciRunId?: number;
+  ciRunAttempt?: number;
+  ciRunUrl?: string;
+};
 
 function fullCiRun(
   r: ReturnType<typeof reader>,
@@ -462,18 +479,33 @@ function fullCiRun(
       kind: "unknown",
       why: `${at} is ${run.status}/${run.conclusion}: not known yet, read again later`,
     };
+  const runAttempt =
+    typeof run.run_attempt === "number" &&
+    Number.isInteger(run.run_attempt) &&
+    run.run_attempt >= 1
+      ? run.run_attempt
+      : undefined;
+  const ciMeta = {
+    ciRunId: run.id,
+    ...(runAttempt !== undefined ? { ciRunAttempt: runAttempt } : {}),
+    ...(typeof run.html_url === "string" && run.html_url
+      ? { ciRunUrl: run.html_url }
+      : {}),
+  };
   if (rr !== "success")
     return {
       kind: "red",
       why: `${at} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
+      ...ciMeta,
     };
+  const jobsPath =
+    runAttempt !== undefined
+      ? `actions/runs/${run.id}/attempts/${runAttempt}/jobs?per_page=100`
+      : `actions/runs/${run.id}/jobs?filter=latest&per_page=100`;
   const jobs = (
-    JSON.parse(
-      r.api(`actions/runs/${run.id}/jobs?filter=latest&per_page=100`, [
-        "--paginate",
-        "--slurp",
-      ]),
-    ) as { jobs: CiJob[] }[]
+    JSON.parse(r.api(jobsPath, ["--paginate", "--slurp"])) as {
+      jobs: CiJob[];
+    }[]
   ).flatMap((pg) => pg.jobs);
   for (const name of required) {
     const job = jobs.find((j) => j.name === name);
@@ -487,6 +519,7 @@ function fullCiRun(
       return {
         kind: "red",
         why: `required job ${name} is ${job?.conclusion} in ${at}; ${left}`,
+        ...ciMeta,
       };
   }
   // The pin-only short path (pin-only-step.ts, the one rule): ran means not a
@@ -501,6 +534,7 @@ function fullCiRun(
     return {
       kind: "red",
       why: `job ${po.job} in ${at} took the pin-only short path, not a full run; ${left}`,
+      ...ciMeta,
     };
   return { kind: "green" };
 }
@@ -531,6 +565,7 @@ export function landBranch(o: {
   publicRepo: string;
   branch: string;
   landBot?: string;
+  onTriageContext?: (ctx: PinLandTriageContext) => void;
 }): LandResult {
   const m = /^pin-land\/(v\d{1,6}\.\d{1,6}\.\d{1,6})$/.exec(o.branch);
   if (!m?.[1]) throw new Error(`${o.branch} is not ${LAND_PREFIX}vX.Y.Z`);
@@ -547,6 +582,7 @@ export function landBranch(o: {
     };
   }
   const head = r.sha(`git/ref/heads/${o.branch}`);
+  o.onTriageContext?.({ branch: o.branch, branchHeadSha: head });
   const hc = r.json<{
     author: { login?: string } | null;
     committer: { login?: string } | null;
@@ -584,6 +620,17 @@ export function landBranch(o: {
     return { action: "waiting", why: ci.why };
   }
   const red = ci.kind === "red";
+  if (red) {
+    o.onTriageContext?.({
+      branch: o.branch,
+      branchHeadSha: head,
+      ...(ci.ciRunId !== undefined ? { ciRunId: ci.ciRunId } : {}),
+      ...(ci.ciRunAttempt !== undefined
+        ? { ciRunAttempt: ci.ciRunAttempt }
+        : {}),
+      ...(ci.ciRunUrl ? { ciRunUrl: ci.ciRunUrl } : {}),
+    });
+  }
   if (red && main === parent) throw new Error(ci.why);
   // The same release pipeline gate a PR bump waits on before it is armed.
   const wait = gateRefusal(readGate(o.read, o.repo, mainPin));
@@ -665,6 +712,7 @@ export function land(o: {
   repo: string;
   publicRepo: string;
   landBot?: string;
+  onTriageContext?: (ctx: PinLandTriageContext) => void;
 }): { branch: string; result?: LandResult; error?: string }[] {
   const refs = JSON.parse(
     gh(o.read, [
@@ -696,9 +744,20 @@ export function land(o: {
         },
       };
     }
+    let branchCtx: PinLandTriageContext | undefined;
     try {
-      return { branch, result: landBranch({ ...o, branch }) };
+      return {
+        branch,
+        result: landBranch({
+          ...o,
+          branch,
+          onTriageContext: (ctx) => {
+            branchCtx = ctx;
+          },
+        }),
+      };
     } catch (e) {
+      if (branchCtx) o.onTriageContext?.(branchCtx);
       return { branch, error: String(e instanceof Error ? e.message : e) };
     }
   });
@@ -779,12 +838,16 @@ function main(argv: string[]) {
   if (mode === "land") {
     const token = process.env.READ_TOKEN;
     if (!token) throw new Error("land reads with READ_TOKEN, which is unset");
+    const triageByBranch = new Map<string, PinLandTriageContext>();
     const results = land({
       exec: realExec,
       read: execWithToken(token),
       repo: flag(argv, "repo"),
       publicRepo: flag(argv, "public", PUBLIC_REPO),
       landBot: process.env.LAND_BOT || undefined,
+      onTriageContext: (ctx) => {
+        if (ctx.branch) triageByBranch.set(ctx.branch, ctx);
+      },
     });
     for (const x of results)
       console.error(
@@ -793,8 +856,28 @@ function main(argv: string[]) {
           : `pin-bump: ${x.branch}: ${x.result?.action} ${JSON.stringify(x.result)}`,
       );
     if (results.length === 0) console.error("pin-bump: nothing staged");
-    if (results.some((x) => x.error))
+    const failed = results.filter((x) => x.error);
+    if (failed.length > 0) {
+      const triageOut = process.env.PIN_LAND_TRIAGE_OUT;
+      const triageCtx = failed
+        .map((x) => triageByBranch.get(x.branch))
+        .find((c): c is PinLandTriageContext => c !== undefined);
+      if (triageOut && triageCtx) {
+        try {
+          const rawAttempt = Number(
+            process.env.PIN_LAND_RUN_ATTEMPT ?? process.env.GITHUB_RUN_ATTEMPT,
+          );
+          const payload: PinLandTriageContext =
+            Number.isInteger(rawAttempt) && rawAttempt >= 1
+              ? { ...triageCtx, runAttempt: rawAttempt }
+              : triageCtx;
+          writeFileSync(triageOut, JSON.stringify(payload));
+        } catch {
+          // Best-effort triage context; never mask the land error.
+        }
+      }
       throw new Error("a staged pin could not land (above)");
+    }
     return;
   }
   if (mode === "apply") {

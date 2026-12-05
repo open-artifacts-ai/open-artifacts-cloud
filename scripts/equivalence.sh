@@ -182,6 +182,9 @@ ALLOW=(
   scripts/ci/pin-only-step.test.ts
   scripts/ci/tag-redline-green.ts
   scripts/ci/tag-redline-green.test.ts
+  # Structured triage report for pin-land failure issues (Phase 1 PR 5).
+  scripts/ci/cloud-pin-land-triage.ts
+  scripts/ci/cloud-pin-land-triage.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

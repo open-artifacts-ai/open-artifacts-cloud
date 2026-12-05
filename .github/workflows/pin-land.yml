@@ -100,4 +100,14 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           READ_TOKEN: ${{ github.token }}
           LAND_BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          PIN_LAND_TRIAGE_OUT: ${{ runner.temp }}/pin-land-triage.json
+          PIN_LAND_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts land --repo "$GITHUB_REPOSITORY"
+      - name: Upload triage context on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pin-land-triage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pin-land-triage.json
+          if-no-files-found: ignore
+          retention-days: 7
