@@ -528,6 +528,7 @@ jobs:
   # The existing suite, called at this commit. Secrets by name, never inherit.
   redline:
     needs: [build, staging]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.staging.result == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -548,7 +549,7 @@ jobs:
   # Drill only: the redline stage fails after the suite passed.
   redline-fault:
     needs: [redline]
-    if: ${{ inputs.drill && inputs.fail_at == 'redline' }}
+    if: ${{ !cancelled() && needs.redline.result == 'success' && inputs.drill && inputs.fail_at == 'redline' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:

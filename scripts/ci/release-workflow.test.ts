@@ -20,6 +20,122 @@ const jobsOf = (w: Any): [string, Any][] => Object.entries(w.jobs ?? {});
 const stepsOf = (job: Any): Any[] => job.steps ?? [];
 const needsOf = (job: Any): string[] =>
   job.needs === undefined ? [] : [job.needs].flat();
+const STATUS_CHECK_FN = /\b(success|failure|cancelled|always)\s*\(\s*\)/;
+
+type JobResult = "success" | "failure" | "cancelled" | "skipped";
+type EvalCtx = {
+  cancelled?: boolean;
+  inputs?: { drill?: boolean; fail_at?: string };
+  results: Record<string, JobResult>;
+};
+
+/** All transitive upstream jobs of `jobName` in `w`. */
+function ancestorsOf(w: Any, jobName: string): string[] {
+  const seen = new Set<string>();
+  const stack = [...needsOf(w.jobs?.[jobName] ?? {})];
+  while (stack.length > 0) {
+    const cur = stack.pop() as string;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const n of needsOf(w.jobs?.[cur] ?? {})) stack.push(n);
+  }
+  return [...seen];
+}
+
+/**
+ * Evaluates a job's `if:` under GitHub Actions semantics: when no status-check
+ * function is present, GHA implicitly wraps the condition with `success() &&`,
+ * where `success()` is false if any transitive ancestor failed, cancelled, or
+ * was skipped.
+ */
+function evalJobIf(w: Any, jobName: string, ctx: EvalCtx): boolean {
+  const job = w.jobs?.[jobName];
+  if (!job) throw new Error(`unknown job: ${jobName}`);
+  const cancelled = ctx.cancelled ?? false;
+  const ancestors = ancestorsOf(w, jobName);
+  const allAncestorsSucceeded =
+    !cancelled && ancestors.every((a) => ctx.results[a] === "success");
+  const raw =
+    job.if === undefined
+      ? "success()"
+      : String(job.if)
+          .trim()
+          .replace(/^\$\{\{\s*/, "")
+          .replace(/\s*\}\}$/, "");
+  const expr = STATUS_CHECK_FN.test(raw) ? raw : `success() && (${raw})`;
+
+  const tokens =
+    expr.match(
+      /&&|\|\||==|!=|[()!]|'[^']*'|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g,
+    ) ?? [];
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const next = () => tokens[pos++];
+
+  const parseValue = (): boolean | string => {
+    const t = next();
+    if (t === undefined) throw new Error(`unexpected end in: ${expr}`);
+    if (t === "success()") return allAncestorsSucceeded;
+    if (t === "cancelled()") return cancelled;
+    if (t === "always()") return true;
+    if (t === "failure()")
+      return !cancelled && ancestors.some((a) => ctx.results[a] === "failure");
+    if (t === "true") return true;
+    if (t === "false") return false;
+    if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1);
+    if (t === "inputs.drill") return Boolean(ctx.inputs?.drill);
+    if (t === "inputs.fail_at") return ctx.inputs?.fail_at ?? "";
+    const m = /^needs\.([A-Za-z0-9_-]+)\.result$/.exec(t);
+    if (m) return ctx.results[m[1] as string] ?? "";
+    throw new Error(`unsupported token '${t}' in: ${expr}`);
+  };
+  const parsePrimary = (): boolean | string => {
+    if (peek() === "(") {
+      next();
+      const v = parseOr();
+      if (next() !== ")") throw new Error(`missing ')' in: ${expr}`);
+      return v;
+    }
+    if (peek() === "!") {
+      next();
+      return !parsePrimary();
+    }
+    return parseValue();
+  };
+  const parseEq = (): boolean | string => {
+    let left = parsePrimary();
+    while (peek() === "==" || peek() === "!=") {
+      const op = next();
+      const right = parsePrimary();
+      left = op === "==" ? left === right : left !== right;
+    }
+    return left;
+  };
+  const parseAnd = (): boolean | string => {
+    let left = parseEq();
+    while (peek() === "&&") {
+      next();
+      const right = parseEq();
+      left = Boolean(left) && Boolean(right);
+    }
+    return left;
+  };
+  const parseOr = (): boolean | string => {
+    let left = parseAnd();
+    while (peek() === "||") {
+      next();
+      const right = parseAnd();
+      left = Boolean(left) || Boolean(right);
+    }
+    return left;
+  };
+  const result = Boolean(parseOr());
+  if (pos !== tokens.length)
+    throw new Error(
+      `trailing tokens '${tokens.slice(pos).join(" ")}' in: ${expr}`,
+    );
+  return result;
+}
 const text = (s: Any) =>
   [s.run ?? "", JSON.stringify(s.with ?? {}), JSON.stringify(s.env ?? {})].join(
     "\n",
@@ -356,6 +472,136 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
           /\$\{\{\s*(inputs|github\.event)\./,
         );
   });
+
+  it("redline, redline-fault, and prod do not silently skip when attach is skipped in a drill, and fail closed", () => {
+    const w = wf();
+    // Every drill-active job downstream of attach must carry an explicit
+    // status-check function so GHA does not prepend implicit success().
+    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
+      expect(w.jobs[name].if, `${name} must have an explicit if`).toBeDefined();
+      expect(
+        String(w.jobs[name].if),
+        `${name} must not rely on implicit success()`,
+      ).toMatch(STATUS_CHECK_FN);
+    }
+
+    const drillBase: Record<string, JobResult> = {
+      build: "success",
+      "sign-staging": "success",
+      "sign-prod": "skipped",
+      attach: "skipped",
+      staging: "success",
+      "prod-preflight": "success",
+    };
+
+    // Normal drill (e.g. fail_at=prod-deploy:3): attach is skipped, yet
+    // staging, redline, and prod all run; redline-fault stays skipped.
+    expect(
+      evalJobIf(w, "staging", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: drillBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: drillBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: { ...drillBase, redline: "success" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: {
+          ...drillBase,
+          redline: "success",
+          "redline-fault": "skipped",
+        },
+      }),
+    ).toBe(true);
+
+    // Drill with fail_at=redline: redline-fault runs when redline succeeds,
+    // and prod is blocked if redline-fault fails.
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: true, fail_at: "redline" },
+        results: { ...drillBase, redline: "success" },
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: true, fail_at: "redline" },
+        results: {
+          ...drillBase,
+          redline: "success",
+          "redline-fault": "failure",
+        },
+      }),
+    ).toBe(false);
+
+    // Fail-closed on cancellation or any non-success direct dependency.
+    for (const bad of ["failure", "cancelled", "skipped"] as const) {
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: true },
+          results: { ...drillBase, build: bad },
+        }),
+        `redline with build=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: true },
+          results: { ...drillBase, staging: bad },
+        }),
+        `redline with staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline-fault", {
+          inputs: { drill: true, fail_at: "redline" },
+          results: { ...drillBase, redline: bad },
+        }),
+        `redline-fault with redline=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: true },
+          results: { ...drillBase, redline: bad, "redline-fault": "skipped" },
+        }),
+        `prod with redline=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: true },
+          results: {
+            ...drillBase,
+            "prod-preflight": bad,
+            redline: "success",
+            "redline-fault": "skipped",
+          },
+        }),
+        `prod with prod-preflight=${bad}`,
+      ).toBe(false);
+    }
+    for (const name of ["redline", "redline-fault", "prod"]) {
+      expect(
+        evalJobIf(w, name, {
+          cancelled: true,
+          inputs: { drill: true, fail_at: "redline" },
+          results: {
+            ...drillBase,
+            redline: "success",
+            "redline-fault": "success",
+          },
+        }),
+        `${name} when cancelled`,
+      ).toBe(false);
+    }
+  });
 });
 
 describe("the shape checks catch what they claim", () => {
@@ -549,5 +795,39 @@ describe("the shape checks catch what they claim", () => {
     expect(drillProd(w)).toEqual([]);
     w.jobs.p = { environment: "${{ vars.ENV }}" };
     expect(() => drillProd(w)).toThrow(/unreadable/);
+  });
+
+  it("implicit success() skips downstream jobs when a transitive ancestor is skipped", () => {
+    const w: Any = {
+      jobs: {
+        attach: { if: "${{ !inputs.drill }}" },
+        staging: {
+          needs: ["attach"],
+          if: "${{ !cancelled() && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}",
+        },
+        redlineNoIf: { needs: ["staging"] },
+        redlineFaultNoStatusFn: {
+          needs: ["redlineNoIf"],
+          if: "${{ inputs.drill && inputs.fail_at == 'redline' }}",
+        },
+      },
+    };
+    const results: Record<string, JobResult> = {
+      attach: "skipped",
+      staging: "success",
+      redlineNoIf: "success",
+    };
+    expect(evalJobIf(w, "staging", { inputs: { drill: true }, results })).toBe(
+      true,
+    );
+    expect(
+      evalJobIf(w, "redlineNoIf", { inputs: { drill: true }, results }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "redlineFaultNoStatusFn", {
+        inputs: { drill: true, fail_at: "redline" },
+        results,
+      }),
+    ).toBe(false);
   });
 });
