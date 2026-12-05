@@ -1835,6 +1835,7 @@ describe("deploy-env.sh", () => {
     write(
       join(fake, "scripts/ops/deploy-hosted-platform.sh"),
       `#!/usr/bin/env bash
+trap "" TERM
 if [ "$2" = auth-broker ]; then
   bash -c '
     trap "" TERM
