@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -338,12 +339,86 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(updated.installId).toBe("i000000admin");
       expect(updated.keys[0]?.kid).not.toBe("old-orphaned-kid");
       expect(readFileSync(secretsPath, "utf8")).toContain("ADMIN_BROKER_KEY");
+      const pkcs8 = readFileSync(
+        join(s.state, "oa-p-provisioning.secret-val-ADMIN_BROKER_KEY"),
+        "utf8",
+      );
+      const pub = createPublicKey(
+        createPrivateKey({
+          key: Buffer.from(pkcs8, "base64url"),
+          format: "der",
+          type: "pkcs8",
+        }),
+      );
+      const derivedX = pub.export({ format: "jwk" }).x as string;
+      const derivedKid = createHash("sha256")
+        .update(Buffer.from(derivedX, "base64url"))
+        .digest("base64url")
+        .slice(0, 16);
+      expect(updated.keys[0]).toEqual({ kid: derivedKid, x: derivedX });
       expect(
         post.log.filter((l) => l.startsWith("stdin-len ADMIN_BROKER_KEY ")),
       ).toHaveLength(1);
       expect(
         post.log.filter((l) => l.startsWith("wrapper provisioning prod")),
       ).toHaveLength(1);
+      clean(a2);
+    });
+    it("atomicity: missing registry entry with existing old secret puts secret before registry entry so failed secret put leaves entry absent and retry repairs to a matched pair", () => {
+      const s = setup({
+        exists: brokers,
+        secrets: { "oa-p-provisioning": ["ADMIN_BROKER_KEY"] },
+        files: { "fail-put-ADMIN_BROKER_KEY": "" },
+      });
+      const kvPath = join(s.state, `kv-${REG}-install:i000000admin`);
+      const v1 = join(s.sb.dir, "versions-a1");
+      write(join(v1, ".keep"), "");
+      const a1 = s.upload("provisioning", { VERSIONS_DIR: v1 });
+      expect(a1.code, a1.err).toBe(0);
+      // Attempt 1 post-promote fails while putting the private secret: the
+      // registry entry must NOT have been written beforehand.
+      const post1 = s.run("provisioning", {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v1,
+        DEPLOY_TAG: UPLOAD_TAG,
+      });
+      expect(post1.code).toBe(1);
+      expect(existsSync(kvPath)).toBe(false);
+
+      // Attempt 2 (after transient failure clears): still sees missing registry
+      // entry, does NOT skip repair, and commits a cryptographically matched pair.
+      rmSync(join(s.state, "fail-put-ADMIN_BROKER_KEY"));
+      const v2 = join(s.sb.dir, "versions-a2");
+      write(join(v2, ".keep"), "");
+      const a2 = s.upload("provisioning", { VERSIONS_DIR: v2 });
+      expect(a2.code, a2.err).toBe(0);
+      const post2 = s.run("provisioning", {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v2,
+        DEPLOY_TAG: UPLOAD_TAG,
+      });
+      expect(post2.code, post2.err).toBe(0);
+      const updated = JSON.parse(readFileSync(kvPath, "utf8")) as {
+        installId: string;
+        keys: { kid: string; x: string }[];
+      };
+      const pkcs8 = readFileSync(
+        join(s.state, "oa-p-provisioning.secret-val-ADMIN_BROKER_KEY"),
+        "utf8",
+      );
+      const pub = createPublicKey(
+        createPrivateKey({
+          key: Buffer.from(pkcs8, "base64url"),
+          format: "der",
+          type: "pkcs8",
+        }),
+      );
+      const derivedX = pub.export({ format: "jwk" }).x as string;
+      const derivedKid = createHash("sha256")
+        .update(Buffer.from(derivedX, "base64url"))
+        .digest("base64url")
+        .slice(0, 16);
+      expect(updated.keys[0]).toEqual({ kid: derivedKid, x: derivedX });
       clean(a2);
     });
     it("refuses a Worker that does not exist before building or writing anything", () => {

@@ -1813,7 +1813,7 @@ describe("deploy-env.sh", () => {
     }
   });
 
-  it("cleanup terminates and reaps nested background upload process trees before removing wrangler.promote.jsonc", async () => {
+  it("cleanup terminates and reaps TERM-resistant nested background upload process trees via SIGKILL within bounded timeout", async () => {
     const sb = sandbox({ pnpm: "exit 0", curl });
     const state = join(sb.dir, "state");
     mkdirSync(state);
@@ -1826,16 +1826,20 @@ describe("deploy-env.sh", () => {
     const promoteCfg = join(root, "apps/auth-broker/wrangler.promote.jsonc");
     rmSync(promoteCfg, { force: true });
     // Override deploy-hosted-platform.sh so auth-broker spawns a nested child
-    // process (simulating deploy-platform-worker.sh) that signals readiness,
-    // sleeps past on_exit if only the parent is signaled, and would recreate
-    // wrangler.promote.jsonc after cleanup.
+    // process (simulating a TERM-resistant deploy-platform-worker.sh /
+    // wrangler grandchild) that traps/ignores SIGTERM, signals readiness with
+    // its PID, and sleeps 10s before writing wrangler.promote.jsonc. If
+    // reap_pgid called blocking wait before the SIGKILL deadline, cleanup
+    // would hang for 10s; with bounded polling + SIGKILL escalation it exits
+    // promptly (~2s) and kills the grandchild.
     write(
       join(fake, "scripts/ops/deploy-hosted-platform.sh"),
       `#!/usr/bin/env bash
 if [ "$2" = auth-broker ]; then
   bash -c '
-    touch "${ready}"
-    sleep 0.3
+    trap "" TERM
+    echo $$ > "${ready}.tmp" && mv "${ready}.tmp" "${ready}"
+    sleep 10
     echo "{\\"leaked\\":true}" > "${promoteCfg}"
   '
   exit 0
@@ -1881,15 +1885,21 @@ exit 0
         await new Promise((r) => setTimeout(r, 25));
       }
       expect(existsSync(ready)).toBe(true);
+      const grandchildPid = Number(readFileSync(ready, "utf8").trim());
+      expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+      const killedAt = Date.now();
       child.kill("SIGTERM");
       const code = await exited;
+      const elapsedMs = Date.now() - killedAt;
       expect(code).not.toBe(0);
-      // Wait past the stub's 300ms sleep to prove the background child was killed
-      // and reaped before cleanup removed wrangler.promote.jsonc.
-      await new Promise((r) => setTimeout(r, 450));
+      // Must finish via SIGKILL escalation well before the grandchild's 10s sleep.
+      expect(elapsedMs).toBeLessThan(6_000);
+      // Grandchild must already be dead (SIGKILL'd).
+      expect(() => process.kill(grandchildPid, 0)).toThrow();
+      await new Promise((r) => setTimeout(r, 200));
       expect(existsSync(promoteCfg)).toBe(false);
     } finally {
       rmSync(promoteCfg, { force: true });
     }
-  });
+  }, 15_000);
 });

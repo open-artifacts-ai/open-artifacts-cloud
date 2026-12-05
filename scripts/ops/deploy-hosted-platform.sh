@@ -413,6 +413,31 @@ kv_get() {
     *) echo "read $2 from KV $1 failed (HTTP $code)" >&2; return 1 ;;
   esac
 }
+# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin>:
+# Creates or repairs a matched Ed25519 broker key pair (private secret + public
+# KV registry entry). Deletes any stale registry entry first, then puts the
+# private secret BEFORE writing the public entry, so an interrupted repair
+# always leaves the registry entry absent and retry never skips repair with a
+# mismatched pair.
+write_broker_key_pair() {
+  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5"
+  local rc=0 key entry
+  kv_get "$BROKER_REGISTRY_ID" "$rkey" > /dev/null || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
+  if [ "$rc" -eq 0 ]; then
+    cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "" | must "delete stale $rkey" > /dev/null
+  fi
+  key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
+  entry="$(jq -c --arg id "$rid" --arg o "$rorig" '{installId: $id, origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
+  if ! jq -r '.pkcs8' <<< "$key" | put_secret "$w" provisioning "$skey"; then
+    key=""
+    echo "$w: $skey was not set; $rkey left absent, rerun to make both" >&2
+    exit 1
+  fi
+  key=""
+  cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "$entry" | must "write $rkey" > /dev/null
+  echo "$w: registry entry $rkey written"
+}
 # bundle_get <worker>: the deployed script content on stdout; exit 1 on any
 # answer but a 200 with a body that is not JSON (an error envelope is JSON;
 # a bundle never is).
@@ -667,20 +692,7 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
           pending="$VERSIONS_DIR/provisioning.broker-key.$kind.pending"
           if [ -f "$pending" ]; then
             need BROKER_REGISTRY_ID
-            key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
-            entry="$(jq -c --arg id "$rid" --arg o "$rorig" '{installId: $id, origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-            cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "$entry" | must "write $rkey" > /dev/null
-            echo "$W: registry entry $rkey written"
-            if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning "$skey"; then
-              key=""
-              if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "" | must "delete $rkey" > /dev/null; then
-                echo "$W: $skey was not set; $rkey deleted, rerun to make both" >&2
-              else
-                echo "$W: $skey was not set and $rkey could not be deleted: delete it by hand, then rerun" >&2
-              fi
-              exit 1
-            fi
-            key=""
+            write_broker_key_pair "$W" "$rkey" "$skey" "$rid" "$rorig"
             broker_key_put=1
             rc=0
             entry="$(kv_get "$BROKER_REGISTRY_ID" "$rkey")" || rc=$?
@@ -950,12 +962,11 @@ case "$target" in
       done
     fi
     # The admin's registry entry (4.3) carries the public half of
-    # ADMIN_BROKER_KEY: a new key when either is missing, entry first (4.6).
-    # A failed secret put deletes the new entry, so the next run makes both
-    # again rather than keeping an entry the secret doesn't match.
+    # ADMIN_BROKER_KEY: a new key when either is missing, secret first (deleting
+    # any stale entry beforehand so an interrupted repair always leaves the
+    # entry absent and retry never skips repair with a mismatched pair).
     # In DEPLOY_MODE=upload (prepare), never write to the live broker registry:
-    # stage the public entry in $VERSIONS_DIR for post-promote so a failed
-    # prepare never leaves a live public key paired with an unpromoted secret.
+    # defer both halves to post-promote via a pending marker in $VERSIONS_DIR.
     KEY="install:i000000admin"
     ADMIN_REGISTRY_STAGED=""
     entry=""
@@ -971,29 +982,16 @@ case "$target" in
         ADMIN_REGISTRY_STAGED=1
         echo "$W: broker key pair ($KEY / ADMIN_BROKER_KEY) deferred to post-promote"
       else
-        key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
-        entry="$(jq -c --arg o "https://admin.$ZONE" '{installId: "i000000admin", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-        cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "$entry" | must "write $KEY" > /dev/null
-        echo "$W: registry entry $KEY written"
-        if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning ADMIN_BROKER_KEY; then
-          key=""
-          if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "" | must "delete $KEY" > /dev/null; then
-            echo "$W: ADMIN_BROKER_KEY was not set; $KEY deleted, rerun to make both" >&2
-          else
-            echo "$W: ADMIN_BROKER_KEY was not set and $KEY could not be deleted: delete it by hand, then rerun" >&2
-          fi
-          exit 1
-        fi
-        key=""
+        write_broker_key_pair "$W" "$KEY" ADMIN_BROKER_KEY i000000admin "https://admin.$ZONE"
       fi
     fi
     # Every deploy: the list can change, and the deployed value can't be read.
     printf '%s' "$ADMIN_IDENTITIES" | put_secret "$W" provisioning ADMIN_IDENTITIES
     # The sign-up host's broker key (signup.<app>, cloud #35, #40): staging,
     # and prod only with signup_deploy "on" (SIGNUP_DEPLOY, set above). Made like
-    # the admin's (entry first, a failed put deletes it; staged in upload mode).
-    # Without it prod gets none: its sign-in stays unavailable (503) and its
-    # sign-ups stay closed.
+    # the admin's (secret first after deleting any stale entry; deferred in
+    # upload mode). Without it prod gets none: its sign-in stays unavailable
+    # (503) and its sign-ups stay closed.
     SIGNUP_KEY_WANTED=""
     SIGNUP_REGISTRY_STAGED=""
     if [ -n "$SIGNUP_DEPLOY" ]; then
@@ -1007,20 +1005,7 @@ case "$target" in
           SIGNUP_REGISTRY_STAGED=1
           echo "$W: broker key pair ($SKEY / SIGNUP_BROKER_KEY) deferred to post-promote"
         else
-          key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
-          entry="$(jq -c --arg o "https://signup.$ZONE" '{installId: "i00000signup", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-          cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "$entry" | must "write $SKEY" > /dev/null
-          echo "$W: registry entry $SKEY written"
-          if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning SIGNUP_BROKER_KEY; then
-            key=""
-            if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "" | must "delete $SKEY" > /dev/null; then
-              echo "$W: SIGNUP_BROKER_KEY was not set; $SKEY deleted, rerun to make both" >&2
-            else
-              echo "$W: SIGNUP_BROKER_KEY was not set and $SKEY could not be deleted: delete it by hand, then rerun" >&2
-            fi
-            exit 1
-          fi
-          key=""
+          write_broker_key_pair "$W" "$SKEY" SIGNUP_BROKER_KEY i00000signup "https://signup.$ZONE"
         fi
       fi
     else

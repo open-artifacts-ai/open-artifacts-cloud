@@ -71,6 +71,7 @@ case "$*" in
     echo "stdin-len $5 \${#v}" >> "$STUB_LOG"
     [ -f "$STATE/fail-put-$5" ] && exit 1
     [ -f "$STATE/fail-put-once-$5" ] && { rm "$STATE/fail-put-once-$5"; exit 1; }
+    printf %s "$v" > "$STATE/$w.secret-val-$5"
     touch "$STATE/$w.secrets"; grep -qx "$5" "$STATE/$w.secrets" || echo "$5" >> "$STATE/$w.secrets"
     ;;
 esac`;

@@ -212,18 +212,24 @@ reap_pgid() {
   local pgid="$1" i=0
   [ -n "$pgid" ] || return 0
   # Signal the whole process group (deploy-hosted-platform.sh and any nested
-  # deploy-platform-worker.sh / wrangler children) and wait until no process in
-  # the group remains alive, escalating to SIGKILL if needed.
+  # deploy-platform-worker.sh / wrangler children). Poll liveness with a
+  # bounded deadline BEFORE calling wait so a SIGTERM-resistant grandchild
+  # cannot hang cleanup; escalate to SIGKILL if the group is still alive, then
+  # reap with wait.
   kill -TERM -- "-$pgid" 2> /dev/null || kill -TERM "$pgid" 2> /dev/null || true
-  wait "$pgid" 2> /dev/null || true
-  while kill -0 -- "-$pgid" 2> /dev/null && [ "$i" -lt 40 ]; do
+  while { kill -0 -- "-$pgid" 2> /dev/null || kill -0 "$pgid" 2> /dev/null; } && [ "$i" -lt 40 ]; do
     sleep 0.05
     i=$((i + 1))
   done
-  if kill -0 -- "-$pgid" 2> /dev/null; then
-    kill -KILL -- "-$pgid" 2> /dev/null || true
-    sleep 0.05
+  if kill -0 -- "-$pgid" 2> /dev/null || kill -0 "$pgid" 2> /dev/null; then
+    kill -KILL -- "-$pgid" 2> /dev/null || kill -KILL "$pgid" 2> /dev/null || true
   fi
+  wait "$pgid" 2> /dev/null || true
+  i=0
+  while kill -0 -- "-$pgid" 2> /dev/null && [ "$i" -lt 20 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
 }
 reap_bg() {
   local p
