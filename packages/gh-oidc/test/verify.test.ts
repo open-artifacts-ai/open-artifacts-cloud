@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type Claims,
   GITHUB_OIDC_ENVIRONMENT,
@@ -259,7 +259,8 @@ describe("verify (4.4)", () => {
 
   it("accepts any sub (not a 4.4 pin: a custom OIDC sub template still verifies)", async () => {
     const srv = jwksServer(() => [key.jwk]);
-    const sub = "repo:open-artifacts-ai/open-artifacts-cloud:ref:refs/heads/main";
+    const sub =
+      "repo:open-artifacts-ai/open-artifacts-cloud:ref:refs/heads/main";
     await expect(
       verify(await sign({ ...good(), sub }), pins, opts(srv)),
     ).resolves.toMatchObject({ sub });
@@ -464,6 +465,230 @@ describe("JWKS cache (4.4: 10 min; unknown kid refetch once per 60 s)", () => {
         cache,
       });
       expect(srv.calls).toBe(1);
+    }
+  });
+
+  it("a deferred pre-refresh importKey cannot overwrite a refreshed key with the same kid", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    let keys = [key.jwk];
+    const srv = jwksServer(() => keys);
+    const jwks = new JwksCache();
+    const o = (now: number) => ({
+      fetch: srv.fetch,
+      now: () => now,
+      jwks,
+      cache: null,
+    });
+
+    const jwtOld = await sign(good(), key);
+    const lateClaims = {
+      ...good(),
+      iat: S + 600,
+      nbf: S + 600,
+      exp: S + 700,
+    };
+    const jwtNew = await sign(lateClaims, rotatedSameKid);
+    const jwtOldLate = await sign(lateClaims, key);
+
+    let signalFirstImport!: () => void;
+    const firstImportStarted = new Promise<void>((r) => {
+      signalFirstImport = r;
+    });
+    let releaseFirstImport!: () => void;
+    const firstImportGate = new Promise<void>((r) => {
+      releaseFirstImport = r;
+    });
+
+    const origImportKey = crypto.subtle.importKey.bind(crypto.subtle);
+    let importCalls = 0;
+    const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation(((
+      ...args: Parameters<SubtleCrypto["importKey"]>
+    ) => {
+      importCalls++;
+      const p = origImportKey(...args);
+      if (importCalls === 1) {
+        signalFirstImport();
+        return firstImportGate.then(() => p);
+      }
+      return p;
+    }) as SubtleCrypto["importKey"]);
+
+    try {
+      const req1 = verify(jwtOld, pins, o(T));
+      await firstImportStarted;
+      expect(jwks.generation).toBe(1);
+
+      // Rotate the key material under the same kid and trigger a JWKS refresh.
+      keys = [rotatedSameKid.jwk];
+      await expect(verify(jwtNew, pins, o(T + 600_000))).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(2);
+      expect(srv.calls).toBe(2);
+
+      // Let the pre-refresh import finish; it must not reinsert the stale key.
+      releaseFirstImport();
+      await expect(req1).resolves.toBeTruthy();
+
+      // Subsequent verifications must use the refreshed key, not the stale one.
+      await expect(verify(jwtNew, pins, o(T + 600_001))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldLate, pins, o(T + 600_001)))).toBe(
+        "signature",
+      );
+      expect(srv.calls).toBe(2);
+    } finally {
+      releaseFirstImport();
+      spy.mockRestore();
+    }
+  });
+
+  it("publishes refreshed keys, generation, and imported.clear() atomically across a deferred cache.put", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    let keys = [key.jwk];
+    const srv = jwksServer(() => keys);
+    const jwks = new JwksCache();
+
+    const store = new Map<string, Response>();
+    const url = (r: RequestInfo) => (r instanceof Request ? r.url : String(r));
+    let putCalls = 0;
+    let signalSecondPut!: () => void;
+    const secondPutStarted = new Promise<void>((r) => {
+      signalSecondPut = r;
+    });
+    let releaseSecondPut!: () => void;
+    const secondPutGate = new Promise<void>((r) => {
+      releaseSecondPut = r;
+    });
+
+    const cache = {
+      match: async (r: RequestInfo) => store.get(url(r))?.clone(),
+      put: async (r: RequestInfo, res: Response) => {
+        putCalls++;
+        if (putCalls === 2) {
+          signalSecondPut();
+          await secondPutGate;
+        }
+        store.set(url(r), res.clone());
+      },
+    } as unknown as Cache;
+
+    const o = (now: number) => ({
+      fetch: srv.fetch,
+      now: () => now,
+      jwks,
+      cache,
+    });
+
+    const jwtOldK1 = await sign(good(), key);
+    const jwtNewK1 = await sign(good(), rotatedSameKid);
+    const jwtK2 = await sign(good(), other);
+
+    try {
+      // Prime isolate cache with k1 (old key material).
+      await expect(verify(jwtOldK1, pins, o(T))).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(1);
+      expect(jwks.imported.has(key.jwk.kid)).toBe(true);
+
+      // Rotate k1's key material and add k2, then trigger a forced refresh via k2.
+      keys = [rotatedSameKid.jwk, other.jwk];
+      const refreshReq = verify(jwtK2, pins, o(T + 1_000));
+      await secondPutStarted;
+
+      // While cache.put is pending, the new JWKS must not be published alongside
+      // the stale imported key: keys/generation/imported stay on the prior snapshot.
+      expect(jwks.keys).toEqual([key.jwk]);
+      expect(jwks.generation).toBe(1);
+      expect(await codeOf(verify(jwtK2, pins, o(T + 1_001)))).toBe("kid");
+
+      // Once cache.put finishes, keys, generation, and imported.clear() publish together.
+      releaseSecondPut();
+      await expect(refreshReq).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(2);
+      await expect(verify(jwtNewK1, pins, o(T + 1_002))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldK1, pins, o(T + 1_002)))).toBe(
+        "signature",
+      );
+    } finally {
+      releaseSecondPut();
+    }
+  });
+
+  it("an older overlapping refresh completing last cannot roll back a newer keyset", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    const jwks = new JwksCache();
+
+    let fetchCalls = 0;
+    let signalFirstFetch!: () => void;
+    const firstFetchStarted = new Promise<void>((r) => {
+      signalFirstFetch = r;
+    });
+    let releaseFirstFetch!: () => void;
+    const firstFetchGate = new Promise<void>((r) => {
+      releaseFirstFetch = r;
+    });
+
+    const mockFetch = (async () => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        signalFirstFetch();
+        await firstFetchGate;
+        return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ keys: [rotatedSameKid.jwk] }), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const o = (now: number) => ({
+      fetch: mockFetch,
+      now: () => now,
+      jwks,
+      cache: null,
+    });
+
+    const jwtOldK1 = await sign(good(), key);
+    const jwtNewK1 = await sign(good(), rotatedSameKid);
+
+    try {
+      // Refresh 1 (older, seq=1) starts first and pauses in fetch.
+      const req1 = verify(jwtOldK1, pins, o(T));
+      await firstFetchStarted;
+      expect(jwks.refreshSeq).toBe(1);
+      expect(jwks.appliedSeq).toBe(0);
+
+      // Refresh 2 (newer, seq=2) overlaps and completes first with rotated key.
+      await expect(verify(jwtNewK1, pins, o(T + 1_000))).resolves.toBeTruthy();
+      expect(jwks.refreshSeq).toBe(2);
+      expect(jwks.appliedSeq).toBe(2);
+      expect(jwks.generation).toBe(1);
+      expect(jwks.fetchedAt).toBe(T + 1_000);
+      expect(jwks.keys).toEqual([rotatedSameKid.jwk]);
+
+      // Refresh 1 completes last; it must not roll back the newer keyset.
+      releaseFirstFetch();
+      expect(await codeOf(req1)).toBe("signature");
+      expect(jwks.appliedSeq).toBe(2);
+      expect(jwks.generation).toBe(1);
+      expect(jwks.fetchedAt).toBe(T + 1_000);
+      expect(jwks.keys).toEqual([rotatedSameKid.jwk]);
+
+      // Subsequent verifications still use the newer keyset without refetching.
+      await expect(verify(jwtNewK1, pins, o(T + 1_001))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldK1, pins, o(T + 1_001)))).toBe(
+        "signature",
+      );
+      expect(fetchCalls).toBe(2);
+    } finally {
+      releaseFirstFetch();
     }
   });
 });
