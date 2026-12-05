@@ -208,7 +208,7 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       "oa-p-auth-broker",
       "oa-p-provisioning",
     ];
-    it("builds, makes its keys, uploads once; no bundle read, no secret put", () => {
+    it("builds, makes its keys, uploads once; no bundle read, no secret put, zero broker registry writes", () => {
       const r = setup({ exists: brokers }).upload("provisioning");
       expect(r.err).toBe("");
       expect(r.code).toBe(0);
@@ -221,12 +221,55 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       ]);
       expect(r.log.filter((l) => l.includes("content/v2"))).toEqual([]);
       expect(r.log.filter((l) => l.startsWith("stdin-len"))).toEqual([]);
-      // Only the additive writes: the OAuth namespace and the admin registry entry.
+      // Only the additive OAuth namespace creation: zero broker registry writes in upload mode.
       expect(r.writes.map((w) => w.split(" ").slice(0, 3).join(" "))).toEqual([
         "WRITE POST /storage/kv/namespaces",
-        `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i000000admin`,
       ]);
+      expect(
+        r.writes.filter((w) => w.includes(`/storage/kv/namespaces/${REG}/`)),
+      ).toEqual([]);
+      expect(r.out).toContain(
+        "registry entry install:i000000admin staged for post-promote",
+      );
       expect(r.out).not.toContain(MARK);
+      clean(r);
+    });
+    it("staging with signup enabled: DEPLOY_MODE=upload performs zero broker registry writes and stages both keys for post-promote", () => {
+      const s = setup({
+        exists: [
+          "oa-s-provisioner",
+          "oa-s-auth-broker",
+          "oa-s-billing",
+          "oa-s-provisioning",
+        ],
+      });
+      const r = s.upload("provisioning", {}, "staging");
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain("ADMIN_BROKER_KEY");
+      expect(r.uploads[0]).toContain("SIGNUP_BROKER_KEY");
+      expect(
+        r.writes.filter((w) => w.includes(`/storage/kv/namespaces/${REG}/`)),
+      ).toEqual([]);
+      // post-promote writes both staged registry entries once provisioning is promoted.
+      const post = s.run(
+        "provisioning",
+        {
+          DEPLOY_MODE: "post-promote",
+          VERSIONS_DIR: join(s.sb.dir, "versions"),
+        },
+        "staging",
+      );
+      expect(post.err).toBe("");
+      expect(post.code).toBe(0);
+      const regWrites = post.writes.filter((w) =>
+        w.includes(`/storage/kv/namespaces/${REG}/values/`),
+      );
+      expect(regWrites.map((w) => w.split(" ").slice(0, 3).join(" "))).toEqual([
+        `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i000000admin`,
+        `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i00000signup`,
+      ]);
       clean(r);
     });
     it("refuses a Worker that does not exist before building or writing anything", () => {
@@ -273,6 +316,20 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(r.code, r.err).toBe(0);
       expect(r.uploads[0]).toContain("file= ");
     });
+    it("fails when smoke credentials are supplied but the uploaded candidate reports an empty secret list", () => {
+      const r = setup({
+        exists,
+        files: { "no-secret-bindings-scheduler": "" },
+      }).upload("scheduler", {
+        FLEET_SMOKE_TOKEN: `smoke-token-${MARK}`.slice(0, 40),
+        FLEET_SMOKE_SHARE_TO: "a@b.co",
+      });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "oa-p-scheduler is missing supplied secret FLEET_SMOKE_TOKEN",
+      );
+      expect(r.id).toBeNull();
+    });
   });
 
   describe("dispatch", () => {
@@ -282,6 +339,16 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       }).upload("dispatch");
       expect(r.code, r.err).toBe(0);
       expect(r.uploads).toHaveLength(1);
+    });
+    it("fails when the uploaded candidate carries an unexpected secret binding", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker", "oa-p-directory-broker", "oa-p-dispatch"],
+        secrets: { "oa-p-dispatch": ["LEAK"] },
+      }).upload("dispatch");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("oa-p-dispatch");
+      expect(r.err).toContain("LEAK");
+      expect(r.id).toBeNull();
     });
   });
 

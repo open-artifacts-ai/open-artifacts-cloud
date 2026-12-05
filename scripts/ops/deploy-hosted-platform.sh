@@ -627,6 +627,28 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       fi
       ;;
     provisioning)
+      # Deferred admin/signup broker registry entries staged by DEPLOY_MODE=upload:
+      # written only after provisioning is promoted so an aborted prepare never
+      # pairs a live registry entry with an unpromoted private key.
+      if [ -n "${VERSIONS_DIR:-}" ]; then
+        for pair in "admin install:i000000admin i000000admin https://admin.$ZONE" "signup install:i00000signup i00000signup https://signup.$ZONE"; do
+          read -r kind rkey rid rorig <<< "$pair"
+          staged="$VERSIONS_DIR/provisioning.registry.$kind.json"
+          if [ -f "$staged" ]; then
+            need BROKER_REGISTRY_ID
+            entry="$(cat "$staged")"
+            cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "$entry" | must "write $rkey" > /dev/null
+            echo "oa-$P-provisioning: registry entry $rkey written"
+            rc=0
+            entry="$(kv_get "$BROKER_REGISTRY_ID" "$rkey")" || rc=$?
+            [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$rkey is not in oa-$P-broker-registry" >&2; exit 1; }
+            ok="$(jq -r --arg id "$rid" --arg o "$rorig" '.installId == $id and .origin == $o and .domains == [] and (.keys | length) >= 1
+              and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+            [ "$ok" = true ] || { echo "$rkey in oa-$P-broker-registry is not the $kind entry" >&2; exit 1; }
+            command rm -f "$staged"
+          fi
+        done
+      fi
       # The sign-in stub never reaches a deployed bundle (12.1).
       bundle="$(bundle_get "oa-$P-provisioning")" || exit 1
       if grep -q 'test-signin' <<< "$bundle"; then echo "oa-$P-provisioning's bundle contains test-signin" >&2; exit 1; fi
@@ -875,7 +897,11 @@ case "$target" in
     # ADMIN_BROKER_KEY: a new key when either is missing, entry first (4.6).
     # A failed secret put deletes the new entry, so the next run makes both
     # again rather than keeping an entry the secret doesn't match.
+    # In DEPLOY_MODE=upload (prepare), never write to the live broker registry:
+    # stage the public entry in $VERSIONS_DIR for post-promote so a failed
+    # prepare never leaves a live public key paired with an unpromoted secret.
     KEY="install:i000000admin"
+    ADMIN_REGISTRY_STAGED=""
     entry=""
     rc=0
     entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
@@ -883,16 +909,27 @@ case "$target" in
     if [ -z "$VERIFY_ONLY" ] && { [ "$rc" -eq 3 ] || { ! grep -qx ADMIN_BROKER_KEY <<< "$have" && secret_absent "$W" ADMIN_BROKER_KEY; }; }; then
       key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
       entry="$(jq -c --arg o "https://admin.$ZONE" '{installId: "i000000admin", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-      cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "$entry" | must "write $KEY" > /dev/null
-      echo "$W: registry entry $KEY written"
-      if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning ADMIN_BROKER_KEY; then
-        key=""
-        if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "" | must "delete $KEY" > /dev/null; then
-          echo "$W: ADMIN_BROKER_KEY was not set; $KEY deleted, rerun to make both" >&2
-        else
-          echo "$W: ADMIN_BROKER_KEY was not set and $KEY could not be deleted: delete it by hand, then rerun" >&2
+      if [ -n "$UPLOAD" ]; then
+        printf '%s' "$entry" > "$VERSIONS_DIR/provisioning.registry.admin.json"
+        ADMIN_REGISTRY_STAGED=1
+        echo "$W: registry entry $KEY staged for post-promote"
+        if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning ADMIN_BROKER_KEY; then
+          key=""
+          command rm -f "$VERSIONS_DIR/provisioning.registry.admin.json"
+          exit 1
         fi
-        exit 1
+      else
+        cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "$entry" | must "write $KEY" > /dev/null
+        echo "$W: registry entry $KEY written"
+        if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning ADMIN_BROKER_KEY; then
+          key=""
+          if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "" | must "delete $KEY" > /dev/null; then
+            echo "$W: ADMIN_BROKER_KEY was not set; $KEY deleted, rerun to make both" >&2
+          else
+            echo "$W: ADMIN_BROKER_KEY was not set and $KEY could not be deleted: delete it by hand, then rerun" >&2
+          fi
+          exit 1
+        fi
       fi
       key=""
     fi
@@ -900,9 +937,11 @@ case "$target" in
     printf '%s' "$ADMIN_IDENTITIES" | put_secret "$W" provisioning ADMIN_IDENTITIES
     # The sign-up host's broker key (signup.<app>, cloud #35, #40): staging,
     # and prod only with signup_deploy "on" (SIGNUP_DEPLOY, set above). Made like
-    # the admin's (entry first, a failed put deletes it). Without it prod gets
-    # none: its sign-in stays unavailable (503) and its sign-ups stay closed.
+    # the admin's (entry first, a failed put deletes it; staged in upload mode).
+    # Without it prod gets none: its sign-in stays unavailable (503) and its
+    # sign-ups stay closed.
     SIGNUP_KEY_WANTED=""
+    SIGNUP_REGISTRY_STAGED=""
     if [ -n "$SIGNUP_DEPLOY" ]; then
       SIGNUP_KEY_WANTED=1
       rc=0
@@ -911,16 +950,27 @@ case "$target" in
       if [ -z "$VERIFY_ONLY" ] && { [ "$rc" -eq 3 ] || { ! grep -qx SIGNUP_BROKER_KEY <<< "$have" && secret_absent "$W" SIGNUP_BROKER_KEY; }; }; then
         key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
         entry="$(jq -c --arg o "https://signup.$ZONE" '{installId: "i00000signup", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-        cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "$entry" | must "write $SKEY" > /dev/null
-        echo "$W: registry entry $SKEY written"
-        if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning SIGNUP_BROKER_KEY; then
-          key=""
-          if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "" | must "delete $SKEY" > /dev/null; then
-            echo "$W: SIGNUP_BROKER_KEY was not set; $SKEY deleted, rerun to make both" >&2
-          else
-            echo "$W: SIGNUP_BROKER_KEY was not set and $SKEY could not be deleted: delete it by hand, then rerun" >&2
+        if [ -n "$UPLOAD" ]; then
+          printf '%s' "$entry" > "$VERSIONS_DIR/provisioning.registry.signup.json"
+          SIGNUP_REGISTRY_STAGED=1
+          echo "$W: registry entry $SKEY staged for post-promote"
+          if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning SIGNUP_BROKER_KEY; then
+            key=""
+            command rm -f "$VERSIONS_DIR/provisioning.registry.signup.json"
+            exit 1
           fi
-          exit 1
+        else
+          cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "$entry" | must "write $SKEY" > /dev/null
+          echo "$W: registry entry $SKEY written"
+          if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning SIGNUP_BROKER_KEY; then
+            key=""
+            if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "" | must "delete $SKEY" > /dev/null; then
+              echo "$W: SIGNUP_BROKER_KEY was not set; $SKEY deleted, rerun to make both" >&2
+            else
+              echo "$W: SIGNUP_BROKER_KEY was not set and $SKEY could not be deleted: delete it by hand, then rerun" >&2
+            fi
+            exit 1
+          fi
         fi
         key=""
       fi
@@ -994,16 +1044,24 @@ case "$target" in
     want_names="ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY ${OPTOUT_KEYS_WANTED:+$OPTOUT_KEYS_WANTED }${SIGNUP_KEY_WANTED:+SIGNUP_BROKER_KEY }"
     [ "$names" = "$want_names" ] || { echo "$W secrets are '$names'" >&2; exit 1; }
     if [ -n "$SIGNUP_KEY_WANTED" ]; then
-      rc=0
-      entry="$(kv_get "$BROKER_REGISTRY_ID" "$SKEY")" || rc=$?
-      [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$SKEY is not in oa-$P-broker-registry" >&2; exit 1; }
+      if [ -n "$SIGNUP_REGISTRY_STAGED" ]; then
+        entry="$(cat "$VERSIONS_DIR/provisioning.registry.signup.json")"
+      else
+        rc=0
+        entry="$(kv_get "$BROKER_REGISTRY_ID" "$SKEY")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$SKEY is not in oa-$P-broker-registry" >&2; exit 1; }
+      fi
       ok="$(jq -r --arg o "https://signup.$ZONE" '.installId == "i00000signup" and .origin == $o and .domains == [] and (.keys | length) >= 1
         and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
       [ "$ok" = true ] || { echo "$SKEY in oa-$P-broker-registry is not the sign-up entry" >&2; exit 1; }
     fi
-    rc=0
-    entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
-    [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$KEY is not in oa-$P-broker-registry" >&2; exit 1; }
+    if [ -n "$ADMIN_REGISTRY_STAGED" ]; then
+      entry="$(cat "$VERSIONS_DIR/provisioning.registry.admin.json")"
+    else
+      rc=0
+      entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
+      [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$KEY is not in oa-$P-broker-registry" >&2; exit 1; }
+    fi
     ok="$(jq -r --arg o "https://admin.$ZONE" '.installId == "i000000admin" and .origin == $o and .domains == [] and (.keys | length) >= 1
       and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
     [ "$ok" = true ] || { echo "$KEY in oa-$P-broker-registry is not the admin entry" >&2; exit 1; }
@@ -1207,6 +1265,10 @@ case "$target" in
     fi
     expect "$S" '.result.bindings[] | select(.name == "OA_ENV") | .text' "$env" "OA_ENV"
     observability_is "$S" dispatch
+    no_secret_bindings "$S" oa-$P-dispatch
+    names="$(secret_names oa-$P-dispatch)" || exit 1
+    names="$(tr '\n' ' ' <<< "$names")"
+    [ -z "${names// /}" ] || { echo "oa-$P-dispatch has secrets '$names'; want none" >&2; exit 1; }
     ;;
   scheduler)
     need PLATFORM_DB_ID; need EMAIL_ZONE_TAGS; need EMAIL_DAILY_LIMIT
@@ -1365,6 +1427,13 @@ case "$target" in
         *) echo "oa-$P-scheduler has a secret it shouldn't: $n" >&2; exit 1 ;;
       esac
     done
+    # When this run supplied smoke credentials, require every supplied name on
+    # the uploaded/deployed Worker (an empty secret list must not pass).
+    if [ -z "$VERIFY_ONLY" ]; then
+      for k in $smoke_puts; do
+        grep -qx "$k" <<< "$names" || { echo "oa-$P-scheduler is missing supplied secret $k" >&2; exit 1; }
+      done
+    fi
     ;;
   inventory)
     need PLATFORM_DB_ID; need HOSTS_KV_ID; need GITHUB_REPOSITORY_ID; need GITHUB_REPOSITORY

@@ -366,6 +366,29 @@ describe("committedMigrationTag", () => {
           app === "provisioner" ? "v1" : null,
         );
   });
+  it("inherits top-level migrations when env.<env>.migrations is omitted, and lets env.<env>.migrations override it", () => {
+    const src = JSON.stringify({
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["A"] },
+        { tag: "v2", new_sqlite_classes: ["B"] },
+      ],
+      env: {
+        prod: {},
+        staging: { migrations: [{ tag: "v3", new_sqlite_classes: ["C"] }] },
+      },
+    });
+    expect(committedMigrationTag(src, "prod")).toBe("v2");
+    expect(committedMigrationTag(src, "staging")).toBe("v3");
+    const overriddenEmpty = JSON.stringify({
+      migrations: [{ tag: "v1", new_sqlite_classes: ["A"] }],
+      env: {
+        staging: { migrations: [] },
+        prod: {},
+      },
+    });
+    expect(committedMigrationTag(overriddenEmpty, "staging")).toBeNull();
+    expect(committedMigrationTag(overriddenEmpty, "prod")).toBe("v1");
+  });
   it("refuses a migration with no tag", () => {
     expect(() =>
       committedMigrationTag(
@@ -373,6 +396,9 @@ describe("committedMigrationTag", () => {
         "staging",
       ),
     ).toThrow(/tag/);
+  });
+});
+
 describe("stripJsonc parity with @oa/bundle", () => {
   it("matches @oa/bundle's stripJsonc across tricky JSONC fixtures and committed configs", () => {
     const fixtures = [

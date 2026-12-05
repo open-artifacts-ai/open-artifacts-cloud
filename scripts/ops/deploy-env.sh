@@ -81,8 +81,9 @@
 #                                   inventory, provisioner, provisioning,
 #                                   dispatch, then the scheduler as the 8th, 7
 #                                   without billing) and fails right after the
-#                                   Nth promote. Only on GITHUB_RUN_ATTEMPT 1
-#                                   or 2.
+#                                   Nth promote. Fires on GITHUB_RUN_ATTEMPT 1
+#                                   or 2; attempt 3 ignores DRILL_FAULT so
+#                                   rerun recovery completes.
 #   GITHUB_RUN_ATTEMPT              1 (or unset): a failure between promotes
 #                                   rolls nothing back; 2 or more: it rolls back
 #                                   this attempt's promotes
@@ -115,7 +116,15 @@ if [ -n "${DRILL_FAULT:-}" ]; then
   # deploy:N is the old name of promote:N.
   DRILL_FAULT_NAMED="$DRILL_FAULT"
   DRILL_FAULT="${DRILL_FAULT/#deploy:/promote:}"
-  case "${GITHUB_RUN_ATTEMPT:-}" in 1 | 2) DRILL="$DRILL_FAULT" ;; esac
+  # Attempt 3 ignores DRILL_FAULT so rerun recovery completes.
+  case "${GITHUB_RUN_ATTEMPT:-}" in
+    1 | 2) DRILL="$DRILL_FAULT" ;;
+    *)
+      if [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] && [ "${GITHUB_RUN_ATTEMPT}" -ge 3 ]; then
+        echo "attempt ${GITHUB_RUN_ATTEMPT} ignores DRILL_FAULT ($DRILL_FAULT_NAMED) so rerun recovery completes"
+      fi
+      ;;
+  esac
   # promote:N counts the Workers in this target list; the last is the
   # scheduler. An N past it would never fire, so it is refused.
   if [[ "$DRILL_FAULT" =~ ^promote:([1-8])$ ]]; then
@@ -198,6 +207,18 @@ mkdir "$VERSIONS_DIR"
 RELEASE_NONCE="${GITHUB_RUN_ID:-local}.${GITHUB_RUN_ATTEMPT:-0}.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 IDENTITY_OK=""
 DONE=""
+BG_PIDS=()
+reap_bg() {
+  local p
+  [ "${#BG_PIDS[@]}" -gt 0 ] || return 0
+  for p in "${BG_PIDS[@]}"; do
+    kill -TERM "$p" 2> /dev/null || true
+  done
+  for p in "${BG_PIDS[@]}"; do
+    wait "$p" 2> /dev/null || true
+  done
+  BG_PIDS=()
+}
 dump_logs() {
   local f t
   for f in "$LOGS"/*.log; do
@@ -213,6 +234,9 @@ dump_logs() {
 on_exit() {
   local rc=$?
   trap - EXIT
+  # Terminate and reap any background upload/deploy jobs before removing
+  # temporary files so a surviving child cannot recreate wrangler.promote.jsonc.
+  reap_bg || true
   dump_logs || true
   write_results final || true
   # The token's end date, also after a failed run (not a cancelled or killed one).
@@ -419,15 +443,19 @@ upload_wave() {
     extra=()
     [ "$tt" != scheduler ] || extra=(FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE")
     {
-      local r=0
+      local r=0 child=""
+      trap 'if [ -n "$child" ]; then kill -TERM "$child" 2> /dev/null || true; wait "$child" 2> /dev/null || true; fi; exit 143' TERM INT
       if [ "$tt" = provisioning-build ]; then
-        pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
+        pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- &
       else
         env DEPLOY_MODE=upload VERSIONS_DIR="$VERSIONS_DIR" RELEASE_NONCE="$RELEASE_NONCE" ${extra[@]+"${extra[@]}"} \
-          bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
+          bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- &
       fi
+      child=$!
+      wait "$child" || r=$?
       echo "$tt $r" >&3
     } &
+    BG_PIDS+=("$!")
   }
   while :; do
     if [ -z "$failed" ]; then
@@ -475,6 +503,7 @@ upload_wave() {
     fi
     write_results
   done
+  reap_bg
   for i in "${!T[@]}"; do [ -n "${S[$i]}" ] || left="$left ${T[$i]}"; done
   [ -z "$failed" ] || { echo "failed:$failed; not started:${left:- none}"; return 1; }
   [ -z "$left" ] || { echo "never started (a need is missing):$left"; return 1; }
@@ -517,14 +546,18 @@ wave_deploy() {
     B[$1]=$SECONDS
     [ "$tt" = provisioning-build ] || RES[$tt]=running
     {
-      local r=0
+      local r=0 child=""
+      trap 'if [ -n "$child" ]; then kill -TERM "$child" 2> /dev/null || true; wait "$child" 2> /dev/null || true; fi; exit 143' TERM INT
       if [ "$tt" = provisioning-build ]; then
-        pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
+        pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- &
       else
-        bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- || r=$?
+        bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$tt" > "$LOGS/$tt.log" 2>&1 3>&- &
       fi
+      child=$!
+      wait "$child" || r=$?
       echo "$tt $r" >&3
     } &
+    BG_PIDS+=("$!")
   }
   while :; do
     if [ -z "$failed" ]; then
@@ -574,6 +607,7 @@ wave_deploy() {
     fi
     write_results
   done
+  reap_bg
   for i in "${!T[@]}"; do [ -n "${S[$i]}" ] || left="$left ${T[$i]}"; done
   [ -z "$failed" ] || { echo "failed:$failed; not started:${left:- none}"; return 1; }
   [ -z "$left" ] || { echo "never started (a need is missing):$left"; return 1; }
@@ -667,26 +701,28 @@ read_rollback_targets() {
   done
 }
 
-# rollback_promoted: every Worker promoted in this attempt (the one that failed
-# first: its promote may have gone through before it failed), in reverse order,
-# back to the release it ran before, and only to the target read in prepare.
+# rollback_promoted: every Worker running this release's tag (this attempt's
+# promotes, the failed one whose promote may have gone through before it failed,
+# and any Worker already live on DEPLOY_TAG from an earlier attempt), strictly
+# in reverse dependency order (scheduler -> dispatch -> provisioning ->
+# provisioner -> inventory -> billing -> directory-broker -> auth-broker), back
+# to the release it ran before, and only to the target read in prepare.
 # A Worker without a positive read of it is skipped, said, and left as it is.
 # Each rollback is read back by rollback-worker.sh. One that can't be is said
 # loudly with every Worker's live release, and the rest are still rolled back.
 rollback_promoted() {
   local list=() i w p found prev out rc tag bad=() skipped=() unreadable=() live
-  [ -z "$FAILED_APP" ] || list+=("$FAILED_APP")
   # Every Worker that runs this release's tag, not only this attempt's
-  # promotes: one promoted in attempt 1 is rolled back too. In reverse promote
-  # order; each still needs its own target read in this attempt's prepare.
+  # promotes: one promoted in attempt 1 is rolled back too. Strictly in reverse
+  # dependency order; each still needs its own target read in this attempt's
+  # prepare.
   for ((i = ${#PROMOTE_ORDER[@]}; i >= 0; i--)); do
     if [ "$i" -eq "${#PROMOTE_ORDER[@]}" ]; then w=scheduler; else w="${PROMOTE_ORDER[$i]}"; fi
     in_targets "$w" || continue
-    [ "$w" != "$FAILED_APP" ] || continue
-    # This attempt's own promotes are known; the others are read.
+    # This attempt's own promotes (and the failed one) are known; the others are read.
     found=""
     for p in ${PROMOTED[@]+"${PROMOTED[@]}"}; do [ "$p" != "$w" ] || found=1; done
-    if [ -n "$found" ]; then
+    if [ "$w" = "$FAILED_APP" ] || [ -n "$found" ]; then
       list+=("$w")
     elif live="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$w" 2> /dev/null)" && [[ "$live" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       [ "$live" != "$DEPLOY_TAG" ] || list+=("$w")
@@ -768,7 +804,7 @@ promote_window() {
 # post_promote <target>: what needs the live Worker, after its promote
 # (deploy-hosted-platform.sh, DEPLOY_MODE=post-promote).
 post_promote() {
-  DEPLOY_MODE=post-promote bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$1"
+  VERSIONS_DIR="$VERSIONS_DIR" DEPLOY_MODE=post-promote bash "$(path scripts/ops/deploy-hosted-platform.sh)" "$ENV_NAME" "$1"
 }
 
 # promote_workers: the live steps, up to and including the scheduler and the
@@ -848,7 +884,19 @@ main() {
     echo "$ENV_NAME $DEPLOY_TAG: every Worker runs the tag, marked verified, fleet woken"
     return
   fi
-  upload_wave
+  local upload_rc=0
+  upload_wave || upload_rc=$?
+  if [ "$upload_rc" -ne 0 ]; then
+    # On attempt 2+, Workers promoted in attempt 1 may still be live on
+    # DEPLOY_TAG; read rollback targets and run recovery rather than leaving
+    # them stranded on DEPLOY_TAG.
+    local attempt="${GITHUB_RUN_ATTEMPT:-1}"
+    if [[ "$attempt" =~ ^[0-9]+$ ]] && [ "$attempt" -ge 2 ]; then
+      read_rollback_targets
+      recover
+    fi
+    return "$upload_rc"
+  fi
   # The rollback targets, read now (read-only), before any promote.
   read_rollback_targets
   # The drill: every Worker is uploaded and verified, none is promoted.

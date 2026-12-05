@@ -103,10 +103,19 @@ interface Block {
 /**
  * The tag of the env block's last Durable Object migration (cloud #732: a
  * migration, with the class change it carries, is applied only by wrangler
- * deploy), or null when the block has none. A migration without a tag is refused.
+ * deploy), or null when none applies. Falls back to top-level `migrations`
+ * when `env.<env>.migrations` is omitted, matching Wrangler's inheritance. A
+ * migration without a tag is refused.
  */
 export function committedMigrationTag(src: string, env: Env): string | null {
-  const m = block(src, env).migrations ?? [];
+  const parsed = JSON.parse(stripJsonc(src)) as {
+    migrations?: { tag?: unknown }[];
+    env?: Partial<Record<Env, Block>>;
+  };
+  const b = parsed.env?.[env];
+  if (!b) throw new Error(`no env.${env} block`);
+  const m =
+    (b.migrations !== undefined ? b.migrations : parsed.migrations) ?? [];
   if (m.length === 0) return null;
   const tag = m[m.length - 1]?.tag;
   if (typeof tag !== "string" || tag === "")

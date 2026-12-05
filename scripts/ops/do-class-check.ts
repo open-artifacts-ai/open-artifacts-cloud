@@ -77,12 +77,26 @@ async function liveTag(
   const ver = await get(`/workers/scripts/${worker}/versions/${id}`);
   if (!ver.ok)
     throw new Error(`${worker}: can't read version ${id.slice(0, 8)}`);
-  const tag = (
-    ver.body.result as {
-      resources?: { script_runtime?: { migration_tag?: unknown } };
-    }
-  )?.resources?.script_runtime?.migration_tag;
-  return typeof tag === "string" && tag !== "" ? tag : null;
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const result = ver.body.result;
+  if (
+    !isObj(result) ||
+    !isObj(result.resources) ||
+    !isObj(result.resources.script_runtime)
+  ) {
+    throw new Error(
+      `${worker}: version ${id.slice(0, 8)} response is malformed (missing resources.script_runtime)`,
+    );
+  }
+  const tag = result.resources.script_runtime.migration_tag;
+  if (tag === undefined || tag === null || tag === "") return null;
+  if (typeof tag !== "string") {
+    throw new Error(
+      `${worker}: version ${id.slice(0, 8)} has non-string migration_tag`,
+    );
+  }
+  return tag;
 }
 
 /** The problems, one message per Worker with a class change; throws on any read it cannot make. */

@@ -31,6 +31,8 @@ interface Live {
   absent?: boolean;
   /** A split deployment: two versions. */
   split?: boolean;
+  /** Override the raw version API response `result`. */
+  rawVersionResult?: unknown;
   fail?: boolean;
 }
 // A fetch that serves deployments and versions per Worker, logging every call.
@@ -74,6 +76,9 @@ const world = (live: Record<string, Live>) => {
           ],
         },
       });
+    if ("rawVersionResult" in l) {
+      return json({ success: true, result: l.rawVersionResult });
+    }
     return json({
       success: true,
       result: {
@@ -173,6 +178,18 @@ describe("doClassCheck", () => {
       /split/,
     );
   });
+
+  it("a malformed version response (e.g. result: {}) fails closed, never reads as no migration", async () => {
+    await expect(
+      check({ provisioner: { rawVersionResult: {} } }),
+    ).rejects.toThrow(/malformed/);
+    await expect(
+      check({
+        provisioner: { tag: "v1" },
+        dispatch: { rawVersionResult: { resources: {} } },
+      }),
+    ).rejects.toThrow(/malformed/);
+  });
 });
 
 describe("do-class-check.ts as a script", () => {
@@ -224,6 +241,40 @@ describe("do-class-check.ts as a script", () => {
   it("a read error exits 1, never 0 or 4", () => {
     const r = run("v1", { CLOUDFLARE_API_TOKEN: "" });
     expect(r.status).toBe(1);
+  });
+  it("a malformed version response (result: {}) exits 1, never 0 or 4", () => {
+    const dir = mkdtempSync(join(tmpdir(), "do-class-malformed-"));
+    const stub = join(dir, "fetch.mjs");
+    writeFileSync(
+      stub,
+      `globalThis.fetch = async (url) => {
+  const m = /\\/workers\\/scripts\\/(oa-[sp]-[a-z-]+)\\/(deployments|versions\\/.+)$/.exec(String(url));
+  const j = (b) => new Response(JSON.stringify(b), { status: 200 });
+  if (m[2] === "deployments") return j({ success: true, result: { deployments: [{ created_on: "2026-01-01T00:00:00Z", versions: [{ version_id: "${V(1)}", percentage: 100 }] }] } });
+  return j({ success: true, result: {} });
+};`,
+    );
+    const r = spawnSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--no-warnings",
+        `--import=${stub}`,
+        join(root, "scripts/ops/do-class-check.ts"),
+        "prod",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CLOUDFLARE_API_TOKEN: TOKEN,
+          CLOUDFLARE_ACCOUNT_ID: ACCT,
+          TARGETS: FULL.join(","),
+        },
+      },
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("malformed");
   });
   it("refuses a bad env and a missing token", () => {
     const sb = spawnSync(

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -787,7 +788,7 @@ describe("deploy-env.sh", () => {
       ]);
     });
 
-    it("attempt 2: a Worker promoted in attempt 1 (its live version carries the tag) is rolled back too, after the failed one and in reverse order", () => {
+    it("attempt 2: a Worker promoted in attempt 1 (its live version carries the tag) is rolled back too, strictly in reverse dependency order", () => {
       const r = recover({
         failPromote: ["billing"],
         tags: { dispatch: TAG, inventory: TAG },
@@ -795,15 +796,15 @@ describe("deploy-env.sh", () => {
       });
       expect(r.code).toBe(1);
       expect(rolledBack(r.log)).toEqual([
-        "billing",
         "dispatch",
         "inventory",
+        "billing",
         "directory-broker",
         "auth-broker",
       ]);
     });
 
-    it("attempt 1 promoted three and failed; attempt 2 promotes one and fails: all four roll back, none to the release's own tag", () => {
+    it("attempt 1 promoted three and failed; attempt 2 promotes one and fails: all four roll back in strict reverse dependency order, none to the release's own tag", () => {
       // Live on the tag from attempt 1: billing, inventory and (below) the
       // failed Worker's neighbours; attempt 2 promotes auth-broker, then
       // directory-broker fails.
@@ -814,9 +815,9 @@ describe("deploy-env.sh", () => {
       });
       expect(r.code).toBe(1);
       expect(rolledBack(r.log)).toEqual([
-        "directory-broker",
         "inventory",
         "billing",
+        "directory-broker",
         "auth-broker",
       ]);
       const calls = called(r.log, "rollback ");
@@ -827,6 +828,34 @@ describe("deploy-env.sh", () => {
         expect(tag, c).toMatch(/^v\d+\.\d+\.\d+$/);
         expect(id, c).toMatch(/^[0-9a-f-]{36}$/);
       }
+    });
+
+    it("attempt 2: failing during upload_wave rolls back Workers already live on DEPLOY_TAG from attempt 1", () => {
+      const r = recover({
+        failTargets: ["billing"],
+        tags: { "auth-broker": TAG, "directory-broker": TAG },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual(["directory-broker", "auth-broker"]);
+      expect(r.versions).toContain(`directory-broker: rolled back to ${OLD}`);
+      expect(r.versions).toContain(`auth-broker: rolled back to ${OLD}`);
+      expect(called(r.log, "promote ")).toEqual([]);
+    });
+
+    it("attempt 2: failing during upload_wave with an unknown .prev reports ROLLBACK INCOMPLETE", () => {
+      const r = recover({
+        failTargets: ["billing"],
+        tags: { "auth-broker": TAG },
+        unknownRollback: { "auth-broker": "deployments read failed" },
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(r.code).toBe(1);
+      expect(rolledBack(r.log)).toEqual([]);
+      expect(r.all).toContain("ROLLBACK INCOMPLETE");
+      expect(r.all).toContain(
+        "auth-broker: rollback target unknown; left as is",
+      );
     });
 
     it("attempt 2: one of those with no positive read is left as is and said; the run still fails", () => {
@@ -1741,6 +1770,7 @@ describe("deploy-env.sh", () => {
     it("promote:3 on attempt 3: the drill does not fire, everything is promoted and the final check passes", () => {
       const r = drill("promote:3", "3");
       expect(r.code, r.err).toBe(0);
+      expect(r.all).toContain("attempt 3 ignores DRILL_FAULT");
       expect(promoted(r.log)).toEqual(PROMOTE_ORDER);
       expect(marks(r.log)).toHaveLength(1);
       expect(wakes(r.log)).toHaveLength(1);
@@ -1780,6 +1810,82 @@ describe("deploy-env.sh", () => {
         expect(r.err).toContain("DRILL_FAULT");
         expect(r.log).toEqual([]);
       });
+    }
+  });
+
+  it("cleanup terminates and reaps background upload PIDs before removing wrangler.promote.jsonc", async () => {
+    const sb = sandbox({ pnpm: "exit 0", curl });
+    const state = join(sb.dir, "state");
+    mkdirSync(state);
+    const fake = join(sb.dir, "fake");
+    for (const [f, body] of Object.entries(FAKE)) {
+      write(join(fake, f), body);
+      chmodSync(join(fake, f), 0o755);
+    }
+    const ready = join(state, "upload-started");
+    const promoteCfg = join(root, "apps/auth-broker/wrangler.promote.jsonc");
+    rmSync(promoteCfg, { force: true });
+    // Override deploy-hosted-platform.sh so auth-broker signals readiness,
+    // sleeps past on_exit if not terminated, and would recreate wrangler.promote.jsonc.
+    write(
+      join(fake, "scripts/ops/deploy-hosted-platform.sh"),
+      `#!/usr/bin/env bash
+if [ "$2" = auth-broker ]; then
+  touch "${ready}"
+  sleep 0.3
+  echo '{"leaked":true}' > "${promoteCfg}"
+  exit 0
+fi
+exit 0
+`,
+    );
+    chmodSync(join(fake, "scripts/ops/deploy-hosted-platform.sh"), 0o755);
+    const preload = join(sb.dir, "fetch-stub.mjs");
+    writeFileSync(preload, FETCH_STUB);
+    const envv = {
+      ...process.env,
+      PATH: `${sb.dir}/bin:${process.env.PATH ?? ""}`,
+      STUB_LOG: join(sb.dir, "log"),
+      ...Object.fromEntries(
+        Object.keys(process.env)
+          .filter((k) => /^(GITHUB_|RUNNER_)/.test(k))
+          .map((k) => [k, ""]),
+      ),
+      ...SECRETS,
+      STRIPE_SECRET_KEY: STRIPE.staging,
+      TARGETS: FULL,
+      DEPLOY_TAG: TAG,
+      STATE: state,
+      REAL_ROOT: root,
+      STUB_PDB: PDB,
+      NODE_OPTIONS: `--import=${preload}`,
+      DEPLOY_ENV_OVERRIDE: fake,
+      CF_RETRY_SLEEP: "0",
+      GITHUB_RUN_ATTEMPT: "1",
+      DRILL_FAULT: "",
+    };
+    try {
+      const child = spawn("bash", [SCRIPT, "staging"], {
+        env: envv,
+        stdio: "ignore",
+      });
+      const exited = new Promise<number | null>((resolve) =>
+        child.once("exit", (code) => resolve(code)),
+      );
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(ready) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(existsSync(ready)).toBe(true);
+      child.kill("SIGTERM");
+      const code = await exited;
+      expect(code).not.toBe(0);
+      // Wait past the stub's 300ms sleep to prove the background child was killed
+      // and reaped before cleanup removed wrangler.promote.jsonc.
+      await new Promise((r) => setTimeout(r, 450));
+      expect(existsSync(promoteCfg)).toBe(false);
+    } finally {
+      rmSync(promoteCfg, { force: true });
     }
   });
 });
