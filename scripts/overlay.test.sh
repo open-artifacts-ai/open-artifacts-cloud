@@ -862,16 +862,17 @@ check "N5: the provision package's test script runs vitest" \
 # in the overlay. Pre-guard legacy filenames are explicitly allowlisted below;
 # do not add new entries — prefix new files with cloud- or hosted- instead.
 check_cloud_naming() { # repo-root
-  local root=$1 dir f base rel bad=0
+  local root=$1 dir f sub top rel bad=0
   for dir in .github/workflows scripts/ci; do
     [ -d "$root/$dir" ] || continue
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      base=$(basename "$f")
-      case "$base" in
+      sub="${f#"$root/$dir"/}"
+      top="${sub%%/*}"
+      case "$top" in
         cloud-*|hosted-*) continue ;;
       esac
-      rel="$dir/$base"
+      rel="$dir/$sub"
       case "$rel" in
         .github/workflows/cf-logs.yml|\
         .github/workflows/ci.yml|\
@@ -975,7 +976,7 @@ check_cloud_naming() { # repo-root
           echo "naming guard: $rel must start with cloud- or hosted- (prevents overlay path collisions with public)" >&2
           bad=1 ;;
       esac
-    done < <(find "$root/$dir" -maxdepth 1 -type f | LC_ALL=C sort)
+    done < <(find "$root/$dir" -mindepth 1 \( -type f -o -type l \) | LC_ALL=C sort)
   done
   return "$bad"
 }
@@ -986,7 +987,10 @@ check "naming guard: every cloud file in .github/workflows/ and scripts/ci/ is c
 mkdir -p "$T/ng/.github/workflows" "$T/ng/scripts/ci"
 : > "$T/ng/.github/workflows/hosted-new.yml"
 : > "$T/ng/scripts/ci/cloud-new.ts"
-expect_exit "naming guard accepts new cloud- and hosted- files" 0 check_cloud_naming "$T/ng"
+mkdir -p "$T/ng/scripts/ci/cloud-helpers"
+: > "$T/ng/scripts/ci/cloud-helpers/helper.ts"
+ln -s cloud-new.ts "$T/ng/scripts/ci/cloud-link.ts"
+expect_exit "naming guard accepts new cloud- and hosted- files, nested dirs, and symlinks" 0 check_cloud_naming "$T/ng"
 : > "$T/ng/scripts/ci/new-collision.ts"
 expect_exit "naming guard rejects a new unprefixed file in scripts/ci/" 1 check_cloud_naming "$T/ng"
 check "naming guard names the offending scripts/ci/ file" \
@@ -996,6 +1000,18 @@ rm "$T/ng/scripts/ci/new-collision.ts"
 expect_exit "naming guard rejects a new unprefixed file in .github/workflows/" 1 check_cloud_naming "$T/ng"
 check "naming guard names the offending .github/workflows/ file" \
   grep -q 'naming guard: .github/workflows/new-collision.yml must start with cloud- or hosted-' "$T/out"
+rm "$T/ng/.github/workflows/new-collision.yml"
+mkdir -p "$T/ng/scripts/ci/helpers"
+: > "$T/ng/scripts/ci/helpers/new.ts"
+expect_exit "naming guard rejects a nested unprefixed file in scripts/ci/" 1 check_cloud_naming "$T/ng"
+check "naming guard names the offending nested file" \
+  grep -q 'naming guard: scripts/ci/helpers/new.ts must start with cloud- or hosted-' "$T/out"
+rm -rf "$T/ng/scripts/ci/helpers"
+ln -s cloud-new.ts "$T/ng/scripts/ci/new-link.ts"
+expect_exit "naming guard rejects an unprefixed symlink in scripts/ci/" 1 check_cloud_naming "$T/ng"
+check "naming guard names the offending symlink" \
+  grep -q 'naming guard: scripts/ci/new-link.ts must start with cloud- or hosted-' "$T/out"
+rm "$T/ng/scripts/ci/new-link.ts"
 
 echo "overlay tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

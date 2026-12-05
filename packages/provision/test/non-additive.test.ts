@@ -248,36 +248,58 @@ describe("nonAdditiveReason", () => {
       `${NON_ADDITIVE_MARK}\n-- oa:verify   \nDROP TABLE a;`,
       `${NON_ADDITIVE_MARK}\nDROP TABLE a;\n-- oa:verify too late`,
       `-- comment first\n${NON_ADDITIVE_MARK}\n-- oa:verify check\nDROP TABLE a;`,
+      // U+2028 / U+2029 inside a SQL comment line are not ASCII line breaks.
+      `${NON_ADDITIVE_MARK}\n-- note\u2028-- oa:verify spoofed\nDROP TABLE a;`,
+      `${NON_ADDITIVE_MARK}\n-- note\u2029-- oa:verify spoofed\nDROP TABLE a;`,
     ]) {
       expect(isReviewedNonAdditive(sql), sql).toBe(false);
     }
+
+    // Fleet mode (matching wfp.ts migrationHold) holds even a narrowed UPDATE
+    // unless it carries the reviewed header.
+    const narrowedUpdate = "UPDATE a SET b = 1 WHERE id = 1;";
+    expect(nonAdditiveReason(narrowedUpdate, false)).toBeNull();
+    expect(nonAdditiveReason(narrowedUpdate, true)).toBe("update_all");
+    expect(isReviewedNonAdditive(narrowedUpdate)).toBe(false);
+    const reviewedUpdate = `${NON_ADDITIVE_MARK}\n-- oa:verify row count unchanged\n${narrowedUpdate}`;
+    expect(nonAdditiveReason(reviewedUpdate, true)).toBe("marker");
+    expect(isReviewedNonAdditive(reviewedUpdate)).toBe(true);
   });
 
-  it("every shipped migration: reviewed ones pass by rule; only legacy 0017 and 0053 are unreviewed", () => {
+  it("every shipped migration: reviewed ones pass by rule; only legacy unreviewed fleet-held files remain pinned", () => {
     const dir = join(import.meta.dirname, "../../../apps/server/migrations");
-    const files = readdirSync(dir).filter((f) => f.endsWith(".sql"));
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
     const unreviewedHeld: string[] = [];
     for (const f of files) {
       const sql = readFileSync(join(dir, f), "utf8");
-      if (!nonAdditiveReason(sql)) continue;
+      // Match wfp.ts migrationHold: fleet upgrades scan with fleet=true.
+      if (!nonAdditiveReason(sql, true)) continue;
       // Reviewed non-additive migrations (-- oa:non-additive on line 1 plus
       // -- oa:verify in the leading comment header, matching wfp.ts
       // migrationHold) pass automatically without needing a cloud port PR.
       if (isReviewedNonAdditive(sql)) continue;
       unreviewedHeld.push(f);
     }
-    // 0017 (legacy) carries -- oa:non-additive without -- oa:verify.
-    // 0053 (public #3026, from v0.253.1) is held on purpose: its DELETE has a
-    // top-level OR, so it can't be shown to narrow. It stays held until Leo
-    // decides how installs cross it:
+    // Legacy migrations predating the reviewed header rule that fleet=true
+    // holds (narrowed UPDATE/DELETE backfills, plus 0017 without -- oa:verify
+    // and 0053 held on purpose for its top-level OR DELETE):
     // https://artifacts.leourbina.com/a/28NbnvQaK2DSXSnJ#thread-f1YEJwHSHHf9rY3q
-    // Before v0.253.1 the file isn't there, so it isn't expected; any other
-    // unreviewed held file still fails loudly.
-    const expected = ["0017_image_format.sql"];
+    // Any new unmarked fleet-held migration fails loudly.
+    const expected = [
+      "0002_version_format.sql",
+      "0009_spaces.sql",
+      "0010_guest_lapsed.sql",
+      "0014_data_writers.sql",
+      "0017_image_format.sql",
+      "0021_removed_by_sync.sql",
+      "0049_push.sql",
+    ];
     if (files.includes("0053_account_push.sql")) {
       expected.push("0053_account_push.sql");
       const sql = readFileSync(join(dir, "0053_account_push.sql"), "utf8");
-      expect(nonAdditiveReason(sql)).toBe("delete_all");
+      expect(nonAdditiveReason(sql, true)).toBe("delete_all");
     }
     expect(unreviewedHeld).toEqual(expected);
   });

@@ -39,8 +39,14 @@ function sortKeys(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(sortKeys);
   if (v !== null && typeof v === "object") {
     const out: Record<string, unknown> = {};
-    for (const k of Object.keys(v as Record<string, unknown>).sort())
-      out[k] = sortKeys((v as Record<string, unknown>)[k]);
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      Object.defineProperty(out, k, {
+        value: sortKeys((v as Record<string, unknown>)[k]),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
     return out;
   }
   return v;
@@ -138,6 +144,17 @@ describe("local pair config, T19 flag off", () => {
     );
     expect(part(reversedCfg)).toBe(part(cfg));
     expect(part(reversedCfg)).toBe(fixture("base-kv"));
+  });
+
+  it('preserves own "__proto__" keys in sortKeys without mutating the prototype', () => {
+    const raw = JSON.parse('{"b":1,"__proto__":{"z":2,"a":1}}') as Record<
+      string,
+      unknown
+    >;
+    const sorted = sortKeys(raw) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(sorted)).toBe(Object.prototype);
+    expect(Object.keys(sorted)).toEqual(["__proto__", "b"]);
+    expect(JSON.stringify(sorted)).toBe('{"__proto__":{"a":1,"z":2},"b":1}');
   });
 
   it("passes every other public key and var through unchanged", () => {

@@ -233,11 +233,15 @@ function statementRisk(s: readonly Token[], fleet: boolean): string | null {
  * leading comment block (matching wfp.ts migrationHold).
  */
 export function isReviewedNonAdditive(sql: string): boolean {
-  const header = /^(?:--[^\n]*(?:\n|$)|[ \t]*\n)*/.exec(sql)?.[0] ?? "";
-  return (
-    sql.split("\n", 1)[0] === NON_ADDITIVE_MARK &&
-    /^-- oa:verify[ \t]+\S/m.test(header)
-  );
+  const lines = sql.split(/\r?\n/);
+  if (lines[0] !== NON_ADDITIVE_MARK) return false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i] as string;
+    if (/^[ \t]*$/.test(line)) continue;
+    if (!line.startsWith("--")) break;
+    if (/^-- oa:verify[ \t]+\S/.test(line)) return true;
+  }
+  return false;
 }
 
 /** Why this file can lose data, or null when it can't. */
