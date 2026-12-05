@@ -1,8 +1,9 @@
 // H-DV tripwire: installs.owner_email is read only through ownerEmailOf
 // (names.ts), so a purged '' is never used as an address. Every apps/*/src
-// and packages/*/src file is scanned with comments blanked and strings kept
-// (a read can hide in "owner_email" as a bracket key, a SELECT, or a
-// template); every `owner_email` left must be one of the allowlisted lines.
+// and packages/*/src file (except apps/server/src, the public tenant Worker)
+// is scanned with comments blanked and strings kept (a read can hide in
+// "owner_email" as a bracket key, a SELECT, or a template); every
+// `owner_email` left must be one of the allowlisted lines.
 // Conservative on purpose: anything new fails, and the fix is ownerEmailOf.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,12 +12,20 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 
-/** Every apps/<x>/src and packages/<x>/src (there must be some of each). */
+/**
+ * Public tenant Worker source dirs excluded from the scan. `apps/server` is
+ * the public tenant instance Worker: it has no platform D1 (`PLATFORM_DB` /
+ * `installs` table) and cannot import `ownerEmailOf` from `@oa/provision`.
+ */
+const EXCLUDED_SRC_DIRS = new Set(["apps/server/src"]);
+
+/** Every apps/<x>/src and packages/<x>/src except excluded tenant dirs. */
 function srcDirs(): string[] {
   const out: string[] = [];
   for (const top of ["apps", "packages"]) {
     for (const n of readdirSync(join(ROOT, top))) {
       const d = join(top, n, "src");
+      if (EXCLUDED_SRC_DIRS.has(d)) continue;
       if (existsSync(join(ROOT, d))) out.push(d);
     }
   }
@@ -110,7 +119,7 @@ const offenders = (f: string, text: string) =>
     );
 
 describe("owner_email is read only through ownerEmailOf", () => {
-  it("scans every apps/*/src and packages/*/src, including the platform ones", () => {
+  it("scans hosted platform apps/*/src and packages/*/src, excluding apps/server/src", () => {
     const dirs = srcDirs();
     for (const d of [
       "packages/provision/src",
@@ -119,9 +128,11 @@ describe("owner_email is read only through ownerEmailOf", () => {
       "apps/auth-broker/src",
       "apps/directory-broker/src",
       "apps/inventory/src",
-      "apps/server/src",
+      "apps/provisioner/src",
+      "apps/provisioning/src",
     ])
       expect(dirs).toContain(d);
+    expect(dirs).not.toContain("apps/server/src");
     // scripts/hosted has no src of the apps/packages shape: scanned on its own.
     expect(existsSync(join(ROOT, "scripts/hosted/src"))).toBe(true);
   });

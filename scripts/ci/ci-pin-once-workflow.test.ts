@@ -243,7 +243,7 @@ describe("ci.yml pin-only gating", () => {
         const run: string = roOf(job).run;
         expect(run).toContain('git show "$BASE_SHA:scripts/ci/$f.ts"');
         expect(run).toContain(
-          "for f in pin-only release-gate pin-bump gh-retry gh-reading; do",
+          "for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do",
         );
         expect(run).toContain('"$d/pin-only.ts"');
         expect(run).not.toMatch(
@@ -335,6 +335,7 @@ describe("the decision step, run as written", () => {
         "pin-only",
         "release-gate",
         "pin-bump",
+        "pin-only-step",
         "gh-retry",
         "gh-reading",
       ])

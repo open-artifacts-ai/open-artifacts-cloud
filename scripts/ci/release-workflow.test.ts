@@ -1,6 +1,13 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +29,126 @@ const jobsOf = (w: Any): [string, Any][] => Object.entries(w.jobs ?? {});
 const stepsOf = (job: Any): Any[] => job.steps ?? [];
 const needsOf = (job: Any): string[] =>
   job.needs === undefined ? [] : [job.needs].flat();
+const STATUS_CHECK_FN = /\b(success|failure|cancelled|always)\s*\(\s*\)/;
+
+type JobResult = "success" | "failure" | "cancelled" | "skipped";
+type EvalCtx = {
+  cancelled?: boolean;
+  inputs?: { drill?: boolean; fail_at?: string };
+  results: Record<string, JobResult>;
+};
+
+/** All transitive upstream jobs of `jobName` in `w`. */
+function ancestorsOf(w: Any, jobName: string): string[] {
+  const seen = new Set<string>();
+  const stack = [...needsOf(w.jobs?.[jobName] ?? {})];
+  while (stack.length > 0) {
+    const cur = stack.pop() as string;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const n of needsOf(w.jobs?.[cur] ?? {})) stack.push(n);
+  }
+  return [...seen];
+}
+
+/**
+ * Evaluates a job's `if:` under GitHub Actions semantics: when no status-check
+ * function is present, GHA implicitly wraps the condition with `success() &&`,
+ * where `success()` is false if any transitive ancestor failed, cancelled, or
+ * was skipped.
+ */
+function evalJobIf(w: Any, jobName: string, ctx: EvalCtx): boolean {
+  const job = w.jobs?.[jobName];
+  if (!job) throw new Error(`unknown job: ${jobName}`);
+  const cancelled = ctx.cancelled ?? false;
+  const directNeeds = new Set(needsOf(job));
+  const ancestors = ancestorsOf(w, jobName);
+  const allAncestorsSucceeded =
+    !cancelled && ancestors.every((a) => ctx.results[a] === "success");
+  const raw =
+    job.if === undefined
+      ? "success()"
+      : String(job.if)
+          .trim()
+          .replace(/^\$\{\{\s*/, "")
+          .replace(/\s*\}\}$/, "");
+  const expr = STATUS_CHECK_FN.test(raw) ? raw : `success() && (${raw})`;
+
+  const tokens =
+    expr.match(
+      /&&|\|\||==|!=|[()!]|'[^']*'|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g,
+    ) ?? [];
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const next = () => tokens[pos++];
+
+  const parseValue = (): boolean | string => {
+    const t = next();
+    if (t === undefined) throw new Error(`unexpected end in: ${expr}`);
+    if (t === "success()") return allAncestorsSucceeded;
+    if (t === "cancelled()") return cancelled;
+    if (t === "always()") return true;
+    if (t === "failure()")
+      return !cancelled && ancestors.some((a) => ctx.results[a] === "failure");
+    if (t === "true") return true;
+    if (t === "false") return false;
+    if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1);
+    if (t === "inputs.drill") return Boolean(ctx.inputs?.drill);
+    if (t === "inputs.fail_at") return ctx.inputs?.fail_at ?? "";
+    const m = /^needs\.([A-Za-z0-9_-]+)\.result$/.exec(t);
+    if (m) {
+      const dep = m[1] as string;
+      return directNeeds.has(dep) ? (ctx.results[dep] ?? "") : "";
+    }
+    throw new Error(`unsupported token '${t}' in: ${expr}`);
+  };
+  const parsePrimary = (): boolean | string => {
+    if (peek() === "(") {
+      next();
+      const v = parseOr();
+      if (next() !== ")") throw new Error(`missing ')' in: ${expr}`);
+      return v;
+    }
+    if (peek() === "!") {
+      next();
+      return !parsePrimary();
+    }
+    return parseValue();
+  };
+  const parseEq = (): boolean | string => {
+    let left = parsePrimary();
+    while (peek() === "==" || peek() === "!=") {
+      const op = next();
+      const right = parsePrimary();
+      left = op === "==" ? left === right : left !== right;
+    }
+    return left;
+  };
+  const parseAnd = (): boolean | string => {
+    let left = parseEq();
+    while (peek() === "&&") {
+      next();
+      const right = parseEq();
+      left = Boolean(left) && Boolean(right);
+    }
+    return left;
+  };
+  const parseOr = (): boolean | string => {
+    let left = parseAnd();
+    while (peek() === "||") {
+      next();
+      const right = parseAnd();
+      left = Boolean(left) || Boolean(right);
+    }
+    return left;
+  };
+  const result = Boolean(parseOr());
+  if (pos !== tokens.length)
+    throw new Error(
+      `trailing tokens '${tokens.slice(pos).join(" ")}' in: ${expr}`,
+    );
+  return result;
+}
 const text = (s: Any) =>
   [s.run ?? "", JSON.stringify(s.with ?? {}), JSON.stringify(s.env ?? {})].join(
     "\n",
@@ -210,9 +337,11 @@ function drillProdCreds(
 }
 
 describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
-  it("is dispatch only while switched off: no push, no workflow_run", () => {
+  it("starts on a push to main that changes PUBLIC_PIN, or by dispatch; never on workflow_run", () => {
     const on = wf().on;
-    expect(Object.keys(on)).toEqual(["workflow_dispatch"]);
+    expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"]);
+    expect(on.push.branches).toEqual(["main"]);
+    expect(on.push.paths).toEqual(["PUBLIC_PIN"]);
     expect(Object.keys(on.workflow_dispatch.inputs).sort()).toEqual([
       "drill",
       "fail_at",
@@ -298,6 +427,38 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     // Nothing deploys before build: every deploying job needs it.
     for (const j of ["staging", "prod-preflight", "prod"])
       expect(needsOf(wf().jobs[j]), j).toContain("build");
+  });
+
+  it("gates non-drill runs on both cloud CI at github.sha and public CI at PUBLIC_PIN before tagging or deploying", () => {
+    const b = wf().jobs.build;
+    const steps = stepsOf(b);
+    const ciGateIdx = steps.findIndex(
+      (s: Any) => s.name === "Cloud CI and public CI are green at this commit",
+    );
+    const setupNodeIdx = steps.findIndex((s: Any) =>
+      String(s.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    const pinIdx = steps.findIndex((s: Any) => s.id === "pin");
+    const appIdx = steps.findIndex((s: Any) => s.id === "app");
+    const tagIdx = steps.findIndex((s: Any) =>
+      String(s.name ?? "").includes("Create the tag"),
+    );
+    expect(ciGateIdx).toBeGreaterThan(pinIdx);
+    expect(ciGateIdx).toBeGreaterThan(setupNodeIdx);
+    expect(ciGateIdx).toBeLessThan(appIdx);
+    expect(ciGateIdx).toBeLessThan(tagIdx);
+    const gate = steps[ciGateIdx];
+    expect(gate.if).toBe("${{ !inputs.drill }}");
+    expect(gate.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
+      GITHUB_REPOSITORY: "${{ github.repository }}",
+      PUBLIC_REPO: "${{ env.PUBLIC_REPO }}",
+      SHA: "${{ github.sha }}",
+      PUB_SHA: "${{ steps.pin.outputs.public_sha }}",
+    });
+    expect(gate.run).toBe(
+      'bash private/scripts/ci/tag-ci-green.sh --sha "$SHA" "$PUB_SHA"',
+    );
   });
 
   it("the prod deploy step always runs deploy-env.sh to its end", () => {
@@ -457,6 +618,358 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
         expect(String(s.run ?? ""), `${n}: ${s.name}`).not.toMatch(
           /\$\{\{\s*(inputs|github\.event)\./,
         );
+  });
+
+  it("redline, redline-fault, and prod do not silently skip when attach is skipped in a drill, and fail closed", () => {
+    const w = wf();
+    // Every drill-active job downstream of attach must carry an explicit
+    // status-check function so GHA does not prepend implicit success().
+    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
+      expect(w.jobs[name].if, `${name} must have an explicit if`).toBeDefined();
+      expect(
+        String(w.jobs[name].if),
+        `${name} must not rely on implicit success()`,
+      ).toMatch(STATUS_CHECK_FN);
+    }
+
+    const drillBase: Record<string, JobResult> = {
+      build: "success",
+      "sign-staging": "success",
+      "sign-prod": "skipped",
+      attach: "skipped",
+      staging: "success",
+      "prod-preflight": "success",
+    };
+
+    // Normal drill (e.g. fail_at=prod-deploy:3): attach is skipped, yet
+    // staging, redline, and prod all run; redline-fault stays skipped.
+    expect(
+      evalJobIf(w, "staging", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: drillBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: drillBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: { ...drillBase, redline: "success" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: true, fail_at: "prod-deploy:3" },
+        results: {
+          ...drillBase,
+          redline: "success",
+          "redline-fault": "skipped",
+        },
+      }),
+    ).toBe(true);
+
+    // Drill with fail_at=redline: redline-fault runs when redline succeeds,
+    // and prod is blocked if redline-fault fails.
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: true, fail_at: "redline" },
+        results: { ...drillBase, redline: "success" },
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: true, fail_at: "redline" },
+        results: {
+          ...drillBase,
+          redline: "success",
+          "redline-fault": "failure",
+        },
+      }),
+    ).toBe(false);
+
+    // staging must directly need sign-staging so a drill cannot advance when
+    // sign-staging fails, cancels, or is skipped.
+    expect(needsOf(w.jobs.staging)).toEqual(
+      expect.arrayContaining(["build", "sign-staging", "attach"]),
+    );
+
+    // Fail-closed on cancellation or any non-success direct dependency.
+    for (const bad of ["failure", "cancelled", "skipped"] as const) {
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: true },
+          results: { ...drillBase, "sign-staging": bad },
+        }),
+        `staging with sign-staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: true },
+          results: { ...drillBase, build: bad },
+        }),
+        `staging with build=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: true },
+          results: { ...drillBase, build: bad },
+        }),
+        `redline with build=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: true },
+          results: { ...drillBase, staging: bad },
+        }),
+        `redline with staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline-fault", {
+          inputs: { drill: true, fail_at: "redline" },
+          results: { ...drillBase, redline: bad },
+        }),
+        `redline-fault with redline=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: true },
+          results: { ...drillBase, redline: bad, "redline-fault": "skipped" },
+        }),
+        `prod with redline=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: true },
+          results: {
+            ...drillBase,
+            "prod-preflight": bad,
+            redline: "success",
+            "redline-fault": "skipped",
+          },
+        }),
+        `prod with prod-preflight=${bad}`,
+      ).toBe(false);
+    }
+    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
+      expect(
+        evalJobIf(w, name, {
+          cancelled: true,
+          inputs: { drill: true, fail_at: "redline" },
+          results: {
+            ...drillBase,
+            redline: "success",
+            "redline-fault": "success",
+          },
+        }),
+        `${name} when cancelled`,
+      ).toBe(false);
+    }
+
+    // Normal release (drill: false): successful attach permits staging,
+    // redline, and prod; redline-fault stays skipped; failed/cancelled/skipped
+    // attach blocks release.
+    const releaseBase: Record<string, JobResult> = {
+      build: "success",
+      "sign-staging": "success",
+      "sign-prod": "success",
+      attach: "success",
+      staging: "success",
+      "prod-preflight": "success",
+    };
+    expect(
+      evalJobIf(w, "staging", {
+        inputs: { drill: false },
+        results: releaseBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline", {
+        inputs: { drill: false },
+        results: releaseBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline-fault", {
+        inputs: { drill: false, fail_at: "redline" },
+        results: { ...releaseBase, redline: "success" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "prod", {
+        inputs: { drill: false },
+        results: {
+          ...releaseBase,
+          redline: "success",
+          "redline-fault": "skipped",
+        },
+      }),
+    ).toBe(true);
+
+    for (const bad of ["failure", "cancelled", "skipped"] as const) {
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: false },
+          results: { ...releaseBase, attach: bad },
+        }),
+        `normal release staging with attach=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "staging", {
+          inputs: { drill: false },
+          results: { ...releaseBase, "sign-staging": bad },
+        }),
+        `normal release staging with sign-staging=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "redline", {
+          inputs: { drill: false },
+          results: { ...releaseBase, attach: bad, staging: "skipped" },
+        }),
+        `normal release redline blocked when attach=${bad}`,
+      ).toBe(false);
+      expect(
+        evalJobIf(w, "prod", {
+          inputs: { drill: false },
+          results: {
+            ...releaseBase,
+            attach: bad,
+            staging: "skipped",
+            redline: "skipped",
+            "redline-fault": "skipped",
+          },
+        }),
+        `normal release prod blocked when attach=${bad}`,
+      ).toBe(false);
+    }
+  });
+});
+
+// cloud #729 PR 3: the old chain is gone, and nothing else listens for it.
+const SCRIPTS = join(root, "scripts/ci");
+const DELETED = [
+  ".github/workflows/cloud-release-stage.yml",
+  ".github/workflows/cloud-release-prod.yml",
+  ".github/workflows/hosted-release.yml",
+  ".github/workflows/release-retry.yml",
+  ".github/workflows/redline-retry.yml",
+  ".github/workflows/hosted-release-alert.yml",
+  "scripts/ci/hosted-release.test.ts",
+  "scripts/ci/cloud-release-stage.test.ts",
+  "scripts/ci/cloud-release-prod.test.ts",
+  "scripts/ci/release-retry.test.ts",
+  "scripts/ci/redline-retry.test.ts",
+  "scripts/ci/hosted-release-alert.test.ts",
+  "scripts/ci/staging-first-gate.sh",
+  "scripts/ci/staging-first-gate.test.ts",
+  "scripts/ci/tag-passed-checks.sh",
+  "scripts/ci/tag-passed-checks.test.ts",
+];
+/**
+ * Workflows allowed an on.workflow_run trigger. The first three are this
+ * repo's. The overlay tree these tests also run in holds the public repo's
+ * workflows, and three of those listen too; they are not ours to remove.
+ */
+const WORKFLOW_RUN_OK = [
+  "release-watch.yml",
+  "pin-land.yml",
+  "cloud-flaky-tracker.yml",
+];
+const PUBLIC_WORKFLOW_RUN = [
+  "flaky-tracker.yml",
+  "release-alert.yml",
+  "release-cadence.yml",
+];
+const FORBIDDEN_TEXT = [
+  "waiting 60s",
+  "STAGING_RELEASE_CHAIN",
+  "PROD_RELEASE_CHAIN",
+];
+const filesIn = (dir: string, re: RegExp) =>
+  readdirSync(dir)
+    .filter((f) => re.test(f))
+    .map((f) => join(dir, f));
+
+describe("the old release chain is gone (cloud #729 PR 3)", () => {
+  it("none of the deleted files exists", () => {
+    expect(DELETED.filter((f) => existsSync(join(root, f)))).toEqual([]);
+  });
+
+  it("only release-watch, pin-land and the flaky tracker have an on.workflow_run trigger", () => {
+    const withTrigger = filesIn(DIR, /\.ya?ml$/)
+      .filter((f) => {
+        const on = parse(readFileSync(f, "utf8"))?.on ?? {};
+        return Object.keys(on).includes("workflow_run");
+      })
+      .map((f) => f.split("/").pop());
+    expect(
+      withTrigger.filter((f) => !PUBLIC_WORKFLOW_RUN.includes(f ?? "")).sort(),
+    ).toEqual([...WORKFLOW_RUN_OK].sort());
+  });
+
+  it("no workflow or CI script waits 60s or reads a release chain variable", () => {
+    const files = [
+      ...filesIn(DIR, /\.ya?ml$/),
+      ...filesIn(SCRIPTS, /\.(sh|ts|mjs)$/).filter(
+        (f) => !f.endsWith("release-workflow.test.ts"),
+      ),
+    ];
+    const hits = files.flatMap((f) => {
+      const t = readFileSync(f, "utf8");
+      return FORBIDDEN_TEXT.filter((x) => t.includes(x)).map(
+        (x) => `${f}: ${x}`,
+      );
+    });
+    expect(hits).toEqual([]);
+  });
+
+  it("the watcher covers release, pin-bump and pin-land; pin-bump and pin-land are not rerun", () => {
+    const on = parse(readFileSync(join(DIR, "release-watch.yml"), "utf8")).on;
+    expect(on.workflow_run.workflows).toEqual([
+      "release",
+      "pin-bump",
+      "pin-land",
+    ]);
+  });
+
+  it("prod's first step is the same red-line check the hand path runs, judging needs.redline", () => {
+    const prod = wf().jobs.prod;
+    const step = stepsOf(prod).find((s) =>
+      String(s.run ?? "").includes("tag-redline-green.ts"),
+    );
+    expect(step).toBeDefined();
+    // Before any deploy step; the run never reads its own jobs (--needs).
+    const i = stepsOf(prod).indexOf(step);
+    expect(
+      stepsOf(prod).findIndex((s) =>
+        String(s.run ?? "").includes("deploy-env.sh"),
+      ),
+    ).toBeGreaterThan(i);
+    expect(step.run).toContain('--needs "$REDLINE"');
+    expect(step.env.REDLINE).toBe("${{ needs.redline.result }}");
+    expect(step.run).not.toMatch(/gh api|actions\/runs/);
+  });
+
+  it("one issue per failure: pin-bump and pin-land have no report job of their own", () => {
+    for (const f of ["pin-bump.yml", "pin-land.yml"]) {
+      const w = parse(readFileSync(join(DIR, f), "utf8"));
+      expect(Object.keys(w.jobs)).not.toContain("report");
+      expect(readFileSync(join(DIR, f), "utf8")).not.toMatch(
+        /title="pin-(bump|land) failed"/,
+      );
+    }
+  });
+
+  it("pin-land lands when CI, a release or a manual deploy ends", () => {
+    const on = parse(readFileSync(join(DIR, "pin-land.yml"), "utf8")).on;
+    expect(on.workflow_run.workflows).toEqual([
+      "CI",
+      "release",
+      "deploy-hosted-platform",
+    ]);
   });
 });
 
@@ -651,5 +1164,69 @@ describe("the shape checks catch what they claim", () => {
     expect(drillProd(w)).toEqual([]);
     w.jobs.p = { environment: "${{ vars.ENV }}" };
     expect(() => drillProd(w)).toThrow(/unreadable/);
+  });
+
+  it("implicit success() skips downstream jobs when a transitive ancestor is skipped", () => {
+    const w: Any = {
+      jobs: {
+        attach: { if: "${{ !inputs.drill }}" },
+        staging: {
+          needs: ["attach"],
+          if: "${{ !cancelled() && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}",
+        },
+        redlineNoIf: { needs: ["staging"] },
+        redlineFaultNoStatusFn: {
+          needs: ["redlineNoIf"],
+          if: "${{ inputs.drill && inputs.fail_at == 'redline' }}",
+        },
+      },
+    };
+    const results: Record<string, JobResult> = {
+      attach: "skipped",
+      staging: "success",
+      redlineNoIf: "success",
+    };
+    expect(evalJobIf(w, "staging", { inputs: { drill: true }, results })).toBe(
+      true,
+    );
+    expect(
+      evalJobIf(w, "redlineNoIf", { inputs: { drill: true }, results }),
+    ).toBe(false);
+    expect(
+      evalJobIf(w, "redlineFaultNoStatusFn", {
+        inputs: { drill: true, fail_at: "redline" },
+        results,
+      }),
+    ).toBe(false);
+  });
+
+  it("evalJobIf scopes needs.<job>.result strictly to declared direct needs", () => {
+    const w: Any = {
+      jobs: {
+        a: {},
+        b: { needs: ["a"] },
+        // `a` is a transitive ancestor of `c`, not a direct `needs` of `c`.
+        c: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result == 'success' && needs.b.result == 'success' }}",
+        },
+        // Undeclared `needs.a.result` evaluates to empty/falsy.
+        d: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result }}",
+        },
+        e: {
+          needs: ["b"],
+          if: "${{ !cancelled() && needs.a.result == '' }}",
+        },
+      },
+    };
+    const results: Record<string, JobResult> = { a: "success", b: "success" };
+    expect(evalJobIf(w, "c", { results })).toBe(false);
+    expect(evalJobIf(w, "d", { results })).toBe(false);
+    expect(evalJobIf(w, "e", { results })).toBe(true);
+    // Declaring `a` in direct `needs` allows the lookup to succeed.
+    w.jobs.c.needs = ["a", "b"];
+    expect(evalJobIf(w, "c", { results })).toBe(true);
   });
 });

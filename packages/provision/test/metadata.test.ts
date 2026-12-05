@@ -219,7 +219,7 @@ describe("userWorkerMetadata", () => {
     expect(text(m.bindings, "HOSTED")).toBe("1");
     expect(text(m.bindings, "INSTALL_ID")).toBe("iabcdefghjk2");
     expect(text(m.bindings, "FEATURES")).toBe(
-      "spaces,directory_sync,usage_off",
+      "spaces,directory_sync,usage_off,page_chat",
     );
     expect(text(m.bindings, "EMAIL_DAILY_CAP")).toBe("50");
     expect(text(m.bindings, "AUTH_BROKER_URL")).toBe(
@@ -231,7 +231,7 @@ describe("userWorkerMetadata", () => {
   // hosted install gets spaces, whatever the caller passes.
   it("FEATURES always gets spaces and usage_off", () => {
     expect(text(userWorkerMetadata(inst(), res()).bindings, "FEATURES")).toBe(
-      "spaces,usage_off",
+      "spaces,usage_off,page_chat",
     );
     for (const f of ["x", "directory_sync", "usage_off"])
       expect(
@@ -251,7 +251,7 @@ describe("userWorkerMetadata", () => {
       }),
       res(),
     );
-    expect(text(m.bindings, "FEATURES")).toBe("usage_off,x,spaces");
+    expect(text(m.bindings, "FEATURES")).toBe("usage_off,x,spaces,page_chat");
   });
 
   // TIER is the single source of an install's features: FEATURES is derived
@@ -259,9 +259,9 @@ describe("userWorkerMetadata", () => {
   // two are never passed together, on any install (Manager ruling).
   it("TIER derives FEATURES; TIER with FEATURES, or an unknown tier, is refused", () => {
     const expected = {
-      trial: "spaces,sync_frozen,content_revocation,usage_off",
-      team: "spaces,sync_frozen,content_revocation,usage_off",
-      business: "spaces,sync_google,content_revocation,usage_off",
+      trial: "spaces,sync_frozen,content_revocation,usage_off,page_chat",
+      team: "spaces,sync_frozen,content_revocation,usage_off,page_chat",
+      business: "spaces,sync_google,content_revocation,usage_off,page_chat",
     };
     for (const [tier, f] of Object.entries(expected)) {
       const m = userWorkerMetadata(inst({ vars: { TIER: tier } }), res());
@@ -1109,5 +1109,93 @@ describe("DOCS_PREVIEW var (staging only)", () => {
           (b) => b.name === "DOCS_PREVIEW",
         ),
       ).toBe(false);
+  });
+});
+
+// open-artifacts#3910: page_chat is appended to FEATURES on staging and
+// test-hook installs, omitted on prod non-test installs, and refused from
+// prod callers.
+describe("page_chat feature flag (staging and test-hook installs only)", () => {
+  const featuresOf = (
+    i: Partial<InstallMetaInput> = {},
+    r: Partial<ResourceMetaInput> = {},
+  ) =>
+    String(text(userWorkerMetadata(inst(i), res(r)).bindings, "FEATURES") ?? "")
+      .split(",")
+      .filter(Boolean);
+
+  it("staging install gets page_chat in FEATURES on create and update", () => {
+    for (const mode of ["create", "update"] as const) {
+      const m = userWorkerMetadata(inst(), res({ env: "staging", mode }));
+      const f = String(text(m.bindings, "FEATURES") ?? "").split(",");
+      expect(f.filter((x) => x === "page_chat")).toHaveLength(1);
+      expect(m.bindings.some((b) => b.name === "PAGE_CHAT")).toBe(false);
+    }
+  });
+
+  it("staging test-hook install gets page_chat in FEATURES on create and update", () => {
+    for (const mode of ["create", "update"] as const) {
+      const f = featuresOf(
+        { testHooks: true, appHost: "t-chat.app.test" },
+        {
+          env: "staging",
+          mode,
+          secrets:
+            mode === "create"
+              ? {
+                  SESSION_SECRET: "s",
+                  CONTENT_SIGNING_KEY: "c",
+                  TEST_HOOK_KEY: "k".repeat(32),
+                }
+              : {},
+        },
+      );
+      expect(f.filter((x) => x === "page_chat")).toHaveLength(1);
+    }
+  });
+
+  it("prod non-test install omits page_chat from FEATURES on create and update", () => {
+    for (const mode of ["create", "update"] as const) {
+      expect(featuresOf({}, { env: "prod", mode })).not.toContain("page_chat");
+      expect(
+        featuresOf({ vars: { TIER: "team" } }, { env: "prod", mode }),
+      ).not.toContain("page_chat");
+    }
+  });
+
+  it("prod refuses caller-injected page_chat in FEATURES and refuses testHooks", () => {
+    for (const raw of ["page_chat", "spaces,page_chat", "x, page_chat"])
+      expect(() =>
+        userWorkerMetadata(
+          inst({ vars: { FEATURES: raw } }),
+          res({ env: "prod" }),
+        ),
+      ).toThrow(/page_chat is staging only/);
+    expect(() =>
+      userWorkerMetadata(inst({ testHooks: true }), res({ env: "prod" })),
+    ).toThrow(/test hooks are not allowed in prod/);
+  });
+
+  it("existing staging and t-* installs receive page_chat in FEATURES on update", () => {
+    expect(
+      featuresOf(
+        { appHost: "existing.app.test", vars: { TIER: "team" } },
+        { env: "staging", mode: "update", secrets: {} },
+      ),
+    ).toContain("page_chat");
+    expect(
+      featuresOf(
+        {
+          appHost: "t-existing.app.test",
+          testHooks: true,
+          vars: { TIER: "team" },
+        },
+        { env: "staging", mode: "update", secrets: {} },
+      ),
+    ).toContain("page_chat");
+  });
+
+  it("no standalone PAGE_CHAT var is in HOSTED_ADDED", () => {
+    expect(HOSTED_ADDED).not.toContain("PAGE_CHAT");
   });
 });

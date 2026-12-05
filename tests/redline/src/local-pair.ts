@@ -425,6 +425,144 @@ export function requireT19Assets(dir: string = T19_ASSETS): void {
     );
 }
 
+/** Remove // and /* *\/ comments and trailing commas, leaving strings intact. */
+export function stripJsonc(src: string): string {
+  let noComments = "";
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
+      noComments += src.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      if (i < src.length) noComments += "\n";
+    } else if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+    } else {
+      noComments += c;
+    }
+  }
+  let out = "";
+  for (let i = 0; i < noComments.length; i++) {
+    const c = noComments[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < noComments.length && noComments[j] !== '"')
+        j += noComments[j] === "\\" ? 2 : 1;
+      out += noComments.slice(i, j + 1);
+      i = j;
+    } else if (c === ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j] as string)) j++;
+      if (noComments[j] === "}" || noComments[j] === "]") continue;
+      out += c;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+export function parseJsonc<T = unknown>(src: string): T {
+  return JSON.parse(stripJsonc(src)) as T;
+}
+
+/**
+ * Every var key wranglerVars writes itself, so it deletes them from the copied
+ * public vars first. This keeps each generated var's position fixed by
+ * wranglerVars, not by where the public wrangler.test.jsonc happens to list
+ * it: a spread-then-assign keeps an overwritten key's existing slot, so a key
+ * the public file newly lists elsewhere (FEATURES moved before OWNER_EMAIL in
+ * v0.341.0) would otherwise shift the pinned byte-identical fixtures.
+ */
+const OWNED_VARS = [
+  "APP_HOST",
+  "CONTENT_HOST",
+  "ENVIRONMENT",
+  "OWNER_EMAIL",
+  "INSTALL_ID",
+  "TEST_HOOKS",
+  "TEST_DOMAIN",
+  "FEATURES",
+  "OAUTH_STORE",
+  "AUTH_PROVIDERS",
+  "GOOGLE_CLIENT_ID",
+  "AUTH_DOMAINS",
+  "EMAIL_FROM",
+  "AUTH_BROKER_URL",
+  "HOSTED",
+  "TURNSTILE_SITE_KEY",
+  "TURNSTILE_SECRET",
+] as const;
+
+/**
+ * The install's generated `vars`: the public file's vars plus everything
+ * wranglerConfig decides itself. Public vars pass through in their own order,
+ * except the secrets and the keys wranglerConfig owns (OWNED_VARS), which are
+ * dropped first and then written here in this function's fixed order.
+ */
+export function wranglerVars(
+  publicVars: Record<string, unknown>,
+  i: { name: string; testDomain: string; installId: string },
+  port: number,
+  idp?: InstallIdp,
+  mode: LocalMode = "base",
+  oauthStore: LocalOAuthStore = "kv",
+  t19 = false,
+): Record<string, unknown> {
+  const vars = { ...publicVars };
+  for (const s of SECRET_NAMES) delete vars[s];
+  for (const k of OWNED_VARS) delete vars[k];
+  return {
+    ...vars,
+    APP_HOST: `${i.name}.app.localhost`,
+    CONTENT_HOST: `${i.name}.content.localhost`,
+    ENVIRONMENT: "dev",
+    OWNER_EMAIL: `owner@${i.testDomain}`,
+    INSTALL_ID: i.installId,
+    TEST_HOOKS: "1",
+    TEST_DOMAIN: i.testDomain,
+    // As a hosted install of the chosen tier (localFeatures).
+    FEATURES: localFeatures(i.name, mode),
+    ...localOAuthStoreVars(oauthStore),
+    // Sign-in (R6): codes, and Google on a client of its own (direct
+    // transport; Google itself is never called). AUTH_DOMAINS stays off
+    // TEST_DOMAIN so hook users sign in by code as guests.
+    AUTH_PROVIDERS: "access,google,email",
+    GOOGLE_CLIENT_ID: `${i.name}-local.apps.googleusercontent.com`,
+    AUTH_DOMAINS: `sso-${i.name}.example`,
+    EMAIL_FROM: `noreply@${i.name}.app.localhost`,
+    // A fake-IdP pair: Google through the local broker (as hosted), with
+    // the tenant's domain verified; TEST_DOMAIN stays outside it.
+    ...(idp
+      ? {
+          AUTH_BROKER_URL: idp.brokerOrigin,
+          AUTH_DOMAINS: idp.tenant,
+          GOOGLE_CLIENT_ID: idp.pair.clientId,
+        }
+      : {}),
+    // T19 (#1252): hosted, with Turnstile on Cloudflare's always-pass test
+    // keys; Google and codes only (rl-a has no Access); and the hosts carry
+    // the port, since a browser follows the URLs the Worker builds from
+    // them (appOrigin: the signed upload URL, the Origin checks). Host
+    // matching drops the port (normHost).
+    ...(t19
+      ? {
+          APP_HOST: `${i.name}.app.localhost:${port}`,
+          CONTENT_HOST: `${i.name}.content.localhost:${port}`,
+          AUTH_PROVIDERS: "google,email",
+          HOSTED: "1",
+          TURNSTILE_SITE_KEY: TURNSTILE_TEST_SITE_KEY,
+          TURNSTILE_SECRET: TURNSTILE_TEST_SECRET,
+        }
+      : {}),
+  };
+}
+
 export function wranglerConfig(
   i: { name: string; testDomain: string; installId: string },
   port: number,
@@ -434,10 +572,8 @@ export function wranglerConfig(
   t19 = false,
 ) {
   const base = JSON.parse(
-    readFileSync(join(SERVER, "wrangler.test.jsonc"), "utf8"),
+    stripJsonc(readFileSync(join(SERVER, "wrangler.test.jsonc"), "utf8")),
   );
-  const vars = { ...base.vars };
-  for (const s of SECRET_NAMES) delete vars[s];
   base.d1_databases[0].migrations_dir = join(SERVER, "migrations");
   base.d1_databases[0].database_name = `oa-redline-${i.name}`;
   return {
@@ -457,50 +593,7 @@ export function wranglerConfig(
         }
       : {}),
     dev: { ip: "127.0.0.1", port, local_protocol: "http" },
-    vars: {
-      ...vars,
-      APP_HOST: `${i.name}.app.localhost`,
-      CONTENT_HOST: `${i.name}.content.localhost`,
-      ENVIRONMENT: "dev",
-      OWNER_EMAIL: `owner@${i.testDomain}`,
-      INSTALL_ID: i.installId,
-      TEST_HOOKS: "1",
-      TEST_DOMAIN: i.testDomain,
-      // As a hosted install of the chosen tier (localFeatures).
-      FEATURES: localFeatures(i.name, mode),
-      ...localOAuthStoreVars(oauthStore),
-      // Sign-in (R6): codes, and Google on a client of its own (direct
-      // transport; Google itself is never called). AUTH_DOMAINS stays off
-      // TEST_DOMAIN so hook users sign in by code as guests.
-      AUTH_PROVIDERS: "access,google,email",
-      GOOGLE_CLIENT_ID: `${i.name}-local.apps.googleusercontent.com`,
-      AUTH_DOMAINS: `sso-${i.name}.example`,
-      EMAIL_FROM: `noreply@${i.name}.app.localhost`,
-      // A fake-IdP pair: Google through the local broker (as hosted), with
-      // the tenant's domain verified; TEST_DOMAIN stays outside it.
-      ...(idp
-        ? {
-            AUTH_BROKER_URL: idp.brokerOrigin,
-            AUTH_DOMAINS: idp.tenant,
-            GOOGLE_CLIENT_ID: idp.pair.clientId,
-          }
-        : {}),
-      // T19 (#1252): hosted, with Turnstile on Cloudflare's always-pass test
-      // keys; Google and codes only (rl-a has no Access); and the hosts carry
-      // the port, since a browser follows the URLs the Worker builds from
-      // them (appOrigin: the signed upload URL, the Origin checks). Host
-      // matching drops the port (normHost).
-      ...(t19
-        ? {
-            APP_HOST: `${i.name}.app.localhost:${port}`,
-            CONTENT_HOST: `${i.name}.content.localhost:${port}`,
-            AUTH_PROVIDERS: "google,email",
-            HOSTED: "1",
-            TURNSTILE_SITE_KEY: TURNSTILE_TEST_SITE_KEY,
-            TURNSTILE_SECRET: TURNSTILE_TEST_SECRET,
-          }
-        : {}),
-    },
+    vars: wranglerVars(base.vars ?? {}, i, port, idp, mode, oauthStore, t19),
     // Miniflare keeps sent mail local (never delivered).
     send_email: [{ name: "EMAIL" }],
   };
@@ -938,7 +1031,9 @@ export async function startLocalPair(o: StartOpts = {}): Promise<LocalPair> {
         { mode: 0o600 },
       );
       const base = JSON.parse(
-        readFileSync(join(BROKER_APP, "wrangler.test.jsonc"), "utf8"),
+        stripJsonc(
+          readFileSync(join(BROKER_APP, "wrangler.test.jsonc"), "utf8"),
+        ),
       );
       const build = fakeIdpBuild(idp);
       const cfg = {

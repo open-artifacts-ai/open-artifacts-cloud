@@ -6,6 +6,7 @@
 //
 // This was the surviving part of pin-bump-arm.ts (cloud #643, Slice 3B). The
 // arming rules went with direct mode: `land` in pin-bump.ts replaces them.
+import { reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
 
 export const BOT = "open-artifacts-release[bot]";
@@ -41,18 +42,15 @@ export const commitOk = (c: Commit) =>
   c.author === BOT &&
   (c.committer === BOT || c.committer === WEB_FLOW);
 
-/** Workflows that must be idle before main's pin moves (#309, #642). */
-export const GATE_WORKFLOWS = [
-  "deploy-hosted-platform.yml",
-  "redline-staging.yml",
-  "cloud-release-stage.yml",
-  "cloud-release-prod.yml",
-];
-export const GATE_WORKFLOW = "redline-staging.yml";
+/** Workflows that must be idle before main's pin moves (#309, #642, #729). */
+export const RELEASE_WORKFLOW = "release.yml";
+export const GATE_WORKFLOWS = [RELEASE_WORKFLOW, "deploy-hosted-platform.yml"];
 /** One workflow's newest completed run on main, as readGate reads it. */
 export type ReleaseRun = {
   workflow: string;
   id: number;
+  /** From readGate's completed query; anything but "completed" reads as unknown. */
+  status: string | null;
   conclusion: string | null;
   attempt: number;
   event: string;
@@ -62,23 +60,21 @@ export type ReleaseRun = {
   at: string;
 };
 /**
- * Pure: whether `r` failed on attempt 1 with its automatic rerun still to come
- * (the plan on cloud #729, PR 1, line 4). Only a failed attempt 1 holds the next
- * pin: redline-retry.yml reruns a red-line run dispatched on main after attempt
- * 1, and release-retry.yml reruns the failed jobs of every other release
- * workflow on main after attempt 1, but not a dry run nor a hand dispatch (its
- * run-name has no " [sc", " [p" or " [c"). A later failure never holds it, even
- * when release-retry will try once more: while that rerun is queued or running,
- * the busy rule holds the pin instead.
+ * Pure: whether `r` is a release run that failed on attempt 1 with its
+ * automatic rerun still to come (release-watch.yml reruns the failed jobs of
+ * every red release run on main once). A later failure never holds the pin:
+ * while that rerun is queued or running, the busy rule holds it instead. A
+ * manual deploy is not rerun, so its failure never holds it.
  */
 export function rerunComing(r: ReleaseRun): boolean {
-  if (r.conclusion !== "failure" || r.branch !== "main" || r.attempt !== 1)
-    return false;
-  if (r.workflow === GATE_WORKFLOW) return r.event === "workflow_dispatch";
-  if (r.title.includes("(dry run)")) return false;
+  // A cancelled run reads as failed, but the watcher reruns none, so none is
+  // awaited here.
   return (
-    r.event !== "workflow_dispatch" ||
-    [" [sc", " [p", " [c"].some((m) => r.title.includes(m))
+    r.workflow === RELEASE_WORKFLOW &&
+    reading(r.status, r.conclusion) === "failed" &&
+    r.conclusion !== "cancelled" &&
+    r.branch === "main" &&
+    r.attempt === 1
   );
 }
 export type Gate = {
@@ -86,7 +82,7 @@ export type Gate = {
   busy: string[];
   /** main's current PUBLIC_PIN tag. */
   mainTag: string;
-  /** The newest completed release run on main, or null when there is none. */
+  /** The newest completed release.yml run on main, or null when there is none. */
   newest: ReleaseRun | null;
 };
 /**
@@ -100,6 +96,9 @@ export function gateRefusal(g: Gate): string | undefined {
   if (g.busy.length > 0)
     return `candidate open: ${g.busy.join(", ")} queued or in progress`;
   const n = g.newest;
+  // An unknown run is still in flight as far as we can tell: never land.
+  if (n && reading(n.status, n.conclusion) === "unknown")
+    return `candidate open: ${n.workflow} run ${n.id} has no readable result yet (status ${String(n.status)}, conclusion ${String(n.conclusion)}); reading again later`;
   if (n && rerunComing(n))
     return `candidate open: ${n.workflow} run ${n.id} failed on attempt ${n.attempt}; its automatic rerun is still to come`;
   return undefined;
@@ -108,7 +107,7 @@ export function gateRefusal(g: Gate): string | undefined {
 /** main's `tag=` line, or "" when the pin is unreadable. */
 const tagOf = (pin: string) => /^tag=(\S+)$/m.exec(pin)?.[1] ?? "";
 
-/** Small reads only: two counts and one newest completed run per workflow. Throws on any error. */
+/** Small reads only: two counts per workflow and the newest completed release run. Throws on any error. */
 export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
   const mainTag = tagOf(mainPin);
   if (!/^v\d+\.\d+\.\d+$/.test(mainTag))
@@ -128,12 +127,13 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
       if (!Number.isInteger(n)) throw new Error(`no count for ${wf} ${status}`);
       if (n > 0 && !busy.includes(wf)) busy.push(wf);
     }
+    if (wf !== RELEASE_WORKFLOW) continue;
     const rows = JSON.parse(
       gh(exec, [
         "api",
         `repos/${repo}/actions/workflows/${wf}/runs?status=completed&branch=main&per_page=1`,
         "--jq",
-        "[.workflow_runs[] | {id, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
+        "[.workflow_runs[] | {id, status, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
       ]),
     ) as Omit<ReleaseRun, "workflow">[];
     if (!Array.isArray(rows)) throw new Error(`unreadable ${wf} runs`);

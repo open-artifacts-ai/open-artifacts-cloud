@@ -277,8 +277,8 @@ function parse(
   else if (f.floor !== undefined)
     throw new Refused("--floor is for publish-floor only");
   // Release mutations: clean-partial runs exclusively in hosted-publish.yml on
-  // main; publish-release runs in hosted-publish.yml (legacy) or in the
-  // env-matched cloud-release-{stage,prod}.yml workflow on main (#642).
+  // main; publish-release runs in hosted-publish.yml (legacy) or in release.yml
+  // on main (#729).
   if (
     (cmd === "publish-release" || cmd === "clean-partial") &&
     !hostedPublishCiAllowed(runEnv, env, cmd)
@@ -305,18 +305,15 @@ export const HOSTED_PUBLISH_CI_ENVIRONMENT: Readonly<Record<Env, string>> =
 /** The GitHub Actions workflow ref that owns clean-partial (and legacy publish-release). */
 export const HOSTED_PUBLISH_WORKFLOW_REF = `${REPO}/.github/workflows/hosted-publish.yml@refs/heads/main`;
 
-/** Per-env GitHub Actions workflow refs allowed to run publish-release (#642). */
+/** The one release workflow (#729): its staging and prod jobs run publish-release. */
+export const RELEASE_WORKFLOW_REF = `${REPO}/.github/workflows/release.yml@refs/heads/main`;
+
+/** Per-env GitHub Actions workflow refs allowed to run publish-release. */
 export const HOSTED_PUBLISH_WORKFLOW_REFS: Readonly<
   Record<Env, readonly string[]>
 > = Object.freeze({
-  staging: Object.freeze([
-    HOSTED_PUBLISH_WORKFLOW_REF,
-    `${REPO}/.github/workflows/cloud-release-stage.yml@refs/heads/main`,
-  ]),
-  prod: Object.freeze([
-    HOSTED_PUBLISH_WORKFLOW_REF,
-    `${REPO}/.github/workflows/cloud-release-prod.yml@refs/heads/main`,
-  ]),
+  staging: Object.freeze([HOSTED_PUBLISH_WORKFLOW_REF, RELEASE_WORKFLOW_REF]),
+  prod: Object.freeze([HOSTED_PUBLISH_WORKFLOW_REF, RELEASE_WORKFLOW_REF]),
 });
 
 const hostedPublishCiAllowed = (

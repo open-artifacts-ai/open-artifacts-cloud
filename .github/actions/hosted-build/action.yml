@@ -3,7 +3,7 @@ description: >
   Builds the hosted release (both variants, manifest.json) from the private
   checkout at path `private` (the caller checks it out first, at the commit to
   build) overlaid onto the pinned public commit, checks it, and uploads it as
-  an artifact. Shared by cloud-release-stage.yml (the release run) and
+  an artifact. Shared by release.yml (the release run) and
   cloud-release-prebuild.yml (the pre-build while pin CI runs, #644), so the
   two build the same way. Holds no secrets and creates no tag; the caller must
   have revoked any token before this runs (the install and build are untrusted).

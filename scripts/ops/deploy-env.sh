@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One env's whole platform deploy, from one commit (cloud #729). It replaces
-# the three inline copies of one loop (cloud-release-stage.yml's deploy-staging,
-# cloud-release-prod.yml's publish-and-deploy-prod, deploy-hosted-platform.yml).
+# the three inline copies of one loop (the old stage and prod release
+# workflows and deploy-hosted-platform.yml, which now call this one).
 # Every script it runs is this commit's own: the constants, the migration locks
 # (MAIN_MIGRATION_LOCK, MAIN_BILLING_MIGRATION_LOCK) and the broker pin
 # (BROKER_PIN_FILE, packages/provision/src/wfp.ts) are the files beside this
@@ -51,8 +51,8 @@
 #   DEPLOY_TAG                      vX.Y.Z
 #   CLOUDFLARE_API_TOKEN            secret
 #   OA_OWNER_EMAIL                  secret, trimmed and lowercase
-#   GOOGLE_CLIENT_SECRET            secret (auth-broker)
-#   GOOGLE_DIRECTORY_CLIENT_SECRET  secret (directory-broker)
+#   GOOGLE_CLIENT_SECRET            secret (auth-broker; optional when the live Worker already has it)
+#   GOOGLE_DIRECTORY_CLIENT_SECRET  secret (directory-broker; optional when the live Worker already has it)
 #   ADMIN_IDENTITIES                secret (provisioning)
 #   STRIPE_SECRET_KEY               secret, when billing is a target: prod a
 #                                   restricted live key (rk_live_), staging a
@@ -246,9 +246,12 @@ check_inputs() {
   done
   [ -z "$TARGETS" ] || [ "$TARGETS" = "$FULL" ] || [ "$TARGETS" = "$FULL_BILLING" ] ||
     { echo "TARGETS must be the whole release, in order (with or without billing)" >&2; bad=1; }
-  # Each secret a target needs: the target refuses without it, so refuse here,
-  # before any target runs.
-  for t in auth-broker:GOOGLE_CLIENT_SECRET directory-broker:GOOGLE_DIRECTORY_CLIENT_SECRET provisioning:ADMIN_IDENTITIES billing:STRIPE_SECRET_KEY billing:STRIPE_WEBHOOK_SECRET; do
+  # Each secret a target unconditionally needs in the Environment: the target
+  # refuses without it, so refuse here, before any target runs. The two Google
+  # broker secrets are checked in check_broker_secrets once CLOUDFLARE_ACCOUNT_ID
+  # is loaded (they survive `wrangler deploy` and are optional when already on
+  # the live Worker).
+  for t in provisioning:ADMIN_IDENTITIES billing:STRIPE_SECRET_KEY billing:STRIPE_WEBHOOK_SECRET; do
     n="${t#*:}"
     found=""
     case ",$TARGETS," in *",${t%%:*},"*) found=1 ;; esac
@@ -270,6 +273,32 @@ check_inputs() {
       { echo "STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_...)" >&2; bad=1; }
   fi
   [ -z "$bad" ] || { echo "refusing: the inputs above are missing or malformed" >&2; exit 1; }
+}
+
+# The two Google broker secrets survive `wrangler deploy`, so CI only needs
+# them in the Environment on first bring-up or rotation; otherwise the live
+# Worker must already hold them (same rule as deploy-hosted-platform.sh).
+# Read-only GET /workers/scripts/<w>/secrets/<name>: returns 200 if present
+# (name and type only, never the value), 404 if absent.
+check_broker_secrets() {
+  local bad="" pair target worker name out code
+  for pair in auth-broker:oa-$P-auth-broker:GOOGLE_CLIENT_SECRET directory-broker:oa-$P-directory-broker:GOOGLE_DIRECTORY_CLIENT_SECRET; do
+    IFS=: read -r target worker name <<< "$pair"
+    case ",$TARGETS," in *",$target,"*) ;; *) continue ;; esac
+    [ -z "${!name:-}" ] || continue
+    out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+      curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$worker/secrets/$name")" || {
+      echo "read secret $name of $worker failed: network error" >&2
+      bad=1
+      continue
+    }
+    code="${out##*$'\n'}"
+    if [ "$code" != 200 ]; then
+      echo "$name is not set and $worker does not have it (HTTP $code); set it in the Environment and rerun" >&2
+      bad=1
+    fi
+  done
+  [ -z "$bad" ] || { echo "refusing: the broker secrets above are missing" >&2; exit 1; }
 }
 
 prepare() {
@@ -295,6 +324,7 @@ prepare() {
   bash "$(path scripts/ci/hosted-resource-ids.sh)" "$ENV_NAME"
   load_env
   HOSTED_DIR="$ROOT/.github/hosted" bash "$(path scripts/ci/provapi-token-verify.sh)" "$ENV_NAME" sending
+  check_broker_secrets
   PLAN="$(bash "$(path scripts/ops/deploy-waves.sh)" "$TARGETS" build)"
   # A Durable Object class change can't be uploaded as a version (Cloudflare
   # applies it only with wrangler deploy): that release deploys in order, as it

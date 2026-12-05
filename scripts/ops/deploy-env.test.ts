@@ -119,6 +119,13 @@ case "$m $path" in
     [ ! -f "$STATE/rolled-$w" ] || t="${OLD}"
     [ ! -f "$STATE/tag-$w" ] || t="$(cat "$STATE/tag-$w")"
     ok "{\\"annotations\\":{\\"workers/tag\\":\\"$t\\"}}" ;;
+  GET*/workers/scripts/*/secrets/*)
+    w="\${path#*/workers/scripts/}"; s="\${w#*/secrets/}"; w="\${w%%/secrets/*}"
+    if [ -f "$STATE/secret-$w-$s" ]; then
+      printf '%s\\n200' "{\\"success\\":true,\\"result\\":{\\"name\\":\\"$s\\",\\"type\\":\\"secret_text\\"}}"
+    else
+      printf '%s\\n404' '{"success":false,"errors":[{"code":10056}]}'
+    fi ;;
   GET*/queues\\?*)
     printf '%s%s' '{"success":true,"result":[{"queue_name":"oa-s-fleet-wake","queue_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},{"queue_name":"oa-p-fleet-wake","queue_id":"0123456789abcdef0123456789abcdef"}],"result_info":{"total_pages":1}}' "$code" ;;
   POST*/queues/*/messages)
@@ -308,6 +315,8 @@ interface Opts {
   notCapable?: boolean;
   /** Worker -> the tag it reports. */
   tags?: Record<string, string>;
+  /** Live Worker secrets: worker name -> secret names already set on Cloudflare. */
+  workerSecrets?: Record<string, string[]>;
   /** Target scripts that fail. */
   failTargets?: string[];
   failZones?: boolean;
@@ -357,6 +366,8 @@ const go = (o: Opts = {}) => {
   for (const w of o.failWorkerTagFor ?? []) put(`fail-worker-tag-${w}`, "");
   for (const [w, t] of Object.entries(o.tags ?? {}))
     put(`tag-oa-${env === "prod" ? "p" : "s"}-${w}`, t);
+  for (const [w, names] of Object.entries(o.workerSecrets ?? {}))
+    for (const s of names) put(`secret-${w}-${s}`, "");
   for (const t of o.failTargets ?? []) put(`fail-target-${t}`, "");
   for (const t of o.failPromote ?? []) put(`fail-promote-${t}`, "");
   for (const t of o.failRollback ?? []) put(`fail-rollback-${t}`, "");
@@ -1494,6 +1505,28 @@ describe("deploy-env.sh", () => {
         expect(r.writes).toEqual([]);
       });
     }
+
+    it("(b) passes when Google broker secrets are unset in env but already on the live Workers (preflight and deploy)", () => {
+      for (const env of ["staging", "prod"] as const) {
+        const p = env === "prod" ? "p" : "s";
+        const workerSecrets = {
+          [`oa-${p}-auth-broker`]: ["GOOGLE_CLIENT_SECRET"],
+          [`oa-${p}-directory-broker`]: ["GOOGLE_DIRECTORY_CLIENT_SECRET"],
+        };
+        const env_ = {
+          GOOGLE_CLIENT_SECRET: "",
+          GOOGLE_DIRECTORY_CLIENT_SECRET: "",
+        };
+        const preRes = go({ env, args: ["--preflight"], env_, workerSecrets });
+        expect(preRes.code, `${env} preflight: ${preRes.err}`).toBe(0);
+        expect(preRes.writes).toEqual([]);
+        clean(preRes);
+
+        const depRes = go({ env, env_, workerSecrets });
+        expect(depRes.code, `${env} deploy: ${depRes.err}`).toBe(0);
+        clean(depRes);
+      }
+    });
 
     it("(b) does not ask for the Stripe secrets when billing is not a target", () => {
       const r = pre({

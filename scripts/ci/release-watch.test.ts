@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 // The release watcher: one automatic rerun of failed jobs, one issue per tag.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -6,7 +7,13 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { reading } from "./gh-reading.ts";
 import type { Exec } from "./gh-retry.ts";
-import { collect, decide, parsePin, parseRunName } from "./release-watch.ts";
+import {
+  collect,
+  decide,
+  parsePin,
+  parseRunName,
+  workflowOf,
+} from "./release-watch.ts";
 
 const RUN = "https://github.com/o/r/actions/runs/42";
 const base = {
@@ -144,6 +151,105 @@ describe("decide over every reading", () => {
     for (const attempt of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])
       for (const c of ["success", "failure"])
         expect(decide({ ...base, conclusion: c, attempt }).action).toBe("none");
+  });
+});
+
+describe("pin-bump and pin-land runs", () => {
+  const pin = {
+    ...base,
+    workflow: "pin-land" as const,
+    runName: "pin-land",
+    tag: "",
+  };
+  it("a red run writes one message on the issue for that workflow and reruns nothing", () => {
+    for (const attempt of [1, 2]) {
+      const d = decide({ ...pin, attempt });
+      expect(d.action).toBe("pinfailed");
+      expect(d.title).toBe("pin failed: pin-land");
+      expect(d.body).toContain(RUN);
+      expect(d.body).toContain("Deploy workers");
+    }
+    expect(decide({ ...pin, workflow: "pin-bump" }).title).toBe(
+      "pin failed: pin-bump",
+    );
+  });
+  it("a later green run of the same workflow closes the issue", () => {
+    const d = decide({ ...pin, conclusion: "success", failedJobs: [] });
+    expect(d.action).toBe("close");
+    expect(d.title).toBe("pin failed: pin-land");
+  });
+  it("a cancelled or skipped run is left alone", () => {
+    expect(decide({ ...pin, conclusion: "cancelled" }).action).toBe("none");
+    expect(decide({ ...pin, conclusion: "skipped" }).action).toBe("none");
+  });
+  it("a green run in which no job ran closes nothing", () => {
+    const d = decide({
+      ...pin,
+      conclusion: "success",
+      failedJobs: [],
+      ranAJob: false,
+    });
+    expect(d.action).toBe("none");
+  });
+  it("names the workflow from its file path", () => {
+    expect(workflowOf(".github/workflows/pin-bump.yml")).toBe("pin-bump");
+    expect(workflowOf(".github/workflows/pin-land.yml")).toBe("pin-land");
+    expect(workflowOf(".github/workflows/release.yml")).toBe("release");
+    expect(() => workflowOf(".github/workflows/ci.yml")).toThrow();
+  });
+  it("collect reads no PUBLIC_PIN for them, and the jobs of a green run", () => {
+    const calls: string[][] = [];
+    const ex: Exec = (_c, args) => {
+      calls.push(args);
+      const url = args.join(" ");
+      if (url.includes("/jobs"))
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            jobs: [
+              {
+                name: "land",
+                status: "completed",
+                conclusion: "failure",
+                steps: [
+                  { name: "Land", status: "completed", conclusion: "failure" },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      if (url.includes("/artifacts"))
+        return { code: 0, stdout: '{"artifacts":[]}', stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+    const out = collect(
+      {
+        repo: "o/r",
+        runId: "42",
+        status: "completed",
+        conclusion: "failure",
+        attempt: 1,
+        runName: "pin-land",
+        workflow: "pin-land",
+        runUrl: RUN,
+        headSha: "a".repeat(40),
+      },
+      ex,
+      () => "x",
+    );
+    expect(out.failedJobs).toEqual([{ name: "land", failedStep: "Land" }]);
+    expect(calls.flat().join(" ")).not.toContain("PUBLIC_PIN");
+  });
+});
+
+describe("reading in the watcher", () => {
+  it("an unreadable conclusion changes nothing", () => {
+    for (const conclusion of ["", "neutral", "stale", "weird"])
+      expect(decide({ ...base, conclusion }).action, conclusion).toBe("none");
+    expect(decide({ ...base, conclusion: "startup_failure" }).action).toBe(
+      "rerun",
+    );
   });
 });
 
@@ -344,10 +450,10 @@ const allSteps = (): Step[] =>
   );
 
 describe("release-watch.yml", () => {
-  it("runs only when release completes, on main of the cloud repo", () => {
+  it("runs only when release, pin-bump or pin-land completes, on main of the cloud repo", () => {
     expect(Object.keys(wf.on)).toEqual(["workflow_run"]);
     expect(wf.on.workflow_run).toEqual({
-      workflows: ["release"],
+      workflows: ["release", "pin-bump", "pin-land"],
       types: ["completed"],
     });
     expect(wf.permissions).toEqual({});
@@ -359,6 +465,13 @@ describe("release-watch.yml", () => {
     expect(String(wf.jobs.decide.if)).toContain(
       "github.event.workflow_run.head_branch == 'main'",
     );
+  });
+
+  it("serializes concurrency by workflow name so concurrent failures cannot create duplicate issues", () => {
+    expect(wf.concurrency).toEqual({
+      group: "release-watch-${{ github.event.workflow_run.name }}",
+      "cancel-in-progress": false,
+    });
   });
 
   it("reruns only failed jobs, only when the action is rerun", () => {

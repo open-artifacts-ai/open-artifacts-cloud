@@ -91,7 +91,7 @@
       },
       {
         "name": "FEATURES",
-        "text": "spaces,usage_off",
+        "text": "spaces,usage_off,page_chat",
         "type": "plain_text"
       },
       {

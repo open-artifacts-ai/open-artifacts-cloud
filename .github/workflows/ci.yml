@@ -82,7 +82,7 @@ jobs:
             d="$RUNNER_TEMP/pin-only"
             mkdir -p "$d"
             ok=true
-            for f in pin-only release-gate pin-bump gh-retry gh-reading; do
+            for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do
               git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
             done
             if [ "$ok" != true ]; then
@@ -262,7 +262,7 @@ jobs:
             d="$RUNNER_TEMP/pin-only"
             mkdir -p "$d"
             ok=true
-            for f in pin-only release-gate pin-bump gh-retry gh-reading; do
+            for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do
               git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
             done
             if [ "$ok" != true ]; then
@@ -403,7 +403,7 @@ jobs:
             d="$RUNNER_TEMP/pin-only"
             mkdir -p "$d"
             ok=true
-            for f in pin-only release-gate pin-bump gh-retry gh-reading; do
+            for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do
               git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
             done
             if [ "$ok" != true ]; then
@@ -603,7 +603,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f package.json
-          test -f scripts/ci/tag-passed-checks.sh
+          test -f scripts/ci/tag-ci-green.sh
           test -f .github/workflows/deploy-hosted-platform.yml
           test -f .github/hosted/staging.json
           test -d apps/provisioning
@@ -659,7 +659,7 @@ jobs:
             d="$RUNNER_TEMP/pin-only"
             mkdir -p "$d"
             ok=true
-            for f in pin-only release-gate pin-bump gh-retry gh-reading; do
+            for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do
               git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
             done
             if [ "$ok" != true ]; then
@@ -773,7 +773,7 @@ jobs:
             d="$RUNNER_TEMP/pin-only"
             mkdir -p "$d"
             ok=true
-            for f in pin-only release-gate pin-bump gh-retry gh-reading; do
+            for f in pin-only release-gate pin-bump pin-only-step gh-retry gh-reading; do
               git show "$BASE_SHA:scripts/ci/$f.ts" > "$d/$f.ts" 2> /dev/null || ok=false
             done
             if [ "$ok" != true ]; then

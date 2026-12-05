@@ -8,8 +8,10 @@ name: release
 #   build -> sign-staging, sign-prod -> attach -> staging -> redline -> prod
 #                                     prod-preflight (beside redline) -^
 #
-# Switched off: dispatch only. cloud-release-stage.yml and
-# cloud-release-prod.yml keep releasing until PR 3 moves the push trigger here.
+# A push to main that changes PUBLIC_PIN starts it: pin-land moves main to a
+# pin commit that CI passed, and that push is the release. Dispatch is the
+# drill and a hand start. inputs.drill is empty on a push, and every
+# expression below reads empty as false.
 #
 # The drill (inputs.drill): the production code path run against staging, to
 # prove recovery. No job runs in a production Environment, no tag or release is
@@ -28,6 +30,9 @@ name: release
 run-name: ${{ inputs.drill && 'release (drill)' || 'release' }}
 
 on:
+  push:
+    branches: [main]
+    paths: [PUBLIC_PIN]
   workflow_dispatch:
     inputs:
       drill:
@@ -130,13 +135,33 @@ jobs:
           if [[ "$target" =~ ^[0-9a-f]{40}$ ]] && [ "$target" != "$PUB_SHA" ]; then
             echo "::error::public $TAG points at $PUB_SHA but its release targets $target"; exit 1
           fi
+          parent=$(gh api "$P/commits/$PUB_SHA" -q '.parents[0].sha')
+          [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the first parent of public $PUB_SHA"; exit 1; }
+          prev=$(gh api -H "Accept: application/vnd.github.raw+json" "$P/contents/package.json?ref=$parent" | jq -r .version)
+          [ "$prev" != "$version" ] || { echo "::error::public package.json's version did not change in $PUB_SHA; not the release commit"; exit 1; }
+          # Self-host deploy jobs (deploy-prod, deploy-demo, deploy-landing,
+          # verify-release) are decoupled (#642); only release-please is required.
           runs=$(gh api "$P/actions/workflows/release-please.yml/runs?event=push&branch=main&head_sha=$PUB_SHA&per_page=100")
-          rp=$(jq -r --arg s "$PUB_SHA" '[.workflow_runs[] | select(.head_sha == $s and .event == "push")] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
-          [[ "$rp" =~ ^[0-9]+$ ]] || { echo "::error::no public release-please push run for $PUB_SHA"; exit 1; }
-          jobs=$(gh api "$P/actions/runs/$rp/jobs?filter=latest&per_page=100")
+          run_id=$(jq -r --arg s "$PUB_SHA" '[.workflow_runs[] | select(.head_sha == $s and .event == "push")] | sort_by(.created_at) | last | .id // empty' <<< "$runs")
+          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "::error::no public release-please push run for $PUB_SHA"; exit 1; }
+          jobs=$(gh api "$P/actions/runs/$run_id/jobs?filter=latest&per_page=100")
           got=$(jq -r '[.jobs[] | select(.name == "release-please")] | if length == 1 then (.[0].conclusion // "not completed") else "missing" end' <<< "$jobs")
-          [ "$got" = success ] || { echo "::error::public job release-please: $got (run $rp)"; exit 1; }
-          echo "public $TAG ($PUB_SHA) is published, on main, and green"
+          [ "$got" = success ] || { echo "::error::public job release-please: $got (run $run_id)"; exit 1; }
+          echo "public $TAG ($PUB_SHA) is published, on main, and green (run $run_id)"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
+      # Non-drill runs must prove BOTH full cloud CI at github.sha and public CI
+      # at the pinned public SHA before creating any tag, release, or deploy.
+      - name: Cloud CI and public CI are green at this commit
+        if: ${{ !inputs.drill }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+          SHA: ${{ github.sha }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+        run: bash private/scripts/ci/tag-ci-green.sh --sha "$SHA" "$PUB_SHA"
       - id: app
         if: ${{ !inputs.drill }}
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
@@ -215,9 +240,6 @@ jobs:
           TAG_SHA: ${{ steps.resolve.outputs.tag_sha }}
         run: |
           bash private/scripts/ci/drill-suite-check.sh "$REPO" "$TAG" "$TAG_SHA"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: private/.nvmrc
       - id: targets
         name: Resolve both target lists from this commit
         run: |
@@ -433,8 +455,8 @@ jobs:
 
   # Publish to staging R2, then deploy-env.sh staging.
   staging:
-    needs: [build, attach]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}
+    needs: [build, sign-staging, attach]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.sign-staging.result == 'success' && (needs.attach.result == 'success' || (inputs.drill && needs.attach.result == 'skipped')) }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:
@@ -530,6 +552,7 @@ jobs:
   # The existing suite, called at this commit. Secrets by name, never inherit.
   redline:
     needs: [build, staging]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.staging.result == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -550,7 +573,7 @@ jobs:
   # Drill only: the redline stage fails after the suite passed.
   redline-fault:
     needs: [redline]
-    if: ${{ inputs.drill && inputs.fail_at == 'redline' }}
+    if: ${{ !cancelled() && needs.redline.result == 'success' && inputs.drill && inputs.fail_at == 'redline' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -634,6 +657,15 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
+      # Staging first, belt and braces: the needs: above already hold prod
+      # behind redline; this is the same check the hand path runs
+      # (scripts/ci/tag-redline-green.ts), judging the result this run was
+      # handed. A run never reads its own jobs.
+      - name: Staging red-line is green for this tag
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          REDLINE: ${{ needs.redline.result }}
+        run: node --experimental-strip-types scripts/ci/tag-redline-green.ts "$TAG" --needs "$REDLINE"
       - name: Load the hosted constants
         if: ${{ !inputs.drill }}
         env:
