@@ -1,9 +1,10 @@
 // Static AST lint guardrail forbidding module-level Promise caches in cloud
 // Worker source trees. In Cloudflare Workers, caching a Promise across
-// requests (whether directly in a `let`, inside a `Map`/`WeakMap`, via a type
-// alias/interface, or on a module-level singleton class instance) can leak I/O
-// context across requests and fail with "Cannot perform I/O on behalf of a
-// different request". Cache resolved values (e.g. `CryptoKey`) instead.
+// requests (whether directly in a `let`, inside a `Map`/`WeakMap`/`Set`, via a
+// type alias/interface, on a module-level singleton class instance, or via
+// deferred writes inside functions) can leak I/O context across requests and
+// fail with "Cannot perform I/O on behalf of a different request". Cache
+// resolved values (e.g. `CryptoKey`) instead.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,17 +22,39 @@ const SOURCE_ROOTS = [
   "packages/billing-core/src",
   "packages/gh-oidc/src",
   "packages/provision/src",
+  "spikes/provapi-staging/src",
 ] as const;
 
 const SOURCE_EXT = /\.(ts|tsx|mts|cts)$/;
 const PROMISE_NAMES = new Set(["Promise", "PromiseLike"]);
 const IGNORED_TYPES = new Set(["AsyncLocalStorage"]);
+const PROMISE_CHAIN_METHODS = new Set(["then", "catch", "finally"]);
+const ASSIGN_OPS = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+]);
 
 type Violation = {
   file: string;
   line: number;
   name: string;
   reason: string;
+};
+
+type CollectionKind = "map" | "set";
+
+type Scope = {
+  parent: Scope | null;
+  locals: Set<string>;
+  promiseVars: Set<string>;
+  asyncFns: Set<string>;
+};
+
+type ExprContext = {
+  promiseTypes: ReadonlySet<string>;
+  moduleAsyncFns: ReadonlySet<string>;
+  scope: Scope | null;
 };
 
 function scriptKindFor(file: string): ts.ScriptKind {
@@ -47,6 +70,77 @@ function exprCalleeName(expr: ts.Expression): string | null {
   if (ts.isIdentifier(expr)) return expr.text;
   if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
   return null;
+}
+
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (true) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur)
+    ) {
+      cur = cur.expression;
+    } else {
+      return cur;
+    }
+  }
+}
+
+function propertyChain(expr: ts.Expression): string[] | null {
+  const cur = unwrapExpr(expr);
+  if (ts.isIdentifier(cur)) return [cur.text];
+  if (ts.isPropertyAccessExpression(cur)) {
+    const left = propertyChain(cur.expression);
+    if (!left) return null;
+    left.push(cur.name.text);
+    return left;
+  }
+  return null;
+}
+
+function hasModifier(node: ts.HasModifiers, kind: ts.SyntaxKind): boolean {
+  return Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
+}
+
+function isShadowed(name: string, scope: Scope | null): boolean {
+  for (let s = scope; s; s = s.parent) {
+    if (s.locals.has(name)) return true;
+  }
+  return false;
+}
+
+function findOwningScope(name: string, scope: Scope | null): Scope | null {
+  for (let s = scope; s; s = s.parent) {
+    if (s.locals.has(name)) return s;
+  }
+  return null;
+}
+
+function isKnownPromiseVar(name: string, scope: Scope | null): boolean {
+  for (let s = scope; s; s = s.parent) {
+    if (s.locals.has(name)) return s.promiseVars.has(name);
+  }
+  return false;
+}
+
+function isKnownAsyncFn(name: string, ctx: ExprContext): boolean {
+  for (let s = ctx.scope; s; s = s.parent) {
+    if (s.locals.has(name)) return s.asyncFns.has(name);
+  }
+  return ctx.moduleAsyncFns.has(name);
+}
+
+function isAsyncFunctionLike(
+  node: ts.FunctionLikeDeclaration,
+  promiseTypes: ReadonlySet<string>,
+): boolean {
+  return (
+    hasModifier(node, ts.SyntaxKind.AsyncKeyword) ||
+    isPromiseType(node.type, promiseTypes)
+  );
 }
 
 function isPromiseType(
@@ -106,16 +200,63 @@ function isPromiseType(
   return false;
 }
 
+function isKnownAsyncCall(expr: ts.CallExpression, ctx: ExprContext): boolean {
+  const callee = unwrapExpr(expr.expression);
+  if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
+    return isAsyncFunctionLike(callee, ctx.promiseTypes);
+  }
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    PROMISE_CHAIN_METHODS.has(callee.name.text) &&
+    isPromiseExpr(callee.expression, ctx)
+  ) {
+    return true;
+  }
+  const chain = propertyChain(callee);
+  if (!chain) return false;
+  if (chain.length === 1) {
+    const fn = chain[0];
+    if (fn === "fetch") return true;
+    if (isKnownAsyncFn(fn, ctx)) return true;
+  }
+  if (
+    chain.length === 2 &&
+    (chain[0] === "globalThis" || chain[0] === "self") &&
+    chain[1] === "fetch"
+  ) {
+    return true;
+  }
+  if (chain.length === 2 && PROMISE_NAMES.has(chain[0])) {
+    return true;
+  }
+  if (chain.length >= 3 && chain[0] === "crypto" && chain[1] === "subtle") {
+    return true;
+  }
+  if (
+    chain.length >= 4 &&
+    (chain[0] === "globalThis" || chain[0] === "self") &&
+    chain[1] === "crypto" &&
+    chain[2] === "subtle"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isPromiseExpr(
   expr: ts.Expression | undefined,
-  promiseTypes: ReadonlySet<string>,
+  ctx: ExprContext,
 ): boolean {
   if (!expr) return false;
+  if (ts.isAwaitExpression(expr)) return false;
   if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
     return false;
   }
+  if (ts.isIdentifier(expr)) {
+    return isKnownPromiseVar(expr.text, ctx.scope);
+  }
   if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) {
-    return isPromiseExpr(expr.expression, promiseTypes);
+    return isPromiseExpr(expr.expression, ctx);
   }
   if (
     ts.isAsExpression(expr) ||
@@ -123,62 +264,52 @@ function isPromiseExpr(
     ts.isTypeAssertionExpression(expr)
   ) {
     return (
-      isPromiseType(expr.type, promiseTypes) ||
-      isPromiseExpr(expr.expression, promiseTypes)
+      isPromiseType(expr.type, ctx.promiseTypes) ||
+      isPromiseExpr(expr.expression, ctx)
     );
   }
   if (ts.isNewExpression(expr)) {
     const callee = exprCalleeName(expr.expression);
     if (callee && IGNORED_TYPES.has(callee)) return false;
-    if (callee && (PROMISE_NAMES.has(callee) || promiseTypes.has(callee))) {
+    if (callee && (PROMISE_NAMES.has(callee) || ctx.promiseTypes.has(callee))) {
       return true;
     }
-    if (expr.typeArguments?.some((arg) => isPromiseType(arg, promiseTypes))) {
+    if (
+      expr.typeArguments?.some((arg) => isPromiseType(arg, ctx.promiseTypes))
+    ) {
       return true;
     }
-    if (expr.arguments?.some((arg) => isPromiseExpr(arg, promiseTypes))) {
+    if (expr.arguments?.some((arg) => isPromiseExpr(arg, ctx))) {
       return true;
     }
     return false;
   }
   if (ts.isCallExpression(expr)) {
-    if (
-      ts.isPropertyAccessExpression(expr.expression) &&
-      ts.isIdentifier(expr.expression.expression) &&
-      PROMISE_NAMES.has(expr.expression.expression.text)
-    ) {
-      return true;
-    }
-    return false;
+    return isKnownAsyncCall(expr, ctx);
   }
   if (ts.isObjectLiteralExpression(expr)) {
     return expr.properties.some((prop) => {
       if (ts.isPropertyAssignment(prop)) {
-        return isPromiseExpr(prop.initializer, promiseTypes);
+        return isPromiseExpr(prop.initializer, ctx);
+      }
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        return isKnownPromiseVar(prop.name.text, ctx.scope);
       }
       return false;
     });
   }
   if (ts.isArrayLiteralExpression(expr)) {
-    return expr.elements.some((el) => isPromiseExpr(el, promiseTypes));
+    return expr.elements.some((el) => isPromiseExpr(el, ctx));
   }
   if (ts.isConditionalExpression(expr)) {
     return (
-      isPromiseExpr(expr.whenTrue, promiseTypes) ||
-      isPromiseExpr(expr.whenFalse, promiseTypes)
+      isPromiseExpr(expr.whenTrue, ctx) || isPromiseExpr(expr.whenFalse, ctx)
     );
   }
   if (ts.isBinaryExpression(expr)) {
-    return (
-      isPromiseExpr(expr.left, promiseTypes) ||
-      isPromiseExpr(expr.right, promiseTypes)
-    );
+    return isPromiseExpr(expr.left, ctx) || isPromiseExpr(expr.right, ctx);
   }
   return false;
-}
-
-function hasModifier(node: ts.HasModifiers, kind: ts.SyntaxKind): boolean {
-  return Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
 }
 
 function isParameterProperty(param: ts.ParameterDeclaration): boolean {
@@ -230,9 +361,15 @@ function resolvePromiseTypes(sf: ts.SourceFile): Set<string> {
   collect(sf);
 
   const promiseTypes = new Set<string>();
+  const emptyAsyncFns = new Set<string>();
   let changed = true;
   while (changed) {
     changed = false;
+    const ctx: ExprContext = {
+      promiseTypes,
+      moduleAsyncFns: emptyAsyncFns,
+      scope: null,
+    };
 
     for (const decl of typeAliases) {
       const name = decl.name.text;
@@ -268,8 +405,11 @@ function resolvePromiseTypes(sf: ts.SourceFile): Set<string> {
         if (ts.isPropertyDeclaration(m)) {
           return (
             isPromiseType(m.type, promiseTypes) ||
-            isPromiseExpr(m.initializer, promiseTypes)
+            isPromiseExpr(m.initializer, ctx)
           );
+        }
+        if (ts.isIndexSignatureDeclaration(m)) {
+          return isPromiseType(m.type, promiseTypes);
         }
         if (ts.isConstructorDeclaration(m)) {
           return m.parameters.some(
@@ -292,6 +432,82 @@ function resolvePromiseTypes(sf: ts.SourceFile): Set<string> {
   return promiseTypes;
 }
 
+function collectionKindOf(
+  typeNode: ts.TypeNode | undefined,
+  initializer: ts.Expression | undefined,
+): CollectionKind | null {
+  if (typeNode && ts.isTypeReferenceNode(typeNode)) {
+    const name = entityNameText(typeNode.typeName);
+    if (name === "Map" || name === "WeakMap") return "map";
+    if (name === "Set" || name === "WeakSet") return "set";
+  }
+  if (initializer) {
+    const unwrapped = unwrapExpr(initializer);
+    if (ts.isNewExpression(unwrapped)) {
+      const callee = exprCalleeName(unwrapped.expression);
+      if (callee === "Map" || callee === "WeakMap") return "map";
+      if (callee === "Set" || callee === "WeakSet") return "set";
+    }
+  }
+  return null;
+}
+
+function isIgnoredVar(
+  typeNode: ts.TypeNode | undefined,
+  initializer: ts.Expression | undefined,
+): boolean {
+  if (typeNode && ts.isTypeReferenceNode(typeNode)) {
+    if (IGNORED_TYPES.has(entityNameText(typeNode.typeName))) return true;
+  }
+  if (initializer) {
+    const unwrapped = unwrapExpr(initializer);
+    if (ts.isNewExpression(unwrapped)) {
+      const callee = exprCalleeName(unwrapped.expression);
+      if (callee && IGNORED_TYPES.has(callee)) return true;
+    }
+  }
+  return false;
+}
+
+function collectModuleAsyncFns(
+  sf: ts.SourceFile,
+  promiseTypes: ReadonlySet<string>,
+): Set<string> {
+  const asyncFns = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      if (isAsyncFunctionLike(stmt, promiseTypes)) {
+        asyncFns.add(stmt.name.text);
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const init = unwrapExpr(decl.initializer);
+        if (
+          (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) &&
+          isAsyncFunctionLike(init, promiseTypes)
+        ) {
+          asyncFns.add(decl.name.text);
+        }
+      }
+    }
+  }
+  return asyncFns;
+}
+
+function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+  } else if (
+    ts.isObjectBindingPattern(name) ||
+    ts.isArrayBindingPattern(name)
+  ) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+    }
+  }
+}
+
 function findModulePromiseCaches(file: string, source: string): Violation[] {
   const sf = ts.createSourceFile(
     file,
@@ -301,15 +517,38 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
     scriptKindFor(file),
   );
   const promiseTypes = resolvePromiseTypes(sf);
+  const moduleAsyncFns = collectModuleAsyncFns(sf, promiseTypes);
   const violations: Violation[] = [];
 
   const lineOf = (node: ts.Node) =>
     sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
+  const moduleCollections = new Map<string, CollectionKind>();
+  const moduleLets = new Set<string>();
+  const moduleVars = new Set<string>();
+  const staticCollections = new Map<string, CollectionKind>();
+
+  const topCtx: ExprContext = {
+    promiseTypes,
+    moduleAsyncFns,
+    scope: null,
+  };
+
   for (const stmt of sf.statements) {
     if (ts.isVariableStatement(stmt)) {
+      const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const);
       for (const decl of stmt.declarationList.declarations) {
         const name = decl.name.getText(sf);
+        if (ts.isIdentifier(decl.name)) {
+          const id = decl.name.text;
+          if (!isIgnoredVar(decl.type, decl.initializer)) {
+            moduleVars.add(id);
+          }
+          if (!isConst) moduleLets.add(id);
+          const colKind = collectionKindOf(decl.type, decl.initializer);
+          if (colKind) moduleCollections.set(id, colKind);
+        }
+
         if (isPromiseType(decl.type, promiseTypes)) {
           violations.push({
             file,
@@ -317,7 +556,7 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
             name,
             reason: "module-level variable type holds a Promise",
           });
-        } else if (isPromiseExpr(decl.initializer, promiseTypes)) {
+        } else if (isPromiseExpr(decl.initializer, topCtx)) {
           violations.push({
             file,
             line: lineOf(decl),
@@ -334,9 +573,11 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
           hasModifier(member, ts.SyntaxKind.StaticKeyword)
         ) {
           const propName = member.name.getText(sf);
+          const colKind = collectionKindOf(member.type, member.initializer);
+          if (colKind) staticCollections.set(`${clsName}.${propName}`, colKind);
           if (
             isPromiseType(member.type, promiseTypes) ||
-            isPromiseExpr(member.initializer, promiseTypes)
+            isPromiseExpr(member.initializer, topCtx)
           ) {
             violations.push({
               file,
@@ -348,6 +589,184 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
         }
       }
     }
+  }
+
+  const pushScope = (parent: Scope | null): Scope => ({
+    parent,
+    locals: new Set(),
+    promiseVars: new Set(),
+    asyncFns: new Set(),
+  });
+
+  const walk = (node: ts.Node, scope: Scope | null): void => {
+    const ctx: ExprContext = { promiseTypes, moduleAsyncFns, scope };
+
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isConstructorDeclaration(node)
+    ) {
+      if (scope && ts.isFunctionDeclaration(node) && node.name) {
+        scope.locals.add(node.name.text);
+        if (isAsyncFunctionLike(node, promiseTypes)) {
+          scope.asyncFns.add(node.name.text);
+        }
+      }
+      const fnScope = pushScope(scope);
+      for (const param of node.parameters) {
+        collectBindingNames(param.name, fnScope.locals);
+        if (
+          ts.isIdentifier(param.name) &&
+          isPromiseType(param.type, promiseTypes)
+        ) {
+          fnScope.promiseVars.add(param.name.text);
+        }
+      }
+      if (node.body) walk(node.body, fnScope);
+      return;
+    }
+
+    if (ts.isBlock(node) || ts.isClassStaticBlockDeclaration(node)) {
+      const blockScope = pushScope(scope);
+      // Pre-register nested async function declarations for hoisting within block.
+      const stmts = ts.isBlock(node) ? node.statements : node.body.statements;
+      for (const s of stmts) {
+        if (ts.isFunctionDeclaration(s) && s.name) {
+          blockScope.locals.add(s.name.text);
+          if (isAsyncFunctionLike(s, promiseTypes)) {
+            blockScope.asyncFns.add(s.name.text);
+          }
+        }
+      }
+      for (const s of stmts) walk(s, blockScope);
+      return;
+    }
+
+    if (scope && ts.isVariableDeclaration(node)) {
+      collectBindingNames(node.name, scope.locals);
+      if (ts.isIdentifier(node.name)) {
+        const id = node.name.text;
+        const init = node.initializer
+          ? unwrapExpr(node.initializer)
+          : undefined;
+        if (
+          init &&
+          (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) &&
+          isAsyncFunctionLike(init, promiseTypes)
+        ) {
+          scope.asyncFns.add(id);
+        } else if (
+          isPromiseType(node.type, promiseTypes) ||
+          isPromiseExpr(node.initializer, ctx)
+        ) {
+          scope.promiseVars.add(id);
+        }
+      }
+      if (node.initializer) walk(node.initializer, scope);
+      return;
+    }
+
+    if (
+      ts.isBinaryExpression(node) &&
+      ASSIGN_OPS.has(node.operatorToken.kind)
+    ) {
+      if (ts.isIdentifier(node.left)) {
+        const target = node.left.text;
+        const rhsIsPromise = isPromiseExpr(node.right, ctx);
+        const owner = findOwningScope(target, scope);
+        if (owner) {
+          if (rhsIsPromise) owner.promiseVars.add(target);
+          else owner.promiseVars.delete(target);
+        } else if (moduleLets.has(target) && rhsIsPromise) {
+          violations.push({
+            file,
+            line: lineOf(node),
+            name: target,
+            reason: "assigns a Promise to a module-level variable",
+          });
+        }
+      }
+    }
+
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression)
+    ) {
+      const method = node.expression.name.text;
+      const receiver = unwrapExpr(node.expression.expression);
+      const chain = propertyChain(receiver);
+      if (chain && chain.length >= 1) {
+        const root = chain[0];
+        if (!isShadowed(root, scope)) {
+          if (chain.length === 1) {
+            const colKind = moduleCollections.get(root);
+            if (
+              colKind === "map" &&
+              method === "set" &&
+              node.arguments.length >= 2 &&
+              isPromiseExpr(node.arguments[1], ctx)
+            ) {
+              violations.push({
+                file,
+                line: lineOf(node),
+                name: root,
+                reason: "writes a Promise into a module-level Map/WeakMap",
+              });
+            } else if (
+              colKind === "set" &&
+              method === "add" &&
+              node.arguments.length >= 1 &&
+              isPromiseExpr(node.arguments[0], ctx)
+            ) {
+              violations.push({
+                file,
+                line: lineOf(node),
+                name: root,
+                reason: "writes a Promise into a module-level Set",
+              });
+            }
+          } else if (chain.length === 2) {
+            const key = `${chain[0]}.${chain[1]}`;
+            const staticKind = staticCollections.get(key);
+            if (
+              (staticKind === "map" || moduleVars.has(root)) &&
+              method === "set" &&
+              node.arguments.length >= 2 &&
+              isPromiseExpr(node.arguments[1], ctx)
+            ) {
+              violations.push({
+                file,
+                line: lineOf(node),
+                name: key,
+                reason: "writes a Promise into a module-level Map/WeakMap",
+              });
+            } else if (
+              (staticKind === "set" || moduleVars.has(root)) &&
+              method === "add" &&
+              node.arguments.length >= 1 &&
+              isPromiseExpr(node.arguments[0], ctx)
+            ) {
+              violations.push({
+                file,
+                line: lineOf(node),
+                name: key,
+                reason: "writes a Promise into a module-level Set",
+              });
+            }
+          }
+        }
+      }
+    }
+
+    ts.forEachChild(node, (child) => walk(child, scope));
+  };
+
+  for (const stmt of sf.statements) {
+    walk(stmt, null);
   }
 
   return violations;
@@ -377,6 +796,9 @@ describe("cloud Worker sources forbid module-level Promise caches", () => {
     for (const dir of SOURCE_ROOTS) walkSources(ROOT, dir, files);
     files.sort();
     expect(files.length).toBeGreaterThan(0);
+    expect(files.some((f) => f.startsWith("spikes/provapi-staging/src/"))).toBe(
+      true,
+    );
 
     const violations = files.flatMap((file) =>
       findModulePromiseCaches(file, readFileSync(join(ROOT, file), "utf8")),
@@ -401,6 +823,33 @@ describe("cloud Worker sources forbid module-level Promise caches", () => {
     expect(found.map((v) => v.name)).toEqual(["keys", "weak", "inflight"]);
   });
 
+  it("catches PromiseLike in vars, type aliases, interfaces, index signatures, and static fields", () => {
+    const src = [
+      "type ThenableKey = PromiseLike<CryptoKey>;",
+      "interface ThenableHolder { key: PromiseLike<string>; }",
+      "interface IndexThenable { [kid: string]: PromiseLike<CryptoKey>; }",
+      "let directThenable: PromiseLike<number> | null = null;",
+      "const fromAlias = new Map<string, ThenableKey>();",
+      "const fromInterface: ThenableHolder | null = null;",
+      "const fromIndex: IndexThenable = {};",
+      "class StaticThenable {",
+      "  static pending: PromiseLike<void> | null = null;",
+      "}",
+      "class CleanThenable {",
+      "  static loader: () => PromiseLike<void> = async () => {};",
+      "}",
+    ].join("\n");
+
+    const found = findModulePromiseCaches("promise-like.ts", src);
+    expect(found.map((v) => v.name)).toEqual([
+      "directThenable",
+      "fromAlias",
+      "fromInterface",
+      "fromIndex",
+      "StaticThenable.pending",
+    ]);
+  });
+
   it("catches type-aliased and interface-wrapped Promise caches via fixed-point resolution", () => {
     const src = [
       "type KeyPromise = Promise<CryptoKey>;",
@@ -414,6 +863,81 @@ describe("cloud Worker sources forbid module-level Promise caches", () => {
 
     const found = findModulePromiseCaches("aliased.ts", src);
     expect(found.map((v) => v.name)).toEqual(["aliased", "directAlias"]);
+  });
+
+  it("catches module-scope vars initialized from fetch, crypto.subtle, Promise.*, new Promise, or same-file async calls", () => {
+    const src = [
+      "async function loadJwks() { return []; }",
+      "const loadArrow = async () => 'ok';",
+      "const key = fetch('https://example.com');",
+      "const digest = crypto.subtle.digest('SHA-256', new Uint8Array());",
+      "const resolved = Promise.resolve(42);",
+      "const constructed = new Promise<void>((r) => r());",
+      "let jwks = loadJwks();",
+      "const arrowCall = loadArrow();",
+      "const chained = fetch('https://example.com').then((r) => r.text());",
+      "const iife = (async () => 1)();",
+      "const refs = { loadJwks, loadArrow };",
+      "const plain = 'ok';",
+    ].join("\n");
+
+    const found = findModulePromiseCaches("init-expr.ts", src);
+    expect(found.map((v) => v.name)).toEqual([
+      "key",
+      "digest",
+      "resolved",
+      "constructed",
+      "jwks",
+      "arrowCall",
+      "chained",
+      "iife",
+    ]);
+  });
+
+  it("catches deferred Promise writes into untyped module-scope Map/WeakMap/Set and assignments to module-scope let vars", () => {
+    const src = [
+      "const cache = new Map();",
+      "const weak = new WeakMap();",
+      "const seen = new Set();",
+      "let inflight: unknown = null;",
+      "async function loadKey() { return 'k'; }",
+      "function writeDirect(k: string, obj: object) {",
+      "  cache.set(k, Promise.resolve('v'));",
+      "  cache.set(k, loadKey());",
+      "  weak.set(obj, fetch('https://example.com'));",
+      "  seen.add(crypto.subtle.digest('SHA-256', new Uint8Array()));",
+      "  inflight = fetch('https://example.com');",
+      "}",
+      "function writeViaLocalVar(k: string, incoming: Promise<string>) {",
+      "  const pendingVar = loadKey();",
+      "  cache.set(k, pendingVar);",
+      "  cache.set(k, incoming);",
+      "  inflight ??= pendingVar;",
+      "}",
+      "async function writeResolvedClean(k: string) {",
+      "  const resolved = await loadKey();",
+      "  cache.set(k, resolved);",
+      "  inflight = await fetch('https://example.com');",
+      "}",
+      "function localShadowedClean() {",
+      "  const cache = new Map();",
+      "  let inflight: unknown = null;",
+      "  cache.set('k', Promise.resolve('v'));",
+      "  inflight = fetch('https://example.com');",
+      "}",
+    ].join("\n");
+
+    const found = findModulePromiseCaches("deferred.ts", src);
+    expect(found.map((v) => v.name)).toEqual([
+      "cache",
+      "cache",
+      "weak",
+      "seen",
+      "inflight",
+      "cache",
+      "cache",
+      "inflight",
+    ]);
   });
 
   it("catches singleton class instances and static fields holding Promise caches", () => {

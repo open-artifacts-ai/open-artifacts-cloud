@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type Claims,
   GITHUB_OIDC_ENVIRONMENT,
@@ -259,7 +259,8 @@ describe("verify (4.4)", () => {
 
   it("accepts any sub (not a 4.4 pin: a custom OIDC sub template still verifies)", async () => {
     const srv = jwksServer(() => [key.jwk]);
-    const sub = "repo:open-artifacts-ai/open-artifacts-cloud:ref:refs/heads/main";
+    const sub =
+      "repo:open-artifacts-ai/open-artifacts-cloud:ref:refs/heads/main";
     await expect(
       verify(await sign({ ...good(), sub }), pins, opts(srv)),
     ).resolves.toMatchObject({ sub });
@@ -464,6 +465,81 @@ describe("JWKS cache (4.4: 10 min; unknown kid refetch once per 60 s)", () => {
         cache,
       });
       expect(srv.calls).toBe(1);
+    }
+  });
+
+  it("a deferred pre-refresh importKey cannot overwrite a refreshed key with the same kid", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    let keys = [key.jwk];
+    const srv = jwksServer(() => keys);
+    const jwks = new JwksCache();
+    const o = (now: number) => ({
+      fetch: srv.fetch,
+      now: () => now,
+      jwks,
+      cache: null,
+    });
+
+    const jwtOld = await sign(good(), key);
+    const lateClaims = {
+      ...good(),
+      iat: S + 600,
+      nbf: S + 600,
+      exp: S + 700,
+    };
+    const jwtNew = await sign(lateClaims, rotatedSameKid);
+    const jwtOldLate = await sign(lateClaims, key);
+
+    let signalFirstImport!: () => void;
+    const firstImportStarted = new Promise<void>((r) => {
+      signalFirstImport = r;
+    });
+    let releaseFirstImport!: () => void;
+    const firstImportGate = new Promise<void>((r) => {
+      releaseFirstImport = r;
+    });
+
+    const origImportKey = crypto.subtle.importKey.bind(crypto.subtle);
+    let importCalls = 0;
+    const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation(((
+      ...args: Parameters<SubtleCrypto["importKey"]>
+    ) => {
+      importCalls++;
+      const p = origImportKey(...args);
+      if (importCalls === 1) {
+        signalFirstImport();
+        return firstImportGate.then(() => p);
+      }
+      return p;
+    }) as SubtleCrypto["importKey"]);
+
+    try {
+      const req1 = verify(jwtOld, pins, o(T));
+      await firstImportStarted;
+      expect(jwks.generation).toBe(1);
+
+      // Rotate the key material under the same kid and trigger a JWKS refresh.
+      keys = [rotatedSameKid.jwk];
+      await expect(verify(jwtNew, pins, o(T + 600_000))).resolves.toBeTruthy();
+      expect(jwks.generation).toBe(2);
+      expect(srv.calls).toBe(2);
+
+      // Let the pre-refresh import finish; it must not reinsert the stale key.
+      releaseFirstImport();
+      await expect(req1).resolves.toBeTruthy();
+
+      // Subsequent verifications must use the refreshed key, not the stale one.
+      await expect(verify(jwtNew, pins, o(T + 600_001))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldLate, pins, o(T + 600_001)))).toBe(
+        "signature",
+      );
+      expect(srv.calls).toBe(2);
+    } finally {
+      releaseFirstImport();
+      spy.mockRestore();
     }
   });
 });
