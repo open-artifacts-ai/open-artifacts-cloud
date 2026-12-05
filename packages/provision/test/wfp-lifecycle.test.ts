@@ -1026,6 +1026,7 @@ describe("fix round 1: rollback keeps the current vars", () => {
           ![
             "AUTH_PROVIDERS",
             "AUTH_DOMAINS",
+            "DIRECTORY_BROKER_URL",
             "EMAIL_DAILY_CAP",
             "OWNER_EMAIL",
           ].includes(b.name),

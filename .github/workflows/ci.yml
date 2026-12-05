@@ -561,12 +561,6 @@ jobs:
         env:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: ../private/scripts/ci-public-tests.sh . "$PLAN"
-      # Hosted uploads neither recall binding (cloud#744): the pinned server must
-      # work without them. Runs the public suite's own no-bindings tests once
-      # the server reads them; a pin that makes recall required can't land.
-      - if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'root-0' }}
-        name: "recall bindings absent: the pinned server still works"
-        run: bash private/scripts/ci/recall-absent-guard.sh public
 
   # The required check: green only when every overlay check succeeded. always()
   # so it runs, and reports red, when a job fails or is cancelled: a skipped job

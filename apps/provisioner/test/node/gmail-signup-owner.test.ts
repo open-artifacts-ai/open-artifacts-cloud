@@ -9,6 +9,7 @@
 // before it.
 import { generateKeyPairSync } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { makeTestIdentity } from "@oa/auth-core/test-helpers";
 import { HOSTED_DOMAINS, NAMESPACES } from "@oa/provision";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
@@ -51,17 +52,15 @@ vi.mock("../../../server/src/runtime/revoke.js", () => ({
 
 const OWNER = "someone.personal@gmail.com";
 const STRANGER = "stranger@gmail.com";
-const identity = (email: string, subject: string) => ({
-  provider: "google" as const,
-  subject,
-  email,
-  // Google's email_verified, which redeem requires (public #3087).
-  emailVerified: true,
-  name: null,
-  // A Gmail account carries no hd; the server must not need one.
-  tenant: null,
-  authTime: null,
-});
+const identity = (email: string, subject: string) =>
+  makeTestIdentity({
+    email,
+    subject,
+    name: null,
+    // A Gmail account carries no hd; the server must not need one.
+    tenant: null,
+    authTime: null,
+  });
 
 let w: World;
 beforeEach(async () => {

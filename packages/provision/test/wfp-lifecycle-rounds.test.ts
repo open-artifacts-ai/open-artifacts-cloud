@@ -1682,3 +1682,204 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
     expect(renderedEnv(s, inst.id).GOOGLE_CLIENT_ID).toBe(STAGING_CLIENT);
   });
 });
+
+describe("validateHostedEnv across install variants", () => {
+  const OPTOUT_KEY = "optout-hash-key-0123456789abcdefghijklmnop";
+  const renderedEnv = (s: S, id: string): Record<string, unknown> => {
+    const sc = s.scriptOf(id);
+    const env: Record<string, unknown> = {};
+    for (const b of (sc?.metadata.bindings ?? []) as {
+      name: string;
+      type: string;
+      text?: string;
+    }[])
+      if (b.type === "plain_text") env[b.name] = b.text;
+    for (const [k, v] of sc?.secrets ?? []) env[k] = v;
+    return env;
+  };
+  const loadValidator = async () =>
+    (await import(
+      /* @vite-ignore */ new URL("apps/server/src/hosted-env.ts", ROOT).href
+    )) as {
+      validateHostedEnv(env: Record<string, unknown>): string[];
+    };
+
+  type Variant = {
+    name: string;
+    env?: "staging" | "prod";
+    brokerEnabled?: boolean;
+    optoutHashKey?: string;
+    vars: Record<string, string>;
+    googleWithoutDomains?: boolean;
+    expectDirBroker: boolean;
+    expectOptout: boolean;
+  };
+
+  const VARIANTS: Variant[] = [
+    {
+      name: "trial / email / optout off / broker off",
+      brokerEnabled: false,
+      vars: { ...CODES, TIER: "trial" },
+      expectDirBroker: false,
+      expectOptout: false,
+    },
+    {
+      name: "trial / email / optout on / broker on",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { ...CODES, TIER: "trial" },
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "team (paid) / email / optout on / broker on",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { ...CODES, TIER: "team" },
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "trial / google + domains / optout off / directory broker on",
+      brokerEnabled: true,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "trial",
+      },
+      expectDirBroker: true,
+      expectOptout: false,
+    },
+    {
+      name: "team (paid) / google + domains / optout on / directory broker on",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "team",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+    {
+      name: "business (paid) / google,email + domains / optout on / directory broker on",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "business",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+    {
+      name: "trial / google without domains (Gmail self-serve) / optout off",
+      brokerEnabled: true,
+      vars: { AUTH_PROVIDERS: "google", TIER: "trial" },
+      googleWithoutDomains: true,
+      expectDirBroker: false,
+      expectOptout: false,
+    },
+    {
+      name: "trial / google,email without domains (Gmail self-serve) / optout on",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: { AUTH_PROVIDERS: "google,email", TIER: "trial" },
+      googleWithoutDomains: true,
+      expectDirBroker: false,
+      expectOptout: true,
+    },
+    {
+      name: "prod / team / google + domains / optout on / directory broker on",
+      env: "prod",
+      brokerEnabled: true,
+      optoutHashKey: OPTOUT_KEY,
+      vars: {
+        AUTH_PROVIDERS: "google",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "team",
+      },
+      expectDirBroker: true,
+      expectOptout: true,
+    },
+  ];
+
+  it.each(VARIANTS)(
+    "rendered env passes validateHostedEnv(): $name",
+    async (v) => {
+      const { validateHostedEnv } = await loadValidator();
+      const s = setup({ env: v.env ?? "staging" });
+      const p = s.mk({
+        brokerEnabled: v.brokerEnabled,
+        optoutHashKey: v.optoutHashKey,
+      });
+      const inst = keep(
+        await p.create({
+          ...input("variant", { vars: v.vars }),
+          ...(v.googleWithoutDomains ? { googleWithoutDomains: true } : {}),
+        }),
+      );
+      const env = renderedEnv(s, inst.id);
+      expect(env.HOSTED).toBe("1");
+      if (v.expectDirBroker) {
+        expect(env.DIRECTORY_BROKER_URL).toBeTruthy();
+      } else {
+        expect(env.DIRECTORY_BROKER_URL).toBeUndefined();
+      }
+      if (v.expectOptout) {
+        expect(env.OPTOUT_PLATFORM).toBe("on");
+      } else {
+        expect(env.OPTOUT_PLATFORM).toBeUndefined();
+      }
+      expect(validateHostedEnv(env), v.name).toEqual([]);
+
+      // Re-rendering via upgrade keeps the hosted env valid too.
+      const up = keep(await p.upgrade(inst.id, "0.24.0"));
+      expect(up.ok).toBe(true);
+      expect(
+        validateHostedEnv(renderedEnv(s, inst.id)),
+        `${v.name} (after upgrade)`,
+      ).toEqual([]);
+    },
+  );
+
+  it("catches cross-field hosted config mismatches when a required binding is missing or forbidden", async () => {
+    const { validateHostedEnv } = await loadValidator();
+    const s = setup();
+    const p = s.mk({ brokerEnabled: true, optoutHashKey: OPTOUT_KEY });
+    const inst = keep(
+      await p.create(
+        input("mismatch", {
+          vars: {
+            AUTH_PROVIDERS: "google",
+            AUTH_DOMAINS: "finqore.test",
+            TIER: "team",
+          },
+        }),
+      ),
+    );
+    const env = renderedEnv(s, inst.id);
+    expect(validateHostedEnv(env)).toEqual([]);
+
+    const { BROKER_SIGNING_KEY: _k, ...noBrokerKey } = env;
+    expect(validateHostedEnv(noBrokerKey).length).toBeGreaterThan(0);
+
+    const { OPTOUT_HASH_KEY: _o, ...noOptoutKey } = env;
+    expect(validateHostedEnv(noOptoutKey)).toContain(
+      "OPTOUT_PLATFORM=on requires OPTOUT_HASH_KEY",
+    );
+
+    const { DIRECTORY_TOKEN_KEY: _d, ...noDirKey } = env;
+    expect(
+      validateHostedEnv(noDirKey).some((e) => /DIRECTORY_TOKEN_KEY/.test(e)),
+    ).toBe(true);
+
+    expect(
+      validateHostedEnv({ ...env, GOOGLE_DIRECTORY_CLIENT_ID: "leaked" }).some(
+        (e) => /GOOGLE_DIRECTORY_CLIENT_ID/.test(e),
+      ),
+    ).toBe(true);
+  });
+});
