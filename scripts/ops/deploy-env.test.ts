@@ -1813,7 +1813,7 @@ describe("deploy-env.sh", () => {
     }
   });
 
-  it("cleanup terminates and reaps background upload PIDs before removing wrangler.promote.jsonc", async () => {
+  it("cleanup terminates and reaps nested background upload process trees before removing wrangler.promote.jsonc", async () => {
     const sb = sandbox({ pnpm: "exit 0", curl });
     const state = join(sb.dir, "state");
     mkdirSync(state);
@@ -1825,15 +1825,19 @@ describe("deploy-env.sh", () => {
     const ready = join(state, "upload-started");
     const promoteCfg = join(root, "apps/auth-broker/wrangler.promote.jsonc");
     rmSync(promoteCfg, { force: true });
-    // Override deploy-hosted-platform.sh so auth-broker signals readiness,
-    // sleeps past on_exit if not terminated, and would recreate wrangler.promote.jsonc.
+    // Override deploy-hosted-platform.sh so auth-broker spawns a nested child
+    // process (simulating deploy-platform-worker.sh) that signals readiness,
+    // sleeps past on_exit if only the parent is signaled, and would recreate
+    // wrangler.promote.jsonc after cleanup.
     write(
       join(fake, "scripts/ops/deploy-hosted-platform.sh"),
       `#!/usr/bin/env bash
 if [ "$2" = auth-broker ]; then
-  touch "${ready}"
-  sleep 0.3
-  echo '{"leaked":true}' > "${promoteCfg}"
+  bash -c '
+    touch "${ready}"
+    sleep 0.3
+    echo "{\\"leaked\\":true}" > "${promoteCfg}"
+  '
   exit 0
 fi
 exit 0

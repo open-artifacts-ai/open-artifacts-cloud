@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -294,6 +295,81 @@ describe("deploy-platform-worker.sh WRANGLER_MODE=promote and rollback", () => {
     expect(wrangler(r.log)).toEqual([
       `pnpm exec wrangler versions deploy ${VID}@100% -c wrangler.promote.jsonc --env staging --yes --message ${TAG} rollback`,
     ]);
+  });
+
+  it("attempt 1 promote -> cleanup -> attempt 2 upload failure -> rollback succeeds without wrangler.promote.jsonc", () => {
+    // Attempt 1: upload and promote succeed, then deploy-env.sh EXIT cleanup removes wrangler.promote.jsonc.
+    const f = prepared();
+    const p1 = second(f, "promote");
+    expect(p1.code, p1.out + p1.err).toBe(0);
+    const promoteCfg = join(f.app, "wrangler.promote.jsonc");
+    rmSync(promoteCfg, { force: true });
+    expect(existsSync(promoteCfg)).toBe(false);
+
+    // Attempt 2: upload fails before writing wrangler.promote.jsonc.
+    const sb2 = sandbox({ pnpm });
+    writeFileSync(join(sb2.dir, "fail-versions-upload"), "");
+    const u2 = sb2.run(
+      [
+        "bash",
+        join(f.mir, "scripts/ops/deploy-platform-worker.sh"),
+        "auth-broker",
+        "staging",
+      ],
+      {
+        cwd: sb2.dir,
+        env: {
+          ...HERMETIC,
+          STATE: sb2.dir,
+          VID,
+          WRANGLER_MODE: "upload",
+          BROKER_REGISTRY_ID: REG,
+          DEPLOY_TAG: TAG,
+          RELEASE_NONCE: NONCE,
+          VERSION_OUT: join(sb2.dir, "v2"),
+          WRANGLER_RETRY_SLEEP: "0",
+        },
+      },
+    );
+    expect(u2.code).not.toBe(0);
+    expect(existsSync(promoteCfg)).toBe(false);
+
+    // Rollback on attempt 2 synthesizes a minimal rollback config on demand and succeeds.
+    const sbRb = sandbox({
+      pnpm: `${pnpm}
+[ -f wrangler.deploy.jsonc ] && echo "rollback-cfg $(jq -c . wrangler.deploy.jsonc)" >> "$STUB_LOG"
+`,
+    });
+    const rb = sbRb.run(
+      [
+        "bash",
+        join(f.mir, "scripts/ops/deploy-platform-worker.sh"),
+        "auth-broker",
+        "staging",
+      ],
+      {
+        cwd: sbRb.dir,
+        env: {
+          ...HERMETIC,
+          STATE: sbRb.dir,
+          WRANGLER_MODE: "rollback",
+          VERSION_ID: VID,
+          DEPLOY_TAG: TAG,
+          WRANGLER_RETRY_SLEEP: "0",
+        },
+      },
+    );
+    const rbLog = sbRb.log().map((l) => l.split(f.mir).join(root));
+    expect(rb.code, rb.out + rb.err).toBe(0);
+    expect(wrangler(rbLog)).toEqual([
+      `pnpm exec wrangler versions deploy ${VID}@100% -c wrangler.deploy.jsonc --env staging --yes --message ${TAG} rollback`,
+    ]);
+    expect(rbLog.find((l) => l.startsWith("rollback-cfg "))).toContain(
+      '"name":"oa-s-auth-broker"',
+    );
+    // Temporary rollback config is cleaned up on exit.
+    expect(existsSync(join(f.app, "wrangler.deploy.jsonc"))).toBe(false);
+    expect(existsSync(promoteCfg)).toBe(false);
   });
 
   it("refuses a version id that is not a uuid, and a missing kept copy, before wrangler", () => {

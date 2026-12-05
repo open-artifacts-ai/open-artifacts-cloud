@@ -208,6 +208,23 @@ RELEASE_NONCE="${GITHUB_RUN_ID:-local}.${GITHUB_RUN_ATTEMPT:-0}.$(od -An -N6 -tx
 IDENTITY_OK=""
 DONE=""
 BG_PIDS=()
+reap_pgid() {
+  local pgid="$1" i=0
+  [ -n "$pgid" ] || return 0
+  # Signal the whole process group (deploy-hosted-platform.sh and any nested
+  # deploy-platform-worker.sh / wrangler children) and wait until no process in
+  # the group remains alive, escalating to SIGKILL if needed.
+  kill -TERM -- "-$pgid" 2> /dev/null || kill -TERM "$pgid" 2> /dev/null || true
+  wait "$pgid" 2> /dev/null || true
+  while kill -0 -- "-$pgid" 2> /dev/null && [ "$i" -lt 40 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if kill -0 -- "-$pgid" 2> /dev/null; then
+    kill -KILL -- "-$pgid" 2> /dev/null || true
+    sleep 0.05
+  fi
+}
 reap_bg() {
   local p
   [ "${#BG_PIDS[@]}" -gt 0 ] || return 0
@@ -443,8 +460,9 @@ upload_wave() {
     extra=()
     [ "$tt" != scheduler ] || extra=(FLEET_SMOKE_TOKEN="$FLEET_TOKEN" FLEET_SMOKE_SHARE_TO="$FLEET_SHARE")
     {
+      set -m
       local r=0 child=""
-      trap 'if [ -n "$child" ]; then kill -TERM "$child" 2> /dev/null || true; wait "$child" 2> /dev/null || true; fi; exit 143' TERM INT
+      trap 'reap_pgid "$child"; exit 143' TERM INT
       if [ "$tt" = provisioning-build ]; then
         pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- &
       else
@@ -546,8 +564,9 @@ wave_deploy() {
     B[$1]=$SECONDS
     [ "$tt" = provisioning-build ] || RES[$tt]=running
     {
+      set -m
       local r=0 child=""
-      trap 'if [ -n "$child" ]; then kill -TERM "$child" 2> /dev/null || true; wait "$child" 2> /dev/null || true; fi; exit 143' TERM INT
+      trap 'reap_pgid "$child"; exit 143' TERM INT
       if [ "$tt" = provisioning-build ]; then
         pnpm --filter "@oa/provisioning..." build > "$LOGS/$tt.log" 2>&1 3>&- &
       else

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -208,14 +208,15 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       "oa-p-auth-broker",
       "oa-p-provisioning",
     ];
-    it("builds, makes its keys, uploads once; no bundle read, no secret put, zero broker registry writes", () => {
+    it("builds, defers missing broker key, uploads once; no bundle read, no secret put, zero broker registry writes", () => {
       const r = setup({ exists: brokers }).upload("provisioning");
       expect(r.err).toBe("");
       expect(r.code).toBe(0);
       expect(r.uploads).toHaveLength(1);
       expect(r.uploads[0]).toContain(
-        "secrets=ADMIN_BROKER_KEY,ADMIN_IDENTITIES,ADMIN_SESSION_KEY",
+        "secrets=ADMIN_IDENTITIES,ADMIN_SESSION_KEY",
       );
+      expect(r.uploads[0]).not.toContain("ADMIN_BROKER_KEY");
       expect(r.log.filter((l) => l.startsWith("pnpm --filter"))).toEqual([
         "pnpm --filter @oa/provisioning... build",
       ]);
@@ -229,12 +230,12 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
         r.writes.filter((w) => w.includes(`/storage/kv/namespaces/${REG}/`)),
       ).toEqual([]);
       expect(r.out).toContain(
-        "registry entry install:i000000admin staged for post-promote",
+        "broker key pair (install:i000000admin / ADMIN_BROKER_KEY) deferred to post-promote",
       );
       expect(r.out).not.toContain(MARK);
       clean(r);
     });
-    it("staging with signup enabled: DEPLOY_MODE=upload performs zero broker registry writes and stages both keys for post-promote", () => {
+    it("staging with signup enabled: DEPLOY_MODE=upload defers both broker keys and post-promote commits KV + secret + tagged deploy", () => {
       const s = setup({
         exists: [
           "oa-s-provisioner",
@@ -247,17 +248,18 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(r.err).toBe("");
       expect(r.code).toBe(0);
       expect(r.uploads).toHaveLength(1);
-      expect(r.uploads[0]).toContain("ADMIN_BROKER_KEY");
-      expect(r.uploads[0]).toContain("SIGNUP_BROKER_KEY");
+      expect(r.uploads[0]).not.toContain("ADMIN_BROKER_KEY");
+      expect(r.uploads[0]).not.toContain("SIGNUP_BROKER_KEY");
       expect(
         r.writes.filter((w) => w.includes(`/storage/kv/namespaces/${REG}/`)),
       ).toEqual([]);
-      // post-promote writes both staged registry entries once provisioning is promoted.
+      // post-promote writes both registry entries + private secrets together and re-deploys tagged.
       const post = s.run(
         "provisioning",
         {
           DEPLOY_MODE: "post-promote",
           VERSIONS_DIR: join(s.sb.dir, "versions"),
+          DEPLOY_TAG: UPLOAD_TAG,
         },
         "staging",
       );
@@ -270,7 +272,79 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
         `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i000000admin`,
         `WRITE PUT /storage/kv/namespaces/${REG}/values/install:i00000signup`,
       ]);
+      expect(
+        post.log
+          .filter((l) => l.startsWith("stdin-len "))
+          .map((l) => l.split(" ")[1]),
+      ).toEqual(["ADMIN_BROKER_KEY", "SIGNUP_BROKER_KEY"]);
+      expect(
+        post.log.filter((l) => l.startsWith("wrapper provisioning staging")),
+      ).toHaveLength(1);
       clean(r);
+    });
+    it("retry recovery: registry entry exists without private secret; attempt 1 fails after provisioning live -> attempt 2 repairs both to a matched pair", () => {
+      const oldEntry = JSON.stringify({
+        installId: "i000000admin",
+        origin: "https://admin.open-artifacts.app",
+        keys: [{ kid: "old-orphaned-kid", x: "old-orphaned-x" }],
+        domains: [],
+      });
+      const s = setup({
+        exists: brokers,
+        files: {
+          [`kv-${REG}-install:i000000admin`]: oldEntry,
+        },
+      });
+      const kvPath = join(s.state, `kv-${REG}-install:i000000admin`);
+      const secretsPath = join(s.state, "oa-p-provisioning.secrets");
+
+      // Attempt 1 prepare: sees registry entry without ADMIN_BROKER_KEY and
+      // defers both halves (never bakes ADMIN_BROKER_KEY into the upload).
+      const v1 = join(s.sb.dir, "versions-a1");
+      write(join(v1, ".keep"), "");
+      const a1 = s.upload("provisioning", { VERSIONS_DIR: v1 });
+      expect(a1.err).toBe("");
+      expect(a1.code).toBe(0);
+      expect(a1.uploads[0]).not.toContain("ADMIN_BROKER_KEY");
+      expect(readFileSync(kvPath, "utf8")).toBe(oldEntry);
+
+      // Simulate attempt 1 promoting provisioning (live Worker still has no
+      // ADMIN_BROKER_KEY), failing on dispatch before post-promote, and EXIT
+      // cleanup discarding attempt 1's VERSIONS_DIR.
+      rmSync(v1, { recursive: true, force: true });
+
+      // Attempt 2 prepare: still sees old registry entry + missing private
+      // secret, so repair is NOT skipped.
+      const v2 = join(s.sb.dir, "versions-a2");
+      write(join(v2, ".keep"), "");
+      const a2 = s.upload("provisioning", { VERSIONS_DIR: v2 });
+      expect(a2.err).toBe("");
+      expect(a2.code).toBe(0);
+      expect(a2.uploads[1]).not.toContain("ADMIN_BROKER_KEY");
+
+      // Attempt 2 post-promote: commits fresh matched registry entry + private
+      // secret together and re-deploys tagged.
+      const post = s.run("provisioning", {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v2,
+        DEPLOY_TAG: UPLOAD_TAG,
+      });
+      expect(post.err).toBe("");
+      expect(post.code).toBe(0);
+      const updated = JSON.parse(readFileSync(kvPath, "utf8")) as {
+        installId: string;
+        keys: { kid: string; x: string }[];
+      };
+      expect(updated.installId).toBe("i000000admin");
+      expect(updated.keys[0]?.kid).not.toBe("old-orphaned-kid");
+      expect(readFileSync(secretsPath, "utf8")).toContain("ADMIN_BROKER_KEY");
+      expect(
+        post.log.filter((l) => l.startsWith("stdin-len ADMIN_BROKER_KEY ")),
+      ).toHaveLength(1);
+      expect(
+        post.log.filter((l) => l.startsWith("wrapper provisioning prod")),
+      ).toHaveLength(1);
+      clean(a2);
     });
     it("refuses a Worker that does not exist before building or writing anything", () => {
       const r = setup({

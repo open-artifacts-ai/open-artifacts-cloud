@@ -137,18 +137,30 @@ run_wrangler() {
   return "$rc"
 }
 
-# promote and rollback: no fill, no bundle. The config is the one the upload
+# promote and rollback: no fill, no bundle. Promote uses the config the upload
 # filled and kept, so the version that is promoted is the one that was verified.
+# Rollback uses the kept config when present, or synthesizes a minimal rollback
+# config with only the Worker's name for this env so rollback never depends on
+# a prior upload artifact surviving across retry attempts.
 if [ "$mode" = promote ] || [ "$mode" = rollback ]; then
   [[ "${VERSION_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
     { echo "VERSION_ID must be a version uuid" >&2; exit 2; }
   [[ "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     { echo "DEPLOY_TAG must be a stable vX.Y.Z release tag" >&2; exit 2; }
-  [ -f "$promote_copy" ] ||
-    { echo "$dir has no prepared config ($promote_copy): upload first" >&2; exit 1; }
-  run_wrangler versions deploy "$VERSION_ID@100%" -c "$promote_copy" --env "$env" --yes --message "$DEPLOY_TAG $mode" || exit 1
   if [ "$mode" = promote ]; then
-    run_wrangler triggers deploy -c "$promote_copy" --env "$env" || exit 1
+    [ -f "$promote_copy" ] ||
+      { echo "$dir has no prepared config ($promote_copy): upload first" >&2; exit 1; }
+    cfg="$promote_copy"
+  elif [ -f "$promote_copy" ]; then
+    cfg="$promote_copy"
+  else
+    p="${env:0:1}"
+    printf '{"compatibility_date":"2026-10-01","env":{"%s":{"name":"oa-%s-%s"}}}\n' "$env" "$p" "$app" > "$copy"
+    cfg="$copy"
+  fi
+  run_wrangler versions deploy "$VERSION_ID@100%" -c "$cfg" --env "$env" --yes --message "$DEPLOY_TAG $mode" || exit 1
+  if [ "$mode" = promote ]; then
+    run_wrangler triggers deploy -c "$cfg" --env "$env" || exit 1
   fi
   exit 0
 fi
