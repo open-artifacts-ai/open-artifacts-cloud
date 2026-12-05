@@ -116,6 +116,8 @@ export class JwksCache {
   fetchedAt = Number.NEGATIVE_INFINITY;
   lastForcedAt = Number.NEGATIVE_INFINITY;
   generation = 0;
+  refreshSeq = 0;
+  appliedSeq = 0;
   readonly imported = new Map<string, CryptoKey>();
 }
 const isolateJwks = new JwksCache();
@@ -180,6 +182,7 @@ async function loadJwks(
   force: boolean,
 ): Promise<void> {
   const j = o.jwks;
+  const seq = ++j.refreshSeq;
   let res: Response | undefined;
   let fetchedAt = o.now();
   if (!force && o.cache) {
@@ -213,7 +216,7 @@ async function loadJwks(
       throw new OidcError("jwks");
     }
     keys = parseJwks(body);
-    if (o.cache)
+    if (o.cache && seq > j.appliedSeq)
       await o.cache
         .put(
           JWKS_CACHE_KEY,
@@ -229,10 +232,13 @@ async function loadJwks(
   } else {
     keys = parseJwks(await res.json().catch(() => null));
   }
-  j.keys = keys;
-  j.fetchedAt = fetchedAt;
-  j.generation++;
-  j.imported.clear();
+  if (seq > j.appliedSeq) {
+    j.appliedSeq = seq;
+    j.keys = keys;
+    j.fetchedAt = fetchedAt;
+    j.generation++;
+    j.imported.clear();
+  }
 }
 
 async function keyFor(

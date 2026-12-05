@@ -31,6 +31,7 @@ const IGNORED_TYPES = new Set(["AsyncLocalStorage"]);
 const PROMISE_CHAIN_METHODS = new Set(["then", "catch", "finally"]);
 const ASSIGN_OPS = new Set([
   ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
   ts.SyntaxKind.BarBarEqualsToken,
   ts.SyntaxKind.QuestionQuestionEqualsToken,
 ]);
@@ -46,6 +47,7 @@ type CollectionKind = "map" | "set";
 
 type Scope = {
   parent: Scope | null;
+  branchDepth: number;
   locals: Set<string>;
   promiseVars: Set<string>;
   asyncFns: Set<string>;
@@ -717,8 +719,9 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
     }
   }
 
-  const pushScope = (parent: Scope | null): Scope => ({
+  const pushScope = (parent: Scope | null, branchDepth: number): Scope => ({
     parent,
+    branchDepth,
     locals: new Set(),
     promiseVars: new Set(),
     asyncFns: new Set(),
@@ -728,6 +731,7 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
     node: ts.Node,
     scope: Scope | null,
     thisClass: string | null,
+    branchDepth: number,
   ): void => {
     const ctx: ExprContext = {
       promiseTypes,
@@ -739,7 +743,9 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
 
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const nextThisClass = node.name?.text ?? null;
-      ts.forEachChild(node, (child) => walk(child, scope, nextThisClass));
+      ts.forEachChild(node, (child) =>
+        walk(child, scope, nextThisClass, branchDepth),
+      );
       return;
     }
 
@@ -758,7 +764,8 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
           scope.asyncFns.add(node.name.text);
         }
       }
-      const fnScope = pushScope(scope);
+      const fnDepth = branchDepth + 1;
+      const fnScope = pushScope(scope, fnDepth);
       for (const param of node.parameters) {
         collectBindingNames(param.name, fnScope.locals);
         if (
@@ -772,12 +779,12 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
         ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)
           ? null
           : thisClass;
-      if (node.body) walk(node.body, fnScope, nextThisClass);
+      if (node.body) walk(node.body, fnScope, nextThisClass, fnDepth);
       return;
     }
 
     if (ts.isBlock(node) || ts.isClassStaticBlockDeclaration(node)) {
-      const blockScope = pushScope(scope);
+      const blockScope = pushScope(scope, branchDepth);
       // Pre-register nested async function declarations for hoisting within block.
       const stmts = ts.isBlock(node) ? node.statements : node.body.statements;
       for (const s of stmts) {
@@ -788,7 +795,57 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
           }
         }
       }
-      for (const s of stmts) walk(s, blockScope, thisClass);
+      for (const s of stmts) walk(s, blockScope, thisClass, branchDepth);
+      return;
+    }
+
+    if (ts.isIfStatement(node)) {
+      walk(node.expression, scope, thisClass, branchDepth);
+      walk(node.thenStatement, scope, thisClass, branchDepth + 1);
+      if (node.elseStatement) {
+        walk(node.elseStatement, scope, thisClass, branchDepth + 1);
+      }
+      return;
+    }
+
+    if (ts.isWhileStatement(node) || ts.isDoStatement(node)) {
+      walk(node.expression, scope, thisClass, branchDepth);
+      walk(node.statement, scope, thisClass, branchDepth + 1);
+      return;
+    }
+
+    if (ts.isForStatement(node)) {
+      if (node.initializer)
+        walk(node.initializer, scope, thisClass, branchDepth);
+      if (node.condition)
+        walk(node.condition, scope, thisClass, branchDepth + 1);
+      if (node.incrementor)
+        walk(node.incrementor, scope, thisClass, branchDepth + 1);
+      walk(node.statement, scope, thisClass, branchDepth + 1);
+      return;
+    }
+
+    if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      walk(node.initializer, scope, thisClass, branchDepth);
+      walk(node.expression, scope, thisClass, branchDepth);
+      walk(node.statement, scope, thisClass, branchDepth + 1);
+      return;
+    }
+
+    if (ts.isSwitchStatement(node)) {
+      walk(node.expression, scope, thisClass, branchDepth);
+      walk(node.caseBlock, scope, thisClass, branchDepth + 1);
+      return;
+    }
+
+    if (ts.isTryStatement(node)) {
+      walk(node.tryBlock, scope, thisClass, branchDepth + 1);
+      if (node.catchClause) {
+        walk(node.catchClause, scope, thisClass, branchDepth + 1);
+      }
+      if (node.finallyBlock) {
+        walk(node.finallyBlock, scope, thisClass, branchDepth);
+      }
       return;
     }
 
@@ -812,7 +869,8 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
           scope.promiseVars.add(id);
         }
       }
-      if (node.initializer) walk(node.initializer, scope, thisClass);
+      if (node.initializer)
+        walk(node.initializer, scope, thisClass, branchDepth);
       return;
     }
 
@@ -825,7 +883,17 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
         const rhsIsPromise = isPromiseExpr(node.right, ctx);
         const owner = findOwningScope(target, scope);
         if (owner) {
-          if (rhsIsPromise) owner.promiseVars.add(target);
+          if (rhsIsPromise) {
+            owner.promiseVars.add(target);
+          } else if (
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            owner.branchDepth === branchDepth &&
+            node.parent &&
+            ts.isExpressionStatement(node.parent) &&
+            ts.isAwaitExpression(unwrapExpr(node.right))
+          ) {
+            owner.promiseVars.delete(target);
+          }
         } else if (moduleLets.has(target) && rhsIsPromise) {
           violations.push({
             file,
@@ -952,11 +1020,13 @@ function findModulePromiseCaches(file: string, source: string): Violation[] {
       }
     }
 
-    ts.forEachChild(node, (child) => walk(child, scope, thisClass));
+    ts.forEachChild(node, (child) =>
+      walk(child, scope, thisClass, branchDepth),
+    );
   };
 
   for (const stmt of sf.statements) {
-    walk(stmt, null, null);
+    walk(stmt, null, null, 0);
   }
 
   return violations;
@@ -1234,6 +1304,42 @@ describe("cloud Worker sources forbid module-level Promise caches", () => {
 
     const found = findModulePromiseCaches("reassigned-local.ts", src);
     expect(found.map((v) => v.name)).toEqual(["cache", "cache", "inflight"]);
+  });
+
+  it("tracks &&=, ||=, ??= Promise assignments and clears taint on unconditional await reassignment", () => {
+    const src = [
+      "const cache = new Map();",
+      "let inflight: unknown = null;",
+      "class SingletonCache {",
+      "  readonly m = new Map();",
+      "  store(k: string) {",
+      "    let p: unknown = true;",
+      "    p &&= fetch(k);",
+      "    this.m.set(k, p);",
+      "  }",
+      "}",
+      "const singleton = new SingletonCache();",
+      "function logicalAssignModule(k: string) {",
+      "  inflight &&= fetch(k);",
+      "}",
+      "async function awaitClearsUnconditional(k: string) {",
+      "  let p: unknown = fetch(k);",
+      "  p = await p;",
+      "  cache.set(k, p);",
+      "}",
+      "async function conditionalAwaitKeepsTaint(cond: boolean, k: string) {",
+      "  let p: unknown = fetch(k);",
+      "  if (cond) p = await p;",
+      "  cache.set(k, p);",
+      "}",
+    ].join("\n");
+
+    const found = findModulePromiseCaches("assign-ops-and-await.ts", src);
+    expect(found.map((v) => v.name)).toEqual([
+      "SingletonCache.m",
+      "inflight",
+      "cache",
+    ]);
   });
 
   it("ignores AsyncLocalStorage even when parameterized with Promise-bearing types", () => {

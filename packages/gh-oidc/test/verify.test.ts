@@ -616,6 +616,81 @@ describe("JWKS cache (4.4: 10 min; unknown kid refetch once per 60 s)", () => {
       releaseSecondPut();
     }
   });
+
+  it("an older overlapping refresh completing last cannot roll back a newer keyset", async () => {
+    const rotatedSameKid: Key = {
+      priv: other.priv,
+      jwk: { ...other.jwk, kid: key.jwk.kid },
+    };
+    const jwks = new JwksCache();
+
+    let fetchCalls = 0;
+    let signalFirstFetch!: () => void;
+    const firstFetchStarted = new Promise<void>((r) => {
+      signalFirstFetch = r;
+    });
+    let releaseFirstFetch!: () => void;
+    const firstFetchGate = new Promise<void>((r) => {
+      releaseFirstFetch = r;
+    });
+
+    const mockFetch = (async () => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        signalFirstFetch();
+        await firstFetchGate;
+        return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ keys: [rotatedSameKid.jwk] }), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const o = (now: number) => ({
+      fetch: mockFetch,
+      now: () => now,
+      jwks,
+      cache: null,
+    });
+
+    const jwtOldK1 = await sign(good(), key);
+    const jwtNewK1 = await sign(good(), rotatedSameKid);
+
+    try {
+      // Refresh 1 (older, seq=1) starts first and pauses in fetch.
+      const req1 = verify(jwtOldK1, pins, o(T));
+      await firstFetchStarted;
+      expect(jwks.refreshSeq).toBe(1);
+      expect(jwks.appliedSeq).toBe(0);
+
+      // Refresh 2 (newer, seq=2) overlaps and completes first with rotated key.
+      await expect(verify(jwtNewK1, pins, o(T + 1_000))).resolves.toBeTruthy();
+      expect(jwks.refreshSeq).toBe(2);
+      expect(jwks.appliedSeq).toBe(2);
+      expect(jwks.generation).toBe(1);
+      expect(jwks.fetchedAt).toBe(T + 1_000);
+      expect(jwks.keys).toEqual([rotatedSameKid.jwk]);
+
+      // Refresh 1 completes last; it must not roll back the newer keyset.
+      releaseFirstFetch();
+      expect(await codeOf(req1)).toBe("signature");
+      expect(jwks.appliedSeq).toBe(2);
+      expect(jwks.generation).toBe(1);
+      expect(jwks.fetchedAt).toBe(T + 1_000);
+      expect(jwks.keys).toEqual([rotatedSameKid.jwk]);
+
+      // Subsequent verifications still use the newer keyset without refetching.
+      await expect(verify(jwtNewK1, pins, o(T + 1_001))).resolves.toBeTruthy();
+      expect(await codeOf(verify(jwtOldK1, pins, o(T + 1_001)))).toBe(
+        "signature",
+      );
+      expect(fetchCalls).toBe(2);
+    } finally {
+      releaseFirstFetch();
+    }
+  });
 });
 
 describe("pinsFromEnv (4.4, 6.3)", () => {
