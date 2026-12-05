@@ -908,6 +908,12 @@ check_cloud_naming() { # repo-root
         scripts/ci/attach-release.sh|\
         scripts/ci/attach-release.test.ts|\
         scripts/ci/build-hosted-release.ts|\
+        scripts/ci/ci-green-at-sha.test.ts|\
+        scripts/ci/ci-green-at-sha.ts|\
+        scripts/ci/pin-only-step.test.ts|\
+        scripts/ci/pin-only-step.ts|\
+        scripts/ci/tag-redline-green.test.ts|\
+        scripts/ci/tag-redline-green.ts|\
         scripts/ci/bus-pin-build.test.ts|\
         scripts/ci/bus-pin-build.ts|\
         scripts/ci/cf-logs-workflow.test.ts|\
