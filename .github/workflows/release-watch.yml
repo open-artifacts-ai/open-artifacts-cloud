@@ -67,7 +67,7 @@ jobs:
         with:
           name: release-watch-body
           path: ${{ runner.temp }}/release-watch-body.md
-          retention-days: 1
+          retention-days: 7
 
   issue:
     needs: decide

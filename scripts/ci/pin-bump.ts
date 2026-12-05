@@ -479,13 +479,15 @@ function fullCiRun(
       kind: "unknown",
       why: `${at} is ${run.status}/${run.conclusion}: not known yet, read again later`,
     };
-  const ciMeta = {
-    ciRunId: run.id,
-    ...(typeof run.run_attempt === "number" &&
+  const runAttempt =
+    typeof run.run_attempt === "number" &&
     Number.isInteger(run.run_attempt) &&
     run.run_attempt >= 1
-      ? { ciRunAttempt: run.run_attempt }
-      : {}),
+      ? run.run_attempt
+      : undefined;
+  const ciMeta = {
+    ciRunId: run.id,
+    ...(runAttempt !== undefined ? { ciRunAttempt: runAttempt } : {}),
     ...(typeof run.html_url === "string" && run.html_url
       ? { ciRunUrl: run.html_url }
       : {}),
@@ -496,13 +498,14 @@ function fullCiRun(
       why: `${at} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
       ...ciMeta,
     };
+  const jobsPath =
+    runAttempt !== undefined
+      ? `actions/runs/${run.id}/attempts/${runAttempt}/jobs?per_page=100`
+      : `actions/runs/${run.id}/jobs?filter=latest&per_page=100`;
   const jobs = (
-    JSON.parse(
-      r.api(`actions/runs/${run.id}/jobs?filter=latest&per_page=100`, [
-        "--paginate",
-        "--slurp",
-      ]),
-    ) as { jobs: CiJob[] }[]
+    JSON.parse(r.api(jobsPath, ["--paginate", "--slurp"])) as {
+      jobs: CiJob[];
+    }[]
   ).flatMap((pg) => pg.jobs);
   for (const name of required) {
     const job = jobs.find((j) => j.name === name);
@@ -741,9 +744,20 @@ export function land(o: {
         },
       };
     }
+    let branchCtx: PinLandTriageContext | undefined;
     try {
-      return { branch, result: landBranch({ ...o, branch }) };
+      return {
+        branch,
+        result: landBranch({
+          ...o,
+          branch,
+          onTriageContext: (ctx) => {
+            branchCtx = ctx;
+          },
+        }),
+      };
     } catch (e) {
+      if (branchCtx) o.onTriageContext?.(branchCtx);
       return { branch, error: String(e instanceof Error ? e.message : e) };
     }
   });
@@ -824,7 +838,7 @@ function main(argv: string[]) {
   if (mode === "land") {
     const token = process.env.READ_TOKEN;
     if (!token) throw new Error("land reads with READ_TOKEN, which is unset");
-    let triageCtx: PinLandTriageContext | undefined;
+    const triageByBranch = new Map<string, PinLandTriageContext>();
     const results = land({
       exec: realExec,
       read: execWithToken(token),
@@ -832,7 +846,7 @@ function main(argv: string[]) {
       publicRepo: flag(argv, "public", PUBLIC_REPO),
       landBot: process.env.LAND_BOT || undefined,
       onTriageContext: (ctx) => {
-        triageCtx = ctx;
+        if (ctx.branch) triageByBranch.set(ctx.branch, ctx);
       },
     });
     for (const x of results)
@@ -842,8 +856,12 @@ function main(argv: string[]) {
           : `pin-bump: ${x.branch}: ${x.result?.action} ${JSON.stringify(x.result)}`,
       );
     if (results.length === 0) console.error("pin-bump: nothing staged");
-    if (results.some((x) => x.error)) {
+    const failed = results.filter((x) => x.error);
+    if (failed.length > 0) {
       const triageOut = process.env.PIN_LAND_TRIAGE_OUT;
+      const triageCtx = failed
+        .map((x) => triageByBranch.get(x.branch))
+        .find((c): c is PinLandTriageContext => c !== undefined);
       if (triageOut && triageCtx) {
         try {
           const rawAttempt = Number(

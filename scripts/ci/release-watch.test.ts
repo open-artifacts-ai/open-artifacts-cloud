@@ -352,6 +352,19 @@ describe("pin-bump and pin-land runs", () => {
           stderr: "",
         };
       }
+      if (url.endsWith("/actions/runs/9000")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            id: 9000,
+            status: "completed",
+            conclusion: "failure",
+            run_attempt: 1,
+            html_url: "https://github.com/o/r/actions/runs/9000",
+          }),
+          stderr: "",
+        };
+      }
       return { code: 1, stdout: "", stderr: `unexpected: ${url}` };
     };
     const readArt = (id: number, file?: string) => {

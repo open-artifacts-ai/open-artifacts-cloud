@@ -457,6 +457,7 @@ describe("direct mode: stage, landBranch, land", () => {
     head_sha: COMMIT,
     status: "completed",
     conclusion: "success",
+    run_attempt: 1,
     ...o,
   });
   /** A job of that run; full unless `short` (the pin-only short path ran). */
@@ -603,7 +604,9 @@ describe("direct mode: stage, landBranch, land", () => {
         return o.runsError
           ? fail(o.runsError)
           : ok({ workflow_runs: o.runs ?? [ciRun()] });
-      const jr = /actions\/runs\/(\d+)\/jobs\?/.exec(path);
+      const jr = /actions\/runs\/(\d+)(?:\/attempts\/(\d+))?\/jobs\?/.exec(
+        path,
+      );
       if (jr && o.jobsError) return fail(o.jobsError);
       if (jr)
         return ok([
@@ -770,7 +773,9 @@ describe("direct mode: stage, landBranch, land", () => {
       ).toBe(true);
       expect(
         paths.some((p) =>
-          p.includes(`repos/${REPO}/actions/runs/${RUN}/jobs?filter=latest`),
+          p.includes(
+            `repos/${REPO}/actions/runs/${RUN}/attempts/1/jobs?per_page=100`,
+          ),
         ),
       ).toBe(true);
       // check names on the sha are not the evidence any more
@@ -1360,10 +1365,108 @@ describe("direct mode: stage, landBranch, land", () => {
       ).toHaveLength(1);
     });
 
+    it("fetches attempt-specific jobs matching run_attempt so recorded ciRunAttempt never diverges from jobs", () => {
+      const captured: unknown[] = [];
+      const w = landWorld({
+        runs: [
+          ciRun({
+            run_attempt: 2,
+            html_url: `https://github.com/${REPO}/actions/runs/${RUN}`,
+          }),
+        ],
+        jobs: {
+          [RUN]: [
+            job("scripts"),
+            job("overlay", { conclusion: "failure" }),
+            job("lint"),
+          ],
+        },
+      });
+      expect(() =>
+        landBranch({
+          exec: w.exec,
+          read: w.read,
+          repo: REPO,
+          publicRepo: PUB,
+          branch: BRANCH,
+          onTriageContext: (ctx) => captured.push(ctx),
+        }),
+      ).toThrow("required job overlay is failure");
+      const paths = w.calls.map((c) => c.args.join(" "));
+      expect(
+        paths.some((p) =>
+          p.includes(
+            `repos/${REPO}/actions/runs/${RUN}/attempts/2/jobs?per_page=100`,
+          ),
+        ),
+      ).toBe(true);
+      expect(paths.some((p) => p.includes("filter=latest"))).toBe(false);
+      expect(captured.at(-1)).toEqual({
+        branch: BRANCH,
+        branchHeadSha: COMMIT,
+        ciRunId: RUN,
+        ciRunAttempt: 2,
+        ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}`,
+      });
+    });
+
     it("nothing staged is nothing to do", () => {
       const w = landWorld({ refs: [] });
       expect(w.all()).toEqual([]);
       expect(writes(w.calls)).toHaveLength(0);
+    });
+
+    it("scopes triage context to failing branches and does not emit a succeeding branch's context when a malformed ref errors", () => {
+      const captured: unknown[] = [];
+      const w = landWorld({
+        refs: [`refs/heads/pin-land/nope`, `refs/heads/${BRANCH}`],
+      });
+      const r = land({
+        exec: w.exec,
+        read: w.read,
+        repo: REPO,
+        publicRepo: PUB,
+        onTriageContext: (ctx) => captured.push(ctx),
+      });
+      expect(r).toHaveLength(2);
+      expect(r[0]?.error).toContain("not pin-land/vX.Y.Z");
+      expect(r[1]).toEqual({
+        branch: BRANCH,
+        result: { action: "landed", sha: COMMIT },
+      });
+      expect(captured).toEqual([]);
+    });
+
+    it("emits triage context when the staged branch itself fails", () => {
+      const captured: unknown[] = [];
+      const w = landWorld({
+        refs: [`refs/heads/pin-land/nope`, `refs/heads/${BRANCH}`],
+        runs: [
+          ciRun({
+            conclusion: "failure",
+            run_attempt: 1,
+            html_url: `https://github.com/${REPO}/actions/runs/${RUN}`,
+          }),
+        ],
+      });
+      const r = land({
+        exec: w.exec,
+        read: w.read,
+        repo: REPO,
+        publicRepo: PUB,
+        onTriageContext: (ctx) => captured.push(ctx),
+      });
+      expect(r[0]?.error).toContain("not pin-land/vX.Y.Z");
+      expect(r[1]?.error).toContain("is failure");
+      expect(captured).toEqual([
+        {
+          branch: BRANCH,
+          branchHeadSha: COMMIT,
+          ciRunId: RUN,
+          ciRunAttempt: 1,
+          ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}`,
+        },
+      ]);
     });
   });
 

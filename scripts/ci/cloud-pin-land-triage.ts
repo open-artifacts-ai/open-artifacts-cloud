@@ -772,14 +772,30 @@ export function collectPinLandTriage(
   const ctxRunId = positiveInt(opts.context?.ciRunId);
   const ctxRunAttempt = positiveInt(opts.context?.ciRunAttempt);
   if (ctxRunId !== undefined) {
-    const baseUrl =
-      opts.context?.ciRunUrl ??
-      `https://github.com/${opts.repo}/actions/runs/${ctxRunId}`;
-    triage.ciRunUrl = withRunAttemptUrl(baseUrl, ctxRunAttempt);
     try {
-      triage.failedCiJobs = extractFailedCiJobs(
-        fetchJobsForRunAttempt(opts.repo, ctxRunId, ctxRunAttempt, exec),
-      );
+      const latestRun = JSON.parse(
+        gh(exec, ["api", `repos/${opts.repo}/actions/runs/${ctxRunId}`]),
+      ) as RawCiRun;
+      const latestAttempt = positiveInt(latestRun?.run_attempt);
+      const latestReading = reading(latestRun?.status, latestRun?.conclusion);
+      const isLaterAttempt =
+        latestAttempt !== undefined &&
+        (ctxRunAttempt === undefined || latestAttempt > ctxRunAttempt);
+      if (
+        latestReading === "failed" ||
+        (!isLaterAttempt && latestReading !== "success")
+      ) {
+        const targetAttempt = isLaterAttempt ? latestAttempt : ctxRunAttempt;
+        const baseUrl =
+          opts.context?.ciRunUrl ??
+          (typeof latestRun?.html_url === "string" && latestRun.html_url
+            ? latestRun.html_url
+            : `https://github.com/${opts.repo}/actions/runs/${ctxRunId}`);
+        triage.ciRunUrl = withRunAttemptUrl(baseUrl, targetAttempt);
+        triage.failedCiJobs = extractFailedCiJobs(
+          fetchJobsForRunAttempt(opts.repo, ctxRunId, targetAttempt, exec),
+        );
+      }
     } catch (e) {
       triage.ciJobsError = shortError(e);
     }
