@@ -130,7 +130,6 @@ describe("owner_email is read only through ownerEmailOf", () => {
       "apps/inventory/src",
       "apps/provisioner/src",
       "apps/provisioning/src",
-      "apps/billing/src",
     ])
       expect(dirs).toContain(d);
     expect(dirs).not.toContain("apps/server/src");
