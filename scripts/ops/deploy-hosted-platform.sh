@@ -50,6 +50,25 @@
 #                    and auth broker must exist)
 # Always: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID. DEPLOY_TAG (vX.Y.Z) goes to the
 # wrapper, which tags each version with it; CI deploys require it.
+#
+# DEPLOY_MODE (cloud #732, prepare every Worker, then promote):
+#   (unset)       as above: deploy, secret puts, read-back of what is live
+#   upload        every check and additive step as above, then a version that
+#                 serves no traffic (the wrapper in WRANGLER_MODE=upload) in
+#                 place of the deploy, and no live write: a secret is added to
+#                 a JSON file shipped with the version (--secrets-file), not
+#                 put; the read-back reads THAT version (GET versions/<id>), and
+#                 its tag and message ("<DEPLOY_TAG> <RELEASE_NONCE>") must be
+#                 this run's. A Worker that does not exist is refused: a first
+#                 deploy is a bootstrap, not a release. The version id is left in
+#                 $VERSIONS_DIR/<target>. Needs VERSIONS_DIR, RELEASE_NONCE and
+#                 DEPLOY_TAG; refuses VERIFY_ONLY.
+#   post-promote  after the Worker was promoted: the live-state checks and
+#                 cleanups an upload can't make (inventory's retired
+#                 INVENTORY_KEY, provisioning's bundle, billing's and the
+#                 scheduler's cron triggers, and the Workers Logs setting of
+#                 the provisioner, provisioning and dispatch: an upload can only
+#                 read the live Worker's, so that check moved here). Nothing else.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -70,6 +89,19 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$env" = prod ]; then
   [ "${DEPLOY_ENVIRONMENT:-}" = hosted-prod-deploy ] || { echo "prod deploys run only in hosted-prod-deploy" >&2; exit 2; }
 fi
 VERIFY_ONLY="${VERIFY_ONLY:-}"
+DEPLOY_MODE="${DEPLOY_MODE:-}"
+UPLOAD=""
+case "$DEPLOY_MODE" in
+  "" | post-promote) ;;
+  upload)
+    UPLOAD=1
+    [ -z "$VERIFY_ONLY" ] || { echo "DEPLOY_MODE=upload and VERIFY_ONLY are exclusive" >&2; exit 2; }
+    [ -n "${VERSIONS_DIR:-}" ] && [ -d "$VERSIONS_DIR" ] || { echo "VERSIONS_DIR must be a directory in DEPLOY_MODE=upload" >&2; exit 2; }
+    [ -n "${RELEASE_NONCE:-}" ] || { echo "RELEASE_NONCE is required in DEPLOY_MODE=upload" >&2; exit 2; }
+    [[ "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "DEPLOY_TAG must be a stable vX.Y.Z release tag in DEPLOY_MODE=upload" >&2; exit 2; }
+    ;;
+  *) echo "DEPLOY_MODE must be upload or post-promote" >&2; exit 2 ;;
+esac
 # The release tag every deployed Worker version carries (the wrapper passes it
 # to wrangler as --tag, #1040). In CI a deploy needs it, checked before
 # anything changes; verify_only deploys nothing.
@@ -83,6 +115,35 @@ wrapper="${DEPLOY_WRAPPER:-$root/scripts/ops/deploy-platform-worker.sh}"
 : "${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}"
 [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "CLOUDFLARE_ACCOUNT_ID must be 32 hex" >&2; exit 2; }
 ACCT="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+# Upload mode: the secrets this target adds to its version, as one JSON object
+# (name -> value) in a private file, deleted on exit, never printed, never in
+# argv (put_secret reads each value from stdin). Made now, not on the first
+# secret, because put_secret often runs as the last stage of a pipeline: a
+# subshell, which could not hand a new path back. The wrapper passes it as
+# --secrets-file only when it holds a name.
+SECRETS_FILE=""
+# The candidate version this run uploaded (upload mode): what settings and
+# secret_names read, in place of the live Worker.
+CANDIDATE_ID=""
+CANDIDATE_WORKER=""
+WRAPPER_PID=""
+VF_TMP=""
+cleanup() {
+  if [ -n "$WRAPPER_PID" ]; then
+    kill -TERM "$WRAPPER_PID" 2> /dev/null || true
+    wait "$WRAPPER_PID" 2> /dev/null || true
+    WRAPPER_PID=""
+  fi
+  [ -z "$VF_TMP" ] || command rm -f "$VF_TMP"
+  [ -z "$SECRETS_FILE" ] || command rm -f "$SECRETS_FILE" "$SECRETS_FILE.new"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 143' TERM INT
+if [ -n "$UPLOAD" ]; then
+  umask 077
+  SECRETS_FILE="$(mktemp)"
+  printf '{}' > "$SECRETS_FILE"
+fi
 
 # A Cloudflare API GET; the token reaches curl on stdin, never argv.
 cf_get() {
@@ -134,6 +195,14 @@ need() { # name: a required, non-empty env var
 secret_names() {
   local pause="${PUT_RETRY_SLEEP:-5}" a out
   [[ "$pause" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; return 1; }
+  # Upload mode, after the upload: the candidate's secret bindings (the ones it
+  # keeps from the live Worker and the ones its secrets file adds).
+  if [ -n "$CANDIDATE_ID" ] && [ "$1" = "$CANDIDATE_WORKER" ]; then
+    out="$(read_version "$1" "$CANDIDATE_ID" |
+      jq -r '[.result.resources.bindings // [] | .[] | select(.type == "secret_text" or .type == "secret_key") | .name] | sort | .[]')" || return 1
+    [ -z "$out" ] || printf '%s\n' "$out"
+    return 0
+  fi
   for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
     out="$(cf_get "/workers/scripts/$1/secrets" | must "list $1 secrets" | jq -r '.result[].name')" || return 1
     if [ -n "$out" ]; then
@@ -178,6 +247,16 @@ put_secret() {
     echo "$1: verify only, not setting $3"
     return
   fi
+  # Upload mode: no put (a put is a live write: it deploys a version at once).
+  # The value joins the file that ships inside the uploaded version. It
+  # reaches jq on stdin, and the file on its --slurpfile: never in argv.
+  if [ -n "$UPLOAD" ]; then
+    [[ "$3" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "$1: not adding a secret with an unexpected name" >&2; return 1; }
+    cat | jq -Rs --slurpfile f "$SECRETS_FILE" --arg n "$3" '$f[0] + {($n): .}' > "$SECRETS_FILE.new" || return 1
+    command mv "$SECRETS_FILE.new" "$SECRETS_FILE"
+    echo "$1: $3 added to the version's secrets"
+    return 0
+  fi
   local pause="${PUT_RETRY_SLEEP:-5}" v a
   [[ "$pause" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; return 1; }
   # The whole stdin, trailing newlines kept (as the one-shot put read it).
@@ -206,7 +285,68 @@ put_secret() {
 # deploy <app>: through the wrapper, unless VERIFY_ONLY.
 deploy() {
   if [ -n "$VERIFY_ONLY" ]; then echo "$target: verify only, not deploying"; return; fi
-  DEPLOY_TAG="${DEPLOY_TAG:-}" bash "$wrapper" "$1" "$env"
+  if [ -n "$UPLOAD" ]; then upload_candidate "$1"; return; fi
+  local rc=0
+  DEPLOY_TAG="${DEPLOY_TAG:-}" bash "$wrapper" "$1" "$env" &
+  WRAPPER_PID=$!
+  wait "$WRAPPER_PID" || rc=$?
+  WRAPPER_PID=""
+  return "$rc"
+}
+# read_version <worker> <id>: GET versions/<id>, the body when .success is true.
+# A version just uploaded can read as not found for a moment (100146), so a
+# failed read is repeated up to PUT_ATTEMPTS times in all, PUT_RETRY_SLEEP
+# seconds (default 5) after the first and three times that after the second.
+read_version() {
+  local pause="${PUT_RETRY_SLEEP:-5}" a body
+  [[ "$pause" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; return 1; }
+  for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
+    body="$(cf_get "/workers/scripts/$1/versions/$2")"
+    if [ "$(jq -r '.success' <<< "$body" 2> /dev/null)" = true ]; then
+      printf '%s' "$body"
+      return 0
+    fi
+    if [ "$a" -lt "$PUT_ATTEMPTS" ]; then
+      sleep "$pause"
+      pause=$((pause * 3))
+    fi
+  done
+  echo "read $1 version ${2:0:8} failed: $(jq -c '.errors' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
+  return 1
+}
+# upload_candidate <app>: upload mode's deploy (the Worker exists: the check
+# before the target's arm refused a bootstrap). The wrapper uploads
+# a version that serves no traffic (tag DEPLOY_TAG, message "<tag> <nonce>")
+# with the secrets file when it holds a name, and writes its id. The version
+# is then read back: the tag and the message must be this run's, so a version
+# from another run or tag can't pass for the tag's code.
+upload_candidate() {
+  local w="oa-$P-$1" id ver got msg rc=0
+  VF_TMP="$(mktemp)"
+  local sf=""
+  if jq -e 'length > 0' "$SECRETS_FILE" > /dev/null 2>&1; then sf="$SECRETS_FILE"; fi
+  WRANGLER_MODE=upload DEPLOY_TAG="$DEPLOY_TAG" RELEASE_NONCE="$RELEASE_NONCE" VERSION_OUT="$VF_TMP" SECRETS_FILE="$sf" \
+    bash "$wrapper" "$1" "$env" &
+  WRAPPER_PID=$!
+  wait "$WRAPPER_PID" || rc=$?
+  WRAPPER_PID=""
+  if [ "$rc" -ne 0 ]; then
+    command rm -f "$VF_TMP"
+    VF_TMP=""
+    exit 1
+  fi
+  id="$(cat "$VF_TMP")"
+  command rm -f "$VF_TMP"
+  VF_TMP=""
+  [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "$w: the upload left no version id" >&2; exit 1; }
+  ver="$(read_version "$w" "$id")" || exit 1
+  got="$(jq -r '.result.annotations["workers/tag"] // ""' <<< "$ver")"
+  [ "$got" = "$DEPLOY_TAG" ] || { echo "$w: the uploaded version ${id:0:8} is tagged '$got', want $DEPLOY_TAG" >&2; exit 1; }
+  msg="$(jq -r '.result.annotations["workers/message"] // ""' <<< "$ver")"
+  [ "$msg" = "$DEPLOY_TAG $RELEASE_NONCE" ] || { echo "$w: the uploaded version ${id:0:8} has message '$msg', want '$DEPLOY_TAG $RELEASE_NONCE': not this run's upload" >&2; exit 1; }
+  CANDIDATE_ID="$id"
+  CANDIDATE_WORKER="$w"
+  echo "$w: version ${id:0:8} uploaded, tagged $DEPLOY_TAG, this run's"
 }
 # settings <worker>: the settings body the read-back's expects and jq checks run
 # on. Cloudflare sometimes answers a success with no .result.bindings, or an
@@ -217,8 +357,19 @@ deploy() {
 # attempt the last read is, so the expects still fail closed. A failed read
 # still fails at once.
 settings() {
-  local pause="${PUT_RETRY_SLEEP:-5}" a body
+  local pause="${PUT_RETRY_SLEEP:-5}" a body live ver
   [[ "$pause" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; return 1; }
+  # Upload mode, after the upload: the candidate version, shaped as the
+  # settings body so every expect below runs unchanged against it. The
+  # version GET has no observability field (it is a script setting), so that
+  # one field is the live Worker's: observability_is checks the version in
+  # use, not the candidate's.
+  if [ -n "$CANDIDATE_ID" ] && [ "$1" = "$CANDIDATE_WORKER" ]; then
+    ver="$(read_version "$1" "$CANDIDATE_ID")" || return 1
+    live="$(cf_get "/workers/scripts/$1/settings" | must "read $1 settings")" || return 1
+    jq -c --argjson live "$live" '{success: true, result: {bindings: (.result.resources.bindings // []), observability: $live.result.observability}}' <<< "$ver"
+    return 0
+  fi
   for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
     body="$(cf_get "/workers/scripts/$1/settings" | must "read $1 settings")" || return 1
     if jq -e '(.result.bindings | type) == "array" and (.result.bindings | length) > 0' <<< "$body" > /dev/null 2>&1; then
@@ -261,6 +412,31 @@ kv_get() {
     404) return 3 ;;
     *) echo "read $2 from KV $1 failed (HTTP $code)" >&2; return 1 ;;
   esac
+}
+# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin>:
+# Creates or repairs a matched Ed25519 broker key pair (private secret + public
+# KV registry entry). Deletes any stale registry entry first, then puts the
+# private secret BEFORE writing the public entry, so an interrupted repair
+# always leaves the registry entry absent and retry never skips repair with a
+# mismatched pair.
+write_broker_key_pair() {
+  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5"
+  local rc=0 key entry
+  kv_get "$BROKER_REGISTRY_ID" "$rkey" > /dev/null || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
+  if [ "$rc" -eq 0 ]; then
+    cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "" | must "delete stale $rkey" > /dev/null
+  fi
+  key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
+  entry="$(jq -c --arg id "$rid" --arg o "$rorig" '{installId: $id, origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
+  if ! jq -r '.pkcs8' <<< "$key" | put_secret "$w" provisioning "$skey"; then
+    key=""
+    echo "$w: $skey was not set; $rkey left absent, rerun to make both" >&2
+    exit 1
+  fi
+  key=""
+  cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "$entry" | must "write $rkey" > /dev/null
+  echo "$w: registry entry $rkey written"
 }
 # bundle_get <worker>: the deployed script content on stdout; exit 1 on any
 # answer but a 200 with a body that is not JSON (an error envelope is JSON;
@@ -446,6 +622,12 @@ welcome_bound() {
 # observability_is <settings json> <app>
 observability_is() {
   local c
+  # Upload mode reads the candidate version, which has no observability field
+  # (it is a script setting): the only value to read is the live Worker's,
+  # which is still the old release's, so on the first release that turns Workers
+  # Logs on it would fail a good upload. It is checked after the promote
+  # (DEPLOY_MODE=post-promote), against the live settings.
+  [ "$DEPLOY_MODE" != upload ] || return 0
   c="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/wrangler-env.ts" "$root/apps/$2/wrangler.jsonc" "$env" observability)" ||
     { echo "can't read $2's committed observability" >&2; exit 1; }
   if [ "$c" = true ]; then
@@ -470,6 +652,94 @@ broker_pin() {
     console.log(v[1] === "null" ? "null" : JSON.parse(v[1]));
   ' "$BROKER_PIN_FILE" "$env"
 }
+
+# Upload mode: a Worker that is not there yet is a bootstrap, not a release.
+# Refused before anything is checked or created.
+if [ -n "$UPLOAD" ]; then
+  case "$target" in
+    platform-db | provision-token) ;;
+    *) worker_exists "oa-$P-$target" || { echo "oa-$P-$target does not exist; a first deploy is a bootstrap, not a release" >&2; exit 1; } ;;
+  esac
+fi
+
+# post-promote: what needs the live Worker, after its promote.
+if [ "$DEPLOY_MODE" = post-promote ]; then
+  case "$target" in
+    inventory)
+      # W8 retired INVENTORY_KEY (OIDC replaced it), but a deploy keeps a Worker's
+      # secrets: staging deletes it, once. Prod's is the user's to delete (#968).
+      if [ "$env" = staging ]; then
+        names="$(secret_names oa-$P-inventory)" || exit 1
+        if grep -qx INVENTORY_KEY <<< "$names"; then
+          cf_send DELETE "/workers/scripts/oa-$P-inventory/secrets/INVENTORY_KEY" "" |
+            must "delete oa-$P-inventory INVENTORY_KEY" > /dev/null || exit 1
+          echo "oa-$P-inventory: retired INVENTORY_KEY deleted"
+        fi
+      fi
+      ;;
+    provisioning)
+      # Deferred admin/signup broker key creation/repair flagged by
+      # DEPLOY_MODE=upload: both the public registry entry AND the private
+      # secret are committed together here (never baked into the upload
+      # candidate), so if attempt 1 fails after provisioning goes live and
+      # before post-promote runs, attempt 2 still sees the missing key/entry
+      # and repairs both to a matched pair.
+      W="oa-$P-provisioning"
+      broker_key_put=""
+      if [ -n "${VERSIONS_DIR:-}" ]; then
+        for pair in "admin install:i000000admin ADMIN_BROKER_KEY i000000admin https://admin.$ZONE" "signup install:i00000signup SIGNUP_BROKER_KEY i00000signup https://signup.$ZONE"; do
+          read -r kind rkey skey rid rorig <<< "$pair"
+          pending="$VERSIONS_DIR/provisioning.broker-key.$kind.pending"
+          if [ -f "$pending" ]; then
+            need BROKER_REGISTRY_ID
+            write_broker_key_pair "$W" "$rkey" "$skey" "$rid" "$rorig"
+            broker_key_put=1
+            rc=0
+            entry="$(kv_get "$BROKER_REGISTRY_ID" "$rkey")" || rc=$?
+            [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$rkey is not in oa-$P-broker-registry" >&2; exit 1; }
+            ok="$(jq -r --arg id "$rid" --arg o "$rorig" '.installId == $id and .origin == $o and .domains == [] and (.keys | length) >= 1
+              and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+            [ "$ok" = true ] || { echo "$rkey in oa-$P-broker-registry is not the $kind entry" >&2; exit 1; }
+            command rm -f "$pending"
+          fi
+        done
+      fi
+      S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
+      # A secret put deploys an untagged Worker version; re-deploy through the
+      # allowlisted wrapper so the serving version carries DEPLOY_TAG (#1040).
+      if [ -n "$broker_key_put" ]; then
+        OAUTH_KV_ID="$(jq -r '.result.bindings[] | select(.name == "OAUTH_KV") | .namespace_id' <<< "$S" | head -n 1)"
+        if [ -z "$OAUTH_KV_ID" ]; then
+          ns="oa-$P-provisioning-oauth"
+          kvs="$(list_all "/storage/kv/namespaces?" "list KV namespaces")"
+          OAUTH_KV_ID="$(jq -r --arg t "$ns" '[.[] | select(.title == $t) | .id] | join(" ")' <<< "$kvs")"
+        fi
+        PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="${GITHUB_REPOSITORY_ID:-}" \
+          SIGNUP_DAILY_CAP="${SIGNUP_DAILY_CAP:-}" SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
+        S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
+      fi
+      # The sign-in stub never reaches a deployed bundle (12.1).
+      bundle="$(bundle_get "$W")" || exit 1
+      if grep -q 'test-signin' <<< "$bundle"; then echo "$W's bundle contains test-signin" >&2; exit 1; fi
+      observability_is "$S" provisioning
+      ;;
+    provisioner | dispatch)
+      # Workers Logs: the committed setting must be the live one (upload can't read it).
+      S="$(cf_get "/workers/scripts/oa-$P-$target/settings" | must "read oa-$P-$target settings")" || exit 1
+      observability_is "$S" "$target"
+      ;;
+    billing | scheduler)
+      want_crons="17 3 * * *"
+      [ "$target" = scheduler ] && want_crons="*/2 * * * *,17 3 * * *"
+      crons="$(cf_get "/workers/scripts/oa-$P-$target/schedules" | must "read oa-$P-$target schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
+      [ "$crons" = "$want_crons" ] || { echo "oa-$P-$target schedules are '$crons'" >&2; exit 1; }
+      ;;
+    auth-broker | directory-broker) ;;
+    *) echo "post-promote: $target is no Worker" >&2; exit 2 ;;
+  esac
+  echo "$env $target: post-promote checks passed"
+  exit 0
+fi
 
 case "$target" in
   platform-db)
@@ -692,57 +962,51 @@ case "$target" in
       done
     fi
     # The admin's registry entry (4.3) carries the public half of
-    # ADMIN_BROKER_KEY: a new key when either is missing, entry first (4.6).
-    # A failed secret put deletes the new entry, so the next run makes both
-    # again rather than keeping an entry the secret doesn't match.
+    # ADMIN_BROKER_KEY: a new key when either is missing, secret first (deleting
+    # any stale entry beforehand so an interrupted repair always leaves the
+    # entry absent and retry never skips repair with a mismatched pair).
+    # In DEPLOY_MODE=upload (prepare), never write to the live broker registry:
+    # defer both halves to post-promote via a pending marker in $VERSIONS_DIR.
     KEY="install:i000000admin"
+    ADMIN_REGISTRY_STAGED=""
     entry=""
     rc=0
     entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
     if [ -z "$VERIFY_ONLY" ] && { [ "$rc" -eq 3 ] || { ! grep -qx ADMIN_BROKER_KEY <<< "$have" && secret_absent "$W" ADMIN_BROKER_KEY; }; }; then
-      key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
-      entry="$(jq -c --arg o "https://admin.$ZONE" '{installId: "i000000admin", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-      cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "$entry" | must "write $KEY" > /dev/null
-      echo "$W: registry entry $KEY written"
-      if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning ADMIN_BROKER_KEY; then
-        key=""
-        if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$KEY" "" | must "delete $KEY" > /dev/null; then
-          echo "$W: ADMIN_BROKER_KEY was not set; $KEY deleted, rerun to make both" >&2
-        else
-          echo "$W: ADMIN_BROKER_KEY was not set and $KEY could not be deleted: delete it by hand, then rerun" >&2
-        fi
-        exit 1
+      if [ -n "$UPLOAD" ]; then
+        # Defer both the public registry entry and the private secret to
+        # post-promote so a failed attempt after provisioning goes live cannot
+        # strand a new live private secret against an old registry entry.
+        : > "$VERSIONS_DIR/provisioning.broker-key.admin.pending"
+        ADMIN_REGISTRY_STAGED=1
+        echo "$W: broker key pair ($KEY / ADMIN_BROKER_KEY) deferred to post-promote"
+      else
+        write_broker_key_pair "$W" "$KEY" ADMIN_BROKER_KEY i000000admin "https://admin.$ZONE"
       fi
-      key=""
     fi
     # Every deploy: the list can change, and the deployed value can't be read.
     printf '%s' "$ADMIN_IDENTITIES" | put_secret "$W" provisioning ADMIN_IDENTITIES
     # The sign-up host's broker key (signup.<app>, cloud #35, #40): staging,
     # and prod only with signup_deploy "on" (SIGNUP_DEPLOY, set above). Made like
-    # the admin's (entry first, a failed put deletes it). Without it prod gets
-    # none: its sign-in stays unavailable (503) and its sign-ups stay closed.
+    # the admin's (secret first after deleting any stale entry; deferred in
+    # upload mode). Without it prod gets none: its sign-in stays unavailable
+    # (503) and its sign-ups stay closed.
     SIGNUP_KEY_WANTED=""
+    SIGNUP_REGISTRY_STAGED=""
     if [ -n "$SIGNUP_DEPLOY" ]; then
       SIGNUP_KEY_WANTED=1
       rc=0
       entry="$(kv_get "$BROKER_REGISTRY_ID" "$SKEY")" || rc=$?
       [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
       if [ -z "$VERIFY_ONLY" ] && { [ "$rc" -eq 3 ] || { ! grep -qx SIGNUP_BROKER_KEY <<< "$have" && secret_absent "$W" SIGNUP_BROKER_KEY; }; }; then
-        key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
-        entry="$(jq -c --arg o "https://signup.$ZONE" '{installId: "i00000signup", origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-        cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "$entry" | must "write $SKEY" > /dev/null
-        echo "$W: registry entry $SKEY written"
-        if ! jq -r '.pkcs8' <<< "$key" | put_secret "$W" provisioning SIGNUP_BROKER_KEY; then
-          key=""
-          if cf_send DELETE "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$SKEY" "" | must "delete $SKEY" > /dev/null; then
-            echo "$W: SIGNUP_BROKER_KEY was not set; $SKEY deleted, rerun to make both" >&2
-          else
-            echo "$W: SIGNUP_BROKER_KEY was not set and $SKEY could not be deleted: delete it by hand, then rerun" >&2
-          fi
-          exit 1
+        if [ -n "$UPLOAD" ]; then
+          : > "$VERSIONS_DIR/provisioning.broker-key.signup.pending"
+          SIGNUP_REGISTRY_STAGED=1
+          echo "$W: broker key pair ($SKEY / SIGNUP_BROKER_KEY) deferred to post-promote"
+        else
+          write_broker_key_pair "$W" "$SKEY" SIGNUP_BROKER_KEY i00000signup "https://signup.$ZONE"
         fi
-        key=""
       fi
     else
       echo "$W: no SIGNUP_BROKER_KEY on $env: signup.<app> sign-in stays unavailable (503)"
@@ -812,8 +1076,16 @@ case "$target" in
     # POSTHOG_KEY (open-artifacts#2479, signed_up): optional, set by hand.
     names="${names/POSTHOG_KEY /}"
     want_names="ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY ${OPTOUT_KEYS_WANTED:+$OPTOUT_KEYS_WANTED }${SIGNUP_KEY_WANTED:+SIGNUP_BROKER_KEY }"
+    if [ -n "$ADMIN_REGISTRY_STAGED" ]; then
+      names="${names/ADMIN_BROKER_KEY /}"
+      want_names="${want_names/ADMIN_BROKER_KEY /}"
+    fi
+    if [ -n "$SIGNUP_REGISTRY_STAGED" ]; then
+      names="${names/SIGNUP_BROKER_KEY /}"
+      want_names="${want_names/SIGNUP_BROKER_KEY /}"
+    fi
     [ "$names" = "$want_names" ] || { echo "$W secrets are '$names'" >&2; exit 1; }
-    if [ -n "$SIGNUP_KEY_WANTED" ]; then
+    if [ -n "$SIGNUP_KEY_WANTED" ] && [ -z "$SIGNUP_REGISTRY_STAGED" ]; then
       rc=0
       entry="$(kv_get "$BROKER_REGISTRY_ID" "$SKEY")" || rc=$?
       [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$SKEY is not in oa-$P-broker-registry" >&2; exit 1; }
@@ -821,18 +1093,24 @@ case "$target" in
         and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
       [ "$ok" = true ] || { echo "$SKEY in oa-$P-broker-registry is not the sign-up entry" >&2; exit 1; }
     fi
-    rc=0
-    entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
-    [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$KEY is not in oa-$P-broker-registry" >&2; exit 1; }
-    ok="$(jq -r --arg o "https://admin.$ZONE" '.installId == "i000000admin" and .origin == $o and .domains == [] and (.keys | length) >= 1
-      and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
-    [ "$ok" = true ] || { echo "$KEY in oa-$P-broker-registry is not the admin entry" >&2; exit 1; }
+    if [ -z "$ADMIN_REGISTRY_STAGED" ]; then
+      rc=0
+      entry="$(kv_get "$BROKER_REGISTRY_ID" "$KEY")" || rc=$?
+      [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$KEY is not in oa-$P-broker-registry" >&2; exit 1; }
+      ok="$(jq -r --arg o "https://admin.$ZONE" '.installId == "i000000admin" and .origin == $o and .domains == [] and (.keys | length) >= 1
+        and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+      [ "$ok" = true ] || { echo "$KEY in oa-$P-broker-registry is not the admin entry" >&2; exit 1; }
+    fi
     rc=0
     kv_get "$DIRECTORY_REGISTRY_ID" "$KEY" > /dev/null || rc=$?
     [ "$rc" -eq 3 ] || { [ "$rc" -eq 0 ] && echo "$KEY is in oa-$P-directory-registry; it must never be" >&2; exit 1; }
-    # The sign-in stub never reaches a deployed bundle (12.1).
-    bundle="$(bundle_get "$W")" || exit 1
-    if grep -q 'test-signin' <<< "$bundle"; then echo "$W's bundle contains test-signin" >&2; exit 1; fi
+    # The sign-in stub never reaches a deployed bundle (12.1). The bundle
+    # read is the live Worker's, so an upload checks it after the promote
+    # (DEPLOY_MODE=post-promote).
+    if [ -z "$UPLOAD" ]; then
+      bundle="$(bundle_get "$W")" || exit 1
+      if grep -q 'test-signin' <<< "$bundle"; then echo "$W's bundle contains test-signin" >&2; exit 1; fi
+    fi
     ;;
   auth-broker)
     need BROKER_REGISTRY_ID; need GOOGLE_CLIENT_ID; need BROKER_PIN_FILE
@@ -965,13 +1243,21 @@ case "$target" in
         STRIPE_PORTAL_CONFIG="${STRIPE_PORTAL_CONFIG:-}" \
         deploy billing
     }
-    billing_deploy
-    # Both secrets every run (a rotation is a re-run), then deploy again so the
-    # serving version carries the tag (#1040). Never in argv or the log.
-    if [ -z "$VERIFY_ONLY" ]; then
+    if [ -n "$UPLOAD" ]; then
+      # Both secrets every run, in the one version (its secrets file): no
+      # second deploy is needed for the tag, and nothing is put.
       printf '%s' "$STRIPE_SECRET_KEY" | put_secret oa-$P-billing billing STRIPE_SECRET_KEY || exit 1
       printf '%s' "$STRIPE_WEBHOOK_SECRET" | put_secret oa-$P-billing billing STRIPE_WEBHOOK_SECRET || exit 1
       billing_deploy
+    else
+      billing_deploy
+      # Both secrets every run (a rotation is a re-run), then deploy again so the
+      # serving version carries the tag (#1040). Never in argv or the log.
+      if [ -z "$VERIFY_ONLY" ]; then
+        printf '%s' "$STRIPE_SECRET_KEY" | put_secret oa-$P-billing billing STRIPE_SECRET_KEY || exit 1
+        printf '%s' "$STRIPE_WEBHOOK_SECRET" | put_secret oa-$P-billing billing STRIPE_WEBHOOK_SECRET || exit 1
+        billing_deploy
+      fi
     fi
     S="$(settings oa-$P-billing)"
     expect "$S" '.result.bindings[] | select(.name == "BILLING_DB") | .id' "$BILLING_DB_ID" "BILLING_DB"
@@ -982,8 +1268,11 @@ case "$target" in
     expect "$S" '.result.observability.enabled // false' false "observability"
     names="$(secret_names oa-$P-billing | sort | tr '\n' ' ')"
     [ "$names" = "STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET " ] || { echo "oa-$P-billing secrets are '$names'" >&2; exit 1; }
-    crons="$(cf_get /workers/scripts/oa-$P-billing/schedules | must "read oa-$P-billing schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
-    [ "$crons" = "17 3 * * *" ] || { echo "oa-$P-billing schedules are '$crons'" >&2; exit 1; }
+    # The cron triggers are applied by the promote: an upload reads them after it.
+    if [ -z "$UPLOAD" ]; then
+      crons="$(cf_get /workers/scripts/oa-$P-billing/schedules | must "read oa-$P-billing schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
+      [ "$crons" = "17 3 * * *" ] || { echo "oa-$P-billing schedules are '$crons'" >&2; exit 1; }
+    fi
     ;;
   dispatch)
     need HOSTS_KV_ID
@@ -1012,6 +1301,10 @@ case "$target" in
     fi
     expect "$S" '.result.bindings[] | select(.name == "OA_ENV") | .text' "$env" "OA_ENV"
     observability_is "$S" dispatch
+    no_secret_bindings "$S" oa-$P-dispatch
+    names="$(secret_names oa-$P-dispatch)" || exit 1
+    names="$(tr '\n' ' ' <<< "$names")"
+    [ -z "${names// /}" ] || { echo "oa-$P-dispatch has secrets '$names'; want none" >&2; exit 1; }
     ;;
   scheduler)
     need PLATFORM_DB_ID; need EMAIL_ZONE_TAGS; need EMAIL_DAILY_LIMIT
@@ -1083,7 +1376,14 @@ case "$target" in
     # untagged: if a put still fails after its retries, the final tagged deploy
     # runs anyway (an earlier put may already have made an untagged version),
     # and then the run is red (#55). That deploy is retried the same bounded way.
-    if [ -n "$smoke_puts" ]; then
+    if [ -n "$smoke_puts" ] && [ -n "$UPLOAD" ]; then
+      # One version carries them, so there is no untagged version between a put
+      # and a tagged deploy to guard against: the smoke's secrets join the file.
+      for k in $smoke_puts; do
+        printf '%s' "${!k}" | put_secret oa-$P-scheduler scheduler "$k" || exit 1
+      done
+      sched_deploy
+    elif [ -n "$smoke_puts" ]; then
       if [ -z "$VERIFY_ONLY" ] && ! worker_exists oa-$P-scheduler; then
         sched_deploy
       fi
@@ -1149,8 +1449,11 @@ case "$target" in
     # The alert mail goes to ALERT_TO and nowhere else: never empty (4.8).
     expect_private "$S" '[.result.bindings[] | select(.name == "ALERT_EMAIL") | .destination_address // ""] | join(",")' \
       "$ALERT_TO" "ALERT_EMAIL destination"
-    crons="$(cf_get /workers/scripts/oa-$P-scheduler/schedules | must "read oa-$P-scheduler schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
-    [ "$crons" = "*/2 * * * *,17 3 * * *" ] || { echo "oa-$P-scheduler schedules are '$crons'" >&2; exit 1; }
+    # The cron triggers are applied by the promote: an upload reads them after it.
+    if [ -z "$UPLOAD" ]; then
+      crons="$(cf_get /workers/scripts/oa-$P-scheduler/schedules | must "read oa-$P-scheduler schedules" | jq -r '[.result.schedules[].cron] | sort | join(",")')"
+      [ "$crons" = "*/2 * * * *,17 3 * * *" ] || { echo "oa-$P-scheduler schedules are '$crons'" >&2; exit 1; }
+    fi
     # Only the secrets it may hold: the email-quota token and the smoke's two.
     # Read first: a failed listing fails the run, never reads as "none".
     names="$(secret_names oa-$P-scheduler)" || exit 1
@@ -1160,6 +1463,13 @@ case "$target" in
         *) echo "oa-$P-scheduler has a secret it shouldn't: $n" >&2; exit 1 ;;
       esac
     done
+    # When this run supplied smoke credentials, require every supplied name on
+    # the uploaded/deployed Worker (an empty secret list must not pass).
+    if [ -z "$VERIFY_ONLY" ]; then
+      for k in $smoke_puts; do
+        grep -qx "$k" <<< "$names" || { echo "oa-$P-scheduler is missing supplied secret $k" >&2; exit 1; }
+      done
+    fi
     ;;
   inventory)
     need PLATFORM_DB_ID; need HOSTS_KV_ID; need GITHUB_REPOSITORY_ID; need GITHUB_REPOSITORY
@@ -1179,7 +1489,7 @@ case "$target" in
     # W8 retired INVENTORY_KEY (OIDC replaced it), but a deploy keeps a Worker's
     # secrets: a staging deploy deletes it, once. Prod's is the user's to delete
     # (#968); prod and verify only still refuse it below.
-    if [ -z "$VERIFY_ONLY" ] && [ "$env" = staging ]; then
+    if [ -z "$VERIFY_ONLY" ] && [ -z "$UPLOAD" ] && [ "$env" = staging ]; then
       names="$(secret_names oa-$P-inventory)" || exit 1
       if grep -qx INVENTORY_KEY <<< "$names"; then
         cf_send DELETE "/workers/scripts/oa-$P-inventory/secrets/INVENTORY_KEY" "" |
@@ -1188,6 +1498,14 @@ case "$target" in
       fi
     fi
     S="$(settings oa-$P-inventory)"
+    # An upload keeps staging's retired INVENTORY_KEY on the candidate (a
+    # version keeps the Worker's secrets); the promote's post-promote step
+    # deletes it, so it is not read here. Prod's still stops the run (#968).
+    RETIRED_OK=""
+    if [ -n "$UPLOAD" ] && [ "$env" = staging ]; then
+      RETIRED_OK=1
+      S="$(jq -c 'del(.result.bindings[] | select(.name == "INVENTORY_KEY" and .type == "secret_text"))' <<< "$S")"
+    fi
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
     expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
     # 6.3: exactly these non-secret bindings, each OIDC value pinned, no secret.
@@ -1203,12 +1521,22 @@ case "$target" in
       { echo "OIDC_JOB_WORKFLOW_REFS: got '$(oidc OIDC_JOB_WORKFLOW_REFS)', want '$refs_want'" >&2; exit 1; }
     vars_are "$S" inventory
     no_secret_bindings "$S" oa-$P-inventory
-    names="$(secret_names oa-$P-inventory | tr '\n' ' ')"
-    [ -z "$names" ] || { echo "oa-$P-inventory has secrets '$names'; want none" >&2; exit 1; }
+    names="$(secret_names oa-$P-inventory)" || exit 1
+    [ -z "$RETIRED_OK" ] || names="$(grep -vx INVENTORY_KEY <<< "$names" || true)"
+    names="$(tr '\n' ' ' <<< "$names")"
+    [ -z "${names// /}" ] || { echo "oa-$P-inventory has secrets '$names'; want none" >&2; exit 1; }
     ;;
   *)
     echo "unknown target: $target" >&2
     exit 2
     ;;
 esac
-if [ -n "$VERIFY_ONLY" ]; then echo "$env $target: verified (verify only)"; else echo "$env $target: deployed and verified"; fi
+if [ -n "$VERIFY_ONLY" ]; then
+  echo "$env $target: verified (verify only)"
+elif [ -n "$UPLOAD" ]; then
+  # The target's one result for the promote: the id of the version it verified.
+  if [ -n "$CANDIDATE_ID" ]; then printf '%s' "$CANDIDATE_ID" > "$VERSIONS_DIR/$target"; fi
+  echo "$env $target: uploaded and verified"
+else
+  echo "$env $target: deployed and verified"
+fi

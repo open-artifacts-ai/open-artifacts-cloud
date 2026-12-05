@@ -184,6 +184,23 @@ ALLOW=(
   scripts/ci/cloud-pin-land-triage.test.ts
 )
 
+# OVERLAY_ONLY: additions to the overlay that public never had (cloud #732). Unlike
+# ALLOW, an entry is not a standing exemption: it passes only while it is a regular
+# file in the overlay and public at SYNCED_FROM has no such path at all. Once public
+# ships the path (same bytes, other bytes, a directory, a symlink), the check fails
+# and the entry has to go, so the file is reconciled with public's.
+# Prepare every Worker, then promote (cloud #732): the upload, promote and
+# rollback scripts, the Durable Object class check, and their tests.
+OVERLAY_ONLY=(
+  scripts/ops/deploy-hosted-platform-upload.test.ts
+  scripts/ops/deploy-platform-worker-versions.test.ts
+  scripts/ops/do-class-check.ts
+  scripts/ops/do-class-check.test.ts
+  scripts/ops/promote-worker.sh
+  scripts/ops/promote-worker.test.ts
+  scripts/ops/rollback-worker.sh
+)
+
 die() { echo "equivalence: $*" >&2; exit 1; }
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: equivalence.sh <public-checkout-dir> [<private-dir>]" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
@@ -225,6 +242,19 @@ else
   tar -C "$PRIV" --exclude=.git -cf - . | tar -C "$priv" -xf - || die "cannot copy $PRIV"
 fi
 printf 'tag=%s\nsha=%s\n' "$tag" "$sha" > "$priv/PUBLIC_PIN"
+
+# OVERLAY_ONLY, public's side, before the overlay is built (overlay.sh would stop
+# on a collision first): public at S must have nothing at the path, in any form
+# (identical bytes included, which the diff below cannot see). Deleting the path
+# from this repo does not exempt it.
+shipped=0
+for q in "${OVERLAY_ONLY[@]}"; do
+  if [ -e "$ref/$q" ] || [ -L "$ref/$q" ]; then
+    echo "equivalence: DIFF: public now ships $q; remove it from OVERLAY_ONLY and reconcile" >&2
+    shipped=$((shipped + 1))
+  fi
+done
+[ "$shipped" -eq 0 ] || die "$shipped OVERLAY_ONLY path(s) now shipped by public $tag ($sha)"
 
 "$HERE/overlay.sh" --pre-split "$work" "$priv" || die "overlay --pre-split failed"
 
@@ -324,6 +354,12 @@ allowed() { # path
   return 1
 }
 
+overlay_only() { # path
+  local a
+  for a in "${OVERLAY_ONLY[@]}"; do [ "$1" = "$a" ] && return 0; done
+  return 1
+}
+
 # Paths that differ, one per line: "Only in", "differ" and type changes.
 diffs=$(cd "$T" && diff -rq --no-dereference -x .git ref work 2>&1)
 bad=0 seen=0 owned=0
@@ -352,6 +388,8 @@ while IFS= read -r line; do
     done < <(cd "$work/$path" && find . \( -type f -o -type l \) -print | sed 's|^\./||')
     if [ "$own" -eq 1 ]; then owned=$((owned + 1)); continue; fi
   fi
+  # Judged apart, by what is at the path in each tree, not by what differs.
+  if overlay_only "$path"; then continue; fi
   seen=$((seen + 1))
   if allowed "$path"; then
     if [ "$path" = pnpm-lock.yaml ]; then check_lock || bad=$((bad + 1)); fi
@@ -360,6 +398,20 @@ while IFS= read -r line; do
   echo "equivalence: DIFF: $path ($kind)" >&2
   bad=$((bad + 1))
 done <<< "$diffs"
+
+# OVERLAY_ONLY entries: a regular file in the overlay (public having nothing at
+# the path was checked before the overlay was built); an entry in neither tree
+# is stale and fails, so the list cannot rot.
+for q in "${OVERLAY_ONLY[@]}"; do
+  if [ ! -e "$work/$q" ] && [ ! -L "$work/$q" ]; then
+    # In neither tree (public's was checked above): a stale entry.
+    echo "equivalence: DIFF: $q is on OVERLAY_ONLY but not in the overlay; remove it" >&2
+    bad=$((bad + 1))
+  elif [ -L "$work/$q" ] || [ ! -f "$work/$q" ]; then
+    echo "equivalence: DIFF: $q is on OVERLAY_ONLY and must be a regular file in this repo" >&2
+    bad=$((bad + 1))
+  fi
+done
 
 # Repo-only GitHub config: overlay.sh never overlays this file (public holds
 # it too), so the diff above cannot see it. It must be byte-identical to

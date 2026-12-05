@@ -281,6 +281,7 @@ mkpub_hosted() { # dir
   printf '# hosted\napps/hosted\n.github/workflows/hosted.yml\n' > "$1/scripts/ci/private-paths.txt"
   printf "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a: 1\n\n  apps/hosted:\n    dependencies:\n      c: 1\n\n  apps/server:\n    dependencies:\n      b: 1\n\npackages:\n  x: {}\n" > "$1/pnpm-lock.yaml"
   echo '#!/bin/sh' > "$1/scripts/ci/run.sh"; chmod 755 "$1/scripts/ci/run.sh"
+  mkdir -p "$1/scripts/ops"; echo keep > "$1/scripts/ops/keep.txt"
   G -C "$1" add -A; G -C "$1" commit -qm hosted; G -C "$1" tag -f v1 > /dev/null
 }
 mkpriv_hosted() { # dir pubdir: a private tree that edits the hosted code
@@ -361,10 +362,18 @@ check "nothing removed through the symlink" [ -e "$T/pg/apps/hosted/src/index.ts
 
 # --- equivalence ---------------------------------------------------------------
 # A synced cloud dir for a hosted public repo, built with the real sync.
+add_overlay_only() { # dest
+  local f
+  while read -r f; do
+    mkdir -p "$1/$(dirname "$f")"; echo "cloud only $f" > "$1/$f"
+  done < <(sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep '^  scripts/')
+}
 mkcloud() { # pubdir dest
   mkdir -p "$2/scripts"; cp "$SYNC" "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$2/scripts/"
   echo 'cloud readme' > "$2/README.md"
   "$2/scripts/sync-from-public.sh" "$1" > /dev/null 2>&1 || echo "mkcloud: sync failed" >&2
+  # This repo's own additions that public never had (OVERLAY_ONLY): present, as in the real tree.
+  add_overlay_only "$2"
 }
 mkpub_hosted "$T/e1"; mkdir -p "$T/ec0"; mkdir -p "$T/ec0/scripts"; cp "$OVERLAY" "$EQUIV" "$PLACE" "$LISTED" "$T/ec0/scripts/"
 expect_exit "equivalence skips without SYNCED_FROM" 0 "$T/ec0/scripts/equivalence.sh" "$T/e1"
@@ -408,6 +417,50 @@ expect_exit "another new workflow fails" 1 "$T/ec1/scripts/equivalence.sh" "$T/e
 check "the other workflow is named" grep -q 'other.yml (only in overlay (extra))' "$T/out"
 rm "$T/ec1/.github/workflows/other.yml" "$T/ec1/.github/workflows/pin-land.yml"
 
+# OVERLAY_ONLY (cloud #732): files this repo adds that public never had. A path
+# on that list passes only as a regular file in the overlay while public at S has
+# no such path; once public has it at all, the entry must go.
+OO=scripts/ops/rollback-worker.sh
+# A public with a scripts/ops directory (no such path in it), as the real one has.
+mkpub_hosted "$T/eo"; mkdir -p "$T/eo/scripts/ops"; echo keep > "$T/eo/scripts/ops/keep.txt"
+G -C "$T/eo" add -A; G -C "$T/eo" commit -qm ops
+mkcloud "$T/eo" "$T/eo1"
+mkdir -p "$T/eo1/scripts/ops"; echo 'cloud only' > "$T/eo1/$OO"
+expect_exit "an overlay-only file on OVERLAY_ONLY passes" 0 "$T/eo1/scripts/equivalence.sh" "$T/eo" "$T/eo1"
+mkcloud "$T/eo" "$T/eo2"
+mkdir -p "$T/eo2/scripts/ops"; rm -f "$T/eo2/$OO"; ln -s /etc/passwd "$T/eo2/$OO"
+expect_exit "an overlay-only symlink fails (not a regular file)" 1 "$T/eo2/scripts/equivalence.sh" "$T/eo" "$T/eo2"
+# A file that is not on the list still fails.
+mkcloud "$T/eo" "$T/eo3"
+mkdir -p "$T/eo3/scripts/ops"; echo 'x' > "$T/eo3/scripts/ops/not-listed.sh"
+expect_exit "an unlisted overlay-only file fails" 1 "$T/eo3/scripts/equivalence.sh" "$T/eo" "$T/eo3"
+# Public gains the path: whatever it gains, the entry has to go.
+mkpubwith() { # name kind
+  mkpub_hosted "$T/$1"; mkdir -p "$T/$1/scripts/ops"; echo keep > "$T/$1/scripts/ops/keep.txt"
+  case "$2" in
+    file) echo 'public version' > "$T/$1/$OO" ;;
+    same) echo 'cloud only' > "$T/$1/$OO" ;;
+    dir) mkdir -p "$T/$1/$OO"; echo x > "$T/$1/$OO/f" ;;
+    link) ln -s elsewhere "$T/$1/$OO" ;;
+  esac
+  G -C "$T/$1" add -A; G -C "$T/$1" commit -qm gain
+}
+for kind in file same dir link; do
+  mkpubwith "eg$kind" "$kind"
+  mkcloud "$T/eg$kind" "$T/egc$kind"
+  mkdir -p "$T/egc$kind/scripts/ops"; rm -rf "$T/egc$kind/$OO"; echo 'cloud only' > "$T/egc$kind/$OO"
+  expect_exit "public gains the path ($kind): fails" 1 "$T/egc$kind/scripts/equivalence.sh" "$T/eg$kind" "$T/egc$kind"
+  check "public gains the path ($kind): the reason is named" grep -q "public now ships $OO; remove it from OVERLAY_ONLY and reconcile" "$T/out"
+done
+# A stale entry: on the list, in neither tree. The list can't go stale.
+mkcloud "$T/eo" "$T/eo4"
+rm "$T/eo4/$OO"
+expect_exit "a stale OVERLAY_ONLY entry (in neither tree) fails" 1 "$T/eo4/scripts/equivalence.sh" "$T/eo" "$T/eo4"
+check "the stale entry is named" grep -q "$OO is on OVERLAY_ONLY but not in the overlay; remove it" "$T/out"
+# A deletion of an OVERLAY_ONLY path that public has is not exempted.
+mkcloud "$T/egfile" "$T/egdel"
+expect_exit "deleting a path public ships fails" 1 "$T/egdel/scripts/equivalence.sh" "$T/egfile" "$T/egdel"
+
 # CLOUD owns the private paths: edits, deletions and additions inside them pass.
 rm "$T/ec1/apps/hosted/src/index.ts"
 expect_exit "a dropped private file passes (CLOUD-owned)" 0 "$T/ec1/scripts/equivalence.sh" "$T/e1" "$T/ec1"
@@ -445,7 +498,7 @@ check "new directory is named" grep -q 'DIFF: apps/newapp' "$T/out"
 
 # After the delete: public has no hosted paths and no list, so a listed path's
 # parent directory exists only in the overlay. It is CLOUD-owned if all of it is.
-mkdir -p "$T/e3/apps/server"; echo s > "$T/e3/apps/server/i.ts"
+mkdir -p "$T/e3/apps/server" "$T/e3/scripts/ops"; echo s > "$T/e3/apps/server/i.ts"; echo keep > "$T/e3/scripts/ops/keep.txt"
 G -C "$T/e3" init -q && G -C "$T/e3" add -A && G -C "$T/e3" commit -qm init && G -C "$T/e3" tag v1
 mkpost() { # dest
   mkdir -p "$1/scripts" "$1/newdir/sub"; cp "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$1/scripts/"
@@ -453,6 +506,7 @@ mkpost() { # dest
   printf 'newdir/sub/f.txt\n' > "$1/private-paths.txt"
   printf 'tag=v1\nsha=%s\n' "$(git -C "$T/e3" rev-parse HEAD)" > "$1/PUBLIC_PIN"
   printf 'tag=v1\nsha=%s\n' "$(git -C "$T/e3" rev-parse HEAD)" > "$1/SYNCED_FROM"
+  add_overlay_only "$1"
 }
 mkpost "$T/ec14"
 expect_exit "a directory only the overlay has passes when all of it is listed" 0 "$T/ec14/scripts/equivalence.sh" "$T/e3" "$T/ec14"

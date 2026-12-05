@@ -97,13 +97,14 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
       ]);
+      // Private secret is put BEFORE the public registry entry so an interrupted
+      // creation/repair never leaves a registry entry paired with an old/missing secret.
       expect(
-        r.log.indexOf(put) <
-          r.log.findIndex(
-            (l) =>
-              l === "stdin-len ADMIN_BROKER_KEY" ||
-              l.startsWith("stdin-len ADMIN_BROKER_KEY "),
-          ),
+        r.log.findIndex(
+          (l) =>
+            l === "stdin-len ADMIN_BROKER_KEY" ||
+            l.startsWith("stdin-len ADMIN_BROKER_KEY "),
+        ) < r.log.indexOf(put),
       ).toBe(true);
       // An Ed25519 pkcs8 (base64url) never shows.
       expect([r.out, r.err, ...r.log].join("\n")).not.toContain(
@@ -277,7 +278,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
       ]);
       expect(puts(r.log)).toEqual(["ADMIN_BROKER_KEY", "ADMIN_IDENTITIES"]);
     });
-    it("a failed ADMIN_BROKER_KEY put deletes the new entry, so the next run makes both again", () => {
+    it("a failed ADMIN_BROKER_KEY put leaves the registry entry absent, so the next run makes both again", () => {
       const { [`kv-${REG}-${KEY}`]: _, ...noEntry } = live;
       const s = setup({
         exists: brokers,
@@ -286,11 +287,8 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
       });
       const r = s.run("provisioning");
       expect(r.code).toBe(1);
-      expect(r.err).toContain(`${KEY} deleted, rerun to make both`);
-      expect(r.writes.map((w) => w.split(" ").slice(0, 3).join(" "))).toEqual([
-        `WRITE PUT /storage/kv/namespaces/${REG}/values/${KEY}`,
-        `WRITE DELETE /storage/kv/namespaces/${REG}/values/${KEY}`,
-      ]);
+      expect(r.err).toContain(`${KEY} left absent, rerun to make both`);
+      expect(r.writes).toEqual([]);
       rmSync(join(s.state, "fail-put-ADMIN_BROKER_KEY"));
       const again = s.run("provisioning");
       expect(again.code, again.err).toBe(0);

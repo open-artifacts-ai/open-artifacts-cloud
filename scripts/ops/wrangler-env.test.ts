@@ -8,6 +8,7 @@ import {
   alertPinProblems,
   committedBilling,
   committedConsumers,
+  committedMigrationTag,
   committedRateLimits,
   committedSignups,
   committedVars,
@@ -328,6 +329,73 @@ describe("docsPreviewInProd", () => {
     expect(
       readFileSync(join(root, ".github/hosted/prod.json"), "utf8"),
     ).not.toContain("DOCS_PREVIEW");
+  });
+});
+
+describe("committedMigrationTag", () => {
+  const withMigrations = (m: unknown) =>
+    JSON.stringify({
+      env: {
+        staging: { migrations: m },
+        prod: {},
+      },
+    });
+  it("is the last migration's tag, null when the block has none", () => {
+    const src = withMigrations([
+      { tag: "v1", new_sqlite_classes: ["A"] },
+      { tag: "v2", renamed_classes: [] },
+    ]);
+    expect(committedMigrationTag(src, "staging")).toBe("v2");
+    expect(committedMigrationTag(src, "prod")).toBeNull();
+    expect(committedMigrationTag(withMigrations([]), "staging")).toBeNull();
+  });
+  it("the real configs: only the provisioner has a Durable Object migration, v1 in both envs", () => {
+    const apps = [
+      "auth-broker",
+      "directory-broker",
+      "billing",
+      "inventory",
+      "provisioner",
+      "provisioning",
+      "dispatch",
+      "scheduler",
+    ];
+    for (const app of apps)
+      for (const env of ["staging", "prod"] as const)
+        expect(committedMigrationTag(cfg(app), env), `${app} ${env}`).toBe(
+          app === "provisioner" ? "v1" : null,
+        );
+  });
+  it("inherits top-level migrations when env.<env>.migrations is omitted, and lets env.<env>.migrations override it", () => {
+    const src = JSON.stringify({
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["A"] },
+        { tag: "v2", new_sqlite_classes: ["B"] },
+      ],
+      env: {
+        prod: {},
+        staging: { migrations: [{ tag: "v3", new_sqlite_classes: ["C"] }] },
+      },
+    });
+    expect(committedMigrationTag(src, "prod")).toBe("v2");
+    expect(committedMigrationTag(src, "staging")).toBe("v3");
+    const overriddenEmpty = JSON.stringify({
+      migrations: [{ tag: "v1", new_sqlite_classes: ["A"] }],
+      env: {
+        staging: { migrations: [] },
+        prod: {},
+      },
+    });
+    expect(committedMigrationTag(overriddenEmpty, "staging")).toBeNull();
+    expect(committedMigrationTag(overriddenEmpty, "prod")).toBe("v1");
+  });
+  it("refuses a migration with no tag", () => {
+    expect(() =>
+      committedMigrationTag(
+        withMigrations([{ new_classes: ["A"] }]),
+        "staging",
+      ),
+    ).toThrow(/tag/);
   });
 });
 
