@@ -175,6 +175,13 @@ ALLOW=(
   scripts/ops/deploy-env.sh
   scripts/ops/deploy-env.test.ts
   scripts/ops/migration-preflight.test.ts
+  # Cutover helpers and tests (cloud #729, PR 3).
+  scripts/ci/ci-green-at-sha.ts
+  scripts/ci/ci-green-at-sha.test.ts
+  scripts/ci/pin-only-step.ts
+  scripts/ci/pin-only-step.test.ts
+  scripts/ci/tag-redline-green.ts
+  scripts/ci/tag-redline-green.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }
@@ -236,15 +243,36 @@ done < "$plist"
 
 # Every listed path must still exist in CLOUD: at its own path or, for a hosted
 # workflow, under hosted-workflows/ or .github/workflows/. Deletions inside a
-# path stay CLOUD's call. Dropping a whole listed path is not. (cloud #642
-# deleted the replaced release workflows and scripts ahead of public's list;
-# that window closed when public#3653 pinned, so there is no allowlist any more.)
+# path stay CLOUD's call. Dropping a whole listed path is not, with one
+# exception: cloud #729 PR 3 deletes the replaced release scripts and tests here
+# before public's list drops their names at the next pin, so they are listed
+# below for exactly that window. Anything else that goes missing still fails,
+# and the list is emptied once the pin carries the shorter list.
+DELETED_PENDING_LIST=(
+  scripts/ci/hosted-release.test.ts
+  scripts/ci/require-newer.ts
+  scripts/ci/staging-first-gate.sh
+  scripts/ci/staging-first-gate.test.ts
+  scripts/ci/tag-passed-checks.sh
+  scripts/ci/tag-passed-checks.test.ts
+)
+deleted_ok() { # a listed path this repo deleted on purpose (#729 PR 3)
+  local q
+  for q in "${DELETED_PENDING_LIST[@]}"; do
+    [ "$1" = "$q" ] && return 0
+  done
+  return 1
+}
 missing=0
 for q in "${private[@]}"; do
   if [ -e "$PRIV/$q" ] || [ -L "$PRIV/$q" ]; then continue; fi
   if [[ "$q" == .github/workflows/* ]]; then
     wf="hosted-workflows/${q#.github/workflows/}"
     if [ -e "$PRIV/$wf" ] || [ -L "$PRIV/$wf" ]; then continue; fi
+  fi
+  if deleted_ok "$q"; then
+    echo "equivalence: note: $q was deleted here on purpose (cloud #729 PR 3); the list follows at the next pin" >&2
+    continue
   fi
   echo "equivalence: DIFF: listed path $q is gone from this repo (CLOUD must keep every listed path)" >&2
   missing=$((missing + 1))

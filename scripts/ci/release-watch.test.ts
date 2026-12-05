@@ -211,7 +211,9 @@ describe("pin-bump and pin-land runs", () => {
                 name: "land",
                 status: "completed",
                 conclusion: "failure",
-                steps: [{ name: "Land", status: "completed", conclusion: "failure" }],
+                steps: [
+                  { name: "Land", status: "completed", conclusion: "failure" },
+                ],
               },
             ],
           }),

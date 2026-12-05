@@ -13,8 +13,8 @@
 //
 // Usage: tag-redline-green.ts vX.Y.Z [--needs <result>]   (GH_TOKEN, GITHUB_REPOSITORY)
 import { spawnSync } from "node:child_process";
-import { type Exec, gh } from "./gh-retry.ts";
 import { reading } from "./gh-reading.ts";
+import { type Exec, gh } from "./gh-retry.ts";
 
 export type Job = {
   name?: unknown;
