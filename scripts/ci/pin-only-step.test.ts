@@ -57,11 +57,26 @@ describe("pinOnlyReading", () => {
         expect(got, `${String(status)}/${String(conclusion)}`).toBe(want);
       }
   });
-  it("names the job, and fails closed when a gated job has missing steps", () => {
+  it("names the job, and fails closed when a gated job has missing or empty steps or lacks the pin-only step", () => {
+    const setupOnly = [
+      { name: "Set up job", status: "completed", conclusion: "success" },
+    ];
     expect(
       pinOnlyReading([job({ status: "completed", conclusion: "success" })]),
     ).toEqual({ kind: "short", job: "lint" });
     expect(pinOnlyReading([{ name: "lint" }])).toEqual({
+      kind: "unknown",
+      job: "lint",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(pinOnlyReading([{ name: "lint", steps: [] }])).toEqual({
+      kind: "unknown",
+      job: "lint",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(pinOnlyReading([{ name: "lint", steps: setupOnly }])).toEqual({
       kind: "unknown",
       job: "lint",
       status: "missing",
@@ -73,10 +88,47 @@ describe("pinOnlyReading", () => {
       status: "missing",
       conclusion: "missing",
     });
+    expect(pinOnlyReading([{ name: "overlay (provisioning)" }])).toEqual({
+      kind: "unknown",
+      job: "overlay (provisioning)",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(
+      pinOnlyReading([{ name: "overlay (provisioning)", steps: [] }]),
+    ).toEqual({
+      kind: "unknown",
+      job: "overlay (provisioning)",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(
+      pinOnlyReading([{ name: "overlay (provisioning)", steps: setupOnly }]),
+    ).toEqual({
+      kind: "unknown",
+      job: "overlay (provisioning)",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(
+      pinOnlyReading([
+        {
+          name: "overlay (provisioning)",
+          steps: [
+            ...setupOnly,
+            {
+              name: PIN_ONLY_STEP,
+              status: "completed",
+              conclusion: "skipped",
+            },
+          ],
+        },
+        { name: "overlay", steps: setupOnly },
+      ]).kind,
+    ).toBe("full");
     expect(pinOnlyReading([{ name: "a" }, { name: "b", steps: [] }]).kind).toBe(
       "full",
     );
-    expect(pinOnlyReading([{ name: "lint", steps: [] }]).kind).toBe("full");
     expect(pinOnlyReading([]).kind).toBe("full");
   });
 });

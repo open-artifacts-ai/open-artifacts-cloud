@@ -172,6 +172,50 @@ describe("checkTagRedline", () => {
       run: 99,
     });
   });
+  it("never overrides a failed or pending release.yml run with a green legacy redline-staging.yml run", () => {
+    for (const jobs of [
+      [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "completed", "failure"),
+      ],
+      [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "in_progress", null),
+      ],
+    ]) {
+      const api: Api = {
+        ...base(jobs, [run(7)]),
+        [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+          workflow_runs: [legacyRun(99)],
+        },
+        [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+      };
+      const { exec, calls } = fake(api);
+      expect(checkTagRedline(exec, R, "v1.2.3").ok).toBe(false);
+      expect(calls.some((c) => c.includes("redline-staging.yml"))).toBe(false);
+    }
+  });
+  it("paginates legacy redline-staging.yml runs past page 1 for pre-cutover tags", () => {
+    const page1 = Array.from({ length: 100 }, (_, i) =>
+      legacyRun(1000 + i, { display_title: `redline-staging v0.0.${i}` }),
+    );
+    const api: Api = {
+      ...base([], []),
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs?event=workflow_dispatch&branch=main&per_page=100&page=1`]:
+        { total_count: 101, workflow_runs: page1 },
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs?event=workflow_dispatch&branch=main&per_page=100&page=2`]:
+        { total_count: 101, workflow_runs: [legacyRun(99)] },
+      [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+    };
+    const { exec, calls } = fake(api);
+    expect(checkTagRedline(exec, R, "v1.2.3")).toEqual({
+      ok: true,
+      run: 99,
+    });
+    expect(calls.some((c) => c.includes("page=2"))).toBe(true);
+  });
   it("refuses incomplete or mismatched legacy redline-staging.yml runs", () => {
     // Missing t19 in legacy run.
     const missingT19: Api = {

@@ -135,6 +135,9 @@ function checkRunJobs(
     : { ok: false, why: `run ${runId}: ${v.why}` };
 }
 
+const LEGACY_PER_PAGE = 100;
+const MAX_LEGACY_PAGES = 10;
+
 export function checkTagRedline(
   exec: Exec,
   repo: string,
@@ -146,6 +149,8 @@ export function checkTagRedline(
     const whys: string[] = [];
 
     // 1. release.yml: non-drill push or workflow_dispatch at the tag's commit.
+    let releaseLookupOk = false;
+    let nonDrillReleaseCount = 0;
     try {
       const runs = (
         json(
@@ -158,6 +163,7 @@ export function checkTagRedline(
       if (!Array.isArray(runs)) {
         whys.push("release.yml: unreadable run list");
       } else {
+        releaseLookupOk = true;
         const at = runs.filter(
           (r) =>
             (r.event === "push" || r.event === "workflow_dispatch") &&
@@ -165,6 +171,7 @@ export function checkTagRedline(
             r.display_title === "release" &&
             Number.isSafeInteger(r.id),
         );
+        nonDrillReleaseCount = at.length;
         if (at.length === 0) {
           whys.push(`no non-drill release.yml run at ${tag}'s commit ${sha}`);
         } else {
@@ -184,41 +191,50 @@ export function checkTagRedline(
       whys.push(`release.yml unreadable: ${(e as Error).message}`);
     }
 
-    // 2. Legacy recovery: pre-cutover tags staged under redline-staging.yml.
-    try {
-      const legacy = (
-        json(
-          gh(exec, [
-            "api",
-            `repos/${repo}/actions/workflows/redline-staging.yml/runs?event=workflow_dispatch&branch=main&per_page=100`,
-          ]),
-        ) as { workflow_runs?: WorkflowRun[] }
-      ).workflow_runs;
-      if (Array.isArray(legacy)) {
+    // 2. Legacy recovery: genuine pre-cutover tags (zero non-drill release.yml
+    //    runs at the tag's commit) staged under redline-staging.yml.
+    if (releaseLookupOk && nonDrillReleaseCount === 0) {
+      try {
         const title = `redline-staging ${tag}`;
-        const matching = legacy.filter(
-          (r) =>
-            r.event === "workflow_dispatch" &&
-            r.head_branch === "main" &&
-            r.display_title === title &&
-            reading(r.status, r.conclusion) === "success" &&
-            (r.head_repository === undefined ||
-              r.head_repository?.full_name === repo) &&
-            Number.isSafeInteger(r.id),
-        );
-        for (const r of matching) {
-          const v = checkRunJobs(
-            exec,
-            repo,
-            r.id as number,
-            REQUIRED_LEGACY_REDLINE_JOBS,
+        for (let page = 1; page <= MAX_LEGACY_PAGES; page++) {
+          const body = json(
+            gh(exec, [
+              "api",
+              `repos/${repo}/actions/workflows/redline-staging.yml/runs?event=workflow_dispatch&branch=main&per_page=${LEGACY_PER_PAGE}&page=${page}`,
+            ]),
+          ) as { total_count?: number; workflow_runs?: WorkflowRun[] };
+          const legacy = body.workflow_runs;
+          if (!Array.isArray(legacy)) break;
+          const matching = legacy.filter(
+            (r) =>
+              r.event === "workflow_dispatch" &&
+              r.head_branch === "main" &&
+              r.display_title === title &&
+              reading(r.status, r.conclusion) === "success" &&
+              (r.head_repository === undefined ||
+                r.head_repository?.full_name === repo) &&
+              Number.isSafeInteger(r.id),
           );
-          if (v.ok) return v;
-          whys.push(`legacy ${v.why}`);
+          for (const r of matching) {
+            const v = checkRunJobs(
+              exec,
+              repo,
+              r.id as number,
+              REQUIRED_LEGACY_REDLINE_JOBS,
+            );
+            if (v.ok) return v;
+            whys.push(`legacy ${v.why}`);
+          }
+          if (legacy.length < LEGACY_PER_PAGE) break;
+          if (
+            Number.isInteger(body.total_count) &&
+            page * LEGACY_PER_PAGE >= (body.total_count as number)
+          )
+            break;
         }
+      } catch {
+        // Legacy fallback is optional; keep release.yml's reason.
       }
-    } catch {
-      // Legacy fallback is optional; keep release.yml's reason.
     }
 
     return { ok: false, why: whys.join("; ") };

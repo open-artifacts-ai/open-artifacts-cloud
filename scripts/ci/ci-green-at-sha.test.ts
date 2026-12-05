@@ -234,13 +234,21 @@ describe("ciGreenAtSha", () => {
 
   describe("the run must be the full ci.yml, not the pin-only short path", () => {
     const withStep = (st: { status?: unknown; conclusion?: unknown }) =>
-      green().map((j, i) => ({
-        ...j,
-        steps: [
-          { name: "Set up job", status: "completed", conclusion: "success" },
-          ...(i === 0 ? [{ name: PIN_ONLY_STEP, ...st }] : []),
-        ],
-      }));
+      green().map((j) =>
+        j.name === "lint"
+          ? {
+              ...j,
+              steps: [
+                {
+                  name: "Set up job",
+                  status: "completed",
+                  conclusion: "success",
+                },
+                { name: PIN_ONLY_STEP, ...st },
+              ],
+            }
+          : j,
+      );
     it("passes when the pin-only step was skipped", () => {
       const jobs = withStep({ status: "completed", conclusion: "skipped" });
       expect(go({ runs: [run(1)], jobs: { 1: jobs } }).ok).toBe(true);

@@ -14,7 +14,8 @@ const isPinOnlyGatedJob = (name: unknown): boolean =>
   name === "overlay-typecheck" ||
   name === "overlay-shard" ||
   name === "e2e" ||
-  (typeof name === "string" && name.startsWith("e2e ("));
+  (typeof name === "string" &&
+    (name.startsWith("overlay (") || name.startsWith("e2e (")));
 
 export type PinOnlyJob = {
   name?: unknown;
@@ -38,8 +39,10 @@ export function pinOnlyReading(jobs: PinOnlyJob[]): PinOnly {
         };
       continue;
     }
+    let sawPinOnlyStep = false;
     for (const st of j.steps) {
       if (st.name !== PIN_ONLY_STEP) continue;
+      sawPinOnlyStep = true;
       const r = reading(st.status, st.conclusion);
       if (r === "skipped") continue;
       const job = String(j.name);
@@ -52,6 +55,13 @@ export function pinOnlyReading(jobs: PinOnlyJob[]): PinOnly {
         };
       return { kind: "short", job };
     }
+    if (!sawPinOnlyStep && isPinOnlyGatedJob(j.name))
+      return {
+        kind: "unknown",
+        job: String(j.name),
+        status: "missing",
+        conclusion: "missing",
+      };
   }
   return { kind: "full" };
 }
