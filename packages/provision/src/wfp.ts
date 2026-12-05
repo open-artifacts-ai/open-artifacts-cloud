@@ -105,7 +105,7 @@ import {
   registryKey,
   withDefaultVars,
 } from "./names.js";
-import { NON_ADDITIVE_MARK, nonAdditiveReason } from "./non-additive.js";
+import { isReviewedNonAdditive, nonAdditiveReason } from "./non-additive.js";
 import {
   canonicalJson,
   type DirectoryRevoke,
@@ -3848,10 +3848,7 @@ export class WfpProvisioner {
       const sql = new TextDecoder().decode(f.bytes);
       const why = nonAdditiveReason(sql, o.reviewedFleetMigration);
       if (!why) return [];
-      const header = /^(?:--[^\n]*(?:\n|$)|[ \t]*\n)*/.exec(sql)?.[0] ?? "";
-      const reviewed =
-        sql.split("\n", 1)[0] === NON_ADDITIVE_MARK &&
-        /^-- oa:verify[ \t]+\S/m.test(header);
+      const reviewed = isReviewedNonAdditive(sql);
       return [{ file: `${f.name} (${why})`, reviewed }];
     });
     if (held.length === 0) return null;

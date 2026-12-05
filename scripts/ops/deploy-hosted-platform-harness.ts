@@ -570,6 +570,10 @@ export const tree = (configs: Record<string, string>) => {
       join(t, "scripts/ops", f),
       readFileSync(join(root, "scripts/ops", f), "utf8"),
     );
+  write(
+    join(t, "packages/bundle/src/template.ts"),
+    readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+  );
   for (const [app, config] of Object.entries(configs))
     write(join(t, "apps", app, "wrangler.jsonc"), config);
   return join(t, "scripts/ops/deploy-hosted-platform.sh");

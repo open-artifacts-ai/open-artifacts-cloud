@@ -501,6 +501,10 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
             join(t, "scripts/ops", f),
             readFileSync(join(root, "scripts/ops", f), "utf8"),
           );
+        write(
+          join(t, "packages/bundle/src/template.ts"),
+          readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+        );
         write(join(t, "apps/provisioning/wrangler.jsonc"), config);
         const s = setup({ exists: brokers, files: live, secrets: liveSecrets });
         const r = s.sb.run(

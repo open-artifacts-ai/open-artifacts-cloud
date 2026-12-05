@@ -750,6 +750,10 @@ describe("deploy-hosted-platform.sh (targets)", () => {
           join(t, "scripts/ops", f),
           readFileSync(join(root, "scripts/ops", f), "utf8"),
         );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+      );
       write(join(t, "apps/inventory/wrangler.jsonc"), config);
       return join(t, "scripts/ops/deploy-hosted-platform.sh");
     };
