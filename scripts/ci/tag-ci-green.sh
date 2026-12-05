@@ -29,11 +29,27 @@
 # No waiting (cloud #729): a run that is missing, queued or still running is a
 # refusal at once; run the guard again when CI has finished.
 # Usage: scripts/ci/tag-ci-green.sh vX.Y.Z
+#        scripts/ci/tag-ci-green.sh --sha <cloud-sha> <public-sha>
 set -euo pipefail
 
-[ "$#" -eq 1 ] || { echo "usage: $0 vX.Y.Z" >&2; exit 2; }
-tag="$1"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z" >&2; exit 2; }
+mode=""
+tag=""
+sha=""
+psha=""
+if [ "$#" -eq 1 ]; then
+  mode=tag
+  tag="$1"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z" >&2; exit 2; }
+elif [ "$#" -eq 3 ] && [ "$1" = --sha ]; then
+  mode=sha
+  sha="$2"
+  psha="$3"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "cloud sha must be a full 40-char hex sha" >&2; exit 2; }
+  [[ "$psha" =~ ^[0-9a-f]{40}$ ]] || { echo "public sha must be a full 40-char hex sha" >&2; exit 2; }
+else
+  echo "usage: $0 vX.Y.Z | --sha <cloud-sha> <public-sha>" >&2
+  exit 2
+fi
 : "${GH_TOKEN:?GH_TOKEN is required}"
 : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 PUBLIC_REPO="${PUBLIC_REPO:-open-artifacts-ai/open-artifacts}"
@@ -100,17 +116,22 @@ check_green() {
   echo "CI guard: $label run $id is green on $s"
 }
 
-# The tag's commit, through the tag ref; an annotated tag is peeled to its commit.
-obj="$(api "ref of $tag" "$C/git/ref/tags/$tag" | jq -c '.object // empty')"
-for _ in 1 2 3; do
-  [ "$(jq -r '.type // empty' <<< "$obj")" = tag ] || break
-  obj="$(api "tag object of $tag" "$C/git/tags/$(jq -r '.sha // empty' <<< "$obj")" | jq -c '.object // empty')"
-done
-[ "$(jq -r '.type // empty' <<< "$obj")" = commit ] || fail "$tag: does not point at a commit"
-sha="$(jq -r '.sha // empty' <<< "$obj")"
-[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "commit of $tag: not found"
-cmp="$(api "$tag on main" "$C/compare/main...$sha" | jq -r '.status // empty')"
-case "$cmp" in identical | behind) ;; *) fail "$tag on main: $sha is not on main ($cmp)" ;; esac
+if [ "$mode" = tag ]; then
+  # The tag's commit, through the tag ref; an annotated tag is peeled to its commit.
+  obj="$(api "ref of $tag" "$C/git/ref/tags/$tag" | jq -c '.object // empty')"
+  for _ in 1 2 3; do
+    [ "$(jq -r '.type // empty' <<< "$obj")" = tag ] || break
+    obj="$(api "tag object of $tag" "$C/git/tags/$(jq -r '.sha // empty' <<< "$obj")" | jq -c '.object // empty')"
+  done
+  [ "$(jq -r '.type // empty' <<< "$obj")" = commit ] || fail "$tag: does not point at a commit"
+  sha="$(jq -r '.sha // empty' <<< "$obj")"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "commit of $tag: not found"
+  label="$tag"
+else
+  label="$sha"
+fi
+cmp="$(api "$label on main" "$C/compare/main...$sha" | jq -r '.status // empty')"
+case "$cmp" in identical | behind) ;; *) fail "$label on main: $sha is not on main ($cmp)" ;; esac
 
 here="$(dirname "${BASH_SOURCE[0]}")"
 # Exact sha only: not a tree-equal commit, not a subset of jobs, not a failed-only rerun.
@@ -118,13 +139,15 @@ cloud_out="$(node --experimental-strip-types --no-warnings "$here/ci-green-at-sh
   fail "cloud CI: $cloud_out"
 echo "CI guard: cloud CI: $cloud_out"
 
-# Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
-# at the tag's commit). Public has no push to main: its main commits are the
-# merge queue's commits, so a merge_group run (or a push run) at that sha counts.
-pin="$(gh api -X GET -H "Accept: application/vnd.github.raw+json" "$C/contents/PUBLIC_PIN?ref=$sha" 2> /dev/null)" || fail "PUBLIC_PIN at $sha: GitHub API error"
-psha="$(printf '%s\n' "$pin" | sed -n 's/^sha=//p')"
-[[ "$psha" =~ ^[0-9a-f]{40}$ ]] || fail "PUBLIC_PIN at $sha: no sha"
+if [ "$mode" = tag ]; then
+  # Public CI on the exact public commit this tag's code is built on (PUBLIC_PIN
+  # at the tag's commit). Public has no push to main: its main commits are the
+  # merge queue's commits, so a merge_group run (or a push run) at that sha counts.
+  pin="$(gh api -X GET -H "Accept: application/vnd.github.raw+json" "$C/contents/PUBLIC_PIN?ref=$sha" 2> /dev/null)" || fail "PUBLIC_PIN at $sha: GitHub API error"
+  psha="$(printf '%s\n' "$pin" | sed -n 's/^sha=//p')"
+  [[ "$psha" =~ ^[0-9a-f]{40}$ ]] || fail "PUBLIC_PIN at $sha: no sha"
+fi
 judge_run=0
 check_green "public CI" "$P" "$psha" "per_page=100" '["push","merge_group"]' "${PUBLIC_REQUIRED[@]}"
 
-echo "CI guard: $tag ($sha) passed cloud CI and public CI ($psha)"
+echo "CI guard: $label ($sha) passed cloud CI and public CI ($psha)"

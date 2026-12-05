@@ -467,6 +467,13 @@ describe("release-watch.yml", () => {
     );
   });
 
+  it("serializes concurrency by workflow name so concurrent failures cannot create duplicate issues", () => {
+    expect(wf.concurrency).toEqual({
+      group: "release-watch-${{ github.event.workflow_run.name }}",
+      "cancel-in-progress": false,
+    });
+  });
+
   it("reruns only failed jobs, only when the action is rerun", () => {
     const job = wf.jobs.rerun;
     expect(String(job.if)).toContain("== 'rerun'");

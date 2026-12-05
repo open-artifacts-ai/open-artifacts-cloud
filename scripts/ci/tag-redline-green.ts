@@ -2,9 +2,16 @@
 // tag has a green staging red-line. One check, two callers: the hand path
 // (deploy-hosted-platform.yml's gate job) and release.yml's prod job.
 //
-// Green means a release.yml push run whose head sha is the tag's commit, whose
-// `redline` job (or called `redline / *` jobs) all read as success through
-// reading(). A missing run, a missing job, a running, skipped, cancelled or
+// Green means either:
+//   1. a non-drill release.yml run (push or workflow_dispatch, display_title
+//      "release") whose head sha is the tag's commit and whose required called
+//      jobs (`redline / platform-tags`, `redline / t19`, `redline / redline`,
+//      plus any other `redline / *` job) all read as success through reading(); or
+//   2. for pre-cutover tags staged before release.yml existed, a completed
+//      successful legacy redline-staging.yml workflow_dispatch run on main
+//      whose display_title is `redline-staging <tag>` and whose required jobs
+//      (`platform-tags`, `t19`, `redline`) all read as success through reading().
+// A missing run, a missing job, a drill run, a running, skipped, cancelled or
 // unreadable job, or any API error is a refusal, never a pass. Nothing waits.
 //
 // Reading ANOTHER run's jobs is fine; a run must not read its own. release.yml's
@@ -23,20 +30,50 @@ export type Job = {
 };
 export type Verdict = { ok: true; run?: number } | { ok: false; why: string };
 
+export const REQUIRED_RELEASE_REDLINE_JOBS = [
+  "redline / platform-tags",
+  "redline / t19",
+  "redline / redline",
+] as const;
+
+export const REQUIRED_LEGACY_REDLINE_JOBS = [
+  "platform-tags",
+  "t19",
+  "redline",
+] as const;
+
 const isRedline = (n: unknown) =>
   typeof n === "string" && (n === "redline" || n.startsWith("redline / "));
 
-/** Pure: green only when there is a redline job and every one reads success. */
-export function redlineVerdict(jobs: Job[]): Verdict {
-  const rl = jobs.filter((j) => isRedline(j.name));
-  if (rl.length === 0) return { ok: false, why: "the run has no redline job" };
-  for (const j of rl) {
+/** Pure: green only when every required redline job (and any other redline job) reads success. */
+export function redlineVerdict(
+  jobs: Job[],
+  required: readonly string[] = REQUIRED_RELEASE_REDLINE_JOBS,
+): Verdict {
+  for (const name of required) {
+    const hit = jobs.filter((j) => j.name === name);
+    if (hit.length !== 1)
+      return {
+        ok: false,
+        why: `${name}: ${hit.length === 0 ? "missing" : "more than one"}`,
+      };
+    const j = hit[0] as Job;
     const r = reading(j.status, j.conclusion);
     if (r !== "success")
       return {
         ok: false,
-        why: `${String(j.name)} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`,
+        why: `${name} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`,
       };
+  }
+  for (const j of jobs) {
+    if (isRedline(j.name) && !required.includes(j.name as string)) {
+      const r = reading(j.status, j.conclusion);
+      if (r !== "success")
+        return {
+          ok: false,
+          why: `${String(j.name)} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`,
+        };
+    }
   }
   return { ok: true };
 }
@@ -44,6 +81,17 @@ export function redlineVerdict(jobs: Job[]): Verdict {
 const TAG = /^v\d+\.\d+\.\d+$/;
 const SHA = /^[0-9a-f]{40}$/;
 const json = (s: string): unknown => JSON.parse(s);
+
+type WorkflowRun = {
+  id?: number;
+  head_sha?: string;
+  head_branch?: string;
+  event?: string;
+  display_title?: string;
+  status?: unknown;
+  conclusion?: unknown;
+  head_repository?: { full_name?: string };
+};
 
 /** The tag's commit through its ref, peeling an annotated tag. Throws on any doubt. */
 function tagCommit(exec: Exec, repo: string, tag: string): string {
@@ -62,6 +110,31 @@ function tagCommit(exec: Exec, repo: string, tag: string): string {
   return o.sha as string;
 }
 
+function checkRunJobs(
+  exec: Exec,
+  repo: string,
+  runId: number,
+  required: readonly string[],
+): Verdict {
+  const body = json(
+    gh(exec, [
+      "api",
+      `repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
+    ]),
+  ) as { total_count?: number; jobs?: Job[] };
+  if (!Array.isArray(body.jobs))
+    return { ok: false, why: `run ${runId}: unreadable jobs` };
+  if (
+    Number.isInteger(body.total_count) &&
+    (body.total_count as number) > body.jobs.length
+  )
+    return { ok: false, why: `run ${runId}: jobs span more than one page` };
+  const v = redlineVerdict(body.jobs, required);
+  return v.ok
+    ? { ok: true, run: runId }
+    : { ok: false, why: `run ${runId}: ${v.why}` };
+}
+
 export function checkTagRedline(
   exec: Exec,
   repo: string,
@@ -70,44 +143,84 @@ export function checkTagRedline(
   if (!TAG.test(tag)) return { ok: false, why: "tag must be a stable vX.Y.Z" };
   try {
     const sha = tagCommit(exec, repo, tag);
-    const runs = (
-      json(
-        gh(exec, [
-          "api",
-          `repos/${repo}/actions/workflows/release.yml/runs?event=push&head_sha=${sha}&per_page=20`,
-        ]),
-      ) as {
-        workflow_runs?: { id?: number; head_sha?: string; event?: string }[];
-      }
-    ).workflow_runs;
-    if (!Array.isArray(runs)) return { ok: false, why: "unreadable run list" };
-    const at = runs.filter(
-      (r) =>
-        r.event === "push" && r.head_sha === sha && Number.isSafeInteger(r.id),
-    );
-    if (at.length === 0)
-      return {
-        ok: false,
-        why: `no release.yml push run at ${tag}'s commit ${sha}`,
-      };
     const whys: string[] = [];
-    for (const r of at) {
-      const jobs = (
+
+    // 1. release.yml: non-drill push or workflow_dispatch at the tag's commit.
+    try {
+      const runs = (
         json(
           gh(exec, [
             "api",
-            `repos/${repo}/actions/runs/${r.id}/jobs?filter=latest&per_page=100`,
+            `repos/${repo}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=20`,
           ]),
-        ) as { jobs?: Job[] }
-      ).jobs;
-      if (!Array.isArray(jobs)) {
-        whys.push(`run ${r.id}: unreadable jobs`);
-        continue;
+        ) as { workflow_runs?: WorkflowRun[] }
+      ).workflow_runs;
+      if (!Array.isArray(runs)) {
+        whys.push("release.yml: unreadable run list");
+      } else {
+        const at = runs.filter(
+          (r) =>
+            (r.event === "push" || r.event === "workflow_dispatch") &&
+            r.head_sha === sha &&
+            r.display_title === "release" &&
+            Number.isSafeInteger(r.id),
+        );
+        if (at.length === 0) {
+          whys.push(`no non-drill release.yml run at ${tag}'s commit ${sha}`);
+        } else {
+          for (const r of at) {
+            const v = checkRunJobs(
+              exec,
+              repo,
+              r.id as number,
+              REQUIRED_RELEASE_REDLINE_JOBS,
+            );
+            if (v.ok) return v;
+            whys.push(v.why);
+          }
+        }
       }
-      const v = redlineVerdict(jobs);
-      if (v.ok) return { ok: true, run: r.id };
-      whys.push(`run ${r.id}: ${v.why}`);
+    } catch (e) {
+      whys.push(`release.yml unreadable: ${(e as Error).message}`);
     }
+
+    // 2. Legacy recovery: pre-cutover tags staged under redline-staging.yml.
+    try {
+      const legacy = (
+        json(
+          gh(exec, [
+            "api",
+            `repos/${repo}/actions/workflows/redline-staging.yml/runs?event=workflow_dispatch&branch=main&per_page=100`,
+          ]),
+        ) as { workflow_runs?: WorkflowRun[] }
+      ).workflow_runs;
+      if (Array.isArray(legacy)) {
+        const title = `redline-staging ${tag}`;
+        const matching = legacy.filter(
+          (r) =>
+            r.event === "workflow_dispatch" &&
+            r.head_branch === "main" &&
+            r.display_title === title &&
+            reading(r.status, r.conclusion) === "success" &&
+            (r.head_repository === undefined ||
+              r.head_repository?.full_name === repo) &&
+            Number.isSafeInteger(r.id),
+        );
+        for (const r of matching) {
+          const v = checkRunJobs(
+            exec,
+            repo,
+            r.id as number,
+            REQUIRED_LEGACY_REDLINE_JOBS,
+          );
+          if (v.ok) return v;
+          whys.push(`legacy ${v.why}`);
+        }
+      }
+    } catch {
+      // Legacy fallback is optional; keep release.yml's reason.
+    }
+
     return { ok: false, why: whys.join("; ") };
   } catch (e) {
     return { ok: false, why: `unreadable: ${(e as Error).message}` };
@@ -144,9 +257,13 @@ export function main(
   }
   const v: Verdict =
     flag === "--needs"
-      ? redlineVerdict([
-          { name: "redline", status: "completed", conclusion: result },
-        ])
+      ? redlineVerdict(
+          REQUIRED_RELEASE_REDLINE_JOBS.map((name) => ({
+            name,
+            status: "completed",
+            conclusion: result,
+          })),
+        )
       : checkTagRedline(exec, repo, tag);
   if (v.ok) {
     console.log(

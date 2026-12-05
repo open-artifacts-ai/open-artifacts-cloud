@@ -420,6 +420,38 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       expect(needsOf(wf().jobs[j]), j).toContain("build");
   });
 
+  it("gates non-drill runs on both cloud CI at github.sha and public CI at PUBLIC_PIN before tagging or deploying", () => {
+    const b = wf().jobs.build;
+    const steps = stepsOf(b);
+    const ciGateIdx = steps.findIndex(
+      (s: Any) => s.name === "Cloud CI and public CI are green at this commit",
+    );
+    const setupNodeIdx = steps.findIndex((s: Any) =>
+      String(s.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    const pinIdx = steps.findIndex((s: Any) => s.id === "pin");
+    const appIdx = steps.findIndex((s: Any) => s.id === "app");
+    const tagIdx = steps.findIndex((s: Any) =>
+      String(s.name ?? "").includes("Create the tag"),
+    );
+    expect(ciGateIdx).toBeGreaterThan(pinIdx);
+    expect(ciGateIdx).toBeGreaterThan(setupNodeIdx);
+    expect(ciGateIdx).toBeLessThan(appIdx);
+    expect(ciGateIdx).toBeLessThan(tagIdx);
+    const gate = steps[ciGateIdx];
+    expect(gate.if).toBe("${{ !inputs.drill }}");
+    expect(gate.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
+      GITHUB_REPOSITORY: "${{ github.repository }}",
+      PUBLIC_REPO: "${{ env.PUBLIC_REPO }}",
+      SHA: "${{ github.sha }}",
+      PUB_SHA: "${{ steps.pin.outputs.public_sha }}",
+    });
+    expect(gate.run).toBe(
+      'bash private/scripts/ci/tag-ci-green.sh --sha "$SHA" "$PUB_SHA"',
+    );
+  });
+
   it("the prod deploy step always runs deploy-env.sh to its end", () => {
     const w = wf();
     const steps = stepsOf(w.jobs.prod).filter((s) =>

@@ -19,7 +19,7 @@ on:
     types: [completed]
 permissions: {}
 concurrency:
-  group: release-watch-${{ github.event.workflow_run.id }}
+  group: release-watch-${{ github.event.workflow_run.name }}
   cancel-in-progress: false
 jobs:
   decide:

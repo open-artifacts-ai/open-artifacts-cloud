@@ -57,7 +57,17 @@ f="$STATE/\${pre}$k.json"
 if [ -n "$q" ]; then jq -r "$q" "$f"; else cat "$f"; fi`;
 
 type State = Record<string, unknown>;
-const jobsOf = (names: string[], conclusion = "success") => ({
+type JobFixture = {
+  name: string;
+  status: string;
+  conclusion: string;
+  run_attempt: number;
+  started_at: string;
+  steps?: { name: string; status?: unknown; conclusion?: unknown }[];
+};
+type JobsFixture = { total_count: number; jobs: JobFixture[] };
+type GoodState = State & { jobs: JobsFixture };
+const jobsOf = (names: string[], conclusion = "success"): JobsFixture => ({
   total_count: names.length,
   jobs: names.map((name) => ({
     name,
@@ -65,6 +75,13 @@ const jobsOf = (names: string[], conclusion = "success") => ({
     conclusion,
     run_attempt: 1,
     started_at: "2026-11-15T00:01:00Z",
+    steps: [
+      {
+        name: "pin-only bot PR",
+        status: "completed",
+        conclusion: "skipped",
+      },
+    ],
   })),
 });
 const runOf = (id: number, sha: string, extra: object = {}) => ({
@@ -82,7 +99,7 @@ const runOf = (id: number, sha: string, extra: object = {}) => ({
     },
   ],
 });
-const good = (): State => ({
+const good = (): GoodState => ({
   ref: { object: { type: "commit", sha: SHA } },
   compare: { status: "identical" },
   runs: runOf(77, SHA),
@@ -298,6 +315,13 @@ describe("tag-ci-green.sh", () => {
         conclusion: "success",
         run_attempt: 2,
         started_at: "2026-11-15T02:00:30Z",
+        steps: [
+          {
+            name: "pin-only bot PR",
+            status: "completed",
+            conclusion: "skipped",
+          },
+        ],
       })),
     };
     expect(run(whole).code).toBe(0);
@@ -568,6 +592,49 @@ describe("tag-ci-green.sh", () => {
       expect(r.err).toContain("public CI run 77");
       expect(r.err).toContain("is in_progress, not finished");
       expect(waits(r)).toBe(0);
+    });
+  });
+
+  describe("--sha mode (used by release.yml before tagging)", () => {
+    const runSha = (state: State, args: string[]) => {
+      const sb = sandbox({ gh });
+      const dir = join(sb.dir, "state");
+      mkdirSync(dir);
+      for (const [k, v] of Object.entries(state))
+        if (v !== undefined)
+          writeFileSync(
+            join(dir, `${k}.json`),
+            typeof v === "string" ? v : JSON.stringify(v),
+          );
+      return sb.run(["bash", SCRIPT, ...args], {
+        env: {
+          STATE: dir,
+          GH_TOKEN: "gh-token-SHOULD-NEVER-APPEAR",
+          GITHUB_REPOSITORY: REPO,
+        },
+      });
+    };
+
+    it("passes without resolving a tag when both cloud CI and public CI are green", () => {
+      const s = good();
+      s.ref = undefined;
+      const r = runSha(s, ["--sha", SHA, PSHA]);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("passed cloud CI and public CI");
+    });
+
+    it("refuses when cloud CI or public CI is red, and exits 2 on bad sha", () => {
+      const noCloud = edit((s) => {
+        s.ref = undefined;
+        s.runs = { workflow_runs: [] };
+      });
+      expect(runSha(noCloud, ["--sha", SHA, PSHA]).code).toBe(1);
+      const noPub = edit((s) => {
+        s.ref = undefined;
+        s["pub-runs"] = { workflow_runs: [] };
+      });
+      expect(runSha(noPub, ["--sha", SHA, PSHA]).code).toBe(1);
+      expect(runSha(good(), ["--sha", "short", PSHA]).code).toBe(2);
     });
   });
 });

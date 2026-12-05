@@ -57,13 +57,26 @@ describe("pinOnlyReading", () => {
         expect(got, `${String(status)}/${String(conclusion)}`).toBe(want);
       }
   });
-  it("names the job, and is full with no such step or no steps", () => {
+  it("names the job, and fails closed when a gated job has missing steps", () => {
     expect(
       pinOnlyReading([job({ status: "completed", conclusion: "success" })]),
     ).toEqual({ kind: "short", job: "lint" });
+    expect(pinOnlyReading([{ name: "lint" }])).toEqual({
+      kind: "unknown",
+      job: "lint",
+      status: "missing",
+      conclusion: "missing",
+    });
+    expect(pinOnlyReading([{ name: "e2e (admin)" }])).toEqual({
+      kind: "unknown",
+      job: "e2e (admin)",
+      status: "missing",
+      conclusion: "missing",
+    });
     expect(pinOnlyReading([{ name: "a" }, { name: "b", steps: [] }]).kind).toBe(
       "full",
     );
+    expect(pinOnlyReading([{ name: "lint", steps: [] }]).kind).toBe("full");
     expect(pinOnlyReading([]).kind).toBe("full");
   });
 });

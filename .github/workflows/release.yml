@@ -146,6 +146,20 @@ jobs:
           got=$(jq -r '[.jobs[] | select(.name == "release-please")] | if length == 1 then (.[0].conclusion // "not completed") else "missing" end' <<< "$jobs")
           [ "$got" = success ] || { echo "::error::public job release-please: $got (run $run_id)"; exit 1; }
           echo "public $TAG ($PUB_SHA) is published, on main, and green (run $run_id)"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: private/.nvmrc
+      # Non-drill runs must prove BOTH full cloud CI at github.sha and public CI
+      # at the pinned public SHA before creating any tag, release, or deploy.
+      - name: Cloud CI and public CI are green at this commit
+        if: ${{ !inputs.drill }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+          SHA: ${{ github.sha }}
+          PUB_SHA: ${{ steps.pin.outputs.public_sha }}
+        run: bash private/scripts/ci/tag-ci-green.sh --sha "$SHA" "$PUB_SHA"
       - id: app
         if: ${{ !inputs.drill }}
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
@@ -224,9 +238,6 @@ jobs:
           TAG_SHA: ${{ steps.resolve.outputs.tag_sha }}
         run: |
           bash private/scripts/ci/drill-suite-check.sh "$REPO" "$TAG" "$TAG_SHA"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: private/.nvmrc
       - id: targets
         name: Resolve both target lists from this commit
         run: |

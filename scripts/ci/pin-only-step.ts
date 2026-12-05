@@ -7,6 +7,15 @@ import { reading } from "./gh-reading.ts";
 
 export const PIN_ONLY_STEP = "pin-only bot PR";
 
+/** Jobs in ci.yml that declare PIN_ONLY_STEP; missing steps on them cannot prove full CI. */
+const isPinOnlyGatedJob = (name: unknown): boolean =>
+  name === "lint" ||
+  name === "overlay-pin" ||
+  name === "overlay-typecheck" ||
+  name === "overlay-shard" ||
+  name === "e2e" ||
+  (typeof name === "string" && name.startsWith("e2e ("));
+
 export type PinOnlyJob = {
   name?: unknown;
   steps?: { name?: unknown; status?: unknown; conclusion?: unknown }[];
@@ -18,8 +27,18 @@ export type PinOnly =
 
 /** The first job whose pin-only step is not skipped decides; none means full. */
 export function pinOnlyReading(jobs: PinOnlyJob[]): PinOnly {
-  for (const j of jobs)
-    for (const st of j.steps ?? []) {
+  for (const j of jobs) {
+    if (!Array.isArray(j.steps)) {
+      if (isPinOnlyGatedJob(j.name))
+        return {
+          kind: "unknown",
+          job: String(j.name),
+          status: "missing",
+          conclusion: "missing",
+        };
+      continue;
+    }
+    for (const st of j.steps) {
       if (st.name !== PIN_ONLY_STEP) continue;
       const r = reading(st.status, st.conclusion);
       if (r === "skipped") continue;
@@ -33,5 +52,6 @@ export function pinOnlyReading(jobs: PinOnlyJob[]): PinOnly {
         };
       return { kind: "short", job };
     }
+  }
   return { kind: "full" };
 }

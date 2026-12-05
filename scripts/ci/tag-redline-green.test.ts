@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { Exec } from "./gh-retry.ts";
-import { checkTagRedline, main, redlineVerdict } from "./tag-redline-green.ts";
+import {
+  checkTagRedline,
+  main,
+  REQUIRED_LEGACY_REDLINE_JOBS,
+  REQUIRED_RELEASE_REDLINE_JOBS,
+  redlineVerdict,
+} from "./tag-redline-green.ts";
 
 // The staging-first protection (cloud #729): a prod deploy of a tag, by hand
-// or by the release run, refuses unless a release.yml push run at the tag's
-// commit has its `redline` job (or its called `redline / *` jobs) green.
+// or by the release run, refuses unless a non-drill release.yml run (push or
+// workflow_dispatch) at the tag's commit — or a legacy redline-staging.yml
+// workflow_dispatch run for that tag — has every required redline job green.
 // Every status goes through reading(): unknown or missing refuses.
 
 const SHA = "a".repeat(40);
@@ -17,35 +24,66 @@ const job = (
   status,
   conclusion,
 });
-const ok = (name = "redline") => job(name, "completed", "success");
+const ok = (name: string) => job(name, "completed", "success");
+const allRelease = () => REQUIRED_RELEASE_REDLINE_JOBS.map((n) => ok(n));
+const allLegacy = () => REQUIRED_LEGACY_REDLINE_JOBS.map((n) => ok(n));
 
 describe("redlineVerdict", () => {
-  it("is green only when every redline job read success", () => {
+  it("is green only when all required redline jobs read success", () => {
     expect(
-      redlineVerdict([job("build", "completed", "failure"), ok()]).ok,
+      redlineVerdict([job("build", "completed", "failure"), ...allRelease()])
+        .ok,
     ).toBe(true);
-    expect(redlineVerdict([ok("redline / a"), ok("redline / b")]).ok).toBe(
+    expect(redlineVerdict(allLegacy(), REQUIRED_LEGACY_REDLINE_JOBS).ok).toBe(
       true,
     );
   });
-  it("refuses a failed, skipped, running or unreadable redline job", () => {
-    for (const j of [
-      job("redline", "completed", "failure"),
-      job("redline", "completed", "cancelled"),
-      job("redline", "completed", "skipped"),
-      job("redline", "in_progress", null),
-      job("redline", "queued", null),
-      job("redline", "completed", null),
-      job("redline", null, null),
-      job("redline", "completed", "neutral"),
-    ])
-      expect(redlineVerdict([j]).ok, JSON.stringify(j)).toBe(false);
+  it("fails closed when any required job (platform-tags, t19, or redline) is missing", () => {
+    // Only platform-tags present while t19 and redline are absent.
+    expect(redlineVerdict([ok("redline / platform-tags")]).ok).toBe(false);
+    // Missing t19.
+    expect(
+      redlineVerdict([ok("redline / platform-tags"), ok("redline / redline")])
+        .ok,
+    ).toBe(false);
+    // Missing redline.
+    expect(
+      redlineVerdict([ok("redline / platform-tags"), ok("redline / t19")]).ok,
+    ).toBe(false);
+    // Missing platform-tags.
+    expect(
+      redlineVerdict([ok("redline / t19"), ok("redline / redline")]).ok,
+    ).toBe(false);
+    // Duplicated required job.
+    expect(redlineVerdict([...allRelease(), ok("redline / redline")]).ok).toBe(
+      false,
+    );
   });
-  it("refuses when one called job is not green", () => {
+  it("refuses a failed, skipped, running or unreadable required redline job", () => {
+    for (const bad of [
+      job("redline / redline", "completed", "failure"),
+      job("redline / redline", "completed", "cancelled"),
+      job("redline / redline", "completed", "skipped"),
+      job("redline / redline", "in_progress", null),
+      job("redline / redline", "queued", null),
+      job("redline / redline", "completed", null),
+      job("redline / redline", null, null),
+      job("redline / redline", "completed", "neutral"),
+    ])
+      expect(
+        redlineVerdict([
+          ok("redline / platform-tags"),
+          ok("redline / t19"),
+          bad,
+        ]).ok,
+        JSON.stringify(bad),
+      ).toBe(false);
+  });
+  it("refuses when an extra redline job is not green", () => {
     expect(
       redlineVerdict([
-        ok("redline / a"),
-        job("redline / b", "completed", "failure"),
+        ...allRelease(),
+        job("redline / extra", "completed", "failure"),
       ]).ok,
     ).toBe(false);
   });
@@ -80,6 +118,17 @@ const run = (id: number, o: Record<string, unknown> = {}) => ({
   id,
   head_sha: SHA,
   event: "push",
+  display_title: "release",
+  ...o,
+});
+const legacyRun = (id: number, o: Record<string, unknown> = {}) => ({
+  id,
+  event: "workflow_dispatch",
+  head_branch: "main",
+  display_title: "redline-staging v1.2.3",
+  status: "completed",
+  conclusion: "success",
+  head_repository: { full_name: R },
   ...o,
 });
 const base = (jobs: unknown, runs: unknown = [run(7)]): Api => ({
@@ -89,12 +138,76 @@ const base = (jobs: unknown, runs: unknown = [run(7)]): Api => ({
 });
 
 describe("checkTagRedline", () => {
-  it("passes for a push run at the tag's commit with a green redline", () => {
-    const { exec } = fake(base([ok()]));
+  it("passes for a push run at the tag's commit with all required redline jobs green", () => {
+    const { exec } = fake(base(allRelease()));
     expect(checkTagRedline(exec, R, "v1.2.3")).toEqual({ ok: true, run: 7 });
   });
+  it("passes for a non-drill workflow_dispatch release.yml run at the tag's commit", () => {
+    const { exec } = fake(
+      base(allRelease(), [run(7, { event: "workflow_dispatch" })]),
+    );
+    expect(checkTagRedline(exec, R, "v1.2.3")).toEqual({ ok: true, run: 7 });
+  });
+  it("rejects a drill release.yml run even when all redline jobs are green", () => {
+    const { exec } = fake(
+      base(allRelease(), [
+        run(7, {
+          event: "workflow_dispatch",
+          display_title: "release (drill)",
+        }),
+      ]),
+    );
+    expect(checkTagRedline(exec, R, "v1.2.3").ok).toBe(false);
+  });
+  it("accepts legacy redline-staging.yml recovery for pre-cutover tags", () => {
+    const api: Api = {
+      ...base([], []),
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+        workflow_runs: [legacyRun(99)],
+      },
+      [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+    };
+    expect(checkTagRedline(fake(api).exec, R, "v1.2.3")).toEqual({
+      ok: true,
+      run: 99,
+    });
+  });
+  it("refuses incomplete or mismatched legacy redline-staging.yml runs", () => {
+    // Missing t19 in legacy run.
+    const missingT19: Api = {
+      ...base([], []),
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+        workflow_runs: [legacyRun(99)],
+      },
+      [`repos/${R}/actions/runs/99/jobs`]: {
+        jobs: [ok("platform-tags"), ok("redline")],
+      },
+    };
+    expect(checkTagRedline(fake(missingT19).exec, R, "v1.2.3").ok).toBe(false);
+
+    // Wrong tag title, non-main branch, or failed conclusion in legacy run.
+    for (const bad of [
+      { display_title: "redline-staging v1.2.4" },
+      { head_branch: "feature" },
+      { event: "schedule" },
+      { conclusion: "failure" },
+      { head_repository: { full_name: "other/repo" } },
+    ]) {
+      const api: Api = {
+        ...base([], []),
+        [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+          workflow_runs: [legacyRun(99, bad)],
+        },
+        [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+      };
+      expect(
+        checkTagRedline(fake(api).exec, R, "v1.2.3").ok,
+        JSON.stringify(bad),
+      ).toBe(false);
+    }
+  });
   it("peels an annotated tag to its commit", () => {
-    const api = base([ok()]);
+    const api = base(allRelease());
     api[`repos/${R}/git/ref/tags/v1.2.3`] = {
       object: { type: "tag", sha: "b".repeat(40) },
     };
@@ -103,27 +216,43 @@ describe("checkTagRedline", () => {
     };
     expect(checkTagRedline(fake(api).exec, R, "v1.2.3").ok).toBe(true);
   });
-  it("refuses a tag whose redline did not read green", () => {
-    for (const j of [
-      job("redline", "completed", "failure"),
-      job("redline", "in_progress", null),
-      job("redline", "completed", null),
+  it("refuses a tag whose redline did not read green or is incomplete", () => {
+    for (const jobs of [
+      [ok("redline / platform-tags")],
+      [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "completed", "failure"),
+      ],
+      [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "in_progress", null),
+      ],
+      [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "completed", null),
+      ],
     ])
-      expect(checkTagRedline(fake(base([j])).exec, R, "v1.2.3").ok).toBe(false);
+      expect(checkTagRedline(fake(base(jobs)).exec, R, "v1.2.3").ok).toBe(
+        false,
+      );
   });
-  it("refuses when no release.yml push run is at the tag's commit", () => {
+  it("refuses when no non-drill release.yml run is at the tag's commit", () => {
     for (const runs of [
       [],
       [run(7, { head_sha: "c".repeat(40) })],
-      [run(7, { event: "workflow_dispatch" })],
+      [run(7, { event: "pull_request" })],
+      [run(7, { display_title: "release (drill)" })],
     ])
       expect(
-        checkTagRedline(fake(base([ok()], runs)).exec, R, "v1.2.3").ok,
+        checkTagRedline(fake(base(allRelease(), runs)).exec, R, "v1.2.3").ok,
       ).toBe(false);
   });
   it("refuses on any API error or unparsable answer", () => {
     expect(checkTagRedline(fake({}).exec, R, "v1.2.3").ok).toBe(false);
-    const bad = base([ok()]);
+    const bad = base(allRelease());
     bad[`repos/${R}/actions/runs/7/jobs`] = "not json";
     expect(checkTagRedline(fake(bad).exec, R, "v1.2.3").ok).toBe(false);
     const noJobs = base(undefined);
@@ -131,9 +260,13 @@ describe("checkTagRedline", () => {
     expect(checkTagRedline(fake(noJobs).exec, R, "v1.2.3").ok).toBe(false);
   });
   it("passes when any run at the commit is green (a rerun after a red one)", () => {
-    const api = base([ok()], [run(8), run(7)]);
+    const api = base(allRelease(), [run(8), run(7)]);
     api[`repos/${R}/actions/runs/8/jobs`] = {
-      jobs: [job("redline", "completed", "failure")],
+      jobs: [
+        ok("redline / platform-tags"),
+        ok("redline / t19"),
+        job("redline / redline", "completed", "failure"),
+      ],
     };
     expect(checkTagRedline(fake(api).exec, R, "v1.2.3")).toEqual({
       ok: true,
@@ -141,9 +274,9 @@ describe("checkTagRedline", () => {
     });
   });
   it("rejects a tag that is not a stable vX.Y.Z", () => {
-    expect(checkTagRedline(fake(base([ok()])).exec, R, "v1.2.3-rc1").ok).toBe(
-      false,
-    );
+    expect(
+      checkTagRedline(fake(base(allRelease())).exec, R, "v1.2.3-rc1").ok,
+    ).toBe(false);
   });
 });
 
@@ -156,11 +289,17 @@ describe("main", () => {
       expect(main(["v1.2.3", "--needs", r], exec, R), r).toBe(1);
   });
   it("without --needs it reads the tag's run", () => {
-    expect(main(["v1.2.3"], fake(base([ok()])).exec, R)).toBe(0);
+    expect(main(["v1.2.3"], fake(base(allRelease())).exec, R)).toBe(0);
     expect(
       main(
         ["v1.2.3"],
-        fake(base([job("redline", "completed", "failure")])).exec,
+        fake(
+          base([
+            ok("redline / platform-tags"),
+            ok("redline / t19"),
+            job("redline / redline", "completed", "failure"),
+          ]),
+        ).exec,
         R,
       ),
     ).toBe(1);

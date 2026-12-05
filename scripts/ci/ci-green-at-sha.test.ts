@@ -23,6 +23,10 @@ const job = (
   conclusion,
   run_attempt: 1,
   started_at: "2026-12-04T00:01:00Z",
+  steps: [
+    { name: "Set up job", status: "completed", conclusion: "success" },
+    { name: PIN_ONLY_STEP, status: "completed", conclusion: "skipped" },
+  ],
 });
 const green = () => REQ.map((n) => job(n));
 const run = (id: number, o: Record<string, unknown> = {}) => ({
@@ -262,6 +266,14 @@ describe("ciGreenAtSha", () => {
           go({ runs: [run(1)], jobs: { 1: withStep(st) } }).ok,
           JSON.stringify(st),
         ).toBe(false);
+    });
+    it("refuses when lint has missing steps data", () => {
+      const jobs = green().map((j) =>
+        j.name === "lint" ? { ...j, steps: undefined } : j,
+      );
+      const r = go({ runs: [run(1)], jobs: { 1: jobs } });
+      expect(r.ok).toBe(false);
+      expect(JSON.stringify(r)).toContain("lint");
     });
     it("a pin-only run does not veto a later full green one", () => {
       const w: World = {
