@@ -1,7 +1,11 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { NON_ADDITIVE_MARK, nonAdditiveReason } from "../src/non-additive.ts";
+import {
+  isReviewedNonAdditive,
+  NON_ADDITIVE_MARK,
+  nonAdditiveReason,
+} from "../src/non-additive.ts";
 
 describe("nonAdditiveReason", () => {
   it("additive SQL passes", () => {
@@ -222,42 +226,59 @@ describe("nonAdditiveReason", () => {
       expect(nonAdditiveReason(sql)).toBe("unreadable");
   });
 
-  it("every shipped migration: only 0017, 0053 and 0068 are held", () => {
+  it("reviewed rule: -- oa:non-additive + -- oa:verify passes, unmarked or incomplete fails", () => {
+    const reviewed = `${NON_ADDITIVE_MARK}\n-- oa:verify count(*) unchanged before and after\nALTER TABLE a DROP COLUMN b;`;
+    expect(nonAdditiveReason(reviewed)).toBe("marker");
+    expect(isReviewedNonAdditive(reviewed)).toBe(true);
+
+    // Unmarked non-additive SQL is held and NOT reviewed.
+    for (const sql of [
+      "DROP TABLE a;",
+      "ALTER TABLE a DROP COLUMN b;",
+      "DELETE FROM a;",
+      "-- oa:verify looks good\nDROP TABLE a;",
+    ]) {
+      expect(nonAdditiveReason(sql), sql).not.toBeNull();
+      expect(isReviewedNonAdditive(sql), sql).toBe(false);
+    }
+
+    // Marker without a non-empty oa:verify in the leading comment header is NOT reviewed.
+    for (const sql of [
+      `${NON_ADDITIVE_MARK}\nDROP TABLE a;`,
+      `${NON_ADDITIVE_MARK}\n-- oa:verify   \nDROP TABLE a;`,
+      `${NON_ADDITIVE_MARK}\nDROP TABLE a;\n-- oa:verify too late`,
+      `-- comment first\n${NON_ADDITIVE_MARK}\n-- oa:verify check\nDROP TABLE a;`,
+    ]) {
+      expect(isReviewedNonAdditive(sql), sql).toBe(false);
+    }
+  });
+
+  it("every shipped migration: reviewed ones pass by rule; only legacy 0017 and 0053 are unreviewed", () => {
     const dir = join(import.meta.dirname, "../../../apps/server/migrations");
     const files = readdirSync(dir).filter((f) => f.endsWith(".sql"));
-    const held = files.filter((f) =>
-      nonAdditiveReason(readFileSync(join(dir, f), "utf8")),
-    );
+    const unreviewedHeld: string[] = [];
+    for (const f of files) {
+      const sql = readFileSync(join(dir, f), "utf8");
+      if (!nonAdditiveReason(sql)) continue;
+      // Reviewed non-additive migrations (-- oa:non-additive on line 1 plus
+      // -- oa:verify in the leading comment header, matching wfp.ts
+      // migrationHold) pass automatically without needing a cloud port PR.
+      if (isReviewedNonAdditive(sql)) continue;
+      unreviewedHeld.push(f);
+    }
+    // 0017 (legacy) carries -- oa:non-additive without -- oa:verify.
     // 0053 (public #3026, from v0.253.1) is held on purpose: its DELETE has a
     // top-level OR, so it can't be shown to narrow. It stays held until Leo
     // decides how installs cross it:
     // https://artifacts.leourbina.com/a/28NbnvQaK2DSXSnJ#thread-f1YEJwHSHHf9rY3q
     // Before v0.253.1 the file isn't there, so it isn't expected; any other
-    // held file still fails.
-    //
-    // 0068 (public #3024 step 8, from v0.316.0) is held. A fleet upgrade
-    // crosses it only via the reviewed marker plus oa:verify, with a D1
-    // bookmark taken first (wfp.ts migrationHold). Leo picked the drop on
-    // 2026-12-03. Same rule: absent before v0.316.0, so not expected there.
+    // unreviewed held file still fails loudly.
     const expected = ["0017_image_format.sql"];
     if (files.includes("0053_account_push.sql")) {
       expected.push("0053_account_push.sql");
       const sql = readFileSync(join(dir, "0053_account_push.sql"), "utf8");
       expect(nonAdditiveReason(sql)).toBe("delete_all");
     }
-    if (files.includes("0068_drop_old_notification_columns.sql")) {
-      expected.push("0068_drop_old_notification_columns.sql");
-      const sql = readFileSync(
-        join(dir, "0068_drop_old_notification_columns.sql"),
-        "utf8",
-      );
-      expect(nonAdditiveReason(sql)).toBe("marker");
-      // Qualifies for the reviewed fleet path as wfp.ts migrationHold
-      // defines it: marker on the first line, oa:verify in the header.
-      const header = /^(?:--[^\n]*(?:\n|$)|[ \t]*\n)*/.exec(sql)?.[0] ?? "";
-      expect(sql.split("\n", 1)[0]).toBe(NON_ADDITIVE_MARK);
-      expect(header).toMatch(/^-- oa:verify[ \t]+\S/m);
-    }
-    expect(held).toEqual(expected);
+    expect(unreviewedHeld).toEqual(expected);
   });
 });

@@ -857,5 +857,145 @@ check "N5: provision holds the real-build test" \
 check "N5: the provision package's test script runs vitest" \
   grep -Eq '"test": ".*vitest run' "$HERE/../packages/provision/package.json"
 
+# Naming guard: every new cloud file under .github/workflows/ or scripts/ci/
+# must start with cloud- or hosted- so it can never collide with a public path
+# in the overlay. Pre-guard legacy filenames are explicitly allowlisted below;
+# do not add new entries — prefix new files with cloud- or hosted- instead.
+check_cloud_naming() { # repo-root
+  local root=$1 dir f base rel bad=0
+  for dir in .github/workflows scripts/ci; do
+    [ -d "$root/$dir" ] || continue
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      base=$(basename "$f")
+      case "$base" in
+        cloud-*|hosted-*) continue ;;
+      esac
+      rel="$dir/$base"
+      case "$rel" in
+        .github/workflows/cf-logs.yml|\
+        .github/workflows/ci.yml|\
+        .github/workflows/deploy-hosted-platform.yml|\
+        .github/workflows/pin-bump.yml|\
+        .github/workflows/pin-land.yml|\
+        .github/workflows/prod-inspect.yml|\
+        .github/workflows/prodclean-monitor.yml|\
+        .github/workflows/provapi-staging-spikes.yml|\
+        .github/workflows/redline-nightly.yml|\
+        .github/workflows/redline-retry.yml|\
+        .github/workflows/redline-staging.yml|\
+        .github/workflows/release-retry.yml|\
+        .github/workflows/release-watch.yml|\
+        .github/workflows/release.yml|\
+        .github/workflows/staging-member-clock.yml|\
+        .github/workflows/staging-portal-config.yml|\
+        .github/workflows/staging-solo-clock.yml|\
+        .github/workflows/staging-stripe-prices.yml|\
+        .github/workflows/staging-team-proof.yml|\
+        .github/workflows/staging-test-admin.yml|\
+        .github/workflows/staging-test-install.yml|\
+        .github/workflows/staging-test-member.yml|\
+        .github/workflows/t19-dry-run.yml|\
+        .github/workflows/token-ping-prod.yml|\
+        .github/workflows/token-ping.yml|\
+        scripts/ci/assemble-release.mjs|\
+        scripts/ci/attach-release.sh|\
+        scripts/ci/attach-release.test.ts|\
+        scripts/ci/build-hosted-release.ts|\
+        scripts/ci/bus-pin-build.test.ts|\
+        scripts/ci/bus-pin-build.ts|\
+        scripts/ci/cf-logs-workflow.test.ts|\
+        scripts/ci/check-hosted-owned-vars.test.ts|\
+        scripts/ci/check-hosted-owned-vars.ts|\
+        scripts/ci/check-hosted-release.ts|\
+        scripts/ci/ci-pin-once-workflow.test.ts|\
+        scripts/ci/deploy-from-tag.test.ts|\
+        scripts/ci/deploy-hosted-platform-workflow.test.ts|\
+        scripts/ci/deploy-token-expiry.sh|\
+        scripts/ci/deploy-token-expiry.test.ts|\
+        scripts/ci/deploy-token-identity.sh|\
+        scripts/ci/deploy-token-identity.test.ts|\
+        scripts/ci/do-orphans.sh|\
+        scripts/ci/do-orphans.test.ts|\
+        scripts/ci/drill-suite-check.sh|\
+        scripts/ci/drill-suite-check.test.ts|\
+        scripts/ci/fleet-wake-capable.sh|\
+        scripts/ci/fleet-wake-capable.test.ts|\
+        scripts/ci/fleet-wake.sh|\
+        scripts/ci/fleet-wake.test.ts|\
+        scripts/ci/gh-reading.test.ts|\
+        scripts/ci/gh-reading.ts|\
+        scripts/ci/gh-retry.test.ts|\
+        scripts/ci/gh-retry.ts|\
+        scripts/ci/owner-email-guard-hosted.test.ts|\
+        scripts/ci/pin-bump.test.ts|\
+        scripts/ci/pin-bump.ts|\
+        scripts/ci/pin-only.test.ts|\
+        scripts/ci/pin-only.ts|\
+        scripts/ci/platform-tags.sh|\
+        scripts/ci/platform-tags.test.ts|\
+        scripts/ci/prod-inspect-workflow.test.ts|\
+        scripts/ci/prod-inspect.sh|\
+        scripts/ci/prod-inspect.test.ts|\
+        scripts/ci/provapi-spikes.sh|\
+        scripts/ci/provapi-spikes.test.ts|\
+        scripts/ci/provapi-token-verify.sh|\
+        scripts/ci/recall-absent-guard.sh|\
+        scripts/ci/recall-absent-guard.test.ts|\
+        scripts/ci/redline-nightly.test.ts|\
+        scripts/ci/redline-nightly.ts|\
+        scripts/ci/redline-retry.test.ts|\
+        scripts/ci/redline-staging.test.ts|\
+        scripts/ci/release-app-environment.test.ts|\
+        scripts/ci/release-artifact.mjs|\
+        scripts/ci/release-gate.test.ts|\
+        scripts/ci/release-gate.ts|\
+        scripts/ci/release-pubkeys.mjs|\
+        scripts/ci/release-retry.test.ts|\
+        scripts/ci/release-watch.test.ts|\
+        scripts/ci/release-watch.ts|\
+        scripts/ci/release-workflow.test.ts|\
+        scripts/ci/require-newer.ts|\
+        scripts/ci/sign-floor.mjs|\
+        scripts/ci/sign-release.mjs|\
+        scripts/ci/staging-first-gate.sh|\
+        scripts/ci/staging-first-gate.test.ts|\
+        scripts/ci/strict-signature-call-sites.test.ts|\
+        scripts/ci/tag-ci-green.sh|\
+        scripts/ci/tag-ci-green.test.ts|\
+        scripts/ci/tag-passed-checks.sh|\
+        scripts/ci/tag-passed-checks.test.ts|\
+        scripts/ci/token-ping.sh|\
+        scripts/ci/token-ping.test.ts|\
+        scripts/ci/turnstile-domains.sh|\
+        scripts/ci/turnstile-domains.test.ts|\
+        scripts/ci/worker-tag.sh)
+          continue ;;
+        *)
+          echo "naming guard: $rel must start with cloud- or hosted- (prevents overlay path collisions with public)" >&2
+          bad=1 ;;
+      esac
+    done < <(find "$root/$dir" -maxdepth 1 -type f | LC_ALL=C sort)
+  done
+  return "$bad"
+}
+
+check "naming guard: every cloud file in .github/workflows/ and scripts/ci/ is cloud-/hosted- or allowlisted" \
+  check_cloud_naming "$HERE/.."
+
+mkdir -p "$T/ng/.github/workflows" "$T/ng/scripts/ci"
+: > "$T/ng/.github/workflows/hosted-new.yml"
+: > "$T/ng/scripts/ci/cloud-new.ts"
+expect_exit "naming guard accepts new cloud- and hosted- files" 0 check_cloud_naming "$T/ng"
+: > "$T/ng/scripts/ci/new-collision.ts"
+expect_exit "naming guard rejects a new unprefixed file in scripts/ci/" 1 check_cloud_naming "$T/ng"
+check "naming guard names the offending scripts/ci/ file" \
+  grep -q 'naming guard: scripts/ci/new-collision.ts must start with cloud- or hosted-' "$T/out"
+rm "$T/ng/scripts/ci/new-collision.ts"
+: > "$T/ng/.github/workflows/new-collision.yml"
+expect_exit "naming guard rejects a new unprefixed file in .github/workflows/" 1 check_cloud_naming "$T/ng"
+check "naming guard names the offending .github/workflows/ file" \
+  grep -q 'naming guard: .github/workflows/new-collision.yml must start with cloud- or hosted-' "$T/out"
+
 echo "overlay tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

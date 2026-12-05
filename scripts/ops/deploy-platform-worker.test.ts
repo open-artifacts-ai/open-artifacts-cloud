@@ -43,6 +43,10 @@ const mirror = (app: string | undefined) => {
     "check-migration-lock.mjs",
   ])
     cpSync(join(root, "scripts/ops", f), join(t, "scripts/ops", f));
+  cpSync(
+    join(root, "packages/bundle/src/template.ts"),
+    join(t, "packages/bundle/src/template.ts"),
+  );
   if (app && /^[a-z-]+$/.test(app) && existsSync(join(root, "apps", app)))
     cpSync(join(root, "apps", app), join(t, "apps", app), {
       recursive: true,
@@ -230,6 +234,10 @@ describe("deploy-platform-worker.sh", () => {
           join(t, "scripts/ops", f),
           readFileSync(join(root, "scripts/ops", f), "utf8"),
         );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+      );
       write(join(t, "apps/auth-broker/wrangler.jsonc"), config);
       if (hosted !== undefined)
         write(join(t, ".github/hosted/prod.json"), hosted);
@@ -299,6 +307,10 @@ describe("deploy-platform-worker.sh", () => {
           join(t, "scripts/ops", f),
           readFileSync(join(root, "scripts/ops", f), "utf8"),
         );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+      );
       write(join(t, "apps/scheduler/wrangler.jsonc"), config);
       return join(t, "scripts/ops/deploy-platform-worker.sh");
     };
@@ -592,6 +604,10 @@ describe("deploy-platform-worker.sh", () => {
           join(t, "scripts/ops", f),
           readFileSync(join(root, "scripts/ops", f), "utf8"),
         );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+      );
       write(join(t, `apps/${app}/wrangler.jsonc`), config);
       return join(t, "scripts/ops/deploy-platform-worker.sh");
     };
@@ -909,6 +925,10 @@ describe("deploy-platform-worker.sh", () => {
         join(t, "scripts/ops/wrangler-env.ts"),
         readFileSync(join(root, "scripts/ops/wrangler-env.ts"), "utf8"),
       );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+      );
       write(join(t, "apps/provisioning/wrangler.jsonc"), config);
       if (assets)
         write(
@@ -1092,6 +1112,10 @@ describe("deploy-platform-worker.sh", () => {
       write(
         join(t, "scripts/ops/wrangler-env.ts"),
         readFileSync(join(root, "scripts/ops/wrangler-env.ts"), "utf8"),
+      );
+      write(
+        join(t, "packages/bundle/src/template.ts"),
+        readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
       );
       write(join(t, "apps/inventory/wrangler.jsonc"), config);
       return join(t, "scripts/ops/deploy-platform-worker.sh");

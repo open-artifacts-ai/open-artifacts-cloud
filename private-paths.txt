@@ -1,5 +1,5 @@
 # Paths that belong to this repo (#1056). Written by scripts/sync-from-public.sh
-# from public's scripts/ci/private-paths.txt at 662f977a50cda623a67aadf09904d5b57bdb353c. The overlay reads
+# from public's scripts/ci/private-paths.txt at 61c53bf49e8af8eb198ee375fffd7d976991ad90. The overlay reads
 # public's list while the pinned tree has one and this file after public's
 # delete. One path per line, a directory or a file; no root-level files.
 apps/admin
@@ -33,8 +33,6 @@ docs/ops/redline-signin.md
 .github/workflows/token-ping.yml
 scripts/ci/assemble-release.mjs
 scripts/ci/build-hosted-release.ts
-scripts/ci/check-hosted-owned-vars.test.ts
-scripts/ci/check-hosted-owned-vars.ts
 scripts/ci/check-hosted-release.ts
 scripts/ci/deploy-hosted-platform-workflow.test.ts
 scripts/ci/deploy-token-expiry.sh
@@ -63,7 +61,10 @@ scripts/ci/redline-nightly.test.ts
 scripts/ci/redline-nightly.ts
 scripts/ci/redline-staging.test.ts
 scripts/ci/release-artifact.mjs
+scripts/ci/release-gate.test.ts
+scripts/ci/release-gate.ts
 scripts/ci/release-pubkeys.mjs
+scripts/ci/require-newer.ts
 scripts/ci/sign-floor.mjs
 scripts/ci/sign-release.mjs
 scripts/ci/staging-first-gate.sh
@@ -73,8 +74,6 @@ scripts/ci/tag-passed-checks.sh
 scripts/ci/tag-passed-checks.test.ts
 scripts/ci/token-ping.sh
 scripts/ci/token-ping.test.ts
-scripts/ci/turnstile-domains.sh
-scripts/ci/turnstile-domains.test.ts
 scripts/ci/worker-tag.sh
 scripts/ops/broker-key.ts
 scripts/ops/check-migration-lock.mjs

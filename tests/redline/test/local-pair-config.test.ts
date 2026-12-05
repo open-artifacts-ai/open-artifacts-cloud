@@ -34,22 +34,43 @@ const I = {
 const FIXTURES = join(import.meta.dirname, "fixtures", "local-pair-config");
 const text = (v: unknown) =>
   `${JSON.stringify(v, null, 2).split(ROOT).join("<root>")}\n`;
+/** Recursively sort plain-object keys for order-independent snapshots. */
+function sortKeys(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (v !== null && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort())
+      out[k] = sortKeys((v as Record<string, unknown>)[k]);
+    return out;
+  }
+  return v;
+}
 // .txt, not .json: the formatter would rewrite them, and they must stay
 // exactly what JSON.stringify(config, null, 2) wrote before the flag.
-const fixture = (name: string) =>
-  readFileSync(join(FIXTURES, `${name}.txt`), "utf8");
+// Canonicalized on read so public key-order changes never break snapshots.
+const fixture = (name: string) => {
+  const raw = JSON.parse(
+    readFileSync(join(FIXTURES, `${name}.txt`), "utf8"),
+  ) as Record<string, unknown>;
+  if (Array.isArray(raw.dropped)) raw.dropped = [...raw.dropped].sort();
+  if (Array.isArray(raw.droppedVars))
+    raw.droppedVars = [...raw.droppedVars].sort();
+  return text(sortKeys(raw));
+};
 // The pinned public tree's own test config, which wranglerConfig starts from.
 const PUBLIC = parseJsonc<
   Record<string, unknown> & { vars?: Record<string, unknown> }
 >(readFileSync(join(ROOT, "apps", "server", "wrangler.test.jsonc"), "utf8"));
 const same = (a: unknown, b: unknown) =>
-  JSON.stringify(a) === JSON.stringify(b);
+  JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
 /**
  * The part of a config this repo's code decides: every top-level key and var
  * that differs from the public file, plus the names of the public ones it
  * drops. What passes through unchanged is the public release's, so a binding
  * public adds (open-artifacts#3010's IMAGES) needs no fixture port in the
  * bump (cloud #264); a change to a key wranglerConfig rewrites still shows.
+ * Keys and dropped lists are sorted recursively so public key-order changes
+ * (e.g. FEATURES position in wrangler.test.jsonc) never break snapshots.
  */
 function cloudPart(cfg: Record<string, unknown>) {
   const pubVars = PUBLIC.vars ?? {};
@@ -61,9 +82,13 @@ function cloudPart(cfg: Record<string, unknown>) {
         Object.entries(vars).filter(([n, x]) => !same(x, pubVars[n])),
       );
     else if (!same(v, PUBLIC[k])) out[k] = v;
-  out.dropped = Object.keys(PUBLIC).filter((k) => !(k in cfg));
-  out.droppedVars = Object.keys(pubVars).filter((n) => !(n in vars));
-  return out;
+  out.dropped = Object.keys(PUBLIC)
+    .filter((k) => !(k in cfg))
+    .sort();
+  out.droppedVars = Object.keys(pubVars)
+    .filter((n) => !(n in vars))
+    .sort();
+  return sortKeys(out) as Record<string, unknown>;
 }
 const part = (cfg: unknown) => text(cloudPart(cfg as Record<string, unknown>));
 
@@ -101,6 +126,18 @@ describe("local pair config, T19 flag off", () => {
       expect(Object.keys(pre)).toEqual(Object.keys(plain));
       expect(JSON.stringify(pre)).toBe(JSON.stringify(plain));
     }
+  });
+
+  it("canonicalizes cloudPart key order regardless of input key ordering", () => {
+    const cfg = wranglerConfig(I, 8787) as Record<string, unknown> & {
+      vars: Record<string, unknown>;
+    };
+    const reversedVars = Object.fromEntries(Object.entries(cfg.vars).reverse());
+    const reversedCfg = Object.fromEntries(
+      Object.entries({ ...cfg, vars: reversedVars }).reverse(),
+    );
+    expect(part(reversedCfg)).toBe(part(cfg));
+    expect(part(reversedCfg)).toBe(fixture("base-kv"));
   });
 
   it("passes every other public key and var through unchanged", () => {

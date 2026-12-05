@@ -14,6 +14,7 @@ import {
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripJsonc } from "@oa/bundle";
 import { type FakeIdp, startFakeIdp } from "./fake-idp/server.ts";
 
 // Two local installs under `wrangler dev`, on the redline build
@@ -425,47 +426,7 @@ export function requireT19Assets(dir: string = T19_ASSETS): void {
     );
 }
 
-/** Remove // and /* *\/ comments and trailing commas, leaving strings intact. */
-export function stripJsonc(src: string): string {
-  let noComments = "";
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
-      noComments += src.slice(i, j + 1);
-      i = j;
-    } else if (c === "/" && src[i + 1] === "/") {
-      while (i < src.length && src[i] !== "\n") i++;
-      if (i < src.length) noComments += "\n";
-    } else if (c === "/" && src[i + 1] === "*") {
-      const end = src.indexOf("*/", i + 2);
-      if (end < 0) break;
-      i = end + 1;
-    } else {
-      noComments += c;
-    }
-  }
-  let out = "";
-  for (let i = 0; i < noComments.length; i++) {
-    const c = noComments[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < noComments.length && noComments[j] !== '"')
-        j += noComments[j] === "\\" ? 2 : 1;
-      out += noComments.slice(i, j + 1);
-      i = j;
-    } else if (c === ",") {
-      let j = i + 1;
-      while (j < noComments.length && /\s/.test(noComments[j] as string)) j++;
-      if (noComments[j] === "}" || noComments[j] === "]") continue;
-      out += c;
-    } else {
-      out += c;
-    }
-  }
-  return out;
-}
+export { stripJsonc };
 
 export function parseJsonc<T = unknown>(src: string): T {
   return JSON.parse(stripJsonc(src)) as T;

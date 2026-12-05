@@ -13,28 +13,9 @@
 // deploy-platform-worker.sh's fills land on all of them or none.
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { stripJsonc } from "../../packages/bundle/src/template.ts";
 
-/** JSONC to JSON: comments outside strings, then trailing commas. */
-export function stripJsonc(src: string): string {
-  let out = "";
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
-      out += src.slice(i, j + 1);
-      i = j;
-    } else if (c === "/" && src[i + 1] === "/") {
-      while (i < src.length && src[i] !== "\n") i++;
-      out += "\n";
-    } else if (c === "/" && src[i + 1] === "*") {
-      i = src.indexOf("*/", i + 2);
-      if (i < 0) break;
-      i++;
-    } else out += c;
-  }
-  return out.replace(/,(\s*[}\]])/g, "$1");
-}
+export { stripJsonc };
 
 export type Env = "staging" | "prod";
 export interface RateLimit {

@@ -227,6 +227,19 @@ function statementRisk(s: readonly Token[], fleet: boolean): string | null {
   }
 }
 
+/**
+ * Whether a migration carries the reviewed fleet-upgrade header:
+ * `-- oa:non-additive` on the first line and `-- oa:verify <text>` in the
+ * leading comment block (matching wfp.ts migrationHold).
+ */
+export function isReviewedNonAdditive(sql: string): boolean {
+  const header = /^(?:--[^\n]*(?:\n|$)|[ \t]*\n)*/.exec(sql)?.[0] ?? "";
+  return (
+    sql.split("\n", 1)[0] === NON_ADDITIVE_MARK &&
+    /^-- oa:verify[ \t]+\S/m.test(header)
+  );
+}
+
 /** Why this file can lose data, or null when it can't. */
 export function nonAdditiveReason(sql: string, fleet = false): string | null {
   if (sql.split("\n", 1)[0]?.trimEnd() === NON_ADDITIVE_MARK) return "marker";

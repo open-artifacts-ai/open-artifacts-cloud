@@ -1397,6 +1397,9 @@ importers:
 
   tests/redline:
     dependencies:
+      '@oa/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
       '@oa/provision':
         specifier: workspace:*
         version: link:../../packages/provision
