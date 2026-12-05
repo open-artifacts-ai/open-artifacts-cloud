@@ -115,7 +115,7 @@ export class JwksCache {
   keys: Jwk[] = [];
   fetchedAt = Number.NEGATIVE_INFINITY;
   lastForcedAt = Number.NEGATIVE_INFINITY;
-  readonly imported = new Map<string, Promise<CryptoKey>>();
+  readonly imported = new Map<string, CryptoKey>();
 }
 const isolateJwks = new JwksCache();
 
@@ -245,22 +245,23 @@ async function keyFor(
     jwk = j.keys.find((k) => k.kid === kid);
   }
   if (!jwk) throw new OidcError("kid");
-  let k = j.imported.get(kid);
-  if (!k) {
-    const { kty, n, e } = jwk;
-    k = crypto.subtle.importKey(
+  const cached = j.imported.get(kid);
+  if (cached) return cached;
+  const { kty, n, e } = jwk;
+  let k: CryptoKey;
+  try {
+    k = await crypto.subtle.importKey(
       "jwk",
       { kty, n, e, alg: "RS256", ext: true },
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       false,
       ["verify"],
     );
-    j.imported.set(kid, k);
-  }
-  return k.catch(() => {
-    j.imported.delete(kid);
+  } catch {
     throw new OidcError("jwks");
-  });
+  }
+  j.imported.set(kid, k);
+  return k;
 }
 
 const str = (c: Record<string, unknown>, k: string, code = k): string => {

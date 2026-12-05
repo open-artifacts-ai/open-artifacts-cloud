@@ -18,20 +18,18 @@ const hex = (bytes: Uint8Array) =>
 export const sha256Hex = async (s: string): Promise<string> =>
   hex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s))));
 
-const keys = new Map<string, Promise<CryptoKey>>();
-const hmacKey = (secret: string) => {
-  let k = keys.get(secret);
-  if (!k) {
-    k = crypto.subtle.importKey(
-      "raw",
-      enc.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-    k.catch(() => keys.delete(secret));
-    keys.set(secret, k);
-  }
+const keys = new Map<string, CryptoKey>();
+const hmacKey = async (secret: string): Promise<CryptoKey> => {
+  const cached = keys.get(secret);
+  if (cached) return cached;
+  const k = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  keys.set(secret, k);
   return k;
 };
 
