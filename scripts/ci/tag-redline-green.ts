@@ -135,6 +135,8 @@ function checkRunJobs(
     : { ok: false, why: `run ${runId}: ${v.why}` };
 }
 
+const RELEASE_PER_PAGE = 100;
+const MAX_RELEASE_PAGES = 10;
 const LEGACY_PER_PAGE = 100;
 const MAX_LEGACY_PAGES = 10;
 
@@ -150,20 +152,25 @@ export function checkTagRedline(
 
     // 1. release.yml: non-drill push or workflow_dispatch at the tag's commit.
     let releaseLookupOk = false;
+    let releaseListComplete = false;
     let nonDrillReleaseCount = 0;
     try {
-      const runs = (
-        json(
+      let seen = 0;
+      let unreadable = false;
+      for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+        const body = json(
           gh(exec, [
             "api",
-            `repos/${repo}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=20`,
+            `repos/${repo}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=${RELEASE_PER_PAGE}&page=${page}`,
           ]),
-        ) as { workflow_runs?: WorkflowRun[] }
-      ).workflow_runs;
-      if (!Array.isArray(runs)) {
-        whys.push("release.yml: unreadable run list");
-      } else {
-        releaseLookupOk = true;
+        ) as { total_count?: number; workflow_runs?: WorkflowRun[] };
+        const runs = body.workflow_runs;
+        if (!Array.isArray(runs)) {
+          whys.push("release.yml: unreadable run list");
+          unreadable = true;
+          break;
+        }
+        seen += runs.length;
         const at = runs.filter(
           (r) =>
             (r.event === "push" || r.event === "workflow_dispatch") &&
@@ -171,29 +178,44 @@ export function checkTagRedline(
             r.display_title === "release" &&
             Number.isSafeInteger(r.id),
         );
-        nonDrillReleaseCount = at.length;
-        if (at.length === 0) {
+        nonDrillReleaseCount += at.length;
+        for (const r of at) {
+          const v = checkRunJobs(
+            exec,
+            repo,
+            r.id as number,
+            REQUIRED_RELEASE_REDLINE_JOBS,
+          );
+          if (v.ok) return v;
+          whys.push(v.why);
+        }
+        if (
+          runs.length < RELEASE_PER_PAGE ||
+          (typeof body.total_count === "number" && seen >= body.total_count)
+        ) {
+          releaseListComplete = true;
+          break;
+        }
+      }
+      if (!unreadable) {
+        releaseLookupOk = true;
+        if (!releaseListComplete) {
+          whys.push(
+            `release.yml: run list exceeded ${MAX_RELEASE_PAGES} pages without exhausting runs`,
+          );
+        } else if (nonDrillReleaseCount === 0) {
           whys.push(`no non-drill release.yml run at ${tag}'s commit ${sha}`);
-        } else {
-          for (const r of at) {
-            const v = checkRunJobs(
-              exec,
-              repo,
-              r.id as number,
-              REQUIRED_RELEASE_REDLINE_JOBS,
-            );
-            if (v.ok) return v;
-            whys.push(v.why);
-          }
         }
       }
     } catch (e) {
+      releaseLookupOk = false;
+      releaseListComplete = false;
       whys.push(`release.yml unreadable: ${(e as Error).message}`);
     }
 
     // 2. Legacy recovery: genuine pre-cutover tags (zero non-drill release.yml
     //    runs at the tag's commit) staged under redline-staging.yml.
-    if (releaseLookupOk && nonDrillReleaseCount === 0) {
+    if (releaseLookupOk && releaseListComplete && nonDrillReleaseCount === 0) {
       try {
         const title = `redline-staging ${tag}`;
         for (let page = 1; page <= MAX_LEGACY_PAGES; page++) {

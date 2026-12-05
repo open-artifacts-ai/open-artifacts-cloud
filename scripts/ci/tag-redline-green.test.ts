@@ -197,6 +197,61 @@ describe("checkTagRedline", () => {
       expect(calls.some((c) => c.includes("redline-staging.yml"))).toBe(false);
     }
   });
+  it("paginates release.yml runs past page 1 so a failed non-drill run on page 2 blocks legacy fallback", () => {
+    const drillPage1 = Array.from({ length: 100 }, (_, i) =>
+      run(2000 + i, {
+        event: "workflow_dispatch",
+        display_title: "release (drill)",
+      }),
+    );
+    const api: Api = {
+      [`repos/${R}/git/ref/tags/v1.2.3`]: ref,
+      [`repos/${R}/actions/workflows/release.yml/runs?head_sha=${SHA}&per_page=100&page=1`]:
+        { total_count: 101, workflow_runs: drillPage1 },
+      [`repos/${R}/actions/workflows/release.yml/runs?head_sha=${SHA}&per_page=100&page=2`]:
+        { total_count: 101, workflow_runs: [run(7)] },
+      [`repos/${R}/actions/runs/7/jobs`]: {
+        jobs: [
+          ok("redline / platform-tags"),
+          ok("redline / t19"),
+          job("redline / redline", "completed", "failure"),
+        ],
+      },
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+        workflow_runs: [legacyRun(99)],
+      },
+      [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+    };
+    const { exec, calls } = fake(api);
+    expect(checkTagRedline(exec, R, "v1.2.3").ok).toBe(false);
+    expect(
+      calls.some((c) => c.includes("release.yml/runs") && c.includes("page=2")),
+    ).toBe(true);
+    expect(calls.some((c) => c.includes("redline-staging.yml"))).toBe(false);
+  });
+  it("fails closed instead of falling back to legacy when release.yml pagination hits its page cap without exhausting runs", () => {
+    const drillPage = Array.from({ length: 100 }, (_, i) =>
+      run(3000 + i, {
+        event: "workflow_dispatch",
+        display_title: "release (drill)",
+      }),
+    );
+    const api: Api = {
+      [`repos/${R}/git/ref/tags/v1.2.3`]: ref,
+      [`repos/${R}/actions/workflows/release.yml/runs`]: {
+        total_count: 1001,
+        workflow_runs: drillPage,
+      },
+      [`repos/${R}/actions/workflows/redline-staging.yml/runs`]: {
+        workflow_runs: [legacyRun(99)],
+      },
+      [`repos/${R}/actions/runs/99/jobs`]: { jobs: allLegacy() },
+    };
+    const { exec, calls } = fake(api);
+    expect(checkTagRedline(exec, R, "v1.2.3").ok).toBe(false);
+    expect(calls.filter((c) => c.includes("release.yml/runs")).length).toBe(10);
+    expect(calls.some((c) => c.includes("redline-staging.yml"))).toBe(false);
+  });
   it("paginates legacy redline-staging.yml runs past page 1 for pre-cutover tags", () => {
     const page1 = Array.from({ length: 100 }, (_, i) =>
       legacyRun(1000 + i, { display_title: `redline-staging v0.0.${i}` }),
