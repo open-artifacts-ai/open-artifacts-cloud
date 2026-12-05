@@ -48,11 +48,21 @@ const manifest = JSON.parse(
   await readFile(MANIFEST_PATH, "utf8"),
 ) as BindingsManifest;
 
+// Explicit binding-name allowlist for section-level exclusions (e.g. cloud#744).
+// A brand-new binding in `ai` or `vectorize` must NEVER silently inherit an
+// existing section exclusion; it fails the audit until explicitly reviewed here.
+const EXCLUDED_SECTION_BINDINGS: Readonly<Record<string, ReadonlySet<string>>> =
+  {
+    ai: new Set(["AI"]),
+    vectorize: new Set(["RECALL_INDEX"]),
+  };
+
 function auditTemplateBindings(opts: {
   have: ReadonlySet<string>;
   want: readonly string[];
   manifest: BindingsManifest;
   excluded: Readonly<Record<string, string>>;
+  excludedSectionBindings?: Readonly<Record<string, ReadonlySet<string>>>;
 }): { unmapped: string[]; unclassified: string[]; missingIssue: string[] } {
   const unmapped: string[] = [];
   const unclassified: string[] = [];
@@ -60,7 +70,7 @@ function auditTemplateBindings(opts: {
   for (const name of opts.want) {
     const entry = opts.manifest.bindings[name];
     if (!entry) {
-      if (!(name in opts.excluded)) unclassified.push(name);
+      unclassified.push(name);
       continue;
     }
     if (
@@ -73,8 +83,13 @@ function auditTemplateBindings(opts: {
       unmapped.push(`${name} (required)`);
       continue;
     }
-    // optional_provisioned: must be explicitly excluded with a tracking issue (#745).
-    const reason = opts.excluded[name] ?? opts.excluded[entry.section];
+    // optional_provisioned: must be explicitly excluded by binding name, or by
+    // an allowlisted section+binding pair, with a tracking issue (#745).
+    const sectionAllowed =
+      opts.excludedSectionBindings?.[entry.section]?.has(name) ?? false;
+    const reason =
+      opts.excluded[name] ??
+      (sectionAllowed ? opts.excluded[entry.section] : undefined);
     if (!reason) {
       unmapped.push(
         `${name} (optional_provisioned, section: ${entry.section})`,
@@ -138,8 +153,17 @@ describe("recall by meaning stays off on hosted (cloud #744)", () => {
     for (const b of m.bindings)
       expect(["ai", "vectorize"], b.name).not.toContain(b.type);
   });
-  // That the pinned server works without them (keyword fallback) is checked
-  // generically by public's apps/server/test/minimal-env.test.ts.
+  it("public minimal-env.test.ts exists and covers AI/RECALL_INDEX omission + keyword fallback", async () => {
+    const minEnvPath = new URL(
+      "../../../apps/server/test/minimal-env.test.ts",
+      import.meta.url,
+    );
+    const src = await readFile(minEnvPath, "utf8");
+    expect(src).toContain("minimalEnv.AI");
+    expect(src).toContain("minimalEnv.RECALL_INDEX");
+    expect(src).toContain("recallBound(minimalEnv)");
+    expect(src).toContain('"keyword"');
+  });
 });
 
 describe("userWorkerMetadata", () => {
@@ -164,11 +188,25 @@ describe("userWorkerMetadata", () => {
       ...Object.keys(tpl.vars),
     ];
     expect(manifest.version).toBe(1);
+    for (const excludedBinding of [
+      "CF_ACCOUNT_ID",
+      "OAUTH_KV_ID",
+      "ACCESS_TEAM_DOMAIN",
+      "ACCESS_CLIENT_ID",
+      "AI",
+      "RECALL_INDEX",
+    ]) {
+      expect(
+        manifest.bindings[excludedBinding],
+        `${excludedBinding} must be classified in bindings.manifest.json`,
+      ).toBeDefined();
+    }
     const audit = auditTemplateBindings({
       have,
       want,
       manifest,
       excluded: TEMPLATE_BINDINGS_EXCLUDED,
+      excludedSectionBindings: EXCLUDED_SECTION_BINDINGS,
     });
     expect(
       audit.unmapped,
@@ -294,11 +332,28 @@ describe("userWorkerMetadata", () => {
           section: "ratelimits",
           reason: "Test-only rate limiter.",
         },
+        RECALL_INDEX: {
+          category: "optional_provisioned",
+          section: "vectorize",
+          reason: "Recall Vectorize index.",
+        },
+        NEW_VECTORIZE_INDEX: {
+          category: "optional_provisioned",
+          section: "vectorize",
+          reason: "Hypothetical brand-new Vectorize index.",
+        },
       },
     };
     const excluded = {
       EXCLUDED_PAID_NO_ISSUE: "not enabled on hosted yet",
       hyperdrive: "not enabled on hosted yet (cloud#999)",
+      vectorize: "recall stays off on hosted (cloud#744)",
+      MISSING_FROM_MANIFEST_BUT_EXCLUDED:
+        "excluded locally but never classified in manifest (cloud#999)",
+    };
+    const excludedSectionBindings = {
+      hyperdrive: new Set(["EXCLUDED_PAID_WITH_ISSUE"]),
+      vectorize: new Set(["RECALL_INDEX"]),
     };
 
     // Unmapped required fails loudly
@@ -308,6 +363,7 @@ describe("userWorkerMetadata", () => {
         want: ["NEW_REQUIRED_DB"],
         manifest: syntheticManifest,
         excluded,
+        excludedSectionBindings,
       }).unmapped,
     ).toEqual(["NEW_REQUIRED_DB (required)"]);
 
@@ -318,8 +374,44 @@ describe("userWorkerMetadata", () => {
         want: ["NEW_PAID_INDEX"],
         manifest: syntheticManifest,
         excluded,
+        excludedSectionBindings,
       }).unmapped,
     ).toEqual(["NEW_PAID_INDEX (optional_provisioned, section: vectorize_v2)"]);
+
+    // Binding missing from manifest fails in unclassified even if present in excluded
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["MISSING_FROM_MANIFEST_BUT_EXCLUDED"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unclassified,
+    ).toEqual(["MISSING_FROM_MANIFEST_BUT_EXCLUDED"]);
+
+    // Arbitrary new Vectorize binding must NOT silently inherit vectorize's cloud#744 exclusion
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["NEW_VECTORIZE_INDEX"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }).unmapped,
+    ).toEqual([
+      "NEW_VECTORIZE_INDEX (optional_provisioned, section: vectorize)",
+    ]);
+
+    // Explicitly allowlisted RECALL_INDEX in section vectorize passes
+    expect(
+      auditTemplateBindings({
+        have: new Set(),
+        want: ["RECALL_INDEX"],
+        manifest: syntheticManifest,
+        excluded,
+        excludedSectionBindings,
+      }),
+    ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
 
     // Excluded optional_provisioned without a tracking issue fails
     expect(
@@ -328,16 +420,18 @@ describe("userWorkerMetadata", () => {
         want: ["EXCLUDED_PAID_NO_ISSUE"],
         manifest: syntheticManifest,
         excluded,
+        excludedSectionBindings,
       }).missingIssue,
     ).toEqual(["EXCLUDED_PAID_NO_ISSUE: not enabled on hosted yet"]);
 
-    // Excluded optional_provisioned with a tracking issue (matched by section) passes
+    // Excluded optional_provisioned with a tracking issue (matched by allowlisted section) passes
     expect(
       auditTemplateBindings({
         have: new Set(),
         want: ["EXCLUDED_PAID_WITH_ISSUE"],
         manifest: syntheticManifest,
         excluded,
+        excludedSectionBindings,
       }),
     ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
 
@@ -348,6 +442,7 @@ describe("userWorkerMetadata", () => {
         want: ["NEW_ZERO_COST_FLAG", "NEW_TEST_LIMITER"],
         manifest: syntheticManifest,
         excluded,
+        excludedSectionBindings,
       }),
     ).toEqual({ unmapped: [], unclassified: [], missingIssue: [] });
   });

@@ -276,6 +276,20 @@ describe("ci.yml pin-only gating", () => {
       });
     });
   }
+  it("runs public minimal-env / recall-absent proof in overlay-shard root-0", () => {
+    const step = steps("overlay-shard").find(
+      (x) =>
+        typeof x.run === "string" && x.run.includes("test/minimal-env.test.ts"),
+    );
+    expect(
+      step,
+      "overlay-shard must run public minimal-env.test.ts",
+    ).toBeDefined();
+    expect(step?.["working-directory"]).toBe("public/apps/server");
+    expect(step?.if).toContain("matrix.shard == 'root-0'");
+    expect(step?.run).toContain("skipped");
+    expect(step?.run).toContain("recall|keyword");
+  });
   it("keeps the pin read and SYNCED_FROM read on the PR, ahead of every gated step", () => {
     const ids = steps("overlay-pin").map((x) => x.id);
     expect(ids.indexOf("pin")).toBeGreaterThan(ids.indexOf("ro"));

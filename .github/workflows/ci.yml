@@ -561,6 +561,29 @@ jobs:
         env:
           PLAN: ${{ steps.pkgs.outputs.dir }}
         run: ../private/scripts/ci-public-tests.sh . "$PLAN"
+      # Hosted omits optional_* bindings including recall (AI, RECALL_INDEX;
+      # cloud#744). Run public's minimal-env proof explicitly in cloud CI and
+      # assert zero skipped tests so a broken keyword fallback or skipped public
+      # test fails cloud CI loudly.
+      - if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'root-0' }}
+        name: "minimal-env / recall-absent proof (public @oa/server)"
+        working-directory: public/apps/server
+        run: |
+          set -euo pipefail
+          test -f test/minimal-env.test.ts || { echo "::error::apps/server/test/minimal-env.test.ts is missing"; exit 1; }
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          pnpm exec vitest run test/minimal-env.test.ts --reporter=verbose --reporter=json --outputFile="$out"
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const tests = r.testResults.flatMap((f) => f.assertionResults);
+            const passed = tests.filter((a) => a.status === "passed");
+            const skipped = tests.filter((a) => a.status === "skipped" || a.status === "pending" || a.status === "todo");
+            if (passed.length === 0) { console.error("::error::minimal-env.test.ts ran 0 passing tests"); process.exit(1); }
+            if (skipped.length > 0) { console.error("::error::minimal-env.test.ts had skipped tests:", skipped.map((a) => a.fullName)); process.exit(1); }
+            if (!passed.some((a) => /recall|keyword/i.test(a.fullName))) { console.error("::error::minimal-env.test.ts passed no recall/keyword fallback test"); process.exit(1); }
+            console.log(`minimal-env proof: ${passed.length} tests passed (0 skipped)`);
+          ' "$out"
 
   # The required check: green only when every overlay check succeeded. always()
   # so it runs, and reports red, when a job fails or is cancelled: a skipped job
