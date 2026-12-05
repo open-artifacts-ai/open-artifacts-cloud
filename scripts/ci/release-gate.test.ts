@@ -81,53 +81,47 @@ describe("commitOk", () => {
 
 // A failed release never parks the next one (cloud #727, PR 1 of #729): the
 // gate shuts only while a release run is queued or in progress, or while the
-// newest one failed and its automatic rerun is still to come.
+// newest one failed on attempt 1 and its automatic rerun is still to come.
 const run = (o: Partial<ReleaseRun> = {}): ReleaseRun => ({
-  workflow: "cloud-release-stage.yml",
+  workflow: "release.yml",
   id: 7,
+  status: "completed",
   conclusion: "success",
   attempt: 1,
   event: "push",
-  title: "cloud-release-stage",
+  title: "release",
   branch: "main",
   at: "2026-12-04T00:00:00Z",
   ...o,
 });
-const PROD = {
-  workflow: "cloud-release-prod.yml",
-  event: "workflow_run",
-  title: "cloud-release-prod redline-staging v0.327.0",
-};
-const REDLINE = {
-  workflow: "redline-staging.yml",
-  event: "workflow_dispatch",
-  title: "redline-staging v0.327.0",
-};
 
 describe("gateRefusal", () => {
   const idle = { busy: [], mainTag: "v0.327.0", newest: run() };
 
-  it("lets an idle pipeline through", () => {
+  it("green with nothing in flight: the next pin may land", () => {
     expect(gateRefusal(idle)).toBeUndefined();
     expect(gateRefusal({ ...idle, newest: null })).toBeUndefined();
   });
 
-  it("refuses while a release workflow run is queued or in progress", () => {
-    expect(gateRefusal({ ...idle, busy: ["redline-staging.yml"] })).toMatch(
-      /candidate open: redline-staging.yml queued or in progress/,
+  it("refuses while a release run is queued or in progress", () => {
+    expect(gateRefusal({ ...idle, busy: ["release.yml"] })).toMatch(
+      /candidate open: release.yml queued or in progress/,
     );
+    expect(
+      gateRefusal({ ...idle, busy: ["deploy-hosted-platform.yml"] }),
+    ).toMatch(/candidate open: deploy-hosted-platform.yml/);
   });
 
   it("prod failed on its last attempt: the next pin may land", () => {
     expect(
       gateRefusal({
         ...idle,
-        newest: run({ ...PROD, conclusion: "failure", attempt: 3 }),
+        newest: run({ conclusion: "failure", attempt: 2 }),
       }),
     ).toBeUndefined();
   });
 
-  it("stage failed on its last attempt: the next pin may land", () => {
+  it("staging failed on its last attempt: the next pin may land", () => {
     expect(
       gateRefusal({
         ...idle,
@@ -136,73 +130,43 @@ describe("gateRefusal", () => {
     ).toBeUndefined();
   });
 
-  it("stage green with no red-line started: the next pin may land", () => {
-    expect(
-      gateRefusal({ busy: [], mainTag: "v0.327.0", newest: run() }),
-    ).toBeUndefined();
-  });
-
   it("an attempt-2 failure with nothing queued or running: the next pin may land", () => {
-    for (const newest of [
-      run({ conclusion: "failure", attempt: 2 }),
-      run({ ...PROD, conclusion: "failure", attempt: 2 }),
-      run({ ...REDLINE, conclusion: "failure", attempt: 2 }),
-    ])
-      expect(gateRefusal({ ...idle, newest })).toBeUndefined();
-    // Once that run's retry is queued or running, the busy rule holds the pin.
     expect(
       gateRefusal({
         ...idle,
-        busy: ["cloud-release-stage.yml"],
+        newest: run({ conclusion: "failure", attempt: 2 }),
+      }),
+    ).toBeUndefined();
+    // Once the rerun is queued or running, the busy rule holds the pin.
+    expect(
+      gateRefusal({
+        ...idle,
+        busy: ["release.yml"],
         newest: run({ conclusion: "failure", attempt: 2 }),
       }),
     ).toMatch(/queued or in progress/);
   });
 
-  it("refuses while the newest release run failed and its rerun is still to come", () => {
-    for (const newest of [
-      run({ conclusion: "failure", attempt: 1 }),
-      run({ ...PROD, conclusion: "failure", attempt: 1 }),
-      run({ ...REDLINE, conclusion: "failure", attempt: 1 }),
-    ])
-      expect(gateRefusal({ ...idle, newest })).toMatch(
-        new RegExp(
-          `candidate open: ${newest.workflow} run 7 failed on attempt 1; its automatic rerun is still to come`,
-        ),
-      );
+  it("refuses while the newest release run failed on attempt 1 and its rerun is still to come", () => {
+    expect(
+      gateRefusal({
+        ...idle,
+        newest: run({ conclusion: "failure", attempt: 1 }),
+      }),
+    ).toMatch(
+      /candidate open: release.yml run 7 failed on attempt 1; its automatic rerun is still to come/,
+    );
   });
 });
 
-describe("rerunComing (release-retry.yml and redline-retry.yml)", () => {
-  it("only a failed attempt 1 holds the pin (the plan's line 4): an attempt 2 or 3 failure never does", () => {
-    for (const w of [
-      "cloud-release-stage.yml",
-      "cloud-release-prod.yml",
-      "deploy-hosted-platform.yml",
-    ]) {
-      expect(rerunComing(run({ workflow: w, conclusion: "failure" }))).toBe(
-        true,
-      );
-      for (const attempt of [2, 3])
-        expect(
-          rerunComing(run({ workflow: w, conclusion: "failure", attempt })),
-        ).toBe(false);
-    }
+describe("rerunComing (release-watch.yml)", () => {
+  it("only a failed attempt 1 of release.yml holds the pin", () => {
+    expect(rerunComing(run({ conclusion: "failure" }))).toBe(true);
+    for (const attempt of [2, 3])
+      expect(rerunComing(run({ conclusion: "failure", attempt }))).toBe(false);
   });
 
-  it("a failed red-line run is rerun once, after attempt 1 of a dispatch", () => {
-    expect(rerunComing(run({ ...REDLINE, conclusion: "failure" }))).toBe(true);
-    expect(
-      rerunComing(run({ ...REDLINE, conclusion: "failure", attempt: 2 })),
-    ).toBe(false);
-    expect(
-      rerunComing(
-        run({ ...REDLINE, conclusion: "failure", event: "workflow_call" }),
-      ),
-    ).toBe(false);
-  });
-
-  it("nothing reruns a success, a cancel, a run off main, a dry run or a hand dispatch", () => {
+  it("nothing reruns a success, a cancel, a run off main or a manual deploy", () => {
     expect(rerunComing(run())).toBe(false);
     expect(rerunComing(run({ conclusion: "cancelled" }))).toBe(false);
     const f = { conclusion: "failure" };
@@ -211,32 +175,11 @@ describe("rerunComing (release-retry.yml and redline-retry.yml)", () => {
       rerunComing(
         run({
           ...f,
+          workflow: "deploy-hosted-platform.yml",
           event: "workflow_dispatch",
-          title: "cloud-release-stage (dry run)",
         }),
       ),
     ).toBe(false);
-    expect(
-      rerunComing(
-        run({
-          ...f,
-          workflow: "deploy-hosted-platform.yml",
-          event: "workflow_dispatch",
-          title: "deploy-hosted-platform prod v0.327.0",
-        }),
-      ),
-    ).toBe(false);
-    // A chain's own dispatch is retried.
-    expect(
-      rerunComing(
-        run({
-          ...f,
-          workflow: "deploy-hosted-platform.yml",
-          event: "workflow_dispatch",
-          title: "deploy-hosted-platform prod v0.327.0 [c123]",
-        }),
-      ),
-    ).toBe(true);
   });
 });
 
@@ -275,10 +218,8 @@ describe("readGate", () => {
 
   it("names the gate workflows, and counts each one queued and in progress", () => {
     expect(GATE_WORKFLOWS).toEqual([
+      "release.yml",
       "deploy-hosted-platform.yml",
-      "redline-staging.yml",
-      "cloud-release-stage.yml",
-      "cloud-release-prod.yml",
     ]);
     const { exec, calls } = fake();
     readGate(exec, "o/r", PIN);
@@ -288,51 +229,41 @@ describe("readGate", () => {
   });
 
   it("reports a busy workflow, so land waits", () => {
-    const gate = readGate(
-      fake({ busy: "redline-staging.yml" }).exec,
-      "o/r",
-      PIN,
-    );
-    expect(gate.busy).toEqual(["redline-staging.yml"]);
-    expect(gateRefusal(gate)).toMatch(/candidate open: redline-staging.yml/);
+    const gate = readGate(fake({ busy: "release.yml" }).exec, "o/r", PIN);
+    expect(gate.busy).toEqual(["release.yml"]);
+    expect(gateRefusal(gate)).toMatch(/candidate open: release.yml/);
   });
 
-  it("reads one newest completed run on main per workflow, and nothing else: no prod deploy search", () => {
+  it("reads the newest completed release run on main, and nothing else: no job reads, no paging", () => {
     const { exec, calls } = fake();
     expect(readGate(exec, "o/r", PIN).newest).toBeNull();
     const done = calls.filter((c) => c.includes("status=completed"));
-    expect(done).toHaveLength(GATE_WORKFLOWS.length);
-    for (const c of done) expect(c).toMatch(/[?&]branch=main&per_page=1 /);
+    expect(done).toHaveLength(1);
+    expect(done[0]).toMatch(
+      /workflows\/release\.yml\/runs\?status=completed&branch=main&per_page=1 /,
+    );
     expect(calls.some((c) => c.includes("/jobs"))).toBe(false);
     expect(calls.some((c) => c.includes("page=2"))).toBe(false);
   });
 
-  it("the newest completed run across the workflows decides", () => {
-    const failed = { conclusion: "failure", attempt: 1 };
-    const older = readGate(
+  it("the newest release run decides: a failed attempt 1 holds, a later green lets through", () => {
+    const held = readGate(
       fake({
-        completed: {
-          "cloud-release-stage.yml": { ...failed, at: "2026-12-04T00:00:00Z" },
-          "cloud-release-prod.yml": { ...PROD, at: "2026-12-04T01:00:00Z" },
-        },
+        completed: { "release.yml": { conclusion: "failure", attempt: 1 } },
       }).exec,
       "o/r",
       PIN,
     );
-    expect(older.newest?.workflow).toBe("cloud-release-prod.yml");
-    expect(gateRefusal(older)).toBeUndefined();
-    const newer = readGate(
+    expect(held.newest?.workflow).toBe("release.yml");
+    expect(gateRefusal(held)).toMatch(/rerun is still to come/);
+    const open = readGate(
       fake({
-        completed: {
-          "cloud-release-stage.yml": { ...failed, at: "2026-12-04T02:00:00Z" },
-          "cloud-release-prod.yml": { ...PROD, at: "2026-12-04T01:00:00Z" },
-        },
+        completed: { "release.yml": { conclusion: "failure", attempt: 2 } },
       }).exec,
       "o/r",
       PIN,
     );
-    expect(newer.newest?.workflow).toBe("cloud-release-stage.yml");
-    expect(gateRefusal(newer)).toMatch(/rerun is still to come/);
+    expect(gateRefusal(open)).toBeUndefined();
   });
 
   it("fails closed on an unreadable pin, an unreadable answer, or a 404", () => {
@@ -342,7 +273,29 @@ describe("readGate", () => {
       /no count for/,
     );
     expect(() =>
-      readGate(fake({ notFound: "cloud-release-prod.yml" }).exec, "o/r", PIN),
+      readGate(
+        fake({ notFound: "deploy-hosted-platform.yml" }).exec,
+        "o/r",
+        PIN,
+      ),
     ).toThrow(/404/);
+  });
+});
+
+describe("the gate reads through gh-reading.ts", () => {
+  it("an unknown newest run refuses the gate and lets nothing land", () => {
+    for (const newest of [
+      run({ conclusion: null }),
+      run({ conclusion: "neutral" }),
+      run({ status: "in_progress", conclusion: null }),
+      run({ status: null }),
+    ])
+      expect(
+        gateRefusal({ busy: [], mainTag: "v0.327.0", newest }),
+        JSON.stringify(newest),
+      ).toMatch(/no readable result yet/);
+  });
+  it("a cancelled attempt 1 is failed but awaits no rerun", () => {
+    expect(rerunComing(run({ conclusion: "cancelled" }))).toBe(false);
   });
 });

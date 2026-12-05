@@ -1,5 +1,5 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -328,9 +328,11 @@ function drillProdCreds(
 }
 
 describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
-  it("is dispatch only while switched off: no push, no workflow_run", () => {
+  it("starts on a push to main that changes PUBLIC_PIN, or by dispatch; never on workflow_run", () => {
     const on = wf().on;
-    expect(Object.keys(on)).toEqual(["workflow_dispatch"]);
+    expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"]);
+    expect(on.push.branches).toEqual(["main"]);
+    expect(on.push.paths).toEqual(["PUBLIC_PIN"]);
     expect(Object.keys(on.workflow_dispatch.inputs).sort()).toEqual([
       "drill",
       "fail_at",
@@ -416,6 +418,38 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     // Nothing deploys before build: every deploying job needs it.
     for (const j of ["staging", "prod-preflight", "prod"])
       expect(needsOf(wf().jobs[j]), j).toContain("build");
+  });
+
+  it("gates non-drill runs on both cloud CI at github.sha and public CI at PUBLIC_PIN before tagging or deploying", () => {
+    const b = wf().jobs.build;
+    const steps = stepsOf(b);
+    const ciGateIdx = steps.findIndex(
+      (s: Any) => s.name === "Cloud CI and public CI are green at this commit",
+    );
+    const setupNodeIdx = steps.findIndex((s: Any) =>
+      String(s.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    const pinIdx = steps.findIndex((s: Any) => s.id === "pin");
+    const appIdx = steps.findIndex((s: Any) => s.id === "app");
+    const tagIdx = steps.findIndex((s: Any) =>
+      String(s.name ?? "").includes("Create the tag"),
+    );
+    expect(ciGateIdx).toBeGreaterThan(pinIdx);
+    expect(ciGateIdx).toBeGreaterThan(setupNodeIdx);
+    expect(ciGateIdx).toBeLessThan(appIdx);
+    expect(ciGateIdx).toBeLessThan(tagIdx);
+    const gate = steps[ciGateIdx];
+    expect(gate.if).toBe("${{ !inputs.drill }}");
+    expect(gate.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
+      GITHUB_REPOSITORY: "${{ github.repository }}",
+      PUBLIC_REPO: "${{ env.PUBLIC_REPO }}",
+      SHA: "${{ github.sha }}",
+      PUB_SHA: "${{ steps.pin.outputs.public_sha }}",
+    });
+    expect(gate.run).toBe(
+      'bash private/scripts/ci/tag-ci-green.sh --sha "$SHA" "$PUB_SHA"',
+    );
   });
 
   it("the prod deploy step always runs deploy-env.sh to its end", () => {
@@ -702,6 +736,131 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
         `normal release prod blocked when attach=${bad}`,
       ).toBe(false);
     }
+  });
+});
+
+// cloud #729 PR 3: the old chain is gone, and nothing else listens for it.
+const SCRIPTS = join(root, "scripts/ci");
+const DELETED = [
+  ".github/workflows/cloud-release-stage.yml",
+  ".github/workflows/cloud-release-prod.yml",
+  ".github/workflows/hosted-release.yml",
+  ".github/workflows/release-retry.yml",
+  ".github/workflows/redline-retry.yml",
+  ".github/workflows/hosted-release-alert.yml",
+  "scripts/ci/hosted-release.test.ts",
+  "scripts/ci/cloud-release-stage.test.ts",
+  "scripts/ci/cloud-release-prod.test.ts",
+  "scripts/ci/release-retry.test.ts",
+  "scripts/ci/redline-retry.test.ts",
+  "scripts/ci/hosted-release-alert.test.ts",
+  "scripts/ci/staging-first-gate.sh",
+  "scripts/ci/staging-first-gate.test.ts",
+  "scripts/ci/tag-passed-checks.sh",
+  "scripts/ci/tag-passed-checks.test.ts",
+];
+/**
+ * Workflows allowed an on.workflow_run trigger. The first three are this
+ * repo's. The overlay tree these tests also run in holds the public repo's
+ * workflows, and three of those listen too; they are not ours to remove.
+ */
+const WORKFLOW_RUN_OK = [
+  "release-watch.yml",
+  "pin-land.yml",
+  "cloud-flaky-tracker.yml",
+];
+const PUBLIC_WORKFLOW_RUN = [
+  "flaky-tracker.yml",
+  "release-alert.yml",
+  "release-cadence.yml",
+];
+const FORBIDDEN_TEXT = [
+  "waiting 60s",
+  "STAGING_RELEASE_CHAIN",
+  "PROD_RELEASE_CHAIN",
+];
+const filesIn = (dir: string, re: RegExp) =>
+  readdirSync(dir)
+    .filter((f) => re.test(f))
+    .map((f) => join(dir, f));
+
+describe("the old release chain is gone (cloud #729 PR 3)", () => {
+  it("none of the deleted files exists", () => {
+    expect(DELETED.filter((f) => existsSync(join(root, f)))).toEqual([]);
+  });
+
+  it("only release-watch, pin-land and the flaky tracker have an on.workflow_run trigger", () => {
+    const withTrigger = filesIn(DIR, /\.ya?ml$/)
+      .filter((f) => {
+        const on = parse(readFileSync(f, "utf8"))?.on ?? {};
+        return Object.keys(on).includes("workflow_run");
+      })
+      .map((f) => f.split("/").pop());
+    expect(
+      withTrigger.filter((f) => !PUBLIC_WORKFLOW_RUN.includes(f ?? "")).sort(),
+    ).toEqual([...WORKFLOW_RUN_OK].sort());
+  });
+
+  it("no workflow or CI script waits 60s or reads a release chain variable", () => {
+    const files = [
+      ...filesIn(DIR, /\.ya?ml$/),
+      ...filesIn(SCRIPTS, /\.(sh|ts|mjs)$/).filter(
+        (f) => !f.endsWith("release-workflow.test.ts"),
+      ),
+    ];
+    const hits = files.flatMap((f) => {
+      const t = readFileSync(f, "utf8");
+      return FORBIDDEN_TEXT.filter((x) => t.includes(x)).map(
+        (x) => `${f}: ${x}`,
+      );
+    });
+    expect(hits).toEqual([]);
+  });
+
+  it("the watcher covers release, pin-bump and pin-land; pin-bump and pin-land are not rerun", () => {
+    const on = parse(readFileSync(join(DIR, "release-watch.yml"), "utf8")).on;
+    expect(on.workflow_run.workflows).toEqual([
+      "release",
+      "pin-bump",
+      "pin-land",
+    ]);
+  });
+
+  it("prod's first step is the same red-line check the hand path runs, judging needs.redline", () => {
+    const prod = wf().jobs.prod;
+    const step = stepsOf(prod).find((s) =>
+      String(s.run ?? "").includes("tag-redline-green.ts"),
+    );
+    expect(step).toBeDefined();
+    // Before any deploy step; the run never reads its own jobs (--needs).
+    const i = stepsOf(prod).indexOf(step);
+    expect(
+      stepsOf(prod).findIndex((s) =>
+        String(s.run ?? "").includes("deploy-env.sh"),
+      ),
+    ).toBeGreaterThan(i);
+    expect(step.run).toContain('--needs "$REDLINE"');
+    expect(step.env.REDLINE).toBe("${{ needs.redline.result }}");
+    expect(step.run).not.toMatch(/gh api|actions\/runs/);
+  });
+
+  it("one issue per failure: pin-bump and pin-land have no report job of their own", () => {
+    for (const f of ["pin-bump.yml", "pin-land.yml"]) {
+      const w = parse(readFileSync(join(DIR, f), "utf8"));
+      expect(Object.keys(w.jobs)).not.toContain("report");
+      expect(readFileSync(join(DIR, f), "utf8")).not.toMatch(
+        /title="pin-(bump|land) failed"/,
+      );
+    }
+  });
+
+  it("pin-land lands when CI, a release or a manual deploy ends", () => {
+    const on = parse(readFileSync(join(DIR, "pin-land.yml"), "utf8")).on;
+    expect(on.workflow_run.workflows).toEqual([
+      "CI",
+      "release",
+      "deploy-hosted-platform",
+    ]);
   });
 });
 

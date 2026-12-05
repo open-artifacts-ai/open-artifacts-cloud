@@ -1,6 +1,9 @@
 // The release watcher (release-watch.yml). A failed `release` run gets one
 // automatic rerun of its failed jobs; a second failure gives up. One open
 // issue per failed tag keeps the message; a green run closes it.
+// A red pin-bump or pin-land run writes a message on one open issue, "pin
+// failed: <workflow>"; nothing is rerun, and a later green run of the same
+// workflow closes it.
 //
 // decide() is pure. collect() reads the jobs and the per-Worker versions
 // artifact through an injected exec. The CLI joins them and writes the
@@ -13,7 +16,10 @@ import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
 
 export type FailedJob = { name: string; failedStep: string };
+export type Watched = "release" | "pin-bump" | "pin-land";
 export type DecideInput = {
+  /** The watched workflow; release when omitted. */
+  workflow?: Watched;
   status?: unknown;
   conclusion: unknown;
   /** Why collect() could not read the run; the run then reads as unknown. */
@@ -24,9 +30,11 @@ export type DecideInput = {
   runUrl: string;
   failedJobs: FailedJob[];
   versions?: string;
+  /** A pin run: whether any of its jobs ran (an idle run has none). Default true. */
+  ranAJob?: boolean;
 };
 export type Decision = {
-  action: "rerun" | "gaveup" | "close" | "none";
+  action: "rerun" | "gaveup" | "pinfailed" | "close" | "none";
   tag: string;
   title: string;
   body: string;
@@ -41,6 +49,13 @@ export function parseRunName(name: string): { drill: boolean } {
   const m = /^release( \(drill\))?$/.exec(name.trim());
   if (!m) throw new Error(`release-watch: unreadable run name "${name}"`);
   return { drill: m[1] !== undefined };
+}
+
+/** The watched workflow of a run, from its file path. */
+export function workflowOf(path: string): Watched {
+  const m = /(?:^|\/)(release|pin-bump|pin-land)\.ya?ml$/.exec(path.trim());
+  if (!m) throw new Error(`release-watch: unwatched workflow "${path}"`);
+  return m[1] as Watched;
 }
 
 /** The `tag=vX.Y.Z` line of PUBLIC_PIN. Throws when missing or malformed. */
@@ -65,7 +80,49 @@ function describeFailure(i: DecideInput, tag: string): string {
   return `tag: ${tag}\n${stages}\nrun: ${i.runUrl}\n${versions}`;
 }
 
+function decidePin(i: DecideInput, workflow: Watched): Decision {
+  const title = `pin failed: ${workflow}`;
+  const none = (log: string): Decision => ({
+    action: "none",
+    tag: "",
+    title,
+    body: "",
+    log,
+  });
+  const raw = `status=${String(i.status)} conclusion=${String(i.conclusion)}`;
+  if (i.note) return none(`unknown: ${i.note} (${raw})`);
+  const r = reading(i.status, i.conclusion);
+  if (r === "success") {
+    if (i.ranAJob === false)
+      return none("green but no job ran: nothing to close");
+    return {
+      action: "close",
+      tag: "",
+      title,
+      body: `Green: ${i.runUrl}. Closing.`,
+      log: "success: closing the issue if one is open",
+    };
+  }
+  if (r === "skipped") return none(`skipped: nothing to do (${raw})`);
+  if (r === "unknown") return none(`unknown: changing nothing (${raw})`);
+  if (i.conclusion === "cancelled") return none("cancelled: left alone");
+  const jobs = i.failedJobs.length
+    ? i.failedJobs
+    : [{ name: "unknown", failedStep: "unknown" }];
+  const stages = jobs
+    .map((j) => `- job: ${j.name}, failed step: ${j.failedStep}`)
+    .join("\n");
+  return {
+    action: "pinfailed",
+    tag: "",
+    title,
+    body: `${workflow} failed (attempt ${i.attempt}); nothing is rerun. A person picks it up.\n\n${stages}\nrun: ${i.runUrl}`,
+    log: "pin run failed: one issue, nothing is rerun",
+  };
+}
+
 export function decide(i: DecideInput): Decision {
+  if (i.workflow && i.workflow !== "release") return decidePin(i, i.workflow);
   const { drill } = parseRunName(i.runName);
   const tag = parsePin(`tag=${i.tag}`);
   const title = `${drill ? "release drill failed" : "release failed"}: ${tag}`;
@@ -126,6 +183,7 @@ function json<T>(text: string, what: string): T {
 }
 
 export type CollectInput = {
+  workflow?: Watched;
   repo: string;
   runId: string;
   status: unknown;
@@ -147,29 +205,32 @@ export function collect(
   exec: Exec,
   readArtifact: (id: number) => string,
 ): DecideInput {
+  const workflow = c.workflow ?? "release";
+  const pinRun = workflow !== "release";
   const out: DecideInput = {
+    workflow,
     status: c.status,
     conclusion: c.conclusion,
     attempt: c.attempt,
     runName: c.runName,
-    tag: parsePin(
-      gh(exec, [
-        "api",
-        "-H",
-        "Accept: application/vnd.github.raw+json",
-        `repos/${c.repo}/contents/PUBLIC_PIN?ref=${c.headSha}`,
-      ]),
-    ),
+    tag: pinRun
+      ? ""
+      : parsePin(
+          gh(exec, [
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            `repos/${c.repo}/contents/PUBLIC_PIN?ref=${c.headSha}`,
+          ]),
+        ),
     runUrl: c.runUrl,
     failedJobs: [],
   };
-  if (
-    reading(c.status, c.conclusion) !== "failed" ||
-    c.conclusion === "cancelled"
-  )
-    return out;
+  const r = reading(c.status, c.conclusion);
+  const failedRun = r === "failed" && c.conclusion !== "cancelled";
+  if (!failedRun && !(pinRun && r === "success")) return out;
   const api = `repos/${c.repo}/actions/runs/${c.runId}`;
-  let failed: Job[];
+  let jobs: Job[];
   try {
     const jobsText = gh(exec, [
       "api",
@@ -179,18 +240,27 @@ export function collect(
       "{jobs: .jobs}",
     ]);
     // --paginate with --jq prints one object per page.
-    const jobs: Job[] = [];
+    jobs = [];
     for (const page of jobsText.trim().split(/\n(?=\{)/)) {
       const parsed = json<{ jobs?: unknown }>(page, "jobs list");
       if (!parsed || !Array.isArray(parsed.jobs))
         throw new Error("release-watch: jobs list has the wrong shape");
       jobs.push(...(parsed.jobs as Job[]));
     }
-    failed = jobs.filter((j) => reading(j.status, j.conclusion) === "failed");
   } catch (e) {
     out.note = `the job list is unreadable (${(e as Error).message})`;
     return out;
   }
+  if (!failedRun) {
+    // A green pin run that ran no job (an idle event) closes nothing.
+    out.ranAJob = jobs.some(
+      (j) => reading(j.status, j.conclusion) === "success",
+    );
+    return out;
+  }
+  const failed = jobs.filter(
+    (j) => reading(j.status, j.conclusion) === "failed",
+  );
   if (failed.length === 0) {
     out.note = "the run failed but no job reads as failed";
     return out;
@@ -202,6 +272,7 @@ export function collect(
         ?.name ?? "unknown",
     ),
   }));
+  if (pinRun) return out;
   try {
     const list = json<{
       artifacts?: { id: number; name: string; expired?: boolean }[];
@@ -275,6 +346,7 @@ export function main(argv: string[]): void {
       conclusion: process.env.CONCLUSION,
       attempt,
       runName: need("RUN_NAME"),
+      workflow: workflowOf(need("WORKFLOW_PATH")),
       runUrl: need("RUN_URL"),
       headSha: need("HEAD_SHA"),
     },
