@@ -780,12 +780,12 @@ export function collectPinLandTriage(
       const latestReading = reading(latestRun?.status, latestRun?.conclusion);
       const isLaterAttempt =
         latestAttempt !== undefined &&
-        (ctxRunAttempt === undefined || latestAttempt > ctxRunAttempt);
-      if (
-        latestReading === "failed" ||
-        (!isLaterAttempt && latestReading !== "success")
-      ) {
-        const targetAttempt = isLaterAttempt ? latestAttempt : ctxRunAttempt;
+        ctxRunAttempt !== undefined &&
+        latestAttempt > ctxRunAttempt;
+      if (!isLaterAttempt || latestReading === "failed") {
+        const targetAttempt = isLaterAttempt
+          ? latestAttempt
+          : (ctxRunAttempt ?? latestAttempt);
         const baseUrl =
           opts.context?.ciRunUrl ??
           (typeof latestRun?.html_url === "string" && latestRun.html_url

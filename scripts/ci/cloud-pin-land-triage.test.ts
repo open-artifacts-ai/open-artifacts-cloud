@@ -880,6 +880,63 @@ describe("collectPinLandTriage", () => {
     expect(calls.flat().join(" ")).not.toContain("/attempts/1/jobs");
   });
 
+  it("does not suppress triage when the same attempt concluded success (skipped required job / pin-only short path)", () => {
+    const calls: string[][] = [];
+    const baseExec = makeExec({
+      "actions/runs/9000/attempts/1/jobs": () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          jobs: [
+            { name: "lint", status: "completed", conclusion: "success" },
+            { name: "typecheck", status: "completed", conclusion: "skipped" },
+          ],
+        }),
+        stderr: "",
+      }),
+      "actions/runs/9000": () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          id: 9000,
+          path: CI_WORKFLOW,
+          event: "push",
+          head_branch: "pin-land/v0.351.0",
+          head_sha: BRANCH_HEAD_SHA,
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          html_url: CI_RUN_URL,
+        }),
+        stderr: "",
+      }),
+    });
+    const trackingExec: Exec = (cmd, args) => {
+      calls.push(args);
+      return baseExec(cmd, args);
+    };
+    const out = collectPinLandTriage(
+      {
+        repo,
+        headSha: MAIN_SHA,
+        context: {
+          branch: "pin-land/v0.351.0",
+          branchHeadSha: BRANCH_HEAD_SHA,
+          ciRunId: 9000,
+          ciRunAttempt: 1,
+          ciRunUrl: CI_RUN_URL,
+        },
+      },
+      trackingExec,
+    );
+    expect(out.branch).toBe("pin-land/v0.351.0");
+    expect(out.branchHeadSha).toBe(BRANCH_HEAD_SHA);
+    expect(out.ciRunUrl).toBe(`${CI_RUN_URL}/attempts/1`);
+    expect(out.failedCiJobs).toEqual([]);
+    expect(out.ciJobsError).toBeUndefined();
+    expect(calls.flat().join(" ")).toContain(
+      "actions/runs/9000/attempts/1/jobs",
+    );
+  });
+
   it("never throws when every enrichment API call fails", () => {
     const broken: Exec = () => ({ code: 1, stdout: "", stderr: "boom" });
     expect(collectPinLandTriage({ repo, headSha: MAIN_SHA }, broken)).toEqual(
