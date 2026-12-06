@@ -8,6 +8,7 @@ import {
   committedVars,
   DB,
   DIRREG,
+  deletes,
   ENV,
   HOSTS,
   NEXT,
@@ -632,33 +633,106 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.code, r.err).toBe(0);
       expect(puts(r.log)).toEqual([]);
     });
-    // open-artifacts#3947: QUONFIG_SDK_KEY is optional; put when non-empty, clean present or absent.
-    it("provisioner: optional QUONFIG_SDK_KEY is put when non-empty, passes read-back, and never leaks", () => {
+    // open-artifacts#3947: QUONFIG_SDK_KEY is optional; trimmed when set,
+    // stripped from child wrangler env, deleted when unset, and redacted on
+    // plain_text var drift.
+    it("provisioner: optional QUONFIG_SDK_KEY is put (trimmed) when non-empty, stripped from wrangler child env, passes read-back, and never leaks", () => {
       const key = "qf_sk_NEVER_LEAK_IN_LOGS_0123456789";
       const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
       next.result.bindings.push({
         type: "secret_text",
         name: "QUONFIG_SDK_KEY",
       });
-      const r = setup({
+      const s = setup({
         exists: ["oa-s-billing", "oa-s-provisioner"],
         secrets: {
           "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY"],
         },
         next: { "oa-s-provisioner": JSON.stringify(next) },
-      }).run("provisioner", { QUONFIG_SDK_KEY: key }, "staging");
+      });
+      const r = s.run(
+        "provisioner",
+        { QUONFIG_SDK_KEY: `  ${key}\n` },
+        "staging",
+      );
       expect(r.code, r.err).toBe(0);
       expect(puts(r.log)).toEqual(["QUONFIG_SDK_KEY"]);
+      expect(deletes(r.log)).toEqual([]);
+      expect(
+        readFileSync(
+          join(s.state, "oa-s-provisioner.secret-val-QUONFIG_SDK_KEY"),
+          "utf8",
+        ),
+      ).toBe(key);
+      // Neither wrangler secret put nor deploy wrapper inherited QUONFIG_SDK_KEY in env.
+      expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
       expect(r.out).not.toContain(key);
       expect(r.err).not.toContain(key);
     });
-    it("provisioner: empty QUONFIG_SDK_KEY does not put and passes read-back", () => {
+    it("provisioner: empty or whitespace-only QUONFIG_SDK_KEY does not put and passes read-back when absent", () => {
+      for (const val of ["", "   \t\n  "]) {
+        const r = setup({
+          exists: ["oa-s-billing", "oa-s-provisioner"],
+          secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
+        }).run("provisioner", { QUONFIG_SDK_KEY: val }, "staging");
+        expect(r.code, r.err).toBe(0);
+        expect(puts(r.log)).toEqual([]);
+        expect(deletes(r.log)).toEqual([]);
+        expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
+      }
+    });
+    it("provisioner: unset or whitespace-only QUONFIG_SDK_KEY deletes an existing stale key (with env -u) and verifies absence", () => {
+      for (const env of [{}, { QUONFIG_SDK_KEY: "  \t\n " }]) {
+        const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
+        next.result.bindings.push({
+          type: "secret_text",
+          name: "QUONFIG_SDK_KEY",
+        });
+        const r = setup({
+          exists: ["oa-s-billing", "oa-s-provisioner"],
+          secrets: {
+            "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY"],
+          },
+          next: { "oa-s-provisioner": JSON.stringify(next) },
+        }).run("provisioner", env, "staging");
+        expect(r.code, r.err).toBe(0);
+        expect(puts(r.log)).toEqual([]);
+        expect(deletes(r.log)).toEqual(["QUONFIG_SDK_KEY"]);
+        expect(r.log).toContain(
+          "pnpm exec wrangler secret delete QUONFIG_SDK_KEY --env staging --force",
+        );
+        expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
+      }
+    });
+    it("provisioner: read-back fails when QUONFIG_SDK_KEY was supplied but is absent after deploy", () => {
       const r = setup({
         exists: ["oa-s-billing", "oa-s-provisioner"],
         secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
-      }).run("provisioner", { QUONFIG_SDK_KEY: "" }, "staging");
-      expect(r.code, r.err).toBe(0);
-      expect(puts(r.log)).toEqual([]);
+      }).run(
+        "provisioner",
+        { QUONFIG_SDK_KEY: "qf_sk_missing_readback" },
+        "staging",
+      );
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("want 'OPTOUT_ROOT_KEY,QUONFIG_SDK_KEY'");
+    });
+    it("provisioner: vars_are redacts a drifted plaintext QUONFIG_SDK_KEY binding", () => {
+      const leaked = "qf_sk_PLAINTEXT_DRIFT_SECRET_999";
+      const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
+      next.result.bindings.push({
+        type: "plain_text",
+        name: "QUONFIG_SDK_KEY",
+        text: leaked,
+      });
+      const r = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
+        next: { "oa-s-provisioner": JSON.stringify(next) },
+      }).run("provisioner", {}, "staging");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain('"QUONFIG_SDK_KEY":"<redacted>"');
+      expect(r.err).not.toContain(leaked);
+      expect(r.out).not.toContain(leaked);
     });
     it("provisioner: any other extra secret is still refused", () => {
       const r = setup({

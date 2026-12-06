@@ -2017,6 +2017,61 @@ describe("OAuth namespace: born on d1, and its removal (#1008)", () => {
       expect(s.row(a.id).state).toBe("active");
     });
 
+    it("rollback with quonfigSdkKey unset deletes QUONFIG_SDK_KEY and drops QUONFIG_ENV so verify_clean passes", async () => {
+      const s = setup();
+      const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qfrb")));
+      await s.mk({ quonfigSdkKey: QK }).upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).secret).toBe(QK);
+      expect(bits(s, a.id).env).toBe("staging");
+      await s.mk({}).rollback(a.id);
+      expect(s.scriptOf(a.id)?.secrets.has("QUONFIG_SDK_KEY")).toBe(false);
+      expect(bits(s, a.id).names).not.toContain("QUONFIG_ENV");
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("verifyCleanRefusal checks QUONFIG_SDK_KEY presence matches quonfig", async () => {
+      const { CREATE_SECRETS } = await import("../src/wfp.js");
+      const base: VerifyCleanInput = {
+        id: W2_ID,
+        sent: {
+          bindings: [{ name: "PLAN", type: "plain_text", text: "paid" }],
+        },
+        rec: { variant: "release" } as unknown as ReleaseRecord,
+        broker: false,
+        codes: false,
+        testHooks: false,
+        lastTag: "v1",
+        tag: "v1",
+      };
+      const liveBindings = [{ name: "PLAN", type: "plain_text", text: "paid" }];
+      const withKey = [...CREATE_SECRETS, "QUONFIG_SDK_KEY"];
+      const withoutKey = [...CREATE_SECRETS];
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withKey },
+          { ...base, quonfig: true },
+        ),
+      ).toBeNull();
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withoutKey },
+          { ...base, quonfig: true },
+        ),
+      ).toBe("secret QUONFIG_SDK_KEY is missing");
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withKey },
+          { ...base, quonfig: false },
+        ),
+      ).toBe("secret QUONFIG_SDK_KEY is not expected");
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withoutKey },
+          { ...base, quonfig: false },
+        ),
+      ).toBeNull();
+    });
+
     it("never leaks QUONFIG_SDK_KEY in the stored row, audit, stored metadata, or errors", async () => {
       const s = setup();
       const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qflog")));
