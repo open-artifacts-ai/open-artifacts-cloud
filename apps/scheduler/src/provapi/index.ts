@@ -62,31 +62,60 @@ export const tickRunsFleet = (env: Pick<ProvapiEnv, "FLEET_SMOKE">) =>
 
 /** Bound fleetMarks so a slow D1 write never starves alert evaluation. */
 export const FLEET_MARKS_TIMEOUT_MS = 5_000;
+/** Bound the active-key snapshot so a stalled read falls back to stepping every key. */
+export const ACTIVE_KEYS_TIMEOUT_MS = 3_000;
+
+export interface AlertsTickOptions {
+  /** Tests only: override the fleetMarks timeout. */
+  fleetMarksTimeoutMs?: number;
+  /** Tests only: override the activeAlertKeys snapshot timeout. */
+  activeKeysTimeoutMs?: number;
+}
 
 /** The scheduler opens and clears every alert here, and only here. */
-export async function alertsTick(env: ProvapiEnv, now: number): Promise<void> {
+export async function alertsTick(
+  env: ProvapiEnv,
+  now: number,
+  o: AlertsTickOptions = {},
+): Promise<void> {
   // The fleet's alert marks first, so the conditions read this tick's even
-  // where no fleet duty runs (cloud #264). A failure or timeout only logs;
-  // the conditions read the marks as they are.
+  // where no fleet duty runs (cloud #264). A failure or timeout only logs,
+  // and marks fleet conditions unknown rather than acting on stale marks.
+  let fleetMarksOk = true;
   try {
-    await within(fleetMarks(env, now), FLEET_MARKS_TIMEOUT_MS);
+    await within(
+      fleetMarks(env, now),
+      o.fleetMarksTimeoutMs ?? FLEET_MARKS_TIMEOUT_MS,
+    );
   } catch (e) {
+    fleetMarksOk = false;
     console.error("provapi fleet marks_failed", dutyCategory(e));
   }
-  const [c, active] = await Promise.all([
-    alertConditions(
-      env.PLATFORM_DB,
-      env.PROVISIONER,
-      { now, signupDailyCap: signupDailyCap(env.SIGNUP_DAILY_CAP) },
-      {
-        versionMetadata: env.CF_VERSION_METADATA,
-        fleetCanary: env.FLEET_CANARY,
-        fleetSmoke: env.FLEET_SMOKE,
-        fleetSoakMin: env.FLEET_SOAK_MIN,
-      },
-    ),
-    activeAlertKeys(env.PLATFORM_DB),
-  ]);
+  const c = await alertConditions(
+    env.PLATFORM_DB,
+    env.PROVISIONER,
+    { now, signupDailyCap: signupDailyCap(env.SIGNUP_DAILY_CAP) },
+    {
+      versionMetadata: env.CF_VERSION_METADATA,
+      fleetCanary: env.FLEET_CANARY,
+      fleetSmoke: env.FLEET_SMOKE,
+      fleetSoakMin: env.FLEET_SOAK_MIN,
+      fleetMarksOk,
+    },
+  );
+  // Snapshot active keys AFTER alertConditions resolves so any alert opened by
+  // another tick before alertConditions observed false is present in the
+  // snapshot and never skips stepAlert. Bound the read so a stall falls back
+  // to stepping every key rather than blocking confirmed alerts.
+  let active: Set<string> | null;
+  try {
+    active = await within(
+      activeAlertKeys(env.PLATFORM_DB),
+      o.activeKeysTimeoutMs ?? ACTIVE_KEYS_TIMEOUT_MS,
+    );
+  } catch {
+    active = null;
+  }
   await Promise.all([
     ...ALERT_KEYS.map(async (k) => {
       const cond = c[k];

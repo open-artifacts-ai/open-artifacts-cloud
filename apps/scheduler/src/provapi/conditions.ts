@@ -131,6 +131,8 @@ export async function alertConditions(
     fleetSmoke?: string;
     /** FLEET_SOAK_MIN: with the smoke off, canary_blocked's window follows it. */
     fleetSoakMin?: string;
+    /** False when fleetMarks failed or timed out: fleet keys are unknown. */
+    fleetMarksOk?: boolean;
   } = {},
 ): Promise<Record<AlertKey, Condition>> {
   const [sql, token, fleet] = await Promise.all([
@@ -145,6 +147,7 @@ export async function alertConditions(
         FLEET_SOAK_MIN: o.fleetSoakMin,
       },
       input.now,
+      { fleetMarksOk: o.fleetMarksOk },
     ),
   ]);
   return {

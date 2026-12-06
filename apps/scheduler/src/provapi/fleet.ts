@@ -1678,16 +1678,13 @@ const isHeld = async (
   target: string,
   canary: string | null,
 ) => {
-  const [held, { results }] = await Promise.all([
-    d1(db.prepare(HELD).bind(target).first()),
-    d1(
-      db.prepare(RETRIES).bind(canary, target).all<{
-        version: string | null;
-        due: number;
-      }>(),
-    ),
-  ]);
-  if (held !== null) return true;
+  if ((await d1(db.prepare(HELD).bind(target).first())) !== null) return true;
+  const { results } = await d1(
+    db.prepare(RETRIES).bind(canary, target).all<{
+      version: string | null;
+      due: number;
+    }>(),
+  );
   return results.some((r) => {
     if (!r.due) return true;
     try {
@@ -1718,8 +1715,12 @@ export async function fleetConditions(
     | "FLEET_SOAK_MIN"
   >,
   now: number,
+  o: { fleetMarksOk?: boolean } = {},
 ): Promise<{ fleet_halted: Condition; version_skew: Condition }> {
   const unknown: Condition = { open: null, rows: [] };
+  if (o.fleetMarksOk === false) {
+    return { fleet_halted: unknown, version_skew: unknown };
+  }
   const db = env.PLATFORM_DB;
   const target = fleetTarget(env.CF_VERSION_METADATA);
   const canary = fleetCanary(env.FLEET_CANARY);

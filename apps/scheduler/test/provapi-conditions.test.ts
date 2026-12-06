@@ -701,4 +701,27 @@ describe("parallelism and timeout isolation", () => {
     expect([...seen].sort()).toEqual(["fleet", "sql", "token"]);
     for (const k of CONDITION_KEYS) expect(r[k].open, k).toBe(false);
   });
+
+  it("alertConditions returns open: null for fleet keys when fleetMarksOk is false", async () => {
+    const now = Date.UTC(2030, 0, 1);
+    const id = installId();
+    await install(id);
+    await FIXTURES.fleet_halted.open({ now, install: id });
+    await FIXTURES.version_skew.open({ now, install: id });
+    const r = await alertConditions(
+      db,
+      fakeProvisionerRpc({ tokenStatus: ACTIVE }),
+      { now, signupDailyCap: CAP },
+      {
+        versionMetadata: meta(now),
+        fleetCanary: "ifhx5rpmrhwh",
+        fleetMarksOk: false,
+      },
+    );
+    expect(r.fleet_halted).toEqual({ open: null, rows: [] });
+    expect(r.version_skew).toEqual({ open: null, rows: [] });
+    expect(r.job_failed.open).toBe(true);
+    expect(r.prodclean_failed.open).toBe(false);
+    expect(r.token_invalid.open).toBe(false);
+  });
 });

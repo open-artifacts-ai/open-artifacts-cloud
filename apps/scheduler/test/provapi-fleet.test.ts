@@ -4055,4 +4055,32 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
     expect(await retryMarks()).toEqual([]);
     expect(member).toBeTruthy();
   });
+
+  it("isHeld short-circuits on positive HELD without querying RETRIES", async () => {
+    const lines = captureLogs(vi.spyOn);
+    const canary = await on(TARGET, { created: 0 });
+    await fleetJob(canary, { status: "done", to: TARGET });
+    let retriesQueried = 0;
+    const wrappedDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            if (sql.includes("fleet-%-r1")) {
+              retriesQueried += 1;
+              throw new Error("RETRIES must not run when HELD matches");
+            }
+            return t.prepare(sql);
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const f = fakes({ canary });
+    const c = await fleetConditions(
+      { ...f.env, PLATFORM_DB: wrappedDb },
+      NOW + 2 * MIN,
+    );
+    expect(c.fleet_halted).toEqual({ open: null, rows: [] });
+    expect(retriesQueried).toBe(0);
+    expect(lines).not.toContain("provapi alert fleet query_error");
+  });
 });

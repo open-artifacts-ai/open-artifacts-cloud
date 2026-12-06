@@ -757,4 +757,163 @@ describe("alertsTick concurrency and closed-key fast path", () => {
       "Open Artifacts staging: cleared, prod-clean check failed",
     ]);
   });
+
+  it("snapshots activeAlertKeys strictly after alertConditions so mid-tick opens still clear", async () => {
+    captureLogs(vi.spyOn);
+    const events: string[] = [];
+    const wrappedDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            if (sql.includes("*_opened_at")) events.push("activeAlertKeys");
+            return t.prepare(sql);
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const m = mail();
+    const rpc = {
+      ...fakeProvisionerRpc(),
+      tokenStatus: async () => {
+        events.push("tokenStatus:start");
+        // Simulate another tick opening and notifying prodclean_failed while
+        // alertConditions is in flight and observing false.
+        await db.batch([
+          db
+            .prepare(
+              "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+            )
+            .bind("prodclean_failed_opened_at", T0 - TICK),
+          db
+            .prepare(
+              "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+            )
+            .bind("prodclean_failed_notified_at", T0 - TICK),
+        ]);
+        events.push("tokenStatus:end");
+        return {
+          status: "active" as const,
+          expiresAt: T0 + 100 * DAY,
+          daysLeft: 100,
+        };
+      },
+    };
+    await alertsTick(m.env({ PLATFORM_DB: wrappedDb, PROVISIONER: rpc }), T0);
+    expect(events).toEqual([
+      "tokenStatus:start",
+      "tokenStatus:end",
+      "activeAlertKeys",
+    ]);
+    expect(m.subjects()).toEqual([
+      "Open Artifacts staging: cleared, prod-clean check failed",
+    ]);
+  });
+
+  it("falls back to stepping all keys when activeAlertKeys times out", async () => {
+    captureLogs(vi.spyOn);
+    await insert("prodclean_reports", { at: T0, ok: 0, code: "dirty" });
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+        )
+        .bind("job_failed_opened_at", T0 - TICK),
+      db
+        .prepare(
+          "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+        )
+        .bind("job_failed_notified_at", T0 - TICK),
+    ]);
+    const stalledSnapshotDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            const stmt = t.prepare(sql);
+            if (!sql.includes("*_opened_at")) return stmt;
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === "all") return () => new Promise(() => {});
+                return Reflect.get(st, sp);
+              },
+            });
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const m = mail();
+    const rpc = fakeProvisionerRpc({
+      tokenStatus: {
+        status: "active",
+        expiresAt: T0 + 100 * DAY,
+        daysLeft: 100,
+      },
+    });
+    await alertsTick(
+      m.env({ PLATFORM_DB: stalledSnapshotDb, PROVISIONER: rpc }),
+      T0,
+      { activeKeysTimeoutMs: 10 },
+    );
+    expect(m.subjects().sort()).toEqual([
+      "Open Artifacts staging: cleared, jobs failed",
+      "Open Artifacts staging: prod-clean check failed",
+    ]);
+  });
+
+  it("leaves fleet conditions unknown when fleetMarks times out instead of acting on stale marks", async () => {
+    const lines = captureLogs(vi.spyOn);
+    const canary = "i000000000c1";
+    // Seed stale fleet marks that would otherwise open fleet_halted and version_skew.
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+        )
+        .bind("fleet_blocked:0.93.0", T0 - 50 * 60_000),
+      db
+        .prepare(
+          "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+        )
+        .bind(`fleet_behind:${canary}`, T0 - 10 * H),
+    ]);
+    let fleetStateCalls = 0;
+    const stalledMarksDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            const stmt = t.prepare(sql);
+            if (!sql.includes("platform_verified:*")) return stmt;
+            fleetStateCalls += 1;
+            if (fleetStateCalls !== 1) return stmt;
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === "all") return () => new Promise(() => {});
+                return Reflect.get(st, sp);
+              },
+            });
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const m = mail();
+    const rpc = fakeProvisionerRpc({
+      tokenStatus: {
+        status: "active",
+        expiresAt: T0 + 100 * DAY,
+        daysLeft: 100,
+      },
+    });
+    await alertsTick(
+      m.env({
+        PLATFORM_DB: stalledMarksDb,
+        PROVISIONER: rpc,
+        CF_VERSION_METADATA: { id: "x", tag: "v0.93.0", timestamp: "" },
+        FLEET_CANARY: canary,
+        FLEET_SMOKE: "required",
+      }),
+      T0,
+      { fleetMarksTimeoutMs: 10 },
+    );
+    expect(lines).toContain("provapi fleet marks_failed timeout");
+    expect(m.sent).toEqual([]);
+  });
 });
