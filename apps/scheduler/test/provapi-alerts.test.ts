@@ -25,7 +25,11 @@ import {
   stepAlert,
 } from "../src/provapi/alerts.js";
 import type { ProvapiEnv } from "../src/provapi/env.js";
-import { alertsTick } from "../src/provapi/index.js";
+import {
+  ACTIVE_KEYS_TIMEOUT_MS,
+  alertsTick,
+  FLEET_MARKS_TIMEOUT_MS,
+} from "../src/provapi/index.js";
 import {
   captureLogs,
   db,
@@ -824,6 +828,10 @@ describe("alertsTick concurrency and closed-key fast path", () => {
         )
         .bind("job_failed_notified_at", T0 - TICK),
     ]);
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
     const stalledSnapshotDb = new Proxy(db, {
       get(t, p) {
         if (p === "prepare")
@@ -832,7 +840,11 @@ describe("alertsTick concurrency and closed-key fast path", () => {
             if (!sql.includes("*_opened_at")) return stmt;
             return new Proxy(stmt, {
               get(st, sp) {
-                if (sp === "all") return () => new Promise(() => {});
+                if (sp === "all")
+                  return () => {
+                    markStarted();
+                    return new Promise(() => {});
+                  };
                 return Reflect.get(st, sp);
               },
             });
@@ -848,11 +860,18 @@ describe("alertsTick concurrency and closed-key fast path", () => {
         daysLeft: 100,
       },
     });
-    await alertsTick(
-      m.env({ PLATFORM_DB: stalledSnapshotDb, PROVISIONER: rpc }),
-      T0,
-      { activeKeysTimeoutMs: 10 },
-    );
+    vi.useFakeTimers();
+    try {
+      const tick = alertsTick(
+        m.env({ PLATFORM_DB: stalledSnapshotDb, PROVISIONER: rpc }),
+        T0,
+      );
+      await started;
+      await vi.advanceTimersByTimeAsync(ACTIVE_KEYS_TIMEOUT_MS);
+      await tick;
+    } finally {
+      vi.useRealTimers();
+    }
     expect(m.subjects().sort()).toEqual([
       "Open Artifacts staging: cleared, jobs failed",
       "Open Artifacts staging: prod-clean check failed",
@@ -876,6 +895,10 @@ describe("alertsTick concurrency and closed-key fast path", () => {
         .bind(`fleet_behind:${canary}`, T0 - 10 * H),
     ]);
     let fleetStateCalls = 0;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
     const stalledMarksDb = new Proxy(db, {
       get(t, p) {
         if (p === "prepare")
@@ -886,7 +909,11 @@ describe("alertsTick concurrency and closed-key fast path", () => {
             if (fleetStateCalls !== 1) return stmt;
             return new Proxy(stmt, {
               get(st, sp) {
-                if (sp === "all") return () => new Promise(() => {});
+                if (sp === "all")
+                  return () => {
+                    markStarted();
+                    return new Promise(() => {});
+                  };
                 return Reflect.get(st, sp);
               },
             });
@@ -902,17 +929,24 @@ describe("alertsTick concurrency and closed-key fast path", () => {
         daysLeft: 100,
       },
     });
-    await alertsTick(
-      m.env({
-        PLATFORM_DB: stalledMarksDb,
-        PROVISIONER: rpc,
-        CF_VERSION_METADATA: { id: "x", tag: "v0.93.0", timestamp: "" },
-        FLEET_CANARY: canary,
-        FLEET_SMOKE: "required",
-      }),
-      T0,
-      { fleetMarksTimeoutMs: 10 },
-    );
+    vi.useFakeTimers();
+    try {
+      const tick = alertsTick(
+        m.env({
+          PLATFORM_DB: stalledMarksDb,
+          PROVISIONER: rpc,
+          CF_VERSION_METADATA: { id: "x", tag: "v0.93.0", timestamp: "" },
+          FLEET_CANARY: canary,
+          FLEET_SMOKE: "required",
+        }),
+        T0,
+      );
+      await started;
+      await vi.advanceTimersByTimeAsync(FLEET_MARKS_TIMEOUT_MS);
+      await tick;
+    } finally {
+      vi.useRealTimers();
+    }
     expect(lines).toContain("provapi fleet marks_failed timeout");
     expect(m.sent).toEqual([]);
   });
