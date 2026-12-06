@@ -76,6 +76,7 @@ case "$*" in
     touch "$STATE/$w.secrets"; grep -qx "$5" "$STATE/$w.secrets" || echo "$5" >> "$STATE/$w.secrets"
     ;;
   "exec wrangler secret delete"*)
+    case "$*" in *--force*) echo "wrangler secret delete does not support --force" >&2; exit 1 ;; esac
     echo "secret-delete $5" >> "$STUB_LOG"
     [ -f "$STATE/fail-delete-$5" ] && exit 1
     if [ -f "$STATE/$w.secrets" ]; then
@@ -147,6 +148,7 @@ case "$path" in
     fi
     if [ "$m" = DELETE ] && [ ! -f "$STATE/fail-delete" ] && [ -f "$STATE/$w.secrets" ] && grep -qx "$n" "$STATE/$w.secrets"; then
       grep -vx "$n" "$STATE/$w.secrets" > "$STATE/s.new" || true; mv "$STATE/s.new" "$STATE/$w.secrets"
+      [ ! -f "$STATE/$w.next.json" ] || { jq --arg n "$n" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.next.json" > "$STATE/b.new"; mv "$STATE/b.new" "$STATE/$w.next.json"; }
       [ ! -f "$STATE/$w.settings.json" ] || { jq --arg n "$n" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.settings.json" > "$STATE/b.new"; mv "$STATE/b.new" "$STATE/$w.settings.json"; }
       ok 'null'
     else echo '{"success":false,"errors":[{"code":10056}]}'; fi

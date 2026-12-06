@@ -681,7 +681,7 @@ describe("deploy-hosted-platform.sh (targets)", () => {
         expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
       }
     });
-    it("provisioner: unset or whitespace-only QUONFIG_SDK_KEY deletes an existing stale key (with env -u) and verifies absence", () => {
+    it("provisioner: unset or whitespace-only QUONFIG_SDK_KEY deletes an existing stale key via CF API and verifies absence", () => {
       const envs: Record<string, string>[] = [
         {},
         { QUONFIG_SDK_KEY: "  \t\n " },
@@ -701,9 +701,9 @@ describe("deploy-hosted-platform.sh (targets)", () => {
         }).run("provisioner", env, "staging");
         expect(r.code, r.err).toBe(0);
         expect(puts(r.log)).toEqual([]);
-        expect(deletes(r.log)).toEqual(["QUONFIG_SDK_KEY"]);
-        expect(r.log).toContain(
-          "pnpm exec wrangler secret delete QUONFIG_SDK_KEY --env staging --force",
+        expect(deletes(r.log)).toEqual([]);
+        expect(r.writes).toContain(
+          "WRITE DELETE /workers/scripts/oa-s-provisioner/secrets/QUONFIG_SDK_KEY ",
         );
         expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
       }
@@ -720,14 +720,22 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.code).toBe(1);
       expect(r.err).toContain("want 'OPTOUT_ROOT_KEY,QUONFIG_SDK_KEY'");
     });
-    it("provisioner: vars_are redacts a drifted plaintext QUONFIG_SDK_KEY binding", () => {
-      const leaked = "qf_sk_PLAINTEXT_DRIFT_SECRET_999";
+    it("provisioner: vars_are redacts drifted plaintext QUONFIG_SDK_KEY and TURNSTILE_SITEKEY bindings", () => {
+      const leakedQuonfig = "qf_sk_PLAINTEXT_DRIFT_SECRET_999";
+      const leakedTurnstile = "0x4AAAAAAA_PLAINTEXT_DRIFT_SITEKEY_999";
       const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
-      next.result.bindings.push({
-        type: "plain_text",
-        name: "QUONFIG_SDK_KEY",
-        text: leaked,
-      });
+      next.result.bindings.push(
+        {
+          type: "plain_text",
+          name: "QUONFIG_SDK_KEY",
+          text: leakedQuonfig,
+        },
+        {
+          type: "plain_text",
+          name: "TURNSTILE_SITEKEY",
+          text: leakedTurnstile,
+        },
+      );
       const r = setup({
         exists: ["oa-s-billing", "oa-s-provisioner"],
         secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
@@ -735,8 +743,11 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       }).run("provisioner", {}, "staging");
       expect(r.code).toBe(1);
       expect(r.err).toContain('"QUONFIG_SDK_KEY":"<redacted>"');
-      expect(r.err).not.toContain(leaked);
-      expect(r.out).not.toContain(leaked);
+      expect(r.err).toContain('"TURNSTILE_SITEKEY":"<redacted>"');
+      expect(r.err).not.toContain(leakedQuonfig);
+      expect(r.err).not.toContain(leakedTurnstile);
+      expect(r.out).not.toContain(leakedQuonfig);
+      expect(r.out).not.toContain(leakedTurnstile);
     });
     it("provisioner: any other extra secret is still refused", () => {
       const r = setup({
