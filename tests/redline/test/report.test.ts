@@ -965,6 +965,8 @@ describe("nightly-only: P30 is accepted on a scheduled run and never on a candid
       {},
       { GITHUB_EVENT_NAME: "" },
       { GITHUB_EVENT_NAME: "workflow_dispatch" },
+      { GITHUB_EVENT_NAME: "push" },
+      { GITHUB_EVENT_NAME: "push", REDLINE_DISPATCH: "1" },
       { GITHUB_EVENT_NAME: "workflow_call" },
       { GITHUB_EVENT_NAME: "SCHEDULE" },
       { GITHUB_EVENT_NAME: "schedule", REDLINE_DISPATCH: "1" },

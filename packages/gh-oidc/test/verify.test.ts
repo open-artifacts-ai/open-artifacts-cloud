@@ -144,6 +144,7 @@ describe("constants", () => {
     expect([...GITHUB_OIDC_EVENT_NAMES]).toEqual([
       "schedule",
       "workflow_dispatch",
+      "push",
     ]);
     expect(Object.keys(pins).sort()).toEqual(
       [
@@ -174,6 +175,16 @@ describe("verify (4.4)", () => {
       opts(srv),
     );
     expect(c.event_name).toBe("workflow_dispatch");
+  });
+
+  it("accepts push on refs/heads/main", async () => {
+    const srv = jwksServer(() => [key.jwk]);
+    const c = await verify(
+      await sign({ ...good(), event_name: "push" }),
+      pins,
+      opts(srv),
+    );
+    expect(c.event_name).toBe("push");
   });
 
   it("refuses malformed input", async () => {
@@ -241,6 +252,12 @@ describe("verify (4.4)", () => {
     ],
     ["environment", { environment: "production" }, "environment"],
     ["event_name", { event_name: "pull_request" }, "event_name"],
+    [
+      "event_name pull_request_target",
+      { event_name: "pull_request_target" },
+      "event_name",
+    ],
+    ["event_name release", { event_name: "release" }, "event_name"],
     [
       "runner_environment",
       { runner_environment: "self-hosted" },

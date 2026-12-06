@@ -848,7 +848,7 @@ jobs:
           # 1 with the prod probe off: the suite refuses a prod entry and the
           # gate accepts prod-clean as not-applicable on this run only.
           REDLINE_NO_PROD: ${{ toJSON(inputs.prod_inventory) == 'false' && '1' || '' }}
-          REDLINE_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+          REDLINE_DISPATCH: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && '1' || '' }}
           # The plan: unset or empty is the 5-lane plan, `serial` the plan of
           # before #1730 (a settings flip, no code change). Anything else
           # fails the run before any case starts (tests/redline/src/lanes.ts).

@@ -228,11 +228,41 @@ describe("GitHub OIDC principal (4.4)", () => {
       { repository_id: "1" },
       { aud: "https://api.open-artifacts.app" },
       { exp: S - 61, iat: S - 300, nbf: S - 300 },
-      { event_name: "push" },
+      { event_name: "pull_request" },
     ])
       expect(
         await oidcPrincipal(req(), stagingEnv(), await jwt(over), vopts()),
       ).toEqual(unauth);
+  });
+
+  it("accepts push on redline-staging.yml@refs/heads/main, refuses pull_request and off-main push", async () => {
+    const p = await oidcPrincipal(
+      req(),
+      stagingEnv(),
+      await jwt({ event_name: "push" }),
+      vopts(),
+    );
+    expect(p).toMatchObject({
+      kind: "oidc",
+      actorKey: "oidc:4242",
+      oidcWorkflow: "redline",
+    });
+    expect(
+      await oidcPrincipal(
+        req(),
+        stagingEnv(),
+        await jwt({ event_name: "pull_request" }),
+        vopts(),
+      ),
+    ).toEqual(unauth);
+    expect(
+      await oidcPrincipal(
+        req(),
+        stagingEnv(),
+        await jwt({ event_name: "push", ref: "refs/heads/feature" }),
+        vopts(),
+      ),
+    ).toEqual(unauth);
   });
 
   it("x-oa-test-user a|b|c: the self-serve test user (M4)", async () => {
