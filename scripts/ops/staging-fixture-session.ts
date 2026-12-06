@@ -59,9 +59,10 @@ const TEST_HOOKS_READY_MAX_ATTEMPTS = 5;
 const TRANSIENT_RETRY_BASE_MS = 500;
 const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
 // Safe identifier token for structured API error fields (error.code,
-// details.reason, details.outcome). Rejects digits-first values (like 8-digit
-// OTPs), whitespace, base64url secrets, and oa_* prefixes.
-const SAFE_OTP_ERROR_TOKEN_RE = /^(?!oa_)[a-z][a-z0-9_-]{0,31}$/;
+// details.reason, details.outcome). Rejects digits (blocking 8-digit OTPs,
+// otp_12345678, and hex strings), whitespace, base64url secrets, and oa_*
+// prefixes while keeping symbolic snake_case/kebab-case codes.
+const SAFE_OTP_ERROR_TOKEN_RE = /^(?!oa_)[a-z][a-z_-]{0,31}$/;
 // /__test/otp/latest's no_code 404 carries error.details.outcome (the last
 // code-send outcome, from @oa/shared's TEST_OTP_OUTCOMES). Only "pending"
 // means "no code yet, ask again"; every other value is final for that request.
@@ -200,8 +201,10 @@ async function postJson(
  * Probes `/__test/otp/latest` (with `wait: 0`) to confirm a freshly deployed
  * install's `/__test/*` routes and `TEST_HOOK_KEY` have propagated before the
  * first email-code sign-in. A 200 or an authenticated 404 carrying
- * `error.details.reason` proves the hook key was verified; a bare 404 (no
- * `details.reason`) or 502/503/504 is retried with bounded exponential backoff.
+ * `error.details.reason === "no_code"` proves the hook key was verified; other
+ * explicit 404 reasons (e.g. `bad_route`, `bad_input`) fail fast; a bare 404
+ * (no `details.reason`) or 502/503/504 is retried with bounded exponential
+ * backoff.
  */
 export async function waitForTestHooksReady(
   fetcher: typeof fetch,
@@ -228,7 +231,7 @@ export async function waitForTestHooksReady(
     }
     const body = await res.json().catch(() => null);
     const parsed = parseOtpErrorBody(body);
-    if (res.status === 404 && parsed.reason !== undefined) {
+    if (res.status === 404 && parsed.reason === "no_code") {
       return;
     }
     lastError = formatOtpError(res.status, parsed);

@@ -1014,8 +1014,8 @@ it("fetchLatestOtp surfaces structured error.code, details.reason, and details.o
         error: {
           code: "oa_pat_secret_in_code",
           details: {
-            reason: "12345678",
-            outcome: "Bearer topsecret token",
+            reason: "otp_12345678",
+            outcome: "deadbeef01",
           },
         },
       },
@@ -1129,6 +1129,28 @@ it("waitForTestHooksReady retries bare 404 until /__test/ accepts the hook key, 
   ).resolves.toBeUndefined();
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(delays).toEqual([100]);
+
+  // Non-no_code explicit 404 reasons (e.g. bad_route, bad_input) fail fast without retrying.
+  delays.length = 0;
+  for (const reason of ["bad_route", "bad_input"]) {
+    const badReasonFetcher = vi.fn(async () =>
+      Response.json(
+        { error: { code: "not_found", details: { reason } } },
+        { status: 404 },
+      ),
+    );
+    await expect(
+      waitForTestHooksReady(badReasonFetcher, origin, "hk-secret", {
+        delay,
+        maxAttempts: 3,
+        baseDelayMs: 50,
+      }),
+    ).rejects.toThrow(
+      `/__test/otp/latest: HTTP 404 (code=not_found, reason=${reason})`,
+    );
+    expect(badReasonFetcher).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+  }
 
   // Never ready -> fails clearly with attempt count and error.code.
   delays.length = 0;

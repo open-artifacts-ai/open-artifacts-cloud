@@ -3900,7 +3900,7 @@ describe("fixture --guest signed-in storageState (#751)", () => {
           for (let i = 1; i <= opts.mcp.count; i++) {
             const name = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
             const fullPath = join(opts.mcp.mcpDir, name);
-            writeFileSync(fullPath, "{}\n", { mode: 0o600 });
+            writeFileSync(fullPath, "{}\n", { mode: 0o600, flag: "wx" });
             opts.mcp.onWritten?.(name);
             mcpConfigs.push(fullPath);
           }
@@ -4017,17 +4017,48 @@ describe("fixture --guest signed-in storageState (#751)", () => {
             storageState: "/tmp/t-sess-p2.json",
           },
         ],
-        mcpConfigs: [join(mcpBase, "t-sess-88101-agent-1.json")],
+        mcpConfigs: [join(mcpBase, "t-sess-1700000000000-agent-1.json")],
       });
       expect(lines[0]).not.toContain("plain-hk-sess");
       expect(lines[0]).not.toContain("secret-owner-cookie");
       expect(lines[0]).not.toContain("secret-p1");
 
-      // --delete cleans up the MCP config recorded by --sessions.
+      // Re-running --sessions --mcp on the same slug (even with identical d.now())
+      // allocates a fresh non-colliding numeric mcpRunId without EEXIST.
+      expect(
+        await main(
+          [
+            "--slug",
+            "t-sess",
+            "--sessions",
+            "--role",
+            "admin",
+            "--people=2",
+            "--mcp",
+          ],
+          deps,
+        ),
+      ).toBe(0);
+      expect(gh).not.toHaveBeenCalled();
+      const out2 = JSON.parse(lines[1] ?? "{}") as Record<string, unknown>;
+      expect(out2.mcpConfigs).toEqual([
+        join(mcpBase, "t-sess-1700000000001-agent-1.json"),
+      ]);
+      expect(
+        existsSync(join(mcpBase, "t-sess-1700000000000-agent-1.json")),
+      ).toBe(true);
+      expect(
+        existsSync(join(mcpBase, "t-sess-1700000000001-agent-1.json")),
+      ).toBe(true);
+
+      // --delete cleans up all MCP configs recorded by --sessions.
       expect(await main(["--slug", "t-sess", "--delete"], deps)).toBe(0);
-      expect(existsSync(join(mcpBase, "t-sess-88101-agent-1.json"))).toBe(
-        false,
-      );
+      expect(
+        existsSync(join(mcpBase, "t-sess-1700000000000-agent-1.json")),
+      ).toBe(false);
+      expect(
+        existsSync(join(mcpBase, "t-sess-1700000000001-agent-1.json")),
+      ).toBe(false);
     } finally {
       rmSync(receiptBase, { recursive: true, force: true });
       rmSync(mcpBase, { recursive: true, force: true });

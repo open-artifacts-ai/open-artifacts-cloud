@@ -1683,10 +1683,26 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     let receipt: FixtureReceipt = saved;
     const noDomains = req.noDomains || saved.noDomains === true;
     const inviteViaOwner = req.role === "admin" || noDomains;
-    const mcpRunId =
-      typeof saved.runId === "string" && /^\d+$/.test(saved.runId)
-        ? saved.runId
-        : String(d.now());
+    const usedMcpRunIds = new Set<string>();
+    if (typeof saved.runId === "string" && /^\d+$/.test(saved.runId)) {
+      usedMcpRunIds.add(saved.runId);
+    }
+    const slugPrefix = `${req.slug}-`;
+    for (const name of receipt.mcpConfigs ?? []) {
+      if (!name.startsWith(slugPrefix)) continue;
+      const m = /^(\d+)-agent-[12]\.json$/.exec(name.slice(slugPrefix.length));
+      if (m?.[1]) usedMcpRunIds.add(m[1]);
+    }
+    let mcpRunNum = Math.max(0, Math.trunc(d.now()));
+    while (
+      usedMcpRunIds.has(String(mcpRunNum)) ||
+      (mcpDir !== null &&
+        (existsSync(join(mcpDir, `${req.slug}-${mcpRunNum}-agent-1.json`)) ||
+          existsSync(join(mcpDir, `${req.slug}-${mcpRunNum}-agent-2.json`))))
+    ) {
+      mcpRunNum += 1;
+    }
+    const mcpRunId = String(mcpRunNum);
     const memberSessionFn = d.memberSession ?? fixtureMemberSession;
     const sessionRes = await memberSessionFn(
       req.slug,
