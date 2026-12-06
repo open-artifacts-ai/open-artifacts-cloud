@@ -682,7 +682,11 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       }
     });
     it("provisioner: unset or whitespace-only QUONFIG_SDK_KEY deletes an existing stale key (with env -u) and verifies absence", () => {
-      for (const env of [{}, { QUONFIG_SDK_KEY: "  \t\n " }]) {
+      const envs: Record<string, string>[] = [
+        {},
+        { QUONFIG_SDK_KEY: "  \t\n " },
+      ];
+      for (const env of envs) {
         const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
         next.result.bindings.push({
           type: "secret_text",
