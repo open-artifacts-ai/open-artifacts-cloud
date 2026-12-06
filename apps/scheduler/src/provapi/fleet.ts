@@ -462,35 +462,42 @@ async function halts(
 ): Promise<HaltRow[]> {
   const jobs = await failedJobs(db, canary);
   const fromJob = new Set(jobs.map((j) => `${j.version}:${j.install_id}`));
-  const marks: HaltRow[] = [];
+  const markEntries: { install: string; version: string; since: number }[] = [];
   for (const [key, r] of st.rows) {
     if (!key.startsWith(FLEET_HALT_PREFIX)) continue;
     const rest = key.slice(FLEET_HALT_PREFIX.length);
     const i = rest.indexOf(":");
     if (i <= 0 || fromJob.has(rest)) continue;
-    const install = rest.slice(i + 1);
-    const version = rest.slice(0, i);
-    const job = await d1(
-      db
-        .prepare(MARK_JOB)
-        .bind(install, version)
-        .first<{ id: string; kind: string }>(),
-    );
-    // A smoke halt names its check (a fixed word), never a body.
-    const check =
-      install === canary
-        ? smokeCheckOf(st, FLEET_SMOKE_HALT_PREFIX, version)
-        : null;
-    marks.push({
-      install_id: install,
-      job_id: job?.id ?? null,
-      job_kind: job?.kind ?? null,
-      code: check === null ? "fleet_halt" : "smoke_failed",
-      message: check,
+    markEntries.push({
+      install: rest.slice(i + 1),
+      version: rest.slice(0, i),
       since: r.value,
-      version,
     });
   }
+  const marks: HaltRow[] = await Promise.all(
+    markEntries.map(async ({ install, version, since }) => {
+      const job = await d1(
+        db
+          .prepare(MARK_JOB)
+          .bind(install, version)
+          .first<{ id: string; kind: string }>(),
+      );
+      // A smoke halt names its check (a fixed word), never a body.
+      const check =
+        install === canary
+          ? smokeCheckOf(st, FLEET_SMOKE_HALT_PREFIX, version)
+          : null;
+      return {
+        install_id: install,
+        job_id: job?.id ?? null,
+        job_kind: job?.kind ?? null,
+        code: check === null ? "fleet_halt" : "smoke_failed",
+        message: check,
+        since,
+        version,
+      };
+    }),
+  );
   return [...jobs, ...marks].sort(
     (a, b) =>
       a.since - b.since ||
@@ -1025,11 +1032,13 @@ async function verified(
 ): Promise<boolean> {
   const stampKey = `${FLEET_UNVERIFIED_PREFIX}${target}`;
   if (st.rows.has(`${FLEET_VERIFIED_PREFIX}${target}`)) {
-    for (const k of [...st.rows.keys()])
-      if (k.startsWith(FLEET_UNVERIFIED_PREFIX)) {
-        await d1(db.prepare(CLEAR).bind(k).run());
-        st.rows.delete(k);
-      }
+    const stale = [...st.rows.keys()].filter((k) =>
+      k.startsWith(FLEET_UNVERIFIED_PREFIX),
+    );
+    if (stale.length > 0) {
+      await d1(db.batch(stale.map((k) => db.prepare(CLEAR).bind(k))));
+      for (const k of stale) st.rows.delete(k);
+    }
     return true;
   }
   if (!st.rows.has(stampKey)) {
@@ -1612,14 +1621,14 @@ async function trackBehind(
     db.prepare(LAGGING).bind(target).all<{ install_id: string }>(),
   );
   const lagging = new Set(results.map((r) => r.install_id));
+  const stmts: D1PreparedStatement[] = [];
   for (const id of lagging)
     if (!st.behind.has(id))
-      await d1(
-        db.prepare(SET_ONCE).bind(`${FLEET_BEHIND_PREFIX}${id}`, now).run(),
-      );
+      stmts.push(db.prepare(SET_ONCE).bind(`${FLEET_BEHIND_PREFIX}${id}`, now));
   for (const id of st.behind.keys())
     if (!lagging.has(id))
-      await d1(db.prepare(CLEAR).bind(`${FLEET_BEHIND_PREFIX}${id}`).run());
+      stmts.push(db.prepare(CLEAR).bind(`${FLEET_BEHIND_PREFIX}${id}`));
+  if (stmts.length > 0) await d1(db.batch(stmts));
 }
 
 /**
@@ -1706,8 +1715,12 @@ export async function fleetConditions(
     | "FLEET_SOAK_MIN"
   >,
   now: number,
+  o: { fleetMarksOk?: boolean } = {},
 ): Promise<{ fleet_halted: Condition; version_skew: Condition }> {
   const unknown: Condition = { open: null, rows: [] };
+  if (o.fleetMarksOk === false) {
+    return { fleet_halted: unknown, version_skew: unknown };
+  }
   const db = env.PLATFORM_DB;
   const target = fleetTarget(env.CF_VERSION_METADATA);
   const canary = fleetCanary(env.FLEET_CANARY);
@@ -1727,88 +1740,100 @@ export async function fleetConditions(
     message: null,
     ...o,
   });
-  let fleet_halted: Condition;
-  try {
-    const rows: AlertRow[] = (await halts(db, st, canary))
-      .filter(
-        (h) =>
-          (target !== null && h.version === target) ||
-          h.since >= now - FLEET_HALT_ALERT_MS,
+  const evalHalted = async (): Promise<Condition> => {
+    try {
+      const rows: AlertRow[] = (await halts(db, st, canary))
+        .filter(
+          (h) =>
+            (target !== null && h.version === target) ||
+            h.since >= now - FLEET_HALT_ALERT_MS,
+        )
+        .map((r) => ({ ...r, version: r.version ?? undefined }));
+      const stamps = [...st.rows.values()]
+        .filter((r) => r.key.startsWith(FLEET_BLOCKED_PREFIX))
+        .map((r) => r.value);
+      const since = stamps.length > 0 ? Math.min(...stamps) : null;
+      const unconfigured =
+        canary !== null &&
+        target !== null &&
+        fleetSmokeMode(env.FLEET_SMOKE) === "required"
+          ? smokeCheckOf(st, FLEET_SMOKE_CONFIG_PREFIX, target)
+          : null;
+      if (unconfigured !== null)
+        rows.push(
+          row({
+            install_id: canary,
+            code: "smoke_unconfigured",
+            message: unconfigured,
+            since:
+              st.rows.get(
+                `${FLEET_SMOKE_CONFIG_PREFIX}${target}:${unconfigured}`,
+              )?.value ?? now,
+          }),
+        );
+      const unverifiedAt =
+        canary !== null &&
+        target !== null &&
+        !st.rows.has(`${FLEET_VERIFIED_PREFIX}${target}`)
+          ? st.rows.get(`${FLEET_UNVERIFIED_PREFIX}${target}`)?.value
+          : undefined;
+      if (
+        target !== null &&
+        unverifiedAt !== undefined &&
+        now - unverifiedAt >= FLEET_BLOCKED_MS
       )
-      .map((r) => ({ ...r, version: r.version ?? undefined }));
-    const stamps = [...st.rows.values()]
-      .filter((r) => r.key.startsWith(FLEET_BLOCKED_PREFIX))
-      .map((r) => r.value);
-    const since = stamps.length > 0 ? Math.min(...stamps) : null;
-    const unconfigured =
-      canary !== null &&
-      target !== null &&
-      fleetSmokeMode(env.FLEET_SMOKE) === "required"
-        ? smokeCheckOf(st, FLEET_SMOKE_CONFIG_PREFIX, target)
-        : null;
-    if (unconfigured !== null)
-      rows.push(
-        row({
-          install_id: canary,
-          code: "smoke_unconfigured",
-          message: unconfigured,
-          since:
-            st.rows.get(`${FLEET_SMOKE_CONFIG_PREFIX}${target}:${unconfigured}`)
-              ?.value ?? now,
-        }),
-      );
-    const unverifiedAt =
-      canary !== null &&
-      target !== null &&
-      !st.rows.has(`${FLEET_VERIFIED_PREFIX}${target}`)
-        ? st.rows.get(`${FLEET_UNVERIFIED_PREFIX}${target}`)?.value
-        : undefined;
-    if (
-      target !== null &&
-      unverifiedAt !== undefined &&
-      now - unverifiedAt >= FLEET_BLOCKED_MS
-    )
-      rows.push(
-        row({
-          install_id: canary,
-          code: "platform_unverified",
-          since: unverifiedAt,
-          version: target,
-        }),
-      );
-    if (canary !== null && since !== null && now - since >= fleetBlockedMs(env))
-      rows.push(
-        row({
-          install_id: canary,
-          code: "canary_blocked",
-          since,
-          ...(await named(db, canary, target)),
-        }),
-      );
-    if (canary !== null && target === null)
-      rows.push(row({ code: "no_target", since: now }));
-    // Nothing to report, but a batch still unsoaked: no all-clear yet.
-    const held =
-      rows.length === 0 &&
-      target !== null &&
-      (await isHeld(db, target, canary));
-    fleet_halted = held ? unknown : { open: rows.length > 0, rows };
-  } catch {
-    console.error("provapi alert fleet query_error");
-    fleet_halted = unknown;
-  }
-  if (canary === null || target === null)
-    return { fleet_halted, version_skew: unknown };
-  const rows: AlertRow[] = [];
-  for (const [id, at] of st.behind)
-    if (now - at >= FLEET_SKEW_MS)
-      rows.push(
+        rows.push(
+          row({
+            install_id: canary,
+            code: "platform_unverified",
+            since: unverifiedAt,
+            version: target,
+          }),
+        );
+      if (
+        canary !== null &&
+        since !== null &&
+        now - since >= fleetBlockedMs(env)
+      )
+        rows.push(
+          row({
+            install_id: canary,
+            code: "canary_blocked",
+            since,
+            ...(await named(db, canary, target)),
+          }),
+        );
+      if (canary !== null && target === null)
+        rows.push(row({ code: "no_target", since: now }));
+      // Nothing to report, but a batch still unsoaked: no all-clear yet.
+      const held =
+        rows.length === 0 &&
+        target !== null &&
+        (await isHeld(db, target, canary));
+      return held ? unknown : { open: rows.length > 0, rows };
+    } catch {
+      console.error("provapi alert fleet query_error");
+      return unknown;
+    }
+  };
+  const evalSkew = async (): Promise<Condition> => {
+    if (canary === null || target === null) return unknown;
+    const skewed = [...st.behind].filter(([, at]) => now - at >= FLEET_SKEW_MS);
+    const rows = await Promise.all(
+      skewed.map(async ([id, at]) =>
         row({
           install_id: id,
           code: "behind",
           since: at,
           ...(await named(db, id, target)),
         }),
-      );
-  return { fleet_halted, version_skew: { open: rows.length > 0, rows } };
+      ),
+    );
+    return { open: rows.length > 0, rows };
+  };
+  const [fleet_halted, version_skew] = await Promise.all([
+    evalHalted(),
+    evalSkew(),
+  ]);
+  return { fleet_halted, version_skew };
 }

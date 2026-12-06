@@ -545,3 +545,183 @@ describe("unknown conditions are null", () => {
       expect(signupDailyCap(v)).toBe(0);
   });
 });
+
+describe("parallelism and timeout isolation", () => {
+  const deferred = <T = void>() => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  it("sqlConditions runs all SQL queries concurrently", async () => {
+    const gate = deferred();
+    let started = 0;
+    const wrapped = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            const stmt = t.prepare(sql);
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === "bind")
+                  return (...args: unknown[]) => {
+                    const bound = st.bind(...args);
+                    return new Proxy(bound, {
+                      get(b, bp) {
+                        if (bp === "all")
+                          return async () => {
+                            started += 1;
+                            if (started >= SQL_ALERT_KEYS.length)
+                              gate.resolve();
+                            await gate.promise;
+                            return b.all();
+                          };
+                        return Reflect.get(b, bp);
+                      },
+                    });
+                  };
+                return Reflect.get(st, sp);
+              },
+            });
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const r = await sqlConditions(wrapped, {
+      now: Date.UTC(2030, 0, 1),
+      signupDailyCap: CAP,
+    });
+    expect(started).toBe(SQL_ALERT_KEYS.length);
+    for (const k of SQL_ALERT_KEYS) expect(r[k].open, k).toBe(false);
+  });
+
+  it("sqlConditions bounds a hanging query so other keys still resolve", async () => {
+    const lines = captureLogs(vi.spyOn);
+    const stalled = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            const stmt = t.prepare(sql);
+            if (!sql.includes("prodclean_reports")) return stmt;
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === "bind")
+                  return (...args: unknown[]) => {
+                    const bound = st.bind(...args);
+                    return new Proxy(bound, {
+                      get(b, bp) {
+                        if (bp === "all") return () => new Promise(() => {});
+                        return Reflect.get(b, bp);
+                      },
+                    });
+                  };
+                return Reflect.get(st, sp);
+              },
+            });
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const r = await sqlConditions(
+      stalled,
+      { now: Date.UTC(2030, 0, 1), signupDailyCap: CAP },
+      10,
+    );
+    expect(r.prodclean_failed).toEqual({ open: null, rows: [] });
+    expect(r.job_failed.open).toBe(false);
+    expect(lines).toEqual(["provapi alert prodclean_failed query_error"]);
+  });
+
+  it("alertConditions overlaps sqlConditions, tokenConditions and fleetConditions", async () => {
+    const allStarted = deferred();
+    const seen = new Set<string>();
+    const mark = (name: string) => {
+      seen.add(name);
+      if (seen.size === 3) allStarted.resolve();
+    };
+    const wrappedDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            const stmt = t.prepare(sql);
+            if (sql.includes("platform_state")) {
+              return new Proxy(stmt, {
+                get(st, sp) {
+                  if (sp === "all")
+                    return async () => {
+                      mark("fleet");
+                      await allStarted.promise;
+                      return st.all();
+                    };
+                  return Reflect.get(st, sp);
+                },
+              });
+            }
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === "bind")
+                  return (...args: unknown[]) => {
+                    const bound = st.bind(...args);
+                    return new Proxy(bound, {
+                      get(b, bp) {
+                        if (bp === "all")
+                          return async () => {
+                            mark("sql");
+                            await allStarted.promise;
+                            return b.all();
+                          };
+                        return Reflect.get(b, bp);
+                      },
+                    });
+                  };
+                return Reflect.get(st, sp);
+              },
+            });
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const rpc = {
+      ...fakeProvisionerRpc(),
+      tokenStatus: async () => {
+        mark("token");
+        await allStarted.promise;
+        return ACTIVE;
+      },
+    };
+    const now = Date.UTC(2030, 0, 1);
+    const r = await alertConditions(
+      wrappedDb,
+      rpc,
+      { now, signupDailyCap: CAP },
+      { versionMetadata: meta(now), fleetCanary: "ifhx5rpmrhwh" },
+    );
+    expect([...seen].sort()).toEqual(["fleet", "sql", "token"]);
+    for (const k of CONDITION_KEYS) expect(r[k].open, k).toBe(false);
+  });
+
+  it("alertConditions returns open: null for fleet keys when fleetMarksOk is false", async () => {
+    const now = Date.UTC(2030, 0, 1);
+    const id = installId();
+    await install(id);
+    await FIXTURES.fleet_halted.open({ now, install: id });
+    await FIXTURES.version_skew.open({ now, install: id });
+    const r = await alertConditions(
+      db,
+      fakeProvisionerRpc({ tokenStatus: ACTIVE }),
+      { now, signupDailyCap: CAP },
+      {
+        versionMetadata: meta(now),
+        fleetCanary: "ifhx5rpmrhwh",
+        fleetMarksOk: false,
+      },
+    );
+    expect(r.fleet_halted).toEqual({ open: null, rows: [] });
+    expect(r.version_skew).toEqual({ open: null, rows: [] });
+    expect(r.job_failed.open).toBe(true);
+    expect(r.prodclean_failed.open).toBe(false);
+    expect(r.token_invalid.open).toBe(false);
+  });
+});
