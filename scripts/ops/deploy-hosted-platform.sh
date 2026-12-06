@@ -264,7 +264,7 @@ put_secret() {
   v="${v%x}"
   for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
     # A failure returns 1 (an `if` caller turns set -e off).
-    if printf '%s' "$v" | (cd "$root/apps/$2" && pnpm exec wrangler secret put "$3" --env "$env" > /dev/null); then
+    if printf '%s' "$v" | (cd "$root/apps/$2" && env -u QUONFIG_SDK_KEY pnpm exec wrangler secret put "$3" --env "$env" > /dev/null); then
       v=""
       echo "$1: $3 set"
       return 0
@@ -279,6 +279,34 @@ put_secret() {
   echo "$1: putting $3 failed" >&2
   return 1
 }
+# delete_secret <worker> <app dir> <name>: removes a secret via the Cloudflare
+# API with retries (matching put_secret and inventory's retired-key delete).
+# No-op in VERIFY_ONLY or UPLOAD mode (a delete is a live write).
+delete_secret() {
+  if [ -n "$VERIFY_ONLY" ]; then
+    echo "$1: verify only, not deleting $3"
+    return
+  fi
+  if [ -n "$UPLOAD" ]; then
+    echo "$1: upload mode, not deleting $3"
+    return
+  fi
+  local pause="${PUT_RETRY_SLEEP:-5}" a
+  [[ "$pause" =~ ^[0-9]{1,3}$ ]] || { echo "PUT_RETRY_SLEEP must be 0 to 999 seconds" >&2; return 1; }
+  for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
+    if (cf_send DELETE "/workers/scripts/$1/secrets/$3" "" | must "delete $1 $3" > /dev/null); then
+      echo "$1: $3 deleted"
+      return 0
+    fi
+    if [ "$a" -lt "$PUT_ATTEMPTS" ]; then
+      echo "$1: deleting $3 failed (attempt $a of $PUT_ATTEMPTS); trying again" >&2
+      sleep "$pause"
+      pause=$((pause * 3))
+    fi
+  done
+  echo "$1: deleting $3 failed" >&2
+  return 1
+}
 # A secret put deploys a new, untagged Worker version, and the release tag
 # (#1040) must be on the version that serves. A Worker that takes secrets
 # deploys again once they are set (deploys keep secrets).
@@ -287,7 +315,7 @@ deploy() {
   if [ -n "$VERIFY_ONLY" ]; then echo "$target: verify only, not deploying"; return; fi
   if [ -n "$UPLOAD" ]; then upload_candidate "$1"; return; fi
   local rc=0
-  DEPLOY_TAG="${DEPLOY_TAG:-}" bash "$wrapper" "$1" "$env" &
+  env -u QUONFIG_SDK_KEY DEPLOY_TAG="${DEPLOY_TAG:-}" bash "$wrapper" "$1" "$env" &
   WRAPPER_PID=$!
   wait "$WRAPPER_PID" || rc=$?
   WRAPPER_PID=""
@@ -325,7 +353,7 @@ upload_candidate() {
   VF_TMP="$(mktemp)"
   local sf=""
   if jq -e 'length > 0' "$SECRETS_FILE" > /dev/null 2>&1; then sf="$SECRETS_FILE"; fi
-  WRANGLER_MODE=upload DEPLOY_TAG="$DEPLOY_TAG" RELEASE_NONCE="$RELEASE_NONCE" VERSION_OUT="$VF_TMP" SECRETS_FILE="$sf" \
+  env -u QUONFIG_SDK_KEY WRANGLER_MODE=upload DEPLOY_TAG="$DEPLOY_TAG" RELEASE_NONCE="$RELEASE_NONCE" VERSION_OUT="$VF_TMP" SECRETS_FILE="$sf" \
     bash "$wrapper" "$1" "$env" &
   WRAPPER_PID=$!
   wait "$WRAPPER_PID" || rc=$?
@@ -454,6 +482,12 @@ bundle_get() {
 # committed <app> <vars|ratelimits>: the tag's committed values for this env
 # (scripts/ops/wrangler-env.ts), placeholders filled from the environment.
 committed() { node --experimental-strip-types --no-warnings "$root/scripts/ops/wrangler-env.ts" "$root/apps/$1/wrangler.jsonc" "$env" "$2"; }
+# redact_vars <json object>: replaces values of known secret-shaped var names
+# with "<redacted>" so a misconfigured plain_text binding never prints a secret
+# to stderr on drift.
+redact_vars() {
+  jq -S -c 'with_entries(if (.key | test("(^|_)(SECRET|TOKEN|KEY|SITEKEY|PASSWORD|IDENTITIES)$|^FLEET_SMOKE_SHARE_TO$"; "i")) then .value = "<redacted>" else . end)' <<< "$1"
+}
 # vars_are <settings json> <app>: the deployed plain-text vars equal the
 # committed ones exactly (names and values).
 vars_are() {
@@ -461,7 +495,10 @@ vars_are() {
   want="$(ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" committed "$2" vars | jq -S -c .)" || want=""
   [ -n "$want" ] || { echo "can't read $2's committed vars" >&2; exit 1; }
   got="$(jq -S -c '[.result.bindings[] | select(.type == "plain_text") | {(.name): .text}] | add // {}' <<< "$1")"
-  [ "$got" = "$want" ] || { echo "$2 vars: got $got, want $want" >&2; exit 1; }
+  if [ "$got" != "$want" ]; then
+    echo "$2 vars: got $(redact_vars "$got"), want $(redact_vars "$want")" >&2
+    exit 1
+  fi
 }
 # The signups gate (design v7 7), on every Worker that reads it (provisioner,
 # provisioning, scheduler): false; staging also test-users. true opens
@@ -723,7 +760,28 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       if grep -q 'test-signin' <<< "$bundle"; then echo "$W's bundle contains test-signin" >&2; exit 1; fi
       observability_is "$S" provisioning
       ;;
-    provisioner | dispatch)
+    provisioner)
+      W="oa-$P-provisioner"
+      if [ -n "${VERSIONS_DIR:-}" ]; then
+        pending="$VERSIONS_DIR/provisioner.quonfig-delete.pending"
+        if [ -f "$pending" ]; then
+          if ! secret_absent "$W" QUONFIG_SDK_KEY; then
+            delete_secret "$W" provisioner QUONFIG_SDK_KEY || exit 1
+          fi
+          secret_absent "$W" QUONFIG_SDK_KEY || { echo "$W: QUONFIG_SDK_KEY still present after delete" >&2; exit 1; }
+          # Deleting a secret creates an untagged Worker version; re-deploy
+          # through the allowlisted wrapper so the serving version carries
+          # DEPLOY_TAG (#1040).
+          PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" SECRETS_STORE_ID="${SECRETS_STORE_ID:-}" SIGNUP_DAILY_CAP="${SIGNUP_DAILY_CAP:-}" \
+            SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
+          command rm -f "$pending"
+        fi
+      fi
+      # Workers Logs: the committed setting must be the live one (upload can't read it).
+      S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
+      observability_is "$S" provisioner
+      ;;
+    dispatch)
       # Workers Logs: the committed setting must be the live one (upload can't read it).
       S="$(cf_get "/workers/scripts/oa-$P-$target/settings" | must "read oa-$P-$target settings")" || exit 1
       observability_is "$S" "$target"
@@ -818,6 +876,33 @@ case "$target" in
         openssl rand -base64 32 | put_secret "oa-$P-provisioner" provisioner OPTOUT_ROOT_KEY
       fi
     fi
+    # QUONFIG_SDK_KEY (open-artifacts#3947) is optional: trim whitespace so
+    # whitespace-only is treated identically to unset. When non-empty, put it
+    # before the deploy so the version carries it. When empty/unset and
+    # QUONFIG_SDK_KEY currently exists on oa-<p>-provisioner, delete it before
+    # the deploy so unsetting the GitHub deploy secret cleanly deactivates
+    # Quonfig.
+    quonfig_key="${QUONFIG_SDK_KEY:-}"
+    quonfig_key="${quonfig_key#"${quonfig_key%%[![:space:]]*}"}"
+    quonfig_key="${quonfig_key%"${quonfig_key##*[![:space:]]}"}"
+    QUONFIG_WANT=""
+    QUONFIG_DELETE_STAGED=""
+    if [ -n "$quonfig_key" ]; then
+      QUONFIG_WANT=1
+      printf '%s' "$quonfig_key" | put_secret "oa-$P-provisioner" provisioner QUONFIG_SDK_KEY || exit 1
+    elif ! secret_absent "oa-$P-provisioner" QUONFIG_SDK_KEY; then
+      if [ -n "$UPLOAD" ]; then
+        # Prepare never mutates live state (a secret delete is a live write),
+        # and `wrangler versions upload` inherits live secrets onto the
+        # candidate. Defer deletion to post-promote via a pending marker.
+        : > "$VERSIONS_DIR/provisioner.quonfig-delete.pending"
+        QUONFIG_DELETE_STAGED=1
+        echo "oa-$P-provisioner: stale QUONFIG_SDK_KEY deletion deferred to post-promote"
+      else
+        delete_secret "oa-$P-provisioner" provisioner QUONFIG_SDK_KEY || exit 1
+      fi
+    fi
+    quonfig_key=""
     PLATFORM_DB_ID="$PLATFORM_DB_ID" SECRETS_STORE_ID="$SECRETS_STORE_ID" SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" \
       SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
     S="$(settings oa-$P-provisioner)"
@@ -842,13 +927,25 @@ case "$target" in
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
     observability_is "$S" provisioner
-    # POSTHOG_KEY (open-artifacts#2479) is optional: set by hand with wrangler
-    # secret put, never by a deploy; present or absent is clean.
-    got="$(jq -r '[.result.bindings[] | select(.type == "secret_text" and .name != "POSTHOG_KEY") | .name] | join(",")' <<< "$S")"
-    [ "$got" = "$PROVISIONER_SECRET" ] || { echo "oa-$P-provisioner has secret bindings ($got); want '${PROVISIONER_SECRET:-none}'" >&2; exit 1; }
+    want_secrets=()
+    [ -z "$PROVISIONER_SECRET" ] || want_secrets+=("$PROVISIONER_SECRET")
+    [ -z "$QUONFIG_WANT" ] || want_secrets+=("QUONFIG_SDK_KEY")
+    want_csv=""
+    want_sp=""
+    if [ "${#want_secrets[@]}" -gt 0 ]; then
+      want_csv="$(IFS=,; printf '%s' "${want_secrets[*]}")"
+      want_sp="${want_secrets[*]} "
+    fi
+    # POSTHOG_KEY (open-artifacts#2479) is set by hand: present or absent is
+    # clean. QUONFIG_SDK_KEY (open-artifacts#3947) must be present iff the
+    # trimmed input was non-empty, except in upload mode when a stale live key
+    # is deferred to post-promote (the uploaded version inherits live secrets).
+    got="$(jq -r --arg staged "$QUONFIG_DELETE_STAGED" '[.result.bindings[] | select(.type == "secret_text" and .name != "POSTHOG_KEY" and ($staged == "" or .name != "QUONFIG_SDK_KEY")) | .name] | sort | join(",")' <<< "$S")"
+    [ "$got" = "$want_csv" ] || { echo "oa-$P-provisioner has secret bindings ($got); want '${want_csv:-none}'" >&2; exit 1; }
     raw="$(secret_names oa-$P-provisioner)"
-    names="$(grep -vxe POSTHOG_KEY -e '' <<< "$raw" | tr '\n' ' ' || true)"
-    [ "$names" = "${PROVISIONER_SECRET:+$PROVISIONER_SECRET }" ] || { echo "oa-$P-provisioner has secrets '$names'; want '${PROVISIONER_SECRET:-none}'" >&2; exit 1; }
+    [ -z "$QUONFIG_DELETE_STAGED" ] || raw="$(grep -vx QUONFIG_SDK_KEY <<< "$raw" || true)"
+    names="$(grep -vxe POSTHOG_KEY -e '' <<< "$raw" | LC_ALL=C sort | tr '\n' ' ' || true)"
+    [ "$names" = "$want_sp" ] || { echo "oa-$P-provisioner has secrets '$names'; want '${want_csv:-none}'" >&2; exit 1; }
     ;;
   provisioning)
     need PLATFORM_DB_ID; need BROKER_REGISTRY_ID; need DIRECTORY_REGISTRY_ID; need GITHUB_REPOSITORY_ID; need SIGNUP_DAILY_CAP; need SIGNUPS_ENABLED

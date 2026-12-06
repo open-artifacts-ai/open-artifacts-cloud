@@ -74,3 +74,21 @@ describe("the platform PostHog key (open-artifacts#2479)", () => {
     }
   });
 });
+
+describe("the platform Quonfig SDK key (open-artifacts#3947)", () => {
+  it("passes QUONFIG_SDK_KEY from the Worker's own env (trimmed)", async () => {
+    const o = await provisionerOptions(
+      env({ QUONFIG_SDK_KEY: "  qf_sk_test_1234567890  " }),
+      "l",
+      io,
+      "q1",
+    );
+    expect(o.quonfigSdkKey).toBe("qf_sk_test_1234567890");
+  });
+  it("absent, empty, or whitespace-only is omitted cleanly with zero error", async () => {
+    for (const e of [{}, { QUONFIG_SDK_KEY: "" }, { QUONFIG_SDK_KEY: "   " }]) {
+      const o = await provisionerOptions(env(e), "l", io, "q2");
+      expect(o.quonfigSdkKey).toBeUndefined();
+    }
+  });
+});

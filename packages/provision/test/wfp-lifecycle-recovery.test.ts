@@ -1943,6 +1943,146 @@ describe("OAuth namespace: born on d1, and its removal (#1008)", () => {
     });
   });
 
+  describe("the platform Quonfig SDK key (open-artifacts#3947)", () => {
+    const QK = "qf_sk_platform_key_0123456789";
+    const bits = (s: S, id: string) => ({
+      secret: s.scriptOf(id)?.secrets.get("QUONFIG_SDK_KEY"),
+      plainKey: bindingsOf(s, id).find(
+        (b) => b.name === "QUONFIG_SDK_KEY" && b.type === "plain_text",
+      ),
+      env: bindingsOf(s, id).find(
+        (b) => b.name === "QUONFIG_ENV" && b.type === "plain_text",
+      )?.text,
+      names: bindingsOf(s, id).map((b) => b.name),
+    });
+
+    it("create binds QUONFIG_SDK_KEY as a secret (not plaintext) and QUONFIG_ENV=staging in staging", async () => {
+      const s = setup();
+      const p = s.mk({ quonfigSdkKey: QK });
+      const a = keep(await p.create(input("qfa")));
+      const b = keep(await p.create(input("qfb")));
+      for (const i of [a, b]) {
+        const o = bits(s, i.id);
+        expect(o.secret).toBe(QK);
+        expect(o.plainKey).toBeUndefined();
+        expect(o.env).toBe("staging");
+      }
+    });
+
+    it("create binds QUONFIG_ENV=production in prod", async () => {
+      const s = setup({ env: "prod" });
+      const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qfprod")));
+      const o = bits(s, a.id);
+      expect(o.secret).toBe(QK);
+      expect(o.plainKey).toBeUndefined();
+      expect(o.env).toBe("production");
+    });
+
+    it("absent on the platform is absent on the install: no secret, no var, create or upgrade", async () => {
+      const s = setup();
+      const p = s.mk({});
+      const a = keep(await p.create(input("qfoff")));
+      await p.upgrade(a.id, "0.24.0");
+      const o = bits(s, a.id);
+      expect(o.secret).toBeUndefined();
+      expect(s.scriptOf(a.id)?.secrets.has("QUONFIG_SDK_KEY")).toBe(false);
+      expect(o.names).not.toContain("QUONFIG_SDK_KEY");
+      expect(o.names).not.toContain("QUONFIG_ENV");
+    });
+
+    it("upgrade propagates a rotated key, and unsetting it deletes the secret and drops QUONFIG_ENV", async () => {
+      const s = setup();
+      const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qfrot")));
+      const rotated = "qf_sk_rotated_key_9876543210";
+      await s.mk({ quonfigSdkKey: rotated }).upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).secret).toBe(rotated);
+      expect(bits(s, a.id).plainKey).toBeUndefined();
+      expect(bits(s, a.id).env).toBe("staging");
+      await s.mk({}).upgrade(a.id, "0.24.1");
+      expect(s.scriptOf(a.id)?.secrets.has("QUONFIG_SDK_KEY")).toBe(false);
+      expect(bits(s, a.id).names).not.toContain("QUONFIG_ENV");
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("verify_clean accepts toggling QUONFIG_SDK_KEY on during upgrade and rollback stays clean", async () => {
+      const s = setup();
+      const a = keep(await s.mk({}).create(input("qfv")));
+      await s.mk({ quonfigSdkKey: QK }).upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).secret).toBe(QK);
+      expect(bits(s, a.id).env).toBe("staging");
+      expect(s.row(a.id).state).toBe("active");
+      await s.mk({ quonfigSdkKey: QK }).rollback(a.id);
+      expect(bits(s, a.id).secret).toBe(QK);
+      expect(bits(s, a.id).env).toBe("staging");
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("rollback with quonfigSdkKey unset deletes QUONFIG_SDK_KEY and drops QUONFIG_ENV so verify_clean passes", async () => {
+      const s = setup();
+      const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qfrb")));
+      await s.mk({ quonfigSdkKey: QK }).upgrade(a.id, "0.24.0");
+      expect(bits(s, a.id).secret).toBe(QK);
+      expect(bits(s, a.id).env).toBe("staging");
+      await s.mk({}).rollback(a.id);
+      expect(s.scriptOf(a.id)?.secrets.has("QUONFIG_SDK_KEY")).toBe(false);
+      expect(bits(s, a.id).names).not.toContain("QUONFIG_ENV");
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("verifyCleanRefusal checks QUONFIG_SDK_KEY presence matches quonfig", async () => {
+      const { CREATE_SECRETS } = await import("../src/wfp.js");
+      const base: VerifyCleanInput = {
+        id: W2_ID,
+        sent: {
+          bindings: [{ name: "PLAN", type: "plain_text", text: "paid" }],
+        },
+        rec: { variant: "release" } as unknown as ReleaseRecord,
+        broker: false,
+        codes: false,
+        testHooks: false,
+        lastTag: "v1",
+        tag: "v1",
+      };
+      const liveBindings = [{ name: "PLAN", type: "plain_text", text: "paid" }];
+      const withKey = [...CREATE_SECRETS, "QUONFIG_SDK_KEY"];
+      const withoutKey = [...CREATE_SECRETS];
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withKey },
+          { ...base, quonfig: true },
+        ),
+      ).toBeNull();
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withoutKey },
+          { ...base, quonfig: true },
+        ),
+      ).toBe("secret QUONFIG_SDK_KEY is missing");
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withKey },
+          { ...base, quonfig: false },
+        ),
+      ).toBe("secret QUONFIG_SDK_KEY is not expected");
+      expect(
+        verifyCleanRefusal(
+          { bindings: liveBindings, secrets: withoutKey },
+          { ...base, quonfig: false },
+        ),
+      ).toBeNull();
+    });
+
+    it("never leaks QUONFIG_SDK_KEY in the stored row, audit, stored metadata, or errors", async () => {
+      const s = setup();
+      const a = keep(await s.mk({ quonfigSdkKey: QK }).create(input("qflog")));
+      await s.mk({ quonfigSdkKey: QK }).upgrade(a.id, "0.24.0");
+      expect(JSON.stringify(s.row(a.id))).not.toContain(QK);
+      expect(JSON.stringify(s.audit(a.id))).not.toContain(QK);
+      expect(JSON.stringify(s.stored(a.id, a.version))).not.toContain(QK);
+      expect(JSON.stringify(s.stored(a.id, "0.24.0"))).not.toContain(QK);
+    });
+  });
+
   it("flag off: a new install is as before (namespace, binding, no OAUTH_STORE)", async () => {
     const s = setup();
     const inst = keep(await s.mk({ oauthBornD1: false }).create(input("kv")));

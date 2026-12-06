@@ -61,6 +61,7 @@ const pnpm = `
 p=p; case "$*" in *"--env staging"*) p=s ;; esac
 w="oa-$p-$(basename "$PWD")"
 for ((i = 1; i <= $#; i++)); do [ "\${!i}" = --name ] && { j=$((i + 1)); w="\${!j}"; }; done
+[ "\${QUONFIG_SDK_KEY+set}" = set ] && echo "leaked-env pnpm QUONFIG_SDK_KEY" >> "$STUB_LOG"
 case "$*" in
   "exec wrangler deploy"*)
     touch "$STATE/$w.exists"
@@ -73,6 +74,23 @@ case "$*" in
     [ -f "$STATE/fail-put-once-$5" ] && { rm "$STATE/fail-put-once-$5"; exit 1; }
     printf %s "$v" > "$STATE/$w.secret-val-$5"
     touch "$STATE/$w.secrets"; grep -qx "$5" "$STATE/$w.secrets" || echo "$5" >> "$STATE/$w.secrets"
+    ;;
+  "exec wrangler secret delete"*)
+    case "$*" in *--force*) echo "wrangler secret delete does not support --force" >&2; exit 1 ;; esac
+    echo "secret-delete $5" >> "$STUB_LOG"
+    [ -f "$STATE/fail-delete-$5" ] && exit 1
+    if [ -f "$STATE/$w.secrets" ]; then
+      grep -vx "$5" "$STATE/$w.secrets" > "$STATE/s.new" || true
+      mv "$STATE/s.new" "$STATE/$w.secrets"
+    fi
+    if [ -f "$STATE/$w.next.json" ]; then
+      jq --arg n "$5" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.next.json" > "$STATE/b.new"
+      mv "$STATE/b.new" "$STATE/$w.next.json"
+    fi
+    if [ -f "$STATE/$w.settings.json" ]; then
+      jq --arg n "$5" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.settings.json" > "$STATE/b.new"
+      mv "$STATE/b.new" "$STATE/$w.settings.json"
+    fi
     ;;
 esac`;
 // curl: the -K - config must carry the token; answers by path. Writes are
@@ -130,6 +148,7 @@ case "$path" in
     fi
     if [ "$m" = DELETE ] && [ ! -f "$STATE/fail-delete" ] && [ -f "$STATE/$w.secrets" ] && grep -qx "$n" "$STATE/$w.secrets"; then
       grep -vx "$n" "$STATE/$w.secrets" > "$STATE/s.new" || true; mv "$STATE/s.new" "$STATE/$w.secrets"
+      [ ! -f "$STATE/$w.next.json" ] || { jq --arg n "$n" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.next.json" > "$STATE/b.new"; mv "$STATE/b.new" "$STATE/$w.next.json"; }
       [ ! -f "$STATE/$w.settings.json" ] || { jq --arg n "$n" '.result.bindings |= map(select(.name != $n))' "$STATE/$w.settings.json" > "$STATE/b.new"; mv "$STATE/b.new" "$STATE/$w.settings.json"; }
       ok 'null'
     else echo '{"success":false,"errors":[{"code":10056}]}'; fi
@@ -170,6 +189,7 @@ export const wrapperStub = (dir: string) => {
   writeFileSync(
     p,
     `#!/usr/bin/env bash
+[ "\${QUONFIG_SDK_KEY+set}" = set ] && echo "leaked-env wrapper QUONFIG_SDK_KEY" >> "$STUB_LOG"
 if [ "\${WRANGLER_MODE:-}" = upload ]; then
   # cloud #732: a version that serves no traffic. The live Worker is untouched.
   w="oa-$([ "$2" = staging ] && echo s || echo p)-$1"
@@ -782,3 +802,5 @@ export const noDeploy = (log: string[]) =>
   log.filter((l) => /^(pnpm|wrapper|wrangler) /.test(l));
 export const puts = (log: string[]) =>
   log.filter((l) => l.startsWith("stdin-len")).map((l) => l.split(" ")[1]);
+export const deletes = (log: string[]) =>
+  log.filter((l) => l.startsWith("secret-delete")).map((l) => l.split(" ")[1]);

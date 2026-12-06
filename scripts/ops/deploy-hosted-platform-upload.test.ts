@@ -441,6 +441,110 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(r.uploads).toHaveLength(1);
       expect(none(r)).toEqual([]);
     });
+
+    it("uploads with QUONFIG_SDK_KEY in the secrets file and strips it from the child wrapper environment", () => {
+      const key = "qf_sk_UPLOAD_NEVER_LEAK_0123456789";
+      const r = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
+      }).upload("provisioner", { QUONFIG_SDK_KEY: `  ${key}\n` }, "staging");
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain("secrets=QUONFIG_SDK_KEY");
+      expect(r.uploads[0]).toContain("file=yes");
+      expect(none(r)).toEqual([]);
+      expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
+      expect([r.out, r.err, ...r.log].join("\n")).not.toContain(key);
+      expect(r.id).toMatch(/^ffffffff-ffff-4fff-8fff-0{11}1$/);
+    });
+
+    it("stale QUONFIG_SDK_KEY when unset or whitespace-only: upload defers deletion with zero live writes and passes read-back; post-promote deletes and re-deploys tagged", () => {
+      const envs: Record<string, string>[] = [
+        {},
+        { QUONFIG_SDK_KEY: "  \t\n " },
+      ];
+      for (const env of envs) {
+        const s = setup({
+          exists: ["oa-s-billing", "oa-s-provisioner"],
+          secrets: {
+            "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY"],
+          },
+        });
+        const r = s.upload("provisioner", env, "staging");
+        expect(r.code, r.err).toBe(0);
+        expect(r.uploads).toHaveLength(1);
+        expect(r.writes.filter((w) => w.includes("/secrets/"))).toEqual([]);
+        expect(none(r)).toEqual([]);
+        expect(r.log.filter((l) => l.startsWith("leaked-env"))).toEqual([]);
+        expect(r.out).toContain(
+          "oa-s-provisioner: stale QUONFIG_SDK_KEY deletion deferred to post-promote",
+        );
+        expect(r.id).toMatch(/^ffffffff-ffff-4fff-8fff-0{11}1$/);
+
+        const versions = join(s.sb.dir, "versions");
+        expect(
+          existsSync(join(versions, "provisioner.quonfig-delete.pending")),
+        ).toBe(true);
+
+        const post = s.run(
+          "provisioner",
+          {
+            DEPLOY_MODE: "post-promote",
+            VERSIONS_DIR: versions,
+            DEPLOY_TAG: UPLOAD_TAG,
+          },
+          "staging",
+        );
+        expect(post.code, post.err).toBe(0);
+        expect(post.writes.filter((w) => w.includes("/secrets/"))).toEqual([
+          "WRITE DELETE /workers/scripts/oa-s-provisioner/secrets/QUONFIG_SDK_KEY ",
+        ]);
+        expect(
+          post.log.filter((l) => l.startsWith("wrapper provisioner staging")),
+        ).toHaveLength(1);
+        expect(
+          existsSync(join(versions, "provisioner.quonfig-delete.pending")),
+        ).toBe(false);
+      }
+    });
+
+    it("stale QUONFIG_SDK_KEY deferred in upload still refuses any other unexpected secret on the candidate", () => {
+      const r = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: {
+          "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY", "LEAK"],
+        },
+      }).upload("provisioner", {}, "staging");
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("LEAK");
+      expect(r.writes.filter((w) => w.includes("/secrets/"))).toEqual([]);
+      expect(r.id).toBeNull();
+    });
+
+    it("post-promote fails if deleting the deferred stale QUONFIG_SDK_KEY fails", () => {
+      const s = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: {
+          "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY"],
+        },
+        files: { "fail-delete": "" },
+      });
+      const r = s.upload("provisioner", {}, "staging");
+      expect(r.code, r.err).toBe(0);
+      const post = s.run(
+        "provisioner",
+        {
+          DEPLOY_MODE: "post-promote",
+          VERSIONS_DIR: join(s.sb.dir, "versions"),
+          DEPLOY_TAG: UPLOAD_TAG,
+        },
+        "staging",
+      );
+      expect(post.code).not.toBe(0);
+      expect(post.err).toContain(
+        "oa-s-provisioner: deleting QUONFIG_SDK_KEY failed",
+      );
+    });
   });
 
   describe("scheduler", () => {

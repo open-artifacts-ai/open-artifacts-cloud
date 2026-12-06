@@ -184,6 +184,7 @@ describe("deploy-hosted-platform.yml", () => {
       "GOOGLE_CLIENT_SECRET",
       "GOOGLE_DIRECTORY_CLIENT_SECRET",
       "OA_OWNER_EMAIL",
+      "QUONFIG_SDK_KEY",
       "STRIPE_SECRET_KEY",
       "STRIPE_WEBHOOK_SECRET",
     ]);

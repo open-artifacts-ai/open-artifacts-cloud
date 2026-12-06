@@ -255,6 +255,14 @@ export interface WfpOptions {
   /** The optional POSTHOG_HOST var; rendered only with a key, only when set. */
   posthogHost?: string;
   /**
+   * Optional (open-artifacts#3947): the env's Quonfig SDK key (qf_sk_...).
+   * Set, every render (create, update, rollback) binds it as the install's
+   * QUONFIG_SDK_KEY secret_text and sets QUONFIG_ENV ("staging" or
+   * "production"); unset, an install gets neither and an upgrade removes
+   * QUONFIG_SDK_KEY if held. Never logged.
+   */
+  quonfigSdkKey?: string;
+  /**
    * The env's one Turnstile widget (sitekey and secret from the keychain item
    * oa-hosted-<env>-turnstile). Required when codes are on.
    */
@@ -430,6 +438,13 @@ export const INSTALL_OPTOUT_KEY = "INSTALL_OPTOUT_KEY";
  */
 export const POSTHOG_KEY = "POSTHOG_KEY";
 
+/**
+ * open-artifacts#3947: the platform's Quonfig SDK key on an install, so the
+ * public server evaluates Quonfig flags. verify_clean checks its presence or
+ * absence matches whether the platform supplied quonfigSdkKey.
+ */
+export const QUONFIG_SDK_KEY = "QUONFIG_SDK_KEY";
+
 const OPTIONAL_SECRETS: readonly string[] = [
   "OAUTH_COPY_KEY",
   // Legacy (#3024 step 7): installs made before derive-from-SESSION_SECRET
@@ -442,7 +457,8 @@ const OPTIONAL_SECRETS: readonly string[] = [
 /**
  * The exact secret names verify_clean expects on an install (design v7 5.2
  * e, rule 4), sorted: CREATE_SECRETS, BROKER_SIGNING_KEY with the broker,
- * TURNSTILE_SECRET with codes on, TEST_HOOK_KEY iff test hooks.
+ * TURNSTILE_SECRET with codes on, TEST_HOOK_KEY iff test hooks,
+ * OPTOUT_HASH_KEY iff optout, QUONFIG_SDK_KEY iff quonfig.
  */
 export function expectedSecretNames(o: {
   broker: boolean;
@@ -450,6 +466,8 @@ export function expectedSecretNames(o: {
   testHooks: boolean;
   /** open-artifacts#2652: the install carries OPTOUT_HASH_KEY. */
   optout?: boolean;
+  /** open-artifacts#3947: the install carries QUONFIG_SDK_KEY. */
+  quonfig?: boolean;
 }): string[] {
   return [
     ...CREATE_SECRETS,
@@ -457,6 +475,7 @@ export function expectedSecretNames(o: {
     ...(o.codes ? ["TURNSTILE_SECRET"] : []),
     ...(o.testHooks ? ["TEST_HOOK_KEY"] : []),
     ...(o.optout ? ["OPTOUT_HASH_KEY"] : []),
+    ...(o.quonfig ? [QUONFIG_SDK_KEY] : []),
   ].sort();
 }
 
@@ -491,6 +510,8 @@ export interface VerifyCleanInput {
   testHooks: boolean;
   /** open-artifacts#2652: the render carries OPTOUT_HASH_KEY. */
   optout?: boolean;
+  /** open-artifacts#3947: the render carries QUONFIG_SDK_KEY. */
+  quonfig?: boolean;
   /** The template's last Durable Object migration tag (null: none). */
   lastTag: string | null;
   /** The tag the script runs: the upload's, or the row's when none ran. */
@@ -2507,6 +2528,21 @@ export class WfpProvisioner {
       await this.cf.secretDelete(this.target, script, "OPTOUT_HASH_KEY");
   }
 
+  /**
+   * open-artifacts#3947: an install that renders no QUONFIG_SDK_KEY must not
+   * keep one. An update or rollback keeps every secret (keep_bindings) and
+   * verify_clean refuses a secret the render lacks, so one left by an older
+   * render is deleted here, after the upload and before verify_clean.
+   */
+  private async dropQuonfigKey(script: string): Promise<void> {
+    if (this.o.quonfigSdkKey !== undefined) return;
+    await this.hold();
+    if (
+      (await this.cf.secretList(this.target, script)).includes(QUONFIG_SDK_KEY)
+    )
+      await this.cf.secretDelete(this.target, script, QUONFIG_SDK_KEY);
+  }
+
   private metadata(
     id: InstallId,
     m: Meta,
@@ -2593,6 +2629,22 @@ export class WfpProvisioner {
           name: "POSTHOG_HOST",
           text: this.o.posthogHost,
         });
+    }
+    // open-artifacts#3947: the platform's Quonfig SDK key (secret) and env var, when set.
+    if (this.o.quonfigSdkKey !== undefined) {
+      this.sensitive.add(this.o.quonfigSdkKey);
+      meta.bindings.push(
+        {
+          type: "secret_text",
+          name: QUONFIG_SDK_KEY,
+          text: this.o.quonfigSdkKey,
+        },
+        {
+          type: "plain_text",
+          name: "QUONFIG_ENV",
+          text: this.o.env === "staging" ? "staging" : "production",
+        },
+      );
     }
     // An update never drops the secrets already on the script.
     if (r.mode === "update") meta.keep_bindings = ["secret_text", "secret_key"];
@@ -2766,6 +2818,7 @@ export class WfpProvisioner {
         broker: this.o.brokerEnabled === true,
         codes: m.sitekey !== null,
         optout: this.optoutKeyFor(this.o.brokerEnabled === true) !== undefined,
+        quonfig: this.o.quonfigSdkKey !== undefined,
         testHooks,
         lastTag: latest,
         tag,
@@ -2912,6 +2965,9 @@ export class WfpProvisioner {
         if ((await cf.secretList(target, u.script)).includes(POSTHOG_KEY))
           await cf.secretDelete(target, u.script, POSTHOG_KEY);
       }
+      // Same for QUONFIG_SDK_KEY (open-artifacts#3947): absent on the
+      // provisioner means absent on the install.
+      if (u.exists) await this.dropQuonfigKey(u.script);
       // The same for the opt-out key an install no longer renders
       // (open-artifacts#3621): keep_bindings keeps it, and verify_clean
       // refuses a secret the render lacks.
@@ -4160,6 +4216,7 @@ export class WfpProvisioner {
             broker: row.broker_kid !== null,
             codes: m.sitekey !== null,
             optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
+            quonfig: this.o.quonfigSdkKey !== undefined,
             testHooks: m.testHooks,
             lastTag: tagsOf(rel.template).at(-1) ?? null,
             tag: reached,
@@ -4417,6 +4474,8 @@ export class WfpProvisioner {
       "TURNSTILE_SITE_KEY",
       // Platform-rendered (open-artifacts#2479): follows the env, not the version.
       "POSTHOG_HOST",
+      // Platform-rendered (open-artifacts#3947): follows the env, not the version.
+      "QUONFIG_ENV",
       // Platform-rendered (open-artifacts#2652, #3621): the opt-out switch and
       // its link follow the platform, so a rollback is not refused when the
       // list is turned on or off between renders.
@@ -4522,6 +4581,7 @@ export class WfpProvisioner {
     assertOwnResource(n.script, this.env);
     await this.hold();
     await this.cf.scriptUpload(this.target, n.script, meta, mods.modules);
+    await this.dropQuonfigKey(n.script);
     await this.dropOptoutKey(n.script, row.broker_kid !== null);
     try {
       await this.hold();
@@ -4542,6 +4602,7 @@ export class WfpProvisioner {
           broker: row.broker_kid !== null,
           codes: p.m.sitekey !== null,
           optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
+          quonfig: this.o.quonfigSdkKey !== undefined,
           testHooks: p.m.testHooks,
           lastTag: tagsOf(rel.template).at(-1) ?? null,
           tag: row.do_migration_tag,
