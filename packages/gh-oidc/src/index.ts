@@ -7,11 +7,19 @@
 
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 export const GITHUB_OIDC_JWKS_URL = `${GITHUB_OIDC_ISSUER}/.well-known/jwks`;
-/** Fixed by 4.4 for every caller, so no caller can loosen them. */
+/**
+ * Fixed by 4.4 for every caller, so no caller can loosen them.
+ * `push` is admitted alongside `schedule` and `workflow_dispatch` so
+ * `release.yml` (triggered on push to `main` for `PUBLIC_PIN`) can call
+ * `redline-staging.yml`; `ref` remains pinned to `refs/heads/main`, along with
+ * `repository`, `repository_id`, `environment`, `job_workflow_ref`, and
+ * `runner_environment`.
+ */
 export const GITHUB_OIDC_REF = "refs/heads/main";
 export const GITHUB_OIDC_EVENT_NAMES = [
   "schedule",
   "workflow_dispatch",
+  "push",
 ] as const;
 
 /** The one GitHub environment 4.4 admits; OIDC_ENVIRONMENT must equal it. */

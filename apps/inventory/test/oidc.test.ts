@@ -237,6 +237,18 @@ describe("real verifier: every failure class is the plain 404", () => {
     expect(res.status).toBe(200);
   });
 
+  it("push on refs/heads/main reads /installs (200)", async () => {
+    const res = await real().fetch(
+      req(
+        "/installs",
+        {},
+        `Bearer ${await sign({ ...good(), event_name: "push" })}`,
+      ),
+      makeEnv(),
+    );
+    expect(res.status).toBe(200);
+  });
+
   const claimCases: [string, Record<string, unknown>][] = [
     ["an expired token", { iat: S - 600, nbf: S - 600, exp: S - 61 }],
     ["a wrong audience", { aud: "https://oa-x-inventory" }],

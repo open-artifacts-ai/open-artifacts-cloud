@@ -163,11 +163,11 @@ describe("redline-staging.yml", () => {
     expect(JSON.stringify(t19Job)).not.toContain("CLOUDFLARE_API_TOKEN");
   });
 
-  // P30 runs only with this set, and without it a dispatched run fails the
-  // gate: only a scheduled run may leave it out (report.test.ts).
-  it("sets REDLINE_DISPATCH on a dispatch, and only then (#1137)", () => {
+  // P30 runs only with this set, and without it a dispatched or push-triggered
+  // release run fails the gate: only a scheduled run may leave it out (report.test.ts).
+  it("sets REDLINE_DISPATCH on workflow_dispatch and push, and only then (#1137, #789)", () => {
     expect(named("Run the suite").env.REDLINE_DISPATCH).toBe(
-      "${{ github.event_name == 'workflow_dispatch' && '1' || '' }}",
+      "${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && '1' || '' }}",
     );
   });
 
