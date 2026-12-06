@@ -632,6 +632,34 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.code, r.err).toBe(0);
       expect(puts(r.log)).toEqual([]);
     });
+    // open-artifacts#3947: QUONFIG_SDK_KEY is optional; put when non-empty, clean present or absent.
+    it("provisioner: optional QUONFIG_SDK_KEY is put when non-empty, passes read-back, and never leaks", () => {
+      const key = "qf_sk_NEVER_LEAK_IN_LOGS_0123456789";
+      const next = JSON.parse(NEXT["oa-s-provisioner"] as string);
+      next.result.bindings.push({
+        type: "secret_text",
+        name: "QUONFIG_SDK_KEY",
+      });
+      const r = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: {
+          "oa-s-provisioner": ["OPTOUT_ROOT_KEY", "QUONFIG_SDK_KEY"],
+        },
+        next: { "oa-s-provisioner": JSON.stringify(next) },
+      }).run("provisioner", { QUONFIG_SDK_KEY: key }, "staging");
+      expect(r.code, r.err).toBe(0);
+      expect(puts(r.log)).toEqual(["QUONFIG_SDK_KEY"]);
+      expect(r.out).not.toContain(key);
+      expect(r.err).not.toContain(key);
+    });
+    it("provisioner: empty QUONFIG_SDK_KEY does not put and passes read-back", () => {
+      const r = setup({
+        exists: ["oa-s-billing", "oa-s-provisioner"],
+        secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
+      }).run("provisioner", { QUONFIG_SDK_KEY: "" }, "staging");
+      expect(r.code, r.err).toBe(0);
+      expect(puts(r.log)).toEqual([]);
+    });
     it("provisioner: any other extra secret is still refused", () => {
       const r = setup({
         exists: ["oa-s-billing", "oa-s-provisioner"],

@@ -49,6 +49,8 @@ export interface ProvisionerEnv {
   POSTHOG_KEY?: string;
   /** Optional var: the PostHog host an install sends to (the server defaults to https://us.i.posthog.com). */
   POSTHOG_HOST?: string;
+  /** Secret, optional (open-artifacts#3947): the env's Quonfig SDK key; every install gets it as QUONFIG_SDK_KEY (plus QUONFIG_ENV) at create and upgrade. Unset: none do. */
+  QUONFIG_SDK_KEY?: string;
 }
 
 /** The runtime's network and clock; the tests' run on fakes. */
@@ -118,6 +120,9 @@ export async function provisionerOptions(
     ...(env.POSTHOG_KEY ? { posthogKey: env.POSTHOG_KEY } : {}),
     ...(env.POSTHOG_KEY && env.POSTHOG_HOST
       ? { posthogHost: env.POSTHOG_HOST }
+      : {}),
+    ...(env.QUONFIG_SDK_KEY?.trim()
+      ? { quonfigSdkKey: env.QUONFIG_SDK_KEY.trim() }
       : {}),
     target: { kind: "namespace", ns: NAMESPACES[e] },
     domains: HOSTED_DOMAINS[e],

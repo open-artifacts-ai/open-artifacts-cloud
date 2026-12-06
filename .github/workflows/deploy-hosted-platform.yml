@@ -175,4 +175,5 @@ jobs:
           # billing target holds them.
           STRIPE_SECRET_KEY: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_SECRET_KEY || '' }}
           STRIPE_WEBHOOK_SECRET: ${{ contains(format(',{0},', inputs.targets), ',billing,') && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+          QUONFIG_SDK_KEY: ${{ secrets.QUONFIG_SDK_KEY }}
         run: bash scripts/ops/deploy-env.sh "$DEPLOY_ENV"

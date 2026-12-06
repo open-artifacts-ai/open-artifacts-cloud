@@ -255,6 +255,14 @@ export interface WfpOptions {
   /** The optional POSTHOG_HOST var; rendered only with a key, only when set. */
   posthogHost?: string;
   /**
+   * Optional (open-artifacts#3947): the env's Quonfig SDK key (qf_sk_...).
+   * Set, every render (create, update, rollback) binds it as the install's
+   * QUONFIG_SDK_KEY secret_text and sets QUONFIG_ENV ("staging" or
+   * "production"); unset, an install gets neither and an upgrade removes
+   * QUONFIG_SDK_KEY if held. Never logged.
+   */
+  quonfigSdkKey?: string;
+  /**
    * The env's one Turnstile widget (sitekey and secret from the keychain item
    * oa-hosted-<env>-turnstile). Required when codes are on.
    */
@@ -430,6 +438,13 @@ export const INSTALL_OPTOUT_KEY = "INSTALL_OPTOUT_KEY";
  */
 export const POSTHOG_KEY = "POSTHOG_KEY";
 
+/**
+ * open-artifacts#3947: the platform's Quonfig SDK key on an install, so the
+ * public server evaluates Quonfig flags. Present or absent is clean to
+ * verify_clean (it follows the platform's env, which may change).
+ */
+export const QUONFIG_SDK_KEY = "QUONFIG_SDK_KEY";
+
 const OPTIONAL_SECRETS: readonly string[] = [
   "OAUTH_COPY_KEY",
   // Legacy (#3024 step 7): installs made before derive-from-SESSION_SECRET
@@ -437,6 +452,7 @@ const OPTIONAL_SECRETS: readonly string[] = [
   ...LEGACY_PUSH_SECRETS,
   INSTALL_OPTOUT_KEY,
   POSTHOG_KEY,
+  QUONFIG_SDK_KEY,
 ];
 
 /**
@@ -2594,6 +2610,22 @@ export class WfpProvisioner {
           text: this.o.posthogHost,
         });
     }
+    // open-artifacts#3947: the platform's Quonfig SDK key (secret) and env var, when set.
+    if (this.o.quonfigSdkKey !== undefined) {
+      this.sensitive.add(this.o.quonfigSdkKey);
+      meta.bindings.push(
+        {
+          type: "secret_text",
+          name: QUONFIG_SDK_KEY,
+          text: this.o.quonfigSdkKey,
+        },
+        {
+          type: "plain_text",
+          name: "QUONFIG_ENV",
+          text: this.o.env === "staging" ? "staging" : "production",
+        },
+      );
+    }
     // An update never drops the secrets already on the script.
     if (r.mode === "update") meta.keep_bindings = ["secret_text", "secret_key"];
     // The production hook guard, on the full render: no binding named like a
@@ -2911,6 +2943,13 @@ export class WfpProvisioner {
         await this.hold();
         if ((await cf.secretList(target, u.script)).includes(POSTHOG_KEY))
           await cf.secretDelete(target, u.script, POSTHOG_KEY);
+      }
+      // Same for QUONFIG_SDK_KEY (open-artifacts#3947): absent on the
+      // provisioner means absent on the install.
+      if (u.exists && this.o.quonfigSdkKey === undefined) {
+        await this.hold();
+        if ((await cf.secretList(target, u.script)).includes(QUONFIG_SDK_KEY))
+          await cf.secretDelete(target, u.script, QUONFIG_SDK_KEY);
       }
       // The same for the opt-out key an install no longer renders
       // (open-artifacts#3621): keep_bindings keeps it, and verify_clean
@@ -4417,6 +4456,8 @@ export class WfpProvisioner {
       "TURNSTILE_SITE_KEY",
       // Platform-rendered (open-artifacts#2479): follows the env, not the version.
       "POSTHOG_HOST",
+      // Platform-rendered (open-artifacts#3947): follows the env, not the version.
+      "QUONFIG_ENV",
       // Platform-rendered (open-artifacts#2652, #3621): the opt-out switch and
       // its link follow the platform, so a rollback is not refused when the
       // list is turned on or off between renders.

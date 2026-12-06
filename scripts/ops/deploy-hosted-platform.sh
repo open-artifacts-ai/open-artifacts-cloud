@@ -818,6 +818,12 @@ case "$target" in
         openssl rand -base64 32 | put_secret "oa-$P-provisioner" provisioner OPTOUT_ROOT_KEY
       fi
     fi
+    # QUONFIG_SDK_KEY (open-artifacts#3947) is optional: when set in the deploy
+    # Environment, put it before the deploy so the version carries it; when
+    # unset, leave any existing secret untouched and never fail.
+    if [ -n "${QUONFIG_SDK_KEY:-}" ]; then
+      printf '%s' "$QUONFIG_SDK_KEY" | put_secret "oa-$P-provisioner" provisioner QUONFIG_SDK_KEY || exit 1
+    fi
     PLATFORM_DB_ID="$PLATFORM_DB_ID" SECRETS_STORE_ID="$SECRETS_STORE_ID" SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" \
       SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
     S="$(settings oa-$P-provisioner)"
@@ -842,12 +848,12 @@ case "$target" in
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
     observability_is "$S" provisioner
-    # POSTHOG_KEY (open-artifacts#2479) is optional: set by hand with wrangler
-    # secret put, never by a deploy; present or absent is clean.
-    got="$(jq -r '[.result.bindings[] | select(.type == "secret_text" and .name != "POSTHOG_KEY") | .name] | join(",")' <<< "$S")"
+    # POSTHOG_KEY (open-artifacts#2479) and QUONFIG_SDK_KEY (open-artifacts#3947)
+    # are optional: present or absent is clean.
+    got="$(jq -r '[.result.bindings[] | select(.type == "secret_text" and .name != "POSTHOG_KEY" and .name != "QUONFIG_SDK_KEY") | .name] | join(",")' <<< "$S")"
     [ "$got" = "$PROVISIONER_SECRET" ] || { echo "oa-$P-provisioner has secret bindings ($got); want '${PROVISIONER_SECRET:-none}'" >&2; exit 1; }
     raw="$(secret_names oa-$P-provisioner)"
-    names="$(grep -vxe POSTHOG_KEY -e '' <<< "$raw" | tr '\n' ' ' || true)"
+    names="$(grep -vxe POSTHOG_KEY -e QUONFIG_SDK_KEY -e '' <<< "$raw" | tr '\n' ' ' || true)"
     [ "$names" = "${PROVISIONER_SECRET:+$PROVISIONER_SECRET }" ] || { echo "oa-$P-provisioner has secrets '$names'; want '${PROVISIONER_SECRET:-none}'" >&2; exit 1; }
     ;;
   provisioning)
