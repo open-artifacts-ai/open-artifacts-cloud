@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Create, run a readback test hook against, sign a guest in for a shared page on, or delete+purge a disposable staging test install (t-*):
+// Create, re-run sign-in sessions on, run a readback test hook against, sign a guest in for a shared page on, or delete+purge a disposable staging test install (t-*):
 //   node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]] [--delete]
+//   node scripts/ops/staging-test-install.ts --slug t-<name> --sessions [--no-domains] [--role member|admin] [--people=1|2] [--mcp[=1|2]]
 //   node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
 //   node scripts/ops/staging-test-install.ts --slug t-<name> --guest --artifact <id> [--share-role viewer|commenter|editor]
 // Staging only. Uses .github/workflows/staging-test-install.yml (OIDC) so no
@@ -91,6 +92,7 @@ const BUS_HOME_IN_CONTAINER = "/home/node/.oa-bus";
 const BUS_CONNECT_TIMEOUT_MS = 30_000;
 
 export const HELP = `Usage: node scripts/ops/staging-test-install.ts --slug t-<name> [--version X.Y.Z] [--no-domains] [--role member|admin] [--people=1|2] [--bus [--bus-as=owner|person1|person2]] [--mcp[=1|2]]
+       node scripts/ops/staging-test-install.ts --slug t-<name> --sessions [--no-domains] [--role member|admin] [--people=1|2] [--mcp[=1|2]]
        node scripts/ops/staging-test-install.ts --slug t-<name> --hook comment-email --email <addr>
        node scripts/ops/staging-test-install.ts --slug t-<name> --guest --artifact <id> [--share-role viewer|commenter|editor]
        node scripts/ops/staging-test-install.ts --slug t-<name> --delete [--install-id <id>]
@@ -123,6 +125,10 @@ test install (t-* with test hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WO
                        (same user as storageState) and write distinct 0600 MCP client
                        configs under ~/.oa-redline/fixtures/mcp/ (0700, outside git);
                        PATs are never printed and configs are removed by --delete
+  --sessions           sign-in-only mode for an existing saved receipt: re-run people
+                       sign-in, Playwright storageState export, and optional --mcp
+                       config generation against the install named in the receipt,
+                       without creating a new install or requiring --delete
   --hook comment-email call POST /__test/comment-email/latest on an existing t-* fixture
                        using the 0600 receipt's saved unseal key (never prints the hook
                        key; purged on --delete)
@@ -193,6 +199,16 @@ export type FixtureGuestRequest = {
   shareRole: FixtureShareRole;
 };
 
+export type FixtureSessionsRequest = {
+  action: "sessions";
+  slug: string;
+  host: string;
+  mcp: 0 | 1 | 2;
+  people: 1 | 2;
+  role: FixtureRole;
+  noDomains: boolean;
+};
+
 export type FixtureHelpRequest = { action: "help" };
 
 export type FixtureRequest =
@@ -200,6 +216,7 @@ export type FixtureRequest =
   | FixtureDeleteRequest
   | FixtureHookRequest
   | FixtureGuestRequest
+  | FixtureSessionsRequest
   | FixtureHelpRequest;
 
 export function fixtureTestEmail(raw: string): string {
@@ -228,6 +245,8 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   emailSet: boolean;
   guest: boolean;
   guestSet: boolean;
+  sessions: boolean;
+  sessionsSet: boolean;
   artifact?: string;
   artifactSet: boolean;
   shareRole: FixtureShareRole;
@@ -248,6 +267,8 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
   let emailSeen = false;
   let guest = false;
   let guestSeen = false;
+  let sessions = false;
+  let sessionsSeen = false;
   let artifact: string | undefined;
   let artifactSeen = false;
   let shareRole: FixtureShareRole = "viewer";
@@ -375,6 +396,12 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
       guest = true;
       continue;
     }
+    if (a === "--sessions") {
+      if (sessionsSeen) throw new Error("--sessions given twice");
+      sessionsSeen = true;
+      sessions = true;
+      continue;
+    }
     if (a === "--artifact" || a.startsWith("--artifact=")) {
       if (artifactSeen) throw new Error("--artifact given twice");
       artifactSeen = true;
@@ -417,6 +444,8 @@ function parseMcpAndPeopleFlags(argv: readonly string[]): {
     emailSet: emailSeen,
     guest,
     guestSet: guestSeen,
+    sessions,
+    sessionsSet: sessionsSeen,
     ...(artifact === undefined ? {} : { artifact }),
     artifactSet: artifactSeen,
     shareRole,
@@ -432,7 +461,8 @@ export function fixtureRequest(
   | FixtureCreateRequest
   | FixtureDeleteRequest
   | FixtureHookRequest
-  | FixtureGuestRequest;
+  | FixtureGuestRequest
+  | FixtureSessionsRequest;
 export function fixtureRequest(
   argv: readonly string[],
   requestId: string,
@@ -456,6 +486,7 @@ export function fixtureRequest(
     email,
     emailSet,
     guestSet,
+    sessionsSet,
     artifact,
     artifactSet,
     shareRole,
@@ -490,6 +521,7 @@ export function fixtureRequest(
       roleSet ||
       noDomains ||
       guestSet ||
+      sessionsSet ||
       artifactSet ||
       shareRoleSet
     )
@@ -521,7 +553,8 @@ export function fixtureRequest(
       roleSet ||
       noDomains ||
       hookSet ||
-      emailSet
+      emailSet ||
+      sessionsSet
     )
       throw new Error(
         "--guest takes only --slug, --artifact, and optional --share-role",
@@ -546,7 +579,8 @@ export function fixtureRequest(
       mcp > 0 ||
       peopleSet ||
       roleSet ||
-      noDomains
+      noDomains ||
+      sessionsSet
     )
       throw new Error("--delete takes only --slug and optional --install-id");
     const installId = values["install-id"];
@@ -558,6 +592,26 @@ export function fixtureRequest(
       host,
       ...(installId === undefined ? {} : { installId }),
       body: { requestId, confirmSlug: slug },
+    };
+  }
+  if (sessionsSet) {
+    if (
+      values["install-id"] !== undefined ||
+      values.version !== undefined ||
+      values.bus ||
+      busAsSet
+    )
+      throw new Error(
+        "--sessions takes only --slug and optional --no-domains, --role, --people, --mcp",
+      );
+    return {
+      action: "sessions",
+      slug,
+      host,
+      mcp,
+      people,
+      role,
+      noDomains,
     };
   }
   if (values["install-id"] !== undefined)
@@ -623,6 +677,7 @@ export type FixtureReceipt = {
   hook?: FixtureHookReceipt;
   host?: string;
   version?: string;
+  noDomains?: boolean;
   createdAt?: number;
   busRequested?: boolean;
   bus?: FixtureBusInfo;
@@ -1332,6 +1387,8 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
   const validBusRequested =
     parsed.busRequested === undefined ||
     typeof parsed.busRequested === "boolean";
+  const validNoDomains =
+    parsed.noDomains === undefined || typeof parsed.noDomains === "boolean";
   const validHook =
     parsed.hook === undefined ||
     (typeof parsed.hook === "object" &&
@@ -1361,6 +1418,7 @@ function readReceipt(dir: string, slug: string): FixtureReceipt | null {
     !validRunId ||
     !validRemotePurged ||
     !validBusRequested ||
+    !validNoDomains ||
     !validHook ||
     !validGuest ||
     typeof parsed.requestId !== "string" ||
@@ -1592,6 +1650,95 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     );
     return 0;
   }
+  if (req.action === "sessions") {
+    const saved = readReceipt(receiptDir, req.slug);
+    if (!saved)
+      throw new Error(
+        `no saved receipt for ${req.slug}; create the fixture first`,
+      );
+    if (saved.remotePurged)
+      throw new Error(`fixture ${req.slug} has already been purged`);
+    if (!saved.installId)
+      throw new Error(
+        `fixture ${req.slug} has no install ID; create may not have completed`,
+      );
+    if (saved.host !== undefined && saved.host !== req.host)
+      throw new Error(`fixture receipt host mismatch for ${req.slug}`);
+    if (!saved.hook)
+      throw new Error(
+        `fixture receipt for ${req.slug} has no saved hook key; re-create the fixture with current staging-test-install.ts`,
+      );
+    const mcpDir =
+      req.mcp > 0
+        ? prepareMcpDir(d.mcpBase ?? join(d.receiptBase, "mcp"))
+        : null;
+    const recipientPrivateKey = createPrivateKey({
+      key: Buffer.from(saved.hook.recipientPrivateKeyPkcs8, "base64url"),
+      format: "der",
+      type: "pkcs8",
+    });
+    const hookKey = hookKeyOnlyOf(
+      openSealedNode(recipientPrivateKey, saved.hook.sealed, SEAL_INFO),
+    );
+    let receipt: FixtureReceipt = saved;
+    const noDomains = req.noDomains || saved.noDomains === true;
+    const inviteViaOwner = req.role === "admin" || noDomains;
+    const mcpRunId =
+      typeof saved.runId === "string" && /^\d+$/.test(saved.runId)
+        ? saved.runId
+        : String(d.now());
+    const memberSessionFn = d.memberSession ?? fixtureMemberSession;
+    const sessionRes = await memberSessionFn(
+      req.slug,
+      saved.installId,
+      hookKey,
+      d.tmp,
+      {
+        fetcher: d.fetch,
+        launch: d.launch,
+        people: req.people,
+        role: req.role,
+        inviteViaOwner,
+        waitForTestHooks: true,
+        ...(req.mcp !== 0 && mcpDir
+          ? {
+              mcp: {
+                count: req.mcp,
+                mcpDir,
+                runId: mcpRunId,
+                onWritten: (fileName) => {
+                  const existing = receipt.mcpConfigs ?? [];
+                  if (!existing.includes(fileName)) {
+                    receipt = {
+                      ...receipt,
+                      mcpConfigs: [...existing, fileName],
+                    };
+                    writeReceipt(receiptDir, receipt);
+                  }
+                },
+              },
+            }
+          : {}),
+      },
+    );
+    const people = sessionRes.people ?? [];
+    const mcpConfigs = sessionRes.mcpConfigs;
+    d.log(
+      JSON.stringify({
+        slug: req.slug,
+        installId: saved.installId,
+        host: req.host,
+        ...(saved.version === undefined ? {} : { version: saved.version }),
+        ...(saved.runId ? { run: saved.runId } : {}),
+        storageState: sessionRes.storageState,
+        ...(req.role === "admin" ? { role: req.role } : {}),
+        ...(noDomains ? { noDomains: true } : {}),
+        ...(people.length > 1 ? { people } : {}),
+        ...(mcpConfigs.length > 0 ? { mcpConfigs } : {}),
+      }),
+    );
+    return 0;
+  }
   if (req.action === "delete") {
     const saved = readReceipt(receiptDir, req.slug);
     if (!saved)
@@ -1735,6 +1882,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     ownerKey,
     host: req.host,
     ...(req.version === undefined ? {} : { version: req.version }),
+    ...(req.noDomains ? { noDomains: true } : {}),
     requestId: rid,
     createdAt: d.now(),
   };
@@ -1825,6 +1973,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
         people: req.people,
         role: req.role,
         inviteViaOwner,
+        waitForTestHooks: true,
         ...(req.mcp !== 0 && mcpDir
           ? {
               mcp: {

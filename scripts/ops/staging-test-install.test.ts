@@ -3759,4 +3759,279 @@ describe("fixture --guest signed-in storageState (#751)", () => {
       rmSync(guestDir, { recursive: true, force: true });
     }
   });
+
+  describe("fixtureRequest --sessions", () => {
+    it("parses --sessions with defaults and optional --no-domains, --role, --people, --mcp", () => {
+      expect(fixtureRequest(["--slug", "t-s", "--sessions"], "r")).toEqual({
+        action: "sessions",
+        slug: "t-s",
+        host: "t-s.open-artifacts-staging.app",
+        mcp: 0,
+        people: 1,
+        role: "member",
+        noDomains: false,
+      });
+      expect(
+        fixtureRequest(
+          [
+            "--slug",
+            "t-s",
+            "--sessions",
+            "--no-domains",
+            "--role",
+            "admin",
+            "--people=2",
+            "--mcp=2",
+          ],
+          "r",
+        ),
+      ).toEqual({
+        action: "sessions",
+        slug: "t-s",
+        host: "t-s.open-artifacts-staging.app",
+        mcp: 2,
+        people: 2,
+        role: "admin",
+        noDomains: true,
+      });
+    });
+
+    it("rejects incompatible flags, duplicate --sessions, and non-t- slugs", () => {
+      for (const extra of [
+        ["--delete"],
+        ["--install-id", "iabcdefgh234"],
+        ["--version", "0.338.3"],
+        ["--bus"],
+        ["--bus-as", "person1"],
+        ["--hook", "comment-email", "--email", "a@oa-redline-a.fyi"],
+        ["--email", "a@oa-redline-a.fyi"],
+        ["--guest", "--artifact", "art-1"],
+        ["--artifact", "art-1"],
+        ["--share-role", "viewer"],
+      ]) {
+        expect(() =>
+          fixtureRequest(["--slug", "t-s", "--sessions", ...extra], "r"),
+        ).toThrow();
+      }
+      expect(() =>
+        fixtureRequest(["--slug", "t-s", "--sessions", "--sessions"], "r"),
+      ).toThrow("--sessions given twice");
+      expect(() => fixtureRequest(["--sessions"], "r")).toThrow(
+        "t- staging fixture slug",
+      );
+      expect(() =>
+        fixtureRequest(["--slug", "rl-agents", "--sessions"], "r"),
+      ).toThrow("t- staging fixture slug");
+    });
+  });
+
+  it("main --sessions re-runs people sign-in, storageState export, and --mcp against an existing receipt without creating a new install", async () => {
+    const receiptBase = mkdtempSync(join(tmpdir(), "oa-ti-sess-rcpt-"));
+    const mcpBase = mkdtempSync(join(tmpdir(), "oa-ti-sess-mcp-"));
+    const tmp = mkdtempSync(join(tmpdir(), "oa-ti-sess-tmp-"));
+    const lines: string[] = [];
+    const dispatches: string[][] = [];
+    let lastRecipientPub = "";
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api" && args[1] === "--method") {
+        dispatches.push(args);
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) lastRecipientPub = rec.slice("inputs[recipient_key]=".length);
+        return "88101\n";
+      }
+      if (args[0] === "run" && args[1] === "watch") return "";
+      if (args[0] === "run" && args[1] === "view") {
+        const isDelete = dispatches.at(-1)?.includes("inputs[action]=delete");
+        if (isDelete) {
+          return [
+            "test-install-id: isess0001234",
+            "test-install-slug: t-sess",
+            "test-install-purged: true",
+          ].join("\n");
+        }
+        const sealed = sealFor(
+          lastRecipientPub,
+          JSON.stringify({ hookKey: "plain-hk-sess" }),
+        );
+        return [
+          "test-install-id: isess0001234",
+          "test-install-repo-id: 999001",
+          "test-install-slug: t-sess",
+          "test-install-app-host: t-sess.open-artifacts-staging.app",
+          "test-install-version: 0.338.3",
+          "test-install-create-job: job-c1",
+          "test-install-creds-job: job-k1",
+          `test-install-sealed: ${sealed}`,
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+
+    let failFirstCreateSignIn = true;
+    const memberSession = vi.fn(
+      async (
+        slug: string,
+        installId: string,
+        hookKey: string,
+        _dir: string,
+        opts?: {
+          people?: 1 | 2;
+          role?: string;
+          inviteViaOwner?: boolean;
+          waitForTestHooks?: boolean;
+          mcp?: {
+            count: 1 | 2;
+            mcpDir: string;
+            runId: string;
+            onWritten?: (fileName: string) => void;
+          };
+        },
+      ) => {
+        expect(slug).toBe("t-sess");
+        expect(installId).toBe("isess0001234");
+        expect(hookKey).toBe("plain-hk-sess");
+        expect(opts?.waitForTestHooks).toBe(true);
+        if (failFirstCreateSignIn) {
+          failFirstCreateSignIn = false;
+          throw new Error("/__test/otp/latest: HTTP 404 (code=not_found)");
+        }
+        const mcpConfigs: string[] = [];
+        if (opts?.mcp) {
+          for (let i = 1; i <= opts.mcp.count; i++) {
+            const name = `${slug}-${opts.mcp.runId}-agent-${i}.json`;
+            const fullPath = join(opts.mcp.mcpDir, name);
+            writeFileSync(fullPath, "{}\n", { mode: 0o600 });
+            opts.mcp.onWritten?.(name);
+            mcpConfigs.push(fullPath);
+          }
+        }
+        return {
+          storageState: "/tmp/t-sess-p1.json",
+          people: [
+            {
+              email: "agent-member+admin@oa-redline-a.fyi",
+              role: "admin" as const,
+              storageState: "/tmp/t-sess-p1.json",
+            },
+            {
+              email: "agent-member@oa-redline-a.fyi",
+              role: "member" as const,
+              storageState: "/tmp/t-sess-p2.json",
+            },
+          ],
+          mcpConfigs,
+          ownerCookie: "secret-owner-cookie",
+          personCookies: ["secret-p1", "secret-p2"],
+        };
+      },
+    );
+
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-sess",
+      tmp,
+      receiptBase,
+      mcpBase,
+      log: (l) => lines.push(l),
+      memberSession,
+    };
+
+    try {
+      // Missing receipt fails clearly before any network/gh call.
+      await expect(
+        main(["--slug", "t-missing", "--sessions"], deps),
+      ).rejects.toThrow(
+        "no saved receipt for t-missing; create the fixture first",
+      );
+      expect(gh).not.toHaveBeenCalled();
+
+      // Initial create writes receipt, then fails during sign-in.
+      await expect(
+        main(
+          [
+            "--slug",
+            "t-sess",
+            "--no-domains",
+            "--role",
+            "admin",
+            "--people=2",
+            "--mcp",
+          ],
+          deps,
+        ),
+      ).rejects.toThrow("/__test/otp/latest: HTTP 404 (code=not_found)");
+      expect(dispatches).toHaveLength(1);
+
+      // Re-run sign-in + MCP via --sessions without dispatching gh or --delete.
+      gh.mockClear();
+      expect(
+        await main(
+          [
+            "--slug",
+            "t-sess",
+            "--sessions",
+            "--role",
+            "admin",
+            "--people=2",
+            "--mcp",
+          ],
+          deps,
+        ),
+      ).toBe(0);
+      expect(gh).not.toHaveBeenCalled();
+      expect(memberSession).toHaveBeenLastCalledWith(
+        "t-sess",
+        "isess0001234",
+        "plain-hk-sess",
+        tmp,
+        expect.objectContaining({
+          people: 2,
+          role: "admin",
+          inviteViaOwner: true,
+          waitForTestHooks: true,
+        }),
+      );
+      const out = JSON.parse(lines[0] ?? "{}") as Record<string, unknown>;
+      expect(out).toEqual({
+        slug: "t-sess",
+        installId: "isess0001234",
+        host: "t-sess.open-artifacts-staging.app",
+        version: "0.338.3",
+        run: "88101",
+        storageState: "/tmp/t-sess-p1.json",
+        role: "admin",
+        noDomains: true,
+        people: [
+          {
+            email: "agent-member+admin@oa-redline-a.fyi",
+            role: "admin",
+            storageState: "/tmp/t-sess-p1.json",
+          },
+          {
+            email: "agent-member@oa-redline-a.fyi",
+            role: "member",
+            storageState: "/tmp/t-sess-p2.json",
+          },
+        ],
+        mcpConfigs: [join(mcpBase, "t-sess-88101-agent-1.json")],
+      });
+      expect(lines[0]).not.toContain("plain-hk-sess");
+      expect(lines[0]).not.toContain("secret-owner-cookie");
+      expect(lines[0]).not.toContain("secret-p1");
+
+      // --delete cleans up the MCP config recorded by --sessions.
+      expect(await main(["--slug", "t-sess", "--delete"], deps)).toBe(0);
+      expect(existsSync(join(mcpBase, "t-sess-88101-agent-1.json"))).toBe(
+        false,
+      );
+    } finally {
+      rmSync(receiptBase, { recursive: true, force: true });
+      rmSync(mcpBase, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
