@@ -13,12 +13,14 @@ import {
   FIXTURE_ADMIN_EMAIL,
   FIXTURE_OWNER_EMAIL,
   FIXTURE_SECOND_MEMBER_EMAIL,
+  fetchLatestOtp,
   fixtureHost,
   fixtureMcpConfig,
   fixtureMemberSession,
   fixtureMemberState,
   fixturePeoplePlan,
   parseBusPinFromLlms,
+  waitForTestHooksReady,
 } from "./staging-fixture-session.ts";
 import { COOKIE, EMAIL } from "./staging-test-member.ts";
 
@@ -963,4 +965,210 @@ it("approves bus as a signed-in member/admin via sessionCookie without a second 
   ).rejects.toThrow("email/role mismatch");
   expect(noFetch).not.toHaveBeenCalled();
   expect(noLaunch).not.toHaveBeenCalled();
+});
+
+it("fetchLatestOtp surfaces structured error.code, details.reason, and details.outcome without leaking secrets or OTP codes", async () => {
+  const origin = "https://t-err.open-artifacts-staging.app";
+  const email = "agent-member@oa-redline-a.fyi";
+  const delay = vi.fn(async () => {});
+
+  // Structured 404 with non-no_code reason fails immediately with code & reason.
+  const badInputFetcher = vi.fn(async () =>
+    Response.json(
+      {
+        error: {
+          code: "not_found",
+          message: "raw secret message Bearer oa_hk_supersecret 12345678",
+          details: { reason: "bad_input", outcome: "ineligible" },
+        },
+        code: "87654321",
+        token: "oa_pat_leaked_token",
+        secret: "do-not-leak-me",
+      },
+      { status: 404 },
+    ),
+  );
+  let thrown = "";
+  try {
+    await fetchLatestOtp(badInputFetcher, origin, email, "hk-secret", {
+      delay,
+    });
+  } catch (e) {
+    thrown = e instanceof Error ? e.message : String(e);
+  }
+  expect(thrown).toBe(
+    "/__test/otp/latest: HTTP 404 (code=not_found, reason=bad_input, outcome=ineligible)",
+  );
+  expect(thrown).not.toContain("87654321");
+  expect(thrown).not.toContain("12345678");
+  expect(thrown).not.toContain("oa_pat_leaked_token");
+  expect(thrown).not.toContain("oa_hk_supersecret");
+  expect(thrown).not.toContain("do-not-leak-me");
+  expect(badInputFetcher).toHaveBeenCalledTimes(1);
+  expect(delay).not.toHaveBeenCalled();
+
+  // Rejects unsafe/secret-looking values even if stuffed into error.code / reason / outcome.
+  const poisonedFetcher = vi.fn(async () =>
+    Response.json(
+      {
+        error: {
+          code: "oa_pat_secret_in_code",
+          details: {
+            reason: "otp_12345678",
+            outcome: "deadbeef01",
+          },
+        },
+      },
+      { status: 500 },
+    ),
+  );
+  await expect(
+    fetchLatestOtp(poisonedFetcher, origin, email, "hk-secret", { delay }),
+  ).rejects.toThrow(/^\/__test\/otp\/latest: HTTP 500$/);
+
+  // Non-2xx (e.g. 429) surfaces structured error.code and details.reason.
+  const rateLimitedFetcher = vi.fn(async () =>
+    Response.json(
+      {
+        error: {
+          code: "rate_limited",
+          details: { reason: "too_many_requests" },
+        },
+      },
+      { status: 429 },
+    ),
+  );
+  await expect(
+    fetchLatestOtp(rateLimitedFetcher, origin, email, "hk-secret", { delay }),
+  ).rejects.toThrow(
+    "/__test/otp/latest: HTTP 429 (code=rate_limited, reason=too_many_requests)",
+  );
+  expect(rateLimitedFetcher).toHaveBeenCalledTimes(1);
+});
+
+it("fetchLatestOtp retries transient bare 404s and 503s with bounded backoff before failing with structured code", async () => {
+  const origin = "https://t-cold.open-artifacts-staging.app";
+  const email = "agent-member@oa-redline-a.fyi";
+  const delays: number[] = [];
+  const delay = vi.fn(async (ms: number) => {
+    delays.push(ms);
+  });
+
+  // Cold deploy: bare 404 (no details.reason), then 503, then 200 with code.
+  const recoveringFetcher = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "not_found", message: "Not found" } },
+        { status: 404 },
+      ),
+    )
+    .mockResolvedValueOnce(new Response("booting", { status: 503 }))
+    .mockResolvedValueOnce(
+      Response.json({ code: "12345678" }, { status: 200 }),
+    );
+  await expect(
+    fetchLatestOtp(recoveringFetcher, origin, email, "hk-secret", {
+      delay,
+      baseDelayMs: 100,
+    }),
+  ).resolves.toBe("12345678");
+  expect(recoveringFetcher).toHaveBeenCalledTimes(3);
+  expect(delays).toEqual([100, 200]);
+
+  // Persistent bare 404 exhausts bounded attempts and surfaces error.code.
+  delays.length = 0;
+  const persistent404 = vi.fn(async () =>
+    Response.json(
+      { error: { code: "not_found", message: "Not found" } },
+      { status: 404 },
+    ),
+  );
+  await expect(
+    fetchLatestOtp(persistent404, origin, email, "hk-secret", {
+      delay,
+      maxAttempts: 3,
+      baseDelayMs: 50,
+    }),
+  ).rejects.toThrow("/__test/otp/latest: HTTP 404 (code=not_found)");
+  expect(persistent404).toHaveBeenCalledTimes(3);
+  expect(delays).toEqual([50, 100]);
+});
+
+it("waitForTestHooksReady retries bare 404 until /__test/ accepts the hook key, and fails clearly when never ready", async () => {
+  const origin = "https://t-ready.open-artifacts-staging.app";
+  const delays: number[] = [];
+  const delay = vi.fn(async (ms: number) => {
+    delays.push(ms);
+  });
+
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "not_found", message: "Not found" } },
+        { status: 404 },
+      ),
+    )
+    .mockResolvedValueOnce(
+      Response.json(
+        {
+          error: {
+            code: "not_found",
+            details: { reason: "no_code", outcome: "none" },
+          },
+        },
+        { status: 404 },
+      ),
+    );
+  await expect(
+    waitForTestHooksReady(fetcher, origin, "hk-secret", {
+      delay,
+      baseDelayMs: 100,
+    }),
+  ).resolves.toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(delays).toEqual([100]);
+
+  // Non-no_code explicit 404 reasons (e.g. bad_route, bad_input) fail fast without retrying.
+  delays.length = 0;
+  for (const reason of ["bad_route", "bad_input"]) {
+    const badReasonFetcher = vi.fn(async () =>
+      Response.json(
+        { error: { code: "not_found", details: { reason } } },
+        { status: 404 },
+      ),
+    );
+    await expect(
+      waitForTestHooksReady(badReasonFetcher, origin, "hk-secret", {
+        delay,
+        maxAttempts: 3,
+        baseDelayMs: 50,
+      }),
+    ).rejects.toThrow(
+      `/__test/otp/latest: HTTP 404 (code=not_found, reason=${reason})`,
+    );
+    expect(badReasonFetcher).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+  }
+
+  // Never ready -> fails clearly with attempt count and error.code.
+  delays.length = 0;
+  const stuckFetcher = vi.fn(async () =>
+    Response.json(
+      { error: { code: "not_found", message: "raw hidden text" } },
+      { status: 404 },
+    ),
+  );
+  await expect(
+    waitForTestHooksReady(stuckFetcher, origin, "hk-secret", {
+      delay,
+      maxAttempts: 3,
+      baseDelayMs: 50,
+    }),
+  ).rejects.toThrow(
+    "/__test/ routes not ready after 3 attempts: /__test/otp/latest: HTTP 404 (code=not_found)",
+  );
+  expect(stuckFetcher).toHaveBeenCalledTimes(3);
+  expect(delays).toEqual([50, 100]);
 });

@@ -55,11 +55,68 @@ const BUS_PIN_RE =
 const SEND_CODE_BUTTON_RE = /^(Send code|Email me a code)$/;
 const OTP_HOLD_MS = 8_000;
 const OTP_MAX_ATTEMPTS = 4;
+const TEST_HOOKS_READY_MAX_ATTEMPTS = 5;
+const TRANSIENT_RETRY_BASE_MS = 500;
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+// Safe identifier token for structured API error fields (error.code,
+// details.reason, details.outcome). Rejects digits (blocking 8-digit OTPs,
+// otp_12345678, and hex strings), whitespace, base64url secrets, and oa_*
+// prefixes while keeping symbolic snake_case/kebab-case codes.
+const SAFE_OTP_ERROR_TOKEN_RE = /^(?!oa_)[a-z][a-z_-]{0,31}$/;
 // /__test/otp/latest's no_code 404 carries error.details.outcome (the last
 // code-send outcome, from @oa/shared's TEST_OTP_OUTCOMES). Only "pending"
 // means "no code yet, ask again"; every other value is final for that request.
 const OTP_OUTCOME_PENDING = "pending";
 const OTP_OUTCOME_CAPPED = "capped";
+
+const defaultDelay = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+type ParsedOtpError = {
+  errorCode?: string;
+  reason?: string;
+  outcome?: string;
+};
+
+function safeOtpErrorToken(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_OTP_ERROR_TOKEN_RE.test(value)
+    ? value
+    : undefined;
+}
+
+function parseOtpErrorBody(body: unknown): ParsedOtpError {
+  if (!body || typeof body !== "object") return {};
+  const err = (body as { error?: unknown }).error;
+  if (!err || typeof err !== "object") return {};
+  const errObj = err as { code?: unknown; details?: unknown };
+  const details =
+    errObj.details && typeof errObj.details === "object"
+      ? (errObj.details as { reason?: unknown; outcome?: unknown })
+      : undefined;
+  const errorCode = safeOtpErrorToken(errObj.code);
+  const reason = safeOtpErrorToken(details?.reason);
+  const outcome = safeOtpErrorToken(details?.outcome);
+  return {
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(outcome === undefined ? {} : { outcome }),
+  };
+}
+
+function formatOtpError(status: number, parsed: ParsedOtpError): string {
+  const parts: string[] = [];
+  if (parsed.errorCode) parts.push(`code=${parsed.errorCode}`);
+  if (parsed.reason) parts.push(`reason=${parsed.reason}`);
+  if (parsed.outcome) parts.push(`outcome=${parsed.outcome}`);
+  const suffix = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+  return `/__test/otp/latest: HTTP ${status}${suffix}`;
+}
+
+export type TestHooksWaitOptions = {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  delay?: (ms: number) => Promise<void>;
+};
 
 export type FixtureBrowser = Pick<
   Awaited<ReturnType<typeof launchFixtureBrowser>>,
@@ -141,19 +198,75 @@ async function postJson(
 }
 
 /**
+ * Probes `/__test/otp/latest` (with `wait: 0`) to confirm a freshly deployed
+ * install's `/__test/*` routes and `TEST_HOOK_KEY` have propagated before the
+ * first email-code sign-in. A 200 or an authenticated 404 carrying
+ * `error.details.reason === "no_code"` proves the hook key was verified; other
+ * explicit 404 reasons (e.g. `bad_route`, `bad_input`) fail fast; a bare 404
+ * (no `details.reason`) or 502/503/504 is retried with bounded exponential
+ * backoff.
+ */
+export async function waitForTestHooksReady(
+  fetcher: typeof fetch,
+  origin: string,
+  hookKey: string,
+  opts: TestHooksWaitOptions = {},
+): Promise<void> {
+  const maxAttempts = opts.maxAttempts ?? TEST_HOOKS_READY_MAX_ATTEMPTS;
+  const baseDelayMs = opts.baseDelayMs ?? TRANSIENT_RETRY_BASE_MS;
+  const delay = opts.delay ?? defaultDelay;
+  const hook = { authorization: `Bearer ${hookKey}` };
+  let lastError = "/__test/otp/latest: HTTP 404";
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const res = await postJson(
+      fetcher,
+      origin,
+      "/__test/otp/latest",
+      { email: FIXTURE_OWNER_EMAIL, wait: 0 },
+      hook,
+    );
+    if (res.status === 200) {
+      await res.body?.cancel();
+      return;
+    }
+    const body = await res.json().catch(() => null);
+    const parsed = parseOtpErrorBody(body);
+    if (res.status === 404 && parsed.reason === "no_code") {
+      return;
+    }
+    lastError = formatOtpError(res.status, parsed);
+    const retryable =
+      (res.status === 404 && parsed.reason === undefined) ||
+      TRANSIENT_HTTP_STATUSES.has(res.status);
+    if (!retryable) throw new Error(lastError);
+    if (attempt + 1 < maxAttempts) await delay(baseDelayMs * 2 ** attempt);
+  }
+  throw new Error(
+    `/__test/ routes not ready after ${maxAttempts} attempts: ${lastError}`,
+  );
+}
+
+/**
  * Reads the latest 8-digit OTP for `email` from /__test/otp/latest, holding
  * up to OTP_HOLD_MS per attempt while the send is pending. A final no_code
  * outcome fails at once ("capped" names the 3-codes/10-min rate cap); only
- * "pending" retries, at most OTP_MAX_ATTEMPTS times.
+ * "pending", bare 404s (pre-key/cold-deploy propagation), and 502/503/504
+ * retry, at most OTP_MAX_ATTEMPTS times. Structured error.code, details.reason,
+ * and details.outcome are surfaced without ever echoing OTP codes or secrets.
  */
 export async function fetchLatestOtp(
   fetcher: typeof fetch,
   origin: string,
   email: string,
   hookKey: string,
+  opts: TestHooksWaitOptions = {},
 ): Promise<string> {
+  const maxAttempts = opts.maxAttempts ?? OTP_MAX_ATTEMPTS;
+  const baseDelayMs = opts.baseDelayMs ?? TRANSIENT_RETRY_BASE_MS;
+  const delay = opts.delay ?? defaultDelay;
   const hook = { authorization: `Bearer ${hookKey}` };
-  for (let attempt = 0; attempt < OTP_MAX_ATTEMPTS; attempt++) {
+  let lastTransientError: string | undefined;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const res = await postJson(
       fetcher,
       origin,
@@ -166,22 +279,45 @@ export async function fetchLatestOtp(
       if (typeof code === "string" && /^\d{8}$/.test(code)) return code;
       throw new Error("staging fixture code unavailable");
     }
+    const body = await res.json().catch(() => null);
+    const parsed = parseOtpErrorBody(body);
     if (res.status === 404) {
-      const body = (await res.json().catch(() => null)) as {
-        error?: { details?: { reason?: unknown; outcome?: unknown } };
-      } | null;
-      const reason = body?.error?.details?.reason;
-      const outcome = body?.error?.details?.outcome;
-      if (reason === "no_code" && outcome === OTP_OUTCOME_PENDING) continue;
-      if (reason === "no_code" && outcome === OTP_OUTCOME_CAPPED)
+      if (
+        parsed.reason === "no_code" &&
+        parsed.outcome === OTP_OUTCOME_PENDING
+      ) {
+        lastTransientError = undefined;
+        continue;
+      }
+      if (parsed.reason === "no_code" && parsed.outcome === OTP_OUTCOME_CAPPED)
         throw new Error(
-          "fixture code-request cap: 3 codes per email+IP per 10 minutes (the request answered 202 but no new OTP was issued); wait, or reset the cap, and retry",
+          `fixture code-request cap: 3 codes per email+IP per 10 minutes (the request answered 202 but no new OTP was issued); wait, or reset the cap, and retry [${formatOtpError(res.status, parsed)}]`,
         );
-      if (reason === "no_code" && typeof outcome === "string")
-        throw new Error(`fixture code request produced no OTP (${outcome})`);
+      if (parsed.reason === "no_code" && parsed.outcome !== undefined)
+        throw new Error(
+          `fixture code request produced no OTP (${parsed.outcome}) [${formatOtpError(res.status, parsed)}]`,
+        );
+      if (parsed.reason === undefined) {
+        lastTransientError = formatOtpError(res.status, parsed);
+        if (attempt + 1 < maxAttempts) {
+          await delay(baseDelayMs * 2 ** attempt);
+          continue;
+        }
+        throw new Error(lastTransientError);
+      }
+      throw new Error(formatOtpError(res.status, parsed));
     }
-    throw new Error(`/__test/otp/latest: HTTP ${res.status}`);
+    if (TRANSIENT_HTTP_STATUSES.has(res.status)) {
+      lastTransientError = formatOtpError(res.status, parsed);
+      if (attempt + 1 < maxAttempts) {
+        await delay(baseDelayMs * 2 ** attempt);
+        continue;
+      }
+      throw new Error(lastTransientError);
+    }
+    throw new Error(formatOtpError(res.status, parsed));
   }
+  if (lastTransientError) throw new Error(lastTransientError);
   throw new Error(
     "staging fixture code remained pending: no fresh OTP arrived (possibly the 3-codes/10-minute code-request cap)",
   );
@@ -394,6 +530,8 @@ export async function fixtureMemberSession(
     role?: FixtureRole;
     inviteViaOwner?: boolean;
     mcp?: FixtureMemberMcpOptions;
+    waitForTestHooks?: boolean;
+    testHooksWait?: TestHooksWaitOptions;
   } = {},
 ): Promise<FixtureMemberSessionResult> {
   const fetcher = opts.fetcher ?? fetch;
@@ -414,6 +552,9 @@ export async function fixtureMemberSession(
   }
   const inviteViaOwner = opts.inviteViaOwner ?? role === "admin";
   await verifyFixtureHealth(host, installId, fetcher);
+  if (opts.waitForTestHooks) {
+    await waitForTestHooksReady(fetcher, origin, hookKey, opts.testHooksWait);
+  }
   const plan = fixturePeoplePlan(role, peopleCount);
   if (!inviteViaOwner) {
     for (const person of plan) {
