@@ -183,6 +183,35 @@ async function send(
   }
 }
 
+const ACTIVE_ALERT_STATE =
+  "SELECT key FROM platform_state WHERE key GLOB '*_opened_at' OR key GLOB '*_cleared_at'";
+
+/**
+ * Alert keys that currently have an open or owed-clear row in platform_state.
+ * A key absent from this set with a non-open condition is a guaranteed no-op
+ * in stepAlert, avoiding 2-3 D1 writes per closed key on every tick. Returns
+ * null on D1 error so the caller falls back to stepping every key.
+ */
+export async function activeAlertKeys(
+  db: D1Database,
+): Promise<Set<string> | null> {
+  try {
+    const { results } = await db
+      .prepare(ACTIVE_ALERT_STATE)
+      .all<{ key: string }>();
+    const out = new Set<string>();
+    for (const r of results) {
+      if (r.key.endsWith("_opened_at"))
+        out.add(r.key.slice(0, -"_opened_at".length));
+      else if (r.key.endsWith("_cleared_at"))
+        out.add(r.key.slice(0, -"_cleared_at".length));
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export interface StepOptions {
   /** Tests only: the send timeout (default ALERT_SEND_TIMEOUT_MS). */
   timeoutMs?: number;
@@ -235,9 +264,11 @@ export async function stepAlert(
         await db.prepare(OWE).bind(cleared, owed.value).run();
     }
 
-    const open = await getState(db, opened);
+    const [open, prev] = await Promise.all([
+      getState(db, opened),
+      getState(db, notified),
+    ]);
     if (open === null) return;
-    const prev = await getState(db, notified);
     // Notified at or after this episode opened: the open email went out.
     const state: AlertState = prev !== null && prev >= open ? "remind" : "open";
     if (state === "remind" && policy.remindMs === null) return;

@@ -28,6 +28,8 @@ export interface Condition {
 
 /** A tokenStatus() call that hasn't settled by then is unknown. */
 export const TOKEN_STATUS_TIMEOUT_MS = 5_000;
+/** A single SQL alert condition query that hasn't settled by then is unknown. */
+export const SQL_CONDITION_TIMEOUT_MS = 8_000;
 
 /** SIGNUP_DAILY_CAP as the query binds it; unset or malformed is 0 (off). */
 export function signupDailyCap(v: string | undefined): number {
@@ -47,21 +49,28 @@ export const REDLINE_FILTER = (sql: string) =>
 export async function sqlConditions(
   db: D1Database,
   input: { now: number; signupDailyCap: number },
+  timeoutMs = SQL_CONDITION_TIMEOUT_MS,
 ): Promise<Record<SqlAlertKey, Condition>> {
-  const out = {} as Record<SqlAlertKey, Condition>;
-  for (const k of SQL_ALERT_KEYS) {
-    try {
-      const { results } = await db
-        .prepare(REDLINE_FILTER(ALERT_CONDITIONS[k].sql))
-        .bind(...alertParams(k, input))
-        .all<AlertRow>();
-      out[k] = { open: results.length > 0, rows: results };
-    } catch {
-      console.error("provapi alert", k, "query_error");
-      out[k] = { open: null, rows: [] };
-    }
-  }
-  return out;
+  const entries = await Promise.all(
+    SQL_ALERT_KEYS.map(async (k): Promise<[SqlAlertKey, Condition]> => {
+      try {
+        const { results } = await within(
+          Promise.resolve().then(() =>
+            db
+              .prepare(REDLINE_FILTER(ALERT_CONDITIONS[k].sql))
+              .bind(...alertParams(k, input))
+              .all<AlertRow>(),
+          ),
+          timeoutMs,
+        );
+        return [k, { open: results.length > 0, rows: results }];
+      } catch {
+        console.error("provapi alert", k, "query_error");
+        return [k, { open: null, rows: [] }];
+      }
+    }),
+  );
+  return Object.fromEntries(entries) as Record<SqlAlertKey, Condition>;
 }
 
 export async function tokenConditions(
@@ -112,6 +121,7 @@ export async function alertConditions(
   rpc: ProvisionerRpc | undefined,
   input: { now: number; signupDailyCap: number },
   o: {
+    sqlTimeoutMs?: number;
     tokenTimeoutMs?: number;
     /** The fleet target's source; without it the fleet keys are unknown. */
     versionMetadata?: WorkerVersionMetadata;
@@ -123,10 +133,10 @@ export async function alertConditions(
     fleetSoakMin?: string;
   } = {},
 ): Promise<Record<AlertKey, Condition>> {
-  return {
-    ...(await sqlConditions(db, input)),
-    ...(await tokenConditions(rpc, o.tokenTimeoutMs)),
-    ...(await fleetConditions(
+  const [sql, token, fleet] = await Promise.all([
+    sqlConditions(db, input, o.sqlTimeoutMs),
+    tokenConditions(rpc, o.tokenTimeoutMs),
+    fleetConditions(
       {
         PLATFORM_DB: db,
         CF_VERSION_METADATA: o.versionMetadata,
@@ -135,7 +145,12 @@ export async function alertConditions(
         FLEET_SOAK_MIN: o.fleetSoakMin,
       },
       input.now,
-    )),
+    ),
+  ]);
+  return {
+    ...sql,
+    ...token,
+    ...fleet,
     // Opened and cleared by their own checks (billing-health.ts, the nightly
     // email-quota step in index.ts); here they are unknown, so this tick only
     // retries an email that is owed.

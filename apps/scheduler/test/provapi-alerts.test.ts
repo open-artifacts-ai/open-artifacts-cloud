@@ -3,6 +3,7 @@ import {
   type AlertRow,
   SIGNIN_BURST_WINDOW_MS,
 } from "@oa/provisioning-contract";
+import { fakeProvisionerRpc } from "@oa/provisioning-contract/fakes";
 import {
   afterEach,
   beforeAll,
@@ -673,5 +674,87 @@ describe("alertsTick wires FLEET_SMOKE and FLEET_SOAK_MIN (#1343)", () => {
       await alertsTick(m.env(fleetEnv({ FLEET_SMOKE: smoke })), T0);
       expect(halted(m), smoke).toHaveLength(n);
     }
+  });
+});
+
+describe("alertsTick concurrency and closed-key fast path", () => {
+  it("steps multiple firing alerts concurrently so one slow send does not block another", async () => {
+    captureLogs(vi.spyOn);
+    await insert("prodclean_reports", { at: T0, ok: 0, code: "dirty" });
+    let bothInFlight!: () => void;
+    const gate = new Promise<void>((r) => {
+      bothInFlight = r;
+    });
+    const sent: Sent[] = [];
+    let inFlight = 0;
+    const binding = {
+      send: async (m: Sent) => {
+        inFlight += 1;
+        if (inFlight >= 2) bothInFlight();
+        await gate;
+        sent.push(m);
+        return { messageId: `m${sent.length}` };
+      },
+    } as unknown as SendEmail;
+    await alertsTick(
+      {
+        PLATFORM_DB: db,
+        OA_ENV: "staging",
+        ALERT_EMAIL: binding,
+        ALERT_TO: TO,
+        ALERT_FROM: FROM,
+        PROVISIONER: fakeProvisionerRpc({
+          tokenStatus: { status: "invalid", expiresAt: null, daysLeft: null },
+        }),
+      } as ProvapiEnv,
+      T0,
+    );
+    expect(sent.map((s) => s.subject).sort()).toEqual([
+      "Open Artifacts staging: prod-clean check failed",
+      "Open Artifacts staging: provisioner token invalid",
+    ]);
+  });
+
+  it("skips per-key platform_state writes on a quiet tick and still clears open alerts", async () => {
+    captureLogs(vi.spyOn);
+    let deletes = 0;
+    const countedDb = new Proxy(db, {
+      get(t, p) {
+        if (p === "prepare")
+          return (sql: string) => {
+            if (sql.includes("DELETE FROM platform_state")) deletes += 1;
+            return t.prepare(sql);
+          };
+        return Reflect.get(t, p);
+      },
+    });
+    const m = mail();
+    const rpc = fakeProvisionerRpc({
+      tokenStatus: {
+        status: "active",
+        expiresAt: T0 + 100 * DAY,
+        daysLeft: 100,
+      },
+    });
+    await alertsTick(m.env({ PLATFORM_DB: countedDb, PROVISIONER: rpc }), T0);
+    expect(deletes).toBe(0);
+    expect(m.sent).toEqual([]);
+
+    // Opening and then clearing an alert still delivers both emails.
+    await insert("prodclean_reports", { at: T0, ok: 0, code: "dirty" });
+    await alertsTick(m.env({ PLATFORM_DB: countedDb, PROVISIONER: rpc }), T0);
+    await insert("prodclean_reports", {
+      at: T0 + TICK,
+      ok: 1,
+      code: "pass",
+    });
+    await alertsTick(
+      m.env({ PLATFORM_DB: countedDb, PROVISIONER: rpc }),
+      T0 + TICK,
+    );
+    expect(m.subjects()).toEqual([
+      "Open Artifacts staging: prod-clean check failed",
+      "Open Artifacts staging: cleared, prod-clean check failed",
+    ]);
   });
 });

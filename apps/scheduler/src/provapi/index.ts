@@ -6,10 +6,16 @@
 // duty: the passive soak is a timer by design.
 import { ALERT_KEYS } from "@oa/provisioning-contract/enum-values";
 import { trialRemindersDue } from "../trial-reminder.js";
-import { alertFor, factsOf, prodcleanReport, stepAlert } from "./alerts.js";
+import {
+  activeAlertKeys,
+  alertFor,
+  factsOf,
+  prodcleanReport,
+  stepAlert,
+} from "./alerts.js";
 import { alertConditions, signupDailyCap } from "./conditions.js";
 import { contactsDue } from "./contacts.js";
-import type { ProvapiEnv } from "./env.js";
+import { type ProvapiEnv, within } from "./env.js";
 import {
   type FleetOptions,
   fleetMarks,
@@ -54,43 +60,52 @@ export const DUTY_TIMEOUT_MS = {
 export const tickRunsFleet = (env: Pick<ProvapiEnv, "FLEET_SMOKE">) =>
   fleetSmokeMode(env.FLEET_SMOKE) === "off";
 
+/** Bound fleetMarks so a slow D1 write never starves alert evaluation. */
+export const FLEET_MARKS_TIMEOUT_MS = 5_000;
+
 /** The scheduler opens and clears every alert here, and only here. */
 export async function alertsTick(env: ProvapiEnv, now: number): Promise<void> {
   // The fleet's alert marks first, so the conditions read this tick's even
-  // where no fleet duty runs (cloud #264). A failure only logs; the
-  // conditions read the marks as they are.
+  // where no fleet duty runs (cloud #264). A failure or timeout only logs;
+  // the conditions read the marks as they are.
   try {
-    await fleetMarks(env, now);
+    await within(fleetMarks(env, now), FLEET_MARKS_TIMEOUT_MS);
   } catch (e) {
     console.error("provapi fleet marks_failed", dutyCategory(e));
   }
-  const c = await alertConditions(
-    env.PLATFORM_DB,
-    env.PROVISIONER,
-    { now, signupDailyCap: signupDailyCap(env.SIGNUP_DAILY_CAP) },
-    {
-      versionMetadata: env.CF_VERSION_METADATA,
-      fleetCanary: env.FLEET_CANARY,
-      fleetSmoke: env.FLEET_SMOKE,
-      fleetSoakMin: env.FLEET_SOAK_MIN,
-    },
-  );
-  for (const k of ALERT_KEYS) {
-    const cond = c[k];
-    const report =
-      k === "prodclean_failed" && cond.open
-        ? await prodcleanReport(env.PLATFORM_DB)
-        : undefined;
-    const facts = {
-      ...factsOf(cond.rows),
-      ...(cond.daysLeft === undefined ? {} : { daysLeft: cond.daysLeft }),
-      ...(report === undefined ? {} : { report }),
-    };
-    // stepAlert never throws: one key's failure never stops the next.
-    await stepAlert(env, alertFor(k, env.OA_ENV, facts), cond.open, now);
-  }
-  // Local to this repo (not in the public ALERT_KEYS): never throws.
-  await soloStartMissingAlert(env, now);
+  const [c, active] = await Promise.all([
+    alertConditions(
+      env.PLATFORM_DB,
+      env.PROVISIONER,
+      { now, signupDailyCap: signupDailyCap(env.SIGNUP_DAILY_CAP) },
+      {
+        versionMetadata: env.CF_VERSION_METADATA,
+        fleetCanary: env.FLEET_CANARY,
+        fleetSmoke: env.FLEET_SMOKE,
+        fleetSoakMin: env.FLEET_SOAK_MIN,
+      },
+    ),
+    activeAlertKeys(env.PLATFORM_DB),
+  ]);
+  await Promise.all([
+    ...ALERT_KEYS.map(async (k) => {
+      const cond = c[k];
+      if (cond.open !== true && active !== null && !active.has(k)) return;
+      const report =
+        k === "prodclean_failed" && cond.open
+          ? await prodcleanReport(env.PLATFORM_DB)
+          : undefined;
+      const facts = {
+        ...factsOf(cond.rows),
+        ...(cond.daysLeft === undefined ? {} : { daysLeft: cond.daysLeft }),
+        ...(report === undefined ? {} : { report }),
+      };
+      // stepAlert never throws: one key's failure never stops the next.
+      await stepAlert(env, alertFor(k, env.OA_ENV, facts), cond.open, now);
+    }),
+    // Local to this repo (not in the public ALERT_KEYS): never throws.
+    soloStartMissingAlert(env, now),
+  ]);
 }
 
 export interface ProvapiOptions extends SweepDeps {
