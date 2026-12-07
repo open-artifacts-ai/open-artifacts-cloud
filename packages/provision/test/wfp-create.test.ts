@@ -103,6 +103,7 @@ import {
   tamper,
   WELCOME_BYTES,
 } from "./fixtures/release.js";
+import { streamHubReleases } from "./fixtures/streamhub-releases.js";
 
 const hostsOf = (slug: string) =>
   hostsOf0(slug, { app: "app.test", content: "content.test" });
@@ -5145,53 +5146,80 @@ describe("a job's lease across its attempts (#1326: fenced by attempt)", () => {
   });
 });
 
-describe("#1315: the real template binds BusHub and DocRoom, so only an install on their class tags takes it", () => {
-  // BusHub shipped unbound (tag v4) in 0.109.0 and DocRoom (tag v5) in
-  // 0.172.0. An install behind a tag would add and bind the class in one
-  // upgrade, which a rollback could not undo: refused, naming the step.
-  // Create never runs this rule.
+describe("#1315: a Durable Object class must ship unbound before an upgrade can bind it", () => {
   const tpl = loadTemplate();
-  const migs = (tpl.migrations ?? []) as {
+  const migrations = tpl.migrations as {
     tag: string;
+    new_classes?: string[];
     new_sqlite_classes?: string[];
   }[];
-  const busAt = migs.findIndex((m) => m.new_sqlite_classes?.includes("BusHub"));
-  // The release just before DocRoom (and any later class): binds BusHub only.
-  const docAt = migs.findIndex((m) =>
-    m.new_sqlite_classes?.includes("DocRoom"),
-  );
-  const later = new Set(
-    migs.slice(docAt).flatMap((m) => m.new_sqlite_classes ?? []),
-  );
-  const busOnly = {
-    ...tpl,
-    durable_objects: {
-      bindings: (tpl.durable_objects?.bindings ?? []).filter(
-        (x: { class_name: string }) => !later.has(x.class_name),
-      ),
+  const bindings = tpl.durable_objects.bindings as {
+    name: string;
+    class_name: string;
+  }[];
+
+  it("keeps the rollout classes on their historical tags and BusHub and DocRoom bound", () => {
+    for (const [tag, cls] of [
+      ["v4", "BusHub"],
+      ["v5", "DocRoom"],
+      ["v6", "StreamHub"],
+    ] as const) {
+      expect(
+        migrations.find((m) => m.tag === tag)?.new_sqlite_classes,
+      ).toContain(cls);
+    }
+    expect(bindings.map((b) => b.class_name)).toEqual(
+      expect.arrayContaining(["BusHub", "DocRoom"]),
+    );
+  });
+
+  it.each(migrations)(
+    "checks every real template binding from live $tag",
+    ({ tag }) => {
+      const liveClasses = new Set(
+        migrations
+          .slice(0, migrations.findIndex((m) => m.tag === tag) + 1)
+          .flatMap((m) => [
+            ...(m.new_classes ?? []),
+            ...(m.new_sqlite_classes ?? []),
+          ]),
+      );
+      const missing = bindings
+        .map((b) => b.class_name)
+        .filter((cls) => !liveClasses.has(cls));
+      const upgrade = vi.fn(() => assertDoClassesShipFirst(tpl, tag));
+      if (missing.length === 0) {
+        expect(upgrade).not.toThrow();
+      } else {
+        const refusal =
+          /adds Durable Object class (.+) and binds it.*upgrade first to a release that adds it unbound/;
+        expect(upgrade).toThrow(refusal);
+        const error = upgrade.mock.results[0]?.value as Error;
+        const named = error.message.match(refusal)?.[1]?.split(", ");
+        expect(named?.sort()).toEqual(missing.sort());
+      }
     },
-  };
-  it("the tags this models are the ones the template carries", () => {
-    expect(migs[busAt]?.tag).toBe("v4");
-    expect(migs[docAt]?.tag).toBe("v5");
-  });
-  it("live v3 (pre-0.109.0) is refused, naming BusHub, DocRoom and the step", () => {
-    expect(() => assertDoClassesShipFirst(tpl, "v3")).toThrow(
-      /adds Durable Object class BusHub, DocRoom and binds it.*upgrade first to a release that adds it unbound/,
-    );
-  });
-  it("live v4 (0.109.0 to 0.171.x) is refused, naming DocRoom", () => {
-    expect(() => assertDoClassesShipFirst(tpl, "v4")).toThrow(
-      /adds Durable Object class DocRoom and binds it.*upgrade first to a release that adds it unbound/,
-    );
-  });
-  it("live v5 (0.172.0 or later) passes", () => {
-    expect(() => assertDoClassesShipFirst(tpl, "v5")).not.toThrow();
-  });
-  it("a template binding BusHub only: v3 is refused naming BusHub, v4 passes", () => {
+  );
+
+  it("refuses a BusHub-only binding from v3 and accepts it from v4", () => {
+    const busOnly = {
+      ...tpl,
+      durable_objects: {
+        bindings: bindings.filter((b) => b.class_name === "BusHub"),
+      },
+    };
     expect(() => assertDoClassesShipFirst(busOnly, "v3")).toThrow(
       /adds Durable Object class BusHub and binds it/,
     );
     expect(() => assertDoClassesShipFirst(busOnly, "v4")).not.toThrow();
+  });
+
+  it("refuses v5 to bound StreamHub but accepts v5 to the unbound v6 bridge and then the binding", () => {
+    const { bridge, bound } = streamHubReleases(tpl);
+    expect(() => assertDoClassesShipFirst(bound, "v5")).toThrow(
+      /adds Durable Object class StreamHub and binds it.*upgrade first to a release that adds it unbound/,
+    );
+    expect(() => assertDoClassesShipFirst(bridge, "v5")).not.toThrow();
+    expect(() => assertDoClassesShipFirst(bound, "v6")).not.toThrow();
   });
 });
