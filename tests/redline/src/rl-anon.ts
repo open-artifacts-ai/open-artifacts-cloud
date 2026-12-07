@@ -71,6 +71,22 @@ export const KEY_TABLE: Record<string, KeyRow> = {
   "sub:ip:": { paced: true, why: "anonymous data-subscribe" },
   "ev:ip:": { paced: true, why: "anonymous events" },
   "doc:ip:": { paced: true, why: "anonymous doc room socket (GET .../doc)" },
+  "pdf:ip:": {
+    paced: false,
+    why: "GET .../pdf/download per caller IP; no suite case",
+  },
+  "pdf:art:": {
+    paced: false,
+    why: "GET .../pdf/download per artifact; no suite case",
+  },
+  "stream:ip:": {
+    paced: false,
+    why: "anonymous viewer socket per IP; the stream surface probe does not upgrade",
+  },
+  "ask-slots:": {
+    paced: true,
+    why: "GET .../ask-slots per signed-in viewer",
+  },
   "anonid:ip:": { paced: true, why: "anonymous anon-id mint" },
   "ip:": { paced: true, why: "anonymous data writes" },
   "bus-dev:ip:": { paced: true, why: "POST /bus/device, per IP" },
@@ -169,6 +185,12 @@ export function classify(
     req.headers.get("cookie")
   )
     keys.push(`bus-write:u:${t.installId}`);
+  if (
+    m === "GET" &&
+    /^\/api\/v1\/artifacts\/[^/]+\/ask-slots$/.test(p) &&
+    (req.headers.has("cookie") || req.headers.has("authorization"))
+  )
+    keys.push(`ask-slots:${t.installId}`);
   if (RUNTIME.test(p) && isAnonymous(req.headers)) {
     const part = RUNTIME.exec(p)?.[1];
     if (part === "data-subscribe") keys.push("sub:ip");
