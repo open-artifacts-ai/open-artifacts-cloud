@@ -346,13 +346,19 @@ describe("upgrade", () => {
     );
   });
 
-  it("#1427: an install on v3 upgrading to the real template (binds BusHub and DocRoom, adds them at v4 and v5) is refused before any write", async () => {
-    // The real template adds BusHub at v4 and binds BUS_HUB (#1315). An
-    // install still on v3 (below 0.109.0) would add and bind it in one upload.
-    const bus = (
-      BASE_TEMPLATE.durable_objects.bindings as { class_name: string }[]
-    ).some((b) => b.class_name === "BusHub");
-    expect(bus).toBe(true);
+  it("#1427: an install on v3 upgrading to the real template is refused before any write", async () => {
+    const liveV3 = new Set([
+      "ArtifactRuntime",
+      "UserPresence",
+      "DirectorySync",
+    ]);
+    const bindings = BASE_TEMPLATE.durable_objects.bindings as {
+      class_name: string;
+    }[];
+    const missing = bindings
+      .map((b) => b.class_name)
+      .filter((cls) => !liveV3.has(cls));
+    expect(missing).toEqual(expect.arrayContaining(["BusHub", "DocRoom"]));
     const s = setup();
     const inst = keep(await s.p.create(input()));
     s.db()
@@ -366,9 +372,10 @@ describe("upgrade", () => {
     expect(e).toBeInstanceOf(ProvisionRefused);
     // #1343: the DO rule's refusal is do_step_required.
     expect(e.code).toBe("do_step_required");
-    expect(e.message).toMatch(
-      /adds Durable Object class BusHub, DocRoom and binds it.*upgrade first to a release that adds it unbound/,
-    );
+    const named = e.message.match(
+      /adds Durable Object class (.+) and binds it.*upgrade first to a release that adds it unbound/,
+    )?.[1];
+    expect(named?.split(", ").sort()).toEqual(missing.sort());
     expect(uploads(s.fake, from)).toHaveLength(0);
     expect(s.fake.writes().length).toBe(w);
     expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
