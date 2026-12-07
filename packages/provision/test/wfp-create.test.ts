@@ -103,6 +103,7 @@ import {
   tamper,
   WELCOME_BYTES,
 } from "./fixtures/release.js";
+import { streamHubReleases } from "./fixtures/streamhub-releases.js";
 
 const hostsOf = (slug: string) =>
   hostsOf0(slug, { app: "app.test", content: "content.test" });
@@ -5214,17 +5215,7 @@ describe("#1315: a Durable Object class must ship unbound before an upgrade can 
   });
 
   it("refuses v5 to bound StreamHub but accepts v5 to the unbound v6 bridge and then the binding", () => {
-    const bridgeBindings = bindings.filter((b) => b.class_name !== "StreamHub");
-    const bridge = { ...tpl, durable_objects: { bindings: bridgeBindings } };
-    const bound = {
-      ...bridge,
-      durable_objects: {
-        bindings: [
-          ...bridgeBindings,
-          { name: "STREAM_HUB", class_name: "StreamHub" },
-        ],
-      },
-    };
+    const { bridge, bound } = streamHubReleases(tpl);
     expect(() => assertDoClassesShipFirst(bound, "v5")).toThrow(
       /adds Durable Object class StreamHub and binds it.*upgrade first to a release that adds it unbound/,
     );

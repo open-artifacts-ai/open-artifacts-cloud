@@ -11,6 +11,12 @@ import {
 } from "../src/wfp.js";
 import type { FakeCf as Fake } from "./fake-cf.js";
 
+import {
+  introducedClasses,
+  migrationsThrough,
+  streamHubReleases,
+} from "./fixtures/streamhub-releases.js";
+
 const H = vi.hoisted(() => ({ SENSITIVE: new Set<string>() }));
 const G = vi.hoisted(() => ({
   PROD_UNLOCKED: true,
@@ -347,11 +353,7 @@ describe("upgrade", () => {
   });
 
   it("#1427: an install on v3 upgrading to the real template is refused before any write", async () => {
-    const liveV3 = new Set([
-      "ArtifactRuntime",
-      "UserPresence",
-      "DirectorySync",
-    ]);
+    const liveV3 = introducedClasses(migrationsThrough(BASE_TEMPLATE, "v3"));
     const bindings = BASE_TEMPLATE.durable_objects.bindings as {
       class_name: string;
     }[];
@@ -379,6 +381,54 @@ describe("upgrade", () => {
     expect(uploads(s.fake, from)).toHaveLength(0);
     expect(s.fake.writes().length).toBe(w);
     expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
+  });
+
+  it("#1315: a v5 install must upgrade through the unbound v6 release before binding StreamHub", async () => {
+    const { v5, bridge, bound } = streamHubReleases(BASE_TEMPLATE);
+    const s = setup({
+      specs: {
+        "0.23.0": { template: v5 },
+        "0.24.0": { template: bridge },
+        "0.25.0": { template: bound },
+      },
+    });
+    const p = s.mk({ releaseVersions: async () => ["0.24.0", "0.25.0"] });
+    const { id } = keep(await p.create(input()));
+    const before = s.row(id);
+    expect(before).toMatchObject({
+      state: "active",
+      lease: null,
+      do_migration_tag: "v5",
+    });
+    expect(s.scriptOf(id)?.migrationTag).toBe("v5");
+    const from = s.fake.log.length;
+    const writes = s.fake.writes().length;
+
+    const error = await fails(p.upgrade(id, "0.25.0"));
+    expect(error).toBeInstanceOf(DoStepRequired);
+    expect(error).toMatchObject({ code: "do_step_required", step: "0.24.0" });
+    expect(error.message).toContain("upgrade it to 0.24.0 first");
+    expect(error.message).toContain("StreamHub");
+    expect(uploads(s.fake, from)).toHaveLength(0);
+    expect(s.fake.writes()).toHaveLength(writes);
+    expect(s.row(id)).toEqual(before);
+
+    expect(keep(await p.upgrade(id, "0.24.0")).ok).toBe(true);
+    expect(s.row(id)).toMatchObject({
+      version: "0.24.0",
+      do_migration_tag: "v6",
+    });
+    expect(s.scriptOf(id)?.migrationTag).toBe("v6");
+    const afterBridge = s.fake.log.length;
+    expect(keep(await p.upgrade(id, "0.25.0")).ok).toBe(true);
+    expect(s.row(id)).toMatchObject({
+      version: "0.25.0",
+      do_migration_tag: "v6",
+    });
+    const [upload] = uploads(s.fake, afterBridge);
+    expect(metaOf(upload?.body as string).bindings).toContainEqual(
+      expect.objectContaining({ name: "STREAM_HUB", class_name: "StreamHub" }),
+    );
   });
 
   it("sends migrations only when the target tag differs from the live one", async () => {
