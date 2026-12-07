@@ -71,6 +71,22 @@ export const KEY_TABLE: Record<string, KeyRow> = {
   "sub:ip:": { paced: true, why: "anonymous data-subscribe" },
   "ev:ip:": { paced: true, why: "anonymous events" },
   "doc:ip:": { paced: true, why: "anonymous doc room socket (GET .../doc)" },
+  "pdf:ip:": {
+    paced: false,
+    why: "GET .../pdf/download per caller IP; no suite case",
+  },
+  "pdf:art:": {
+    paced: false,
+    why: "GET .../pdf/download per artifact; no suite case",
+  },
+  "stream:ip:": {
+    paced: false,
+    why: "anonymous viewer socket (GET .../streams/:name) per IP; no suite case",
+  },
+  "ask-slots:": {
+    paced: false,
+    why: "GET .../ask-slots per signed-in viewer; no suite case",
+  },
   "anonid:ip:": { paced: true, why: "anonymous anon-id mint" },
   "ip:": { paced: true, why: "anonymous data writes" },
   "bus-dev:ip:": { paced: true, why: "POST /bus/device, per IP" },

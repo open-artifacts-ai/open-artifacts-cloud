@@ -819,10 +819,12 @@ function prefixOf(expr: string, text: string): string {
 function keyPrefixes(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(
-    /rl\.limit\(\{\s*key:\s*(`[^`]*`|[A-Z_]+\s*\+\s*[\w.]+)/g,
+    /\b(?:rl|RL_ANON)\.limit\(\{\s*key:\s*(`[^`]*`|[A-Z_]+\s*\+\s*[\w.]+)/g,
   ))
     out.push(prefixOf(m[1] as string, text));
-  for (const m of text.matchAll(/anonLimit\(c, (`[^`]*`)/g))
+  for (const m of text.matchAll(
+    /\b(?:anonLimit|anonStreamLimit)\(\s*c,\s*(`[^`]*`)/g,
+  ))
     out.push(prefixOf(m[1] as string, text));
   return [...new Set(out)];
 }
@@ -873,6 +875,15 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
       "newthing:ip:",
       "other:",
     ]);
+  });
+
+  it("finds keys passed to the stream helper and directly to RL_ANON", () => {
+    const source = [
+      "await anonStreamLimit(c, `new-stream:${ip}`);",
+      "await c.env.RL_ANON.limit({ key: `new-slots:${user.id}` });",
+      "await env.RL_GITHUB_READ.limit({ key: `unrelated:${id}` });",
+    ].join("\n");
+    expect(keyPrefixes(source).sort()).toEqual(["new-slots:", "new-stream:"]);
   });
 
   it("every paced row is a key anonKeys can produce", () => {
