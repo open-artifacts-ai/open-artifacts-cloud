@@ -129,6 +129,19 @@ describe("anonKeys: what a request spends", () => {
       {},
       [`ev:ip:${A.installId}`],
     ],
+    [
+      "GET",
+      `${A.app}/api/v1/artifacts/abc/ask-slots`,
+      { authorization: "Bearer token" },
+      [`ask-slots:${A.installId}`],
+    ],
+    [
+      "GET",
+      `${B.app}/api/v1/artifacts/abc/ask-slots`,
+      { cookie: "s=1" },
+      [`ask-slots:${B.installId}`],
+    ],
+    ["GET", `${A.app}/api/v1/artifacts/abc/ask-slots`, {}, []],
     ["GET", `${A.app}/api/v1/artifacts/abc/doc`, {}, [`doc:ip:${A.installId}`]],
     ["GET", `${A.app}/api/v1/artifacts/abc/doc`, { cookie: "s=1" }, []],
     [
@@ -894,6 +907,7 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
       "sub:ip:",
       "ev:ip:",
       "doc:ip:",
+      "ask-slots:",
       "anonid:ip:",
       "ip:",
       "bus-dev:ip:",

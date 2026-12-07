@@ -164,19 +164,21 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     expect(hooks).toMatch(/c\.req\.header\("cf-connecting-ip"\)/);
   });
 
-  it("every RL_ANON key the suite knows is per IP, per user, per device code, per client, or per install and IP", () => {
+  it("every known rate-limit bucket is isolated between T19 and the suite", () => {
     const named: Record<string, string> = {
       "tok:": "per OAuth client (apps/server/src/mcp/oauth-api.ts)",
       "dir:": "per user (apps/server/src/routes/directory.ts)",
       "test:": "install and IP (apps/server/src/test-hooks/index.ts)",
       "${installKey}:": "install and IP (apps/server/src/routes/codes.ts)",
+      "ask-slots:": "per signed-in viewer (apps/server/src/routes/comments.ts)",
+      "pdf:art:": "per artifact; neither runner downloads PDFs",
       "oauth-copy:": "install and IP",
       "ip:": "anonymous data writes, by IP (apps/server/src/runtime/routes.ts)",
     };
     for (const k of Object.keys(KEY_TABLE))
       expect(
         /(:ip:|:u:|:dc:)$/.test(k) || k in named,
-        `${k}: a bucket not keyed by IP, user, device code or client is shared by both runners; re-answer the T19 question`,
+        `${k}: document how this bucket is isolated between the two runners`,
       ).toBe(true);
   });
 
