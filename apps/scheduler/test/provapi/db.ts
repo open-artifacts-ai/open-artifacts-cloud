@@ -40,14 +40,17 @@ export async function reset(): Promise<void> {
 
 export type Row = Record<string, string | number | null>;
 
-export async function insert(table: string, row: Row): Promise<void> {
+export function insertStmt(table: string, row: Row): D1PreparedStatement {
   const cols = Object.keys(row);
-  await db
+  return db
     .prepare(
       `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map((_, i) => `?${i + 1}`).join(", ")})`,
     )
-    .bind(...cols.map((c) => row[c] ?? null))
-    .run();
+    .bind(...cols.map((c) => row[c] ?? null));
+}
+
+export async function insert(table: string, row: Row): Promise<void> {
+  await insertStmt(table, row).run();
 }
 
 let seq = 0;
@@ -65,8 +68,10 @@ export function jobId(n = next()): string {
   return `0${s.slice(1)}`;
 }
 
-/** An installs row (0001 columns), active by default. */
-export async function install(id: string, over: Row = {}): Promise<Row> {
+export function installStmt(
+  id: string,
+  over: Row = {},
+): { row: Row; stmt: D1PreparedStatement } {
   const n = next();
   const row = {
     id,
@@ -81,12 +86,18 @@ export async function install(id: string, over: Row = {}): Promise<Row> {
     updated_at: 1,
     ...over,
   };
-  await insert("installs", row);
+  return { row, stmt: insertStmt("installs", row) };
+}
+
+/** An installs row (0001 columns), active by default. */
+export async function install(id: string, over: Row = {}): Promise<Row> {
+  const { row, stmt } = installStmt(id, over);
+  await stmt.run();
   return row;
 }
 
-export async function lifecycle(id: string, over: Row = {}): Promise<void> {
-  await insert("install_lifecycle", {
+export function lifecycleStmt(id: string, over: Row = {}): D1PreparedStatement {
+  return insertStmt("install_lifecycle", {
     install_id: id,
     source: "admin",
     created_at: 1,
@@ -95,9 +106,16 @@ export async function lifecycle(id: string, over: Row = {}): Promise<void> {
   });
 }
 
-export async function job(installId: string, over: Row = {}): Promise<string> {
+export async function lifecycle(id: string, over: Row = {}): Promise<void> {
+  await lifecycleStmt(id, over).run();
+}
+
+export function jobStmt(
+  installId: string,
+  over: Row = {},
+): { id: string; stmt: D1PreparedStatement } {
   const id = (over.id as string | undefined) ?? jobId();
-  await insert("jobs", {
+  const stmt = insertStmt("jobs", {
     id,
     kind: "create",
     workflow: "provision_install",
@@ -113,6 +131,12 @@ export async function job(installId: string, over: Row = {}): Promise<string> {
     updated_at: 1,
     ...over,
   });
+  return { id, stmt };
+}
+
+export async function job(installId: string, over: Row = {}): Promise<string> {
+  const { id, stmt } = jobStmt(installId, over);
+  await stmt.run();
   return id;
 }
 
