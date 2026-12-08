@@ -67,10 +67,11 @@ import { wakeBatch } from "./provapi/batch.js";
 import {
   captureLogs,
   db,
-  install,
   installId,
+  installStmt,
   job,
-  lifecycle,
+  jobStmt,
+  lifecycleStmt,
   migrate,
   reset,
   rows,
@@ -86,13 +87,14 @@ beforeEach(reset);
 // #1229: the deploy marks a version verified once every Worker's read-back
 // passed. The rollout tests run on verified versions; the gate has its own.
 beforeEach(async () => {
-  for (const v of ["0.93.0", "0.93.1", "0.93.2"])
-    await db
-      .prepare(
-        "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
-      )
-      .bind(`${FLEET_VERIFIED_PREFIX}${v}`, 1)
-      .run();
+  const ins = db.prepare(
+    "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+  );
+  await db.batch(
+    ["0.93.0", "0.93.1", "0.93.2"].map((v) =>
+      ins.bind(`${FLEET_VERIFIED_PREFIX}${v}`, 1),
+    ),
+  );
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -191,29 +193,34 @@ function fakes(
   };
 }
 
+type OnOver = {
+  test_hooks?: number;
+  suspended?: boolean;
+  created?: number;
+  serving?: string;
+  health?: string;
+};
+
+function onStmts(id: string, version: string, over: OnOver = {}) {
+  return [
+    installStmt(id, {
+      version,
+      previous_version: "0.91.0",
+      ...(over.test_hooks === undefined ? {} : { test_hooks: over.test_hooks }),
+    }).stmt,
+    lifecycleStmt(id, {
+      serving_mode: over.serving ?? "serving",
+      created_at: over.created ?? 1,
+      health: over.health ?? "ok",
+      ...(over.suspended ? { suspended_at: NOW - MIN } : {}),
+    }),
+  ];
+}
+
 /** A serving, active, idle install on `version`, created at `created`. */
-async function on(
-  version: string,
-  over: {
-    test_hooks?: number;
-    suspended?: boolean;
-    created?: number;
-    serving?: string;
-    health?: string;
-  } = {},
-) {
+async function on(version: string, over: OnOver = {}) {
   const id = installId();
-  await install(id, {
-    version,
-    previous_version: "0.91.0",
-    ...(over.test_hooks === undefined ? {} : { test_hooks: over.test_hooks }),
-  });
-  await lifecycle(id, {
-    serving_mode: over.serving ?? "serving",
-    created_at: over.created ?? 1,
-    health: over.health ?? "ok",
-    ...(over.suspended ? { suspended_at: NOW - MIN } : {}),
-  });
+  await db.batch(onStmts(id, version, over));
   return id;
 }
 
@@ -222,13 +229,14 @@ const fleetJobs = () =>
     "SELECT * FROM jobs WHERE actor_key = ?1 ORDER BY created_at, request_id",
     SYSTEM_ACTOR.key,
   );
-const finish = (jobId: unknown, status: string, at = NOW, code?: string) =>
+const finishStmt = (jobId: unknown, status: string, at = NOW, code?: string) =>
   db
     .prepare(
       "UPDATE jobs SET status = ?2, finished_at = ?3, updated_at = ?3, error_code = ?4 WHERE id = ?1",
     )
-    .bind(jobId, status, at, code ?? null)
-    .run();
+    .bind(jobId, status, at, code ?? null);
+const finish = (jobId: unknown, status: string, at = NOW, code?: string) =>
+  finishStmt(jobId, status, at, code).run();
 const lifecycleSuspend = (id: string) =>
   db
     .prepare(
@@ -236,18 +244,16 @@ const lifecycleSuspend = (id: string) =>
     )
     .bind(id, NOW)
     .run();
-const setVersion = (id: string, v: string) =>
-  db
-    .prepare("UPDATE installs SET version = ?2 WHERE id = ?1")
-    .bind(id, v)
-    .run();
-/** A fleet upgrade row, done by default. */
-const fleetJob = (
-  id: string,
-  over: Record<string, string | number | null> & { from?: string; to?: string },
-) => {
+const setVersionStmt = (id: string, v: string) =>
+  db.prepare("UPDATE installs SET version = ?2 WHERE id = ?1").bind(id, v);
+const setVersion = (id: string, v: string) => setVersionStmt(id, v).run();
+type FleetJobOver = Record<string, string | number | null> & {
+  from?: string;
+  to?: string;
+};
+const fleetJobStmt = (id: string, over: FleetJobOver) => {
   const { from = "0.92.0", to = TARGET, ...rest } = over;
-  return job(id, {
+  return jobStmt(id, {
     kind: "upgrade",
     workflow: "manage_install",
     actor_kind: SYSTEM_ACTOR.kind,
@@ -260,15 +266,51 @@ const fleetJob = (
     ...rest,
   });
 };
+/** A fleet upgrade row, done by default. */
+const fleetJob = async (id: string, over: FleetJobOver) => {
+  const { id: jid, stmt } = fleetJobStmt(id, over);
+  await stmt.run();
+  return jid;
+};
 
-/** The install has soaked on `v`, as the watch records it. */
-const soaked = (id: string, v = TARGET) =>
+const soakedStmt = (id: string, v = TARGET) =>
   db
     .prepare(
       "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
     )
-    .bind(`${FLEET_SOAKED_PREFIX}${v}:${id}`, NOW - MIN)
-    .run();
+    .bind(`${FLEET_SOAKED_PREFIX}${v}:${id}`, NOW - MIN);
+/** The install has soaked on `v`, as the watch records it. */
+const soaked = (id: string, v = TARGET) => soakedStmt(id, v).run();
+
+/** Seeds `count` serving installs on `version` (and optional fleet jobs) in one db.batch(). */
+async function seedFleet(
+  count: number,
+  version: string,
+  opts: {
+    createdFrom?: number;
+    over?: OnOver;
+    job?: FleetJobOver;
+  } = {},
+): Promise<string[]> {
+  const { createdFrom = 1, over = {}, job: jobOver } = opts;
+  const ids: string[] = [];
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < count; i++) {
+    const id = installId();
+    ids.push(id);
+    stmts.push(...onStmts(id, version, { ...over, created: createdFrom + i }));
+    if (jobOver) stmts.push(fleetJobStmt(id, jobOver).stmt);
+  }
+  if (stmts.length > 0) await db.batch(stmts);
+  return ids;
+}
+
+/** Seeds `FLEET_CONCURRENCY` running fleet jobs at the cap in one db.batch(). */
+const fillCap = (createdFrom = 2) =>
+  seedFleet(FLEET_CONCURRENCY, TARGET, {
+    createdFrom,
+    job: { status: "running", finished_at: null },
+  });
 const stateKeys = async (prefix: string) =>
   (
     await rows(
@@ -539,8 +581,7 @@ describe("the rollout", () => {
   it("review 2: a start that fails after the insert still counts toward the cap", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
-    for (let i = 0; i < FLEET_CONCURRENCY + 2; i++)
-      await on("0.92.0", { created: 10 + i });
+    await seedFleet(FLEET_CONCURRENCY + 2, "0.92.0", { createdFrom: 10 });
     const broken = {
       create: async () => {
         throw new Error("binding down");
@@ -558,10 +599,7 @@ describe("the rollout", () => {
   it("review 12: the cap is the insert's own guard: overlapping ticks never open more", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on(TARGET, { created: 2 + i });
-      await fleetJob(id, { status: "running", finished_at: null });
-    }
+    await fillCap(2);
     await on("0.92.0", { created: 50 });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
@@ -573,11 +611,8 @@ describe("the rollout", () => {
   it("re-review N4: at the cap, no insert is even tried", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on(TARGET, { created: 2 + i });
-      await fleetJob(id, { status: "running", finished_at: null });
-    }
-    for (let i = 0; i < 5; i++) await on("0.92.0", { created: 50 + i });
+    await fillCap(2);
+    await seedFleet(5, "0.92.0", { createdFrom: 50 });
     const f = fakes({ canary });
     const inserts: string[] = [];
     const counting = new Proxy(db, {
@@ -600,10 +635,7 @@ describe("the rollout", () => {
   it("review 12: a stale cap read can't open more: the insert's guard holds the cap", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on(TARGET, { created: 2 + i });
-      await fleetJob(id, { status: "running", finished_at: null });
-    }
+    await fillCap(2);
     await on("0.92.0", { created: 50 });
     const f = fakes({ canary });
     // An overlapping tick read the count before the 3 opened.
@@ -768,9 +800,9 @@ describe("the rollout", () => {
   it("canary soaked: the rest, oldest first, one batch of FLEET_CONCURRENCY", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
-    const behind = [];
-    for (let i = 0; i < FLEET_CONCURRENCY + 2; i++)
-      behind.push(await on("0.92.0", { created: 10 + i }));
+    const behind = await seedFleet(FLEET_CONCURRENCY + 2, "0.92.0", {
+      createdFrom: 10,
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect((await fleetJobs()).map((j) => j.install_id)).toEqual(
@@ -874,18 +906,22 @@ describe("soak", () => {
   it("a batch must finish and soak whole before the next starts", async () => {
     const canary = await on(TARGET, { created: 0 });
     await soaked(canary);
-    const ids = [];
-    for (let i = 0; i < FLEET_CONCURRENCY + 1; i++)
-      ids.push(await on("0.92.0", { created: 10 + i }));
+    const ids = await seedFleet(FLEET_CONCURRENCY + 1, "0.92.0", {
+      createdFrom: 10,
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     const jobs = await fleetJobs();
     // All but one finish and soak; the last is still running.
-    for (let i = 0; i < FLEET_CONCURRENCY - 1; i++) {
-      await finish(jobs[i]?.id, "done", NOW + MIN);
-      await setVersion(ids[i] as string, TARGET);
-      await soaked(ids[i] as string);
-    }
+    await db.batch(
+      ids
+        .slice(0, FLEET_CONCURRENCY - 1)
+        .flatMap((id, i) => [
+          finishStmt(jobs[i]?.id, "done", NOW + MIN),
+          setVersionStmt(id, TARGET),
+          soakedStmt(id),
+        ]),
+    );
     await fleetDue(f.env, NOW + 2 * MIN, f.opts);
     expect(await fleetJobs()).toHaveLength(FLEET_CONCURRENCY);
     // The last finishes, and holds until it answers a healthy probe: down
@@ -912,12 +948,10 @@ describe("soak", () => {
   it("item 7: every install in the batch is probed each tick, however late", async () => {
     const canary = await on(TARGET, { created: 0 });
     await soaked(canary);
-    const ids = [];
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on(TARGET, { created: 5 + i });
-      await fleetJob(id, {});
-      ids.push(id);
-    }
+    const ids = await seedFleet(FLEET_CONCURRENCY, TARGET, {
+      createdFrom: 5,
+      job: {},
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect([...f.probed].sort()).toEqual([...ids].sort());
@@ -1389,9 +1423,9 @@ describe("halts", () => {
     it("a halt landing mid-batch stops the rest of the batch", async () => {
       const canary = await on(TARGET, { created: 0 });
       await soaked(canary);
-      const ids = [];
-      for (let i = 0; i < FLEET_CONCURRENCY; i++)
-        ids.push(await on("0.92.0", { created: 10 + i }));
+      const ids = await seedFleet(FLEET_CONCURRENCY, "0.92.0", {
+        createdFrom: 10,
+      });
       const manage = {
         create: async () => {
           await mark(canary).catch(() => {});
@@ -2396,9 +2430,7 @@ describe("#433: no timers, leo with the rest", () => {
   it("canary healthy and smoked in one pass, then every install behind at once, oldest first", async () => {
     const canary = await on(TARGET, { created: 0 });
     await fleetJob(canary, { finished_at: NOW - MIN });
-    const old = [];
-    for (let i = 0; i < 5; i++)
-      old.push(await on("0.92.0", { created: 1 + i }));
+    const old = await seedFleet(5, "0.92.0", { createdFrom: 1 });
     const leo = await on("0.92.0", { created: 50 });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
@@ -2413,9 +2445,9 @@ describe("#433: no timers, leo with the rest", () => {
   it("FLEET_CONCURRENCY only bounds open upgrades: the next group goes once these are healthy", async () => {
     const canary = await on(TARGET, { created: 0 });
     await soaked(canary);
-    const ids = [];
-    for (let i = 0; i < FLEET_CONCURRENCY + 1; i++)
-      ids.push(await on("0.92.0", { created: 1 + i }));
+    const ids = await seedFleet(FLEET_CONCURRENCY + 1, "0.92.0", {
+      createdFrom: 1,
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect(await queued()).toEqual(ids.slice(0, FLEET_CONCURRENCY));
@@ -2605,9 +2637,7 @@ describe("#433: no timers, leo with the rest", () => {
       const CANARY_END = Date.UTC(2026, 10, 26, 12, 38, 40);
       const REST_JOB_MS = 70_000;
       const canary = await on("0.92.0", { created: 0 });
-      const rest: string[] = [];
-      for (let i = 0; i < 10; i++)
-        rest.push(await on("0.92.0", { created: 1 + i }));
+      const rest = await seedFleet(10, "0.92.0", { createdFrom: 1 });
       const f = fakes({ canary });
       const retried: unknown[] = [];
       /** One delivery of oa-<p>-fleet-wake at `at`: one pass. */
@@ -3712,12 +3742,13 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
   const retries = async () =>
     (await fleetJobs()).filter((j) => String(j.request_id).endsWith("-r1"));
   /** A member's first fleet attempt, failed with `code`. */
+  const failedFirstOver = (code = "internal"): FleetJobOver => ({
+    status: "failed",
+    error_code: code,
+    finished_at: NOW - MIN,
+  });
   const failedFirst = (id: string, code = "internal") =>
-    fleetJob(id, {
-      status: "failed",
-      error_code: code,
-      finished_at: NOW - MIN,
-    });
+    fleetJob(id, failedFirstOver(code));
   /** A soaked canary on the target and one member behind, its first attempt failed. */
   async function failedMember(code = "internal") {
     const canary = await on(TARGET, { created: 0 });
@@ -3838,10 +3869,7 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
 
   it("7: the retry goes through the insert's guards: a stale cap read can't open more", async () => {
     const { canary } = await failedMember();
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on(TARGET, { created: 20 + i });
-      await fleetJob(id, { status: "running", finished_at: null });
-    }
+    await fillCap(20);
     const f = fakes({ canary });
     const stale = new Proxy(db, {
       get(t, p) {
@@ -3860,12 +3888,10 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
   it("8: one batch's worth of first 'internal' failures is retried, each once", async () => {
     const canary = await on(TARGET, { created: 0 });
     await soaked(canary);
-    const ids: string[] = [];
-    for (let i = 0; i < FLEET_CONCURRENCY; i++) {
-      const id = await on("0.92.0", { created: 5 + i });
-      await failedFirst(id);
-      ids.push(id);
-    }
+    const ids = await seedFleet(FLEET_CONCURRENCY, "0.92.0", {
+      createdFrom: 5,
+      job: failedFirstOver(),
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect(await halts()).toEqual([]);
@@ -3877,8 +3903,10 @@ describe("#697: one retry of a member's first 'internal' failure", () => {
   it("8: more than one batch's worth of first 'internal' failures is a release bug: it halts, no retry", async () => {
     const canary = await on(TARGET, { created: 0 });
     await soaked(canary);
-    for (let i = 0; i < FLEET_CONCURRENCY + 1; i++)
-      await failedFirst(await on("0.92.0", { created: 5 + i }));
+    await seedFleet(FLEET_CONCURRENCY + 1, "0.92.0", {
+      createdFrom: 5,
+      job: failedFirstOver(),
+    });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect(await halts()).toHaveLength(FLEET_CONCURRENCY + 1);
