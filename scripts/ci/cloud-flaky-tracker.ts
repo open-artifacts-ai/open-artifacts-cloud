@@ -72,25 +72,16 @@
 // cloud-flaky-tracker.yml's workflows and read its jobs (named `<caller job> /
 // t19`, `<caller job> / redline`) the same way. Not built yet.
 //
-// Reconcile: GitHub keeps a bounded queue of pending runs per concurrency
-// group, and a dropped tracker run would lose its sightings. So the same
-// job runs --reconcile right after every tracker run, on each completion of a
-// watched workflow and on dispatch, never on a clock (see reconcile()): it tracks
-// every run created within RERUN_DAYS plus QUIET_DAYS plus RECONCILE_HOURS
-// (GitHub allows a rerun for RERUN_DAYS, and the next completion may come
-// QUIET_DAYS after it) that passed after a failed attempt and that the store
-// doesn't hold yet, however long ago it passed, by the same rules and code.
-// So a dropped event is caught by the next completion whenever it comes. A
-// run whose earlier attempts hold no failed test is marked in the store too,
-// so it is read once. One reconcile starts no run after RECONCILE_MS,
-// RECONCILE_CALLS gh calls or RECONCILE_LOGS job logs (it always does one),
-// oldest first, and logs "backlog: N new, M to retry": each run is saved as it
-// finishes, and the runs left (or failed) are written to the store as its
-// pending list, which the next reconcile works whatever its listing's range,
-// so the next completion carries on.
+// Scheduled and manual reconciles recover missed events. Mon-Sat incremental
+// scans use the last clean pending list as a checkpoint (with 26 hours of
+// overlap); a weekly Sunday full sweep (or an automatic fallback whenever the
+// last clean full sweep is missing or at least 7 days old) scans the full
+// recovery window so displaced reruns of older runs recover automatically.
+// Each unfinished run is saved separately so it can be resumed even outside
+// the next listing.
 //
 // Usage: node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo o/n --workflow <CI|redline-staging> --run-id <id> --attempt <n> --head-sha <sha> [--title "redline-staging vX.Y.Z"]
-//        node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo o/n --reconcile
+//        node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo o/n --reconcile [--full]
 // Needs GH_TOKEN (actions: read, contents: read, issues: write).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1525,10 +1516,70 @@ function trackFound(
   return finish();
 }
 
-const flag = (argv: string[], name: string) => {
-  const i = argv.indexOf(`--${name}`);
-  return i < 0 ? "" : (argv[i + 1] ?? "");
-};
+const VALUE_FLAGS = new Set([
+  "repo",
+  "workflow",
+  "run-id",
+  "attempt",
+  "head-sha",
+  "title",
+]);
+const BOOL_FLAGS = new Set(["reconcile", "full"]);
+
+export type CliCommand =
+  | { mode: "reconcile"; repo: string; full: boolean }
+  | { mode: "track"; run: RunInfo };
+
+/**
+ * Parse CLI options cleanly so an untrusted value (like a PR title equal to
+ * `--reconcile` or `--full`) is always consumed as its option's value and
+ * never interpreted as a standalone flag.
+ */
+export function parseCli(argv: string[]): CliCommand {
+  const values: Record<string, string> = {};
+  const bools = new Set<string>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    if (!arg.startsWith("--")) throw new Error(`unexpected argument: ${arg}`);
+    const eq = arg.indexOf("=");
+    const name = eq < 0 ? arg.slice(2) : arg.slice(2, eq);
+    if (VALUE_FLAGS.has(name)) {
+      if (eq >= 0) {
+        values[name] = arg.slice(eq + 1);
+      } else {
+        if (i + 1 >= argv.length)
+          throw new Error(`missing value for --${name}`);
+        values[name] = argv[++i] ?? "";
+      }
+    } else if (BOOL_FLAGS.has(name)) {
+      if (eq >= 0) throw new Error(`unexpected value for --${name}`);
+      bools.add(name);
+    } else {
+      throw new Error(`unknown option: --${name}`);
+    }
+  }
+  const repo = values.repo ?? "";
+  if (bools.has("reconcile")) {
+    for (const k of ["workflow", "run-id", "attempt", "head-sha", "title"]) {
+      if (k in values)
+        throw new Error(`--reconcile cannot be combined with --${k}`);
+    }
+    if (!REPO_RE.test(repo)) throw new Error("bad --repo");
+    return { mode: "reconcile", repo, full: bools.has("full") };
+  }
+  if (bools.has("full")) throw new Error("--full requires --reconcile");
+  return {
+    mode: "track",
+    run: runInfo({
+      repo,
+      workflow: values.workflow ?? "",
+      runId: Number(values["run-id"] ?? ""),
+      attempt: Number(values.attempt ?? ""),
+      headSha: values["head-sha"] ?? "",
+      title: values.title ?? "",
+    }),
+  };
+}
 
 const realExec: Exec = (cmd, args) => {
   const r = spawnSync(cmd, args, {
@@ -1588,25 +1639,24 @@ export function runInfo(o: {
 }
 
 /** The run the tracker was started for, from its arguments. */
-export const runFromArgs = (argv: string[]): RunInfo =>
-  runInfo({
-    repo: flag(argv, "repo"),
-    workflow: flag(argv, "workflow"),
-    runId: Number(flag(argv, "run-id")),
-    attempt: Number(flag(argv, "attempt")),
-    headSha: flag(argv, "head-sha"),
-    title: flag(argv, "title"),
-  });
+export function runFromArgs(argv: string[]): RunInfo {
+  const cmd = parseCli(argv);
+  if (cmd.mode !== "track")
+    throw new Error("expected run flags, got --reconcile");
+  return cmd.run;
+}
 
 // ---- The reconcile ----
 
 /** Slack on top of RERUN_DAYS plus QUIET_DAYS in the reconcile's range. */
 export const RECONCILE_HOURS = 26;
+/** Run a full sweep automatically if no clean full sweep finished in this many days. */
+export const FULL_SWEEP_DAYS = 7;
 /**
  * The most time, gh calls and job logs one reconcile spends before it stops
  * starting runs, well inside the job's 10 minutes. The rest is the backlog:
  * each run's work is saved in the store as it finishes, and the next
- * completion's reconcile carries on, oldest first.
+ * reconcile carries on, oldest first.
  */
 export const RECONCILE_MS = 4 * 60 * 1000;
 export const RECONCILE_CALLS = 150;
@@ -1723,24 +1773,15 @@ export function listCreated(
   return out;
 }
 
-/**
- * A watched workflow's runs created since reconcileFrom (a run can be rerun
- * up to RERUN_DAYS after it was created, and the next completion may come
- * QUIET_DAYS after that) whose latest attempt (2 or later) passed, however
- * long ago it passed. No update window: a run whose event was dropped stays
- * listed until the store marks it, so catching it does not depend on how soon
- * the next event comes (up to QUIET_DAYS). Whether a failure counts toward "twice in
- * 7 days" is decided later, by the failed job's completion time, never by the
- * run's creation.
- */
+/** Successful reruns created in the requested interval, inclusive. */
 export function listRuns(
   exec: Exec,
   repo: string,
   workflow: Workflow,
   nowMs: number,
+  from = reconcileFrom(nowMs),
 ): ListedRun[] {
   const to = Math.floor(nowMs / 1000) * 1000;
-  const from = reconcileFrom(nowMs);
   return listCreated(
     exec,
     `repos/${repo}/actions/workflows/${WORKFLOW_FILES[workflow]}/runs?status=success&exclude_pull_requests=true`,
@@ -1762,17 +1803,12 @@ export function listRuns(
 }
 
 /**
- * The reconcile, after every tracker run: a tracker run GitHub dropped (its queue full, or the
- * runner gone) leaves a run unrecorded. This lists the watched workflows'
- * runs created since reconcileFrom whose latest attempt passed after an
- * earlier one, however long ago (listCreated splits a listing at GitHub's
- * limit), and tracks each the store doesn't hold yet (by run id and the
- * attempt that passed) with the same code as the event. The store is read
- * over the same range, so a run marked weeks ago is still known. A run the
- * store holds adds nothing and bumps nothing. A run that found no test (it
- * failed outside the tests) is marked once, so it is not read again.
+ * Recover successful reruns whose event was missed. The Actions API filters
+ * by creation time, so a missed rerun of an older run may need a full sweep.
+ * Previously discovered work is retried even after it leaves the listing.
  */
 export function reconcile(o: {
+  full?: boolean;
   exec: Exec;
   repo: string;
   nowMs: number;
@@ -1827,15 +1863,28 @@ export function reconcile(o: {
     return r;
   };
   const notes: string[] = [];
-  const listed = WORKFLOWS.flatMap((w) => listRuns(exec, repo, w, nowMs));
-  // Oldest first (run ids grow with creation), as their events would have
-  // come: a late replay then writes the same store and issues as on time.
-  // Reads only: a store is created only when a run below is tracked. Every
-  // listed run's mark was written after the run was created, so reading the
-  // stores since reconcileFrom finds all of them.
+  // Keep the full store history for pending work, including partial log reads.
   const from = reconcileFrom(nowMs);
   const { read } = storeIssues(exec, repo, nowMs, from);
   const stored = storeCommentsIn(exec, repo, read, nowMs, from);
+  const { runs: pending, at, fullAt } = latestPending(stored);
+  const checkpoint = Date.parse(at);
+  const lastFull = Date.parse(fullAt);
+  const fullDue =
+    !(lastFull >= from && lastFull <= nowMs) ||
+    nowMs - lastFull >= FULL_SWEEP_DAYS * DAY_MS;
+  const incremental =
+    !o.full &&
+    !pending.length &&
+    !fullDue &&
+    checkpoint >= from &&
+    checkpoint <= nowMs;
+  const listFrom = incremental
+    ? Math.max(from, checkpoint - RECONCILE_HOURS * 3600_000)
+    : from;
+  const listed = WORKFLOWS.flatMap((w) =>
+    listRuns(exec, repo, w, nowMs, listFrom),
+  );
   const marked = storedRuns(stored);
   const unreadable = unreadableRuns(stored);
   const have = { has: (k: string) => marked.has(k) || unreadable.has(k) };
@@ -1843,7 +1892,6 @@ export function reconcile(o: {
   // earlier reconcile and not finished stays a candidate until it is marked.
   // One the listing no longer shows is read from the runs API when its turn
   // comes.
-  const pending = pendingRuns(stored);
   const tries = pendingTries(stored);
   const fails = pendingFails(stored);
   const failedAt = pendingFailedAt(stored);
@@ -1868,20 +1916,17 @@ export function reconcile(o: {
       (failedAt[key(a)] ?? "").localeCompare(failedAt[key(b)] ?? "") ||
       a.id - b.id,
   );
-  if (!runs.length)
-    return { tracked: [], notes, failed: 0, left: 0, dropped: [] };
   // The pending list is saved first, when it changed: the whole list of runs
   // not yet marked, before any run starts, so a job killed at any point after
-  // loses none of them. At the end, what is still not marked is written
-  // again, as a fresh comment, whenever any is left, even unchanged: the
-  // store is read only over the reconcile's range, so a list never rewritten
-  // would age out of it while its runs still wait.
+  // loses none of them. Refresh it after every scan: unfinished work stays
+  // visible in the store, and an empty list checkpoints the next scan.
   const listText = (list: string[]) =>
     [...list]
       .sort()
       .map((k) => `${k} ${tries[k] ?? 0} ${fails[k] ?? 0} ${failedAt[k] ?? ""}`)
       .join(" ");
   let saved = listText(pending);
+  let savedThisRun = false;
   // The store writes outside the runs (the pending list, a drop) are outside
   // the budget.
   const post = (body: string) => {
@@ -1894,9 +1939,11 @@ export function reconcile(o: {
     );
   };
   const savePending = (list: string[], fresh = false) => {
-    if (listText(list) === saved && !(fresh && list.length)) return;
-    post(pendingComment(list, nowMs, tries, fails, failedAt));
-    saved = listText(list);
+    const text = listText(list);
+    if (text === saved && (!fresh || savedThisRun)) return;
+    post(pendingComment(list, nowMs, tries, fails, failedAt, !incremental));
+    saved = text;
+    savedThisRun = true;
   };
   savePending(
     runs.map((r) => `${r.id}/${r.attempt}`).filter((k) => !have.has(k)),
@@ -2031,6 +2078,7 @@ export const pendingComment = (
   tries: Record<string, number> = {},
   fails: Record<string, number> = {},
   failedAt: Record<string, string> = {},
+  full = false,
 ) =>
   [
     runs.length
@@ -2040,6 +2088,7 @@ export const pendingComment = (
     markerBlock([
       ["kind", "pending"],
       ["at", new Date(nowMs).toISOString().replace(/\.\d+Z$/, "Z")],
+      ...(full && !runs.length ? [["scope", "full"] as [string, string]] : []),
       ...runs.map((r): [string, string] => [
         "run",
         // `<id>/<attempt> <strikes> <failures> [last failure]`, or just the
@@ -2115,23 +2164,30 @@ function pendingCounts(
   return out;
 }
 
-/** The newest pending list in the store, from the bot's comments only. */
-export function pendingRuns(comments: StoreComment[]): string[] {
+/** Cloud stores the pending-at checkpoint and clean full-sweep timestamp in pending comments. */
+function latestPending(comments: StoreComment[]) {
   let at = "";
+  let fullAt = "";
   let out: string[] = [];
   for (const c of comments) {
     if (c.user !== STORE_AUTHOR) continue;
     const m = readMarkers(c.body);
     if (m?.get("kind")?.[0] !== "pending") continue;
     const when = m.get("at")?.[0] ?? "";
-    if (when < at) continue;
-    at = when;
-    out = (m.get("run") ?? [])
+    const runs = (m.get("run") ?? [])
       .map((r) => r.split(" ")[0] ?? "")
       .filter((r) => /^\d{1,20}\/\d{1,4}$/.test(r));
+    if (m.get("scope")?.[0] === "full" && !runs.length && when >= fullAt)
+      fullAt = when;
+    if (when < at) continue;
+    at = when;
+    out = runs;
   }
-  return out;
+  return { runs: out, at, fullAt };
 }
+
+export const pendingRuns = (comments: StoreComment[]) =>
+  latestPending(comments).runs;
 
 /** The newest pending list's last failure time of each run that failed. */
 export function pendingFailedAt(
@@ -2258,7 +2314,7 @@ function listedRun(
 
 /** The step summary's last line: how many runs wait for the next reconcile. */
 export const backlogLine = (left: number, retry: number) =>
-  `backlog: ${left} new, ${retry} to retry${left + retry ? " (the next completion's reconcile carries on)" : ""}`;
+  `backlog: ${left} new, ${retry} to retry${left + retry ? " (the next reconcile carries on)" : ""}`;
 
 const runLines = (run: RunInfo, done: Done[], notes: string[]) => [
   `Flaky tracker, ${runLabel(run)}, run ${run.runId} (passed on attempt ${run.attempt}):`,
@@ -2267,24 +2323,39 @@ const runLines = (run: RunInfo, done: Done[], notes: string[]) => [
   ...notes.map((n) => `  note: ${n}`),
 ];
 
-function main(argv: string[]) {
+export function main(
+  argv: string[],
+  deps?: {
+    exec?: Exec;
+    nowMs?: number;
+    log?: (line: string) => void;
+    summaryPath?: string;
+    trackFn?: typeof track;
+    reconcileFn?: typeof reconcile;
+  },
+) {
+  const exec = deps?.exec ?? realExec;
+  const nowMs = deps?.nowMs ?? Date.now();
+  const log = deps?.log ?? ((s: string) => console.log(s));
+  const trackFn = deps?.trackFn ?? track;
+  const reconcileFn = deps?.reconcileFn ?? reconcile;
+  const cmd = parseCli(argv);
   let lines: string[];
   let failed = 0;
-  if (argv.includes("--reconcile")) {
-    const repo = flag(argv, "repo");
-    if (!REPO_RE.test(repo)) throw new Error("bad --repo");
+  if (cmd.mode === "reconcile") {
     // Each run's lines go to the log as it is done, so a job cut off still
     // shows what it saved.
-    const r = reconcile({
-      exec: realExec,
-      repo,
-      nowMs: Date.now(),
-      onRun: (l) => console.log(l.map(inert).join("\n")),
+    const r = reconcileFn({
+      exec,
+      repo: cmd.repo,
+      full: cmd.full,
+      nowMs,
+      onRun: (l) => log(l.map(inert).join("\n")),
     });
     // A run dropped as unreadable fails the job once, so it is seen.
     failed = r.failed + r.dropped.length;
     lines = [
-      `Flaky tracker reconcile, runs created in the last ${RERUN_DAYS + QUIET_DAYS} days and ${RECONCILE_HOURS} hours: ${r.tracked.length} run${r.tracked.length === 1 ? "" : "s"} tracked`,
+      `Flaky tracker reconcile: ${r.tracked.length} run${r.tracked.length === 1 ? "" : "s"} tracked`,
       ...r.notes.map((n) => `  note: ${n}`),
       ...r.tracked.flatMap((t) => runLines(t.run, t.done, t.notes)),
       // Both stay on the pending list: runs not started yet, and runs that
@@ -2292,12 +2363,14 @@ function main(argv: string[]) {
       backlogLine(r.left, r.failed),
     ];
   } else {
-    const run = runFromArgs(argv);
-    const { done, notes } = track({ exec: realExec, run, nowMs: Date.now() });
-    lines = runLines(run, done, notes);
+    const { done, notes } = trackFn({ exec, run: cmd.run, nowMs });
+    lines = runLines(cmd.run, done, notes);
   }
-  console.log(lines.join("\n"));
-  const summary = process.env.GITHUB_STEP_SUMMARY;
+  log(lines.join("\n"));
+  const summary =
+    deps?.summaryPath !== undefined
+      ? deps.summaryPath
+      : process.env.GITHUB_STEP_SUMMARY;
   // The step summary is markdown and the ids are untrusted: a fence longer
   // than any backtick run in them keeps it all plain text.
   const text = lines.map(inert).join("\n");

@@ -18,6 +18,7 @@ import {
   eligible,
   escapeId,
   type Failure,
+  FULL_SWEEP_DAYS,
   inert,
   isSummaryOf,
   issueKey,
@@ -29,15 +30,18 @@ import {
   listRuns,
   MAX_ISSUES_PER_RUN,
   MAX_STORE_COMMENTS,
+  main,
   markerBlock,
   mergeSightings,
   newIssueBody,
+  parseCli,
   parseJob,
   parsePlaywright,
   parseRedline,
   parseSeen,
   parseStore,
   parseVitest,
+  pendingComment,
   pendingFails,
   pendingRuns,
   pendingTries,
@@ -51,6 +55,7 @@ import {
   type RunInfo,
   readMarkers,
   reconcile,
+  reconcileFrom,
   runFromArgs,
   type Sighting,
   STORE_AUTHOR,
@@ -1380,18 +1385,166 @@ describe("reconcile", () => {
     const range = encodeURIComponent(
       "2026-09-26T10:00:00Z..2026-11-26T12:00:00Z",
     );
-    // The two listings, then the store's issue list (for its pending list).
-    expect(lists).toHaveLength(3);
-    expect(lists[2]).toContain("/issues?state=all&labels=flaky-sightings");
+    const listings = lists.filter((call) =>
+      call.includes("/actions/workflows/"),
+    );
+    expect(listings).toHaveLength(2);
     for (const [i, file] of ["ci.yml", "redline-staging.yml"].entries()) {
-      expect(lists[i]).toContain(
+      expect(listings[i]).toContain(
         `repos/o/cloud/actions/workflows/${file}/runs?status=success&exclude_pull_requests=true&created=${range}&per_page=100&page=1`,
       );
-      expect(lists[i]).toContain("--jq");
-      expect(lists[i]).toContain("total_count");
+      expect(listings[i]).toContain("--jq");
+      expect(listings[i]).toContain("total_count");
     }
-    // Nothing to track: nothing written.
-    expect(writes(g)).toEqual([]);
+    expect(g.calls.filter(isPendingList)).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      label: "clean checkpoint with recent full sweep",
+      comments: [
+        {
+          user: STORE_AUTHOR,
+          body: pendingComment(
+            [],
+            NOW - (FULL_SWEEP_DAYS - 1) * DAY,
+            {},
+            {},
+            {},
+            true,
+          ),
+        },
+        { user: STORE_AUTHOR, body: pendingComment([], NOW - DAY) },
+      ],
+      full: false,
+      incremental: true,
+    },
+    {
+      label: "stale full sweep (>=7 days old)",
+      comments: [
+        {
+          user: STORE_AUTHOR,
+          body: pendingComment(
+            [],
+            NOW - FULL_SWEEP_DAYS * DAY,
+            {},
+            {},
+            {},
+            true,
+          ),
+        },
+        { user: STORE_AUTHOR, body: pendingComment([], NOW - DAY) },
+      ],
+      full: false,
+      incremental: false,
+    },
+    {
+      label: "missing full sweep marker",
+      comments: [{ user: STORE_AUTHOR, body: pendingComment([], NOW - DAY) }],
+      full: false,
+      incremental: false,
+    },
+    {
+      label: "untrusted full sweep marker",
+      comments: [
+        {
+          user: "someone",
+          body: pendingComment([], NOW - 2 * DAY, {}, {}, {}, true),
+        },
+        { user: STORE_AUTHOR, body: pendingComment([], NOW - DAY) },
+      ],
+      full: false,
+      incremental: false,
+    },
+    {
+      label: "manual full sweep",
+      comments: [
+        {
+          user: STORE_AUTHOR,
+          body: pendingComment([], NOW - DAY, {}, {}, {}, true),
+        },
+      ],
+      full: true,
+      incremental: false,
+    },
+    {
+      label: "unfinished backlog",
+      comments: [
+        {
+          user: STORE_AUTHOR,
+          body: pendingComment([], NOW - 2 * DAY, {}, {}, {}, true),
+        },
+        { user: STORE_AUTHOR, body: pendingComment(["900/2"], NOW - DAY) },
+      ],
+      full: false,
+      incremental: false,
+    },
+    {
+      label: "untrusted checkpoint",
+      comments: [
+        {
+          user: "someone",
+          body: pendingComment([], NOW - DAY, {}, {}, {}, true),
+        },
+      ],
+      full: false,
+      incremental: false,
+    },
+  ])(
+    "lists the expected creation window for $label",
+    ({ comments, full, incremental }) => {
+      const at = NOW - DAY;
+      const g = fakeGh({
+        listed,
+        stores: [{ number: 3, comments }],
+      });
+      reconcile({ exec: g.exec, repo: "o/cloud", nowMs: NOW, full });
+      const from = incremental ? at - 26 * HOUR : reconcileFrom(NOW);
+      const lists = g.calls.flatMap((c) =>
+        c.args.filter((a) => a.includes("/actions/workflows/")),
+      );
+      expect(lists).toHaveLength(2);
+      for (const call of lists)
+        expect(decodeURIComponent(call)).toContain(`created=${iso(from)}..`);
+    },
+  );
+
+  it("does not post a duplicate pending comment when pre-loop save matches post-loop state", () => {
+    const g = fakeGh({
+      listed,
+      stores: [{ number: 3, comments: [] }],
+    });
+    const r = reconcile({ exec: g.exec, repo: "o/cloud", nowMs: NOW, logs: 0 });
+    expect(r.left).toBe(1);
+    const pendingCalls = g.calls.filter(isPendingList);
+    expect(pendingCalls).toHaveLength(1);
+    expect(
+      pendingRuns([{ user: STORE_AUTHOR, body: bodyOf(pendingCalls[0]) }]),
+    ).toEqual(["900/2"]);
+
+    // When the same pending list already existed from an earlier reconcile,
+    // a single fresh pending comment is still posted to refresh its timestamp.
+    const earlier = fakeGh({
+      listed,
+      stores: [
+        {
+          number: 3,
+          comments: [
+            { user: STORE_AUTHOR, body: pendingComment(["900/2"], NOW - DAY) },
+          ],
+        },
+      ],
+    });
+    const r2 = reconcile({
+      exec: earlier.exec,
+      repo: "o/cloud",
+      nowMs: NOW,
+      logs: 0,
+    });
+    expect(r2.left).toBe(1);
+    const refreshed = earlier.calls.filter(isPendingList);
+    expect(refreshed).toHaveLength(1);
+    expect(readMarkers(bodyOf(refreshed[0]))?.get("at")).toEqual([iso(NOW)]);
   });
 
   it("finds every run created in the range that passed on a rerun, however long ago it passed", () => {
@@ -1697,7 +1850,7 @@ describe("reconcile", () => {
       new Set(["900/2"]),
     );
     // With that comment in the store, the next reconcile, 5 days on, reads
-    // nothing of the run and writes nothing.
+    // nothing of the run and refreshes the checkpoint.
     const again = fakeGh({
       labels: LABELS,
       listed: {
@@ -1807,8 +1960,9 @@ describe("reconcile", () => {
     expect(
       reconcile({ exec: g.exec, repo: "o/cloud", nowMs: NOW }).tracked,
     ).toEqual([]);
-    // The two listings and the store's issue list: nothing else is read.
-    expect(g.calls).toHaveLength(3);
+    expect(g.calls.some((c) => c.args.join(" ").includes("/runs/900"))).toBe(
+      false,
+    );
   });
 
   it("tracks a fork's run it lists, whatever its head repository", () => {
@@ -1898,6 +2052,97 @@ describe("runFromArgs", () => {
   });
 });
 
+describe("parseCli and main", () => {
+  it("runs track(), never reconcile(), when untrusted --title is --reconcile or --full", () => {
+    for (const titleArgs of [
+      ["--title", "--reconcile"],
+      ["--title=--reconcile"],
+      ["--title", "--full"],
+    ]) {
+      const argv = [
+        "--repo",
+        "o/cloud",
+        "--workflow",
+        "CI",
+        "--run-id",
+        "123",
+        "--attempt",
+        "2",
+        "--head-sha",
+        SHA,
+        ...titleArgs,
+      ];
+      expect(parseCli(argv)).toEqual({
+        mode: "track",
+        run: {
+          repo: "o/cloud",
+          workflow: "CI",
+          runId: 123,
+          attempt: 2,
+          ref: SHA,
+          url: "https://github.com/o/cloud/actions/runs/123",
+        },
+      });
+      const trackedRuns: RunInfo[] = [];
+      let reconciled = 0;
+      main(argv, {
+        nowMs: NOW,
+        log: () => {},
+        summaryPath: "",
+        trackFn: (o) => {
+          trackedRuns.push(o.run);
+          return { done: [], notes: [] };
+        },
+        reconcileFn: () => {
+          reconciled++;
+          return { tracked: [], notes: [], failed: 0, left: 0, dropped: [] };
+        },
+      });
+      expect(trackedRuns.map((r) => `${r.runId}/${r.attempt}`)).toEqual([
+        "123/2",
+      ]);
+      expect(reconciled).toBe(0);
+    }
+  });
+
+  it("dispatches --reconcile and --full cleanly and rejects invalid option mixes", () => {
+    const calls: { repo: string; full?: boolean }[] = [];
+    let tracked = 0;
+    for (const [argv, expectedFull] of [
+      [["--repo", "o/cloud", "--reconcile"], false],
+      [["--repo", "o/cloud", "--reconcile", "--full"], true],
+    ] as const) {
+      main([...argv], {
+        nowMs: NOW,
+        log: () => {},
+        summaryPath: "",
+        trackFn: () => {
+          tracked++;
+          return { done: [], notes: [] };
+        },
+        reconcileFn: (o) => {
+          calls.push({ repo: o.repo, full: o.full });
+          return { tracked: [], notes: [], failed: 0, left: 0, dropped: [] };
+        },
+      });
+      expect(calls.at(-1)).toEqual({ repo: "o/cloud", full: expectedFull });
+    }
+    expect(tracked).toBe(0);
+    expect(() => parseCli(["--repo", "o/cloud", "--full"])).toThrow(
+      "--full requires --reconcile",
+    );
+    expect(() =>
+      parseCli(["--repo", "o/cloud", "--reconcile", "--run-id", "123"]),
+    ).toThrow("--reconcile cannot be combined with --run-id");
+    expect(() => parseCli(["--repo", "o/cloud", "--unknown"])).toThrow(
+      "unknown option",
+    );
+    expect(() => parseCli(["--repo", "o/cloud", "--title"])).toThrow(
+      "missing value for --title",
+    );
+  });
+});
+
 describe("cloud-flaky-tracker.yml", () => {
   const wf = parse(
     readFileSync(
@@ -1909,27 +2154,35 @@ describe("cloud-flaky-tracker.yml", () => {
     ),
   );
 
-  it("runs after every CI and redline-staging completion and on dispatch, never on a clock", () => {
-    // cloud #264: event-only. The reconcile rides on each completion, so a
-    // dropped tracker event is caught by the next CI completion.
+  it("runs the job only for successful reruns, the daily/weekly schedules, or dispatch", () => {
     expect(wf.on).toEqual({
       workflow_run: {
         workflows: ["CI", "redline-staging"],
         types: ["completed"],
       },
-      workflow_dispatch: null,
+      schedule: [{ cron: "25 4 * * 1-6" }, { cron: "25 4 * * 0" }],
+      workflow_dispatch: {
+        inputs: {
+          full_sweep: {
+            type: "boolean",
+            required: false,
+            default: false,
+            description: expect.any(String),
+          },
+        },
+      },
     });
-    expect(wf.on.schedule).toBeUndefined();
     expect(wf.permissions).toEqual({});
     const cond = String(wf.jobs.track.if).replace(/\s+/g, " ").trim();
     expect(cond).toBe(
-      "github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped'))",
+      "github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.run_attempt > 1 && (github.event.workflow_run.path == '.github/workflows/ci.yml' || (github.event.workflow_run.path == '.github/workflows/redline-staging.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))",
     );
   });
 
-  it("records the event's run only when it passed on a later attempt, then reconciles on every run", () => {
+  it("records the event's run only when it passed on a later attempt, and reconciles only on schedule or dispatch", () => {
     const steps = wf.jobs.track.steps as {
       name?: string;
+      env?: Record<string, string>;
       if?: string;
       run?: string;
     }[];
@@ -1937,20 +2190,23 @@ describe("cloud-flaky-tracker.yml", () => {
     const recon = steps.find(
       (s) => s.name === "Reconcile runs the tracker missed",
     );
-    expect(String(record?.if).replace(/\s+/g, " ").trim()).toBe(
-      "github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.run_attempt > 1 && (github.event.workflow_run.path == '.github/workflows/ci.yml' || (github.event.workflow_run.path == '.github/workflows/redline-staging.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))",
+    expect(record?.if).toBe("github.event_name == 'workflow_run'");
+    expect(record?.run).toContain('--title="$TITLE"');
+    expect(recon?.if).toBe(
+      "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
     );
-    // No condition: it runs whenever the job does, after the record step.
-    expect(recon?.if).toBeUndefined();
-    expect(steps.indexOf(recon as (typeof steps)[number])).toBe(
-      steps.indexOf(record as (typeof steps)[number]) + 1,
+    expect(recon?.env?.FULL_SWEEP).toBe("${{ inputs.full_sweep }}");
+    expect(recon?.env?.SCHEDULE).toBe("${{ github.event.schedule }}");
+    expect(recon?.run).toContain("args=(--reconcile)");
+    expect(recon?.run).toContain(
+      'if [[ "$FULL_SWEEP" == "true" || "$SCHEDULE" == "25 4 * * 0" ]]; then args+=(--full); fi',
     );
-    expect(recon?.run).toBe(
-      'node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo "$GITHUB_REPOSITORY" --reconcile',
+    expect(recon?.run).toContain(
+      'cloud-flaky-tracker.ts --repo "$GITHUB_REPOSITORY" "${args[@]}"',
     );
   });
 
-  it("serializes tracker runs per repo: one group with no per-run part, never cancelled, every pending run kept", () => {
+  it("serializes tracker runs per repo: one group with no per-run part, never cancelled", () => {
     // On the job, so a skipped run joins no group; the only job, so it is the
     // whole workflow's group.
     expect(Object.keys(wf.jobs)).toEqual(["track"]);
@@ -1958,7 +2214,6 @@ describe("cloud-flaky-tracker.yml", () => {
     expect(wf.jobs.track.concurrency).toEqual({
       group: "flaky-tracker",
       "cancel-in-progress": false,
-      queue: "max",
     });
     expect(String(wf.jobs.track.concurrency.group)).not.toContain("${{");
   });
@@ -2185,6 +2440,18 @@ function liveGh(o: {
   return { exec, clock, state };
 }
 
+// A quiet reconcile may refresh its checkpoint, but all other store state is stable.
+function withoutCheckpoints(g: ReturnType<typeof liveGh>) {
+  const state = g.state();
+  for (const store of state.stores) {
+    store.comments = store.comments.filter((c) => {
+      const m = readMarkers(c.body);
+      return m?.get("kind")?.[0] !== "pending" || m.has("run");
+    });
+  }
+  return state;
+}
+
 describe("a late replay files like an immediate one", () => {
   // The same tests failed in CI run 800 (Nov 18) and run 801 six days later
   // (Nov 24). Then no event for 49 hours. Fake clocks only.
@@ -2295,15 +2562,15 @@ describe("a late replay files like an immediate one", () => {
     };
     expect(kept(late)).toEqual(kept(now));
     expect(kept(half)).toEqual(kept(now));
-    // Delivered again, nothing more is written.
+    // Replaying only refreshes the checkpoint.
     for (const g of [now, late, half]) {
-      const before = JSON.stringify(g.state());
+      const before = withoutCheckpoints(g);
       const r = reconcileAt(g, LATE + HOUR);
       expect(r.tracked).toEqual([]);
       expect(trackAt(g, 801, LATE + HOUR).done.map((d) => d.action)).toEqual(
         tests.map(() => "skip"),
       );
-      expect(JSON.stringify(g.state())).toBe(before);
+      expect(withoutCheckpoints(g)).toEqual(before);
     }
   });
 
@@ -2383,7 +2650,7 @@ describe("a backlog larger than one reconcile drains over the next events", () =
     expect(r.tracked.map((t) => t.run.runId)).toEqual(ids.slice(0, 5));
     expect(r.left).toBe(7);
     expect(backlogLine(r.left, r.failed)).toBe(
-      "backlog: 7 new, 0 to retry (the next completion's reconcile carries on)",
+      "backlog: 7 new, 0 to retry (the next reconcile carries on)",
     );
     expect(marks(g)).toEqual(ids.slice(0, 5).map((id) => `${id}/2`));
   });
@@ -2425,12 +2692,12 @@ describe("a backlog larger than one reconcile drains over the next events", () =
     expect(sightingRuns(g).sort()).toEqual(
       ids.flatMap((id) => Array.from({ length: tests }, () => id)).sort(),
     );
-    // Once drained, a reconcile only reads.
-    const before = JSON.stringify(g.state());
+    // Once drained, a reconcile only refreshes the checkpoint.
+    const before = withoutCheckpoints(g);
     const r = reconcileAt(g, later + DAY);
     expect(r.tracked).toEqual([]);
     expect(r.left).toBe(0);
-    expect(JSON.stringify(g.state())).toBe(before);
+    expect(withoutCheckpoints(g)).toEqual(before);
   });
 
   it("a reconcile cut off mid-run keeps what it saved, and the next one finishes without a duplicate", () => {
@@ -2536,16 +2803,16 @@ describe("a backlog run that leaves the listing's range while it waits", () => {
     expect(next.left).toBe(0);
     expect(next.failed).toBe(0);
     expect(marks(g)).toEqual(ids.map((id) => `${id}/2`).sort());
-    // The list is emptied once all are marked, then nothing more is written.
+    // The list is emptied once all are marked, then only the checkpoint changes.
     expect(lastPending(g)).toEqual([]);
-    const before = JSON.stringify(g.state());
+    const before = withoutCheckpoints(g);
     const r = reconcile({
       exec: g.exec,
       repo: "o/cloud",
       nowMs: at(g, later + HOUR),
     });
     expect(r.tracked).toEqual([]);
-    expect(JSON.stringify(g.state())).toBe(before);
+    expect(withoutCheckpoints(g)).toEqual(before);
   });
 
   it("drains on the default budgets over later completions, all past the listing's range", () => {
@@ -2714,7 +2981,7 @@ describe("a pending list while daily events go on", () => {
     expect(marks(g)).toEqual([]);
     // All 32 failed and are saved to retry: the backlog says so.
     expect(backlogLine(last.left, last.failed)).toBe(
-      "backlog: 0 new, 32 to retry (the next completion's reconcile carries on)",
+      "backlog: 0 new, 32 to retry (the next reconcile carries on)",
     );
     broken = false;
     const t = day(g, 63);
@@ -2874,12 +3141,12 @@ describe("runs whose logs can't be read", () => {
       ),
     );
     expect(pendingRuns(comments(g))).toEqual([]);
-    // Later, they are skipped like marked runs, and nothing is written.
-    const before = JSON.stringify(g.state());
+    // Later, they are skipped like marked runs, and only the checkpoint changes.
+    const before = withoutCheckpoints(g);
     const { r } = completion(30);
     expect(r.tracked).toEqual([]);
     expect(r.failed + r.dropped.length).toBe(0);
-    expect(JSON.stringify(g.state())).toBe(before);
+    expect(withoutCheckpoints(g)).toEqual(before);
   });
 
   it("a 503 is never a strike: the runs wait, and are tracked once GitHub answers again", () => {
