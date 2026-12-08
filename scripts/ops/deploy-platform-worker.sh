@@ -313,7 +313,7 @@ esac
 # The provision token: bound by the provisioner and no other Worker. The
 # provisioner binds exactly its two (one per env) and no other secret.
 if [ "$app" = provisioner ]; then
-  names=$(grep -Eo '"secret_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$copy" | sed -E 's/.*"([^"]*)"$/\1/' | sort)
+  names=$(grep -Eo '"secret_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$copy" | sed -E 's/.*"([^"]*)"$/\1/' | LC_ALL=C sort)
   if [ "$names" != "$(printf 'oa-p-provision-token\noa-s-provision-token')" ] ||
     [ "$(grep -c 'secret_name' "$copy")" -ne 2 ]; then
     echo "the provisioner may bind only oa-s-provision-token and oa-p-provision-token, once each, and no other secret" >&2
@@ -334,7 +334,7 @@ if [ "$app" = provisioner ]; then
         s = substr(s, RSTART + RLENGTH)
       }
     }' "$copy")
-  if ! printf '%s\n' "$bound" | grep -qx "${env}:oa-${p}-provision-token"; then
+  if ! grep -qx "${env}:oa-${p}-provision-token" <<< "$bound"; then
     echo "the provisioner's ${env} block must bind oa-${p}-provision-token" >&2
     exit 1
   fi
