@@ -16,9 +16,11 @@
 # run under test. What a fork's run gives it (its title, branch, logs and the
 # test names in them) is data: passed through env, never put in an
 # expression inside a script, and made inert before it is written to an issue.
-# Daily and manual reconciles recover missed tracker events. Routine scans
-# list runs created since the last clean reconcile with 26 hours of overlap.
-# A manual full sweep or a missing checkpoint uses the full recovery window.
+# Scheduled and manual reconciles recover missed tracker events. Mon-Sat
+# incremental scans list runs created since the last clean reconcile with
+# 26 hours of overlap; the Sunday schedule, a full sweep older than 7 days,
+# a missing checkpoint, an unfinished backlog, or a manual full_sweep dispatch
+# scans the full recovery window.
 # The default token only: it reads the run's jobs and logs and the commits of
 # the test files, and writes issues. No App, no secret, no Environment.
 #
@@ -32,7 +34,8 @@ on:
     workflows: [CI, redline-staging]
     types: [completed]
   schedule:
-    - cron: "25 4 * * *"
+    - cron: "25 4 * * 1-6"
+    - cron: "25 4 * * 0"
   workflow_dispatch:
     inputs:
       full_sweep:
@@ -92,13 +95,14 @@ jobs:
             .github/workflows/redline-staging.yml) WORKFLOW=redline-staging ;;
             *) echo "not a watched workflow: $WORKFLOW_PATH"; exit 1 ;;
           esac
-          node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --title "$TITLE"
+          node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --title="$TITLE"
       - name: Reconcile runs the tracker missed
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
           FULL_SWEEP: ${{ inputs.full_sweep }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           args=(--reconcile)
-          if [[ "$FULL_SWEEP" == "true" ]]; then args+=(--full); fi
+          if [[ "$FULL_SWEEP" == "true" || "$SCHEDULE" == "25 4 * * 0" ]]; then args+=(--full); fi
           node --experimental-strip-types scripts/ci/cloud-flaky-tracker.ts --repo "$GITHUB_REPOSITORY" "${args[@]}"
