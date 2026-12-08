@@ -164,11 +164,6 @@ const expectCode = (
   ctx?: string,
 ) => expect(r.code, outputOf(r, ctx)).toBe(n);
 
-const expectNonZero = (
-  r: { code: number | null; out: string; err: string },
-  ctx?: string,
-) => expect(r.code, outputOf(r, ctx)).not.toBe(0);
-
 afterEach(() => {
   for (const dir of tempDirs.splice(0))
     rmSync(dir, { recursive: true, force: true });
@@ -1496,20 +1491,20 @@ esac`;
 
   it("fetch failed twice: fails after 2 calls", () => {
     const r = go(["FETCH", "FETCH", "OK"]);
-    expectNonZero(r);
+    expectCode(r, 1);
     expect(r.calls).toBe(2);
   });
 
   it("another wrangler error fails after 1 call", () => {
     const r = go(["OTHER", "OK"]);
-    expectNonZero(r);
+    expectCode(r, 1);
     expect(r.calls).toBe(1);
     expect(r.out + r.err).toContain("Authentication error");
   });
 
   it("a bad WRANGLER_RETRY_SLEEP is refused before any deploy", () => {
     const r = go(["OK"], { WRANGLER_RETRY_SLEEP: "abc" });
-    expectNonZero(r);
+    expectCode(r, 2);
     expect(r.err).toContain("WRANGLER_RETRY_SLEEP");
     expect(r.calls).toBe(0);
   });
