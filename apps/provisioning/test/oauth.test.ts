@@ -4,6 +4,7 @@ import { windowOf } from "../src/auth/counters.js";
 import { hmac16 } from "../src/auth/crypto.js";
 import { csrfToken } from "../src/auth/csrf.js";
 import {
+  DCR_PER_IP_PER_DAY,
   sweepOAuthClients,
   sweepOAuthClientsAll,
 } from "../src/auth/oauth/endpoints.js";
@@ -455,21 +456,22 @@ describe("DCR (/oauth/register)", () => {
     expect(narrowedDeny.headers.get("location")).toBeNull();
   });
 
-  it("10 per ipKey per UTC day; the 11th is refused; another IP is not blocked", async () => {
+  it("50 per ipKey per UTC day; the 51st is refused; another IP is not blocked", async () => {
+    expect(DCR_PER_IP_PER_DAY).toBe(50);
     const w = await oauthWorld();
     const ip = randomIp();
     const body = {
       redirect_uris: [REDIRECT],
       token_endpoint_auth_method: "none",
     };
-    for (let i = 0; i < 10; i++)
+    for (let i = 0; i < DCR_PER_IP_PER_DAY; i++)
       expect((await registerRaw(w, body, ip)).status).toBe(201);
     const over = await registerRaw(w, body, ip);
     expect(over.status).toBe(429);
     expect((await registerRaw(w, body, randomIp())).status).toBe(201);
   });
 
-  it("concurrent registrations from one IP: exactly 10 succeed", async () => {
+  it("concurrent registrations from one IP: exactly 50 succeed", async () => {
     const w = await oauthWorld();
     const ip = randomIp();
     const body = {
@@ -477,9 +479,13 @@ describe("DCR (/oauth/register)", () => {
       token_endpoint_auth_method: "none",
     };
     const all = await Promise.all(
-      Array.from({ length: 15 }, () => registerRaw(w, body, ip)),
+      Array.from({ length: DCR_PER_IP_PER_DAY + 5 }, () =>
+        registerRaw(w, body, ip),
+      ),
     );
-    expect(all.filter((r) => r.status === 201)).toHaveLength(10);
+    expect(all.filter((r) => r.status === 201)).toHaveLength(
+      DCR_PER_IP_PER_DAY,
+    );
     expect(all.filter((r) => r.status === 429)).toHaveLength(5);
   });
 
@@ -499,7 +505,7 @@ describe("DCR (/oauth/register)", () => {
           )
         ).status,
       ).toBe(400);
-    for (let i = 0; i < 10; i++)
+    for (let i = 0; i < DCR_PER_IP_PER_DAY; i++)
       expect(
         (
           await registerRaw(
@@ -538,7 +544,7 @@ describe("DCR (/oauth/register)", () => {
     expect(res.status).toBe(500);
     expect(await clients()).toEqual(before);
     w.env.PLATFORM_DB = real;
-    for (let i = 0; i < 10; i++)
+    for (let i = 0; i < DCR_PER_IP_PER_DAY; i++)
       expect(
         (
           await registerRaw(

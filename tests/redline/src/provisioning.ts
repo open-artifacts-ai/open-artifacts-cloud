@@ -3184,9 +3184,9 @@ export const PROBES: readonly Probe[] = [
         "P44 unlisted claude.ai",
         "invalid_redirect_uri",
       );
-      // One listed registration, for P43's client. The 10 per ipKey per UTC
+      // One listed registration, for P43's client. The 50 per ipKey per UTC
       // day cap (9A.7) is not burst live: a runner's egress IP can move
-      // mid-burst (run 41923001970), so a live 11th 201 proves nothing.
+      // mid-burst (run 41923001970), so a live 51st 201 proves nothing.
       // apps/provisioning/test/oauth.test.ts covers the cap, the concurrent
       // burst and the refund. A 429 here means this IP's day was spent
       // earlier: unproven. OAuth errors are RFC 6749 (3.5): 429 is

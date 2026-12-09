@@ -24,7 +24,7 @@ import { authServer, redirectHosts, revokeLibraryGrants } from "./server.js";
 /** Token and registration bodies are small (9A.7). */
 export const MAX_OAUTH_BODY = 16 * 1024;
 /** DCR registrations per ipKey per UTC day (4.7). */
-export const DCR_PER_IP_PER_DAY = 10;
+export const DCR_PER_IP_PER_DAY = 50;
 const DAY_MS = 86_400_000;
 /** At most this many per registration. */
 export const SWEEP_BATCH = 10;
