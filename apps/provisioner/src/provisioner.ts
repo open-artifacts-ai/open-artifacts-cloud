@@ -34,7 +34,7 @@ export interface ProvisionerEnv {
   /**
    * open-artifacts#1008, per environment: "1" makes a new install born on d1
    * (OAUTH_STORE=d1, no OAUTH_KV binding, no <id>-oauth namespace); anything
-   * else is off. "1" in staging, "0" in prod. Existing installs are unchanged.
+   * else is off. "1" in staging and prod. Existing installs are unchanged.
    */
   OAUTH_BORN_D1?: string;
   /**

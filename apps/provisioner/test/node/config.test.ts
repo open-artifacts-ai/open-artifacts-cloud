@@ -151,8 +151,8 @@ describe("wrangler.jsonc", () => {
               STAGING_BUS_ALL: "1",
             }
           : { PROD_BUS_ALL: "1" }),
-        // open-artifacts#1008: born on d1 in staging, off in prod.
-        OAUTH_BORN_D1: env === "staging" ? "1" : "0",
+        // open-artifacts#1008: born on d1 in staging and prod.
+        OAUTH_BORN_D1: "1",
         OPTOUT_LIST: env === "staging" ? "1" : "0",
         // open-artifacts#2879: prod's PostHog project is on EU cloud; staging has none.
         ...(env === "prod" ? { POSTHOG_HOST: "https://eu.i.posthog.com" } : {}),
