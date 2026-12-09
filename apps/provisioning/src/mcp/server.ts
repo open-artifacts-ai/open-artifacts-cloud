@@ -60,6 +60,106 @@ export function routeInput(
 
 const text = (s: string) => [{ type: "text" as const, text: s }];
 
+/** MCP protocol version that introduced `structuredContent` on tool results. */
+const STRUCTURED_CONTENT_PROTOCOL = "2025-06-18";
+const PROTOCOL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const AGY_META_PREFIX = "antigravity.google/";
+const AGY_NAME = /antigravity|^agy(?:$|[^a-z0-9])/i;
+const AGY_UA = /antigravity/i;
+const UA_PREFIX_MAX = 512;
+
+type ToolCallCtx = {
+  mcpReq?: { _meta?: Record<string, unknown> };
+  http?: { req?: Request };
+};
+
+/**
+ * Whether this MCP client does not consume `structuredContent` and therefore
+ * needs the JSON payload in `content[0].text` (same convention as
+ * open-artifacts #3473).
+ *
+ * Stateless Streamable HTTP creates a fresh McpServer per request, so 2025-era
+ * `initialize` clientInfo/capabilities are absent on `tools/call` (and MCP
+ * ClientCapabilities has no structuredContent flag). Detection therefore reads
+ * per-request facts on `tools/call`:
+ * - Antigravity `params._meta` (`antigravity.google/*`, present on OAuth, oat_,
+ *   and subagent calls).
+ * - OAuth registered `client_name` (`principal.tokenKind === "oauth"` and
+ *   `principal.client`, e.g. "Google Antigravity"); user-chosen `oat_` labels
+ *   are never checked.
+ * - Per-request `clientInfo.name` (2026-07-28 envelope / stateful sessions,
+ *   e.g. "antigravity-client") or `User-Agent` naming Antigravity.
+ * - Pre-2025-06-18 MCP protocol version (`2024-10-07`, `2024-11-05`,
+ *   `2025-03-26`), before `structuredContent` existed in MCP.
+ */
+function needsTextPayload(
+  server: McpServer,
+  principal: Principal,
+  ctx: ToolCallCtx | undefined,
+): boolean {
+  const meta = ctx?.mcpReq?._meta;
+  if (meta && typeof meta === "object") {
+    for (const key of Object.keys(meta)) {
+      if (key.startsWith(AGY_META_PREFIX)) return true;
+    }
+  }
+  if (
+    principal.tokenKind === "oauth" &&
+    typeof principal.client === "string" &&
+    AGY_NAME.test(principal.client.trim())
+  )
+    return true;
+  const clientName = server.server.getClientVersion()?.name;
+  if (clientName && AGY_NAME.test(clientName.trim())) return true;
+  const headers = ctx?.http?.req?.headers;
+  const ua = headers?.get("user-agent");
+  if (ua && AGY_UA.test(ua.slice(0, UA_PREFIX_MAX))) return true;
+  const proto = (
+    headers?.get("mcp-protocol-version") ??
+    server.server.getNegotiatedProtocolVersion()
+  )?.trim();
+  if (proto && PROTOCOL_DATE.test(proto) && proto < STRUCTURED_CONTENT_PROTOCOL)
+    return true;
+  return false;
+}
+
+/**
+ * Includes the serialized `structuredContent` JSON in `content[0].text` for
+ * clients that ignore `structuredContent`, keeping `structuredContent` intact
+ * and leaving `structuredContent`-capable clients (Claude Code, Codex) lean.
+ * Applies to both success results and error envelopes carrying
+ * `structuredContent`.
+ */
+function withTextPayload(
+  server: McpServer,
+  principal: Principal,
+  ctx: unknown,
+  r: CallToolResult,
+): CallToolResult {
+  if (
+    !r.structuredContent ||
+    typeof r.structuredContent !== "object" ||
+    !needsTextPayload(server, principal, ctx as ToolCallCtx | undefined)
+  )
+    return r;
+  const json = JSON.stringify(r.structuredContent);
+  const first = r.content[0];
+  if (first?.type === "text") {
+    if (first.text === json || first.text.endsWith(`\n${json}`)) return r;
+    return {
+      ...r,
+      content: [
+        { ...first, text: first.text ? `${first.text}\n${json}` : json },
+        ...r.content.slice(1),
+      ],
+    };
+  }
+  return {
+    ...r,
+    content: [{ type: "text" as const, text: json }, ...r.content],
+  };
+}
+
 /**
  * A refusal as a tool result (9A.6): isError, "<code>: <message>", the API
  * envelope as structuredContent. Anything else is `internal`, logged as a
@@ -114,6 +214,8 @@ export function createAdminServer(
   );
   const clientVersion = () =>
     clientVersionOf(server.server.getClientVersion()?.version);
+  const respond = (toolCtx: unknown, r: CallToolResult): CallToolResult =>
+    withTextPayload(server, principal, toolCtx, r);
 
   for (const t of ADMIN_TOOLS)
     server.registerTool(
@@ -124,7 +226,10 @@ export function createAdminServer(
         outputSchema: toolOutput(t) as z.ZodObject,
         annotations: t.annotations,
       },
-      async (args: Record<string, unknown>): Promise<CallToolResult> => {
+      async (
+        args: Record<string, unknown>,
+        toolCtx,
+      ): Promise<CallToolResult> => {
         let r: Awaited<ReturnType<typeof invokeRoute>>;
         try {
           r = await invokeRoute(
@@ -140,14 +245,14 @@ export function createAdminServer(
             },
           );
         } catch (e) {
-          return errorResult(e);
+          return respond(toolCtx, errorResult(e));
         }
         const replayed = r.headers[REPLAY_HEADER] === "1";
-        return {
+        return respond(toolCtx, {
           content: text(toolText(t, r.body, replayed)),
           structuredContent: r.body as Record<string, unknown>,
           ...(replayed ? { _meta: { "oa/replayed": true } } : {}),
-        };
+        });
       },
     );
 
@@ -161,19 +266,22 @@ export function createAdminServer(
         inputSchema: t.input,
         annotations: t.annotations,
       },
-      async (args: Record<string, unknown>): Promise<CallToolResult> => {
+      async (
+        args: Record<string, unknown>,
+        toolCtx,
+      ): Promise<CallToolResult> => {
         try {
           const r = await t.run(env, principal, args, {
             version: clientVersion(),
             ctx,
           });
-          return {
+          return respond(toolCtx, {
             content: text(r.text),
             structuredContent: r.body,
             ...(r.replayed && { _meta: { "oa/replayed": true } }),
-          };
+          });
         } catch (e) {
-          return errorResult(e);
+          return respond(toolCtx, errorResult(e));
         }
       },
     );
