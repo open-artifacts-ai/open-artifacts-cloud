@@ -11,7 +11,7 @@ Planned runbook. The spike below (P1 Task 1) ran on 2026-10-21 in the throwaway 
 | Durable Object namespaces | No WfP limit | One class per install is fine. |
 | D1 per account | 50,000 databases, 10 GB each, 1 TB total (raisable) | ~100 installs at the cap. |
 | R2 per account | 1,000,000 buckets | No constraint. |
-| KV per account | **1,000 namespaces** | **Still caps hosted at ~1,000 installs** (one `OAUTH_KV` each). M2 item (D1-backed shim). |
+| KV per account | 1,000 namespaces | No per-install constraint: new installs are born on D1 (`OAUTH_BORN_D1="1"` in staging and prod, open-artifacts#1008) and consume 0 OAuth KV namespaces. Only platform namespaces and pre-D1 installs awaiting `OAUTH_KV` removal use slots. |
 | Cloudflare API | 1,200 requests / 5 min per token | A create is ~15 calls; upgrade waves must budget. |
 | Tags per script | 8 | We set 2 (`<id>`, `v<version>`). |
 | Unsupported in user Workers | `caches.default`, `request.cf` (needs trusted mode), gradual deployments | The server uses none of them; every upgrade goes to 100% at once. |

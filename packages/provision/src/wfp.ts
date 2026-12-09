@@ -2065,6 +2065,7 @@ export class WfpProvisioner {
 
     // ---------- platform row ----------
     let res: { d1: string | null; kv: string | null } | undefined;
+    let resumedBornD1 = false;
     if (row) {
       if (row.state === "active")
         throw new ProvisionRefused(
@@ -2088,6 +2089,8 @@ export class WfpProvisioner {
         for (const k of Object.keys(vars)) delete vars[k];
         Object.assign(vars, old.vars);
         hash = old.hash;
+        if (this.o.oauthBornD1 !== true && old.vars.OAUTH_STORE === "d1")
+          resumedBornD1 = true;
       }
       if (row.inputs_hash !== hash)
         throw new ProvisionRefused(
@@ -2161,7 +2164,7 @@ export class WfpProvisioner {
           contentHost,
         });
       }
-      return await this.steps(row, res, i, rel, secrets, meta);
+      return await this.steps(row, res, i, rel, secrets, meta, resumedBornD1);
     } catch (e) {
       if (!(e instanceof LostLease)) await this.releaseQuietly("creating", e);
       if (e instanceof Error && !e.message.startsWith(`install ${id}`))
@@ -2667,6 +2670,7 @@ export class WfpProvisioner {
     rel: Checked,
     fresh: Record<string, string>,
     m: Meta,
+    resumedBornD1: boolean,
   ): Promise<Install> {
     const { cf, env, target } = this;
     const rec = rel.rec;
@@ -2690,14 +2694,18 @@ export class WfpProvisioner {
       await this.hold();
       await cf.r2Create(n.r2);
     }
-    // #1008: an install born on d1 has no OAuth namespace to make (its stored
-    // vars say OAUTH_STORE=d1 only when the env's flag was on at create). One
-    // that already has its namespace keeps it, whatever the flag says now.
+    // #1008: an install born on d1 has no OAuth namespace to make — whether
+    // the env's flag is still on, or this is a retry of a born-d1 create after
+    // the flag rolled back (stored vars already have OAUTH_STORE=d1 with no
+    // kv_id, or the resume matched the born-d1 default set). One that already
+    // has its namespace keeps it, whatever the flag says now.
     let kvId: string | null = res.kv;
-    if (
-      !kvId &&
-      !(this.o.oauthBornD1 === true && m.vars.OAUTH_STORE === "d1")
-    ) {
+    const bornD1 =
+      m.vars.OAUTH_STORE === "d1" &&
+      (this.o.oauthBornD1 === true ||
+        (row.kv_id === null &&
+          (resumedBornD1 || this.storedVarsOrEmpty(row).OAUTH_STORE === "d1")));
+    if (!kvId && !bornD1) {
       assertOwnResource(n.kv, env);
       await this.hold();
       kvId = await cf.kvCreate(n.kv);

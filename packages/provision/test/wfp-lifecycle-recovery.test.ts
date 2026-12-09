@@ -2119,6 +2119,51 @@ describe("OAuth namespace: born on d1, and its removal (#1008)", () => {
     expect(oauthNamespaces(s)).toHaveLength(1);
   });
 
+  it("an interrupted 1 -> 0 create retry allocates no KV namespace and keeps OAUTH_STORE=d1", async () => {
+    for (const [label, failAt, retryKey] of [
+      [
+        "before upload",
+        (m: string, p: string) => m === "PUT" && /\/scripts\/[^/?]+$/.test(p),
+        "installId",
+      ],
+      [
+        "after upload",
+        (m: string, p: string) =>
+          m === "PUT" && /\/storage\/kv\/namespaces\/[^/]+\/values\//.test(p),
+        "resumeId",
+      ],
+    ] as const) {
+      const s = setup();
+      s.fake.inject(failAt, { status: 403, times: 1 });
+      const err = await fails(
+        s
+          .mk({ oauthBornD1: true })
+          .create(input("rollback", { installId: W2_ID })),
+      );
+      expect(err, label).toBeInstanceOf(Error);
+      const creating = s.row(W2_ID);
+      expect(creating.state, label).toBe("creating");
+      expect(creating.kv_id, label).toBeNull();
+      if (label === "after upload")
+        expect(JSON.parse(creating.vars).OAUTH_STORE).toBe("d1");
+      expect(oauthNamespaces(s), label).toEqual([]);
+
+      // Retry after OAUTH_BORN_D1 rolled back to 0: must not allocate OAUTH_KV.
+      const inst = keep(
+        await s
+          .mk({ oauthBornD1: false })
+          .create(input("rollback", { [retryKey]: W2_ID })),
+      );
+      expect(inst.id, label).toBe(W2_ID);
+      expect(s.row(inst.id).state, label).toBe("active");
+      expect(s.row(inst.id).kv_id, label).toBeNull();
+      expect(oauthNamespaces(s), label).toEqual([]);
+      expect(hasKvBinding(s, inst.id), label).toBe(false);
+      expect(storedVars(s, inst.id).OAUTH_STORE, label).toBe("d1");
+      expect(oauthStore(s, inst.id), label).toBe("d1");
+    }
+  });
+
   describe("updateVars dropKv", () => {
     const onD1WithNamespace = async () => {
       const s = setup();
