@@ -1375,3 +1375,93 @@ describe("staging disposable test-install OIDC create", () => {
     expect(w.fake.writes().length).toBe(writes);
   });
 });
+
+describe("#845 timing telemetry", () => {
+  it("logs each step's and each create phase's duration: the job id, names and numbers only", async () => {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...a) => {
+      lines.push(a.map(String).join(" "));
+    });
+    const s = seedCreate(w, { slug: "timing845" });
+    const { error } = await run(w, s.jobId);
+    log.mockRestore();
+    expect(error).toBeNull();
+    const events = lines
+      .filter((l) => l.startsWith("{"))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const steps = events.filter((e) => e.evt === "job_step");
+    expect(steps.map((e) => e.step)).toEqual([
+      "admit",
+      "recheck",
+      "reserve",
+      "release_gate",
+      "create",
+      "reachable",
+      "notify",
+      "done",
+    ]);
+    for (const e of steps) {
+      expect(Object.keys(e).sort()).toEqual([
+        "evt",
+        "jobId",
+        "ms",
+        "ok",
+        "step",
+      ]);
+      expect(e).toMatchObject({ jobId: s.jobId, ok: true });
+      expect(e.ms).toBeGreaterThanOrEqual(0);
+    }
+    const phases = events.filter((e) => e.evt === "create_phase");
+    expect(phases.map((e) => e.phase)).toEqual([
+      "release_read",
+      "resources",
+      "migrate",
+      "upload",
+      "broker",
+      "verify_clean",
+      "health",
+      "selftest",
+      "route",
+      "enable_signin",
+    ]);
+    for (const e of phases) {
+      expect(Object.keys(e).sort()).toEqual(["evt", "jobId", "ms", "phase"]);
+      expect(e.jobId).toBe(s.jobId);
+    }
+  });
+
+  it("a failed attempt is logged with ok false", async () => {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...a) => {
+      lines.push(a.map(String).join(" "));
+    });
+    const s = seedCreate(w, {
+      slug: "timingbad",
+      source: "self-serve",
+      tier: "trial",
+    });
+    w.ctx.env.BILLING = {
+      soloStart: async () => ({
+        ok: false,
+        error: "plan_conflict",
+        retryable: false,
+      }),
+    } as unknown as BillingProvisionerRpc;
+    const { error } = await run(w, s.jobId);
+    log.mockRestore();
+    expect(error).not.toBeNull();
+    const solo = lines
+      .filter((l) => l.startsWith("{"))
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((e) => e.evt === "job_step" && e.step === "solo_start");
+    expect(solo).toEqual([
+      {
+        evt: "job_step",
+        jobId: s.jobId,
+        step: "solo_start",
+        ok: false,
+        ms: expect.any(Number),
+      },
+    ]);
+  });
+});

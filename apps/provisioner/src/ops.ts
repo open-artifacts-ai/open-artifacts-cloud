@@ -130,6 +130,11 @@ export async function renderOptions(
       }
       await markStep(ctx, o.jobId, s);
     },
+    // #845: each create phase's duration, ids and numbers only.
+    onTiming: (phase, ms) =>
+      console.log(
+        JSON.stringify({ evt: "create_phase", jobId: o.jobId, phase, ms }),
+      ),
     brokerEnabled: googleNewlyEnabled({}, o.vars),
     ...(turnstile ? { turnstile } : {}),
     ...(o.registryDisabled ? { registryDisabled: true } : {}),

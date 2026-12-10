@@ -1,5 +1,5 @@
 import { applyD1Migrations, createExecutionContext } from "cloudflare:test";
-import { env as testEnv, exports } from "cloudflare:workers";
+import { exports, env as testEnv } from "cloudflare:workers";
 import type { D1Migration } from "@cloudflare/vitest-plugin";
 import { keyId, publicFromPkcs8 } from "@oa/auth-core";
 import type { SoloStartResult } from "@oa/billing-core";
@@ -13,7 +13,11 @@ import {
   it,
   vi,
 } from "vitest";
-import billing, { BillingProvisionerRpc, type Env } from "../src/index.js";
+import billing, {
+  BillingProvisionerRpc,
+  type Env,
+  verifiedOrigin,
+} from "../src/index.js";
 
 // BillingProvisionerRpc.soloStart (#1568): the provisioner's one call into
 // billing, over a service binding with a named entrypoint. No signed body: the
@@ -495,5 +499,146 @@ describe("the guards of the Solo trial start (moved from the old route)", () => 
     const all = lines.join("\n");
     for (const bad of [SECRET, "cus_", "sub_", "price_"])
       expect(all).not.toContain(bad);
+  });
+});
+
+describe("#845 the provisioner's verified install", () => {
+  const APP = "open-artifacts-staging.app";
+  const ok = (v: { install: string; origin: string }) => ({
+    installId: v.install,
+    origin: v.origin,
+  });
+  const stub = () =>
+    (
+      exports as unknown as {
+        BillingProvisionerRpc: {
+          soloStart(
+            install: string,
+            verified?: unknown,
+          ): Promise<SoloStartResult>;
+        };
+      }
+    ).BillingProvisionerRpc;
+
+  it("an install not in the registry yet starts at once with a valid verified install, over the RPC boundary", async () => {
+    const stripe = fakeStripe();
+    const r = await stub().soloStart(
+      B,
+      ok({ install: B, origin: `https://bnew.${APP}` }),
+    );
+    expect(r).toMatchObject({ ok: true, tier: "solo" });
+    expect(stripe.map((c) => c.path)).toEqual([
+      "/v1/customers",
+      "/v1/subscriptions",
+    ]);
+    expect(await rowOf(B)).toMatchObject({ tier: "solo" });
+  });
+
+  it("never reads the registry, so leaves no negative cache behind", async () => {
+    fakeStripe();
+    const get = vi.spyOn(registry, "get");
+    const e = baseEnv();
+    const rpc = new BillingProvisionerRpc(createExecutionContext(), e);
+    expect(
+      (
+        await rpc.soloStart(
+          B,
+          ok({ install: B, origin: `https://bnew.${APP}` }),
+        )
+      ).ok,
+    ).toBe(true);
+    expect(get).not.toHaveBeenCalled();
+    get.mockRestore();
+    // The entry shows up later: a call without the record finds it at once
+    // (a cached miss from the first call would answer unknown_install).
+    const x = await publicFromPkcs8(pk());
+    await registry.put(
+      `install:${B}`,
+      JSON.stringify({
+        installId: B,
+        origin: `https://bnew.${APP}`,
+        keys: [{ kid: await keyId(x), x }],
+      }),
+    );
+    expect((await start(B)).ok).toBe(true);
+  });
+
+  it("anything but this install at https://<an app host of this env> is ignored: the registry decides, as before", async () => {
+    const stripe = fakeStripe();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const bad: unknown[] = [
+      ok({ install: A, origin: `https://bnew.${APP}` }),
+      ok({ install: B, origin: `http://bnew.${APP}` }),
+      ok({ install: B, origin: `https://bnew.${APP}/` }),
+      ok({ install: B, origin: `https://bnew.${APP}:8443` }),
+      ok({ install: B, origin: `https://BNEW.${APP}` }),
+      ok({ install: B, origin: "https://bnew.example.test" }),
+      ok({ install: B, origin: "https://bnew.open-artifacts.app" }),
+      ok({ install: B, origin: `https://a.b.${APP}` }),
+      { installId: B },
+      { origin: `https://bnew.${APP}` },
+      "https://bnew.open-artifacts-staging.app",
+      42,
+    ];
+    for (const v of bad)
+      expect(await stub().soloStart(B, v)).toEqual(
+        fail("unknown_install", true),
+      );
+    expect(stripe).toEqual([]);
+    expect(await rowOf(B)).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(bad.length);
+    for (const c of warn.mock.calls)
+      expect(c).toEqual(["billing solo verified_ignored", B]);
+  });
+
+  it("no record (an older provisioner) keeps the registry check", async () => {
+    fakeStripe();
+    expect(await stub().soloStart(B)).toEqual(fail("unknown_install", true));
+    expect(await stub().soloStart(B, undefined)).toEqual(
+      fail("unknown_install", true),
+    );
+    expect((await stub().soloStart(A)).ok).toBe(true);
+  });
+
+  it("a bad install id is still refused first, record or not", async () => {
+    const stripe = fakeStripe();
+    expect(
+      await stub().soloStart(
+        "../x",
+        ok({ install: "../x", origin: `https://bnew.${APP}` }),
+      ),
+    ).toEqual(fail("bad_install", false));
+    expect(stripe).toEqual([]);
+  });
+
+  it("the record's origin picks a listed test-clock slug, as the registry's would", async () => {
+    const stripe = fakeStripe((c) =>
+      c.path === "/v1/test_helpers/test_clocks"
+        ? Response.json({ id: "clock_fake1" })
+        : undefined,
+    );
+    const e = { ...baseEnv(), STAGING_TEST_CLOCK_INSTALLS: "m2-walk" };
+    const r = await new BillingProvisionerRpc(
+      createExecutionContext(),
+      e,
+    ).soloStart(B, ok({ install: B, origin: `https://m2-walk.${APP}` }));
+    expect(r.ok).toBe(true);
+    expect(stripe[0]?.path).toBe("/v1/test_helpers/test_clocks");
+  });
+
+  it("verifiedOrigin: the origin only for this install on this env's app domain", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const v = { installId: B, origin: `https://bnew.${APP}` };
+    expect(verifiedOrigin({ OA_ENV: "staging" }, B, v)).toBe(v.origin);
+    expect(verifiedOrigin({ OA_ENV: "prod" }, B, v)).toBeNull();
+    expect(verifiedOrigin({ OA_ENV: "staging" }, A, v)).toBeNull();
+    expect(verifiedOrigin({ OA_ENV: "staging" }, B, undefined)).toBeNull();
+    expect(verifiedOrigin({ OA_ENV: "staging" }, B, null)).toBeNull();
+    expect(
+      verifiedOrigin({ OA_ENV: "prod" }, B, {
+        installId: B,
+        origin: "https://bnew.open-artifacts.app",
+      }),
+    ).toBe("https://bnew.open-artifacts.app");
   });
 });

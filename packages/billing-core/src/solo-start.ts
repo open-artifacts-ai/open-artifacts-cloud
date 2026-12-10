@@ -17,12 +17,28 @@ export interface SoloStartView {
 }
 
 /**
+ * #845: the install as the provisioner verified it, read from the platform
+ * D1 (strongly consistent) right after create: the install is active and
+ * `origin` is exactly https://<its app host>, the registry entry's origin.
+ * It comes only over the BillingProvisionerRpc service binding, from the
+ * Worker that writes BROKER_REGISTRY, so billing takes it in place of a
+ * registry read that eventual consistency (and lookupInstall's 60 s negative
+ * cache) can hide for minutes after a create.
+ */
+export interface SoloStartInstall {
+  installId: string;
+  origin: string;
+}
+
+/**
  * Fixed error codes, each with its retry class:
  *  - bad_install (permanent): not an install id billing accepts.
  *  - unknown_install (retryable): not in billing's registry yet; the
  *    provisioner's KV write takes time to become visible. Keep retrying for at
  *    least 2 minutes after the registry write: KV propagation, plus
- *    lookupInstall's 60 s negative cache in each billing isolate.
+ *    lookupInstall's 60 s negative cache in each billing isolate. A call that
+ *    carries a valid SoloStartInstall never reads the registry, so never
+ *    gets it (#845).
  *  - plan_conflict (permanent): the row is on team, business or trial.
  *  - not_active (permanent until its status changes): lapsed, past_due or
  *    suspended.
