@@ -316,7 +316,10 @@ test("Beta: approve one, bulk approve with a confirm, an Add error, decline and 
   await expect(page.getByTestId("beta-toast")).toContainText(
     "Emailed grace@hopper.org.",
   );
-  await expect(graceRow.getByText("Sent")).toBeVisible();
+  await expect(graceRow.locator("td.em").getByRole("status")).toHaveText(
+    "Sent",
+  );
+  await expect(graceRow.getByRole("button", { name: "Sent" })).toBeDisabled();
   // Remove confirms.
   await page
     .getByRole("row", { name: /^@northwind\.io/ })
@@ -348,3 +351,145 @@ test("Beta: both empty states", async ({ page }) => {
     page.getByText("Nobody is allowed yet. Add an email or a domain."),
   ).toBeVisible();
 });
+
+for (const { w, theme } of [
+  { w: 1280, theme: "light" },
+  { w: 1280, theme: "dark" },
+  { w: 390, theme: "light" },
+  { w: 390, theme: "dark" },
+]) {
+  test(`Beta DoR states (${w}px ${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: w, height: 800 });
+    await page.goto("/beta");
+    await page.evaluate(
+      (t) => document.documentElement.setAttribute("data-theme", t),
+      theme,
+    );
+
+    const allowed = page.getByRole("table", { name: "Allowed" });
+    await expect(allowed).toBeVisible();
+
+    // (1) @domain input handling: default, all @domains disabled/muted, mixed enabled.
+    const box = page.getByLabel("Emails or domains to allow");
+    const sendInvite = page.getByRole("checkbox", {
+      name: "Send invite email",
+    });
+    const sendLabel = page.locator("label.oa-beta-check");
+    const sendHint = page.locator("#beta-add-email-hint");
+
+    await expect(sendInvite).toBeChecked();
+    await expect(sendInvite).toBeEnabled();
+    await expect(sendLabel).not.toHaveClass(/\bmuted\b/);
+    await expect(sendHint).toHaveText(
+      "Applies to individual emails; @domain entries never send email.",
+    );
+
+    await box.fill("@acme.co");
+    await expect(sendInvite).toBeDisabled();
+    await expect(sendLabel).toHaveClass(/\bmuted\b/);
+    await expect(sendHint).toHaveText("Not sent for @domain entries.");
+
+    await box.fill("@acme.co, @beta.org");
+    await expect(sendInvite).toBeDisabled();
+    await expect(sendLabel).toHaveClass(/\bmuted\b/);
+    await expect(sendHint).toHaveText("Not sent for @domain entries.");
+
+    await box.fill("alex@acme.co, @acme.co");
+    await expect(sendInvite).toBeEnabled();
+    await expect(sendLabel).not.toHaveClass(/\bmuted\b/);
+    await expect(sendHint).toHaveText(
+      "Applies to individual emails; @domain entries never send email.",
+    );
+
+    // @domain row never shows Resend email.
+    await expect(
+      allowed
+        .getByRole("row", { name: /^@northwind\.io/ })
+        .getByRole("button", { name: "Resend email" }),
+    ).toHaveCount(0);
+
+    // (2) Sending state & (3) Sent state with deterministic gate (zero sleeps).
+    // Wrap window.fetch in-page because MSW's service worker intercepts fetch before page.route.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      let resolveGate: (() => void) | null = null;
+      (window as unknown as { __releaseResend?: () => void }).__releaseResend =
+        () => resolveGate?.();
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/api/v1/beta/resend")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            email?: string;
+          };
+          if (body.email === "grace@hopper.org") {
+            await new Promise<void>((r) => {
+              resolveGate = r;
+            });
+            return new Response(
+              JSON.stringify({ email: "grace@hopper.org", emailSent: true }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              error: { code: "rate_limited", message: "Too many requests" },
+            }),
+            { status: 429, headers: { "content-type": "application/json" } },
+          );
+        }
+        return orig(input, init);
+      };
+    });
+
+    const graceRow = allowed.getByRole("row", { name: /grace@hopper\.org/ });
+    await graceRow.getByRole("button", { name: "Resend email" }).click();
+
+    const sendingBtn = graceRow.getByRole("button", { name: "Sending…" });
+    await expect(sendingBtn).toBeVisible();
+    await expect(sendingBtn).toBeDisabled();
+    await expect(sendingBtn).toHaveAttribute("aria-busy", "true");
+    const spinner = sendingBtn.locator(".oa-beta-spin");
+    await expect(spinner).toBeVisible();
+    await expect(spinner).toHaveAttribute("aria-hidden", "true");
+
+    await page.evaluate(() =>
+      (
+        window as unknown as { __releaseResend?: () => void }
+      ).__releaseResend?.(),
+    );
+    const sentPill = graceRow.locator("td.em").getByRole("status");
+    await expect(sentPill).toBeVisible();
+    await expect(sentPill).toHaveText("Sent");
+    await expect(sentPill).toHaveClass(/\boa-beta-tag-sent\b/);
+    const sentBtn = graceRow
+      .locator("td.act")
+      .getByRole("button", { name: "Sent" });
+    await expect(sentBtn).toBeVisible();
+    await expect(sentBtn).toBeDisabled();
+    await expect(sentBtn).not.toHaveAttribute("aria-busy", "true");
+
+    // (4) Error state: red inline text under email address + retryable button.
+    const adaRow = allowed.getByRole("row", { name: /ada@lovelace\.dev/ });
+    await adaRow.getByRole("button", { name: "Resend email" }).click();
+    const errEl = adaRow.locator("td.em").getByRole("alert");
+    await expect(errEl).toBeVisible();
+    await expect(errEl).toHaveClass(/\boa-beta-row-err\b/);
+    await expect(errEl).toHaveText(
+      "Couldn't send invite email (rate limited). Try again.",
+    );
+    await expect(
+      adaRow.getByRole("button", { name: "Resend email" }),
+    ).toBeEnabled();
+
+    // No horizontal overflow at desktop or 390px mobile.
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+  });
+}

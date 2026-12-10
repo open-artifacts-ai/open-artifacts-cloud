@@ -1,5 +1,5 @@
 import { keepPreviousData, queryOptions } from "@tanstack/react-query";
-import { api } from "./client";
+import { ApiError, api } from "./client";
 
 // The private beta's admin API (#2096): /api/v1/beta/*, served on the admin
 // host only. Not contract routes, so these are plain calls.
@@ -131,6 +131,60 @@ export const emailFailedText = (emails: string[], code: string | undefined) =>
   emails.length === 1
     ? `${emails[0]} is allowed, but the email telling them didn't send (${code}). Send it again below, or tell them yourself.`
     : `${emails.join(", ")} are allowed, but the emails telling them didn't send (${code}). Send them again below, or tell them yourself.`;
+
+const RESEND_REASON: Readonly<Record<string, string>> = {
+  email_not_configured: "email not configured",
+  invalid_address: "invalid email address",
+  send_failed: "delivery failed",
+  TIMEOUT: "timed out",
+  E_TIMEOUT: "timed out",
+  E_SENDER_NOT_VERIFIED: "sender not verified",
+  E_RATE_LIMITED: "rate limited",
+  RATE_LIMITED: "rate limited",
+  E_SERVICE_UNAVAILABLE: "service unavailable",
+  E_TEMPORARY_FAILURE: "service unavailable",
+  rate_limited: "rate limited",
+  not_found: "not on allowlist",
+  invalid_input: "invalid email address",
+  forbidden: "permission denied",
+  unauthenticated: "session expired",
+  reauth_required: "sign-in required",
+  csrf_failed: "session changed",
+  unavailable: "service unavailable",
+  internal: "server error",
+};
+
+/** Short plain reason for a failed invite resend (never raw codes or error messages). */
+export function resendErrorReason(err: unknown): string {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    if (!trimmed) return "delivery failed";
+    const mapped = Object.hasOwn(RESEND_REASON, trimmed)
+      ? RESEND_REASON[trimmed]
+      : undefined;
+    if (mapped) return mapped;
+    if (/^(?:E_)?[A-Z][A-Z0-9_]*$/.test(trimmed))
+      return trimmed.replace(/^E_/, "").toLowerCase().replaceAll("_", " ");
+    return "delivery failed";
+  }
+  if (err instanceof ApiError) {
+    const mapped = Object.hasOwn(RESEND_REASON, err.code)
+      ? RESEND_REASON[err.code]
+      : undefined;
+    if (mapped) return mapped;
+    if (err.status === 429) return "rate limited";
+    if (err.status === 404) return "not on allowlist";
+    if (err.status === 403) return "permission denied";
+    if (err.status === 400) return "invalid request";
+    if (err.status >= 500) return "server error";
+    return "request failed";
+  }
+  return "network error";
+}
+
+/** Inline error copy for a failed invite resend, matching Design's DoR. */
+export const resendErrorText = (err: unknown): string =>
+  `Couldn't send invite email (${resendErrorReason(err)}). Try again.`;
 
 export function addToast(r: { added: string[]; results: AddResult[] }): {
   text: string;

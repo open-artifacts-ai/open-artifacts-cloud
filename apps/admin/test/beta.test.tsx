@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, it } from "vitest";
-import { cleanNote, splitEntries } from "../src/api/beta";
+import { cleanNote, resendErrorText, splitEntries } from "../src/api/beta";
+import { ApiError } from "../src/api/client";
 import { createBetaMock } from "../src/mocks/beta";
 import { fmtJoined } from "../src/pages/Beta";
 import { http, json, renderApp, use, writes } from "./harness";
@@ -261,6 +262,10 @@ it("Send invite email is checked by default; unchecking sends sendEmail: false a
   const box = await screen.findByLabelText("Emails or domains to allow");
   const cb = screen.getByRole("checkbox", { name: "Send invite email" });
   expect(cb).toBeChecked();
+  expect(cb).toBeEnabled();
+  expect(document.getElementById("beta-add-email-hint")).toHaveTextContent(
+    "Applies to individual emails; @domain entries never send email.",
+  );
 
   // Default checked: sends sendEmail: true and emails direct address.
   fireEvent.change(box, { target: { value: "emailed@acme.com" } });
@@ -292,6 +297,59 @@ it("Send invite email is checked by default; unchecking sends sendEmail: false a
     entries: ["silent@acme.com", "sam.rivera@northwind.io"],
     sendEmail: false,
   });
+});
+
+it("Send invite email disables with muted label and swapped hint when all entries are @domains, and stays enabled on mixed entries", async () => {
+  renderApp("/beta");
+  const box = await screen.findByLabelText("Emails or domains to allow");
+  const cb = screen.getByRole("checkbox", { name: "Send invite email" });
+  const label = cb.closest("label") as HTMLElement;
+  const hint = document.getElementById("beta-add-email-hint") as HTMLElement;
+
+  // Default empty input: enabled, unmuted, clarifying hint.
+  expect(cb).toBeChecked();
+  expect(cb).toBeEnabled();
+  expect(label).not.toHaveClass("muted");
+  expect(hint).toHaveTextContent(
+    "Applies to individual emails; @domain entries never send email.",
+  );
+
+  // Single @domain entry: disabled, muted label, swapped hint.
+  fireEvent.change(box, { target: { value: "@acme.co" } });
+  expect(cb).toBeDisabled();
+  expect(label).toHaveClass("muted");
+  expect(hint).toHaveTextContent("Not sent for @domain entries.");
+
+  // Multiple @domain entries: still disabled, muted, swapped hint.
+  fireEvent.change(box, {
+    target: { value: "  @acme.co, @northwind.io\n@beta.org  " },
+  });
+  expect(cb).toBeDisabled();
+  expect(label).toHaveClass("muted");
+  expect(hint).toHaveTextContent("Not sent for @domain entries.");
+
+  // Mixed email + @domain entries: enabled, unmuted, clarifying hint visible.
+  fireEvent.change(box, { target: { value: "ada@acme.co, @acme.co" } });
+  expect(cb).toBeEnabled();
+  expect(label).not.toHaveClass("muted");
+  expect(hint).toHaveTextContent(
+    "Applies to individual emails; @domain entries never send email.",
+  );
+
+  fireEvent.change(box, { target: { value: "@acme.co, ada@acme.co" } });
+  expect(cb).toBeEnabled();
+  expect(label).not.toHaveClass("muted");
+  expect(hint).toHaveTextContent(
+    "Applies to individual emails; @domain entries never send email.",
+  );
+
+  // Whitespace/commas only: enabled, unmuted, default hint.
+  fireEvent.change(box, { target: { value: " , \n " } });
+  expect(cb).toBeEnabled();
+  expect(label).not.toHaveClass("muted");
+  expect(hint).toHaveTextContent(
+    "Applies to individual emails; @domain entries never send email.",
+  );
 });
 
 it("adding an exact email on the waitlist approves and emails them; a failed email says so", async () => {
@@ -361,6 +419,8 @@ it("Resend email shows on approved waitlist and direct email rows in Allowed (no
   expect(
     within(domainRow).queryByRole("button", { name: "Resend email" }),
   ).toBeNull();
+  expect(within(domainRow).queryByRole("status")).toBeNull();
+  expect(within(domainRow).queryByRole("alert")).toBeNull();
 
   // Approved waitlist row (fromWaitlist: true) has Resend email
   const waitlistAllowedRow = within(allowedTable)
@@ -370,12 +430,13 @@ it("Resend email shows on approved waitlist and direct email rows in Allowed (no
     within(waitlistAllowedRow).getByRole("button", { name: "Resend email" }),
   ).toBeInTheDocument();
 
-  // Direct email row (fromWaitlist: false): live regions are mounted before clicking Resend
+  // Direct email row (fromWaitlist: false): live regions are mounted in email cell before clicking Resend
   const directRow = within(allowedTable)
     .getByText("grace@hopper.org")
     .closest("tr") as HTMLElement;
-  expect(within(directRow).getByRole("status")).toHaveTextContent("");
-  expect(within(directRow).getByRole("alert")).toHaveTextContent("");
+  const emailCell = directRow.querySelector("td.em") as HTMLElement;
+  expect(within(emailCell).getByRole("status")).toHaveTextContent("");
+  expect(within(emailCell).getByRole("alert")).toHaveTextContent("");
   fireEvent.click(
     within(directRow).getByRole("button", { name: "Resend email" }),
   );
@@ -383,14 +444,24 @@ it("Resend email shows on approved waitlist and direct email rows in Allowed (no
     name: "Sending…",
   });
   expect(sendingBtn).toBeDisabled();
+  expect(sendingBtn).toHaveAttribute("aria-busy", "true");
+  const spinner = sendingBtn.querySelector(".oa-beta-spin");
+  expect(spinner).not.toBeNull();
+  expect(spinner).toHaveAttribute("aria-hidden", "true");
   expect(
     within(waitlistAllowedRow).getByRole("button", { name: "Resend email" }),
   ).toBeDisabled();
 
   release();
-  await waitFor(() =>
-    expect(within(directRow).getByRole("status")).toHaveTextContent("Sent"),
-  );
+  await waitFor(() => {
+    const pill = within(emailCell).getByRole("status");
+    expect(pill).toHaveTextContent("Sent");
+    expect(pill).toHaveClass("oa-beta-tag-sent");
+  });
+  const sentBtn = within(directRow).getByRole("button", { name: "Sent" });
+  expect(sentBtn).toBeDisabled();
+  expect(sentBtn).not.toHaveAttribute("aria-busy");
+  expect(sentBtn.querySelector(".oa-beta-spin")).toBeNull();
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "Emailed grace@hopper.org.",
   );
@@ -404,35 +475,71 @@ it("Resend email works on approved waitlist rows and reports send or HTTP errors
   renderApp("/beta");
   const allowedTable = await screen.findByRole("table", { name: "Allowed" });
 
-  // Approved waitlist row succeeds
+  // Approved waitlist row succeeds: green Sent pill next to email + disabled Sent button
   const adaRow = (
     await within(allowedTable).findByText("ada@lovelace.dev")
   ).closest("tr") as HTMLElement;
+  const adaEmailCell = adaRow.querySelector("td.em") as HTMLElement;
   fireEvent.click(within(adaRow).getByRole("button", { name: "Resend email" }));
-  await waitFor(() =>
-    expect(within(adaRow).getByRole("status")).toHaveTextContent("Sent"),
-  );
+  await waitFor(() => {
+    const pill = within(adaEmailCell).getByRole("status");
+    expect(pill).toHaveTextContent("Sent");
+    expect(pill).toHaveClass("oa-beta-tag-sent");
+  });
+  expect(within(adaRow).getByRole("button", { name: "Sent" })).toBeDisabled();
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "Emailed ada@lovelace.dev.",
   );
 
-  // Email send failure (HTTP 200, emailSent: false) shows inline alert and toast
+  // Email send failure (HTTP 200, emailSent: false) shows DoR inline alert under email
   const graceRow = within(allowedTable)
     .getByText("grace@hopper.org")
     .closest("tr") as HTMLElement;
+  const graceEmailCell = graceRow.querySelector("td.em") as HTMLElement;
   fireEvent.click(
     within(graceRow).getByRole("button", { name: "Resend email" }),
   );
-  await waitFor(() =>
-    expect(within(graceRow).getByRole("alert")).toHaveTextContent(
-      "Failed (E_SENDER_NOT_VERIFIED)",
-    ),
-  );
+  await waitFor(() => {
+    const err = within(graceEmailCell).getByRole("alert");
+    expect(err).toHaveClass("oa-beta-row-err");
+    expect(err).toHaveTextContent(
+      "Couldn't send invite email (sender not verified). Try again.",
+    );
+  });
+  expect(
+    within(graceRow).getByRole("button", { name: "Resend email" }),
+  ).toBeEnabled();
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "grace@hopper.org is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED).",
   );
 
-  // HTTP error (e.g. 404) shows inline alert and toast
+  // HTTP 429 rate_limited shows exact DoR error wording
+  use(
+    http.post("*/api/v1/beta/resend", () =>
+      json(
+        {
+          error: {
+            code: "rate_limited",
+            message: "Too many requests",
+          },
+        },
+        429,
+      ),
+    ),
+  );
+  fireEvent.click(
+    within(graceRow).getByRole("button", { name: "Resend email" }),
+  );
+  await waitFor(() =>
+    expect(within(graceEmailCell).getByRole("alert")).toHaveTextContent(
+      "Couldn't send invite email (rate limited). Try again.",
+    ),
+  );
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "Couldn't send invite email (rate limited). Try again.",
+  );
+
+  // HTTP 404 not_found maps cleanly instead of raw e.message
   use(
     http.post("*/api/v1/beta/resend", () =>
       json(
@@ -450,10 +557,28 @@ it("Resend email works on approved waitlist rows and reports send or HTTP errors
     within(graceRow).getByRole("button", { name: "Resend email" }),
   );
   await waitFor(() =>
-    expect(within(graceRow).getByRole("alert")).toHaveTextContent(
-      "grace@hopper.org is not on the allow list",
+    expect(within(graceEmailCell).getByRole("alert")).toHaveTextContent(
+      "Couldn't send invite email (not on allowlist). Try again.",
     ),
   );
+
+  // Retry succeeds: clears inline error, shows green Sent pill and disabled Sent button
+  use(
+    http.post("*/api/v1/beta/resend", async ({ request }) => {
+      const { email } = (await request.json()) as { email: string };
+      return json({ email, emailSent: true });
+    }),
+  );
+  fireEvent.click(
+    within(graceRow).getByRole("button", { name: "Resend email" }),
+  );
+  await waitFor(() => {
+    expect(within(graceEmailCell).getByRole("alert")).toHaveTextContent("");
+    expect(within(graceEmailCell).getByRole("status")).toHaveTextContent(
+      "Sent",
+    );
+  });
+  expect(within(graceRow).getByRole("button", { name: "Sent" })).toBeDisabled();
 });
 
 it("an approved row whose email didn't send shows 'Send email again', which sends it", async () => {
@@ -565,6 +690,38 @@ it("helpers: entries split on commas, spaces and new lines; joined reads relativ
   expect(fmtJoined(n - 5000, n)).toBe("just now");
   expect(fmtJoined(n - 86_400_000 * 1.2, n)).toBe("Yesterday");
   expect(fmtJoined(n - 86_400_000 * 6.5, n)).toBe("6 days ago");
+
+  // Clean resend error mapping (never raw codes or raw error messages)
+  expect(resendErrorText("TIMEOUT")).toBe(
+    "Couldn't send invite email (timed out). Try again.",
+  );
+  expect(resendErrorText("email_not_configured")).toBe(
+    "Couldn't send invite email (email not configured). Try again.",
+  );
+  expect(resendErrorText("invalid_address")).toBe(
+    "Couldn't send invite email (invalid email address). Try again.",
+  );
+  expect(resendErrorText("send_failed")).toBe(
+    "Couldn't send invite email (delivery failed). Try again.",
+  );
+  expect(resendErrorText("E_QUOTA_EXCEEDED")).toBe(
+    "Couldn't send invite email (quota exceeded). Try again.",
+  );
+  expect(resendErrorText(new ApiError(429, "rate_limited", "raw 429"))).toBe(
+    "Couldn't send invite email (rate limited). Try again.",
+  );
+  expect(resendErrorText(new ApiError(404, "not_found", "raw 404"))).toBe(
+    "Couldn't send invite email (not on allowlist). Try again.",
+  );
+  expect(resendErrorText(new ApiError(500, "internal", "raw 500"))).toBe(
+    "Couldn't send invite email (server error). Try again.",
+  );
+  expect(resendErrorText(new ApiError(503, "unavailable", "raw 503"))).toBe(
+    "Couldn't send invite email (service unavailable). Try again.",
+  );
+  expect(resendErrorText(new Error("raw secret stack"))).toBe(
+    "Couldn't send invite email (network error). Try again.",
+  );
 });
 
 it("the API's refusal for a non-admin shows the load error, not a crash", async () => {

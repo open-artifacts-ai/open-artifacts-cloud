@@ -16,6 +16,7 @@ import {
   emailFailedText,
   removeAllowed,
   resendBetaEmail,
+  resendErrorText,
   splitEntries,
   type WaitPerson,
   waitlistQuery,
@@ -206,7 +207,7 @@ export function Beta() {
         const code = r.emailError ?? "send_failed";
         setResendState((cur) => ({
           ...cur,
-          [r.email]: { k: "error", text: `Failed (${code})` },
+          [r.email]: { k: "error", text: resendErrorText(code) },
         }));
         setToast({
           bad: true,
@@ -219,10 +220,7 @@ export function Beta() {
     setResendState((cur) => ({ ...cur, [email]: { k: "sending" } }));
     resend.mutate(email, {
       onError: (e) => {
-        const text =
-          e instanceof ApiError
-            ? e.message
-            : "Couldn't send the email. Try again.";
+        const text = resendErrorText(e);
         setResendState((cur) => ({
           ...cur,
           [email]: { k: "error", text },
@@ -282,6 +280,9 @@ export function Beta() {
       return n;
     });
   const picked = rows.filter((r) => sel.has(r.sub)).map((r) => r.sub);
+  const addEntries = splitEntries(addText);
+  const onlyDomains =
+    addEntries.length > 0 && addEntries.every((e) => e.startsWith("@"));
   const toastContent = (t: Toast) => (
     <>
       {t.domain ? (
@@ -540,53 +541,72 @@ export function Beta() {
         <h2>Allowed</h2>
       </div>
       <div className="oa-tablewrap oa-beta-card">
-        <div className="oa-beta-add">
-          <textarea
-            className="oa-beta-ta"
-            rows={1}
-            placeholder="maya@acme.com, @acme.com"
-            aria-label="Emails or domains to allow"
-            aria-invalid={addErrors.length ? true : undefined}
-            aria-describedby={
-              addErrors.length ? "beta-add-err" : "beta-add-hint"
-            }
-            value={addText}
-            onChange={(e) => setAddText(e.target.value)}
-          />
-          <button
-            type="button"
-            className="oa-btn oa-btn-sm oa-btn-pri"
-            disabled={add.isPending}
-            onClick={submitAdd}
-          >
-            Add
-          </button>
-        </div>
-        <div className="oa-beta-add-opt">
-          <label className="oa-check" htmlFor="beta-add-email">
-            <Checkbox
-              id="beta-add-email"
-              checked={sendAddEmail}
-              onCheckedChange={(on) => setSendAddEmail(on === true)}
+        <div className="oa-beta-add-box">
+          <div className="oa-beta-add">
+            <textarea
+              className="oa-beta-ta"
+              rows={1}
+              placeholder="maya@acme.com, @acme.com"
+              aria-label="Emails or domains to allow"
+              aria-invalid={addErrors.length ? true : undefined}
+              aria-describedby={
+                addErrors.length ? "beta-add-err" : "beta-add-hint"
+              }
+              value={addText}
+              onChange={(e) => setAddText(e.target.value)}
             />
-            Send invite email
-          </label>
+            <button
+              type="button"
+              className="oa-btn oa-btn-sm oa-btn-pri"
+              disabled={add.isPending}
+              onClick={submitAdd}
+            >
+              Add
+            </button>
+          </div>
+          <div className="oa-beta-add-opt">
+            <label
+              className={`oa-check oa-beta-check${onlyDomains ? " muted" : ""}`}
+              htmlFor="beta-add-email"
+            >
+              <Checkbox
+                id="beta-add-email"
+                checked={sendAddEmail}
+                disabled={onlyDomains}
+                aria-describedby="beta-add-email-hint"
+                onCheckedChange={(on) => setSendAddEmail(on === true)}
+              />
+              <span>Send invite email</span>
+            </label>
+            <p className="oa-beta-check-hint" id="beta-add-email-hint">
+              {onlyDomains ? (
+                <>
+                  Not sent for <code>@domain</code> entries.
+                </>
+              ) : (
+                <>
+                  Applies to individual emails; <code>@domain</code> entries
+                  never send email.
+                </>
+              )}
+            </p>
+          </div>
+          <div
+            className="oa-beta-err"
+            id="beta-add-err"
+            role="alert"
+            data-testid="beta-add-err"
+          >
+            {addErrors.map((l) => (
+              <p key={l}>{l}</p>
+            ))}
+          </div>
+          {!addErrors.length && (
+            <p className="oa-beta-hint" id="beta-add-hint">
+              Emails or @domains, separated by commas, spaces or new lines.
+            </p>
+          )}
         </div>
-        <div
-          className="oa-beta-err"
-          id="beta-add-err"
-          role="alert"
-          data-testid="beta-add-err"
-        >
-          {addErrors.map((l) => (
-            <p key={l}>{l}</p>
-          ))}
-        </div>
-        {!addErrors.length && (
-          <p className="oa-beta-hint" id="beta-add-hint">
-            Emails or @domains, separated by commas, spaces or new lines.
-          </p>
-        )}
         {(allowed.data?.items.length ?? 0) === 0 && !allowed.isLoading ? (
           <p className="oa-beta-empty">
             Nobody is allowed yet. Add an email or a domain.
@@ -604,17 +624,44 @@ export function Beta() {
             <tbody>
               {allowed.data?.items.map((a) => {
                 const rs = resendState[a.entry];
+                const isSending = rs?.k === "sending";
+                const isSent = rs?.k === "sent";
+                const isError = rs?.k === "error";
                 return (
                   <tr key={a.entry}>
                     <td className="em">
-                      {a.entry}
-                      {a.kind === "domain" && (
-                        <span
-                          className="oa-beta-tag"
-                          title="Google Workspace accounts on this domain"
+                      <div className="oa-beta-entry-main">
+                        <span>{a.entry}</span>
+                        {a.kind === "domain" && (
+                          <span
+                            className="oa-beta-tag"
+                            title="Google Workspace accounts on this domain"
+                          >
+                            whole domain
+                          </span>
+                        )}
+                        {a.kind === "email" && (
+                          <span
+                            className={
+                              isSent
+                                ? "oa-beta-tag oa-beta-tag-sent"
+                                : "oa-beta-live-empty"
+                            }
+                            role="status"
+                          >
+                            {isSent ? "Sent" : null}
+                          </span>
+                        )}
+                      </div>
+                      {a.kind === "email" && (
+                        <div
+                          className={
+                            isError ? "oa-beta-row-err" : "oa-beta-live-empty"
+                          }
+                          role="alert"
                         >
-                          whole domain
-                        </span>
+                          {isError ? rs.text : null}
+                        </div>
                       )}
                     </td>
                     <td>
@@ -627,33 +674,38 @@ export function Beta() {
                       {fmtDay(a.addedAt)}
                     </td>
                     <td className="act">
-                      {a.kind === "email" && (
+                      <div className="oa-beta-act-wrap">
+                        {a.kind === "email" && (
+                          <button
+                            type="button"
+                            className="oa-btn oa-btn-sm"
+                            disabled={resend.isPending || isSent}
+                            aria-busy={isSending ? true : undefined}
+                            onClick={() => submitResend(a.entry)}
+                          >
+                            {isSending ? (
+                              <>
+                                <span
+                                  className="oa-beta-spin"
+                                  aria-hidden="true"
+                                />
+                                Sending…
+                              </>
+                            ) : isSent ? (
+                              "Sent"
+                            ) : (
+                              "Resend email"
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="oa-btn oa-btn-sm"
-                          disabled={resend.isPending}
-                          onClick={() => submitResend(a.entry)}
+                          onClick={() => setConfirm({ k: "remove", a })}
                         >
-                          {rs?.k === "sending" ? "Sending…" : "Resend email"}
+                          Remove
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="oa-btn oa-btn-sm"
-                        onClick={() => setConfirm({ k: "remove", a })}
-                      >
-                        Remove
-                      </button>
-                      {a.kind === "email" && (
-                        <>
-                          <div className="oa-beta-resend-msg" role="status">
-                            {rs?.k === "sent" ? "Sent" : null}
-                          </div>
-                          <div className="oa-beta-resend-msg bad" role="alert">
-                            {rs?.k === "error" ? rs.text : null}
-                          </div>
-                        </>
-                      )}
+                      </div>
                     </td>
                   </tr>
                 );
