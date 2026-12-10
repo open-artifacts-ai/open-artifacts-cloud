@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { csrfToken } from "../src/auth/csrf.js";
 import { createSession, SESSION_COOKIE } from "../src/auth/session.js";
 import { ApiError } from "../src/errors.js";
@@ -603,19 +603,27 @@ describe("the allow list", () => {
     ).toBe(200);
   });
 
-  it("adds several at once and audits each", async () => {
+  it("adds several at once, audits each, and emails individual addresses only", async () => {
     const m = mailer();
     const env = envWith(m);
     const r = await call(env, ADMIN_P, "POST", "/allowlist", {
       entries: ["ada@lovelace.dev", "@northwind.io", "grace@hopper.org"],
     });
     expect((r.body as { added: string[] }).added).toHaveLength(3);
+    expect((r.body as { results: unknown[] }).results).toEqual([
+      { entry: "ada@lovelace.dev", emailSent: true },
+      { entry: "@northwind.io", waitingOnDomain: 0 },
+      { entry: "grace@hopper.org", emailSent: true },
+    ]);
     expect(await audits("beta.allow_add")).toHaveLength(3);
-    // no waitlist rows: nobody is approved or emailed
-    expect(m.sent).toEqual([]);
+    expect(await audits("beta.approve")).toEqual([]);
+    expect(m.sent.map((x) => x.to).sort()).toEqual([
+      "ada@lovelace.dev",
+      "grace@hopper.org",
+    ]);
   });
 
-  it("an exact email with a waiting or declined row is approved and emailed, as Approve does", async () => {
+  it("an exact email with a waiting or declined row is approved and emailed once; a direct email is emailed too", async () => {
     const m = mailer();
     const env = envWith(m);
     await wl("s1", "maya@acme.com");
@@ -626,7 +634,7 @@ describe("the allow list", () => {
     expect((r.body as { results: unknown[] }).results).toEqual([
       { entry: "maya@acme.com", approved: true, emailSent: true },
       { entry: "dan@acme.com", approved: true, emailSent: true },
-      { entry: "new@acme.com" },
+      { entry: "new@acme.com", emailSent: true },
     ]);
     expect(
       (
@@ -636,10 +644,150 @@ describe("the allow list", () => {
     expect(m.sent.map((x) => x.to).sort()).toEqual([
       "dan@acme.com",
       "maya@acme.com",
+      "new@acme.com",
     ]);
     expect(m.sent[0]?.subject).toBe("You're in: Open Artifacts beta");
     expect(await audits("beta.approve")).toHaveLength(2);
     expect(await rows("SELECT entry FROM signup_allowlist")).toHaveLength(3);
+  });
+
+  it("sendEmail: true emails individual addresses (not @domains); sendEmail: false skips emailing while still allowing and approving", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    // Explicit sendEmail: true matches default behavior.
+    await wl("s1", "wait-yes@acme.com");
+    const rTrue = await call(env, ADMIN_P, "POST", "/allowlist", {
+      entries: ["direct-yes@acme.com", "wait-yes@acme.com", "@yesdom.com"],
+      sendEmail: true,
+    });
+    expect((rTrue.body as { results: unknown[] }).results).toEqual([
+      { entry: "direct-yes@acme.com", emailSent: true },
+      { entry: "wait-yes@acme.com", approved: true, emailSent: true },
+      { entry: "@yesdom.com", waitingOnDomain: 0 },
+    ]);
+    expect(m.sent.map((x) => x.to).sort()).toEqual([
+      "direct-yes@acme.com",
+      "wait-yes@acme.com",
+    ]);
+
+    // sendEmail: false adds/approves without emailing (direct, waiting, declined, unsent approved, @domain).
+    m.sent.length = 0;
+    await wl("s2", "wait-no@acme.com");
+    await wl("s3", "dec-no@acme.com", { status: "declined" });
+    await wl("s4", "unsent-no@acme.com", { status: "approved" });
+    await wl("s5", "dom-wait@nodom.com");
+    const rFalse = await call(env, ADMIN_P, "POST", "/allowlist", {
+      entries: [
+        "direct-no@acme.com",
+        "wait-no@acme.com",
+        "dec-no@acme.com",
+        "unsent-no@acme.com",
+        "@nodom.com",
+      ],
+      sendEmail: false,
+    });
+    expect((rFalse.body as { results: unknown[] }).results).toEqual([
+      { entry: "direct-no@acme.com" },
+      { entry: "wait-no@acme.com", approved: true },
+      { entry: "dec-no@acme.com", approved: true },
+      { entry: "unsent-no@acme.com" },
+      { entry: "@nodom.com", waitingOnDomain: 1 },
+    ]);
+    expect(m.sent).toEqual([]);
+    expect(
+      await rows(
+        "SELECT sub, status, emailed_at FROM signup_waitlist WHERE sub IN ('s2','s3','s4','s5') ORDER BY sub",
+      ),
+    ).toEqual([
+      { sub: "s2", status: "approved", emailed_at: null },
+      { sub: "s3", status: "approved", emailed_at: null },
+      { sub: "s4", status: "approved", emailed_at: null },
+      { sub: "s5", status: "waiting", emailed_at: null },
+    ]);
+    const addAudits = await audits("beta.allow_add");
+    const silentAudit = addAudits.find(
+      (a) => JSON.parse(String(a.detail)).entry === "direct-no@acme.com",
+    );
+    expect(JSON.parse(String(silentAudit?.detail))).toMatchObject({
+      entry: "direct-no@acme.com",
+      sendEmail: false,
+    });
+
+    // Non-boolean sendEmail is refused.
+    expect(
+      await code(
+        call(env, ADMIN_P, "POST", "/allowlist", {
+          entries: ["bad@acme.com"],
+          sendEmail: "false",
+        }),
+      ),
+    ).toBe("invalid_input");
+  });
+
+  it("a direct email add whose send fails keeps the allowlist entry, reports emailError, and audits beta.email_failed", async () => {
+    const m = mailer(
+      Object.assign(new Error("boom"), { code: "E_SENDER_NOT_VERIFIED" }),
+    );
+    const env = envWith(m);
+    const r = await call(env, ADMIN_P, "POST", "/allowlist", {
+      entries: ["zackbloom@gmail.com"],
+    });
+    expect((r.body as { results: unknown[] }).results).toEqual([
+      {
+        entry: "zackbloom@gmail.com",
+        emailSent: false,
+        emailError: "E_SENDER_NOT_VERIFIED",
+      },
+    ]);
+    expect(await rows("SELECT entry FROM signup_allowlist")).toEqual([
+      { entry: "zackbloom@gmail.com" },
+    ]);
+    expect(await audits("beta.allow_add")).toHaveLength(1);
+    expect(await audits("beta.approve")).toEqual([]);
+    const [f] = await audits("beta.email_failed");
+    expect(f).toMatchObject({ outcome: "error", code: "email_failed" });
+    // Unbound WELCOME_EMAIL also keeps the allowlist entry.
+    const noMail = fakeEnv({ SIGNUPS_ENABLED: "invite" }).env;
+    const r2 = await call(noMail, ADMIN_P, "POST", "/allowlist", {
+      entries: ["other@gmail.com"],
+    });
+    expect((r2.body as { results: unknown[] }).results).toEqual([
+      {
+        entry: "other@gmail.com",
+        emailSent: false,
+        emailError: "email_not_configured",
+      },
+    ]);
+    expect(
+      await rows("SELECT entry FROM signup_allowlist ORDER BY entry"),
+    ).toEqual([{ entry: "other@gmail.com" }, { entry: "zackbloom@gmail.com" }]);
+  });
+
+  it("multiple waitlist rows for the same email send once, and an already-emailed row is never double-emailed", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await wl("s1", "dup@acme.com");
+    await wl("s2", "dup@acme.com", { status: "declined" });
+    await db
+      .prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, emailed_at) VALUES ('s3', 'done@acme.com', NULL, 1000, 'approved', 2000)",
+      )
+      .run();
+    const r = await call(env, ADMIN_P, "POST", "/allowlist", {
+      entries: ["dup@acme.com", "done@acme.com"],
+    });
+    expect((r.body as { results: unknown[] }).results).toEqual([
+      { entry: "dup@acme.com", approved: true, emailSent: true },
+      { entry: "done@acme.com" },
+    ]);
+    expect(m.sent.map((x) => x.to)).toEqual(["dup@acme.com"]);
+    expect(
+      await rows("SELECT sub, status FROM signup_waitlist ORDER BY sub"),
+    ).toEqual([
+      { sub: "s1", status: "approved" },
+      { sub: "s2", status: "approved" },
+      { sub: "s3", status: "approved" },
+    ]);
   });
 
   it("an email failure on add still records the approval and is reported per entry", async () => {
@@ -844,6 +992,329 @@ describe("resend", () => {
     expect(await rows("SELECT emailed_at FROM signup_waitlist")).toEqual([
       { emailed_at: null },
     ]);
+  });
+});
+
+describe("POST /api/v1/beta/resend", () => {
+  it("non-admin principals are forbidden and audited", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await db
+      .prepare("INSERT INTO signup_allowlist VALUES ('a@acme.com','x',1)")
+      .run();
+    const before = (await audits("authz.refused")).length;
+    const nope: Principal[] = [
+      userP("u1", "u1@acme.test"),
+      OIDC_P,
+      { ...ADMIN_P, kind: "system" },
+      tokenP(["installs:read", "installs:write"]),
+    ];
+    for (const p of nope)
+      expect(
+        await code(call(env, p, "POST", "/resend", { email: "a@acme.com" })),
+        p.kind,
+      ).toBe("forbidden");
+    expect((await audits("authz.refused")).length - before).toBe(nope.length);
+    expect(m.sent).toEqual([]);
+  });
+
+  it("over HTTP enforces authn and CSRF, and works with an admin session", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await db
+      .prepare("INSERT INTO signup_allowlist VALUES ('zack@gmail.com','x',1)")
+      .run();
+    const req = (headers: Record<string, string>) =>
+      new Request(`${ADMIN}/api/v1/beta/resend`, {
+        method: "POST",
+        body: JSON.stringify({ email: "zack@gmail.com" }),
+        headers: {
+          "cf-connecting-ip": IP,
+          "content-type": "application/json",
+          origin: ADMIN,
+          ...headers,
+        },
+      }) as unknown as Parameters<typeof worker.fetch>[0];
+
+    expect((await worker.fetch(req({}), env, ctx())).status).toBe(401);
+    const { sid } = await createSession(
+      env,
+      { email: "me@example.com", sub: "123", authAt: Date.now() },
+      Date.now(),
+    );
+    const cookie = `${SESSION_COOKIE}=${sid}`;
+    expect(
+      (await worker.fetch(req({ cookie, "x-csrf-token": "bad" }), env, ctx()))
+        .status,
+    ).toBe(403);
+    const okRes = await worker.fetch(
+      req({ cookie, "x-csrf-token": await csrfToken(env, sid) }),
+      env,
+      ctx(),
+    );
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      email: "zack@gmail.com",
+      emailSent: true,
+    });
+    expect(m.sent.map((x) => x.to)).toEqual(["zack@gmail.com"]);
+  });
+
+  it("resends for directly-allowlisted emails (no waitlist row) and audits beta.resend", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist VALUES ('zackbloom@gmail.com','admin',1)",
+      )
+      .run();
+    const r = await call(env, ADMIN_P, "POST", "/resend", {
+      email: "  ZackBloom@Gmail.com ",
+    });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      email: "zackbloom@gmail.com",
+      emailSent: true,
+    });
+    expect(m.sent.map((x) => x.to)).toEqual(["zackbloom@gmail.com"]);
+    const [a, ...rest] = await audits("beta.resend");
+    expect(rest).toEqual([]);
+    expect(a).toMatchObject({ outcome: "ok", actor_kind: "admin" });
+    expect(JSON.parse(String(a?.detail))).toMatchObject({
+      email: "zackbloom@gmail.com",
+    });
+  });
+
+  it("resends for already-emailed approved waitlist rows and updates emailed_at", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await wl("s1", "maya@acme.com");
+    await call(env, ADMIN_P, "POST", "/waitlist/approve", { subs: ["s1"] });
+    await db
+      .prepare("UPDATE signup_waitlist SET emailed_at = 1234 WHERE sub = 's1'")
+      .run();
+    const r = await call(env, ADMIN_P, "POST", "/resend", {
+      email: "maya@acme.com",
+    });
+    expect(r.body).toEqual({ email: "maya@acme.com", emailSent: true });
+    expect(m.sent.map((x) => x.to)).toEqual(["maya@acme.com", "maya@acme.com"]);
+    const [row] = await rows<{ emailed_at: number }>(
+      "SELECT emailed_at FROM signup_waitlist WHERE sub = 's1'",
+    );
+    expect(row?.emailed_at).toBeGreaterThan(1234);
+    expect(await audits("beta.resend")).toHaveLength(1);
+  });
+
+  it("resends for unsent approved waitlist rows and clears unsent count", async () => {
+    const bad = mailer(Object.assign(new Error("boom"), { code: "E_DOWN" }));
+    await wl("s1", "maya@acme.com");
+    await call(envWith(bad), ADMIN_P, "POST", "/waitlist/approve", {
+      subs: ["s1"],
+    });
+    const m = mailer();
+    const env = envWith(m);
+    expect(
+      ((await call(env, ADMIN_P, "GET", "/stats")).body as { unsent: number })
+        .unsent,
+    ).toBe(1);
+    const r = await call(env, ADMIN_P, "POST", "/resend", {
+      email: "maya@acme.com",
+    });
+    expect(r.body).toEqual({ email: "maya@acme.com", emailSent: true });
+    expect(
+      ((await call(env, ADMIN_P, "GET", "/stats")).body as { unsent: number })
+        .unsent,
+    ).toBe(0);
+    expect(await audits("beta.resend")).toHaveLength(1);
+  });
+
+  it("rejects non-allowlisted emails (404) and domains or invalid input (400) without sending", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await wl("s1", "wait@acme.com");
+    await wl("s2", "dec@acme.com", { status: "declined" });
+    await db
+      .prepare("INSERT INTO signup_allowlist VALUES ('@acme.com','admin',1)")
+      .run();
+
+    for (const email of [
+      "unknown@other.io",
+      "wait@acme.com",
+      "dec@acme.com",
+      "covered@acme.com",
+    ])
+      expect(
+        await code(call(env, ADMIN_P, "POST", "/resend", { email })),
+        email,
+      ).toBe("not_found");
+
+    for (const badBody of [
+      {},
+      { email: "" },
+      { email: "@acme.com" },
+      { email: "not-an-email" },
+      { email: "a@acme.com", extra: true },
+    ])
+      expect(
+        await code(call(env, ADMIN_P, "POST", "/resend", badBody)),
+        JSON.stringify(badBody),
+      ).toBe("invalid_input");
+
+    expect(m.sent).toEqual([]);
+    expect(await audits("beta.resend")).toEqual([]);
+  });
+
+  it("reports send failure cleanly, keeps emailed_at unchanged, and audits beta.resend and beta.email_failed", async () => {
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist VALUES ('maya@acme.com','admin',1)",
+      )
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, emailed_at) VALUES ('s1', 'maya@acme.com', NULL, 1000, 'approved', 5555)",
+      )
+      .run();
+    const failEnv = envWith(
+      mailer(Object.assign(new Error("down"), { code: "E_DOWN" })),
+    );
+    const r = await call(failEnv, ADMIN_P, "POST", "/resend", {
+      email: "maya@acme.com",
+    });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      email: "maya@acme.com",
+      emailSent: false,
+      emailError: "E_DOWN",
+    });
+    expect(
+      await rows("SELECT emailed_at FROM signup_waitlist WHERE sub = 's1'"),
+    ).toEqual([{ emailed_at: 5555 }]);
+    const [ra] = await audits("beta.resend");
+    expect(ra).toMatchObject({ outcome: "error", code: "email_failed" });
+    const [fa] = await audits("beta.email_failed");
+    expect(fa).toMatchObject({ outcome: "error", code: "email_failed" });
+
+    // Unbound WELCOME_EMAIL returns email_not_configured
+    const noMail = fakeEnv({ SIGNUPS_ENABLED: "invite" }).env;
+    const r2 = await call(noMail, ADMIN_P, "POST", "/resend", {
+      email: "maya@acme.com",
+    });
+    expect(r2.body).toEqual({
+      email: "maya@acme.com",
+      emailSent: false,
+      emailError: "email_not_configured",
+    });
+  });
+
+  it("only updates emailed_at on approved waitlist rows, leaving waiting and declined rows untouched", async () => {
+    const m = mailer();
+    const env = envWith(m);
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist VALUES ('mixed@acme.com','admin',1)",
+      )
+      .run();
+    await wl("s-wait", "Mixed@Acme.com");
+    await wl("s-dec", "mixed@acme.com", { status: "declined" });
+    await db
+      .prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, emailed_at) VALUES ('s-app', 'mixed@acme.com', NULL, 1000, 'approved', 1234)",
+      )
+      .run();
+
+    const r = await call(env, ADMIN_P, "POST", "/resend", {
+      email: "mixed@acme.com",
+    });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ email: "mixed@acme.com", emailSent: true });
+    expect(m.sent.map((x) => x.to)).toEqual(["mixed@acme.com"]);
+    const wlRows = await rows<{
+      sub: string;
+      status: string;
+      emailed_at: number | null;
+    }>("SELECT sub, status, emailed_at FROM signup_waitlist ORDER BY sub");
+    expect(wlRows).toEqual([
+      { sub: "s-app", status: "approved", emailed_at: expect.any(Number) },
+      { sub: "s-dec", status: "declined", emailed_at: null },
+      { sub: "s-wait", status: "waiting", emailed_at: null },
+    ]);
+    expect(wlRows[0]?.emailed_at).toBeGreaterThan(1234);
+  });
+
+  it("still returns emailSent: true and falls back to tryAudit when D1 batch fails after sendApproval succeeds", async () => {
+    const m = mailer();
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist VALUES ('zack@gmail.com','admin',1)",
+      )
+      .run();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Case 1: PLATFORM_DB.batch rejects, fallback tryAudit (.run) succeeds.
+      const batchFailDb = {
+        prepare: (sql: string) => db.prepare(sql),
+        batch: async () => {
+          throw new Error("D1 batch failed");
+        },
+      } as unknown as D1Database;
+      const r1 = await call(
+        envWith(m, { PLATFORM_DB: batchFailDb }),
+        ADMIN_P,
+        "POST",
+        "/resend",
+        { email: "zack@gmail.com" },
+      );
+      expect(r1.status).toBe(200);
+      expect(r1.body).toEqual({ email: "zack@gmail.com", emailSent: true });
+      expect(m.sent.map((x) => x.to)).toEqual(["zack@gmail.com"]);
+      expect(errSpy).toHaveBeenCalledWith(
+        "beta resend post-send db update failed",
+        expect.objectContaining({
+          email: "zack@gmail.com",
+          error: "D1 batch failed",
+        }),
+      );
+      const [a] = await audits("beta.resend");
+      expect(a).toMatchObject({ outcome: "ok", actor_kind: "admin" });
+      expect(JSON.parse(String(a?.detail))).toMatchObject({
+        email: "zack@gmail.com",
+      });
+
+      // Case 2: Both PLATFORM_DB.batch and fallback tryAudit fail after SELECT succeeds.
+      let selects = 0;
+      const fullFailDb = {
+        prepare: (sql: string) => {
+          if (sql.startsWith("SELECT entry FROM signup_allowlist")) {
+            selects += 1;
+            return db.prepare(sql);
+          }
+          return {
+            bind: () => ({
+              run: async () => {
+                throw new Error("D1 audit failed");
+              },
+            }),
+          };
+        },
+        batch: async () => {
+          throw new Error("D1 batch down");
+        },
+      } as unknown as D1Database;
+      const r2 = await call(
+        envWith(m, { PLATFORM_DB: fullFailDb }),
+        ADMIN_P,
+        "POST",
+        "/resend",
+        { email: "zack@gmail.com" },
+      );
+      expect(selects).toBe(1);
+      expect(r2.status).toBe(200);
+      expect(r2.body).toEqual({ email: "zack@gmail.com", emailSent: true });
+      expect(m.sent).toHaveLength(2);
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 

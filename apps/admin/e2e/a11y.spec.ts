@@ -77,3 +77,66 @@ for (const path of ROUTES)
         const v = await axeViolations(page);
         expect(v, v.join("\n")).toEqual([]);
       });
+
+for (const theme of ["light", "dark"])
+  for (const w of [1280, 390])
+    test(`axe /beta DoR states ${theme} ${w}`, async ({ page }) => {
+      await open(page, "/beta", theme, w);
+      await page.evaluate(() => {
+        const orig = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.includes("/api/v1/beta/resend")) {
+            const body = JSON.parse(String(init?.body ?? "{}")) as {
+              email?: string;
+            };
+            if (body.email === "grace@hopper.org") {
+              return new Response(
+                JSON.stringify({ email: "grace@hopper.org", emailSent: true }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                error: { code: "rate_limited", message: "Too many requests" },
+              }),
+              {
+                status: 429,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return orig(input, init);
+        };
+      });
+
+      const allowed = page.getByRole("table", { name: "Allowed" });
+      await page.getByLabel("Emails or domains to allow").fill("@acme.co");
+      await expect(
+        page.getByRole("checkbox", { name: "Send invite email" }),
+      ).toBeDisabled();
+
+      const graceRow = allowed.getByRole("row", { name: /grace@hopper\.org/ });
+      await graceRow.getByRole("button", { name: "Resend email" }).click();
+      await expect(graceRow.locator("td.em").getByRole("status")).toHaveText(
+        "Sent",
+      );
+
+      const adaRow = allowed.getByRole("row", { name: /ada@lovelace\.dev/ });
+      await adaRow.getByRole("button", { name: "Resend email" }).click();
+      await expect(adaRow.locator("td.em").getByRole("alert")).toHaveText(
+        "Couldn't send invite email (rate limited). Try again.",
+      );
+
+      await settled(page);
+      const v = await axeViolations(page);
+      expect(v, v.join("\n")).toEqual([]);
+    });

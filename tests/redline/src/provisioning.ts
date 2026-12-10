@@ -39,6 +39,7 @@ export const HOSTED_TOOL_NAMES: readonly string[] = [
   "list_business_requests",
   "list_waitlist",
   "remove_allowed",
+  "resend_beta_email",
 ];
 
 // The red-line provisioning probes (design v7 12.2, P1-P50 but

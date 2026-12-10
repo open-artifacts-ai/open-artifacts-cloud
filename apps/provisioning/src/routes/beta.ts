@@ -17,8 +17,9 @@ import { normEmail } from "../signup/gate.js";
 //   POST   /api/v1/beta/waitlist/approve        { subs: string[] }
 //   POST   /api/v1/beta/waitlist/decline        { sub }
 //   GET    /api/v1/beta/allowlist               newest first
-//   POST   /api/v1/beta/allowlist               { entries: string[] }
+//   POST   /api/v1/beta/allowlist               { entries: string[], sendEmail?: boolean }
 //   DELETE /api/v1/beta/allowlist/:entry
+//   POST   /api/v1/beta/resend                  { email }
 //
 // No write here touches an install, a signup or a signup_accounts row.
 
@@ -32,6 +33,7 @@ export const BETA_ACTIONS = {
   decline: "beta.decline",
   allowAdd: "beta.allow_add",
   allowRemove: "beta.allow_remove",
+  resend: "beta.resend",
   emailFailed: "beta.email_failed",
 } as const;
 
@@ -92,8 +94,12 @@ const ApproveSchema = z
   .strict();
 const DeclineSchema = z.object({ sub: z.string().min(1).max(255) }).strict();
 const AddSchema = z
-  .object({ entries: z.array(z.string().max(320)).min(1).max(MAX_ENTRIES) })
+  .object({
+    entries: z.array(z.string().max(320)).min(1).max(MAX_ENTRIES),
+    sendEmail: z.boolean().optional(),
+  })
   .strict();
+const ResendSchema = z.object({ email: z.string().min(1).max(320) }).strict();
 
 const invalid = (message: string, details?: unknown) =>
   new ApiError("invalid_input", message, details);
@@ -301,6 +307,7 @@ async function approveRow(
   sub: string,
   ip: string | undefined,
   via: Via = {},
+  sendEmail = true,
 ): Promise<ApproveResult> {
   const by = who(p);
   const row = await env.PLATFORM_DB.prepare(
@@ -310,7 +317,7 @@ async function approveRow(
     .first<{ email: string; status: string; emailed_at: number | null }>();
   if (!row) return { sub, result: "not_found" };
   if (row.status === "approved") {
-    if (row.emailed_at !== null)
+    if (row.emailed_at !== null || !sendEmail)
       return { sub, email: row.email, result: "already_approved" };
     // Approved, but the email never went: approving again sends it again.
     const email = normEmail(row.email);
@@ -337,13 +344,19 @@ async function approveRow(
         outcome: "ok",
         ip,
         email,
-        detail: { ...via, sub, previous: row.status },
+        detail: {
+          ...via,
+          sub,
+          previous: row.status,
+          ...(sendEmail ? {} : { sendEmail: false }),
+        },
       },
       true,
     ),
   ]);
   if ((res[1]?.meta.changes ?? 0) !== 1)
     return { sub, email, result: "already_approved" };
+  if (!sendEmail) return { sub, email, result: "approved" };
   // The approval stands whatever the send does.
   const r = await emailApproved(env, p, sub, email, ip, via);
   return r
@@ -443,13 +456,37 @@ FROM signup_allowlist a ORDER BY a.added_at DESC, a.entry ASC LIMIT ?1`,
 
 type AddResult = {
   entry: string;
-  /** An email entry with a waiting or declined waitlist row: approved and emailed. */
+  /** An email entry with a waiting or declined waitlist row: approved (and emailed unless sendEmail is false). */
   approved?: boolean;
+  /** Set when an approval email was attempted (individual emails when sendEmail is true). */
   emailSent?: boolean;
   emailError?: string;
   /** A domain entry: waiting people on it, left waiting. */
   waitingOnDomain?: number;
 };
+
+/** Sends the approval email for a direct allowlist add (no waitlist row). */
+async function sendDirectApproval(
+  env: Env,
+  p: Principal,
+  entry: string,
+  ip: string | undefined,
+  via: Via = {},
+): Promise<{ emailSent: boolean; emailError?: string }> {
+  const sent = await sendApproval(env, entry);
+  if (sent.sent) return { emailSent: true };
+  console.error("beta approval email failed", { entry, error: sent.error });
+  await tryAudit(env, {
+    action: BETA_ACTIONS.emailFailed,
+    actor: p,
+    outcome: "error",
+    code: "email_failed",
+    ip,
+    email: entry,
+    detail: { ...via, entry, error: sent.error },
+  });
+  return { emailSent: false, emailError: sent.error };
+}
 
 export async function add(
   env: Env,
@@ -460,6 +497,7 @@ export async function add(
 ): Promise<Json> {
   const parsed = AddSchema.safeParse(body);
   if (!parsed.success) throw invalid("entries: 1 to 100 emails or @domains");
+  const sendEmail = parsed.data.sendEmail ?? true;
   // Normalize first (the table has no CHECK), then validate every entry, in
   // order. Any bad entry refuses the whole call, naming all of them: nothing
   // is added.
@@ -514,7 +552,11 @@ export async function add(
           actor: p,
           outcome: "ok",
           ip,
-          detail: { ...via, entry: e },
+          detail: {
+            ...via,
+            entry: e,
+            ...(sendEmail ? {} : { sendEmail: false }),
+          },
         },
         true,
       ),
@@ -540,34 +582,131 @@ export async function add(
     }
     // An exact email with a waiting or declined row: approved as Approve
     // does it, the approval email included, its failure handled the same.
-    const subs = (
+    const wlRows = (
       await env.PLATFORM_DB.prepare(
-        "SELECT sub FROM signup_waitlist WHERE email = ?1 AND status <> 'approved' ORDER BY joined_at, sub",
+        "SELECT sub, status, emailed_at FROM signup_waitlist WHERE lower(email) = ?1 ORDER BY joined_at, sub",
       )
         .bind(e)
-        .all<{ sub: string }>()
-    ).results.map((r) => r.sub);
-    const [first, ...rest] = subs;
-    if (first === undefined) {
+        .all<{ sub: string; status: string; emailed_at: number | null }>()
+    ).results;
+    const unapproved = wlRows
+      .filter((r) => r.status !== "approved")
+      .map((r) => r.sub);
+    const [first, ...rest] = unapproved;
+    if (first !== undefined) {
+      const r = await approveRow(env, p, first, ip, via, sendEmail);
+      // A second row for the same address is marked approved without a second email.
+      for (const sub of rest)
+        await env.PLATFORM_DB.prepare(
+          "UPDATE signup_waitlist SET status = 'approved', decided_by = ?2, decided_at = ?3 WHERE sub = ?1 AND status <> 'approved'",
+        )
+          .bind(sub, by, Date.now())
+          .run();
+      results.push({
+        entry: e,
+        approved: r.result === "approved",
+        ...(r.emailSent === undefined ? {} : { emailSent: r.emailSent }),
+        ...(r.emailError ? { emailError: r.emailError } : {}),
+      });
+      continue;
+    }
+    if (!sendEmail) {
       results.push({ entry: e });
       continue;
     }
-    const r = await approveRow(env, p, first, ip, via);
-    // A second row for the same address is marked approved without a second email.
-    for (const sub of rest)
-      await env.PLATFORM_DB.prepare(
-        "UPDATE signup_waitlist SET status = 'approved', decided_by = ?2, decided_at = ?3 WHERE sub = ?1 AND status <> 'approved'",
-      )
-        .bind(sub, by, Date.now())
-        .run();
-    results.push({
-      entry: e,
-      approved: r.result === "approved",
-      ...(r.emailSent === undefined ? {} : { emailSent: r.emailSent }),
-      ...(r.emailError ? { emailError: r.emailError } : {}),
-    });
+    // Already approved on the waitlist: never double-email if emailed_at is set;
+    // if approved but never emailed, retry through approveRow to claim emailed_at.
+    if (wlRows.some((r) => r.emailed_at !== null)) {
+      results.push({ entry: e });
+      continue;
+    }
+    const unsent = wlRows[0];
+    if (unsent) {
+      const r = await approveRow(env, p, unsent.sub, ip, via);
+      results.push({
+        entry: e,
+        approved: r.result === "approved",
+        ...(r.emailSent === undefined ? {} : { emailSent: r.emailSent }),
+        ...(r.emailError ? { emailError: r.emailError } : {}),
+      });
+      continue;
+    }
+    // Direct email allowlist add with no waitlist row: send the approval email
+    // immediately; failure is audited and reported while the allowlist entry stands.
+    const r = await sendDirectApproval(env, p, e, ip, via);
+    results.push({ entry: e, ...r });
   }
   return ok({ added: entries, results });
+}
+
+export async function resend(
+  env: Env,
+  p: Principal,
+  body: unknown,
+  ip: string | undefined,
+  via: Via = {},
+): Promise<Json> {
+  const parsed = ResendSchema.safeParse(body);
+  if (!parsed.success) throw invalid("email is required");
+  const email = normEntry(parsed.data.email);
+  if (email.startsWith("@") || !EMAIL_RE.test(email) || email.length > 320)
+    throw invalid(`"${email}" isn't an email address.`);
+  const allowed = await env.PLATFORM_DB.prepare(
+    "SELECT entry FROM signup_allowlist WHERE entry = ?1",
+  )
+    .bind(email)
+    .first<{ entry: string }>();
+  if (!allowed)
+    throw new ApiError("not_found", `${email} is not on the allow list`);
+  const sent = await sendApproval(env, email);
+  if (sent.sent) {
+    const now = Date.now();
+    const auditEntry: AuditEntry = {
+      action: BETA_ACTIONS.resend,
+      actor: p,
+      outcome: "ok",
+      ip,
+      email,
+      detail: { ...via, email },
+    };
+    try {
+      await env.PLATFORM_DB.batch([
+        env.PLATFORM_DB.prepare(
+          "UPDATE signup_waitlist SET emailed_at = ?2 WHERE lower(email) = ?1 AND status = 'approved'",
+        ).bind(email, now),
+        await auditStatement(env, auditEntry),
+      ]);
+    } catch (err) {
+      console.error("beta resend post-send db update failed", {
+        email,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await tryAudit(env, auditEntry);
+    }
+    return ok({ email, emailSent: true });
+  }
+  console.error("beta approval email failed", { email, error: sent.error });
+  await env.PLATFORM_DB.batch([
+    await auditStatement(env, {
+      action: BETA_ACTIONS.resend,
+      actor: p,
+      outcome: "error",
+      code: "email_failed",
+      ip,
+      email,
+      detail: { ...via, email, error: sent.error },
+    }),
+    await auditStatement(env, {
+      action: BETA_ACTIONS.emailFailed,
+      actor: p,
+      outcome: "error",
+      code: "email_failed",
+      ip,
+      email,
+      detail: { ...via, email, resend: true, error: sent.error },
+    }),
+  ]).catch(() => {});
+  return ok({ email, emailSent: false, emailError: sent.error });
 }
 
 export async function remove(
@@ -642,6 +781,8 @@ export async function betaApi(
     return decline(env, p, await req.body(), ip);
   if (method === "POST" && sub === "/allowlist")
     return add(env, p, await req.body(), ip);
+  if (method === "POST" && sub === "/resend")
+    return resend(env, p, await req.body(), ip);
   const rm = method === "DELETE" ? /^\/allowlist\/([^/]+)$/.exec(sub) : null;
   if (rm?.[1]) return remove(env, p, rm[1], ip);
   throw new ApiError("not_found");
@@ -658,6 +799,7 @@ export const BETA_TOOLS = {
   approve: "approve_waitlist",
   allow: "allow_signup",
   remove: "remove_allowed",
+  resend: "resend_beta_email",
   stats: "beta_stats",
 } as const;
 
@@ -672,6 +814,7 @@ export const AllowInput = AddSchema;
 export const RemoveInput = z
   .object({ entry: z.string().min(1).max(320) })
   .strict();
+export const ResendInput = ResendSchema;
 export const StatsInput = z.object({}).strict();
 
 /** An admin's OAuth grant holding the scope; nothing else over MCP. */

@@ -14,7 +14,9 @@ import {
   ListWaitlistInput,
   listWaitlist,
   RemoveInput,
+  ResendInput,
   remove,
+  resend,
   StatsInput,
   stats,
 } from "./routes/beta.js";
@@ -162,7 +164,7 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
   ),
   betaTool(
     BETA_TOOLS.allow,
-    "Allow people to sign up: emails or @domains (not public mail domains). Same rules as the Beta tab. Audited.",
+    "Allow people to sign up: emails or @domains (not public mail domains). Individual emails are sent the approval email by default (pass sendEmail: false to add without emailing); @domains are never emailed. Same rules as the Beta tab. Audited.",
     AllowInput,
     true,
     (env, p, a, via) => add(env, p, a, undefined, via),
@@ -176,6 +178,17 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
     (env, p, a, via) =>
       remove(env, p, encodeURIComponent(String(a.entry)), undefined, via),
     (b) => `removed ${String(b.removed)}`,
+  ),
+  betaTool(
+    BETA_TOOLS.resend,
+    "Resend the private beta approval email to an email address currently on the allow-list (whether from the waitlist or added directly). Returns email, emailSent and emailError. Audited.",
+    ResendInput,
+    true,
+    (env, p, a, via) => resend(env, p, a, undefined, via),
+    (b) =>
+      b.emailSent
+        ? `emailed ${String(b.email)}`
+        : `failed to email ${String(b.email)}: ${String(b.emailError ?? "send_failed")}`,
   ),
   {
     name: SET_TIER_TOOL,
