@@ -230,6 +230,9 @@ function collectHoistedVars(node: ts.Node, out: Set<string>): void {
     ts.isFunctionExpression(node) ||
     ts.isArrowFunction(node) ||
     ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
     ts.isClassDeclaration(node) ||
     ts.isClassExpression(node)
   ) {
@@ -337,6 +340,8 @@ function parseFile(f: SourceFile): ParsedFile {
       } else if (bindings && ts.isNamespaceImport(bindings)) {
         pf.imports.set(bindings.name.text, { kind: "namespace", spec });
       }
+    } else if (ts.isImportEqualsDeclaration(st) && !st.isTypeOnly) {
+      rootScope.bindings.add(st.name.text);
     }
   }
   for (const st of sf.statements) collectHoistedVars(st, rootScope.bindings);
@@ -1657,12 +1662,21 @@ function execStmt(
     let canSucceed = false;
     let ret: Val | null = null;
     let hasDefault = false;
+    const caseScope: Scope = {
+      parent: scope,
+      fns: new Map(),
+      consts: new Map(),
+      bindings: new Set(),
+    };
+    for (const cl of stmt.caseBlock.clauses) {
+      collectScopeDecls(cl.statements, file, caseScope, false);
+    }
     for (const cl of stmt.caseBlock.clauses) {
       if (ts.isDefaultClause(cl)) hasDefault = true;
       const f = execBlock(
         prog,
         file,
-        scope,
+        caseScope,
         new Map(env),
         cl.statements,
         interactive,
@@ -1821,9 +1835,20 @@ export function interactiveRoutes(
         ts.isFunctionDeclaration(node) ||
         ts.isFunctionExpression(node) ||
         ts.isArrowFunction(node) ||
-        ts.isMethodDeclaration(node)
+        ts.isMethodDeclaration(node) ||
+        ts.isConstructorDeclaration(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node)
       ) {
-        const fnScope: Scope = {
+        if (
+          (ts.isMethodDeclaration(node) ||
+            ts.isGetAccessorDeclaration(node) ||
+            ts.isSetAccessorDeclaration(node)) &&
+          ts.isComputedPropertyName(node.name)
+        ) {
+          walk(node.name.expression, scope, loopVars);
+        }
+        const paramScope: Scope = {
           parent: scope,
           fns: new Map(),
           consts: new Map(),
@@ -1833,19 +1858,29 @@ export function interactiveRoutes(
           (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) &&
           node.name
         ) {
-          fnScope.bindings.add(node.name.text);
+          paramScope.bindings.add(node.name.text);
         }
         for (const p of node.parameters) {
-          collectBindingNames(p.name, fnScope.bindings);
+          collectBindingNames(p.name, paramScope.bindings);
+        }
+        for (const p of node.parameters) {
+          if (p.initializer) walk(p.initializer, paramScope, loopVars);
+          if (!ts.isIdentifier(p.name)) walk(p.name, paramScope, loopVars);
         }
         if (node.body) {
           if (ts.isBlock(node.body)) {
+            const fnScope: Scope = {
+              parent: paramScope,
+              fns: new Map(),
+              consts: new Map(),
+              bindings: new Set(),
+            };
             for (const st of node.body.statements)
               collectHoistedVars(st, fnScope.bindings);
             collectScopeDecls(node.body.statements, file, fnScope, false);
             for (const st of node.body.statements) walk(st, fnScope, loopVars);
           } else {
-            walk(node.body, fnScope, loopVars);
+            walk(node.body, paramScope, loopVars);
           }
         }
         return;
@@ -1863,6 +1898,25 @@ export function interactiveRoutes(
         return;
       }
 
+      if (ts.isCaseBlock(node)) {
+        const caseScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
+        for (const clause of node.clauses) {
+          collectScopeDecls(clause.statements, file, caseScope, false);
+        }
+        for (const clause of node.clauses) {
+          if (ts.isCaseClause(clause)) {
+            walk(clause.expression, caseScope, loopVars);
+          }
+          for (const st of clause.statements) walk(st, caseScope, loopVars);
+        }
+        return;
+      }
+
       if (ts.isCatchClause(node)) {
         const catchScope: Scope = {
           parent: scope,
@@ -1875,6 +1929,9 @@ export function interactiveRoutes(
             node.variableDeclaration.name,
             catchScope.bindings,
           );
+          if (!ts.isIdentifier(node.variableDeclaration.name)) {
+            walk(node.variableDeclaration.name, catchScope, loopVars);
+          }
         }
         collectScopeDecls(node.block.statements, file, catchScope, false);
         for (const st of node.block.statements) walk(st, catchScope, loopVars);
@@ -1901,6 +1958,8 @@ export function interactiveRoutes(
             nextLoopVars = m;
           }
         }
+        walk(node.initializer, forScope, loopVars);
+        walk(node.expression, forScope, loopVars);
         walk(node.statement, forScope, nextLoopVars);
         return;
       }
@@ -1916,9 +1975,23 @@ export function interactiveRoutes(
           node.initializer &&
           ts.isVariableDeclarationList(node.initializer)
         ) {
+          const isConst = (node.initializer.flags & ts.NodeFlags.Const) !== 0;
           for (const d of node.initializer.declarations) {
             collectBindingNames(d.name, forScope.bindings);
+            if (isConst && ts.isIdentifier(d.name) && d.initializer) {
+              const init = unwrapExpr(d.initializer);
+              if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) {
+                forScope.consts.set(d.name.text, init);
+              }
+            }
           }
+        }
+        if (node.initializer) walk(node.initializer, forScope, loopVars);
+        if (ts.isForStatement(node)) {
+          if (node.condition) walk(node.condition, forScope, loopVars);
+          if (node.incrementor) walk(node.incrementor, forScope, loopVars);
+        } else {
+          walk(node.expression, forScope, loopVars);
         }
         walk(node.statement, forScope, loopVars);
         return;

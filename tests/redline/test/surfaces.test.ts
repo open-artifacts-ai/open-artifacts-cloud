@@ -575,6 +575,91 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ]);
   });
 
+  it("tracks switch-case lexical bindings, constructor/setter parameters, and import = require bindings", () => {
+    const files = [
+      {
+        path: "switch-ctor.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "export function inSwitch(app, kind: number) {",
+          "  switch (kind) {",
+          "    case 1:",
+          '      const MCP_PATH = "/switch-local";',
+          "      app.get(MCP_PATH, (c) => c.json({}));",
+          "      break;",
+          "    default:",
+          "      let OTHER_PATH: string;",
+          '      OTHER_PATH = "/dyn";',
+          "      app.post(MCP_PATH, (c) => c.json({}));",
+          "      app.patch(OTHER_PATH, (c) => c.json({}));",
+          "  }",
+          "  app.delete(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export class Registrar {",
+          "  constructor(app, MCP_PATH: string) {",
+          "    app.put(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  set route(MCP_PATH: string) {",
+          "    app.all(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+      {
+        path: "import-equals.ts",
+        src: [
+          'import R = require("./other");',
+          "export function mount(app) {",
+          "  app.get(R.busLinks, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL ?MCP_PATH",
+      "DELETE /mcp",
+      "GET /switch-local",
+      "GET ?R.busLinks",
+      "PATCH ?OTHER_PATH",
+      "POST /switch-local",
+      "PUT ?MCP_PATH",
+    ]);
+  });
+
+  it("discovers routes registered inside parameter default initializers and for-statement initializers", () => {
+    const files = [
+      {
+        path: "initializers.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "export function withParamDefault(",
+          "  app,",
+          '  _ = app.get("/in-param-default", (c) => c.json({})),',
+          '  { x = app.patch("/in-destructured-default", (c) => c.json({})) } = {},',
+          ") {",
+          '  const MCP_PATH = "/body-shadow";',
+          "  app.delete(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function withForInit(app) {",
+          '  for (const _ = app.post("/in-for-decl-init", (c) => c.json({})); false; ) {}',
+          '  for (app.put("/in-for-expr-init", (c) => c.json({})); false; ) {}',
+          '  for (let i = 0; i < 0; app.all("/in-for-inc", (c) => c.json({}))) {}',
+          "  for (const _ = app.get(MCP_PATH, (c) => c.json({})); false; ) {}",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL /in-for-inc",
+      "DELETE /body-shadow",
+      "GET /in-param-default",
+      "GET /mcp",
+      "PATCH /in-destructured-default",
+      "POST /in-for-decl-init",
+      "PUT /in-for-expr-init",
+    ]);
+  });
+
   it("#1137 group B: one live A-at-B smoke per credential kind; the rest are the matrix's", () => {
     expect(smokeGaps(cases)).toEqual([]);
     const by = (l: string) => cases.filter((c) => c.legs === l);

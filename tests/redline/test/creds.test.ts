@@ -477,6 +477,23 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
       }),
       sse("event: message\ndata: \n\n"),
       sse("event: message\ndata: not-json\n\n"),
+      // Unterminated SSE events at EOF (no trailing blank line) must not be dispatched.
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n',
+      ),
+      // Malformed or unexpected JSON events before a valid response must fail closed.
+      sse(
+        'event: message\ndata: {}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0"}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
       json(200, { jsonrpc: "2.0", id: 2, result: { tools: [] } }),
       json(200, { jsonrpc: "1.0", id: 1, result: { tools: [] } }),
       json(200, { jsonrpc: "2.0", id: 1, result: {} }),
@@ -677,5 +694,47 @@ describe("checkPairMcpMemoryTokenIsolation (#3847)", () => {
       NotRefused,
     );
     expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("A throwing still exercises B and surfaces A's error", async () => {
+    const fn = vi.fn(async (t: Target): Promise<McpMemoryIsolationResult> => {
+      if (t === A)
+        throw new NotRefused("rl-a accepted /mcp token at /memory/mcp");
+      return { kind: "isolated" };
+    });
+    await expect(checkPairMcpMemoryTokenIsolation([A, B], fn)).rejects.toThrow(
+      NotRefused,
+    );
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(fn).toHaveBeenNthCalledWith(1, A);
+    expect(fn).toHaveBeenNthCalledWith(2, B);
+  });
+
+  it("both targets throwing exercises both and throws AggregateError with both errors", async () => {
+    const errA = new Error("infra: rl-a timeout");
+    const errB = new NotRefused("rl-b accepted /memory/mcp token at /mcp");
+    const fn = vi.fn(async (t: Target): Promise<McpMemoryIsolationResult> => {
+      throw t === A ? errA : errB;
+    });
+    const caught = await checkPairMcpMemoryTokenIsolation([A, B], fn).catch(
+      (e: unknown) => e,
+    );
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(caught).toBeInstanceOf(AggregateError);
+    const agg = caught as AggregateError;
+    expect(agg.errors).toEqual([errA, errB]);
+    expect(agg.message).not.toMatch(/^infra: /);
+    expect(agg.message).toContain("rl-a timeout");
+    expect(agg.message).toContain("rl-b accepted /memory/mcp token at /mcp");
+
+    // When both failures are infra, preserve the infra: prefix.
+    const infraBoth = await checkPairMcpMemoryTokenIsolation(
+      [A, B],
+      async (t) => {
+        throw new Error(`infra: ${t.name} unreachable`);
+      },
+    ).catch((e: unknown) => e);
+    expect(infraBoth).toBeInstanceOf(AggregateError);
+    expect((infraBoth as AggregateError).message).toMatch(/^infra: /);
   });
 });

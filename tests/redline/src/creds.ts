@@ -460,28 +460,33 @@ function parseSseDataPayloads(body: string): string[] {
   let dataLines: string[] = [];
   const flush = () => {
     if (dataLines.length > 0) {
-      payloads.push(dataLines.join("\n"));
+      const data = dataLines.join("\n");
       dataLines = [];
+      if (data !== "") payloads.push(data);
     }
   };
-  for (const line of body.split(/\r\n|\n|\r/)) {
+  // Per the HTML SSE spec, only complete lines are processed and an event is
+  // dispatched solely on a blank line (never unconditionally flushed at EOF).
+  const lines = body.split(/\r\n|\n|\r/).slice(0, -1);
+  for (const line of lines) {
     if (line === "") {
       flush();
     } else if (line.startsWith(":")) {
       // SSE comment line; ignore.
+    } else if (line === "data") {
+      dataLines.push("");
     } else if (line.startsWith("data:")) {
       const value = line.slice(5);
       dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
     }
   }
-  flush();
   return payloads;
 }
 
 function parseMcpMessages(res: Response, body: string): unknown[] | null {
   const ct = (res.headers.get("content-type") ?? "").toLowerCase();
   if (ct.includes("text/event-stream")) {
-    const payloads = parseSseDataPayloads(body).filter((p) => p.trim() !== "");
+    const payloads = parseSseDataPayloads(body);
     if (payloads.length === 0) return null;
     const msgs: unknown[] = [];
     for (const p of payloads) {
@@ -533,13 +538,30 @@ export async function expectMcpOk(
         `${host.name} ${what} failed: JSON-RPC error response (${describeRes(res, body)})`,
       );
     }
-    if (obj.jsonrpc === "2.0" && obj.id === 1) {
+    if (obj.jsonrpc !== "2.0") {
+      throw new Error(
+        `${host.name} ${what} failed: malformed JSON-RPC message (${describeRes(res, body)})`,
+      );
+    }
+    const isMethodMsg =
+      typeof obj.method === "string" &&
+      obj.method.length > 0 &&
+      !Object.hasOwn(obj, "result");
+    const isOurResponse =
+      obj.id === 1 &&
+      !Object.hasOwn(obj, "method") &&
+      Object.hasOwn(obj, "result");
+    if (isOurResponse) {
       if (match !== null) {
         throw new Error(
           `${host.name} ${what} failed: duplicate JSON-RPC response for id 1 (${describeRes(res, body)})`,
         );
       }
       match = obj;
+    } else if (!isMethodMsg) {
+      throw new Error(
+        `${host.name} ${what} failed: unexpected JSON-RPC message (${describeRes(res, body)})`,
+      );
     }
   }
 
@@ -679,12 +701,33 @@ export async function checkPairMcpMemoryTokenIsolation(
   const isolated: string[] = [];
   const flagOff: string[] = [];
   const belowMin: { name: string; version: string }[] = [];
+  const errors: unknown[] = [];
 
   for (const t of targets) {
-    const r = await check(t);
-    if (r.kind === "isolated") isolated.push(t.name);
-    else if (r.kind === "flag-off") flagOff.push(t.name);
-    else belowMin.push({ name: t.name, version: r.version });
+    try {
+      const r = await check(t);
+      if (r.kind === "isolated") isolated.push(t.name);
+      else if (r.kind === "flag-off") flagOff.push(t.name);
+      else belowMin.push({ name: t.name, version: r.version });
+    } catch (e) {
+      errors.push(e);
+    }
+  }
+
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    const msgs = errors.map((e) =>
+      e instanceof Error ? e.message : String(e),
+    );
+    const allInfra = msgs.every((m) => m.startsWith("infra: "));
+    const prefix = allInfra ? "infra: " : "";
+    const detail = msgs
+      .map((m) => (allInfra ? m.slice("infra: ".length) : m))
+      .join("; ");
+    throw new AggregateError(
+      errors,
+      `${prefix}both targets failed /mcp <-> /memory/mcp isolation: ${detail}`,
+    );
   }
 
   if (isolated.length > 0) {
