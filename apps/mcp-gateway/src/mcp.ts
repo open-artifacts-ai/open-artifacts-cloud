@@ -6,7 +6,7 @@
 // list_workspaces tool answered here. A workspace outside the grant is a 403.
 
 import type { Env } from "./env.js";
-import { allowed, json } from "./http.js";
+import { allowed, json, readBody } from "./http.js";
 import { resourceMetadataUrl } from "./oauth.js";
 import { authenticate, type Grant, type Workspace } from "./store.js";
 import {
@@ -180,6 +180,10 @@ async function rewriteResponse(
   if (!res.ok) return res;
   const type = res.headers.get("content-type") ?? "";
   const headers = new Headers(res.headers);
+  // The body below is read decoded and re-serialized: the upstream's
+  // encoding and length no longer describe it.
+  headers.delete("content-encoding");
+  headers.delete("content-length");
   const map = (m: unknown) => {
     if (
       m &&
@@ -280,9 +284,9 @@ export async function handleMcp(
   if (grant.workspaces.length === 1 || req.method !== "POST")
     return send(def, req.method === "POST" ? req.body : null, null);
 
-  const raw = await req.text();
-  if (new TextEncoder().encode(raw).byteLength > MAX_BODY)
-    return rpcError(413, null, -32600, "request too large");
+  // Capped by Content-Length and by the bytes actually read (chunked bodies too).
+  const raw = await readBody(req, MAX_BODY);
+  if (raw === null) return rpcError(413, null, -32600, "request too large");
   let msg: unknown;
   try {
     msg = JSON.parse(raw);

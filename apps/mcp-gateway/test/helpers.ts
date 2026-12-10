@@ -192,8 +192,9 @@ export async function authorizeCode(
   workspaces: WorkspaceInput[],
   defaultWorkspaceId = workspaces[0].id,
   userId = "user-1",
+  clientMeta?: Record<string, unknown>,
 ) {
-  const { body: client } = await registerClient(env);
+  const { body: client } = await registerClient(env, clientMeta);
   const { verifier, challenge } = await pkce();
   const u = new URL(`${ORIGIN}/oauth/authorize`);
   u.search = new URLSearchParams({

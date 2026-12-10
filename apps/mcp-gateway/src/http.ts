@@ -46,13 +46,36 @@ export async function allowed(
 export const tooMany = () =>
   oauthError("slow_down", "too many requests", 429, { "retry-after": "60" });
 
-/** Reads a body of at most `max` bytes as text, or null past it. */
+/**
+ * Reads a body of at most `max` bytes as text, or null past it. Refuses an
+ * oversized Content-Length up front, and stops reading a body without one
+ * (chunked) as soon as it passes `max`.
+ */
 export async function readBody(
   req: Request,
   max: number,
 ): Promise<string | null> {
   const len = Number(req.headers.get("content-length") ?? "0");
   if (len > max) return null;
-  const buf = await req.arrayBuffer();
-  return buf.byteLength > max ? null : new TextDecoder().decode(buf);
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(n);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
 }

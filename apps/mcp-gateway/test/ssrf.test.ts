@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertPublicResolution,
   customOrigin,
+  dohResolver,
   guardedFetch,
   isBlockedAddress,
   MAX_TIMEOUT_MS,
@@ -43,6 +44,20 @@ describe("validatePublicHttpsUrl", () => {
     expect(customOrigin("https://artifacts.example.com./")).toBe(
       "https://artifacts.example.com",
     );
+  });
+
+  it("allows a DNS name that merely starts with 0x (0x.org), and still blocks hex IPv4", () => {
+    expect(customOrigin("https://0x.org")).toBe("https://0x.org");
+    expect(customOrigin("https://0xproject.example.com")).toBe(
+      "https://0xproject.example.com",
+    );
+    for (const u of [
+      "https://0x7f000001",
+      "https://0x7f.0.0.1",
+      "https://0x7F.0x0.0x0.0x1",
+      "https://0xa9fea9fe", // 169.254.169.254
+    ])
+      expect(reason(() => validatePublicHttpsUrl(u))).toBe("ip_literal");
   });
 
   it.each([
@@ -153,7 +168,144 @@ describe("assertPublicResolution", () => {
   });
 });
 
+describe("dohResolver", () => {
+  const answer = (type: number, data: string) =>
+    Response.json({ Answer: [{ type, data }] });
+
+  it("asks for A and AAAA at once, under the caller's one signal", async () => {
+    const asked: { type: string; signal: AbortSignal }[] = [];
+    let openA!: () => void;
+    const aaaaAsked = new Promise<void>((r) => {
+      openA = r;
+    });
+    const fetcher = (async (u: string, init: RequestInit) => {
+      const type = new URL(u).searchParams.get("type") as string;
+      asked.push({ type, signal: init.signal as AbortSignal });
+      if (type === "A") {
+        // A answers only once AAAA was asked too: a sequential resolver
+        // would never get here.
+        await aaaaAsked;
+        return answer(1, "93.184.215.14");
+      }
+      openA();
+      return answer(28, "2606:2800:21f:cb07:6820:80da:af6b:8b2c");
+    }) as unknown as typeof fetch;
+    const signal = new AbortController().signal;
+    const addrs = await dohResolver(fetcher)("a.example.com", signal);
+    expect(addrs.sort()).toEqual([
+      "2606:2800:21f:cb07:6820:80da:af6b:8b2c",
+      "93.184.215.14",
+    ]);
+    expect(asked.map((a) => a.type).sort()).toEqual(["A", "AAAA"]);
+    for (const a of asked) expect(a.signal).toBe(signal);
+  });
+
+  it("wraps a DoH timeout, network error, HTTP error or bad JSON in an SsrfError", async () => {
+    const cases: [() => Promise<Response>, string][] = [
+      [
+        async () => {
+          throw new DOMException("The operation timed out.", "TimeoutError");
+        },
+        "timeout",
+      ],
+      [
+        async () => {
+          throw new DOMException("aborted", "AbortError");
+        },
+        "timeout",
+      ],
+      [
+        async () => {
+          throw new TypeError("Network connection lost.");
+        },
+        "unresolved",
+      ],
+      [async () => new Response("busy", { status: 503 }), "unresolved"],
+      [async () => new Response("<html>"), "unresolved"],
+    ];
+    for (const [impl, why] of cases)
+      expect(
+        await reasonAsync(
+          dohResolver(impl as unknown as typeof fetch)("a.example.com"),
+        ),
+      ).toBe(why);
+  });
+});
+
 describe("guardedFetch", () => {
+  it("DNS and the fetch share one deadline: the same signal, no second timer", async () => {
+    let dnsSignal: AbortSignal | undefined;
+    let fetchSignal: AbortSignal | undefined;
+    const fetcher = (async (_u: string, init: RequestInit) => {
+      fetchSignal = init.signal as AbortSignal;
+      return new Response("ok");
+    }) as unknown as typeof fetch;
+    await guardedFetch(
+      "https://a.example.com/x",
+      {},
+      {
+        fetcher,
+        resolve: async (_h, signal) => {
+          dnsSignal = signal;
+          return ["93.184.215.14"];
+        },
+      },
+    );
+    expect(dnsSignal).toBeInstanceOf(AbortSignal);
+    expect(fetchSignal).toBe(dnsSignal);
+  });
+
+  it("a DoH failure is an SsrfError (timeout or unresolved) and never reaches the upstream", async () => {
+    const seen: string[] = [];
+    const dohTimesOut = (async (u: string) => {
+      seen.push(new URL(u).host);
+      if (new URL(u).host === "cloudflare-dns.com")
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      return new Response("upstream");
+    }) as unknown as typeof fetch;
+    expect(
+      await reasonAsync(
+        guardedFetch("https://a.example.com/", {}, { fetcher: dohTimesOut }),
+      ),
+    ).toBe("timeout");
+    const dohDown = (async (u: string) => {
+      seen.push(new URL(u).host);
+      if (new URL(u).host === "cloudflare-dns.com")
+        throw new TypeError("Network connection lost.");
+      return new Response("upstream");
+    }) as unknown as typeof fetch;
+    expect(
+      await reasonAsync(
+        guardedFetch("https://a.example.com/", {}, { fetcher: dohDown }),
+      ),
+    ).toBe("unresolved");
+    expect(seen.every((h) => h === "cloudflare-dns.com")).toBe(true);
+  });
+
+  it("gives up at the deadline even when the resolver ignores it", async () => {
+    const ctrl = new AbortController();
+    let called = 0;
+    const fetcher = (async () => {
+      called++;
+      return new Response("x");
+    }) as unknown as typeof fetch;
+    const p = guardedFetch(
+      "https://a.example.com/",
+      {},
+      {
+        fetcher,
+        signal: ctrl.signal,
+        resolve: () => {
+          // The budget runs out while DNS hangs forever.
+          ctrl.abort(new DOMException("deadline", "TimeoutError"));
+          return new Promise<string[]>(() => {});
+        },
+      },
+    );
+    expect(await reasonAsync(p)).toBe("timeout");
+    expect(called).toBe(0);
+  });
+
   it("never follows redirects, and asks fetch not to", async () => {
     const seen: RequestInit[] = [];
     const fetcher = (async (_u: string, init: RequestInit) => {
@@ -330,6 +482,65 @@ describe("verifyUpstreamResource", () => {
         }),
       ),
     ).toBe("upstream");
+  });
+
+  it.each([
+    ["userinfo", "https://u:p@artifacts.example.com/mcp"],
+    ["a username only", "https://u@artifacts.example.com/mcp"],
+    ["http", "http://artifacts.example.com/mcp"],
+  ])(
+    "refuses a same-origin metadata resource with %s",
+    async (_n, resource) => {
+      const fetcher = serve({
+        "https://artifacts.example.com/.well-known/oauth-protected-resource/mcp":
+          meta({
+            resource,
+            authorization_servers: ["https://artifacts.example.com"],
+          }),
+      });
+      expect(
+        await reasonAsync(
+          verifyUpstreamResource("https://artifacts.example.com", {
+            fetcher,
+            resolve: publicDns,
+          }),
+        ),
+      ).toBe("upstream");
+    },
+  );
+
+  it("both metadata paths (and their DNS) share one deadline", async () => {
+    const ctrl = new AbortController();
+    const seen: string[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const fetcher = (async (u: string, init: RequestInit) => {
+      seen.push(u);
+      signals.push(init.signal ?? undefined);
+      // The first path spends the whole budget, then 404s.
+      ctrl.abort(new DOMException("deadline", "TimeoutError"));
+      return new Response("nope", { status: 404 });
+    }) as unknown as typeof fetch;
+    let resolves = 0;
+    expect(
+      await reasonAsync(
+        verifyUpstreamResource("https://artifacts.example.com", {
+          fetcher,
+          signal: ctrl.signal,
+          resolve: async (_h, signal) => {
+            resolves++;
+            signals.push(signal);
+            return ["93.184.215.14"];
+          },
+        }),
+      ),
+    ).toBe("timeout");
+    // DNS and fetch of the first hop used one signal; the second hop never ran.
+    expect(signals).toHaveLength(2);
+    expect(signals[1]).toBe(signals[0]);
+    expect(resolves).toBe(1);
+    expect(seen).toEqual([
+      "https://artifacts.example.com/.well-known/oauth-protected-resource/mcp",
+    ]);
   });
 
   it("refuses a host that is not an MCP resource, a redirecting one and an oversized body", async () => {

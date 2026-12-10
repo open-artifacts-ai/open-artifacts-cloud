@@ -198,12 +198,9 @@ export function validatePublicHttpsUrl(input: string): URL {
   // URL drops :443 for https, so any port left is a non-default one.
   if (u.port !== "") throw new SsrfError("port", "only the default https port");
   const host = u.hostname.toLowerCase().replace(/\.$/, "");
-  if (
-    host.startsWith("[") ||
-    parseIPv4(host) ||
-    /^[0-9.]+$/.test(host) ||
-    /^0x/i.test(host)
-  )
+  // WHATWG URL already canonicalizes hex, octal and short IPv4 forms
+  // (0x7f000001, 0177.0.0.1, 127.1) to dotted quads, so parseIPv4 sees them.
+  if (host.startsWith("[") || parseIPv4(host) || /^[0-9.]+$/.test(host))
     throw new SsrfError("ip_literal", "use a DNS name, not an IP address");
   const labels = host.split(".");
   if (labels.length < 2 || !labels.every((l) => LABEL.test(l)))
@@ -226,42 +223,93 @@ export function customOrigin(input: string): string {
 
 // --- DNS ---------------------------------------------------------------------
 
-export type Resolver = (host: string) => Promise<string[]>;
+/** Resolves a host's A and AAAA answers; `signal` is the caller's whole budget. */
+export type Resolver = (
+  host: string,
+  signal?: AbortSignal,
+) => Promise<string[]>;
+
+const isAbort = (e: unknown) => {
+  const name = (e as { name?: unknown } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+};
+
+/** Any failure as an SsrfError: an abort is a timeout, the rest `fallback`. */
+function asSsrfError(
+  e: unknown,
+  fallback: "unresolved" | "upstream",
+  message: string,
+): SsrfError {
+  if (e instanceof SsrfError) return e;
+  if (isAbort(e)) return new SsrfError("timeout", "timed out");
+  return new SsrfError(fallback, message);
+}
+
+/** Settles with `p`, or rejects with a timeout as soon as `signal` aborts. */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted)
+    return Promise.reject(new SsrfError("timeout", "timed out"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new SsrfError("timeout", "timed out"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(resolve, reject).finally(() =>
+      signal.removeEventListener("abort", onAbort),
+    );
+  });
+}
 
 /**
- * Resolves A and AAAA over DNS-over-HTTPS (Cloudflare's resolver). Workers
- * cannot resolve before fetch, so the guard checks the answers itself; a
- * rebinding race is further limited by Cloudflare's egress never reaching
- * private networks.
+ * Resolves A and AAAA over DNS-over-HTTPS (Cloudflare's resolver), both at
+ * once, within the caller's budget. Workers cannot resolve before fetch, so
+ * the guard checks the answers itself; a rebinding race is further limited by
+ * Cloudflare's egress never reaching private networks. Every failure is an
+ * SsrfError ("timeout" or "unresolved").
  */
 export function dohResolver(fetcher: typeof fetch = fetch): Resolver {
-  return async (host) => {
-    const out: string[] = [];
-    for (const type of ["A", "AAAA"]) {
-      const r = await fetcher(
-        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`,
-        {
-          headers: { accept: "application/dns-json" },
-          signal: AbortSignal.timeout(3_000),
-        },
-      );
-      if (!r.ok) throw new SsrfError("unresolved", "DNS lookup failed");
-      const j = (await r.json()) as {
-        Answer?: { type: number; data: string }[];
-      };
-      for (const a of j.Answer ?? [])
-        if (a.type === 1 || a.type === 28) out.push(a.data);
-    }
-    return out;
+  return async (host, signal = AbortSignal.timeout(MAX_TIMEOUT_MS)) => {
+    const query = async (type: "A" | "AAAA") => {
+      try {
+        const r = await fetcher(
+          `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`,
+          { headers: { accept: "application/dns-json" }, signal },
+        );
+        if (!r.ok) {
+          await r.body?.cancel();
+          throw new SsrfError("unresolved", "DNS lookup failed");
+        }
+        const j = (await r.json()) as {
+          Answer?: { type: number; data: string }[];
+        };
+        return (j.Answer ?? [])
+          .filter((a) => a.type === 1 || a.type === 28)
+          .map((a) => a.data);
+      } catch (e) {
+        throw asSsrfError(e, "unresolved", "DNS lookup failed");
+      }
+    };
+    const [a, aaaa] = await Promise.all([query("A"), query("AAAA")]);
+    return [...a, ...aaaa];
   };
 }
 
-/** Throws unless the host resolves, and every address is public. */
+/**
+ * Throws unless the host resolves, and every address is public. With a
+ * signal, gives up (SsrfError "timeout") the moment it aborts, even when the
+ * resolver ignores it.
+ */
 export async function assertPublicResolution(
   host: string,
   resolve: Resolver,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const addrs = await resolve(host);
+  if (signal?.aborted) throw new SsrfError("timeout", "timed out");
+  let addrs: string[];
+  try {
+    const p = resolve(host, signal);
+    addrs = await (signal ? untilAborted(p, signal) : p);
+  } catch (e) {
+    throw asSsrfError(e, "unresolved", "DNS lookup failed");
+  }
   if (addrs.length === 0)
     throw new SsrfError("unresolved", "host does not resolve");
   for (const a of addrs)
@@ -279,12 +327,24 @@ export interface GuardOptions {
   resolve?: Resolver;
   /** Clamped to MAX_TIMEOUT_MS. */
   timeoutMs?: number;
+  /** An outer budget (e.g. several hops sharing one deadline). */
+  signal?: AbortSignal;
+}
+
+const budgetMs = (opts: GuardOptions) =>
+  Math.min(Math.max(1, opts.timeoutMs ?? MAX_TIMEOUT_MS), MAX_TIMEOUT_MS);
+
+/** One deadline for a whole operation: at most MAX_TIMEOUT_MS, within opts.signal. */
+function budgetSignal(opts: GuardOptions): AbortSignal {
+  const own = AbortSignal.timeout(budgetMs(opts));
+  return opts.signal ? AbortSignal.any([opts.signal, own]) : own;
 }
 
 /**
  * fetch() for a user-supplied URL. Validates the URL, checks DNS, never
  * follows a redirect (a 3xx is an error, so a redirect cannot escape the
- * guard), and aborts at the timeout budget.
+ * guard). DNS and the fetch share one deadline of at most MAX_TIMEOUT_MS: the
+ * fetch gets only what DNS left of it.
  */
 export async function guardedFetch(
   url: string,
@@ -293,28 +353,23 @@ export async function guardedFetch(
 ): Promise<Response> {
   const u = validatePublicHttpsUrl(url);
   const fetcher = opts.fetcher ?? fetch;
+  const signal = budgetSignal(opts);
   await assertPublicResolution(
     u.hostname,
     opts.resolve ?? dohResolver(fetcher),
+    signal,
   );
-  const ms = Math.min(
-    Math.max(1, opts.timeoutMs ?? MAX_TIMEOUT_MS),
-    MAX_TIMEOUT_MS,
-  );
+  if (signal.aborted) throw new SsrfError("timeout", "upstream timed out");
   let res: Response;
   try {
     res = await fetcher(u.toString(), {
       ...init,
       // workerd supports "manual" (not "error"): any 3xx below is refused.
       redirect: "manual",
-      signal: AbortSignal.timeout(ms),
+      signal,
     });
   } catch (e) {
-    if (
-      e instanceof Error &&
-      (e.name === "TimeoutError" || e.name === "AbortError")
-    )
-      throw new SsrfError("timeout", "upstream timed out");
+    if (isAbort(e)) throw new SsrfError("timeout", "upstream timed out");
     throw new SsrfError("upstream", "upstream unreachable");
   }
   if (res.status >= 300 && res.status < 400) {
@@ -371,6 +426,8 @@ export async function verifyUpstreamResource(
   opts: GuardOptions = {},
 ): Promise<UpstreamResource> {
   const origin = customOrigin(input);
+  // Both metadata paths (and their DNS) share one MAX_TIMEOUT_MS budget.
+  const hop: GuardOptions = { ...opts, signal: budgetSignal(opts) };
   let last: SsrfError | null = null;
   for (const path of [
     "/.well-known/oauth-protected-resource/mcp",
@@ -379,7 +436,7 @@ export async function verifyUpstreamResource(
     const res = await guardedFetch(
       `${origin}${path}`,
       { headers: { accept: "application/json" } },
-      opts,
+      hop,
     );
     if (res.status === 404) {
       await res.body?.cancel();
@@ -397,8 +454,8 @@ export async function verifyUpstreamResource(
     try {
       meta = JSON.parse(await readCapped(res, 64 * 1024));
     } catch (e) {
-      if (e instanceof SsrfError) throw e;
-      throw new SsrfError(
+      throw asSsrfError(
+        e,
         "upstream",
         "protected-resource metadata is not JSON",
       );
@@ -407,9 +464,13 @@ export async function verifyUpstreamResource(
       throw new SsrfError("upstream", "metadata has no resource");
     let resourceOrigin: string;
     try {
-      resourceOrigin = new URL(meta.resource).origin;
+      // The same rules as the workspace URL: https, public name, no userinfo.
+      resourceOrigin = validatePublicHttpsUrl(meta.resource).origin;
     } catch {
-      throw new SsrfError("upstream", "metadata resource is not a URL");
+      throw new SsrfError(
+        "upstream",
+        "metadata resource is not a public https URL",
+      );
     }
     if (resourceOrigin !== origin)
       throw new SsrfError("upstream", "metadata resource is on another origin");

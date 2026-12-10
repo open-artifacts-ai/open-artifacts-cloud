@@ -590,6 +590,65 @@ describe("two or more authorized workspaces", () => {
     expect(d.calls).toHaveLength(0);
   });
 
+  it("a rewritten tools/list drops the upstream's content-encoding and content-length", async () => {
+    for (const type of ["application/json", "text/event-stream"]) {
+      const d = fakeDispatcher((c) => {
+        const msg = JSON.parse(c.body);
+        const payload = JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { tools: UPSTREAM_TOOLS },
+        });
+        const body =
+          type === "application/json" ? payload : `data: ${payload}\n\n`;
+        return new Response(body, {
+          headers: {
+            "content-type": type,
+            "content-encoding": "gzip",
+            "content-length": "17",
+          },
+        });
+      });
+      const env = makeEnv({ DISPATCHER: d.ns });
+      const t = await tokensFor(env, three());
+      const res = await call(env, mcpPost(t.access_token, toolsList(3)));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-encoding")).toBeNull();
+      expect(res.headers.get("content-length")).toBeNull();
+      expect(res.headers.get("content-type")).toBe(type);
+      const text = await res.text();
+      expect(text).toContain('"list_workspaces"');
+    }
+  });
+
+  it("caps a chunked body with no Content-Length at 4 MiB, without reading the rest", async () => {
+    const d = fakeDispatcher(upstream);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, three());
+    const MiB = new Uint8Array(1024 * 1024).fill(0x20); // spaces: valid JSON padding
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        pulls++;
+        ctrl.enqueue(MiB); // endless: only a cap ends this read
+      },
+    });
+    const req = new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${t.access_token}`,
+      },
+      body,
+    });
+    expect(req.headers.get("content-length")).toBeNull();
+    const res = await call(env, req);
+    expect(res.status).toBe(413);
+    expect(pulls).toBeLessThan(10);
+    expect(d.calls).toHaveLength(0);
+  });
+
   it("refuses JSON-RPC batches and unparsable bodies", async () => {
     const env = makeEnv({ DISPATCHER: fakeDispatcher(upstream).ns });
     const t = await tokensFor(env, three());

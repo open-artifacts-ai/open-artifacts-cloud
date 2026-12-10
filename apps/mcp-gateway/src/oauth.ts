@@ -31,6 +31,7 @@ import {
   redeemCode,
   revokeToken,
   rotateRefresh,
+  type TokenPair,
   type WorkspaceInput,
 } from "./store.js";
 
@@ -189,6 +190,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
 
   const c = await createClient(env.GATEWAY_DB, {
     redirectUris: uris as string[],
+    grantTypes: [...new Set(grantTypes as string[])],
     authMethod,
     clientName: name as string | undefined,
   });
@@ -200,7 +202,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
         ? { client_secret: c.clientSecret, client_secret_expires_at: 0 }
         : {}),
       redirect_uris: uris,
-      grant_types: grantTypes,
+      grant_types: c.grantTypes,
       response_types: ["code"],
       token_endpoint_auth_method: authMethod,
       ...(name ? { client_name: name } : {}),
@@ -243,10 +245,16 @@ async function authenticateClient(
     }
     const i = decoded.indexOf(":");
     if (i < 0) return { error: invalidClient() };
-    const bid = decodeURIComponent(decoded.slice(0, i));
+    let bid: string;
+    try {
+      // RFC 6749 section 2.3.1: both halves are form-urlencoded.
+      bid = decodeURIComponent(decoded.slice(0, i));
+      secret = decodeURIComponent(decoded.slice(i + 1));
+    } catch {
+      return { error: invalidClient() }; // malformed percent-encoding
+    }
     if (id && id !== bid) return { error: invalidClient() };
     id = bid;
-    secret = decodeURIComponent(decoded.slice(i + 1));
     method = "client_secret_basic";
   }
   if (!id || id.length > 64) return { error: invalidClient() };
@@ -281,6 +289,17 @@ async function readForm(req: Request): Promise<URLSearchParams | Response> {
   return form;
 }
 
+/**
+ * Rate limits /oauth/token and /oauth/revoke: first by caller IP, before any
+ * client is authenticated (a form client_id is untrusted, so keying on it
+ * would let a caller dodge the limit or spend another client's quota), then
+ * by the authenticated client.
+ */
+const limitByIp = async (req: Request, env: Env) =>
+  allowed(env.RL_GW_TOKEN, `token:ip:${clientIp(req)}`);
+const limitByClient = async (client: Client, env: Env) =>
+  allowed(env.RL_GW_TOKEN, `token:client:${client.clientId}`);
+
 /** True when a client-supplied resource names this gateway's /mcp. */
 const sameResource = (env: Env, r: string) =>
   r.replace(/\/+$/, "") === resourceUrl(env);
@@ -290,16 +309,24 @@ const sameResource = (env: Env, r: string) =>
 export async function token(req: Request, env: Env): Promise<Response> {
   const form = await readForm(req);
   if (form instanceof Response) return form;
-  const rlKey = `token:${form.get("client_id") ?? clientIp(req)}`;
-  if (!(await allowed(env.RL_GW_TOKEN, rlKey))) return tooMany();
+  if (!(await limitByIp(req, env))) return tooMany();
   const auth = await authenticateClient(req, form, env);
   if ("error" in auth) return auth.error;
   const { client } = auth;
+  if (!(await limitByClient(client, env))) return tooMany();
   const resource = form.get("resource");
   if (resource !== null && !sameResource(env, resource))
     return oauthError("invalid_target", "resource is not this gateway's /mcp");
 
   const grantType = form.get("grant_type");
+  if (
+    (grantType === "authorization_code" || grantType === "refresh_token") &&
+    !client.grantTypes.includes(grantType)
+  )
+    return oauthError(
+      "unauthorized_client",
+      `client is not registered for ${grantType}`,
+    );
   if (grantType === "authorization_code") {
     const code = form.get("code");
     const verifier = form.get("code_verifier");
@@ -321,7 +348,9 @@ export async function token(req: Request, env: Env): Promise<Response> {
       return oauthError("invalid_grant", "redirect_uri does not match");
     if (!(await verifyPkceS256(verifier, c.codeChallenge)))
       return oauthError("invalid_grant", "PKCE verification failed");
-    const t = await issueTokens(env.GATEWAY_DB, c.grantId, client.clientId);
+    const t = await issueTokens(env.GATEWAY_DB, c.grantId, client.clientId, {
+      refresh: client.grantTypes.includes("refresh_token"),
+    });
     return tokenResponse(t);
   }
   if (grantType === "refresh_token") {
@@ -341,16 +370,12 @@ export async function token(req: Request, env: Env): Promise<Response> {
   );
 }
 
-const tokenResponse = (t: {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-}) =>
+const tokenResponse = (t: TokenPair) =>
   json({
     access_token: t.accessToken,
     token_type: "Bearer",
     expires_in: t.expiresIn,
-    refresh_token: t.refreshToken,
+    ...(t.refreshToken ? { refresh_token: t.refreshToken } : {}),
   });
 
 // --- Revocation (RFC 7009) ---------------------------------------------------
@@ -358,10 +383,10 @@ const tokenResponse = (t: {
 export async function revoke(req: Request, env: Env): Promise<Response> {
   const form = await readForm(req);
   if (form instanceof Response) return form;
-  const rlKey = `token:${form.get("client_id") ?? clientIp(req)}`;
-  if (!(await allowed(env.RL_GW_TOKEN, rlKey))) return tooMany();
+  if (!(await limitByIp(req, env))) return tooMany();
   const auth = await authenticateClient(req, form, env);
   if ("error" in auth) return auth.error;
+  if (!(await limitByClient(auth.client, env))) return tooMany();
   const t = form.get("token");
   if (!t) return oauthError("invalid_request", "token is required");
   const hint = form.get("token_type_hint");

@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
     CHECK (token_endpoint_auth_method IN ('none', 'client_secret_post', 'client_secret_basic')),
   -- JSON array of exact redirect URIs.
   redirect_uris TEXT NOT NULL,
+  -- JSON array of RFC 7591 grant_types: authorization_code, optionally
+  -- refresh_token. The token endpoint refuses a grant the client lacks.
+  grant_types TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
   client_name TEXT,
   created_at INTEGER NOT NULL
 );

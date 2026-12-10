@@ -14,12 +14,19 @@ export const CODE_PREFIX = "oagw_ac_";
 export const SECRET_PREFIX = "oagw_cs_";
 
 export type AuthMethod = "none" | "client_secret_post" | "client_secret_basic";
+export type GrantType = "authorization_code" | "refresh_token";
+export const DEFAULT_GRANT_TYPES: GrantType[] = [
+  "authorization_code",
+  "refresh_token",
+];
 
 export interface Client {
   clientId: string;
   secretHash: string | null;
   authMethod: AuthMethod;
   redirectUris: string[];
+  /** RFC 7591 grant_types as registered; the token endpoint enforces them. */
+  grantTypes: string[];
   clientName: string | null;
 }
 
@@ -55,26 +62,38 @@ const aad = (grantId: string, workspaceId: string) =>
 
 export async function createClient(
   db: D1Database,
-  c: { redirectUris: string[]; authMethod: AuthMethod; clientName?: string },
-): Promise<{ clientId: string; clientSecret?: string; createdAt: number }> {
+  c: {
+    redirectUris: string[];
+    grantTypes?: string[];
+    authMethod: AuthMethod;
+    clientName?: string;
+  },
+): Promise<{
+  clientId: string;
+  clientSecret?: string;
+  grantTypes: string[];
+  createdAt: number;
+}> {
+  const grantTypes = c.grantTypes ?? DEFAULT_GRANT_TYPES;
   const clientId = randomId("oagw_c_");
   const clientSecret =
     c.authMethod === "none" ? undefined : randomToken(SECRET_PREFIX);
   const createdAt = now();
   await db
     .prepare(
-      "INSERT INTO oauth_clients (client_id, secret_hash, token_endpoint_auth_method, redirect_uris, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO oauth_clients (client_id, secret_hash, token_endpoint_auth_method, redirect_uris, grant_types, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(
       clientId,
       clientSecret ? await sha256Hex(clientSecret) : null,
       c.authMethod,
       JSON.stringify(c.redirectUris),
+      JSON.stringify(grantTypes),
       c.clientName ?? null,
       createdAt,
     )
     .run();
-  return { clientId, clientSecret, createdAt };
+  return { clientId, clientSecret, grantTypes, createdAt };
 }
 
 export async function getClient(
@@ -83,7 +102,7 @@ export async function getClient(
 ): Promise<Client | null> {
   const r = await db
     .prepare(
-      "SELECT client_id, secret_hash, token_endpoint_auth_method, redirect_uris, client_name FROM oauth_clients WHERE client_id = ?",
+      "SELECT client_id, secret_hash, token_endpoint_auth_method, redirect_uris, grant_types, client_name FROM oauth_clients WHERE client_id = ?",
     )
     .bind(clientId)
     .first<{
@@ -91,6 +110,7 @@ export async function getClient(
       secret_hash: string | null;
       token_endpoint_auth_method: AuthMethod;
       redirect_uris: string;
+      grant_types: string;
       client_name: string | null;
     }>();
   if (!r) return null;
@@ -99,6 +119,7 @@ export async function getClient(
     secretHash: r.secret_hash,
     authMethod: r.token_endpoint_auth_method,
     redirectUris: JSON.parse(r.redirect_uris),
+    grantTypes: JSON.parse(r.grant_types),
     clientName: r.client_name,
   };
 }
@@ -329,7 +350,8 @@ export async function redeemCode(
 
 export interface TokenPair {
   accessToken: string;
-  refreshToken: string;
+  /** Absent for a client not registered for the refresh_token grant. */
+  refreshToken?: string;
   expiresIn: number;
 }
 
@@ -337,14 +359,16 @@ export async function issueTokens(
   db: D1Database,
   grantId: string,
   clientId: string,
+  opts: { refresh?: boolean } = {},
 ): Promise<TokenPair> {
   const accessToken = randomToken(ACCESS_PREFIX);
-  const refreshToken = randomToken(REFRESH_PREFIX);
+  const refreshToken =
+    opts.refresh === false ? undefined : randomToken(REFRESH_PREFIX);
   const t = now();
   const ins = db.prepare(
     "INSERT INTO tokens (token_hash, kind, grant_id, client_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
   );
-  await db.batch([
+  const rows = [
     ins.bind(
       await sha256Hex(accessToken),
       "access",
@@ -353,15 +377,19 @@ export async function issueTokens(
       t + ACCESS_TTL_S * 1000,
       t,
     ),
-    ins.bind(
-      await sha256Hex(refreshToken),
-      "refresh",
-      grantId,
-      clientId,
-      t + REFRESH_TTL_S * 1000,
-      t,
-    ),
-  ]);
+  ];
+  if (refreshToken)
+    rows.push(
+      ins.bind(
+        await sha256Hex(refreshToken),
+        "refresh",
+        grantId,
+        clientId,
+        t + REFRESH_TTL_S * 1000,
+        t,
+      ),
+    );
+  await db.batch(rows);
   return { accessToken, refreshToken, expiresIn: ACCESS_TTL_S };
 }
 

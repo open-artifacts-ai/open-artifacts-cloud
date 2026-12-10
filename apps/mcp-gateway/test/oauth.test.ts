@@ -163,6 +163,30 @@ describe("dynamic client registration (RFC 7591)", () => {
     expect(row?.secret_hash).toBe(await sha256Hex(body.client_secret));
   });
 
+  it("persists grant_types: the default pair, or authorization_code alone", async () => {
+    const { body: both } = await registerClient(env);
+    const { res, body: codeOnly } = await registerClient(env, {
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code"],
+    });
+    expect(res.status).toBe(201);
+    expect(codeOnly.grant_types).toEqual(["authorization_code"]);
+    const row = (id: string) =>
+      env.GATEWAY_DB.prepare(
+        "SELECT grant_types FROM oauth_clients WHERE client_id = ?",
+      )
+        .bind(id)
+        .first<{ grant_types: string }>();
+    expect(JSON.parse((await row(both.client_id))?.grant_types ?? "")).toEqual([
+      "authorization_code",
+      "refresh_token",
+    ]);
+    expect(
+      JSON.parse((await row(codeOnly.client_id))?.grant_types ?? ""),
+    ).toEqual(["authorization_code"]);
+  });
+
   it.each([
     ["no redirect_uris", {}],
     ["empty redirect_uris", { redirect_uris: [] }],
@@ -576,7 +600,7 @@ describe("token endpoint: authorization_code + PKCE S256", () => {
     expect(basic.status).toBe(401);
   });
 
-  it("is rate limited per client", async () => {
+  it("is rate limited by caller IP before client auth: an untrusted client_id never picks the key", async () => {
     const keys: string[] = [];
     const limited = makeEnv({
       RL_GW_TOKEN: {
@@ -586,16 +610,141 @@ describe("token endpoint: authorization_code + PKCE S256", () => {
         },
       } as RateLimit,
     });
-    const res = await call(
+    for (const clientId of ["oagw_c_x", "oagw_c_random1", "oagw_c_random2"]) {
+      const res = await call(
+        limited,
+        form(
+          "/oauth/token",
+          {
+            grant_type: "refresh_token",
+            refresh_token: "x",
+            client_id: clientId,
+          },
+          { "cf-connecting-ip": "203.0.113.9" },
+        ),
+      );
+      expect(res.status).toBe(429);
+    }
+    // A fresh client_id per request does not dodge the limit: one IP key.
+    expect(keys).toEqual([
+      "token:ip:203.0.113.9",
+      "token:ip:203.0.113.9",
+      "token:ip:203.0.113.9",
+    ]);
+    keys.length = 0;
+    const rv = await call(
       limited,
-      form("/oauth/token", {
-        grant_type: "refresh_token",
-        refresh_token: "x",
-        client_id: "oagw_c_x",
-      }),
+      form(
+        "/oauth/revoke",
+        { token: "x", client_id: "oagw_c_x" },
+        { "cf-connecting-ip": "203.0.113.9" },
+      ),
     );
-    expect(res.status).toBe(429);
-    expect(keys).toEqual(["token:oagw_c_x"]);
+    expect(rv.status).toBe(429);
+    expect(keys).toEqual(["token:ip:203.0.113.9"]);
+  });
+
+  it("spends a client's own quota only after it authenticates, so naming its client_id cannot exhaust it", async () => {
+    const { body: victim } = await registerClient(env, {
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: "client_secret_post",
+    });
+    const keys: string[] = [];
+    const limited = makeEnv({
+      RL_GW_TOKEN: {
+        limit: async ({ key }: { key: string }) => {
+          keys.push(key);
+          // IPs pass; every per-client bucket is already empty.
+          return { success: key.startsWith("token:ip:") };
+        },
+      } as RateLimit,
+    });
+    // An attacker naming the victim's public client_id without its secret.
+    const forged = await call(
+      limited,
+      form(
+        "/oauth/token",
+        {
+          grant_type: "refresh_token",
+          refresh_token: "x",
+          client_id: victim.client_id,
+          client_secret: "oagw_cs_guess",
+        },
+        { "cf-connecting-ip": "198.51.100.7" },
+      ),
+    );
+    expect(forged.status).toBe(401);
+    expect(keys).toEqual(["token:ip:198.51.100.7"]);
+    // The real client, authenticated, is limited on its own key.
+    keys.length = 0;
+    const real = await call(
+      limited,
+      form(
+        "/oauth/token",
+        {
+          grant_type: "refresh_token",
+          refresh_token: "x",
+          client_id: victim.client_id,
+          client_secret: victim.client_secret,
+        },
+        { "cf-connecting-ip": "192.0.2.1" },
+      ),
+    );
+    expect(real.status).toBe(429);
+    expect(keys).toEqual([
+      "token:ip:192.0.2.1",
+      `token:client:${victim.client_id}`,
+    ]);
+    keys.length = 0;
+    const rv = await call(
+      limited,
+      form(
+        "/oauth/revoke",
+        {
+          token: "x",
+          client_id: victim.client_id,
+          client_secret: victim.client_secret,
+        },
+        { "cf-connecting-ip": "192.0.2.1" },
+      ),
+    );
+    expect(rv.status).toBe(429);
+    expect(keys).toEqual([
+      "token:ip:192.0.2.1",
+      `token:client:${victim.client_id}`,
+    ]);
+  });
+
+  it("malformed percent-encoding in Basic credentials is 401 invalid_client, not a 500", async () => {
+    const { body: c } = await registerClient(env, {
+      redirect_uris: [REDIRECT],
+    });
+    for (const creds of ["foo%ZZ:bar", `${c.client_id}:bad%E0%A4%A`, "%:%"]) {
+      for (const path of ["/oauth/token", "/oauth/revoke"]) {
+        const res = await call(
+          env,
+          form(
+            path,
+            { grant_type: "refresh_token", refresh_token: "x", token: "x" },
+            { authorization: `Basic ${btoa(creds)}` },
+          ),
+        );
+        expect(res.status).toBe(401);
+        expect(await res.json()).toMatchObject({ error: "invalid_client" });
+      }
+    }
+    // Well-formed Basic still authenticates.
+    const ok = await call(
+      env,
+      form(
+        "/oauth/token",
+        { grant_type: "refresh_token", refresh_token: "x" },
+        {
+          authorization: `Basic ${btoa(`${encodeURIComponent(c.client_id)}:${encodeURIComponent(c.client_secret)}`)}`,
+        },
+      ),
+    );
+    expect(await ok.json()).toMatchObject({ error: "invalid_grant" });
   });
 });
 
@@ -647,6 +796,43 @@ describe("refresh_token rotation and revocation", () => {
     expect((await refresh(t.clientId, t.refresh_token)).status).toBe(400); // replay
     expect((await ping(e, n1.access_token)).status).toBe(401);
     expect((await refresh(t.clientId, n1.refresh_token)).status).toBe(400);
+  });
+
+  it("a client registered for authorization_code only gets no refresh token and cannot use the grant", async () => {
+    const a = await authorizeCode(
+      env,
+      [hosted("iaaaaaaaaaa1", "acme")],
+      undefined,
+      "user-1",
+      {
+        redirect_uris: [REDIRECT],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+      },
+    );
+    const res = await call(
+      env,
+      form("/oauth/token", {
+        grant_type: "authorization_code",
+        code: a.code,
+        code_verifier: a.verifier,
+        redirect_uri: REDIRECT,
+        client_id: a.clientId,
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.access_token).toMatch(/^oagw_at_/);
+    expect(body.refresh_token).toBeUndefined();
+    const rows = await env.GATEWAY_DB.prepare(
+      "SELECT kind FROM tokens WHERE client_id = ?",
+    )
+      .bind(a.clientId)
+      .all<{ kind: string }>();
+    expect(rows.results.map((r) => r.kind)).toEqual(["access"]);
+    const r = await refresh(a.clientId, "oagw_rt_anything");
+    expect(r.status).toBe(400);
+    expect(await r.json()).toMatchObject({ error: "unauthorized_client" });
   });
 
   it("another client cannot use the refresh token", async () => {
