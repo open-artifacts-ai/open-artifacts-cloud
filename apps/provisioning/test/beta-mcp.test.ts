@@ -140,6 +140,14 @@ describe("listing", () => {
           .properties ?? {},
       ),
     ).toEqual(["email"]);
+    const allowSchema = tools.find(
+      (t) => t.name === "allow_signup",
+    )?.inputSchema;
+    expect(Object.keys(allowSchema?.properties ?? {}).sort()).toEqual([
+      "entries",
+      "sendEmail",
+    ]);
+    expect(allowSchema?.required).toEqual(["entries"]);
   });
 });
 
@@ -327,6 +335,52 @@ describe("tools", () => {
     expect(bad.isError).toBe(true);
     expect(bad.content[0].text).toContain("nope");
     expect(bad.content[0].text).toContain("Gmail");
+  });
+
+  it("allow_signup supports sendEmail: false and sendEmail: true (never emailing @domains)", async () => {
+    await wl(`w-${tag}`, `wait-${tag}@silent${tag}.test`);
+    const c = await connectAs("oauth", WRITE);
+    const silent = await callIt(c, "allow_signup", {
+      entries: [
+        `direct-no-${tag}@acme.test`,
+        `wait-${tag}@silent${tag}.test`,
+        `@silent${tag}.test`,
+      ],
+      sendEmail: false,
+    });
+    expect(silent.isError ?? false).toBe(false);
+    expect(silent.structuredContent).toEqual({
+      added: [
+        `direct-no-${tag}@acme.test`,
+        `wait-${tag}@silent${tag}.test`,
+        `@silent${tag}.test`,
+      ],
+      results: [
+        { entry: `direct-no-${tag}@acme.test` },
+        { entry: `wait-${tag}@silent${tag}.test`, approved: true },
+        { entry: `@silent${tag}.test`, waitingOnDomain: 0 },
+      ],
+    });
+    expect(sent).toEqual([]);
+    const wlRow = await db
+      .prepare("SELECT status, emailed_at FROM signup_waitlist WHERE sub = ?")
+      .bind(`w-${tag}`)
+      .first<{ status: string; emailed_at: number | null }>();
+    expect(wlRow).toEqual({ status: "approved", emailed_at: null });
+
+    const loud = await callIt(c, "allow_signup", {
+      entries: [`direct-yes-${tag}@acme.test`, `@loud${tag}.test`],
+      sendEmail: true,
+    });
+    expect(loud.isError ?? false).toBe(false);
+    expect(loud.structuredContent).toEqual({
+      added: [`direct-yes-${tag}@acme.test`, `@loud${tag}.test`],
+      results: [
+        { entry: `direct-yes-${tag}@acme.test`, emailSent: true },
+        { entry: `@loud${tag}.test`, waitingOnDomain: 0 },
+      ],
+    });
+    expect(sent).toEqual([`direct-yes-${tag}@acme.test`]);
   });
 
   it("remove_allowed removes, audits, and refuses an unknown entry", async () => {

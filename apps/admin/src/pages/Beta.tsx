@@ -121,6 +121,7 @@ export function Beta() {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [addText, setAddText] = useState("");
+  const [sendAddEmail, setSendAddEmail] = useState(true);
   const [addErrors, setAddErrors] = useState<string[]>([]);
   const [resendState, setResendState] = useState<Record<string, ResendState>>(
     {},
@@ -230,28 +231,35 @@ export function Beta() {
       },
     });
   };
-  const add = useAction((entries: string[]) => addAllowed(entries), {
-    invalidate: inv,
-    onSuccess: (r) => {
-      setAddText("");
-      setAddErrors([]);
-      setToast(addToast(r));
+  const add = useAction(
+    (input: { entries: string[]; sendEmail: boolean }) =>
+      addAllowed(input.entries, input.sendEmail),
+    {
+      invalidate: inv,
+      onSuccess: (r) => {
+        setAddText("");
+        setAddErrors([]);
+        setToast(addToast(r));
+      },
     },
-  });
+  );
   const submitAdd = () => {
     const entries = splitEntries(addText);
     if (entries.length === 0) {
       setAddErrors([]);
       return;
     }
-    add.mutate(entries, {
-      onError: (e) =>
-        setAddErrors(
-          e instanceof ApiError && e.code === "invalid_input"
-            ? addErrorLines(e)
-            : ["That didn't save. Try again."],
-        ),
-    });
+    add.mutate(
+      { entries, sendEmail: sendAddEmail },
+      {
+        onError: (e) =>
+          setAddErrors(
+            e instanceof ApiError && e.code === "invalid_input"
+              ? addErrorLines(e)
+              : ["That didn't save. Try again."],
+          ),
+      },
+    );
   };
 
   if (stats.isError && !stats.data)
@@ -274,6 +282,35 @@ export function Beta() {
       return n;
     });
   const picked = rows.filter((r) => sel.has(r.sub)).map((r) => r.sub);
+  const toastContent = (t: Toast) => (
+    <>
+      {t.domain ? (
+        <button
+          type="button"
+          className="oa-beta-toast-go"
+          title={`Search the waitlist for ${t.domain}`}
+          onClick={() => {
+            setTyped(t.domain ?? "");
+            setQ(t.domain ?? "");
+          }}
+        >
+          {t.text}
+        </button>
+      ) : (
+        t.text
+      )}
+      {t.domain && (
+        <button
+          type="button"
+          className="oa-beta-toast-x"
+          aria-label="Dismiss"
+          onClick={() => setToast(null)}
+        >
+          ×
+        </button>
+      )}
+    </>
+  );
 
   return (
     <div className="oa-beta" data-testid="beta">
@@ -525,13 +562,27 @@ export function Beta() {
             Add
           </button>
         </div>
-        {addErrors.length ? (
-          <div className="oa-beta-err" id="beta-add-err" role="alert">
-            {addErrors.map((l) => (
-              <p key={l}>{l}</p>
-            ))}
-          </div>
-        ) : (
+        <div className="oa-beta-add-opt">
+          <label className="oa-check" htmlFor="beta-add-email">
+            <Checkbox
+              id="beta-add-email"
+              checked={sendAddEmail}
+              onCheckedChange={(on) => setSendAddEmail(on === true)}
+            />
+            Send invite email
+          </label>
+        </div>
+        <div
+          className="oa-beta-err"
+          id="beta-add-err"
+          role="alert"
+          data-testid="beta-add-err"
+        >
+          {addErrors.map((l) => (
+            <p key={l}>{l}</p>
+          ))}
+        </div>
+        {!addErrors.length && (
           <p className="oa-beta-hint" id="beta-add-hint">
             Emails or @domains, separated by commas, spaces or new lines.
           </p>
@@ -583,7 +634,7 @@ export function Beta() {
                           disabled={resend.isPending}
                           onClick={() => submitResend(a.entry)}
                         >
-                          {rs?.k === "sending" ? "Sending..." : "Resend email"}
+                          {rs?.k === "sending" ? "Sending…" : "Resend email"}
                         </button>
                       )}
                       <button
@@ -593,15 +644,15 @@ export function Beta() {
                       >
                         Remove
                       </button>
-                      {a.kind === "email" && rs?.k === "sent" && (
-                        <div className="oa-beta-resend-msg" role="status">
-                          Sent
-                        </div>
-                      )}
-                      {a.kind === "email" && rs?.k === "error" && (
-                        <div className="oa-beta-resend-msg bad" role="alert">
-                          {rs.text}
-                        </div>
+                      {a.kind === "email" && (
+                        <>
+                          <div className="oa-beta-resend-msg" role="status">
+                            {rs?.k === "sent" ? "Sent" : null}
+                          </div>
+                          <div className="oa-beta-resend-msg bad" role="alert">
+                            {rs?.k === "error" ? rs.text : null}
+                          </div>
+                        </>
                       )}
                     </td>
                   </tr>
@@ -652,39 +703,20 @@ export function Beta() {
           confirm?.k === "remove" && remove.mutate(confirm.a.entry)
         }
       />
-      {toast && (
-        <div
-          className={`oa-beta-toast ${toast.bad ? "bad" : ""}`}
-          role={toast.bad ? "alert" : "status"}
-          data-testid="beta-toast"
-        >
-          {toast.domain ? (
-            <button
-              type="button"
-              className="oa-beta-toast-go"
-              title={`Search the waitlist for ${toast.domain}`}
-              onClick={() => {
-                setTyped(toast.domain ?? "");
-                setQ(toast.domain ?? "");
-              }}
-            >
-              {toast.text}
-            </button>
-          ) : (
-            toast.text
-          )}
-          {toast.domain && (
-            <button
-              type="button"
-              className="oa-beta-toast-x"
-              aria-label="Dismiss"
-              onClick={() => setToast(null)}
-            >
-              ×
-            </button>
-          )}
-        </div>
-      )}
+      <div
+        className={toast && !toast.bad ? "oa-beta-toast" : undefined}
+        role="status"
+        data-testid={toast && !toast.bad ? "beta-toast" : undefined}
+      >
+        {toast && !toast.bad ? toastContent(toast) : null}
+      </div>
+      <div
+        className={toast?.bad ? "oa-beta-toast bad" : undefined}
+        role="alert"
+        data-testid={toast?.bad ? "beta-toast" : undefined}
+      >
+        {toast?.bad ? toastContent(toast) : null}
+      </div>
     </div>
   );
 }

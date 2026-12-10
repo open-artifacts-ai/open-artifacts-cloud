@@ -89,10 +89,11 @@ export const approvePeople = (subs: string[]) =>
   api.post<ApproveResult>("/beta/waitlist/approve", { subs });
 export const declinePerson = (sub: string) =>
   api.post<unknown>("/beta/waitlist/decline", { sub });
-export const addAllowed = (entries: string[]) =>
-  api.post<{ added: string[]; results: AddResult[] }>("/beta/allowlist", {
-    entries,
-  });
+export const addAllowed = (entries: string[], sendEmail?: boolean) =>
+  api.post<{ added: string[]; results: AddResult[] }>(
+    "/beta/allowlist",
+    sendEmail === undefined ? { entries } : { entries, sendEmail },
+  );
 export const removeAllowed = (entry: string) =>
   api.delete<{ removed: string }>(
     `/beta/allowlist/${encodeURIComponent(entry)}`,

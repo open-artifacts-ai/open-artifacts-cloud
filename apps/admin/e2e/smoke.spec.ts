@@ -266,12 +266,26 @@ test("Beta: approve one, bulk approve with a confirm, an Add error, decline and 
   );
   // Add names the first bad entry and keeps the text.
   const box = page.getByLabel("Emails or domains to allow");
+  const sendInvite = page.getByRole("checkbox", { name: "Send invite email" });
+  await expect(sendInvite).toBeChecked();
   await box.fill("lee@initech.com, acme, @gmail.com");
   await page.getByRole("button", { name: "Add" }).click();
-  await expect(page.getByRole("alert")).toContainText(
+  await expect(page.getByTestId("beta-add-err")).toHaveAttribute(
+    "role",
+    "alert",
+  );
+  await expect(page.getByTestId("beta-add-err")).toContainText(
     `"acme" isn't an email address or a domain like @acme.com.`,
   );
   await expect(box).toHaveValue("lee@initech.com, acme, @gmail.com");
+  // Unchecking Send invite email allows adding without emailing.
+  await sendInvite.click();
+  await expect(sendInvite).not.toBeChecked();
+  await box.fill("quiet@acme.com");
+  await page.getByRole("button", { name: "Add" }).click();
+  await expect(page.getByTestId("beta-toast")).toHaveText(
+    "Allowed quiet@acme.com.",
+  );
   // Decline confirms.
   await page
     .getByRole("row", { name: /j.okafor@gmail.com/ })

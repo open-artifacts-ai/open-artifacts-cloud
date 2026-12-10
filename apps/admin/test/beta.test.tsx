@@ -195,18 +195,22 @@ it("the Add box takes several entries and names the first bad one, keeping the t
       "Emails or @domains, separated by commas, spaces or new lines.",
     ),
   ).toBeInTheDocument();
+  const alert = screen.getByTestId("beta-add-err");
+  expect(alert).toHaveAttribute("role", "alert");
+  expect(alert).toHaveTextContent("");
   fireEvent.change(box, {
     target: { value: "lee@initech.com, acme, @gmail.com" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   // every bad entry, one line each
-  const alert = await screen.findByRole("alert");
-  expect(
-    Array.from(alert.querySelectorAll("p")).map((x) => x.textContent),
-  ).toEqual([
-    `"acme" isn't an email address or a domain like @acme.com.`,
-    "@gmail.com would let in anyone with a Gmail address. Add emails one at a time instead.",
-  ]);
+  await waitFor(() =>
+    expect(
+      Array.from(alert.querySelectorAll("p")).map((x) => x.textContent),
+    ).toEqual([
+      `"acme" isn't an email address or a domain like @acme.com.`,
+      "@gmail.com would let in anyone with a Gmail address. Add emails one at a time instead.",
+    ]),
+  );
   expect(writes()).toHaveLength(1);
   expect(box).toHaveAttribute("aria-invalid", "true");
   expect(box).toHaveValue("lee@initech.com, acme, @gmail.com");
@@ -248,6 +252,45 @@ it("the Add box takes several entries and names the first bad one, keeping the t
   expect(screen.queryByTestId("beta-toast")).toBeNull();
   expect(writes().at(-1)?.body).toEqual({
     entries: ["lee@initech.com", "@acme.com", "zed@x.io"],
+    sendEmail: true,
+  });
+});
+
+it("Send invite email is checked by default; unchecking sends sendEmail: false and skips emailing", async () => {
+  renderApp("/beta");
+  const box = await screen.findByLabelText("Emails or domains to allow");
+  const cb = screen.getByRole("checkbox", { name: "Send invite email" });
+  expect(cb).toBeChecked();
+
+  // Default checked: sends sendEmail: true and emails direct address.
+  fireEvent.change(box, { target: { value: "emailed@acme.com" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "Allowed emailed@acme.com. We emailed them.",
+  );
+  expect(writes().at(-1)?.body).toEqual({
+    entries: ["emailed@acme.com"],
+    sendEmail: true,
+  });
+
+  // Uncheck: sends sendEmail: false for both direct and waitlisted emails without emailing or erroring.
+  fireEvent.click(cb);
+  expect(cb).not.toBeChecked();
+  fireEvent.change(box, {
+    target: { value: "silent@acme.com, sam.rivera@northwind.io" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  const t = await screen.findByTestId("beta-toast");
+  await waitFor(() =>
+    expect(t).toHaveTextContent(
+      "Allowed silent@acme.com, sam.rivera@northwind.io.",
+    ),
+  );
+  expect(t.textContent).not.toContain("We emailed");
+  expect(t).toHaveAttribute("role", "status");
+  expect(writes().at(-1)?.body).toEqual({
+    entries: ["silent@acme.com", "sam.rivera@northwind.io"],
+    sendEmail: false,
   });
 });
 
@@ -288,11 +331,13 @@ it("adding an exact email not on the waitlist emails them, and a failed send kee
 
   fireEvent.change(box, { target: { value: "fail@gmail.com" } });
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
-  const t = await screen.findByTestId("beta-toast");
-  expect(t).toHaveTextContent(
-    "fail@gmail.com is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED). Send it again below, or tell them yourself.",
-  );
-  expect(t).toHaveAttribute("role", "alert");
+  await waitFor(() => {
+    const t = screen.getByTestId("beta-toast");
+    expect(t).toHaveTextContent(
+      "fail@gmail.com is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED). Send it again below, or tell them yourself.",
+    );
+    expect(t).toHaveAttribute("role", "alert");
+  });
   expect(await screen.findByText("fail@gmail.com")).toBeInTheDocument();
 });
 
@@ -325,15 +370,17 @@ it("Resend email shows on approved waitlist and direct email rows in Allowed (no
     within(waitlistAllowedRow).getByRole("button", { name: "Resend email" }),
   ).toBeInTheDocument();
 
-  // Direct email row (fromWaitlist: false): click Resend email and observe loading -> sent
+  // Direct email row (fromWaitlist: false): live regions are mounted before clicking Resend
   const directRow = within(allowedTable)
     .getByText("grace@hopper.org")
     .closest("tr") as HTMLElement;
+  expect(within(directRow).getByRole("status")).toHaveTextContent("");
+  expect(within(directRow).getByRole("alert")).toHaveTextContent("");
   fireEvent.click(
     within(directRow).getByRole("button", { name: "Resend email" }),
   );
   const sendingBtn = await within(directRow).findByRole("button", {
-    name: "Sending...",
+    name: "Sending…",
   });
   expect(sendingBtn).toBeDisabled();
   expect(
@@ -341,8 +388,8 @@ it("Resend email shows on approved waitlist and direct email rows in Allowed (no
   ).toBeDisabled();
 
   release();
-  expect(await within(directRow).findByRole("status")).toHaveTextContent(
-    "Sent",
+  await waitFor(() =>
+    expect(within(directRow).getByRole("status")).toHaveTextContent("Sent"),
   );
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "Emailed grace@hopper.org.",
@@ -362,7 +409,9 @@ it("Resend email works on approved waitlist rows and reports send or HTTP errors
     await within(allowedTable).findByText("ada@lovelace.dev")
   ).closest("tr") as HTMLElement;
   fireEvent.click(within(adaRow).getByRole("button", { name: "Resend email" }));
-  expect(await within(adaRow).findByRole("status")).toHaveTextContent("Sent");
+  await waitFor(() =>
+    expect(within(adaRow).getByRole("status")).toHaveTextContent("Sent"),
+  );
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "Emailed ada@lovelace.dev.",
   );
@@ -374,8 +423,10 @@ it("Resend email works on approved waitlist rows and reports send or HTTP errors
   fireEvent.click(
     within(graceRow).getByRole("button", { name: "Resend email" }),
   );
-  expect(await within(graceRow).findByRole("alert")).toHaveTextContent(
-    "Failed (E_SENDER_NOT_VERIFIED)",
+  await waitFor(() =>
+    expect(within(graceRow).getByRole("alert")).toHaveTextContent(
+      "Failed (E_SENDER_NOT_VERIFIED)",
+    ),
   );
   expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
     "grace@hopper.org is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED).",
@@ -398,8 +449,10 @@ it("Resend email works on approved waitlist rows and reports send or HTTP errors
   fireEvent.click(
     within(graceRow).getByRole("button", { name: "Resend email" }),
   );
-  expect(await within(graceRow).findByRole("alert")).toHaveTextContent(
-    "grace@hopper.org is not on the allow list",
+  await waitFor(() =>
+    expect(within(graceRow).getByRole("alert")).toHaveTextContent(
+      "grace@hopper.org is not on the allow list",
+    ),
   );
 });
 

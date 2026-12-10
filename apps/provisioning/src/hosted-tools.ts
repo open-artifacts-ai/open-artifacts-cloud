@@ -164,7 +164,7 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
   ),
   betaTool(
     BETA_TOOLS.allow,
-    "Allow people to sign up: emails or @domains (not public mail domains). Individual emails are sent the approval email; @domains are not. Same rules as the Beta tab. Audited.",
+    "Allow people to sign up: emails or @domains (not public mail domains). Individual emails are sent the approval email by default (pass sendEmail: false to add without emailing); @domains are never emailed. Same rules as the Beta tab. Audited.",
     AllowInput,
     true,
     (env, p, a, via) => add(env, p, a, undefined, via),

@@ -150,7 +150,10 @@ export function createBetaMock(
       return HttpResponse.json({ sub, email: w.email, status: "declined" });
     }),
     http.post("*/api/v1/beta/allowlist", async ({ request }) => {
-      const { entries } = (await request.json()) as { entries: string[] };
+      const { entries, sendEmail = true } = (await request.json()) as {
+        entries: string[];
+        sendEmail?: boolean;
+      };
       const norm = entries.map((e) => e.trim().toLowerCase());
       const seen = new Set<string>();
       const errors: { entry: string; message: string }[] = [];
@@ -205,7 +208,7 @@ export function createBetaMock(
               x.status === "approved" &&
               x.emailedAt !== null,
           );
-          if (alreadyEmailed) {
+          if (alreadyEmailed || !sendEmail) {
             results.push({ entry: e });
             continue;
           }
@@ -218,6 +221,10 @@ export function createBetaMock(
           continue;
         }
         w.status = "approved";
+        if (!sendEmail) {
+          results.push({ entry: e, approved: true });
+          continue;
+        }
         const fail =
           o.failEmailFor?.includes(w.sub) || o.failEmailFor?.includes(e);
         w.emailedAt = fail ? null : now();
@@ -246,7 +253,8 @@ export function createBetaMock(
           emailError: "E_SENDER_NOT_VERIFIED",
         });
       for (const w of wait)
-        if (w.email.toLowerCase() === email) w.emailedAt = now();
+        if (w.email.toLowerCase() === email && w.status === "approved")
+          w.emailedAt = now();
       return HttpResponse.json({ email, emailSent: true });
     }),
     http.delete("*/api/v1/beta/allowlist/:entry", ({ params }) => {
