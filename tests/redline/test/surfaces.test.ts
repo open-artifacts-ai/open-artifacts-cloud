@@ -462,6 +462,119 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ]);
   });
 
+  it("restricts @oa/shared resolution strictly to @oa/shared imports (unrelated files cannot override or invent routes)", () => {
+    const files = [
+      {
+        path: "unrelated.ts",
+        src: [
+          'export const MCP_PATH = "/unrelated-override";',
+          'export const NOT_IN_SHARED = "/invented-route";',
+        ].join("\n"),
+      },
+      {
+        path: "routes.ts",
+        src: [
+          'import { MCP_PATH, NOT_IN_SHARED } from "@oa/shared";',
+          'import { MCP_PATH as OTHER_PKG_PATH } from "some-other-pkg";',
+          'import { MCP_PATH as REL_PATH } from "./unrelated.js";',
+          "export function mount(app) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "  app.get(NOT_IN_SHARED, (c) => c.json({}));",
+          "  app.put(OTHER_PKG_PATH, (c) => c.json({}));",
+          "  app.delete(REL_PATH, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "DELETE /unrelated-override",
+      "GET ?NOT_IN_SHARED",
+      "POST /mcp",
+      "PUT ?OTHER_PKG_PATH",
+    ]);
+  });
+
+  it("respects lexical variable shadowing (parameters, let/var, destructured bindings) for @oa/shared imports", () => {
+    const files = [
+      {
+        path: "shadow.ts",
+        src: [
+          'import { AUTH, MCP_PATH } from "@oa/shared";',
+          'import * as shared from "@oa/shared";',
+          "export function byParam(app, MCP_PATH: string) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export const byArrowParam = (app, MCP_PATH: string) =>",
+          "  app.put(MCP_PATH, (c) => c.json({}));",
+          "export function byDestructuredParam(app, { MCP_PATH }: { MCP_PATH: string }) {",
+          "  app.patch(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function byLetVarAndDestructure(app, cfg, list) {",
+          "  {",
+          "    let MCP_PATH: string;",
+          '    MCP_PATH = "/dynamic";',
+          "    app.get(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const { MCP_PATH } = cfg;",
+          "    app.delete(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const [MCP_PATH] = list;",
+          "    app.all(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const { AUTH } = cfg;",
+          "    app.get(AUTH.logout, (c) => c.json({}));",
+          "  }",
+          "  if (cfg) {",
+          "    var shared = cfg;",
+          "  }",
+          "  app.post(shared.MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function unshadowed(app) {",
+          "  app.get(MCP_PATH, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL ?MCP_PATH",
+      "DELETE ?MCP_PATH",
+      "GET /mcp",
+      "GET ?AUTH.logout",
+      "GET ?MCP_PATH",
+      "PATCH ?MCP_PATH",
+      "POST ?MCP_PATH",
+      "POST ?shared.MCP_PATH",
+      "PUT ?MCP_PATH",
+    ]);
+  });
+
+  it("supports namespace imports and aliased named imports from @oa/shared", () => {
+    const files = [
+      {
+        path: "ns-alias.ts",
+        src: [
+          'import * as shared from "@oa/shared";',
+          'import { AUTH as A, MCP_PATH as P } from "@oa/shared";',
+          "export function mount(app) {",
+          "  app.post(shared.MCP_PATH, (c) => c.json({}));",
+          "  app.get(shared.AUTH.logout, (c) => c.json({}));",
+          "  app.put(P, (c) => c.json({}));",
+          "  app.delete(A.logout, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "DELETE /auth/logout",
+      "GET /auth/logout",
+      "POST /mcp",
+      "PUT /mcp",
+    ]);
+  });
+
   it("#1137 group B: one live A-at-B smoke per credential kind; the rest are the matrix's", () => {
     expect(smokeGaps(cases)).toEqual([]);
     const by = (l: string) => cases.filter((c) => c.legs === l);

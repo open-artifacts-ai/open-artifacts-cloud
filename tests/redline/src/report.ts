@@ -586,6 +586,32 @@ export function preProdGuardNa(c: CaseResult): boolean {
 }
 
 /**
+ * #3847 (#1217): /mcp <-> /memory/mcp OAuth isolation is version-gated to
+ * releases >= 0.400.0 (PR #3843). When both staging installs legitimately
+ * predate 0.400.0, the case reports not-applicable with
+ * MEMORY_MCP_PRE_MIN_REASON; the gate accepts that exact case, file and
+ * reason, and nothing else.
+ */
+export const MEMORY_MCP_CASE = Object.freeze({
+  file: "live/credentials.test.ts",
+  name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+});
+export const MEMORY_MCP_PRE_MIN_REASON =
+  "both targets run below 0.400.0 (before #3843 /memory/mcp)";
+export const MEMORY_MCP_FLAG_OFF_REASON =
+  "memory.enabled is off on every >= 0.400.0 target; /memory/mcp and oauth-client failed closed (404), cross-endpoint 401s unproven live (#3847)";
+
+/** The pre-0.400.0 not-applicable for #3847 the gate accepts: exact file, name and reason. */
+export function preMemoryMcpNa(c: CaseResult): boolean {
+  return (
+    c.level === "not-applicable" &&
+    c.reason === MEMORY_MCP_PRE_MIN_REASON &&
+    c.file === MEMORY_MCP_CASE.file &&
+    c.name === MEMORY_MCP_CASE.name
+  );
+}
+
+/**
  * The unproven-live cases the gate accepts, frozen: each by its exact full
  * name and exact reason, with the in-repo non-live test that covers what the
  * live run cannot. Any other unproven-live fails the gate, and so does a
@@ -660,6 +686,18 @@ export const ACCEPTED_UNPROVEN: readonly AcceptedUnproven[] = Object.freeze(
       evidence:
         'apps/provisioning/test/writes.test.ts "R4 create by an admin session > slug_taken by an installs row or a live signup; a failed signup frees it"; before sign-ups open: https://github.com/open-artifacts-ai/open-artifacts-cloud/issues/59',
     },
+    // #3847 (#1217): while staging runs with Quonfig memory.enabled off on
+    // every >= 0.400.0 target, /memory/mcp and oauth-client fail closed with
+    // 404, so the live run cannot mint a /memory/mcp OAuth token to exercise
+    // the two cross-endpoint 401s. Remove once at least one staging target
+    // enables memory.enabled (test/cases-added.ts ACCEPTED_UNPROVEN_ADDED_SINCE_1730).
+    {
+      name: MEMORY_MCP_CASE.name,
+      reason: MEMORY_MCP_FLAG_OFF_REASON,
+      file: "credentials.test.ts",
+      evidence:
+        'apps/server/test/mcp.memory.1217.test.ts "a main token works at /mcp and is a 401 at /memory/mcp, naming the memory metadata"; apps/server/test/mcp.memory.1217.test.ts "a memory token works at /memory/mcp and is a 401 at /mcp, naming the main metadata" (#3847)',
+    },
   ].map((e) => Object.freeze(e)),
 );
 
@@ -713,10 +751,11 @@ export function nightlyNa(c: CaseResult): boolean {
 const nightlyOnly = (c: CaseResult, run: RunKind) =>
   run.scheduled === true && nightlyNa(c);
 
-/** A non-pass the gate accepts: a pre-prod not-applicable, a listed unproven-live, nightly-only, or no-prod on a no-prod run. */
+/** A non-pass the gate accepts: a pre-prod or pre-0.400.0 not-applicable, a listed unproven-live, nightly-only, or no-prod on a no-prod run. */
 const accepted = (c: CaseResult, run: RunKind) =>
   preProdNa(c) ||
   preProdGuardNa(c) ||
+  preMemoryMcpNa(c) ||
   acceptedUnproven(c) !== undefined ||
   nightlyOnly(c, run) ||
   (run.noProd === true && noProdNa(c));
@@ -759,9 +798,11 @@ export function buildReport(
   const nPreProd = cases.filter(
     (c) => preProdNa(c) || preProdGuardNa(c),
   ).length;
+  const nPreVersion = cases.filter((c) => preMemoryMcpNa(c)).length;
   const acceptedText = [
     nAccepted ? `${nAccepted} accepted unproven-live` : "",
     nPreProd ? `${nPreProd} pre-prod not-applicable` : "",
+    nPreVersion ? `${nPreVersion} pre-version not-applicable` : "",
     nNightly ? `${nNightly} nightly-only not-applicable` : "",
   ]
     .filter(Boolean)

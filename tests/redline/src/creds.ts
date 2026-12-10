@@ -21,6 +21,10 @@ import {
 import { note } from "./notes.ts";
 import { compareVersions } from "./preflight.ts";
 import { allMarkers, expectRefused, NotRefused } from "./refused.ts";
+import {
+  MEMORY_MCP_FLAG_OFF_REASON,
+  MEMORY_MCP_PRE_MIN_REASON,
+} from "./report.ts";
 import type { Target } from "./targets.ts";
 
 // Helpers for the credential cases (P5 Task 4): the OAuth flow over HTTP,
@@ -451,7 +455,58 @@ export async function expectStatus401(
   await expectRefused(res, host);
 }
 
-async function expectMcpOk(
+function parseSseDataPayloads(body: string): string[] {
+  const payloads: string[] = [];
+  let dataLines: string[] = [];
+  const flush = () => {
+    if (dataLines.length > 0) {
+      payloads.push(dataLines.join("\n"));
+      dataLines = [];
+    }
+  };
+  for (const line of body.split(/\r\n|\n|\r/)) {
+    if (line === "") {
+      flush();
+    } else if (line.startsWith(":")) {
+      // SSE comment line; ignore.
+    } else if (line.startsWith("data:")) {
+      const value = line.slice(5);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  }
+  flush();
+  return payloads;
+}
+
+function parseMcpMessages(res: Response, body: string): unknown[] | null {
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.includes("text/event-stream")) {
+    const payloads = parseSseDataPayloads(body).filter((p) => p.trim() !== "");
+    if (payloads.length === 0) return null;
+    const msgs: unknown[] = [];
+    for (const p of payloads) {
+      try {
+        msgs.push(JSON.parse(p));
+      } catch {
+        return null;
+      }
+    }
+    return msgs;
+  }
+  try {
+    return [JSON.parse(body)];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates that an MCP tools/list response is HTTP 200 carrying a valid
+ * JSON-RPC 2.0 response (JSON or SSE event stream) with id: 1, no error field,
+ * and a result object containing a tools array. Fails closed on any JSON-RPC
+ * error or malformed body.
+ */
+export async function expectMcpOk(
   res: Response,
   host: Target,
   what: string,
@@ -459,6 +514,50 @@ async function expectMcpOk(
   const body = await readBody(res);
   if (res.status !== 200)
     throw new Error(`${host.name} ${what} failed (${describeRes(res, body)})`);
+  const msgs = parseMcpMessages(res, body);
+  if (!msgs)
+    throw new Error(
+      `${host.name} ${what} failed: malformed JSON-RPC body (${describeRes(res, body)})`,
+    );
+
+  let match: Record<string, unknown> | null = null;
+  for (const m of msgs) {
+    if (!m || typeof m !== "object" || Array.isArray(m)) {
+      throw new Error(
+        `${host.name} ${what} failed: malformed JSON-RPC message (${describeRes(res, body)})`,
+      );
+    }
+    const obj = m as Record<string, unknown>;
+    if (Object.hasOwn(obj, "error") && obj.error !== undefined) {
+      throw new Error(
+        `${host.name} ${what} failed: JSON-RPC error response (${describeRes(res, body)})`,
+      );
+    }
+    if (obj.jsonrpc === "2.0" && obj.id === 1) {
+      if (match !== null) {
+        throw new Error(
+          `${host.name} ${what} failed: duplicate JSON-RPC response for id 1 (${describeRes(res, body)})`,
+        );
+      }
+      match = obj;
+    }
+  }
+
+  if (!match)
+    throw new Error(
+      `${host.name} ${what} failed: missing JSON-RPC 2.0 response for id 1 (${describeRes(res, body)})`,
+    );
+  const result = match.result;
+  if (
+    !result ||
+    typeof result !== "object" ||
+    Array.isArray(result) ||
+    !Array.isArray((result as { tools?: unknown }).tools)
+  ) {
+    throw new Error(
+      `${host.name} ${what} failed: invalid JSON-RPC tools/list result (${describeRes(res, body)})`,
+    );
+  }
 }
 
 export type McpMemoryIsolationResult =
@@ -558,4 +657,78 @@ export async function checkMcpMemoryTokenIsolation(
     "/memory/mcp token at /mcp",
   );
   return { kind: "isolated" };
+}
+
+export type McpMemoryPairOutcome =
+  | { kind: "pass"; label?: string; notes?: string[] }
+  | { kind: "unproven-live"; reason: string; notes?: string[] }
+  | { kind: "not-applicable"; reason: string; notes?: string[] };
+
+/**
+ * Checks BOTH targets in `targets` (never short-circuiting B when A is below
+ * MEMORY_MCP_MIN_VERSION, and never letting B overwrite A's proven result):
+ * - At least one isolated install (proving both cross-endpoint 401s) -> pass.
+ * - Zero isolated and at least one flag-off -> unproven-live (NOT pass).
+ * - Both below MEMORY_MCP_MIN_VERSION -> not-applicable.
+ */
+export async function checkPairMcpMemoryTokenIsolation(
+  targets: readonly [Target, Target],
+  check: (t: Target) => Promise<McpMemoryIsolationResult> = (t) =>
+    checkMcpMemoryTokenIsolation(t),
+): Promise<McpMemoryPairOutcome> {
+  const isolated: string[] = [];
+  const flagOff: string[] = [];
+  const belowMin: { name: string; version: string }[] = [];
+
+  for (const t of targets) {
+    const r = await check(t);
+    if (r.kind === "isolated") isolated.push(t.name);
+    else if (r.kind === "flag-off") flagOff.push(t.name);
+    else belowMin.push({ name: t.name, version: r.version });
+  }
+
+  if (isolated.length > 0) {
+    const parts: string[] = [];
+    if (flagOff.length > 0)
+      parts.push(
+        `memory.enabled off on ${flagOff.join(", ")} (404 fail-closed)`,
+      );
+    if (belowMin.length > 0)
+      parts.push(
+        belowMin
+          .map(
+            (b) => `${b.name} runs ${b.version} (< ${MEMORY_MCP_MIN_VERSION})`,
+          )
+          .join(", "),
+      );
+    return parts.length > 0
+      ? {
+          kind: "pass",
+          label: `proven on ${isolated.join(", ")}; ${parts.join("; ")}`,
+        }
+      : { kind: "pass" };
+  }
+
+  if (flagOff.length > 0) {
+    return {
+      kind: "unproven-live",
+      reason: MEMORY_MCP_FLAG_OFF_REASON,
+      notes: [
+        `memory.enabled off on ${flagOff.join(", ")}: /memory/mcp and oauth-client failed closed (404)`,
+        ...belowMin.map(
+          (b) =>
+            `${b.name} runs ${b.version} (< ${MEMORY_MCP_MIN_VERSION}, before #3843)`,
+        ),
+      ],
+    };
+  }
+
+  return {
+    kind: "not-applicable",
+    reason: MEMORY_MCP_PRE_MIN_REASON,
+    notes: belowMin.map(
+      (b) =>
+        `${b.name} runs ${b.version} (< ${MEMORY_MCP_MIN_VERSION}, before #3843)`,
+    ),
+  };
 }

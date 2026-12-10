@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, it } from "vitest";
 import {
-  checkMcpMemoryTokenIsolation,
-  MEMORY_MCP_MIN_VERSION,
+  checkPairMcpMemoryTokenIsolation,
   mcpListRequest,
   slot,
   slotValue,
@@ -108,7 +107,9 @@ describe("credentials", () => {
 
   // #3847 (#1217): a main /mcp OAuth token at /memory/mcp gets 401, and a
   // /memory/mcp OAuth token at /mcp gets 401. Version-gated to >= 0.400.0
-  // (PR #3843); while Quonfig memory.enabled is off, verifies fail-closed 404.
+  // (PR #3843); requires at least one isolated install to pass. While Quonfig
+  // memory.enabled is off on every >= 0.400.0 target, verifies fail-closed 404
+  // and reports unproven-live (never pass).
   it("OAuth tokens do not cross between /mcp and /memory/mcp (401)", async (ctx) => {
     if (T.mode === "local")
       return proof(
@@ -116,22 +117,13 @@ describe("credentials", () => {
         "staging-only",
         "OAuth bearer at /mcp and /memory/mcp needs the https resource; local installs serve http",
       );
-    const flagOff: string[] = [];
-    for (const t of [T.a, T.b]) {
-      const r = await checkMcpMemoryTokenIsolation(t);
-      if (r.kind === "below-min-version")
-        return proof(
-          ctx,
-          "not-applicable",
-          `${t.name} runs ${r.version} (< ${MEMORY_MCP_MIN_VERSION}, before #3843)`,
-        );
-      if (r.kind === "flag-off") flagOff.push(t.name);
+    const outcome = await checkPairMcpMemoryTokenIsolation([T.a, T.b]);
+    for (const n of outcome.notes ?? []) note(n);
+    if (outcome.kind === "pass") {
+      if (outcome.label) label(ctx, outcome.label);
+      return;
     }
-    if (flagOff.length > 0)
-      label(
-        ctx,
-        `memory.enabled off on ${flagOff.join(", ")}: /memory/mcp and oauth-client memory resource failed closed (404)`,
-      );
+    proof(ctx, outcome.kind, outcome.reason);
   });
 
   // Kept live (cloud #264 step 2): the page deletes it, but no single named

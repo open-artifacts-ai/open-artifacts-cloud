@@ -54,4 +54,14 @@ export const ACCEPTED_UNPROVEN_ADDED_SINCE_1730: readonly {
       "REDLINE_STG_PROVISIONER is not configured (the provisioner is not deployed)",
     file: "provisioner.test.ts",
   },
+  // #3847 (#1217): staging currently runs with Quonfig memory.enabled off on
+  // every >= 0.400.0 target, so /memory/mcp and oauth-client fail closed with
+  // 404 and the two cross-endpoint 401s cannot be exercised live yet. Remove
+  // once at least one staging target enables memory.enabled.
+  {
+    name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+    reason:
+      "memory.enabled is off on every >= 0.400.0 target; /memory/mcp and oauth-client failed closed (404), cross-endpoint 401s unproven live (#3847)",
+    file: "credentials.test.ts",
+  },
 ];

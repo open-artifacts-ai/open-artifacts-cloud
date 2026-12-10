@@ -87,15 +87,15 @@ interface FnDef {
   scope: Scope;
 }
 
-interface ImportRef {
-  spec: string;
-  imported: string;
-}
+type ImportRef =
+  | { kind: "named"; spec: string; imported: string }
+  | { kind: "namespace"; spec: string };
 
 interface Scope {
   parent?: Scope;
   fns: Map<string, FnDef>;
   consts: Map<string, ts.Expression>;
+  bindings: Set<string>;
 }
 
 interface ParsedFile {
@@ -212,6 +212,39 @@ function paramsOf(
   }));
 }
 
+function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+  } else if (ts.isObjectBindingPattern(name)) {
+    for (const el of name.elements) collectBindingNames(el.name, out);
+  } else if (ts.isArrayBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+    }
+  }
+}
+
+function collectHoistedVars(node: ts.Node, out: Set<string>): void {
+  if (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isClassDeclaration(node) ||
+    ts.isClassExpression(node)
+  ) {
+    return;
+  }
+  if (
+    ts.isVariableDeclarationList(node) &&
+    (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+  ) {
+    for (const d of node.declarations) collectBindingNames(d.name, out);
+    return;
+  }
+  ts.forEachChild(node, (child) => collectHoistedVars(child, out));
+}
+
 function collectScopeDecls(
   stmts: readonly ts.Statement[],
   file: ParsedFile,
@@ -219,20 +252,28 @@ function collectScopeDecls(
   isRoot: boolean,
 ): void {
   for (const st of stmts) {
-    if (ts.isFunctionDeclaration(st) && st.name && st.body) {
-      const def: FnDef = {
-        file,
-        node: st,
-        params: paramsOf(st),
-        body: st.body,
-        scope,
-      };
-      scope.fns.set(st.name.text, def);
-      if (isRoot && hasExportModifier(st)) file.exports.set(st.name.text, def);
+    if (ts.isFunctionDeclaration(st) && st.name) {
+      scope.bindings.add(st.name.text);
+      if (st.body) {
+        const def: FnDef = {
+          file,
+          node: st,
+          params: paramsOf(st),
+          body: st.body,
+          scope,
+        };
+        scope.fns.set(st.name.text, def);
+        if (isRoot && hasExportModifier(st))
+          file.exports.set(st.name.text, def);
+      }
+    } else if (ts.isClassDeclaration(st) && st.name) {
+      scope.bindings.add(st.name.text);
     } else if (ts.isVariableStatement(st)) {
       const exp = isRoot && hasExportModifier(st);
+      const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const d of st.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+        collectBindingNames(d.name, scope.bindings);
+        if (!isConst || !ts.isIdentifier(d.name) || !d.initializer) continue;
         const init = unwrapExpr(d.initializer);
         if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
           const def: FnDef = {
@@ -261,7 +302,11 @@ function parseFile(f: SourceFile): ParsedFile {
     true,
     ts.ScriptKind.TS,
   );
-  const rootScope: Scope = { fns: new Map(), consts: new Map() };
+  const rootScope: Scope = {
+    fns: new Map(),
+    consts: new Map(),
+    bindings: new Set(),
+  };
   const pf: ParsedFile = {
     path: f.path.replaceAll("\\", "/"),
     sf,
@@ -274,18 +319,27 @@ function parseFile(f: SourceFile): ParsedFile {
     if (
       ts.isImportDeclaration(st) &&
       ts.isStringLiteral(st.moduleSpecifier) &&
-      st.importClause?.namedBindings &&
-      ts.isNamedImports(st.importClause.namedBindings)
+      st.importClause &&
+      !st.importClause.isTypeOnly
     ) {
       const spec = st.moduleSpecifier.text;
-      for (const el of st.importClause.namedBindings.elements) {
-        if (el.isTypeOnly) continue;
-        const local = el.name.text;
-        const imported = (el.propertyName ?? el.name).text;
-        pf.imports.set(local, { spec, imported });
+      if (st.importClause.name) {
+        rootScope.bindings.add(st.importClause.name.text);
+      }
+      const bindings = st.importClause.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          if (el.isTypeOnly) continue;
+          const local = el.name.text;
+          const imported = (el.propertyName ?? el.name).text;
+          pf.imports.set(local, { kind: "named", spec, imported });
+        }
+      } else if (bindings && ts.isNamespaceImport(bindings)) {
+        pf.imports.set(bindings.name.text, { kind: "namespace", spec });
       }
     }
   }
+  for (const st of sf.statements) collectHoistedVars(st, rootScope.bindings);
   collectScopeDecls(sf.statements, pf, rootScope, true);
   return pf;
 }
@@ -402,7 +456,7 @@ class Program {
             changed = true;
             break;
           }
-          if (!target) {
+          if (!target && imp.kind === "named" && imp.spec.startsWith(".")) {
             const cands = this.exportedFns.get(imp.imported);
             if (cands?.some((d) => reach.has(d.file))) {
               reach.add(f);
@@ -451,21 +505,20 @@ class Program {
     scope: Scope,
     name: string,
   ): boolean {
+    if (isLocallyShadowed(scope, name)) return false;
     if (name === "interactiveSession") return true;
-    // Shadowed by a local declaration?
-    for (let s: Scope | undefined = scope; s; s = s.parent)
-      if (s.fns.has(name) || s.consts.has(name)) return false;
     const imp = file.imports.get(name);
-    return imp?.imported === "interactiveSession";
+    return imp?.kind === "named" && imp.imported === "interactiveSession";
   }
 
   lookupFn(file: ParsedFile, scope: Scope, name: string): FnDef | null {
     for (let s: Scope | undefined = scope; s; s = s.parent) {
       const local = s.fns.get(name);
       if (local) return local;
+      if (s.bindings.has(name) || s.consts.has(name)) return null;
     }
     const imp = file.imports.get(name);
-    if (!imp) return null;
+    if (imp?.kind !== "named" || !imp.spec.startsWith(".")) return null;
     const target = this.resolveModule(file, imp.spec);
     if (target) return target.exports.get(imp.imported) ?? null;
     const candidates = this.exportedFns.get(imp.imported);
@@ -480,9 +533,10 @@ class Program {
     for (let s: Scope | undefined = scope; s; s = s.parent) {
       const local = s.consts.get(name);
       if (local) return { file, scope: s, expr: local };
+      if (s.bindings.has(name) || s.fns.has(name)) return null;
     }
     const imp = file.imports.get(name);
-    if (!imp) return null;
+    if (imp?.kind !== "named" || !imp.spec.startsWith(".")) return null;
     const target = this.resolveModule(file, imp.spec);
     if (target) {
       const expr = target.exportConsts.get(imp.imported);
@@ -504,12 +558,13 @@ class Program {
 
 function isLocallyShadowed(scope: Scope, name: string): boolean {
   for (let s: Scope | undefined = scope; s; s = s.parent) {
-    if (s.fns.has(name) || s.consts.has(name)) return true;
+    if (s.bindings.has(name) || s.fns.has(name) || s.consts.has(name))
+      return true;
   }
   return false;
 }
 
-function lookupSharedExport(
+function lookupSharedBinding(
   file: ParsedFile,
   scope: Scope,
   name: string,
@@ -517,7 +572,27 @@ function lookupSharedExport(
   if (isLocallyShadowed(scope, name)) return undefined;
   const imp = file.imports.get(name);
   if (imp?.spec !== "@oa/shared") return undefined;
-  return (shared as Record<string, unknown>)[imp.imported];
+  if (imp.kind === "namespace") return shared;
+  return Object.hasOwn(shared, imp.imported)
+    ? (shared as Record<string, unknown>)[imp.imported]
+    : undefined;
+}
+
+function resolveSharedExpr(
+  file: ParsedFile,
+  scope: Scope,
+  expr: ts.Expression,
+): unknown {
+  const e = unwrapExpr(expr);
+  if (ts.isIdentifier(e)) return lookupSharedBinding(file, scope, e.text);
+  if (ts.isPropertyAccessExpression(e)) {
+    const base = resolveSharedExpr(file, scope, e.expression);
+    if (base && typeof base === "object" && Object.hasOwn(base, e.name.text)) {
+      return (base as Record<string, unknown>)[e.name.text];
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 function resolvePathExpr(
@@ -531,14 +606,18 @@ function resolvePathExpr(
   const e = unwrapExpr(expr);
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
     return e.text;
-  if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
-    if (e.expression.text === "R" && !isLocallyShadowed(scope, "R")) {
-      const v = (R as Record<string, unknown>)[e.name.text];
-      return typeof v === "string" ? v : null;
-    }
-    const obj = lookupSharedExport(file, scope, e.expression.text);
-    if (obj && typeof obj === "object") {
-      const v = (obj as Record<string, unknown>)[e.name.text];
+  if (ts.isPropertyAccessExpression(e)) {
+    const sharedVal = resolveSharedExpr(file, scope, e);
+    if (typeof sharedVal === "string") return sharedVal;
+    if (
+      ts.isIdentifier(e.expression) &&
+      e.expression.text === "R" &&
+      !isLocallyShadowed(scope, "R") &&
+      !file.imports.has("R")
+    ) {
+      const v = Object.hasOwn(R, e.name.text)
+        ? (R as Record<string, unknown>)[e.name.text]
+        : undefined;
       return typeof v === "string" ? v : null;
     }
     return null;
@@ -546,7 +625,7 @@ function resolvePathExpr(
   if (ts.isIdentifier(e)) {
     const c = prog.lookupConst(file, scope, e.text);
     if (c) return resolvePathExpr(prog, c.file, c.scope, c.expr, depth + 1);
-    const v = lookupSharedExport(file, scope, e.text);
+    const v = lookupSharedBinding(file, scope, e.text);
     return typeof v === "string" ? v : null;
   }
   if (ts.isTemplateExpression(e)) {
@@ -1217,17 +1296,22 @@ function callFn(
     localEnv.set(p.name, v ?? UNKNOWN);
   }
   let res: Flow;
+  const fnScope: Scope = {
+    parent: fn.scope,
+    fns: new Map(),
+    consts: new Map(),
+    bindings: new Set(),
+  };
+  for (const p of fn.node.parameters)
+    collectBindingNames(p.name, fnScope.bindings);
   if (ts.isBlock(fn.body)) {
-    const childScope: Scope = {
-      parent: fn.scope,
-      fns: new Map(),
-      consts: new Map(),
-    };
-    collectScopeDecls(fn.body.statements, fn.file, childScope, false);
+    for (const st of fn.body.statements)
+      collectHoistedVars(st, fnScope.bindings);
+    collectScopeDecls(fn.body.statements, fn.file, fnScope, false);
     res = execBlock(
       prog,
       fn.file,
-      childScope,
+      fnScope,
       localEnv,
       fn.body.statements,
       interactive,
@@ -1238,7 +1322,7 @@ function callFn(
     const r = evalExpr(
       prog,
       fn.file,
-      fn.scope,
+      fnScope,
       localEnv,
       fn.body,
       interactive,
@@ -1303,7 +1387,12 @@ function execStmt(
   nextCb?: () => Flow,
 ): Flow {
   if (ts.isBlock(stmt)) {
-    const child: Scope = { parent: scope, fns: new Map(), consts: new Map() };
+    const child: Scope = {
+      parent: scope,
+      fns: new Map(),
+      consts: new Map(),
+      bindings: new Set(),
+    };
     collectScopeDecls(stmt.statements, file, child, false);
     return execBlock(
       prog,
@@ -1728,20 +1817,82 @@ export function interactiveRoutes(
       scope: Scope,
       loopVars: ReadonlyMap<string, string[]>,
     ) => {
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        const fnScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
+        if (
+          (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) &&
+          node.name
+        ) {
+          fnScope.bindings.add(node.name.text);
+        }
+        for (const p of node.parameters) {
+          collectBindingNames(p.name, fnScope.bindings);
+        }
+        if (node.body) {
+          if (ts.isBlock(node.body)) {
+            for (const st of node.body.statements)
+              collectHoistedVars(st, fnScope.bindings);
+            collectScopeDecls(node.body.statements, file, fnScope, false);
+            for (const st of node.body.statements) walk(st, fnScope, loopVars);
+          } else {
+            walk(node.body, fnScope, loopVars);
+          }
+        }
+        return;
+      }
+
       if (ts.isBlock(node)) {
         const child: Scope = {
           parent: scope,
           fns: new Map(),
           consts: new Map(),
+          bindings: new Set(),
         };
         collectScopeDecls(node.statements, file, child, false);
         for (const st of node.statements) walk(st, child, loopVars);
         return;
       }
 
+      if (ts.isCatchClause(node)) {
+        const catchScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
+        if (node.variableDeclaration) {
+          collectBindingNames(
+            node.variableDeclaration.name,
+            catchScope.bindings,
+          );
+        }
+        collectScopeDecls(node.block.statements, file, catchScope, false);
+        for (const st of node.block.statements) walk(st, catchScope, loopVars);
+        return;
+      }
+
       if (ts.isForOfStatement(node)) {
         let nextLoopVars = loopVars;
+        const forScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
         if (ts.isVariableDeclarationList(node.initializer)) {
+          for (const d of node.initializer.declarations) {
+            collectBindingNames(d.name, forScope.bindings);
+          }
           const d = node.initializer.declarations[0];
           const methods = stringArrayLiteral(node.expression);
           if (d && ts.isIdentifier(d.name) && methods) {
@@ -1750,7 +1901,26 @@ export function interactiveRoutes(
             nextLoopVars = m;
           }
         }
-        walk(node.statement, scope, nextLoopVars);
+        walk(node.statement, forScope, nextLoopVars);
+        return;
+      }
+
+      if (ts.isForStatement(node) || ts.isForInStatement(node)) {
+        const forScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
+        if (
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) {
+            collectBindingNames(d.name, forScope.bindings);
+          }
+        }
+        walk(node.statement, forScope, loopVars);
         return;
       }
 

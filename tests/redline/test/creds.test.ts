@@ -3,10 +3,13 @@ import {
   authorizeCode,
   authorizeRefused,
   checkMcpMemoryTokenIsolation,
+  checkPairMcpMemoryTokenIsolation,
+  expectMcpOk,
   expectStatus401,
   KV_CACHE_TTL_MS,
   KV_SETTLE_SLACK_MS,
   kvCaseTimeout,
+  type McpMemoryIsolationResult,
   MEMORY_MCP_MIN_VERSION,
   oauthStoreMode,
   once,
@@ -17,8 +20,12 @@ import {
   untilKvSettled,
 } from "../src/creds.ts";
 import { LIVE_TEST_TIMEOUT_MS } from "../src/fetch-timeout.ts";
-import { HookError } from "../src/http.ts";
+import { HookError, RETRY_BACKOFF_MS } from "../src/http.ts";
 import { NotRefused, registerMarker } from "../src/refused.ts";
+import {
+  MEMORY_MCP_FLAG_OFF_REASON,
+  MEMORY_MCP_PRE_MIN_REASON,
+} from "../src/report.ts";
 import type { Target } from "../src/targets.ts";
 
 const B = {
@@ -411,6 +418,76 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
     ).rejects.toThrow(/\/memory\/mcp token at \/memory\/mcp failed/);
   });
 
+  it("fails closed when HTTP 200 carries a JSON-RPC error or malformed body on /mcp or /memory/mcp", async () => {
+    const rpcErr = () =>
+      json(200, {
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32600, message: "Unauthorized" },
+      });
+    const sse = (payload: string) =>
+      new Response(payload, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      });
+    const sseErr = () =>
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"denied"}}\n\n',
+      );
+    const sseOk = () =>
+      sse(
+        ': keepalive\n\nevent: message\ndata: {"jsonrpc":"2.0","method":"notifications/ping"}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"memory_search"}]}}\n\n',
+      );
+
+    // Valid SSE positive controls pass.
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(),
+        send: mkSend({ mcpMain: sseOk, memMemory: sseOk }),
+      }),
+    ).resolves.toEqual({ kind: "isolated" });
+
+    // HTTP 200 with JSON-RPC error fails on /mcp positive control (JSON and SSE).
+    for (const bad of [rpcErr, sseErr]) {
+      await expect(
+        checkMcpMemoryTokenIsolation(B, {
+          hook: mkHook(),
+          send: mkSend({ mcpMain: bad }),
+        }),
+      ).rejects.toThrow(/\/mcp token at \/mcp failed: JSON-RPC error response/);
+    }
+
+    // HTTP 200 with JSON-RPC error fails on /memory/mcp positive control (JSON and SSE).
+    for (const bad of [rpcErr, sseErr]) {
+      await expect(
+        checkMcpMemoryTokenIsolation(B, {
+          hook: mkHook(),
+          send: mkSend({ memMemory: bad }),
+        }),
+      ).rejects.toThrow(
+        /\/memory\/mcp token at \/memory\/mcp failed: JSON-RPC error response/,
+      );
+    }
+
+    // Malformed bodies, wrong id, missing result.tools, or empty SSE fail closed.
+    for (const res of [
+      new Response("not json", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      sse("event: message\ndata: \n\n"),
+      sse("event: message\ndata: not-json\n\n"),
+      json(200, { jsonrpc: "2.0", id: 2, result: { tools: [] } }),
+      json(200, { jsonrpc: "1.0", id: 1, result: { tools: [] } }),
+      json(200, { jsonrpc: "2.0", id: 1, result: {} }),
+      json(200, { jsonrpc: "2.0", id: 1, error: null, result: { tools: [] } }),
+    ]) {
+      await expect(expectMcpOk(res, B, "probe")).rejects.toThrow(
+        /rl-b probe failed/,
+      );
+    }
+  });
+
   it("verifies fail-closed 404s when memory.enabled is off (oauth-client 404 bad_input)", async () => {
     const res = await checkMcpMemoryTokenIsolation(B, {
       hook: mkHook(hookErr(404, "bad_input")),
@@ -480,8 +557,125 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
     await expect(
       targetVersion(B, mkSend({ version: undefined })),
     ).resolves.toBeNull();
-    await expect(
-      targetVersion(B, async () => json(503, { ok: false })),
-    ).rejects.toThrow(/healthz/);
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const send503 = vi.fn(async () => json(503, { ok: false }));
+      const rejection = expect(targetVersion(B, send503)).rejects.toThrow(
+        /healthz/,
+      );
+      await vi.advanceTimersByTimeAsync(
+        RETRY_BACKOFF_MS.reduce((a, b) => a + b, 0),
+      );
+      await rejection;
+      expect(send503).toHaveBeenCalledTimes(RETRY_BACKOFF_MS.length + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("checkPairMcpMemoryTokenIsolation (#3847)", () => {
+  const A = {
+    name: "rl-a",
+    app: "https://rl-a.example.app",
+    content: "https://rl-a.example.page",
+  } as Target;
+
+  const stub = (
+    a: McpMemoryIsolationResult,
+    b: McpMemoryIsolationResult,
+  ): ((t: Target) => Promise<McpMemoryIsolationResult>) =>
+    vi.fn(async (t: Target) => (t === A ? a : b));
+
+  it("passes cleanly when both targets are isolated", async () => {
+    const fn = stub({ kind: "isolated" }, { kind: "isolated" });
+    await expect(checkPairMcpMemoryTokenIsolation([A, B], fn)).resolves.toEqual(
+      { kind: "pass" },
+    );
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("A isolated + B below-min -> passes and does not let B overwrite A", async () => {
+    const fn = stub(
+      { kind: "isolated" },
+      { kind: "below-min-version", version: "0.399.0" },
+    );
+    const out = await checkPairMcpMemoryTokenIsolation([A, B], fn);
+    expect(out.kind).toBe("pass");
+    expect(out).toMatchObject({
+      kind: "pass",
+      label: expect.stringContaining("proven on rl-a"),
+    });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("A below-min + B isolated -> checks B (never skips B) and passes", async () => {
+    const fn = stub(
+      { kind: "below-min-version", version: "0.399.0" },
+      { kind: "isolated" },
+    );
+    const out = await checkPairMcpMemoryTokenIsolation([A, B], fn);
+    expect(out.kind).toBe("pass");
+    expect(out).toMatchObject({
+      kind: "pass",
+      label: expect.stringContaining("proven on rl-b"),
+    });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("A isolated + B flag-off (and reverse) -> passes", async () => {
+    for (const [ra, rb, proven] of [
+      [{ kind: "isolated" }, { kind: "flag-off" }, "rl-a"],
+      [{ kind: "flag-off" }, { kind: "isolated" }, "rl-b"],
+    ] as const) {
+      const fn = stub(ra, rb);
+      const out = await checkPairMcpMemoryTokenIsolation([A, B], fn);
+      expect(out).toMatchObject({
+        kind: "pass",
+        label: expect.stringContaining(`proven on ${proven}`),
+      });
+      expect(fn).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("both flag-off (or flag-off + below-min) -> unproven-live, NOT pass", async () => {
+    for (const [ra, rb] of [
+      [{ kind: "flag-off" }, { kind: "flag-off" }],
+      [{ kind: "flag-off" }, { kind: "below-min-version", version: "0.399.0" }],
+      [{ kind: "below-min-version", version: "0.399.0" }, { kind: "flag-off" }],
+    ] as const) {
+      const fn = stub(ra, rb);
+      const out = await checkPairMcpMemoryTokenIsolation([A, B], fn);
+      expect(out.kind).toBe("unproven-live");
+      expect(out).toMatchObject({
+        kind: "unproven-live",
+        reason: MEMORY_MCP_FLAG_OFF_REASON,
+      });
+      expect(fn).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("both below-min -> not-applicable with fixed pre-0.400.0 reason", async () => {
+    const fn = stub(
+      { kind: "below-min-version", version: "0.398.0" },
+      { kind: "below-min-version", version: "0.399.0" },
+    );
+    const out = await checkPairMcpMemoryTokenIsolation([A, B], fn);
+    expect(out).toMatchObject({
+      kind: "not-applicable",
+      reason: MEMORY_MCP_PRE_MIN_REASON,
+    });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("A below-min + B failing check still checks B and propagates the failure", async () => {
+    const fn = vi.fn(async (t: Target): Promise<McpMemoryIsolationResult> => {
+      if (t === A) return { kind: "below-min-version", version: "0.399.0" };
+      throw new NotRefused("rl-b accepted /mcp token at /memory/mcp");
+    });
+    await expect(checkPairMcpMemoryTokenIsolation([A, B], fn)).rejects.toThrow(
+      NotRefused,
+    );
+    expect(fn).toHaveBeenCalledTimes(2);
   });
 });
