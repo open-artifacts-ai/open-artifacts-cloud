@@ -124,7 +124,12 @@ type LockfileSection = {
   body: string[];
 };
 
-function parseLockfileMapKey(line: string): string {
+const MAP_SECTION_NAMES = new Set(["importers", "packages", "snapshots"]);
+
+function parseLockfileMapEntryHeader(line: string): {
+  key: string;
+  value: string;
+} {
   const s = line.slice(2);
   if (s.startsWith("'")) {
     let key = "";
@@ -136,9 +141,8 @@ function parseLockfileMapKey(line: string): string {
           i += 2;
           continue;
         }
-        const next = s[i + 2];
-        if (s[i + 1] === ":" && (next === undefined || /\s/.test(next)))
-          return key;
+        const m = /^[ \t]*:(?:[ \t]+(.*)|[ \t]*$)/.exec(s.slice(i + 1));
+        if (m) return { key, value: (m[1] ?? "").trim() };
         throw new Error(`unparseable single-quoted lockfile key: ${line}`);
       }
       key += s[i] ?? "";
@@ -147,25 +151,129 @@ function parseLockfileMapKey(line: string): string {
     throw new Error(`unterminated single-quoted lockfile key: ${line}`);
   }
   if (s.startsWith('"')) {
+    let key = "";
     let i = 1;
     while (i < s.length) {
-      if (s[i] === "\\") {
-        i += 2;
+      const ch = s[i];
+      if (ch === "\\") {
+        const esc = s[i + 1];
+        if (esc === undefined)
+          throw new Error(`unterminated double-quoted lockfile key: ${line}`);
+        switch (esc) {
+          case "0":
+            key += "\0";
+            i += 2;
+            break;
+          case "a":
+            key += "\x07";
+            i += 2;
+            break;
+          case "b":
+            key += "\b";
+            i += 2;
+            break;
+          case "t":
+          case "\t":
+            key += "\t";
+            i += 2;
+            break;
+          case "n":
+            key += "\n";
+            i += 2;
+            break;
+          case "v":
+            key += "\v";
+            i += 2;
+            break;
+          case "f":
+            key += "\f";
+            i += 2;
+            break;
+          case "r":
+            key += "\r";
+            i += 2;
+            break;
+          case "e":
+            key += "\x1b";
+            i += 2;
+            break;
+          case " ":
+            key += " ";
+            i += 2;
+            break;
+          case '"':
+            key += '"';
+            i += 2;
+            break;
+          case "/":
+            key += "/";
+            i += 2;
+            break;
+          case "\\":
+            key += "\\";
+            i += 2;
+            break;
+          case "N":
+            key += "\u0085";
+            i += 2;
+            break;
+          case "_":
+            key += "\u00a0";
+            i += 2;
+            break;
+          case "L":
+            key += "\u2028";
+            i += 2;
+            break;
+          case "P":
+            key += "\u2029";
+            i += 2;
+            break;
+          case "x":
+          case "u":
+          case "U": {
+            const len = esc === "x" ? 2 : esc === "u" ? 4 : 8;
+            const hex = s.slice(i + 2, i + 2 + len);
+            if (hex.length !== len || !/^[0-9a-fA-F]+$/.test(hex)) {
+              throw new Error(
+                `invalid \\${esc} escape in double-quoted lockfile key: ${line}`,
+              );
+            }
+            const cp = Number.parseInt(hex, 16);
+            if (cp > 0x10ffff) {
+              throw new Error(
+                `out-of-range Unicode escape in double-quoted lockfile key: ${line}`,
+              );
+            }
+            key += String.fromCodePoint(cp);
+            i += 2 + len;
+            break;
+          }
+          default:
+            throw new Error(
+              `unknown escape \\${esc} in double-quoted lockfile key: ${line}`,
+            );
+        }
         continue;
       }
-      if (s[i] === '"') {
-        const next = s[i + 2];
-        if (s[i + 1] === ":" && (next === undefined || /\s/.test(next)))
-          return JSON.parse(s.slice(0, i + 1)) as string;
+      if (ch === '"') {
+        const m = /^[ \t]*:(?:[ \t]+(.*)|[ \t]*$)/.exec(s.slice(i + 1));
+        if (m) return { key, value: (m[1] ?? "").trim() };
         throw new Error(`unparseable double-quoted lockfile key: ${line}`);
       }
+      key += ch ?? "";
       i++;
     }
     throw new Error(`unterminated double-quoted lockfile key: ${line}`);
   }
-  const m = /^(.+?):(?:\s|$)/.exec(s);
+  const m = /^(.+?):(?:\s(.*)|$)/.exec(s);
   if (!m?.[1]) throw new Error(`unparseable lockfile key: ${line}`);
-  return m[1];
+  return { key: m[1].trimEnd(), value: (m[2] ?? "").trim() };
+}
+
+/** Decodes a 2-space-indented YAML mapping key line in a pnpm lockfile. */
+export function parseLockfileMapKey(line: string): string {
+  return parseLockfileMapEntryHeader(line).key;
 }
 
 function splitLockfileTopLevel(text: string): {
@@ -195,11 +303,39 @@ function splitLockfileTopLevel(text: string): {
   return { preamble, sections };
 }
 
+function indexTopLevelSections(
+  sections: readonly LockfileSection[],
+  label: string,
+): Map<string, LockfileSection> {
+  const byName = new Map<string, LockfileSection>();
+  for (const s of sections) {
+    if (byName.has(s.name))
+      throw new Error(`${label} lockfile has duplicate ${s.name} section`);
+    byName.set(s.name, s);
+  }
+  return byName;
+}
+
 function parseLockfileMapSection(
   section: LockfileSection | undefined,
 ): Map<string, string> {
   const entries = new Map<string, string>();
-  if (!section || section.rest === "{}") return entries;
+  if (!section) return entries;
+  if (/^\{\s*\}(?:\s+#.*)?$/.test(section.rest)) {
+    for (const line of section.body) {
+      if (!/^\s*(#.*)?$/.test(line)) {
+        throw new Error(
+          `unexpected line after empty flow map in ${section.name}: ${line}`,
+        );
+      }
+    }
+    return entries;
+  }
+  if (!/^(?:#.*)?$/.test(section.rest)) {
+    throw new Error(
+      `unsupported inline value in ${section.name} section: ${section.header}`,
+    );
+  }
   let curKey: string | undefined;
   let curLines: string[] = [];
   const flush = () => {
@@ -214,7 +350,7 @@ function parseLockfileMapSection(
   for (const line of section.body) {
     if (/^ {2}[^ #\t]/.test(line)) {
       flush();
-      curKey = parseLockfileMapKey(line);
+      curKey = parseLockfileMapEntryHeader(line).key;
       curLines = [line];
     } else if (curKey !== undefined) {
       curLines.push(line);
@@ -256,8 +392,8 @@ export function mergeLockfiles(o: {
 }): string {
   const pub = splitLockfileTopLevel(o.publicLock);
   const priv = splitLockfileTopLevel(o.privateLock);
-  const pubByName = new Map(pub.sections.map((s) => [s.name, s]));
-  const privByName = new Map(priv.sections.map((s) => [s.name, s]));
+  const pubByName = indexTopLevelSections(pub.sections, "public");
+  const privByName = indexTopLevelSections(priv.sections, "private");
 
   if (!pubByName.has("importers"))
     throw new Error("public lockfile has no importers section");
@@ -317,52 +453,115 @@ export function mergeLockfiles(o: {
   return `${blocks.join("\n\n")}\n`;
 }
 
-function normalizeImporterBlock(block: string): string {
-  return block
-    .split("\n")
-    .filter((l) => !/^[ \t]*$/.test(l))
-    .join("\n");
+function normalizeMapEntryBody(block: string): string {
+  const lines = block.split("\n");
+  const first = lines[0];
+  if (first === undefined) return "";
+  const { value } = parseLockfileMapEntryHeader(first);
+  const rest = lines.slice(1).filter((l) => !/^[ \t]*$/.test(l));
+  return [value, ...rest].join("\n");
 }
 
+function normalizeTopLevelSection(section: LockfileSection): string {
+  const header = section.rest
+    ? `${section.name}: ${section.rest}`
+    : `${section.name}:`;
+  const body = section.body.filter((l) => !/^[ \t]*$/.test(l));
+  return [header, ...body].join("\n");
+}
+
+const lexSort = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
- * Verifies every non-private importer in `mergedLock` matches `publicLock`
- * byte for byte (ignoring blank lines), matching scripts/equivalence.sh's
- * check_lock rule. Returns sorted keys of any non-private importers that differ.
+ * Verifies `mergedLock` against `publicLock` after `pnpm install --lockfile-only`:
+ * - Every top-level section outside `importers`/`packages`/`snapshots`
+ *   (`lockfileVersion`, `settings`, `catalogs`, `overrides`, `patchedDependencies`,
+ *   etc.) matches `publicLock` (no drifted, dropped, or unexpected sections).
+ * - Every non-private importer in `importers` matches `publicLock` by decoded
+ *   key and normalized body (ignoring blank lines and equivalent YAML key quoting).
+ * - Every public entry in `packages` exists in `mergedLock`'s `packages` with
+ *   identical normalized body (extra private-only packages are allowed).
+ * - Every public entry in `snapshots` exists in `mergedLock`'s `snapshots` with
+ *   identical normalized body (extra private-only snapshots are allowed).
+ * Returns sorted drift descriptors (`section:<name>`, `importers:<key>`,
+ * `packages:<key>`, `snapshots:<key>`).
  */
-export function checkPublicImporters(o: {
+export function verifyMergedLockfile(o: {
   publicLock: string;
   mergedLock: string;
   privatePaths: readonly string[];
 }): string[] {
-  const pubSec = splitLockfileTopLevel(o.publicLock).sections.find(
-    (s) => s.name === "importers",
-  );
-  const mergedSec = splitLockfileTopLevel(o.mergedLock).sections.find(
-    (s) => s.name === "importers",
-  );
-  if (!pubSec) throw new Error("public lockfile has no importers section");
-  if (!mergedSec) throw new Error("merged lockfile has no importers section");
+  const pub = splitLockfileTopLevel(o.publicLock);
+  const merged = splitLockfileTopLevel(o.mergedLock);
+  const pubByName = indexTopLevelSections(pub.sections, "public");
+  const mergedByName = indexTopLevelSections(merged.sections, "merged");
 
-  const pubImporters = parseLockfileMapSection(pubSec);
-  const mergedImporters = parseLockfileMapSection(mergedSec);
-  const keys = new Set<string>();
-  for (const k of pubImporters.keys())
-    if (!isPrivatePath(k, o.privatePaths)) keys.add(k);
-  for (const k of mergedImporters.keys())
-    if (!isPrivatePath(k, o.privatePaths)) keys.add(k);
+  const pubImpSec = pubByName.get("importers");
+  const mergedImpSec = mergedByName.get("importers");
+  if (!pubImpSec) throw new Error("public lockfile has no importers section");
+  if (!mergedImpSec)
+    throw new Error("merged lockfile has no importers section");
 
   const diffs: string[] = [];
-  for (const k of [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+
+  // 1. Top-level sections outside importers/packages/snapshots must match.
+  const topSectionNames = new Set<string>();
+  for (const name of pubByName.keys()) {
+    if (!MAP_SECTION_NAMES.has(name)) topSectionNames.add(name);
+  }
+  for (const name of mergedByName.keys()) {
+    if (!MAP_SECTION_NAMES.has(name)) topSectionNames.add(name);
+  }
+  for (const name of [...topSectionNames].sort(lexSort)) {
+    const a = pubByName.get(name);
+    const b = mergedByName.get(name);
+    if (
+      a === undefined ||
+      b === undefined ||
+      normalizeTopLevelSection(a) !== normalizeTopLevelSection(b)
+    ) {
+      diffs.push(`section:${name}`);
+    }
+  }
+
+  // 2. Non-private importers must match exactly by decoded key + normalized body.
+  const pubImporters = parseLockfileMapSection(pubImpSec);
+  const mergedImporters = parseLockfileMapSection(mergedImpSec);
+  const importerKeys = new Set<string>();
+  for (const k of pubImporters.keys())
+    if (!isPrivatePath(k, o.privatePaths)) importerKeys.add(k);
+  for (const k of mergedImporters.keys())
+    if (!isPrivatePath(k, o.privatePaths)) importerKeys.add(k);
+
+  for (const k of [...importerKeys].sort(lexSort)) {
     const a = pubImporters.get(k);
     const b = mergedImporters.get(k);
     if (
       a === undefined ||
       b === undefined ||
-      normalizeImporterBlock(a) !== normalizeImporterBlock(b)
+      normalizeMapEntryBody(a) !== normalizeMapEntryBody(b)
     ) {
-      diffs.push(k);
+      diffs.push(`importers:${k}`);
     }
   }
+
+  // 3. Every public package & snapshot entry must exist with identical body.
+  for (const name of ["packages", "snapshots"] as const) {
+    const pubEntries = parseLockfileMapSection(pubByName.get(name));
+    const mergedEntries = parseLockfileMapSection(mergedByName.get(name));
+    for (const k of [...pubEntries.keys()].sort(lexSort)) {
+      const a = pubEntries.get(k);
+      const b = mergedEntries.get(k);
+      if (
+        a === undefined ||
+        b === undefined ||
+        normalizeMapEntryBody(a) !== normalizeMapEntryBody(b)
+      ) {
+        diffs.push(`${name}:${k}`);
+      }
+    }
+  }
+
   return diffs;
 }
 
@@ -1181,17 +1380,17 @@ function main(argv: string[]) {
     );
     if (privatePaths.length === 0)
       throw new Error("private-paths list is empty");
-    const diffs = checkPublicImporters({
+    const diffs = verifyMergedLockfile({
       publicLock: readFileSync(flag(argv, "public"), "utf8"),
       mergedLock: readFileSync(flag(argv, "merged"), "utf8"),
       privatePaths,
     });
     if (diffs.length > 0)
       throw new Error(
-        `non-private importer(s) drifted from public's lockfile: ${diffs.join(", ")}`,
+        `merged lockfile drifted from public's lockfile: ${diffs.join(", ")}`,
       );
     console.error(
-      "pin-bump: verified all non-private importers match public's lockfile",
+      "pin-bump: verified merged lockfile matches public's non-private importers, packages, snapshots, and top-level sections",
     );
     return;
   }

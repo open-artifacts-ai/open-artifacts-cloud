@@ -12,7 +12,6 @@ import {
   applyPin,
   branchOf,
   CI_WORKFLOW,
-  checkPublicImporters,
   compareTags,
   DIRECT_FILES,
   type Exec,
@@ -24,10 +23,12 @@ import {
   mergeLockfiles,
   PIN_ONLY_STEP,
   PR_ONLY_REQUIRED_CHECKS,
+  parseLockfileMapKey,
   parsePrivatePaths,
   planDirect,
   rewritePin,
   stage,
+  verifyMergedLockfile,
 } from "./pin-bump.ts";
 import {
   PIN_FILES as GATE_PIN_FILES,
@@ -1530,7 +1531,7 @@ describe("lockfileSensitive", () => {
   });
 });
 
-describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporters)", () => {
+describe("lockfile seeding and verification (mergeLockfiles / verifyMergedLockfile)", () => {
   const PRIVATE_PATHS = parsePrivatePaths(`
     # comment line
     apps/admin/
@@ -1701,7 +1702,7 @@ describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporte
     expect(parsed.snapshots["priv-only@2.3.4"]).toEqual({});
 
     expect(
-      checkPublicImporters({
+      verifyMergedLockfile({
         publicLock: PUBLIC_LOCK,
         mergedLock: merged,
         privatePaths: PRIVATE_PATHS,
@@ -1769,7 +1770,7 @@ describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporte
     expect(parsed.packages["double-quoted@1.0.0"]).toBeDefined();
     expect(parsed.snapshots["pkg@https://example.com/a.tgz"]).toEqual({});
     expect(
-      checkPublicImporters({
+      verifyMergedLockfile({
         publicLock: pubLock,
         mergedLock: merged,
         privatePaths: PRIVATE_PATHS,
@@ -1777,22 +1778,321 @@ describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporte
     ).toEqual([]);
   });
 
-  it("checkPublicImporters reports drifted, missing, or extra non-private importers", () => {
-    const drifted = mergeLockfiles({
+  it("verifyMergedLockfile reports drifted, missing, or extra non-private importers", () => {
+    const baseMerged = mergeLockfiles({
       publicLock: PUBLIC_LOCK,
       privateLock: PRIVATE_LOCK,
       privatePaths: PRIVATE_PATHS,
-    }).replace(
+    });
+    const drifted = baseMerged.replace(
       "version: 1.4.11(vitest@4.1.12)",
       "version: 1.11.1(vitest@4.1.12)",
     );
     expect(
-      checkPublicImporters({
+      verifyMergedLockfile({
         publicLock: PUBLIC_LOCK,
         mergedLock: drifted,
         privatePaths: PRIVATE_PATHS,
       }),
-    ).toEqual(["apps/server"]);
+    ).toEqual(["importers:apps/server"]);
+
+    const extraPublic = baseMerged.replace(
+      "  packages/new-public: {}",
+      "  packages/new-public: {}\n\n  packages/unexpected: {}",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: extraPublic,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["importers:packages/unexpected"]);
+  });
+
+  it("verifyMergedLockfile catches transitive snapshot drift, package integrity drift, and settings/overrides/catalogs drift", () => {
+    const baseMerged = mergeLockfiles({
+      publicLock: PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+
+    // Transitive snapshot dependency drift
+    const snapshotDrift = baseMerged.replace(
+      "from-public: 1.0.0",
+      "from-public: 1.0.1",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: snapshotDrift,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["snapshots:shared-pkg@1.0.0"]);
+
+    // Missing public snapshot entry
+    const missingSnapshot = baseMerged.replace(
+      "  '@cloudflare/vitest-plugin@1.4.11(vitest@4.1.12)': {}\n\n",
+      "",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: missingSnapshot,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["snapshots:@cloudflare/vitest-plugin@1.4.11(vitest@4.1.12)"]);
+
+    // Package integrity/resolution drift
+    const pkgDrift = baseMerged.replace(
+      "resolution: {integrity: sha512-PUB-WINS==}",
+      "resolution: {integrity: sha512-TAMPERED==}",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: pkgDrift,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["packages:shared-pkg@1.0.0"]);
+
+    // Missing public package entry
+    const missingPkg = baseMerged.replace(
+      "  '@cloudflare/vitest-plugin@1.4.11':\n    resolution: {integrity: sha512-NEW==}\n\n",
+      "",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: missingPkg,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["packages:@cloudflare/vitest-plugin@1.4.11"]);
+
+    // Settings drift
+    const settingsDrift = baseMerged.replace(
+      "autoInstallPeers: true",
+      "autoInstallPeers: false",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: settingsDrift,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["section:settings"]);
+
+    // Overrides drift
+    const overridesDrift = baseMerged.replace("foo: 2.0.0", "foo: 3.0.0");
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: overridesDrift,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["section:overrides"]);
+
+    // Unexpected extra top-level section (e.g. catalogs added only in merged)
+    const extraCatalogs = baseMerged.replace(
+      "importers:",
+      "catalogs:\n  default:\n    react: ^19.0.0\n\nimporters:",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: extraCatalogs,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["section:catalogs"]);
+
+    // Public catalogs section drifted in merged
+    const pubWithCatalogs = PUBLIC_LOCK.replace(
+      "overrides:",
+      "catalogs:\n  default:\n    react: ^19.3.1\n\noverrides:",
+    );
+    const mergedWithCatalogs = mergeLockfiles({
+      publicLock: pubWithCatalogs,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(
+      verifyMergedLockfile({
+        publicLock: pubWithCatalogs,
+        mergedLock: mergedWithCatalogs,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual([]);
+    expect(
+      verifyMergedLockfile({
+        publicLock: pubWithCatalogs,
+        mergedLock: mergedWithCatalogs.replace(
+          "react: ^19.3.1",
+          "react: ^19.4.0",
+        ),
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["section:catalogs"]);
+  });
+
+  it("refuses non-empty inline YAML flow maps on importers/packages/snapshots instead of silently dropping entries", () => {
+    const inlineSnapshots = [
+      "lockfileVersion: '9.0'",
+      "",
+      "importers:",
+      "  .: {}",
+      "",
+      "packages: {}",
+      "",
+      "snapshots: {a@1.0.0: {}}",
+      "",
+    ].join("\n");
+    expect(() =>
+      mergeLockfiles({
+        publicLock: inlineSnapshots,
+        privateLock: PRIVATE_LOCK,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toThrow("unsupported inline value in snapshots section");
+    expect(() =>
+      verifyMergedLockfile({
+        publicLock: inlineSnapshots,
+        mergedLock: PUBLIC_LOCK,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toThrow("unsupported inline value in snapshots section");
+
+    const inlinePackages = [
+      "lockfileVersion: '9.0'",
+      "",
+      "importers:",
+      "  .: {}",
+      "",
+      "packages: {a@1.0.0: {resolution: {integrity: sha512-x}}}",
+      "",
+      "snapshots: {}",
+      "",
+    ].join("\n");
+    expect(() =>
+      mergeLockfiles({
+        publicLock: inlinePackages,
+        privateLock: PRIVATE_LOCK,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toThrow("unsupported inline value in packages section");
+
+    const inlineImporters = [
+      "lockfileVersion: '9.0'",
+      "",
+      "importers: {.: {}}",
+      "",
+    ].join("\n");
+    expect(() =>
+      mergeLockfiles({
+        publicLock: inlineImporters,
+        privateLock: PRIVATE_LOCK,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toThrow("unsupported inline value in importers section");
+
+    // Empty inline flow maps `{}` are still accepted cleanly.
+    const emptyMaps = [
+      "lockfileVersion: '9.0'",
+      "",
+      "importers:",
+      "  .: {}",
+      "",
+      "packages: {}",
+      "",
+      "snapshots: { }",
+      "",
+    ].join("\n");
+    const merged = mergeLockfiles({
+      publicLock: emptyMaps,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(
+      verifyMergedLockfile({
+        publicLock: emptyMaps,
+        mergedLock: merged,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual([]);
+  });
+
+  it("decodes YAML double-quoted scalar escapes (including \\x2e) and treats equivalent key quoting as identical", () => {
+    expect(parseLockfileMapKey('  "\\x2e":')).toBe(".");
+    expect(parseLockfileMapKey('  "\\x2e": {}')).toBe(".");
+    expect(parseLockfileMapKey('  "\\u002e":')).toBe(".");
+    expect(parseLockfileMapKey('  "\\U0000002e":')).toBe(".");
+    expect(parseLockfileMapKey('  "\\U0001f600": {}')).toBe("😀");
+    expect(parseLockfileMapKey('  "a\\"b\\\\c\\nd\\te\\/f\\ g":')).toBe(
+      'a"b\\c\nd\te/f g',
+    );
+    expect(parseLockfileMapKey("  '.': {}")).toBe(".");
+    expect(parseLockfileMapKey("  .: {}")).toBe(".");
+    expect(parseLockfileMapKey("  'it''s': {}")).toBe("it's");
+    expect(() => parseLockfileMapKey('  "\\x2g":')).toThrow(
+      "invalid \\x escape",
+    );
+    expect(() => parseLockfileMapKey('  "\\U00110000":')).toThrow(
+      "out-of-range Unicode escape",
+    );
+    expect(() => parseLockfileMapKey('  "\\q":')).toThrow("unknown escape");
+
+    const baseMerged = mergeLockfiles({
+      publicLock: PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+
+    // Equivalent quoting across importers, packages, and snapshots causes zero drift:
+    // `.` vs `'.'` vs `"\x2e"`, `'shared-pkg@1.0.0'` vs `"shared-pkg@1.0.0"` vs `shared-pkg@1.0.0`
+    const requotedMerged = baseMerged
+      .replace("  .:", "  '.':")
+      .replace("  packages/new-public: {}", "  'packages/new-public': {}")
+      .replace(
+        "  'shared-pkg@1.0.0':\n    resolution:",
+        '  "shared-pkg@1.0.0":\n    resolution:',
+      )
+      .replace(
+        "  'shared-pkg@1.0.0':\n    dependencies:",
+        "  shared-pkg@1.0.0:\n    dependencies:",
+      );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: requotedMerged,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual([]);
+
+    // Public using hex-2E double-quoted key `"\x2e"` matches plain `.` in merged without throwing or false drift
+    const hexDotPublic = PUBLIC_LOCK.replace("  .:", '  "\\x2e":');
+    const mergedFromHexDot = mergeLockfiles({
+      publicLock: hexDotPublic,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(
+      verifyMergedLockfile({
+        publicLock: hexDotPublic,
+        mergedLock: mergedFromHexDot.replace('  "\\x2e":', "  .:"),
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual([]);
+
+    // Body drift under equivalent quoting is still caught
+    const quotedWithBodyDrift = requotedMerged.replace(
+      "version: 4.1.12",
+      "version: 4.1.99",
+    );
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: quotedWithBodyDrift,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["importers:."]);
   });
 
   it("refuses lockfiles missing an importers section", () => {
@@ -1862,11 +2162,10 @@ describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporte
       );
       expect(vOk.status, vOk.stderr).toBe(0);
 
-      // Drift fails verify-lockfile loudly
-      writeFileSync(
-        outFile,
-        readFileSync(outFile, "utf8").replace("1.4.11", "1.11.1"),
-      );
+      const cleanMerged = readFileSync(outFile, "utf8");
+
+      // Importer drift fails verify-lockfile loudly
+      writeFileSync(outFile, cleanMerged.replace("1.4.11", "1.11.1"));
       const vBad = spawnSync(
         process.execPath,
         [
@@ -1883,7 +2182,30 @@ describe("lockfile seeding and verification (mergeLockfiles / checkPublicImporte
         { encoding: "utf8" },
       );
       expect(vBad.status).not.toBe(0);
-      expect(vBad.stderr).toContain("apps/server");
+      expect(vBad.stderr).toContain("importers:apps/server");
+
+      // Transitive snapshot drift also fails verify-lockfile loudly
+      writeFileSync(
+        outFile,
+        cleanMerged.replace("from-public: 1.0.0", "from-public: 1.0.2"),
+      );
+      const vBadSnap = spawnSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          script,
+          "verify-lockfile",
+          "--public",
+          pubFile,
+          "--merged",
+          outFile,
+          "--private-paths",
+          pathsFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(vBadSnap.status).not.toBe(0);
+      expect(vBadSnap.stderr).toContain("snapshots:shared-pkg@1.0.0");
 
       // Empty private-paths fails closed
       const mEmpty = spawnSync(
