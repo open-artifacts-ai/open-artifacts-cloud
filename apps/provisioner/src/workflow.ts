@@ -246,12 +246,16 @@ export async function runCreate(
     );
     // solo_start: self-serve only, after create's registry write and before
     // the install is marked ready (done) and the welcome goes out (notify).
-    // jobs.step holds JOB_STEPS values only, so it stays at `active`.
     // #845: reachable needs nothing from it (nor it from reachable), so the
     // two steps run at once; both settle before anything after them (or
-    // fail) runs, and a failure is solo_start's first (afterBoth).
+    // fail) runs, and a failure is solo_start's first (afterBoth). They
+    // share the jobs row by StepRole: solo_start is the side step (never
+    // writes jobs.step, which reachable moves on; owns attempt and
+    // retry_at), reachable runs beside it (its error never replaces a final
+    // solo_start failure), so fail stores what afterBoth throws.
+    const solo = job.source === "self-serve";
     await afterBoth(
-      job.source === "self-serve"
+      solo
         ? jobStep(
             ctx,
             step,
@@ -260,9 +264,19 @@ export async function runCreate(
             SOLO_START_STEP,
             () => soloStart(ctx, job, installId),
             "active",
+            "side",
           )
         : Promise.resolve(),
-      s("reachable", REACHABLE_STEP, () => reachable(ctx, installId, appHost)),
+      jobStep(
+        ctx,
+        step,
+        jobId,
+        "reachable",
+        REACHABLE_STEP,
+        () => reachable(ctx, installId, appHost),
+        "reachable",
+        solo ? "beside" : "alone",
+      ),
     );
     await s("notify", undefined, () => notify(ctx, job, appHost));
     await s("done", undefined, () => done(ctx, job, installId));

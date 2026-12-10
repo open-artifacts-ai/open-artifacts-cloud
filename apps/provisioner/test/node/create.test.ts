@@ -1377,7 +1377,7 @@ describe("staging disposable test-install OIDC create", () => {
 });
 
 describe("#845 timing telemetry", () => {
-  it("logs each step's and each create phase's duration: job and install ids, names and numbers only", async () => {
+  it("logs each step's and each create phase's duration: the job id, names and numbers only", async () => {
     const lines: string[] = [];
     const log = vi.spyOn(console, "log").mockImplementation((...a) => {
       lines.push(a.map(String).join(" "));

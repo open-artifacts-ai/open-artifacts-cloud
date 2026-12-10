@@ -535,6 +535,19 @@ export class FakeCf {
           this.revoker
         )
           this.revoker(d.db, String((params ?? [])[0]));
+        // As real D1: a query of several statements runs as one
+        // transaction, so a failed statement leaves none of them (#845).
+        if (splitSql(String(sql)).length > 1 && !d.db.isTransaction) {
+          d.db.exec("BEGIN");
+          try {
+            const out = this.exec(d.db, sql, params ?? []);
+            d.db.exec("COMMIT");
+            return env(out);
+          } catch (e) {
+            d.db.exec("ROLLBACK");
+            throw e;
+          }
+        }
         return env(this.exec(d.db, sql, params ?? []));
       } catch (e) {
         return fail(400, `${(e as Error).message}: SQLITE_ERROR`, 7500);

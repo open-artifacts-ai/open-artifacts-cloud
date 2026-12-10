@@ -106,23 +106,47 @@ export function delayMs(d: string | number): number {
 }
 
 /**
+ * #845: how a step shares the jobs row. `alone`: the only step running (it
+ * owns step, attempt, retry_at and the error columns). Two steps that run
+ * at once (solo_start with reachable) split the row so neither undoes the
+ * other: the `side` step never writes jobs.step (it stays where the other
+ * put it, never moved back) and owns attempt and retry_at; the step
+ * `beside` it writes jobs.step but never attempt or retry_at, and its
+ * error never replaces a side failure that is final (attempt > 0 with no
+ * retry_at), so the stored code is the side's, as afterBoth throws it.
+ */
+export type StepRole = "alone" | "side" | "beside";
+
+/**
  * Records that the job is at `name`: step, running, started_at once,
  * updated_at. A job no longer open (an R25 cancel, the sweep) is never
- * reopened: the step fails for good with its stored code.
+ * reopened: the step fails for good with its stored code. `name` null
+ * leaves jobs.step as it is; `keepRetry` leaves retry_at (#845, StepRole).
  */
 export async function markStep(
   ctx: StepCtx,
   jobId: string,
-  name: string,
+  name: string | null,
+  keepRetry = false,
 ): Promise<void> {
   const now = ctx.io.now();
+  const keep = keepRetry ? 1 : 0;
+  const db = ctx.env.PLATFORM_DB;
   const r = await transient(
-    ctx.env.PLATFORM_DB.prepare(
-      `UPDATE jobs SET step = ?2, status = 'running', retry_at = NULL, started_at = COALESCE(started_at, ?3), updated_at = ?3
+    (name === null
+      ? db
+          .prepare(
+            `UPDATE jobs SET status = 'running', retry_at = CASE WHEN ?3 = 1 THEN retry_at ELSE NULL END, started_at = COALESCE(started_at, ?2), updated_at = ?2
 WHERE id = ?1 AND status IN ('queued', 'running')`,
-    )
-      .bind(jobId, name, now)
-      .run(),
+          )
+          .bind(jobId, now, keep)
+      : db
+          .prepare(
+            `UPDATE jobs SET step = ?2, status = 'running', retry_at = CASE WHEN ?4 = 1 THEN retry_at ELSE NULL END, started_at = COALESCE(started_at, ?3), updated_at = ?3
+WHERE id = ?1 AND status IN ('queued', 'running')`,
+          )
+          .bind(jobId, name, now, keep)
+    ).run(),
   );
   if ((r.meta.changes ?? 0) > 0) return;
   const job = await readJob(ctx, jobId);
@@ -142,7 +166,10 @@ async function noteFailure(
   retryIn: number | null = null,
   fail: FailAt | null = null,
   reason: string | null = null,
+  role: StepRole = "alone",
 ): Promise<void> {
+  if (role === "beside")
+    return noteBesideFailure(ctx, jobId, err, fail, reason);
   const terminal = err instanceof NonRetryableError;
   const code = codeOf(err);
   // The code's fixed text (do_step_required's names its step, a checked
@@ -185,6 +212,36 @@ WHERE id = ?1 AND status = 'running'`,
     .catch(() => {});
   // The attempt's code is on the row now: R15's held reads answer with it
   // (a waiter for a state before the end, such as P53's lease_held).
+  await jobChanged(ctx.env, jobId);
+}
+
+/**
+ * #845: the failure of a `beside` step (StepRole): its code, text and
+ * fail_* only, never attempt or retry_at (the side step's), and never over
+ * a side failure that is final (attempt > 0, no retry_at).
+ */
+async function noteBesideFailure(
+  ctx: StepCtx,
+  jobId: string,
+  err: Error,
+  fail: FailAt | null,
+  reason: string | null,
+): Promise<void> {
+  const terminal = err instanceof NonRetryableError;
+  const message = storedMessage(errorTextOf(err), terminal ? reason : null);
+  await ctx.env.PLATFORM_DB.prepare(
+    `UPDATE jobs SET last_error_code = ?2, error_message = ?3, updated_at = ?4
+WHERE id = ?1 AND status = 'running' AND (attempt = 0 OR retry_at IS NOT NULL)`,
+  )
+    .bind(jobId, codeOf(err), message, ctx.io.now())
+    .run()
+    .catch(() => {});
+  await ctx.env.PLATFORM_DB.prepare(
+    "UPDATE jobs SET fail_at = ?2, fail_status = ?3, fail_reason = ?4 WHERE id = ?1 AND status = 'running' AND (attempt = 0 OR retry_at IS NOT NULL)",
+  )
+    .bind(jobId, fail?.at ?? null, fail?.status ?? null, fail?.reason ?? null)
+    .run()
+    .catch(() => {});
   await jobChanged(ctx.env, jobId);
 }
 
@@ -319,12 +376,14 @@ export async function jobStep<T>(
   config: WorkflowStepConfig | undefined,
   fn: () => Promise<T>,
   mark: string = name,
+  role: StepRole = "alone",
 ): Promise<T> {
   for (let round = 0; ; round++) {
     const n = round === 0 ? name : `${name}_token${round}`;
     try {
       return await stepOnce(ctx, step, jobId, n, config, fn, mark, {
         wait: round < TOKEN_WAITS,
+        role,
       });
     } catch (e) {
       if ((e as Error | null)?.message !== TOKEN_WAITING) throw e;
@@ -341,10 +400,17 @@ function stepOnce<T>(
   config: WorkflowStepConfig | undefined,
   fn: () => Promise<T>,
   mark: string,
-  o: { wait: boolean },
+  o: { wait: boolean; role: StepRole },
 ): Promise<T> {
   const body = async (): Promise<T> => {
-    await markStep(ctx, jobId, mark);
+    // #845 (StepRole): a side step leaves jobs.step where it is; a side or
+    // beside step leaves retry_at to the side step's failure and success.
+    await markStep(
+      ctx,
+      jobId,
+      o.role === "side" ? null : mark,
+      o.role !== "alone",
+    );
     let out: T;
     const t0 = ctx.io.now();
     // #845: every attempt's duration, ids and numbers only.
@@ -383,18 +449,30 @@ function stepOnce<T>(
         waits ? delayMs(TOKEN_WAIT) : null,
         failOf(e),
         waits ? null : reason,
+        o.role,
       );
       throw err;
     }
     // attempt counts the failures of the step running now (3.6, the
-    // job_retrying alert): a step that succeeded starts it over.
-    await transient(
-      ctx.env.PLATFORM_DB.prepare(
-        "UPDATE jobs SET attempt = 0, updated_at = ?2 WHERE id = ?1 AND status = 'running' AND attempt <> 0",
-      )
-        .bind(jobId, ctx.io.now())
-        .run(),
-    );
+    // job_retrying alert): a step that succeeded starts it over. #845: a
+    // beside step leaves it (and retry_at) to the side step, which clears
+    // both when it succeeds.
+    if (o.role === "side")
+      await transient(
+        ctx.env.PLATFORM_DB.prepare(
+          "UPDATE jobs SET attempt = 0, retry_at = NULL, updated_at = ?2 WHERE id = ?1 AND status = 'running' AND (attempt <> 0 OR retry_at IS NOT NULL)",
+        )
+          .bind(jobId, ctx.io.now())
+          .run(),
+      );
+    else if (o.role === "alone")
+      await transient(
+        ctx.env.PLATFORM_DB.prepare(
+          "UPDATE jobs SET attempt = 0, updated_at = ?2 WHERE id = ?1 AND status = 'running' AND attempt <> 0",
+        )
+          .bind(jobId, ctx.io.now())
+          .run(),
+      );
     return out;
   };
   return (

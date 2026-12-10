@@ -80,6 +80,7 @@ import {
   LostLease,
   MIGRATION_CHUNK_BYTES,
   MIGRATION_CHUNK_FILES,
+  type MigrationText,
   migrationChunks,
   migrationSql,
   NAMESPACES,
@@ -5311,8 +5312,13 @@ describe("#845 chunked migrations (create)", () => {
       get(t, k, r) {
         const v = Reflect.get(t, k, r);
         if (k !== "d1Query") return typeof v === "function" ? v.bind(t) : v;
-        return (id: string, sql: string, params?: unknown[]) => {
-          const run = () => t.d1Query(id, sql, params);
+        return (
+          id: string,
+          sql: string,
+          params?: unknown[],
+          o?: { once?: boolean },
+        ) => {
+          const run = () => t.d1Query(id, sql, params, o);
           const files = sql.match(/INSERT INTO d1_migrations/g)?.length ?? 0;
           return files > 1 ? wrap(n++, run) : run();
         };
@@ -5327,7 +5333,7 @@ describe("#845 chunked migrations (create)", () => {
     // Every file once, in release order, a chunk at a time.
     expect(queries.flat()).toEqual(SERVER_MIGRATIONS);
     expect(queries).toEqual(
-      migrationChunks(MIGRATION_FILES).map((c) => c.map((f) => f.name)),
+      migrationChunks(MIGRATION_FILES).map((c) => c.map((t) => t.file.name)),
     );
     expect(queries.length).toBeLessThanOrEqual(
       Math.ceil(SERVER_MIGRATIONS.length / 4),
@@ -5395,12 +5401,19 @@ describe("#845 chunked migrations (create)", () => {
     await p.create(input());
     const queries = migrationQueries(s.fake);
     const chunks = migrationChunks(MIGRATION_FILES);
-    // Chunk 0 whole, chunk 1 file by file, the rest whole.
-    expect(queries).toEqual([
-      (chunks[0] as ReleaseFile[]).map((f) => f.name),
-      ...(chunks[1] as ReleaseFile[]).map((f) => [f.name]),
-      ...chunks.slice(2).map((c) => c.map((f) => f.name)),
-    ]);
+    // The second chunk of several files (n === 1) went file by file; every
+    // other chunk as it was.
+    const target = chunks
+      .map((c, i) => (c.length > 1 ? i : -1))
+      .filter((i) => i >= 0)[1];
+    expect(target).toBeDefined();
+    expect(queries).toEqual(
+      chunks.flatMap((c, i) =>
+        i === target
+          ? c.map((t) => [t.file.name])
+          : [c.map((t) => t.file.name)],
+      ),
+    );
     expect(snapshot(installDb(s))).toEqual(
       await sequential(s, MIGRATION_FILES),
     );
@@ -5460,6 +5473,135 @@ describe("#845 chunked migrations (create)", () => {
     );
   });
 
+  /**
+   * A setup whose Cloudflare client sees `answer` for each request that
+   * carries several migration files (the n-th such request): undefined
+   * passes it on as it is.
+   */
+  const chunkFetch = (
+    s: ReturnType<typeof setup>,
+    answer: (
+      n: number,
+      send: () => Promise<Response>,
+    ) => Promise<Response> | undefined,
+  ) => {
+    let n = 0;
+    const fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      const send = () => s.fake.fetch(u as string, init);
+      if ((body.match(/INSERT INTO d1_migrations/g)?.length ?? 0) > 1)
+        return answer(n++, send) ?? send();
+      return send();
+    }) as typeof globalThis.fetch;
+    return cfClient({
+      accountId: s.fake.accountId,
+      token: s.fake.token,
+      fetch,
+      sleep: async () => {},
+    });
+  };
+  const gateway = (status: number) => new Response("upstream gone", { status });
+  const chunkSends = (s: ReturnType<typeof setup>, name: string) =>
+    s.fake.raw.filter(
+      (r) =>
+        r.body.includes(`VALUES ('${name}')`) &&
+        (r.body.match(/INSERT INTO d1_migrations/g)?.length ?? 0) > 1,
+    ).length;
+
+  it("a chunk that landed but whose answer was lost (a 502 after commit) is sent once, never retried, and nothing is applied twice", async () => {
+    const s = setup();
+    const chunks = migrationChunks(MIGRATION_FILES);
+    const first = (chunks[0] as MigrationText[])[0]?.file.name as string;
+    const p = s.mk({
+      cf: chunkFetch(s, (n, send) =>
+        n === 0 ? send().then(() => gateway(502)) : undefined,
+      ),
+    });
+    await p.create(input());
+    // The chunk reached D1 once: cfClient's retries never re-sent it.
+    expect(chunkSends(s, first)).toBe(1);
+    expect(migrationQueries(s.fake).flat()).toEqual(SERVER_MIGRATIONS);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a chunk that timed out without landing (504) is never re-sent whole: its files go one per query at once", async () => {
+    const s = setup();
+    const chunks = migrationChunks(MIGRATION_FILES);
+    const c0 = chunks[0] as MigrationText[];
+    const p = s.mk({
+      cf: chunkFetch(s, (n) =>
+        n === 0 ? Promise.resolve(gateway(504)) : undefined,
+      ),
+    });
+    await p.create(input());
+    // The 504 never reached the fake; no whole-chunk retry did either.
+    expect(chunkSends(s, c0[0]?.file.name as string)).toBe(0);
+    expect(migrationQueries(s.fake)).toEqual([
+      ...c0.map((t) => [t.file.name]),
+      ...chunks.slice(1).map((c) => c.map((t) => t.file.name)),
+    ]);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a chunk whose file fails at its second statement rolls back whole; the files before it replay one per query, and the bad file leaves nothing", async () => {
+    const chunks = migrationChunks(MIGRATION_FILES);
+    const c0 = chunks[0] as MigrationText[];
+    expect(c0.length).toBeGreaterThan(3);
+    const bad = 3;
+    const broken = MIGRATION_FILES.map((f, i) =>
+      i === bad
+        ? {
+            name: f.name,
+            bytes: new TextEncoder().encode(
+              `${new TextDecoder().decode(f.bytes).trimEnd()}\nCREATE TABLE landed_845 (x);\nINSERT INTO no_such_table_845 VALUES (1);`,
+            ),
+          }
+        : f,
+    );
+    const s = setup({ release: makeRelease({ migrations: broken }) });
+    const e = await fails(s.p.create(input()));
+    expect(e.message).toMatch(/no_such_table_845/);
+    // The chunk, then each file before the bad one alone, then the bad one.
+    expect(migrationQueries(s.fake)).toEqual([
+      c0.map((t) => t.file.name),
+      ...c0.slice(0, bad + 1).map((t) => [t.file.name]),
+    ]);
+    const db = installDb(s);
+    expect(snapshot(db)).toEqual(
+      await sequential(s, MIGRATION_FILES.slice(0, bad)),
+    );
+    // Statement 1 of the bad file never stayed: its query rolled back too.
+    expect(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE name = 'landed_845'")
+        .all(),
+    ).toEqual([]);
+  });
+
+  it("a migration with a PRAGMA or a TEMP object goes alone, and the rows and schema match a file-by-file run", async () => {
+    const extra = [
+      "PRAGMA defer_foreign_keys = ON;\nCREATE TABLE p845 (x);",
+      "CREATE TABLE q845 (x);",
+      "CREATE TEMP TABLE scratch845 (x);\nINSERT INTO scratch845 VALUES (1);\nCREATE TABLE r845 AS SELECT x FROM scratch845;\nDROP TABLE scratch845;",
+      "CREATE TABLE s845 (x) -- trailing, no semicolon",
+    ].map((sql, i) => ({
+      name: `${9845 + i}_x${i}.sql`,
+      bytes: new TextEncoder().encode(sql),
+    }));
+    const files = [...MIGRATION_FILES, ...extra];
+    const s = setup({ release: makeRelease({ migrations: files }) });
+    await s.p.create(input());
+    const queries = migrationQueries(s.fake);
+    expect(queries.flat()).toEqual(files.map((f) => f.name));
+    expect(queries).toContainEqual(["9845_x0.sql"]);
+    expect(queries).toContainEqual(["9847_x2.sql"]);
+    expect(snapshot(installDb(s))).toEqual(await sequential(s, files));
+  });
+
   it("onTiming hears every create phase once, in order, with a duration", async () => {
     const s = setup({ brokerEnabled: true });
     const heard: [string, number][] = [];
@@ -5517,5 +5659,197 @@ describe("#845 chunked migrations (create)", () => {
     expect(q).toHaveLength(2);
     expect(q[0]).toContain("9845_a.sql");
     expect(q[1]).toContain("9846_b.sql");
+  });
+});
+
+describe("#845 parallel steps under a lost lease", () => {
+  /** A promise settled from outside: the test, not a timer, orders events. */
+  const deferred = <T = void>() => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  type Hook = (
+    method: string,
+    path: string,
+    body: string,
+    send: () => Promise<Response>,
+  ) => Promise<Response>;
+  /** A provisioner whose Cloudflare requests all pass through `hook`. */
+  const hooked = (s: ReturnType<typeof setup>, hook: Hook) => {
+    const fetch = (async (u: string | URL | Request, init?: RequestInit) =>
+      hook(
+        init?.method ?? "GET",
+        new URL(String(u)).pathname,
+        typeof init?.body === "string" ? init.body : "",
+        () => s.fake.fetch(u as string, init),
+      )) as typeof globalThis.fetch;
+    return s.mk({
+      cf: cfClient({
+        accountId: s.fake.accountId,
+        token: s.fake.token,
+        fetch,
+        sleep: async () => {},
+      }),
+    });
+  };
+  /** Another operation takes the install's lease. */
+  const steal = (s: ReturnType<typeof setup>) =>
+    s.db().prepare("UPDATE installs SET lease = 'thief-0845'").run();
+  const lostAudits = (s: ReturnType<typeof setup>) =>
+    (
+      s
+        .db()
+        .prepare(
+          "SELECT count(*) AS n FROM hosted_audit WHERE action = 'create.lost_lease'",
+        )
+        .get() as { n: number }
+    ).n;
+  const platformQuery = (s: ReturnType<typeof setup>, path: string) =>
+    path.endsWith(`/d1/database/${s.pdb}/query`);
+  /**
+   * Right after the lease renew that follows a request `after` matches
+   * (and no other non-platform request between), the clock passes the
+   * fence's renew window and another operation takes the lease: every
+   * fenced write that runs next renews, at once, and finds it gone. The
+   * first of those renews (the first task's, in allInOrder's order) is held
+   * until the lost_lease audit went out: a later task finds the lease gone
+   * first, and the first task finds it already dropped.
+   */
+  const stealAfterRenew = (
+    s: ReturnType<typeof setup>,
+    after: (method: string, path: string) => boolean,
+  ): Hook => {
+    let armed = false;
+    let stolen = false;
+    let held = false;
+    const audited = deferred();
+    return async (method, path, body, send) => {
+      if (!platformQuery(s, path)) {
+        armed = !stolen && after(method, path);
+        return send();
+      }
+      if (body.includes("lost_lease")) {
+        const res = await send();
+        audited.resolve();
+        return res;
+      }
+      if (stolen && !held && body.includes("SET lease_until")) {
+        held = true;
+        await audited.promise;
+        return send();
+      }
+      const res = await send();
+      if (armed && body.includes("SET lease_until")) {
+        armed = false;
+        stolen = true;
+        await s.clock.sleep(60_000);
+        steal(s);
+      }
+      return res;
+    };
+  };
+  const lostOnce = async (
+    s: ReturnType<typeof setup>,
+    run: Promise<unknown>,
+  ) => {
+    const e = await fails(run);
+    // LostLease (lease_held), never a TypeError read as internal.
+    expect(e).toBeInstanceOf(LostLease);
+    expect(provisionErrorCode(e)).toBe("lease_held");
+    expect(e.message).toMatch(/lost the lease/);
+    // Audited once, however many tasks found the lease gone.
+    expect(lostAudits(s)).toBe(1);
+    expect(s.rows()[0]).toMatchObject({ lease: "thief-0845" });
+  };
+
+  it("D1, R2 and KV made at once: both id writes find the lease gone; one LostLease, one audit", async () => {
+    const s = setup();
+    const gate = { d1: deferred(), kv: deferred() };
+    const arrived = { d1: deferred(), kv: deferred() };
+    const audited = deferred();
+    let renews = 0;
+    let counting = false;
+    const p = hooked(s, async (method, path, body, send) => {
+      if (platformQuery(s, path)) {
+        if (body.includes("SET lease_until") && counting) renews++;
+        if (body.includes("lost_lease")) {
+          const res = await send();
+          audited.resolve();
+          return res;
+        }
+        return send();
+      }
+      const d1 = method === "POST" && /\/d1\/database$/.test(path);
+      const kv = method === "POST" && /\/storage\/kv\/namespaces$/.test(path);
+      if (d1 || kv) {
+        counting = false;
+        (d1 ? arrived.d1 : arrived.kv).resolve();
+        await (d1 ? gate.d1 : gate.kv).promise;
+      }
+      if (method === "GET" && /\/storage\/kv\/namespaces$/.test(path))
+        counting = true;
+      return send();
+    });
+    const run = p.create(input());
+    await arrived.d1.promise;
+    await arrived.kv.promise;
+    // One renew for the three tasks, not one each at once.
+    expect(renews).toBe(1);
+    steal(s);
+    // The KV task (later in order) finds the lease gone first; then the D1
+    // task, whose lease is already dropped.
+    gate.kv.resolve();
+    await audited.promise;
+    gate.d1.resolve();
+    await lostOnce(s, run);
+  });
+
+  it("route's two HOSTS writes find the lease gone at once: one LostLease, one audit, no host written", async () => {
+    const s = setup();
+    const hosts = `/namespaces/${s.hostsId}/values/`;
+    const p = hooked(
+      s,
+      stealAfterRenew(s, (m, path) => m === "GET" && path.includes(hosts)),
+    );
+    await lostOnce(s, p.create(input()));
+    expect(s.fake.kvValues(s.hostsId).size).toBe(0);
+  });
+
+  it("putEntry's two registry writes find the lease gone at once: one LostLease, one audit, neither copy written", async () => {
+    const s = setup({ brokerEnabled: true });
+    const p = hooked(
+      s,
+      stealAfterRenew(s, (m, path) => m === "GET" && path.endsWith("/secrets")),
+    );
+    await lostOnce(s, p.create(input()));
+    expect(s.fake.kvValues(s.regId).size).toBe(0);
+    expect(s.fake.kvValues(s.dirId).size).toBe(0);
+  });
+
+  it("putEntry: a failed sign-in write (the directory copy landed) fails the create, and a resume writes both", async () => {
+    const s = setup({ brokerEnabled: true });
+    s.fake.inject(
+      (m, p) => m === "PUT" && p.includes(`/namespaces/${s.regId}/values/`),
+      { status: 400 },
+    );
+    const e = await fails(s.p.create(input()));
+    expect(e.message).toContain(`/namespaces/${s.regId}/values/`);
+    const [row] = s.rows();
+    expect(row).toMatchObject({ state: "creating", lease: null });
+    expect(row.broker_kid).toBeNull();
+    expect(s.fake.kvValues(s.regId).get(registryKey(row.id))).toBeUndefined();
+    const dir = s.fake.kvValues(s.dirId).get(registryKey(row.id)) as string;
+    expect(JSON.parse(dir)).toMatchObject({ installId: row.id });
+    const inst = await s.p.create(input());
+    expect(inst.id).toBe(row.id);
+    const reg = s.fake.kvValues(s.regId).get(registryKey(row.id)) as string;
+    expect(JSON.parse(reg).keys).toEqual([
+      expect.objectContaining({ kid: s.rows()[0].broker_kid }),
+    ]);
+    expect(s.fake.kvValues(s.dirId).get(registryKey(row.id))).toBe(reg);
+    expect(await s.p.status(row.id)).toMatchObject({ registryDrift: null });
   });
 });

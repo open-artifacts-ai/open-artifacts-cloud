@@ -9,6 +9,7 @@ import {
   allInOrder,
   MIGRATION_CHUNK_BYTES,
   MIGRATION_CHUNK_FILES,
+  type MigrationText,
   migrationChunks,
   migrationSql,
 } from "../src/wfp.js";
@@ -18,8 +19,10 @@ const file = (n: number, sql: string): ReleaseFile => ({
   name: `${String(n).padStart(4, "0")}_m${n}.sql`,
   bytes: enc(sql),
 });
-const bytesOf = (c: ReleaseFile[]) =>
-  c.reduce((t, f) => t + enc(migrationSql(f)).byteLength + 1, 0);
+const bytesOf = (c: MigrationText[]) =>
+  c.reduce((t, m) => t + enc(m.sql).byteLength + 1, 0);
+const names = (chunks: MigrationText[][]) =>
+  chunks.map((c) => c.map((m) => m.file.name));
 
 describe("migrationSql", () => {
   it("is the file, a terminator when it has none, and its row", () => {
@@ -29,6 +32,67 @@ describe("migrationSql", () => {
     expect(migrationSql(file(2, "CREATE TABLE b (x)"))).toBe(
       "CREATE TABLE b (x);\nINSERT INTO d1_migrations (name) VALUES ('0002_m2.sql');",
     );
+  });
+
+  it("never ends the file on a trailing -- comment: the terminator and the row start their own lines", () => {
+    const row = (n: number) =>
+      `INSERT INTO d1_migrations (name) VALUES ('${String(n).padStart(4, "0")}_m${n}.sql');`;
+    // A statement with no ';' before a trailing comment: the ';' never
+    // lands inside the comment.
+    expect(migrationSql(file(3, "CREATE TABLE c (x) -- the c table"))).toBe(
+      `CREATE TABLE c (x) -- the c table\n;\n${row(3)}`,
+    );
+    // A comment that itself ends in ';' does not end the statement.
+    expect(migrationSql(file(4, "CREATE TABLE d (x) -- done;"))).toBe(
+      `CREATE TABLE d (x) -- done;\n;\n${row(4)}`,
+    );
+    // Ended before the comment: nothing added but the row on its own line.
+    expect(migrationSql(file(5, "CREATE TABLE e (x); -- the e table"))).toBe(
+      `CREATE TABLE e (x); -- the e table\n${row(5)}`,
+    );
+    expect(migrationSql(file(6, "CREATE TABLE f (x); /* f */"))).toBe(
+      `CREATE TABLE f (x); /* f */\n${row(6)}`,
+    );
+    // '--' and ';' inside a string or a quoted name are not a comment or an end.
+    expect(migrationSql(file(7, "INSERT INTO g VALUES ('a--b;')"))).toBe(
+      `INSERT INTO g VALUES ('a--b;');\n${row(7)}`,
+    );
+    expect(migrationSql(file(8, 'CREATE TABLE "h;--" (x)'))).toBe(
+      `CREATE TABLE "h;--" (x);\n${row(8)}`,
+    );
+  });
+
+  it("adds no empty statement for an empty or comment-only file", () => {
+    const row = (n: number) =>
+      `INSERT INTO d1_migrations (name) VALUES ('${String(n).padStart(4, "0")}_m${n}.sql');`;
+    expect(migrationSql(file(1, ""))).toBe(row(1));
+    expect(migrationSql(file(2, "  \n\t\n"))).toBe(row(2));
+    expect(migrationSql(file(3, "-- nothing yet"))).toBe(
+      `-- nothing yet\n${row(3)}`,
+    );
+    expect(migrationSql(file(4, "/* nothing; */"))).toBe(
+      `/* nothing; */\n${row(4)}`,
+    );
+  });
+
+  it("each text runs in SQLite with exactly its row", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    db.exec(
+      "CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)",
+    );
+    const files = [
+      file(1, "CREATE TABLE a (x) -- trailing"),
+      file(2, ""),
+      file(3, "-- only a comment"),
+      file(4, "CREATE TABLE b (x); -- ended"),
+      file(5, "INSERT INTO a VALUES ('--;')"),
+    ];
+    db.exec(files.map(migrationSql).join("\n"));
+    expect(
+      db.prepare("SELECT name FROM d1_migrations ORDER BY id").all(),
+    ).toEqual(files.map((f) => ({ name: f.name })));
+    expect(db.prepare("SELECT x FROM a").all()).toEqual([{ x: "--;" }]);
   });
 
   it("refuses a name that is not a migration file name", () => {
@@ -49,7 +113,7 @@ describe("migrationChunks", () => {
       file(i + 1, `CREATE TABLE t${i} (x);`.repeat((i % 7) * 40 + 1)),
     );
     const chunks = migrationChunks(files);
-    expect(chunks.flat().map((f) => f.name)).toEqual(files.map((f) => f.name));
+    expect(names(chunks).flat()).toEqual(files.map((f) => f.name));
     expect(chunks.length).toBeLessThan(files.length / 4);
   });
 
@@ -70,7 +134,7 @@ describe("migrationChunks", () => {
       big,
       file(3, "SELECT 1;"),
     ]);
-    expect(chunks.map((c) => c.map((f) => f.name))).toEqual([
+    expect(names(chunks)).toEqual([
       ["0001_m1.sql"],
       ["0002_m2.sql"],
       ["0003_m3.sql"],
@@ -82,6 +146,36 @@ describe("migrationChunks", () => {
     expect(migrationChunks(files, 1 << 20, 3).map((c) => c.length)).toEqual([
       3, 3, 1,
     ]);
+  });
+
+  it("puts a file with a PRAGMA or a TEMP object in a chunk of its own", () => {
+    const files = [
+      file(1, "CREATE TABLE a (x);"),
+      file(2, "CREATE TABLE b (x);"),
+      file(3, "PRAGMA defer_foreign_keys = ON;\nCREATE TABLE c (x);"),
+      file(4, "CREATE TABLE d (x);"),
+      file(5, "CREATE TEMP TABLE scratch (x);\nDROP TABLE scratch;"),
+      file(6, "create temporary view v as select 1;"),
+      file(7, "CREATE TABLE e (x);"),
+      file(8, "CREATE TABLE f (x);"),
+      file(9, "pragma foreign_keys = off;"),
+    ];
+    expect(names(migrationChunks(files))).toEqual([
+      ["0001_m1.sql", "0002_m2.sql"],
+      ["0003_m3.sql"],
+      ["0004_m4.sql"],
+      ["0005_m5.sql"],
+      ["0006_m6.sql"],
+      ["0007_m7.sql", "0008_m8.sql"],
+      ["0009_m9.sql"],
+    ]);
+  });
+
+  it("makes each file's text once, the text migrationSql makes", () => {
+    const files = [file(1, "CREATE TABLE a (x)"), file(2, "SELECT 1; -- x")];
+    const [chunk] = migrationChunks(files);
+    expect(chunk?.map((m) => m.sql)).toEqual(files.map(migrationSql));
+    expect(chunk?.map((m) => m.file)).toEqual(files);
   });
 
   it("has no chunk for no files", () => {

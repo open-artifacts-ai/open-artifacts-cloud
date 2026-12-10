@@ -678,40 +678,113 @@ export const MIGRATION_CHUNK_BYTES = 48 * 1024;
 export const MIGRATION_CHUNK_FILES = 24;
 
 /**
+ * The last character of `sql` that is not whitespace or inside a comment
+ * (strings and quoted names count whole), and the index just after it:
+ * `{ ch: "", end: 0 }` when there is none.
+ */
+function lastCode(sql: string): { ch: string; end: number } {
+  let ch = "";
+  let end = 0;
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i] as string;
+    const d = sql[i + 1];
+    if (c === "-" && d === "-") {
+      const e = sql.indexOf("\n", i + 2);
+      i = e < 0 ? sql.length : e + 1;
+    } else if (c === "/" && d === "*") {
+      const e = sql.indexOf("*/", i + 2);
+      i = e < 0 ? sql.length : e + 2;
+    } else if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === close) {
+          if (close !== "]" && sql[j + 1] === close) j += 2;
+          else break;
+        } else j++;
+      }
+      ch = close;
+      i = Math.min(j + 1, sql.length);
+      end = i;
+    } else {
+      if (!/\s/.test(c)) {
+        ch = c;
+        end = i + 1;
+      }
+      i++;
+    }
+  }
+  return { ch, end };
+}
+
+/**
  * One migration file as one query's text: the file, then its d1_migrations
  * row, so they land together (the text every migration has always sent).
+ * The row always starts its own line (a trailing `--` comment never swallows
+ * it); a file whose last statement has no `;` gets one, on a line of its own
+ * when the file ends in a comment; a file of only comments or nothing adds
+ * no empty statement.
  */
 export function migrationSql(f: ReleaseFile): string {
   if (!MIGRATION_RE.test(f.name))
     throw new Error(`unexpected migration file name ${f.name}`);
   const sql = new TextDecoder().decode(f.bytes).trimEnd();
-  return `${sql}${sql.endsWith(";") ? "" : ";"}\nINSERT INTO d1_migrations (name) VALUES ('${f.name}');`;
+  const row = `INSERT INTO d1_migrations (name) VALUES ('${f.name}');`;
+  const last = lastCode(sql);
+  if (last.ch === "") return sql === "" ? row : `${sql}\n${row}`;
+  if (last.ch === ";") return `${sql}\n${row}`;
+  // The statement ends at the text's end, or before a trailing comment.
+  return last.end === sql.length ? `${sql};\n${row}` : `${sql}\n;\n${row}`;
+}
+
+/**
+ * #845: a file that sets a PRAGMA or makes a TEMP object goes in a chunk of
+ * its own: both last for the query (D1 runs it as one session), so they
+ * would reach the files after it in the same chunk.
+ */
+const MIGRATION_ALONE_RE = /\b(PRAGMA|TEMP|TEMPORARY)\b/i;
+
+/** A pending migration file with its query text (migrationSql), made once. */
+export interface MigrationText {
+  file: ReleaseFile;
+  sql: string;
 }
 
 /**
  * #845: the pending files, in order, as chunks within the limits above. The
  * order never changes, so the d1_migrations rows (names and ids) are the
- * ones a file-by-file run writes.
+ * ones a file-by-file run writes. Every file's text is made (and its name
+ * checked) before any chunk is returned; a file over the byte limit, or
+ * with a PRAGMA or TEMP (MIGRATION_ALONE_RE), is a chunk of its own.
  */
 export function migrationChunks(
   files: readonly ReleaseFile[],
   maxBytes = MIGRATION_CHUNK_BYTES,
   maxFiles = MIGRATION_CHUNK_FILES,
-): ReleaseFile[][] {
-  const out: ReleaseFile[][] = [];
-  let cur: ReleaseFile[] = [];
+): MigrationText[][] {
+  const texts = files.map((file) => ({ file, sql: migrationSql(file) }));
+  const out: MigrationText[][] = [];
+  let cur: MigrationText[] = [];
   let size = 0;
-  for (const f of files) {
-    const n = new TextEncoder().encode(migrationSql(f)).byteLength + 1;
-    if (cur.length > 0 && (size + n > maxBytes || cur.length >= maxFiles)) {
-      out.push(cur);
-      cur = [];
-      size = 0;
+  const flush = () => {
+    if (cur.length > 0) out.push(cur);
+    cur = [];
+    size = 0;
+  };
+  for (const t of texts) {
+    // The text, not the bytes again: the row it adds names no PRAGMA or TEMP.
+    if (MIGRATION_ALONE_RE.test(t.sql)) {
+      flush();
+      out.push([t]);
+      continue;
     }
-    cur.push(f);
+    const n = new TextEncoder().encode(t.sql).byteLength + 1;
+    if (size + n > maxBytes || cur.length >= maxFiles) flush();
+    cur.push(t);
     size += n;
   }
-  if (cur.length > 0) out.push(cur);
+  flush();
   return out;
 }
 
@@ -2822,12 +2895,14 @@ export class WfpProvisioner {
       (this.o.oauthBornD1 === true ||
         (row.kv_id === null &&
           (resumedBornD1 || this.storedVarsOrEmpty(row).OAUTH_STORE === "d1")));
+    // One renew for the three (not one each at once); each create is still
+    // fenced, and a lease lost on any of them stops them all (LostLease).
+    await this.hold();
     const [d1Id, , kvId] = await allInOrder([
       async (): Promise<string> => {
         let d1 = res.d1;
         if (!d1) {
           assertOwnResource(n.d1, env);
-          await this.hold();
           d1 = await cf.d1Create(n.d1);
         }
         if (row.d1_id !== d1) await this.write({ d1_id: d1 });
@@ -2836,14 +2911,12 @@ export class WfpProvisioner {
       async (): Promise<void> => {
         if (await cf.r2Exists(n.r2)) return;
         assertOwnResource(n.r2, env);
-        await this.hold();
         await cf.r2Create(n.r2);
       },
       async (): Promise<string | null> => {
         let kv: string | null = res.kv;
         if (!kv && !bornD1) {
           assertOwnResource(n.kv, env);
-          await this.hold();
           kv = await cf.kvCreate(n.kv);
         }
         if (row.kv_id !== kv) await this.write({ kv_id: kv });
@@ -3384,19 +3457,36 @@ export class WfpProvisioner {
   /** The last successful renew of the held lease (the fence's throttle). */
   private renewedAt: { lease: string; at: number } | null = null;
 
+  /**
+   * The lease is gone: drops it, audits `<op>.lost_lease` once, throws
+   * LostLease. #845: re-entrant, as tasks run at once (allInOrder) may each
+   * find the lease gone; the first records it, any other (or a call after
+   * it) throws the same LostLease without a second audit.
+   */
   private async lost(): Promise<never> {
-    const h = this.held as { id: InstallId; op: string };
+    const c = this.ctx.getStore();
+    if (c?.lost !== undefined) throw new LostLease(c.lost);
+    const h = this.held;
+    if (!h) throw new LostLease("lost the lease; this operation stopped");
     this.held = null;
     const message = `install ${h.id}: lost the lease; another operation holds the install now, so this ${h.op} stopped`;
-    const c = this.ctx.getStore();
     if (c) c.lost = message;
     await this.platform.audit(h.id, `${h.op}.lost_lease`, {}).catch(() => {});
     throw new LostLease(message);
   }
 
+  /** The held lease, or LostLease once it is gone (#845: never a null read). */
+  private heldOrLost(): Held {
+    const lost = this.ctx.getStore()?.lost;
+    if (lost !== undefined) throw new LostLease(lost);
+    const h = this.held;
+    if (!h) throw new LostLease("lost the lease; this operation stopped");
+    return h;
+  }
+
   /** A write of the held row, only while the lock is still this operation's. */
   private async write(fields: Partial<InstallRow>): Promise<void> {
-    const h = this.held as { id: InstallId; lease: string };
+    const h = this.heldOrLost();
     if (!(await this.platform.update(h.id, fields, h.lease))) await this.lost();
   }
 
@@ -3406,7 +3496,7 @@ export class WfpProvisioner {
     detail: Record<string, string | number | CfAuditDetail> = {},
   ): Promise<void> {
     await this.hold();
-    const h = this.held as { id: InstallId; lease: string };
+    const h = this.heldOrLost();
     // #1930: the row is written only while the lease still holds the install.
     if (!(await this.platform.audit(h.id, action, detail, h.lease)))
       await this.lost();
@@ -5549,35 +5639,41 @@ export class WfpProvisioner {
       done,
       rec.version,
     );
-    const one = async (f: ReleaseFile) => {
-      const sql = migrationSql(f);
-      assertOwnResource(d1Name, this.env);
-      // One query: the file and its record land together or not at all.
-      await this.cf.d1Query(d1Id, sql);
-    };
     const pending = files.filter((f) => !done.has(f.name));
     if (!chunked) {
-      for (const f of pending) await one(f);
+      for (const f of pending) {
+        const sql = migrationSql(f);
+        assertOwnResource(d1Name, this.env);
+        // One query: the file and its record land together or not at all.
+        await this.cf.d1Query(d1Id, sql);
+      }
       return;
     }
-    // Every name is checked before the first write.
-    for (const f of pending) migrationSql(f);
+    // Every name is checked (and every text made) before the first write.
     for (const chunk of migrationChunks(pending)) {
+      assertOwnResource(d1Name, this.env);
       if (chunk.length === 1) {
-        await one(chunk[0] as ReleaseFile);
+        await this.cf.d1Query(d1Id, (chunk[0] as MigrationText).sql);
         continue;
       }
-      assertOwnResource(d1Name, this.env);
       await this.hold();
       try {
-        await this.cf.d1Query(d1Id, chunk.map(migrationSql).join("\n"));
+        // One try (once): a chunk that timed out or whose answer was lost
+        // is never sent again blind; d1_migrations says what landed.
+        await this.cf.d1Query(d1Id, chunk.map((t) => t.sql).join("\n"), [], {
+          once: true,
+        });
       } catch (e) {
         if (e instanceof LostLease) throw e;
         // Whatever part of the chunk landed is recorded file by file; the
         // rest runs one file per query, and a file that fails again fails
         // with its own error, as it always has.
         const now = await applied();
-        for (const f of chunk) if (!now.has(f.name)) await one(f);
+        for (const t of chunk)
+          if (!now.has(t.file.name)) {
+            assertOwnResource(d1Name, this.env);
+            await this.cf.d1Query(d1Id, t.sql);
+          }
       }
     }
   }

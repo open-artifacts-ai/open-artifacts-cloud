@@ -390,3 +390,170 @@ describe("afterBoth", () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe("#845 solo_start beside reachable: the jobs row (StepRole)", () => {
+  type Job = {
+    step: string;
+    status: string;
+    attempt: number;
+    retry_at: number | null;
+    last_error_code: string | null;
+    error_code: string | null;
+    error_message: string | null;
+  };
+  const job = (id: string) => w.job(id) as Job;
+  /**
+   * runCreate with `settled(name, ok)` heard as each step.do settles, so a
+   * test can order one step against the other without a timer.
+   */
+  async function runHeard(
+    jobId: string,
+    settled: (name: string, ok: boolean) => void,
+  ) {
+    const r = stepRunner(w.clock);
+    const inner = r.step;
+    const step = new Proxy(inner, {
+      get(t, k, rcv) {
+        const v = Reflect.get(t, k, rcv);
+        if (k !== "do") return typeof v === "function" ? v.bind(t) : v;
+        return (name: string, ...a: unknown[]) =>
+          (v as (...x: unknown[]) => Promise<unknown>).call(t, name, ...a).then(
+            (out) => {
+              settled(name, true);
+              return out;
+            },
+            (e: unknown) => {
+              settled(name, false);
+              throw e;
+            },
+          );
+      },
+    });
+    const e = await runCreate(w.ctx, event(jobId), step).then(
+      () => null,
+      (x: unknown) => x as Error,
+    );
+    return { ...r, error: e };
+  }
+  /** /healthz waits for `gate`; with `fail`, it answers 503 and the poll's sleep throws. */
+  function holdHealth(gate: Promise<void>, fail = false) {
+    const io = w.ctx.io;
+    const fetch = io.fetch;
+    const sleep = io.sleep;
+    let polling = false;
+    io.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+      if (String(u).endsWith("/healthz")) {
+        await gate;
+        if (fail) {
+          polling = true;
+          return new Response("down", { status: 503 });
+        }
+      }
+      return fetch(u as string, init);
+    }) as typeof io.fetch;
+    io.sleep = async (ms: number) => {
+      if (polling) throw new Error("poll failed");
+      return sleep(ms);
+    };
+  }
+
+  it("solo_start retrying while reachable succeeds: step stays reachable, solo_start's attempt and retry_at stay", async () => {
+    const s = selfServe("sside");
+    const second = deferred<void>();
+    const release = deferred<void>();
+    const reachableDone = deferred<void>();
+    let calls = 0;
+    w.ctx.env.BILLING = {
+      soloStart: vi.fn(async (): Promise<SoloStartResult> => {
+        calls++;
+        if (calls === 1)
+          return { ok: false, error: "unknown_install", retryable: true };
+        second.resolve();
+        await release.promise;
+        return OK;
+      }),
+    } as unknown as BillingProvisionerRpc;
+    // reachable runs only once solo_start's first attempt failed and its
+    // retry started, so its success would land after that failure.
+    holdHealth(second.promise);
+    const run = runHeard(s.jobId, (name, ok) => {
+      if (name === "reachable" && ok) reachableDone.resolve();
+    });
+    await reachableDone.promise;
+    expect(job(s.jobId)).toMatchObject({
+      status: "running",
+      // reachable moved the step on; solo_start's retry never moved it back.
+      step: "reachable",
+      // solo_start's failure count and next try: reachable's success left them.
+      attempt: 1,
+      retry_at: expect.any(Number),
+      last_error_code: "internal",
+    });
+    release.resolve();
+    const r = await run;
+    expect(r.error).toBeNull();
+    expect(job(s.jobId)).toMatchObject({
+      status: "done",
+      step: "done",
+      attempt: 0,
+      retry_at: null,
+    });
+    expect(calls).toBe(2);
+  });
+
+  it("solo_start refused for good, then reachable fails: the job fails with solo_start's error", async () => {
+    const s = selfServe("sboth1");
+    bind([{ ok: false, error: "plan_conflict", retryable: false }]);
+    const soloFailed = deferred<void>();
+    holdHealth(soloFailed.promise, true);
+    const r = await runHeard(s.jobId, (name, ok) => {
+      if (name === "solo_start" && !ok) soloFailed.resolve();
+    });
+    expect(r.error?.name).toBe("NonRetryableError");
+    // reachable failed too, after solo_start (every attempt).
+    const names = r.log.map((l) => l.name);
+    expect(
+      r.log.filter((l) => l.name === "reachable" && "error" in l),
+    ).not.toHaveLength(0);
+    expect(names.lastIndexOf("reachable")).toBeLessThan(names.indexOf("fail"));
+    expect(job(s.jobId)).toMatchObject({
+      status: "failed",
+      error_code: "internal",
+      error_message: `${JOB_ERROR_TEXT.internal} Reason: solo_start refused: plan_conflict`,
+    });
+  });
+
+  it("reachable fails first, then solo_start is refused for good: the job still fails with solo_start's error", async () => {
+    const s = selfServe("sboth2");
+    const reachableFailed = deferred<void>();
+    w.ctx.env.BILLING = {
+      soloStart: vi.fn(async (): Promise<SoloStartResult> => {
+        await reachableFailed.promise;
+        return { ok: false, error: "plan_conflict", retryable: false };
+      }),
+    } as unknown as BillingProvisionerRpc;
+    holdHealth(Promise.resolve(), true);
+    const r = await runHeard(s.jobId, (name, ok) => {
+      if (name === "reachable" && !ok) reachableFailed.resolve();
+    });
+    expect(r.error?.name).toBe("NonRetryableError");
+    expect(job(s.jobId)).toMatchObject({
+      status: "failed",
+      error_message: `${JOB_ERROR_TEXT.internal} Reason: solo_start refused: plan_conflict`,
+    });
+  });
+
+  it("reachable fails while solo_start succeeds: the job fails with reachable's error, and step never went back", async () => {
+    const s = selfServe("sreachfail");
+    bind([OK]);
+    holdHealth(Promise.resolve(), true);
+    const r = await run(w, s.jobId);
+    expect(r.error).not.toBeNull();
+    expect(job(s.jobId)).toMatchObject({
+      status: "failed",
+      error_code: "internal",
+      error_message: JOB_ERROR_TEXT.internal,
+    });
+    expect(signup(s.signupId).solo_started_at).toEqual(expect.any(Number));
+  });
+});

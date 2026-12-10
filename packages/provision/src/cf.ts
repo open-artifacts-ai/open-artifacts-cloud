@@ -57,7 +57,16 @@ export interface Cf {
   scriptsRead(): Promise<void>;
   d1Create(name: string): Promise<string>;
   d1Get(name: string): Promise<string | null>;
-  d1Query(id: string, sql: string, params?: unknown[]): Promise<D1Result[]>;
+  /**
+   * `once` (#845): one try, no retry on a lost answer or a 5xx (the caller
+   * reads what landed before it sends anything again).
+   */
+  d1Query(
+    id: string,
+    sql: string,
+    params?: unknown[],
+    o?: { once?: boolean },
+  ): Promise<D1Result[]>;
   /** GET .../time_travel/bookmark: where the database is now. Read-only. */
   d1Bookmark(id: string): Promise<string>;
   /** REST batch: the statements run as one transaction (all or none). */
@@ -449,9 +458,10 @@ export function cfClient(o: {
         throw new Error("D1 answered no bookmark");
       return r.bookmark;
     },
-    d1Query: (id, sql, params = []) =>
+    d1Query: (id, sql, params = [], q = {}) =>
       result<D1Result[]>("POST", `${acct}/d1/database/${seg(id)}/query`, {
         json: { sql, params },
+        ...(q.once ? { once: true } : {}),
       }),
     d1Batch: (id, stmts) =>
       result<D1Result[]>("POST", `${acct}/d1/database/${seg(id)}/query`, {
