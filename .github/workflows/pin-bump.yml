@@ -63,6 +63,12 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts apply --tag "$TAG" --sha "$SHA"
+      # Preserve public's exact lockfile before overlay.sh overwrites it with
+      # private's older lockfile. Copying out of public/ leaves it clean for
+      # overlay.sh rule 1.
+      - if: steps.plan.outputs.bump == 'true'
+        name: Preserve public lockfile before overlay
+        run: cp public/pnpm-lock.yaml "$RUNNER_TEMP/public-pnpm-lock.yaml"
       # overlay.sh checks that public's HEAD is the new pin's sha.
       - if: steps.plan.outputs.bump == 'true'
         name: Overlay (checks the pin; strict or pre-split from the pinned tree)
@@ -75,16 +81,32 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: public/.nvmrc
-      # The overlay holds this repo's merged lockfile; the install updates it in
-      # place for the new public importers (README, "Bumping the pin").
+      # Seed public/pnpm-lock.yaml from the target public tag's lockfile merged
+      # with private's locked private importers/packages/snapshots before running
+      # pnpm install --lockfile-only, so bumped public specifiers keep their exact
+      # public resolutions instead of re-resolving to newer npm versions (which
+      # would fail equivalence.sh).
       - if: steps.plan.outputs.bump == 'true'
         name: Regenerate the merged lockfile
-        working-directory: public
         run: |
           set -euo pipefail
-          pnpm install --lockfile-only
+          if [ -f public/scripts/ci/private-paths.txt ]; then
+            plist=public/scripts/ci/private-paths.txt
+          else
+            plist=private/private-paths.txt
+          fi
+          node --experimental-strip-types private/scripts/ci/pin-bump.ts merge-lockfile \
+            --public "$RUNNER_TEMP/public-pnpm-lock.yaml" \
+            --private private/pnpm-lock.yaml \
+            --private-paths "$plist" \
+            --out public/pnpm-lock.yaml
+          (cd public && pnpm install --lockfile-only)
+          node --experimental-strip-types private/scripts/ci/pin-bump.ts verify-lockfile \
+            --public "$RUNNER_TEMP/public-pnpm-lock.yaml" \
+            --merged public/pnpm-lock.yaml \
+            --private-paths "$plist"
           mkdir -p "$RUNNER_TEMP/lock"
-          cp pnpm-lock.yaml "$RUNNER_TEMP/lock/pnpm-lock.yaml"
+          cp public/pnpm-lock.yaml "$RUNNER_TEMP/lock/pnpm-lock.yaml"
       # Only the lockfile leaves this job, and open takes it as data.
       - if: steps.plan.outputs.bump == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

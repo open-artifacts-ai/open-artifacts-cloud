@@ -17,6 +17,8 @@
 //        node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo owner/name --base <sha> --commit <sha> --tag vX.Y.Z --sha <sha>
 //        node --experimental-strip-types scripts/ci/pin-bump.ts land --repo owner/name [--public owner/name]   (READ_TOKEN reads, GH_TOKEN writes, LAND_BOT is the land App's bot)
 //        node --experimental-strip-types scripts/ci/pin-bump.ts apply --tag vX.Y.Z --sha <40 hex> [--dir .]
+//        node --experimental-strip-types scripts/ci/pin-bump.ts merge-lockfile --public <file> --private <file> --private-paths <file> --out <file>
+//        node --experimental-strip-types scripts/ci/pin-bump.ts verify-lockfile --public <file> --merged <file> --private-paths <file>
 // `plan-direct` prints `bump=true|false`, `tag`, `sha`, `branch` for $GITHUB_OUTPUT.
 // Any API error throws, so the run is red: a bump never fails quietly.
 import { spawnSync } from "node:child_process";
@@ -89,6 +91,279 @@ export function applyPin(dir: string, tag: string, sha: string) {
     const p = join(dir, f);
     writeFileSync(p, rewritePin(readFileSync(p, "utf8"), tag, sha));
   }
+}
+
+/**
+ * Parses a private-paths.txt file (comments after `#`, blank lines, and
+ * trailing slashes stripped), matching overlay.sh and equivalence.sh.
+ */
+export function parsePrivatePaths(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.replace(/#.*$/, "").trim().replace(/\/+$/, "");
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+/** True when `path` is a listed private path or lives inside one. */
+export function isPrivatePath(
+  path: string,
+  privatePaths: readonly string[],
+): boolean {
+  for (const p of privatePaths) {
+    if (path === p || path.startsWith(`${p}/`)) return true;
+  }
+  return false;
+}
+
+type LockfileSection = {
+  name: string;
+  header: string;
+  rest: string;
+  body: string[];
+};
+
+function parseLockfileMapKey(line: string): string {
+  const s = line.slice(2);
+  if (s.startsWith("'")) {
+    let key = "";
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "'") {
+        if (s[i + 1] === "'") {
+          key += "'";
+          i += 2;
+          continue;
+        }
+        const next = s[i + 2];
+        if (s[i + 1] === ":" && (next === undefined || /\s/.test(next)))
+          return key;
+        throw new Error(`unparseable single-quoted lockfile key: ${line}`);
+      }
+      key += s[i] ?? "";
+      i++;
+    }
+    throw new Error(`unterminated single-quoted lockfile key: ${line}`);
+  }
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s[i] === '"') {
+        const next = s[i + 2];
+        if (s[i + 1] === ":" && (next === undefined || /\s/.test(next)))
+          return JSON.parse(s.slice(0, i + 1)) as string;
+        throw new Error(`unparseable double-quoted lockfile key: ${line}`);
+      }
+      i++;
+    }
+    throw new Error(`unterminated double-quoted lockfile key: ${line}`);
+  }
+  const m = /^(.+?):(?:\s|$)/.exec(s);
+  if (!m?.[1]) throw new Error(`unparseable lockfile key: ${line}`);
+  return m[1];
+}
+
+function splitLockfileTopLevel(text: string): {
+  preamble: string[];
+  sections: LockfileSection[];
+} {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const preamble: string[] = [];
+  const sections: LockfileSection[] = [];
+  let cur: LockfileSection | undefined;
+  for (const line of lines) {
+    const m = /^([^ #\t][^:\n]*):(.*)$/.exec(line);
+    if (m?.[1]) {
+      cur = {
+        name: m[1],
+        header: line,
+        rest: (m[2] ?? "").trim(),
+        body: [],
+      };
+      sections.push(cur);
+    } else if (cur) {
+      cur.body.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  return { preamble, sections };
+}
+
+function parseLockfileMapSection(
+  section: LockfileSection | undefined,
+): Map<string, string> {
+  const entries = new Map<string, string>();
+  if (!section || section.rest === "{}") return entries;
+  let curKey: string | undefined;
+  let curLines: string[] = [];
+  const flush = () => {
+    if (curKey === undefined) return;
+    while (curLines.length > 0 && curLines[curLines.length - 1] === "") {
+      curLines.pop();
+    }
+    entries.set(curKey, curLines.join("\n"));
+    curKey = undefined;
+    curLines = [];
+  };
+  for (const line of section.body) {
+    if (/^ {2}[^ #\t]/.test(line)) {
+      flush();
+      curKey = parseLockfileMapKey(line);
+      curLines = [line];
+    } else if (curKey !== undefined) {
+      curLines.push(line);
+    } else if (/^\s*(#.*)?$/.test(line)) {
+      // Blank or comment line before the first entry.
+    } else {
+      throw new Error(`unexpected line in ${section.name}: ${line}`);
+    }
+  }
+  flush();
+  return entries;
+}
+
+function formatLockfileMapSection(
+  name: string,
+  entries: Map<string, string>,
+): string {
+  if (entries.size === 0) return `${name}: {}`;
+  const keys = [...entries.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `${name}:\n\n${keys.map((k) => entries.get(k) ?? "").join("\n\n")}`;
+}
+
+/**
+ * Seeds the overlay's pnpm-lock.yaml before `pnpm install --lockfile-only`:
+ * - Every non-private importer and every top-level section (lockfileVersion,
+ *   settings, overrides, catalogs, ...) comes verbatim from `publicLock`, so
+ *   bumped public specifiers keep the target public tag's exact resolutions
+ *   instead of re-resolving to newer npm versions (which fails equivalence.sh).
+ * - Every private importer comes verbatim from `privateLock`, so private
+ *   packages keep their locked versions without unrequested upgrades.
+ * - `packages` and `snapshots` take all entries from `publicLock` (public wins
+ *   on key collision) plus any private-only entries from `privateLock`; pnpm
+ *   prunes any unreachable entries when `--lockfile-only` runs.
+ */
+export function mergeLockfiles(o: {
+  publicLock: string;
+  privateLock: string;
+  privatePaths: readonly string[];
+}): string {
+  const pub = splitLockfileTopLevel(o.publicLock);
+  const priv = splitLockfileTopLevel(o.privateLock);
+  const pubByName = new Map(pub.sections.map((s) => [s.name, s]));
+  const privByName = new Map(priv.sections.map((s) => [s.name, s]));
+
+  if (!pubByName.has("importers"))
+    throw new Error("public lockfile has no importers section");
+  if (!privByName.has("importers"))
+    throw new Error("private lockfile has no importers section");
+
+  const pubImporters = parseLockfileMapSection(pubByName.get("importers"));
+  const privImporters = parseLockfileMapSection(privByName.get("importers"));
+  const mergedImporters = new Map<string, string>();
+  for (const [k, v] of pubImporters) {
+    if (!isPrivatePath(k, o.privatePaths)) mergedImporters.set(k, v);
+  }
+  for (const [k, v] of privImporters) {
+    if (isPrivatePath(k, o.privatePaths)) mergedImporters.set(k, v);
+  }
+
+  const mergePublicWins = (name: "packages" | "snapshots") => {
+    const out = new Map(parseLockfileMapSection(pubByName.get(name)));
+    for (const [k, v] of parseLockfileMapSection(privByName.get(name))) {
+      if (!out.has(k)) out.set(k, v);
+    }
+    return out;
+  };
+  const merged: Record<
+    "importers" | "packages" | "snapshots",
+    Map<string, string>
+  > = {
+    importers: mergedImporters,
+    packages: mergePublicWins("packages"),
+    snapshots: mergePublicWins("snapshots"),
+  };
+
+  const emitted = new Set<string>();
+  const blocks: string[] = [];
+  const preambleText = pub.preamble.join("\n").trimEnd();
+  if (preambleText) blocks.push(preambleText);
+
+  for (const sec of pub.sections) {
+    if (
+      sec.name === "importers" ||
+      sec.name === "packages" ||
+      sec.name === "snapshots"
+    ) {
+      blocks.push(formatLockfileMapSection(sec.name, merged[sec.name]));
+      emitted.add(sec.name);
+    } else {
+      const lines = [sec.header, ...sec.body];
+      while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      blocks.push(lines.join("\n"));
+    }
+  }
+  for (const name of ["packages", "snapshots"] as const) {
+    if (!emitted.has(name) && merged[name].size > 0) {
+      blocks.push(formatLockfileMapSection(name, merged[name]));
+    }
+  }
+  return `${blocks.join("\n\n")}\n`;
+}
+
+function normalizeImporterBlock(block: string): string {
+  return block
+    .split("\n")
+    .filter((l) => !/^[ \t]*$/.test(l))
+    .join("\n");
+}
+
+/**
+ * Verifies every non-private importer in `mergedLock` matches `publicLock`
+ * byte for byte (ignoring blank lines), matching scripts/equivalence.sh's
+ * check_lock rule. Returns sorted keys of any non-private importers that differ.
+ */
+export function checkPublicImporters(o: {
+  publicLock: string;
+  mergedLock: string;
+  privatePaths: readonly string[];
+}): string[] {
+  const pubSec = splitLockfileTopLevel(o.publicLock).sections.find(
+    (s) => s.name === "importers",
+  );
+  const mergedSec = splitLockfileTopLevel(o.mergedLock).sections.find(
+    (s) => s.name === "importers",
+  );
+  if (!pubSec) throw new Error("public lockfile has no importers section");
+  if (!mergedSec) throw new Error("merged lockfile has no importers section");
+
+  const pubImporters = parseLockfileMapSection(pubSec);
+  const mergedImporters = parseLockfileMapSection(mergedSec);
+  const keys = new Set<string>();
+  for (const k of pubImporters.keys())
+    if (!isPrivatePath(k, o.privatePaths)) keys.add(k);
+  for (const k of mergedImporters.keys())
+    if (!isPrivatePath(k, o.privatePaths)) keys.add(k);
+
+  const diffs: string[] = [];
+  for (const k of [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const a = pubImporters.get(k);
+    const b = mergedImporters.get(k);
+    if (
+      a === undefined ||
+      b === undefined ||
+      normalizeImporterBlock(a) !== normalizeImporterBlock(b)
+    ) {
+      diffs.push(k);
+    }
+  }
+  return diffs;
 }
 
 type Release = { tag_name: string; draft: boolean; prerelease: boolean };
@@ -884,7 +1159,45 @@ function main(argv: string[]) {
     applyPin(flag(argv, "dir", "."), flag(argv, "tag"), flag(argv, "sha"));
     return;
   }
-  throw new Error("usage: pin-bump.ts <plan-direct|stage|land|apply> ...");
+  if (mode === "merge-lockfile") {
+    const privatePaths = parsePrivatePaths(
+      readFileSync(flag(argv, "private-paths"), "utf8"),
+    );
+    if (privatePaths.length === 0)
+      throw new Error("private-paths list is empty");
+    const merged = mergeLockfiles({
+      publicLock: readFileSync(flag(argv, "public"), "utf8"),
+      privateLock: readFileSync(flag(argv, "private"), "utf8"),
+      privatePaths,
+    });
+    const out = flag(argv, "out");
+    writeFileSync(out, merged);
+    console.error(`pin-bump: merged lockfile written to ${out}`);
+    return;
+  }
+  if (mode === "verify-lockfile") {
+    const privatePaths = parsePrivatePaths(
+      readFileSync(flag(argv, "private-paths"), "utf8"),
+    );
+    if (privatePaths.length === 0)
+      throw new Error("private-paths list is empty");
+    const diffs = checkPublicImporters({
+      publicLock: readFileSync(flag(argv, "public"), "utf8"),
+      mergedLock: readFileSync(flag(argv, "merged"), "utf8"),
+      privatePaths,
+    });
+    if (diffs.length > 0)
+      throw new Error(
+        `non-private importer(s) drifted from public's lockfile: ${diffs.join(", ")}`,
+      );
+    console.error(
+      "pin-bump: verified all non-private importers match public's lockfile",
+    );
+    return;
+  }
+  throw new Error(
+    "usage: pin-bump.ts <plan-direct|stage|land|apply|merge-lockfile|verify-lockfile> ...",
+  );
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href)
