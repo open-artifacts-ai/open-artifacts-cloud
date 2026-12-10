@@ -30,6 +30,9 @@ import {
   label,
   labelOf,
   levelOf,
+  MEMORY_MCP_CASE,
+  MEMORY_MCP_FLAG_OFF_REASON,
+  MEMORY_MCP_PRE_MIN_REASON,
   NIGHTLY_NA_FILE,
   NIGHTLY_NA_REASON,
   NO_PROD_CASES,
@@ -245,6 +248,7 @@ describe("gate", () => {
       "sign-in: ID tokens > A's code and broker state at B: no session",
       "provisioner > a replayed signup creates nothing new",
       "provisioner > a signup for a taken slug fails cleanly",
+      MEMORY_MCP_CASE.name,
     ];
     const REASONS = [
       "a run can't purge a self-serve install, which is what frees its claim (#1046: freeing proven live on staging 2026-11-10)",
@@ -253,13 +257,14 @@ describe("gate", () => {
       NEEDS_CAPTURE,
       NOT_CONFIGURED,
       NOT_CONFIGURED,
+      MEMORY_MCP_FLAG_OFF_REASON,
     ];
     const listed = () =>
       ACCEPTED_UNPROVEN.map((e) => c(e.name, "unproven-live", e.reason));
     const ok = c("a", "pass");
 
-    it("is exactly the six, frozen, each citing a test file", () => {
-      expect(ACCEPTED_UNPROVEN).toHaveLength(6);
+    it("is exactly the seven, frozen, each citing a test file", () => {
+      expect(ACCEPTED_UNPROVEN).toHaveLength(7);
       expect(ACCEPTED_UNPROVEN.map((e) => e.name)).toEqual(NAMES);
       expect(ACCEPTED_UNPROVEN.map((e) => e.reason)).toEqual(REASONS);
       expect(Object.isFrozen(ACCEPTED_UNPROVEN)).toBe(true);
@@ -279,7 +284,7 @@ describe("gate", () => {
       const r = buildReport([ok, ...listed()]);
       expect(r.gate).toEqual({
         passed: true,
-        reason: "every case passed but 6 accepted unproven-live",
+        reason: "every case passed but 7 accepted unproven-live",
       });
       expect(exitCode(r, true)).toBe(0);
     });
@@ -301,6 +306,7 @@ describe("gate", () => {
         "signin.test.ts",
         "provisioner.test.ts",
         "provisioner.test.ts",
+        "credentials.test.ts",
       ]);
     });
 
@@ -320,7 +326,7 @@ describe("gate", () => {
         const r = buildReport([ok, ...listed(), bad]);
         expect(r.gate.passed, JSON.stringify(bad)).toBe(false);
         expect(r.gate.reason).toBe(
-          '1 of 8 cases are not "pass"; 6 accepted unproven-live',
+          '1 of 9 cases are not "pass"; 7 accepted unproven-live',
         );
       }
     });
@@ -385,7 +391,7 @@ describe("gate", () => {
         );
       }
       expect(t).toContain(
-        'Gate: FAIL (1 of 8 cases are not "pass"; 6 accepted unproven-live)',
+        'Gate: FAIL (1 of 9 cases are not "pass"; 7 accepted unproven-live)',
       );
     });
   });
@@ -431,6 +437,47 @@ describe("gate", () => {
         level: "not-applicable" as const,
         reason: PRE_PROD_GUARD_REASON,
       },
+    ])
+      expect(gatePasses([ok, bad]), JSON.stringify(bad)).toBe(false);
+  });
+
+  // #3847: /mcp <-> /memory/mcp isolation pre-0.400.0 not-applicable: exact file, name and reason.
+  it("accepts the #3847 pre-0.400.0 not-applicable only as frozen", () => {
+    expect(MEMORY_MCP_CASE).toEqual({
+      file: "live/credentials.test.ts",
+      name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+    });
+    expect(Object.isFrozen(MEMORY_MCP_CASE)).toBe(true);
+    const m: CaseResult = {
+      ...MEMORY_MCP_CASE,
+      level: "not-applicable",
+      reason: MEMORY_MCP_PRE_MIN_REASON,
+    };
+    const ok = c("a", "pass");
+    expect(gatePasses([ok, m])).toBe(true);
+    const r = buildReport([ok, m]);
+    expect(r.gate).toEqual({
+      passed: true,
+      reason: "every case passed but 1 pre-version not-applicable",
+    });
+    expect(r.nonPass).toEqual([m]);
+    expect(formatReport(r)).toContain(
+      `[not-applicable] ${MEMORY_MCP_CASE.name} (${MEMORY_MCP_PRE_MIN_REASON})`,
+    );
+    const { file: _f, ...noFile } = m;
+    for (const bad of [
+      { ...m, file: "live/guard.test.ts" },
+      { ...m, file: "credentials.test.ts" },
+      noFile,
+      { ...m, name: `${m.name} ` },
+      {
+        ...m,
+        name: "credentials > A's MCP OAuth access token at B: /mcp tools/list",
+      },
+      { ...m, reason: "rl-a runs 0.399.0 (< 0.400.0, before #3843)" },
+      { ...m, reason: PRE_PROD_GUARD_REASON },
+      { ...m, level: "unproven-live" as const },
+      { ...m, level: "fail" as const },
     ])
       expect(gatePasses([ok, bad]), JSON.stringify(bad)).toBe(false);
   });

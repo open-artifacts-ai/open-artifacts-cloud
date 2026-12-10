@@ -26,6 +26,10 @@
     },
     {
       "file": "live/credentials.test.ts",
+      "name": "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)"
+    },
+    {
+      "file": "live/credentials.test.ts",
       "name": "credentials > A's signed content URL at B's content host"
     },
     {

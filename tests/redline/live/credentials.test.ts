@@ -1,5 +1,10 @@
 import { afterAll, beforeAll, describe, it } from "vitest";
-import { slot, slotValue } from "../src/creds.ts";
+import {
+  checkPairMcpMemoryTokenIsolation,
+  mcpListRequest,
+  slot,
+  slotValue,
+} from "../src/creds.ts";
 import { deleteThrowaways } from "../src/fixtures.ts";
 import {
   type Cred,
@@ -11,7 +16,7 @@ import {
 } from "../src/http.ts";
 import { note } from "../src/notes.ts";
 import { crossCheck, prepareSide, type Side } from "../src/refused.ts";
-import { proof } from "../src/report.ts";
+import { label, proof } from "../src/report.ts";
 import { loadTargets, type Target, type Targets } from "../src/targets.ts";
 
 // P5 Task 4: A's real credentials don't work at B. Every case goes through
@@ -54,18 +59,7 @@ const pair = (credA: Cred, credB: Cred) => ({
   credB,
 });
 
-const mcpList = (cred: Cred, t: Target) =>
-  new Request(
-    `${t.app}/mcp`,
-    withCred(cred, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    }),
-  );
+const mcpList = (cred: Cred, t: Target) => mcpListRequest(t, "/mcp", cred);
 
 async function getJson(t: Target, path: string, cred: Cred): Promise<unknown> {
   const res = await fetch(`${t.app}${path}`, withCred(cred));
@@ -109,6 +103,27 @@ describe("credentials", () => {
       return { kind: "oauth", token: r.accessToken };
     };
     await crossCheck(mcpList, pair(await grant(T.a), await grant(T.b)));
+  });
+
+  // #3847 (#1217): a main /mcp OAuth token at /memory/mcp gets 401, and a
+  // /memory/mcp OAuth token at /mcp gets 401. Version-gated to >= 0.400.0
+  // (PR #3843); requires at least one isolated install to pass. While Quonfig
+  // memory.enabled is off on every >= 0.400.0 target, verifies fail-closed 404
+  // and reports unproven-live (never pass).
+  it("OAuth tokens do not cross between /mcp and /memory/mcp (401)", async (ctx) => {
+    if (T.mode === "local")
+      return proof(
+        ctx,
+        "staging-only",
+        "OAuth bearer at /mcp and /memory/mcp needs the https resource; local installs serve http",
+      );
+    const outcome = await checkPairMcpMemoryTokenIsolation([T.a, T.b]);
+    for (const n of outcome.notes ?? []) note(n);
+    if (outcome.kind === "pass") {
+      if (outcome.label) label(ctx, outcome.label);
+      return;
+    }
+    proof(ctx, outcome.kind, outcome.reason);
   });
 
   // Kept live (cloud #264 step 2): the page deletes it, but no single named

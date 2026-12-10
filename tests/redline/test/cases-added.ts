@@ -26,6 +26,11 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
       file: "live/provisioning.test.ts",
       name: "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version",
     },
+    // #3847 (#1217): /mcp and /memory/mcp OAuth tokens do not cross endpoints.
+    {
+      file: "live/credentials.test.ts",
+      name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+    },
   ];
 
 // The accepted-unproven entries added after #1730's base (main-cases.json holds
@@ -48,5 +53,15 @@ export const ACCEPTED_UNPROVEN_ADDED_SINCE_1730: readonly {
     reason:
       "REDLINE_STG_PROVISIONER is not configured (the provisioner is not deployed)",
     file: "provisioner.test.ts",
+  },
+  // #3847 (#1217): staging currently runs with Quonfig memory.enabled off on
+  // every >= 0.400.0 target, so /memory/mcp and oauth-client fail closed with
+  // 404 and the two cross-endpoint 401s cannot be exercised live yet. Remove
+  // once at least one staging target enables memory.enabled.
+  {
+    name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+    reason:
+      "memory.enabled is off on every >= 0.400.0 target; /memory/mcp and oauth-client failed closed (404), cross-endpoint 401s unproven live (#3847)",
+    file: "credentials.test.ts",
   },
 ];

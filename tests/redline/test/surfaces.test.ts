@@ -436,6 +436,529 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ]);
   });
 
+  it("resolves string path constants and route objects imported from @oa/shared (e.g. DESIGN_CREATE_PATH)", () => {
+    const files = [
+      {
+        path: "routes.ts",
+        src: [
+          'import { AUTH, MCP_PATH, MEMORY_MCP_PATH as MEM } from "@oa/shared";',
+          "export function mount(app) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "  app.post(MEM, (c) => c.json({}));",
+          "  app.post(AUTH.logout, (c) => c.json({}));",
+          "  {",
+          '    const MCP_PATH = "/local-shadow";',
+          "    app.get(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "GET /local-shadow",
+      "POST /auth/logout",
+      "POST /mcp",
+      "POST /memory/mcp",
+    ]);
+  });
+
+  it("restricts @oa/shared resolution strictly to @oa/shared imports (unrelated files cannot override or invent routes)", () => {
+    const files = [
+      {
+        path: "unrelated.ts",
+        src: [
+          'export const MCP_PATH = "/unrelated-override";',
+          'export const NOT_IN_SHARED = "/invented-route";',
+        ].join("\n"),
+      },
+      {
+        path: "routes.ts",
+        src: [
+          'import { MCP_PATH, NOT_IN_SHARED } from "@oa/shared";',
+          'import { MCP_PATH as OTHER_PKG_PATH } from "some-other-pkg";',
+          'import { MCP_PATH as REL_PATH } from "./unrelated.js";',
+          "export function mount(app) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "  app.get(NOT_IN_SHARED, (c) => c.json({}));",
+          "  app.put(OTHER_PKG_PATH, (c) => c.json({}));",
+          "  app.delete(REL_PATH, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "DELETE /unrelated-override",
+      "GET ?NOT_IN_SHARED",
+      "POST /mcp",
+      "PUT ?OTHER_PKG_PATH",
+    ]);
+  });
+
+  it("respects lexical variable shadowing (parameters, let/var, destructured bindings) for @oa/shared imports", () => {
+    const files = [
+      {
+        path: "shadow.ts",
+        src: [
+          'import { AUTH, MCP_PATH } from "@oa/shared";',
+          'import * as shared from "@oa/shared";',
+          "export function byParam(app, MCP_PATH: string) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export const byArrowParam = (app, MCP_PATH: string) =>",
+          "  app.put(MCP_PATH, (c) => c.json({}));",
+          "export function byDestructuredParam(app, { MCP_PATH }: { MCP_PATH: string }) {",
+          "  app.patch(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function byLetVarAndDestructure(app, cfg, list) {",
+          "  {",
+          "    let MCP_PATH: string;",
+          '    MCP_PATH = "/dynamic";',
+          "    app.get(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const { MCP_PATH } = cfg;",
+          "    app.delete(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const [MCP_PATH] = list;",
+          "    app.all(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  {",
+          "    const { AUTH } = cfg;",
+          "    app.get(AUTH.logout, (c) => c.json({}));",
+          "  }",
+          "  if (cfg) {",
+          "    var shared = cfg;",
+          "  }",
+          "  app.post(shared.MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function unshadowed(app) {",
+          "  app.get(MCP_PATH, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL ?MCP_PATH",
+      "DELETE ?MCP_PATH",
+      "GET /mcp",
+      "GET ?AUTH.logout",
+      "GET ?MCP_PATH",
+      "PATCH ?MCP_PATH",
+      "POST ?MCP_PATH",
+      "POST ?shared.MCP_PATH",
+      "PUT ?MCP_PATH",
+    ]);
+  });
+
+  it("supports namespace imports and aliased named imports from @oa/shared", () => {
+    const files = [
+      {
+        path: "ns-alias.ts",
+        src: [
+          'import * as shared from "@oa/shared";',
+          'import { AUTH as A, MCP_PATH as P } from "@oa/shared";',
+          "export function mount(app) {",
+          "  app.post(shared.MCP_PATH, (c) => c.json({}));",
+          "  app.get(shared.AUTH.logout, (c) => c.json({}));",
+          "  app.put(P, (c) => c.json({}));",
+          "  app.delete(A.logout, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "DELETE /auth/logout",
+      "GET /auth/logout",
+      "POST /mcp",
+      "PUT /mcp",
+    ]);
+  });
+
+  it("tracks switch-case lexical bindings, constructor/setter parameters, and import = require bindings", () => {
+    const files = [
+      {
+        path: "switch-ctor.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "export function inSwitch(app, kind: number) {",
+          "  switch (kind) {",
+          "    case 1:",
+          '      const MCP_PATH = "/switch-local";',
+          "      app.get(MCP_PATH, (c) => c.json({}));",
+          "      break;",
+          "    default:",
+          "      let OTHER_PATH: string;",
+          '      OTHER_PATH = "/dyn";',
+          "      app.post(MCP_PATH, (c) => c.json({}));",
+          "      app.patch(OTHER_PATH, (c) => c.json({}));",
+          "  }",
+          "  app.delete(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export class Registrar {",
+          "  constructor(app, MCP_PATH: string) {",
+          "    app.put(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "  set route(MCP_PATH: string) {",
+          "    app.all(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+      {
+        path: "import-equals.ts",
+        src: [
+          'import R = require("./other");',
+          "export function mount(app) {",
+          "  app.get(R.busLinks, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL ?MCP_PATH",
+      "DELETE /mcp",
+      "GET /switch-local",
+      "GET ?R.busLinks",
+      "PATCH ?OTHER_PATH",
+      "POST /switch-local",
+      "PUT ?MCP_PATH",
+    ]);
+  });
+
+  it("discovers routes registered inside parameter default initializers and for-statement initializers", () => {
+    const files = [
+      {
+        path: "initializers.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "export function withParamDefault(",
+          "  app,",
+          '  _ = app.get("/in-param-default", (c) => c.json({})),',
+          '  { x = app.patch("/in-destructured-default", (c) => c.json({})) } = {},',
+          ") {",
+          '  const MCP_PATH = "/body-shadow";',
+          "  app.delete(MCP_PATH, (c) => c.json({}));",
+          "}",
+          "export function withForInit(app) {",
+          '  for (const _ = app.post("/in-for-decl-init", (c) => c.json({})); false; ) {}',
+          '  for (app.put("/in-for-expr-init", (c) => c.json({})); false; ) {}',
+          '  for (let i = 0; i < 0; app.all("/in-for-inc", (c) => c.json({}))) {}',
+          "  for (const _ = app.get(MCP_PATH, (c) => c.json({})); false; ) {}",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL /in-for-inc",
+      "DELETE /body-shadow",
+      "GET /in-param-default",
+      "GET /mcp",
+      "PATCH /in-destructured-default",
+      "POST /in-for-decl-init",
+      "PUT /in-for-expr-init",
+    ]);
+  });
+
+  it("tracks switch-local enum R, namespace-local import R = Local, and parameter shadowing of outer loop method", () => {
+    const files = [
+      {
+        path: "enum-ns-loop.ts",
+        src: [
+          'import { R } from "@oa/shared";',
+          "namespace Local {",
+          '  export const busLinks = "/local-bus";',
+          "}",
+          "namespace Scoped {",
+          "  import R = Local;",
+          "  export function mountNs(app) {",
+          "    app.get(R.busLinks, (c) => c.json({}));",
+          "  }",
+          "}",
+          "export function inSwitchEnum(app, kind: number) {",
+          "  switch (kind) {",
+          "    case 1:",
+          "      enum R {",
+          '        busLinks = "/enum-bus",',
+          "      }",
+          "      app.post(R.busLinks, (c) => c.json({}));",
+          "      break;",
+          "  }",
+          "  app.put(R.busLinks, (c) => c.json({}));",
+          "}",
+          "export function loopShadowedByCtor(app) {",
+          '  for (const method of ["get", "post"] as const) {',
+          "    class Registrar {",
+          "      constructor(method: string) {",
+          '        app[method]("/ctor-shadowed", (c) => c.json({}));',
+          "      }",
+          "      set m(method: string) {",
+          '        app[method]("/setter-shadowed", (c) => c.json({}));',
+          "      }",
+          "      run(method: string) {",
+          '        app[method]("/method-shadowed", (c) => c.json({}));',
+          "      }",
+          "    }",
+          '    app[method]("/loop-outer", (c) => c.json({}));',
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /ctor-shadowed",
+      "?method /method-shadowed",
+      "?method /setter-shadowed",
+      "GET /loop-outer",
+      "GET ?R.busLinks",
+      "POST /loop-outer",
+      "POST ?R.busLinks",
+      "PUT /api/v1/bus/links",
+    ]);
+  });
+
+  it("discovers routes inside decorators on methods, accessors, constructors, and parameters", () => {
+    const files = [
+      {
+        path: "decorators.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "declare function observe(x: unknown): any;",
+          "export function mountDecorated(app) {",
+          '  for (const method of ["get", "post"] as const) {',
+          "    class Decorated {",
+          '      @observe(app.get("/decorated-method", (c) => c.json({})))',
+          '      m(@observe(app.post("/decorated-param", (c) => c.json({}))) MCP_PATH: string) {',
+          "        app.patch(MCP_PATH, (c) => c.json({}));",
+          "      }",
+          '      @observe(app.put("/decorated-getter", (c) => c.json({})))',
+          "      get g() {",
+          "        return 1;",
+          "      }",
+          '      @observe(app.delete("/decorated-setter", (c) => c.json({})))',
+          "      set s(v: string) {}",
+          "      @observe(app.all(MCP_PATH, (c) => c.json({})))",
+          '      @observe(app[method]("/decorated-ctor-loop", (c) => c.json({})))',
+          "      constructor(method: string) {",
+          '        app[method]("/ctor-body-shadowed", (c) => c.json({}));',
+          "      }",
+          "    }",
+          "    void Decorated;",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /ctor-body-shadowed",
+      "ALL /mcp",
+      "DELETE /decorated-setter",
+      "GET /decorated-ctor-loop",
+      "GET /decorated-method",
+      "PATCH ?MCP_PATH",
+      "POST /decorated-ctor-loop",
+      "POST /decorated-param",
+      "PUT /decorated-getter",
+    ]);
+  });
+
+  it("only treats instantiated namespaces as runtime value bindings (type-only and ambient namespaces do not shadow)", () => {
+    const files = [
+      {
+        path: "type-only-ns.ts",
+        src: [
+          'import { AUTH, MCP_PATH, R } from "@oa/shared";',
+          "namespace R {",
+          "  export type T = number;",
+          "  export interface I { x: string }",
+          "  export const enum CE { A = 1 }",
+          "  export declare const amb: string;",
+          "  export namespace NestedTypeOnly {",
+          "    export type U = boolean;",
+          "  }",
+          "}",
+          "declare namespace MCP_PATH {",
+          "  export const x: string;",
+          "}",
+          "namespace AUTH {",
+          "  export enum ValueEnum { A = 1 }",
+          "}",
+          "export function mount(app) {",
+          "  app.get(R.busLinks, (c) => c.json({}));",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "  app.put(AUTH.logout, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+      {
+        path: "instantiated-ns.ts",
+        src: [
+          'import { R } from "@oa/shared";',
+          "namespace R {",
+          "  export namespace NestedValue {",
+          "    export const x = 1;",
+          "  }",
+          "}",
+          "export function mountInstantiated(app) {",
+          "  app.delete(R.busLinks, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "DELETE ?R.busLinks",
+      "GET /api/v1/bus/links",
+      "POST /mcp",
+      "PUT ?AUTH.logout",
+    ]);
+  });
+
+  it("preserves var for-of loop bindings across uninitialized var redeclarations while shadowing initialized or lexical ones", () => {
+    const files = [
+      {
+        path: "var-loop.ts",
+        src: [
+          "export function mountVarLoop(app, cond: boolean) {",
+          '  for (var method of ["get", "post"] as const) {',
+          "    var method: string;",
+          '    app[method]("/redeclared-same", (c) => c.json({}));',
+          "    if (cond) {",
+          "      var method: string;",
+          '      app[method]("/redeclared-nested", (c) => c.json({}));',
+          "    }",
+          "    {",
+          '      var method = "put";',
+          '      app[method]("/var-with-init", (c) => c.json({}));',
+          "    }",
+          "    {",
+          "      let method: string;",
+          '      app[method]("/let-shadow", (c) => c.json({}));',
+          "    }",
+          "    function inner() {",
+          "      var method: string;",
+          '      app[method]("/inner-fn-var", (c) => c.json({}));',
+          "    }",
+          "    void inner;",
+          "  }",
+          '  for (const method of ["put"] as const) {',
+          "    {",
+          "      var method: string;",
+          '      app[method]("/const-loop-var", (c) => c.json({}));',
+          "    }",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /const-loop-var",
+      "?method /inner-fn-var",
+      "?method /let-shadow",
+      "?method /var-with-init",
+      "GET /redeclared-nested",
+      "GET /redeclared-same",
+      "POST /redeclared-nested",
+      "POST /redeclared-same",
+    ]);
+  });
+
+  it("handles dotted namespace chains and reopened namespaces with value-exported members", () => {
+    const files = [
+      {
+        path: "dotted-reopened-ns.ts",
+        src: [
+          'import { AUTH, MCP_PATH, R } from "@oa/shared";',
+          "namespace A.R {",
+          "  export function mountDotted(app) {",
+          "    app.get(R.busLinks, (c) => c.json({}));",
+          "  }",
+          "}",
+          "namespace B.R {",
+          "  export type OnlyType = number;",
+          "}",
+          "namespace B {",
+          "  export function mountTypeOnlySibling(app) {",
+          "    app.post(R.busLinks, (c) => c.json({}));",
+          "  }",
+          "}",
+          "namespace Foo {",
+          '  export const MCP_PATH = "/reopened-mcp";',
+          '  export let R = { busLinks: "/reopened-r" };',
+          "  export type AUTH = string;",
+          '  const privateOnly = "/private";',
+          "  void privateOnly;",
+          "}",
+          "namespace Foo {",
+          "  export function mountReopened(app) {",
+          "    app.get(MCP_PATH, (c) => c.json({}));",
+          "    app.put(R.busLinks, (c) => c.json({}));",
+          "    app.patch(AUTH.logout, (c) => c.json({}));",
+          "    app.delete(privateOnly, (c) => c.json({}));",
+          "  }",
+          "}",
+          "namespace Deep.Inner {",
+          '  export const P = "/deep-inner";',
+          "}",
+          "namespace Deep {",
+          "  export namespace Inner {",
+          "    export function mountMerged(app) {",
+          "      app.all(P, (c) => c.json({}));",
+          "    }",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "ALL /deep-inner",
+      "DELETE ?privateOnly",
+      "GET /reopened-mcp",
+      "GET ?R.busLinks",
+      "PATCH /auth/logout",
+      "POST /api/v1/bus/links",
+      "PUT ?R.busLinks",
+    ]);
+  });
+
+  it("treats class static blocks as var-hoisting boundaries without leaking to enclosing scopes", () => {
+    const files = [
+      {
+        path: "static-block.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "export function mountStatic(app, cond: boolean) {",
+          '  for (var method of ["get", "post"] as const) {',
+          "    class Registrar {",
+          "      static {",
+          "        if (cond) {",
+          '          var MCP_PATH = "/static-var";',
+          "          var method: string;",
+          "        }",
+          "        app.get(MCP_PATH, (c) => c.json({}));",
+          '        app[method]("/static-loop", (c) => c.json({}));',
+          "      }",
+          "      static {",
+          "        app.put(MCP_PATH, (c) => c.json({}));",
+          "      }",
+          "    }",
+          "    void Registrar;",
+          '    app[method]("/outer-loop", (c) => c.json({}));',
+          "  }",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /static-loop",
+      "GET /outer-loop",
+      "GET ?MCP_PATH",
+      "POST /mcp",
+      "POST /outer-loop",
+      "PUT /mcp",
+    ]);
+  });
+
   it("#1137 group B: one live A-at-B smoke per credential kind; the rest are the matrix's", () => {
     expect(smokeGaps(cases)).toEqual([]);
     const by = (l: string) => cases.filter((c) => c.legs === l);

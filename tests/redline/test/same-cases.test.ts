@@ -89,7 +89,9 @@ describe("the same cases", () => {
     // held by the manifest above). A title missing from the manifest, or one
     // the manifest names that no file can produce, is a change of cases.
     const manifestNames = new Set(
-      main.manifest.map((c) => `${c.file}\u0000${c.name}`),
+      [...main.manifest, ...CASES_ADDED_SINCE_1730].map(
+        (c) => `${c.file}\u0000${c.name}`,
+      ),
     );
     const files = [...new Set(main.manifest.map((c) => c.file))].filter(
       (f) =>
@@ -128,10 +130,10 @@ describe("the same pass bar", () => {
       ...ACCEPTED_UNPROVEN_ADDED_SINCE_1730,
     ]);
     expect(main.acceptedUnproven).toHaveLength(4);
-    expect(ACCEPTED_UNPROVEN_ADDED_SINCE_1730).toHaveLength(2);
+    expect(ACCEPTED_UNPROVEN_ADDED_SINCE_1730).toHaveLength(3);
   });
 
-  it("the gate accepts each declared provisioner probe as unproven-live, by exact name, file and reason, and no sibling", () => {
+  it("the gate accepts each declared addition as unproven-live, by exact name, file and reason, and no sibling", () => {
     const pass: CaseResult = { name: "x", level: "pass" };
     for (const e of ACCEPTED_UNPROVEN_ADDED_SINCE_1730) {
       const c: CaseResult = {
