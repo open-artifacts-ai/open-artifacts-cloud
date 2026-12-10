@@ -96,6 +96,7 @@ interface Scope {
   fns: Map<string, FnDef>;
   consts: Map<string, ts.Expression>;
   bindings: Set<string>;
+  namespaces?: Map<string, Scope>;
 }
 
 interface ParsedFile {
@@ -194,13 +195,134 @@ function unwrapExpr(e: ts.Expression): ts.Expression {
   }
 }
 
-function hasExportModifier(node: ts.Node): boolean {
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
   if (!ts.canHaveModifiers(node)) return false;
-  return (
-    ts
-      .getModifiers(node)
-      ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false
-  );
+  return ts.getModifiers(node)?.some((m) => m.kind === kind) ?? false;
+}
+
+function hasExportModifier(node: ts.Node): boolean {
+  return hasModifier(node, ts.SyntaxKind.ExportKeyword);
+}
+
+function isRuntimeModuleStatement(st: ts.Statement): boolean {
+  if (hasModifier(st, ts.SyntaxKind.DeclareKeyword)) return false;
+  if (
+    ts.isInterfaceDeclaration(st) ||
+    ts.isTypeAliasDeclaration(st) ||
+    ts.isEmptyStatement(st)
+  ) {
+    return false;
+  }
+  if (ts.isModuleDeclaration(st)) return isInstantiatedModule(st);
+  if (ts.isEnumDeclaration(st)) {
+    return !hasModifier(st, ts.SyntaxKind.ConstKeyword);
+  }
+  if (ts.isFunctionDeclaration(st)) return Boolean(st.body);
+  if (ts.isImportEqualsDeclaration(st)) return !st.isTypeOnly;
+  if (ts.isImportDeclaration(st)) {
+    return Boolean(st.importClause && !st.importClause.isTypeOnly);
+  }
+  if (ts.isExportDeclaration(st)) {
+    if (st.isTypeOnly) return false;
+    if (st.exportClause && ts.isNamedExports(st.exportClause)) {
+      return st.exportClause.elements.some((el) => !el.isTypeOnly);
+    }
+    return true;
+  }
+  return true;
+}
+
+function isInstantiatedModule(node: ts.ModuleDeclaration): boolean {
+  if (hasModifier(node, ts.SyntaxKind.DeclareKeyword) || !node.body) {
+    return false;
+  }
+  if (ts.isModuleDeclaration(node.body)) {
+    return isInstantiatedModule(node.body);
+  }
+  if (!ts.isModuleBlock(node.body)) return false;
+  return node.body.statements.some(isRuntimeModuleStatement);
+}
+
+function collectNamespaceExports(
+  mod: ts.ModuleDeclaration,
+  file: ParsedFile,
+  enclosingScope: Scope,
+): void {
+  if (
+    hasModifier(mod, ts.SyntaxKind.DeclareKeyword) ||
+    !ts.isIdentifier(mod.name) ||
+    !mod.body
+  ) {
+    return;
+  }
+  enclosingScope.namespaces ??= new Map();
+  let nsScope = enclosingScope.namespaces.get(mod.name.text);
+  if (!nsScope) {
+    nsScope = {
+      parent: enclosingScope,
+      fns: new Map(),
+      consts: new Map(),
+      bindings: new Set(),
+    };
+    enclosingScope.namespaces.set(mod.name.text, nsScope);
+  }
+  if (ts.isModuleDeclaration(mod.body)) {
+    if (ts.isIdentifier(mod.body.name) && isInstantiatedModule(mod.body)) {
+      nsScope.bindings.add(mod.body.name.text);
+    }
+    collectNamespaceExports(mod.body, file, nsScope);
+    return;
+  }
+  if (!ts.isModuleBlock(mod.body)) return;
+  for (const st of mod.body.statements) {
+    if (
+      !hasExportModifier(st) ||
+      hasModifier(st, ts.SyntaxKind.DeclareKeyword)
+    ) {
+      continue;
+    }
+    if (ts.isFunctionDeclaration(st) && st.name) {
+      if (st.body) {
+        nsScope.bindings.add(st.name.text);
+        nsScope.fns.set(st.name.text, {
+          file,
+          node: st,
+          params: paramsOf(st),
+          body: st.body,
+          scope: nsScope,
+        });
+      }
+    } else if (ts.isClassDeclaration(st) && st.name) {
+      nsScope.bindings.add(st.name.text);
+    } else if (ts.isEnumDeclaration(st)) {
+      nsScope.bindings.add(st.name.text);
+    } else if (ts.isModuleDeclaration(st) && ts.isIdentifier(st.name)) {
+      if (isInstantiatedModule(st)) {
+        nsScope.bindings.add(st.name.text);
+      }
+      collectNamespaceExports(st, file, nsScope);
+    } else if (ts.isImportEqualsDeclaration(st) && !st.isTypeOnly) {
+      nsScope.bindings.add(st.name.text);
+    } else if (ts.isVariableStatement(st)) {
+      const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const d of st.declarationList.declarations) {
+        collectBindingNames(d.name, nsScope.bindings);
+        if (!isConst || !ts.isIdentifier(d.name) || !d.initializer) continue;
+        const init = unwrapExpr(d.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          nsScope.fns.set(d.name.text, {
+            file,
+            node: init,
+            params: paramsOf(init),
+            body: init.body,
+            scope: nsScope,
+          });
+        } else {
+          nsScope.consts.set(d.name.text, init);
+        }
+      }
+    }
+  }
 }
 
 function paramsOf(
@@ -235,6 +357,7 @@ function collectHoistedVars(node: ts.Node, out: Set<string>): void {
     ts.isSetAccessorDeclaration(node) ||
     ts.isClassDeclaration(node) ||
     ts.isClassExpression(node) ||
+    ts.isClassStaticBlockDeclaration(node) ||
     ts.isModuleDeclaration(node) ||
     ts.isModuleBlock(node)
   ) {
@@ -276,7 +399,10 @@ function collectScopeDecls(
     } else if (ts.isEnumDeclaration(st)) {
       scope.bindings.add(st.name.text);
     } else if (ts.isModuleDeclaration(st) && ts.isIdentifier(st.name)) {
-      scope.bindings.add(st.name.text);
+      if (isInstantiatedModule(st)) {
+        scope.bindings.add(st.name.text);
+      }
+      collectNamespaceExports(st, file, scope);
     } else if (ts.isImportEqualsDeclaration(st) && !st.isTypeOnly) {
       scope.bindings.add(st.name.text);
     } else if (ts.isVariableStatement(st)) {
@@ -1817,12 +1943,31 @@ function stringArrayLiteral(expr: ts.Expression): string[] | null {
   return out;
 }
 
+interface LoopVar {
+  methods: string[];
+  isVar: boolean;
+}
+
+function enterVarBoundary(
+  loopVars: ReadonlyMap<string, LoopVar>,
+): ReadonlyMap<string, LoopVar> {
+  if (loopVars.size === 0) return loopVars;
+  let copy: Map<string, LoopVar> | null = null;
+  for (const [k, v] of loopVars) {
+    if (v.isVar) {
+      copy ??= new Map(loopVars);
+      copy.set(k, { methods: v.methods, isVar: false });
+    }
+  }
+  return copy ?? loopVars;
+}
+
 function shadowLoopVars(
-  loopVars: ReadonlyMap<string, string[]>,
+  loopVars: ReadonlyMap<string, LoopVar>,
   names: ReadonlySet<string>,
-): ReadonlyMap<string, string[]> {
+): ReadonlyMap<string, LoopVar> {
   if (loopVars.size === 0 || names.size === 0) return loopVars;
-  let copy: Map<string, string[]> | null = null;
+  let copy: Map<string, LoopVar> | null = null;
   for (const name of names) {
     if (loopVars.has(name)) {
       copy ??= new Map(loopVars);
@@ -1830,6 +1975,47 @@ function shadowLoopVars(
     }
   }
   return copy ?? loopVars;
+}
+
+function shadowLoopVarsForStmts(
+  loopVars: ReadonlyMap<string, LoopVar>,
+  stmts: readonly ts.Statement[],
+): ReadonlyMap<string, LoopVar> {
+  if (loopVars.size === 0) return loopVars;
+  const shadow = new Set<string>();
+  for (const st of stmts) {
+    if (ts.isFunctionDeclaration(st) && st.name) {
+      shadow.add(st.name.text);
+    } else if (ts.isClassDeclaration(st) && st.name) {
+      shadow.add(st.name.text);
+    } else if (ts.isEnumDeclaration(st)) {
+      shadow.add(st.name.text);
+    } else if (
+      ts.isModuleDeclaration(st) &&
+      ts.isIdentifier(st.name) &&
+      isInstantiatedModule(st)
+    ) {
+      shadow.add(st.name.text);
+    } else if (ts.isImportEqualsDeclaration(st) && !st.isTypeOnly) {
+      shadow.add(st.name.text);
+    } else if (ts.isVariableStatement(st)) {
+      const isVar =
+        (st.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) ===
+        0;
+      for (const d of st.declarationList.declarations) {
+        if (
+          isVar &&
+          ts.isIdentifier(d.name) &&
+          !d.initializer &&
+          loopVars.get(d.name.text)?.isVar
+        ) {
+          continue;
+        }
+        collectBindingNames(d.name, shadow);
+      }
+    }
+  }
+  return shadowLoopVars(loopVars, shadow);
 }
 
 /**
@@ -1850,7 +2036,7 @@ export function interactiveRoutes(
     const visitDecorators = (
       n: ts.Node,
       s: Scope,
-      lv: ReadonlyMap<string, string[]>,
+      lv: ReadonlyMap<string, LoopVar>,
     ) => {
       if (ts.canHaveDecorators(n)) {
         for (const dec of ts.getDecorators(n) ?? []) walk(dec, s, lv);
@@ -1867,7 +2053,8 @@ export function interactiveRoutes(
     const walk = (
       node: ts.Node,
       scope: Scope,
-      loopVars: ReadonlyMap<string, string[]>,
+      loopVars: ReadonlyMap<string, LoopVar>,
+      enclosingNs?: Map<string, Scope>,
     ) => {
       if (
         ts.isFunctionDeclaration(node) ||
@@ -1905,7 +2092,10 @@ export function interactiveRoutes(
         for (const p of node.parameters) {
           collectBindingNames(p.name, paramScope.bindings);
         }
-        const paramLoopVars = shadowLoopVars(loopVars, paramScope.bindings);
+        const paramLoopVars = shadowLoopVars(
+          enterVarBoundary(loopVars),
+          paramScope.bindings,
+        );
         for (const p of node.parameters) {
           if (p.initializer) walk(p.initializer, paramScope, paramLoopVars);
           if (!ts.isIdentifier(p.name)) walk(p.name, paramScope, paramLoopVars);
@@ -1945,6 +2135,25 @@ export function interactiveRoutes(
         return;
       }
 
+      if (ts.isClassStaticBlockDeclaration(node)) {
+        const staticScope: Scope = {
+          parent: scope,
+          fns: new Map(),
+          consts: new Map(),
+          bindings: new Set(),
+        };
+        for (const st of node.body.statements)
+          collectHoistedVars(st, staticScope.bindings);
+        collectScopeDecls(node.body.statements, file, staticScope, false);
+        const staticLoopVars = shadowLoopVars(
+          enterVarBoundary(loopVars),
+          staticScope.bindings,
+        );
+        for (const st of node.body.statements)
+          walk(st, staticScope, staticLoopVars);
+        return;
+      }
+
       if (ts.isBlock(node)) {
         const child: Scope = {
           parent: scope,
@@ -1953,8 +2162,49 @@ export function interactiveRoutes(
           bindings: new Set(),
         };
         collectScopeDecls(node.statements, file, child, false);
-        const childLoopVars = shadowLoopVars(loopVars, child.bindings);
+        const childLoopVars = shadowLoopVarsForStmts(loopVars, node.statements);
         for (const st of node.statements) walk(st, child, childLoopVars);
+        return;
+      }
+
+      if (ts.isModuleDeclaration(node)) {
+        if (hasModifier(node, ts.SyntaxKind.DeclareKeyword) || !node.body) {
+          return;
+        }
+        const nsScope = ts.isIdentifier(node.name)
+          ? enclosingNs && hasExportModifier(node)
+            ? enclosingNs.get(node.name.text)
+            : scope.namespaces?.get(node.name.text)
+          : undefined;
+        const nsViewScope: Scope = {
+          parent: scope,
+          fns: nsScope ? new Map(nsScope.fns) : new Map(),
+          consts: nsScope ? new Map(nsScope.consts) : new Map(),
+          bindings: nsScope ? new Set(nsScope.bindings) : new Set(),
+          namespaces: nsScope?.namespaces,
+        };
+        const nsLoopVars = shadowLoopVars(
+          enterVarBoundary(loopVars),
+          nsViewScope.bindings,
+        );
+        if (ts.isModuleDeclaration(node.body)) {
+          walk(node.body, nsViewScope, nsLoopVars);
+          return;
+        }
+        if (ts.isModuleBlock(node.body)) {
+          const modScope: Scope = {
+            parent: nsViewScope,
+            fns: new Map(),
+            consts: new Map(),
+            bindings: new Set(),
+          };
+          for (const st of node.body.statements)
+            collectHoistedVars(st, modScope.bindings);
+          collectScopeDecls(node.body.statements, file, modScope, false);
+          const modLoopVars = shadowLoopVars(nsLoopVars, modScope.bindings);
+          for (const st of node.body.statements)
+            walk(st, modScope, modLoopVars, nsScope?.namespaces);
+        }
         return;
       }
 
@@ -1968,7 +2218,10 @@ export function interactiveRoutes(
         for (const st of node.statements)
           collectHoistedVars(st, modScope.bindings);
         collectScopeDecls(node.statements, file, modScope, false);
-        const modLoopVars = shadowLoopVars(loopVars, modScope.bindings);
+        const modLoopVars = shadowLoopVars(
+          enterVarBoundary(loopVars),
+          modScope.bindings,
+        );
         for (const st of node.statements) walk(st, modScope, modLoopVars);
         return;
       }
@@ -1980,10 +2233,12 @@ export function interactiveRoutes(
           consts: new Map(),
           bindings: new Set(),
         };
+        const allCaseStmts: ts.Statement[] = [];
         for (const clause of node.clauses) {
           collectScopeDecls(clause.statements, file, caseScope, false);
+          allCaseStmts.push(...clause.statements);
         }
-        const caseLoopVars = shadowLoopVars(loopVars, caseScope.bindings);
+        const caseLoopVars = shadowLoopVarsForStmts(loopVars, allCaseStmts);
         for (const clause of node.clauses) {
           if (ts.isCaseClause(clause)) {
             walk(clause.expression, caseScope, caseLoopVars);
@@ -2000,21 +2255,24 @@ export function interactiveRoutes(
           consts: new Map(),
           bindings: new Set(),
         };
+        let catchParamLoopVars = loopVars;
         if (node.variableDeclaration) {
+          const catchParamBindings = new Set<string>();
           collectBindingNames(
             node.variableDeclaration.name,
-            catchScope.bindings,
+            catchParamBindings,
           );
+          for (const b of catchParamBindings) catchScope.bindings.add(b);
+          catchParamLoopVars = shadowLoopVars(loopVars, catchParamBindings);
           if (!ts.isIdentifier(node.variableDeclaration.name)) {
-            walk(
-              node.variableDeclaration.name,
-              catchScope,
-              shadowLoopVars(loopVars, catchScope.bindings),
-            );
+            walk(node.variableDeclaration.name, catchScope, catchParamLoopVars);
           }
         }
         collectScopeDecls(node.block.statements, file, catchScope, false);
-        const catchLoopVars = shadowLoopVars(loopVars, catchScope.bindings);
+        const catchLoopVars = shadowLoopVarsForStmts(
+          catchParamLoopVars,
+          node.block.statements,
+        );
         for (const st of node.block.statements)
           walk(st, catchScope, catchLoopVars);
         return;
@@ -2037,9 +2295,13 @@ export function interactiveRoutes(
         if (ts.isVariableDeclarationList(node.initializer)) {
           const d = node.initializer.declarations[0];
           const methods = stringArrayLiteral(node.expression);
+          const isVar =
+            (node.initializer.flags &
+              (ts.NodeFlags.Let | ts.NodeFlags.Const)) ===
+            0;
           if (d && ts.isIdentifier(d.name) && methods) {
             const m = new Map(initLoopVars);
-            m.set(d.name.text, methods);
+            m.set(d.name.text, { methods, isVar });
             nextLoopVars = m;
           }
         }
@@ -2056,13 +2318,29 @@ export function interactiveRoutes(
           consts: new Map(),
           bindings: new Set(),
         };
+        const shadowNames = new Set<string>();
         if (
           node.initializer &&
           ts.isVariableDeclarationList(node.initializer)
         ) {
           const isConst = (node.initializer.flags & ts.NodeFlags.Const) !== 0;
+          const isVar =
+            (node.initializer.flags &
+              (ts.NodeFlags.Let | ts.NodeFlags.Const)) ===
+            0;
           for (const d of node.initializer.declarations) {
             collectBindingNames(d.name, forScope.bindings);
+            if (
+              !(
+                ts.isForStatement(node) &&
+                isVar &&
+                ts.isIdentifier(d.name) &&
+                !d.initializer &&
+                loopVars.get(d.name.text)?.isVar
+              )
+            ) {
+              collectBindingNames(d.name, shadowNames);
+            }
             if (isConst && ts.isIdentifier(d.name) && d.initializer) {
               const init = unwrapExpr(d.initializer);
               if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) {
@@ -2071,7 +2349,7 @@ export function interactiveRoutes(
             }
           }
         }
-        const forLoopVars = shadowLoopVars(loopVars, forScope.bindings);
+        const forLoopVars = shadowLoopVars(loopVars, shadowNames);
         if (node.initializer) walk(node.initializer, forScope, forLoopVars);
         if (ts.isForStatement(node)) {
           if (node.condition) walk(node.condition, forScope, forLoopVars);
@@ -2116,7 +2394,7 @@ export function interactiveRoutes(
           ts.isIdentifier(callee.argumentExpression)
         ) {
           const varName = callee.argumentExpression.text;
-          methods = loopVars.get(varName) ?? [`?${varName}`];
+          methods = loopVars.get(varName)?.methods ?? [`?${varName}`];
         }
 
         if (methods && rest.length >= 1) {
