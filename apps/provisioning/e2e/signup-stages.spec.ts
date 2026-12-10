@@ -664,7 +664,7 @@ test("loading: status line follows the stage, no step list", async ({
     "Creating acme.open-artifacts.app\u2026",
   );
   await expect(page.locator(".panel .hint")).toHaveText(
-    "This usually takes a minute or two. We'll open your instance as soon as it's ready, and email you the link too.",
+    "This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically.",
   );
   await expect(page.locator(".steps")).toHaveCount(0);
   await expect(page.locator(".anim")).toHaveCount(1);
