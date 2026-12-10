@@ -844,7 +844,7 @@ describe("CSP: no inline styles on the sign-up page", () => {
 
   it("the waiting copy promises the open, not a tab to keep (open-artifacts#2350)", () => {
     expect(CLIENT_JS).toContain(
-      "This usually takes a minute or two. We'll open your instance as soon as it's ready, and email you the link too.",
+      "This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically.",
     );
     expect(CLIENT_JS).not.toContain("Keep this tab open");
   });

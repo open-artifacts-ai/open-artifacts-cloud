@@ -1,0 +1,15 @@
+{
+    "keep": {
+        "days": true,
+        "amount": 14
+    },
+    "auditLog": "/Users/leonardourbina/code/oa-wt-cloud-844/logs/.573a55aeb1b1acb19db6c424cf536fbda5d09ddb-audit.json",
+    "files": [
+        {
+            "date": 1796930846867,
+            "name": "/Users/leonardourbina/code/oa-wt-cloud-844/logs/mcp-puppeteer-2026-12-10.log",
+            "hash": "819bbee11ae76437f956ad84affdf16d92fedcd0397be54ba67effd71545cf00"
+        }
+    ],
+    "hashType": "sha256"
+}

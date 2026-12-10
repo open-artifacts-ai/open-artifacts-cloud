@@ -619,7 +619,7 @@ export const CLIENT_JS = String.raw`(function () {
         h("p", { class: "verb", "aria-hidden": "true" }, [word, "…"]),
         refs.lab
       ]);
-      refs.hint = h("p", { class: "hint" }, ["This usually takes a minute or two. We'll open your instance as soon as it's ready, and email you the link too."]);
+      refs.hint = h("p", { class: "hint" }, ["This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically."]);
       shell(refs.ld);
       startAnim(slot, word);
     }
