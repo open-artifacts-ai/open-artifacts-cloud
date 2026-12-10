@@ -1,0 +1,26 @@
+// Tests call the handler with a local GATEWAY_DB (this app's migrations) and
+// PLATFORM_DB (the platform's real migrations), applied by test/helpers.ts,
+// and a fake DISPATCHER and upstream fetch built per test.
+{
+  "name": "oa-mcp-gateway-test",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "vars": {
+    "OA_ENV": "staging",
+    "GATEWAY_ORIGIN": "https://mcp.example-gateway.test",
+    // A fixed test key (32 zero-to-31 bytes), never a real one.
+    "GATEWAY_TOKEN_KEY": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+  },
+  "d1_databases": [
+    {
+      "binding": "GATEWAY_DB",
+      "database_name": "oa-mcp-gateway-test",
+      "database_id": "00000000-0000-0000-0000-000000000001"
+    },
+    {
+      "binding": "PLATFORM_DB",
+      "database_name": "oa-platform-test",
+      "database_id": "00000000-0000-0000-0000-000000000002"
+    }
+  ]
+}

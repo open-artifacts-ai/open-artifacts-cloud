@@ -271,6 +271,19 @@ while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$q" ] && private+=("${q%/}")
 done < "$plist"
 
+# CLOUD_OWNED: whole packages born in this repo after the split, which public's
+# list (frozen at S) never names. Each is CLOUD's like a listed path: its files
+# and its pnpm-lock importer are not compared. Unlike a listed path it is not
+# required to exist (an entry this tree lacks owns nothing). Public shipping
+# the path would already fail overlay.sh as a collision.
+# apps/mcp-gateway: the central MCP gateway Worker (cloud #849).
+CLOUD_OWNED=(
+  apps/mcp-gateway
+)
+for q in "${CLOUD_OWNED[@]}"; do
+  if [ -e "$PRIV/$q" ]; then private+=("$q"); fi
+done
+
 # Every listed path must still exist in CLOUD: at its own path or, for a hosted
 # workflow, under hosted-workflows/ or .github/workflows/. Deletions inside a
 # path stay CLOUD's call. Dropping a whole listed path is not, with one
