@@ -22,6 +22,7 @@ const CLOUD_PACKAGES = new Set([
   "apps/billing",
   "apps/dispatch",
   "apps/inventory",
+  "apps/mcp-gateway",
   "apps/platform-db",
   "apps/provisioner",
   "apps/provisioning",
