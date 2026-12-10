@@ -346,9 +346,23 @@ function stepOnce<T>(
   const body = async (): Promise<T> => {
     await markStep(ctx, jobId, mark);
     let out: T;
+    const t0 = ctx.io.now();
+    // #845: every attempt's duration, ids and numbers only.
+    const timing = (ok: boolean) =>
+      console.log(
+        JSON.stringify({
+          evt: "job_step",
+          jobId,
+          step: name,
+          ok,
+          ms: Math.max(0, ctx.io.now() - t0),
+        }),
+      );
     try {
       out = await fn();
+      timing(true);
     } catch (e) {
+      timing(false);
       let err =
         e instanceof NonRetryableError
           ? e

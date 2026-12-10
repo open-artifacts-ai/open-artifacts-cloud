@@ -25,7 +25,10 @@
 // entrypoint "BillingProvisionerRpc"), never an HTTP route: the provisioner
 // holds no install key to sign one with. The install must be in BROKER_REGISTRY
 // (its entry is written by the provisioner; KV is eventually consistent, so an
-// unknown install is a retryable answer). #1568.
+// unknown install is a retryable answer). #1568. #845: the provisioner may
+// pass the install as it verified it in the platform D1 (SoloStartInstall);
+// a valid one stands in for the registry read, so a fresh install is never
+// unknown for KV's propagation and the 60 s negative cache.
 //
 // POST /stripe/webhook is the one public route (internet traffic, with
 // cf-connecting-ip). @oa/billing-core's handleStripeWebhook reads the raw
@@ -69,6 +72,7 @@ import {
   SOLO_START_RETRYABLE,
   SOLO_TRIAL_DAYS,
   type SoloStartError,
+  type SoloStartInstall,
   type SoloStartResult,
   type SoloStartView,
   StripeApiError,
@@ -952,6 +956,8 @@ async function soloStartCore(
   env: Env,
   install: string,
   now: number,
+  /** The install's origin when the caller verified it (#845); else read from the registry. */
+  origin?: string,
 ): Promise<SoloStartResult> {
   const priceId = env.STRIPE_PRICE_SOLO_MONTHLY;
   if (typeof priceId !== "string" || !PRICE_ID.test(priceId)) {
@@ -994,7 +1000,8 @@ async function soloStartCore(
       env,
       env.STAGING_TEST_CLOCK_INSTALLS,
       install,
-      (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
+      origin ??
+        (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
     ),
   );
   const sub = await stripe(install, () =>
@@ -1034,19 +1041,49 @@ const soloOk = (v: ReturnType<typeof view>): SoloStartResult => ({
 });
 
 /**
+ * #845: the origin of the caller's verified install, when it is this
+ * install's and exactly https://<an app host of this env>; else null (the
+ * registry decides, as before).
+ */
+export function verifiedOrigin(
+  env: Pick<Env, "OA_ENV">,
+  install: string,
+  verified: unknown,
+): string | null {
+  if (verified === undefined || verified === null) return null;
+  const v = verified as Partial<Record<keyof SoloStartInstall, unknown>>;
+  const m =
+    typeof v === "object" &&
+    v.installId === install &&
+    typeof v.origin === "string"
+      ? /^https:\/\/([a-z0-9.-]+)$/.exec(v.origin)
+      : null;
+  if (!m || !isAppHost(m[1], env.OA_ENV)) {
+    console.warn("billing solo verified_ignored", install);
+    return null;
+  }
+  return v.origin as string;
+}
+
+/**
  * The provisioner's call, as a module function (the class below must hold
  * nothing else: Workers RPC exposes every public method). Validates the id,
- * requires the install in BROKER_REGISTRY, runs the core, and turns every
- * outcome into a result: it never throws.
+ * requires the install in BROKER_REGISTRY (or a valid verified install, #845),
+ * runs the core, and turns every outcome into a result: it never throws.
  */
 async function provisionerSoloStart(
   env: Env,
   install: unknown,
+  verified?: unknown,
 ): Promise<SoloStartResult> {
   if (typeof install !== "string" || !INSTALL_ID.test(install))
     return soloFail("bad_install");
   const now = Date.now();
   try {
+    // #845: the provisioner's verified install needs no registry read (and
+    // leaves lookupInstall's cache alone).
+    const origin = verifiedOrigin(env, install, verified);
+    if (origin !== null) return await soloStartCore(env, install, now, origin);
     // The provisioner writes the entry before it calls; KV takes time to show
     // it, so "not there" is retryable.
     if (!(await lookupInstall(env.BROKER_REGISTRY, install, now))) {
@@ -1089,8 +1126,11 @@ async function provisionerSoloStart(
  * helpers on the class (a test pins the prototype).
  */
 export class BillingProvisionerRpc extends WorkerEntrypoint<Env> {
-  soloStart(install: string): Promise<SoloStartResult> {
-    return provisionerSoloStart(this.env, install);
+  soloStart(
+    install: string,
+    verified?: SoloStartInstall,
+  ): Promise<SoloStartResult> {
+    return provisionerSoloStart(this.env, install, verified);
   }
 }
 

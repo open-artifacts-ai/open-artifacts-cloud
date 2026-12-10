@@ -24,6 +24,7 @@ import {
 import { NonRetryableError } from "cloudflare:workflows";
 import {
   type BundleVariant,
+  brokerOrigin,
   bucketVersions,
   canonicalJson,
   releaseGate as gate,
@@ -45,6 +46,7 @@ import {
 import { createWorkflowInstance } from "@oa/provisioning-contract/workflow";
 import type {
   SoloStartError,
+  SoloStartInstall,
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
 import { codeOf, StepRefusal } from "./errors.js";
@@ -84,12 +86,19 @@ import { type Welcome, welcomeEmail } from "./welcome.js";
 
 // What BillingProvisionerRpc.soloStart answers is Billing's contract, imported
 // from @oa/billing-core (types only).
-export type { SoloStartError, SoloStartResult };
+export type { SoloStartError, SoloStartInstall, SoloStartResult };
 
 /** The BILLING service binding, entrypoint BillingProvisionerRpc. */
 export interface BillingProvisionerRpc {
-  /** Starts the install's Solo trial; idempotent per install. */
-  soloStart(install: string): Promise<SoloStartResult>;
+  /**
+   * Starts the install's Solo trial; idempotent per install. `verified`
+   * (#845) is the install as read from PLATFORM_DB, so billing need not wait
+   * for BROKER_REGISTRY's KV write to show; a billing without it ignores it.
+   */
+  soloStart(
+    install: string,
+    verified?: SoloStartInstall,
+  ): Promise<SoloStartResult>;
 }
 
 export interface WorkflowEnv extends OpsEnv {
@@ -161,11 +170,13 @@ export const REACHABLE_STEP = {
 
 /**
  * 6 retries, 30 seconds, exponential (waits 30, 60, 120, 240, 480, 960 s):
- * a retryable soloStart answer or a transport error. unknown_install lasts
- * as long as BROKER_REGISTRY's KV write takes to propagate plus billing's
- * 60 s negative cache, so retries must span >= 2 minutes after the registry
- * write: the 4th retry starts ~450 s after the first attempt (the 3rd, 210 s,
- * already clears it); the extra two give headroom.
+ * a retryable soloStart answer or a transport error. #845: the call carries
+ * the install as PLATFORM_DB has it (strongly consistent), so a billing that
+ * reads it never answers unknown_install for a fresh create; the span still
+ * covers an older billing, where unknown_install lasts as long as
+ * BROKER_REGISTRY's KV write takes to propagate plus its 60 s negative cache
+ * (>= 2 minutes after the registry write: the 4th retry starts ~450 s after
+ * the first attempt), and Stripe's retryable answers.
  */
 export const SOLO_START_STEP = {
   retries: { limit: 6, delay: "30 seconds", backoff: "exponential" },
@@ -233,21 +244,25 @@ export async function runCreate(
       // jobs.step holds JOB_STEPS values only; onStep reports the rest.
       "upload",
     );
-    // Self-serve only, after create's registry write and before the install
-    // is marked ready (done) and the welcome goes out (notify). jobs.step
-    // holds JOB_STEPS values only, so it stays at `active`.
-    if (job.source === "self-serve")
-      await jobStep(
-        ctx,
-        step,
-        jobId,
-        "solo_start",
-        SOLO_START_STEP,
-        () => soloStart(ctx, job, installId),
-        "active",
-      );
-    await s("reachable", REACHABLE_STEP, () =>
-      reachable(ctx, installId, appHost),
+    // solo_start: self-serve only, after create's registry write and before
+    // the install is marked ready (done) and the welcome goes out (notify).
+    // jobs.step holds JOB_STEPS values only, so it stays at `active`.
+    // #845: reachable needs nothing from it (nor it from reachable), so the
+    // two steps run at once; both settle before anything after them (or
+    // fail) runs, and a failure is solo_start's first (afterBoth).
+    await afterBoth(
+      job.source === "self-serve"
+        ? jobStep(
+            ctx,
+            step,
+            jobId,
+            "solo_start",
+            SOLO_START_STEP,
+            () => soloStart(ctx, job, installId),
+            "active",
+          )
+        : Promise.resolve(),
+      s("reachable", REACHABLE_STEP, () => reachable(ctx, installId, appHost)),
     );
     await s("notify", undefined, () => notify(ctx, job, appHost));
     await s("done", undefined, () => done(ctx, job, installId));
@@ -266,6 +281,20 @@ export async function runCreate(
     throw e;
   }
   await jobEnded(ctx.env, step, jobId);
+}
+
+/**
+ * #845: waits for both steps to settle (neither is left running behind the
+ * other's failure, so fail never races a step), then throws the first
+ * failure in argument order.
+ */
+export async function afterBoth(
+  first: Promise<unknown>,
+  second: Promise<unknown>,
+): Promise<void> {
+  const [a, b] = await Promise.allSettled([first, second]);
+  if (a.status === "rejected") throw a.reason;
+  if (b.status === "rejected") throw b.reason;
 }
 
 /** The owner's email (the API wrote it); null once done has deleted it. */
@@ -579,8 +608,22 @@ async function soloStart(
     await mark("solo_skipped_at");
     return { skipped: "no_billing" };
   }
+  // #845: the install as PLATFORM_DB has it now (strongly consistent): an
+  // active row is the install create just finished, at its app host, the
+  // registry entry's origin. Anything else: no record, and billing reads the
+  // registry as before.
+  const row = await installRow(ctx, installId);
+  let verified: SoloStartInstall | undefined;
+  if (row?.state === "active" && row.id === installId)
+    try {
+      verified = { installId, origin: brokerOrigin(row.app_host) };
+    } catch {
+      // Not a plain lowercase host: no record.
+    }
   // A throw is transport: the step retries it.
-  const r = (await billing.soloStart(installId)) as SoloStartResult | undefined;
+  const r = (await (verified
+    ? billing.soloStart(installId, verified)
+    : billing.soloStart(installId))) as SoloStartResult | undefined;
   if (r?.ok === true) {
     await mark("solo_started_at");
     return { started: true };

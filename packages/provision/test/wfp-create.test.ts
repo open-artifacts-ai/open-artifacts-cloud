@@ -59,6 +59,7 @@ import {
   compareVersions,
   migrationsSha256,
   type ReleaseAsset,
+  type ReleaseFile,
   type ReleaseReader,
   type ReleaseRecord,
   readTreeHardened,
@@ -71,11 +72,16 @@ import {
   brokerKid,
   brokerOrigin,
   CF_WRITES,
+  CREATE_PHASES,
   DEFAULT_MAX_TOKEN_DAYS,
   fenceWrites,
   HOSTED_DOMAINS,
   hostsKvTitle,
   LostLease,
+  MIGRATION_CHUNK_BYTES,
+  MIGRATION_CHUNK_FILES,
+  migrationChunks,
+  migrationSql,
   NAMESPACES,
   PROVISIONER_MAX_TOKEN_DAYS,
   ProdLocked,
@@ -1163,28 +1169,59 @@ describe("WfpProvisioner.create", () => {
               e.path.includes(`/namespaces/${s.dirId}/values/`)),
         )
         .map((e) => ({ dir: e.path.includes(s.dirId), body: e.body }));
-      // Two broker writes (sign-in disabled, copy enabled), then enable_signin.
-      expect(puts.length).toBe(5);
-      for (let k = 0; k < 4; k += 2) {
-        expect(puts[k]?.dir).toBe(false);
-        const signin = JSON.parse(puts[k]?.body as string);
-        expect(signin.disabled).toBe(true);
-        const { disabled: _d, ...on } = signin;
-        expect(puts[k + 1]).toEqual({ dir: true, body: JSON.stringify(on) });
-      }
-      expect(puts[4]).toEqual({ dir: false, body: raw });
+      // #845: a fresh create has no old key to drop, so one broker write
+      // (sign-in disabled, copy enabled, written at once), then enable_signin.
+      expect(puts.length).toBe(3);
+      const pair = puts
+        .slice(0, 2)
+        .sort((a, b) => Number(a.dir) - Number(b.dir));
+      expect(pair[0]?.dir).toBe(false);
+      const signin = JSON.parse(pair[0]?.body as string);
+      expect(signin.disabled).toBe(true);
+      expect(signin.keys).toHaveLength(1);
+      const { disabled: _d, ...on } = signin;
+      expect(pair[1]).toEqual({ dir: true, body: JSON.stringify(on) });
+      expect(puts[2]).toEqual({ dir: false, body: raw });
       expect(await s.p.status(inst.id)).toMatchObject({ registryDrift: null });
     });
 
-    it("H-DR: a failure between the broker and directory writes resumes to both", async () => {
+    it("H-DR: a failed directory write (the sign-in write landed) resumes to both", async () => {
       const s = setup({ brokerEnabled: true });
-      // The final directory put (right after the final broker put) fails.
       s.fake.inject(
         (m, p) => m === "PUT" && p.includes(`/namespaces/${s.dirId}/values/`),
-        { status: 400, skip: 1 },
+        { status: 400 },
       );
       const e = await fails(s.p.create(input()));
       expect(e.message).toContain(`/namespaces/${s.dirId}/values/`);
+      const [row] = s.rows();
+      expect(row.state).toBe("creating");
+      expect(row.lease).toBeNull();
+      // The key was never uploaded, so it was never journaled.
+      expect(row.broker_kid).toBeNull();
+      const reg = s.fake.kvValues(s.regId).get(registryKey(row.id)) as string;
+      expect(JSON.parse(reg)).toMatchObject({ disabled: true });
+      expect(s.fake.kvValues(s.dirId).get(registryKey(row.id))).toBeUndefined();
+      const inst = await s.p.create(input());
+      expect(inst.id).toBe(row.id);
+      const now = s.fake.kvValues(s.regId).get(registryKey(row.id)) as string;
+      // The unjournaled key was rotated out: one key, the journaled one.
+      expect(JSON.parse(now).keys).toEqual([
+        expect.objectContaining({ kid: s.rows()[0].broker_kid }),
+      ]);
+      expect(JSON.parse(now).disabled).toBeUndefined();
+      expect(s.fake.kvValues(s.dirId).get(registryKey(row.id))).toBe(now);
+      expect(await s.p.status(row.id)).toMatchObject({ registryDrift: null });
+    });
+
+    it("H-DR: a run stopped after the broker step resumes a stale directory copy", async () => {
+      const s = setup({ brokerEnabled: true });
+      // The first HOSTS write (after the broker step) fails.
+      s.fake.inject(
+        (m, p) => m === "PUT" && p.includes(`/namespaces/${s.hostsId}/values/`),
+        { status: 400 },
+      );
+      const e = await fails(s.p.create(input()));
+      expect(e.message).toContain(`/namespaces/${s.hostsId}/values/`);
       const [row] = s.rows();
       expect(row.state).toBe("creating");
       expect(row.lease).toBeNull();
@@ -5221,5 +5258,264 @@ describe("#1315: a Durable Object class must ship unbound before an upgrade can 
     );
     expect(() => assertDoClassesShipFirst(bridge, "v5")).not.toThrow();
     expect(() => assertDoClassesShipFirst(bound, "v6")).not.toThrow();
+  });
+});
+
+describe("#845 chunked migrations (create)", () => {
+  /** Requests that applied a migration file, with the files each carried. */
+  const migrationQueries = (fake: Fake) =>
+    fake.raw
+      .filter((r) => r.body.includes("INSERT INTO d1_migrations"))
+      .map((r) =>
+        [
+          ...(JSON.parse(r.body).sql as string).matchAll(
+            /INSERT INTO d1_migrations \(name\) VALUES \('([^']+)'\)/g,
+          ),
+        ].map((m) => m[1] as string),
+      );
+  const installDb = (s: ReturnType<typeof setup>) =>
+    s.fake.d1.get(s.rows()[0].d1_id)?.db as DatabaseSync;
+  /** What migration parity compares: the rows (ids, names), the sequence, the schema. */
+  const snapshot = (db: DatabaseSync) => ({
+    rows: db.prepare("SELECT id, name FROM d1_migrations ORDER BY id").all(),
+    seq: db
+      .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'd1_migrations'")
+      .all(),
+    schema: db
+      .prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      )
+      .all(),
+  });
+  /** A file-by-file run of the same files on a fresh D1, as create ran before #845. */
+  const sequential = async (
+    s: ReturnType<typeof setup>,
+    files: ReleaseFile[],
+  ) => {
+    const id = s.fake.seedD1("oa-s-reference");
+    const cf = s.opts().cf;
+    await cf.d1Query(
+      id,
+      "CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)",
+    );
+    for (const f of files) await cf.d1Query(id, migrationSql(f));
+    return snapshot((s.fake.d1.get(id) as { db: DatabaseSync }).db);
+  };
+  /** `cf` whose d1Query calls carrying several migration files go through `wrap`. */
+  const onChunk = (
+    cf: Cf,
+    wrap: (n: number, run: () => Promise<unknown>) => Promise<unknown>,
+  ): Cf => {
+    let n = 0;
+    return new Proxy(cf, {
+      get(t, k, r) {
+        const v = Reflect.get(t, k, r);
+        if (k !== "d1Query") return typeof v === "function" ? v.bind(t) : v;
+        return (id: string, sql: string, params?: unknown[]) => {
+          const run = () => t.d1Query(id, sql, params);
+          const files = sql.match(/INSERT INTO d1_migrations/g)?.length ?? 0;
+          return files > 1 ? wrap(n++, run) : run();
+        };
+      },
+    });
+  };
+
+  it("a fresh create applies every migration in a few chunks, with the rows and schema of a file-by-file run", async () => {
+    const s = setup();
+    await s.p.create(input());
+    const queries = migrationQueries(s.fake);
+    // Every file once, in release order, a chunk at a time.
+    expect(queries.flat()).toEqual(SERVER_MIGRATIONS);
+    expect(queries).toEqual(
+      migrationChunks(MIGRATION_FILES).map((c) => c.map((f) => f.name)),
+    );
+    expect(queries.length).toBeLessThanOrEqual(
+      Math.ceil(SERVER_MIGRATIONS.length / 4),
+    );
+    for (const r of s.fake.raw.filter((x) =>
+      x.body.includes("INSERT INTO d1_migrations"),
+    )) {
+      const sql = JSON.parse(r.body).sql as string;
+      const files = sql.match(/INSERT INTO d1_migrations/g)?.length ?? 0;
+      expect(files).toBeLessThanOrEqual(MIGRATION_CHUNK_FILES);
+      if (files > 1)
+        expect(new TextEncoder().encode(sql).byteLength).toBeLessThanOrEqual(
+          MIGRATION_CHUNK_BYTES,
+        );
+    }
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a rerun of the finished create applies nothing", async () => {
+    const s = setup();
+    await s.p.create(input("finqore", { installId: "i0845aaaaaaa" }));
+    const before = s.fake.raw.length;
+    const again = await s.p.create(
+      input("finqore", { installId: "i0845aaaaaaa" }),
+    );
+    expect(again.id).toBe("i0845aaaaaaa");
+    expect(
+      s.fake.raw
+        .slice(before)
+        .filter((r) => r.body.includes("INSERT INTO d1_migrations")),
+    ).toEqual([]);
+  });
+
+  it("a resumed create applies only the files not yet recorded", async () => {
+    const s = setup();
+    // The first run stops after the migrations (at health).
+    s.fake.health = () => ({ ok: false });
+    await fails(s.p.create(input()));
+    const first = migrationQueries(s.fake).flat();
+    expect(first).toEqual(SERVER_MIGRATIONS);
+    s.fake.health = undefined;
+    const before = s.fake.raw.length;
+    await s.p.create(input());
+    expect(
+      s.fake.raw
+        .slice(before)
+        .filter((r) => r.body.includes("INSERT INTO d1_migrations")),
+    ).toEqual([]);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a chunk that never reached D1 is applied file by file, to the same rows and schema", async () => {
+    const s = setup();
+    const p = s.mk({
+      cf: onChunk(s.opts().cf, async (n, run) => {
+        if (n === 1)
+          throw new CfError("POST", "d1/query", 0, "network: socket closed");
+        return run();
+      }),
+    });
+    await p.create(input());
+    const queries = migrationQueries(s.fake);
+    const chunks = migrationChunks(MIGRATION_FILES);
+    // Chunk 0 whole, chunk 1 file by file, the rest whole.
+    expect(queries).toEqual([
+      (chunks[0] as ReleaseFile[]).map((f) => f.name),
+      ...(chunks[1] as ReleaseFile[]).map((f) => [f.name]),
+      ...chunks.slice(2).map((c) => c.map((f) => f.name)),
+    ]);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a chunk that landed but whose answer was lost is never applied twice", async () => {
+    const s = setup();
+    const p = s.mk({
+      cf: onChunk(s.opts().cf, async (n, run) => {
+        const out = await run();
+        if (n === 0)
+          throw new CfError("POST", "d1/query", 0, "network: socket closed");
+        return out;
+      }),
+    });
+    await p.create(input());
+    // Each file exactly once: the re-read found chunk 0 recorded.
+    expect(migrationQueries(s.fake).flat()).toEqual(SERVER_MIGRATIONS);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("a file that fails fails the create with its own error, keeps the files before it, and a resume finishes", async () => {
+    const bad = 5;
+    const broken = MIGRATION_FILES.map((f, i) =>
+      i === bad
+        ? {
+            name: f.name,
+            bytes: new TextEncoder().encode(
+              `INSERT INTO no_such_table_845 VALUES (1);\n${new TextDecoder().decode(f.bytes)}`,
+            ),
+          }
+        : f,
+    );
+    const s = setup({ release: makeRelease({ migrations: broken }) });
+    const e = await fails(s.p.create(input()));
+    expect(e.message).toMatch(/no_such_table_845/);
+    const [row] = s.rows();
+    expect(row).toMatchObject({ state: "creating", lease: null });
+    // As a file-by-file run leaves it: every file before the bad one, no other.
+    const db = installDb(s);
+    expect(snapshot(db)).toEqual(
+      await sequential(s, MIGRATION_FILES.slice(0, bad)),
+    );
+    // The bad file ran once in its chunk and once alone, never recorded.
+    expect(
+      migrationQueries(s.fake).filter((q) =>
+        q.includes((MIGRATION_FILES[bad] as ReleaseFile).name),
+      ),
+    ).toHaveLength(2);
+    // The same version with the file fixed: the resume applies the rest.
+    const inst = await s.mk({ release: makeRelease() }).create(input());
+    expect(inst.id).toBe(row.id);
+    expect(snapshot(installDb(s))).toEqual(
+      await sequential(s, MIGRATION_FILES),
+    );
+  });
+
+  it("onTiming hears every create phase once, in order, with a duration", async () => {
+    const s = setup({ brokerEnabled: true });
+    const heard: [string, number][] = [];
+    await s
+      .mk({ onTiming: (phase, ms) => heard.push([phase, ms]) })
+      .create(input());
+    expect(heard.map(([p]) => p)).toEqual([...CREATE_PHASES]);
+    for (const [, ms] of heard) expect(ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("a throwing onTiming never fails the create; a non-function is refused before any call", async () => {
+    const s = setup();
+    const inst = await s
+      .mk({
+        onTiming: () => {
+          throw new Error("telemetry down");
+        },
+      })
+      .create(input());
+    expect(s.rows()[0]).toMatchObject({ id: inst.id, state: "active" });
+    const t = setup();
+    const e = await fails(
+      t
+        .mk({ onTiming: "log" as unknown as WfpOptions["onTiming"] })
+        .create(input()),
+    );
+    expect(e.message).toMatch(/onTiming must be a function/);
+    expect(t.fake.log).toEqual([]);
+  });
+
+  it("upgrade still applies each new file in its own query", async () => {
+    const s = setup();
+    await s.p.create(input());
+    const extra = [
+      {
+        name: "9845_a.sql",
+        bytes: new TextEncoder().encode("CREATE TABLE t845a (x);"),
+      },
+      {
+        name: "9846_b.sql",
+        bytes: new TextEncoder().encode("CREATE TABLE t845b (x);"),
+      },
+    ];
+    const before = s.fake.raw.length;
+    const r = await s
+      .mk({
+        release: makeRelease({ migrations: [...MIGRATION_FILES, ...extra] }),
+      })
+      .upgrade(s.rows()[0].id, "0.24.0");
+    expect(r.ok).toBe(true);
+    const q = s.fake.raw
+      .slice(before)
+      .filter((x) => x.body.includes("INSERT INTO d1_migrations"))
+      .map((x) => x.body);
+    expect(q).toHaveLength(2);
+    expect(q[0]).toContain("9845_a.sql");
+    expect(q[1]).toContain("9846_b.sql");
   });
 });

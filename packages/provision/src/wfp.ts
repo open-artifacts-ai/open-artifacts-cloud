@@ -315,6 +315,12 @@ export interface WfpOptions {
    */
   onStep?: (step: WfpStep) => void | Promise<void>;
   /**
+   * #845: called once a create phase (CREATE_PHASES) ends, with how long it
+   * took in ms by `now`, so the Workflow can log it. Never awaited, and a
+   * throw is ignored: timing never fails an operation.
+   */
+  onTiming?: (phase: CreatePhase, ms: number) => void;
+  /**
    * Keep the sign-in registry copy `disabled: true` on every rewrite
    * (upgrade, rollback, updateVars of a suspended or deleting install;
    * design v7 5.4), and create's enable_signin step skipped. The directory
@@ -355,6 +361,21 @@ export const WFP_STEPS = Object.freeze([
   "active",
 ] as const);
 export type WfpStep = (typeof WFP_STEPS)[number];
+
+/** #845: the create phases onTiming reports, in create order. */
+export const CREATE_PHASES = Object.freeze([
+  "release_read",
+  "resources",
+  "migrate",
+  "upload",
+  "broker",
+  "verify_clean",
+  "route",
+  "health",
+  "selftest",
+  "enable_signin",
+] as const);
+export type CreatePhase = (typeof CREATE_PHASES)[number];
 
 export {
   DoStepRequired,
@@ -646,6 +667,75 @@ interface Checked {
 const SECRET_BYTES = 48;
 /** Release assets fetched and checked at once. */
 const ASSET_READ_CONCURRENCY = 8;
+
+/**
+ * #845: a create's D1 migrations go out a chunk of files per D1 query, not
+ * one query per file. D1 caps each statement at 100 KB and each query at
+ * 30 s; a chunk stays far under both: at most this many bytes of SQL (a
+ * file bigger than that goes alone) and this many files.
+ */
+export const MIGRATION_CHUNK_BYTES = 48 * 1024;
+export const MIGRATION_CHUNK_FILES = 24;
+
+/**
+ * One migration file as one query's text: the file, then its d1_migrations
+ * row, so they land together (the text every migration has always sent).
+ */
+export function migrationSql(f: ReleaseFile): string {
+  if (!MIGRATION_RE.test(f.name))
+    throw new Error(`unexpected migration file name ${f.name}`);
+  const sql = new TextDecoder().decode(f.bytes).trimEnd();
+  return `${sql}${sql.endsWith(";") ? "" : ";"}\nINSERT INTO d1_migrations (name) VALUES ('${f.name}');`;
+}
+
+/**
+ * #845: the pending files, in order, as chunks within the limits above. The
+ * order never changes, so the d1_migrations rows (names and ids) are the
+ * ones a file-by-file run writes.
+ */
+export function migrationChunks(
+  files: readonly ReleaseFile[],
+  maxBytes = MIGRATION_CHUNK_BYTES,
+  maxFiles = MIGRATION_CHUNK_FILES,
+): ReleaseFile[][] {
+  const out: ReleaseFile[][] = [];
+  let cur: ReleaseFile[] = [];
+  let size = 0;
+  for (const f of files) {
+    const n = new TextEncoder().encode(migrationSql(f)).byteLength + 1;
+    if (cur.length > 0 && (size + n > maxBytes || cur.length >= maxFiles)) {
+      out.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(f);
+    size += n;
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+/**
+ * #845: runs independent tasks at once and waits for every one to settle
+ * (nothing is left running behind a failure); the error thrown is the first
+ * failing task's in the order given, not the first to finish, so a failure
+ * reads the same as when the tasks ran one after another.
+ */
+export async function allInOrder<T extends readonly unknown[]>(
+  tasks: {
+    [K in keyof T]: () => Promise<T[K]>;
+  },
+): Promise<T> {
+  const settled = await Promise.allSettled(
+    (tasks as readonly (() => Promise<unknown>)[]).map((t) =>
+      Promise.resolve().then(t),
+    ),
+  );
+  for (const s of settled) if (s.status === "rejected") throw s.reason;
+  return settled.map(
+    (s) => (s as PromiseFulfilledResult<unknown>).value,
+  ) as unknown as T;
+}
 /** Secrets every install gets in its first upload (TEST_HOOK_KEY added on test installs). */
 export const CREATE_SECRETS = [
   ...KNOWN_SECRETS,
@@ -1316,6 +1406,11 @@ export class WfpProvisioner {
     this.maxTokenDays();
     if (o.onStep !== undefined && typeof o.onStep !== "function")
       throw new ProvisionRefused("onStep must be a function", "invalid_state");
+    if (o.onTiming !== undefined && typeof o.onTiming !== "function")
+      throw new ProvisionRefused(
+        "onTiming must be a function",
+        "invalid_state",
+      );
     if (
       o.registryDisabled !== undefined &&
       typeof o.registryDisabled !== "boolean"
@@ -1685,15 +1780,20 @@ export class WfpProvisioner {
     if (!this.o.release)
       throw new ProvisionRefused("no release reader", "invalid_state");
     const rec = await this.readRecord(i);
+    // The floor gates every file read: a refused floor reads none.
     const floor = await this.readFloor(rec);
+    // #845: the file reads are independent and run at once; a failure is
+    // still the first in this order (allInOrder).
     // #697: the modules are checked here and dropped; upload() reads and
     // checks them again, so the bytes hashed are the bytes sent and none are
     // held for the rest of the operation.
-    const { mainModule } = await this.readModules(rec);
-    await this.readAssets(rec, true);
-    const template = await this.readTemplate(rec);
-    const migrations = await this.readMigrations(rec);
-    await this.readWelcome(rec);
+    const [{ mainModule }, , template, migrations] = await allInOrder([
+      () => this.readModules(rec),
+      () => this.readAssets(rec, true),
+      () => this.readTemplate(rec),
+      () => this.readMigrations(rec),
+      () => this.readWelcome(rec),
+    ] as const);
     return { rec, mainModule, template, migrations, floor };
   }
 
@@ -2015,7 +2115,9 @@ export class WfpProvisioner {
       const done = this.replayOf(row, i, hash, legacyHashes);
       if (done) return done;
     }
+    const lap = this.laps();
     const rel = await this.readRelease(i);
+    lap("release_read");
 
     // Secrets for a fresh upload; unused (and dropped) when the script exists.
     const secrets: Record<string, string> = {};
@@ -2232,6 +2334,23 @@ export class WfpProvisioner {
   }
 
   /**
+   * #845: a lap clock for onTiming: each call reports the phase that just
+   * ended, timed from the previous call (or from here).
+   */
+  private laps(): (phase: CreatePhase) => void {
+    let at = this.now();
+    return (phase) => {
+      const t = this.now();
+      try {
+        this.o.onTiming?.(phase, Math.max(0, t - at));
+      } catch {
+        // Timing never fails an operation.
+      }
+      at = t;
+    };
+  }
+
+  /**
    * verify_clean (design v7 5.2 e) on the script as it is now: a refusal is
    * `prod_dirty`, audited, and nothing is routed or enabled after it.
    */
@@ -2358,7 +2477,17 @@ export class WfpProvisioner {
   private async resolvePlatform(): Promise<void> {
     const env = this.env;
     const dbName = platformNames(env).db;
-    const dbId = await this.cf.d1Get(dbName);
+    const hostsTitle = hostsKvTitle(env);
+    const regTitle = platformNames(env).registry;
+    const dirTitle = platformNames(env).directoryRegistry;
+    // #845: four independent lookups at once; refused in the order below.
+    const none = async () => null;
+    const [dbId, hostsId, regId, dirId] = await allInOrder([
+      () => this.cf.d1Get(dbName),
+      () => this.cf.kvFind(hostsTitle),
+      this.o.brokerEnabled ? () => this.cf.kvFind(regTitle) : none,
+      this.o.brokerEnabled ? () => this.cf.kvFind(dirTitle) : none,
+    ] as const);
     if (!dbId)
       throw new ProvisionRefused(
         `platform D1 ${dbName} not found`,
@@ -2371,8 +2500,6 @@ export class WfpProvisioner {
       this.now,
       this.o.auditActor ?? null,
     );
-    const hostsTitle = hostsKvTitle(env);
-    const hostsId = await this.cf.kvFind(hostsTitle);
     if (!hostsId)
       throw new ProvisionRefused(
         `HOSTS KV ${hostsTitle} not found`,
@@ -2380,16 +2507,12 @@ export class WfpProvisioner {
       );
     this.hostsKv = { id: hostsId, title: hostsTitle };
     if (this.o.brokerEnabled) {
-      const regTitle = platformNames(env).registry;
-      const regId = await this.cf.kvFind(regTitle);
       if (!regId)
         throw new ProvisionRefused(
           `broker registry KV ${regTitle} not found`,
           "invalid_state",
         );
       this.registryKv = { id: regId, title: regTitle };
-      const dirTitle = platformNames(env).directoryRegistry;
-      const dirId = await this.cf.kvFind(dirTitle);
       if (!dirId)
         throw new ProvisionRefused(
           `directory registry KV ${dirTitle} not found`,
@@ -2406,13 +2529,16 @@ export class WfpProvisioner {
     allowGone = false,
   ): Promise<{ d1: string | null; kv: string | null }> {
     const n = names(row.id, this.env);
-    const d1 = await this.cf.d1Get(n.d1);
+    // #845: both lookups at once; the D1 is still refused first.
+    const [d1, kv] = await allInOrder([
+      () => this.cf.d1Get(n.d1),
+      () => this.cf.kvFind(n.kv),
+    ] as const);
     if (row.d1_id !== null && row.d1_id !== d1 && !(allowGone && d1 === null))
       throw new ProvisionRefused(
         `install ${row.id}: installs.d1_id is not the id of D1 ${n.d1}; refusing to touch another database`,
         "invalid_state",
       );
-    const kv = await this.cf.kvFind(n.kv);
     if (row.kv_id !== null && row.kv_id !== kv && !(allowGone && kv === null))
       throw new ProvisionRefused(
         `install ${row.id}: installs.kv_id is not the id of KV ${n.kv}; refusing to touch another namespace`,
@@ -2678,42 +2804,57 @@ export class WfpProvisioner {
     const id = row.id;
     const n = names(id, env);
     const testHooks = m.testHooks;
+    const lap = this.laps();
     await this.step("upload");
     const res = resolved ?? (await this.resources(row));
 
-    // D1, R2, KV (ids resolved by name, checked against the row)
-    let d1Id = res.d1;
-    if (!d1Id) {
-      assertOwnResource(n.d1, env);
-      await this.hold();
-      d1Id = await cf.d1Create(n.d1);
-    }
-    if (row.d1_id !== d1Id) await this.write({ d1_id: d1Id });
-    if (!(await cf.r2Exists(n.r2))) {
-      assertOwnResource(n.r2, env);
-      await this.hold();
-      await cf.r2Create(n.r2);
-    }
+    // D1, R2, KV (ids resolved by name, checked against the row). #845:
+    // the three are independent and made at once, each under the lease
+    // (hold, and the fence on every write); each id is stored as soon as its
+    // resource exists, and a rerun finds by name whatever one made.
     // #1008: an install born on d1 has no OAuth namespace to make — whether
     // the env's flag is still on, or this is a retry of a born-d1 create after
     // the flag rolled back (stored vars already have OAUTH_STORE=d1 with no
     // kv_id, or the resume matched the born-d1 default set). One that already
     // has its namespace keeps it, whatever the flag says now.
-    let kvId: string | null = res.kv;
     const bornD1 =
       m.vars.OAUTH_STORE === "d1" &&
       (this.o.oauthBornD1 === true ||
         (row.kv_id === null &&
           (resumedBornD1 || this.storedVarsOrEmpty(row).OAUTH_STORE === "d1")));
-    if (!kvId && !bornD1) {
-      assertOwnResource(n.kv, env);
-      await this.hold();
-      kvId = await cf.kvCreate(n.kv);
-    }
-    if (row.kv_id !== kvId) await this.write({ kv_id: kvId });
+    const [d1Id, , kvId] = await allInOrder([
+      async (): Promise<string> => {
+        let d1 = res.d1;
+        if (!d1) {
+          assertOwnResource(n.d1, env);
+          await this.hold();
+          d1 = await cf.d1Create(n.d1);
+        }
+        if (row.d1_id !== d1) await this.write({ d1_id: d1 });
+        return d1;
+      },
+      async (): Promise<void> => {
+        if (await cf.r2Exists(n.r2)) return;
+        assertOwnResource(n.r2, env);
+        await this.hold();
+        await cf.r2Create(n.r2);
+      },
+      async (): Promise<string | null> => {
+        let kv: string | null = res.kv;
+        if (!kv && !bornD1) {
+          assertOwnResource(n.kv, env);
+          await this.hold();
+          kv = await cf.kvCreate(n.kv);
+        }
+        if (row.kv_id !== kv) await this.write({ kv_id: kv });
+        return kv;
+      },
+    ] as const);
 
     await this.hold();
-    await this.migrate(rec, d1Id, n.d1);
+    lap("resources");
+    await this.migrate(rec, d1Id, n.d1, true);
+    lap("migrate");
 
     // Upload, only when something is missing or behind.
     const tags = ((rel.template.migrations ?? []) as { tag: string }[]).map(
@@ -2801,6 +2942,7 @@ export class WfpProvisioner {
       await this.hold();
       await cf.scriptSubdomain(target, n.script, scriptSubdomainSettings());
     }
+    lap("upload");
 
     // d: the sign-in copy stays disabled until enable_signin (nothing can
     // grant before the install is verified and routed).
@@ -2811,6 +2953,7 @@ export class WfpProvisioner {
         m.appHost,
         this.registryDomainsOf(m.vars),
       );
+    lap("broker");
 
     // e: verify_clean, before any route or sign-in.
     await this.step("verify_clean");
@@ -2833,6 +2976,7 @@ export class WfpProvisioner {
       },
       { d1Id, kvId, template: rel.template },
     );
+    lap("verify_clean");
 
     // f, g: with a directFetch, health and the selftest reach the script
     // before HOSTS routes it; the public route (the CLI) needs HOSTS first.
@@ -2840,9 +2984,11 @@ export class WfpProvisioner {
     if (!direct) {
       await this.step("route");
       await this.route(id, m);
+      lap("route");
     }
     await this.step("health");
     await this.health(id, m.appHost, version, undefined, testHooks);
+    lap("health");
     await this.hold();
     // CI: the selftest runs on an ephemeral token and the owner gets no PAT
     // from provisioning (they sign in); otherwise the 0600 PAT file.
@@ -2851,15 +2997,18 @@ export class WfpProvisioner {
       await this.mintCiToken(d1Id, n.d1, m.ownerEmail, true);
     else patFile = await this.mintPat(d1Id, n.d1, m.ownerEmail, m.appHost);
     await this.selftest(rec, m.appHost, patFile);
+    lap("selftest");
     if (direct) {
       await this.step("route");
       await this.route(id, m);
+      lap("route");
     }
 
     // h: sign-in on, once the install is verified and routed.
     await this.step("enable_signin");
     if (this.o.brokerEnabled && this.o.registryDisabled !== true)
       await this.setSignin(id, m.appHost, false, true);
+    lap("enable_signin");
 
     await this.step("active");
     await this.logged("create.active", { version });
@@ -2879,18 +3028,28 @@ export class WfpProvisioner {
    * in any mode is its own and left as it is; another id's is slug_taken.
    */
   private async route(id: InstallId, m: Meta): Promise<void> {
-    for (const h of [m.appHost, m.contentHost]) {
-      const cur = await this.cf.kvGet(this.hostsKv.id, h);
-      if (cur !== null && parseHostsValue(cur)?.installId === id) continue;
-      if (cur !== null)
+    const hosts = [m.appHost, m.contentHost];
+    // #845: both reads at once, and every host is checked before either
+    // write, so a taken host writes nothing; then both writes at once.
+    const cur = await allInOrder(
+      hosts.map((h) => () => this.cf.kvGet(this.hostsKv.id, h)),
+    );
+    const todo = hosts.filter((_h, i) => {
+      const c = cur[i] as string | null;
+      if (c !== null && parseHostsValue(c)?.installId === id) return false;
+      if (c !== null)
         throw new ProvisionRefused(
           "the requested host is already taken",
           "slug_taken",
         );
-      assertOwnResource(this.hostsKv.title, this.env);
-      await this.hold();
-      await this.cf.kvPut(this.hostsKv.id, h, id);
-    }
+      return true;
+    });
+    if (todo.length === 0) return;
+    assertOwnResource(this.hostsKv.title, this.env);
+    await this.hold();
+    await allInOrder(
+      todo.map((h) => () => this.cf.kvPut(this.hostsKv.id, h, id)),
+    );
   }
 
   /**
@@ -5359,11 +5518,19 @@ export class WfpProvisioner {
     throw new Error(`R2 bucket ${bucket} did not empty`);
   }
 
-  /** The release's D1 migrations in order, recorded in d1_migrations as wrangler does. */
+  /**
+   * The release's D1 migrations in order, recorded in d1_migrations as
+   * wrangler does. With `chunked` (create, #845) the pending files go out a
+   * chunk per query (migrationChunks), each file still followed by its own
+   * row; a chunk that fails is re-read and its files that did not land are
+   * applied one per query, so the failure and what is left recorded are
+   * exactly a file-by-file run's. Upgrade stays file by file.
+   */
   private async migrate(
     rec: ReleaseRecord,
     d1Id: string,
     d1Name: string,
+    chunked = false,
   ): Promise<void> {
     // M1: re-read from the release and re-check right before applying.
     const files = await this.readMigrations(rec);
@@ -5372,24 +5539,46 @@ export class WfpProvisioner {
       d1Id,
       "CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)",
     );
-    const r = await this.cf.d1Query(d1Id, "SELECT name FROM d1_migrations");
-    const done = new Set((r[0]?.results ?? []).map((x) => String(x.name)));
+    const applied = async () => {
+      const r = await this.cf.d1Query(d1Id, "SELECT name FROM d1_migrations");
+      return new Set((r[0]?.results ?? []).map((x) => String(x.name)));
+    };
+    const done = await applied();
     assertMigrationOrder(
       files.map((f) => f.name),
       done,
       rec.version,
     );
-    for (const f of files) {
-      if (done.has(f.name)) continue;
-      if (!MIGRATION_RE.test(f.name))
-        throw new Error(`unexpected migration file name ${f.name}`);
-      const sql = new TextDecoder().decode(f.bytes).trimEnd();
+    const one = async (f: ReleaseFile) => {
+      const sql = migrationSql(f);
       assertOwnResource(d1Name, this.env);
       // One query: the file and its record land together or not at all.
-      await this.cf.d1Query(
-        d1Id,
-        `${sql}${sql.endsWith(";") ? "" : ";"}\nINSERT INTO d1_migrations (name) VALUES ('${f.name}');`,
-      );
+      await this.cf.d1Query(d1Id, sql);
+    };
+    const pending = files.filter((f) => !done.has(f.name));
+    if (!chunked) {
+      for (const f of pending) await one(f);
+      return;
+    }
+    // Every name is checked before the first write.
+    for (const f of pending) migrationSql(f);
+    for (const chunk of migrationChunks(pending)) {
+      if (chunk.length === 1) {
+        await one(chunk[0] as ReleaseFile);
+        continue;
+      }
+      assertOwnResource(d1Name, this.env);
+      await this.hold();
+      try {
+        await this.cf.d1Query(d1Id, chunk.map(migrationSql).join("\n"));
+      } catch (e) {
+        if (e instanceof LostLease) throw e;
+        // Whatever part of the chunk landed is recorded file by file; the
+        // rest runs one file per query, and a file that fails again fails
+        // with its own error, as it always has.
+        const now = await applied();
+        for (const f of chunk) if (!now.has(f.name)) await one(f);
+      }
     }
   }
 
@@ -5424,9 +5613,14 @@ export class WfpProvisioner {
     });
     assertBrokerOrigin(value.origin, appHost);
     assertOwnResource(reg.title, this.env);
-    await this.cf.kvPut(reg.id, registryKey(id), JSON.stringify(value));
     assertOwnResource(dir.title, this.env);
-    await this.cf.kvPut(dir.id, registryKey(id), directoryText(value));
+    // #845: the two copies are written at once. Either may land without the
+    // other, as before: every reader of the pair (broker, syncRegistry,
+    // setSignin) finishes or rewrites a partial one on the next run.
+    await allInOrder([
+      () => this.cf.kvPut(reg.id, registryKey(id), JSON.stringify(value)),
+      () => this.cf.kvPut(dir.id, registryKey(id), directoryText(value)),
+    ] as const);
   }
 
   /**
@@ -5528,8 +5722,12 @@ export class WfpProvisioner {
     await this.hold();
     await this.cf.secretPut(this.target, script, "BROKER_SIGNING_KEY", k.pkcs8);
     await this.write({ broker_kid: k.kid });
-    await this.hold();
-    await put([{ kid: k.kid, x: k.x }]);
+    // #845: with no earlier key (a fresh create) the entry written above is
+    // already exactly [k]; only a rotation has an old key to drop.
+    if (keys.length > 0) {
+      await this.hold();
+      await put([{ kid: k.kid, x: k.x }]);
+    }
     await this.logged("create.broker", { kid: k.kid });
   }
 

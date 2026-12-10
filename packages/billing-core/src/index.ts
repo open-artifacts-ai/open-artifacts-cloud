@@ -61,6 +61,7 @@ export {
 export {
   SOLO_START_RETRYABLE,
   type SoloStartError,
+  type SoloStartInstall,
   type SoloStartResult,
   type SoloStartView,
 } from "./solo-start.js";
