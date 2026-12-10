@@ -436,7 +436,7 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
       );
     const sseOk = () =>
       sse(
-        ': keepalive\n\nevent: message\ndata: {"jsonrpc":"2.0","method":"notifications/ping"}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"memory_search"}]}}\n\n',
+        ': keepalive\n\nevent: message\ndata: {"jsonrpc":"2.0","method":"notifications/ping","params":{"ok":true}}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":"req-1","method":"ping","params":[1]}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"memory_search"}]}}\n\n',
       );
 
     // Valid SSE positive controls pass.
@@ -484,6 +484,13 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
       sse(
         'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n',
       ),
+      // Empty SSE data event before a valid response must not be silently dropped.
+      sse(
+        'data:\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'data\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
       // Malformed or unexpected JSON events before a valid response must fail closed.
       sse(
         'event: message\ndata: {}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
@@ -493,6 +500,19 @@ describe("checkMcpMemoryTokenIsolation (#3847)", () => {
       ),
       sse(
         'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      // JSON-RPC method messages with invalid params (primitive/null) or invalid id (object/array/boolean) must fail closed.
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/ping","params":false}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/ping","params":null}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":{},"method":"ping"}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+      ),
+      sse(
+        'event: message\ndata: {"jsonrpc":"2.0","id":[],"method":"ping"}\n\nevent: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
       ),
       json(200, { jsonrpc: "2.0", id: 2, result: { tools: [] } }),
       json(200, { jsonrpc: "1.0", id: 1, result: { tools: [] } }),

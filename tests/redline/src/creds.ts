@@ -458,11 +458,12 @@ export async function expectStatus401(
 function parseSseDataPayloads(body: string): string[] {
   const payloads: string[] = [];
   let dataLines: string[] = [];
+  let sawDataField = false;
   const flush = () => {
-    if (dataLines.length > 0) {
-      const data = dataLines.join("\n");
+    if (sawDataField) {
+      payloads.push(dataLines.join("\n"));
       dataLines = [];
-      if (data !== "") payloads.push(data);
+      sawDataField = false;
     }
   };
   // Per the HTML SSE spec, only complete lines are processed and an event is
@@ -474,8 +475,10 @@ function parseSseDataPayloads(body: string): string[] {
     } else if (line.startsWith(":")) {
       // SSE comment line; ignore.
     } else if (line === "data") {
+      sawDataField = true;
       dataLines.push("");
     } else if (line.startsWith("data:")) {
+      sawDataField = true;
       const value = line.slice(5);
       dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
     }
@@ -543,10 +546,21 @@ export async function expectMcpOk(
         `${host.name} ${what} failed: malformed JSON-RPC message (${describeRes(res, body)})`,
       );
     }
+    const hasValidParams =
+      !Object.hasOwn(obj, "params") ||
+      Array.isArray(obj.params) ||
+      (typeof obj.params === "object" && obj.params !== null);
+    const hasValidId =
+      !Object.hasOwn(obj, "id") ||
+      obj.id === null ||
+      typeof obj.id === "string" ||
+      (typeof obj.id === "number" && Number.isFinite(obj.id));
     const isMethodMsg =
       typeof obj.method === "string" &&
       obj.method.length > 0 &&
-      !Object.hasOwn(obj, "result");
+      !Object.hasOwn(obj, "result") &&
+      hasValidParams &&
+      hasValidId;
     const isOurResponse =
       obj.id === 1 &&
       !Object.hasOwn(obj, "method") &&

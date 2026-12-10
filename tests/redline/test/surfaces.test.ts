@@ -660,6 +660,108 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ]);
   });
 
+  it("tracks switch-local enum R, namespace-local import R = Local, and parameter shadowing of outer loop method", () => {
+    const files = [
+      {
+        path: "enum-ns-loop.ts",
+        src: [
+          'import { R } from "@oa/shared";',
+          "namespace Local {",
+          '  export const busLinks = "/local-bus";',
+          "}",
+          "namespace Scoped {",
+          "  import R = Local;",
+          "  export function mountNs(app) {",
+          "    app.get(R.busLinks, (c) => c.json({}));",
+          "  }",
+          "}",
+          "export function inSwitchEnum(app, kind: number) {",
+          "  switch (kind) {",
+          "    case 1:",
+          "      enum R {",
+          '        busLinks = "/enum-bus",',
+          "      }",
+          "      app.post(R.busLinks, (c) => c.json({}));",
+          "      break;",
+          "  }",
+          "  app.put(R.busLinks, (c) => c.json({}));",
+          "}",
+          "export function loopShadowedByCtor(app) {",
+          '  for (const method of ["get", "post"] as const) {',
+          "    class Registrar {",
+          "      constructor(method: string) {",
+          '        app[method]("/ctor-shadowed", (c) => c.json({}));',
+          "      }",
+          "      set m(method: string) {",
+          '        app[method]("/setter-shadowed", (c) => c.json({}));',
+          "      }",
+          "      run(method: string) {",
+          '        app[method]("/method-shadowed", (c) => c.json({}));',
+          "      }",
+          "    }",
+          '    app[method]("/loop-outer", (c) => c.json({}));',
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /ctor-shadowed",
+      "?method /method-shadowed",
+      "?method /setter-shadowed",
+      "GET /loop-outer",
+      "GET ?R.busLinks",
+      "POST /loop-outer",
+      "POST ?R.busLinks",
+      "PUT /api/v1/bus/links",
+    ]);
+  });
+
+  it("discovers routes inside decorators on methods, accessors, constructors, and parameters", () => {
+    const files = [
+      {
+        path: "decorators.ts",
+        src: [
+          'import { MCP_PATH } from "@oa/shared";',
+          "declare function observe(x: unknown): any;",
+          "export function mountDecorated(app) {",
+          '  for (const method of ["get", "post"] as const) {',
+          "    class Decorated {",
+          '      @observe(app.get("/decorated-method", (c) => c.json({})))',
+          '      m(@observe(app.post("/decorated-param", (c) => c.json({}))) MCP_PATH: string) {',
+          "        app.patch(MCP_PATH, (c) => c.json({}));",
+          "      }",
+          '      @observe(app.put("/decorated-getter", (c) => c.json({})))',
+          "      get g() {",
+          "        return 1;",
+          "      }",
+          '      @observe(app.delete("/decorated-setter", (c) => c.json({})))',
+          "      set s(v: string) {}",
+          "      @observe(app.all(MCP_PATH, (c) => c.json({})))",
+          '      @observe(app[method]("/decorated-ctor-loop", (c) => c.json({})))',
+          "      constructor(method: string) {",
+          '        app[method]("/ctor-body-shadowed", (c) => c.json({}));',
+          "      }",
+          "    }",
+          "    void Decorated;",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "?method /ctor-body-shadowed",
+      "ALL /mcp",
+      "DELETE /decorated-setter",
+      "GET /decorated-ctor-loop",
+      "GET /decorated-method",
+      "PATCH ?MCP_PATH",
+      "POST /decorated-ctor-loop",
+      "POST /decorated-param",
+      "PUT /decorated-getter",
+    ]);
+  });
+
   it("#1137 group B: one live A-at-B smoke per credential kind; the rest are the matrix's", () => {
     expect(smokeGaps(cases)).toEqual([]);
     const by = (l: string) => cases.filter((c) => c.legs === l);
