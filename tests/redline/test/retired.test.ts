@@ -63,7 +63,7 @@ describe("retired live cases (#1235)", () => {
       m.some((c) => c.file === file && c.name === name);
     // Public pins can add surfaces. Only the reviewed cases retire.
     expect(m.filter((c) => c.file !== "live/surfaces.test.ts")).toHaveLength(
-      39,
+      40,
     );
     const retiredActive = probeCases().filter((p) =>
       RETIRED_SURFACE_NAMES.has(p.name),
@@ -86,6 +86,10 @@ describe("retired live cases (#1235)", () => {
       [
         "live/credentials.test.ts",
         "credentials > A's MCP OAuth access token at B: /mcp tools/list",
+      ],
+      [
+        "live/credentials.test.ts",
+        "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
       ],
       [
         "live/credentials.test.ts",

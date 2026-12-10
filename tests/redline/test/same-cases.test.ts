@@ -89,7 +89,9 @@ describe("the same cases", () => {
     // held by the manifest above). A title missing from the manifest, or one
     // the manifest names that no file can produce, is a change of cases.
     const manifestNames = new Set(
-      main.manifest.map((c) => `${c.file}\u0000${c.name}`),
+      [...main.manifest, ...CASES_ADDED_SINCE_1730].map(
+        (c) => `${c.file}\u0000${c.name}`,
+      ),
     );
     const files = [...new Set(main.manifest.map((c) => c.file))].filter(
       (f) =>

@@ -26,6 +26,11 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
       file: "live/provisioning.test.ts",
       name: "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version",
     },
+    // #3847 (#1217): /mcp and /memory/mcp OAuth tokens do not cross endpoints.
+    {
+      file: "live/credentials.test.ts",
+      name: "credentials > OAuth tokens do not cross between /mcp and /memory/mcp (401)",
+    },
   ];
 
 // The accepted-unproven entries added after #1730's base (main-cases.json holds

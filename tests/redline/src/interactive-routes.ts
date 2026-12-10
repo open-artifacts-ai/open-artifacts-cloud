@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix, relative } from "node:path";
+import * as shared from "@oa/shared";
 import ts from "typescript";
 import { R } from "../../../packages/shared/src/routes.ts";
 
@@ -501,6 +502,24 @@ class Program {
 
 // ------------------------------------------------------- path resolution
 
+function isLocallyShadowed(scope: Scope, name: string): boolean {
+  for (let s: Scope | undefined = scope; s; s = s.parent) {
+    if (s.fns.has(name) || s.consts.has(name)) return true;
+  }
+  return false;
+}
+
+function lookupSharedExport(
+  file: ParsedFile,
+  scope: Scope,
+  name: string,
+): unknown {
+  if (isLocallyShadowed(scope, name)) return undefined;
+  const imp = file.imports.get(name);
+  if (imp?.spec !== "@oa/shared") return undefined;
+  return (shared as Record<string, unknown>)[imp.imported];
+}
+
 function resolvePathExpr(
   prog: Program,
   file: ParsedFile,
@@ -512,17 +531,23 @@ function resolvePathExpr(
   const e = unwrapExpr(expr);
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
     return e.text;
-  if (
-    ts.isPropertyAccessExpression(e) &&
-    ts.isIdentifier(e.expression) &&
-    e.expression.text === "R"
-  ) {
-    const v = (R as Record<string, unknown>)[e.name.text];
-    return typeof v === "string" ? v : null;
+  if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
+    if (e.expression.text === "R" && !isLocallyShadowed(scope, "R")) {
+      const v = (R as Record<string, unknown>)[e.name.text];
+      return typeof v === "string" ? v : null;
+    }
+    const obj = lookupSharedExport(file, scope, e.expression.text);
+    if (obj && typeof obj === "object") {
+      const v = (obj as Record<string, unknown>)[e.name.text];
+      return typeof v === "string" ? v : null;
+    }
+    return null;
   }
   if (ts.isIdentifier(e)) {
     const c = prog.lookupConst(file, scope, e.text);
-    return c ? resolvePathExpr(prog, c.file, c.scope, c.expr, depth + 1) : null;
+    if (c) return resolvePathExpr(prog, c.file, c.scope, c.expr, depth + 1);
+    const v = lookupSharedExport(file, scope, e.text);
+    return typeof v === "string" ? v : null;
   }
   if (ts.isTemplateExpression(e)) {
     let out = e.head.text;

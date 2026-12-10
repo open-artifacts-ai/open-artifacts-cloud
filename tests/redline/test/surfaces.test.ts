@@ -436,6 +436,32 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ]);
   });
 
+  it("resolves string path constants and route objects imported from @oa/shared (e.g. DESIGN_CREATE_PATH)", () => {
+    const files = [
+      {
+        path: "routes.ts",
+        src: [
+          'import { AUTH, MCP_PATH, MEMORY_MCP_PATH as MEM } from "@oa/shared";',
+          "export function mount(app) {",
+          "  app.post(MCP_PATH, (c) => c.json({}));",
+          "  app.post(MEM, (c) => c.json({}));",
+          "  app.post(AUTH.logout, (c) => c.json({}));",
+          "  {",
+          '    const MCP_PATH = "/local-shadow";',
+          "    app.get(MCP_PATH, (c) => c.json({}));",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "GET /local-shadow",
+      "POST /auth/logout",
+      "POST /mcp",
+      "POST /memory/mcp",
+    ]);
+  });
+
   it("#1137 group B: one live A-at-B smoke per credential kind; the rest are the matrix's", () => {
     expect(smokeGaps(cases)).toEqual([]);
     const by = (l: string) => cases.filter((c) => c.legs === l);

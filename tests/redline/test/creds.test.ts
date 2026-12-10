@@ -2,17 +2,22 @@ import { describe, expect, it, vi } from "vitest";
 import {
   authorizeCode,
   authorizeRefused,
+  checkMcpMemoryTokenIsolation,
+  expectStatus401,
   KV_CACHE_TTL_MS,
   KV_SETTLE_SLACK_MS,
   kvCaseTimeout,
+  MEMORY_MCP_MIN_VERSION,
   oauthStoreMode,
   once,
   slot,
   slotValue,
+  targetVersion,
   tokenRefused,
   untilKvSettled,
 } from "../src/creds.ts";
 import { LIVE_TEST_TIMEOUT_MS } from "../src/fetch-timeout.ts";
+import { HookError } from "../src/http.ts";
 import { NotRefused, registerMarker } from "../src/refused.ts";
 import type { Target } from "../src/targets.ts";
 
@@ -264,5 +269,219 @@ describe("oauthStoreMode", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("checkMcpMemoryTokenIsolation (#3847)", () => {
+  const hookErr = (status: number, reason: string) =>
+    new HookError(
+      B,
+      "/__test/oauth-client",
+      json(status, { error: { code: "not_found", details: { reason } } }),
+      JSON.stringify({ error: { code: "not_found", details: { reason } } }),
+    );
+
+  const mkSend = (
+    handlers: Partial<{
+      version: string | undefined;
+      mcpMain: () => Response;
+      mcpMemory: () => Response;
+      memMain: () => Response;
+      memMemory: () => Response;
+      memMeta: () => Response;
+    }> = {},
+  ) => {
+    const version = "version" in handlers ? handlers.version : "0.411.0";
+    return vi.fn(async (req: Request): Promise<Response> => {
+      const path = new URL(req.url).pathname;
+      const auth = req.headers.get("authorization");
+      if (path === "/healthz")
+        return json(200, {
+          ok: true,
+          ...(version !== undefined ? { version } : {}),
+        });
+      if (path === "/.well-known/oauth-protected-resource/memory/mcp")
+        return handlers.memMeta
+          ? handlers.memMeta()
+          : json(404, { error: { code: "not_found" } });
+      if (path === "/mcp") {
+        if (auth === "Bearer tok-main")
+          return handlers.mcpMain
+            ? handlers.mcpMain()
+            : json(200, { jsonrpc: "2.0", id: 1, result: { tools: [] } });
+        if (auth === "Bearer tok-memory")
+          return handlers.mcpMemory
+            ? handlers.mcpMemory()
+            : json(401, { error: "invalid_token" });
+      }
+      if (path === "/memory/mcp") {
+        if (auth === "Bearer tok-memory")
+          return handlers.memMemory
+            ? handlers.memMemory()
+            : json(200, { jsonrpc: "2.0", id: 1, result: { tools: [] } });
+        if (auth === "Bearer tok-main")
+          return handlers.memMain
+            ? handlers.memMain()
+            : json(401, { error: "invalid_token" });
+      }
+      return json(500, { error: "unexpected" });
+    });
+  };
+
+  const mkHook = (memoryFail?: Error) =>
+    vi.fn(async (_t: Target, path: string, body?: unknown) => {
+      expect(path).toBe("/__test/oauth-client");
+      const resource = (body as { resource?: string } | undefined)?.resource;
+      if (resource === "/memory/mcp") {
+        if (memoryFail) throw memoryFail;
+        return { clientId: "c-mem", accessToken: "tok-memory" };
+      }
+      expect(resource).toBeUndefined();
+      return { clientId: "c-main", accessToken: "tok-main" };
+    });
+
+  it("passes when main /mcp token works at /mcp (200) and gets 401 at /memory/mcp, and the reverse", async () => {
+    const h = mkHook();
+    const s = mkSend();
+    await expect(
+      checkMcpMemoryTokenIsolation(B, { hook: h, send: s }),
+    ).resolves.toEqual({ kind: "isolated" });
+    expect(h).toHaveBeenCalledTimes(2);
+    expect(h).toHaveBeenNthCalledWith(1, B, "/__test/oauth-client", undefined);
+    expect(h).toHaveBeenNthCalledWith(2, B, "/__test/oauth-client", {
+      resource: "/memory/mcp",
+    });
+  });
+
+  it("version-gates installs below 0.400.0 (before #3843) without calling oauth-client", async () => {
+    expect(MEMORY_MCP_MIN_VERSION).toBe("0.400.0");
+    const h = mkHook();
+    const s = mkSend({ version: "0.399.9" });
+    await expect(
+      checkMcpMemoryTokenIsolation(B, { hook: h, send: s }),
+    ).resolves.toEqual({ kind: "below-min-version", version: "0.399.9" });
+    expect(h).not.toHaveBeenCalled();
+
+    // Exact minimum version runs the check.
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(),
+        send: mkSend({ version: "0.400.0" }),
+      }),
+    ).resolves.toEqual({ kind: "isolated" });
+  });
+
+  it("fails with NotRefused if main /mcp token is accepted or gets non-401 at /memory/mcp", async () => {
+    for (const status of [200, 403, 404]) {
+      await expect(
+        checkMcpMemoryTokenIsolation(B, {
+          hook: mkHook(),
+          send: mkSend({ memMain: () => json(status, { ok: true }) }),
+        }),
+      ).rejects.toThrow(NotRefused);
+    }
+  });
+
+  it("fails with NotRefused if /memory/mcp token is accepted or gets non-401 at /mcp", async () => {
+    for (const status of [200, 403, 404]) {
+      await expect(
+        checkMcpMemoryTokenIsolation(B, {
+          hook: mkHook(),
+          send: mkSend({ mcpMemory: () => json(status, { ok: true }) }),
+        }),
+      ).rejects.toThrow(NotRefused);
+    }
+  });
+
+  it("fails when either positive control is broken (200 required on own endpoint)", async () => {
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(),
+        send: mkSend({ mcpMain: () => json(401, { error: "invalid_token" }) }),
+      }),
+    ).rejects.toThrow(/\/mcp token at \/mcp failed/);
+
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(),
+        send: mkSend({
+          memMemory: () => json(401, { error: "invalid_token" }),
+        }),
+      }),
+    ).rejects.toThrow(/\/memory\/mcp token at \/memory\/mcp failed/);
+  });
+
+  it("verifies fail-closed 404s when memory.enabled is off (oauth-client 404 bad_input)", async () => {
+    const res = await checkMcpMemoryTokenIsolation(B, {
+      hook: mkHook(hookErr(404, "bad_input")),
+      send: mkSend({
+        memMeta: () => json(404, { error: { code: "not_found" } }),
+        memMain: () => json(404, { error: { code: "not_found" } }),
+      }),
+    });
+    expect(res).toEqual({ kind: "flag-off" });
+
+    // Fails if protected-resource metadata is still live when oauth-client refused.
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(hookErr(404, "bad_input")),
+        send: mkSend({
+          memMeta: () => json(200, { resource: `${B.app}/memory/mcp` }),
+          memMain: () => json(404, { error: { code: "not_found" } }),
+        }),
+      }),
+    ).rejects.toThrow(/oauth-protected-resource\/memory\/mcp/);
+
+    // Fails if POST /memory/mcp does not fail closed with 404.
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(hookErr(404, "bad_input")),
+        send: mkSend({
+          memMeta: () => json(404, { error: { code: "not_found" } }),
+          memMain: () => json(200, { ok: true }),
+        }),
+      }),
+    ).rejects.toThrow(NotRefused);
+
+    // Rethrows unexpected hook errors instead of treating them as flag-off.
+    await expect(
+      checkMcpMemoryTokenIsolation(B, {
+        hook: mkHook(hookErr(404, "user_refused")),
+        send: mkSend(),
+      }),
+    ).rejects.toThrow(HookError);
+  });
+
+  it("expectStatus401 rejects a 401 carrying a seeded marker or session cookie", async () => {
+    registerMarker(B, "REDLINE-rl-b-mem401");
+    await expect(
+      expectStatus401(
+        new Response("leak REDLINE-rl-b-mem401", { status: 401 }),
+        B,
+        "test",
+      ),
+    ).rejects.toThrow(/marker/);
+    await expect(
+      expectStatus401(
+        new Response("no", {
+          status: 401,
+          headers: { "set-cookie": "__Host-oa_session=abc; Path=/" },
+        }),
+        B,
+        "test",
+      ),
+    ).rejects.toThrow(/session cookie/);
+  });
+
+  it("targetVersion reads /healthz version and throws on non-200", async () => {
+    await expect(
+      targetVersion(B, mkSend({ version: "0.411.0" })),
+    ).resolves.toBe("0.411.0");
+    await expect(
+      targetVersion(B, mkSend({ version: undefined })),
+    ).resolves.toBeNull();
+    await expect(
+      targetVersion(B, async () => json(503, { ok: false })),
+    ).rejects.toThrow(/healthz/);
   });
 });

@@ -8,13 +8,19 @@ import {
 import {
   type Cred,
   describeRes,
+  HookError,
   HttpError,
+  hook,
   parseJson,
   readBody,
+  retryIdempotent,
+  send,
+  sendProbe,
   withCred,
 } from "./http.ts";
 import { note } from "./notes.ts";
-import { allMarkers, NotRefused } from "./refused.ts";
+import { compareVersions } from "./preflight.ts";
+import { allMarkers, expectRefused, NotRefused } from "./refused.ts";
 import type { Target } from "./targets.ts";
 
 // Helpers for the credential cases (P5 Task 4): the OAuth flow over HTTP,
@@ -388,4 +394,168 @@ export async function authorizeRefused(
     throw new NotRefused(`${what}: a consent form`);
   noSetCookie(res, what);
   noMarker(body, what);
+}
+
+// ----------------------------------------- /mcp <-> /memory/mcp isolation (#3847)
+
+/** First public release shipping PR #3843 (/memory/mcp + oauth-client resource). */
+export const MEMORY_MCP_MIN_VERSION = "0.400.0";
+
+export type McpEndpointPath = "/mcp" | "/memory/mcp";
+
+export const mcpListRequest = (
+  t: Target,
+  path: McpEndpointPath,
+  cred: Cred,
+): Request =>
+  new Request(
+    `${t.app}${path}`,
+    withCred(cred, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+  );
+
+/** The install's /healthz version, or null when absent/non-string. Throws on non-200 /healthz. */
+export async function targetVersion(
+  t: Target,
+  sendFn: (r: Request) => Promise<Response> = send,
+): Promise<string | null> {
+  const res = await retryIdempotent(new Request(`${t.app}/healthz`), {
+    send: sendFn,
+  });
+  const text = await readBody(res);
+  if (res.status !== 200) throw new HttpError(`${t.name} /healthz`, res, text);
+  const v = (
+    parseJson(res, text, `${t.name} /healthz`) as { version?: unknown }
+  ).version;
+  return typeof v === "string" && v !== "" ? v : null;
+}
+
+/** Refused with exact HTTP 401, no session cookie, and no seeded marker. */
+export async function expectStatus401(
+  res: Response,
+  host: Target,
+  what: string,
+): Promise<void> {
+  if (res.status !== 401) {
+    const body = await readBody(res);
+    throw new NotRefused(
+      `${host.name} ${what} answered ${res.status}, not 401 (${describeRes(res, body)})`,
+    );
+  }
+  await expectRefused(res, host);
+}
+
+async function expectMcpOk(
+  res: Response,
+  host: Target,
+  what: string,
+): Promise<void> {
+  const body = await readBody(res);
+  if (res.status !== 200)
+    throw new Error(`${host.name} ${what} failed (${describeRes(res, body)})`);
+}
+
+export type McpMemoryIsolationResult =
+  | { kind: "isolated" }
+  | { kind: "flag-off" }
+  | { kind: "below-min-version"; version: string };
+
+export interface McpMemoryIsolationDeps {
+  hook?: (t: Target, path: string, body?: unknown) => Promise<unknown>;
+  send?: (r: Request) => Promise<Response>;
+}
+
+/**
+ * #3847 (#1217): OAuth access tokens minted for /mcp and /memory/mcp do not
+ * cross between endpoints on `t`. Version-gated to releases >= 0.400.0 (which
+ * ship PR #3843). When Quonfig memory.enabled is off on `t`, verifies the
+ * fail-closed 404 on both the protected-resource metadata and POST /memory/mcp.
+ */
+export async function checkMcpMemoryTokenIsolation(
+  t: Target,
+  deps: McpMemoryIsolationDeps = {},
+): Promise<McpMemoryIsolationResult> {
+  const callHook = deps.hook ?? hook;
+  const sendFn = deps.send ?? send;
+
+  const version = await targetVersion(t, sendFn);
+  if (version !== null) {
+    const cmp = compareVersions(version, MEMORY_MCP_MIN_VERSION);
+    if (cmp !== null && cmp < 0) return { kind: "below-min-version", version };
+  }
+
+  const grant = async (resource?: McpEndpointPath): Promise<Cred> => {
+    const r = (await callHook(
+      t,
+      "/__test/oauth-client",
+      resource ? { resource } : undefined,
+    )) as { accessToken?: unknown };
+    if (typeof r.accessToken !== "string" || !r.accessToken)
+      throw new Error(`${t.name} oauth-client hook: no token`);
+    return { kind: "oauth", token: r.accessToken };
+  };
+
+  const main = await grant();
+  await expectMcpOk(
+    await sendProbe(mcpListRequest(t, "/mcp", main), sendFn),
+    t,
+    "/mcp token at /mcp",
+  );
+
+  let memory: Cred;
+  try {
+    memory = await grant("/memory/mcp");
+  } catch (e) {
+    if (
+      e instanceof HookError &&
+      e.status === 404 &&
+      e.reason === "bad_input"
+    ) {
+      const metaRes = await retryIdempotent(
+        new Request(`${t.app}/.well-known/oauth-protected-resource/memory/mcp`),
+        { send: sendFn },
+      );
+      const metaBody = await readBody(metaRes);
+      if (metaRes.status !== 404)
+        throw new Error(
+          `${t.name} oauth-client refused /memory/mcp (bad_input), but /.well-known/oauth-protected-resource/memory/mcp answered ${describeRes(metaRes, metaBody)}`,
+        );
+      const memRes = await sendProbe(
+        mcpListRequest(t, "/memory/mcp", main),
+        sendFn,
+      );
+      if (memRes.status !== 404) {
+        const memBody = await readBody(memRes);
+        throw new NotRefused(
+          `${t.name} /mcp token at /memory/mcp (memory.enabled off) answered ${memRes.status}, not 404 (${describeRes(memRes, memBody)})`,
+        );
+      }
+      await expectRefused(memRes, t);
+      return { kind: "flag-off" };
+    }
+    throw e;
+  }
+
+  await expectMcpOk(
+    await sendProbe(mcpListRequest(t, "/memory/mcp", memory), sendFn),
+    t,
+    "/memory/mcp token at /memory/mcp",
+  );
+  await expectStatus401(
+    await sendProbe(mcpListRequest(t, "/memory/mcp", main), sendFn),
+    t,
+    "/mcp token at /memory/mcp",
+  );
+  await expectStatus401(
+    await sendProbe(mcpListRequest(t, "/mcp", memory), sendFn),
+    t,
+    "/memory/mcp token at /mcp",
+  );
+  return { kind: "isolated" };
 }
