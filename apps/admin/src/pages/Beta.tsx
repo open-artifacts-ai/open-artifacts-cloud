@@ -15,6 +15,7 @@ import {
   declinePerson,
   emailFailedText,
   removeAllowed,
+  resendBetaEmail,
   splitEntries,
   type WaitPerson,
   waitlistQuery,
@@ -95,6 +96,11 @@ type Confirm =
   | { k: "remove"; a: Allowed }
   | { k: "bulk"; subs: string[] };
 
+type ResendState =
+  | { k: "sending" }
+  | { k: "sent" }
+  | { k: "error"; text: string };
+
 export function Beta() {
   const stats = useQuery(betaStatsQuery());
   const [typed, setTyped] = useState("");
@@ -116,6 +122,9 @@ export function Beta() {
   const [toast, setToast] = useState<Toast | null>(null);
   const [addText, setAddText] = useState("");
   const [addErrors, setAddErrors] = useState<string[]>([]);
+  const [resendState, setResendState] = useState<Record<string, ResendState>>(
+    {},
+  );
 
   useEffect(() => {
     const t = setTimeout(() => setQ(typed.trim()), SEARCH_DELAY_MS);
@@ -177,9 +186,50 @@ export function Beta() {
     invalidate: inv,
     onSuccess: (r) => {
       setConfirm(null);
+      setResendState((cur) => {
+        if (!(r.removed in cur)) return cur;
+        const next = { ...cur };
+        delete next[r.removed];
+        return next;
+      });
       setToast({ text: `Removed ${r.removed}.` });
     },
   });
+  const resend = useAction((email: string) => resendBetaEmail(email), {
+    invalidate: inv,
+    onSuccess: (r) => {
+      if (r.emailSent) {
+        setResendState((cur) => ({ ...cur, [r.email]: { k: "sent" } }));
+        setToast({ text: `Emailed ${r.email}.` });
+      } else {
+        const code = r.emailError ?? "send_failed";
+        setResendState((cur) => ({
+          ...cur,
+          [r.email]: { k: "error", text: `Failed (${code})` },
+        }));
+        setToast({
+          bad: true,
+          text: emailFailedText([r.email], code),
+        });
+      }
+    },
+  });
+  const submitResend = (email: string) => {
+    setResendState((cur) => ({ ...cur, [email]: { k: "sending" } }));
+    resend.mutate(email, {
+      onError: (e) => {
+        const text =
+          e instanceof ApiError
+            ? e.message
+            : "Couldn't send the email. Try again.";
+        setResendState((cur) => ({
+          ...cur,
+          [email]: { k: "error", text },
+        }));
+        setToast({ bad: true, text });
+      },
+    });
+  };
   const add = useAction((entries: string[]) => addAllowed(entries), {
     invalidate: inv,
     onSuccess: (r) => {
@@ -501,39 +551,62 @@ export function Beta() {
               </tr>
             </thead>
             <tbody>
-              {allowed.data?.items.map((a) => (
-                <tr key={a.entry}>
-                  <td className="em">
-                    {a.entry}
-                    {a.kind === "domain" && (
-                      <span
-                        className="oa-beta-tag"
-                        title="Google Workspace accounts on this domain"
+              {allowed.data?.items.map((a) => {
+                const rs = resendState[a.entry];
+                return (
+                  <tr key={a.entry}>
+                    <td className="em">
+                      {a.entry}
+                      {a.kind === "domain" && (
+                        <span
+                          className="oa-beta-tag"
+                          title="Google Workspace accounts on this domain"
+                        >
+                          whole domain
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      {a.addedBy}
+                      {a.fromWaitlist && (
+                        <span className="dt"> · from the waitlist</span>
+                      )}
+                    </td>
+                    <td className="dt" title={fullDate(a.addedAt)}>
+                      {fmtDay(a.addedAt)}
+                    </td>
+                    <td className="act">
+                      {a.kind === "email" && (
+                        <button
+                          type="button"
+                          className="oa-btn oa-btn-sm"
+                          disabled={resend.isPending}
+                          onClick={() => submitResend(a.entry)}
+                        >
+                          {rs?.k === "sending" ? "Sending..." : "Resend email"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="oa-btn oa-btn-sm"
+                        onClick={() => setConfirm({ k: "remove", a })}
                       >
-                        whole domain
-                      </span>
-                    )}
-                  </td>
-                  <td>
-                    {a.addedBy}
-                    {a.fromWaitlist && (
-                      <span className="dt"> · from the waitlist</span>
-                    )}
-                  </td>
-                  <td className="dt" title={fullDate(a.addedAt)}>
-                    {fmtDay(a.addedAt)}
-                  </td>
-                  <td className="act">
-                    <button
-                      type="button"
-                      className="oa-btn oa-btn-sm"
-                      onClick={() => setConfirm({ k: "remove", a })}
-                    >
-                      Remove
-                    </button>
-                  </td>
-                </tr>
-              ))}
+                        Remove
+                      </button>
+                      {a.kind === "email" && rs?.k === "sent" && (
+                        <div className="oa-beta-resend-msg" role="status">
+                          Sent
+                        </div>
+                      )}
+                      {a.kind === "email" && rs?.k === "error" && (
+                        <div className="oa-beta-resend-msg bad" role="alert">
+                          {rs.text}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

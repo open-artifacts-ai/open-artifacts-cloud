@@ -56,6 +56,12 @@ export type AddResult = {
   waitingOnDomain?: number;
 };
 
+export type ResendResult = {
+  email: string;
+  emailSent: boolean;
+  emailError?: string;
+};
+
 export const BETA_KEY = ["beta"] as const;
 
 export const betaStatsQuery = () =>
@@ -91,6 +97,8 @@ export const removeAllowed = (entry: string) =>
   api.delete<{ removed: string }>(
     `/beta/allowlist/${encodeURIComponent(entry)}`,
   );
+export const resendBetaEmail = (email: string) =>
+  api.post<ResendResult>("/beta/resend", { email });
 
 /** The Add box's text as entries: split on commas, spaces and new lines. */
 export const splitEntries = (text: string): string[] =>

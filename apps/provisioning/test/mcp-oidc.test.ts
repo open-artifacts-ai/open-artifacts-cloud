@@ -178,6 +178,7 @@ describe("OIDC on staging /mcp (9A.10)", () => {
       "approve_waitlist",
       "allow_signup",
       "remove_allowed",
+      "resend_beta_email",
       "set_install_tier",
       "set_install_domain_codes",
     ]);

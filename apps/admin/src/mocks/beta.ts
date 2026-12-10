@@ -195,13 +195,31 @@ export function createBetaMock(
           });
           continue;
         }
-        const w = wait.find((x) => x.email === e && x.status !== "approved");
+        const w = wait.find(
+          (x) => x.email.toLowerCase() === e && x.status !== "approved",
+        );
         if (!w) {
-          results.push({ entry: e });
+          const alreadyEmailed = wait.some(
+            (x) =>
+              x.email.toLowerCase() === e &&
+              x.status === "approved" &&
+              x.emailedAt !== null,
+          );
+          if (alreadyEmailed) {
+            results.push({ entry: e });
+            continue;
+          }
+          const fail = o.failEmailFor?.includes(e);
+          results.push({
+            entry: e,
+            emailSent: !fail,
+            ...(fail ? { emailError: "E_SENDER_NOT_VERIFIED" } : {}),
+          });
           continue;
         }
         w.status = "approved";
-        const fail = o.failEmailFor?.includes(w.sub);
+        const fail =
+          o.failEmailFor?.includes(w.sub) || o.failEmailFor?.includes(e);
         w.emailedAt = fail ? null : now();
         results.push({
           entry: e,
@@ -211,6 +229,25 @@ export function createBetaMock(
         });
       }
       return HttpResponse.json({ added: norm, results });
+    }),
+    http.post("*/api/v1/beta/resend", async ({ request }) => {
+      const { email: raw } = (await request.json()) as { email: string };
+      const email = String(raw ?? "")
+        .trim()
+        .toLowerCase();
+      if (email.startsWith("@") || !EMAIL_RE.test(email))
+        return err("invalid_input", 400, `"${email}" isn't an email address.`);
+      if (!allowed.some((a) => a.entry === email))
+        return err("not_found", 404, `${email} is not on the allow list`);
+      if (o.failEmailFor?.includes(email))
+        return HttpResponse.json({
+          email,
+          emailSent: false,
+          emailError: "E_SENDER_NOT_VERIFIED",
+        });
+      for (const w of wait)
+        if (w.email.toLowerCase() === email) w.emailedAt = now();
+      return HttpResponse.json({ email, emailSent: true });
     }),
     http.delete("*/api/v1/beta/allowlist/:entry", ({ params }) => {
       const entry = decodeURIComponent(String(params.entry)).toLowerCase();

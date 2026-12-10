@@ -2409,3 +2409,12 @@ code.oa-code,
 .oa-beta-unsent-head {
   padding-top: 10px;
 }
+.oa-beta-resend-msg {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--oa-text-muted);
+  white-space: normal;
+}
+.oa-beta-resend-msg.bad {
+  color: var(--oa-danger);
+}

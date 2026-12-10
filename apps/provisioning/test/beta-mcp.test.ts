@@ -111,10 +111,11 @@ const TOOLS = [
   "approve_waitlist",
   "allow_signup",
   "remove_allowed",
+  "resend_beta_email",
 ];
 
 describe("listing", () => {
-  it("lists the five tools, reads read-only and writes not", async () => {
+  it("lists the six tools, reads read-only and writes not", async () => {
     const c = await connectAs("oauth", WRITE);
     const { tools } = await c.listTools();
     for (const n of TOOLS) expect(tools.map((t) => t.name)).toContain(n);
@@ -125,13 +126,20 @@ describe("listing", () => {
       ro("approve_waitlist"),
       ro("allow_signup"),
       ro("remove_allowed"),
-    ]).toEqual([false, false, false]);
+      ro("resend_beta_email"),
+    ]).toEqual([false, false, false, false]);
     expect(
       Object.keys(
         tools.find((t) => t.name === "approve_waitlist")?.inputSchema
           .properties ?? {},
       ),
     ).toEqual(["subs"]);
+    expect(
+      Object.keys(
+        tools.find((t) => t.name === "resend_beta_email")?.inputSchema
+          .properties ?? {},
+      ),
+    ).toEqual(["email"]);
   });
 });
 
@@ -155,6 +163,16 @@ describe("authz", () => {
         await connectAs("oauth", ["installs:read"]),
         "remove_allowed",
         { entry: "x@acme.test" },
+      ],
+      [
+        await connectAs("oat", WRITE),
+        "resend_beta_email",
+        { email: "x@acme.test" },
+      ],
+      [
+        await connectAs("oauth", ["installs:read"]),
+        "resend_beta_email",
+        { email: "x@acme.test" },
       ],
       [await connectAs("oauth", ["installs:write"]), "list_waitlist", {}],
       [await connectAs("oauth", ["audit:read"]), "beta_stats", {}],
@@ -265,10 +283,11 @@ describe("tools", () => {
     expect(ok.structuredContent).toEqual({
       added: [`new-${tag}@acme.test`, `@${tag}.example.com`],
       results: [
-        { entry: `new-${tag}@acme.test` },
+        { entry: `new-${tag}@acme.test`, emailSent: true },
         { entry: `@${tag}.example.com`, waitingOnDomain: 0 },
       ],
     });
+    expect(sent).toEqual([`new-${tag}@acme.test`]);
     const rows = await audits("beta.allow_add");
     expect(rows).toHaveLength(2);
     expect(detail(rows[0] as Record<string, unknown>)).toMatchObject({
@@ -328,10 +347,86 @@ describe("tools", () => {
     expect(again.structuredContent.error.code).toBe("not_found");
   });
 
+  it("resend_beta_email resends for allowlisted and approved waitlist emails, audits with surface, and handles errors", async () => {
+    const c = await connectAs("oauth", WRITE);
+    // Directly allowlisted friend
+    await callIt(c, "allow_signup", { entries: [`friend-${tag}@acme.test`] });
+    // Approved waitlist user
+    await wl(`w-${tag}`, `wait-${tag}@acme.test`);
+    await callIt(c, "approve_waitlist", { subs: [`w-${tag}`] });
+    sent.length = 0;
+
+    const r1 = await callIt(c, "resend_beta_email", {
+      email: ` Friend-${tag}@Acme.test `,
+    });
+    expect(r1.isError ?? false).toBe(false);
+    expect(r1.structuredContent).toEqual({
+      email: `friend-${tag}@acme.test`,
+      emailSent: true,
+    });
+    expect(r1.content[0]?.text).toContain(`emailed friend-${tag}@acme.test`);
+
+    const r2 = await callIt(c, "resend_beta_email", {
+      email: `wait-${tag}@acme.test`,
+    });
+    expect(r2.isError ?? false).toBe(false);
+    expect(r2.structuredContent).toEqual({
+      email: `wait-${tag}@acme.test`,
+      emailSent: true,
+    });
+    expect(sent).toEqual([`friend-${tag}@acme.test`, `wait-${tag}@acme.test`]);
+
+    const rows = await audits("beta.resend");
+    expect(rows).toHaveLength(2);
+    expect(detail(rows[0] as Record<string, unknown>)).toMatchObject({
+      surface: "mcp",
+      tool: "resend_beta_email",
+      via: "oauth",
+      client: "Claude",
+      email: `friend-${tag}@acme.test`,
+    });
+
+    // Not on allowlist -> not_found; domain -> invalid_input
+    const missing = await callIt(c, "resend_beta_email", {
+      email: `nobody-${tag}@acme.test`,
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.structuredContent.error.code).toBe("not_found");
+    const dom = await callIt(c, "resend_beta_email", { email: "@acme.test" });
+    expect(dom.isError).toBe(true);
+    expect(dom.structuredContent.error.code).toBe("invalid_input");
+
+    // Email failure is reported and audited
+    const bad = await connectAs("oauth", WRITE, {
+      WELCOME_EMAIL: mailer(Object.assign(new Error("x"), { code: "E_BAD" })),
+    });
+    const failed = await callIt(bad, "resend_beta_email", {
+      email: `friend-${tag}@acme.test`,
+    });
+    expect(failed.isError ?? false).toBe(false);
+    expect(failed.structuredContent).toEqual({
+      email: `friend-${tag}@acme.test`,
+      emailSent: false,
+      emailError: "E_BAD",
+    });
+    expect(failed.content[0]?.text).toContain(
+      `failed to email friend-${tag}@acme.test: E_BAD`,
+    );
+    expect(await audits("beta.email_failed")).not.toHaveLength(0);
+  });
+
   it("prod: a write is not gated by a server confirm, like set_install_tier; the same grant works with OA_ENV=production", async () => {
     await wl(`a-${tag}`, `ann-${tag}@acme.test`);
     const c = await connectAs("oauth", WRITE, { OA_ENV: "production" });
     const r = await callIt(c, "approve_waitlist", { subs: [`a-${tag}`] });
     expect(r.isError ?? false).toBe(false);
+    const rr = await callIt(c, "resend_beta_email", {
+      email: `ann-${tag}@acme.test`,
+    });
+    expect(rr.isError ?? false).toBe(false);
+    expect(rr.structuredContent).toEqual({
+      email: `ann-${tag}@acme.test`,
+      emailSent: true,
+    });
   });
 });

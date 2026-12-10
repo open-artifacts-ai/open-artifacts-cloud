@@ -402,6 +402,7 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       "approve_waitlist",
       "allow_signup",
       "remove_allowed",
+      "resend_beta_email",
       "set_install_tier",
       "set_install_domain_codes",
     ]);
@@ -409,7 +410,7 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       (x) =>
         x.name !== "set_install_domain_codes" &&
         x.name !== "set_install_tier" &&
-        !x.name.match(/waitlist|allow|beta_stats|business_requests/),
+        !x.name.match(/waitlist|allow|beta_|business_requests/),
     )) {
       const def = toolOf(t.name as AdminToolName);
       expect(t.description).toBe(def.description);

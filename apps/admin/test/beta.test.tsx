@@ -228,11 +228,10 @@ it("the Add box takes several entries and names the first bad one, keeping the t
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   const toast = await screen.findByTestId("beta-toast");
   expect(toast).toHaveTextContent(
-    "Allowed lee@initech.com, @acme.com, zed@x.io. 1 person on the waitlist has an address at this domain. Approve them to tell them they're in.",
+    "Allowed lee@initech.com, @acme.com, zed@x.io. We emailed lee@initech.com, zed@x.io. 1 person on the waitlist has an address at this domain. Approve them to tell them they're in.",
   );
   expect(box).toHaveValue("");
   // it asks for an action: it stays, and a click searches the domain
-  await new Promise((r) => setTimeout(r, 300));
   fireEvent.click(
     within(toast).getByRole("button", { name: /1 person on the waitlist/ }),
   );
@@ -274,6 +273,134 @@ it("adding an exact email whose approval email fails keeps them approved and say
     "sam.rivera@northwind.io is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED). Send it again below, or tell them yourself.",
   );
   expect(t).toHaveAttribute("role", "alert");
+});
+
+it("adding an exact email not on the waitlist emails them, and a failed send keeps them allowed", async () => {
+  swap(createBetaMock({ failEmailFor: ["fail@gmail.com"] }));
+  renderApp("/beta");
+  const box = await screen.findByLabelText("Emails or domains to allow");
+  fireEvent.change(box, { target: { value: "zackbloom@gmail.com" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "Allowed zackbloom@gmail.com. We emailed them.",
+  );
+  expect(await screen.findByText("zackbloom@gmail.com")).toBeInTheDocument();
+
+  fireEvent.change(box, { target: { value: "fail@gmail.com" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  const t = await screen.findByTestId("beta-toast");
+  expect(t).toHaveTextContent(
+    "fail@gmail.com is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED). Send it again below, or tell them yourself.",
+  );
+  expect(t).toHaveAttribute("role", "alert");
+  expect(await screen.findByText("fail@gmail.com")).toBeInTheDocument();
+});
+
+it("Resend email shows on approved waitlist and direct email rows in Allowed (not @domains), with loading and sent feedback", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  use(
+    http.post("*/api/v1/beta/resend", async ({ request }) => {
+      const { email } = (await request.json()) as { email: string };
+      await gate;
+      return json({ email, emailSent: true });
+    }),
+  );
+  renderApp("/beta");
+  const allowedTable = await screen.findByRole("table", { name: "Allowed" });
+  const domainRow = (
+    await within(allowedTable).findByText("@northwind.io")
+  ).closest("tr") as HTMLElement;
+  expect(
+    within(domainRow).queryByRole("button", { name: "Resend email" }),
+  ).toBeNull();
+
+  // Approved waitlist row (fromWaitlist: true) has Resend email
+  const waitlistAllowedRow = within(allowedTable)
+    .getByText("ada@lovelace.dev")
+    .closest("tr") as HTMLElement;
+  expect(
+    within(waitlistAllowedRow).getByRole("button", { name: "Resend email" }),
+  ).toBeInTheDocument();
+
+  // Direct email row (fromWaitlist: false): click Resend email and observe loading -> sent
+  const directRow = within(allowedTable)
+    .getByText("grace@hopper.org")
+    .closest("tr") as HTMLElement;
+  fireEvent.click(
+    within(directRow).getByRole("button", { name: "Resend email" }),
+  );
+  const sendingBtn = await within(directRow).findByRole("button", {
+    name: "Sending...",
+  });
+  expect(sendingBtn).toBeDisabled();
+  expect(
+    within(waitlistAllowedRow).getByRole("button", { name: "Resend email" }),
+  ).toBeDisabled();
+
+  release();
+  expect(await within(directRow).findByRole("status")).toHaveTextContent(
+    "Sent",
+  );
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "Emailed grace@hopper.org.",
+  );
+  expect(writes().map((w) => [w.path, w.body])).toEqual([
+    ["/api/v1/beta/resend", { email: "grace@hopper.org" }],
+  ]);
+});
+
+it("Resend email works on approved waitlist rows and reports send or HTTP errors inline", async () => {
+  swap(createBetaMock({ failEmailFor: ["grace@hopper.org"] }));
+  renderApp("/beta");
+  const allowedTable = await screen.findByRole("table", { name: "Allowed" });
+
+  // Approved waitlist row succeeds
+  const adaRow = (
+    await within(allowedTable).findByText("ada@lovelace.dev")
+  ).closest("tr") as HTMLElement;
+  fireEvent.click(within(adaRow).getByRole("button", { name: "Resend email" }));
+  expect(await within(adaRow).findByRole("status")).toHaveTextContent("Sent");
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "Emailed ada@lovelace.dev.",
+  );
+
+  // Email send failure (HTTP 200, emailSent: false) shows inline alert and toast
+  const graceRow = within(allowedTable)
+    .getByText("grace@hopper.org")
+    .closest("tr") as HTMLElement;
+  fireEvent.click(
+    within(graceRow).getByRole("button", { name: "Resend email" }),
+  );
+  expect(await within(graceRow).findByRole("alert")).toHaveTextContent(
+    "Failed (E_SENDER_NOT_VERIFIED)",
+  );
+  expect(await screen.findByTestId("beta-toast")).toHaveTextContent(
+    "grace@hopper.org is allowed, but the email telling them didn't send (E_SENDER_NOT_VERIFIED).",
+  );
+
+  // HTTP error (e.g. 404) shows inline alert and toast
+  use(
+    http.post("*/api/v1/beta/resend", () =>
+      json(
+        {
+          error: {
+            code: "not_found",
+            message: "grace@hopper.org is not on the allow list",
+          },
+        },
+        404,
+      ),
+    ),
+  );
+  fireEvent.click(
+    within(graceRow).getByRole("button", { name: "Resend email" }),
+  );
+  expect(await within(graceRow).findByRole("alert")).toHaveTextContent(
+    "grace@hopper.org is not on the allow list",
+  );
 });
 
 it("an approved row whose email didn't send shows 'Send email again', which sends it", async () => {

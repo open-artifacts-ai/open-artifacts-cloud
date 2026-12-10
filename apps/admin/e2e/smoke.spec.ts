@@ -290,6 +290,19 @@ test("Beta: approve one, bulk approve with a confirm, an Add error, decline and 
   await expect(page.getByTestId("beta-declined")).toContainText(
     "tomas@example.net",
   );
+  // Resend email appears on individual email rows in Allowed, not @domain rows.
+  const allowed = page.getByRole("table", { name: "Allowed" });
+  await expect(
+    allowed
+      .getByRole("row", { name: /^@northwind\.io/ })
+      .getByRole("button", { name: "Resend email" }),
+  ).toHaveCount(0);
+  const graceRow = allowed.getByRole("row", { name: /grace@hopper\.org/ });
+  await graceRow.getByRole("button", { name: "Resend email" }).click();
+  await expect(page.getByTestId("beta-toast")).toContainText(
+    "Emailed grace@hopper.org.",
+  );
+  await expect(graceRow.getByText("Sent")).toBeVisible();
   // Remove confirms.
   await page
     .getByRole("row", { name: /^@northwind\.io/ })
