@@ -12,7 +12,7 @@ export interface Env {
   PLATFORM_DB: D1Database;
   /** Worker secret: base64 of 32 bytes, the AES-256-GCM key for upstream tokens. */
   GATEWAY_TOKEN_KEY?: string;
-  /** Per-IP limit on POST /oauth/register. */
+  /** Per-IP limit on POST /oauth/register and on consent approvals. */
   RL_GW_REGISTER?: RateLimit;
   /** Per-client limit on POST /oauth/token and /oauth/revoke. */
   RL_GW_TOKEN?: RateLimit;

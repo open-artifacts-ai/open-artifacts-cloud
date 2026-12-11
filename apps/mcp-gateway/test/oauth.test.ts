@@ -280,11 +280,11 @@ describe("dynamic client registration (RFC 7591)", () => {
   });
 });
 
-describe("/oauth/authorize (Slice 1: validated contract, 501 until the DoR UI)", () => {
+describe("/oauth/authorize: request validation (the consent UI is test/consent.test.ts)", () => {
   const authorizeUrl = (q: Record<string, string>) =>
     `/oauth/authorize?${new URLSearchParams(q)}`;
 
-  it("a valid request is a clean 501 JSON, no HTML", async () => {
+  it("a valid request renders the consent page", async () => {
     const { body: c } = await registerClient(env);
     const { challenge } = await pkce();
     const res = await get(
@@ -296,11 +296,8 @@ describe("/oauth/authorize (Slice 1: validated contract, 501 until the DoR UI)",
         code_challenge_method: "S256",
       }),
     );
-    expect(res.status).toBe(501);
-    expect(res.headers.get("content-type")).toBe("application/json");
-    expect(await res.json()).toMatchObject({
-      error: "temporarily_unavailable",
-    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
   });
 
   it("an unknown client or unregistered redirect_uri is a 400 here, never a redirect", async () => {

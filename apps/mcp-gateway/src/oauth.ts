@@ -1,8 +1,9 @@
 // OAuth 2.1 authorization server for the gateway (cloud #849): discovery
 // (RFC 8414, RFC 9728), dynamic client registration (RFC 7591), the token
 // endpoint (authorization_code with PKCE S256 only, refresh_token rotation)
-// and revocation (RFC 7009). /oauth/authorize is a typed contract here; its
-// consent UI is Slice 2 (Design's DoR) and answers 501 until then.
+// and revocation (RFC 7009). The authorization request parser and
+// completeAuthorization live here; the consent screen that drives them is
+// authorize.ts (Slice 2, Design's DoR).
 
 import {
   importTokenKey,
@@ -404,7 +405,7 @@ export async function revoke(req: Request, env: Env): Promise<Response> {
   });
 }
 
-// --- Authorization endpoint: the Slice 2 contract ----------------------------
+// --- Authorization endpoint: the request parser and the grant ---------------
 
 export interface AuthorizeRequest {
   client: Client;
@@ -498,7 +499,7 @@ export async function parseAuthorizeRequest(
   };
 }
 
-/** What the Slice 2 consent screen hands back once the user has chosen. */
+/** What the consent screen hands back once the user has chosen. */
 export interface Consent {
   userId: string;
   workspaces: WorkspaceInput[];
@@ -507,8 +508,7 @@ export interface Consent {
 
 /**
  * Records consent as a grant and returns the redirect (code, state, iss) to
- * send the browser to. Slice 2's consent handler calls this; nothing in
- * Slice 1 does outside tests.
+ * send the browser to. /oauth/callback (authorize.ts) calls this.
  */
 export async function completeAuthorization(
   env: Env,
@@ -538,18 +538,4 @@ export async function completeAuthorization(
   if (request.state !== null) to.searchParams.set("state", request.state);
   to.searchParams.set("iss", origin(env));
   return to.toString();
-}
-
-/** GET /oauth/authorize: validates, then 501 until Design's DoR (Slice 2). */
-export async function authorize(req: Request, env: Env): Promise<Response> {
-  const parsed = await parseAuthorizeRequest(new URL(req.url), env);
-  if (!parsed.ok) return parsed.response;
-  return json(
-    {
-      error: "temporarily_unavailable",
-      error_description:
-        "The consent screen is not live yet (cloud #849 Slice 2, pending Design's DoR).",
-    },
-    501,
-  );
 }

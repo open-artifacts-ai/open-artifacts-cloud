@@ -111,7 +111,7 @@ describe("wrangler.jsonc", () => {
 describe("migrations", () => {
   it("are additive only: no DROP, no RENAME, no DELETE", () => {
     const files = readdirSync(join(app, "migrations")).sort();
-    expect(files).toEqual(["0001_init.sql"]);
+    expect(files).toEqual(["0001_init.sql", "0002_upstream_oauth.sql"]);
     for (const f of files) {
       const sql = readFileSync(join(app, "migrations", f), "utf8").replace(
         /--[^\n]*/g,
@@ -122,11 +122,20 @@ describe("migrations", () => {
   });
 });
 
-describe("no Slice 2 UI in Slice 1", () => {
-  it("serves no HTML anywhere in src", () => {
+describe("HTML only from the consent template", () => {
+  it("serves HTML from src/consent.ts alone; no other module builds markup", () => {
     for (const f of readdirSync(join(app, "src"))) {
+      if (f === "consent.ts") continue;
       const src = readFileSync(join(app, "src", f), "utf8");
-      expect(src, f).not.toMatch(/text\/html|<html|<form|<!doctype/i);
+      expect(src, f).not.toMatch(/<html|<form|<!doctype|<script/i);
     }
+  });
+
+  it("the consent template loads nothing from anywhere: no URL in src, href or action but its own", () => {
+    const src = readFileSync(join(app, "src", "consent.ts"), "utf8");
+    expect(src).not.toMatch(/<link\b|<img\b|<iframe\b|@import|url\(/i);
+    expect(src).not.toMatch(/\bsrc=/i);
+    for (const m of src.matchAll(/\b(?:href|action)="([^"]*)"/g))
+      expect(m[1]).toMatch(/^(#|\/oauth\/authorize$)/);
   });
 });

@@ -1,16 +1,23 @@
 // MCP gateway Worker (cloud #849): one public Remote MCP endpoint,
 // <GATEWAY_ORIGIN>/mcp, for the Claude Connectors Directory. OAuth 2.1 (PKCE
-// S256, DCR, discovery, rotation, revocation) in front of a router that
+// S256, DCR, discovery, rotation, revocation, the consent screen and its
+// upstream OAuth handoff) in front of a router that
 // reaches the user's authorized hosted installs over the dispatch namespace
 // and custom / self-hosted installs through the SSRF guard.
 
+import {
+  AUTHORIZE_PATH,
+  authorizePage,
+  authorizeSubmit,
+  CALLBACK_PATH,
+  callback,
+} from "./authorize.js";
 import type { Env } from "./env.js";
 import { json } from "./http.js";
 import { handleMcp } from "./mcp.js";
 import {
   ASM_PATH,
   authorizationServerMetadata,
-  authorize,
   MCP_PATH,
   PRM_PATH,
   protectedResourceMetadata,
@@ -46,8 +53,12 @@ export async function handle(
       return only("POST", () => token(req, env));
     case "/oauth/revoke":
       return only("POST", () => revoke(req, env));
-    case "/oauth/authorize":
-      return only("GET", () => authorize(req, env));
+    case AUTHORIZE_PATH:
+      if (req.method === "GET") return authorizePage(req, env);
+      if (req.method === "POST") return authorizeSubmit(req, env, deps);
+      return methodNotAllowed("GET, POST");
+    case CALLBACK_PATH:
+      return only("GET", () => callback(req, env, deps));
     case MCP_PATH:
       return handleMcp(req, env, deps);
     default:
