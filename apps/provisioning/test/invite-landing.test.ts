@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { handle as appHandle } from "../src/app.js";
 import type { Env } from "../src/env.js";
+import { ApiError } from "../src/errors.js";
 import type { Principal } from "../src/principal.js";
-import { claimInvite, referralApi } from "../src/routes/referrals.js";
+import { createInstall } from "../src/routes/create.js";
+import {
+  claimInvite,
+  referralApi,
+  releaseInviteClaim,
+} from "../src/routes/referrals.js";
+import { CLIENT_JS } from "../src/signup/client.js";
 import {
   INVITE_PATH_RE,
   inviteLanding,
@@ -184,11 +191,14 @@ describe("validateInvitePublic", () => {
 
 // --- Signup host routes (integration via appHandle) ---
 describe("signup host /i/:code route", () => {
-  it("serves the invite landing page at /i/:code on signup host", async () => {
+  it("serves the invite landing page at /i/:code on signup host with its own CSP", async () => {
     const e = envWith();
     const code = await createCode(e.env);
     const r = await appCall(e, `${SIGNUP}/i/${code}`);
     expect(r.status).toBe(200);
+    const csp = r.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(csp).not.toContain("style-src 'self'");
     const html = await r.text();
     expect(html).toContain("Skip the waitlist");
     expect(html).toContain(code);
@@ -289,5 +299,164 @@ describe("waitlist-skip gate with invite code", () => {
       .bind(code)
       .first<{ status: string }>();
     expect(invite?.status).toBe("claimed");
+  });
+
+  it("end-to-end createInstall: failed Turnstile or reserved slug does NOT burn the invite code, then valid create succeeds and claims it", async () => {
+    const e = envWith({ SIGNUPS_ENABLED: "invite" });
+    const code = await createCode(e.env);
+    const invitee: Principal = {
+      kind: "user",
+      sub: "g-invitee-1",
+      email: "friend@gmail.com",
+      label: "Friend One",
+      actorKey: "user:g-invitee-1",
+      rateKey: "user:g-invitee-1",
+      scopes: [],
+    };
+
+    const runCreate = (
+      p: Principal,
+      inviteCode: string | undefined,
+      body: Record<string, unknown>,
+    ) =>
+      createInstall({
+        env: e.env,
+        ctx: ctx(),
+        principal: p,
+        route: "R4",
+        reach: "own",
+        surface: {
+          kind: "http",
+          client: {
+            ip: "192.0.2.10",
+            host: "signup.hosted.test",
+            inviteCode,
+          },
+        },
+        input: { params: {}, query: {}, body },
+      });
+
+    // 1. Without invite code -> rejected with not_invited
+    await expect(
+      runCreate(invitee, undefined, {
+        requestId: "req-no-code-0000000001",
+        slug: "friend-one",
+        turnstile: "tok",
+      }),
+    ).rejects.toMatchObject({
+      code: "forbidden",
+      details: { reason: "not_invited" },
+    });
+
+    // 2. With valid invite code but missing Turnstile -> fails WITHOUT burning code
+    await expect(
+      runCreate(invitee, code, {
+        requestId: "req-no-ts-000000000002",
+        slug: "friend-one",
+      }),
+    ).rejects.toMatchObject({ code: "turnstile_failed" });
+    const afterTs = await db
+      .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+      .bind(code)
+      .first<{ status: string }>();
+    expect(afterTs?.status).toBe("pending");
+
+    // 3. With valid invite code but reserved slug -> fails WITHOUT burning code
+    await expect(
+      runCreate(invitee, code, {
+        requestId: "req-bad-slug-000000003",
+        slug: "rl-friend",
+        turnstile: "tok",
+      }),
+    ).rejects.toMatchObject({ code: "slug_reserved" });
+    const afterSlug = await db
+      .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+      .bind(code)
+      .first<{ status: string }>();
+    expect(afterSlug?.status).toBe("pending");
+
+    // 4. Self-referral rejected WITHOUT burning code
+    const inviterAsUser: Principal = {
+      kind: "user",
+      sub: ADMIN_P.sub,
+      email: "me@gmail.com",
+      label: "Inviter",
+      actorKey: `user:${ADMIN_P.sub}`,
+      rateKey: `user:${ADMIN_P.sub}`,
+      scopes: [],
+    };
+    await expect(
+      runCreate(inviterAsUser, code, {
+        requestId: "req-self-ref-000000004",
+        slug: "inviter-own",
+        turnstile: "tok",
+      }),
+    ).rejects.toMatchObject({
+      code: "forbidden",
+      details: { reason: "not_invited" },
+    });
+    const afterSelf = await db
+      .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+      .bind(code)
+      .first<{ status: string }>();
+    expect(afterSelf?.status).toBe("pending");
+
+    // 5. Valid invite + Turnstile + slug -> 202 Accepted & claims invite
+    const ok = await runCreate(invitee, code, {
+      requestId: "req-valid-000000000005",
+      slug: "friend-one",
+      turnstile: "tok",
+    });
+    expect(ok.status).toBe(202);
+    const afterOk = await db
+      .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+      .bind(code)
+      .first<{ status: string }>();
+    expect(afterOk?.status).toBe("claimed");
+
+    // 6. Second user attempting to reuse the claimed code -> rejected
+    const secondInvitee: Principal = {
+      kind: "user",
+      sub: "g-invitee-2",
+      email: "second@gmail.com",
+      label: "Friend Two",
+      actorKey: "user:g-invitee-2",
+      rateKey: "user:g-invitee-2",
+      scopes: [],
+    };
+    await expect(
+      runCreate(secondInvitee, code, {
+        requestId: "req-reuse-000000000006",
+        slug: "friend-two",
+        turnstile: "tok",
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("releaseInviteClaim rolls back a freshly claimed invite cleanly", async () => {
+    const { env } = envWith();
+    const code = await createCode(env);
+    const claimed = await claimInvite(
+      db,
+      { code, inviteeSub: "rollback-u", inviteeEmail: "rb@other.test" },
+      NOW,
+    );
+    expect(claimed.ok).toBe(true);
+    await releaseInviteClaim(db, code, "rollback-u", NOW + 1);
+    const invite = await db
+      .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+      .bind(code)
+      .first<{ status: string }>();
+    expect(invite?.status).toBe("pending");
+    const claimRow = await db
+      .prepare("SELECT 1 FROM referral_claims WHERE code = ?1")
+      .bind(code)
+      .first();
+    expect(claimRow).toBeNull();
+  });
+
+  it("signup client gates invite bypass on referralInvites config and clears invalid codes on 403", () => {
+    expect(CLIENT_JS).toContain("S.cfg.referralInvites && S.inviteCode");
+    expect(CLIENT_JS).toContain('sessionStorage.removeItem("oa_invite")');
   });
 });

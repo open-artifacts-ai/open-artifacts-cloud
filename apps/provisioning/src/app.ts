@@ -89,8 +89,10 @@ export async function handle(
   if (host === "signup")
     return browserHeaders(await route(req, env, ctx, "signup", url, signin), {
       csp: SIGNUP_CSP,
-      // The unsubscribe page carries its own, stricter CSP.
-      ownCsp: url.pathname === UNSUBSCRIBE_PATH,
+      // The unsubscribe and invite landing pages carry their own CSP.
+      ownCsp:
+        url.pathname === UNSUBSCRIBE_PATH ||
+        (req.method === "GET" && INVITE_PATH_RE.test(url.pathname)),
     });
   // Every admin-host response, SPA and errors alike, carries the 4.5
   // browser-host headers; the consent page keeps its own CSP (9A.3.2).
@@ -154,16 +156,12 @@ async function route(
       const inv = INVITE_PATH_RE.exec(path);
       if (inv) return guard(() => inviteLanding(env, inv[1] as string));
     }
-    // Public invite validation (#862 slice 2): rate-limited by IP, no session.
+    // Public invite validation (#862 slice 2): pre_ip already charged above.
     const VALIDATE_RE =
       /^\/api\/v1\/referrals\/validate\/([A-Za-z0-9][A-Za-z0-9_-]{1,80})$/;
     if (req.method === "GET") {
       const vm = VALIDATE_RE.exec(path);
-      if (vm) {
-        const rl = await limit(env, "pre_ip", ipKey);
-        if (rl) return refuse(env, "pre", rl.code, req);
-        return guard(() => validateInvitePublic(env, vm[1] as string));
-      }
+      if (vm) return guard(() => validateInvitePublic(env, vm[1] as string));
     }
     const page = signupStatic(req, path);
     if (page) return page;

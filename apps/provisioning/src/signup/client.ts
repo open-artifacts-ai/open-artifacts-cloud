@@ -480,15 +480,26 @@ export const CLIENT_JS = String.raw`(function () {
     if (!canCreate()) return;
     S.busy = true; S.err = ""; paintCreate();
     var slug = S.slug;
-    api("POST", "/api/v1/installs", { requestId: rid(), slug: slug, turnstile: S.token }, S.inviteCode ? { "x-oa-invite-code": S.inviteCode } : null).then(function (r) {
+    var activeInvite = S.cfg && S.cfg.referralInvites && S.inviteCode ? S.inviteCode : null;
+    api("POST", "/api/v1/installs", { requestId: rid(), slug: slug, turnstile: S.token }, activeInvite ? { "x-oa-invite-code": activeInvite } : null).then(function (r) {
       S.busy = false;
       if (r.status === 202 || r.status === 200 || r.status === 201) {
+        S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {}
         S.signup = { stage: "queued", slug: slug, host: host(slug) };
         S.view = "setup"; startPoll(); render();
         return;
       }
       resetTurnstile();
-      if (r.status === 403 && r.details && r.details.reason === "not_invited") { S.gate = "waitlist"; route(); return; }
+      if (r.status === 403 && r.details && r.details.reason === "not_invited") {
+        if (S.inviteCode) {
+          S.inviteCode = null;
+          try { sessionStorage.removeItem("oa_invite"); } catch (e) {}
+          S.notice = "That invite link is no longer active or couldn't be used with this account. You can join the waitlist below.";
+        }
+        S.gate = "waitlist";
+        route();
+        return;
+      }
       if (r.code === "signups_closed") { S.view = "closed"; render(); return; }
       if (r.code === "signup_limit") {
         loadSignup().then(function () {
@@ -777,8 +788,8 @@ export const CLIENT_JS = String.raw`(function () {
       S.view = "setup";
       if (S.signup.stage !== "ready" && S.signup.stage !== "failed") startPoll();
     } else if (!S.cfg.open) S.view = "closed";
-    else if (S.me && S.gate === "waitlist" && !S.inviteCode) S.view = "join";
-    else if (S.me && S.gate === "waitlisted" && !S.inviteCode) S.view = "listed";
+    else if (S.me && S.gate === "waitlist" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "join";
+    else if (S.me && S.gate === "waitlisted" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "listed";
     else S.view = S.me && S.step !== "signin" ? "address" : "signin";
     render();
   }

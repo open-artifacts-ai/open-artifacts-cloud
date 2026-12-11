@@ -27,13 +27,14 @@ function validPage(
 .invite-stage{flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;min-height:100vh}
 .invite-card{width:100%;max-width:460px;border-radius:12px;border:1px solid var(--border);background:var(--surface);padding:24px;box-shadow:var(--shadow);display:grid;gap:14px}
 .invite-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font:600 11.5px/1.2 Geist,ui-sans-serif,system-ui,sans-serif;border:1px solid color-mix(in srgb,var(--accent) 45%,var(--border));background:var(--accent-soft);color:var(--accent-fg);white-space:nowrap}
-.invite-heading{margin:0;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
+.invite-heading{margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
 .invite-desc{margin:0;font-size:13px;color:var(--text2)}
 .perk-list{display:grid;gap:8px;padding:11px 12px;border-radius:8px;background:var(--sunken);border:1px solid var(--divider);font-size:12.5px;color:var(--text2)}
 .perk-list strong{color:var(--text)}
+.perk-list code{white-space:nowrap}
 .google-btn{width:100%;height:38px;border-radius:8px;border:1px solid var(--border);background:var(--btn);color:var(--btn-text);font:600 13px/1 Geist,ui-sans-serif,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;text-decoration:none}
 .invite-fine{font-size:11.5px;color:var(--muted);text-align:center}
-.invite-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.invite-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
 .invite-brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
 .invite-mark{width:18px;height:18px;border-radius:5px;background:var(--accent);color:var(--accent-text);font:700 10px/18px Geist,ui-monospace,monospace;text-align:center;display:grid;place-items:center}
 @media(max-width:520px){.invite-card{padding:18px}.invite-heading{font-size:17px}}
@@ -75,7 +76,7 @@ function invalidPage(): string {
 <style>${CSS}
 .invite-stage{flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;min-height:100vh}
 .invite-card{width:100%;max-width:460px;border-radius:12px;border:1px solid var(--border);background:var(--surface);padding:24px;box-shadow:var(--shadow);display:grid;gap:14px}
-.invite-heading{margin:0;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
+.invite-heading{margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
 .invite-desc{margin:0;font-size:13px;color:var(--text2);line-height:1.55}
 .invite-brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
 .invite-mark{width:18px;height:18px;border-radius:5px;background:var(--accent);color:var(--accent-text);font:700 10px/18px Geist,ui-monospace,monospace;text-align:center;display:grid;place-items:center}
