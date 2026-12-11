@@ -412,6 +412,44 @@ async function bump(db: D1Database, caps: Cap[], now: number): Promise<void> {
   );
 }
 
+/**
+ * Counts one more use against every cap in a single batch and says whether any
+ * is now past its limit. Increment first, then decide from the returned count,
+ * so a burst of concurrent requests cannot all pass a check-then-bump.
+ */
+async function bumpOver(
+  db: D1Database,
+  caps: Cap[],
+  now: number,
+): Promise<boolean> {
+  const res = await db.batch<{ count: number }>(
+    caps.map((c) => {
+      const start = Math.floor(now / c.windowMs) * c.windowMs;
+      return db
+        .prepare(
+          "INSERT INTO signin_counters (key, window_start, count, expires_at) VALUES (?, ?, 1, ?) ON CONFLICT (key, window_start) DO UPDATE SET count = count + 1 RETURNING count",
+        )
+        .bind(c.key, start, start + c.windowMs);
+    }),
+  );
+  const over = res.some(
+    (r, i) => (r.results[0]?.count ?? 0) > (caps[i] as Cap).limit,
+  );
+  if (over)
+    // A refused try uses nothing: give the increments back, so a person
+    // stopped by the hour cap does not also burn the day's.
+    await db.batch(
+      caps.map((c) =>
+        db
+          .prepare(
+            "UPDATE signin_counters SET count = count - 1 WHERE key = ? AND window_start = ?",
+          )
+          .bind(c.key, Math.floor(now / c.windowMs) * c.windowMs),
+      ),
+    );
+  return over;
+}
+
 const ipCap = async (req: Request): Promise<Cap> => ({
   key: `vfail:ip:${(await sha256Hex(clientIp(req))).slice(0, 32)}`,
   windowMs: HOUR,
@@ -617,7 +655,7 @@ export async function googleCallback(
   if (!parsed) return dead(env, [clearSignin()]);
   const set = await db
     .prepare(
-      "UPDATE hosted_flows SET email_key = ?, email_sealed = ?, google_sub = ?, google_hd = ?, code_hash = NULL, user_id = NULL, verified_at = ? WHERE id = ? RETURNING id",
+      "UPDATE hosted_flows SET email_key = ?, email_sealed = ?, google_sub = ?, google_hd = ?, code_hash = NULL, user_id = NULL, verified_at = ? WHERE id = ? AND method = 'google' AND verified_at IS NULL AND broker_state IS NULL AND nonce = ? RETURNING id",
     )
     .bind(
       await emailKey(env.GATEWAY_TOKEN_KEY, email),
@@ -626,6 +664,7 @@ export async function googleCallback(
       id.hd,
       now,
       flow.id,
+      flow.nonce,
     )
     .first();
   if (!set) return dead(env);
@@ -747,8 +786,7 @@ async function sendCode(
       { key: `code:d:${ek}`, windowMs: DAY, limit: CODE_PER_DAY },
       { key: "code:pool", windowMs: DAY, limit: CODE_POOL_PER_DAY },
     ];
-    if (await overCap(db, caps, a.now)) return;
-    await bump(db, caps, a.now);
+    if (await bumpOver(db, caps, a.now)) return;
     const code = randomCode();
     const hash = await codeHash(env, a.flowId, code);
     const set = await db

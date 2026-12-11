@@ -3,7 +3,7 @@
 // and billing gates; and what the gateway does with the install's refusals.
 
 import { env as testEnv } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GateExports } from "../src/upstream.js";
 import {
   call,
@@ -27,6 +27,10 @@ beforeEach(async () => {
   await seedInstall(ID, "acme");
 });
 
+afterEach(() => vi.useRealTimers());
+
+const T = Date.parse("2026-12-11T12:00:00Z");
+
 /** Gates that say whom they were built for. */
 const gates: GateExports = {
   BrokerGate: ({ props }) =>
@@ -40,6 +44,7 @@ const ok = () =>
 
 describe("props v1 for a hosted install", () => {
   it("carries the verified identity, how it was proved, and issuedAt from the grant", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T });
     const d = fakeDispatcher(ok);
     const env = makeEnv({ DISPATCHER: d.ns, BILLING: {} as Fetcher });
     const t = await tokensFor(env, [hosted(ID, "acme")], undefined, {
@@ -48,11 +53,13 @@ describe("props v1 for a hosted install", () => {
       sub: "google-sub-1",
       hd: "example.com",
     });
+    vi.setSystemTime(T + 60_000);
     const res = await call(env, mcpPost(t.access_token, LIST), { gates });
     expect(res.status).toBe(200);
     const g = await gateway
       .prepare("SELECT id, user_id, created_at FROM grants")
       .first<{ id: string; user_id: string; created_at: number }>();
+    expect(g?.created_at).toBe(T);
     expect(d.calls[0]?.props.mcpGateway).toEqual({
       v: 1,
       grantId: g?.id,
@@ -60,7 +67,7 @@ describe("props v1 for a hosted install", () => {
       workspaceId: `hosted:${ID}`,
       email: "ada@example.com",
       // The grant's own clock, never the time of the call.
-      issuedAt: g?.created_at,
+      issuedAt: T,
       method: "google",
       sub: "google-sub-1",
       hd: "example.com",
@@ -80,14 +87,16 @@ describe("props v1 for a hosted install", () => {
   });
 
   it("is the same on every call: issuedAt does not move", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T });
     const d = fakeDispatcher(ok);
     const env = makeEnv({ DISPATCHER: d.ns });
     const t = await tokensFor(env, [hosted(ID, "acme")]);
+    vi.setSystemTime(T + 60_000);
     await call(env, mcpPost(t.access_token, LIST));
+    vi.setSystemTime(T + 120_000);
     await call(env, mcpPost(t.access_token, LIST));
-    expect(d.calls[1]?.props.mcpGateway.issuedAt).toBe(
-      d.calls[0]?.props.mcpGateway.issuedAt,
-    );
+    expect(d.calls[0]?.props.mcpGateway.issuedAt).toBe(T);
+    expect(d.calls[1]?.props.mcpGateway.issuedAt).toBe(T);
   });
 
   it("hands the install its broker and billing gates, and never LOGIN", async () => {

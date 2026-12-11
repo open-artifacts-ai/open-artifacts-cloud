@@ -428,6 +428,38 @@ describe("Google sign-in through the broker", () => {
     expect(flow?.verified_at).toBe(NOW);
   });
 
+  it("a flow restarted as email while the redeem is in flight is never verified as Google", async () => {
+    await w.list(ADA, [hit("acme")]);
+    const o = await open(w);
+    const start = await o.b.post(entries(o.html, [["action", "google"]]));
+    const to = new URL(start.headers.get("location") as string);
+    const nonce = to.searchParams.get("nonce") as string;
+    // Mid-redeem, the same browser starts an email sign-in on the same flow.
+    w.tokenFor(async () => {
+      // The choice page again, for a fresh CSRF, as a second tab would.
+      const fresh = await (
+        await o.b.get(`/oauth/authorize?${new URLSearchParams(o.params)}`)
+      ).text();
+      const r = await o.b.post(
+        entries(fresh, [
+          ["action", "email_start"],
+          ["email", ADA],
+        ]),
+      );
+      expect(r.status).toBe(200);
+      return mint({ nonce: await brokerNonce(GATEWAY_PRINCIPAL_ID, nonce) });
+    });
+    const back = await o.b.get(
+      `${GOOGLE_CALLBACK_PATH}?code=gcode&state=${to.searchParams.get("state")}&bstate=bs1`,
+    );
+    expect(back.status).toBe(400);
+    const [flow] = await rowsOf("hosted_flows");
+    expect(flow?.method).toBe("email");
+    expect(flow?.verified_at).toBeNull();
+    expect(flow?.google_sub).toBeNull();
+    expect(await rowsOf("hosted_grants")).toHaveLength(0);
+  });
+
   it("a state that is not the flow's, or no cookie, renders the error page", async () => {
     const o = await open(w);
     const start = await o.b.post(entries(o.html, [["action", "google"]]));
@@ -609,6 +641,15 @@ describe("email code sign-in", () => {
     w.clock.now += 86_400_000;
     await sendOnce();
     expect(w.mails).toHaveLength(6);
+  });
+
+  it("a burst of starts for one address before any settles mails at most 3", async () => {
+    const opened = await Promise.all(
+      Array.from({ length: 6 }, () => open(w, new Browser(w))),
+    );
+    await Promise.all(opened.map((o) => start(o, ADA)));
+    await w.settle();
+    expect(w.mails).toHaveLength(3);
   });
 
   it("a global pool caps a day's mails", async () => {
