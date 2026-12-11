@@ -71,6 +71,8 @@ const TABLES = [
   "login_change_nonces",
   "email_optouts",
   "email_optouts_install",
+  "member_index",
+  "member_index_installs",
   "referral_credits",
   "referral_claims",
   "referral_invites",

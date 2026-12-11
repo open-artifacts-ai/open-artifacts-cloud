@@ -205,3 +205,23 @@ describe("LoginGate", () => {
     expect(made).toHaveLength(5);
   });
 });
+
+describe("LoginGate member index route (cloud #849)", () => {
+  it("forwards /members/sync verbatim with the gate's install, and still 404s its neighbours", async () => {
+    const { env, got } = world();
+    const r = await passLoginGate(
+      post("/members/sync", { h1: "x" }),
+      props,
+      env,
+    );
+    expect(r.status).toBe(202);
+    expect(got[0]?.url).toBe(`${LOGIN_ORIGIN}/members/sync`);
+    expect(got[0]?.headers["x-oa-gate-install"]).toBe(A);
+    for (const path of ["/members", "/members/sync/", "/members/lookup"]) {
+      const w = world();
+      const n = await passLoginGate(post(path, {}), props, w.env);
+      expect(n.status).toBe(404);
+      expect(w.got).toHaveLength(0);
+    }
+  });
+});

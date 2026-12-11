@@ -69,6 +69,8 @@ describe("wrangler.jsonc", () => {
       // and the provisioner's ProvisionerRpc entrypoint (tokenStatus).
       // BILLING on both envs (#1568), with dispatch's: the calls then carry
       // the billing gate and the */2 health check runs.
+      // LOGIN (cloud #849 Slice 3): STAGING ONLY, provisioning's
+      // LoginChangeGate, so the member index drains from the install's cron.
       expect(e.services).toEqual([
         { binding: "AUTH_BROKER", service: platformNames(env).broker },
         {
@@ -76,6 +78,15 @@ describe("wrangler.jsonc", () => {
           service: platformNames(env).directoryBroker,
         },
         { binding: "BILLING", service: platformNames(env).billing },
+        ...(env === "staging"
+          ? [
+              {
+                binding: "LOGIN",
+                service: "oa-s-provisioning",
+                entrypoint: "LoginChangeGate",
+              },
+            ]
+          : []),
         {
           binding: "PROVISIONER",
           service: provisioner,

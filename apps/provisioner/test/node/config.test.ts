@@ -154,6 +154,7 @@ describe("wrangler.jsonc", () => {
         // open-artifacts#1008: born on d1 in staging and prod.
         OAUTH_BORN_D1: "1",
         OPTOUT_LIST: env === "staging" ? "1" : "0",
+        MEMBER_INDEX: env === "staging" ? "1" : "0",
         // open-artifacts#2879: prod's PostHog project is on EU cloud; staging has none.
         ...(env === "prod" ? { POSTHOG_HOST: "https://eu.i.posthog.com" } : {}),
         // Literal: the recheck's tier for self-serve rows (2.5), the API's.
@@ -283,6 +284,15 @@ describe("bundle", () => {
       expect(bytes).toBeGreaterThan(0);
     }
   });
+});
+
+describe("MEMBER_INDEX (cloud #849)", () => {
+  for (const e of ENVS)
+    it(`${e}: the provisioner's and the provisioning Worker's values match, "1" in staging and "0" in prod`, () => {
+      const a = cfg.env[e].vars.MEMBER_INDEX;
+      expect(a).toBe(e === "staging" ? "1" : "0");
+      expect(api.env[e].vars.MEMBER_INDEX).toBe(a);
+    });
 });
 
 describe("OPTOUT_LIST (open-artifacts#2652)", () => {

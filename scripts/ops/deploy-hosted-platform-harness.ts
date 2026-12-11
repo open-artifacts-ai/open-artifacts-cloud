@@ -289,6 +289,17 @@ export function schedulerBindings(
       entrypoint: "ProvisionerRpc",
     },
     { type: "service", name: "BILLING", service: `oa-${p}-billing` },
+    // cloud #849 Slice 3: staging's scheduler binds LOGIN (the member index sync).
+    ...(p === "s"
+      ? [
+          {
+            type: "service",
+            name: "LOGIN",
+            service: "oa-s-provisioning",
+            entrypoint: "LoginChangeGate",
+          },
+        ]
+      : []),
     { type: "queue", name: "SIGNUPS", queue_name: `oa-${p}-signups` },
     { type: "queue", name: "FLEET_WAKE", queue_name: `oa-${p}-fleet-wake` },
     { type: "workflow", name: "PROVISION_INSTALL" },
@@ -510,6 +521,8 @@ export const provisioningBindings = (
     ? [
         { type: "secret_text", name: "OPTOUT_STORE_KEY" },
         { type: "secret_text", name: "OPTOUT_TOKEN_KEY" },
+        // ... and the member index (cloud #849 Slice 3): its store key.
+        { type: "secret_text", name: "MEMBER_STORE_KEY" },
       ]
     : []),
 ];

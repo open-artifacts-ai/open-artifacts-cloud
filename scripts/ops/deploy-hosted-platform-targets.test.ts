@@ -516,7 +516,7 @@ describe("deploy-hosted-platform.sh (targets)", () => {
   });
 
   describe("the opt-out keys (open-artifacts#2652): only where the tag's config turns the list on", () => {
-    const KEYS = ["OPTOUT_STORE_KEY", "OPTOUT_TOKEN_KEY"];
+    const KEYS = ["OPTOUT_STORE_KEY", "OPTOUT_TOKEN_KEY", "MEMBER_STORE_KEY"];
     const stg = ["oa-s-provisioner", "oa-s-auth-broker", "oa-s-billing"];
     const widgets = {
       "widgets.json": JSON.stringify([
@@ -1365,6 +1365,45 @@ describe("the canary smoke's secrets (#1343)", () => {
     expect(r.code, r.err).toBe(0);
     expect(puts(r.log)).toEqual([]);
     expect(r.log.filter((l) => l.startsWith("wrapper"))).toHaveLength(1);
+  });
+
+  it("staging scheduler's LOGIN binding must be exactly oa-s-provisioning LoginChangeGate (cloud #849)", () => {
+    const ok = setup({ exists: SCHED_DEPS("s") }).run(
+      "scheduler",
+      {},
+      "staging",
+    );
+    expect(ok.err).toBe("");
+    expect(ok.code).toBe(0);
+    for (const [why, patch] of [
+      ["wrong service", { service: "oa-s-dispatch" }],
+      ["wrong entrypoint", { entrypoint: "BrokerGate" }],
+      ["no entrypoint", { entrypoint: undefined }],
+    ] as const) {
+      const next = JSON.parse(NEXT["oa-s-scheduler"] as string);
+      next.result.bindings = next.result.bindings.map((b: { name: string }) =>
+        b.name === "LOGIN" ? { ...b, ...patch } : b,
+      );
+      const bad = setup({
+        exists: SCHED_DEPS("s"),
+        next: { "oa-s-scheduler": JSON.stringify(next) },
+      }).run("scheduler", {}, "staging");
+      expect(bad.code, why).toBe(1);
+      expect(bad.err, why).toContain("scheduler LOGIN binding");
+    }
+  });
+
+  it("staging scheduler refuses before any deploy when oa-s-provisioning does not exist", () => {
+    const r = setup({ exists: SCHED_DEPS("s"), noProvisioning: true }).run(
+      "scheduler",
+      {},
+      "staging",
+    );
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(
+      "oa-s-provisioning does not exist: deploy it first",
+    );
+    expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
   });
 
   it("verify only: nothing put or deployed", () => {

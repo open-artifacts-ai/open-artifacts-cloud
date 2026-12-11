@@ -537,6 +537,16 @@ optout_declared() {
     { echo "can't read $1's committed vars" >&2; exit 1; }
   [ "$(jq -r '.OPTOUT_LIST // ""' <<< "$v")" = 1 ]
 }
+# member_declared <app>: 0 when the tag's committed config for this env turns
+# the member index on (MEMBER_INDEX "1", cloud #849 Slice 3). Only then is
+# MEMBER_STORE_KEY generated and read back on provisioning; a tag without the
+# var, or with "0", wants none.
+member_declared() {
+  local v
+  v="$(ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" committed "$1" vars)" ||
+    { echo "can't read $1's committed vars" >&2; exit 1; }
+  [ "$(jq -r '.MEMBER_INDEX // ""' <<< "$v")" = 1 ]
+}
 # names_are <settings json> <want>: the non-var, non-secret binding names, sorted, comma-joined.
 names_are() {
   local got
@@ -870,7 +880,8 @@ case "$target" in
     # not exist yet), never overwritten, never printed. Without it the tag
     # wants no secret at all.
     PROVISIONER_SECRET=""
-    if optout_declared provisioner; then
+    # The member index (cloud #849) derives its MEMBER_HASH_KEY from the same root.
+    if optout_declared provisioner || member_declared provisioner; then
       PROVISIONER_SECRET="OPTOUT_ROOT_KEY"
       if secret_absent "oa-$P-provisioner" OPTOUT_ROOT_KEY; then
         openssl rand -base64 32 | put_secret "oa-$P-provisioner" provisioner OPTOUT_ROOT_KEY
@@ -1058,6 +1069,17 @@ case "$target" in
         fi
       done
     fi
+    # The member index's store key (cloud #849 Slice 3), when the tag turns it
+    # on: provisioning only, made like the opt-out keys (only when truly
+    # absent, never overwritten, never printed). It is made here and
+    # is never on the gateway or on an install.
+    MEMBER_KEYS_WANTED=""
+    if member_declared provisioning; then
+      MEMBER_KEYS_WANTED="MEMBER_STORE_KEY"
+      if ! grep -qx MEMBER_STORE_KEY <<< "$have" && secret_absent "$W" MEMBER_STORE_KEY; then
+        openssl rand -base64 32 | put_secret "$W" provisioning MEMBER_STORE_KEY
+      fi
+    fi
     # The admin's registry entry (4.3) carries the public half of
     # ADMIN_BROKER_KEY: a new key when either is missing, secret first (deleting
     # any stale entry beforehand so an interrupted repair always leaves the
@@ -1172,7 +1194,7 @@ case "$target" in
     names="${names/TURNSTILE_SITEKEY /}"
     # POSTHOG_KEY (open-artifacts#2479, signed_up): optional, set by hand.
     names="${names/POSTHOG_KEY /}"
-    want_names="ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY ${OPTOUT_KEYS_WANTED:+$OPTOUT_KEYS_WANTED }${SIGNUP_KEY_WANTED:+SIGNUP_BROKER_KEY }"
+    want_names="ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY ${MEMBER_KEYS_WANTED:+$MEMBER_KEYS_WANTED }${OPTOUT_KEYS_WANTED:+$OPTOUT_KEYS_WANTED }${SIGNUP_KEY_WANTED:+SIGNUP_BROKER_KEY }"
     if [ -n "$ADMIN_REGISTRY_STAGED" ]; then
       names="${names/ADMIN_BROKER_KEY /}"
       want_names="${want_names/ADMIN_BROKER_KEY /}"
@@ -1412,6 +1434,15 @@ case "$target" in
     need_workers oa-$P-auth-broker oa-$P-directory-broker oa-$P-provisioner
     # BILLING (#1568, when the tag declares it).
     billing_pre scheduler ""
+    # LOGIN (cloud #849 Slice 3, when the tag declares it for this env):
+    # provisioning's LoginChangeGate, which deploys before the scheduler.
+    sched_login="$(committed scheduler login)" ||
+      { echo "can't read the scheduler's committed LOGIN binding" >&2; exit 1; }
+    if [ -n "$sched_login" ] && [ "$sched_login" != null ]; then
+      [ "$(jq -r '.service' <<< "$sched_login")" = "oa-$P-provisioning" ] ||
+        { echo "the tag's scheduler LOGIN binding is not oa-$P-provisioning; refusing" >&2; exit 1; }
+      need_workers oa-$P-provisioning
+    fi
     need_queue oa-$P-signups
     # The tag's alert wiring (#915) must be "pinned": every alert var and
     # ALERT_EMAIL's destination is this env's placeholder. "absent" (none of
@@ -1516,6 +1547,11 @@ case "$target" in
     fi
     S="$(settings oa-$P-scheduler)"
     billing_bound "$S" scheduler ""
+    # The member index sync rides LOGIN, so it must be exactly provisioning's
+    # LoginChangeGate, as dispatch's is.
+    if [ -n "$sched_login" ] && [ "$sched_login" != null ]; then
+      expect "$S" '[.result.bindings[] | select(.name == "LOGIN") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' "service oa-$P-provisioning LoginChangeGate" "scheduler LOGIN binding"
+    fi
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .type' service "PROVISIONER type"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .service' oa-$P-provisioner "PROVISIONER"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .entrypoint' ProvisionerRpc "PROVISIONER entrypoint"

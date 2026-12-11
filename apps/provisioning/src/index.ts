@@ -6,6 +6,7 @@ import { handle } from "./app.js";
 import { sweepOAuthClientsAll } from "./auth/oauth/endpoints.js";
 import type { Env } from "./env.js";
 import { loginChange } from "./routes/login-change.js";
+import { lookupMembers, MEMBER_PATHS, memberSync } from "./routes/members.js";
 import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 
 export type { Env } from "./env.js";
@@ -20,7 +21,22 @@ export class LoginChangeGate extends WorkerEntrypoint<Env> {
     // The opt-out list (#2652) shares this entrypoint and its gate.
     if (OPTOUT_PATHS.has(new URL(req.url).pathname))
       return optout(req, this.env);
+    // The member index (#849 Slice 3) shares it too.
+    if (MEMBER_PATHS.has(new URL(req.url).pathname))
+      return memberSync(req, this.env);
     return loginChange(req, this.env);
+  }
+}
+
+/**
+ * The MCP gateway's read of the member index (#849 Slice 3): an RPC entrypoint
+ * the gateway binds, never an internet route. It takes h1 (the gateway's own
+ * HMAC of a verified address) and answers the workspaces that address is an
+ * active member of; the store key never leaves this Worker.
+ */
+export class MemberLookup extends WorkerEntrypoint<Env> {
+  lookup(h1: string) {
+    return lookupMembers(this.env, h1);
   }
 }
 

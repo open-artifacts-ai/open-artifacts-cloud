@@ -79,6 +79,13 @@
         { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
         { "binding": "BILLING", "service": "oa-s-billing" },
+        // The member index sync (cloud #849 Slice 3) rides LoginGate on LOGIN:
+        // STAGING ONLY, provisioning's LoginChangeGate entrypoint.
+        {
+          "binding": "LOGIN",
+          "service": "oa-s-provisioning",
+          "entrypoint": "LoginChangeGate"
+        },
         {
           "binding": "PROVISIONER",
           "service": "oa-s-provisioner",

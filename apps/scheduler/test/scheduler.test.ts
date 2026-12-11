@@ -1433,3 +1433,36 @@ describe("nightly: each call's billing gate carries the installs row's app host"
     ]);
   });
 });
+
+describe("nightly: the member index drain rides the LOGIN gate (cloud #849)", () => {
+  const run = async (login: boolean) => {
+    await seed([{ id: idOf(0), state: "active" }]);
+    const args: unknown[] = [];
+    const env = {
+      OA_ENV: "staging",
+      ...(login ? { LOGIN: { fetch: async () => new Response("x") } } : {}),
+      PLATFORM_DB: db,
+      DISPATCHER: {
+        get(_script: string, a: unknown) {
+          args.push(a);
+          return { scheduled: async () => undefined };
+        },
+      },
+    } as unknown as Env;
+    const gates = {
+      BrokerGate: (o: { props: unknown }) => ({ gate: o.props }),
+      BillingGate: (o: { props: unknown }) => ({ billingGate: o.props }),
+      LoginGate: (o: { props: unknown }) => ({ loginGate: o.props }),
+    };
+    await nightly(env, Date.now(), { gates: gates as never });
+    return (args[0] as { props: Record<string, unknown> }).props;
+  };
+  it("with a LOGIN binding the call carries this install's LoginGate, never LOGIN_EDITABLE", async () => {
+    const props = await run(true);
+    expect(props.LOGIN).toEqual({ loginGate: { installId: idOf(0) } });
+    expect(props.LOGIN_EDITABLE).toBeUndefined();
+  });
+  it("without one (prod) the call carries no LOGIN", async () => {
+    expect((await run(false)).LOGIN).toBeUndefined();
+  });
+});

@@ -1871,6 +1871,57 @@ describe("OAuth namespace: born on d1, and its removal (#1008)", () => {
     });
   });
 
+  describe("the member index key (cloud #849)", () => {
+    const MK = "member-hash-key-0123456789abcdefghijklmnopq";
+    const has = (s: S, id: string) =>
+      s.scriptOf(id)?.secrets.get("MEMBER_HASH_KEY");
+
+    it("broker sign-in: create, upgrade and rollback render the same key on every install", async () => {
+      const s = setup();
+      const p = s.mk({ memberHashKey: MK });
+      const a = keep(await p.create(input("membera", { vars: CODES })));
+      const b = keep(await p.create(input("memberb", { vars: CODES })));
+      expect(has(s, a.id)).toBe(MK);
+      expect(has(s, b.id)).toBe(MK);
+      await p.upgrade(a.id, "0.24.0");
+      expect(has(s, a.id)).toBe(MK);
+      expect(s.row(a.id).state).toBe("active");
+      expect(JSON.stringify(s.row(a.id))).not.toContain(MK);
+      expect(JSON.stringify(s.audit(a.id))).not.toContain(MK);
+    });
+
+    it("unset: no key on create or upgrade", async () => {
+      const s = setup();
+      const p = s.mk({});
+      const a = keep(await p.create(input("membernone", { vars: CODES })));
+      await p.upgrade(a.id, "0.24.0");
+      expect(s.scriptOf(a.id)?.secrets.has("MEMBER_HASH_KEY")).toBe(false);
+    });
+
+    it("direct sign-in (no signing key): no key, and one left by an older render is dropped, staying active", async () => {
+      const s = setup();
+      const p = s.mk({ brokerEnabled: false, memberHashKey: MK });
+      const a = keep(await p.create(input("memberdirect", { vars: CODES })));
+      expect(s.scriptOf(a.id)?.secrets.has("MEMBER_HASH_KEY")).toBe(false);
+      s.scriptOf(a.id)?.secrets.set("MEMBER_HASH_KEY", MK);
+      await p.upgrade(a.id, "0.24.0");
+      expect(s.scriptOf(a.id)?.secrets.has("MEMBER_HASH_KEY")).toBe(false);
+      expect(s.row(a.id).state).toBe("active");
+    });
+
+    it("a rollback is not refused when the platform turns the index off between renders, and drops the key", async () => {
+      const s = setup();
+      const on = s.mk({ memberHashKey: MK });
+      const a = keep(await on.create(input("memberrb")));
+      await on.upgrade(a.id, "0.24.0");
+      expect(has(s, a.id)).toBe(MK);
+      const r = keep(await s.mk({}).rollback(a.id));
+      expect(r.ok).toBe(true);
+      expect(s.row(a.id).state).toBe("active");
+      expect(s.scriptOf(a.id)?.secrets.has("MEMBER_HASH_KEY")).toBe(false);
+    });
+  });
+
   describe("the platform PostHog key (open-artifacts#2479)", () => {
     const PK = "phc_platform_key_0123456789";
     const bits = (s: S, id: string) => ({

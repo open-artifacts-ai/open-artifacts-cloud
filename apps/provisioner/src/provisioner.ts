@@ -17,6 +17,7 @@ import {
   type WfpOptions,
   WfpProvisioner,
 } from "@oa/provision";
+import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import { deriveOptoutHashKey } from "./optout-key.js";
 
 export interface ProvisionerEnv {
@@ -45,6 +46,13 @@ export interface ProvisionerEnv {
   OPTOUT_LIST?: string;
   /** Secret: the platform root of OPTOUT_HASH_KEY (HKDF, info oa-optout-v1). Required when OPTOUT_LIST is "1". */
   OPTOUT_ROOT_KEY?: string;
+  /**
+   * open-artifacts-cloud#849, per environment: "1" gives every hosted install
+   * MEMBER_HASH_KEY, derived (HKDF, info oa-member-v1) from OPTOUT_ROOT_KEY;
+   * anything else is off. "1" in staging, "0" in prod. Matches MEMBER_INDEX on
+   * the provisioning Worker.
+   */
+  MEMBER_INDEX?: string;
   /** Secret, optional (open-artifacts#2479): the env's PostHog project key; every install gets it as POSTHOG_KEY at create and upgrade. Unset: none do. */
   POSTHOG_KEY?: string;
   /** Optional var: the PostHog host an install sends to (the server defaults to https://us.i.posthog.com). */
@@ -102,6 +110,11 @@ export async function provisionerOptions(
     if (!env.OPTOUT_ROOT_KEY) throw new Transient("internal");
     optoutHashKey = await deriveOptoutHashKey(env.OPTOUT_ROOT_KEY);
   }
+  let memberHashKey: string | undefined;
+  if (env.MEMBER_INDEX === "1") {
+    if (!env.OPTOUT_ROOT_KEY) throw new Transient("internal");
+    memberHashKey = await deriveMemberHashKey(env.OPTOUT_ROOT_KEY);
+  }
   return {
     cf: cfClient({
       accountId: env.ACCOUNT_ID,
@@ -116,6 +129,7 @@ export async function provisionerOptions(
     prodBusAll: e === "prod" && env.PROD_BUS_ALL === "1",
     oauthBornD1: env.OAUTH_BORN_D1 === "1",
     ...(optoutHashKey !== undefined ? { optoutHashKey } : {}),
+    ...(memberHashKey !== undefined ? { memberHashKey } : {}),
     // Absent or empty is absent: never an empty secret on an install.
     ...(env.POSTHOG_KEY ? { posthogKey: env.POSTHOG_KEY } : {}),
     ...(env.POSTHOG_KEY && env.POSTHOG_HOST

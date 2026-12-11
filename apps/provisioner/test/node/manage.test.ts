@@ -1609,6 +1609,63 @@ describe("purge and discard (5.6, 2.5 item 4)", () => {
   });
 });
 
+describe("the member index is cleaned up (cloud #849)", () => {
+  const H = "c".repeat(64);
+  const seedIndex = (installId: string) => {
+    w.db
+      .prepare(
+        "INSERT INTO member_index (store_hash, install_id, role, status, updated_at) VALUES (?, ?, 'member', 'active', 1)",
+      )
+      .run(H, installId);
+    w.db
+      .prepare(
+        "INSERT INTO member_index_installs (install_id, methods, updated_at) VALUES (?, '[\"google\"]', 1)",
+      )
+      .run(installId);
+  };
+  const counts = (installId: string) => [
+    (
+      w.get<{ n: number }>(
+        "SELECT count(*) AS n FROM member_index WHERE install_id = ?",
+        installId,
+      ) as { n: number }
+    ).n,
+    (
+      w.get<{ n: number }>(
+        "SELECT count(*) AS n FROM member_index_installs WHERE install_id = ?",
+        installId,
+      ) as { n: number }
+    ).n,
+  ];
+  it("a purge deletes the install's rows and sync progress, and only that install's", async () => {
+    const s = await active({ slug: "idxpurge" });
+    const other = await active({ slug: "idxother" });
+    seedIndex(s.installId);
+    seedIndex(other.installId);
+    await manage("delete", s.installId);
+    expect((await manage("purge", s.installId)).error).toBeNull();
+    expect(counts(s.installId)).toEqual([0, 0]);
+    expect(counts(other.installId)).toEqual([1, 1]);
+  });
+  it("a soft delete then a restore keeps the rows", async () => {
+    const s = await active({ slug: "idxrestore" });
+    seedIndex(s.installId);
+    await manage("delete", s.installId);
+    expect(counts(s.installId)).toEqual([1, 1]);
+    expect((await manage("restore", s.installId)).error).toBeNull();
+    expect(counts(s.installId)).toEqual([1, 1]);
+  });
+  it("a discard deletes the rows", async () => {
+    const s = seedCreate(w, { slug: "idxdiscard", version: "0.30.0" });
+    await runCreate(w.ctx, event(s.jobId), stepRunner(w.clock).step).catch(
+      () => {},
+    );
+    seedIndex(s.installId);
+    expect((await manage("discard", s.installId)).error).toBeNull();
+    expect(counts(s.installId)).toEqual([0, 0]);
+  });
+});
+
 describe("retry (5.2, kind retry)", () => {
   it("a failed create retried by R12 reaches done under the same install and owner token label", async () => {
     const s = seedCreate(w, { slug: "retryco", version: "0.30.0" });

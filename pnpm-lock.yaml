@@ -705,6 +705,9 @@ importers:
       '@oa/broker-core':
         specifier: workspace:*
         version: link:../../packages/broker-core
+      '@oa/dispatch':
+        specifier: workspace:*
+        version: link:../dispatch
       '@oa/provision':
         specifier: workspace:*
         version: link:../../packages/provision

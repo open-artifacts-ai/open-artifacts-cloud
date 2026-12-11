@@ -224,6 +224,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
               b.name !== "LOGIN_CHANGE" &&
               b.name !== "LOGIN_CHANGE_SLUGS" &&
               b.name !== "OPTOUT_LIST" &&
+              b.name !== "MEMBER_INDEX" &&
               b.name !== "POSTHOG_HOST",
           )
           // v0.154.0 predates Antigravity redirect URIs (cloud #678).
@@ -242,6 +243,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
             b.name !== "PROD_BUS_ALL" &&
             b.name !== "OAUTH_BORN_D1" &&
             b.name !== "OPTOUT_LIST" &&
+            b.name !== "MEMBER_INDEX" &&
             b.name !== "POSTHOG_HOST",
         );
       return JSON.stringify(next);
