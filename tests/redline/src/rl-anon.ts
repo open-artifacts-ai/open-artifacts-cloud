@@ -106,6 +106,14 @@ export const KEY_TABLE: Record<string, KeyRow> = {
     paced: true,
     why: "bus roles and links writes, per member",
   },
+  "desktop:consent:u:": {
+    paced: false,
+    why: "GET /auth/desktop/consent with a session, per user; no suite case",
+  },
+  "desktop:token:ip:": {
+    paced: false,
+    why: "POST /auth/desktop/token, per IP; no suite case",
+  },
 };
 
 export interface Classified {
