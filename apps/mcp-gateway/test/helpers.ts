@@ -1,11 +1,11 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env as testEnv } from "cloudflare:workers";
 import type { D1Migration } from "@cloudflare/vitest-plugin";
-import { base64url } from "../src/crypto.js";
+import { base64url, importTokenKey, seal } from "../src/crypto.js";
 import type { Env } from "../src/env.js";
 import { handle } from "../src/index.js";
 import { completeAuthorization, parseAuthorizeRequest } from "../src/oauth.js";
-import type { WorkspaceInput } from "../src/store.js";
+import type { HostedProof, WorkspaceInput } from "../src/store.js";
 import type { Deps, GatewayProps } from "../src/upstream.js";
 
 const raw = testEnv as unknown as {
@@ -40,11 +40,16 @@ export async function resetDbs(): Promise<void> {
       "oauth_clients",
       "pending_authorizations",
       "upstream_clients",
+      "hosted_flows",
+      "hosted_grants",
+      "gateway_users",
+      "signin_counters",
     ].map((t) => g.prepare(`DELETE FROM ${t}`)),
   );
   const p = raw.PLATFORM_DB;
   await p.batch([
     p.prepare("DELETE FROM hosts"),
+    p.prepare("DELETE FROM install_lifecycle"),
     p.prepare("DELETE FROM installs"),
   ]);
 }
@@ -119,6 +124,12 @@ export async function seedInstall(id: string, slug: string, state = "active") {
       t,
     )
     .run();
+  // The gateway only serves an install its lifecycle row routes (serving).
+  await raw.PLATFORM_DB.prepare(
+    "INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at) VALUES (?, 'admin', 'serving', ?, ?)",
+  )
+    .bind(id, t, t)
+    .run();
 }
 
 export async function setInstallState(id: string, state: string) {
@@ -128,7 +139,7 @@ export async function setInstallState(id: string, state: string) {
 }
 
 export const hosted = (installId: string, slug: string): WorkspaceInput => ({
-  id: installId,
+  id: `hosted:${installId}`,
   kind: "hosted",
   slug,
   origin: `https://${slug}.open-artifacts-staging.app`,
@@ -192,6 +203,28 @@ export async function registerClient(
   return { res, body: (await res.json()) as Record<string, string> };
 }
 
+/** What a hosted sign-in leaves behind: a user row (sealed address) and the proof. */
+export interface TestIdentity extends Partial<HostedProof> {
+  email?: string;
+}
+
+export const TEST_EMAIL = "ada@example.com";
+
+async function seedUser(userId: string, email: string): Promise<void> {
+  const key = await importTokenKey(raw.GATEWAY_TOKEN_KEY);
+  await raw.GATEWAY_DB.prepare(
+    "INSERT OR REPLACE INTO gateway_users (id, email_key, email_sealed, created_at, last_signin_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(
+      userId,
+      `key-of-${userId}`,
+      await seal(key, email, `oagw:user:${userId}`),
+      1,
+      1,
+    )
+    .run();
+}
+
 /** Register (public client), consent to `workspaces`, return the code and verifier. */
 export async function authorizeCode(
   env: Env,
@@ -199,7 +232,11 @@ export async function authorizeCode(
   defaultWorkspaceId = workspaces[0].id,
   userId = "user-1",
   clientMeta?: Record<string, unknown>,
+  identity: TestIdentity = {},
 ) {
+  // A grant with hosted workspaces always has a hosted user and proof.
+  const hostedGrant = workspaces.some((w) => w.kind === "hosted");
+  if (hostedGrant) await seedUser(userId, identity.email ?? TEST_EMAIL);
   const { body: client } = await registerClient(env, clientMeta);
   const { verifier, challenge } = await pkce();
   const u = new URL(`${ORIGIN}/oauth/authorize`);
@@ -219,6 +256,13 @@ export async function authorizeCode(
       userId,
       workspaces,
       defaultWorkspaceId,
+      hosted: hostedGrant
+        ? {
+            method: identity.method ?? "email",
+            sub: identity.sub ?? null,
+            hd: identity.hd ?? null,
+          }
+        : null,
     }),
   );
   return {
@@ -234,8 +278,16 @@ export async function tokensFor(
   env: Env,
   workspaces: WorkspaceInput[],
   defaultWorkspaceId?: string,
+  identity?: TestIdentity,
 ) {
-  const a = await authorizeCode(env, workspaces, defaultWorkspaceId);
+  const a = await authorizeCode(
+    env,
+    workspaces,
+    defaultWorkspaceId,
+    undefined,
+    undefined,
+    identity,
+  );
   const res = await call(
     env,
     form("/oauth/token", {

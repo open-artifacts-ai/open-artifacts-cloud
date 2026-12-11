@@ -21,18 +21,36 @@
 // No token, code, verifier or URL with either is ever logged.
 
 import {
+  AUTHORIZE_PATH,
+  CALLBACK_PATH,
+  CARRIED,
+  CSRF_COOKIE,
+  callbackUrl,
+  carried,
+  clientView,
+  cookie,
+  csrfToken,
+  errorPage,
+  errorRedirect,
+  FLOW_COOKIE,
+  formAction,
+  gatewayHost,
+  invalidRequestPage,
+  NONCE,
+  PENDING_TTL_S,
+  readCookie,
+  redirect,
+  SIGNIN_COOKIE,
+} from "./authz-common.js";
+import {
   busyScriptHash,
-  type ClientView,
   pageHeaders,
   renderConsent,
-  renderError,
   type UrlProblem,
 } from "./consent.js";
 import {
   base64url,
-  deriveMacKey,
   importTokenKey,
-  mac,
   open,
   randomId,
   randomToken,
@@ -49,13 +67,23 @@ import {
   parseAuthorizeRequest,
 } from "./oauth.js";
 import {
+  consumeFlow,
+  dropFlow,
+  hostedAction,
+  hostedEnabled,
+  pickerResponse,
+  signinResponse,
+  verifiedChoice,
+} from "./signin.js";
+import {
   type GuardOptions,
   MAX_TIMEOUT_MS,
   SsrfError,
   validatePublicHttpsUrl,
   verifyUpstreamResource,
 } from "./ssrf.js";
-import { getClient } from "./store.js";
+import type { WorkspaceInput } from "./store.js";
+import { getClient, upsertGatewayUser } from "./store.js";
 import type { Deps } from "./upstream.js";
 import {
   discoverServer,
@@ -65,63 +93,17 @@ import {
   upstreamClient,
 } from "./upstream-oauth.js";
 
-export const AUTHORIZE_PATH = "/oauth/authorize";
-export const CALLBACK_PATH = "/oauth/callback";
+export {
+  AUTHORIZE_PATH,
+  CALLBACK_PATH,
+  CSRF_COOKIE,
+  FLOW_COOKIE,
+  PENDING_TTL_S,
+  readCookie,
+};
 
 /** HttpOnly, Secure, host-only, SameSite=Lax: sent on the upstream's top-level redirect back. */
-export const CSRF_COOKIE = "__Host-oagw_csrf";
-export const FLOW_COOKIE = "__Host-oagw_flow";
-/** How long a consent page, and a consent in flight, stays usable. */
-export const PENDING_TTL_S = 600;
-
-/** The authorize parameters the consent form carries back, in this order. */
-const CARRIED = [
-  "response_type",
-  "client_id",
-  "redirect_uri",
-  "code_challenge",
-  "code_challenge_method",
-  "state",
-  "resource",
-  "scope",
-] as const;
-
-const NONCE = /^[A-Za-z0-9_-]{43}$/;
-
-const callbackUrl = (env: Env) => `${origin(env)}${CALLBACK_PATH}`;
-const gatewayHost = (env: Env) => new URL(origin(env)).host;
-
-function cookie(name: string, value: string, maxAge: number): string {
-  return `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
-}
-
-/** One cookie's value from the request, or null. */
-export function readCookie(req: Request, name: string): string | null {
-  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i).trim() === name)
-      return part.slice(i + 1).trim();
-  }
-  return null;
-}
-
 // --- Pages -------------------------------------------------------------------
-
-function errorPage(
-  env: Env,
-  status: number,
-  title: string,
-  message: string,
-  setCookie: string[] = [],
-): Response {
-  return new Response(
-    renderError({ gatewayHost: gatewayHost(env), title, message }),
-    { status, headers: pageHeaders({ setCookie }) },
-  );
-}
-
-const invalidRequestPage = (env: Env, message: string) =>
-  errorPage(env, 400, "This connection request isn't valid", message);
 
 /** A parse failure: the 400 (client or redirect_uri untrusted) as a page; a redirect as is. */
 async function parseFailure(
@@ -146,74 +128,6 @@ async function parseFailure(
   return redirect(res.headers.get("location") as string, status302);
 }
 
-const redirect = (to: string, status: 302 | 303, setCookie: string[] = []) => {
-  const h = new Headers({
-    location: to,
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-  });
-  for (const c of setCookie) h.append("set-cookie", c);
-  return new Response(null, { status, headers: h });
-};
-
-/** RFC 6749 4.1.2.1 error back to the caller's (validated) redirect_uri. */
-function errorRedirect(
-  env: Env,
-  redirectUri: string,
-  state: string | null,
-  error: string,
-  description: string,
-  status: 302 | 303,
-  setCookie: string[] = [],
-): Response {
-  const to = new URL(redirectUri);
-  to.searchParams.set("error", error);
-  to.searchParams.set("error_description", description);
-  if (state !== null) to.searchParams.set("state", state);
-  to.searchParams.set("iss", origin(env));
-  return redirect(to.toString(), status, setCookie);
-}
-
-// --- CSRF --------------------------------------------------------------------
-
-/** The request the CSRF token is bound to: every carried parameter. */
-const binding = (params: URLSearchParams) =>
-  JSON.stringify(CARRIED.map((k) => params.get(k)));
-
-async function csrfToken(
-  env: Env,
-  nonce: string,
-  params: URLSearchParams,
-): Promise<string> {
-  const key = await deriveMacKey(env.GATEWAY_TOKEN_KEY, "csrf");
-  return mac(key, `${nonce}\n${binding(params)}`);
-}
-
-function clientView(r: AuthorizeRequest): ClientView {
-  return {
-    name: r.client.clientName,
-    redirectHost: new URL(r.redirectUri).host,
-  };
-}
-
-/** The validated request's own parameters, to carry through the form. */
-function carried(params: URLSearchParams): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const k of CARRIED) {
-    const v = params.get(k);
-    if (v !== null) out[k] = v;
-  }
-  return out;
-}
-
-/** form-action: this page, the caller's redirect_uri origin, the upstream sign-in (https). */
-function formAction(r: AuthorizeRequest): string[] {
-  const o = new URL(r.redirectUri).origin;
-  const src = ["'self'", "https:"];
-  if (!o.startsWith("https:")) src.push(o);
-  return src;
-}
-
 async function consentPage(
   env: Env,
   r: AuthorizeRequest,
@@ -226,6 +140,16 @@ async function consentPage(
     problem?: UrlProblem;
   } = {},
 ): Promise<Response> {
+  // With hosted sign-in on, the page that starts a connection is the sign-in
+  // choice; the custom-domain box lives inside it. Otherwise (no hosted
+  // config) the consent is the custom-domain page it always was.
+  if (hostedEnabled(env))
+    return signinResponse(env, r, params, nonce, {
+      status: opts.status,
+      setCookie: opts.setCookie,
+      workspaceUrl: opts.workspaceUrl,
+      problem: opts.problem,
+    });
   const html = renderConsent({
     gatewayHost: gatewayHost(env),
     client: clientView(r),
@@ -309,9 +233,12 @@ export async function authorizeSubmit(
   const raw = await readBody(req, 8 * 1024);
   if (raw === null) return invalidRequestPage(env, "The form is too large.");
   const form = new URLSearchParams(raw);
+  // Only "ws" (the picker's checkboxes) may repeat, at most MAX_WS times.
   for (const k of new Set(form.keys()))
-    if (form.getAll(k).length > 1)
+    if (k !== "ws" && form.getAll(k).length > 1)
       return invalidRequestPage(env, `The form repeats ${k}.`);
+  if (form.getAll("ws").length > MAX_WS)
+    return invalidRequestPage(env, "The form lists too many workspaces.");
 
   // Re-validate the carried request exactly as GET did.
   const params = new URLSearchParams();
@@ -340,8 +267,24 @@ export async function authorizeSubmit(
       "The consent page expired or was opened in another browser. Start connecting again from Claude.",
     );
 
-  const decision = form.get("decision");
-  if (decision === "deny")
+  // Hosted sign-in steps are chosen by `action`; without one the original
+  // decision path below runs unchanged.
+  const action = form.get("action");
+  const ctx = { req, env, deps, form, params, r };
+  if (action !== null) {
+    if (!hostedEnabled(env))
+      return invalidRequestPage(env, "Choose Continue or Cancel.");
+    if (action !== "hosted_custom") {
+      const res = await hostedAction(ctx, action);
+      if (res) return res;
+      return invalidRequestPage(env, "Choose Continue or Cancel.");
+    }
+  }
+
+  const decision =
+    action === "hosted_custom" ? "approve" : form.get("decision");
+  if (decision === "deny") {
+    if (hostedEnabled(env)) await dropFlow(env, req);
     return errorRedirect(
       env,
       r.redirectUri,
@@ -349,18 +292,59 @@ export async function authorizeSubmit(
       "access_denied",
       "the user denied the request",
       303,
-      [cookie(CSRF_COOKIE, "", 0)],
+      [cookie(CSRF_COOKIE, "", 0), cookie(SIGNIN_COOKIE, "", 0)],
     );
+  }
   if (decision !== "approve")
     return invalidRequestPage(env, "Choose Continue or Cancel.");
 
   const typed = form.get("workspace_url") ?? "";
+  // A custom domain added from the picker carries the verified hosted choice
+  // (re-checked now) through the upstream sign-in.
+  let hosted: PendingHosted | null = null;
+  let hostedFlowId: string | null = null;
+  let pickerAgain:
+    | ((problem: UrlProblem, status: number) => Promise<Response>)
+    | null = null;
+  if (action === "hosted_custom") {
+    const v = await verifiedChoice(ctx, false);
+    if (!v.ok) return v.response;
+    const ch = v.choice;
+    hostedFlowId = ch.flow.id;
+    if (ch.workspaces.length > 0)
+      hosted = {
+        userId: await upsertGatewayUser(
+          env.GATEWAY_DB,
+          env.GATEWAY_TOKEN_KEY,
+          ch.email,
+          Date.now(),
+        ),
+        ws: ch.workspaces.map((w) => ({
+          id: w.id,
+          slug: w.slug,
+          origin: w.origin,
+          installId: w.installId as string,
+        })),
+        default: ch.defaultWorkspaceId as string,
+        method: ch.proof.method,
+        sub: ch.proof.sub,
+        hd: ch.proof.hd,
+      };
+    pickerAgain = (problem, status) =>
+      pickerResponse(ctx, ch.flow, ch.email, {
+        status,
+        workspaceUrl: typed.slice(0, 2048),
+        problem,
+      });
+  }
   const again = (problem: UrlProblem, status = 400) =>
-    consentPage(env, r, params, nonce, {
-      status,
-      workspaceUrl: typed.slice(0, 2048),
-      problem,
-    });
+    pickerAgain
+      ? pickerAgain(problem, status)
+      : consentPage(env, r, params, nonce, {
+          status,
+          workspaceUrl: typed.slice(0, 2048),
+          problem,
+        });
   if (!typed.trim()) return again("empty");
   // Approve reaches out to a user-typed host (and may register there): cap
   // it per IP with the registration limiter.
@@ -432,7 +416,7 @@ export async function authorizeSubmit(
       "DELETE FROM pending_authorizations WHERE expires_at < ?",
     ).bind(t - 3600_000),
     env.GATEWAY_DB.prepare(
-      "INSERT INTO pending_authorizations (state_hash, browser_hash, client_id, redirect_uri, code_challenge, client_state, resource, scope, workspace_origin, upstream_resource, upstream_issuer, upstream_token_endpoint, upstream_client_id, upstream_verifier_sealed, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO pending_authorizations (state_hash, browser_hash, client_id, redirect_uri, code_challenge, client_state, resource, scope, workspace_origin, upstream_resource, upstream_issuer, upstream_token_endpoint, upstream_client_id, upstream_verifier_sealed, hosted, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).bind(
       stateHash,
       await sha256Hex(browser),
@@ -448,10 +432,14 @@ export async function authorizeSubmit(
       pending.tokenEndpoint,
       pending.clientId,
       await seal(key, verifier, `oagw-pending:${stateHash}`),
+      hosted ? JSON.stringify(hosted) : null,
       t,
       t + PENDING_TTL_S * 1000,
     ),
   ]);
+
+  // The hosted choice now lives in the pending row; its flow is spent.
+  if (hostedFlowId) await consumeFlow(env, hostedFlowId);
 
   const to = new URL(pending.authorizationEndpoint);
   to.searchParams.set("response_type", "code");
@@ -492,7 +480,49 @@ interface PendingRow {
   upstream_token_endpoint: string;
   upstream_client_id: string;
   upstream_verifier_sealed: string;
+  hosted: string | null;
   expires_at: number;
+}
+
+/** A verified hosted choice, held in the pending row through the upstream sign-in. */
+interface PendingHosted {
+  userId: string;
+  ws: { id: string; slug: string; origin: string; installId: string }[];
+  default: string;
+  method: "google" | "email";
+  sub: string | null;
+  hd: string | null;
+}
+
+const MAX_WS = 50;
+
+/** The pending row's hosted choice, strictly parsed; null for none or anything off. */
+function readHosted(raw: string | null): PendingHosted | null {
+  if (!raw) return null;
+  try {
+    const h = JSON.parse(raw) as PendingHosted;
+    const okStr = (v: unknown) => typeof v === "string" && v.length > 0;
+    if (
+      !/^oagw_u_[A-Za-z0-9_-]{8,80}$/.test(h.userId) ||
+      !Array.isArray(h.ws) ||
+      h.ws.length === 0 ||
+      h.ws.length > MAX_WS ||
+      !h.ws.every(
+        (w) =>
+          /^hosted:i[a-z0-9]{11}$/.test(w.id) &&
+          w.id === `hosted:${w.installId}` &&
+          okStr(w.slug) &&
+          okStr(w.origin),
+      ) ||
+      !h.ws.some((w) => w.id === h.default) ||
+      (h.method !== "google" && h.method !== "email") ||
+      (h.method === "google") !== (typeof h.sub === "string")
+    )
+      return null;
+    return h;
+  } catch {
+    return null;
+  }
 }
 
 export async function callback(
@@ -589,6 +619,19 @@ export async function callback(
 
   const host = new URL(row.workspace_origin).hostname;
   const workspaceId = `custom:${host}`;
+  const hosted = readHosted(row.hosted);
+  if (row.hosted && !hosted)
+    return fail("server_error", "the sign-in could not be completed");
+  const customWorkspace: WorkspaceInput = {
+    id: workspaceId,
+    kind: "custom",
+    slug: host,
+    origin: row.workspace_origin,
+    installId: null,
+    upstreamAccessToken: tokens.accessToken,
+    upstreamRefreshToken: tokens.refreshToken ?? undefined,
+    upstreamExpiresAt: tokens.expiresAt ?? undefined,
+  };
   const to = await completeAuthorization(
     env,
     {
@@ -599,24 +642,33 @@ export async function callback(
       resource: row.resource,
       scope: row.scope,
     },
-    {
-      // No hosted sign-in on this path yet: the upstream token is the
-      // identity, and each connection gets its own opaque user id.
-      userId: randomId("oagw_u_"),
-      workspaces: [
-        {
-          id: workspaceId,
-          kind: "custom",
-          slug: host,
-          origin: row.workspace_origin,
-          installId: null,
-          upstreamAccessToken: tokens.accessToken,
-          upstreamRefreshToken: tokens.refreshToken ?? undefined,
-          upstreamExpiresAt: tokens.expiresAt ?? undefined,
+    hosted
+      ? {
+          // The hosted choice, then the custom workspace, in one grant under
+          // the person's stable user id.
+          userId: hosted.userId,
+          workspaces: [
+            ...hosted.ws.map(
+              (w): WorkspaceInput => ({
+                id: w.id,
+                kind: "hosted",
+                slug: w.slug,
+                origin: w.origin,
+                installId: w.installId,
+              }),
+            ),
+            customWorkspace,
+          ],
+          defaultWorkspaceId: hosted.default,
+          hosted: { method: hosted.method, sub: hosted.sub, hd: hosted.hd },
+        }
+      : {
+          // No hosted sign-in on this path: the upstream token is the
+          // identity, and each connection gets its own opaque user id.
+          userId: randomId("oagw_u_"),
+          workspaces: [customWorkspace],
+          defaultWorkspaceId: workspaceId,
         },
-      ],
-      defaultWorkspaceId: workspaceId,
-    },
   );
   return redirect(to, 302, clear);
 }

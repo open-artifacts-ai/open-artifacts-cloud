@@ -3,6 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { platformNames } from "@oa/provision";
 import { describe, expect, it } from "vitest";
+import {
+  BROKER_GOOGLE_CLIENT_ID,
+  GATEWAY_PRINCIPAL_ID,
+} from "../../src/signin.js";
 
 const app = join(dirname(fileURLToPath(import.meta.url)), "../..");
 // Strip // and /* */ comments outside strings.
@@ -16,12 +20,17 @@ const read = (f: string): any =>
   JSON.parse(strip(readFileSync(join(app, f), "utf8")));
 const cfg = read("wrangler.jsonc");
 const provisioning = read("../provisioning/wrangler.jsonc");
+const dispatch = read("../dispatch/wrangler.jsonc");
 const ENVS = ["staging", "prod"] as const;
 const ROUTING = ["route", "routes", "custom_domain", "custom_domains"];
 const NS = { staging: "oa-staging", prod: "oa-prod" } as const;
 const ORIGIN = {
   staging: "https://mcp.open-artifacts-staging.app",
   prod: "https://mcp.open-artifacts.app",
+} as const;
+const APP = {
+  staging: "open-artifacts-staging.app",
+  prod: "open-artifacts.app",
 } as const;
 
 describe("wrangler.jsonc", () => {
@@ -33,7 +42,14 @@ describe("wrangler.jsonc", () => {
       const up = env.toUpperCase();
       expect(e.name).toBe(`${p}mcp-gateway`);
       expect(e.main).toBe("src/index.ts");
-      expect(e.vars).toEqual({ OA_ENV: env, GATEWAY_ORIGIN: ORIGIN[env] });
+      expect(e.vars).toEqual({
+        OA_ENV: env,
+        GATEWAY_ORIGIN: ORIGIN[env],
+        APP_DOMAIN: APP[env],
+        AUTH_BROKER_ORIGIN: `https://auth.${APP[env]}`,
+        DIRECTORY_BROKER_ORIGIN: `https://directory.${APP[env]}`,
+        WELCOME_FROM: `{{WELCOME_FROM_${up}}}`,
+      });
       expect(e.dispatch_namespaces).toEqual([
         { binding: "DISPATCHER", namespace: NS[env] },
       ]);
@@ -59,12 +75,41 @@ describe("wrangler.jsonc", () => {
         "RL_GW_REGISTER",
         "RL_GW_TOKEN",
         "RL_GW_MCP",
+        "RL_GW_SIGNIN",
       ]);
       expect(e.observability).toEqual({ enabled: false });
-      // The token key is a secret, never a var.
-      expect(JSON.stringify(e)).not.toContain("GATEWAY_TOKEN_KEY");
+      // The keys are secrets, never vars.
+      for (const secret of [
+        "GATEWAY_TOKEN_KEY",
+        "GATEWAY_BROKER_KEY",
+        "MEMBER_HASH_KEY",
+      ])
+        expect(JSON.stringify(e)).not.toContain(secret);
+      // Hosted sign-in's bindings: the brokers and billing the gates hand to
+      // an install (the same services dispatch binds), and the index lookup.
+      const p2 = env === "staging" ? "oa-s-" : "oa-p-";
+      expect(e.services).toEqual([
+        { binding: "AUTH_BROKER", service: `${p2}auth-broker` },
+        { binding: "DIRECTORY_BROKER", service: `${p2}directory-broker` },
+        { binding: "BILLING", service: `${p2}billing` },
+        {
+          binding: "MEMBERS",
+          service: `${p2}provisioning`,
+          entrypoint: "MemberLookup",
+        },
+      ]);
+      for (const b of ["AUTH_BROKER", "DIRECTORY_BROKER", "BILLING"])
+        expect(
+          e.services.find((x: { binding: string }) => x.binding === b),
+        ).toEqual(
+          dispatch.env[env].services.find(
+            (x: { binding: string }) => x.binding === b,
+          ),
+        );
+      expect(e.send_email).toEqual([{ name: "WELCOME_EMAIL" }]);
+      // The sender is provisioning's value.
+      expect(e.vars.WELCOME_FROM).toBe(provisioning.env[env].vars.WELCOME_FROM);
       for (const k of [
-        "services",
         "r2_buckets",
         "durable_objects",
         "queues",
@@ -111,7 +156,11 @@ describe("wrangler.jsonc", () => {
 describe("migrations", () => {
   it("are additive only: no DROP, no RENAME, no DELETE", () => {
     const files = readdirSync(join(app, "migrations")).sort();
-    expect(files).toEqual(["0001_init.sql", "0002_upstream_oauth.sql"]);
+    expect(files).toEqual([
+      "0001_init.sql",
+      "0002_upstream_oauth.sql",
+      "0003_hosted_signin.sql",
+    ]);
     for (const f of files) {
       const sql = readFileSync(join(app, "migrations", f), "utf8").replace(
         /--[^\n]*/g,
@@ -135,7 +184,27 @@ describe("HTML only from the consent template", () => {
     const src = readFileSync(join(app, "src", "consent.ts"), "utf8");
     expect(src).not.toMatch(/<link\b|<img\b|<iframe\b|@import|url\(/i);
     expect(src).not.toMatch(/\bsrc=/i);
+    // The one dynamic link: "Create a workspace" to the sign-up page.
     for (const m of src.matchAll(/\b(?:href|action)="([^"]*)"/g))
-      expect(m[1]).toMatch(/^(#|\/oauth\/authorize$)/);
+      expect(m[1]).toMatch(
+        /^(#|\/oauth\/authorize$|\$\{esc\(v\.signupUrl\)\}$)/,
+      );
+  });
+});
+
+describe("the broker identity", () => {
+  it("the gateway's principal is an install-shaped id", () => {
+    expect(GATEWAY_PRINCIPAL_ID).toBe("i0000gateway");
+    expect(GATEWAY_PRINCIPAL_ID).toMatch(/^i[a-z0-9]{11}$/);
+  });
+
+  it("BROKER_GOOGLE_CLIENT_ID equals the one provisioning's sign-in verifies against", () => {
+    const src = readFileSync(
+      join(app, "../provisioning/src/auth/google.ts"),
+      "utf8",
+    );
+    const ids = (k: string) => new RegExp(`${k}:\\s*"([^"]+)"`).exec(src)?.[1];
+    expect(BROKER_GOOGLE_CLIENT_ID.staging).toBe(ids("staging"));
+    expect(BROKER_GOOGLE_CLIENT_ID.prod).toBe(ids("prod"));
   });
 });

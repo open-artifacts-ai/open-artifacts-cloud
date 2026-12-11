@@ -11,6 +11,8 @@
     "typecheck": "pnpm --filter @oa/provision build && tsc --noEmit"
   },
   "dependencies": {
+    "@oa/auth-core": "workspace:*",
+    "@oa/broker-core": "workspace:*",
     "@oa/provision": "workspace:*"
   },
   "devDependencies": {

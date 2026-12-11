@@ -552,6 +552,12 @@ importers:
 
   apps/mcp-gateway:
     dependencies:
+      '@oa/auth-core':
+        specifier: workspace:*
+        version: link:../../packages/auth-core
+      '@oa/broker-core':
+        specifier: workspace:*
+        version: link:../../packages/broker-core
       '@oa/provision':
         specifier: workspace:*
         version: link:../../packages/provision

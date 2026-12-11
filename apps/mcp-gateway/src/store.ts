@@ -2,7 +2,16 @@
 // opaque and high-entropy; only their SHA-256 is stored. Every token is bound
 // to one grant: (grantId, userId, authorized workspaces, default workspace).
 
-import { open, randomId, randomToken, seal, sha256Hex } from "./crypto.js";
+import {
+  deriveMacKey,
+  importTokenKey,
+  mac,
+  open,
+  randomId,
+  randomToken,
+  seal,
+  sha256Hex,
+} from "./crypto.js";
 
 export const ACCESS_TTL_S = 3600;
 export const REFRESH_TTL_S = 30 * 24 * 3600;
@@ -52,6 +61,16 @@ export interface Grant {
   userId: string;
   defaultWorkspaceId: string;
   workspaces: Workspace[];
+  /** grants.created_at (ms): the issuedAt a hosted install is told. */
+  createdAt: number;
+}
+
+/** How a hosted user proved the address; stored per grant, sent to the install on each call. */
+export interface HostedProof {
+  method: "google" | "email";
+  /** Google subject; non-null iff method is google. */
+  sub: string | null;
+  hd: string | null;
 }
 
 const now = () => Date.now();
@@ -137,6 +156,8 @@ export async function createGrant(
     userId: string;
     workspaces: WorkspaceInput[];
     defaultWorkspaceId: string;
+    /** Set for a grant whose user signed in through the hosted flow. */
+    hosted?: HostedProof | null;
   },
   key?: CryptoKey,
 ): Promise<string> {
@@ -146,13 +167,22 @@ export async function createGrant(
   if (!ids.has(g.defaultWorkspaceId))
     throw new Error("default workspace is not authorized");
   const id = randomId("oagw_g_");
+  const createdAt = now();
   const stmts = [
     db
       .prepare(
         "INSERT INTO grants (id, client_id, user_id, default_workspace_id, created_at) VALUES (?, ?, ?, ?, ?)",
       )
-      .bind(id, g.clientId, g.userId, g.defaultWorkspaceId, now()),
+      .bind(id, g.clientId, g.userId, g.defaultWorkspaceId, createdAt),
   ];
+  if (g.hosted)
+    stmts.push(
+      db
+        .prepare(
+          "INSERT INTO hosted_grants (grant_id, method, google_sub, google_hd, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id, g.hosted.method, g.hosted.sub, g.hosted.hd, createdAt),
+    );
   for (const w of g.workspaces) {
     if ((w.kind === "hosted") !== (w.installId !== null))
       throw new Error("hosted workspaces, and only they, have an install id");
@@ -213,7 +243,7 @@ async function loadGrant(
 ): Promise<Grant | null> {
   const g = await db
     .prepare(
-      "SELECT id, client_id, user_id, default_workspace_id FROM grants WHERE id = ? AND revoked_at IS NULL",
+      "SELECT id, client_id, user_id, default_workspace_id, created_at FROM grants WHERE id = ? AND revoked_at IS NULL",
     )
     .bind(grantId)
     .first<{
@@ -221,6 +251,7 @@ async function loadGrant(
       client_id: string;
       user_id: string;
       default_workspace_id: string;
+      created_at: number;
     }>();
   if (!g) return null;
   const ws = await db
@@ -240,6 +271,7 @@ async function loadGrant(
     clientId: g.client_id,
     userId: g.user_id,
     defaultWorkspaceId: g.default_workspace_id,
+    createdAt: g.created_at,
     workspaces: ws.results.map((w) => ({
       id: w.workspace_id,
       kind: w.kind,
@@ -470,4 +502,83 @@ export async function authenticate(
     .bind(await sha256Hex(accessToken), now())
     .first<{ grant_id: string }>();
   return r ? loadGrant(db, r.grant_id) : null;
+}
+
+// --- Hosted users ------------------------------------------------------------
+
+const userAad = (userId: string) => `oagw:user:${userId}`;
+
+/** The key an address is found by again: a MAC, never the address. */
+export async function emailKey(
+  tokenKey: string | undefined,
+  normalized: string,
+): Promise<string> {
+  return mac(await deriveMacKey(tokenKey, "user-email"), normalized);
+}
+
+/**
+ * The stable gateway user id of a verified address (contract D5): minted on
+ * the first verified sign-in, the same id for the same address afterwards, on
+ * any client. The address is stored sealed, bound to its row.
+ */
+export async function upsertGatewayUser(
+  db: D1Database,
+  tokenKey: string | undefined,
+  normalized: string,
+  at: number,
+): Promise<string> {
+  const key = await importTokenKey(tokenKey);
+  const emailKeyValue = await emailKey(tokenKey, normalized);
+  const candidate = randomId("oagw_u_");
+  const row = await db
+    .prepare(
+      "INSERT INTO gateway_users (id, email_key, email_sealed, created_at, last_signin_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (email_key) DO UPDATE SET last_signin_at = excluded.last_signin_at RETURNING id",
+    )
+    .bind(
+      candidate,
+      emailKeyValue,
+      await seal(key, normalized, userAad(candidate)),
+      at,
+      at,
+    )
+    .first<{ id: string }>();
+  if (!row) throw new Error("gateway user was not recorded");
+  return row.id;
+}
+
+export interface HostedIdentity extends HostedProof {
+  email: string;
+}
+
+/** Who a hosted grant's user is, for the install: null when any part is missing or will not open. */
+export async function hostedIdentity(
+  db: D1Database,
+  tokenKey: string | undefined,
+  grant: Pick<Grant, "id" | "userId">,
+): Promise<HostedIdentity | null> {
+  const u = await db
+    .prepare("SELECT email_sealed FROM gateway_users WHERE id = ?")
+    .bind(grant.userId)
+    .first<{ email_sealed: string }>();
+  const h = await db
+    .prepare(
+      "SELECT method, google_sub, google_hd FROM hosted_grants WHERE grant_id = ?",
+    )
+    .bind(grant.id)
+    .first<{
+      method: "google" | "email";
+      google_sub: string | null;
+      google_hd: string | null;
+    }>();
+  if (!u || !h) return null;
+  try {
+    const email = await open(
+      await importTokenKey(tokenKey),
+      u.email_sealed,
+      userAad(grant.userId),
+    );
+    return { email, method: h.method, sub: h.google_sub, hd: h.google_hd };
+  } catch {
+    return null;
+  }
 }

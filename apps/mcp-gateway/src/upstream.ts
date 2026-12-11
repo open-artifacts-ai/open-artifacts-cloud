@@ -5,18 +5,70 @@
 // token. Never forwards the gateway's own bearer token or cookies, and never
 // lets an upstream's cookies or auth challenge reach the client.
 
+import type { verifyGoogleIdTokenAnyDomain } from "@oa/auth-core";
+import {
+  type BillingGateProps,
+  billingProps,
+} from "@oa/broker-core/billing-gate";
+import { type BrokerGateProps, brokerProps } from "@oa/broker-core/gate";
 import { isInstallId, names } from "@oa/provision/names";
 import { importTokenKey } from "./crypto.js";
 import type { Env } from "./env.js";
+import { readBody } from "./http.js";
 import { type GuardOptions, guardedFetch, SsrfError } from "./ssrf.js";
-import { type Grant, upstreamAccessToken, type Workspace } from "./store.js";
+import {
+  type Grant,
+  hostedIdentity,
+  upstreamAccessToken,
+  type Workspace,
+} from "./store.js";
 
-/** Injected I/O for custom upstreams (tests pass fakes; production uses fetch and DoH). */
-export type Deps = GuardOptions;
+/** What ctx.exports holds for this Worker's own gate exports (dispatch's GateExports). */
+export interface GateExports {
+  BrokerGate: (o: { props: BrokerGateProps }) => Fetcher;
+  BillingGate: (o: { props: BillingGateProps }) => Fetcher;
+}
 
-/** What a hosted install receives in ctx.props for a gateway call. */
+/**
+ * Injected I/O (tests pass fakes; production uses fetch and DoH): the SSRF
+ * guard's options for custom upstreams, plus the gateway's own gates, clock,
+ * waitUntil and Google key set.
+ */
+export type Deps = GuardOptions & {
+  /** ctx.exports: the gates a hosted install reaches the brokers and billing through. */
+  gates?: GateExports;
+  /** Epoch ms; tests pin it. */
+  now?: () => number;
+  /** ctx.waitUntil: work that must not delay a response (sign-in code emails). */
+  waitUntil?: (p: Promise<unknown>) => void;
+  /** Google's key set for the ID token check (tests pass a local one). */
+  jwks?: Parameters<typeof verifyGoogleIdTokenAnyDomain>[0]["jwks"];
+};
+
+/**
+ * What a hosted install receives in ctx.props for a gateway call (contract
+ * 1.1, version 1), next to the broker and billing props. Never LOGIN.
+ */
 export interface GatewayProps {
-  mcpGateway: { grantId: string; userId: string; workspaceId: string };
+  mcpGateway: {
+    v: 1;
+    grantId: string;
+    userId: string;
+    /** "hosted:" + installId. */
+    workspaceId: string;
+    /** Verified, normalized. */
+    email: string;
+    /** grants.created_at (ms), never the clock. */
+    issuedAt: number;
+    method: "google" | "email";
+    /** Google subject; non-null iff method is google. */
+    sub: string | null;
+    /** Google hd claim, or null (always null for the email method). */
+    hd: string | null;
+  };
+  AUTH_BROKER?: Fetcher;
+  DIRECTORY_BROKER?: Fetcher;
+  BILLING?: Fetcher;
 }
 
 export class GatewayError extends Error {
@@ -66,15 +118,17 @@ const SERVING = new Set(["active", "upgrading"]);
 async function hostedTarget(
   env: Env,
   ws: Workspace,
-): Promise<{ script: string; url: string }> {
+): Promise<{ script: string; url: string; appHost: string }> {
   if (!ws.installId || !isInstallId(ws.installId))
     throw new GatewayError(
       403,
       "workspace_unavailable",
       "workspace is not available",
     );
+  // The install must be serving now: live state, routed, not suspended or
+  // deleted. A workspace the index still lists but that stopped serving is gone.
   const row = await env.PLATFORM_DB.prepare(
-    "SELECT state, app_host FROM installs WHERE id = ?",
+    "SELECT i.state, i.app_host FROM installs i JOIN install_lifecycle l ON l.install_id = i.id WHERE i.id = ? AND l.serving_mode = 'serving' AND l.suspended_at IS NULL AND l.deleted_at IS NULL",
   )
     .bind(ws.installId)
     .first<{ state: string; app_host: string }>();
@@ -87,7 +141,20 @@ async function hostedTarget(
   return {
     script: names(ws.installId, env.OA_ENV).script,
     url: `https://${row.app_host}/mcp`,
+    appHost: row.app_host,
   };
+}
+
+/** The install's own refusal of a gateway identity, read from its small JSON body. */
+async function installError(res: Response): Promise<string | null> {
+  try {
+    const text = await readBody(res.clone(), 2048);
+    if (text === null) return null;
+    const j = JSON.parse(text) as { error?: unknown };
+    return typeof j.error === "string" ? j.error : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -104,12 +171,34 @@ export async function forward(
   let res: Response;
   if (ws.kind === "hosted") {
     const t = await hostedTarget(env, ws);
+    const who = await hostedIdentity(
+      env.GATEWAY_DB,
+      env.GATEWAY_TOKEN_KEY,
+      grant,
+    );
+    if (!who)
+      throw new GatewayError(
+        401,
+        "identity_unavailable",
+        "your sign-in is no longer available; connect again",
+      );
+    const installId = ws.installId as string;
+    const gates = deps.gates;
     const props: GatewayProps = {
       mcpGateway: {
+        v: 1,
         grantId: grant.id,
         userId: grant.userId,
         workspaceId: ws.id,
+        email: who.email,
+        issuedAt: grant.createdAt,
+        method: who.method,
+        sub: who.sub,
+        hd: who.hd,
       },
+      // The same plan limits and billing as on the dispatch path (D9).
+      ...(gates ? brokerProps(gates, installId) : {}),
+      ...(gates ? billingProps(gates, installId, t.appHost, env) : {}),
     };
     try {
       res = await env.DISPATCHER.get(t.script, { props }).fetch(
@@ -163,6 +252,31 @@ export async function forward(
         502,
         "upstream_unavailable",
         "workspace is unavailable",
+      );
+    }
+  }
+  if (ws.kind === "hosted") {
+    // The install's own, named refusals of a gateway call.
+    if (
+      res.status === 401 &&
+      (await installError(res)) === "gateway_identity_refused"
+    ) {
+      await res.body?.cancel();
+      throw new GatewayError(
+        403,
+        "workspace_access_refused",
+        "this workspace did not accept your sign-in",
+      );
+    }
+    if (
+      res.status === 503 &&
+      (await installError(res)) === "gateway_gates_missing"
+    ) {
+      await res.body?.cancel();
+      throw new GatewayError(
+        503,
+        "workspace_unavailable",
+        "workspace is not available",
       );
     }
   }

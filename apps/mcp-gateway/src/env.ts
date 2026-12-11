@@ -1,5 +1,20 @@
 import type { Env as OaEnv } from "@oa/provision/names";
 
+/** One workspace the membership index lists for a person (provisioning's MemberLookup). */
+export interface MemberHit {
+  installId: string;
+  role: string;
+  slug: string;
+  appHost: string;
+  /** Sign-in methods the install offers: a subset of ["google", "email"]. */
+  methods: string[];
+}
+
+/** The RPC surface of provisioning's MemberLookup entrypoint (read only). */
+export interface MemberLookupRpc {
+  lookup(h1: string): Promise<MemberHit[]>;
+}
+
 export interface Env {
   OA_ENV: OaEnv;
   /** This gateway's public origin, e.g. https://mcp.open-artifacts.app. */
@@ -18,4 +33,29 @@ export interface Env {
   RL_GW_TOKEN?: RateLimit;
   /** Per-grant limit on /mcp. */
   RL_GW_MCP?: RateLimit;
+
+  // --- Hosted sign-in (Slice 3). All optional: without them the gateway
+  // serves only the custom-URL consent it had before. ---------------------
+  /** The env's app domain; the broker is at auth.<APP_DOMAIN>. */
+  APP_DOMAIN?: string;
+  /** The sender of sign-in code emails (the WELCOME_FROM of provisioning). */
+  WELCOME_FROM?: string;
+  /** Worker secret: the gateway's Ed25519 PKCS#8 key at the auth broker (principal i0000gateway). */
+  GATEWAY_BROKER_KEY?: string;
+  /** Worker secret: the per-env key every install hashes member addresses with. */
+  MEMBER_HASH_KEY?: string;
+  /** Service binding: provisioning's MemberLookup entrypoint. */
+  MEMBERS?: MemberLookupRpc;
+  /** The auth broker, for the Google redeem. */
+  AUTH_BROKER?: Fetcher;
+  /** Only so BrokerGate can hand it to an install. */
+  DIRECTORY_BROKER?: Fetcher;
+  AUTH_BROKER_ORIGIN?: string;
+  DIRECTORY_BROKER_ORIGIN?: string;
+  /** Only so BillingGate can hand it to an install. */
+  BILLING?: Fetcher;
+  /** send_email binding (no fixed destination) for sign-in codes. */
+  WELCOME_EMAIL?: SendEmail;
+  /** Per-IP limit on starting a hosted sign-in. */
+  RL_GW_SIGNIN?: RateLimit;
 }

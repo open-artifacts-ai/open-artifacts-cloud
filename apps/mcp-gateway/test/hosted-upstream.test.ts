@@ -1,0 +1,214 @@
+// What a hosted install is told on every gateway call (cloud #849 Slice 3,
+// contract 1.1 and 4): the person's identity as props v1, next to the broker
+// and billing gates; and what the gateway does with the install's refusals.
+
+import { env as testEnv } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { GateExports } from "../src/upstream.js";
+import {
+  call,
+  fakeDispatcher,
+  hosted,
+  makeEnv,
+  mcpPost,
+  resetDbs,
+  seedInstall,
+  tokensFor,
+} from "./helpers.js";
+
+const platform = (testEnv as unknown as { PLATFORM_DB: D1Database })
+  .PLATFORM_DB;
+const gateway = (testEnv as unknown as { GATEWAY_DB: D1Database }).GATEWAY_DB;
+const ID = "iaaaaaaaaaa1";
+const LIST = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+
+beforeEach(async () => {
+  await resetDbs();
+  await seedInstall(ID, "acme");
+});
+
+/** Gates that say whom they were built for. */
+const gates: GateExports = {
+  BrokerGate: ({ props }) =>
+    ({ gate: "broker", ...props }) as unknown as Fetcher,
+  BillingGate: ({ props }) =>
+    ({ gate: "billing", ...props }) as unknown as Fetcher,
+};
+
+const ok = () =>
+  Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+
+describe("props v1 for a hosted install", () => {
+  it("carries the verified identity, how it was proved, and issuedAt from the grant", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns, BILLING: {} as Fetcher });
+    const t = await tokensFor(env, [hosted(ID, "acme")], undefined, {
+      email: "ada@example.com",
+      method: "google",
+      sub: "google-sub-1",
+      hd: "example.com",
+    });
+    const res = await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(res.status).toBe(200);
+    const g = await gateway
+      .prepare("SELECT id, user_id, created_at FROM grants")
+      .first<{ id: string; user_id: string; created_at: number }>();
+    expect(d.calls[0]?.props.mcpGateway).toEqual({
+      v: 1,
+      grantId: g?.id,
+      userId: g?.user_id,
+      workspaceId: `hosted:${ID}`,
+      email: "ada@example.com",
+      // The grant's own clock, never the time of the call.
+      issuedAt: g?.created_at,
+      method: "google",
+      sub: "google-sub-1",
+      hd: "example.com",
+    });
+  });
+
+  it("an email sign-in sends no Google subject or hd", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await call(env, mcpPost(t.access_token, LIST));
+    expect(d.calls[0]?.props.mcpGateway).toMatchObject({
+      method: "email",
+      sub: null,
+      hd: null,
+    });
+  });
+
+  it("is the same on every call: issuedAt does not move", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await call(env, mcpPost(t.access_token, LIST));
+    await call(env, mcpPost(t.access_token, LIST));
+    expect(d.calls[1]?.props.mcpGateway.issuedAt).toBe(
+      d.calls[0]?.props.mcpGateway.issuedAt,
+    );
+  });
+
+  it("hands the install its broker and billing gates, and never LOGIN", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns, BILLING: {} as Fetcher });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await call(env, mcpPost(t.access_token, LIST), { gates });
+    const p = d.calls[0]?.props as unknown as Record<string, unknown>;
+    expect(p.AUTH_BROKER).toEqual({
+      gate: "broker",
+      installId: ID,
+      kind: "auth",
+    });
+    expect(p.DIRECTORY_BROKER).toEqual({
+      gate: "broker",
+      installId: ID,
+      kind: "directory",
+    });
+    expect(p.BILLING).toEqual({
+      gate: "billing",
+      installId: ID,
+      appHost: "acme.open-artifacts-staging.app",
+    });
+    expect(Object.keys(p).sort()).toEqual(
+      ["AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "mcpGateway"].sort(),
+    );
+  });
+
+  it("sends no BILLING when the gateway has none bound (the install then refuses)", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(d.calls[0]?.props).not.toHaveProperty("BILLING");
+  });
+});
+
+describe("what stops a hosted call at the gateway", () => {
+  const rpcMessage = async (res: Response) =>
+    ((await res.json()) as { error: { message: string } }).error.message;
+
+  it("an install that is suspended, paused or deleting is 403 workspace_unavailable", async () => {
+    for (const sql of [
+      "UPDATE install_lifecycle SET suspended_at = 5",
+      "UPDATE install_lifecycle SET serving_mode = 'paused'",
+      "UPDATE install_lifecycle SET deleted_at = 5, purge_at = 9",
+    ]) {
+      await resetDbs();
+      await seedInstall(ID, "acme");
+      const d = fakeDispatcher(ok);
+      const env = makeEnv({ DISPATCHER: d.ns });
+      const t = await tokensFor(env, [hosted(ID, "acme")]);
+      await platform.prepare(sql).run();
+      const res = await call(env, mcpPost(t.access_token, LIST));
+      expect(res.status, sql).toBe(403);
+      expect(d.calls, sql).toHaveLength(0);
+    }
+  });
+
+  it("an install with no lifecycle row is not served", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await platform.prepare("DELETE FROM install_lifecycle").run();
+    const res = await call(env, mcpPost(t.access_token, LIST));
+    expect(res.status).toBe(403);
+    expect(d.calls).toHaveLength(0);
+  });
+
+  it("a grant whose user is gone is 401 and the install is never called", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await gateway.prepare("DELETE FROM gateway_users").run();
+    const res = await call(env, mcpPost(t.access_token, LIST));
+    expect(res.status).toBe(401);
+    expect(await rpcMessage(res)).toContain("connect again");
+    expect(d.calls).toHaveLength(0);
+  });
+
+  it("a grant with no proof row is 401 too", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    await gateway.prepare("DELETE FROM hosted_grants").run();
+    expect((await call(env, mcpPost(t.access_token, LIST))).status).toBe(401);
+  });
+
+  it("the install refusing the identity is 403, and its words do not reach the client", async () => {
+    const d = fakeDispatcher(() =>
+      Response.json(
+        { error: "gateway_identity_refused", reason: "policy:tenant" },
+        { status: 401, headers: { "www-authenticate": "Bearer realm=x" } },
+      ),
+    );
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    const res = await call(env, mcpPost(t.access_token, LIST));
+    expect(res.status).toBe(403);
+    const text = JSON.stringify(await res.json());
+    expect(text).toContain("did not accept your sign-in");
+    expect(text).not.toContain("policy:tenant");
+    expect(res.headers.get("www-authenticate")).toBeNull();
+  });
+
+  it("an install without its gates is 503 workspace_unavailable", async () => {
+    const d = fakeDispatcher(() =>
+      Response.json({ error: "gateway_gates_missing" }, { status: 503 }),
+    );
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    const res = await call(env, mcpPost(t.access_token, LIST));
+    expect(res.status).toBe(503);
+    expect(await rpcMessage(res)).toBe("workspace is not available");
+  });
+
+  it("any other 401 from the install is still 502 upstream_unauthorized", async () => {
+    const d = fakeDispatcher(() => new Response("nope", { status: 401 }));
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+    const res = await call(env, mcpPost(t.access_token, LIST));
+    expect(res.status).toBe(502);
+  });
+});

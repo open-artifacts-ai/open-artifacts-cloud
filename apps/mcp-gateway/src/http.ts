@@ -52,7 +52,7 @@ export const tooMany = () =>
  * (chunked) as soon as it passes `max`.
  */
 export async function readBody(
-  req: Request,
+  req: Pick<Request, "headers" | "body">,
   max: number,
 ): Promise<string | null> {
   const len = Number(req.headers.get("content-length") ?? "0");

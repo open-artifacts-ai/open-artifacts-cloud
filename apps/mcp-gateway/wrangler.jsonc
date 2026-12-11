@@ -10,7 +10,13 @@
 // wired by the gated ops step (Slice 3), never from this file. GATEWAY_ORIGIN
 // is the one place the public host is named, so a rebrand is config + DNS.
 // GATEWAY_TOKEN_KEY (base64 of 32 bytes, AES-256-GCM for custom-domain
-// upstream tokens) is a Worker secret, never a var here.
+// upstream tokens), GATEWAY_BROKER_KEY (this gateway's Ed25519 key at the auth
+// broker, principal i0000gateway) and MEMBER_HASH_KEY (the per-env key every
+// install hashes member addresses with) are Worker secrets, never vars here.
+// Hosted sign-in (Slice 3): the auth broker for Google, MemberLookup on
+// provisioning for the membership index, BILLING and the directory broker only
+// so the BrokerGate and BillingGate exports can hand them to an install, and
+// WELCOME_EMAIL (no fixed destination) for sign-in codes.
 // Each env's GATEWAY_DB and PLATFORM_DB ids have their own placeholders,
 // filled at deploy. Observability stays off: Workers Logs would record full
 // URLs (authorization codes); the Worker logs fixed categories only.
@@ -27,8 +33,24 @@
       "preview_urls": false,
       "vars": {
         "OA_ENV": "staging",
-        "GATEWAY_ORIGIN": "https://mcp.open-artifacts-staging.app"
+        "GATEWAY_ORIGIN": "https://mcp.open-artifacts-staging.app",
+        "APP_DOMAIN": "open-artifacts-staging.app",
+        "AUTH_BROKER_ORIGIN": "https://auth.open-artifacts-staging.app",
+        "DIRECTORY_BROKER_ORIGIN": "https://directory.open-artifacts-staging.app",
+        // The sender of sign-in code emails: provisioning's value.
+        "WELCOME_FROM": "{{WELCOME_FROM_STAGING}}"
       },
+      "services": [
+        { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
+        { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
+        { "binding": "BILLING", "service": "oa-s-billing" },
+        {
+          "binding": "MEMBERS",
+          "service": "oa-s-provisioning",
+          "entrypoint": "MemberLookup"
+        }
+      ],
+      "send_email": [{ "name": "WELCOME_EMAIL" }],
       "observability": { "enabled": false },
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-staging" }
@@ -64,6 +86,11 @@
           "name": "RL_GW_MCP",
           "namespace_id": "1163",
           "simple": { "limit": 600, "period": 60 }
+        },
+        {
+          "name": "RL_GW_SIGNIN",
+          "namespace_id": "1164",
+          "simple": { "limit": 20, "period": 60 }
         }
       ]
     },
@@ -74,8 +101,24 @@
       "preview_urls": false,
       "vars": {
         "OA_ENV": "prod",
-        "GATEWAY_ORIGIN": "https://mcp.open-artifacts.app"
+        "GATEWAY_ORIGIN": "https://mcp.open-artifacts.app",
+        "APP_DOMAIN": "open-artifacts.app",
+        "AUTH_BROKER_ORIGIN": "https://auth.open-artifacts.app",
+        "DIRECTORY_BROKER_ORIGIN": "https://directory.open-artifacts.app",
+        // The sender of sign-in code emails: provisioning's value.
+        "WELCOME_FROM": "{{WELCOME_FROM_PROD}}"
       },
+      "services": [
+        { "binding": "AUTH_BROKER", "service": "oa-p-auth-broker" },
+        { "binding": "DIRECTORY_BROKER", "service": "oa-p-directory-broker" },
+        { "binding": "BILLING", "service": "oa-p-billing" },
+        {
+          "binding": "MEMBERS",
+          "service": "oa-p-provisioning",
+          "entrypoint": "MemberLookup"
+        }
+      ],
+      "send_email": [{ "name": "WELCOME_EMAIL" }],
       "observability": { "enabled": false },
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-prod" }
@@ -107,6 +150,11 @@
           "name": "RL_GW_MCP",
           "namespace_id": "1173",
           "simple": { "limit": 600, "period": 60 }
+        },
+        {
+          "name": "RL_GW_SIGNIN",
+          "namespace_id": "1174",
+          "simple": { "limit": 20, "period": 60 }
         }
       ]
     }
