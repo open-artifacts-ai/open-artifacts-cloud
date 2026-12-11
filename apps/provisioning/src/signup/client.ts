@@ -9,7 +9,7 @@ export const CLIENT_JS = String.raw`(function () {
   var S = {
     cfg: null, me: null, signup: null, view: "loading",
     slug: "", avail: null, availSlug: "", seq: 0,
-    gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "address", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null
+    gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "address", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
   };
   // How long the ready view waits before it shows "Open your instance" as a
   // fallback, when the automatic hand-off has not left the page.
@@ -33,10 +33,11 @@ export const CLIENT_JS = String.raw`(function () {
     return el;
   }
 
-  function api(method, path, body) {
+  function api(method, path, body, extra) {
     var headers = { accept: "application/json" };
     if (body) headers["content-type"] = "application/json";
     if (method !== "GET" && S.me && S.me.csrf) headers["x-csrf-token"] = S.me.csrf;
+    if (extra) { for (var k in extra) headers[k] = extra[k]; }
     return fetch(path, {
       method: method, headers: headers, credentials: "same-origin",
       body: body ? JSON.stringify(body) : undefined
@@ -479,7 +480,7 @@ export const CLIENT_JS = String.raw`(function () {
     if (!canCreate()) return;
     S.busy = true; S.err = ""; paintCreate();
     var slug = S.slug;
-    api("POST", "/api/v1/installs", { requestId: rid(), slug: slug, turnstile: S.token }).then(function (r) {
+    api("POST", "/api/v1/installs", { requestId: rid(), slug: slug, turnstile: S.token }, S.inviteCode ? { "x-oa-invite-code": S.inviteCode } : null).then(function (r) {
       S.busy = false;
       if (r.status === 202 || r.status === 200 || r.status === 201) {
         S.signup = { stage: "queued", slug: slug, host: host(slug) };
@@ -514,7 +515,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   function signOut() {
     return api("POST", "/auth/logout").then(function () {
-      S.me = null; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "address"; S.gate = null; S.note = ""; S.joinErr = ""; route();
+      S.me = null; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "address"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
     });
   }
   function startOver() {
@@ -776,17 +777,20 @@ export const CLIENT_JS = String.raw`(function () {
       S.view = "setup";
       if (S.signup.stage !== "ready" && S.signup.stage !== "failed") startPoll();
     } else if (!S.cfg.open) S.view = "closed";
-    else if (S.me && S.gate === "waitlist") S.view = "join";
-    else if (S.me && S.gate === "waitlisted") S.view = "listed";
+    else if (S.me && S.gate === "waitlist" && !S.inviteCode) S.view = "join";
+    else if (S.me && S.gate === "waitlisted" && !S.inviteCode) S.view = "listed";
     else S.view = S.me && S.step !== "signin" ? "address" : "signin";
     render();
   }
 
   function boot() {
     var q = new URLSearchParams(window.location.search);
+    var inv = q.get("invite");
+    if (inv) { S.inviteCode = inv; try { sessionStorage.setItem("oa_invite", inv); } catch (e) {} }
+    else { try { var stored = sessionStorage.getItem("oa_invite"); if (stored) S.inviteCode = stored; } catch (e) {} }
     var e = q.get("error");
     if (e && NOTICES[e]) S.notice = NOTICES[e];
-    if (e) window.history.replaceState(null, "", "/");
+    if (e) window.history.replaceState(null, "", S.inviteCode ? "/?invite=" + encodeURIComponent(S.inviteCode) : "/");
     fetch("/api/v1/config", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (cfg) {
       S.cfg = cfg;
       return api("GET", "/api/v1/me");

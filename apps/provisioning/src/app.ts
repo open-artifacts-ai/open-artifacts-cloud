@@ -46,6 +46,11 @@ import {
   signupStatic,
   signupStatus,
 } from "./signup/index.js";
+import {
+  INVITE_PATH_RE,
+  inviteLanding,
+  validateInvitePublic,
+} from "./signup/invite-landing.js";
 import { joinWaitlist } from "./signup/waitlist.js";
 
 // The HTTP adapter (design v7 4.2 check order): host policy -> pre-authn IP
@@ -143,6 +148,23 @@ async function route(
   // The sign-up host: its page, its sign-in and two small reads, then the
   // three contract routes in SIGNUP_ROUTES (no admin SPA, no other route).
   if (host === "signup") {
+    // Invite landing (/i/:code or /invite/:code, #862 slice 2): a public
+    // server-rendered page, before signupStatic so its own CSP applies.
+    if (req.method === "GET") {
+      const inv = INVITE_PATH_RE.exec(path);
+      if (inv) return guard(() => inviteLanding(env, inv[1] as string));
+    }
+    // Public invite validation (#862 slice 2): rate-limited by IP, no session.
+    const VALIDATE_RE =
+      /^\/api\/v1\/referrals\/validate\/([A-Za-z0-9][A-Za-z0-9_-]{1,80})$/;
+    if (req.method === "GET") {
+      const vm = VALIDATE_RE.exec(path);
+      if (vm) {
+        const rl = await limit(env, "pre_ip", ipKey);
+        if (rl) return refuse(env, "pre", rl.code, req);
+        return guard(() => validateInvitePublic(env, vm[1] as string));
+      }
+    }
     const page = signupStatic(req, path);
     if (page) return page;
     if (req.method === "GET" && path === "/api/v1/config")
@@ -238,7 +260,14 @@ async function apiRoute(
       p,
       route,
       { params, query: Object.fromEntries(url.searchParams), body },
-      { kind: "http", client: { ip: clientIp(req), host: url.hostname } },
+      {
+        kind: "http",
+        client: {
+          ip: clientIp(req),
+          host: url.hostname,
+          inviteCode: req.headers.get("x-oa-invite-code") || undefined,
+        },
+      },
     );
     return new Response(r.body === null ? null : JSON.stringify(r.body), {
       status: r.status,

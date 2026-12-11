@@ -121,6 +121,7 @@ export function signupConfig(env: Env): Response {
       billing: !!env.BILLING,
       docsUrl: "https://open-artifacts.com",
       githubUrl: "https://github.com/open-artifacts-ai/open-artifacts",
+      referralInvites: env.REFERRAL_INVITES === "1",
     },
     200,
     { "cache-control": "no-store" },

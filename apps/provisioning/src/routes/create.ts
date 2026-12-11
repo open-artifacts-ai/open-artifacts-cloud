@@ -32,6 +32,7 @@ import { checkTurnstile } from "../signup/turnstile.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
 import { releaseDeletedSignupSlug, slugState } from "./reads.js";
+import { claimInvite } from "./referrals.js";
 import { claimAccount, resolveRelease } from "./writes.js";
 
 // R4 POST /installs (3.3, 3.6, 4.2, 7). One D1 batch writes the job, the
@@ -94,20 +95,43 @@ async function selfServePolicy(
   a: HandlerArgs,
   p: Principal & PrincipalFacts,
   body: Body,
-): Promise<{ hd: string | null; email: string }> {
+): Promise<{ hd: string | null; email: string; inviteClaimed: boolean }> {
   const { env, surface } = a;
   const testUser = isTestUser(p, env);
   const admitted = await admission(env, p);
   if (admitted === "closed") throw new ApiError("signups_closed");
-  // `invite` mode (#2096): not on the allow list. The contract's codes are
-  // public, so this is a 403 forbidden whose details.reason says why; the
-  // sign-up page sends the person to the waitlist.
-  if (admitted === "not_invited")
-    throw new ApiError(
-      "forbidden",
-      "Open Artifacts is in private beta. Join the waitlist.",
-      { reason: "not_invited" },
-    );
+  // `invite` mode (#2096): not on the allow list. With a valid referral
+  // invite code (#862), skip the waitlist and claim the invite atomically.
+  let inviteClaimed = false;
+  if (admitted === "not_invited") {
+    const inviteCode =
+      surface.kind === "http" ? (surface.client.inviteCode ?? "") : "";
+    if (env.REFERRAL_INVITES === "1" && inviteCode) {
+      if (!p.sub || !p.email) throw new ApiError("forbidden");
+      const claim = await claimInvite(
+        env.PLATFORM_DB,
+        {
+          code: inviteCode,
+          inviteeSub: p.sub,
+          inviteeEmail: p.email,
+        },
+        Date.now(),
+      );
+      if (!claim.ok)
+        throw new ApiError(
+          "forbidden",
+          "Open Artifacts is in private beta. Join the waitlist.",
+          { reason: "not_invited" },
+        );
+      inviteClaimed = true;
+    } else {
+      throw new ApiError(
+        "forbidden",
+        "Open Artifacts is in private beta. Join the waitlist.",
+        { reason: "not_invited" },
+      );
+    }
+  }
   // Self-serve is HTTP only: /mcp answers a user 401 before this (4.2).
   if (surface.kind !== "http") throw new ApiError("forbidden");
   if (body.turnstile === undefined) throw new ApiError("turnstile_failed");
@@ -129,7 +153,7 @@ async function selfServePolicy(
       "Sign up with a Gmail address or a Google Workspace account.",
     );
   if (await liveClaim(env, p.sub)) throw new ApiError("signup_limit");
-  return { hd: p.hd ?? null, email: p.email };
+  return { hd: p.hd ?? null, email: p.email, inviteClaimed };
 }
 
 export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
