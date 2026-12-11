@@ -27,6 +27,7 @@ import {
   createClient,
   createGrant,
   getClient,
+  type HostedProof,
   issueCode,
   issueTokens,
   redeemCode,
@@ -504,6 +505,8 @@ export interface Consent {
   userId: string;
   workspaces: WorkspaceInput[];
   defaultWorkspaceId: string;
+  /** Set when the user signed in through the hosted flow (Slice 3). */
+  hosted?: HostedProof | null;
 }
 
 /**

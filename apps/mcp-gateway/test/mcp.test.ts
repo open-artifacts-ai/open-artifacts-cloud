@@ -124,9 +124,15 @@ describe("one authorized workspace: transparent passthrough", () => {
     expect(d.calls[0].headers.get("authorization")).toBeNull();
     expect(d.calls[0].props).toEqual({
       mcpGateway: {
+        v: 1,
         grantId: expect.stringMatching(/^oagw_g_/),
         userId: "user-1",
-        workspaceId: "iaaaaaaaaaa1",
+        workspaceId: "hosted:iaaaaaaaaaa1",
+        email: "ada@example.com",
+        issuedAt: expect.any(Number),
+        method: "email",
+        sub: null,
+        hd: null,
       },
     });
   });
@@ -336,7 +342,7 @@ describe("two or more authorized workspaces", () => {
   it("tools/list: list_workspaces first, with all 5 annotations, and an optional workspace selector on every tool", async () => {
     const d = fakeDispatcher(upstream);
     const env = makeEnv({ DISPATCHER: d.ns });
-    const t = await tokensFor(env, three(), "ibbbbbbbbbb2");
+    const t = await tokensFor(env, three(), "hosted:ibbbbbbbbbb2");
     const res = await call(env, mcpPost(t.access_token, toolsList(7)));
     const out = (await res.json()) as {
       id: number;
@@ -410,7 +416,7 @@ describe("two or more authorized workspaces", () => {
   it("list_workspaces is answered by the gateway with every authorized workspace and the default", async () => {
     const d = fakeDispatcher(upstream);
     const env = makeEnv({ DISPATCHER: d.ns });
-    const t = await tokensFor(env, three(), "ibbbbbbbbbb2");
+    const t = await tokensFor(env, three(), "hosted:ibbbbbbbbbb2");
     const out = (await (
       await call(env, mcpPost(t.access_token, toolsCall("list_workspaces", {})))
     ).json()) as {
@@ -449,7 +455,7 @@ describe("two or more authorized workspaces", () => {
   it("a call without workspace goes to the default; with a slug or origin, to that workspace, selector stripped", async () => {
     const d = fakeDispatcher(upstream);
     const env = makeEnv({ DISPATCHER: d.ns });
-    const t = await tokensFor(env, three(), "ibbbbbbbbbb2");
+    const t = await tokensFor(env, three(), "hosted:ibbbbbbbbbb2");
     const text = async (args: unknown) =>
       (
         (await (
@@ -670,7 +676,7 @@ describe("two or more authorized workspaces", () => {
   it("other methods (initialize, ping, resources/*) go to the default workspace unchanged", async () => {
     const d = fakeDispatcher(upstream);
     const env = makeEnv({ DISPATCHER: d.ns });
-    const t = await tokensFor(env, three(), "iaaaaaaaaaa1");
+    const t = await tokensFor(env, three(), "hosted:iaaaaaaaaaa1");
     const init = JSON.stringify({
       jsonrpc: "2.0",
       id: 1,

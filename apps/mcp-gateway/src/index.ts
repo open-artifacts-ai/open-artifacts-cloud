@@ -5,6 +5,8 @@
 // reaches the user's authorized hosted installs over the dispatch namespace
 // and custom / self-hosted installs through the SSRF guard.
 
+import { BillingGate } from "@oa/broker-core/billing-gate";
+import { BrokerGate } from "@oa/broker-core/gate";
 import {
   AUTHORIZE_PATH,
   authorizePage,
@@ -25,9 +27,13 @@ import {
   revoke,
   token,
 } from "./oauth.js";
-import type { Deps } from "./upstream.js";
+import { GOOGLE_CALLBACK_PATH, googleCallback } from "./signin.js";
+import type { Deps, GateExports } from "./upstream.js";
 
 export type { Env } from "./env.js";
+// A hosted install's only path to the brokers and to billing: this Worker hands
+// it stubs of these classes in ctx.props, as dispatch and the scheduler do.
+export { BillingGate, BrokerGate };
 
 const notFound = () => json({ error: "not_found" }, 404);
 const methodNotAllowed = (allow: string) =>
@@ -59,6 +65,8 @@ export async function handle(
       return methodNotAllowed("GET, POST");
     case CALLBACK_PATH:
       return only("GET", () => callback(req, env, deps));
+    case GOOGLE_CALLBACK_PATH:
+      return only("GET", () => googleCallback(req, env, deps));
     case MCP_PATH:
       return handleMcp(req, env, deps);
     default:
@@ -67,9 +75,12 @@ export async function handle(
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     try {
-      return await handle(req, env);
+      return await handle(req, env, {
+        gates: ctx.exports as unknown as GateExports,
+        waitUntil: (p) => ctx.waitUntil(p),
+      });
     } catch {
       // A fixed category only: request URLs can carry codes and tokens.
       console.error("mcp-gateway failed", "exception");

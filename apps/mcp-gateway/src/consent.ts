@@ -253,11 +253,109 @@ const STYLES = `
   .consent-card[data-busy="approve"] [data-idle-lbl] { display: none; }
   .consent-card[data-busy="approve"] .busy-lbl { display: inline; }
 
+
+  /* Workspace picker (the DoR's selector list, default pill, pills, who row, zero state) */
+  .ws-list { display: flex; flex-direction: column; gap: 6px; }
+  .ws-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 11px; border-radius: var(--oa-radius-lg);
+    border: 1px solid var(--oa-divider); background: var(--oa-surface);
+    min-width: 0;
+  }
+  .ws-row.checked { border-color: var(--oa-border); background: var(--oa-surface); }
+  .ws-row.is-default,
+  .ws-row:has(.def-radio:checked) {
+    border-color: var(--oa-accent);
+    background: color-mix(in srgb, var(--oa-accent-soft) 36%, var(--oa-surface));
+  }
+  .ws-check { width: 16px; height: 16px; accent-color: var(--oa-accent); margin: 0; flex: none; cursor: pointer; }
+  .ws-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .ws-name { font-size: 13px; font-weight: 600; color: var(--oa-text); display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .ws-name-t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ws-host {
+    font: 400 11.5px/1.3 var(--oa-font-mono); color: var(--oa-text-muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .def-btn {
+    border: 1px solid var(--oa-divider); background: var(--oa-surface-2);
+    color: var(--oa-text-muted); border-radius: 999px;
+    height: 24px; padding: 0 9px; font-size: 11px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap; flex: none; position: relative;
+  }
+  .def-btn:hover { border-color: var(--oa-border-strong); color: var(--oa-text); }
+  .def-btn:has(.def-radio:checked) { background: var(--oa-accent-soft); border-color: var(--oa-accent); color: var(--oa-accent-fg); }
+  .def-btn:has(.def-radio:focus-visible) { outline: 2px solid var(--oa-focus); outline-offset: 2px; }
+  .def-btn:has(.def-radio:disabled) { display: none; }
+  .def-radio { position: absolute; opacity: 0; width: 100%; height: 100%; inset: 0; margin: 0; cursor: pointer; }
+  .radio-dot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; display: inline-block; flex: none; }
+  .def-btn:has(.def-radio:checked) .radio-dot { background: currentColor; }
+  .def-btn .lbl-is { display: none; }
+  .def-btn:has(.def-radio:checked) .lbl-is { display: inline; }
+  .def-btn:has(.def-radio:checked) .lbl-set { display: none; }
+  .pill-ok {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--oa-success-soft); color: var(--oa-success);
+    font-size: 11px; font-weight: 600; white-space: nowrap; flex: none;
+  }
+  details.custom-disclosure { display: block; }
+  details[open].custom-disclosure > .custom-toggle { margin-bottom: 9px; }
+  .custom-toggle {
+    color: var(--oa-accent-fg); font-size: 12.5px; font-weight: 500; cursor: pointer;
+    display: flex; align-items: center; gap: 5px; width: fit-content; list-style: none;
+    line-height: 1.45;
+  }
+  .custom-toggle::-webkit-details-marker { display: none; }
+  .custom-toggle::before { content: "\\25B8"; }
+  details[open] > .custom-toggle::before { content: "\\25BE"; }
+  .custom-toggle:hover { text-decoration: underline; }
+  .who-row {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+    font-size: 12px; color: var(--oa-text-muted);
+  }
+  .who-row b { color: var(--oa-text); font-weight: 500; overflow-wrap: anywhere; }
+  .who-row .linklike { margin-left: auto; }
+  .linklike {
+    border: 0; background: transparent; padding: 0; cursor: pointer;
+    color: var(--oa-text-2); font-size: 12px; text-decoration: none;
+  }
+  .linklike:hover { text-decoration: underline; }
+  .zero-box {
+    padding: 18px 14px; border-radius: var(--oa-radius-lg);
+    background: var(--oa-surface-2); border: 1px solid var(--oa-divider);
+    text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .zero-tile {
+    width: 42px; height: 42px; border-radius: 10px;
+    background: var(--oa-surface); border: 1px solid var(--oa-divider);
+    display: inline-grid; place-items: center;
+  }
+  .zero-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 4px; width: 100%; }
+  .zero-actions .btn.primary { flex: 1 1 180px; }
+  a.btn { text-decoration: none; }
+  #restart-form { display: none; }
+  a.btn.primary { color: var(--oa-accent-text); }
+
+  /* Sign-in choice and code pages */
+  .stack { display: flex; flex-direction: column; gap: 10px; margin: 0; }
+  .btn.block { width: 100%; }
+  .or-line {
+    display: flex; align-items: center; gap: 10px; margin: 0;
+    font-size: 11.5px; color: var(--oa-text-muted);
+  }
+  .or-line::before, .or-line::after { content: ""; flex: 1; height: 1px; background: var(--oa-divider); }
+  .inp.txt { font: 400 13.5px/1 var(--oa-font-sans); }
+  .inp.code { font-size: 18px; letter-spacing: 0.18em; height: 42px; text-align: center; }
+  .field-label { font-size: 12px; font-weight: 600; color: var(--oa-text); }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
+
   @media (max-width: 720px) {
     .oauth-viewport { padding: 0 10px 24px; }
     .consent-card { padding: 20px 16px; }
     .oauth-header .host { display: none; }
     .actions button { flex: 1; }
+    .actions .btn { flex: 1; }
   }
 `;
 
@@ -303,16 +401,21 @@ export const BUSY_SCRIPT =
   'f.setAttribute("aria-busy","true");var s=e.submitter;if(s&&s.value)f.setAttribute("data-busy",s.value)});' +
   'addEventListener("pageshow",function(){f.removeAttribute("aria-busy");f.removeAttribute("data-busy")})})();';
 
+/** The CSP source for an inline script: 'sha256-<base64>'. */
+export async function scriptHash(script: string): Promise<string> {
+  const d = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(script),
+  );
+  let bin = "";
+  for (const b of new Uint8Array(d)) bin += String.fromCharCode(b);
+  return `'sha256-${btoa(bin)}'`;
+}
+
 let busyHash: Promise<string> | null = null;
-/** The CSP source for BUSY_SCRIPT: 'sha256-<base64>'. */
+/** The CSP source for BUSY_SCRIPT. */
 export function busyScriptHash(): Promise<string> {
-  busyHash ??= crypto.subtle
-    .digest("SHA-256", new TextEncoder().encode(BUSY_SCRIPT))
-    .then((d) => {
-      let bin = "";
-      for (const b of new Uint8Array(d)) bin += String.fromCharCode(b);
-      return `'sha256-${btoa(bin)}'`;
-    });
+  busyHash ??= scriptHash(BUSY_SCRIPT);
   return busyHash;
 }
 
@@ -361,7 +464,8 @@ function page(opts: {
   title: string;
   gatewayHost: string;
   body: string;
-  script?: boolean;
+  /** The one inline script, allowed by its hash in the CSP. */
+  script?: string;
 }): string {
   return `<!doctype html>
 <html lang="en">
@@ -387,7 +491,7 @@ ${SPRITE}
 ${opts.body}
   </main>
 </div>
-${opts.script ? `<script>${BUSY_SCRIPT}</script>\n` : ""}</body>
+${opts.script ? `<script>${opts.script}</script>\n` : ""}</body>
 </html>
 `;
 }
@@ -504,7 +608,7 @@ export function renderConsent(v: ConsentView): string {
     title: `Connect ${label} to Open Artifacts`,
     gatewayHost: v.gatewayHost,
     body,
-    script: true,
+    script: BUSY_SCRIPT,
   });
 }
 
@@ -521,4 +625,356 @@ export function renderError(v: {
     '<p class="foot-line">Start connecting again from Claude.</p>' +
     "</div>";
   return page({ title: v.title, gatewayHost: v.gatewayHost, body });
+}
+
+// --- Hosted sign-in and the workspace picker (cloud #849 Slice 3) -----------------
+//
+// The picker's single, multi and zero states are the DoR's own (workspace rows,
+// default pill, permission list, who row, zero block, custom-domain disclosure).
+// The DoR draws no sign-in choice or code page; those two are built from the
+// same tokens and parts (client row, card, buttons, inputs, security note).
+
+export interface HostedView {
+  gatewayHost: string;
+  client: ClientView;
+  /** The validated authorize request, carried through every form unchanged. */
+  hidden: Record<string, string>;
+  csrf: string;
+}
+
+const hiddenInputs = (v: HostedView) =>
+  `<input type="hidden" name="csrf" value="${esc(v.csrf)}">` +
+  Object.entries(v.hidden)
+    .map(
+      ([k, val]) =>
+        `<input type="hidden" name="${esc(k)}" value="${esc(val)}">`,
+    )
+    .join("");
+
+const postForm = (v: HostedView, inner: string, cls = "stack") =>
+  `<form method="post" action="/oauth/authorize" class="${cls}" novalidate>${hiddenInputs(v)}${inner}</form>`;
+
+const SEC_NOTE = (label: string) =>
+  `<div class="sec-note" role="note"><svg width="14" height="14" aria-hidden="true"><use href="#ic-info"/></svg><span>Only approve if you just started this from ${esc(label)}.</span></div>`;
+
+const FOOT =
+  '<p class="foot-line">You can disconnect Claude anytime in Settings → Connections.</p>';
+
+const cancelRow = (v: HostedView) =>
+  postForm(
+    v,
+    '<button type="submit" name="decision" value="deny" class="btn" formnovalidate>Cancel</button>',
+    "actions",
+  );
+
+/** The custom or self-hosted domain box: the disclosure the DoR puts under every state. */
+function customBox(
+  v: HostedView & { workspaceUrl?: string; problem?: UrlProblem },
+  opts: { button: string; value: string; open: boolean; always?: boolean },
+): string {
+  const err = v.problem ? URL_PROBLEM_COPY[v.problem] : null;
+  const box =
+    '<div class="custom-box">' +
+    '<label for="custom-domain-input" class="custom-label">Custom or self-hosted domain</label>' +
+    '<div class="custom-input-row">' +
+    `<input id="custom-domain-input" name="workspace_url" class="inp${err ? " err" : ""}" type="text" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" maxlength="2048" placeholder="https://artifacts.leourbina.com" value="${esc(v.workspaceUrl ?? "")}" aria-invalid="${err ? "true" : "false"}" aria-describedby="custom-domain-msg"${err ? " autofocus" : ""}>` +
+    `<button type="submit" name="${opts.value === "approve" ? "decision" : "action"}" value="${opts.value}" class="btn sm">${opts.button}</button>` +
+    "</div>" +
+    (err
+      ? `<div id="custom-domain-msg" class="ws-err" role="alert">${esc(err)}</div>`
+      : '<div id="custom-domain-msg" class="ws-hint">Must be a public HTTPS Open Artifacts instance (e.g. <code>artifacts.leourbina.com</code>).</div>') +
+    "</div>";
+  if (opts.always) return `<div class="custom-disclosure">${box}</div>`;
+  return (
+    `<details class="custom-disclosure"${opts.open || err ? " open" : ""}>` +
+    '<summary class="custom-toggle">Connect a custom or self-hosted domain</summary>' +
+    box +
+    "</details>"
+  );
+}
+
+// --- Sign-in choice -------------------------------------------------------------
+
+export interface SigninView extends HostedView {
+  /** Which sign-in methods this gateway offers. */
+  google: boolean;
+  email: boolean;
+  /** What was typed in the email field, shown back on an error. */
+  emailValue?: string;
+  emailProblem?: string;
+  workspaceUrl?: string;
+  problem?: UrlProblem;
+}
+
+export function renderSignin(v: SigninView): string {
+  const label = clientLabel(v.client);
+  const google = v.google
+    ? postForm(
+        v,
+        '<button type="submit" name="action" value="google" class="btn primary block">Continue with Google</button>',
+      )
+    : "";
+  const email = v.email
+    ? postForm(
+        v,
+        '<label for="signin-email" class="field-label">Email</label>' +
+          `<input id="signin-email" name="email" class="inp txt${v.emailProblem ? " err" : ""}" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false" maxlength="320" placeholder="you@example.com" value="${esc(v.emailValue ?? "")}" aria-invalid="${v.emailProblem ? "true" : "false"}"${v.emailProblem ? ` aria-describedby="signin-email-msg" autofocus` : ""}>` +
+          (v.emailProblem
+            ? `<div id="signin-email-msg" class="ws-err" role="alert">${esc(v.emailProblem)}</div>`
+            : "") +
+          `<button type="submit" name="action" value="email_start" class="btn block">Email me a code</button>`,
+      )
+    : "";
+  const body =
+    '<div class="consent-card">' +
+    clientRow(v.client) +
+    `<h1 class="card-h1">Sign in to connect ${esc(label)}</h1>` +
+    '<p class="card-lead">Sign in with the email you use for Open Artifacts. We will find your workspaces.</p>' +
+    google +
+    (v.google && v.email ? '<p class="or-line">or</p>' : "") +
+    email +
+    postForm(
+      v,
+      customBox(v, {
+        button: "Continue",
+        value: "approve",
+        open: false,
+      }),
+      "",
+    ) +
+    SEC_NOTE(label) +
+    cancelRow(v) +
+    '<p class="foot-line">You can disconnect Claude anytime in Settings → Connections.</p>' +
+    "</div>";
+  return page({
+    title: `Sign in to connect ${label} to Open Artifacts`,
+    gatewayHost: v.gatewayHost,
+    body,
+  });
+}
+
+// --- Email code --------------------------------------------------------------------
+
+export interface EmailCodeView extends HostedView {
+  email: string;
+  problem?: string;
+}
+
+export function renderEmailCode(v: EmailCodeView): string {
+  const label = clientLabel(v.client);
+  const body =
+    '<div class="consent-card">' +
+    clientRow(v.client) +
+    '<h1 class="card-h1">Check your email</h1>' +
+    `<p class="card-lead">We are sending an 8-digit code to <b>${esc(v.email)}</b>. It expires in 10 minutes.</p>` +
+    postForm(
+      v,
+      '<label for="signin-code" class="field-label">Code</label>' +
+        `<input id="signin-code" name="code" class="inp code${v.problem ? " err" : ""}" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="16" placeholder="00000000" aria-invalid="${v.problem ? "true" : "false"}"${v.problem ? ' aria-describedby="signin-code-msg"' : ""} autofocus>` +
+        (v.problem
+          ? `<div id="signin-code-msg" class="ws-err" role="alert">${esc(v.problem)}</div>`
+          : "") +
+        '<button type="submit" name="action" value="email_verify" class="btn primary block">Verify and continue</button>',
+    ) +
+    '<div class="row-actions">' +
+    postForm(
+      v,
+      `<input type="hidden" name="email" value="${esc(v.email)}"><button type="submit" name="action" value="email_start" class="linklike">Send a new code</button>`,
+      "",
+    ) +
+    postForm(
+      v,
+      '<button type="submit" name="action" value="restart" class="linklike">Use another account</button>',
+      "",
+    ) +
+    "</div>" +
+    `<div class="sec-note" role="note"><svg width="14" height="14" aria-hidden="true"><use href="#ic-info"/></svg><span>Only enter a code you just asked for from ${esc(label)}.</span></div>` +
+    cancelRow(v) +
+    "</div>";
+  return page({
+    title: "Check your email",
+    gatewayHost: v.gatewayHost,
+    body,
+  });
+}
+
+// --- The workspace picker ---------------------------------------------------------
+
+export interface PickerWorkspace {
+  /** "hosted:" + install id. */
+  id: string;
+  name: string;
+  host: string;
+}
+
+export interface PickerView extends HostedView {
+  /** The verified address. */
+  email: string;
+  workspaces: PickerWorkspace[];
+  /** Where "Create a workspace" goes (the sign-up page). */
+  signupUrl: string;
+  workspaceUrl?: string;
+  problem?: UrlProblem;
+}
+
+/** The most rows one picker lists (the lookup's own cap). */
+export const PICKER_MAX = 50;
+
+/**
+ * Multi picker: unchecking the default promotes the next checked row; with
+ * nothing checked Approve is disabled. The server checks the same things, so
+ * the form works without the script.
+ */
+export const PICKER_SCRIPT =
+  '(function(){var f=document.getElementById("picker-form");if(!f)return;' +
+  'var rows=f.querySelectorAll(".ws-row[data-ws]");var ok=f.querySelector("[data-approve]");' +
+  'var lbl=f.querySelector("[data-approve-lbl]");var none=f.querySelector("[data-none]");var hint=f.querySelector("[data-hint]");' +
+  "function sync(){var n=0,first=null,def=null;" +
+  'rows.forEach(function(r){var c=r.querySelector(".ws-check"),d=r.querySelector(".def-radio");' +
+  'r.classList.toggle("checked",c.checked);d.disabled=!c.checked;' +
+  "if(c.checked){n++;if(!first)first=d;if(d.checked)def=d}else{d.checked=false}});" +
+  "if(!def&&first){first.checked=true}" +
+  'ok.disabled=n===0;lbl.textContent=n>1?"Approve ("+n+" workspaces)":"Approve";' +
+  "if(none)none.hidden=n!==0;if(hint)hint.hidden=n===0}" +
+  'f.addEventListener("change",sync);sync();' +
+  'f.addEventListener("submit",function(e){if(f.getAttribute("aria-busy")==="true"){e.preventDefault();return}f.setAttribute("aria-busy","true")});' +
+  'addEventListener("pageshow",function(){f.removeAttribute("aria-busy")})})();';
+
+let pickerHash: string | null = null;
+/** The CSP source for PICKER_SCRIPT (the resolved value is cached, never a promise). */
+export async function pickerScriptHash(): Promise<string> {
+  pickerHash ??= await scriptHash(PICKER_SCRIPT);
+  return pickerHash;
+}
+
+const whoRow = (email: string) =>
+  `<div class="who-row">Logged in as <b>${esc(email)}</b><button type="submit" form="restart-form" name="action" value="restart" class="linklike" formnovalidate>Not you?</button></div>`;
+
+export function renderPicker(v: PickerView): string {
+  const label = clientLabel(v.client);
+  const ws = v.workspaces.slice(0, PICKER_MAX);
+
+  // Zero: nothing to allow. No grant is possible from here.
+  if (ws.length === 0) {
+    const body =
+      postFormOpen(v, "picker-form") +
+      clientRow(v.client) +
+      '<div class="zero-box">' +
+      '<div class="zero-tile"><svg width="22" height="22" aria-hidden="true"><use href="#oa-mark"/></svg></div>' +
+      '<h1 class="card-h1" style="font-size:17.5px">No workspaces found</h1>' +
+      `<div style="font-size:12.5px;color:var(--oa-text-2);max-width:340px">Create an Open Artifacts workspace for <strong>${esc(v.email)}</strong> to connect ${esc(label)}, or sign in with another email.</div>` +
+      '<div class="zero-actions">' +
+      `<a class="btn primary" href="${esc(v.signupUrl)}">Create a workspace →</a>` +
+      '<button type="submit" form="restart-form" name="action" value="restart" class="btn" formnovalidate>Switch account</button>' +
+      "</div>" +
+      "</div>" +
+      customBox(v, {
+        button: "Continue",
+        value: "hosted_custom",
+        open: true,
+        always: true,
+      }) +
+      '<div class="actions"><button type="submit" name="decision" value="deny" class="btn" formnovalidate>Cancel</button></div>' +
+      "</form>" +
+      restartForm(v);
+    return page({
+      title: "No workspaces found",
+      gatewayHost: v.gatewayHost,
+      body,
+    });
+  }
+
+  const custom = customBox(v, {
+    button: "Continue",
+    value: "hosted_custom",
+    open: false,
+  });
+
+  // Single: auto-selected, no checkbox friction.
+  if (ws.length === 1) {
+    const w = ws[0] as PickerWorkspace;
+    const body =
+      postFormOpen(v, "picker-form") +
+      clientRow(v.client) +
+      `<h1 class="card-h1">Allow ${esc(label)} to access ${esc(w.name)}?</h1>` +
+      '<div class="ws-row is-default">' +
+      `<input type="hidden" name="ws" value="${esc(w.id)}"><input type="hidden" name="default" value="${esc(w.id)}">` +
+      '<div class="ws-info">' +
+      `<div class="ws-name"><span class="ws-name-t">${esc(w.name)}</span></div>` +
+      `<div class="ws-host">${esc(w.host)}</div>` +
+      "</div>" +
+      '<span class="pill-ok"><svg width="12" height="12" aria-hidden="true"><use href="#ic-check"/></svg>Selected</span>' +
+      "</div>" +
+      PERMS_HTML +
+      custom +
+      whoRow(v.email) +
+      `<div class="sec-note" role="note"><svg width="14" height="14" aria-hidden="true"><use href="#ic-info"/></svg><span>Only approve if you just started this from ${esc(label)}.</span></div>` +
+      '<div class="actions">' +
+      '<button type="submit" name="decision" value="deny" class="btn" formnovalidate>Cancel</button>' +
+      '<button type="submit" name="action" value="hosted_approve" class="btn primary">Approve</button>' +
+      "</div>" +
+      FOOT +
+      "</form>" +
+      restartForm(v);
+    return page({
+      title: `Allow ${label} to access ${w.name}?`,
+      gatewayHost: v.gatewayHost,
+      body,
+    });
+  }
+
+  // Multi: every row checked at first, the first slug the default.
+  const rows = ws
+    .map(
+      (w, i) =>
+        `<div class="ws-row checked${i === 0 ? " is-default" : ""}" data-ws>` +
+        `<input type="checkbox" class="ws-check" name="ws" value="${esc(w.id)}" checked aria-label="Allow ${esc(w.name)}">` +
+        '<div class="ws-info">' +
+        `<div class="ws-name"><span class="ws-name-t">${esc(w.name)}</span></div>` +
+        `<div class="ws-host">${esc(w.host)}</div>` +
+        "</div>" +
+        `<label class="def-btn"><input type="radio" class="def-radio" name="default" value="${esc(w.id)}"${i === 0 ? " checked" : ""} aria-label="Make ${esc(w.name)} the default"><span class="radio-dot"></span><span class="lbl-set">Set default</span><span class="lbl-is">Default</span></label>` +
+        "</div>",
+    )
+    .join("");
+  const n = ws.length;
+  const body =
+    postFormOpen(v, "picker-form") +
+    clientRow(v.client) +
+    `<h1 class="card-h1">Choose which workspaces ${esc(label)} can access</h1>` +
+    `<p class="card-lead">One directory connection can switch between any checked workspaces.</p>` +
+    `<div class="ws-list">${rows}</div>` +
+    '<div class="ws-err" role="alert" data-none hidden>Select at least one workspace to continue.</div>' +
+    `<div class="ws-hint" data-hint>${esc(label)} uses your <strong>Default</strong> workspace unless you ask for another by name.</div>` +
+    custom +
+    PERMS_HTML +
+    whoRow(v.email) +
+    `<div class="sec-note" role="note"><svg width="14" height="14" aria-hidden="true"><use href="#ic-info"/></svg><span>Only approve if you just started this from ${esc(label)}.</span></div>` +
+    '<div class="actions">' +
+    '<button type="submit" name="decision" value="deny" class="btn" formnovalidate>Cancel</button>' +
+    `<button type="submit" name="action" value="hosted_approve" class="btn primary" data-approve><span data-approve-lbl>Approve (${n} workspaces)</span></button>` +
+    "</div>" +
+    FOOT +
+    "</form>" +
+    restartForm(v);
+  return page({
+    title: `Choose which workspaces ${label} can access`,
+    gatewayHost: v.gatewayHost,
+    body,
+    script: PICKER_SCRIPT,
+  });
+}
+
+/**
+ * "Not you?" and "Switch account" post from a form of their own (their
+ * buttons point at it with form=), so Enter in the custom-domain field can
+ * only ever reach the custom-domain button, the picker form's first.
+ */
+function restartForm(v: HostedView): string {
+  return `<form id="restart-form" method="post" action="/oauth/authorize" novalidate>${hiddenInputs(v)}</form>`;
+}
+
+/** The picker's one form: every control posts here. */
+function postFormOpen(v: HostedView, id: string): string {
+  return `<form id="${id}" class="consent-card" method="post" action="/oauth/authorize" novalidate>${hiddenInputs(v)}`;
 }
