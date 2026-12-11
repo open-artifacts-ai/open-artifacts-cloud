@@ -39,9 +39,12 @@ export const LOGIN_GATE_PATH = "/login-domains";
  * gate: two more fixed routes (an opt-out is redeemed on a public page, never through the gate), forwarded verbatim, never a caller's path.
  */
 export const OPTOUT_GATE_PATHS = ["/optouts/check", "/optouts/mint"] as const;
+/** The member index sync (cloud #849 Slice 3) rides the same gate: one more fixed route. */
+export const MEMBER_GATE_PATH = "/members/sync";
 const GATE_PATHS: ReadonlySet<string> = new Set([
   LOGIN_GATE_PATH,
   ...OPTOUT_GATE_PATHS,
+  MEMBER_GATE_PATH,
 ]);
 
 const FORWARD = ["content-type", "x-oa-kid", "x-oa-sig"] as const;

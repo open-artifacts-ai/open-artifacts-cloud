@@ -59,6 +59,8 @@
         "LOGIN_CHANGE": "1",
         // The hosted email opt-out list (#2652): "1" on, else its plain 404.
         "OPTOUT_LIST": "1",
+        // The member index for the MCP gateway's sign-in (#849 Slice 3): "1" on, else the plain 404.
+        "MEMBER_INDEX": "1",
         "SIGNUP_DAILY_CAP": "{{SIGNUP_DAILY_CAP_STAGING}}",
         // The sender of the approval email (#2096), the provisioner's value.
         "WELCOME_FROM": "{{WELCOME_FROM_STAGING}}",
@@ -257,6 +259,8 @@
         "LOGIN_CHANGE_SLUGS": "",
         // The hosted email opt-out list (#2652): off on prod.
         "OPTOUT_LIST": "0",
+        // The member index (#849 Slice 3): off on prod until the staging proof.
+        "MEMBER_INDEX": "0",
         "SIGNUP_DAILY_CAP": "{{SIGNUP_DAILY_CAP_PROD}}",
         // The sender of the approval email (#2096), the provisioner's value.
         "WELCOME_FROM": "{{WELCOME_FROM_PROD}}",

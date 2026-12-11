@@ -716,6 +716,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
         "ADMIN_SESSION_KEY",
         "OPTOUT_STORE_KEY",
         "OPTOUT_TOKEN_KEY",
+        "MEMBER_STORE_KEY",
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
         "SIGNUP_BROKER_KEY",

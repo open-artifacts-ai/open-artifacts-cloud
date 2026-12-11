@@ -3691,10 +3691,12 @@ describe("H-T4b round 1", () => {
       // "./jobs" (design v7 3.6: job codes and settleFailed), "./names" and
       // "./versions" (H-DV: the scheduler's version order) are the
       // Worker-safe entries (no node:*, no gates); nothing else is reachable
-      // by subpath.
+      // by subpath. "./member-hash" (cloud #849) is pure Web Crypto: the
+      // member index's key derivation and hashes.
       expect(Object.keys(pkg.exports)).toEqual([
         ".",
         "./jobs",
+        "./member-hash",
         "./names",
         "./versions",
       ]);

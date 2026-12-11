@@ -461,6 +461,7 @@ async function operate(
         });
         await markStep(ctx, jobId, "teardown");
         await transient(modeStatement(ctx, job.installId, "unmapped").run());
+        await dropMemberIndex(ctx, job.installId);
         // The install is gone: free its self-serve account claim (#1046). A
         // replay or an install that never claimed one changes nothing. A
         // suspended install keeps it: the claim is the ban, so a suspended
@@ -472,14 +473,16 @@ async function operate(
       });
       break;
     case "discard":
-      await s("free", undefined, () => {
+      await s("free", undefined, async () => {
         const now = ctx.io.now();
-        return record(
+        const r = await record(
           ctx,
           "UPDATE install_lifecycle SET deleted_at = COALESCE(deleted_at, ?2), purge_at = COALESCE(purge_at, ?2), discarded_at = COALESCE(discarded_at, ?2), serving_mode = 'unmapped', updated_at = ?2 WHERE install_id = ?1",
           job.installId,
           now,
         );
+        await dropMemberIndex(ctx, job.installId);
+        return r;
       });
       break;
     case "release_lease":
@@ -541,6 +544,27 @@ const labelOf = (j: { signupId: string | null; jobId: string }) =>
 const FREE_ACCOUNT_ON_PURGE = `UPDATE signup_accounts SET freed_at = ?2
 WHERE freed_at IS NULL
   AND signup_id IN (SELECT signup_id FROM jobs WHERE install_id = ?1 AND signup_id IS NOT NULL)`;
+
+/**
+ * cloud #849: a purged or discarded install leaves the member index (its rows
+ * and its sync progress). A soft delete keeps them: a restore needs them, and
+ * the lookup's lifecycle join already hides them.
+ */
+async function dropMemberIndex(
+  ctx: CreateCtx,
+  installId: string,
+): Promise<void> {
+  await transient(
+    ctx.env.PLATFORM_DB.batch([
+      ctx.env.PLATFORM_DB.prepare(
+        "DELETE FROM member_index WHERE install_id = ?1",
+      ).bind(installId),
+      ctx.env.PLATFORM_DB.prepare(
+        "DELETE FROM member_index_installs WHERE install_id = ?1",
+      ).bind(installId),
+    ]),
+  );
+}
 
 /** One lifecycle write; the step's output is the change count only. */
 async function record(

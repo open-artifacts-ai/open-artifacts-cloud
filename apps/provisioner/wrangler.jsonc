@@ -62,6 +62,8 @@
         // open-artifacts#2652: "1" gives every hosted install OPTOUT_HASH_KEY (HKDF from the
         // OPTOUT_ROOT_KEY secret). Matches OPTOUT_LIST on the provisioning Worker.
         "OPTOUT_LIST": "1",
+        // The member index (#849 Slice 3): "1" gives installs MEMBER_HASH_KEY. Matches provisioning.
+        "MEMBER_INDEX": "1",
         // The tier a self-serve row must carry (2.5 recheck); the API's value.
         "SELF_SERVE_TIER": "trial"
       },
@@ -169,6 +171,8 @@
         "OAUTH_BORN_D1": "1",
         // open-artifacts#2652: off in prod until the opt-out list is switched on there.
         "OPTOUT_LIST": "0",
+        // The member index (#849 Slice 3): off on prod.
+        "MEMBER_INDEX": "0",
         // The tier a self-serve row must carry (2.5 recheck); the API's value.
         "SELF_SERVE_TIER": "trial"
       },

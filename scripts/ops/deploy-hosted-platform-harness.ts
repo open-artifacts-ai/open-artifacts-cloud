@@ -510,6 +510,8 @@ export const provisioningBindings = (
     ? [
         { type: "secret_text", name: "OPTOUT_STORE_KEY" },
         { type: "secret_text", name: "OPTOUT_TOKEN_KEY" },
+        // ... and the member index (cloud #849 Slice 3): its store key.
+        { type: "secret_text", name: "MEMBER_STORE_KEY" },
       ]
     : []),
 ];

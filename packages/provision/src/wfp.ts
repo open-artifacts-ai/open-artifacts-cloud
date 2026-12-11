@@ -245,6 +245,13 @@ export interface WfpOptions {
    */
   optoutHashKey?: string;
   /**
+   * open-artifacts-cloud#849 Slice 3: the member-index purpose key. Set (by the
+   * provisioner Worker, only when its MEMBER_INDEX is "1"), every render of an
+   * install that also holds the broker signing key binds it as the install's
+   * MEMBER_HASH_KEY secret_text; unset, no install gets it. Never logged.
+   */
+  memberHashKey?: string;
+  /**
    * open-artifacts#2479: the platform's PostHog project key, from the
    * rendering Worker's own env (so staging installs only ever get staging's).
    * Set, every render (create, update, rollback) binds it as the install's
@@ -487,6 +494,8 @@ export function expectedSecretNames(o: {
   testHooks: boolean;
   /** open-artifacts#2652: the install carries OPTOUT_HASH_KEY. */
   optout?: boolean;
+  /** open-artifacts-cloud#849: the install carries MEMBER_HASH_KEY. */
+  member?: boolean;
   /** open-artifacts#3947: the install carries QUONFIG_SDK_KEY. */
   quonfig?: boolean;
 }): string[] {
@@ -496,6 +505,7 @@ export function expectedSecretNames(o: {
     ...(o.codes ? ["TURNSTILE_SECRET"] : []),
     ...(o.testHooks ? ["TEST_HOOK_KEY"] : []),
     ...(o.optout ? ["OPTOUT_HASH_KEY"] : []),
+    ...(o.member ? ["MEMBER_HASH_KEY"] : []),
     ...(o.quonfig ? [QUONFIG_SDK_KEY] : []),
   ].sort();
 }
@@ -531,6 +541,8 @@ export interface VerifyCleanInput {
   testHooks: boolean;
   /** open-artifacts#2652: the render carries OPTOUT_HASH_KEY. */
   optout?: boolean;
+  /** open-artifacts-cloud#849: the render carries MEMBER_HASH_KEY. */
+  member?: boolean;
   /** open-artifacts#3947: the render carries QUONFIG_SDK_KEY. */
   quonfig?: boolean;
   /** The template's last Durable Object migration tag (null: none). */
@@ -2713,6 +2725,23 @@ export class WfpProvisioner {
     return broker ? this.o.optoutHashKey : undefined;
   }
 
+  /** open-artifacts-cloud#849: like optoutKeyFor, the member-index key needs the broker key to sign the sync. */
+  private memberKeyFor(broker: boolean): string | undefined {
+    return broker ? this.o.memberHashKey : undefined;
+  }
+
+  /** An install that renders no MEMBER_HASH_KEY must not keep one (as dropOptoutKey). */
+  private async dropMemberKey(script: string, broker: boolean): Promise<void> {
+    if (this.memberKeyFor(broker) !== undefined) return;
+    await this.hold();
+    if (
+      (await this.cf.secretList(this.target, script)).includes(
+        "MEMBER_HASH_KEY",
+      )
+    )
+      await this.cf.secretDelete(this.target, script, "MEMBER_HASH_KEY");
+  }
+
   /**
    * open-artifacts#3621: an install that renders no OPTOUT_HASH_KEY must not
    * keep one. An update keeps every secret (keep_bindings) and verify_clean
@@ -2816,6 +2845,16 @@ export class WfpProvisioner {
         },
         { type: "plain_text", name: "OPTOUT_PLATFORM", text: "on" },
       );
+    }
+    // open-artifacts-cloud#849: the member-index key, same rule as the opt-out key.
+    const memberKey = this.memberKeyFor(r.broker);
+    if (memberKey !== undefined) {
+      this.sensitive.add(memberKey);
+      meta.bindings.push({
+        type: "secret_text",
+        name: "MEMBER_HASH_KEY",
+        text: memberKey,
+      });
     }
     // open-artifacts#2479: the platform's PostHog key (and host), when set.
     if (this.o.posthogKey !== undefined) {
@@ -3042,6 +3081,7 @@ export class WfpProvisioner {
         broker: this.o.brokerEnabled === true,
         codes: m.sitekey !== null,
         optout: this.optoutKeyFor(this.o.brokerEnabled === true) !== undefined,
+        member: this.memberKeyFor(this.o.brokerEnabled === true) !== undefined,
         quonfig: this.o.quonfigSdkKey !== undefined,
         testHooks,
         lastTag: latest,
@@ -3211,7 +3251,10 @@ export class WfpProvisioner {
       // The same for the opt-out key an install no longer renders
       // (open-artifacts#3621): keep_bindings keeps it, and verify_clean
       // refuses a secret the render lacks.
-      if (u.exists) await this.dropOptoutKey(u.script, u.broker);
+      if (u.exists) {
+        await this.dropOptoutKey(u.script, u.broker);
+        await this.dropMemberKey(u.script, u.broker);
+      }
       // What the script now runs: the new tag when steps went, else the one sent against.
       if (u.out) u.out.reached = meta.migrations?.new_tag ?? tag;
     };
@@ -4473,6 +4516,7 @@ export class WfpProvisioner {
             broker: row.broker_kid !== null,
             codes: m.sitekey !== null,
             optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
+            member: this.memberKeyFor(row.broker_kid !== null) !== undefined,
             quonfig: this.o.quonfigSdkKey !== undefined,
             testHooks: m.testHooks,
             lastTag: tagsOf(rel.template).at(-1) ?? null,
@@ -4840,6 +4884,7 @@ export class WfpProvisioner {
     await this.cf.scriptUpload(this.target, n.script, meta, mods.modules);
     await this.dropQuonfigKey(n.script);
     await this.dropOptoutKey(n.script, row.broker_kid !== null);
+    await this.dropMemberKey(n.script, row.broker_kid !== null);
     try {
       await this.hold();
       await this.platform.putVersion(id, to, {
@@ -4859,6 +4904,7 @@ export class WfpProvisioner {
           broker: row.broker_kid !== null,
           codes: p.m.sitekey !== null,
           optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
+          member: this.memberKeyFor(row.broker_kid !== null) !== undefined,
           quonfig: this.o.quonfigSdkKey !== undefined,
           testHooks: p.m.testHooks,
           lastTag: tagsOf(rel.template).at(-1) ?? null,

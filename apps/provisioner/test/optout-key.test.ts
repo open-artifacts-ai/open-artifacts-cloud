@@ -92,3 +92,30 @@ describe("the platform Quonfig SDK key (open-artifacts#3947)", () => {
     }
   });
 });
+
+describe("MEMBER_HASH_KEY derivation (cloud #849)", () => {
+  const refMember = async (root: string) => {
+    const { createHmac } = await import("node:crypto");
+    const prk = createHmac("sha256", Buffer.alloc(32)).update(root).digest();
+    return createHmac("sha256", prk)
+      .update(Buffer.concat([Buffer.from("oa-member-v1"), Buffer.from([1])]))
+      .digest()
+      .toString("base64url");
+  };
+  it("is in the options only when MEMBER_INDEX is 1, from OPTOUT_ROOT_KEY, and differs from the opt-out key", async () => {
+    const on = { MEMBER_INDEX: "1", OPTOUT_ROOT_KEY: ROOT };
+    const a = await provisionerOptions(env(on), "l", io, "j1");
+    expect(a.memberHashKey).toBe(await refMember(ROOT));
+    expect(a.memberHashKey).not.toBe(await ref(ROOT));
+    expect(a.optoutHashKey).toBeUndefined();
+    for (const off of [{ MEMBER_INDEX: "0", OPTOUT_ROOT_KEY: ROOT }, {}]) {
+      const o = await provisionerOptions(env(off), "l", io, "j3");
+      expect(o.memberHashKey).toBeUndefined();
+    }
+  });
+  it("on without the root is a retryable failure", async () => {
+    await expect(
+      provisionerOptions(env({ MEMBER_INDEX: "1" }), "l", io, "j4"),
+    ).rejects.toBeInstanceOf(Transient);
+  });
+});

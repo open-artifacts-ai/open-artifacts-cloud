@@ -19,6 +19,11 @@ import {
   isReleaseVersion,
   REVOKE_MIN_VERSION,
 } from "@oa/provision/versions";
+import {
+  type LoginGateEnv,
+  type LoginGateProps,
+  loginProps,
+} from "../../dispatch/src/login-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
 import { type ProvapiEnv, provapiTick, writeTick } from "./provapi/index.js";
@@ -29,11 +34,15 @@ import { emailQuota, type QuotaEnv, type QuotaOutcome } from "./quota.js";
 export { BillingGate } from "@oa/broker-core/billing-gate";
 // Installs reach the brokers only through these stubs (see @oa/broker-core/gate).
 export { BrokerGate } from "@oa/broker-core/gate";
+// And, for the member index's drain (cloud #849 Slice 3), the install's login
+// gate: the same class dispatch exports, over the same LOGIN binding.
+export { LoginGate } from "../../dispatch/src/login-gate.js";
 
 /** ctx.exports for this Worker's own gate exports. */
 export interface GateExports {
   BrokerGate: (o: { props: BrokerGateProps }) => Fetcher;
   BillingGate: (o: { props: BillingGateProps }) => Fetcher;
+  LoginGate: (o: { props: LoginGateProps }) => Fetcher;
 }
 
 /**
@@ -44,7 +53,7 @@ const withGates = (
   gates: GateExports | undefined,
   id: string,
   appHost: unknown,
-  env: { BILLING?: Fetcher },
+  env: { BILLING?: Fetcher } & Partial<LoginGateEnv>,
 ) =>
   gates
     ? {
@@ -56,6 +65,14 @@ const withGates = (
             typeof appHost === "string" ? appHost : "",
             env,
           ),
+          // The member index sync rides the LOGIN gate (cloud #849): the
+          // install's own cron tick drains its outbox through it.
+          ...loginProps(
+            gates,
+            id,
+            typeof appHost === "string" ? (appHost.split(".")[0] ?? "") : "",
+            env,
+          ),
         },
       }
     : undefined;
@@ -64,7 +81,8 @@ export interface Env
   extends QuotaEnv,
     BrokerGateEnv,
     ProvapiEnv,
-    Partial<BillingGateEnv> {
+    Partial<BillingGateEnv>,
+    Partial<LoginGateEnv> {
   DISPATCHER: DispatchNamespace;
   /** Platform D1 (installs metadata only; no customer data). */
   PLATFORM_DB: D1Database;

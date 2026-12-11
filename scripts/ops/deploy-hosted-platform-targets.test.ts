@@ -516,7 +516,7 @@ describe("deploy-hosted-platform.sh (targets)", () => {
   });
 
   describe("the opt-out keys (open-artifacts#2652): only where the tag's config turns the list on", () => {
-    const KEYS = ["OPTOUT_STORE_KEY", "OPTOUT_TOKEN_KEY"];
+    const KEYS = ["OPTOUT_STORE_KEY", "OPTOUT_TOKEN_KEY", "MEMBER_STORE_KEY"];
     const stg = ["oa-s-provisioner", "oa-s-auth-broker", "oa-s-billing"];
     const widgets = {
       "widgets.json": JSON.stringify([

@@ -20,6 +20,12 @@
       "import": "./dist/jobs.js",
       "default": "./dist/jobs.js"
     },
+    "./member-hash": {
+      "types": "./dist/member-hash.d.ts",
+      "workerd": "./src/member-hash.ts",
+      "import": "./dist/member-hash.js",
+      "default": "./dist/member-hash.js"
+    },
     "./names": {
       "types": "./dist/names.d.ts",
       "workerd": "./src/names.ts",

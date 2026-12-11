@@ -21,6 +21,7 @@
     "0017_email_optouts.sql": "c97c4dab96da5806de89f2bf116f37a736017705cc5ccc8b3fe2e6f67b3a5153",
     "0018_email_optout_undo.sql": "83159f60eacb5b8cb033ab8d8ba70a38f90ad75b3e0d32f569717c3a1808c7b6",
     "0019_install_contacts.sql": "0223ac62ab606f7d271f54449b2ad8bcde192c07ddf63d0d0d7d6ad86a725828",
-    "0020_referral_invites.sql": "75c5dd504039b4534cdba045ce63194f34dd9ddadd61aa36ab2b9c7868c10f4f"
+    "0020_referral_invites.sql": "75c5dd504039b4534cdba045ce63194f34dd9ddadd61aa36ab2b9c7868c10f4f",
+    "0021_member_index.sql": "ddd33a47d3ead57c244597fc79c933dde6341433a40b33d22a4f4a228af8e212"
   }
 }
