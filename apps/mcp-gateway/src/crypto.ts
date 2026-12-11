@@ -70,8 +70,8 @@ export async function verifyPkceS256(
 
 const SEALED = /^v1\.[A-Za-z0-9_-]+$/;
 
-/** GATEWAY_TOKEN_KEY: base64 or base64url of exactly 32 bytes. */
-export async function importTokenKey(secret: string | undefined) {
+/** GATEWAY_TOKEN_KEY's 32 bytes; it is base64 or base64url. */
+function tokenKeyBytes(secret: string | undefined): Uint8Array<ArrayBuffer> {
   if (!secret) throw new Error("GATEWAY_TOKEN_KEY is not set");
   let raw: Uint8Array<ArrayBuffer>;
   try {
@@ -83,10 +83,54 @@ export async function importTokenKey(secret: string | undefined) {
   }
   if (raw.byteLength !== 32)
     throw new Error("GATEWAY_TOKEN_KEY must be 32 bytes (AES-256)");
-  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [
-    "encrypt",
-    "decrypt",
-  ]);
+  return raw;
+}
+
+/** GATEWAY_TOKEN_KEY: base64 or base64url of exactly 32 bytes. */
+export async function importTokenKey(secret: string | undefined) {
+  return crypto.subtle.importKey(
+    "raw",
+    tokenKeyBytes(secret),
+    "AES-GCM",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/**
+ * An HMAC-SHA-256 key derived (HKDF) from GATEWAY_TOKEN_KEY for one purpose,
+ * so a MAC for one use never verifies as another, nor as a sealed value.
+ */
+export async function deriveMacKey(
+  secret: string | undefined,
+  purpose: string,
+): Promise<CryptoKey> {
+  const ikm = await crypto.subtle.importKey(
+    "raw",
+    tokenKeyBytes(secret),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(0),
+      info: enc.encode(`oagw:${purpose}`),
+    },
+    ikm,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign"],
+  );
+}
+
+/** base64url(HMAC-SHA-256(key, message)). */
+export async function mac(key: CryptoKey, message: string): Promise<string> {
+  return base64url(
+    new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message))),
+  );
 }
 
 /**

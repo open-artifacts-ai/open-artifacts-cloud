@@ -32,9 +32,15 @@ export async function resetDbs(): Promise<void> {
   await migrated;
   const g = raw.GATEWAY_DB;
   await g.batch(
-    ["tokens", "auth_codes", "grant_workspaces", "grants", "oauth_clients"].map(
-      (t) => g.prepare(`DELETE FROM ${t}`),
-    ),
+    [
+      "tokens",
+      "auth_codes",
+      "grant_workspaces",
+      "grants",
+      "oauth_clients",
+      "pending_authorizations",
+      "upstream_clients",
+    ].map((t) => g.prepare(`DELETE FROM ${t}`)),
   );
   const p = raw.PLATFORM_DB;
   await p.batch([
