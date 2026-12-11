@@ -20,6 +20,7 @@
     "0016_login_change_nonces.sql": "c969f83cf265128f5b85d32f8684b48d90cac623c22bcf817640eaf71e07d514",
     "0017_email_optouts.sql": "c97c4dab96da5806de89f2bf116f37a736017705cc5ccc8b3fe2e6f67b3a5153",
     "0018_email_optout_undo.sql": "83159f60eacb5b8cb033ab8d8ba70a38f90ad75b3e0d32f569717c3a1808c7b6",
-    "0019_install_contacts.sql": "0223ac62ab606f7d271f54449b2ad8bcde192c07ddf63d0d0d7d6ad86a725828"
+    "0019_install_contacts.sql": "0223ac62ab606f7d271f54449b2ad8bcde192c07ddf63d0d0d7d6ad86a725828",
+    "0020_referral_invites.sql": "75c5dd504039b4534cdba045ce63194f34dd9ddadd61aa36ab2b9c7868c10f4f"
   }
 }

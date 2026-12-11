@@ -130,7 +130,7 @@ async function createInvite(
   }
 
   await env.PLATFORM_DB.prepare(
-    `INSERT INTO referral_invites (code, owner_sub, owner_email, invited_email, status, created_at, updated_at)
+    `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)`,
   )
     .bind(code, ownerSub, p.email ?? "", email, now)
@@ -239,17 +239,17 @@ export async function claimInvite(
 > {
   const invite = await db
     .prepare(
-      "SELECT owner_sub, owner_email, status FROM referral_invites WHERE code = ?1",
+      "SELECT owner_sub, inviter_email, status FROM referral_invites WHERE code = ?1",
     )
     .bind(input.code)
-    .first<{ owner_sub: string; owner_email: string; status: string }>();
+    .first<{ owner_sub: string; inviter_email: string; status: string }>();
 
   if (invite?.status !== "pending") return { ok: false, error: "invalid_code" };
   if (invite.owner_sub === input.inviteeSub)
     return { ok: false, error: "self_referral" };
 
   const normalizedEmail = normEmail(input.inviteeEmail);
-  const ownerNormalized = normEmail(invite.owner_email);
+  const ownerNormalized = normEmail(invite.inviter_email);
   const inviteeDomain = normalizedEmail.split("@")[1];
   const ownerDomain = ownerNormalized.split("@")[1];
   if (inviteeDomain && ownerDomain && inviteeDomain === ownerDomain) {
@@ -288,7 +288,7 @@ export async function claimInvite(
           input.inviteeSub,
           normalizedEmail,
           invite.owner_sub,
-          invite.owner_email,
+          invite.inviter_email,
           now,
         ),
     ]);
@@ -322,7 +322,7 @@ export async function claimInvite(
   return {
     ok: true,
     inviterSub: invite.owner_sub,
-    inviterEmail: invite.owner_email,
+    inviterEmail: invite.inviter_email,
     claimId: claimRow?.id ?? 0,
   };
 }
@@ -419,15 +419,15 @@ export async function validateInviteCode(
 > {
   const invite = await db
     .prepare(
-      "SELECT owner_sub, owner_email, status FROM referral_invites WHERE code = ?1",
+      "SELECT owner_sub, inviter_email, status FROM referral_invites WHERE code = ?1",
     )
     .bind(code)
-    .first<{ owner_sub: string; owner_email: string; status: string }>();
+    .first<{ owner_sub: string; inviter_email: string; status: string }>();
 
   if (!invite) return { ok: false, error: "invalid_code" };
   if (invite.status !== "pending") return { ok: false, error: "code_used" };
 
-  const name = invite.owner_email.split("@")[0] || "Someone";
+  const name = invite.inviter_email.split("@")[0] || "Someone";
   return { ok: true, inviterName: name, inviterSub: invite.owner_sub };
 }
 
