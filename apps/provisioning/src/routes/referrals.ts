@@ -229,12 +229,15 @@ export interface ClaimInput {
   inviteeEmail: string;
 }
 
-export async function claimInvite(
+/**
+ * Read-only preflight check used by selfServePolicy before Turnstile/slug
+ * validation so a failed form submission never prematurely burns an invite code.
+ */
+export async function checkInviteClaimable(
   db: D1Database,
   input: ClaimInput,
-  now: number,
 ): Promise<
-  | { ok: true; inviterSub: string; inviterEmail: string; claimId: number }
+  | { ok: true; inviterSub: string; inviterEmail: string }
   | { ok: false; error: string }
 > {
   const invite = await db
@@ -268,6 +271,52 @@ export async function claimInvite(
     .bind(input.inviteeSub)
     .first();
   if (existingClaim) return { ok: false, error: "already_claimed" };
+
+  return {
+    ok: true,
+    inviterSub: invite.owner_sub,
+    inviterEmail: invite.inviter_email,
+  };
+}
+
+/** Roll back a freshly claimed invite if the subsequent install batch conflicts. */
+export async function releaseInviteClaim(
+  db: D1Database,
+  code: string,
+  inviteeSub: string,
+  now: number,
+): Promise<void> {
+  await db.batch([
+    db
+      .prepare(
+        "DELETE FROM referral_claims WHERE code = ?1 AND invitee_sub = ?2 AND status = 'joined'",
+      )
+      .bind(code, inviteeSub),
+    db
+      .prepare(
+        `UPDATE referral_invites SET status = 'pending', updated_at = ?2
+         WHERE code = ?1 AND status = 'claimed'
+           AND NOT EXISTS (SELECT 1 FROM referral_claims WHERE code = ?1)`,
+      )
+      .bind(code, now),
+  ]);
+}
+
+export async function claimInvite(
+  db: D1Database,
+  input: ClaimInput,
+  now: number,
+): Promise<
+  | { ok: true; inviterSub: string; inviterEmail: string; claimId: number }
+  | { ok: false; error: string }
+> {
+  const check = await checkInviteClaimable(db, input);
+  if (!check.ok) return check;
+  const normalizedEmail = normEmail(input.inviteeEmail);
+  const invite = {
+    owner_sub: check.inviterSub,
+    inviter_email: check.inviterEmail,
+  };
 
   let batch: D1Result[];
   try {

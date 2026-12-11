@@ -32,6 +32,11 @@ import { checkTurnstile } from "../signup/turnstile.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
 import { releaseDeletedSignupSlug, slugState } from "./reads.js";
+import {
+  checkInviteClaimable,
+  claimInvite,
+  releaseInviteClaim,
+} from "./referrals.js";
 import { claimAccount, resolveRelease } from "./writes.js";
 
 // R4 POST /installs (3.3, 3.6, 4.2, 7). One D1 batch writes the job, the
@@ -94,22 +99,60 @@ async function selfServePolicy(
   a: HandlerArgs,
   p: Principal & PrincipalFacts,
   body: Body,
-): Promise<{ hd: string | null; email: string }> {
+): Promise<{
+  hd: string | null;
+  email: string;
+  inviteCode: string | null;
+  admittedByInvite: boolean;
+}> {
   const { env, surface } = a;
   const testUser = isTestUser(p, env);
   const admitted = await admission(env, p);
   if (admitted === "closed") throw new ApiError("signups_closed");
-  // `invite` mode (#2096): not on the allow list. The contract's codes are
-  // public, so this is a 403 forbidden whose details.reason says why; the
-  // sign-up page sends the person to the waitlist.
-  if (admitted === "not_invited")
-    throw new ApiError(
-      "forbidden",
-      "Open Artifacts is in private beta. Join the waitlist.",
-      { reason: "not_invited" },
-    );
   // Self-serve is HTTP only: /mcp answers a user 401 before this (4.2).
   if (surface.kind !== "http") throw new ApiError("forbidden");
+  // `invite` mode (#2096): not on the allow list. With a valid referral
+  // invite code (#862), check claimability read-only here; the atomic claim
+  // happens in createInstall only after Turnstile, rate limit, email,
+  // liveClaim, and slug checks all pass so failed attempts never burn a code.
+  const rawInviteCode =
+    env.REFERRAL_INVITES === "1"
+      ? (surface.client.inviteCode ?? "").trim()
+      : "";
+  let inviteCode: string | null = null;
+  let admittedByInvite = false;
+  if (admitted === "not_invited") {
+    if (rawInviteCode && p.sub && p.email) {
+      const check = await checkInviteClaimable(env.PLATFORM_DB, {
+        code: rawInviteCode,
+        inviteeSub: p.sub,
+        inviteeEmail: p.email,
+      });
+      if (!check.ok)
+        throw new ApiError(
+          "forbidden",
+          "Open Artifacts is in private beta. Join the waitlist.",
+          { reason: "not_invited" },
+        );
+      inviteCode = rawInviteCode;
+      admittedByInvite = true;
+    } else {
+      throw new ApiError(
+        "forbidden",
+        "Open Artifacts is in private beta. Join the waitlist.",
+        { reason: "not_invited" },
+      );
+    }
+  } else if (rawInviteCode && p.sub && p.email) {
+    // Open signup / already allowlisted user who arrived via a referral link:
+    // record the referral if claimable without blocking signup if not.
+    const check = await checkInviteClaimable(env.PLATFORM_DB, {
+      code: rawInviteCode,
+      inviteeSub: p.sub,
+      inviteeEmail: p.email,
+    });
+    if (check.ok) inviteCode = rawInviteCode;
+  }
   if (body.turnstile === undefined) throw new ApiError("turnstile_failed");
   await checkTurnstile(env, {
     token: body.turnstile,
@@ -129,7 +172,7 @@ async function selfServePolicy(
       "Sign up with a Gmail address or a Google Workspace account.",
     );
   if (await liveClaim(env, p.sub)) throw new ApiError("signup_limit");
-  return { hd: p.hd ?? null, email: p.email };
+  return { hd: p.hd ?? null, email: p.email, inviteCode, admittedByInvite };
 }
 
 export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
@@ -211,6 +254,28 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
   const now = Date.now();
   const installId = newInstallId();
   const db = env.PLATFORM_DB;
+
+  // Claim the referral invite only after all policy, Turnstile, and slug checks
+  // have passed, and release it if the install batch hits a concurrent conflict.
+  let claimedCode: string | null = null;
+  if (ss?.inviteCode && ownerSub) {
+    const claim = await claimInvite(
+      db,
+      { code: ss.inviteCode, inviteeSub: ownerSub, inviteeEmail: ownerEmail },
+      now,
+    );
+    if (!claim.ok) {
+      if (ss.admittedByInvite)
+        throw new ApiError(
+          "forbidden",
+          "Open Artifacts is in private beta. Join the waitlist.",
+          { reason: "not_invited" },
+        );
+    } else {
+      claimedCode = ss.inviteCode;
+    }
+  }
+
   // The signup's id is its first create job's id (0007).
   const after = (jobId: string): D1PreparedStatement[] => [
     releaseDeletedSignupSlug(env, body.slug, now),
@@ -256,6 +321,8 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)`,
     },
     after,
     onConflict: async () => {
+      if (claimedCode && ownerSub)
+        await releaseInviteClaim(db, claimedCode, ownerSub, now);
       if (ownerSub && (await liveClaim(env, ownerSub)))
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");

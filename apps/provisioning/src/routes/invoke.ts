@@ -45,7 +45,7 @@ export type RouteInput = {
  * on /mcp (4.2).
  */
 export type Surface =
-  | { kind: "http"; client: { ip: string; host: string } }
+  | { kind: "http"; client: { ip: string; host: string; inviteCode?: string } }
   | {
       kind: "mcp";
       tool: AdminToolName | typeof DOMAIN_CODES_TOOL;
