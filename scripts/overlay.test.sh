@@ -1076,5 +1076,14 @@ check "naming guard names the offending symlink" \
   grep -q 'naming guard: scripts/ci/new-link.ts must start with cloud- or hosted-' "$T/out"
 rm "$T/ng/scripts/ci/new-link.ts"
 
+# pin-bump.ts CLOUD_OWNED_PATHS (the lockfile merge/verify) is equivalence.sh
+# CLOUD_OWNED (the file compare): one list, so a new cloud-owned package cannot
+# pass equivalence yet break the pin bump (run 48692545235, apps/mcp-gateway).
+sed -n '/^CLOUD_OWNED=(/,/^)/{/^CLOUD_OWNED=(/d;/^)/d;s/#.*//;s/[[:space:]]//g;/./p;}' "$EQUIV" | sort > "$T/owned-equiv"
+PB="$HERE/ci/pin-bump.ts" node --experimental-strip-types --no-warnings --input-type=module \
+  -e 'const m = await import(process.env.PB); console.log(m.CLOUD_OWNED_PATHS.join("\n"))' | sort > "$T/owned-pinbump"
+check "equivalence.sh CLOUD_OWNED is non-empty" test -s "$T/owned-equiv"
+check "pin-bump.ts CLOUD_OWNED_PATHS equals equivalence.sh CLOUD_OWNED" cmp -s "$T/owned-equiv" "$T/owned-pinbump"
+
 echo "overlay tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

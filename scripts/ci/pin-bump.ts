@@ -106,6 +106,27 @@ export function parsePrivatePaths(text: string): string[] {
   return out;
 }
 
+/**
+ * Whole packages born in this repo after the split: equivalence.sh's CLOUD_OWNED
+ * (overlay.test.sh keeps the two lists equal). Public's private-paths.txt is
+ * frozen at the split and never names them, so the lockfile merge and verify
+ * own their importers like a listed private path. Without this the merge drops
+ * a cloud-owned importer, `pnpm install --lockfile-only` re-resolves it, and the
+ * verify sees an importer public lacks (pin-bump run 48692545235, v0.419.1).
+ * Public shipping one of these paths fails the merge and verify, never passes.
+ */
+export const CLOUD_OWNED_PATHS: readonly string[] = ["apps/mcp-gateway"];
+
+/** Public importers under a cloud-owned path: a collision, never public's to own. */
+function publicCloudOwnedImporters(
+  pubImporters: ReadonlyMap<string, string>,
+  cloudOwned: readonly string[],
+): string[] {
+  return [...pubImporters.keys()]
+    .filter((k) => isPrivatePath(k, cloudOwned))
+    .sort(lexSort);
+}
+
 /** True when `path` is a listed private path or lives inside one. */
 export function isPrivatePath(
   path: string,
@@ -384,11 +405,14 @@ function formatLockfileMapSection(
  * - `packages` and `snapshots` take all entries from `publicLock` (public wins
  *   on key collision) plus any private-only entries from `privateLock`; pnpm
  *   prunes any unreachable entries when `--lockfile-only` runs.
+ * - `cloudOwned` paths (CLOUD_OWNED_PATHS) are private importers too; public
+ *   shipping an importer under one throws.
  */
 export function mergeLockfiles(o: {
   publicLock: string;
   privateLock: string;
   privatePaths: readonly string[];
+  cloudOwned?: readonly string[];
 }): string {
   const pub = splitLockfileTopLevel(o.publicLock);
   const priv = splitLockfileTopLevel(o.privateLock);
@@ -402,12 +426,19 @@ export function mergeLockfiles(o: {
 
   const pubImporters = parseLockfileMapSection(pubByName.get("importers"));
   const privImporters = parseLockfileMapSection(privByName.get("importers"));
+  const cloudOwned = o.cloudOwned ?? [];
+  const shipped = publicCloudOwnedImporters(pubImporters, cloudOwned);
+  if (shipped.length > 0)
+    throw new Error(
+      `public lockfile ships cloud-owned importer(s): ${shipped.join(", ")}`,
+    );
+  const owned = [...o.privatePaths, ...cloudOwned];
   const mergedImporters = new Map<string, string>();
   for (const [k, v] of pubImporters) {
-    if (!isPrivatePath(k, o.privatePaths)) mergedImporters.set(k, v);
+    if (!isPrivatePath(k, owned)) mergedImporters.set(k, v);
   }
   for (const [k, v] of privImporters) {
-    if (isPrivatePath(k, o.privatePaths)) mergedImporters.set(k, v);
+    if (isPrivatePath(k, owned)) mergedImporters.set(k, v);
   }
 
   const mergePublicWins = (name: "packages" | "snapshots") => {
@@ -483,6 +514,8 @@ const lexSort = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  *   identical normalized body (extra private-only packages are allowed).
  * - Every public entry in `snapshots` exists in `mergedLock`'s `snapshots` with
  *   identical normalized body (extra private-only snapshots are allowed).
+ * - `cloudOwned` importers are skipped like private ones, but any public importer
+ *   under a cloud-owned path is reported as `importers:<key>`.
  * Returns sorted drift descriptors (`section:<name>`, `importers:<key>`,
  * `packages:<key>`, `snapshots:<key>`).
  */
@@ -490,6 +523,7 @@ export function verifyMergedLockfile(o: {
   publicLock: string;
   mergedLock: string;
   privatePaths: readonly string[];
+  cloudOwned?: readonly string[];
 }): string[] {
   const pub = splitLockfileTopLevel(o.publicLock);
   const merged = splitLockfileTopLevel(o.mergedLock);
@@ -527,16 +561,21 @@ export function verifyMergedLockfile(o: {
   // 2. Non-private importers must match exactly by decoded key + normalized body.
   const pubImporters = parseLockfileMapSection(pubImpSec);
   const mergedImporters = parseLockfileMapSection(mergedImpSec);
-  const importerKeys = new Set<string>();
+  const cloudOwned = o.cloudOwned ?? [];
+  const owned = [...o.privatePaths, ...cloudOwned];
+  const importerKeys = new Set<string>(
+    publicCloudOwnedImporters(pubImporters, cloudOwned),
+  );
   for (const k of pubImporters.keys())
-    if (!isPrivatePath(k, o.privatePaths)) importerKeys.add(k);
+    if (!isPrivatePath(k, owned)) importerKeys.add(k);
   for (const k of mergedImporters.keys())
-    if (!isPrivatePath(k, o.privatePaths)) importerKeys.add(k);
+    if (!isPrivatePath(k, owned)) importerKeys.add(k);
 
   for (const k of [...importerKeys].sort(lexSort)) {
     const a = pubImporters.get(k);
     const b = mergedImporters.get(k);
     if (
+      isPrivatePath(k, cloudOwned) ||
       a === undefined ||
       b === undefined ||
       normalizeMapEntryBody(a) !== normalizeMapEntryBody(b)
@@ -1368,6 +1407,7 @@ function main(argv: string[]) {
       publicLock: readFileSync(flag(argv, "public"), "utf8"),
       privateLock: readFileSync(flag(argv, "private"), "utf8"),
       privatePaths,
+      cloudOwned: CLOUD_OWNED_PATHS,
     });
     const out = flag(argv, "out");
     writeFileSync(out, merged);
@@ -1384,6 +1424,7 @@ function main(argv: string[]) {
       publicLock: readFileSync(flag(argv, "public"), "utf8"),
       mergedLock: readFileSync(flag(argv, "merged"), "utf8"),
       privatePaths,
+      cloudOwned: CLOUD_OWNED_PATHS,
     });
     if (diffs.length > 0)
       throw new Error(

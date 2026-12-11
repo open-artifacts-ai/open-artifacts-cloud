@@ -275,7 +275,8 @@ done < "$plist"
 # list (frozen at S) never names. Each is CLOUD's like a listed path: its files
 # and its pnpm-lock importer are not compared. Unlike a listed path it is not
 # required to exist (an entry this tree lacks owns nothing). Public shipping
-# the path would already fail overlay.sh as a collision.
+# the path would already fail overlay.sh as a collision. pin-bump.ts
+# CLOUD_OWNED_PATHS is the same list for the lockfile merge (overlay.test.sh keeps them equal).
 # apps/mcp-gateway: the central MCP gateway Worker (cloud #849).
 CLOUD_OWNED=(
   apps/mcp-gateway
