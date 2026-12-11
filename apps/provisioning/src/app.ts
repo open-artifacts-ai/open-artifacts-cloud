@@ -35,6 +35,7 @@ import { BUSINESS_PATH_RE, businessApi } from "./routes/business.js";
 import { CLAIM_FREE_PATH, freeClaim } from "./routes/claim-free.js";
 import { bodyKeys, invokeRoute } from "./routes/invoke.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
+import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
@@ -170,6 +171,9 @@ async function route(
     return claimFreeRoute(req, env, clientIp(req));
   }
 
+  const refPath = host === "admin" ? REFERRAL_PATH_RE.exec(path) : null;
+  if (refPath) return referralRoute(req, env, clientIp(req), refPath[1] ?? "");
+
   const betaPath = host === "admin" ? BETA_PATH_RE.exec(path) : null;
   if (betaPath)
     return betaRoute(req, env, clientIp(req), betaPath[1] ?? "", url);
@@ -302,6 +306,40 @@ async function betaRoute(
       { method: req.method, sub, url, body: () => readJsonBody(req) },
       ip,
     );
+    return new Response(JSON.stringify(r.body), {
+      status: r.status,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      },
+    });
+  });
+}
+
+/**
+ * Referral invites (#862): the owner's invite management API. Admin host, so
+ * Origin was checked; authn, CSRF and the read or write limit run here.
+ * REFERRAL_INVITES must be "1"; else referralApi answers 404 (fail closed).
+ */
+async function referralRoute(
+  req: Request,
+  env: Env,
+  _ip: string,
+  sub: string,
+): Promise<Response> {
+  const p = await authenticate(req, env, "admin");
+  if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+  const c = checkCsrf(req, env, p);
+  if (c) return refuse(env, "csrf", c.code, req);
+  return guard(async () => {
+    const read = req.method === "GET";
+    const rl = await limit(env, read ? "read" : "write", p.rateKey);
+    if (rl) throw new ApiError(rl.code);
+    const r = await referralApi(env, p, {
+      method: req.method,
+      sub,
+      body: () => readJsonBody(req),
+    });
     return new Response(JSON.stringify(r.body), {
       status: r.status,
       headers: {
