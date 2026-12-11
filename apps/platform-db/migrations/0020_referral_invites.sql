@@ -20,7 +20,7 @@ CREATE INDEX IF NOT EXISTS idx_referral_invites_owner
 -- farming). The qualifying_event fires when they publish or connect an agent.
 CREATE TABLE IF NOT EXISTS referral_claims (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  code TEXT NOT NULL REFERENCES referral_invites(code),
+  code TEXT NOT NULL UNIQUE REFERENCES referral_invites(code),
   invitee_sub TEXT NOT NULL UNIQUE,
   invitee_email TEXT NOT NULL,
   inviter_sub TEXT NOT NULL,
@@ -33,8 +33,6 @@ CREATE TABLE IF NOT EXISTS referral_claims (
 );
 CREATE INDEX IF NOT EXISTS idx_referral_claims_inviter
   ON referral_claims (inviter_sub);
-CREATE INDEX IF NOT EXISTS idx_referral_claims_code
-  ON referral_claims (code);
 
 -- Earned free months ledger. Each row is one credit (1 Solo month or $10 off
 -- Team). Idempotency: one credit per claim, enforced by UNIQUE on claim_id.

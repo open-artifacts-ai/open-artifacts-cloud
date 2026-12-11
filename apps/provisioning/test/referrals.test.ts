@@ -104,7 +104,9 @@ describe("create invite", () => {
       code: string;
       quota: { used: number; left: number };
     };
-    expect(body.code).toMatch(/^OA-[A-F0-9]{4}-[A-F0-9]{4}$/);
+    expect(body.code).toMatch(
+      /^OA-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/,
+    );
     expect(body.quota.used).toBe(1);
     expect(body.quota.left).toBe(5);
   });
@@ -157,6 +159,13 @@ describe("create invite", () => {
       email: "not-an-email",
     });
     expect(r.status).toBeGreaterThanOrEqual(400);
+  });
+
+  it("rejects principals without sub", async () => {
+    const { env } = envWith();
+    const noSub: Principal = { ...ADMIN_P, sub: undefined };
+    const r = await call(env, noSub, "POST", "/create", {});
+    expect(r.status).toBe(403);
   });
 });
 
@@ -339,6 +348,31 @@ describe("claimInvite", () => {
     );
     expect(r4.ok).toBe(false);
     if (!r4.ok) expect(r4.error).toBe("domain_abuse");
+  });
+
+  it("concurrent claimInvite on the same code leaves only one claim", async () => {
+    const { env } = envWith();
+    const cr = await call(env, ADMIN_P, "POST", "/create", {});
+    const code = (cr.body as { code: string }).code;
+
+    const [r1, r2] = await Promise.all([
+      claimInvite(
+        db,
+        { code, inviteeSub: "race1", inviteeEmail: "race1@a.test" },
+        NOW,
+      ),
+      claimInvite(
+        db,
+        { code, inviteeSub: "race2", inviteeEmail: "race2@b.test" },
+        NOW,
+      ),
+    ]);
+    expect([r1.ok, r2.ok].filter(Boolean)).toHaveLength(1);
+    const cnt = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM referral_claims WHERE code = ?1")
+      .bind(code)
+      .first<{ cnt: number }>();
+    expect(cnt?.cnt).toBe(1);
   });
 });
 

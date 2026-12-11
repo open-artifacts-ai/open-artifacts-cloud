@@ -28,7 +28,13 @@ function generateCode(): string {
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
     "",
   );
-  return `OA-${hex.slice(0, 4).toUpperCase()}-${hex.slice(4, 8).toUpperCase()}`;
+  return `OA-${hex.slice(0, 4).toUpperCase()}-${hex.slice(4, 8).toUpperCase()}-${hex.slice(8, 12).toUpperCase()}-${hex.slice(12, 16).toUpperCase()}`;
+}
+
+function requireSub(p: Principal): string {
+  const sub = p.sub?.trim();
+  if (!sub) throw new ApiError("forbidden", "Missing user subject");
+  return sub;
 }
 
 async function ownerQuota(
@@ -54,11 +60,12 @@ const json = (body: unknown, status = 200) => ({
 // --- Route handlers ---
 
 async function listInvites(env: Env, p: Principal) {
+  const ownerSub = requireSub(p);
   const invites = await env.PLATFORM_DB.prepare(
     `SELECT code, invited_email, status, created_at, updated_at
      FROM referral_invites WHERE owner_sub = ?1 ORDER BY created_at DESC`,
   )
-    .bind(p.sub ?? "")
+    .bind(ownerSub)
     .all();
 
   const claims = await env.PLATFORM_DB.prepare(
@@ -68,7 +75,7 @@ async function listInvites(env: Env, p: Principal) {
      WHERE rc.inviter_sub = ?1
      ORDER BY rc.created_at DESC`,
   )
-    .bind(p.sub ?? "")
+    .bind(ownerSub)
     .all();
 
   const credits = await env.PLATFORM_DB.prepare(
@@ -77,10 +84,10 @@ async function listInvites(env: Env, p: Principal) {
      WHERE rc.owner_sub = ?1
      ORDER BY rc.created_at DESC`,
   )
-    .bind(p.sub ?? "")
+    .bind(ownerSub)
     .all();
 
-  const quota = await ownerQuota(env.PLATFORM_DB, p.sub ?? "");
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
 
   return json({
     invites: invites.results,
@@ -96,11 +103,17 @@ async function createInvite(
   body: Record<string, unknown>,
   now: number,
 ) {
-  const quota = await ownerQuota(env.PLATFORM_DB, p.sub ?? "");
+  const ownerSub = requireSub(p);
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
   if (quota.left <= 0) throw new ApiError("signup_limit", "All 6 invites used");
 
   const code = generateCode();
-  const email = body.email ? normEmail(String(body.email)) : null;
+  let email: string | null = null;
+  if (body.email !== undefined && body.email !== null && body.email !== "") {
+    if (typeof body.email !== "string")
+      throw new ApiError("invalid_input", "Invalid email address");
+    email = normEmail(body.email);
+  }
 
   if (email) {
     if (!ADDRESS_RE.test(email))
@@ -110,7 +123,7 @@ async function createInvite(
     const existing = await env.PLATFORM_DB.prepare(
       "SELECT 1 FROM referral_invites WHERE owner_sub = ?1 AND invited_email = ?2 AND status != 'revoked'",
     )
-      .bind(p.sub ?? "", email)
+      .bind(ownerSub, email)
       .first();
     if (existing)
       throw new ApiError("invalid_input", "Already invited this email");
@@ -120,7 +133,7 @@ async function createInvite(
     `INSERT INTO referral_invites (code, owner_sub, owner_email, invited_email, status, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)`,
   )
-    .bind(code, p.sub ?? "", p.email ?? "", email, now)
+    .bind(code, ownerSub, p.email ?? "", email, now)
     .run();
 
   await audit(env, {
@@ -172,7 +185,8 @@ async function revokeInvite(
   body: Record<string, unknown>,
   now: number,
 ) {
-  const code = String(body.code ?? "");
+  const ownerSub = requireSub(p);
+  const code = typeof body.code === "string" ? body.code : "";
   if (!code) throw new ApiError("invalid_input", "Missing code");
 
   const invite = await env.PLATFORM_DB.prepare(
@@ -182,7 +196,7 @@ async function revokeInvite(
     .first<{ status: string; owner_sub: string }>();
 
   if (!invite) throw new ApiError("not_found", "Invite not found");
-  if (invite.owner_sub !== (p.sub ?? ""))
+  if (invite.owner_sub !== ownerSub)
     throw new ApiError("forbidden", "Not your invite");
   if (invite.status !== "pending")
     throw new ApiError(
@@ -190,11 +204,13 @@ async function revokeInvite(
       `Cannot revoke a ${invite.status} invite`,
     );
 
-  await env.PLATFORM_DB.prepare(
-    "UPDATE referral_invites SET status = 'revoked', updated_at = ?2 WHERE code = ?1",
+  const res = await env.PLATFORM_DB.prepare(
+    "UPDATE referral_invites SET status = 'revoked', updated_at = ?2 WHERE code = ?1 AND owner_sub = ?3 AND status = 'pending'",
   )
-    .bind(code, now)
+    .bind(code, now, ownerSub)
     .run();
+  if (!res.meta?.changes)
+    throw new ApiError("invalid_state", "Invite is no longer pending");
 
   await audit(env, {
     action: REFERRAL_ACTIONS.revoke,
@@ -203,7 +219,7 @@ async function revokeInvite(
     detail: { code },
   });
 
-  const quota = await ownerQuota(env.PLATFORM_DB, p.sub ?? "");
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
   return json({ ok: true, quota: { max: MAX_INVITES, ...quota } });
 }
 
@@ -239,9 +255,9 @@ export async function claimInvite(
   if (inviteeDomain && ownerDomain && inviteeDomain === ownerDomain) {
     const existingSameDomain = await db
       .prepare(
-        "SELECT COUNT(*) AS cnt FROM referral_claims WHERE inviter_sub = ?1 AND invitee_email LIKE ?2",
+        "SELECT COUNT(*) AS cnt FROM referral_claims WHERE inviter_sub = ?1 AND LOWER(SUBSTR(invitee_email, INSTR(invitee_email, '@') + 1)) = ?2",
       )
-      .bind(invite.owner_sub, `%@${inviteeDomain}`)
+      .bind(invite.owner_sub, inviteeDomain)
       .first<{ cnt: number }>();
     if ((existingSameDomain?.cnt ?? 0) >= 3)
       return { ok: false, error: "domain_abuse" };
@@ -253,29 +269,47 @@ export async function claimInvite(
     .first();
   if (existingClaim) return { ok: false, error: "already_claimed" };
 
-  const batch = await db.batch([
-    db
-      .prepare(
-        "UPDATE referral_invites SET status = 'claimed', updated_at = ?2 WHERE code = ?1 AND status = 'pending'",
-      )
-      .bind(input.code, now),
-    db
-      .prepare(
-        `INSERT INTO referral_claims (code, invitee_sub, invitee_email, inviter_sub, inviter_email, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'joined', ?6, ?6)`,
-      )
-      .bind(
-        input.code,
-        input.inviteeSub,
-        normalizedEmail,
-        invite.owner_sub,
-        invite.owner_email,
-        now,
-      ),
-  ]);
+  let batch: D1Result[];
+  try {
+    batch = await db.batch([
+      db
+        .prepare(
+          "UPDATE referral_invites SET status = 'claimed', updated_at = ?2 WHERE code = ?1 AND status = 'pending'",
+        )
+        .bind(input.code, now),
+      db
+        .prepare(
+          `INSERT INTO referral_claims (code, invitee_sub, invitee_email, inviter_sub, inviter_email, status, created_at, updated_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, 'joined', ?6, ?6
+           WHERE EXISTS (SELECT 1 FROM referral_invites WHERE code = ?1 AND status = 'claimed')`,
+        )
+        .bind(
+          input.code,
+          input.inviteeSub,
+          normalizedEmail,
+          invite.owner_sub,
+          invite.owner_email,
+          now,
+        ),
+    ]);
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes("UNIQUE") || msg.includes("constraint")) {
+      if (msg.includes("invitee_sub"))
+        return { ok: false, error: "already_claimed" };
+      return { ok: false, error: "race_condition" };
+    }
+    throw e;
+  }
 
   const updateResult = batch[0] as D1Result;
-  if (!updateResult.meta?.changes || updateResult.meta.changes === 0)
+  const insertResult = batch[1] as D1Result;
+  if (
+    !updateResult.meta?.changes ||
+    updateResult.meta.changes === 0 ||
+    !insertResult.meta?.changes ||
+    insertResult.meta.changes === 0
+  )
     return { ok: false, error: "race_condition" };
 
   const claimRow = await db
@@ -325,12 +359,13 @@ export async function qualifyClaim(
   if (claim.status === "qualified")
     return { ok: false, error: "already_qualified" };
 
-  await db
+  const res = await db
     .prepare(
-      "UPDATE referral_claims SET status = 'qualified', qualifying_event = ?2, qualified_at = ?3, updated_at = ?3 WHERE id = ?1",
+      "UPDATE referral_claims SET status = 'qualified', qualifying_event = ?2, qualified_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'joined'",
     )
     .bind(claim.id, event, now)
     .run();
+  if (!res.meta?.changes) return { ok: false, error: "already_qualified" };
 
   return {
     ok: true,
@@ -358,13 +393,14 @@ export async function issueCredit(
     .first();
   if (existing) return { ok: false, error: "already_credited" };
 
-  await db
+  const res = await db
     .prepare(
-      `INSERT INTO referral_credits (owner_sub, claim_id, amount_cents, stripe_credit_id, status, created_at)
+      `INSERT OR IGNORE INTO referral_credits (owner_sub, claim_id, amount_cents, stripe_credit_id, status, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
     )
     .bind(ownerSub, claimId, amount, stripeCreditId ?? null, status, now)
     .run();
+  if (!res.meta?.changes) return { ok: false, error: "already_credited" };
 
   const row = await db
     .prepare("SELECT id FROM referral_credits WHERE claim_id = ?1")
@@ -391,7 +427,7 @@ export async function validateInviteCode(
   if (!invite) return { ok: false, error: "invalid_code" };
   if (invite.status !== "pending") return { ok: false, error: "code_used" };
 
-  const name = invite.owner_email.split("@")[0] ?? "Someone";
+  const name = invite.owner_email.split("@")[0] || "Someone";
   return { ok: true, inviterName: name, inviterSub: invite.owner_sub };
 }
 
