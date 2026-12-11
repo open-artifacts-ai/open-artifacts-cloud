@@ -504,6 +504,30 @@ function normalizeTopLevelSection(section: LockfileSection): string {
 const lexSort = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
+ * True only when a public snapshot marked `optional: true` lost that flag and
+ * nothing else in the merged lockfile: a private importer (e.g.
+ * packages/provision) needs the package as a required dependency, so pnpm
+ * legitimately drops `optional: true` on re-resolution. Both args are
+ * `normalizeMapEntryBody` output. Never used for `packages`; the reverse
+ * (merged adding `optional: true`) and any other change are not matched.
+ */
+function snapshotOnlyDropsOptional(pub: string, merged: string): boolean {
+  const [pubValue, ...pubRest] = pub.split("\n");
+  if (pubValue !== "" || pubRest.length === 0) return false;
+  const propIndent = /^[ \t]*/.exec(pubRest[0] ?? "")?.[0] ?? "";
+  const isProp = (l: string) =>
+    l.startsWith(propIndent) && !/^[ \t]/.test(l.slice(propIndent.length));
+  const optionalLines = pubRest.filter(
+    (l) => isProp(l) && /^optional:[ \t]*true[ \t]*$/.test(l.trimStart()),
+  );
+  if (optionalLines.length !== 1) return false;
+  const remaining = pubRest.filter((l) => l !== optionalLines[0]);
+  const expected =
+    remaining.length === 0 ? "{}" : ["", ...remaining].join("\n");
+  return merged === expected;
+}
+
+/**
  * Verifies `mergedLock` against `publicLock` after `pnpm install --lockfile-only`:
  * - Every top-level section outside `importers`/`packages`/`snapshots`
  *   (`lockfileVersion`, `settings`, `catalogs`, `overrides`, `patchedDependencies`,
@@ -513,7 +537,9 @@ const lexSort = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * - Every public entry in `packages` exists in `mergedLock`'s `packages` with
  *   identical normalized body (extra private-only packages are allowed).
  * - Every public entry in `snapshots` exists in `mergedLock`'s `snapshots` with
- *   identical normalized body (extra private-only snapshots are allowed).
+ *   identical normalized body (extra private-only snapshots are allowed), except
+ *   that a public `optional: true` snapshot may lose only that flag (a private
+ *   importer requires it). Adding `optional: true` is still drift.
  * - `cloudOwned` importers are skipped like private ones, but any public importer
  *   under a cloud-owned path is reported as `importers:<key>`.
  * Returns sorted drift descriptors (`section:<name>`, `importers:<key>`,
@@ -591,10 +617,15 @@ export function verifyMergedLockfile(o: {
     for (const k of [...pubEntries.keys()].sort(lexSort)) {
       const a = pubEntries.get(k);
       const b = mergedEntries.get(k);
+      if (a === undefined || b === undefined) {
+        diffs.push(`${name}:${k}`);
+        continue;
+      }
+      const na = normalizeMapEntryBody(a);
+      const nb = normalizeMapEntryBody(b);
       if (
-        a === undefined ||
-        b === undefined ||
-        normalizeMapEntryBody(a) !== normalizeMapEntryBody(b)
+        na !== nb &&
+        !(name === "snapshots" && snapshotOnlyDropsOptional(na, nb))
       ) {
         diffs.push(`${name}:${k}`);
       }

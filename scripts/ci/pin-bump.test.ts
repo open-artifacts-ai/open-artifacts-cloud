@@ -2245,6 +2245,165 @@ describe("lockfile seeding and verification (mergeLockfiles / verifyMergedLockfi
     }
   });
 
+  // Public reaches aws4fetch@1.0.20 only via unstorage's optionalDependencies
+  // (optional: true); cloud's packages/provision requires it, so pnpm drops the
+  // flag on re-resolution. Only that one-way change is allowed, and only in snapshots.
+  const OPTIONAL_PUBLIC_LOCK = PUBLIC_LOCK.replace(
+    "snapshots:\n",
+    [
+      "snapshots:",
+      "",
+      "  aws4fetch@1.0.20:",
+      "    optional: true",
+      "",
+      "  multi@2.0.0:",
+      "    dependencies:",
+      "      dep-a: 1.0.0",
+      "    optional: true",
+      "    optionalDependencies:",
+      "      dep-b: 2.0.0",
+      "    transitivePeerDependencies:",
+      "      - peer-c",
+      "",
+    ].join("\n"),
+  );
+  const optionalMerged = () =>
+    mergeLockfiles({
+      publicLock: OPTIONAL_PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+  const verifyOptional = (
+    mergedLock: string,
+    publicLock = OPTIONAL_PUBLIC_LOCK,
+  ) =>
+    verifyMergedLockfile({
+      publicLock,
+      mergedLock,
+      privatePaths: PRIVATE_PATHS,
+    });
+  const dropSole = (l: string) =>
+    l.replace(
+      "  aws4fetch@1.0.20:\n    optional: true\n",
+      "  aws4fetch@1.0.20: {}\n",
+    );
+  const dropMulti = (l: string) =>
+    l.replace(
+      "      dep-a: 1.0.0\n    optional: true\n",
+      "      dep-a: 1.0.0\n",
+    );
+
+  it("verifyMergedLockfile allows a public optional: true snapshot to lose only that flag ({} and multi-field)", () => {
+    const merged = optionalMerged();
+    expect(merged).toContain("  aws4fetch@1.0.20:\n    optional: true\n");
+    expect(verifyOptional(merged)).toEqual([]);
+    const sole = dropSole(merged);
+    expect(sole).not.toBe(merged);
+    expect(verifyOptional(sole)).toEqual([]);
+    const multi = dropMulti(merged);
+    expect(multi).not.toBe(merged);
+    expect(verifyOptional(multi)).toEqual([]);
+    expect(verifyOptional(dropMulti(sole))).toEqual([]);
+  });
+
+  it("verifyMergedLockfile rejects a required public snapshot becoming optional: true", () => {
+    // Public required, merged optional: the reverse of the allowed case.
+    const requiredPublic = dropMulti(dropSole(OPTIONAL_PUBLIC_LOCK));
+    const merged = mergeLockfiles({
+      publicLock: requiredPublic,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(verifyOptional(merged, requiredPublic)).toEqual([]);
+    expect(
+      verifyOptional(
+        merged
+          .replace(
+            "  aws4fetch@1.0.20: {}\n",
+            "  aws4fetch@1.0.20:\n    optional: true\n",
+          )
+          .replace(
+            "      dep-a: 1.0.0\n",
+            "      dep-a: 1.0.0\n    optional: true\n",
+          )
+          .replace(
+            "      from-public: 1.0.0\n",
+            "      from-public: 1.0.0\n    optional: true\n",
+          ),
+        requiredPublic,
+      ),
+    ).toEqual([
+      "snapshots:aws4fetch@1.0.20",
+      "snapshots:multi@2.0.0",
+      "snapshots:shared-pkg@1.0.0",
+    ]);
+  });
+
+  it("verifyMergedLockfile rejects dropping optional: true alongside any other snapshot or packages change", () => {
+    const merged = optionalMerged();
+    // Dependency altered while optional: true is dropped.
+    expect(
+      verifyOptional(dropMulti(merged).replace("dep-a: 1.0.0", "dep-a: 1.0.1")),
+    ).toEqual(["snapshots:multi@2.0.0"]);
+    // Another field removed while optional: true is dropped.
+    expect(
+      verifyOptional(
+        dropMulti(merged).replace(
+          "    transitivePeerDependencies:\n      - peer-c\n",
+          "",
+        ),
+      ),
+    ).toEqual(["snapshots:multi@2.0.0"]);
+    // A field added while optional: true is dropped.
+    expect(
+      verifyOptional(
+        dropSole(merged).replace(
+          "  aws4fetch@1.0.20: {}\n",
+          "  aws4fetch@1.0.20:\n    dependencies:\n      evil: 6.6.6\n",
+        ),
+      ),
+    ).toEqual(["snapshots:aws4fetch@1.0.20"]);
+    // optional: false is not a drop.
+    expect(
+      verifyOptional(
+        merged.replace(
+          "  aws4fetch@1.0.20:\n    optional: true\n",
+          "  aws4fetch@1.0.20:\n    optional: false\n",
+        ),
+      ),
+    ).toEqual(["snapshots:aws4fetch@1.0.20"]);
+    // packages entries never get the relaxation, alone or with a valid drop.
+    const optionalPkgPublic = OPTIONAL_PUBLIC_LOCK.replace(
+      "    resolution: {integrity: sha512-PUB-WINS==}\n",
+      "    resolution: {integrity: sha512-PUB-WINS==}\n    optional: true\n",
+    );
+    const pkgMerged = mergeLockfiles({
+      publicLock: optionalPkgPublic,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(verifyOptional(pkgMerged, optionalPkgPublic)).toEqual([]);
+    const pkgDropped = pkgMerged.replace(
+      "    resolution: {integrity: sha512-PUB-WINS==}\n    optional: true\n",
+      "    resolution: {integrity: sha512-PUB-WINS==}\n",
+    );
+    expect(pkgDropped).not.toBe(pkgMerged);
+    expect(verifyOptional(pkgDropped, optionalPkgPublic)).toEqual([
+      "packages:shared-pkg@1.0.0",
+    ]);
+    expect(verifyOptional(dropSole(pkgDropped), optionalPkgPublic)).toEqual([
+      "packages:shared-pkg@1.0.0",
+    ]);
+    expect(
+      verifyOptional(
+        dropSole(merged).replace(
+          "resolution: {integrity: sha512-PUB-WINS==}",
+          "resolution: {integrity: sha512-TAMPERED==}",
+        ),
+      ),
+    ).toEqual(["packages:shared-pkg@1.0.0"]);
+  });
+
   it("refuses lockfiles missing an importers section", () => {
     expect(() =>
       mergeLockfiles({
