@@ -71,6 +71,9 @@ const TABLES = [
   "login_change_nonces",
   "email_optouts",
   "email_optouts_install",
+  "referral_credits",
+  "referral_claims",
+  "referral_invites",
 ];
 export async function resetDb() {
   await migrate();

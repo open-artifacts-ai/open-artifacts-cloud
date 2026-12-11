@@ -906,7 +906,7 @@ describe("0018_email_optout_undo (recipient undo, open-artifacts#2665)", () => {
 
 describe("0019_install_contacts (cloud #721)", () => {
   it("follows 0018 and only creates install_contacts, with no address column", () => {
-    expect(migrationFiles.slice(17)).toEqual([
+    expect(migrationFiles.slice(17, 19)).toEqual([
       "0018_email_optout_undo.sql",
       "0019_install_contacts.sql",
     ]);
@@ -922,5 +922,28 @@ describe("0019_install_contacts (cloud #721)", () => {
         }[]
       ).map((c) => c.name),
     ).toEqual(["install_id", "seq", "applied_at"]);
+  });
+});
+
+describe("0020_referral_invites (cloud #862)", () => {
+  it("follows 0019 and creates referral_invites, referral_claims, and referral_credits", () => {
+    expect(migrationFiles.slice(18, 20)).toEqual([
+      "0019_install_contacts.sql",
+      "0020_referral_invites.sql",
+    ]);
+    const sql = migrationSql("0020_referral_invites.sql")
+      .replace(/--[^\n]*/g, "")
+      .trim();
+    expect(sql).not.toMatch(/\b(?:DROP|RENAME|DELETE|ALTER|UPDATE)\b/i);
+    const db = platformDb();
+    expect(cols(db, "referral_invites").map((c) => c.split(" ")[0])).toEqual([
+      "code",
+      "owner_sub",
+      "inviter_email",
+      "invited_email",
+      "status",
+      "created_at",
+      "updated_at",
+    ]);
   });
 });

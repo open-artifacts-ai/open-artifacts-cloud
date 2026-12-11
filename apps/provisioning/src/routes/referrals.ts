@@ -1,0 +1,545 @@
+import { API_ERROR_STATUS } from "@oa/provisioning-contract/error-codes";
+import { audit } from "../audit.js";
+import type { Env } from "../env.js";
+import { ApiError } from "../errors.js";
+import type { Principal } from "../principal.js";
+import { ADDRESS_RE, REPLY_TO, SENDER_NAME } from "../signup/approval-email.js";
+import { normEmail } from "../signup/gate.js";
+
+const MAX_INVITES = 6;
+const CODE_BYTES = 16;
+const SOLO_MONTH_CENTS = 100;
+const TEAM_CREDIT_CENTS = 1000;
+
+export const REFERRAL_PATH_RE = /^\/api\/v1\/referrals(\/[^?]*)?$/;
+
+export const REFERRAL_ACTIONS = {
+  createInvite: "referral.create_invite",
+  sendEmail: "referral.send_email",
+  revoke: "referral.revoke",
+  claim: "referral.claim",
+  qualify: "referral.qualify",
+  credit: "referral.credit",
+  emailFailed: "referral.email_failed",
+} as const;
+
+function generateCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(CODE_BYTES));
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
+  return `OA-${hex.slice(0, 4).toUpperCase()}-${hex.slice(4, 8).toUpperCase()}-${hex.slice(8, 12).toUpperCase()}-${hex.slice(12, 16).toUpperCase()}`;
+}
+
+function requireSub(p: Principal): string {
+  const sub = p.sub?.trim();
+  if (!sub) throw new ApiError("forbidden", "Missing user subject");
+  return sub;
+}
+
+async function ownerQuota(
+  db: D1Database,
+  ownerSub: string,
+): Promise<{ used: number; left: number }> {
+  const row = await db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM referral_invites WHERE owner_sub = ?1 AND status != 'revoked'",
+    )
+    .bind(ownerSub)
+    .first<{ cnt: number }>();
+  const used = row?.cnt ?? 0;
+  return { used, left: Math.max(0, MAX_INVITES - used) };
+}
+
+const json = (body: unknown, status = 200) => ({
+  status,
+  body,
+  headers: {} as Record<string, string>,
+});
+
+// --- Route handlers ---
+
+async function listInvites(env: Env, p: Principal) {
+  const ownerSub = requireSub(p);
+  const invites = await env.PLATFORM_DB.prepare(
+    `SELECT code, invited_email, status, created_at, updated_at
+     FROM referral_invites WHERE owner_sub = ?1 ORDER BY created_at DESC`,
+  )
+    .bind(ownerSub)
+    .all();
+
+  const claims = await env.PLATFORM_DB.prepare(
+    `SELECT rc.code, rc.invitee_email, rc.status, rc.qualifying_event,
+            rc.qualified_at, rc.created_at
+     FROM referral_claims rc
+     WHERE rc.inviter_sub = ?1
+     ORDER BY rc.created_at DESC`,
+  )
+    .bind(ownerSub)
+    .all();
+
+  const credits = await env.PLATFORM_DB.prepare(
+    `SELECT rc.amount_cents, rc.status, rc.created_at, rc.claim_id
+     FROM referral_credits rc
+     WHERE rc.owner_sub = ?1
+     ORDER BY rc.created_at DESC`,
+  )
+    .bind(ownerSub)
+    .all();
+
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
+
+  return json({
+    invites: invites.results,
+    claims: claims.results,
+    credits: credits.results,
+    quota: { max: MAX_INVITES, ...quota },
+  });
+}
+
+async function createInvite(
+  env: Env,
+  p: Principal,
+  body: Record<string, unknown>,
+  now: number,
+) {
+  const ownerSub = requireSub(p);
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
+  if (quota.left <= 0) throw new ApiError("signup_limit", "All 6 invites used");
+
+  const code = generateCode();
+  let email: string | null = null;
+  if (body.email !== undefined && body.email !== null && body.email !== "") {
+    if (typeof body.email !== "string")
+      throw new ApiError("invalid_input", "Invalid email address");
+    email = normEmail(body.email);
+  }
+
+  if (email) {
+    if (!ADDRESS_RE.test(email))
+      throw new ApiError("invalid_input", "Invalid email address");
+    if (normEmail(p.email ?? "") === email)
+      throw new ApiError("invalid_input", "Cannot invite yourself");
+    const existing = await env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM referral_invites WHERE owner_sub = ?1 AND invited_email = ?2 AND status != 'revoked'",
+    )
+      .bind(ownerSub, email)
+      .first();
+    if (existing)
+      throw new ApiError("invalid_input", "Already invited this email");
+  }
+
+  await env.PLATFORM_DB.prepare(
+    `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)`,
+  )
+    .bind(code, ownerSub, p.email ?? "", email, now)
+    .run();
+
+  await audit(env, {
+    action: REFERRAL_ACTIONS.createInvite,
+    actor: p,
+    outcome: "ok",
+    detail: { code, email },
+  });
+
+  if (email && env.WELCOME_EMAIL && env.WELCOME_FROM) {
+    try {
+      const msg = inviteEmail({
+        from: env.WELCOME_FROM,
+        to: email,
+        inviterName: p.label,
+        code,
+        appDomain: env.APP_DOMAIN,
+      });
+      await env.WELCOME_EMAIL.send(msg);
+      await audit(env, {
+        action: REFERRAL_ACTIONS.sendEmail,
+        actor: p,
+        outcome: "ok",
+        detail: { code, to: email },
+      });
+    } catch {
+      await audit(env, {
+        action: REFERRAL_ACTIONS.emailFailed,
+        actor: p,
+        outcome: "error",
+        detail: { code, to: email },
+      });
+    }
+  }
+
+  return json(
+    {
+      code,
+      email,
+      quota: { max: MAX_INVITES, used: quota.used + 1, left: quota.left - 1 },
+    },
+    201,
+  );
+}
+
+async function revokeInvite(
+  env: Env,
+  p: Principal,
+  body: Record<string, unknown>,
+  now: number,
+) {
+  const ownerSub = requireSub(p);
+  const code = typeof body.code === "string" ? body.code : "";
+  if (!code) throw new ApiError("invalid_input", "Missing code");
+
+  const invite = await env.PLATFORM_DB.prepare(
+    "SELECT status, owner_sub FROM referral_invites WHERE code = ?1",
+  )
+    .bind(code)
+    .first<{ status: string; owner_sub: string }>();
+
+  if (!invite) throw new ApiError("not_found", "Invite not found");
+  if (invite.owner_sub !== ownerSub)
+    throw new ApiError("forbidden", "Not your invite");
+  if (invite.status !== "pending")
+    throw new ApiError(
+      "invalid_state",
+      `Cannot revoke a ${invite.status} invite`,
+    );
+
+  const res = await env.PLATFORM_DB.prepare(
+    "UPDATE referral_invites SET status = 'revoked', updated_at = ?2 WHERE code = ?1 AND owner_sub = ?3 AND status = 'pending'",
+  )
+    .bind(code, now, ownerSub)
+    .run();
+  if (!res.meta?.changes)
+    throw new ApiError("invalid_state", "Invite is no longer pending");
+
+  await audit(env, {
+    action: REFERRAL_ACTIONS.revoke,
+    actor: p,
+    outcome: "ok",
+    detail: { code },
+  });
+
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
+  return json({ ok: true, quota: { max: MAX_INVITES, ...quota } });
+}
+
+export interface ClaimInput {
+  code: string;
+  inviteeSub: string;
+  inviteeEmail: string;
+}
+
+export async function claimInvite(
+  db: D1Database,
+  input: ClaimInput,
+  now: number,
+): Promise<
+  | { ok: true; inviterSub: string; inviterEmail: string; claimId: number }
+  | { ok: false; error: string }
+> {
+  const invite = await db
+    .prepare(
+      "SELECT owner_sub, inviter_email, status FROM referral_invites WHERE code = ?1",
+    )
+    .bind(input.code)
+    .first<{ owner_sub: string; inviter_email: string; status: string }>();
+
+  if (invite?.status !== "pending") return { ok: false, error: "invalid_code" };
+  if (invite.owner_sub === input.inviteeSub)
+    return { ok: false, error: "self_referral" };
+
+  const normalizedEmail = normEmail(input.inviteeEmail);
+  const ownerNormalized = normEmail(invite.inviter_email);
+  const inviteeDomain = normalizedEmail.split("@")[1];
+  const ownerDomain = ownerNormalized.split("@")[1];
+  if (inviteeDomain && ownerDomain && inviteeDomain === ownerDomain) {
+    const existingSameDomain = await db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM referral_claims WHERE inviter_sub = ?1 AND LOWER(SUBSTR(invitee_email, INSTR(invitee_email, '@') + 1)) = ?2",
+      )
+      .bind(invite.owner_sub, inviteeDomain)
+      .first<{ cnt: number }>();
+    if ((existingSameDomain?.cnt ?? 0) >= 3)
+      return { ok: false, error: "domain_abuse" };
+  }
+
+  const existingClaim = await db
+    .prepare("SELECT 1 FROM referral_claims WHERE invitee_sub = ?1")
+    .bind(input.inviteeSub)
+    .first();
+  if (existingClaim) return { ok: false, error: "already_claimed" };
+
+  let batch: D1Result[];
+  try {
+    batch = await db.batch([
+      db
+        .prepare(
+          "UPDATE referral_invites SET status = 'claimed', updated_at = ?2 WHERE code = ?1 AND status = 'pending'",
+        )
+        .bind(input.code, now),
+      db
+        .prepare(
+          `INSERT INTO referral_claims (code, invitee_sub, invitee_email, inviter_sub, inviter_email, status, created_at, updated_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, 'joined', ?6, ?6
+           WHERE EXISTS (SELECT 1 FROM referral_invites WHERE code = ?1 AND status = 'claimed')`,
+        )
+        .bind(
+          input.code,
+          input.inviteeSub,
+          normalizedEmail,
+          invite.owner_sub,
+          invite.inviter_email,
+          now,
+        ),
+    ]);
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes("UNIQUE") || msg.includes("constraint")) {
+      if (msg.includes("invitee_sub"))
+        return { ok: false, error: "already_claimed" };
+      return { ok: false, error: "race_condition" };
+    }
+    throw e;
+  }
+
+  const updateResult = batch[0] as D1Result;
+  const insertResult = batch[1] as D1Result;
+  if (
+    !updateResult.meta?.changes ||
+    updateResult.meta.changes === 0 ||
+    !insertResult.meta?.changes ||
+    insertResult.meta.changes === 0
+  )
+    return { ok: false, error: "race_condition" };
+
+  const claimRow = await db
+    .prepare(
+      "SELECT id FROM referral_claims WHERE code = ?1 AND invitee_sub = ?2",
+    )
+    .bind(input.code, input.inviteeSub)
+    .first<{ id: number }>();
+
+  return {
+    ok: true,
+    inviterSub: invite.owner_sub,
+    inviterEmail: invite.inviter_email,
+    claimId: claimRow?.id ?? 0,
+  };
+}
+
+export async function qualifyClaim(
+  db: D1Database,
+  inviteeSub: string,
+  event: string,
+  now: number,
+): Promise<
+  | {
+      ok: true;
+      claimId: number;
+      inviterSub: string;
+      inviterEmail: string;
+      inviteeEmail: string;
+    }
+  | { ok: false; error: string }
+> {
+  const claim = await db
+    .prepare(
+      "SELECT id, inviter_sub, inviter_email, invitee_email, status FROM referral_claims WHERE invitee_sub = ?1",
+    )
+    .bind(inviteeSub)
+    .first<{
+      id: number;
+      inviter_sub: string;
+      inviter_email: string;
+      invitee_email: string;
+      status: string;
+    }>();
+
+  if (!claim) return { ok: false, error: "no_claim" };
+  if (claim.status === "qualified")
+    return { ok: false, error: "already_qualified" };
+
+  const res = await db
+    .prepare(
+      "UPDATE referral_claims SET status = 'qualified', qualifying_event = ?2, qualified_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'joined'",
+    )
+    .bind(claim.id, event, now)
+    .run();
+  if (!res.meta?.changes) return { ok: false, error: "already_qualified" };
+
+  return {
+    ok: true,
+    claimId: claim.id,
+    inviterSub: claim.inviter_sub,
+    inviterEmail: claim.inviter_email,
+    inviteeEmail: claim.invitee_email,
+  };
+}
+
+export async function issueCredit(
+  db: D1Database,
+  ownerSub: string,
+  claimId: number,
+  tier: "solo" | "team",
+  now: number,
+  stripeCreditId?: string,
+): Promise<{ ok: true; creditId: number } | { ok: false; error: string }> {
+  const amount = tier === "team" ? TEAM_CREDIT_CENTS : SOLO_MONTH_CENTS;
+  const status = stripeCreditId ? "applied" : "banked";
+
+  const existing = await db
+    .prepare("SELECT 1 FROM referral_credits WHERE claim_id = ?1")
+    .bind(claimId)
+    .first();
+  if (existing) return { ok: false, error: "already_credited" };
+
+  const res = await db
+    .prepare(
+      `INSERT OR IGNORE INTO referral_credits (owner_sub, claim_id, amount_cents, stripe_credit_id, status, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+    )
+    .bind(ownerSub, claimId, amount, stripeCreditId ?? null, status, now)
+    .run();
+  if (!res.meta?.changes) return { ok: false, error: "already_credited" };
+
+  const row = await db
+    .prepare("SELECT id FROM referral_credits WHERE claim_id = ?1")
+    .bind(claimId)
+    .first<{ id: number }>();
+
+  return { ok: true, creditId: row?.id ?? 0 };
+}
+
+export async function validateInviteCode(
+  db: D1Database,
+  code: string,
+): Promise<
+  | { ok: true; inviterName: string; inviterSub: string }
+  | { ok: false; error: string }
+> {
+  const invite = await db
+    .prepare(
+      "SELECT owner_sub, inviter_email, status FROM referral_invites WHERE code = ?1",
+    )
+    .bind(code)
+    .first<{ owner_sub: string; inviter_email: string; status: string }>();
+
+  if (!invite) return { ok: false, error: "invalid_code" };
+  if (invite.status !== "pending") return { ok: false, error: "code_used" };
+
+  const name = invite.inviter_email.split("@")[0] || "Someone";
+  return { ok: true, inviterName: name, inviterSub: invite.owner_sub };
+}
+
+// --- Email templates ---
+
+interface InviteEmailInput {
+  from: string;
+  to: string;
+  inviterName: string;
+  code: string;
+  appDomain: string;
+}
+
+function inviteEmail(input: InviteEmailInput) {
+  const link = `https://${input.appDomain}/i/${input.code}`;
+  const subject = `${input.inviterName} invited you to Open Artifacts (2 months free)`;
+  const text = `${input.inviterName} invited you to Open Artifacts\n\nSkip the beta waitlist and claim your own Open Artifacts workspace with 2 free months to start.\n\n${link}\n\nInvite code: ${input.code} (valid until claimed or revoked).`;
+  const html = `<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px">
+<h2 style="margin:0 0 12px">${escHtml(input.inviterName)} invited you to Open Artifacts</h2>
+<p>Skip the beta waitlist and claim your own Open Artifacts workspace with <strong>2 free months</strong> to start. Publish docs, dashboards, slides, and designs straight from your coding agents.</p>
+<p><a href="${escHtml(link)}" style="display:inline-block;padding:10px 20px;background:#1e56d9;color:#fff;text-decoration:none;border-radius:6px;font-weight:600">Claim your workspace</a></p>
+<p style="font-size:13px;color:#666">Invite link: <code>${escHtml(link)}</code> (valid until claimed or revoked by ${escHtml(input.inviterName)}).</p>
+</div>`;
+
+  return {
+    from: { email: input.from, name: SENDER_NAME },
+    replyTo: REPLY_TO,
+    to: input.to,
+    subject,
+    text,
+    html,
+  };
+}
+
+interface CreditEmailInput {
+  from: string;
+  to: string;
+  inviteeName: string;
+  monthsBanked: number;
+  invitesLeft: number;
+}
+
+export function creditEarnedEmail(input: CreditEmailInput) {
+  const subject = `${input.inviteeName} joined Open Artifacts. You earned a free month.`;
+  const text = `You earned a free month\n\n${input.inviteeName} joined Open Artifacts with your invite and published their first artifact. We banked +1 free month on your account (worth 1 Solo month or $10 off a Team bill).\n\nYour balance: ${input.monthsBanked} free months banked · ${input.invitesLeft} of ${MAX_INVITES} invites left`;
+  const html = `<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px">
+<h2 style="margin:0 0 12px">You earned a free month</h2>
+<p><strong>${escHtml(input.inviteeName)}</strong> joined Open Artifacts with your invite and published their first artifact. We banked <strong>+1 free month</strong> on your account (worth 1 Solo month or $10 off a Team bill).</p>
+<div style="padding:12px;border-radius:8px;background:#f4f5f7;border:1px solid #e5e7eb;font-size:13px"><strong>Your balance:</strong> ${input.monthsBanked} free months banked · ${input.invitesLeft} of ${MAX_INVITES} invites left</div>
+</div>`;
+
+  return {
+    from: { email: input.from, name: SENDER_NAME },
+    replyTo: REPLY_TO,
+    to: input.to,
+    subject,
+    text,
+    html,
+  };
+}
+
+function escHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// --- HTTP handler ---
+
+export async function referralApi(
+  env: Env,
+  p: Principal,
+  req: { method: string; sub: string; body: () => Promise<unknown> },
+  now = Date.now(),
+): Promise<{ status: number; body: unknown }> {
+  if (env.REFERRAL_INVITES !== "1")
+    return { status: 404, body: { error: "not_found" } };
+  if (p.kind !== "admin" && p.kind !== "user")
+    return { status: 403, body: { error: "forbidden" } };
+
+  try {
+    const sub = req.sub;
+
+    if (req.method === "GET" && (sub === "" || sub === "/")) {
+      return await listInvites(env, p);
+    }
+
+    if (req.method === "POST" && sub === "/create") {
+      const body = ((await req.body()) ?? {}) as Record<string, unknown>;
+      return await createInvite(env, p, body, now);
+    }
+
+    if (req.method === "POST" && sub === "/revoke") {
+      const body = ((await req.body()) ?? {}) as Record<string, unknown>;
+      return await revokeInvite(env, p, body, now);
+    }
+
+    if (req.method === "GET" && sub?.startsWith("/validate/")) {
+      const code = sub.slice("/validate/".length);
+      const result = await validateInviteCode(env.PLATFORM_DB, code);
+      if (!result.ok) return { status: 404, body: { error: result.error } };
+      return { status: 200, body: { inviterName: result.inviterName } };
+    }
+
+    return { status: 404, body: { error: "not_found" } };
+  } catch (e: unknown) {
+    if (e instanceof ApiError) {
+      const status = API_ERROR_STATUS[e.code] ?? 400;
+      return { status, body: { error: e.code, message: e.message } };
+    }
+    throw e;
+  }
+}
