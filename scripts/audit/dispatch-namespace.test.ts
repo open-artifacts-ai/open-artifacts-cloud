@@ -7,8 +7,14 @@
 //      scheduler and mcp-gateway wranglers.
 //   2. The literal `mcpGateway` appears in no source file outside
 //      apps/mcp-gateway/src (tests and docs aside).
-//   3. `.fetch` on a namespace stub (`env.<NS>.get(script, ...).fetch(...)`)
-//      is called only in apps/dispatch/src and apps/mcp-gateway/src.
+//   3. `.fetch` on a namespace stub (`<ns>.get(script, ...).fetch(...)`, or on
+//      a variable assigned from such a `.get`) is called only in
+//      apps/dispatch/src, apps/mcp-gateway/src and the one allow-listed
+//      provisioner path, packages/provision/src/direct-fetch.ts, which calls
+//      `.get(script)` with no second argument, so it can pass no props.
+//      A namespace receiver is any expression whose text contains DISPATCH
+//      (case-insensitive: DISPATCHER, dispatcher, dispatchNamespace) or a
+//      wrangler `dispatch_namespaces` binding name.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +29,9 @@ const NAMESPACE_APPS = [
   "apps/scheduler",
 ];
 const FETCH_APPS = ["apps/dispatch", "apps/mcp-gateway"];
+// The provisioner reaches an install through directFetch (design v7 5.2 f):
+// `dispatcher.get(script).fetch(req)`, no props, host-checked.
+const FETCH_ALLOW = ["packages/provision/src/direct-fetch.ts"];
 
 function walk(dir: string, out: string[] = []): string[] {
   const abs = join(ROOT, dir);
@@ -88,7 +97,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
     expect(hits).toEqual([]);
   });
 
-  it("only dispatch and mcp-gateway call .fetch on a namespace stub", () => {
+  it("only dispatch, mcp-gateway and the allow-listed directFetch call .fetch on a namespace stub", () => {
     // The binding names the wranglers give their namespaces.
     const bindings = new Set<string>(["DISPATCHER"]);
     for (const f of wranglers()) {
@@ -99,9 +108,14 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
         for (const b of (m[1] ?? "").matchAll(/"binding"\s*:\s*"([^"]+)"/g))
           if (b[1]) bindings.add(b[1]);
     }
+    const isNsText = (t: string) =>
+      /dispatch/i.test(t) || [...bindings].some((b) => t.includes(b));
     const bad: string[] = [];
+    const allowedGets: string[] = [];
     for (const f of sources()) {
-      if (FETCH_APPS.some((a) => f.startsWith(`${a}/src/`))) continue;
+      const allowed =
+        FETCH_APPS.some((a) => f.startsWith(`${a}/src/`)) ||
+        FETCH_ALLOW.includes(f);
       const sf = ts.createSourceFile(
         f,
         readFileSync(join(ROOT, f), "utf8"),
@@ -111,9 +125,32 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
       const unwrap = (n: ts.Expression): ts.Expression =>
         ts.isParenthesizedExpression(n) ||
         ts.isAsExpression(n) ||
-        ts.isNonNullExpression(n)
+        ts.isNonNullExpression(n) ||
+        ts.isAwaitExpression(n)
           ? unwrap(n.expression)
           : n;
+      const isStubGet = (e: ts.Expression): e is ts.CallExpression => {
+        const u = unwrap(e);
+        return (
+          ts.isCallExpression(u) &&
+          ts.isPropertyAccessExpression(u.expression) &&
+          u.expression.name.text === "get" &&
+          isNsText(u.expression.expression.getText(sf))
+        );
+      };
+      // Variables assigned from a namespace `.get(...)`.
+      const stubVars = new Set<string>();
+      const collect = (n: ts.Node): void => {
+        if (
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer &&
+          isStubGet(n.initializer)
+        )
+          stubVars.add(n.name.text);
+        ts.forEachChild(n, collect);
+      };
+      collect(sf);
       const visit = (n: ts.Node): void => {
         if (
           ts.isCallExpression(n) &&
@@ -121,43 +158,69 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
           n.expression.name.text === "fetch"
         ) {
           const recv = unwrap(n.expression.expression);
-          if (
-            ts.isCallExpression(recv) &&
-            ts.isPropertyAccessExpression(recv.expression) &&
-            recv.expression.name.text === "get" &&
-            [...bindings].some((b) => recv.expression.getText(sf).includes(b))
-          )
-            bad.push(f);
+          const onStub =
+            isStubGet(recv) ||
+            (ts.isIdentifier(recv) && stubVars.has(recv.text));
+          if (onStub && !allowed) bad.push(f);
+          if (onStub && FETCH_ALLOW.includes(f) && isStubGet(recv))
+            allowedGets.push(`${f}:${recv.arguments.length}`);
         }
         ts.forEachChild(n, visit);
       };
       visit(sf);
     }
     expect(bad).toEqual([]);
+    // The allow-listed path passes the script name only: no props.
+    expect(allowedGets).toEqual(["packages/provision/src/direct-fetch.ts:1"]);
   });
 
   it("the fetch rule catches the stub call forms", () => {
-    const sf = ts.createSourceFile(
-      "x.ts",
-      "(env.DISPATCHER.get(s, { props }) as unknown as F).fetch(req);",
-      ts.ScriptTarget.Latest,
-      true,
-    );
-    let found = false;
-    const visit = (n: ts.Node): void => {
-      if (
-        ts.isCallExpression(n) &&
-        ts.isPropertyAccessExpression(n.expression) &&
-        n.expression.name.text === "fetch"
-      ) {
-        let r: ts.Expression = n.expression.expression;
-        while (ts.isParenthesizedExpression(r) || ts.isAsExpression(r))
+    const scan = (src: string) => {
+      const sf = ts.createSourceFile("x.ts", src, ts.ScriptTarget.Latest, true);
+      const hits: string[] = [];
+      const stubVars = new Set<string>();
+      const isGet = (e: ts.Expression): boolean => {
+        let r = e;
+        while (
+          ts.isParenthesizedExpression(r) ||
+          ts.isAsExpression(r) ||
+          ts.isNonNullExpression(r)
+        )
           r = r.expression;
-        found = ts.isCallExpression(r);
-      }
-      ts.forEachChild(n, visit);
+        return (
+          ts.isCallExpression(r) &&
+          ts.isPropertyAccessExpression(r.expression) &&
+          r.expression.name.text === "get" &&
+          /dispatch/i.test(r.expression.expression.getText(sf))
+        );
+      };
+      const visit = (n: ts.Node): void => {
+        if (
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer &&
+          isGet(n.initializer)
+        )
+          stubVars.add(n.name.text);
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "fetch"
+        ) {
+          const r = n.expression.expression;
+          if (isGet(r) || (ts.isIdentifier(r) && stubVars.has(r.text)))
+            hits.push(n.getText(sf));
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+      return hits.length;
     };
-    visit(sf);
-    expect(found).toBe(true);
+    expect(
+      scan("(env.DISPATCHER.get(s, { props }) as unknown as F).fetch(r);"),
+    ).toBe(1);
+    expect(scan("dispatcher.get(script).fetch(req);")).toBe(1);
+    expect(scan("const s = env.DISPATCHER.get(x); s.fetch(r);")).toBe(1);
+    expect(scan("env.OTHER.get(x).fetch(r);")).toBe(0);
   });
 });

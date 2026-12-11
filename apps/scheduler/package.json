@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@oa/broker-core": "workspace:*",
+    "@oa/dispatch": "workspace:*",
     "@oa/provision": "workspace:*",
     "@oa/provisioning-contract": "workspace:*",
     "@oa/shared": "workspace:*"

@@ -1434,6 +1434,15 @@ case "$target" in
     need_workers oa-$P-auth-broker oa-$P-directory-broker oa-$P-provisioner
     # BILLING (#1568, when the tag declares it).
     billing_pre scheduler ""
+    # LOGIN (cloud #849 Slice 3, when the tag declares it for this env):
+    # provisioning's LoginChangeGate, which deploys before the scheduler.
+    sched_login="$(committed scheduler login)" ||
+      { echo "can't read the scheduler's committed LOGIN binding" >&2; exit 1; }
+    if [ -n "$sched_login" ] && [ "$sched_login" != null ]; then
+      [ "$(jq -r '.service' <<< "$sched_login")" = "oa-$P-provisioning" ] ||
+        { echo "the tag's scheduler LOGIN binding is not oa-$P-provisioning; refusing" >&2; exit 1; }
+      need_workers oa-$P-provisioning
+    fi
     need_queue oa-$P-signups
     # The tag's alert wiring (#915) must be "pinned": every alert var and
     # ALERT_EMAIL's destination is this env's placeholder. "absent" (none of
@@ -1538,6 +1547,11 @@ case "$target" in
     fi
     S="$(settings oa-$P-scheduler)"
     billing_bound "$S" scheduler ""
+    # The member index sync rides LOGIN, so it must be exactly provisioning's
+    # LoginChangeGate, as dispatch's is.
+    if [ -n "$sched_login" ] && [ "$sched_login" != null ]; then
+      expect "$S" '[.result.bindings[] | select(.name == "LOGIN") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' "service oa-$P-provisioning LoginChangeGate" "scheduler LOGIN binding"
+    fi
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .type' service "PROVISIONER type"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .service' oa-$P-provisioner "PROVISIONER"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .entrypoint' ProvisionerRpc "PROVISIONER entrypoint"
