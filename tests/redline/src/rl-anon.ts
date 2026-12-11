@@ -108,7 +108,7 @@ export const KEY_TABLE: Record<string, KeyRow> = {
   },
   "desktop:consent:u:": {
     paced: false,
-    why: "GET /auth/desktop/consent with a session, per user; no suite case",
+    why: "GET /auth/desktop/authorize with a session, per user; no suite case",
   },
   "desktop:token:ip:": {
     paced: false,
