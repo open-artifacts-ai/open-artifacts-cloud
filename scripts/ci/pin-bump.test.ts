@@ -12,6 +12,7 @@ import {
   applyPin,
   branchOf,
   CI_WORKFLOW,
+  CLOUD_OWNED_PATHS,
   compareTags,
   DIRECT_FILES,
   type Exec,
@@ -2093,6 +2094,314 @@ describe("lockfile seeding and verification (mergeLockfiles / verifyMergedLockfi
         privatePaths: PRIVATE_PATHS,
       }),
     ).toEqual(["importers:."]);
+  });
+
+  // pin-bump run 48692545235 (v0.419.1): public's private-paths.txt never names
+  // a package born here after the split, so its importer was dropped, re-resolved,
+  // and reported as drift.
+  const CLOUD_IMPORTER = [
+    "  apps/gateway:",
+    "    dependencies:",
+    "      cloud-dep:",
+    "        specifier: ^3.0.0",
+    "        version: 3.0.0",
+  ].join("\n");
+  const PRIVATE_LOCK_WITH_CLOUD = PRIVATE_LOCK.replace(
+    "  apps/server:",
+    `${CLOUD_IMPORTER}\n\n  apps/server:`,
+  );
+
+  it("treats cloud-owned importers as private: kept verbatim from privateLock and not reported as drift", () => {
+    const merged = mergeLockfiles({
+      publicLock: PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK_WITH_CLOUD,
+      privatePaths: PRIVATE_PATHS,
+      cloudOwned: ["apps/gateway"],
+    });
+    expect(merged).toContain(CLOUD_IMPORTER);
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: merged,
+        privatePaths: PRIVATE_PATHS,
+        cloudOwned: ["apps/gateway"],
+      }),
+    ).toEqual([]);
+
+    // Without cloudOwned (the failure): the importer is dropped at merge, and
+    // the one pnpm regenerates is drift public does not have.
+    const dropped = mergeLockfiles({
+      publicLock: PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK_WITH_CLOUD,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(dropped).not.toContain("apps/gateway");
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: merged,
+        privatePaths: PRIVATE_PATHS,
+      }),
+    ).toEqual(["importers:apps/gateway"]);
+  });
+
+  it("cloud-owned paths do not relax public checks: public drift and public shipping a cloud-owned importer still fail", () => {
+    const merged = mergeLockfiles({
+      publicLock: PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK_WITH_CLOUD,
+      privatePaths: PRIVATE_PATHS,
+      cloudOwned: ["apps/gateway"],
+    });
+    expect(
+      verifyMergedLockfile({
+        publicLock: PUBLIC_LOCK,
+        mergedLock: merged
+          .replace(
+            "version: 1.4.11(vitest@4.1.12)",
+            "version: 1.11.1(vitest@4.1.12)",
+          )
+          .replace("from-public: 1.0.0", "from-public: 1.0.2"),
+        privatePaths: PRIVATE_PATHS,
+        cloudOwned: ["apps/gateway"],
+      }),
+    ).toEqual(["importers:apps/server", "snapshots:shared-pkg@1.0.0"]);
+
+    const publicShips = PUBLIC_LOCK.replace(
+      "  packages/new-public: {}",
+      `${CLOUD_IMPORTER}\n\n  packages/new-public: {}`,
+    );
+    expect(() =>
+      mergeLockfiles({
+        publicLock: publicShips,
+        privateLock: PRIVATE_LOCK_WITH_CLOUD,
+        privatePaths: PRIVATE_PATHS,
+        cloudOwned: ["apps/gateway"],
+      }),
+    ).toThrow("public lockfile ships cloud-owned importer(s): apps/gateway");
+    // Identical bodies on both sides still fail: public may not own the path.
+    expect(
+      verifyMergedLockfile({
+        publicLock: publicShips,
+        mergedLock: merged,
+        privatePaths: PRIVATE_PATHS,
+        cloudOwned: ["apps/gateway"],
+      }),
+    ).toEqual(["importers:apps/gateway"]);
+  });
+
+  it("CLOUD_OWNED_PATHS names apps/mcp-gateway (overlay.test.sh keeps it equal to equivalence.sh CLOUD_OWNED)", () => {
+    expect(CLOUD_OWNED_PATHS).toContain("apps/mcp-gateway");
+  });
+
+  it("CLI merge-lockfile and verify-lockfile keep a CLOUD_OWNED_PATHS importer public's list does not name", () => {
+    const script = join(dirname(fileURLToPath(import.meta.url)), "pin-bump.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pin-bump-lock-cloud-"));
+    try {
+      const gateway = CLOUD_IMPORTER.replace(
+        "apps/gateway",
+        "apps/mcp-gateway",
+      );
+      const pubFile = join(dir, "public.yaml");
+      const privFile = join(dir, "private.yaml");
+      const pathsFile = join(dir, "private-paths.txt");
+      const outFile = join(dir, "out.yaml");
+      writeFileSync(pubFile, PUBLIC_LOCK);
+      writeFileSync(
+        privFile,
+        PRIVATE_LOCK.replace("  apps/server:", `${gateway}\n\n  apps/server:`),
+      );
+      writeFileSync(pathsFile, "apps/admin\npackages/provision\n");
+      const run = (args: string[]) =>
+        spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", script, ...args],
+          { encoding: "utf8" },
+        );
+      const m = run([
+        "merge-lockfile",
+        "--public",
+        pubFile,
+        "--private",
+        privFile,
+        "--private-paths",
+        pathsFile,
+        "--out",
+        outFile,
+      ]);
+      expect(m.status, m.stderr).toBe(0);
+      expect(readFileSync(outFile, "utf8")).toContain(gateway);
+      const v = run([
+        "verify-lockfile",
+        "--public",
+        pubFile,
+        "--merged",
+        outFile,
+        "--private-paths",
+        pathsFile,
+      ]);
+      expect(v.status, v.stderr).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Public reaches aws4fetch@1.0.20 only via unstorage's optionalDependencies
+  // (optional: true); cloud's packages/provision requires it, so pnpm drops the
+  // flag on re-resolution. Only that one-way change is allowed, and only in snapshots.
+  const OPTIONAL_PUBLIC_LOCK = PUBLIC_LOCK.replace(
+    "snapshots:\n",
+    [
+      "snapshots:",
+      "",
+      "  aws4fetch@1.0.20:",
+      "    optional: true",
+      "",
+      "  multi@2.0.0:",
+      "    dependencies:",
+      "      dep-a: 1.0.0",
+      "    optional: true",
+      "    optionalDependencies:",
+      "      dep-b: 2.0.0",
+      "    transitivePeerDependencies:",
+      "      - peer-c",
+      "",
+    ].join("\n"),
+  );
+  const optionalMerged = () =>
+    mergeLockfiles({
+      publicLock: OPTIONAL_PUBLIC_LOCK,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+  const verifyOptional = (
+    mergedLock: string,
+    publicLock = OPTIONAL_PUBLIC_LOCK,
+  ) =>
+    verifyMergedLockfile({
+      publicLock,
+      mergedLock,
+      privatePaths: PRIVATE_PATHS,
+    });
+  const dropSole = (l: string) =>
+    l.replace(
+      "  aws4fetch@1.0.20:\n    optional: true\n",
+      "  aws4fetch@1.0.20: {}\n",
+    );
+  const dropMulti = (l: string) =>
+    l.replace(
+      "      dep-a: 1.0.0\n    optional: true\n",
+      "      dep-a: 1.0.0\n",
+    );
+
+  it("verifyMergedLockfile allows a public optional: true snapshot to lose only that flag ({} and multi-field)", () => {
+    const merged = optionalMerged();
+    expect(merged).toContain("  aws4fetch@1.0.20:\n    optional: true\n");
+    expect(verifyOptional(merged)).toEqual([]);
+    const sole = dropSole(merged);
+    expect(sole).not.toBe(merged);
+    expect(verifyOptional(sole)).toEqual([]);
+    const multi = dropMulti(merged);
+    expect(multi).not.toBe(merged);
+    expect(verifyOptional(multi)).toEqual([]);
+    expect(verifyOptional(dropMulti(sole))).toEqual([]);
+  });
+
+  it("verifyMergedLockfile rejects a required public snapshot becoming optional: true", () => {
+    // Public required, merged optional: the reverse of the allowed case.
+    const requiredPublic = dropMulti(dropSole(OPTIONAL_PUBLIC_LOCK));
+    const merged = mergeLockfiles({
+      publicLock: requiredPublic,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(verifyOptional(merged, requiredPublic)).toEqual([]);
+    expect(
+      verifyOptional(
+        merged
+          .replace(
+            "  aws4fetch@1.0.20: {}\n",
+            "  aws4fetch@1.0.20:\n    optional: true\n",
+          )
+          .replace(
+            "      dep-a: 1.0.0\n",
+            "      dep-a: 1.0.0\n    optional: true\n",
+          )
+          .replace(
+            "      from-public: 1.0.0\n",
+            "      from-public: 1.0.0\n    optional: true\n",
+          ),
+        requiredPublic,
+      ),
+    ).toEqual([
+      "snapshots:aws4fetch@1.0.20",
+      "snapshots:multi@2.0.0",
+      "snapshots:shared-pkg@1.0.0",
+    ]);
+  });
+
+  it("verifyMergedLockfile rejects dropping optional: true alongside any other snapshot or packages change", () => {
+    const merged = optionalMerged();
+    // Dependency altered while optional: true is dropped.
+    expect(
+      verifyOptional(dropMulti(merged).replace("dep-a: 1.0.0", "dep-a: 1.0.1")),
+    ).toEqual(["snapshots:multi@2.0.0"]);
+    // Another field removed while optional: true is dropped.
+    expect(
+      verifyOptional(
+        dropMulti(merged).replace(
+          "    transitivePeerDependencies:\n      - peer-c\n",
+          "",
+        ),
+      ),
+    ).toEqual(["snapshots:multi@2.0.0"]);
+    // A field added while optional: true is dropped.
+    expect(
+      verifyOptional(
+        dropSole(merged).replace(
+          "  aws4fetch@1.0.20: {}\n",
+          "  aws4fetch@1.0.20:\n    dependencies:\n      evil: 6.6.6\n",
+        ),
+      ),
+    ).toEqual(["snapshots:aws4fetch@1.0.20"]);
+    // optional: false is not a drop.
+    expect(
+      verifyOptional(
+        merged.replace(
+          "  aws4fetch@1.0.20:\n    optional: true\n",
+          "  aws4fetch@1.0.20:\n    optional: false\n",
+        ),
+      ),
+    ).toEqual(["snapshots:aws4fetch@1.0.20"]);
+    // packages entries never get the relaxation, alone or with a valid drop.
+    const optionalPkgPublic = OPTIONAL_PUBLIC_LOCK.replace(
+      "    resolution: {integrity: sha512-PUB-WINS==}\n",
+      "    resolution: {integrity: sha512-PUB-WINS==}\n    optional: true\n",
+    );
+    const pkgMerged = mergeLockfiles({
+      publicLock: optionalPkgPublic,
+      privateLock: PRIVATE_LOCK,
+      privatePaths: PRIVATE_PATHS,
+    });
+    expect(verifyOptional(pkgMerged, optionalPkgPublic)).toEqual([]);
+    const pkgDropped = pkgMerged.replace(
+      "    resolution: {integrity: sha512-PUB-WINS==}\n    optional: true\n",
+      "    resolution: {integrity: sha512-PUB-WINS==}\n",
+    );
+    expect(pkgDropped).not.toBe(pkgMerged);
+    expect(verifyOptional(pkgDropped, optionalPkgPublic)).toEqual([
+      "packages:shared-pkg@1.0.0",
+    ]);
+    expect(verifyOptional(dropSole(pkgDropped), optionalPkgPublic)).toEqual([
+      "packages:shared-pkg@1.0.0",
+    ]);
+    expect(
+      verifyOptional(
+        dropSole(merged).replace(
+          "resolution: {integrity: sha512-PUB-WINS==}",
+          "resolution: {integrity: sha512-TAMPERED==}",
+        ),
+      ),
+    ).toEqual(["packages:shared-pkg@1.0.0"]);
   });
 
   it("refuses lockfiles missing an importers section", () => {
