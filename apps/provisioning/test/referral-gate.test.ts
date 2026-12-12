@@ -4,10 +4,15 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env.js";
 import {
   INVITER_NAME_MAX,
+  QUALIFY_CALLS_PER_MIN,
   REFERRAL_CALLS_PER_MIN,
   referralGate,
 } from "../src/routes/referral-gate.js";
-import { claimInvite, issueCredit } from "../src/routes/referrals.js";
+import {
+  claimInvite,
+  issueCredit,
+  qualifyClaim,
+} from "../src/routes/referrals.js";
 import { db, fakeEnv, insert, pkcs8, resetDb, seedInstall } from "./fakes.js";
 
 // open-artifacts-cloud#881: an install's referral invites through dispatch's
@@ -23,6 +28,7 @@ const OWNER_EMAIL = "owner@acme.test";
 const LIST = "/referrals/list";
 const CREATE = "/referrals/create";
 const REVOKE = "/referrals/revoke";
+const QUALIFY = "/referrals/qualify";
 
 async function registry(keys: Record<string, string>) {
   const entries = new Map<string, unknown>();
@@ -128,7 +134,9 @@ const minimal = (path: string): Record<string, unknown> =>
     ? { inviterName: "Ana" }
     : path === REVOKE
       ? { code: "OA-AAAA-BBBB-CCCC-DDDD" }
-      : {};
+      : path === QUALIFY
+        ? { event: "published_artifact" }
+        : {};
 const create = (w: W, b: Record<string, unknown> = {}) =>
   send(w, CREATE, { inviterName: "Ana Lima", ...b });
 const body = async <T = Record<string, unknown>>(r: Response) =>
@@ -166,7 +174,7 @@ describe("referral gate: refusals before any handler", () => {
     for (const flag of [undefined, "0", "true"]) {
       await resetDb();
       const w = await world({ over: { REFERRAL_INVITES: flag } });
-      for (const path of [LIST, CREATE, REVOKE]) {
+      for (const path of [LIST, CREATE, REVOKE, QUALIFY]) {
         const r = await send(w, path, minimal(path));
         expect(r.status, `${flag} ${path}`).toBe(404);
         expect(await body(r)).toEqual({ error: "not_found" });
@@ -320,7 +328,7 @@ describe("referral gate: owner lookup", () => {
 
   it("answers 404 no_owner for an admin-created install, and writes nothing", async () => {
     const w = await world({ ownerSub: null });
-    for (const path of [LIST, CREATE, REVOKE]) {
+    for (const path of [LIST, CREATE, REVOKE, QUALIFY]) {
       const r = await send(w, path, minimal(path));
       expect(r.status, path).toBe(404);
       expect(await body(r)).toEqual({ error: "no_owner" });
@@ -522,6 +530,159 @@ describe("referral gate: rate limit", () => {
     for (let i = 0; i < REFERRAL_CALLS_PER_MIN; i++)
       expect((await send(w, LIST)).status).toBe(200);
     const r = await send(w, LIST);
+    expect(r.status).toBe(429);
+    expect(await body(r)).toEqual({ error: "rate_limited" });
+  });
+});
+
+describe("referral gate: /referrals/qualify (cloud #883)", () => {
+  /** The other install's owner invites this install's owner, who claims it. */
+  async function referred(w: W, o: { tier?: string } = {}) {
+    if (o.tier)
+      await db
+        .prepare("UPDATE install_lifecycle SET tier = ?2 WHERE install_id = ?1")
+        .bind(otherId, o.tier)
+        .run();
+    const inv = await body<{ code: string }>(
+      await send(
+        w,
+        CREATE,
+        { inviterName: "Bo", email: "ana@studio.io" },
+        { install: otherId, key: OTHER_KEY },
+      ),
+    );
+    w.sent.length = 0;
+    const c = await claimInvite(
+      db,
+      { code: inv.code, inviteeSub: OWNER_SUB, inviteeEmail: "ana@studio.io" },
+      NOW,
+    );
+    if (!c.ok) throw new Error(c.error);
+    return c.claimId;
+  }
+  const credits = () =>
+    db
+      .prepare("SELECT * FROM referral_credits ORDER BY id")
+      .all<Record<string, unknown>>()
+      .then((r) => r.results);
+  const qualify = async (w: W, event = "published_artifact") => {
+    const r = await send(w, QUALIFY, { event });
+    expect(r.status).toBe(200);
+    return (await body<{ ok: boolean; result: string }>(r)).result;
+  };
+
+  it("answers not_referred for an owner who joined without an invite, and writes nothing", async () => {
+    const w = await world();
+    expect(await qualify(w)).toBe("not_referred");
+    expect(await credits()).toEqual([]);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  it("qualifies the claim with the event, credits the inviter once at their Team plan, and emails them", async () => {
+    const w = await world();
+    const claimId = await referred(w);
+    expect(await qualify(w, "connected_agent")).toBe("qualified");
+    const claim = await db
+      .prepare(
+        "SELECT status, qualifying_event, qualified_at FROM referral_claims WHERE id = ?1",
+      )
+      .bind(claimId)
+      .first<Record<string, unknown>>();
+    expect(claim).toEqual({
+      status: "qualified",
+      qualifying_event: "connected_agent",
+      qualified_at: NOW,
+    });
+    const cs = await credits();
+    expect(cs).toHaveLength(1);
+    expect(cs[0]).toMatchObject({
+      owner_sub: "g-other-sub",
+      claim_id: claimId,
+      amount_cents: 1000,
+      status: "banked",
+    });
+    expect(w.sent).toHaveLength(1);
+    expect(w.sent[0]?.to).toBe(OWNER_EMAIL);
+    expect(w.sent[0]?.subject).toContain("You earned a free month");
+
+    // Repeat calls are final and idempotent: no second credit or email.
+    expect(await qualify(w)).toBe("already_qualified");
+    expect(await qualify(w, "connected_agent")).toBe("already_qualified");
+    expect(await credits()).toHaveLength(1);
+    expect(w.sent).toHaveLength(1);
+    const actions = await db
+      .prepare(
+        "SELECT action FROM admin_audit WHERE install_id = ?1 AND action IN ('referral.qualify', 'referral.credit') ORDER BY id",
+      )
+      .bind(id)
+      .all<{ action: string }>();
+    expect(actions.results.map((a) => a.action)).toEqual([
+      "referral.qualify",
+      "referral.credit",
+    ]);
+  });
+
+  it("credits one Solo month when the inviter is not on Team or Business", async () => {
+    const w = await world();
+    await referred(w, { tier: "trial" });
+    expect(await qualify(w)).toBe("qualified");
+    expect((await credits())[0]?.amount_cents).toBe(100);
+  });
+
+  it("issues the missing credit for a claim qualified before a crash", async () => {
+    const w = await world();
+    const claimId = await referred(w);
+    const q = await qualifyClaim(db, OWNER_SUB, "published_artifact", NOW);
+    expect(q.ok).toBe(true);
+    expect(await credits()).toEqual([]);
+    expect(await qualify(w)).toBe("already_qualified");
+    const cs = await credits();
+    expect(cs).toHaveLength(1);
+    expect(cs[0]?.claim_id).toBe(claimId);
+  });
+
+  it("400 bad_body for an unknown event or extra keys", async () => {
+    const w = await world();
+    await referred(w);
+    for (const b of [
+      { event: "publish" },
+      { event: "signed_in" },
+      {},
+      { event: "published_artifact", inviteeSub: "g-x" },
+    ]) {
+      const r = await send(w, QUALIFY, b);
+      expect(r.status, JSON.stringify(b)).toBe(400);
+      expect(await body(r)).toEqual({ error: "bad_body" });
+    }
+    expect(await credits()).toEqual([]);
+  });
+
+  it("refuses a foreign assertion and qualifies nothing", async () => {
+    const w = await world();
+    await referred(w);
+    const r = await send(
+      w,
+      QUALIFY,
+      { event: "published_artifact" },
+      { key: OTHER_KEY },
+    );
+    expect(r.status).toBe(401);
+    expect(await credits()).toEqual([]);
+    const claim = await db
+      .prepare("SELECT status FROM referral_claims WHERE invitee_sub = ?1")
+      .bind(OWNER_SUB)
+      .first<{ status: string }>();
+    expect(claim?.status).toBe("joined");
+  });
+
+  it("has its own rate budget, apart from list/create/revoke", async () => {
+    const w = await world();
+    for (let i = 0; i < REFERRAL_CALLS_PER_MIN; i++)
+      expect((await send(w, LIST)).status).toBe(200);
+    expect((await send(w, LIST)).status).toBe(429);
+    for (let i = 0; i < QUALIFY_CALLS_PER_MIN; i++)
+      expect(await qualify(w)).toBe("not_referred");
+    const r = await send(w, QUALIFY, { event: "published_artifact" });
     expect(r.status).toBe(429);
     expect(await body(r)).toEqual({ error: "rate_limited" });
   });

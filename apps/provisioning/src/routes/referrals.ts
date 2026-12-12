@@ -547,6 +547,104 @@ export async function issueCredit(
   return { ok: true, creditId: row?.id ?? 0 };
 }
 
+/** What counts as a real first step (spec dzLo9ruvL6ej7wLP, decided 2026-12-05). */
+export const QUALIFY_EVENTS = ["published_artifact", "connected_agent"] as const;
+export type QualifyEvent = (typeof QUALIFY_EVENTS)[number];
+export type QualifyResult = "qualified" | "already_qualified" | "not_referred";
+
+/**
+ * The invitee (`inviteeSub`) took a real first step (cloud #883): qualify
+ * their claim and issue the inviter one credit at the inviter's plan. Every
+ * outcome is final and idempotent: a second call, or one after a crash
+ * between qualify and credit, re-ensures the one credit (UNIQUE claim_id).
+ */
+export async function qualifyReferral(
+  env: Env,
+  inviteeSub: string,
+  event: QualifyEvent,
+  now: number,
+  by: { actor: AuditEntry["actor"]; installId?: string },
+): Promise<{ result: QualifyResult }> {
+  const db = env.PLATFORM_DB;
+  const q = await qualifyClaim(db, inviteeSub, event, now);
+  if (!q.ok && q.error === "no_claim") return { result: "not_referred" };
+  const claim = q.ok
+    ? {
+        id: q.claimId,
+        inviter_sub: q.inviterSub,
+        inviter_email: q.inviterEmail,
+        invitee_email: q.inviteeEmail,
+      }
+    : await db
+        .prepare(
+          "SELECT id, inviter_sub, inviter_email, invitee_email FROM referral_claims WHERE invitee_sub = ?1 AND status = 'qualified'",
+        )
+        .bind(inviteeSub)
+        .first<{
+          id: number;
+          inviter_sub: string;
+          inviter_email: string;
+          invitee_email: string;
+        }>();
+  const result: QualifyResult = q.ok ? "qualified" : "already_qualified";
+  if (!claim) return { result };
+  if (q.ok)
+    await audit(env, {
+      ...by,
+      action: REFERRAL_ACTIONS.qualify,
+      outcome: "ok",
+      detail: { claimId: claim.id, event },
+    });
+
+  const team = await db
+    .prepare(
+      `SELECT 1 AS x FROM install_lifecycle l
+LEFT JOIN signups s ON s.install_id = l.install_id
+WHERE COALESCE(l.owner_sub, s.owner_sub) = ?1 AND l.tier IN ('team', 'business')
+  AND l.deleted_at IS NULL LIMIT 1`,
+    )
+    .bind(claim.inviter_sub)
+    .first();
+  const tier = team ? "team" : "solo";
+  const credit = await issueCredit(db, claim.inviter_sub, claim.id, tier, now);
+  if (!credit.ok) return { result };
+  await audit(env, {
+    ...by,
+    action: REFERRAL_ACTIONS.credit,
+    outcome: "ok",
+    detail: { claimId: claim.id, creditId: credit.creditId, tier },
+  });
+
+  if (claim.inviter_email && env.WELCOME_EMAIL && env.WELCOME_FROM) {
+    try {
+      const banked = await db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM referral_credits WHERE owner_sub = ?1 AND status = 'banked'",
+        )
+        .bind(claim.inviter_sub)
+        .first<{ n: number }>();
+      const quota = await ownerQuota(db, claim.inviter_sub);
+      await env.WELCOME_EMAIL.send(
+        creditEarnedEmail({
+          from: env.WELCOME_FROM,
+          to: claim.inviter_email,
+          inviteeName: claim.invitee_email.split("@")[0] || "Someone",
+          monthsBanked: banked?.n ?? 0,
+          invitesLeft: quota.left,
+        }),
+      );
+    } catch {
+      await audit(env, {
+        ...by,
+        action: REFERRAL_ACTIONS.emailFailed,
+        outcome: "error",
+        detail: { claimId: claim.id },
+      });
+    }
+  }
+  return { result };
+}
+
 export async function validateInviteCode(
   db: D1Database,
   code: string,
