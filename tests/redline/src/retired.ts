@@ -324,44 +324,57 @@ const SAFE_SKIP_CONDITIONS = new Set([
   "steps.docs.outputs.docs_only != 'true'",
 ]);
 
-/** True when the matrix values (flat or nested) include "hosted". */
-function matrixHasHosted(strategy: unknown): boolean {
+/** Returns the set of matrix keys whose values include "hosted". */
+function hostedMatrixKeys(strategy: unknown): Set<string> {
+  const keys = new Set<string>();
   const mx =
     strategy && typeof strategy === "object"
       ? (strategy as Record<string, unknown>).matrix
       : undefined;
-  if (!mx || typeof mx !== "object") return false;
-  return Object.values(mx as Record<string, unknown>).some(
-    (v) =>
+  if (!mx || typeof mx !== "object") return keys;
+  for (const [k, v] of Object.entries(mx as Record<string, unknown>)) {
+    if (
       v === "hosted" ||
       (Array.isArray(v) &&
-        v.some((e) => e === "hosted" || String(e) === "hosted")),
-  );
+        v.some((e) => e === "hosted" || String(e) === "hosted"))
+    ) {
+      keys.add(k);
+    }
+  }
+  return keys;
 }
 
 /**
  * True when `cond` is an acceptable step-level `if` for the hosted matrix
  * step. Accepts the original direct form (exactly HOSTED_MATRIX_IF), or a
  * matrix form whose `${{ }}` body is `&&`-joined clauses that are each
- * either a matrix-variable `== 'hosted'` check or a known safe skip.
+ * either a `matrix.<key> == 'hosted'` check for a key present in `hostedKeys`
+ * or a known safe skip.
  */
-function isAcceptableIf(cond: unknown, hasMatrix: boolean): boolean {
+function isAcceptableIf(cond: unknown, hostedKeys: Set<string>): boolean {
   if (cond === undefined) return true;
   if (cond === HOSTED_MATRIX_IF) return true;
-  if (typeof cond !== "string" || !hasMatrix) return false;
+  if (typeof cond !== "string" || hostedKeys.size === 0) return false;
   const inner = /^\$\{\{\s*(.*?)\s*\}\}$/.exec(cond);
   if (!inner?.[1]) return false;
   const clauses = inner[1].split(/\s*&&\s*/);
   let hasHostedSelector = false;
   for (const c of clauses) {
     const trimmed = c.trim();
-    if (/^matrix\.\w+\s*==\s*'hosted'$/.test(trimmed)) {
+    const m = /^matrix\.(\w+)\s*==\s*'hosted'$/.exec(trimmed);
+    if (m?.[1] && hostedKeys.has(m[1])) {
       hasHostedSelector = true;
     } else if (!SAFE_SKIP_CONDITIONS.has(trimmed)) {
       return false;
     }
   }
   return hasHostedSelector;
+}
+
+function isAlwaysOrUnconditional(cond: unknown): boolean {
+  return (
+    cond === undefined || cond === "${{ always() }}" || cond === "always()"
+  );
 }
 
 /**
@@ -400,17 +413,23 @@ export function hostedMatrixCiGaps(text: string | null): string[] {
   for (const [jobName, job] of jobEntries) {
     if (!job || job.if !== undefined || truthy(job["continue-on-error"]))
       continue;
-    const hasMatrix = matrixHasHosted(job.strategy);
+    const hostedKeys = hostedMatrixKeys(job.strategy);
+    const hasMatrix = hostedKeys.size > 0;
     for (const st of (job.steps ?? []) as Record<string, unknown>[]) {
       if (typeof st?.run !== "string" || st.run.trim() !== HOSTED_MATRIX_STEP)
         continue;
       if (st["continue-on-error"] !== undefined) continue;
-      if (!isAcceptableIf(st.if, hasMatrix)) continue;
+      if (!isAcceptableIf(st.if, hostedKeys)) continue;
       // Direct form: the step is in a non-matrix job — accepted as-is.
       if (!hasMatrix) return [];
       // Matrix form: a rollup job must require this shard and fail on failure.
       for (const [, rollup] of jobEntries) {
-        if (!rollup) continue;
+        if (
+          !rollup ||
+          truthy(rollup["continue-on-error"]) ||
+          !isAlwaysOrUnconditional(rollup.if)
+        )
+          continue;
         const needs = Array.isArray(rollup.needs)
           ? rollup.needs
           : typeof rollup.needs === "string"
@@ -420,7 +439,9 @@ export function hostedMatrixCiGaps(text: string | null): string[] {
         // The rollup must run unconditionally (if: always()) and check the result.
         const rollupSteps = (rollup.steps ?? []) as Record<string, unknown>[];
         const checksResult = rollupSteps.some((s) => {
-          const env = s?.env as Record<string, unknown> | undefined;
+          if (!s || s.if !== undefined || s["continue-on-error"] !== undefined)
+            return false;
+          const env = s.env as Record<string, unknown> | undefined;
           return (
             env &&
             Object.values(env).some(
