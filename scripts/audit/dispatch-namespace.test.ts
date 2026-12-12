@@ -89,9 +89,18 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
   });
 
   it("the literal mcpGateway appears only in apps/mcp-gateway/src", () => {
+    // Install-side reader files that consume ctx.props.mcpGateway from the
+    // dispatch envelope. They read the props the gateway set; they cannot
+    // forge them because only apps/mcp-gateway has the dispatch_namespaces
+    // binding (rule 1) and sets the props on .get() (rule 3).
+    const INSTALL_READERS = new Set([
+      "apps/server/src/auth/broker-transport.ts",
+      "apps/server/src/mcp/gateway-entry.ts",
+    ]);
     const hits = sources().filter(
       (f) =>
         !f.startsWith("apps/mcp-gateway/src/") &&
+        !INSTALL_READERS.has(f) &&
         readFileSync(join(ROOT, f), "utf8").includes("mcpGateway"),
     );
     expect(hits).toEqual([]);

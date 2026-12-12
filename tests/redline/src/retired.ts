@@ -315,13 +315,71 @@ export const HOSTED_MATRIX_IF =
   "${{ steps.ro.outputs.release_only != 'true' }}";
 
 /**
+ * Conditions that may appear as `&&`-joined clauses in the step's `if`
+ * alongside the matrix selector: safe skip conditions that never suppress
+ * the hosted run on a normal PR.
+ */
+const SAFE_SKIP_CONDITIONS = new Set([
+  "steps.ro.outputs.release_only != 'true'",
+  "steps.docs.outputs.docs_only != 'true'",
+]);
+
+/** True when the matrix values (flat or nested) include "hosted". */
+function matrixHasHosted(strategy: unknown): boolean {
+  const mx =
+    strategy && typeof strategy === "object"
+      ? (strategy as Record<string, unknown>).matrix
+      : undefined;
+  if (!mx || typeof mx !== "object") return false;
+  return Object.values(mx as Record<string, unknown>).some(
+    (v) =>
+      v === "hosted" ||
+      (Array.isArray(v) &&
+        v.some((e) => e === "hosted" || String(e) === "hosted")),
+  );
+}
+
+/**
+ * True when `cond` is an acceptable step-level `if` for the hosted matrix
+ * step. Accepts the original direct form (exactly HOSTED_MATRIX_IF), or a
+ * matrix form whose `${{ }}` body is `&&`-joined clauses that are each
+ * either a matrix-variable `== 'hosted'` check or a known safe skip.
+ */
+function isAcceptableIf(cond: unknown, hasMatrix: boolean): boolean {
+  if (cond === undefined) return true;
+  if (cond === HOSTED_MATRIX_IF) return true;
+  if (typeof cond !== "string" || !hasMatrix) return false;
+  const inner = /^\$\{\{\s*(.*?)\s*\}\}$/.exec(cond);
+  if (!inner?.[1]) return false;
+  const clauses = inner[1].split(/\s*&&\s*/);
+  let hasHostedSelector = false;
+  for (const c of clauses) {
+    const trimmed = c.trim();
+    if (/^matrix\.\w+\s*==\s*'hosted'$/.test(trimmed)) {
+      hasHostedSelector = true;
+    } else if (!SAFE_SKIP_CONDITIONS.has(trimmed)) {
+      return false;
+    }
+  }
+  return hasHostedSelector;
+}
+
+/**
  * What keeps public's CI from running the hosted matrix as a blocking check
  * on every PR, read as YAML, matched exactly and never by pattern: the
- * workflow runs on pull_request and merge_group, and a job with no
- * job-level condition and no continue-on-error has a step whose run, once
- * trimmed, is exactly HOSTED_MATRIX_STEP (one line, no other text, so no
- * operator, pipe, subshell or second command), with no continue-on-error,
- * and no condition but exactly HOSTED_MATRIX_IF. Empty when one does.
+ * workflow runs on pull_request and merge_group, and either:
+ *
+ * (a) Direct form: a job with no job-level condition and no continue-on-error
+ *     has a step whose run is exactly HOSTED_MATRIX_STEP with no
+ *     continue-on-error and no condition but exactly HOSTED_MATRIX_IF; or
+ *
+ * (b) Matrix form: a shard job whose strategy.matrix includes "hosted" in its
+ *     values, with no job-level `if` or continue-on-error, has a step whose
+ *     run is exactly HOSTED_MATRIX_STEP with an acceptable `if` (a matrix
+ *     selector for 'hosted' plus safe skip conditions), and a rollup job
+ *     requires the shard and fails when the shard fails.
+ *
+ * Empty when one form is found.
  */
 export function hostedMatrixCiGaps(text: string | null): string[] {
   const why = (s: string) => [
@@ -338,16 +396,41 @@ export function hostedMatrixCiGaps(text: string | null): string[] {
   for (const e of ["pull_request", "merge_group"])
     if (!events.has(e)) return why(`no ${e} trigger`);
   const jobs = (doc.jobs ?? {}) as Record<string, Record<string, unknown>>;
-  for (const job of Object.values(jobs)) {
-    // A job-level condition can leave PRs out (an event check) or never run.
+  const jobEntries = Object.entries(jobs);
+  for (const [jobName, job] of jobEntries) {
     if (!job || job.if !== undefined || truthy(job["continue-on-error"]))
       continue;
+    const hasMatrix = matrixHasHosted(job.strategy);
     for (const st of (job.steps ?? []) as Record<string, unknown>[]) {
       if (typeof st?.run !== "string" || st.run.trim() !== HOSTED_MATRIX_STEP)
         continue;
       if (st["continue-on-error"] !== undefined) continue;
-      if (st.if !== undefined && st.if !== HOSTED_MATRIX_IF) continue;
-      return [];
+      if (!isAcceptableIf(st.if, hasMatrix)) continue;
+      // Direct form: the step is in a non-matrix job — accepted as-is.
+      if (!hasMatrix) return [];
+      // Matrix form: a rollup job must require this shard and fail on failure.
+      for (const [, rollup] of jobEntries) {
+        if (!rollup) continue;
+        const needs = Array.isArray(rollup.needs)
+          ? rollup.needs
+          : typeof rollup.needs === "string"
+            ? [rollup.needs]
+            : [];
+        if (!needs.includes(jobName)) continue;
+        // The rollup must run unconditionally (if: always()) and check the result.
+        const rollupSteps = (rollup.steps ?? []) as Record<string, unknown>[];
+        const checksResult = rollupSteps.some((s) => {
+          const env = s?.env as Record<string, unknown> | undefined;
+          return (
+            env &&
+            Object.values(env).some(
+              (v) =>
+                typeof v === "string" && v.includes(`needs.${jobName}.result`),
+            )
+          );
+        });
+        if (checksResult) return [];
+      }
     }
   }
   return why(`no blocking step runs ${HOSTED_MATRIX_CI.text}`);

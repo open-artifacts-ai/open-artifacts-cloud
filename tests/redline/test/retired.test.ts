@@ -400,5 +400,95 @@ describe("a skipped test is no replacement (cloud #264 step 2)", () => {
     // A condition that can be true (the release-only skip) still counts.
     const cond = "        if: ${{ steps.ro.outputs.release_only != 'true' }}\n";
     expect(real).toContain(`${step}${cond}`);
+
+    // Matrix form (#4385): authz-matrix-shard with matrix.suite [default, hosted],
+    // each step conditioned on matrix.suite, rolled up by an authz-matrix job.
+    const matrixYaml = [
+      "name: CI",
+      "on:",
+      "  pull_request:",
+      "  merge_group:",
+      "jobs:",
+      "  authz-matrix-shard:",
+      "    runs-on: ubuntu-latest",
+      "    strategy:",
+      "      fail-fast: false",
+      "      matrix:",
+      "        suite: [default, hosted]",
+      "    steps:",
+      "      - run: pnpm --filter @oa/server test:authz",
+      "        if: ${{ matrix.suite == 'default' && steps.ro.outputs.release_only != 'true' }}",
+      "      - run: pnpm --filter @oa/server test:authz:hosted",
+      "        if: ${{ matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true' }}",
+      "  authz-matrix:",
+      "    needs: [authz-matrix-shard]",
+      "    if: ${{ always() }}",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - name: Every shard passed",
+      "        env:",
+      "          SHARDS: ${{ needs.authz-matrix-shard.result }}",
+      "        run: '[ \"$SHARDS\" = success ]'",
+      "",
+    ].join("\n");
+    expect(hostedMatrixCiGaps(matrixYaml)).toEqual([]);
+
+    // Matrix form with docs-only skip alongside release-only: still accepted.
+    const matrixDocsYaml = matrixYaml.replace(
+      "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true'",
+      "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true' && steps.docs.outputs.docs_only != 'true'",
+    );
+    expect(hostedMatrixCiGaps(matrixDocsYaml)).toEqual([]);
+
+    // Matrix form without 'hosted' in matrix values: rejected.
+    expect(
+      hostedMatrixCiGaps(
+        matrixYaml.replace("[default, hosted]", "[default, staging]"),
+      ),
+    ).toHaveLength(1);
+
+    // Matrix form with no rollup job: rejected.
+    const noRollup = matrixYaml
+      .split("\n")
+      .filter(
+        (l) =>
+          !l.startsWith("  authz-matrix:") &&
+          !l.includes("needs:") &&
+          !l.includes("SHARDS") &&
+          !l.includes("Every shard") &&
+          !l.includes("success"),
+      )
+      .join("\n");
+    expect(hostedMatrixCiGaps(noRollup)).toHaveLength(1);
+
+    // Matrix form with continue-on-error on the step: rejected.
+    expect(
+      hostedMatrixCiGaps(
+        matrixYaml.replace(
+          "      - run: pnpm --filter @oa/server test:authz:hosted\n",
+          "      - run: pnpm --filter @oa/server test:authz:hosted\n        continue-on-error: true\n",
+        ),
+      ),
+    ).toHaveLength(1);
+
+    // Matrix form with job-level if: rejected.
+    expect(
+      hostedMatrixCiGaps(
+        matrixYaml.replace(
+          "  authz-matrix-shard:\n",
+          "  authz-matrix-shard:\n    if: github.event_name == 'push'\n",
+        ),
+      ),
+    ).toHaveLength(1);
+
+    // Matrix form with an unsafe condition in the step if: rejected.
+    expect(
+      hostedMatrixCiGaps(
+        matrixYaml.replace(
+          "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true'",
+          "matrix.suite == 'hosted' && github.event_name == 'push'",
+        ),
+      ),
+    ).toHaveLength(1);
   });
 });
