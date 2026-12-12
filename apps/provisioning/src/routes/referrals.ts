@@ -1,5 +1,5 @@
 import { API_ERROR_STATUS } from "@oa/provisioning-contract/error-codes";
-import { audit } from "../audit.js";
+import { type AuditEntry, audit } from "../audit.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import type { Principal } from "../principal.js";
@@ -12,6 +12,60 @@ const SOLO_MONTH_CENTS = 100;
 const TEAM_CREDIT_CENTS = 1000;
 
 export const REFERRAL_PATH_RE = /^\/api\/v1\/referrals(\/[^?]*)?$/;
+
+/**
+ * The fixed refusals an install acts on (cloud #881): the gate answers
+ * `{ error: code }` with this status, so the install can show the right
+ * sentence. The admin API maps them back to its own ApiError codes.
+ */
+export const REFERRAL_REFUSALS = {
+  invites_used: 409,
+  bad_email: 400,
+  self_invite: 400,
+  already_invited: 409,
+  invite_not_found: 404,
+  not_pending: 409,
+} as const;
+export type ReferralRefusalCode = keyof typeof REFERRAL_REFUSALS;
+
+export class ReferralRefusal extends Error {
+  constructor(readonly code: ReferralRefusalCode) {
+    super(code);
+  }
+  get status(): number {
+    return REFERRAL_REFUSALS[this.code];
+  }
+}
+
+/** The admin API's codes for the same refusals (#863, unchanged). */
+const ADMIN_CODE = {
+  invites_used: "signup_limit",
+  bad_email: "invalid_input",
+  self_invite: "invalid_input",
+  already_invited: "invalid_input",
+  invite_not_found: "not_found",
+  not_pending: "invalid_state",
+} as const satisfies Record<ReferralRefusalCode, string>;
+
+/**
+ * Whose invites these are: the owner's Google sub and address, the name the
+ * invite email shows, and the audit actor (a platform principal, or the
+ * install gate as `system:referral-gate` with its install id).
+ */
+export interface ReferralOwner {
+  sub: string;
+  email: string;
+  inviterName: string;
+  actor: AuditEntry["actor"];
+  installId?: string;
+}
+
+/**
+ * The public invite landing (#862 slice 2) is served on the signup host; an
+ * install builds `linkBase + code` and never guesses the host (cloud #881).
+ */
+export const inviteLinkBase = (env: Pick<Env, "APP_DOMAIN">): string =>
+  `https://signup.${env.APP_DOMAIN}/i/`;
 
 export const REFERRAL_ACTIONS = {
   createInvite: "referral.create_invite",
@@ -59,8 +113,8 @@ const json = (body: unknown, status = 200) => ({
 
 // --- Route handlers ---
 
-async function listInvites(env: Env, p: Principal) {
-  const ownerSub = requireSub(p);
+/** An owner's invites, claims, credits and quota (#863, plus #881's claims[].id and linkBase). */
+export async function listReferrals(env: Env, ownerSub: string) {
   const invites = await env.PLATFORM_DB.prepare(
     `SELECT code, invited_email, status, created_at, updated_at
      FROM referral_invites WHERE owner_sub = ?1 ORDER BY created_at DESC`,
@@ -69,7 +123,7 @@ async function listInvites(env: Env, p: Principal) {
     .all();
 
   const claims = await env.PLATFORM_DB.prepare(
-    `SELECT rc.code, rc.invitee_email, rc.status, rc.qualifying_event,
+    `SELECT rc.id, rc.code, rc.invitee_email, rc.status, rc.qualifying_event,
             rc.qualified_at, rc.created_at
      FROM referral_claims rc
      WHERE rc.inviter_sub = ?1
@@ -89,56 +143,63 @@ async function listInvites(env: Env, p: Principal) {
 
   const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
 
-  return json({
+  return {
     invites: invites.results,
     claims: claims.results,
     credits: credits.results,
     quota: { max: MAX_INVITES, ...quota },
-  });
+    linkBase: inviteLinkBase(env),
+  };
 }
 
-async function createInvite(
+async function listInvites(env: Env, p: Principal) {
+  return json(await listReferrals(env, requireSub(p)));
+}
+
+/**
+ * One new invite for `owner`, optionally emailed to `rawEmail` (null or "":
+ * a link-only invite). Throws ReferralRefusal for the fixed refusals.
+ */
+export async function createReferral(
   env: Env,
-  p: Principal,
-  body: Record<string, unknown>,
+  owner: ReferralOwner,
+  rawEmail: unknown,
   now: number,
 ) {
-  const ownerSub = requireSub(p);
+  const ownerSub = owner.sub;
   const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
-  if (quota.left <= 0) throw new ApiError("signup_limit", "All 6 invites used");
+  if (quota.left <= 0) throw new ReferralRefusal("invites_used");
 
   const code = generateCode();
   let email: string | null = null;
-  if (body.email !== undefined && body.email !== null && body.email !== "") {
-    if (typeof body.email !== "string")
-      throw new ApiError("invalid_input", "Invalid email address");
-    email = normEmail(body.email);
+  if (rawEmail !== undefined && rawEmail !== null && rawEmail !== "") {
+    if (typeof rawEmail !== "string") throw new ReferralRefusal("bad_email");
+    email = normEmail(rawEmail);
   }
 
   if (email) {
-    if (!ADDRESS_RE.test(email))
-      throw new ApiError("invalid_input", "Invalid email address");
-    if (normEmail(p.email ?? "") === email)
-      throw new ApiError("invalid_input", "Cannot invite yourself");
+    if (!ADDRESS_RE.test(email)) throw new ReferralRefusal("bad_email");
+    if (normEmail(owner.email) === email)
+      throw new ReferralRefusal("self_invite");
     const existing = await env.PLATFORM_DB.prepare(
       "SELECT 1 FROM referral_invites WHERE owner_sub = ?1 AND invited_email = ?2 AND status != 'revoked'",
     )
       .bind(ownerSub, email)
       .first();
-    if (existing)
-      throw new ApiError("invalid_input", "Already invited this email");
+    if (existing) throw new ReferralRefusal("already_invited");
   }
 
   await env.PLATFORM_DB.prepare(
     `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)`,
   )
-    .bind(code, ownerSub, p.email ?? "", email, now)
+    .bind(code, ownerSub, owner.email, email, now)
     .run();
 
+  const base = { actor: owner.actor, installId: owner.installId };
   await audit(env, {
+    ...base,
     action: REFERRAL_ACTIONS.createInvite,
-    actor: p,
     outcome: "ok",
     detail: { code, email },
   });
@@ -148,35 +209,92 @@ async function createInvite(
       const msg = inviteEmail({
         from: env.WELCOME_FROM,
         to: email,
-        inviterName: p.label,
+        inviterName: owner.inviterName,
         code,
-        appDomain: env.APP_DOMAIN,
+        linkBase: inviteLinkBase(env),
       });
       await env.WELCOME_EMAIL.send(msg);
       await audit(env, {
+        ...base,
         action: REFERRAL_ACTIONS.sendEmail,
-        actor: p,
         outcome: "ok",
         detail: { code, to: email },
       });
     } catch {
       await audit(env, {
+        ...base,
         action: REFERRAL_ACTIONS.emailFailed,
-        actor: p,
         outcome: "error",
         detail: { code, to: email },
       });
     }
   }
 
+  return {
+    code,
+    email,
+    quota: { max: MAX_INVITES, used: quota.used + 1, left: quota.left - 1 },
+  };
+}
+
+/** The platform principal as a referral owner (the #863 admin API). */
+const principalOwner = (p: Principal): ReferralOwner => ({
+  sub: requireSub(p),
+  email: p.email ?? "",
+  inviterName: p.label,
+  actor: p,
+});
+
+async function createInvite(
+  env: Env,
+  p: Principal,
+  body: Record<string, unknown>,
+  now: number,
+) {
   return json(
-    {
-      code,
-      email,
-      quota: { max: MAX_INVITES, used: quota.used + 1, left: quota.left - 1 },
-    },
+    await createReferral(env, principalOwner(p), body.email, now),
     201,
   );
+}
+
+/**
+ * Revoke one of `owner`'s pending invites. Another owner's code answers
+ * invite_not_found, the same as an unknown one.
+ */
+export async function revokeReferral(
+  env: Env,
+  owner: Pick<ReferralOwner, "sub" | "actor" | "installId">,
+  code: string,
+  now: number,
+) {
+  const ownerSub = owner.sub;
+  const invite = await env.PLATFORM_DB.prepare(
+    "SELECT status, owner_sub FROM referral_invites WHERE code = ?1",
+  )
+    .bind(code)
+    .first<{ status: string; owner_sub: string }>();
+
+  if (!invite || invite.owner_sub !== ownerSub)
+    throw new ReferralRefusal("invite_not_found");
+  if (invite.status !== "pending") throw new ReferralRefusal("not_pending");
+
+  const res = await env.PLATFORM_DB.prepare(
+    "UPDATE referral_invites SET status = 'revoked', updated_at = ?2 WHERE code = ?1 AND owner_sub = ?3 AND status = 'pending'",
+  )
+    .bind(code, now, ownerSub)
+    .run();
+  if (!res.meta?.changes) throw new ReferralRefusal("not_pending");
+
+  await audit(env, {
+    action: REFERRAL_ACTIONS.revoke,
+    actor: owner.actor,
+    installId: owner.installId,
+    outcome: "ok",
+    detail: { code },
+  });
+
+  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
+  return { ok: true as const, quota: { max: MAX_INVITES, ...quota } };
 }
 
 async function revokeInvite(
@@ -188,39 +306,9 @@ async function revokeInvite(
   const ownerSub = requireSub(p);
   const code = typeof body.code === "string" ? body.code : "";
   if (!code) throw new ApiError("invalid_input", "Missing code");
-
-  const invite = await env.PLATFORM_DB.prepare(
-    "SELECT status, owner_sub FROM referral_invites WHERE code = ?1",
-  )
-    .bind(code)
-    .first<{ status: string; owner_sub: string }>();
-
-  if (!invite) throw new ApiError("not_found", "Invite not found");
-  if (invite.owner_sub !== ownerSub)
-    throw new ApiError("forbidden", "Not your invite");
-  if (invite.status !== "pending")
-    throw new ApiError(
-      "invalid_state",
-      `Cannot revoke a ${invite.status} invite`,
-    );
-
-  const res = await env.PLATFORM_DB.prepare(
-    "UPDATE referral_invites SET status = 'revoked', updated_at = ?2 WHERE code = ?1 AND owner_sub = ?3 AND status = 'pending'",
-  )
-    .bind(code, now, ownerSub)
-    .run();
-  if (!res.meta?.changes)
-    throw new ApiError("invalid_state", "Invite is no longer pending");
-
-  await audit(env, {
-    action: REFERRAL_ACTIONS.revoke,
-    actor: p,
-    outcome: "ok",
-    detail: { code },
-  });
-
-  const quota = await ownerQuota(env.PLATFORM_DB, ownerSub);
-  return json({ ok: true, quota: { max: MAX_INVITES, ...quota } });
+  return json(
+    await revokeReferral(env, { sub: ownerSub, actor: p }, code, now),
+  );
 }
 
 export interface ClaimInput {
@@ -487,11 +575,11 @@ interface InviteEmailInput {
   to: string;
   inviterName: string;
   code: string;
-  appDomain: string;
+  linkBase: string;
 }
 
 function inviteEmail(input: InviteEmailInput) {
-  const link = `https://${input.appDomain}/i/${input.code}`;
+  const link = `${input.linkBase}${input.code}`;
   const subject = `${input.inviterName} invited you to Open Artifacts (2 months free)`;
   const text = `${input.inviterName} invited you to Open Artifacts\n\nSkip the beta waitlist and claim your own Open Artifacts workspace with 2 free months to start.\n\n${link}\n\nInvite code: ${input.code} (valid until claimed or revoked).`;
   const html = `<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px">
@@ -585,6 +673,13 @@ export async function referralApi(
 
     return { status: 404, body: { error: "not_found" } };
   } catch (e: unknown) {
+    if (e instanceof ReferralRefusal) {
+      const code = ADMIN_CODE[e.code];
+      return {
+        status: API_ERROR_STATUS[code] ?? 400,
+        body: { error: code, message: e.code },
+      };
+    }
     if (e instanceof ApiError) {
       const status = API_ERROR_STATUS[e.code] ?? 400;
       return { status, body: { error: e.code, message: e.message } };

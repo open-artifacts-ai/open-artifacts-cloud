@@ -5,7 +5,8 @@
 // a stub of this class in ctx.props.LOGIN, valid for that one request.
 //
 // The gate is the identity: it sets x-oa-gate-install to its own install; the
-// body names no install. It forwards fixed routes (POST /login-domains and the two /optouts/* ones), and
+// body names no install. It forwards fixed routes (POST /login-domains, the two /optouts/* ones,
+// /members/sync and the three /referrals/* ones), and
 // only the content type and the install's Ed25519 assertion headers.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
@@ -41,10 +42,17 @@ export const LOGIN_GATE_PATH = "/login-domains";
 export const OPTOUT_GATE_PATHS = ["/optouts/check", "/optouts/mint"] as const;
 /** The member index sync (cloud #849 Slice 3) rides the same gate: one more fixed route. */
 export const MEMBER_GATE_PATH = "/members/sync";
+/** An install owner's referral invites (cloud #881) ride it too: three fixed routes. */
+export const REFERRAL_GATE_PATHS = [
+  "/referrals/list",
+  "/referrals/create",
+  "/referrals/revoke",
+] as const;
 const GATE_PATHS: ReadonlySet<string> = new Set([
   LOGIN_GATE_PATH,
   ...OPTOUT_GATE_PATHS,
   MEMBER_GATE_PATH,
+  ...REFERRAL_GATE_PATHS,
 ]);
 
 const FORWARD = ["content-type", "x-oa-kid", "x-oa-sig"] as const;
