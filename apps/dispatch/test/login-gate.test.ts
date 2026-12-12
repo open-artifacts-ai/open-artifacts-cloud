@@ -227,11 +227,12 @@ describe("LoginGate member index route (cloud #849)", () => {
 });
 
 describe("LoginGate referral routes (cloud #881)", () => {
-  it("forwards the three fixed /referrals routes verbatim with the gate's install and signature, and 404s their neighbours", async () => {
+  it("forwards the four fixed /referrals routes verbatim with the gate's install and signature, and 404s their neighbours", async () => {
     for (const path of [
       "/referrals/list",
       "/referrals/create",
       "/referrals/revoke",
+      "/referrals/qualify",
     ]) {
       const { env, got } = world();
       const body = { ts: 1, nonce: "n".repeat(16) };

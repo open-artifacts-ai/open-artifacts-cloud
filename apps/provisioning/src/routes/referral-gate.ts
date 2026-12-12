@@ -11,6 +11,8 @@ import type { Env } from "../env.js";
 import {
   createReferral,
   listReferrals,
+  QUALIFY_EVENTS,
+  qualifyReferral,
   type ReferralOwner,
   ReferralRefusal,
   revokeReferral,
@@ -19,7 +21,7 @@ import {
 // An install's referral invites (open-artifacts-cloud #881, #862 slice 1b),
 // platform side.
 //
-// Three gate routes on the same trust path as members.ts and optouts.ts: the
+// Four gate routes (list, create and revoke from #881, qualify from #883) on the same trust path as members.ts and optouts.ts: the
 // install reaches them only through dispatch's LoginGate, the install id is
 // the gate's x-oa-gate-install, the body is signed with one of that install's
 // registry keys, the nonce is stored per install, and a request with
@@ -33,16 +35,22 @@ import {
 export const REFERRAL_GATE_LIST = "/referrals/list";
 export const REFERRAL_GATE_CREATE = "/referrals/create";
 export const REFERRAL_GATE_REVOKE = "/referrals/revoke";
+/** The invitee's install reports a real first step (cloud #883). */
+export const REFERRAL_GATE_QUALIFY = "/referrals/qualify";
 export const REFERRAL_GATE_PATHS: ReadonlySet<string> = new Set([
   REFERRAL_GATE_LIST,
   REFERRAL_GATE_CREATE,
   REFERRAL_GATE_REVOKE,
+  REFERRAL_GATE_QUALIFY,
 ]);
 export const REFERRAL_GATE_MAX_BYTES = 2048;
 export const INVITER_NAME_MAX = 80;
 /** Revoke frees a slot, so create is bounded per install, not only by the 6. */
 export const REFERRAL_CALLS_PER_MIN = 30;
 export const REFERRAL_CALLS_PER_DAY = 300;
+/** Qualify has its own budget, so publishes never eat list/create/revoke's. */
+export const QUALIFY_CALLS_PER_MIN = 20;
+export const QUALIFY_CALLS_PER_DAY = 200;
 const DAY_MS = 86_400_000;
 const MIN_MS = 60_000;
 const NONCE_KEEP_MS = 10 * 60_000;
@@ -68,6 +76,10 @@ const BODIES = {
   [REFERRAL_GATE_REVOKE]: z.strictObject({
     ...signed,
     code: z.string().regex(CODE),
+  }),
+  [REFERRAL_GATE_QUALIFY]: z.strictObject({
+    ...signed,
+    event: z.enum(QUALIFY_EVENTS),
   }),
 } as const;
 
@@ -174,19 +186,22 @@ export async function referralGate(
   const sub = row.owner_sub?.trim();
   if (!sub) return reply(404, "no_owner");
 
+  const qualify = path === REFERRAL_GATE_QUALIFY;
+  const bucket = qualify ? "referrals-qualify" : "referrals";
   if (
-    (await bump(db, `referrals:min:${install}`, MIN_MS, now)) >
-    REFERRAL_CALLS_PER_MIN
+    (await bump(db, `${bucket}:min:${install}`, MIN_MS, now)) >
+    (qualify ? QUALIFY_CALLS_PER_MIN : REFERRAL_CALLS_PER_MIN)
   )
     return reply(429, "rate_limited");
   if (
-    (await bump(db, `referrals:day:${install}`, DAY_MS, now)) >
-    REFERRAL_CALLS_PER_DAY
+    (await bump(db, `${bucket}:day:${install}`, DAY_MS, now)) >
+    (qualify ? QUALIFY_CALLS_PER_DAY : REFERRAL_CALLS_PER_DAY)
   )
     return reply(429, "rate_limited");
 
   type CreateBody = z.infer<(typeof BODIES)[typeof REFERRAL_GATE_CREATE]>;
   type RevokeBody = z.infer<(typeof BODIES)[typeof REFERRAL_GATE_REVOKE]>;
+  type QualifyBody = z.infer<(typeof BODIES)[typeof REFERRAL_GATE_QUALIFY]>;
   const owner: ReferralOwner = {
     sub,
     email: ownerEmailOf(row as Parameters<typeof ownerEmailOf>[0]) ?? "",
@@ -200,6 +215,14 @@ export async function referralGate(
     if (path === REFERRAL_GATE_CREATE) {
       const email = (body as CreateBody).email ?? null;
       return ok(await createReferral(env, owner, email, now), 201);
+    }
+    if (qualify) {
+      const { event } = body as QualifyBody;
+      const r = await qualifyReferral(env, sub, event, now, {
+        actor: owner.actor,
+        installId: install,
+      });
+      return ok({ ok: true, result: r.result });
     }
     const { code } = body as RevokeBody;
     return ok(await revokeReferral(env, owner, code, now));
