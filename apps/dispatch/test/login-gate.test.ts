@@ -225,3 +225,67 @@ describe("LoginGate member index route (cloud #849)", () => {
     }
   });
 });
+
+describe("LoginGate referral routes (cloud #881)", () => {
+  it("forwards the three fixed /referrals routes verbatim with the gate's install and signature, and 404s their neighbours", async () => {
+    for (const path of [
+      "/referrals/list",
+      "/referrals/create",
+      "/referrals/revoke",
+    ]) {
+      const { env, got } = world();
+      const body = { ts: 1, nonce: "n".repeat(16) };
+      const r = await passLoginGate(
+        post(path, body, {
+          "x-oa-kid": "kid1",
+          "x-oa-sig": "sig1",
+          "x-oa-gate-install": B,
+          cookie: "s=1",
+        }),
+        props,
+        env,
+      );
+      expect(r.status).toBe(202);
+      expect(got).toHaveLength(1);
+      expect(got[0]?.url).toBe(`${LOGIN_ORIGIN}${path}`);
+      expect(got[0]?.method).toBe("POST");
+      expect(got[0]?.body).toBe(JSON.stringify(body));
+      // The install header is the gate's own, never the caller's.
+      expect(got[0]?.headers["x-oa-gate-install"]).toBe(A);
+      expect(got[0]?.headers["x-oa-kid"]).toBe("kid1");
+      expect(got[0]?.headers["x-oa-sig"]).toBe("sig1");
+      expect(got[0]?.headers.cookie).toBeUndefined();
+    }
+    for (const path of [
+      "/referrals",
+      "/referrals/",
+      "/referrals/list/",
+      "/referrals/validate",
+      "/referrals/claim",
+      "/api/v1/referrals",
+    ]) {
+      const w = world();
+      const n = await passLoginGate(post(path, {}), props, w.env);
+      expect(n.status).toBe(404);
+      expect(w.got).toHaveLength(0);
+    }
+    const g = world();
+    const q = await passLoginGate(
+      new Request("https://anything.example/referrals/list?x=1", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }),
+      props,
+      g.env,
+    );
+    expect(q.status).toBe(404);
+    const get = await passLoginGate(
+      new Request("https://anything.example/referrals/list"),
+      props,
+      g.env,
+    );
+    expect(get.status).toBe(404);
+    expect(g.got).toHaveLength(0);
+  });
+});

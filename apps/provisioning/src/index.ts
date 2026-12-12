@@ -8,6 +8,7 @@ import type { Env } from "./env.js";
 import { loginChange } from "./routes/login-change.js";
 import { lookupMembers, MEMBER_PATHS, memberSync } from "./routes/members.js";
 import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
+import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
 
 export type { Env } from "./env.js";
 
@@ -24,6 +25,9 @@ export class LoginChangeGate extends WorkerEntrypoint<Env> {
     // The member index (#849 Slice 3) shares it too.
     if (MEMBER_PATHS.has(new URL(req.url).pathname))
       return memberSync(req, this.env);
+    // An install's referral invites (cloud #881) too.
+    if (REFERRAL_GATE_PATHS.has(new URL(req.url).pathname))
+      return referralGate(req, this.env);
     return loginChange(req, this.env);
   }
 }
