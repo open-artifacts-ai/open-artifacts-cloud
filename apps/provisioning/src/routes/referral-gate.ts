@@ -4,6 +4,7 @@ import {
   verifyAssertion,
 } from "@oa/broker-core";
 import { GATE_INSTALL_HEADER } from "@oa/broker-core/gate-header";
+import { ownerEmailOf } from "@oa/provision/names";
 import { z } from "zod";
 import { bump } from "../auth/counters.js";
 import type { Env } from "../env.js";
@@ -95,13 +96,14 @@ async function bodyText(req: Request): Promise<string | null> {
 
 type Row = {
   owner_sub: string | null;
-  owner_email: string;
   state: string;
   serving_mode: string | null;
   suspended_at: number | null;
   deleted_at: number | null;
 };
-const ROW_SQL = `SELECT COALESCE(l.owner_sub, s.owner_sub) AS owner_sub, i.owner_email,
+// The owner address is read out only through ownerEmailOf (purged: "").
+const ROW_SQL = `SELECT COALESCE(l.owner_sub, s.owner_sub) AS owner_sub,
+  i.owner_email AS owner_email,
   i.state, l.serving_mode, l.suspended_at, l.deleted_at
 FROM installs i JOIN install_lifecycle l ON l.install_id = i.id
 LEFT JOIN signups s ON s.install_id = i.id
@@ -187,7 +189,7 @@ export async function referralGate(
   type RevokeBody = z.infer<(typeof BODIES)[typeof REFERRAL_GATE_REVOKE]>;
   const owner: ReferralOwner = {
     sub,
-    email: row.owner_email,
+    email: ownerEmailOf(row as Parameters<typeof ownerEmailOf>[0]) ?? "",
     inviterName:
       path === REFERRAL_GATE_CREATE ? (body as CreateBody).inviterName : "",
     actor: "system:referral-gate",

@@ -103,6 +103,11 @@ const ALLOWED: Record<string, RegExp[]> = {
     /^const SET = `UPDATE installs SET owner_email = \?3, updated_at = \?1$/,
     /^\s*WHERE id = \?2 AND lower\(owner_email\) <> \?3 AND state <> 'deleted'$/,
   ],
+  // Cloud #881: the referral gate selects the install's owner address into
+  // ownerEmailOf (self-invite check, inviter_email); never read out raw.
+  "apps/provisioning/src/routes/referral-gate.ts": [
+    /^\s*i\.owner_email AS owner_email,$/,
+  ],
   "apps/provisioning/src/routes/create.ts": [
     // The create's write of the signup's email.
     /^\s*"INSERT INTO signup_secret \(signup_id, owner_email\) VALUES \(\?1, \?2\)",$/,
