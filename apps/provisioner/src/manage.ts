@@ -20,6 +20,7 @@ import { NonRetryableError } from "cloudflare:workflows";
 import {
   bucketVersions,
   leaseJobPart,
+  OwnerTokenLimit,
   ProvisionRefused,
   ProvisionRetry,
   type R2CatalogBucket,
@@ -41,7 +42,7 @@ import {
   type WorkflowParams,
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
-import { codeOf } from "./errors.js";
+import { codeOf, tagFail } from "./errors.js";
 import { jobEnded } from "./job-wait.js";
 import { checkLoginJob, isLoginJob, loginRedeploy } from "./login-change.js";
 import {
@@ -658,15 +659,27 @@ async function render(
   });
   const r: UpgradeResult =
     kind === "upgrade"
-      ? await w.upgrade(job.installId, to, {
-          nonAdditive: job.args.nonAdditive === true,
-          ...(job.args.reviewedFleetMigration
-            ? { reviewedFleetMigration: true }
-            : {}),
-          ...(job.args.testFailCheck
-            ? { testFailCheck: job.args.testFailCheck }
-            : {}),
-        })
+      ? await w
+          .upgrade(job.installId, to, {
+            nonAdditive: job.args.nonAdditive === true,
+            ...(job.args.reviewedFleetMigration
+              ? { reviewedFleetMigration: true }
+              : {}),
+            ...(job.args.testFailCheck
+              ? { testFailCheck: job.args.testFailCheck }
+              : {}),
+          })
+          .catch((e: unknown) => {
+            // A prior attempt may have started migrations or uploaded. Only
+            // identify a local quota hold before this job's first upgrade.start.
+            if (
+              e instanceof OwnerTokenLimit &&
+              done === null &&
+              row.state === "active"
+            )
+              throw tagFail(e, "mint_token");
+            throw e;
+          })
       : await w.rollback(job.installId);
   if (r.ok) return { version: r.to };
   if (r.prodDirty) {
@@ -710,14 +723,16 @@ const RENDER_ROWS = [
  * after its upgrade.start). A verify_clean.refused after it is dirty
  * (what serves failed the check); else a .done is clean, and the other end
  * rows are incomplete. An upgrade whose last upload is its auto-rollback is
- * rolled_back unless dirty. null: no render finished (none ran, or one
- * aborted before its end row, which a retry renders again).
+ * rolled_back unless dirty. null means no start. An unfinished render
+ * is retried too, but may already have changed the install.
  */
 async function renderOutcome(
   ctx: CreateCtx,
   job: ManageJob,
   kind: "upgrade" | "rollback",
-): Promise<"clean" | "dirty" | "rolled_back" | "incomplete" | null> {
+): Promise<
+  "clean" | "dirty" | "rolled_back" | "incomplete" | "started" | null
+> {
   const r = await transient(
     ctx.env.PLATFORM_DB.prepare(
       `SELECT action FROM hosted_audit WHERE install_id = ?1 AND actor = ?2 AND action IN (${RENDER_ROWS.map((a) => `'${a}'`).join(", ")}) ORDER BY id`,
@@ -734,7 +749,7 @@ async function renderOutcome(
   const after = rows.slice(i + 1);
   if (after.includes("verify_clean.refused")) return "dirty";
   const ended = after.some((a) => !a.endsWith(".start"));
-  if (!ended) return null;
+  if (!ended) return "started";
   if (kind === "upgrade" && rows[i] === "rollback.start") return "rolled_back";
   return after.some((a) => a.endsWith(".done")) ? "clean" : "incomplete";
 }

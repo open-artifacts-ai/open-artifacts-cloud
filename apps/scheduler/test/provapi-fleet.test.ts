@@ -1067,6 +1067,72 @@ describe("halts", () => {
     expect(await marks()).toEqual([`fleet_halt:${TARGET}:${id}`]);
   });
 
+  const tokenLimit = {
+    status: "failed",
+    step: "upload",
+    fail_at: "mint_token",
+    error_code: "invalid_state",
+    finished_at: NOW - MIN,
+  };
+
+  it("an owner token limit holds only that member, including at the insert guard", async () => {
+    const canary = await on(TARGET);
+    await soaked(canary);
+    const member = await on("0.92.0");
+    const id = await fleetJob(member, tokenLimit);
+    const other = await on("0.92.0");
+    const f = fakes({ canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await marks()).toEqual([]);
+    expect(
+      (await fleetJobs())
+        .filter((j) => j.status === "queued")
+        .map((j) => j.install_id),
+    ).toEqual([other]);
+    const c = await fleetConditions(f.env, NOW + FLEET_SKEW_MS + MIN);
+    expect(c.fleet_halted.rows).toEqual([]);
+    expect(c.version_skew.rows).toContainEqual(
+      expect.objectContaining({ install_id: member, job_id: id }),
+    );
+    const [queued] = (await fleetJobs()).filter((j) => j.status === "queued");
+    await finish(queued?.id, "done", NOW + MIN);
+    await setVersion(other, TARGET);
+    await soaked(other);
+    await fleetDue(f.env, NOW + 2 * MIN, f.opts);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([]);
+    expect(await fleetJobs()).toHaveLength(2);
+    // A later release should still try the member once.
+    await setVersion(canary, "0.93.1");
+    await soaked(canary, "0.93.1");
+    const next = fakes({ canary, tag: "v0.93.1" });
+    await fleetDue(next.env, NOW + 3 * MIN, next.opts);
+    expect(await fleetJobs()).toContainEqual(
+      expect.objectContaining({
+        request_id: fleetRequestId(member, "0.93.1"),
+        status: "queued",
+      }),
+    );
+  });
+
+  it.each([
+    ["canary", {}],
+    ["missing canary", {}],
+    ["unmarked refusal", { fail_at: null }],
+    ["different step", { step: "recheck" }],
+    ["other failure", { error_code: "upgrade_incomplete" }],
+  ] as const)("still halts for %s", async (name, over) => {
+    const canary = await on(name === "canary" ? "0.92.0" : TARGET);
+    if (name !== "canary") await soaked(canary);
+    const id = name === "canary" ? canary : await on("0.92.0");
+    await fleetJob(id, { ...tokenLimit, ...over });
+    await on("0.92.0");
+    const f = fakes({ canary: name === "missing canary" ? "" : canary });
+    await fleetDue(f.env, NOW, f.opts);
+    expect(await marks()).toEqual([`fleet_halt:${TARGET}:${id}`]);
+    expect(await fleetJobs()).toHaveLength(1);
+    expect((await fleetConditions(f.env, NOW)).fleet_halted.open).toBe(true);
+  });
+
   it("a held migration halts the rollout at the canary, and no fleet job can cross it (MIG-2)", async () => {
     const canary = await on("0.92.0");
     const member = await on("0.92.0");
