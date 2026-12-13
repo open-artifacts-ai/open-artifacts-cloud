@@ -330,12 +330,16 @@ WHERE ${FLEET_UP} AND json_extract(j.args, '$.to') = ${to}
   AND s.state NOT IN ('deleting', 'deleted')
   AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key = '${FLEET_SOAKED_PREFIX}' || ${to} || ':' || j.install_id)`;
 const HELD = `${BATCH("?1")} LIMIT 1`;
-// Every failed fleet upgrade, with the version it halts. A member held by a
-// migration only a person may cross doesn't halt it: it stays behind, version_skew
-// shows it, and the rollout carries on. The canary's hold (?1) still halts.
+// ManageInstall marks only a confirmed owner token limit before any
+// upload as invalid_state at mint_token. Like a held migration, leave
+// that member behind for version_skew. Fail closed without a known canary.
+// IS keeps missing diagnostics from excluding an ordinary failure in SQL.
+const OWNER_LIMIT = (canary: string) =>
+  `(${canary} IS NOT NULL AND j.install_id <> ${canary} AND j.error_code IS 'invalid_state' AND j.step IS 'upload' AND j.fail_at IS 'mint_token')`;
+// Every failed fleet upgrade that halts a version. The canary's holds halt.
 const HALT_JOBS = `SELECT j.install_id AS install_id, j.id AS job_id, j.kind AS job_kind, j.error_code AS code, substr(j.error_message, 1, 200) AS message, COALESCE(j.finished_at, j.updated_at) AS since, json_extract(j.args, '$.to') AS version
 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND (COALESCE(j.error_code, '') <> 'migration_held' OR j.install_id = ?1)
-AND NOT ${FORGIVEN("j", "?1")}`;
+AND NOT ${OWNER_LIMIT("?1")} AND NOT ${FORGIVEN("j", "?1")}`;
 // Forgiven first attempts of ?2 (the version) whose retry is still open: due,
 // in flight, or awaiting its soak. ?1 is the canary (or NULL). Its install, for
 // the retry; `due` marks one not queued yet, and the caller keeps it only
@@ -378,7 +382,7 @@ const UNDER_CAP = `(SELECT COUNT(*) FROM jobs j WHERE ${FLEET_UP} AND j.status I
 const NOT_HALTED = (
   canary: string,
 ) => `NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key GLOB '${FLEET_HALT_PREFIX}' || json_extract(?10, '$.to') || ':*')
-AND NOT EXISTS (SELECT 1 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND COALESCE(j.error_code, '') <> 'migration_held' AND json_extract(j.args, '$.to') = json_extract(?10, '$.to') AND NOT ${FORGIVEN("j", canary)})
+AND NOT EXISTS (SELECT 1 FROM jobs j WHERE ${FLEET_UP} AND ${FAILED} AND COALESCE(j.error_code, '') <> 'migration_held' AND json_extract(j.args, '$.to') = json_extract(?10, '$.to') AND NOT ${OWNER_LIMIT(canary)} AND NOT ${FORGIVEN("j", canary)})
 AND NOT EXISTS (${BATCH("json_extract(?10, '$.to')")})`;
 const SET_ONCE =
   "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2) ON CONFLICT (key) DO NOTHING";

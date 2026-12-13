@@ -264,6 +264,68 @@ describe("upgrade and rollback (5.4)", () => {
     expect(logged()).toContain("Turnstile widgets are named");
   });
 
+  it.each([false, true])(
+    "owner at the token limit, earlier upload started: %s",
+    async (started) => {
+      const s = await active({ slug: "fullowner", version: V1 });
+      const db = installDb(s.installId);
+      for (let i = 0; i < 50; i++)
+        liveToken(s.installId, "personal", `pat-${i}`);
+      const id = seedJob(w, {
+        kind: "upgrade",
+        installId: s.installId,
+        actor: "system",
+        actorKey: SYSTEM_ACTOR.key,
+        requestId: fleetRequestId(s.installId, V2),
+        args: { from: V1, to: V2 },
+      });
+      if (started)
+        w.db
+          .prepare(
+            "INSERT INTO hosted_audit (at, install_id, actor, action) VALUES (?, ?, ?, 'upgrade.start')",
+          )
+          .run(w.clock.t, s.installId, `job:${id}`);
+      await expect(
+        runManage(w.ctx, event(id), stepRunner(w.clock).step),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.job(id)).toMatchObject({
+        status: "failed",
+        error_code: "invalid_state",
+        step: "upload",
+        fail_at: started ? null : "mint_token",
+        error_message: expect.stringContaining("50 active tokens"),
+      });
+      expect(w.install(s.installId)).toMatchObject({
+        version: V1,
+        state: "active",
+        lease: null,
+      });
+      expect(
+        db.prepare("SELECT id FROM tokens WHERE revoked_at IS NULL").all(),
+      ).toHaveLength(50);
+      const c = await fleetConditions(
+        {
+          PLATFORM_DB: w.env.PLATFORM_DB,
+          FLEET_CANARY: "iabcdefghijk",
+          CF_VERSION_METADATA: { id: "x", tag: `v${V2}`, timestamp: "" },
+        } as never,
+        w.clock.t,
+      );
+      expect(c.fleet_halted.rows.map((r) => r.job_id)).toEqual(
+        started ? [id] : [],
+      );
+      // With one free slot, the ordinary upgrade runs and releases its own token.
+      db.prepare("UPDATE tokens SET revoked_at = 1 WHERE id = 'pat-0'").run();
+      const next = await manage("upgrade", s.installId, {
+        args: { from: V1, to: V2 },
+      });
+      expect(next.job?.status).toBe("done");
+      expect(
+        db.prepare("SELECT id FROM tokens WHERE revoked_at IS NULL").all(),
+      ).toHaveLength(49);
+    },
+  );
+
   it("a held migration: refused without the flag, crossed with it (MIG-2)", async () => {
     w = await world({ held: true });
     const s = await active({ slug: "held", version: V1 });

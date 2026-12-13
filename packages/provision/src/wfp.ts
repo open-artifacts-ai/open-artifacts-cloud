@@ -652,6 +652,16 @@ class McpError extends Error {
   }
 }
 
+/** Only a confirmed owner quota refusal while minting the selftest PAT. */
+export class OwnerTokenLimit extends ProvisionRefused {
+  constructor() {
+    super(
+      `the owner already has ${MAX_ACTIVE_TOKENS} active tokens; revoke some, then rerun`,
+      "invalid_state",
+    );
+  }
+}
+
 /** Prod creates are refused until the T3b release-record writer exists. */
 export class ProdLocked extends ProvisionRefused {
   override name = "ProdLocked";
@@ -6096,11 +6106,21 @@ export class WfpProvisioner {
       `INSERT INTO tokens (id, user_id, label, token_hash, created_at) SELECT ?1, id, ?2, ?3, ?4 FROM users WHERE email = ?5 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) < ${MAX_ACTIVE_TOKENS}`,
       [tokenId, label, hash, now, email],
     );
-    if (!ins[0]?.meta?.changes)
+    if (!ins[0]?.meta?.changes) {
+      // A missing owner or an ambiguous write result must never exempt a
+      // fleet failure. Confirm quota on the refusal path only.
+      if (ins[0]?.meta?.changes === 0) {
+        const full = await q(
+          `SELECT 1 FROM users WHERE email = ?1 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) >= ${MAX_ACTIVE_TOKENS}`,
+          [email],
+        );
+        if (full[0]?.results?.length) throw new OwnerTokenLimit();
+      }
       throw new ProvisionRefused(
-        `the owner already has ${MAX_ACTIVE_TOKENS} active tokens; revoke some, then rerun`,
+        "could not mint the owner selftest token",
         "invalid_state",
       );
+    }
     await this.logged("ci_token.mint", { label });
   }
 
