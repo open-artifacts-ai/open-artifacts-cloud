@@ -1,6 +1,6 @@
 // The public Worker's flag evaluator references its own full Env, test globals
 // and node compatibility types. Use its runtime implementation unchanged.
-import { runtimeFlags } from "../../server/src/flags/index.js";
+import { runtimeFlags } from "@oa/server/src/flags/index.ts";
 export async function platformSharing(sdkKey, ctx) {
   const flags = await runtimeFlags(
     {
@@ -9,7 +9,7 @@ export async function platformSharing(sdkKey, ctx) {
       HOSTED: "1",
       QUONFIG_ENV: "staging",
       QUONFIG_SDK_KEY: sdkKey,
-      ENVIRONMENT: "staging",
+      ENVIRONMENT: "production",
     },
     { id: "", role: "guest", email: "" },
     ctx,

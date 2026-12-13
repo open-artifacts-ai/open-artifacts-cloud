@@ -1,5 +1,6 @@
 import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
 import { memberStoreHash } from "@oa/provision/member-hash";
+import { ownerEmailOf } from "@oa/provision/names";
 import { z } from "zod";
 import { checkCsrf, checkOrigin } from "../auth/csrf.js";
 import { signupPrincipal, signupSessionOf } from "../auth/signup-session.js";
@@ -77,17 +78,36 @@ export async function approveMove(
 type Candidate = { installId: string; appHost: string; owned: number };
 async function candidates(env: Env, hash: string, email: string, sub: string) {
   const result =
-    await env.PLATFORM_DB.prepare(`SELECT i.id AS installId,i.app_host AS appHost,
-    (m.role='owner' AND lower(i.owner_email)=?2 AND (l.owner_sub IS NULL OR l.owner_sub=?3)) AS owned
+    await env.PLATFORM_DB.prepare(`SELECT i.*, m.role AS membership, l.owner_sub AS ownerSub
     FROM member_index m JOIN installs i ON i.id=m.install_id
     JOIN install_lifecycle l ON i.id=l.install_id
     WHERE m.store_hash=?1 AND m.status='active' AND ${ACTIVE}
-    ORDER BY owned DESC, i.app_host LIMIT 51`)
-      .bind(hash, email, sub)
-      .all<Candidate>();
+    ORDER BY i.app_host LIMIT 51`)
+      .bind(hash)
+      .all<
+        Parameters<typeof ownerEmailOf>[0] & {
+          id: string;
+          app_host: string;
+          membership: string;
+          ownerSub: string | null;
+        }
+      >();
   if (result.results.length > 50) return [];
-  const owned = result.results.filter((c) => c.owned === 1);
-  return owned.length ? owned : result.results;
+  // Only this projection may leave provisioning. The raw install row can
+  // have a purged address and contains private operational metadata.
+  const options = result.results.map(
+    (r): Candidate => ({
+      installId: r.id,
+      appHost: r.app_host,
+      owned: Number(
+        r.membership === "owner" &&
+          ownerEmailOf(r)?.toLowerCase() === email &&
+          (r.ownerSub === null || r.ownerSub === sub),
+      ),
+    }),
+  );
+  const owned = options.filter((c) => c.owned === 1);
+  return owned.length ? owned : options;
 }
 
 // Ordinary fresh sign-in can select the sole platform-verified owner.
