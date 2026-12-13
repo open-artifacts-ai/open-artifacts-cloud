@@ -5,7 +5,7 @@ import { sharingAsset } from "../src/signup/sharing.js";
 const origin = "https://signup.test";
 const from = { installId: "iaaaaaaaaaaa", appHost: "bob.example" };
 const to = { installId: "ibbbbbbbbbbb", appHost: "acme.example" };
-async function setup(page: Page, initial = false) {
+async function openSignup(page: Page, initial = false) {
   const writes: unknown[] = [];
   const state = {
     email: "bob@acme.example",
@@ -58,6 +58,11 @@ async function setup(page: Page, initial = false) {
   const click = (name: string) =>
     page.getByRole("button", { name, exact: true }).click();
   await expect(page.getByRole("radio")).toHaveCount(0);
+  return { click, state, writes };
+}
+
+async function setup(page: Page, initial = false) {
+  const { click, state, writes } = await openSignup(page, initial);
   await click("Continue with Google");
   await page.getByRole("radio", { name: to.appHost }).check();
   return { click, state, writes };
@@ -134,4 +139,56 @@ test("a return without a matching move cannot save", async ({ page }) => {
   await page.goto(`${origin}/sharing#finish`);
   await expect(page.getByText("Review your sharing home again")).toBeVisible();
   expect(writes).toEqual([]);
+});
+
+function holdRequest() {
+  let release: () => void = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { pending, release };
+}
+
+test("loading shows only the freshly verified account, including on Retry", async ({
+  page,
+}) => {
+  const { click, state } = await openSignup(page);
+  const identity = page.locator(".hm-note");
+  for (const [index, email] of [state.email, "changed@example.org"].entries()) {
+    const me = holdRequest();
+    const choices = holdRequest();
+    state.email = email;
+    await page.route(
+      `${origin}/api/v1/me`,
+      async (route) => {
+        await me.pending;
+        await route.fallback();
+      },
+      { times: 1 },
+    );
+    await page.route(
+      `${origin}/sharing/home`,
+      async (route) => {
+        await choices.pending;
+        if (index === 0) await route.fulfill({ status: 503 });
+        else await route.fallback();
+      },
+      { times: 1 },
+    );
+    const verifying = page.waitForRequest(`${origin}/api/v1/me`);
+    await click(index === 0 ? "Continue with Google" : "Retry");
+    await verifying;
+    await expect(page.getByText("Loading workspaces")).toBeVisible();
+    await expect(identity).toHaveCount(0);
+    const loading = page.waitForRequest(`${origin}/sharing/home`);
+    me.release();
+    await loading;
+    await expect(identity).toHaveText(email);
+    await expect(identity).toBeVisible();
+    await expect(page.getByText("Loading workspaces")).toBeVisible();
+    choices.release();
+    if (index === 0) await expect(page.getByRole("alert")).toBeVisible();
+    else await expect(page.getByRole("radiogroup")).toBeVisible();
+    await expect(identity).toHaveText(email);
+  }
 });

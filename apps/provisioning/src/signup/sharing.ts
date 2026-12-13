@@ -112,13 +112,16 @@ function validHost(value){
  return typeof value==="string" && value.length<=253 && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(value) && new URL("https://"+value).hostname===value;
 }
 async function load(){
- card("Sharing home","",true);wait("Loading workspaces");cancel();
+ account=choices=current=selected=undefined;
+ card("Sharing home");wait("Loading workspaces");cancel();
  try{
    const me=await fetch("/api/v1/me",{cache:"no-store",redirect:"error"});
    if(me.status===401)return signin("expired");
    if(!me.ok)throw Error();
-   account=await me.json();
-   if(account.principal!=="user"||!account.email||!account.csrf)return signin("failed");
+   const verified=await me.json();
+   if(verified?.principal!=="user"||!verified.email||!verified.csrf)return signin("failed");
+   account=verified;
+   body.prepend(node("div","hm-note",account.email));
    const result=await fetch("/sharing/home",{cache:"no-store",redirect:"error"});
    if(result.status===401)return signin("expired");
    if(!result.ok)throw Error();
