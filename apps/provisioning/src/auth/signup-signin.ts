@@ -12,6 +12,7 @@ import type { Env } from "../env.js";
 import { errorResponse } from "../errors.js";
 import { limit } from "../limits.js";
 import { refuse } from "../refuse.js";
+import { registerOwner } from "../routes/sharing-home.js";
 import { bump, peek, SIGNIN_REFUSALS } from "./counters.js";
 import { hmac16, randomToken } from "./crypto.js";
 import { checkCsrf } from "./csrf.js";
@@ -227,6 +228,8 @@ async function callback(
     { email: id.email, sub: id.sub, hd: id.hd, authAt: id.authTime ?? 0 },
     now,
   );
+  // An unavailable directory never prevents sign-in.
+  await registerOwner(env, id, now).catch(() => {});
   return redirect(`${signupOrigin(env)}/`, 303, [
     signupSessionCookie(sid),
     clearSignupFlowCookie(),

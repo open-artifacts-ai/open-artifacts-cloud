@@ -9,6 +9,7 @@ import { loginChange } from "./routes/login-change.js";
 import { lookupMembers, MEMBER_PATHS, memberSync } from "./routes/members.js";
 import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
+import { authorizeSharing, sweepSharing } from "./routes/sharing.js";
 
 export type { Env } from "./env.js";
 
@@ -19,6 +20,8 @@ export type { Env } from "./env.js";
  */
 export class LoginChangeGate extends WorkerEntrypoint<Env> {
   override fetch(req: Request): Promise<Response> {
+    if (new URL(req.url).pathname.startsWith("/xshare/"))
+      return authorizeSharing(req, this.env);
     // The opt-out list (#2652) shares this entrypoint and its gate.
     if (OPTOUT_PATHS.has(new URL(req.url).pathname))
       return optout(req, this.env);
@@ -48,6 +51,7 @@ export default {
   fetch: (req, env, ctx) => handle(req, env, ctx),
   // Hourly (wrangler.jsonc triggers): the MCP client sweep (8.3, 9A.7).
   scheduled: (ctl, env, ctx) => {
+    ctx.waitUntil(sweepSharing(env, ctl.scheduledTime));
     ctx.waitUntil(sweepOAuthClientsAll(env, ctl.scheduledTime).then(() => {}));
   },
 } satisfies ExportedHandler<Env>;

@@ -10,7 +10,6 @@ import {
 } from "@oa/broker-core/gate";
 import {
   appHostFor,
-  isInstallId,
   names,
   type Env as OaEnv,
   parseHostsValue,
@@ -20,14 +19,17 @@ import {
   type LoginGateProps,
   loginProps,
 } from "./login-gate.js";
+import { sharingProps } from "./sharing-gate.js";
 import { unavailable } from "./unavailable.js";
 
-// And its only path to the tier store (see @oa/broker-core/billing-gate).
+// Only the billing gate can reach the tier store.
 export { BillingGate } from "@oa/broker-core/billing-gate";
 // The install's only path to the brokers (see @oa/broker-core/gate).
 export { BrokerGate } from "@oa/broker-core/gate";
 // And its only path to a login-domain change (see ./login-gate).
 export { LoginGate } from "./login-gate.js";
+// The install’s private signed sharing relay.
+export { SharingGate } from "./sharing-gate.js";
 export { CLOSED_COPY, PAUSED_COPY } from "./unavailable.js";
 
 export interface Env
@@ -92,6 +94,7 @@ const category = (e: unknown) =>
 interface GateExports {
   BrokerGate: (o: { props: BrokerGateProps }) => Fetcher;
   BillingGate: (o: { props: BillingGateProps }) => Fetcher;
+  SharingGate?: (o: { props: { installId: string } }) => Fetcher;
   LoginGate: (o: { props: LoginGateProps }) => Fetcher;
 }
 
@@ -124,6 +127,7 @@ export default {
       const appHost = appHostFor(host, env.OA_ENV) ?? "";
       const props = {
         ...brokerProps(gates, id),
+        ...sharingProps(gates, id, env),
         ...billingProps(gates, id, appHost, env),
         ...loginProps(gates, id, appHost.split(".")[0] ?? "", env),
       };

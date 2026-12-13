@@ -111,6 +111,15 @@ describe("wrangler.jsonc", () => {
             service: `${p}provisioner`,
             entrypoint: "ProvisionerRpc",
           },
+          ...(env === "staging"
+            ? [
+                {
+                  binding: "SHARING_EVIDENCE",
+                  service: "oa-s-provisioner",
+                  entrypoint: "SharingEvidence",
+                },
+              ]
+            : []),
           { binding: "AUTH_BROKER", service: `${p}auth-broker` },
           // Billing's operator entrypoint (#66), both envs.
           {

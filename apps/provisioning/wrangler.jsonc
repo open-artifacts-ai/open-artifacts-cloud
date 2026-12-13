@@ -121,6 +121,11 @@
           "entrypoint": "ProvisionerRpc"
         },
         {
+          "binding": "SHARING_EVIDENCE",
+          "service": "oa-s-provisioner",
+          "entrypoint": "SharingEvidence"
+        },
+        {
           "binding": "AUTH_BROKER",
           "service": "oa-s-auth-broker"
         },
