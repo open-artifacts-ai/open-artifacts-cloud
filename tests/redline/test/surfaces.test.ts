@@ -286,6 +286,9 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     // Known interactive-only routes (direct and via helpers) are detected automatically.
     for (const r of [
       "POST /api/v1/members/:id/erase",
+      "POST /api/v1/xshare/inbox/:id/accept",
+      "POST /api/v1/xshare/inbox/:id/block",
+      "POST /api/v1/xshare/inbox/:id/hide",
       "PUT /api/v1/bus/links",
       "PUT /api/v1/bus/roles",
       "DELETE /api/v1/bus/roles/:id",
@@ -332,6 +335,25 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     expect(ORG_SURFACES.map((s) => s.route).filter((r) => !all.has(r))).toEqual(
       [],
     );
+  });
+
+  it("pairs each loop method with its original path and respects shadowing", () => {
+    const files = [
+      {
+        path: "loop.ts",
+        src: [
+          'for (const method of ["get", "post"] as const) {',
+          '  app[method]("/actions/" + method, (c) => c.json({}));',
+          '  { const method = "inner"; app.get("/actions/" + method, (c) => c.json({})); }',
+          "}",
+        ].join("\n"),
+      },
+    ];
+    expect(interactiveRoutes(files, { all: true })).toEqual([
+      "GET /actions/get",
+      "GET /actions/inner",
+      "POST /actions/post",
+    ]);
   });
 
   it("#1313: the interactive scan follows enforcing helpers and ignores optional browser checks", () => {
