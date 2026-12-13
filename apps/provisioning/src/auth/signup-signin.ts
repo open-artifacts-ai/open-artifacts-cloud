@@ -12,7 +12,7 @@ import type { Env } from "../env.js";
 import { errorResponse } from "../errors.js";
 import { limit } from "../limits.js";
 import { refuse } from "../refuse.js";
-import { registerOwner } from "../routes/sharing-home.js";
+import { registerOwner, stores } from "../routes/sharing-home.js";
 import { bump, peek, SIGNIN_REFUSALS } from "./counters.js";
 import { hmac16, randomToken } from "./crypto.js";
 import { checkCsrf } from "./csrf.js";
@@ -63,9 +63,13 @@ function redirect(
 }
 
 /** Back to the page with the error the screen explains. */
-const failed = (env: Env, why: "expired" | "denied" | "rate_limited") =>
+const failed = (
+  env: Env,
+  why: "expired" | "denied" | "rate_limited",
+  path = "/",
+) =>
   redirect(
-    `${signupOrigin(env)}/?${new URLSearchParams({ error: why })}`,
+    `${signupOrigin(env)}${path}?${new URLSearchParams({ error: why })}`,
     303,
     [clearSignupFlowCookie()],
   );
@@ -96,7 +100,11 @@ async function start(
     state,
     nonce,
     verifier,
-    return: "/",
+    return:
+      new URL(req.url).searchParams.get("return") === "/sharing" &&
+      (await stores(env, []))
+        ? "/sharing"
+        : "/",
     reauth: false,
     exp: now + FLOW_TTL_MS,
   });
@@ -158,14 +166,15 @@ async function callback(
   const now = d.now();
   const q = new URL(req.url).searchParams;
   const flow = await readFlow(env, readCookie(req, SIGNUP_FLOW_COOKIE), now);
+  const target = flow?.return === "/sharing" ? "/sharing" : "/";
   if (!flow || q.get("state") !== flow.state) {
     await refuse(env, "signin", "unauthenticated", req);
-    return failed(env, "expired");
+    return failed(env, "expired", target);
   }
   const code = q.get("code");
   const err = q.get("error");
   if (err || !code)
-    return failed(env, err === "access_denied" ? "denied" : "expired");
+    return failed(env, err === "access_denied" ? "denied" : "expired", target);
 
   const ip = ipKey(req);
   const db = env.PLATFORM_DB;
@@ -173,7 +182,7 @@ async function callback(
   const byIp = SIGNIN_REFUSALS.ip;
   if ((await peek(db, ipCounter, byIp.windowMs, now)) >= byIp.limit) {
     await refuse(env, "signin", "rate_limited", req);
-    return failed(env, "rate_limited");
+    return failed(env, "rate_limited", target);
   }
   const idToken = await redeem(
     env,
@@ -188,7 +197,7 @@ async function callback(
   if (!idToken) {
     await bump(db, ipCounter, byIp.windowMs, now);
     await refuse(env, "signin", "unauthenticated", req);
-    return failed(env, "expired");
+    return failed(env, "expired", target);
   }
   let id: Awaited<ReturnType<typeof verifyGoogleIdTokenAnyDomain>>;
   try {
@@ -209,7 +218,7 @@ async function callback(
       ip,
       detail: { stage: e.stage, host: "signup" },
     });
-    return failed(env, "denied");
+    return failed(env, "denied", target);
   }
 
   // One live sign-up session per browser: a new sign-in replaces it.
@@ -230,10 +239,11 @@ async function callback(
   );
   // An unavailable directory never prevents sign-in.
   await registerOwner(env, id, now).catch(() => {});
-  return redirect(`${signupOrigin(env)}/`, 303, [
-    signupSessionCookie(sid),
-    clearSignupFlowCookie(),
-  ]);
+  return redirect(
+    `${signupOrigin(env)}${target === "/sharing" ? "/sharing?signed" : "/"}`,
+    303,
+    [signupSessionCookie(sid), clearSignupFlowCookie()],
+  );
 }
 
 /** POST /auth/logout: session, Origin (checked by the adapter) and CSRF. */

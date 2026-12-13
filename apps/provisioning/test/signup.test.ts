@@ -104,8 +104,8 @@ const cookieOf = (res: Response, name: string) =>
 const val = (c: string | null) => c?.split(";")[0]?.split("=")[1] ?? "";
 
 /** Runs the whole sign-in; returns the sign-up cookie value. */
-async function signIn(e: E, claims: Record<string, unknown> = {}) {
-  const s = await call(e, `${SIGNUP}/auth/start`);
+async function signIn(e: E, claims: Record<string, unknown> = {}, suffix = "") {
+  const s = await call(e, `${SIGNUP}/auth/start${suffix}`);
   const loc = new URL(s.headers.get("location") ?? "");
   idToken = async () =>
     mint({
@@ -140,6 +140,36 @@ describe("host", () => {
 });
 
 describe("page and assets", () => {
+  it("keeps the sharing assets unavailable while the platform gate is off", async () => {
+    for (const path of ["/sharing", "/sharing.js", "/sharing.css"]) {
+      expect((await call(fakeEnv(), SIGNUP + path)).status).toBe(404);
+    }
+  });
+  it("only returns to the fixed sharing page after a fresh Google flow", async () => {
+    const disabled = await signIn(env(), {}, "?return=/sharing");
+    expect(disabled.res.headers.get("location")).toBe(`${SIGNUP}/`);
+    const e = env({
+      MEMBER_INDEX: "1",
+      MEMBER_STORE_KEY: "t".repeat(32),
+      SHARING_EVIDENCE: {
+        hashes: async (addresses) => (addresses.length ? null : []),
+      },
+      BROKER_REGISTRY: {} as KVNamespace,
+    });
+    const asset = await call(e, `${SIGNUP}/sharing`);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("cache-control")).toContain("no-store");
+    expect(asset.headers.get("content-security-policy")).toContain(
+      "frame-ancestors 'none'",
+    );
+    expect(await asset.text()).toContain('src="/sharing.js"');
+    const sharing = await signIn(e, {}, "?return=/sharing");
+    expect(sharing.res.headers.get("location")).toBe(
+      `${SIGNUP}/sharing?signed`,
+    );
+    const external = await signIn(e, {}, "?return=https://elsewhere.example");
+    expect(external.res.headers.get("location")).toBe(`${SIGNUP}/`);
+  });
   it("serves the document, script and styles with the sign-up CSP, never the admin SPA", async () => {
     const e = fakeEnv();
     const page = await call(e, `${SIGNUP}/`);
