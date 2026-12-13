@@ -24,24 +24,28 @@ import {
   type LoginGateProps,
   loginProps,
 } from "../../dispatch/src/login-gate.js";
+import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
 import { type ProvapiEnv, provapiTick, writeTick } from "./provapi/index.js";
 import { fleetWake } from "./provapi/wake.js";
 import { emailQuota, type QuotaEnv, type QuotaOutcome } from "./quota.js";
 
-// And to the tier store (see @oa/broker-core/billing-gate).
+// Only the billing gate can reach the tier store.
 export { BillingGate } from "@oa/broker-core/billing-gate";
 // Installs reach the brokers only through these stubs (see @oa/broker-core/gate).
 export { BrokerGate } from "@oa/broker-core/gate";
 // And, for the member index's drain (cloud #849 Slice 3), the install's login
 // gate: the same class dispatch exports, over the same LOGIN binding.
 export { LoginGate } from "../../dispatch/src/login-gate.js";
+// The install’s private signed sharing relay.
+export { SharingGate } from "../../dispatch/src/sharing-gate.js";
 
 /** ctx.exports for this Worker's own gate exports. */
 export interface GateExports {
   BrokerGate: (o: { props: BrokerGateProps }) => Fetcher;
   BillingGate: (o: { props: BillingGateProps }) => Fetcher;
+  SharingGate?: (o: { props: { installId: string } }) => Fetcher;
   LoginGate: (o: { props: LoginGateProps }) => Fetcher;
 }
 
@@ -59,6 +63,7 @@ const withGates = (
     ? {
         props: {
           ...brokerProps(gates, id),
+          ...sharingProps(gates, id, env),
           ...billingProps(
             gates,
             id,

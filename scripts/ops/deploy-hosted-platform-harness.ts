@@ -479,6 +479,16 @@ export const provisioningBindings = (
     service: `oa-${p}-provisioner`,
     entrypoint: "ProvisionerRpc",
   },
+  ...(env === "staging"
+    ? [
+        {
+          type: "service",
+          name: "SHARING_EVIDENCE",
+          service: "oa-s-provisioner",
+          entrypoint: "SharingEvidence",
+        },
+      ]
+    : []),
   { type: "service", name: "AUTH_BROKER", service: `oa-${p}-auth-broker` },
   // The tag declares billing's operator entrypoint (#66), staging and prod.
   {

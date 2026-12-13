@@ -1931,14 +1931,14 @@ const HTTP_METHODS = new Set([
   "on",
 ]);
 
-function stringArrayLiteral(expr: ts.Expression): string[] | null {
+function stringArrayLiteral(expr: ts.Expression): ts.StringLiteral[] | null {
   const e = unwrapExpr(expr);
   if (!ts.isArrayLiteralExpression(e)) return null;
-  const out: string[] = [];
+  const out: ts.StringLiteral[] = [];
   for (const el of e.elements) {
     const u = unwrapExpr(el);
     if (!ts.isStringLiteral(u)) return null;
-    out.push(u.text.toUpperCase());
+    out.push(u);
   }
   return out;
 }
@@ -2291,22 +2291,39 @@ export function interactiveRoutes(
           }
         }
         const initLoopVars = shadowLoopVars(loopVars, forScope.bindings);
+        walk(node.initializer, forScope, initLoopVars);
+        walk(node.expression, forScope, initLoopVars);
         let nextLoopVars = initLoopVars;
         if (ts.isVariableDeclarationList(node.initializer)) {
           const d = node.initializer.declarations[0];
-          const methods = stringArrayLiteral(node.expression);
-          const isVar =
-            (node.initializer.flags &
-              (ts.NodeFlags.Let | ts.NodeFlags.Const)) ===
-            0;
-          if (d && ts.isIdentifier(d.name) && methods) {
+          const values = stringArrayLiteral(node.expression);
+          if (d && ts.isIdentifier(d.name) && values) {
+            const name = d.name.text;
+            // Bind each immutable literal in its own scope. Path segments keep
+            // their case and app[method] stays paired with the same iteration.
+            if (node.initializer.flags & ts.NodeFlags.Const) {
+              for (const value of values) {
+                const vars = new Map(initLoopVars);
+                vars.set(name, {
+                  methods: [value.text.toUpperCase()],
+                  isVar: false,
+                });
+                walk(
+                  node.statement,
+                  { ...forScope, consts: new Map([[name, value]]) },
+                  vars,
+                );
+              }
+              return;
+            }
             const m = new Map(initLoopVars);
-            m.set(d.name.text, { methods, isVar });
+            m.set(name, {
+              methods: values.map((value) => value.text.toUpperCase()),
+              isVar: !(node.initializer.flags & ts.NodeFlags.Let),
+            });
             nextLoopVars = m;
           }
         }
-        walk(node.initializer, forScope, initLoopVars);
-        walk(node.expression, forScope, initLoopVars);
         walk(node.statement, forScope, nextLoopVars);
         return;
       }
@@ -2378,7 +2395,7 @@ export function interactiveRoutes(
               const arr = stringArrayLiteral(first);
               const u = unwrapExpr(first);
               methods = arr
-                ? arr
+                ? arr.map((item) => item.text.toUpperCase())
                 : ts.isStringLiteral(u)
                   ? [u.text.toUpperCase()]
                   : null;

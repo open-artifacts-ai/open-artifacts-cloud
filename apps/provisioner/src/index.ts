@@ -6,6 +6,7 @@ import type { WorkflowEnv } from "./workflow.js";
 export { JobWait } from "./job-wait.js";
 export { ManageInstall } from "./manage.js";
 export { ProvisionerRpc } from "./rpc.js";
+export { SharingEvidence } from "./sharing-evidence.js";
 export { ProvisionInstall } from "./workflow.js";
 
 export interface Env extends ConsumerEnv, WorkflowEnv, ManageEnv, RpcEnv {}

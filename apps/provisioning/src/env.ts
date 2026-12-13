@@ -106,6 +106,8 @@ export interface Env {
   MEMBER_INDEX?: string;
   /** Secret: HMAC key for h2 = HMAC(MEMBER_STORE_KEY, "member-store:" + h1). Provisioning only. Unset: 503. */
   MEMBER_STORE_KEY?: string;
+  /** Staging only. Returns h1 values only while sharing.cross_instance is enabled. */
+  SHARING_EVIDENCE?: { hashes(addresses: string[]): Promise<string[] | null> };
   /** Secret: HMAC key that signs and verifies opt-out tokens. Unset: 503. */
   OPTOUT_TOKEN_KEY?: string;
   /** Checks per install per day that log optout_check_spike (default 800; hard cap 1000). */

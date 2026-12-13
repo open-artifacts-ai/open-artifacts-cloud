@@ -37,6 +37,7 @@ import { bodyKeys, invokeRoute } from "./routes/invoke.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
 import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
+import { sharingHome } from "./routes/sharing-home.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
@@ -140,6 +141,9 @@ async function route(
   // Origin to check, and the page sets no cookie and reads none.
   if (host === "signup" && path === UNSUBSCRIBE_PATH)
     return unsubscribe(req, env, ipKey);
+
+  if (host === "signup" && path === "/sharing/home")
+    return guard(() => sharingHome(req, env, Date.now()));
 
   // Browser writes: Origin before authn (4.2).
   if (host === "admin" || host === "signup") {

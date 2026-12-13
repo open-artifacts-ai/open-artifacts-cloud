@@ -25,18 +25,25 @@ import {
 const JOB = "01JBQ4ZKXW5V9R3M2N8P6T7Y0A";
 
 describe("entrypoint", () => {
-  it("exports the default handler, both Workflows, ProvisionerRpc and JobWait, nothing else", () => {
+  it("exports the default handler, both Workflows, ProvisionerRpc and JobWait plus the isolated sharing evidence binding", () => {
     expect(Object.keys(entry).sort()).toEqual([
       "JobWait",
       "ManageInstall",
       "ProvisionInstall",
       "ProvisionerRpc",
+      "SharingEvidence",
       "default",
     ]);
     expect(entry.ProvisionInstall).toBe(ProvisionInstall);
     expect(entry.ManageInstall).toBe(ManageInstall);
     expect(entry.ProvisionerRpc).toBe(ProvisionerRpc);
     expect(entry.JobWait).toBe(JobWait);
+  });
+
+  it("shares only the bounded hash operation", () => {
+    expect(Object.getOwnPropertyNames(entry.SharingEvidence.prototype)).toEqual(
+      ["constructor", "hashes"],
+    );
   });
 
   it("the default handler has a queue consumer and no fetch handler", () => {

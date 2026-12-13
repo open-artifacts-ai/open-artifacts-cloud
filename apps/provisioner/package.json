@@ -14,6 +14,7 @@
     "@oa/billing-core": "workspace:*",
     "@oa/provision": "workspace:*",
     "@oa/provisioning-contract": "workspace:*",
+    "@oa/server": "workspace:*",
     "@oa/shared": "workspace:*"
   },
   "devDependencies": {
@@ -23,7 +24,6 @@
     "@oa/auth-core": "workspace:*",
     "@oa/provisioning": "workspace:*",
     "@oa/scheduler": "workspace:*",
-    "@oa/server": "workspace:*",
     "@types/node": "^22.20.5",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12",
