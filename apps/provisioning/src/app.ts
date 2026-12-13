@@ -37,7 +37,7 @@ import { bodyKeys, invokeRoute } from "./routes/invoke.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
 import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
-import { sharingHome } from "./routes/sharing-home.js";
+import { sharingHome, stores } from "./routes/sharing-home.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
@@ -52,6 +52,7 @@ import {
   inviteLanding,
   validateInvitePublic,
 } from "./signup/invite-landing.js";
+import { sharingAsset } from "./signup/sharing.js";
 import { joinWaitlist } from "./signup/waitlist.js";
 
 // The HTTP adapter (design v7 4.2 check order): host policy -> pre-authn IP
@@ -166,6 +167,14 @@ async function route(
     if (req.method === "GET") {
       const vm = VALIDATE_RE.exec(path);
       if (vm) return guard(() => validateInvitePublic(env, vm[1] as string));
+    }
+    if (
+      ["/sharing", "/sharing.js", "/sharing.css"].includes(path) &&
+      (req.method === "GET" || req.method === "HEAD")
+    ) {
+      return guard(async () =>
+        (await stores(env, [])) ? sharingAsset(path) : notFound(),
+      );
     }
     const page = signupStatic(req, path);
     if (page) return page;

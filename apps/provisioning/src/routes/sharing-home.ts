@@ -51,7 +51,10 @@ const choice = z.strictObject({
   installId: z.string().regex(/^i[a-z0-9]{11}$/),
   generation: z.number().int().nonnegative(),
 });
-const confirm = choice.extend({ email: z.string().max(320) });
+const confirm = choice.extend({
+  appHost: z.string().max(253).optional(),
+  email: z.string().max(320),
+});
 
 // A session on the existing home attests intent to move. The result is
 // deliberately identical for an absent, mismatched and confirmed address.
@@ -69,8 +72,16 @@ export async function approveMove(
   const hashes = await stores(env, [email]);
   if (!hashes) return empty(404);
   await env.PLATFORM_DB.prepare(`UPDATE sharing_home SET move_to=?1, confirm_until_s=?2
-     WHERE store_hash=?3 AND install_id=?4 AND generation=?5 AND install_id<>?1`)
-    .bind(installId, now + 300, hashes[0], source, generation)
+     WHERE store_hash=?3 AND install_id=?4 AND generation=?5 AND install_id<>?1
+     AND (?6 IS NULL OR EXISTS (SELECT 1 FROM installs WHERE id=?1 AND app_host=?6))`)
+    .bind(
+      installId,
+      now + 300,
+      hashes[0],
+      source,
+      generation,
+      data.data.appHost ?? null,
+    )
     .run();
   return empty(204);
 }

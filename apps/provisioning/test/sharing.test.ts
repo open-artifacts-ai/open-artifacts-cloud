@@ -355,12 +355,27 @@ describe("platform sharing", () => {
     expect((await home(choice)).status).toBe(204);
     const move = { installId: c.id, generation: 1 };
     expect((await home(move)).status).toBe(409);
+    // A forged display host must never approve a different destination ID.
     expect(
       (
         await call(
           b.id,
           "/xshare/v1/confirm-home",
-          JSON.stringify({ ...move, email: B }),
+          JSON.stringify({ ...move, email: B, appHost: "different.example" }),
+        )
+      ).status,
+    ).toBe(204);
+    expect((await home(move)).status).toBe(409);
+    expect(
+      (
+        await call(
+          b.id,
+          "/xshare/v1/confirm-home",
+          JSON.stringify({
+            ...move,
+            email: B,
+            appHost: new URL(c.origin).host,
+          }),
         )
       ).status,
     ).toBe(204);
