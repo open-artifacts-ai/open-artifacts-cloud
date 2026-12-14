@@ -372,16 +372,16 @@ prepare() {
   load_env
   HOSTED_DIR="$ROOT/.github/hosted" bash "$(path scripts/ci/provapi-token-verify.sh)" "$ENV_NAME" sending
   check_broker_secrets
-  # The first rollout publishes the private entrypoints before the staging
+  # The first rollout publishes the private entrypoints before the private
   # App is bootstrapped. A prior public pin continues to serve via WfP.
   export SHARED_RUNTIME_STAGE=0
-  if [ "$ENV_NAME" = staging ] && [ -f "$(path apps/server/src/multitenant/index.ts)" ]; then
+  if [ -f "$(path apps/server/src/multitenant/index.ts)" ]; then
     local probe=0
-    bash "$(path scripts/ops/deploy-shared-app.sh)" staging --probe || probe=$?
+    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --probe || probe=$?
     case "$probe" in
       0) export SHARED_RUNTIME_STAGE=1 ;;
-      3) echo "Staging shared App not yet bootstrapped" ;;
-      *) echo "Cannot verify staging shared App" >&2; exit 1 ;;
+      3) echo "$ENV_NAME shared App not yet bootstrapped" ;;
+      *) echo "Cannot verify $ENV_NAME shared App" >&2; exit 1 ;;
     esac
   fi
   PLAN="$(bash "$(path scripts/ops/deploy-waves.sh)" "$TARGETS" build)"
@@ -654,7 +654,7 @@ wave_deploy() {
 # platform is marked verified (and read back), the fleet is woken.
 final_check() {
   if [ "$SHARED_RUNTIME_STAGE" = 1 ]; then
-    bash "$(path scripts/ops/deploy-shared-app.sh)" staging --release
+    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --release
   fi
   PLATFORM_TAGS_BILLING="$BILLING" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
   "${NODE_TS[@]}" "$(path scripts/ops/platform-db.ts)" mark-verified "$ENV_NAME" "$DEPLOY_TAG"
@@ -913,7 +913,7 @@ main() {
     return
   fi
   if [ "$SHARED_RUNTIME_STAGE" = 1 ]; then
-    bash "$(path scripts/ops/deploy-shared-app.sh)" staging --prepare
+    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --prepare
   fi
   if [ -n "$INORDER" ]; then
     # A release with a class change: no prepare, today's path.

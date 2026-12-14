@@ -192,10 +192,11 @@ const ci = (name: string, body = "") =>
 const FAKE: Record<string, string> = {
   "scripts/ops/deploy-shared-app.sh": `#!/usr/bin/env bash
 [ -f "$STATE/shared" ] || exit 3
+[ "$DEPLOY_ENVIRONMENT" = "hosted-$1-deploy" ] || exit 2
 echo "shared $*" >> "$STUB_LOG"
 case "$2" in
   --probe) exit "$(cat "$STATE/shared")" ;;
-  --release) touch "$STATE/promoted-oa-s-shared-app" ;;
+  --release) touch "$STATE/promoted-oa-\${1:0:1}-shared-app" ;;
 esac
 `,
   "scripts/ci/hosted-constants.sh": ci(
@@ -247,7 +248,7 @@ if [ "\${DEPLOY_MODE:-}" = post-promote ]; then
 fi
 echo "target $1 $2" >> "$STUB_LOG"
 {
-  for v in ALLOW_SIGNUPS ALLOW_INVITE DEPLOY_ENVIRONMENT DEPLOY_TAG VERIFY_ONLY MAIN_MIGRATION_LOCK MAIN_BILLING_MIGRATION_LOCK BROKER_PIN_FILE PROVISIONING_BUILT FLEET_SMOKE_TOKEN FLEET_SMOKE_SHARE_TO GITHUB_REPOSITORY_ID DEPLOY_MODE RELEASE_NONCE; do
+  for v in ALLOW_SIGNUPS ALLOW_INVITE DEPLOY_ENVIRONMENT SHARED_RUNTIME_STAGE DEPLOY_TAG VERIFY_ONLY MAIN_MIGRATION_LOCK MAIN_BILLING_MIGRATION_LOCK BROKER_PIN_FILE PROVISIONING_BUILT FLEET_SMOKE_TOKEN FLEET_SMOKE_SHARE_TO GITHUB_REPOSITORY_ID DEPLOY_MODE RELEASE_NONCE; do
     echo "$v=\${!v-}"
   done
   echo "VERSIONS_DIR_SET=$([ -d "\${VERSIONS_DIR:-/nonexistent}" ] && echo 1)"
@@ -487,33 +488,39 @@ const norm = (l: string) =>
     .replace(/\b(staging|prod)\b/g, "ENV");
 
 describe("deploy-env.sh", () => {
-  it("prepares then deploys exactly one bootstrapped staging App before verification", () => {
-    const r = go({ env: "staging", sharedProbe: 0 });
-    expect(r.code, r.err + r.out).toBe(0);
-    expect(called(r.log, "shared ")).toEqual([
-      "shared staging --probe",
-      "shared staging --prepare",
-      "shared staging --release",
-    ]);
-    const released = r.log.indexOf("shared staging --release");
-    expect(released).toBeGreaterThan(
-      r.log.lastIndexOf(called(r.log, "promote ").at(-1) ?? ""),
-    );
-    expect(released).toBeLessThan(r.log.indexOf(marks(r.log)[0] ?? ""));
-    expect(
-      go({ env: "prod", sharedProbe: 0 }).log.filter((l) =>
-        l.startsWith("shared "),
-      ),
-    ).toEqual([]);
-  });
-  it("keeps the dedicated staging path before bootstrap and refuses a failed probe", () => {
-    const r = go({ env: "staging", sharedProbe: 3 });
-    expect(r.code, r.err + r.out).toBe(0);
-    expect(called(r.log, "shared ")).toEqual(["shared staging --probe"]);
-    const failed = go({ env: "staging", sharedProbe: 1 });
-    expect(failed.code).not.toBe(0);
-    expect(targetsRun(failed.log)).toEqual([]);
-    expect(marks(failed.log)).toEqual([]);
+  describe.each(["staging", "prod"] as const)("%s shared App", (env) => {
+    it("prepares and releases once after promotion and before verification", () => {
+      const r = go({ env, sharedProbe: 0 });
+      expect(r.code, r.err + r.out).toBe(0);
+      expect(called(r.log, "shared ")).toEqual([
+        `shared ${env} --probe`,
+        `shared ${env} --prepare`,
+        `shared ${env} --release`,
+      ]);
+      expect(r.targetEnv("provisioner").SHARED_RUNTIME_STAGE).toBe("1");
+      const released = r.log.indexOf(`shared ${env} --release`);
+      expect(released).toBeGreaterThan(
+        r.log.lastIndexOf(called(r.log, "promote ").at(-1) ?? ""),
+      );
+      expect(released).toBeLessThan(r.log.indexOf(marks(r.log)[0] ?? ""));
+    });
+    it("keeps the dedicated path before bootstrap and refuses a failed probe", () => {
+      const r = go({ env, sharedProbe: 3 });
+      expect(r.code, r.err + r.out).toBe(0);
+      expect(called(r.log, "shared ")).toEqual([`shared ${env} --probe`]);
+      expect(r.targetEnv("provisioner").SHARED_RUNTIME_STAGE).toBe("0");
+      const failed = go({ env, sharedProbe: 1 });
+      expect(failed.code).not.toBe(0);
+      expect(targetsRun(failed.log)).toEqual([]);
+      expect(marks(failed.log)).toEqual([]);
+    });
+    it.each([0, 3])("preflight only probes (exit %i)", (sharedProbe) => {
+      const r = go({ env, sharedProbe, args: ["--preflight"] });
+      expect(r.code, r.err + r.out).toBe(0);
+      expect(called(r.log, "shared ")).toEqual([`shared ${env} --probe`]);
+      expect(targetsRun(r.log)).toEqual([]);
+      expect(marks(r.log)).toEqual([]);
+    });
   });
   it("the same call sequence on staging and prod, apart from names", () => {
     const seq = (env: Env) => {

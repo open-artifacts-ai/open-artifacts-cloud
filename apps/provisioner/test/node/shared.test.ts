@@ -146,7 +146,40 @@ async function setup() {
   };
 }
 
-describe("shared staging installs", () => {
+describe("shared installs", () => {
+  it.each(["prod", "staging"])(
+    "separates %s ciphertext even with the same root and a warm cache",
+    async (target) => {
+      const { w, env, active, config } = await setup();
+      env.OA_ENV = target;
+      env.QUONFIG_SDK_KEY = "fixture";
+      env.STAGING_BUS_ALL = "1";
+      const id = await active("shared-canary");
+      const v = await config(id);
+      if (target === "prod") {
+        expect(v).toMatchObject({
+          APP_HOST: "shared-canary.open-artifacts.app",
+          CONTENT_HOST: "shared-canary.open-artifacts.page",
+          AUTH_BROKER_URL: "https://auth.open-artifacts.app",
+          QUONFIG_ENV: "production",
+        });
+        expect(v.FEATURES?.split(",")).not.toContain("page_chat");
+        expect(v.FEATURES?.split(",")).not.toContain("bus");
+        await expect(
+          refreshShared(w.ctx, id, {
+            DOCS_PREVIEW: "1",
+            TIER: "solo",
+            OAUTH_STORE: "d1",
+          }),
+        ).rejects.toThrow();
+      }
+      env.OA_ENV = target === "prod" ? "staging" : "prod";
+      await expect(config(id)).rejects.toThrow();
+      env.OA_ENV = "invalid";
+      await expect(config(id)).rejects.toThrow("Workspace unavailable");
+    },
+  );
+
   it("serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning", async () => {
     const { w, env, fast, seed, config } = await setup();
     const token = vi.spyOn(env.PROVISION_TOKEN, "get");

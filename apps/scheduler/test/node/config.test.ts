@@ -30,7 +30,7 @@ describe("wrangler.jsonc", () => {
     for (const env of ENVS) {
       const e = cfg.env[env];
       expect(e.name).toBe(platformNames(env).scheduler);
-      expect(e.main).toBe(env === "staging" ? "src/worker.ts" : "src/index.ts");
+      expect(e.main).toBe("src/worker.ts");
       // The quota config is per env, filled at deploy like PLATFORM_DB. The
       // token is a secret (wrangler secret put), never a var.
       expect(e.vars).toEqual({
@@ -72,20 +72,16 @@ describe("wrangler.jsonc", () => {
       // LOGIN (cloud #849 Slice 3): STAGING ONLY, provisioning's
       // LoginChangeGate, so the member index drains from the install's cron.
       expect(e.services).toEqual([
-        ...(env === "staging"
-          ? [
-              {
-                binding: "SHARED_TASKS",
-                service: "oa-s-shared-app",
-                entrypoint: "SharedTasks",
-              },
-              {
-                binding: "TENANT_CONFIG",
-                service: "oa-s-provisioner",
-                entrypoint: "TenantConfigService",
-              },
-            ]
-          : []),
+        {
+          binding: "SHARED_TASKS",
+          service: `oa-${env === "staging" ? "s" : "p"}-shared-app`,
+          entrypoint: "SharedTasks",
+        },
+        {
+          binding: "TENANT_CONFIG",
+          service: `oa-${env === "staging" ? "s" : "p"}-provisioner`,
+          entrypoint: "TenantConfigService",
+        },
         { binding: "AUTH_BROKER", service: platformNames(env).broker },
         {
           binding: "DIRECTORY_BROKER",

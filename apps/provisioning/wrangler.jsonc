@@ -255,6 +255,7 @@
       },
       "vars": {
         "OA_ENV": "prod",
+        "SHARED_NEW_SIGNUPS": "0",
         // Prod PostHog project is on EU cloud (open-artifacts#2879); inert without POSTHOG_KEY.
         "POSTHOG_HOST": "https://eu.i.posthog.com",
         "APP_DOMAIN": "open-artifacts.app",
@@ -313,6 +314,11 @@
       // The approval email (#2096): the provisioner's sender, no fixed destination.
       "send_email": [{ "name": "WELCOME_EMAIL" }],
       "services": [
+        {
+          "binding": "SHARED_SIGNUPS",
+          "service": "oa-p-provisioner",
+          "entrypoint": "SharedSignups"
+        },
         {
           "binding": "PROVISIONER",
           "service": "oa-p-provisioner",

@@ -233,11 +233,13 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
   // Pin the topology alongside the admission. A retry or a flag change
   // must never turn an existing signup into a different kind of install.
   const shared =
-    env.OA_ENV === "staging" &&
-    env.SHARED_NEW_SIGNUPS === "1" &&
+    (env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
     !testHooks &&
     !body.version &&
-    p.kind !== "oidc";
+    p.kind !== "oidc" &&
+    (env.SHARED_NEW_SIGNUPS === "1" ||
+      (env.SHARED_NEW_SIGNUPS === "admin" &&
+        (p.kind === "admin" || p.kind === "token")));
   if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
   const version = shared
     ? null

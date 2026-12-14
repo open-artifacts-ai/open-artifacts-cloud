@@ -96,7 +96,7 @@ apps=(auth-broker directory-broker provisioner dispatch scheduler inventory prov
 if [ -n "${PLATFORM_TAGS_BILLING:-}" ]; then
   apps+=(billing)
 fi
-if [ "$1" = staging ] && [ "${SHARED_RUNTIME_STAGE:-}" = 1 ]; then
+if [ "${SHARED_RUNTIME_STAGE:-}" = 1 ]; then
   apps+=(shared-app)
 fi
 for app in "${apps[@]}"; do

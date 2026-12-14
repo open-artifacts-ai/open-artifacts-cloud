@@ -4,7 +4,7 @@
 // committed"). A {{NAME_<ENV>}} placeholder in a var is replaced by the
 // environment variable NAME (the value deploy-platform-worker.sh filled); an
 // unset or empty one exits 1, so a read-back never compares to a placeholder.
-// Usage: node scripts/ops/wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups
+// Usage: node scripts/ops/wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups
 // observability: true when the env block enables it (false when it says nothing).
 // signups: the env block's SIGNUPS_ENABLED as deployed (null when it has none).
 // alert-pins (the scheduler, design v7 4.8): "pinned" when the env block's
@@ -313,20 +313,13 @@ export function alertPinProblems(src: string, env: Env): string[] {
   return out;
 }
 
-// A pre-multitenant public pin, or staging before the private App is
+// A pre-multitenant public pin, or either env before the private App is
 // bootstrapped, must still deploy the dedicated platform. Apply this same
 // projection to the deployment copy and its independent vars read-back.
-export function dedicatedStaging(src: string) {
+export function dedicatedConfig(src: string, env: Env) {
   const config = JSON.parse(stripJsonc(src));
-  const stage = config.env?.staging;
-  if (!stage) throw new Error("Missing staging config");
-  const shared = new Set([
-    "SHARED_APP",
-    "SHARED_CONTROL",
-    "SHARED_TASKS",
-    "SHARED_SIGNUPS",
-    "TENANT_CONFIG",
-  ]);
+  const stage = config.env?.[env];
+  if (!stage) throw new Error(`Missing ${env} config`);
   if (stage.vars) delete stage.vars.SHARED_NEW_SIGNUPS;
   if (stage.services) {
     if (
@@ -343,7 +336,8 @@ export function dedicatedStaging(src: string) {
       if (!stage.kv_namespaces?.length) delete stage.kv_namespaces;
     }
     stage.services = stage.services.filter(
-      (s: { binding: string }) => !shared.has(s.binding),
+      (s: { binding: string }) =>
+        !s.binding.startsWith("SHARED_") && s.binding !== "TENANT_CONFIG",
     );
   }
   return config;
@@ -357,18 +351,18 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|migration-tag|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
   try {
     const src = readFileSync(file, "utf8");
     let out: unknown;
-    if (what === "dedicated" && env === "staging") out = dedicatedStaging(src);
+    if (what === "dedicated") out = dedicatedConfig(src, env);
     else if (what === "vars")
       out = committedVars(
-        env === "staging" && process.env.SHARED_RUNTIME_STAGE === "0"
-          ? JSON.stringify(dedicatedStaging(src))
+        process.env.SHARED_RUNTIME_STAGE !== "1"
+          ? JSON.stringify(dedicatedConfig(src, env))
           : src,
         env,
         process.env,

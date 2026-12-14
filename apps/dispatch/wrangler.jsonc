@@ -93,6 +93,16 @@
       // scheduler's together. oa-p-billing must be deployed first (the billing
       // target, in the same run).
       "services": [
+        {
+          "binding": "SHARED_APP",
+          "service": "oa-p-shared-app",
+          "entrypoint": "SharedGateway"
+        },
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-p-provisioner",
+          "entrypoint": "TenantConfigService"
+        },
         { "binding": "AUTH_BROKER", "service": "oa-p-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-p-directory-broker" },
         { "binding": "BILLING", "service": "oa-p-billing" }

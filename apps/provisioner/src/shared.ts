@@ -26,17 +26,17 @@ import { type TenantConfig, workspaceId } from "@oa/provision/shared";
 import { parseTier, TIER_FEATURES } from "@oa/shared";
 import { cfFor, type OpsCtx, storedVars } from "./ops.js";
 import { deriveOptoutHashKey } from "./optout-key.js";
+import { deployEnv } from "./provisioner.js";
 import { type SealedWorkspace, seal, workspace } from "./tenant-config.js";
 import { cachedTurnstilePair } from "./turnstile.js";
 import type { CreateJob } from "./workflow.js";
 
 const unavailable = () => new Error("Shared workspace unavailable");
-const domains = HOSTED_DOMAINS.staging;
 
 function bindings({ env }: OpsCtx) {
   const { HOSTS, BROKER_REGISTRY, DIRECTORY_REGISTRY, SHARED_CONTROL } = env;
   if (
-    env.OA_ENV !== "staging" ||
+    (env.OA_ENV !== "staging" && env.OA_ENV !== "prod") ||
     !HOSTS ||
     !BROKER_REGISTRY ||
     !DIRECTORY_REGISTRY ||
@@ -65,22 +65,26 @@ async function render(
     // Invalid settings must never reach Worker logs.
     throw unavailable();
   }
+  const target = deployEnv(env.OA_ENV);
+  const domains = HOSTED_DOMAINS[target];
   const tier = parseTier(settings.TIER);
   const root = env.OPTOUT_ROOT_KEY;
   if (
     !tier ||
     !root ||
-    env.OA_ENV !== "staging" ||
+    (target === "prod" && settings.DOCS_PREVIEW !== undefined) ||
     settings.FEATURES !== undefined ||
     settings.TEST_DOMAIN !== undefined ||
     settings.OAUTH_STORE !== "d1"
   )
     throw unavailable();
   const bus =
-    (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
-    parseBusSlugs(env.STAGING_BUS_SLUGS).includes(slug);
+    target === "staging"
+      ? (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
+        parseBusSlugs(env.STAGING_BUS_SLUGS).includes(slug)
+      : env.PROD_BUS_ALL === "1" && !slug.startsWith("rl-");
   const vars: Settings = {
-    ...HOSTED_DEFAULT_VARS.staging,
+    ...HOSTED_DEFAULT_VARS[target],
     ...identity,
     PLAN: "paid",
     TIER: tier,
@@ -90,7 +94,7 @@ async function render(
         ...TIER_FEATURES[tier],
         "spaces",
         "usage_off",
-        "page_chat",
+        ...(target === "staging" ? ["page_chat"] : []),
         ...(bus ? ["bus"] : []),
       ]),
     ].join(","),
@@ -104,7 +108,7 @@ async function render(
     "AUTH_DOMAIN_JOIN_SOURCE",
     "SITE_HOSTS",
     "DOCS_PREVIEW",
-    ...Object.keys(HOSTED_DEFAULT_VARS.staging),
+    ...Object.keys(HOSTED_DEFAULT_VARS[target]),
   ]) {
     if (settings[k] !== undefined) vars[k] = settings[k];
   }
@@ -113,11 +117,11 @@ async function render(
     vars.DIRECTORY_BROKER_URL = `https://directory.${domains.app}`;
     vars.DIRECTORY_TOKEN_KEY ??= newSecret();
   }
-  if (BROKER_GOOGLE_CLIENT_ID.staging)
-    vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID.staging;
+  if (BROKER_GOOGLE_CLIENT_ID[target])
+    vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID[target];
   if (codesOn(vars)) {
     const pair = await cachedTurnstilePair(
-      { accountId: env.ACCOUNT_ID, env: "staging" },
+      { accountId: env.ACCOUNT_ID, env: target },
       ctx.io.now(),
       () => cfFor(ctx),
     );
@@ -137,7 +141,7 @@ async function render(
   }
   if (env.QUONFIG_SDK_KEY?.trim()) {
     vars.QUONFIG_SDK_KEY = env.QUONFIG_SDK_KEY.trim();
-    vars.QUONFIG_ENV = "staging";
+    vars.QUONFIG_ENV = target === "prod" ? "production" : "staging";
   }
   return vars;
 }
@@ -210,10 +214,11 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   const id = job.installId;
   if (!job.shared || !workspaceId(id) || !owner) throw unavailable();
   const db = ctx.env.PLATFORM_DB;
-  const { appHost, contentHost } = hosts(job.slug, domains);
+  const target = deployEnv(ctx.env.OA_ENV);
+  const { appHost, contentHost } = hosts(job.slug, HOSTED_DOMAINS[target]);
   const settings = withDefaultVars(
     { ...job.vars, OAUTH_STORE: "d1" },
-    HOSTED_DEFAULT_VARS.staging,
+    HOSTED_DEFAULT_VARS[target],
   );
   const { kid, pkcs8, x } = newBrokerKey();
   const [version, vars] = await Promise.all([
