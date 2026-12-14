@@ -28,7 +28,7 @@ done
 node apps/provisioner/shared/prove.mjs "$out/app/index.js" "$out/dispatch/index.js" "$out/provisioner/index.js" "$out/scheduler/worker.js"
 ```
 
-This runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, first health checks and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume, cold wakes and scoped purge. It cannot measure Cloudflare propagation.
+This runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume, cold wakes and scoped purge. It cannot measure Cloudflare propagation.
 
 ## Staging release
 

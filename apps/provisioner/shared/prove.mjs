@@ -21,6 +21,12 @@ const appConfig = JSON.parse(
   readFileSync(new URL("./wrangler.jsonc", import.meta.url), "utf8"),
 );
 const staging = appConfig.env.staging;
+const dashboard = readFileSync(
+  resolve("apps/server/dist-assets/index.html"),
+  "utf8",
+);
+const entry = dashboard.match(/<script [^>]+src="(\/assets\/[^"]+)"/)?.[1];
+assert(entry, "Expected the built dashboard");
 const options = {
   compatibilityDate: appConfig.compatibility_date,
   modules: true,
@@ -178,6 +184,12 @@ function configFor(version) {
         ),
         r2Buckets: ["FILES"],
         serviceBindings: {
+          ASSETS: (req) =>
+            new URL(req.url).pathname === "/"
+              ? new Response(dashboard, {
+                  headers: { "content-type": "text/html" },
+                })
+              : new Response(null, { status: 404 }),
           EMAIL: { name: "fixtures", entrypoint: "Mail" },
           TENANT_CONFIG: { ...config, entrypoint: "WorkspaceWakeConfig" },
         },
@@ -265,6 +277,10 @@ try {
     const elapsed = Math.round(performance.now() - t);
     assert.equal(job.status, "done");
     assert.equal(install.state, "active");
+    const workspace = { id: install.id, host: install.appHost };
+    assert.equal(workspace.host, slug + "." + bindings.APP_DOMAIN);
+    await Promise.all([health(workspace), shell(workspace)]);
+    const firstPage = Math.round(performance.now() - t);
     const row = await db
       .prepare(
         "SELECT id,app_host,sealed FROM installs i JOIN shared_workspaces w ON w.install_id=i.id WHERE i.slug=? AND topology='shared'",
@@ -272,9 +288,8 @@ try {
       .bind(slug)
       .first();
     assert(row && !row.sealed.includes("@example.test"));
-    const workspace = { id: row.id, host: row.app_host };
-    await health(workspace);
-    const firstHealth = Math.round(performance.now() - t);
+    assert.equal(workspace.id, row.id);
+    assert.equal(workspace.host, row.app_host);
     const hosts = await mf.getKVNamespace("HOSTS", "dispatch");
     assert.equal(await hosts.get(row.app_host), "shared:" + row.id);
     console.log(
@@ -282,11 +297,22 @@ try {
       slug === "second-team" ? "self-serve" : "admin",
       "to ready",
       elapsed,
-      "ms, including first health check",
-      firstHealth,
+      "ms, including dashboard HTML and first health check",
+      firstPage,
       "ms",
     );
     return workspace;
+  };
+  const shell = async ({ host }, status = 200) => {
+    const r = await mf.dispatchFetch("https://" + host + "/");
+    assert.equal(r.status, status);
+    if (status === 200) {
+      const html = await r.text();
+      // The public server adds the workspace metadata to its SPA response.
+      assert(html.includes('name="oa-instance"'));
+      assert(html.includes('src="' + entry + '"'));
+      assert(html.includes('id="root"'));
+    } else await r.body?.cancel();
   };
   const health = async ({ host, id }, status = 200) => {
     const r = await mf.dispatchFetch("https://" + host + "/healthz");
@@ -313,6 +339,7 @@ try {
   const hosts = await mf.getKVNamespace("HOSTS", "dispatch");
   await hosts.put(a.host, "shared:" + a.id);
   await health(a, 503);
+  await shell(a, 503);
   await run("resume", a.id);
   await health(a);
   const started = performance.now();
@@ -363,6 +390,7 @@ try {
     null,
   );
   await health(b);
+  await shell(b);
   console.log(
     "Two tenants, signup, dispatch, settings refresh, pause/resume, release swap, maintenance, health and scoped purge passed.",
   );
