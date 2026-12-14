@@ -17,7 +17,10 @@ import { parse } from "yaml";
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const DIR = join(root, ".github/workflows");
 /** The workflows that release a tag to an env by hand. */
-const RELEASE = ["deploy-hosted-platform.yml"];
+const RELEASE = [
+  "deploy-hosted-platform.yml",
+  "hosted-staging-shared-app-bootstrap.yml",
+];
 /** Actions a releasing job may use besides the tag checkout. */
 const USES = [
   "actions/checkout@",
@@ -58,6 +61,7 @@ type Job = {
  */
 const GATE_OF: Record<string, string> = {
   "deploy-hosted-platform.yml": "gate",
+  "hosted-staging-shared-app-bootstrap.yml": "gate",
 };
 
 /** Jobs that hold an env's deploy credentials (they deploy or publish). */
@@ -160,7 +164,12 @@ describe("a releasing job reads only the tag (#727)", () => {
     const ids = RELEASE.flatMap((f) =>
       releasingJobs(load(f)).map(([n]) => `${f}#${n}`),
     );
-    expect(ids.sort()).toEqual(["deploy-hosted-platform.yml#deploy"].sort());
+    expect(ids.sort()).toEqual(
+      [
+        "deploy-hosted-platform.yml#deploy",
+        "hosted-staging-shared-app-bootstrap.yml#bootstrap",
+      ].sort(),
+    );
   });
 
   it("every one of them reads only the tag its workflow's gate approved", () => {
