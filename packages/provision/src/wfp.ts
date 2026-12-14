@@ -860,6 +860,10 @@ const PROBE_TAG = "__oa_probe__";
 const HEALTH_TIMEOUT_MS = 120_000;
 const HEALTH_INTERVAL_MS = 2_000;
 const MAX_ACTIVE_TOKENS = 50;
+// User PAT ids are server-generated base58. Labels, including ss-* and ci-*,
+// are user-controlled and cannot establish ownership of an abandoned token.
+const SELFTEST_PREFIX = "wfp-selftest:";
+const SELFTEST_SLOT = `user_id = users.id AND revoked_at IS NULL AND id GLOB '${SELFTEST_PREFIX}????????????????'`;
 const TOKEN_LABEL = "provision";
 const REFUSE_TOKEN_DAYS = 5;
 const DAY = 86_400_000;
@@ -3380,7 +3384,7 @@ export class WfpProvisioner {
           } finally {
             // Any path that left the CI token live (a lost lease, a throw
             // past the release): revoke it now; ciTokenSweep is the backstop.
-            await this.revokeCiToken();
+            await this.revokeCiToken(true);
           }
         },
       );
@@ -6080,36 +6084,63 @@ export class WfpProvisioner {
     if (c.ci) throw new Error("this operation already holds a CI token");
     const pat = newPat();
     this.sensitive.add(pat);
-    const tokenId = newId();
     const now = this.now();
     const hash = createHash("sha256").update(pat).digest("hex");
     const q = async (sql: string, params: unknown[]) => {
       if (!/^\s*SELECT/i.test(sql)) assertOwnResource(d1Name, this.env);
       return this.cf.d1Query(d1Id, sql, params);
     };
+    let readOnly = false;
     if (upsertOwner)
       await q(
         "INSERT INTO users (id, email, name, role, created_at) VALUES (?1, ?2, ?3, 'owner', ?4) ON CONFLICT(email) DO UPDATE SET role = 'owner'",
         [newId(), email, email.split("@")[0] || email, now],
       );
     else {
-      const u = await q("SELECT id FROM users WHERE email = ?1", [email]);
-      if (!u[0]?.results?.length)
+      // Upgrade runs before migrations. Only a schema that can enforce read
+      // scope gets a separate slot. Create publishes Welcome and stays capped.
+      const u = await q(
+        `SELECT id, EXISTS (SELECT 1 FROM d1_migrations WHERE name = '0076_token_scope.sql') AS scoped,
+           (SELECT id FROM tokens WHERE ${SELFTEST_SLOT} LIMIT 1) AS previous
+         FROM users WHERE email = ?1`,
+        [email],
+      );
+      const owner = u[0]?.results?.[0];
+      if (!owner)
         throw new ProvisionRefused(
           "the install has no owner user for the CI selftest token",
           "invalid_state",
         );
+      readOnly = owner.scoped === 1;
+      if (readOnly && typeof owner.previous === "string") {
+        // A crash or failed cleanup left the slot occupied. Renew after the
+        // read and retire only that exact id, never a successor's credential.
+        await this.hold();
+        await q(
+          "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND scope = 'read' AND revoked_at IS NULL",
+          [now, owner.previous, owner.id],
+        );
+      }
     }
+    const tokenId = readOnly ? SELFTEST_PREFIX + newId() : newId();
     // Recorded before the insert: a lost reply still gets revoked by id.
     c.ci = { pat, tokenId, d1Id, d1Name };
+    // At most one extra, read-only credential. Check the slot in the INSERT
+    // itself so even two overlapping attempts cannot both acquire it.
     const ins = await q(
-      `INSERT INTO tokens (id, user_id, label, token_hash, created_at) SELECT ?1, id, ?2, ?3, ?4 FROM users WHERE email = ?5 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) < ${MAX_ACTIVE_TOKENS}`,
+      readOnly
+        ? `INSERT INTO tokens (id, user_id, label, token_hash, created_at, scope)
+           SELECT ?1, id, ?2, ?3, ?4, 'read' FROM users
+           WHERE email = ?5 AND status = 'active'
+             AND NOT EXISTS (SELECT 1 FROM tokens WHERE ${SELFTEST_SLOT})
+             AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) <= ${MAX_ACTIVE_TOKENS}`
+        : `INSERT INTO tokens (id, user_id, label, token_hash, created_at) SELECT ?1, id, ?2, ?3, ?4 FROM users WHERE email = ?5 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) < ${MAX_ACTIVE_TOKENS}`,
       [tokenId, label, hash, now, email],
     );
     if (!ins[0]?.meta?.changes) {
       // A missing owner or an ambiguous write result must never exempt a
       // fleet failure. Confirm quota on the refusal path only.
-      if (ins[0]?.meta?.changes === 0) {
+      if (!readOnly && ins[0]?.meta?.changes === 0) {
         const full = await q(
           `SELECT 1 FROM users WHERE email = ?1 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) >= ${MAX_ACTIVE_TOKENS}`,
           [email],
@@ -6130,11 +6161,10 @@ export class WfpProvisioner {
    * failure is a note (the run's ci-token-sweep revokes and verifies), never
    * a mask over the operation's own result.
    */
-  private async revokeCiToken(): Promise<void> {
+  private async revokeCiToken(final = false): Promise<void> {
     const c = this.ctx.getStore();
     const t = c?.ci;
     if (!c || !t) return;
-    c.ci = null;
     try {
       // The bare client: revoking our own token is safe even once the lease is
       // lost (#1326), and must not be refused by the fence.
@@ -6150,12 +6180,15 @@ export class WfpProvisioner {
         [t.tokenId],
       );
       if (left[0]?.results?.length) throw new Error("still active");
+      c.ci = null;
       const h = this.held;
       if (h)
         await this.platform
           .audit(h.id, "ci_token.revoke", { label: this.ciLabel() as string })
           .catch(() => {});
     } catch (e) {
+      // Keep the exact id for guarded's final attempt if release failed.
+      if (!final) return;
       this.notes.push(
         `the CI owner token was not revoked (${errCode(e)}); ci-token-sweep revokes it`,
       );

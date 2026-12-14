@@ -1306,18 +1306,90 @@ describe("OPS-B: the CI owner token (ciOwnerToken)", () => {
     underLease(s, from);
   });
 
-  it("a revoke that fails is a note naming the sweep, never the token; the sweep then revokes and verifies it", async () => {
-    const s = setup();
-    const inst = keep(await s.p.create(input()));
+  const withFailedRevoke = (s: S, fail = () => true) => {
     const flaky: typeof fetch = async (u, init) => {
-      if (REVOKE.test(String(init?.body ?? "")))
+      if (REVOKE.test(String(init?.body)) && fail())
         return Response.json(
           { success: false, errors: [{ code: 7500, message: "boom" }] },
           { status: 400 },
         );
       return s.fake.fetch(u, init);
     };
-    const p = s.mk({ ...CI, cf: s.cfWith(flaky) });
+    return s.mk({ ...CI, cf: s.cfWith(flaky) });
+  };
+
+  it("a concurrent selftest occupying the slot after preflight is neither duplicated nor revoked", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input()));
+    const db = s.installDb(inst.id);
+    const rival = "wfp-selftest:123456789ABCDEFG";
+    const race: typeof fetch = async (u, init) => {
+      if (MINT.test(String(init?.body)))
+        db.prepare(`INSERT INTO tokens (id, user_id, label, token_hash, created_at, scope)
+           SELECT ?, id, 'ci-43', 'rival', 1, 'read' FROM users WHERE role = 'owner'`).run(
+          rival,
+        );
+      return s.fake.fetch(u, init);
+    };
+    const p = s.mk({ ...CI, cf: s.cfWith(race) });
+    expect((await fails(p.upgrade(inst.id, "0.24.0"))).message).toContain(
+      "could not mint",
+    );
+    expect(ciTokens(s, inst.id)).toHaveLength(0);
+    expect(tokens(s, inst.id)).toContainEqual({
+      id: rival,
+      label: "ci-43",
+      revoked_at: null,
+    });
+  });
+
+  it("a failed release-time revoke is retried by id at operation exit", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input()));
+    let attempts = 0;
+    const p = withFailedRevoke(s, () => ++attempts === 1);
+    expect(keep(await p.upgrade(inst.id, "0.24.0")).ok).toBe(true);
+    expect(attempts).toBe(2);
+    expect(ciTokens(s, inst.id)).toMatchObject([
+      { revoked_at: expect.any(Number) },
+    ]);
+    expect(p.notes.join("\n")).not.toContain("was not revoked");
+  });
+
+  it("the next lease recovers a stranded selftest even with 50 active owner PATs", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input()));
+    const db = s.installDb(inst.id);
+    // The provision PAT and 49 personal keys fill the quota. User-selected
+    // labels and read scope alone must never qualify a key for cleanup.
+    for (let i = 0; i < 49; i++)
+      db.prepare(`INSERT INTO tokens (id, user_id, label, token_hash, created_at, scope)
+        SELECT ?, id, 'ci-42', ?, 1, 'read' FROM users WHERE role = 'owner'`).run(
+        `personal-${i}`,
+        `hash-${i}`,
+      );
+    const live = () => tokens(s, inst.id).filter((t) => t.revoked_at === null);
+    const before = live();
+    expect(before).toHaveLength(50);
+    const p = withFailedRevoke(s);
+    expect(keep(await p.upgrade(inst.id, "0.24.0")).ok).toBe(true);
+    expect(live()).toHaveLength(51);
+    const next = s.mk({ ciOwnerToken: { label: "ci-43" } });
+    expect(keep(await next.rollback(inst.id)).ok).toBe(true);
+    expect(live()).toEqual(before);
+    expect(
+      db
+        .prepare(
+          "SELECT scope, revoked_at FROM tokens WHERE id GLOB 'wfp-selftest:*'",
+        )
+        .all(),
+    ).toEqual(Array(2).fill({ scope: "read", revoked_at: expect.any(Number) }));
+  });
+
+  it("a revoke that fails is a note naming the sweep, never the token; the sweep then revokes and verifies it", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input()));
+    const p = withFailedRevoke(s);
     expect(keep(await p.upgrade(inst.id, "0.24.0"))).toMatchObject({
       ok: true,
     });

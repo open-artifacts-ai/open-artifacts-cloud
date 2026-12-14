@@ -264,10 +264,61 @@ describe("upgrade and rollback (5.4)", () => {
     expect(logged()).toContain("Turnstile widgets are named");
   });
 
+  it("fleet upgrades with all 50 owner slots occupied and preserves even matching labels", async () => {
+    const s = await active({ slug: "fullowner", version: V1 });
+    const db = installDb(s.installId);
+    const id = seedJob(w, {
+      kind: "upgrade",
+      installId: s.installId,
+      actor: "system",
+      actorKey: SYSTEM_ACTOR.key,
+      requestId: fleetRequestId(s.installId, V2),
+      args: { from: V1, to: V2 },
+    });
+    for (let i = 0; i < 50; i++)
+      liveToken(
+        s.installId,
+        i === 0 ? `ss-${s.signupId}` : "personal",
+        `pat-${i}`,
+      );
+    const live = () =>
+      db
+        .prepare("SELECT * FROM tokens WHERE revoked_at IS NULL ORDER BY id")
+        .all();
+    const before = live();
+    expect(before).toHaveLength(50);
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+    expect(w.job(id)?.status).toBe("done");
+    expect(w.install(s.installId)).toMatchObject({
+      version: V2,
+      state: "active",
+      lease: null,
+    });
+    expect(live()).toEqual(before);
+    expect(
+      db
+        .prepare(
+          "SELECT scope, revoked_at FROM tokens WHERE label = ? AND scope = 'read'",
+        )
+        .all(`ss-${s.signupId}`),
+    ).toEqual([{ scope: "read", revoked_at: expect.any(Number) }]);
+  });
+
   it.each([false, true])(
-    "owner at the token limit, earlier upload started: %s",
+    "pre-scope schema at the token limit, earlier upload started: %s",
     async (started) => {
-      const s = await active({ slug: "fullowner", version: V1 });
+      // Prior to 0076 the selftest cannot be restricted to read-only.
+      w = await world({ releases: [] });
+      const migrations = FIX.MIGRATION_FILES.filter((f) => f.name < "0076");
+      for (const version of [V1, V2])
+        for (const variant of ["release", "redline"] as const)
+          await seedRelease(
+            w.r2,
+            FIX.makeRelease({ migrations }),
+            version,
+            variant,
+          );
+      const s = await active({ slug: "oldowner", version: V1 });
       const db = installDb(s.installId);
       for (let i = 0; i < 50; i++)
         liveToken(s.installId, "personal", `pat-${i}`);
