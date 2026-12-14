@@ -716,9 +716,12 @@ export const CLIENT_JS = String.raw`(function () {
 
   function viewDesktop(help) {
     var g = S.signup, busy = g.stage !== "ready" && g.stage !== "failed", failed = g.stage === "failed";
-    var title = busy ? "Creating your workspace" : failed ? "Setup didn’t finish" : help ? "Didn’t open?" : "Your workspace is ready";
+    var remaining = desktopTimeLeft(), expired = g.stage === "ready" && remaining <= 0;
+    var title = busy ? "Creating your workspace" : failed ? "Setup didn’t finish" :
+      expired ? "This link has expired" : help ? "Didn’t open?" : "Your workspace is ready";
     var desc = busy ? (g.stage === "waiting_cap" ? pendingLabel(g) : "You can close this tab. We’ll email you when your workspace is ready.") :
       failed ? "We couldn’t create this workspace. The name is available again. Try signing up again or contact support." :
+      expired ? "Return to Desktop and sign in again." :
       help ? "Choose Open when your browser asks. If the app is missing, install it first." :
       "Open " + g.slug + " on this computer to connect your AI apps.";
     var body = [h("h1", {}, [title]), h("p", {}, [desc])];
@@ -730,16 +733,13 @@ export const CLIENT_JS = String.raw`(function () {
       body.push(h("button", { class: "btn pri", onclick: startOver }, ["Try again"]));
     } else {
       clearTimeout(desktopTimer);
-      var remaining = desktopTimeLeft();
-      var browser = h("a", { class: remaining <= 0 ? "btn pri" : "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]);
-      if (remaining <= 0) {
-        body = [h("h1", {}, ["This link has expired"]), browser];
-      } else {
+      body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]));
+      if (!expired) {
         desktopTimer = setTimeout(function () { viewDesktop(help); }, remaining);
-        body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]),
-          h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]), browser);
-        if (!help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
+        body.push(h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]));
       }
+      body.push(h("a", { class: expired ? "btn pri" : "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]));
+      if (!expired && !help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
     }
     root.replaceChildren(h("div", { class: "webcase" }, [h("main", {}, [
       h("div", { class: "brand" }, [brandMark(), "Open Artifacts"]),

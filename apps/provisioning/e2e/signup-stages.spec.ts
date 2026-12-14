@@ -1035,10 +1035,17 @@ test("a mismatched ticket destination cannot receive the Desktop challenge", asy
   expect(page.url()).toBe(`${ORIGIN}/`);
 });
 
-async function expectExpiredDesktop(page: Page) {
+async function expectExpiredDesktop(page: Page, slug = "acme") {
   await expect(
     page.getByRole("heading", { name: "This link has expired" }),
   ).toBeVisible();
+  await expect(page.locator(".webcase p")).toHaveText(
+    "Return to Desktop and sign in again.",
+  );
+  const who = page.locator(".webcase .who");
+  await expect(who).toBeVisible();
+  await expect(who.locator("b")).toHaveText(slug);
+  await expect(who.locator("span")).toHaveText(`${slug}.open-artifacts.app`);
   await expect(page.getByText("Open in Open Artifacts Desktop")).toHaveCount(0);
   await expect(page.locator(".webcase a, .webcase button")).toHaveText([
     "Continue in browser",
@@ -1101,14 +1108,25 @@ test("a Desktop ticket arriving after expiry cannot start authorization", async 
 });
 
 for (const colorScheme of ["light", "dark"] as const) {
-  for (const stage of ["creating", "ready"] as const) {
+  for (const stage of ["creating", "ready", "expired"] as const) {
     test(`Desktop ${stage} fits a 32-character workspace at 390px in ${colorScheme}`, async ({
       page,
     }) => {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
       const slug = "w".repeat(32);
-      await mount(page, { me: true, stage, slug, path: desktopPath });
+      if (stage === "expired") await page.clock.install();
+      await mount(page, {
+        me: true,
+        stage: stage === "expired" ? "ready" : stage,
+        slug,
+        path: desktopPath,
+      });
+      if (stage === "expired") {
+        await expect(page.getByText("Your workspace is ready")).toBeVisible();
+        await page.clock.fastForward(30 * 60_000);
+        await expectExpiredDesktop(page, slug);
+      }
       const panel = page.locator(".webcase .panel");
       await expect(panel).toContainText(slug);
       if (SHOTS)
