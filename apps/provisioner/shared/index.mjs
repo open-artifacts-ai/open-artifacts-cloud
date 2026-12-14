@@ -1,12 +1,12 @@
 // The public App owns tenant isolation, migrations and request handling. This
 // private adapter supplies only platform capabilities, deployment and teardown.
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { WORKSPACE_NAME_KEY } from "../../server/src/env.ts";
-import app from "../../server/src/index.ts";
-import { withTenantEnv } from "../../server/src/multitenant/env.ts";
-import shared, * as runtime from "../../server/src/multitenant/index.ts";
-import { validInstall } from "../../server/src/multitenant/namespace.ts";
-import { VERSION } from "../../server/src/version.gen.ts";
+import { WORKSPACE_NAME_KEY } from "@oa/server/src/env.ts";
+import app from "@oa/server/src/index.ts";
+import { withTenantEnv } from "@oa/server/src/multitenant/env.ts";
+import shared, * as runtime from "@oa/server/src/multitenant/index.ts";
+import { validInstall } from "@oa/server/src/multitenant/namespace.ts";
+import { VERSION } from "@oa/server/src/version.gen.ts";
 
 function check(id) {
   if (!validInstall(id)) throw new Error("Invalid workspace");
