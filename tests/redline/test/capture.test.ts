@@ -211,7 +211,7 @@ describe("redeemCapture (each capture redeemed right after its prompt)", () => {
       host: "rl-b",
       verdict: "fail",
     });
-    expect(l.expected).toMatch(/error=tenant/);
+    expect(l.expected).toMatch(/error=no_access/);
     expect(l.reason).toMatch(/A's credential at B \(rl-b; expected/);
     expect(l.reason).toMatch(/error=failed/);
     expect(l.reason).not.toMatch(/4\/0Aean|cookie-1|rl-b-st/);
@@ -449,7 +449,7 @@ describe("runCaptures (the script's loop, driven programmatically)", () => {
             `${target.app}${CALLBACK_GOOGLE}?state=${st}&code=${code}`;
           // First paste of the first prompt: the browser's r1 retry.
           if (asks === 1) return cb("r1.retry", "ok:r1");
-          const want = p.flow === "b-alice" ? "tenant" : "ok";
+          const want = p.flow === "b-alice" ? "no_access" : "ok";
           return cb(state as string, `${want}:${p.flow}`);
         },
         say: (l) => said.push(l),

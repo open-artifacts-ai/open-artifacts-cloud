@@ -63,7 +63,7 @@ export interface CaptureLeg {
   /** Where the leg is sent. */
   host: "a" | "b";
   /** signed-in, or the /sign-in error the refusal must carry. */
-  expect: "signed-in" | "tenant" | "failed";
+  expect: "signed-in" | "no_access" | "failed";
   /** Completed on a fresh flow of `host` (its own state and cookie). */
   fresh?: boolean;
 }
@@ -79,7 +79,9 @@ export const CAPTURE_LEGS: Record<FlowName, readonly CaptureLeg[]> = {
     { case: "hd", leg: "A's credential at A", host: "a", expect: "signed-in" },
   ],
   "b-alice": [
-    { case: "hd", leg: "A's credential at B", host: "b", expect: "tenant" },
+    // #2520 binds foreign identities to an invitation. The App refuses
+    // this uninvited account as no_access (server/test/xt-google.local).
+    { case: "hd", leg: "A's credential at B", host: "b", expect: "no_access" },
   ],
   "a-alice-replay": [
     {
