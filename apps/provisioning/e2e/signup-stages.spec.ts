@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { expect, type Page, test } from "@playwright/test";
 import { SIGNUP_CSP, signupStatic } from "../src/signup/index.js";
 
@@ -17,13 +18,13 @@ type Sc = {
   avail?: string;
   // when set, only these names are free (others read as taken)
   free?: string[];
-  // delay (ms) on the slug-check answers
-  slugDelay?: number;
+  // Hold the response until the test releases it.
+  slugGate?: Promise<void>;
   createCode?: string;
   // the beta gate in GET /api/v1/signup (absent: as while sign-ups are open)
   gate?: string;
-  // POST /api/v1/signup/waitlist: delay (ms), status and what was sent
-  joinDelay?: number;
+  // POST /api/v1/signup/waitlist: response gate, status and what was sent
+  joinGate?: Promise<void>;
   joinStatus?: number;
   joined?: unknown[];
   // create answers 403 forbidden with details.reason (the not_invited race)
@@ -45,7 +46,7 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
   await page.route("https://challenges.cloudflare.com/**", (r) =>
     r.fulfill({
       contentType: "text/javascript",
-      body: `window.turnstile={render:function(_,o){setTimeout(function(){o.callback("tok")},0);return 1},reset:function(){}};window.__oaTsLoaded&&window.__oaTsLoaded();`,
+      body: `window.turnstile={render:function(_,o){queueMicrotask(function(){o.callback("tok")});return 1},reset:function(){}};window.__oaTsLoaded&&window.__oaTsLoaded();`,
     }),
   );
   await page.route(`${ORIGIN}/**`, async (route) => {
@@ -86,7 +87,7 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
     }
     if (url.pathname === "/api/v1/signup/waitlist" && req.method() === "POST") {
       sc.joined?.push(req.postDataJSON());
-      if (sc.joinDelay) await new Promise((r) => setTimeout(r, sc.joinDelay));
+      await sc.joinGate;
       return sc.joinStatus && sc.joinStatus !== 200
         ? json({ error: { code: "internal" } }, sc.joinStatus)
         : json({ gate: "waitlisted" });
@@ -102,7 +103,7 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
           : { stage: "none", ...(sc.gate ? { gate: sc.gate } : {}) },
       );
     if (url.pathname.startsWith("/api/v1/slugs/")) {
-      if (sc.slugDelay) await new Promise((r) => setTimeout(r, sc.slugDelay));
+      await sc.slugGate;
       return json({
         status: sc.free
           ? sc.free.includes(url.pathname.split("/").pop() ?? "")
@@ -181,10 +182,11 @@ const setHidden = (page: Page, hidden: boolean) =>
     document.dispatchEvent(new Event("visibilitychange"));
   }, hidden);
 
-// one poll interval, then a real pause so the mocked response is handled
+// Advance one poll interval and wait for its response body.
 const tick = async (page: Page) => {
+  const response = page.waitForResponse(`${ORIGIN}/api/v1/signup`);
   await page.clock.runFor(5000);
-  await new Promise((r) => setTimeout(r, 250));
+  await (await response).finished();
 };
 
 test("poll: skips while hidden, polls at once when the tab returns", async ({
@@ -442,7 +444,11 @@ test("beta: joining with no note sends none", async ({ page }) => {
 });
 
 test("beta: sending state disables the field and button", async ({ page }) => {
-  await mount(page, { me: true, gate: "waitlist", joinDelay: 1500 });
+  let release!: () => void;
+  const joinGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await mount(page, { me: true, gate: "waitlist", joinGate });
   await page.locator("#use").fill("x");
   await page.getByRole("button", { name: "Join the waitlist" }).click();
   const btn = page.locator(".btn.cta");
@@ -450,6 +456,7 @@ test("beta: sending state disables the field and button", async ({ page }) => {
   await expect(btn).toBeDisabled();
   await expect(page.locator("#use")).toBeDisabled();
   await expect(page.locator("#use")).toHaveValue("x");
+  release();
   await expect(page.locator("h1")).toHaveText("You're on the list");
 });
 
@@ -613,9 +620,14 @@ test("address step: only free suggestions show, the first is prefilled", async (
 test("address step: late suggestions never overwrite what you typed or cleared", async ({
   page,
 }) => {
-  await mount(page, { me: true, free: ["acme", "ada"], slugDelay: 700 });
+  let release!: () => void;
+  const slugGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await mount(page, { me: true, free: ["acme", "ada"], slugGate });
   await page.locator("#slug").fill("mine");
   await page.locator("#slug").fill("");
+  release();
   await expect(page.locator(".chips .chip")).toHaveCount(2);
   await expect(page.locator("#slug")).toHaveValue("");
 });
@@ -913,10 +925,243 @@ test.describe("screenshots", () => {
           await mount(page, sc);
           await page.locator("h1").first().waitFor();
           await sc.act?.(page);
-          await page.waitForTimeout(450);
+          if (sc.avail)
+            await expect(
+              page
+                .getByText(sc.avail === "ok" ? /is available/ : /is taken/)
+                .first(),
+            ).toBeVisible();
+          if (name === "address-suggestions")
+            await page.locator(".chips .chip").first().waitFor();
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
           await page.screenshot({
             path: `${SHOTS}/${name}-${scheme}-${dev}.png`,
             fullPage: true,
           });
         });
 });
+
+const nonce = "n".repeat(32);
+const challenge = "c".repeat(43);
+const desktopPath = `/#desktop=${nonce}.${challenge}`;
+const silent =
+  "https://acme.open-artifacts.app/auth/login/google?silent=ticket&next=%2F";
+
+test("Desktop alone waits for an explicit return and binds the PKCE callback to the ready workspace", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let stage = "creating";
+  const hits = await instance(page);
+  const violations = await mount(page, {
+    me: true,
+    path: desktopPath,
+    signup: () => creating(stage),
+  });
+  await expect(page.getByText("Creating your workspace")).toBeVisible();
+  expect(page.url()).toBe(`${ORIGIN}/`);
+  stage = "ready";
+  await tick(page);
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await page.clock.runFor(5000);
+  expect(hits).toEqual([]);
+  await page.route(`${ORIGIN}/auth/open`, (route) =>
+    route.fulfill({ json: { url: silent, silent: true } }),
+  );
+  await page.getByText("Open in Open Artifacts Desktop").click();
+  await page.waitForURL("https://acme.open-artifacts.app/auth/login/google?**");
+  const login = new URL(page.url());
+  expect(login.searchParams.get("silent")).toBe("ticket");
+  const next = new URL(login.searchParams.get("next") ?? "", login.origin);
+  expect(next.pathname).toBe("/auth/desktop/authorize");
+  const mac = createHmac("sha256", nonce).update("acme").digest("base64url");
+  expect(Object.fromEntries(next.searchParams)).toEqual({
+    response_type: "code",
+    code_challenge_method: "S256",
+    code_challenge: challenge,
+    state: `${mac}.acme`,
+    redirect_uri: "open-artifacts://auth/callback",
+  });
+  expect(page.url()).not.toContain(nonce);
+  expect(violations).toEqual([]);
+});
+
+test("Desktop intent survives Google once and Continue in browser uses the normal handoff", async ({
+  page,
+}) => {
+  await instance(page);
+  await mount(page, { path: desktopPath });
+  await page.route(`${ORIGIN}/auth/start`, (route) =>
+    route.fulfill({ contentType: "text/html", body: "Google" }),
+  );
+  await page.getByText("Continue with Google").click();
+  await page.waitForURL(`${ORIGIN}/auth/start`);
+  await mount(page, { me: true, stage: "ready" });
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await page.reload();
+  await page.getByText("Didn’t open?").click();
+  await expect(page.getByText(/Choose Open when/)).toBeVisible();
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("oa-signup-desktop")),
+  ).toBeNull();
+  await page.getByText("Continue in browser").click();
+  await page.waitForURL(HANDOFF);
+});
+
+test("malformed Desktop parameters preserve ordinary automatic web signup", async ({
+  page,
+}) => {
+  await instance(page);
+  await mount(page, {
+    me: true,
+    stage: "ready",
+    path: `${desktopPath}&redirect_uri=https://evil.example`,
+  });
+  await page.waitForURL(HANDOFF);
+});
+
+test("a mismatched ticket destination cannot receive the Desktop challenge", async ({
+  page,
+}) => {
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  await page.route(`${ORIGIN}/auth/open`, (route) =>
+    route.fulfill({
+      json: { silent: true, url: silent.replace("acme.", "other.") },
+    }),
+  );
+  await page.getByText("Open in Open Artifacts Desktop").click();
+  await expect(page.getByText(/Choose Open when/)).toBeVisible();
+  await expect(page.getByText("Continue in browser")).toBeVisible();
+  expect(page.url()).toBe(`${ORIGIN}/`);
+});
+
+async function expectExpiredDesktop(page: Page, slug = "acme") {
+  await expect(
+    page.getByRole("heading", { name: "This link has expired" }),
+  ).toBeVisible();
+  await expect(page.locator(".webcase p")).toHaveText(
+    "Return to Desktop and sign in again.",
+  );
+  const who = page.locator(".webcase .who");
+  await expect(who).toBeVisible();
+  await expect(who.locator("b")).toHaveText(slug);
+  await expect(who.locator("span")).toHaveText(`${slug}.open-artifacts.app`);
+  await expect(page.getByText("Open in Open Artifacts Desktop")).toHaveCount(0);
+  await expect(page.locator(".webcase a, .webcase button")).toHaveText([
+    "Continue in browser",
+  ]);
+}
+
+test("Desktop ready expires after 30 minutes and keeps only the working browser link", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const hits = await instance(page);
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await page.clock.fastForward(30 * 60_000);
+  await expectExpiredDesktop(page);
+  await page.reload();
+  await expectExpiredDesktop(page);
+  expect(hits).toEqual([]);
+  await page.getByRole("link", { name: "Continue in browser" }).click();
+  await page.waitForURL(HANDOFF);
+});
+
+test("a click after expiry cannot start Desktop authorization even if the timer is delayed", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  const open = page.getByText("Open in Open Artifacts Desktop");
+  await expect(open).toBeVisible();
+  const attempts: string[] = [];
+  page.on("request", (req) => {
+    if (req.url() === `${ORIGIN}/auth/open`) attempts.push(req.url());
+  });
+  // Change wall time without firing timers, as in a suspended tab.
+  await page.clock.setSystemTime(
+    new Date(
+      await page.evaluate(() => history.state.desktop.start + 30 * 60_000),
+    ),
+  );
+  await open.click();
+  await expectExpiredDesktop(page);
+  expect(attempts).toEqual([]);
+  expect(page.url()).toBe(`${ORIGIN}/`);
+});
+
+test("a Desktop ticket arriving after expiry cannot start authorization", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  await page.route(`${ORIGIN}/auth/open`, async (route) => {
+    await page.clock.setSystemTime(
+      new Date(await page.evaluate(() => Date.now() + 30 * 60_000)),
+    );
+    await route.fulfill({ json: { url: silent, silent: true } });
+  });
+  await page.getByText("Open in Open Artifacts Desktop").click();
+  await expectExpiredDesktop(page);
+  expect(page.url()).toBe(`${ORIGIN}/`);
+});
+
+for (const colorScheme of ["light", "dark"] as const) {
+  for (const stage of ["creating", "ready", "expired"] as const) {
+    test(`Desktop ${stage} fits a 32-character workspace at 390px in ${colorScheme}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      const slug = "w".repeat(32);
+      if (stage === "expired") await page.clock.install();
+      await mount(page, {
+        me: true,
+        stage: stage === "expired" ? "ready" : stage,
+        slug,
+        path: desktopPath,
+      });
+      if (stage === "expired") {
+        await expect(page.getByText("Your workspace is ready")).toBeVisible();
+        await page.clock.fastForward(30 * 60_000);
+        await expectExpiredDesktop(page, slug);
+      }
+      const panel = page.locator(".webcase .panel");
+      await expect(panel).toContainText(slug);
+      if (SHOTS)
+        await page.screenshot({
+          path: `${SHOTS}/desktop-${stage}-${colorScheme}-390.png`,
+        });
+      expect(
+        await panel.evaluate((el) => {
+          const root = document.documentElement;
+          return {
+            panel: el.scrollWidth - el.clientWidth,
+            page: root.scrollWidth - root.clientWidth,
+          };
+        }),
+      ).toEqual({ panel: 0, page: 0 });
+    });
+  }
+}
+
+for (const error of ["denied", "expired"]) {
+  test(`Desktop launch survives reload after Google returns ${error}`, async ({
+    page,
+  }) => {
+    await mount(page, { path: desktopPath });
+    await page.route(`${ORIGIN}/auth/start`, (route) =>
+      route.fulfill({ contentType: "text/html", body: "Google" }),
+    );
+    await page.getByText("Continue with Google").click();
+    await page.waitForURL(`${ORIGIN}/auth/start`);
+    await page.goto(`${ORIGIN}/?error=${error}`);
+    await expect(page.getByRole("alert")).toBeVisible();
+    expect(page.url()).toBe(`${ORIGIN}/`);
+    await page.reload();
+    expect(await page.evaluate(() => history.state?.desktop?.hash)).toBe(
+      desktopPath.slice(1),
+    );
+  });
+}
