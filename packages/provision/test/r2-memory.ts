@@ -17,17 +17,15 @@ export class MemoryR2 implements R2CatalogBucket {
   clock = () => 0;
   /** Every get and list, as "get <key>" or "list <prefix>". */
   readonly reads: string[] = [];
-  /** A read's latency, so concurrent reads overlap (0: none). */
-  delayMs = 0;
   /** The most reads in flight at once. */
   maxInFlight = 0;
   #inFlight = 0;
 
   async #read(what: string): Promise<void> {
     this.reads.push(what);
-    if (this.delayMs === 0) return;
     this.maxInFlight = Math.max(this.maxInFlight, ++this.#inFlight);
-    await new Promise((r) => setTimeout(r, this.delayMs));
+    // Finish the read on the next microtask, after concurrent invocations.
+    await Promise.resolve();
     this.#inFlight--;
   }
 

@@ -315,6 +315,26 @@ export async function readCapped(
   return out;
 }
 
+/** Retry-After and polling intervals for real Cloudflare clients. Preserve
+ * the injected clock on tests, and allow cancellation before the next I/O. */
+export function retryBackoff(
+  ms: number,
+  signal?: AbortSignal | null,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export function cfClient(o: {
   accountId: string;
   token: string;
@@ -324,8 +344,7 @@ export function cfClient(o: {
   if (!/^[0-9a-f]{32}$/.test(o.accountId))
     throw new Error("accountId must be 32 hex characters");
   const f = o.fetch ?? fetch;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = o.sleep ?? retryBackoff;
   const acct = `/accounts/${o.accountId}`;
 
   /** One call, 3 tries on 429/5xx/network; errors show the route without its query. */

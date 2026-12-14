@@ -5,6 +5,7 @@
 // The token never reaches a report: errors name the call and its status only.
 
 import { join } from "node:path";
+import { retryBackoff } from "@oa/provision";
 import { boundFetch } from "./fetch-timeout.ts";
 import { AUDIENCES, jwtSource, mask, OIDC_FILES } from "./oidc.ts";
 import { readSecretFile } from "./targets.ts";
@@ -127,7 +128,7 @@ export async function pollUntil<T>(
   done: (v: T) => boolean,
   ms: number,
   everyMs = 5_000,
-  sleep = (n: number) => new Promise<void>((r) => setTimeout(r, n)),
+  nextPoll: (ms: number) => Promise<void> = retryBackoff,
   now = Date.now,
 ): Promise<{ value: T; met: boolean }> {
   const end = now() + ms;
@@ -135,7 +136,7 @@ export async function pollUntil<T>(
     const value = await read();
     if (done(value)) return { value, met: true };
     if (now() >= end) return { value, met: false };
-    await sleep(everyMs);
+    await nextPoll(everyMs);
   }
 }
 

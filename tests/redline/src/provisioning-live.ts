@@ -8,8 +8,8 @@ import {
 } from "node:fs";
 import { uptime } from "node:os";
 import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { retryBackoff } from "@oa/provision";
 import { STAGING_TEST_DOMAIN } from "@oa/provision/names";
 import type { InstallDetail } from "@oa/provisioning-contract";
 import {
@@ -20,6 +20,7 @@ import {
   openBusSocket,
   revokeMachines,
 } from "./bus.ts";
+import { directoryChange } from "./coordination.ts";
 import { boundFetch, InfraError } from "./fetch-timeout.ts";
 import {
   claimCappedSlot,
@@ -221,7 +222,7 @@ export function liveRun(
     mask: m,
     fetch: boundFetch(globalThis.fetch),
     now: Date.now,
-    wait: (ms) => delay(ms),
+    wait: retryBackoff,
     jwt: src("provisioning"),
     stgInventoryJwt: src("stagingInventory"),
     schemaOf: gitSchemaOf,
@@ -643,7 +644,9 @@ export async function awaitPairEnd(
 ): Promise<void> {
   const started = join(dir, BUS_PAIR_STARTED_FILE);
   if (!existsSync(started)) return;
-  const wait = o.wait ?? ((ms: number) => delay(ms));
+  const wait =
+    o.wait ??
+    ((ms: number) => directoryChange(dir, ms, () => busPairEnded(dir)));
   const now = o.now ?? Date.now;
   const end = now() + within;
   while (!busPairEnded(dir) && now() < end) await wait(POLL_MS);

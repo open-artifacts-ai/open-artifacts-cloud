@@ -8,7 +8,8 @@ import { watchResets } from "../src/resets.ts";
 describe("reset evidence", () => {
   let origin = "";
   let hits = 0;
-  const watch = watchResets();
+  let now = Date.now();
+  const watch = watchResets(() => now);
   const server = createServer((req, res) => {
     hits++;
     // The cut: the connection dies with no response, as ECONNRESET does.
@@ -33,7 +34,9 @@ describe("reset evidence", () => {
 
   it("names the socket as reused, with its idle time, and no id or query", async () => {
     await get("/a");
-    await new Promise((r) => setTimeout(r, 120));
+    // Return the socket to the pool before reusing it.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    now += 120;
     await expect(get("/cut/v1/x/secret-id?token=abc")).rejects.toThrow(
       "fetch failed",
     );
@@ -74,13 +77,16 @@ describe("reset evidence", () => {
     const uncaught: unknown[] = [];
     const seen = (e: unknown) => uncaught.push(e);
     process.on("uncaughtException", seen);
+    let called = false;
     watchResets(() => {
+      called = true;
       throw new Error("evidence broke");
     });
     try {
       await get("/a");
       await expect(get("/cut")).rejects.toThrow("fetch failed");
-      await new Promise((r) => setTimeout(r, 20));
+      expect(called).toBe(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
     } finally {
       process.off("uncaughtException", seen);
     }

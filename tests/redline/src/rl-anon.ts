@@ -19,6 +19,8 @@
 // is an InfraError naming the route, never a verdict: a key we do not pace is
 // being spent, and the table needs a row (test/rl-anon.test.ts also reads the
 // server's source for every key it limits on).
+import { retryBackoff } from "@oa/provision";
+import { withinDeadline } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 import { type ClaimOpts, claimCappedSlot } from "./hook-ledger-compat.ts";
 import { holdsExclusive, withLock } from "./locks.ts";
@@ -276,21 +278,21 @@ const abortableSleep =
   (ms) =>
     new Promise<void>((resolve, reject) => {
       if (signal?.aborted) return reject(new PacingAborted());
-      let timer: NodeJS.Timeout | undefined;
+      if (!sleep)
+        return void retryBackoff(ms, signal).then(resolve, () =>
+          reject(new PacingAborted()),
+        );
       const stop = () => {
-        clearTimeout(timer);
         reject(new PacingAborted());
       };
       signal?.addEventListener("abort", stop, { once: true });
       const end =
         <T>(f: (v: T) => void) =>
         (v: T) => {
-          clearTimeout(timer);
           signal?.removeEventListener("abort", stop);
           f(v);
         };
-      if (sleep) sleep(ms).then(end(resolve), end(reject));
-      else timer = setTimeout(end(resolve), ms);
+      sleep(ms).then(end(resolve), end(reject));
     });
 
 /**
@@ -513,29 +515,22 @@ export function guardedFetch(inner: typeof fetch, d: GuardDeps): typeof fetch {
     const ms = left("pacing");
     const end = wait();
     const stop = new AbortController();
-    let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([
+      await withinDeadline(
         paceAnon(req, d.targets, d.claim, stop.signal),
-        new Promise<never>((_, rej) => {
-          timer = setTimeout(() => {
-            // First tell the claim to stop, so it never takes a slot for a
-            // request that is not sent, then fail the case (#24).
-            stop.abort();
-            rej(
-              new InfraError(
-                `pacing: this case has waited ${budget / 1000} s on pacing and locks, which would run it past its timeout`,
-              ),
-            );
-          }, ms);
-        }),
-      ]);
+        ms,
+        () => {
+          stop.abort();
+          return new InfraError(
+            `pacing: this case has waited ${budget / 1000} s on pacing and locks, which would run it past its timeout`,
+          );
+        },
+      );
     } catch (e) {
       // A request that gave up never leaves a claim running behind it.
       stop.abort();
       throw e;
     } finally {
-      clearTimeout(timer);
       end();
     }
     const run = async () => {

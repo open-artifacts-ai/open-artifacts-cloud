@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { retryBackoff } from "@oa/provision";
 
 // GitHub OIDC JWTs for the red-line job (design v7 4.4, 6.3). The redline job
 // alone has `id-token: write`; it mints one JWT per audience into a 0600 file
@@ -83,8 +84,7 @@ export async function mintJwt(
   audience: string,
   env: MintEnv,
   f: typeof fetch = fetch,
-  wait: (ms: number) => Promise<void> = (ms) =>
-    new Promise((r) => setTimeout(r, ms)),
+  wait: (ms: number) => Promise<void> = retryBackoff,
 ): Promise<string> {
   if (!canMint(env))
     throw new Error(

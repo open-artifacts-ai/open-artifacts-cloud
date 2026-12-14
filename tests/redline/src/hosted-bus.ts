@@ -7,6 +7,7 @@ import {
   mintMachine,
   revokeMachines,
 } from "./bus.ts";
+import { directoryChange } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 import { paceHook, sendProbe } from "./http.ts";
 import { mask } from "./oidc.ts";
@@ -75,10 +76,12 @@ export async function waitBusPair(
   o: { wait?: (ms: number) => Promise<void>; now?: () => number } = {},
 ): Promise<BusPair> {
   const wait =
-    o.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    o.wait ??
+    ((ms: number) => directoryChange(dir, ms, () => busPairEnded(dir)));
   const now = o.now ?? Date.now;
   const end = now() + within;
-  while (!busPairEnded(dir) && now() < end) await wait(5_000);
+  while (!busPairEnded(dir) && now() < end)
+    await wait(Math.min(5000, end - now()));
   if (!busPairEnded(dir))
     throw new InfraError(
       `bus pair bring-up not done within ${Math.round(within / 60_000)} min`,

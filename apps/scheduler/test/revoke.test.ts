@@ -646,12 +646,17 @@ describe("H-DV review fixes", () => {
     await seed(Array.from({ length: 10 }, (_, i) => ({ id: idOf(i) })));
     let inFlight = 0;
     let max = 0;
+    let release!: () => void;
+    const allStarted = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const f = fakes(
       () => "ok",
       async () => {
         inFlight++;
         max = Math.max(max, inFlight);
-        await new Promise((r) => setTimeout(r, 5));
+        if (inFlight === REVOKE_CONCURRENCY) release();
+        await allStarted;
         inFlight--;
       },
     );

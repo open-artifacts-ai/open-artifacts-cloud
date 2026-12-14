@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { retryBackoff } from "@oa/provision";
 import { API_ERROR_CODES } from "@oa/provisioning-contract";
 import { ERROR_CODES, TEST_HOOK_REFUSALS, TEST_OTP_OUTCOMES } from "@oa/shared";
 import {
@@ -138,7 +139,7 @@ export async function retryIdempotent(
       why = networkCode(e);
     }
     note(`${where(req)} retried (try ${i + 1} of ${tries}; ${why})`);
-    await new Promise((r) => setTimeout(r, backoff[i - 1]));
+    await retryBackoff(backoff[i - 1] ?? 0, req.signal);
     req = spare;
   }
 }

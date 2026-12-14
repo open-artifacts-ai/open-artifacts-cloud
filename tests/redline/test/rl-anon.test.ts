@@ -421,6 +421,23 @@ describe("liveTargetsFromEnv fails closed", () => {
   });
 });
 
+// Model a claim that takes 40 ms on a logical clock. Calls started in
+// parallel share an end time. A shorter budget aborts before the claim.
+function timedClaim() {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  return async (_key: string, signal?: AbortSignal) => {
+    const at = Date.now() + 40;
+    await Promise.resolve();
+    vi.advanceTimersByTime(Math.max(0, at - Date.now()));
+    signal?.throwIfAborted();
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
 describe("waits stay under the case timeout", () => {
   const answer = (status: number) => async () => new Response("x", { status });
   it("a pacing wait past the budget is an InfraError, not a hang", async () => {
@@ -437,7 +454,7 @@ describe("waits stay under the case timeout", () => {
     const scope = {};
     const f = guardedFetch(answer(200) as typeof fetch, {
       targets: T,
-      claim: () => new Promise<void>((r) => setTimeout(r, 40)),
+      claim: timedClaim(),
       waitBudgetMs: 50,
       scope: () => scope,
     });
@@ -683,7 +700,7 @@ describe("wait budget follow-ups (cloud #24)", () => {
     });
 
     it("two phases each spend most of a budget; one shared scope would run out", async () => {
-      const slow = () => new Promise<void>((r) => setTimeout(r, 40));
+      const slow = timedClaim();
       const phase = phaseScopes();
       const split = guardedFetch(answer(200) as typeof fetch, {
         targets: T,
@@ -722,6 +739,7 @@ describe("wait budget follow-ups (cloud #24)", () => {
 
   describe("3. a request's own time is never charged as wait", () => {
     it("a lock taken at once, then a request that runs long and fails: the budget is intact", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
       const dir = mkdtempSync(join(tmpdir(), "rl-anon-lock-"));
       process.env[LOCK_DIR_ENV] = dir;
       try {
@@ -731,7 +749,7 @@ describe("wait budget follow-ups (cloud #24)", () => {
           (async () => {
             calls++;
             // The request itself takes longer than the whole budget, then fails.
-            await new Promise((r) => setTimeout(r, 70));
+            vi.setSystemTime(Date.now() + 70);
             throw new Error("socket hang up");
           }) as typeof fetch,
           {
@@ -759,7 +777,7 @@ describe("wait budget follow-ups (cloud #24)", () => {
       const scope = {};
       const f = guardedFetch(answer(200) as typeof fetch, {
         targets: T,
-        claim: () => new Promise<void>((r) => setTimeout(r, 40)),
+        claim: timedClaim(),
         waitBudgetMs: 100,
         scope: () => scope,
       });
@@ -773,7 +791,7 @@ describe("wait budget follow-ups (cloud #24)", () => {
       const scope = {};
       const f = guardedFetch(answer(200) as typeof fetch, {
         targets: T,
-        claim: () => new Promise<void>((r) => setTimeout(r, 40)),
+        claim: timedClaim(),
         waitBudgetMs: 70,
         scope: () => scope,
       });

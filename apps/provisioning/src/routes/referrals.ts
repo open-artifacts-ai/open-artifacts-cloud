@@ -548,7 +548,10 @@ export async function issueCredit(
 }
 
 /** What counts as a real first step (spec dzLo9ruvL6ej7wLP, decided 2026-12-05). */
-export const QUALIFY_EVENTS = ["published_artifact", "connected_agent"] as const;
+export const QUALIFY_EVENTS = [
+  "published_artifact",
+  "connected_agent",
+] as const;
 export type QualifyEvent = (typeof QUALIFY_EVENTS)[number];
 export type QualifyResult = "qualified" | "already_qualified" | "not_referred";
 

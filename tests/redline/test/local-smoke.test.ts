@@ -1,6 +1,8 @@
+import type { ChildProcessByStdio } from "node:child_process";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { type Cred, sessionCred, withCred } from "../src/http.ts";
 import {
@@ -15,6 +17,25 @@ import { loadTargets, type Target } from "../src/targets.ts";
 // only with REDLINE_LOCAL_SMOKE=1 (needs pnpm -F @oa/server run gen).
 const on = process.env.REDLINE_LOCAL_SMOKE === "1";
 
+async function captureUntil(
+  child: ChildProcessByStdio<null, Readable, Readable>,
+  mark: string,
+) {
+  let out = "";
+  await new Promise<void>((resolve, reject) => {
+    const capture = (d: Buffer) => {
+      out += d;
+      if (out.includes(mark)) resolve();
+    };
+    child.stdout.on("data", capture);
+    child.stderr.on("data", capture);
+    child.once("error", reject);
+    child.once("exit", () =>
+      reject(new Error("Local pair exited before " + mark)),
+    );
+  });
+  return () => out;
+}
 describe.skipIf(!on)("local pair smoke", () => {
   it("boots two installs, refuses A's session at B, and tears down with nothing left", async () => {
     const pair = await startLocalPair();
@@ -52,25 +73,29 @@ describe.skipIf(!on)("local pair smoke", () => {
     const script = join(import.meta.dirname, "..", "scripts", "local-pair.ts");
     const child = spawn(
       process.execPath,
-      ["--experimental-strip-types", script, "--", "sleep", "600"],
+      [
+        "--experimental-strip-types",
+        script,
+        "--",
+        process.execPath,
+        "-e",
+        "require('node:net').createServer().listen(0,'127.0.0.1')",
+      ],
       {
         env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    let out = "";
-    child.stdout.on("data", (d) => {
-      out += d;
-    });
-    child.stderr.on("data", (d) => {
-      out += d;
-    });
-    await new Promise((r) => setTimeout(r, 2500));
-    expect(out).not.toContain("local-pair: rl-a app");
+    const output = await captureUntil(
+      child,
+      "local-pair: boot process started",
+    );
+    expect(output()).not.toContain("local-pair: rl-a app");
     child.kill("SIGINT");
     const code = await new Promise<number | null>((r) =>
       child.on("exit", (c) => r(c)),
     );
+    const out = output();
     expect(code).toBe(130);
     const m = /spawned groups ([\d ]+|none); left after teardown: (.+)/.exec(
       out,
@@ -97,27 +122,25 @@ describe.skipIf(!on)("local pair smoke", () => {
       );
       const child = spawn(
         process.execPath,
-        ["--experimental-strip-types", script, "--", "sleep", "600"],
+        [
+          "--experimental-strip-types",
+          script,
+          "--",
+          process.execPath,
+          "-e",
+          "require('node:net').createServer().listen(0,'127.0.0.1')",
+        ],
         {
           env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
-      let out = "";
-      child.stdout.on("data", (d) => {
-        out += d;
-      });
-      child.stderr.on("data", (d) => {
-        out += d;
-      });
-      const deadline = Date.now() + 240_000;
-      while (!out.includes("local-pair: rl-a app") && Date.now() < deadline)
-        await new Promise((r) => setTimeout(r, 250));
-      expect(out).toContain("local-pair: rl-a app");
+      const output = await captureUntil(child, "local-pair: rl-a app");
       child.kill(sig);
       const code = await new Promise<number | null>((r) =>
         child.on("exit", (c) => r(c)),
       );
+      const out = output();
       expect(code).toBe(want);
       const m = /spawned groups ([\d ]+); left after teardown: (.+)/.exec(out);
       expect(m?.[2]).toBe("none");

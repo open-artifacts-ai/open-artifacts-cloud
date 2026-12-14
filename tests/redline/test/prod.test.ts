@@ -984,7 +984,7 @@ describe("prodClean (spec 2026-10-26)", () => {
 // 139 s before): every release and install was read one after another. They
 // are checked a few at a time now, and the check is as complete as before.
 describe("prodClean: releases and installs are checked a few at a time", () => {
-  const tick = () => new Promise((r) => setTimeout(r, 5));
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   describe("forEachLimit", () => {
     it("runs every item, never more than the limit at once, and more than one", async () => {
@@ -1266,7 +1266,7 @@ describe("a Cloudflare 429 (#64)", () => {
   const CF = "https://api.cloudflare.com/client/v4/x";
   const res = (status: number, h: Record<string, string> = {}) =>
     new Response("{}", { status, headers: h });
-  const sleeps = () => {
+  const recordBackoff = () => {
     const waited: number[] = [];
     return { waited, sleep: async (ms: number) => void waited.push(ms) };
   };
@@ -1292,7 +1292,7 @@ describe("a Cloudflare 429 (#64)", () => {
   });
 
   it("a 429 waits Retry-After, then retries", async () => {
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const answers = [res(429, { "retry-after": "2" }), res(200)];
     const a = cfApiFetch(async () => answers.shift() as Response, { sleep });
     expect((await a.fetch(CF)).status).toBe(200);
@@ -1301,7 +1301,7 @@ describe("a Cloudflare 429 (#64)", () => {
   });
 
   it("every wait is at least 1 s and at most the cap", async () => {
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const answers = [
       res(429, { "retry-after": "0" }),
       res(429, { "retry-after": "-5" }),
@@ -1316,7 +1316,7 @@ describe("a Cloudflare 429 (#64)", () => {
     // "0" floors to 1 s; "-5" is no Retry-After, so the backoff (2 s here).
     expect(waited).toEqual([CF_429_MIN_WAIT_MS, 2000, CF_429_MAX_WAIT_MS]);
     // No Retry-After: the backoff, from 1 s.
-    const w2 = sleeps();
+    const w2 = recordBackoff();
     const b = [res(429), res(429), res(200)];
     await cfApiFetch(async () => b.shift() as Response, {
       sleep: w2.sleep,
@@ -1325,7 +1325,7 @@ describe("a Cloudflare 429 (#64)", () => {
   });
 
   it("a request outside the Cloudflare API is not retried", async () => {
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const a = cfApiFetch(async () => res(429), { sleep });
     expect((await a.fetch("https://inventory.example/installs")).status).toBe(
       429,
@@ -1334,7 +1334,7 @@ describe("a Cloudflare 429 (#64)", () => {
   });
 
   it("retries out: InfraError, and later Cloudflare requests are refused unsent", async () => {
-    const { sleep } = sleeps();
+    const { sleep } = recordBackoff();
     let sent = 0;
     const a = cfApiFetch(
       async () => {
@@ -1355,7 +1355,7 @@ describe("a Cloudflare 429 (#64)", () => {
   });
 
   it("a Retry-After past the scan's wait budget is infra at once", async () => {
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const a = cfApiFetch(async () => res(429, { "retry-after": "30" }), {
       sleep,
       waitBudgetMs: 10_000,
@@ -1367,9 +1367,9 @@ describe("a Cloudflare 429 (#64)", () => {
   it("the read's abort signal ends a 429 wait as infra, not as a timeout", async () => {
     const ac = new AbortController();
     // A wait that never ends on its own; the abort must cut it short.
-    const sleep = () => new Promise<void>(() => {});
+    const pending = () => new Promise<void>(() => {});
     const a = cfApiFetch(async () => res(429, { "retry-after": "5" }), {
-      sleep,
+      sleep: pending,
     });
     const p = a.fetch(CF, { signal: ac.signal });
     queueMicrotask(() => ac.abort(new DOMException("t", "TimeoutError")));
@@ -1380,7 +1380,7 @@ describe("a Cloudflare 429 (#64)", () => {
     expect(e).toBeInstanceOf(InfraError);
     expect((e as Error).name).not.toBe("TimeoutError");
     // An already-aborted signal does not start the wait either.
-    const b = cfApiFetch(async () => res(429), { sleep });
+    const b = cfApiFetch(async () => res(429), { sleep: pending });
     await expect(
       b.fetch(CF, { signal: AbortSignal.abort() }),
     ).rejects.toBeInstanceOf(InfraError);
@@ -1399,7 +1399,7 @@ describe("a Cloudflare 429 (#64)", () => {
 
   it("prodClean with a 429 that never lifts: infra through the guard, not a fail", async () => {
     const { limited } = await limitedWorld();
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const e = await guard(() =>
       prodClean(probe(), {
         fetch: limited,
@@ -1428,7 +1428,7 @@ describe("a Cloudflare 429 (#64)", () => {
       }
       return fetch(i, init);
     };
-    const { waited, sleep } = sleeps();
+    const { waited, sleep } = recordBackoff();
     const r = await prodClean(probe(), {
       fetch: once,
       pubkey: PUB,

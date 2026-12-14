@@ -44,7 +44,7 @@ describe("src/barrier.ts", () => {
   it("waitFor is released by the mark", async () => {
     const c = clock();
     let polls = 0;
-    const sleep = async (ms: number) => {
+    const advance = async (ms: number) => {
       await c.sleep(ms);
       if (++polls === 3) mark("broker-done", dir);
     };
@@ -52,7 +52,7 @@ describe("src/barrier.ts", () => {
       await waitFor("broker-done", {
         dir,
         now: c.now,
-        sleep,
+        sleep: advance,
         orLaneExit: "front",
       }),
     ).toBe("marked");
@@ -64,7 +64,7 @@ describe("src/barrier.ts", () => {
     const c = clock();
     const { writeFileSync } = await import("node:fs");
     let polls = 0;
-    const sleep = async (ms: number) => {
+    const advance = async (ms: number) => {
       await c.sleep(ms);
       if (++polls === 2) writeFileSync(laneExitFile(dir, "front"), "0");
     };
@@ -72,7 +72,7 @@ describe("src/barrier.ts", () => {
       await waitFor("broker-done", {
         dir,
         now: c.now,
-        sleep,
+        sleep: advance,
         orLaneExit: "front",
       }),
     ).toBe("lane-exit");

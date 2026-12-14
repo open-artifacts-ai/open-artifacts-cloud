@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1828,7 +1830,7 @@ describe("deploy-env.sh", () => {
     // Override deploy-hosted-platform.sh so auth-broker spawns a nested child
     // process (simulating a TERM-resistant deploy-platform-worker.sh /
     // wrangler grandchild) that traps/ignores SIGTERM, signals readiness with
-    // its PID, and sleeps 10s before writing wrangler.promote.jsonc. If
+    // its PID, and blocks on a FIFO for up to 10s before writing wrangler.promote.jsonc. If
     // reap_pgid called blocking wait before the SIGKILL deadline, cleanup
     // would hang for 10s; with bounded polling + SIGKILL escalation it exits
     // promptly (~2s) and kills the grandchild.
@@ -1839,8 +1841,9 @@ trap "" TERM
 if [ "$2" = auth-broker ]; then
   bash -c '
     trap "" TERM
+    mkfifo "${ready}.hold"
     echo $$ > "${ready}.tmp" && mv "${ready}.tmp" "${ready}"
-    sleep 10
+    read -r -t 10 _ <>"${ready}.hold"
     echo "{\\"leaked\\":true}" > "${promoteCfg}"
   '
   exit 0
@@ -1881,9 +1884,23 @@ exit 0
       const exited = new Promise<number | null>((resolve) =>
         child.once("exit", (code) => resolve(code)),
       );
-      const deadline = Date.now() + 10_000;
-      while (!existsSync(ready) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
+      // Subscribe before checking the file to cover either ordering of
+      // the child's atomic rename and the parent starting its watcher.
+      const watcher = watch(state);
+      const signal = AbortSignal.timeout(10_000);
+      try {
+        while (!existsSync(ready)) {
+          const ended = await Promise.race([
+            exited.then(() => true),
+            once(watcher, "change", { signal }).then(() => false),
+          ]);
+          if (ended) break;
+        }
+      } catch (e) {
+        child.kill("SIGTERM");
+        throw e;
+      } finally {
+        watcher.close();
       }
       expect(existsSync(ready)).toBe(true);
       const grandchildPid = Number(readFileSync(ready, "utf8").trim());
@@ -1893,11 +1910,10 @@ exit 0
       const code = await exited;
       const elapsedMs = Date.now() - killedAt;
       expect(code).not.toBe(0);
-      // Must finish via SIGKILL escalation well before the grandchild's 10s sleep.
+      // Must finish via SIGKILL escalation well before the grandchild's 10s FIFO deadline.
       expect(elapsedMs).toBeLessThan(6_000);
       // Grandchild must already be dead (SIGKILL'd).
       expect(() => process.kill(grandchildPid, 0)).toThrow();
-      await new Promise((r) => setTimeout(r, 200));
       expect(existsSync(promoteCfg)).toBe(false);
     } finally {
       rmSync(promoteCfg, { force: true });

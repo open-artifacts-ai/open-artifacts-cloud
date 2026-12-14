@@ -1,4 +1,5 @@
 import { afterAll, describe, it } from "vitest";
+import { withinDeadline } from "../src/coordination.ts";
 import {
   BUS_CASE_TIMEOUT_MS,
   BUS_CLEANUP_TIMEOUT_MS,
@@ -63,23 +64,15 @@ async function runCase(
       "not-applicable",
       "no REDLINE_RELEASE: the hosted bus pair is staging's (redline-staging)",
     );
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(
-          new Error(
-            `no result within ${Math.round((timeoutMs - 60_000) / 1000)} s`,
-          ),
-        ),
-      timeoutMs - 60_000,
-    );
-  });
-  try {
-    label(ctx, await Promise.race([p.then(body), late]));
-  } finally {
-    clearTimeout(timer);
-  }
+  const budget = timeoutMs - 60_000;
+  label(
+    ctx,
+    await withinDeadline(
+      p.then(body),
+      budget,
+      () => new Error(`no result within ${Math.round(budget / 1000)} s`),
+    ),
+  );
 }
 
 // OA Bus M3: a case that ran out of time doesn't stop suspendCase, so rl-busb

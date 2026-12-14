@@ -7,6 +7,7 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import {
+  awaitGroupExit,
   groupMembers,
   type LocalPair,
   localModeOf,
@@ -64,8 +65,8 @@ async function teardown(code: number, why?: string): Promise<never> {
       try {
         process.kill(-runPid, "SIGTERM");
       } catch {}
-      for (let i = 0; i < 30 && !groupGone(runPid); i++)
-        await new Promise((r) => setTimeout(r, 100));
+      const pid = runPid;
+      await awaitGroupExit(() => groupGone(pid), 3000);
       if (!groupGone(runPid))
         try {
           process.kill(-runPid, "SIGKILL");
@@ -112,6 +113,7 @@ try {
     ...(idp ? { idp: idp.pair } : {}),
     signal: abort.signal,
     onSpawn: (p) => {
+      if (!spawnedPids.length) console.log("local-pair: boot process started");
       spawnedPids.push(p);
       live.add(p);
     },

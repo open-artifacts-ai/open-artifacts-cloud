@@ -851,7 +851,8 @@ describe("the binding id audit, stage 1 (#1137)", () => {
     }));
     keep(await p.upgrade(inst.id, "0.24.0"));
     late?.("x");
-    await new Promise((r) => setTimeout(r, 20));
+    // Drain the late bookmark and its audit continuation before querying.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(lines(s, inst.id)).toHaveLength(1);
   });
 

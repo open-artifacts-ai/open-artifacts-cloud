@@ -2386,9 +2386,11 @@ describe("WfpProvisioner.create", () => {
             assetBytes: async (v, b, path) => {
               inFlight++;
               maxInFlight = Math.max(maxInFlight, inFlight);
-              await new Promise((w) => setTimeout(w, 2));
-              inFlight--;
-              return r.assetBytes(v, b, path);
+              try {
+                return await r.assetBytes(v, b, path);
+              } finally {
+                inFlight--;
+              }
             },
           },
         ),
@@ -2407,15 +2409,18 @@ describe("WfpProvisioner.create", () => {
         bytes: enc(`asset ${i}`),
       }));
       const bad = new Set(["f03.bin", "f27.bin"]);
+      let releaseFirst!: () => void;
+      const laterRead = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
       const s = setup({
         release: makeRelease(
           { assets: files },
           {
             assetBytes: async (_v, _b, path) => {
               // The earlier bad file is the slowest to answer.
-              await new Promise((w) =>
-                setTimeout(w, path === "f03.bin" ? 30 : 1),
-              );
+              if (path === "f03.bin") await laterRead;
+              if (path === "f27.bin") releaseFirst();
               return bad.has(path)
                 ? enc("tampered")
                 : (files.find((x) => x.path === path) as ReleaseAsset).bytes;
