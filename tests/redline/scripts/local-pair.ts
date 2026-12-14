@@ -96,7 +96,9 @@ process.on("exit", () => {
 process.on("SIGINT", () => void finish(130, "SIGINT"));
 process.on("SIGTERM", () => void finish(143, "SIGTERM"));
 process.on("SIGHUP", () => void finish(129, "SIGHUP"));
-const timer = setTimeout(() => void finish(124, "timed out"), timeoutMs);
+// Keep the watchdog referenced until teardown calls process.exit. A group
+// may still be shutting down after the last direct child has exited.
+setTimeout(() => void finish(124, "timed out"), timeoutMs);
 
 try {
   // REDLINE_LOCAL_T19=1: T19's run (#1252); needs apps/server/dist-assets built.
@@ -145,9 +147,7 @@ try {
   const code: number = await new Promise((res) =>
     child.on("exit", (c, s) => res(c ?? (s ? 1 : 0))),
   );
-  clearTimeout(timer);
   await finish(code);
 } catch (e) {
-  clearTimeout(timer);
   await finish(1, e instanceof Error ? e.message : "failed");
 }
