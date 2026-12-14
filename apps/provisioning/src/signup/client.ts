@@ -646,7 +646,11 @@ export const CLIENT_JS = String.raw`(function () {
   // Never send the fragment to the signup server, broker, or workspace.
   var desktopKey = "oa-signup-desktop";
   var desktopTTL = 30 * 60 * 1000;
+  var desktopTimer;
   var desktop = readDesktopLaunch();
+  function desktopTimeLeft() {
+    return desktop.start + desktopTTL - Date.now();
+  }
   function readDesktopLaunch() {
     var hash = window.location.hash;
     var start = Date.now();
@@ -665,7 +669,8 @@ export const CLIENT_JS = String.raw`(function () {
       }
     } catch (e) { /* storage unavailable: keep ordinary web signup working */ }
     var match = /^#desktop=([A-Za-z0-9_-]{32})\.([A-Za-z0-9_-]{43})$/.exec(hash);
-    if (!match || !Number.isFinite(start) || start > Date.now() || Date.now() - start >= desktopTTL) return null;
+    // Retain expired launches on reload so the user can still choose the browser.
+    if (!match || !Number.isFinite(start) || start > Date.now()) return null;
     window.history.replaceState({ desktop: { hash: hash, start: start } }, "", window.location.pathname + window.location.search);
     return { hash: hash, start: start, nonce: match[1], challenge: match[2] };
   }
@@ -686,14 +691,15 @@ export const CLIENT_JS = String.raw`(function () {
 
   async function openDesktop() {
     if (S.busy) return;
-    if (Date.now() - desktop.start >= desktopTTL) { viewDesktop(true); return; }
+    if (desktopTimeLeft() <= 0) { viewDesktop(false); return; }
     S.busy = true;
     try {
       var slug = S.signup.slug;
       var origin = "https://" + host(slug);
       var state = await desktopState(slug);
+      if (desktopTimeLeft() <= 0) throw new Error();
       var r = await api("POST", "/auth/open");
-      if (r.status !== 200 || !r.body || !r.body.silent) throw new Error();
+      if (desktopTimeLeft() <= 0 || r.status !== 200 || !r.body || !r.body.silent) throw new Error();
       var u = new URL(r.body.url);
       if (u.origin !== origin || u.pathname !== "/auth/login/google" || u.username || u.password || u.hash || !u.searchParams.get("silent")) throw new Error();
       // Keep the existing workspace consent and one-use PKCE exchange.
@@ -723,10 +729,17 @@ export const CLIENT_JS = String.raw`(function () {
     } else if (failed) {
       body.push(h("button", { class: "btn pri", onclick: startOver }, ["Try again"]));
     } else {
-      body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]),
-        h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]),
-        h("a", { class: "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]));
-      if (!help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
+      clearTimeout(desktopTimer);
+      var remaining = desktopTimeLeft();
+      var browser = h("a", { class: remaining <= 0 ? "btn pri" : "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]);
+      if (remaining <= 0) {
+        body = [h("h1", {}, ["This link has expired"]), browser];
+      } else {
+        desktopTimer = setTimeout(function () { viewDesktop(help); }, remaining);
+        body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]),
+          h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]), browser);
+        if (!help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
+      }
     }
     root.replaceChildren(h("div", { class: "webcase" }, [h("main", {}, [
       h("div", { class: "brand" }, [brandMark(), "Open Artifacts"]),
@@ -736,7 +749,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   function viewSetup() {
     var g = S.signup, hostName = g.host, st = g.stage;
-    if (desktop && Date.now() - desktop.start < desktopTTL && typeof g.slug === "string" && SLUG_RE.test(g.slug) && g.host === host(g.slug)) {
+    if (desktop && typeof g.slug === "string" && SLUG_RE.test(g.slug) && g.host === host(g.slug)) {
       viewDesktop(false);
       return;
     }

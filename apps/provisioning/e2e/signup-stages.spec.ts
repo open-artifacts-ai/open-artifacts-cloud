@@ -1035,15 +1035,68 @@ test("a mismatched ticket destination cannot receive the Desktop challenge", asy
   expect(page.url()).toBe(`${ORIGIN}/`);
 });
 
-test("an expired launch does not initiate a Desktop authorization", async ({
+async function expectExpiredDesktop(page: Page) {
+  await expect(
+    page.getByRole("heading", { name: "This link has expired" }),
+  ).toBeVisible();
+  await expect(page.getByText("Open in Open Artifacts Desktop")).toHaveCount(0);
+  await expect(page.locator(".webcase a, .webcase button")).toHaveText([
+    "Continue in browser",
+  ]);
+}
+
+test("Desktop ready expires after 30 minutes and keeps only the working browser link", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const hits = await instance(page);
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await page.clock.fastForward(30 * 60_000);
+  await expectExpiredDesktop(page);
+  await page.reload();
+  await expectExpiredDesktop(page);
+  expect(hits).toEqual([]);
+  await page.getByRole("link", { name: "Continue in browser" }).click();
+  await page.waitForURL(HANDOFF);
+});
+
+test("a click after expiry cannot start Desktop authorization even if the timer is delayed", async ({
   page,
 }) => {
   await page.clock.install();
   await mount(page, { me: true, stage: "ready", path: desktopPath });
-  await expect(page.getByText("Your workspace is ready")).toBeVisible();
-  await page.clock.fastForward(30 * 60_000);
+  const open = page.getByText("Open in Open Artifacts Desktop");
+  await expect(open).toBeVisible();
+  const attempts: string[] = [];
+  page.on("request", (req) => {
+    if (req.url() === `${ORIGIN}/auth/open`) attempts.push(req.url());
+  });
+  // Change wall time without firing timers, as in a suspended tab.
+  await page.clock.setSystemTime(
+    new Date(
+      await page.evaluate(() => history.state.desktop.start + 30 * 60_000),
+    ),
+  );
+  await open.click();
+  await expectExpiredDesktop(page);
+  expect(attempts).toEqual([]);
+  expect(page.url()).toBe(`${ORIGIN}/`);
+});
+
+test("a Desktop ticket arriving after expiry cannot start authorization", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await mount(page, { me: true, stage: "ready", path: desktopPath });
+  await page.route(`${ORIGIN}/auth/open`, async (route) => {
+    await page.clock.setSystemTime(
+      new Date(await page.evaluate(() => Date.now() + 30 * 60_000)),
+    );
+    await route.fulfill({ json: { url: silent, silent: true } });
+  });
   await page.getByText("Open in Open Artifacts Desktop").click();
-  await expect(page.getByText(/Choose Open when/)).toBeVisible();
+  await expectExpiredDesktop(page);
   expect(page.url()).toBe(`${ORIGIN}/`);
 });
 
