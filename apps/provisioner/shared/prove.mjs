@@ -11,7 +11,7 @@ const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 const { unstable_splitSqlQuery: split } = require("wrangler");
 const { build } = require("esbuild");
 const [app, dispatch, provisioner, scheduler] = process.argv
-  .slice(2)
+  .slice(2, 6)
   .map((p) => readFileSync(p, "utf8"));
 assert(
   scheduler,
@@ -20,7 +20,10 @@ assert(
 const appConfig = JSON.parse(
   readFileSync(new URL("./wrangler.jsonc", import.meta.url), "utf8"),
 );
-const staging = appConfig.env.staging;
+const target = process.argv[6] ?? "staging";
+assert(target === "staging" || target === "prod");
+const prod = target === "prod";
+const domain = prod ? "open-artifacts.app" : "open-artifacts-staging.app";
 const dashboard = readFileSync(
   resolve("apps/server/dist-assets/index.html"),
   "utf8",
@@ -36,12 +39,12 @@ const d1Databases = { PLATFORM_DB: "platform" };
 const config = { name: "provisioner", entrypoint: "TenantConfigService" };
 const sharedControl = { name: "scheduler", entrypoint: "SharedControl" };
 const bindings = {
-  OA_ENV: "staging",
-  APP_DOMAIN: "open-artifacts-staging.app",
-  LOGIN_CHANGE: "1",
+  OA_ENV: target,
+  APP_DOMAIN: domain,
+  LOGIN_CHANGE: prod ? "0" : "1",
   LOGIN_CHANGE_SLUGS: "",
-  AUTH_BROKER_ORIGIN: "https://auth.open-artifacts-staging.app",
-  DIRECTORY_BROKER_ORIGIN: "https://directory.open-artifacts-staging.app",
+  AUTH_BROKER_ORIGIN: `https://auth.${domain}`,
+  DIRECTORY_BROKER_ORIGIN: `https://directory.${domain}`,
 };
 const platform = {
   ...options,
@@ -80,7 +83,7 @@ export default {async fetch(req,env,ctx) {
     const principal=selfServe?{kind:"user",actorKey:"user:second",rateKey:"user:second",label:"second@example.test",email:"second@example.test",scopes:[],sub:"second",hd:"example.test"}:{kind:"admin",actorKey:"admin:owner@example.test",rateKey:"admin:owner@example.test",label:"owner@example.test",scopes:[],email:"owner@example.test",sub:"123",authAt:0};
     const body=selfServe?{requestId:crypto.randomUUID(),slug,turnstile:"local"}:{requestId:crypto.randomUUID(),slug,ownerEmail:slug+"@example.test",tier:"business",auth:{providers:["google"],domains:[]},sendWelcome:false};
     const api={...env,RL_PV_WRITE:{limit:async()=>({success:true})}};
-    const r=await invokeRoute(api,ctx,principal,"R4",{body},{kind:"http",client:{ip:"127.0.0.1",host:"api.open-artifacts-staging.app"}});
+    const r=await invokeRoute(api,ctx,principal,"R4",{body},{kind:"http",client:{ip:"127.0.0.1",host:"api.${domain}"}});
     return Response.json(r.body,{status:r.status});
   }
   if(action==="version") return Response.json(await env.SHARED_CONTROL.version());
@@ -109,7 +112,7 @@ export default {async fetch(req,env,ctx) {
 ).outputFiles[0].text;
 
 const widget = {
-  name: "oa-s-turnstile",
+  name: prod ? "oa-p-turnstile" : "oa-s-turnstile",
   sitekey: "local-test-widget",
   secret: "local-test-secret",
 };
@@ -122,7 +125,7 @@ const outboundService = async (req) => {
     return Response.json({
       success: true,
       action: "signup",
-      hostname: "api.open-artifacts-staging.app",
+      hostname: `api.${domain}`,
     });
   if (req.method === "GET" && u.hostname === "api.cloudflare.com") {
     if (u.pathname.endsWith("/challenges/widgets"))
@@ -145,7 +148,7 @@ const operator = {
     ADMIN_SESSION_KEY: "test".repeat(12),
     OPTOUT_ROOT_KEY: "r".repeat(48),
     SHARED_NEW_SIGNUPS: "1",
-    STAGING_BUS_ALL: "1",
+    [prod ? "PROD_BUS_ALL" : "STAGING_BUS_ALL"]: "1",
   },
   serviceBindings: { SHARED_CONTROL: sharedControl },
 };
@@ -178,7 +181,7 @@ function configFor(version) {
         script: bundle,
         compatibilityFlags: appConfig.compatibility_flags,
         durableObjects: Object.fromEntries(
-          staging.durable_objects.bindings.map((b) => [
+          appConfig.env[target].durable_objects.bindings.map((b) => [
             b.name,
             { className: b.class_name, useSQLite: true },
           ]),
@@ -290,6 +293,7 @@ try {
       .first();
     assert(row && !row.sealed.includes("@example.test"));
     assert.equal(workspace.id, row.id);
+    assert.equal(workspace.host, `${slug}.${domain}`);
     assert.equal(workspace.host, row.app_host);
     const hosts = await mf.getKVNamespace("HOSTS", "dispatch");
     assert.equal(await hosts.get(row.app_host), "shared:" + row.id);

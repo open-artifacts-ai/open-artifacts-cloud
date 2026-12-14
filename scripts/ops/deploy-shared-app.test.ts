@@ -56,10 +56,17 @@ function run(
   expect([...log, r.out, r.err].join("\n")).not.toContain(token);
   return { ...r, log };
 }
-describe("staging shared App release", () => {
-  it("has no public or production target and binds every SQLite class once", () => {
+describe("shared App release", () => {
+  it("has no public target and binds every SQLite class once", () => {
     const c = JSON.parse(readFileSync(join(root, config), "utf8"));
-    expect(Object.keys(c.env)).toEqual(["staging"]);
+    expect(Object.keys(c.env)).toEqual(["staging", "prod"]);
+    expect(c.env.prod).toEqual(
+      JSON.parse(
+        JSON.stringify(c.env.staging)
+          .replaceAll("oa-s-", "oa-p-")
+          .replaceAll("90010", "90020"),
+      ),
+    );
     const s = c.env.staging;
     expect(s).toMatchObject({
       name: "oa-s-shared-app",
@@ -92,6 +99,36 @@ describe("staging shared App release", () => {
         .size,
     ).toBe(7);
   });
+  it("probes only prod and uses the prod target for bootstrap, prepare and release", () => {
+    const prod = {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      FX: settings.replaceAll("oa-s-", "oa-p-"),
+    };
+    const probe = run("--probe", prod, "prod");
+    expect(probe.code).toBe(0);
+    expect(probe.log).toEqual([
+      expect.stringContaining("/workers/scripts/oa-p-shared-app/settings"),
+    ]);
+    expect(run("--probe", { ...prod, FX: settings }, "prod").code).toBe(1);
+    expect(
+      run(
+        "--probe",
+        {
+          ...prod,
+          CODE: "404",
+          FX: '{"success":false,"errors":[{"code":10007}]}',
+        },
+        "prod",
+      ).code,
+    ).toBe(3);
+    for (const mode of ["--bootstrap", "--prepare", "--release", "--dry-run"]) {
+      const r = run(mode, prod, "prod");
+      expect(r.code).toBe(0);
+      expect(r.log).toContainEqual(
+        expect.stringContaining("wrangler deploy --env prod "),
+      );
+    }
+  });
   it("only treats an absent Worker as pre-bootstrap", () => {
     expect(run("--probe").code).toBe(0);
     expect(
@@ -114,6 +151,8 @@ describe("staging shared App release", () => {
   it("refuses other targets, wrong environments, missing public runtime and mismatched releases", () => {
     for (const r of [
       run("--bootstrap", {}, "prod"),
+      run("--probe", {}, "prod"),
+      run("--bootstrap", {}, "dev"),
       run("--release", { DEPLOY_ENVIRONMENT: "hosted-prod-deploy" }),
       run("--release", { DEPLOY_TAG: "v0.912.0" }),
       run("--bootstrap", {}, "staging", false),

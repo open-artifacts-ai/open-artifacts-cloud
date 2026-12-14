@@ -695,7 +695,7 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain('"SIGNUPS_ENABLED": "false"');
         // The release is a job argument (design v7 2.4), never a var.
         expect(snap).not.toContain("RELEASE_VERSION");
-        // An unbootstrapped staging platform and prod keep the REST path.
+        // Unbootstrapped platforms keep the REST path.
         expect(JSON.parse(stripJsonc(snap)).env[env]).not.toHaveProperty(
           "kv_namespaces",
         );
@@ -711,28 +711,30 @@ describe("deploy-platform-worker.sh", () => {
         ).toBe(false);
       });
 
-    it("binds exactly the staging platform namespaces after the App bootstrap", () => {
-      const values = {
-        ...OK,
-        SHARED_RUNTIME_STAGE: "1",
-        HOSTS_KV_ID: "1".repeat(32),
-        BROKER_REGISTRY_ID: "2".repeat(32),
-        DIRECTORY_REGISTRY_ID: "3".repeat(32),
-      };
-      const r = run(["provisioner", "staging"], values);
-      expectCode(r, 0);
-      const e = JSON.parse(stripJsonc(readFileSync(r.snap, "utf8"))).env;
-      expect(e.staging.kv_namespaces).toEqual([
-        { binding: "HOSTS", id: values.HOSTS_KV_ID },
-        { binding: "BROKER_REGISTRY", id: values.BROKER_REGISTRY_ID },
-        { binding: "DIRECTORY_REGISTRY", id: values.DIRECTORY_REGISTRY_ID },
-      ]);
-      expect(e.prod).not.toHaveProperty("kv_namespaces");
-      expectCode(
-        run(["provisioner", "staging"], { ...values, HOSTS_KV_ID: "" }),
-        1,
-      );
-    });
+    it.each(["staging", "prod"])(
+      "binds exactly the %s platform namespaces after the App bootstrap",
+      (env) => {
+        const values = {
+          ...OK,
+          SHARED_RUNTIME_STAGE: "1",
+          HOSTS_KV_ID: "1".repeat(32),
+          BROKER_REGISTRY_ID: "2".repeat(32),
+          DIRECTORY_REGISTRY_ID: "3".repeat(32),
+        };
+        const r = run(["provisioner", env], values);
+        expectCode(r, 0);
+        const e = JSON.parse(stripJsonc(readFileSync(r.snap, "utf8"))).env;
+        expect(e[env].kv_namespaces).toEqual([
+          { binding: "HOSTS", id: values.HOSTS_KV_ID },
+          { binding: "BROKER_REGISTRY", id: values.BROKER_REGISTRY_ID },
+          { binding: "DIRECTORY_REGISTRY", id: values.DIRECTORY_REGISTRY_ID },
+        ]);
+        expectCode(
+          run(["provisioner", env], { ...values, HOSTS_KV_ID: "" }),
+          1,
+        );
+      },
+    );
 
     it("SIGNUPS_ENABLED true needs ALLOW_SIGNUPS=1", () => {
       for (const env of ["staging", "prod"] as const) {

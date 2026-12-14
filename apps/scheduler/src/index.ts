@@ -837,7 +837,7 @@ export async function purgeOwnerEmails(
 }
 
 function tasks(env: Env) {
-  if (env.OA_ENV !== "staging" || !env.SHARED_TASKS)
+  if ((env.OA_ENV !== "staging" && env.OA_ENV !== "prod") || !env.SHARED_TASKS)
     throw new Error("Shared tasks unavailable");
   return env.SHARED_TASKS;
 }
@@ -901,7 +901,8 @@ export async function sharedMaintenance(
   now: number,
   gates: GateExports,
 ) {
-  if (env.OA_ENV !== "staging" || !env.SHARED_TASKS) return;
+  if ((env.OA_ENV !== "staging" && env.OA_ENV !== "prod") || !env.SHARED_TASKS)
+    return;
   const db = env.PLATFORM_DB;
   const rows = await db
     .prepare(`UPDATE shared_workspaces SET maintenance_at=?1 WHERE install_id IN (

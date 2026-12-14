@@ -12,6 +12,7 @@ import {
   committedRateLimits,
   committedSignups,
   committedVars,
+  dedicatedConfig,
   docsPreviewInProd,
   stripJsonc,
 } from "./wrangler-env.ts";
@@ -23,6 +24,29 @@ const cfg = (app: string) =>
   readFileSync(join(root, "apps", app, "wrangler.jsonc"), "utf8");
 
 describe("wrangler-env.ts", () => {
+  it.each(["staging", "prod"] as const)(
+    "strips only %s shared bindings before bootstrap",
+    (env) => {
+      for (const app of [
+        "dispatch",
+        "mcp-gateway",
+        "scheduler",
+        "provisioning",
+        "provisioner",
+      ]) {
+        const src = cfg(app);
+        const before = JSON.parse(stripJsonc(src)).env;
+        const after = dedicatedConfig(src, env).env;
+        const other = env === "prod" ? "staging" : "prod";
+        expect(after[other]).toEqual(before[other]);
+        expect(JSON.stringify(after[env])).not.toMatch(/SHARED_|TENANT_CONFIG/);
+        expect(after[env].kv_namespaces).toEqual(
+          app === "provisioner" ? undefined : before[env].kv_namespaces,
+        );
+      }
+    },
+  );
+
   it("the provisioning vars: committed values, the repository id filled", () => {
     const v = committedVars(cfg("provisioning"), "staging", {
       GITHUB_REPOSITORY_ID: "123456",

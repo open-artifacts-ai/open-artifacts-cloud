@@ -129,16 +129,14 @@ describe("wrangler.jsonc", () => {
           database_id: `{{PLATFORM_DB_ID_${E}}}`,
         },
       ]);
-      if (env === "staging")
-        expect(e.kv_namespaces).toEqual([
-          { binding: "HOSTS", id: "{{HOSTS_KV_ID_STAGING}}" },
-          { binding: "BROKER_REGISTRY", id: "{{BROKER_REGISTRY_ID_STAGING}}" },
-          {
-            binding: "DIRECTORY_REGISTRY",
-            id: "{{DIRECTORY_REGISTRY_ID_STAGING}}",
-          },
-        ]);
-      else expect(e).not.toHaveProperty("kv_namespaces");
+      expect(e.kv_namespaces).toEqual([
+        { binding: "HOSTS", id: `{{HOSTS_KV_ID_${E}}}` },
+        { binding: "BROKER_REGISTRY", id: `{{BROKER_REGISTRY_ID_${E}}}` },
+        {
+          binding: "DIRECTORY_REGISTRY",
+          id: `{{DIRECTORY_REGISTRY_ID_${E}}}`,
+        },
+      ]);
       // A binding has no bucket name to check at runtime: this is the check.
       expect(e.r2_buckets).toEqual([
         { binding: "RELEASES", bucket_name: platformNames(env).releases },
@@ -196,18 +194,14 @@ describe("wrangler.jsonc", () => {
         class_name: "JobWait",
         script_name: e.name,
       });
-      // The one service binding (#1568): billing's BillingProvisionerRpc, on
+      // The billing binding (#1568): billing's BillingProvisionerRpc, on
       // both envs, to start an install's Solo trial.
       expect(e.services).toEqual([
-        ...(env === "staging"
-          ? [
-              {
-                binding: "SHARED_CONTROL",
-                service: "oa-s-scheduler",
-                entrypoint: "SharedControl",
-              },
-            ]
-          : []),
+        {
+          binding: "SHARED_CONTROL",
+          service: `oa-${p}-scheduler`,
+          entrypoint: "SharedControl",
+        },
         {
           binding: "BILLING",
           service: platformNames(env).billing,

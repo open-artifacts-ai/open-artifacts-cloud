@@ -198,9 +198,25 @@
       // back when the tag declares it.
       "services": [
         {
+          "binding": "SHARED_CONTROL",
+          "service": "oa-p-scheduler",
+          "entrypoint": "SharedControl"
+        },
+        {
           "binding": "BILLING",
           "service": "oa-p-billing",
           "entrypoint": "BillingProvisionerRpc"
+        }
+      ],
+      "kv_namespaces": [
+        { "binding": "HOSTS", "id": "{{HOSTS_KV_ID_PROD}}" },
+        {
+          "binding": "BROKER_REGISTRY",
+          "id": "{{BROKER_REGISTRY_ID_PROD}}"
+        },
+        {
+          "binding": "DIRECTORY_REGISTRY",
+          "id": "{{DIRECTORY_REGISTRY_ID_PROD}}"
         }
       ],
       // FLEET_WAKE (cloud #264, src/manage.ts fleet_wake): every

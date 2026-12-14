@@ -231,7 +231,7 @@ export async function startShared(
   const { env } = ctx;
   const signup = await signupOf(ctx, jobId);
   if (
-    env.OA_ENV !== "staging" ||
+    (env.OA_ENV !== "staging" && env.OA_ENV !== "prod") ||
     signup?.topology !== "shared" ||
     signup.job_id !== jobId
   )
@@ -541,7 +541,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     throw refused("the job and signup versions disagree");
   if (
     s.topology === "shared" &&
-    (env !== "staging" || testHooks || v !== null || job.actor_kind === "oidc")
+    (testHooks || v !== null || job.actor_kind === "oidc")
   )
     throw refused("invalid shared signup");
   return {

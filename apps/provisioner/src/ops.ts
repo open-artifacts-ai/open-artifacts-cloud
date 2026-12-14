@@ -181,10 +181,7 @@ export async function callSystemJob(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const invoke = async () => {
-      if (
-        ctx.env.OA_ENV === "staging" &&
-        (await installRow(ctx, installId))?.topology === "shared"
-      ) {
+      if ((await installRow(ctx, installId))?.topology === "shared") {
         if (!ctx.env.SHARED_CONTROL) throw new Error("Workspace unavailable");
         const { data } = await workspace(ctx.env, installId, "manage");
         return ctx.env.SHARED_CONTROL.run(data.tenant, cron, ctx.io.now());

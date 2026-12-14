@@ -146,7 +146,40 @@ async function setup() {
   };
 }
 
-describe("shared staging installs", () => {
+describe("shared installs", () => {
+  it.each(["prod", "staging"])(
+    "separates %s ciphertext even with the same root and a warm cache",
+    async (target) => {
+      const { w, env, active, config } = await setup();
+      env.OA_ENV = target;
+      env.QUONFIG_SDK_KEY = "fixture";
+      env.STAGING_BUS_ALL = "1";
+      const id = await active("shared-canary");
+      const v = await config(id);
+      if (target === "prod") {
+        expect(v).toMatchObject({
+          APP_HOST: "shared-canary.open-artifacts.app",
+          CONTENT_HOST: "shared-canary.open-artifacts.page",
+          AUTH_BROKER_URL: "https://auth.open-artifacts.app",
+          QUONFIG_ENV: "production",
+        });
+        expect(v.FEATURES?.split(",")).not.toContain("page_chat");
+        expect(v.FEATURES?.split(",")).not.toContain("bus");
+        await expect(
+          refreshShared(w.ctx, id, {
+            DOCS_PREVIEW: "1",
+            TIER: "solo",
+            OAUTH_STORE: "d1",
+          }),
+        ).rejects.toThrow();
+      }
+      env.OA_ENV = target === "prod" ? "staging" : "prod";
+      await expect(config(id)).rejects.toThrow();
+      env.OA_ENV = "invalid";
+      await expect(config(id)).rejects.toThrow("Workspace unavailable");
+    },
+  );
+
   it("serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning", async () => {
     const { w, env, fast, seed, config } = await setup();
     const token = vi.spyOn(env.PROVISION_TOKEN, "get");
@@ -265,6 +298,39 @@ describe("shared staging installs", () => {
     expect((await wake.fetch(request(other))).status).toBe(200);
     w.db.prepare("DELETE FROM shared_workspaces WHERE install_id=?").run(id);
     expect((await edge.fetch(request(id))).status).toBe(404);
+  });
+
+  it("runs the prod shared lifecycle and login changes through ManageInstall", async () => {
+    const { w, env, active, manage, config, stageLogin, control } =
+      await setup();
+    env.OA_ENV = "prod";
+    env.OPTOUT_LIST = "0";
+    env.MEMBER_INDEX = "0";
+    const id = await active("shared-prod");
+    const host = "shared-prod.open-artifacts.app";
+    expect((await config(id)).APP_HOST).toBe(host);
+
+    await manage(id, "suspend", { reason: "test" });
+    expect(await env.HOSTS.get(host)).toBe(`paused:shared:${id}`);
+    await expect(config(id)).rejects.toThrow("Workspace unavailable");
+    await manage(id, "resume");
+    expect(await env.HOSTS.get(host)).toBe(`shared:${id}`);
+
+    const update = stageLogin(id, "acme.test");
+    await runManage(w.ctx, event(update), stepRunner(w.clock).step);
+    expect(w.job(update)?.status).toBe("done");
+    expect((await config(id)).AUTH_DOMAINS).toBe("acme.test");
+
+    await manage(id, "delete");
+    expect(await env.HOSTS.get(host)).toBe(`closed:shared:${id}`);
+    await manage(id, "restore");
+    expect((await config(id)).APP_HOST).toBe(host);
+    await manage(id, "delete");
+    await manage(id, "purge");
+    expect(control.purge).toHaveBeenCalledExactlyOnceWith(id);
+    expect(await env.HOSTS.get(host)).toBeNull();
+    expect(w.install(id)?.state).toBe("deleted");
+    expect(w.fake.writes()).toHaveLength(0);
   });
 
   it("can close and purge a workspace with stale public settings", async () => {

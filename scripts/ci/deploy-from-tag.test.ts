@@ -20,6 +20,7 @@ const DIR = join(root, ".github/workflows");
 const RELEASE = [
   "deploy-hosted-platform.yml",
   "hosted-staging-shared-app-bootstrap.yml",
+  "hosted-prod-shared-app-bootstrap.yml",
 ];
 /** Actions a releasing job may use besides the tag checkout. */
 const USES = [
@@ -62,6 +63,7 @@ type Job = {
 const GATE_OF: Record<string, string> = {
   "deploy-hosted-platform.yml": "gate",
   "hosted-staging-shared-app-bootstrap.yml": "gate",
+  "hosted-prod-shared-app-bootstrap.yml": "gate",
 };
 
 /** Jobs that hold an env's deploy credentials (they deploy or publish). */
@@ -168,6 +170,7 @@ describe("a releasing job reads only the tag (#727)", () => {
       [
         "deploy-hosted-platform.yml#deploy",
         "hosted-staging-shared-app-bootstrap.yml#bootstrap",
+        "hosted-prod-shared-app-bootstrap.yml#bootstrap",
       ].sort(),
     );
   });

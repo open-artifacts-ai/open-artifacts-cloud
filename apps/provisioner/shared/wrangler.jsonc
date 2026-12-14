@@ -100,6 +100,103 @@
           "simple": { "limit": 30, "period": 60 }
         }
       ]
+    },
+    "prod": {
+      "name": "oa-p-shared-app",
+      "main": "index.mjs",
+      "define": { "__OA_TEST_HOOKS_ALLOWED__": "false" },
+      "observability": {
+        "enabled": true,
+        "redact_query_string": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": false,
+          "head_sampling_rate": 1
+        }
+      },
+      "workers_dev": false,
+      "preview_urls": false,
+      "services": [
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-p-provisioner",
+          "entrypoint": "WorkspaceWakeConfig"
+        }
+      ],
+      "r2_buckets": [
+        { "binding": "FILES", "bucket_name": "oa-p-shared-files" }
+      ],
+      "browser": { "binding": "BROWSER" },
+      "images": { "binding": "IMAGES" },
+      "send_email": [{ "name": "EMAIL" }],
+      "assets": {
+        "directory": "../../server/dist-assets",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": true
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "WORKSPACE_DB", "class_name": "WorkspaceDbDO" },
+          { "name": "BUS_HUB", "class_name": "BusHub" },
+          { "name": "ARTIFACT_RUNTIME", "class_name": "ArtifactRuntime" },
+          { "name": "DIRECTORY_SYNC", "class_name": "DirectorySync" },
+          { "name": "USER_PRESENCE", "class_name": "UserPresence" },
+          { "name": "STREAM_HUB", "class_name": "StreamHub" },
+          { "name": "DOC_ROOM", "class_name": "DocRoom" }
+        ]
+      },
+      "migrations": [
+        {
+          "tag": "v1",
+          "new_sqlite_classes": [
+            "WorkspaceDbDO",
+            "BusHub",
+            "ArtifactRuntime",
+            "DirectorySync",
+            "UserPresence",
+            "StreamHub",
+            "DocRoom"
+          ]
+        }
+      ],
+      "ratelimits": [
+        {
+          "name": "RL_ANON",
+          "namespace_id": "900201",
+          "simple": { "limit": 30, "period": 60 }
+        },
+        {
+          "name": "RL_AUTH",
+          "namespace_id": "900202",
+          "simple": { "limit": 20, "period": 60 }
+        },
+        {
+          "name": "RL_DIRECTORY",
+          "namespace_id": "900203",
+          "simple": { "limit": 30, "period": 60 }
+        },
+        {
+          "name": "RL_ANON_WRITES",
+          "namespace_id": "900204",
+          "simple": { "limit": 120, "period": 60 }
+        },
+        {
+          "name": "RL_HOOKS",
+          "namespace_id": "900205",
+          "simple": { "limit": 600, "period": 60 }
+        },
+        {
+          "name": "RL_GITHUB_WEBHOOK",
+          "namespace_id": "900206",
+          "simple": { "limit": 120, "period": 60 }
+        },
+        {
+          "name": "RL_GITHUB_READ",
+          "namespace_id": "900207",
+          "simple": { "limit": 30, "period": 60 }
+        }
+      ]
     }
   }
 }

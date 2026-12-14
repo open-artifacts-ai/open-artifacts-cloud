@@ -875,8 +875,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
-    (env !== "staging" ||
-      ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind))
+    ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind)
   )
     throw refused("shared installs use the App release");
   const out: ManageJob = {

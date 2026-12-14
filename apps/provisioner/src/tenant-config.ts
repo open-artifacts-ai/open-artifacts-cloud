@@ -24,14 +24,17 @@ export interface SealedWorkspace {
 
 const unavailable = () => new Error("Workspace unavailable");
 const encoder = new TextEncoder();
-const context = "oa:shared-workspaces:staging:v1";
+function contextFor(env: OpsEnv) {
+  if (env.OA_ENV === "staging") return "oa:shared-workspaces:staging:v1";
+  if (env.OA_ENV === "prod") return "oa:shared-workspaces:prod:v1";
+  throw unavailable();
+}
 
 // Domain-separated from the opt-out and member hash keys. Neither the root
 // nor this key is bound to the edge, the App, or a customer Worker.
-async function keyFor(env: OpsEnv) {
+async function keyFor(env: OpsEnv, ctx: string) {
   const root = env.OPTOUT_ROOT_KEY;
-  if (env.OA_ENV !== "staging" || !root || root.length < 32)
-    throw unavailable();
+  if (!root || root.length < 32) throw unavailable();
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(root),
@@ -43,7 +46,7 @@ async function keyFor(env: OpsEnv) {
     {
       name: "HKDF",
       hash: "SHA-256",
-      info: encoder.encode(context),
+      info: encoder.encode(ctx),
       salt: new Uint8Array(),
     },
     key,
@@ -53,12 +56,12 @@ async function keyFor(env: OpsEnv) {
   );
 }
 
-function cipher(id: string, iv: Uint8Array<ArrayBuffer>) {
+function cipher(ctx: string, id: string, iv: Uint8Array<ArrayBuffer>) {
   if (!workspaceId(id) || iv.length !== 12) throw unavailable();
   return {
     name: "AES-GCM",
     iv,
-    additionalData: encoder.encode(`${context}:${id}`),
+    additionalData: encoder.encode(`${ctx}:${id}`),
   };
 }
 
@@ -70,10 +73,11 @@ export async function seal(
   env: OpsEnv,
   data: SealedWorkspace,
 ): Promise<string> {
+  const ctx = contextFor(env);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const body = await crypto.subtle.encrypt(
-    cipher(data.tenant.installId, iv),
-    await keyFor(env),
+    cipher(ctx, data.tenant.installId, iv),
+    await keyFor(env, ctx),
     encoder.encode(JSON.stringify(data)),
   );
   return `v1.${encode(iv)}.${encode(new Uint8Array(body))}`;
@@ -86,14 +90,15 @@ const caches = new WeakMap<
 const TTL = 30_000;
 const LIMIT = 64;
 
-async function open(env: OpsEnv, id: string, sealed: string) {
+async function open(env: OpsEnv, ctx: string, id: string, sealed: string) {
   let cache = caches.get(env);
   if (!cache) {
     cache = new Map();
     caches.set(env, cache);
   }
   const now = Date.now();
-  const prior = cache.get(id);
+  const cacheKey = `${ctx}:${id}`;
+  const prior = cache.get(cacheKey);
   if (
     prior &&
     prior.sealed === sealed &&
@@ -101,18 +106,18 @@ async function open(env: OpsEnv, id: string, sealed: string) {
     now - prior.at < TTL
   )
     return prior.data;
-  cache.delete(id);
+  cache.delete(cacheKey);
   const [v, nonce, body, ...extra] = sealed.split(".");
   if (v !== "v1" || !nonce || !body || extra.length) throw unavailable();
   const clear = await crypto.subtle.decrypt(
-    cipher(id, decode(nonce)),
-    await keyFor(env),
+    cipher(ctx, id, decode(nonce)),
+    await keyFor(env, ctx),
     decode(body),
   );
   const data = JSON.parse(new TextDecoder().decode(clear)) as SealedWorkspace;
   data.tenant = configOf(data.tenant, id);
   if (cache.size >= LIMIT) cache.delete(cache.keys().next().value as string);
-  cache.set(id, { sealed, at: now, data });
+  cache.set(cacheKey, { sealed, at: now, data });
   return data;
 }
 
@@ -123,7 +128,8 @@ export async function workspace(
   id: string,
   access: "serve" | "wake" | "manage",
 ) {
-  if (env.OA_ENV !== "staging" || !workspaceId(id)) throw unavailable();
+  const ctx = contextFor(env);
+  if (!workspaceId(id)) throw unavailable();
   const row =
     await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
       l.serving_mode, l.suspended_at, l.deleted_at
@@ -151,7 +157,7 @@ export async function workspace(
         row.deleted_at !== null))
   )
     throw unavailable();
-  const data = await open(env, id, row.sealed);
+  const data = await open(env, ctx, id, row.sealed);
   const v = data.tenant.vars;
   if (
     row.app_host !== v.APP_HOST ||

@@ -84,7 +84,7 @@ case "$env" in
 esac
 NS="oa-$env"
 SHARED=""
-if [ "$env" = staging ] && [ "${SHARED_RUNTIME_STAGE:-0}" = 1 ]; then SHARED=1; fi
+if [ "${SHARED_RUNTIME_STAGE:-0}" = 1 ]; then SHARED=1; fi
 export SHARED_RUNTIME_STAGE="${SHARED:-0}"
 # In CI, prod runs only from main, in the prod deploy Environment.
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$env" = prod ]; then
@@ -555,7 +555,7 @@ shared_service() {
   [ -n "$SHARED" ] || return 0
   local actual
   actual="$(jq -r --arg name "$2" '[.result.bindings[] | select(.name==$name) | [.type,.service,.entrypoint] | join(" ")] | join(",")' <<< "$1")"
-  [ "$actual" = "service oa-s-$3 $4" ] || { echo "wrong staging $2 binding" >&2; exit 1; }
+  [ "$actual" = "service oa-$P-$3 $4" ] || { echo "wrong $env $2 binding" >&2; exit 1; }
 }
 
 # names_are <settings json> <want>: the non-var, non-secret binding names, sorted, comma-joined.
@@ -895,7 +895,8 @@ case "$target" in
     # wants no secret at all.
     PROVISIONER_SECRET=""
     # The member index (cloud #849) derives its MEMBER_HASH_KEY from the same root.
-    if optout_declared provisioner || member_declared provisioner; then
+    # Shared configs also need this root, even where both features are off.
+    if [ -n "$SHARED" ] || optout_declared provisioner || member_declared provisioner; then
       PROVISIONER_SECRET="OPTOUT_ROOT_KEY"
       if secret_absent "oa-$P-provisioner" OPTOUT_ROOT_KEY; then
         openssl rand -base64 32 | put_secret "oa-$P-provisioner" provisioner OPTOUT_ROOT_KEY

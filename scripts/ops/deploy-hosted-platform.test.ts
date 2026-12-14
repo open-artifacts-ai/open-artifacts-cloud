@@ -19,65 +19,75 @@ import {
 } from "./deploy-hosted-platform-harness.ts";
 
 describe("deploy-hosted-platform.sh", () => {
-  describe("bootstrapped staging runtime", () => {
-    const config = {
-      SHARED_APP: ["shared-app", "SharedGateway"],
-      TENANT_CONFIG: ["provisioner", "TenantConfigService"],
-      SHARED_SIGNUPS: ["provisioner", "SharedSignups"],
-      SHARED_CONTROL: ["scheduler", "SharedControl"],
-      SHARED_TASKS: ["shared-app", "SharedTasks"],
-    } as const;
-    const exists = [...SCHED_DEPS("s"), "oa-s-shared-app", "oa-s-scheduler"];
-    const stage = { SHARED_RUNTIME_STAGE: "1" };
-    for (const [app, names] of [
-      ["dispatch", ["SHARED_APP", "TENANT_CONFIG"]],
-      ["provisioner", ["SHARED_CONTROL"]],
-      ["scheduler", ["SHARED_TASKS", "TENANT_CONFIG"]],
-      ["provisioning", ["SHARED_SIGNUPS"]],
-    ] as const) {
-      it(`requires the private service entrypoints on ${app}`, () => {
-        const key = `oa-s-${app}`;
-        const settings = JSON.parse(NEXT[key] as string);
-        const bindings = settings.result.bindings;
-        if (app === "provisioning")
-          bindings.push({
-            name: "SHARED_NEW_SIGNUPS",
-            type: "plain_text",
-            text: "1",
-          });
-        if (app === "provisioner") {
-          for (const [name, namespace_id] of Object.entries({
-            HOSTS,
-            BROKER_REGISTRY: REG,
-            DIRECTORY_REGISTRY: DIRREG,
-          })) {
-            bindings.push({ name, type: "kv_namespace", namespace_id });
+  describe.each(["staging", "prod"] as const)(
+    "bootstrapped %s runtime",
+    (env) => {
+      const p = env === "prod" ? "p" : "s";
+      const config = {
+        SHARED_APP: ["shared-app", "SharedGateway"],
+        TENANT_CONFIG: ["provisioner", "TenantConfigService"],
+        SHARED_SIGNUPS: ["provisioner", "SharedSignups"],
+        SHARED_CONTROL: ["scheduler", "SharedControl"],
+        SHARED_TASKS: ["shared-app", "SharedTasks"],
+      } as const;
+      const exists = [
+        ...SCHED_DEPS(p),
+        `oa-${p}-shared-app`,
+        `oa-${p}-scheduler`,
+      ];
+      const stage = { SHARED_RUNTIME_STAGE: "1" };
+      for (const [app, names] of [
+        ["dispatch", ["SHARED_APP", "TENANT_CONFIG"]],
+        ["provisioner", ["SHARED_CONTROL"]],
+        ["scheduler", ["SHARED_TASKS", "TENANT_CONFIG"]],
+        ["provisioning", ["SHARED_SIGNUPS"]],
+      ] as const) {
+        it(`requires the private service entrypoints on ${app}`, () => {
+          const key = `oa-${p}-${app}`;
+          const settings = JSON.parse(NEXT[key] as string);
+          const bindings = settings.result.bindings;
+          if (app === "provisioning")
+            bindings.push({
+              name: "SHARED_NEW_SIGNUPS",
+              type: "plain_text",
+              text: env === "prod" ? "0" : "1",
+            });
+          if (app === "provisioner") {
+            if (env === "prod")
+              bindings.push({ name: "OPTOUT_ROOT_KEY", type: "secret_text" });
+            for (const [name, namespace_id] of Object.entries({
+              HOSTS,
+              BROKER_REGISTRY: REG,
+              DIRECTORY_REGISTRY: DIRREG,
+            })) {
+              bindings.push({ name, type: "kv_namespace", namespace_id });
+            }
           }
-        }
-        for (const name of names) {
-          const [worker, entrypoint] = config[name];
-          bindings.push({
-            name,
-            type: "service",
-            service: `oa-s-${worker}`,
-            entrypoint,
-          });
-        }
-        const deploy = () =>
-          setup({ exists, next: { [key]: JSON.stringify(settings) } }).run(
-            app,
-            stage,
-            "staging",
-          );
-        const ok = deploy();
-        expect(ok.code, ok.err).toBe(0);
-        bindings.at(-1).entrypoint = "WrongEntrypoint";
-        const bad = deploy();
-        expect(bad.code).not.toBe(0);
-        expect(bad.err).toContain(`wrong staging ${names.at(-1)} binding`);
-      });
-    }
-  });
+          for (const name of names) {
+            const [worker, entrypoint] = config[name];
+            bindings.push({
+              name,
+              type: "service",
+              service: `oa-${p}-${worker}`,
+              entrypoint,
+            });
+          }
+          const deploy = () =>
+            setup({ exists, next: { [key]: JSON.stringify(settings) } }).run(
+              app,
+              stage,
+              env,
+            );
+          const ok = deploy();
+          expect(ok.code, ok.err).toBe(0);
+          bindings.at(-1).entrypoint = "WrongEntrypoint";
+          const bad = deploy();
+          expect(bad.code).not.toBe(0);
+          expect(bad.err).toContain(`wrong ${env} ${names.at(-1)} binding`);
+        });
+      }
+    },
+  );
   // Each script run spawns dozens of stub processes (about 0.5 s on an idle
   // machine, several times that under load). So each case below is its own
   // test, bounded by its own one or two runs rather than by the case count

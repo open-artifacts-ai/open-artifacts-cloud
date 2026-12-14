@@ -171,7 +171,7 @@
     },
     "prod": {
       "name": "oa-p-scheduler",
-      "main": "src/index.ts",
+      "main": "src/worker.ts",
       "workers_dev": false,
       "preview_urls": false,
       "vars": {
@@ -212,6 +212,16 @@
       // billing gate and the */2 billing health check and the trial reminders
       // run. oa-p-billing must be deployed first (the billing target).
       "services": [
+        {
+          "binding": "SHARED_TASKS",
+          "service": "oa-p-shared-app",
+          "entrypoint": "SharedTasks"
+        },
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-p-provisioner",
+          "entrypoint": "TenantConfigService"
+        },
         { "binding": "AUTH_BROKER", "service": "oa-p-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-p-directory-broker" },
         { "binding": "BILLING", "service": "oa-p-billing" },

@@ -82,28 +82,44 @@ describe("R4 topology selection", () => {
       ),
     ).toEqual({ topology: "shared", version: null });
   });
-  it("retains dedicated release pins and refuses a production opt-in", async () => {
-    for (const prod of [true, false]) {
-      const start = vi.fn();
-      const e = fakeEnv({
-        OA_ENV: prod ? "prod" : "staging",
-        SHARED_NEW_SIGNUPS: "1",
-        SHARED_SIGNUPS: { start },
-      });
+  it.each([
+    ["0", ADMIN_P, false],
+    ["invalid", ADMIN_P, false],
+    ["admin", ADMIN_P, true],
+    ["admin", WRITE, true],
+    ["1", ADMIN_P, true],
+  ] as const)("prod switch %s for %s", async (mode, principal, shared) => {
+    const start = vi.fn();
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SHARED_NEW_SIGNUPS: mode,
+      SHARED_SIGNUPS: { start },
+    });
+    const { sendWelcome: _welcome, ...body } = leo();
+    const r = await call(e, principal, "R4", { body });
+    expect(r.status).toBe(202);
+    expect(start).toHaveBeenCalledTimes(shared ? 1 : 0);
+    expect(e.provisionInstall.created).toHaveLength(shared ? 0 : 1);
+    expect(
+      await row(
+        "SELECT topology FROM signups WHERE signup_id=?",
+        r.body.job.id,
+      ),
+    ).toEqual({ topology: shared ? "shared" : "dedicated" });
+  });
+
+  it.each(["admin", "1"])(
+    "keeps pinned creates dedicated in %s mode",
+    async (mode) => {
+      const e = fakeEnv({ OA_ENV: "prod", SHARED_NEW_SIGNUPS: mode });
       const r = await call(e, ADMIN_P, "R4", {
-        body: leo(prod ? { slug: "prod-only" } : { version: "1.42.0" }),
+        body: leo({ version: "1.42.0" }),
       });
       expect(r.status).toBe(202);
-      expect(start).not.toHaveBeenCalled();
       expect(e.provisionInstall.created).toHaveLength(1);
-      expect(
-        await row(
-          "SELECT topology FROM signups WHERE signup_id=?",
-          r.body.job.id,
-        ),
-      ).toEqual({ topology: "dedicated" });
-    }
-  });
+    },
+  );
+
   it("rejects missing shared capability before committing a signup", async () => {
     const e = fakeEnv({ SHARED_NEW_SIGNUPS: "1" });
     expect((await call(e, ADMIN_P, "R4", { body: leo() })).code).toBe(
@@ -664,7 +680,7 @@ describe("R4 create by a token and by OIDC", () => {
   });
 
   it("OIDC: rl- slug, testHooks true, @STAGING_TEST_DOMAIN owner; TEST_DOMAIN in vars", async () => {
-    const e = fakeEnv();
+    const e = fakeEnv({ SHARED_NEW_SIGNUPS: "1" });
     const body = {
       requestId: requestId(),
       slug: "rl-x1",
@@ -702,6 +718,23 @@ describe("R4 self-serve policy (4.2 order)", () => {
     ...o,
   });
   const u = (sub = "u1") => ({ ...userP(sub), hd: "acme.test" });
+
+  it.each(["admin", "1"])(
+    "selects shared self-serve only in full mode (%s)",
+    async (mode) => {
+      const start = vi.fn();
+      const e = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        SHARED_NEW_SIGNUPS: mode,
+        SHARED_SIGNUPS: { start },
+      });
+      const r = await call(e, u(), "R4", { body: ss() });
+      expect(r.status).toBe(202);
+      expect(start).toHaveBeenCalledTimes(mode === "1" ? 1 : 0);
+      expect(e.queued).toHaveLength(mode === "1" ? 0 : 1);
+    },
+  );
 
   it("forbidden fields first (403), before signups_closed", async () => {
     const e = fakeEnv();
