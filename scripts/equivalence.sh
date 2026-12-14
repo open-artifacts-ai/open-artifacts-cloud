@@ -63,6 +63,10 @@ ALLOW=(
   scripts/ci/tag-ci-green.test.ts
   scripts/ops/deploy-waves.sh
   scripts/ops/deploy-waves.test.ts
+  # Staging's private App release wrapper, test and runbook (cloud #910).
+  scripts/ops/deploy-shared-app.sh
+  scripts/ops/deploy-shared-app.test.ts
+  docs/ops/shared-runtime.md
   .github/workflows/pin-bump.yml
   .github/workflows/pin-land.yml
   scripts/ci/bus-pin-build.ts
