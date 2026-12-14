@@ -13,7 +13,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const serve = (i: InstallDetail) =>
   use(http.get(`*/api/v1/installs/${i.id}`, () => json(i)));
-const open = async (i: InstallDetail) => {
+const open = async (i: InstallDetail & { topology?: "shared" }) => {
   serve(i);
   const view = renderApp(`/installs/${i.id}`);
   await screen.findByRole("heading", { name: i.slug });
@@ -32,6 +32,17 @@ const EXPECTED: Record<InstallState, string[]> = {
   deleted: [],
   failed: ["Retry", "Purge"],
 };
+
+it.each(["active", "suspended"] as const)(
+  "shared %s installs keep lifecycle controls and omit per-script releases",
+  async (state) => {
+    await open({ ...installsByState[state], topology: "shared" });
+    expect(buttons()).toEqual([
+      state === "active" ? "Pause" : "Resume",
+      "Delete",
+    ]);
+  },
+);
 
 for (const [state, want] of Object.entries(EXPECTED) as [
   InstallState,

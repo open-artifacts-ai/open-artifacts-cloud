@@ -2382,12 +2382,12 @@ describe("the rotated hook key is live before use (#1002)", () => {
       (l) =>
         l.method === "PUT" && l.path.endsWith("/secrets") && l.status === 200,
     ).length;
-  const sleeps = () => {
+  const recordProbeIntervals = () => {
     const got: number[] = [];
-    const sleep = w.ctx.io.sleep;
+    const advance = w.ctx.io.sleep;
     w.ctx.io.sleep = async (ms: number) => {
       got.push(ms);
-      return sleep(ms);
+      return advance(ms);
     };
     return got;
   };
@@ -2397,7 +2397,7 @@ describe("the rotated hook key is live before use (#1002)", () => {
     const { probes, seen } = stubInstall(s.installId, undefined, {
       staleProbes: 3,
     });
-    const waits = sleeps();
+    const waits = recordProbeIntervals();
     const puts = keyPuts();
     const r = await manage("redline_creds", s.installId, {
       actor: "oidc",
@@ -2447,7 +2447,7 @@ describe("the rotated hook key is live before use (#1002)", () => {
     const { probes, seen } = stubInstall(s.installId, undefined, {
       staleProbes: 999,
     });
-    const waits = sleeps();
+    const waits = recordProbeIntervals();
     const puts = keyPuts();
     const r = await manage("redline_creds", s.installId, {
       actor: "oidc",

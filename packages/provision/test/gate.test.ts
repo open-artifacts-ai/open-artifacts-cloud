@@ -599,7 +599,6 @@ describe("releaseCatalog (2.6 releases())", () => {
       (_, i) => [`0.${30 + i}.0`, "release"] as [string, "release"],
     );
     const { b, release } = await bucket(seed);
-    b.delayMs = 2;
     const cat = await releaseCatalog({
       release,
       env: "staging",

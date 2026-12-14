@@ -8,7 +8,7 @@
 // preceded by a listing by name, so a lost reply is adopted rather than
 // duplicated. The secret is never returned,
 // printed or put in an error.
-import { type Cf, CfError, type TurnstileWidget } from "./cf.js";
+import { type Cf, CfError, retryBackoff, type TurnstileWidget } from "./cf.js";
 import {
   assertOwnResource,
   type Env,
@@ -42,8 +42,7 @@ export async function turnstileInit(o: {
   sleep?: (ms: number) => Promise<void>;
 }): Promise<{ created: boolean; stored: boolean }> {
   const { cf, env, store } = o;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = o.sleep ?? retryBackoff;
   if (env !== "staging" && env !== "prod") throw new ForeignResource("", env);
   const name = platformNames(env).turnstile;
   const domain = HOSTED_DOMAINS[env].app;

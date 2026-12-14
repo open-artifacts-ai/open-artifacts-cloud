@@ -184,7 +184,7 @@ describe("the */2 revoke tick", () => {
     expect(REVOKE_JOB).toBe("oa:directory-disconnect");
     expect(REVOKE_MAX_ATTEMPTS).toBe(5);
     expect(REVOKE_SQL).toBe(
-      "SELECT id, version, app_host FROM installs WHERE state='deleting' AND directory_revoke='pending' LIMIT 10",
+      "SELECT id, version, app_host FROM installs WHERE topology='dedicated' AND state='deleting' AND directory_revoke='pending' LIMIT 10",
     );
   });
 
@@ -646,12 +646,17 @@ describe("H-DV review fixes", () => {
     await seed(Array.from({ length: 10 }, (_, i) => ({ id: idOf(i) })));
     let inFlight = 0;
     let max = 0;
+    let release!: () => void;
+    const allStarted = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const f = fakes(
       () => "ok",
       async () => {
         inFlight++;
         max = Math.max(max, inFlight);
-        await new Promise((r) => setTimeout(r, 5));
+        if (inFlight === REVOKE_CONCURRENCY) release();
+        await allStarted;
         inFlight--;
       },
     );

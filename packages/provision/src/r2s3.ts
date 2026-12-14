@@ -6,9 +6,15 @@
 // ID and Secret Access Key, injected by the caller and never read here.
 // Errors carry method, bucket, key, status and the S3 error code only: never
 // a header, a body or a credential.
+
 import { createHash } from "node:crypto";
 import { AwsV4Signer } from "aws4fetch";
-import { CfError, type R2PutCondition, readCapped } from "./cf.js";
+import {
+  CfError,
+  type R2PutCondition,
+  readCapped,
+  retryBackoff,
+} from "./cf.js";
 import { assertOwnResource, type Env, platformNames } from "./names.js";
 
 const TRIES = 3;
@@ -115,8 +121,7 @@ export function r2S3Client(o: {
   assertOwnResource(bucket, env);
   const origin = r2S3Origin(o.accountId);
   const f = o.fetch ?? fetch;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = o.sleep ?? retryBackoff;
 
   const pathOf = (key: string) => {
     if (

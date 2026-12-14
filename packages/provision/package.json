@@ -37,6 +37,12 @@
       "workerd": "./src/versions.ts",
       "import": "./dist/versions.js",
       "default": "./dist/versions.js"
+    },
+    "./shared": {
+      "types": "./dist/shared.d.ts",
+      "workerd": "./src/shared.ts",
+      "import": "./dist/shared.js",
+      "default": "./dist/shared.js"
     }
   },
   "files": [

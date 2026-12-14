@@ -14,6 +14,7 @@ import {
 } from "@oa/provisioning-contract";
 import { waitFor } from "./barrier.ts";
 import { HOSTED_BUS_LIFTED } from "./bus-gate.ts";
+import { withinDeadline } from "./coordination.ts";
 import {
   InfraError,
   isNetworkError,
@@ -1132,18 +1133,12 @@ export function startChains(
     const p = probes.get(id);
     if (!p) return Promise.reject(new Error(`no probe ${id}`));
     const ms = bound(p);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        failed.add(id);
-        reject(
-          new ProbeFail(`${id}: no result within ${Math.round(ms / 1000)} s`),
-        );
-      }, ms);
+    return withinDeadline(runProbe(p, run, failed), ms, () => {
+      failed.add(id);
+      return new ProbeFail(
+        `${id}: no result within ${Math.round(ms / 1000)} s`,
+      );
     });
-    return Promise.race([runProbe(p, run, failed), late]).finally(() =>
-      clearTimeout(timer),
-    );
   };
   const sequence = (
     ids: readonly ProbeId[],

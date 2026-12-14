@@ -49,6 +49,7 @@
         "crons": ["41 * * * *"]
       },
       "vars": {
+        "SHARED_NEW_SIGNUPS": "1",
         "OA_ENV": "staging",
         "ADMIN_SESSION_TTL_HOURS": "168",
         "APP_DOMAIN": "open-artifacts-staging.app",
@@ -115,6 +116,11 @@
       // must be deployed first, and the deploy reads the binding back when the
       // tag declares it. Prod has no BILLING binding.
       "services": [
+        {
+          "binding": "SHARED_SIGNUPS",
+          "service": "oa-s-provisioner",
+          "entrypoint": "SharedSignups"
+        },
         {
           "binding": "PROVISIONER",
           "service": "oa-s-provisioner",

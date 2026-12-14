@@ -281,7 +281,9 @@ const retryKey = (id: string) => `${FLEET_RETRY_PREFIX}${id}`;
 const SYS = `'${SYSTEM_ACTOR.key}'`;
 // Every fleet upgrade: request ids `fleet-…` (no LIKE wildcard in the prefix).
 // `j` is the jobs alias.
-const FLEET_UP = `j.actor_key = ${SYS} AND j.kind = 'upgrade' AND j.request_id LIKE 'fleet-%'`;
+const DEDICATED =
+  "install_id NOT IN (SELECT id FROM installs WHERE topology = 'shared')";
+const FLEET_UP = `j.${DEDICATED} AND j.actor_key = ${SYS} AND j.kind = 'upgrade' AND j.request_id LIKE 'fleet-%'`;
 // A failure of the release: an operator's cancel, or the halt's own, is not.
 const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'`;
 // A forgiven failure (cloud #697): a first fleet attempt that ended 'internal'
@@ -307,13 +309,13 @@ const FORGIVEN = (a: string, canary: string) =>
 // version, or having halted one, with no try spent.
 const ON_TRY = `(EXISTS (SELECT 1 FROM platform_state v WHERE v.key GLOB '${FLEET_HALT_PREFIX}' || version || ':*' OR v.key GLOB '${FLEET_HALT_PREFIX}*:' || install_id)
   AND NOT EXISTS (SELECT 1 FROM platform_state t WHERE t.key = '${FLEET_RETRY_PREFIX}' || install_id))`;
-const ELIGIBLE = `state = 'active' AND install_state = 'active' AND active_job_id IS NULL AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
+const ELIGIBLE = `${DEDICATED} AND state = 'active' AND install_state = 'active' AND active_job_id IS NULL AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
 // The installs a finished rollout waits for (cloud #264): ELIGIBLE, busy or
 // not. A busy one can't be started now, but it is not upgraded either: it
 // keeps fleet_done unwritten until it is on the target and idle.
-const WAITED = `state = 'active' AND install_state = 'active' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
+const WAITED = `${DEDICATED} AND state = 'active' AND install_state = 'active' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
 const UNFINISHED = `SELECT version, active_job_id FROM install_status WHERE ${WAITED} AND install_id <> ?2 AND (version <> ?1 OR active_job_id IS NOT NULL)`;
-const CANARY = `SELECT install_id, version, app_host, state, install_state, serving_mode, active_job_id, test_hooks, health FROM install_status WHERE install_id = ?1`;
+const CANARY = `SELECT install_id, version, app_host, state, install_state, serving_mode, active_job_id, test_hooks, health FROM install_status WHERE ${DEDICATED} AND install_id = ?1`;
 // The canary's latest upgrade to ?2, any actor.
 const CANARY_JOB = `SELECT status, error_code FROM jobs WHERE install_id = ?1 AND kind = 'upgrade' AND json_extract(args, '$.to') = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`;
 const BEHIND = `SELECT install_id, version, serving_mode, health FROM install_status WHERE ${ELIGIBLE} AND version <> ?1 AND install_id <> ?2 ORDER BY created_at, install_id`;
@@ -372,7 +374,7 @@ WHERE ${FLEET_UP} AND (j.status = 'done' OR (j.status = 'failed' AND j.error_cod
   AND NOT EXISTS (SELECT 1 FROM platform_state p WHERE p.key GLOB '${FLEET_HALT_PREFIX}' || ?1 || ':*')
 ORDER BY j.finished_at, j.install_id`;
 const LAGGING = `SELECT install_id FROM install_status
-WHERE state = 'active' AND serving_mode = 'serving' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND version <> ?1`;
+WHERE ${DEDICATED} AND state = 'active' AND serving_mode = 'serving' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND version <> ?1`;
 // The insert's own checks, in the same statement, so nothing can change
 // between them and the insert. ?9 is `from`; ?10, the args, holds the version.
 const STILL_ON = `EXISTS (SELECT 1 FROM install_status WHERE install_id = ?3 AND ${ELIGIBLE} AND version = ?9)`;

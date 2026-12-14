@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { retryBackoff } from "@oa/provision";
 import {
   CONTENT_POLICY,
   type Policy,
@@ -1600,7 +1601,7 @@ async function entry(
       throw new InfraError(
         `${side.t.name}: ${path} did not list the throwaway within ${Math.round(o.ms / 1000)}s`,
       );
-    await new Promise((res) => setTimeout(res, pollMs));
+    await retryBackoff(pollMs);
   }
 }
 
@@ -1667,7 +1668,7 @@ export async function settle(
       throw new InfraError(
         `${t.name}: the throwaway's versions were not text-indexed within ${Math.round(ms / 1000)}s`,
       );
-    await new Promise((r) => setTimeout(r, pollMs));
+    await retryBackoff(pollMs);
   }
 }
 

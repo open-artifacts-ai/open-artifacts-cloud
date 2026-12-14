@@ -82,6 +82,7 @@ import {
   type StatusRow,
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
+import { purgeShared, setSharedMode } from "./shared.js";
 import {
   argsOf,
   doneAuditStatement,
@@ -99,7 +100,6 @@ import {
   RUNTIME_IO,
   type WorkflowEnv,
 } from "./workflow.js";
-
 export type ManageEnv = WorkflowEnv;
 type ManageKind = Exclude<JobKind, "create" | "retry">;
 const KINDS: readonly ManageKind[] = [
@@ -119,6 +119,7 @@ const KINDS: readonly ManageKind[] = [
 
 /** The rechecked job: its kind, install and args (never an email). */
 export type ManageJob = {
+  shared?: true;
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -345,9 +346,11 @@ async function operate(
       break;
     case "suspend":
       await s("pause", LEASED_STEP, async () => {
-        await (await p(job)).pause(job.installId, "paused", {
-          kind: "suspend",
-        });
+        if (job.shared) await setSharedMode(ctx, job.installId, "paused");
+        else
+          await (await p(job)).pause(job.installId, "paused", {
+            kind: "suspend",
+          });
         await transient(modeStatement(ctx, job.installId, "paused").run());
         // #1182: then the sockets opened before the pause; never throws.
         const { outcome: closeSockets, attempts } =
@@ -402,14 +405,22 @@ async function operate(
           throw new Error(
             `resume: the install's bus suspend marker was not cleared (${clear.outcome} after ${clear.attempts} attempts)`,
           );
-        await (await p(job)).unpause(job.installId, { kind: "resume" });
+        if (job.shared) await setSharedMode(ctx, job.installId, "serving");
+        else await (await p(job)).unpause(job.installId, { kind: "resume" });
         await transient(modeStatement(ctx, job.installId, "serving").run());
         return { mode: "serving" };
       });
       break;
     case "delete":
       await s("close", LEASED_STEP, async () => {
-        await (await p(job)).pause(job.installId, "closed", { kind: "delete" });
+        if (job.shared) {
+          await setSharedMode(ctx, job.installId, "closed");
+          const close = await closeInstallSocketsCounted(ctx, job.installId);
+          if (close.outcome !== "ok") throw new Error("shared close failed");
+        } else
+          await (await p(job)).pause(job.installId, "closed", {
+            kind: "delete",
+          });
         await transient(modeStatement(ctx, job.installId, "closed").run());
         return { mode: "closed" };
       });
@@ -435,32 +446,58 @@ async function operate(
         ),
       );
       await s("reopen", LEASED_STEP, async () => {
-        const w = await p(job);
         const mode = job.suspended ? "paused" : "serving";
-        if (mode === "paused")
-          await w.pause(job.installId, "paused", { kind: "restore" });
-        else await w.unpause(job.installId, { kind: "restore" });
+        if (job.shared) {
+          if (
+            mode === "serving" &&
+            (await clearInstallSuspendMarker(ctx, job.installId)).outcome !==
+              "ok"
+          )
+            throw new Error("shared resume failed");
+          await setSharedMode(ctx, job.installId, mode);
+        } else {
+          const w = await p(job);
+          if (mode === "paused")
+            await w.pause(job.installId, "paused", { kind: "restore" });
+          else await w.unpause(job.installId, { kind: "restore" });
+        }
         await transient(modeStatement(ctx, job.installId, mode).run());
         return { mode };
       });
       break;
     case "purge":
+      if (job.shared) {
+        // Checkpoint each bounded page. A large workspace must not consume
+        // the transient retry budget just because it has more data.
+        for (let page = 0; ; page++) {
+          const finished = await jobStep(
+            ctx,
+            step,
+            jobId,
+            `shared_purge_${page}`,
+            PURGE_STEP,
+            () => purgeShared(ctx, job.installId, job.skipDirectoryRevoke),
+            page === 0 ? "unroute" : "teardown",
+          );
+          if (finished) break;
+        }
+      }
       await s("unroute", PURGE_STEP, async () => {
-        const w = await p(job);
-        await w.delete(job.installId, job.installId, {
-          ...(job.skipDirectoryRevoke
-            ? { skipDirectoryRevoke: job.skipDirectoryRevoke }
-            : {}),
-          // A settled revoke goes straight on to teardown.
-          onPoll: (p) =>
-            markStep(
-              ctx,
-              jobId,
-              p.state === "done" || p.state === "skipped"
-                ? "teardown"
-                : "revoke_directory",
-            ),
-        });
+        if (!job.shared)
+          await (await p(job)).delete(job.installId, job.installId, {
+            ...(job.skipDirectoryRevoke
+              ? { skipDirectoryRevoke: job.skipDirectoryRevoke }
+              : {}),
+            // A settled revoke goes straight on to teardown.
+            onPoll: (p) =>
+              markStep(
+                ctx,
+                jobId,
+                p.state === "done" || p.state === "skipped"
+                  ? "teardown"
+                  : "revoke_directory",
+              ),
+          });
         await markStep(ctx, jobId, "teardown");
         await transient(modeStatement(ctx, job.installId, "unmapped").run());
         await dropMemberIndex(ctx, job.installId);
@@ -518,6 +555,7 @@ async function operate(
     (job.kind === "upgrade" ||
       job.kind === "rollback" ||
       (job.kind === "update" && job.oauth?.op === "set")) &&
+    !job.shared &&
     (await leftKeyOpen(ctx, job.installId))
   )
     await jobStep(
@@ -835,7 +873,14 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   if (job.actor_kind === "user" && st.source !== "self-serve")
     throw refused("a user acts only on a self-serve install");
   await checkKind(ctx, job, kind, st);
+  if (
+    row?.topology === "shared" &&
+    (env !== "staging" ||
+      ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind))
+  )
+    throw refused("shared installs use the App release");
   const out: ManageJob = {
+    ...(row?.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,
     installId: job.install_id,
@@ -988,6 +1033,12 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         throw refused("update needs an OAuth grant");
       const oauth = parseOAuthOp(args);
       if (!oauth) throw refused("the update args do not parse");
+      if (
+        out.shared &&
+        (oauth.op !== "set" ||
+          (oauth.mode !== undefined && oauth.mode !== "d1"))
+      )
+        throw refused("shared OAuth is always on d1");
       // open-artifacts#2641: DOCS_PREVIEW is staging only, either value.
       if (
         oauth.op === "set" &&

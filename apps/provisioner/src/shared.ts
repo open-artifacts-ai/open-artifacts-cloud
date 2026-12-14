@@ -1,0 +1,441 @@
+import {
+  BROKER_GOOGLE_CLIENT_ID,
+  brokerOrigin,
+  canonicalJson,
+  codesOn,
+  googleNewlyEnabled,
+  HOSTED_DEFAULT_VARS,
+  HOSTED_DOMAINS,
+  type HostsMode,
+  hosts,
+  hostsValue,
+  isReleaseVersion,
+  newBrokerKey,
+  newSecret,
+  PURGED_EMAIL,
+  parseBusSlugs,
+  parseHostsValue,
+  registryDomains,
+  registryEntry,
+  registryKey,
+  validateHostedVars,
+  withDefaultVars,
+} from "@oa/provision";
+import { deriveMemberHashKey } from "@oa/provision/member-hash";
+import { type TenantConfig, workspaceId } from "@oa/provision/shared";
+import { parseTier, TIER_FEATURES } from "@oa/shared";
+import { cfFor, type OpsCtx, storedVars } from "./ops.js";
+import { deriveOptoutHashKey } from "./optout-key.js";
+import { type SealedWorkspace, seal, workspace } from "./tenant-config.js";
+import { cachedTurnstilePair } from "./turnstile.js";
+import type { CreateJob } from "./workflow.js";
+
+const unavailable = () => new Error("Shared workspace unavailable");
+const domains = HOSTED_DOMAINS.staging;
+
+function bindings({ env }: OpsCtx) {
+  const { HOSTS, BROKER_REGISTRY, DIRECTORY_REGISTRY, SHARED_CONTROL } = env;
+  if (
+    env.OA_ENV !== "staging" ||
+    !HOSTS ||
+    !BROKER_REGISTRY ||
+    !DIRECTORY_REGISTRY ||
+    !SHARED_CONTROL
+  )
+    throw unavailable();
+  return { HOSTS, BROKER_REGISTRY, DIRECTORY_REGISTRY, SHARED_CONTROL };
+}
+
+type Settings = Record<string, string>;
+
+// Derive the same hosted policy as the dedicated renderer. No caller-supplied
+// binding, signing key, origin or feature list can override this allowlist.
+async function render(
+  ctx: OpsCtx,
+  slug: string,
+  settings: Settings,
+  identity: Settings,
+): Promise<Settings> {
+  const { env } = ctx;
+  try {
+    const member = validateHostedVars(settings);
+    if (member && !settings.AUTH_PROVIDERS?.split(",").includes("google"))
+      throw unavailable();
+  } catch {
+    // Invalid settings must never reach Worker logs.
+    throw unavailable();
+  }
+  const tier = parseTier(settings.TIER);
+  const root = env.OPTOUT_ROOT_KEY;
+  if (
+    !tier ||
+    !root ||
+    env.OA_ENV !== "staging" ||
+    settings.FEATURES !== undefined ||
+    settings.TEST_DOMAIN !== undefined ||
+    settings.OAUTH_STORE !== "d1"
+  )
+    throw unavailable();
+  const bus =
+    (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
+    parseBusSlugs(env.STAGING_BUS_SLUGS).includes(slug);
+  const vars: Settings = {
+    ...HOSTED_DEFAULT_VARS.staging,
+    ...identity,
+    PLAN: "paid",
+    TIER: tier,
+    EMAIL_FROM: `noreply@mail.${domains.app}`,
+    FEATURES: [
+      ...new Set([
+        ...TIER_FEATURES[tier],
+        "spaces",
+        "usage_off",
+        "page_chat",
+        ...(bus ? ["bus"] : []),
+      ]),
+    ].join(","),
+    AUTH_DOMAIN_JOIN: "invite",
+    AUTH_BROKER_URL: `https://auth.${domains.app}`,
+  };
+  for (const k of [
+    "AUTH_DOMAINS",
+    "AUTH_PROVIDERS",
+    "AUTH_DOMAIN_JOIN",
+    "AUTH_DOMAIN_JOIN_SOURCE",
+    "SITE_HOSTS",
+    "DOCS_PREVIEW",
+    ...Object.keys(HOSTED_DEFAULT_VARS.staging),
+  ]) {
+    if (settings[k] !== undefined) vars[k] = settings[k];
+  }
+  if (settings.EMAIL_CODE_DOMAIN === "on") vars.EMAIL_CODE_DOMAIN = "on";
+  if (registryDomains(vars.AUTH_DOMAINS).length) {
+    vars.DIRECTORY_BROKER_URL = `https://directory.${domains.app}`;
+    vars.DIRECTORY_TOKEN_KEY ??= newSecret();
+  }
+  if (BROKER_GOOGLE_CLIENT_ID.staging)
+    vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID.staging;
+  if (codesOn(vars)) {
+    const pair = await cachedTurnstilePair(
+      { accountId: env.ACCOUNT_ID, env: "staging" },
+      ctx.io.now(),
+      () => cfFor(ctx),
+    );
+    vars.TURNSTILE_SITE_KEY = pair.sitekey;
+    vars.TURNSTILE_SECRET = pair.secret;
+  }
+  if (env.OPTOUT_LIST === "1") {
+    vars.OPTOUT_HASH_KEY = await deriveOptoutHashKey(root);
+    vars.OPTOUT_PLATFORM = "on";
+    vars.OPTOUT_UNSUBSCRIBE_URL = `https://signup.${domains.app}/unsubscribe`;
+  }
+  if (env.MEMBER_INDEX === "1")
+    vars.MEMBER_HASH_KEY = await deriveMemberHashKey(root);
+  if (env.POSTHOG_KEY) {
+    vars.POSTHOG_KEY = env.POSTHOG_KEY;
+    if (env.POSTHOG_HOST) vars.POSTHOG_HOST = env.POSTHOG_HOST;
+  }
+  if (env.QUONFIG_SDK_KEY?.trim()) {
+    vars.QUONFIG_SDK_KEY = env.QUONFIG_SDK_KEY.trim();
+    vars.QUONFIG_ENV = "staging";
+  }
+  return vars;
+}
+
+function hostnames({ vars }: TenantConfig) {
+  return new Set([
+    vars.APP_HOST as string,
+    vars.CONTENT_HOST as string,
+    ...(vars.SITE_HOSTS ?? "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+  ]);
+}
+
+async function ownedHosts(ctx: OpsCtx, tenant: TenantConfig) {
+  const { results } = await ctx.env.PLATFORM_DB.prepare(
+    "SELECT host FROM hosts WHERE install_id=?",
+  )
+    .bind(tenant.installId)
+    .all<{ host: string }>();
+  const wanted = hostnames(tenant);
+  // A setting alone can never claim another workspace's host.
+  for (const name of wanted)
+    if (!results.some((h) => h.host === name)) throw unavailable();
+  return { wanted, results };
+}
+
+async function publish(ctx: OpsCtx, data: SealedWorkspace, mode: HostsMode) {
+  const b = bindings(ctx);
+  const { installId: id, vars } = data.tenant;
+  const entry = registryEntry({
+    installId: id,
+    origin: brokerOrigin(vars.APP_HOST as string),
+    domains: registryDomains(vars.AUTH_DOMAINS),
+    keys: [data.broker],
+    disabled: mode !== "serving",
+  });
+  const key = registryKey(id);
+  const value = hostsValue(id, mode, "shared");
+  const owned = await ownedHosts(ctx, data.tenant);
+  const put = async (ns: KVNamespace, k: string, v: string) => {
+    const prior = await ns.get(k);
+    if (prior === v) return;
+    if (
+      ns === b.HOSTS &&
+      prior !== null &&
+      parseHostsValue(prior)?.installId !== id
+    )
+      throw unavailable();
+    await ns.put(k, v);
+  };
+  await Promise.all([
+    put(b.BROKER_REGISTRY, key, JSON.stringify(entry)),
+    // The directory broker must still accept disconnects during teardown.
+    put(
+      b.DIRECTORY_REGISTRY,
+      key,
+      JSON.stringify(registryEntry({ ...entry, disabled: false })),
+    ),
+    ...owned.results.map(async ({ host }) => {
+      if (owned.wanted.has(host)) await put(b.HOSTS, host, value);
+      else if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
+        await b.HOSTS.delete(host);
+    }),
+  ]);
+}
+
+export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
+  const id = job.installId;
+  if (!job.shared || !workspaceId(id) || !owner) throw unavailable();
+  const db = ctx.env.PLATFORM_DB;
+  const { appHost, contentHost } = hosts(job.slug, domains);
+  const settings = withDefaultVars(
+    { ...job.vars, OAUTH_STORE: "d1" },
+    HOSTED_DEFAULT_VARS.staging,
+  );
+  const { kid, pkcs8, x } = newBrokerKey();
+  const [version, vars] = await Promise.all([
+    bindings(ctx).SHARED_CONTROL.version(),
+    render(ctx, job.slug, settings, {
+      APP_HOST: appHost,
+      CONTENT_HOST: contentHost,
+      OWNER_EMAIL: owner,
+      SESSION_SECRET: newSecret(),
+      CONTENT_SIGNING_KEY: newSecret(),
+      INSTALL_OPTOUT_KEY: newSecret(),
+      BROKER_SIGNING_KEY: pkcs8,
+    }),
+  ]);
+  if (!isReleaseVersion(version)) throw unavailable();
+  const raw = canonicalJson(settings);
+  const sealed = await seal(ctx.env, {
+    tenant: { installId: id, vars },
+    settings: raw,
+    broker: { kid, x },
+  });
+  const now = ctx.io.now();
+  // Negative, eight-aligned blocks never consume dedicated rate limiter IDs.
+  // A single atomic insert wins concurrent starts. A retry reopens the winner
+  // (including its original keys) and finishes publishing the same values.
+  const belongs =
+    "id=?1 AND topology='shared' AND inputs_hash=?2 AND state='creating'";
+  await db.batch([
+    db
+      .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology)
+      SELECT ?1,?3,?4,?5,?6,?7,min(0,coalesce((SELECT min(rl_ns) FROM installs),0))-8,?2,?8,'creating',?9,?9,?10,'shared'
+      WHERE EXISTS (SELECT 1 FROM signups WHERE signup_id=?2 AND install_id=?1 AND job_id=?11 AND status='creating' AND topology='shared')
+      ON CONFLICT(id) DO NOTHING`)
+      .bind(
+        id,
+        job.signupId,
+        job.slug,
+        appHost,
+        contentHost,
+        owner,
+        version,
+        kid,
+        now,
+        raw,
+        job.jobId,
+      ),
+    ...[appHost, contentHost].map((host) =>
+      db
+        .prepare(`INSERT INTO hosts(host,install_id) SELECT ?3,id FROM installs WHERE ${belongs}
+      ON CONFLICT(host) DO NOTHING`)
+        .bind(id, job.signupId, host),
+    ),
+    db
+      .prepare(`INSERT INTO shared_workspaces(install_id,sealed) SELECT id,?3 FROM installs WHERE ${belongs}
+      ON CONFLICT(install_id) DO NOTHING`)
+      .bind(id, job.signupId, sealed),
+  ]);
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (
+    row.state !== "creating" ||
+    row.inputs_hash !== job.signupId ||
+    row.app_host !== appHost ||
+    data.settings !== raw ||
+    data.tenant.vars.OWNER_EMAIL !== owner
+  )
+    throw unavailable();
+  await publish(ctx, data, "serving");
+  return appHost;
+}
+
+export async function setSharedMode(ctx: OpsCtx, id: string, mode: HostsMode) {
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (row.state !== "active") throw unavailable();
+  if (mode !== "serving") {
+    // Close the primary-read gate before the eventually consistent KV writes.
+    await ctx.env.PLATFORM_DB.prepare(
+      "UPDATE install_lifecycle SET serving_mode=? WHERE install_id=?",
+    )
+      .bind(mode, id)
+      .run();
+  }
+  await publish(ctx, data, mode);
+}
+
+export async function refreshShared(
+  ctx: OpsCtx,
+  id: string,
+  settings: Settings,
+  loginChange?: string,
+) {
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (row.state !== "active") throw unavailable();
+  const identity: Settings = {};
+  for (const key of [
+    "APP_HOST",
+    "CONTENT_HOST",
+    "OWNER_EMAIL",
+    "SESSION_SECRET",
+    "CONTENT_SIGNING_KEY",
+    "INSTALL_OPTOUT_KEY",
+    "BROKER_SIGNING_KEY",
+  ]) {
+    const value = data.tenant.vars[key];
+    if (!value) throw unavailable();
+    identity[key] = value;
+  }
+  // Keep the key across edits, including removing and later restoring a domain.
+  if (data.tenant.vars.DIRECTORY_TOKEN_KEY)
+    identity.DIRECTORY_TOKEN_KEY = data.tenant.vars.DIRECTORY_TOKEN_KEY;
+  const slug = row.app_host.split(".")[0] as string;
+  const vars = await render(ctx, slug, settings, identity);
+  const next = {
+    tenant: { installId: id, vars },
+    broker: data.broker,
+    settings: canonicalJson(settings),
+  };
+  const b = bindings(ctx);
+  // Reject domain mismatches before rotating the stored settings or sessions.
+  await ownedHosts(ctx, next.tenant);
+  const sealed = await seal(ctx.env, next);
+  const db = ctx.env.PLATFORM_DB;
+  if (googleNewlyEnabled(storedVars(data.settings), settings))
+    await b.SHARED_CONTROL.cutSessions(id);
+  const version = await b.SHARED_CONTROL.version();
+  if (!isReleaseVersion(version)) throw unavailable();
+  const result = await db.batch([
+    db
+      .prepare(`UPDATE installs SET vars=?1, version=?2, updated_at=?3 WHERE id=?4 AND topology='shared' AND state='active' AND vars=?5
+       AND EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?4 AND sealed=?6 AND (?7 IS NULL OR login_change=?7))`)
+      .bind(
+        next.settings,
+        version,
+        ctx.io.now(),
+        id,
+        row.vars,
+        row.sealed,
+        loginChange ?? null,
+      ),
+    db
+      .prepare(
+        "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
+      )
+      .bind(sealed, id),
+  ]);
+  // D1 counts the installs.row_version trigger in meta.changes. Both
+  // predicates are unique and SQLite changes() excludes the trigger.
+  if (!result.every((r) => r.meta.changes > 0)) throw unavailable();
+  await publish(
+    ctx,
+    next,
+    row.deleted_at !== null
+      ? "closed"
+      : row.suspended_at !== null
+        ? "paused"
+        : "serving",
+  );
+  return { version };
+}
+
+export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
+  const b = bindings(ctx);
+  const db = ctx.env.PLATFORM_DB;
+  const current = await db
+    .prepare(
+      "SELECT state,directory_revoke FROM installs WHERE id=? AND topology='shared'",
+    )
+    .bind(id)
+    .first<{ state: string; directory_revoke: string | null }>();
+  if (!current) throw unavailable();
+  if (current.state === "deleted") return true;
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (
+    row.deleted_at === null &&
+    row.state !== "creating" &&
+    current.state !== "deleting"
+  )
+    throw unavailable();
+  await db
+    .prepare(
+      "UPDATE installs SET state='deleting' WHERE id=? AND topology='shared'",
+    )
+    .bind(id)
+    .run();
+  // Persist the successful disconnect before removing the broker entry.
+  // A later page (or a failed R2 operation) must not need a revoked key.
+  if (
+    current.directory_revoke !== "done" &&
+    current.directory_revoke !== "skipped"
+  ) {
+    if (!skip && data.tenant.vars.DIRECTORY_BROKER_URL)
+      await b.SHARED_CONTROL.run(
+        data.tenant,
+        "oa:directory-disconnect",
+        ctx.io.now(),
+      );
+    await db
+      .prepare(
+        "UPDATE installs SET directory_revoke=?,directory_revoked_at=? WHERE id=? AND topology='shared' AND state='deleting'",
+      )
+      .bind(skip ? "skipped" : "done", ctx.io.now(), id)
+      .run();
+  }
+  const owned = await db
+    .prepare("SELECT host FROM hosts WHERE install_id=?")
+    .bind(id)
+    .all<{ host: string }>();
+  for (const { host } of owned.results) {
+    if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
+      await b.HOSTS.delete(host);
+  }
+  if (!(await b.SHARED_CONTROL.purge(id))) return false;
+  await Promise.all([
+    b.BROKER_REGISTRY.delete(registryKey(id)),
+    b.DIRECTORY_REGISTRY.delete(registryKey(id)),
+  ]);
+  await db.batch([
+    db.prepare("DELETE FROM shared_workspaces WHERE install_id=?").bind(id),
+    db.prepare("DELETE FROM hosts WHERE install_id=?").bind(id),
+    db
+      .prepare(`UPDATE installs SET state='deleted',owner_email=?,vars=NULL,broker_kid=NULL,
+      updated_at=? WHERE id=? AND topology='shared'`)
+      .bind(PURGED_EMAIL, ctx.io.now(), id),
+  ]);
+  return true;
+}

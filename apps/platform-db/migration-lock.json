@@ -23,6 +23,7 @@
     "0019_install_contacts.sql": "0223ac62ab606f7d271f54449b2ad8bcde192c07ddf63d0d0d7d6ad86a725828",
     "0020_referral_invites.sql": "75c5dd504039b4534cdba045ce63194f34dd9ddadd61aa36ab2b9c7868c10f4f",
     "0021_member_index.sql": "ddd33a47d3ead57c244597fc79c933dde6341433a40b33d22a4f4a228af8e212",
-    "0022_sharing.sql": "7d151eb0463bd73b3e532e1fd02da0f5058e814f426135dd9a2b6bba7b528c5a"
+    "0022_sharing.sql": "7d151eb0463bd73b3e532e1fd02da0f5058e814f426135dd9a2b6bba7b528c5a",
+    "0023_shared_workspaces.sql": "d5dd30b3b4b8d3061651daee42c93d412d27658dd05de20efdc5f6330bfc4feb"
   }
 }

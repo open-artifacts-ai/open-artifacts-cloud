@@ -1,3 +1,4 @@
+import { retryBackoff } from "@oa/provision";
 import { HOSTED_BUS_LIFTED } from "./bus-gate.ts";
 import { type Held, holdSocket } from "./ws.ts";
 
@@ -60,7 +61,7 @@ export async function mintMachine(
   label: string,
   o: { wait?: (ms: number) => Promise<void>; polls?: number } = {},
 ): Promise<string> {
-  const wait = o.wait ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+  const wait = o.wait ?? retryBackoff;
   const dev = await s.fetch(`${s.app}/bus/device`, {
     method: "POST",
     headers: { "content-type": "application/json" },

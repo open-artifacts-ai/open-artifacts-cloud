@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   type BillingGateEnv,
   type BillingGateProps,
@@ -14,6 +15,13 @@ import {
   names,
   type Env as OaEnv,
 } from "@oa/provision/names";
+import {
+  configOf,
+  lookupTenant,
+  type TenantConfig,
+  type TenantLookup,
+  workspaceId,
+} from "@oa/provision/shared";
 import {
   compareVersions,
   isReleaseVersion,
@@ -89,6 +97,17 @@ export interface Env
     Partial<BillingGateEnv>,
     Partial<LoginGateEnv> {
   DISPATCHER: DispatchNamespace;
+  TENANT_CONFIG?: TenantLookup;
+  SHARED_TASKS?: {
+    run(
+      props: { TENANT: TenantConfig },
+      cron: string,
+      now: number,
+    ): Promise<void>;
+    version(): Promise<string>;
+    cutSessions(id: string): Promise<void>;
+    purge(id: string): Promise<boolean>;
+  };
   /** Platform D1 (installs metadata only; no customer data). */
   PLATFORM_DB: D1Database;
   OA_ENV: OaEnv;
@@ -170,20 +189,20 @@ const GOLDEN = 0.3819660112501051;
 
 // Keyset pages, so a large table is never one result set.
 const PAGE_SQL =
-  "SELECT id FROM installs WHERE state = 'active' AND id > ?1 ORDER BY id LIMIT ?2";
+  "SELECT id FROM installs WHERE topology = 'dedicated' AND state = 'active' AND id > ?1 ORDER BY id LIMIT ?2";
 
 // A job a suspended install mustn't run (#1155: directory sync reaches the
 // customer's Google): the same pages and recheck, minus suspended installs.
 // Suspension is install_lifecycle.suspended_at; installs.state stays active.
 const NOT_SUSPENDED =
   "NOT EXISTS (SELECT 1 FROM install_lifecycle l WHERE l.install_id = installs.id AND l.suspended_at IS NOT NULL)";
-const PAGE_SQL_UNSUSPENDED = `SELECT id FROM installs WHERE state = 'active' AND ${NOT_SUSPENDED} AND id > ?1 ORDER BY id LIMIT ?2`;
+const PAGE_SQL_UNSUSPENDED = `SELECT id FROM installs WHERE topology = 'dedicated' AND state = 'active' AND ${NOT_SUSPENDED} AND id > ?1 ORDER BY id LIMIT ?2`;
 
 // Right before each call: still active, and no live lifecycle lease
 // (provision holds one through upgrade, rollback and delete). Its app_host
 // is the billing gate's appHost (the installs row, never a request).
 const RECHECK_SQL =
-  "SELECT 1 AS ok, app_host FROM installs WHERE id = ?1 AND state = 'active' AND (lease_until IS NULL OR lease_until <= ?2)";
+  "SELECT 1 AS ok, app_host FROM installs WHERE id = ?1 AND topology = 'dedicated' AND state = 'active' AND (lease_until IS NULL OR lease_until <= ?2)";
 const RECHECK_SQL_UNSUSPENDED = `${RECHECK_SQL} AND ${NOT_SUSPENDED}`;
 
 /**
@@ -582,7 +601,7 @@ export const REVOKE_JOB = "oa:directory-disconnect";
 export const REVOKE_MAX_ATTEMPTS = 5;
 /** One query, on the partial index installs_revoke_pending (0005). */
 export const REVOKE_SQL =
-  "SELECT id, version, app_host FROM installs WHERE state='deleting' AND directory_revoke='pending' LIMIT 10";
+  "SELECT id, version, app_host FROM installs WHERE topology='dedicated' AND state='deleting' AND directory_revoke='pending' LIMIT 10";
 // The only writes: the three revoke columns, on rows still deleting whose
 // revoke is still pending (L2: a late result never overwrites an operator's
 // skip, and never bumps row_version under a teardown).
@@ -817,6 +836,114 @@ export async function purgeOwnerEmails(
   return n;
 }
 
+function tasks(env: Env) {
+  if (env.OA_ENV !== "staging" || !env.SHARED_TASKS)
+    throw new Error("Shared tasks unavailable");
+  return env.SHARED_TASKS;
+}
+
+function sharedRun(
+  env: Env,
+  gates: GateExports,
+  tenant: TenantConfig,
+  cron: string,
+  now: number,
+) {
+  const id = tenant.installId;
+  const props = withGates(gates, id, tenant.vars.APP_HOST, env)?.props;
+  return tasks(env).run({ ...props, TENANT: configOf(tenant, id) }, cron, now);
+}
+
+// Only the provisioner binds this entrypoint. Lifecycle jobs require broker
+// gates even while the normal config endpoint refuses suspended workspaces.
+export class SharedControl extends WorkerEntrypoint<Env> {
+  version() {
+    return tasks(this.env).version();
+  }
+  async run(tenant: TenantConfig, cron: string, now: number) {
+    if (
+      !["oa:resume", "oa:close-sockets", "oa:directory-disconnect"].includes(
+        cron,
+      )
+    )
+      throw new Error("Invalid workspace job");
+    await sharedRun(
+      this.env,
+      this.ctx.exports as unknown as GateExports,
+      tenant,
+      cron,
+      now,
+    );
+  }
+  async purge(id: string) {
+    if (
+      !workspaceId(id) ||
+      !(await this.env.PLATFORM_DB.prepare(
+        "SELECT 1 FROM installs WHERE id=? AND topology='shared' AND state='deleting'",
+      )
+        .bind(id)
+        .first())
+    )
+      throw new Error("Workspace not deleting");
+    return tasks(this.env).purge(id);
+  }
+  async cutSessions(id: string) {
+    if (!workspaceId(id)) throw new Error("Invalid workspace");
+    await tasks(this.env).cutSessions(id);
+  }
+}
+
+// Oldest first, at most eight workspaces every two minutes. One atomic
+// claim per tick also fences duplicate cron deliveries. A failed daily run
+// stays due and moves to the back of the queue like any other attempt.
+export async function sharedMaintenance(
+  env: Env,
+  now: number,
+  gates: GateExports,
+) {
+  if (env.OA_ENV !== "staging" || !env.SHARED_TASKS) return;
+  const db = env.PLATFORM_DB;
+  const rows = await db
+    .prepare(`UPDATE shared_workspaces SET maintenance_at=?1 WHERE install_id IN (
+    SELECT w.install_id FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
+    JOIN install_lifecycle l ON l.install_id=i.id
+    WHERE w.maintenance_at<=?2 AND i.topology='shared' AND i.state='active' AND l.serving_mode='serving'
+      AND l.suspended_at IS NULL AND l.deleted_at IS NULL
+    ORDER BY w.maintenance_at,w.install_id LIMIT 8
+  ) RETURNING install_id,daily_at`)
+    .bind(now, now - 120000)
+    .all<{ install_id: string; daily_at: number }>();
+  if (!rows.results.length) return;
+  const version = await tasks(env).version();
+  if (!isReleaseVersion(version)) throw new Error("Invalid shared release");
+  const daily = Math.floor((now - 197 * 60000) / DAY_MS) * DAY_MS + 197 * 60000;
+  await Promise.all(
+    rows.results.map(async ({ install_id: id, daily_at: last }) => {
+      try {
+        const tenant = await lookupTenant(env.TENANT_CONFIG, id);
+        await sharedRun(env, gates, tenant, SYNC_JOB, now);
+        if (last < daily) {
+          await sharedRun(env, gates, tenant, CRON, now);
+          await db
+            .prepare(
+              "UPDATE shared_workspaces SET daily_at=? WHERE install_id=? AND maintenance_at=?",
+            )
+            .bind(now, id, now)
+            .run();
+        }
+        await db
+          .prepare(
+            "UPDATE installs SET version=?1 WHERE id=?2 AND topology='shared' AND version<>?1",
+          )
+          .bind(version, id)
+          .run();
+      } catch {
+        console.error("shared maintenance failed");
+      }
+    }),
+  );
+}
+
 export default {
   async scheduled(event, env, ctx) {
     const gates = ctx.exports as unknown as GateExports;
@@ -833,6 +960,12 @@ export default {
       // a long revoke or sync tick can't starve it.
       await billingHealth(env, event.scheduledTime);
       await revokeTick(env, event.scheduledTime, { gates });
+      if (env.SHARED_TASKS)
+        ctx.waitUntil(
+          sharedMaintenance(env, event.scheduledTime, gates).catch(() =>
+            console.error("shared tick failed"),
+          ),
+        );
       // Own try: a sync run that aborts (D1, env) never fails the revoke tick.
       try {
         await directorySync(env, event.scheduledTime, gates);

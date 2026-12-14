@@ -11,8 +11,10 @@
 //
 // Off unless scripts/redline.ts set REDLINE_BARRIER_DIR (a plan with lanes),
 // so a lone vitest run, the local pair and the unit tests never wait.
+
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { directoryChange } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 
 /** The barriers lanes may name (test/lanes.test.ts reads this list). */
@@ -64,8 +66,6 @@ export async function waitFor(
   const d = dirFrom(o.dir);
   if (!d) return "off";
   const now = o.now ?? Date.now;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const end = now() + (o.deadlineMs ?? BARRIER_DEADLINE_MS);
   for (;;) {
     if (existsSync(markFile(d, name))) return "marked";
@@ -75,6 +75,14 @@ export async function waitFor(
       throw new InfraError(
         `barrier ${name}: not marked${o.orLaneExit ? ` and lane ${o.orLaneExit} still running` : ""} after ${(o.deadlineMs ?? BARRIER_DEADLINE_MS) / 1000} s`,
       );
-    await sleep(POLL_MS);
+    if (o.sleep) await o.sleep(POLL_MS);
+    else
+      await directoryChange(
+        d,
+        end - now(),
+        () =>
+          existsSync(markFile(d, name)) ||
+          (!!o.orLaneExit && existsSync(laneExitFile(d, o.orLaneExit))),
+      );
   }
 }

@@ -106,6 +106,15 @@ describe("wrangler.jsonc", () => {
 
       it("binds PROVISIONER (ProvisionerRpc) and AUTH_BROKER, and BILLING (BillingOperatorRpc)", () => {
         expect(e.services).toEqual([
+          ...(env === "staging"
+            ? [
+                {
+                  binding: "SHARED_SIGNUPS",
+                  service: "oa-s-provisioner",
+                  entrypoint: "SharedSignups",
+                },
+              ]
+            : []),
           {
             binding: "PROVISIONER",
             service: `${p}provisioner`,
@@ -201,6 +210,9 @@ describe("wrangler.jsonc", () => {
           env === "prod"
             ? "{{SIGNUPS_ENABLED_PROD}}"
             : "{{SIGNUPS_ENABLED_STAGING}}",
+        );
+        expect(e.vars.SHARED_NEW_SIGNUPS).toBe(
+          env === "staging" ? "1" : undefined,
         );
         expect(e.vars.SELF_SERVE_TIER).toBe("trial");
         // The provisioner's placeholder, one deploy value for both (9A.5).

@@ -5,7 +5,10 @@
 // the rehearsal's fake IdP (src/fake-idp/server.ts) and Google ID tokens
 // verified against that run's throwaway public key, both baked in at build
 // time with `define`. Without those defines it refuses to load.
-import { verifyGoogleIdToken as realVerify } from "../../../../packages/auth-core/src/index.ts";
+import {
+  verifyGoogleIdToken as realVerify,
+  verifyGoogleIdTokenAnyDomain as realVerifyAnyDomain,
+} from "../../../../packages/auth-core/src/index.ts";
 
 export * from "../../../../packages/auth-core/src/index.ts";
 
@@ -36,3 +39,10 @@ const fakeKey = () => {
 /** The real verifier, against this run's fake-IdP key instead of Google's JWKS. */
 export const verifyGoogleIdToken: typeof realVerify = (opts, idToken, nonce) =>
   realVerify({ ...opts, jwks: fakeKey }, idToken, nonce);
+
+// The App uses this verifier before applying its owner-approved domain policy.
+export const verifyGoogleIdTokenAnyDomain: typeof realVerifyAnyDomain = (
+  opts,
+  idToken,
+  nonce,
+) => realVerifyAnyDomain({ ...opts, jwks: fakeKey }, idToken, nonce);

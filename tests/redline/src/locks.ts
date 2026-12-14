@@ -20,6 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { directoryChange } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 
 export const LOCK_DIR_ENV = "REDLINE_LOCK_DIR";
@@ -120,8 +121,7 @@ export async function acquire(
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const now = o.now ?? Date.now;
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const changed = o.sleep ?? ((ms: number) => directoryChange(dir, ms));
   const alive = o.alive ?? isAlive;
   const pid = o.pid ?? process.pid;
   const id = `${pid}.${randomBytes(5).toString("hex")}`;
@@ -154,7 +154,7 @@ export async function acquire(
         drop(file);
       }
       if (now() >= end) throw late();
-      await sleep(POLL_MS);
+      await changed(POLL_MS);
     }
   }
 
@@ -166,14 +166,14 @@ export async function acquire(
       if (create("w.slot")) break;
       entries(dir, alive, pid); // frees a dead holder's w.slot
       if (now() >= end) throw late();
-      await sleep(POLL_MS);
+      await changed(POLL_MS);
     }
     try {
       for (;;) {
         const readers = entries(dir, alive, pid).filter((e) => e.kind === "r");
         if (readers.length === 0) break;
         if (now() >= end) throw late();
-        await sleep(POLL_MS);
+        await changed(POLL_MS);
       }
     } catch (e) {
       drop("w.slot");

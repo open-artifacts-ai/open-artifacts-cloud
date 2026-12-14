@@ -173,9 +173,18 @@ export function checkR26HookKeyOnly(
   return null;
 }
 
+function requireDedicated(row: StatusRow) {
+  if (row.topology === "shared")
+    throw new ApiError(
+      "invalid_state",
+      "Shared workspaces upgrade together with the App Worker.",
+    );
+}
+
 const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   R5: async (a, row) => {
     refuseUnless(can(row, "upgrade", a.principal));
+    requireDedicated(row);
     const body = bodyOf<typeof UpgradeSchema>(a);
     if (body.nonAdditive && !mayCrossHeld(a.principal))
       throw new ApiError("forbidden");
@@ -198,6 +207,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   },
   R6: async (a, row) => {
     refuseUnless(can(row, "rollback", a.principal));
+    requireDedicated(row);
     if (row.version === null || row.previous_version === null)
       throw new ApiError("invalid_state", "no previous version");
     return {
@@ -302,6 +312,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   },
   R13: async (a, row) => {
     refuseUnless(can(row, "release_lease", a.principal));
+    requireDedicated(row);
     const force = bodyOf<typeof ReleaseLeaseSchema>(a).force === true;
     if (force && !(row.lease_until !== null && row.lease_until > Date.now()))
       throw new ApiError("invalid_state", "force needs a live lease");

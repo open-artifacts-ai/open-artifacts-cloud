@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -188,6 +190,14 @@ globalThis.fetch = async (url, init = {}) => {
 const ci = (name: string, body = "") =>
   `#!/usr/bin/env bash\necho "${name} $*" >> "$STUB_LOG"\n${body}\n`;
 const FAKE: Record<string, string> = {
+  "scripts/ops/deploy-shared-app.sh": `#!/usr/bin/env bash
+[ -f "$STATE/shared" ] || exit 3
+echo "shared $*" >> "$STUB_LOG"
+case "$2" in
+  --probe) exit "$(cat "$STATE/shared")" ;;
+  --release) touch "$STATE/promoted-oa-s-shared-app" ;;
+esac
+`,
   "scripts/ci/hosted-constants.sh": ci(
     "hosted-constants",
     `cat >> "$GITHUB_ENV" <<EOF
@@ -304,6 +314,7 @@ if (existsSync(process.env.STATE + "/do-change")) {
 type Env = "staging" | "prod";
 interface Opts {
   env?: Env;
+  sharedProbe?: number;
   args?: string[];
   targets?: string;
   /** Env vars: a value overrides, undefined removes. */
@@ -378,6 +389,10 @@ const go = (o: Opts = {}) => {
   for (const [w, why] of Object.entries(o.unknownRollback ?? {}))
     put(`unknown-rollback-${w}`, why);
   const fake = join(sb.dir, "fake");
+  if (o.sharedProbe !== undefined) {
+    write(join(fake, "apps/server/src/multitenant/index.ts"), "");
+    put("shared", String(o.sharedProbe));
+  }
   for (const [f, body] of Object.entries(FAKE)) {
     write(join(fake, f), body);
     chmodSync(join(fake, f), 0o755);
@@ -472,6 +487,34 @@ const norm = (l: string) =>
     .replace(/\b(staging|prod)\b/g, "ENV");
 
 describe("deploy-env.sh", () => {
+  it("prepares then deploys exactly one bootstrapped staging App before verification", () => {
+    const r = go({ env: "staging", sharedProbe: 0 });
+    expect(r.code, r.err + r.out).toBe(0);
+    expect(called(r.log, "shared ")).toEqual([
+      "shared staging --probe",
+      "shared staging --prepare",
+      "shared staging --release",
+    ]);
+    const released = r.log.indexOf("shared staging --release");
+    expect(released).toBeGreaterThan(
+      r.log.lastIndexOf(called(r.log, "promote ").at(-1) ?? ""),
+    );
+    expect(released).toBeLessThan(r.log.indexOf(marks(r.log)[0] ?? ""));
+    expect(
+      go({ env: "prod", sharedProbe: 0 }).log.filter((l) =>
+        l.startsWith("shared "),
+      ),
+    ).toEqual([]);
+  });
+  it("keeps the dedicated staging path before bootstrap and refuses a failed probe", () => {
+    const r = go({ env: "staging", sharedProbe: 3 });
+    expect(r.code, r.err + r.out).toBe(0);
+    expect(called(r.log, "shared ")).toEqual(["shared staging --probe"]);
+    const failed = go({ env: "staging", sharedProbe: 1 });
+    expect(failed.code).not.toBe(0);
+    expect(targetsRun(failed.log)).toEqual([]);
+    expect(marks(failed.log)).toEqual([]);
+  });
   it("the same call sequence on staging and prod, apart from names", () => {
     const seq = (env: Env) => {
       const r = go({ env });
@@ -1828,7 +1871,7 @@ describe("deploy-env.sh", () => {
     // Override deploy-hosted-platform.sh so auth-broker spawns a nested child
     // process (simulating a TERM-resistant deploy-platform-worker.sh /
     // wrangler grandchild) that traps/ignores SIGTERM, signals readiness with
-    // its PID, and sleeps 10s before writing wrangler.promote.jsonc. If
+    // its PID, and blocks on a FIFO for up to 10s before writing wrangler.promote.jsonc. If
     // reap_pgid called blocking wait before the SIGKILL deadline, cleanup
     // would hang for 10s; with bounded polling + SIGKILL escalation it exits
     // promptly (~2s) and kills the grandchild.
@@ -1839,8 +1882,9 @@ trap "" TERM
 if [ "$2" = auth-broker ]; then
   bash -c '
     trap "" TERM
+    mkfifo "${ready}.hold"
     echo $$ > "${ready}.tmp" && mv "${ready}.tmp" "${ready}"
-    sleep 10
+    read -r -t 10 _ <>"${ready}.hold"
     echo "{\\"leaked\\":true}" > "${promoteCfg}"
   '
   exit 0
@@ -1881,9 +1925,23 @@ exit 0
       const exited = new Promise<number | null>((resolve) =>
         child.once("exit", (code) => resolve(code)),
       );
-      const deadline = Date.now() + 10_000;
-      while (!existsSync(ready) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
+      // Subscribe before checking the file to cover either ordering of
+      // the child's atomic rename and the parent starting its watcher.
+      const watcher = watch(state);
+      const signal = AbortSignal.timeout(10_000);
+      try {
+        while (!existsSync(ready)) {
+          const ended = await Promise.race([
+            exited.then(() => true),
+            once(watcher, "change", { signal }).then(() => false),
+          ]);
+          if (ended) break;
+        }
+      } catch (e) {
+        child.kill("SIGTERM");
+        throw e;
+      } finally {
+        watcher.close();
       }
       expect(existsSync(ready)).toBe(true);
       const grandchildPid = Number(readFileSync(ready, "utf8").trim());
@@ -1893,11 +1951,10 @@ exit 0
       const code = await exited;
       const elapsedMs = Date.now() - killedAt;
       expect(code).not.toBe(0);
-      // Must finish via SIGKILL escalation well before the grandchild's 10s sleep.
+      // Must finish via SIGKILL escalation well before the grandchild's 10s FIFO deadline.
       expect(elapsedMs).toBeLessThan(6_000);
       // Grandchild must already be dead (SIGKILL'd).
       expect(() => process.kill(grandchildPid, 0)).toThrow();
-      await new Promise((r) => setTimeout(r, 200));
       expect(existsSync(promoteCfg)).toBe(false);
     } finally {
       rmSync(promoteCfg, { force: true });

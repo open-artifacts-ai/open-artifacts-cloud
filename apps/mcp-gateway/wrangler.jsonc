@@ -41,6 +41,16 @@
         "WELCOME_FROM": "{{WELCOME_FROM_STAGING}}"
       },
       "services": [
+        {
+          "binding": "SHARED_APP",
+          "service": "oa-s-shared-app",
+          "entrypoint": "SharedGateway"
+        },
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-s-provisioner",
+          "entrypoint": "TenantConfigService"
+        },
         { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
         { "binding": "BILLING", "service": "oa-s-billing" },

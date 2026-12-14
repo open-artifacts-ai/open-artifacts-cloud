@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
   closeSync,
@@ -15,6 +16,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripJsonc } from "@oa/bundle";
+import { retryBackoff } from "@oa/provision";
 import { type FakeIdp, startFakeIdp } from "./fake-idp/server.ts";
 
 // Two local installs under `wrangler dev`, on the redline build
@@ -144,8 +146,6 @@ export function exitReason(
   return `${what}: wrangler dev exited early (code ${code})${port}; see ${log}`;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 /** A minimal env for wrangler: no inherited secrets, an isolated HOME. */
 function childEnv(dir: string, registry?: string): Record<string, string> {
   const home = join(dir, "home");
@@ -199,17 +199,33 @@ export function ownChildren(): number[] {
   }
 }
 
+// A child exit triggers an immediate group check. Orphaned grandchildren
+// have no exit event here, so also recheck within the escalation budget.
+export async function awaitGroupExit(
+  gone: () => boolean,
+  budget: number,
+): Promise<void> {
+  const end = Date.now() + budget;
+  while (!gone()) {
+    const left = end - Date.now();
+    if (left <= 0) return;
+    const signal = AbortSignal.timeout(Math.min(100, left));
+    await once(process, "SIGCHLD", { signal }).catch((e: Error) => {
+      if (!signal.aborted) throw e;
+    });
+  }
+}
 async function killGroup(pgid: number): Promise<void> {
   if (!alive(pgid)) return;
   try {
     process.kill(-pgid, "SIGTERM");
   } catch {}
-  for (let i = 0; i < 40 && alive(pgid); i++) await sleep(100);
+  await awaitGroupExit(() => !alive(pgid), 4000);
   if (alive(pgid)) {
     try {
       process.kill(-pgid, "SIGKILL");
     } catch {}
-    for (let i = 0; i < 20 && alive(pgid); i++) await sleep(100);
+    await awaitGroupExit(() => !alive(pgid), 2000);
   }
 }
 
@@ -595,7 +611,7 @@ export async function waitHealthy(
     } catch (e) {
       if (e instanceof Error && e.message.includes("/healthz:")) throw e;
     }
-    await sleep(500);
+    await retryBackoff(Math.min(500, deadline - Date.now()), signal);
   }
   throw new Error(`${i.name} did not become healthy in time`);
 }
@@ -639,7 +655,7 @@ export async function waitBroker(
       if (e instanceof Error && e.message.startsWith("the local broker port"))
         throw e;
     }
-    await sleep(500);
+    await retryBackoff(Math.min(500, deadline - Date.now()), signal);
   }
   throw new Error("the local broker did not come up in time");
 }

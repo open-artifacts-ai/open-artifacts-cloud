@@ -17,6 +17,7 @@
 // at runtime). Its prototype is exactly constructor and run (2.6); every
 // helper is a module function taking a CreateCtx.
 import {
+  WorkerEntrypoint,
   WorkflowEntrypoint,
   type WorkflowEvent,
   type WorkflowStep,
@@ -49,8 +50,14 @@ import type {
   SoloStartInstall,
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
+import {
+  admit as admitSelfServe,
+  type ConsumerEnv,
+  dailyCap,
+  signupsOpen,
+} from "./consumer.js";
 import { codeOf, StepRefusal } from "./errors.js";
-import { type JobWait, jobEnded } from "./job-wait.js";
+import { type JobWait, jobChanged, jobEnded } from "./job-wait.js";
 import {
   appHostOf,
   cfFor,
@@ -72,6 +79,7 @@ import {
   refused,
   strictVars,
 } from "./recheck.js";
+import { createShared } from "./shared.js";
 import {
   argsOf,
   auditStatement,
@@ -131,6 +139,7 @@ export interface WorkflowEnv extends OpsEnv {
 
 /** The rechecked create job (2.5): what the later steps read. */
 export type CreateJob = {
+  shared?: true;
   jobId: string;
   kind: "create" | "retry";
   signupId: string;
@@ -199,6 +208,79 @@ export const RUNTIME_IO: ProvisionerIo = {
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 };
 
+// This entrypoint accepts only the committed job id. Never accept a raw
+// config, actor, tier, cap, hostname, or owner from an RPC caller.
+export class SharedSignups extends WorkerEntrypoint<WorkflowEnv & ConsumerEnv> {
+  async start(jobId: string): Promise<void> {
+    try {
+      await startShared({ env: this.env, io: RUNTIME_IO }, jobId, (p) =>
+        this.ctx.waitUntil(p),
+      );
+    } catch {
+      // The scheduler recovers the open job. Never propagate binding errors.
+      throw new Error("Shared signup pending");
+    }
+  }
+}
+
+export async function startShared(
+  ctx: CreateCtx & { env: ConsumerEnv },
+  jobId: string,
+  background: (p: Promise<unknown>) => void,
+) {
+  const { env } = ctx;
+  const signup = await signupOf(ctx, jobId);
+  if (
+    env.OA_ENV !== "staging" ||
+    signup?.topology !== "shared" ||
+    signup.job_id !== jobId
+  )
+    throw refused("invalid shared signup");
+  if (signup.status === "ready") return;
+  if (signup.source === "self-serve") {
+    const cap = dailyCap(env.SIGNUP_DAILY_CAP);
+    if (!signupsOpen(env) || cap === null) throw refused("signups closed");
+    const result = await admitSelfServe(
+      env.PLATFORM_DB,
+      jobId,
+      cap,
+      ctx.io.now(),
+    );
+    if (result === "waiting_cap") return;
+    if (result !== "queued" && result !== "running")
+      throw refused("signup not admitted");
+  }
+  const job = await recheck(ctx, jobId);
+  if (!job.shared) throw refused("invalid shared signup");
+  await reserve(ctx, job);
+  await completeShared(ctx, job, background);
+  background(jobChanged(env, jobId));
+}
+
+async function completeShared(
+  ctx: CreateCtx,
+  job: CreateJob,
+  background?: (p: Promise<unknown>) => void,
+) {
+  // A workflow retry can replay this step after the activation batch
+  // committed (and erased the signup secret) but before its checkpoint.
+  const signup = await signupOf(ctx, job.signupId);
+  if (signup?.job_id !== job.jobId || signup.install_id !== job.installId)
+    throw refused("signup changed");
+  if (signup.status === "ready") return { ready: true } as const;
+  const owner = await ownerEmail(ctx, job.signupId);
+  if (!owner) throw refused("missing signup");
+  const host = await createShared(ctx, job, owner);
+  if (job.source === "self-serve") await soloStart(ctx, job, job.installId);
+  const ready = await done(ctx, job, job.installId);
+  const welcome = notify(ctx, job, host, owner).catch(() =>
+    console.warn("shared welcome failed"),
+  );
+  if (background) background(welcome);
+  else await welcome;
+  return ready;
+}
+
 export class ProvisionInstall extends WorkflowEntrypoint<
   WorkflowEnv,
   WorkflowParams
@@ -231,6 +313,12 @@ export async function runCreate(
     const { installId } = await s("reserve", undefined, () =>
       reserve(ctx, job),
     );
+    // A cap-delayed signup, lost RPC or retry follows the pinned topology.
+    if (job.shared) {
+      await s("create", CREATE_STEP, () => completeShared(ctx, job));
+      await jobEnded(ctx.env, step, jobId);
+      return;
+    }
     const g = await s("release_gate", RELEASE_GATE_STEP, () =>
       releaseGate(ctx, job),
     );
@@ -329,6 +417,7 @@ export async function ownerEmail(
 }
 
 type SignupRow = {
+  topology: "shared" | "dedicated";
   signup_id: string;
   source: "admin" | "self-serve";
   slug: string;
@@ -345,7 +434,7 @@ type SignupRow = {
 const signupOf = (ctx: CreateCtx, signupId: string) =>
   transient(
     ctx.env.PLATFORM_DB.prepare(
-      "SELECT signup_id, source, slug, install_id, job_id, vars, version, test_hooks, send_welcome, status, admitted_at FROM signups WHERE signup_id = ?",
+      "SELECT signup_id, source, slug, install_id, job_id, vars, version, test_hooks, send_welcome, status, admitted_at, topology FROM signups WHERE signup_id = ?",
     )
       .bind(signupId)
       .first<SignupRow>(),
@@ -450,7 +539,13 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     args.version !== s.version
   )
     throw refused("the job and signup versions disagree");
+  if (
+    s.topology === "shared" &&
+    (env !== "staging" || testHooks || v !== null || job.actor_kind === "oidc")
+  )
+    throw refused("invalid shared signup");
   return {
+    ...(s.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,
     signupId: s.signup_id,
@@ -632,7 +727,11 @@ async function soloStart(
   // registry as before.
   const row = await installRow(ctx, installId);
   let verified: SoloStartInstall | undefined;
-  if (row?.state === "active" && row.id === installId)
+  if (
+    row?.id === installId &&
+    (row.state === "active" ||
+      (job.shared && row.topology === "shared" && row.state === "creating"))
+  )
     try {
       verified = { installId, origin: brokerOrigin(row.app_host) };
     } catch {
@@ -712,10 +811,11 @@ async function notify(
   ctx: CreateCtx,
   job: CreateJob,
   appHost: string,
+  recipient?: string,
 ): Promise<{ sent: boolean }> {
   if (!job.sendWelcome) return { sent: false };
   const db = ctx.env.PLATFORM_DB;
-  const to = await ownerEmail(ctx, job.signupId);
+  const to = recipient ?? (await ownerEmail(ctx, job.signupId));
   if (to === null) throw new NonRetryableError("internal");
   // Build before claiming: a throw here leaves the claim free. The install is
   // fine, so the job still finishes; the row stays send_welcome = 1 with no
@@ -765,16 +865,47 @@ async function done(
   job: CreateJob,
   installId: string,
 ): Promise<{ ready: true }> {
-  await sweepTokens(ctx, `ss-${job.signupId}`, installId, job.jobId);
+  if (!job.shared)
+    await sweepTokens(ctx, `ss-${job.signupId}`, installId, job.jobId);
   const db = ctx.env.PLATFORM_DB;
   const now = ctx.io.now();
   // The job first: the rest only follow a job this run finished.
   const mine = "EXISTS (SELECT 1 FROM jobs WHERE id = ?2 AND status = 'done')";
   await transient(
     db.batch([
+      // An abandoned start must never send a welcome or reopen a workspace.
+      // Abort the whole batch on a lost job, signup or install claim.
+      ...(job.shared
+        ? [
+            db
+              .prepare(`INSERT INTO jobs (id) SELECT NULL WHERE NOT EXISTS (
+          SELECT 1 FROM jobs j JOIN signups s ON s.job_id=j.id JOIN installs i ON i.id=s.install_id
+          JOIN install_lifecycle l ON l.install_id=i.id
+          WHERE j.id=?1 AND j.install_id=?2 AND j.status IN ('queued','running')
+            AND s.signup_id=?3 AND s.topology='shared' AND s.status='creating'
+            AND i.id=?2 AND i.topology='shared' AND i.inputs_hash=?3 AND i.state='creating'
+            AND l.suspended_at IS NULL AND l.deleted_at IS NULL
+        )`)
+              .bind(job.jobId, installId, job.signupId),
+          ]
+        : []),
       // Audited only by the batch that marks it done (4.9).
       doneAuditStatement(ctx, { ...job, installId }),
       doneStatement(ctx, job.jobId),
+      ...(job.shared
+        ? [
+            db
+              .prepare(
+                `UPDATE installs SET state='active',updated_at=?3 WHERE id=?1 AND topology='shared' AND state='creating' AND ${mine}`,
+              )
+              .bind(installId, job.jobId, now),
+            db
+              .prepare(
+                `UPDATE install_lifecycle SET serving_mode='serving',updated_at=?3 WHERE install_id=?1 AND ${mine}`,
+              )
+              .bind(installId, job.jobId, now),
+          ]
+        : []),
       db
         .prepare(`DELETE FROM signup_secret WHERE signup_id = ?1 AND ${mine}`)
         .bind(job.signupId, job.jobId),
@@ -827,7 +958,7 @@ async function fail(
     }).catch(() => {
       // Left queued: the scheduler's sweep starts it (5.8).
     });
-  if (job.signup_id && row)
+  if (job.signup_id && row && row.topology !== "shared")
     await sweepTokens(ctx, `ss-${job.signup_id}`, job.install_id, jobId).catch(
       () => {},
     );

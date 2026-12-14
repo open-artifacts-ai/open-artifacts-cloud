@@ -116,6 +116,8 @@ export interface Env {
   OPTOUT_ADD_SPIKE?: string;
   /** Self-serve producer (post-M1). */
   SIGNUPS: Queue;
+  SHARED_NEW_SIGNUPS?: string;
+  SHARED_SIGNUPS?: { start(jobId: string): Promise<void> };
   /** The admin SPA (single-page-application, Worker first). */
   ASSETS: Fetcher;
   /** Rate limits (4.7, 9A.7); unbound fails closed with 503 unavailable. */

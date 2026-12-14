@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BusError,
   busState,
@@ -266,6 +266,7 @@ describe("holdSocket on a loopback server", () => {
   let server: Server | undefined;
   const sockets: Socket[] = [];
   afterEach(async () => {
+    vi.useRealTimers();
     for (const s of sockets.splice(0)) s.destroy();
     await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
     server = undefined;
@@ -326,10 +327,18 @@ describe("holdSocket on a loopback server", () => {
   it("a server close frame closes the held socket and is echoed masked, though the server keeps TCP open (#202)", async () => {
     let theirs!: Socket;
     const got: Buffer[] = [];
+    let closed!: () => void;
+    const echoed = new Promise<void>((resolve) => {
+      closed = resolve;
+    });
     const base = await start((s) => {
       theirs = s;
-      s.on("data", (b: Buffer) => got.push(b));
+      s.on("data", (b: Buffer) => {
+        got.push(b);
+        if (b[0] === 0x88) closed();
+      });
     });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const h = await holdSocket(new Request(`${base}/bus/connect`), {
       pingMs: 20,
     });
@@ -338,8 +347,7 @@ describe("holdSocket on a loopback server", () => {
     theirs.write(Buffer.concat([Buffer.from([0x88, 2]), payload]));
     expect(await within(h.closed, 500)).toBe(true);
     expect(h.closeCode()).toBe(4403);
-    for (let i = 0; i < 100 && !got.some((b) => b[0] === 0x88); i++)
-      await new Promise((r) => setTimeout(r, 10));
+    await echoed;
     const f = got.find((b) => b[0] === 0x88) as Buffer;
     const at = 0;
     expect(f[at + 1]).toBe(0x80 | 2);
@@ -350,7 +358,8 @@ describe("holdSocket on a loopback server", () => {
     expect(code).toBe(4403);
     // No pings after the close.
     const n = got.length;
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80);
+    expect(vi.getTimerCount()).toBe(0);
     expect(got.length).toBe(n);
     theirs.destroy();
   });
@@ -367,9 +376,7 @@ describe("holdSocket on a loopback server", () => {
     });
     const h = await openBusSocket(base, TOKEN);
     expect(h.status).toBe(101);
-    // Let the frame arrive.
-    for (let i = 0; i < 50 && frames.length === 0; i++)
-      await new Promise((r) => setTimeout(r, 10));
+    // The server emits hello_ok only after recording the frame.
     h.destroy();
     expect(headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(String(headers.upgrade).toLowerCase()).toBe("websocket");
@@ -391,16 +398,22 @@ describe("holdSocket on a loopback server", () => {
 
   it("sends the bare ping keepalive on its cadence and reads the server's text frames", async () => {
     const got: string[] = [];
+    let second!: () => void;
+    const pinged = new Promise<void>((r) => {
+      second = r;
+    });
     let theirs!: Socket;
     const base = await start((s) => {
       theirs = s;
-      s.on("data", (b: Buffer) => got.push(String(b.length)));
+      s.on("data", (b: Buffer) => {
+        got.push(String(b.length));
+        if (got.length === 2) second();
+      });
     });
     const h = await holdSocket(new Request(`${base}/bus/connect`), {
       pingMs: 20,
     });
-    for (let i = 0; i < 100 && got.length < 2; i++)
-      await new Promise((r) => setTimeout(r, 10));
+    await pinged;
     expect(got.length).toBeGreaterThanOrEqual(2);
     theirs.write(serverText("hi"));
     expect(await h.waitText((t) => t === "hi", 2000)).toBe(true);

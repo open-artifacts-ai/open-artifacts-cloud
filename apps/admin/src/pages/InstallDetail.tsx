@@ -1,7 +1,6 @@
 import { compareVersions } from "@oa/provision/versions";
 import {
   canTransition,
-  type InstallDetail as Install,
   type JobKind,
   type JobListItem,
   type RouteId,
@@ -26,7 +25,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { ApiError, api } from "../api/client";
+import { ApiError, api, type Results } from "../api/client";
 import { errorCopy } from "../api/errorCopy";
 import {
   installJobsQuery,
@@ -62,6 +61,7 @@ import { useAction } from "../hooks/useAction";
 import { canCall } from "../hooks/useEnv";
 import { LoadError } from "../layout/LoadError";
 
+type Install = Results["R3"];
 type Dialog =
   | "upgrade"
   | "suspend"
@@ -77,7 +77,9 @@ const LATEST = "latest";
 const NO_PLATFORM_UPGRADE =
   "The platform has no stable release yet, so upgrades are paused.";
 const REAUTH_MS = 10 * 60_000;
-const can = (i: Install, kind: JobKind) => canTransition(i.state, kind, "A");
+const can = (i: Install, kind: JobKind) =>
+  !(i.topology === "shared" && (kind === "upgrade" || kind === "rollback")) &&
+  canTransition(i.state, kind, "A");
 
 function Actions({ install }: { install: Install }) {
   const navigate = useNavigate();

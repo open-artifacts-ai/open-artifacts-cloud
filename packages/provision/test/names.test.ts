@@ -179,12 +179,18 @@ describe("provision names", () => {
 describe("HOSTS values (5.5)", () => {
   const ID = "iabc123def45";
   it("parses <id>, paused:<id> and closed:<id>", () => {
-    expect(parseHostsValue(ID)).toEqual({ installId: ID, mode: "serving" });
+    expect(parseHostsValue(ID)).toEqual({
+      installId: ID,
+      mode: "serving",
+      topology: "dedicated",
+    });
     expect(parseHostsValue(`paused:${ID}`)).toEqual({
+      topology: "dedicated",
       installId: ID,
       mode: "paused",
     });
     expect(parseHostsValue(`closed:${ID}`)).toEqual({
+      topology: "dedicated",
       installId: ID,
       mode: "closed",
     });
@@ -204,6 +210,11 @@ describe("HOSTS values (5.5)", () => {
     "paused:i000000admin",
     "i00000signup",
     "closed:i00000signup",
+    "shared:i000000admin",
+    "closed:shared:i00000signup",
+    "shared:paused:iabc123def45",
+    "shared:shared:iabc123def45",
+    "dedicated:iabc123def45",
   ])("anything else is null: %j", (v) => {
     expect(parseHostsValue(v)).toBeNull();
   });
@@ -212,12 +223,16 @@ describe("HOSTS values (5.5)", () => {
       expect(parseHostsValue(v)).toBeNull();
   });
   it("hostsValue writes what parseHostsValue reads", () => {
-    for (const mode of ["serving", "paused", "closed"] as const)
-      expect(parseHostsValue(hostsValue(ID, mode))).toEqual({
-        installId: ID,
-        mode,
-      });
+    for (const topology of ["dedicated", "shared"] as const)
+      for (const mode of ["serving", "paused", "closed"] as const)
+        expect(parseHostsValue(hostsValue(ID, mode, topology))).toEqual({
+          topology,
+          installId: ID,
+          mode,
+        });
     expect(hostsValue(ID, "serving")).toBe(ID);
+    expect(hostsValue(ID, "serving", "shared")).toBe(`shared:${ID}`);
+    expect(hostsValue(ID, "paused", "shared")).toBe(`paused:shared:${ID}`);
     expect(() => hostsValue("nope" as never, "paused")).toThrow(/install id/);
     expect(() => hostsValue("i000000admin", "serving")).toThrow(
       /platform principal/,

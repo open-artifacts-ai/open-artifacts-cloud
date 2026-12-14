@@ -17,6 +17,7 @@ import scheduler, {
   nightOrder,
   REVOKE_CRON,
   runNightly,
+  sharedMaintenance,
 } from "../src/index.js";
 
 // P1 Task 7 (Review Focus 5): one install's nightly job throwing or timing
@@ -33,6 +34,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  await db.prepare("DELETE FROM shared_workspaces").run();
   await db.prepare("DELETE FROM installs").run();
   await db.prepare("DELETE FROM platform_state").run();
 });
@@ -79,12 +81,21 @@ type Behavior =
 
 const n36 = (script: string) => Number.parseInt(script.slice(-11), 36);
 
+function signal() {
+  let fire!: () => void;
+  const fired = new Promise<void>((resolve) => {
+    fire = resolve;
+  });
+  return { fired, fire };
+}
+
 function fakes(
   oaEnv: "staging" | "prod" = "staging",
   behave: (script: string) => Behavior = () => "ok",
-  delayMs = 0,
+  overlap = 0,
   onCall: (script: string) => Promise<void> | void = () => {},
 ) {
+  const concurrent = signal();
   const scripts: string[] = [];
   const calls: { script: string; opts: unknown }[] = [];
   let inFlight = 0;
@@ -110,7 +121,10 @@ function fakes(
                 );
               if (b === "scriptNotFound")
                 return { outcome: "scriptNotFound", noRetry: true };
-              if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+              if (overlap) {
+                if (inFlight === overlap) concurrent.fire();
+                await concurrent.fired;
+              }
               if (b === "hang") await new Promise(() => {});
               if (b === "throw")
                 throw new Error(
@@ -141,10 +155,11 @@ function fakes(
   };
 }
 
-function captureLogs() {
+function captureLogs(onLine?: () => void) {
   const lines: string[] = [];
   const rec = (...a: unknown[]) => {
     lines.push(a.map(String).join(" "));
+    onLine?.();
   };
   vi.spyOn(console, "log").mockImplementation(rec);
   vi.spyOn(console, "warn").mockImplementation(rec);
@@ -195,8 +210,6 @@ function recheckDb(
 
 const ids = (n: number, state: State = "active") =>
   Array.from({ length: n }, (_, k) => ({ id: idOf(k), state }));
-
-const realSleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Tonight's call order for ids(n), as runNightly will use it. */
 const night = (n: number, now: number) =>
@@ -319,7 +332,7 @@ describe("runNightly", () => {
 
   it("respects the concurrency limit (default 6: the shared connection limit)", async () => {
     await seed(ids(35));
-    const f = fakes("staging", () => "ok", 5);
+    const f = fakes("staging", () => "ok", 6);
     const r = await runNightly(f.env, NOW);
     expect(r.ok).toHaveLength(35);
     expect(f.max()).toBeLessThanOrEqual(6);
@@ -350,7 +363,7 @@ describe("runNightly", () => {
 
   it("timed-out calls still count against the cap while the others run", async () => {
     await seed(ids(12));
-    const f = fakes("staging", (s) => (n36(s) < 2 ? "hang" : "ok"), 5);
+    const f = fakes("staging", (s) => (n36(s) < 2 ? "hang" : "ok"), 3);
     const r = await runNightly(f.env, NOW, { concurrency: 3, timeoutMs: 20 });
     expect(f.max()).toBe(3);
     expect([...r.failed].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
@@ -364,7 +377,7 @@ describe("runNightly", () => {
     await seed(
       Array.from({ length: 12 }, (_, n) => ({ id: idOf(n), state: "active" })),
     );
-    const f = fakes("staging", () => "ok", 5);
+    const f = fakes("staging", () => "ok", 3);
     const r = await runNightly(f.env, NOW, { concurrency: 3 });
     expect(r.ok).toHaveLength(12);
     expect(f.max()).toBe(3);
@@ -494,10 +507,7 @@ describe("runNightly", () => {
   it("stops dispatching at deadlineMs; the rest is skipped and never called", async () => {
     await seed(ids(10));
     const lines = captureLogs();
-    // The first call needs one installs page read, 10 SHA-256 digests
-    // (nightOrder) and a re-check before the deadline: tens of ms, but CI
-    // once stalled ~300 ms there (the lanes-at-deadline test below took
-    // 311 ms with no call made). 311 ms × headroom 3 ≈ 1 s.
+    vi.useFakeTimers({ toFake: ["Date"] });
     const deadlineMs = 1_000;
     // Each call takes 250 ms, so at most 4 can start by the deadline
     // (5 × 250 ms > 1 s): at least 6 of 10 are left to skip, however fast.
@@ -507,9 +517,10 @@ describe("runNightly", () => {
     const f = fakes(
       "staging",
       () => "ok",
-      callMs,
+      0,
       () => {
         startedAt.push(Date.now() - t0);
+        vi.setSystemTime(Date.now() + callMs);
       },
     );
     const r = await runNightly(f.env, NOW, {
@@ -518,7 +529,7 @@ describe("runNightly", () => {
       recheckFloorMs: 1,
     });
     // Dispatch ran before the deadline, so the stop below is the deadline's.
-    expect(startedAt.length).toBeGreaterThanOrEqual(1);
+    expect(startedAt).toEqual([0, 250, 500, 750]);
     expect(startedAt[0]).toBeLessThan(deadlineMs);
     expect(r.failed).toEqual([]);
     expect(r.ok.length).toBeGreaterThanOrEqual(1);
@@ -549,7 +560,15 @@ describe("runNightly", () => {
   it("logs each skipped id with its reason", async () => {
     await seed(ids(6));
     const lines = captureLogs();
-    const f = fakes("staging", () => "ok", 40);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fakes(
+      "staging",
+      () => "ok",
+      0,
+      () => {
+        vi.setSystemTime(Date.now() + 40);
+      },
+    );
     const r = await runNightly(f.env, 0, {
       concurrency: 1,
       deadlineMs: 60,
@@ -585,7 +604,7 @@ describe("runNightly", () => {
     const f = fakes(
       "staging",
       (s) => (head.includes(idIn(s)) ? "hang" : "ok"),
-      5,
+      2,
     );
     const r = await runNightly(f.env, 0, {
       concurrency: 2,
@@ -658,6 +677,9 @@ describe("runNightly", () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
+    const firstPair = signal();
+    const atCap = signal();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     let n = 0;
     const f = fakes(
       "staging",
@@ -665,7 +687,10 @@ describe("runNightly", () => {
       0,
       async () => {
         // The first four calls wait on the gate; the rest return at once.
-        if (n++ < 4) await gate;
+        n++;
+        if (n === 2) firstPair.fire();
+        if (n === 4) atCap.fire();
+        if (n <= 4) await gate;
       },
     );
     const p = runNightly(f.env, 0, {
@@ -673,13 +698,12 @@ describe("runNightly", () => {
       timeoutMs: 10,
       leakMs: 10,
     });
-    // Wait for the cap to fill (a deadline, not a fixed sleep: a slow
-    // runner takes longer to time out and leak the first two calls).
-    for (const t0 = Date.now(); f.calls.length < 4 && Date.now() - t0 < 5_000; )
-      await realSleep(5);
+    await firstPair.fired;
+    await vi.advanceTimersByTimeAsync(21);
+    await atCap.fired;
     expect(f.calls).toHaveLength(4);
     // Held at the cap: no fifth call while all four are unsettled.
-    await realSleep(100);
+    await vi.advanceTimersByTimeAsync(100);
     expect(f.calls).toHaveLength(4);
     release();
     const r = await p;
@@ -745,7 +769,7 @@ describe("runNightly", () => {
     const day0 = await night(12, 0);
     const firsts: string[] = [];
     for (const day of [0, 1, 2, 3, 4, 5]) {
-      const f = fakes("staging", () => "ok", 5);
+      const f = fakes();
       await runNightly(f.env, day * DAY, {
         concurrency: 1,
         deadlineMs: 10_000,
@@ -861,16 +885,15 @@ describe("runNightly", () => {
 
   it("logs each failure when it happens, not at the end", async () => {
     await seed(ids(2));
-    const lines = captureLogs();
+    const logged = signal();
+    const lines = captureLogs(logged.fire);
     const f = fakes("staging", (s) => (n36(s) === 0 ? "throw" : "hang"));
     let done = false;
     const p = runNightly(f.env, NOW, { timeoutMs: 400 }).then((r) => {
       done = true;
       return r;
     });
-    // A deadline, not an iteration count: the first log on a slow runner.
-    for (const t0 = Date.now(); lines.length === 0 && Date.now() - t0 < 5_000; )
-      await realSleep(5);
+    await logged.fired;
     expect(lines).toEqual([`nightly failed exception ${idOf(0)}`]);
     expect(done).toBe(false);
     await p;
@@ -1464,5 +1487,74 @@ describe("nightly: the member index drain rides the LOGIN gate (cloud #849)", ()
   });
   it("without one (prod) the call carries no LOGIN", async () => {
     expect((await run(false)).LOGIN).toBeUndefined();
+  });
+});
+
+describe("shared maintenance", () => {
+  it("bounds and rotates claims, skips closed installs, and leaves WfP jobs dedicated", async () => {
+    await seed(
+      Array.from({ length: 13 }, (_, i) => ({ id: idOf(i), state: "active" })),
+    );
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',version='0.100.0' WHERE id<>?",
+      )
+      .bind(idOf(12))
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO shared_workspaces(install_id,sealed) SELECT id,'sealed' FROM installs WHERE topology='shared'",
+      )
+      .run();
+    await db
+      .prepare(`INSERT INTO install_lifecycle(install_id,source,serving_mode,created_at,updated_at)
+      SELECT id,'admin',CASE WHEN id=? THEN 'closed' ELSE 'serving' END,1,1 FROM installs`)
+      .bind(idOf(11))
+      .run();
+    await db
+      .prepare("UPDATE install_lifecycle SET suspended_at=1 WHERE install_id=?")
+      .bind(idOf(10))
+      .run();
+    const f = fakes();
+    const env = f.env as Env;
+    const calls: { id: string; cron: string }[] = [];
+    env.TENANT_CONFIG = {
+      fetch: async (url) => {
+        const installId = url.split("/").at(-1) as string;
+        return Response.json({
+          installId,
+          vars: {
+            APP_HOST: installId + ".app.test",
+            CONTENT_HOST: installId + ".content.test",
+            OWNER_EMAIL: "owner@example.test",
+            SESSION_SECRET: "s",
+            CONTENT_SIGNING_KEY: "c",
+          },
+        });
+      },
+    };
+    env.SHARED_TASKS = {
+      version: async () => "0.504.0",
+      purge: vi.fn(),
+      cutSessions: vi.fn(),
+      run: async ({ TENANT }, cron) => {
+        calls.push({ id: TENANT.installId, cron });
+      },
+    };
+    const gates = {
+      BrokerGate: vi.fn(),
+      BillingGate: vi.fn(),
+      LoginGate: vi.fn(),
+    };
+    await sharedMaintenance(env, NOW, gates);
+    expect(calls.filter((c) => c.cron === "oa:directory-sync")).toHaveLength(8);
+    await sharedMaintenance(env, NOW + 120000, gates);
+    expect(calls.filter((c) => c.cron === CRON)).toHaveLength(10);
+    expect(new Set(calls.map((c) => c.id))).toEqual(
+      new Set(Array.from({ length: 10 }, (_, i) => idOf(i))),
+    );
+    expect(f.scripts).toEqual([]);
+    await runNightly(env, NOW);
+    expect(f.scripts).toEqual(["oa-s-" + idOf(12)]);
   });
 });

@@ -31,13 +31,28 @@ describe("entrypoint", () => {
       "ManageInstall",
       "ProvisionInstall",
       "ProvisionerRpc",
+      "SharedSignups",
       "SharingEvidence",
+      "TenantConfigService",
+      "WorkspaceWakeConfig",
       "default",
     ]);
     expect(entry.ProvisionInstall).toBe(ProvisionInstall);
     expect(entry.ManageInstall).toBe(ManageInstall);
     expect(entry.ProvisionerRpc).toBe(ProvisionerRpc);
     expect(entry.JobWait).toBe(JobWait);
+  });
+
+  it("keeps the restricted signup and config surfaces separate", () => {
+    expect(Object.getOwnPropertyNames(entry.SharedSignups.prototype)).toEqual([
+      "constructor",
+      "start",
+    ]);
+    for (const c of [entry.TenantConfigService, entry.WorkspaceWakeConfig])
+      expect(Object.getOwnPropertyNames(c.prototype)).toEqual([
+        "constructor",
+        "fetch",
+      ]);
   });
 
   it("shares only the bounded hash operation", () => {

@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { withinDeadline } from "./coordination.ts";
 import {
   adminCreds,
   type Cred,
@@ -259,16 +260,11 @@ export async function brokerProbeCheck(
   });
   let out: unknown;
   try {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    out = await Promise.race([
+    out = await withinDeadline(
       (o.call ?? hook)(t, BROKER_PROBE_HOOK, {}),
-      new Promise<never>((_, rej) => {
-        timer = setTimeout(
-          () => rej(new Error("broker probe timeout")),
-          o.timeoutMs ?? 30_000,
-        );
-      }),
-    ]).finally(() => clearTimeout(timer));
+      o.timeoutMs ?? 30_000,
+      () => new Error("broker probe timeout"),
+    );
   } catch (e) {
     if (e instanceof HttpError && e.status === 404)
       return o.allowUnchecked

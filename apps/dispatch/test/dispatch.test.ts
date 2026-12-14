@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { normalizeHost } from "../../../packages/shared/src/hosts";
 import dispatch, { type Env, hostOf } from "../src/index.js";
+import { passSharingGate } from "../src/sharing-gate.js";
 
 // P1 Task 6: a hostname that isn't mapped must get the generic 404 and never
 // reach another install. The fakes record every HOSTS read and every script
@@ -64,6 +65,8 @@ const ctx = {
       gates.push(o);
       return { gate: o.props };
     },
+    LoginGate: (o: { props: unknown }) => ({ loginGate: o.props }),
+    SharingGate: (o: { props: unknown }) => ({ sharingGate: o.props }),
     BillingGate: (o: { props: unknown }) => {
       gates.push(o);
       return { billingGate: o.props };
@@ -669,4 +672,187 @@ describe("broker gates in props", () => {
     expect(gates).toEqual([]);
     expect(f.args).toEqual([]);
   });
+});
+
+describe("shared and dedicated routing", () => {
+  const host = "acme.open-artifacts-staging.app";
+  const vars = {
+    APP_HOST: host,
+    CONTENT_HOST: "acme.open-artifacts-staging.page",
+    OWNER_EMAIL: "owner@example.test",
+    SESSION_SECRET: "session",
+    CONTENT_SIGNING_KEY: "sign",
+  };
+  const tenant = { installId: A, vars };
+  it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
+    const f = fakes();
+    const proof = {
+      source: "https://beta.open-artifacts-staging.app",
+      destination: "https://" + host,
+      expires: Math.floor(Date.now() / 1000) + 60,
+      x: "fixture",
+      digest: "fixture",
+      home: false,
+    };
+    const receive = vi.fn(
+      async (_req: Request) => new Response(null, { status: 204 }),
+    );
+    const forTenant = vi.fn(async (_props: unknown) => ({ fetch: receive }));
+    const lookup = vi.fn(async () => Response.json(tenant));
+    Object.assign(f.env, {
+      LOGIN: {
+        fetch: async () =>
+          Response.json({
+            proof,
+            op: "accept",
+            installId: A,
+            topology: "shared",
+          }),
+      },
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: { forTenant },
+    });
+    const send = () =>
+      passSharingGate(
+        new Request("https://sharing.oa.internal/xshare/v1/requests", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: "source=only",
+          },
+          body: "{}",
+        }),
+        f.env,
+        { installId: B },
+        ctx.exports as Parameters<typeof passSharingGate>[3],
+        ctx,
+      );
+    expect((await send()).status).toBe(204);
+    expect(forTenant).toHaveBeenCalledWith({
+      TENANT: tenant,
+      SHARING_PROOF: proof,
+      BILLING: { billingGate: { installId: A, appHost: host } },
+      SHARING: { sharingGate: { installId: A } },
+    });
+    const target = receive.mock.calls[0]?.[0];
+    expect(target?.url).toBe(proof.destination + "/xshare/v1/requests");
+    expect(target?.headers.has("cookie")).toBe(false);
+    lookup.mockImplementationOnce(async () =>
+      Response.json({ ...tenant, installId: B }),
+    );
+    expect((await send()).status).toBe(503);
+    expect(receive).toHaveBeenCalledTimes(1);
+    expect(f.scripts).toEqual([]);
+  });
+  it("preserves the original request and scoped gates and never crosses the two dispatch paths", async () => {
+    const f = fakes({
+      ...MAP,
+      [host]: "shared:" + A,
+      [vars.CONTENT_HOST]: "shared:" + A,
+    });
+    const received: Request[] = [];
+    const props: unknown[] = [];
+    const lookup = vi.fn(async () => Response.json(tenant));
+    Object.assign(f.env, {
+      LOGIN: {},
+      LOGIN_CHANGE: "1",
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: {
+        async forTenant(p: unknown) {
+          props.push(p);
+          return {
+            async fetch(r: Request) {
+              expect(r.bodyUsed).toBe(false);
+              received.push(r);
+              return new Response("shared");
+            },
+          };
+        },
+      },
+    });
+    const request = new Request("https://" + host + "/nested?x=3", {
+      method: "POST",
+      body: "unchanged",
+      headers: { cookie: "oa=test", "x-test": "a" },
+    });
+    const upgrade = new Request("https://" + vars.CONTENT_HOST + "/socket", {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(await (await call(f.env, request)).text()).toBe("shared");
+    expect(await (await call(f.env, upgrade)).text()).toBe("shared");
+    expect(received[0]).toBe(request);
+    expect(received[1]).toBe(upgrade);
+    expect(await received[0]?.text()).toBe("unchanged");
+    expect(lookup).toHaveBeenCalledWith(
+      "https://config.internal/workspaces/" + A,
+      { redirect: "manual" },
+    );
+    expect(props[0]).toEqual({
+      TENANT: tenant,
+      AUTH_BROKER: { gate: { installId: A, kind: "auth" } },
+      DIRECTORY_BROKER: { gate: { installId: A, kind: "directory" } },
+      BILLING: { billingGate: { installId: A, appHost: host } },
+      LOGIN: { loginGate: { installId: A } },
+      LOGIN_EDITABLE: true,
+      SHARING: { sharingGate: { installId: A } },
+    });
+    expect(f.scripts).toEqual([]);
+    expect(
+      (await call(f.env, "https://beta.open-artifacts-staging.app")).status,
+    ).toBe(200);
+    expect(f.scripts).toEqual(["oa-s-" + B]);
+    expect(props).toHaveLength(2);
+    expect(f.args[0]).not.toHaveProperty("props.TENANT");
+  });
+  it.each([
+    null,
+    { installId: B, vars },
+    { installId: A, vars: { ...vars, APP_HOST: "other.test" } },
+    { installId: A, vars: {} },
+    { installId: A },
+  ] as unknown[])(
+    "fails closed on missing or inconsistent config %#",
+    async (config) => {
+      const f = fakes({ [host]: "shared:" + A });
+      const target = vi.fn();
+      Object.assign(f.env, {
+        SHARED_APP: { forTenant: target },
+        TENANT_CONFIG: {
+          fetch: async () =>
+            config
+              ? Response.json(config)
+              : new Response(null, { status: 404 }),
+        },
+      });
+      const r = await call(f.env, "https://" + host);
+      expect(r.status).toBe(503);
+      expect(await r.text()).toBe("Service unavailable");
+      expect(target).not.toHaveBeenCalled();
+      expect(f.scripts).toEqual([]);
+    },
+  );
+  it("refuses either missing binding without trying WfP", async () => {
+    const f = fakes({ [host]: "shared:" + A });
+    const lookup = vi.fn(async () => Response.json(tenant));
+    f.env.TENANT_CONFIG = { fetch: lookup };
+    expect((await call(f.env, "https://" + host)).status).toBe(503);
+    expect(lookup).not.toHaveBeenCalled();
+    delete f.env.TENANT_CONFIG;
+    const target = vi.fn();
+    f.env.SHARED_APP = { forTenant: target };
+    expect((await call(f.env, "https://" + host)).status).toBe(503);
+    expect(target).not.toHaveBeenCalled();
+    expect(f.scripts).toEqual([]);
+  });
+  it.each(["paused:", "closed:", "paused:shared:", "closed:shared:"])(
+    "answers %s before config or compute",
+    async (prefix) => {
+      const f = fakes({ [host]: prefix + A });
+      const lookup = vi.fn();
+      f.env.TENANT_CONFIG = { fetch: lookup };
+      expect((await call(f.env, "https://" + host)).status).toBe(503);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(f.scripts).toEqual([]);
+    },
+  );
 });

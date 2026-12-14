@@ -322,7 +322,6 @@ describe("bringUp waits for the new hook key to take effect", () => {
     const run = new Run(CONFIG, {
       ...f.io,
       now: Date.now,
-      wait: (ms) => new Promise((r) => setTimeout(r, ms)),
       fetch: hang,
     });
     const t0 = Date.now();

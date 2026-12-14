@@ -687,7 +687,7 @@ describe("the rollout", () => {
     expect(await fleetJobs()).toEqual([]);
   });
 
-  it("leaves out red-line, suspended, paused (review 4), busy, above-target and on-target installs", async () => {
+  it("leaves out shared, red-line, suspended, paused (review 4), busy, above-target and on-target installs", async () => {
     const canary = await on(TARGET);
     await soaked(canary);
     await on("0.92.0", { test_hooks: 1 });
@@ -699,6 +699,11 @@ describe("the rollout", () => {
     await job(busy, { kind: "suspend", workflow: "manage_install" });
     await on("0.94.0");
     await on(TARGET);
+    const shared = await on("0.92.0");
+    await db
+      .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+      .bind(shared)
+      .run();
     // The control: it does move, so the rest are out for their own reasons.
     const fine = await on("0.92.0", { created: 90 });
     const f = fakes({ canary });

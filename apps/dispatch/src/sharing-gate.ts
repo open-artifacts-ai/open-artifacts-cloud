@@ -11,9 +11,11 @@ import {
   type Env as OaEnv,
 } from "@oa/provision/names";
 
+import { type SharedBindings, sharedWorker } from "@oa/provision/shared";
+
 // This dedicated capability and LoginGate use the same private platform
 // binding. Neither can call the other's paths. Provisioning has no dispatcher.
-type Env = {
+type Env = SharedBindings<Fetcher> & {
   BILLING?: Fetcher;
   LOGIN?: Fetcher;
   DISPATCHER: DispatchNamespace;
@@ -25,6 +27,7 @@ type Gates = {
   SharingGate?: (o: { props: Props }) => Fetcher;
 };
 type DispatchPermit = {
+  topology?: "shared";
   installId: string;
   op: "note" | "accept" | "read" | "file";
   proof: {
@@ -88,7 +91,7 @@ async function deliver(
   body: Uint8Array<ArrayBuffer>,
 ) {
   if (r.status !== 200) return empty(r.status === 503 ? 503 : 404);
-  const { installId, proof, op } = await r.json<DispatchPermit>();
+  const { installId, proof, op, topology } = await r.json<DispatchPermit>();
   if (!isInstallId(installId) || proof.expires <= Math.floor(Date.now() / 1000))
     return empty(404);
   const target = new URL(proof.destination);
@@ -103,20 +106,22 @@ async function deliver(
   // raw response headers are forwarded. The tenant gets only its own gate.
   if (!env.BILLING || !gates.BillingGate || !gates.SharingGate)
     return empty(503);
-  const worker = env.DISPATCHER.get(names(installId, env.OA_ENV).script, {
-    props: {
-      SHARING_PROOF: proof,
-      // Required for the target to honor operator suspension and the
-      // Business outside-sharing default. Never forward a source gate.
-      ...billingProps(
-        { BillingGate: gates.BillingGate },
-        installId,
-        target.hostname,
-        env,
-      ),
-      ...sharingProps(gates, installId, env),
-    },
-  });
+  const props = {
+    SHARING_PROOF: proof,
+    // Required for the target to honor operator suspension and the
+    // Business outside-sharing default. Never forward a source gate.
+    ...billingProps(
+      { BillingGate: gates.BillingGate },
+      installId,
+      target.hostname,
+      env,
+    ),
+    ...sharingProps(gates, installId, env),
+  };
+  const worker =
+    topology === "shared"
+      ? await sharedWorker(env, installId, target.hostname, props)
+      : env.DISPATCHER.get(names(installId, env.OA_ENV).script, { props });
   const result = await worker.fetch(
     new Request(proof.destination + path, {
       method: "POST",

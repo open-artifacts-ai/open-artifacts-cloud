@@ -1,0 +1,194 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
+import { configOf, type TenantConfig, workspaceId } from "@oa/provision/shared";
+import type { OpsEnv } from "./ops.js";
+
+export interface SharedEnv {
+  HOSTS?: KVNamespace;
+  BROKER_REGISTRY?: KVNamespace;
+  DIRECTORY_REGISTRY?: KVNamespace;
+  SHARED_CONTROL?: {
+    version(): Promise<string>;
+    run(config: TenantConfig, cron: string, now: number): Promise<void>;
+    cutSessions(id: string): Promise<void>;
+    purge(id: string): Promise<boolean>;
+  };
+}
+
+export interface SealedWorkspace {
+  tenant: TenantConfig;
+  broker: { kid: string; x: string };
+  // Compare with the authoritative public settings even on cache hits.
+  settings: string;
+}
+
+const unavailable = () => new Error("Workspace unavailable");
+const encoder = new TextEncoder();
+const context = "oa:shared-workspaces:staging:v1";
+
+// Domain-separated from the opt-out and member hash keys. Neither the root
+// nor this key is bound to the edge, the App, or a customer Worker.
+async function keyFor(env: OpsEnv) {
+  const root = env.OPTOUT_ROOT_KEY;
+  if (env.OA_ENV !== "staging" || !root || root.length < 32)
+    throw unavailable();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(root),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      info: encoder.encode(context),
+      salt: new Uint8Array(),
+    },
+    key,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+function cipher(id: string, iv: Uint8Array<ArrayBuffer>) {
+  if (!workspaceId(id) || iv.length !== 12) throw unavailable();
+  return {
+    name: "AES-GCM",
+    iv,
+    additionalData: encoder.encode(`${context}:${id}`),
+  };
+}
+
+const encode = (value: Uint8Array) => Buffer.from(value).toString("base64");
+const decode = (value: string) =>
+  Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+
+export async function seal(
+  env: OpsEnv,
+  data: SealedWorkspace,
+): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const body = await crypto.subtle.encrypt(
+    cipher(data.tenant.installId, iv),
+    await keyFor(env),
+    encoder.encode(JSON.stringify(data)),
+  );
+  return `v1.${encode(iv)}.${encode(new Uint8Array(body))}`;
+}
+
+const caches = new WeakMap<
+  OpsEnv,
+  Map<string, { sealed: string; at: number; data: SealedWorkspace }>
+>();
+const TTL = 30_000;
+const LIMIT = 64;
+
+async function open(env: OpsEnv, id: string, sealed: string) {
+  let cache = caches.get(env);
+  if (!cache) {
+    cache = new Map();
+    caches.set(env, cache);
+  }
+  const now = Date.now();
+  const prior = cache.get(id);
+  if (
+    prior &&
+    prior.sealed === sealed &&
+    now >= prior.at &&
+    now - prior.at < TTL
+  )
+    return prior.data;
+  cache.delete(id);
+  const [v, nonce, body, ...extra] = sealed.split(".");
+  if (v !== "v1" || !nonce || !body || extra.length) throw unavailable();
+  const clear = await crypto.subtle.decrypt(
+    cipher(id, decode(nonce)),
+    await keyFor(env),
+    decode(body),
+  );
+  const data = JSON.parse(new TextDecoder().decode(clear)) as SealedWorkspace;
+  data.tenant = configOf(data.tenant, id);
+  if (cache.size >= LIMIT) cache.delete(cache.keys().next().value as string);
+  cache.set(id, { sealed, at: now, data });
+  return data;
+}
+
+// Only the decrypted payload is cached. This primary D1 read fences stale
+// HOSTS entries and invalidates every isolate on a lifecycle or config write.
+export async function workspace(
+  env: OpsEnv,
+  id: string,
+  access: "serve" | "wake" | "manage",
+) {
+  if (env.OA_ENV !== "staging" || !workspaceId(id)) throw unavailable();
+  const row =
+    await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
+      l.serving_mode, l.suspended_at, l.deleted_at
+    FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
+    JOIN install_lifecycle l ON l.install_id=i.id
+    WHERE w.install_id=? AND i.topology='shared' AND i.state!='deleted'`)
+      .bind(id)
+      .first<{
+        sealed: string;
+        app_host: string;
+        content_host: string;
+        vars: string;
+        state: string;
+        inputs_hash: string;
+        serving_mode: string | null;
+        suspended_at: number | null;
+        deleted_at: number | null;
+      }>();
+  if (
+    !row ||
+    (access === "serve" &&
+      (row.state !== "active" ||
+        row.serving_mode !== "serving" ||
+        row.suspended_at !== null ||
+        row.deleted_at !== null))
+  )
+    throw unavailable();
+  const data = await open(env, id, row.sealed);
+  const v = data.tenant.vars;
+  if (
+    row.app_host !== v.APP_HOST ||
+    row.content_host !== v.CONTENT_HOST ||
+    // Internal teardown must still work from the last authenticated config
+    // if a previous login job failed between the two writes.
+    (access === "serve" && row.vars !== data.settings)
+  )
+    throw unavailable();
+  return { data, row };
+}
+
+async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
+  const headers = { "cache-control": "private, no-store" };
+  const id = /^https:\/\/config\.internal\/workspaces\/([a-z0-9]+)$/.exec(
+    req.url,
+  )?.[1];
+  if (req.method === "GET" && workspaceId(id)) {
+    try {
+      const { data } = await workspace(env, id, access);
+      return Response.json(data.tenant, { headers });
+    } catch {
+      /* No errors, identifiers or config in logs or responses. */
+    }
+  }
+  return new Response(null, { status: 404, headers });
+}
+
+// Named service bindings only. A paused workspace must still wake to close
+// sockets, clear its marker and erase data, never to accept an edge request.
+export class TenantConfigService extends WorkerEntrypoint<OpsEnv> {
+  fetch(req: Request) {
+    return lookup(this.env, req, "serve");
+  }
+}
+export class WorkspaceWakeConfig extends WorkerEntrypoint<OpsEnv> {
+  fetch(req: Request) {
+    return lookup(this.env, req, "wake");
+  }
+}

@@ -193,7 +193,13 @@ fill_opt() {
   fi
 }
 
-cp wrangler.jsonc "$copy"
+# The App is a separate staging-only target. Before its first bootstrap
+# the platform deploy still publishes the new private entrypoints.
+if [ "$env" = staging ] && [ "${SHARED_RUNTIME_STAGE:-0}" != 1 ] && grep -q '"SHARED_' wrangler.jsonc; then
+  node --experimental-strip-types --no-warnings "$here/wrangler-env.ts" wrangler.jsonc staging dedicated > "$copy"
+else
+  cp wrangler.jsonc "$copy"
+fi
 # open-artifacts#2641: DOCS_PREVIEW opens doc creation and is staging only. A
 # prod deploy refuses a config (or the prod constants file) that mentions it,
 # and one it cannot parse, before anything is filled.
@@ -275,6 +281,11 @@ case "$app" in
     fill "GITHUB_REPOSITORY_ID_${up}" "${GITHUB_REPOSITORY_ID:-}" "$repo_id"
     ;;
   provisioner)
+    if [ "$env" = staging ] && [ "${SHARED_RUNTIME_STAGE:-0}" = 1 ]; then
+      fill HOSTS_KV_ID_STAGING "${HOSTS_KV_ID:-}" "$hex32"
+      fill BROKER_REGISTRY_ID_STAGING "${BROKER_REGISTRY_ID:-}" "$hex32"
+      fill DIRECTORY_REGISTRY_ID_STAGING "${DIRECTORY_REGISTRY_ID:-}" "$hex32"
+    fi
     fill "SIGNUP_DAILY_CAP_${up}" "${SIGNUP_DAILY_CAP:-}" "$cap"
     # Closed: each signup is acked and its row stays pending.
     fill "SIGNUPS_ENABLED_${up}" "${SIGNUPS_ENABLED:-}" "$onoff"

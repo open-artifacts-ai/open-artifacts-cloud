@@ -2386,9 +2386,11 @@ describe("WfpProvisioner.create", () => {
             assetBytes: async (v, b, path) => {
               inFlight++;
               maxInFlight = Math.max(maxInFlight, inFlight);
-              await new Promise((w) => setTimeout(w, 2));
-              inFlight--;
-              return r.assetBytes(v, b, path);
+              try {
+                return await r.assetBytes(v, b, path);
+              } finally {
+                inFlight--;
+              }
             },
           },
         ),
@@ -2407,15 +2409,18 @@ describe("WfpProvisioner.create", () => {
         bytes: enc(`asset ${i}`),
       }));
       const bad = new Set(["f03.bin", "f27.bin"]);
+      let releaseFirst!: () => void;
+      const laterRead = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
       const s = setup({
         release: makeRelease(
           { assets: files },
           {
             assetBytes: async (_v, _b, path) => {
               // The earlier bad file is the slowest to answer.
-              await new Promise((w) =>
-                setTimeout(w, path === "f03.bin" ? 30 : 1),
-              );
+              if (path === "f03.bin") await laterRead;
+              if (path === "f27.bin") releaseFirst();
               return bad.has(path)
                 ? enc("tampered")
                 : (files.find((x) => x.path === path) as ReleaseAsset).bytes;
@@ -3677,7 +3682,7 @@ describe("H-T4b round 1", () => {
       },
     );
 
-    it("the package index does not export the gates, and the package exports only its index and names", () => {
+    it("the package does not export the gates and only exposes approved Worker-safe subpaths", () => {
       for (const k of [
         "PROD_UNLOCKED",
         "ALLOW_ACCOUNT_TARGET",
@@ -3692,14 +3697,17 @@ describe("H-T4b round 1", () => {
       // "./versions" (H-DV: the scheduler's version order) are the
       // Worker-safe entries (no node:*, no gates); nothing else is reachable
       // by subpath. "./member-hash" (cloud #849) is pure Web Crypto: the
-      // member index's key derivation and hashes.
+      // member index's key derivation and hashes. "./shared" exposes only
+      // the tenant configuration contract and service-binding helpers.
       expect(Object.keys(pkg.exports)).toEqual([
         ".",
         "./jobs",
         "./member-hash",
         "./names",
         "./versions",
+        "./shared",
       ]);
+      expect(pkg.exports["./shared"].import).toBe("./dist/shared.js");
       expect(pkg.exports["./versions"].import).toBe("./dist/versions.js");
       expect(pkg.exports["./names"].import).toBe("./dist/names.js");
     });
@@ -4281,6 +4289,7 @@ describe("platform D1 migration (decisions 10, M1, M3)", () => {
       "directory_revoked_at",
       "directory_revoke_attempts",
       "directory_revoke_requested_at",
+      "topology",
     ]);
   });
 

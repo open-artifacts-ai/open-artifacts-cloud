@@ -1,19 +1,13 @@
-import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type CaptureIO, runCaptures } from "../src/capture.ts";
+import { type CaptureIO, idTokenOutcome, runCaptures } from "../src/capture.ts";
 import { FakeBrowser, loopbackHttp } from "../src/fake-idp/browser.ts";
 import { type FakeIdp, startFakeIdp } from "../src/fake-idp/server.ts";
 import { adminCreds, readBody, withCred } from "../src/http.ts";
-import {
-  groupMembers,
-  type LocalPair,
-  startLocalPair,
-} from "../src/local-pair.ts";
+import { type LocalPair, startLocalPair } from "../src/local-pair.ts";
 import { fileChecks, gaps, networkChecks } from "../src/preflight.ts";
-import type { Report } from "../src/report.ts";
 import {
   CALLBACK_GOOGLE,
   CAPTURE_FLOWS,
@@ -22,7 +16,7 @@ import {
 import { loadTargets, type Targets } from "../src/targets.ts";
 
 // The no-human rehearsal of the real-tenant sign-in step: the capture's real
-// code path (src/capture.ts, src/preflight.ts, the live suite's ID-token
+// code path (src/capture.ts, src/preflight.ts, the capture's ID-token
 // cases) end to end on the local pair, with a local auth broker and a fake
 // Google (src/fake-idp). A fake browser plays the human: it opens the URL the
 // capture offers, picks the named account, and its DevTools log holds the
@@ -38,57 +32,22 @@ const USERS = ["alice@oa-redline-a.fyi", "dave@oa-redline-c.fyi"];
 const CODE_TTL_MS = 30_000;
 const HUMAN_MS = 20_000;
 
-/** The live suite's ID-token cases, run as a child (bounded, own process group). */
-function runSuite(env: Record<string, string>): Promise<Report> {
-  const pkg = join(import.meta.dirname, "..");
-  const dir = mkdtempSync(join(tmpdir(), "oa-redline-rehearsal-report-"));
-  const report = join(dir, "report.json");
-  const child = spawn(
-    join(pkg, "node_modules", ".bin", "vitest"),
-    [
-      "run",
-      "-c",
-      "vitest.live.config.ts",
-      "live/signin.test.ts",
-      "-t",
-      "sign-in: ID tokens",
-    ],
-    {
-      cwd: pkg,
-      detached: true,
-      stdio: "ignore",
-      env: {
-        PATH: process.env.PATH ?? "",
-        HOME: process.env.HOME ?? "",
-        REDLINE_REPORT: report,
-        REDLINE_GATE: "0",
-        ...env,
-      },
-    },
-  );
-  const kill = () => {
-    try {
-      if (child.pid) process.kill(-child.pid, "SIGKILL");
-    } catch {}
-  };
-  const timer = setTimeout(kill, 240_000);
-  return new Promise<Report>((res, rej) => {
-    child.on("exit", () => {
-      clearTimeout(timer);
-      if (child.pid && groupMembers(child.pid).length) kill();
-      try {
-        res(JSON.parse(readFileSync(report, "utf8")) as Report);
-      } catch (e) {
-        rej(e);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
+// Cloud #264 retired the live ID-token cases. Exercise their verdict reader
+// directly against files produced by the real local capture.
+function outcome(
+  dir: string,
+  targets: Targets,
+  runNonce: string,
+  which: "hd" | "aud",
+) {
+  return idTokenOutcome(dir, targets, which, Date.now(), {
+    REDLINE_CAPTURE_RUN: "1",
+    REDLINE_CAPTURE_NONCE: runNonce,
   });
 }
 
 describe.skipIf(!on)(
-  "no-human rehearsal: capture -> suite on a fake IdP",
+  "no-human rehearsal: capture -> verdicts on a fake IdP",
   () => {
     let idp: FakeIdp;
     let pair: LocalPair;
@@ -217,7 +176,7 @@ describe.skipIf(!on)(
       return { io, seen, said };
     }
 
-    it("captures all 5 with per-prompt redeem under a 30 s code expiry, and the suite passes both ID-token cases", async () => {
+    it("captures all 5 with per-prompt redeem under a 30 s code expiry, and both ID-token cases pass", async () => {
       const dir = capDir();
       const h = human({ delayMs: HUMAN_MS });
       const v = await runCaptures(T, dir, h.io, {
@@ -272,37 +231,18 @@ describe.skipIf(!on)(
       expect(v.versions.a).not.toBe("unknown");
       expect(v.versions.b).toBe(v.versions.a);
 
-      const r = await runSuite({
-        REDLINE_TARGETS: pair.targets,
-        REDLINE_SIGNIN_CAPTURES: dir,
-        // As scripts/signin-capture.ts starts its suite child.
-        REDLINE_CAPTURE_RUN: "1",
-        REDLINE_CAPTURE_NONCE: v.runNonce,
-      });
-      const level = (n: string) =>
-        r.cases.find((c) => c.name === `sign-in: ID tokens > ${n}`);
-      // A pass from local verdicts says so (never a staging pass).
       const label = `fake IdP (local); redeemed by capture run ${v.runNonce.slice(0, 6)}`;
-      expect(
-        level("an ID token with hd of A at B's callback: no session"),
-      ).toMatchObject({ level: "pass", label });
-      expect(level("A's code and broker state at B: no session")).toMatchObject(
-        { level: "pass", label },
-      );
-
-      // The same verdicts read by a suite the capture didn't start (no run
-      // flag or nonce, as a forged or leftover file would be): unproven.
-      const forged = await runSuite({
-        REDLINE_TARGETS: pair.targets,
-        REDLINE_SIGNIN_CAPTURES: dir,
-      });
-      for (const c of forged.cases.filter((x) =>
-        x.name.startsWith("sign-in: ID tokens > "),
-      ))
-        expect(c).toMatchObject({
-          level: "unproven-live",
-          reason: "unproven: verdicts not from this capture run",
+      for (const which of ["hd", "aud"] as const) {
+        expect(outcome(dir, T, v.runNonce, which)).toEqual({
+          kind: "pass",
+          label,
         });
+        // A leftover file without this run's nonce proves neither case.
+        expect(idTokenOutcome(dir, T, which, Date.now(), {})).toEqual({
+          kind: "unproven",
+          reason: "verdicts not from this capture run",
+        });
+      }
     }, 300_000);
 
     it("an expired code (a delayed redeem) is a fail with its reason, never a pass", async () => {
@@ -324,36 +264,19 @@ describe.skipIf(!on)(
         /^A's credential at A \(rl-a; expected signed in \(302 with a session cookie\)\): A's credential failed at A \(status 302, .*; to \/sign-in\?error=failed\) \[install: \(stage unavailable\)\]$/,
       );
 
-      const r = await runSuite({
-        REDLINE_TARGETS: pair.targets,
-        REDLINE_SIGNIN_CAPTURES: dir,
-        // As scripts/signin-capture.ts starts its suite child.
-        REDLINE_CAPTURE_RUN: "1",
-        REDLINE_CAPTURE_NONCE: v.runNonce,
-      });
-      const hd = r.cases.find(
-        (c) =>
-          c.name ===
-          "sign-in: ID tokens > an ID token with hd of A at B's callback: no session",
-      );
+      const hd = outcome(dir, T, v.runNonce, "hd");
       expect(hd).toMatchObject({
-        level: "fail",
-        leg: "A's credential at A",
-        host: "rl-a",
+        kind: "fail",
+        error: {
+          message: expect.stringMatching(
+            /^\[a-alice\] A's credential at A \(rl-a; .*error=failed/,
+          ),
+          redline: { leg: "A's credential at A", host: "rl-a" },
+        },
       });
-      expect(hd?.reason).toMatch(
-        /^\[a-alice\] A's credential at A \(rl-a; .*error=failed/,
-      );
-      // The aud case's flows weren't captured: unproven with the reason.
-      expect(
-        r.cases.find(
-          (c) =>
-            c.name ===
-            "sign-in: ID tokens > A's code and broker state at B: no session",
-        ),
-      ).toMatchObject({
-        level: "unproven-live",
-        reason: "unproven: not captured (a-alice-replay)",
+      expect(outcome(dir, T, v.runNonce, "aud")).toEqual({
+        kind: "unproven",
+        reason: "not captured (a-alice-replay)",
       });
     }, 300_000);
   },

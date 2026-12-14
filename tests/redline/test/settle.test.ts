@@ -21,6 +21,7 @@ import type { Target } from "../src/targets.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const target = { name: "rl-b", app: "http://rl-b.invalid" } as Target;
@@ -261,16 +262,18 @@ describe("setup publish timeout", () => {
   });
 
   it("is bounded by its own limit, not the suite's shorter per-fetch one", async () => {
+    const deadlines = vi.spyOn(AbortSignal, "timeout");
     let calls = 0;
     const slowOk: typeof fetch = async () => {
       calls++;
-      await new Promise((r) => setTimeout(r, 60));
       return new Response('{"id":"x"}', { status: 201 });
     };
     const { res, text } = await setupFetch("rl-b", req(), {
       ms: 5_000,
       fetch: boundFetch(slowOk, 10),
     });
+    expect(deadlines).toHaveBeenCalledWith(5000);
+    expect(deadlines).not.toHaveBeenCalledWith(10);
     expect([res.status, text, calls]).toEqual([201, '{"id":"x"}', 1]);
   });
 
@@ -283,6 +286,7 @@ describe("setup publish timeout", () => {
   });
 
   it("call() with setupOn uses it (a stalled publish is infra, never retried)", async () => {
+    const deadlines = vi.spyOn(AbortSignal, "timeout");
     const f = vi.fn(stalled);
     vi.stubGlobal("fetch", boundFetch(f, 10));
     // SETUP_PUBLISH_MS would take a minute: prove the 10 ms bound is bypassed
@@ -296,7 +300,7 @@ describe("setup publish timeout", () => {
       "rl-b create throwaway",
       { setupOn: "rl-b" },
     );
-    await new Promise((r) => setTimeout(r, 50));
+    expect(deadlines).not.toHaveBeenCalledWith(10);
     expect(f).toHaveBeenCalledTimes(1);
     c.abort(new Error("caller abort"));
     await expect(p).rejects.toThrow("caller abort");

@@ -12,6 +12,7 @@ import {
   platformNames,
   RECORD_FILE,
   r2ReleaseReader,
+  retryBackoff,
   TEST_HOOKS_DEFINE,
 } from "@oa/provision";
 import { InventoryInstallsSchema } from "@oa/provisioning-contract";
@@ -247,12 +248,17 @@ export function retryAfterMs(
 }
 
 /** Sleeps `ms`; true if `signal` aborted first (or already had). */
-async function sleepOrAbort(
-  sleep: (ms: number) => Promise<void>,
+async function retryAborted(
+  advance: ((ms: number) => Promise<void>) | undefined,
   ms: number,
   signal: AbortSignal | null | undefined,
 ): Promise<boolean> {
-  if (!signal) return sleep(ms).then(() => false);
+  if (!advance)
+    return retryBackoff(ms, signal).then(
+      () => false,
+      () => true,
+    );
+  if (!signal) return advance(ms).then(() => false);
   if (signal.aborted) return true;
   let onAbort = () => {};
   const aborted = new Promise<true>((r) => {
@@ -260,7 +266,10 @@ async function sleepOrAbort(
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    return await Promise.race([sleep(ms).then(() => false as const), aborted]);
+    return await Promise.race([
+      advance(ms).then(() => false as const),
+      aborted,
+    ]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -279,8 +288,6 @@ export function cfApiFetch(
   f: typeof fetch,
   o: { sleep?: (ms: number) => Promise<void>; waitBudgetMs?: number } = {},
 ) {
-  const sleep =
-    o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   let budget = o.waitBudgetMs ?? CF_429_WAIT_BUDGET_MS;
   let limited: InfraError | undefined;
   const wrapped = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -309,7 +316,7 @@ export function cfApiFetch(
       }
       budget -= wait;
       note(`${RETRIED_REQUEST_PREFIX}429 GET (prodClean Cloudflare API)`);
-      if (await sleepOrAbort(sleep, wait, init?.signal)) {
+      if (await retryAborted(o.sleep, wait, init?.signal)) {
         limited = new InfraError(
           "prodClean Cloudflare API answered 429 (rate limited) and the read's time ran out while waiting",
         );

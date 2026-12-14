@@ -164,6 +164,32 @@ export function hostedVarProblem(k: string, v: string): string | undefined {
   return why ? `invalid var ${k}: ${why}` : undefined;
 }
 
+/** Both hosted runtimes enforce the same allowlist and owner-only join rule. */
+export function validateHostedVars(
+  vars: Readonly<Record<string, string>>,
+): boolean {
+  // vars: allowlist first
+  for (const [k, v] of Object.entries(vars)) {
+    const why = hostedVarProblem(k, v);
+    if (why) throw new Error(why);
+  }
+  // #2520: `member` only with the owner's marker and one domain, and the
+  // marker only with `member`: an operator-typed domain never auto-joins.
+  const member = vars.AUTH_DOMAIN_JOIN === "member";
+  if (member !== (vars.AUTH_DOMAIN_JOIN_SOURCE === "owner"))
+    throw new Error(
+      'AUTH_DOMAIN_JOIN must be "invite" unless the owner\'s change set "member" with AUTH_DOMAIN_JOIN_SOURCE "owner" (#2520)',
+    );
+  if (
+    member &&
+    (vars.AUTH_DOMAINS ?? "").split(",").filter(Boolean).length !== 1
+  )
+    throw new Error(
+      'AUTH_DOMAIN_JOIN "member" needs exactly one domain (#2520)',
+    );
+  return member;
+}
+
 const PASSTHROUGH = [
   "TIER",
   "GOOGLE_CLIENT_ID",
@@ -415,25 +441,7 @@ export function userWorkerMetadata(
   // open-artifacts#2641: DOCS_PREVIEW is staging only, whatever the value.
   if (i.vars.DOCS_PREVIEW !== undefined && r.env === "prod")
     throw new Error("DOCS_PREVIEW is staging only; prod refuses it");
-  // vars: allowlist first
-  for (const [k, v] of Object.entries(i.vars)) {
-    const why = hostedVarProblem(k, v);
-    if (why) throw new Error(why);
-  }
-  // #2520: `member` only with the owner's marker and one domain, and the
-  // marker only with `member`: an operator-typed domain never auto-joins.
-  const member = i.vars.AUTH_DOMAIN_JOIN === "member";
-  if (member !== (i.vars.AUTH_DOMAIN_JOIN_SOURCE === "owner"))
-    throw new Error(
-      'AUTH_DOMAIN_JOIN must be "invite" unless the owner\'s change set "member" with AUTH_DOMAIN_JOIN_SOURCE "owner" (#2520)',
-    );
-  if (
-    member &&
-    (i.vars.AUTH_DOMAINS ?? "").split(",").filter(Boolean).length !== 1
-  )
-    throw new Error(
-      'AUTH_DOMAIN_JOIN "member" needs exactly one domain (#2520)',
-    );
+  const member = validateHostedVars(i.vars);
   if (i.vars.TEST_DOMAIN !== undefined && (!i.testHooks || r.env === "prod"))
     throw new Error(
       "TEST_DOMAIN is only allowed on test-hook installs outside prod",

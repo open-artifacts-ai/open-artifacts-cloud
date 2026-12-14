@@ -980,7 +980,6 @@ describe("D: publishRelease", () => {
         seen.inFlight++;
         seen.max = Math.max(seen.max, seen.inFlight);
         try {
-          await new Promise((r) => setTimeout(r, 5));
           if (failKey?.(key)) throw new Error("boom: put failed");
           const out = await orig(key, bytes, cond);
           seen.order.push(key);

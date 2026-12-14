@@ -53,6 +53,7 @@ import {
 import { deployEnv, transient } from "./provisioner.js";
 import { refused } from "./recheck.js";
 import { KEY_LIVE_WAITS_MS } from "./redline.js";
+import { refreshShared } from "./shared.js";
 import { auditStatement, jobStep } from "./steps.js";
 import type { CreateCtx } from "./workflow.js";
 
@@ -311,6 +312,8 @@ async function putMode(
       throw e;
     }
   }
+  if (row.topology === "shared")
+    return refreshShared(ctx, job.installId, merged);
   const w = await renderOptions(ctx, {
     jobId: job.jobId,
     label,
@@ -435,7 +438,7 @@ export async function setOAuthStore(
   want: SetWant,
 ): Promise<void> {
   const { jobId } = job;
-  const mode = want.mode;
+  const mode = job.shared ? undefined : want.mode;
   if (mode !== undefined)
     await jobStep(ctx, step, jobId, "precheck", OAUTH_READ_STEP, () =>
       checkModeChange(ctx, job, mode),

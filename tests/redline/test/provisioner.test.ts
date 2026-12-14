@@ -140,7 +140,7 @@ describe("pollUntil", () => {
   it("stops when done holds, else at the bound with the last value", async () => {
     let t = 0;
     let n = 0;
-    const sleep = async (ms: number) => {
+    const advance = async (ms: number) => {
       t += ms;
     };
     const read = async () => ++n;
@@ -150,7 +150,7 @@ describe("pollUntil", () => {
         (v) => v === 3,
         60_000,
         5_000,
-        sleep,
+        advance,
         () => t,
       ),
     ).toEqual({ value: 3, met: true });
@@ -162,7 +162,7 @@ describe("pollUntil", () => {
         () => false,
         20_000,
         5_000,
-        sleep,
+        advance,
         () => t,
       ),
     ).toEqual({ value: 5, met: false });

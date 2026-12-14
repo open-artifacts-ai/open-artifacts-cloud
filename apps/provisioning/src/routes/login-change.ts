@@ -23,9 +23,10 @@ import { ulid } from "../ulid.js";
 // ASSERTION_SKEW_MS).
 //
 // Exactly two vars change, AUTH_DOMAINS and AUTH_DOMAIN_JOIN (with its
-// platform-only marker AUTH_DOMAIN_JOIN_SOURCE=owner when `member`): the write
-// is installs.vars, compare-and-set on row_version, in one batch with the
-// `update` job (a `login` variant) that redeploys that one install and the
+// platform-only marker AUTH_DOMAIN_JOIN_SOURCE=owner when `member`). A
+// dedicated install writes installs.vars. A shared install stages only the
+// domain change until ManageInstall can seal it. Both compare row_version
+// in the same batch as the system update job and the
 // install.login_change hosted_audit row. A nonce is stored per install; a
 // replay is a 409 and never applies twice. LOGIN_CHANGE must be "1", or the
 // install's slug listed in LOGIN_CHANGE_SLUGS; otherwise the route is the
@@ -229,6 +230,7 @@ async function sha256Hex(s: string): Promise<string> {
 }
 
 type Row = {
+  topology: "shared" | "dedicated";
   id: string;
   state: string;
   vars: string | null;
@@ -241,7 +243,7 @@ type Row = {
   deleted_at: number | null;
 };
 
-const ROW_SQL = `SELECT i.id, i.state, i.vars, i.row_version, i.test_hooks, l.source, l.tier, l.serving_mode, l.suspended_at, l.deleted_at
+const ROW_SQL = `SELECT i.id, i.topology, i.state, i.vars, i.row_version, i.test_hooks, l.source, l.tier, l.serving_mode, l.suspended_at, l.deleted_at
 FROM installs i JOIN install_lifecycle l ON l.install_id = i.id WHERE i.id = ?1`;
 
 const isConstraint = (e: unknown) =>
@@ -415,8 +417,8 @@ export async function loginChange(
   if ((today?.n ?? 0) >= LOGIN_CHANGES_PER_DAY)
     return reply(429, "rate_limited");
 
-  // One batch: the CAS guard (a lost race aborts it), the vars write, the job
-  // and the audit row. The unique open-job index aborts it too.
+  // A queued or failed shared job leaves the last serving config intact.
+  // The unique open-job index and the version guard fence competing writes.
   const jobId = ulid(now);
   const detail = JSON.stringify({
     before: { domains: domainsOf(before), join: joinOf(before) },
@@ -431,9 +433,27 @@ export async function loginChange(
       env.PLATFORM_DB.prepare(
         "INSERT INTO jobs (id) SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM installs WHERE id = ?1 AND row_version = ?2)",
       ).bind(install, row.row_version),
-      env.PLATFORM_DB.prepare(
-        "UPDATE installs SET vars = ?3, updated_at = ?4 WHERE id = ?1 AND row_version = ?2",
-      ).bind(install, row.row_version, JSON.stringify(after), now),
+      ...(row.topology === "shared"
+        ? [
+            env.PLATFORM_DB.prepare(
+              "UPDATE shared_workspaces SET login_change=? WHERE install_id=?",
+            ).bind(
+              JSON.stringify({
+                jobId,
+                domains: domains.join(","),
+                join: after.AUTH_DOMAIN_JOIN,
+              }),
+              install,
+            ),
+            env.PLATFORM_DB.prepare(
+              "INSERT INTO jobs (id) SELECT NULL WHERE changes() <> 1",
+            ),
+          ]
+        : [
+            env.PLATFORM_DB.prepare(
+              "UPDATE installs SET vars = ?3, updated_at = ?4 WHERE id = ?1 AND row_version = ?2",
+            ).bind(install, row.row_version, JSON.stringify(after), now),
+          ]),
       env.PLATFORM_DB.prepare(
         `INSERT INTO jobs (id, kind, workflow, install_id, signup_id, parent_job_id, actor_kind, actor_key, actor_label, token_id, request_id, body_hash, args, status, created_at, updated_at)
 VALUES (?1, 'update', 'manage_install', ?2, NULL, NULL, 'system', ?3, 'login-change', NULL, ?4, ?5, ?6, 'queued', ?7, ?7)`,

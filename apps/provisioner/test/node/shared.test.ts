@@ -1,0 +1,493 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ConsumerEnv } from "../../src/consumer.js";
+import { runManage } from "../../src/manage.js";
+import { refreshShared } from "../../src/shared.js";
+import {
+  TenantConfigService,
+  WorkspaceWakeConfig,
+  workspace,
+} from "../../src/tenant-config.js";
+import { runCreate, startShared } from "../../src/workflow.js";
+import {
+  type CreateSeed,
+  EMAIL,
+  event,
+  seedCreate,
+  seedJob,
+  seedToken,
+  stepRunner,
+  world,
+} from "./world.js";
+
+async function setup() {
+  const w = await world({ releases: [] });
+  const kv = (id: string) => {
+    const map = w.fake.kvValues(id);
+    return {
+      get: async (key: string) => map.get(key) ?? null,
+      put: async (key: string, value: string) => {
+        map.set(key, value);
+      },
+      delete: async (key: string) => {
+        map.delete(key);
+      },
+    } as unknown as KVNamespace;
+  };
+  const control = {
+    version: vi.fn(async () => "0.504.0"),
+    run: vi.fn(async () => {}),
+    purge: vi.fn(async () => true),
+    cutSessions: vi.fn(async () => {}),
+  };
+  const soloStart = vi.fn(
+    async () =>
+      ({
+        ok: true,
+        tier: "solo",
+        status: "active",
+        trialEndsAt: null,
+        graceUntil: null,
+        soloTrialEndsAt: 1,
+        version: 1,
+      }) as const,
+  );
+  const env = Object.assign(w.ctx.env, {
+    HOSTS: kv(w.hostsId),
+    BROKER_REGISTRY: kv(w.regId),
+    DIRECTORY_REGISTRY: kv(w.dirId),
+    SHARED_CONTROL: control,
+    OPTOUT_ROOT_KEY: "r".repeat(48),
+    OPTOUT_LIST: "1",
+    MEMBER_INDEX: "1",
+    SIGNUPS_ENABLED: "true",
+    SIGNUP_DAILY_CAP: "1",
+    PROVISION_INSTALL: {} as ConsumerEnv["PROVISION_INSTALL"],
+    BILLING: { soloStart },
+  });
+  const seed = (o: CreateSeed) => {
+    const s = seedCreate(w, o);
+    w.db
+      .prepare("UPDATE signups SET topology='shared' WHERE signup_id=?")
+      .run(s.signupId);
+    if (o.source === "self-serve")
+      w.db
+        .prepare(
+          "UPDATE signups SET status='pending',admitted_at=NULL WHERE signup_id=?",
+        )
+        .run(s.signupId);
+    return s;
+  };
+  const fast = async (jobId: string) => {
+    const bg: Promise<unknown>[] = [];
+    await startShared({ env, io: w.ctx.io }, jobId, (p) => bg.push(p));
+    await Promise.all(bg);
+  };
+  const active = async (slug: string, o: Partial<CreateSeed> = {}) => {
+    const s = seed({ slug, ...o });
+    await fast(s.jobId);
+    expect(w.job(s.jobId)?.status).toBe("done");
+    expect(w.status(s.installId)).toMatchObject({
+      state: "active",
+      serving_mode: "serving",
+      signup_status: "ready",
+    });
+    return s.installId;
+  };
+  const manage = async (
+    installId: string,
+    kind: string,
+    args: Record<string, unknown> = {},
+    actor: "system" | "admin" | "token" = "admin",
+  ) => {
+    const id = seedJob(w, {
+      kind,
+      installId,
+      args,
+      actor,
+      ...(actor === "token"
+        ? { tokenId: seedToken(w, { kind: "oauth" }) }
+        : {}),
+    });
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+    expect(w.job(id)?.status).toBe("done");
+  };
+  const stageLogin = (installId: string, domains: string, join = "invite") => {
+    const jobId = seedJob(w, {
+      kind: "update",
+      installId,
+      args: { login: true },
+      actor: "system",
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET login_change=? WHERE install_id=?")
+      .run(JSON.stringify({ jobId, domains, join }), installId);
+    return jobId;
+  };
+  const config = async (id: string) =>
+    (await workspace(env, id, "serve")).data.tenant.vars;
+  const edge = new TenantConfigService({} as ExecutionContext, env);
+  const wake = new WorkspaceWakeConfig({} as ExecutionContext, env);
+  const request = (id: string) =>
+    new Request("https://config.internal/workspaces/" + id);
+  return {
+    w,
+    env,
+    fast,
+    active,
+    seed,
+    manage,
+    stageLogin,
+    config,
+    edge,
+    wake,
+    request,
+    soloStart,
+    control,
+  };
+}
+
+describe("shared staging installs", () => {
+  it("serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning", async () => {
+    const { w, env, fast, seed, config } = await setup();
+    const token = vi.spyOn(env.PROVISION_TOKEN, "get");
+    const io = vi.spyOn(w.ctx.io, "fetch");
+    const { jobId, installId: id } = seed({ slug: "shared-fast" });
+    await fast(jobId);
+    const v = await config(id);
+    await fast(jobId);
+    expect((await config(id)).SESSION_SECRET).toBe(v.SESSION_SECRET);
+    expect(w.hosts("shared-fast")).toEqual([`shared:${id}`, `shared:${id}`]);
+    expect(w.install(id)).toMatchObject({
+      topology: "shared",
+      state: "active",
+      d1_id: null,
+      kv_id: null,
+      version: "0.504.0",
+    });
+    expect(w.status(id)).toMatchObject({
+      signup_status: "ready",
+      active_job_id: null,
+    });
+    expect(w.signin(id)).toMatchObject({
+      installId: id,
+      domains: ["finqore.test"],
+      origin: "https://shared-fast.open-artifacts-staging.app",
+    });
+    expect(
+      new Set([
+        v.SESSION_SECRET,
+        v.CONTENT_SIGNING_KEY,
+        v.INSTALL_OPTOUT_KEY,
+        v.DIRECTORY_TOKEN_KEY,
+      ]).size,
+    ).toBe(4);
+    expect(v).toMatchObject({
+      TIER: "business",
+      DIRECTORY_TOKEN_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
+      DIRECTORY_BROKER_URL: "https://directory.open-artifacts-staging.app",
+      OPTOUT_PLATFORM: "on",
+      OPTOUT_UNSUBSCRIBE_URL:
+        "https://signup.open-artifacts-staging.app/unsubscribe",
+    });
+    expect(v.OWNER_EMAIL).toBe(EMAIL);
+    expect(v.MEMBER_HASH_KEY).toBeTruthy();
+    expect(v.OPTOUT_HASH_KEY).toBeTruthy();
+    expect(w.all("SELECT * FROM signup_secret")).toEqual([]);
+    const atRest = JSON.stringify([
+      w.all("SELECT * FROM shared_workspaces"),
+      w.install(id)?.vars,
+      w.job(jobId),
+      w.all("SELECT * FROM hosted_audit"),
+    ]);
+    for (const secret of [
+      EMAIL,
+      v.SESSION_SECRET,
+      v.CONTENT_SIGNING_KEY,
+      v.INSTALL_OPTOUT_KEY,
+      v.BROKER_SIGNING_KEY,
+      v.DIRECTORY_TOKEN_KEY,
+    ])
+      expect(atRest).not.toContain(secret);
+    expect(token).not.toHaveBeenCalled();
+    expect(io).not.toHaveBeenCalled();
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("keeps daily admission, billing and welcome on the self-serve path", async () => {
+    const { w, active, seed, fast, soloStart } = await setup();
+    const vars = {
+      AUTH_PROVIDERS: "google,email",
+      AUTH_DOMAINS: "finqore.test",
+      TIER: "trial",
+    };
+    const id = await active("shared-solo", {
+      source: "self-serve",
+      vars,
+      sendWelcome: true,
+    });
+    const second = seed({ slug: "shared-next", source: "self-serve", vars });
+    await fast(second.jobId);
+    expect(w.signup(second.signupId)?.status).toBe("waiting_cap");
+    expect(w.install(second.installId)).toBeUndefined();
+    expect(soloStart).toHaveBeenCalledExactlyOnceWith(id, {
+      installId: id,
+      origin: "https://shared-solo.open-artifacts-staging.app",
+    });
+    expect(w.mail).toHaveLength(1);
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("rejects swapped ciphertext, stale settings, missing config, forged IDs and non-private URLs after a cache hit", async () => {
+    const { w, active, edge, wake, request, config } = await setup();
+    const id = await active("shared-alpha");
+    const other = await active("shared-bravo");
+    expect((await config(id)).SESSION_SECRET).not.toBe(
+      (await config(other)).SESSION_SECRET,
+    );
+    expect((await edge.fetch(request(id))).status).toBe(200);
+    for (const req of [
+      request(id + "/more"),
+      request(id + "?x=1"),
+      request("i000000admin"),
+      new Request(request(id), { method: "POST" }),
+      new Request("https://public.test/workspaces/" + id),
+    ])
+      expect((await edge.fetch(req)).status).toBe(404);
+    w.db
+      .prepare(
+        "UPDATE shared_workspaces SET sealed=(SELECT sealed FROM shared_workspaces WHERE install_id=?) WHERE install_id=?",
+      )
+      .run(other, id);
+    expect((await edge.fetch(request(id))).status).toBe(404);
+    expect((await wake.fetch(request(id))).status).toBe(404);
+    w.db.prepare("UPDATE installs SET vars='{}' WHERE id=?").run(other);
+    expect((await edge.fetch(request(other))).status).toBe(404);
+    expect((await wake.fetch(request(other))).status).toBe(200);
+    w.db.prepare("DELETE FROM shared_workspaces WHERE install_id=?").run(id);
+    expect((await edge.fetch(request(id))).status).toBe(404);
+  });
+
+  it("can close and purge a workspace with stale public settings", async () => {
+    const { w, active, manage, edge, wake, request, control } = await setup();
+    const id = await active("shared-stale");
+    w.db.prepare("UPDATE installs SET vars='{}' WHERE id=?").run(id);
+    expect((await edge.fetch(request(id))).status).toBe(404);
+    await manage(id, "delete");
+    expect((await wake.fetch(request(id))).status).toBe(200);
+    await manage(id, "purge");
+    expect(control.purge).toHaveBeenCalledWith(id);
+    expect(w.install(id)?.state).toBe("deleted");
+    expect((await wake.fetch(request(id))).status).toBe(404);
+  });
+
+  it("recovers a partial signup with its original keys through the queued workflow", async () => {
+    const { w, env, seed, fast, config } = await setup();
+    const { jobId, installId: id } = seed({ slug: "shared-recovery" });
+    vi.spyOn(env.HOSTS, "put").mockRejectedValueOnce(
+      new Error("KV unavailable"),
+    );
+    await expect(fast(jobId)).rejects.toThrow();
+    await expect(config(id)).rejects.toThrow();
+    const first = (await workspace(env, id, "manage")).data.tenant.vars
+      .SESSION_SECRET;
+    const runner = stepRunner(w.clock);
+    await runCreate(w.ctx, event(jobId), runner.step);
+    expect((await config(id)).SESSION_SECRET).toBe(first);
+    expect(JSON.stringify(runner.log)).not.toContain(first);
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("gates stale KV immediately, permits internal wakes, preserves siblings and purges only the target", async () => {
+    const { w, active, manage, config, edge, wake, request, control } =
+      await setup();
+    const id = await active("shared-life");
+    const other = await active("shared-stays");
+    const v = await config(id);
+    await manage(id, "suspend", { reason: "test" });
+    expect(w.hosts("shared-life")).toEqual(
+      Array(2).fill("paused:shared:" + id),
+    );
+    expect(w.signin(id)?.disabled).toBe(true);
+    expect((await edge.fetch(request(id))).status).toBe(404);
+    expect((await wake.fetch(request(id))).status).toBe(200);
+    await manage(id, "resume");
+    expect((await config(id)).SESSION_SECRET).toBe(v.SESSION_SECRET);
+    expect(w.hosts("shared-life")).toEqual(Array(2).fill("shared:" + id));
+    await manage(id, "delete");
+    expect(w.hosts("shared-life")).toEqual(
+      Array(2).fill("closed:shared:" + id),
+    );
+    await expect(config(id)).rejects.toThrow();
+    await manage(id, "restore");
+    expect((await config(id)).APP_HOST).toBe(v.APP_HOST);
+    await manage(id, "delete");
+    control.purge.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    await manage(id, "purge");
+    expect(w.install(id)).toMatchObject({ state: "deleted", owner_email: "" });
+    expect(w.hosts("shared-life")).toEqual([undefined, undefined]);
+    expect((await wake.fetch(request(id))).status).toBe(404);
+    expect(control.purge.mock.calls).toEqual([[id], [id], [id]]);
+    expect(
+      control.run.mock.calls.filter(
+        (args: unknown[]) => args[1] === "oa:directory-disconnect",
+      ),
+    ).toHaveLength(1);
+    expect((await config(other)).APP_HOST).toBe(
+      "shared-stays.open-artifacts-staging.app",
+    );
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("rejects unowned domains before publishing or changing an active configuration", async () => {
+    const { w, active, config } = await setup();
+    const a = await active("shared-owned");
+    const b = await active("shared-sibling");
+    const prior = await config(a);
+    await expect(
+      refreshShared(w.ctx, a, {
+        ...JSON.parse(w.install(a)?.vars as string),
+        SITE_HOSTS: (await config(b)).APP_HOST as string,
+      }),
+    ).rejects.toThrow("unavailable");
+    expect(await config(a)).toEqual(prior);
+    expect(w.hosts("shared-sibling")).toEqual(Array(2).fill("shared:" + b));
+  });
+
+  it("refuses invalid hosted vars and unproven auto-join before publication", async () => {
+    const { w, active, config } = await setup();
+    const id = await active("shared-check");
+    const prior = await config(id);
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    for (const changes of [
+      { UNKNOWN_VAR: "bad" },
+      { EMAIL_DAILY_CAP: "0" },
+      { AUTH_DOMAIN_JOIN: "auto" },
+      { AUTH_DOMAIN_JOIN: "member" },
+      {
+        AUTH_DOMAIN_JOIN: "member",
+        AUTH_DOMAIN_JOIN_SOURCE: "owner",
+        AUTH_PROVIDERS: "email",
+      },
+      { AUTH_DOMAIN_JOIN: "invite", AUTH_DOMAIN_JOIN_SOURCE: "owner" },
+      {
+        AUTH_DOMAINS: "one.test,two.test",
+        AUTH_DOMAIN_JOIN: "member",
+        AUTH_DOMAIN_JOIN_SOURCE: "owner",
+      },
+    ]) {
+      await expect(
+        refreshShared(w.ctx, id, { ...settings, ...changes }),
+      ).rejects.toThrow("unavailable");
+    }
+    expect(await config(id)).toEqual(prior);
+    expect(w.signin(id).domains).toEqual(["finqore.test"]);
+  });
+
+  it("cannot apply a superseded shared login job", async () => {
+    const { w, active, stageLogin, config } = await setup();
+    const id = await active("shared-stale-job");
+    const before = await config(id);
+    const job = stageLogin(id, "acme.test", "member");
+    w.db
+      .prepare("UPDATE shared_workspaces SET login_change=? WHERE install_id=?")
+      .run(
+        JSON.stringify({
+          jobId: "another",
+          domains: "another.test",
+          join: "member",
+        }),
+        id,
+      );
+    await expect(
+      runManage(w.ctx, event(job), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(job)?.status).toBe("failed");
+    expect(await config(id)).toEqual(before);
+    expect(w.signin(id).domains).toEqual(["finqore.test"]);
+  });
+
+  it("keeps serving on a failed seal write, then publishes a matching login change and directory key", async () => {
+    const { w, env, active, config, stageLogin, edge, request } = await setup();
+    env.OPTOUT_LIST = "0";
+    const id = await active("shared-atomic", {
+      vars: { TIER: "team", AUTH_PROVIDERS: "google", AUTH_DOMAINS: "" },
+    });
+    const before = await config(id);
+    expect(before.TIER).toBe("team");
+    expect(before.DIRECTORY_TOKEN_KEY).toBeUndefined();
+    expect(before.OPTOUT_PLATFORM).toBeUndefined();
+    expect(before.OPTOUT_UNSUBSCRIBE_URL).toBeUndefined();
+    expect(before.OPTOUT_HASH_KEY).toBeUndefined();
+    const raw = w.install(id)?.vars;
+    const failed = stageLogin(id, "acme.test", "member");
+    expect(await config(id)).toEqual(before);
+    w.db.exec(
+      "CREATE TRIGGER fail_seal BEFORE UPDATE OF sealed ON shared_workspaces BEGIN SELECT RAISE(ABORT,'write failed'); END",
+    );
+    await expect(
+      runManage(w.ctx, event(failed), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(failed)?.status).toBe("failed");
+    expect(w.install(id)?.vars).toBe(raw);
+    expect((await edge.fetch(request(id))).status).toBe(200);
+    expect(await config(id)).toEqual(before);
+    expect(w.signin(id).domains).toEqual([]);
+    w.db.exec("DROP TRIGGER fail_seal");
+    const retry = stageLogin(id, "acme.test", "member");
+    await runManage(w.ctx, event(retry), stepRunner(w.clock).step);
+    expect(w.job(retry)?.status).toBe("done");
+    const updated = await config(id);
+    expect(updated).toMatchObject({
+      AUTH_DOMAINS: "acme.test",
+      AUTH_DOMAIN_JOIN: "member",
+      AUTH_DOMAIN_JOIN_SOURCE: "owner",
+      DIRECTORY_TOKEN_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
+      SESSION_SECRET: before.SESSION_SECRET,
+    });
+    expect(w.signin(id).domains).toEqual(["acme.test"]);
+    const clear = stageLogin(id, "");
+    await runManage(w.ctx, event(clear), stepRunner(w.clock).step);
+    expect((await config(id)).AUTH_DOMAIN_JOIN_SOURCE).toBeUndefined();
+    expect((await config(id)).DIRECTORY_BROKER_URL).toBeUndefined();
+    const restore = stageLogin(id, "acme.test");
+    await runManage(w.ctx, event(restore), stepRunner(w.clock).step);
+    expect((await config(id)).DIRECTORY_TOKEN_KEY).toBe(
+      updated.DIRECTORY_TOKEN_KEY,
+    );
+  });
+
+  it("re-seals login, site hosts and domain-code changes without an upload or key rotation", async () => {
+    const { w, active, manage, config, stageLogin } = await setup();
+    const id = await active("shared-settings", {
+      vars: {
+        AUTH_PROVIDERS: "email",
+        AUTH_DOMAINS: "finqore.test",
+        TIER: "business",
+      },
+    });
+    const first = await config(id);
+    for (const enabled of [true, false]) {
+      await manage(id, "update", { domainCodes: enabled }, "token");
+      expect((await config(id)).EMAIL_CODE_DOMAIN).toBe(
+        enabled ? "on" : undefined,
+      );
+    }
+    const job = stageLogin(id, "");
+    expect((await config(id)).AUTH_DOMAINS).toBe("finqore.test");
+    await runManage(w.ctx, event(job), stepRunner(w.clock).step);
+    expect(w.job(job)?.status).toBe("done");
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    expect((await config(id)).AUTH_DOMAINS).toBeUndefined();
+    expect(w.signin(id).domains).toEqual([]);
+    w.db
+      .prepare("INSERT INTO hosts(host,install_id) VALUES(?,?)")
+      .run("site.example.test", id);
+    await refreshShared(w.ctx, id, {
+      ...settings,
+      SITE_HOSTS: "site.example.test",
+    });
+    expect((await config(id)).SITE_HOSTS).toBe("site.example.test");
+    expect((await config(id)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+});

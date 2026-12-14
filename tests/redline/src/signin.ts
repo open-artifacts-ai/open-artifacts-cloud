@@ -1,3 +1,4 @@
+import { retryBackoff } from "@oa/provision";
 import {
   describeRes,
   HookError,
@@ -316,8 +317,6 @@ export async function expectTurnstileRequired(
     );
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 /**
  * How long to wait for an emailed code: well past the server's 3 s email
  * timeout (EMAIL_TIMEOUT_MS), since the send starts after the response and
@@ -361,7 +360,7 @@ export async function otpOutcome(
         return { outcome: e.outcome ?? "no_outcome" };
     }
     if (Date.now() >= end) return { outcome: "pending" };
-    await sleep(Math.min(OTP_POLL_MS, Math.max(0, end - Date.now())));
+    await retryBackoff(Math.min(OTP_POLL_MS, Math.max(0, end - Date.now())));
   }
 }
 
@@ -404,7 +403,7 @@ export async function requestOtp(
 ): Promise<{ pending: CookiePair; code: string; requested: CodeRequested }> {
   const request = o.request ?? requestCode;
   const outcome = o.outcome ?? otpOutcome;
-  const wait = o.wait ?? sleep;
+  const wait = o.wait ?? retryBackoff;
   for (let again = true; ; again = false) {
     const r = await request(t, email);
     if (r.status !== 202 || !r.pending)

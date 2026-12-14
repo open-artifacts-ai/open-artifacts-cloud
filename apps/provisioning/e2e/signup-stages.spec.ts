@@ -21,6 +21,7 @@ type Sc = {
   // Hold the response until the test releases it.
   slugGate?: Promise<void>;
   createCode?: string;
+  createReady?: boolean;
   // the beta gate in GET /api/v1/signup (absent: as while sign-ups are open)
   gate?: string;
   // POST /api/v1/signup/waitlist: response gate, status and what was sent
@@ -112,6 +113,15 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
           : (sc.avail ?? "ok"),
       });
     }
+    if (
+      url.pathname === "/api/v1/installs" &&
+      req.method() === "POST" &&
+      sc.createReady
+    )
+      return json(
+        { job: { status: "done" }, install: { state: "active", slug: "acme" } },
+        202,
+      );
     if (url.pathname === "/api/v1/installs" && req.method() === "POST")
       return json(
         {
@@ -722,6 +732,26 @@ const instance = async (page: Page) => {
   return hits;
 };
 
+test("a completed create opens the workspace directly without a status poll", async ({
+  page,
+}) => {
+  const hits = await instance(page);
+  let reads = 0;
+  await mount(page, {
+    me: true,
+    free: ["acme"],
+    createReady: true,
+    signup: () => {
+      reads++;
+      return { status: 200, body: { stage: "none", gate: "allowed" } };
+    },
+  });
+  await page.getByRole("button", { name: "Create my instance" }).click();
+  await page.waitForURL(HANDOFF);
+  expect(hits).toEqual([HANDOFF]);
+  expect(reads).toBe(1);
+});
+
 test("ready: the transition from in progress opens the instance by hand-off", async ({
   page,
 }) => {
@@ -895,6 +925,16 @@ const STATES: Record<string, Sc & { act?: (p: Page) => Promise<void> }> = {
         .locator("h1")
         .filter({ hasText: "Ready. Opening" })
         .waitFor({ timeout: 9000 }),
+  },
+  "setup-immediate": {
+    me: true,
+    free: ["acme"],
+    createReady: true,
+    signup: () => ({ status: 200, body: { stage: "none", gate: "allowed" } }),
+    act: async (p) => {
+      await p.getByRole("button", { name: "Create my instance" }).click();
+      await p.locator("h1").filter({ hasText: "Ready. Opening" }).waitFor();
+    },
   },
   "setup-opening-fallback": {
     me: true,

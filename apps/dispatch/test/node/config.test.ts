@@ -41,6 +41,20 @@ describe("wrangler.jsonc", () => {
       // and BILLING on both envs (#1568: oa-<p>-billing, deployed first, and
       // bound on the scheduler too).
       expect(e.services).toEqual([
+        ...(env === "staging"
+          ? [
+              {
+                binding: "SHARED_APP",
+                service: "oa-s-shared-app",
+                entrypoint: "SharedGateway",
+              },
+              {
+                binding: "TENANT_CONFIG",
+                service: "oa-s-provisioner",
+                entrypoint: "TenantConfigService",
+              },
+            ]
+          : []),
         { binding: "AUTH_BROKER", service: platformNames(env).broker },
         {
           binding: "DIRECTORY_BROKER",

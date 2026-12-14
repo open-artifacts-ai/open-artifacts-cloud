@@ -12,6 +12,7 @@ import {
 } from "@oa/broker-core/billing-gate";
 import { type BrokerGateProps, brokerProps } from "@oa/broker-core/gate";
 import { isInstallId, names } from "@oa/provision/names";
+import { sharedWorker } from "@oa/provision/shared";
 import { importTokenKey } from "./crypto.js";
 import type { Env } from "./env.js";
 import { readBody } from "./http.js";
@@ -118,7 +119,7 @@ const SERVING = new Set(["active", "upgrading"]);
 async function hostedTarget(
   env: Env,
   ws: Workspace,
-): Promise<{ script: string; url: string; appHost: string }> {
+): Promise<{ script: string; url: string; appHost: string; shared: boolean }> {
   if (!ws.installId || !isInstallId(ws.installId))
     throw new GatewayError(
       403,
@@ -128,10 +129,10 @@ async function hostedTarget(
   // The install must be serving now: live state, routed, not suspended or
   // deleted. A workspace the index still lists but that stopped serving is gone.
   const row = await env.PLATFORM_DB.prepare(
-    "SELECT i.state, i.app_host FROM installs i JOIN install_lifecycle l ON l.install_id = i.id WHERE i.id = ? AND l.serving_mode = 'serving' AND l.suspended_at IS NULL AND l.deleted_at IS NULL",
+    "SELECT i.state, i.app_host, i.topology FROM installs i JOIN install_lifecycle l ON l.install_id = i.id WHERE i.id = ? AND l.serving_mode = 'serving' AND l.suspended_at IS NULL AND l.deleted_at IS NULL",
   )
     .bind(ws.installId)
-    .first<{ state: string; app_host: string }>();
+    .first<{ state: string; app_host: string; topology: string }>();
   if (!row || !SERVING.has(row.state))
     throw new GatewayError(
       403,
@@ -140,6 +141,7 @@ async function hostedTarget(
     );
   return {
     script: names(ws.installId, env.OA_ENV).script,
+    shared: row.topology === "shared",
     url: `https://${row.app_host}/mcp`,
     appHost: row.app_host,
   };
@@ -201,7 +203,10 @@ export async function forward(
       ...(gates ? billingProps(gates, installId, t.appHost, env) : {}),
     };
     try {
-      res = await env.DISPATCHER.get(t.script, { props }).fetch(
+      const worker = t.shared
+        ? await sharedWorker(env, installId, t.appHost, props)
+        : env.DISPATCHER.get(t.script, { props });
+      res = await worker.fetch(
         new Request(t.url, {
           method: init.method,
           headers: init.headers,

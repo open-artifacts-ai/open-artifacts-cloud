@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { retryBackoff } from "@oa/provision";
 import {
   InfraError,
   isNetworkError,
@@ -305,8 +306,7 @@ export async function untilKvSettled(
   now: () => number = Date.now,
 ): Promise<number> {
   const deadline = since + KV_CACHE_TTL_MS + KV_SETTLE_SLACK_MS;
-  while (now() < deadline)
-    await new Promise((r) => setTimeout(r, deadline - now()));
+  while (now() < deadline) await retryBackoff(deadline - now());
   return deadline;
 }
 

@@ -59,6 +59,7 @@ const TABLES = [
   "sharing_key",
   "install_versions",
   "hosts",
+  "shared_workspaces",
   "installs",
   "jobs",
   "signups",
