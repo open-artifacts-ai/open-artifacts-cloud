@@ -384,10 +384,10 @@ describe("afterBoth", () => {
     ).rejects.toThrow("reachable");
   });
 
-  it("resolves when both succeed", async () => {
+  it("returns the second result when both succeed", async () => {
     await expect(
       afterBoth(Promise.resolve(1), Promise.resolve(2)),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(2);
   });
 });
 

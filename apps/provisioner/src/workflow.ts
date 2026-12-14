@@ -254,7 +254,7 @@ export async function runCreate(
     // retry_at), reachable runs beside it (its error never replaces a final
     // solo_start failure), so fail stores what afterBoth throws.
     const solo = job.source === "self-serve";
-    await afterBoth(
+    const health = await afterBoth(
       solo
         ? jobStep(
             ctx,
@@ -278,6 +278,9 @@ export async function runCreate(
         solo ? "beside" : "alone",
       ),
     );
+    // A replay can still return a pre-#901 step result without running the
+    // new probe. Only an affirmative result releases the welcome and redirect.
+    if (health?.ok !== true) throw new Error("public health check failed");
     await s("notify", undefined, () => notify(ctx, job, appHost));
     await s("done", undefined, () => done(ctx, job, installId));
   } catch (e) {
@@ -300,15 +303,16 @@ export async function runCreate(
 /**
  * #845: waits for both steps to settle (neither is left running behind the
  * other's failure, so fail never races a step), then throws the first
- * failure in argument order.
+ * failure in argument order or returns the second step's result.
  */
-export async function afterBoth(
+export async function afterBoth<T>(
   first: Promise<unknown>,
-  second: Promise<unknown>,
-): Promise<void> {
+  second: Promise<T>,
+): Promise<T> {
   const [a, b] = await Promise.allSettled([first, second]);
   if (a.status === "rejected") throw a.reason;
   if (b.status === "rejected") throw b.reason;
+  return b.value;
 }
 
 /** The owner's email (the API wrote it); null once done has deleted it. */
@@ -663,9 +667,9 @@ async function soloStart(
 }
 
 /**
- * Public /healthz through dispatch, up to REACHABLE_MS; records the result
- * on the lifecycle row and never fails the job (the scheduler opens
- * unreachable_after_route on `failing`).
+ * Poll public /healthz through dispatch. Persist each window's outcome for
+ * unreachable_after_route before retrying. Exhaustion follows the ordinary
+ * failed-job path and leaves the welcome unclaimed.
  */
 async function reachable(
   ctx: CreateCtx,
@@ -691,12 +695,15 @@ async function reachable(
     await ctx.io.sleep(REACHABLE_POLL_MS);
   }
   const now = ctx.io.now();
-  await ctx.env.PLATFORM_DB.prepare(
-    "UPDATE install_lifecycle SET health = ?2, health_at = ?3, updated_at = ?3 WHERE install_id = ?1",
-  )
-    .bind(installId, ok ? "ok" : "failing", now)
-    .run()
-    .catch(() => {});
+  await transient(
+    ctx.env.PLATFORM_DB.prepare(
+      "UPDATE install_lifecycle SET health = ?2, health_at = ?3, updated_at = ?3 WHERE install_id = ?1",
+    )
+      .bind(installId, ok ? "ok" : "failing", now)
+      .run(),
+  );
+  // Throw inside the step so REACHABLE_STEP retries only the public probe.
+  if (!ok) throw new Error("public health check failed");
   return { ok };
 }
 
