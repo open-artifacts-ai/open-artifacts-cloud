@@ -928,7 +928,10 @@ describe("no per-install cron (T7: the central scheduler is the only nightly cal
       const m = metaOf(u.body);
       expect(m).not.toHaveProperty("triggers");
       expect(m).not.toHaveProperty("schedules");
-      expect(JSON.stringify(m)).not.toMatch(/cron|trigger|schedul|17 3/i);
+      const metadata = JSON.stringify(m);
+      expect(metadata).not.toMatch(/cron|trigger|schedul/i);
+      for (const cron of BASE_TEMPLATE.triggers.crons)
+        expect(metadata).not.toContain(cron);
     }
     expect(s.fake.log.some((e) => /schedules/i.test(e.path))).toBe(false);
   });

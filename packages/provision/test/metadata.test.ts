@@ -869,15 +869,21 @@ describe("userWorkerMetadata", () => {
     });
   });
 
-  it("no per-install cron: the central scheduler (apps/scheduler) is the only nightly caller", () => {
-    // The template keeps its cron for self-hosted installs; a hosted upload
-    // carrying it too would run the nightly job twice (or be ignored).
-    expect(tpl.triggers?.crons).toEqual(["17 3 * * *"]);
+  it("no per-install cron: only the central scheduler runs hosted jobs", () => {
+    // The self-hosted schedule can change with the public pin.
+    const crons = tpl.triggers?.crons;
+    expect(Array.isArray(crons)).toBe(true);
+    expect(crons.length).toBeGreaterThan(0);
+    for (const cron of crons) expect(cron).toMatch(/\S/);
     for (const m of [
       userWorkerMetadata(inst(), res()),
       userWorkerMetadata(inst(), res({ mode: "update", secrets: {} })),
-    ])
-      expect(JSON.stringify(m)).not.toMatch(/cron|trigger|schedul|17 3/i);
+    ]) {
+      expect(m).not.toHaveProperty("triggers");
+      const metadata = JSON.stringify(m);
+      expect(metadata).not.toMatch(/cron|trigger|schedul/i);
+      for (const cron of crons) expect(metadata).not.toContain(cron);
+    }
   });
 
   it("no secret names appear as plain bindings", () => {
