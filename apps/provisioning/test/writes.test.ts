@@ -880,7 +880,10 @@ describe("R4 self-serve policy (4.2 order)", () => {
 describe("lifecycle writes (R5-R13)", () => {
   it("only shared detail signals App-managed releases and refuses per-script upgrades and rollbacks", async () => {
     const e = fakeEnv();
-    const { id } = await seedInstall({ version: "1.41.2" });
+    const { id, slug } = await seedInstall({
+      version: "1.41.2",
+      leaseUntil: NOW - 1,
+    });
     const params = { id };
     expect((await call(e, ADMIN_P, "R3", { params })).body).not.toHaveProperty(
       "topology",
@@ -904,6 +907,14 @@ describe("lifecycle writes (R5-R13)", () => {
         ).code,
       ).toBe("invalid_state");
     }
+    expect(
+      (
+        await call(e, ADMIN_P, "R13", {
+          params,
+          body: { requestId: requestId(), confirmSlug: slug },
+        })
+      ).code,
+    ).toBe("invalid_state");
     expect(e.manageInstall.created).toHaveLength(0);
     expect(
       (

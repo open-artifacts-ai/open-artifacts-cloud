@@ -18,6 +18,7 @@ import {
   registryDomains,
   registryEntry,
   registryKey,
+  validateHostedVars,
   withDefaultVars,
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
@@ -56,9 +57,25 @@ async function render(
   identity: Settings,
 ): Promise<Settings> {
   const { env } = ctx;
+  try {
+    const member = validateHostedVars(settings);
+    if (member && !settings.AUTH_PROVIDERS?.split(",").includes("google"))
+      throw unavailable();
+  } catch {
+    // Invalid settings must never reach Worker logs.
+    throw unavailable();
+  }
   const tier = parseTier(settings.TIER);
   const root = env.OPTOUT_ROOT_KEY;
-  if (!tier || !root || env.OA_ENV !== "staging") throw unavailable();
+  if (
+    !tier ||
+    !root ||
+    env.OA_ENV !== "staging" ||
+    settings.FEATURES !== undefined ||
+    settings.TEST_DOMAIN !== undefined ||
+    settings.OAUTH_STORE !== "d1"
+  )
+    throw unavailable();
   const bus =
     (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
     parseBusSlugs(env.STAGING_BUS_SLUGS).includes(slug);
@@ -66,6 +83,7 @@ async function render(
     ...HOSTED_DEFAULT_VARS.staging,
     ...identity,
     PLAN: "paid",
+    TIER: tier,
     EMAIL_FROM: `noreply@mail.${domains.app}`,
     FEATURES: [
       ...new Set([
@@ -91,8 +109,10 @@ async function render(
     if (settings[k] !== undefined) vars[k] = settings[k];
   }
   if (settings.EMAIL_CODE_DOMAIN === "on") vars.EMAIL_CODE_DOMAIN = "on";
-  if (registryDomains(vars.AUTH_DOMAINS).length)
+  if (registryDomains(vars.AUTH_DOMAINS).length) {
     vars.DIRECTORY_BROKER_URL = `https://directory.${domains.app}`;
+    vars.DIRECTORY_TOKEN_KEY ??= newSecret();
+  }
   if (BROKER_GOOGLE_CLIENT_ID.staging)
     vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID.staging;
   if (codesOn(vars)) {
@@ -104,8 +124,11 @@ async function render(
     vars.TURNSTILE_SITE_KEY = pair.sitekey;
     vars.TURNSTILE_SECRET = pair.secret;
   }
-  if (env.OPTOUT_LIST === "1")
+  if (env.OPTOUT_LIST === "1") {
     vars.OPTOUT_HASH_KEY = await deriveOptoutHashKey(root);
+    vars.OPTOUT_PLATFORM = "on";
+    vars.OPTOUT_UNSUBSCRIBE_URL = `https://signup.${domains.app}/unsubscribe`;
+  }
   if (env.MEMBER_INDEX === "1")
     vars.MEMBER_HASH_KEY = await deriveMemberHashKey(root);
   if (env.POSTHOG_KEY) {
@@ -279,6 +302,7 @@ export async function refreshShared(
   ctx: OpsCtx,
   id: string,
   settings: Settings,
+  loginChange?: string,
 ) {
   const { data, row } = await workspace(ctx.env, id, "manage");
   if (row.state !== "active") throw unavailable();
@@ -296,6 +320,9 @@ export async function refreshShared(
     if (!value) throw unavailable();
     identity[key] = value;
   }
+  // Keep the key across edits, including removing and later restoring a domain.
+  if (data.tenant.vars.DIRECTORY_TOKEN_KEY)
+    identity.DIRECTORY_TOKEN_KEY = data.tenant.vars.DIRECTORY_TOKEN_KEY;
   const slug = row.app_host.split(".")[0] as string;
   const vars = await render(ctx, slug, settings, identity);
   const next = {
@@ -315,8 +342,16 @@ export async function refreshShared(
   const result = await db.batch([
     db
       .prepare(`UPDATE installs SET vars=?1, version=?2, updated_at=?3 WHERE id=?4 AND topology='shared' AND state='active' AND vars=?5
-       AND EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?4 AND sealed=?6)`)
-      .bind(next.settings, version, ctx.io.now(), id, row.vars, row.sealed),
+       AND EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?4 AND sealed=?6 AND (?7 IS NULL OR login_change=?7))`)
+      .bind(
+        next.settings,
+        version,
+        ctx.io.now(),
+        id,
+        row.vars,
+        row.sealed,
+        loginChange ?? null,
+      ),
     db
       .prepare(
         "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",

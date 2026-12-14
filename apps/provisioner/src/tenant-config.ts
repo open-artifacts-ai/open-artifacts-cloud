@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { Buffer } from "node:buffer";
 import { configOf, type TenantConfig, workspaceId } from "@oa/provision/shared";
 import type { OpsEnv } from "./ops.js";
 
@@ -61,7 +62,7 @@ function cipher(id: string, iv: Uint8Array<ArrayBuffer>) {
   };
 }
 
-const encode = (value: Uint8Array) => btoa(String.fromCharCode(...value));
+const encode = (value: Uint8Array) => Buffer.from(value).toString("base64");
 const decode = (value: string) =>
   Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
 
@@ -155,7 +156,9 @@ export async function workspace(
   if (
     row.app_host !== v.APP_HOST ||
     row.content_host !== v.CONTENT_HOST ||
-    (access !== "manage" && row.vars !== data.settings)
+    // Internal teardown must still work from the last authenticated config
+    // if a previous login job failed between the two writes.
+    (access === "serve" && row.vars !== data.settings)
   )
     throw unavailable();
   return { data, row };

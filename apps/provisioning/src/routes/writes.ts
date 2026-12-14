@@ -312,6 +312,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   },
   R13: async (a, row) => {
     refuseUnless(can(row, "release_lease", a.principal));
+    requireDedicated(row);
     const force = bodyOf<typeof ReleaseLeaseSchema>(a).force === true;
     if (force && !(row.lease_until !== null && row.lease_until > Date.now()))
       throw new ApiError("invalid_state", "force needs a live lease");

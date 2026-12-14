@@ -65,6 +65,12 @@ describe("staging shared App release", () => {
       name: "oa-s-shared-app",
       workers_dev: false,
       preview_urls: false,
+      define: { __OA_TEST_HOOKS_ALLOWED__: "false" },
+      observability: {
+        enabled: true,
+        redact_query_string: true,
+        logs: { enabled: true, invocation_logs: false },
+      },
     });
     expect(s.routes).toBeUndefined();
     expect(s.route).toBeUndefined();

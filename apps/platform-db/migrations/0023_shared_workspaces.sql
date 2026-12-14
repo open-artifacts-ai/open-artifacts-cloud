@@ -9,6 +9,10 @@ ALTER TABLE signups ADD COLUMN topology TEXT NOT NULL DEFAULT 'dedicated'
 CREATE TABLE IF NOT EXISTS shared_workspaces (
   install_id TEXT PRIMARY KEY NOT NULL REFERENCES installs(id),
   sealed TEXT NOT NULL,
+  -- The most recent approved domain change, keyed to one system job. The
+  -- workflow can replay it after a failed KV publish without carrying
+  -- domains or workspace secrets in job arguments or checkpoints.
+  login_change TEXT,
   maintenance_at INTEGER NOT NULL DEFAULT 0,
   daily_at INTEGER NOT NULL DEFAULT 0
 );

@@ -11,6 +11,8 @@ Migration 0023 gives old installs and in-flight signups the dedicated default. S
 
 The provisioner seals each App config with AES-GCM using a staging-specific HKDF context under the existing opt-out root, a fresh nonce and authenticated install ID. Preserve that root across releases. Rotating it requires rewrapping the configs first. Never export plaintext, decrypted cache contents or service-binding responses. A primary D1 lookup gates each request even on a cache hit. Only the private wake entrypoint allows paused objects to close, resume or erase. Normal traffic is denied during deletion. Maintenance takes up to eight eligible workspaces per scheduler tick. Dedicated fleet rollouts exclude shared installs.
 
+A shared login change queues the owner-approved domains and join mode in `shared_workspaces.login_change`, tied to the system job ID. ManageInstall validates the change and commits `installs.vars` and the sealed config in one D1 batch. Queued or failed writes leave the previous settings live. The latest intent remains available for a publish retry until it is replaced or purged. If a legacy row disagrees with its sealed settings, dispatch fails closed. Private teardown can still use the authenticated config after checking the ID and both hosts.
+
 ## Local rehearsal
 
 Use the repository overlay with a public release containing [open-artifacts #4831](https://github.com/open-artifacts-ai/open-artifacts/pull/4831), the pinned Node version and a frozen install. From the overlay root, run
@@ -28,7 +30,7 @@ done
 node apps/provisioner/shared/prove.mjs "$out/app/index.js" "$out/dispatch/index.js" "$out/provisioner/index.js" "$out/scheduler/worker.js"
 ```
 
-This runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume, cold wakes and scoped purge. It cannot measure Cloudflare propagation.
+This runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume and scoped purge with stale settings. A third workspace cuts sessions before its first App request. It cannot measure Cloudflare propagation.
 
 ## Staging release
 

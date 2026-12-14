@@ -405,6 +405,62 @@ describe("hd", () => {
 });
 
 describe("accepted change", () => {
+  it("stages a shared login change for its job without changing serving vars if the workflow stalls", async () => {
+    const { env, manageInstall } = await world();
+    await db.batch([
+      db.prepare("UPDATE installs SET topology='shared' WHERE id=?").bind(id),
+      db
+        .prepare(
+          "INSERT INTO shared_workspaces(install_id,sealed) VALUES(?,'original')",
+        )
+        .bind(id),
+    ]);
+    const before = await vars(id);
+    manageInstall.failNextCreate(new Error("down"));
+    const r = await call(
+      await req(body({ autoJoin: true }), { install: id }),
+      env,
+    );
+    expect(r.status).toBe(202);
+    expect(await vars(id)).toEqual(before);
+    const jobs = await jobsOf(id);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      kind: "update",
+      actor_kind: "system",
+      status: "queued",
+      args: '{"login":true}',
+    });
+    const pending = await db
+      .prepare(
+        "SELECT sealed,login_change FROM shared_workspaces WHERE install_id=?",
+      )
+      .bind(id)
+      .first<{ sealed: string; login_change: string }>();
+    expect(pending?.sealed).toBe("original");
+    expect(JSON.parse(pending?.login_change ?? "{}")).toEqual({
+      jobId: jobs[0]?.id,
+      domains: "acme.test",
+      join: "member",
+    });
+    expect(await auditOf(id)).toHaveLength(1);
+  });
+
+  it("does not enqueue a shared login change without its sealed workspace", async () => {
+    const { env, manageInstall } = await world();
+    await db
+      .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+      .bind(id)
+      .run();
+    const before = await vars(id);
+    const r = await call(await req(body(), { install: id }), env);
+    expect(await err(r)).toEqual({ status: 409, error: "apply_pending" });
+    expect(await vars(id)).toEqual(before);
+    expect(await jobsOf(id)).toHaveLength(0);
+    expect(await auditOf(id)).toHaveLength(0);
+    expect(manageInstall.created).toHaveLength(0);
+  });
+
   it("writes the vars, one queued update job, its workflow and the audit row", async () => {
     const { env, manageInstall } = await world();
     const before = await vars(id);

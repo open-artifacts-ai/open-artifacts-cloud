@@ -84,10 +84,11 @@ export default {async fetch(req,env,ctx) {
     return Response.json(r.body,{status:r.status});
   }
   if(action==="version") return Response.json(await env.SHARED_CONTROL.version());
-  if(action==="purge") await purgeShared(c,id);
+  if(action==="cutSessions") await env.SHARED_CONTROL.cutSessions(id);
+  else if(action==="purge") await purgeShared(c,id);
   else if(action==="refresh"){
     const vars=await env.PLATFORM_DB.prepare("SELECT vars FROM installs WHERE id=?").bind(id).first("vars");
-    await refreshShared(c,id,{...JSON.parse(vars), AUTH_DOMAIN_JOIN:"auto"});
+    await refreshShared(c,id,{...JSON.parse(vars), AUTH_PROVIDERS:"google", AUTH_DOMAINS:"example.test", AUTH_DOMAIN_JOIN:"member", AUTH_DOMAIN_JOIN_SOURCE:"owner"});
   } else {
     const r=await env.TENANT_CONFIG.fetch("https://config.internal/workspaces/"+id);
     const tenant=await r.json();
@@ -372,6 +373,13 @@ try {
   await run("pause", a.id);
   await run("resume", a.id);
   await health(a);
+  // Simulate a pre-fix job that left public vars ahead of sealed settings.
+  // Dispatch must fail closed, while internal wakes still finish teardown.
+  await after
+    .prepare("UPDATE installs SET vars='{}' WHERE id=?")
+    .bind(a.id)
+    .run();
+  await health(a, 503);
   await after
     .prepare(
       "UPDATE install_lifecycle SET deleted_at=1,purge_at=2,serving_mode='closed' WHERE install_id=?",
@@ -391,8 +399,13 @@ try {
   );
   await health(b);
   await shell(b);
+  // No App requests or scheduled work have initialized this workspace's DB.
+  const cold = await run("signup", null, "cold-first");
+  assert.equal(cold.job.status, "done");
+  await run("cutSessions", cold.install.id);
+  await health({ id: cold.install.id, host: cold.install.appHost });
   console.log(
-    "Two tenants, signup, dispatch, settings refresh, pause/resume, release swap, maintenance, health and scoped purge passed.",
+    "Signup, dispatch, settings refresh, pause/resume, release swap, maintenance, health, scoped purge and cold session cut passed.",
   );
 } finally {
   await mf.dispose();
