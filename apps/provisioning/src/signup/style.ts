@@ -233,4 +233,17 @@ h1{font-size:19px;line-height:1.3;margin:0 0 6px;letter-spacing:-.01em}
 .cx .opts.picks{grid-template-columns:repeat(2,1fr)}
 .cx .opts.checks{grid-template-columns:1fr}
 }
+
+/* Desktop-initiated signup only (first run v1). */
+.webcase{min-height:100vh;display:flex;flex-direction:column;justify-content:center;padding-bottom:24px}
+.webcase main{flex:none}
+.webcase .brand{margin:0 0 20px;font-weight:600}
+.webcase .who{margin:16px 0;overflow-wrap:anywhere}
+.webcase .btn{font-family:inherit;white-space:normal;line-height:1.3;padding:10px 12px}
+.webcase .secondary{margin-top:8px}
+.webcase .link{margin:14px 0 0;padding:0}
+.webcase .brand svg{width:22px;height:22px}
+.webcase .dot{flex:none}
+.webcase .panel{border-radius:10px}
+@media(max-width:440px){.webcase .panel{padding:20px}.webcase .btn{font-size:13px}}
 `;

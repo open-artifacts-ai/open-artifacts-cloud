@@ -168,7 +168,7 @@ export const CLIENT_JS = String.raw`(function () {
         h("button", { class: "btn pri", type: "button", onclick: function () { S.step = "address"; route(); } }, ["Continue"])
       ]);
     } else {
-      action = h("a", { class: "btn pri gsign", href: "/auth/start" }, [googleMark(), "Continue with Google"]);
+      action = h("a", { class: "btn pri gsign", href: "/auth/start", onclick: rememberDesktop }, [googleMark(), "Continue with Google"]);
     }
     shell(h("div", { class: "panel" }, [
       h("h1", {}, [S.me ? "Continue to Open Artifacts" : "Sign up or log in"]),
@@ -642,8 +642,104 @@ export const CLIENT_JS = String.raw`(function () {
     paintLive();
   }
 
+  // Only carry this tab's Desktop launch across the Google round trip.
+  // Never send the fragment to the signup server, broker, or workspace.
+  var desktopKey = "oa-signup-desktop";
+  var desktopTTL = 30 * 60 * 1000;
+  var desktop = readDesktopLaunch();
+  function readDesktopLaunch() {
+    var hash = window.location.hash;
+    var start = Date.now();
+    // Reloading this history entry keeps the launch. A new web visit has no state.
+    if (!hash && window.history.state && window.history.state.desktop) {
+      hash = window.history.state.desktop.hash;
+      start = window.history.state.desktop.start;
+    }
+    try {
+      var saved = window.sessionStorage.getItem(desktopKey);
+      window.sessionStorage.removeItem(desktopKey);
+      if (!hash && saved) {
+        var launch = JSON.parse(saved);
+        hash = launch.hash;
+        start = launch.start;
+      }
+    } catch (e) { /* storage unavailable: keep ordinary web signup working */ }
+    var match = /^#desktop=([A-Za-z0-9_-]{32})\.([A-Za-z0-9_-]{43})$/.exec(hash);
+    if (!match || !Number.isFinite(start) || start > Date.now() || Date.now() - start >= desktopTTL) return null;
+    window.history.replaceState({ desktop: { hash: hash, start: start } }, "", window.location.pathname + window.location.search);
+    return { hash: hash, start: start, nonce: match[1], challenge: match[2] };
+  }
+  function rememberDesktop() {
+    if (!desktop) return;
+    try { window.sessionStorage.setItem(desktopKey, JSON.stringify(desktop)); } catch (e) {}
+  }
+
+  // Bind the new workspace to the launch nonce without disclosing it in
+  // OAuth state. Desktop independently checks this MAC before exchanging.
+  async function desktopState(slug) {
+    var encoder = new TextEncoder();
+    var key = await crypto.subtle.importKey("raw", encoder.encode(desktop.nonce), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    var signature = await crypto.subtle.sign("HMAC", key, encoder.encode(slug));
+    var mac = btoa(String.fromCharCode.apply(null, new Uint8Array(signature))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return mac + "." + slug;
+  }
+
+  async function openDesktop() {
+    if (S.busy) return;
+    if (Date.now() - desktop.start >= desktopTTL) { viewDesktop(true); return; }
+    S.busy = true;
+    try {
+      var slug = S.signup.slug;
+      var origin = "https://" + host(slug);
+      var state = await desktopState(slug);
+      var r = await api("POST", "/auth/open");
+      if (r.status !== 200 || !r.body || !r.body.silent) throw new Error();
+      var u = new URL(r.body.url);
+      if (u.origin !== origin || u.pathname !== "/auth/login/google" || u.username || u.password || u.hash || !u.searchParams.get("silent")) throw new Error();
+      // Keep the existing workspace consent and one-use PKCE exchange.
+      var params = new URLSearchParams({
+        response_type: "code", code_challenge_method: "S256", code_challenge: desktop.challenge,
+        state: state, redirect_uri: "open-artifacts://auth/callback"
+      });
+      u.searchParams.set("next", "/auth/desktop/authorize?" + params);
+      window.location.assign(u.href);
+    } catch (e) {
+      viewDesktop(true);
+    } finally { S.busy = false; }
+  }
+
+  function viewDesktop(help) {
+    var g = S.signup, busy = g.stage !== "ready" && g.stage !== "failed", failed = g.stage === "failed";
+    var title = busy ? "Creating your workspace" : failed ? "Setup didn’t finish" : help ? "Didn’t open?" : "Your workspace is ready";
+    var desc = busy ? (g.stage === "waiting_cap" ? pendingLabel(g) : "You can close this tab. We’ll email you when your workspace is ready.") :
+      failed ? "We couldn’t create this workspace. The name is available again. Try signing up again or contact support." :
+      help ? "Choose Open when your browser asks. If the app is missing, install it first." :
+      "Open " + g.slug + " on this computer to connect your AI apps.";
+    var body = [h("h1", {}, [title]), h("p", {}, [desc])];
+    if (busy) {
+      refs.live = h("div", { role: "status" });
+      body.push(h("ol", { class: "steps" }, [step("done", "Workspace name reserved"), step("now", "Setting up " + g.slug)]), refs.live);
+      paintLive();
+    } else if (failed) {
+      body.push(h("button", { class: "btn pri", onclick: startOver }, ["Try again"]));
+    } else {
+      body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]),
+        h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]),
+        h("a", { class: "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]));
+      if (!help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
+    }
+    root.replaceChildren(h("div", { class: "webcase" }, [h("main", {}, [
+      h("div", { class: "brand" }, [brandMark(), "Open Artifacts"]),
+      h("div", { class: "panel", "aria-live": "polite" }, body)
+    ])]));
+  }
+
   function viewSetup() {
     var g = S.signup, hostName = g.host, st = g.stage;
+    if (desktop && Date.now() - desktop.start < desktopTTL && typeof g.slug === "string" && SLUG_RE.test(g.slug) && g.host === host(g.slug)) {
+      viewDesktop(false);
+      return;
+    }
     if (st !== "ready" && st !== "failed") { viewLoading(); return; }
     var steps, label, head, body = [];
     var reserve = step("done", "Reserve your address");
