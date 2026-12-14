@@ -485,8 +485,15 @@ export const CLIENT_JS = String.raw`(function () {
       S.busy = false;
       if (r.status === 202 || r.status === 200 || r.status === 201) {
         S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {}
-        S.signup = { stage: "queued", slug: slug, host: host(slug) };
-        S.view = "setup"; startPoll(); render();
+        // A synchronous create can already be ready. Only trust the
+        // committed result for this slug, and derive its host locally.
+        var done = r.body && r.body.job && r.body.job.status === "done" &&
+          r.body.install && r.body.install.state === "active" && r.body.install.slug === slug;
+        S.signup = { stage: done ? "ready" : "queued", slug: slug, host: host(slug) };
+        S.view = "setup";
+        if (done) S.opening = true;
+        else startPoll();
+        render();
         return;
       }
       resetTurnstile();

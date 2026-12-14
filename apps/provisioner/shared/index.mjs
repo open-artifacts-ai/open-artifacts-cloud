@@ -1,0 +1,182 @@
+// The public App owns tenant isolation, migrations and request handling. This
+// private adapter supplies only platform capabilities, deployment and teardown.
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { WORKSPACE_NAME_KEY } from "../../server/src/env.ts";
+import app from "../../server/src/index.ts";
+import { withTenantEnv } from "../../server/src/multitenant/env.ts";
+import shared, * as runtime from "../../server/src/multitenant/index.ts";
+import { validInstall } from "../../server/src/multitenant/namespace.ts";
+import { VERSION } from "../../server/src/version.gen.ts";
+
+function check(id) {
+  if (!validInstall(id)) throw new Error("Invalid workspace");
+  return id;
+}
+
+// Only ctx.exports constructs an invocation with dynamic props. Returning
+// the loopback binding keeps fetch (including WebSocket upgrades) native.
+export class SharedGateway extends WorkerEntrypoint {
+  forTenant(props) {
+    check(props?.TENANT?.installId);
+    return this.ctx.exports.SharedApp({ props });
+  }
+}
+
+export class SharedApp extends WorkerEntrypoint {
+  fetch(request) {
+    return shared.fetch(request, this.env, this.ctx);
+  }
+}
+
+// Keep scheduled operations off the Fetcher returned to dispatch.
+export class SharedScheduled extends WorkerEntrypoint {
+  async maintain(cron, scheduledTime) {
+    const env = withTenantEnv(this.env, this.ctx.props.TENANT);
+    await app.scheduled({ cron, scheduledTime }, env, this.ctx);
+  }
+}
+
+const namespaces = new Set([
+  "BUS_HUB",
+  "DOC_ROOM",
+  "DIRECTORY_SYNC",
+  "ARTIFACT_RUNTIME",
+  "STREAM_HUB",
+  "USER_PRESENCE",
+]);
+const registry = "workspace:objects:";
+async function erase(ctx) {
+  for (const socket of ctx.getWebSockets())
+    socket.close(1001, "Workspace closed");
+  await ctx.storage.deleteAlarm();
+  await ctx.storage.deleteAll();
+}
+
+// The workspace database also holds a private index of its physical DOs.
+// Storage KV is independent of the SQL database and of SQL dump/restore.
+export class WorkspaceDbDO extends runtime.WorkspaceDbDO {
+  remember(id, binding, name) {
+    if (
+      !this.ctx.id.equals(this.env.WORKSPACE_DB.idFromName(check(id))) ||
+      !namespaces.has(binding) ||
+      !name.startsWith(`${id}:`)
+    )
+      throw new Error("Invalid workspace object");
+    const physical = this.env[binding].idFromName(name);
+    this.ctx.storage.kv.put(`${registry}${binding}:${physical}`, {
+      binding,
+      name,
+    });
+  }
+  async objects() {
+    return [...(await this.ctx.storage.list({ prefix: registry, limit: 32 }))];
+  }
+  async forget(keys) {
+    if (!keys.every((k) => k.startsWith(registry)))
+      throw new Error("Invalid object key");
+    await this.ctx.storage.delete(keys);
+  }
+  async eraseWorkspace() {
+    await erase(this.ctx);
+  }
+}
+
+function tracked(Base, binding) {
+  return class extends Base {
+    #namespace;
+    constructor(ctx, env) {
+      super(ctx, env);
+      this.#namespace = env[binding];
+      if (!ctx.storage.kv.get("workspace:registered")) {
+        const name = ctx.storage.kv.get(WORKSPACE_NAME_KEY);
+        const id = check(name?.split(":")[0]);
+        void ctx.blockConcurrencyWhile(async () => {
+          await env.WORKSPACE_DB.getByName(id).remember(id, binding, name);
+          ctx.storage.kv.put("workspace:registered", true);
+        });
+      }
+    }
+    async eraseWorkspace(id, name) {
+      // The preceding attempt may have cleared storage before recording
+      // completion in the index. Check the physical id even on that retry.
+      if (
+        !name.startsWith(`${check(id)}:`) ||
+        !this.ctx.id.equals(this.#namespace.idFromName(name))
+      )
+        throw new Error("Invalid workspace object");
+      await erase(this.ctx);
+    }
+  };
+}
+export class BusHub extends tracked(runtime.BusHub, "BUS_HUB") {}
+export class DocRoom extends tracked(runtime.DocRoom, "DOC_ROOM") {}
+export class ArtifactRuntime extends tracked(
+  runtime.ArtifactRuntime,
+  "ARTIFACT_RUNTIME",
+) {}
+export class DirectorySync extends tracked(
+  runtime.DirectorySync,
+  "DIRECTORY_SYNC",
+) {}
+export class UserPresence extends tracked(
+  runtime.UserPresence,
+  "USER_PRESENCE",
+) {}
+export class StreamHub extends tracked(runtime.StreamHub, "STREAM_HUB") {}
+
+// Bound only to the scheduler. No lifecycle operation is accessible to
+// dispatch, the MCP gateway or a tenant request.
+export class SharedTasks extends WorkerEntrypoint {
+  version() {
+    return VERSION.split("+")[0];
+  }
+  async run(props, cron, now) {
+    check(props?.TENANT?.installId);
+    if (
+      ![
+        "oa:resume",
+        "oa:close-sockets",
+        "oa:directory-disconnect",
+        "oa:directory-sync",
+        "17 3 * * *",
+      ].includes(cron)
+    )
+      throw new Error("Invalid workspace task");
+    await this.ctx.exports.SharedScheduled({ props }).maintain(cron, now);
+  }
+  async cutSessions(id) {
+    await this.env.WORKSPACE_DB.getByName(check(id)).batch([
+      { sql: "UPDATE users SET session_epoch = session_epoch + 1", params: [] },
+    ]);
+  }
+  async purge(id) {
+    const db = this.env.WORKSPACE_DB.getByName(check(id));
+    // Bound a single invocation. The workflow resumes from the remaining
+    // names/objects after a transient fault or a full page.
+    for (let page = 0; page < 4; page++) {
+      const objects = await db.objects();
+      if (!objects.length) break;
+      await Promise.all(
+        objects.map(async ([, { binding, name }]) => {
+          if (!namespaces.has(binding) || !name.startsWith(`${id}:`))
+            throw new Error("Invalid workspace object");
+          await this.env[binding].getByName(name).eraseWorkspace(id, name);
+        }),
+      );
+      await db.forget(objects.map(([key]) => key));
+      if (page === 3) return false;
+    }
+    const prefix = `${id}/`;
+    const files = await this.env.FILES.list({ prefix, limit: 1000 });
+    const keys = files.objects.map((o) => o.key);
+    if (!keys.every((key) => key.startsWith(prefix)))
+      throw new Error("Invalid workspace key");
+    if (keys.length) await this.env.FILES.delete(keys);
+    if (files.truncated) return false;
+    await db.eraseWorkspace();
+    return true;
+  }
+}
+
+// No route, preview or public fetch entry.
+export default { fetch: () => new Response(null, { status: 404 }) };

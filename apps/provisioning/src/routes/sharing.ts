@@ -77,8 +77,13 @@ async function filterInbox(
   return json({ eligible: matches.map((m) => m.results.length === 1) });
 }
 
-type Install = { id: string; app_host: string; broker_kid: string | null };
-const INSTALL = `SELECT i.id,i.app_host,i.broker_kid FROM installs i JOIN install_lifecycle l ON i.id=l.install_id WHERE ${ACTIVE}`;
+type Install = {
+  topology: string;
+  id: string;
+  app_host: string;
+  broker_kid: string | null;
+};
+const INSTALL = `SELECT i.id,i.app_host,i.broker_kid,i.topology FROM installs i JOIN install_lifecycle l ON i.id=l.install_id WHERE ${ACTIVE}`;
 
 async function activeKey(
   env: Env,
@@ -113,7 +118,7 @@ async function activeKey(
 
 async function currentHome(env: Env, hash: string) {
   return env.PLATFORM_DB.prepare(
-    `SELECT i.id,i.app_host ${ACTIVE_HOME} AND h.store_hash=?1`,
+    `SELECT i.id,i.app_host,i.topology ${ACTIVE_HOME} AND h.store_hash=?1`,
   )
     .bind(hash)
     .first<Install>();
@@ -271,6 +276,7 @@ export async function authorizeSharing(
     // Private result for SharingGate, never passed back to the caller.
     return json({
       installId: target.id,
+      ...(target.topology === "shared" ? { topology: "shared" } : {}),
       op: note ? "note" : p.op,
       proof: {
         source: p.iss,

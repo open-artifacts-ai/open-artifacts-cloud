@@ -30,6 +30,7 @@ const pnpm = `pwd >> "$STUB_LOG"; test -f wrangler.deploy.jsonc && echo copy-pre
 // host or CI environment variables never leak into a test case.
 const WRAPPER_ENV_VARS = [
   "WRANGLER_MODE",
+  "SHARED_RUNTIME_STAGE",
   "DEPLOY_TAG",
   "ALLOW_SIGNUPS",
   "ALLOW_INVITE",
@@ -694,8 +695,10 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain('"SIGNUPS_ENABLED": "false"');
         // The release is a job argument (design v7 2.4), never a var.
         expect(snap).not.toContain("RELEASE_VERSION");
-        // No KV bindings: provision reaches KV over REST.
-        expect(snap).not.toContain("kv_namespaces");
+        // An unbootstrapped staging platform and prod keep the REST path.
+        expect(JSON.parse(stripJsonc(snap)).env[env]).not.toHaveProperty(
+          "kv_namespaces",
+        );
         expect(snap).not.toMatch(new RegExp(`\\{\\{[A-Z0-9_]*_${up}\\}\\}`));
         // Only this env's placeholders are filled.
         const other = env === "staging" ? "PROD" : "STAGING";
@@ -707,6 +710,29 @@ describe("deploy-platform-worker.sh", () => {
           existsSync(join(r.appDir as string, "wrangler.deploy.jsonc")),
         ).toBe(false);
       });
+
+    it("binds exactly the staging platform namespaces after the App bootstrap", () => {
+      const values = {
+        ...OK,
+        SHARED_RUNTIME_STAGE: "1",
+        HOSTS_KV_ID: "1".repeat(32),
+        BROKER_REGISTRY_ID: "2".repeat(32),
+        DIRECTORY_REGISTRY_ID: "3".repeat(32),
+      };
+      const r = run(["provisioner", "staging"], values);
+      expectCode(r, 0);
+      const e = JSON.parse(stripJsonc(readFileSync(r.snap, "utf8"))).env;
+      expect(e.staging.kv_namespaces).toEqual([
+        { binding: "HOSTS", id: values.HOSTS_KV_ID },
+        { binding: "BROKER_REGISTRY", id: values.BROKER_REGISTRY_ID },
+        { binding: "DIRECTORY_REGISTRY", id: values.DIRECTORY_REGISTRY_ID },
+      ]);
+      expect(e.prod).not.toHaveProperty("kv_namespaces");
+      expectCode(
+        run(["provisioner", "staging"], { ...values, HOSTS_KV_ID: "" }),
+        1,
+      );
+    });
 
     it("SIGNUPS_ENABLED true needs ALLOW_SIGNUPS=1", () => {
       for (const env of ["staging", "prod"] as const) {

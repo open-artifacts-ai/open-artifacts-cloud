@@ -3677,7 +3677,7 @@ describe("H-T4b round 1", () => {
       },
     );
 
-    it("the package index does not export the gates, and the package exports only its index and names", () => {
+    it("the package does not export the gates and only exposes approved Worker-safe subpaths", () => {
       for (const k of [
         "PROD_UNLOCKED",
         "ALLOW_ACCOUNT_TARGET",
@@ -3692,14 +3692,17 @@ describe("H-T4b round 1", () => {
       // "./versions" (H-DV: the scheduler's version order) are the
       // Worker-safe entries (no node:*, no gates); nothing else is reachable
       // by subpath. "./member-hash" (cloud #849) is pure Web Crypto: the
-      // member index's key derivation and hashes.
+      // member index's key derivation and hashes. "./shared" exposes only
+      // the tenant configuration contract and service-binding helpers.
       expect(Object.keys(pkg.exports)).toEqual([
         ".",
         "./jobs",
         "./member-hash",
         "./names",
         "./versions",
+        "./shared",
       ]);
+      expect(pkg.exports["./shared"].import).toBe("./dist/shared.js");
       expect(pkg.exports["./versions"].import).toBe("./dist/versions.js");
       expect(pkg.exports["./names"].import).toBe("./dist/names.js");
     });
@@ -4281,6 +4284,7 @@ describe("platform D1 migration (decisions 10, M1, M3)", () => {
       "directory_revoked_at",
       "directory_revoke_attempts",
       "directory_revoke_requested_at",
+      "topology",
     ]);
   });
 

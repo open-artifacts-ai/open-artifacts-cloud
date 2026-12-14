@@ -1,4 +1,5 @@
 import type { Env as OaEnv } from "@oa/provision/names";
+import type { SharedBindings } from "@oa/provision/shared";
 
 /** One workspace the membership index lists for a person (provisioning's MemberLookup). */
 export interface MemberHit {
@@ -15,7 +16,7 @@ export interface MemberLookupRpc {
   lookup(h1: string): Promise<MemberHit[]>;
 }
 
-export interface Env {
+export interface Env extends SharedBindings<Fetcher> {
   OA_ENV: OaEnv;
   /** This gateway's public origin, e.g. https://mcp.open-artifacts.app. */
   GATEWAY_ORIGIN: string;

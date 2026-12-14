@@ -83,6 +83,9 @@ case "$env" in
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
 NS="oa-$env"
+SHARED=""
+if [ "$env" = staging ] && [ "${SHARED_RUNTIME_STAGE:-0}" = 1 ]; then SHARED=1; fi
+export SHARED_RUNTIME_STAGE="${SHARED:-0}"
 # In CI, prod runs only from main, in the prod deploy Environment.
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$env" = prod ]; then
   [ "${GITHUB_REF:-}" = refs/heads/main ] || { echo "prod deploys run only from main (GITHUB_REF is ${GITHUB_REF:-unset})" >&2; exit 2; }
@@ -547,6 +550,14 @@ member_declared() {
     { echo "can't read $1's committed vars" >&2; exit 1; }
   [ "$(jq -r '.MEMBER_INDEX // ""' <<< "$v")" = 1 ]
 }
+# A private service must retain its exact named entrypoint on read-back.
+shared_service() {
+  [ -n "$SHARED" ] || return 0
+  local actual
+  actual="$(jq -r --arg name "$2" '[.result.bindings[] | select(.name==$name) | [.type,.service,.entrypoint] | join(" ")] | join(",")' <<< "$1")"
+  [ "$actual" = "service oa-s-$3 $4" ] || { echo "wrong staging $2 binding" >&2; exit 1; }
+}
+
 # names_are <settings json> <want>: the non-var, non-secret binding names, sorted, comma-joined.
 names_are() {
   local got
@@ -837,6 +848,9 @@ case "$target" in
   provisioner)
     need PLATFORM_DB_ID; need SECRETS_STORE_ID; need SIGNUP_DAILY_CAP; need SIGNUPS_ENABLED
     welcome_declared provisioner
+    if [ -n "$SHARED" ]; then
+      need HOSTS_KV_ID; need BROKER_REGISTRY_ID; need DIRECTORY_REGISTRY_ID
+    fi
     [ -z "$WELCOME_DECLARED" ] || need WELCOME_FROM
     signups_committed provisioner
     # BILLING (#1568, when the tag declares it): the provisioner
@@ -933,7 +947,13 @@ case "$target" in
     if [ -n "$WAKE_DECLARED" ]; then
       expect "$S" '.result.bindings[] | select(.name == "FLEET_WAKE") | "\(.type) \(.queue_name)"' "queue oa-$P-fleet-wake" "FLEET_WAKE"
     fi
-    names_are "$S" "${BILLING_DECLARED:+BILLING,}DISPATCHER,${WAKE_DECLARED:+FLEET_WAKE,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${WELCOME_DECLARED:+,WELCOME_EMAIL}"
+    shared_service "$S" SHARED_CONTROL scheduler SharedControl
+    if [ -n "$SHARED" ]; then
+      expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
+      expect "$S" '.result.bindings[] | select(.name == "BROKER_REGISTRY") | .namespace_id' "$BROKER_REGISTRY_ID" "BROKER_REGISTRY"
+      expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_REGISTRY") | .namespace_id' "$DIRECTORY_REGISTRY_ID" "DIRECTORY_REGISTRY"
+    fi
+    names_are "$S" "${BILLING_DECLARED:+BILLING,}${SHARED:+BROKER_REGISTRY,DIRECTORY_REGISTRY,}DISPATCHER,${WAKE_DECLARED:+FLEET_WAKE,}${SHARED:+HOSTS,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${SHARED:+,SHARED_CONTROL}${WELCOME_DECLARED:+,WELCOME_EMAIL}"
     signups_deployed "$S" oa-$P-provisioner
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
@@ -1180,7 +1200,8 @@ case "$target" in
       SHARING_DECLARED=1
       expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-s-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
-    names_are "$S" "$(jq -r --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
+    shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
+    names_are "$S" "$(jq -r --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }
@@ -1419,6 +1440,8 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "DISPATCHER") | .namespace' "$NS" "DISPATCHER"
     expect "$S" '.result.bindings[] | select(.name == "AUTH_BROKER") | .service' oa-$P-auth-broker "AUTH_BROKER"
     expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_BROKER") | .service' oa-$P-directory-broker "DIRECTORY_BROKER"
+    shared_service "$S" SHARED_APP shared-app SharedGateway
+    shared_service "$S" TENANT_CONFIG provisioner TenantConfigService
     billing_bound "$S" dispatch ""
     if [ -n "$login" ] && [ "$login" != null ]; then
       expect "$S" '[.result.bindings[] | select(.name == "LOGIN") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' "service oa-$P-provisioning LoginChangeGate" "dispatch LOGIN binding"
@@ -1571,6 +1594,8 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "PROVISION_INSTALL") | .type' workflow "PROVISION_INSTALL"
     expect "$S" '.result.bindings[] | select(.name == "MANAGE_INSTALL") | .type' workflow "MANAGE_INSTALL"
     # JobWait on the provisioner (cloud #264), when the tag declares it.
+    shared_service "$S" SHARED_TASKS shared-app SharedTasks
+    shared_service "$S" TENANT_CONFIG provisioner TenantConfigService
     jobwait_declared scheduler
     jobwait_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "ALERT_EMAIL") | .type' send_email "ALERT_EMAIL"

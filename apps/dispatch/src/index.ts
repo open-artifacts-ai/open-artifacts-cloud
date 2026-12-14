@@ -14,6 +14,7 @@ import {
   type Env as OaEnv,
   parseHostsValue,
 } from "@oa/provision/names";
+import { type SharedBindings, sharedWorker } from "@oa/provision/shared";
 import {
   type LoginGateEnv,
   type LoginGateProps,
@@ -34,6 +35,7 @@ export { CLOSED_COPY, PAUSED_COPY } from "./unavailable.js";
 
 export interface Env
   extends BrokerGateEnv,
+    SharedBindings<Fetcher>,
     Partial<BillingGateEnv>,
     Partial<LoginGateEnv> {
   DISPATCHER: DispatchNamespace;
@@ -131,13 +133,18 @@ export default {
         ...billingProps(gates, id, appHost, env),
         ...loginProps(gates, id, appHost.split(".")[0] ?? "", env),
       };
+      if (parsed.topology === "shared") {
+        const worker = await sharedWorker(env, id, host, props);
+        return await worker.fetch(req);
+      }
       return await env.DISPATCHER.get(names(id, env.OA_ENV).script, {
         props,
       }).fetch(req);
     } catch (e) {
       // A deleted script, a crashing install or a binding error: a 503, with
       // only the host and a fixed category logged.
-      console.error("dispatch failed", category(e), host);
+      if (parsed.topology === "dedicated")
+        console.error("dispatch failed", category(e), host);
       return unavailableNow();
     }
   },

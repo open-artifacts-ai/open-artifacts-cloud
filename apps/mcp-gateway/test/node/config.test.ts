@@ -89,6 +89,20 @@ describe("wrangler.jsonc", () => {
       // an install (the same services dispatch binds), and the index lookup.
       const p2 = env === "staging" ? "oa-s-" : "oa-p-";
       expect(e.services).toEqual([
+        ...(env === "staging"
+          ? [
+              {
+                binding: "SHARED_APP",
+                service: "oa-s-shared-app",
+                entrypoint: "SharedGateway",
+              },
+              {
+                binding: "TENANT_CONFIG",
+                service: "oa-s-provisioner",
+                entrypoint: "TenantConfigService",
+              },
+            ]
+          : []),
         { binding: "AUTH_BROKER", service: `${p2}auth-broker` },
         { binding: "DIRECTORY_BROKER", service: `${p2}directory-broker` },
         { binding: "BILLING", service: `${p2}billing` },

@@ -58,6 +58,11 @@ const ALLOWED: Record<string, RegExp[]> = {
     /^\s*const v = row\.owner_email;$/,
     /^export function ownerEmailOf\(row: \{ owner_email\?: unknown \}\): string \| null \{$/,
   ],
+  // The shared signup insert and purge are writes only.
+  "apps/provisioner/src/shared.ts": [
+    /^\s*\.prepare\(`INSERT INTO installs \(id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology\)$/,
+    /^\s*\.prepare\(`UPDATE installs SET state='deleted',owner_email=\?,vars=NULL,broker_kid=NULL,$/,
+  ],
   // signup_secret.owner_email, not installs': read once to create the install;
   // the row is deleted when the create is done, never purged to ''.
   "apps/provisioner/src/workflow.ts": [

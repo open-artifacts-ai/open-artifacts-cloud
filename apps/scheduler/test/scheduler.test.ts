@@ -17,6 +17,7 @@ import scheduler, {
   nightOrder,
   REVOKE_CRON,
   runNightly,
+  sharedMaintenance,
 } from "../src/index.js";
 
 // P1 Task 7 (Review Focus 5): one install's nightly job throwing or timing
@@ -33,6 +34,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  await db.prepare("DELETE FROM shared_workspaces").run();
   await db.prepare("DELETE FROM installs").run();
   await db.prepare("DELETE FROM platform_state").run();
 });
@@ -1464,5 +1466,74 @@ describe("nightly: the member index drain rides the LOGIN gate (cloud #849)", ()
   });
   it("without one (prod) the call carries no LOGIN", async () => {
     expect((await run(false)).LOGIN).toBeUndefined();
+  });
+});
+
+describe("shared maintenance", () => {
+  it("bounds and rotates claims, skips closed installs, and leaves WfP jobs dedicated", async () => {
+    await seed(
+      Array.from({ length: 13 }, (_, i) => ({ id: idOf(i), state: "active" })),
+    );
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',version='0.100.0' WHERE id<>?",
+      )
+      .bind(idOf(12))
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO shared_workspaces(install_id,sealed) SELECT id,'sealed' FROM installs WHERE topology='shared'",
+      )
+      .run();
+    await db
+      .prepare(`INSERT INTO install_lifecycle(install_id,source,serving_mode,created_at,updated_at)
+      SELECT id,'admin',CASE WHEN id=? THEN 'closed' ELSE 'serving' END,1,1 FROM installs`)
+      .bind(idOf(11))
+      .run();
+    await db
+      .prepare("UPDATE install_lifecycle SET suspended_at=1 WHERE install_id=?")
+      .bind(idOf(10))
+      .run();
+    const f = fakes();
+    const env = f.env as Env;
+    const calls: { id: string; cron: string }[] = [];
+    env.TENANT_CONFIG = {
+      fetch: async (url) => {
+        const installId = url.split("/").at(-1) as string;
+        return Response.json({
+          installId,
+          vars: {
+            APP_HOST: installId + ".app.test",
+            CONTENT_HOST: installId + ".content.test",
+            OWNER_EMAIL: "owner@example.test",
+            SESSION_SECRET: "s",
+            CONTENT_SIGNING_KEY: "c",
+          },
+        });
+      },
+    };
+    env.SHARED_TASKS = {
+      version: async () => "0.504.0",
+      purge: vi.fn(),
+      cutSessions: vi.fn(),
+      run: async ({ TENANT }, cron) => {
+        calls.push({ id: TENANT.installId, cron });
+      },
+    };
+    const gates = {
+      BrokerGate: vi.fn(),
+      BillingGate: vi.fn(),
+      LoginGate: vi.fn(),
+    };
+    await sharedMaintenance(env, NOW, gates);
+    expect(calls.filter((c) => c.cron === "oa:directory-sync")).toHaveLength(8);
+    await sharedMaintenance(env, NOW + 120000, gates);
+    expect(calls.filter((c) => c.cron === CRON)).toHaveLength(10);
+    expect(new Set(calls.map((c) => c.id))).toEqual(
+      new Set(Array.from({ length: 10 }, (_, i) => idOf(i))),
+    );
+    expect(f.scripts).toEqual([]);
+    await runNightly(env, NOW);
+    expect(f.scripts).toEqual(["oa-s-" + idOf(12)]);
   });
 });

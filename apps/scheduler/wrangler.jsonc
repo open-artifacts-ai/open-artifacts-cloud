@@ -36,7 +36,7 @@
   "env": {
     "staging": {
       "name": "oa-s-scheduler",
-      "main": "src/index.ts",
+      "main": "src/worker.ts",
       "workers_dev": false,
       "preview_urls": false,
       "vars": {
@@ -76,6 +76,16 @@
       // runs. oa-s-billing must be deployed first (the billing target). Prod
       // has no BILLING binding: the check does nothing there.
       "services": [
+        {
+          "binding": "SHARED_TASKS",
+          "service": "oa-s-shared-app",
+          "entrypoint": "SharedTasks"
+        },
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-s-provisioner",
+          "entrypoint": "TenantConfigService"
+        },
         { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
         { "binding": "BILLING", "service": "oa-s-billing" },

@@ -230,12 +230,22 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
   const ss = user ? await selfServePolicy(a, p, body) : null;
   slugRule(body.slug, p, env, ss !== null);
   const testHooks = body.testHooks === true;
-  // Pinned here, so the provisioner never picks the newest by itself.
-  const version = await resolveRelease(
-    env,
-    body.version,
-    testHooks ? "redline" : "release",
-  );
+  // Pin the topology alongside the admission. A retry or a flag change
+  // must never turn an existing signup into a different kind of install.
+  const shared =
+    env.OA_ENV === "staging" &&
+    env.SHARED_NEW_SIGNUPS === "1" &&
+    !testHooks &&
+    !body.version &&
+    p.kind !== "oidc";
+  if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
+  const version = shared
+    ? null
+    : await resolveRelease(
+        env,
+        body.version,
+        testHooks ? "redline" : "release",
+      );
   const held = await slugState(env, body.slug, ss ? (p.sub as string) : null);
   // "cooling" is a purged address inside its 30 days (cloud #108); the
   // code stays slug_taken (the contract is public) and the message says why.
@@ -281,8 +291,8 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
     releaseDeletedSignupSlug(env, body.slug, now),
     db
       .prepare(
-        `INSERT INTO signups (signup_id, source, owner_sub, slug, job_id, vars, version, test_hooks, send_welcome, status, admitted_at, created_at, updated_at)
-VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)`,
+        `INSERT INTO signups (signup_id, source, owner_sub, slug, job_id, vars, version, test_hooks, send_welcome, status, admitted_at, created_at, updated_at, topology)
+VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
       )
       .bind(
         jobId,
@@ -298,6 +308,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)`,
         ss ? "pending" : "queued",
         ss ? null : now,
         now,
+        shared ? "shared" : "dedicated",
       ),
     db
       .prepare(
@@ -327,16 +338,18 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)`,
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");
     },
-    start: ss
-      ? async (jobId) => {
-          // #2479: the batch has committed (the install id, signup and claim
-          // exist), and a replay or lost race never reaches start, so this
-          // fires once per self-serve install. Off the response path.
-          signedUp(env, a.ctx, installId, tier);
-          // W1's parseSignup takes exactly { signupId }; the signup id is the
-          // job id (0007).
-          await env.SIGNUPS.send({ signupId: jobId });
-        }
-      : undefined,
+    start:
+      ss || shared
+        ? async (jobId) => {
+            // #2479: the batch has committed (the install id, signup and claim
+            // exist), and a replay or lost race never reaches start, so this
+            // fires once per self-serve install. Off the response path.
+            if (ss) signedUp(env, a.ctx, installId, tier);
+            if (shared) return env.SHARED_SIGNUPS?.start(jobId);
+            // W1's parseSignup takes exactly { signupId }; the signup id is the
+            // job id (0007).
+            await env.SIGNUPS.send({ signupId: jobId });
+          }
+        : undefined,
   });
 }

@@ -926,7 +926,7 @@ export function brokerKid(x: string): string {
     .slice(0, 16);
 }
 
-function newBrokerKey(): { kid: string; x: string; pkcs8: string } {
+export function newBrokerKey(): { kid: string; x: string; pkcs8: string } {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const x = (publicKey as KeyObject).export({ format: "jwk" }).x as string;
   const pkcs8 = b64u(

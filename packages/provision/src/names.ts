@@ -10,8 +10,7 @@ import type { InstallId } from "./types.js";
 
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const ID_RE = /^i[a-z0-9]{11}$/;
-/** A HOSTS value: an install id, optionally `paused:` or `closed:` first. */
-const HOSTS_VALUE_RE = /^(?:(paused|closed):)?(i[a-z0-9]{11})$/;
+const HOSTS_VALUE_RE = /^(?:(paused|closed):)?(shared:)?(i[a-z0-9]{11})$/;
 
 // Moved to @oa/provisioning-contract (design v7 section 3); re-exported here.
 export { isValidSlug, RESERVED_SLUGS, SLUG_RE, slugRule };
@@ -57,32 +56,40 @@ export const REDLINE_TEST_DOMAINS: readonly string[] = Object.freeze([
 
 /** What a HOSTS value says dispatch does with its host (design v7 5.5). */
 export type HostsMode = "serving" | "paused" | "closed";
+export type Topology = "dedicated" | "shared";
 
 /**
- * The one HOSTS value parser: `<id>` serves, `paused:<id>` and `closed:<id>`
- * answer the 503 page. Anything else, a platform principal id included, is
- * null (dispatch's single 404).
+ * A bare id always means dedicated. The shared: marker stays inside a
+ * pause/close prefix so either topology can be resumed without guessing.
  */
 export function parseHostsValue(
   v: unknown,
-): { installId: InstallId; mode: HostsMode } | null {
+): { installId: InstallId; mode: HostsMode; topology: Topology } | null {
   if (typeof v !== "string") return null;
   const m = HOSTS_VALUE_RE.exec(v);
   // A platform principal is never an install (4.1), so never a serving host.
-  if (!m || isPlatformPrincipalId(m[2])) return null;
+  if (!m || isPlatformPrincipalId(m[3])) return null;
   return {
-    installId: m[2] as InstallId,
+    installId: m[3] as InstallId,
+    topology: m[2] ? "shared" : "dedicated",
     mode: (m[1] as "paused" | "closed" | undefined) ?? "serving",
   };
 }
 
 /** The HOSTS value for `id` in `mode`; parseHostsValue reads it back. */
-export function hostsValue(id: InstallId, mode: HostsMode): string {
+export function hostsValue(
+  id: InstallId,
+  mode: HostsMode,
+  topology: Topology = "dedicated",
+): string {
   if (!isInstallId(id)) throw new Error("hostsValue needs an install id");
   if (isPlatformPrincipalId(id))
     throw new Error("hostsValue: a platform principal is never an install");
-  if (mode === "serving") return id;
-  if (mode === "paused" || mode === "closed") return `${mode}:${id}`;
+  if (topology !== "dedicated" && topology !== "shared")
+    throw new Error("unknown HOSTS topology");
+  const value = topology === "shared" ? `shared:${id}` : id;
+  if (mode === "serving") return value;
+  if (mode === "paused" || mode === "closed") return `${mode}:${value}`;
   throw new Error(`unknown HOSTS mode ${String(mode)}`);
 }
 

@@ -37,6 +37,16 @@
       // at all). oa-s-billing must be deployed first (the billing target).
       // Prod has no BILLING binding: its installs get no billing gate.
       "services": [
+        {
+          "binding": "SHARED_APP",
+          "service": "oa-s-shared-app",
+          "entrypoint": "SharedGateway"
+        },
+        {
+          "binding": "TENANT_CONFIG",
+          "service": "oa-s-provisioner",
+          "entrypoint": "TenantConfigService"
+        },
         { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
         { "binding": "BILLING", "service": "oa-s-billing" },

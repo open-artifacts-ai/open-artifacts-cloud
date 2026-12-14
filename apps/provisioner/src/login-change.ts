@@ -7,11 +7,13 @@
 // jobs.args is exactly { login: true }: the vars are not in the job, so a row
 // is never a fact (2.5): the recheck parses installs.vars again under the
 // same strict schema the route used (ownerVars, login on).
+
 import { ProvisionRefused } from "@oa/provision";
 import type { ManageJob } from "./manage.js";
 import { installRow, renderOptions, storedVars } from "./ops.js";
 import { deployEnv } from "./provisioner.js";
 import { refused, strictVars } from "./recheck.js";
+import { refreshShared } from "./shared.js";
 import type { CreateCtx } from "./workflow.js";
 
 /** An `update` job's args as a login change, or false. Only { login: true } runs. */
@@ -62,6 +64,7 @@ export async function loginRedeploy(
   const row = await installRow(ctx, job.installId);
   if (!row) throw refused("no installs row");
   const vars = storedVars(row.vars);
+  if (row.topology === "shared") return refreshShared(ctx, job.installId, vars);
   const w = await renderOptions(ctx, {
     jobId: job.jobId,
     label,

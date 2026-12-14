@@ -313,6 +313,42 @@ export function alertPinProblems(src: string, env: Env): string[] {
   return out;
 }
 
+// A pre-multitenant public pin, or staging before the private App is
+// bootstrapped, must still deploy the dedicated platform. Apply this same
+// projection to the deployment copy and its independent vars read-back.
+export function dedicatedStaging(src: string) {
+  const config = JSON.parse(stripJsonc(src));
+  const stage = config.env?.staging;
+  if (!stage) throw new Error("Missing staging config");
+  const shared = new Set([
+    "SHARED_APP",
+    "SHARED_CONTROL",
+    "SHARED_TASKS",
+    "SHARED_SIGNUPS",
+    "TENANT_CONFIG",
+  ]);
+  if (stage.vars) delete stage.vars.SHARED_NEW_SIGNUPS;
+  if (stage.services) {
+    if (
+      stage.services.some(
+        (s: { binding: string }) => s.binding === "SHARED_CONTROL",
+      )
+    ) {
+      stage.kv_namespaces = stage.kv_namespaces?.filter(
+        (b: { binding: string }) =>
+          !["HOSTS", "BROKER_REGISTRY", "DIRECTORY_REGISTRY"].includes(
+            b.binding,
+          ),
+      );
+      if (!stage.kv_namespaces?.length) delete stage.kv_namespaces;
+    }
+    stage.services = stage.services.filter(
+      (s: { binding: string }) => !shared.has(s.binding),
+    );
+  }
+  return config;
+}
+
 // Run as a script (paths compared after symlinks, as macOS's /var is one).
 if (
   process.argv[1] &&
@@ -328,7 +364,15 @@ if (
   try {
     const src = readFileSync(file, "utf8");
     let out: unknown;
-    if (what === "vars") out = committedVars(src, env, process.env);
+    if (what === "dedicated" && env === "staging") out = dedicatedStaging(src);
+    else if (what === "vars")
+      out = committedVars(
+        env === "staging" && process.env.SHARED_RUNTIME_STAGE === "0"
+          ? JSON.stringify(dedicatedStaging(src))
+          : src,
+        env,
+        process.env,
+      );
     else if (what === "ratelimits") out = committedRateLimits(src, env);
     else if (what === "signups") out = committedSignups(src, env, process.env);
     else if (what === "observability") out = committedObservability(src, env);
@@ -354,7 +398,9 @@ if (
         out = "pinned";
       }
     } else throw new Error(`unknown section ${what}`);
-    process.stdout.write(`${JSON.stringify(out)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(out, null, what === "dedicated" ? 2 : undefined)}\n`,
+    );
   } catch (e) {
     console.error(`${file}: ${(e as Error).message}`);
     process.exit(1);

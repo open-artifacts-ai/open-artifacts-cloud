@@ -60,6 +60,60 @@ const auditRows = (requestId: string) =>
     .all<Record<string, string | null>>()
     .then((r) => r.results);
 
+describe("R4 topology selection", () => {
+  it("pins a shared admission before calling the fast path once, with only the job id", async () => {
+    const start = vi.fn(async (id: string) => {
+      expect(
+        await row("SELECT topology,version FROM signups WHERE signup_id=?", id),
+      ).toEqual({ topology: "shared", version: null });
+    });
+    const e = fakeEnv({ SHARED_NEW_SIGNUPS: "1", SHARED_SIGNUPS: { start } });
+    const body = leo();
+    const r = await call(e, ADMIN_P, "R4", { body });
+    expect(r.status).toBe(202);
+    await call(e, ADMIN_P, "R4", { body });
+    expect(start).toHaveBeenCalledExactlyOnceWith(r.body.job.id);
+    expect(e.provisionInstall.created).toEqual([]);
+    expect(e.queued).toEqual([]);
+    expect(
+      await row(
+        "SELECT topology,version FROM signups WHERE signup_id=?",
+        r.body.job.id,
+      ),
+    ).toEqual({ topology: "shared", version: null });
+  });
+  it("retains dedicated release pins and refuses a production opt-in", async () => {
+    for (const prod of [true, false]) {
+      const start = vi.fn();
+      const e = fakeEnv({
+        OA_ENV: prod ? "prod" : "staging",
+        SHARED_NEW_SIGNUPS: "1",
+        SHARED_SIGNUPS: { start },
+      });
+      const r = await call(e, ADMIN_P, "R4", {
+        body: leo(prod ? { slug: "prod-only" } : { version: "1.42.0" }),
+      });
+      expect(r.status).toBe(202);
+      expect(start).not.toHaveBeenCalled();
+      expect(e.provisionInstall.created).toHaveLength(1);
+      expect(
+        await row(
+          "SELECT topology FROM signups WHERE signup_id=?",
+          r.body.job.id,
+        ),
+      ).toEqual({ topology: "dedicated" });
+    }
+  });
+  it("rejects missing shared capability before committing a signup", async () => {
+    const e = fakeEnv({ SHARED_NEW_SIGNUPS: "1" });
+    expect((await call(e, ADMIN_P, "R4", { body: leo() })).code).toBe(
+      "internal",
+    );
+    expect(await row("SELECT 1 FROM signups")).toBeNull();
+    expect(e.provisionInstall.created).toHaveLength(0);
+  });
+});
+
 describe("R4 create by an admin session", () => {
   it("accepts leo's body: one batch, then the Workflow with { jobId }", async () => {
     const e = fakeEnv();

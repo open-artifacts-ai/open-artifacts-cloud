@@ -137,6 +137,49 @@ describe("one authorized workspace: transparent passthrough", () => {
     });
   });
 
+  it("uses the shared App with the same verified MCP identity and no bearer, refusing stale tenant config", async () => {
+    const id = "iaaaaaaaaaa1";
+    const d = fakeDispatcher(upstream);
+    const target = fakeDispatcher(upstream);
+    let tenant = id;
+    const env = makeEnv({
+      DISPATCHER: d.ns,
+      TENANT_CONFIG: {
+        fetch: async () =>
+          Response.json({
+            installId: tenant,
+            vars: {
+              APP_HOST: "acme.open-artifacts-staging.app",
+              CONTENT_HOST: "acme.open-artifacts-staging.page",
+              SESSION_SECRET: "s",
+              CONTENT_SIGNING_KEY: "c",
+              OWNER_EMAIL: "owner@example.test",
+            },
+          }),
+      },
+      SHARED_APP: {
+        forTenant: async (props) => target.ns.get("shared", { props }),
+      },
+    });
+    await env.PLATFORM_DB.prepare(
+      "UPDATE installs SET topology='shared' WHERE id=?",
+    )
+      .bind(id)
+      .run();
+    const t = await tokensFor(env, [hosted(id, "acme")]);
+    const req = () => mcpPost(t.access_token, JSON.stringify(toolsList()));
+    expect((await call(env, req())).status).toBe(200);
+    expect(target.calls[0].props).toMatchObject({
+      TENANT: { installId: id },
+      mcpGateway: { workspaceId: "hosted:" + id, email: "ada@example.com" },
+    });
+    expect(target.calls[0].headers.get("authorization")).toBeNull();
+    tenant = "ibbbbbbbbbb2";
+    expect((await call(env, req())).status).toBe(502);
+    expect(target.calls).toHaveLength(1);
+    expect(d.calls).toEqual([]);
+  });
+
   it("GET (SSE) and DELETE pass through too", async () => {
     const d = fakeDispatcher(
       () =>

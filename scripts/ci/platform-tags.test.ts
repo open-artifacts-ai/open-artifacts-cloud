@@ -116,6 +116,22 @@ const run = (
 };
 
 describe("platform-tags.sh", () => {
+  it("checks the active shared version when staging was bootstrapped", () => {
+    const env = { SHARED_RUNTIME_STAGE: "1", PLATFORM_TAGS_ATTEMPTS: "1" };
+    const fx = allTagged();
+    const v = vid(9);
+    fx["oa-s-shared-app"] = {
+      deployments: deployment([{ version_id: v, percentage: 100 }]),
+      versions: [[v, version(v, TAG)]],
+    };
+    expect(run(fx, undefined, env).out).toContain(
+      `ok oa-s-shared-app runs ${TAG}`,
+    );
+    fx["oa-s-shared-app"].versions = [[v, version(v, "v9.9.9")]];
+    expect(run(fx, undefined, env).code).toBe(1);
+    expect(run(allTagged("p"), ["prod", TAG], env).code).toBe(0);
+  });
+
   it("all seven Workers on the tag: one ok line each, exit 0", () => {
     const r = run(allTagged());
     expect(r.err).toBe("");

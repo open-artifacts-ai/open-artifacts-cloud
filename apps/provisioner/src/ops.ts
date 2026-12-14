@@ -34,9 +34,10 @@ import {
   transient,
 } from "./provisioner.js";
 import { markStep } from "./steps.js";
+import { type SharedEnv, workspace } from "./tenant-config.js";
 import { turnstilePair } from "./turnstile.js";
 
-export interface OpsEnv extends ProvisionerEnv {
+export interface OpsEnv extends ProvisionerEnv, SharedEnv {
   PLATFORM_DB: D1Database;
   /** The install's script before any HOSTS mapping (5.2 f, directFetch). */
   DISPATCHER: DispatchNamespace;
@@ -45,6 +46,7 @@ export type OpsCtx = { env: OpsEnv; io: ProvisionerIo };
 
 /** The installs row columns the Workflows read (never owner_email). */
 export type InstallRowLite = {
+  topology?: "dedicated" | "shared";
   id: string;
   slug: string;
   app_host: string;
@@ -64,7 +66,7 @@ export async function installRow(
 ): Promise<InstallRowLite | null> {
   return transient(
     ctx.env.PLATFORM_DB.prepare(
-      "SELECT id, slug, app_host, content_host, state, version, previous_version, test_hooks, vars, lease, lease_until FROM installs WHERE id = ?",
+      "SELECT id, slug, app_host, content_host, state, version, previous_version, test_hooks, vars, lease, lease_until, topology FROM installs WHERE id = ?",
     )
       .bind(id)
       .first<InstallRowLite>(),
@@ -178,11 +180,22 @@ export async function callSystemJob(
 ): Promise<SystemJobOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const script = names(installId, deployEnv(ctx.env.OA_ENV)).script;
+    const invoke = async () => {
+      if (
+        ctx.env.OA_ENV === "staging" &&
+        (await installRow(ctx, installId))?.topology === "shared"
+      ) {
+        if (!ctx.env.SHARED_CONTROL) throw new Error("Workspace unavailable");
+        const { data } = await workspace(ctx.env, installId, "manage");
+        return ctx.env.SHARED_CONTROL.run(data.tenant, cron, ctx.io.now());
+      }
+      const script = names(installId, deployEnv(ctx.env.OA_ENV)).script;
+      return (
+        ctx.env.DISPATCHER.get(script) as unknown as ScheduledFetcher
+      ).scheduled({ cron, scheduledTime: new Date(ctx.io.now()) });
+    };
     const r = await Promise.race([
-      (ctx.env.DISPATCHER.get(script) as unknown as ScheduledFetcher).scheduled(
-        { cron, scheduledTime: new Date(ctx.io.now()) },
-      ),
+      invoke(),
       new Promise<"timeout">((res) => {
         timer = setTimeout(() => res("timeout"), timeoutMs);
       }),
@@ -370,7 +383,8 @@ export async function sweepTokens(
   installId: string,
   jobId: string,
 ): Promise<{ revoked: number }> {
-  if (!(await installRow(ctx, installId))) return { revoked: 0 };
+  const row = await installRow(ctx, installId);
+  if (!row || row.topology === "shared") return { revoked: 0 };
   const p = await provisionerWith(ctx, label, jobId);
   const { revoked } = await p.ciTokenSweep(installId, label);
   return { revoked };
@@ -457,6 +471,14 @@ export async function liveMode(
   ctx: OpsCtx,
   row: InstallRowLite,
 ): Promise<ServingMode> {
+  if (row.topology === "shared") {
+    if (!ctx.env.HOSTS) throw new Error("Workspace unavailable");
+    for (const host of [row.app_host, row.content_host]) {
+      const v = parseHostsValue(await ctx.env.HOSTS.get(host));
+      if (v?.topology === "shared" && v.installId === row.id) return v.mode;
+    }
+    return "unmapped";
+  }
   const e = deployEnv(ctx.env.OA_ENV);
   const cf = await cfFor(ctx);
   const kv = await cf.kvFind(hostsKvTitle(e));
@@ -489,7 +511,7 @@ export async function reconcile(
   installId: string,
 ): Promise<D1PreparedStatement[]> {
   const row = await installRow(ctx, installId);
-  if (!row) return [];
+  if (!row || row.topology === "shared") return [];
   try {
     return [modeStatement(ctx, installId, await liveMode(ctx, row))];
   } catch {

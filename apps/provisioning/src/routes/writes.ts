@@ -173,9 +173,25 @@ export function checkR26HookKeyOnly(
   return null;
 }
 
+async function requireDedicated(a: HandlerArgs, row: StatusRow) {
+  if (
+    a.env.OA_ENV === "staging" &&
+    (await a.env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM installs WHERE id=? AND topology='shared'",
+    )
+      .bind(row.install_id)
+      .first())
+  )
+    throw new ApiError(
+      "invalid_state",
+      "Shared workspaces upgrade together with the App Worker.",
+    );
+}
+
 const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   R5: async (a, row) => {
     refuseUnless(can(row, "upgrade", a.principal));
+    await requireDedicated(a, row);
     const body = bodyOf<typeof UpgradeSchema>(a);
     if (body.nonAdditive && !mayCrossHeld(a.principal))
       throw new ApiError("forbidden");
@@ -198,6 +214,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
   },
   R6: async (a, row) => {
     refuseUnless(can(row, "rollback", a.principal));
+    await requireDedicated(a, row);
     if (row.version === null || row.previous_version === null)
       throw new ApiError("invalid_state", "no previous version");
     return {
