@@ -82,6 +82,7 @@ const VERB: Record<string, string> = {
   "lease.release": "released the lock",
   "lease.force_release": "forced the lock open",
   "lease.release_refused": "couldn't release the lock",
+  "ci_token.reserve": "reserved a deploy token ID",
   "ci_token.mint": "minted a deploy token",
   "ci_token.revoke": "revoked a deploy token",
   "ci_token.sweep": "cleared old deploy tokens",

@@ -1280,25 +1280,37 @@ describe("OPS-B: the CI owner token (ciOwnerToken)", () => {
     );
   });
 
-  it("a failed upgrade still revokes its ci token", async () => {
+  it("an upgrade failing health never mints a ci token", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
     unhealthyAt(s, "0.24.0");
     const r = keep(await s.mk(CI).upgrade(inst.id, "0.24.0"));
     expect(r).toMatchObject({ ok: false, rolledBack: false, forwardFix: true });
-    const ci = ciTokens(s, inst.id);
-    expect(ci).toHaveLength(1);
-    expect(ci[0]?.revoked_at).not.toBeNull();
+    expect(ciTokens(s, inst.id)).toHaveLength(0);
     expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
   });
 
-  it("an upgrade that fails after the mint still revokes the ci token before the lease is dropped", async () => {
+  it("an upload refusal never mints a ci token", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
     const from = s.fake.raw.length;
-    // The script upload is refused: the upgrade aborts after the mint.
     s.fake.inject((m, p) => m === "PUT" && /\/scripts\/oa-s-[^/]+$/.test(p));
     await fails(s.mk(CI).upgrade(inst.id, "0.24.0"));
+    expect(at(s, MINT, from)).toBe(-1);
+    expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
+  });
+
+  it("a failed MCP check revokes its ci token before the lease is dropped", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input()));
+    const from = s.fake.raw.length;
+    const fetch: typeof globalThis.fetch = async (u, init) =>
+      String(u).endsWith("/mcp")
+        ? new Response(null, { status: 503 })
+        : s.fake.fetch(u, init);
+    expect(
+      keep(await s.mk({ ...CI, fetch }).upgrade(inst.id, "0.24.0")).ok,
+    ).toBe(false);
     const ci = ciTokens(s, inst.id);
     expect(ci).toHaveLength(1);
     expect(ci[0]?.revoked_at).not.toBeNull();
@@ -1332,9 +1344,11 @@ describe("OPS-B: the CI owner token (ciOwnerToken)", () => {
       return s.fake.fetch(u, init);
     };
     const p = s.mk({ ...CI, cf: s.cfWith(race) });
-    expect((await fails(p.upgrade(inst.id, "0.24.0"))).message).toContain(
-      "could not mint",
-    );
+    expect(keep(await p.upgrade(inst.id, "0.24.0"))).toMatchObject({
+      ok: false,
+      forwardFix: true,
+      reason: expect.stringContaining("could not mint"),
+    });
     expect(ciTokens(s, inst.id)).toHaveLength(0);
     expect(tokens(s, inst.id)).toContainEqual({
       id: rival,

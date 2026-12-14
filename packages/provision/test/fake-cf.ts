@@ -1232,6 +1232,10 @@ export class FakeCf {
           )
           .get(hash) !== undefined;
       if (!ok) return new Response("unauthorized", { status: 401 });
+      // Like verifyPat, record first use of the credential that actually authenticated.
+      db?.prepare(
+        "UPDATE tokens SET last_used_at = created_at WHERE token_hash = ? AND last_used_at IS NULL",
+      ).run(hash);
       const msg = JSON.parse(body);
       if (msg.id === undefined) return new Response(null, { status: 202 });
       const reply = (result: unknown) =>

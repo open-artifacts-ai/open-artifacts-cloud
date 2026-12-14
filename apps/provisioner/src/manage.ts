@@ -60,6 +60,7 @@ import {
   auditResumeClear,
   clearInstallSuspendMarker,
   closeInstallSocketsCounted,
+  finishSelftests,
   installHasResumeJob,
   installRow,
   liveMode,
@@ -802,6 +803,12 @@ async function finish(
   ctx: CreateCtx,
   job: { jobId: string; kind: string; installId: string },
 ): Promise<{ done: true }> {
+  if (
+    job.kind === "upgrade" ||
+    job.kind === "rollback" ||
+    job.kind === "update"
+  )
+    await finishSelftests(ctx, job.installId, job.jobId);
   await transient(
     ctx.env.PLATFORM_DB.batch([
       doneAuditStatement(ctx, job),
@@ -1310,6 +1317,12 @@ async function fail(
   const job = await readJob(ctx, jobId);
   if (!job || job.status === "done")
     return { failed: false, leaseUntil: null, lease: null };
+  if (
+    job.kind === "upgrade" ||
+    job.kind === "rollback" ||
+    job.kind === "update"
+  )
+    await finishSelftests(ctx, job.install_id, jobId);
   // A dirty script stays prod_dirty even when its pause failed.
   const code = run.dirty
     ? "prod_dirty"
