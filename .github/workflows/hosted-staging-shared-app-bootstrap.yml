@@ -7,8 +7,8 @@
 # the pinned public CI passed for the tag's commit; bootstrap checks out only
 # the approved tag, verifies the staging deploy token identity, and runs
 # `bash scripts/ops/deploy-shared-app.sh staging --bootstrap`.
-name: staging-shared-app-bootstrap
-run-name: staging-shared-app-bootstrap ${{ inputs.tag }}
+name: hosted-staging-shared-app-bootstrap
+run-name: hosted-staging-shared-app-bootstrap ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          [ "$REF" = refs/heads/main ] || { echo "dispatch staging-shared-app-bootstrap on main"; exit 1; }
+          [ "$REF" = refs/heads/main ] || { echo "dispatch hosted-staging-shared-app-bootstrap on main"; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be a stable vX.Y.Z"; exit 1; }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

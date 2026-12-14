@@ -7,7 +7,7 @@ import { parse } from "yaml";
 import { root } from "./stubs.ts";
 
 const text = readFileSync(
-  join(root, ".github/workflows/staging-shared-app-bootstrap.yml"),
+  join(root, ".github/workflows/hosted-staging-shared-app-bootstrap.yml"),
   "utf8",
 );
 // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
@@ -19,7 +19,7 @@ const gateSteps: Step[] = gateJob.steps;
 const job = w.jobs.bootstrap;
 const steps: Step[] = job.steps;
 
-describe("staging-shared-app-bootstrap.yml", () => {
+describe("hosted-staging-shared-app-bootstrap.yml", () => {
   it("runs by dispatch only, staging only, serialized with staging platform deploys", () => {
     expect(Object.keys(w.on)).toEqual(["workflow_dispatch"]);
     const inputs = w.on.workflow_dispatch.inputs;
