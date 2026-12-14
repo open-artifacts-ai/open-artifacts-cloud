@@ -94,7 +94,7 @@ describe("staging shared App release", () => {
         FX: '{"success":false,"errors":[{"code":10007}]}',
       }).code,
     ).toBe(3);
-    const invalid:Record<string,string>[] = [
+    const invalid: Record<string, string>[] = [
       { CODE: "404" },
       { CODE: "403" },
       { FX: "bad json" },

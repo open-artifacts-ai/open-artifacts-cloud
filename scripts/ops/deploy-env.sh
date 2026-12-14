@@ -375,7 +375,7 @@ prepare() {
   # The first rollout publishes the private entrypoints before the staging
   # App is bootstrapped. A prior public pin continues to serve via WfP.
   export SHARED_RUNTIME_STAGE=0
-  if [ "$ENV_NAME" = staging ] && [ -f apps/server/src/multitenant/index.ts ]; then
+  if [ "$ENV_NAME" = staging ] && [ -f "$(path apps/server/src/multitenant/index.ts)" ]; then
     local probe=0
     bash "$(path scripts/ops/deploy-shared-app.sh)" staging --probe || probe=$?
     case "$probe" in

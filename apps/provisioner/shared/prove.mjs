@@ -17,11 +17,12 @@ assert(
   scheduler,
   "Expected App, dispatch, provisioner and scheduler bundle paths",
 );
-const staging = JSON.parse(
+const appConfig = JSON.parse(
   readFileSync(new URL("./wrangler.jsonc", import.meta.url), "utf8"),
-).env.staging;
+);
+const staging = appConfig.env.staging;
 const options = {
-  compatibilityDate: "2026-10-01",
+  compatibilityDate: appConfig.compatibility_date,
   modules: true,
   outboundService: () => new Response(null, { status: 503 }),
 };
@@ -39,7 +40,7 @@ const bindings = {
 const platform = {
   ...options,
   d1Databases,
-  compatibilityFlags: ["nodejs_compat"],
+  compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
   bindings,
 };
 const kvNamespaces = {
@@ -168,7 +169,7 @@ function configFor(version) {
         ...options,
         name: "app",
         script: bundle,
-        compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
+        compatibilityFlags: appConfig.compatibility_flags,
         durableObjects: Object.fromEntries(
           staging.durable_objects.bindings.map((b) => [
             b.name,
@@ -177,6 +178,7 @@ function configFor(version) {
         ),
         r2Buckets: ["FILES"],
         serviceBindings: {
+          EMAIL: { name: "fixtures", entrypoint: "Mail" },
           TENANT_CONFIG: { ...config, entrypoint: "WorkspaceWakeConfig" },
         },
       },
@@ -198,6 +200,10 @@ function configFor(version) {
         script: `import {WorkerEntrypoint} from 'cloudflare:workers';
       export class Mail extends WorkerEntrypoint {send(){return true}}
       export class Token extends WorkerEntrypoint {get(){return "test-token"}}
+      export class Monitor extends WorkerEntrypoint {
+        tokenStatus(){return {status:"active",expiresAt:Date.now()+8640000000,daysLeft:100}}
+        create(){throw new Error("Unexpected dedicated workflow in local proof")}
+      }
       export class Billing extends WorkerEntrypoint {soloStart(id,verified){
         if(!verified || verified.installId!==id) throw new Error("missing billing proof");
         return {ok:true,tier:"solo",status:"active",trialEndsAt:null,graceUntil:null,soloTrialEndsAt:1,version:1};
@@ -207,7 +213,11 @@ function configFor(version) {
         ...platform,
         name: "scheduler",
         script: scheduler,
+        outboundService: { name: "dispatch" },
         serviceBindings: {
+          PROVISIONER: { name: "fixtures", entrypoint: "Monitor" },
+          PROVISION_INSTALL: { name: "fixtures", entrypoint: "Monitor" },
+          MANAGE_INSTALL: { name: "fixtures", entrypoint: "Monitor" },
           SHARED_TASKS: { name: "app", entrypoint: "SharedTasks" },
           TENANT_CONFIG: config,
         },
@@ -248,6 +258,7 @@ try {
     assert.equal(r.status, action === "signup" ? 202 : 200, action);
     return r.json();
   };
+  let release = "0.910.0";
   const tenant = async (slug) => {
     const t = performance.now();
     const { job, install } = await run("signup", null, slug);
@@ -261,6 +272,9 @@ try {
       .bind(slug)
       .first();
     assert(row && !row.sealed.includes("@example.test"));
+    const workspace = { id: row.id, host: row.app_host };
+    await health(workspace);
+    const firstHealth = Math.round(performance.now() - t);
     const hosts = await mf.getKVNamespace("HOSTS", "dispatch");
     assert.equal(await hosts.get(row.app_host), "shared:" + row.id);
     console.log(
@@ -268,21 +282,26 @@ try {
       slug === "second-team" ? "self-serve" : "admin",
       "to ready",
       elapsed,
+      "ms, including first health check",
+      firstHealth,
       "ms",
     );
-    return { id: row.id, host: row.app_host };
+    return workspace;
   };
   const health = async ({ host, id }, status = 200) => {
     const r = await mf.dispatchFetch("https://" + host + "/healthz");
     assert.equal(r.status, status);
-    if (status === 200) assert.equal((await r.json()).installId, id);
-    else await r.body?.cancel();
+    if (status === 200) {
+      const body = await r.json();
+      assert.equal(body.installId, id);
+      assert.equal(body.version, release);
+      assert.equal(body.ok, true);
+    } else await r.body?.cancel();
   };
   assert.equal(await run("version"), "0.910.0");
   const a = await tenant("first-team");
   const b = await tenant("second-team");
   for (const t of [a, b]) {
-    await health(t);
     await (await mf.getR2Bucket("FILES", "app")).put(t.id + "/object", t.id);
   }
   await run("refresh", a.id);
@@ -297,18 +316,35 @@ try {
   await run("resume", a.id);
   await health(a);
   const started = performance.now();
-  await mf.setOptions(await configFor("0.910.1"));
-  assert.equal(await run("version"), "0.910.1");
+  release = "0.910.1";
+  await mf.setOptions(await configFor(release));
+  assert.equal(await run("version"), release);
   await Promise.all([health(a), health(b)]);
   console.log(
     "Local release swap and two health checks",
     Math.round(performance.now() - started),
     "ms",
   );
+  const after = await mf.getD1Database("PLATFORM_DB", "provisioner");
+  const tick = Date.now();
+  await (await mf.getWorker("scheduler")).scheduled({
+    cron: "*/2 * * * *",
+    scheduledTime: tick,
+  });
+  for (const t of [a, b]) {
+    const row = await after
+      .prepare(
+        "SELECT version,daily_at,health FROM installs i JOIN shared_workspaces w ON w.install_id=i.id JOIN install_lifecycle l ON l.install_id=i.id WHERE i.id=?",
+      )
+      .bind(t.id)
+      .first();
+    assert.equal(row.version, release);
+    assert.equal(row.daily_at, tick);
+    assert.equal(row.health, "ok");
+  }
   await run("pause", a.id);
   await run("resume", a.id);
   await health(a);
-  const after = await mf.getD1Database("PLATFORM_DB", "provisioner");
   await after
     .prepare(
       "UPDATE install_lifecycle SET deleted_at=1,purge_at=2,serving_mode='closed' WHERE install_id=?",
@@ -328,7 +364,7 @@ try {
   );
   await health(b);
   console.log(
-    "Two tenants, signup, dispatch, settings refresh, pause/resume, release swap and scoped purge passed.",
+    "Two tenants, signup, dispatch, settings refresh, pause/resume, release swap, maintenance, health and scoped purge passed.",
   );
 } finally {
   await mf.dispose();
