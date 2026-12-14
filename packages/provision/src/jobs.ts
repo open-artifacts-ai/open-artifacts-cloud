@@ -2,6 +2,23 @@
 // the provisioning and scheduler Workers import them (`@oa/provision/jobs`)
 // without the WfpProvisioner module.
 
+/**
+ * The scheduler and GET /world must see the same conditions. The pinned
+ * contract covers completed creates and retries. A routed install can now
+ * also be waiting or failed at the public health check (#901).
+ */
+export function platformAlertSql(key: string, sql: string): string {
+  if (key !== "unreachable_after_route") return sql;
+  return `SELECT * FROM (${sql})
+UNION ALL
+SELECT l.install_id, j.id, j.kind, 'health_failing', NULL, COALESCE(l.health_at, j.finished_at, j.updated_at)
+FROM install_lifecycle l JOIN jobs j ON j.install_id = l.install_id
+WHERE l.health = 'failing' AND l.deleted_at IS NULL AND l.discarded_at IS NULL
+  AND j.kind IN ('create', 'retry') AND j.step = 'reachable' AND j.status IN ('running', 'failed')
+  AND j.id = (SELECT id FROM jobs WHERE install_id = l.install_id ORDER BY created_at DESC, id DESC LIMIT 1)
+ORDER BY since, install_id`;
+}
+
 /** A Cloudflare API call that failed (HTTP error or network). */
 export class CfError extends Error {
   override name = "CfError";

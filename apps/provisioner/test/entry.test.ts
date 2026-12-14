@@ -158,7 +158,7 @@ describe("ProvisionInstall step options (5.2)", () => {
     const step = {
       do: async (name: string, a: unknown, b?: unknown) => {
         calls.push([name, b === undefined ? undefined : a]);
-        return {};
+        return name === "reachable" ? { ok: true } : {};
       },
     } as unknown as WorkflowStep;
     await ProvisionInstall.prototype.run.call(

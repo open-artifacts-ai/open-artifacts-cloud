@@ -131,6 +131,27 @@ describe("R27 /world", () => {
     expect(w.attention.some((x) => x.kind === "health_failing")).toBe(false);
   });
 
+  it("shows a routed signup that failed its public health check in operator attention", async () => {
+    const { id } = await seedInstall({
+      slug: "unreachable",
+      lifecycle: { health: "failing", health_at: NOW - MIN },
+    });
+    const jobId = await seedJob(id, {
+      status: "failed",
+      step: "reachable",
+      finished_at: NOW - MIN,
+    });
+    const w = await world();
+    expect(w.attention).toContainEqual(
+      expect.objectContaining({
+        kind: "unreachable_after_route",
+        installId: id,
+        jobId,
+        code: "health_failing",
+      }),
+    );
+  });
+
   it("attention: one item per alert-condition row, the same rows the scheduler sees", async () => {
     const a = await seedInstall({ slug: "boom" });
     await seedJob(a.id, {

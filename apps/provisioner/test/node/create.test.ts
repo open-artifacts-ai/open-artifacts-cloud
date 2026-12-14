@@ -27,6 +27,7 @@ import { welcomeEmail } from "../../src/welcome.js";
 import {
   type BillingProvisionerRpc,
   REACHABLE_MS,
+  REACHABLE_STEP,
   runCreate,
 } from "../../src/workflow.js";
 import {
@@ -1025,25 +1026,97 @@ describe("ProvisionInstall: release gate and failures", () => {
     ).toHaveLength(1);
   });
 
-  it("unreachable after route: health is recorded failing and the job still reaches done (5.2 step 7)", async () => {
-    const s = seedCreate(w, { slug: "farco" });
+  it.each(["self-serve", "admin"] as const)(
+    "never welcomes %s signups when every public probe returns 503",
+    async (source) => {
+      const s = seedCreate(w, {
+        slug: "farco",
+        source,
+        tier: "trial",
+        sendWelcome: true,
+      });
+      const real = w.ctx.io.fetch;
+      let polls = 0;
+      w.ctx.io.fetch = (async (u: RequestInfo | URL, init?: RequestInit) => {
+        if (String(u) === `https://${app("farco")}/healthz`) {
+          polls++;
+          return new Response(null, { status: 503 });
+        }
+        return real(u, init);
+      }) as typeof fetch;
+      const t0 = w.clock.t;
+      const r = await run(w, s.jobId);
+      expect(r.error).toBeInstanceOf(Error);
+      const attempts = 1 + REACHABLE_STEP.retries.limit;
+      expect(r.log.filter((l) => l.name === "reachable")).toHaveLength(
+        attempts,
+      );
+      expect(polls).toBeGreaterThan(attempts);
+      expect(w.clock.t - t0).toBeGreaterThanOrEqual(attempts * REACHABLE_MS);
+      expect(r.log.map((l) => l.name)).not.toContain("notify");
+      expect(r.log.map((l) => l.name)).not.toContain("done");
+      expect(w.mail).toEqual([]);
+      expect(w.job(s.jobId)).toMatchObject({
+        status: "failed",
+        step: "reachable",
+      });
+      expect(w.signup(s.signupId)).toMatchObject({
+        status: "failed",
+        welcome_claimed_at: null,
+        welcome_sent_at: null,
+      });
+      expect(w.lifecycle(s.installId)?.health).toBe("failing");
+    },
+  );
+
+  it("keeps a self-serve signup waiting through 503s, then welcomes it once on a verified retry", async () => {
+    const s = seedCreate(w, {
+      slug: "slowco",
+      source: "self-serve",
+      tier: "trial",
+      sendWelcome: true,
+    });
     const real = w.ctx.io.fetch;
-    let polls = 0;
+    const seen: unknown[] = [];
     w.ctx.io.fetch = (async (u: RequestInfo | URL, init?: RequestInit) => {
-      if (String(u) === `https://${app("farco")}/healthz`) {
-        polls++;
+      if (String(u) !== `https://${app("slowco")}/healthz`)
+        return real(u, init);
+      if (w.lifecycle(s.installId)?.health !== "failing")
         return new Response(null, { status: 503 });
-      }
-      return real(u, init);
+      seen.push({ status: w.signup(s.signupId)?.status, mail: w.mail.length });
+      if (seen.length === 1)
+        return Response.json({ ok: true, installId: "another-install" });
+      if (seen.length === 2)
+        return Response.json({ ok: false, installId: s.installId });
+      return Response.json({ ok: true, installId: s.installId });
     }) as typeof fetch;
-    const t0 = w.clock.t;
     const r = await run(w, s.jobId);
-    w.ctx.io.fetch = real;
     expect(r.error).toBeNull();
-    expect(polls).toBeGreaterThan(1);
-    expect(w.clock.t - t0).toBeGreaterThanOrEqual(REACHABLE_MS);
+    expect(r.log.filter((l) => l.name === "reachable")).toHaveLength(2);
+    expect(seen).toEqual(Array(3).fill({ status: "creating", mail: 0 }));
+    expect(w.lifecycle(s.installId)?.health).toBe("ok");
+    expect(w.mail).toHaveLength(1);
+    expect(w.mail[0]?.subject).toContain("is ready");
+    expect(w.signup(s.signupId)).toMatchObject({
+      status: "ready",
+      welcome_sent_at: expect.any(Number),
+    });
     expect(w.job(s.jobId)?.status).toBe("done");
-    expect(w.lifecycle(s.installId)?.health).toBe("failing");
+  });
+
+  it("does not accept a replayed negative reachable result from an older workflow", async () => {
+    const s = seedCreate(w, {
+      slug: "oldco",
+      source: "self-serve",
+      tier: "trial",
+      sendWelcome: true,
+    });
+    const r = stepRunner(w.clock, {
+      results: new Map([["reachable", { ok: false }]]),
+    });
+    await expect(runCreate(w.ctx, event(s.jobId), r.step)).rejects.toThrow();
+    expect(w.mail).toEqual([]);
+    expect(w.signup(s.signupId)?.status).toBe("failed");
   });
 
   it("a job canceled mid-run (R25) stops at its next step and keeps its code", async () => {

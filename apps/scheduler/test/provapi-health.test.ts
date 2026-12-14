@@ -211,6 +211,33 @@ describe("health", () => {
     expect(later.unreachable_after_route.open).toBe(false);
   });
 
+  it.each(["create", "retry"])(
+    "alerts while a %s waits or fails at reachable and clears on recovery",
+    async (kind) => {
+      const { id } = await mapped();
+      const jid = await job(id, { kind, step: "reachable", status: "running" });
+      captureLogs(vi.spyOn);
+      const conditions = () =>
+        sqlConditions(db, { now: NOW, signupDailyCap: 0 });
+      await healthDue(env, NOW, { probe: fakes(() => "500").probe });
+      const waiting = await conditions();
+      expect(waiting.unreachable_after_route.rows).toMatchObject([
+        { install_id: id, job_id: jid, job_kind: kind, code: "health_failing" },
+      ]);
+      await db
+        .prepare("UPDATE jobs SET status='failed', finished_at=? WHERE id=?")
+        .bind(NOW, jid)
+        .run();
+      const failed = await conditions();
+      expect(failed.job_failed.open).toBe(true);
+      expect(failed.unreachable_after_route.rows).toEqual(
+        waiting.unreachable_after_route.rows,
+      );
+      await healthDue(env, NOW + HEALTH_INTERVAL_MS, { probe: fakes().probe });
+      expect((await conditions()).unreachable_after_route.open).toBe(false);
+    },
+  );
+
   it("the least recently checked rows go first, so a tick cut short never skips the same tail", async () => {
     const recent = await mapped();
     const older = await mapped();

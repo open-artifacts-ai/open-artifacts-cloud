@@ -2,6 +2,7 @@
 // D1, never a copy, plus token_expiring and token_invalid from
 // PROVISIONER.tokenStatus() and the fleet keys from fleet.ts (#955). Rows mean open, no rows clear, and a failed
 // read is null (left as it is).
+import { platformAlertSql } from "@oa/provision/jobs";
 import type { ProvisionerRpc } from "@oa/provisioning-contract";
 import {
   ALERT_CONDITIONS,
@@ -57,7 +58,9 @@ export async function sqlConditions(
         const { results } = await within(
           Promise.resolve().then(() =>
             db
-              .prepare(REDLINE_FILTER(ALERT_CONDITIONS[k].sql))
+              .prepare(
+                REDLINE_FILTER(platformAlertSql(k, ALERT_CONDITIONS[k].sql)),
+              )
               .bind(...alertParams(k, input))
               .all<AlertRow>(),
           ),

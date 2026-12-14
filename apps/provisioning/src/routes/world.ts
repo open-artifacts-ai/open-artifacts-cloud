@@ -1,3 +1,4 @@
+import { platformAlertSql } from "@oa/provision/jobs";
 import {
   ALERT_CONDITIONS,
   ALERT_KEYS,
@@ -173,7 +174,7 @@ export async function alertRows(
   const db = env.PLATFORM_DB;
   const res = await db.batch<AlertRow>(
     SQL_ALERT_KEYS.map((k) =>
-      db.prepare(ALERT_CONDITIONS[k].sql).bind(
+      db.prepare(platformAlertSql(k, ALERT_CONDITIONS[k].sql)).bind(
         ...alertParams(k, {
           now,
           signupDailyCap: signupDailyCap(env.SIGNUP_DAILY_CAP),
