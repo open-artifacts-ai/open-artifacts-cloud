@@ -94,13 +94,14 @@ describe("staging shared App release", () => {
         FX: '{"success":false,"errors":[{"code":10007}]}',
       }).code,
     ).toBe(3);
-    for (const over of [
+    const invalid:Record<string,string>[] = [
       { CODE: "404" },
       { CODE: "403" },
       { FX: "bad json" },
       { FX: settings.replace("oa-s-", "oa-p-") },
       { FX: settings.replace("WorkspaceWakeConfig", "TenantConfigService") },
-    ]) {
+    ];
+    for (const over of invalid) {
       expect(run("--probe", over).code).toBe(1);
     }
   });
