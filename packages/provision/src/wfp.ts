@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { parseDomains } from "@oa/auth-core/domains";
-import { newId, newPat } from "@oa/shared";
+import { isId, newId, newPat } from "@oa/shared";
 import {
   bindingIdProblems,
   bindingShape,
@@ -860,6 +860,12 @@ const PROBE_TAG = "__oa_probe__";
 const HEALTH_TIMEOUT_MS = 120_000;
 const HEALTH_INTERVAL_MS = 2_000;
 const MAX_ACTIVE_TOKENS = 50;
+// User PAT ids are server-generated base58. Labels, including ss-* and ci-*,
+// are user-controlled and cannot establish ownership of an abandoned token.
+const SELFTEST_PREFIX = "wfp-selftest:";
+export const isSelftestTokenId = (id: string) =>
+  id.startsWith(SELFTEST_PREFIX) && isId(id.slice(SELFTEST_PREFIX.length));
+const SELFTEST_SLOT = `user_id = users.id AND revoked_at IS NULL AND id GLOB '${SELFTEST_PREFIX}????????????????'`;
 const TOKEN_LABEL = "provision";
 const REFUSE_TOKEN_DAYS = 5;
 const DAY = 86_400_000;
@@ -3117,7 +3123,7 @@ export class WfpProvisioner {
     // from provisioning (they sign in); otherwise the 0600 PAT file.
     let patFile: string | undefined;
     if (this.o.ciOwnerToken)
-      await this.mintCiToken(d1Id, n.d1, m.ownerEmail, true);
+      await this.mintCiToken(d1Id, n.d1, m.ownerEmail, "create");
     else patFile = await this.mintPat(d1Id, n.d1, m.ownerEmail, m.appHost);
     await this.selftest(rec, m.appHost, patFile);
     lap("selftest");
@@ -3380,7 +3386,7 @@ export class WfpProvisioner {
           } finally {
             // Any path that left the CI token live (a lost lease, a throw
             // past the release): revoke it now; ciTokenSweep is the backstop.
-            await this.revokeCiToken();
+            await this.revokeCiToken(true);
           }
         },
       );
@@ -4451,7 +4457,11 @@ export class WfpProvisioner {
     await this.claim(row, ["active"], "upgrading", "upgrade", ["upgrading"]);
     let uploaded = false;
     try {
-      await this.ciTokenUnderLease(d1Id, n.d1, m.ownerEmail);
+      const mintForCheck = await this.ciTokenUnderLease(
+        d1Id,
+        n.d1,
+        m.ownerEmail,
+      );
       await this.step("upload");
       if (raiseFloor) {
         await this.hold();
@@ -4545,6 +4555,7 @@ export class WfpProvisioner {
           "the upgrade did not take",
           m.testHooks,
         );
+        await mintForCheck?.();
         await this.checkSelf(m.appHost, own.patFile);
       } catch (e) {
         if (e instanceof LostLease) throw e;
@@ -4637,12 +4648,17 @@ export class WfpProvisioner {
         "upgrading",
       ]);
       try {
-        await this.ciTokenUnderLease(
+        const mintForCheck = await this.ciTokenUnderLease(
           plan.d1Id,
           names(id, this.env).d1,
           plan.m.ownerEmail,
         );
-        const r = await this.applyRollback(plan, this.pendingCut(row), true);
+        const r = await this.applyRollback(
+          plan,
+          this.pendingCut(row),
+          true,
+          mintForCheck,
+        );
         await this.release("active");
         return {
           id,
@@ -4834,6 +4850,7 @@ export class WfpProvisioner {
     p: RollbackPlan,
     cut: Cut | null,
     report: boolean,
+    mintForCheck?: () => Promise<void>,
   ): Promise<{
     ok: boolean;
     reason?: string;
@@ -4930,7 +4947,10 @@ export class WfpProvisioner {
         "the rollback did not take",
         p.m.testHooks,
       );
-      if (p.refused === undefined) await this.checkSelf(p.m.appHost, p.patFile);
+      if (p.refused === undefined) {
+        await mintForCheck?.();
+        await this.checkSelf(p.m.appHost, p.patFile);
+      }
     } catch (e) {
       if (e instanceof LostLease) throw e;
       // L7: the rolled-back script is live; report it and leave a trail.
@@ -5061,7 +5081,11 @@ export class WfpProvisioner {
       let armedHere = false;
       const out: UploadOut = { reached: null, maybe: false };
       try {
-        await this.ciTokenUnderLease(d1Id, n.d1, m.ownerEmail);
+        const mintForCheck = await this.ciTokenUnderLease(
+          d1Id,
+          n.d1,
+          m.ownerEmail,
+        );
         if (raiseFloor) {
           await this.hold();
           await this.platform.raiseFloorSeq(rel.floor.seq);
@@ -5133,6 +5157,7 @@ export class WfpProvisioner {
           version,
         );
         await this.health(id, m.appHost, version, "rerun the var change");
+        await mintForCheck?.();
         await this.checkSelf(m.appHost, own.patFile);
         // #1008: the version without the binding serves; now the namespace.
         // The row forgets it first, so a delete that fails leaves a row that
@@ -6050,66 +6075,98 @@ export class WfpProvisioner {
     return d;
   }
 
-  /** With ciOwnerToken: the CI token, right after the claim (under the lease). */
+  /**
+   * Check the owner under lease. A scoped selftest only needs a PAT after
+   * health. Upload can lose its isolate, so never carry one across that step.
+   * Older schemas must still prove quota before any migration or upload.
+   */
   private async ciTokenUnderLease(
     d1Id: string,
     d1Name: string,
     email: string,
-  ): Promise<void> {
+  ): Promise<(() => Promise<void>) | undefined> {
     if (!this.o.ciOwnerToken) return;
     await this.hold();
-    await this.mintCiToken(d1Id, d1Name, email, false);
+    const u = await this.cf.d1Query(
+      d1Id,
+      `SELECT id, EXISTS (SELECT 1 FROM d1_migrations WHERE name = '0076_token_scope.sql') AS scoped,
+         (SELECT id FROM tokens WHERE ${SELFTEST_SLOT} LIMIT 1) AS previous
+       FROM users WHERE email = ?1`,
+      [email],
+    );
+    const owner = u[0]?.results?.[0];
+    if (!owner)
+      throw new ProvisionRefused(
+        "the install has no owner user for the CI selftest token",
+        "invalid_state",
+      );
+    if (owner.scoped !== 1) {
+      await this.mintCiToken(d1Id, d1Name, email, "legacy");
+      return;
+    }
+    if (typeof owner.previous === "string") {
+      // The next lease can retire a stranded slot, never a successor's id.
+      await this.hold();
+      assertOwnResource(d1Name, this.env);
+      await this.cf.d1Query(
+        d1Id,
+        "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND scope = 'read' AND revoked_at IS NULL",
+        [this.now(), owner.previous, owner.id],
+      );
+    }
+    return () => this.mintCiToken(d1Id, d1Name, email, "read");
   }
 
-  /**
-   * An owner PAT labelled ci-<run id>, held only in this operation's context
-   * (never a file, a note, a result or an error: it is in the redaction set).
-   * `upsertOwner` (create only) makes the owner row as mintPat does; the
-   * lifecycle operations need the owner row to exist already.
-   */
+  /** Only create publishes Welcome. No operation persists a plaintext PAT. */
   private async mintCiToken(
     d1Id: string,
     d1Name: string,
     email: string,
-    upsertOwner: boolean,
+    kind: "create" | "legacy" | "read",
   ): Promise<void> {
     const label = this.ciLabel() as string;
     const c = this.ctx.getStore();
     if (!c || !this.held)
       throw new Error("the CI token is minted under a lease");
     if (c.ci) throw new Error("this operation already holds a CI token");
+    const readOnly = kind === "read";
+    const tokenId = kind === "create" ? newId() : SELFTEST_PREFIX + newId();
+    // ManageInstall's done/fail steps survive a lost isolate. Journal the
+    // non-secret id BEFORE the write, including the lost-insert-reply case.
+    if (kind !== "create" && this.o.leaseHolder)
+      await this.logged("ci_token.reserve", { tokenId });
+    else await this.hold();
     const pat = newPat();
     this.sensitive.add(pat);
-    const tokenId = newId();
     const now = this.now();
     const hash = createHash("sha256").update(pat).digest("hex");
     const q = async (sql: string, params: unknown[]) => {
       if (!/^\s*SELECT/i.test(sql)) assertOwnResource(d1Name, this.env);
       return this.cf.d1Query(d1Id, sql, params);
     };
-    if (upsertOwner)
+    if (kind === "create")
       await q(
         "INSERT INTO users (id, email, name, role, created_at) VALUES (?1, ?2, ?3, 'owner', ?4) ON CONFLICT(email) DO UPDATE SET role = 'owner'",
         [newId(), email, email.split("@")[0] || email, now],
       );
-    else {
-      const u = await q("SELECT id FROM users WHERE email = ?1", [email]);
-      if (!u[0]?.results?.length)
-        throw new ProvisionRefused(
-          "the install has no owner user for the CI selftest token",
-          "invalid_state",
-        );
-    }
     // Recorded before the insert: a lost reply still gets revoked by id.
     c.ci = { pat, tokenId, d1Id, d1Name };
+    // At most one extra, read-only credential. Check the slot in the INSERT
+    // itself so even two overlapping attempts cannot both acquire it.
     const ins = await q(
-      `INSERT INTO tokens (id, user_id, label, token_hash, created_at) SELECT ?1, id, ?2, ?3, ?4 FROM users WHERE email = ?5 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) < ${MAX_ACTIVE_TOKENS}`,
+      readOnly
+        ? `INSERT INTO tokens (id, user_id, label, token_hash, created_at, scope)
+           SELECT ?1, id, ?2, ?3, ?4, 'read' FROM users
+           WHERE email = ?5 AND status = 'active'
+             AND NOT EXISTS (SELECT 1 FROM tokens WHERE ${SELFTEST_SLOT})
+             AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) <= ${MAX_ACTIVE_TOKENS}`
+        : `INSERT INTO tokens (id, user_id, label, token_hash, created_at) SELECT ?1, id, ?2, ?3, ?4 FROM users WHERE email = ?5 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) < ${MAX_ACTIVE_TOKENS}`,
       [tokenId, label, hash, now, email],
     );
     if (!ins[0]?.meta?.changes) {
       // A missing owner or an ambiguous write result must never exempt a
       // fleet failure. Confirm quota on the refusal path only.
-      if (ins[0]?.meta?.changes === 0) {
+      if (!readOnly && ins[0]?.meta?.changes === 0) {
         const full = await q(
           `SELECT 1 FROM users WHERE email = ?1 AND (SELECT count(*) FROM tokens WHERE user_id = users.id AND revoked_at IS NULL) >= ${MAX_ACTIVE_TOKENS}`,
           [email],
@@ -6121,7 +6178,7 @@ export class WfpProvisioner {
         "invalid_state",
       );
     }
-    await this.logged("ci_token.mint", { label });
+    await this.logged("ci_token.mint", { label, tokenId });
   }
 
   /**
@@ -6130,11 +6187,10 @@ export class WfpProvisioner {
    * failure is a note (the run's ci-token-sweep revokes and verifies), never
    * a mask over the operation's own result.
    */
-  private async revokeCiToken(): Promise<void> {
+  private async revokeCiToken(final = false): Promise<void> {
     const c = this.ctx.getStore();
     const t = c?.ci;
     if (!c || !t) return;
-    c.ci = null;
     try {
       // The bare client: revoking our own token is safe even once the lease is
       // lost (#1326), and must not be refused by the fence.
@@ -6149,13 +6205,20 @@ export class WfpProvisioner {
         "SELECT id FROM tokens WHERE id = ?1 AND revoked_at IS NULL",
         [t.tokenId],
       );
-      if (left[0]?.results?.length) throw new Error("still active");
+      if (left[0]?.results?.length !== 0)
+        throw new Error("revoke not verified");
+      c.ci = null;
       const h = this.held;
       if (h)
         await this.platform
-          .audit(h.id, "ci_token.revoke", { label: this.ciLabel() as string })
+          .audit(h.id, "ci_token.revoke", {
+            label: this.ciLabel() as string,
+            tokenId: t.tokenId,
+          })
           .catch(() => {});
     } catch (e) {
+      // Keep the exact id for guarded's final attempt if release failed.
+      if (!final) return;
       this.notes.push(
         `the CI owner token was not revoked (${errCode(e)}); ci-token-sweep revokes it`,
       );

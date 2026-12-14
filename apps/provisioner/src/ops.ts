@@ -3,6 +3,7 @@
 // derived like the CLI's), the owner token sweep, the live HOSTS mode a fail
 // step reconciles install_lifecycle.serving_mode to, and the installs row.
 import {
+  assertOwnResource,
   type Cf,
   cfClient,
   codesOn,
@@ -10,6 +11,8 @@ import {
   googleNewlyEnabled,
   HOSTED_DOMAINS,
   hostsKvTitle,
+  isInstallId,
+  isSelftestTokenId,
   names,
   parseHostsValue,
   type WfpOptions,
@@ -24,6 +27,7 @@ import {
 import type { ServingMode } from "@oa/provisioning-contract";
 import {
   deployEnv,
+  jobHolder,
   type ProvisionerEnv,
   type ProvisionerIo,
   provisionerOptions,
@@ -372,7 +376,71 @@ export async function sweepTokens(
   return { revoked };
 }
 
-/** A Cloudflare client on PROVISION_TOKEN, for reads outside an operation. */
+/**
+ * A dead upload isolate cannot run its finally. The durable done/fail step
+ * closes every outstanding reservation across attempts of this job. No
+ * token material or user-controlled label is needed. Normally a single
+ * platform read finds no work and we never open the install's D1.
+ */
+export async function finishSelftests(
+  ctx: OpsCtx,
+  installId: string,
+  jobId: string,
+): Promise<void> {
+  if (!isInstallId(installId)) throw new Error("invalid selftest install");
+  const actor = jobHolder(jobId);
+  const pending = await transient(
+    ctx.env.PLATFORM_DB.prepare(
+      `SELECT json_extract(detail, '$.tokenId') AS tokenId
+       FROM hosted_audit
+      WHERE install_id = ?1 AND actor = ?2 AND action IN ('ci_token.reserve','ci_token.revoke')
+      GROUP BY tokenId HAVING max(action = 'ci_token.reserve') AND NOT max(action = 'ci_token.revoke')`,
+    )
+      .bind(installId, actor)
+      .all<{ tokenId: string }>(),
+  );
+  if (!pending.results.length) return;
+  const env = deployEnv(ctx.env.OA_ENV);
+  const name = names(installId, env).d1;
+  assertOwnResource(name, env);
+  const cf = await cfFor(ctx);
+  const row = await transient(
+    ctx.env.PLATFORM_DB.prepare("SELECT d1_id FROM installs WHERE id = ?")
+      .bind(installId)
+      .first<{ d1_id: string | null }>(),
+  );
+  if (!row?.d1_id || (await cf.d1Get(name)) !== row.d1_id)
+    throw new Error("selftest database mismatch");
+  for (const { tokenId } of pending.results) {
+    if (!isSelftestTokenId(tokenId)) throw new Error("invalid selftest id");
+    await cf.d1Query(
+      row.d1_id,
+      "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+      [ctx.io.now(), tokenId],
+    );
+    const left = await cf.d1Query(
+      row.d1_id,
+      "SELECT id FROM tokens WHERE id = ?1 AND revoked_at IS NULL",
+      [tokenId],
+    );
+    if (left[0]?.results?.length !== 0)
+      throw new Error("selftest revoke not verified");
+    await transient(
+      ctx.env.PLATFORM_DB.prepare(
+        "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'ci_token.revoke', ?)",
+      )
+        .bind(
+          ctx.io.now(),
+          actor,
+          installId,
+          JSON.stringify({ tokenId, recovered: true }),
+        )
+        .run(),
+    );
+  }
+}
+
+/** A Cloudflare client on PROVISION_TOKEN outside an operation. */
 export async function cfFor(ctx: OpsCtx): Promise<Cf> {
   deployEnv(ctx.env.OA_ENV);
   const token = await transient(ctx.env.PROVISION_TOKEN.get());

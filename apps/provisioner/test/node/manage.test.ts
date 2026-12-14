@@ -264,10 +264,191 @@ describe("upgrade and rollback (5.4)", () => {
     expect(logged()).toContain("Turnstile widgets are named");
   });
 
+  function fleetUpgrade(installId: string) {
+    return seedJob(w, {
+      kind: "upgrade",
+      installId,
+      actor: "system",
+      actorKey: SYSTEM_ACTOR.key,
+      requestId: fleetRequestId(installId, V2),
+      args: { from: V1, to: V2 },
+    });
+  }
+
+  it.each(["upload", "mint", "retry"])(
+    "an isolate lost at %s cannot leave an unused ss- PAT after fleet settlement",
+    async (at) => {
+      const s = await active({ slug: "lostpat", version: V1 });
+      const id = fleetUpgrade(s.installId);
+      const db = installDb(s.installId);
+      const label = `ss-${s.signupId}`;
+      const personal = liveToken(s.installId, label, "mine");
+      const activeCount = () =>
+        db
+          .prepare("SELECT count(*) AS n FROM tokens WHERE revoked_at IS NULL")
+          .get()?.n;
+      const before = activeCount();
+      const results = new Map<string, unknown>();
+      let stop!: () => void;
+      const stopped = new Promise<void>((resolve) => {
+        stop = resolve;
+      });
+      const ctx: typeof w.ctx = {
+        ...w.ctx,
+        io: {
+          ...w.ctx.io,
+          fetch: async (u, init) => {
+            const res = await w.ctx.io.fetch(u, init);
+            const cut =
+              at === "upload"
+                ? init?.method === "PUT" &&
+                  /\/scripts\/[^/]+$/.test(new URL(String(u)).pathname)
+                : String(init?.body).includes("INSERT INTO tokens");
+            if (cut) {
+              stop();
+              return new Promise<never>(() => {});
+            }
+            return res;
+          },
+        },
+      };
+      // Drop the isolate after the remote write landed. Its finally never runs.
+      const first = runManage(
+        ctx,
+        event(id),
+        stepRunner(w.clock, { results }).step,
+      );
+      await Promise.race([first, stopped]);
+      const stranded = db
+        .prepare(
+          "SELECT label, last_used_at FROM tokens WHERE revoked_at IS NULL AND id <> 'mine'",
+        )
+        .all();
+      expect(stranded).toEqual(
+        at === "upload" ? [] : [{ label, last_used_at: null }],
+      );
+      if (at === "retry") {
+        await runManage(
+          w.ctx,
+          event(id),
+          stepRunner(w.clock, { results }).step,
+        );
+        expect(w.job(id)?.status).toBe("done");
+      } else {
+        results.set(
+          "upload",
+          new Failed({ name: "Error", message: "internal" }),
+        );
+        await expect(
+          runManage(w.ctx, event(id), stepRunner(w.clock, { results }).step),
+        ).rejects.toThrow("internal");
+        expect(w.job(id)?.status).toBe("failed");
+      }
+      expect(activeCount()).toBe(before);
+      expect(personal()).toBe(false);
+    },
+  );
+
+  it("a successful fleet upgrade uses its own PAT and cleans it up even when both in-memory revokes fail", async () => {
+    const s = await active({ slug: "retryrevoke", version: V1 });
+    const id = fleetUpgrade(s.installId);
+    const db = installDb(s.installId);
+    const live = () =>
+      db
+        .prepare("SELECT count(*) AS n FROM tokens WHERE revoked_at IS NULL")
+        .get()?.n;
+    const before = live();
+    let failed = 0;
+    const original = w.ctx.io.fetch;
+    w.ctx.io.fetch = async (u, init) => {
+      if (
+        String(init?.body).includes("UPDATE tokens SET revoked_at") &&
+        failed < 3
+      ) {
+        failed++;
+        // The first durable cleanup acknowledges the write but leaves the
+        // token live. Readback must force a retry before job.done.
+        if (failed === 3)
+          return Response.json({
+            success: true,
+            result: [{ results: [], meta: { changes: 0 } }],
+          });
+        return Response.json(
+          { success: false, errors: [{ code: 7500, message: "lost revoke" }] },
+          { status: 400 },
+        );
+      }
+      return original(u, init);
+    };
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+    expect(failed).toBe(3);
+    expect(w.job(id)?.status).toBe("done");
+    expect(
+      w.all(
+        "SELECT 1 FROM hosted_audit WHERE actor = ? AND action = 'ci_token.revoke' AND json_extract(detail, '$.recovered') = 1",
+        jobHolder(id),
+      ),
+    ).toHaveLength(1);
+    expect(live()).toBe(before);
+    expect(
+      db
+        .prepare(
+          "SELECT last_used_at, revoked_at FROM tokens WHERE scope = 'read' AND label = ?",
+        )
+        .all(`ss-${s.signupId}`),
+    ).toEqual([
+      { last_used_at: expect.any(Number), revoked_at: expect.any(Number) },
+    ]);
+  });
+
+  it("fleet upgrades with all 50 owner slots occupied and preserves even matching labels", async () => {
+    const s = await active({ slug: "fullowner", version: V1 });
+    const db = installDb(s.installId);
+    const id = fleetUpgrade(s.installId);
+    for (let i = 0; i < 50; i++)
+      liveToken(
+        s.installId,
+        i === 0 ? `ss-${s.signupId}` : "personal",
+        `pat-${i}`,
+      );
+    const live = () =>
+      db
+        .prepare("SELECT * FROM tokens WHERE revoked_at IS NULL ORDER BY id")
+        .all();
+    const before = live();
+    expect(before).toHaveLength(50);
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+    expect(w.job(id)?.status).toBe("done");
+    expect(w.install(s.installId)).toMatchObject({
+      version: V2,
+      state: "active",
+      lease: null,
+    });
+    expect(live()).toEqual(before);
+    expect(
+      db
+        .prepare(
+          "SELECT scope, revoked_at FROM tokens WHERE label = ? AND scope = 'read'",
+        )
+        .all(`ss-${s.signupId}`),
+    ).toEqual([{ scope: "read", revoked_at: expect.any(Number) }]);
+  });
+
   it.each([false, true])(
-    "owner at the token limit, earlier upload started: %s",
+    "pre-scope schema at the token limit, earlier upload started: %s",
     async (started) => {
-      const s = await active({ slug: "fullowner", version: V1 });
+      // Prior to 0076 the selftest cannot be restricted to read-only.
+      w = await world({ releases: [] });
+      const migrations = FIX.MIGRATION_FILES.filter((f) => f.name < "0076");
+      for (const version of [V1, V2])
+        for (const variant of ["release", "redline"] as const)
+          await seedRelease(
+            w.r2,
+            FIX.makeRelease({ migrations }),
+            version,
+            variant,
+          );
+      const s = await active({ slug: "oldowner", version: V1 });
       const db = installDb(s.installId);
       for (let i = 0; i < 50; i++)
         liveToken(s.installId, "personal", `pat-${i}`);
