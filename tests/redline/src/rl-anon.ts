@@ -116,6 +116,10 @@ export const KEY_TABLE: Record<string, KeyRow> = {
     paced: false,
     why: "POST /auth/desktop/token, per IP; no suite case",
   },
+  "desktop:enroll:u:": {
+    paced: false,
+    why: "POST /api/v1/desktop/enroll-machine, per user; no suite case",
+  },
 };
 
 export interface Classified {
