@@ -300,6 +300,39 @@ describe("shared installs", () => {
     expect((await edge.fetch(request(id))).status).toBe(404);
   });
 
+  it("runs the prod shared lifecycle and login changes through ManageInstall", async () => {
+    const { w, env, active, manage, config, stageLogin, control } =
+      await setup();
+    env.OA_ENV = "prod";
+    env.OPTOUT_LIST = "0";
+    env.MEMBER_INDEX = "0";
+    const id = await active("shared-prod");
+    const host = "shared-prod.open-artifacts.app";
+    expect((await config(id)).APP_HOST).toBe(host);
+
+    await manage(id, "suspend", { reason: "test" });
+    expect(await env.HOSTS.get(host)).toBe(`paused:shared:${id}`);
+    await expect(config(id)).rejects.toThrow("Workspace unavailable");
+    await manage(id, "resume");
+    expect(await env.HOSTS.get(host)).toBe(`shared:${id}`);
+
+    const update = stageLogin(id, "acme.test");
+    await runManage(w.ctx, event(update), stepRunner(w.clock).step);
+    expect(w.job(update)?.status).toBe("done");
+    expect((await config(id)).AUTH_DOMAINS).toBe("acme.test");
+
+    await manage(id, "delete");
+    expect(await env.HOSTS.get(host)).toBe(`closed:shared:${id}`);
+    await manage(id, "restore");
+    expect((await config(id)).APP_HOST).toBe(host);
+    await manage(id, "delete");
+    await manage(id, "purge");
+    expect(control.purge).toHaveBeenCalledExactlyOnceWith(id);
+    expect(await env.HOSTS.get(host)).toBeNull();
+    expect(w.install(id)?.state).toBe("deleted");
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
   it("can close and purge a workspace with stale public settings", async () => {
     const { w, active, manage, edge, wake, request, control } = await setup();
     const id = await active("shared-stale");
