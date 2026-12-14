@@ -1,7 +1,7 @@
 import {
   type Accepted,
   type AuditEntry,
-  type InstallDetail,
+  InstallDetailSchema,
   type InstallSummary,
   type Job,
   type JobListItem,
@@ -15,6 +15,7 @@ import {
   type Token,
   type World,
 } from "@oa/provisioning-contract";
+import { z } from "zod";
 import { safeReturn } from "../auth/safeReturn";
 
 export { type Me, MeSchema } from "@oa/provisioning-contract";
@@ -22,11 +23,16 @@ export { type Me, MeSchema } from "@oa/provisioning-contract";
 /** A non-2xx answer: the contract envelope `{ error: { code, message, details } }`. */
 type Page<T> = { items: T[]; nextCursor: string | null };
 type Minted = Token & { token: string };
+// The optional R3 topology is a hosted extension. Existing responses are
+// dedicated and keep the original set of per-install operations.
+const adminInstall = InstallDetailSchema.extend({
+  topology: z.enum(["shared", "dedicated"]).optional(),
+});
 /** The 2xx body of each route (parsed with the route's schema). */
 export interface Results {
   R1: Me;
   R2: Page<InstallSummary>;
-  R3: InstallDetail;
+  R3: z.infer<typeof adminInstall>;
   R4: Accepted;
   R5: Accepted;
   R6: Accepted;
@@ -154,7 +160,9 @@ export function createClient(opts: ClientOptions = {}) {
       method: r.method,
       body: args.body,
     });
-    return r.response.parse(out ?? null) as Results[I];
+    return (id === "R3" ? adminInstall : r.response).parse(
+      out ?? null,
+    ) as Results[I];
   }
 
   /** GET /api/v1/me; keeps the CSRF token for later writes. */

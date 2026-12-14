@@ -33,6 +33,7 @@ import type { Principal } from "./principal.js";
 
 /** One install_status row, plus the vars of its installs row and signup. */
 export type StatusRow = {
+  topology?: "dedicated" | "shared";
   install_id: string;
   state: InstallState;
   source: "admin" | "self-serve";
@@ -65,7 +66,8 @@ export type StatusRow = {
   creator_actor_key: string | null;
 };
 
-export const STATUS_SELECT = `SELECT st.*, i.vars AS install_vars, s.vars AS signup_vars, cj.actor_key AS creator_actor_key
+export const STATUS_SELECT = `SELECT st.*, COALESCE(i.topology,s.topology,'dedicated') AS topology,
+i.vars AS install_vars, s.vars AS signup_vars, cj.actor_key AS creator_actor_key
 FROM install_status st
 LEFT JOIN installs i ON i.id = st.install_id
 LEFT JOIN signups s ON s.signup_id = st.signup_id
@@ -288,6 +290,8 @@ export async function detailOf(
   ).get(row.install_id);
   return {
     ...summaryOf(env, row),
+    // R3 extension for the hosted admin. Older clients ignore this key.
+    ...(row.topology === "shared" ? { topology: row.topology } : {}),
     billingTier: billing?.billingTier ?? null,
     billingStatus: billing?.billingStatus ?? null,
     ownerEmail: showEmail ? await ownerEmailFor(env, row) : null,

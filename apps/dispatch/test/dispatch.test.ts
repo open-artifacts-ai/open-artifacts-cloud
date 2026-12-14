@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { normalizeHost } from "../../../packages/shared/src/hosts";
 import dispatch, { type Env, hostOf } from "../src/index.js";
+import { passSharingGate } from "../src/sharing-gate.js";
 
 // P1 Task 6: a hostname that isn't mapped must get the generic 404 and never
 // reach another install. The fakes record every HOSTS read and every script
@@ -683,6 +684,66 @@ describe("shared and dedicated routing", () => {
     CONTENT_SIGNING_KEY: "sign",
   };
   const tenant = { installId: A, vars };
+  it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
+    const f = fakes();
+    const proof = {
+      source: "https://beta.open-artifacts-staging.app",
+      destination: "https://" + host,
+      expires: Math.floor(Date.now() / 1000) + 60,
+      x: "fixture",
+      digest: "fixture",
+      home: false,
+    };
+    const receive = vi.fn(
+      async (_req: Request) => new Response(null, { status: 204 }),
+    );
+    const forTenant = vi.fn(async (_props: unknown) => ({ fetch: receive }));
+    const lookup = vi.fn(async () => Response.json(tenant));
+    Object.assign(f.env, {
+      LOGIN: {
+        fetch: async () =>
+          Response.json({
+            proof,
+            op: "accept",
+            installId: A,
+            topology: "shared",
+          }),
+      },
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: { forTenant },
+    });
+    const send = () =>
+      passSharingGate(
+        new Request("https://sharing.oa.internal/xshare/v1/requests", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: "source=only",
+          },
+          body: "{}",
+        }),
+        f.env,
+        { installId: B },
+        ctx.exports as Parameters<typeof passSharingGate>[3],
+        ctx,
+      );
+    expect((await send()).status).toBe(204);
+    expect(forTenant).toHaveBeenCalledWith({
+      TENANT: tenant,
+      SHARING_PROOF: proof,
+      BILLING: { billingGate: { installId: A, appHost: host } },
+      SHARING: { sharingGate: { installId: A } },
+    });
+    const target = receive.mock.calls[0]?.[0];
+    expect(target?.url).toBe(proof.destination + "/xshare/v1/requests");
+    expect(target?.headers.has("cookie")).toBe(false);
+    lookup.mockImplementationOnce(async () =>
+      Response.json({ ...tenant, installId: B }),
+    );
+    expect((await send()).status).toBe(503);
+    expect(receive).toHaveBeenCalledTimes(1);
+    expect(f.scripts).toEqual([]);
+  });
   it("preserves the original request and scoped gates and never crosses the two dispatch paths", async () => {
     const f = fakes({
       ...MAP,

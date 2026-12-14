@@ -878,6 +878,42 @@ describe("R4 self-serve policy (4.2 order)", () => {
 });
 
 describe("lifecycle writes (R5-R13)", () => {
+  it("only shared detail signals App-managed releases and refuses per-script upgrades and rollbacks", async () => {
+    const e = fakeEnv();
+    const { id } = await seedInstall({ version: "1.41.2" });
+    const params = { id };
+    expect((await call(e, ADMIN_P, "R3", { params })).body).not.toHaveProperty(
+      "topology",
+    );
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',previous_version='1.41.1' WHERE id=?",
+      )
+      .bind(id)
+      .run();
+    expect((await call(e, ADMIN_P, "R3", { params })).body.topology).toBe(
+      "shared",
+    );
+    for (const route of ["R5", "R6"] as const) {
+      expect(
+        (
+          await call(e, ADMIN_P, route, {
+            params,
+            body: { requestId: requestId() },
+          })
+        ).code,
+      ).toBe("invalid_state");
+    }
+    expect(e.manageInstall.created).toHaveLength(0);
+    expect(
+      (
+        await call(e, ADMIN_P, "R7", {
+          params,
+          body: { requestId: requestId(), reason: "test" },
+        })
+      ).status,
+    ).toBe(202);
+  });
   it("R7 suspend: ManageInstall with { jobId }, args.reason, job.accepted", async () => {
     const e = fakeEnv();
     const { id } = await seedInstall();

@@ -152,37 +152,45 @@ describe("authz", () => {
 });
 
 describe("the write", () => {
-  it("calls billing once with the install and tier, answers its result, and audits who, what and why", async () => {
-    const { id } = await seed();
-    const b = billing();
-    const r = await run(admin(), id, { tier: "business", reason: REASON }, b);
-    expect(b.calls).toEqual([{ install: id, tier: "business" }]);
-    expect(r).toEqual({
-      status: 200,
-      body: {
-        installId: id,
+  it.each(["dedicated", "shared"])(
+    "calls billing once for a %s install, answers its result, and audits who, what and why",
+    async (topology) => {
+      const { id } = await seed();
+      if (topology === "shared")
+        await db
+          .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+          .bind(id)
+          .run();
+      const b = billing();
+      const r = await run(admin(), id, { tier: "business", reason: REASON }, b);
+      expect(b.calls).toEqual([{ install: id, tier: "business" }]);
+      expect(r).toEqual({
+        status: 200,
+        body: {
+          installId: id,
+          tier: "business",
+          status: "active",
+          version: 4,
+          updatedAt: 1234,
+          previous: { tier: "solo", status: "active", version: 3 },
+        },
+      });
+      const [row, ...rest] = await audits();
+      expect(rest).toEqual([]);
+      expect(row).toMatchObject({
+        outcome: "ok",
+        install_id: id,
+        actor_kind: "admin",
+        actor_label: ADMIN_P.label,
+      });
+      expect(detail(row as Record<string, unknown>)).toMatchObject({
         tier: "business",
-        status: "active",
+        reason: REASON,
         version: 4,
-        updatedAt: 1234,
         previous: { tier: "solo", status: "active", version: 3 },
-      },
-    });
-    const [row, ...rest] = await audits();
-    expect(rest).toEqual([]);
-    expect(row).toMatchObject({
-      outcome: "ok",
-      install_id: id,
-      actor_kind: "admin",
-      actor_label: ADMIN_P.label,
-    });
-    expect(detail(row as Record<string, unknown>)).toMatchObject({
-      tier: "business",
-      reason: REASON,
-      version: 4,
-      previous: { tier: "solo", status: "active", version: 3 },
-    });
-  });
+      });
+    },
+  );
 
   it("each of team and business goes through", async () => {
     const { id } = await seed();
