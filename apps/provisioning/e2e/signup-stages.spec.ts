@@ -1046,3 +1046,51 @@ test("an expired launch does not initiate a Desktop authorization", async ({
   await expect(page.getByText(/Choose Open when/)).toBeVisible();
   expect(page.url()).toBe(`${ORIGIN}/`);
 });
+
+for (const colorScheme of ["light", "dark"] as const) {
+  for (const stage of ["creating", "ready"] as const) {
+    test(`Desktop ${stage} fits a 32-character workspace at 390px in ${colorScheme}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      const slug = "w".repeat(32);
+      await mount(page, { me: true, stage, slug, path: desktopPath });
+      const panel = page.locator(".webcase .panel");
+      await expect(panel).toContainText(slug);
+      if (SHOTS)
+        await page.screenshot({
+          path: `${SHOTS}/desktop-${stage}-${colorScheme}-390.png`,
+        });
+      expect(
+        await panel.evaluate((el) => {
+          const root = document.documentElement;
+          return {
+            panel: el.scrollWidth - el.clientWidth,
+            page: root.scrollWidth - root.clientWidth,
+          };
+        }),
+      ).toEqual({ panel: 0, page: 0 });
+    });
+  }
+}
+
+for (const error of ["denied", "expired"]) {
+  test(`Desktop launch survives reload after Google returns ${error}`, async ({
+    page,
+  }) => {
+    await mount(page, { path: desktopPath });
+    await page.route(`${ORIGIN}/auth/start`, (route) =>
+      route.fulfill({ contentType: "text/html", body: "Google" }),
+    );
+    await page.getByText("Continue with Google").click();
+    await page.waitForURL(`${ORIGIN}/auth/start`);
+    await page.goto(`${ORIGIN}/?error=${error}`);
+    await expect(page.getByRole("alert")).toBeVisible();
+    expect(page.url()).toBe(`${ORIGIN}/`);
+    await page.reload();
+    expect(await page.evaluate(() => history.state?.desktop?.hash)).toBe(
+      desktopPath.slice(1),
+    );
+  });
+}

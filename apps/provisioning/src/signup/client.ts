@@ -897,7 +897,7 @@ export const CLIENT_JS = String.raw`(function () {
     else { try { var stored = sessionStorage.getItem("oa_invite"); if (stored) S.inviteCode = stored; } catch (e) {} }
     var e = q.get("error");
     if (e && NOTICES[e]) S.notice = NOTICES[e];
-    if (e) window.history.replaceState(null, "", S.inviteCode ? "/?invite=" + encodeURIComponent(S.inviteCode) : "/");
+    if (e) window.history.replaceState(window.history.state, "", S.inviteCode ? "/?invite=" + encodeURIComponent(S.inviteCode) : "/");
     fetch("/api/v1/config", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (cfg) {
       S.cfg = cfg;
       return api("GET", "/api/v1/me");
