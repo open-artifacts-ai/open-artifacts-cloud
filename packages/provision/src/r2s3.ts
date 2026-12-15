@@ -371,7 +371,10 @@ export function workspaceObjects(o: {
         const signed = await new AwsV4Signer({
           method,
           url: r2S3Origin(o.accountId) + url,
-          headers,
+          headers: {
+            ...headers,
+            "x-amz-content-sha256": sha256Hex(new Uint8Array()),
+          },
           service: "s3",
           region: "auto",
           ...o.credentials,
@@ -379,7 +382,7 @@ export function workspaceObjects(o: {
         const res = await o.fetch(signed.url.toString(), {
           method,
           headers: signed.headers,
-          redirect: "error",
+          redirect: "manual",
         });
         if (res.ok && method === "GET" && headers["if-match"]) {
           if (!res.body) throw new Error("Missing object");
@@ -393,11 +396,21 @@ export function workspaceObjects(o: {
         }
         const body = await res.text();
         if (res.ok && !/<Error[ >]/.test(body)) return body;
-        last = new CfError(method, "workspace R2", res.status, s3Code(body));
+        last = new CfError(
+          method,
+          "workspace R2",
+          res.status,
+          res.status >= 300 && res.status < 400 ? "redirect" : s3Code(body),
+        );
         if (res.status !== 429 && res.status < 500) throw last;
       } catch (err) {
         if (err instanceof CfError) throw err;
-        last = new CfError(method, "workspace R2", 0, "network");
+        last = new CfError(
+          method,
+          "workspace R2",
+          0,
+          `network: ${err instanceof Error ? err.name : "error"}`,
+        );
       }
     }
     throw last;

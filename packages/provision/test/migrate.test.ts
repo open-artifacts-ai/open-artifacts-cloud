@@ -327,3 +327,28 @@ it("re-signs after network and throttling failures and decodes XML exactly once"
   await expect(store.list(src, "")).rejects.toThrow();
   expect(calls).toBe(7);
 });
+
+it("uses workerd-safe redirect: manual and rejects 3xx without retrying", async () => {
+  let calls = 0;
+  let seenRedirect: RequestRedirect | undefined;
+  const store = workspaceObjects({
+    accountId: "a".repeat(32),
+    credentials: { accessKeyId: "test", secretAccessKey: "test" },
+    env: "staging",
+    id,
+    target: "shared",
+    fetch: async (_, init) => {
+      calls++;
+      seenRedirect = init?.redirect;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/" },
+      });
+    },
+  });
+  await expect(store.list(dedicated.slice(0, -1), "")).rejects.toThrow(
+    /302 \(redirect\)/,
+  );
+  expect(seenRedirect).toBe("manual");
+  expect(calls).toBe(1);
+});
