@@ -75,6 +75,10 @@ interface World {
   healthzStatus?: number;
   /** The dispatch script is gone (purged): its routes answer 404. */
   scriptMissing?: boolean;
+  /** Account-level shared app Worker (oa-p-shared-app) secrets & bindings when deployed. */
+  sharedApp?: { secretNames: string[]; bindings: string[] };
+  /** Per-host /healthz overrides (keyed by appHost) when testing multiple installs. */
+  healthzByHost?: Record<string, Record<string, unknown>>;
   /** Paths requested, in order. */
   seen?: string[];
   /** Full URLs requested through the injected fetch, in order. */
@@ -233,8 +237,10 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
           .end(w.inventoryAnswer.body);
       return json(res, 200, { installs: w.installs });
     }
-    if (u.pathname === "/healthz")
-      return json(res, w.healthzStatus ?? 200, w.healthz);
+    if (u.pathname === "/healthz") {
+      const byHost = w.healthzByHost?.[u.searchParams.get("__host") ?? ""];
+      return json(res, w.healthzStatus ?? 200, byHost ?? w.healthz);
+    }
     if (u.pathname === `${script}/secrets`)
       return json(res, 200, {
         success: true,
@@ -245,6 +251,22 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
         success: true,
         result: { bindings: w.bindings.map((name) => ({ name })) },
       });
+    const sharedScript = `/client/v4/accounts/${ACCT}/workers/scripts/oa-p-shared-app`;
+    if (w.sharedApp && u.pathname === `${sharedScript}/secrets`)
+      return json(res, 200, {
+        success: true,
+        result: w.sharedApp.secretNames.map((name) => ({
+          name,
+          type: "secret_text",
+        })),
+      });
+    if (w.sharedApp && u.pathname === `${sharedScript}/settings`)
+      return json(res, 200, {
+        success: true,
+        result: {
+          bindings: w.sharedApp.bindings.map((name) => ({ name })),
+        },
+      });
     json(res, 404, {});
   });
   dispose.push(() => f.close());
@@ -252,7 +274,11 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
     const raw = input instanceof Request ? input.url : String(input);
     w.urls = [...(w.urls ?? []), raw];
     const u = new URL(raw);
-    return fetch(`${f.origin}${u.pathname}${u.search}`, init);
+    const qs =
+      u.pathname === "/healthz" && w.healthzByHost
+        ? `?__host=${encodeURIComponent(u.hostname)}`
+        : u.search;
+    return fetch(`${f.origin}${u.pathname}${qs}`, init);
   };
   return { f, fetch: routed };
 }
@@ -890,6 +916,78 @@ describe("prodClean (spec 2026-10-26)", () => {
       const w2 = cleanWorld();
       w2.scriptMissing = true;
       await expect(check(w2)).rejects.toThrow();
+    });
+  });
+
+  describe("shared-topology prod installs (served by oa-p-shared-app)", () => {
+    const ID2 = "i6jsycxrzekh";
+    it("passes when dispatch script is 404, /healthz matches, and oa-p-shared-app is clean (audited once)", async () => {
+      const w = cleanWorld();
+      w.scriptMissing = true;
+      w.sharedApp = { secretNames: ["SHARED_KEY"], bindings: ["WORKSPACE_DB"] };
+      w.installs = [
+        { ...w.installs[0], id: ID, appHost: "a.open-artifacts.app" },
+        {
+          ...w.installs[0],
+          id: ID2,
+          appHost: "b.open-artifacts.app",
+          contentHost: "b.open-artifacts.page",
+        },
+      ];
+      w.healthzByHost = {
+        "a.open-artifacts.app": { ok: true, installId: ID, testHooks: false },
+        "b.open-artifacts.app": { ok: true, installId: ID2, testHooks: false },
+      };
+      expect(await check(w)).toEqual({
+        level: "pass",
+        releases: 0,
+        installs: 2,
+      });
+      const sharedSecretReads = (w.seen ?? []).filter((p) =>
+        p.endsWith("/workers/scripts/oa-p-shared-app/secrets"),
+      );
+      const sharedSettingsReads = (w.seen ?? []).filter((p) =>
+        p.endsWith("/workers/scripts/oa-p-shared-app/settings"),
+      );
+      expect(sharedSecretReads).toHaveLength(1);
+      expect(sharedSettingsReads).toHaveLength(1);
+    });
+
+    it("fails install_dirty if oa-p-shared-app lists a hook secret or staging-only binding", async () => {
+      const w = cleanWorld();
+      w.scriptMissing = true;
+      w.sharedApp = { secretNames: ["TEST_HOOK_KEY"], bindings: [] };
+      const err1 = await check(w).catch((e: unknown) => e);
+      expect(err1).toBeInstanceOf(ProdDirty);
+      expect((err1 as ProdDirty).code).toBe("install_dirty");
+      expect((err1 as ProdDirty).installId).toBeUndefined();
+
+      const w2 = cleanWorld();
+      w2.scriptMissing = true;
+      w2.sharedApp = { secretNames: [], bindings: ["DOCS_PREVIEW"] };
+      expect(await failCode(check(w2))).toBe("install_dirty");
+    });
+
+    it("fails install_dirty if shared /healthz reports testHooks or mismatched installId", async () => {
+      const w = cleanWorld();
+      w.scriptMissing = true;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      w.healthz = { ok: true, installId: ID, testHooks: true };
+      expect(await failCode(check(w))).toBe("install_dirty");
+
+      const w2 = cleanWorld();
+      w2.scriptMissing = true;
+      w2.sharedApp = { secretNames: [], bindings: [] };
+      w2.healthz = { ok: true, installId: ID2, testHooks: false };
+      expect(await failCode(check(w2))).toBe("install_dirty");
+    });
+
+    it("fails unreachable if /healthz answers 503 even when oa-p-shared-app exists", async () => {
+      const w = cleanWorld();
+      w.scriptMissing = true;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      w.healthzStatus = 503;
+      expect(await failCode(check(w))).toBe("unreachable");
     });
   });
 
