@@ -10,6 +10,7 @@ import type { OpsCtx } from "./ops.js";
 import { refused } from "./recheck.js";
 
 const pageSize = 25;
+const concurrency = 6;
 type ObjectRef = [DoKind, string];
 const checksum = (refs: ObjectRef[]) => sha256Hex(JSON.stringify(refs));
 
@@ -112,8 +113,11 @@ export async function transferObjects(
         ]);
         if (checksum(rows) !== expected) throw refused("DO inventory changed");
         let count = 0;
+        let next = 0;
+        let hasFailed = false;
+        let firstError: unknown;
         const tenant = { installId: id };
-        for (const [, name] of rows) {
+        const copyOne = async (name: string) => {
           const data = forward
             ? await dedicated(ctx, script, kind, name)
             : await control.exportDo?.(tenant, kind, name);
@@ -131,15 +135,36 @@ export async function transferObjects(
               data.tables.some((t) => !Array.isArray(t?.rows) || t.rows.length)
             )
               throw refused("Invalid empty DO snapshot");
-            continue;
+            return 0;
           }
           const result = forward
             ? await control.importDo?.(tenant, kind, name, data)
             : await dedicated(ctx, script, kind, name, data);
           if (result?.sha256 !== data.sha256)
             throw refused("DO checksum mismatch");
-          count++;
-        }
+          return 1;
+        };
+        await Promise.all(
+          Array.from(
+            { length: Math.min(concurrency, rows.length) },
+            async () => {
+              while (!hasFailed) {
+                const row = rows[next++];
+                if (!row) return;
+                try {
+                  count += await copyOne(row[1]);
+                } catch (err) {
+                  if (!hasFailed) {
+                    hasFailed = true;
+                    firstError = err;
+                  }
+                  return;
+                }
+              }
+            },
+          ),
+        );
+        if (hasFailed) throw firstError;
         return count;
       });
     }
