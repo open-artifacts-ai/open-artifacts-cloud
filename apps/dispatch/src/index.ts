@@ -14,7 +14,11 @@ import {
   type Env as OaEnv,
   parseHostsValue,
 } from "@oa/provision/names";
-import { type SharedBindings, sharedWorker } from "@oa/provision/shared";
+import {
+  checkDedicated,
+  type SharedBindings,
+  sharedWorker,
+} from "@oa/provision/shared";
 import {
   type LoginGateEnv,
   type LoginGateProps,
@@ -137,6 +141,7 @@ export default {
         const worker = await sharedWorker(env, id, host, props);
         return await worker.fetch(req);
       }
+      await checkDedicated(env.TENANT_CONFIG, id);
       return await env.DISPATCHER.get(names(id, env.OA_ENV).script, {
         props,
       }).fetch(req);

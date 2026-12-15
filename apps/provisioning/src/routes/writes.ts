@@ -550,6 +550,16 @@ export async function cancelJob(a: HandlerArgs): Promise<RouteResult> {
   const prior = await replay(w);
   if (prior) return prior;
   if (body.confirmSlug !== row.slug) throw new ApiError("confirm_mismatch");
+  // A running migration owns a drain and its compensation. Terminating
+  // the workflow between these steps could strand every host paused.
+  if (
+    target.kind === "update" &&
+    target.status === "running" &&
+    ["migrate_to_shared", "migrate_to_dedicated"].includes(
+      JSON.parse(target.args).action,
+    )
+  )
+    throw new ApiError("invalid_state", "migration in progress");
   if (target.status !== "queued" && target.status !== "running")
     throw new ApiError("invalid_state", "the job is not running");
   const now = Date.now();
@@ -567,7 +577,8 @@ export async function cancelJob(a: HandlerArgs): Promise<RouteResult> {
       db
         .prepare(
           `UPDATE jobs SET status = 'failed', error_code = 'canceled', error_message = 'canceled by an admin', finished_at = ?2, updated_at = ?2
-WHERE id = ?1 AND status IN ('queued', 'running')`,
+WHERE id = ?1 AND (status = 'queued' OR (status = 'running' AND NOT
+  (kind='update' AND coalesce(json_extract(args,'$.action'),'') IN ('migrate_to_shared','migrate_to_dedicated'))))`,
         )
         .bind(target.id, now),
     ],

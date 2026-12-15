@@ -1571,6 +1571,45 @@ describe("lifecycle writes (R5-R13)", () => {
 });
 
 describe("R25 cancel and R26 redline-creds", () => {
+  it.each(["migrate_to_shared", "migrate_to_dedicated"])(
+    "does not terminate %s if drain wins the cancel race",
+    async (action) => {
+      const e = fakeEnv();
+      const { id, slug } = await seedInstall();
+      const target = await seedJob(id, {
+        kind: "update",
+        workflow: "manage_install",
+        args: JSON.stringify({ action }),
+      });
+      const database = e.env.PLATFORM_DB;
+      const batch = database.batch.bind(database);
+      const terminate = vi.spyOn(e.manageInstall, "get");
+      const spy = vi
+        .spyOn(database, "batch")
+        .mockImplementationOnce(async (statements) => {
+          await database
+            .prepare("UPDATE jobs SET status='running' WHERE id=?")
+            .bind(target)
+            .run();
+          return batch(statements);
+        });
+      try {
+        const response = await call(e, ADMIN_P, "R25", {
+          params: { jobId: target },
+          body: { requestId: requestId(), confirmSlug: slug },
+        });
+        expect(response.code).toBe("invalid_state");
+        expect(await row("SELECT status FROM jobs WHERE id=?", target)).toEqual(
+          { status: "running" },
+        );
+        expect(terminate).not.toHaveBeenCalled();
+        expect(e.manageInstall.created).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
+        terminate.mockRestore();
+      }
+    },
+  );
   it("R25: one batch fails the job canceled and inserts cleanup; then terminate", async () => {
     const e = fakeEnv();
     const { id, slug } = await seedInstall();

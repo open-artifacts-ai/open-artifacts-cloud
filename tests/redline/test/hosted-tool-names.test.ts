@@ -65,6 +65,7 @@ describe("HOSTED_TOOL_NAMES", () => {
     const { names, elements } = parseHostedTools(
       src("hosted-tools.ts"),
       constsFrom(
+        src("routes/migrate-topology.ts"),
         src("routes/set-tier.ts"),
         src("routes/domain-codes.ts"),
         src("routes/beta.ts"),

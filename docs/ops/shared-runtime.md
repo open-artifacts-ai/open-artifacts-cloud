@@ -25,6 +25,33 @@ The provisioner seals each App config with AES-GCM using an environment-specific
 
 A shared login change queues the owner-approved domains and join mode in `shared_workspaces.login_change`, tied to the system job ID. ManageInstall validates the change and commits `installs.vars` and the sealed config in one D1 batch. Queued or failed writes leave the previous settings live. The latest intent remains available for a publish retry until it is replaced or purged. If a legacy row disagrees with its sealed settings, dispatch fails closed. Private teardown can still use the authenticated config after checking the ID and both hosts.
 
+## Phase 4 workspace migration
+
+Run one workspace at a time. Rehearse on staging first. Production migrations, reversals and resource cleanup require separate owner approval on an Open Artifacts Ask card.
+
+1. Record the install ID, slug, topology, release, hosts and change ticket. Confirm active, serving, no test hooks, no other job or lease, and `OAUTH_STORE=d1` after any legacy backfill. Verify the App and signed release have the same schema and migration history. Require a release with platform DO snapshot RPCs on both sides. A 404 or 405 from the dedicated export requires an install upgrade. Keep deploys and maintenance changes out of this window. Confirm both routing gateways have the tenant lookup binding, the provisioner has SharedControl, registries, HOSTS and its existing sealing root, and the provisioning token has R2 object read/write on both buckets. The S3 client derives credentials in memory. Never log them.
+2. Check workspace size in rehearsal. The RPC streams rows, but the public snapshot transaction still needs the complete logical database in memory. Allow space for staging tables on a dedicated target. Abort on schema, memory, object key or manifest errors. Keep the source online until the drain.
+3. For a move to shared, warn users that the dedicated Worker's write-only keys must rotate. Browser users sign in again. Rotating `INSTALL_OPTOUT_KEY` means old `k1:*` share-email suppressions no longer match. Review suppressions before resuming mail. Rotating `CONTENT_SIGNING_KEY` changes the derived Ed25519 e-signing key and active key ID. Historical signatures remain verifiable with the migrated `signing_public_keys` records. Check the old and new public keys at `/.well-known/oa-signing.json` and refresh any pinned verification keys. Disconnect Directory Sync first. A connected workspace fails with `directory_sync_active` in the `job.refused` hosted audit record. Use `allowDirectoryReset: true` only with explicit consent to reconnect. The workflow attempts to revoke the Google grant before the drain, then clears encrypted directory state in the copy while preserving mismatch and retirement markers. Check the grant with Google if revocation failed. Reconnect even on rollback if the source disconnected. Promotion to dedicated reuses the shared session, content, opt-out, Directory and broker keys.
+4. Use the hosted `migrate_install_topology` tool with an OAuth token scoped to `installs:write` and include `id`, or send an admin session POST with CSRF protection to `/api/v1/installs/<id>/topology`. Use the exact slug, an 8–500 character reason and a unique request ID of 16–64 letters, digits, underscores or hyphens.
+
+```json
+{
+  "target": "shared",
+  "confirmSlug": "example-team",
+  "reason": "Approved staging migration rehearsal",
+  "requestId": "staging-example-team-001"
+}
+```
+
+5. Save the job ID from the 202 response. Replay the identical request if the response is lost. Poll the job and install through completion. The existing `update` job carries `migrate_to_shared` or `migrate_to_dedicated` in its arguments because the platform constrains job kinds. Online R2 copy precedes a pause on all hosts. Each workflow step handles up to 50 object writes or 25 Durable Objects. The private import checks artifact runtime, user bus and document room state against the snapshot inventory. Multipart copies with changed ETags require matching SHA-256 content hashes. Expect temporary unavailability during drain, delta copy and checksum verification. The lifecycle gate rejects stale routes.
+6. Confirm the new topology, serving mode and every host mapping after publication. Check routed health and workspace ID, a real artifact and attachment, PAT, bus machine, OAuth refresh and browser sign-in. Verify Directory Sync if applicable. Retain the job ID, UTC cutover time, `job.done` row count, snapshot SHA-256, object count, byte count and manifest SHA-256 from `hosted_audit`. Check `admin_audit` for admissions, replays and refusals.
+
+### Failure and seven-day rollback
+
+Before commit, the workflow restores source routes and serving mode. Confirm both before retrying with a fresh request ID. Partial copies stay offline for reconciliation. If a committed job is still paused, check the workflow's `publish_topology` retries and bindings. Recover publication for the committed topology before any new move. Never bypass the lifecycle gate or manually repoint HOSTS to an old copy.
+
+Leave the original dedicated script, D1 and R2 untouched for **at least seven days** after moving to shared. There is no timed deletion. To roll back, submit the same procedure with `target` set to `dedicated`, a new reason and request ID. This explicitly reuses the reserved dedicated resources and copies back the current data, including writes since cutover. Verify the new job and all hosts again. A promotion leaves the shared database and files intact for soak. Reversing a promotion uses `target` set to `shared` and the same key rotation and Directory precautions. A later explicit purge removes both copies, including the sealed identity, tracked objects and shared file prefix, regardless of which topology currently serves. Keep purge out of the rollback window.
+
 ## Local rehearsal
 
 Use the repository overlay with a public release containing [open-artifacts #4831](https://github.com/open-artifacts-ai/open-artifacts/pull/4831), the pinned Node version and a frozen install. From the overlay root, run
@@ -38,7 +65,7 @@ for target in staging prod
 do
   dir="$out/$target"
   pnpm --filter @oa/server exec wrangler deploy -c "$PWD/apps/provisioner/shared/wrangler.jsonc" --env "$target" --dry-run --outdir "$dir/app"
-  for worker in dispatch provisioner scheduler
+  for worker in dispatch provisioner scheduler provisioning mcp-gateway
   do
     pnpm --filter "@oa/$worker" exec wrangler deploy --env "$target" --dry-run --outdir "$dir/$worker"
   done
@@ -46,7 +73,7 @@ do
 done
 ```
 
-The rehearsal sets the signup switch to `"1"` in memory for both targets. It runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume and scoped purge with stale settings. A third workspace cuts sessions before its first App request. It cannot measure Cloudflare propagation.
+The rehearsal sets the signup switch to `"1"` in memory for both targets. It runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume and scoped purge with stale settings. A third workspace cuts sessions before its first App request. The migration fixture moves a dedicated workspace to shared and back, verifies snapshots and R2 metadata, writes on shared and checks routed health and MCP authentication with the original PAT and machine token after both moves. Local adapters stand in for remote D1 REST, S3, script upload and the pending public DO snapshot methods. The proof uses real tracked DO storage and checks erasure after promotion. Repeat against the companion release before merging. This cannot measure Cloudflare propagation.
 
 ## Staging release
 

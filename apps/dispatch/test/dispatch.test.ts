@@ -38,6 +38,7 @@ function fakes(
         return map[key] ?? null;
       },
     },
+    TENANT_CONFIG: { fetch: async () => new Response(null, { status: 204 }) },
     DISPATCHER: {
       get: (name: string, a?: unknown) => {
         scripts.push(name);

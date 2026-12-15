@@ -411,6 +411,9 @@ describe("platform sharing", () => {
           LOGIN: {
             fetch: (req: Request) => authorizeSharing(req, env, t),
           } as Fetcher,
+          TENANT_CONFIG: {
+            fetch: async () => new Response(null, { status: 204 }),
+          },
           DISPATCHER: {
             get: (script: string, o: { props: unknown }) => ({
               fetch: async (req: Request) => {

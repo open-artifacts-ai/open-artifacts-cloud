@@ -39,7 +39,10 @@ describe("wrangler-env.ts", () => {
         const after = dedicatedConfig(src, env).env;
         const other = env === "prod" ? "staging" : "prod";
         expect(after[other]).toEqual(before[other]);
-        expect(JSON.stringify(after[env])).not.toMatch(/SHARED_|TENANT_CONFIG/);
+        expect(JSON.stringify(after[env])).not.toMatch(/SHARED_/);
+        expect(JSON.stringify(after[env]).includes("TENANT_CONFIG")).toBe(
+          ["dispatch", "mcp-gateway"].includes(app),
+        );
         expect(after[env].kv_namespaces).toEqual(
           app === "provisioner" ? undefined : before[env].kv_namespaces,
         );

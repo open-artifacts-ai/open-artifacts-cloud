@@ -46,6 +46,12 @@ import { codeOf, tagFail } from "./errors.js";
 import { jobEnded } from "./job-wait.js";
 import { checkLoginJob, isLoginJob, loginRedeploy } from "./login-change.js";
 import {
+  type MigrationAction,
+  migrate,
+  publishMigration,
+  restoreSource,
+} from "./migrate.js";
+import {
   checkAuthProviders,
   dropCopyKeySettled,
   leftKeyOpen,
@@ -82,7 +88,7 @@ import {
   type StatusRow,
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
-import { purgeShared, setSharedMode } from "./shared.js";
+import { purgeRetainedShared, purgeShared, setSharedMode } from "./shared.js";
 import {
   argsOf,
   doneAuditStatement,
@@ -120,6 +126,8 @@ const KINDS: readonly ManageKind[] = [
 /** The rechecked job: its kind, install and args (never an email). */
 export type ManageJob = {
   shared?: true;
+  retainedShared?: true;
+  migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -239,6 +247,7 @@ export class ManageInstall extends WorkflowEntrypoint<
 export type RunState = {
   claimedLease?: string | null;
   dirty: boolean;
+  migration?: boolean;
 };
 
 /** ManageInstall.run, on any CreateCtx. */
@@ -466,7 +475,7 @@ async function operate(
       });
       break;
     case "purge":
-      if (job.shared) {
+      if (job.shared || job.retainedShared) {
         // Checkpoint each bounded page. A large workspace must not consume
         // the transient retry budget just because it has more data.
         for (let page = 0; ; page++) {
@@ -476,7 +485,10 @@ async function operate(
             jobId,
             `shared_purge_${page}`,
             PURGE_STEP,
-            () => purgeShared(ctx, job.installId, job.skipDirectoryRevoke),
+            () =>
+              job.shared
+                ? purgeShared(ctx, job.installId, job.skipDirectoryRevoke)
+                : purgeRetainedShared(ctx, job.installId),
             page === 0 ? "unroute" : "teardown",
           );
           if (finished) break;
@@ -540,6 +552,64 @@ async function operate(
       await redlineCreds(ctx, step, jobId, job);
       break;
     case "update":
+      if (job.migration) {
+        run.migration = true;
+        const move = { installId: job.installId, jobId, ...job.migration };
+        // A recovery outage must not settle the job and release the lock
+        // while hosts are inconsistent. Each retry group is checkpointed.
+        const recover = async (
+          name: string,
+          work: () => Promise<boolean | void>,
+        ) => {
+          for (let round = 0; ; round++) {
+            try {
+              return await step.do(
+                round ? `${name}_${round}` : name,
+                LEASED_STEP,
+                async () => {
+                  try {
+                    return (await work()) === true;
+                  } catch {
+                    throw new Error("Migration recovery unavailable");
+                  }
+                },
+              );
+            } catch {
+              console.warn("Migration recovery retry", jobId, name, round);
+            }
+          }
+        };
+        let drainStarted = false;
+        try {
+          await migrate(ctx, move, undefined, (name, work) => {
+            if (name === "drain") drainStarted = true;
+            return jobStep(
+              ctx,
+              step,
+              jobId,
+              name,
+              {
+                ...MANAGE_UPLOAD_STEP,
+                retries: { limit: 0, delay: "1 second" },
+              },
+              work,
+              "redeploy",
+            );
+          });
+        } catch (error) {
+          const committed = await recover(
+            "cutover_status",
+            async () => (await readJob(ctx, jobId))?.status === "done",
+          );
+          if (!committed) {
+            if (drainStarted)
+              await recover("restore_source", () => restoreSource(ctx, move));
+            throw error;
+          }
+        }
+        await recover("publish_topology", () => publishMigration(ctx, move));
+        return;
+      }
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
           loginRedeploy(ctx, job, labelOf(job)),
@@ -872,7 +942,38 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   // 2.5: a user (the API's self-serve owner) acts on a self-serve install only.
   if (job.actor_kind === "user" && st.source !== "self-serve")
     throw refused("a user acts only on a self-serve install");
-  await checkKind(ctx, job, kind, st);
+  const migration =
+    kind === "update" &&
+    (args.action === "migrate_to_shared" ||
+      args.action === "migrate_to_dedicated");
+  if (migration) {
+    if (
+      st.state !== "active" ||
+      st.active_job_id !== jobId ||
+      st.serving_mode !== "serving" ||
+      row?.state !== "active" ||
+      row.test_hooks !== 0 ||
+      args.action === "migrate_to_" + row.topology ||
+      typeof args.reason !== "string" ||
+      args.reason.trim().length < 8 ||
+      (args.allowDirectoryReset !== undefined &&
+        typeof args.allowDirectoryReset !== "boolean")
+    )
+      throw refused("Invalid topology change");
+    if (
+      job.actor_kind !== "admin" &&
+      !(
+        job.actor_kind === "token" &&
+        job.token_id &&
+        (await ctx.env.PLATFORM_DB.prepare(
+          "SELECT 1 FROM agent_tokens,json_each(agent_tokens.scopes) s WHERE agent_tokens.id=? AND kind='oauth' AND s.value='installs:write'",
+        )
+          .bind(job.token_id)
+          .first())
+      )
+    )
+      throw refused("Invalid migration principal");
+  } else await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
     ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind)
@@ -891,6 +992,16 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     suspended: st.suspended_at !== null,
     args: {},
   };
+  if (
+    kind === "purge" &&
+    !out.shared &&
+    (await ctx.env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM shared_workspaces WHERE install_id=?",
+    )
+      .bind(out.installId)
+      .first())
+  )
+    out.retainedShared = true;
   const createdBy =
     job.actor_kind === "oidc" && st.signup_id
       ? ((
@@ -1020,6 +1131,13 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       break;
     }
     case "update": {
+      if (migration) {
+        out.migration = {
+          kind: args.action as MigrationAction,
+          allowDirectoryReset: args.allowDirectoryReset === true,
+        };
+        break;
+      }
       // #2520: an instance's login change is the platform's own job, with
       // exactly { login: true } and vars that still pass the login schema.
       if (job.actor_kind === "system" && isLoginJob(args)) {
@@ -1382,7 +1500,9 @@ async function fail(
     db.batch([
       failedAuditStatement(ctx, job, code),
       ...settleFailedStatements(db, jobId, code, ctx.io.now()),
-      ...(await reconcile(ctx, job.install_id)),
+      // Migration compensates under a primary-read fence. A stale KV read
+      // here could re-pause a successfully restored workspace.
+      ...(run.migration ? [] : await reconcile(ctx, job.install_id)),
     ]),
   );
   // update: updateVars claims the same lease.

@@ -27,6 +27,7 @@ export interface D1Result {
 }
 
 export interface TokenInfo {
+  id?: string;
   status?: string;
   not_before?: string;
   expires_on?: string;
@@ -73,6 +74,7 @@ export interface Cf {
   d1Batch(
     id: string,
     stmts: { sql: string; params?: unknown[] }[],
+    options?: { once?: boolean },
   ): Promise<D1Result[]>;
   d1Delete(id: string): Promise<void>;
   /** The name of the D1 with this id (null when there is none); delete checks it. */
@@ -482,11 +484,12 @@ export function cfClient(o: {
         json: { sql, params },
         ...(q.once ? { once: true } : {}),
       }),
-    d1Batch: (id, stmts) =>
+    d1Batch: (id, stmts, options) =>
       result<D1Result[]>("POST", `${acct}/d1/database/${seg(id)}/query`, {
         json: {
           batch: stmts.map((q) => ({ sql: q.sql, params: q.params ?? [] })),
         },
+        ...(options?.once ? { once: true } : {}),
       }),
     async d1Delete(id) {
       await call("DELETE", `${acct}/d1/database/${seg(id)}`);

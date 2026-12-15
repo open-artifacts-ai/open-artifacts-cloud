@@ -1,6 +1,7 @@
 // Run from the overlay root with the four Wrangler --dry-run bundle paths.
 // Only local workerd, no external traffic, credentials or deployed test hooks.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -72,12 +73,14 @@ const rehearsal = (
     stdin: {
       resolveDir: resolve("."),
       contents: `
+import {rehearse} from "./apps/provisioner/shared/proof-migration.mjs";
 import {invokeRoute} from "./apps/provisioning/src/routes/invoke.ts";
-import {purgeShared, refreshShared, setSharedMode} from "./apps/provisioner/src/shared.ts";
+import {purgeRetainedShared,purgeShared, refreshShared, setSharedMode} from "./apps/provisioner/src/shared.ts";
 import {RUNTIME_IO} from "./apps/provisioner/src/workflow.ts";
 export default {async fetch(req,env,ctx) {
   const {slug,id,action}=await req.json();
   const c={env,io:RUNTIME_IO};
+  if(action==="dedicated"||action==="shared") return Response.json(await rehearse(c,id,action));
   if(action==="signup") {
     const selfServe=slug==="second-team";
     const principal=selfServe?{kind:"user",actorKey:"user:second",rateKey:"user:second",label:"second@example.test",email:"second@example.test",scopes:[],sub:"second",hd:"example.test"}:{kind:"admin",actorKey:"admin:owner@example.test",rateKey:"admin:owner@example.test",label:"owner@example.test",scopes:[],email:"owner@example.test",sub:"123",authAt:0};
@@ -88,6 +91,12 @@ export default {async fetch(req,env,ctx) {
   }
   if(action==="version") return Response.json(await env.SHARED_CONTROL.version());
   if(action==="cutSessions") await env.SHARED_CONTROL.cutSessions(id);
+  else if(action==="purgeRetained") {
+    const job=crypto.randomUUID();
+    await env.PLATFORM_DB.prepare("UPDATE install_lifecycle SET deleted_at=1,purge_at=2,serving_mode='closed' WHERE install_id=?").bind(id).run();
+    await env.PLATFORM_DB.prepare("INSERT INTO jobs(id,kind,workflow,install_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at) VALUES(?1,'purge','manage_install',?2,'admin','admin:local','admin',?1,'local','{}','running',1,1)").bind(job,id).run();
+    if(!await purgeRetainedShared(c,id))throw new Error("Unexpected purge continuation");
+  }
   else if(action==="purge") await purgeShared(c,id);
   else if(action==="refresh"){
     const vars=await env.PLATFORM_DB.prepare("SELECT vars FROM installs WHERE id=?").bind(id).first("vars");
@@ -165,9 +174,15 @@ function configFor(version) {
       {
         ...options,
         name: "dispatch",
-        script: dispatch,
+        // Miniflare has no dispatch namespaces. Map the one dedicated script
+        // to a local service, retaining the real dispatch routing and gates.
+        script: dispatch.replaceAll(
+          "env.DISPATCHER.get(",
+          "(() => env.DEDICATED)(",
+        ),
         kvNamespaces: { HOSTS: "hosts" },
         serviceBindings: {
+          DEDICATED: "dedicated",
           SHARED_APP: { name: "app", entrypoint: "SharedGateway" },
           TENANT_CONFIG: config,
           BILLING: unavailable,
@@ -177,8 +192,60 @@ function configFor(version) {
       },
       {
         ...options,
+        name: "dedicated",
+        durableObjects: {
+          BUS_HUB: { className: "DedicatedBus", useSQLite: true },
+        },
+        compatibilityFlags: appConfig.compatibility_flags,
+        d1Databases: { DB: "tenant" },
+        r2Buckets: { FILES: "dedicated-files" },
+        kvNamespaces: { LOCAL_CONFIG: "local-config" },
+        script:
+          bundle.replace(
+            "index_default as default",
+            "BusHub as DedicatedBus,localDedicated as default",
+          ) +
+          `
+        const localDedicated={async fetch(req,env,ctx){
+          const id=await env.LOCAL_CONFIG.get("id");
+          const vars=await env.LOCAL_CONFIG.get(id,"json");
+          return src_default.fetch(req,{...env,...vars},ctx);
+        }};
+        `,
+      },
+      {
+        ...options,
         name: "app",
-        script: bundle,
+        // The pinned public DOs predate migration. Supply the two methods
+        // locally on the actual tracked classes, including real storage,
+        // tenant wake, registration and erasure. Never change deployed code.
+        script: bundle
+          .replace(
+            "this.#namespace = env[",
+            "this.observe = env.OBSERVE; this.#namespace = env[",
+          )
+          .replace(
+            /async eraseWorkspace\(id\d*, name\d*\) \{/,
+            (match) => `
+          async exportMigrationSnapshot(){return this.ctx.storage.kv.get("proof:snapshot");}
+          async importMigrationSnapshot(data){
+            this.ctx.storage.kv.put("proof:snapshot",data);
+            return {sha256:data.sha256};
+          }
+          ${match}
+        `,
+          )
+          .replaceAll(
+            "await erase(this.ctx);",
+            `
+          const proof=this.ctx.storage.kv.get("proof:snapshot");
+          const isDb=typeof this.exportStream==="function";
+          await erase(this.ctx);
+          if(this.ctx.storage.kv.get("proof:snapshot"))throw new Error("Leaked state");
+          if(proof||isDb)await (this.observe??this.env.OBSERVE).put(proof?.kind??"database",String(this.ctx.id));
+        `,
+          ),
+        kvNamespaces: { OBSERVE: "observations" },
         compatibilityFlags: appConfig.compatibility_flags,
         durableObjects: Object.fromEntries(
           appConfig.env[target].durable_objects.bindings.map((b) => [
@@ -186,7 +253,7 @@ function configFor(version) {
             { className: b.class_name, useSQLite: true },
           ]),
         ),
-        r2Buckets: ["FILES"],
+        r2Buckets: { FILES: "shared-files" },
         serviceBindings: {
           ASSETS: (req) =>
             new URL(req.url).pathname === "/"
@@ -241,6 +308,12 @@ function configFor(version) {
       {
         ...operator,
         name: "control",
+        d1Databases: { ...d1Databases, DB: "tenant" },
+        r2Buckets: {
+          SHARED_FILES: "shared-files",
+          DEDICATED_FILES: "dedicated-files",
+        },
+        kvNamespaces: { ...kvNamespaces, LOCAL_CONFIG: "local-config" },
         script: rehearsal,
         serviceBindings: {
           ...operator.serviceBindings,
@@ -403,6 +476,127 @@ try {
   );
   await health(b);
   await shell(b);
+  const moved = (await run("signup", null, "migration-team")).install;
+  const tenantDb = await mf.getD1Database("DB", "control");
+  await tenantDb
+    .prepare(
+      "CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)",
+    )
+    .run();
+  const schema = JSON.parse(
+    readFileSync("apps/server/src/multitenant/migrations.gen.json", "utf8"),
+  );
+  for (const migration of schema) {
+    await tenantDb.batch([
+      ...split(migration.sql).map((sql) => tenantDb.prepare(sql)),
+      tenantDb
+        .prepare("INSERT INTO d1_migrations(name) VALUES(?)")
+        .bind(migration.name),
+    ]);
+  }
+  const pat = "oa_pat_" + "a".repeat(32);
+  const machine = "oa_machine_" + "b".repeat(32);
+  const digest = (key) => createHash("sha256").update(key).digest("hex");
+  const checkAgents = async () => {
+    for (const credential of [pat, machine]) {
+      const r = await mf.dispatchFetch("https://" + moved.appHost + "/mcp", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + credential,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "proof", version: "1" },
+          },
+        }),
+      });
+      const response = await r.text();
+      assert.equal(r.status, 200, response);
+      assert.match(response, /serverInfo/);
+    }
+  };
+  await tenantDb.batch(
+    [
+      "INSERT INTO users(id,email,name,role,created_at) VALUES('u','u@example.test','Owner','owner',1)",
+      "INSERT INTO artifacts(id,owner_id,title,format,created_at,updated_at) VALUES('a','u','migration proof','markdown',1,1)",
+      "UPDATE artifacts SET doc=1 WHERE id='a'",
+      `INSERT INTO tokens(id,user_id,label,token_hash,created_at) VALUES('pat','u','proof','${digest(pat)}',1)`,
+      `INSERT INTO bus_machines(id,user_id,label,token_hash,created_at) VALUES('machine','u','proof','${digest(machine)}',1)`,
+      "INSERT INTO oauth_kv(key,value) VALUES('grant','oauth-proof')",
+      "INSERT INTO settings(rowid,key,value) VALUES(9223372036854775806,'migration-blob',X'00FF10')",
+    ].map((sql) => tenantDb.prepare(sql)),
+  );
+  const mine = await mf.getR2Bucket("DEDICATED_FILES", "control");
+  await mine.put("a/index.html", "<h1>proof</h1>", {
+    httpMetadata: { contentType: "text/html" },
+    customMetadata: { owner: "u" },
+  });
+  await (await mf.getKVNamespace("LOCAL_CONFIG", "control")).put(
+    "id",
+    moved.id,
+  );
+  const hostsAfter = await mf.getKVNamespace("HOSTS", "dispatch");
+  const forward = await run("shared", moved.id);
+  assert.equal(forward.doCopied, 3);
+  assert.equal(forward.before, forward.sha256);
+  assert.equal(forward.after, forward.sha256);
+  const remote = await files.get(moved.id + "/a/index.html");
+  assert.equal(remote.customMetadata.owner, "u");
+  assert.equal(remote.httpMetadata.contentType, "text/html");
+  await health({ id: moved.id, host: moved.appHost });
+  await checkAgents();
+  await hostsAfter.put(moved.appHost, moved.id);
+  await health({ id: moved.id, host: moved.appHost }, 503);
+  await hostsAfter.put(moved.appHost, "shared:" + moved.id);
+  await files.put(moved.id + "/new", "during shared");
+  const back = await run("dedicated", moved.id);
+  assert.equal(back.doCopied, 3);
+  assert.equal(back.sha256, back.after);
+  assert.equal(await (await mine.get("new")).text(), "during shared");
+  await health({ id: moved.id, host: moved.appHost });
+  await checkAgents();
+  for (const table of ["artifacts", "tokens", "bus_machines", "oauth_kv"])
+    assert.equal(
+      await tenantDb.prepare("select count(*) as n from " + table).first("n"),
+      1,
+    );
+  // A stale bare HOSTS entry must be fenced on a closed dedicated install.
+  await after
+    .prepare(
+      "UPDATE install_lifecycle SET serving_mode='closed' WHERE install_id=?",
+    )
+    .bind(moved.id)
+    .run();
+  await health({ id: moved.id, host: moved.appHost }, 503);
+  const observed = await mf.getKVNamespace("OBSERVE", "app");
+  const priorDb = await observed.get("database");
+  await run("purgeRetained", moved.id);
+  for (const kind of ["artifact_runtime", "bus_hub", "doc_room"])
+    assert.ok(await observed.get(kind), kind);
+  assert.notEqual(await observed.get("database"), priorDb);
+  assert.equal(
+    (await files.list({ prefix: moved.id + "/" })).objects.length,
+    0,
+  );
+  assert.equal(
+    await after
+      .prepare("SELECT sealed FROM shared_workspaces WHERE install_id=?")
+      .bind(moved.id)
+      .first(),
+    null,
+  );
+  console.log(
+    "Dedicated to shared to dedicated, verified snapshots, R2, identities and routed health passed",
+    forward.sha256,
+    back.sha256,
+  );
   // No App requests or scheduled work have initialized this workspace's DB.
   const cold = await run("signup", null, "cold-first");
   assert.equal(cold.job.status, "done");

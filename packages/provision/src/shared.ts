@@ -81,3 +81,42 @@ export async function sharedWorker<T>(
     throw new Error("Workspace unavailable");
   return env.SHARED_APP.forTenant({ ...props, TENANT });
 }
+
+// HOSTS may be cached for a minute. A stale bare id must not admit writes
+// to the retained script during drain or after shared cutover.
+export async function checkDedicated(
+  service: TenantLookup | undefined,
+  id: string,
+) {
+  if (!service) throw new Error("Dedicated workspace unavailable");
+  if (
+    !workspaceId(id) ||
+    !(
+      await service.fetch("https://config.internal/dedicated/" + id, {
+        redirect: "manual",
+      })
+    ).ok
+  )
+    throw new Error("Dedicated workspace unavailable");
+}
+
+// Private migration RPCs. The payload is opaque outside the platform and
+// travels directly between endpoints, never through Workflow checkpoints.
+export type DoKind = "artifact_runtime" | "bus_hub" | "doc_room";
+export type DoSnapshot = {
+  kind: DoKind;
+  empty: boolean;
+  tables: unknown;
+  kv?: unknown;
+  sha256: string;
+};
+export type DoTenant = Pick<TenantConfig, "installId">;
+export interface DoTransfer {
+  exportDo?(tenant: DoTenant, kind: DoKind, name: string): Promise<DoSnapshot>;
+  importDo?(
+    tenant: DoTenant,
+    kind: DoKind,
+    name: string,
+    payload: DoSnapshot,
+  ): Promise<{ sha256: string }>;
+}

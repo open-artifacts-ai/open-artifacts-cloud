@@ -295,6 +295,15 @@ FROM installs WHERE rl_ns >= ?8 AND rl_ns < ?10`,
     return lease === undefined || one(r);
   }
 
+  async ownedHosts(id: InstallId) {
+    const [r] = await this.cf.d1Query(
+      this.db.id,
+      "SELECT host FROM hosts WHERE install_id=?",
+      [id],
+    );
+    return new Set(r?.results?.map((h) => h.host));
+  }
+
   /** Hosts rows held by another install (any state). */
   async hostsHeldByOthers(id: string, hosts: [string, string]) {
     const r = await this.cf.d1Query(

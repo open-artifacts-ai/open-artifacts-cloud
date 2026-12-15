@@ -10,6 +10,8 @@ import {
   hosts,
   hostsValue,
   isReleaseVersion,
+  NAMESPACES,
+  names,
   newBrokerKey,
   newSecret,
   PURGED_EMAIL,
@@ -50,7 +52,7 @@ type Settings = Record<string, string>;
 
 // Derive the same hosted policy as the dedicated renderer. No caller-supplied
 // binding, signing key, origin or feature list can override this allowlist.
-async function render(
+export async function render(
   ctx: OpsCtx,
   slug: string,
   settings: Settings,
@@ -87,6 +89,7 @@ async function render(
     ...HOSTED_DEFAULT_VARS[target],
     ...identity,
     PLAN: "paid",
+    OAUTH_STORE: "d1",
     TIER: tier,
     EMAIL_FROM: `noreply@mail.${domains.app}`,
     FEATURES: [
@@ -157,7 +160,7 @@ function hostnames({ vars }: TenantConfig) {
   ]);
 }
 
-async function ownedHosts(ctx: OpsCtx, tenant: TenantConfig) {
+export async function ownedHosts(ctx: OpsCtx, tenant: TenantConfig) {
   const { results } = await ctx.env.PLATFORM_DB.prepare(
     "SELECT host FROM hosts WHERE install_id=?",
   )
@@ -170,7 +173,12 @@ async function ownedHosts(ctx: OpsCtx, tenant: TenantConfig) {
   return { wanted, results };
 }
 
-async function publish(ctx: OpsCtx, data: SealedWorkspace, mode: HostsMode) {
+export async function publish(
+  ctx: OpsCtx,
+  data: SealedWorkspace,
+  mode: HostsMode,
+  force = false,
+) {
   const b = bindings(ctx);
   const { installId: id, vars } = data.tenant;
   const entry = registryEntry({
@@ -185,7 +193,7 @@ async function publish(ctx: OpsCtx, data: SealedWorkspace, mode: HostsMode) {
   const owned = await ownedHosts(ctx, data.tenant);
   const put = async (ns: KVNamespace, k: string, v: string) => {
     const prior = await ns.get(k);
-    if (prior === v) return;
+    if (!force && prior === v) return;
     if (
       ns === b.HOSTS &&
       prior !== null &&
@@ -202,8 +210,12 @@ async function publish(ctx: OpsCtx, data: SealedWorkspace, mode: HostsMode) {
       key,
       JSON.stringify(registryEntry({ ...entry, disabled: false })),
     ),
+  ]);
+  // During cutover every broker must recognize the committed identity
+  // before any edge route is opened.
+  await Promise.all([
     ...owned.results.map(async ({ host }) => {
-      if (owned.wanted.has(host)) await put(b.HOSTS, host, value);
+      if (force || owned.wanted.has(host)) await put(b.HOSTS, host, value);
       else if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
         await b.HOSTS.delete(host);
     }),
@@ -378,15 +390,54 @@ export async function refreshShared(
   return { version };
 }
 
+// Only reached after the explicit purge's directory disconnect, never on
+// migration or soft delete. Validate recorded resource IDs before any delete.
+async function purgeRetained(
+  ctx: OpsCtx,
+  id: string,
+  d1: string | null,
+  kv: string | null,
+) {
+  const cf = await cfFor(ctx);
+  const e = deployEnv(ctx.env.OA_ENV);
+  const n = names(id, e);
+  const target = { kind: "namespace" as const, ns: NAMESPACES[e] };
+  d1 ??= await cf.d1Get(n.d1);
+  const dbName = d1 ? await cf.d1NameOf(d1) : null;
+  const title = kv ? await cf.kvTitleOf(kv) : null;
+  if (
+    (dbName !== null && dbName !== n.d1) ||
+    (title !== null && title !== n.kv)
+  )
+    throw unavailable();
+  if (await cf.scriptExists(target, n.script))
+    await cf.scriptDelete(target, n.script);
+  if (kv && title) await cf.kvDelete(kv);
+  if (await cf.r2Exists(n.r2)) {
+    const keys = await cf.r2InstallKeys(n.r2);
+    for (const k of keys.slice(0, 100)) await cf.r2InstallDeleteObject(n.r2, k);
+    if (keys.length) return false;
+    await cf.r2Delete(n.r2);
+  }
+  if (dbName && d1) await cf.d1Delete(d1);
+  return true;
+}
+
 export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
   const b = bindings(ctx);
   const db = ctx.env.PLATFORM_DB;
   const current = await db
     .prepare(
-      "SELECT state,directory_revoke FROM installs WHERE id=? AND topology='shared'",
+      "SELECT state,directory_revoke,d1_id,kv_id,rl_ns FROM installs WHERE id=? AND topology='shared'",
     )
     .bind(id)
-    .first<{ state: string; directory_revoke: string | null }>();
+    .first<{
+      state: string;
+      directory_revoke: string | null;
+      rl_ns: number;
+      d1_id: string | null;
+      kv_id: string | null;
+    }>();
   if (!current) throw unavailable();
   if (current.state === "deleted") return true;
   const { data, row } = await workspace(ctx.env, id, "manage");
@@ -429,6 +480,11 @@ export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
     if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
       await b.HOSTS.delete(host);
   }
+  if (
+    (current.d1_id || current.rl_ns > 0) &&
+    !(await purgeRetained(ctx, id, current.d1_id, current.kv_id))
+  )
+    return false;
   if (!(await b.SHARED_CONTROL.purge(id))) return false;
   await Promise.all([
     b.BROKER_REGISTRY.delete(registryKey(id)),
@@ -439,8 +495,30 @@ export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
     db.prepare("DELETE FROM hosts WHERE install_id=?").bind(id),
     db
       .prepare(`UPDATE installs SET state='deleted',owner_email=?,vars=NULL,broker_kid=NULL,
-      updated_at=? WHERE id=? AND topology='shared'`)
+      d1_id=NULL,kv_id=NULL,updated_at=? WHERE id=? AND topology='shared'`)
       .bind(PURGED_EMAIL, ctx.io.now(), id),
   ]);
+  return true;
+}
+
+// A promoted tenant still owns its old shared objects. Keep the sealed
+// config until every cold object has woken and acknowledged erasure.
+export async function purgeRetainedShared(ctx: OpsCtx, id: string) {
+  const db = ctx.env.PLATFORM_DB;
+  if (
+    !(await db
+      .prepare("SELECT 1 FROM shared_workspaces WHERE install_id=?")
+      .bind(id)
+      .first())
+  )
+    return true;
+  if (!ctx.env.SHARED_CONTROL) throw unavailable();
+  if (!(await ctx.env.SHARED_CONTROL.purge(id))) return false;
+  await db
+    .prepare(
+      "DELETE FROM shared_workspaces WHERE install_id=? AND EXISTS(SELECT 1 FROM installs WHERE id=? AND topology='dedicated')",
+    )
+    .bind(id, id)
+    .run();
   return true;
 }

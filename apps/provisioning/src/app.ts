@@ -34,6 +34,10 @@ import { BETA_PATH_RE, betaApi } from "./routes/beta.js";
 import { BUSINESS_PATH_RE, businessApi } from "./routes/business.js";
 import { CLAIM_FREE_PATH, freeClaim } from "./routes/claim-free.js";
 import { bodyKeys, invokeRoute } from "./routes/invoke.js";
+import {
+  MIGRATE_TOPOLOGY_PATH_RE,
+  migrateTopology,
+} from "./routes/migrate-topology.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
 import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
@@ -222,9 +226,17 @@ async function route(
     );
 
   const tierPath = host === "admin" ? SET_TIER_PATH_RE.exec(path) : null;
-  if (tierPath) {
+  const topologyPath =
+    host === "admin" ? MIGRATE_TOPOLOGY_PATH_RE.exec(path) : null;
+  if (tierPath || topologyPath) {
     if (req.method !== "POST") return methodNotAllowed("POST");
-    return setTierRoute(req, env, clientIp(req), tierPath[1]);
+    return operatorRoute(
+      req,
+      env,
+      clientIp(req),
+      tierPath?.[1] ?? topologyPath?.[1],
+      !!topologyPath,
+    );
   }
 
   const m = matchRoute(host, req.method, path);
@@ -396,17 +408,31 @@ async function referralRoute(
  * setTier admits an admin session only on this surface (bearers never
  * authenticate on the admin host).
  */
-async function setTierRoute(
+async function operatorRoute(
   req: Request,
   env: Env,
   ip: string,
   installId: string | undefined,
+  migration: boolean,
 ): Promise<Response> {
   const p = await authenticate(req, env, "admin");
   if (isRefusal(p)) return refuse(env, "auth", p.code, req);
   const c = checkCsrf(req, env, p);
   if (c) return refuse(env, "csrf", c.code, req);
   return guard(async () => {
+    if (migration) {
+      const r = await migrateTopology(
+        env,
+        p,
+        installId,
+        () => readJsonBody(req),
+        { kind: "http", client: { ip, host: new URL(req.url).hostname } },
+      );
+      return Response.json(r.body, {
+        status: r.status,
+        headers: { "cache-control": "no-store", ...r.headers },
+      });
+    }
     const rl = await limit(env, "write", p.rateKey);
     if (rl) throw new ApiError(rl.code);
     const r = await setTier(env, p, installId, await readJsonBody(req), {

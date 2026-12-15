@@ -403,12 +403,14 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       "allow_signup",
       "remove_allowed",
       "resend_beta_email",
+      "migrate_install_topology",
       "set_install_tier",
       "set_install_domain_codes",
     ]);
     for (const t of tools.filter(
       (x) =>
         x.name !== "set_install_domain_codes" &&
+        x.name !== "migrate_install_topology" &&
         x.name !== "set_install_tier" &&
         !x.name.match(/waitlist|allow|beta_|business_requests/),
     )) {

@@ -15,6 +15,12 @@ import {
   names,
   type Env as OaEnv,
 } from "@oa/provision/names";
+import type {
+  DoKind,
+  DoSnapshot,
+  DoTenant,
+  DoTransfer,
+} from "@oa/provision/shared";
 import {
   configOf,
   lookupTenant,
@@ -98,12 +104,18 @@ export interface Env
     Partial<LoginGateEnv> {
   DISPATCHER: DispatchNamespace;
   TENANT_CONFIG?: TenantLookup;
-  SHARED_TASKS?: {
+  SHARED_TASKS?: DoTransfer & {
     run(
       props: { TENANT: TenantConfig },
       cron: string,
       now: number,
     ): Promise<void>;
+    exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
+    importSnapshot?(
+      id: string,
+      stream: ReadableStream<Uint8Array>,
+    ): Promise<void>;
+    verifySnapshot?(id: string): Promise<import("@oa/provision").Verification>;
     version(): Promise<string>;
     cutSessions(id: string): Promise<void>;
     purge(id: string): Promise<boolean>;
@@ -202,7 +214,7 @@ const PAGE_SQL_UNSUSPENDED = `SELECT id FROM installs WHERE topology = 'dedicate
 // (provision holds one through upgrade, rollback and delete). Its app_host
 // is the billing gate's appHost (the installs row, never a request).
 const RECHECK_SQL =
-  "SELECT 1 AS ok, app_host FROM installs WHERE id = ?1 AND topology = 'dedicated' AND state = 'active' AND (lease_until IS NULL OR lease_until <= ?2)";
+  "SELECT 1 AS ok, app_host FROM installs WHERE id = ?1 AND topology = 'dedicated' AND state = 'active' AND (lease_until IS NULL OR lease_until <= ?2) AND NOT EXISTS (SELECT 1 FROM jobs WHERE install_id=installs.id AND kind='update' AND status='running' AND json_extract(args,'$.action')='migrate_to_shared')";
 const RECHECK_SQL_UNSUSPENDED = `${RECHECK_SQL} AND ${NOT_SUSPENDED}`;
 
 /**
@@ -854,9 +866,58 @@ function sharedRun(
   return tasks(env).run({ ...props, TENANT: configOf(tenant, id) }, cron, now);
 }
 
+// Only the paused source of a running topology job may transfer data.
+async function migrationTasks(
+  env: Env,
+  id: string,
+  source: "dedicated" | "shared" | null,
+) {
+  if (
+    !workspaceId(id) ||
+    !(await env.PLATFORM_DB.prepare(`SELECT 1 FROM installs i JOIN install_status s ON s.install_id=i.id
+    JOIN jobs j ON j.id=s.active_job_id WHERE i.id=? AND i.topology=coalesce(?,i.topology) AND s.state='active' AND i.state='active'
+    AND i.test_hooks=0 AND s.serving_mode='paused' AND j.kind='update' AND j.status='running'
+    AND json_extract(j.args,'$.action')=CASE i.topology WHEN 'shared' THEN 'migrate_to_dedicated' ELSE 'migrate_to_shared' END`)
+      .bind(id, source)
+      .first())
+  )
+    throw new Error("Invalid migration state");
+  return tasks(env);
+}
+
 // Only the provisioner binds this entrypoint. Lifecycle jobs require broker
 // gates even while the normal config endpoint refuses suspended workspaces.
 export class SharedControl extends WorkerEntrypoint<Env> {
+  async exportDo(tenant: DoTenant, kind: DoKind, name: string) {
+    const t = await migrationTasks(this.env, tenant.installId, "shared");
+    if (!t.exportDo) throw new Error("DO export unavailable");
+    return t.exportDo(tenant, kind, name);
+  }
+  async importDo(
+    tenant: DoTenant,
+    kind: DoKind,
+    name: string,
+    payload: DoSnapshot,
+  ) {
+    const t = await migrationTasks(this.env, tenant.installId, "dedicated");
+    if (!t.importDo) throw new Error("DO import unavailable");
+    return t.importDo(tenant, kind, name, payload);
+  }
+  async exportSnapshot(id: string) {
+    const t = await migrationTasks(this.env, id, "shared");
+    if (!t.exportSnapshot) throw new Error("Snapshot unavailable");
+    return t.exportSnapshot(id);
+  }
+  async importSnapshot(id: string, stream: ReadableStream<Uint8Array>) {
+    const t = await migrationTasks(this.env, id, "dedicated");
+    if (!t.importSnapshot) throw new Error("Snapshot unavailable");
+    await t.importSnapshot(id, stream);
+  }
+  async verifySnapshot(id: string) {
+    const t = await migrationTasks(this.env, id, null);
+    if (!t.verifySnapshot) throw new Error("Snapshot unavailable");
+    return t.verifySnapshot(id);
+  }
   version() {
     return tasks(this.env).version();
   }
@@ -879,7 +940,9 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     if (
       !workspaceId(id) ||
       !(await this.env.PLATFORM_DB.prepare(
-        "SELECT 1 FROM installs WHERE id=? AND topology='shared' AND state='deleting'",
+        `SELECT 1 FROM installs i JOIN install_lifecycle l ON l.install_id=i.id
+         WHERE i.id=? AND (i.state IN ('deleting','deleted') OR (l.deleted_at IS NOT NULL AND
+         EXISTS (SELECT 1 FROM jobs j WHERE j.install_id=i.id AND j.kind='purge' AND j.status='running')))`,
       )
         .bind(id)
         .first())

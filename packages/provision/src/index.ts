@@ -4,6 +4,7 @@ export * from "./cf.js";
 export * from "./direct-fetch.js";
 export * from "./gate.js";
 export * from "./metadata.js";
+export * from "./migrate.js";
 export * from "./names.js";
 export * from "./owner-vars.js";
 export * from "./platform.js";

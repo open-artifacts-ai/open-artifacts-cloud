@@ -337,7 +337,12 @@ export function dedicatedConfig(src: string, env: Env) {
     }
     stage.services = stage.services.filter(
       (s: { binding: string }) =>
-        !s.binding.startsWith("SHARED_") && s.binding !== "TENANT_CONFIG",
+        // Both edge workers fence stale dedicated routes even before bootstrap.
+        !s.binding.startsWith("SHARED_") &&
+        (s.binding !== "TENANT_CONFIG" ||
+          !stage.services.some(
+            (b: { binding: string }) => b.binding === "SHARED_TASKS",
+          )),
     );
   }
   return config;
