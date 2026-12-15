@@ -112,7 +112,6 @@ export async function transferObjects(
           kind === "bus_hub" ? `bus:${r.id}` : String(r.id),
         ]);
         if (checksum(rows) !== expected) throw refused("DO inventory changed");
-        let count = 0;
         let next = 0;
         let hasFailed = false;
         let firstError: unknown;
@@ -121,6 +120,7 @@ export async function transferObjects(
           const data = forward
             ? await dedicated(ctx, script, kind, name)
             : await control.exportDo?.(tenant, kind, name);
+          if (hasFailed) return 0;
           if (
             !data ||
             data.kind !== kind ||
@@ -144,28 +144,30 @@ export async function transferObjects(
             throw refused("DO checksum mismatch");
           return 1;
         };
-        await Promise.all(
+        const counts = await Promise.all(
           Array.from(
             { length: Math.min(concurrency, rows.length) },
             async () => {
+              let workerCount = 0;
               while (!hasFailed) {
                 const row = rows[next++];
-                if (!row) return;
+                if (!row) return workerCount;
                 try {
-                  count += await copyOne(row[1]);
+                  workerCount += await copyOne(row[1]);
                 } catch (err) {
                   if (!hasFailed) {
                     hasFailed = true;
                     firstError = err;
                   }
-                  return;
+                  return workerCount;
                 }
               }
+              return workerCount;
             },
           ),
         );
         if (hasFailed) throw firstError;
-        return count;
+        return counts.reduce((sum, n) => sum + n, 0);
       });
     }
   }

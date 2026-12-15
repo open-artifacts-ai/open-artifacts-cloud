@@ -475,7 +475,7 @@ it("retries the status check after a lost commit reply and publishes the committ
 });
 
 it("transfers DOs within a page with bounded concurrency and stops scheduling on failure", async () => {
-  const { id, run, db, dedicated, shared, transfer, hosts } = await setup();
+  const { w, id, run, db, dedicated, shared, transfer, hosts } = await setup();
   const user = db?.prepare("select id from users limit 1").get()?.id as string;
   for (let i = 0; i < 12; i++) {
     const artId = `c${String(i).padStart(2, "0")}`;
@@ -515,6 +515,12 @@ it("transfers DOs within a page with bounded concurrency and stops scheduling on
   await migratePromise;
   expect(maxInFlight).toBe(6);
   expect(shared.size).toBe(12);
+  const doneAudit = w.db
+    .prepare(
+      "SELECT detail FROM hosted_audit WHERE install_id=? AND action='job.done' ORDER BY id DESC LIMIT 1",
+    )
+    .get(id) as { detail: string } | undefined;
+  expect(JSON.parse(doneAudit?.detail ?? "{}").doCopied).toBe(12);
 
   // Move back to dedicated, then fail on migrate_to_shared and verify fail-fast
   transfer.mockImplementation(origTransfer);
@@ -538,11 +544,21 @@ it("transfers DOs within a page with bounded concurrency and stops scheduling on
     }
     return await origTransfer(url, init);
   });
+  let failSettled = false;
   const failPromise = run("migrate_to_shared");
+  failPromise.then(
+    () => {
+      failSettled = true;
+    },
+    () => {
+      failSettled = true;
+    },
+  );
   await failBatchReady;
   failGate();
   // Drain microtasks so worker 1 reaches catch and sets hasFailed before releasing workers 2..6
-  for (let t = 0; t < 4; t++) await Promise.resolve();
+  for (let t = 0; t < 20; t++) await Promise.resolve();
+  expect(failSettled).toBe(false);
   for (const release of failGates) release();
   await expect(failPromise).rejects.toThrow();
   expect(started).toBe(6);
