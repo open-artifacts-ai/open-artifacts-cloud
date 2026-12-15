@@ -50,7 +50,7 @@ describe("deploy-hosted-platform.sh", () => {
             bindings.push({
               name: "SHARED_NEW_SIGNUPS",
               type: "plain_text",
-              text: env === "prod" ? "0" : "1",
+              text: env === "prod" ? "admin" : "1",
             });
           if (app === "provisioner") {
             if (env === "prod")

@@ -207,7 +207,9 @@ describe("wrangler.jsonc", () => {
             ? "{{SIGNUPS_ENABLED_PROD}}"
             : "{{SIGNUPS_ENABLED_STAGING}}",
         );
-        expect(e.vars.SHARED_NEW_SIGNUPS).toBe(env === "staging" ? "1" : "0");
+        expect(e.vars.SHARED_NEW_SIGNUPS).toBe(
+          env === "staging" ? "1" : "admin",
+        );
         expect(e.vars.SELF_SERVE_TIER).toBe("trial");
         // The provisioner's placeholder, one deploy value for both (9A.5).
         expect(e.vars.SIGNUP_DAILY_CAP).toBe(
