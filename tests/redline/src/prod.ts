@@ -3,6 +3,7 @@ import {
   type Cf,
   CfError,
   cfClient,
+  ENV_PREFIX,
   isInstallId,
   NAMESPACES,
   names,
@@ -63,6 +64,7 @@ const FLOOR_MAX_BYTES = 16 * 1024 * 1024;
 const HOOK_NAMES = ["TEST_HOOK_KEY", "TEST_HOOKS"];
 /** Staging-only names (open-artifacts#2641: DOCS_PREVIEW opens doc creation). */
 const STAGING_ONLY_NAMES = ["DOCS_PREVIEW"];
+const SHARED_APP_SCRIPT = `${ENV_PREFIX.prod}shared-app`;
 const MAX_KEYS = 200_000;
 
 /**
@@ -623,23 +625,28 @@ type Get = (
   fail: { code: ProdCleanCode; installId?: string },
 ) => Promise<Record<string, unknown>>;
 
+type ScriptTarget = { kind: "namespace"; ns: string } | { kind: "account" };
+
 async function checkScript(
   get: Get,
   accountId: string,
   token: string,
-  ns: string,
+  target: ScriptTarget,
   script: string,
-  id: string,
+  label: string,
   secretNames: string[],
+  installId?: string,
 ): Promise<void> {
   const dirty = (msg: string) =>
-    new ProdDirty("install_dirty", `prodClean ${id}: ${msg}`, id);
-  const set = await get(
-    `${API}/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(ns)}/scripts/${encodeURIComponent(script)}/settings`,
-    token,
-    `${id} settings`,
-    { code: "unreachable", installId: id },
-  );
+    new ProdDirty("install_dirty", `prodClean ${label}: ${msg}`, installId);
+  const base =
+    target.kind === "account"
+      ? `${API}/accounts/${accountId}/workers/scripts/${encodeURIComponent(script)}`
+      : `${API}/accounts/${accountId}/workers/dispatch/namespaces/${encodeURIComponent(target.ns)}/scripts/${encodeURIComponent(script)}`;
+  const set = await get(`${base}/settings`, token, `${label} settings`, {
+    code: "unreachable",
+    ...(installId !== undefined ? { installId } : {}),
+  });
   const bindings = (
     set.result as { bindings?: { name?: unknown }[] } | undefined
   )?.bindings;
@@ -814,6 +821,25 @@ async function scan(
     fetch: f,
   });
   const ns = NAMESPACES.prod;
+  let sharedAppChecked: Promise<void> | undefined;
+  const checkSharedApp = () => {
+    sharedAppChecked ??= (async () => {
+      const sharedSecrets = await scripts.secretList(
+        { kind: "account" },
+        SHARED_APP_SCRIPT,
+      );
+      await checkScript(
+        get,
+        p.accountId,
+        s.scriptsToken,
+        { kind: "account" },
+        SHARED_APP_SCRIPT,
+        SHARED_APP_SCRIPT,
+        sharedSecrets,
+      );
+    })();
+    return sharedAppChecked;
+  };
   const checkInstall = async (r: (typeof rows)[number]): Promise<void> => {
     const id = r.id;
     if (!isInstallId(id))
@@ -832,24 +858,44 @@ async function scan(
     // script has nothing to run. A hostless row (a signup before its installs
     // row; the schema gives it mode null) has no route either: never fetch
     // https://null/healthz, but check its script all the same.
+    // Shared-topology installs run on oa-p-shared-app and have no per-install
+    // WfP dispatch script: when a serving install's dispatch script 404s,
+    // verify its live /healthz matches installId (a missing dedicated script
+    // answers 503 and fails unreachable) and audit oa-p-shared-app once.
     const appHost = r.appHost;
     const serving = r.mode === "serving" && appHost !== null;
     const secretNames = await scripts
       .secretList({ kind: "namespace", ns }, script)
       .catch((e: unknown) => {
-        if (!serving && e instanceof CfError && e.status === 404) return null;
+        if (e instanceof CfError && e.status === 404) return null;
         throw e;
       });
-    if (secretNames === null) return;
+    if (secretNames === null) {
+      if (!serving) return;
+      await checkSharedApp();
+      const h = await get(
+        `https://${appHost}/healthz`,
+        null,
+        `${id} /healthz`,
+        {
+          code: "unreachable",
+          installId: id,
+        },
+      );
+      if (h.testHooks === true) throw dirty("/healthz testHooks is true");
+      if (h.installId !== id) throw dirty("/healthz installId differs");
+      return;
+    }
     if (!serving) {
       await checkScript(
         get,
         p.accountId,
         s.scriptsToken,
-        ns,
+        { kind: "namespace", ns },
         script,
         id,
         secretNames,
+        id,
       );
       return;
     }
@@ -863,10 +909,11 @@ async function scan(
       get,
       p.accountId,
       s.scriptsToken,
-      ns,
+      { kind: "namespace", ns },
       script,
       id,
       secretNames,
+      id,
     );
   };
   await forEachLimit(rows, PROD_CLEAN_CONCURRENCY, checkInstall, isDirty);
