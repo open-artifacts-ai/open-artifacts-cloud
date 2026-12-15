@@ -88,7 +88,7 @@ export async function checkDedicated(
   service: TenantLookup | undefined,
   id: string,
 ) {
-  if (!service) return;
+  if (!service) throw new Error("Dedicated workspace unavailable");
   if (
     !workspaceId(id) ||
     !(
@@ -98,4 +98,25 @@ export async function checkDedicated(
     ).ok
   )
     throw new Error("Dedicated workspace unavailable");
+}
+
+// Private migration RPCs. The payload is opaque outside the platform and
+// travels directly between endpoints, never through Workflow checkpoints.
+export type DoKind = "artifact_runtime" | "bus_hub" | "doc_room";
+export type DoSnapshot = {
+  kind: DoKind;
+  empty: boolean;
+  tables: unknown;
+  kv?: unknown;
+  sha256: string;
+};
+export type DoTenant = Pick<TenantConfig, "installId">;
+export interface DoTransfer {
+  exportDo?(tenant: DoTenant, kind: DoKind, name: string): Promise<DoSnapshot>;
+  importDo?(
+    tenant: DoTenant,
+    kind: DoKind,
+    name: string,
+    payload: DoSnapshot,
+  ): Promise<{ sha256: string }>;
 }

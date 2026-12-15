@@ -88,7 +88,7 @@ import {
   type StatusRow,
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
-import { purgeShared, setSharedMode } from "./shared.js";
+import { purgeRetainedShared, purgeShared, setSharedMode } from "./shared.js";
 import {
   argsOf,
   doneAuditStatement,
@@ -126,6 +126,7 @@ const KINDS: readonly ManageKind[] = [
 /** The rechecked job: its kind, install and args (never an email). */
 export type ManageJob = {
   shared?: true;
+  retainedShared?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   jobId: string;
   kind: ManageKind;
@@ -474,7 +475,7 @@ async function operate(
       });
       break;
     case "purge":
-      if (job.shared) {
+      if (job.shared || job.retainedShared) {
         // Checkpoint each bounded page. A large workspace must not consume
         // the transient retry budget just because it has more data.
         for (let page = 0; ; page++) {
@@ -484,7 +485,10 @@ async function operate(
             jobId,
             `shared_purge_${page}`,
             PURGE_STEP,
-            () => purgeShared(ctx, job.installId, job.skipDirectoryRevoke),
+            () =>
+              job.shared
+                ? purgeShared(ctx, job.installId, job.skipDirectoryRevoke)
+                : purgeRetainedShared(ctx, job.installId),
             page === 0 ? "unroute" : "teardown",
           );
           if (finished) break;
@@ -551,25 +555,59 @@ async function operate(
       if (job.migration) {
         run.migration = true;
         const move = { installId: job.installId, jobId, ...job.migration };
+        // A recovery outage must not settle the job and release the lock
+        // while hosts are inconsistent. Each retry group is checkpointed.
+        const recover = async (
+          name: string,
+          work: () => Promise<boolean | void>,
+        ) => {
+          for (let round = 0; ; round++) {
+            try {
+              return await step.do(
+                round ? `${name}_${round}` : name,
+                LEASED_STEP,
+                async () => {
+                  try {
+                    return (await work()) === true;
+                  } catch {
+                    throw new Error("Migration recovery unavailable");
+                  }
+                },
+              );
+            } catch {
+              console.warn("Migration recovery retry", jobId, name, round);
+            }
+          }
+        };
+        let drainStarted = false;
         try {
-          await jobStep(
-            ctx,
-            step,
-            jobId,
-            move.kind,
-            { ...MANAGE_UPLOAD_STEP, retries: { limit: 0, delay: "1 second" } },
-            () => migrate(ctx, move),
-            "redeploy",
-          );
+          await migrate(ctx, move, undefined, (name, work) => {
+            if (name === "drain") drainStarted = true;
+            return jobStep(
+              ctx,
+              step,
+              jobId,
+              name,
+              {
+                ...MANAGE_UPLOAD_STEP,
+                retries: { limit: 0, delay: "1 second" },
+              },
+              work,
+              "redeploy",
+            );
+          });
         } catch (error) {
-          await step.do("restore_source", LEASED_STEP, () =>
-            restoreSource(ctx, move),
+          const committed = await recover(
+            "cutover_status",
+            async () => (await readJob(ctx, jobId))?.status === "done",
           );
-          if ((await readJob(ctx, jobId))?.status !== "done") throw error;
+          if (!committed) {
+            if (drainStarted)
+              await recover("restore_source", () => restoreSource(ctx, move));
+            throw error;
+          }
         }
-        await step.do("publish_topology", LEASED_STEP, () =>
-          publishMigration(ctx, move),
-        );
+        await recover("publish_topology", () => publishMigration(ctx, move));
         return;
       }
       if (job.login)
@@ -954,6 +992,16 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     suspended: st.suspended_at !== null,
     args: {},
   };
+  if (
+    kind === "purge" &&
+    !out.shared &&
+    (await ctx.env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM shared_workspaces WHERE install_id=?",
+    )
+      .bind(out.installId)
+      .first())
+  )
+    out.retainedShared = true;
   const createdBy =
     job.actor_kind === "oidc" && st.signup_id
       ? ((

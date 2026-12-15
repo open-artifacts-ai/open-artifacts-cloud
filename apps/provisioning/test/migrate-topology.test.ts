@@ -1,14 +1,21 @@
 import { beforeEach, expect, it } from "vitest";
+import { csrfToken } from "../src/auth/csrf.js";
+import { createSession, SESSION_COOKIE } from "../src/auth/session.js";
 import { HOSTED_TOOLS } from "../src/hosted-tools.js";
+import worker from "../src/index.js";
 import type { Principal } from "../src/principal.js";
 import {
   MIGRATE_TOOL,
   migrateTopology,
 } from "../src/routes/migrate-topology.js";
 import {
+  ADMIN,
   ADMIN_P,
+  API,
+  ctx,
   db,
   fakeEnv,
+  limiter,
   OIDC_P,
   resetDb,
   seedInstall,
@@ -110,4 +117,56 @@ it("registers the hosted tool with strict input", () => {
     { raw: true },
   ])
     expect(tool?.input.safeParse({ ...input, ...invalid }).success).toBe(false);
+});
+
+it("enforces HTTP admin session and CSRF, then enqueues once", async () => {
+  const { env } = fakeEnv();
+  const { id, slug } = await seedInstall();
+  const { sid } = await createSession(
+    env,
+    { email: "me@example.com", sub: "123", authAt: Date.now() },
+    Date.now(),
+  );
+  const input = body(slug);
+  const send = (origin: string, token: string, method = "POST") =>
+    worker.fetch(
+      new Request(`${origin}/api/v1/installs/${id}/topology`, {
+        method,
+        headers: {
+          "cf-connecting-ip": "192.0.2.1",
+          "content-type": "application/json",
+          origin,
+          cookie: `${SESSION_COOKIE}=${sid}`,
+          "x-csrf-token": token,
+        },
+        body: method === "POST" ? JSON.stringify(input) : undefined,
+      }) as Parameters<typeof worker.fetch>[0],
+      env,
+      ctx(),
+    );
+  const token = await csrfToken(env, sid);
+  expect((await send(ADMIN, "bad")).status).toBe(403);
+  expect((await send(ADMIN, token, "GET")).status).toBe(405);
+  expect((await send(API, token)).status).toBe(404);
+  const res = await send(ADMIN, token);
+  expect(res.status).toBe(202);
+  expect(await res.json()).toMatchObject({
+    job: { kind: "update" },
+    install: { id },
+  });
+  expect((await send(ADMIN, token)).headers.get("oa-idempotent-replay")).toBe(
+    "1",
+  );
+});
+
+it("does not amplify rate-limited attempts into audit writes", async () => {
+  const { env } = fakeEnv({ RL_PV_WRITE: limiter(false) });
+  const { id, slug } = await seedInstall();
+  await expect(
+    migrateTopology(env, ADMIN_P, id, body(slug), {
+      kind: "http",
+      client: { ip: "192.0.2.1", host: "admin.test" },
+    }),
+  ).rejects.toThrow();
+  expect(await audit(id)).toHaveLength(0);
 });

@@ -7,7 +7,7 @@ export interface SharedEnv {
   HOSTS?: KVNamespace;
   BROKER_REGISTRY?: KVNamespace;
   DIRECTORY_REGISTRY?: KVNamespace;
-  SHARED_CONTROL?: {
+  SHARED_CONTROL?: import("@oa/provision/shared").DoTransfer & {
     exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
     importSnapshot?(
       id: string,
@@ -141,8 +141,13 @@ export async function workspace(
       l.serving_mode, l.suspended_at, l.deleted_at
     FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
     JOIN install_lifecycle l ON l.install_id=i.id
-    WHERE w.install_id=? AND i.topology='shared' AND i.state!='deleted'`)
-      .bind(id)
+    WHERE w.install_id=?1 AND ((i.topology='shared' AND i.state!='deleted') OR
+      (?2=1 AND i.topology='dedicated' AND EXISTS (
+        SELECT 1 FROM jobs j WHERE j.install_id=i.id AND j.status='running' AND (
+          (j.kind='update' AND json_extract(j.args,'$.action')='migrate_to_shared'
+            AND i.state='active' AND l.serving_mode='paused' AND l.deleted_at IS NULL AND l.suspended_at IS NULL)
+          OR (j.kind='purge' AND l.deleted_at IS NOT NULL)))))`)
+      .bind(id, access === "wake" ? 1 : 0)
       .first<{
         sealed: string;
         app_host: string;
@@ -202,7 +207,7 @@ export class TenantConfigService extends WorkerEntrypoint<OpsEnv> {
       const ok =
         await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM installs i JOIN install_lifecycle l ON i.id=l.install_id
         WHERE i.id=? AND i.topology='dedicated' AND i.state IN ('active','upgrading','creating')
-        AND l.serving_mode IS NOT 'paused' AND l.deleted_at IS NULL AND l.suspended_at IS NULL`)
+        AND (l.serving_mode='serving' OR l.serving_mode IS NULL) AND l.deleted_at IS NULL AND l.suspended_at IS NULL`)
           .bind(dedicated)
           .first();
       return new Response(null, { status: ok ? 204 : 503 });

@@ -96,6 +96,7 @@ export function makeEnv(over: Partial<Env> = {}): Env {
     GATEWAY_DB: raw.GATEWAY_DB,
     PLATFORM_DB: raw.PLATFORM_DB,
     GATEWAY_TOKEN_KEY: raw.GATEWAY_TOKEN_KEY,
+    TENANT_CONFIG: { fetch: async () => new Response(null, { status: 204 }) },
     DISPATCHER: fakeDispatcher(
       () => new Response("no dispatcher in this test", { status: 500 }),
     ).ns,

@@ -325,6 +325,7 @@ export interface WorkspaceObjects {
     etag: string,
   ): Promise<void>;
   remove(bucket: string, key: string): Promise<void>;
+  digest?(bucket: string, key: string, etag: string): Promise<string>;
 }
 export function workspaceObjects(o: {
   accountId: string;
@@ -333,6 +334,7 @@ export function workspaceObjects(o: {
   env: Env;
   id: string;
   target: "shared" | "dedicated";
+  sleep?: (ms: number) => Promise<void>;
 }): WorkspaceObjects {
   if (
     !/^[a-f0-9]{32}$/.test(o.accountId) ||
@@ -362,35 +364,75 @@ export function workspaceObjects(o: {
     url: string,
     headers: Record<string, string> = {},
   ) {
-    const signed = await new AwsV4Signer({
-      method,
-      url: r2S3Origin(o.accountId) + url,
-      headers,
-      service: "s3",
-      region: "auto",
-      ...o.credentials,
-    }).sign();
-    const res = await o.fetch(signed.url.toString(), {
-      method,
-      headers: signed.headers,
-      redirect: "error",
-    });
-    const body = await res.text();
-    if (!res.ok || /<Error[ >]/.test(body))
-      throw new CfError(method, "workspace R2", res.status, s3Code(body));
-    return body;
+    let last = new CfError(method, "workspace R2", 0, "network");
+    for (let i = 0; i < TRIES; i++) {
+      if (i) await (o.sleep ?? retryBackoff)(500 * 2 ** (i - 1));
+      try {
+        const signed = await new AwsV4Signer({
+          method,
+          url: r2S3Origin(o.accountId) + url,
+          headers,
+          service: "s3",
+          region: "auto",
+          ...o.credentials,
+        }).sign();
+        const res = await o.fetch(signed.url.toString(), {
+          method,
+          headers: signed.headers,
+          redirect: "error",
+        });
+        if (res.ok && method === "GET" && headers["if-match"]) {
+          if (!res.body) throw new Error("Missing object");
+          const h = createHash("sha256");
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return h.digest("hex");
+            h.update(value);
+          }
+        }
+        const body = await res.text();
+        if (res.ok && !/<Error[ >]/.test(body)) return body;
+        last = new CfError(method, "workspace R2", res.status, s3Code(body));
+        if (res.status !== 429 && res.status < 500) throw last;
+      } catch (err) {
+        if (err instanceof CfError) throw err;
+        last = new CfError(method, "workspace R2", 0, "network");
+      }
+    }
+    throw last;
   }
   const field = (xml: string, name: string) => {
     const value = new RegExp(`<${name}>([^<]*)</${name}>`).exec(xml)?.[1];
     if (value === undefined) throw new Error("Invalid R2 list");
-    return value.replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+    const entities: Record<string, string> = {
+      quot: '"',
+      amp: "&",
+      lt: "<",
+      gt: ">",
+      apos: "'",
+    };
+    return value.replace(
+      /&(quot|amp|lt|gt|apos|#(?:x[0-9a-fA-F]+|[0-9]+));/g,
+      (_, code: string) =>
+        entities[code] ??
+        String.fromCodePoint(
+          code.startsWith("#x")
+            ? Number.parseInt(code.slice(2), 16)
+            : Number(code.slice(1)),
+        ),
+    );
   };
   return {
+    digest(bucket, key, etag) {
+      return request("GET", path(bucket, key), { "if-match": `"${etag}"` });
+    },
     async list(bucket, p, cursor) {
       if (prefix(bucket) !== p) throw new Error("Invalid migration prefix");
       const q = new URLSearchParams({
         "list-type": "2",
         "encoding-type": "url",
+        "max-keys": "200",
         prefix: p,
       });
       if (cursor) q.set("continuation-token", cursor);

@@ -9,9 +9,9 @@
 //      apps/mcp-gateway/src (tests and docs aside).
 //   3. `.fetch` on a namespace stub (`<ns>.get(script, ...).fetch(...)`, or on
 //      a variable assigned from such a `.get`) is called only in
-//      apps/dispatch/src, apps/mcp-gateway/src and the one allow-listed
-//      provisioner path, packages/provision/src/direct-fetch.ts, which calls
-//      `.get(script)` with no second argument, so it can pass no props.
+//      apps/dispatch/src, apps/mcp-gateway/src and two provisioner paths.
+//      direct-fetch.ts receives no props. The migration path has exactly
+//      the static MIGRATION flag and takes no caller-controlled props.
 //      A namespace receiver is any expression whose text contains DISPATCH
 //      (case-insensitive: DISPATCHER, dispatcher, dispatchNamespace) or a
 //      wrangler `dispatch_namespaces` binding name.
@@ -31,6 +31,7 @@ const NAMESPACE_APPS = [
 const FETCH_APPS = ["apps/dispatch", "apps/mcp-gateway"];
 // The provisioner reaches an install through directFetch (design v7 5.2 f):
 // `dispatcher.get(script).fetch(req)`, no props, host-checked.
+const MIGRATION_PATH = "apps/provisioner/src/migration-objects.ts";
 const FETCH_ALLOW = ["packages/provision/src/direct-fetch.ts"];
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -106,7 +107,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
     expect(hits).toEqual([]);
   });
 
-  it("only dispatch, mcp-gateway and the allow-listed directFetch call .fetch on a namespace stub", () => {
+  it("only dispatch, mcp-gateway and constrained provisioner paths call .fetch on a namespace stub", () => {
     // The binding names the wranglers give their namespaces.
     const bindings = new Set<string>(["DISPATCHER"]);
     for (const f of wranglers()) {
@@ -121,6 +122,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
       /dispatch/i.test(t) || [...bindings].some((b) => t.includes(b));
     const bad: string[] = [];
     const allowedGets: string[] = [];
+    const migrationGets: string[] = [];
     for (const f of sources()) {
       const allowed =
         FETCH_APPS.some((a) => f.startsWith(`${a}/src/`)) ||
@@ -155,8 +157,11 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
           ts.isIdentifier(n.name) &&
           n.initializer &&
           isStubGet(n.initializer)
-        )
+        ) {
           stubVars.add(n.name.text);
+        }
+        if (f === MIGRATION_PATH && ts.isCallExpression(n) && isStubGet(n))
+          migrationGets.push(n.getText(sf).replace(/\s/g, ""));
         ts.forEachChild(n, collect);
       };
       collect(sf);
@@ -170,7 +175,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
           const onStub =
             isStubGet(recv) ||
             (ts.isIdentifier(recv) && stubVars.has(recv.text));
-          if (onStub && !allowed) bad.push(f);
+          if (onStub && !allowed && f !== MIGRATION_PATH) bad.push(f);
           if (onStub && FETCH_ALLOW.includes(f) && isStubGet(recv))
             allowedGets.push(`${f}:${recv.arguments.length}`);
         }
@@ -179,6 +184,9 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
       visit(sf);
     }
     expect(bad).toEqual([]);
+    expect(migrationGets).toEqual([
+      "ctx.env.DISPATCHER.get(script,{props:{MIGRATION:true}})",
+    ]);
     // The allow-listed path passes the script name only: no props.
     expect(allowedGets).toEqual(["packages/provision/src/direct-fetch.ts:1"]);
   });

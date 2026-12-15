@@ -137,7 +137,10 @@ function database(cf: Db, accountId: string, id: string) {
     },
     async batch(statements: { sql: string; params?: unknown[] }[]) {
       if (statements.length)
-        checked(await cf.d1Batch(id, statements), statements.length);
+        checked(
+          await cf.d1Batch(id, statements, { once: true }),
+          statements.length,
+        );
     },
   };
 }
@@ -220,8 +223,8 @@ export async function d1ExportSnapshot(
 function bind(cell: Cell, params: unknown[]) {
   const bytes = binary(cell);
   if (bytes) {
-    params.push(Array.from(bytes));
-    return "?";
+    params.push(Buffer.from(bytes).toString("hex"));
+    return "unhex(?)";
   }
   if (cell !== null && typeof cell === "object") {
     if (
@@ -320,13 +323,21 @@ export function checkObjectKey(key: string) {
   )
     throw new Error("Invalid workspace object key");
 }
+export type MigrationStep = <T>(
+  name: string,
+  work: () => Promise<T>,
+) => Promise<T>;
 export async function copyR2BetweenDedicatedAndShared(
-  store: WorkspaceObjects,
+  store: WorkspaceObjects | (() => Promise<WorkspaceObjects>),
   env: Env,
   id: string,
   target: Topology,
   online = false,
+  run: MigrationStep = (_, work) => work(),
 ) {
+  const client = async () => (typeof store === "function" ? store() : store);
+  const phase = online ? "online" : "delta";
+  let pageNumber = 0;
   if (
     !workspaceId(id) ||
     !["prod", "staging"].includes(env) ||
@@ -344,7 +355,10 @@ export async function copyR2BetweenDedicatedAndShared(
     const map = new Map<string, { size: number; etag: string }>();
     let cursor: string | undefined;
     do {
-      const page = await store.list(bucket, prefix, cursor);
+      const page: Awaited<ReturnType<WorkspaceObjects["list"]>> = await run(
+        `r2_${phase}_list_${pageNumber++}`,
+        async () => (await client()).list(bucket, prefix, cursor),
+      );
       for (const { key, size, etag } of page.objects) {
         if (
           !key.startsWith(prefix) ||
@@ -368,30 +382,81 @@ export async function copyR2BetweenDedicatedAndShared(
     sha([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   const source = await list(src);
   const dest = await list(dst);
-  let copied = 0,
-    totalBytes = 0;
+  // Keep the plan deterministic across Workflow replays. Only the list
+  // pages and counters cross checkpoints, never credentials or file bodies.
+  type Op = { key: string; action: "copy" | "remove" | "compare" };
+  const pending: Op[] = [];
+  let totalBytes = 0;
+  let copied = 0;
   for (const [key, obj] of source) {
     totalBytes += obj.size;
     const old = dest.get(key);
     if (old?.size === obj.size && old.etag === obj.etag) continue;
-    await store.copy(
-      src.bucket,
-      src.prefix + key,
-      dst.bucket,
-      dst.prefix + key,
-      obj.etag,
-    );
+    pending.push({ key, action: "copy" });
     copied++;
   }
+  if (!online)
+    for (const key of dest.keys())
+      if (!source.has(key)) pending.push({ key, action: "remove" });
+  const batches = async (label: string, ops: Op[], after?: typeof dest) => {
+    for (let i = 0; i < ops.length; i += 50) {
+      const chunk = ops.slice(i, i + 50);
+      await run(`r2_${phase}_${label}_${i / 50}`, async () => {
+        const api = await client();
+        for (const { key, action } of chunk) {
+          if (action === "remove") {
+            await api.remove(dst.bucket, dst.prefix + key);
+            continue;
+          }
+          const obj = source.get(key);
+          if (!obj) throw new Error("Missing source");
+          if (action === "copy") {
+            await api.copy(
+              src.bucket,
+              src.prefix + key,
+              dst.bucket,
+              dst.prefix + key,
+              obj.etag,
+            );
+          } else {
+            const replacement = after?.get(key);
+            if (
+              !api.digest ||
+              !replacement ||
+              (await api.digest(src.bucket, src.prefix + key, obj.etag)) !==
+                (await api.digest(
+                  dst.bucket,
+                  dst.prefix + key,
+                  replacement.etag,
+                ))
+            )
+              throw new Error("Multipart R2 digest mismatch");
+          }
+        }
+        return chunk.length;
+      });
+    }
+  };
+  await batches("write", pending);
   const manifestSha256 = manifest(source);
   if (!online) {
-    for (const k of dest.keys())
-      if (!source.has(k)) await store.remove(dst.bucket, dst.prefix + k);
+    const after = await list(dst);
     if (
-      manifest(await list(src)) !== manifestSha256 ||
-      manifest(await list(dst)) !== manifestSha256
+      after.size !== source.size ||
+      manifest(await list(src)) !== manifestSha256
     )
       throw new Error("R2 manifest mismatch");
+    const verify: Op[] = [];
+    for (const [key, obj] of source) {
+      const other = after.get(key);
+      if (other?.size !== obj.size) throw new Error("R2 manifest mismatch");
+      if (other.etag === obj.etag) continue;
+      // CopyObject can normalize a multipart ETag. Compare both streams
+      // under If-Match rather than accepting a same-size replacement.
+      if (!/-[1-9]\d*$/.test(obj.etag)) throw new Error("R2 manifest mismatch");
+      verify.push({ key, action: "compare" });
+    }
+    await batches("verify", verify, after);
   }
   return {
     objectCount: source.size,

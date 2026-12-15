@@ -210,6 +210,10 @@ export async function publish(
       key,
       JSON.stringify(registryEntry({ ...entry, disabled: false })),
     ),
+  ]);
+  // During cutover every broker must recognize the committed identity
+  // before any edge route is opened.
+  await Promise.all([
     ...owned.results.map(async ({ host }) => {
       if (force || owned.wanted.has(host)) await put(b.HOSTS, host, value);
       else if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
@@ -491,8 +495,30 @@ export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
     db.prepare("DELETE FROM hosts WHERE install_id=?").bind(id),
     db
       .prepare(`UPDATE installs SET state='deleted',owner_email=?,vars=NULL,broker_kid=NULL,
-      updated_at=? WHERE id=? AND topology='shared'`)
+      d1_id=NULL,kv_id=NULL,updated_at=? WHERE id=? AND topology='shared'`)
       .bind(PURGED_EMAIL, ctx.io.now(), id),
   ]);
+  return true;
+}
+
+// A promoted tenant still owns its old shared objects. Keep the sealed
+// config until every cold object has woken and acknowledged erasure.
+export async function purgeRetainedShared(ctx: OpsCtx, id: string) {
+  const db = ctx.env.PLATFORM_DB;
+  if (
+    !(await db
+      .prepare("SELECT 1 FROM shared_workspaces WHERE install_id=?")
+      .bind(id)
+      .first())
+  )
+    return true;
+  if (!ctx.env.SHARED_CONTROL) throw unavailable();
+  if (!(await ctx.env.SHARED_CONTROL.purge(id))) return false;
+  await db
+    .prepare(
+      "DELETE FROM shared_workspaces WHERE install_id=? AND EXISTS(SELECT 1 FROM installs WHERE id=? AND topology='dedicated')",
+    )
+    .bind(id, id)
+    .run();
   return true;
 }

@@ -34,6 +34,8 @@ export async function migrateTopology(
   body: unknown,
   surface: Surface,
 ) {
+  const rl = await limit(env, "write", p.rateKey);
+  if (rl) throw new ApiError(rl.code);
   const installId =
     typeof id === "string" && INSTALL_ID_RE.test(id) ? id : undefined;
   try {
@@ -46,8 +48,6 @@ export async function migrateTopology(
       )
     )
       throw new ApiError("forbidden");
-    const rl = await limit(env, "write", p.rateKey);
-    if (rl) throw new ApiError(rl.code);
     if (!installId) throw new ApiError("not_found");
     const parsed = bodySchema.safeParse(
       typeof body === "function" ? await body() : body,

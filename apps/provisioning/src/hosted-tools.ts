@@ -198,7 +198,7 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
   {
     name: MIGRATE_TOOL,
     description:
-      "Migrate an active workspace to shared or dedicated hosting. Confirm the exact slug. Moving to shared ends browser sessions and requires explicit consent to reset an active Directory Sync connection.",
+      "Migrate an active workspace to shared or dedicated hosting. Confirm the exact slug. Moving to shared ends browser sessions, rotates the e-signing key and INSTALL_OPTOUT_KEY (existing k1:* share-email suppressions no longer match), and requires explicit consent to reset active Directory Sync.",
     input: MigrateTopologyInput,
     annotations: { ...WRITE, idempotentHint: true, destructiveHint: true },
     async run(env, principal, { id, ...body }, client) {

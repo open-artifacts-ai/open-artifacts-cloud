@@ -14,6 +14,7 @@ function fakes(value: string) {
   const env = {
     OA_ENV: "staging",
     HOSTS: { get: async (k: string) => (k === HOST ? value : null) },
+    TENANT_CONFIG: { fetch: async () => new Response(null, { status: 204 }) },
     DISPATCHER: {
       get: (name: string) => {
         scripts.push(name);
@@ -251,4 +252,11 @@ describe("copy", () => {
     for (const c of [PAUSED_COPY, CLOSED_COPY])
       expect(`${c.title}${c.body}`).not.toMatch(/[<>&"']/);
   });
+});
+
+it("refuses a stale dedicated route when tenant lookup is absent", async () => {
+  const { env, scripts } = fakes(A);
+  delete env.TENANT_CONFIG;
+  expect((await call(env, "/")).status).toBe(503);
+  expect(scripts).toEqual([]);
 });

@@ -3352,6 +3352,13 @@ export class WfpProvisioner {
       sent = meta;
       // keep_bindings keeps every secret, so a key the platform no longer has
       // is deleted here (open-artifacts#2479): absent there is absent here.
+      if (u.exists && u.m.sitekey === null) {
+        await this.hold();
+        if (
+          (await cf.secretList(target, u.script)).includes("TURNSTILE_SECRET")
+        )
+          await cf.secretDelete(target, u.script, "TURNSTILE_SECRET");
+      }
       if (u.exists && this.o.posthogKey === undefined) {
         await this.hold();
         if ((await cf.secretList(target, u.script)).includes(POSTHOG_KEY))
@@ -4082,7 +4089,16 @@ export class WfpProvisioner {
     await this.claim(row, ["active"], "active", k.kind);
     try {
       const want = hostsValue(id, mode);
-      for (const h of [row.app_host, row.content_host]) {
+      const sites = (this.storedVarsOrEmpty(row).SITE_HOSTS ?? "")
+        .split(",")
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean);
+      if (sites.length) {
+        const owned = await this.platform.ownedHosts(id);
+        if (sites.some((h) => !owned.has(h)))
+          throw new ProvisionRefused("Unowned site host", "slug_taken");
+      }
+      for (const h of new Set([row.app_host, row.content_host, ...sites])) {
         const cur = await this.cf.kvGet(this.hostsKv.id, h);
         // Always write: kvGet is a REST read and can be stale for up to 60 s,
         // so a stale value equal to `want` must not skip the PUT (P22, #1593).

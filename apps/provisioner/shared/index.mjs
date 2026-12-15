@@ -160,6 +160,24 @@ export class UserPresence extends tracked(
 ) {}
 export class StreamHub extends tracked(runtime.StreamHub, "STREAM_HUB") {}
 
+// Use the public DO migration RPCs directly on the same physical names
+// as namespace(). The cold-start config comes from WorkspaceWakeConfig.
+function migrationObject(env, tenant, kind, name) {
+  const id = check(tenant?.installId);
+  if (typeof name !== "string" || !name || name === "." || name === "..")
+    throw new Error("Invalid migration object");
+  const ns =
+    kind === "artifact_runtime"
+      ? env.ARTIFACT_RUNTIME
+      : kind === "bus_hub"
+        ? env.BUS_HUB
+        : kind === "doc_room"
+          ? env.DOC_ROOM
+          : null;
+  if (!ns) throw new Error("Invalid migration kind");
+  return ns.getByName(`${id}:${name}`);
+}
+
 // Bound only to the scheduler. No lifecycle operation is accessible to
 // dispatch, the MCP gateway or a tenant request.
 export class SharedTasks extends WorkerEntrypoint {
@@ -179,6 +197,23 @@ export class SharedTasks extends WorkerEntrypoint {
     )
       throw new Error("Invalid workspace task");
     await this.ctx.exports.SharedScheduled({ props }).maintain(cron, now);
+  }
+  exportDo(tenant, kind, name) {
+    return migrationObject(
+      this.env,
+      tenant,
+      kind,
+      name,
+    ).exportMigrationSnapshot();
+  }
+  importDo(tenant, kind, name, payload) {
+    if (payload?.kind !== kind) throw new Error("Invalid migration payload");
+    return migrationObject(
+      this.env,
+      tenant,
+      kind,
+      name,
+    ).importMigrationSnapshot(payload);
   }
   exportSnapshot(id) {
     return this.env.WORKSPACE_DB.getByName(check(id)).exportStream();

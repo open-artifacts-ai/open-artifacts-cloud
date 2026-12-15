@@ -577,7 +577,8 @@ export async function cancelJob(a: HandlerArgs): Promise<RouteResult> {
       db
         .prepare(
           `UPDATE jobs SET status = 'failed', error_code = 'canceled', error_message = 'canceled by an admin', finished_at = ?2, updated_at = ?2
-WHERE id = ?1 AND status IN ('queued', 'running')`,
+WHERE id = ?1 AND (status = 'queued' OR (status = 'running' AND NOT
+  (kind='update' AND coalesce(json_extract(args,'$.action'),'') IN ('migrate_to_shared','migrate_to_dedicated'))))`,
         )
         .bind(target.id, now),
     ],

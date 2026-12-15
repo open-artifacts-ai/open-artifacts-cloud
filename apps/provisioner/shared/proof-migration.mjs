@@ -103,7 +103,23 @@ export async function rehearse(c, id, target) {
   const io = {
     ...env,
     DISPATCHER: {
-      get: () => ({
+      get: (_, options) => ({
+        async fetch(url, init) {
+          if (!options?.props?.MIGRATION)
+            throw new Error("Missing private migration props");
+          const kind = new URL(url).pathname.split("/")[2];
+          if (init.method === "GET")
+            return Response.json({
+              kind,
+              empty: false,
+              tables: [{ name: "proof", rows: [[kind]] }],
+              sha256: "a".repeat(64),
+            });
+          const data = JSON.parse(init.body);
+          if (data.tables[0].rows[0][0] !== kind)
+            throw new Error("Lost DO state");
+          return Response.json({ sha256: data.sha256 });
+        },
         scheduled: async ({ cron }) => {
           if (cron === "oa:close-sockets")
             await env.DB.prepare(

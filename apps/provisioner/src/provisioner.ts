@@ -193,6 +193,7 @@ export async function migrationClients(
     env: deployEnv(env.OA_ENV),
     id,
     target,
+    sleep: io.sleep,
     fetch: io.fetch,
     credentials: { accessKeyId: info.id, secretAccessKey: sha256Hex(token) },
   });

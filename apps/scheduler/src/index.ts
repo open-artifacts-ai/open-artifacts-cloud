@@ -15,6 +15,12 @@ import {
   names,
   type Env as OaEnv,
 } from "@oa/provision/names";
+import type {
+  DoKind,
+  DoSnapshot,
+  DoTenant,
+  DoTransfer,
+} from "@oa/provision/shared";
 import {
   configOf,
   lookupTenant,
@@ -98,7 +104,7 @@ export interface Env
     Partial<LoginGateEnv> {
   DISPATCHER: DispatchNamespace;
   TENANT_CONFIG?: TenantLookup;
-  SHARED_TASKS?: {
+  SHARED_TASKS?: DoTransfer & {
     run(
       props: { TENANT: TenantConfig },
       cron: string,
@@ -882,6 +888,21 @@ async function migrationTasks(
 // Only the provisioner binds this entrypoint. Lifecycle jobs require broker
 // gates even while the normal config endpoint refuses suspended workspaces.
 export class SharedControl extends WorkerEntrypoint<Env> {
+  async exportDo(tenant: DoTenant, kind: DoKind, name: string) {
+    const t = await migrationTasks(this.env, tenant.installId, "shared");
+    if (!t.exportDo) throw new Error("DO export unavailable");
+    return t.exportDo(tenant, kind, name);
+  }
+  async importDo(
+    tenant: DoTenant,
+    kind: DoKind,
+    name: string,
+    payload: DoSnapshot,
+  ) {
+    const t = await migrationTasks(this.env, tenant.installId, "dedicated");
+    if (!t.importDo) throw new Error("DO import unavailable");
+    return t.importDo(tenant, kind, name, payload);
+  }
   async exportSnapshot(id: string) {
     const t = await migrationTasks(this.env, id, "shared");
     if (!t.exportSnapshot) throw new Error("Snapshot unavailable");
@@ -919,7 +940,9 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     if (
       !workspaceId(id) ||
       !(await this.env.PLATFORM_DB.prepare(
-        "SELECT 1 FROM installs WHERE id=? AND topology='shared' AND state='deleting'",
+        `SELECT 1 FROM installs i JOIN install_lifecycle l ON l.install_id=i.id
+         WHERE i.id=? AND (i.state IN ('deleting','deleted') OR (l.deleted_at IS NOT NULL AND
+         EXISTS (SELECT 1 FROM jobs j WHERE j.install_id=i.id AND j.kind='purge' AND j.status='running')))`,
       )
         .bind(id)
         .first())

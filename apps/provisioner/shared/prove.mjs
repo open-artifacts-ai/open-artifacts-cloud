@@ -75,7 +75,7 @@ const rehearsal = (
       contents: `
 import {rehearse} from "./apps/provisioner/shared/proof-migration.mjs";
 import {invokeRoute} from "./apps/provisioning/src/routes/invoke.ts";
-import {purgeShared, refreshShared, setSharedMode} from "./apps/provisioner/src/shared.ts";
+import {purgeRetainedShared,purgeShared, refreshShared, setSharedMode} from "./apps/provisioner/src/shared.ts";
 import {RUNTIME_IO} from "./apps/provisioner/src/workflow.ts";
 export default {async fetch(req,env,ctx) {
   const {slug,id,action}=await req.json();
@@ -91,6 +91,12 @@ export default {async fetch(req,env,ctx) {
   }
   if(action==="version") return Response.json(await env.SHARED_CONTROL.version());
   if(action==="cutSessions") await env.SHARED_CONTROL.cutSessions(id);
+  else if(action==="purgeRetained") {
+    const job=crypto.randomUUID();
+    await env.PLATFORM_DB.prepare("UPDATE install_lifecycle SET deleted_at=1,purge_at=2,serving_mode='closed' WHERE install_id=?").bind(id).run();
+    await env.PLATFORM_DB.prepare("INSERT INTO jobs(id,kind,workflow,install_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at) VALUES(?1,'purge','manage_install',?2,'admin','admin:local','admin',?1,'local','{}','running',1,1)").bind(job,id).run();
+    if(!await purgeRetainedShared(c,id))throw new Error("Unexpected purge continuation");
+  }
   else if(action==="purge") await purgeShared(c,id);
   else if(action==="refresh"){
     const vars=await env.PLATFORM_DB.prepare("SELECT vars FROM installs WHERE id=?").bind(id).first("vars");
@@ -210,7 +216,36 @@ function configFor(version) {
       {
         ...options,
         name: "app",
-        script: bundle,
+        // The pinned public DOs predate migration. Supply the two methods
+        // locally on the actual tracked classes, including real storage,
+        // tenant wake, registration and erasure. Never change deployed code.
+        script: bundle
+          .replace(
+            "this.#namespace = env[",
+            "this.observe = env.OBSERVE; this.#namespace = env[",
+          )
+          .replace(
+            /async eraseWorkspace\(id\d*, name\d*\) \{/,
+            (match) => `
+          async exportMigrationSnapshot(){return this.ctx.storage.kv.get("proof:snapshot");}
+          async importMigrationSnapshot(data){
+            this.ctx.storage.kv.put("proof:snapshot",data);
+            return {sha256:data.sha256};
+          }
+          ${match}
+        `,
+          )
+          .replaceAll(
+            "await erase(this.ctx);",
+            `
+          const proof=this.ctx.storage.kv.get("proof:snapshot");
+          const isDb=typeof this.exportStream==="function";
+          await erase(this.ctx);
+          if(this.ctx.storage.kv.get("proof:snapshot"))throw new Error("Leaked state");
+          if(proof||isDb)await (this.observe??this.env.OBSERVE).put(proof?.kind??"database",String(this.ctx.id));
+        `,
+          ),
+        kvNamespaces: { OBSERVE: "observations" },
         compatibilityFlags: appConfig.compatibility_flags,
         durableObjects: Object.fromEntries(
           appConfig.env[target].durable_objects.bindings.map((b) => [
@@ -490,7 +525,8 @@ try {
   await tenantDb.batch(
     [
       "INSERT INTO users(id,email,name,role,created_at) VALUES('u','u@example.test','Owner','owner',1)",
-      "INSERT INTO artifacts(id,owner_id,title,format,created_at,updated_at) VALUES('a','u','migration proof','html',1,1)",
+      "INSERT INTO artifacts(id,owner_id,title,format,created_at,updated_at) VALUES('a','u','migration proof','markdown',1,1)",
+      "UPDATE artifacts SET doc=1 WHERE id='a'",
       `INSERT INTO tokens(id,user_id,label,token_hash,created_at) VALUES('pat','u','proof','${digest(pat)}',1)`,
       `INSERT INTO bus_machines(id,user_id,label,token_hash,created_at) VALUES('machine','u','proof','${digest(machine)}',1)`,
       "INSERT INTO oauth_kv(key,value) VALUES('grant','oauth-proof')",
@@ -508,6 +544,7 @@ try {
   );
   const hostsAfter = await mf.getKVNamespace("HOSTS", "dispatch");
   const forward = await run("shared", moved.id);
+  assert.equal(forward.doCopied, 3);
   assert.equal(forward.before, forward.sha256);
   assert.equal(forward.after, forward.sha256);
   const remote = await files.get(moved.id + "/a/index.html");
@@ -520,6 +557,7 @@ try {
   await hostsAfter.put(moved.appHost, "shared:" + moved.id);
   await files.put(moved.id + "/new", "during shared");
   const back = await run("dedicated", moved.id);
+  assert.equal(back.doCopied, 3);
   assert.equal(back.sha256, back.after);
   assert.equal(await (await mine.get("new")).text(), "during shared");
   await health({ id: moved.id, host: moved.appHost });
@@ -529,6 +567,31 @@ try {
       await tenantDb.prepare("select count(*) as n from " + table).first("n"),
       1,
     );
+  // A stale bare HOSTS entry must be fenced on a closed dedicated install.
+  await after
+    .prepare(
+      "UPDATE install_lifecycle SET serving_mode='closed' WHERE install_id=?",
+    )
+    .bind(moved.id)
+    .run();
+  await health({ id: moved.id, host: moved.appHost }, 503);
+  const observed = await mf.getKVNamespace("OBSERVE", "app");
+  const priorDb = await observed.get("database");
+  await run("purgeRetained", moved.id);
+  for (const kind of ["artifact_runtime", "bus_hub", "doc_room"])
+    assert.ok(await observed.get(kind), kind);
+  assert.notEqual(await observed.get("database"), priorDb);
+  assert.equal(
+    (await files.list({ prefix: moved.id + "/" })).objects.length,
+    0,
+  );
+  assert.equal(
+    await after
+      .prepare("SELECT sealed FROM shared_workspaces WHERE install_id=?")
+      .bind(moved.id)
+      .first(),
+    null,
+  );
   console.log(
     "Dedicated to shared to dedicated, verified snapshots, R2, identities and routed health passed",
     forward.sha256,

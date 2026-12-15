@@ -73,6 +73,23 @@ import {
 initLifecycleHarness(H.SENSITIVE, G);
 
 describe("W2 pause and unpause (5.5)", () => {
+  it("pauses and restores each owned SITE_HOSTS entry", async () => {
+    const s = setup();
+    const { id } = keep(await s.p.create(input()));
+    const site = "site.example.org";
+    s.db()
+      .prepare("INSERT INTO hosts(host,install_id) VALUES(?,?)")
+      .run(site, id);
+    s.db()
+      .prepare(
+        "UPDATE installs SET vars=json_set(vars,'$.SITE_HOSTS',?) WHERE id=?",
+      )
+      .run(site, id);
+    await s.mk().pause(id, "paused", { kind: "suspend" });
+    expect(s.fake.kvValues(s.hostsId).get(site)).toBe(`paused:${id}`);
+    await s.mk().unpause(id, { kind: "restore" });
+    expect(s.fake.kvValues(s.hostsId).get(site)).toBe(id);
+  });
   it("pause: both HOSTS keys to paused:<id>, sign-in copy off, directory copy on; idempotent; unpause restores", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));

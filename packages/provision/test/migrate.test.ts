@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
-import type { Cf } from "../src/cf.js";
+import { type Cf, cfClient } from "../src/cf.js";
 import {
   copyR2BetweenDedicatedAndShared,
   d1ExportSnapshot,
@@ -217,4 +217,113 @@ it("signs paginated S3 lists and conditional, metadata-preserving copies only to
   await expect(client.remove(dst, "other/a")).rejects.toThrow();
   await expect(client.list(dst, "")).rejects.toThrow();
   expect(requests).toHaveLength(2);
+});
+
+it("never resends a staging batch after a lost response and binds BLOBs as hex", async () => {
+  const src = fixture();
+  src.sql.exec(schema);
+  const data = await d1ExportSnapshot(src.cf, "test", "src");
+  const raw = src.cf.d1Batch;
+  let inserts = 0;
+  src.cf.d1Batch = async (id, batch, opts) => {
+    expect(opts).toEqual({ once: true });
+    for (const q of batch) {
+      expect(q.params?.some(Array.isArray)).not.toBe(true);
+      if (q.sql.includes("unhex(?)")) {
+        inserts++;
+        expect(q.params).toContain("0102");
+      }
+    }
+    return raw(id, batch, opts);
+  };
+  await d1ImportSnapshot(src.cf, "test", "src", data);
+  expect(inserts).toBe(1);
+  let sent = 0;
+  const cf = cfClient({
+    accountId: "a".repeat(32),
+    token: "test",
+    sleep: async () => {},
+    fetch: async () => {
+      sent++;
+      throw new Error("lost reply");
+    },
+  });
+  await expect(
+    cf.d1Batch("db", [{ sql: "insert into stage values(?)", params: [1] }], {
+      once: true,
+    }),
+  ).rejects.toThrow();
+  expect(sent).toBe(1);
+});
+
+it("checkpoints at most fifty R2 writes, including stale key removals", async () => {
+  const { store, keys } = storage();
+  for (let i = 0; i < 110; i++) keys.set(dedicated + i, String(i));
+  for (let i = 0; i < 7; i++) keys.set(shared + id + "/old" + i, "old");
+  const batches: number[] = [];
+  const stats = await copyR2BetweenDedicatedAndShared(
+    store,
+    "staging",
+    id,
+    "shared",
+    false,
+    async (name, work) => {
+      const result = await work();
+      if (name.startsWith("r2_delta_write")) batches.push(Number(result));
+      return result;
+    },
+  );
+  expect(stats.copied).toBe(112);
+  expect(batches).toEqual([50, 50, 19]);
+});
+
+it("verifies normalized multipart copies by body digest, rejecting equal-size corruption", async () => {
+  const { store, keys } = storage();
+  keys.set(dedicated + "multi", "abc-3");
+  const copy = store.copy;
+  store.copy = async (from, key, to, dest, etag) => {
+    await copy(from, key, to, dest, etag);
+    if (key === "multi") keys.set(to + "/" + dest, "abcde");
+  };
+  store.digest = async () => "matching digest";
+  await copyR2BetweenDedicatedAndShared(store, "staging", id, "shared");
+  store.digest = async (bucket) => bucket;
+  await expect(
+    copyR2BetweenDedicatedAndShared(store, "staging", id, "shared"),
+  ).rejects.toThrow("digest");
+});
+
+it("re-signs after network and throttling failures and decodes XML exactly once", async () => {
+  const delays: number[] = [];
+  let calls = 0;
+  const store = workspaceObjects({
+    accountId: "a".repeat(32),
+    credentials: { accessKeyId: "test", secretAccessKey: "test" },
+    env: "staging",
+    id,
+    target: "shared",
+    sleep: async (n) => {
+      delays.push(n);
+    },
+    fetch: async (_, init) => {
+      calls++;
+      if (calls === 1) throw new Error("network");
+      if (calls === 2) return new Response(null, { status: 429 });
+      if (calls === 3)
+        return new Response(
+          "<ListBucketResult><KeyCount>1</KeyCount><Contents><Key>&lt;&amp;&apos;&gt;&quot;&#65;&#x42;&amp;lt;</Key><Size>1</Size><ETag>&quot;abc&quot;</ETag></Contents><IsTruncated>false</IsTruncated></ListBucketResult>",
+        );
+      if (new Headers(init?.headers).get("if-match") === '"abc"')
+        return new Response("abc");
+      return new Response(null, { status: 503 });
+    },
+  });
+  const src = dedicated.slice(0, -1);
+  expect((await store.list(src, "")).objects[0]?.key).toBe("<&'>\"AB&lt;");
+  expect(delays).toEqual([500, 1000]);
+  expect(await store.digest?.(src, "item", "abc")).toBe(
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+  await expect(store.list(src, "")).rejects.toThrow();
+  expect(calls).toBe(7);
 });
