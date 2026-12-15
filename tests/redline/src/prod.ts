@@ -872,6 +872,7 @@ async function scan(
       });
     if (secretNames === null) {
       if (!serving) return;
+      await checkSharedApp();
       const h = await get(
         `https://${appHost}/healthz`,
         null,
@@ -883,7 +884,6 @@ async function scan(
       );
       if (h.testHooks === true) throw dirty("/healthz testHooks is true");
       if (h.installId !== id) throw dirty("/healthz installId differs");
-      await checkSharedApp();
       return;
     }
     if (!serving) {
