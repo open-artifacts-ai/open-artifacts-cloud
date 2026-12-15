@@ -473,3 +473,94 @@ it("retries the status check after a lost commit reply and publishes the committ
   expect(hosts()).toEqual([`shared:${id}`, `shared:${id}`]);
   expect(w.status(id)?.serving_mode).toBe("serving");
 });
+
+it("transfers DOs within a page with bounded concurrency and stops scheduling on failure", async () => {
+  const { w, id, run, db, dedicated, shared, transfer, hosts } = await setup();
+  const user = db?.prepare("select id from users limit 1").get()?.id as string;
+  for (let i = 0; i < 12; i++) {
+    const artId = `c${String(i).padStart(2, "0")}`;
+    db?.prepare(
+      "INSERT INTO artifacts(id,owner_id,title,format,created_at,updated_at) VALUES(?,?,'proof','html',1,1)",
+    ).run(artId, user);
+    dedicated.set(`artifact_runtime/${artId}`, payload("artifact_runtime"));
+  }
+  const origTransfer = transfer.getMockImplementation();
+  if (!origTransfer) throw new Error("missing transfer mock");
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const releases: Array<() => void> = [];
+  let reachedCapResolve: (() => void) | null = null;
+  const reachedCap = new Promise<void>((resolve) => {
+    reachedCapResolve = resolve;
+  });
+  transfer.mockImplementation(async (url: string, init: RequestInit) => {
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    if (inFlight === 6) reachedCapResolve?.();
+    if (inFlight <= 6 && releases.length < 6) {
+      await new Promise<void>((resolve) => {
+        releases.push(resolve);
+      });
+    }
+    try {
+      return await origTransfer(url, init);
+    } finally {
+      inFlight--;
+    }
+  });
+  const migratePromise = run("migrate_to_shared");
+  await reachedCap;
+  expect(maxInFlight).toBe(6);
+  for (const release of releases) release();
+  await migratePromise;
+  expect(maxInFlight).toBe(6);
+  expect(shared.size).toBe(12);
+  const doneAudit = w.db
+    .prepare(
+      "SELECT detail FROM hosted_audit WHERE install_id=? AND action='job.done' ORDER BY id DESC LIMIT 1",
+    )
+    .get(id) as { detail: string } | undefined;
+  expect(JSON.parse(doneAudit?.detail ?? "{}").doCopied).toBe(12);
+
+  // Move back to dedicated, then fail on migrate_to_shared and verify fail-fast
+  transfer.mockImplementation(origTransfer);
+  await run("migrate_to_dedicated");
+  let started = 0;
+  let failGate!: () => void;
+  const failGates: Array<() => void> = [];
+  let failBatchReadyResolve: (() => void) | null = null;
+  const failBatchReady = new Promise<void>((resolve) => {
+    failBatchReadyResolve = resolve;
+  });
+  transfer.mockImplementation(async (url: string, init: RequestInit) => {
+    const n = ++started;
+    if (n <= 6) {
+      if (n === 6) failBatchReadyResolve?.();
+      await new Promise<void>((resolve) => {
+        if (n === 1) failGate = resolve;
+        else failGates.push(resolve);
+      });
+      if (n === 1) return new Response(null, { status: 500 });
+    }
+    return await origTransfer(url, init);
+  });
+  let failSettled = false;
+  const failPromise = run("migrate_to_shared");
+  failPromise.then(
+    () => {
+      failSettled = true;
+    },
+    () => {
+      failSettled = true;
+    },
+  );
+  await failBatchReady;
+  failGate();
+  // Drain microtasks so worker 1 reaches catch and sets hasFailed before releasing workers 2..6
+  for (let t = 0; t < 20; t++) await Promise.resolve();
+  expect(failSettled).toBe(false);
+  for (const release of failGates) release();
+  await expect(failPromise).rejects.toThrow();
+  expect(started).toBe(6);
+  expect(hosts()).toEqual([id, id]);
+});
