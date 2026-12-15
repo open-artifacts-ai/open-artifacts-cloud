@@ -48,7 +48,7 @@ export type Write = {
   env: Env;
   principal: Principal;
   surface: Surface;
-  route: ApiRouteId;
+  route?: ApiRouteId;
   requestId: string;
   /** sha256 of canonical { route, installId, body } (bodyHash). */
   hash: string;

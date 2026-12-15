@@ -14,8 +14,11 @@ import {
   parseBusSlugs,
   type R2CatalogBucket,
   r2BindingReleaseReader,
+  sha256Hex,
+  type Topology,
   type WfpOptions,
   WfpProvisioner,
+  workspaceObjects,
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import { deriveOptoutHashKey } from "./optout-key.js";
@@ -165,4 +168,33 @@ export async function provisionerFor(
   jobId: string,
 ): Promise<WfpProvisioner> {
   return new WfpProvisioner(await provisionerOptions(env, label, io, jobId));
+}
+
+// Cloudflare R2 S3 uses the API token ID and SHA-256 of its value.
+// Derive them from the same in-memory token used by REST, never checkpoint.
+export async function migrationClients(
+  env: ProvisionerEnv,
+  io: ProvisionerIo,
+  id: string,
+  target: Topology,
+) {
+  const token = await transient(env.PROVISION_TOKEN.get());
+  const cf = cfClient({
+    accountId: env.ACCOUNT_ID,
+    token,
+    fetch: io.fetch,
+    sleep: io.sleep,
+  });
+  const info = await cf.tokenVerify();
+  if (info.status !== "active" || !info.id)
+    throw new Error("Migration token unavailable");
+  const objects = workspaceObjects({
+    accountId: env.ACCOUNT_ID,
+    env: deployEnv(env.OA_ENV),
+    id,
+    target,
+    fetch: io.fetch,
+    credentials: { accessKeyId: info.id, secretAccessKey: sha256Hex(token) },
+  });
+  return { cf, objects };
 }

@@ -46,6 +46,12 @@ import { codeOf, tagFail } from "./errors.js";
 import { jobEnded } from "./job-wait.js";
 import { checkLoginJob, isLoginJob, loginRedeploy } from "./login-change.js";
 import {
+  type MigrationAction,
+  migrate,
+  publishMigration,
+  restoreSource,
+} from "./migrate.js";
+import {
   checkAuthProviders,
   dropCopyKeySettled,
   leftKeyOpen,
@@ -120,6 +126,7 @@ const KINDS: readonly ManageKind[] = [
 /** The rechecked job: its kind, install and args (never an email). */
 export type ManageJob = {
   shared?: true;
+  migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -239,6 +246,7 @@ export class ManageInstall extends WorkflowEntrypoint<
 export type RunState = {
   claimedLease?: string | null;
   dirty: boolean;
+  migration?: boolean;
 };
 
 /** ManageInstall.run, on any CreateCtx. */
@@ -540,6 +548,30 @@ async function operate(
       await redlineCreds(ctx, step, jobId, job);
       break;
     case "update":
+      if (job.migration) {
+        run.migration = true;
+        const move = { installId: job.installId, jobId, ...job.migration };
+        try {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            move.kind,
+            { ...MANAGE_UPLOAD_STEP, retries: { limit: 0, delay: "1 second" } },
+            () => migrate(ctx, move),
+            "redeploy",
+          );
+        } catch (error) {
+          await step.do("restore_source", LEASED_STEP, () =>
+            restoreSource(ctx, move),
+          );
+          if ((await readJob(ctx, jobId))?.status !== "done") throw error;
+        }
+        await step.do("publish_topology", LEASED_STEP, () =>
+          publishMigration(ctx, move),
+        );
+        return;
+      }
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
           loginRedeploy(ctx, job, labelOf(job)),
@@ -872,7 +904,38 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   // 2.5: a user (the API's self-serve owner) acts on a self-serve install only.
   if (job.actor_kind === "user" && st.source !== "self-serve")
     throw refused("a user acts only on a self-serve install");
-  await checkKind(ctx, job, kind, st);
+  const migration =
+    kind === "update" &&
+    (args.action === "migrate_to_shared" ||
+      args.action === "migrate_to_dedicated");
+  if (migration) {
+    if (
+      st.state !== "active" ||
+      st.active_job_id !== jobId ||
+      st.serving_mode !== "serving" ||
+      row?.state !== "active" ||
+      row.test_hooks !== 0 ||
+      args.action === "migrate_to_" + row.topology ||
+      typeof args.reason !== "string" ||
+      args.reason.trim().length < 8 ||
+      (args.allowDirectoryReset !== undefined &&
+        typeof args.allowDirectoryReset !== "boolean")
+    )
+      throw refused("Invalid topology change");
+    if (
+      job.actor_kind !== "admin" &&
+      !(
+        job.actor_kind === "token" &&
+        job.token_id &&
+        (await ctx.env.PLATFORM_DB.prepare(
+          "SELECT 1 FROM agent_tokens,json_each(agent_tokens.scopes) s WHERE agent_tokens.id=? AND kind='oauth' AND s.value='installs:write'",
+        )
+          .bind(job.token_id)
+          .first())
+      )
+    )
+      throw refused("Invalid migration principal");
+  } else await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
     ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind)
@@ -1020,6 +1083,13 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       break;
     }
     case "update": {
+      if (migration) {
+        out.migration = {
+          kind: args.action as MigrationAction,
+          allowDirectoryReset: args.allowDirectoryReset === true,
+        };
+        break;
+      }
       // #2520: an instance's login change is the platform's own job, with
       // exactly { login: true } and vars that still pass the login schema.
       if (job.actor_kind === "system" && isLoginJob(args)) {
@@ -1382,7 +1452,9 @@ async function fail(
     db.batch([
       failedAuditStatement(ctx, job, code),
       ...settleFailedStatements(db, jobId, code, ctx.io.now()),
-      ...(await reconcile(ctx, job.install_id)),
+      // Migration compensates under a primary-read fence. A stale KV read
+      // here could re-pause a successfully restored workspace.
+      ...(run.migration ? [] : await reconcile(ctx, job.install_id)),
     ]),
   );
   // update: updateVars claims the same lease.

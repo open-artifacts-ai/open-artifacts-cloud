@@ -1,3 +1,6 @@
+import { checkObjectKey } from "./migrate.js";
+import { names } from "./names.js";
+import { workspaceId } from "./shared.js";
 // The env's releases bucket (oa-<p>-releases) over R2's S3 API (H-S3).
 // Cloudflare documents atomic conditional PutObject (If-None-Match, If-Match)
 // only on the S3 endpoint; the api.cloudflare.com object routes ignore
@@ -299,6 +302,134 @@ export function r2S3Client(o: {
           "deleteStaged only deletes a staged release object (releases/<version>/release/<file>, never the record)",
         );
       await call("DELETE", key, {}, [404]);
+    },
+  };
+}
+
+// Separate from the release client. CopyObject keeps HTTP and custom metadata
+// server-side, including on objects larger than a Worker's memory limit.
+export interface WorkspaceObjects {
+  list(
+    bucket: string,
+    prefix: string,
+    cursor?: string,
+  ): Promise<{
+    objects: { key: string; size: number; etag: string }[];
+    cursor?: string;
+  }>;
+  copy(
+    from: string,
+    key: string,
+    to: string,
+    dest: string,
+    etag: string,
+  ): Promise<void>;
+  remove(bucket: string, key: string): Promise<void>;
+}
+export function workspaceObjects(o: {
+  accountId: string;
+  credentials: R2Credentials;
+  fetch: typeof fetch;
+  env: Env;
+  id: string;
+  target: "shared" | "dedicated";
+}): WorkspaceObjects {
+  if (
+    !/^[a-f0-9]{32}$/.test(o.accountId) ||
+    !workspaceId(o.id) ||
+    !o.credentials.accessKeyId ||
+    !o.credentials.secretAccessKey
+  )
+    throw new Error("Missing migration storage configuration");
+  const dedicated = names(o.id, o.env).r2;
+  const shared = names("shared-files", o.env).r2;
+  const dest = o.target === "shared" ? shared : dedicated;
+  const prefix = (bucket: string) => {
+    if (bucket === shared) return o.id + "/";
+    if (bucket === dedicated) return "";
+    throw new Error("Invalid migration bucket");
+  };
+  function path(bucket: string, key: string) {
+    const p = prefix(bucket);
+    if (!key.startsWith(p)) throw new Error("Invalid migration prefix");
+    checkObjectKey(key.slice(p.length));
+    return (
+      "/" + bucket + "/" + key.split("/").map(encodeURIComponent).join("/")
+    );
+  }
+  async function request(
+    method: string,
+    url: string,
+    headers: Record<string, string> = {},
+  ) {
+    const signed = await new AwsV4Signer({
+      method,
+      url: r2S3Origin(o.accountId) + url,
+      headers,
+      service: "s3",
+      region: "auto",
+      ...o.credentials,
+    }).sign();
+    const res = await o.fetch(signed.url.toString(), {
+      method,
+      headers: signed.headers,
+      redirect: "error",
+    });
+    const body = await res.text();
+    if (!res.ok || /<Error[ >]/.test(body))
+      throw new CfError(method, "workspace R2", res.status, s3Code(body));
+    return body;
+  }
+  const field = (xml: string, name: string) => {
+    const value = new RegExp(`<${name}>([^<]*)</${name}>`).exec(xml)?.[1];
+    if (value === undefined) throw new Error("Invalid R2 list");
+    return value.replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+  };
+  return {
+    async list(bucket, p, cursor) {
+      if (prefix(bucket) !== p) throw new Error("Invalid migration prefix");
+      const q = new URLSearchParams({
+        "list-type": "2",
+        "encoding-type": "url",
+        prefix: p,
+      });
+      if (cursor) q.set("continuation-token", cursor);
+      const xml = await request("GET", "/" + bucket + "?" + q);
+      const objects = Array.from(
+        xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g),
+        ([chunk]) => ({
+          key: decodeURIComponent(field(chunk, "Key")),
+          size: Number(field(chunk, "Size")),
+          etag: field(chunk, "ETag").replace(/^"(.*)"$/, "$1"),
+        }),
+      );
+      const truncated = field(xml, "IsTruncated");
+      const next =
+        truncated === "true" ? field(xml, "NextContinuationToken") : undefined;
+      if (
+        Number(field(xml, "KeyCount")) !== objects.length ||
+        (truncated !== "false" && !next)
+      )
+        throw new Error("Incomplete R2 list");
+      return { objects, cursor: next };
+    },
+    async copy(from, key, to, k, etag) {
+      if (
+        to !== dest ||
+        from === to ||
+        key.slice(prefix(from).length) !== k.slice(prefix(to).length)
+      )
+        throw new Error("Invalid migration destination");
+      const xml = await request("PUT", path(to, k), {
+        "x-amz-copy-source": path(from, key),
+        "x-amz-copy-source-if-match": '"' + etag + '"',
+        "x-amz-metadata-directive": "COPY",
+      });
+      if (!xml.includes("<CopyObjectResult")) throw new Error("R2 copy failed");
+    },
+    async remove(bucket, key) {
+      if (bucket !== dest) throw new Error("Invalid migration destination");
+      await request("DELETE", path(bucket, key));
     },
   };
 }

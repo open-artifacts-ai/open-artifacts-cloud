@@ -12,7 +12,7 @@ import {
 } from "@oa/broker-core/billing-gate";
 import { type BrokerGateProps, brokerProps } from "@oa/broker-core/gate";
 import { isInstallId, names } from "@oa/provision/names";
-import { sharedWorker } from "@oa/provision/shared";
+import { checkDedicated, sharedWorker } from "@oa/provision/shared";
 import { importTokenKey } from "./crypto.js";
 import type { Env } from "./env.js";
 import { readBody } from "./http.js";
@@ -203,6 +203,7 @@ export async function forward(
       ...(gates ? billingProps(gates, installId, t.appHost, env) : {}),
     };
     try {
+      if (!t.shared) await checkDedicated(env.TENANT_CONFIG, installId);
       const worker = t.shared
         ? await sharedWorker(env, installId, t.appHost, props)
         : env.DISPATCHER.get(t.script, { props });

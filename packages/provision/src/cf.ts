@@ -27,6 +27,7 @@ export interface D1Result {
 }
 
 export interface TokenInfo {
+  id?: string;
   status?: string;
   not_before?: string;
   expires_on?: string;

@@ -28,6 +28,11 @@ import {
 import { DOMAIN_CODES_TOOL, DomainCodesBody } from "./routes/domain-codes.js";
 import { invokeRoute } from "./routes/invoke.js";
 import {
+  MIGRATE_TOOL,
+  MigrateTopologyInput,
+  migrateTopology,
+} from "./routes/migrate-topology.js";
+import {
   SET_TIER_TOOL,
   SetTierInputSchema,
   setTier,
@@ -190,6 +195,26 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
         ? `emailed ${String(b.email)}`
         : `failed to email ${String(b.email)}: ${String(b.emailError ?? "send_failed")}`,
   ),
+  {
+    name: MIGRATE_TOOL,
+    description:
+      "Migrate an active workspace to shared or dedicated hosting. Confirm the exact slug. Moving to shared ends browser sessions and requires explicit consent to reset an active Directory Sync connection.",
+    input: MigrateTopologyInput,
+    annotations: { ...WRITE, idempotentHint: true, destructiveHint: true },
+    async run(env, principal, { id, ...body }, client) {
+      const r = await migrateTopology(env, principal, id, body, {
+        kind: "mcp",
+        tool: MIGRATE_TOOL,
+        clientVersion: client.version,
+      });
+      const result = r.body as Record<string, unknown>;
+      return {
+        body: result,
+        text: json(result),
+        replayed: r.headers["oa-idempotent-replay"] === "1",
+      };
+    },
+  },
   {
     name: SET_TIER_TOOL,
     description:

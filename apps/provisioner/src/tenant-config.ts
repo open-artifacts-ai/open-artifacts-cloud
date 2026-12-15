@@ -8,6 +8,12 @@ export interface SharedEnv {
   BROKER_REGISTRY?: KVNamespace;
   DIRECTORY_REGISTRY?: KVNamespace;
   SHARED_CONTROL?: {
+    exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
+    importSnapshot?(
+      id: string,
+      stream: ReadableStream<Uint8Array>,
+    ): Promise<void>;
+    verifySnapshot?(id: string): Promise<import("@oa/provision").Verification>;
     version(): Promise<string>;
     run(config: TenantConfig, cron: string, now: number): Promise<void>;
     cutSessions(id: string): Promise<void>;
@@ -189,7 +195,18 @@ async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
 // Named service bindings only. A paused workspace must still wake to close
 // sockets, clear its marker and erase data, never to accept an edge request.
 export class TenantConfigService extends WorkerEntrypoint<OpsEnv> {
-  fetch(req: Request) {
+  async fetch(req: Request) {
+    const dedicated =
+      /^https:\/\/config\.internal\/dedicated\/([a-z0-9]+)$/.exec(req.url)?.[1];
+    if (req.method === "GET" && workspaceId(dedicated)) {
+      const ok =
+        await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM installs i JOIN install_lifecycle l ON i.id=l.install_id
+        WHERE i.id=? AND i.topology='dedicated' AND i.state IN ('active','upgrading','creating')
+        AND l.serving_mode IS NOT 'paused' AND l.deleted_at IS NULL AND l.suspended_at IS NULL`)
+          .bind(dedicated)
+          .first();
+      return new Response(null, { status: ok ? 204 : 503 });
+    }
     return lookup(this.env, req, "serve");
   }
 }

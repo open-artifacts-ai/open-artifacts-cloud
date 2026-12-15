@@ -838,6 +838,7 @@ export const CREATE_SECRETS = [
 ] as const;
 /** Secrets metadata.ts does not know; appended to its bindings here. */
 const EXTRA_SECRETS: readonly string[] = [
+  "BROKER_SIGNING_KEY",
   "DIRECTORY_TOKEN_KEY",
   "TURNSTILE_SECRET",
   INSTALL_OPTOUT_KEY,
@@ -1417,6 +1418,101 @@ export class WfpProvisioner {
     this.sleep =
       o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
     this.http = o.fetch ?? fetch;
+  }
+
+  // The ManageInstall lock owns routing and the platform row. Reuse the
+  // signed release, migrations and upload path without creating an owner PAT,
+  // generating a new broker key or publishing HOSTS ahead of verification.
+  async preparePromotion(id: string, d1Id: string, version: string) {
+    return this.guarded(async () => {
+      this.checkOptions();
+      if (
+        !isInstallId(id) ||
+        isPlatformPrincipalId(id) ||
+        this.target.kind !== "namespace" ||
+        (await this.cf.d1NameOf(d1Id)) !== names(id, this.env).d1
+      )
+        throw new Error("Invalid promotion database");
+      const rec = await this.readRecord({ version, bundle: "release" });
+      await this.readFloor(rec);
+      await this.migrate(rec, d1Id, names(id, this.env).d1, true);
+    });
+  }
+
+  async deployPromotion(
+    row: InstallRow,
+    d1Id: string,
+    version: string,
+    vars: Record<string, string>,
+    identity: Record<string, string>,
+  ) {
+    return this.guarded(async () => {
+      this.checkOptions();
+      const id = row.id;
+      const n = names(id, this.env);
+      if (
+        !isInstallId(id) ||
+        isPlatformPrincipalId(id) ||
+        row.test_hooks !== 0 ||
+        this.target.kind !== "namespace" ||
+        (await this.cf.d1NameOf(d1Id)) !== n.d1
+      )
+        throw new Error("Invalid promotion target");
+      const rel = await this.readRelease({ version, bundle: "release" });
+      const m = this.renderInputs(row, vars);
+      const send: Record<string, string> = {};
+      for (const key of [
+        ...CREATE_SECRETS,
+        INSTALL_OPTOUT_KEY,
+        "BROKER_SIGNING_KEY",
+        ...(m.sitekey ? ["TURNSTILE_SECRET"] : []),
+      ]) {
+        const value = identity[key];
+        if (!value) throw new Error("Missing promotion secret");
+        this.sensitive.add(value);
+        send[key] = value;
+      }
+      const tags = tagsOf(rel.template);
+      const out: UploadOut = { reached: null, maybe: false };
+      const sent = await this.uploadRelease({
+        id,
+        script: n.script,
+        rec: rel.rec,
+        m,
+        d1Id,
+        kvId: null,
+        rlNs: row.rl_ns,
+        exists: await this.cf.scriptExists(this.target, n.script),
+        journal: row.do_migration_tag,
+        tags,
+        send,
+        broker: true,
+        out,
+      });
+      const { bindings } = await this.cf.scriptSettings(this.target, n.script);
+      const secrets = await this.cf.secretList(this.target, n.script);
+      if (
+        !secrets.includes(INSTALL_OPTOUT_KEY) ||
+        verifyCleanRefusal(
+          { bindings, secrets },
+          {
+            id,
+            sent,
+            rec: rel.rec,
+            broker: true,
+            codes: m.sitekey !== null,
+            optout: this.optoutKeyFor(true) !== undefined,
+            member: this.memberKeyFor(true) !== undefined,
+            quonfig: this.o.quonfigSdkKey !== undefined,
+            testHooks: false,
+            lastTag: tags.at(-1) ?? null,
+            tag: out.reached,
+          },
+        )
+      )
+        throw new Error("Promotion verification failed");
+      return { tag: out.reached, metadata: storedMetadata(sent) };
+    });
   }
 
   async create(i: WfpCreateInput): Promise<Install> {

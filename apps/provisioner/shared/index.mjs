@@ -8,6 +8,12 @@ import shared, * as runtime from "@oa/server/src/multitenant/index.ts";
 import { validInstall } from "@oa/server/src/multitenant/namespace.ts";
 import { VERSION } from "@oa/server/src/version.gen.ts";
 
+import {
+  readSnapshot,
+  snapshotDigest,
+  snapshotStream,
+} from "../../../packages/provision/src/migrate.ts";
+
 function check(id) {
   if (!validInstall(id)) throw new Error("Invalid workspace");
   return id;
@@ -55,6 +61,36 @@ async function erase(ctx) {
 // The workspace database also holds a private index of its physical DOs.
 // Storage KV is independent of the SQL database and of SQL dump/restore.
 export class WorkspaceDbDO extends runtime.WorkspaceDbDO {
+  exportStream() {
+    const data = this.exportSnapshot();
+    this.ctx.storage.kv.put("workspace:migrated", true);
+    return snapshotStream(data);
+  }
+  async restoreStream(stream) {
+    const data = await readSnapshot(stream);
+    // SharedControl has fenced this offline target. Permit replacing only
+    // a prior migration (including a retry after a lost RPC response).
+    const { kv } = this.ctx.storage;
+    const used = kv.get("used");
+    if (used && !kv.get("workspace:migrated"))
+      throw new Error("Workspace in use");
+    if (used) kv.delete("used");
+    try {
+      this.importSnapshot(data);
+      kv.put("workspace:migrated", true);
+    } catch (error) {
+      if (used) kv.put("used", true);
+      throw error;
+    }
+  }
+  verifySnapshot() {
+    return {
+      ...snapshotDigest(this.exportSnapshot()),
+      foreignKeyOk: !this.ctx.storage.sql
+        .exec("pragma foreign_key_check")
+        .toArray().length,
+    };
+  }
   remember(id, binding, name) {
     if (
       !this.ctx.id.equals(this.env.WORKSPACE_DB.idFromName(check(id))) ||
@@ -143,6 +179,15 @@ export class SharedTasks extends WorkerEntrypoint {
     )
       throw new Error("Invalid workspace task");
     await this.ctx.exports.SharedScheduled({ props }).maintain(cron, now);
+  }
+  exportSnapshot(id) {
+    return this.env.WORKSPACE_DB.getByName(check(id)).exportStream();
+  }
+  importSnapshot(id, stream) {
+    return this.env.WORKSPACE_DB.getByName(check(id)).restoreStream(stream);
+  }
+  verifySnapshot(id) {
+    return this.env.WORKSPACE_DB.getByName(check(id)).verifySnapshot();
   }
   async cutSessions(id) {
     await this.env.WORKSPACE_DB.getByName(check(id)).batch([

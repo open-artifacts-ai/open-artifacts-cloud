@@ -11,7 +11,11 @@ import {
   type Env as OaEnv,
 } from "@oa/provision/names";
 
-import { type SharedBindings, sharedWorker } from "@oa/provision/shared";
+import {
+  checkDedicated,
+  type SharedBindings,
+  sharedWorker,
+} from "@oa/provision/shared";
 
 // This dedicated capability and LoginGate use the same private platform
 // binding. Neither can call the other's paths. Provisioning has no dispatcher.
@@ -118,6 +122,7 @@ async function deliver(
     ),
     ...sharingProps(gates, installId, env),
   };
+  if (topology !== "shared") await checkDedicated(env.TENANT_CONFIG, installId);
   const worker =
     topology === "shared"
       ? await sharedWorker(env, installId, target.hostname, props)

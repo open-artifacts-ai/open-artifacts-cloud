@@ -48,7 +48,10 @@ export type Surface =
   | { kind: "http"; client: { ip: string; host: string; inviteCode?: string } }
   | {
       kind: "mcp";
-      tool: AdminToolName | typeof DOMAIN_CODES_TOOL;
+      tool:
+        | AdminToolName
+        | typeof DOMAIN_CODES_TOOL
+        | "migrate_install_topology";
       clientVersion: string | null;
     };
 export type RouteResult = {

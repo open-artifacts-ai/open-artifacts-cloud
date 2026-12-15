@@ -81,3 +81,21 @@ export async function sharedWorker<T>(
     throw new Error("Workspace unavailable");
   return env.SHARED_APP.forTenant({ ...props, TENANT });
 }
+
+// HOSTS may be cached for a minute. A stale bare id must not admit writes
+// to the retained script during drain or after shared cutover.
+export async function checkDedicated(
+  service: TenantLookup | undefined,
+  id: string,
+) {
+  if (!service) return;
+  if (
+    !workspaceId(id) ||
+    !(
+      await service.fetch("https://config.internal/dedicated/" + id, {
+        redirect: "manual",
+      })
+    ).ok
+  )
+    throw new Error("Dedicated workspace unavailable");
+}
