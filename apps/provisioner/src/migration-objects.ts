@@ -66,7 +66,7 @@ async function dedicated(
   const url = `https://migration.internal/do/${kind}/${encodeURIComponent(name)}`;
   const res = await worker.fetch(url, {
     method: payload ? "PUT" : "GET",
-    redirect: "error",
+    redirect: "manual",
     ...(payload
       ? {
           headers: { "content-type": "application/json" },
