@@ -11,7 +11,14 @@ import {
   type SoloStartInstall,
   type SoloStartResult,
 } from "../../src/workflow.js";
-import { event, seedCreate, stepRunner, type World, world } from "./world.js";
+import {
+  EMAIL,
+  event,
+  seedCreate,
+  stepRunner,
+  type World,
+  world,
+} from "./world.js";
 
 vi.mock(
   "../../../../packages/provision/src/internal/gates.js",
@@ -273,6 +280,7 @@ describe("#845 solo_start: the verified install, and reachable at once", () => {
         {
           installId: s.installId,
           origin: `https://${host}`,
+          email: EMAIL,
         } satisfies SoloStartInstall,
         "active",
       ],

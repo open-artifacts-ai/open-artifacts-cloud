@@ -553,9 +553,26 @@ describe("POST /contact (cloud #721)", () => {
     expect(stripe.emails.get("cus_A1")).toBe(SECOND);
   });
 
-  it("a seeded install that never handed over is not written to Stripe when its customer is mapped", async () => {
+  it("a seeded install that never handed over backfills a missing Stripe email on settle, preserves an existing Checkout email, and skips installs without a customer", async () => {
     const stripe = fakeStripe();
+    // Neither A nor B has a Stripe customer yet: settle makes no Stripe calls.
+    expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
+    expect(stripe).toEqual([]);
+
+    // A gets a Stripe customer with no email (no-card Solo trial); B has one with a Checkout email.
     await seedCustomer(A, "cus_A1");
+    await seedCustomer(B, "cus_B1");
+    stripe.emails.set("cus_B1", "billing@beta.test");
+
+    expect(await (await settle()).json()).toEqual({ settled: 2, pending: 0 });
+    // A's missing email is backfilled from its seeded owner_email.
+    expect(stripe.emails.get("cus_A1")).toBe(OWNER);
+    // B's existing Checkout email is preserved (never overwritten by seq 0).
+    expect(stripe.emails.get("cus_B1")).toBe("billing@beta.test");
+    expect(stripe.filter((c) => c.path === "/v1/customers/cus_B1")).toEqual([]);
+
+    // Once settled, a second settle makes no further Stripe calls.
+    stripe.length = 0;
     expect(await (await settle()).json()).toEqual({ settled: 0, pending: 0 });
     expect(stripe).toEqual([]);
   });

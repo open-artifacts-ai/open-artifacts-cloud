@@ -726,6 +726,7 @@ async function soloStart(
   // registry entry's origin. Anything else: no record, and billing reads the
   // registry as before.
   const row = await installRow(ctx, installId);
+  const email = await ownerEmail(ctx, job.signupId);
   let verified: SoloStartInstall | undefined;
   if (
     row?.id === installId &&
@@ -733,7 +734,11 @@ async function soloStart(
       (job.shared && row.topology === "shared" && row.state === "creating"))
   )
     try {
-      verified = { installId, origin: brokerOrigin(row.app_host) };
+      verified = {
+        installId,
+        origin: brokerOrigin(row.app_host),
+        ...(email ? { email } : {}),
+      };
     } catch {
       // Not a plain lowercase host: no record.
     }
