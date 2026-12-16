@@ -24,7 +24,7 @@ import {
   type LoginGateProps,
   loginProps,
 } from "./login-gate.js";
-import { sharingProps } from "./sharing-gate.js";
+import { requestSharingProps } from "./sharing-gate.js";
 import { unavailable } from "./unavailable.js";
 
 // Only the billing gate can reach the tier store.
@@ -133,7 +133,7 @@ export default {
       const appHost = appHostFor(host, env.OA_ENV) ?? "";
       const props = {
         ...brokerProps(gates, id),
-        ...sharingProps(gates, id, env),
+        ...(await requestSharingProps(gates, id, env, req)),
         ...billingProps(gates, id, appHost, env),
         ...loginProps(gates, id, appHost.split(".")[0] ?? "", env),
       };
