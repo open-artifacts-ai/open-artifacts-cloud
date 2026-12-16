@@ -51,7 +51,8 @@ export type Surface =
       tool:
         | AdminToolName
         | typeof DOMAIN_CODES_TOOL
-        | "migrate_install_topology";
+        | "migrate_install_topology"
+        | "revoke_abandoned_selftest_tokens";
       clientVersion: string | null;
     };
 export type RouteResult = {

@@ -33,6 +33,11 @@ import {
   migrateTopology,
 } from "./routes/migrate-topology.js";
 import {
+  REVOKE_SELFTEST_TOKENS_TOOL,
+  RevokeSelftestTokensInput,
+  revokeSelftestTokens,
+} from "./routes/revoke-selftest-tokens.js";
+import {
   SET_TIER_TOOL,
   SetTierInputSchema,
   setTier,
@@ -205,6 +210,26 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
       const r = await migrateTopology(env, principal, id, body, {
         kind: "mcp",
         tool: MIGRATE_TOOL,
+        clientVersion: client.version,
+      });
+      const result = r.body as Record<string, unknown>;
+      return {
+        body: result,
+        text: json(result),
+        replayed: r.headers["oa-idempotent-replay"] === "1",
+      };
+    },
+  },
+  {
+    name: REVOKE_SELFTEST_TOKENS_TOOL,
+    description:
+      "Revoke explicitly approved, abandoned legacy ss-<signupId> selftest tokens inside a shared workspace's WorkspaceDbDO using the strict cloud#909 guard and conditional system token.revoke audit rows. Confirm the exact slug and approval reference.",
+    input: RevokeSelftestTokensInput,
+    annotations: { ...WRITE, idempotentHint: true, destructiveHint: true },
+    async run(env, principal, { id, ...body }, client) {
+      const r = await revokeSelftestTokens(env, principal, id, body, {
+        kind: "mcp",
+        tool: REVOKE_SELFTEST_TOKENS_TOOL,
         clientVersion: client.version,
       });
       const result = r.body as Record<string, unknown>;

@@ -20,12 +20,16 @@ import type {
   DoSnapshot,
   DoTenant,
   DoTransfer,
+  RevokeSelftestTokensInput,
+  RevokeSelftestTokensResult,
 } from "@oa/provision/shared";
 import {
   configOf,
   lookupTenant,
+  SELFTEST_REVOKE_ACTION,
   type TenantConfig,
   type TenantLookup,
+  validateSelftestRevokeInput,
   workspaceId,
 } from "@oa/provision/shared";
 import {
@@ -119,6 +123,10 @@ export interface Env
     version(): Promise<string>;
     cutSessions(id: string): Promise<void>;
     purge(id: string): Promise<boolean>;
+    revokeAbandonedSelftestTokens?(
+      id: string,
+      input: RevokeSelftestTokensInput,
+    ): Promise<RevokeSelftestTokensResult>;
   };
   /** Platform D1 (installs metadata only; no customer data). */
   PLATFORM_DB: D1Database;
@@ -953,6 +961,39 @@ export class SharedControl extends WorkerEntrypoint<Env> {
   async cutSessions(id: string) {
     if (!workspaceId(id)) throw new Error("Invalid workspace");
     await tasks(this.env).cutSessions(id);
+  }
+  async revokeAbandonedSelftestTokens(
+    id: string,
+    input: RevokeSelftestTokensInput,
+  ): Promise<RevokeSelftestTokensResult> {
+    if (!workspaceId(id)) throw new Error("Invalid workspace");
+    const validated = validateSelftestRevokeInput(input);
+    const row = await this.env.PLATFORM_DB.prepare(
+      `SELECT s.signup_id
+       FROM installs i
+       JOIN install_status s ON s.install_id = i.id
+       JOIN jobs j ON j.install_id = i.id
+       WHERE i.id = ?1
+         AND i.topology = 'shared'
+         AND i.state = 'active'
+         AND s.state = 'active'
+         AND s.active_job_id = j.id
+         AND j.id = ?2
+         AND j.kind = 'update'
+         AND j.status = 'running'
+         AND json_extract(j.args, '$.action') = ?3`,
+    )
+      .bind(id, validated.jobId, SELFTEST_REVOKE_ACTION)
+      .first<{ signup_id: string | null }>();
+    if (!row?.signup_id) throw new Error("Invalid selftest revoke state");
+    const checked = validateSelftestRevokeInput(
+      validated,
+      `ss-${row.signup_id}`,
+    );
+    const t = tasks(this.env);
+    if (!t.revokeAbandonedSelftestTokens)
+      throw new Error("Selftest revoke unavailable");
+    return t.revokeAbandonedSelftestTokens(id, checked);
   }
 }
 

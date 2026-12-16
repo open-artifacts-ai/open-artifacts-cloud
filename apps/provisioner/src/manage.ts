@@ -33,6 +33,11 @@ import {
   type UpgradeResult,
 } from "@oa/provision";
 import {
+  parseSelftestRevokeTargets,
+  SELFTEST_REVOKE_ACTION,
+  type SelftestRevokeTarget,
+} from "@oa/provision/shared";
+import {
   checkRedlineCreds,
   type JobKind,
   oauthJobOf,
@@ -91,6 +96,7 @@ import { redlineArgs, redlineCreds } from "./redline.js";
 import { purgeRetainedShared, purgeShared, setSharedMode } from "./shared.js";
 import {
   argsOf,
+  auditStatement,
   doneAuditStatement,
   doneStatement,
   failedAuditStatement,
@@ -128,6 +134,7 @@ export type ManageJob = {
   shared?: true;
   retainedShared?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
+  selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -610,6 +617,51 @@ async function operate(
         await recover("publish_topology", () => publishMigration(ctx, move));
         return;
       }
+      if (job.selftestRevoke) {
+        const sr = job.selftestRevoke;
+        await jobStep(
+          ctx,
+          step,
+          jobId,
+          "revoke_selftest_tokens",
+          { retries: { limit: 0, delay: "1 second" } },
+          async () => {
+            const control = ctx.env.SHARED_CONTROL;
+            if (!control?.revokeAbandonedSelftestTokens)
+              throw new Error("Selftest revoke unavailable");
+            const res = await control.revokeAbandonedSelftestTokens(
+              job.installId,
+              {
+                tokens: sr.tokens,
+                now: ctx.io.now(),
+                approvalRef: sr.approvalRef,
+                jobId,
+              },
+            );
+            if (res.activeBefore - res.activeAfter !== res.revokedIds.length)
+              throw refused("active token count drift");
+            await transient(
+              auditStatement(
+                ctx,
+                job.installId,
+                "ci_token.revoke_abandoned",
+                {
+                  approvalRef: sr.approvalRef,
+                  requested: sr.tokens.length,
+                  revoked: res.revokedIds.length,
+                  skipped: res.skippedIds.length,
+                  activeBefore: res.activeBefore,
+                  activeAfter: res.activeAfter,
+                },
+                jobId,
+              ).run(),
+            );
+            return res;
+          },
+          "update_vars",
+        );
+        break;
+      }
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
           loginRedeploy(ctx, job, labelOf(job)),
@@ -946,6 +998,9 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     kind === "update" &&
     (args.action === "migrate_to_shared" ||
       args.action === "migrate_to_dedicated");
+  const selftestRevoke =
+    kind === "update" && args.action === SELFTEST_REVOKE_ACTION;
+  let selftestTargets: SelftestRevokeTarget[] | null = null;
   if (migration) {
     if (
       st.state !== "active" ||
@@ -973,6 +1028,38 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       )
     )
       throw refused("Invalid migration principal");
+  } else if (selftestRevoke) {
+    const expectedLabel = st.signup_id ? `ss-${st.signup_id}` : null;
+    selftestTargets = expectedLabel
+      ? parseSelftestRevokeTargets(args.tokens, expectedLabel)
+      : null;
+    if (
+      st.state !== "active" ||
+      st.active_job_id !== jobId ||
+      row?.state !== "active" ||
+      row.topology !== "shared" ||
+      !expectedLabel ||
+      !selftestTargets ||
+      typeof args.reason !== "string" ||
+      args.reason.trim().length < 8 ||
+      typeof args.approvalRef !== "string" ||
+      args.approvalRef.trim().length < 1 ||
+      args.approvalRef.trim().length > 200
+    )
+      throw refused("Invalid selftest token revocation");
+    if (
+      job.actor_kind !== "admin" &&
+      !(
+        job.actor_kind === "token" &&
+        job.token_id &&
+        (await ctx.env.PLATFORM_DB.prepare(
+          "SELECT 1 FROM agent_tokens,json_each(agent_tokens.scopes) s WHERE agent_tokens.id=? AND kind='oauth' AND s.value='installs:write'",
+        )
+          .bind(job.token_id)
+          .first())
+      )
+    )
+      throw refused("Invalid selftest revoke principal");
   } else await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
@@ -1135,6 +1222,13 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         out.migration = {
           kind: args.action as MigrationAction,
           allowDirectoryReset: args.allowDirectoryReset === true,
+        };
+        break;
+      }
+      if (selftestRevoke && selftestTargets) {
+        out.selftestRevoke = {
+          approvalRef: (args.approvalRef as string).trim(),
+          tokens: selftestTargets,
         };
         break;
       }

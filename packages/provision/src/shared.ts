@@ -120,3 +120,20 @@ export interface DoTransfer {
     payload: DoSnapshot,
   ): Promise<{ sha256: string }>;
 }
+
+export {
+  MAX_SELFTEST_REVOKE_TOKENS,
+  parseSelftestRevokeTargets,
+  type RevokeSelftestTokensInput,
+  type RevokeSelftestTokensResult,
+  revokeAbandonedSelftestTokensInSql,
+  SELFTEST_JOB_ID_RE,
+  SELFTEST_LABEL_RE,
+  SELFTEST_REVOKE_ACTION,
+  SELFTEST_TOKEN_ID_RE,
+  SELFTEST_USER_ID_RE,
+  type SelftestRevokeTarget,
+  type SqlCursorLike,
+  type SqlStorageLike,
+  validateSelftestRevokeInput,
+} from "./selftest-revoke.js";
