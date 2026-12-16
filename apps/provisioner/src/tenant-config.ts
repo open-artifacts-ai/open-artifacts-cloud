@@ -1,6 +1,12 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
-import { configOf, type TenantConfig, workspaceId } from "@oa/provision/shared";
+import {
+  configOf,
+  type RevokeSelftestTokensInput,
+  type RevokeSelftestTokensResult,
+  type TenantConfig,
+  workspaceId,
+} from "@oa/provision/shared";
 import type { OpsEnv } from "./ops.js";
 
 export interface SharedEnv {
@@ -18,6 +24,10 @@ export interface SharedEnv {
     run(config: TenantConfig, cron: string, now: number): Promise<void>;
     cutSessions(id: string): Promise<void>;
     purge(id: string): Promise<boolean>;
+    revokeAbandonedSelftestTokens?(
+      id: string,
+      input: RevokeSelftestTokensInput,
+    ): Promise<RevokeSelftestTokensResult>;
   };
 }
 

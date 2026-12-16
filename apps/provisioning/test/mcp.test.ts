@@ -404,6 +404,7 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       "remove_allowed",
       "resend_beta_email",
       "migrate_install_topology",
+      "revoke_abandoned_selftest_tokens",
       "set_install_tier",
       "set_install_domain_codes",
     ]);
@@ -411,6 +412,7 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       (x) =>
         x.name !== "set_install_domain_codes" &&
         x.name !== "migrate_install_topology" &&
+        x.name !== "revoke_abandoned_selftest_tokens" &&
         x.name !== "set_install_tier" &&
         !x.name.match(/waitlist|allow|beta_|business_requests/),
     )) {

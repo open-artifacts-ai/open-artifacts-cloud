@@ -13,6 +13,7 @@ import {
   snapshotDigest,
   snapshotStream,
 } from "../../../packages/provision/src/migrate.ts";
+import { revokeAbandonedSelftestTokensInSql } from "../../../packages/provision/src/selftest-revoke.ts";
 
 function check(id) {
   if (!validInstall(id)) throw new Error("Invalid workspace");
@@ -114,6 +115,15 @@ export class WorkspaceDbDO extends runtime.WorkspaceDbDO {
   }
   async eraseWorkspace() {
     await erase(this.ctx);
+  }
+  revokeAbandonedSelftestTokens(input) {
+    const { storage } = this.ctx;
+    return storage.transactionSync(() => {
+      const result = revokeAbandonedSelftestTokensInSql(storage.sql, input);
+      if (result.revokedIds.length > 0 && !storage.kv.get("used"))
+        storage.kv.put("used", true);
+      return result;
+    });
   }
 }
 
@@ -228,6 +238,11 @@ export class SharedTasks extends WorkerEntrypoint {
     await this.env.WORKSPACE_DB.getByName(check(id)).batch([
       { sql: "UPDATE users SET session_epoch = session_epoch + 1", params: [] },
     ]);
+  }
+  revokeAbandonedSelftestTokens(id, input) {
+    return this.env.WORKSPACE_DB.getByName(
+      check(id),
+    ).revokeAbandonedSelftestTokens(input);
   }
   async purge(id) {
     const db = this.env.WORKSPACE_DB.getByName(check(id));

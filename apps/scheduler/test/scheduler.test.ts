@@ -1,6 +1,7 @@
 import { applyD1Migrations, createExecutionContext } from "cloudflare:test";
 import { env as testEnv } from "cloudflare:workers";
 import type { D1Migration } from "@cloudflare/vitest-plugin";
+import { SELFTEST_REVOKE_ACTION } from "@oa/provision/shared";
 import {
   afterEach,
   beforeAll,
@@ -17,6 +18,7 @@ import scheduler, {
   nightOrder,
   REVOKE_CRON,
   runNightly,
+  SharedControl,
   sharedMaintenance,
 } from "../src/index.js";
 
@@ -34,6 +36,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  await db.prepare("DELETE FROM jobs").run();
+  await db.prepare("DELETE FROM signups").run();
+  await db.prepare("DELETE FROM install_lifecycle").run();
   await db.prepare("DELETE FROM shared_workspaces").run();
   await db.prepare("DELETE FROM installs").run();
   await db.prepare("DELETE FROM platform_state").run();
@@ -1572,4 +1577,122 @@ describe("shared maintenance", () => {
       ]);
     },
   );
+});
+
+describe("SharedControl.revokeAbandonedSelftestTokens", () => {
+  it("gates on active shared install, running update job, and exact ss-<signupId> label", async () => {
+    const id = idOf(99);
+    const signupId = "01M7SIGNUP0000000000000099";
+    const jobId = "01M9JOB0000000000000000099";
+    const label = `ss-${signupId}`;
+    await seed([{ id, state: "active" }]);
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(id)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at)
+         VALUES (?1, 'admin', 'serving', 0, 0)`,
+      )
+      .bind(id)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO signups (signup_id, source, slug, job_id, install_id, vars, status, created_at, updated_at)
+         VALUES (?1, 'admin', 's99', ?1, ?2, '{}', 'ready', 0, 0)`,
+      )
+      .bind(signupId, id)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO jobs (id, kind, status, install_id, workflow, request_id, actor_kind, actor_key, actor_label, body_hash, args, created_at, updated_at)
+         VALUES (?1, 'update', 'running', ?2, 'manage_install', 'req-99', 'admin', 'admin:leo', 'leo', 'h', ?3, 0, 0)`,
+      )
+      .bind(jobId, id, JSON.stringify({ action: SELFTEST_REVOKE_ACTION }))
+      .run();
+
+    const revokeTask = vi.fn(async () => ({
+      revokedIds: ["tok-1"],
+      skippedIds: [],
+      activeBefore: 2,
+      activeAfter: 1,
+    }));
+    const env: Env = {
+      OA_ENV: "staging",
+      PLATFORM_DB: db,
+      DISPATCHER: {
+        get: () => ({ fetch: async () => new Response() }),
+      } as unknown as DispatchNamespace,
+      SHARED_TASKS: {
+        version: async () => "0.508.2",
+        run: vi.fn(),
+        cutSessions: vi.fn(),
+        purge: vi.fn(),
+        revokeAbandonedSelftestTokens: revokeTask,
+      },
+    } as unknown as Env;
+
+    const call = (
+      input: Parameters<SharedControl["revokeAbandonedSelftestTokens"]>[1],
+    ) =>
+      SharedControl.prototype.revokeAbandonedSelftestTokens.call(
+        { env } as unknown as SharedControl,
+        id,
+        input,
+      );
+
+    const validInput = {
+      tokens: [{ id: "tok-1", userId: "u1", label, createdAt: 1796000001000 }],
+      now: 1797442000000,
+      approvalRef: "yJsisfwiR2pCHjsj#Zrzttex5gzZnJkKA",
+      jobId,
+    };
+
+    await expect(call(validInput)).resolves.toEqual({
+      revokedIds: ["tok-1"],
+      skippedIds: [],
+      activeBefore: 2,
+      activeAfter: 1,
+    });
+    expect(revokeTask).toHaveBeenCalledTimes(1);
+
+    // Wrong label refused before hitting SHARED_TASKS
+    await expect(
+      call({
+        ...validInput,
+        tokens: [
+          {
+            id: "tok-1",
+            userId: "u1",
+            label: "ss-OTHER",
+            createdAt: 1796000001000,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Invalid selftest revoke input/);
+
+    // Job not running refused
+    await db
+      .prepare("UPDATE jobs SET status = 'done' WHERE id = ?")
+      .bind(jobId)
+      .run();
+    await expect(call(validInput)).rejects.toThrow(
+      /Invalid selftest revoke state/,
+    );
+
+    // Dedicated topology refused
+    await db
+      .prepare("UPDATE jobs SET status = 'running' WHERE id = ?")
+      .bind(jobId)
+      .run();
+    await db
+      .prepare("UPDATE installs SET topology = 'dedicated' WHERE id = ?")
+      .bind(id)
+      .run();
+    await expect(call(validInput)).rejects.toThrow(
+      /Invalid selftest revoke state/,
+    );
+    expect(revokeTask).toHaveBeenCalledTimes(1);
+  });
 });

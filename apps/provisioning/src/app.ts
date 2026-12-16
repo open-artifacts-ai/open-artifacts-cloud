@@ -40,6 +40,10 @@ import {
 } from "./routes/migrate-topology.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
 import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
+import {
+  REVOKE_SELFTEST_TOKENS_PATH_RE,
+  revokeSelftestTokens,
+} from "./routes/revoke-selftest-tokens.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
 import { sharingHome, stores } from "./routes/sharing-home.js";
 import { matchRoute } from "./routes/table.js";
@@ -228,14 +232,20 @@ async function route(
   const tierPath = host === "admin" ? SET_TIER_PATH_RE.exec(path) : null;
   const topologyPath =
     host === "admin" ? MIGRATE_TOPOLOGY_PATH_RE.exec(path) : null;
-  if (tierPath || topologyPath) {
+  const revokeSelftestPath =
+    host === "admin" ? REVOKE_SELFTEST_TOKENS_PATH_RE.exec(path) : null;
+  if (tierPath || topologyPath || revokeSelftestPath) {
     if (req.method !== "POST") return methodNotAllowed("POST");
     return operatorRoute(
       req,
       env,
       clientIp(req),
-      tierPath?.[1] ?? topologyPath?.[1],
-      !!topologyPath,
+      tierPath?.[1] ?? topologyPath?.[1] ?? revokeSelftestPath?.[1],
+      topologyPath
+        ? "topology"
+        : revokeSelftestPath
+          ? "revoke_selftest"
+          : "tier",
     );
   }
 
@@ -413,15 +423,28 @@ async function operatorRoute(
   env: Env,
   ip: string,
   installId: string | undefined,
-  migration: boolean,
+  kind: "tier" | "topology" | "revoke_selftest",
 ): Promise<Response> {
   const p = await authenticate(req, env, "admin");
   if (isRefusal(p)) return refuse(env, "auth", p.code, req);
   const c = checkCsrf(req, env, p);
   if (c) return refuse(env, "csrf", c.code, req);
   return guard(async () => {
-    if (migration) {
+    if (kind === "topology") {
       const r = await migrateTopology(
+        env,
+        p,
+        installId,
+        () => readJsonBody(req),
+        { kind: "http", client: { ip, host: new URL(req.url).hostname } },
+      );
+      return Response.json(r.body, {
+        status: r.status,
+        headers: { "cache-control": "no-store", ...r.headers },
+      });
+    }
+    if (kind === "revoke_selftest") {
+      const r = await revokeSelftestTokens(
         env,
         p,
         installId,

@@ -85,6 +85,7 @@ const VERB: Record<string, string> = {
   "ci_token.reserve": "reserved a deploy token ID",
   "ci_token.mint": "minted a deploy token",
   "ci_token.revoke": "revoked a deploy token",
+  "ci_token.revoke_abandoned": "revoked abandoned deploy tokens",
   "ci_token.sweep": "cleared old deploy tokens",
   "owner_token.reissue": "reissued the owner's token",
   "turnstile.rotate": "rotated the bot-check keys",
