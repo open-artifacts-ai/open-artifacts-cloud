@@ -265,6 +265,7 @@ describe("shared installs", () => {
     expect(soloStart).toHaveBeenCalledExactlyOnceWith(id, {
       installId: id,
       origin: "https://shared-solo.open-artifacts-staging.app",
+      email: EMAIL,
     });
     expect(w.mail).toHaveLength(1);
     expect(w.fake.writes()).toHaveLength(0);

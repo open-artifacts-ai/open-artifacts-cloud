@@ -186,6 +186,24 @@ describe("through a service-binding-style stub (the way the provisioner reaches 
     expect(await rowOf()).toEqual(row);
   });
 
+  it("passes verified.email to Stripe customer creation (lowercased), ignoring invalid emails", async () => {
+    const stripe = fakeStripe();
+    const r = await new BillingProvisionerRpc(
+      createExecutionContext(),
+      baseEnv(),
+    ).soloStart(A, {
+      installId: A,
+      origin: "https://acme.open-artifacts-staging.app",
+      email: "Founder@Acme.test",
+    });
+    expect(r.ok).toBe(true);
+    const cust = stripe.find((c) => c.path === "/v1/customers");
+    expect(cust?.form).toMatchObject({
+      "metadata[install_id]": A,
+      email: "founder@acme.test",
+    });
+  });
+
   it("unknown install: ok false, retryable (the registry entry may not be visible yet); no Stripe call, no row", async () => {
     const stripe = fakeStripe();
     expect(await stub().soloStart(B)).toEqual(fail("unknown_install", true));

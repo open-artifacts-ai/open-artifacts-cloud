@@ -28,6 +28,8 @@ export interface SoloStartView {
 export interface SoloStartInstall {
   installId: string;
   origin: string;
+  /** Optional signup owner email to populate the Stripe Customer on creation. */
+  email?: string;
 }
 
 /**

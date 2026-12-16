@@ -66,6 +66,8 @@ export interface CustomerInput {
   installId: string;
   /** Billing's key for this install, e.g. cust-<installId>: a retry is one customer. */
   idempotencyKey: string;
+  /** Optional owner/billing email to set on the Stripe customer at creation. */
+  email?: string;
   /**
    * A Stripe test clock to attach the customer to (staging only: the Solo
    * trial can then be advanced instead of waited out).
@@ -279,6 +281,7 @@ export async function createCustomer(
     "/v1/customers",
     {
       "metadata[install_id]": check(INSTALL, "installId", input.installId),
+      ...(input.email === undefined ? {} : { email: input.email }),
       ...(input.testClockId === undefined
         ? {}
         : { test_clock: check(TEST_CLOCK, "testClockId", input.testClockId) }),

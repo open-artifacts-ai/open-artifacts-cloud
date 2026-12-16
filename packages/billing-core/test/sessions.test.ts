@@ -248,6 +248,25 @@ describe("createCustomer", () => {
     expect(form(s)).toEqual({ "metadata[install_id]": "iabc123def45" });
   });
 
+  it("includes email when provided", async () => {
+    const { seen, f } = fake({
+      id: "cus_Test2",
+      object: "customer",
+      email: "founder@acme.test",
+      metadata: { install_id: "iabc123def45" },
+    });
+    expect(
+      await createCustomer(
+        { ...input, email: "founder@acme.test" },
+        { secretKey: KEY, fetch: f },
+      ),
+    ).toEqual({ id: "cus_Test2" });
+    expect(form(seen[0] as Seen)).toEqual({
+      "metadata[install_id]": "iabc123def45",
+      email: "founder@acme.test",
+    });
+  });
+
   it("refuses a live key, a bad install id or key before any call", async () => {
     const { seen, f } = fake({ id: "cus_Test1" });
     const bad = [

@@ -506,6 +506,7 @@ async function customerFor(
   now: number,
   /** Staging test clocks (test-clock.ts): this install's customer is on one. */
   clocked = false,
+  email?: string,
 ): Promise<string> {
   const read = async () =>
     (await db.prepare(CLOCK_SQL).bind(install).first<{
@@ -547,6 +548,15 @@ async function customerFor(
       console.log("billing test_clock mapped", install);
     }
   }
+  const contactEmail =
+    address(email) ??
+    (
+      await db
+        .prepare("SELECT email FROM contacts WHERE install_id = ?1")
+        .bind(install)
+        .first<{ email: string }>()
+    )?.email ??
+    undefined;
   const { id } = await stripe(install, () =>
     createCustomer(
       {
@@ -556,6 +566,7 @@ async function customerFor(
         idempotencyKey: testClockId
           ? `cust-${install}-${testClockId}`
           : `cust-${install}`,
+        ...(contactEmail ? { email: contactEmail } : {}),
         ...(testClockId ? { testClockId } : {}),
       },
       cfg,
@@ -958,6 +969,7 @@ async function soloStartCore(
   now: number,
   /** The install's origin when the caller verified it (#845); else read from the registry. */
   origin?: string,
+  email?: string,
 ): Promise<SoloStartResult> {
   const priceId = env.STRIPE_PRICE_SOLO_MONTHLY;
   if (typeof priceId !== "string" || !PRICE_ID.test(priceId)) {
@@ -1003,6 +1015,7 @@ async function soloStartCore(
       origin ??
         (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
     ),
+    email,
   );
   const sub = await stripe(install, () =>
     createSoloTrialSubscription(
@@ -1083,14 +1096,18 @@ async function provisionerSoloStart(
     // #845: the provisioner's verified install needs no registry read (and
     // leaves lookupInstall's cache alone).
     const origin = verifiedOrigin(env, install, verified);
-    if (origin !== null) return await soloStartCore(env, install, now, origin);
+    const email =
+      address((verified as Partial<SoloStartInstall> | undefined)?.email) ??
+      undefined;
+    if (origin !== null)
+      return await soloStartCore(env, install, now, origin, email);
     // The provisioner writes the entry before it calls; KV takes time to show
     // it, so "not there" is retryable.
     if (!(await lookupInstall(env.BROKER_REGISTRY, install, now))) {
       console.log("billing solo unknown_install", install);
       return soloFail("unknown_install");
     }
-    return await soloStartCore(env, install, now);
+    return await soloStartCore(env, install, now, undefined, email);
   } catch (e) {
     if (e instanceof StripeFailure) {
       // A 4xx Stripe refused outright (other than 409, in progress, and 408,
@@ -1962,11 +1979,13 @@ const STRIPE_VERIFIED_SQL = `UPDATE contacts SET stripe_verify_at = NULL, stripe
     AND (SELECT stripe_customer_id FROM tiers WHERE install_id = ?1) IS ?5`;
 const STRIPE_TRIED_SQL =
   "UPDATE contacts SET stripe_tried_at = ?2 WHERE install_id = ?1";
-// Due: dirty, a read-back due, or (after a handover) a customer mapped that
-// the confirmation was not for.
+// Due: dirty, a read-back due, a customer mapped without a confirmation yet
+// (including seq 0 so no-card trial customers with no email get backfilled),
+// or (after a handover) a customer mapped that the confirmation was not for.
 const STRIPE_DUE_SQL = `SELECT c.install_id FROM contacts c
   LEFT JOIN tiers t ON t.install_id = c.install_id
   WHERE c.stripe_seq < c.seq OR c.stripe_verify_at <= ?1
+    OR (t.stripe_customer_id IS NOT NULL AND c.stripe_customer IS NOT t.stripe_customer_id)
     OR (c.seq > 0 AND c.stripe_customer IS NOT t.stripe_customer_id)
   ORDER BY c.stripe_tried_at, c.install_id LIMIT ?2`;
 const CONTACTS_SQL =
@@ -2054,7 +2073,8 @@ type Latest = {
 
 /** Stripe confirmed on the latest contact, for the customer mapped now. */
 const settled = (c: Latest) =>
-  c.seq === 0 || (c.stripe_seq >= c.seq && c.stripe_customer === c.customer);
+  (c.seq === 0 && c.customer === null) ||
+  (c.stripe_seq >= c.seq && c.stripe_customer === c.customer);
 
 function contactStripe(env: Env): StripeConfig {
   return {
@@ -2114,6 +2134,34 @@ async function writeStripe(
     return ok.meta.changes > 0;
   }
   const cfg = contactStripe(env);
+  if (cur.seq === 0) {
+    let existing: string | null;
+    try {
+      existing = await stripe(install, () =>
+        retrieveCustomerEmail({ customerId }, cfg),
+      );
+    } catch (e) {
+      await db.prepare(STRIPE_DIRTY_SQL).bind(install).run();
+      throw e;
+    }
+    // At seq 0 (no handover yet), never overwrite a non-null email already
+    // collected by Stripe Checkout or set at customer creation.
+    if (existing !== null) {
+      const latest = await db
+        .prepare(CONTACT_LATEST_SQL)
+        .bind(install)
+        .first<Latest>();
+      if (latest && latest.seq === 0) {
+        const ok = await db
+          .prepare(STRIPE_CONFIRM_SQL)
+          .bind(install, gen, 0, null, customerId)
+          .run();
+        return ok.meta.changes > 0;
+      }
+      await db.prepare(STRIPE_DIRTY_SQL).bind(install).run();
+      return false;
+    }
+  }
   let held: string | null;
   try {
     await stripe(install, () =>
@@ -2169,7 +2217,7 @@ async function verifyStripe(env: Env, install: string, now: number) {
         retrieveCustomerEmail({ customerId }, contactStripe(env)),
       )
     : cur.email;
-  if (sameEmail(held, cur.email)) {
+  if (cur.seq === 0 ? held !== null : sameEmail(held, cur.email)) {
     const ok = await db
       .prepare(STRIPE_VERIFIED_SQL)
       .bind(install, cur.stripe_gen, cur.seq, now, customerId)
