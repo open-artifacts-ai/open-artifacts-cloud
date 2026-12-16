@@ -1,5 +1,5 @@
 # The public open-artifacts release this repo builds on.
 # overlay.sh refuses a public checkout whose HEAD is not exactly this sha.
 # Bump both lines together, in one PR, with the regenerated pnpm-lock.yaml.
-tag=v0.516.4
-sha=9a2b2d779f276c0804b0632cfb8843eeff09f960
+tag=v0.517.0
+sha=79d8dc2ac2de9b7b8f87feb090d9d587e2078278
