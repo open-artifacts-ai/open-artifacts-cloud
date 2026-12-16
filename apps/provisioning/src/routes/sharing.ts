@@ -10,7 +10,7 @@ import {
 } from "@oa/auth-core/sharing";
 import { lookupInstall } from "@oa/broker-core";
 import { GATE_INSTALL_HEADER } from "@oa/broker-core/gate-header";
-import { isInstallId } from "@oa/provision/names";
+import { HOSTED_DOMAINS, isInstallId } from "@oa/provision/names";
 import { z } from "zod";
 import { hmac16, sha256Hex } from "../auth/crypto.js";
 import { readJsonBody } from "../body.js";
@@ -26,6 +26,7 @@ import {
 
 const ORIGIN = "https://sharing.oa.internal";
 const HOME = "/xshare/v1/home";
+const CAPABILITY = "/xshare/v1/home-capability";
 const CONFIRM = "/xshare/v1/confirm-home";
 const life = 30 * 24 * 3600;
 const query = z.strictObject({
@@ -85,6 +86,19 @@ type Install = {
 };
 const INSTALL = `SELECT i.id,i.app_host,i.broker_kid,i.topology FROM installs i JOIN install_lifecycle l ON i.id=l.install_id WHERE ${ACTIVE}`;
 
+async function registeredKey(
+  env: Env,
+  source: Install,
+  kid: string,
+  now: number,
+) {
+  if (!env.BROKER_REGISTRY || !source.broker_kid) return null;
+  const entry = await lookupInstall(env.BROKER_REGISTRY, source.id, now * 1000);
+  if (!entry || entry.origin !== `https://${source.app_host}`) return null;
+  const x = entry.keys.find((k) => k.kid === kid)?.x;
+  return x && (await keyId(x)) === kid ? x : null;
+}
+
 async function activeKey(
   env: Env,
   source: Install,
@@ -92,11 +106,8 @@ async function activeKey(
   now: number,
   iat: number,
 ) {
-  if (!env.BROKER_REGISTRY || !source.broker_kid) return null;
-  const entry = await lookupInstall(env.BROKER_REGISTRY, source.id, now * 1000);
-  if (!entry || entry.origin !== `https://${source.app_host}`) return null;
-  const x = entry.keys.find((k) => k.kid === kid)?.x;
-  if (!x || (await keyId(x)) !== kid) return null;
+  const x = await registeredKey(env, source, kid, now);
+  if (!x) return null;
   const db = env.PLATFORM_DB;
   // Bootstrap from a trusted registry key only when the primary agrees.
   // Never update a retired or revoked record. Rotation caps the old key
@@ -184,11 +195,28 @@ export async function authorizeSharing(
       req.url !== ORIGIN + path ||
       req.method !== "POST" ||
       req.headers.get("content-type") !== "application/json" ||
-      ![NOTES_PATH, REQUESTS_PATH, HOME, CONFIRM].includes(path) ||
+      ![NOTES_PATH, REQUESTS_PATH, HOME, CONFIRM, CAPABILITY].includes(path) ||
       !(await stores(env, []))
     )
       return empty(404);
     const db = env.PLATFORM_DB;
+    // Dispatch only. Neither tenant gate forwards this path. Discovery is
+    // read-only: the current key may be new, but never retired or revoked.
+    if (path === CAPABILITY) {
+      if (env.APP_DOMAIN !== HOSTED_DOMAINS[env.OA_ENV].app) return empty(404);
+      const owner = await db
+        .prepare(`${INSTALL} AND i.id=?1 AND NOT EXISTS (
+          SELECT 1 FROM sharing_key k WHERE k.install_id=i.id AND k.kid=i.broker_kid
+          AND (k.revoked_s IS NOT NULL OR k.start_s>?2 OR k.end_s<=?2))`)
+        .bind(sourceId, now)
+        .first<Install>();
+      return empty(
+        owner?.broker_kid &&
+          (await registeredKey(env, owner, owner.broker_kid, now))
+          ? 204
+          : 404,
+      );
+    }
     const source = await db
       .prepare(`${INSTALL} AND i.id=?1`)
       .bind(sourceId)

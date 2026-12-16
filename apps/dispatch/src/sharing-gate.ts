@@ -6,6 +6,8 @@ import {
 import { GATE_INSTALL_HEADER } from "@oa/broker-core/gate-header";
 import {
   appHostFor,
+  HOSTED_DOMAINS,
+  isAppHost,
   isInstallId,
   names,
   type Env as OaEnv,
@@ -59,6 +61,52 @@ export function sharingProps(
 ) {
   if (!env.LOGIN || !gates.SharingGate || !isInstallId(installId)) return {};
   return { SHARING: gates.SharingGate({ props: { installId } }) };
+}
+
+// Only Profile's /me responses and the old home's confirmation need the
+// signup link. Check the same rollout as /sharing through provisioning's
+// private binding. A scheduler tick or an incoming note gets only the relay.
+export async function requestSharingProps(
+  gates: Gates,
+  installId: string,
+  env: Pick<Env, "LOGIN" | "OA_ENV">,
+  req: Request,
+) {
+  const props = sharingProps(gates, installId, env);
+  if (!props.SHARING || !env.LOGIN || env.OA_ENV !== "staging") return props;
+  const { hostname, pathname } = new URL(req.url);
+  if (
+    !isAppHost(hostname, env.OA_ENV) ||
+    !(
+      (pathname === "/api/v1/me" &&
+        (req.method === "GET" || req.method === "PATCH")) ||
+      (pathname === "/api/v1/xshare/home/confirm" && req.method === "POST")
+    )
+  )
+    return props;
+  try {
+    const res = await env.LOGIN.fetch(
+      new Request(`${ORIGIN}/xshare/v1/home-capability`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [GATE_INSTALL_HEADER]: installId,
+        },
+        body: "{}",
+        redirect: "manual",
+        signal: AbortSignal.timeout(2000),
+      }),
+    );
+    await res.body?.cancel();
+    if (res.status === 204)
+      return {
+        ...props,
+        SHARING_HOME_URL: `https://signup.${HOSTED_DOMAINS[env.OA_ENV].app}/sharing`,
+      };
+  } catch {
+    // Older or unreachable provisioning must not take down /me.
+  }
+  return props;
 }
 
 // Preserve exact signed bytes (including a leading BOM for the codec to

@@ -685,6 +685,93 @@ describe("shared and dedicated routing", () => {
     CONTENT_SIGNING_KEY: "sign",
   };
   const tenant = { installId: A, vars };
+  it.each(["dedicated", "shared"])(
+    "advertises signup only for a live home on the current %s install",
+    async (topology) => {
+      const f = fakes({
+        ...MAP,
+        [host]: topology === "shared" ? `shared:${A}` : A,
+      });
+      const probe = vi.fn(
+        async (_req: Request) => new Response(null, { status: 204 }),
+      );
+      const shared: unknown[] = [];
+      Object.assign(f.env, {
+        LOGIN: { fetch: probe },
+        TENANT_CONFIG: {
+          fetch: async () =>
+            topology === "shared"
+              ? Response.json(tenant)
+              : new Response(null, { status: 204 }),
+        },
+        SHARED_APP: {
+          async forTenant(props: unknown) {
+            shared.push(props);
+            return { fetch: async () => new Response("ok") };
+          },
+        },
+      });
+      const request = async (method: string, path: string) => {
+        const req = new Request(`https://${host}${path}`, {
+          method,
+          headers: { cookie: "session=private", "x-oa-gate-install": B },
+          body: method !== "GET" ? "private" : undefined,
+        });
+        expect((await call(f.env, req)).status).toBe(200);
+        expect(req.bodyUsed).toBe(false);
+        const props =
+          shared.at(-1) ?? (f.args.at(-1) as { props: unknown }).props;
+        expect(props).toMatchObject({
+          SHARING: { sharingGate: { installId: A } },
+        });
+        return props;
+      };
+      for (const [method, path] of [
+        ["GET", "/api/v1/me"],
+        ["PATCH", "/api/v1/me"],
+        ["POST", "/api/v1/xshare/home/confirm"],
+      ] as const) {
+        expect(await request(method, path)).toHaveProperty(
+          "SHARING_HOME_URL",
+          "https://signup.open-artifacts-staging.app/sharing",
+        );
+        const check = probe.mock.calls.at(-1)?.[0];
+        if (!check) throw new Error("Missing home capability check");
+        expect(check.url).toBe(
+          "https://sharing.oa.internal/xshare/v1/home-capability",
+        );
+        expect(check.headers.get("x-oa-gate-install")).toBe(A);
+        expect(check.headers.has("cookie")).toBe(false);
+        expect(await check.text()).toBe("{}");
+      }
+      probe
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }))
+        .mockRejectedValueOnce(new Error("provisioning down"));
+      for (let i = 0; i < 3; i++)
+        expect(await request("GET", "/api/v1/me")).not.toHaveProperty(
+          "SHARING_HOME_URL",
+        );
+      expect(await request("GET", "/api/v1/xshare/inbox")).not.toHaveProperty(
+        "SHARING_HOME_URL",
+      );
+      expect(probe).toHaveBeenCalledTimes(6);
+    },
+  );
+  it("never probes signup on prod, the content host or an install without a relay", async () => {
+    const prod = "acme.open-artifacts.app";
+    const f = fakes({ ...MAP, [prod]: A });
+    const probe = vi.fn(async () => new Response(null, { status: 204 }));
+    await call(f.env, `https://${host}/api/v1/me`);
+    Object.assign(f.env, { LOGIN: { fetch: probe } });
+    await call(f.env, `https://${vars.CONTENT_HOST}/api/v1/me`);
+    f.env.OA_ENV = "prod";
+    await call(f.env, `https://${prod}/api/v1/me`);
+    expect(probe).not.toHaveBeenCalled();
+    expect(f.args).toHaveLength(3);
+    for (const args of f.args)
+      expect(args).not.toHaveProperty("props.SHARING_HOME_URL");
+  });
   it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
     const f = fakes();
     const proof = {

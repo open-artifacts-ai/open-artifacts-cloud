@@ -168,6 +168,49 @@ const filter = async (p: Person, id = GRANT) => {
 };
 
 describe("platform sharing", () => {
+  it("admits home discovery only for a serving install while signup is active", async () => {
+    const check = () => call(a.id, "/xshare/v1/home-capability", "{}");
+    const active = await check();
+    expect(active.status).toBe(204);
+    expect(await active.text()).toBe("");
+    expect(
+      await db.prepare("SELECT count(*) n FROM sharing_key").first("n"),
+    ).toBe(0);
+    enabled = false;
+    expect((await check()).status).toBe(404);
+    enabled = true;
+    for (const field of [
+      "MEMBER_INDEX",
+      "SHARING_EVIDENCE",
+      "MEMBER_STORE_KEY",
+      "BROKER_REGISTRY",
+    ] as const) {
+      env = { ...world(), [field]: undefined };
+      expect((await check()).status).toBe(404);
+    }
+    env = { ...world(), OA_ENV: "prod" };
+    expect((await check()).status).toBe(404);
+    env = { ...world(), APP_DOMAIN: "wrong.example.org" };
+    expect((await check()).status).toBe(404);
+    env = world();
+    await db
+      .prepare("UPDATE install_lifecycle SET suspended_at=? WHERE install_id=?")
+      .bind(t * 1000, a.id)
+      .run();
+    expect((await check()).status).toBe(404);
+  });
+  it("withdraws discovery for an unregistered or revoked broker key", async () => {
+    const check = () => call(a.id, "/xshare/v1/home-capability", "{}");
+    const original = a.x;
+    a.x = b.x;
+    expect((await check()).status).toBe(404);
+    a.x = original;
+    clearRegistryCache();
+    expect((await auth(await note())).status).toBe(202);
+    expect((await check()).status).toBe(204);
+    await db.prepare("UPDATE sharing_key SET revoked_s=?").bind(t).run();
+    expect((await check()).status).toBe(404);
+  });
   it("requires platform enablement, registered source, live key, route, fresh bytes and nonce", async () => {
     const text = await note();
     enabled = false;
@@ -438,6 +481,9 @@ describe("platform sharing", () => {
         },
       );
     expect((await gate(a, "/arbitrary", "")).status).toBe(404);
+    expect((await gate(a, "/xshare/v1/home-capability", "{}")).status).toBe(
+      404,
+    );
     expect((await gate(a, `${NOTES_PATH}?x=1`, "")).status).toBe(404);
     const signed = await note();
     const receipt = await gate(a, NOTES_PATH, signed);
