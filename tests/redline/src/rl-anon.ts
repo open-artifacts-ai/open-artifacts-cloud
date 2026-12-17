@@ -108,6 +108,10 @@ export const KEY_TABLE: Record<string, KeyRow> = {
     paced: true,
     why: "bus roles and links writes, per member",
   },
+  "bus-send:ip:": {
+    paced: false,
+    why: "POST /bus/send, per IP; no suite case",
+  },
   "desktop:consent:u:": {
     paced: false,
     why: "GET /auth/desktop/authorize with a session, per user; no suite case",
