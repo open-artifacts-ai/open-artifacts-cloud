@@ -21,6 +21,26 @@ const settings = JSON.stringify({
     ],
   },
 });
+const stagingRecallSettings = JSON.stringify({
+  success: true,
+  result: {
+    bindings: [
+      { name: "FILES", bucket_name: "oa-s-shared-files" },
+      {
+        name: "TENANT_CONFIG",
+        service: "oa-s-provisioner",
+        entrypoint: "WorkspaceWakeConfig",
+      },
+      { name: "WORKSPACE_DB", class_name: "WorkspaceDbDO" },
+      { name: "AI", type: "ai" },
+      {
+        name: "RECALL_INDEX",
+        type: "vectorize",
+        index_name: "oa-s-shared-recall",
+      },
+    ],
+  },
+});
 function run(
   mode: string,
   over: Record<string, string> = {},
@@ -60,14 +80,23 @@ describe("shared App release", () => {
   it("has no public target and binds every SQLite class once", () => {
     const c = JSON.parse(readFileSync(join(root, config), "utf8"));
     expect(Object.keys(c.env)).toEqual(["staging", "prod"]);
+    const s = c.env.staging;
+    expect(s.ai).toEqual({ binding: "AI" });
+    expect(s.vectorize).toEqual([
+      { binding: "RECALL_INDEX", index_name: "oa-s-shared-recall" },
+    ]);
+    // Prod recall bindings (oa-p-shared-recall) stay off until staging
+    // verification passes and owner approval lands on an Ask card (cloud #744).
+    expect(c.env.prod.ai).toBeUndefined();
+    expect(c.env.prod.vectorize).toBeUndefined();
+    const { ai: _ai, vectorize: _vec, ...stagingWithoutRecall } = s;
     expect(c.env.prod).toEqual(
       JSON.parse(
-        JSON.stringify(c.env.staging)
+        JSON.stringify(stagingWithoutRecall)
           .replaceAll("oa-s-", "oa-p-")
           .replaceAll("90010", "90020"),
       ),
     );
-    const s = c.env.staging;
     expect(s).toMatchObject({
       name: "oa-s-shared-app",
       workers_dev: false,
@@ -170,13 +199,26 @@ describe("shared App release", () => {
       "pnpm --filter @oa/server build",
       expect.stringMatching(/--env staging .*--dry-run$/),
     ]);
-    const r = run("--release");
+    const r = run("--release", { FX: stagingRecallSettings });
     expect(r.code).toBe(0);
     expect(r.log).toEqual([
       expect.stringMatching(/wrangler deploy --env staging .*--tag v0.911.0$/),
       expect.stringContaining("/workers/scripts/oa-s-shared-app/settings"),
     ]);
+    // Pre-rollout --probe still passes without AI/RECALL_INDEX, while staging
+    // --release and --bootstrap require both bindings on oa-s-shared-recall.
+    expect(run("--probe", { FX: settings }).code).toBe(0);
+    expect(run("--release", { FX: settings }).code).toBe(1);
+    expect(
+      run("--release", {
+        FX: stagingRecallSettings.replace(
+          "oa-s-shared-recall",
+          "oa-p-shared-recall",
+        ),
+      }).code,
+    ).toBe(1);
     expect(run("--release", { FX: "{}" }).code).toBe(1);
-    expect(run("--bootstrap").code).toBe(0);
+    expect(run("--bootstrap", { FX: stagingRecallSettings }).code).toBe(0);
+    expect(run("--bootstrap", { FX: settings }).code).toBe(1);
   });
 });
