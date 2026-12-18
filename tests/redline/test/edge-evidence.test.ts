@@ -101,11 +101,13 @@ describe("ray capture on resets", () => {
     server.closeAllConnections();
     await get("/ray/not-a-ray");
     await get("/ray/8f1c2d3e4a5b6c7d-iad");
-    await get(`/ray/${encodeURIComponent("abc")}`);
+    // The independently hashed host can contain any three hex digits.
+    // Keep this short malformed header distinct from that evidence.
+    await get("/ray/xyz");
     await expect(get("/cut")).rejects.toThrow("fetch failed");
     const n = takeFileNotes()[0] ?? "";
     expect(n).toMatch(/no ray seen$/);
-    expect(n).not.toMatch(/not-a-ray|iad|abc/);
+    expect(n).not.toMatch(/not-a-ray|iad|xyz/);
   });
 
   it("counts responses per edge location, most first; the note is `edge: ...`", async () => {
