@@ -1,0 +1,456 @@
+// The staging red-line lock holder publishes and leases in one D1 batch.
+// No fetches, creates, job waits or upgrades on this path.
+import {
+  type Binding,
+  type Bindings,
+  checkSet,
+  consumers,
+  DAY,
+  ENABLED,
+  FIXTURES,
+  fixtureMode,
+  IDLE,
+  MAY_VERIFY,
+  optionalRoles,
+  type Role,
+  type RoleSet,
+  RUNNABLE,
+  readSet,
+  requiredRoles,
+  STALE_MS,
+  VERIFIED,
+} from "./fixture-registry.js";
+
+export type Suite = "nightly" | "candidate";
+export type Run = {
+  runId: string;
+  suite: Suite;
+  target: string;
+  practice?: boolean;
+};
+type Coverage = {
+  state: "pending" | "running" | "passed" | "failed";
+  revision: number;
+  run_id: string;
+  pending_since: number | null;
+};
+export type Snapshot = {
+  status:
+    | "waiting"
+    | "pending"
+    | "observe"
+    | "ready"
+    | "running"
+    | "passed"
+    | "failed"
+    | "blocked";
+  revision?: number;
+  bindings?: Bindings;
+  alert?: boolean;
+  maintenance?: boolean;
+  recovery?: boolean;
+  pendingSince?: number;
+  provenRun?: string;
+};
+const FRESH_MS = 5 * 60_000;
+// redline timeout 150 min, plus the finish job. A lost runner is fenced
+// through the maximum run, even when the next workflow already holds the lock.
+export const LEASE_MS = 165 * 60_000;
+const needed = (suite: Suite) =>
+  new Set(
+    consumers[
+      suite === "candidate" ? "redline-staging.yml" : "redline-nightly.yml"
+    ] as Role[],
+  );
+const coverage = (db: D1Database, r: Run) =>
+  db
+    .prepare("SELECT * FROM staging_fixture_coverage WHERE tag=?1 AND suite=?2")
+    .bind(r.target, r.suite)
+    .first<Coverage>();
+
+// A full, passing run stays recorded even when cleanup has a grace period.
+// Only 06b can complete retirement. A later selection can report that same
+// proof without rerunning tests or crediting a candidate, drill or observation.
+// A later agent-only cutover is harmless. Every actual nightly binding must
+// still match its own released lease, including both bus endpoints.
+async function provenRun(db: D1Database, r: Run) {
+  if (r.suite !== "nightly" || r.practice) return {};
+  const row = await db
+    .prepare(`SELECT c.run_id FROM staging_fixture_coverage c
+    JOIN staging_fixture_sets ON c.revision<=staging_fixture_sets.revision
+    WHERE c.tag=?1 AND c.suite='nightly' AND c.state='passed'
+      AND target=?1 AND published_target=?1 AND ${VERIFIED} AND ${ENABLED}
+      AND NOT EXISTS (SELECT 1 FROM json_each(?2) role WHERE NOT EXISTS (
+        SELECT 1 FROM staging_fixture_leases l JOIN json_each(staging_fixture_sets.bindings) b
+          ON l.install_id=json_extract(b.value,'$.installId') AND l.generation=json_extract(b.value,'$.generation')
+        WHERE b.key=role.value AND l.purpose='nightly' AND l.run_id=c.run_id
+          AND l.lease_id='suite-'||c.run_id AND l.released_at IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM staging_fixtures
+        WHERE role IS NOT NULL AND (role_state IN ('preparing','retiring')
+          OR (role_state='retained' AND (repair IS NOT NULL OR verified_version IS NOT ?1))))`)
+    .bind(r.target, JSON.stringify([...needed("nightly")]))
+    .first<{ run_id: string }>();
+  return row ? { provenRun: row.run_id } : {};
+}
+
+// Same abort-on-false primitive as the provisioning API's job guard.
+function expect(db: D1Database, exists: string, ...args: unknown[]) {
+  return db
+    .prepare(`INSERT INTO jobs(id) SELECT NULL WHERE NOT EXISTS (${exists})`)
+    .bind(...args);
+}
+
+const CURRENT = `SELECT 1 FROM staging_fixture_sets WHERE target=?1 AND revision=?2 AND ${VERIFIED} AND ${ENABLED}`;
+const verified = `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
+  AND f.generation=?4 AND f.slug=?5 AND f.topology=?6 AND f.verified_version=?7
+  AND f.role_state IN ('preparing','retained') AND f.migration_held=0 AND f.repair IS NULL
+  AND f.verified_at BETWEEN ?1-${FRESH_MS} AND ?1 AND i.row_version=f.verified_row_version
+  AND (i.version=?7 OR (i.topology='shared' AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id)))
+  AND ${RUNNABLE} AND ${MAY_VERIFY}`;
+const params = (now: number, role: Role, b: Binding, target: string) => [
+  now,
+  b.installId,
+  role,
+  b.generation,
+  b.slug,
+  b.topology,
+  target,
+];
+
+function swapStatements(
+  db: D1Database,
+  set: RoleSet,
+  next: Bindings,
+  now: number,
+  required: Set<Role>,
+) {
+  const ops = [
+    expect(
+      db,
+      CURRENT +
+        ` AND prepared=?3 AND prepared_at BETWEEN ?4-${FRESH_MS} AND ?4
+      AND bindings=?5`,
+      set.target,
+      set.revision,
+      set.prepared,
+      now,
+      set.bindings,
+    ),
+  ];
+  for (const [key, b] of Object.entries(next)) {
+    const role = key as Role;
+    if (required.has(role))
+      ops.push(expect(db, verified, ...params(now, role, b, set.target)));
+    else
+      ops.push(
+        expect(
+          db,
+          `SELECT 1 FROM staging_fixtures WHERE role=?1 AND role_state='retained'
+      AND install_id=?2 AND generation=?3`,
+          role,
+          b.installId,
+          b.generation,
+        ),
+      );
+  }
+  // All outgoing rows, including a bootstrap generation before the first
+  // publication, must have a proven successor or a completed removal scan.
+  ops.push(
+    expect(
+      db,
+      `SELECT 1 WHERE NOT EXISTS (
+    SELECT 1 FROM staging_fixtures f LEFT JOIN json_each(?2) n ON n.key=f.role
+    LEFT JOIN installs i ON i.id=f.install_id
+    WHERE f.role_state='retained' AND f.install_id IS NOT json_extract(n.value,'$.installId')
+      AND (f.operator_hold<>0 OR NOT (${IDLE}) OR coalesce(i.lease_until,0)>?1
+        OR EXISTS (SELECT 1 FROM jobs WHERE install_id=f.install_id AND status IN ('queued','running'))
+        OR CASE WHEN n.key IS NULL THEN
+          f.role NOT IN (SELECT value FROM json_each(?4))
+          OR f.unreferenced_at IS NULL OR f.last_scan_at IS NULL OR f.last_scan_at-f.unreferenced_at<${DAY}
+          OR f.role IN (SELECT value FROM json_each(?3))
+        ELSE NOT EXISTS (SELECT 1 FROM staging_fixtures p WHERE p.role=f.role AND p.role_state='preparing'
+          AND p.replaces_id=f.install_id AND p.generation>f.generation AND p.verified_predecessor_row=i.row_version
+          AND p.install_id=json_extract(n.value,'$.installId') AND f.repair='replace') END))`,
+      now,
+      set.prepared,
+      JSON.stringify([...required]),
+      JSON.stringify(optionalRoles),
+    ),
+  );
+  ops.push(
+    db
+      .prepare(`UPDATE staging_fixtures AS f SET role_state='retiring',retire_at=?1,
+      expires_at=max(?1,coalesce((SELECT max(coalesce(l.released_at,l.expires_at)) FROM staging_fixture_leases l
+        WHERE l.install_id=f.install_id AND l.generation=f.generation),0)),updated_at=?1
+    WHERE role_state='retained' AND NOT EXISTS (SELECT 1 FROM json_each(?2) n
+      WHERE n.key=f.role AND f.install_id=json_extract(n.value,'$.installId'))`)
+      .bind(now, set.prepared),
+  );
+  ops.push(
+    db
+      .prepare(`UPDATE staging_fixtures AS f SET role_state='retained',updated_at=?1
+      WHERE role_state='preparing' AND EXISTS (SELECT 1 FROM json_each(?2) n
+        WHERE n.key=f.role AND f.install_id=json_extract(n.value,'$.installId'))`)
+      .bind(now, set.prepared),
+  );
+  ops.push(
+    db
+      .prepare(`UPDATE staging_fixture_sets SET revision=revision+1,bindings=prepared,
+      published_target=target,prepared=NULL,prepared_at=NULL,updated_at=?1
+      WHERE environment='staging' AND revision=?2 AND target=?3`)
+      .bind(now, set.revision, set.target),
+  );
+  return ops;
+}
+
+export async function pending(
+  db: D1Database,
+  r: Run,
+  now: number,
+): Promise<Snapshot> {
+  if (r.practice) return { status: "pending" };
+  const row = await db
+    .prepare(`INSERT INTO staging_fixture_coverage
+    (tag,suite,state,revision,run_id,pending_since,updated_at)
+    SELECT target,?1,'pending',revision,?2,?3,?3 FROM staging_fixture_sets
+    WHERE target=?4 AND ${ENABLED} AND ${VERIFIED}
+    ON CONFLICT(tag,suite) DO UPDATE SET updated_at=?3 WHERE state='pending' RETURNING *`)
+    .bind(r.suite, r.runId, now, r.target)
+    .first<Coverage>();
+  if (!row) return { status: (await coverage(db, r))?.state ?? "blocked" };
+  // Tick timestamps are not progress. Only a first verified readback of
+  // this tag or a successful hop/create/proof for a required role counts.
+  const progress = await db
+    .prepare(`SELECT max(at) AS at FROM (
+      SELECT progress_at AS at FROM staging_fixtures WHERE verified_version=?1
+        AND role IN (SELECT value FROM json_each(?2))
+      UNION ALL SELECT j.updated_at FROM jobs j JOIN staging_fixtures f ON f.install_id=j.install_id
+        WHERE f.role IN (SELECT value FROM json_each(?2)) AND j.status='done'
+          AND ((j.kind='upgrade' AND json_extract(j.args,'$.target')=?1 AND j.actor_key='system:staging-fixtures')
+            OR (f.prepared_for=?1 AND (j.id=f.signup_id OR
+                (j.kind='redline_creds' AND j.request_id LIKE 'fixture-proof-%'))))
+    ) WHERE at BETWEEN ?3 AND ?4`)
+    .bind(
+      r.target,
+      JSON.stringify([...needed(r.suite)]),
+      row.pending_since ?? now,
+      now,
+    )
+    .first<{ at: number | null }>();
+  const since = progress?.at ?? row.pending_since ?? now;
+  return {
+    status: "pending",
+    pendingSince: since,
+    alert: now - since >= STALE_MS,
+  };
+}
+
+export async function selectSet(
+  db: D1Database,
+  r: Run,
+  now: number,
+  action: "prepare" | "acquire" | "cutover",
+  options: { revision?: number; required?: Set<Role> } = {},
+): Promise<Snapshot> {
+  const mode = await fixtureMode(db, r.target);
+  if (mode !== "active") return { status: mode };
+  const set = await readSet(db);
+  if (!set || set.target !== r.target) return { status: "blocked" };
+  const old = r.practice ? null : await coverage(db, r);
+  const maint =
+    !!set.prepared &&
+    (set.bindings !== set.prepared || set.published_target !== set.target);
+  if (action !== "cutover" && old && old.state !== "pending")
+    return {
+      status: old.state,
+      maintenance: maint,
+      revision: set.revision,
+      ...(old.state === "passed" && !maint ? await provenRun(db, r) : {}),
+    };
+  if (options.revision !== undefined && set.revision !== options.revision)
+    return action === "cutover" ? { status: "blocked" } : pending(db, r, now);
+  const required = options.required ?? requiredRoles();
+  const publish = maint;
+  let entries: Bindings;
+  const revision = set.revision + Number(publish);
+  // A persistent runner refusal cannot send the same repaired generation
+  // back to the lock repeatedly. A new complete generation can recover.
+  if (
+    action !== "cutover" &&
+    r.suite === "nightly" &&
+    old?.state === "pending" &&
+    (await db
+      .prepare(
+        "SELECT 1 FROM staging_fixture_recoveries WHERE tag=?1 AND revision=?2",
+      )
+      .bind(r.target, revision)
+      .first())
+  )
+    return pending(db, r, now);
+  const wants = needed(r.suite);
+  if (publish) entries = checkSet(set.prepared!, required);
+  else {
+    entries = checkSet(set.bindings, new Set());
+    // Selection may proceed for a current smoke install while other roles
+    // are still catching up. It never publishes an incomplete set.
+    if (!set.revision || action === "cutover")
+      return action === "cutover"
+        ? { status: set.revision ? "ready" : "pending", revision: set.revision }
+        : pending(db, r, now);
+  }
+  const ops = publish
+    ? swapStatements(db, set, entries, now, required)
+    : [
+        expect(
+          db,
+          CURRENT + " AND bindings=?3",
+          set.target,
+          set.revision,
+          set.bindings,
+        ),
+      ];
+  const selected: Bindings = {};
+  if (action !== "cutover")
+    for (const role of wants) {
+      const b = entries[role];
+      if (
+        !b ||
+        !(await db
+          .prepare(verified)
+          .bind(...params(now, role, b, r.target))
+          .first())
+      )
+        return pending(db, r, now);
+      selected[role] = b;
+      ops.push(
+        expect(
+          db,
+          verified + " AND f.role_state='retained'",
+          ...params(now, role, b, r.target),
+        ),
+      );
+    }
+  if (action === "prepare")
+    return {
+      status: "ready",
+      revision: set.revision,
+      recovery: old?.state === "pending",
+    };
+  if (action === "acquire") {
+    // Only the nightly workflow schedules automatic recovery. A manually
+    // retried gate must not consume the full-suite recovery reservation.
+    if (r.suite === "nightly" && old?.state === "pending")
+      ops.push(
+        db
+          .prepare(`INSERT INTO staging_fixture_recoveries(tag,revision,run_id,created_at)
+      VALUES (?1,?2,?3,?4)`)
+          .bind(r.target, revision, r.runId, now),
+      );
+    if (!r.practice)
+      ops.push(
+        db
+          .prepare(`INSERT INTO staging_fixture_coverage (tag,suite,state,revision,run_id,updated_at)
+      VALUES (?1,?2,'running',?3,?4,?5)
+      ON CONFLICT(tag,suite) DO UPDATE SET state='running',revision=?3,run_id=?4,updated_at=?5
+      WHERE state='pending'`)
+          .bind(r.target, r.suite, revision, r.runId, now),
+      );
+    if (!r.practice)
+      ops.push(
+        expect(
+          db,
+          "SELECT 1 FROM staging_fixture_coverage WHERE tag=?1 AND suite=?2 AND state='running' AND run_id=?3",
+          r.target,
+          r.suite,
+          r.runId,
+        ),
+      );
+    for (const b of Object.values(selected)) {
+      ops.push(
+        db
+          .prepare(`UPDATE staging_fixtures SET lease_id=?1,expires_at=?2,
+        last_activity_at=?3,updated_at=?3 WHERE install_id=?4 AND generation=?5`)
+          .bind(
+            "suite-" + r.runId,
+            now + LEASE_MS,
+            now,
+            b.installId,
+            b.generation,
+          ),
+      );
+      ops.push(
+        db
+          .prepare(`INSERT INTO staging_fixture_leases
+        (lease_id,install_id,generation,run_id,purpose,created_at,expires_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7)`)
+          .bind(
+            "suite-" + r.runId,
+            b.installId,
+            b.generation,
+            r.runId,
+            r.suite,
+            now,
+            now + LEASE_MS,
+          ),
+      );
+    }
+  }
+  try {
+    await db.batch(ops);
+  } catch (e) {
+    if (!/constraint/i.test(String(e))) throw e;
+    return action === "cutover" ? { status: "pending" } : pending(db, r, now);
+  }
+  return {
+    status: "ready",
+    revision,
+    bindings: selected,
+    recovery: old?.state === "pending",
+  };
+}
+
+export async function finishSet(
+  db: D1Database,
+  r: Run,
+  now: number,
+  passed: boolean,
+  setupFailed = false,
+): Promise<Snapshot> {
+  if (setupFailed && passed) return { status: "blocked" };
+  const state = setupFailed ? "pending" : passed ? "passed" : "failed";
+  const settled = db
+    .prepare(`UPDATE staging_fixtures AS f SET
+    expires_at=min(expires_at,?1),last_activity_at=?1,updated_at=?1
+    WHERE lease_id=?2 AND ${IDLE} AND EXISTS (SELECT 1 FROM staging_fixture_leases l
+      WHERE l.install_id=f.install_id AND l.generation=f.generation AND l.lease_id=?2
+        AND l.released_at=?1 AND l.run_id=?3 AND l.purpose=?4)`)
+    .bind(now, "suite-" + r.runId, r.runId, r.suite);
+  if (r.practice) {
+    const [done] = await db.batch([
+      db
+        .prepare(`UPDATE staging_fixture_leases SET released_at=?1
+      WHERE lease_id=?2 AND run_id=?3 AND purpose=?4 AND released_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM staging_fixture_coverage WHERE run_id=?3 AND state='running')`)
+        .bind(now, "suite-" + r.runId, r.runId, r.suite),
+      settled,
+    ]);
+    return { status: done.meta.changes ? state : "blocked" };
+  }
+  const [result] = await db.batch([
+    db
+      .prepare(`UPDATE staging_fixture_coverage SET state=?1,updated_at=?2,
+      pending_since=CASE WHEN ?1='pending' THEN ?2 ELSE pending_since END
+      WHERE tag=?3 AND suite=?4 AND run_id=?5 AND state='running'`)
+      .bind(state, now, r.target, r.suite, r.runId),
+    db
+      .prepare(`UPDATE staging_fixture_leases SET released_at=?1
+      WHERE lease_id=?2 AND run_id=?3 AND purpose=?4 AND released_at IS NULL
+      AND EXISTS(SELECT 1 FROM staging_fixture_coverage
+        WHERE tag=?5 AND suite=?4 AND run_id=?3 AND state=?6)`)
+      .bind(now, "suite-" + r.runId, r.runId, r.suite, r.target, state),
+    settled,
+  ]);
+  if (!result.meta.changes) return { status: "blocked" };
+  if (setupFailed) return pending(db, r, now);
+  return { status: state, ...(passed ? await provenRun(db, r) : {}) };
+}

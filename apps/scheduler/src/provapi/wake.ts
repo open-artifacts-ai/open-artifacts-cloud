@@ -1,3 +1,4 @@
+import { reconcileFixtures } from "./fixture-roles.js";
 // The fleet wake (cloud #264). Leo: "Everything should be event-based, push,
 // never PULL (no waits, sleeps, polls)". Two kinds of message reach
 // oa-<p>-fleet-wake, and this Worker is its only consumer:
@@ -190,6 +191,33 @@ export async function fleetWake(
       },
     },
   ]);
+  // A verified deploy wake or terminal job can advance one more hop.
+  // Never delay the fleet's own timeout path. The tick remains independent.
+  if (
+    out.fleet === "ok" &&
+    env.OA_ENV === "staging" &&
+    selfTarget !== null &&
+    wakes.some(
+      ({ body }) =>
+        !!body &&
+        typeof body === "object" &&
+        (("env" in body &&
+          body.env === "staging" &&
+          wakeTagVersion(body) === selfTarget) ||
+          ("jobId" in body &&
+            typeof body.jobId === "string" &&
+            /^[0-9A-HJKMNP-TV-Z]{26}$/.test(body.jobId))),
+    )
+  )
+    await runDuties([
+      {
+        name: "fixtures",
+        timeoutMs: 12_000,
+        run: async () => {
+          await reconcileFixtures(env, now);
+        },
+      },
+    ]);
   const outcome: WakeOutcome =
     run === null ? "held" : (out.fleet ?? "exception");
   const again = outcome !== "ok" || run?.again === true;

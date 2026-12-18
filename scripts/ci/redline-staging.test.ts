@@ -86,8 +86,10 @@ describe("redline-staging.yml", () => {
     expect(Object.keys(w.jobs)).toEqual([
       "caller",
       "platform-tags",
+      "fixtures",
       "t19",
       "redline",
+      "finish-fixtures",
     ]);
     expect(job.environment).toBe("redline-staging");
     // `actions: read` is for the t19 hand-off (this run's artifacts and jobs).
@@ -99,7 +101,7 @@ describe("redline-staging.yml", () => {
     expect(job["timeout-minutes"]).toBe(150);
     expect(w.concurrency).toEqual({
       group:
-        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}",
+        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || (inputs.fixture_action == 'prepare' || inputs.fixture_action == 'recovery') && (inputs.t19_full && 'fixture-nightly' || 'fixture-candidate') || 'redline' }}",
       "cancel-in-progress": false,
     });
   });
@@ -107,7 +109,10 @@ describe("redline-staging.yml", () => {
   it("caller mode cannot start any fixture, deployment or staging test", () => {
     const caller = w.jobs.caller;
     expect(caller.if).toBe("${{ inputs.caller_only }}");
-    expect(w.jobs["platform-tags"].if).toBe("${{ !inputs.caller_only }}");
+    expect(w.jobs["platform-tags"].if).toBe(
+      "${{ !inputs.caller_only && inputs.fixture_action == '' }}",
+    );
+    expect(w.jobs.fixtures.if).toContain("!inputs.caller_only");
     expect(caller.environment).toBe("redline-staging");
     expect(caller.permissions).toEqual({
       contents: "read",
@@ -127,10 +132,34 @@ describe("redline-staging.yml", () => {
     );
   });
 
+  it("prepares outside the lock and fences both lanes until admission, with no tag code or deploy secrets", () => {
+    const f = w.jobs.fixtures,
+      end = w.jobs["finish-fixtures"];
+    for (const j of [f, end]) {
+      expect(j.environment).toBe("redline-staging");
+      expect(j.permissions).toEqual({ contents: "read", "id-token": "write" });
+      expect(JSON.stringify(j)).not.toMatch(
+        /secrets\.|refs\/tags|actions:write/,
+      );
+      expect(j.steps[0].with["persist-credentials"]).toBe(false);
+      expect(j.steps[0].with.ref).toBe("${{ github.sha }}");
+    }
+    expect(f.needs).toBe("platform-tags");
+    expect(w.jobs["platform-tags"].if).toContain("fixture_action == ''");
+    for (const j of [job, t19Job])
+      expect(j.if).toContain("needs.fixtures.outputs.status == 'ready'");
+    expect(end.needs).toEqual(["fixtures", "redline", "t19"]);
+    expect(end.if).toContain("always()");
+    expect(end.steps.at(-1).env.PASSED).toContain(
+      "needs.t19.result == 'success'",
+    );
+    expect(w.on.workflow_dispatch.inputs.fixture_action).toBeUndefined();
+  });
+
   it("refuses to start on a stale Worker: platform-tags (main's script, the staging deploy token) runs first (#1040)", () => {
     const pt = w.jobs["platform-tags"];
-    expect(job.needs).toBe("platform-tags");
-    expect(t19Job.needs).toBe("platform-tags");
+    expect(job.needs).toEqual(["platform-tags", "fixtures"]);
+    expect(t19Job.needs).toEqual(["platform-tags", "fixtures"]);
     expect(pt["runs-on"]).toBe("ubuntu-latest");
     expect(pt.environment).toBe("hosted-staging-deploy");
     expect(pt.permissions).toEqual({ contents: "read" });
@@ -694,7 +723,10 @@ describe("redline-staging.yml", () => {
           readFileSync(join(root, ".github/workflows", f), "utf8"),
         );
         const call = Object.values(c.jobs).find(
-          (j: any) => j.uses === "./.github/workflows/redline-staging.yml",
+          (j: any) =>
+            j.uses === "./.github/workflows/redline-staging.yml" &&
+            !j.with.fixture_action &&
+            !j.with.caller_only,
         ) as any;
         expect(call.with.prod_inventory, f).toBe(true);
       }
@@ -866,8 +898,8 @@ describe("redline-staging.yml", () => {
         /id-token|ACTIONS_ID_TOKEN|secrets\.|REDLINE_PROD|mint-oidc/,
       );
       // Neither job waits for the other through `needs`: they overlap.
-      expect(t19Job.needs).toBe("platform-tags");
-      expect(job.needs).toBe("platform-tags");
+      expect(t19Job.needs).toEqual(["platform-tags", "fixtures"]);
+      expect(job.needs).toEqual(["platform-tags", "fixtures"]);
       // The workflow no longer records a deviation from 4.4, and T19's shell
       // has nothing to unset.
       expect(text).not.toContain("Deviation from 4.4");
@@ -881,7 +913,8 @@ describe("redline-staging.yml", () => {
 
     it("a failed T19 fails the run: nothing in the job is allowed to fail softly", () => {
       expect(t19Job["continue-on-error"]).toBeUndefined();
-      expect(t19Job.if).toBeUndefined();
+      expect(t19Job.if).toBe(job.if);
+      expect(t19Job.if).toContain("needs.fixtures.outputs.status == 'observe'");
       for (const s of t19Steps) expect(s["continue-on-error"]).toBeUndefined();
       // The soft steps of the workflow are the redline job's seal and its two
       // uploads; a missing key fails the t19 job (its wait step) AND the redline
@@ -1101,6 +1134,7 @@ describe("redline-staging.yml", () => {
       expect(names(steps)).toEqual([
         `redline-up-${per}`,
         "redline-staged-version",
+        "redline-nightly-${{ inputs.tag }}",
         `t19-handoff-${per}`,
         `t19-handoff-${per}`,
         "redline-report",
@@ -2570,7 +2604,7 @@ describe("t19 gate tier", () => {
     expect(nightly.jobs.report).toBeDefined();
     expect(w.concurrency).toEqual({
       group:
-        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}",
+        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || (inputs.fixture_action == 'prepare' || inputs.fixture_action == 'recovery') && (inputs.t19_full && 'fixture-nightly' || 'fixture-candidate') || 'redline' }}",
       "cancel-in-progress": false,
     });
   });

@@ -15,14 +15,13 @@ import {
   parseTestInstallActorKey,
   type ServingMode,
   TEST_INSTALL,
-  TEST_MEMBER,
   type Tier,
   testInstallOwns,
-  testMemberOwns,
   VersionSchema,
 } from "@oa/provisioning-contract";
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
 import { z } from "zod";
+import { ACTIVE_MEMBER } from "../../scheduler/src/provapi/fixture-registry.js";
 import { billingTiersOf } from "./billing-tiers.js";
 import type { Env } from "./env.js";
 import { ApiError } from "./errors.js";
@@ -64,9 +63,10 @@ export type StatusRow = {
   install_vars: string | null;
   signup_vars: string | null;
   creator_actor_key: string | null;
+  active_member?: number;
 };
 
-export const STATUS_SELECT = `SELECT st.*, COALESCE(i.topology,s.topology,'dedicated') AS topology,
+export const STATUS_SELECT = `SELECT st.*, (${ACTIVE_MEMBER}) AS active_member, COALESCE(i.topology,s.topology,'dedicated') AS topology,
 i.vars AS install_vars, s.vars AS signup_vars, cj.actor_key AS creator_actor_key
 FROM install_status st
 LEFT JOIN installs i ON i.id = st.install_id
@@ -108,8 +108,8 @@ export function reachSql(
   }
   if (testMemberReach(p))
     return {
-      sql: "st.slug = ? AND st.test_hooks = 1",
-      binds: [TEST_MEMBER.slug],
+      sql: ACTIVE_MEMBER,
+      binds: [],
     };
   if (rlReach(p))
     return { sql: "st.slug LIKE 'rl-%' AND st.test_hooks = 1", binds: [] };
@@ -142,7 +142,7 @@ export function inReach(
     );
   }
   if (testMemberReach(p))
-    return testMemberOwns({ slug: row.slug, testHooks: row.test_hooks === 1 });
+    return row.test_hooks === 1 && row.active_member === 1;
   if (rlReach(p)) return row.slug.startsWith("rl-") && row.test_hooks === 1;
   return row.owner_sub !== null && row.owner_sub === p.sub;
 }
@@ -337,6 +337,7 @@ export type JobRow = {
   retry_at: number | null;
   error_code: string | null;
   error_message: string | null;
+  intermediate_version?: string | null;
   sealed: string | null;
   created_at: number;
   started_at: number | null;
@@ -399,6 +400,11 @@ export function jobItemOf(r: JobRow): Omit<Job, "sealed"> {
         ? {
             code: jobCode(r.error_code) ?? "internal",
             message: r.error_message ?? "",
+            ...(r.error_code === "do_step_required" &&
+            r.intermediate_version &&
+            VersionSchema.safeParse(r.intermediate_version).success
+              ? { intermediateVersion: r.intermediate_version }
+              : {}),
           }
         : null,
     createdAt: r.created_at,

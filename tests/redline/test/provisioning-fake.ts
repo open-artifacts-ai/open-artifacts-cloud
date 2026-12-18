@@ -170,7 +170,7 @@ export type Fault =
   | "refusal_old_healthz"
   /** P52: the failed upgrade leaves the install on the old version. */
   | "p52_not_forward"
-  /** Bring-up: an install's first 3 key_check calls still see the old hook key. */
+  /** Bring-up: an install's first 3 session calls still see the old hook key. */
   | "hook_key_stale"
   /** Bring-up: the new hook key never reaches the edge. */
   | "hook_key_never"
@@ -294,7 +294,7 @@ export function fakeApi(): FakeApi {
   const authStarts = new Map<number, number>();
   /** Dispatch's 60 s HOSTS cache: a new host's /healthz 404s until then. */
   const hostsCachedUntil = new Map<string, number>();
-  /** Calls to /__test/key_check by host. */
+  /** Calls to /__test/session by host. */
   const keyChecks = new Map<string, number>();
   /** P52: installs whose /healthz still serves the old script, and for how many reads. */
   const staleHealthz = new Map<string, number>();
@@ -1054,8 +1054,11 @@ export function fakeApi(): FakeApi {
     log.push(`${req.method} ${url.origin}${url.pathname}`);
     if (url.pathname === "/mcp") return mcp(req, host);
     // The server's hook gate: the key first (404 on a mismatch), then the
-    // route (404 with reason bad_route for a path that names no hook).
-    if (url.pathname === "/__test/key_check") {
+    // empty-body validation (404 bad_input).
+    if (
+      url.pathname === "/__test/session" &&
+      (await req.clone().text()) === "{}"
+    ) {
       const seen = (keyChecks.get(host) ?? 0) + 1;
       keyChecks.set(host, seen);
       const fresh =
@@ -1064,7 +1067,7 @@ export function fakeApi(): FakeApi {
         !(faults.has("hook_key_stale") && seen <= 3);
       return fresh
         ? ok(
-            { error: { code: "not_found", details: { reason: "bad_route" } } },
+            { error: { code: "not_found", details: { reason: "bad_input" } } },
             404,
           )
         : ok({ error: { code: "not_found" } }, 404);

@@ -128,6 +128,9 @@ export interface BusIo {
   open(i: {
     /** The install's app origin, https://host. */
     app: string;
+    installId: string;
+    version: string;
+    runId: string;
     pat: string;
     hookKey: string;
   }): Promise<BusSession | "off">;
@@ -1851,7 +1854,10 @@ export const PROBES: readonly Probe[] = [
     run: async (run) => {
       expect(
         await run.v1(`/installs/${run.c.rlA.id}/release-lease`, {
-          body: { requestId: run.rid("p12-r13"), confirmSlug: "rl-a" },
+          body: {
+            requestId: run.rid("p12-r13"),
+            confirmSlug: new URL(run.c.rlA.app).hostname.split(".")[0],
+          },
         }),
         403,
         "P12 R13",
@@ -1875,7 +1881,10 @@ export const PROBES: readonly Probe[] = [
           ?.id ?? ulidish();
       expect(
         await run.v1(`/jobs/${jobId}/cancel`, {
-          body: { requestId: run.rid("p12-r25"), confirmSlug: "rl-a" },
+          body: {
+            requestId: run.rid("p12-r25"),
+            confirmSlug: new URL(run.c.rlA.app).hostname.split(".")[0],
+          },
         }),
         403,
         "P12 R25",
@@ -2438,6 +2447,9 @@ export const PROBES: readonly Probe[] = [
       m(c.pat);
       m(c.hookKey);
       const s = await bus.open({
+        installId: p.id,
+        version: run.c.version,
+        runId: run.c.runId,
         app: `https://${p.appHost}`,
         pat: c.pat,
         hookKey: c.hookKey,
@@ -3406,30 +3418,59 @@ export async function bringUpgrade(
   run: Run,
   id: string,
   slug: string,
+  leased = false,
 ): Promise<"upgraded" | "current"> {
-  const d = await ownDetail(run, id);
-  expect(d, 200, `R3 ${slug}`);
-  const i = d.json as InstallDetail;
-  if (i.slug !== slug) throw new ProbeFail(`${id} is ${i.slug}, not ${slug}`);
-  if (i.version === run.c.version) return "current";
-  if (i.version && cmpVer(i.version, run.c.version) > 0)
-    throw new ProbeFail(
-      `${slug} runs ${i.version}, newer than ${run.c.version}`,
+  const detail = async () => {
+    const d = await ownDetail(run, id);
+    expect(d, 200, `R3 ${slug}`);
+    const i = d.json as InstallDetail;
+    if (i.id !== id || i.slug !== slug)
+      throw new ProbeFail(`${id} is ${i.slug}, not ${slug}`);
+    if (
+      i.appHost !== slug + ".open-artifacts-staging.app" ||
+      i.contentHost !== slug + ".open-artifacts-staging.page" ||
+      !i.testHooks ||
+      i.state !== "active" ||
+      !i.version
+    )
+      throw new ProbeFail(`${slug}: wrong staging identity or state`);
+    return i;
+  };
+  const i = await detail();
+  const changed = i.version !== run.c.version;
+  if (changed) {
+    if (cmpVer(i.version!, run.c.version) > 0)
+      throw new ProbeFail(
+        `${slug} runs ${i.version}, newer than ${run.c.version}`,
+      );
+    if (leased) throw new ProbeFail("leased fixture moved");
+    // Observation mode keeps the legacy R5 for additive upgrades only.
+    const a = run.accepted(
+      await run.v1(`/installs/${id}/upgrade`, {
+        body: { requestId: run.rid(`up-${slug}`), version: run.c.version },
+      }),
+      `R5 ${slug}`,
     );
-  const a = run.accepted(
-    await run.v1(`/installs/${id}/upgrade`, {
-      // rl-a and rl-b cross a held migration here, so a release that has one
-      // meets red-line before prod (MIG-2).
-      body: {
-        requestId: run.rid(`up-${slug}`),
-        version: run.c.version,
-        nonAdditive: true,
-      },
-    }),
-    `R5 ${slug}`,
-  );
-  await run.done(a.job.id, `R5 ${slug}`);
-  return "upgraded";
+    await run.done(a.job.id, `R5 ${slug}`);
+    if ((await detail()).version !== run.c.version)
+      throw new ProbeFail(`${slug}: upgrade readback failed`);
+  }
+  const h = await run.page(i.appHost!);
+  const x = h.json as {
+    ok?: unknown;
+    installId?: unknown;
+    version?: unknown;
+    testHooks?: unknown;
+  };
+  if (
+    h.status !== 200 ||
+    x?.ok !== true ||
+    x.installId !== id ||
+    x.version !== run.c.version ||
+    x.testHooks !== true
+  )
+    throw new ProbeFail(`${slug}: wrong live identity, version or hooks`);
+  return changed ? "upgraded" : "current";
 }
 
 /**
@@ -3462,7 +3503,14 @@ export async function stagedVersion(
         `${slug}: REDLINE_TARGETS host ${got.slice(0, 80)} is not R3's appHost ${want.slice(0, 80)} for ${t.id}`,
       );
     const r = await run.page(want);
-    const b = r.json as { version?: unknown; installId?: unknown } | undefined;
+    const b = r.json as
+      | {
+          version?: unknown;
+          installId?: unknown;
+          ok?: unknown;
+          testHooks?: unknown;
+        }
+      | undefined;
     const v = b?.version;
     if (r.status !== 200 || v !== run.c.version)
       throw new ProbeFail(
@@ -3472,6 +3520,13 @@ export async function stagedVersion(
       throw new ProbeFail(
         `${slug} /healthz: want installId ${t.id}, got ${typeof b?.installId === "string" ? b.installId.slice(0, 40) : "none"}`,
       );
+    if (
+      b?.ok !== true ||
+      b.testHooks !== true ||
+      (d.json as InstallDetail).version !== v ||
+      (d.json as InstallDetail).id !== t.id
+    )
+      throw new ProbeFail(`${slug}: readiness or R3 readback failed`);
   }
   return run.c.version;
 }

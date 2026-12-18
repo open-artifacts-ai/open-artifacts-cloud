@@ -689,6 +689,9 @@ importers:
       '@oa/provisioning-contract':
         specifier: workspace:*
         version: link:../../packages/provisioning-contract
+      '@oa/scheduler':
+        specifier: workspace:*
+        version: link:../scheduler
       '@oa/shared':
         specifier: workspace:*
         version: link:../../packages/shared

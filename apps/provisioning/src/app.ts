@@ -12,6 +12,7 @@ import {
   isOAuthPath,
   oauthPrincipal,
 } from "./auth/oauth/index.js";
+import { STAGING_API_HOST } from "./auth/oidc.js";
 import { browserRoute, type SigninDeps } from "./auth/signin.js";
 import { signupPrincipal } from "./auth/signup-session.js";
 import { signupAuthRoute } from "./auth/signup-signin.js";
@@ -46,6 +47,7 @@ import {
 } from "./routes/revoke-selftest-tokens.js";
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
 import { sharingHome, stores } from "./routes/sharing-home.js";
+import { fixtureRoute } from "./routes/staging-fixtures.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
@@ -132,6 +134,36 @@ async function route(
   // Protocol routes: method, path and host from PROTOCOL_ROUTES (9A.3.1).
   // Their own checks (the consent POST's Sec-Fetch-Site, 4.5) replace Origin.
   const path = url.pathname;
+  if (path === "/v1/staging-fixtures") {
+    if (
+      env.OA_ENV !== "staging" ||
+      host !== "api" ||
+      url.origin !== "https://" + STAGING_API_HOST
+    )
+      return notFound();
+    if (req.method !== "POST") return methodNotAllowed("POST");
+    return guard(async () => {
+      const p = await authenticate(req, env, host);
+      if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+      if (p.kind !== "oidc" || p.oidcWorkflow !== "redline" || !p.fixtureRun)
+        return refuse(env, "auth", "forbidden", req);
+      const r = await limitRoute(env, "write", p, "staging-fixtures");
+      if (r) throw new ApiError(r.code);
+      const body = await fixtureRoute(
+        {
+          env,
+          ctx,
+          principal: p,
+          surface: {
+            kind: "http",
+            client: { ip: clientIp(req), host: url.hostname },
+          },
+        },
+        await readJsonBody(req),
+      );
+      return Response.json(body, { headers: { "cache-control": "no-store" } });
+    });
+  }
   const proto = PROTOCOL_ROUTES.filter((r) => r.path === path);
   if (proto.length > 0) {
     const here = proto.filter((r) => r.host === host);

@@ -164,7 +164,7 @@ describe("bringUp runs rl-a and rl-b at the same time", () => {
 
 describe("bringUp waits for the new hook key to take effect", () => {
   const calls = (f: FakeApi) =>
-    f.log.filter((l) => l.endsWith("/__test/key_check"));
+    f.log.filter((l) => l.endsWith("/__test/session"));
 
   it("a key still old for three polls, then accepted, passes after polling each install", async () => {
     const { f, t } = setup();
@@ -185,7 +185,7 @@ describe("bringUp waits for the new hook key to take effect", () => {
     expect(calls(f)).toHaveLength(2);
   });
 
-  it("a key never accepted fails the bring-up as infra after 90 s, naming the install", async () => {
+  it("a key never accepted fails the bring-up as infra within 90 s, naming the install", async () => {
     const { f, t } = setup();
     f.faults.add("hook_key_never");
     quiet();
@@ -209,6 +209,7 @@ describe("bringUp waits for the new hook key to take effect", () => {
 
   it("slow ledger claims never push the total past the 90 s bound", async () => {
     const { f } = setup();
+    setVersion(f, CONFIG.rlA.id, CONFIG.version);
     f.faults.add("hook_key_never");
     const run = new Run(CONFIG, f.io);
     const t0 = f.io.now();
@@ -252,11 +253,12 @@ describe("bringUp waits for the new hook key to take effect", () => {
 
     it("the suite's right-key calls never hold R26 back from #3200 (before it, it waits for room as always)", async () => {
       const { f } = setup();
+      setVersion(f, CONFIG.rlA.id, CONFIG.version);
       ledgerRoot();
       await fill(f, claimSuiteSlot, CONFIG.rlA.app);
       const run = new Run(CONFIG, f.io);
       const t0 = f.io.now();
-      // The fake's fresh key (provisioning-fake.ts, /__test/key_check).
+      // The fake's fresh key (provisioning-fake.ts, /__test/session).
       await waitHookKey(run, CONFIG.rlA.app, "h".repeat(43));
       expect(calls(f)).toHaveLength(1);
       if (ledgerWaits) {
@@ -265,8 +267,9 @@ describe("bringUp waits for the new hook key to take effect", () => {
       } else expect(f.io.now()).toBe(t0);
     });
 
-    it("a key never accepted fails at 90 s, saying the real time waited and the checks sent; its polls stay within 25 a minute", async () => {
+    it("a key never accepted fails within 90 s, saying the real time waited and the checks sent; its polls stay within 25 a minute", async () => {
       const { f } = setup();
+      setVersion(f, CONFIG.rlA.id, CONFIG.version);
       f.faults.add("hook_key_never");
       ledgerRoot();
       const run = new Run(CONFIG, f.io);
@@ -277,11 +280,11 @@ describe("bringUp waits for the new hook key to take effect", () => {
       );
       const waited = f.io.now() - t0;
       expect(err?.name).toBe("InfraError");
-      expect(waited).toBe(90_000);
+      expect(waited).toBe(75_000);
       const sent = calls(f).length;
-      expect(sent).toBeGreaterThan(SUITE_HOOK_LIMIT);
+      expect(sent).toBe(6);
       expect(err?.message).toContain(
-        `(hooks answer 404 on a key mismatch; waited 90.0 s, ${sent} key checks sent)`,
+        `(ambiguous 404 persisted, waited 75.0 s, ${sent} key checks sent)`,
       );
       expect(
         hookWindowCount(wrongKeyLedger(CONFIG.rlA.app), { now: f.io.now }),
@@ -290,6 +293,7 @@ describe("bringUp waits for the new hook key to take effect", () => {
 
     it("a full wrong-key ledger and a deadline shorter than its wait: fails at once, saying it waited 0 s and sent nothing", async () => {
       const { f } = setup();
+      setVersion(f, CONFIG.rlA.id, CONFIG.version);
       ledgerRoot();
       await fill(f, claimCappedSlot, wrongKeyLedger(CONFIG.rlA.app));
       const run = new Run(CONFIG, f.io);
@@ -308,13 +312,14 @@ describe("bringUp waits for the new hook key to take effect", () => {
       expect(f.io.now()).toBe(t0);
       expect(calls(f)).toHaveLength(0);
       expect(err?.message).toMatch(
-        /not accepted within 30 s of R26 \(the hook budget had no room before the deadline: .*; waited 0\.0 s, 0 key checks sent\)/,
+        /not accepted within 30 s of R26 \(hook budget exhausted, waited 0\.0 s, 0 key checks sent\)/,
       );
     });
   });
 
   it("a request that never answers is cut off at the deadline, not at its own bound", async () => {
     const { f } = setup();
+    setVersion(f, CONFIG.rlA.id, CONFIG.version);
     const hang: typeof fetch = (_u, init) =>
       new Promise((_r, rej) =>
         init?.signal?.addEventListener("abort", () => rej(init.signal?.reason)),

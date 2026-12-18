@@ -37,6 +37,11 @@ import {
   redlinePatsToRevoke,
 } from "@oa/provisioning-contract";
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
+import {
+  generatedRole,
+  STAGING_APP,
+  spec,
+} from "../../scheduler/src/provapi/fixture-registry.js";
 import { failingAt, tagFail } from "./errors.js";
 import { jobChanged } from "./job-wait.js";
 import type { ManageJob } from "./manage.js";
@@ -60,11 +65,25 @@ export const REDLINE_STEP = {
  * one of TEST_HOOK_REFUSALS; a 404 before the key (hooks off, the rate
  * limit, a key not live) has none.
  */
-async function refusalOf(res: Response): Promise<TestHookRefusal | null> {
+async function refusalOf(
+  res: Response,
+  probe = false,
+): Promise<TestHookRefusal | null> {
   const b = (await res.json().catch(() => null)) as {
     error?: { details?: { reason?: unknown } };
   } | null;
   const r = b?.error?.details?.reason;
+  if (
+    probe &&
+    r !== undefined &&
+    !(TEST_HOOK_REFUSALS as readonly string[]).includes(r as string)
+  )
+    throw tagFail(
+      new Error("explicit hook refusal"),
+      "hook_key_live",
+      404,
+      null,
+    );
   return (TEST_HOOK_REFUSALS as readonly string[]).includes(r as string)
     ? (r as TestHookRefusal)
     : null;
@@ -99,7 +118,7 @@ async function keyLive(
         redirect: "manual",
       }),
     );
-    const reason = res.status === 404 ? await refusalOf(res) : null;
+    const reason = res.status === 404 ? await refusalOf(res, true) : null;
     if (res.status !== 404) await res.body?.cancel();
     if (reason === "bad_input") return;
     const wait = KEY_LIVE_WAITS_MS[i];
@@ -218,6 +237,29 @@ async function rotateHook(ctx: CreateCtx, jobId: string, job: ManageJob) {
   const app = `https://${row.app_host}`;
   const f = directFetch(ctx.env.DISPATCHER, { appHost: row.app_host, script });
 
+  if (/^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(row.slug)) {
+    const role = await generatedRole(ctx.env.PLATFORM_DB, row.id, row.slug);
+    if (
+      !role ||
+      row.app_host !== row.slug + "." + STAGING_APP ||
+      spec(role).testDomain !== testDomain
+    )
+      throw refused("wrong fixture registration");
+    const health = await call(f, app + "/healthz", {}, "hook_key_live", [200]);
+    const h = (await health.json()) as {
+      ok?: boolean;
+      testHooks?: boolean;
+      installId?: string;
+      version?: string;
+    };
+    if (
+      h?.ok !== true ||
+      h.testHooks !== true ||
+      h.installId !== row.id ||
+      h.version !== row.version
+    )
+      throw refused("wrong fixture identity or version");
+  }
   // 5.7: redline_creds refuses a near-expiry token, before any write.
   await failingAt("token_check", async () =>
     (
@@ -340,7 +382,41 @@ async function revokeAll(
   job: ManageJob,
 ): Promise<{ revoked: number }> {
   const s = await openSession(ctx, jobId, job);
-  return { revoked: await revokeRedline(s) };
+  const revoked = await revokeRedline(s);
+  // A generation is never published on R26 acceptance alone. A real, fresh
+  // admin must see the right tenant, tier, workspace data and bus endpoints.
+  const row = await installRow(ctx, job.installId);
+  if (row && /^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(row.slug)) {
+    const role = await generatedRole(ctx.env.PLATFORM_DB, row.id, row.slug);
+    if (!role) throw refused("unregistered fixture");
+    const get = async (path: string) =>
+      (
+        await call(s.f, s.app + path, s.asAdmin(), "test_session", [200])
+      ).json();
+    const me = (await get("/api/v1/me")) as {
+      user?: { role?: string; email?: string };
+      instance?: {
+        appUrl?: string;
+        tier?: string;
+        features?: string[];
+        hosted?: boolean;
+      };
+    };
+    if (
+      me?.user?.role !== "admin" ||
+      me.user.email !== "redline-admin@" + spec(role).testDomain ||
+      me.instance?.appUrl !== s.app ||
+      me.instance.hosted !== true ||
+      me.instance.tier !== storedVars(row.vars).TIER ||
+      !me.instance.features?.includes("spaces")
+    )
+      throw refused("incomplete staging fixture");
+    if (spec(role).bus) {
+      await get("/api/v1/bus/machines");
+      await get("/api/v1/bus/agents");
+    }
+  }
+  return { revoked };
 }
 
 async function rotateHookKeyOnly(

@@ -191,9 +191,24 @@ describe("P51's session call is single-shot (#155)", () => {
     );
     const f = transportFetch(real, watchResets());
     // The bus ping goes first on a new socket; the session POST reuses it.
-    const io = liveBusIo({}, f);
+    const app = "https://rl-l.open-artifacts-staging.app";
+    const identity = {
+      installId: "iaaaaaaaaaaa",
+      version: "0.1.2",
+      runId: "10",
+    };
+    const io = liveBusIo({}, async (url, init) => {
+      if (String(url).endsWith("/healthz"))
+        return Response.json({ ...identity, ok: true, testHooks: true });
+      if (init?.body === "{}")
+        return Response.json(
+          { error: { code: "not_found", details: { reason: "bad_input" } } },
+          { status: 404 },
+        );
+      return f(String(url).replace(app, T.a.app), init);
+    });
     await expect(
-      io.open({ app: T.a.app, pat: "oa_pat_x", hookKey: KEY }),
+      io.open({ app, pat: "oa_pat_x", hookKey: KEY, ...identity }),
     ).rejects.toThrow();
     expect(hits.filter((h) => h.path === "/__test/session")).toHaveLength(1);
     expect(retried()).toEqual([]);

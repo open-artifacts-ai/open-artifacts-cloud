@@ -1,5 +1,5 @@
-# The nightly red-line run (#1137): the latest release's own suite, once per
-# release, so idle nights use nothing. It skips while any red-line run is going
+# The nightly red-line run (#1137) exercises the latest release's own suite.
+# Only incomplete coverage can trigger a recovery. Skip while any release is going
 # and until staging runs the release. A run's result is the workflow's own
 # record: no session watches it. Red keeps one `blocker` issue open, and green
 # closes it; it sends no email, so P30, which opens an alert, doesn't run here.
@@ -15,6 +15,8 @@ name: redline-nightly
 on:
   schedule:
     - cron: "17 3 * * *"
+    # This schedule can admit only a previously incomplete tag.
+    - cron: "2,12,22,32,42,52 * * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -24,7 +26,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  target:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types scripts/ci/redline-nightly.ts target --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+  prepare:
+    needs: target
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/redline-staging.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      t19_full: true
+      fixture_action: ${{ github.event.schedule == '2,12,22,32,42,52 * * * *' && 'recovery' || 'prepare' }}
   pick:
+    needs: [target, prepare]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,6 +65,8 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       tag: ${{ steps.plan.outputs.tag }}
+      maintenance: ${{ steps.plan.outputs.maintenance }}
+      revision: ${{ needs.prepare.outputs.fixture_revision }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -41,26 +75,38 @@ jobs:
         with:
           node-version-file: .nvmrc
       - id: plan
-        name: Does this release need its run
+        name: Select a ready tag after checking candidate priority
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.target.outputs.tag }}
+          STATUS: ${{ needs.prepare.outputs.fixture_status }}
+          MAINTENANCE: ${{ needs.prepare.outputs.fixture_maintenance }}
+          RECOVERY: ${{ github.event.schedule == '2,12,22,32,42,52 * * * *' }}
         run: node --experimental-strip-types scripts/ci/redline-nightly.ts plan --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
-      # Before the run: a release gets one nightly, green or red.
-      - name: Record the release as run
-        if: steps.plan.outputs.run == 'true'
+      - if: needs.prepare.outputs.fixture_status == 'pending'
         env:
-          TAG: ${{ steps.plan.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ran"
-          printf '%s\n' "$TAG" > "$RUNNER_TEMP/ran/tag.txt"
-      - if: steps.plan.outputs.run == 'true'
+          TAG: ${{ needs.target.outputs.tag }}
+        run: printf '%s\n' "$TAG" > "$RUNNER_TEMP/pending-tag.txt"
+      - if: needs.prepare.outputs.fixture_status == 'pending'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: redline-nightly-${{ steps.plan.outputs.tag }}
-          path: ${{ runner.temp }}/ran/tag.txt
+          name: redline-nightly-pending-${{ needs.target.outputs.tag }}
+          path: ${{ runner.temp }}/pending-tag.txt
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 7
+  cutover:
+    needs: pick
+    if: needs.pick.outputs.maintenance == 'true'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/redline-staging.yml
+    with:
+      tag: ${{ needs.pick.outputs.tag }}
+      fixture_action: cutover
+      fixture_revision: ${{ needs.pick.outputs.revision }}
+      t19_full: true
   redline:
     needs: pick
     if: needs.pick.outputs.run == 'true'
@@ -75,6 +121,8 @@ jobs:
     with:
       # The read-only prod probe, as before #729 made it opt-in.
       prod_inventory: true
+      nightly_record: true
+      fixture_revision: ${{ needs.pick.outputs.revision }}
       tag: ${{ needs.pick.outputs.tag }}
       t19_full: true
     # By name, never inherit: only the four secrets the callee declares
@@ -86,8 +134,8 @@ jobs:
       REDLINE_PROD_SCRIPTS_TOKEN: ${{ secrets.REDLINE_PROD_SCRIPTS_TOKEN }}
       REDLINE_STG_PROVISIONER_TOKEN: ${{ secrets.REDLINE_STG_PROVISIONER_TOKEN }}
   report:
-    needs: [pick, redline]
-    if: ${{ always() && (needs.pick.result != 'success' || needs.pick.outputs.run == 'true') }}
+    needs: [target, prepare, pick, cutover, redline]
+    if: ${{ always() && (needs.pick.result != 'success' || needs.cutover.result == 'failure' || needs.prepare.outputs.fixture_alert == 'true' || needs.prepare.outputs.fixture_proven_run != '' || (needs.pick.outputs.run == 'true' && needs.redline.outputs.fixture_status != 'pending')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -103,8 +151,9 @@ jobs:
       - name: Keep the blocker issue in step
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.pick.outputs.tag }}
+          TAG: ${{ needs.target.outputs.tag }}
           # A failed pick is reported too: a nightly never fails quietly.
-          RESULT: ${{ needs.pick.result == 'success' && needs.redline.result || needs.pick.result }}
+          RESULT: ${{ needs.prepare.outputs.fixture_alert == 'true' && 'pending' || needs.pick.result != 'success' && 'failure' || needs.cutover.result == 'failure' && 'failure' || needs.prepare.outputs.fixture_proven_run != '' && 'success' || needs.redline.result }}
+          PROVEN_RUN: ${{ needs.redline.outputs.fixture_proven_run || needs.prepare.outputs.fixture_proven_run }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node --experimental-strip-types scripts/ci/redline-nightly.ts report --repo "$GITHUB_REPOSITORY" --tag "$TAG" --result "$RESULT" --run "$RUN"

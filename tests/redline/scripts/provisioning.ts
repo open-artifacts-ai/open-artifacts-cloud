@@ -35,11 +35,22 @@ import {
   t19Recipient,
   t19Seal,
 } from "../src/t19-seal.ts";
+import { resolveFixtureTargets } from "../src/targets.ts";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const env = process.env;
 
 async function main(): Promise<number> {
+  if (cmd === "resolve-targets") {
+    process.stdout.write(
+      resolveFixtureTargets(
+        env.REDLINE_TARGETS_BASE ?? "",
+        env.REDLINE_FIXTURES ?? "",
+        env.REDLINE_SIDES === "a",
+      ),
+    );
+    return 0;
+  }
   if (cmd === "t19-recipient") {
     await t19Recipient(recipientDir(env));
     return 0;

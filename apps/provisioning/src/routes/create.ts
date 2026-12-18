@@ -12,6 +12,7 @@ import {
   type Tier,
 } from "@oa/provisioning-contract";
 import type { z } from "zod";
+import { slugFor } from "../../../scheduler/src/provapi/fixture-registry.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import {
@@ -26,7 +27,13 @@ import { newInstallId } from "../ids.js";
 import type { Principal } from "../principal.js";
 import { signedUp } from "../services/analytics.js";
 import { chargeSelfServeCreate } from "../services/counters.js";
-import { accept, replay, writeOf } from "../services/jobs.js";
+import {
+  accept,
+  type Replacement,
+  registerReplacement,
+  replay,
+  writeOf,
+} from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
 import { checkTurnstile } from "../signup/turnstile.js";
 import type { HandlerArgs } from "./handlers.js";
@@ -175,10 +182,27 @@ async function selfServePolicy(
   return { hd: p.hd ?? null, email: p.email, inviteCode, admittedByInvite };
 }
 
-export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
+export async function createInstall(
+  a: HandlerArgs,
+  replacement?: Replacement,
+): Promise<RouteResult> {
   const { env } = a;
   const p = factsOf(a.principal);
   const body = a.input.body as Body;
+  if (replacement) {
+    if (
+      env.OA_ENV !== "staging" ||
+      p.kind !== "oidc" ||
+      p.oidcWorkflow !== "redline" ||
+      body.slug !== slugFor(replacement.role, replacement.generation) ||
+      !body.testHooks ||
+      body.version !== replacement.target ||
+      replacement.generation < 2
+    )
+      throw new ApiError("forbidden");
+  } else if (/^rl-(?:a|b|busa|busb|agents)-g[0-9]+$/.test(body.slug)) {
+    throw new ApiError("slug_reserved");
+  }
   const rules = fieldRulesOf(p.kind);
   if (!rules) throw new ApiError("forbidden");
   if (
@@ -290,6 +314,17 @@ export async function createInstall(a: HandlerArgs): Promise<RouteResult> {
 
   // The signup's id is its first create job's id (0007).
   const after = (jobId: string): D1PreparedStatement[] => [
+    ...(replacement
+      ? registerReplacement(
+          env,
+          replacement,
+          jobId,
+          installId,
+          body.slug,
+          p.actorKey,
+          now,
+        )
+      : []),
     releaseDeletedSignupSlug(env, body.slug, now),
     db
       .prepare(

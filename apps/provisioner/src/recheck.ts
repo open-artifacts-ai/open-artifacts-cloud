@@ -100,6 +100,7 @@ export function checkOidcScope(
     slug: string | null;
     testHooks: boolean;
     createdBy?: string | null;
+    activeMember?: boolean;
   },
 ): void {
   if (job.actor_kind !== "oidc") return;
@@ -145,7 +146,10 @@ export function checkOidcScope(
   // The staging test member's workflow (authz TEST_MEMBER): one install only.
   if (
     job.actor_key.endsWith(TEST_MEMBER.actorSuffix) &&
-    !testMemberOwns({ slug: install.slug, testHooks: install.testHooks })
+    !(
+      install.activeMember ??
+      testMemberOwns({ slug: install.slug, testHooks: install.testHooks })
+    )
   )
     throw refused("the test member acts only on its own install");
 }

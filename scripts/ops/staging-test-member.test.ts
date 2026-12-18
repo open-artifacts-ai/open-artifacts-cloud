@@ -85,14 +85,15 @@ describe("staging-test-member.yml", () => {
     expect(step.env.APP_HOST).toBe(APP_HOST);
   });
 
-  it("calls exactly R2, R26 and R15, the JWT on stdin", () => {
+  it("calls exactly R2, R3, R26 and R15, the JWT on stdin", () => {
     const calls = [...run.matchAll(/\bapi (GET|POST) "([^"]+)"/g)].map(
       (m) => `${m[1]} ${m[2]}`,
     );
     expect(calls).toEqual([
       "GET /v1/installs?q=$SLUG",
+      "GET /v1/installs/$id",
       "POST /v1/installs/$id/redline-creds",
-      "GET /v1/jobs/$job",
+      "GET /v1/jobs/$job?wait=10000",
     ]);
     expect(run.match(/curl -fsS -K -/g)).toHaveLength(2);
     expect(run).not.toMatch(/Authorization: Bearer \$jwt/);
@@ -105,6 +106,8 @@ describe("staging-test-member.yml", () => {
     expect(echoes.map((l) => l.trim())).toEqual([
       'echo "test-member-job: $job"',
       'echo "test-member-revoked: $SLUG"',
+      'echo "test-member-install-id: $id"',
+      'echo "test-member-version: $version"',
       'echo "test-member-app-host: $host"',
       'echo "test-member-sealed: $sealed"',
     ]);
@@ -285,14 +288,25 @@ describe("writeMcpConfig", () => {
   });
 });
 
+const identity = {
+  host: APP_HOST,
+  installId: "izyonrguz25h",
+  version: "0.519.0",
+};
 describe("logs", () => {
   const line = (s: string) => `creds\tTake\t2026-11-03T06:00:00Z ${s}\n`;
   it("a mint log needs the sealed value, the job and rl-agents' host", () => {
     const ok =
       line("test-member-job: 01JOB") +
+      line("test-member-install-id: izyonrguz25h") +
+      line("test-member-version: 0.519.0") +
       line(`test-member-app-host: ${APP_HOST}`) +
       line("test-member-sealed: oa-seal-v1.a.b.c");
+    expect(parseMintLog(ok.replace("0.519.0", ""))).toBeNull();
+    expect(parseMintLog(ok.replace("izyonrguz25h", ""))).toBeNull();
+    expect(parseMintLog(ok.replace("rl-agents.", "rl-busa-g2."))).toBeNull();
     expect(parseMintLog(ok)).toEqual({
+      ...identity,
       sealed: "oa-seal-v1.a.b.c",
       job: "01JOB",
     });
@@ -316,9 +330,12 @@ describe("logs", () => {
     const log =
       echoed +
       line("test-member-job: 01M6KQ1W6RZNKFJT1JTJFB9RWK") +
+      line("test-member-install-id: izyonrguz25h") +
+      line("test-member-version: 0.519.0") +
       line(`test-member-app-host: ${APP_HOST}`) +
       line("test-member-sealed: oa-seal-v1.aGVsbG8.d29ybGQ.c2VhbGVk");
     expect(parseMintLog(log)).toEqual({
+      ...identity,
       sealed: "oa-seal-v1.aGVsbG8.d29ybGQ.c2VhbGVk",
       job: "01M6KQ1W6RZNKFJT1JTJFB9RWK",
     });
@@ -343,6 +360,8 @@ describe("logs", () => {
   it("a marker must start a word and its value must end at whitespace", () => {
     const jobAndHost =
       line("test-member-job: 01JOB") +
+      line("test-member-install-id: izyonrguz25h") +
+      line("test-member-version: 0.519.0") +
       line(`test-member-app-host: ${APP_HOST}`);
     expect(
       parseMintLog(jobAndHost + line("xtest-member-sealed: oa-seal-v1.EVIL")),
@@ -358,10 +377,12 @@ describe("logs", () => {
     expect(
       parseMintLog(
         crlf("test-member-job: 01JOB") +
+          crlf("test-member-install-id: izyonrguz25h") +
+          crlf("test-member-version: 0.519.0") +
           crlf(`test-member-app-host: ${APP_HOST}`) +
           crlf("test-member-sealed: oa-seal-v1.a.b.c"),
       ),
-    ).toEqual({ sealed: "oa-seal-v1.a.b.c", job: "01JOB" });
+    ).toEqual({ ...identity, sealed: "oa-seal-v1.a.b.c", job: "01JOB" });
     expect(
       parseRevokeLog(
         crlf("test-member-job: 01JOB") + crlf("test-member-revoked: rl-agents"),
@@ -478,13 +499,20 @@ describe("main, with gh and fetch mocked", () => {
               : { pat: FAKE_PAT, hookKey: FAKE_HOOK },
           ),
         );
-        return `x test-member-job: 01JOB\nx test-member-app-host: ${o.host ?? APP_HOST}\nx test-member-sealed: ${sealed}\n`;
+        return `x test-member-job: 01JOB\nx test-member-install-id: izyonrguz25h\nx test-member-version: 0.519.0\nx test-member-app-host: ${o.host ?? APP_HOST}\nx test-member-sealed: ${sealed}\n`;
       }
       throw new Error(`unexpected gh ${a.join(" ")}`);
     });
     const fetchMock = vi.fn(
       async (url: string | URL | Request, init?: RequestInit) => {
         fetchCalls.push({ url: String(url), init: init ?? {} });
+        if (String(url).endsWith("/healthz"))
+          return Response.json({ ...identity, ok: true, testHooks: true });
+        if (init?.body === "{}")
+          return Response.json(
+            { error: { code: "not_found", details: { reason: "bad_input" } } },
+            { status: 404 },
+          );
         return new Response(JSON.stringify({ cookie: "fake-session-cookie" }), {
           status: 200,
         });
@@ -501,6 +529,23 @@ describe("main, with gh and fetch mocked", () => {
     return { d, lines, ghCalls, fetchCalls };
   }
 
+  it("keeps the active generated host for probe, session, storage and MCP", async () => {
+    const host = "rl-agents-g12.open-artifacts-staging.app";
+    const { d, lines, fetchCalls } = deps({ host });
+    expect(await main(["--role", "admin", "--mcp"], d)).toBe(0);
+    expect(fetchCalls.every((c) => new URL(c.url).hostname === host)).toBe(
+      true,
+    );
+    const out = JSON.parse(lines[0]);
+    expect(
+      JSON.parse(readFileSync(out.storageState, "utf8")).cookies[0].domain,
+    ).toBe(host);
+    expect(
+      JSON.parse(readFileSync(out.mcpConfig, "utf8")).mcpServers["oa-rl-agents"]
+        .url,
+    ).toBe("https://" + host + "/mcp");
+  });
+
   it("mints: dispatches on main with the public key, opens the seal, asks rl-agents for a member session, writes one 0600 file and prints only its path", async () => {
     const { d, lines, ghCalls, fetchCalls } = deps();
     expect(await main([], d)).toBe(0);
@@ -510,13 +555,15 @@ describe("main, with gh and fetch mocked", () => {
     );
     expect(dispatch).toContain("ref=main");
     expect(dispatch).toContain("inputs[revoke]=false");
-    expect(fetchCalls).toHaveLength(1);
-    expect(fetchCalls[0]?.url).toBe(`https://${APP_HOST}/__test/session`);
+    expect(fetchCalls).toHaveLength(3);
+    expect(fetchCalls[0].init.headers).toBeUndefined();
+    expect(fetchCalls[1].init.body).toBe("{}");
+    expect(fetchCalls[2]?.url).toBe(`https://${APP_HOST}/__test/session`);
     expect(
-      (fetchCalls[0]?.init.headers as Record<string, string> | undefined)
+      (fetchCalls[2]?.init.headers as Record<string, string> | undefined)
         ?.authorization,
     ).toBe(`Bearer ${FAKE_HOOK}`);
-    expect(JSON.parse(String(fetchCalls[0]?.init.body))).toEqual({
+    expect(JSON.parse(String(fetchCalls[2]?.init.body))).toEqual({
       email: EMAIL,
       role: "member",
     });
@@ -555,8 +602,11 @@ describe("main, with gh and fetch mocked", () => {
 
   it("a refused session hook: no file", async () => {
     const { d } = deps();
-    d.fetch = (async () =>
-      new Response("{}", { status: 404 })) as unknown as typeof fetch;
+    const original = d.fetch;
+    d.fetch = async (url, init) =>
+      init?.body && init.body !== "{}"
+        ? new Response("{}", { status: 404 })
+        : original(url, init);
     await expect(main([], d)).rejects.toThrow(/HTTP 404/);
     expect(readdirSync(tmp)).toEqual([]);
   });
@@ -595,7 +645,7 @@ describe("main, with gh and fetch mocked", () => {
   it("--role admin asks rl-agents for an admin session as the admin address, not the member's", async () => {
     const { d, lines, fetchCalls } = deps();
     expect(await main(["--role", "admin"], d)).toBe(0);
-    expect(JSON.parse(String(fetchCalls[0]?.init.body))).toEqual({
+    expect(JSON.parse(String(fetchCalls[2]?.init.body))).toEqual({
       email: ADMIN_EMAIL,
       role: "admin",
     });
@@ -768,7 +818,9 @@ describe("staging-test-member.yml upgrade mode (cloud #264)", () => {
     expect(up["timeout-minutes"]).toBe(1);
     expect(up.steps).toHaveLength(1);
     expect(urun).not.toContain("${{");
-    expect(urun).not.toMatch(/\b(sleep|while|until|wait)\b/);
+    expect(urun).not.toMatch(/\b(sleep|while|until)\b/);
+    expect(urun).toContain("?wait=20000");
+    expect(urun).not.toContain("nonAdditive");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a workflow expression
     expect(ustep.env.TAG).toBe("${{ inputs.upgrade_tag }}");
     expect(ustep.env.AUDIENCE).toBe("https://api.open-artifacts-staging.app");
@@ -799,7 +851,7 @@ describe("staging-test-member.yml upgrade mode (cloud #264)", () => {
     const bin = join(d, "bin");
     mkdirSync(bin);
     const r3 = {
-      id: "iagents",
+      id: "izyonrguz25h",
       slug: "rl-agents",
       appHost: APP_HOST,
       state: "active",
@@ -815,6 +867,12 @@ describe("staging-test-member.yml upgrade mode (cloud #264)", () => {
         st.r2 === 200 ? { items: [r3] } : { error: { code: "forbidden" } },
       ],
       r3: [st.r3, st.r3 === 200 ? r3 : { error: { code: "forbidden" } }],
+      r15: [200, { status: "done", installId: r3.id }],
+      checked: [200, { ...r3, version: "0.250.0" }],
+      health: [
+        200,
+        { ok: true, installId: r3.id, testHooks: true, version: "0.250.0" },
+      ],
       r5: [
         st.r5,
         st.r5 === 202
@@ -859,8 +917,10 @@ done
 case "$url" in
   https://fake.invalid/*) k=mint ;;
   */v1/installs\\?q=rl-agents) k=r2 ;;
-  */v1/installs/iagents) k=r3 ;;
-  */v1/installs/iagents/upgrade) k=r5 ;;
+  */v1/installs/izyonrguz25h) k=r3; if [[ "$out" == */checked ]]; then k=checked;fi ;;
+  */v1/jobs/j01ABCDEF*) k=r15 ;;
+  */healthz) k=health ;;
+  */v1/installs/izyonrguz25h/upgrade) k=r5 ;;
   *) exit 7 ;;
 esac
 printf '%s %s max=%s auth=%s data=%s\\n' "$method" "$url" "$max" "$auth" "$data" >> "$D/calls"
@@ -902,17 +962,20 @@ if [ -n "$out" ]; then cp "$D/$k.json" "$out"; printf '%s' "$(cat "$D/$k.status"
     expect(r.calls.map((c) => c.split(" ").slice(0, 2).join(" "))).toEqual([
       "GET https://fake.invalid/?x=1&audience=https://api.open-artifacts-staging.app",
       "GET https://api.open-artifacts-staging.app/v1/installs?q=rl-agents",
-      "GET https://api.open-artifacts-staging.app/v1/installs/iagents",
-      "POST https://api.open-artifacts-staging.app/v1/installs/iagents/upgrade",
+      "GET https://api.open-artifacts-staging.app/v1/installs/izyonrguz25h",
+      "POST https://api.open-artifacts-staging.app/v1/installs/izyonrguz25h/upgrade",
+      "GET https://api.open-artifacts-staging.app/v1/jobs/j01ABCDEF?wait=20000",
+      "GET https://api.open-artifacts-staging.app/v1/installs/izyonrguz25h",
+      "GET https://rl-agents.open-artifacts-staging.app/healthz",
     ]);
     expect(r.calls[0]).toContain("auth=fake-request-token");
     const post = posts(r.calls)[0] ?? "";
     expect(post).toContain("auth=minted.oidc.jwt");
     expect(post).toContain(
-      'data={"requestId":"test-member-up-77-1","version":"0.250.0","nonAdditive":true}',
+      'data={"requestId":"test-member-up-77-1","version":"0.250.0"}',
     );
     expect(r.summary).toContain(
-      "rl-agents (https://rl-agents.open-artifacts-staging.app): upgrade from 0.145.0 to 0.250.0 accepted, job j01ABCDEF.",
+      "rl-agents (https://rl-agents.open-artifacts-staging.app): upgrade from 0.145.0 to 0.250.0 verified, job j01ABCDEF.",
     );
     expect(r.stdout).not.toContain("::warning");
     for (const l of r.stdout.split("\n"))
@@ -967,7 +1030,7 @@ if [ -n "$out" ]; then cp "$D/$k.json" "$out"; printf '%s' "$(cat "$D/$k.status"
     const slow = sandbox({ clock: [1000, 1001, 1002, 1003, 1028] });
     expect(slow.status, slow.stderr).toBe(0);
     const max = slow.calls.map((c) => Number(/max=(\d+)/.exec(c)?.[1]));
-    expect(max).toEqual([29, 28, 27, 2]);
+    expect(max).toEqual([29, 28, 27, 2, 2, 2, 2]);
     for (const [i, s] of [1001, 1002, 1003, 1028].entries())
       expect(s + (max[i] ?? 0)).toBe(1030);
     const late = sandbox({ clock: [1000, 1001, 1002, 1003, 1031] });

@@ -26,6 +26,10 @@ import {
 } from "@oa/provision/versions";
 import type { ServingMode } from "@oa/provisioning-contract";
 import {
+  generatedRole,
+  spec,
+} from "../../scheduler/src/provapi/fixture-registry.js";
+import {
   deployEnv,
   jobHolder,
   type ProvisionerEnv,
@@ -117,6 +121,14 @@ export async function renderOptions(
 ): Promise<WfpProvisioner> {
   const e = deployEnv(ctx.env.OA_ENV);
   const base = await provisionerOptions(ctx.env, o.label, ctx.io, o.jobId);
+  const role =
+    e === "staging" && o.testHooks
+      ? await generatedRole(
+          ctx.env.PLATFORM_DB,
+          o.installId,
+          o.appHost.split(".")[0],
+        )
+      : null;
   const turnstile =
     codesOn(o.vars) && !o.testHooks
       ? await turnstilePair(base.cf, e)
@@ -124,6 +136,9 @@ export async function renderOptions(
   let claimed = false;
   return new WfpProvisioner({
     ...base,
+    ...(role && spec(role).bus
+      ? { fixtureBus: { installId: o.installId, appHost: o.appHost } }
+      : {}),
     fetch: directFetch(ctx.env.DISPATCHER, {
       appHost: o.appHost,
       script: names(o.installId, e).script,

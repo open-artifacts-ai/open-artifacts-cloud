@@ -5,6 +5,16 @@ import {
   type JobKind,
   type TransitionActor,
 } from "@oa/provisioning-contract";
+import {
+  ACTIVE_MEMBER,
+  DAY,
+  ENABLED,
+  FIXTURES,
+  IDLE,
+  type Role,
+  RUNNABLE,
+  VERIFIED,
+} from "../../../scheduler/src/provapi/fixture-registry.js";
 import { auditStatement } from "../audit.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
@@ -218,6 +228,7 @@ export async function accept(w: Write, a: Accept): Promise<RouteResult> {
   });
   try {
     await w.env.PLATFORM_DB.batch([
+      ...memberGuards(w, a.job, id, now),
       ...(a.before ?? []),
       jobInsert(w, id, a.job, now),
       ...(a.after?.(id) ?? []),
@@ -266,4 +277,120 @@ export async function activeJobId(
     .bind(installId)
     .first<{ id: string }>();
   return r?.id ?? null;
+}
+
+// A cutover between reach and acceptance aborts the entire write. Minting
+// a member session protects the physical generation for its cookie lifetime.
+// Revocation cuts the PAT, but does not end an existing browser session.
+function memberGuards(w: Write, j: NewJob, jobId: string, now: number) {
+  const { env, principal: p } = w;
+  if (p.kind !== "oidc" || p.oidcWorkflow !== "test-member") return [];
+  if (env.OA_ENV !== "staging") throw new ApiError("forbidden");
+  const ops = [
+    guard(
+      env,
+      `SELECT 1 FROM install_status st WHERE st.install_id=?1 AND ${ACTIVE_MEMBER}`,
+      j.installId,
+    ),
+  ];
+  if (j.kind === "upgrade")
+    ops.push(
+      guard(
+        env,
+        `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM staging_fixtures
+    WHERE install_id=?1 AND role='rl-agents' AND role_state='retained' AND ${ENABLED})`,
+        j.installId,
+      ),
+    );
+  if (j.kind === "redline_creds" && j.args.revoke === false)
+    ops.push(
+      // Don't let fresh browser sessions keep a stale generation leased
+      // indefinitely. Revocation of the active binding remains available.
+      guard(
+        env,
+        `SELECT 1 WHERE NOT (${ENABLED}) OR EXISTS (
+          SELECT 1 FROM staging_fixtures f JOIN installs i ON i.id=f.install_id
+          JOIN staging_fixture_sets ON staging_fixture_sets.environment='staging' AND revision>0
+          WHERE f.install_id=?1 AND f.role='rl-agents' AND f.role_state='retained'
+            AND f.operator_hold=0 AND f.migration_held=0 AND f.repair IS NULL
+            AND f.verified_version=target AND i.row_version=f.verified_row_version
+            AND (i.version=target OR (i.topology='shared' AND EXISTS (
+              SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id)))
+            AND ${VERIFIED})`,
+        j.installId,
+      ),
+      env.PLATFORM_DB.prepare(`UPDATE staging_fixtures SET lease_id=?1,expires_at=max(expires_at,?2),
+      last_activity_at=?3,updated_at=?3 WHERE install_id=?4 AND role='rl-agents' AND role_state='retained' AND ${ENABLED}`).bind(
+        "member-" + jobId,
+        now + 7 * DAY + 60 * 60_000,
+        now,
+        j.installId,
+      ),
+      env.PLATFORM_DB.prepare(
+        `INSERT INTO staging_fixture_leases(lease_id,install_id,generation,run_id,purpose,created_at,expires_at)
+      SELECT ?1,install_id,generation,?2,'member',?3,?4 FROM staging_fixtures
+      WHERE install_id=?5 AND role='rl-agents' AND role_state='retained' AND ${ENABLED}`,
+      ).bind(
+        "member-" + jobId,
+        p.fixtureRun ?? jobId,
+        now,
+        now + 7 * DAY + 60 * 60_000,
+        j.installId,
+      ),
+    );
+  return ops;
+}
+
+export type Replacement = {
+  role: Role;
+  generation: number;
+  previousGeneration: number;
+  previous: string;
+  rowVersion: number;
+  target: string;
+  revision: number;
+};
+export function registerReplacement(
+  env: Env,
+  old: Replacement,
+  jobId: string,
+  installId: string,
+  slug: string,
+  creator: string,
+  now: number,
+) {
+  // A losing R4 must leave no orphan job, slug reservation or signup.
+  return [
+    guard(
+      env,
+      `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
+    AND f.role_state='retained' AND f.generation=?4 AND f.repair='replace'
+    AND ?8=(SELECT max(generation)+1 FROM staging_fixtures WHERE role=f.role)
+    AND i.row_version=?5 AND f.topology='dedicated' AND ${RUNNABLE} AND ${IDLE} AND ${ENABLED}
+    AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE target=?6 AND revision=?7 AND ${VERIFIED})`,
+      now,
+      old.previous,
+      old.role,
+      old.previousGeneration,
+      old.rowVersion,
+      old.target,
+      old.revision,
+      old.generation,
+    ),
+    env.PLATFORM_DB.prepare(`INSERT INTO staging_fixtures
+      (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,
+       lease_id,expires_at,created_at,updated_at,replaces_id,prepared_for)
+      VALUES ('staging',?1,?2,?3,?4,'create','redline','dedicated','preparing',?5,?6,?7,0,?8,?8,?9,?10)`).bind(
+      installId,
+      jobId,
+      slug,
+      creator,
+      old.role,
+      old.generation,
+      "create-" + jobId,
+      now,
+      old.previous,
+      old.target,
+    ),
+  ];
 }

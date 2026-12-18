@@ -392,7 +392,16 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     expect(needsOf(w.jobs.prod)).toEqual(
       expect.arrayContaining(["redline", "prod-preflight"]),
     );
-    expect(needsOf(w.jobs.redline)).toContain("staging");
+    expect(needsOf(w.jobs.redline)).toEqual(
+      expect.arrayContaining(["staging", "prepare-fixtures"]),
+    );
+    expect(w.jobs["prepare-fixtures"].with.fixture_action).toBe("prepare");
+    expect(w.jobs["prepare-fixtures"].with.prod_inventory).toBe(false);
+    expect(w.jobs["prepare-fixtures"].secrets).toBeUndefined();
+    for (const job of ["prepare-fixtures", "redline"])
+      expect(w.jobs[job].with.fixture_practice).toBe(
+        "${{ inputs.drill == true }}",
+      );
     expect(w.jobs.redline.uses).toBe("./.github/workflows/redline-staging.yml");
     expect(w.jobs.redline.secrets).not.toBe("inherit");
   });
@@ -661,7 +670,13 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     const w = wf();
     // Every drill-active job downstream of attach must carry an explicit
     // status-check function so GHA does not prepend implicit success().
-    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
+    for (const name of [
+      "staging",
+      "prepare-fixtures",
+      "redline",
+      "redline-fault",
+      "prod",
+    ]) {
       expect(w.jobs[name].if, `${name} must have an explicit if`).toBeDefined();
       expect(
         String(w.jobs[name].if),
@@ -675,9 +690,22 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       "sign-prod": "skipped",
       attach: "skipped",
       staging: "success",
+      "prepare-fixtures": "success",
       "prod-preflight": "success",
     };
 
+    expect(
+      evalJobIf(w, "prepare-fixtures", {
+        inputs: { drill: true },
+        results: drillBase,
+      }),
+    ).toBe(true);
+    expect(
+      evalJobIf(w, "redline", {
+        inputs: { drill: true },
+        results: { ...drillBase, "prepare-fixtures": "failure" },
+      }),
+    ).toBe(false);
     // Normal drill (e.g. fail_at=prod-deploy:3): attach is skipped, yet
     // staging, redline, and prod all run; redline-fault stays skipped.
     expect(
@@ -791,7 +819,13 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
         `prod with prod-preflight=${bad}`,
       ).toBe(false);
     }
-    for (const name of ["staging", "redline", "redline-fault", "prod"]) {
+    for (const name of [
+      "staging",
+      "prepare-fixtures",
+      "redline",
+      "redline-fault",
+      "prod",
+    ]) {
       expect(
         evalJobIf(w, name, {
           cancelled: true,
@@ -815,6 +849,7 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       "sign-prod": "success",
       attach: "success",
       staging: "success",
+      "prepare-fixtures": "success",
       "prod-preflight": "success",
     };
     expect(

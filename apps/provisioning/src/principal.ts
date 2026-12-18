@@ -58,6 +58,7 @@ export type Principal = {
    * The test admin workflow's run, from its JWT (audit only, #1053): who
    * dispatched it, which run, which workflow ref.
    */
+  fixtureRun?: string;
   oidcRun?: { actor: string | null; runId: string | null; workflowRef: string };
 };
 

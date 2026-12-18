@@ -51,6 +51,10 @@ import type {
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
 import {
+  generatedRole,
+  spec,
+} from "../../scheduler/src/provapi/fixture-registry.js";
+import {
   admit as admitSelfServe,
   type ConsumerEnv,
   dailyCap,
@@ -529,6 +533,18 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
       throw refused(
         "fixture installs need domain codes in the staging test domain or invite-only email codes",
       );
+  }
+  // R4 never accepts a caller-selected TEST_DOMAIN. Only a registered,
+  // server-generated replacement can inherit its role's guest domain.
+  if (
+    testHooks &&
+    env === "staging" &&
+    /^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(slug)
+  ) {
+    const role = await generatedRole(ctx.env.PLATFORM_DB, job.install_id, slug);
+    if (!role || job.actor_kind !== "oidc")
+      throw refused("unregistered fixture generation");
+    vars.TEST_DOMAIN = spec(role).testDomain;
   }
   const args = argsOf(job);
   const v = args.version ?? s.version ?? null;

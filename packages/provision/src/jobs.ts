@@ -352,7 +352,7 @@ export class ProvisionRefused extends Error {
 /**
  * do_step_required (#1343): `step`, the release the install must take first
  * (null when none was found), is its one structured value; the provisioner
- * stores it in jobs.error_message only after isReleaseVersion.
+ * exposes it as error.intermediateVersion only after validation.
  */
 export class DoStepRequired extends ProvisionRefused {
   override name = "DoStepRequired";

@@ -37,6 +37,7 @@ import {
   SELFTEST_REVOKE_ACTION,
   type SelftestRevokeTarget,
 } from "@oa/provision/shared";
+import { compareVersions } from "@oa/provision/versions";
 import {
   checkRedlineCreds,
   type JobKind,
@@ -44,9 +45,23 @@ import {
   parseTestInstallActorKey,
   redlineCredsJobArgs,
   TEST_INSTALL,
+  TEST_MEMBER,
   type WorkflowParams,
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
+import {
+  ACTIVE_MEMBER,
+  ENABLED,
+  FIXTURE_ACTOR,
+  FIXTURES,
+  type Fixture,
+  fixtureUpgradeHash,
+  hopId,
+  IDLE,
+  PROVEN,
+  stable,
+  VERIFIED,
+} from "../../scheduler/src/provapi/fixture-registry.js";
 import { codeOf, tagFail } from "./errors.js";
 import { jobEnded } from "./job-wait.js";
 import { checkLoginJob, isLoginJob, loginRedeploy } from "./login-change.js";
@@ -1107,7 +1122,61 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
           )
         )?.actor_key ?? null)
       : null;
-  checkOidcScope(job, env, { ...out, id: out.installId, createdBy });
+  const activeMember =
+    job.actor_kind === "oidc" && job.actor_key.endsWith(TEST_MEMBER.actorSuffix)
+      ? !!(await ctx.env.PLATFORM_DB.prepare(`SELECT 1 FROM install_status st
+        WHERE st.install_id=?1 AND ${ACTIVE_MEMBER}`)
+          .bind(job.install_id)
+          .first())
+      : undefined;
+  checkOidcScope(job, env, {
+    ...out,
+    id: out.installId,
+    createdBy,
+    activeMember,
+  });
+  if (job.actor_key === FIXTURE_ACTOR) {
+    if (
+      env !== "staging" ||
+      job.actor_kind !== "system" ||
+      kind !== "upgrade" ||
+      args.nonAdditive !== undefined ||
+      !stable(args.from) ||
+      !stable(args.to) ||
+      !stable(args.target) ||
+      compareVersions(args.from, args.to) >= 0 ||
+      compareVersions(args.to, args.target) > 0 ||
+      typeof args.generation !== "number" ||
+      typeof args.rowVersion !== "number" ||
+      job.request_id !==
+        hopId(job.install_id, args.generation, args.from, args.to)
+    )
+      throw refused("invalid staging fixture job");
+    const registration =
+      await ctx.env.PLATFORM_DB.prepare(`SELECT f.*,(SELECT body_hash FROM jobs WHERE id=?5) AS job_hash
+      FROM ${FIXTURES} WHERE f.install_id=?2
+        AND f.generation=?3 AND f.role_state='retained' AND f.topology='dedicated' AND f.expires_at<=?1
+        AND i.row_version=?4 AND i.version=?7 AND st.state='active' AND f.signup_id IS ?8 AND f.operator_hold=0 AND f.migration_held=0 AND f.repair IS NULL
+        AND st.active_job_id=?5 AND ${PROVEN} AND ${IDLE} AND ${ENABLED}
+        AND EXISTS(SELECT 1 FROM staging_fixture_sets WHERE target=?6 AND ${VERIFIED})`)
+        .bind(
+          ctx.io.now(),
+          job.install_id,
+          args.generation,
+          args.rowVersion,
+          job.id,
+          args.target,
+          args.from,
+          job.signup_id,
+        )
+        .first<Fixture & { job_hash: string }>();
+    if (
+      !registration ||
+      registration.job_hash !==
+        (await fixtureUpgradeHash(registration, args.from, args.to))
+    )
+      throw refused("stale or unauthorized staging fixture upgrade");
+  }
   const now = ctx.io.now();
   switch (kind) {
     case "upgrade":

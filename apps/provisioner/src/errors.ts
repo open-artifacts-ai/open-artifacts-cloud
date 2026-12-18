@@ -185,6 +185,15 @@ export function jobErrorText(
   return JOB_ERROR_TEXT[code];
 }
 
+/** Only the structured value attached by stepError can steer another job. */
+export function intermediateVersionOf(err: unknown): string | null {
+  const step =
+    err !== null && typeof err === "object"
+      ? (err as { [STEP]?: unknown })[STEP]
+      : null;
+  return okStep(step) && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(step) ? step : null;
+}
+
 /** A step error's stored text (jobErrorText of its code and its step tag). */
 export function errorTextOf(err: unknown): string {
   const step =

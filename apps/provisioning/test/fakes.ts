@@ -53,6 +53,12 @@ export const migrate = () => {
 // Every table a test may seed; admin_audit and hosted_audit are append-only
 // (triggers), so tests tell their rows apart by install, job or request id.
 const TABLES = [
+  "staging_fixture_leases",
+  "staging_fixture_coverage",
+  "staging_fixture_recoveries",
+  "staging_fixture_sets",
+  "staging_fixtures",
+  "staging_fixture_class_steps",
   "sharing_seen",
   "sharing_route",
   "sharing_home",

@@ -411,6 +411,7 @@ describe("scheduled() and the provapi duties", () => {
       health: "ok",
       alerts: "timeout",
       prune: "ok",
+      fixtures: "ok",
     });
     expect(lines).toContain("provapi alerts failed timeout");
     for (const l of lines) expect(l).toMatch(LINE);
@@ -419,7 +420,11 @@ describe("scheduled() and the provapi duties", () => {
       Object.keys(out),
     );
     // #1083 re-review N9: the budgets fit inside the 2-minute tick with room.
-    const total = Object.values(DUTY_TIMEOUT_MS).reduce((a, b) => a + b, 0);
+    const { fixtures, ...serial } = DUTY_TIMEOUT_MS;
+    const total = Math.max(
+      fixtures,
+      Object.values(serial).reduce((a, b) => a + b, 0),
+    );
     expect(total).toBeLessThan(120_000);
   });
 });
