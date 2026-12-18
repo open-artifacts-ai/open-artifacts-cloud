@@ -11,6 +11,8 @@ import {
   OidcError,
   type Pins,
   pinsFromEnv,
+  releaseEvents,
+  releaseRefs,
   verify,
 } from "../src/index.js";
 
@@ -180,11 +182,41 @@ describe("verify (4.4)", () => {
   it("accepts push on refs/heads/main", async () => {
     const srv = jwksServer(() => [key.jwk]);
     const c = await verify(
-      await sign({ ...good(), event_name: "push" }),
+      await sign({
+        ...good(),
+        ...releaseRefs(pins.repository),
+        event_name: "push",
+      }),
       pins,
       opts(srv),
     );
     expect(c.event_name).toBe("push");
+    expect(releaseEvents(c)).toBe("workflow_dispatch,push");
+  });
+
+  it("advertises the planned event only to the same parent and reusable job under the previous trigger", async () => {
+    const srv = jwksServer(() => [key.jwk]);
+    const manual = { ...good(), event_name: "workflow_dispatch" };
+    const caller = await verify(
+      await sign({ ...manual, ...releaseRefs(pins.repository) }),
+      pins,
+      opts(srv),
+    );
+    expect(releaseEvents(caller)).toBe("workflow_dispatch,push");
+    expect(
+      releaseEvents(await verify(await sign(manual), pins, opts(srv))),
+    ).toBeUndefined();
+    const monitor = `${pins.repository}/.github/workflows/prodclean-monitor.yml@refs/heads/main`;
+    const token = await sign({
+      ...caller,
+      job_workflow_ref: monitor,
+      event_name: "push",
+    });
+    expect(
+      await codeOf(
+        verify(token, { ...pins, jobWorkflowRefs: [monitor] }, opts(srv)),
+      ),
+    ).toBe("job_workflow_ref");
   });
 
   it("refuses malformed input", async () => {
@@ -249,6 +281,23 @@ describe("verify (4.4)", () => {
           "open-artifacts-ai/open-artifacts-cloud/.github/workflows/other.yml@refs/heads/main",
       },
       "job_workflow_ref",
+    ],
+    ["push without a parent", { event_name: "push" }, "workflow_ref"],
+    [
+      "wrong parent",
+      {
+        event_name: "push",
+        workflow_ref: `${pins.repository}/.github/workflows/unrelated.yml@refs/heads/main`,
+      },
+      "workflow_ref",
+    ],
+    [
+      "wrong release ref",
+      {
+        event_name: "push",
+        workflow_ref: `${pins.repository}/.github/workflows/release.yml@refs/heads/feature`,
+      },
+      "workflow_ref",
     ],
     ["environment", { environment: "production" }, "environment"],
     ["event_name", { event_name: "pull_request" }, "event_name"],

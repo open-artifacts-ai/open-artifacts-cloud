@@ -50,6 +50,8 @@ export type Principal = {
   session?: PrincipalSession;
   /** OIDC only: the pinned workflow behind the JWT (authorize, #1053). */
   oidcWorkflow?: OidcWorkflow;
+  /** Accepted events for an authenticated release rehearsal (R1 only). */
+  releaseEvents?: string;
   /** Disposable staging fixture mode: create run vs signed delete cleanup. */
   testInstallMode?: "create" | "delete";
   /**

@@ -1,3 +1,4 @@
+import { RELEASE_EVENTS_HEADER } from "@oa/gh-oidc";
 import {
   type AuditEntry,
   InstallIdSchema,
@@ -85,7 +86,10 @@ export async function me(a: HandlerArgs): Promise<RouteResult> {
     // mintAgentToken stores as the row's expiry (min(session end, now+8h)).
     tokenExpiresAt: t?.expires_at ?? null,
   };
-  return ok(body);
+  const result = ok(body);
+  if (a.principal.kind === "oidc" && a.principal.releaseEvents)
+    result.headers[RELEASE_EVENTS_HEADER] = a.principal.releaseEvents;
+  return result;
 }
 
 /** May read owner email at the principal level: admin, or a token with installs:pii (3.3). */
