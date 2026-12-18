@@ -206,8 +206,7 @@ describe("readGate", () => {
       const wr = /actions\/workflows\/([\w.-]+)\/runs\?status=(\w+)/.exec(a);
       if (!wr) return { code: 1, stdout: "", stderr: `unexpected ${a}` };
       const [, wf = "", status] = wr;
-      if (status === "queued" || status === "in_progress")
-        return ok(wf === o.busy ? "1\n" : "0\n");
+      if (status !== "completed") return ok(wf === o.busy ? "1\n" : "0\n");
       const c = o.completed?.[wf];
       if (!c) return ok("[]");
       const { workflow: _w, ...r } = run({ workflow: wf, ...c });
@@ -216,7 +215,7 @@ describe("readGate", () => {
     return { exec, calls };
   }
 
-  it("names the gate workflows, and counts each one queued and in progress", () => {
+  it("counts every waiting, queued and running gate workflow across branches", () => {
     expect(GATE_WORKFLOWS).toEqual([
       "release.yml",
       "deploy-hosted-platform.yml",
@@ -224,7 +223,17 @@ describe("readGate", () => {
     const { exec, calls } = fake();
     readGate(exec, "o/r", PIN);
     const counts = calls.filter((c) => c.includes("--jq .total_count"));
-    expect(counts).toHaveLength(GATE_WORKFLOWS.length * 2);
+    for (const status of [
+      "queued",
+      "in_progress",
+      "waiting",
+      "pending",
+      "requested",
+    ]) {
+      expect(
+        counts.filter((c) => c.includes(`status=${status}&`)),
+      ).toHaveLength(GATE_WORKFLOWS.length);
+    }
     for (const c of counts) expect(c).not.toMatch(/[?&]branch=/);
   });
 
@@ -280,6 +289,22 @@ describe("readGate", () => {
       ),
     ).toThrow(/404/);
   });
+
+  it.each(["", " ", "0.5", "-1", "1e2"])(
+    "rejects a malformed run count %j",
+    (stdout) => {
+      const read: Exec = () => ({ code: 0, stdout, stderr: "" });
+      expect(() => readGate(read, "o/r", PIN)).toThrow(/no count/);
+    },
+  );
+
+  it.each([{ attempt: 0 }, { attempt: 1.5 }, { id: 0 }, { branch: "side" }])(
+    "rejects mismatched or invalid release evidence %j",
+    (row) => {
+      const { exec } = fake({ completed: { "release.yml": row } });
+      expect(() => readGate(exec, "o/r", PIN)).toThrow(/unreadable/);
+    },
+  );
 });
 
 describe("the gate reads through gh-reading.ts", () => {

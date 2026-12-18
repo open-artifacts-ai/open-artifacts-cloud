@@ -45,6 +45,13 @@ export const commitOk = (c: Commit) =>
 /** Workflows that must be idle before main's pin moves (#309, #642, #729). */
 export const RELEASE_WORKFLOW = "release.yml";
 export const GATE_WORKFLOWS = [RELEASE_WORKFLOW, "deploy-hosted-platform.yml"];
+export const ACTIVE_STATUSES = [
+  "waiting",
+  "pending",
+  "requested",
+  "queued",
+  "in_progress",
+];
 /** One workflow's newest completed run on main, as readGate reads it. */
 export type ReleaseRun = {
   workflow: string;
@@ -78,7 +85,7 @@ export function rerunComing(r: ReleaseRun): boolean {
   );
 }
 export type Gate = {
-  /** Gate workflows with a queued or in_progress run. */
+  /** Gate workflows with a run still waiting, queued or running. */
   busy: string[];
   /** main's current PUBLIC_PIN tag. */
   mainTag: string;
@@ -97,7 +104,12 @@ export function gateRefusal(g: Gate): string | undefined {
     return `candidate open: ${g.busy.join(", ")} queued or in progress`;
   const n = g.newest;
   // An unknown run is still in flight as far as we can tell: never land.
-  if (n && reading(n.status, n.conclusion) === "unknown")
+  if (
+    n &&
+    (!Number.isSafeInteger(n.attempt) ||
+      n.attempt < 1 ||
+      reading(n.status, n.conclusion) === "unknown")
+  )
     return `candidate open: ${n.workflow} run ${n.id} has no readable result yet (status ${String(n.status)}, conclusion ${String(n.conclusion)}); reading again later`;
   if (n && rerunComing(n))
     return `candidate open: ${n.workflow} run ${n.id} failed on attempt ${n.attempt}; its automatic rerun is still to come`;
@@ -107,7 +119,7 @@ export function gateRefusal(g: Gate): string | undefined {
 /** main's `tag=` line, or "" when the pin is unreadable. */
 const tagOf = (pin: string) => /^tag=(\S+)$/m.exec(pin)?.[1] ?? "";
 
-/** Small reads only: two counts per workflow and the newest completed release run. Throws on any error. */
+/** Read the active counts and the newest completed release. Never page through the full history. */
 export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
   const mainTag = tagOf(mainPin);
   if (!/^v\d+\.\d+\.\d+$/.test(mainTag))
@@ -115,16 +127,16 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
   const busy: string[] = [];
   let newest: ReleaseRun | null = null;
   for (const wf of GATE_WORKFLOWS) {
-    for (const status of ["queued", "in_progress"]) {
-      const n = Number(
-        gh(exec, [
-          "api",
-          `repos/${repo}/actions/workflows/${wf}/runs?status=${status}&per_page=1`,
-          "--jq",
-          ".total_count",
-        ]).trim(),
-      );
-      if (!Number.isInteger(n)) throw new Error(`no count for ${wf} ${status}`);
+    for (const status of ACTIVE_STATUSES) {
+      const count = gh(exec, [
+        "api",
+        `repos/${repo}/actions/workflows/${wf}/runs?status=${status}&per_page=1`,
+        "--jq",
+        ".total_count",
+      ]).trim();
+      const n = Number(count);
+      if (!/^\d+$/.test(count) || !Number.isSafeInteger(n))
+        throw new Error(`no count for ${wf} ${status}`);
       if (n > 0 && !busy.includes(wf)) busy.push(wf);
     }
     if (wf !== RELEASE_WORKFLOW) continue;
@@ -136,13 +148,19 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
         "[.workflow_runs[] | {id, status, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
       ]),
     ) as Omit<ReleaseRun, "workflow">[];
-    if (!Array.isArray(rows)) throw new Error(`unreadable ${wf} runs`);
+    if (!Array.isArray(rows) || rows.length > 1)
+      throw new Error(`unreadable ${wf} runs`);
+    if (!rows.length) continue;
     const r = rows[0];
-    if (!r) continue;
     if (
+      !r ||
       !Number.isSafeInteger(r.id) ||
-      !Number.isInteger(r.attempt) ||
-      typeof r.at !== "string"
+      r.id < 1 ||
+      !Number.isSafeInteger(r.attempt) ||
+      r.attempt < 1 ||
+      r.branch !== "main" ||
+      typeof r.at !== "string" ||
+      !Number.isFinite(Date.parse(r.at))
     )
       throw new Error(`unreadable ${wf} run`);
     if (!newest || r.at > newest.at) newest = { workflow: wf, ...r };

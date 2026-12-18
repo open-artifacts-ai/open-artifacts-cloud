@@ -20,9 +20,11 @@ import {
   land,
   landBranch,
   landBranchOf,
+  landSummary,
   lockfileSensitive,
   mergeLockfiles,
   PIN_ONLY_STEP,
+  type PinLandTriageContext,
   PR_ONLY_REQUIRED_CHECKS,
   parseLockfileMapKey,
   parsePrivatePaths,
@@ -72,7 +74,7 @@ const gateAnswer = (g: GateWorld = {}, path = "") => {
   const m = /\/actions\/workflows\/([^/]+)\/runs\?status=([a-z_]+)/.exec(path);
   if (!m) return undefined;
   const [, wf, status] = m;
-  if (status === "queued" || status === "in_progress")
+  if (status !== "completed")
     return out((g.busy ?? []).includes(wf ?? "") ? 1 : 0);
   const n = {
     workflow: "release.yml",
@@ -525,6 +527,13 @@ describe("direct mode: stage, landBranch, land", () => {
     moved?: { status?: string; behind_by?: number; files?: string[] };
     /** stderr of each PATCH of main in turn; "" is success. */
     patches?: string[];
+    /** A lost PATCH response after the server already advanced main. */
+    accepted?: boolean;
+    cleanupError?: boolean;
+    incompleteJobs?: boolean;
+    staleJobs?: boolean;
+    /** CI can change between the full job read and the write. */
+    newerRuns?: ReturnType<typeof ciRun>[];
     /** stderr of the POST that creates a ref; "" is success. */
     createRef?: string;
     author?: string;
@@ -547,6 +556,8 @@ describe("direct mode: stage, landBranch, land", () => {
     const bodies: unknown[] = [];
     let reads = 0;
     let patch = 0;
+    let landed = false;
+    let ciReads = 0;
     const ok = (v: unknown) => ({
       code: 0,
       stdout: typeof v === "string" ? v : JSON.stringify(v),
@@ -561,6 +572,7 @@ describe("direct mode: stage, landBranch, land", () => {
           : (args[1] ?? "");
       if (method === "PATCH" && path.endsWith("git/refs/heads/main")) {
         const err = o.patches?.[patch++] ?? "";
+        landed = !err || o.accepted === true;
         return err ? fail(err) : ok({ object: { sha: "x" } });
       }
       if (method === "PATCH" || method === "DELETE") return ok("");
@@ -571,10 +583,12 @@ describe("direct mode: stage, landBranch, land", () => {
       if (path.endsWith("git/matching-refs/heads/pin-land/"))
         return ok((o.refs ?? [`refs/heads/${BRANCH}`]).map((ref) => ({ ref })));
       if (path.endsWith("git/ref/heads/main")) {
+        if (landed) return ok(COMMIT);
         const m = o.mains ?? [BASE];
         return ok(`${m[Math.min(reads++, m.length - 1)]}\n`);
       }
-      if (path.endsWith(`git/ref/heads/${BRANCH}`)) return ok(`${COMMIT}\n`);
+      if (path.endsWith(`git/ref/heads/${BRANCH}`))
+        return landed && o.cleanupError ? fail("HTTP 404") : ok(`${COMMIT}\n`);
       if (path.endsWith(`repos/${REPO}/commits/${COMMIT}`))
         return ok({
           author: { login: o.author ?? "open-artifacts-release[bot]" },
@@ -585,7 +599,7 @@ describe("direct mode: stage, landBranch, land", () => {
             verification: { verified: o.verified ?? true },
           },
         });
-      if (path.endsWith(`repos/${PUB}/commits/${TAG}`))
+      if (path.endsWith(`repos/${PUB}/commits/refs/tags/${TAG}`))
         return ok(`${NEW_SHA}\n`);
       if (path.endsWith(`git/commits/${COMMIT}`))
         return ok({
@@ -635,17 +649,29 @@ describe("direct mode: stage, landBranch, land", () => {
       if (path.includes("actions/workflows/ci.yml/runs?"))
         return o.runsError
           ? fail(o.runsError)
-          : ok({ workflow_runs: o.runs ?? [ciRun()] });
+          : ok({
+              workflow_runs: (ciReads++ > 0 && o.newerRuns) ||
+                o.runs || [ciRun()],
+            });
       const jr = /actions\/runs\/(\d+)(?:\/attempts\/(\d+))?\/jobs\?/.exec(
         path,
       );
       if (jr && o.jobsError) return fail(o.jobsError);
-      if (jr)
+      if (jr) {
+        const jobs = o.jobs?.[Number(jr[1])] ?? REQUIRED.map((n) => job(n));
         return ok([
           {
-            jobs: o.jobs?.[Number(jr[1])] ?? REQUIRED.map((n) => job(n)),
+            total_count: jobs.length + (o.incompleteJobs ? 1 : 0),
+            jobs: jobs.map((j, i) => ({
+              ...j,
+              id: i + 1,
+              run_id: Number(jr[1]),
+              run_attempt: Number(jr[2]),
+              head_sha: o.staleJobs ? BASE : COMMIT,
+            })),
           },
         ]);
+      }
       if (path.endsWith("git/trees") || path.endsWith("git/commits")) {
         const i = args.indexOf("--input");
         bodies.push(JSON.parse(readFileSync(args[i + 1] ?? "", "utf8")));
@@ -707,16 +733,15 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(landBranchOf(TAG)).toBe(BRANCH);
     });
 
-    it("moves a leftover branch with force, never main", () => {
+    it("never overwrites a concurrent retest, or stages on a stale base", () => {
       const w = landWorld({
         createRef: "gh: Reference already exists (HTTP 422)",
       });
-      w.doStage();
-      const p = writes(w.calls).filter((a) => a[2] === "PATCH");
-      expect(p).toHaveLength(1);
-      expect(p[0]?.[3]).toBe(`repos/${REPO}/git/refs/heads/${BRANCH}`);
-      expect(p[0]).toContain("force=true");
-      expect(mainMoves(w.calls)).toHaveLength(0);
+      expect(() => w.doStage()).toThrow("Reference already exists");
+      expect(writes(w.calls).map((a) => a[2])).toEqual(["POST"]);
+      const stale = landWorld({ mains: [MAIN2] });
+      expect(() => stale.doStage()).toThrow("main moved");
+      expect(writes(stale.calls)).toEqual([]);
     });
 
     it.each([
@@ -816,6 +841,7 @@ describe("direct mode: stage, landBranch, land", () => {
 
     it.each([
       ["there is no CI run yet", { runs: [] }],
+      ["the attempt is missing", { runs: [ciRun({ run_attempt: undefined })] }],
       [
         "the push run is still running",
         { runs: [ciRun({ status: "in_progress", conclusion: null })] },
@@ -1296,7 +1322,7 @@ describe("direct mode: stage, landBranch, land", () => {
 
     it("a lost race to main rebuilds on the new main for CI, and lands nothing untested", () => {
       const w = landWorld({
-        mains: [BASE, MAIN2],
+        mains: [BASE, BASE, MAIN2],
         patches: [NFF],
         createRef: "gh: Reference already exists (HTTP 422)",
       });
@@ -1312,10 +1338,55 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(writes(w.calls)).toHaveLength(1);
     });
 
-    it("a GitHub 5xx on the main update retries", () => {
-      const w = landWorld({ patches: ["HTTP 502", ""] });
-      expect(w.one()).toMatchObject({ action: "landed", sha: COMMIT });
-      expect(mainMoves(w.calls)).toHaveLength(2);
+    it("reads back an accepted update after a lost response and never patches twice", () => {
+      const w = landWorld({ patches: ["HTTP 502"], accepted: true });
+      expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+      expect(mainMoves(w.calls)).toHaveLength(1);
+    });
+
+    it("keeps a verified landing even if the staged branch disappeared during cleanup", () => {
+      const w = landWorld({ cleanupError: true });
+      expect(w.one()).toEqual({ action: "landed", sha: COMMIT });
+      expect(writes(w.calls)).toHaveLength(1);
+    });
+
+    it("refuses partial job pages and green jobs from another head", () => {
+      for (const opts of [{ incompleteJobs: true }, { staleJobs: true }]) {
+        const w = landWorld(opts);
+        expect(() => w.one()).toThrow("incomplete or mismatched");
+        expect(writes(w.calls)).toHaveLength(0);
+      }
+    });
+
+    it("does not repeat an ambiguous write when main is unchanged", () => {
+      const w = landWorld({ patches: ["HTTP 502"] });
+      expect(() => w.one()).toThrow("502");
+      expect(mainMoves(w.calls)).toHaveLength(1);
+    });
+
+    it("holds if a rerun or a new push starts before the write", () => {
+      for (const newer of [ciRun({ run_attempt: 2 }), ciRun({ id: 8 })]) {
+        const w = landWorld({ newerRuns: [newer] });
+        expect(w.one().action).toBe("waiting");
+        expect(writes(w.calls)).toEqual([]);
+      }
+    });
+
+    it("will not land a pin superseded during the job read", () => {
+      const w = landWorld({
+        refs: [`refs/heads/${BRANCH}`, "refs/heads/pin-land/v0.137.1"],
+      });
+      expect(w.one().action).toBe("waiting");
+      expect(writes(w.calls)).toEqual([]);
+    });
+
+    it("detects movement before the write and again while rebuilding", () => {
+      const w = landWorld({ mains: [BASE, MAIN2, "f".repeat(40)] });
+      expect(w.one()).toMatchObject({
+        action: "waiting",
+        why: expect.stringContaining("during rebuild"),
+      });
+      expect(writes(w.calls)).toEqual([]);
     });
 
     it("refuses a branch that is not pin-land/vX.Y.Z", () => {
@@ -1435,12 +1506,59 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(paths.some((p) => p.includes("filter=latest"))).toBe(false);
       expect(captured.at(-1)).toEqual({
         branch: BRANCH,
+        base: BASE,
+        publicTag: TAG,
+        publicSha: NEW_SHA,
+        stagedSha: COMMIT,
         branchHeadSha: COMMIT,
         ciRunId: RUN,
         ciRunAttempt: 2,
-        ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}`,
+        ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}/attempts/2`,
       });
     });
+
+    it.each([
+      ["landed", {}, BASE, COMMIT],
+      [
+        "retest",
+        { mains: [MAIN2], runs: [ciRun({ conclusion: "failure" })] },
+        MAIN2,
+        REBUILT,
+      ],
+      ["waiting", { runs: [] }, BASE, COMMIT],
+      ["failed", { runs: [ciRun({ conclusion: "failure" })] }, BASE, COMMIT],
+    ] as [string, LandWorld, string, string][])(
+      "preserves %s with the actual staged SHA and base",
+      (action, opts, base, stagedSha) => {
+        const w = landWorld(opts);
+        const captured: PinLandTriageContext[] = [];
+        land({
+          exec: w.exec,
+          read: w.read,
+          repo: REPO,
+          publicRepo: PUB,
+          onTriageContext: (ctx) => captured.push(ctx),
+        });
+        expect(captured).toHaveLength(1);
+        expect(captured[0]).toMatchObject({
+          action,
+          publicTag: TAG,
+          publicSha: NEW_SHA,
+          base,
+          stagedSha,
+          branchHeadSha: COMMIT,
+        });
+        const summary = landSummary(captured[0]);
+        for (const value of [action, TAG, NEW_SHA, base, stagedSha])
+          expect(summary).toContain(value);
+        if (action === "retest") expect(summary).toContain(COMMIT);
+        if (["retest", "failed"].includes(action)) {
+          const url = `https://github.com/${REPO}/actions/runs/${RUN}/attempts/1`;
+          expect(captured[0].ciRunUrl).toBe(url);
+          expect(summary).toContain(url);
+        }
+      },
+    );
 
     it("nothing staged is nothing to do", () => {
       const w = landWorld({ refs: [] });
@@ -1448,7 +1566,46 @@ describe("direct mode: stage, landBranch, land", () => {
       expect(writes(w.calls)).toHaveLength(0);
     });
 
-    it("scopes triage context to failing branches and does not emit a succeeding branch's context when a malformed ref errors", () => {
+    it.each(["idle", "failed"])(
+      "writes matching %s facts from the CLI even on an early exit",
+      (action) => {
+        const dir = mkdtempSync(join(tmpdir(), "pin-lander-output-"));
+        try {
+          const summary = join(dir, "summary.md");
+          const triage = join(dir, "pin-land-triage.json");
+          writeFileSync(join(dir, "gh"), "#!/bin/sh\necho '[]'\n", {
+            mode: 0o755,
+          });
+          const result = spawnSync(
+            process.execPath,
+            [
+              "--experimental-strip-types",
+              join(dirname(fileURLToPath(import.meta.url)), "pin-bump.ts"),
+              "land",
+              "--repo",
+              REPO,
+            ],
+            {
+              env: {
+                PATH: dir,
+                READ_TOKEN: action === "failed" ? "" : "test-token",
+                PIN_LAND_RUN_ATTEMPT: "3",
+                PIN_LAND_TRIAGE_OUT: triage,
+                GITHUB_STEP_SUMMARY: summary,
+              },
+            },
+          );
+          expect(result.status).toBe(action === "failed" ? 1 : 0);
+          const context = JSON.parse(readFileSync(triage, "utf8"));
+          expect(context).toEqual({ action, runAttempt: 3 });
+          expect(readFileSync(summary, "utf8")).toEqual(landSummary(context));
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it("keeps the successful outcome distinct from a malformed ref error", () => {
       const captured: unknown[] = [];
       const w = landWorld({
         refs: [`refs/heads/pin-land/nope`, `refs/heads/${BRANCH}`],
@@ -1466,7 +1623,17 @@ describe("direct mode: stage, landBranch, land", () => {
         branch: BRANCH,
         result: { action: "landed", sha: COMMIT },
       });
-      expect(captured).toEqual([]);
+      expect(captured).toEqual([
+        {
+          branch: BRANCH,
+          branchHeadSha: COMMIT,
+          base: BASE,
+          publicTag: TAG,
+          publicSha: NEW_SHA,
+          stagedSha: COMMIT,
+          action: "landed",
+        },
+      ]);
     });
 
     it("emits triage context when the staged branch itself fails", () => {
@@ -1496,7 +1663,12 @@ describe("direct mode: stage, landBranch, land", () => {
           branchHeadSha: COMMIT,
           ciRunId: RUN,
           ciRunAttempt: 1,
-          ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}`,
+          action: "failed",
+          base: BASE,
+          publicTag: TAG,
+          publicSha: NEW_SHA,
+          stagedSha: COMMIT,
+          ciRunUrl: `https://github.com/${REPO}/actions/runs/${RUN}/attempts/1`,
         },
       ]);
     });

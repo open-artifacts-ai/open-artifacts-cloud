@@ -1,15 +1,7 @@
-// The release watcher (release-watch.yml). A failed `release` run gets one
-// automatic rerun of its failed jobs; a second failure gives up. One open
-// issue per failed tag keeps the message; a green run closes it.
-// A red pin-bump or pin-land run writes a message on one open issue, "pin
-// failed: <workflow>"; nothing is rerun, and a later green run of the same
-// workflow closes it.
-//
-// decide() is pure. collect() reads the jobs and the per-Worker versions
-// artifact through an injected exec. The CLI joins them and writes the
-// step outputs: action (rerun, gaveup, close, none), tag, title, body.
+// Event evidence and issue decisions. A pin workflow's conclusion describes
+// the job only. Reconciliation checks the live pin independently of that job.
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -25,6 +17,14 @@ import {
 } from "./cloud-pin-land-triage.ts";
 import { type Reading, reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
+import {
+  compareTags,
+  type Pin,
+  PUBLIC_REPO,
+  pinPair,
+  reader,
+  resolveSha,
+} from "./pin-bump.ts";
 
 export type FailedJob = { name: string; failedStep: string };
 export type Watched = "release" | "pin-bump" | "pin-land";
@@ -41,8 +41,7 @@ export type DecideInput = {
   runUrl: string;
   failedJobs: FailedJob[];
   versions?: string;
-  /** A pin run: whether any of its jobs ran (an idle run has none). Default true. */
-  ranAJob?: boolean;
+  context?: PinLandTriageContext;
   /** Optional structured triage enrichment for a failed pin-land run. */
   pinLandTriage?: PinLandTriage;
 };
@@ -105,17 +104,10 @@ function decidePin(i: DecideInput, workflow: Watched): Decision {
   const raw = `status=${String(i.status)} conclusion=${String(i.conclusion)}`;
   if (i.note) return none(`unknown: ${i.note} (${raw})`);
   const r = reading(i.status, i.conclusion);
-  if (r === "success") {
-    if (i.ranAJob === false)
-      return none("green but no job ran: nothing to close");
-    return {
-      action: "close",
-      tag: "",
-      title,
-      body: `Green: ${i.runUrl}. Closing.`,
-      log: "success: closing the issue if one is open",
-    };
-  }
+  if (r === "success")
+    return none(
+      `pin job ${i.context?.action ?? "finished"}: only a verified main pin can close this issue`,
+    );
   if (r === "skipped") return none(`skipped: nothing to do (${raw})`);
   if (r === "unknown") return none(`unknown: changing nothing (${raw})`);
   if (i.conclusion === "cancelled") return none("cancelled: left alone");
@@ -133,7 +125,7 @@ function decidePin(i: DecideInput, workflow: Watched): Decision {
           pinLandFailedJobs: jobs,
           triage: i.pinLandTriage,
         })
-      : `${workflow} failed (attempt ${i.attempt}); nothing is rerun. A person picks it up.\n\n${stages}\nrun: ${i.runUrl}`;
+      : `${workflow} failed (attempt ${i.attempt}).\n\n${stages}\nrun: ${i.runUrl}`;
   return {
     action: "pinfailed",
     tag: "",
@@ -177,8 +169,8 @@ export function decide(i: DecideInput): Decision {
       action: "rerun",
       tag,
       title,
-      body: `attempt 1 failed, rerunning the failed jobs once.\n\n${facts}`,
-      log: "attempt 1 failed: rerunning the failed jobs once",
+      body: `Release attempt 1 failed. Only the failed jobs are eligible for a single retry.\n\n${facts}`,
+      log: "attempt 1 failed, checking the run and gate before retry",
     };
   return {
     action: "gaveup",
@@ -250,12 +242,11 @@ export function collect(
   };
   const r = reading(c.status, c.conclusion);
   const failedRun = r === "failed" && c.conclusion !== "cancelled";
-  if (!failedRun && !(pinRun && r === "success")) return out;
+  if (workflow === "pin-land" && (failedRun || r === "success"))
+    out.context = readContext(c, exec, readArtifact);
+  if (!failedRun) return out;
   const api = `repos/${c.repo}/actions/runs/${c.runId}`;
-  const validAttempt = Number.isInteger(c.attempt) && c.attempt >= 1;
-  const jobsPath = validAttempt
-    ? `${api}/attempts/${c.attempt}/jobs?per_page=100`
-    : `${api}/jobs?filter=latest&per_page=100`;
+  const jobsPath = `${api}/attempts/${c.attempt}/jobs?per_page=100`;
   let jobs: Job[];
   try {
     const jobsText = gh(exec, [
@@ -277,13 +268,6 @@ export function collect(
     out.note = `the job list is unreadable (${(e as Error).message})`;
     return out;
   }
-  if (!failedRun) {
-    // A green pin run that ran no job (an idle event) closes nothing.
-    out.ranAJob = jobs.some(
-      (j) => reading(j.status, j.conclusion) === "success",
-    );
-    return out;
-  }
   const failed = jobs.filter(
     (j) => reading(j.status, j.conclusion) === "failed",
   );
@@ -300,40 +284,7 @@ export function collect(
   }));
   if (pinRun) {
     if (workflow === "pin-land") {
-      let context: PinLandTriageContext | undefined;
-      try {
-        const list = json<{
-          artifacts?: { id: number; name: string; expired?: boolean }[];
-        }>(gh(exec, ["api", `${api}/artifacts?per_page=100`]), "artifact list");
-        const expectedName = triageContextArtifactName(c.attempt);
-        const artifacts = Array.isArray(list.artifacts) ? list.artifacts : [];
-        const scopedArt = artifacts.find(
-          (x) => x.name === expectedName && !x.expired,
-        );
-        const legacyArt =
-          !scopedArt && expectedName !== TRIAGE_CONTEXT_ARTIFACT
-            ? artifacts.find(
-                (x) => x.name === TRIAGE_CONTEXT_ARTIFACT && !x.expired,
-              )
-            : undefined;
-        const ctxArt = scopedArt ?? legacyArt;
-        if (ctxArt) {
-          const parsed = parsePinLandTriageContext(
-            readArtifact(ctxArt.id, TRIAGE_CONTEXT_FILE),
-          );
-          if (parsed) {
-            const matchesAttempt =
-              !validAttempt ||
-              (scopedArt !== undefined
-                ? parsed.runAttempt === undefined ||
-                  parsed.runAttempt === c.attempt
-                : parsed.runAttempt === c.attempt);
-            if (matchesAttempt) context = parsed;
-          }
-        }
-      } catch {
-        // Triage context artifact is optional; fall back to API lookup.
-      }
+      const context = out.context;
       try {
         out.pinLandTriage = collectPinLandTriage(
           {
@@ -369,20 +320,88 @@ export function collect(
   return out;
 }
 
-const realExec: Exec = (cmd, args) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8" });
-  return {
-    code: r.status ?? 1,
-    stdout: r.stdout ?? "",
-    stderr: r.stderr ?? "",
-  };
-};
+/** An artifact can explain a failure, never authorize a repair or close. */
+function readContext(
+  c: CollectInput,
+  exec: Exec,
+  readArtifact: (id: number, file?: string) => string,
+): PinLandTriageContext | undefined {
+  if (!Number.isSafeInteger(c.attempt) || c.attempt < 1) return;
+  try {
+    const list = json<{
+      artifacts: { id: number; name: string; expired?: boolean }[];
+    }>(
+      gh(exec, [
+        "api",
+        `repos/${c.repo}/actions/runs/${c.runId}/artifacts?per_page=100`,
+      ]),
+      "artifact list",
+    );
+    const find = (name: string) =>
+      list.artifacts.find((x) => x.name === name && !x.expired);
+    const scoped = find(triageContextArtifactName(c.attempt));
+    const artifact = scoped ?? find(TRIAGE_CONTEXT_ARTIFACT);
+    if (!artifact || !Number.isSafeInteger(artifact.id)) return;
+    const context = parsePinLandTriageContext(
+      readArtifact(artifact.id, TRIAGE_CONTEXT_FILE),
+    );
+    if (
+      context &&
+      (context.runAttempt === c.attempt ||
+        (scoped && context.runAttempt === undefined))
+    )
+      return context;
+  } catch {
+    // Includes expired, missing, rate-limited and corrupt archives.
+  }
+}
+
+/** Read the file at an immutable head and resolve its *tag*, not a same-name branch. */
+export function readMain(exec: Exec, repo: string) {
+  const r = reader(exec, repo);
+  const head = r.sha("git/ref/heads/main");
+  const text = r.raw("PUBLIC_PIN", head);
+  const pin = pinPair(text);
+  if (resolveSha(exec, PUBLIC_REPO, pin.tag) !== pin.sha)
+    throw new Error("main's PUBLIC_PIN disagrees with the public tag");
+  return { head, text, pin };
+}
+
+/** Both endpoints must still resolve. A version number alone proves no ancestry. */
+export function covers(exec: Exec, actual: Pin, target: Pin): boolean {
+  const order = compareTags(actual.tag, target.tag);
+  if (order < 0 || resolveSha(exec, PUBLIC_REPO, target.tag) !== target.sha)
+    return false;
+  if (actual.tag === target.tag) return actual.sha === target.sha;
+  if (
+    order === 0 ||
+    actual.sha === target.sha ||
+    resolveSha(exec, PUBLIC_REPO, actual.tag) !== actual.sha
+  )
+    return false;
+  const result = JSON.parse(
+    gh(exec, [
+      "api",
+      `repos/${PUBLIC_REPO}/compare/${target.sha}...${actual.sha}?per_page=1`,
+      "--jq",
+      "{status, ahead_by, behind_by, base: .base_commit.sha, merge: .merge_base_commit.sha}",
+    ]),
+  );
+  return (
+    result.status === "ahead" &&
+    Number.isSafeInteger(result.ahead_by) &&
+    result.ahead_by > 0 &&
+    result.behind_by === 0 &&
+    result.base === target.sha &&
+    result.merge === target.sha
+  );
+}
 
 /** Downloads the artifact zip and returns the requested file from it. */
-function readArtifactReal(repo: string): (id: number, file?: string) => string {
+export function readArtifactReal(
+  repo: string,
+): (id: number, file?: string) => string {
   return (id, file = "worker-versions.txt") => {
-    const dir = mkdtempSync(join(tmpdir(), "release-watch-"));
-    const zip = join(dir, "a.zip");
     const dl = spawnSync(
       "gh",
       ["api", `repos/${repo}/actions/artifacts/${id}/zip`],
@@ -392,55 +411,18 @@ function readArtifactReal(repo: string): (id: number, file?: string) => string {
     );
     if (dl.status !== 0)
       throw new Error(`release-watch: artifact ${id} download failed`);
-    writeFileSync(zip, dl.stdout);
-    const un = spawnSync("unzip", ["-p", zip, file], {
-      encoding: "utf8",
-    });
-    if (un.status !== 0)
-      throw new Error(`release-watch: artifact ${id} has no ${file}`);
-    return un.stdout;
+    const dir = mkdtempSync(join(tmpdir(), "release-watch-"));
+    const zip = join(dir, "a.zip");
+    try {
+      writeFileSync(zip, dl.stdout);
+      const un = spawnSync("unzip", ["-p", zip, file], {
+        encoding: "utf8",
+      });
+      if (un.status !== 0)
+        throw new Error(`release-watch: artifact ${id} has no ${file}`);
+      return un.stdout;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   };
 }
-
-function need(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`release-watch: ${name} is not set`);
-  return v;
-}
-
-export function main(argv: string[]): void {
-  if (argv[0] !== "decide") throw new Error("usage: release-watch.ts decide");
-  const repo = need("REPO");
-  const attempt = Number(process.env.ATTEMPT);
-  const input = collect(
-    {
-      repo,
-      runId: need("RUN_ID"),
-      status: process.env.STATUS,
-      conclusion: process.env.CONCLUSION,
-      attempt,
-      runName: need("RUN_NAME"),
-      workflow: workflowOf(need("WORKFLOW_PATH")),
-      runUrl: need("RUN_URL"),
-      headSha: need("HEAD_SHA"),
-    },
-    realExec,
-    readArtifactReal(repo),
-  );
-  const d = decide(input);
-  process.stderr.write(`release-watch: ${d.action}: ${d.log}\n`);
-  const bodyFile = process.env.BODY_FILE;
-  if (bodyFile) {
-    writeFileSync(bodyFile, d.body, "utf8");
-  }
-  const delim = `EOF_${Math.random().toString(36).slice(2)}`;
-  const text = bodyFile
-    ? `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\n`
-    : `action=${d.action}\ntag=${d.tag}\ntitle=${d.title}\nbody<<${delim}\n${d.body}\n${delim}\n`;
-  const file = process.env.GITHUB_OUTPUT;
-  if (file) appendFileSync(file, text);
-  else process.stdout.write(text);
-}
-
-if (import.meta.url === `file://${process.argv[1]}`)
-  main(process.argv.slice(2));

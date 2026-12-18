@@ -27,23 +27,25 @@
 #   since a run off main still uses the shared staging and prod environments,
 #   so the end of any run it counts may open the gate. The branch is never
 #   trusted: land runs main's checkout and decides from readGate itself;
-# - on dispatch, by hand.
+# - on dispatch, by hand or to recover a missing completion.
 # It lands the newest staged pin and drops every older one (cloud #727),
 # whatever started it, so every run in its concurrency group does the same
-# work: a pending run replaced by a newer event loses nothing. A failed release
-# never parks the next pin: the gate waits only while a release run is queued
-# or in progress, or while the newest one failed and its automatic rerun is
-# still to come (release-gate.ts gateRefusal). Planning and opening are pin-bump.yml, in a group of
-# their own, so a run that only lands never takes a release dispatch's pending
-# slot. A failure is red; release-watch.yml keeps one issue "pin failed:
-# pin-land" open for it and closes it on a green run. No timer retries it.
-# Every job runs only on main of this repo, never on a fork. An event no job
-# takes (CI on any branch but pin-land/*, or a workflow_run outside direct
-# mode) runs nothing.
+# work even when GitHub replaces a pending run. The gate holds while a run
+# is waiting, queued or running, while a retry is due or evidence is missing.
+# Planning has its own group so a landing cannot displace a dispatch.
+# release-watch.yml keeps "pin failed: pin-land" open until main verifiably
+# covers its target. Only main in this repository can run the land job.
 name: pin-land
+# Receipt only. Recovery never supplies a ref, tag or SHA to the lander.
+run-name: ${{ inputs.recovery && format('pin-land recovery {0}', inputs.recovery) || 'pin-land' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      recovery:
+        description: Optional reconciliation receipt
+        required: false
+        type: string
   # From main's copy of this file and script; nothing from the event is used
   # but its workflow name and branch, in the jobs' `if`. No branch filter: a
   # gate workflow wakes this on any branch, CI only on pin-land/*.
@@ -103,11 +105,12 @@ jobs:
           PIN_LAND_TRIAGE_OUT: ${{ runner.temp }}/pin-land-triage.json
           PIN_LAND_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: node --experimental-strip-types scripts/ci/pin-bump.ts land --repo "$GITHUB_REPOSITORY"
-      - name: Upload triage context on failure
-        if: failure()
+      - name: Preserve the lander outcome for this attempt
+        if: always() && steps.land.outcome != 'skipped'
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pin-land-triage-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pin-land-triage.json
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 7
