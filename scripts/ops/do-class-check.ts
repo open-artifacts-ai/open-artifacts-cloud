@@ -91,6 +91,10 @@ async function liveTag(
       `${worker}: version ${id.slice(0, 8)} response is malformed (missing resources.script_runtime)`,
     );
   }
+  if (result.id !== id)
+    throw new Error(
+      `${worker}: migration metadata is not for the active version`,
+    );
   const tag = result.resources.script_runtime.migration_tag;
   if (tag === undefined || tag === null || tag === "") return null;
   if (typeof tag !== "string") {

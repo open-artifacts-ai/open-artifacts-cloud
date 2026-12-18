@@ -706,6 +706,16 @@ function readInstalls(body: Record<string, unknown>) {
     );
   return inv.data.installs.map((row, i) => {
     const { topology, version } = raw[i];
+    // Both wire formats already expose the two hosts. Never turn a
+    // mismatched pair or a foreign origin into a health probe.
+    if (
+      row.mode === "serving" &&
+      (!isAppHost(row.appHost, "prod") ||
+        !row.contentHost ||
+        row.contentHost === row.appHost ||
+        appHostFor(row.contentHost, "prod") !== row.appHost)
+    )
+      throw bad();
     if (!legacy) {
       if (
         topology !== "dedicated" &&
@@ -719,16 +729,12 @@ function readInstalls(body: Record<string, unknown>) {
         (row.state === "deleted" && row.mode === "serving")
       )
         throw bad();
-      if (row.mode === "serving") {
-        if (
-          !isAppHost(row.appHost, "prod") ||
-          !row.contentHost ||
-          row.contentHost === row.appHost ||
-          appHostFor(row.contentHost, "prod") !== row.appHost ||
-          (topology === "dedicated" && !isReleaseVersion(version))
-        )
-          throw bad();
-      }
+      if (
+        row.mode === "serving" &&
+        topology === "dedicated" &&
+        !isReleaseVersion(version)
+      )
+        throw bad();
     }
     return { ...row, topology, version, legacy };
   });

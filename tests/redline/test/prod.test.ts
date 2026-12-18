@@ -202,7 +202,7 @@ const cleanWorld = (): World => ({
     {
       id: ID,
       appHost: "acme.open-artifacts.app",
-      contentHost: "c",
+      contentHost: "acme.open-artifacts.page",
       state: "active",
       testHooks: false,
       mode: "serving",
@@ -1016,12 +1016,29 @@ describe("prodClean (spec 2026-10-26)", () => {
 
   describe("shared-topology prod installs (served by oa-p-shared-app)", () => {
     const ID2 = "i6jsycxrzekh";
+    it.each([
+      { appHost: "acme.open-artifacts.app@wrong.example" },
+      { contentHost: "other.open-artifacts.page" },
+      { contentHost: "acme.open-artifacts.app" },
+    ])("refuses a legacy route mismatch before probing %j", async (over) => {
+      const w = cleanWorld();
+      w.scriptMissing = true;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      Object.assign(w.installs[0], over);
+      expect(await failCode(check(w))).toBe("inventory_bad");
+      expect(w.seen).not.toContain("/healthz");
+    });
     it("#923 during rollout: legacy inventory, missing WfP scripts, positive App and tenant proof", async () => {
       const w = cleanWorld();
       w.scriptMissing = true;
       w.sharedApp = { secretNames: ["SHARED_KEY"], bindings: [] };
       w.installs = [
-        { ...w.installs[0], id: ID, appHost: "a.open-artifacts.app" },
+        {
+          ...w.installs[0],
+          id: ID,
+          appHost: "a.open-artifacts.app",
+          contentHost: "a.open-artifacts.page",
+        },
         {
           ...w.installs[0],
           id: ID2,

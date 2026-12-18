@@ -82,6 +82,7 @@ const world = (live: Record<string, Live>) => {
     return json({
       success: true,
       result: {
+        id: V(2),
         resources: {
           script_runtime: l.tag === undefined ? {} : { migration_tag: l.tag },
         },
@@ -191,6 +192,19 @@ describe("doClassCheck", () => {
     );
   });
 
+  it.each(["provisioner", "shared-app"])(
+    "rejects a matching migration for an inactive %s version",
+    async (app) => {
+      const rawVersionResult = {
+        id: V(1),
+        resources: { script_runtime: { migration_tag: "v1" } },
+      };
+      await expect(
+        check({ [app]: { rawVersionResult } }, [app]),
+      ).rejects.toThrow("not for the active version");
+    },
+  );
+
   it("a malformed version response (e.g. result: {}) fails closed, never reads as no migration", async () => {
     await expect(
       check({ provisioner: { rawVersionResult: {} } }),
@@ -216,7 +230,7 @@ describe("do-class-check.ts as a script", () => {
   const j = (b) => new Response(JSON.stringify(b), { status: 200 });
   if (m[2] === "deployments") return j({ success: true, result: { deployments: [{ created_on: "2026-01-01T00:00:00Z", versions: [{ version_id: "${V(1)}", percentage: 100 }] }] } });
   const tag = m[1] === "oa-p-shared-app" ? "v1" : m[1] === "oa-p-provisioner" ? ${JSON.stringify(live)} : "";
-  return j({ success: true, result: { resources: { script_runtime: tag ? { migration_tag: tag } : {} } } });
+  return j({ success: true, result: { id: "${V(1)}", resources: { script_runtime: tag ? { migration_tag: tag } : {} } } });
 };`,
     );
     return spawnSync(

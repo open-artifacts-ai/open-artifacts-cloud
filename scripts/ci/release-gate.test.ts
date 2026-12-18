@@ -4,8 +4,10 @@ import {
   commitOk,
   GATE_WORKFLOWS,
   gateRefusal,
+  RELEASE_WINDOW,
   type ReleaseRun,
   readGate,
+  releaseAttempts,
   requiredChecks,
   rerunComing,
 } from "./release-gate.ts";
@@ -255,6 +257,20 @@ describe("readGate", () => {
       },
     });
     expect(readGate(exec, "o/r", PIN).newest).toBeNull();
+  });
+
+  it("never infers an empty release history from a full page of caller checks", () => {
+    const rehearsal = run({
+      title: "release (caller check)",
+      event: "workflow_dispatch",
+    });
+    const page = Array.from({ length: RELEASE_WINDOW }, () => rehearsal);
+    expect(() => releaseAttempts(page, (r) => r.title)).toThrow(
+      "cannot determine latest release",
+    );
+    const push = run({ title: rehearsal.title, event: "push" });
+    page[page.length - 1] = push;
+    expect(releaseAttempts(page, (r) => r.title)).toEqual([push]);
   });
 
   it("reads the newest completed release run on main, and nothing else: no job reads, no paging", () => {
