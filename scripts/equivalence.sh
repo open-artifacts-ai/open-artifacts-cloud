@@ -200,6 +200,10 @@ ALLOW=(
 # Prepare every Worker, then promote (cloud #732): the upload, promote and
 # rollback scripts, the Durable Object class check, and their tests.
 OVERLAY_ONLY=(
+  # Read-only contract preflight. Refuse any public path collision.
+  .github/workflows/check-hosted-contract.yml
+  scripts/ci/check-hosted-contract.ts
+  scripts/ci/check-hosted-contract.test.ts
   scripts/ops/deploy-hosted-platform-upload.test.ts
   scripts/ops/deploy-platform-worker-versions.test.ts
   scripts/ops/do-class-check.ts

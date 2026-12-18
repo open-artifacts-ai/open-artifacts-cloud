@@ -16,6 +16,7 @@ import {
   provisionErrorCode,
   type WfpProvisioner,
 } from "../src/wfp.js";
+import { scheduleFields } from "./schedule-fields.js";
 
 const H = vi.hoisted(() => ({ SENSITIVE: new Set<string>() }));
 const G = vi.hoisted(() => ({
@@ -926,12 +927,7 @@ describe("no per-install cron (T7: the central scheduler is the only nightly cal
     expect(up.length).toBeGreaterThanOrEqual(3);
     for (const u of up) {
       const m = metaOf(u.body);
-      expect(m).not.toHaveProperty("triggers");
-      expect(m).not.toHaveProperty("schedules");
-      const metadata = JSON.stringify(m);
-      expect(metadata).not.toMatch(/cron|trigger|schedul/i);
-      for (const cron of BASE_TEMPLATE.triggers.crons)
-        expect(metadata).not.toContain(cron);
+      expect(scheduleFields(m)).toEqual([]);
     }
     expect(s.fake.log.some((e) => /schedules/i.test(e.path))).toBe(false);
   });

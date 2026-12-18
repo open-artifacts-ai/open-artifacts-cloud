@@ -233,8 +233,15 @@ function statementRisk(s: readonly Token[], fleet: boolean): string | null {
  * leading comment block (matching wfp.ts migrationHold).
  */
 export function isReviewedNonAdditive(sql: string): boolean {
+  return (
+    sql.split(/\r?\n/, 1)[0] === NON_ADDITIVE_MARK &&
+    hasMigrationVerification(sql)
+  );
+}
+
+/** Review evidence must be part of the header, before the first statement. */
+export function hasMigrationVerification(sql: string): boolean {
   const lines = sql.split(/\r?\n/);
-  if (lines[0] !== NON_ADDITIVE_MARK) return false;
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i] as string;
     if (/^[ \t]*$/.test(line)) continue;

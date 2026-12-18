@@ -173,6 +173,15 @@ jobs:
             fi
           fi
           prev=""
+          # A manual run has no event base. Use the checked-out remote main.
+          contract_base=$BASE_SHA
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            contract_base=$(git -C private rev-parse refs/remotes/origin/main)
+          fi
+          [[ "$contract_base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::missing contract base"; exit 1; }
+          base_pin=$(git -C private show "$contract_base:PUBLIC_PIN" | sed -n 's/^sha=//p')
+          [[ "$base_pin" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base PUBLIC_PIN"; exit 1; }
+          echo "base_pin=$base_pin" >> "$GITHUB_OUTPUT"
           if [ -n "$sha" ] && [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$BASE_SHA" =~ ^0+$ ]]; then
             if body=$(gh api -H "Accept: application/vnd.github.raw" "repos/$REPO/contents/SYNCED_FROM?ref=$BASE_SHA" 2> "$RUNNER_TEMP/gh.err"); then
               prev=$(printf '%s\n' "$body" | sed -n 's/^sha=//p')
@@ -210,6 +219,18 @@ jobs:
       - if: ${{ steps.ro.outputs.pin_only != 'true' && steps.synced.outputs.sha != '' }}
         name: equivalence (outside the private paths, the overlay equals public at SYNCED_FROM)
         run: private/scripts/equivalence.sh public-synced private
+      # Full pin CI remains authoritative even if a public PR missed preflight.
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: Install the locked cloud contract reader
+        working-directory: private
+        run: npm ci --prefix packages/provision/contract --ignore-scripts --no-audit --no-fund
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: Validate the released hosted contract against the previous pin
+        working-directory: private
+        env:
+          BASE_PIN: ${{ steps.synced.outputs.base_pin }}
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types scripts/ci/check-hosted-contract.ts --pin
       - if: ${{ steps.ro.outputs.pin_only != 'true' }}
         id: pkgs
         name: plan (private packages and tests)

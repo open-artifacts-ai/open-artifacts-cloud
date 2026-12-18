@@ -197,6 +197,8 @@ jobs:
         run: |
           set -euo pipefail
           entries='[]'
+          # A contract sync needs its own reviewed PR. Never stage generated
+          # data or policy here, even after a successful contract preflight.
           for f in PUBLIC_PIN SYNCED_FROM pnpm-lock.yaml; do
             base64 < "$f" | tr -d '\n' | jq -Rs '{content: ., encoding: "base64"}' > "$RUNNER_TEMP/blob.json"
             blob=$(gh api "repos/$REPO/git/blobs" --input "$RUNNER_TEMP/blob.json" --jq .sha)

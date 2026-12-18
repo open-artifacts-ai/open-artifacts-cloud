@@ -16,10 +16,15 @@
 // boundFetch, so a wait never counts against a request's timeout.
 //
 // Tripwire: a 429 from rl-a or rl-b on a request this table did not classify
-// is an InfraError naming the route, never a verdict: a key we do not pace is
-// being spent, and the table needs a row (test/rl-anon.test.ts also reads the
-// server's source for every key it limits on).
+// is an InfraError naming the route. Membership and matching come from the
+// public export. Only cloud can decide pacing or waive a ledger claim.
 import { retryBackoff } from "@oa/provision";
+import { pacingFor } from "../../../packages/provision/contract/policy.ts";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
+import type {
+  HostedContract,
+  RateLimit,
+} from "../../../packages/provision/contract/schema.ts";
 import { withinDeadline } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 import { type ClaimOpts, claimCappedSlot } from "./hook-ledger-compat.ts";
@@ -36,95 +41,12 @@ export interface AnonTarget {
   content: string;
 }
 
-/** What a key is: paced (the suite spends it) or not, and why. */
 export interface KeyRow {
   paced: boolean;
   why: string;
+  scope: RateLimit["scope"];
+  reserve: number;
 }
-
-/**
- * Every RL_ANON / RL_AUTH key prefix apps/server limits on, as the server
- * writes it (test/rl-anon.test.ts fails on a prefix missing here).
- */
-export const KEY_TABLE: Record<string, KeyRow> = {
-  "reg:ip:": { paced: true, why: "POST /oauth/register, per IP" },
-  "tok:ip:": { paced: true, why: "POST /oauth/token, per IP" },
-  "consent:u:": {
-    paced: true,
-    why: "GET /oauth/authorize with a session, per user",
-  },
-  "tok:": {
-    paced: false,
-    why: "per OAuth client (refresh storms); a client is made per case",
-  },
-  "dir:": {
-    paced: false,
-    why: "per user, directory reads; not spent by the suite",
-  },
-  "test:": { paced: false, why: "hooks: paced by paceHook (src/http.ts)" },
-  "${installKey}:": {
-    paced: false,
-    why: "RL_AUTH one-time codes; the front lane only (src/lanes.ts, bucket codes)",
-  },
-  "oauth-copy:": {
-    paced: false,
-    why: "per install and IP; the oauth-store copy route, no suite case",
-  },
-  "sub:ip:": { paced: true, why: "anonymous data-subscribe" },
-  "ev:ip:": { paced: true, why: "anonymous events" },
-  "doc:ip:": { paced: true, why: "anonymous doc room socket (GET .../doc)" },
-  "pdf:ip:": {
-    paced: false,
-    why: "GET .../pdf/download per caller IP; no suite case",
-  },
-  "pdf:art:": {
-    paced: false,
-    why: "GET .../pdf/download per artifact; no suite case",
-  },
-  "stream:ip:": {
-    paced: false,
-    why: "anonymous viewer socket per IP; the stream surface probe does not upgrade",
-  },
-  "ask-slots:": {
-    paced: true,
-    why: "GET .../ask-slots per signed-in viewer",
-  },
-  "anonid:ip:": { paced: true, why: "anonymous anon-id mint" },
-  "ip:": { paced: true, why: "anonymous data writes" },
-  "bus-dev:ip:": { paced: true, why: "POST /bus/device, per IP" },
-  "bus-tok:ip:": { paced: true, why: "POST /bus/device/token, per IP" },
-  "bus-tok:dc:": { paced: false, why: "per device code" },
-  "bus-conn:ip:": {
-    paced: false,
-    why: "GET /bus/connect, per IP; the bus lane's few raw-socket connects (src/ws.ts holdSocket) never go through the paced fetch, and stay far under 30 a minute",
-  },
-  "bus-approve:u:": { paced: true, why: "POST /bus/approve, per member" },
-  "bus-code:u:": {
-    paced: true,
-    why: "POST /bus/approve step=code, per member",
-  },
-  "bus-code:ip:": { paced: true, why: "POST /bus/approve step=code, per IP" },
-  "bus-write:u:": {
-    paced: true,
-    why: "bus roles and links writes, per member",
-  },
-  "bus-send:ip:": {
-    paced: false,
-    why: "POST /bus/send, per IP; no suite case",
-  },
-  "desktop:consent:u:": {
-    paced: false,
-    why: "GET /auth/desktop/authorize with a session, per user; no suite case",
-  },
-  "desktop:token:ip:": {
-    paced: false,
-    why: "POST /auth/desktop/token, per IP; no suite case",
-  },
-  "desktop:enroll:u:": {
-    paced: false,
-    why: "POST /api/v1/desktop/enroll-machine, per user; no suite case",
-  },
-};
 
 export interface Classified {
   /** The ledger keys the request spends (without the `rl-anon/` prefix). */
@@ -159,70 +81,72 @@ export interface ReqLike {
   headers: Headers;
 }
 
-const RUNTIME =
-  /^\/api\/v1\/artifacts\/[^/]+\/(data|data-count|data-subscribe|events|anon-id|doc|storage)(\/|$)/;
-
 /** Anonymous: no cookie and no bearer (the embed header makes any call anonymous too). */
 const isAnonymous = (h: Headers) =>
   h.get("x-oa-embed") === "1" || (!h.get("cookie") && !h.get("authorization"));
 
-/** What the request spends. Pure: no I/O. */
-export function classify(
-  req: ReqLike,
-  targets: readonly AnonTarget[],
-): Classified {
-  const url = urlOf(req.url);
-  if (!url) return { keys: [], known: false };
-  const hit = targetOf(url, targets);
-  if (!hit) return { keys: [], known: true }; // not an install of ours
-  const { t } = hit;
-  const m = req.method.toUpperCase();
-  const p = url.pathname;
-  const keys: string[] = [];
-  let known = false;
-  if (p.startsWith("/__test/")) known = true; // paceHook paces it
-  if (m === "POST" && /^\/auth\/code\/(request|verify)$/.test(p)) known = true; // RL_AUTH: codes
-  if (m === "POST" && p === "/oauth/register") keys.push("reg:ip");
-  if (m === "POST" && (p === "/oauth/token" || p === "/oauth/revoke"))
-    keys.push("tok:ip");
-  if (m === "GET" && p === "/oauth/authorize" && req.headers.get("cookie"))
-    keys.push(`consent:u:${t.installId}`);
-  if (m === "POST" && p === "/bus/device") keys.push("bus-dev:ip");
-  if (m === "POST" && p === "/bus/device/token") {
-    keys.push("bus-tok:ip");
-    known = true; // bus-tok:dc is per device code
-  }
-  if (m === "POST" && p === "/bus/approve") {
-    keys.push("bus-code:ip");
-    if (req.headers.get("cookie"))
-      keys.push(`bus-approve:u:${t.installId}`, `bus-code:u:${t.installId}`);
-  }
-  if (
-    (m === "PUT" || m === "DELETE" || m === "POST") &&
-    /^\/api\/v1\/bus\/(roles|links)(\/|$)/.test(p) &&
-    req.headers.get("cookie")
-  )
-    keys.push(`bus-write:u:${t.installId}`);
-  if (
-    m === "GET" &&
-    /^\/api\/v1\/artifacts\/[^/]+\/ask-slots$/.test(p) &&
-    (req.headers.has("cookie") || req.headers.has("authorization"))
-  )
-    keys.push(`ask-slots:${t.installId}`);
-  if (RUNTIME.test(p) && isAnonymous(req.headers)) {
-    const part = RUNTIME.exec(p)?.[1];
-    if (part === "data-subscribe") keys.push("sub:ip");
-    else if (part === "events") keys.push("ev:ip");
-    else if (part === "doc") keys.push("doc:ip");
-    else if (part === "anon-id") keys.push("anonid:ip");
-    else if (part === "data" && m !== "GET") keys.push("ip");
-  }
-  // An IP key is per install: its own namespace (see the top of this file).
-  const own = keys.map((k) =>
-    k === "ip" || k.endsWith(":ip") ? `${k}:${t.installId}` : k,
-  );
-  return { keys: own, known: known || own.length > 0 };
+/** The schema restricts rate routes to these three segment shapes. */
+function routeMatcher(route: string) {
+  const [verb, ...pattern] = route.split("/");
+  const method = verb.trim();
+  return (m: string, path: string[]) => {
+    if (method !== "ALL" && method !== m) return false;
+    for (const [i, part] of pattern.entries()) {
+      if (part === "*") return i < path.length;
+      if (part.startsWith(":") ? !path[i] : part !== path[i]) return false;
+    }
+    return path.length === pattern.length;
+  };
 }
+
+export function rateClassifier({ rateLimits }: HostedContract) {
+  const table: Record<string, KeyRow> = Object.create(null);
+  const rules = Object.entries(rateLimits).map(([id, rate]) => {
+    const policy = pacingFor(id, rate);
+    table[rate.prefix] = {
+      ...policy,
+      scope: rate.scope,
+      // RL_AUTH has 20 slots, not RL_ANON's 30. Keep five in reserve
+      // even when a fallback is the tighter of the two.
+      reserve: [rate.binding, rate.fallback].includes("RL_AUTH") ? 10 : 0,
+    };
+    return { id, rate, policy, matches: rate.routes.map(routeMatcher) };
+  });
+  // Consistent ledger claim order across processes, independent of JSON order.
+  rules.sort(
+    (a, b) =>
+      Number(b.rate.scope === "ip") - Number(a.rate.scope === "ip") ||
+      a.id.localeCompare(b.id),
+  );
+
+  function classify(req: ReqLike, targets: readonly AnonTarget[]): Classified {
+    const url = urlOf(req.url);
+    if (!url) return { keys: [], known: false };
+    const hit = targetOf(url, targets);
+    if (!hit) return { keys: [], known: true };
+    if (hit.host !== "app") return { keys: [], known: false };
+    const m = req.method.toUpperCase();
+    const path = url.pathname.split("/").slice(1);
+    const anonymous = isAnonymous(req.headers);
+    const keys: string[] = [];
+    let known = false;
+    for (const { id, rate, policy, matches } of rules) {
+      if (rate.when === "anonymous" && !anonymous) continue;
+      if (rate.scope === "user" && anonymous) continue;
+      if (!matches.some((match) => match(m, path))) continue;
+      // A fetch body can be streamed. Don't consume it to distinguish
+      // step=code from step=decide. Reserve both possible charges.
+      if (policy.paced) keys.push(rate.prefix + hit.t.installId);
+      else if (id === "testHook" || id === "code") known = true;
+    }
+    return { keys, known: known || keys.length > 0 };
+  }
+  return { table, classify };
+}
+
+export const { table: KEY_TABLE, classify } = rateClassifier(
+  pinnedContract().data,
+);
 
 /** The keys a request spends (see classify). */
 export const anonKeys = (
@@ -316,6 +240,7 @@ export const ledgerClaimWith =
     if (signal?.aborted) return Promise.reject(new PacingAborted());
     return claimCappedSlot(`rl-anon/${key}`, {
       ...o,
+      reserve: KEY_TABLE[key.slice(0, key.lastIndexOf(":") + 1)]?.reserve,
       sleep: abortableSleep(o.sleep, signal),
     });
   };
@@ -354,7 +279,7 @@ export function tripwire(
   if (!url || !targetOf(url, targets)) return;
   if (classify(req, targets).known) return;
   throw new InfraError(
-    `unclassified 429 from ${url.host} on ${req.method.toUpperCase()} ${url.pathname}: a rate-limit key the suite does not pace (add it to src/rl-anon.ts)`,
+    `unclassified 429 from ${url.host} on ${req.method.toUpperCase()} ${url.pathname}: check the hosted contract and cloud pacing policy`,
   );
 }
 

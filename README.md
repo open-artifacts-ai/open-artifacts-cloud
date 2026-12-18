@@ -153,6 +153,41 @@ path is gone from this repo (at its own path, in `hosted-workflows/` or in
 Do not run the sync to take a public fix: it refuses once CLOUD has edited a
 listed path.
 
+## Checking a proposed hosted contract
+
+The private [check-hosted-contract workflow](.github/workflows/check-hosted-contract.yml)
+reconciles open public PRs targeting main every 15 minutes. To check a specific
+revision, dispatch it **on cloud main** with the full public commit SHA as
+`public_sha`. The job reads PR numbers, head SHAs and changed paths through
+GitHub. It also checks renames because the old path can be absent.
+
+Only cloud main supplies code and the locked Zod dependency. The reader
+checks the exact commit and regular file mode, caps the download at 256 KiB,
+verifies the Git blob ID and parses only `contracts/hosted.v1.json`. It never
+checks out a proposed head. The private log shows a bounded list of changed
+identifiers against cloud main's `PUBLIC_PIN`. A moved head, incomplete read,
+unsupported schema or missing file fails closed.
+
+- A new rate key on a supported binding and scope gets conservative pacing
+  from the exported method, path and condition. Cloud owns the exceptions in
+  [policy.ts](packages/provision/contract/policy.ts) and the red-line proof
+  citations. An exemption applies only to its reviewed definition.
+- For a review finding, land support and a regression test in a separate
+  cloud PR before the public change. Check binding omissions against the
+  manifest and the named exclusions in provision. Preserve SQL verification
+  and ship new Durable Object classes unbound before activating bindings.
+  Update the trusted schema here first if the public format must change.
+- Public CI checks the export against the server and requires a fresh
+  compatibility disposition on PRs and merge groups. Full cloud pin CI
+  compares the release to the previous pin and runs the package suites.
+  Keep the direct commit limited to `PUBLIC_PIN`, `SYNCED_FROM` and
+  `pnpm-lock.yaml`. The preview never writes a pin or posts on a public PR.
+
+The pre-contract release v0.530.0 alone uses the legacy scanner and the
+frozen [first export](packages/provision/contract/hosted.v1.json) from
+[public #5065](https://github.com/open-artifacts-ai/open-artifacts/pull/5065),
+its direct successor. Keep this reference fixed when bumping the pin.
+
 ## Bumping the pin
 
 One PR per bump. The `pin-bump` workflow opens it for a new public release (steps 1 to 3
@@ -179,11 +214,9 @@ Unset the variable to go back to PRs. By hand:
 3. Build the overlay (`scripts/dev-overlay.sh`) and run `pnpm install` in it
    without `--frozen-lockfile`, to regenerate the merged lockfile. Copy the
    overlay's `pnpm-lock.yaml` back here.
-4. Fix whatever the new public release broke, in this repo. Red-line surface
-   cases are derived directly from public's `apps/server/src/auth/route-policy-table.ts`
-   and `apps/server/test/authz/surfaces.ts` at `PUBLIC_PIN` (no hand-written
-   route list in this repo), and missing route coverage is reported rather than
-   failing pin bumps or CI.
+4. Fix any incompatibility in this repo. Red-line cases use the pinned hosted
+   contract and public surface probes. An omitted contract route fails CI.
+   The coverage report lists scoped routes still missing live probes.
 5. CI must be green on the PR: it checks out the new tag, so a collision with
    a file public added fails here first.
 

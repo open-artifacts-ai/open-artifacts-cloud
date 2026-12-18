@@ -361,12 +361,15 @@ check "symlink refusal is named" grep -q 'lnk is a symlink' "$T/out"
 check "nothing removed through the symlink" [ -e "$T/pg/apps/hosted/src/index.ts" ]
 
 # --- equivalence ---------------------------------------------------------------
+overlay_only_paths() {
+  sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep -E '^  (scripts/|\.github/workflows/)' | sed 's/^  //'
+}
 # A synced cloud dir for a hosted public repo, built with the real sync.
 add_overlay_only() { # dest
   local f
   while read -r f; do
     mkdir -p "$1/$(dirname "$f")"; echo "cloud only $f" > "$1/$f"
-  done < <(sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep '^  scripts/')
+  done < <(overlay_only_paths)
 }
 mkcloud() { # pubdir dest
   mkdir -p "$2/scripts"; cp "$SYNC" "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$2/scripts/"
@@ -498,7 +501,11 @@ check "new directory is named" grep -q 'DIFF: apps/newapp' "$T/out"
 
 # After the delete: public has no hosted paths and no list, so a listed path's
 # parent directory exists only in the overlay. It is CLOUD-owned if all of it is.
-mkdir -p "$T/e3/apps/server" "$T/e3/scripts/ops"; echo s > "$T/e3/apps/server/i.ts"; echo keep > "$T/e3/scripts/ops/keep.txt"
+mkdir -p "$T/e3/apps/server"; echo s > "$T/e3/apps/server/i.ts"
+# Public still has the parent directories of the cloud-only files.
+for dir in scripts/ops scripts/ci .github/workflows; do
+  mkdir -p "$T/e3/$dir"; echo keep > "$T/e3/$dir/keep.txt"
+done
 G -C "$T/e3" init -q && G -C "$T/e3" add -A && G -C "$T/e3" commit -qm init && G -C "$T/e3" tag v1
 mkpost() { # dest
   mkdir -p "$1/scripts" "$1/newdir/sub"; cp "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$1/scripts/"
@@ -932,6 +939,13 @@ check_cloud_naming() { # repo-root
           ;;
       esac
       rel="$dir/$sub"
+      # The contract check has fixed names. Keep the stricter OVERLAY_ONLY
+      # check for them: even a byte-identical public copy fails equivalence.
+      case "$rel" in
+        .github/workflows/check-hosted-contract.yml|scripts/ci/check-hosted-contract.ts|scripts/ci/check-hosted-contract.test.ts)
+          if overlay_only_paths | grep -Fxq "$rel"; then continue; fi
+          ;;
+      esac
       case "$rel" in
         .github/workflows/cf-logs.yml|\
         .github/workflows/ci.yml|\

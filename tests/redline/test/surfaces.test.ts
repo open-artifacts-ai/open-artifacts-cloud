@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTENT_POLICY,
+  OAUTH_PROVIDER_ROUTES,
+  READONLY_TOKEN_ROUTES,
   ROUTE_POLICY,
+  TEAM_ROUTES,
   TOOL_POLICY,
 } from "../../../apps/server/src/auth/route-policy-table.ts";
 import { FOREIGN_CALLERS } from "../../../apps/server/test/authz/expect.ts";
@@ -12,6 +15,7 @@ import {
   SPACE_SURFACES,
   SURFACES,
 } from "../../../apps/server/test/authz/surfaces.ts";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
   TEST_GROUP_ID,
   TEST_HOOK_REFUSALS,
@@ -27,7 +31,7 @@ import {
   hookReason,
   SetupHookError,
 } from "../src/http.ts";
-import { interactiveRoutes, serverSources } from "../src/interactive-routes.ts";
+import { interactiveRoutes, pinnedRoutes } from "../src/interactive-routes.ts";
 import {
   crossCheck,
   crossDenied,
@@ -135,7 +139,41 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
   const d = derive();
   const { cases, dropped } = d;
 
-  it("reads public's route-policy-table.ts directly and summarizes coverage", () => {
+  it("checks all pinned routes, tools, auth gates and hook refusals against the public tables", () => {
+    const { data } = pinnedContract();
+    expect(Object.keys(data.routes).sort()).toEqual(
+      [...Object.keys(ROUTE_POLICY), ...OAUTH_PROVIDER_ROUTES].sort(),
+    );
+    for (const route of OAUTH_PROVIDER_ROUTES)
+      expect(data.routes[route]).toEqual({ auth: "oauth-provider" });
+    for (const [table, rules] of [
+      [ROUTE_POLICY, data.routes],
+      [CONTENT_POLICY, data.contentRoutes],
+      [TOOL_POLICY, data.tools],
+    ] as const) {
+      expect(
+        Object.keys(rules)
+          .filter((key) => rules[key].auth !== "oauth-provider")
+          .sort(),
+      ).toEqual(Object.keys(table).sort());
+      for (const [key, policy] of Object.entries(table)) {
+        const rule = rules[key];
+        expect(Object.hasOwn(policy, rule.auth), key).toBe(true);
+        if ("org" in policy) expect(rule).toMatchObject({ action: policy.org });
+        if ("artifact" in policy)
+          expect(rule).toMatchObject({ action: policy.artifact });
+      }
+    }
+    for (const [route, rule] of Object.entries(data.routes)) {
+      expect(!!rule.readOnlyToken, route).toBe(
+        READONLY_TOKEN_ROUTES.has(route),
+      );
+      expect(!!rule.team, route).toBe(TEAM_ROUTES.has(route));
+    }
+    expect(data.hookRefusals).toEqual([...HOOK_REFUSALS].sort());
+  });
+
+  it("summarizes coverage independently of the policy representation", () => {
     const cov = coverageReport(d);
     expect(cov.total).toBeGreaterThan(0);
     expect(cov.probed + cov.denyOnly + cov.dropped + cov.uncovered.length).toBe(
@@ -281,7 +319,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     for (const c of only) expect(c.run).toBeDefined();
   });
 
-  it("#1204/#1313: derives interactive-only org routes directly from apps/server/src", () => {
+  it("#1204/#1313: derives interactive-only org routes at the pin", () => {
     const interactive = interactiveOrgRoutes();
     // Known interactive-only routes (direct and via helpers) are detected automatically.
     for (const r of [
@@ -329,8 +367,23 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     ).toBe(true);
   });
 
-  it("#1313: the interactive scan sees every org route the server registers", () => {
-    const all = new Set(interactiveRoutes(serverSources(), { all: true }));
+  it("#838: v1 handles shared paths and new interactive POSTs without reading handlers", () => {
+    const data = structuredClone(pinnedContract().data);
+    data.routes["POST /api/v1/example"] = { auth: "user", interactive: true };
+    const pin = { data, legacy: false };
+    const noScan = () => {
+      throw new Error("v1 must not scan sources");
+    };
+    expect(pinnedRoutes({ all: true }, pin, noScan)).toContain(
+      "POST /api/v1/design",
+    );
+    const interactive = pinnedRoutes({}, pin, noScan);
+    expect(interactive).toContain("POST /api/v1/example");
+    expect(interactive).not.toContain("POST /api/v1/design");
+  });
+
+  it("#1313: the reader sees every org route the server registers", () => {
+    const all = new Set(pinnedRoutes({ all: true }));
     expect(all.size).toBeGreaterThan(100);
     expect(ORG_SURFACES.map((s) => s.route).filter((r) => !all.has(r))).toEqual(
       [],
