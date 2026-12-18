@@ -133,6 +133,10 @@
       "browser": { "binding": "BROWSER" },
       "images": { "binding": "IMAGES" },
       "send_email": [{ "name": "EMAIL" }],
+      "ai": { "binding": "AI" },
+      "vectorize": [
+        { "binding": "RECALL_INDEX", "index_name": "oa-p-shared-recall" }
+      ],
       "assets": {
         "directory": "../../server/dist-assets",
         "binding": "ASSETS",

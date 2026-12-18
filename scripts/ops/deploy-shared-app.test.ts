@@ -141,14 +141,13 @@ describe("shared App release", () => {
     expect(s.vectorize).toEqual([
       { binding: "RECALL_INDEX", index_name: "oa-s-shared-recall" },
     ]);
-    // Prod recall bindings (oa-p-shared-recall) stay off until staging
-    // verification passes and owner approval lands on an Ask card (cloud #744).
-    expect(c.env.prod.ai).toBeUndefined();
-    expect(c.env.prod.vectorize).toBeUndefined();
-    const { ai: _ai, vectorize: _vec, ...stagingWithoutRecall } = s;
+    expect(c.env.prod.ai).toEqual({ binding: "AI" });
+    expect(c.env.prod.vectorize).toEqual([
+      { binding: "RECALL_INDEX", index_name: "oa-p-shared-recall" },
+    ]);
     expect(c.env.prod).toEqual(
       JSON.parse(
-        JSON.stringify(stagingWithoutRecall)
+        JSON.stringify(s)
           .replaceAll("oa-s-", "oa-p-")
           .replaceAll("90010", "90020"),
       ),
@@ -189,6 +188,10 @@ describe("shared App release", () => {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
       FX: settings.replaceAll("oa-s-", "oa-p-"),
     };
+    const prodRecall = {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      FX: stagingRecallSettings.replaceAll("oa-s-", "oa-p-"),
+    };
     const probe = run("--probe", prod, "prod");
     expect(probe.code).toBe(0);
     expect(probe.log).toEqual([
@@ -207,12 +210,20 @@ describe("shared App release", () => {
       ).code,
     ).toBe(1);
     for (const mode of ["--bootstrap", "--prepare", "--release", "--dry-run"]) {
-      const r = run(mode, prod, "prod");
+      const r = run(mode, prodRecall, "prod");
       expect(r.code).toBe(0);
       expect(r.log).toContainEqual(
         expect.stringContaining("wrangler deploy --env prod "),
       );
     }
+    // Pre-rollout --probe still passes without AI/RECALL_INDEX on prod, while
+    // prod --release and --bootstrap require both bindings on oa-p-shared-recall.
+    expect(run("--release", prod, "prod").code).toBe(1);
+    expect(
+      run("--release", { ...prodRecall, FX: stagingRecallSettings }, "prod")
+        .code,
+    ).toBe(1);
+    expect(run("--bootstrap", prod, "prod").code).toBe(1);
   });
   it("never treats a missing Worker as permission to bootstrap", () => {
     expect(run("--probe").code).toBe(0);
@@ -306,16 +317,26 @@ describe("shared App release", () => {
       expect(noPurge.code).toBe(2);
       expect(noPurge.log).toEqual([]);
     }
-    // Prod (no recall bindings configured) still builds without recall guards.
+    // Prod also enforces the P0-1 pin guard now that env.prod binds oa-p-shared-recall.
     const prod = {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
-      FX: settings.replaceAll("oa-s-", "oa-p-"),
+      FX: stagingRecallSettings.replaceAll("oa-s-", "oa-p-"),
     };
     expect(run("--prepare", prod, "prod", { recallContent: null }).code).toBe(
-      0,
+      2,
     );
-    // Reject half-bound or cross-environment recall config in wrangler.jsonc.
+    // An env config without recall bindings still builds without recall guards.
     const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    const unconfiguredProd = structuredClone(rawCfg);
+    delete unconfiguredProd.env.prod.ai;
+    delete unconfiguredProd.env.prod.vectorize;
+    expect(
+      run("--prepare", prod, "prod", {
+        recallContent: null,
+        configContent: JSON.stringify(unconfiguredProd),
+      }).code,
+    ).toBe(0);
+    // Reject half-bound or cross-environment recall config in wrangler.jsonc.
     const halfBound = structuredClone(rawCfg);
     delete halfBound.env.staging.vectorize;
     expect(
@@ -331,7 +352,14 @@ describe("shared App release", () => {
       }).code,
     ).toBe(2);
   });
-  it("rejects unexpected recall bindings on prod post-deploy and verifies live index schema (P1-5)", () => {
+  it("rejects unexpected recall bindings when unconfigured and verifies live index schema (P1-5)", () => {
+    const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    const unconfiguredProd = structuredClone(rawCfg);
+    delete unconfiguredProd.env.prod.ai;
+    delete unconfiguredProd.env.prod.vectorize;
+    const unconfiguredOpts = {
+      configContent: JSON.stringify(unconfiguredProd),
+    };
     const prodBase = {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
       FX: settings.replaceAll("oa-s-", "oa-p-"),
@@ -358,13 +386,23 @@ describe("shared App release", () => {
         ],
       },
     });
-    expect(run("--release", { ...prodBase, FX: prodWithAi }, "prod").code).toBe(
-      1,
-    );
     expect(
-      run("--bootstrap", { ...prodBase, FX: prodWithVec }, "prod").code,
+      run(
+        "--release",
+        { ...prodBase, FX: prodWithAi },
+        "prod",
+        unconfiguredOpts,
+      ).code,
     ).toBe(1);
-    // --verify-index checks 256d cosine and all 7 metadata indexes with exact types.
+    expect(
+      run(
+        "--bootstrap",
+        { ...prodBase, FX: prodWithVec },
+        "prod",
+        unconfiguredOpts,
+      ).code,
+    ).toBe(1);
+    // --verify-index checks 256d cosine and all 7 metadata indexes with exact types (staging & prod).
     const ok = run("--verify-index");
     expect(ok.code).toBe(0);
     expect(ok.log).toEqual([
@@ -373,8 +411,28 @@ describe("shared App release", () => {
         "/vectorize/v2/indexes/oa-s-shared-recall/metadata_index/list",
       ),
     ]);
-    // Prod has no recall index configured -> --verify-index refuses cleanly.
-    expect(run("--verify-index", prodBase, "prod").code).toBe(2);
+    const okProd = run(
+      "--verify-index",
+      {
+        ...prodBase,
+        IDX_FX: vectorizeIndexInfo.replace(
+          "oa-s-shared-recall",
+          "oa-p-shared-recall",
+        ),
+      },
+      "prod",
+    );
+    expect(okProd.code).toBe(0);
+    expect(okProd.log).toEqual([
+      expect.stringContaining("/vectorize/v2/indexes/oa-p-shared-recall"),
+      expect.stringContaining(
+        "/vectorize/v2/indexes/oa-p-shared-recall/metadata_index/list",
+      ),
+    ]);
+    // Unconfigured env refuses --verify-index cleanly.
+    expect(run("--verify-index", prodBase, "prod", unconfiguredOpts).code).toBe(
+      2,
+    );
     // Wrong dimensions or metric fails.
     expect(
       run("--verify-index", {
