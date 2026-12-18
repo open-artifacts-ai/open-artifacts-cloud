@@ -150,6 +150,7 @@ export type Fault =
   | "p44_cap_spent"
   | "p44_wrong_code"
   | "p45_extra_tool"
+  | "p45_changed_install"
   | "p47_wrong_code"
   | "r2_q_owner_email"
   | "signups_closed"
@@ -973,8 +974,14 @@ export function fakeApi(): FakeApi {
     if (name === "get_world") return rpcOk(rpc.id, toolErr("forbidden"));
     const i = installs.get(String(a.id));
     if (!i || !sees(p, i)) return rpcOk(rpc.id, toolErr("not_found"));
-    if (name === "get_install")
-      return rpcOk(rpc.id, { structuredContent: detail(i) });
+    if (name === "get_install") {
+      // Exercise two serializers with different field order on every P45.
+      const structuredContent = Object.fromEntries(
+        Object.entries(detail(i)).reverse(),
+      );
+      if (faults.has("p45_changed_install")) structuredContent.id = "different";
+      return rpcOk(rpc.id, { structuredContent });
+    }
     const fwd = new Request(
       `${CONFIG.api}/v1/installs/${i.id}/${name === "delete_install" ? "delete" : "upgrade"}`,
       {

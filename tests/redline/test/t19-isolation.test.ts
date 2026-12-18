@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as shared from "@oa/shared";
 import { describe, expect, it } from "vitest";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
   SUITE_KEYED_LIMIT,
   T19_HOOK_GAP_MS,
@@ -149,14 +151,38 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     expect(hooks).toMatch(/substr\(email, 1, 4\) = 't19-'/);
   });
 
-  it("the hook rate limit is per install and IP, and the caps reset deletes only the caller's IP's rows", () => {
+  it("the hook limit is per install and caller IP, with the anonymous fallback", () => {
+    const { data, legacy } = pinnedContract();
+    const { prefix, ...rule } = data.rateLimits.testHook;
+    expect(rule).toEqual({
+      binding: "RL_HOOKS",
+      fallback: "RL_ANON",
+      scope: "install-ip",
+      routes: ["ALL /__test/*"],
+    });
+    expect(KEY_TABLE[prefix]).toMatchObject({
+      scope: rule.scope,
+      paced: false,
+    });
+    if (legacy) {
+      // Only v0.530.0 lacks the shared registry. Check its inline key
+      // against the frozen prefix until the first contract pin lands.
+      const hooks = read("apps/server/src/test-hooks/index.ts");
+      const inlineKey = prefix + "${authConfig(env).installKey}:${ip}";
+      expect(hooks).toContain(`const key = \`${inlineKey}\`;`);
+      expect(hooks).toMatch(
+        /const limiter = keyed \? \(env\.RL_HOOKS \?\? anon\) : anon;\s*if \(!\(await limiter\.limit\(\{ key \}\)\)\.success\)/,
+      );
+    } else {
+      // In v1 the server uses the shared registry. Its test-hooks.test.ts
+      // exercises both limiters with valid, wrong and missing credentials.
+      expect(shared).toHaveProperty("RATE_PREFIX.testHook", prefix);
+      expect(shared).toHaveProperty("RATE_LIMITS.testHook", rule);
+    }
+  });
+
+  it("the caps reset deletes only the caller's IP's rows", () => {
     const hooks = read("apps/server/src/test-hooks/index.ts");
-    // Before public #3200 one limiter (RL_ANON) under that key; from #3200 the
-    // same key on RL_HOOKS for a right key, RL_ANON for a wrong one.
-    // TODO(public #3200): keep the second.
-    expect(hooks).toMatch(
-      /rl\.limit\(\{ key: `test:\$\{authConfig\(env\)\.installKey\}:\$\{ip\}` \}\)|const key = `test:\$\{authConfig\(env\)\.installKey\}:\$\{ip\}`;[\s\S]{0,80}const limiter = keyed \? \(env\.RL_HOOKS \?\? anon\) : anon;\s*if \(!\(await limiter\.limit\(\{ key \}\)\)\.success\)/,
-    );
     expect(hooks).toMatch(/const ik = await ipKey\(env, ip\);/);
     expect(hooks).toMatch(/code:ip:\$\{ik\}`, `code:fail:\$\{ik\}`/);
     expect(hooks).toMatch(/resetCodeCaps\(env, ip\)/);
@@ -165,21 +191,37 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
   });
 
   it("every known rate-limit bucket is isolated between T19 and the suite", () => {
-    const named: Record<string, string> = {
-      "tok:": "per OAuth client (apps/server/src/mcp/oauth-api.ts)",
-      "dir:": "per user (apps/server/src/routes/directory.ts)",
-      "test:": "install and IP (apps/server/src/test-hooks/index.ts)",
-      "${installKey}:": "install and IP (apps/server/src/routes/codes.ts)",
-      "ask-slots:": "per signed-in viewer (apps/server/src/routes/comments.ts)",
-      "pdf:art:": "per artifact; neither runner downloads PDFs",
-      "oauth-copy:": "install and IP",
-      "ip:": "anonymous data writes, by IP (apps/server/src/runtime/routes.ts)",
+    // Isolation is by scope. Prefix spelling does not identify a bucket.
+    const isolation = {
+      ip: "separate runner IPs",
+      "install-ip": "separate runner IPs on rl-a",
+      user: "T19 uses its own users",
+      client: "OAuth clients are per case",
+      "device-code": "per device grant",
+      machine: "T19 does not enroll red-line machines",
+      artifact: "separate artifacts",
+      install: "only the admin broker check, which T19 never calls",
+      "install-github-installation":
+        "only webhooks, which neither runner sends",
     };
-    for (const k of Object.keys(KEY_TABLE))
-      expect(
-        /(:ip:|:u:|:dc:)$/.test(k) || k in named,
-        `${k}: document how this bucket is isolated between the two runners`,
-      ).toBe(true);
+    for (const [prefix, row] of Object.entries(KEY_TABLE))
+      expect(isolation[row.scope], prefix).toBeTruthy();
+    const shared = Object.values(pinnedContract().data.rateLimits)
+      .filter(
+        ({ scope }) =>
+          scope === "install" || scope === "install-github-installation",
+      )
+      .flatMap((rate) => rate.routes)
+      .sort();
+    expect(shared).toEqual([
+      "POST /api/v1/admin/broker-check",
+      "POST /webhooks/github",
+    ]);
+    for (const file of t19Files()) {
+      expect(read(file), file).not.toMatch(
+        /\/admin\/broker-check|\/webhooks\/github/,
+      );
+    }
   });
 
   it("T19's people and spaces are its own: t19-<run>-<tag> users and test-t19-* spaces; the suite makes none", () => {

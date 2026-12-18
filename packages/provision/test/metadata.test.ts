@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { pinnedContract } from "../contract/read.ts";
 import {
   assertNoHookBindings,
   type Binding,
@@ -20,6 +21,8 @@ import {
   userWorkerMetadata,
 } from "../src/index.js";
 import { loadTemplate } from "../src/internal/template.js";
+import { durableObjectIntroductions } from "../src/metadata.js";
+import { scheduleFields } from "./schedule-fields.js";
 
 const TEMPLATE_PATH = new URL(
   "../../../apps/server/wrangler.template.jsonc",
@@ -187,6 +190,8 @@ describe("userWorkerMetadata", () => {
       ...tpl.ratelimits.map((e: { name: string }) => e.name),
       ...Object.keys(tpl.vars),
     ];
+    const contract = pinnedContract().data;
+    expect(want.sort()).toEqual(Object.keys(contract.bindings).sort());
     expect(manifest.version).toBe(1);
     for (const excludedBinding of [
       "CF_ACCOUNT_ID",
@@ -203,7 +208,7 @@ describe("userWorkerMetadata", () => {
     }
     const audit = auditTemplateBindings({
       have,
-      want,
+      want: Object.keys(contract.bindings),
       manifest,
       excluded: TEMPLATE_BINDINGS_EXCLUDED,
       excludedSectionBindings: EXCLUDED_SECTION_BINDINGS,
@@ -289,6 +294,13 @@ describe("userWorkerMetadata", () => {
     );
     for (const b of full.bindings)
       expect(allowed.has(b.name), b.name).toBe(true);
+    for (const binding of full.bindings) {
+      const expected = contract.bindings[binding.name];
+      if (!expected) continue; // Hosted-only names have a separate allowlist below.
+      expect(binding.type, binding.name).toBe(expected.type);
+      if (expected.type === "durable_object_namespace")
+        expect(binding.class_name, binding.name).toBe(expected.className);
+    }
     const fullNames = new Set(full.bindings.map((b) => b.name));
     for (const n of want.filter((x) => /hook/i.test(x)))
       expect(fullNames.has(n), n).toBe(true);
@@ -625,6 +637,29 @@ describe("userWorkerMetadata", () => {
   });
 
   describe("Durable Object migrations", () => {
+    it("matches every class step and the reviewed StreamHub upgrade floor", () => {
+      const contract = pinnedContract().data;
+      expect(durableObjectIntroductions(tpl)).toEqual(contract.durableObjects);
+      expect(contract.durableObjects.StreamHub).toEqual({
+        tag: "v6",
+        storage: "sqlite",
+      });
+      expect(contract.upgrade.minimumFrom).toBe("0.372.3");
+    });
+
+    it("rejects empty or ambiguous introductions", () => {
+      const one = { tag: "v6", new_sqlite_classes: ["StreamHub"] };
+      for (const migrations of [
+        [{ tag: "v6" }],
+        [{ tag: "v6", new_classes: [] }],
+        [{ ...one, new_classes: [] }],
+        [one, { tag: "v6", new_classes: ["Other"] }],
+        [one, { tag: "v7", new_classes: ["StreamHub"] }],
+      ])
+        expect(() =>
+          durableObjectIntroductions({ ...tpl, migrations }),
+        ).toThrow(/Durable Object/);
+    });
     const t2 = {
       ...tpl,
       migrations: [
@@ -869,21 +904,33 @@ describe("userWorkerMetadata", () => {
     });
   });
 
-  it("no per-install cron: only the central scheduler runs hosted jobs", () => {
-    // The self-hosted schedule can change with the public pin.
-    const crons = tpl.triggers?.crons;
-    expect(Array.isArray(crons)).toBe(true);
-    expect(crons.length).toBeGreaterThan(0);
-    for (const cron of crons) expect(cron).toMatch(/\S/);
-    for (const m of [
-      userWorkerMetadata(inst(), res()),
-      userWorkerMetadata(inst(), res({ mode: "update", secrets: {} })),
-    ]) {
-      expect(m).not.toHaveProperty("triggers");
-      const metadata = JSON.stringify(m);
-      expect(metadata).not.toMatch(/cron|trigger|schedul/i);
-      for (const cron of crons) expect(metadata).not.toContain(cron);
+  it("#903 leaves create and update metadata unchanged across self-hosted schedule changes", () => {
+    for (const mode of ["create", "update"] as const) {
+      const render = (template: Template) =>
+        userWorkerMetadata(
+          inst(),
+          res({
+            template,
+            mode,
+            ...(mode === "update" ? { secrets: {} } : {}),
+          }),
+        );
+      const expected = render(tpl);
+      expect(scheduleFields(expected)).toEqual([]);
+      for (const crons of [
+        [],
+        ["17 3 * * *"],
+        ["*/2 * * * *"],
+        ["0 4 * * 1", "5 12 * * *"],
+      ])
+        expect(render({ ...tpl, triggers: { crons } })).toEqual(expected);
     }
+    expect(
+      scheduleFields({ bindings: [{ name: "SCHEDULE", text: "cron" }] }),
+    ).toEqual([]);
+    expect(
+      scheduleFields({ config: [{ cron_triggers: [] }, { schedules: [] }] }),
+    ).toEqual(["cron_triggers", "schedules"]);
   });
 
   it("no secret names appear as plain bindings", () => {

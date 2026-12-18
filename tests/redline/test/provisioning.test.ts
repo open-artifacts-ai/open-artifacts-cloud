@@ -381,6 +381,7 @@ describe("each probe fails on the behaviour it guards", () => {
       /P23: R18 after purge: .*, want taken or cooling/,
     ],
     ["p45_extra_tool", "P45", /unexpected \[mint_token\]/],
+    ["p45_changed_install", "P45", /get_install differs/],
     [
       "p47_wrong_code",
       "P47",

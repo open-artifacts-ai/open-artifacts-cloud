@@ -1,4 +1,5 @@
 import { parse as parseYaml } from "yaml";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
   SPLIT_RETIRED,
   type SurfaceCite,
@@ -294,168 +295,176 @@ export const HOSTED_MATRIX_CI = {
   text: "test:authz:hosted",
 } as const;
 
-const truthy = (v: unknown) => v === true || v === "true";
+type Fields = Record<string, unknown>;
+const fields = (x: unknown): Fields =>
+  x && typeof x === "object" && !Array.isArray(x) ? (x as Fields) : {};
+const steps = (job: Fields) =>
+  Array.isArray(job.steps) ? job.steps.map(fields) : [];
+const blocking = (x: Fields) =>
+  x["continue-on-error"] === undefined || x["continue-on-error"] === false;
+const expression = (x: unknown) =>
+  typeof x === "string"
+    ? x.trim().replace(/^\$\{\{\s*([\s\S]+?)\s*\}\}$/, "$1")
+    : "";
 
-/** The workflow's events: `on` as a string, a list or a map. */
-function eventsOf(on: unknown): Set<string> {
-  if (typeof on === "string") return new Set([on]);
-  if (Array.isArray(on)) return new Set(on.map(String));
-  if (on && typeof on === "object") return new Set(Object.keys(on));
-  return new Set();
-}
+const envExpression = (value: unknown) =>
+  typeof value === "string" && /^\$\{\{[\s\S]*\}\}$/.test(value.trim())
+    ? expression(value)
+    : "";
 
-/** The one step that runs the hosted matrix: exactly this run, nothing else. */
-export const HOSTED_MATRIX_STEP = "pnpm --filter @oa/server test:authz:hosted";
-/**
- * The one condition public's step may carry: its release-only skip, which
- * skips only when the change touches nothing but release files. Any other
- * condition (an event check, false) fails the guard.
- */
-export const HOSTED_MATRIX_IF =
-  "${{ steps.ro.outputs.release_only != 'true' }}";
-
-/**
- * Conditions that may appear as `&&`-joined clauses in the step's `if`
- * alongside the matrix selector: safe skip conditions that never suppress
- * the hosted run on a normal PR.
- */
-const SAFE_SKIP_CONDITIONS = new Set([
-  "steps.ro.outputs.release_only != 'true'",
-  "steps.docs.outputs.docs_only != 'true'",
-]);
-
-/** Returns the set of matrix keys whose values include "hosted". */
-function hostedMatrixKeys(strategy: unknown): Set<string> {
-  const keys = new Set<string>();
-  const mx =
-    strategy && typeof strategy === "object"
-      ? (strategy as Record<string, unknown>).matrix
-      : undefined;
-  if (!mx || typeof mx !== "object") return keys;
-  for (const [k, v] of Object.entries(mx as Record<string, unknown>)) {
-    if (
-      v === "hosted" ||
-      (Array.isArray(v) &&
-        v.some((e) => e === "hosted" || String(e) === "hosted"))
-    ) {
-      keys.add(k);
-    }
-  }
-  return keys;
-}
-
-/**
- * True when `cond` is an acceptable step-level `if` for the hosted matrix
- * step. Accepts the original direct form (exactly HOSTED_MATRIX_IF), or a
- * matrix form whose `${{ }}` body is `&&`-joined clauses that are each
- * either a `matrix.<key> == 'hosted'` check for a key present in `hostedKeys`
- * or a known safe skip.
- */
-function isAcceptableIf(cond: unknown, hostedKeys: Set<string>): boolean {
-  if (cond === undefined) return true;
-  if (cond === HOSTED_MATRIX_IF) return true;
-  if (typeof cond !== "string" || hostedKeys.size === 0) return false;
-  const inner = /^\$\{\{\s*(.*?)\s*\}\}$/.exec(cond);
-  if (!inner?.[1]) return false;
-  const clauses = inner[1].split(/\s*&&\s*/);
-  let hasHostedSelector = false;
-  for (const c of clauses) {
-    const trimmed = c.trim();
-    const m = /^matrix\.(\w+)\s*==\s*'hosted'$/.exec(trimmed);
-    if (m?.[1] && hostedKeys.has(m[1])) {
-      hasHostedSelector = true;
-    } else if (!SAFE_SKIP_CONDITIONS.has(trimmed)) {
-      return false;
-    }
-  }
-  return hasHostedSelector;
-}
-
-function isAlwaysOrUnconditional(cond: unknown): boolean {
+function triggers(on: unknown, event: string) {
+  if (Array.isArray(on)) return on.includes(event);
+  const events = fields(on);
+  if (!Object.hasOwn(events, event)) return false;
+  const filter = events[event];
+  if (filter === null) return true;
+  if (!filter || typeof filter !== "object" || Array.isArray(filter))
+    return false;
+  if (!Object.keys(filter).length) return true;
+  const { types, ...other } = fields(filter);
+  const required =
+    event === "merge_group"
+      ? ["checks_requested"]
+      : ["opened", "reopened", "synchronize"];
   return (
-    cond === undefined || cond === "${{ always() }}" || cond === "always()"
+    !Object.keys(other).length &&
+    Array.isArray(types) &&
+    required.every((type) => types.includes(type))
   );
 }
 
-/**
- * What keeps public's CI from running the hosted matrix as a blocking check
- * on every PR, read as YAML, matched exactly and never by pattern: the
- * workflow runs on pull_request and merge_group, and either:
- *
- * (a) Direct form: a job with no job-level condition and no continue-on-error
- *     has a step whose run is exactly HOSTED_MATRIX_STEP with no
- *     continue-on-error and no condition but exactly HOSTED_MATRIX_IF; or
- *
- * (b) Matrix form: a shard job whose strategy.matrix includes "hosted" in its
- *     values, with no job-level `if` or continue-on-error, has a step whose
- *     run is exactly HOSTED_MATRIX_STEP with an acceptable `if` (a matrix
- *     selector for 'hosted' plus safe skip conditions), and a rollup job
- *     requires the shard and fails when the shard fails.
- *
- * Empty when one form is found.
- */
-export function hostedMatrixCiGaps(text: string | null): string[] {
-  const why = (s: string) => [
-    `${HOSTED_MATRIX_CI.file}: ${s}: the matrix's hosted run is not a blocking PR check`,
+// Resolve a real hosted axis independently of the shard ID and YAML layout.
+// Exclusions or a dynamic matrix need a new proof that hosted actually runs.
+function hostedCondition(strategy: unknown, condition: unknown): boolean {
+  const mx = fields(fields(strategy).matrix);
+  const axes = Object.entries(mx).filter(([axis]) => axis !== "include");
+  if (
+    axes.some(([, values]) => !Array.isArray(values) || !values.length) ||
+    "exclude" in mx
+  )
+    return false;
+  const selectors: string[] = [];
+  if (condition !== undefined) {
+    for (const clause of expression(condition).split(/\s*&&\s*/)) {
+      if (
+        /^steps\.[\w-]+\.outputs\.(release_only|docs_only)\s*!=\s*'true'$/.test(
+          clause,
+        )
+      )
+        continue;
+      const match = /^matrix\.([\w-]+)\s*==\s*'hosted'$/.exec(clause);
+      if (!match) return false;
+      selectors.push(match[1]);
+    }
+  }
+  if (strategy === undefined) return !selectors.length;
+  if (selectors.length !== 1) return false;
+  const key = selectors[0];
+  if (Array.isArray(mx.include))
+    return (
+      !axes.length && mx.include.some((row) => fields(row)[key] === "hosted")
+    );
+  return (
+    !("include" in mx) && Array.isArray(mx[key]) && mx[key].includes("hosted")
+  );
+}
+
+// Reading a result (or echoing it) cannot make the rollup fail. Require a
+// final success test, alone or ANDed with the other required jobs' tests.
+function assertsSuccess(step: Fields, dependency: string): boolean {
+  if (step.if !== undefined || !blocking(step) || typeof step.run !== "string")
+    return false;
+  const lines = step.run
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  const last = lines.pop();
+  if (
+    !last ||
+    lines.some((line) => !/^echo "[\w. :-]*\$[A-Za-z_]\w*"$/.test(line))
+  )
+    return false;
+  let found = false;
+  for (const check of last.split(/\s*&&\s*/)) {
+    const match =
+      /^\[\s+"\$(\w+)"\s+=\s+success\s+\]$/.exec(check) ??
+      /^test\s+"\$(\w+)"\s+=\s+success$/.exec(check);
+    if (!match) return false;
+    if (
+      envExpression(fields(step.env)[match[1]]) === `needs.${dependency}.result`
+    )
+      found = true;
+  }
+  return found;
+}
+
+function requiresSuccess(jobs: Fields, name: string) {
+  return Object.values(jobs)
+    .map(fields)
+    .some((job) => {
+      const needs = Array.isArray(job.needs) ? job.needs : [job.needs];
+      return (
+        needs.includes(name) &&
+        blocking(job) &&
+        expression(job.if) === "always()" &&
+        steps(job).some((step) => assertsSuccess(step, name))
+      );
+    });
+}
+
+function blockingCheck(
+  text: string | null,
+  kind: "matrix" | "contract",
+): string[] {
+  const why = (reason: string) => [
+    `${HOSTED_MATRIX_CI.file}: ${reason}: hosted ${kind} check must block PRs`,
   ];
-  if (text === null) return why("unreadable");
-  let doc: Record<string, unknown>;
+  if (!text) return why("unreadable");
+  let workflow: Fields;
   try {
-    doc = parseYaml(text) as Record<string, unknown>;
+    workflow = fields(parseYaml(text));
   } catch {
     return why("not YAML");
   }
-  const events = eventsOf(doc?.on);
-  for (const e of ["pull_request", "merge_group"])
-    if (!events.has(e)) return why(`no ${e} trigger`);
-  const jobs = (doc.jobs ?? {}) as Record<string, Record<string, unknown>>;
-  const jobEntries = Object.entries(jobs);
-  for (const [jobName, job] of jobEntries) {
-    if (!job || job.if !== undefined || truthy(job["continue-on-error"]))
+  for (const event of ["pull_request", "merge_group"])
+    if (!triggers(workflow.on, event))
+      return why(`missing or filtered ${event} trigger`);
+  const jobs = fields(workflow.jobs);
+  for (const [name, raw] of Object.entries(jobs)) {
+    const job = fields(raw);
+    if (job.if !== undefined || job.needs !== undefined || !blocking(job))
       continue;
-    const hostedKeys = hostedMatrixKeys(job.strategy);
-    const hasMatrix = hostedKeys.size > 0;
-    for (const st of (job.steps ?? []) as Record<string, unknown>[]) {
-      if (typeof st?.run !== "string" || st.run.trim() !== HOSTED_MATRIX_STEP)
-        continue;
-      if (st["continue-on-error"] !== undefined) continue;
-      if (!isAcceptableIf(st.if, hostedKeys)) continue;
-      // Direct form: the step is in a non-matrix job — accepted as-is.
-      if (!hasMatrix) return [];
-      // Matrix form: a rollup job must require this shard and fail on failure.
-      for (const [, rollup] of jobEntries) {
+    for (const step of steps(job)) {
+      if (typeof step.run !== "string" || !blocking(step)) continue;
+      const command = step.run.trim().replace(/[ \t]+/g, " ");
+      if (kind === "matrix") {
         if (
-          !rollup ||
-          truthy(rollup["continue-on-error"]) ||
-          !isAlwaysOrUnconditional(rollup.if)
+          !/^pnpm --filter @oa\/server (?:run )?test:authz:hosted$/.test(
+            command,
+          )
         )
           continue;
-        const needs = Array.isArray(rollup.needs)
-          ? rollup.needs
-          : typeof rollup.needs === "string"
-            ? [rollup.needs]
-            : [];
-        if (!needs.includes(jobName)) continue;
-        // The rollup must run unconditionally (if: always()) and check the result.
-        const rollupSteps = (rollup.steps ?? []) as Record<string, unknown>[];
-        const checksResult = rollupSteps.some((s) => {
-          if (!s || s.if !== undefined || s["continue-on-error"] !== undefined)
-            return false;
-          const env = s.env as Record<string, unknown> | undefined;
-          return (
-            env &&
-            Object.values(env).some(
-              (v) =>
-                typeof v === "string" && v.includes(`needs.${jobName}.result`),
-            )
-          );
-        });
-        if (checksResult) return [];
-      }
+        if (!hostedCondition(job.strategy, step.if)) continue;
+        if (!job.strategy || requiresSuccess(jobs, name)) return [];
+      } else if (
+        step.if === undefined &&
+        job.strategy === undefined &&
+        /^pnpm (?:run )?check-hosted-contract$/.test(command) &&
+        /^github\.event\.pull_request\.base\.sha\s*\|\|\s*github\.event\.merge_group\.base_sha$/.test(
+          envExpression(fields(step.env).BASE_SHA),
+        ) &&
+        requiresSuccess(jobs, name)
+      )
+        return [];
     }
   }
-  return why(`no blocking step runs ${HOSTED_MATRIX_CI.text}`);
+  return why("missing command, unsafe condition or non-blocking rollup");
 }
+
+export const hostedMatrixCiGaps = (text: string | null) =>
+  blockingCheck(text, "matrix");
+export const hostedContractCiGaps = (text: string | null) =>
+  blockingCheck(text, "contract");
 
 export function retiredGaps(
   manifest: readonly { file: string; name: string }[],
@@ -490,6 +499,8 @@ export function retiredGaps(
   // The hosted matrix run must still be in public's CI for its citations.
   if (RETIRED.some((r) => r.coveredBy.some((c) => c.file === MATRIX)))
     gaps.push(...hostedMatrixCiGaps(read(HOSTED_MATRIX_CI.file)));
+  if (!pinnedContract().legacy)
+    gaps.push(...hostedContractCiGaps(read(HOSTED_MATRIX_CI.file)));
   return [
     ...gaps,
     ...resolveCitations(

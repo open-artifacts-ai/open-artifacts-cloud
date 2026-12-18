@@ -158,6 +158,20 @@ describe("a grant throwaway (GET R.oauthClients is a KV list that lags)", () => 
 });
 
 describe("snapshot diff (key names only)", () => {
+  it("ignores JSON object order but detects changed values and array order", async () => {
+    let body = '{"meta":{"name":"x","id":1},"versions":[1,2]}';
+    vi.stubGlobal("fetch", async () => new Response(body));
+    const original = await snapshot(side, art);
+    body = '{"versions": [1,2], "meta":{"id":1, "name":"x"}}';
+    expect(await snapshot(side, art)).toBe(original);
+    body = '{"versions":[2,1],"meta":{"id":1,"name":"x"}}';
+    expect(await snapshot(side, art)).not.toBe(original);
+    body = '{"versions":[1,2],"meta":{"id":2,"name":"x"}}';
+    expect(await snapshot(side, art)).not.toBe(original);
+    body = "invalid";
+    await expect(snapshot(side, art)).rejects.toThrow(/not JSON/);
+  });
+
   const A = `/api/v1/artifacts/${"x".repeat(20)}`;
   const snap = (o: { art: object; data: object; versions: object[] }) =>
     [

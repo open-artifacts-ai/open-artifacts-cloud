@@ -209,6 +209,10 @@ OVERLAY_ONLY=(
   scripts/ci/cloud-release-caller.test.ts
   scripts/ci/reconcile-release.ts
   scripts/ci/cloud-reconcile-release.test.ts
+  # Read-only contract preflight. Refuse any public path collision.
+  .github/workflows/check-hosted-contract.yml
+  scripts/ci/check-hosted-contract.ts
+  scripts/ci/check-hosted-contract.test.ts
   scripts/ops/deploy-hosted-platform-upload.test.ts
   scripts/ops/deploy-platform-worker-versions.test.ts
   scripts/ops/do-class-check.ts
