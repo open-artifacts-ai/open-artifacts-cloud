@@ -1,7 +1,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { pinnedContract } from "../contract/read.ts";
 import {
+  hasMigrationVerification,
   isReviewedNonAdditive,
   NON_ADDITIVE_MARK,
   nonAdditiveReason,
@@ -272,8 +274,20 @@ describe("nonAdditiveReason", () => {
       .filter((f) => f.endsWith(".sql"))
       .sort();
     const unreviewedHeld: string[] = [];
+    const markers = pinnedContract().data.migrations;
+    expect(Object.keys(markers).sort()).toEqual(files);
     for (const f of files) {
       const sql = readFileSync(join(dir, f), "utf8");
+      const line = sql.split(/\r?\n/, 1)[0];
+      const marker =
+        line === NON_ADDITIVE_MARK
+          ? "non-additive"
+          : line === "-- oa:additive-reviewed"
+            ? "additive-reviewed"
+            : "unmarked";
+      expect(markers[f], f).toBe(marker);
+      if (marker !== "unmarked" && f !== "0017_image_format.sql")
+        expect(hasMigrationVerification(sql), f).toBe(true);
       // Match wfp.ts migrationHold: fleet upgrades scan with fleet=true.
       if (!nonAdditiveReason(sql, true)) continue;
       // Reviewed non-additive migrations (-- oa:non-additive on line 1 plus

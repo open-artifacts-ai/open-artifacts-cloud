@@ -276,6 +276,20 @@ describe("ci.yml pin-only gating", () => {
       });
     });
   }
+  it("builds shared on the lint runner before typechecking the public hosted-contract scripts", () => {
+    const lint = steps("lint");
+    const runs = lint.map((s) => s.run);
+    const install = runs.indexOf("pnpm install --frozen-lockfile");
+    const build = runs.indexOf("pnpm --filter @oa/shared build");
+    const check = runs.indexOf(
+      "pnpm exec tsc --noEmit -p scripts/audit/tsconfig.json",
+    );
+    expect(install).toBeGreaterThanOrEqual(0);
+    expect(build).toBeGreaterThan(install);
+    expect(check).toBeGreaterThan(build);
+    expect(lint[build]?.if).toBe(lint[check]?.if);
+    expect(lint[build]?.["continue-on-error"]).toBeUndefined();
+  });
   it("runs public minimal-env / recall-absent proof in overlay-shard root-0", () => {
     const step = steps("overlay-shard").find(
       (x) =>

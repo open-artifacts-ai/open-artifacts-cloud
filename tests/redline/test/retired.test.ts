@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { stringify } from "yaml";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import { loadManifest } from "../src/reporter.ts";
 import {
   citedTestGaps,
   HOSTED_MATRIX_CI,
+  hostedContractCiGaps,
   hostedMatrixCiGaps,
   RETIRED,
   retiredGaps,
@@ -279,237 +282,160 @@ describe("a skipped test is no replacement (cloud #264 step 2)", () => {
     ).toHaveLength(2);
   });
 
-  it("the matrix citations need the hosted run as a blocking PR step in public's CI", () => {
+  it("checks the pinned PR and merge queue workflows for every hosted citation", () => {
     const real = readRepoFile(HOSTED_MATRIX_CI.file);
     expect(hostedMatrixCiGaps(real)).toEqual([]);
-    const gapsWith = (fn: (t: string) => string) =>
-      retiredGaps(manifest(), (p) =>
-        p === HOSTED_MATRIX_CI.file ? fn(real ?? "") : readRepoFile(p),
-      ).filter((g) => g.startsWith(HOSTED_MATRIX_CI.file));
-    expect(gapsWith((t) => t)).toEqual([]);
-    const step = "      - run: pnpm --filter @oa/server test:authz:hosted\n";
-    expect(real).toContain(step);
-    const stepWithIf =
-      /^( {6}- run: pnpm --filter @oa\/server test:authz:hosted\n)(?: {8}if: .*\n)?/m;
-    const replaceIf = (t: string, nextIf: string) =>
-      t.replace(stepWithIf, `$1        if: ${nextIf}\n`);
-    const shardJobHeader = real?.includes("  authz-matrix-shard:\n")
-      ? "  authz-matrix-shard:\n"
-      : "  authz-matrix:\n";
-    const cases: [string, (t: string) => string][] = [
-      [
-        "only in a comment",
-        (t) =>
-          t.replace(
-            step,
-            "      - run: echo nothing # pnpm --filter @oa/server test:authz:hosted\n",
-          ),
-      ],
-      ["if: false", (t) => replaceIf(t, "false")],
-      ["if: ${{ false }}", (t) => replaceIf(t, "${{ false }}")],
-      [
-        "continue-on-error",
-        (t) => t.replace(step, `${step}        continue-on-error: true\n`),
-      ],
-      [
-        "|| true",
-        (t) => t.replace(step, step.replace("hosted\n", "hosted || true\n")),
-      ],
-      [
-        "; true",
-        (t) => t.replace(step, step.replace("hosted\n", "hosted; true\n")),
-      ],
-      [
-        "a pipe",
-        (t) => t.replace(step, step.replace("hosted\n", "hosted | tee log\n")),
-      ],
-      [
-        "& in the background",
-        (t) => t.replace(step, step.replace("hosted\n", "hosted &\n")),
-      ],
-      [
-        "a subshell",
-        (t) =>
-          t.replace(
-            step,
-            "      - run: (pnpm --filter @oa/server test:authz:hosted)\n",
-          ),
-      ],
-      [
-        "a second line",
-        (t) =>
-          t.replace(
-            step,
-            "      - run: |\n          pnpm --filter @oa/server test:authz:hosted\n          true\n",
-          ),
-      ],
-      [
-        "continue-on-error: false still counts as extra text",
-        (t) => t.replace(step, `${step}        continue-on-error: false\n`),
-      ],
-      ["another condition", (t) => replaceIf(t, "${{ always() }}")],
-      ["only on push", (t) => replaceIf(t, "github.event_name == 'push'")],
-      [
-        "only echoed",
-        (t) =>
-          t.replace(
-            step,
-            "      - run: echo pnpm --filter @oa/server test:authz:hosted\n",
-          ),
-      ],
-      [
-        "only printed by printf",
-        (t) =>
-          t.replace(
-            step,
-            "      - run: printf '%s' 'pnpm --filter @oa/server test:authz:hosted'\n",
-          ),
-      ],
-      [
-        "a non-PR job",
-        (t) =>
-          t.replace(
-            shardJobHeader,
-            `${shardJobHeader}    if: github.event_name == 'push'\n`,
-          ),
-      ],
-      [
-        "no pull_request trigger",
-        (t) => t.replace(/^ {2}pull_request:.*\n/m, ""),
-      ],
-      [
-        "no merge_group trigger",
-        (t) => t.replace(/^ {2}merge_group:.*\n/m, ""),
-      ],
-      ["unreadable", () => "\u0000: ["],
+    if (!pinnedContract().legacy)
+      expect(hostedContractCiGaps(real)).toEqual([]);
+    expect(
+      retiredGaps(manifest(), (path) =>
+        path === HOSTED_MATRIX_CI.file ? null : readRepoFile(path),
+      ),
+    ).toContainEqual(expect.stringContaining("hosted matrix check"));
+    expect(hostedMatrixCiGaps("jobs: [")).toHaveLength(1);
+  });
+
+  // #874. Change IDs, matrix axis, formatting and ordering independently
+  // from the live workflow. Each negative removes an actual obligation.
+  const matrix = () => ({
+    on: ["merge_group", "pull_request"],
+    jobs: {
+      "renamed-suite": {
+        "runs-on": "ubuntu-latest",
+        strategy: { matrix: { variant: ["hosted", "default"] } },
+        steps: [
+          {
+            run: "pnpm   --filter @oa/server run test:authz:hosted\n",
+            if: "steps.release.outputs.release_only!='true' && matrix.variant=='hosted' && steps.docs.outputs.docs_only != 'true'",
+            "continue-on-error": false,
+          },
+        ],
+      },
+      verify: {
+        "runs-on": "ubuntu-latest",
+        needs: "renamed-suite",
+        if: "always()",
+        steps: [
+          {
+            env: { OUTCOME: "${{needs.renamed-suite.result}}" },
+            run: 'test "$OUTCOME" = success',
+          },
+        ],
+      },
+    },
+  });
+  it("accepts equivalent named, included and unsharded runs", () => {
+    const config = matrix();
+    expect(hostedMatrixCiGaps(stringify(config))).toEqual([]);
+    expect(
+      hostedMatrixCiGaps(
+        stringify({
+          ...config,
+          on: {
+            merge_group: { types: ["checks_requested"] },
+            pull_request: { types: ["synchronize", "reopened", "opened"] },
+          },
+        }),
+      ),
+    ).toEqual([]);
+    const run = config.jobs["renamed-suite"];
+    Object.assign(run.strategy, {
+      matrix: { include: [{ variant: "hosted" }, { variant: "default" }] },
+    });
+    expect(hostedMatrixCiGaps(stringify(config))).toEqual([]);
+    Object.assign(run, { strategy: undefined });
+    run.steps[0].if = "${{ steps.ro.outputs.release_only != 'true' }}";
+    expect(
+      hostedMatrixCiGaps(stringify({ on: config.on, jobs: { direct: run } })),
+    ).toEqual([]);
+  });
+
+  it("rejects skipped, disguised, missing and non-blocking hosted runs", () => {
+    type Config = ReturnType<typeof matrix>;
+    const cases: ((
+      config: Config,
+      shard: Config["jobs"]["renamed-suite"],
+      rollup: Config["jobs"]["verify"],
+    ) => unknown)[] = [
+      (c) => c.on.pop(),
+      (c) => c.on.shift(),
+      (c) =>
+        Object.assign(c, {
+          on: { pull_request: { paths: ["docs/**"] }, merge_group: null },
+        }),
+      (_, s) => s.strategy.matrix.variant.shift(),
+      (_, s) =>
+        Object.assign(s.strategy.matrix, { exclude: [{ variant: "hosted" }] }),
+      (_, s) => Object.assign(s, { if: "github.event_name == 'push'" }),
+      (_, s) => Object.assign(s, { "continue-on-error": "${{ true }}" }),
+      (_, s) => {
+        s.steps[0]["continue-on-error"] = true;
+      },
+      (_, s) => {
+        s.steps[0].if = "matrix.other == 'hosted'";
+      },
+      (_, s) => {
+        s.steps[0].if += " && github.event_name == 'push'";
+      },
+      (_, s) => {
+        s.steps[0].if = "${{ false }}";
+      },
+      (_, s) => {
+        s.steps[0].run = "echo " + s.steps[0].run;
+      },
+      (_, s) => {
+        s.steps[0].run = "echo ignored # " + s.steps[0].run;
+      },
+      ...[" || true", "; true", " | tee log", " &", "\ntrue"].map(
+        (tail) => (_: Config, s: Config["jobs"]["renamed-suite"]) => {
+          s.steps[0].run = s.steps[0].run.trim() + tail;
+        },
+      ),
+      (c) => Object.assign(c.jobs, { verify: undefined }),
+      (_, __, v) => {
+        v.needs = "unrelated";
+      },
+      (_, __, v) => {
+        v.if = "success()";
+      },
+      (_, __, v) => Object.assign(v, { "continue-on-error": true }),
+      (_, __, v) => Object.assign(v.steps[0], { "continue-on-error": true }),
+      (_, __, v) => Object.assign(v.steps[0], { if: "false" }),
+      (_, __, v) => {
+        v.steps[0].env.OUTCOME = "${{ needs.unrelated.result }}";
+      },
+      (_, __, v) => {
+        v.steps[0].run = 'echo "$OUTCOME"';
+      },
+      (_, __, v) => {
+        v.steps[0].run += " || true";
+      },
+      (_, __, v) => {
+        v.steps[0].run = '[ "$OTHER" = success ]';
+      },
     ];
-    for (const [what, fn] of cases) {
-      const changed = fn(real ?? "");
-      if (what !== "unreadable") expect(changed, what).not.toBe(real);
-      expect(gapsWith(fn), what).toHaveLength(1);
+    for (const change of cases) {
+      const c = matrix();
+      change(c, c.jobs["renamed-suite"], c.jobs.verify);
+      expect(hostedMatrixCiGaps(stringify(c)), String(change)).toHaveLength(1);
     }
-    expect(hostedMatrixCiGaps(null)).toHaveLength(1);
-    // A condition that can be true (the release-only skip) still counts in both direct and matrix forms.
-    expect(real).toMatch(
-      / {6}- run: pnpm --filter @oa\/server test:authz:hosted\n {8}if: \$\{\{ .*steps\.ro\.outputs\.release_only != 'true'.* \}\}\n/,
-    );
+  });
 
-    // Matrix form (#4385): authz-matrix-shard with matrix.suite [default, hosted],
-    // each step conditioned on matrix.suite, rolled up by an authz-matrix job.
-    const matrixYaml = [
-      "name: CI",
-      "on:",
-      "  pull_request:",
-      "  merge_group:",
-      "jobs:",
-      "  authz-matrix-shard:",
-      "    runs-on: ubuntu-latest",
-      "    strategy:",
-      "      fail-fast: false",
-      "      matrix:",
-      "        suite: [default, hosted]",
-      "    steps:",
-      "      - run: pnpm --filter @oa/server test:authz",
-      "        if: ${{ matrix.suite == 'default' && steps.ro.outputs.release_only != 'true' }}",
-      "      - run: pnpm --filter @oa/server test:authz:hosted",
-      "        if: ${{ matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true' }}",
-      "  authz-matrix:",
-      "    needs: [authz-matrix-shard]",
-      "    if: ${{ always() }}",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - name: Every shard passed",
-      "        env:",
-      "          SHARDS: ${{ needs.authz-matrix-shard.result }}",
-      "        run: '[ \"$SHARDS\" = success ]'",
-      "",
-    ].join("\n");
-    expect(hostedMatrixCiGaps(matrixYaml)).toEqual([]);
-
-    // Matrix form with docs-only skip alongside release-only: still accepted.
-    const matrixDocsYaml = matrixYaml.replace(
-      "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true'",
-      "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true' && steps.docs.outputs.docs_only != 'true'",
-    );
-    expect(hostedMatrixCiGaps(matrixDocsYaml)).toEqual([]);
-
-    // Matrix form without 'hosted' in matrix values: rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace("[default, hosted]", "[default, staging]"),
-      ),
-    ).toHaveLength(1);
-
-    // Matrix form with no rollup job: rejected.
-    const noRollup = matrixYaml
-      .split("\n")
-      .filter(
-        (l) =>
-          !l.startsWith("  authz-matrix:") &&
-          !l.includes("needs:") &&
-          !l.includes("SHARDS") &&
-          !l.includes("Every shard") &&
-          !l.includes("success"),
-      )
-      .join("\n");
-    expect(hostedMatrixCiGaps(noRollup)).toHaveLength(1);
-
-    // Matrix form with continue-on-error on the step: rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "      - run: pnpm --filter @oa/server test:authz:hosted\n",
-          "      - run: pnpm --filter @oa/server test:authz:hosted\n        continue-on-error: true\n",
-        ),
-      ),
-    ).toHaveLength(1);
-
-    // Matrix form with job-level if: rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "  authz-matrix-shard:\n",
-          "  authz-matrix-shard:\n    if: github.event_name == 'push'\n",
-        ),
-      ),
-    ).toHaveLength(1);
-
-    // Matrix form with an unsafe condition in the step if: rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "matrix.suite == 'hosted' && steps.ro.outputs.release_only != 'true'",
-          "matrix.suite == 'hosted' && github.event_name == 'push'",
-        ),
-      ),
-    ).toHaveLength(1);
-
-    // Matrix form with mismatched matrix key in step if: rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "matrix.suite == 'hosted'",
-          "matrix.other == 'hosted'",
-        ),
-      ),
-    ).toHaveLength(1);
-
-    // Matrix form with non-blocking rollup job (if: push or continue-on-error): rejected.
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "    if: ${{ always() }}",
-          "    if: github.event_name == 'push'",
-        ),
-      ),
-    ).toHaveLength(1);
-    expect(
-      hostedMatrixCiGaps(
-        matrixYaml.replace(
-          "    if: ${{ always() }}\n",
-          "    if: ${{ always() }}\n    continue-on-error: true\n",
-        ),
-      ),
-    ).toHaveLength(1);
+  it("requires the public drift and disposition check to use the PR or merge-group base", () => {
+    const c = matrix();
+    const step = {
+      run: "pnpm check-hosted-contract",
+      env: {
+        BASE_SHA:
+          "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
+      },
+    };
+    Object.assign(c.jobs["renamed-suite"], {
+      strategy: undefined,
+      steps: [step],
+    });
+    expect(hostedContractCiGaps(stringify(c))).toEqual([]);
+    step.env.BASE_SHA = "${{ github.event.pull_request.base.sha }}";
+    expect(hostedContractCiGaps(stringify(c))).toHaveLength(1);
   });
 });

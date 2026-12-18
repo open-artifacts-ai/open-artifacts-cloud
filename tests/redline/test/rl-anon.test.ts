@@ -10,6 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
+import { parseHostedContract } from "../../../packages/provision/contract/schema.ts";
 import { InfraError } from "../src/fetch-timeout.ts";
 import {
   claimCappedSlot,
@@ -32,6 +34,7 @@ import {
   paceAnon,
   pacingNote,
   phaseScopes,
+  rateClassifier,
   resetPacingStats,
   targetsFromEnv,
   tripwire,
@@ -156,12 +159,8 @@ describe("anonKeys: what a request spends", () => {
       {},
       [`ip:${A.installId}`],
     ],
-    [
-      "POST",
-      `${A.app}/api/v1/artifacts/abc/data/c/query`,
-      {},
-      [`ip:${A.installId}`],
-    ],
+    // A JSON query is a read, even though its body makes it a POST.
+    ["POST", `${A.app}/api/v1/artifacts/abc/data/c/query`, {}, []],
     ["GET", `${A.app}/api/v1/artifacts/abc/data/c/d`, {}, []],
     // Signed in: no anonymous key; the embed header makes any call anonymous.
     ["PUT", `${A.app}/api/v1/artifacts/abc/data/c/d`, { cookie: "s=1" }, []],
@@ -878,31 +877,34 @@ function busKeys(text: string): string[] {
 }
 
 describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
-  it("every prefix apps/server/src limits on has a row", () => {
-    expect(existsSync(serverSrc), "the overlay's apps/server/src").toBe(true);
-    const found = new Map<string, string>();
-    for (const f of walk(serverSrc)) {
-      const text = readFileSync(f, "utf8");
-      for (const p of keyPrefixes(text)) found.set(p, f);
-      if (f.endsWith("bus/routes.ts"))
-        for (const p of busKeys(text)) found.set(p, f);
-    }
-    // The scan must find the keys it is meant to (not silently match nothing).
-    for (const p of [
-      "reg:ip:",
-      "tok:ip:",
-      "consent:u:",
-      "sub:ip:",
-      "anonid:ip:",
-      "ev:ip:",
-      "ip:",
-      "bus-dev:ip:",
-      "bus-code:ip:",
-    ])
-      expect(found.has(p), `the scan finds ${p}`).toBe(true);
-    const missing = [...found].filter(([p]) => !(p in KEY_TABLE));
-    expect(missing.map(([p, f]) => `${p} (${f})`)).toEqual([]);
-  });
+  it.runIf(pinnedContract().legacy)(
+    "pre-v1 only: every scanned server prefix has a row",
+    () => {
+      expect(existsSync(serverSrc), "the overlay's apps/server/src").toBe(true);
+      const found = new Map<string, string>();
+      for (const f of walk(serverSrc)) {
+        const text = readFileSync(f, "utf8");
+        for (const p of keyPrefixes(text)) found.set(p, f);
+        if (f.endsWith("bus/routes.ts"))
+          for (const p of busKeys(text)) found.set(p, f);
+      }
+      // The scan must find the keys it is meant to (not silently match nothing).
+      for (const p of [
+        "reg:ip:",
+        "tok:ip:",
+        "consent:u:",
+        "sub:ip:",
+        "anonid:ip:",
+        "ev:ip:",
+        "ip:",
+        "bus-dev:ip:",
+        "bus-code:ip:",
+      ])
+        expect(found.has(p), `the scan finds ${p}`).toBe(true);
+      const missing = [...found].filter(([p]) => !(p in KEY_TABLE));
+      expect(missing.map(([p, f]) => `${p} (${f})`)).toEqual([]);
+    },
+  );
 
   it("the scan flags a prefix the table does not list", () => {
     const text =
@@ -931,30 +933,86 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
     ]);
   });
 
-  it("every paced row is a key anonKeys can produce", () => {
-    const produced = new Set([
-      "reg:ip:",
-      "tok:ip:",
-      "consent:u:",
-      "sub:ip:",
-      "ev:ip:",
-      "doc:ip:",
-      "ask-slots:",
-      "anonid:ip:",
-      "ip:",
-      "bus-dev:ip:",
-      "bus-tok:ip:",
-      "bus-approve:u:",
-      "bus-code:u:",
-      "bus-code:ip:",
-      "bus-write:u:",
-    ]);
-    const paced = Object.entries(KEY_TABLE)
-      .filter(([, r]) => r.paced)
-      .map(([k]) => k)
-      .sort();
-    expect(paced).toEqual([...produced].sort());
-    for (const [, r] of Object.entries(KEY_TABLE))
-      expect(r.why.length).toBeGreaterThan(5);
+  it("every paced contract row produces its own key on each declared route", () => {
+    const { rateLimits } = pinnedContract().data;
+    expect(Object.keys(KEY_TABLE).sort()).toEqual(
+      Object.values(rateLimits)
+        .map((r) => r.prefix)
+        .sort(),
+    );
+    for (const { prefix, routes, scope } of Object.values(rateLimits)) {
+      const row = KEY_TABLE[prefix];
+      expect(row.why.length).toBeGreaterThan(5);
+      if (!row.paced) continue;
+      for (const route of routes) {
+        const [method, path] = route.split(" ");
+        const url =
+          A.app +
+          path.replace(/:[a-zA-Z0-9_]+/g, "example").replace("*", "child");
+        const headers: Record<string, string> =
+          scope === "user" ? { cookie: "s=1" } : {};
+        expect(
+          anonKeys(req(method === "ALL" ? "POST" : method, url, headers), T),
+          route,
+        ).toContain(prefix + A.installId);
+      }
+    }
   });
+
+  it("#937: bus send and a fresh prefix on a parameterized route need no cloud row", () => {
+    const data = structuredClone(pinnedContract().data);
+    delete data.rateLimits.busSend;
+    const send = req("POST", `${A.app}/bus/send`);
+    expect(rateClassifier(data).classify(send, T).known).toBe(false);
+    data.rateLimits.busSend = pinnedContract().data.rateLimits.busSend;
+    data.routes["POST /api/v1/tasks/:id/run"] = { auth: "user" };
+    data.rateLimits.task = {
+      prefix: "tasks:",
+      routes: ["POST /api/v1/tasks/:id/run"],
+      binding: "RL_ANON",
+      scope: "ip",
+    };
+    const { classify: run } = rateClassifier(
+      parseHostedContract(JSON.stringify(data)),
+    );
+    expect(run(send, T)).toEqual({
+      known: true,
+      keys: [`bus-send:ip:${A.installId}`],
+    });
+    expect(
+      run(req("POST", `${B.app}/api/v1/tasks/abc/run?q=1`), T).keys,
+    ).toEqual([`tasks:${B.installId}`]);
+    for (const request of [
+      req("DELETE", `${A.app}/api/v1/tasks/abc/run`),
+      req("POST", `${A.app}/api/v1/tasks//run`),
+      req("POST", `${A.app}/api/v1/tasks/abc/run/nested`),
+      req("POST", `${A.content}/api/v1/tasks/abc/run`),
+    ])
+      expect(run(request, T)).toEqual({ known: false, keys: [] });
+  });
+
+  it("refuses a widened exemption, even with the reviewed stable ID", () => {
+    const data = structuredClone(pinnedContract().data);
+    data.rateLimits.testHook.routes.push("POST /bus/send");
+    const changed = parseHostedContract(JSON.stringify(data));
+    expect(() => rateClassifier(changed)).toThrow(/exemption/);
+  });
+
+  it.runIf(!ledgerWaits)(
+    "holds five of RL_AUTH's twenty slots in reserve for each install",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "rl-auth-budget-"));
+      try {
+        const { prefix } = pinnedContract().data.rateLimits.brokerCheck;
+        const claim = ledgerClaimWith({ root, now: () => 1_000_000 });
+        for (let i = 0; i < 15; i++) await claim(prefix + A.installId);
+        await expect(claim(prefix + A.installId)).rejects.toBeInstanceOf(
+          HookBudgetError,
+        );
+        await expect(claim(prefix + B.installId)).resolves.toBe(1);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

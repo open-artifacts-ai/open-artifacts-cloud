@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { retryBackoff } from "@oa/provision";
+import { canonicalJson, retryBackoff } from "@oa/provision";
 import {
   CONTENT_POLICY,
   type Policy,
@@ -27,6 +27,8 @@ import {
   type SpaceTarget,
   SURFACES,
 } from "../../../apps/server/test/authz/surfaces.ts";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
+import type { HostedContract } from "../../../packages/provision/contract/schema.ts";
 import {
   authorizeCode,
   KV_CACHE_TTL_MS,
@@ -47,7 +49,7 @@ import {
   sessionCred,
   withCred,
 } from "./http.ts";
-import { interactiveRoutes, serverSources } from "./interactive-routes.ts";
+import { pinnedRoutes } from "./interactive-routes.ts";
 import { withLock } from "./locks.ts";
 import {
   crossDenied,
@@ -67,8 +69,8 @@ import type { Target } from "./targets.ts";
 // cross-install. Read-only probes run through crossProbe on a seeded world;
 // mutating probes through crossWrite on throwaways each install makes for
 // itself. The case list and required manifest entries are derived directly
-// from public's route-policy-table.ts, surfaces.ts and server sources at
-// PUBLIC_PIN; missing coverage is reported, never a pin/CI failure.
+// from PUBLIC_PIN's hosted contract and surface probes. Coverage gaps
+// are reported separately from a missing contract entry (a pin failure).
 
 /** What the probes need on one install (seeded by `seedWorld`). */
 export interface World {
@@ -274,12 +276,11 @@ const BY_PERSONAL: Citation[] = [
 let cachedInteractive: ReadonlySet<string> | undefined;
 
 /**
- * Instance routes that require an interactive browser session, derived
- * directly from public's apps/server/src at PUBLIC_PIN. Cached once per process.
+ * Instance routes that require a browser session. Cached once per process.
  */
 export function interactiveOrgRoutes(): ReadonlySet<string> {
   if (!cachedInteractive) {
-    cachedInteractive = new Set(interactiveRoutes(serverSources()));
+    cachedInteractive = new Set(pinnedRoutes());
   }
   return cachedInteractive;
 }
@@ -575,7 +576,7 @@ export function derive(o: { interactive?: ReadonlySet<string> } = {}): Derived {
       drop(name, [s.route], "owner-only");
       continue;
     }
-    const p = ROUTE_POLICY[s.route];
+    const p = PUBLIC_POLICY_TABLES.routes[s.route];
     if (
       p &&
       "offWhen" in p &&
@@ -748,20 +749,27 @@ export function surfaceManifestCases(
     }));
 }
 
+type Policies = Readonly<
+  Record<string, Policy | HostedContract["routes"][string]>
+>;
+
 export interface PolicyTables {
-  routes: Readonly<Record<string, Policy>>;
-  tools: Readonly<Record<string, Policy>>;
-  content: Readonly<Record<string, Policy>>;
+  routes: Policies;
+  tools: Policies;
+  content: Policies;
 }
 
-const PUBLIC_POLICY_TABLES: PolicyTables = {
-  routes: ROUTE_POLICY,
-  tools: TOOL_POLICY,
-  content: CONTENT_POLICY,
-};
+const pin = pinnedContract();
+const PUBLIC_POLICY_TABLES: PolicyTables = pin.legacy
+  ? { routes: ROUTE_POLICY, tools: TOOL_POLICY, content: CONTENT_POLICY }
+  : {
+      routes: pin.data.routes,
+      tools: pin.data.tools,
+      content: pin.data.contentRoutes,
+    };
 
 /**
- * Route coverage against public's route-policy-table.ts at PUBLIC_PIN:
+ * Route coverage against public's policies at PUBLIC_PIN:
  * how many scoped routes, MCP tools and content routes have a live probe,
  * how many run deny-only or are dropped by rule, and which have no probe yet.
  * Reported in the red-line run report; missing coverage never fails CI or a pin.
@@ -782,11 +790,15 @@ export function coverageReport(
     for (const r of x.routes) dropWhyByRoute.set(r, x.why);
 
   const scoped = Object.entries(policies.routes)
-    .filter(([, p]) => !("public" in p || "signed" in p))
+    .filter(([, p]) =>
+      "auth" in p
+        ? !["public", "signed", "oauth-provider"].includes(p.auth)
+        : !("public" in p || "signed" in p),
+    )
     .map(([k]) => k);
   const tools = Object.keys(policies.tools).map((t) => `tool:${t}`);
   const content = Object.entries(policies.content)
-    .filter(([, p]) => !("public" in p))
+    .filter(([, p]) => ("auth" in p ? p.auth !== "public" : !("public" in p)))
     .map(([k]) => `content:${k}`);
   const targets = [...scoped, ...tools, ...content];
 
@@ -1447,7 +1459,9 @@ async function reads(side: Side, paths: string[]): Promise<string> {
     // A snapshot that isn't a 200 proves nothing about the throwaway.
     if (r.status !== 200)
       throw new HttpError(`${side.t.name} snapshot GET ${redact(p)}`, r, body);
-    out.push(`${p} ${body}`);
+    // Key order can change across serializers. Preserve array order, every
+    // value and the failure on an unreadable response.
+    out.push(`${p} ${canonicalJson(parseJson(r, body, redact(p)))}`);
   }
   return out.join("\n");
 }
@@ -1594,7 +1608,7 @@ async function entry(
       grantId?: string;
     }[];
     const e = list.find((x) => x.id === id || x.grantId === id);
-    if (e) return JSON.stringify(e);
+    if (e) return canonicalJson(e);
     if (o.ms === undefined)
       throw new Error(`${side.t.name} snapshot: ${path} lacks the throwaway`);
     if (Date.now() + pollMs > end)

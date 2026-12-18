@@ -339,12 +339,24 @@ export const DO_MIGRATION_ALLOWED = ["new_sqlite_classes", "new_classes"];
 
 /** Refuses any template migration step that is not purely additive. */
 export function assertSafeMigrations(template: Template): void {
+  durableObjectIntroductions(template);
+}
+
+/** Project the allowed steps by class, including unbound bridge classes. */
+export function durableObjectIntroductions(template: Template) {
+  const classes: Record<string, { tag: string; storage: "kv" | "sqlite" }> =
+    Object.create(null);
+  const tags = new Set<string>();
   const all = template.migrations ?? [];
   if (!Array.isArray(all))
     throw new Error("template migrations must be an array");
   for (const m of all as Record<string, unknown>[]) {
     if (!m || typeof m !== "object" || typeof m.tag !== "string" || !m.tag)
       throw new Error("every Durable Object migration step needs a tag");
+    if (tags.has(m.tag))
+      throw new Error("duplicate Durable Object migration tag");
+    tags.add(m.tag);
+    let introduced = false;
     for (const k of Object.keys(m)) {
       if (k === "tag") continue;
       if ((DO_MIGRATION_REFUSED as readonly string[]).includes(k))
@@ -355,8 +367,24 @@ export function assertSafeMigrations(template: Template): void {
         throw new Error(
           `Durable Object migration ${m.tag} has unknown key ${JSON.stringify(k)}`,
         );
+      const names = m[k];
+      if (!Array.isArray(names) || !names.length)
+        throw new Error("expected a non-empty array of Durable Object classes");
+      for (const name of names) {
+        if (typeof name !== "string" || !name || Object.hasOwn(classes, name))
+          throw new Error(
+            "invalid or duplicate Durable Object class introduction",
+          );
+        classes[name] = {
+          tag: m.tag,
+          storage: k === "new_sqlite_classes" ? "sqlite" : "kv",
+        };
+        introduced = true;
+      }
     }
+    if (!introduced) throw new Error("missing Durable Object class step");
   }
+  return classes;
 }
 
 function migrationsFor(

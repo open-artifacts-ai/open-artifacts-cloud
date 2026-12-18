@@ -361,12 +361,15 @@ check "symlink refusal is named" grep -q 'lnk is a symlink' "$T/out"
 check "nothing removed through the symlink" [ -e "$T/pg/apps/hosted/src/index.ts" ]
 
 # --- equivalence ---------------------------------------------------------------
+overlay_only_paths() {
+  sed -n '/^OVERLAY_ONLY=(/,/^)/p' "${1:-$EQUIV}" | grep -E '^  (scripts/|\.github/workflows/)' | sed 's/^  //'
+}
 # A synced cloud dir for a hosted public repo, built with the real sync.
 add_overlay_only() { # dest
   local f
   while read -r f; do
     mkdir -p "$1/$(dirname "$f")"; echo "cloud only $f" > "$1/$f"
-  done < <(sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$EQUIV" | grep '^  scripts/')
+  done < <(overlay_only_paths)
 }
 mkcloud() { # pubdir dest
   mkdir -p "$2/scripts"; cp "$SYNC" "$OVERLAY" "$EQUIV" "$PLACE" "$PINCHK" "$LISTED" "$2/scripts/"
@@ -500,7 +503,7 @@ check "new directory is named" grep -q 'DIFF: apps/newapp' "$T/out"
 # parent directory exists only in the overlay. It is CLOUD-owned if all of it is.
 mkdir -p "$T/e3/apps/server"; echo s > "$T/e3/apps/server/i.ts"
 # Public retains the directories containing OVERLAY_ONLY additions.
-for dir in scripts/ops scripts/ci; do
+for dir in scripts/ops scripts/ci .github/workflows; do
   mkdir -p "$T/e3/$dir"; echo keep > "$T/e3/$dir/keep.txt"
 done
 G -C "$T/e3" init -q && G -C "$T/e3" add -A && G -C "$T/e3" commit -qm init && G -C "$T/e3" tag v1
@@ -936,14 +939,16 @@ check_cloud_naming() { # repo-root
           ;;
       esac
       rel="$dir/$sub"
-      # The release watcher has one fixed entry point. Unlike the legacy
-      # exceptions below, it must be a regular, overlay-only file: equivalence
+      # These fixed names require regular, overlay-only files. Equivalence
       # rejects even a byte-identical public copy at the same path.
-      if [ "$rel" = scripts/ci/reconcile-release.ts ] && [ -f "$f" ] && [ ! -L "$f" ] &&
-         [ -f "$root/scripts/equivalence.sh" ] &&
-         sed -n '/^OVERLAY_ONLY=(/,/^)/p' "$root/scripts/equivalence.sh" | grep -Fxq "  $rel"; then
-        continue
-      fi
+      case "$rel" in
+        scripts/ci/reconcile-release.ts|scripts/ci/check-hosted-contract.ts|scripts/ci/check-hosted-contract.test.ts|.github/workflows/check-hosted-contract.yml)
+          if [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$root/scripts/equivalence.sh" ] &&
+             overlay_only_paths "$root/scripts/equivalence.sh" | grep -Fxq "$rel"; then
+            continue
+          fi
+          ;;
+      esac
       case "$rel" in
         .github/workflows/cf-logs.yml|\
         .github/workflows/ci.yml|\
@@ -1074,6 +1079,16 @@ rm "$T/ng/scripts/ci/reconcile-release.ts"
 ln -s cloud-new.ts "$T/ng/scripts/ci/reconcile-release.ts"
 expect_exit "the watcher entry point cannot be a symlink" 1 check_cloud_naming "$T/ng"
 rm "$T/ng/scripts/ci/reconcile-release.ts"
+for entry in scripts/ci/check-hosted-contract.ts scripts/ci/check-hosted-contract.test.ts .github/workflows/check-hosted-contract.yml; do
+  : > "$T/ng/$entry"
+  expect_exit "$entry requires overlay-only collision checks" 1 check_cloud_naming "$T/ng"
+  printf 'OVERLAY_ONLY=(\n  %s\n)\n' "$entry" > "$T/ng/scripts/equivalence.sh"
+  check "the exact overlay-only $entry is accepted" check_cloud_naming "$T/ng"
+  rm "$T/ng/$entry"
+  ln -s cloud-new.ts "$T/ng/$entry"
+  expect_exit "$entry cannot be a symlink" 1 check_cloud_naming "$T/ng"
+  rm "$T/ng/$entry"
+done
 : > "$T/ng/scripts/ci/new-collision.ts"
 expect_exit "naming guard rejects a new unprefixed file in scripts/ci/" 1 check_cloud_naming "$T/ng"
 check "naming guard names the offending scripts/ci/ file" \

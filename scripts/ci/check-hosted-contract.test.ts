@@ -1,0 +1,559 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "yaml";
+import {
+  bootstrap,
+  CONTRACT_PATH,
+  LEGACY_SHA,
+  ROOT,
+  readPin,
+} from "../../packages/provision/contract/read.ts";
+import {
+  type HostedContract,
+  HOSTED_CONTRACT_MAX_BYTES as LIMIT,
+  parseHostedContract,
+} from "../../packages/provision/contract/schema.ts";
+import {
+  candidateHeads,
+  check,
+  fetchContract,
+  report,
+} from "./check-hosted-contract.ts";
+import { DIRECT_FILES } from "./pin-bump.ts";
+import { PIN_FILES } from "./release-gate.ts";
+
+const sha = "464703b1527901c7310c82b5bf837b879a64ab06";
+const other = "b".repeat(40);
+const api = "https://api.github.com";
+const raw = readFileSync(
+  join(ROOT, "packages/provision/contract/hosted.v1.json"),
+);
+const fresh = () => parseHostedContract(raw.toString("utf8"));
+const oid = (body: Buffer) =>
+  createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
+const result = (repository: unknown) => Response.json({ data: { repository } });
+const page = (nodes: unknown[], endCursor: string | null = null) => ({
+  nodes,
+  pageInfo: { hasNextPage: !!endCursor, endCursor },
+});
+const temp: string[] = [];
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-contract-"));
+  temp.push(dir);
+  const root = join(dir, "private");
+  mkdirSync(root);
+  writeFileSync(join(root, "PUBLIC_PIN"), `sha=${LEGACY_SHA}\n`);
+  return root;
+}
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const dir of temp.splice(0))
+    rmSync(dir, { recursive: true, force: true });
+});
+
+function mockGit(
+  body = raw,
+  overrides = {},
+  commit = sha,
+  response?: Response,
+) {
+  const file = {
+    path: CONTRACT_PATH,
+    type: "blob",
+    mode: 0o100644,
+    size: body.length,
+    oid: oid(body),
+    ...overrides,
+  };
+  return vi.fn<typeof fetch>(async (url) => {
+    if (url === api + "/graphql")
+      return result({ object: { oid: commit, file } });
+    return response ?? new Response(new Uint8Array(body));
+  });
+}
+
+describe("candidate data boundary", () => {
+  it("requests only the regular file at the exact SHA and its verified raw blob", async () => {
+    const get = mockGit();
+    expect(oid(raw)).toBe("ffd6c0cd1bc9d6da2a2f6d573315a33c311339ec");
+    expect(await fetchContract(sha, get)).toEqual(bootstrap);
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      api + "/graphql",
+      api + "/repos/open-artifacts-ai/open-artifacts/git/blobs/" + oid(raw),
+    ]);
+    const { query, variables } = JSON.parse(String(get.mock.calls[0][1]?.body));
+    expect(variables).toEqual({ sha });
+    expect(query).toContain(
+      'repository(owner:"open-artifacts-ai", name:"open-artifacts")',
+    );
+    expect(query).toContain('file(path:"contracts/hosted.v1.json")');
+    expect(query).not.toMatch(/text|patch|tree\s*\{|url/i);
+    for (const [, cfg] of get.mock.calls) expect(cfg?.redirect).toBe("error");
+  });
+
+  it("rejects refs and shell input before requesting anything", async () => {
+    const get = mockGit();
+    for (const ref of [
+      "main",
+      sha.slice(0, 10),
+      sha + "\n",
+      sha + "; echo leaked",
+      "$(id)",
+      "https://attacker.test/",
+    ])
+      await expect(fetchContract(ref, get)).rejects.toThrow("exact public SHA");
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("refuses symlinks, submodules, executables, other paths, moved commits and oversized entries before reading a blob", async () => {
+    for (const change of [
+      { mode: 0o120000 },
+      { mode: 0o160000 },
+      { mode: 0o100755 },
+      { type: "tree" },
+      { path: "package.json" },
+      { oid: "../contents/package.json" },
+      { size: 0 },
+      { size: LIMIT + 1 },
+      { size: null },
+    ]) {
+      const get = mockGit(raw, change);
+      await expect(fetchContract(sha, get)).rejects.toThrow("unsafe");
+      expect(get).toHaveBeenCalledOnce();
+    }
+    await expect(fetchContract(sha, mockGit(raw, {}, other))).rejects.toThrow(
+      "unsafe",
+    );
+    await expect(
+      fetchContract(sha, async () =>
+        result({ object: { oid: sha, file: null } }),
+      ),
+    ).rejects.toThrow("unsafe");
+  });
+
+  it("bounds the stream and checks status, byte count, object ID and UTF-8 before parsing", async () => {
+    for (const response of [
+      new Response("", {
+        status: 302,
+        headers: { location: "https://attacker.test" },
+      }),
+      new Response("", { status: 404 }),
+      new Response("", { headers: { "content-length": String(LIMIT + 1) } }),
+      new Response(raw.toString() + " ", {
+        headers: { "content-length": "1" },
+      }),
+      new Response(raw.toString().slice(1)),
+      new Response(" ".repeat(raw.length)),
+    ])
+      await expect(
+        fetchContract(sha, mockGit(raw, {}, sha, response)),
+      ).rejects.toThrow();
+    await expect(
+      fetchContract(sha, mockGit(Buffer.from([0xff]))),
+    ).rejects.toThrow();
+    await expect(
+      fetchContract(sha, async () => new Response(" ".repeat(4097))),
+    ).rejects.toThrow("Oversized");
+    expect(() => parseHostedContract(" ".repeat(LIMIT) + raw)).toThrow(
+      "size limit",
+    );
+  });
+
+  it("accepts only the legacy pin without an export and never follows a local link", () => {
+    const root = fixture();
+    expect(readPin(root, LEGACY_SHA).legacy).toBe(true);
+    expect(() => readPin(root, sha)).toThrow("Missing");
+    symlinkSync(root, join(root, "contracts"));
+    expect(() => readPin(root, LEGACY_SHA)).toThrow("directory");
+    const dir = fixture();
+    mkdirSync(join(dir, "contracts"));
+    symlinkSync(join(dir, "PUBLIC_PIN"), join(dir, CONTRACT_PATH));
+    expect(() => readPin(dir, LEGACY_SHA)).toThrow("regular");
+  });
+
+  it("rejects executable content, unexpected fields, new behavior, duplicate prefixes and dangling references", () => {
+    const sentinel = join(fixture(), "executed");
+    const script = `require("node:fs").writeFileSync("${sentinel}", "ran")`;
+    const changes: ((data: HostedContract) => unknown)[] = [
+      (c) => Object.assign(c, { scripts: { postinstall: script } }),
+      (c) => Object.assign(c, { schemaVersion: 2 }),
+      (c) => Object.assign(c.rateLimits.busSend, { paced: false }),
+      (c) => Object.assign(c.rateLimits.busSend, { scope: "anything" }),
+      (c) => Object.assign(c.rateLimits.busSend, { when: "maybe" }),
+      (c) => Object.assign(c.rateLimits.busSend, { binding: "RL_UNKNOWN" }),
+      (c) => Object.assign(c.rateLimits.busSend, { prefix: "$(id):" }),
+      (c) => Object.assign(c.rateLimits.busSend, { routes: ["GET /missing"] }),
+      (c) => Object.assign(c.rateLimits, { another: c.rateLimits.busSend }),
+      (c) => Object.assign(c.bindings.DB, { id: script }),
+      (c) => Object.assign(c.routes["POST /api/v1/design"], { exempt: true }),
+      (c) => Object.assign(c.durableObjects.StreamHub, { postinstall: script }),
+      (c) => Object.assign(c.upgrade, { run: script }),
+      (c) => {
+        delete c.durableObjects.StreamHub;
+      },
+      (c) => {
+        c.hookRefusals.push("::error::oops");
+      },
+      (c) => {
+        c.rateLimits.busSend.routes = ["POST /bus/:id{.+}"];
+        c.routes["POST /bus/:id{.+}"] = { auth: "user" };
+      },
+    ];
+    for (const change of changes) {
+      const c = fresh();
+      change(c);
+      expect(
+        () => parseHostedContract(JSON.stringify(c)),
+        String(change),
+      ).toThrow();
+    }
+    expect(() => parseHostedContract(script)).toThrow();
+    expect(() =>
+      parseHostedContract('{"__proto__":{},' + raw.toString().slice(1)),
+    ).toThrow();
+    expect(existsSync(sentinel)).toBe(false);
+  });
+});
+
+describe("semantic compatibility", () => {
+  it("ignores map order and the order of every set", () => {
+    const c = fresh();
+    c.rateLimits = Object.fromEntries(Object.entries(c.rateLimits).reverse());
+    c.rateLimits.busStreamApprove.routes.reverse();
+    c.hookRefusals.reverse();
+    c.routes["POST /api/v1/artifacts/:id/slides/edit"].runtimeFlags?.reverse();
+    expect(
+      report(bootstrap, parseHostedContract(JSON.stringify(c))).text,
+    ).toContain("0 changes");
+  });
+
+  it("#937 accepts the added bus send key with existing scope, bindings and policy", () => {
+    const before = fresh();
+    delete before.rateLimits.busSend;
+    const outcome = report(before, bootstrap);
+    expect(outcome.ok).toBe(true);
+    expect(outcome.text).toContain("compatible add rateLimits busSend");
+  });
+
+  it("accepts a known scoped gate and reviewed SQL without adding private rows", () => {
+    const next = fresh();
+    next.routes["POST /api/v1/project"] = next.routes["POST /api/v1/design"];
+    next.migrations["1000_later.sql"] = "additive-reviewed";
+    expect(report(bootstrap, next).ok).toBe(true);
+  });
+
+  it("requires cloud review of omissions, new exclusions, binding policy and migration changes", () => {
+    const changes: ((c: HostedContract) => unknown)[] = [
+      (c) => {
+        delete c.routes["POST /api/v1/design"];
+      },
+      (c) => {
+        delete c.bindings.AI;
+      },
+      (c) => {
+        c.bindings.NEW_AI = { type: "ai" };
+      },
+      (c) => {
+        c.hookRefusals.pop();
+      },
+      (c) => {
+        c.routes["POST /new"] = { auth: "user", interactive: true };
+      },
+      (c) => {
+        c.routes["POST /new"] = { auth: "public" };
+      },
+      (c) => {
+        c.routes["POST /new"] = { auth: "org", action: "newPermission" };
+      },
+      (c) => {
+        c.rateLimits.newKey = {
+          ...c.rateLimits.busSend,
+          scope: "install",
+          prefix: "shared:",
+        };
+      },
+      (c) => {
+        c.migrations["1000_later.sql"] = "unmarked";
+      },
+      (c) => {
+        c.migrations["0058_library_archive.sql"] = "unmarked";
+      },
+      (c) => {
+        c.upgrade.minimumFrom = "0.0.0";
+      },
+      (c) => {
+        c.durableObjects.StreamHub.tag = "v5";
+      },
+      (c) => {
+        c.rateLimits.testHook.prefix = "another:";
+      },
+      (c) => {
+        c.rateLimits.newKey = {
+          ...c.rateLimits.busSend,
+          prefix: "token:",
+          binding: "RL_GITHUB_READ",
+        };
+      },
+    ];
+    for (const change of changes) {
+      const next = fresh();
+      change(next);
+      const outcome = report(
+        bootstrap,
+        parseHostedContract(JSON.stringify(next)),
+      );
+      expect(outcome.ok, String(change)).toBe(false);
+      expect(outcome.text).toContain("separate reviewed cloud PR");
+    }
+  });
+
+  it("allows the unbound StreamHub bridge and holds activation for review", () => {
+    const bridge = fresh();
+    delete bridge.bindings.STREAM_HUB;
+    const before = parseHostedContract(JSON.stringify(bridge));
+    delete before.durableObjects.StreamHub;
+    expect(report(before, bridge).ok).toBe(true);
+    expect(report(before, bootstrap).ok).toBe(false);
+    expect(report(bridge, bootstrap).text).toContain(
+      "review add bindings STREAM_HUB",
+    );
+  });
+
+  it("requires a fresh step for new classes even while unbound", () => {
+    const added = fresh();
+    added.durableObjects.Next = { tag: "v6", storage: "sqlite" };
+    const reused = report(bootstrap, added);
+    expect(reused.ok).toBe(false);
+    expect(reused.text).toContain("fresh migration tag");
+    added.durableObjects.Next.tag = "v7";
+    added.durableObjects.Other = { tag: "v7", storage: "kv" };
+    expect(report(bootstrap, added).ok).toBe(true);
+  });
+
+  it("caps output and prints only sanitized keys, never values or annotations", () => {
+    const next = fresh();
+    for (let i = 0; i < 60; i++)
+      next.routes["POST /@team/::error::/" + i] = {
+        auth: "org",
+        action: "privateValue",
+      };
+    const { text } = report(
+      bootstrap,
+      parseHostedContract(JSON.stringify(next)),
+    );
+    expect(text).toContain("Additional changes omitted");
+    expect(text).not.toMatch(/@team|::|privateValue/);
+    expect(text.split("\n").length).toBeLessThan(45);
+  });
+});
+
+describe("reconciliation", () => {
+  const pr = { number: 937, headRefOid: sha, changedFiles: 2 };
+  const files = (
+    nodes: unknown[],
+    after: string | null = null,
+    headRefOid = sha,
+  ) => result({ pullRequest: { headRefOid, files: page(nodes, after) } });
+  const first = { path: "apps/server/src/route.ts", changeType: "MODIFIED" };
+  const changed = { path: CONTRACT_PATH, changeType: "MODIFIED" };
+
+  it("finds changed exports through both cursors, without requesting patches or unrelated blobs", async () => {
+    const get = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        result({
+          pullRequests: page([{ ...pr, number: 1, changedFiles: 1 }], "pr2"),
+        }),
+      )
+      .mockResolvedValueOnce(files([first]))
+      .mockResolvedValueOnce(result({ pullRequests: page([pr]) }))
+      .mockResolvedValueOnce(files([first], "file2"))
+      .mockResolvedValueOnce(files([changed]));
+    expect(await candidateHeads(get)).toEqual([pr]);
+    expect(
+      get.mock.calls.map(([url, options]) => {
+        expect(url).toBe(api + "/graphql");
+        const { query, variables } = JSON.parse(String(options?.body));
+        expect(query).not.toMatch(/patch|diff|content|text|url/i);
+        return variables.after;
+      }),
+    ).toEqual([null, null, "pr2", null, "file2"]);
+  });
+
+  it("refuses partial, inconsistent or moving results and checks renames", async () => {
+    const listing = () =>
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(result({ pullRequests: page([pr]) }));
+    for (const bad of [
+      files([first]),
+      files([changed], null, other),
+      files([], "next"),
+      Response.json({ errors: [{}] }),
+    ])
+      await expect(
+        candidateHeads(listing().mockResolvedValueOnce(bad)),
+      ).rejects.toThrow();
+    expect(
+      await candidateHeads(
+        listing().mockResolvedValueOnce(
+          files([{ path: "gone", changeType: "RENAMED" }]),
+        ),
+      ),
+    ).toEqual([pr]);
+  });
+
+  it("compares the head with cloud main's exact pin and fails closed on a missing route", async () => {
+    const root = fixture();
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${other}\n`);
+    const changedData = fresh();
+    delete changedData.routes["POST /api/v1/design"];
+    const base = mockGit(raw, {}, other);
+    const head = mockGit(Buffer.from(JSON.stringify(changedData)));
+    const get = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(result({ pullRequests: page([pr]) }))
+      .mockResolvedValueOnce(files([first, changed]))
+      .mockImplementationOnce(base)
+      .mockImplementationOnce(base)
+      .mockImplementation(head);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await check("--reconcile", get, root)).toBe(false);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("review remove routes POST /api/v1/design"),
+    );
+    expect(base).toHaveBeenCalledTimes(2);
+    expect(head).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps script payloads and API errors out of logs and workflow commands", async () => {
+    const root = fixture();
+    const marker = "::error::DO_NOT_PRINT";
+    const file = join(root, "postinstall");
+    const attack = `require("fs").writeFileSync("${file}", "ran")`;
+    const body = Buffer.from(
+      JSON.stringify({ ...bootstrap, [marker]: attack }),
+    );
+    vi.stubEnv("PUBLIC_SHA", sha);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--sha", mockGit(body), root)).toBe(false);
+    expect(
+      await check(
+        "--sha",
+        async () => {
+          throw new Error(marker);
+        },
+        root,
+      ),
+    ).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    expect(
+      JSON.stringify([...log.mock.calls, ...error.mock.calls]),
+    ).not.toMatch(/DO_NOT_PRINT|postinstall/);
+    vi.stubEnv("PUBLIC_SHA", "main");
+    await expect(check("--sha", mockGit(), root)).rejects.toThrow("full SHA");
+  });
+
+  it("checks a release against its previous pin even when preflight never ran", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    vi.stubEnv("BASE_PIN", LEGACY_SHA);
+    const changedData = fresh();
+    changedData.hookRefusals.pop();
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changedData));
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(join(dir, CONTRACT_PATH), raw);
+    expect(await check("--pin", get, root)).toBe(true);
+    vi.stubEnv("BASE_PIN", "");
+    await expect(check("--pin", get, root)).rejects.toThrow(
+      "previous PUBLIC_PIN",
+    );
+    expect(get).not.toHaveBeenCalled();
+  });
+});
+
+describe("trusted workflow", () => {
+  const privateRoot = existsSync(join(ROOT, "../private/PUBLIC_PIN"))
+    ? join(ROOT, "../private")
+    : ROOT;
+  const workflow = (name: string) =>
+    readFileSync(join(privateRoot, ".github/workflows", name + ".yml"), "utf8");
+
+  it("runs a locked reader from cloud main with no public checkout or executable input", () => {
+    const source = workflow("check-hosted-contract");
+    const doc = parse(source);
+    expect(Object.keys(doc.on).sort()).toEqual([
+      "schedule",
+      "workflow_dispatch",
+    ]);
+    expect(doc.on.workflow_dispatch.inputs.public_sha.required).toBe(true);
+    expect(doc.permissions).toEqual({
+      contents: "read",
+      "pull-requests": "read",
+    });
+    expect(Object.keys(doc.jobs)).toEqual(["compare"]);
+    const job = doc.jobs.compare;
+    expect(job.if).toContain("github.ref == 'refs/heads/main'");
+    expect(job.if).toContain(
+      "github.repository == 'open-artifacts-ai/open-artifacts-cloud'",
+    );
+    expect(job.steps).toHaveLength(4);
+    const [checkout, node, install, reader] = job.steps;
+    expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+    expect(checkout.with.ref).toBe("refs/heads/main");
+    expect(checkout.with.repository).toBeUndefined();
+    expect(checkout.with["persist-credentials"]).toBe(false);
+    expect(node.uses).toMatch(/^actions\/setup-node@[a-f0-9]{40}$/);
+    expect(install.run).toBe(
+      "npm ci --prefix packages/provision/contract --ignore-scripts --no-audit --no-fund",
+    );
+    expect(reader.env.PUBLIC_SHA).toBe("${{ inputs.public_sha }}");
+    expect(reader.run).toContain(
+      "node --experimental-strip-types scripts/ci/check-hosted-contract.ts",
+    );
+    expect(reader.run).not.toMatch(/\$\{\{|PUBLIC_SHA|eval|git |curl |source /);
+    expect(source).not.toMatch(/pull_request_target|secrets\.|write-all/);
+    const script = readFileSync(
+      join(ROOT, "scripts/ci/check-hosted-contract.ts"),
+      "utf8",
+    );
+    expect(script).not.toMatch(
+      /node:(child_process|vm|worker_threads)|\b(?:exec|eval|import|Function)\s*\(/,
+    );
+  });
+
+  it("keeps full release pin CI and its three-file landing boundary", () => {
+    const job = parse(workflow("ci")).jobs["overlay-pin"];
+    const step = job.steps.find((s: { run?: string }) =>
+      s.run?.endsWith("check-hosted-contract.ts --pin"),
+    );
+    expect(step.if).toBe("${{ steps.ro.outputs.pin_only != 'true' }}");
+    expect(step.env.BASE_PIN).toBe("${{ steps.synced.outputs.base_pin }}");
+    expect(step["working-directory"]).toBe("private");
+    const expected = ["PUBLIC_PIN", "SYNCED_FROM", "pnpm-lock.yaml"];
+    expect(DIRECT_FILES).toEqual(expected);
+    expect(PIN_FILES).toEqual(expected);
+    expect(
+      workflow("pin-bump")
+        .match(/for f in (PUBLIC_PIN [^;]+); do/)?.[1]
+        .split(/\s+/),
+    ).toEqual(expected);
+  });
+});

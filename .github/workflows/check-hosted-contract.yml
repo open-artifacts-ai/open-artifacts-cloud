@@ -1,0 +1,46 @@
+# Independent read-only reconciliation. Only trusted cloud main runs.
+# The proposed public SHA is input to a metadata query, never a checkout.
+name: check-hosted-contract
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      public_sha:
+        description: Exact 40-character public commit SHA
+        type: string
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  compare:
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.nvmrc
+            /PUBLIC_PIN
+            /packages/provision/contract/
+            /scripts/ci/check-hosted-contract.ts
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install only the locked cloud reader
+        run: npm ci --prefix packages/provision/contract --ignore-scripts --no-audit --no-fund
+      - name: Check public contract changes against the pin on cloud main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_SHA: ${{ inputs.public_sha }}
+        run: |
+          set -euo pipefail
+          mode=--sha
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then mode=--reconcile; fi
+          node --experimental-strip-types scripts/ci/check-hosted-contract.ts "$mode"

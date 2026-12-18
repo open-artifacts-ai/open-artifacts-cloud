@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   STAGING_TEST_DOMAIN,
   TEST_FAIL_HEALTH_PREFIX,
@@ -2135,7 +2136,7 @@ export const PROBES: readonly Probe[] = [
         .map((t) => t.name)
         .sort();
       const want = [...ADMIN_TOOL_NAMES, ...HOSTED_TOOL_NAMES].sort();
-      if (JSON.stringify(names) !== JSON.stringify(want))
+      if (!isDeepStrictEqual(names, want))
         throw new ProbeFail(
           `P45: tools/list names differ from ADMIN_TOOLS + hosted tools: missing [${want.filter((n) => !names.includes(n)).join(", ")}], unexpected [${names.filter((n) => !want.includes(n)).join(", ")}]`,
         );
@@ -2151,10 +2152,7 @@ export const PROBES: readonly Probe[] = [
         );
       const gi = await tool(run, "get_install", { id: p.id });
       const gr = await ownDetail(run, p.id);
-      if (
-        gi.isError ||
-        JSON.stringify(gi.structuredContent) !== JSON.stringify(gr.json)
-      )
+      if (gi.isError || !isDeepStrictEqual(gi.structuredContent, gr.json))
         throw new ProbeFail(
           "P45: get_install differs from GET /v1/installs/:id",
         );

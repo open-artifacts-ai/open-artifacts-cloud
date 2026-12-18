@@ -2,7 +2,22 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix, relative } from "node:path";
 import * as shared from "@oa/shared";
 import ts from "typescript";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import { R } from "../../../packages/shared/src/routes.ts";
+
+/** Only the pre-v1 pin needs the handler scanner. Missing or invalid v1
+ * data must never silently select the legacy path. */
+export function pinnedRoutes(
+  options: { all?: boolean } = {},
+  pin = pinnedContract(),
+  sources = serverSources,
+): string[] {
+  if (pin.legacy) return interactiveRoutes(sources(), options);
+  return Object.entries(pin.data.routes)
+    .filter(([, rule]) => options.all || rule.interactive)
+    .map(([route]) => route)
+    .sort();
+}
 
 /**
  * #1204/#1313: the server routes that require an interactive browser session,
