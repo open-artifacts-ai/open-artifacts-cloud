@@ -99,10 +99,15 @@ function compatibleAddition(
       // SQL and oa:verify still have to pass the ordinary full pin checks.
       return next.migrations[key] !== "unmarked";
     case "durableObjects":
-      // The introduction may ship unbound. Activating the binding and
-      // reviewing its intermediate release are separate cloud changes.
-      return !Object.values(next.bindings).some(
-        (b) => b.type === "durable_object_namespace" && b.className === key,
+      // Installs that already applied a tag never run that step again.
+      // A new step may introduce multiple classes, all still unbound.
+      return (
+        !Object.values(base.durableObjects).some(
+          (step) => step.tag === next.durableObjects[key].tag,
+        ) &&
+        !Object.values(next.bindings).some(
+          (b) => b.type === "durable_object_namespace" && b.className === key,
+        )
       );
     case "routes":
     case "tools":

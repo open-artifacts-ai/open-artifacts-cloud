@@ -236,7 +236,7 @@ describe("semantic compatibility", () => {
     c.routes["POST /api/v1/artifacts/:id/slides/edit"].runtimeFlags?.reverse();
     expect(
       report(bootstrap, parseHostedContract(JSON.stringify(c))).text,
-    ).toContain("0 change(s)");
+    ).toContain("0 changes");
   });
 
   it("#937 accepts the added bus send key with existing scope, bindings and policy", () => {
@@ -329,6 +329,17 @@ describe("semantic compatibility", () => {
     expect(report(bridge, bootstrap).text).toContain(
       "review add bindings STREAM_HUB",
     );
+  });
+
+  it("requires a fresh step for new classes even while unbound", () => {
+    const added = fresh();
+    added.durableObjects.Next = { tag: "v6", storage: "sqlite" };
+    const reused = report(bootstrap, added);
+    expect(reused.ok).toBe(false);
+    expect(reused.text).toContain("fresh migration tag");
+    added.durableObjects.Next.tag = "v7";
+    added.durableObjects.Other = { tag: "v7", storage: "kv" };
+    expect(report(bootstrap, added).ok).toBe(true);
   });
 
   it("caps output and prints only sanitized keys, never values or annotations", () => {

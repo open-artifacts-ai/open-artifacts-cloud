@@ -236,7 +236,7 @@ export function report(base: HostedContract, next: HostedContract) {
   const changes = compareContracts(base, next);
   const blocked = changes.filter((c) => c.review);
   const lines = [
-    `${changes.length} change(s), ${blocked.length} need cloud review.`,
+    `${changes.length} ${changes.length === 1 ? "change" : "changes"}. ${blocked.length} ${blocked.length === 1 ? "needs" : "need"} cloud review.`,
   ];
   // No values, unbounded logs, workflow commands or Markdown from a PR.
   for (const change of [...blocked, ...changes.filter((c) => !c.review)].slice(
@@ -252,9 +252,17 @@ export function report(base: HostedContract, next: HostedContract) {
     );
   }
   if (changes.length > 40) lines.push("  Additional changes omitted.");
+  if (blocked.some((change) => change.table === "durableObjects"))
+    lines.push(
+      "Introduce classes unbound under a fresh migration tag before activating their bindings.",
+    );
+  if (blocked.some((change) => change.table === "migrations"))
+    lines.push(
+      "Check the SQL review marker, its leading oa:verify evidence and the public migration checks.",
+    );
   if (blocked.length)
     lines.push(
-      "Land compatible support in a separate reviewed cloud PR before the public change.",
+      "Fix the export or land compatible support in a separate reviewed cloud PR before the public change.",
     );
   lines.push(
     "Keep generated files out of direct pins. Full release pin CI remains required.",
