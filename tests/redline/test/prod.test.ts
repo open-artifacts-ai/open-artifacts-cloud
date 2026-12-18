@@ -8,9 +8,11 @@ import {
   canonicalJson,
   cfClient,
   cleanPartialRelease,
+  parseTemplate,
   platformNames,
   probeR2Conditionals,
   r2S3Client,
+  sha256Hex,
   TEST_HOOKS_DEFINE,
 } from "@oa/provision";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,7 +27,6 @@ import {
   HOOK_SQL_MARKERS,
   PROD_CLEAN_CODES,
   PROD_CLEAN_CONCURRENCY,
-  PROD_CLEAN_LINE_RE,
   ProdDirty,
   prodClean,
   retryAfterMs,
@@ -47,6 +48,9 @@ const BUCKET = platformNames("prod").releases;
 const TEMPLATE = readFileSync(
   join(ROOT, "apps/server/wrangler.template.jsonc"),
 );
+const sharedClasses = JSON.parse(
+  readFileSync(join(ROOT, "apps/provisioner/shared/wrangler.jsonc"), "utf8"),
+).env.prod.durable_objects.bindings as { name: string; class_name: string }[];
 const H64 = "a".repeat(64);
 const ID = "iabcdefghijk";
 
@@ -65,6 +69,13 @@ interface World {
   healthz: Record<string, unknown>;
   secretNames: string[];
   bindings: string[];
+  dedicatedBindings?: Record<string, unknown>[];
+  appBindings?: Record<string, unknown>[];
+  dispatchBindings?: Record<string, unknown>[];
+  platformTag?: string;
+  appTag?: string;
+  split?: "shared-app" | "scheduler";
+  topologyVersion?: number;
   /** The authorization header of each /installs read. */
   inventoryAuth?: (string | undefined)[];
   /** Inventory refuses the bearer: its unknown-route plain 404 (#1016). */
@@ -100,7 +111,7 @@ function signedRecord(o: {
     env: "prod",
     migrationsSha256: H64,
     sha256: o.sha256,
-    templateSha256: H64,
+    templateSha256: sha256Hex(TEMPLATE),
     variant: o.variant ?? "release",
     version: o.version,
     welcomeSha256: H64,
@@ -235,7 +246,10 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
             "content-type": w.inventoryAnswer.type ?? "application/json",
           })
           .end(w.inventoryAnswer.body);
-      return json(res, 200, { installs: w.installs });
+      return json(res, 200, {
+        installs: w.installs,
+        topologyVersion: w.topologyVersion,
+      });
     }
     if (u.pathname === "/healthz") {
       const byHost = w.healthzByHost?.[u.searchParams.get("__host") ?? ""];
@@ -249,7 +263,9 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
     if (u.pathname === `${script}/settings`)
       return json(res, 200, {
         success: true,
-        result: { bindings: w.bindings.map((name) => ({ name })) },
+        result: {
+          bindings: w.dedicatedBindings ?? w.bindings.map((name) => ({ name })),
+        },
       });
     const sharedScript = `/client/v4/accounts/${ACCT}/workers/scripts/oa-p-shared-app`;
     if (w.sharedApp && u.pathname === `${sharedScript}/secrets`)
@@ -264,9 +280,85 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
       return json(res, 200, {
         success: true,
         result: {
-          bindings: w.sharedApp.bindings.map((name) => ({ name })),
+          bindings: w.appBindings ?? [
+            ...sharedClasses.map((b) => ({
+              ...b,
+              type: "durable_object_namespace",
+            })),
+            {
+              name: "FILES",
+              type: "r2_bucket",
+              bucket_name: "oa-p-shared-files",
+            },
+            {
+              name: "TENANT_CONFIG",
+              type: "service",
+              service: "oa-p-provisioner",
+              entrypoint: "WorkspaceWakeConfig",
+            },
+            ...w.sharedApp.bindings.map((name) => ({ name })),
+          ],
         },
       });
+    const account = `/client/v4/accounts/${ACCT}/workers/scripts/oa-p-`;
+    if (w.sharedApp && u.pathname === `${account}dispatch/settings`)
+      return json(res, 200, {
+        success: true,
+        result: {
+          bindings: w.dispatchBindings ?? [
+            {
+              name: "SHARED_APP",
+              type: "service",
+              service: "oa-p-shared-app",
+              entrypoint: "SharedGateway",
+            },
+            {
+              name: "TENANT_CONFIG",
+              type: "service",
+              service: "oa-p-provisioner",
+              entrypoint: "TenantConfigService",
+            },
+          ],
+        },
+      });
+    for (const worker of ["shared-app", "scheduler"]) {
+      const id = "bbbbbbbb-bbbb-4bbb-8bbb-000000000001";
+      const other = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+      if (w.sharedApp && u.pathname === `${account}${worker}/deployments`)
+        return json(res, 200, {
+          success: true,
+          result: {
+            deployments: [
+              {
+                created_on: "2026-12-15T10:00:00Z",
+                versions:
+                  w.split === worker
+                    ? [
+                        { version_id: id, percentage: 90 },
+                        { version_id: other, percentage: 10 },
+                      ]
+                    : [{ version_id: id, percentage: 100 }],
+              },
+              {
+                created_on: "2026-12-14T10:00:00Z",
+                versions: [{ version_id: other, percentage: 100 }],
+              },
+            ],
+          },
+        });
+      if (w.sharedApp && u.pathname === `${account}${worker}/versions/${id}`)
+        return json(res, 200, {
+          success: true,
+          result: {
+            id,
+            annotations: {
+              "workers/tag":
+                (worker === "shared-app" ? w.appTag : w.platformTag) ??
+                "v0.507.2",
+            },
+          },
+        });
+    }
     json(res, 404, {});
   });
   dispose.push(() => f.close());
@@ -921,10 +1013,10 @@ describe("prodClean (spec 2026-10-26)", () => {
 
   describe("shared-topology prod installs (served by oa-p-shared-app)", () => {
     const ID2 = "i6jsycxrzekh";
-    it("passes when dispatch script is 404, /healthz matches, and oa-p-shared-app is clean (audited once)", async () => {
+    it("#923 during rollout: legacy inventory, missing WfP scripts, positive App and tenant proof", async () => {
       const w = cleanWorld();
       w.scriptMissing = true;
-      w.sharedApp = { secretNames: ["SHARED_KEY"], bindings: ["WORKSPACE_DB"] };
+      w.sharedApp = { secretNames: ["SHARED_KEY"], bindings: [] };
       w.installs = [
         { ...w.installs[0], id: ID, appHost: "a.open-artifacts.app" },
         {
@@ -935,8 +1027,18 @@ describe("prodClean (spec 2026-10-26)", () => {
         },
       ];
       w.healthzByHost = {
-        "a.open-artifacts.app": { ok: true, installId: ID, testHooks: false },
-        "b.open-artifacts.app": { ok: true, installId: ID2, testHooks: false },
+        "a.open-artifacts.app": {
+          ok: true,
+          installId: ID,
+          version: "0.507.2",
+          testHooks: false,
+        },
+        "b.open-artifacts.app": {
+          ok: true,
+          installId: ID2,
+          version: "0.507.2",
+          testHooks: false,
+        },
       };
       expect(await check(w)).toEqual({
         level: "pass",
@@ -951,6 +1053,225 @@ describe("prodClean (spec 2026-10-26)", () => {
       );
       expect(sharedSecretReads).toHaveLength(1);
       expect(sharedSettingsReads).toHaveLength(1);
+    });
+
+    function sharedWorld() {
+      const w = cleanWorld();
+      w.topologyVersion = 1;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      w.installs = [
+        {
+          ...w.installs[0],
+          topology: "shared",
+          contentHost: "acme.open-artifacts.page",
+        },
+        {
+          ...w.installs[0],
+          topology: "shared",
+          id: ID2,
+          appHost: "b.open-artifacts.app",
+          contentHost: "b.open-artifacts.page",
+        },
+      ];
+      w.healthzByHost = {
+        "acme.open-artifacts.app": {
+          ok: true,
+          installId: ID,
+          version: "0.507.2",
+        },
+        "b.open-artifacts.app": {
+          ok: true,
+          installId: ID2,
+          version: "0.507.2",
+        },
+      };
+      return Object.assign(w, {
+        healthzByHost: w.healthzByHost,
+        sharedApp: w.sharedApp,
+      });
+    }
+    function mixedWorld() {
+      const w = sharedWorld();
+      publish(w, { version: "0.507.1" });
+      Object.assign(w.installs[0], {
+        topology: "dedicated",
+        version: "0.507.1",
+      });
+      w.healthzByHost["acme.open-artifacts.app"].version = "0.507.1";
+      w.dedicatedBindings = [
+        { name: "DB", type: "d1" },
+        { name: "INSTALL_ID", type: "plain_text", text: ID },
+        {
+          name: "APP_HOST",
+          type: "plain_text",
+          text: "acme.open-artifacts.app",
+        },
+        {
+          name: "CONTENT_HOST",
+          type: "plain_text",
+          text: "acme.open-artifacts.page",
+        },
+        ...parseTemplate(TEMPLATE.toString()).durable_objects.bindings.map(
+          (b: object) => ({ ...b, type: "durable_object_namespace" }),
+        ),
+      ];
+      return Object.assign(w, { dedicatedBindings: w.dedicatedBindings });
+    }
+    it("#923: an all-shared fleet checks the active App and route once, never a retained or absent WfP script", async () => {
+      const w = sharedWorld();
+      w.secretNames = ["TEST_HOOK_KEY"]; // retained dedicated script is not the route
+      expect(await check(w)).toMatchObject({ level: "pass", installs: 2 });
+      expect(w.seen?.filter((p) => p.includes("/namespaces/"))).toEqual([]);
+      for (const path of [
+        "dispatch/settings",
+        "shared-app/secrets",
+        "shared-app/settings",
+        "shared-app/deployments",
+        "shared-app/versions/",
+        "scheduler/deployments",
+        "scheduler/versions/",
+      ])
+        expect(
+          w.seen?.filter((p) => p.includes(`/scripts/oa-p-${path}`)),
+          path,
+        ).toHaveLength(1);
+      expect(w.urls?.filter((u) => u.endsWith("/healthz")).sort()).toEqual([
+        "https://acme.open-artifacts.app/healthz",
+        "https://b.open-artifacts.app/healthz",
+      ]);
+    });
+    it("mixed fleet permits a dedicated install behind the App on its own signed class path", async () => {
+      const w = mixedWorld();
+      expect(await check(w)).toMatchObject({ level: "pass", installs: 2 });
+      expect(w.seen?.filter((p) => p.includes("/namespaces/"))).toEqual([
+        `/client/v4/accounts/${ACCT}/workers/dispatch/namespaces/oa-prod/scripts/oa-p-${ID}/secrets`,
+        `/client/v4/accounts/${ACCT}/workers/dispatch/namespaces/oa-prod/scripts/oa-p-${ID}/settings`,
+      ]);
+    });
+    it("a serving dedicated 404 never falls back to a clean App", async () => {
+      const w = mixedWorld();
+      w.installs.pop();
+      w.scriptMissing = true;
+      await expect(check(w)).rejects.toThrow("dedicated script missing");
+      expect(w.seen?.some((p) => p.includes("shared-app"))).toBe(false);
+    });
+    it.each([
+      "missing",
+      "foreign",
+      "class",
+      "tenant",
+      "route",
+      "version",
+      "template",
+    ])("rejects a dedicated %s mismatch", async (fault) => {
+      const w = mixedWorld();
+      const bindings = w.dedicatedBindings;
+      switch (fault) {
+        case "missing":
+          bindings.pop();
+          break;
+        case "foreign":
+          bindings[4].script_name = "oa-p-foreign";
+          break;
+        case "class":
+          bindings[4].class_name = "Other";
+          break;
+        case "tenant":
+          bindings[1].text = ID2;
+          break;
+        case "route":
+          bindings[2].text = "b.open-artifacts.app";
+          break;
+        case "version":
+          w.healthzByHost["acme.open-artifacts.app"].version = "0.507.2";
+          break;
+        case "template":
+          w.objects?.set(
+            "releases/0.507.1/release/template/wrangler.template.jsonc",
+            Buffer.from(`${TEMPLATE.toString()} `),
+          );
+          break;
+      }
+      expect(await failCode(check(w))).toBe(
+        fault === "template" ? "release_dirty" : "install_dirty",
+      );
+    });
+    it.each(["shared-app", "scheduler"] as const)(
+      "rejects split traffic on %s and a partial promotion",
+      async (worker) => {
+        const w = sharedWorld();
+        w.split = worker;
+        await expect(check(w)).rejects.toThrow("split");
+        const partial = sharedWorld();
+        partial.platformTag = "v0.507.3";
+        await expect(check(partial)).rejects.toThrow(
+          "platform version differs",
+        );
+      },
+    );
+    it("rejects a missing App, a missing tag and wrong bindings even with healthy tenants", async () => {
+      const absent: World = sharedWorld();
+      absent.sharedApp = undefined;
+      await expect(check(absent)).rejects.toThrow();
+      for (const over of [
+        { appTag: "" },
+        { appBindings: [] },
+        { dispatchBindings: [] },
+      ])
+        expect(await failCode(check(Object.assign(sharedWorld(), over)))).toBe(
+          "install_dirty",
+        );
+    });
+    it.each([
+      { installId: ID },
+      { version: "0.507.1" },
+      { version: undefined },
+      { ok: false },
+      { testHooks: true },
+      { testHooks: "false" },
+    ])("checks every shared host: %j", async (over) => {
+      const w = sharedWorld();
+      Object.assign(w.healthzByHost["b.open-artifacts.app"], over);
+      expect(await failCode(check(w))).toBe("install_dirty");
+    });
+    it("requires a known mapping for every routed row once the writer has migrated", async () => {
+      for (const over of [
+        { topology: null },
+        { topology: "auto" },
+        { state: "suspended" },
+        { state: "deleted" },
+        { topology: undefined },
+        { mode: null },
+        { contentHost: "other.open-artifacts.page" },
+        { appHost: "acme.open-artifacts.app@other.test" },
+      ]) {
+        const w = sharedWorld();
+        Object.assign(w.installs[0], over);
+        expect(await failCode(check(w))).toBe("inventory_bad");
+        expect(w.seen).not.toContain("/healthz");
+      }
+      const w = cleanWorld();
+      w.topologyVersion = 1;
+      expect(await failCode(check(w))).toBe("inventory_bad");
+      const unknown = sharedWorld();
+      unknown.topologyVersion = 2;
+      expect(await failCode(check(unknown))).toBe("inventory_bad");
+    });
+    it("paused shared installs still require clean App bindings and hooks off, without a host probe", async () => {
+      const w = sharedWorld();
+      w.installs = w.installs.map((r) => ({
+        ...r,
+        mode: "paused",
+        state: "suspended",
+      }));
+      expect(await check(w)).toMatchObject({ level: "pass" });
+      expect(w.seen).not.toContain("/healthz");
+      w.sharedApp.secretNames = ["TEST_HOOK_KEY"];
+      expect(await failCode(check(w))).toBe("install_dirty");
+      w.sharedApp.secretNames = [];
+      w.installs[0].testHooks = true;
+      expect(await failCode(check(w))).toBe("install_dirty");
+      expect(w.seen).not.toContain("/healthz");
     });
 
     it("fails install_dirty if oa-p-shared-app lists a hook secret or staging-only binding", async () => {
@@ -1016,6 +1337,16 @@ describe("prodClean (spec 2026-10-26)", () => {
       noHealthz(w);
       expect(w.seen?.some((x) => x.endsWith(`oa-p-${ID}/secrets`))).toBe(true);
       expect(w.seen?.some((x) => x.endsWith(`oa-p-${ID}/settings`))).toBe(true);
+    });
+    it("preserves hostless script checks on migrated inventories, even before a shared signup reserves", async () => {
+      for (const topology of [undefined, "shared", "dedicated"]) {
+        const w = cleanWorld();
+        w.topologyVersion = 1;
+        w.installs = [{ ...hostless(), topology }];
+        w.secretNames = ["TEST_HOOK_KEY"];
+        expect(await failCode(check(w))).toBe("install_dirty");
+        noHealthz(w);
+      }
     });
     it("no script yet passes with no /healthz request", async () => {
       const w = cleanWorld();
