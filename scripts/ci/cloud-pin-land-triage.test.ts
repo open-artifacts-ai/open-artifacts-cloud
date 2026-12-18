@@ -185,6 +185,35 @@ describe("extractFailedCiJobs", () => {
 });
 
 describe("parsePinLandTriageContext", () => {
+  it("keeps the failed CI head distinct from the replacement staged on a new base", () => {
+    const context = {
+      runAttempt: 2,
+      action: "retest",
+      branch: "pin-land/v0.522.2",
+      publicTag: "v0.522.2",
+      publicSha: "a".repeat(40),
+      branchHeadSha: "b".repeat(40),
+      stagedSha: "c".repeat(40),
+      base: "d".repeat(40),
+      ciRunId: 50147291002,
+      ciRunAttempt: 1,
+      ciRunUrl:
+        "https://github.com/open-artifacts-ai/open-artifacts-cloud/actions/runs/50147291002/attempts/1",
+    };
+    expect(parsePinLandTriageContext(JSON.stringify(context))).toEqual(context);
+    expect(
+      parsePinLandTriageContext(
+        JSON.stringify({
+          runAttempt: 1,
+          action: "bogus",
+          base: "foo",
+          publicTag: "main",
+          stagedSha: "short",
+        }),
+      ),
+    ).toEqual({ runAttempt: 1 });
+  });
+
   it("parses valid triage context JSON and drops invalid fields", () => {
     expect(
       parsePinLandTriageContext(

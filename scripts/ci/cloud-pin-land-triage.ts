@@ -10,6 +10,9 @@
 // never throws, so the blocker issue is always opened or updated.
 import { reading } from "./gh-reading.ts";
 import { type Exec, gh } from "./gh-retry.ts";
+import type { PinLandTriageContext } from "./pin-bump.ts";
+
+export type { PinLandTriageContext };
 
 export const PUBLIC_REPO = "open-artifacts-ai/open-artifacts";
 export const CI_WORKFLOW = ".github/workflows/ci.yml";
@@ -45,15 +48,6 @@ export type FailedCiJob = {
   failedStep?: string;
 };
 
-export type PinLandTriageContext = {
-  runAttempt?: number;
-  branch?: string;
-  branchHeadSha?: string;
-  ciRunId?: number;
-  ciRunAttempt?: number;
-  ciRunUrl?: string;
-};
-
 export type PinLandTriage = {
   branch?: string;
   branchHeadSha?: string;
@@ -69,6 +63,8 @@ export type PinLandTriage = {
 };
 
 export type FormatTriageInput = {
+  /** Sweep found red push CI without a corresponding lander completion. */
+  liveOnly?: boolean;
   attempt: number;
   runUrl: string;
   pinLandFailedJobs: { name: string; failedStep: string }[];
@@ -159,7 +155,7 @@ export function withRunAttemptUrl(baseUrl: string, attempt?: number): string {
   return trimmed;
 }
 
-/** Parses optional JSON context recorded by the failed pin-land run. */
+/** Parses the optional context from this attempt of the lander. */
 export function parsePinLandTriageContext(
   text: string,
 ): PinLandTriageContext | undefined {
@@ -172,6 +168,24 @@ export function parsePinLandTriageContext(
   if (!raw || typeof raw !== "object") return undefined;
   const obj = raw as Record<string, unknown>;
   const runAttempt = positiveInt(obj.runAttempt);
+  const action = [
+    "landed",
+    "retest",
+    "waiting",
+    "already",
+    "dropped",
+    "failed",
+    "idle",
+  ].find((value) => obj.action === value) as PinLandTriageContext["action"];
+  const publicTag =
+    typeof obj.publicTag === "string" && TAG_RE.test(obj.publicTag)
+      ? obj.publicTag
+      : undefined;
+  const sha = (v: unknown) =>
+    typeof v === "string" && SHA_RE.test(v) ? v : undefined;
+  const publicSha = sha(obj.publicSha);
+  const stagedSha = sha(obj.stagedSha);
+  const base = sha(obj.base);
   const branch =
     typeof obj.branch === "string" && LAND_BRANCH_RE.test(obj.branch)
       ? obj.branch
@@ -197,6 +211,7 @@ export function parsePinLandTriageContext(
       ? obj.ciRunUrl.trim()
       : undefined;
   if (
+    !action &&
     runAttempt === undefined &&
     !branch &&
     !branchHeadSha &&
@@ -207,6 +222,11 @@ export function parsePinLandTriageContext(
     return undefined;
   }
   return {
+    ...(action ? { action } : {}),
+    ...(publicTag ? { publicTag } : {}),
+    ...(publicSha ? { publicSha } : {}),
+    ...(base ? { base } : {}),
+    ...(stagedSha ? { stagedSha } : {}),
     ...(runAttempt !== undefined ? { runAttempt } : {}),
     ...(branch ? { branch } : {}),
     ...(branchHeadSha ? { branchHeadSha } : {}),
@@ -431,10 +451,12 @@ export function formatPinLandTriageBody(input: FormatTriageInput): string {
     .join("\n");
 
   const t = input.triage;
-  const sections: string[] = [
-    `pin-land failed (attempt ${input.attempt}); nothing is rerun. A person picks it up.`,
-    `${stages}\nrun: ${input.runUrl}`,
-  ];
+  const sections: string[] = input.liveOnly
+    ? [`Staged push CI (attempt ${input.attempt}) · ${input.runUrl}`]
+    : [
+        `pin-land failed (attempt ${input.attempt}).`,
+        `${stages}\nrun: ${input.runUrl}`,
+      ];
 
   // 1. Pin range
   const rangeLines: string[] = ["### Pin range"];
@@ -727,7 +749,12 @@ export function collectPinLandTriage(
   if (selected) {
     triage.branch = selected.branch;
     if (selected.headSha) triage.branchHeadSha = selected.headSha;
-    triage.newPin = { tag: selected.tag };
+    triage.newPin = {
+      tag: selected.tag,
+      ...(opts.context?.publicTag === selected.tag && opts.context.publicSha
+        ? { sha: opts.context.publicSha }
+        : {}),
+    };
     try {
       const ref = selected.headSha ?? selected.branch;
       const rawNew = gh(exec, [
@@ -787,7 +814,7 @@ export function collectPinLandTriage(
           ? latestAttempt
           : (ctxRunAttempt ?? latestAttempt);
         const baseUrl =
-          opts.context?.ciRunUrl ??
+          opts.context?.ciRunUrl?.replace(/\/attempts\/\d+$/, "") ??
           (typeof latestRun?.html_url === "string" && latestRun.html_url
             ? latestRun.html_url
             : `https://github.com/${opts.repo}/actions/runs/${ctxRunId}`);

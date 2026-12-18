@@ -1,14 +1,6 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 // The release watcher: one automatic rerun of failed jobs, one issue per tag.
-import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -42,7 +34,7 @@ describe("decide", () => {
     expect(d.tag).toBe("v0.330.0");
     expect(d.title).toBe("release failed: v0.330.0");
     expect(d.body).toContain("attempt 1 failed");
-    expect(d.body).toContain("rerunning the failed jobs once");
+    expect(d.body).toContain("failed jobs are eligible for a single retry");
     expect(d.body).toContain("v0.330.0");
     expect(d.body).toContain("staging");
     expect(d.body).toContain("Deploy workers");
@@ -181,10 +173,26 @@ describe("pin-bump and pin-land runs", () => {
       "pin failed: pin-bump",
     );
   });
-  it("a later green run of the same workflow closes the issue", () => {
-    const d = decide({ ...pin, conclusion: "success", failedJobs: [] });
-    expect(d.action).toBe("close");
-    expect(d.title).toBe("pin failed: pin-land");
+  it("no green job or uploaded action authorizes a close", () => {
+    for (const action of [
+      "waiting",
+      "retest",
+      "already",
+      "landed",
+      "idle",
+    ] as const) {
+      const d = decide({
+        ...pin,
+        conclusion: "success",
+        failedJobs: [],
+        context: { action },
+      });
+      expect(d.action).toBe("none");
+      expect(d.log).toContain(action);
+    }
+    expect(
+      decide({ ...pin, workflow: "pin-bump", conclusion: "success" }).action,
+    ).toBe("none");
   });
   it("a cancelled or skipped run is left alone", () => {
     expect(decide({ ...pin, conclusion: "cancelled" }).action).toBe("none");
@@ -195,7 +203,7 @@ describe("pin-bump and pin-land runs", () => {
       ...pin,
       conclusion: "success",
       failedJobs: [],
-      ranAJob: false,
+      context: undefined,
     });
     expect(d.action).toBe("none");
   });
@@ -685,196 +693,98 @@ const allSteps = (): Step[] =>
   );
 
 describe("release-watch.yml", () => {
-  it("runs only when release, pin-bump or pin-land completes, on main of the cloud repo", () => {
-    expect(Object.keys(wf.on)).toEqual(["workflow_run"]);
-    expect(wf.on.workflow_run).toEqual({
-      workflows: ["release", "pin-bump", "pin-land"],
-      types: ["completed"],
+  it("shares one watcher across existing main events and a five-minute read-only sweep", () => {
+    expect(wf.on).toEqual({
+      workflow_run: {
+        workflows: ["release", "pin-bump", "pin-land"],
+        types: ["completed"],
+        branches: ["main"],
+      },
+      schedule: [{ cron: "*/5 * * * *" }],
     });
-    expect(wf.permissions).toEqual({});
-    for (const job of Object.values(
-      wf.jobs as Record<string, { if?: string }>,
-    )) {
-      expect(job.if ?? "").toContain("open-artifacts-ai/open-artifacts-cloud");
-    }
-    expect(String(wf.jobs.decide.if)).toContain(
-      "github.event.workflow_run.head_branch == 'main'",
-    );
-  });
-
-  it("serializes concurrency by workflow name so concurrent failures cannot create duplicate issues", () => {
     expect(wf.concurrency).toEqual({
-      group: "release-watch-${{ github.event.workflow_run.name }}",
+      group: "release-watch",
       "cancel-in-progress": false,
     });
-  });
-
-  it("reruns only failed jobs, only when the action is rerun", () => {
-    const job = wf.jobs.rerun;
-    expect(String(job.if)).toContain("== 'rerun'");
-    expect(String(wf.jobs.decide.steps[2].env.STATUS)).toContain(
-      "workflow_run.status",
-    );
-    for (const a of ["rerun", "gaveup", "pinfailed", "close"])
-      expect(String(wf.jobs.issue.if)).toContain(a);
-    expect(String(wf.jobs.issue.if)).not.toContain("!= 'none'");
-    expect(job.environment).toBe("release-app");
-    const steps = job.steps as Step[];
-    const app = steps.find((s) => s.id === "app");
-    expect(app?.uses).toMatch(/^actions\/create-github-app-token@[0-9a-f]{40}/);
-    expect(app?.with?.["permission-actions"]).toBe("write");
-    const rerun = steps.find((s) => s.run?.includes("gh run rerun"));
-    expect(rerun?.env?.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
-    expect(rerun?.run).toContain(
-      'gh run rerun "$RUN_ID" --failed --repo "$REPO"',
-    );
-    for (const s of allSteps())
-      for (const line of (s.run ?? "").split("\n"))
-        if (line.includes("gh run rerun")) expect(line).toContain("--failed");
-  });
-
-  it("writes the issue with the default token and the blocker label", () => {
-    const job = wf.jobs.issue;
-    expect(job.permissions).toEqual({ issues: "write" });
-    const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
-    expect(step?.env?.GH_TOKEN).toBe("${{ github.token }}");
-    expect(step?.run).toContain("--label blocker");
-    expect(step?.run).toContain("gh label create blocker");
-  });
-
-  it("paginates open blocker issues via slurp piped to jq (never --slurp with --jq) and delivers body via --body-file", () => {
-    const job = wf.jobs.issue;
-    const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
-    const run = step?.run ?? "";
-    expect(run).toContain("gh api --paginate --slurp");
-    expect(run).toContain("| jq -r");
-    expect(run).not.toMatch(/gh api[^\n]*--slurp[^\n]*--jq/);
-    expect(run).toContain("issues?state=open&labels=blocker&per_page=100");
-    expect(run).toContain(".pull_request == null");
-    expect(run).toContain(".title == env.TITLE");
-    expect(run).not.toMatch(/gh issue list[^\n]*--limit 100/);
-    expect(step?.env?.BODY).toBeUndefined();
-    expect(step?.env?.BODY_FILE).toBeDefined();
-    expect(run).toContain('--body-file "$BODY_FILE"');
-    expect(run).not.toContain('--body "$BODY"');
-    expect(run).not.toContain('--comment "$BODY"');
-  });
-
-  it("executes the exact issue-step shell script against a strict gh stub that rejects --slurp with --jq", () => {
-    const job = wf.jobs.issue;
-    const step = (job.steps as Step[]).find((s) => s.run?.includes("gh issue"));
-    const run = step?.run ?? "";
-    const dir = mkdtempSync(join(tmpdir(), "release-watch-shell-"));
-    try {
-      const logFile = join(dir, "gh.log");
-      const bodyFile = join(dir, "body.md");
-      writeFileSync(bodyFile, "pin-land failed body\nwith multiple lines\n");
-      const fakeGh = join(dir, "gh");
-      writeFileSync(
-        fakeGh,
-        `#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
-if [ "$1" = "api" ]; then
-  has_slurp=0
-  has_jq=0
-  for arg in "$@"; do
-    [ "$arg" = "--slurp" ] && has_slurp=1
-    [ "$arg" = "--jq" ] && has_jq=1
-  done
-  if [ "$has_slurp" -eq 1 ] && [ "$has_jq" -eq 1 ]; then
-    echo "cannot use --slurp with --jq" >&2
-    exit 1
-  fi
-  printf '%s' "$FAKE_GH_PAGES"
-  exit 0
-fi
-if [ "$1" = "label" ] && [ "$2" = "list" ]; then
-  printf 'blocker\\n'
-  exit 0
-fi
-exit 0
-`,
-      );
-      chmodSync(fakeGh, 0o755);
-
-      const pagesWithMatch = JSON.stringify([
-        [
-          {
-            number: 10,
-            title: "pin failed: pin-land",
-            pull_request: { url: "https://api.github.com/repos/o/r/pulls/10" },
-          },
-          { number: 11, title: "other issue" },
-        ],
-        [{ number: 42, title: "pin failed: pin-land" }],
-      ]);
-
-      // 1. Existing issue on page 2 -> comments via --body-file (skipping PR #10)
-      const r1 = spawnSync("bash", ["-c", run], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${dir}:${process.env.PATH ?? ""}`,
-          REPO: "o/r",
-          ACTION: "pinfailed",
-          TITLE: "pin failed: pin-land",
-          BODY_FILE: bodyFile,
-          FAKE_GH_LOG: logFile,
-          FAKE_GH_PAGES: pagesWithMatch,
-        },
-      });
-      expect(r1.status, r1.stderr).toBe(0);
-      const log1 = readFileSync(logFile, "utf8");
-      expect(log1).toContain(
-        `issue comment 42 --repo o/r --body-file ${bodyFile}`,
-      );
-
-      // 2. No matching issue -> creates via --body-file
-      writeFileSync(logFile, "");
-      const r2 = spawnSync("bash", ["-c", run], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${dir}:${process.env.PATH ?? ""}`,
-          REPO: "o/r",
-          ACTION: "pinfailed",
-          TITLE: "pin failed: pin-land",
-          BODY_FILE: bodyFile,
-          FAKE_GH_LOG: logFile,
-          FAKE_GH_PAGES: JSON.stringify([[]]),
-        },
-      });
-      expect(r2.status, r2.stderr).toBe(0);
-      const log2 = readFileSync(logFile, "utf8");
-      expect(log2).toContain(
-        `issue create --repo o/r --title pin failed: pin-land --label blocker --body-file ${bodyFile}`,
-      );
-
-      // 3. Close action -> comments via --body-file and closes issue #42
-      writeFileSync(logFile, "");
-      const r3 = spawnSync("bash", ["-c", run], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${dir}:${process.env.PATH ?? ""}`,
-          REPO: "o/r",
-          ACTION: "close",
-          TITLE: "pin failed: pin-land",
-          BODY_FILE: bodyFile,
-          FAKE_GH_LOG: logFile,
-          FAKE_GH_PAGES: pagesWithMatch,
-        },
-      });
-      expect(r3.status, r3.stderr).toBe(0);
-      const log3 = readFileSync(logFile, "utf8");
-      expect(log3).toContain(
-        `issue comment 42 --repo o/r --body-file ${bodyFile}`,
-      );
-      expect(log3).toContain("issue close 42 --repo o/r");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    expect(wf.permissions).toEqual({});
+    expect(wf.jobs.observe.permissions).toEqual({
+      actions: "read",
+      contents: "read",
+      issues: "read",
+      checks: "read",
+    });
+    for (const job of Object.values(wf.jobs) as {
+      if: string;
+      steps: Step[];
+    }[]) {
+      expect(job.if).toContain("open-artifacts-ai/open-artifacts-cloud");
+      expect(job.if).toContain("github.ref == 'refs/heads/main'");
+      expect(job.steps[0].with?.ref).toBe("${{ github.sha }}");
+      expect(job.steps[0].with?.["persist-credentials"]).toBe(false);
     }
+  });
+
+  it("leaves pin refs to the existing planner and lander under their original concurrency groups", () => {
+    for (const name of ["pin-bump", "pin-land"]) {
+      const file = readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          `../../.github/workflows/${name}.yml`,
+        ),
+        "utf8",
+      );
+      const workflow = parse(file);
+      expect(workflow.on.workflow_dispatch.inputs.recovery.required).toBe(
+        false,
+      );
+      expect(workflow["run-name"]).toContain(`${name} recovery {0}`);
+      expect(workflow.concurrency.group).toContain(`'${name}'`);
+      expect(workflow.concurrency["cancel-in-progress"]).toBe(false);
+      expect(JSON.stringify(workflow.jobs)).not.toContain("inputs.recovery");
+      if (name === "pin-land") {
+        const upload = workflow.jobs.land.steps.find((s: Step) =>
+          s.uses?.includes("upload-artifact"),
+        );
+        expect(upload.if).toContain("always()");
+        expect(upload.with.name).toBe(
+          "pin-land-triage-${{ github.run_attempt }}",
+        );
+      }
+    }
+  });
+
+  it("records the failure first without making repairs depend on notification or artifact delivery", () => {
+    const { observe, issue, repair } = wf.jobs;
+    expect(
+      observe.steps.find((s: Step) => s.uses?.includes("upload-artifact"))[
+        "continue-on-error"
+      ],
+    ).toBe(true);
+    expect(text).not.toContain("download-artifact");
+    expect(issue.needs).toBe("observe");
+    expect(repair.needs).toEqual(["observe", "issue"]);
+    expect(repair.if).toContain(
+      "!cancelled() && needs.observe.result == 'success'",
+    );
+    expect(repair.if).not.toContain("needs.issue.result");
+    for (const job of [issue, repair]) {
+      expect(job.if).toContain("needs.observe.outputs.");
+    }
+    expect(issue.permissions).toEqual({
+      ...observe.permissions,
+      issues: "write",
+    });
+    expect(issue.steps.at(-1).env.GH_TOKEN).toBe("${{ github.token }}");
+    expect(repair.permissions).toEqual(observe.permissions);
+    expect(repair.environment).toBe("release-app");
+    const app = repair.steps.find((s: Step) => s.id === "app");
+    expect(app.uses).toMatch(/^actions\/create-github-app-token@[0-9a-f]{40}/);
+    expect(app.with["permission-actions"]).toBe("write");
+    expect(app.with["permission-contents"]).toBeUndefined();
+    expect(repair.steps.at(-1).env.REPAIR_TOKEN).toBe(
+      "${{ steps.app.outputs.token }}",
+    );
+    expect(text).not.toContain("PIN_LAND_APP");
   });
 
   it("has no sleep, pins every action by sha, and keeps event fields out of run text", () => {

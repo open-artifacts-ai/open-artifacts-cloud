@@ -21,13 +21,17 @@
 //        node --experimental-strip-types scripts/ci/pin-bump.ts verify-lockfile --public <file> --merged <file> --private-paths <file>
 // `plan-direct` prints `bump=true|false`, `tag`, `sha`, `branch` for $GITHUB_OUTPUT.
 // Any API error throws, so the run is red: a bump never fails quietly.
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { reading } from "./gh-reading.ts";
-import { type Exec, type ExecResult, gh } from "./gh-retry.ts";
+import { type Exec, type ExecResult, execWithToken, gh } from "./gh-retry.ts";
 import { PIN_ONLY_STEP, pinOnlyReading } from "./pin-only-step.ts";
 import {
   BOT,
@@ -69,9 +73,23 @@ export function compareTags(a: string, b: string): number {
 
 /** The value of a `key=value` line, or throws: a pin file without it is broken. */
 export function pinField(text: string, key: "tag" | "sha"): string {
-  const m = new RegExp(`^${key}=(.*)$`, "m").exec(text);
-  if (!m) throw new Error(`no ${key}= line`);
-  return (m[1] ?? "").trim();
+  const lines = text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith(`${key}=`));
+  if (!lines.length) throw new Error(`no ${key}= line`);
+  if (lines.length !== 1) throw new Error(`duplicate ${key}= line`);
+  return lines[0].slice(key.length + 1).trim();
+}
+
+export type Pin = { tag: string; sha: string };
+
+/** Evidence for a decision must contain one complete, unambiguous pair. */
+export function pinPair(text: string): Pin {
+  const tag = pinField(text, "tag");
+  const sha = pinField(text, "sha");
+  parts(tag);
+  if (!SHA.test(sha)) throw new Error("invalid pin sha");
+  return { tag, sha };
 }
 
 /** Sets the tag= and sha= lines and keeps every other line (comments, list=). */
@@ -635,23 +653,39 @@ export function verifyMergedLockfile(o: {
   return diffs;
 }
 
-type Release = { tag_name: string; draft: boolean; prerelease: boolean };
+type Release = {
+  tag_name: string;
+  draft: boolean;
+  prerelease: boolean;
+  published_at?: string;
+};
 /** The newest stable vX.Y.Z public release, or throws. */
-export function newestRelease(exec: Exec, publicRepo: string): string {
+export function latestStable(exec: Exec, publicRepo: string): Release {
   const releases = JSON.parse(
     gh(exec, ["api", `repos/${publicRepo}/releases?per_page=30`]),
   ) as Release[];
-  const tags = releases
-    .filter((r) => !r.draft && !r.prerelease && TAG.test(r.tag_name))
-    .map((r) => r.tag_name);
-  if (tags.length === 0) throw new Error("no stable vX.Y.Z public release");
-  return tags.reduce((a, b) => (compareTags(a, b) >= 0 ? a : b));
+  const stable = releases.filter(
+    (r) => r.draft === false && r.prerelease === false && TAG.test(r.tag_name),
+  );
+  if (stable.length === 0) throw new Error("no stable vX.Y.Z public release");
+  return stable.reduce((a, b) =>
+    compareTags(a.tag_name, b.tag_name) >= 0 ? a : b,
+  );
 }
 
-function resolveSha(exec: Exec, publicRepo: string, tag: string): string {
+export function newestRelease(exec: Exec, publicRepo: string): string {
+  return latestStable(exec, publicRepo).tag_name;
+}
+
+export function resolveSha(
+  exec: Exec,
+  publicRepo: string,
+  tag: string,
+): string {
+  parts(tag);
   const sha = gh(exec, [
     "api",
-    `repos/${publicRepo}/commits/${tag}`,
+    `repos/${publicRepo}/commits/refs/tags/${tag}`,
     "-q",
     ".sha",
   ]).trim();
@@ -742,7 +776,6 @@ type GitCommit = {
 };
 
 const NOT_FAST_FORWARD = /not a fast.?forward/i;
-const ALREADY_EXISTS = /already exists/i;
 
 /**
  * POSTs a JSON body (from a file: gh api reads a nested body only that way) and
@@ -762,7 +795,7 @@ function post(exec: Exec, repo: string, path: string, body: unknown): string {
   return sha;
 }
 
-const reader = (exec: Exec, repo: string) => {
+export const reader = (exec: Exec, repo: string) => {
   const api = (path: string, extra: string[] = []) =>
     gh(exec, ["api", `repos/${repo}/${path}`, ...extra]);
   return {
@@ -820,42 +853,6 @@ function checkPinCommit(
   return files;
 }
 
-/** Points `branch` at `sha`: creates it, or moves an existing one with force. */
-function pointBranch(exec: Exec, repo: string, branch: string, sha: string) {
-  try {
-    gh(
-      exec,
-      [
-        "api",
-        "-X",
-        "POST",
-        `repos/${repo}/git/refs`,
-        "-f",
-        `ref=refs/heads/${branch}`,
-        "-f",
-        `sha=${sha}`,
-      ],
-      { write: true },
-    );
-  } catch (e) {
-    if (!ALREADY_EXISTS.test(String(e))) throw e;
-    gh(
-      exec,
-      [
-        "api",
-        "-X",
-        "PATCH",
-        `repos/${repo}/git/refs/heads/${branch}`,
-        "-f",
-        `sha=${sha}`,
-        "-F",
-        "force=true",
-      ],
-      { write: true, idempotent: true },
-    );
-  }
-}
-
 /**
  * Direct mode, step 1 (cloud #264): checks the fresh pin commit and pushes it to
  * pin-land/<tag>, where CI runs in full. Main does not move here: `land` moves
@@ -884,7 +881,24 @@ export function stage(o: {
     );
   checkPinCommit(r, o.base, o.commit, o.tag, o.sha);
   const branch = landBranchOf(o.tag);
-  pointBranch(o.exec, o.repo, branch, o.commit);
+  if (r.sha("git/ref/heads/main") !== o.base)
+    throw new Error("main moved after planning. Regenerate on the new base.");
+  // Planning requires the branch to be absent. If the lander staged a
+  // retest in the meantime, POST must fail rather than overwrite its head.
+  gh(
+    o.exec,
+    [
+      "api",
+      "-X",
+      "POST",
+      `repos/${o.repo}/git/refs`,
+      "-f",
+      `ref=refs/heads/${branch}`,
+      "-f",
+      `sha=${o.commit}`,
+    ],
+    { write: true },
+  );
   return { branch, sha: o.commit };
 }
 
@@ -940,7 +954,7 @@ export const PR_ONLY_REQUIRED_CHECKS = ["pr-title"];
 /** The step ci.yml's jobs run only on the pin-only short path (scripts/ci/pin-only.ts). */
 export { PIN_ONLY_STEP };
 
-type CiRun = {
+export type CiRun = {
   id: number;
   path: string;
   event: string;
@@ -950,13 +964,46 @@ type CiRun = {
   conclusion: string | null;
   run_attempt?: number;
   html_url?: string;
+  updated_at?: string;
 };
-type CiJob = {
+export type CiJob = {
+  id: number;
   name: string;
   status: string;
   conclusion: string | null;
-  steps?: { name: string; status?: string; conclusion: string | null }[];
+  run_id: number;
+  run_attempt: number;
+  head_sha: string;
+  steps?: { name: string; status: string; conclusion: string | null }[];
 };
+
+/** Every page must describe the exact attempt and head. A truncated page
+ * could otherwise hide a failed job or a pin-only short path. */
+export function attemptJobs(r: ReturnType<typeof reader>, run: CiRun): CiJob[] {
+  const validId = (id?: number) => Number.isSafeInteger(id) && Number(id) > 0;
+  if (!validId(run.id) || !validId(run.run_attempt))
+    throw new Error("invalid run or attempt");
+  const path = `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`;
+  const pages = JSON.parse(r.api(path, ["--paginate", "--slurp"])) as {
+    jobs: CiJob[];
+    total_count: number;
+  }[];
+  const jobs = pages.flatMap((page) => page.jobs);
+  if (
+    !pages.length ||
+    pages.some((page) => page.total_count !== jobs.length) ||
+    jobs.some(
+      (j) =>
+        !validId(j?.id) ||
+        j.run_id !== run.id ||
+        j.run_attempt !== run.run_attempt ||
+        j.head_sha !== run.head_sha,
+    ) ||
+    new Set(jobs.map((j) => j.id)).size !== jobs.length
+  )
+    throw new Error("incomplete or mismatched attempt jobs");
+  return jobs;
+}
 
 /**
  * The evidence a staged pin needs (cloud #264): the newest ci.yml run with event
@@ -964,52 +1011,61 @@ type CiJob = {
  * job named by main's required checks is in it and succeeded (skipped does not
  * count), and no job took the pin-only short path. Check names on the sha alone
  * are not enough: a pin PR's run reports them green with lint and e2e skipped.
- * Returns why to wait (no such run yet, or still running); throws when the run
- * failed or was not full (landBranch rebuilds the branch once main moves).
  */
-
-/** fullCiRun's answer: land, the branch is red (a verdict read in full), or not known yet. */
 export type CiVerdict =
   | { kind: "green" }
-  | {
-      kind: "red";
-      why: string;
-      ciRunId?: number;
-      ciRunAttempt?: number;
-      ciRunUrl?: string;
-    }
+  | { kind: "red"; why: string }
   | { kind: "unknown"; why: string };
 
 export type PinLandTriageContext = {
   runAttempt?: number;
-  branch: string;
+  action?: LandResult["action"] | "failed" | "idle";
+  branch?: string;
+  publicTag?: string;
+  publicSha?: string;
+  /** Head CI examined. A retest stages a different SHA on the new base. */
   branchHeadSha?: string;
+  stagedSha?: string;
+  base?: string;
   ciRunId?: number;
   ciRunAttempt?: number;
   ciRunUrl?: string;
 };
 
-function fullCiRun(
+/** A check on another ref (including a PR with this SHA) is never evidence. */
+export function latestPinCi(
   r: ReturnType<typeof reader>,
   branch: string,
   head: string,
-  required: string[],
-): CiVerdict {
+): CiRun | undefined {
   const wf = CI_WORKFLOW.split("/").pop();
-  // A failed read throws here, before any write.
-  const runs = r
-    .json<{ workflow_runs?: CiRun[] }>(
-      `actions/workflows/${wf}/runs?event=push&branch=${encodeURIComponent(branch)}&head_sha=${head}&per_page=100`,
-    )
-    .workflow_runs?.filter(
+  const { workflow_runs: runs } = r.json<{ workflow_runs: CiRun[] }>(
+    `actions/workflows/${wf}/runs?event=push&branch=${encodeURIComponent(branch)}&head_sha=${head}&per_page=100`,
+  );
+  if (
+    !Array.isArray(runs) ||
+    runs.some((run) => !Number.isSafeInteger(run?.id) || run.id < 1)
+  )
+    throw new Error("unreadable pin CI runs");
+  return runs
+    .filter(
       (x) =>
         x.path === CI_WORKFLOW &&
         x.event === "push" &&
         x.head_branch === branch &&
         x.head_sha === head,
     )
-    .sort((a, b) => b.id - a.id);
-  const run = runs?.[0];
+    .sort((a, b) => b.id - a.id)[0];
+}
+
+export function fullCiRun(
+  r: ReturnType<typeof reader>,
+  branch: string,
+  head: string,
+  required: string[],
+  run: CiRun | undefined,
+): CiVerdict {
+  const wf = CI_WORKFLOW.split("/").pop();
   const at = `${wf} run ${run?.id} on ${branch} at ${head}`;
   if (!run)
     return {
@@ -1023,34 +1079,15 @@ function fullCiRun(
       kind: "unknown",
       why: `${at} is ${run.status}/${run.conclusion}: not known yet, read again later`,
     };
-  const runAttempt =
-    typeof run.run_attempt === "number" &&
-    Number.isInteger(run.run_attempt) &&
-    run.run_attempt >= 1
-      ? run.run_attempt
-      : undefined;
-  const ciMeta = {
-    ciRunId: run.id,
-    ...(runAttempt !== undefined ? { ciRunAttempt: runAttempt } : {}),
-    ...(typeof run.html_url === "string" && run.html_url
-      ? { ciRunUrl: run.html_url }
-      : {}),
-  };
+  const runAttempt = run.run_attempt;
+  if (!runAttempt || !Number.isSafeInteger(runAttempt) || runAttempt < 1)
+    return { kind: "unknown", why: `${at} has no readable attempt` };
   if (rr !== "success")
     return {
       kind: "red",
       why: `${at} is ${run.conclusion}: a port may be needed (README, "Hand-porting a public fix"); ${left}`,
-      ...ciMeta,
     };
-  const jobsPath =
-    runAttempt !== undefined
-      ? `actions/runs/${run.id}/attempts/${runAttempt}/jobs?per_page=100`
-      : `actions/runs/${run.id}/jobs?filter=latest&per_page=100`;
-  const jobs = (
-    JSON.parse(r.api(jobsPath, ["--paginate", "--slurp"])) as {
-      jobs: CiJob[];
-    }[]
-  ).flatMap((pg) => pg.jobs);
+  const jobs = attemptJobs(r, run);
   for (const name of required) {
     const job = jobs.find((j) => j.name === name);
     const jr = job ? reading(job.status, job.conclusion) : "unknown";
@@ -1063,7 +1100,6 @@ function fullCiRun(
       return {
         kind: "red",
         why: `required job ${name} is ${job?.conclusion} in ${at}; ${left}`,
-        ...ciMeta,
       };
   }
   // The pin-only short path (pin-only-step.ts, the one rule): ran means not a
@@ -1078,9 +1114,47 @@ function fullCiRun(
     return {
       kind: "red",
       why: `job ${po.job} in ${at} took the pin-only short path, not a full run; ${left}`,
-      ...ciMeta,
     };
   return { kind: "green" };
+}
+
+/** Reconciliation and the lander must agree on which staged commit is trusted. */
+export function verifiedPinCommit(
+  r: ReturnType<typeof reader>,
+  branch: string,
+  head: string,
+  pin: Pin,
+  landBot?: string,
+) {
+  const hc = r.json<{
+    author: { login?: string } | null;
+    committer: { login?: string } | null;
+    parents: { sha: string }[];
+    commit: { message: string; verification?: { verified?: boolean } };
+  }>(`commits/${head}`);
+  const who = {
+    author: hc.author?.login ?? "",
+    committer: hc.committer?.login ?? "",
+    verified: hc.commit.verification?.verified === true,
+  };
+  if (!commitOk(who) && !landBotOk(who, landBot))
+    throw new Error(
+      `${branch} at ${head} is not ${BOT}'s (or the land App's) verified commit (${who.author}, ${who.committer}, verified ${who.verified}); left for a person`,
+    );
+  const parent = hc.parents.length === 1 ? hc.parents[0]?.sha : undefined;
+  if (!parent || !SHA.test(parent))
+    throw new Error(`${head} has ${hc.parents.length} parents, not one`);
+  const files = checkPinCommit(r, parent, head, pin.tag, pin.sha);
+  return { parent, files, message: hc.commit.message };
+}
+
+export function requiredPinChecks(r: ReturnType<typeof reader>): string[] {
+  const required = requiredChecks(r.api("rules/branches/main")).filter(
+    (name) => !PR_ONLY_REQUIRED_CHECKS.includes(name),
+  );
+  if (required.length === 0)
+    throw new Error("main's required checks could not be read");
+  return required;
 }
 
 /**
@@ -1115,74 +1189,94 @@ export function landBranch(o: {
   if (!m?.[1]) throw new Error(`${o.branch} is not ${LAND_PREFIX}vX.Y.Z`);
   const tag = m[1];
   const r = reader(o.read, o.repo);
+  const context: PinLandTriageContext = { branch: o.branch, publicTag: tag };
+  const record = (update: PinLandTriageContext) => {
+    Object.assign(context, update);
+    o.onTriageContext?.({ ...context });
+  };
+  record({});
   let main = r.sha("git/ref/heads/main");
   const mainPin = r.raw("PUBLIC_PIN", main);
-  const mainTag = pinField(mainPin, "tag");
+  const { tag: mainTag, sha: mainSha } = pinPair(mainPin);
+  const head = r.sha(`git/ref/heads/${o.branch}`);
+  record({ branchHeadSha: head, stagedSha: head, base: main });
+  const sha = resolveSha(o.read, o.publicRepo, tag);
+  record({ publicSha: sha });
+  const { parent, files, message } = verifiedPinCommit(
+    r,
+    o.branch,
+    head,
+    { tag, sha },
+    o.landBot,
+  );
+  record({ base: parent });
   if (compareTags(mainTag, tag) >= 0) {
+    if (mainTag === tag && mainSha !== sha)
+      throw new Error(`main has the wrong public SHA for ${tag}`);
     dropBranch(o.exec, o.repo, o.branch);
     return {
       action: "already",
       why: `main's PUBLIC_PIN is ${mainTag}, not older than ${tag}`,
     };
   }
-  const head = r.sha(`git/ref/heads/${o.branch}`);
-  o.onTriageContext?.({ branch: o.branch, branchHeadSha: head });
-  const hc = r.json<{
-    author: { login?: string } | null;
-    committer: { login?: string } | null;
-    parents: { sha: string }[];
-    commit: { message: string; verification?: { verified?: boolean } };
-  }>(`commits/${head}`);
-  const who = {
-    author: hc.author?.login ?? "",
-    committer: hc.committer?.login ?? "",
-    verified: hc.commit.verification?.verified === true,
-  };
-  if (!commitOk(who) && !landBotOk(who, o.landBot))
-    throw new Error(
-      `${o.branch} at ${head} is not ${BOT}'s (or the land App's) verified commit (${who.author}, ${who.committer}, verified ${who.verified}); left for a person`,
-    );
-  const parent = hc.parents.length === 1 ? hc.parents[0]?.sha : undefined;
-  if (!parent)
-    throw new Error(`${head} has ${hc.parents.length} parents, not one`);
-  const sha = resolveSha(o.read, o.publicRepo, tag);
-  const files = checkPinCommit(r, parent, head, tag, sha);
-
-  // A full ci.yml push run on this branch at this exact sha, every required CI job green.
-  const required = requiredChecks(r.api("rules/branches/main")).filter(
-    (name) => !PR_ONLY_REQUIRED_CHECKS.includes(name),
-  );
-  if (required.length === 0)
-    throw new Error("main's required checks could not be read");
-  // #729: a red run is not the end. While main is still the parent it throws
-  // (red, the blocker issue) and waits; once main has moved (a port merged),
-  // the branch is rebuilt on main's head below, like a green one, and CI
-  // decides again. Nothing waits for a person.
-  const ci = fullCiRun(r, o.branch, head, required);
+  const required = requiredPinChecks(r);
+  const run = latestPinCi(r, o.branch, head);
+  const ci = fullCiRun(r, o.branch, head, required, run);
   if (ci.kind === "unknown") {
     console.log(`pin-land: ${ci.why}`);
     return { action: "waiting", why: ci.why };
   }
+  // Red is a blocker on an unchanged parent. A changed parent needs a new
+  // commit and its own full push CI, regardless of the previous result.
   const red = ci.kind === "red";
-  if (red) {
-    o.onTriageContext?.({
-      branch: o.branch,
-      branchHeadSha: head,
-      ...(ci.ciRunId !== undefined ? { ciRunId: ci.ciRunId } : {}),
-      ...(ci.ciRunAttempt !== undefined
-        ? { ciRunAttempt: ci.ciRunAttempt }
-        : {}),
-      ...(ci.ciRunUrl ? { ciRunUrl: ci.ciRunUrl } : {}),
+  if (red && run) {
+    record({
+      ciRunId: run.id,
+      ciRunAttempt: run.run_attempt,
+      ciRunUrl: `https://github.com/${o.repo}/actions/runs/${run.id}${run.run_attempt ? `/attempts/${run.run_attempt}` : ""}`,
     });
   }
   if (red && main === parent) throw new Error(ci.why);
-  // The same release pipeline gate a PR bump waits on before it is armed.
+  // Neither a rebuild nor a landing may run through a closed release gate.
   const wait = gateRefusal(readGate(o.read, o.repo, mainPin));
   if (wait) return { action: "waiting", why: wait };
 
+  const stillCurrent = () => {
+    if (
+      resolveSha(o.read, o.publicRepo, tag) !== sha ||
+      r.sha(`git/ref/heads/${o.branch}`) !== head
+    )
+      return false;
+    const refs = r.json<{ ref: string }[]>(
+      `git/matching-refs/heads/${LAND_PREFIX}`,
+    );
+    if (
+      refs.some(({ ref }) => {
+        const newer =
+          /^refs\/heads\/pin-land\/(v\d{1,6}\.\d{1,6}\.\d{1,6})$/.exec(
+            ref,
+          )?.[1];
+        return newer && compareTags(newer, tag) > 0;
+      })
+    )
+      return false;
+    const latest = latestPinCi(r, o.branch, head);
+    return (
+      latest &&
+      latest.id === run?.id &&
+      latest.run_attempt === run.run_attempt &&
+      latest.status === run.status &&
+      latest.conclusion === run.conclusion
+    );
+  };
+  if (!stillCurrent())
+    return { action: "waiting", why: "staged pin or CI changed" };
+  main = r.sha("git/ref/heads/main");
   if (!red && main === parent) {
+    let refusal: unknown;
     try {
-      // force=false: GitHub refuses anything but a fast-forward.
+      // A transport failure can mean the update already happened. Reconcile
+      // the ref even on a 5xx. Never send a second PATCH on stale evidence.
       gh(
         o.exec,
         [
@@ -1195,18 +1289,34 @@ export function landBranch(o: {
           "-F",
           "force=false",
         ],
-        { write: true, idempotent: true },
+        { write: true },
       );
-      dropBranch(o.exec, o.repo, o.branch);
-      return { action: "landed", sha: head };
     } catch (e) {
-      // main moved between the read and the write: rebuild on the new main.
-      if (!NOT_FAST_FORWARD.test(String(e))) throw e;
-      main = r.sha("git/ref/heads/main");
+      refusal = e;
     }
+    main = r.sha("git/ref/heads/main");
+    if (main === head) {
+      // Cleanup is optional once the main update has been verified.
+      try {
+        if (r.sha(`git/ref/heads/${o.branch}`) === head)
+          dropBranch(o.exec, o.repo, o.branch);
+      } catch (e) {
+        console.error(
+          `pin-land: leaving ${o.branch} for cleanup: ${String(e)}`,
+        );
+      }
+      return { action: "landed", sha: head };
+    }
+    if (refusal && !NOT_FAST_FORWARD.test(String(refusal))) throw refusal;
+    if (main === parent)
+      throw new Error("could not verify main after fast-forward");
   }
+  if (main === parent || main === head)
+    return { action: "waiting", why: "main changed during verification" };
   const moved = r.json<Compare>(`compare/${parent}...${main}`);
-  const changed = moved.files ?? [];
+  if (!Array.isArray(moved.files))
+    throw new Error("unreadable diff for moved main");
+  const changed = moved.files;
   // compare lists at most 300 files: a list that long may be cut short.
   const why =
     moved.status !== "ahead" || moved.behind_by !== 0
@@ -1217,6 +1327,11 @@ export function landBranch(o: {
             .filter((f) => lockfileSensitive(f.filename))
             .map((f) => `a lockfile-sensitive change (${f.filename})`)[0];
   if (why) {
+    if (!stillCurrent() || r.sha("git/ref/heads/main") !== main)
+      return {
+        action: "waiting",
+        why: "pin, CI or main changed during replan",
+      };
     dropBranch(o.exec, o.repo, o.branch);
     throw new Error(`${why}; the next pin-bump run regenerates ${tag}`);
   }
@@ -1232,11 +1347,29 @@ export function landBranch(o: {
     })),
   });
   const next = post(o.exec, o.repo, "git/commits", {
-    message: hc.commit.message,
+    message,
     tree,
     parents: [main],
   });
-  pointBranch(o.exec, o.repo, o.branch, next);
+  if (!stillCurrent() || r.sha("git/ref/heads/main") !== main)
+    return { action: "waiting", why: "pin, CI or main changed during rebuild" };
+  // Only rebuild the existing staged branch, never recreate a vanished
+  // branch. No blind write retries if the ref response is lost.
+  gh(
+    o.exec,
+    [
+      "api",
+      "-X",
+      "PATCH",
+      `repos/${o.repo}/git/refs/heads/${o.branch}`,
+      "-f",
+      `sha=${next}`,
+      "-F",
+      "force=true",
+    ],
+    { write: true },
+  );
+  record({ base: main, stagedSha: next });
   return {
     action: "retest",
     sha: next,
@@ -1288,20 +1421,19 @@ export function land(o: {
         },
       };
     }
-    let branchCtx: PinLandTriageContext | undefined;
+    let context: PinLandTriageContext = {};
     try {
-      return {
+      const result = landBranch({
+        ...o,
         branch,
-        result: landBranch({
-          ...o,
-          branch,
-          onTriageContext: (ctx) => {
-            branchCtx = ctx;
-          },
-        }),
-      };
+        onTriageContext: (ctx) => {
+          context = ctx;
+        },
+      });
+      o.onTriageContext?.({ ...context, action: result.action });
+      return { branch, result };
     } catch (e) {
-      if (branchCtx) o.onTriageContext?.(branchCtx);
+      o.onTriageContext?.({ ...context, action: "failed" });
       return { branch, error: String(e instanceof Error ? e.message : e) };
     }
   });
@@ -1320,28 +1452,22 @@ export function staged(exec: Exec, repo: string, tag: string): boolean {
   ).some((x) => x.ref === want);
 }
 
-const execWithToken =
-  (token: string): Exec =>
-  (cmd, args) => {
-    const r = spawnSync(cmd, args, {
-      encoding: "utf8",
-      env: { ...process.env, GH_TOKEN: token },
-    });
-    return {
-      code: r.status ?? 1,
-      stdout: r.stdout ?? "",
-      stderr: r.stderr ?? "",
-    };
-  };
+/** Report the same facts on green, waiting, retest and failure paths. */
+export function landSummary(report: PinLandTriageContext): string {
+  return [
+    `## Pin lander · ${report.action}`,
+    `- Public pin \`${report.publicTag ?? "unknown"}\` at \`${report.publicSha ?? "unknown"}\``,
+    `- Staged SHA \`${report.stagedSha ?? "none"}\``,
+    `- Base \`${report.base ?? "unknown"}\``,
+    ...(report.branchHeadSha && report.branchHeadSha !== report.stagedSha
+      ? [`- Previous CI head \`${report.branchHeadSha}\``]
+      : []),
+    `- Failed CI ${report.ciRunUrl ?? "none"}`,
+    "",
+  ].join("\n");
+}
 
-const realExec: Exec = (cmd, args) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8" });
-  return {
-    code: r.status ?? 1,
-    stdout: r.stdout ?? "",
-    stderr: r.stderr ?? "",
-  };
-};
+const realExec = execWithToken();
 
 const flag = (argv: string[], name: string, fallback?: string) => {
   const i = argv.indexOf(`--${name}`);
@@ -1380,47 +1506,42 @@ function main(argv: string[]) {
     return;
   }
   if (mode === "land") {
-    const token = process.env.READ_TOKEN;
-    if (!token) throw new Error("land reads with READ_TOKEN, which is unset");
-    const triageByBranch = new Map<string, PinLandTriageContext>();
-    const results = land({
-      exec: realExec,
-      read: execWithToken(token),
-      repo: flag(argv, "repo"),
-      publicRepo: flag(argv, "public", PUBLIC_REPO),
-      landBot: process.env.LAND_BOT || undefined,
-      onTriageContext: (ctx) => {
-        if (ctx.branch) triageByBranch.set(ctx.branch, ctx);
-      },
-    });
-    for (const x of results)
-      console.error(
-        x.error
-          ? `pin-bump: ${x.branch}: ${x.error}`
-          : `pin-bump: ${x.branch}: ${x.result?.action} ${JSON.stringify(x.result)}`,
-      );
-    if (results.length === 0) console.error("pin-bump: nothing staged");
-    const failed = results.filter((x) => x.error);
-    if (failed.length > 0) {
-      const triageOut = process.env.PIN_LAND_TRIAGE_OUT;
-      const triageCtx = failed
-        .map((x) => triageByBranch.get(x.branch))
-        .find((c): c is PinLandTriageContext => c !== undefined);
-      if (triageOut && triageCtx) {
-        try {
-          const rawAttempt = Number(
-            process.env.PIN_LAND_RUN_ATTEMPT ?? process.env.GITHUB_RUN_ATTEMPT,
-          );
-          const payload: PinLandTriageContext =
-            Number.isInteger(rawAttempt) && rawAttempt >= 1
-              ? { ...triageCtx, runAttempt: rawAttempt }
-              : triageCtx;
-          writeFileSync(triageOut, JSON.stringify(payload));
-        } catch {
-          // Best-effort triage context; never mask the land error.
-        }
+    let report: PinLandTriageContext = { action: "failed" };
+    try {
+      const token = process.env.READ_TOKEN;
+      if (!token) throw new Error("land reads with READ_TOKEN, which is unset");
+      const results = land({
+        exec: realExec,
+        read: execWithToken(token),
+        repo: flag(argv, "repo"),
+        publicRepo: flag(argv, "public", PUBLIC_REPO),
+        landBot: process.env.LAND_BOT || undefined,
+        onTriageContext: (ctx) => {
+          report = ctx;
+        },
+      });
+      for (const x of results)
+        console.error(
+          x.error
+            ? `pin-bump: ${x.branch}: ${x.error}`
+            : `pin-bump: ${x.branch}: ${x.result?.action} ${JSON.stringify(x.result)}`,
+        );
+      if (!results.length) {
+        report = { action: "idle" };
+        console.error("pin-bump: nothing staged");
       }
-      throw new Error("a staged pin could not land (above)");
+      if (results.some((x) => x.error))
+        throw new Error("a staged pin could not land (above)");
+    } finally {
+      const runAttempt = Number(
+        process.env.PIN_LAND_RUN_ATTEMPT ?? process.env.GITHUB_RUN_ATTEMPT,
+      );
+      if (Number.isSafeInteger(runAttempt) && runAttempt >= 1)
+        report.runAttempt = runAttempt;
+      if (process.env.GITHUB_STEP_SUMMARY)
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY, landSummary(report));
+      if (process.env.PIN_LAND_TRIAGE_OUT)
+        writeFileSync(process.env.PIN_LAND_TRIAGE_OUT, JSON.stringify(report));
     }
     return;
   }
