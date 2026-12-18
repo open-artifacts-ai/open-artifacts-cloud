@@ -395,7 +395,6 @@ const go = (o: Opts = {}) => {
   for (const [w, why] of Object.entries(o.unknownRollback ?? {}))
     put(`unknown-rollback-${w}`, why);
   const fake = join(sb.dir, "fake");
-  write(join(fake, "apps/server/src/multitenant/index.ts"), "");
   put("shared", String(o.sharedProbe ?? 0));
   if (o.interruptApp) put(`interrupt-${o.interruptApp}`, "");
   for (const [f, body] of Object.entries(FAKE)) {
@@ -1962,6 +1961,7 @@ describe("deploy-env.sh", () => {
     const sb = sandbox({ pnpm: "exit 0", curl });
     const state = join(sb.dir, "state");
     mkdirSync(state);
+    writeFileSync(join(state, "shared"), "0");
     const fake = join(sb.dir, "fake");
     for (const [f, body] of Object.entries(FAKE)) {
       write(join(fake, f), body);
