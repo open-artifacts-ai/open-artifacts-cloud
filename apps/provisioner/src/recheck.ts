@@ -129,7 +129,7 @@ function authorizeExpiry(f: ExpiryRow, now: number) {
     if (
       !decision?.ok ||
       decision.kind !== f.phase ||
-      (f.phase === "delete" && decision.graceMs !== graceMs)
+      (decision.kind === "delete" && decision.graceMs !== graceMs)
     )
       throw refused("staging fixture contract refused transition");
   }
