@@ -581,7 +581,7 @@ Rules:
 - One token per env and job.
 - A replaced token is deleted the same day.
 - The name is the key in docs and checks. Refer to a token by its name, never by its value or a partial id.
-- The inventory page, https://artifacts.leourbina.com/a/rMUjEAVYEomA4kW7, is the source of truth. Update it on every change.
+- The inventory page, https://hq.open-artifacts.app/a/mPUnEco6pDtytDbN, is the source of truth. Update it on every change.
 
 To roll a token: the dashboard **Roll** action used above immediately invalidates the old value; use it when every copy can be updated together. For a replacement that can be verified before revoking the old token, use these steps:
 

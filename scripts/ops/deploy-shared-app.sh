@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the private App after platform promotion, before release verification.
 set -euo pipefail
-usage() { echo "usage: $0 staging|prod --probe|--prepare|--release|--dry-run|--bootstrap" >&2; exit 2; }
+usage() { echo "usage: $0 staging|prod --probe|--prepare|--release|--dry-run|--bootstrap|--verify-index" >&2; exit 2; }
 [ "$#" -eq 2 ] || usage
 env="$1"
 case "$env" in
@@ -13,10 +13,24 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 cfg=apps/provisioner/shared/wrangler.jsonc
 [ -f apps/server/src/multitenant/index.ts ] || { echo "The pinned public release lacks the shared runtime" >&2; exit 2; }
+cfg_has_ai="$(jq -r --arg env "$env" '(.env[$env].ai // null) != null' "$cfg")"
+cfg_has_vectorize="$(jq -r --arg env "$env" '(.env[$env].vectorize // [] | length) > 0' "$cfg")"
+cfg_recall_index=""
+if [ "$cfg_has_ai" = true ] || [ "$cfg_has_vectorize" = true ]; then
+  jq -e --arg env "$env" --arg idx "oa-$P-shared-recall" '
+    .env[$env].ai.binding == "AI" and
+    (.env[$env].vectorize | length == 1 and .[0].binding == "RECALL_INDEX" and .[0].index_name == $idx)
+  ' "$cfg" >/dev/null 2>&1 || { echo "Invalid recall bindings in $cfg for $env" >&2; exit 2; }
+  cfg_recall_index="oa-$P-shared-recall"
+fi
 case "$2" in
   --probe|--release|--bootstrap)
     [ "${DEPLOY_ENVIRONMENT:-}" = "hosted-$env-deploy" ] || { echo "Requires hosted-$env-deploy" >&2; exit 2; }
     [[ "${CLOUDFLARE_ACCOUNT_ID:-}" =~ ^[0-9a-f]{32}$ && "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "${CLOUDFLARE_API_TOKEN:-}" ]] || exit 2
+    ;;
+  --verify-index)
+    [ "${DEPLOY_ENVIRONMENT:-}" = "hosted-$env-deploy" ] || { echo "Requires hosted-$env-deploy" >&2; exit 2; }
+    [[ "${CLOUDFLARE_ACCOUNT_ID:-}" =~ ^[0-9a-f]{32}$ && -n "${CLOUDFLARE_API_TOKEN:-}" ]] || exit 2
     ;;
   --prepare|--dry-run) ;;
   *) exit 2 ;;
@@ -24,10 +38,7 @@ esac
 # A positive read is the bootstrap marker. Only a missing script is a clean
 # pre-bootstrap result. Any other error must stop the release.
 probe() {
-  local mode="${1:-pre}" data code recall=""
-  if [ "$mode" = post ] && [ "$env" = staging ]; then
-    recall="oa-s-shared-recall"
-  fi
+  local mode="${1:-pre}" data code
   data="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
     curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-shared-app/settings")" || return 1
   code="${data##*$'\n'}"
@@ -36,16 +47,65 @@ probe() {
     return 3
   fi
   [ "$code" = 200 ] || return 1
-  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg recall "$recall" '.success == true and
+  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg mode "$mode" --arg recall "$cfg_recall_index" '.success == true and
     (.result.bindings | any(.name=="FILES" and .bucket_name==$bucket)) and
     (.result.bindings | any(.name=="TENANT_CONFIG" and .service==$service and .entrypoint=="WorkspaceWakeConfig")) and
     (.result.bindings | any(.name=="WORKSPACE_DB" and .class_name=="WorkspaceDbDO")) and
-    ($recall == "" or (
-      (.result.bindings | any(.name=="AI" and .type=="ai")) and
-      (.result.bindings | any(.name=="RECALL_INDEX" and .type=="vectorize" and .index_name==$recall))
+    ($mode != "post" or (
+      if $recall != "" then
+        (.result.bindings | any(.name=="AI" and .type=="ai")) and
+        (.result.bindings | any(.name=="RECALL_INDEX" and .type=="vectorize" and .index_name==$recall))
+      else
+        (.result.bindings | any(.name=="AI" or .type=="ai" or .name=="RECALL_INDEX" or .type=="vectorize") | not)
+      end
     ))' <<< "${data%$'\n'*}" >/dev/null 2>&1 || return 1
 }
+verify_recall_index() {
+  [ -n "$cfg_recall_index" ] || { echo "No recall index configured in $cfg for $env" >&2; exit 2; }
+  local info_data info_code meta_data meta_code
+  info_data="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/vectorize/v2/indexes/$cfg_recall_index")" || return 1
+  info_code="${info_data##*$'\n'}"
+  [ "$info_code" = 200 ] || return 1
+  jq -e --arg idx "$cfg_recall_index" '
+    .success == true and
+    .result.name == $idx and
+    .result.config.dimensions == 256 and
+    .result.config.metric == "cosine"
+  ' <<< "${info_data%$'\n'*}" >/dev/null 2>&1 || return 1
+  meta_data="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/vectorize/v2/indexes/$cfg_recall_index/metadata_index/list")" || return 1
+  meta_code="${meta_data##*$'\n'}"
+  [ "$meta_code" = 200 ] || return 1
+  jq -e '
+    .success == true and
+    (.result.metadataIndexes | type == "array") and
+    (.result.metadataIndexes | any(.propertyName=="u" and (.indexType | ascii_downcase)=="string")) and
+    (.result.metadataIndexes | any(.propertyName=="a" and (.indexType | ascii_downcase)=="string")) and
+    (.result.metadataIndexes | any(.propertyName=="t" and (.indexType | ascii_downcase)=="number")) and
+    (.result.metadataIndexes | any(.propertyName=="s" and (.indexType | ascii_downcase)=="string")) and
+    (.result.metadataIndexes | any(.propertyName=="fa" and (.indexType | ascii_downcase)=="string")) and
+    (.result.metadataIndexes | any(.propertyName=="ga" and (.indexType | ascii_downcase)=="string")) and
+    (.result.metadataIndexes | any(.propertyName=="installId" and (.indexType | ascii_downcase)=="string"))
+  ' <<< "${meta_data%$'\n'*}" >/dev/null 2>&1 || return 1
+}
+check_recall_pin() {
+  [ -n "$cfg_recall_index" ] || return 0
+  local recall_file=apps/server/src/services/user-word-recall.ts
+  local mt_file=apps/server/src/multitenant/index.ts
+  if [ ! -f "$recall_file" ] ||
+    ! grep -Fq "SEMANTIC_RECALL_FLAG" "$recall_file" ||
+    ! grep -Fq "export async function recallEnabled(" "$recall_file" ||
+    ! grep -Fq "export const RECALL_DAILY_LIMIT" "$recall_file" ||
+    ! grep -Fq "purgeTenantRecall" "$mt_file" ||
+    ! grep -Fq "reconcileTenantRecall" "$mt_file"; then
+    echo "The pinned public release lacks hosted semantic recall guards or purge support" >&2
+    exit 2
+  fi
+}
 if [ "$2" = --probe ]; then probe; exit; fi
+if [ "$2" = --verify-index ]; then verify_recall_index; exit; fi
+check_recall_pin
 if [ "$2" != --release ]; then
   pnpm run test:prep
   pnpm --filter @oa/server build
