@@ -730,6 +730,11 @@ jobs:
       - if: ${{ steps.ro.outputs.pin_only != 'true' }}
         name: biome (error level)
         run: pnpm exec biome check --diagnostic-level=error scripts/ci scripts/ops scripts/audit .github/workflows
+      # The public hosted-contract scripts import shared's built declarations.
+      # Lint runs on a fresh runner, independent of the overlay build jobs.
+      - if: ${{ steps.ro.outputs.pin_only != 'true' }}
+        name: Build shared for the scripts typecheck
+        run: pnpm --filter @oa/shared build
       - if: ${{ steps.ro.outputs.pin_only != 'true' }}
         name: tsc (scripts/ci, scripts/ops, scripts/audit)
         run: pnpm exec tsc --noEmit -p scripts/audit/tsconfig.json

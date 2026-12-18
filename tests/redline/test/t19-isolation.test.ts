@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as shared from "@oa/shared";
 import { describe, expect, it } from "vitest";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
@@ -150,20 +151,38 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     expect(hooks).toMatch(/substr\(email, 1, 4\) = 't19-'/);
   });
 
-  it("the hook rate limit is per install and IP, and the caps reset deletes only the caller's IP's rows", () => {
-    const hooks = read("apps/server/src/test-hooks/index.ts");
-    // Prefix spelling moved to shared in v1. The limiter must still key
-    // on this install and the caller IP, even for an incorrect hook key.
-    expect(pinnedContract().data.rateLimits.testHook).toMatchObject({
+  it("the hook limit is per install and caller IP, with the anonymous fallback", () => {
+    const { data, legacy } = pinnedContract();
+    const { prefix, ...rule } = data.rateLimits.testHook;
+    expect(rule).toEqual({
       binding: "RL_HOOKS",
       fallback: "RL_ANON",
       scope: "install-ip",
       routes: ["ALL /__test/*"],
     });
-    expect(hooks).toContain("${authConfig(env).installKey}:${ip}");
-    expect(hooks).toMatch(
-      /const limiter = keyed \? \(env\.RL_HOOKS \?\? anon\) : anon;\s*if \(!\(await limiter\.limit\(\{ key \}\)\)\.success\)/,
-    );
+    expect(KEY_TABLE[prefix]).toMatchObject({
+      scope: rule.scope,
+      paced: false,
+    });
+    if (legacy) {
+      // Only v0.530.0 lacks the shared registry. Check its inline key
+      // against the frozen prefix until the first contract pin lands.
+      const hooks = read("apps/server/src/test-hooks/index.ts");
+      const inlineKey = prefix + "${authConfig(env).installKey}:${ip}";
+      expect(hooks).toContain(`const key = \`${inlineKey}\`;`);
+      expect(hooks).toMatch(
+        /const limiter = keyed \? \(env\.RL_HOOKS \?\? anon\) : anon;\s*if \(!\(await limiter\.limit\(\{ key \}\)\)\.success\)/,
+      );
+    } else {
+      // In v1 the server uses the shared registry. Its test-hooks.test.ts
+      // exercises both limiters with valid, wrong and missing credentials.
+      expect(shared).toHaveProperty("RATE_PREFIX.testHook", prefix);
+      expect(shared).toHaveProperty("RATE_LIMITS.testHook", rule);
+    }
+  });
+
+  it("the caps reset deletes only the caller's IP's rows", () => {
+    const hooks = read("apps/server/src/test-hooks/index.ts");
     expect(hooks).toMatch(/const ik = await ipKey\(env, ip\);/);
     expect(hooks).toMatch(/code:ip:\$\{ik\}`, `code:fail:\$\{ik\}`/);
     expect(hooks).toMatch(/resetCodeCaps\(env, ip\)/);
