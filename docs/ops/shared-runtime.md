@@ -103,13 +103,13 @@ Both hosted environments have completed bootstrap. A release requires a public p
 
 ## Semantic recall (cloud #744)
 
-The shared staging App (`oa-s-shared-app`) binds Workers AI (`AI`) and the shared Vectorize index `oa-s-shared-recall` (`RECALL_INDEX`, 256 dimensions, `cosine` metric). Before any vector is written, the index must hold all seven metadata indexes required by `RECALL_METADATA_INDEXES` and `tenantIndex`: `u` (string), `a` (string), `t` (number), `s` (string), `fa` (string), `ga` (string), and `installId` (string).
+Both shared Apps (`oa-s-shared-app` and `oa-p-shared-app`) bind Workers AI (`AI`) and their environment's shared Vectorize index (`oa-s-shared-recall` / `oa-p-shared-recall`, `RECALL_INDEX`, 256 dimensions, `cosine` metric). Before any vector is written, each index must hold all seven metadata indexes required by `RECALL_METADATA_INDEXES` and `tenantIndex`: `u` (string), `a` (string), `t` (number), `s` (string), `fa` (string), `ga` (string), and `installId` (string).
 
 `deploy-shared-app.sh` enforces three release guards:
 - **Pin gate (P0-1):** whenever `apps/provisioner/shared/wrangler.jsonc` configures `AI` / `RECALL_INDEX` for the target environment, `--prepare`, `--dry-run`, `--bootstrap` and `--release` refuse any public pin that lacks `SEMANTIC_RECALL_FLAG`, `recallEnabled`, `RECALL_DAILY_LIMIT` (`apps/server/src/services/user-word-recall.ts`) or `purgeTenantRecall` / `reconcileTenantRecall` (`apps/server/src/multitenant/index.ts`). Half-bound or cross-environment recall configs are rejected.
-- **Post-deploy binding read-back (P1-5):** pre-deploy `--probe` stays compatible with existing workers, while post-deploy `--release` and `--bootstrap` verify both `AI` and `RECALL_INDEX` (`oa-<env>-shared-recall`) when configured, and reject any unexpected `AI` or `RECALL_INDEX` binding when not configured (e.g. `prod`).
+- **Post-deploy binding read-back (P1-5):** pre-deploy `--probe` stays compatible with existing workers, while post-deploy `--release` and `--bootstrap` verify both `AI` and `RECALL_INDEX` (`oa-<env>-shared-recall`) when configured, and reject any unexpected `AI` or `RECALL_INDEX` binding when not configured.
 - **Index verification (P1-5):** `bash scripts/ops/deploy-shared-app.sh <env> --verify-index` verifies the live Vectorize index dimensions (`256`), metric (`cosine`), and all seven metadata indexes and types (`u`, `a`, `s`, `fa`, `ga`, `installId` as `String`; `t` as `Number`).
 
 `SharedTasks.purge(id)` fences and drains recall vectors via `purgeTenantRecall` before erasing tracked Durable Objects, R2 files, or `WorkspaceDbDO` SQL (and fails closed if `RECALL_INDEX` is bound without `purgeTenantRecall`), with `ManageInstall` spacing resumable passes while Vectorize deletions settle. `SharedTasks.reconcileRecall(id, physicalIds)` exposes bounded pre-ledger orphan reconciliation on the scheduler-only entrypoint.
 
-Creating `oa-p-shared-recall` and adding `AI` / `RECALL_INDEX` to `env.prod` requires staging verification plus explicit owner approval on an Open Artifacts Ask card.
+Rollout in production is gated per-install by the Quonfig flag `memory.semantic_recall` (default `false`); installs where the flag is off make zero AI or Vectorize calls.
