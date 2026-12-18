@@ -127,6 +127,18 @@ function compatibleAddition(
     case "tools":
     case "contentRoutes": {
       const rule = next[table][key];
+      // Public #5073. Check this before gate reuse so dropping both the
+      // interactive session and the flag cannot pass as an ordinary view.
+      if (
+        table === "routes" &&
+        key === "GET /api/v1/artifacts/:id/agent-profile"
+      )
+        return isDeepStrictEqual(rule, {
+          auth: "artifact",
+          action: "view",
+          interactive: true,
+          runtimeFlags: ["artifacts.viewer_presence"],
+        } satisfies HostedContract["routes"][string]);
       // Reusing a known scoped gate needs no duplicate cloud entry. A new
       // permission, security exemption or deny-only disposition needs review.
       return (

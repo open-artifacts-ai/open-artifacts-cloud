@@ -187,6 +187,33 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     expect(Array.isArray(cov.uncovered)).toBe(true);
   });
 
+  it("uses the hosted cookie matrix for the interactive agent profile when present", () => {
+    const route = "GET /api/v1/artifacts/:id/agent-profile";
+    const name = "artifact agent profile [session]";
+    const probes = cases.filter((c) => c.routes.includes(route));
+    if (!pinnedContract().data.routes[route]) {
+      expect(probes).toEqual([]);
+      expect(surfaceCite(name)).toBeNull();
+      return;
+    }
+
+    expect(pinnedRoutes()).toContain(route);
+    expect(ROUTE_POLICY[route]).toEqual({
+      artifact: "view",
+      runtimeFlag: "artifacts.viewer_presence",
+    });
+    expect(SURFACES.find((s) => s.name === "agent profile")).toMatchObject({
+      action: "agent.profile",
+      via: "rest",
+      routes: [route],
+    });
+    expect(probes.map((c) => c.name)).toEqual([name]);
+    expect(KEPT_SURFACES.has(name)).toBe(false);
+    expect(surfaceCite(name)).toMatchObject({
+      each: { table: "SURFACES", value: "agent profile", caller: "orgAdmin" },
+    });
+  });
+
   it("reports a route, MCP tool or content route added to public's policy tables without a probe", () => {
     const base = coverageReport(d);
     const cov = coverageReport(d, {
