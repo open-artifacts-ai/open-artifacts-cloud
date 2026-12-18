@@ -60,6 +60,7 @@ Use the repository overlay with a public release containing [open-artifacts #483
 out="$(mktemp -d)"
 pnpm run test:prep
 pnpm --filter @oa/provision build
+pnpm --filter @oa/admin build
 pnpm --filter @oa/server build
 for target in staging prod
 do
@@ -75,17 +76,26 @@ done
 
 The rehearsal sets the signup switch to `"1"` in memory for both targets. It runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume and scoped purge with stale settings. A third workspace cuts sessions before its first App request. The migration fixture moves a dedicated workspace to shared and back, verifies snapshots and R2 metadata, writes on shared and checks routed health and MCP authentication with the original PAT and machine token after both moves. Local adapters stand in for remote D1 REST, S3, script upload and the pending public DO snapshot methods. The proof uses real tracked DO storage and checks erasure after promotion. Repeat against the companion release before merging. This cannot measure Cloudflare propagation.
 
+## Release checks and recovery
+
+Both hosted environments have completed bootstrap. A release requires a public pin with the shared entrypoint and a positive settings read for the existing App. A 404, including Cloudflare error 10007, stops the release. Preserve the bindings and investigate the missing Worker. Only the separate bootstrap workflows can create it.
+
+1. Roll out the compatible inventory reader first. It accepts a wholly legacy listing during the transition. A listing marked `topologyVersion: 1` or containing topology data requires a known topology for each install with hosts. The writer validates both HOSTS keys against the current install. A retained dedicated script cannot prove shared routing.
+2. Before changing triggers, deploy the compatible verifier to staging provisioning and both inventory Workers using the previous `workflow_dispatch` trigger. Keep that trigger available. To rehearse without any release writes, dispatch `release.yml` on main with `rehearse_caller=true` and `drill=true`. The real red-line job identity reads staging `/v1/me` and `/health`. Repeat with `rehearse_caller=true` and `drill=false` to include production inventory's read-only `/health`. A 401, a plain 404 or a reader that has yet to advertise the candidate event blocks cutover. A legacy reader can prove only the signed event it actually accepted.
+3. Check `worker-versions.txt` in the environment's release artifact. Compare `scheduler`, the platform target, with `shared-app` and each other Worker. The release marks the fleet verified and wakes it only after every Worker reports one version serving 100% on the target tag.
+4. If the scheduler and App differ, repair forward at the same approved tag. Keep the fleet unverified until the read-back passes. Preserve production data and Durable Objects. Production refuses an older scheduler or App target, a missing migration path and an automatic rollback across migration tags. A shared canary can verify an entirely shared fleet. A mixed fleet still needs a dedicated canary for dedicated upgrades.
+
 ## Staging release
 
-1. Use a tagged cloud overlay whose public pin contains the shared entrypoint. The normal first platform release applies 0023 and installs the private service entrypoints. Before the App exists the deploy wrapper omits the new bindings and switch. It stops on an ambiguous settings read. An older public pin stays on dedicated routing.
-2. The release owner confirms that the staging-only R2 bucket `oa-s-shared-files` exists and the staging provisioner has its existing opt-out root. In the hosted staging deploy environment, run `bash scripts/ops/deploy-shared-app.sh staging --bootstrap` once. The wrapper checks the release version, deploys the private App and verifies the bucket, DB and wake bindings.
+1. Use a tagged cloud overlay with migration 0023 and the private service entrypoints.
+2. Confirm that the staging-only R2 bucket `oa-s-shared-files` exists and the staging provisioner has its existing opt-out root. The one-time staging bootstrap uses `hosted-staging-shared-app-bootstrap.yml`.
 3. Run the normal staging platform release. It probes the App, prepares its bundle, enables the private bindings, and deploys the App once after platform promotion. The platform tag check verifies one App version serving 100% before the release is marked verified. The MCP gateway has its own staging release and uses these same entrypoints.
 4. Create two standard test workspaces. Record R4-to-ready and first usable page times separately, including any KV propagation delay. Verify both tenant IDs via health, sign in, check MCP and billing, then suspend and resume one while the other stays available. Confirm that a dedicated test install still uses its own script. Compare the next single App deployment to both tenant health versions. Targets are under one second for signup and ten seconds for the upgrade. Record actual remote measurements before reporting these targets met.
 5. For rollback, stop new shared admissions by setting the staging signup switch to `0` in the release config. Keep every service binding and the existing shared records. Roll back the App to a compatible, previously verified release through the staging release owner. Never rewrite a shared ID as a bare ID, remove a migration or fall back to another tenant's script on a lookup failure.
 
 ## Production bootstrap
 
-1. Release the platform with shared admissions off. Both preflight and release probe `oa-p-shared-app`. A 404 with Cloudflare error 10007 returns exit 3. The platform then omits shared services, the signup switch and the provisioner's shared KV bindings. Other probe failures stop the release. Preflight only reads.
+1. This one-time procedure is separate from regular releases. Start with shared admissions off and the private service entrypoints in place. Never use bootstrap to recover a missing Worker during a release.
 2. Obtain explicit owner approval on an Open Artifacts Ask card for the production bootstrap. Confirm the private `oa-p-shared-files` bucket exists, migration 0023 is applied and `oa-p-provisioner` exports `WorkspaceWakeConfig`. Include any required resource or secret setup in the approval.
 3. Dispatch `hosted-prod-shared-app-bootstrap.yml` from `main` with the approved stable tag and confirmation `bootstrap prod shared-app`. The gate requires green staging red-line and CI for that tag. Only the exact-tag job uses `hosted-prod-deploy`. It checks token identity and verifies the deployed App's bucket, wake service and workspace database.
 4. Run the approved platform release. A positive probe enables the private bindings and the provisioner's sealing root. Preserve the root across releases. The provisioner calls `SharedControl` on `oa-p-scheduler`, which checks lifecycle state and passes broker gates to `SharedTasks` on the App. Confirm the App serves the release tag at 100%, the separately released MCP gateway has the production bindings and `SHARED_NEW_SIGNUPS` is still `"0"`.

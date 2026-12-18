@@ -34,7 +34,7 @@ const STATUS_CHECK_FN = /\b(success|failure|cancelled|always)\s*\(\s*\)/;
 type JobResult = "success" | "failure" | "cancelled" | "skipped";
 type EvalCtx = {
   cancelled?: boolean;
-  inputs?: { drill?: boolean; fail_at?: string };
+  inputs?: { drill?: boolean; fail_at?: string; rehearse_caller?: boolean };
   results: Record<string, JobResult>;
 };
 
@@ -93,6 +93,8 @@ function evalJobIf(w: Any, jobName: string, ctx: EvalCtx): boolean {
     if (t === "true") return true;
     if (t === "false") return false;
     if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1);
+    if (t === "inputs.rehearse_caller")
+      return Boolean(ctx.inputs?.rehearse_caller);
     if (t === "inputs.drill") return Boolean(ctx.inputs?.drill);
     if (t === "inputs.fail_at") return ctx.inputs?.fail_at ?? "";
     const m = /^needs\.([A-Za-z0-9_-]+)\.result$/.exec(t);
@@ -345,7 +347,42 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     expect(Object.keys(on.workflow_dispatch.inputs).sort()).toEqual([
       "drill",
       "fail_at",
+      "rehearse_caller",
     ]);
+  });
+
+  it("gates the first write on the actual red-line job and keeps the previous trigger harmless for rehearsal", () => {
+    const w = wf();
+    const caller = w.jobs.caller;
+    expect(caller.uses).toBe(w.jobs.redline.uses);
+    expect(caller.secrets).toBeUndefined();
+    expect(caller.with).toEqual({
+      tag: "caller-check",
+      caller_only: true,
+      planned_event:
+        "${{ inputs.rehearse_caller && 'push' || github.event_name }}",
+      prod_inventory: "${{ !inputs.drill }}",
+    });
+    expect(w["run-name"]).toContain(
+      "inputs.rehearse_caller && 'release (caller check)'",
+    );
+    expect(w.on.workflow_dispatch.inputs.rehearse_caller.default).toBe(false);
+    expect(needsOf(w.jobs.build)).toEqual(["caller"]);
+    for (const result of [
+      "failure",
+      "skipped",
+      "cancelled",
+      "success",
+    ] as const) {
+      const results = { caller: result };
+      expect(evalJobIf(w, "build", { results })).toBe(result === "success");
+      expect(
+        evalJobIf(w, "build", { results, inputs: { rehearse_caller: true } }),
+      ).toBe(false);
+    }
+    for (const [name] of jobsOf(w))
+      if (name !== "caller" && name !== "build")
+        expect(ancestorsOf(w, name), name).toContain("build");
   });
 
   it("has the five stages, and prod needs redline and prod-preflight", () => {

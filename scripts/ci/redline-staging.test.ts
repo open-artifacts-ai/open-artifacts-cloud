@@ -83,7 +83,12 @@ describe("redline-staging.yml", () => {
     });
     expect(w.on.workflow_dispatch.inputs.tag.required).toBe(true);
     expect(w.permissions).toEqual({ contents: "read" });
-    expect(Object.keys(w.jobs)).toEqual(["platform-tags", "t19", "redline"]);
+    expect(Object.keys(w.jobs)).toEqual([
+      "caller",
+      "platform-tags",
+      "t19",
+      "redline",
+    ]);
     expect(job.environment).toBe("redline-staging");
     // `actions: read` is for the t19 hand-off (this run's artifacts and jobs).
     expect(job.permissions).toEqual({
@@ -93,9 +98,33 @@ describe("redline-staging.yml", () => {
     });
     expect(job["timeout-minutes"]).toBe(150);
     expect(w.concurrency).toEqual({
-      group: "redline",
+      group:
+        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}",
       "cancel-in-progress": false,
     });
+  });
+
+  it("caller mode cannot start any fixture, deployment or staging test", () => {
+    const caller = w.jobs.caller;
+    expect(caller.if).toBe("${{ inputs.caller_only }}");
+    expect(w.jobs["platform-tags"].if).toBe("${{ !inputs.caller_only }}");
+    expect(caller.environment).toBe("redline-staging");
+    expect(caller.permissions).toEqual({
+      contents: "read",
+      "id-token": "write",
+    });
+    expect(JSON.stringify(caller)).not.toContain("secrets.");
+    expect(caller.steps[0].env.CALLER).toBe("${{ github.workflow_ref }}");
+    expect(caller.steps[0].run).toContain("release.yml@refs/heads/main");
+    expect(caller.steps[1].with.ref).toBe("${{ github.sha }}");
+    expect(caller.steps[1].with["persist-credentials"]).toBe(false);
+    const step = caller.steps.at(-1);
+    expect(step.env.REDLINE_PROD_INVENTORY_URL).toBe(
+      "${{ inputs.prod_inventory && vars.REDLINE_PROD_INVENTORY_URL || '' }}",
+    );
+    expect(step.run).toBe(
+      "node --experimental-strip-types scripts/ci/cloud-release-caller.ts",
+    );
   });
 
   it("refuses to start on a stale Worker: platform-tags (main's script, the staging deploy token) runs first (#1040)", () => {
@@ -2540,7 +2569,8 @@ describe("t19 gate tier", () => {
     // `redline` concurrency group with a gate run, so they never overlap.
     expect(nightly.jobs.report).toBeDefined();
     expect(w.concurrency).toEqual({
-      group: "redline",
+      group:
+        "${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}",
       "cancel-in-progress": false,
     });
   });

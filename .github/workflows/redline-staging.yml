@@ -78,6 +78,14 @@ on:
       tag:
         type: string
         required: true
+      # release.yml checks the deployed readers before the build. Only
+      # the release caller can prove that identity.
+      caller_only:
+        type: boolean
+        default: false
+      planned_event:
+        type: string
+        default: ""
       # t19-dry-run.yml only; both empty (the default) means the tag's own specs.
       t19_public_branch:
         type: string
@@ -123,15 +131,49 @@ permissions:
   contents: read
 
 concurrency:
-  group: redline
+  group: ${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}
   cancel-in-progress: false
 
 jobs:
+  caller:
+    if: ${{ inputs.caller_only }}
+    runs-on: ubuntu-latest
+    environment: redline-staging
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 5
+    steps:
+      - name: Require the release workflow on main
+        env:
+          CALLER: ${{ github.workflow_ref }}
+        run: test "$CALLER" = open-artifacts-ai/open-artifacts-cloud/.github/workflows/release.yml@refs/heads/main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/ci/cloud-release-caller.ts
+            packages/gh-oidc/src/index.ts
+            .nvmrc
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Check the release caller against deployed OIDC policy
+        env:
+          PLANNED_EVENT: ${{ inputs.planned_event }}
+          PROD_INVENTORY: ${{ inputs.prod_inventory }}
+          REDLINE_STG_INVENTORY_URL: ${{ vars.REDLINE_STG_INVENTORY_URL }}
+          REDLINE_PROD_INVENTORY_URL: ${{ inputs.prod_inventory && vars.REDLINE_PROD_INVENTORY_URL || '' }}
+        run: node --experimental-strip-types scripts/ci/cloud-release-caller.ts
+
   # One version everywhere (#1040): the red-line suite refuses to start unless
   # every staging platform Worker runs the tag (its "workers/tag" annotation,
   # scripts/ci/platform-tags.sh). Read-only, with main's script and constants
   # and the staging deploy Environment's token; no other job sees it.
   platform-tags:
+    if: ${{ !inputs.caller_only }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:

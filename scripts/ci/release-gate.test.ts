@@ -243,13 +243,27 @@ describe("readGate", () => {
     expect(gateRefusal(gate)).toMatch(/candidate open: release.yml/);
   });
 
+  it("ignores a read-only caller rehearsal, including one that failed", () => {
+    const { exec } = fake({
+      completed: {
+        "release.yml": {
+          title: "release (caller check)",
+          event: "workflow_dispatch",
+          conclusion: "failure",
+          attempt: 1,
+        },
+      },
+    });
+    expect(readGate(exec, "o/r", PIN).newest).toBeNull();
+  });
+
   it("reads the newest completed release run on main, and nothing else: no job reads, no paging", () => {
     const { exec, calls } = fake();
     expect(readGate(exec, "o/r", PIN).newest).toBeNull();
     const done = calls.filter((c) => c.includes("status=completed"));
     expect(done).toHaveLength(1);
     expect(done[0]).toMatch(
-      /workflows\/release\.yml\/runs\?status=completed&branch=main&per_page=1 /,
+      /workflows\/release\.yml\/runs\?status=completed&branch=main&per_page=30 /,
     );
     expect(calls.some((c) => c.includes("/jobs"))).toBe(false);
     expect(calls.some((c) => c.includes("page=2"))).toBe(false);
