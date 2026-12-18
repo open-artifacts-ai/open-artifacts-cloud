@@ -640,6 +640,7 @@ describe("incident replays", () => {
   it("reports failed push CI without inventing a failed lander when the event is missing", () => {
     const { api, issues, watch, sync } = world();
     watch.event = undefined;
+    api.problem = "Upload issue body";
     api.failAnnotations = true;
     const out = inspect(watch);
     expect(out.repair).toBeUndefined();
@@ -648,7 +649,7 @@ describe("incident replays", () => {
     for (const field of [
       "Inconclusive",
       "HTTP 403",
-      "test (private packages)",
+      "Upload issue body",
       "/49961457445/attempts/1",
       "Staged push CI",
       first.sha,
@@ -909,6 +910,19 @@ describe("bounded repair", () => {
 const lostRunner = "The hosted runner lost communication with the server.";
 const busyServer =
   "The server is busy.\nRequestId:4fe8da85-d01e-0037-2963-8b6572000000\nTime:2026-12-14T00:41:06.1768108Z";
+// 48979659612 failed the job, cancelled the active step and left GitHub's
+// final "Complete job" step permanently in progress after losing its runner.
+function interruptedJob(ci: Run) {
+  const interrupted = job(ci, "lint", "Set up Node");
+  interrupted.steps[0].conclusion = "cancelled";
+  interrupted.steps.push({
+    name: "Complete job",
+    status: "in_progress",
+    conclusion: null,
+  });
+  return interrupted;
+}
+
 describe("exact push CI retry", () => {
   it.each([
     ["cancelled", []],
@@ -921,6 +935,11 @@ describe("exact push CI retry", () => {
       watch.event = undefined;
       api.ci.conclusion = conclusion;
       api.annotations = messages;
+      if (messages[0] === lostRunner) {
+        api.jobs = [interruptedJob(api.ci)];
+      } else if (messages[0] === busyServer) {
+        api.jobs = [job(api.ci, "archive", "Upload issue body")];
+      }
       const out = inspect(watch);
       expect(out.repair?.kind).toBe("ci");
       const key = repairKey(out);
@@ -938,6 +957,7 @@ describe("exact push CI retry", () => {
 
   it.each([
     ["rate-key contract", ["KEY_TABLE does not cover bus-send:ip:"]],
+    ["contract with a separate service error", [busyServer]],
     ["authorization", ["Resource not accessible by integration (HTTP 403)"]],
     ["mixed causes", [lostRunner, "HTTP 401"]],
     [
@@ -953,6 +973,58 @@ describe("exact push CI retry", () => {
     expect(inspect(watch).repair).toBeUndefined();
     expect(writes).toEqual([]);
   });
+
+  it.each([
+    [busyServer, "Resource not accessible by integration (HTTP 403)"],
+    [busyServer.replace(/RequestId:.+/, "RequestId:bad")],
+    [lostRunner],
+  ])(
+    "holds a transfer with conflicting or incomplete evidence (%#)",
+    (...messages) => {
+      const { api, watch } = world();
+      api.jobs = [job(api.ci, "archive", "Upload issue body")];
+      api.annotations = messages;
+      expect(inspect(watch).repair).toBeUndefined();
+    },
+  );
+
+  it("holds a cancellation with an unreadable step until the result is known", () => {
+    const { api, watch } = world();
+    api.ci.conclusion = "cancelled";
+    const interrupted = job(api.ci, "lint", "Check");
+    interrupted.steps[0].status = "pending";
+    interrupted.steps[0].conclusion = null;
+    api.jobs = [interrupted];
+    expect(inspect(watch).repair).toBeUndefined();
+  });
+
+  it("only accepts GitHub's incomplete finalizer with a proven runner disconnect", () => {
+    const { api, watch } = world();
+    const interrupted = interruptedJob(api.ci);
+    api.jobs = [interrupted];
+    expect(inspect(watch).repair).toBeUndefined();
+    api.annotations = [busyServer];
+    expect(inspect(watch).repair).toBeUndefined();
+    api.annotations = [lostRunner];
+    interrupted.steps[2].name = "Check permissions";
+    expect(inspect(watch).repair).toBeUndefined();
+  });
+
+  it.each([lostRunner, busyServer])(
+    "never lets an infrastructure annotation hide a separate failed test (%#)",
+    (message) => {
+      const { api, watch } = world();
+      const mixed = job(api.ci, "lint", "Check contract");
+      mixed.steps.push({
+        name: "Upload report",
+        status: "completed",
+        conclusion: message === lostRunner ? "cancelled" : "failure",
+      });
+      api.jobs = [mixed];
+      api.annotations = [message];
+      expect(inspect(watch).repair).toBeUndefined();
+    },
+  );
 
   it("does not mistake cancellation mixed with assertions, an older attempt or a different SHA for retryable CI", () => {
     const { api, watch, writes, apply } = world();

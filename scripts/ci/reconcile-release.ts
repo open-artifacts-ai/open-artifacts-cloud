@@ -180,19 +180,40 @@ function collectRun(o: Watch, run: Run) {
 // Runner loss: 48979659612. Artifact service busy: 49186596026.
 export function retryableCi(o: Watch, run: CiRun, jobs: Job[]): boolean {
   if (run.run_attempt !== 1 || run.status !== "completed") return false;
-  if (jobs.some((j) => reading(j.status, j.conclusion) === "unknown"))
-    return false;
+  for (const j of jobs) {
+    if (reading(j.status, j.conclusion) === "unknown") return false;
+    const steps = j.steps ?? [];
+    for (const s of steps) {
+      const step = reading(s.status, s.conclusion);
+      if (step === "unknown") {
+        // Run 48979659612 lost the runner during a step. Only GitHub's
+        // finalizer was left running. Still require the exact disconnect
+        // annotation below, with no separate failed step.
+        if (
+          j.conclusion !== "failure" ||
+          s !== steps.at(-1) ||
+          s.name !== "Complete job" ||
+          s.status !== "in_progress" ||
+          s.conclusion !== null ||
+          !steps.some((x) => x.conclusion === "cancelled") ||
+          steps.some((x) => x.conclusion === "failure")
+        )
+          return false;
+      }
+      if (
+        step === "failed" &&
+        s.conclusion !== "cancelled" &&
+        (s.conclusion !== "failure" || j.conclusion !== "failure")
+      )
+        return false;
+    }
+  }
   if (run.conclusion === "cancelled")
     return jobs.every(
       (j) =>
-        (j.conclusion === "cancelled" ||
-          j.conclusion === "success" ||
-          j.conclusion === "skipped") &&
-        !j.steps?.some(
-          (s) =>
-            s.conclusion !== "cancelled" &&
-            reading(s.status, s.conclusion) === "failed",
-        ),
+        j.conclusion === "cancelled" ||
+        j.conclusion === "success" ||
+        j.conclusion === "skipped",
     );
   if (run.conclusion !== "failure") return false;
   const failed = jobs.filter(
@@ -215,6 +236,17 @@ export function retryableCi(o: Watch, run: CiRun, jobs: Job[]): boolean {
     causes.length > 0 &&
     causes.every((job) => {
       if (job.conclusion !== "failure") return false;
+      // Check annotations describe a job, not necessarily every failed step.
+      // A runner disconnect can interrupt work but never explains a prior
+      // assertion. A busy artifact server can explain one transfer only.
+      const failures =
+        job.steps?.filter((s) => s.conclusion === "failure") ?? [];
+      const transfer =
+        failures.length === 1 &&
+        /^(?:upload\b|download\b|run actions\/(?:upload|download)-artifact@)/i.test(
+          failures[0].name,
+        );
+      if (failures.length && !transfer) return false;
       const annotations = JSON.parse(
         gh(o.read, [
           "api",
@@ -231,12 +263,13 @@ export function retryableCi(o: Watch, run: CiRun, jobs: Job[]): boolean {
         errors.every(
           (a) =>
             a.path === ".github" &&
-            (/^The hosted runner lost communication with the server\.(?: Anything in your workflow that terminates the runner process, starves it for CPU\/Memory, or blocks its network access can cause this error\.)?$/.test(
-              a.message.trim(),
-            ) ||
-              /^The server is busy\.\s+RequestId:[\da-f-]+\s+Time:[\dT:.Z-]+$/i.test(
-                a.message.trim(),
-              )),
+            (failures.length === 0
+              ? /^The hosted runner lost communication with the server\.(?: Anything in your workflow that terminates the runner process, starves it for CPU\/Memory, or blocks its network access can cause this error\.)?$/.test(
+                  a.message.trim(),
+                )
+              : /^The server is busy\.\s+RequestId:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\s+Time:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/i.test(
+                  a.message.trim(),
+                )),
         )
       );
     })
