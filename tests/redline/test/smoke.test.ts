@@ -1,8 +1,15 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TEST_PURGE_PREFIX } from "@oa/shared";
+import {
+  TEST_HOOKS,
+  TEST_PURGE_PREFIX,
+  TEST_RUN_HEADER,
+  TEST_RUN_TAG,
+  TestPeoplePurgeInputSchema,
+} from "@oa/shared";
 import { describe, expect, it, vi } from "vitest";
+import { purgeSmokePeople } from "../smoke/purge-people.ts";
 import { InfraError } from "../src/fetch-timeout.ts";
 import type { Run } from "../src/provisioning.ts";
 import {
@@ -13,6 +20,7 @@ import {
   googleProblems,
   healthProblems,
   heldOtp,
+  hookSession,
   OTP_HOLD_MS,
   PURGE_DONE,
   PURGE_LOG,
@@ -78,6 +86,7 @@ describe("the smoke's cases", () => {
     for (const f of [
       "src/smoke.ts",
       "smoke/fresh.test.ts",
+      "smoke/purge-people.ts",
       "smoke/standing.test.ts",
       "smoke/setup.ts",
     ]) {
@@ -411,13 +420,62 @@ describe("googleProblems", () => {
 describe("the smoke's people", () => {
   it("live under a t19- prefix the people-purge hook accepts, apart from T19's own runs", () => {
     const prefix = smokePeoplePrefix("45795302019-1");
-    expect(prefix).toBe("t19-s45795302019-1-");
+    expect(prefix).toMatch(/^t19-s[a-f0-9]{32}-$/);
     expect(TEST_PURGE_PREFIX.test(prefix)).toBe(true);
     const e = freshEmail("45795302019-1", "code", "test.example");
     expect(e.startsWith(prefix)).toBe(true);
-    expect(e).toMatch(/^t19-s45795302019-1-code-[0-9a-f]{6}@test\.example$/);
+    expect(e.slice(prefix.length)).toMatch(/^code-[0-9a-f]{6}@test\.example$/);
     // T19's own run ids are hex: an `s` never starts one.
     expect(/^t19-[0-9a-f]{6}-/.test(prefix)).toBe(false);
+    expect(smokePeoplePrefix("12-3")).not.toBe(smokePeoplePrefix("1-23"));
+    expect(smokePeoplePrefix("45795302019-2")).not.toBe(prefix);
+  });
+
+  it("tags only cleanup, keeping the same prefix and cutoff across batches", async () => {
+    const app = "https://smoke.invalid";
+    const id = "45795302019-1";
+    const prefix = smokePeoplePrefix(id);
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ cookie: "fake" }))
+      .mockResolvedValueOnce(
+        Response.json({
+          erased: 0,
+          failed: 0,
+          left: 1,
+          cursor: { artifacts: 1, removed: false },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ erased: 1, failed: 0, left: 0 }));
+    vi.stubGlobal("fetch", send);
+    try {
+      await hookSession(
+        app,
+        "key",
+        freshEmail(id, "me", "test.example"),
+        "member",
+      );
+      await purgeSmokePeople(app, "key", id);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const [session, ...batches] = send.mock.calls;
+    expect(new Headers(session?.[1]?.headers).has(TEST_RUN_HEADER)).toBe(false);
+    expect(batches).toHaveLength(2);
+    for (const [url, init] of batches) {
+      expect(url).toBe(`${app}${TEST_HOOKS.peoplePurge}`);
+      expect(init?.method).toBe("POST");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer key");
+      const tag = headers.get(TEST_RUN_HEADER);
+      expect(tag).toMatch(TEST_RUN_TAG);
+      expect(`${tag}-`).toBe(prefix);
+      const body = TestPeoplePurgeInputSchema.parse(
+        JSON.parse(String(init?.body)),
+      );
+      expect(body.prefix).toBe(prefix);
+      expect(init?.body).toBe(batches[0]?.[1]?.body);
+    }
   });
 });
 
