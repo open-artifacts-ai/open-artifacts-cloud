@@ -26,7 +26,7 @@ import {
   type Run,
   removeInstall,
 } from "./provisioning.ts";
-import { liveRun, rawTargets } from "./provisioning-live.ts";
+import { liveRun, rawTargets, waitHookKey } from "./provisioning-live.ts";
 import { newRecipient, openSealed, parseCreds } from "./seal.ts";
 import { secretFileName } from "./targets.ts";
 import { rawRequest } from "./ws.ts";
@@ -864,8 +864,7 @@ export interface FreshCreds {
 /**
  * R26 on the fresh install: its admin PAT and hook key, sealed to this run,
  * masked and written to secretsDir (so the report scans cover them), then
- * the hook key proven live. No pacing ledger: the R26 job already proves the
- * key live before it seals it, so this is one or two key checks.
+ * the hook key proven live on the public route from this runner.
  */
 export async function freshCreds(
   run: Run,
@@ -886,7 +885,7 @@ export async function freshCreds(
   const dir = rawTargets(env.REDLINE_TARGETS).secretsDir;
   writeSecretFile(join(dir, secretFileName(f.slug, "PAT")), c.pat);
   writeSecretFile(join(dir, secretFileName(f.slug, "HOOK_KEY")), c.hookKey);
-  // No key check here: the R26 job proves the new key live before it seals it.
+  await waitHookKey(run, f.app, c.hookKey, undefined, undefined, f.id);
   return c;
 }
 

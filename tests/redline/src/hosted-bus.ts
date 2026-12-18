@@ -15,7 +15,13 @@ import { PAGE_WITHIN_MS, ProbeFail, type Run } from "./provisioning.ts";
 import { liveRun, rawTargets } from "./provisioning-live.ts";
 import { BREACH_MARK } from "./report.ts";
 import type { AnonTarget } from "./rl-anon.ts";
-import { readSecretFile, secretFileName, type Target } from "./targets.ts";
+import {
+  addresses,
+  fixtureTargets,
+  readSecretFile,
+  secretFileName,
+  type Target,
+} from "./targets.ts";
 import { type Held, holdSocket, wsHandshake } from "./ws.ts";
 
 // The hosted bus cases of open-artifacts#1954 (cloud #202), on two staging
@@ -102,6 +108,7 @@ export function busPairSides(
   if (!Array.isArray(v)) return [];
   return v.flatMap((x) => {
     const s = x as Partial<PairSide>;
+    if (s.name === BUS_A || s.name === BUS_B) checkIdentity(s, s.name);
     return typeof s.name === "string" &&
       [BUS_A, BUS_B].includes(s.name) &&
       typeof s.installId === "string" &&
@@ -121,6 +128,22 @@ export function writeBusPairError(dir: string, why: string): void {
   });
 }
 
+function checkIdentity(
+  s: Partial<PairSide>,
+  name: typeof BUS_A | typeof BUS_B,
+) {
+  const set = fixtureTargets();
+  if (!set) return;
+  const b = set.bindings[name];
+  if (
+    !b ||
+    s.installId !== b.installId ||
+    s.app !== addresses(b).app ||
+    (s.content !== undefined && s.content !== addresses(b).content)
+  )
+    throw new InfraError("bus pair does not match the leased generation");
+}
+
 const sideOf = (v: unknown, name: string): PairSide => {
   const s = v as Partial<PairSide> | undefined;
   for (const k of ["installId", "app", "content", "version"] as const)
@@ -128,6 +151,7 @@ const sideOf = (v: unknown, name: string): PairSide => {
       throw new InfraError(`the bus pair file has no ${name}.${k}`);
   if (s?.name !== name)
     throw new InfraError(`the bus pair file names ${name} wrong`);
+  if (name === BUS_A || name === BUS_B) checkIdentity(s, name);
   return s as PairSide;
 };
 

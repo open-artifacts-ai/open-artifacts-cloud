@@ -23,6 +23,7 @@ const world = (o: {
   latest?: string;
   staging?: R[];
   nightly?: R[];
+  release?: R[];
   ran?: number;
   failApi?: string;
 }) => {
@@ -41,6 +42,8 @@ const world = (o: {
       return json({ tag_name: o.latest ?? TAG });
     if (path.includes("/workflows/redline-staging.yml/"))
       return json({ workflow_runs: o.staging ?? [] });
+    if (path.includes("/workflows/release.yml/"))
+      return json({ workflow_runs: o.release ?? [] });
     if (path.includes("/workflows/redline-nightly.yml/"))
       return json({ workflow_runs: o.nightly ?? [] });
     if (path.includes("/actions/artifacts"))
@@ -74,11 +77,11 @@ describe("plan", () => {
     expect(await go({ ran: 1 })).toMatchObject({ run: false });
   });
 
-  it("idle: a candidate run on the tag counts, green or red", async () => {
+  it("a candidate smoke does not consume full coverage on an idle night", async () => {
     for (const c of ["success", "failure"])
       expect(
         await go({ staging: [done(9, `redline-staging ${TAG}`, c)] }),
-      ).toMatchObject({ run: false });
+      ).toMatchObject({ run: true });
   });
 
   it("a cancelled run, or one on another tag, doesn't count", async () => {
@@ -101,6 +104,7 @@ describe("plan", () => {
         display_title: "x",
       };
       expect(await go({ staging: [busy] })).toMatchObject({ run: false });
+      expect(await go({ release: [busy] })).toMatchObject({ run: false });
       expect(await go({ nightly: [busy] })).toMatchObject({ run: false });
     }
   });
@@ -160,8 +164,8 @@ describe("report", () => {
       const list =
         args[0] === "label"
           ? labels.map((name) => ({ name }))
-          : args[1] === "list"
-            ? open
+          : args[0] === "api"
+            ? [[], open.map((i) => ({ state: "open", ...i }))]
             : null;
       return {
         code: 0,
@@ -210,6 +214,17 @@ describe("report", () => {
     expect(calls.some((c) => c[1] === "create")).toBe(false);
   });
 
+  it("reuses the durable blocker on a later page and only alerts on overdue incomplete coverage", () => {
+    const { exec, calls } = issues([OTHER, MINE]);
+    expect(report({ ...base, exec, result: "pending" })).toEqual({
+      action: "refreshed",
+      issue: 6,
+    });
+    expect(calls[0]).toContain("--paginate");
+    expect(calls[0]).toContain("--slurp");
+    expect(calls.flat().join(" ")).toContain("20 minutes");
+    expect(calls.flat()).not.toContain("close");
+  });
   it("a failed pick still reports, with no tag", () => {
     const { exec, calls } = issues([]);
     report({ ...base, tag: "", exec, result: "failure" });
@@ -220,11 +235,22 @@ describe("report", () => {
 
   it("green closes only its own issue", () => {
     const { exec, calls } = issues([OTHER, MINE]);
-    expect(report({ ...base, exec, result: "success" })).toEqual({
+    expect(
+      report({ ...base, exec, result: "success", provenRun: "111" }),
+    ).toEqual({
       action: "closed",
       issues: [6],
     });
     expect(calls.filter((c) => c[1] === "close")).toHaveLength(1);
+    expect(calls.flat().join(" ")).toContain("/actions/runs/111");
+  });
+
+  it("never closes the blocker on smoke, observation or outstanding retirements", () => {
+    const { exec, calls } = issues([MINE]);
+    expect(report({ ...base, exec, result: "success" })).toEqual({
+      action: "none",
+    });
+    expect(calls.flat()).not.toContain("close");
   });
 
   it("green with nothing open does nothing", () => {
@@ -249,7 +275,10 @@ describe("redline-nightly.yml", () => {
   // P30 and fire its alert, so do not dispatch it by hand.
   it("runs on the nightly cron, and by dispatch", () => {
     expect(Object.keys(w.on)).toEqual(["schedule", "workflow_dispatch"]);
-    expect(w.on.schedule).toEqual([{ cron: "17 3 * * *" }]);
+    expect(w.on.schedule).toEqual([
+      { cron: "17 3 * * *" },
+      { cron: "2,12,22,32,42,52 * * * *" },
+    ]);
     expect(w.permissions).toEqual({});
   });
 
@@ -261,6 +290,8 @@ describe("redline-nightly.yml", () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
     expect(j.with).toEqual({
       prod_inventory: true,
+      nightly_record: true,
+      fixture_revision: "${{ needs.pick.outputs.revision }}",
       tag: "${{ needs.pick.outputs.tag }}",
       // The nightly runs every dashboard spec; a gate run only the @gate ones.
       t19_full: true,
@@ -280,18 +311,52 @@ describe("redline-nightly.yml", () => {
     });
   });
 
-  it("records the release before it runs", () => {
+  it("prepares before selection and keeps the repair marker distinct from an admitted nightly", () => {
+    expect(w.jobs.pick.needs).toEqual(["target", "prepare"]);
+    expect(w.jobs.prepare.with.fixture_action).toContain("recovery");
+    expect(w.jobs.prepare.secrets).toBeUndefined();
+    expect(w.jobs.cutover.with.fixture_action).toBe("cutover");
     const up = w.jobs.pick.steps.find((s: { uses?: string }) =>
       s.uses?.startsWith("actions/upload-artifact@"),
     );
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
-    expect(up.with.name).toBe("redline-nightly-${{ steps.plan.outputs.tag }}");
-    expect(up.if).toBe("steps.plan.outputs.run == 'true'");
+    expect(up.with.name).toBe(
+      "redline-nightly-pending-${{ needs.target.outputs.tag }}",
+    );
+    expect(up.if).toBe("needs.prepare.outputs.fixture_status == 'pending'");
+    const callee = parse(
+      readFileSync(join(root, ".github/workflows/redline-staging.yml"), "utf8"),
+    );
+    const steps = callee.jobs.redline.steps;
+    const mark = steps.find((s: { with?: { name?: string } }) =>
+      s.with?.name?.startsWith("redline-nightly-"),
+    );
+    expect(mark.with.name).toBe("redline-nightly-${{ inputs.tag }}");
+    expect(mark.if).toContain("steps.staged.outcome == 'success'");
+    expect(steps.indexOf(mark)).toBeLessThan(
+      steps.findIndex((s: { id: string }) => s.id === "handoff-up"),
+    );
+    expect(steps.indexOf(mark)).toBeLessThan(
+      steps.findIndex((s: { id: string }) => s.id === "product"),
+    );
+    expect(callee.jobs.redline.outputs.setup_failed).toContain(
+      "steps.product.outcome == 'skipped'",
+    );
+    expect(callee.jobs.redline.outputs.setup_failed).toContain(
+      "steps.handoff-up.outcome != 'success'",
+    );
   });
 
   it("reports whatever happened, and a failed pick too", () => {
     const j = w.jobs.report;
-    expect(j.needs).toEqual(["pick", "redline"]);
+    expect(j.needs).toEqual([
+      "target",
+      "prepare",
+      "pick",
+      "cutover",
+      "redline",
+    ]);
+    expect(j.if).toContain("fixture_alert");
     expect(j.if).toContain("always()");
     expect(j.if).toContain("needs.pick.result != 'success'");
     expect(j.permissions).toEqual({ contents: "read", issues: "write" });

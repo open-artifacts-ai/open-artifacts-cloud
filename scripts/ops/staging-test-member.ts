@@ -15,8 +15,10 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as retryDelay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { proveStagingHook } from "./staging-hook-probe.ts";
 import { openSealedNode } from "./staging-test-admin.ts";
 
 const execFile = promisify(execFileCb);
@@ -111,18 +113,40 @@ export function parseArgs(argv: readonly string[]): Args | Error {
   return out;
 }
 
-export type MintLog = { sealed: string; job: string };
+export type MintLog = {
+  sealed: string;
+  job: string;
+  host: string;
+  installId: string;
+  version: string;
+};
 
 /**
  * The sealed credentials and job id from a mint run's log, or null. The app
- * host in the log must be APP_HOST: the hook key goes nowhere else.
+ * host must be a physical rl-agents host. The public route must independently confirm the id and version.
  */
 export function parseMintLog(log: string): MintLog | null {
   const sealed = markerValue(log, "sealed", "oa-seal-v1\\.[A-Za-z0-9_.-]+");
   const job = markerValue(log, "job", JOB);
   const host = markerValue(log, "app-host", "[a-z0-9.-]+");
-  if (!sealed || !job || host !== APP_HOST) return null;
-  return { sealed, job };
+  const installId = markerValue(log, "install-id", "i[a-z0-9]{11}");
+  const version = markerValue(
+    log,
+    "version",
+    "[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}",
+  );
+  if (
+    !sealed ||
+    !job ||
+    !host ||
+    !/^rl-agents(?:-g(?:[2-9]|[1-9]\d+))?\.open-artifacts-staging\.app$/.test(
+      host,
+    ) ||
+    !installId ||
+    !version
+  )
+    return null;
+  return { sealed, job, host, installId, version };
 }
 
 /** True when a revoke run's log says it revoked rl-agents. */
@@ -176,8 +200,9 @@ export async function testSession(
   f: typeof fetch,
   hookKey: string,
   role: Role,
+  host: string,
 ): Promise<string> {
-  const res = await f(`https://${APP_HOST}/__test/session`, {
+  const res = await f(`https://${host}/__test/session`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${hookKey}`,
@@ -200,12 +225,16 @@ export async function testSession(
 }
 
 /** Playwright's storageState for rl-agents' session cookie. */
-export const storageState = (cookie: string, expiresAt: number) => ({
+export const storageState = (
+  cookie: string,
+  expiresAt: number,
+  host = APP_HOST,
+) => ({
   cookies: [
     {
       name: COOKIE,
       value: cookie,
-      domain: APP_HOST,
+      domain: host,
       path: "/",
       expires: Math.floor(expiresAt / 1000),
       httpOnly: true,
@@ -227,11 +256,11 @@ export function writeState(state: unknown, base = tmpdir()): string {
 }
 
 /** An MCP client config (the mcpServers shape) for rl-agents with the PAT. */
-export const mcpConfig = (pat: string) => ({
+export const mcpConfig = (pat: string, host = APP_HOST) => ({
   mcpServers: {
     "oa-rl-agents": {
       type: "http",
-      url: MCP_URL,
+      url: `https://${host}/mcp`,
       headers: { Authorization: `Bearer ${pat}` },
     },
   },
@@ -314,6 +343,8 @@ export const writeMcpConfig = (
 export type Deps = {
   gh: (...args: string[]) => Promise<string>;
   fetch: typeof fetch;
+  wait?: (ms: number) => Promise<void>;
+  record?: (line: string) => void;
   now: () => number;
   tmp: string;
   /** Where --mcp writes; MCP_BASE outside tests. */
@@ -383,9 +414,24 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     openSealedNode(privateKey, got.sealed, SEAL_INFO),
   );
   if (args.mcp && !pat) throw new Error("the sealed credentials have no PAT");
-  const cookie = await testSession(d.fetch, hookKey, args.role);
+  await proveStagingHook(
+    {
+      app: "https://" + got.host,
+      installId: got.installId,
+      version: got.version,
+      runId: run.id,
+    },
+    hookKey,
+    {
+      fetch: d.fetch,
+      now: d.now,
+      wait: d.wait ?? retryDelay,
+      record: d.record,
+    },
+  );
+  const cookie = await testSession(d.fetch, hookKey, args.role, got.host);
   const expiresAt = d.now() + SESSION_MAX_AGE_MS;
-  const file = writeState(storageState(cookie, expiresAt), d.tmp);
+  const file = writeState(storageState(cookie, expiresAt, got.host), d.tmp);
   const out: Record<string, unknown> = {
     storageState: file,
     expiresAt,
@@ -397,7 +443,7 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       out.mcpConfig = writeMcpFile(
         mcpDir,
         `mcp-${run.id}-${d.now()}.json`,
-        mcpConfig(pat),
+        mcpConfig(pat, got.host),
       );
     } catch (e) {
       // Don't orphan the session: remove the state this run just wrote.
@@ -419,6 +465,7 @@ if (realpathSync(process.argv[1] ?? "") === fileURLToPath(import.meta.url))
   main(process.argv.slice(2), {
     gh,
     fetch: globalThis.fetch,
+    record: (line) => console.error(line),
     now: Date.now,
     tmp: tmpdir(),
     mcpBase: MCP_BASE,

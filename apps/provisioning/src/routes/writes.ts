@@ -482,7 +482,10 @@ function purgePolicy(a: HandlerArgs, row: StatusRow) {
 const createPrincipal = (p: Principal) => fieldRulesOf(p.kind) ?? "admin";
 
 /** R5-R13, R26, R29 and R30: one handler, the route's planner. */
-export async function lifecycleWrite(a: HandlerArgs): Promise<RouteResult> {
+export async function lifecycleWrite(
+  a: HandlerArgs,
+  before?: D1PreparedStatement[],
+): Promise<RouteResult> {
   const route = a.route;
   const plan = PLANS[route];
   if (!plan) throw new ApiError("internal");
@@ -514,6 +517,7 @@ export async function lifecycleWrite(a: HandlerArgs): Promise<RouteResult> {
   };
   return accept(w, {
     job,
+    before,
     after: p.after,
     onConflict: async () => {
       const open = await activeJobId(a.env, id);

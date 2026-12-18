@@ -579,8 +579,7 @@ jobs:
           overwrite: true
           retention-days: 30
 
-  # The existing suite, called at this commit. Secrets by name, never inherit.
-  redline:
+  prepare-fixtures:
     needs: [build, staging]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.staging.result == 'success' }}
     permissions:
@@ -590,6 +589,23 @@ jobs:
     uses: ./.github/workflows/redline-staging.yml
     with:
       tag: ${{ needs.build.outputs.tag }}
+      fixture_action: prepare
+      fixture_practice: ${{ inputs.drill == true }}
+      prod_inventory: false
+
+  # The existing suite, called at this commit. Secrets by name, never inherit.
+  redline:
+    needs: [build, staging, prepare-fixtures]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.staging.result == 'success' && needs.prepare-fixtures.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/redline-staging.yml
+    with:
+      tag: ${{ needs.build.outputs.tag }}
+      fixture_revision: ${{ needs.prepare-fixtures.outputs.fixture_revision }}
+      fixture_practice: ${{ inputs.drill == true }}
       # A drill is staging only: no prod probe, no prod token, no prod entry
       # in the target list (the suite accepts prod-clean as not-applicable
       # only on such a run). A normal release keeps the read-only prod probe.

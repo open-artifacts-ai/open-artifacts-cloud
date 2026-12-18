@@ -1806,6 +1806,27 @@ describe("bring-up and revoke (R5, R26)", () => {
     }) as typeof fetch,
   });
 
+  it("requires a real identity and version readback even after an accepted, done R5", async () => {
+    for (const override of [{ version: "0.81.0" }, { id: CONFIG.rlB.id }]) {
+      const f = fakeApi();
+      let reads = 0;
+      const io = rewrite(
+        f,
+        (u) => u.pathname === `/v1/installs/${CONFIG.rlA.id}` && ++reads === 2,
+        (b) => Object.assign(b, override),
+      );
+      await expect(
+        bringUpgrade(new Run(CONFIG, io), CONFIG.rlA.id, "rl-a"),
+      ).rejects.toThrow();
+      expect(reads).toBe(2);
+    }
+    const f = fakeApi();
+    await expect(
+      bringUpgrade(new Run(CONFIG, f.io), CONFIG.rlA.id, "rl-a", true),
+    ).rejects.toThrow("leased fixture moved");
+    expect(f.log.some((line) => line.endsWith("/upgrade"))).toBe(false);
+  });
+
   it("the staged version reads /healthz on R3's appHost and refuses a mismatched variable host", async () => {
     const f = fakeApi();
     await bringUpgrade(new Run(CONFIG, f.io), CONFIG.rlA.id, "rl-a");

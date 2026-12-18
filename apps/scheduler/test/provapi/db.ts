@@ -14,6 +14,13 @@ export async function migrate(): Promise<void> {
 }
 
 const TABLES = [
+  "staging_fixture_recoveries",
+  "staging_fixture_coverage",
+  "staging_fixture_leases",
+  "staging_fixture_sets",
+  "staging_fixtures",
+  "staging_fixture_class_steps",
+  "shared_workspaces",
   "platform_state",
   "jobs",
   "install_lifecycle",

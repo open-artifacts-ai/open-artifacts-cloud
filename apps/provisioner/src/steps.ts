@@ -15,6 +15,7 @@ import {
   errorTextOf,
   type FailAt,
   failOf,
+  intermediateVersionOf,
   redactDetail,
   refusalDetail,
   StepRefusal,
@@ -188,7 +189,7 @@ async function noteFailure(
   await ctx.env.PLATFORM_DB.prepare(
     `UPDATE jobs SET last_error_code = ?2, error_message = ?3, updated_at = ?4,
   retry_at = CASE WHEN ?7 IS NOT NULL THEN ?4 + ?7 WHEN ?5 = 0 AND attempt < ?6 THEN ?4 + ${next} ELSE NULL END,
-  attempt = attempt + 1
+  attempt = attempt + 1, intermediate_version = ?8
 WHERE id = ?1 AND status = 'running'`,
   )
     .bind(
@@ -199,6 +200,7 @@ WHERE id = ?1 AND status = 'running'`,
       terminal ? 1 : 0,
       r.limit,
       retryIn,
+      code === "do_step_required" ? intermediateVersionOf(err) : null,
     )
     .run()
     .catch(() => {});

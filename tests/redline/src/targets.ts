@@ -1,5 +1,11 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  consumers,
+  type Role,
+  slugFor,
+  spec,
+} from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import { describeRes, readBody, retryIdempotent } from "./http.ts";
 import { AUDIENCES, canMint, jwtSource, mask, OIDC_FILES } from "./oidc.ts";
 
@@ -543,4 +549,81 @@ export async function loadTargets(
   await verifyTarget(t.a);
   await verifyTarget(t.b);
   return t;
+}
+
+// An immutable snapshot passed to the whole job, including the detached bus
+// process. Keep logical names (and credential filenames) stable while all
+// physical addresses and install ids change together.
+type RunnerRole = Exclude<Role, "rl-agents">;
+type RoleTarget = {
+  slug: string;
+  installId: string;
+  generation: number;
+  topology: string;
+  testDomain: string;
+};
+export function fixtureTargets(
+  json: string | undefined = process.env.REDLINE_FIXTURES,
+) {
+  if (!json) return null; // observation
+  const snapshot = JSON.parse(json) as {
+    revision: number;
+    bindings: Partial<Record<RunnerRole, RoleTarget>>;
+  };
+  if (
+    !Number.isSafeInteger(snapshot.revision) ||
+    snapshot.revision < 1 ||
+    !snapshot.bindings?.["rl-a"]
+  )
+    throw new Error("invalid fixture revision");
+  const ids = new Set<string>();
+  for (const [role, b] of Object.entries(snapshot.bindings)) {
+    if (
+      !consumers["redline-nightly.yml"].includes(role) ||
+      !b ||
+      !Number.isSafeInteger(b.generation) ||
+      b.generation < 1 ||
+      b.slug !== slugFor(role as RunnerRole, b.generation) ||
+      b.testDomain !== spec(role as RunnerRole).testDomain ||
+      !["dedicated", "shared"].includes(b.topology) ||
+      !/^i[a-z0-9]{11}$/.test(b.installId) ||
+      ["i000000admin", "i00000signup"].includes(b.installId) ||
+      ids.has(b.installId)
+    )
+      throw new Error("invalid physical fixture binding");
+    ids.add(b.installId);
+  }
+  return snapshot;
+}
+export function addresses(b: RoleTarget) {
+  return {
+    installId: b.installId,
+    app: `https://${b.slug}.open-artifacts-staging.app`,
+    content: `https://${b.slug}.open-artifacts-staging.page`,
+    testDomain: b.testDomain,
+  };
+}
+export function resolveFixtureTargets(
+  json: string,
+  binding: string,
+  smoke: boolean,
+) {
+  const snapshot = fixtureTargets(binding);
+  if (!snapshot) throw new Error("missing fixture set");
+  const raw = JSON.parse(json);
+  if ((raw.mode ?? "staging") !== "staging")
+    throw new Error("expected staging targets");
+  const wanted = consumers[
+    smoke ? "redline-staging.yml" : "redline-nightly.yml"
+  ] as RunnerRole[];
+  for (const role of wanted) {
+    const b = snapshot.bindings[role];
+    if (!b) throw new Error(`missing ${role} in revision ${snapshot.revision}`);
+    if (role === "rl-a" || role === "rl-b") {
+      const key = role === "rl-a" ? "a" : "b";
+      if (raw[key]?.name !== role) throw new Error("role name mismatch");
+      Object.assign(raw[key], addresses(b));
+    }
+  }
+  return JSON.stringify({ ...raw, fixtureRevision: snapshot.revision });
 }

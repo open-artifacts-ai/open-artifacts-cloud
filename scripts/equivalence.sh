@@ -200,6 +200,11 @@ ALLOW=(
 # Prepare every Worker, then promote (cloud #732): the upload, promote and
 # rollback scripts, the Durable Object class check, and their tests.
 OVERLAY_ONLY=(
+  scripts/ci/cloud-fixture-manifest.ts
+  scripts/ci/cloud-redline-fixtures.ts
+  scripts/ci/cloud-redline-fixtures.test.ts
+  scripts/ops/staging-hook-probe.ts
+  scripts/ops/staging-hook-probe.test.ts
   scripts/ci/cloud-release-caller.ts
   scripts/ci/cloud-release-caller.test.ts
   scripts/ci/reconcile-release.ts

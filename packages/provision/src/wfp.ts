@@ -50,6 +50,7 @@ import {
   type Target,
 } from "./cf.js";
 import { type DirectRoute, directRouteOf } from "./direct-fetch.js";
+import { type ClassStepIndex, fixtureStep } from "./fixture-steps.js";
 import { acceptedKeys } from "./internal/accepted-keys.js";
 import {
   ALLOW_ACCOUNT_TARGET,
@@ -213,6 +214,9 @@ export interface WfpOptions {
    * (the CLI): the refusal names none.
    */
   releaseVersions?: () => Promise<string[]>;
+  /** Hints for old staging test installs. Signed data is re-read on use. */
+  fixtureSteps?: ClassStepIndex;
+  fixtureBus?: { installId: string; appHost: string };
   /**
    * Staging only (#1299 part 6): slugs whose installs get the `bus` feature
    * (metadata's busSlugs). Prod ignores it, in provision's code.
@@ -2916,6 +2920,7 @@ export class WfpProvisioner {
         doMigrationTag: r.tag,
         env: this.env,
         busSlugs: this.o.stagingBusSlugs,
+        fixtureBus: this.o.fixtureBus,
         busAll: this.o.stagingBusAll,
         busAllProd: this.o.prodBusAll,
         target: this.target.kind,
@@ -4428,7 +4433,8 @@ export class WfpProvisioner {
    * The newest published release between `from` and `to` that the install
    * may take on its live tag and after which `to` passes the DO rule, or
    * null. A candidate whose record, floor or template doesn't verify is
-   * skipped; at most STEP_CANDIDATES are read.
+   * skipped; at most STEP_CANDIDATES are read on the ordinary path. The
+   * staging redline variant has a separate bounded class index.
    */
   private async stepRelease(
     from: string,
@@ -4440,7 +4446,8 @@ export class WfpProvisioner {
     let all: string[];
     try {
       all = await this.o.releaseVersions();
-    } catch {
+    } catch (e) {
+      if (this.env === "staging" && rel.rec.variant === "redline") throw e;
       return null;
     }
     const between = all
@@ -4450,10 +4457,26 @@ export class WfpProvisioner {
           compareVersions(v, from) > 0 &&
           compareVersions(v, to) < 0,
       )
-      .sort(compareVersions)
-      .reverse()
-      .slice(0, STEP_CANDIDATES);
-    for (const v of between) {
+      .sort(compareVersions);
+    if (this.env === "staging" && rel.rec.variant === "redline") {
+      await this.checkFloorSeq(rel.floor);
+      return fixtureStep({
+        versions: between.filter(
+          (v) =>
+            /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v) &&
+            !floorRefusal(rel.floor, v, FLOOR_MIN_SEQ.staging),
+        ),
+        target: rel.template,
+        live,
+        index: this.o.fixtureSteps,
+        read: async (version) => {
+          const rec = await this.readRecord({ version, bundle: "redline" });
+          await this.checkFloorSeq(await this.readFloor(rec));
+          return this.readTemplate(rec);
+        },
+      });
+    }
+    for (const v of between.reverse().slice(0, STEP_CANDIDATES)) {
       try {
         const rec = await this.readRecord({
           version: v,

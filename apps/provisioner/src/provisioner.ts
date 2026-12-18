@@ -21,6 +21,7 @@ import {
   workspaceObjects,
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
+import { ENABLED } from "../../scheduler/src/provapi/fixture-registry.js";
 import { deriveOptoutHashKey } from "./optout-key.js";
 
 export interface ProvisionerEnv {
@@ -99,7 +100,7 @@ export const transient = async <T>(p: Promise<T>): Promise<T> => {
  * Workflows' (W2, W3).
  */
 export async function provisionerOptions(
-  env: ProvisionerEnv,
+  env: ProvisionerEnv & { PLATFORM_DB?: D1Database },
   label: string,
   io: ProvisionerIo,
   jobId: string,
@@ -147,6 +148,9 @@ export async function provisionerOptions(
     // #1343: an upgrade the DO rule refuses names the release to take first.
     releaseVersions: () =>
       bucketVersions(env.RELEASES as unknown as R2CatalogBucket),
+    ...(e === "staging" && env.PLATFORM_DB
+      ? { fixtureSteps: classSteps(env.PLATFORM_DB) }
+      : {}),
     ciOwnerToken: { label },
     requireInstallId: true,
     maxTokenDays: PROVISIONER_MAX_TOKEN_DAYS,
@@ -158,6 +162,28 @@ export async function provisionerOptions(
     // The job holds its leases: a retry of it re-enters one an earlier
     // attempt left (holderLease); any other job is still refused.
     leaseHolder: jobHolder(jobId),
+  };
+}
+
+function classSteps(db: D1Database): NonNullable<WfpOptions["fixtureSteps"]> {
+  return {
+    async find(name) {
+      const { results } = await db
+        .prepare(
+          "SELECT version FROM staging_fixture_class_steps WHERE class_name=?1 LIMIT 4",
+        )
+        .bind(name)
+        .all<{ version: string }>();
+      return results.map((r) => r.version);
+    },
+    async remember(name, version, tag) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO staging_fixture_class_steps (class_name, version, tag) SELECT ?1, ?2, ?3 WHERE ${ENABLED}`,
+        )
+        .bind(name, version, tag)
+        .run();
+    },
   };
 }
 

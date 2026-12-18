@@ -185,6 +185,11 @@ export async function oidcPrincipal(
     authAt: null,
     oidcWorkflow: workflow,
     releaseEvents: releaseEvents(claims),
+    ...((workflow === "redline" || testMember) &&
+    typeof claims.run_id === "string" &&
+    RUN_ID_RE.test(claims.run_id)
+      ? { fixtureRun: claims.run_id }
+      : {}),
     ...(testInstallMode ? { testInstallMode } : {}),
     ...(testAdmin
       ? {

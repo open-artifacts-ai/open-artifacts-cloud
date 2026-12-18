@@ -3,7 +3,7 @@
 // customer data and no secret; every write checks the env prefix first.
 import { createHash } from "node:crypto";
 import type { Cf, D1Result } from "./cf.js";
-import type { CfAuditDetail } from "./jobs.js";
+import { type CfAuditDetail, canonicalJson } from "./jobs.js";
 import { assertOwnResource, type Env, isPlatformPrincipalId } from "./names.js";
 import type { InstallId } from "./types.js";
 
@@ -68,19 +68,7 @@ export interface StoredVersion {
   do_migration_tag: string | null;
 }
 
-/** JSON with object keys sorted at every level. */
-export function canonicalJson(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
-  if (v && typeof v === "object")
-    return `{${Object.keys(v)
-      .sort()
-      .map(
-        (k) =>
-          `${JSON.stringify(k)}:${canonicalJson((v as Record<string, unknown>)[k])}`,
-      )
-      .join(",")}}`;
-  return JSON.stringify(v);
-}
+export { canonicalJson } from "./jobs.js";
 
 /**
  * The job part of a holder's lease tokens (`job:<jobId>`): 16 hex, then a

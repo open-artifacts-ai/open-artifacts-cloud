@@ -16,6 +16,7 @@ import {
 import { alertConditions, signupDailyCap } from "./conditions.js";
 import { contactsDue } from "./contacts.js";
 import { type ProvapiEnv, within } from "./env.js";
+import { reconcileFixtures } from "./fixture-roles.js";
 import {
   type FleetOptions,
   fleetMarks,
@@ -35,7 +36,7 @@ export type { ProvapiEnv } from "./env.js";
 export { writeTick } from "./run.js";
 
 /**
- * Each duty's budget: 115 s together (contacts took 5 s from alerts), inside the 2 minutes (the fleet's 25 s
+ * The serial duties take at most 119.5 s. Staging fixtures run alongside them (the fleet's 25 s
  * only where the smoke is off). Ticks may still overlap (a slow D1 call);
  * every duty's writes are guarded for that.
  */
@@ -49,6 +50,7 @@ export const DUTY_TIMEOUT_MS = {
   fleet: 25_000,
   alerts: 25_000,
   prune: 5_000,
+  fixtures: 12_000,
 } as const satisfies Record<Duty["name"], number>;
 
 /**
@@ -151,7 +153,7 @@ export interface ProvapiOptions extends SweepDeps {
  * tickRunsFleet), alerts, prune: in that order, so the alerts read the tick's
  * own writes. Never throws.
  */
-export function provapiTick(
+export async function provapiTick(
   env: ProvapiEnv,
   now: number,
   o: ProvapiOptions = {},
@@ -160,7 +162,7 @@ export function provapiTick(
   const sweepDeps: SweepDeps = o.settleFailed
     ? { settleFailed: o.settleFailed }
     : {};
-  return runDuties([
+  const serial = runDuties([
     {
       name: "sweep",
       timeoutMs: t.sweep,
@@ -209,4 +211,18 @@ export function provapiTick(
     { name: "alerts", timeoutMs: t.alerts, run: () => alertsTick(env, now) },
     { name: "prune", timeoutMs: t.prune, run: () => prune(env, now) },
   ]);
+  if (env.OA_ENV !== "staging") return serial;
+  const [outcomes, fixtures] = await Promise.all([
+    serial,
+    runDuties([
+      {
+        name: "fixtures",
+        timeoutMs: t.fixtures,
+        run: async () => {
+          await reconcileFixtures(env, now);
+        },
+      },
+    ]),
+  ]);
+  return { ...outcomes, ...fixtures };
 }

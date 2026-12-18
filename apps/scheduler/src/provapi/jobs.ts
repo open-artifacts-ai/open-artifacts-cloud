@@ -14,6 +14,17 @@ import {
   type WorkflowLike,
 } from "@oa/provisioning-contract/workflow";
 import { DutyFailure, Stall, within } from "./env.js";
+import {
+  ENABLED,
+  FIXTURE_ACTOR,
+  FIXTURES,
+  type Fixture,
+  fixtureUpgradeHash,
+  hopId,
+  IDLE,
+  RUNNABLE,
+  VERIFIED,
+} from "./fixture-registry.js";
 
 /** One Workflow call (create, get, status) past this counts as an rpc_error. */
 export const WORKFLOW_CALL_TIMEOUT_MS = 5_000;
@@ -130,4 +141,45 @@ export async function startJob(wf: WorkflowLike, jobId: string): Promise<void> {
     if (isWorkflowExists(e)) return;
     throw new DutyFailure(e instanceof Stall ? "timeout" : "rpc_error");
   }
+}
+
+// Fixture upgrades are independent of fleet rollout. They must never
+// receive the reviewed fleet migration bypass.
+export async function insertFixtureUpgrade(
+  db: D1Database,
+  f: Fixture,
+  from: string,
+  to: string,
+  target: string,
+  rowVersion: number,
+  now: number,
+) {
+  const args = { from, to, target, generation: f.generation, rowVersion };
+  const id = newJobId(now);
+  return db
+    .prepare(`INSERT INTO jobs
+      (id,kind,workflow,install_id,signup_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at)
+    SELECT ?2,'upgrade','manage_install',f.install_id,f.signup_id,'system','${FIXTURE_ACTOR}',
+      'staging-fixtures',?3,?4,?5,'queued',?1,?1 FROM ${FIXTURES}
+    WHERE f.install_id=?6 AND f.generation=?7 AND i.version=?8 AND i.row_version=?9
+      AND f.topology='dedicated' AND f.role_state='retained'
+      AND f.lease_id=?11 AND f.expires_at=?12 AND f.expires_at<=?1
+      AND f.migration_held=0 AND f.repair IS NULL AND ${RUNNABLE} AND ${IDLE}
+      AND ${ENABLED} AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE target=?10 AND ${VERIFIED})
+    ON CONFLICT DO NOTHING RETURNING id`)
+    .bind(
+      now,
+      id,
+      hopId(f.install_id, f.generation, from, to),
+      await fixtureUpgradeHash(f, from, to),
+      JSON.stringify(args),
+      f.install_id,
+      f.generation,
+      from,
+      rowVersion,
+      target,
+      f.lease_id,
+      f.expires_at,
+    )
+    .first<{ id: string }>();
 }

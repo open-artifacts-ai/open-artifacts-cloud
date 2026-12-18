@@ -1,16 +1,16 @@
 # Member sign-in for agents on the staging install rl-agents. The job mints
-# GitHub OIDC JWTs for the staging Provisioning API, finds rl-agents by slug
+# GitHub OIDC JWTs for the staging Provisioning API, resolves the active binding
 # (R2), and calls R26 on it: a mint rotates its TEST_HOOK_KEY, mints a new
 # redline-* PAT and revokes every earlier one, so the previous credentials
 # stop working. The new ones come back from R15 sealed to `recipient_key` (an
 # X25519 public key the caller holds the private half of). Only the sealed
-# value, the app host and the job id are printed: the run log is public, and
+# value, install ID, app host, version and job ID are printed. The log is public and
 # without the caller's private key the value opens to nothing.
 # `revoke: true` rotates the key to one nobody holds and revokes the PATs.
 # scripts/ops/staging-test-member.ts runs this end to end.
 # `upgrade_tag: vX.Y.Z` runs the upgrade job instead (cloud #264): rl-agents
 # follows staging's release, since the fleet skips installs with test hooks.
-# The staging release chain dispatches it once staging's deploy is done.
+# Once rehearsed the scheduler owns upgrades and admission refuses this R5.
 # This JWT may call only R2, R3, R5, R15 and R26, on rl-agents only (authz
 # TEST_MEMBER; R3 and R5 from public #3167, Leo's pick). The redline-staging Environment is the OIDC pin
 # (OIDC_ENVIRONMENT); this job reads none of its secrets. Staging only: prod
@@ -91,12 +91,20 @@ jobs:
                 curl -fsS -K - -X "$1" "$AUDIENCE$2"
             fi
           }
-          # R2: exactly one install with this exact slug, on this host.
+          # R2 is scoped by the API to the active rl-agents id and generation.
           list="$(api GET "/v1/installs?q=$SLUG")"
-          id="$(jq -r --arg s "$SLUG" '[.items[] | select(.slug == $s)] | if length == 1 then .[0].id else empty end' <<< "$list")"
-          host="$(jq -r --arg s "$SLUG" '[.items[] | select(.slug == $s)] | if length == 1 then .[0].appHost else empty end' <<< "$list")"
-          [ -n "$id" ] || { echo "no single $SLUG install"; exit 1; }
-          [ "$host" = "$APP_HOST" ] || { echo "$SLUG is not on $APP_HOST"; exit 1; }
+          jq -e '(.items|length)==1 and (.nextCursor==null)' <<< "$list" >/dev/null
+          id="$(jq -er '.items[0].id' <<< "$list")"
+          slug="$(jq -er '.items[0].slug' <<< "$list")"
+          host="$(jq -er '.items[0].appHost' <<< "$list")"
+          [[ "$id" =~ ^i[a-z0-9]{11}$ && "$slug" =~ ^rl-agents(-g([2-9]|[1-9][0-9]+))?$ ]]
+          [ "$host" = "$slug.open-artifacts-staging.app" ]
+          readback() {
+            api GET "/v1/installs/$id" | jq -er --arg id "$id" --arg s "$slug" --arg h "$host" '
+              select(.id==$id and .slug==$s and .appHost==$h and .state=="active" and .testHooks==true) | .version'
+          }
+          version="$(readback)"
+          [[ "$version" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]
           rid="test-member-$RUN_ID-$RUN_ATTEMPT"
           if [ "$REVOKE" = true ]; then
             body="$(jq -nc --arg r "$rid" '{requestId: $r, revoke: true}')"
@@ -109,8 +117,7 @@ jobs:
           sealed=""
           status=""
           for _ in $(seq 1 80); do
-            sleep 10
-            j="$(api GET "/v1/jobs/$job")"
+            j="$(api GET "/v1/jobs/$job?wait=10000")"
             s="$(jq -r '.sealed // empty' <<< "$j")"
             [ -z "$s" ] || sealed="$s"
             status="$(jq -r .status <<< "$j")"
@@ -123,19 +130,13 @@ jobs:
             exit 0
           fi
           [[ "$sealed" =~ ^oa-seal-v1\.[A-Za-z0-9_.-]+$ ]] || { echo "no sealed credentials in the job"; exit 1; }
+          [ "$(readback)" = "$version" ]
+          echo "test-member-install-id: $id"
+          echo "test-member-version: $version"
           echo "test-member-app-host: $host"
           echo "test-member-sealed: $sealed"
-  # Cloud #264: rl-agents follows staging's release. One deadline of 30 s
-  # for everything: each request gets only the time left, and none left is a
-  # warning. R2 finds rl-agents (the only install this JWT reaches), R3 reads
-  # it, and R5 is sent only when the tag is newer than its version and it is
-  # active, idle and has test hooks on. R5 waits only for the 202 that accepts
-  # the job, never for the upgrade to finish (that would be polling); the
-  # summary records the job id. Every problem is a warning, never a failure:
-  # the next staging release tries again. R3 and R5 are 403 until a public
-  # release with #3167 is pinned and staging provisioning is deployed, and
-  # that 403 is a warning too. It prints no token and no body: only statuses,
-  # error codes, versions and the job id.
+  # Compatibility dispatch during observation. The registry owns active
+  # upgrades after rehearsal. An accepted R5 alone never proves readiness.
   upgrade:
     if: inputs.upgrade_tag != ''
     runs-on: ubuntu-latest
@@ -146,7 +147,7 @@ jobs:
       id-token: write
     timeout-minutes: 1
     steps:
-      - name: Upgrade rl-agents to the release (waits only for the 202)
+      - name: Verify the active rl-agents release
         env:
           REF: ${{ github.ref }}
           TAG: ${{ inputs.upgrade_tag }}
@@ -199,24 +200,37 @@ jobs:
           [ "$s" != late ] || warn "$late"
           refused "$s" R2
           [ "$s" = 200 ] || warn "rl-agents: not upgraded, R2 answered $s$(code r2)."
-          id=$(jq -r --arg s "$SLUG" --arg h "$APP_HOST" '[.items[]? | select(.slug == $s and .state != "deleted" and .state != "deleting")] | if length == 1 and .[0].appHost == $h then .[0].id else empty end' "$d/r2" 2> /dev/null) || id=""
-          [[ "$id" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || warn "rl-agents: not upgraded, no single live $SLUG install on $APP_HOST."
+          slug=$(jq -er 'if (.items|length)==1 and .nextCursor==null then .items[0].slug else empty end' "$d/r2") || warn "no single active role"
+          [[ "$slug" =~ ^rl-agents(-g([2-9]|[1-9][0-9]+))?$ ]] || warn "unexpected agent role"
+          host="$slug.open-artifacts-staging.app"
+          id=$(jq -er --arg h "$host" '.items[0] | select(.appHost==$h) | .id' "$d/r2") || warn "wrong agent host"
+          [[ "$id" =~ ^i[a-z0-9]{11}$ ]] || warn "invalid agent identity"
           s=$(req r3 GET "/v1/installs/$id")
           [ "$s" != late ] || warn "$late"
           refused "$s" R3
           [ "$s" = 200 ] || warn "rl-agents: not upgraded, R3 answered $s$(code r3)."
-          jq -e --arg s "$SLUG" '.slug == $s and .testHooks == true' "$d/r3" > /dev/null 2>&1 || warn "rl-agents: not upgraded, the install is not $SLUG with test hooks."
+          jq -e --arg s "$slug" --arg h "$host" --arg id "$id" '.id==$id and .appHost==$h and .slug == $s and .testHooks == true' "$d/r3" > /dev/null 2>&1 || warn "rl-agents: not upgraded, the install is not $SLUG with test hooks."
           from=$(jq -r '.version // ""' "$d/r3")
           [[ "$from" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || warn "rl-agents: not upgraded, the installed version is unknown."
           newer=$(jq -rn --arg a "$to" --arg b "$from" '($a | split(".") | map(tonumber)) > ($b | split(".") | map(tonumber))')
-          if [ "$newer" != true ]; then say "rl-agents (https://$APP_HOST): on $from, not older than $to. Nothing to do."; exit 0; fi
+          if [ "$newer" != true ]; then say "rl-agents (https://$host): on $from, not older than $to. Nothing to do."; exit 0; fi
           jq -e '.state == "active" and (.activeJobId // null) == null' "$d/r3" > /dev/null 2>&1 || warn "rl-agents: not upgraded, it is not active and idle. The next staging release tries again."
           rid="test-member-up-$RUN_ID-$RUN_ATTEMPT"
-          body=$(jq -cn --arg r "$rid" --arg v "$to" '{requestId: $r, version: $v, nonAdditive: true}')
+          body=$(jq -cn --arg r "$rid" --arg v "$to" '{requestId: $r, version: $v}')
           s=$(req r5 POST "/v1/installs/$id/upgrade" "$body")
           [ "$s" != late ] || warn "$late"
           refused "$s" R5
           [ "$s" = 202 ] || warn "rl-agents: the upgrade to $to was not accepted, R5 answered $s$(code r5). The next staging release tries again."
           job=$(jq -r '.job.id // ""' "$d/r5")
           [[ "$job" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || warn "rl-agents: R5 answered 202 without a job id."
-          say "rl-agents (https://$APP_HOST): upgrade from $from to $to accepted, job $job. Nothing waits for it to finish."
+          s=$(req r15 GET "/v1/jobs/$job?wait=20000")
+          if [ "$s" != 200 ] || ! jq -e --arg id "$id" '.status=="done" and .installId==$id' "$d/r15" >/dev/null; then
+            warn "rl-agents upgrade job $job has no successful readback."
+          fi
+          s=$(req checked GET "/v1/installs/$id")
+          if [ "$s" != 200 ] || ! jq -e --arg id "$id" --arg h "$host" --arg v "$to" '.id==$id and .appHost==$h and .testHooks==true and .version==$v' "$d/checked" >/dev/null; then
+            warn "rl-agents upgrade job $job has the wrong identity or version."
+          fi
+          t=$(left) || warn "$late"
+          curl -fsS --max-time "$t" "https://$host/healthz" | jq -e --arg id "$id" --arg v "$to" '.ok==true and .installId==$id and .version==$v and .testHooks==true' >/dev/null || warn "rl-agents upgrade job $job has no healthy live readback."
+          say "rl-agents (https://$host): upgrade from $from to $to verified, job $job."

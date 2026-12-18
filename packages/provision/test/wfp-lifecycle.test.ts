@@ -1994,3 +1994,126 @@ describe("delete", () => {
     expect(s.fake.log.length).toBe(n);
   });
 });
+
+describe("signed staging fixture hops", () => {
+  const { v5, bridge, bound } = streamHubReleases(BASE_TEMPLATE);
+  const target = "0.519.0";
+  const versions = [
+    "0.369.0",
+    "0.370.0",
+    "0.372.3",
+    ...Array.from({ length: 146 }, (_, i) => `0.${373 + i}.0`),
+    target,
+  ];
+  const releases = () =>
+    setup({
+      specs: Object.fromEntries(
+        versions
+          .map((v, i) => [
+            v,
+            { template: i < 2 ? v5 : i === 2 ? bridge : bound },
+          ])
+          .concat([
+            ["0.368.5", { template: v5 }],
+            ["0.350.2", { template: v5 }],
+          ]),
+      ),
+    });
+
+  it.each([
+    ["rl-b", "0.368.5"],
+    ["rl-busa", "0.368.5"],
+    ["rl-busb", "0.368.5"],
+    ["rl-agents", "0.350.2"],
+  ])(
+    "replays %s using the signed class introduction outside the newest 20",
+    async (slug, from) => {
+      const s = releases();
+      const seen: string[] = [];
+      const p = s.mk({
+        releaseVersions: async () => versions,
+        fixtureSteps: {
+          find: async () => [],
+          remember: async (name, version, tag) => {
+            seen.push(`${name}/${version}/${tag}`);
+          },
+        },
+      });
+      const { id } = keep(
+        await p.create(
+          input(slug, {
+            version: from,
+            testHooks: true,
+            bundle: "redline",
+            vars: HOOK_VARS,
+            ...(slug === "rl-agents" ? { installId: "izyonrguz25h" } : {}),
+          }),
+        ),
+      );
+      if (slug === "rl-agents") expect(id).toBe("izyonrguz25h");
+      const refusal = await fails(p.upgrade(id, target));
+      expect(refusal).toBeInstanceOf(DoStepRequired);
+      const step = (refusal as DoStepRequired).step;
+      expect(step).toBe("0.372.3");
+      expect(seen).toEqual(["StreamHub/0.372.3/v6"]);
+      expect(s.rel.st.records.length).toBeLessThan(20);
+      for (const to of [step as string, target]) {
+        expect(keep(await p.upgrade(id, to))).toMatchObject({
+          ok: true,
+          id,
+          to,
+        });
+        expect(s.row(id)).toMatchObject({
+          id,
+          slug,
+          version: to,
+          do_migration_tag: "v6",
+        });
+        expect(s.scriptOf(id)?.migrationTag).toBe("v6");
+      }
+    },
+  );
+
+  it.each(["signature", "template", "revoked", "absent"])(
+    "cannot step via a %s failure, even with an indexed hint",
+    async (kind) => {
+      const s = releases();
+      const v = "0.372.3";
+      const reader = s.opts().release;
+      const p = s.mk({
+        release: {
+          ...reader,
+          record: async (version, variant) =>
+            version === v && kind === "signature"
+              ? { record: "{}", signature: "invalid" }
+              : reader.record(version, variant),
+          template: async (version, variant) =>
+            version === v && kind === "template"
+              ? enc("{}")
+              : reader.template(version, variant),
+        },
+        releaseVersions: async () =>
+          versions.filter((x) => x !== v || kind !== "absent"),
+        fixtureSteps: { find: async () => [v], remember: async () => {} },
+      });
+      const { id } = keep(
+        await p.create(
+          input("rl-b", {
+            version: "0.368.5",
+            testHooks: true,
+            bundle: "redline",
+            vars: HOOK_VARS,
+          }),
+        ),
+      );
+      if (kind === "revoked")
+        s.rel.st.floor = signFloor("staging", { revoked: [v] });
+      const error = await fails(p.upgrade(id, target));
+      if (kind === "signature" || kind === "template")
+        expect(error.code).toBe("release_unverified");
+      else
+        expect(error).toMatchObject({ code: "do_step_required", step: null });
+      expect(s.row(id).version).toBe("0.368.5");
+    },
+  );
+});

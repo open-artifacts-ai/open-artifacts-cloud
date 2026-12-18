@@ -10,8 +10,12 @@ import {
   parseTemplate,
 } from "@oa/provision";
 import { RESUME_JOB_MIN_VERSION } from "@oa/provision/versions";
+import { bodyHash } from "@oa/provisioning-contract";
 import { fakeProvisionerRpc } from "@oa/provisioning-contract/fakes";
-import { REDLINE_SCOPE_FIXTURE } from "@oa/provisioning-contract/fixtures";
+import {
+  FIXTURE_IDS,
+  REDLINE_SCOPE_FIXTURE,
+} from "@oa/provisioning-contract/fixtures";
 import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -26,6 +30,13 @@ import {
   claimAccount,
   claimedByOther,
 } from "../../../provisioning/src/routes/writes.js";
+import {
+  FIXTURE_ACTOR,
+  type Fixture,
+  fixtureUpgradeHash,
+  hopId,
+  REHEARSED,
+} from "../../../scheduler/src/provapi/fixture-registry.js";
 import {
   FLEET_VERIFIED_PREFIX,
   fleetConditions,
@@ -547,6 +558,140 @@ describe("upgrade and rollback (5.4)", () => {
     ).toHaveLength(1);
   });
 
+  it.each([FIXTURE_IDS.jobLeo, null])(
+    "matches the contract's staging upgrade hash with signup %s",
+    async (signupId) => {
+      const lease = {
+        environment: "staging",
+        installId: signupId ? "izyonrguz25h" : FIXTURE_IDS.acme,
+        signupId,
+        slug: signupId ? "rl-agents-g2" : "rl-b",
+        topology: "dedicated",
+        createdBy: signupId ? "oidc:42" : "hosted-ops",
+        generation: signupId ? 2 : 1,
+        leaseId: "suite-123",
+        expiresAt: 123,
+        roleState: "retained",
+        role: signupId ? "rl-agents" : "rl-b",
+      } as const;
+      const row = {
+        ...lease,
+        install_id: lease.installId,
+        signup_id: signupId,
+        created_by: lease.createdBy,
+        lease_id: lease.leaseId,
+        expires_at: lease.expiresAt,
+        role_state: lease.roleState,
+      };
+      expect(await fixtureUpgradeHash(row, V1, V2)).toBe(
+        await bodyHash(
+          "system:staging-fixtures" as Parameters<typeof bodyHash>[0],
+          lease.installId,
+          { kind: "upgrade", lease, from: V1, to: V2 },
+        ),
+      );
+    },
+  );
+  it.each([
+    "ready",
+    "operator hold",
+    "changed lease",
+    "lease",
+    "stale row",
+    "wrong signup",
+    "override",
+    "prod",
+  ])(
+    "staging fixtures: rechecks the physical claim before any upload (%s)",
+    async (fault) => {
+      const canary = await active({ slug: "fixture-check", version: V1 });
+      w.db
+        .prepare(
+          "UPDATE installs SET slug='canary',app_host='canary.open-artifacts-staging.app',content_host='canary.open-artifacts-staging.page' WHERE id=?",
+        )
+        .run(canary.installId);
+      const s = await active({
+        slug: "rl-busa",
+        actor: "oidc",
+        actorKey: "oidc:42",
+        testHooks: true,
+        version: V1,
+      });
+      for (const key of [REHEARSED, "platform_verified:" + V2])
+        w.db
+          .prepare(
+            "INSERT INTO platform_state(key,value,updated_at) VALUES (?,1,1)",
+          )
+          .run(key);
+      w.db
+        .prepare(
+          "INSERT INTO staging_fixture_sets(environment,target,updated_at) VALUES ('staging',?,1)",
+        )
+        .run(V2);
+      w.db
+        .prepare(`INSERT INTO staging_fixtures
+        (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,lease_id,expires_at,created_at,updated_at,operator_hold)
+        VALUES ('staging',?,?,'rl-busa','oidc:42','create','redline','dedicated','retained','rl-busa',1,'initial',0,1,1,?)`)
+        .run(s.installId, s.jobId, Number(fault === "operator hold"));
+      if (fault === "lease")
+        w.db
+          .prepare(`INSERT INTO staging_fixture_leases
+        (lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES ('live',?,1,'run','nightly',1,?)`)
+          .run(s.installId, w.clock.t + 100000);
+      if (fault === "prod") (w.env as { OA_ENV: string }).OA_ENV = "prod";
+      const before = w.fake.writes().length;
+      const rowVersion =
+        Number(w.install(s.installId)?.row_version) +
+        Number(fault === "stale row");
+      const registration = w.db
+        .prepare("SELECT * FROM staging_fixtures WHERE install_id=?")
+        .get(s.installId) as unknown as Fixture;
+      const id = seedJob(w, {
+        kind: "upgrade",
+        installId: s.installId,
+        args: {
+          from: V1,
+          to: V2,
+          target: V2,
+          generation: 1,
+          rowVersion,
+          ...(fault === "override" ? { nonAdditive: true } : {}),
+        },
+        actor: "system",
+        actorKey: FIXTURE_ACTOR,
+        signupId: fault === "wrong signup" ? canary.jobId : s.jobId,
+        requestId: hopId(s.installId, 1, V1, V2),
+      });
+      w.db
+        .prepare("UPDATE jobs SET body_hash=? WHERE id=?")
+        .run(await fixtureUpgradeHash(registration, V1, V2), id);
+      if (fault === "changed lease")
+        w.db
+          .prepare(
+            "UPDATE staging_fixtures SET lease_id='changed' WHERE install_id=?",
+          )
+          .run(s.installId);
+      const error = await runManage(
+        w.ctx,
+        event(id),
+        stepRunner(w.clock).step,
+      ).then(
+        () => null,
+        (e) => e,
+      );
+      const r = { job: w.job(id), error };
+      if (fault === "ready") {
+        expect(r.error).toBeNull();
+        expect(r.job?.status).toBe("done");
+        expect(w.install(s.installId)?.version).toBe(V2);
+      } else {
+        expect(r.job?.status).toBe("failed");
+        expect(w.fake.writes()).toHaveLength(before);
+        expect(w.install(s.installId)?.version).toBe(V1);
+      }
+    },
+  );
+
   it("#1343: an install on DO tag v3, to a release binding BusHub: do_step_required names the step, and the fleet halt shows it", async () => {
     // The server template binds BusHub (#1425): the target. The step,
     // 0.24.5, is the same template with BusHub added but unbound. V2 binds
@@ -600,6 +745,7 @@ describe("upgrade and rollback (5.4)", () => {
     expect(r.job).toMatchObject({
       status: "failed",
       error_code: "do_step_required",
+      intermediate_version: STEP,
     });
     // #461: the step's text first, then the refusal's redacted reason.
     const msg = String(r.job?.error_message ?? "");

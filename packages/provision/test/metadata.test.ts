@@ -1456,6 +1456,43 @@ describe("DOCS_PREVIEW var (staging only)", () => {
 // open-artifacts#3910: page_chat is appended to FEATURES on staging and
 // test-hook installs, omitted on prod non-test installs, and refused from
 // prod callers.
+it("grants bus to the exact registered generation only on staging", () => {
+  const host = "rl-busa-g2.open-artifacts-staging.app";
+  const fixtureBus = { installId: inst().id, appHost: host };
+  const flags = (
+    appHost = host,
+    grant = fixtureBus,
+    testHooks = true,
+    env: "staging" | "prod" = "staging",
+  ) =>
+    String(
+      text(
+        userWorkerMetadata(
+          inst({ appHost, testHooks }),
+          res({ env, fixtureBus: grant, mode: "update" }),
+        ).bindings,
+        "FEATURES",
+      ),
+    ).split(",");
+  expect(flags()).toContain("bus");
+  expect(
+    flags(host, { ...fixtureBus, installId: "izzzzzzzzzzz" }),
+  ).not.toContain("bus");
+  expect(flags(host, fixtureBus, false)).not.toContain("bus");
+  for (const name of [
+    "rl-a-g2",
+    "rl-busa-g02",
+    "rl-busa-g2-other",
+    "rl-busa2-g2",
+  ]) {
+    const h = name + ".open-artifacts-staging.app";
+    expect(flags(h, { ...fixtureBus, appHost: h })).not.toContain("bus");
+  }
+  expect(
+    flags(host.replace("-staging", ""), fixtureBus, false, "prod"),
+  ).not.toContain("bus");
+});
+
 describe("page_chat feature flag (staging and test-hook installs only)", () => {
   const featuresOf = (
     i: Partial<InstallMetaInput> = {},

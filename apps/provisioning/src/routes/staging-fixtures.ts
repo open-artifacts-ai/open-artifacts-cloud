@@ -1,0 +1,323 @@
+// Private to the existing main-pinned redline-staging.yml OIDC principal.
+// The runner names no host, install, owner, lease duration or auth policy.
+import {
+  CreateInstallSchema,
+  RedlineCredsSchema,
+  STAGING_TEST_DOMAIN,
+} from "@oa/provisioning-contract";
+import { z } from "zod";
+import {
+  BUS_TEST_SUSPENSION,
+  ENABLED,
+  FIXTURES,
+  fixtureMode,
+  IDLE,
+  isRole,
+  PROVEN,
+  pendingId,
+  readSet,
+  requiredRoles,
+  slugFor,
+  stable,
+  VERIFIED,
+} from "../../../scheduler/src/provapi/fixture-registry.js";
+import {
+  policyFor,
+  readLive,
+  reconcileFixtures,
+} from "../../../scheduler/src/provapi/fixture-roles.js";
+import {
+  finishSet,
+  pending,
+  type Snapshot,
+  selectSet,
+} from "../../../scheduler/src/provapi/fixture-set.js";
+import { ApiError } from "../errors.js";
+import { platformRelease } from "../services/cache.js";
+import { holdJob } from "../services/job-wait.js";
+import { guard } from "../services/jobs.js";
+import { createInstall } from "./create.js";
+import type { HandlerArgs } from "./handlers.js";
+import { lifecycleWrite } from "./writes.js";
+
+type Caller = Pick<HandlerArgs, "env" | "ctx" | "principal" | "surface">;
+const input = z
+  .object({
+    action: z.enum(["prepare", "cutover", "acquire", "finish", "recovery"]),
+    suite: z.enum(["candidate", "nightly"]),
+    target: z.string().refine(stable),
+    revision: z.number().int().nonnegative().optional(),
+    passed: z.boolean().optional(),
+    setupFailed: z.boolean().optional(),
+    practice: z.boolean().optional(),
+    wait: z.boolean().optional(),
+  })
+  .strict();
+
+// A terminally failed, never published generation can be queued for 06b
+// without changing the retained binding. A queued job is always resumed,
+// never abandoned. There is one extra generation per target at most.
+async function retireFailedPrepare(
+  a: Caller,
+  id: string,
+  original: string,
+  generation: number,
+  target: string,
+  revision: number,
+  now: number,
+) {
+  const result =
+    await a.env.PLATFORM_DB.prepare(`UPDATE staging_fixtures AS f SET
+    role_state='retiring',retire_at=?1,expires_at=?1,updated_at=?1
+    WHERE install_id=?2 AND role_state='preparing' AND created_by=?3
+      AND replaces_id=?4 AND generation=?5 AND provenance='create' AND topology='dedicated'
+      AND operator_hold=0 AND ${IDLE} AND ${ENABLED}
+      AND NOT EXISTS(SELECT 1 FROM jobs WHERE install_id=f.install_id AND status IN ('queued','running'))
+      AND NOT EXISTS(SELECT 1 FROM installs WHERE id=f.install_id AND lease_until>?1)
+      AND EXISTS(SELECT 1 FROM staging_fixture_sets WHERE target=?6 AND revision=?7 AND ${VERIFIED}
+        AND NOT EXISTS(SELECT 1 FROM json_each(staging_fixture_sets.bindings) WHERE json_extract(value,'$.installId')=f.install_id))
+      AND EXISTS(SELECT 1 FROM staging_fixtures old WHERE old.role=f.role AND old.install_id=?4
+        AND old.role_state='retained' AND old.repair='replace' AND old.operator_hold=0)
+      AND EXISTS(SELECT 1 FROM jobs j JOIN signups s ON s.signup_id=j.id
+        WHERE j.id=f.signup_id AND j.install_id=f.install_id AND j.signup_id=j.id
+          AND j.kind='create' AND j.actor_kind='oidc' AND j.actor_key=f.created_by
+          AND s.test_hooks=1 AND s.source='admin' AND s.owner_sub IS NULL AND s.slug=f.slug
+          AND (s.install_id IS NULL OR s.install_id=f.install_id)
+          AND ((j.status='failed' AND s.status='failed')
+            OR (j.status='done' AND s.status='ready' AND (f.repair='replace' OR EXISTS(
+             SELECT 1 FROM jobs proof WHERE proof.install_id=f.install_id AND proof.kind='redline_creds'
+             AND proof.actor_key=f.created_by AND proof.status='failed' AND proof.request_id=?8)))))
+    RETURNING install_id`)
+      .bind(
+        now,
+        id,
+        a.principal.actorKey,
+        original,
+        generation,
+        target,
+        revision,
+        pendingId(id, generation, target),
+      )
+      .first();
+  return !!result;
+}
+
+// A killed #1954 run may miss its finally block. Restore only its own
+// suspension after the test lease ends. Never resume an operator hold.
+async function restoreBus(
+  a: Caller,
+  target: string,
+  revision: number,
+  now: number,
+) {
+  const sql = `SELECT f.install_id, j.id, j.request_id FROM ${FIXTURES}
+    JOIN jobs j ON j.id=(SELECT id FROM jobs
+      WHERE install_id=f.install_id AND kind IN ('suspend','resume') AND status='done'
+      ORDER BY created_at DESC,id DESC LIMIT 1)
+    WHERE f.role='rl-busb' AND f.role_state='retained' AND f.operator_hold=0 AND f.migration_held=0
+      AND st.state='suspended' AND st.install_state='active' AND st.suspend_reason=?2
+      AND j.kind='suspend' AND j.actor_kind='oidc' AND j.actor_key=?3 AND json_extract(j.args,'$.reason')=?2
+      AND st.suspended_at BETWEEN j.created_at AND j.updated_at
+      AND st.active_job_id IS NULL AND coalesce(st.lease_until,0)<=?1
+      AND ${PROVEN} AND ${IDLE} AND ${ENABLED} AND EXISTS (
+        SELECT 1 FROM staging_fixture_sets WHERE target=?4 AND revision=?5 AND ${VERIFIED})`;
+  const bindings = [
+    now,
+    BUS_TEST_SUSPENSION,
+    a.principal.actorKey,
+    target,
+    revision,
+  ];
+  const job = await a.env.PLATFORM_DB.prepare(sql)
+    .bind(...bindings)
+    .first<{ install_id: string; id: string; request_id: string }>();
+  if (!job || !/^rl\d+-\d+-busb-suspend$/.test(job.request_id)) return;
+  await lifecycleWrite(
+    {
+      ...a,
+      route: "R8",
+      reach: "own",
+      input: {
+        params: { id: job.install_id },
+        body: { requestId: "fixture-resume-" + job.id },
+      },
+    },
+    [
+      guard(
+        a.env,
+        sql + " AND j.id=?6 AND j.request_id=?7",
+        ...bindings,
+        job.id,
+        job.request_id,
+      ),
+    ],
+  );
+}
+
+// Interrupted prepares resume the same generation. Reservation, signup,
+// lifecycle, and job commit together. Sweep restarts a lost Workflow start.
+async function repairs(a: Caller, target: string, now: number) {
+  const db = a.env.PLATFORM_DB;
+  const set = await readSet(db);
+  if (!set || set.target !== target) return;
+  const required = requiredRoles();
+  if (required.has("rl-busb")) await restoreBus(a, target, set.revision, now);
+  const pending = await db
+    .prepare(`SELECT f.role, f.install_id, p.install_id AS successor,
+    (SELECT max(generation) FROM staging_fixtures WHERE role=f.role) AS latest,
+    (SELECT count(*) FROM staging_fixtures WHERE role=f.role AND prepared_for=?1) AS attempts
+    FROM staging_fixtures f
+    LEFT JOIN staging_fixtures p ON p.role=f.role AND p.role_state='preparing' AND p.replaces_id=f.install_id
+    WHERE f.role_state='retained' AND f.repair='replace' AND f.operator_hold=0 AND f.topology='dedicated'
+    ORDER BY f.role LIMIT 5`)
+    .bind(target)
+    .all<{
+      role: string;
+      install_id: string;
+      successor: string | null;
+      latest: number;
+      attempts: number;
+    }>();
+  for (const item of pending.results) {
+    if (!isRole(item.role) || !required.has(item.role)) continue;
+    const prev = await readLive(db, item.install_id, now);
+    if (!prev || prev.role !== item.role || prev.repair !== "replace") continue;
+    const role = item.role;
+    const resume =
+      item.successor &&
+      !(await retireFailedPrepare(
+        a,
+        item.successor,
+        item.install_id,
+        item.latest,
+        target,
+        set.revision,
+        now,
+      ));
+    const generation = item.latest + Number(!resume);
+    const slug = slugFor(role, generation);
+    const { tier, ...auth } = policyFor(role, prev.vars, prev.tier);
+    if (!resume || !item.successor) {
+      if (item.attempts >= 2) continue;
+      const body = CreateInstallSchema.parse({
+        requestId: `fixture-create-${item.install_id}-${generation}`,
+        slug,
+        ownerEmail: "redline-owner@" + STAGING_TEST_DOMAIN,
+        tier,
+        auth: {
+          providers: auth.providers,
+          domains: auth.domains,
+          ...(auth.domainCodes ? { domainCodes: true } : {}),
+        },
+        testHooks: true,
+        version: target,
+      });
+      await createInstall(
+        { ...a, route: "R4", reach: "own", input: { body } },
+        {
+          role,
+          generation,
+          previousGeneration: prev.generation,
+          previous: prev.install_id,
+          rowVersion: prev.row_version,
+          target,
+          revision: set.revision,
+        },
+      );
+    } else {
+      const fresh = await readLive(db, item.successor, now);
+      if (
+        !fresh ||
+        fresh.slug !== slug ||
+        fresh.generation !== generation ||
+        fresh.version !== target ||
+        fresh.role_state !== "preparing" ||
+        fresh.created_by !== a.principal.actorKey ||
+        fresh.replaces_id !== item.install_id ||
+        fresh.verified_version === target
+      )
+        continue;
+      const requestId = pendingId(fresh.install_id, generation, target);
+      if (
+        await db
+          .prepare("SELECT 1 FROM jobs WHERE actor_key=?1 AND request_id=?2")
+          .bind(a.principal.actorKey, requestId)
+          .first()
+      )
+        continue;
+      const body = RedlineCredsSchema.parse({ requestId, revoke: true });
+      await lifecycleWrite({
+        ...a,
+        route: "R26",
+        reach: "own",
+        input: { params: { id: fresh.install_id }, body },
+      });
+    }
+  }
+}
+
+export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
+  const { env, principal: p } = a;
+  if (
+    env.OA_ENV !== "staging" ||
+    p.kind !== "oidc" ||
+    p.oidcWorkflow !== "redline" ||
+    !p.fixtureRun
+  )
+    throw new ApiError("forbidden");
+  const parsed = input.safeParse(raw);
+  if (!parsed.success) throw new ApiError("invalid_input");
+  const { action, target, suite, passed, revision } = parsed.data;
+  const r = {
+    runId: p.fixtureRun,
+    target,
+    suite,
+    practice: parsed.data.practice,
+  };
+  const db = env.PLATFORM_DB;
+  const now = Date.now();
+  // A new release may have arrived. Completion still belongs to the old run.
+  if (action === "finish")
+    return finishSet(db, r, now, passed === true, parsed.data.setupFailed);
+  if (platformRelease(env) !== target) return { status: "blocked" };
+  const mode = await fixtureMode(db, target);
+  if (mode === "blocked") return { status: mode };
+  if (action === "recovery") {
+    const due =
+      mode === "active" &&
+      (await db
+        .prepare(`SELECT suite FROM staging_fixture_coverage
+      WHERE tag=?1 AND state='pending' AND NOT EXISTS (SELECT 1 FROM staging_fixture_coverage
+        WHERE tag=?1 AND suite='nightly' AND state<>'pending') ORDER BY suite DESC LIMIT 1`)
+        .bind(target)
+        .first<{ suite: string }>());
+    if (!due) return { status: "blocked" };
+    // A stranded release gate gets a full staging-only proof. It cannot
+    // change the failed release workflow or authorize production.
+    if (due.suite === "candidate") await pending(db, r, now);
+  }
+  if (action === "prepare" || action === "recovery") {
+    const state = await reconcileFixtures(env, now);
+    if (state === "blocked" || state === "observe") return { status: state };
+    await repairs(a, target, now);
+    if (
+      parsed.data.wait &&
+      suite === "candidate" &&
+      env.JOB_WAIT &&
+      state !== "ready"
+    ) {
+      const job = await db
+        .prepare(`SELECT j.id,j.updated_at FROM jobs j JOIN staging_fixtures f ON j.install_id=f.install_id
+        WHERE j.status IN ('queued','running') AND f.role_state IN ('retained','preparing')
+        AND (f.role='rl-a' OR NOT EXISTS (SELECT 1 FROM staging_fixture_sets WHERE revision>0))
+        ORDER BY f.role LIMIT 1`)
+        .first<{ id: string; updated_at: number }>();
+      if (job) {
+        await holdJob(env, job.id, 20_000, job.updated_at);
+        return { status: "waiting" };
+      }
+    }
+    return selectSet(db, r, Date.now(), "prepare");
+  }
+  return selectSet(db, r, now, action, { revision });
+}

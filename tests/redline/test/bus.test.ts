@@ -18,7 +18,7 @@ import { holdSocket, textFrame } from "../src/ws.ts";
 // network but a loopback socket). A bus case that cannot tell a broken bus
 // from an off one, or that leaks a token into a message, proves nothing.
 
-const APP = "https://rl-l.example.test";
+const APP = "https://rl-l.open-artifacts-staging.app";
 const TOKEN = "oa_machine_secretsecretsecret";
 const PAT = "oat_secret_pat_value";
 const COOKIE = "__Host-oa_session=sesssecret";
@@ -441,9 +441,26 @@ describe("holdSocket on a loopback server", () => {
 
 describe("liveBusIo (P51's live seam), up to the socket", () => {
   const HOOK = "hook-key-secret";
-  const live = (h: Handler) => liveBusIo({}, site(h).fetch);
+  const identity = { installId: "iaaaaaaaaaaa", version: "0.1.2", runId: "10" };
+  const live = (h: Handler) =>
+    liveBusIo(
+      {},
+      site(async (req) => {
+        if (req.url.endsWith("/healthz"))
+          return Response.json({ ...identity, ok: true, testHooks: true });
+        if (
+          req.url.endsWith("/__test/session") &&
+          (await req.clone().text()) === "{}"
+        )
+          return Response.json(
+            { error: { code: "not_found", details: { reason: "bad_input" } } },
+            { status: 404 },
+          );
+        return h(req);
+      }).fetch,
+    );
   const open = (io: ReturnType<typeof liveBusIo>) =>
-    io.open({ app: APP, pat: PAT, hookKey: HOOK });
+    io.open({ app: APP, pat: PAT, hookKey: HOOK, ...identity });
 
   it("a bus that answers 404 is off: nothing else is called", async () => {
     const seen: string[] = [];

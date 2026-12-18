@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "consumers": {
+    "redline-staging.yml": ["rl-a"],
+    "redline-nightly.yml": ["rl-a", "rl-b", "rl-busa", "rl-busb"],
+    "staging-test-member.yml": ["rl-agents"]
+  },
+  "roles": {
+    "rl-a": {
+      "tier": "team",
+      "testDomain": "guests.oa-redline-a.fyi",
+      "tenant": "oa-redline-a.fyi",
+      "bus": false
+    },
+    "rl-b": {
+      "tier": "business",
+      "testDomain": "guests.oa-redline-c.fyi",
+      "tenant": "oa-redline-c.fyi",
+      "bus": false
+    },
+    "rl-busa": {
+      "tier": "team",
+      "testDomain": "oa-redline-a.fyi",
+      "tenant": "",
+      "bus": true
+    },
+    "rl-busb": {
+      "tier": "team",
+      "testDomain": "oa-redline-a.fyi",
+      "tenant": "",
+      "bus": true
+    },
+    "rl-agents": {
+      "tier": "inherit",
+      "testDomain": "oa-redline-a.fyi",
+      "tenant": "",
+      "bus": true,
+      "optional": true
+    }
+  }
+}

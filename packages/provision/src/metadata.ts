@@ -294,6 +294,7 @@ export interface ResourceMetaInput {
    * feature on top of what their tier grants. Never read when env is prod.
    */
   busSlugs?: readonly string[];
+  fixtureBus?: { installId: string; appHost: string };
   /**
    * Staging only (open-artifacts#2325): every install gets `bus`, not just the
    * named slugs, except red-line fixtures (slugs starting `rl-`; named slugs
@@ -493,6 +494,12 @@ export function userWorkerMetadata(
   const bus =
     (r.env === "staging" &&
       ((r.busAll === true && !slug.startsWith("rl-")) ||
+        (i.testHooks &&
+          /^rl-(?:busa|busb|agents)-g[1-9]\d*\.open-artifacts-staging\.app$/.test(
+            i.appHost,
+          ) &&
+          r.fixtureBus?.installId === i.id &&
+          r.fixtureBus.appHost === i.appHost) ||
         (busSlugOk(slug) && (r.busSlugs ?? []).includes(slug)))) ||
     (r.env === "prod" && r.busAllProd === true && !slug.startsWith("rl-"));
   // open-artifacts#3910: page chat is on for staging and test-hook installs;

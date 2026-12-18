@@ -1,9 +1,9 @@
 # The red-line suite (P5) and the provisioning probes (design v7 12.2) against
 # staging, on demand, for one release tag. The redline job mints GitHub OIDC
 # JWTs (the staging Provisioning API's and both inventories' audiences, 4.4 and
-# 6.3) into 0600 files under RUNNER_TEMP, upgrades rl-a and rl-b to the tag
-# through the staging API (R5) at the same time and takes this run's rl-a and
-# rl-b credentials from it (R26, sealed to a key that lives only in this run).
+# 6.3) into 0600 files under RUNNER_TEMP. Preparation runs outside redline.
+# Admission leases a verified revision before fetching credentials for the
+# selected roles (R26, sealed to a key that lives only in this run).
 # Every file reaches the suite by path (REDLINE_TARGETS.secretsDir), never as
 # env, and is scanned for in the reports before upload. The job ends with the
 # R26 revoke for both installs and the removal of every file, whatever happened
@@ -74,7 +74,30 @@ on:
   # The nightly (redline-nightly.yml). Not a prod gate: the gate reads this
   # file's own runs, event workflow_dispatch, and a called run is neither.
   workflow_call:
+    outputs:
+      fixture_status:
+        value: ${{ jobs.finish-fixtures.outputs.status == 'pending' && 'pending' || jobs.fixtures.outputs.status }}
+      fixture_alert:
+        value: ${{ jobs.fixtures.outputs.alert }}
+      fixture_revision:
+        value: ${{ jobs.fixtures.outputs.revision }}
+      fixture_proven_run:
+        value: ${{ jobs.finish-fixtures.outputs.proven_run || jobs.fixtures.outputs.proven_run }}
+      fixture_maintenance:
+        value: ${{ jobs.fixtures.outputs.maintenance }}
     inputs:
+      fixture_action:
+        type: string
+        default: ""
+      fixture_revision:
+        type: string
+        default: ""
+      fixture_practice:
+        type: boolean
+        default: false
+      nightly_record:
+        type: boolean
+        default: false
       tag:
         type: string
         required: true
@@ -131,7 +154,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || 'redline' }}
+  # A prepare never queues behind or evicts a gate. Only publication and
+  # running the suite use the global redline group.
+  group: ${{ inputs.caller_only && format('redline-caller-{0}', github.run_id) || (inputs.fixture_action == 'prepare' || inputs.fixture_action == 'recovery') && (inputs.t19_full && 'fixture-nightly' || 'fixture-candidate') || 'redline' }}
   cancel-in-progress: false
 
 jobs:
@@ -173,7 +198,7 @@ jobs:
   # scripts/ci/platform-tags.sh). Read-only, with main's script and constants
   # and the staging deploy Environment's token; no other job sees it.
   platform-tags:
-    if: ${{ !inputs.caller_only }}
+    if: ${{ !inputs.caller_only && inputs.fixture_action == '' }}
     runs-on: ubuntu-latest
     environment: hosted-staging-deploy
     permissions:
@@ -211,6 +236,42 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bash scripts/ci/do-orphans.sh
+  # The main-pinned workflow alone may prepare or publish fixture sets.
+  # No deployment tokens, release checkout, test credentials or install inputs.
+  fixtures:
+    needs: platform-tags
+    if: ${{ !cancelled() && !inputs.caller_only && (inputs.fixture_action != '' || needs.platform-tags.result == 'success') }}
+    runs-on: ubuntu-latest
+    environment: redline-staging
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      status: ${{ steps.fixture.outputs.status }}
+      proven_run: ${{ steps.fixture.outputs.proven_run }}
+      revision: ${{ steps.fixture.outputs.revision }}
+      snapshot: ${{ steps.fixture.outputs.snapshot }}
+      alert: ${{ steps.fixture.outputs.alert }}
+      maintenance: ${{ steps.fixture.outputs.maintenance }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: fixture
+        env:
+          FIXTURE_ACTION: ${{ inputs.fixture_action }}
+          TAG: ${{ inputs.tag }}
+          REVISION: ${{ inputs.fixture_revision }}
+          FULL: ${{ inputs.t19_full }}
+          PRACTICE: ${{ inputs.fixture_practice || (inputs.t19_full && !inputs.nightly_record && inputs.fixture_action == '') }}
+        run: node --experimental-strip-types scripts/ci/cloud-redline-fixtures.ts
+
   # T19 beside the suite (#1730): the dashboard against rl-a
   # (apps/dashboard/e2e/staging). No Environment and no id-token: it can't
   # mint OIDC JWTs and can't see the Environment's secrets or variables (so
@@ -255,7 +316,8 @@ jobs:
   # (or with a value that is not a number) there is no rerun here either.
   t19:
     name: t19
-    needs: platform-tags
+    needs: [platform-tags, fixtures]
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -556,9 +618,13 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   redline:
-    needs: platform-tags
+    needs: [platform-tags, fixtures]
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
     runs-on: ubuntu-latest
     environment: redline-staging
+    outputs:
+      # No retry is possible after either lane has seen a test credential.
+      setup_failed: ${{ (steps.bringup.outcome == 'failure' || steps.staged.outcome == 'failure') && steps.product.outcome == 'skipped' && steps.handoff-up.outcome != 'success' }}
     # The OIDC principal (4.4): this job only, never the workflow. `actions:
     # read` is for the t19 hand-off (this run's artifacts).
     permissions:
@@ -671,6 +737,9 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           REDLINE_TARGETS_BASE: ${{ vars.REDLINE_TARGETS }}
+          REDLINE_FIXTURES: ${{ needs.fixtures.outputs.snapshot }}
+          FIXTURE_STATUS: ${{ needs.fixtures.outputs.status }}
+          REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
           # JSON ids only (accountId, platformDbId, signupsQueueId,
           # replaySignupId); the token file's path is built below, not a var.
           REDLINE_STG_PROVISIONER_BASE: ${{ vars.REDLINE_STG_PROVISIONER }}
@@ -687,6 +756,11 @@ jobs:
           # secret on rl-a and rl-b accepts (#676, #677). Public, not a secret.
           t="$RUNNER_TEMP/redline-turnstile-token"
           printf '%s' 'XXXX.DUMMY.TOKEN.XXXX' > "$t"
+          if [ "${FIXTURE_STATUS:-}" = ready ]; then
+            test -n "$REDLINE_FIXTURES"
+            REDLINE_TARGETS_BASE=$(node --experimental-strip-types tests/redline/scripts/provisioning.ts resolve-targets)
+            echo "REDLINE_FIXTURES=$REDLINE_FIXTURES" >> "$GITHUB_ENV"
+          fi
           targets=$(jq -c --arg d "$d" --arg t "$t" '. + {secretsDir: $d} | .a.turnstileFile = $t | .b.turnstileFile = $t' <<< "$REDLINE_TARGETS_BASE")
           # The prod probe reads its files from secretsDir; the inventory
           # origin is the only prod field it needs from here. Only with its
@@ -752,6 +826,15 @@ jobs:
           name: redline-staged-version
           path: ${{ runner.temp }}/redline-staged/version.txt
           if-no-files-found: error
+      # Only consume the nightly after both retained installs and their
+      # keys have been checked, before either lane can run product tests.
+      - if: inputs.nightly_record && steps.staged.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: redline-nightly-${{ inputs.tag }}
+          path: ${{ runner.temp }}/redline-staged/version.txt
+          if-no-files-found: error
+          retention-days: 90
       # The t19 hand-off (header comment): waits for the t19 job's public key
       # (it is normally up long before bring-up ends), seals rl-a's hook key to
       # it and uploads it with the staged version. Only after rl-a and rl-b
@@ -840,7 +923,7 @@ jobs:
           # The install data T19 reads (public origins and ids, no secret, no
           # secretsDir, no prod or Turnstile fields): the t19 job can't read
           # the Environment's REDLINE_TARGETS variable itself.
-          jq -c '{mode, a: {name: .a.name, installId: .a.installId, app: .a.app, testDomain: .a.testDomain}, b: {name: .b.name, installId: .b.installId, app: .b.app}}' <<< "$REDLINE_TARGETS" > "$out/targets.json"
+          jq -c '{mode, fixtureRevision, a: {name: .a.name, installId: .a.installId, app: .a.app, testDomain: .a.testDomain}, b: {name: .b.name, installId: .b.installId, app: .b.app}} | if .fixtureRevision == null then del(.fixtureRevision) else . end' <<< "$REDLINE_TARGETS" > "$out/targets.json"
       - id: handoff-up
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.t19-key.outcome == 'success'
@@ -877,7 +960,8 @@ jobs:
           if [ "${REDLINE_NO_PROD:-}" != 1 ] && [ -s "$RUNNER_TEMP/redline-secrets/REDLINE_PROD_R2_TOKEN" ]; then
             pnpm --filter @oa/redline provisioning mint-oidc prodInventory
           fi
-      - name: Run the suite
+      - id: product
+        name: Run the suite
         env:
           # The smoke for a gate run, the long suite for the nightly (above).
           SUITE: ${{ inputs.t19_full && 'full' || 'smoke' }}
@@ -1014,3 +1098,35 @@ jobs:
         run: |
           echo "the t19 job got no key from this attempt, so T19 did not run against this release: re-run all jobs, not only the failed ones"
           exit 1
+
+  finish-fixtures:
+    needs: [fixtures, redline, t19]
+    if: ${{ always() && inputs.fixture_action == '' && needs.fixtures.outputs.status == 'ready' }}
+    runs-on: ubuntu-latest
+    environment: redline-staging
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      proven_run: ${{ steps.finish.outputs.proven_run }}
+      status: ${{ steps.finish.outputs.status }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - id: finish
+        name: Record the terminal verdict and release only this run's leases
+        env:
+          FIXTURE_ACTION: finish
+          TAG: ${{ inputs.tag }}
+          FULL: ${{ inputs.t19_full }}
+          PRACTICE: ${{ inputs.fixture_practice || (inputs.t19_full && !inputs.nightly_record && inputs.fixture_action == '') }}
+          SETUP_FAILED: ${{ needs.redline.outputs.setup_failed }}
+          PASSED: ${{ needs.redline.result == 'success' && needs.t19.result == 'success' }}
+        run: node --experimental-strip-types scripts/ci/cloud-redline-fixtures.ts

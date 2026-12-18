@@ -14,6 +14,7 @@ import {
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
+import { ACTIVE_MEMBER } from "../../../scheduler/src/provapi/fixture-registry.js";
 import { billingTiersOf } from "../billing-tiers.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
@@ -267,7 +268,14 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
     row.sealed !== null
   ) {
     const r = await a.env.PLATFORM_DB.prepare(
-      "UPDATE jobs SET sealed = NULL WHERE id = ? AND sealed IS NOT NULL RETURNING ? AS sealed",
+      `UPDATE jobs SET sealed = NULL WHERE id = ? AND sealed IS NOT NULL
+       ${
+         p.oidcWorkflow === "test-member"
+           ? `AND EXISTS(SELECT 1 FROM install_status st
+          WHERE st.install_id=jobs.install_id AND ${ACTIVE_MEMBER})`
+           : ""
+       }
+       RETURNING ? AS sealed`,
     )
       .bind(row.id, row.sealed)
       .first<{ sealed: string }>();

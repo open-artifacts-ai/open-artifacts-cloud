@@ -13,6 +13,10 @@ import { retryBackoff } from "@oa/provision";
 import { STAGING_TEST_DOMAIN } from "@oa/provision/names";
 import type { InstallDetail } from "@oa/provisioning-contract";
 import {
+  HOOK_BUDGET,
+  proveStagingHook,
+} from "../../../scripts/ops/staging-hook-probe.ts";
+import {
   BusError,
   busState,
   connectRequest,
@@ -22,11 +26,7 @@ import {
 } from "./bus.ts";
 import { directoryChange } from "./coordination.ts";
 import { boundFetch, InfraError } from "./fetch-timeout.ts";
-import {
-  claimCappedSlot,
-  HookBudgetError,
-  wrongKeyLedger,
-} from "./hook-ledger-compat.ts";
+import { claimCappedSlot, wrongKeyLedger } from "./hook-ledger-compat.ts";
 import {
   BUS_A,
   BUS_B,
@@ -40,10 +40,10 @@ import {
   CASE_JOB_WITHIN_MS,
   ensureResumed,
   type PairSide,
+  waitBusPair,
   writeBusPair,
   writeBusPairError,
 } from "./hosted-bus.ts";
-import { hookReason } from "./http.ts";
 import {
   AUDIENCES,
   type AudienceKey,
@@ -71,7 +71,12 @@ import {
 } from "./provisioning.ts";
 import { gitSchemaOf } from "./schema.ts";
 import { newRecipient, openSealed, parseCreds } from "./seal.ts";
-import { readSecretFile, secretFileName } from "./targets.ts";
+import {
+  addresses,
+  fixtureTargets,
+  readSecretFile,
+  secretFileName,
+} from "./targets.ts";
 import { holdSocket } from "./ws.ts";
 
 // The live wiring of src/provisioning.ts: real fetch (bounded), the wall
@@ -143,9 +148,21 @@ export function liveBusIo(
 ): BusIo {
   const m = mask(env);
   return {
-    async open({ app, pat, hookKey }) {
+    async open({ app, pat, hookKey, installId, version, runId }) {
       const site = { app, fetch: fetchImpl };
       if ((await busState(site, pat)) === "off") return "off";
+      await proveStagingHook({ app, installId, version, runId }, hookKey, {
+        fetch: fetchImpl,
+        now: Date.now,
+        wait: retryBackoff,
+        pace: (origin, deadline) =>
+          claimCappedSlot(wrongKeyLedger(origin), {
+            deadline,
+            now: Date.now,
+            sleep: retryBackoff,
+          }),
+        record: (line) => out(line + "\n"),
+      });
       // Single-shot, on purpose: this call is outside the hook ledger and
       // transportFetch's paced retry, so a retry would spend an RL_ANON slot
       // nothing counts (#155).
@@ -249,27 +266,7 @@ export async function mintFiles(
 }
 
 /** How long a new TEST_HOOK_KEY may take to reach the edge (#bring-up). */
-export const HOOK_KEY_WITHIN_MS = 90_000;
-
-/**
- * R26 rotates the install's TEST_HOOK_KEY secret; the edge can serve the old
- * one for a while, and a hook answers 404 on a key mismatch. Polls the
- * install with the new key until it is accepted, within HOOK_KEY_WITHIN_MS;
- * an InfraError otherwise.
- *
- * The call is POST /__test/key_check, a path that names no hook: the server
- * checks the key first, so a right key gets the 404 refusal "bad_route"
- * (apps/server/src/test-hooks: audit row "refused" under hook "unknown", no
- * user, session or state touched), and a wrong key gets the bare 404 (audit
- * "denied", under "unknown", so the guard's session denied-row count is
- * unaffected). Until the new key is served, each check carries a wrong key,
- * so RL_ANON is charged for it: each takes a slot of the install's
- * wrong-key ledger (`pace`, on the run's own clock; the app's whole ledger
- * before public #3200), at most 25 a minute; polls one per POLL_MS stay under
- * it. Before #3200 a full ledger waits, up to the deadline; from #3200 it is
- * refused at once. The InfraError says how long it waited and how many
- * checks it sent.
- */
+export const HOOK_KEY_WITHIN_MS = HOOK_BUDGET;
 export async function waitHookKey(
   run: Run,
   app: string,
@@ -277,54 +274,28 @@ export async function waitHookKey(
   pace: (app: string, deadline: number) => Promise<unknown> = (a, deadline) =>
     claimCappedSlot(wrongKeyLedger(a), {
       deadline,
-      now: () => run.io.now(),
-      sleep: (ms) => run.io.wait(ms),
+      now: run.io.now,
+      sleep: run.io.wait,
     }),
-  within: number = HOOK_KEY_WITHIN_MS,
+  within = HOOK_KEY_WITHIN_MS,
+  installId = [run.c.rlA, run.c.rlB].find((t) => t.app === app)?.id,
 ): Promise<void> {
-  // One deadline for the whole wait: a ledger claim gives up at it, and each
-  // request is cut off at it, so the total never runs past `within`.
-  const t0 = run.io.now();
-  const deadline = t0 + within;
-  let sends = 0;
-  const fail = (why = "hooks answer 404 on a key mismatch") =>
-    new InfraError(
-      `the new hook key was not accepted within ${Math.round(within / 1000)} s of R26 ` +
-        `(${why}; waited ${((run.io.now() - t0) / 1000).toFixed(1)} s, ${sends} key check${sends === 1 ? "" : "s"} sent)`,
+  if (!installId) throw new InfraError("unknown staging fixture");
+  try {
+    await proveStagingHook(
+      { app, installId, version: run.c.version, runId: run.c.runId },
+      key,
+      {
+        fetch: run.io.fetch,
+        now: run.io.now,
+        wait: run.io.wait,
+        pace,
+        record: (line) => out(line + "\n"),
+      },
+      within,
     );
-  for (;;) {
-    if (deadline - run.io.now() <= 0) throw fail();
-    try {
-      await pace(app, deadline);
-    } catch (e) {
-      if (e instanceof HookBudgetError)
-        throw fail(
-          `the hook budget had no room before the deadline: ${e.message}`,
-        );
-      throw e;
-    }
-    const left = deadline - run.io.now();
-    if (left <= 0) throw fail();
-    try {
-      sends++;
-      const res = await run.io.fetch(`${app}/__test/key_check`, {
-        method: "POST",
-        redirect: "manual",
-        signal: AbortSignal.timeout(left),
-        headers: {
-          authorization: `Bearer ${key}`,
-          "content-type": "application/json",
-        },
-        body: "{}",
-      });
-      const text = await res.text();
-      if (res.status === 404 && hookReason(text) === "bad_route") return;
-    } catch {
-      // No answer (or cut off at the deadline): try again until it.
-    }
-    const rest = deadline - run.io.now();
-    if (rest <= 0) throw fail();
-    await run.io.wait(Math.min(POLL_MS, rest));
+  } catch (e) {
+    throw new InfraError((e as Error).message);
   }
 }
 
@@ -384,7 +355,8 @@ async function pairSide(run: Run, id: string, slug: string): Promise<PairSide> {
   const d = await ownDetail(run, id);
   if (d.status !== 200) throw new ProbeFail(`R3 ${slug}: ${desc(d)}`);
   const i = d.json as InstallDetail;
-  if (i.slug !== slug) throw new ProbeFail(`${id} is ${i.slug}, not ${slug}`);
+  if (i.id !== id || i.slug !== slug)
+    throw new ProbeFail(`${id} is ${i.slug}, not ${slug}`);
   if (i.state !== "active")
     throw new ProbeFail(`${slug} is ${i.state}, want active`);
   if (i.testHooks !== true)
@@ -416,7 +388,24 @@ export async function bringUpBusPair(
   recipient: { publicKey: string; open: (sealed: string) => Promise<CredsOut> },
   pace?: (app: string, deadline: number) => Promise<unknown>,
 ): Promise<BusPair> {
-  const ready = async (slug: string, tag: string): Promise<string> => {
+  const snapshot = fixtureTargets();
+  const ready = async (
+    slug: typeof BUS_A | typeof BUS_B,
+    tag: string,
+  ): Promise<string> => {
+    if (snapshot) {
+      const binding = snapshot.bindings[slug];
+      if (!binding) throw new ProbeFail("missing leased bus role");
+      const side = await pairSide(run, binding.installId, binding.slug);
+      const expected = addresses(binding);
+      if (
+        side.version !== run.c.version ||
+        side.app !== expected.app ||
+        side.content !== expected.content
+      )
+        throw new ProbeFail("wrong leased bus identity");
+      return binding.installId;
+    }
     const found = await findBySlug(run, slug);
     if (!found) {
       const a = run.accepted(
@@ -447,8 +436,18 @@ export async function bringUpBusPair(
   // Recorded before its R26, so the run's revoke finds every install that
   // may hold this run's creds, even when the pair never got ready.
   const sides: PairSide[] = [];
-  const one = async (id: string, slug: string): Promise<PairSide> => {
-    const side = await pairSide(run, id, slug);
+  const one = async (
+    id: string,
+    slug: typeof BUS_A | typeof BUS_B,
+  ): Promise<PairSide> => {
+    const physical = snapshot?.bindings[slug]?.slug ?? slug;
+    const side = { ...(await pairSide(run, id, physical)), name: slug };
+    if (
+      side.app !== `https://${physical}.open-artifacts-staging.app` ||
+      side.content !== `https://${physical}.open-artifacts-staging.page` ||
+      side.version !== run.c.version
+    )
+      throw new ProbeFail("unexpected physical bus host");
     sides.push(side);
     writeFileSync(join(dir, BUS_PAIR_SIDES_FILE), JSON.stringify(sides), {
       mode: 0o600,
@@ -457,7 +456,14 @@ export async function bringUpBusPair(
     writeSecretFile(join(dir, secretFileName(slug, "PAT")), c.pat);
     writeSecretFile(join(dir, secretFileName(slug, "HOOK_KEY")), c.hookKey);
     out(`${slug}: R26 creds written\n`);
-    await waitHookKey(run, side.app, c.hookKey, pace);
+    await waitHookKey(
+      run,
+      side.app,
+      c.hookKey,
+      pace,
+      HOOK_KEY_WITHIN_MS,
+      side.installId,
+    );
     out(`${slug}: the new hook key is accepted\n`);
     return side;
   };
@@ -573,6 +579,7 @@ export async function bringUp(
   pace?: (app: string, deadline: number) => Promise<unknown>,
   startPair: (t: RawTargets) => void = spawnBusPair,
 ): Promise<void> {
+  const snapshot = fixtureTargets(env.REDLINE_FIXTURES);
   const m = mask(env);
   const r = await newRecipient();
   const open = async (sealed: string): Promise<CredsOut> => {
@@ -584,7 +591,20 @@ export async function bringUp(
   const one = async (name: "a" | "b", side: RawTargets["a"]): Promise<void> => {
     const slug = `rl-${name}`;
     try {
-      const how = await bringUpgrade(run, side.installId, slug);
+      const binding = snapshot?.bindings[slug as "rl-a" | "rl-b"];
+      if (
+        side.name !== slug ||
+        side.app !==
+          `https://${binding?.slug ?? slug}.open-artifacts-staging.app` ||
+        (snapshot && binding?.installId !== side.installId)
+      )
+        throw new ProbeFail("fixture handoff changed");
+      const how = await bringUpgrade(
+        run,
+        side.installId,
+        binding?.slug ?? slug,
+        !!binding,
+      );
       out(`${slug}: ${how} (${run.c.version})\n`);
       const c = await mintCreds(run, side.installId, slug, {
         publicKey: r.publicKey,
@@ -594,7 +614,14 @@ export async function bringUp(
       writeSecretFile(credFile(t, name, "HOOK_KEY"), c.hookKey);
       out(`${slug}: R26 creds written\n`);
       // Before the suite or the t19 hand-off reads the key.
-      await waitHookKey(run, side.app, c.hookKey, pace);
+      await waitHookKey(
+        run,
+        side.app,
+        c.hookKey,
+        pace,
+        HOOK_KEY_WITHIN_MS,
+        side.installId,
+      );
       out(`${slug}: the new hook key is accepted\n`);
       await checkTier(run, slug, side.app, c.pat, TIER_FIXTURE[name]);
       out(`${slug}: tier is ${TIER_FIXTURE[name]}\n`);
@@ -606,14 +633,9 @@ export async function bringUp(
       throw e;
     }
   };
-  // The hosted bus pair (cloud #202) in a process of its own, started first
-  // and never awaited here: this step's end (and after it the seal of rl-a's
-  // hook key for T19) never waits for rl-busa's and rl-busb's creates and
-  // upgrades. The bus lane waits for the pair itself (waitBusPair, its own
-  // deadline); the revoke waits for it, bounded, before revoking it.
-  // A smoke gate (REDLINE_SIDES=a) brings up rl-a only, and no bus pair:
-  // rl-b and the pair are the nightly's long suite's, which upgrades them
-  // itself (this function, with both sides).
+  // Start the pair in parallel. In active mode a full run must prove both
+  // leased bus keys before its admission marker and the T19 handoff. The
+  // observation path retains the independent bus lane's existing wait.
   const sides = sidesOf(env);
   if (sides.includes("b")) startPair(t);
   const done = await Promise.allSettled(
@@ -622,7 +644,26 @@ export async function bringUp(
   const failed = done.filter(
     (d): d is PromiseRejectedResult => d.status === "rejected",
   );
-  if (failed.length === 0) return;
+  if (failed.length === 0) {
+    if (snapshot && sides.includes("b")) {
+      const { busa, busb } = await waitBusPair(t.secretsDir);
+      for (const [role, side] of [
+        [BUS_A, busa],
+        [BUS_B, busb],
+      ] as const) {
+        const b = snapshot.bindings[role];
+        if (
+          !b ||
+          side.installId !== b.installId ||
+          side.version !== run.c.version ||
+          side.app !== addresses(b).app ||
+          side.content !== addresses(b).content
+        )
+          throw new ProbeFail("bus pair handoff changed");
+      }
+    }
+    return;
+  }
   for (const f of failed.slice(1)) out(`${errText(f.reason)}\n`);
   throw failed[0]?.reason;
 }
@@ -686,6 +727,18 @@ export async function revokeAll(
     ["b", t.b],
   ] as const) {
     if (!standing.includes(name)) continue;
+    const set = fixtureTargets(env.REDLINE_FIXTURES);
+    const bound = set?.bindings[`rl-${name}`];
+    if (
+      set &&
+      (!bound ||
+        bound.installId !== side.installId ||
+        addresses(bound).app !== side.app)
+    ) {
+      failed++;
+      out(`rl-${name}: refusing revoke on a changed fixture binding\n`);
+      continue;
+    }
     const f = credFile(t, name, "PAT");
     const pat = existsSync(f)
       ? readSecretFile(f, secretFileName(side.name, "PAT"))
