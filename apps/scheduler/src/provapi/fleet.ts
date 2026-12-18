@@ -282,7 +282,7 @@ const SYS = `'${SYSTEM_ACTOR.key}'`;
 // Every fleet upgrade: request ids `fleet-…` (no LIKE wildcard in the prefix).
 // `j` is the jobs alias.
 const DEDICATED =
-  "install_id NOT IN (SELECT id FROM installs WHERE topology = 'shared')";
+  "install_id IN (SELECT id FROM installs WHERE topology = 'dedicated')";
 const FLEET_UP = `j.${DEDICATED} AND j.actor_key = ${SYS} AND j.kind = 'upgrade' AND j.request_id LIKE 'fleet-%'`;
 // A failure of the release: an operator's cancel, or the halt's own, is not.
 const FAILED = `j.status = 'failed' AND COALESCE(j.error_code, '') <> 'canceled'`;
@@ -315,7 +315,14 @@ const ELIGIBLE = `${DEDICATED} AND state = 'active' AND install_state = 'active'
 // keeps fleet_done unwritten until it is on the target and idle.
 const WAITED = `${DEDICATED} AND state = 'active' AND install_state = 'active' AND COALESCE(test_hooks, 0) = 0 AND version IS NOT NULL AND ((serving_mode = 'serving' AND health = 'ok') OR ${ON_TRY})`;
 const UNFINISHED = `SELECT version, active_job_id FROM install_status WHERE ${WAITED} AND install_id <> ?2 AND (version <> ?1 OR active_job_id IS NOT NULL)`;
-const CANARY = `SELECT install_id, version, app_host, state, install_state, serving_mode, active_job_id, test_hooks, health FROM install_status WHERE ${DEDICATED} AND install_id = ?1`;
+// A shared canary can verify the App only in an all-shared fleet. It
+// cannot exercise a dedicated upgrade path, even if a WfP script remains.
+const CANARY = `SELECT s.install_id, s.version, s.app_host, s.state, s.install_state, s.serving_mode,
+  s.active_job_id, s.test_hooks, s.health, i.topology
+  FROM install_status s JOIN installs i ON i.id = s.install_id
+  WHERE s.install_id = ?1 AND (i.topology = 'dedicated' OR
+    (i.topology = 'shared' AND NOT EXISTS (
+      SELECT 1 FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND test_hooks = 0)))`;
 // The canary's latest upgrade to ?2, any actor.
 const CANARY_JOB = `SELECT status, error_code FROM jobs WHERE install_id = ?1 AND kind = 'upgrade' AND json_extract(args, '$.to') = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`;
 const BEHIND = `SELECT install_id, version, serving_mode, health FROM install_status WHERE ${ELIGIBLE} AND version <> ?1 AND install_id <> ?2 ORDER BY created_at, install_id`;
@@ -403,6 +410,7 @@ WHERE ${FLEET_UP} AND j.status = 'queued' AND json_extract(j.args, '$.to') = ?1
 RETURNING id`;
 
 interface CanaryRow {
+  topology: "shared" | "dedicated";
   install_id: string;
   version: string | null;
   app_host: string | null;
@@ -636,7 +644,40 @@ export interface FleetOptions {
 }
 
 /** The fleet duty's env: the smoke also reads the broker origin (a var). */
-export type FleetEnv = ProvapiEnv & { AUTH_BROKER_ORIGIN?: string };
+export type FleetEnv = ProvapiEnv & {
+  AUTH_BROKER_ORIGIN?: string;
+  SHARED_TASKS?: { version(): Promise<string> };
+};
+
+// D1's shared version is a maintenance snapshot. Require the active App
+// before the usual public identity probe, soak and smoke. A mismatched App
+// holds the release. There is no per-workspace upgrade to repair it with.
+async function readCanary(
+  env: FleetEnv,
+  id: string,
+  target: string,
+  ms: number,
+) {
+  const row = await d1(
+    env.PLATFORM_DB.prepare(CANARY).bind(id).first<CanaryRow>(),
+  );
+  if (row?.topology !== "shared") return row;
+  if (
+    !env.SHARED_TASKS ||
+    row.state !== "active" ||
+    row.install_state !== "active" ||
+    row.test_hooks !== 0 ||
+    row.serving_mode !== "serving" ||
+    row.active_job_id !== null
+  )
+    return null;
+  try {
+    const version = await within(env.SHARED_TASKS.version(), ms);
+    return version === target ? { ...row, version } : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * What one pass left: "canary" while the canary's upgrade to the target is
@@ -740,9 +781,7 @@ async function onePass(
     return "idle";
   }
   const canary =
-    canaryId === null
-      ? null
-      : await d1(db.prepare(CANARY).bind(canaryId).first<CanaryRow>());
+    canaryId === null ? null : await readCanary(env, canaryId, target, ms);
   // Runs with or without a canary: switching the rollout off never drops an
   // upgrade already made.
   const mode = fleetSmokeMode(env.FLEET_SMOKE);
@@ -806,12 +845,18 @@ async function onePass(
     // This pass may have just queued the canary's upgrade: read it again, so
     // the pass says so (cloud #264: the upgrade's end is the next event).
     if (mode !== "required") return "idle";
-    const fresh = await d1(
-      db.prepare(CANARY).bind(canaryId).first<CanaryRow>(),
-    );
+    const fresh =
+      canary?.topology === "dedicated"
+        ? await readCanary(env, canaryId, target, ms)
+        : canary;
     return canaryPending(st, fresh, target) ? "canary" : "idle";
   }
   await clearBlocked(db, st);
+  if (canary?.topology === "shared") {
+    await markDone(db, now, st, target);
+    need.reason = "fleet_done";
+    return "idle";
+  }
 
   // Everything behind moves at once once the canary is ready (cloud #433);
   // the watch holds while any of them hasn't answered a healthy probe, so a
@@ -1089,12 +1134,15 @@ async function canaryReady(
   const id = canary.install_id;
   const exempt = onTry(st, id, canary.version);
   if (canary.serving_mode !== "serving" && !exempt) return stuck("unavailable");
-  const last = await d1(
-    db
-      .prepare(CANARY_JOB)
-      .bind(id, target)
-      .first<{ status: string; error_code: string | null }>(),
-  );
+  const last =
+    canary.topology === "shared"
+      ? null
+      : await d1(
+          db
+            .prepare(CANARY_JOB)
+            .bind(id, target)
+            .first<{ status: string; error_code: string | null }>(),
+        );
   const openJob = last?.status === "queued" || last?.status === "running";
   if (canary.install_state !== "active" || canary.active_job_id !== null) {
     if (!openJob) return stuck("busy");
@@ -1336,7 +1384,7 @@ export async function runQueuedSmoke(
     !st.rows.has(soakedKey(target, id))
   )
     return false;
-  const canary = await d1(db.prepare(CANARY).bind(id).first<CanaryRow>());
+  const canary = await readCanary(env, id, target, FLEET_PROBE_TIMEOUT_MS);
   if (
     !canary ||
     canary.version !== target ||
