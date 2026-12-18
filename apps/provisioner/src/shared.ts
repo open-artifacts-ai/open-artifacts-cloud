@@ -301,9 +301,23 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   return appHost;
 }
 
-export async function setSharedMode(ctx: OpsCtx, id: string, mode: HostsMode) {
+export async function setSharedMode(
+  ctx: OpsCtx,
+  id: string,
+  mode: HostsMode,
+  expireFixture = false,
+) {
   const { data, row } = await workspace(ctx.env, id, "manage");
   if (row.state !== "active") throw unavailable();
+  if (expireFixture) {
+    if (
+      ctx.env.OA_ENV !== "staging" ||
+      mode !== "closed" ||
+      data.tenant.installId !== id
+    )
+      throw unavailable();
+    await bindings(ctx).SHARED_CONTROL.cutSessions(id, true);
+  }
   if (mode !== "serving") {
     // Close the primary-read gate before the eventually consistent KV writes.
     await ctx.env.PLATFORM_DB.prepare(
@@ -423,7 +437,12 @@ async function purgeRetained(
   return true;
 }
 
-export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
+export async function purgeShared(
+  ctx: OpsCtx,
+  id: string,
+  skip?: string,
+  expiry?: (verified?: boolean) => Promise<void>,
+) {
   const b = bindings(ctx);
   const db = ctx.env.PLATFORM_DB;
   const current = await db
@@ -441,6 +460,18 @@ export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
   if (!current) throw unavailable();
   if (current.state === "deleted") return true;
   const { data, row } = await workspace(ctx.env, id, "manage");
+  if (expiry) {
+    // A shared fixture never enters the migrated, retained-dedicated path.
+    if (
+      ctx.env.OA_ENV !== "staging" ||
+      data.tenant.installId !== id ||
+      current.d1_id ||
+      current.kv_id ||
+      current.rl_ns >= 0
+    )
+      throw unavailable();
+    await expiry();
+  }
   if (
     row.deleted_at === null &&
     row.state !== "creating" &&
@@ -485,11 +516,26 @@ export async function purgeShared(ctx: OpsCtx, id: string, skip?: string) {
     !(await purgeRetained(ctx, id, current.d1_id, current.kv_id))
   )
     return false;
+  await expiry?.();
   if (!(await b.SHARED_CONTROL.purge(id))) return false;
   await Promise.all([
     b.BROKER_REGISTRY.delete(registryKey(id)),
     b.DIRECTORY_REGISTRY.delete(registryKey(id)),
   ]);
+  if (expiry) {
+    for (const host of new Set([
+      ...hostnames(data.tenant),
+      ...owned.results.map((r) => r.host),
+    ]))
+      if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
+        throw new Error("fixture route still present");
+    if (
+      (await b.BROKER_REGISTRY.get(registryKey(id))) !== null ||
+      (await b.DIRECTORY_REGISTRY.get(registryKey(id))) !== null
+    )
+      throw new Error("fixture registry still present");
+    await expiry(true);
+  }
   await db.batch([
     db.prepare("DELETE FROM shared_workspaces WHERE install_id=?").bind(id),
     db.prepare("DELETE FROM hosts WHERE install_id=?").bind(id),

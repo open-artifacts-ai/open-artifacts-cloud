@@ -785,22 +785,7 @@ jobs:
       - id: mint
         name: Mint the OIDC JWTs as 0600 files
         run: pnpm --filter @oa/redline provisioning mint-oidc provisioning stagingInventory
-      # Each release gate starts the sweep of rl-n-* installs older
-      # than 2 h (a smoke's fresh install whose purge failed), in the
-      # background, with this run's OIDC token on the staging Provisioning API,
-      # the purge's own mechanism. It never fails or holds the run; the
-      # purge report step at the end prints how it went.
-      - id: smoke-sweep
-        if: ${{ !inputs.t19_full }}
-        name: Start the sweep of leftover rl-n installs (never fails the run)
-        continue-on-error: true
-        env:
-          REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
-        run: |
-          set -euo pipefail
-          if jq -e '.scripts.smoke' tests/redline/package.json > /dev/null; then
-            pnpm --filter @oa/redline smoke sweep-start
-          fi
+      # The staging scheduler owns fixture expiry, even without a runner.
       - id: bringup
         name: Upgrade rl-a (and rl-b in the nightly) to the tag (R5) and take this run's credentials (R26)
         env:
@@ -965,7 +950,7 @@ jobs:
         env:
           # The smoke for a gate run, the long suite for the nightly (above).
           SUITE: ${{ inputs.t19_full && 'full' || 'smoke' }}
-          # The smoke's fresh install and its background purge (src/smoke.ts).
+          # The smoke's fresh install receipt (src/smoke.ts).
           REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
           REDLINE_STG_INVENTORY_URL: ${{ vars.REDLINE_STG_INVENTORY_URL }}
           REDLINE_DELETED_HOSTS: ${{ vars.REDLINE_DELETED_HOSTS }}
@@ -1070,23 +1055,6 @@ jobs:
           # As at bring-up.
           REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
         run: pnpm --filter @oa/redline provisioning revoke
-      # The smoke's fresh install is purged, and leftovers swept, in detached
-      # processes (src/smoke.ts spawnPurge, spawnSweep). The gate never waits
-      # for them: this prints what they have logged so far, waits for
-      # nothing and never fails. If the job's end cuts one off, the next gate
-      # or nightly run's sweep removes what it left (rl-n-* older than 2 h).
-      - id: smoke-purge
-        name: The smoke's background purge and sweep, as far as they got (waits for nothing)
-        if: always() && !inputs.t19_full && steps.mint.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          REDLINE_SMOKE_DIR: ${{ runner.temp }}/redline-smoke
-        run: |
-          set -euo pipefail
-          if [ -d "$REDLINE_SMOKE_DIR" ]; then
-            pnpm --filter @oa/redline smoke purge-report
-          fi
       - name: Remove the secret files
         if: always()
         run: rm -rf "$RUNNER_TEMP/redline-secrets" "$RUNNER_TEMP/redline-smoke" "$RUNNER_TEMP/redline-turnstile-token" "$RUNNER_TEMP/t19-handoff" "$RUNNER_TEMP/t19-nohandoff" "$RUNNER_TEMP/t19-recipient-pub"

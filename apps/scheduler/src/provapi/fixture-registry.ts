@@ -205,10 +205,15 @@ export async function fixtureUpgradeHash(
   };
   // The pinned contract's root brings the entire schema runtime into the
   // scheduler. Its job hash is SHA-256 over this canonical envelope.
+  return fixtureJobHash(f.install_id, { kind: "upgrade", lease, from, to });
+}
+
+/** PR 03's canonical staging-fixtures envelope, without a schema runtime. */
+export async function fixtureJobHash(installId: string, body: unknown) {
   const data = canonicalJson({
     route: FIXTURE_ACTOR,
-    installId: f.install_id,
-    body: { kind: "upgrade", lease, from, to },
+    installId,
+    body,
   });
   const digest = await crypto.subtle.digest(
     "SHA-256",

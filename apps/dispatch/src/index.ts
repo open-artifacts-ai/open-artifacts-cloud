@@ -20,6 +20,7 @@ import {
   sharedWorker,
 } from "@oa/provision/shared";
 import {
+  LOGIN_ORIGIN,
   type LoginGateEnv,
   type LoginGateProps,
   loginProps,
@@ -104,6 +105,66 @@ interface GateExports {
   LoginGate: (o: { props: LoginGateProps }) => Fetcher;
 }
 
+// Only successful, user-authenticated routes on the actual staging app
+// count. Ignore health, background refreshes, static files and anonymous
+// reads. Dispatch derives both identities; no caller headers, tokens,
+// content or URL parameters cross the private binding.
+function activity(
+  req: Request,
+  res: Response,
+  env: Env,
+  ctx: ExecutionContext,
+  host: string,
+  id: string,
+) {
+  if (
+    env.OA_ENV !== "staging" ||
+    env.AUTH_BROKER_ORIGIN !== "https://auth.open-artifacts-staging.app" ||
+    !env.LOGIN ||
+    !/^(?:t-|rl-n-|mt-test-)[a-z0-9-]+\.open-artifacts-staging\.app$/.test(
+      host,
+    ) ||
+    !res.ok ||
+    !res.headers.get("content-type")?.startsWith("application/json")
+  )
+    return res;
+  const url = new URL(req.url);
+  if (
+    url.origin !== "https://" + host ||
+    req.headers.get("purpose") === "prefetch" ||
+    req.headers.get("sec-purpose")?.includes("prefetch")
+  )
+    return res;
+  const bearer = /^Bearer \S+$/i.test(req.headers.get("authorization") ?? "");
+  const session = /(?:^|;\s*)__Host-oa_session=[^;\s]+/.test(
+    req.headers.get("cookie") ?? "",
+  );
+  if (!bearer && !session) return res;
+  const route = req.method + " " + url.pathname;
+  if (
+    !(
+      route === "GET /api/v1/me" ||
+      route === "GET /api/v1/artifacts" ||
+      route === "POST /api/v1/artifacts" ||
+      (bearer && route === "POST /__test/session")
+    )
+  )
+    return res;
+  ctx.waitUntil(
+    env.LOGIN.fetch(
+      new Request(LOGIN_ORIGIN + "/staging-fixture-activity", {
+        method: "POST",
+        headers: { "x-oa-gate-install": id, "x-oa-fixture-host": host },
+      }),
+    )
+      .then((r) => {
+        if (!r.ok) console.error("staging fixture activity refused");
+      })
+      .catch(() => console.error("staging fixture activity failed")),
+  );
+  return res;
+}
+
 export default {
   async fetch(req, env, ctx) {
     const host = hostOf(req);
@@ -139,12 +200,13 @@ export default {
       };
       if (parsed.topology === "shared") {
         const worker = await sharedWorker(env, id, host, props);
-        return await worker.fetch(req);
+        return activity(req, await worker.fetch(req), env, ctx, host, id);
       }
       await checkDedicated(env.TENANT_CONFIG, id);
-      return await env.DISPATCHER.get(names(id, env.OA_ENV).script, {
+      const res = await env.DISPATCHER.get(names(id, env.OA_ENV).script, {
         props,
       }).fetch(req);
+      return activity(req, res, env, ctx, host, id);
     } catch (e) {
       // A deleted script, a crashing install or a binding error: a 503, with
       // only the host and a fixed category logged.

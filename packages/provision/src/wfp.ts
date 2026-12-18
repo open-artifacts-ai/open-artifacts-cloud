@@ -351,6 +351,9 @@ export interface WfpOptions {
    * fresh random token per claim.
    */
   leaseHolder?: string;
+  /** ManageInstall only. Reprove the exact staging registration against
+   * each fresh platform lease, including the lease after directory revoke. */
+  fixtureExpiry?: (lease: string, verified?: boolean) => Promise<void>;
   /** Tests only: the binding id audit's time limit. */
   bindingIdAuditMs?: number;
   /** Tests only: verify_clean's reads (VERIFY_CLEAN_ATTEMPTS) and their spacing. */
@@ -4093,6 +4096,36 @@ export class WfpProvisioner {
     const row = await this.openInstall(id, ["active"], k.nearExpiry);
     await this.claim(row, ["active"], "active", k.kind);
     try {
+      if (this.o.fixtureExpiry) {
+        if (this.env !== "staging" || mode !== "closed" || k.kind !== "delete")
+          throw new ProvisionRefused("invalid fixture close", "invalid_state");
+        await this.o.fixtureExpiry(this.heldOrLost().lease);
+        const { d1 } = await this.resources(row);
+        if (!d1 || d1 !== row.d1_id)
+          throw new ProvisionRefused(
+            "missing fixture database",
+            "invalid_state",
+          );
+        // Cut existing browser sessions and PATs. Rotate the test hook
+        // without reading it or minting a replacement owner credential.
+        await this.hold();
+        await this.cf.d1Batch(d1, [
+          { sql: epochBumpSql() },
+          {
+            sql: "UPDATE tokens SET revoked_at=?1 WHERE revoked_at IS NULL",
+            params: [this.now()],
+          },
+        ]);
+        if (row.test_hooks === 1) {
+          await this.hold();
+          await this.cf.secretPut(
+            this.target,
+            names(id, this.env).script,
+            "TEST_HOOK_KEY",
+            newSecret(),
+          );
+        }
+      }
       const want = hostsValue(id, mode);
       const sites = (this.storedVarsOrEmpty(row).SITE_HOSTS ?? "")
         .split(",")
@@ -4549,7 +4582,8 @@ export class WfpProvisioner {
       !(
         this.env === "staging" &&
         row.test_hooks === 1 &&
-        row.slug.startsWith("rl-f-")
+        (row.slug.startsWith("rl-f-") ||
+          /^rl-n-f-(?:k-)?[0-9]+-[0-9]+$/.test(row.slug))
       )
     )
       throw new ProvisionRefused(
@@ -5554,6 +5588,11 @@ export class WfpProvisioner {
         ["creating", "active", "deleting", "deleted"],
         "warn",
       );
+      if (
+        this.o.fixtureExpiry &&
+        (this.env !== "staging" || row.state === "deleted")
+      )
+        throw new ProvisionRefused("invalid fixture purge", "invalid_state");
       if (row.state === "deleted") {
         // R2-N2: a HOSTS put that landed in the lease's TOCTOU window (a
         // stalled create) still maps a host to this deleted id; clear it.
@@ -5613,7 +5652,10 @@ export class WfpProvisioner {
           "deleting",
           "delete",
         );
+        let authorized = false;
         try {
+          await this.o.fixtureExpiry?.(this.heldOrLost().lease);
+          authorized = true;
           if (useSkip) {
             // M1: the reason first; an orphan audit row is harmless, a
             // skipped row with no reason is not.
@@ -5636,7 +5678,7 @@ export class WfpProvisioner {
           await this.release("deleting");
         } catch (e) {
           if (!(e instanceof LostLease))
-            await this.releaseQuietly("deleting", e);
+            await this.releaseQuietly(authorized ? "deleting" : row.state, e);
           throw e;
         }
       }
@@ -5730,6 +5772,7 @@ export class WfpProvisioner {
 
       await this.claim(row, ["deleting"], "deleting", "delete");
       try {
+        await this.o.fixtureExpiry?.(this.heldOrLost().lease);
         await this.logged("delete.start", {});
         await this.unmapHosts(row, id);
         // L1: the directory copy first, then the broker entry, so the
@@ -5781,6 +5824,28 @@ export class WfpProvisioner {
             `${row.app_host}-hook-key`,
           ])
             rmSync(join(dir, f), { force: true });
+        if (this.o.fixtureExpiry) {
+          // A successful API response is not a deletion receipt. Verify
+          // actual resource absence before releasing the final lease.
+          const remaining = await this.resources(row, true);
+          if (
+            remaining.d1 ||
+            remaining.kv ||
+            (await cf.r2Exists(n.r2)) ||
+            (await cf.scriptExists(target, n.script)) ||
+            (regId && (await cf.kvGet(regId, registryKey(id))) !== null) ||
+            (dirId && (await cf.kvGet(dirId, registryKey(id))) !== null)
+          )
+            throw new Error("fixture resources still present");
+          for (const host of [row.app_host, row.content_host])
+            if (
+              parseHostsValue(await cf.kvGet(this.hostsKv.id, host))
+                ?.installId === id
+            )
+              throw new Error("fixture route still present");
+          await this.hold();
+          await this.o.fixtureExpiry(this.heldOrLost().lease, true);
+        }
         await this.release("deleted");
         await this.platform.audit(id, "delete.done", {});
         return { id, ok: true, state: "deleted" };

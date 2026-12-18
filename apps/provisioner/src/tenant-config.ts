@@ -22,7 +22,7 @@ export interface SharedEnv {
     verifySnapshot?(id: string): Promise<import("@oa/provision").Verification>;
     version(): Promise<string>;
     run(config: TenantConfig, cron: string, now: number): Promise<void>;
-    cutSessions(id: string): Promise<void>;
+    cutSessions(id: string, expireFixture?: boolean): Promise<void>;
     purge(id: string): Promise<boolean>;
     revokeAbandonedSelftestTokens?(
       id: string,

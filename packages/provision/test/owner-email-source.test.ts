@@ -72,6 +72,11 @@ const ALLOWED: Record<string, RegExp[]> = {
   "apps/scheduler/src/trial-reminder.ts": [
     /^\s*"SELECT i\.id AS id, i\.app_host AS app_host, i\.owner_email AS owner_email FROM installs i";$/,
   ],
+  // Staging expiry only matches the reserved nonempty test address in SQL.
+  // A purged owner can never match. Neither address leaves D1.
+  "apps/scheduler/src/provapi/fixture-expiry.ts": [
+    /^const TEST_OWNED = `coalesce\(i\.owner_email,\(SELECT ss\.owner_email FROM signup_secret ss WHERE ss\.signup_id=s\.signup_id\)\) =$/,
+  ],
   // The purge (a write).
   "apps/scheduler/src/index.ts": [
     /^\s*"UPDATE installs SET owner_email = '', inputs_hash = '' WHERE state='deleted' AND updated_at < \?1 AND owner_email <> '' RETURNING id";$/,

@@ -390,7 +390,7 @@ describe("each probe fails on the behaviour it guards", () => {
     [
       "r2_q_owner_email",
       "P49",
-      // rl-p, and rl-l, rl-f and rl-f-k when their chains have them live.
+      // rl-p, and rl-l, rl-f and rl-n-f-k when their chains have them live.
       /P49 R2 q=owner email: [1-4] items match by owner email only, want 0/,
     ],
   ];
@@ -817,7 +817,7 @@ describe("each probe fails on the behaviour it guards", () => {
             return new Response("x", { status: 500 });
           if (
             restored &&
-            url.includes("://rl-l-") &&
+            url.includes("://rl-n-l-") &&
             url.endsWith("/healthz")
           ) {
             n++;
@@ -924,7 +924,11 @@ describe("each probe fails on the behaviour it guards", () => {
         const restored = restoreSeen(f);
         let n = 0;
         wrap(f, (u) => {
-          if (!restored() || !u.includes("://rl-l-") || !u.endsWith("/healthz"))
+          if (
+            !restored() ||
+            !u.includes("://rl-n-l-") ||
+            !u.endsWith("/healthz")
+          )
             return undefined;
           if (n++ === 0) return undefined;
           const s = statuses[n - 2];
@@ -1074,7 +1078,7 @@ describe("each probe fails on the behaviour it guards", () => {
         const f = fakeApi();
         const restored = restoreSeen(f);
         wrap(f, (u) =>
-          restored() && u.includes("/hosts?host=rl-l-")
+          restored() && u.includes("/hosts?host=rl-n-l-")
             ? Response.json(
                 { error: { code: "internal", message: "x" } },
                 { status: 500 },
@@ -1136,7 +1140,7 @@ describe("each probe fails on the behaviour it guards", () => {
         const start = f.clock.t;
         const e = servingLag(new Run(CONFIG, f.io), {
           installId: "i00000000001",
-          appHost: "rl-l-x.open-artifacts-staging.app",
+          appHost: "rl-n-l-x.open-artifacts-staging.app",
           lastOk: start - 20_000,
           mode: "closed",
           deleteJobId: DEL,
@@ -1506,7 +1510,9 @@ describe("each probe fails on the behaviour it guards", () => {
     const f = fakeApi();
     const out = await runAll(f);
     expect(level(out.get("P32"))).toBe("pass");
-    const q = [...f.installs.values()].find((i) => i.slug.startsWith("rl-q-"));
+    const q = [...f.installs.values()].find((i) =>
+      i.slug.startsWith("rl-n-q-"),
+    );
     expect(q?.state).toBe("deleted");
     expect(q?.deletedAt).not.toBeNull();
   });
@@ -2521,8 +2527,8 @@ describe("the run's cleanup", () => {
     const f = fakeApi();
     const run = new Run(CONFIG, f.io);
     const slug = run.slug("p");
-    run.s.cleanup.push({ slug });
     const a = await made(f, run, slug);
+    run.s.cleanup.push({ slug, id: a.install.id });
     await cleanupInstalls(run);
     expect(f.installs.get(a.install.id)?.state).toBe("deleted");
     expect(run.s.cleanup).toEqual([]);
@@ -2533,8 +2539,8 @@ describe("the run's cleanup", () => {
     const f = fakeApi();
     const run = new Run(CONFIG, f.io);
     const slug = run.slug("p");
-    run.s.cleanup.push({ slug });
     const a = await made(f, run, slug);
+    run.s.cleanup.push({ slug, id: a.install.id });
     await run.done(a.job.id, "create");
     const d = run.accepted(
       await run.v1(`/installs/${a.install.id}/delete`, {
@@ -2550,18 +2556,19 @@ describe("the run's cleanup", () => {
     expect(f.log.filter((u) => u.endsWith("/delete")).length).toBe(n);
   });
 
-  it("touches only what this run listed: q is a search, so a longer slug can match", async () => {
+  it("has no cleanup authority from a slug search, even on an exact match", async () => {
     const f = fakeApi();
     const run = new Run(CONFIG, f.io);
     const slug = run.slug("p");
-    const other = await made(f, run, `${slug}0`);
+    const other = await made(f, run, slug);
     await run.done(other.job.id, "create");
     const hits = await run.v1(`/installs?q=${slug}`, { read: true });
     expect(
       (hits.json as { items: { slug: string }[] }).items.map((i) => i.slug),
-    ).toContain(`${slug}0`);
-    run.s.cleanup.push({ slug });
+    ).toContain(slug);
+    const requests = f.log.length;
     await cleanupInstalls(run);
+    expect(f.log).toHaveLength(requests);
     expect(f.installs.get(other.install.id)?.state).toBe("active");
   });
 
@@ -2570,19 +2577,24 @@ describe("the run's cleanup", () => {
     const run = new Run(CONFIG, {
       ...f.io,
       fetch: (async (u: string, init: RequestInit) =>
-        new URL(u).searchParams.get("q") === "rl-p-broken"
+        new URL(u).pathname === "/v1/installs/ibroken12345"
           ? new Response("{}", { status: 500 })
           : f.io.fetch(u, init)) as unknown as typeof fetch,
     });
     const slug = run.slug("p");
     const a = await made(f, run, slug);
-    run.s.cleanup.push({ slug: "rl-p-broken" }, { slug });
-    await expect(cleanupInstalls(run)).rejects.toThrow(/cleanup rl-p-broken/);
-    expect(run.s.cleanup).toEqual([{ slug: "rl-p-broken" }]);
+    run.s.cleanup.push(
+      { slug: "rl-n-p-broken", id: "ibroken12345" },
+      { slug, id: a.install.id },
+    );
+    await expect(cleanupInstalls(run)).rejects.toThrow(/cleanup rl-n-p-broken/);
+    expect(run.s.cleanup).toEqual([
+      { slug: "rl-n-p-broken", id: "ibroken12345" },
+    ]);
     expect(f.installs.get(a.install.id)?.state).toBe("deleted");
   });
 
-  it("P13 lists rl-p before its create, so a create that dies is still swept", async () => {
+  it("P13 leaves a lost create response to the scheduler", async () => {
     const f = fakeApi();
     const run = new Run(CONFIG, {
       ...f.io,
@@ -2595,14 +2607,16 @@ describe("the run's cleanup", () => {
     await expect(PROBES.find((p) => p.id === "P13")?.run(run)).rejects.toThrow(
       "fetch failed",
     );
-    expect(run.s.cleanup).toEqual([{ slug: run.slug("p") }]);
+    expect(run.s.cleanup).toEqual([]);
   });
 
-  it("P32 lists rl-q before its create, so a create that dies is still swept", async () => {
+  it("P32 leaves a lost create response to the scheduler", async () => {
     const f = fakeApi();
     const out = await runAll(f);
     expect(level(out.get("P32"))).toBe("pass");
-    const q = [...f.installs.values()].find((i) => i.slug.startsWith("rl-q-"));
+    const q = [...f.installs.values()].find((i) =>
+      i.slug.startsWith("rl-n-q-"),
+    );
     expect(q).toBeDefined();
     const g = fakeApi();
     await bringUp(g);
@@ -2617,7 +2631,7 @@ describe("the run's cleanup", () => {
     await expect(PROBES.find((p) => p.id === "P32")?.run(run)).rejects.toThrow(
       "fetch failed",
     );
-    expect(run.s.cleanup).toEqual([{ slug: run.slug("q") }]);
+    expect(run.s.cleanup).toEqual([]);
   });
 
   it("a green run leaves rl-p purged", async () => {
@@ -2625,7 +2639,7 @@ describe("the run's cleanup", () => {
     const out = await runAll(f);
     expect(out.get("P23")).toEqual({ level: "pass" });
     const rlp = [...f.installs.values()].find((i) =>
-      i.slug.startsWith("rl-p-"),
+      i.slug.startsWith("rl-n-p-"),
     );
     expect(rlp?.state).toBe("deleted");
   });
@@ -2680,8 +2694,8 @@ describe("the chains run at once (startChains)", () => {
     // one-at-a-time run can't do this). Not P51's suspend: P51 first seals
     // creds with WebCrypto, a real await, which lets every other chain of
     // this microtask-only fake run ahead.
-    const rll = bySlug(f, "rl-l-");
-    const rlp = bySlug(f, "rl-p-");
+    const rll = bySlug(f, "rl-n-l-");
+    const rlp = bySlug(f, "rl-n-p-");
     const at = (s: string) => f.log.findIndex((l) => l.endsWith(s));
     expect(at(`/installs/${rll?.id}/suspend`)).toBeGreaterThan(-1);
     const firstRead = f.log.findIndex((l) =>
@@ -2699,7 +2713,7 @@ describe("the chains run at once (startChains)", () => {
       requestId: run.rid("rll"),
       version: CONFIG.version,
     });
-    expect(rll?.slug).toBe("rl-l-1234");
+    expect(rll?.slug).toBe("rl-n-l-1234");
     // P20's suspend went to an install running the tag.
     expect(
       f.log.some((l) => l.endsWith(`/installs/${rll?.id}/suspend`)) &&
@@ -2747,7 +2761,7 @@ describe("the chains run at once (startChains)", () => {
       reason: "blocked by P20",
     });
     // No install id or host in the reason (the run log is public).
-    const rll = bySlug(f, "rl-l-");
+    const rll = bySlug(f, "rl-n-l-");
     expect(infra).not.toContain(rll?.id);
     expect(infra).not.toContain("open-artifacts");
     const rllChain = ["P51", "P20", "P21", "P22"];
@@ -2771,7 +2785,7 @@ describe("the chains run at once (startChains)", () => {
       level: "blocked",
       reason: "blocked by P20",
     });
-    const rll = bySlug(f, "rl-l-");
+    const rll = bySlug(f, "rl-n-l-");
     expect(f.log.some((l) => l.endsWith(`/installs/${rll?.id}/suspend`))).toBe(
       false,
     );
@@ -2788,7 +2802,7 @@ describe("the chains run at once (startChains)", () => {
     const { out } = await runChains(f);
     expect(out.get("P22")).toMatch(/P22 closed page/);
     expect(without(levels(out), ["P22"])).toEqual(without(HAPPY, ["P22"]));
-    expect(bySlug(f, "rl-l-")?.state).toBe("deleted");
+    expect(bySlug(f, "rl-n-l-")?.state).toBe("deleted");
     expect(live(f)).toEqual([]);
   });
 
@@ -2796,7 +2810,7 @@ describe("the chains run at once (startChains)", () => {
     const suspends = (f: FakeApi) =>
       f.log.filter((l) => l.endsWith("/suspend")).length;
     const P51 = "P51" as const;
-    const rllOf = (f: FakeApi) => bySlug(f, "rl-l-");
+    const rllOf = (f: FakeApi) => bySlug(f, "rl-n-l-");
 
     it("conforming: a held socket ends on the suspend, a new connect is refused while paused, and the same token connects after the resume", async () => {
       const f = fakeApi();
@@ -2919,7 +2933,7 @@ describe("the chains run at once (startChains)", () => {
       ...f.io,
       rlAPat: () => pat,
       fetch: (async (u: string, init?: RequestInit) => {
-        const rll = bySlug(f, "rl-l-");
+        const rll = bySlug(f, "rl-n-l-");
         if (
           refuse &&
           rll &&
@@ -2938,8 +2952,11 @@ describe("the chains run at once (startChains)", () => {
     await plan.settled;
     // rl-p and rl-q stay listed too: their purges are probes (P23, P32), and
     // the cleanup's pass over them is a no-op.
-    expect(run.s.cleanup).toContainEqual({ slug: "rl-l-1234" });
-    expect(bySlug(f, "rl-l-")?.state).toBe("active");
+    expect(run.s.cleanup).toContainEqual({
+      slug: "rl-n-l-1234",
+      id: bySlug(f, "rl-n-l-")?.id,
+    });
+    expect(bySlug(f, "rl-n-l-")?.state).toBe("active");
     refuse = false;
     await cleanupInstalls(run);
     expect(run.s.cleanup).toEqual([]);

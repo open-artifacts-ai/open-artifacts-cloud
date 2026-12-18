@@ -10,6 +10,8 @@
 # x-oa-fixture-delete-proof (restricted to R3, R9, R11, R15; never R4 or R26).
 # The redline-staging Environment is the OIDC pin (OIDC_ENVIRONMENT); this job
 # reads none of its secrets. Staging only: prod has no OIDC principal.
+# A t-* fixture expires after 24 idle hours, including pinned releases.
+# Signed early deletion remains available. The scheduler needs no owner key.
 # scripts/ops/staging-test-install.ts runs this end to end.
 name: staging-test-install
 run-name: staging-test-install ${{ inputs.action }} ${{ inputs.slug }}
@@ -122,6 +124,7 @@ jobs:
               curl -fsS --max-time 20 -K - "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" |
               jq -er '.value | select(type == "string" and length > 0)')" || { echo "no OIDC token" >&2; return 1; }
             local a=(-sS --max-time 35 -K - -o "$d/$out" -w '%{http_code}' -X "$method" -H "x-oa-fixture-owner-key: $OWNER_KEY")
+            if [ "$out" = r4 ]; then a+=(-D "$d/admission.headers"); fi
             [ -z "$proof" ] || a+=(-H "x-oa-fixture-delete-proof: $proof")
             [ -z "$body" ] || a+=(-H 'content-type: application/json' --data "$body")
             HTTP_STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$jwt" | curl "${a[@]}" "$AUDIENCE$path")"
@@ -214,6 +217,14 @@ jobs:
               [[ "$create_job" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "R4 returned no job id"; exit 1; }
               echo "test-install-id: $id"
               echo "test-install-repo-id: $REPOSITORY_ID"
+              # Older staged versions lack this header during the rollout.
+              # A later authenticated session can move the initial deadline.
+              if [ -f "$d/admission.headers" ]; then
+                initial_expiry="$(awk 'tolower($1)=="oa-fixture-expires-at:" {gsub(/\r/,"",$2); print $2}' "$d/admission.headers")"
+                if [[ "$initial_expiry" =~ ^[0-9]{13}$ ]]; then
+                  echo "test-install-initial-expiry: $initial_expiry"
+                fi
+              fi
               wait_job "$create_job"
               read_target "$id"
               state="$(jq -r '.state // empty' "$d/r3")"

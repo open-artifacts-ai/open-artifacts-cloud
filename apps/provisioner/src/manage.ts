@@ -99,6 +99,7 @@ import {
 } from "./ops.js";
 import { deployEnv, jobHolder, transient } from "./provisioner.js";
 import {
+  checkExpiry,
   checkJob,
   checkOidcScope,
   checkTokenLive,
@@ -146,6 +147,7 @@ const KINDS: readonly ManageKind[] = [
 
 /** The rechecked job: its kind, install and args (never an email). */
 export type ManageJob = {
+  expiry?: { graceMs: number; failedCreate: boolean };
   shared?: true;
   retainedShared?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
@@ -330,6 +332,8 @@ async function operate(
     const job = await readJob(ctx, jobId);
     if (!job || !(KINDS as readonly string[]).includes(job.kind))
       throw new NonRetryableError("invalid_state");
+    if (job.actor_key === FIXTURE_ACTOR && job.kind === "cleanup")
+      throw new NonRetryableError("invalid_state");
     return { kind: job.kind as ManageKind };
   });
   const s = <T>(
@@ -339,9 +343,13 @@ async function operate(
   ) => jobStep(ctx, step, jobId, name, config, fn);
   if (kind === "cleanup") return cleanup(ctx, jobId, step);
   const job = await s("recheck", undefined, () => recheck(ctx, jobId));
+  const claimExpiry = async (lease?: string, verified?: boolean) => {
+    await checkExpiry(ctx, jobId, job.installId, job.kind, { lease, verified });
+  };
   const p = (j: ManageJob) =>
     provisionerWith(ctx, labelOf(j), j.jobId, {
       registryDisabled: j.registryDisabled,
+      ...(j.expiry ? { fixtureExpiry: claimExpiry } : {}),
     });
   switch (job.kind) {
     case "upgrade": {
@@ -444,25 +452,37 @@ async function operate(
       break;
     case "delete":
       await s("close", LEASED_STEP, async () => {
+        if (job.expiry && !job.shared)
+          await checkExpiry(ctx, jobId, job.installId, job.kind);
         if (job.shared) {
-          await setSharedMode(ctx, job.installId, "closed");
-          const close = await closeInstallSocketsCounted(ctx, job.installId);
-          if (close.outcome !== "ok") throw new Error("shared close failed");
+          if (job.expiry) await claimExpiry();
+          await setSharedMode(ctx, job.installId, "closed", !!job.expiry);
         } else
           await (await p(job)).pause(job.installId, "closed", {
             kind: "delete",
           });
+        if (job.shared || job.expiry) {
+          const close = await closeInstallSocketsCounted(ctx, job.installId);
+          if (close.outcome !== "ok") throw new Error("install close failed");
+        }
+        if (job.expiry)
+          await ctx.env.PLATFORM_DB.prepare(
+            "UPDATE jobs SET sealed=NULL WHERE install_id=? AND kind='redline_creds' AND sealed IS NOT NULL",
+          )
+            .bind(job.installId)
+            .run();
         await transient(modeStatement(ctx, job.installId, "closed").run());
         return { mode: "closed" };
       });
-      await s("record", undefined, () => {
+      await s("record", undefined, async () => {
+        if (job.expiry) await claimExpiry();
         const now = ctx.io.now();
         return record(
           ctx,
           "UPDATE install_lifecycle SET deleted_at = COALESCE(deleted_at, ?2), purge_at = COALESCE(purge_at, ?3), updated_at = ?2 WHERE install_id = ?1",
           job.installId,
           now,
-          now + GRACE_MS,
+          now + (job.expiry?.graceMs ?? GRACE_MS),
         );
       });
       break;
@@ -509,7 +529,14 @@ async function operate(
             PURGE_STEP,
             () =>
               job.shared
-                ? purgeShared(ctx, job.installId, job.skipDirectoryRevoke)
+                ? purgeShared(
+                    ctx,
+                    job.installId,
+                    job.skipDirectoryRevoke,
+                    job.expiry
+                      ? (verified) => claimExpiry(undefined, verified)
+                      : undefined,
+                  )
                 : purgeRetainedShared(ctx, job.installId),
             page === 0 ? "unroute" : "teardown",
           );
@@ -523,6 +550,10 @@ async function operate(
         }
       }
       await s("unroute", PURGE_STEP, async () => {
+        if (job.expiry && !job.shared) {
+          if (await verifiedExpiry(ctx, job)) return { state: "deleted" };
+          await claimExpiry();
+        }
         if (!job.shared)
           await (await p(job)).delete(job.installId, job.installId, {
             ...(job.skipDirectoryRevoke
@@ -554,6 +585,38 @@ async function operate(
     case "discard":
       await s("free", undefined, async () => {
         const now = ctx.io.now();
+        if (job.expiry) {
+          if (await verifiedExpiry(ctx, job)) return { changed: 0 };
+          await claimExpiry();
+          const db = ctx.env.PLATFORM_DB;
+          await db.batch([
+            db
+              .prepare(`UPDATE install_lifecycle SET deleted_at=?2,purge_at=?2,discarded_at=?2,
+              serving_mode='unmapped',updated_at=?2 WHERE install_id=?1
+              AND NOT EXISTS (SELECT 1 FROM installs WHERE id=?1)
+              AND NOT EXISTS (SELECT 1 FROM hosts WHERE install_id=?1)
+              AND NOT EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?1)
+              AND suspended_at IS NULL AND ${ENABLED}
+              AND EXISTS(SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.id=?3
+                WHERE f.install_id=?1 AND f.expiry_started_at IS NOT NULL AND f.operator_hold=0
+                AND f.migration_held=0 AND j.install_id=f.install_id AND j.signup_id=f.signup_id
+                AND j.kind='discard' AND j.actor_key='${FIXTURE_ACTOR}' AND j.status='running')`)
+              .bind(job.installId, now, jobId),
+            db
+              .prepare(`UPDATE staging_fixtures SET expiry_verified_at=?2,expiry_cleanup_job=?3,
+              role_state='retired',updated_at=?2 WHERE install_id=?1 AND expiry_started_at IS NOT NULL
+              AND EXISTS(SELECT 1 FROM install_status WHERE install_id=?1 AND state='deleted'
+                AND discarded_at=?2 AND active_job_id=?3 AND install_state IS NULL)`)
+              .bind(job.installId, now, jobId),
+            db
+              .prepare(`DELETE FROM signup_secret WHERE signup_id=(SELECT signup_id FROM staging_fixtures
+              WHERE install_id=?1 AND expiry_cleanup_job=?2 AND expiry_verified_at IS NOT NULL)`)
+              .bind(job.installId, jobId),
+          ]);
+          if (!(await verifiedExpiry(ctx, job)))
+            throw refused("fixture allocation changed");
+          return { changed: 1 };
+        }
         const r = await record(
           ctx,
           "UPDATE install_lifecycle SET deleted_at = COALESCE(deleted_at, ?2), purge_at = COALESCE(purge_at, ?2), discarded_at = COALESCE(discarded_at, ?2), serving_mode = 'unmapped', updated_at = ?2 WHERE install_id = ?1",
@@ -710,7 +773,28 @@ async function operate(
       () => seeLeftKey(ctx, jobId, job.installId),
       job.kind === "update" ? "mode_live" : "health",
     );
-  await s("done", undefined, () => finish(ctx, job));
+  await s("done", undefined, async () => {
+    if (
+      job.expiry &&
+      job.kind !== "delete" &&
+      !(await verifiedExpiry(ctx, job))
+    )
+      throw refused("fixture cleanup is incomplete");
+    return finish(ctx, job);
+  });
+}
+
+async function verifiedExpiry(ctx: CreateCtx, job: ManageJob) {
+  return !!(await ctx.env.PLATFORM_DB.prepare(`SELECT 1 FROM install_status st
+    JOIN staging_fixtures f ON st.install_id=f.install_id AND f.signup_id IS st.signup_id
+    WHERE f.install_id=?1 AND f.role_state='retired' AND f.expiry_verified_at IS NOT NULL
+      AND f.expiry_cleanup_job=?2 AND st.active_job_id=?2 AND st.state='deleted'
+      AND st.serving_mode='unmapped' AND st.deleted_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM hosts WHERE install_id=?1)
+      AND NOT EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?1)
+      AND (st.install_state='deleted' OR (st.install_state IS NULL AND st.discarded_at IS NOT NULL))`)
+    .bind(job.installId, job.jobId)
+    .first());
 }
 
 /** Logged when a suspended install's purge keeps its signup claim. */
@@ -1008,6 +1092,20 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   const job = checkJob(await readJob(ctx, jobId), "manage_install", KINDS);
   await checkTokenLive(ctx, job);
   const kind = job.kind as ManageKind;
+  const expiry =
+    job.actor_key === FIXTURE_ACTOR && kind !== "upgrade"
+      ? await checkExpiry(ctx, jobId, job.install_id, kind)
+      : undefined;
+  if (
+    !expiry &&
+    env === "staging" &&
+    (await ctx.env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM staging_fixtures WHERE install_id=? AND expiry_started_at IS NOT NULL",
+    )
+      .bind(job.install_id)
+      .first())
+  )
+    throw refused("staging fixture retirement in progress");
   const st = await readStatus(ctx, job.install_id);
   if (!st) throw refused("no lifecycle row");
   const row = await installRow(ctx, job.install_id);
@@ -1081,13 +1179,14 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       )
     )
       throw refused("Invalid selftest revoke principal");
-  } else await checkKind(ctx, job, kind, st);
+  } else if (!expiry) await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
     ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind)
   )
     throw refused("shared installs use the App release");
   const out: ManageJob = {
+    ...(expiry ? { expiry } : {}),
     ...(row?.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,
@@ -1110,6 +1209,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       .first())
   )
     out.retainedShared = true;
+  if (out.retainedShared && expiry)
+    throw refused("unresolved fixture migration");
   const createdBy =
     job.actor_kind === "oidc" && st.signup_id
       ? ((
@@ -1135,7 +1236,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     createdBy,
     activeMember,
   });
-  if (job.actor_key === FIXTURE_ACTOR) {
+  if (job.actor_key === FIXTURE_ACTOR && !expiry) {
     if (
       env !== "staging" ||
       job.actor_kind !== "system" ||
@@ -1211,7 +1312,10 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         if (
           env !== "staging" ||
           !out.testHooks ||
-          !out.slug?.startsWith("rl-f-")
+          !(
+            out.slug?.startsWith("rl-f-") ||
+            /^rl-n-f-(?:k-)?[0-9]+-[0-9]+$/.test(out.slug ?? "")
+          )
         )
           throw refused(
             "the failhealth test seam is for staging rl-f- test installs",
@@ -1243,6 +1347,17 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         throw refused("a purge started");
       break;
     case "purge":
+      if (expiry) {
+        // A failed create that never had a route has no directory endpoint.
+        // Never infer that exemption from an interrupted unmap.
+        if (
+          expiry.failedCreate &&
+          row?.state === "creating" &&
+          (await liveMode(ctx, row)) === "unmapped"
+        )
+          out.skipDirectoryRevoke = NEVER_ROUTED;
+        break;
+      }
       out.skipDirectoryRevoke = await purgePreconditions(
         ctx,
         job,
@@ -1671,7 +1786,9 @@ async function fail(
       ...settleFailedStatements(db, jobId, code, ctx.io.now()),
       // Migration compensates under a primary-read fence. A stale KV read
       // here could re-pause a successfully restored workspace.
-      ...(run.migration ? [] : await reconcile(ctx, job.install_id)),
+      ...(run.migration || job.actor_key === FIXTURE_ACTOR
+        ? []
+        : await reconcile(ctx, job.install_id)),
     ]),
   );
   // update: updateVars claims the same lease.

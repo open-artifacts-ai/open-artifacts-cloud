@@ -3,16 +3,30 @@ import {
   type ApiRouteId,
   bodyHash,
   type JobKind,
+  parseTestInstallActorKey,
   type TransitionActor,
 } from "@oa/provisioning-contract";
+import {
+  disposableName,
+  FIXTURE_OWNER,
+  REDLINE_ACTOR,
+  REDLINE_OWNER,
+  RUN_MS,
+  renewFixture,
+  STAGING_ORIGIN,
+  TEST_ADMIN,
+} from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   DAY,
   ENABLED,
   FIXTURES,
   IDLE,
+  isRole,
   type Role,
   RUNNABLE,
+  STAGING_APP,
+  STAGING_DB,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
 import { auditStatement } from "../audit.js";
@@ -98,10 +112,22 @@ async function accepted(
   const row = await loadStatus(w.env, job.install_id);
   if (!row) throw new ApiError("internal");
   const body: Accepted = { job: jobOf(job), install: summaryOf(w.env, row) };
+  const headers: Record<string, string> = replay
+    ? { [REPLAY_HEADER]: "1" }
+    : {};
+  if (job.kind === "create" && stagingRequest(w) && disposableName(row.slug)) {
+    const lease = await w.env.PLATFORM_DB.prepare(
+      `SELECT expires_at FROM staging_fixtures WHERE signup_id=?1 AND install_id=?2
+        AND created_by=?3 AND role_state='disposable' AND ${STAGING_DB}`,
+    )
+      .bind(job.id, job.install_id, w.principal.actorKey)
+      .first<{ expires_at: number }>();
+    if (lease) headers["oa-fixture-expires-at"] = String(lease.expires_at);
+  }
   return {
     status: 202,
     body,
-    headers: replay ? { [REPLAY_HEADER]: "1" } : {},
+    headers,
   };
 }
 
@@ -339,6 +365,162 @@ function memberGuards(w: Write, j: NewJob, jobId: string, now: number) {
       ),
     );
   return ops;
+}
+
+type Caller = Pick<Write, "env" | "surface" | "principal">;
+
+function stagingRequest({ env, surface, principal }: Caller) {
+  if (
+    env.OA_ENV !== "staging" ||
+    env.APP_DOMAIN !== STAGING_APP ||
+    surface.kind !== "http"
+  )
+    return false;
+  const { host, origin } = surface.client;
+  return (
+    origin === "https://" + host &&
+    (origin === STAGING_ORIGIN ||
+      ((principal.kind === "admin" || principal.kind === "test-admin") &&
+        host === "admin." + STAGING_APP))
+  );
+}
+
+function signedAttempt(p: Principal): string | null {
+  return p.kind === "oidc" &&
+    p.oidcWorkflow === "redline" &&
+    p.actorKey === REDLINE_ACTOR &&
+    p.fixtureRun &&
+    p.fixtureAttempt
+    ? p.fixtureRun + "-" + p.fixtureAttempt
+    : null;
+}
+
+// Only the authenticated workflow and server-validated create fields decide
+// enrollment. Never inspect a job label, request id, version or user-supplied
+// expiry. The SELECT reads the first create in this same R4 transaction.
+export function registerFixture(
+  w: Write,
+  signup: string,
+  id: string,
+  input: {
+    slug: string;
+    ownerEmail: string;
+    testHooks: boolean;
+    shared: boolean;
+    sendWelcome: boolean;
+  },
+  now: number,
+): D1PreparedStatement[] {
+  const { env, principal: p } = w;
+  const { slug, ownerEmail, testHooks, shared, sendWelcome } = input;
+  const role = isRole(slug) && testHooks;
+  if (!role && !disposableName(slug)) return [];
+  const redline = p.kind === "oidc" && p.oidcWorkflow === "redline";
+  const run = signedAttempt(p);
+  const test =
+    p.kind === "oidc" && p.oidcWorkflow === "test-install"
+      ? parseTestInstallActorKey(p.actorKey)
+      : null;
+  if (redline && testHooks && (role || slug.startsWith("rl-n-"))) {
+    if (!run) throw new ApiError("forbidden");
+  } else if (test && testHooks && slug.startsWith("t-")) {
+    if (test.mode !== "create" || "oidc:" + test.repositoryId !== REDLINE_ACTOR)
+      throw new ApiError("forbidden");
+  } else if (
+    p.kind === "test-admin" &&
+    p.actorKey === TEST_ADMIN &&
+    testHooks &&
+    slug.startsWith("rl-n-")
+  ) {
+    // The test-admin session is interactive, never a signed CI attempt.
+  } else if (
+    !(
+      env.OA_ENV === "staging" &&
+      (p.kind === "admin" || p.kind === "token") &&
+      (slug.startsWith("t-") || slug.startsWith("mt-test-")) &&
+      ownerEmail === FIXTURE_OWNER &&
+      (shared || testHooks) &&
+      !sendWelcome
+    )
+  ) {
+    return [];
+  }
+  if (!stagingRequest(w) || sendWelcome) throw new ApiError("forbidden");
+  if (
+    !role &&
+    ownerEmail !== (slug.startsWith("rl-n-") ? REDLINE_OWNER : FIXTURE_OWNER)
+  )
+    throw new ApiError("forbidden");
+  const purpose = role ? "redline" : run ? "run" : "interactive";
+  const runId = role
+    ? null
+    : test?.mode === "create"
+      ? test.runId
+      : (run ?? signup);
+  return [
+    env.PLATFORM_DB.prepare(`INSERT INTO staging_fixtures
+      (environment, install_id, signup_id, slug, created_by, provenance, purpose, topology,
+       role_state, role, run_id, generation, lease_id, expires_at, last_activity_at, created_at, updated_at)
+      SELECT 'staging',c.install_id,c.signup_id,s.slug,c.actor_key,'create',?1,s.topology,
+        ?2,?3,?4,coalesce((SELECT max(generation) FROM staging_fixtures old WHERE old.slug=s.slug),0)+1,
+        'create-'||c.id,?5,?6,?6,?6
+      FROM jobs c JOIN signups s ON s.signup_id=c.id AND s.job_id=c.id
+        JOIN install_lifecycle l ON l.install_id=c.install_id
+      WHERE c.id=?7 AND c.signup_id=c.id AND c.install_id=?8 AND c.actor_key=?9 AND c.actor_kind=?10
+        AND c.kind='create' AND c.workflow='provision_install' AND c.status='queued'
+        AND s.slug=?11 AND s.source='admin' AND s.owner_sub IS NULL AND s.send_welcome=0
+        AND s.test_hooks=?12 AND s.topology=?13 AND l.owner_sub IS NULL AND l.source='admin'
+        AND ${STAGING_DB}`).bind(
+      purpose,
+      role ? "retained" : "disposable",
+      role ? slug : null,
+      runId,
+      role ? 0 : now + (run ? RUN_MS : DAY),
+      now,
+      signup,
+      id,
+      p.actorKey,
+      jobActorKind(p),
+      slug,
+      testHooks ? 1 : 0,
+      shared ? "shared" : "dedicated",
+    ),
+    guard(
+      env,
+      "SELECT 1 FROM staging_fixtures WHERE signup_id=?1 AND install_id=?2",
+      signup,
+      id,
+    ),
+  ];
+}
+
+export function fixtureActivity(a: Caller, id: string, slug: string) {
+  const p = a.principal;
+  if (
+    !stagingRequest(a) ||
+    !disposableName(slug) ||
+    p.kind === "user" ||
+    p.kind === "system" ||
+    p.testInstallMode === "delete"
+  )
+    return [];
+  return [
+    renewFixture(a.env.PLATFORM_DB, Date.now(), id, slug, {
+      actor: p.actorKey,
+      run: signedAttempt(p),
+    }),
+  ];
+}
+
+export async function releaseRun(a: Caller, now: number) {
+  const run = signedAttempt(a.principal);
+  if (!run || !stagingRequest(a)) return;
+  await a.env.PLATFORM_DB.prepare(`UPDATE staging_fixtures SET
+    lease_id='released-'||signup_id, expires_at=min(expires_at,?1), updated_at=?1
+    WHERE purpose='run' AND run_id=?2 AND created_by=?3 AND role_state='disposable'
+    AND expiry_started_at IS NULL AND lease_id<>'released-'||signup_id AND ${STAGING_DB}`)
+    .bind(now, run, a.principal.actorKey)
+    .run();
 }
 
 export type Replacement = {

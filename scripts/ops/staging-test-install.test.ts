@@ -157,6 +157,7 @@ data=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    -D) printf 'Oa-Fixture-Expires-At: 1800000000000\\r\\n' > "$2"; shift 2 ;;
     -w) write_code=1; shift 2 ;;
     -X) method="$2"; shift 2 ;;
     --data) data="$2"; shift 2 ;;
@@ -277,6 +278,7 @@ esac
         "GET https://api.open-artifacts-staging.app/v1/jobs/job-creds-1?wait=25000",
       );
       expect(parseCreateLog(res.stdout, "t-abc")).toEqual({
+        initialExpiresAt: 1800000000000,
         installId: "iabcdefgh234",
         repositoryId: "4242",
         slug: "t-abc",
@@ -836,6 +838,7 @@ describe("main", () => {
             "test-install-app-host: t-demo.open-artifacts-staging.app",
             "test-install-version: 0.271.1",
             "test-install-create-job: job-c1",
+            "test-install-initial-expiry: 1700086400000",
             "test-install-creds-job: job-k1",
             `test-install-sealed: ${sealedOut}`,
           ].join("\n");
@@ -878,6 +881,7 @@ describe("main", () => {
       host: "t-demo.open-artifacts-staging.app",
       version: "0.271.1",
       run: "99001",
+      initialExpiresAt: 1700086400000,
       sealedHookKey: expect.stringMatching(/^oa-seal-v1\./),
       storageState: "/tmp/fake-storage-state.json",
     });
@@ -887,6 +891,9 @@ describe("main", () => {
     const receiptFile = join(receiptBase, "t-demo.json");
     expect(statSync(receiptFile).mode & 0o777).toBe(0o600);
     expect(readFileSync(receiptFile, "utf8")).not.toContain("plain-hk-99");
+    expect(JSON.parse(readFileSync(receiptFile, "utf8")).initialExpiresAt).toBe(
+      1700086400000,
+    );
 
     // Delete signs a verifiable Ed25519 proof with the saved owner key, stops Docker bus,
     // dispatches delete+purge, and removes the receipt.

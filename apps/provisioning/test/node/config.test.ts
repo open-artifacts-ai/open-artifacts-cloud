@@ -148,9 +148,14 @@ describe("wrangler.jsonc", () => {
         expect(e.migrations).toBeUndefined();
       });
 
-      it("produces to oa-<p>-signups and consumes nothing", () => {
+      it("produces signups and staging-only TTL wakes and consumes nothing", () => {
         expect(e.queues).toEqual({
-          producers: [{ binding: "SIGNUPS", queue: `${p}signups` }],
+          producers: [
+            { binding: "SIGNUPS", queue: `${p}signups` },
+            ...(env === "staging"
+              ? [{ binding: "STAGING_TTL_WAKE", queue: "oa-s-fleet-wake" }]
+              : []),
+          ],
         });
       });
 

@@ -12,6 +12,7 @@ import {
   testInstallDeleteActorKey,
 } from "@oa/provisioning-contract";
 import { beforeAll, describe, expect, it } from "vitest";
+import { EXPIRY_PASS_KEY } from "../../scheduler/src/provapi/staging-fixtures.js";
 import {
   FIXTURE_DELETE_PROOF_HEADER,
   FIXTURE_OWNER_KEY_HEADER,
@@ -25,8 +26,12 @@ import {
   TEST_USER_HEADER,
 } from "../src/auth/oidc.js";
 import type { Env } from "../src/env.js";
+import {
+  monitorExpiry,
+  TTL_WORKFLOW,
+} from "../src/routes/staging-install-ttl.js";
 import { call } from "./call.js";
-import { fakeEnv } from "./fakes.js";
+import { db, fakeEnv, resetDb, seedInstall } from "./fakes.js";
 
 // A real RS256 key and JWKS behind a fake fetch, so gh-oidc's verify runs
 // end to end; the clock is pinned.
@@ -113,6 +118,98 @@ const stagingEnv = (over: Partial<Env> = {}) =>
 const req = (headers: Record<string, string> = {}, host = STAGING_API_HOST) =>
   new Request(`https://${host}/v1/me`, { headers });
 const unauth = { refusal: true, code: "unauthenticated" };
+
+describe("staging TTL monitor", () => {
+  const signed = {
+    repository_id: "1444667242",
+    event_name: "schedule",
+    workflow_ref: TTL_WORKFLOW,
+    job_workflow_ref: TTL_WORKFLOW,
+  };
+  const request = async (over: Record<string, unknown> = {}, body?: string) =>
+    new Request(AUD + "/v1/staging-install-ttl", {
+      method: "POST",
+      body,
+      headers: {
+        authorization: "Bearer " + (await jwt({ ...signed, ...over })),
+      },
+    });
+  it("can preview and wake only missed staging passes, never act as a provisioning principal", async () => {
+    await resetDb();
+    const sent: unknown[] = [];
+    const env = stagingEnv({
+      OIDC_REPOSITORY_ID: signed.repository_id,
+      STAGING_TTL_WAKE: {
+        send: async (message) => {
+          sent.push(message);
+          return {
+            metadata: {
+              metrics: { backlogCount: sent.length, backlogBytes: 0 },
+            },
+          };
+        },
+      },
+    });
+    expect(await oidcPrincipal(req(), env, await jwt(signed), vopts())).toEqual(
+      unauth,
+    );
+    await expect(
+      monitorExpiry(await request(), env, vopts()),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    const { id } = await seedInstall({ slug: "canary" });
+    await db
+      .prepare(
+        "UPDATE installs SET app_host='canary.open-artifacts-staging.app',content_host='canary.open-artifacts-staging.page' WHERE id=?",
+      )
+      .bind(id)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO platform_state(key,value,updated_at) VALUES ('platform_verified:1.42.0',1,1)",
+      )
+      .run();
+    for (const over of [
+      { repository_id: "1" },
+      { event_name: "push" },
+      { job_workflow_ref: WF },
+      { workflow_ref: WF },
+    ])
+      await expect(
+        monitorExpiry(await request(over), env, vopts()),
+      ).rejects.toMatchObject({ code: "unauthenticated" });
+    await expect(
+      monitorExpiry(await request({}, '{"id":"other"}'), env, vopts()),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(
+      monitorExpiry(await request(), { ...env, OA_ENV: "prod" }, vopts()),
+    ).rejects.toMatchObject({ code: "not_found" });
+    expect(sent).toEqual([]);
+    expect(
+      await (await monitorExpiry(await request(), env, vopts())).json(),
+    ).toMatchObject({
+      mode: "observe",
+      lastPass: null,
+      missed: true,
+      wakeRequested: true,
+    });
+    await db
+      .prepare(
+        "INSERT INTO platform_state(key,value,updated_at) VALUES (?, ?, ?)",
+      )
+      .bind(EXPIRY_PASS_KEY, T - 1000, T)
+      .run();
+    expect(
+      await (await monitorExpiry(await request(), env, vopts())).json(),
+    ).toMatchObject({
+      mode: "observe",
+      lastPass: T - 1000,
+      missed: false,
+      wakeRequested: false,
+    });
+    expect(sent).toEqual([{ kind: "staging_install_ttl" }]);
+    expect(await db.prepare("SELECT 1 FROM jobs").first()).toBeNull();
+  });
+});
 
 describe("GitHub OIDC principal (4.4)", () => {
   it("is the staging api host only", () => {

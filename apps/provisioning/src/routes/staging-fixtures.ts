@@ -35,7 +35,7 @@ import {
 import { ApiError } from "../errors.js";
 import { platformRelease } from "../services/cache.js";
 import { holdJob } from "../services/job-wait.js";
-import { guard } from "../services/jobs.js";
+import { guard, releaseRun } from "../services/jobs.js";
 import { createInstall } from "./create.js";
 import type { HandlerArgs } from "./handlers.js";
 import { lifecycleWrite } from "./writes.js";
@@ -277,8 +277,10 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   const db = env.PLATFORM_DB;
   const now = Date.now();
   // A new release may have arrived. Completion still belongs to the old run.
-  if (action === "finish")
+  if (action === "finish") {
+    await releaseRun(a, now);
     return finishSet(db, r, now, passed === true, parsed.data.setupFailed);
+  }
   if (platformRelease(env) !== target) return { status: "blocked" };
   const mode = await fixtureMode(db, target);
   if (mode === "blocked") return { status: mode };

@@ -1,5 +1,18 @@
 {
   "version": 1,
+  "temporary": {
+    "interactive": ["t-", "mt-test-"],
+    "run": {
+      "n": "rl-n-",
+      "l": "rl-n-l-",
+      "p": "rl-n-p-",
+      "q": "rl-n-q-",
+      "f": "rl-n-f-",
+      "f-k": "rl-n-f-k-",
+      "u": "rl-n-u-",
+      "v": "rl-n-v-"
+    }
+  },
   "consumers": {
     "redline-staging.yml": ["rl-a"],
     "redline-nightly.yml": ["rl-a", "rl-b", "rl-busa", "rl-busb"],

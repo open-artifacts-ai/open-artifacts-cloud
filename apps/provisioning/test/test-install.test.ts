@@ -10,10 +10,21 @@ import {
   testInstallDeleteActorKey,
 } from "@oa/provisioning-contract";
 import { beforeEach, describe, expect, it } from "vitest";
+import {
+  REDLINE_ACTOR,
+  RUN_MS,
+  STAGING_ORIGIN,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  DAY,
+  STAGING_APP,
+  STAGING_CONTENT,
+} from "../../scheduler/src/provapi/fixture-registry.js";
+import { fixtureUse } from "../src/index.js";
 import type { Principal } from "../src/principal.js";
+import { releaseRun } from "../src/services/jobs.js";
 import { call } from "./call.js";
 import {
-  APP,
   db,
   fakeEnv,
   insert,
@@ -35,7 +46,23 @@ beforeEach(resetDb);
 
 const ALLOWED = TEST_INSTALL.routes;
 const DELETE_ALLOWED = TEST_INSTALL.deleteRoutes;
-const REPO_ID = "42";
+const REPO_ID = REDLINE_ACTOR.slice("oidc:".length);
+const surface = {
+  kind: "http",
+  client: {
+    ip: "192.0.2.1",
+    host: "api." + STAGING_APP,
+    origin: STAGING_ORIGIN,
+  },
+} as const;
+async function staging() {
+  const { id } = await seedInstall({ slug: "canary" });
+  await db
+    .prepare("UPDATE installs SET app_host=?1, content_host=?2 WHERE id=?3")
+    .bind("canary." + STAGING_APP, "canary." + STAGING_CONTENT, id)
+    .run();
+  return fakeEnv({ APP_DOMAIN: STAGING_APP });
+}
 const OWNER_PUB_A = `${"A".repeat(42)}A`;
 const OWNER_PUB_B = `${"B".repeat(42)}A`;
 const KEY_ID_A = await fixtureOwnerKeyId(OWNER_PUB_A);
@@ -99,9 +126,9 @@ async function activateFixture(
   await insert("installs", {
     id: installId,
     slug,
-    app_host: `${slug}.${APP}`,
-    content_host: `${slug}.content.test`,
-    owner_email: `fixture-owner@${STAGING_TEST_DOMAIN}`,
+    app_host: `${slug}.${STAGING_APP}`,
+    content_host: `${slug}.${STAGING_CONTENT}`,
+    owner_email: `${slug.startsWith("rl-n-") ? "redline" : "fixture"}-owner@${STAGING_TEST_DOMAIN}`,
     rl_ns: 8 * next(),
     inputs_hash: "h",
     version: "1.42.0",
@@ -241,17 +268,29 @@ describe("R4 create validation for test-install", () => {
 
 describe("two same-repo staging fixtures: create-run & cleanup isolation, hookKeyOnly R26", () => {
   it("isolates t-alpha and t-beta across create runs and later cleanup with zero cross-fixture writes", async () => {
-    const e = fakeEnv();
+    const e = await staging();
     const adminT = await seedInstall({ slug: "t-admin", testHooks: true });
     const rlAgents = await seedInstall({ slug: "rl-agents", testHooks: true });
 
-    // Two independent creates in the same repository (42) produce distinct creator keys.
-    const aCreate = await call(e, TI_CREATE_A, "R4", {
-      body: createBody("t-alpha"),
-    });
-    const bCreate = await call(e, TI_CREATE_B, "R4", {
-      body: createBody("t-beta"),
-    });
+    // Two independent creates in the same repository produce distinct creator keys.
+    const aCreate = await call(
+      e,
+      TI_CREATE_A,
+      "R4",
+      {
+        body: createBody("t-alpha"),
+      },
+      surface,
+    );
+    const bCreate = await call(
+      e,
+      TI_CREATE_B,
+      "R4",
+      {
+        body: createBody("t-beta"),
+      },
+      surface,
+    );
     expect(aCreate.status).toBe(202);
     expect(bCreate.status).toBe(202);
     const alphaId = aCreate.body.job.installId as string;
@@ -474,5 +513,162 @@ describe("two same-repo staging fixtures: create-run & cleanup isolation, hookKe
       (await call(e, TI_CREATE_A, "R15", { params: { jobId: strayJob } }))
         .status,
     ).toBe(404);
+  });
+});
+
+describe("staging fixture registration in R4", () => {
+  const lookup = (id: string) =>
+    db
+      .prepare("SELECT * FROM staging_fixtures WHERE install_id=?")
+      .bind(id)
+      .first<{
+        lease_id: string;
+        expires_at: number;
+        created_at: number;
+        last_activity_at: number;
+      }>();
+  it("binds the signed creator at admission and renews only on authenticated use", async () => {
+    const e = await staging();
+    const body = createBody("t-admission");
+    const result = await call(e, TI_CREATE_A, "R4", { body }, surface);
+    expect(result.status).toBe(202);
+    const { installId: id, id: signup } = result.body.job;
+    const lease = (await lookup(id))!;
+    expect(lease).toMatchObject({
+      environment: "staging",
+      install_id: id,
+      signup_id: signup,
+      created_by: TI_CREATE_A.actorKey,
+      provenance: "create",
+      purpose: "interactive",
+      role_state: "disposable",
+      run_id: "1001",
+      topology: "dedicated",
+      generation: 1,
+      lease_id: "create-" + signup,
+      expires_at: lease.created_at + DAY,
+    });
+    expect(result.headers["oa-fixture-expires-at"]).toBe(
+      String(lease.expires_at),
+    );
+    const replay = await call(e, TI_CREATE_A, "R4", { body }, surface);
+    expect(replay.body.job.id).toBe(signup);
+    expect(await lookup(id)).toEqual(lease);
+    await activateFixture(id, body.slug, signup);
+    await call(e, TI_CREATE_B, "R3", { params: { id } }, surface);
+    await call(e, tiDelete(KEY_ID_A, id), "R3", { params: { id } }, surface);
+    expect(await lookup(id)).toEqual(lease);
+    expect(
+      (await call(e, TI_CREATE_A, "R3", { params: { id } }, surface)).status,
+    ).toBe(200);
+    const renewed = (await lookup(id))!;
+    expect(renewed.lease_id).not.toBe(lease.lease_id);
+    expect(renewed.expires_at).toBe(renewed.last_activity_at + DAY);
+    const activity = (slug: string) =>
+      new Request("https://login.oa.internal/staging-fixture-activity", {
+        method: "POST",
+        headers: {
+          "x-oa-gate-install": id,
+          "x-oa-fixture-host": slug + "." + STAGING_APP,
+        },
+      });
+    expect(
+      (await fixtureUse(activity(body.slug), { ...e.env, OA_ENV: "prod" }))
+        .status,
+    ).toBe(404);
+    await fixtureUse(activity("t-other"), e.env);
+    expect(await lookup(id)).toEqual(renewed);
+    expect((await fixtureUse(activity(body.slug), e.env)).status).toBe(204);
+    expect((await lookup(id))?.lease_id).not.toBe(renewed.lease_id);
+  });
+
+  it("rejects foreign identities and origins and rolls back every row on a wrong DB", async () => {
+    const e = fakeEnv({ APP_DOMAIN: STAGING_APP });
+    const body = createBody("t-refused");
+    expect(
+      (
+        await call(
+          e,
+          tiCreate("1001", KEY_ID_A, "999"),
+          "R4",
+          { body },
+          surface,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(
+          e,
+          TI_CREATE_A,
+          "R4",
+          { body },
+          {
+            ...surface,
+            client: {
+              ...surface.client,
+              origin: "http://" + surface.client.host,
+            },
+          },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (await call(e, TI_CREATE_A, "R4", { body }, surface)).status,
+    ).not.toBe(202);
+    for (const table of [
+      "jobs",
+      "signups",
+      "signup_secret",
+      "install_lifecycle",
+      "staging_fixtures",
+    ])
+      expect(await db.prepare("SELECT 1 FROM " + table).first()).toBeNull();
+  });
+
+  it("a label grants no rights; only signed progress or finish for the owning attempt changes its lease", async () => {
+    const e = await staging();
+    const principal: Principal = {
+      ...RL,
+      actorKey: REDLINE_ACTOR,
+      fixtureRun: "900",
+      fixtureAttempt: "2",
+      label: "not-an-identity",
+    };
+    const other = { ...principal, fixtureAttempt: "3" };
+    const body = {
+      ...createBody("rl-n-900-2"),
+      ownerEmail: `redline-owner@${STAGING_TEST_DOMAIN}`,
+    };
+    expect(
+      (await call(e, { ...RL, label: REDLINE_ACTOR }, "R4", { body }, surface))
+        .status,
+    ).toBe(403);
+    const r = await call(e, principal, "R4", { body }, surface);
+    expect(r.status).toBe(202);
+    const { installId: id, id: signup } = r.body.job;
+    const lease = (await lookup(id))!;
+    expect(lease).toMatchObject({
+      purpose: "run",
+      run_id: "900-2",
+      expires_at: lease.created_at + RUN_MS,
+    });
+    await activateFixture(id, body.slug, signup);
+    await call(e, other, "R3", { params: { id } }, surface);
+    await releaseRun(
+      { env: e.env, principal: other, surface },
+      lease.created_at + 5,
+    );
+    expect(await lookup(id)).toEqual(lease);
+    await call(e, principal, "R3", { params: { id } }, surface);
+    const renewed = (await lookup(id))!;
+    expect(renewed.lease_id).not.toBe(lease.lease_id);
+    const now = renewed.last_activity_at + 10;
+    await releaseRun({ env: e.env, principal, surface }, now);
+    await call(e, principal, "R3", { params: { id } }, surface);
+    expect(await lookup(id)).toMatchObject({
+      lease_id: "released-" + signup,
+      expires_at: now,
+    });
   });
 });

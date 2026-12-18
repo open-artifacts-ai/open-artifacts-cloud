@@ -54,11 +54,13 @@ export type Principal = {
   releaseEvents?: string;
   /** Disposable staging fixture mode: create run vs signed delete cleanup. */
   testInstallMode?: "create" | "delete";
+  /** GitHub-signed run and attempt for fixture activity only. */
+  fixtureRun?: string;
+  fixtureAttempt?: string;
   /**
    * The test admin workflow's run, from its JWT (audit only, #1053): who
    * dispatched it, which run, which workflow ref.
    */
-  fixtureRun?: string;
   oidcRun?: { actor: string | null; runId: string | null; workflowRef: string };
 };
 

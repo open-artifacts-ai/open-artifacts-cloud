@@ -711,7 +711,7 @@ export function fakeApi(): FakeApi {
       const j = startJob(i, "create", p, {
         failAt: !rel.installable
           ? { step: "release_gate", code: "release_unverified" }
-          : faults.has("rll_create_failed") && i.slug.startsWith("rl-l-")
+          : faults.has("rll_create_failed") && i.slug.startsWith("rl-n-l-")
             ? { step: "upload", code: "cf_api_error" }
             : undefined,
         onStep: (s) => {
@@ -722,7 +722,7 @@ export function fakeApi(): FakeApi {
           i.state = "active";
           // rll_old_version: rl-l lands on the previous release, whatever asked.
           i.version =
-            faults.has("rll_old_version") && i.slug.startsWith("rl-l-")
+            faults.has("rll_old_version") && i.slug.startsWith("rl-n-l-")
               ? "0.81.0"
               : version;
           if (faults.has("p13_hosts_cache"))
@@ -765,11 +765,11 @@ export function fakeApi(): FakeApi {
         const to = (body.version as string | undefined) ?? PLATFORM;
         if (ahead(to)) return err(409, "release_ahead_of_platform");
         if (i.version && to <= i.version) return err(409, "downgrade_refused");
-        // #1106: the provisioner's seam, by request id, on a staging rl-f- test install.
+        // #1106: the provisioner's seam, by request id, on a staging rl-n-f- test install.
         const seam =
           String(body.requestId ?? "").startsWith(TEST_FAIL_HEALTH_PREFIX) &&
           i.testHooks &&
-          i.slug.startsWith("rl-f-");
+          i.slug.startsWith("rl-n-f-");
         if (seam && !faults.has("p52_not_forward")) {
           // The upload took: the install is on `to` before the health check fails.
           i.previousVersion = i.version;
@@ -783,7 +783,7 @@ export function fakeApi(): FakeApi {
         const killed =
           (afterWrite || rid.startsWith(TEST_KILL_UPGRADE_PREFIX)) &&
           i.testHooks &&
-          i.slug.startsWith("rl-f-") &&
+          i.slug.startsWith("rl-n-f-") &&
           !faults.has("p53_no_kill");
         const j = startJob(i, "upgrade", p, {
           kill: killed
@@ -1017,7 +1017,7 @@ export function fakeApi(): FakeApi {
     if (
       path === "/healthz" &&
       ((hostsCachedUntil.get(i.id) ?? 0) > clock.t ||
-        (faults.has("p13_healthz_404") && i.slug.startsWith("rl-p-")))
+        (faults.has("p13_healthz_404") && i.slug.startsWith("rl-n-p-")))
     )
       return new Response("nf", { status: 404 });
     if (

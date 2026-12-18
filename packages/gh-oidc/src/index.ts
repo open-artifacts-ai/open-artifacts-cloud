@@ -101,6 +101,7 @@ export type Claims = {
   /** Present on Actions tokens, never pinned: who started the run, and which run (audit only). */
   actor?: string;
   run_id?: string;
+  run_attempt?: string;
 };
 
 // A release calls the reusable red-line job. Check both signed refs: a

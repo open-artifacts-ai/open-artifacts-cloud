@@ -30,6 +30,7 @@ export const DUTY_NAMES = [
   "alerts",
   "prune",
   "fixtures",
+  "fixture_expiry",
 ] as const;
 export type DutyName = (typeof DUTY_NAMES)[number];
 

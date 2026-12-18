@@ -234,9 +234,17 @@ export class SharedTasks extends WorkerEntrypoint {
   verifySnapshot(id) {
     return this.env.WORKSPACE_DB.getByName(check(id)).verifySnapshot();
   }
-  async cutSessions(id) {
+  async cutSessions(id, expireFixture = false) {
     await this.env.WORKSPACE_DB.getByName(check(id)).batch([
       { sql: "UPDATE users SET session_epoch = session_epoch + 1", params: [] },
+      ...(expireFixture
+        ? [
+            {
+              sql: "UPDATE tokens SET revoked_at=?1 WHERE revoked_at IS NULL",
+              params: [Date.now()],
+            },
+          ]
+        : []),
     ]);
   }
   revokeAbandonedSelftestTokens(id, input) {

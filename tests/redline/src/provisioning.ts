@@ -13,6 +13,7 @@ import {
   type Release,
   TOKEN_SCOPES,
 } from "@oa/provisioning-contract";
+import manifest from "../fixture-roles.json" with { type: "json" };
 import { waitFor } from "./barrier.ts";
 import { HOSTED_BUS_LIFTED } from "./bus-gate.ts";
 import { withinDeadline } from "./coordination.ts";
@@ -77,7 +78,7 @@ export interface ProvConfig {
   broker: string;
   prodApi: string;
   prodAdmin: string;
-  /** This run's id (slugs rl-p-<run>, rl-q-<run>, request ids). */
+  /** This run's id (slugs rl-n-p-<run>, rl-n-q-<run>, request ids). */
   runId: string;
   /** The release under test (the workflow's tag input), x.y.z. */
   version: string;
@@ -328,7 +329,13 @@ export class Run {
   }
 
   slug(letter: string): string {
-    return `rl-${letter}-${this.c.runId}`
+    // Keep every disposable long-suite creation inside PR 03's explicit
+    // family. The self-serve test user remains on its ordinary lifecycle.
+    const prefixes = manifest.temporary.run;
+    const prefix = Object.hasOwn(prefixes, letter)
+      ? prefixes[letter as keyof typeof prefixes]
+      : `rl-${letter}-`;
+    return `${prefix}${this.c.runId}`
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, "")
       .slice(0, 32)
@@ -578,7 +585,7 @@ export interface RunState {
    * here: no principal can purge a test user's install within a run, and the
    * scheduler does at purge_at (P29).
    */
-  cleanup: { slug: string }[];
+  cleanup: { slug: string; id: string }[];
   /** The OIDC actor label (Job.actor.label). */
   actor?: string;
   rlp?: RlP;
@@ -1305,7 +1312,6 @@ export function lifecycleInstall(run: Run): Promise<RlP> {
 
 async function makeLifecycle(run: Run): Promise<RlP> {
   const slug = run.slug("l");
-  run.s.cleanup.push({ slug });
   try {
     // The release under test, so a green P20-P22 proves suspend, resume and
     // restore on what ships (P28 holds it installable).
@@ -1316,6 +1322,7 @@ async function makeLifecycle(run: Run): Promise<RlP> {
       }),
       "rl-l create",
     );
+    run.s.cleanup.push({ slug, id: a.install.id });
     await run.done(a.job.id, "rl-l create");
     const d = await ownDetail(run, a.install.id);
     expect(d, 200, "rl-l R3");
@@ -1384,7 +1391,7 @@ export function forwardFixInstall(run: Run): Promise<RlP | null> {
 
 /**
  * rl-f-k-<run>: the install P53 kills an upgrade on (#1501). Made as rl-f is;
- * the slug keeps the rl-f- prefix the test seam is gated on.
+ * the staging test seam recognizes the registered rl-n-f-k- prefix.
  */
 export function killedUpgradeInstall(run: Run): Promise<RlP | null> {
   run.s.rlk ??= makeForwardFix(run, "f-k");
@@ -1397,13 +1404,13 @@ async function makeForwardFix(run: Run, letter: string): Promise<RlP | null> {
   try {
     const version = await previous(run);
     if (!version) return null;
-    run.s.cleanup.push({ slug });
     const a = run.accepted(
       await run.v1("/installs", {
         body: oidcCreate(run, slug, run.rid(`rl${letter}`), version),
       }),
       `${name} create`,
     );
+    run.s.cleanup.push({ slug, id: a.install.id });
     await run.done(a.job.id, `${name} create`);
     const dj = (await ownDetail(run, a.install.id)).json as InstallDetail;
     if (dj.testHooks !== true)
@@ -1436,56 +1443,27 @@ async function makeForwardFix(run: Run, letter: string): Promise<RlP | null> {
   }
 }
 
-/** The rl-k chain's tail: deletes and purges rl-f-k as the rl-f tail does rl-f. */
-export async function removeKilledUpgrade(run: Run): Promise<void> {
-  const slug = run.slug("f-k");
-  const at = run.s.cleanup.findIndex((e) => e.slug === slug);
-  if (at < 0) return;
+// These probes explicitly exercise delete and purge. Only the immutable
+// receipt from this run's R4 can name the target, including on a retry.
+async function removeProbe(run: Run, letter: "f-k" | "f" | "l"): Promise<void> {
+  const row = run.s.cleanup.find((e) => e.slug === run.slug(letter));
+  if (!row) return;
   try {
-    await removeInstall(run, slug, "rl-f-k cleanup");
-    run.s.cleanup.splice(
-      run.s.cleanup.findIndex((e) => e.slug === slug),
-      1,
-    );
+    await removeInstall(run, row, `rl-${letter} cleanup`);
+    run.s.cleanup = run.s.cleanup.filter((e) => e.id !== row.id);
   } catch {
     // Left on run.s.cleanup for cleanupInstalls.
   }
 }
 
-/** The rl-f chain's tail: deletes and purges rl-f so the alert clears; a failure leaves it for cleanupInstalls. */
-export async function removeForwardFix(run: Run): Promise<void> {
-  const slug = run.slug("f");
-  const at = run.s.cleanup.findIndex((e) => e.slug === slug);
-  if (at < 0) return;
-  try {
-    await removeInstall(run, slug, "rl-f cleanup");
-    run.s.cleanup.splice(
-      run.s.cleanup.findIndex((e) => e.slug === slug),
-      1,
-    );
-  } catch {
-    // Left on run.s.cleanup for cleanupInstalls.
-  }
+export function removeKilledUpgrade(run: Run) {
+  return removeProbe(run, "f-k");
 }
-
-/**
- * The rl-l chain's tail: deletes and purges rl-l once P22 is done, so the
- * run's cleanup has nothing left of it. A failure leaves it listed: the
- * run's cleanup tries again, and fails the run naming it.
- */
-export async function removeLifecycle(run: Run): Promise<void> {
-  const slug = run.slug("l");
-  const at = run.s.cleanup.findIndex((e) => e.slug === slug);
-  if (at < 0) return;
-  try {
-    await removeInstall(run, slug, "rl-l cleanup");
-    run.s.cleanup.splice(
-      run.s.cleanup.findIndex((e) => e.slug === slug),
-      1,
-    );
-  } catch {
-    // Left on run.s.cleanup for cleanupInstalls.
-  }
+export function removeForwardFix(run: Run) {
+  return removeProbe(run, "f");
+}
+export function removeLifecycle(run: Run) {
+  return removeProbe(run, "l");
 }
 
 /**
@@ -1627,31 +1605,27 @@ export const oidcCreate = (
 });
 
 /**
- * Deletes and purges one install this run created, found by its slug: the
- * create may have failed before its answer. Done when no live row is left, so
- * it's a no-op after P23. Waits out a live job; a row already `deleting` or
- * `failed` goes straight to purge.
+ * The lifecycle probes clean up only a physical ID returned to this run by
+ * R4. A response lost before acceptance belongs to the scheduler. Never
+ * search R2 by slug or adopt a later generation for cleanup.
  */
-export async function removeInstall(
+async function removeInstall(
   run: Run,
-  slug: string,
+  row: RunState["cleanup"][number],
   what: string,
 ): Promise<void> {
-  const l = await run.v1(`/installs?${new URLSearchParams({ q: slug })}`, {
-    read: true,
-  });
-  expect(l, 200, `${what} R2`);
-  const row = (
-    l.json as { items: { id: string; slug: string; state: string }[] }
-  ).items.find((i) => i.slug === slug && i.state !== "deleted");
-  if (!row) return;
+  const { slug } = row;
   let d = await ownDetail(run, row.id);
   expect(d, 200, `${what} R3`);
   let i = d.json as InstallDetail;
+  if (i.id !== row.id || i.slug !== slug)
+    throw new ProbeFail(`${what} identity changed`);
   if (i.activeJobId) await run.waitJob(i.activeJobId);
   d = await ownDetail(run, row.id);
   expect(d, 200, `${what} R3`);
   i = d.json as InstallDetail;
+  if (i.id !== row.id || i.slug !== slug)
+    throw new ProbeFail(`${what} identity changed`);
   if (i.state === "deleted") return;
   if (i.state !== "failed" && i.state !== "deleting") {
     const del = run.accepted(
@@ -1674,14 +1648,14 @@ export async function removeInstall(
 /**
  * The run's end: removes every install left on run.s.cleanup. Tries them all,
  * then fails naming the ones it couldn't: a run that strands an install stays
- * red. Only slugs this run listed, so another run's install can't be touched.
+ * red. Only immutable IDs accepted by this run may be touched.
  */
 export async function cleanupInstalls(run: Run): Promise<void> {
   const failed: string[] = [];
   for (const e of [...run.s.cleanup]) {
     try {
-      await removeInstall(run, e.slug, `cleanup ${e.slug}`);
-      run.s.cleanup.splice(run.s.cleanup.indexOf(e), 1);
+      await removeInstall(run, e, `cleanup ${e.slug}`);
+      run.s.cleanup = run.s.cleanup.filter((row) => row.id !== e.id);
     } catch (x) {
       failed.push(x instanceof ProbeFail ? x.message : `${e.slug}: error`);
     }
@@ -1899,7 +1873,6 @@ export const PROBES: readonly Probe[] = [
       "create rl-p-<run> twice with one requestId: one job, one install, done (redline variant)",
     run: async (run) => {
       const slug = run.slug("p");
-      run.s.cleanup.push({ slug });
       const before = await run.v1(`/installs?q=${slug}`, { read: true });
       expect(before, 200, "P13 list before");
       const n0 = (before.json as { items: { slug: string }[] }).items.filter(
@@ -1908,6 +1881,7 @@ export const PROBES: readonly Probe[] = [
       const version = (await previous(run)) ?? run.c.version;
       const body = oidcCreate(run, slug, run.rid("p13"), version);
       const a = run.accepted(await run.v1("/installs", { body }), "P13 create");
+      run.s.cleanup.push({ slug, id: a.install.id });
       run.s.rlp = {
         id: a.install.id,
         slug,
@@ -2862,13 +2836,13 @@ export const PROBES: readonly Probe[] = [
         .pop();
       if (!below) return na("no published release below the floor");
       const slug = run.slug("q");
-      run.s.cleanup.push({ slug });
       const a = run.accepted(
         await run.v1("/installs", {
           body: oidcCreate(run, slug, run.rid("p32"), below),
         }),
         "P32 create",
       );
+      run.s.cleanup.push({ slug, id: a.install.id });
       const code = (j: Job) => j.lastErrorCode ?? j.error?.code;
       const j1 = await run.waitJob(a.job.id);
       if (j1.status !== "failed" || code(j1) !== "release_unverified")

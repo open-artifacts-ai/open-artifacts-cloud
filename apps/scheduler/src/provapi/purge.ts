@@ -23,7 +23,11 @@ export const PURGE_CONCURRENCY = 3;
 // stuck install (purge_stuck) is left out here, not only in the loop, so
 // PURGE_LIMIT stuck installs with the oldest purge_at never crowd out one
 // that comes due later.
-const DUE = `SELECT install_id, signup_id, purge_at FROM install_status WHERE state = 'deleting' AND purge_at IS NOT NULL AND purge_at <= ?1 AND suspended_at IS NULL AND active_job_id IS NULL AND (SELECT COUNT(*) FROM jobs p WHERE p.install_id = install_status.install_id AND p.kind = 'purge' AND p.status = 'failed') < ${PURGE_MAX_TRIES} ORDER BY purge_at, install_id LIMIT ?2`;
+// Once expiry closes access, only the scoped job may consume its grace.
+// In particular an operator hold must stop both scheduler paths.
+const ORDINARY = `NOT EXISTS (SELECT 1 FROM staging_fixtures f
+  WHERE f.install_id=install_status.install_id AND f.expiry_started_at IS NOT NULL)`;
+const DUE = `SELECT install_id, signup_id, purge_at FROM install_status WHERE state = 'deleting' AND purge_at IS NOT NULL AND purge_at <= ?1 AND suspended_at IS NULL AND active_job_id IS NULL AND ${ORDINARY} AND (SELECT COUNT(*) FROM jobs p WHERE p.install_id = install_status.install_id AND p.kind = 'purge' AND p.status = 'failed') < ${PURGE_MAX_TRIES} ORDER BY purge_at, install_id LIMIT ?2`;
 // failed: every failed purge on the install (purge_stuck's count). mine: the
 // scheduler's tries for this grace end, any status; they number the next.
 const TRIES = `SELECT
@@ -32,8 +36,7 @@ const TRIES = `SELECT
 // The insert's own check, in the same statement: still due for this grace
 // end (not restored, suspended, purged or deleted again since the due
 // read). ?3 install id, ?8 now, ?9 purge_at.
-const STILL_DUE =
-  "EXISTS (SELECT 1 FROM install_status WHERE install_id = ?3 AND state = 'deleting' AND suspended_at IS NULL AND purge_at = ?9 AND purge_at <= ?8)";
+const STILL_DUE = `EXISTS (SELECT 1 FROM install_status WHERE install_id = ?3 AND state = 'deleting' AND suspended_at IS NULL AND purge_at = ?9 AND purge_at <= ?8 AND ${ORDINARY})`;
 
 interface Due {
   install_id: string;

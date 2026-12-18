@@ -25,6 +25,7 @@
     "0021_member_index.sql": "ddd33a47d3ead57c244597fc79c933dde6341433a40b33d22a4f4a228af8e212",
     "0022_sharing.sql": "7d151eb0463bd73b3e532e1fd02da0f5058e814f426135dd9a2b6bba7b528c5a",
     "0023_shared_workspaces.sql": "d5dd30b3b4b8d3061651daee42c93d412d27658dd05de20efdc5f6330bfc4feb",
-    "0024_staging_fixtures.sql": "cc01b53d9314342f07fdb61792486fd20e74f1011f0ecd80866cdf663449f57d"
+    "0024_staging_fixtures.sql": "cc01b53d9314342f07fdb61792486fd20e74f1011f0ecd80866cdf663449f57d",
+    "0025_staging_fixture_expiry.sql": "c8385895f2d6e66e718f624c67089af8e5c2d9cc907ece6dffbc7415d427f658"
   }
 }

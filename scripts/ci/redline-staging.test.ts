@@ -810,31 +810,10 @@ describe("redline-staging.yml", () => {
       );
     });
 
-    it("every run starts the leftover sweep after the OIDC mint, in the background and never failing", () => {
-      const sw = named("smoke-sweep");
-      expect(sw["continue-on-error"]).toBe(true);
-      expect(sw.if).toBe("${{ !inputs.t19_full }}");
-      expect(sw.run).toContain("pnpm --filter @oa/redline smoke sweep-start");
-      expect(sw.run).toContain(
-        "jq -e '.scripts.smoke' tests/redline/package.json",
+    it("leaves expiry to the staging scheduler, with no slug sweep or detached purge", () => {
+      expect(JSON.stringify(steps)).not.toMatch(
+        /smoke-sweep|sweep-start|smoke-purge|purge-report/,
       );
-      expect(sw.env.REDLINE_SMOKE_DIR).toBe(suite().env.REDLINE_SMOKE_DIR);
-      expect(steps.indexOf(sw)).toBe(steps.indexOf(named("mint")) + 1);
-      expect(JSON.stringify(sw)).not.toContain("secrets.");
-    });
-
-    it("the smoke's purge report runs always after the revoke, never fails the run, and its dir is removed", () => {
-      const p = named("smoke-purge");
-      expect(p["continue-on-error"]).toBe(true);
-      expect(p.if).toBe(
-        "always() && !inputs.t19_full && steps.mint.outcome == 'success'",
-      );
-      // It waits for nothing: the purge and sweep never hold the gate.
-      expect(p.run).toContain("pnpm --filter @oa/redline smoke purge-report");
-      expect(p.run).not.toContain("purge-wait");
-      expect(p["timeout-minutes"]).toBeLessThanOrEqual(2);
-      expect(p.run).toContain('if [ -d "$REDLINE_SMOKE_DIR" ]');
-      expect(p.env.REDLINE_SMOKE_DIR).toBe(suite().env.REDLINE_SMOKE_DIR);
       expect(named("Remove the secret files").run).toContain(
         '"$RUNNER_TEMP/redline-smoke"',
       );
@@ -918,15 +897,12 @@ describe("redline-staging.yml", () => {
       for (const s of t19Steps) expect(s["continue-on-error"]).toBeUndefined();
       // The soft steps of the workflow are the redline job's seal and its two
       // uploads; a missing key fails the t19 job (its wait step) AND the redline
-      // job's last step, so the run still fails. The smoke's purge report is
-      // soft too: cleanup never fails the gate (cloud #264 step 2).
+      // job's last step, so the run still fails.
       const soft = steps.filter((s) => s["continue-on-error"]);
       expect(soft.map((s) => s.id)).toEqual([
-        "smoke-sweep",
         "t19-key",
         "handoff-up",
         "marker-up",
-        "smoke-purge",
       ]);
       const t19 = t19Named("t19");
       // T19 itself runs only after the key was opened: no key, no T19, and
@@ -1546,7 +1522,6 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
           const revoke = named("Revoke this run's R26 credentials");
           expect(revoke.if).toContain("always()");
           expect(named("Remove the secret files").if).toBe("always()");
-          expect(named("smoke-purge").if).toContain("always()");
           expect(steps.indexOf(revoke)).toBeGreaterThan(
             steps.indexOf(named("t19-done")),
           );
@@ -2019,7 +1994,6 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       at((s) => JSON.stringify(s).includes("secrets.")),
       at((s) => s.name === "Set the targets"),
       at((s) => s.id === "mint"),
-      at((s) => s.id === "smoke-sweep"),
       at((s) => s.id === "bringup"),
       at((s) => s.id === "staged"),
       at((s) => s.id === "t19-key"),
@@ -2030,22 +2004,17 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       at((s) => s.with?.name === "redline-report"),
       at((s) => s.id === "t19-done"),
       at((s) => s.name === "Revoke this run's R26 credentials"),
-      at((s) => s.id === "smoke-purge"),
       at((s) => s.name === "Remove the secret files"),
     ];
     expect(order.every((i) => i > -1)).toBe(true);
     expect(order).toEqual(order.slice().sort((x, y) => x - y));
-    // The job ends with the revoke, the smoke's purge report (it needs the
-    // OIDC file, so before the removal) and the file removal, all always,
-    // then the check that the hand-off happened (so none is skipped by its
-    // failure).
-    expect(steps.slice(-4).map((s) => s.name)).toEqual([
+    // Revoke and remove credentials even on failure, then check the hand-off.
+    expect(steps.slice(-3).map((s) => s.name)).toEqual([
       "Revoke this run's R26 credentials",
-      "The smoke's background purge and sweep, as far as they got (waits for nothing)",
       "Remove the secret files",
       "Fail when the t19 hand-off did not happen",
     ]);
-    expect(steps.at(-4)?.if).toBe(
+    expect(steps.at(-3)?.if).toBe(
       "always() && steps.mint.outcome == 'success'",
     );
     expect(steps.at(-2)?.if).toBe("always()");
