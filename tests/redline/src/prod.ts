@@ -701,7 +701,9 @@ function readInstalls(body: Record<string, unknown>) {
     throw bad();
   const legacy =
     body.topologyVersion === undefined &&
-    raw.every((r) => !Object.hasOwn(r, "topology"));
+    raw.every(
+      (r) => !Object.hasOwn(r, "topology") && !Object.hasOwn(r, "version"),
+    );
   return inv.data.installs.map((row, i) => {
     const { topology, version } = raw[i];
     if (!legacy) {
@@ -1023,7 +1025,16 @@ async function scan(
         );
       const app = await inspect(
         SHARED_APP_SCRIPT,
-        await scripts.secretList(account, SHARED_APP_SCRIPT),
+        await scripts
+          .secretList(account, SHARED_APP_SCRIPT)
+          .catch((e: unknown) => {
+            if (e instanceof CfError && e.status === 404)
+              throw new ProdDirty(
+                "install_dirty",
+                "prodClean shared App: missing Worker (404)",
+              );
+            throw e;
+          }),
       );
       checkClasses(
         app,
@@ -1169,8 +1180,9 @@ async function scan(
         installId: id,
       },
     );
+    if (h.testHooks === true) throw dirty("/healthz testHooks is true");
     if (h.testHooks !== undefined && h.testHooks !== false)
-      throw dirty("/healthz testHooks is true or malformed");
+      throw dirty("/healthz testHooks is malformed");
     if (h.installId !== id) throw dirty("/healthz installId differs");
     if (h.ok !== true) throw dirty("/healthz is not healthy");
     if (expected !== undefined && h.version !== expected)

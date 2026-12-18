@@ -90,7 +90,7 @@ describe("GET /installs", () => {
     });
     lifecycle(sq, id("e"));
     job(sq, id("e"), { status: "running" });
-    // failed (no job, never active), HOSTS junk
+    // failed (no job, never active), unmapped
     install(sq, id("f"), {
       app_host: "f.test",
       content_host: "f-c.test",
@@ -105,7 +105,6 @@ describe("GET /installs", () => {
       "c.test": `closed:${id("c")}`,
       "c-c.test": `closed:${id("c")}`,
       "d.test": id("a"),
-      "f.test": "junk",
     });
     const body = await getJson(
       makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
@@ -239,6 +238,25 @@ describe("GET /installs", () => {
         expect(r.status).toBe(500);
         expect(await r.json()).toEqual({ error: "internal" });
       }
+    }
+  });
+
+  it("distinguishes an unmapped create from an unknown or foreign route even before activation", async () => {
+    const sq = platformDb();
+    install(sq, id("a"), {
+      state: "creating",
+      app_host: "a.test",
+      content_host: "a-c.test",
+    });
+    lifecycle(sq, id("a"));
+    for (const value of ["junk", "shared:", id("b")]) {
+      const kv = makeKv({ "a.test": value });
+      const r = await worker().w.fetch(
+        req("/installs", {}, BEARER),
+        makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
+      );
+      expect(r.status).toBe(500);
+      expect(await r.json()).toEqual({ error: "internal" });
     }
   });
 

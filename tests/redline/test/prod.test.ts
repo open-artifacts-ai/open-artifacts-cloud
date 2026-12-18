@@ -51,6 +51,23 @@ const TEMPLATE = readFileSync(
 const sharedClasses = JSON.parse(
   readFileSync(join(ROOT, "apps/provisioner/shared/wrangler.jsonc"), "utf8"),
 ).env.prod.durable_objects.bindings as { name: string; class_name: string }[];
+const sharedBindings = (): Record<string, unknown>[] => [
+  ...sharedClasses.map((b) => ({
+    ...b,
+    type: "durable_object_namespace",
+  })),
+  {
+    name: "FILES",
+    type: "r2_bucket",
+    bucket_name: "oa-p-shared-files",
+  },
+  {
+    name: "TENANT_CONFIG",
+    type: "service",
+    service: "oa-p-provisioner",
+    entrypoint: "WorkspaceWakeConfig",
+  },
+];
 const H64 = "a".repeat(64);
 const ID = "iabcdefghijk";
 
@@ -281,21 +298,7 @@ async function serve(w: World): Promise<{ f: Fake; fetch: typeof fetch }> {
         success: true,
         result: {
           bindings: w.appBindings ?? [
-            ...sharedClasses.map((b) => ({
-              ...b,
-              type: "durable_object_namespace",
-            })),
-            {
-              name: "FILES",
-              type: "r2_bucket",
-              bucket_name: "oa-p-shared-files",
-            },
-            {
-              name: "TENANT_CONFIG",
-              type: "service",
-              service: "oa-p-provisioner",
-              entrypoint: "WorkspaceWakeConfig",
-            },
+            ...sharedBindings(),
             ...w.sharedApp.bindings.map((name) => ({ name })),
           ],
         },
@@ -1212,7 +1215,7 @@ describe("prodClean (spec 2026-10-26)", () => {
     it("rejects a missing App, a missing tag and wrong bindings even with healthy tenants", async () => {
       const absent: World = sharedWorld();
       absent.sharedApp = undefined;
-      await expect(check(absent)).rejects.toThrow();
+      await expect(check(absent)).rejects.toThrow("missing Worker (404)");
       for (const over of [
         { appTag: "" },
         { appBindings: [] },
@@ -1222,6 +1225,22 @@ describe("prodClean (spec 2026-10-26)", () => {
           "install_dirty",
         );
     });
+    it.each([
+      ["WORKSPACE_DB", { script_name: "oa-p-other" }],
+      ["BUS_HUB", { class_name: "Other" }],
+      ["FILES", { bucket_name: "oa-s-shared-files" }],
+      ["TENANT_CONFIG", { entrypoint: "TenantConfigService" }],
+    ] as const)(
+      "refuses an incorrect shared %s path even with healthy tenants",
+      async (name, over) => {
+        const w = sharedWorld();
+        w.appBindings = sharedBindings().map((b) =>
+          b.name === name ? { ...b, ...over } : b,
+        );
+        expect(await failCode(check(w))).toBe("install_dirty");
+        expect(w.seen).not.toContain("/healthz");
+      },
+    );
     it.each([
       { installId: ID },
       { version: "0.507.1" },
@@ -1253,6 +1272,10 @@ describe("prodClean (spec 2026-10-26)", () => {
       const w = cleanWorld();
       w.topologyVersion = 1;
       expect(await failCode(check(w))).toBe("inventory_bad");
+      const partial = mixedWorld();
+      partial.topologyVersion = undefined;
+      partial.installs[0].topology = undefined;
+      expect(await failCode(check(partial))).toBe("inventory_bad");
       const unknown = sharedWorld();
       unknown.topologyVersion = 2;
       expect(await failCode(check(unknown))).toBe("inventory_bad");

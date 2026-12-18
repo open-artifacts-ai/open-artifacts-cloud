@@ -66,16 +66,21 @@ export async function listInstalls(
 
     // Dispatch reads both host keys independently. Never hide a bad route
     // behind mode:null or treat a stale dedicated route as shared.
-    const app =
-      r.app_host === null ? null : parseHostsValue(values.get(r.app_host));
-    const content =
-      r.content_host === null
-        ? null
-        : parseHostsValue(values.get(r.content_host));
+    const route = (host: string | null) => {
+      if (host === null) return null;
+      const value = values.get(host);
+      const parsed = parseHostsValue(value);
+      if (value != null && !parsed) throw new Error("Unknown install route");
+      return parsed;
+    };
+    const app = route(r.app_host);
+    const content = route(r.content_host);
     const mapped =
       app?.installId === r.install_id || content?.installId === r.install_id;
     const mustRoute =
-      r.app_host !== null && (r.state === "active" || r.state === "suspended");
+      r.state === "active" ||
+      r.state === "suspended" ||
+      (r.state !== "deleted" && (app !== null || content !== null));
     if (
       (mapped || mustRoute) &&
       (app?.installId !== r.install_id ||
