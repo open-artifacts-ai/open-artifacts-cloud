@@ -11,14 +11,14 @@ import { KEY_TABLE, WAIT_BUDGET_MS } from "../src/rl-anon.ts";
 
 // Exercise the T19 sender without loading the MCP client, installing a
 // dispatcher, reading target secrets or reserving real ledger slots.
-vi.mock("../../../apps/dashboard/e2e/real/mcp-client.ts", () => ({}));
-vi.mock("../../../apps/dashboard/e2e/staging/targets.ts", () => ({
+vi.mock("@oa/dashboard/e2e/real/mcp-client.ts", () => ({}));
+vi.mock("@oa/dashboard/e2e/staging/targets.ts", () => ({
   FETCH_MS: 30_000,
   rlA: () => ({ app: "https://rl-a.invalid" }),
   hookKey: () => "fake-key",
 }));
-vi.mock("../../../apps/dashboard/e2e/staging/dispatcher.ts", () => ({}));
-vi.mock("../../../apps/dashboard/e2e/staging/hook-pace.ts", () => ({
+vi.mock("@oa/dashboard/e2e/staging/dispatcher.ts", () => ({}));
+vi.mock("@oa/dashboard/e2e/staging/hook-pace.ts", () => ({
   paceT19Hook: async () => {},
 }));
 
@@ -132,9 +132,7 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     vi.stubGlobal("fetch", send);
     vi.stubEnv("T19_RUN", undefined);
     try {
-      const fx = await import(
-        "../../../apps/dashboard/e2e/staging/rl-a/fixtures.ts"
-      );
+      const fx = await import("@oa/dashboard/e2e/staging/rl-a/fixtures.ts");
       const { session, oauthClient, codeCapsReset, otpLatest, peoplePurge } =
         shared.TEST_HOOKS;
       const paths = [session, oauthClient, codeCapsReset];
