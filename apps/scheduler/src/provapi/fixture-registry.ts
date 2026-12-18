@@ -157,7 +157,7 @@ export const ACTIVE_MEMBER = `(
       AND st.app_host=f.slug||'.${STAGING_APP}' AND st.content_host=f.slug||'.${STAGING_CONTENT}')
 ) AND st.test_hooks=1`;
 
-export interface Fixture {
+interface FixtureClaim {
   lease_id: string;
   expires_at: number;
   created_by: string;
@@ -168,6 +168,9 @@ export interface Fixture {
   generation: number;
   topology: Binding["topology"];
   role_state: "retained" | "preparing";
+}
+
+export interface Fixture extends FixtureClaim {
   replaces_id: string | null;
   operator_hold: number;
   migration_held: number;
@@ -182,7 +185,11 @@ export interface Fixture {
 // Same canonical claim as open-artifacts#5065. The public pin before
 // that release lacks the staging route in SystemRouteKey. Original 0008
 // installs use their audited null signup, never a synthesized signup id.
-export async function fixtureUpgradeHash(f: Fixture, from: string, to: string) {
+export async function fixtureUpgradeHash(
+  f: FixtureClaim,
+  from: string,
+  to: string,
+) {
   const lease = {
     environment: "staging",
     installId: f.install_id,

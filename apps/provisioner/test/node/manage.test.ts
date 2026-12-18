@@ -573,7 +573,7 @@ describe("upgrade and rollback (5.4)", () => {
         expiresAt: 123,
         roleState: "retained",
         role: signupId ? "rl-agents" : "rl-b",
-      };
+      } as const;
       const row = {
         ...lease,
         install_id: lease.installId,
@@ -582,7 +582,7 @@ describe("upgrade and rollback (5.4)", () => {
         lease_id: lease.leaseId,
         expires_at: lease.expiresAt,
         role_state: lease.roleState,
-      } as Fixture;
+      };
       expect(await fixtureUpgradeHash(row, V1, V2)).toBe(
         await bodyHash(
           "system:staging-fixtures" as Parameters<typeof bodyHash>[0],
