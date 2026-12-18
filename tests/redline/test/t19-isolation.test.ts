@@ -1,13 +1,26 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as shared from "@oa/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
   SUITE_KEYED_LIMIT,
   T19_HOOK_GAP_MS,
 } from "../src/hook-ledger-compat.ts";
 import { KEY_TABLE, WAIT_BUDGET_MS } from "../src/rl-anon.ts";
+
+// Exercise the T19 sender without loading the MCP client, installing a
+// dispatcher, reading target secrets or reserving real ledger slots.
+vi.mock("../../../apps/dashboard/e2e/real/mcp-client.ts", () => ({}));
+vi.mock("../../../apps/dashboard/e2e/staging/targets.ts", () => ({
+  FETCH_MS: 30_000,
+  rlA: () => ({ app: "https://rl-a.invalid" }),
+  hookKey: () => "fake-key",
+}));
+vi.mock("../../../apps/dashboard/e2e/staging/dispatcher.ts", () => ({}));
+vi.mock("../../../apps/dashboard/e2e/staging/hook-pace.ts", () => ({
+  paceT19Hook: async () => {},
+}));
 
 // credentials' link cases compare rl-b's whole member list (and the member
 // user's shares and artifacts) before and after. The plan (#1730) runs T19 and
@@ -112,19 +125,55 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
         if (f.endsWith(".ts")) out.push(join(dir, d, f));
     return out;
   };
-  /** T19's one hook sender (rl-a/fixtures.ts post) sets its run tag on every call. */
-  const t19TagsItsRows = (): boolean => {
-    const fx = read(`${dir}/rl-a/fixtures.ts`);
-    const post = fx.slice(
-      fx.indexOf("const post = "),
-      fx.indexOf("export async function hookRes("),
-    );
-    return (
-      /\[TEST_RUN_HEADER\]: `t19-\$\{RUN\}`,/.test(post) &&
-      /return post\(path, body, \{ authorization: `Bearer \$\{KEY\}` \}\);/.test(
-        fx,
-      )
-    );
+  // Check the outgoing headers, independent of how the sender passes its
+  // timeout. A run tag only counts if the hook key verifies too.
+  const expectTaggedSender = async () => {
+    const send = vi.fn<typeof fetch>(async () => Response.json({}));
+    vi.stubGlobal("fetch", send);
+    vi.stubEnv("T19_RUN", undefined);
+    try {
+      const fx = await import(
+        "../../../apps/dashboard/e2e/staging/rl-a/fixtures.ts"
+      );
+      const { session, oauthClient, codeCapsReset, otpLatest, peoplePurge } =
+        shared.TEST_HOOKS;
+      const paths = [session, oauthClient, codeCapsReset];
+      for (const path of paths) await fx.hook(path);
+      await fx.hookRes(otpLatest);
+      const expected = [...paths, otpLatest, peoplePurge];
+      expect(fx.RUN).toMatch(/^[a-f0-9]{6}$/);
+      const tag = `t19-${fx.RUN}`;
+      expect(tag).toMatch(shared.TEST_RUN_TAG);
+      const input = { prefix: `${tag}-`, before: 1, limit: 1 };
+      const teardown = read(`${dir}/rl-a/purge.teardown.ts`);
+      if ("purgeHook" in fx && typeof fx.purgeHook === "function") {
+        // Public #5074 uses this callback for both cleanup and progress reads.
+        expect(teardown).toContain("drainPeople(RUN, purgeHook,");
+        expect(read(`${dir}/rl-a/sweep.spec.ts`)).toContain(
+          "drainPeople(null, purgeHook,",
+        );
+        await fx.purgeHook(input, 1000);
+        await fx.purgeHook({ ...input, limit: 0 }, 500);
+        expected.push(peoplePurge);
+      } else {
+        expect(teardown).toMatch(
+          /hook(?:<[^>]+>)?\(\s*TEST_HOOKS\.peoplePurge,/,
+        );
+        await fx.hook(peoplePurge, input);
+      }
+      expect(send.mock.calls.map(([url]) => url)).toEqual(
+        expected.map((path) => `https://rl-a.invalid${path}`),
+      );
+      for (const [, init] of send.mock.calls) {
+        expect(init?.method).toBe("POST");
+        const headers = new Headers(init?.headers);
+        expect(headers.get("authorization")).toBe("Bearer fake-key");
+        expect(headers.get(shared.TEST_RUN_HEADER)).toBe(tag);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   };
 
   it("calls five hooks only: session, oauthClient (the p5-oauth member's grant, #2285), codeCapsReset (its own IP's caps), otpLatest and peoplePurge (t19- people only, #2680)", () => {
@@ -268,7 +317,7 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     expect(sf).not.toMatch(/members\.(length|map|filter|every|some)\b/);
   });
 
-  it("the hook audit log: T19's rows can't push a red-line case's row out of the newest 200", () => {
+  it("the hook audit log: T19's rows can't push a red-line case's row out of the newest 200", async () => {
     const limit = Number(
       /TEST_AUDIT_LIMIT = (\d+)/.exec(
         read("packages/shared/src/hosted/test-hooks.ts"),
@@ -290,7 +339,7 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
     const windowS = (WAIT_BUDGET_MS + 60_000) / 1000;
     if (T19_HOOK_GAP_MS !== undefined)
       expect(T19_HOOK_GAP_MS).toBeGreaterThanOrEqual(2400);
-    else expect(t19TagsItsRows()).toBe(true);
+    else await expectTaggedSender();
     const t19Rows =
       T19_HOOK_GAP_MS !== undefined
         ? Math.ceil((windowS * 1000) / T19_HOOK_GAP_MS) + 1
@@ -307,7 +356,7 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
   // tag and the spread above bounds T19's rows instead.
   it.runIf(T19_HOOK_GAP_MS === undefined)(
     "the hook audit log: T19 tags every hook call, and the suite's read leaves tagged rows out",
-    () => {
+    async () => {
       const shared = read("packages/shared/src/hosted/test-hooks.ts");
       expect(shared).toMatch(/export const TEST_RUN_HEADER = "x-oa-test-run";/);
       expect(shared).toMatch(
@@ -316,8 +365,14 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
       // The server: a tag only from a call whose key verified, stored in the
       // row's detail, and the read filters on it (null: untagged rows only).
       const hooks = read("apps/server/src/test-hooks/index.ts");
+      expect(hooks).toContain(
+        'const tag = c.req.header(TEST_RUN_HEADER) ?? "";',
+      );
       expect(hooks).toMatch(
         /const run = keyed && TEST_RUN_TAG\.test\(tag\) \? tag : undefined;/,
+      );
+      expect(hooks).toContain(
+        "auditRow(e, h, from, outcome, run ? { ...o, run } : o)",
       );
       expect(hooks).toMatch(
         /if \(o\.run !== undefined\) detail\.run = o\.run;/,
@@ -326,7 +381,7 @@ describe("T19 beside the suite: what it writes on rl-a, what it shares", () => {
       expect(hooks).toMatch(/input\.data\.run \?\? null/);
       // T19: its one hook sender sets the tag; RUN is 6 hex (so t19-<RUN>
       // fits TEST_RUN_TAG); every hook it calls goes through that sender.
-      expect(t19TagsItsRows()).toBe(true);
+      await expectTaggedSender();
       const fx = read(`${dir}/rl-a/fixtures.ts`);
       expect(fx).toMatch(
         /process\.env\.T19_RUN \?\?= randomBytes\(3\)\.toString\("hex"\);/,
