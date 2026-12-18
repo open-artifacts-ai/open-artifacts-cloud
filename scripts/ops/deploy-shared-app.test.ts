@@ -205,7 +205,7 @@ describe("shared App release", () => {
         },
         "prod",
       ).code,
-    ).toBe(3);
+    ).toBe(1);
     for (const mode of ["--bootstrap", "--prepare", "--release", "--dry-run"]) {
       const r = run(mode, prod, "prod");
       expect(r.code).toBe(0);
@@ -214,14 +214,21 @@ describe("shared App release", () => {
       );
     }
   });
-  it("only treats an absent Worker as pre-bootstrap", () => {
+  it("never treats a missing Worker as permission to bootstrap", () => {
     expect(run("--probe").code).toBe(0);
     expect(
       run("--probe", {
         CODE: "404",
         FX: '{"success":false,"errors":[{"code":10007}]}',
       }).code,
-    ).toBe(3);
+    ).toBe(1);
+    const missing = run("--release", {
+      CODE: "404",
+      FX: '{"success":false,"errors":[{"code":10007}]}',
+    });
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("after bootstrap");
+    expect(missing.log.join("\n")).not.toContain("wrangler deploy");
     const invalid: Record<string, string>[] = [
       { CODE: "404" },
       { CODE: "403" },
@@ -258,6 +265,7 @@ describe("shared App release", () => {
     const r = run("--release", { FX: stagingRecallSettings });
     expect(r.code).toBe(0);
     expect(r.log).toEqual([
+      expect.stringContaining("/workers/scripts/oa-s-shared-app/settings"),
       expect.stringMatching(/wrangler deploy --env staging .*--tag v0.911.0$/),
       expect.stringContaining("/workers/scripts/oa-s-shared-app/settings"),
     ]);

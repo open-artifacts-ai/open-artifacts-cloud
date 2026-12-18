@@ -18,6 +18,7 @@ const APPS = [
   "scheduler",
   "inventory",
   "provisioning",
+  "shared-app",
 ];
 const vid = (i: number) =>
   `${String(i).repeat(8)}-0000-4000-8000-${String(i).repeat(12)}`;
@@ -124,7 +125,8 @@ describe("platform-tags.sh", () => {
       const fx = allTagged(prefix);
       const args = [target, TAG];
       const app = `oa-${prefix}-shared-app`;
-      expect(run(fx, args, env).code).toBe(1);
+      delete fx[app];
+      expect(run(fx, args).code).toBe(1);
       const v = vid(9);
       fx[app] = {
         deployments: deployment([{ version_id: v, percentage: 100 }]),
@@ -133,23 +135,30 @@ describe("platform-tags.sh", () => {
       expect(run(fx, args, env).out).toContain(`ok ${app} runs ${TAG}`);
       fx[app].versions = [[v, version(v, "v9.9.9")]];
       expect(run(fx, args, env).code).toBe(1);
-      expect(run(fx, args, { SHARED_RUNTIME_STAGE: "0" }).code).toBe(0);
+      expect(run(fx, args, { ...env, SHARED_RUNTIME_STAGE: "0" }).code).toBe(1);
+      fx[app].versions = [[v, version(vid(8), TAG)]];
+      expect(run(fx, args, env).code).toBe(1);
+      fx[app].deployments = deployment([
+        { version_id: v, percentage: 80 },
+        { version_id: vid(8), percentage: 20 },
+      ]);
+      expect(run(fx, args, env).err).toContain("split deployment");
     },
   );
 
-  it("all seven Workers on the tag: one ok line each, exit 0", () => {
+  it("all eight Workers on the tag: one ok line each, exit 0", () => {
     const r = run(allTagged());
     expect(r.err).toBe("");
     expect(r.code).toBe(0);
     const lines = r.out.trim().split("\n");
-    expect(lines).toHaveLength(7);
+    expect(lines).toHaveLength(APPS.length);
     for (const [i, a] of APPS.entries())
       expect(lines[i]).toBe(
         `ok oa-s-${a} runs ${TAG} (version ${vid(i + 1).slice(0, 8)})`,
       );
     // Two GETs per Worker, every one by curl -K - (the token on stdin).
     const calls = r.log.filter((l) => l.startsWith("curl "));
-    expect(calls).toHaveLength(14);
+    expect(calls).toHaveLength(2 * APPS.length);
     for (const c of calls) expect(c).toMatch(/^curl -sS -K - https:\/\//);
   });
 
@@ -162,7 +171,7 @@ describe("platform-tags.sh", () => {
     const r = run(fx, ["staging", TAG], { PLATFORM_TAGS_BILLING: "1" });
     expect(r.err).toBe("");
     expect(r.code).toBe(0);
-    expect(r.out.trim().split("\n")).toHaveLength(8);
+    expect(r.out.trim().split("\n")).toHaveLength(APPS.length + 1);
     expect(r.out).toContain(`ok oa-s-billing runs ${TAG}`);
     // Billing on another tag fails the run, naming it.
     fx["oa-s-billing"] = {
@@ -213,7 +222,7 @@ describe("platform-tags.sh", () => {
     expect(r.err).toContain(
       `oa-s-auth-broker runs untagged version ${vid(1).slice(0, 8)}`,
     );
-    expect(r.out.trim().split("\n")).toHaveLength(6);
+    expect(r.out.trim().split("\n")).toHaveLength(APPS.length - 1);
     expect(r.out).not.toContain("ok oa-s-auth-broker");
   });
 
@@ -342,7 +351,7 @@ describe("platform-tags.sh", () => {
       "platform Workers in staging are not all on v0.90.3",
     );
     expect(r.out).not.toContain("ok oa-s-scheduler");
-    expect(r.out.trim().split("\n")).toHaveLength(6);
+    expect(r.out.trim().split("\n")).toHaveLength(APPS.length - 1);
     expect(reads(r.log, "oa-s-scheduler")).toBe(6);
   });
 

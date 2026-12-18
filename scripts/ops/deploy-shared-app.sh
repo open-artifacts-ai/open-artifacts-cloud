@@ -35,16 +35,17 @@ case "$2" in
   --prepare|--dry-run) ;;
   *) exit 2 ;;
 esac
-# A positive read is the bootstrap marker. Only a missing script is a clean
-# pre-bootstrap result. Any other error must stop the release.
+# Both hosted environments have been bootstrapped. Only the explicit
+# --bootstrap workflow can create an App. A 404 during a release is loss of
+# a required Worker, including when it vanishes after prepare.
 probe() {
   local mode="${1:-pre}" data code
   data="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
     curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-shared-app/settings")" || return 1
   code="${data##*$'\n'}"
   if [ "$code" = 404 ]; then
-    jq -e '.success == false and (.errors | any(.code == 10007))' <<< "${data%$'\n'*}" >/dev/null 2>&1 || return 1
-    return 3
+    echo "Missing oa-$P-shared-app (404) after bootstrap. Refusing release." >&2
+    return 1
   fi
   [ "$code" = 200 ] || return 1
   jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg mode "$mode" --arg recall "$cfg_recall_index" '.success == true and
@@ -123,5 +124,6 @@ if [ "$2" = --prepare ]; then
   pnpm --filter @oa/server exec wrangler deploy --env "$env" -c "$root/$cfg" --dry-run
   exit
 fi
+if [ "$2" = --release ]; then probe; fi
 pnpm --filter @oa/server exec wrangler deploy --env "$env" -c "$root/$cfg" --tag "$DEPLOY_TAG"
 probe post

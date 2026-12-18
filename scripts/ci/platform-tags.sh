@@ -55,7 +55,7 @@ check_once() {
   ver="$(cf_ok "$acct/$w/versions/$v" "$w: read version ${v:0:8}" 100146)"
   rc=$?
   [ "$rc" = 0 ] || { [ "$rc" = "$lag" ] && exit "$lag"; exit 1; }
-  got="$(jq -r '.result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version"; exit 1; }
+  got="$(jq -er --arg id "$v" 'select(.result.id == $id) | .result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version"; exit 1; }
   # Untagged may be lag too: provisioning's deploy puts an untagged version
   # (secret put) between two tagged deploys.
   [ -n "$got" ] || { echo "$w runs untagged version ${v:0:8}"; exit "$lag"; }
@@ -96,9 +96,8 @@ apps=(auth-broker directory-broker provisioner dispatch scheduler inventory prov
 if [ -n "${PLATFORM_TAGS_BILLING:-}" ]; then
   apps+=(billing)
 fi
-if [ "${SHARED_RUNTIME_STAGE:-}" = 1 ]; then
-  apps+=(shared-app)
-fi
+# Neither a standalone read nor a stale rollout flag can omit the App.
+apps+=(shared-app)
 for app in "${apps[@]}"; do
   if line="$(check "oa-$p-$app")"; then echo "$line"; else bad=1; fi
 done

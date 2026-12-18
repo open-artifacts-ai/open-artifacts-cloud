@@ -100,14 +100,9 @@ interface Block {
   }[];
 }
 
-/**
- * The tag of the env block's last Durable Object migration (cloud #732: a
- * migration, with the class change it carries, is applied only by wrangler
- * deploy), or null when none applies. Falls back to top-level `migrations`
- * when `env.<env>.migrations` is omitted, matching Wrangler's inheritance. A
- * migration without a tag is refused.
- */
-export function committedMigrationTag(src: string, env: Env): string | null {
+/** Wrangler inherits top-level migrations unless the environment supplies
+ * its own list. Tags are ordered identifiers, not semantic versions. */
+export function committedMigrationTags(src: string, env: Env): string[] {
   const parsed = JSON.parse(stripJsonc(src)) as {
     migrations?: { tag?: unknown }[];
     env?: Partial<Record<Env, Block>>;
@@ -116,11 +111,19 @@ export function committedMigrationTag(src: string, env: Env): string | null {
   if (!b) throw new Error(`no env.${env} block`);
   const m =
     (b.migrations !== undefined ? b.migrations : parsed.migrations) ?? [];
-  if (m.length === 0) return null;
-  const tag = m[m.length - 1]?.tag;
-  if (typeof tag !== "string" || tag === "")
-    throw new Error("the last migration has no tag");
-  return tag;
+  const tags = m.map(({ tag }) => {
+    if (typeof tag !== "string" || !tag.trim())
+      throw new Error("migration has no tag");
+    return tag;
+  });
+  if (new Set(tags).size !== tags.length)
+    throw new Error("duplicate migration tag");
+  return tags;
+}
+
+/** The last migration Wrangler would apply, or null when none applies. */
+export function committedMigrationTag(src: string, env: Env): string | null {
+  return committedMigrationTags(src, env).at(-1) ?? null;
 }
 
 /** Whether the env block turns observability on (false when it says nothing). */

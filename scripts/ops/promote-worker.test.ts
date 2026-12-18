@@ -64,7 +64,11 @@ const setup = (deps: Dep[], tags: Record<string, string | null>) => {
       join(state, `version-${v}.json`),
       JSON.stringify({
         success: true,
-        result: { annotations: t === null ? {} : { "workers/tag": t } },
+        result: {
+          id: v,
+          resources: { script_runtime: { migration_tag: "v2" } },
+          annotations: t === null ? {} : { "workers/tag": t },
+        },
       }),
     );
   const w = join(sb.dir, "wrapper.sh");
@@ -299,6 +303,31 @@ describe("rollback-worker.sh", () => {
     };
     const rb = (s: ReturnType<typeof setup>) =>
       s.run(ROLLBACK, ["prod", "provisioner", OLD, "v1.2.2"]);
+
+    it.each([
+      { script_runtime: { migration_tag: "v1" } },
+      { script_runtime: {} },
+      {},
+    ])(
+      "blocks a production DO downgrade or missing migration proof before the wrapper: %j",
+      (resources) => {
+        const s = setup(DEPS, TAGS);
+        writeFileSync(
+          join(s.state, `version-${OLD}.json`),
+          JSON.stringify({
+            success: true,
+            result: {
+              id: OLD,
+              annotations: { "workers/tag": TAGS[OLD] },
+              resources,
+            },
+          }),
+        );
+        const r = rb(s);
+        noWrite(r);
+        expect(r.err).toContain("Repair forward");
+      },
+    );
 
     it("an empty deployments list stops before the wrapper", () => {
       noWrite(rb(setup([], TAGS)));

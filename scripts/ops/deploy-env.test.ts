@@ -121,7 +121,7 @@ case "$m $path" in
     [ ! -f "$STATE/promoted-$w" ] || t="$DEPLOY_TAG"
     [ ! -f "$STATE/rolled-$w" ] || t="${OLD}"
     [ ! -f "$STATE/tag-$w" ] || t="$(cat "$STATE/tag-$w")"
-    ok "{\\"annotations\\":{\\"workers/tag\\":\\"$t\\"}}" ;;
+    ok "{\\"id\\":\\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\\",\\"annotations\\":{\\"workers/tag\\":\\"$t\\"}}" ;;
   GET*/workers/scripts/*/secrets/*)
     w="\${path#*/workers/scripts/}"; s="\${w#*/secrets/}"; w="\${w%%/secrets/*}"
     if [ -f "$STATE/secret-$w-$s" ]; then
@@ -196,7 +196,11 @@ const FAKE: Record<string, string> = {
 echo "shared $*" >> "$STUB_LOG"
 case "$2" in
   --probe) exit "$(cat "$STATE/shared")" ;;
-  --release) touch "$STATE/promoted-oa-\${1:0:1}-shared-app" ;;
+  --release)
+    [ ! -f "$STATE/interrupt-before" ] || exit 1
+    touch "$STATE/promoted-oa-\${1:0:1}-shared-app"
+    [ ! -f "$STATE/interrupt-after" ] || exit 1 ;;
+
 esac
 `,
   "scripts/ci/hosted-constants.sh": ci(
@@ -306,7 +310,7 @@ if (existsSync(process.env.STATE + "/do-read-error")) {
   process.exit(1);
 }
 if (existsSync(process.env.STATE + "/do-change")) {
-  console.log("DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)");
+  console.log("DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag none, this release v1)");
   process.exit(4);
 }
 `,
@@ -316,6 +320,7 @@ type Env = "staging" | "prod";
 interface Opts {
   env?: Env;
   sharedProbe?: number;
+  interruptApp?: "before" | "after";
   args?: string[];
   targets?: string;
   /** Env vars: a value overrides, undefined removes. */
@@ -390,10 +395,9 @@ const go = (o: Opts = {}) => {
   for (const [w, why] of Object.entries(o.unknownRollback ?? {}))
     put(`unknown-rollback-${w}`, why);
   const fake = join(sb.dir, "fake");
-  if (o.sharedProbe !== undefined) {
-    write(join(fake, "apps/server/src/multitenant/index.ts"), "");
-    put("shared", String(o.sharedProbe));
-  }
+  write(join(fake, "apps/server/src/multitenant/index.ts"), "");
+  put("shared", String(o.sharedProbe ?? 0));
+  if (o.interruptApp) put(`interrupt-${o.interruptApp}`, "");
   for (const [f, body] of Object.entries(FAKE)) {
     write(join(fake, f), body);
     chmodSync(join(fake, f), 0o755);
@@ -504,23 +508,87 @@ describe("deploy-env.sh", () => {
       );
       expect(released).toBeLessThan(r.log.indexOf(marks(r.log)[0] ?? ""));
     });
-    it("keeps the dedicated path before bootstrap and refuses a failed probe", () => {
-      const r = go({ env, sharedProbe: 3 });
-      expect(r.code, r.err + r.out).toBe(0);
-      expect(called(r.log, "shared ")).toEqual([`shared ${env} --probe`]);
-      expect(r.targetEnv("provisioner").SHARED_RUNTIME_STAGE).toBe("0");
-      const failed = go({ env, sharedProbe: 1 });
-      expect(failed.code).not.toBe(0);
-      expect(targetsRun(failed.log)).toEqual([]);
-      expect(marks(failed.log)).toEqual([]);
-    });
-    it.each([0, 3])("preflight only probes (exit %i)", (sharedProbe) => {
-      const r = go({ env, sharedProbe, args: ["--preflight"] });
+    it.each([1, 3])(
+      "refuses a failed or missing App after bootstrap (exit %i)",
+      (sharedProbe) => {
+        for (const args of [[], ["--preflight"]]) {
+          const failed = go({ env, sharedProbe, args });
+          expect(failed.code).not.toBe(0);
+          expect(targetsRun(failed.log)).toEqual([]);
+          expect(called(failed.log, "shared ")).toEqual([
+            `shared ${env} --probe`,
+          ]);
+          expect(marks(failed.log)).toEqual([]);
+          expect(wakes(failed.log)).toEqual([]);
+          expect(failed.writes).toEqual([]);
+        }
+      },
+    );
+    it("preflight only probes", () => {
+      const r = go({ env, args: ["--preflight"] });
       expect(r.code, r.err + r.out).toBe(0);
       expect(called(r.log, "shared ")).toEqual([`shared ${env} --probe`]);
       expect(targetsRun(r.log)).toEqual([]);
       expect(marks(r.log)).toEqual([]);
     });
+  });
+  it.each(["before", "after"] as const)(
+    "records interruption %s App promotion and repairs forward at the same tag",
+    (interruptApp) => {
+      const failed = go({
+        interruptApp,
+        doChange: true,
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(failed.code).not.toBe(0);
+      expect(failed.versions).toContain(`scheduler: ${TAG}`);
+      expect(failed.versions).toContain(
+        `shared-app: failed; live ${interruptApp === "before" ? OLD : TAG}`,
+      );
+      expect(marks(failed.log)).toEqual([]);
+      expect(wakes(failed.log)).toEqual([]);
+      expect(rolledBack(failed.log)).toEqual([]);
+      expect(failed.writes).toEqual([]);
+      const tags: Record<string, string> =
+        interruptApp === "before"
+          ? { scheduler: TAG }
+          : { scheduler: TAG, "shared-app": TAG };
+      const repaired = go({ tags, env_: { GITHUB_RUN_ATTEMPT: "3" } });
+      expect(repaired.code, repaired.err).toBe(0);
+      expect(repaired.versions).toContain(`scheduler: ${TAG}`);
+      expect(repaired.versions).toContain(`shared-app: ${TAG}`);
+      expect(rolledBack(repaired.log)).toEqual([]);
+      expect(marks(repaired.log)).toHaveLength(1);
+      expect(wakes(repaired.log)).toHaveLength(1);
+    },
+  );
+  it.each(["shared-app", "scheduler"])(
+    "refuses to downgrade prod after %s promotion",
+    (worker) => {
+      const stale = go({ tags: { [worker]: "v1.10.0" } });
+      expect(stale.code).not.toBe(0);
+      expect(stale.err).toContain("refusing downgrade");
+      expect(targetsRun(stale.log)).toEqual([]);
+      expect(stale.writes).toEqual([]);
+      const retry = go({
+        tags: { [worker]: TAG },
+        failPromote: ["provisioning"],
+        env_: { GITHUB_RUN_ATTEMPT: "2" },
+      });
+      expect(retry.code).not.toBe(0);
+      expect(retry.out).toContain("Repair forward");
+      expect(rolledBack(retry.log)).toEqual([]);
+      expect(marks(retry.log)).toEqual([]);
+      expect(wakes(retry.log)).toEqual([]);
+    },
+  );
+  it("reports a stale App read-back alongside the promoted scheduler", () => {
+    const r = go({ tags: { "shared-app": OLD } });
+    expect(r.code).not.toBe(0);
+    expect(r.versions).toContain(`shared-app: attempted ${TAG}; live ${OLD}`);
+    expect(r.versions).toContain(`scheduler: ${TAG}`);
+    expect(marks(r.log)).toEqual([]);
+    expect(wakes(r.log)).toEqual([]);
   });
   it("the same call sequence on staging and prod, apart from names", () => {
     const seq = (env: Env) => {
@@ -529,6 +597,18 @@ describe("deploy-env.sh", () => {
       expect(r.code, r.err + r.out).toBe(0);
       expect(r.all).not.toContain("UNSTUBBED");
       const lines = r.log.map(norm);
+      if (env === "prod") {
+        const start = lines.indexOf("worker-tag ENV scheduler");
+        expect(start).toBeGreaterThan(0);
+        expect(lines.splice(start, 6).map((l) => l.split(" ")[0])).toEqual([
+          "worker-tag",
+          "curl",
+          "curl",
+          "worker-tag",
+          "curl",
+          "curl",
+        ]);
+      }
       // The upload wave runs in parallel: its lines are a set, the rest an order.
       const from = lines.findIndex((l) =>
         /^(target |pnpm --filter @oa\/provisioning\.\.\. build)/.test(l),
@@ -555,7 +635,9 @@ describe("deploy-env.sh", () => {
       "deploy-token-identity",
       "hosted-resource-ids",
       "provapi-token-verify",
+      "shared",
       "do-class-check",
+      "shared",
     ]);
     // Then the rollback targets, read once per Worker (prepare, read-only),
     // before the first promote.
@@ -746,7 +828,9 @@ describe("deploy-env.sh", () => {
 
     it("the Workers' promoted tag is what the versions file says, and the rest says the id it uploaded", () => {
       const r = go();
-      expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
+      expect(r.versions).toEqual(
+        [...FULL.split(","), "shared-app"].map((t) => `${t}: ${TAG}`),
+      );
       const f = go({ failZones: true });
       expect(f.versions).toContain(`zones: failed`);
       expect(f.versions).toContain(`scheduler: uploaded ${vid("scheduler")}`);
@@ -1220,7 +1304,7 @@ describe("deploy-env.sh", () => {
       const r = go({ doChange: true });
       expect(r.code, r.err).toBe(0);
       expect(r.out).toContain(LINE);
-      expect(r.out).toContain("live migration tag v0, this release v1");
+      expect(r.out).toContain("live migration tag none, this release v1");
       // Read-only first: the check ran once, with the env.
       expect(called(r.log, "do-class-check")).toEqual(["do-class-check prod"]);
     });
@@ -1260,7 +1344,9 @@ describe("deploy-env.sh", () => {
       expect(
         r.log.findIndex((l) => l.startsWith("fleet-wake-capable ")),
       ).toBeGreaterThan(last);
-      expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
+      expect(r.versions).toEqual(
+        [...FULL.split(","), "shared-app"].map((t) => `${t}: ${TAG}`),
+      );
       // The canary smoke's secrets reach the scheduler alone, as before.
       expect(r.targetEnv("scheduler").FLEET_SMOKE_TOKEN).not.toBe("");
       expect(r.targetEnv("billing").FLEET_SMOKE_TOKEN).toBe("");
@@ -1345,7 +1431,9 @@ describe("deploy-env.sh", () => {
   it("writes one line per target to WORKER_VERSIONS_FILE: the tag when promoted", () => {
     const r = go();
     expect(r.code, r.err).toBe(0);
-    expect(r.versions).toEqual(FULL.split(",").map((t) => `${t}: ${TAG}`));
+    expect(r.versions).toEqual(
+      [...FULL.split(","), "shared-app"].map((t) => `${t}: ${TAG}`),
+    );
   });
 
   it("writes failed and not started to WORKER_VERSIONS_FILE when a target fails", () => {
@@ -1360,7 +1448,7 @@ describe("deploy-env.sh", () => {
           ],
       ),
     );
-    expect(Object.keys(v)).toEqual(FULL.split(","));
+    expect(Object.keys(v)).toEqual([...FULL.split(","), "shared-app"]);
     // A Worker that failed or did not start also says what is live there now;
     // zones is no Worker.
     expect(v.provisioner).toBe(`failed; live ${OLD}`);
@@ -1376,8 +1464,12 @@ describe("deploy-env.sh", () => {
   });
 
   it("an unreadable live version is written as such and never changes the exit code", () => {
-    const a = go({ failTargets: ["provisioner"] });
-    const b = go({ failTargets: ["provisioner"], failWorkerTag: true });
+    const a = go({ env: "staging", failTargets: ["provisioner"] });
+    const b = go({
+      env: "staging",
+      failTargets: ["provisioner"],
+      failWorkerTag: true,
+    });
     expect(b.code).toBe(a.code);
     expect(b.code).not.toBe(0);
     expect(b.versions).toContain("provisioner: failed; live unreadable");
@@ -1496,7 +1588,10 @@ describe("deploy-env.sh", () => {
       expect(targetsRun(r.log)).toEqual([]);
       expect(called(r.log, "zones ")).toEqual([]);
       expect(called(r.log, "deploy-token-expiry")).toEqual([]);
-      expect(r.log.some((l) => l.includes("/workers/scripts/"))).toBe(false);
+      expect(called(r.log, "worker-tag ")).toEqual([
+        "worker-tag prod scheduler",
+        "worker-tag prod shared-app",
+      ]);
       expect(r.versions).toBeNull();
       // prepare's own steps did run.
       for (const n of [

@@ -114,9 +114,9 @@ describe("doClassCheck", () => {
   });
 
   it("a live tag unlike the config's is a class change, naming the Worker, the path and both tags", async () => {
-    const r = await check({ provisioner: { tag: "v0" } });
+    const r = await check({ provisioner: { tag: "v0" } }, FULL, "staging");
     expect(r.problems).toEqual([
-      "DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)",
+      "DO class change in oa-s-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)",
     ]);
   });
 
@@ -128,19 +128,31 @@ describe("doClassCheck", () => {
     );
   });
 
-  it("a live migration the config no longer has is a class change too", async () => {
-    const r = await check({
-      provisioner: { tag: "v1" },
-      dispatch: { tag: "v1" },
-    });
-    expect(r.problems).toHaveLength(1);
-    expect(r.problems[0]).toContain(
-      "oa-p-dispatch: this release deploys in order (no prepare) (live migration tag v1, this release none)",
-    );
+  it.each(["provisioner", "dispatch", "shared-app"])(
+    "refuses a production %s DO downgrade or missing migration path",
+    async (app) => {
+      await expect(check({ [app]: { tag: "v2" } }, [app])).rejects.toThrow(
+        "Repair forward",
+      );
+    },
+  );
+
+  it("requires the bootstrapped App and its migration even for a dedicated-only inventory", async () => {
+    for (const live of [{ absent: true }, {}])
+      await expect(
+        check({ "shared-app": live }, ["shared-app"]),
+      ).rejects.toThrow("after bootstrap");
+    expect(
+      (await check({ "shared-app": { tag: "v1" } }, ["shared-app"])).problems,
+    ).toEqual([]);
   });
 
   it("names every Worker that changes", async () => {
-    const r = await check({ provisioner: {}, dispatch: { tag: "v3" } });
+    const r = await check(
+      { provisioner: {}, dispatch: { tag: "v3" } },
+      FULL,
+      "staging",
+    );
     expect(r.problems).toHaveLength(2);
   });
 
@@ -203,7 +215,7 @@ describe("do-class-check.ts as a script", () => {
   const m = /\\/workers\\/scripts\\/(oa-[sp]-[a-z-]+)\\/(deployments|versions\\/.+)$/.exec(String(url));
   const j = (b) => new Response(JSON.stringify(b), { status: 200 });
   if (m[2] === "deployments") return j({ success: true, result: { deployments: [{ created_on: "2026-01-01T00:00:00Z", versions: [{ version_id: "${V(1)}", percentage: 100 }] }] } });
-  const tag = m[1] === "oa-p-provisioner" ? ${JSON.stringify(live)} : "";
+  const tag = m[1] === "oa-p-shared-app" ? "v1" : m[1] === "oa-p-provisioner" ? ${JSON.stringify(live)} : "";
   return j({ success: true, result: { resources: { script_runtime: tag ? { migration_tag: tag } : {} } } });
 };`,
     );
@@ -231,10 +243,13 @@ describe("do-class-check.ts as a script", () => {
   it("exits 0 when nothing changes, 4 with the in-order line when a class does (never 1, which is a read error)", () => {
     const ok = run("v1");
     expect(ok.status, ok.stderr).toBe(0);
-    const bad = run("v0");
+    const stale = run("v2");
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toContain("Repair forward");
+    const bad = run("");
     expect(bad.status).toBe(4);
     expect(bad.stdout).toContain(
-      "DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag v0, this release v1)",
+      "DO class change in oa-p-provisioner: this release deploys in order (no prepare) (live migration tag none, this release v1)",
     );
     expect(bad.stdout + bad.stderr).not.toContain(TOKEN);
   });

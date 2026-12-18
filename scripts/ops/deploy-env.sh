@@ -24,13 +24,15 @@
 #            versions deploy at 100%, then triggers deploy, read back), the
 #            retired inventory key's cleanup, the zones, the scheduler last, the
 #            checks that need the live Worker (post-promote), then final_check:
-#            every Worker reports the tag, the platform is marked verified, the
-#            fleet is woken. A run that ends green ran all of it. A failure
+#            promote the App, check every tag, mark the platform verified and
+#            wake the fleet. A run that ends green ran all of it. A failure
 #            between two promotes is recovered by the run: on attempt 1 nothing
 #            is rolled back and the rerun finishes forward (it prepares again and
 #            promotes every Worker); on attempt 2 or later every Worker promoted
 #            in this attempt is rolled back, in reverse order, to the release it
-#            ran before (rollback-worker.sh). A failure of the inventory cleanup or
+#            ran before (rollback-worker.sh), subject to the production
+#            migration guard. An attempt that found the production App or
+#            scheduler on the tag only repairs forward. Inventory cleanup or
 #            the zones, before the scheduler's promote, is recovered the same
 #            way; one after the scheduler's promote (the post-promote checks,
 #            the final check) always finishes forward. A rollback that is not
@@ -64,7 +66,8 @@
 #   GH_TOKEN                        for the token-expiry issue
 #   WORKER_VERSIONS_FILE            optional: one line per target, "<target>:
 #                                   <status>", kept current and written on any
-#                                   exit. A Worker's status: "uploaded <version
+#                                   exit. Includes the separately promoted
+#                                   shared-app. A Worker's status: "uploaded <version
 #                                   id>" once uploaded and verified, the tag
 #                                   once promoted, "rolled back to <tag>",
 #                                   "failed" or "not started". A Worker that
@@ -86,7 +89,8 @@
 #                                   rerun recovery completes.
 #   GITHUB_RUN_ATTEMPT              1 (or unset): a failure between promotes
 #                                   rolls nothing back; 2 or more: it rolls back
-#                                   this attempt's promotes
+#                                   this attempt's promotes when compatible
+#                                   and not already repairing forward
 #   DEPLOY_ENV_OVERRIDE             tests only: a tree whose files stand in, one
 #                                   by one, for this one's (same relative path)
 # Waits are the called scripts' own (PLATFORM_TAGS_*, WAKE_*, CF_RETRY_SLEEP).
@@ -157,7 +161,7 @@ is_worker() { case "$WORKERS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 # nothing. Read-only, and never fails.
 live_of() {
   local v
-  is_worker "$1" || return 0
+  is_worker "$1" || [ "$1" = shared-app ] || return 0
   if v="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$1" 2> /dev/null)" && [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "; live $v"
   else
@@ -175,11 +179,14 @@ case ",$TARGETS," in *,billing,*) BILLING=1 ;; esac
 
 # One more place to say what ran: the per-target results.
 declare -A RES=()
+# The App is promoted separately, after the platform. Always include it in
+# the attempt artifact, even if a platform step prevents its promotion.
 IFS=, read -ra ALL <<< "$TARGETS"
+ALL+=(shared-app)
 for t in ${ALL[@]+"${ALL[@]}"}; do RES[$t]="not started"; done
 write_results() {
   [ "$PREFLIGHT" = 0 ] && [ -n "${WORKER_VERSIONS_FILE:-}" ] || return 0
-  local t v
+  local t v live
   {
     for t in ${ALL[@]+"${ALL[@]}"}; do
       v="${RES[$t]}"
@@ -187,6 +194,11 @@ write_results() {
       [ "${1:-}" != final ] || [ "$v" != running ] || v=failed
       if [ "${1:-}" = final ] && { [ "$v" = failed ] || [ "$v" = "not started" ]; }; then
         v="$v$(live_of "$t" || true)"
+      elif [ "${1:-}" = final ] && [ -z "$DONE" ] && [ "$v" = "${DEPLOY_TAG:-}" ]; then
+        # A deploy command can succeed before a failed read-back. Keep
+        # the attempted version and flag what is actually serving.
+        live="$(live_of "$t")"
+        if [ -n "$live" ] && [ "$live" != "; live $v" ]; then v="attempted $v$live"; fi
       fi
       echo "$t: $v"
     done
@@ -205,6 +217,7 @@ mkdir "$VERSIONS_DIR"
 # "<tag> <nonce>", and the read-back accepts no other, so a version from
 # another run or attempt can't pass for this one.
 RELEASE_NONCE="${GITHUB_RUN_ID:-local}.${GITHUB_RUN_ATTEMPT:-0}.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+FORWARD_ONLY=""
 IDENTITY_OK=""
 DONE=""
 BG_PIDS=()
@@ -372,17 +385,23 @@ prepare() {
   load_env
   HOSTED_DIR="$ROOT/.github/hosted" bash "$(path scripts/ci/provapi-token-verify.sh)" "$ENV_NAME" sending
   check_broker_secrets
-  # The first rollout publishes the private entrypoints before the private
-  # App is bootstrapped. A prior public pin continues to serve via WfP.
-  export SHARED_RUNTIME_STAGE=0
-  if [ -f "$(path apps/server/src/multitenant/index.ts)" ]; then
-    local probe=0
-    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --probe || probe=$?
-    case "$probe" in
-      0) export SHARED_RUNTIME_STAGE=1 ;;
-      3) echo "$ENV_NAME shared App not yet bootstrapped" ;;
-      *) echo "Cannot verify $ENV_NAME shared App" >&2; exit 1 ;;
-    esac
+  # Both environments have a shared App. Neither a missing runtime in
+  # the pin nor a missing Worker can authorize stripping shared bindings.
+  export SHARED_RUNTIME_STAGE=1
+  bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --probe ||
+    { echo "Cannot verify $ENV_NAME shared App" >&2; exit 1; }
+  if [ "$ENV_NAME" = prod ]; then
+    # A previous attempt can have promoted just one side. Refuse an older
+    # target before any migration or upload. Same-tag repair stays possible.
+    local worker current
+    for worker in scheduler shared-app; do
+      current="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$worker")" ||
+        { echo "Cannot verify $ENV_NAME $worker release" >&2; exit 1; }
+      [[ "$current" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+      printf '%s\n' "$current" "$DEPLOY_TAG" | sort -V -C ||
+        { echo "oa-$P-$worker runs $current, refusing downgrade to $DEPLOY_TAG" >&2; exit 1; }
+      if [ "$current" = "$DEPLOY_TAG" ]; then FORWARD_ONLY=1; fi
+    done
   fi
   PLAN="$(bash "$(path scripts/ops/deploy-waves.sh)" "$TARGETS" build)"
   # A Durable Object class change can't be uploaded as a version (Cloudflare
@@ -653,9 +672,7 @@ wave_deploy() {
 # The final check, last, and not skippable: every Worker reports the tag, the
 # platform is marked verified (and read back), the fleet is woken.
 final_check() {
-  if [ "$SHARED_RUNTIME_STAGE" = 1 ]; then
-    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --release
-  fi
+  step shared-app bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --release
   PLATFORM_TAGS_BILLING="$BILLING" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
   "${NODE_TS[@]}" "$(path scripts/ops/platform-db.ts)" mark-verified "$ENV_NAME" "$DEPLOY_TAG"
   # This commit's scheduler must take the wake; one that does not is a
@@ -822,6 +839,10 @@ recover() {
   done
   echo "promoted: ${PROMOTED[*]:-none}"
   echo "not promoted: ${left[*]:-none}"
+  if [ -n "$FORWARD_ONLY" ]; then
+    echo "Production scheduler or App already on $DEPLOY_TAG. Repair forward with the same tag."
+    return 0
+  fi
   if [[ "$attempt" =~ ^[0-9]+$ ]] && [ "$attempt" -ge 2 ]; then
     if rollback_promoted; then
       echo "attempt $attempt: this attempt's promotes were rolled back (see above); the run fails"
@@ -912,9 +933,7 @@ main() {
     echo "preflight ok: $ENV_NAME $DEPLOY_TAG"
     return
   fi
-  if [ "$SHARED_RUNTIME_STAGE" = 1 ]; then
-    bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --prepare
-  fi
+  bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --prepare
   if [ -n "$INORDER" ]; then
     # A release with a class change: no prepare, today's path.
     if [ "$DRILL" = upload:last ]; then
