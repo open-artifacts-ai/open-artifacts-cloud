@@ -389,11 +389,14 @@ describe("shared installs", () => {
     expect((await config(id)).APP_HOST).toBe(v.APP_HOST);
     await manage(id, "delete");
     control.purge.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    const beforePurge = w.clock.t;
     await manage(id, "purge");
     expect(w.install(id)).toMatchObject({ state: "deleted", owner_email: "" });
     expect(w.hosts("shared-life")).toEqual([undefined, undefined]);
     expect((await wake.fetch(request(id))).status).toBe(404);
     expect(control.purge.mock.calls).toEqual([[id], [id], [id]]);
+    // Bounded exponential spacing between resumable purge passes (2s + 4s).
+    expect(w.clock.t - beforePurge).toBeGreaterThanOrEqual(6_000);
     expect(
       control.run.mock.calls.filter(
         (args: unknown[]) => args[1] === "oa:directory-disconnect",

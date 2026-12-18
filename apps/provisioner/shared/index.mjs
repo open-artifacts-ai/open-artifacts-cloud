@@ -244,8 +244,22 @@ export class SharedTasks extends WorkerEntrypoint {
       check(id),
     ).revokeAbandonedSelftestTokens(input);
   }
+  async reconcileRecall(id, physicalIds) {
+    if (typeof runtime.reconcileTenantRecall !== "function")
+      throw new Error("Recall reconcile unavailable");
+    if (!Array.isArray(physicalIds))
+      throw new Error("Invalid recall inventory");
+    await runtime.reconcileTenantRecall(this.env, check(id), physicalIds);
+  }
   async purge(id) {
     const db = this.env.WORKSPACE_DB.getByName(check(id));
+    // Fence and drain shared recall vectors before erasing DOs, R2 files or SQL.
+    // Returning false lets the workflow resume until Vectorize deletions settle.
+    if (typeof runtime.purgeTenantRecall === "function") {
+      if (!(await runtime.purgeTenantRecall(this.env, id))) return false;
+    } else if (this.env.RECALL_INDEX) {
+      throw new Error("Recall purge unavailable");
+    }
     // Bound a single invocation. The workflow resumes from the remaining
     // names/objects after a transient fault or a full page.
     for (let page = 0; page < 4; page++) {

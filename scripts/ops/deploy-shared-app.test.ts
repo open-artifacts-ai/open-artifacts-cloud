@@ -6,7 +6,35 @@ import { root, sandbox, write } from "../ci/stubs.ts";
 const script = "scripts/ops/deploy-shared-app.sh";
 const config = "apps/provisioner/shared/wrangler.jsonc";
 const entry = "apps/server/src/multitenant/index.ts";
+const recallService = "apps/server/src/services/user-word-recall.ts";
+const guardedEntry = `export { purgeTenantRecall, reconcileTenantRecall } from "../page-reads/index.js";\n`;
+const guardedRecallService = [
+  'import { SEMANTIC_RECALL_FLAG } from "@oa/shared";',
+  "export const RECALL_DAILY_LIMIT = 512;",
+  "export async function recallEnabled() { return Boolean(SEMANTIC_RECALL_FLAG); }",
+].join("\n");
 const token = "fixture-local-token";
+const vectorizeIndexInfo = JSON.stringify({
+  success: true,
+  result: {
+    name: "oa-s-shared-recall",
+    config: { dimensions: 256, metric: "cosine" },
+  },
+});
+const vectorizeMetadataList = JSON.stringify({
+  success: true,
+  result: {
+    metadataIndexes: [
+      { propertyName: "u", indexType: "String" },
+      { propertyName: "a", indexType: "String" },
+      { propertyName: "t", indexType: "Number" },
+      { propertyName: "s", indexType: "String" },
+      { propertyName: "fa", indexType: "String" },
+      { propertyName: "ga", indexType: "String" },
+      { propertyName: "installId", indexType: "String" },
+    ],
+  },
+});
 const settings = JSON.stringify({
   success: true,
   result: {
@@ -41,22 +69,46 @@ const stagingRecallSettings = JSON.stringify({
     ],
   },
 });
+type RunOpts = {
+  runtime?: boolean;
+  entryContent?: string;
+  recallContent?: string | null;
+  configContent?: string;
+};
 function run(
   mode: string,
   over: Record<string, string> = {},
   stage = "staging",
-  runtime = true,
+  runtimeOrOpts: boolean | RunOpts = true,
 ) {
+  const opts: RunOpts =
+    typeof runtimeOrOpts === "boolean"
+      ? { runtime: runtimeOrOpts }
+      : runtimeOrOpts;
+  const runtime = opts.runtime ?? true;
   const sb = sandbox({
     pnpm: "exit 0",
     curl: `
   read -r line
   [ "$line" = 'header = "Authorization: Bearer ${token}"' ] || exit 9
-  printf '%s\\n%s' "$FX" "$CODE"`,
+  url="\${@: -1}"
+  case "$url" in
+    */metadata_index/list) printf '%s\\n%s' "$META_FX" "$META_CODE" ;;
+    */vectorize/v2/indexes/*) printf '%s\\n%s' "$IDX_FX" "$IDX_CODE" ;;
+    *) printf '%s\\n%s' "$FX" "$CODE" ;;
+  esac`,
   });
-  for (const name of [script, config])
-    write(join(sb.dir, name), readFileSync(join(root, name), "utf8"));
-  if (runtime) write(join(sb.dir, entry), "");
+  write(join(sb.dir, script), readFileSync(join(root, script), "utf8"));
+  write(
+    join(sb.dir, config),
+    opts.configContent ?? readFileSync(join(root, config), "utf8"),
+  );
+  if (runtime) write(join(sb.dir, entry), opts.entryContent ?? guardedEntry);
+  if (runtime && opts.recallContent !== null)
+    write(
+      join(sb.dir, recallService),
+      opts.recallContent ?? guardedRecallService,
+    );
   write(
     join(sb.dir, "apps/server/src/version.gen.ts"),
     'export const VERSION = "0.911.0";',
@@ -69,6 +121,10 @@ function run(
       CLOUDFLARE_API_TOKEN: token,
       CODE: "200",
       FX: settings,
+      IDX_CODE: "200",
+      IDX_FX: vectorizeIndexInfo,
+      META_CODE: "200",
+      META_FX: vectorizeMetadataList,
       ...over,
     },
   });
@@ -220,5 +276,125 @@ describe("shared App release", () => {
     expect(run("--release", { FX: "{}" }).code).toBe(1);
     expect(run("--bootstrap", { FX: stagingRecallSettings }).code).toBe(0);
     expect(run("--bootstrap", { FX: settings }).code).toBe(1);
+  });
+  it("refuses unguarded pins and invalid recall configs before build or deploy (P0-1)", () => {
+    for (const mode of ["--prepare", "--dry-run", "--bootstrap", "--release"]) {
+      // Missing user-word-recall.ts
+      const missingFile = run(mode, { FX: stagingRecallSettings }, "staging", {
+        recallContent: null,
+      });
+      expect(missingFile.code).toBe(2);
+      expect(missingFile.log).toEqual([]);
+      // Unguarded pre-#4998 pin (no SEMANTIC_RECALL_FLAG / recallEnabled / RECALL_DAILY_LIMIT)
+      const unguarded = run(mode, { FX: stagingRecallSettings }, "staging", {
+        recallContent: "export function recallBound() { return true; }\n",
+      });
+      expect(unguarded.code).toBe(2);
+      expect(unguarded.log).toEqual([]);
+      // Missing purgeTenantRecall / reconcileTenantRecall exports
+      const noPurge = run(mode, { FX: stagingRecallSettings }, "staging", {
+        entryContent: "export { WorkspaceDbDO } from './database.js';\n",
+      });
+      expect(noPurge.code).toBe(2);
+      expect(noPurge.log).toEqual([]);
+    }
+    // Prod (no recall bindings configured) still builds without recall guards.
+    const prod = {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      FX: settings.replaceAll("oa-s-", "oa-p-"),
+    };
+    expect(run("--prepare", prod, "prod", { recallContent: null }).code).toBe(
+      0,
+    );
+    // Reject half-bound or cross-environment recall config in wrangler.jsonc.
+    const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    const halfBound = structuredClone(rawCfg);
+    delete halfBound.env.staging.vectorize;
+    expect(
+      run("--dry-run", {}, "staging", {
+        configContent: JSON.stringify(halfBound),
+      }).code,
+    ).toBe(2);
+    const wrongIndex = structuredClone(rawCfg);
+    wrongIndex.env.staging.vectorize[0].index_name = "oa-p-shared-recall";
+    expect(
+      run("--dry-run", {}, "staging", {
+        configContent: JSON.stringify(wrongIndex),
+      }).code,
+    ).toBe(2);
+  });
+  it("rejects unexpected recall bindings on prod post-deploy and verifies live index schema (P1-5)", () => {
+    const prodBase = {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      FX: settings.replaceAll("oa-s-", "oa-p-"),
+    };
+    const prodWithAi = JSON.stringify({
+      success: true,
+      result: {
+        bindings: [
+          ...JSON.parse(prodBase.FX).result.bindings,
+          { name: "AI", type: "ai" },
+        ],
+      },
+    });
+    const prodWithVec = JSON.stringify({
+      success: true,
+      result: {
+        bindings: [
+          ...JSON.parse(prodBase.FX).result.bindings,
+          {
+            name: "RECALL_INDEX",
+            type: "vectorize",
+            index_name: "oa-p-shared-recall",
+          },
+        ],
+      },
+    });
+    expect(run("--release", { ...prodBase, FX: prodWithAi }, "prod").code).toBe(
+      1,
+    );
+    expect(
+      run("--bootstrap", { ...prodBase, FX: prodWithVec }, "prod").code,
+    ).toBe(1);
+    // --verify-index checks 256d cosine and all 7 metadata indexes with exact types.
+    const ok = run("--verify-index");
+    expect(ok.code).toBe(0);
+    expect(ok.log).toEqual([
+      expect.stringContaining("/vectorize/v2/indexes/oa-s-shared-recall"),
+      expect.stringContaining(
+        "/vectorize/v2/indexes/oa-s-shared-recall/metadata_index/list",
+      ),
+    ]);
+    // Prod has no recall index configured -> --verify-index refuses cleanly.
+    expect(run("--verify-index", prodBase, "prod").code).toBe(2);
+    // Wrong dimensions or metric fails.
+    expect(
+      run("--verify-index", {
+        IDX_FX: vectorizeIndexInfo.replace("256", "768"),
+      }).code,
+    ).toBe(1);
+    expect(
+      run("--verify-index", {
+        IDX_FX: vectorizeIndexInfo.replace("cosine", "euclidean"),
+      }).code,
+    ).toBe(1);
+    // Missing installId metadata index fails.
+    const withoutInstallId = JSON.parse(vectorizeMetadataList);
+    withoutInstallId.result.metadataIndexes =
+      withoutInstallId.result.metadataIndexes.filter(
+        (m: { propertyName: string }) => m.propertyName !== "installId",
+      );
+    expect(
+      run("--verify-index", { META_FX: JSON.stringify(withoutInstallId) }).code,
+    ).toBe(1);
+    // Wrong type for t (String instead of Number) fails.
+    const wrongType = JSON.parse(vectorizeMetadataList);
+    wrongType.result.metadataIndexes = wrongType.result.metadataIndexes.map(
+      (m: { propertyName: string; indexType: string }) =>
+        m.propertyName === "t" ? { ...m, indexType: "String" } : m,
+    );
+    expect(
+      run("--verify-index", { META_FX: JSON.stringify(wrongType) }).code,
+    ).toBe(1);
   });
 });

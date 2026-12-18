@@ -499,6 +499,12 @@ async function operate(
             page === 0 ? "unroute" : "teardown",
           );
           if (finished) break;
+          // Space resumable passes (e.g. Vectorize deletion settlement) so the
+          // workflow does not hot-spin through step limits while waiting.
+          await step.sleep(
+            `shared_purge_wait_${page}`,
+            Math.min(30_000, 2_000 * 2 ** Math.min(page, 4)),
+          );
         }
       }
       await s("unroute", PURGE_STEP, async () => {
