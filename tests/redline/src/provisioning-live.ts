@@ -40,6 +40,7 @@ import {
   CASE_JOB_WITHIN_MS,
   ensureResumed,
   type PairSide,
+  waitBusPair,
   writeBusPair,
   writeBusPairError,
 } from "./hosted-bus.ts";
@@ -578,6 +579,7 @@ export async function bringUp(
   pace?: (app: string, deadline: number) => Promise<unknown>,
   startPair: (t: RawTargets) => void = spawnBusPair,
 ): Promise<void> {
+  const snapshot = fixtureTargets(env.REDLINE_FIXTURES);
   const m = mask(env);
   const r = await newRecipient();
   const open = async (sealed: string): Promise<CredsOut> => {
@@ -589,7 +591,6 @@ export async function bringUp(
   const one = async (name: "a" | "b", side: RawTargets["a"]): Promise<void> => {
     const slug = `rl-${name}`;
     try {
-      const snapshot = fixtureTargets(env.REDLINE_FIXTURES);
       const binding = snapshot?.bindings[slug as "rl-a" | "rl-b"];
       if (
         side.name !== slug ||
@@ -632,14 +633,9 @@ export async function bringUp(
       throw e;
     }
   };
-  // The hosted bus pair (cloud #202) in a process of its own, started first
-  // and never awaited here: this step's end (and after it the seal of rl-a's
-  // hook key for T19) never waits for rl-busa's and rl-busb's creates and
-  // upgrades. The bus lane waits for the pair itself (waitBusPair, its own
-  // deadline); the revoke waits for it, bounded, before revoking it.
-  // A smoke gate (REDLINE_SIDES=a) brings up rl-a only, and no bus pair:
-  // rl-b and the pair are the nightly's long suite's, which upgrades them
-  // itself (this function, with both sides).
+  // Start the pair in parallel. In active mode a full run must prove both
+  // leased bus keys before its admission marker and the T19 handoff. The
+  // observation path retains the independent bus lane's existing wait.
   const sides = sidesOf(env);
   if (sides.includes("b")) startPair(t);
   const done = await Promise.allSettled(
@@ -648,7 +644,26 @@ export async function bringUp(
   const failed = done.filter(
     (d): d is PromiseRejectedResult => d.status === "rejected",
   );
-  if (failed.length === 0) return;
+  if (failed.length === 0) {
+    if (snapshot && sides.includes("b")) {
+      const { busa, busb } = await waitBusPair(t.secretsDir);
+      for (const [role, side] of [
+        [BUS_A, busa],
+        [BUS_B, busb],
+      ] as const) {
+        const b = snapshot.bindings[role];
+        if (
+          !b ||
+          side.installId !== b.installId ||
+          side.version !== run.c.version ||
+          side.app !== addresses(b).app ||
+          side.content !== addresses(b).content
+        )
+          throw new ProbeFail("bus pair handoff changed");
+      }
+    }
+    return;
+  }
   for (const f of failed.slice(1)) out(`${errText(f.reason)}\n`);
   throw failed[0]?.reason;
 }

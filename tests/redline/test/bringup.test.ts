@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type Role, spec } from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import {
   claimCappedSlot,
   claimSuiteSlot,
@@ -12,6 +13,12 @@ import {
   SUITE_HOOK_LIMIT,
   wrongKeyLedger,
 } from "../src/hook-ledger-compat.ts";
+import {
+  BUS_A,
+  BUS_B,
+  writeBusPair,
+  writeBusPairError,
+} from "../src/hosted-bus.ts";
 import { Run, sidesOf, stagedVersion } from "../src/provisioning.ts";
 import {
   bringUp,
@@ -20,6 +27,7 @@ import {
   revokeAll,
   waitHookKey,
 } from "../src/provisioning-live.ts";
+import { addresses } from "../src/targets.ts";
 import {
   CONFIG,
   type FakeApi,
@@ -58,6 +66,56 @@ const noPace = async () => {};
 const noPair = () => {};
 const quiet = () => vi.spyOn(process.stdout, "write").mockReturnValue(true);
 const at = (log: string[], re: RegExp) => log.findIndex((l) => re.test(l));
+
+it.each(["ready", "error", "old-version", "predecessor"])(
+  "checks both bus keys and their leased handoff before a full run (%s)",
+  async (state) => {
+    const { f, t } = setup();
+    quiet();
+    const side = (role: Role, installId: string, generation = 1) => ({
+      slug: generation === 1 ? role : role + "-g" + generation,
+      generation,
+      installId,
+      topology: "dedicated",
+      testDomain: spec(role).testDomain,
+    });
+    const bindings = {
+      "rl-a": side("rl-a", CONFIG.rlA.id),
+      "rl-b": side("rl-b", CONFIG.rlB.id),
+      [BUS_A]: side(BUS_A, "iccccccccccc", 2),
+      [BUS_B]: side(BUS_B, "iddddddddddd", 3),
+    };
+    for (const id of [CONFIG.rlA.id, CONFIG.rlB.id])
+      setVersion(f, id, CONFIG.version);
+    const env = {
+      REDLINE_SIDES: "ab",
+      REDLINE_FIXTURES: JSON.stringify({ revision: 2, bindings }),
+    };
+    const bringing = bringUp(env, t, new Run(CONFIG, f.io), noPace, () => {
+      if (state === "error")
+        return writeBusPairError(t.secretsDir, "refused bus hook");
+      const busa = {
+        ...addresses(bindings[BUS_A]),
+        name: BUS_A,
+        version: CONFIG.version,
+      };
+      const busb = {
+        ...addresses(bindings[BUS_B]),
+        name: BUS_B,
+        version: CONFIG.version,
+      };
+      if (state === "old-version") busa.version = "0.81.0";
+      if (state === "predecessor") busb.installId = "ieeeeeeeeeee";
+      writeBusPair(t.secretsDir, { busa, busb });
+    });
+    if (state === "ready") await expect(bringing).resolves.toBeUndefined();
+    else
+      await expect(bringing).rejects.toThrow(
+        state === "error" ? "refused bus hook" : "bus pair handoff changed",
+      );
+    expect(f.log.some((l) => l.endsWith("/upgrade"))).toBe(false);
+  },
+);
 
 describe("bringUp runs rl-a and rl-b at the same time", () => {
   it("both upgrades are sent before either install's creds are taken, and every file is written", async () => {
