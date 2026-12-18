@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { TEST_HOOKS, TIER_FEATURES } from "@oa/shared";
+import { TIER_FEATURES } from "@oa/shared";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { describeRes, readBody } from "../src/http.ts";
 import { guardProdClean, prodClean } from "../src/prod.ts";
@@ -41,7 +41,6 @@ import {
   type SetCookie,
   SMOKE_CASES,
   siteOf,
-  smokePeoplePrefix,
   smokeRun,
   versionsIndexed,
   versionsWaitSupported,
@@ -53,6 +52,7 @@ import {
   type Target,
   type Targets,
 } from "../src/targets.ts";
+import { purgeSmokePeople } from "./purge-people.ts";
 
 // Track 2 of the smoke (src/smoke.ts): rl-a after the workflow's bring-up
 // upgraded it to the release under test, like an existing customer. Each
@@ -83,14 +83,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!A || !key || !run) return;
   try {
-    for (let i = 0; i < 4; i++) {
-      const r = (await hookCall(A.app, key, TEST_HOOKS.peoplePurge, {
-        prefix: smokePeoplePrefix(run.c.runId),
-        before: Date.now(),
-        limit: 10,
-      })) as { erased?: unknown; left?: unknown } | undefined;
-      if (!r?.left || !r?.erased) break;
-    }
+    await purgeSmokePeople(A.app, key, run.c.runId);
   } catch {}
 });
 

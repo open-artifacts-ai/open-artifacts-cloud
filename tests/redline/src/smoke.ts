@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -500,10 +500,12 @@ export async function hookCall(
   key: string,
   path: string,
   body: unknown,
+  headers?: Record<string, string>,
 ): Promise<unknown> {
   const res = await req(`${app}${path}`, {
     method: "POST",
     headers: {
+      ...headers,
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
     },
@@ -550,7 +552,7 @@ export async function hookSession(
 
 /**
  * A fresh person's address in the install's test domain, unique to this run:
- * t19-s<run>-<what>-<hex>. The t19- prefix is the only one the people-purge
+ * t19-s<run hash>-<what>-<hex>. The t19- prefix is the only one the people-purge
  * hook erases (TEST_PURGE_PREFIX), so the smoke erases its own people at its
  * end and T19's sweep of older runs catches any left behind. The `s` keeps it
  * apart from T19's own t19-<hex>- runs.
@@ -558,9 +560,10 @@ export async function hookSession(
 export const freshEmail = (runId: string, what: string, domain: string) =>
   `${smokePeoplePrefix(runId)}${what}-${randomBytes(3).toString("hex")}@${domain}`;
 
-/** The prefix of this run's smoke people (TEST_PURGE_PREFIX-shaped). */
+// Public #5074 requires one alphanumeric token. Hash the whole run id so
+// e.g. 12-3 and 1-23 cannot collapse by stripping the attempt separator.
 export const smokePeoplePrefix = (runId: string) =>
-  `t19-s${runId.toLowerCase().replace(/[^a-z0-9-]/g, "")}-`;
+  `t19-s${createHash("sha256").update(runId).digest("hex").slice(0, 32)}-`;
 
 export const SESSION_COOKIE = "__Host-oa_session";
 
