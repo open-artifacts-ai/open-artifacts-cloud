@@ -5,7 +5,7 @@ import {
   type Role,
   slugFor,
   spec,
-} from "../../../scripts/ci/fixture-manifest.ts";
+} from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import { describeRes, readBody, retryIdempotent } from "./http.ts";
 import { AUDIENCES, canMint, jwtSource, mask, OIDC_FILES } from "./oidc.ts";
 

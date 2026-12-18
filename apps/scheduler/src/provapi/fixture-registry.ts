@@ -2,7 +2,9 @@
 // lifecycle transition or authority to delete anything in this module.
 import { isInstallId, isPlatformPrincipalId } from "@oa/provision/names";
 import { compareVersions } from "@oa/provision/versions";
-import { bodyHash } from "@oa/provisioning-contract";
+// The current pin only exports this helper through its Zod-bearing root.
+// Use its pure implementation until #5065's staging-fixtures entry is pinned.
+import { bodyHash } from "../../../../packages/provisioning-contract/src/bodyhash.js";
 import {
   isRole,
   type Role,
@@ -10,7 +12,7 @@ import {
   roles,
   slugFor,
   spec,
-} from "../../../../scripts/ci/fixture-manifest.js";
+} from "../../../../scripts/ci/cloud-fixture-manifest.js";
 
 export {
   consumers,
@@ -20,7 +22,7 @@ export {
   roles,
   slugFor,
   spec,
-} from "../../../../scripts/ci/fixture-manifest.js";
+} from "../../../../scripts/ci/cloud-fixture-manifest.js";
 
 export const STAGING_APP = "open-artifacts-staging.app";
 export const STAGING_CONTENT = "open-artifacts-staging.page";

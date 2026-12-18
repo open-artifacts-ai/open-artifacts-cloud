@@ -1,6 +1,6 @@
 import { FakeWorkflow } from "@oa/provisioning-contract/fakes";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { manifest } from "../../../scripts/ci/fixture-manifest.ts";
+import { manifest } from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import {
   ACTIVE_MEMBER,
   DAY,

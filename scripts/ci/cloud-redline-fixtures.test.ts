@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import { exchange } from "./redline-fixtures.ts";
+import { exchange } from "./cloud-redline-fixtures.ts";
 
 const tag = "v0.519.0";
 it("holds only on job progress outside the gate and makes one admission call", async () => {

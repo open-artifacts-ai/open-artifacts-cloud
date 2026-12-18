@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { type Role, spec } from "../../../scripts/ci/fixture-manifest.ts";
+import { type Role, spec } from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import {
   BUS_A,
   BUS_B,

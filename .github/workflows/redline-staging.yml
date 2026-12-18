@@ -270,7 +270,7 @@ jobs:
           REVISION: ${{ inputs.fixture_revision }}
           FULL: ${{ inputs.t19_full }}
           PRACTICE: ${{ inputs.fixture_practice || (inputs.t19_full && !inputs.nightly_record && inputs.fixture_action == '') }}
-        run: node --experimental-strip-types scripts/ci/redline-fixtures.ts
+        run: node --experimental-strip-types scripts/ci/cloud-redline-fixtures.ts
 
   # T19 beside the suite (#1730): the dashboard against rl-a
   # (apps/dashboard/e2e/staging). No Environment and no id-token: it can't
@@ -1129,4 +1129,4 @@ jobs:
           PRACTICE: ${{ inputs.fixture_practice || (inputs.t19_full && !inputs.nightly_record && inputs.fixture_action == '') }}
           SETUP_FAILED: ${{ needs.redline.outputs.setup_failed }}
           PASSED: ${{ needs.redline.result == 'success' && needs.t19.result == 'success' }}
-        run: node --experimental-strip-types scripts/ci/redline-fixtures.ts
+        run: node --experimental-strip-types scripts/ci/cloud-redline-fixtures.ts
