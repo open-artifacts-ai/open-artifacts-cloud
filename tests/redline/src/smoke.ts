@@ -1,15 +1,7 @@
-import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { STAGING_TEST_DOMAIN } from "@oa/provision/names";
 import type { InstallDetail } from "@oa/provisioning-contract";
 import { getDomain } from "tldts";
@@ -24,7 +16,6 @@ import {
   ProbeFail,
   type ProbeId,
   type Run,
-  removeInstall,
 } from "./provisioning.ts";
 import { liveRun, rawTargets, waitHookKey } from "./provisioning-live.ts";
 import { newRecipient, openSealed, parseCreds } from "./seal.ts";
@@ -342,7 +333,7 @@ export async function versionsIndexed(
 
 // --- configuration ---------------------------------------------------------
 
-/** Where the smoke keeps its fresh install's slug and the purge's files. */
+/** Where the smoke keeps its fresh install's immutable receipt. */
 export function smokeDir(env: Record<string, string | undefined>): string {
   const d =
     env.REDLINE_SMOKE_DIR || mkdtempSync(join(tmpdir(), "oa-redline-smoke-"));
@@ -351,9 +342,6 @@ export function smokeDir(env: Record<string, string | undefined>): string {
 }
 
 export const FRESH_FILE = "fresh.json";
-export const PURGE_LOG = "purge.log";
-export const PURGE_DONE = "purge.done";
-
 /** The fresh install's letter: rl-n-<run> (p, q, l, f, u, v and s are the long suite's). */
 export const FRESH_LETTER = "n";
 
@@ -792,8 +780,8 @@ export async function probe(run: Run, id: ProbeId): Promise<void> {
  * Track 1's create: first that the release under test is listed and
  * installable (P28's check), so a missing release fails with that message;
  * then a new rl-n-<run> at that release, to done, with test hooks, and its
- * /healthz answering on the new app address. The slug is written to `dir`
- * before the create, so the purge finds it even when the create fails.
+ * /healthz answering on the new app address. The server has already bound the lease
+ * to the exact create before a lost runner can miss the response.
  */
 export async function createFresh(run: Run, dir: string): Promise<Fresh> {
   try {
@@ -804,14 +792,16 @@ export async function createFresh(run: Run, dir: string): Promise<Fresh> {
     );
   }
   const slug = run.slug(FRESH_LETTER);
-  writeFileSync(join(dir, FRESH_FILE), `${JSON.stringify({ slug })}\n`, {
-    mode: 0o600,
-  });
   const a = run.accepted(
     await run.v1("/installs", {
       body: oidcCreate(run, slug, run.rid("smoke-create"), run.c.version),
     }),
     "smoke create",
+  );
+  writeFileSync(
+    join(dir, FRESH_FILE),
+    JSON.stringify({ slug, id: a.install.id, signupId: a.job.id }) + "\n",
+    { mode: 0o600 },
   );
   await run.done(a.job.id, "smoke create");
   const d = await ownDetail(run, a.install.id);
@@ -831,11 +821,6 @@ export async function createFresh(run: Run, dir: string): Promise<Fresh> {
     app: origin(i.appHost),
     content: origin(i.contentHost),
   };
-  writeFileSync(
-    join(dir, FRESH_FILE),
-    `${JSON.stringify({ slug, id: fresh.id })}\n`,
-    { mode: 0o600 },
-  );
   // One read, on the create job's own completion signal: create writes
   // HOSTS only after /healthz passes, then enables sign-in, then goes active
   // (docs/ops/hosted.md), so a done job means the edge serves the install.
@@ -918,215 +903,3 @@ export async function checkFreshIdentity(
       );
   }
 }
-
-// --- the background purge ---------------------------------------------------------
-
-/**
- * Starts the fresh install's delete and purge in a detached process, and
- * returns at once: the purge never holds or fails the gate. Its log and its
- * done file go to `dir`; scripts/smoke.ts purge-report reads them once.
- */
-export function spawnPurge(
-  dir: string,
-  script: string,
-  go: typeof spawn = spawn,
-): boolean {
-  if (!existsSync(join(dir, FRESH_FILE))) return false;
-  const fd = openSync(join(dir, PURGE_LOG), "a", 0o600);
-  const child = go(
-    process.execPath,
-    ["--experimental-strip-types", "--no-warnings", script, "purge"],
-    { detached: true, stdio: ["ignore", fd, fd], env: process.env },
-  );
-  child.unref();
-  return true;
-}
-
-/** The detached purge's body: delete and purge rl-n-<run>, then the done file. */
-export async function purgeFresh(
-  run: Run,
-  dir: string,
-  write: (s: string) => unknown = (s) => process.stdout.write(s),
-): Promise<boolean> {
-  let ok = false;
-  let slug = "";
-  try {
-    slug = (
-      JSON.parse(readFileSync(join(dir, FRESH_FILE), "utf8")) as {
-        slug?: unknown;
-      }
-    ).slug as string;
-    if (typeof slug !== "string" || !/^rl-n-[a-z0-9-]{1,40}$/.test(slug))
-      throw new Error("no fresh slug recorded");
-    await removeInstall(run, slug, `smoke purge ${slug}`);
-    write(`${slug}: deleted and purged\n`);
-    ok = true;
-  } catch (e) {
-    write(
-      `${slug || "the fresh install"}: purge failed: ${e instanceof Error ? e.message : String(e)}\n`,
-    );
-  }
-  writeFileSync(join(dir, PURGE_DONE), ok ? "ok\n" : "failed\n", {
-    mode: 0o600,
-  });
-  return ok;
-}
-
-interface Waited {
-  write?: (s: string) => void;
-}
-
-/** Waits for a detached job's done file, prints its log without workflow command lines, and says whether it ended ok. */
-async function waitDone(
-  dir: string,
-  f: { done: string; log: string; what: string },
-  o: Waited,
-): Promise<boolean> {
-  const write = o.write ?? ((s: string) => process.stdout.write(s));
-  // One read, no wait: the gate never waits for its cleanup.
-  const log = existsSync(join(dir, f.log))
-    ? readFileSync(join(dir, f.log), "utf8")
-    : "";
-  for (const line of log.split("\n"))
-    if (line && !line.startsWith("::")) write(`${line}\n`);
-  if (!existsSync(join(dir, f.done))) {
-    write(
-      `the ${f.what} has not ended: the next run's sweep or a person must remove what is left\n`,
-    );
-    return false;
-  }
-  return readFileSync(join(dir, f.done), "utf8").trim() === "ok";
-}
-
-/**
- * Reads the purge's done file once, prints its log so far (without workflow
- * command lines) and returns whether the purge has succeeded. True when
- * no fresh install was ever recorded (nothing to purge).
- */
-export async function purgeWait(dir: string, o: Waited = {}): Promise<boolean> {
-  if (!existsSync(join(dir, FRESH_FILE))) {
-    (o.write ?? ((s: string) => process.stdout.write(s)))(
-      "no fresh install was created: nothing to purge\n",
-    );
-    return true;
-  }
-  return waitDone(dir, { done: PURGE_DONE, log: PURGE_LOG, what: "purge" }, o);
-}
-
-// --- the sweep of leftover fresh installs ---------------------------------------------
-
-/** A fresh install older than this is a leftover: no smoke runs that long. */
-export const SWEEP_AGE_MS = 2 * 60 * 60_000;
-export const SWEEP_STARTED = "sweep.started";
-export const SWEEP_LOG = "sweep.log";
-export const SWEEP_DONE = "sweep.done";
-export const FRESH_SLUG_RE = /^rl-n-[a-z0-9-]{1,40}$/;
-/** A bound far past any real list, so a broken cursor can't loop forever. */
-export const SWEEP_MAX_PAGES = 1000;
-const STAGING_API = /(^|\.)open-artifacts-staging\.app$/;
-
-/**
- * The leftover fresh installs on staging: rl-n-* not deleted, created more
- * than SWEEP_AGE_MS ago (R2, the CI robot's own list: it sees rl- installs
- * only). Staging only: any other Provisioning API origin throws.
- */
-export async function staleFresh(run: Run, now: number): Promise<string[]> {
-  if (!STAGING_API.test(new URL(run.c.api).hostname))
-    throw new ProbeFail("the sweep runs on staging only");
-  const out: string[] = [];
-  let cursor: string | null = null;
-  const seen = new Set<string>();
-  // Every page, to the end of the list: a page that can't be read, or a
-  // cursor that comes back, throws (the sweep then reports failed).
-  for (let page = 0; ; page++) {
-    if (page >= SWEEP_MAX_PAGES)
-      throw new ProbeFail(`sweep R2: more than ${SWEEP_MAX_PAGES} pages`);
-    const q = new URLSearchParams({
-      q: "rl-n-",
-      ...(cursor ? { cursor } : {}),
-    });
-    const r = await run.v1(`/installs?${q}`, { read: true });
-    if (r.status !== 200) throw new ProbeFail(`sweep R2: ${r.status}`);
-    const j = r.json as {
-      items?: { slug?: unknown; state?: unknown; createdAt?: unknown }[];
-      nextCursor?: string | null;
-    };
-    for (const i of j.items ?? []) {
-      if (typeof i.slug !== "string" || !FRESH_SLUG_RE.test(i.slug)) continue;
-      if (i.state === "deleted" || typeof i.createdAt !== "number") continue;
-      // Epoch ms; a seconds value is scaled up rather than read as 1970.
-      const at = i.createdAt < 1e12 ? i.createdAt * 1000 : i.createdAt;
-      if (now - at > SWEEP_AGE_MS) out.push(i.slug);
-    }
-    if (!Array.isArray(j.items))
-      throw new ProbeFail(`sweep R2: page ${page + 1} has no items`);
-    cursor = j.nextCursor ?? null;
-    if (!cursor) break;
-    if (seen.has(cursor))
-      throw new ProbeFail(`sweep R2: page ${page + 1} repeats a cursor`);
-    seen.add(cursor);
-  }
-  return out;
-}
-
-/** The detached sweep's body: delete and purge each leftover (removeInstall, as the purge does), then the done file. */
-export async function sweepFresh(
-  run: Run,
-  dir: string,
-  now: number = Date.now(),
-  write: (s: string) => unknown = (s) => process.stdout.write(s),
-): Promise<boolean> {
-  let ok = true;
-  try {
-    const slugs = await staleFresh(run, now);
-    write(`sweep: ${slugs.length} leftover fresh install(s) older than 2 h\n`);
-    for (const slug of slugs) {
-      try {
-        await removeInstall(run, slug, `sweep ${slug}`);
-        write(`${slug}: deleted and purged\n`);
-      } catch (e) {
-        ok = false;
-        write(
-          `${slug}: sweep failed: ${e instanceof Error ? e.message : String(e)}\n`,
-        );
-      }
-    }
-  } catch (e) {
-    ok = false;
-    write(`sweep failed: ${e instanceof Error ? e.message : String(e)}\n`);
-  }
-  writeFileSync(join(dir, SWEEP_DONE), ok ? "ok\n" : "failed\n", {
-    mode: 0o600,
-  });
-  return ok;
-}
-
-/** Starts the sweep in a detached process and returns at once: it never holds or fails a run. */
-export function spawnSweep(
-  dir: string,
-  script: string,
-  go: typeof spawn = spawn,
-): void {
-  writeFileSync(join(dir, SWEEP_STARTED), `${new Date().toISOString()}\n`, {
-    mode: 0o600,
-  });
-  const fd = openSync(join(dir, SWEEP_LOG), "a", 0o600);
-  go(
-    process.execPath,
-    ["--experimental-strip-types", "--no-warnings", script, "sweep"],
-    { detached: true, stdio: ["ignore", fd, fd], env: process.env },
-  ).unref();
-}
-
-/** The sweep's result, like purgeWait's; true when no sweep was started. */
-export async function sweepWait(dir: string, o: Waited = {}): Promise<boolean> {
-  if (!existsSync(join(dir, SWEEP_STARTED))) return true;
-  return waitDone(dir, { done: SWEEP_DONE, log: SWEEP_LOG, what: "sweep" }, o);
-}
-
-/** The path of this module's directory's sibling scripts/smoke.ts. */
-export const SMOKE_SCRIPT = join(
-  dirname(import.meta.dirname),
-  "scripts",
-  "smoke.ts",
-);

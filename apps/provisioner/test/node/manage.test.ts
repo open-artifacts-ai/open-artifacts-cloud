@@ -10,8 +10,11 @@ import {
   parseTemplate,
 } from "@oa/provision";
 import { RESUME_JOB_MIN_VERSION } from "@oa/provision/versions";
-import { bodyHash } from "@oa/provisioning-contract";
-import { fakeProvisionerRpc } from "@oa/provisioning-contract/fakes";
+import { bodyHash, testInstallActorKey } from "@oa/provisioning-contract";
+import {
+  FakeWorkflow,
+  fakeProvisionerRpc,
+} from "@oa/provisioning-contract/fakes";
 import {
   FIXTURE_IDS,
   REDLINE_SCOPE_FIXTURE,
@@ -25,17 +28,37 @@ import {
 } from "../../../../packages/provision/test/fixtures/release.js";
 import { seedRelease } from "../../../../packages/provision/test/r2-memory.js";
 import type { Env } from "../../../provisioning/src/env.js";
-import { liveClaim } from "../../../provisioning/src/routes/create.js";
+import {
+  createInstall,
+  liveClaim,
+} from "../../../provisioning/src/routes/create.js";
+import {
+  SLUG_REUSE_COOLDOWN_MS,
+  slugState,
+} from "../../../provisioning/src/routes/reads.js";
 import {
   claimAccount,
   claimedByOther,
 } from "../../../provisioning/src/routes/writes.js";
+import { releaseRun } from "../../../provisioning/src/services/jobs.js";
 import {
+  DISPOSABLE_GRACE_MS,
+  FIXTURE_OWNER,
+  LEGACY_MS,
+  REDLINE_ACTOR,
+  REDLINE_OWNER,
+  RUN_MS,
+  renewFixture,
+  STAGING_ORIGIN,
+} from "../../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  DAY,
   FIXTURE_ACTOR,
   type Fixture,
   fixtureUpgradeHash,
   hopId,
   REHEARSED,
+  STAGING_APP,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
 import {
   FLEET_VERIFIED_PREFIX,
@@ -61,6 +84,7 @@ import { jobHolder } from "../../src/provisioner.js";
 import { KEY_LIVE_WAITS_MS, REDLINE_STEP } from "../../src/redline.js";
 import { openSealed } from "../../src/seal.js";
 import { runCreate } from "../../src/workflow.js";
+import { policy } from "./expiry.js";
 import {
   type CreateSeed,
   ENV,
@@ -206,6 +230,405 @@ function liveToken(installId: string, label: string, id: string) {
       .prepare("SELECT 1 FROM tokens WHERE id = ? AND revoked_at IS NOT NULL")
       .all(id).length === 1;
 }
+
+describe("staging fixture expiry", () => {
+  it.each(["finished", "lost runner", "interactive"])(
+    "takes R4 through verified deletion with no CI cleanup (%s)",
+    async (scenario) => {
+      const p = policy(w);
+      const interactive = scenario === "interactive";
+      const actorKey = interactive
+        ? testInstallActorKey("1444667242", "1234", "A".repeat(43))
+        : REDLINE_ACTOR;
+      const slug = interactive ? "t-no-ci" : "rl-n-1234-1";
+      const caller = {
+        env: {
+          ...w.env,
+          APP_DOMAIN: STAGING_APP,
+          CF_VERSION_METADATA: { tag: "v" + V2 },
+          PROVISION_INSTALL: new FakeWorkflow(),
+          PROVISIONER: fakeProvisionerRpc({
+            releases: [
+              {
+                version: V1,
+                installable: true,
+                latest: true,
+                variants: ["redline"],
+                publishedAt: 1,
+              },
+            ],
+          }),
+        } as unknown as Env,
+        surface: {
+          kind: "http",
+          client: {
+            host: new URL(STAGING_ORIGIN).host,
+            origin: STAGING_ORIGIN,
+            ip: "127.0.0.1",
+          },
+        },
+        principal: {
+          kind: "oidc",
+          actorKey,
+          rateKey: REDLINE_ACTOR,
+          label: "redline",
+          scopes: [],
+          oidcWorkflow: interactive ? "test-install" : "redline",
+          testInstallMode: interactive ? "create" : undefined,
+          fixtureRun: "1234",
+          fixtureAttempt: "1",
+        },
+      } as const;
+      const request = {
+        requestId: crypto.randomUUID(),
+        slug,
+        version: V1,
+        ownerEmail: interactive ? FIXTURE_OWNER : REDLINE_OWNER,
+        tier: "team",
+        testHooks: true,
+        auth: {
+          providers: ["email"],
+          domains: ["oa-redline-a.fyi"],
+          domainCodes: true,
+        },
+      };
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => w.clock.t);
+      try {
+        const { status, body, headers } = await createInstall({
+          ...caller,
+          route: "R4",
+          reach: "own",
+          ctx: {} as ExecutionContext,
+          input: { body: request },
+        });
+        expect(status).toBe(202);
+        const { job } = body as { job: { id: string; installId: string } };
+        const id = job.installId;
+        const admitted = w.clock.t;
+        expect(p.lookup(id)).toMatchObject({
+          created_by: actorKey,
+          signup_id: job.id,
+          run_id: interactive ? "1234" : "1234-1",
+          generation: 1,
+        });
+        expect(headers["oa-fixture-expires-at"]).toBe(
+          String(admitted + (interactive ? DAY : RUN_MS)),
+        );
+        await runCreate(w.ctx, event(job.id), stepRunner(w.clock).step);
+        expect(w.status(id)?.state).toBe("active");
+        let end = admitted + (interactive ? DAY : RUN_MS);
+        if (scenario === "finished") {
+          end = w.clock.t + 1000;
+          await releaseRun(caller, end);
+          expect(p.lookup(id)?.lease_id).toBe("released-" + job.id);
+        }
+        expect(await p.tick(end - w.clock.t - 1)).toEqual([]);
+        const close = await p.phase(1, id, "delete");
+        const serialized = JSON.stringify(w.job(close));
+        expect(serialized).not.toContain(actorKey);
+        await p.execute(close);
+        // Missing every tick for another day must not lose the due purge.
+        await p.execute(await p.phase(DAY, id, "purge"));
+        p.deleted(id);
+        expect(await p.tick(DAY)).toEqual([]);
+        expect(() =>
+          w.db
+            .prepare(
+              "UPDATE staging_fixtures SET lease_id='resurrect' WHERE install_id=?",
+            )
+            .run(id),
+        ).toThrow();
+        expect(() =>
+          w.db
+            .prepare(`INSERT INTO staging_fixture_leases
+        (lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES ('new',?,1,'1234','run',1,?)`)
+            .run(id, w.clock.t + DAY),
+        ).toThrow();
+        if (interactive) {
+          expect(await slugState(caller.env, slug)).toBe("cooling");
+          w.clock.t += SLUG_REUSE_COOLDOWN_MS;
+          // The fake provisioning token lasts 20 days, less than the cooldown.
+          w.fake.tokenInfo = {
+            ...w.fake.tokenInfo,
+            expires_on: new Date(w.clock.t + 20 * DAY).toISOString(),
+          };
+          const fresh = await createInstall({
+            ...caller,
+            route: "R4",
+            reach: "own",
+            ctx: {} as ExecutionContext,
+            principal: {
+              ...caller.principal,
+              fixtureRun: "4567",
+              actorKey: testInstallActorKey(
+                "1444667242",
+                "4567",
+                "B".repeat(42) + "A",
+              ),
+            },
+            input: { body: { ...request, requestId: crypto.randomUUID() } },
+          });
+          const next = (
+            fresh.body as { job: { id: string; installId: string } }
+          ).job;
+          expect(next.installId).not.toBe(id);
+          expect(p.lookup(next.installId)).toMatchObject({
+            generation: 2,
+            run_id: "4567",
+          });
+          await runCreate(w.ctx, event(next.id), stepRunner(w.clock).step);
+          expect(w.status(next.installId)?.state).toBe("active");
+          const current = p.lookup(next.installId);
+          await renewFixture(
+            w.env.PLATFORM_DB,
+            w.clock.t,
+            id,
+            slug,
+            "workspace",
+          ).run();
+          await runManage(w.ctx, event(close), stepRunner(w.clock).step).catch(
+            () => {},
+          );
+          expect(await p.tick(120000)).toEqual([]);
+          expect(p.lookup(next.installId)).toEqual(current);
+          expect(w.hosts(slug)).toEqual([next.installId, next.installId]);
+          p.deleted(id);
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+  const create = {
+    slug: "rl-n-1234-1",
+    actor: "oidc",
+    actorKey: REDLINE_ACTOR,
+    testHooks: true,
+    email: REDLINE_OWNER,
+    version: V1,
+  } as const;
+  it("retires a dedicated fixture with no CI, revokes credentials and resumes after unmap", async () => {
+    const { installId: id } = await active(create);
+    const revoked = liveToken(id, "fixture-access", "token1");
+    const p = policy(w);
+    expect(await p.tick()).toEqual([]);
+    expect(p.lookup(id)).toMatchObject({
+      purpose: "legacy",
+      expires_at: w.clock.t + LEGACY_MS,
+    });
+    const remove = await p.phase(LEGACY_MS, id, "delete");
+    await p.execute(remove);
+    expect(revoked()).toBe(true);
+    expect(w.status(id)).toMatchObject({
+      state: "deleting",
+      serving_mode: "closed",
+      purge_at: w.clock.t + DISPOSABLE_GRACE_MS,
+    });
+    expect(w.hosts(create.slug)).toEqual(["closed:" + id, "closed:" + id]);
+    expect(await p.tick(DISPOSABLE_GRACE_MS - 1)).toEqual([]);
+    const purge = await p.phase(1, id, "purge");
+    const revoker = w.fake.revoker;
+    w.fake.revoker = () => {};
+    await expect(p.execute(purge)).rejects.toThrow();
+    expect(w.install(id)?.state).toBe("deleting");
+    expect(w.hosts(create.slug)).toEqual([undefined, undefined]);
+    expect(p.lookup(id)?.expiry_verified_at).toBeNull();
+    w.fake.revoker = revoker;
+    const retry = await p.phase(120000, id, "purge");
+    expect(retry).not.toBe(purge);
+    await p.execute(retry);
+    p.deleted(id);
+    expect(w.fake.script(NAMESPACES[ENV], "oa-s-" + id)).toBeFalsy();
+    expect([...w.fake.d1.values()].some((d) => d.name === "oa-s-" + id)).toBe(
+      false,
+    );
+    expect(await p.tick(LEGACY_MS)).toEqual([]);
+  });
+  it.each([
+    "renew",
+    "operator",
+    "migration",
+    "signup",
+    "body",
+    "origin",
+    "prod",
+    "database",
+    "claim",
+  ])(
+    "refuses a stale or forged expiry under the worker's lease (%s)",
+    async (fault) => {
+      const { installId: id } = await active(create);
+      const p = policy(w);
+      await p.tick();
+      const job = await p.phase(LEGACY_MS, id, "delete");
+      const r = stepRunner(w.clock, {
+        onStep: (name) => {
+          if (name !== "close") return;
+          if (fault === "renew")
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET lease_id='new',expires_at=? WHERE install_id=?",
+              )
+              .run(w.clock.t + LEGACY_MS, id);
+          if (fault === "operator")
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+              )
+              .run(id);
+          if (fault === "migration")
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET migration_held=1 WHERE install_id=?",
+              )
+              .run(id);
+          if (fault === "signup")
+            w.db.prepare("UPDATE jobs SET signup_id=NULL WHERE id=?").run(job);
+          if (fault === "body")
+            w.db.prepare("UPDATE jobs SET body_hash='bad' WHERE id=?").run(job);
+          if (fault === "origin")
+            w.ctx.env.STAGING_FIXTURE_ORIGIN = "https://api.open-artifacts.app";
+          if (fault === "prod") w.ctx.env.OA_ENV = "prod";
+          if (fault === "database")
+            w.db.exec(
+              "UPDATE installs SET app_host='canary.open-artifacts.app' WHERE slug='canary'",
+            );
+          if (fault === "claim")
+            w.db.exec(`CREATE TRIGGER IF NOT EXISTS race AFTER UPDATE OF lease ON installs
+          WHEN NEW.lease IS NOT NULL BEGIN UPDATE staging_fixtures SET lease_id='raced' WHERE install_id=NEW.id; END;`);
+        },
+      });
+      const hosts = w.hosts(create.slug);
+      const revoked = liveToken(id, "keep-access", "token2");
+      await expect(runManage(w.ctx, event(job), r.step)).rejects.toThrow();
+      expect(w.status(id)).toMatchObject({
+        state: "active",
+        serving_mode: "serving",
+      });
+      expect(w.hosts(create.slug)).toEqual(hosts);
+      if (fault === "claim") expect(p.lookup(id)?.lease_id).toBe("raced");
+      expect(revoked()).toBe(false);
+      expect(p.lookup(id)?.expiry_started_at).toBeNull();
+    },
+  );
+  it("an authenticated renewal beats a queued job, then the new expiry wins", async () => {
+    const { installId: id } = await active(create);
+    const p = policy(w);
+    await p.tick();
+    const job = await p.phase(LEGACY_MS, id, "delete");
+    await renewFixture(
+      w.env.PLATFORM_DB,
+      w.clock.t,
+      id,
+      create.slug,
+      "workspace",
+    ).run();
+    await expect(p.execute(job)).rejects.toThrow();
+    expect(w.status(id)?.state).toBe("active");
+    await p.execute(await p.phase(LEGACY_MS, id, "delete"));
+    expect(
+      (
+        await renewFixture(
+          w.env.PLATFORM_DB,
+          w.clock.t,
+          id,
+          create.slug,
+          "workspace",
+        ).run()
+      ).meta.changes,
+    ).toBe(0);
+    await p.execute(await p.phase(DISPOSABLE_GRACE_MS, id, "purge"));
+    p.deleted(id);
+  });
+  it("discards a failed create only when no install exists", async () => {
+    const s = seedCreate(w, { ...create, version: "0.30.0" });
+    await runCreate(w.ctx, event(s.jobId), stepRunner(w.clock).step).catch(
+      () => {},
+    );
+    expect(w.status(s.installId)?.state).toBe("failed");
+    const p = policy(w);
+    await p.tick();
+    await p.execute(await p.phase(LEGACY_MS, s.installId, "discard"));
+    p.deleted(s.installId);
+    expect(w.install(s.installId)).toBeFalsy();
+  });
+  it("uses managed purge when a failed create allocated resources", async () => {
+    const s = seedCreate(w, create);
+    w.fake.inject((m, path) => m === "PUT" && /\/scripts\/[^/]+$/.test(path), {
+      status: 500,
+      times: 100,
+    });
+    await expect(
+      runCreate(w.ctx, event(s.jobId), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.install(s.installId)?.state).toBe("creating");
+    const p = policy(w);
+    await p.tick();
+    await p.execute(await p.phase(LEGACY_MS, s.installId, "purge"));
+    p.deleted(s.installId);
+    expect(w.install(s.installId)?.state).toBe("deleted");
+  });
+  it("waits for the confirmed successor and the full ordinary grace for an outgoing role", async () => {
+    const old = await active({ ...create, slug: "rl-a" });
+    const next = seedCreate(w, { ...create, slug: "rl-a-g2", version: V2 });
+    const p = policy(w);
+    for (const [s, g, state] of [
+      [old, 1, "retiring"],
+      [next, 2, "retained"],
+    ] as const)
+      w.db
+        .prepare(`INSERT INTO staging_fixtures
+        (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,
+          lease_id,expires_at,created_at,updated_at,retire_at,replaces_id,verified_version)
+        VALUES ('staging',?,?,?,?, 'create','redline','dedicated',?,'rl-a',?,'old',1,1,1,1,?,?)`)
+        .run(
+          s.installId,
+          s.jobId,
+          g === 1 ? "rl-a" : "rl-a-g2",
+          REDLINE_ACTOR,
+          state,
+          g,
+          g === 1 ? null : old.installId,
+          V2,
+        );
+    await runCreate(w.ctx, event(next.jobId), stepRunner(w.clock).step);
+    expect(await p.tick()).toEqual([]);
+    w.db
+      .prepare(`INSERT INTO staging_fixture_sets(environment,target,published_target,revision,bindings,updated_at)
+      VALUES ('staging',?,?,2,?,1)`)
+      .run(
+        V2,
+        V2,
+        JSON.stringify({
+          "rl-a": {
+            installId: next.installId,
+            generation: 2,
+            slug: "rl-a-g2",
+            topology: "dedicated",
+          },
+        }),
+      );
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_version=NULL WHERE install_id=?",
+      )
+      .run(next.installId);
+    expect(await p.tick(120000)).toEqual([]);
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_version=? WHERE install_id=?",
+      )
+      .run(V2, next.installId);
+    await p.execute(await p.phase(120000, old.installId, "delete"));
+    expect(await p.tick(GRACE_MS - 1)).toEqual([]);
+    await p.execute(await p.phase(1, old.installId, "purge"));
+    p.deleted(old.installId);
+    expect(w.status(next.installId)).toMatchObject({
+      state: "active",
+      serving_mode: "serving",
+    });
+  });
+});
 
 describe("upgrade and rollback (5.4)", () => {
   it("upgrade: on `to`, google kept (brokerEnabled); a replay of every step changes nothing", async () => {

@@ -2,6 +2,12 @@
 // cookie, SPA, sign-in, MCP consent) and api.<app> (bearer: /v1, /mcp,
 // OAuth). It holds no Cloudflare token; the provisioner does (2.5).
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { isInstallId, isPlatformPrincipalId } from "@oa/provision/names";
+import {
+  disposableName,
+  renewFixture,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
+import { STAGING_APP } from "../../scheduler/src/provapi/fixture-registry.js";
 import { handle } from "./app.js";
 import { sweepOAuthClientsAll } from "./auth/oauth/endpoints.js";
 import type { Env } from "./env.js";
@@ -13,6 +19,29 @@ import { authorizeSharing, sweepSharing } from "./routes/sharing.js";
 
 export type { Env } from "./env.js";
 
+// Service binding only. This path is deliberately absent from the tenant
+// LoginGate allowlist and the provisioning API's internet routes.
+const ACTIVITY = "https://login.oa.internal/staging-fixture-activity";
+export async function fixtureUse(req: Request, env: Env) {
+  const id = req.headers.get("x-oa-gate-install") ?? "";
+  const host = req.headers.get("x-oa-fixture-host") ?? "";
+  const slug = host.split(".")[0];
+  if (
+    env.OA_ENV !== "staging" ||
+    env.APP_DOMAIN !== STAGING_APP ||
+    req.url !== ACTIVITY ||
+    req.method !== "POST" ||
+    req.body !== null ||
+    !isInstallId(id) ||
+    isPlatformPrincipalId(id) ||
+    !disposableName(slug) ||
+    host !== slug + "." + STAGING_APP
+  )
+    return new Response(null, { status: 404 });
+  await renewFixture(env.PLATFORM_DB, Date.now(), id, slug, "workspace").run();
+  return new Response(null, { status: 204 });
+}
+
 /**
  * An instance's only way to change its own login domains (#2520): dispatch's
  * LoginGate holds a service binding to this entrypoint, never to the default
@@ -20,6 +49,7 @@ export type { Env } from "./env.js";
  */
 export class LoginChangeGate extends WorkerEntrypoint<Env> {
   override fetch(req: Request): Promise<Response> {
+    if (req.url === ACTIVITY) return fixtureUse(req, this.env);
     if (new URL(req.url).pathname.startsWith("/xshare/"))
       return authorizeSharing(req, this.env);
     // The opt-out list (#2652) shares this entrypoint and its gate.

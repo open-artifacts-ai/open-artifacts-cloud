@@ -1,4 +1,6 @@
+import { within } from "./env.js";
 import { reconcileFixtures } from "./fixture-roles.js";
+import { EXPIRY_TIMEOUT_MS, expiryPass } from "./staging-fixtures.js";
 // The fleet wake (cloud #264). Leo: "Everything should be event-based, push,
 // never PULL (no waits, sleeps, polls)". Two kinds of message reach
 // oa-<p>-fleet-wake, and this Worker is its only consumer:
@@ -104,8 +106,37 @@ export async function fleetWake(
   o: WakeOptions = {},
 ): Promise<WakeOutcome> {
   const wakes: Message<unknown>[] = [];
+  let expiry: Promise<unknown> | undefined;
   for (const message of batch.messages) {
     const body = message.body;
+    if (
+      body &&
+      typeof body === "object" &&
+      "kind" in body &&
+      body.kind === "staging_install_ttl"
+    ) {
+      if (
+        env.OA_ENV !== "staging" ||
+        batch.queue !== "oa-s-fleet-wake" ||
+        Object.keys(body).length !== 1
+      ) {
+        message.ack();
+        continue;
+      }
+      // One wake per batch. The scheduler re-reads both the heartbeat and
+      // the policy under its normal pass lease. No caller supplies a clock.
+      try {
+        expiry ??= within(
+          expiryPass(env, now, { ifMissed: true }),
+          EXPIRY_TIMEOUT_MS,
+        );
+        await expiry;
+        message.ack();
+      } catch {
+        message.retry({ delaySeconds: wakeBackoffS(message.attempts) });
+      }
+      continue;
+    }
     if (
       !body ||
       typeof body !== "object" ||

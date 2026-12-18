@@ -48,6 +48,7 @@ import {
 import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
 import { sharingHome, stores } from "./routes/sharing-home.js";
 import { fixtureRoute } from "./routes/staging-fixtures.js";
+import { monitorExpiry } from "./routes/staging-install-ttl.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
@@ -134,6 +135,8 @@ async function route(
   // Protocol routes: method, path and host from PROTOCOL_ROUTES (9A.3.1).
   // Their own checks (the consent POST's Sec-Fetch-Site, 4.5) replace Origin.
   const path = url.pathname;
+  if (path === "/v1/staging-install-ttl")
+    return guard(() => monitorExpiry(req, env));
   if (path === "/v1/staging-fixtures") {
     if (
       env.OA_ENV !== "staging" ||
@@ -156,7 +159,11 @@ async function route(
           principal: p,
           surface: {
             kind: "http",
-            client: { ip: clientIp(req), host: url.hostname },
+            client: {
+              ip: clientIp(req),
+              host: url.hostname,
+              origin: url.origin,
+            },
           },
         },
         await readJsonBody(req),
@@ -330,6 +337,7 @@ async function apiRoute(
         client: {
           ip: clientIp(req),
           host: url.hostname,
+          origin: url.origin,
           inviteCode: req.headers.get("x-oa-invite-code") || undefined,
         },
       },

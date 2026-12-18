@@ -1043,6 +1043,14 @@ case "$target" in
         { echo "prod provisioning commits SIGNUPS_ENABLED=test-users (staging only); refusing" >&2; exit 1; }
     fi
     signups_committed provisioning
+    # The monitor only wakes the staging scheduler. Old tags declare no wake.
+    ttl_binding=""
+    producers="$(committed provisioning producers | jq -r 'join(",")')" || exit 1
+    case "$env:$producers" in
+      "$env:SIGNUPS oa-$P-signups") ;;
+      "staging:SIGNUPS oa-s-signups,STAGING_TTL_WAKE oa-s-fleet-wake") ttl_binding=STAGING_TTL_WAKE ;;
+      *) echo "Unexpected provisioning queues on $env" >&2; exit 1 ;;
+    esac
     # The Worker and what it depends on, the admin SPA among them (@oa/admin
     # is a devDependency). Its vite build writes apps/provisioning/dist-assets
     # (ASSETS) itself, nothing is copied, and the wrapper refuses a deploy
@@ -1176,6 +1184,9 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | "\(.service) \(.entrypoint)"' "oa-$P-provisioner ProvisionerRpc" "PROVISIONER"
     expect "$S" '.result.bindings[] | select(.name == "AUTH_BROKER") | .service' "oa-$P-auth-broker" "AUTH_BROKER"
     expect "$S" '.result.bindings[] | select(.name == "SIGNUPS") | .queue_name' "oa-$P-signups" "SIGNUPS"
+    if [ -n "$ttl_binding" ]; then
+      expect "$S" '.result.bindings[] | select(.name == "STAGING_TTL_WAKE") | "\(.type) \(.queue_name)"' "queue oa-s-fleet-wake" "STAGING_TTL_WAKE"
+    fi
     expect "$S" '.result.bindings[] | select(.name == "ASSETS") | .type' assets "ASSETS"
     welcome_bound "$S"
     for wf in "PROVISION_INSTALL oa-$P-provision-install ProvisionInstall" "MANAGE_INSTALL oa-$P-manage-install ManageInstall"; do
@@ -1202,7 +1213,7 @@ case "$target" in
       expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-s-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
     shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
-    names_are "$S" "$(jq -r --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
+    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }

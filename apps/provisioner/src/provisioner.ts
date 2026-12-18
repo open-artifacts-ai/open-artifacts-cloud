@@ -30,6 +30,8 @@ export interface ProvisionerEnv {
   ACCOUNT_ID: string;
   /** "staging" or "prod"; anything else is a terminal internal error. */
   OA_ENV: string;
+  /** Independent staging-only origin pin for the expiry workflow. */
+  STAGING_FIXTURE_ORIGIN?: string;
   /** Staging only (#1299 part 6): comma list of exact install slugs that get `bus`. Absent in prod. */
   STAGING_BUS_SLUGS?: string;
   /** Staging only (open-artifacts#2325): "1" gives every install `bus`; anything else is off. Absent in prod. */

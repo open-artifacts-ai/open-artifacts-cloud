@@ -11,22 +11,16 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { purgeSmokePeople } from "../smoke/purge-people.ts";
 import { InfraError } from "../src/fetch-timeout.ts";
-import type { Run } from "../src/provisioning.ts";
 import {
   checkFreshIdentity,
   cookieProblems,
-  FRESH_FILE,
   freshEmail,
   googleProblems,
   healthProblems,
   heldOtp,
   hookSession,
   OTP_HOLD_MS,
-  PURGE_DONE,
-  PURGE_LOG,
   parseSetCookie,
-  purgeFresh,
-  purgeWait,
   QUICK_MAX,
   refusalProblem,
   req,
@@ -35,13 +29,7 @@ import {
   SMOKE_ADDED,
   SMOKE_CASES,
   SMOKE_ROWS,
-  SWEEP_DONE,
   smokePeoplePrefix,
-  spawnPurge,
-  spawnSweep,
-  staleFresh,
-  sweepFresh,
-  sweepWait,
   VERSIONS_HOLD_MS,
   versionsIndexed,
   versionsWaitSupported,
@@ -536,203 +524,11 @@ describe("req", () => {
   });
 });
 
-describe("the background purge", () => {
-  it("starts nothing when no fresh install was recorded", () => {
-    const go = vi.fn();
-    expect(spawnPurge(tmp(), "/x/smoke.ts", go as never)).toBe(false);
-    expect(go).not.toHaveBeenCalled();
-  });
-
-  it("starts a detached purge and does not wait for it", () => {
-    const d = tmp();
-    writeFileSync(join(d, FRESH_FILE), '{"slug":"rl-n-1-1"}');
-    const unref = vi.fn();
-    const go = vi.fn(() => ({ unref }));
-    expect(spawnPurge(d, "/x/smoke.ts", go as never)).toBe(true);
-    const [, args, opts] = go.mock.calls[0] as unknown as [
-      string,
-      string[],
-      { detached: boolean },
-    ];
-    expect(args.slice(-2)).toEqual(["/x/smoke.ts", "purge"]);
-    expect(opts.detached).toBe(true);
-    expect(unref).toHaveBeenCalled();
-  });
-
-  it("purges only an rl-n slug, and writes its done file either way", async () => {
-    const d = tmp();
-    const out: string[] = [];
-    // No live row for the slug: removeInstall has nothing to do.
-    const run = {
-      v1: vi.fn(async () => ({ status: 200, json: { items: [] } })),
-    } as unknown as Run;
-    writeFileSync(join(d, FRESH_FILE), '{"slug":"rl-n-9-1"}');
-    expect(await purgeFresh(run, d, (s) => out.push(s))).toBe(true);
-    expect(readFileSync(join(d, PURGE_DONE), "utf8")).toBe("ok\n");
-    writeFileSync(join(d, FRESH_FILE), '{"slug":"rl-a"}');
-    expect(await purgeFresh(run, d, (s) => out.push(s))).toBe(false);
-    expect(readFileSync(join(d, PURGE_DONE), "utf8")).toBe("failed\n");
-    expect(out.join("")).toContain("purge failed: no fresh slug recorded");
-  });
-
-  it("the report reads once and waits for nothing: the log so far, without workflow commands", async () => {
-    const d = tmp();
-    const out: string[] = [];
-    expect(await purgeWait(d, { write: (s) => out.push(s) })).toBe(true);
-    writeFileSync(join(d, FRESH_FILE), '{"slug":"rl-n-9-1"}');
-    writeFileSync(join(d, PURGE_LOG), "::add-mask::x\nrl-n-9-1: deleted\n");
-    expect(await purgeWait(d, { write: (s) => out.push(s) })).toBe(false);
-    expect(out.join("")).toContain("has not ended");
-    expect(out.join("")).not.toContain("add-mask");
-    writeFileSync(join(d, PURGE_DONE), "ok\n");
-    expect(await purgeWait(d, { write: (s) => out.push(s) })).toBe(true);
-    expect(out.join("")).toContain("rl-n-9-1: deleted");
-  });
-});
-
-describe("the sweep of leftover fresh installs", () => {
-  const NOW = Date.parse("2026-11-26T12:00:00Z");
-  const H = 60 * 60_000;
-  const item = (slug: string, agoMs: number, state = "active") => ({
-    slug,
-    state,
-    createdAt: NOW - agoMs,
-  });
-  /** A fake Run: R2 pages, then whatever removeInstall asks (no live row: a no-op). */
-  const fakeRun = (
-    pages: unknown[][],
-    api = "https://api.open-artifacts-staging.app",
-  ) => {
-    const seen: string[] = [];
-    let page = 0;
-    const run = {
-      c: { api },
-      v1: vi.fn(async (path: string) => {
-        seen.push(path);
-        if (
-          path === "/installs?q=rl-n-" ||
-          path.startsWith("/installs?q=rl-n-&")
-        ) {
-          const items = pages[page] ?? [];
-          page++;
-          return {
-            status: 200,
-            json: {
-              items,
-              nextCursor: page < pages.length ? `c${page}` : null,
-            },
-          };
-        }
-        // removeInstall's own list by slug: nothing live, so it is done.
-        return { status: 200, json: { items: [] } };
-      }),
-    } as unknown as Run;
-    return { run, seen };
-  };
-
-  it("lists rl-n-* older than 2 h, not deleted, across pages; never a young one or another slug", async () => {
-    const { run, seen } = fakeRun([
-      [item("rl-n-1-1", 3 * H), item("rl-n-2-1", H), item("rl-p-3-1", 5 * H)],
-      [
-        item("rl-n-4-1", 26 * H, "deleted"),
-        item("rl-n-5-1", 2 * H + 1),
-        item("rl-a", 9 * H),
-      ],
-    ]);
-    expect(await staleFresh(run, NOW)).toEqual(["rl-n-1-1", "rl-n-5-1"]);
-    expect(seen).toEqual(["/installs?q=rl-n-", "/installs?q=rl-n-&cursor=c1"]);
-  });
-
-  it("reads every page to the end: a leftover on page 25 is found", async () => {
-    const pages: unknown[][] = Array.from({ length: 25 }, (_, i) =>
-      i === 24 ? [item("rl-n-late-1", 3 * H)] : [item(`rl-n-young-${i}`, H)],
+it("leaves lost responses to the scheduler and never removes by name or age", () => {
+  for (const f of ["src/smoke.ts", "scripts/smoke.ts"])
+    expect(readFileSync(join(pkg, f), "utf8")).not.toMatch(
+      /staleFresh|removeInstall|spawnPurge|sweepFresh|sweep-start/,
     );
-    const { run, seen } = fakeRun(pages);
-    expect(await staleFresh(run, NOW)).toEqual(["rl-n-late-1"]);
-    expect(seen).toHaveLength(25);
-  });
-
-  it("a page that can't be read, has no items, or repeats a cursor fails loudly, never a partial list", async () => {
-    let n = 0;
-    const failing = {
-      c: { api: "https://api.open-artifacts-staging.app" },
-      v1: vi.fn(async () =>
-        n++ < 21
-          ? { status: 200, json: { items: [], nextCursor: `c${n}` } }
-          : { status: 503, json: {} },
-      ),
-    } as unknown as Run;
-    await expect(staleFresh(failing, NOW)).rejects.toThrow(/sweep R2: 503/);
-    const noItems = {
-      c: { api: "https://api.open-artifacts-staging.app" },
-      v1: vi.fn(async () => ({ status: 200, json: { nextCursor: null } })),
-    } as unknown as Run;
-    await expect(staleFresh(noItems, NOW)).rejects.toThrow(/has no items/);
-    const loop = {
-      c: { api: "https://api.open-artifacts-staging.app" },
-      v1: vi.fn(async () => ({
-        status: 200,
-        json: { items: [], nextCursor: "same" },
-      })),
-    } as unknown as Run;
-    await expect(staleFresh(loop, NOW)).rejects.toThrow(/repeats a cursor/);
-  });
-
-  it("reads a createdAt in seconds as seconds, never as 1970", async () => {
-    const { run } = fakeRun([
-      [
-        {
-          slug: "rl-n-1-1",
-          state: "active",
-          createdAt: Math.floor((NOW - H) / 1000),
-        },
-      ],
-    ]);
-    expect(await staleFresh(run, NOW)).toEqual([]);
-  });
-
-  it("runs on staging only", async () => {
-    const { run } = fakeRun([[]], "https://api.open-artifacts.app");
-    await expect(staleFresh(run, NOW)).rejects.toThrow(/staging only/);
-  });
-
-  it("removes each leftover with the purge's own mechanism and writes its done file", async () => {
-    const d = tmp();
-    const out: string[] = [];
-    const { run, seen } = fakeRun([[item("rl-n-1-1", 3 * H)]]);
-    expect(await sweepFresh(run, d, NOW, (s) => out.push(s))).toBe(true);
-    expect(seen).toContain("/installs?q=rl-n-1-1");
-    expect(readFileSync(join(d, SWEEP_DONE), "utf8")).toBe("ok\n");
-    expect(out.join("")).toContain("rl-n-1-1: deleted and purged");
-  });
-
-  it("a failed list still writes the done file, as failed", async () => {
-    const d = tmp();
-    const run = {
-      c: { api: "https://api.open-artifacts-staging.app" },
-      v1: vi.fn(async () => ({ status: 503, json: {} })),
-    } as unknown as Run;
-    expect(await sweepFresh(run, d, NOW, () => {})).toBe(false);
-    expect(readFileSync(join(d, SWEEP_DONE), "utf8")).toBe("failed\n");
-  });
-
-  it("starts detached, and its wait is a no-op when no sweep started", async () => {
-    const d = tmp();
-    expect(await sweepWait(d, { write: () => {} })).toBe(true);
-    const unref = vi.fn();
-    const go = vi.fn(() => ({ unref }));
-    spawnSweep(d, "/x/smoke.ts", go as never);
-    const [, args, opts] = go.mock.calls[0] as unknown as [
-      string,
-      string[],
-      { detached: boolean },
-    ];
-    expect(args.slice(-2)).toEqual(["/x/smoke.ts", "sweep"]);
-    expect(opts.detached).toBe(true);
-    expect(unref).toHaveBeenCalled();
-    writeFileSync(join(d, SWEEP_DONE), "ok\n");
-    expect(await sweepWait(d, { write: () => {} })).toBe(true);
-  });
 });
 
 describe("parseTargets for the smoke (rl-a only)", () => {

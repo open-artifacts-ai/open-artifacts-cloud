@@ -51,6 +51,7 @@
         "ACCOUNT_ID": "{{ACCOUNT_ID_STAGING}}",
         // The Workflow's env: it refuses any other value.
         "OA_ENV": "staging",
+        "STAGING_FIXTURE_ORIGIN": "https://api.open-artifacts-staging.app",
         // #1299 part 6: installs (exact slugs) that get the bus feature. Staging only.
         // rl-busa, rl-busb: the hosted bus red-line pair (cloud #202).
         "STAGING_BUS_SLUGS": "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb",

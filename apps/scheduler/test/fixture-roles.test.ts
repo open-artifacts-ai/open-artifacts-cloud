@@ -442,7 +442,7 @@ describe("rehearsed staging", () => {
       "provenRun",
     );
     await rows(
-      "UPDATE staging_fixtures SET role_state='retired' WHERE install_id=?",
+      "UPDATE staging_fixtures SET role_state='retired',expiry_verified_at=1 WHERE install_id=?",
       old,
     );
     expect(await selectSet(db, run, now + 3, "prepare")).toMatchObject({

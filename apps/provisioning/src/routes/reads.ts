@@ -47,6 +47,7 @@ import {
 } from "../services/cache.js";
 import { ipKeyOf } from "../services/counters.js";
 import { holdJob } from "../services/job-wait.js";
+import { fixtureActivity } from "../services/jobs.js";
 import { redactAuditEntry } from "../services/pii.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
@@ -189,7 +190,10 @@ const seesEmail = (p: Principal, row: StatusRow) =>
 export async function getInstall(a: HandlerArgs): Promise<RouteResult> {
   const { id } = a.input.params as { id: string };
   const row = await loadInReach(a.env, id, a.principal, a.reach);
-  return ok(await detailOf(a.env, row, seesEmail(a.principal, row)));
+  const detail = await detailOf(a.env, row, seesEmail(a.principal, row));
+  for (const statement of fixtureActivity(a, id, row.slug))
+    await statement.run();
+  return ok(detail);
 }
 
 /** R14: the install's jobs newest first; `sealed` is only ever on R15. */

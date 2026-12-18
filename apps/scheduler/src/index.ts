@@ -45,6 +45,11 @@ import {
 import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
+import {
+  ENABLED,
+  FIXTURE_ACTOR,
+  STAGING_APP,
+} from "./provapi/fixture-registry.js";
 import { type ProvapiEnv, provapiTick, writeTick } from "./provapi/index.js";
 import { fleetWake } from "./provapi/wake.js";
 import { emailQuota, type QuotaEnv, type QuotaOutcome } from "./quota.js";
@@ -106,6 +111,7 @@ export interface Env
     ProvapiEnv,
     Partial<BillingGateEnv>,
     Partial<LoginGateEnv> {
+  AUTH_BROKER_ORIGIN: string;
   DISPATCHER: DispatchNamespace;
   TENANT_CONFIG?: TenantLookup;
   SHARED_TASKS?: DoTransfer & {
@@ -121,7 +127,7 @@ export interface Env
     ): Promise<void>;
     verifySnapshot?(id: string): Promise<import("@oa/provision").Verification>;
     version(): Promise<string>;
-    cutSessions(id: string): Promise<void>;
+    cutSessions(id: string, expireFixture?: boolean): Promise<void>;
     purge(id: string): Promise<boolean>;
     revokeAbandonedSelftestTokens?(
       id: string,
@@ -958,9 +964,24 @@ export class SharedControl extends WorkerEntrypoint<Env> {
       throw new Error("Workspace not deleting");
     return tasks(this.env).purge(id);
   }
-  async cutSessions(id: string) {
+  async cutSessions(id: string, expireFixture = false) {
     if (!workspaceId(id)) throw new Error("Invalid workspace");
-    await tasks(this.env).cutSessions(id);
+    if (
+      expireFixture &&
+      (this.env.OA_ENV !== "staging" ||
+        this.env.AUTH_BROKER_ORIGIN !== `https://auth.${STAGING_APP}` ||
+        !(await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM staging_fixtures f
+        JOIN jobs j ON j.install_id=f.install_id
+        WHERE f.install_id=? AND f.environment='staging' AND f.topology='shared' AND f.operator_hold=0
+          AND f.expiry_started_at IS NOT NULL AND f.role_state IN ('disposable','retiring') AND f.migration_held=0
+          AND j.kind='delete' AND j.status='running' AND j.actor_kind='system'
+          AND j.actor_key='${FIXTURE_ACTOR}' AND j.signup_id IS f.signup_id AND ${ENABLED}`)
+          .bind(id)
+          .first()))
+    )
+      throw new Error("Invalid fixture close");
+    if (expireFixture) await tasks(this.env).cutSessions(id, true);
+    else await tasks(this.env).cutSessions(id);
   }
   async revokeAbandonedSelftestTokens(
     id: string,

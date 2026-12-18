@@ -71,7 +71,8 @@ i.vars AS install_vars, s.vars AS signup_vars, cj.actor_key AS creator_actor_key
 FROM install_status st
 LEFT JOIN installs i ON i.id = st.install_id
 LEFT JOIN signups s ON s.signup_id = st.signup_id
-LEFT JOIN jobs cj ON cj.id = st.signup_id`;
+LEFT JOIN jobs cj ON cj.id = st.signup_id AND cj.kind='create'
+  AND cj.workflow='provision_install' AND cj.signup_id=st.signup_id AND cj.install_id=st.install_id`;
 
 /**
  * Reach "own" (authz.ts): O and the staging test admin (#1053) their `rl-`

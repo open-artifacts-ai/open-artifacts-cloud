@@ -944,3 +944,69 @@ describe("shared and dedicated routing", () => {
     },
   );
 });
+
+describe("staging fixture activity", () => {
+  const host = "t-work.open-artifacts-staging.app";
+  it.each([
+    ["GET", "/api/v1/me", 200, "session", true],
+    ["GET", "/api/v1/artifacts", 200, "bearer", true],
+    ["POST", "/__test/session", 200, "bearer", true],
+    ["GET", "/api/v1/me", 401, "bearer", false],
+    ["GET", "/api/v1/me", 200, "other", false],
+    ["GET", "/api/v1/health", 200, "bearer", false],
+    ["GET", "/api/v1/notifications", 200, "session", false],
+    ["POST", "/__test/session", 200, "session", false],
+    ["GET", "/api/v1/me", 200, "prod", false],
+  ] as const)(
+    "selects only authenticated test use (%s %s %s %s)",
+    async (method, path, status, auth, accepted) => {
+      const { env } = fakes(
+        { [host]: A },
+        { fetch: async () => Response.json({ ok: true }, { status }) },
+      );
+      if (auth === "prod") env.OA_ENV = "prod";
+      env.AUTH_BROKER_ORIGIN = "https://auth.open-artifacts-staging.app";
+      const calls: Request[] = [];
+      env.LOGIN = {
+        fetch: async (r: Request) => {
+          if (new URL(r.url).pathname !== "/xshare/v1/home-capability")
+            calls.push(r);
+          return new Response(null, { status: 204 });
+        },
+      } as unknown as Env["LOGIN"];
+      const bg: Promise<unknown>[] = [];
+      const headers = {
+        "x-oa-gate-install": B,
+        "x-oa-fixture-host": "other",
+        ...(auth === "session"
+          ? { cookie: "__Host-oa_session=private" }
+          : auth === "other"
+            ? { cookie: "unused=private" }
+            : { authorization: "Bearer private" }),
+      };
+      const req = new Request("https://" + host + path + "?private=1", {
+        method,
+        headers,
+      });
+      const result = await dispatch.fetch(req as In, env, {
+        ...ctx,
+        waitUntil: (p) => {
+          bg.push(p);
+        },
+      });
+      await Promise.all(bg);
+      expect(result.status).toBe(status);
+      expect(calls).toHaveLength(accepted ? 1 : 0);
+      if (accepted) {
+        expect(calls[0].url).toBe(
+          "https://login.oa.internal/staging-fixture-activity",
+        );
+        expect(calls[0].body).toBeNull();
+        expect(Object.fromEntries(calls[0].headers)).toEqual({
+          "x-oa-gate-install": A,
+          "x-oa-fixture-host": host,
+        });
+      }
+    },
+  );
+});

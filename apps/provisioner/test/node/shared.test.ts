@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  DISPOSABLE_GRACE_MS,
+  FIXTURE_OWNER,
+  LEGACY_MS,
+} from "../../../scheduler/src/provapi/fixture-expiry.js";
 import type { ConsumerEnv } from "../../src/consumer.js";
 import { runManage } from "../../src/manage.js";
 import { refreshShared } from "../../src/shared.js";
@@ -8,6 +13,7 @@ import {
   workspace,
 } from "../../src/tenant-config.js";
 import { runCreate, startShared } from "../../src/workflow.js";
+import { policy } from "./expiry.js";
 import {
   type CreateSeed,
   EMAIL,
@@ -147,6 +153,42 @@ async function setup() {
 }
 
 describe("shared installs", () => {
+  it("staging fixture expiry drains only the proven workspace and resumes a partial erasure", async () => {
+    const { w, active, control, config } = await setup();
+    const id = await active("mt-test-drop", {
+      actorKey: "admin:tests@example.com",
+      email: FIXTURE_OWNER,
+    });
+    const neighbor = await active("mt-test-neighbor", {
+      actorKey: "admin:tests@example.com",
+    });
+    const before = await config(neighbor);
+    const hosts = w.hosts("mt-test-neighbor");
+    const p = policy(w);
+    const calls = w.fake.writes().length;
+    await p.tick();
+    expect(p.lookup(neighbor)).toBeFalsy();
+    await p.execute(await p.phase(LEGACY_MS, id, "delete"));
+    expect(control.cutSessions).toHaveBeenCalledWith(id, true);
+    expect(w.status(id)).toMatchObject({
+      serving_mode: "closed",
+      state: "deleting",
+    });
+    control.purge.mockResolvedValueOnce(false);
+    await p.execute(await p.phase(DISPOSABLE_GRACE_MS, id, "purge"));
+    p.deleted(id);
+    expect(control.purge.mock.calls).toEqual([[id], [id]]);
+    expect(
+      w.get("SELECT 1 FROM shared_workspaces WHERE install_id=?", id),
+    ).toBeFalsy();
+    expect(w.hosts("mt-test-drop")).toEqual([undefined, undefined]);
+    expect(w.get("SELECT slug FROM installs WHERE id=?", id)).toMatchObject({
+      slug: "mt-test-drop",
+    });
+    expect(w.hosts("mt-test-neighbor")).toEqual(hosts);
+    expect(await config(neighbor)).toEqual(before);
+    expect(w.fake.writes().length).toBe(calls);
+  });
   it.each(["prod", "staging"])(
     "separates %s ciphertext even with the same root and a warm cache",
     async (target) => {

@@ -1,0 +1,26 @@
+# Lost runners cannot delay cleanup. Only the staging scheduler creates jobs.
+name: staging-install-ttl
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: redline-staging
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Check the last successful pass and preview the staging policy
+        run: node --experimental-strip-types --no-warnings scripts/ops/staging-install-ttl.ts

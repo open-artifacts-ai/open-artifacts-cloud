@@ -498,6 +498,15 @@ export const provisioningBindings = (
     entrypoint: "BillingOperatorRpc",
   },
   { type: "queue", name: "SIGNUPS", queue_name: `oa-${p}-signups` },
+  ...(env === "staging"
+    ? [
+        {
+          type: "queue",
+          name: "STAGING_TTL_WAKE",
+          queue_name: "oa-s-fleet-wake",
+        },
+      ]
+    : []),
   { type: "assets", name: "ASSETS" },
   // cloud #264: R15's held read waits on the provisioner's JobWait.
   {

@@ -7,9 +7,11 @@
 import type { NonRetryableError } from "cloudflare:workflows";
 import {
   type Env as DeployEnv,
+  leaseJobPart,
   OwnerVarsRefusal,
   ownerVars,
 } from "@oa/provision";
+import * as contract from "@oa/provisioning-contract";
 import {
   canTransition,
   type InstallState,
@@ -23,9 +25,33 @@ import {
   testInstallOwns,
   testMemberOwns,
 } from "@oa/provisioning-contract";
+import {
+  DISPOSABLE_GRACE_MS,
+  DUE,
+  EXPIRY_COLUMNS,
+  EXPIRY_FROM,
+  type ExpiryRow,
+  expiryArgs,
+  expiryClaim,
+  expiryHash,
+  expiryParams,
+  expiryRequest,
+  FAILED,
+  GUARDED_PHASE,
+  LEGACY_MS,
+  retryAllowed,
+  STAGING_ORIGIN,
+  TEST_ADMIN,
+  validExpiry,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  ENABLED,
+  FIXTURE_ACTOR,
+} from "../../scheduler/src/provapi/fixture-registry.js";
 import { StepRefusal } from "./errors.js";
-import { transient } from "./provisioner.js";
+import { jobHolder, transient } from "./provisioner.js";
 import { auditStatement, type JobRow, type StepCtx } from "./steps.js";
+import type { CreateCtx } from "./workflow.js";
 
 /**
  * A failed recheck: terminal, its message exactly invalid_state's fixed
@@ -33,6 +59,158 @@ import { auditStatement, type JobRow, type StepCtx } from "./steps.js";
  */
 export const refused = (why: string): NonRetryableError =>
   new StepRefusal("invalid_state", why);
+
+// Keep this path separate from checkKind, canTransition and OIDC ownership.
+// The pinned release before PR 03 has no schema export yet. Its adapter is
+// the same default-deny SQL predicate as admission. When the contract lands
+// on the public pin its decision is mandatory as well. Pre-signup hosted-ops
+// generations have no signup to present; never make one up for them.
+function authorizeExpiry(f: ExpiryRow, now: number) {
+  if (!validExpiry(f) || f.expires_at > now)
+    throw refused("invalid staging expiry registration");
+  const graceMs =
+    f.role_state === "disposable" ? DISPOSABLE_GRACE_MS : LEGACY_MS;
+  const failed = f.create_status === "failed";
+  const allocated = f.install_state !== null;
+  const state =
+    failed &&
+    (f.install_state === "creating" ||
+      (f.install_state === "deleting" &&
+        f.expiry_started_at !== null &&
+        f.deleted_at === null))
+      ? "failed"
+      : f.state;
+  const allowed = failed
+    ? state === "failed" && f.phase === (allocated ? "purge" : "discard")
+    : allocated &&
+      ((f.phase === "delete" && state === "active") ||
+        (f.phase === "purge" &&
+          state === "deleting" &&
+          f.deleted_at !== null &&
+          f.deleted_at >= f.expires_at &&
+          f.purge_at !== null &&
+          f.purge_at >= f.deleted_at + graceMs &&
+          f.purge_at <= now));
+  if (!allowed) throw refused("invalid staging expiry transition");
+  const authorize = Reflect.get(contract, "authorizeStagingFixtureJob");
+  if (f.signup_id !== null && authorize !== undefined) {
+    const claim = expiryClaim(f);
+    const decision = authorize(claim, {
+      actor: { kind: "system", key: FIXTURE_ACTOR },
+      environment: "staging",
+      databaseEnvironment: "staging",
+      originEnvironment: "staging",
+      now,
+      registration: claim.lease,
+      create: {
+        environment: "staging",
+        kind: "create",
+        id: f.signup_id,
+        installId: f.install_id,
+        actorKind: f.created_by === TEST_ADMIN ? "test-admin" : f.actor_kind,
+        actorKey: f.created_by,
+        status: f.create_status,
+        testOwned: true,
+      },
+      install: {
+        ...claim.lease,
+        state,
+        allocated,
+        version: f.version,
+        closedAt: f.deleted_at,
+        purgeAt: f.purge_at,
+      },
+      allowlisted: true,
+      idle: true,
+      otherLiveJob: false,
+      operatorHold: false,
+      migrationHeld: false,
+    });
+    if (
+      !decision?.ok ||
+      decision.kind !== f.phase ||
+      (f.phase === "delete" && decision.graceMs !== graceMs)
+    )
+      throw refused("staging fixture contract refused transition");
+  }
+  return graceMs;
+}
+
+// A job may refer only to its own install's *current* lease. An unleased
+// inspection is advisory. The conditional UPDATE below is the winner of
+// the race with a signed renewal. For shared and unallocated installs the
+// unique live job and the registry CAS are the lease. For WFP we also
+// compare the full random lease token under each platform claim.
+export async function checkExpiry(
+  ctx: CreateCtx,
+  jobId: string,
+  installId: string,
+  kind: string,
+  claim?: { lease?: string; verified?: boolean },
+) {
+  const { env } = ctx;
+  if (
+    env.OA_ENV !== "staging" ||
+    env.STAGING_FIXTURE_ORIGIN !== STAGING_ORIGIN ||
+    !["delete", "purge", "discard"].includes(kind)
+  )
+    throw refused("invalid staging fixture environment or job");
+  const now = ctx.io.now();
+  const lease = claim?.lease ?? null;
+  if (lease !== null && !lease.startsWith(leaseJobPart(jobHolder(jobId))))
+    throw refused("foreign provisioner lease");
+  const db = env.PLATFORM_DB;
+  const release = `json_extract(CASE WHEN json_valid(j.args) THEN j.args END,'$.release')`;
+  const owned = (
+    jobParam: string,
+    leaseParam: string,
+  ) => `j.id=${jobParam} AND j.install_id=?2 AND j.kind=?3 AND j.signup_id IS f.signup_id
+    AND j.workflow='manage_install' AND j.status='running' AND j.parent_job_id IS NULL
+    AND j.actor_kind='system' AND j.actor_key='${FIXTURE_ACTOR}' AND j.actor_label='staging-fixtures'
+    AND j.token_id IS NULL AND j.id=st.active_job_id
+    AND ${retryAllowed("j.kind", release)}
+    AND ((${leaseParam} IS NULL AND coalesce(i.lease_until,0)<=?1)
+      OR (i.lease=${leaseParam} AND i.lease_until>?1 AND i.topology='dedicated'))`;
+  const from = `${EXPIRY_FROM} JOIN jobs j ON j.install_id=f.install_id`;
+  const row = await db
+    .prepare(`SELECT ${EXPIRY_COLUMNS},${FAILED("j.kind")} AS tries,
+    ${release} AS release,j.args,j.request_id,j.body_hash FROM ${from}
+    WHERE ${DUE} AND ${ENABLED} AND ${owned("?4", "?5")}`)
+    .bind(now, installId, kind, jobId, lease)
+    .first<
+      ExpiryRow & { args: string; request_id: string; body_hash: string }
+    >();
+  if (
+    !row ||
+    row.phase !== kind ||
+    row.args !== expiryArgs(row) ||
+    row.request_id !== expiryRequest(row) ||
+    row.body_hash !== (await expiryHash(row))
+  )
+    throw refused("stale staging expiry");
+  const graceMs = authorizeExpiry(row, now);
+  if (claim) {
+    const ok = await db
+      .prepare(`UPDATE staging_fixtures SET
+      expiry_started_at=coalesce(expiry_started_at,?1),updated_at=?1,
+      expiry_cleanup_job=CASE WHEN ?13=1 AND ?3='purge' THEN ?8 ELSE expiry_cleanup_job END
+      WHERE install_id=?2 AND EXISTS (SELECT 1 FROM ${from}
+        WHERE ${GUARDED_PHASE} AND ${owned("?8", "?9")} AND j.args=?10 AND j.request_id=?11 AND j.body_hash=?12)
+      RETURNING install_id`)
+      .bind(
+        ...expiryParams(row, now),
+        jobId,
+        lease,
+        row.args,
+        row.request_id,
+        row.body_hash,
+        claim.verified ? 1 : 0,
+      )
+      .first();
+    if (!ok) throw refused("staging expiry lost its lease");
+  }
+  return { graceMs, failedCreate: row.create_status === "failed" };
+}
 
 /** The install_status view row a recheck reads (0008). */
 export type StatusRow = {

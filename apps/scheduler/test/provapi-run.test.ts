@@ -101,6 +101,7 @@ describe("runDuties", () => {
       "alerts",
       "prune",
       "fixtures",
+      "fixture_expiry",
     ]);
   });
 });

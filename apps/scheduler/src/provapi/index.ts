@@ -29,6 +29,7 @@ import { purgeDue } from "./purge.js";
 import { type Duty, type DutyOutcome, dutyCategory, runDuties } from "./run.js";
 import { signupsDue } from "./signups.js";
 import { soloStartMissingAlert } from "./solo-start.js";
+import { EXPIRY_TIMEOUT_MS, expiryPass } from "./staging-fixtures.js";
 import { type SweepDeps, sweep } from "./sweep.js";
 
 export { SCHEDULER_TICK_KEY } from "@oa/provisioning-contract/state";
@@ -51,6 +52,7 @@ export const DUTY_TIMEOUT_MS = {
   alerts: 25_000,
   prune: 5_000,
   fixtures: 12_000,
+  fixture_expiry: EXPIRY_TIMEOUT_MS,
 } as const satisfies Record<Duty["name"], number>;
 
 /**
@@ -212,8 +214,9 @@ export async function provapiTick(
     { name: "prune", timeoutMs: t.prune, run: () => prune(env, now) },
   ]);
   if (env.OA_ENV !== "staging") return serial;
-  const [outcomes, fixtures] = await Promise.all([
+  const [outcomes, fixtures, expiry] = await Promise.all([
     serial,
+    // Independent budgets. A slow retained-role probe cannot starve expiry.
     runDuties([
       {
         name: "fixtures",
@@ -223,6 +226,15 @@ export async function provapiTick(
         },
       },
     ]),
+    runDuties([
+      {
+        name: "fixture_expiry",
+        timeoutMs: t.fixture_expiry,
+        run: async () => {
+          await expiryPass(env, now, { budgetMs: t.fixture_expiry });
+        },
+      },
+    ]),
   ]);
-  return { ...outcomes, ...fixtures };
+  return { ...outcomes, ...fixtures, ...expiry };
 }

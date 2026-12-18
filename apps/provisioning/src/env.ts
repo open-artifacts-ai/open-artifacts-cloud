@@ -116,6 +116,8 @@ export interface Env {
   OPTOUT_ADD_SPIKE?: string;
   /** Self-serve producer (post-M1). */
   SIGNUPS: Queue;
+  /** Staging monitor can only ask the scheduler to recheck a missed pass. */
+  STAGING_TTL_WAKE?: Pick<Queue<{ kind: "staging_install_ttl" }>, "send">;
   SHARED_NEW_SIGNUPS?: string;
   SHARED_SIGNUPS?: { start(jobId: string): Promise<void> };
   /** The admin SPA (single-page-application, Worker first). */

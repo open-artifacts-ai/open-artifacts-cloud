@@ -30,6 +30,7 @@ import { chargeSelfServeCreate } from "../services/counters.js";
 import {
   accept,
   type Replacement,
+  registerFixture,
   registerReplacement,
   replay,
   writeOf,
@@ -357,6 +358,15 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         "INSERT INTO install_lifecycle (install_id, source, owner_sub, tier, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
       )
       .bind(installId, ss ? "self-serve" : "admin", ownerSub, tier, now),
+    ...(!ss && !replacement
+      ? registerFixture(
+          w,
+          jobId,
+          installId,
+          { slug: body.slug, ownerEmail, testHooks, shared, sendWelcome },
+          now,
+        )
+      : []),
     // One live install per account (7): claim, or reclaim a freed row.
     ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
   ];

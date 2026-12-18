@@ -679,6 +679,8 @@ export type FixtureReceipt = {
   version?: string;
   noDomains?: boolean;
   createdAt?: number;
+  /** Epoch ms at admission. Authenticated use can extend the 24h lease. */
+  initialExpiresAt?: number;
   busRequested?: boolean;
   bus?: FixtureBusInfo;
   mcpConfigs?: string[];
@@ -818,11 +820,13 @@ function markerValue(
 export type PartialCreateLog = {
   installId: string | null;
   repositoryId: string | null;
+  initialExpiresAt?: number;
 };
 
 /** Early markers printed immediately after R4 202, before job waits or R26. */
 export function parsePartialCreateLog(log: string): PartialCreateLog {
   return {
+    ...initialExpiry(log),
     installId: markerValue(log, "id", "i[a-z0-9]{11}"),
     repositoryId: markerValue(log, "repo-id", "[0-9]{1,32}"),
   };
@@ -830,6 +834,7 @@ export function parsePartialCreateLog(log: string): PartialCreateLog {
 
 export type CreateLog = {
   installId: string;
+  initialExpiresAt?: number;
   repositoryId: string;
   slug: string;
   host: string;
@@ -873,7 +878,13 @@ export function parseCreateLog(
     createJob,
     credsJob,
     sealed,
+    ...initialExpiry(log),
   };
+}
+
+function initialExpiry(log: string) {
+  const expiry = markerValue(log, "initial-expiry", "[0-9]{13}");
+  return expiry ? { initialExpiresAt: Number(expiry) } : {};
 }
 
 /** True when a delete run's log confirms the exact install was purged. */
@@ -1935,6 +1946,9 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     receipt = {
       ...receipt,
       installId: partial.installId ?? receipt.installId,
+      ...(partial.initialExpiresAt
+        ? { initialExpiresAt: partial.initialExpiresAt }
+        : {}),
       repositoryId: partial.repositoryId ?? receipt.repositoryId,
     };
     writeReceipt(receiptDir, receipt);
@@ -2078,6 +2092,9 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
       host: got.host,
       version: got.version,
       run: runId,
+      ...(got.initialExpiresAt
+        ? { initialExpiresAt: got.initialExpiresAt }
+        : {}),
       sealedHookKey: got.sealed,
       storageState,
       ...(req.role === "admin" ? { role: req.role } : {}),

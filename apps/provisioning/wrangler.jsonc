@@ -146,6 +146,10 @@
           {
             "binding": "SIGNUPS",
             "queue": "oa-s-signups"
+          },
+          {
+            "binding": "STAGING_TTL_WAKE",
+            "queue": "oa-s-fleet-wake"
           }
         ]
       },

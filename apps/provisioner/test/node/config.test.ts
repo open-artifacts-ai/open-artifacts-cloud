@@ -155,6 +155,7 @@ describe("wrangler.jsonc", () => {
           ? {
               STAGING_BUS_SLUGS: "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb",
               STAGING_BUS_ALL: "1",
+              STAGING_FIXTURE_ORIGIN: "https://api.open-artifacts-staging.app",
             }
           : { PROD_BUS_ALL: "1" }),
         // open-artifacts#1008: born on d1 in staging and prod.

@@ -18,8 +18,7 @@ import {
 } from "../src/smoke.ts";
 
 // Track 1 of the smoke (src/smoke.ts): a brand-new install at the release
-// under test, like a new customer. scripts/smoke.ts purges it afterwards in
-// the background; that never holds or fails the gate.
+// under test. The staging scheduler expires the run's lease.
 
 const [CREATE, HEALTH, IDENTITY] = SMOKE_CASES["smoke/fresh.test.ts"];
 const env = process.env;

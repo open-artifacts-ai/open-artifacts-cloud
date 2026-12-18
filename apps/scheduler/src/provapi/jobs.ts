@@ -13,7 +13,21 @@ import {
   isWorkflowExists,
   type WorkflowLike,
 } from "@oa/provisioning-contract/workflow";
-import { DutyFailure, Stall, within } from "./env.js";
+import { DutyFailure, type ProvapiEnv, Stall, within } from "./env.js";
+import {
+  EXPIRY_CONCURRENCY,
+  EXPIRY_FROM,
+  type ExpiryRow,
+  expiryArgs,
+  expiryHash,
+  expiryParams,
+  expiryRequest,
+  expiryVersion,
+  FAILED,
+  GUARDED_PHASE,
+  retryAllowed,
+  validExpiry,
+} from "./fixture-expiry.js";
 import {
   ENABLED,
   FIXTURE_ACTOR,
@@ -23,11 +37,52 @@ import {
   hopId,
   IDLE,
   RUNNABLE,
+  STAGING_APP,
   VERIFIED,
 } from "./fixture-registry.js";
 
 /** One Workflow call (create, get, status) past this counts as an rpc_error. */
 export const WORKFLOW_CALL_TIMEOUT_MS = 5_000;
+
+/** Re-read the exact claim and failure count in the INSERT. A concurrent
+ * renewal, hold, job, lease or replacement makes this a no-op. */
+export async function insertFixtureExpiry(
+  env: ProvapiEnv,
+  f: ExpiryRow,
+  now: number,
+): Promise<string | null> {
+  if (
+    env.OA_ENV !== "staging" ||
+    env.AUTH_BROKER_ORIGIN !== `https://auth.${STAGING_APP}` ||
+    !validExpiry(f) ||
+    f.release !== expiryVersion(env)
+  )
+    return null;
+  const row = await env.PLATFORM_DB.prepare(`INSERT INTO jobs
+    (id,kind,workflow,install_id,signup_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at)
+    SELECT ?9,?3,'manage_install',f.install_id,f.signup_id,'system','${FIXTURE_ACTOR}',
+      'staging-fixtures',?10,?11,?12,'queued',?1,?1 FROM ${EXPIRY_FROM}
+    WHERE ${GUARDED_PHASE} AND st.active_job_id IS NULL AND coalesce(i.lease_until,0)<=?1
+      AND ${FAILED("?3")}=?8 AND f.created_by=?13 AND f.slug=?14 AND f.topology=?15
+      AND ${retryAllowed("?3", "?16")}
+      AND (SELECT count(*) FROM jobs pending WHERE pending.actor_key='${FIXTURE_ACTOR}'
+        AND pending.kind IN ('delete','purge','discard') AND pending.status IN ('queued','running'))<${EXPIRY_CONCURRENCY}
+    ON CONFLICT DO NOTHING RETURNING id`)
+    .bind(
+      ...expiryParams(f, now),
+      f.tries,
+      newJobId(now),
+      expiryRequest(f),
+      await expiryHash(f),
+      expiryArgs(f),
+      f.created_by,
+      f.slug,
+      f.topology,
+      f.release,
+    )
+    .first<{ id: string }>();
+  return row?.id ?? null;
+}
 
 // ON CONFLICT DO NOTHING with no target covers every unique index: the
 // (actor_key, request_id) idempotency key and jobs_one_active. The guard is

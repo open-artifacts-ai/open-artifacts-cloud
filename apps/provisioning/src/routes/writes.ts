@@ -44,6 +44,7 @@ import {
   accept,
   activeJobId,
   binding,
+  fixtureActivity,
   guard,
   type NewJob,
   replay,
@@ -517,7 +518,22 @@ export async function lifecycleWrite(
   };
   return accept(w, {
     job,
-    before,
+    before: [
+      ...(before ?? []),
+      ...(a.env.OA_ENV === "staging"
+        ? [
+            guard(
+              a.env,
+              `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM staging_fixtures
+          WHERE install_id=?1 AND expiry_started_at IS NOT NULL AND role_state<>'retired')`,
+              id,
+            ),
+          ]
+        : []),
+      ...(["delete", "purge", "discard"].includes(p.kind)
+        ? []
+        : fixtureActivity(a, id, row.slug)),
+    ],
     after: p.after,
     onConflict: async () => {
       const open = await activeJobId(a.env, id);

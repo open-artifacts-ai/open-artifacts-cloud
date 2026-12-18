@@ -10,6 +10,8 @@ import type { JobWaitNamespace } from "./job-wait.js";
 export interface ProvapiEnv {
   PLATFORM_DB: D1Database;
   OA_ENV: OaEnv;
+  /** The scheduler's existing, independently configured staging origin. */
+  AUTH_BROKER_ORIGIN?: string;
   /** oa-<p>-provision-install (ProvisionInstall on oa-<p>-provisioner). */
   PROVISION_INSTALL?: WorkflowLike;
   /** oa-<p>-manage-install (ManageInstall on oa-<p>-provisioner). */
