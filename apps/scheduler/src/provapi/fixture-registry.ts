@@ -1,10 +1,8 @@
 // Shared by the scheduler and the authenticated staging runner. No network,
 // lifecycle transition or authority to delete anything in this module.
+import { canonicalJson } from "@oa/provision/jobs";
 import { isInstallId, isPlatformPrincipalId } from "@oa/provision/names";
 import { compareVersions } from "@oa/provision/versions";
-// The current pin only exports this helper through its Zod-bearing root.
-// Use its pure implementation until #5065's staging-fixtures entry is pinned.
-import { bodyHash } from "../../../../packages/provisioning-contract/src/bodyhash.js";
 import {
   isRole,
   type Role,
@@ -184,7 +182,7 @@ export interface Fixture {
 // Same canonical claim as open-artifacts#5065. The public pin before
 // that release lacks the staging route in SystemRouteKey. Original 0008
 // installs use their audited null signup, never a synthesized signup id.
-export function fixtureUpgradeHash(f: Fixture, from: string, to: string) {
+export async function fixtureUpgradeHash(f: Fixture, from: string, to: string) {
   const lease = {
     environment: "staging",
     installId: f.install_id,
@@ -198,11 +196,20 @@ export function fixtureUpgradeHash(f: Fixture, from: string, to: string) {
     roleState: f.role_state,
     role: f.role,
   };
-  return bodyHash(
-    FIXTURE_ACTOR as Parameters<typeof bodyHash>[0],
-    f.install_id,
-    { kind: "upgrade", lease, from, to },
+  // The pinned contract's root brings the entire schema runtime into the
+  // scheduler. Its job hash is SHA-256 over this canonical envelope.
+  const data = canonicalJson({
+    route: FIXTURE_ACTOR,
+    installId: f.install_id,
+    body: { kind: "upgrade", lease, from, to },
+  });
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(data),
   );
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
 }
 
 export const bindingOf = (f: Fixture): Binding => ({

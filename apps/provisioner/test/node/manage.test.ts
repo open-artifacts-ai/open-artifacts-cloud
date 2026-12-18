@@ -10,8 +10,12 @@ import {
   parseTemplate,
 } from "@oa/provision";
 import { RESUME_JOB_MIN_VERSION } from "@oa/provision/versions";
+import { bodyHash } from "@oa/provisioning-contract";
 import { fakeProvisionerRpc } from "@oa/provisioning-contract/fakes";
-import { REDLINE_SCOPE_FIXTURE } from "@oa/provisioning-contract/fixtures";
+import {
+  FIXTURE_IDS,
+  REDLINE_SCOPE_FIXTURE,
+} from "@oa/provisioning-contract/fixtures";
 import { SYSTEM_ACTOR } from "@oa/provisioning-contract/system";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -554,6 +558,40 @@ describe("upgrade and rollback (5.4)", () => {
     ).toHaveLength(1);
   });
 
+  it.each([FIXTURE_IDS.jobLeo, null])(
+    "matches the contract's staging upgrade hash with signup %s",
+    async (signupId) => {
+      const lease = {
+        environment: "staging",
+        installId: signupId ? "izyonrguz25h" : FIXTURE_IDS.acme,
+        signupId,
+        slug: signupId ? "rl-agents-g2" : "rl-b",
+        topology: "dedicated",
+        createdBy: signupId ? "oidc:42" : "hosted-ops",
+        generation: signupId ? 2 : 1,
+        leaseId: "suite-123",
+        expiresAt: 123,
+        roleState: "retained",
+        role: signupId ? "rl-agents" : "rl-b",
+      };
+      const row = {
+        ...lease,
+        install_id: lease.installId,
+        signup_id: signupId,
+        created_by: lease.createdBy,
+        lease_id: lease.leaseId,
+        expires_at: lease.expiresAt,
+        role_state: lease.roleState,
+      } as Fixture;
+      expect(await fixtureUpgradeHash(row, V1, V2)).toBe(
+        await bodyHash(
+          "system:staging-fixtures" as Parameters<typeof bodyHash>[0],
+          lease.installId,
+          { kind: "upgrade", lease, from: V1, to: V2 },
+        ),
+      );
+    },
+  );
   it.each([
     "ready",
     "operator hold",
