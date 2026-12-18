@@ -1,19 +1,24 @@
 import {
+  appHostFor,
   bundleSha256,
   type Cf,
   CfError,
   cfClient,
   ENV_PREFIX,
+  isAppHost,
   isInstallId,
+  isReleaseVersion,
   NAMESPACES,
   names,
   openFloor,
   openReleaseRecord,
   parseStrictJson,
+  parseTemplate,
   platformNames,
   RECORD_FILE,
   r2ReleaseReader,
   retryBackoff,
+  sha256Hex,
   TEST_HOOKS_DEFINE,
 } from "@oa/provision";
 import { InventoryInstallsSchema } from "@oa/provisioning-contract";
@@ -440,11 +445,11 @@ function releasesOf(keys: string[]): Map<string, Set<string>> {
   return out;
 }
 
-async function checkRelease(
+async function verifiedRecord(
   cf: Cf,
   version: string,
   pubkey: string | readonly string[],
-): Promise<void> {
+) {
   const reader = r2ReleaseReader(cf, "prod");
   const what = `release ${version.slice(0, 40)}`;
   const signed = await reader.record(version, "release");
@@ -469,6 +474,15 @@ async function checkRelease(
       "release_dirty",
       `${what}: ${TEST_HOOKS_DEFINE} is not false`,
     );
+  return { reader, rec, what };
+}
+
+async function checkRelease(
+  cf: Cf,
+  version: string,
+  pubkey: string | readonly string[],
+): Promise<void> {
+  const { reader, rec, what } = await verifiedRecord(cf, version, pubkey);
   const bundle = await reader.modules(version, "release");
   if (bundleSha256(bundle) !== rec.sha256)
     throw new ProdDirty(
@@ -625,6 +639,9 @@ type Get = (
   fail: { code: ProdCleanCode; installId?: string },
 ) => Promise<Record<string, unknown>>;
 
+type Binding = Record<string, unknown> & { name: string };
+type ClassBinding = { name: string; class_name: string };
+
 type ScriptTarget = { kind: "namespace"; ns: string } | { kind: "account" };
 
 async function checkScript(
@@ -636,7 +653,7 @@ async function checkScript(
   label: string,
   secretNames: string[],
   installId?: string,
-): Promise<void> {
+): Promise<Binding[]> {
   const dirty = (msg: string) =>
     new ProdDirty("install_dirty", `prodClean ${label}: ${msg}`, installId);
   const base =
@@ -647,15 +664,197 @@ async function checkScript(
     code: "unreachable",
     ...(installId !== undefined ? { installId } : {}),
   });
-  const bindings = (
-    set.result as { bindings?: { name?: unknown }[] } | undefined
-  )?.bindings;
-  if (!Array.isArray(bindings)) throw dirty("settings unreadable");
+  const bindings = (set.result as { bindings?: Binding[] } | undefined)
+    ?.bindings;
+  if (
+    set.success !== true ||
+    !Array.isArray(bindings) ||
+    bindings.some((b) => !b || typeof b.name !== "string" || !b.name) ||
+    new Set(bindings.map((b) => b.name)).size !== bindings.length
+  )
+    throw dirty("settings unreadable");
   for (const n of [...secretNames, ...bindings.map((b) => b.name)])
     if (HOOK_NAMES.includes(String(n)))
       throw dirty(`script lists ${String(n)}`);
     else if (STAGING_ONLY_NAMES.includes(String(n)))
       throw dirty(`script lists ${String(n)} (staging only)`);
+  return bindings;
+}
+
+// The public schema intentionally strips newer keys on older pins. Read the
+// additive fields from the same raw rows, after validating the base schema.
+// Never switch an individual row back to legacy on missing/bad evidence.
+function readInstalls(body: Record<string, unknown>) {
+  const inv = InventoryInstallsSchema.safeParse(body);
+  const bad = () =>
+    new ProdDirty(
+      "inventory_bad",
+      "prodClean inventory: invalid deployment mapping",
+    );
+  if (!inv.success)
+    throw new ProdDirty(
+      "inventory_bad",
+      "prodClean inventory: not the installs schema",
+    );
+  const raw = body.installs as Record<string, unknown>[];
+  if (Object.hasOwn(body, "topologyVersion") && body.topologyVersion !== 1)
+    throw bad();
+  const legacy =
+    body.topologyVersion === undefined &&
+    raw.every(
+      (r) => !Object.hasOwn(r, "topology") && !Object.hasOwn(r, "version"),
+    );
+  return inv.data.installs.map((row, i) => {
+    const { topology, version } = raw[i];
+    // Both wire formats already expose the two hosts. Never turn a
+    // mismatched pair or a foreign origin into a health probe.
+    if (
+      row.mode === "serving" &&
+      (!isAppHost(row.appHost, "prod") ||
+        !row.contentHost ||
+        row.contentHost === row.appHost ||
+        appHostFor(row.contentHost, "prod") !== row.appHost)
+    )
+      throw bad();
+    if (!legacy) {
+      if (
+        topology !== "dedicated" &&
+        topology !== "shared" &&
+        !(row.appHost === null && topology === undefined)
+      )
+        throw bad();
+      if (
+        (row.state === "active" && row.mode === null) ||
+        (row.state === "suspended" && row.mode !== "paused") ||
+        (row.state === "deleted" && row.mode === "serving")
+      )
+        throw bad();
+      if (
+        row.mode === "serving" &&
+        topology === "dedicated" &&
+        !isReleaseVersion(version)
+      )
+        throw bad();
+    }
+    return { ...row, topology, version, legacy };
+  });
+}
+
+// A tag on an uploaded version says nothing about which version serves.
+// Require one active version at 100%, then read that exact version's tag.
+async function liveVersion(
+  get: Get,
+  accountId: string,
+  token: string,
+  script: string,
+): Promise<string> {
+  const base = `${API}/accounts/${accountId}/workers/scripts/${script}`;
+  const api = async (path: string) => {
+    const response = await get(`${base}/${path}`, token, `${script} ${path}`, {
+      code: "unreachable",
+    });
+    if (response.success !== true)
+      throw new ProdDirty(
+        "unreachable",
+        `prodClean ${script}: version unreadable`,
+      );
+    return response.result as Record<string, unknown> | undefined;
+  };
+  const deployments = (await api("deployments"))?.deployments;
+  const bad = () =>
+    new ProdDirty(
+      "install_dirty",
+      `prodClean ${script}: missing, split or untagged deployment`,
+    );
+  if (
+    !Array.isArray(deployments) ||
+    !deployments.length ||
+    deployments.some(
+      (d) =>
+        typeof d?.created_on !== "string" ||
+        !Number.isFinite(Date.parse(d.created_on)),
+    )
+  )
+    throw bad();
+  const [current, previous] = deployments.sort(
+    (a, b) => Date.parse(b.created_on) - Date.parse(a.created_on),
+  );
+  const versions = current.versions;
+  if (
+    (previous &&
+      Date.parse(previous.created_on) === Date.parse(current.created_on)) ||
+    !Array.isArray(versions) ||
+    versions.length !== 1 ||
+    versions[0]?.percentage !== 100
+  )
+    throw bad();
+  const id = versions[0].version_id;
+  if (
+    typeof id !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)
+  )
+    throw bad();
+  const version = await api(`versions/${id}`);
+  const tag = (version?.annotations as Record<string, unknown> | undefined)?.[
+    "workers/tag"
+  ];
+  if (
+    version?.id !== id ||
+    typeof tag !== "string" ||
+    !/^v\d+\.\d+\.\d+$/.test(tag)
+  )
+    throw bad();
+  return tag.slice(1);
+}
+
+function checkClasses(
+  bindings: Binding[],
+  classes: ClassBinding[],
+  script: string,
+  installId?: string,
+) {
+  const local = bindings.filter((b) => b.type === "durable_object_namespace");
+  if (
+    !classes.length ||
+    local.length !== classes.length ||
+    classes.some(
+      (c) =>
+        !local.some(
+          (b) =>
+            b.name === c.name &&
+            b.class_name === c.class_name &&
+            (b.script_name == null || b.script_name === script),
+        ),
+    )
+  )
+    throw new ProdDirty(
+      "install_dirty",
+      `prodClean ${script}: wrong Durable Object class path`,
+      installId,
+    );
+}
+
+// A dedicated install can legitimately trail the platform. Use the template
+// signed for its own version, never the classes in the candidate checkout.
+async function dedicatedClasses(
+  cf: Cf,
+  version: string,
+  pubkey: string | readonly string[],
+): Promise<ClassBinding[]> {
+  const { reader, rec, what } = await verifiedRecord(cf, version, pubkey);
+  const bytes = await reader.template(version, "release");
+  if (sha256Hex(bytes) !== rec.templateSha256)
+    throw new ProdDirty("release_dirty", `${what}: template hash mismatch`);
+  const classes = parseTemplate(new TextDecoder().decode(bytes)).durable_objects
+    ?.bindings;
+  if (
+    !Array.isArray(classes) ||
+    !classes.every(
+      (c) => typeof c?.name === "string" && typeof c.class_name === "string",
+    )
+  )
+    throw new ProdDirty("release_dirty", `${what}: invalid class bindings`);
+  return classes;
 }
 
 /**
@@ -748,7 +947,7 @@ async function scan(
       );
     for (const v of staged) {
       const vs = releases.get(v);
-      if (!vs || vs.size !== 1 || !vs.has("release"))
+      if (vs?.size !== 1 || !vs.has("release"))
         throw new ProdDirty(
           "release_dirty",
           `release ${v.slice(0, 40)}: a staged version holds only the release variant`,
@@ -804,39 +1003,110 @@ async function scan(
       );
     return b;
   };
-  const inv = InventoryInstallsSchema.safeParse(
+  const rows = readInstalls(
     await get(`${p.inventoryUrl}/installs`, await bearerNow(), "inventory", {
       code: "inventory_bad",
     }),
   );
-  if (!inv.success)
-    throw new ProdDirty(
-      "inventory_bad",
-      "prodClean inventory: not the installs schema",
-    );
-  const rows = inv.data.installs;
   const scripts = cfClient({
     accountId: p.accountId,
     token: s.scriptsToken,
     fetch: f,
   });
   const ns = NAMESPACES.prod;
-  let sharedAppChecked: Promise<void> | undefined;
+  const classes = new Map<string, Promise<ClassBinding[]>>();
+  let sharedAppChecked: Promise<string> | undefined;
   const checkSharedApp = () => {
     sharedAppChecked ??= (async () => {
-      const sharedSecrets = await scripts.secretList(
-        { kind: "account" },
+      const account = { kind: "account" } as const;
+      const inspect = (script: string, secrets: string[]) =>
+        checkScript(
+          get,
+          p.accountId,
+          s.scriptsToken,
+          account,
+          script,
+          script,
+          secrets,
+        );
+      const app = await inspect(
+        SHARED_APP_SCRIPT,
+        await scripts
+          .secretList(account, SHARED_APP_SCRIPT)
+          .catch((e: unknown) => {
+            if (e instanceof CfError && e.status === 404)
+              throw new ProdDirty(
+                "install_dirty",
+                "prodClean shared App: missing Worker (404)",
+              );
+            throw e;
+          }),
+      );
+      checkClasses(
+        app,
+        [
+          { name: "WORKSPACE_DB", class_name: "WorkspaceDbDO" },
+          { name: "BUS_HUB", class_name: "BusHub" },
+          { name: "ARTIFACT_RUNTIME", class_name: "ArtifactRuntime" },
+          { name: "DIRECTORY_SYNC", class_name: "DirectorySync" },
+          { name: "USER_PRESENCE", class_name: "UserPresence" },
+          { name: "STREAM_HUB", class_name: "StreamHub" },
+          { name: "DOC_ROOM", class_name: "DocRoom" },
+        ],
         SHARED_APP_SCRIPT,
       );
-      await checkScript(
-        get,
-        p.accountId,
-        s.scriptsToken,
-        { kind: "account" },
-        SHARED_APP_SCRIPT,
-        SHARED_APP_SCRIPT,
-        sharedSecrets,
-      );
+      const platform = platformNames("prod");
+      const dispatch = await inspect(platform.dispatch, []);
+      const service = (
+        bindings: Binding[],
+        name: string,
+        target: string,
+        entrypoint: string,
+      ) =>
+        bindings.some(
+          (b) =>
+            b.name === name &&
+            b.type === "service" &&
+            b.service === target &&
+            b.entrypoint === entrypoint,
+        );
+      if (
+        !service(dispatch, "SHARED_APP", SHARED_APP_SCRIPT, "SharedGateway") ||
+        !service(
+          dispatch,
+          "TENANT_CONFIG",
+          platform.provisioner,
+          "TenantConfigService",
+        ) ||
+        !service(
+          app,
+          "TENANT_CONFIG",
+          platform.provisioner,
+          "WorkspaceWakeConfig",
+        ) ||
+        !app.some(
+          (b) =>
+            b.name === "FILES" &&
+            b.type === "r2_bucket" &&
+            b.bucket_name === "oa-p-shared-files",
+        )
+      )
+        throw new ProdDirty(
+          "install_dirty",
+          "prodClean shared App: incorrect bindings or route",
+        );
+      const active = (script: string) =>
+        liveVersion(get, p.accountId, s.scriptsToken, script);
+      const [version, expected] = await Promise.all([
+        active(SHARED_APP_SCRIPT),
+        active(platform.scheduler),
+      ]);
+      if (version !== expected)
+        throw new ProdDirty(
+          "install_dirty",
+          "prodClean shared App: platform version differs",
+        );
+      return version;
     })();
     return sharedAppChecked;
   };
@@ -849,72 +1119,80 @@ async function scan(
       );
     const dirty = (msg: string) =>
       new ProdDirty("install_dirty", `prodClean ${id}: ${msg}`, id);
-    const script = names(id, "prod").script;
     if (r.testHooks !== false) throw dirty("inventory testHooks is not false");
-    // Only a serving host reaches the script: probe its /healthz and require
-    // the script. A paused or closed host (suspended, deleting) answers the
-    // dispatch 503 page, and an unmapped row (deleted, failed) is not routed;
-    // their script, while it exists, must still list no hook, and a purged
-    // script has nothing to run. A hostless row (a signup before its installs
-    // row; the schema gives it mode null) has no route either: never fetch
-    // https://null/healthz, but check its script all the same.
-    // Shared-topology installs run on oa-p-shared-app and have no per-install
-    // WfP dispatch script: when a serving install's dispatch script 404s,
-    // verify its live /healthz matches installId (a missing dedicated script
-    // answers 503 and fails unreachable) and audit oa-p-shared-app once.
-    const appHost = r.appHost;
-    const serving = r.mode === "serving" && appHost !== null;
-    const secretNames = await scripts
-      .secretList({ kind: "namespace", ns }, script)
-      .catch((e: unknown) => {
-        if (e instanceof CfError && e.status === 404) return null;
-        throw e;
-      });
-    if (secretNames === null) {
-      if (!serving) return;
-      await checkSharedApp();
-      const h = await get(
-        `https://${appHost}/healthz`,
-        null,
-        `${id} /healthz`,
-        {
-          code: "unreachable",
-          installId: id,
-        },
-      );
-      if (h.testHooks === true) throw dirty("/healthz testHooks is true");
-      if (h.installId !== id) throw dirty("/healthz installId differs");
-      return;
+    const serving = r.mode === "serving" && r.appHost !== null;
+    let expected: string | undefined;
+    if (r.topology === "shared" && r.appHost !== null) {
+      // Migrated tenants can still have a retained WfP script. It does not
+      // serve them. Paused tenants still share the App but have no health URL.
+      expected = await checkSharedApp();
+    } else {
+      const script = names(id, "prod").script;
+      const target = { kind: "namespace", ns } as const;
+      const secrets = await scripts
+        .secretList(target, script)
+        .catch((e: unknown) => {
+          if (e instanceof CfError && e.status === 404) return null;
+          throw e;
+        });
+      if (secrets === null) {
+        if (!serving) return; // Not created yet, or already purged.
+        if (!r.legacy) throw dirty("dedicated script missing (404)");
+        // Bridge only an entirely old inventory during the reader-first
+        // rollout (#923). A 404 alone never proves a shared tenant.
+        expected = await checkSharedApp();
+      } else {
+        const bindings = await checkScript(
+          get,
+          p.accountId,
+          s.scriptsToken,
+          target,
+          script,
+          id,
+          secrets,
+          id,
+        );
+        if (serving && r.topology === "dedicated") {
+          if (!isReleaseVersion(r.version)) throw dirty("missing version");
+          expected = r.version;
+          const plain = (name: string, value: string | null) =>
+            bindings.some(
+              (b) =>
+                b.name === name && b.type === "plain_text" && b.text === value,
+            );
+          if (
+            !plain("INSTALL_ID", id) ||
+            !plain("APP_HOST", r.appHost) ||
+            !plain("CONTENT_HOST", r.contentHost) ||
+            !bindings.some((b) => b.name === "DB" && b.type === "d1")
+          )
+            throw dirty("dedicated script identity or route differs");
+          let plan = classes.get(expected);
+          if (!plan) {
+            plan = dedicatedClasses(r2, expected, pubkey);
+            classes.set(expected, plan);
+          }
+          checkClasses(bindings, await plan, script, id);
+        }
+      }
     }
-    if (!serving) {
-      await checkScript(
-        get,
-        p.accountId,
-        s.scriptsToken,
-        { kind: "namespace", ns },
-        script,
-        id,
-        secretNames,
-        id,
-      );
-      return;
-    }
-    const h = await get(`https://${appHost}/healthz`, null, `${id} /healthz`, {
-      code: "unreachable",
-      installId: id,
-    });
-    if (h.testHooks === true) throw dirty("/healthz testHooks is true");
-    if (h.installId !== id) throw dirty("/healthz installId differs");
-    await checkScript(
-      get,
-      p.accountId,
-      s.scriptsToken,
-      { kind: "namespace", ns },
-      script,
-      id,
-      secretNames,
-      id,
+    if (!serving) return;
+    const h = await get(
+      `https://${r.appHost}/healthz`,
+      null,
+      `${id} /healthz`,
+      {
+        code: "unreachable",
+        installId: id,
+      },
     );
+    if (h.testHooks === true) throw dirty("/healthz testHooks is true");
+    if (h.testHooks !== undefined && h.testHooks !== false)
+      throw dirty("/healthz testHooks is malformed");
+    if (h.installId !== id) throw dirty("/healthz installId differs");
+    if (h.ok !== true) throw dirty("/healthz is not healthy");
+    if (expected !== undefined && h.version !== expected)
+      throw dirty("/healthz version differs");
   };
   await forEachLimit(rows, PROD_CLEAN_CONCURRENCY, checkInstall, isDirty);
 

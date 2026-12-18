@@ -4,8 +4,10 @@ import {
   commitOk,
   GATE_WORKFLOWS,
   gateRefusal,
+  RELEASE_WINDOW,
   type ReleaseRun,
   readGate,
+  releaseAttempts,
   requiredChecks,
   rerunComing,
 } from "./release-gate.ts";
@@ -243,13 +245,41 @@ describe("readGate", () => {
     expect(gateRefusal(gate)).toMatch(/candidate open: release.yml/);
   });
 
+  it("ignores a read-only caller rehearsal, including one that failed", () => {
+    const { exec } = fake({
+      completed: {
+        "release.yml": {
+          title: "release (caller check)",
+          event: "workflow_dispatch",
+          conclusion: "failure",
+          attempt: 1,
+        },
+      },
+    });
+    expect(readGate(exec, "o/r", PIN).newest).toBeNull();
+  });
+
+  it("never infers an empty release history from a full page of caller checks", () => {
+    const rehearsal = run({
+      title: "release (caller check)",
+      event: "workflow_dispatch",
+    });
+    const page = Array.from({ length: RELEASE_WINDOW }, () => rehearsal);
+    expect(() => releaseAttempts(page, (r) => r.title)).toThrow(
+      "cannot determine latest release",
+    );
+    const push = run({ title: rehearsal.title, event: "push" });
+    page[page.length - 1] = push;
+    expect(releaseAttempts(page, (r) => r.title)).toEqual([push]);
+  });
+
   it("reads the newest completed release run on main, and nothing else: no job reads, no paging", () => {
     const { exec, calls } = fake();
     expect(readGate(exec, "o/r", PIN).newest).toBeNull();
     const done = calls.filter((c) => c.includes("status=completed"));
     expect(done).toHaveLength(1);
     expect(done[0]).toMatch(
-      /workflows\/release\.yml\/runs\?status=completed&branch=main&per_page=1 /,
+      /workflows\/release\.yml\/runs\?status=completed&branch=main&per_page=30 /,
     );
     expect(calls.some((c) => c.includes("/jobs"))).toBe(false);
     expect(calls.some((c) => c.includes("page=2"))).toBe(false);

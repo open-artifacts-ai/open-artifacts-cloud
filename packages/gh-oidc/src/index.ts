@@ -47,9 +47,9 @@ export function pinsFromEnv(env: OidcEnv): Pins | null {
     .filter(Boolean);
   const { OIDC_AUDIENCE, OIDC_REPOSITORY, OIDC_REPOSITORY_ID } = env;
   if (
-    !OIDC_AUDIENCE ||
-    !OIDC_REPOSITORY ||
-    !OIDC_REPOSITORY_ID ||
+    !OIDC_AUDIENCE?.trim() ||
+    !OIDC_REPOSITORY?.trim() ||
+    !OIDC_REPOSITORY_ID?.trim() ||
     env.OIDC_ENVIRONMENT !== GITHUB_OIDC_ENVIRONMENT ||
     refs.length === 0
   )
@@ -92,6 +92,9 @@ export type Claims = {
   repository_id: string;
   ref: typeof GITHUB_OIDC_REF;
   job_workflow_ref: string;
+  workflow_ref?: string;
+  workflow_sha?: string;
+  job_workflow_sha?: string;
   environment: string;
   event_name: (typeof GITHUB_OIDC_EVENT_NAMES)[number];
   runner_environment: "github-hosted";
@@ -100,10 +103,36 @@ export type Claims = {
   run_id?: string;
 };
 
+// A release calls the reusable red-line job. Check both signed refs: a
+// different parent can call the same job. A manual or scheduled monitor
+// retains its own narrower workflow pins and cannot speak for release.
+export const RELEASE_EVENTS_HEADER = "x-oa-release-events";
+export const releaseRefs = (repository: string) => ({
+  workflow_ref: `${repository}/.github/workflows/release.yml@${GITHUB_OIDC_REF}`,
+  job_workflow_ref: `${repository}/.github/workflows/redline-staging.yml@${GITHUB_OIDC_REF}`,
+});
+
+/** For authenticated, read-only release probes only. The accepting Worker
+ * must advertise its own policy, even when the caller uses the old event. */
+export function releaseEvents(claims: Claims): string | undefined {
+  const refs = releaseRefs(claims.repository);
+  if (
+    claims.workflow_ref !== refs.workflow_ref ||
+    claims.job_workflow_ref !== refs.job_workflow_ref ||
+    claims.event_name === "schedule"
+  )
+    return undefined;
+  return GITHUB_OIDC_EVENT_NAMES.filter((event) => event !== "schedule").join(
+    ",",
+  );
+}
+
 /** Any failure; callers answer one fixed refusal (inventory: its plain 404) and never echo `code`. */
 export class OidcError extends Error {
-  constructor(readonly code: string) {
+  readonly code: string;
+  constructor(code: string) {
     super(`oidc: ${code}`);
+    this.code = code;
     this.name = "OidcError";
   }
 }
@@ -346,6 +375,11 @@ export async function verify(
   )
     throw new OidcError("event_name");
   pin(claims, "runner_environment", "github-hosted");
+  if (claims.event_name === "push") {
+    const refs = releaseRefs(pins.repository);
+    pin(claims, "workflow_ref", refs.workflow_ref);
+    pin(claims, "job_workflow_ref", refs.job_workflow_ref);
+  }
 
   const now = o.now() / 1000;
   const exp = num(claims, "exp");

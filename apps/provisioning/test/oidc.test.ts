@@ -2,6 +2,7 @@ import {
   GITHUB_OIDC_ISSUER,
   GITHUB_OIDC_REF,
   JwksCache,
+  RELEASE_EVENTS_HEADER,
   type VerifyOptions,
 } from "@oa/gh-oidc";
 import {
@@ -24,6 +25,7 @@ import {
   TEST_USER_HEADER,
 } from "../src/auth/oidc.js";
 import type { Env } from "../src/env.js";
+import { call } from "./call.js";
 import { fakeEnv } from "./fakes.js";
 
 // A real RS256 key and JWKS behind a fake fetch, so gh-oidc's verify runs
@@ -235,16 +237,50 @@ describe("GitHub OIDC principal (4.4)", () => {
       ).toEqual(unauth);
   });
 
+  it("returns release policy on the authenticated staging /me read under the previous trigger", async () => {
+    const env = stagingEnv();
+    const p = await oidcPrincipal(
+      req(),
+      env,
+      await jwt({
+        event_name: "workflow_dispatch",
+        workflow_ref: `${REPO}/.github/workflows/release.yml@refs/heads/main`,
+      }),
+      vopts(),
+    );
+    if ("refusal" in p) throw new Error("release dispatch refused");
+    const result = await call(fakeEnv(env), p, "R1");
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ principal: "oidc", env: "staging" });
+    expect(result.headers[RELEASE_EVENTS_HEADER]).toBe(
+      "workflow_dispatch,push",
+    );
+  });
+
+  it("refuses a push from a different parent even with the pinned reusable job", async () => {
+    const p = await oidcPrincipal(
+      req(),
+      stagingEnv(),
+      await jwt({ event_name: "push", workflow_ref: WF }),
+      vopts(),
+    );
+    expect(p).toEqual(unauth);
+  });
+
   it("accepts push on redline-staging.yml@refs/heads/main, refuses pull_request and off-main push", async () => {
     const p = await oidcPrincipal(
       req(),
       stagingEnv(),
-      await jwt({ event_name: "push" }),
+      await jwt({
+        event_name: "push",
+        workflow_ref: `${REPO}/.github/workflows/release.yml@refs/heads/main`,
+      }),
       vopts(),
     );
     expect(p).toMatchObject({
       kind: "oidc",
       actorKey: "oidc:4242",
+      releaseEvents: "workflow_dispatch,push",
       oidcWorkflow: "redline",
     });
     expect(

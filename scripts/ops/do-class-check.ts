@@ -13,12 +13,13 @@
 // prepare) (...)" line per Worker on stdout), 1 a read it could not make (the
 // run fails: it never picks a path on a guess), 2 usage.
 // Read-only: GETs only. A Worker that does not exist is skipped (the upload
-// refuses a first deploy). The Workers read are the ones in TARGETS.
+// refuses a first deploy). A bootstrapped App is required. In production
+// an unknown live migration can never authorize an in-order downgrade.
 // Usage: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TARGETS node scripts/ops/do-class-check.ts staging|prod
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { committedMigrationTag, type Env } from "./wrangler-env.ts";
+import { committedMigrationTags, type Env } from "./wrangler-env.ts";
 
 const WORKERS = [
   "auth-broker",
@@ -29,6 +30,7 @@ const WORKERS = [
   "dispatch",
   "inventory",
   "scheduler",
+  "shared-app",
 ];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -48,16 +50,16 @@ export interface CheckInput {
   fetchFn?: FetchFn;
 }
 
-/** The live active version's migration tag, "absent" for a Worker that is not there. */
+/** The live active version's migration tag, undefined for a Worker that is not there. */
 async function liveTag(
   get: (
     path: string,
   ) => Promise<{ ok: boolean; body: Record<string, unknown> }>,
   worker: string,
-): Promise<string | null | "absent"> {
+): Promise<string | null | undefined> {
   const dep = await get(`/workers/scripts/${worker}/deployments`);
   const errs = (dep.body.errors ?? []) as { code?: number }[];
-  if (!dep.ok && errs.some((e) => e.code === 10007)) return "absent";
+  if (!dep.ok && errs.some((e) => e.code === 10007)) return undefined;
   if (!dep.ok) throw new Error(`${worker}: can't read its deployments`);
   const list = ((dep.body.result as { deployments?: unknown[] })?.deployments ??
     []) as {
@@ -89,6 +91,10 @@ async function liveTag(
       `${worker}: version ${id.slice(0, 8)} response is malformed (missing resources.script_runtime)`,
     );
   }
+  if (result.id !== id)
+    throw new Error(
+      `${worker}: migration metadata is not for the active version`,
+    );
   const tag = result.resources.script_runtime.migration_tag;
   if (tag === undefined || tag === null || tag === "") return null;
   if (typeof tag !== "string") {
@@ -122,12 +128,31 @@ export async function doClassCheck(
   for (const app of WORKERS) {
     if (!i.targets.includes(app)) continue;
     const worker = `oa-${p}-${app}`;
-    const want = committedMigrationTag(
-      readFileSync(join(i.root, "apps", app, "wrangler.jsonc"), "utf8"),
+    const shared = app === "shared-app";
+    const tags = committedMigrationTags(
+      readFileSync(
+        join(
+          i.root,
+          "apps",
+          shared ? "provisioner/shared" : app,
+          "wrangler.jsonc",
+        ),
+        "utf8",
+      ),
       i.env,
     );
     const live = await liveTag(get, worker);
-    if (live === "absent") continue;
+    if (shared && live == null)
+      throw new Error(`${worker}: missing App or migration after bootstrap`);
+    if (live === undefined) continue;
+    if (i.env === "prod" && live !== null && !tags.includes(live))
+      throw new Error(
+        `${worker}: current DO migration is absent from the candidate. Repair forward.`,
+      );
+    // The App always uses wrangler deploy after platform promotion. Its
+    // own additive migration does not change the platform upload order.
+    if (shared) continue;
+    const want = tags.at(-1) ?? null;
     if (live !== want)
       problems.push(
         `DO class change in ${worker}: this release deploys in order (no prepare) (live migration tag ${live ?? "none"}, this release ${want ?? "none"})`,
@@ -157,7 +182,10 @@ if (
   try {
     const { problems } = await doClassCheck({
       env,
-      targets: (process.env.TARGETS ?? "").split(",").filter(Boolean),
+      targets: [
+        ...(process.env.TARGETS ?? "").split(",").filter(Boolean),
+        "shared-app",
+      ],
       root,
       account,
       token,

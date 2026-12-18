@@ -239,22 +239,23 @@ function world() {
         },
       ]);
     if (route.includes("/runs?status=completed")) {
-      const r = api.release;
       return ok(
-        r
-          ? [
-              {
-                id: r.id,
-                status: r.status,
-                conclusion: r.conclusion,
-                event: r.event,
-                attempt: api.gateAttempt ?? r.run_attempt,
-                title: r.display_title,
-                branch: "main",
-                at: r.updated_at,
-              },
-            ]
-          : [],
+        [api.release, api.previousRelease].flatMap((r) =>
+          r
+            ? [
+                {
+                  id: r.id,
+                  status: r.status,
+                  conclusion: r.conclusion,
+                  event: r.event,
+                  attempt: api.gateAttempt ?? r.run_attempt,
+                  title: r.display_title,
+                  branch: "main",
+                  at: r.updated_at,
+                },
+              ]
+            : [],
+        ),
       );
     }
     if (route.includes("/runs?status=")) return ok(api.busy ? 1 : 0);
@@ -397,7 +398,9 @@ function world() {
         event: "workflow_dispatch",
       });
     } else if (args[0] === "run" && args[1] === "rerun") {
-      const r = Number(args[2]) === api.ci.id ? api.ci : api.release;
+      const r = [api.ci, api.release, api.previousRelease].find(
+        (run) => run?.id === Number(args[2]),
+      );
       if (!r) throw new Error("unknown run");
       r.run_attempt++;
       r.status = "queued";
@@ -1106,6 +1109,36 @@ describe("release retries are independent of pin delivery", () => {
     expect(issues[0].state).toBe("open");
     expect(issues[0].body).toContain("/313/attempts/1");
   });
+
+  it.each(["success", "failure"])(
+    "a caller rehearsal (%s) cannot replace or consume a real retry",
+    (result) => {
+      const { api, watch, sync, issues, writes, apply } = world();
+      watch.event = undefined;
+      api.staged = false;
+      api.target = api.pin;
+      api.previousRelease = run("release", 313, api.main, "failure");
+      api.release = {
+        ...run("release", 314, api.main, result),
+        display_title: "release (caller check)",
+        event: "workflow_dispatch",
+      };
+      sync();
+      expect(issues).toHaveLength(1);
+      expect(issues[0].state).toBe("open");
+      expect(issues[0].body).toContain("/313/attempts/1");
+      expect(issues[0].body).not.toContain("/314/");
+      expect(apply(repairKey(inspect(watch)))).toBe(true);
+      expect(writes.at(-1)).toEqual([
+        "run",
+        "rerun",
+        "313",
+        "--failed",
+        "--repo",
+        repo,
+      ]);
+    },
+  );
 
   it("recovers a missing release retry by run and attempt, once, even if issues are down", () => {
     const { api, watch, writes, apply } = world();

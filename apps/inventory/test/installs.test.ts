@@ -26,7 +26,11 @@ const id = (c: string) => `i${c.repeat(11)}`;
 describe("GET /installs", () => {
   it("an installs row with no lifecycle row fails closed, so prodClean cannot pass over it", async () => {
     const sq = platformDb();
-    install(sq, id("a"), { app_host: "a.test", content_host: "a-c.test" });
+    install(sq, id("a"), {
+      app_host: "a.test",
+      content_host: "a-c.test",
+      version: "1.2.3",
+    });
     lifecycle(sq, id("a"));
     // Created outside the Provisioning API (no install_lifecycle row): the
     // install_status view never lists it.
@@ -43,19 +47,23 @@ describe("GET /installs", () => {
     expect(await r.json()).toEqual({ error: "internal" });
   });
 
-  it("reads install_status, only the five columns it maps", async () => {
+  it("projects topology from the install before falling back to the signup", async () => {
     const { db, sqls } = makeDb([]);
     await getJson(makeEnv({ PLATFORM_DB: db }), "/installs");
     expect(sqls).toEqual([SCHEMA_SQL, UNTRACKED_SQL, INSTALLS_SQL]);
-    expect(INSTALLS_SQL).toBe(
-      "SELECT install_id, app_host, content_host, state, test_hooks FROM install_status ORDER BY install_id",
-    );
+    expect(INSTALLS_SQL).toContain("LEFT JOIN installs");
+    expect(INSTALLS_SQL).toContain("LEFT JOIN signups");
+    expect(INSTALLS_SQL).not.toMatch(/sealed|owner_email|vars/);
   });
 
   it("all six states and every mode, on the real view", async () => {
     const sq = platformDb();
     // active, serving
-    install(sq, id("a"), { app_host: "a.test", content_host: "a-c.test" });
+    install(sq, id("a"), {
+      app_host: "a.test",
+      content_host: "a-c.test",
+      version: "1.2.3",
+    });
     lifecycle(sq, id("a"));
     // suspended, paused
     install(sq, id("b"), {
@@ -82,7 +90,7 @@ describe("GET /installs", () => {
     });
     lifecycle(sq, id("e"));
     job(sq, id("e"), { status: "running" });
-    // failed (no job, never active), HOSTS junk
+    // failed (no job, never active), unmapped
     install(sq, id("f"), {
       app_host: "f.test",
       content_host: "f-c.test",
@@ -91,10 +99,12 @@ describe("GET /installs", () => {
     lifecycle(sq, id("f"));
     const kv = makeKv({
       "a.test": id("a"),
+      "a-c.test": id("a"),
       "b.test": `paused:${id("b")}`,
+      "b-c.test": `paused:${id("b")}`,
       "c.test": `closed:${id("c")}`,
+      "c-c.test": `closed:${id("c")}`,
       "d.test": id("a"),
-      "f.test": "junk",
     });
     const body = await getJson(
       makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
@@ -112,9 +122,12 @@ describe("GET /installs", () => {
       contentHost: `${c}-c.test`,
       state,
       testHooks: hooks,
+      topology: "dedicated",
+      ...(mode === "serving" ? { version: "1.2.3" } : {}),
       mode,
     });
     expect(body).toEqual({
+      topologyVersion: 1,
       installs: [
         row("a", "active", "serving"),
         row("b", "suspended", "paused", true),
@@ -124,21 +137,22 @@ describe("GET /installs", () => {
         row("f", "failed", null),
       ],
     });
-    for (const i of body.installs as object[])
-      expect(
-        InventoryInstallsSchema.shape.installs.element.strict().safeParse(i)
-          .success,
-      ).toBe(true);
+    // A deployed reader on the previous public schema still accepts every row.
+    expect(InventoryInstallsSchema.parse(body).installs).toHaveLength(6);
     expect(kv.calls.writes).toBe(0);
   });
 
   it("a hostless install_status row (a signup, no installs row) is listed with null hosts and mode, no HOSTS lookup", async () => {
     const sq = platformDb();
-    install(sq, id("a"), { app_host: "a.test", content_host: "a-c.test" });
+    install(sq, id("a"), {
+      app_host: "a.test",
+      content_host: "a-c.test",
+      version: "1.2.3",
+    });
     lifecycle(sq, id("a"));
     lifecycle(sq, id("g"));
-    signup(sq, { install_id: id("g"), status: "creating" });
-    const kv = makeKv({ "a.test": id("a") });
+    signup(sq, { install_id: id("g"), status: "creating", topology: "shared" });
+    const kv = makeKv({ "a.test": id("a"), "a-c.test": id("a") });
     const body = await getJson(
       makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
       "/installs",
@@ -149,6 +163,7 @@ describe("GET /installs", () => {
     expect(installs[0]).toMatchObject({ appHost: "a.test", mode: "serving" });
     expect(installs[1]).toMatchObject({
       id: id("g"),
+      topology: "shared",
       appHost: null,
       contentHost: null,
       mode: null,
@@ -158,7 +173,91 @@ describe("GET /installs", () => {
         InventoryInstallsSchema.shape.installs.element.safeParse(i).success,
       ).toBe(true);
     // Only the routed host is read.
-    expect(kv.calls.keys).toEqual(["a.test"]);
+    expect(kv.calls.keys).toEqual(["a.test", "a-c.test"]);
+  });
+
+  it.each(["serving", "paused"] as const)(
+    "uses the migrated topology on both %s hosts and omits the stale shared snapshot",
+    async (mode) => {
+      const sq = platformDb();
+      install(sq, id("a"), {
+        app_host: "a.test",
+        content_host: "a-c.test",
+        version: "0.507.1",
+        topology: "shared",
+      });
+      lifecycle(sq, id("a"), { serving_mode: mode });
+      signup(sq, { install_id: id("a"), topology: "dedicated" });
+      const v = `${mode === "paused" ? "paused:" : ""}shared:${id("a")}`;
+      const body = await getJson(
+        makeEnv({
+          PLATFORM_DB: sqliteD1(sq),
+          HOSTS: makeKv({ "a.test": v, "a-c.test": v }).kv,
+        }),
+        "/installs",
+      );
+      expect(body).toEqual({
+        topologyVersion: 1,
+        installs: [
+          {
+            id: id("a"),
+            appHost: "a.test",
+            contentHost: "a-c.test",
+            state: "active",
+            mode,
+            testHooks: false,
+            topology: "shared",
+          },
+        ],
+      });
+    },
+  );
+
+  it("rejects a stale topology, cross-tenant key, split mode, missing route or unknown value", async () => {
+    const sq = platformDb();
+    install(sq, id("a"), {
+      app_host: "a.test",
+      content_host: "a-c.test",
+      topology: "shared",
+    });
+    lifecycle(sq, id("a"), { serving_mode: "serving" });
+    const v = `shared:${id("a")}`;
+    for (const value of [
+      id("a"),
+      `shared:${id("b")}`,
+      `paused:${v}`,
+      "junk",
+      "",
+    ]) {
+      for (const host of ["a.test", "a-c.test"]) {
+        const kv = makeKv({ "a.test": v, "a-c.test": v, [host]: value });
+        const r = await worker().w.fetch(
+          req("/installs", {}, BEARER),
+          makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
+        );
+        expect(r.status).toBe(500);
+        expect(await r.json()).toEqual({ error: "internal" });
+      }
+    }
+  });
+
+  it("distinguishes an unmapped create from an unknown or foreign route even before activation", async () => {
+    const sq = platformDb();
+    install(sq, id("a"), {
+      state: "creating",
+      app_host: "a.test",
+      content_host: "a-c.test",
+    });
+    lifecycle(sq, id("a"));
+    for (const value of ["junk", "shared:", id("b")]) {
+      const kv = makeKv({ "a.test": value });
+      const r = await worker().w.fetch(
+        req("/installs", {}, BEARER),
+        makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kv.kv }),
+      );
+      expect(r.status).toBe(500);
+      expect(await r.json()).toEqual({ error: "internal" });
+    }
   });
 
   it("one host null and the other set is refused by the schema, and the listing fails closed", async () => {
@@ -203,7 +302,7 @@ describe("GET /installs", () => {
         makeEnv({ PLATFORM_DB: sqliteD1(platformDb()) }),
         "/installs",
       ),
-    ).toEqual({ installs: [] });
+    ).toEqual({ topologyVersion: 1, installs: [] });
   });
 
   it("an unknown (NULL) test_hooks reads as true, so prodClean fails closed", async () => {
@@ -212,7 +311,8 @@ describe("GET /installs", () => {
         install_id: id("a"),
         app_host: "a.test",
         content_host: "c.test",
-        state: "active",
+        state: "failed",
+        topology: "dedicated",
         test_hooks: null,
       },
     ]);

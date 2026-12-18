@@ -416,6 +416,15 @@ describe("committedMigrationTag", () => {
     expect(committedMigrationTag(overriddenEmpty, "staging")).toBeNull();
     expect(committedMigrationTag(overriddenEmpty, "prod")).toBe("v1");
   });
+  it("refuses an ambiguous migration history even when the last tag is valid", () => {
+    for (const tag of ["", "v2"])
+      expect(() =>
+        committedMigrationTag(
+          withMigrations([{ tag }, { tag: "v2" }]),
+          "staging",
+        ),
+      ).toThrow(/tag/);
+  });
   it("refuses a migration with no tag", () => {
     expect(() =>
       committedMigrationTag(

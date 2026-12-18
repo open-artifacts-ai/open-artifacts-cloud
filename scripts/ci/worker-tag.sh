@@ -18,7 +18,7 @@ case "$1" in
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
 case "$2" in
-  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing) ;;
+  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing | shared-app) ;;
   *) echo "app must be a platform Worker" >&2; exit 2 ;;
 esac
 : "${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}"
@@ -38,6 +38,6 @@ v="$(jq -r '
 [ "$v" != split ] || { echo "$w runs a split deployment, not one version at 100%" >&2; exit 1; }
 [[ "$v" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "$w: unexpected version id" >&2; exit 1; }
 ver="$(cf_ok "$acct/$w/versions/$v" "$w: read version ${v:0:8}")" || exit 1
-got="$(jq -r '.result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version" >&2; exit 1; }
+got="$(jq -er --arg id "$v" 'select(.result.id == $id) | .result.annotations["workers/tag"] // "" | tostring' <<< "$ver")" || { echo "$w: unparsable version" >&2; exit 1; }
 [[ "$got" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$w runs version ${v:0:8}, not tagged with a release" >&2; exit 1; }
 echo "$got"

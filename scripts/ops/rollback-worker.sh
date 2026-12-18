@@ -118,6 +118,23 @@ if [ "$cur_tag" != "$DEPLOY_TAG" ]; then
   exit 1
 fi
 
+# An earlier attempt may already have applied a class migration. The
+# current deploy plan alone cannot prove that the older code is compatible.
+# Production rollback is code only, with the same DO migration on both sides.
+if [ "$env" = prod ]; then
+  prev="$(cf_ok "$acct/$w/versions/$target" "$w: verify rollback version ${target:0:8}")" || exit 1
+  if ! printf '%s\n' "$ver" "$prev" | jq -se --arg live "$newest" --arg target "$target" --arg tag "$target_tag" '
+    length == 2 and .[0].result.id == $live and .[1].result.id == $target and
+    .[1].result.annotations["workers/tag"] == $tag and
+    (map(.result.resources.script_runtime) |
+      all(type == "object" and (.migration_tag == null or (.migration_tag | type == "string"))) and
+      (.[0].migration_tag // "") == (.[1].migration_tag // ""))
+  ' > /dev/null; then
+    echo "$w: production rollback cannot prove the same DO migration. Repair forward." >&2
+    exit 1
+  fi
+fi
+
 WRANGLER_MODE=rollback VERSION_ID="$target" DEPLOY_TAG="$DEPLOY_TAG" bash "$wrapper" "$app" "$env"
 
 got=""

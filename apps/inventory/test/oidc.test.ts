@@ -6,6 +6,8 @@ import {
   verify as ghVerify,
   JwksCache,
   OidcError,
+  RELEASE_EVENTS_HEADER,
+  releaseRefs,
 } from "@oa/gh-oidc";
 import { beforeAll, describe, expect, it } from "vitest";
 import { pinsFromEnv } from "../src/auth.ts";
@@ -237,12 +239,32 @@ describe("real verifier: every failure class is the plain 404", () => {
     expect(res.status).toBe(200);
   });
 
+  it("the previous release trigger reads policy from /health, a different push parent gets only 404", async () => {
+    const jwt = {
+      ...good(),
+      ...releaseRefs(REPO),
+      event_name: "workflow_dispatch",
+    };
+    const probe = async (over: Record<string, unknown>) =>
+      real().fetch(
+        req("/health", {}, `Bearer ${await sign({ ...jwt, ...over })}`),
+        makeEnv(),
+      );
+    const res = await probe({});
+    expect(res.status).toBe(200);
+    expect(res.headers.get(RELEASE_EVENTS_HEADER)).toBe(
+      "workflow_dispatch,push",
+    );
+    const refused = await probe({ event_name: "push", workflow_ref: MONITOR });
+    await expectPlain404(refused, "/health");
+  });
+
   it("push on refs/heads/main reads /installs (200)", async () => {
     const res = await real().fetch(
       req(
         "/installs",
         {},
-        `Bearer ${await sign({ ...good(), event_name: "push" })}`,
+        `Bearer ${await sign({ ...good(), ...releaseRefs(REPO), event_name: "push" })}`,
       ),
       makeEnv(),
     );

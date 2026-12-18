@@ -33,7 +33,7 @@ name: release
 # A red run is watched by release-watch.yml: one automatic rerun of the failed
 # jobs, then "gave up". The one recovery command is
 # `gh run rerun <run id> --failed`.
-run-name: ${{ inputs.drill && 'release (drill)' || 'release' }}
+run-name: ${{ inputs.rehearse_caller && 'release (caller check)' || inputs.drill && 'release (drill)' || 'release' }}
 
 on:
   push:
@@ -41,6 +41,11 @@ on:
     paths: [PUBLIC_PIN]
   workflow_dispatch:
     inputs:
+      rehearse_caller:
+        description: "Only check push policy via manual dispatch. Select drill for staging only."
+        required: false
+        type: boolean
+        default: false
       drill:
         description: "Staging drill: the prod jobs run against staging, nothing is tagged or attached"
         required: false
@@ -58,14 +63,32 @@ env:
   PUBLIC_REPO: open-artifacts-ai/open-artifacts
 
 concurrency:
-  group: release
+  group: ${{ inputs.rehearse_caller && 'release-caller-check' || 'release' }}
   cancel-in-progress: false
 
 jobs:
+  # Use the exact reusable workflow that mints the gate's JWTs. With the
+  # old trigger, a rehearsal verifies push support without tagging, signing,
+  # deploying, touching fixtures or running the suite. Never remove the
+  # dispatch path until both environments accept the candidate identity.
+  caller:
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/redline-staging.yml
+    with:
+      tag: caller-check
+      caller_only: true
+      planned_event: ${{ inputs.rehearse_caller && 'push' || github.event_name }}
+      prod_inventory: ${{ !inputs.drill }}
+
   # Checks the public release once, creates the cloud tag at github.sha (not
   # in a drill), builds or reuses the prebuild of this commit, and resolves
   # both target lists from this commit for every later job.
   build:
+    needs: caller
+    if: ${{ !inputs.rehearse_caller }}
     runs-on: ubuntu-latest
     environment: release-app
     permissions:

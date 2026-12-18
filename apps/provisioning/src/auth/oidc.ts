@@ -1,6 +1,7 @@
 import {
   type Pins,
   pinsFromEnv,
+  releaseEvents,
   type VerifyOptions,
   verify,
 } from "@oa/gh-oidc";
@@ -183,6 +184,7 @@ export async function oidcPrincipal(
     sub: claims.sub,
     authAt: null,
     oidcWorkflow: workflow,
+    releaseEvents: releaseEvents(claims),
     ...(testInstallMode ? { testInstallMode } : {}),
     ...(testAdmin
       ? {

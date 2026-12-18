@@ -1,4 +1,8 @@
-import { verify as ghVerify } from "@oa/gh-oidc";
+import {
+  verify as ghVerify,
+  RELEASE_EVENTS_HEADER,
+  releaseEvents,
+} from "@oa/gh-oidc";
 import { authenticate, type OidcVars, type Verify } from "./auth.ts";
 import { health } from "./health.ts";
 import { listHosts, oneHost } from "./hosts.ts";
@@ -59,8 +63,12 @@ export function makeWorker(deps: { verify: Verify; now: () => number }) {
           }
           case "/installs":
             return await listInstalls(env.PLATFORM_DB, env.HOSTS);
-          case "/health":
-            return await health(env.PLATFORM_DB);
+          case "/health": {
+            const response = await health(env.PLATFORM_DB);
+            const events = releaseEvents(auth.claims);
+            if (events) response.headers.set(RELEASE_EVENTS_HEADER, events);
+            return response;
+          }
           default:
             return await postProdclean(
               request,

@@ -33,7 +33,9 @@ import {
 import {
   ACTIVE_STATUSES,
   gateRefusal,
+  RELEASE_WINDOW,
   readGate,
+  releaseAttempts,
   rerunComing,
 } from "./release-gate.ts";
 import {
@@ -444,6 +446,13 @@ const summaryPin = (p: Pin) => `[${p.tag}](${publicUrl}/commit/${p.sha})`;
 const mainLink = (o: Watch, main: Main) =>
   `[main at ${main.head.slice(0, 7)}](${repoUrl(o)}/blob/${main.head}/PUBLIC_PIN) pins ${summaryPin(main.pin)}`;
 
+function recentReleases(o: Watch) {
+  return releaseAttempts(
+    mainRuns(o, "release", `per_page=${RELEASE_WINDOW}`),
+    (run) => run.display_title,
+  );
+}
+
 function inspectRelease(
   o: Watch,
   main: Main,
@@ -452,7 +461,7 @@ function inspectRelease(
 ) {
   // Always look up the current run. A delayed attempt-one event cannot
   // replay an old deployment or undo a newer retry's successful close.
-  const [run, ...recent] = mainRuns(o, "release", "per_page=10");
+  const [run, ...recent] = recentReleases(o);
   if (!run) {
     out.summary.push("Production · no release observed");
     return;
@@ -974,7 +983,7 @@ export function repair(o: Watch, expected: string, write: Exec): boolean {
       latestPinCi(r, a.branch, a.head)?.id !== a.id
     )
       return false;
-  } else if (mainRuns(o, "release", "per_page=1")[0]?.id !== a.id) return false;
+  } else if (recentReleases(o)[0]?.id !== a.id) return false;
   const run = r.json<Run>(`actions/runs/${a.id}`);
   if (
     run.id !== a.id ||

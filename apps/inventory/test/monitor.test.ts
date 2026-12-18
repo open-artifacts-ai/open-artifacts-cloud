@@ -168,12 +168,12 @@ async function monitor(
   };
 }
 
-const dirtyInstall = (w: World) => {
+const dirtyInstall = (w: World, contentHost = "acme.open-artifacts.page") => {
   w.installs = [
     {
       id: ID,
       appHost: HOST,
-      contentHost: "c.example",
+      contentHost,
       state: "active",
       testHooks: false,
       mode: "serving",
@@ -227,6 +227,15 @@ describe("prodclean-monitor", () => {
         detail: `prodClean ${ID}: /healthz testHooks is true`,
       },
     ]);
+  });
+
+  it("reports a mismatched legacy host pair before probing the tenant", async () => {
+    const w = world();
+    dirtyInstall(w, "other.open-artifacts.page");
+    const r = await monitor(w);
+    expect(r.line).toBe("prod-clean: fail (inventory_bad)");
+    expect(r.posted).toMatchObject([{ ok: false, code: "inventory_bad" }]);
+    expect(r.calls.some((c) => c.url.endsWith("/healthz"))).toBe(false);
   });
 
   for (const k of [

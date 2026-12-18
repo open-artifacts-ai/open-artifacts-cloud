@@ -224,6 +224,15 @@ async function on(version: string, over: OnOver = {}) {
   return id;
 }
 
+async function shared(over: OnOver = {}) {
+  const id = await on("0.92.0", over);
+  await db
+    .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+    .bind(id)
+    .run();
+  return id;
+}
+
 const fleetJobs = () =>
   rows(
     "SELECT * FROM jobs WHERE actor_key = ?1 ORDER BY created_at, request_id",
@@ -699,17 +708,75 @@ describe("the rollout", () => {
     await job(busy, { kind: "suspend", workflow: "manage_install" });
     await on("0.94.0");
     await on(TARGET);
-    const shared = await on("0.92.0");
-    await db
-      .prepare("UPDATE installs SET topology='shared' WHERE id=?")
-      .bind(shared)
-      .run();
+    await shared();
     // The control: it does move, so the rest are out for their own reasons.
     const fine = await on("0.92.0", { created: 90 });
     const f = fakes({ canary });
     await fleetDue(f.env, NOW, f.opts);
     expect(await queued()).toEqual([fine]);
   });
+
+  it("probes and smokes the shared canary against the live App in a fully shared fleet", async () => {
+    const canary = await shared();
+    await shared({ serving: "paused" });
+    const f = fakes({ canary, answers: new Map([[canary, TARGET]]) });
+    const version = vi.fn(async () => TARGET);
+    const env = { ...f.env, SHARED_TASKS: { version } };
+    const run = await fleetPass(env, NOW, f.opts);
+    expect(run.reason).toBe("fleet_done");
+    expect(version).toHaveBeenCalledTimes(1);
+    expect(f.probed).toEqual([canary]);
+    expect(f.smokes).toHaveLength(1);
+    await fleetMarks(env, NOW + MIN);
+    expect(await stateKeys(FLEET_BLOCKED_PREFIX)).toEqual([]);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([
+      FLEET_DONE_PREFIX + TARGET,
+    ]);
+    expect(await fleetJobs()).toEqual([]);
+  });
+
+  it.each([
+    "mixed",
+    "paused",
+    "old App",
+    "missing binding",
+    "stale route",
+    "unverified",
+  ])(
+    "holds a shared canary without upgrading any tenant: %s",
+    async (fault) => {
+      const canary = await shared(
+        fault === "paused" ? { serving: "paused" } : {},
+      );
+      if (fault === "mixed") await on("0.92.0");
+      if (fault === "unverified")
+        await db
+          .prepare("DELETE FROM platform_state WHERE key=?")
+          .bind(FLEET_VERIFIED_PREFIX + TARGET)
+          .run();
+      const f = fakes({
+        canary,
+        answers: new Map([
+          [canary, fault === "stale route" ? "0.92.0" : TARGET],
+        ]),
+      });
+      const env = {
+        ...f.env,
+        SHARED_TASKS:
+          fault === "missing binding"
+            ? undefined
+            : {
+                version: async () => (fault === "old App" ? "0.92.0" : TARGET),
+              },
+      };
+      const run = await fleetPass(env, NOW, f.opts);
+      expect(run.reason).not.toBe("fleet_done");
+      if (fault === "paused" || fault === "mixed") expect(f.probed).toEqual([]);
+      expect(f.smokes).toEqual([]);
+      expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([]);
+      expect(await fleetJobs()).toEqual([]);
+    },
+  );
 
   it("a red-line, suspended, paused or missing canary stops the rollout", async () => {
     for (const canary of [

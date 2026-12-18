@@ -44,6 +44,25 @@ export const commitOk = (c: Commit) =>
 
 /** Workflows that must be idle before main's pin moves (#309, #642, #729). */
 export const RELEASE_WORKFLOW = "release.yml";
+export const RELEASE_WINDOW = 30;
+
+// Gate, watcher and retry must agree on which run actually attempted a
+// release. A manual policy check never builds a release or runs prod.
+export function releaseAttempts<T extends { event: string }>(
+  runs: T[],
+  title: (r: T) => string,
+): T[] {
+  if (!Array.isArray(runs) || runs.length > RELEASE_WINDOW)
+    throw new Error("unreadable release runs");
+  const attempts = runs.filter(
+    (r) =>
+      r.event !== "workflow_dispatch" || title(r) !== "release (caller check)",
+  );
+  if (!attempts.length && runs.length === RELEASE_WINDOW)
+    throw new Error("cannot determine latest release behind caller checks");
+  return attempts;
+}
+
 export const GATE_WORKFLOWS = [RELEASE_WORKFLOW, "deploy-hosted-platform.yml"];
 export const ACTIVE_STATUSES = [
   "waiting",
@@ -140,20 +159,19 @@ export function readGate(exec: Exec, repo: string, mainPin: string): Gate {
       if (n > 0 && !busy.includes(wf)) busy.push(wf);
     }
     if (wf !== RELEASE_WORKFLOW) continue;
+    // A read-only rehearsal cannot supersede a failed real release. Its
+    // own failure is never retried by release-watch.
     const rows = JSON.parse(
       gh(exec, [
         "api",
-        `repos/${repo}/actions/workflows/${wf}/runs?status=completed&branch=main&per_page=1`,
+        `repos/${repo}/actions/workflows/${wf}/runs?status=completed&branch=main&per_page=${RELEASE_WINDOW}`,
         "--jq",
         "[.workflow_runs[] | {id, status, conclusion, attempt: .run_attempt, event, title: .display_title, branch: .head_branch, at: .updated_at}]",
       ]),
     ) as Omit<ReleaseRun, "workflow">[];
-    if (!Array.isArray(rows) || rows.length > 1)
-      throw new Error(`unreadable ${wf} runs`);
-    if (!rows.length) continue;
-    const r = rows[0];
+    const [r] = releaseAttempts(rows, (row) => row.title);
+    if (!r) continue;
     if (
-      !r ||
       !Number.isSafeInteger(r.id) ||
       r.id < 1 ||
       !Number.isSafeInteger(r.attempt) ||
