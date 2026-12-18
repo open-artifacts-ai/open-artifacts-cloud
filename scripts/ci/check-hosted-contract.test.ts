@@ -254,6 +254,19 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next).ok).toBe(true);
   });
 
+  it("limits the cloud review of ask_follows to that one addition", () => {
+    const file = "0119_ask_follows.sql";
+    const next = fresh();
+    next.migrations[file] = "unmarked";
+    expect(report(bootstrap, next).ok).toBe(true);
+    expect(report(next, bootstrap).ok).toBe(false);
+    const changed = structuredClone(next);
+    changed.migrations[file] = "additive-reviewed";
+    expect(report(next, changed).ok).toBe(false);
+    next.migrations["0119_other.sql"] = "unmarked";
+    expect(report(bootstrap, next).ok).toBe(false);
+  });
+
   it("requires cloud review of omissions, new exclusions, binding policy and migration changes", () => {
     const changes: ((c: HostedContract) => unknown)[] = [
       (c) => {
@@ -485,6 +498,28 @@ describe("reconciliation", () => {
     await expect(check("--pin", get, root)).rejects.toThrow(
       "previous PUBLIC_PIN",
     );
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("refuses missing or replaced ask_follows SQL even if its marker stays unmarked", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    const file = "0119_ask_follows.sql";
+    const sql = join(dir, "apps/server/migrations", file);
+    const next = fresh();
+    next.migrations[file] = "unmarked";
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(next));
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    vi.stubEnv("BASE_PIN", LEGACY_SHA);
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    mkdirSync(join(dir, "apps/server/migrations"), { recursive: true });
+    writeFileSync(sql, "CREATE TABLE another (id TEXT);");
+    expect(await check("--pin", get, root)).toBe(false);
+    vi.stubEnv("BASE_PIN", sha);
+    expect(await check("--pin", get, root)).toBe(false);
     expect(get).not.toHaveBeenCalled();
   });
 });

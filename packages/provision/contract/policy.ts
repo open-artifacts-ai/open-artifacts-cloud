@@ -2,6 +2,17 @@ import { isDeepStrictEqual } from "node:util";
 import { bootstrap } from "./read.ts";
 import type { HostedContract, RateLimit } from "./schema.ts";
 
+// Cloud reviews for additions shipped without a public SQL marker. The
+// JSON-only preview knows the name. Full pin CI verifies the SQL bytes.
+export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
+  // v0.532.1 creates an empty ask_follows table and four indexes on it.
+  // The scope check and cascading foreign keys affect only the new rows.
+  [
+    "0119_ask_follows.sql",
+    "737d9e5ac1cd1bef48fb4220454bdf4a4624f2e081788300a02fde919129d8a6",
+  ],
+]);
+
 // Only cloud can waive the conservative per-install ledger. A stable ID
 // alone is insufficient: moving an exemption to a new route, binding,
 // condition, prefix or scope needs another review.
@@ -97,7 +108,10 @@ function compatibleAddition(
     }
     case "migrations":
       // SQL and oa:verify still have to pass the ordinary full pin checks.
-      return next.migrations[key] !== "unmarked";
+      return (
+        next.migrations[key] !== "unmarked" ||
+        reviewedAdditiveMigrations.has(key)
+      );
     case "durableObjects":
       // Installs that already applied a tag never run that step again.
       // A new step may introduce multiple classes, all still unbound.

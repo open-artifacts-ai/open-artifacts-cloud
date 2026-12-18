@@ -2,10 +2,13 @@
 // exactly one non-executable Git blob. No checkout, imports, PR patches,
 // candidate URLs, shell commands, generated code or changes to the pin.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compareContracts } from "../../packages/provision/contract/policy.ts";
+import {
+  compareContracts,
+  reviewedAdditiveMigrations,
+} from "../../packages/provision/contract/policy.ts";
 import {
   bootstrap,
   CONTRACT_PATH,
@@ -286,7 +289,23 @@ export async function check(
     throw new Error("Invalid PUBLIC_PIN");
   if (mode === "--pin") {
     // Ordinary pin CI has already verified the released checkout's SHA.
-    const { data, legacy } = readPin(join(root, "../public"), pin);
+    const publicRoot = join(root, "../public");
+    const { data, legacy } = readPin(publicRoot, pin);
+    // The v1 export carries only the marker. Check the reviewed file even
+    // when the pin or the marker is unchanged, and only on a release checkout.
+    for (const [file, digest] of reviewedAdditiveMigrations) {
+      if (data.migrations[file] !== "unmarked") continue;
+      const path = join(publicRoot, "apps/server/migrations", file);
+      const info = lstatSync(path, { throwIfNoEntry: false });
+      if (
+        !info?.isFile() ||
+        info.size > LIMIT ||
+        createHash("sha256").update(readFileSync(path)).digest("hex") !== digest
+      ) {
+        console.error(`Missing or changed cloud-reviewed migration: ${file}`);
+        return false;
+      }
+    }
     const previous = process.env.BASE_PIN;
     if (!exactSha(previous)) throw new Error("Missing previous PUBLIC_PIN");
     const outcome = report(
