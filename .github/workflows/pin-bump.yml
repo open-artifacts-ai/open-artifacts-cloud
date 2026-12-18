@@ -3,9 +3,16 @@
 # fresh runner and pushes the pin commit to pin-land/<tag>, where CI decides and
 # pin-land.yml moves main. No PR is opened and nothing is armed here.
 name: pin-bump
+# Receipt only. Recovery never supplies a ref, tag or SHA to the planner.
+run-name: ${{ inputs.recovery && format('pin-bump recovery {0}', inputs.recovery) || 'pin-bump' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      recovery:
+        description: Optional reconciliation receipt
+        required: false
+        type: string
   # A main advance can change the pin or invalidate a prepared lockfile.
   push:
     branches: [main]

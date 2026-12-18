@@ -1,137 +1,111 @@
-# Watches the `release` workflow (cloud #729): one release is one run, so one
-# watcher covers it. It also watches pin-bump and pin-land: a red run of
-# either writes a message on one open issue "pin failed: <workflow>" and
-# reruns nothing; a later green run of the same workflow closes it. A green
-# run in which no job ran (an idle event) closes nothing.
-# Attempt 1 fails: one message on the issue "release failed: <tag>" (label
-# blocker; the tag comes from PUBLIC_PIN at the run's head sha, because the
-# run-name is only `release` or `release (drill)`), and the failed jobs are rerun once. Attempt 2 fails: "gave up" on
-# the same issue, nothing is rerun. A green attempt closes the issue. A
-# cancelled run is left alone. A drill run (run-name ends "(drill)") is watched
-# the same way under the title "release drill failed: <tag>".
-# The rerun uses the release App token from the main-only release-app
-# Environment, so its completion fires this workflow again as a person's rerun
-# does. Issue writes use the default token. No new secret.
+# A completion is a wakeup, never proof of delivery. All wakeups and the
+# backstop read current state. Only the normal pin workflows move pin refs.
 name: release-watch
 on:
   workflow_run:
     workflows: [release, pin-bump, pin-land]
     types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "*/5 * * * *"
 permissions: {}
+# One writer per repository across events AND sweeps. A displaced completion
+# is recovered from current runs, attempts, pins and open blockers. Dispatches
+# enter the existing pin-bump / pin-land groups. Reruns keep the original group.
 concurrency:
-  group: release-watch-${{ github.event.workflow_run.name }}
+  group: release-watch
   cancel-in-progress: false
+
+env:
+  PIN_BUMP_DIRECT: ${{ vars.PIN_BUMP_DIRECT }}
+
 jobs:
-  decide:
-    if: >-
-      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      github.event.workflow_run.head_branch == 'main'
+  observe:
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      actions: read
+    permissions: &read
       contents: read
+      actions: read
+      checks: read
+      issues: read
     outputs:
-      action: ${{ steps.decide.outputs.action }}
-      tag: ${{ steps.decide.outputs.tag }}
-      title: ${{ steps.decide.outputs.title }}
+      issues: ${{ steps.observe.outputs.issues }}
+      repair: ${{ steps.observe.outputs.repair }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           sparse-checkout: |
             scripts/ci
             .nvmrc
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - &node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
-      - id: decide
-        name: Decide from the run's jobs
+      - id: observe
+        name: Reconcile pins and release attempts (read only)
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          STATUS: ${{ github.event.workflow_run.status }}
-          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-          RUN_NAME: ${{ github.event.workflow_run.display_title }}
-          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          RUN_URL: ${{ github.event.workflow_run.html_url }}
-          BODY_FILE: ${{ runner.temp }}/release-watch-body.md
-        run: node --experimental-strip-types scripts/ci/release-watch.ts decide
-      - name: Upload issue body
-        if: contains(fromJSON('["rerun","gaveup","pinfailed","close"]'), steps.decide.outputs.action)
+          REPORT_FILE: ${{ runner.temp }}/release-watch.md
+        run: node --experimental-strip-types scripts/ci/reconcile-release.ts observe
+      # The job summary already holds the evidence. Neither writer needs an
+      # upload or download to succeed, even when the artifact service is down.
+      - name: Retain the report
+        if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-watch-body
-          path: ${{ runner.temp }}/release-watch-body.md
+          name: release-watch-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-watch.md
           retention-days: 7
 
   issue:
-    needs: decide
-    if: >-
-      github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      contains(fromJSON('["rerun","gaveup","pinfailed","close"]'), needs.decide.outputs.action)
+    needs: observe
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && github.ref == 'refs/heads/main' && needs.observe.outputs.issues != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
+      actions: read
+      checks: read
       issues: write
     steps:
-      - name: Download issue body
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-watch-body
-          path: ${{ runner.temp }}/release-watch-body
-      - name: Keep the issue for this tag in step
+      - *checkout
+      - *node
+      - name: Verify the current pin and update changed blockers
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          ACTION: ${{ needs.decide.outputs.action }}
-          TITLE: ${{ needs.decide.outputs.title }}
-          BODY_FILE: ${{ runner.temp }}/release-watch-body/release-watch-body.md
-        run: |
-          set -euo pipefail
-          open=$(gh api --paginate --slurp "repos/$REPO/issues?state=open&labels=blocker&per_page=100" | jq -r '[.[][] | select(.pull_request == null and .title == env.TITLE) | .number][0] // empty')
-          case "$ACTION" in
-            close)
-              if [ -n "$open" ]; then
-                gh issue comment "$open" --repo "$REPO" --body-file "$BODY_FILE"
-                gh issue close "$open" --repo "$REPO"
-              fi
-              ;;
-            rerun|gaveup|pinfailed)
-              if [ -n "$open" ]; then
-                gh issue comment "$open" --repo "$REPO" --body-file "$BODY_FILE"
-              else
-                labels=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
-                grep -qx blocker <<< "$labels" || gh label create blocker --repo "$REPO" --description "Blocks a release or a merge" --color B60205
-                gh issue create --repo "$REPO" --title "$TITLE" --label blocker --body-file "$BODY_FILE"
-              fi
-              ;;
-            *) echo "action is '$ACTION': nothing to write" ;;
-          esac
+          ISSUE_KEYS: ${{ needs.observe.outputs.issues }}
+          REPORT_FILE: ${{ runner.temp }}/blocker.json
+        run: node --experimental-strip-types scripts/ci/reconcile-release.ts report
 
-  rerun:
-    needs: decide
+  repair:
+    # Give the reporter the first chance to persist the failed attempt. A
+    # skipped job or a notification outage must not suppress a valid retry.
+    needs: [observe, issue]
     if: >-
+      !cancelled() && needs.observe.result == 'success' &&
       github.repository == 'open-artifacts-ai/open-artifacts-cloud' &&
-      needs.decide.outputs.action == 'rerun'
+      github.ref == 'refs/heads/main' && needs.observe.outputs.repair != ''
     runs-on: ubuntu-latest
-    environment: release-app
     timeout-minutes: 5
-    permissions: {}
+    environment: release-app
+    permissions: *read
     steps:
+      - *checkout
+      - *node
       - id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-actions: write
-      - name: Rerun the failed jobs once
+      - name: Re-read the exact state and request one normal workflow action
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: gh run rerun "$RUN_ID" --failed --repo "$REPO"
+          GH_TOKEN: ${{ github.token }}
+          REPAIR_TOKEN: ${{ steps.app.outputs.token }}
+          REPAIR_KEY: ${{ needs.observe.outputs.repair }}
+        run: node --experimental-strip-types scripts/ci/reconcile-release.ts repair

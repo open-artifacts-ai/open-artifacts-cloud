@@ -40,6 +40,19 @@ describe("gh retry", () => {
     expect(s.calls()).toBe(1);
   });
 
+  it.each([401, 403, 429])(
+    "never retries a timeout mentioning HTTP %i",
+    (code) => {
+      const s = script([
+        fail(`Gateway timeout (HTTP ${code})`),
+        ok("unexpected"),
+      ]);
+      expect(() => gh(s.exec, ["api", "x"])).toThrow(String(code));
+      expect(s.calls()).toBe(1);
+      expect(sleeps).toEqual([]);
+    },
+  );
+
   it("GraphQL's 502 wording is transient too (pin-land, 11-25)", () => {
     const s = script([
       fail('non-200 OK status code: 502 Bad Gateway body: "<html>502</html>"'),
