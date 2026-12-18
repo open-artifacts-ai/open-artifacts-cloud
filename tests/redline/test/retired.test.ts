@@ -71,7 +71,7 @@ describe("retired live cases (#1235)", () => {
     const retiredActive = probeCases().filter((p) =>
       RETIRED_SURFACE_NAMES.has(p.name),
     ).length;
-    expect(RETIRED_SURFACE_NAMES.size).toBe(203);
+    expect(RETIRED_SURFACE_NAMES.size).toBe(204);
     // 79 non-surface retired cases plus every still-present retired surface probe
     // (dropping a retired route in public removes it from probeCases() cleanly).
     expect(SPLIT_RETIRED).toHaveLength(79 + retiredActive);

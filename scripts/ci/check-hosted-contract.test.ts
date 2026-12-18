@@ -254,6 +254,42 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next).ok).toBe(true);
   });
 
+  it("accepts only the reviewed interactive agent profile GET and its exact gate", () => {
+    const route = "GET /api/v1/artifacts/:id/agent-profile";
+    const view = { auth: "artifact", action: "view" } as const;
+    const rule = {
+      ...view,
+      interactive: true,
+      runtimeFlags: ["artifacts.viewer_presence"],
+    } satisfies HostedContract["routes"][string];
+    const next = fresh();
+    next.routes[route] = rule;
+    expect(report(bootstrap, next).ok).toBe(true);
+    expect(report(next, bootstrap).ok).toBe(false);
+
+    for (const other of [
+      view, // Even though plain view is already a known scoped gate.
+      { ...view, interactive: true },
+      { ...view, runtimeFlags: rule.runtimeFlags },
+      { ...rule, runtimeFlags: ["artifacts.agent_actions"] },
+      { ...rule, action: "publish" },
+      { ...rule, guestAction: "view" },
+      { ...rule, readOnlyToken: true },
+      { auth: "public" },
+    ] satisfies HostedContract["routes"][string][]) {
+      const changed = fresh();
+      changed.routes[route] = other;
+      expect(report(bootstrap, changed).ok, JSON.stringify(other)).toBe(false);
+      expect(report(next, changed).ok).toBe(false);
+    }
+
+    for (const key of [route.replace("GET", "POST"), `${route}s`]) {
+      const other = fresh();
+      other.routes[key] = rule;
+      expect(report(bootstrap, other).ok, key).toBe(false);
+    }
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();

@@ -1,6 +1,9 @@
-// Surface cases approved for retirement on the red-line split page (#264).
+// Surface cases with reviewed replacements in PR CI (#264).
 // Future additions at PUBLIC_PIN stay live until their replacement is reviewed.
 export const RETIRED_SURFACE_NAMES: ReadonlySet<string> = new Set([
+  // Public #5073. The hosted matrix uses an interactive cookie and enables
+  // artifacts.viewer_presence. A hook session gets 404 before validation.
+  "artifact agent profile [session]",
   "artifact artifact agents [session]",
   "artifact artifact mention candidates [session]",
   "artifact ask slots [session]",
