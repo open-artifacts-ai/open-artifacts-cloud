@@ -889,7 +889,7 @@ async function portal(
 const AI_SCOPE_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
 const AI_USER_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const AI_TOPUPS_SQL =
-  "SELECT grant_id, pack_usd, credit_micro_usd, kind, stripe_session_id, stripe_event_id, user_id, created_at FROM ai_topups WHERE install_id = ?1 ORDER BY created_at ASC LIMIT 500";
+  "SELECT grant_id, pack_usd, credit_micro_usd, kind, stripe_session_id, stripe_event_id, user_id, created_at FROM ai_topups WHERE install_id = ?1 ORDER BY created_at DESC, grant_id DESC LIMIT 500";
 const AI_AUTO_RELOAD_READ_SQL =
   "SELECT enabled FROM ai_auto_reload WHERE install_id = ?1";
 const AI_AUTO_RELOAD_UPSERT_SQL =

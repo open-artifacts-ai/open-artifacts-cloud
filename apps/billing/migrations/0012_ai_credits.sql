@@ -17,7 +17,11 @@ CREATE TABLE IF NOT EXISTS ai_topups (
 );
 
 CREATE INDEX IF NOT EXISTS ai_topups_install_created
-  ON ai_topups (install_id, created_at ASC);
+  ON ai_topups (install_id, created_at DESC, grant_id DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ai_topups_payment_intent
+  ON ai_topups (stripe_payment_intent_id)
+  WHERE stripe_payment_intent_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ai_auto_reload (
   install_id TEXT PRIMARY KEY,

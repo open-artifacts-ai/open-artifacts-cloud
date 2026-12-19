@@ -761,7 +761,7 @@ const lapses = (ev: StripeEvent): boolean =>
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 
 const INVOICE_ID = /^in_[A-Za-z0-9]{1,255}$/;
-const SESSION_ID = /^cs_[A-Za-z0-9_]{1,120}$/;
+const SESSION_ID = /^cs_[A-Za-z0-9_]{1,119}$/;
 const PAYMENT_INTENT_ID = /^pi_[A-Za-z0-9_]{1,255}$/;
 const AI_SCOPE_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
 const AI_USER_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -773,7 +773,7 @@ const OVERAGE_PAID_SQL = `UPDATE overage SET paid_at = max(coalesce(paid_at, 0),
 const OVERAGE_VOID_SQL = `UPDATE overage SET voided_at = max(coalesce(voided_at, 0), ?4)${OVERAGE_GUARD}`;
 const OVERAGE_FAILED_SQL = `UPDATE overage SET failed_at = max(coalesce(failed_at, 0), ?4), amount_due = coalesce(?6, amount_due), payment_attempts = payment_attempts + 1${OVERAGE_GUARD}`;
 const AI_TOPUP_INSERT_SQL =
-  "INSERT INTO ai_topups (grant_id, install_id, stripe_session_id, stripe_event_id, stripe_payment_intent_id, pack_usd, credit_micro_usd, kind, user_id, scope_id, created_at) SELECT ?1, t.install_id, ?2, ?3, ?4, ?5, ?6, 'prepaid_topup', ?7, ?8, ?9 FROM tiers t WHERE t.stripe_customer_id = ?10 AND t.install_id = ?11 AND changes() = 1 ON CONFLICT (stripe_session_id) DO NOTHING";
+  "INSERT INTO ai_topups (grant_id, install_id, stripe_session_id, stripe_event_id, stripe_payment_intent_id, pack_usd, credit_micro_usd, kind, user_id, scope_id, created_at) SELECT ?1, t.install_id, ?2, ?3, ?4, ?5, ?6, 'prepaid_topup', ?7, ?8, ?9 FROM tiers t WHERE t.stripe_customer_id = ?10 AND t.install_id = ?11 AND changes() = 1 ON CONFLICT DO NOTHING";
 
 const isAiTopupCheckout = (ev: StripeEvent): boolean =>
   (ev.type === "checkout.session.completed" ||
@@ -835,6 +835,7 @@ async function aiTopupPayment(
     m.credit_micro_usd === undefined ||
     m.credit_micro_usd === String(creditMicroUsd);
   if (
+    !(ev.created > 0) ||
     typeof install !== "string" ||
     !OVERAGE_INSTALL.test(install) ||
     typeof sessionId !== "string" ||

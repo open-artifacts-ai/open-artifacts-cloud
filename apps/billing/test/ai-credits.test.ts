@@ -572,6 +572,19 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
       ).status,
     ).toBe(200);
 
+    // Same PaymentIntent on a different session/event is also deduplicated.
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_AiTopup002b",
+            sessionId: "cs_test_ai_paid_1_dup_pi",
+            paymentIntent: "pi_test_ai_1",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+
     const count = await db
       .prepare("SELECT COUNT(*) AS n FROM ai_topups")
       .first<{ n: number }>();
@@ -584,6 +597,7 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
           topupWebhookBody({
             id: "evt_AiTopup003",
             sessionId: "cs_test_ai_paid_tax",
+            paymentIntent: "pi_test_ai_tax",
             amountSubtotal: 2000,
             amountTotal: 2165,
             metadata: { pack_usd: "20", credit_micro_usd: "20000000" },
@@ -598,6 +612,57 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
           .first<{ n: number }>()
       )?.n,
     ).toBe(2);
+  });
+
+  it("returns the 500 newest grants when an install exceeds 500 lifetime top-ups", async () => {
+    await seedCustomers();
+    const stmt = db.prepare(
+      "INSERT INTO ai_topups (grant_id, install_id, stripe_session_id, stripe_event_id, stripe_payment_intent_id, pack_usd, credit_micro_usd, kind, user_id, scope_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 5, 5000000, 'prepaid_topup', 'usr_alice_1', 'workspace', ?6)",
+    );
+    const batch = [];
+    for (let i = 1; i <= 505; i++) {
+      const pad = String(i).padStart(4, "0");
+      batch.push(
+        stmt.bind(
+          `topup_cs_old_${pad}`,
+          A,
+          `cs_old_${pad}`,
+          `evt_old_${pad}`,
+          `pi_old_${pad}`,
+          (T - 1000 + i) * 1000,
+        ),
+      );
+    }
+    await db.batch(batch);
+
+    // Grant #506 lands via webhook at T (newer than all 505 historical grants).
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_AiTopup506",
+            sessionId: "cs_test_ai_506",
+            paymentIntent: "pi_test_ai_506",
+            created: T,
+          }),
+        )
+      ).status,
+    ).toBe(200);
+
+    const res = await call(
+      new Request(`${ORIGIN}/ai/topups`, {
+        method: "GET",
+        headers: { "x-oa-gate-install": A },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      grants: Array<{ grantId: string; createdAt: number }>;
+    };
+    expect(body.grants).toHaveLength(500);
+    expect(body.grants[0]?.grantId).toBe("topup_cs_test_ai_506");
+    expect(body.grants[1]?.grantId).toBe("topup_cs_old_0505");
+    expect(body.grants[499]?.grantId).toBe("topup_cs_old_0007");
   });
 
   it("ignores unpaid, wrong-currency, wrong-amount, wrong-livemode, and cross-tenant top-up webhooks; 409s young unknown customers", async () => {
@@ -660,6 +725,31 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
             id: "evt_BadLive",
             sessionId: "cs_bad_live",
             livemode: true,
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    // Oversized session id (would produce 129-char grantId)
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_BadLongSession",
+            sessionId: `cs_${"a".repeat(120)}`,
+            paymentIntent: "pi_bad_long_sess",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    // Non-positive created timestamp
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_BadCreated",
+            sessionId: "cs_bad_created",
+            paymentIntent: "pi_bad_created",
+            created: 0,
           }),
         )
       ).status,
