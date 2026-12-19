@@ -943,7 +943,7 @@ const DELETED = [
 /**
  * Workflows allowed an on.workflow_run trigger. The first three are this
  * repo's. The overlay tree these tests also run in holds the public repo's
- * workflows, and three of those listen too; they are not ours to remove.
+ * workflows, and five of those listen too; they are not ours to remove.
  */
 const WORKFLOW_RUN_OK = [
   "release-watch.yml",
@@ -952,6 +952,8 @@ const WORKFLOW_RUN_OK = [
 ];
 const PUBLIC_WORKFLOW_RUN = [
   "flaky-tracker.yml",
+  "landing-preview-cleanup.yml",
+  "landing-publish.yml",
   "release-alert.yml",
   "release-cadence.yml",
 ];

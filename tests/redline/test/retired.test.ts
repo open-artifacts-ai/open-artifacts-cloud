@@ -12,7 +12,7 @@ import {
 } from "../src/retired.ts";
 import { SPLIT_RETIRED } from "../src/retired-split.ts";
 import { RETIRED_SURFACE_NAMES } from "../src/retired-surface-names.ts";
-import { probeCases, readRepoFile } from "../src/surfaces.ts";
+import { probeCases, readRepoFile, resolveCitations } from "../src/surfaces.ts";
 
 const manifest = () => {
   const loaded = loadManifest();
@@ -254,6 +254,60 @@ describe("a skipped test is no replacement (cloud #264 step 2)", () => {
     expect(gaps(text)).toEqual([
       'r: no test "the case" under "outer" in x.test.ts',
     ]);
+  });
+
+  it("testAliases accept an explicit transition title while keeping skips and renames strict", () => {
+    const c = {
+      file,
+      describe: "outer",
+      test: "new title",
+      testAliases: ["old title"],
+    };
+    const withTitle = (head: string) =>
+      `describe("outer", () => {\n  ${head}, () => {});\n});\n`;
+    expect(citedTestGaps("r", c, withTitle('it("new title"'))).toEqual([]);
+    expect(citedTestGaps("r", c, withTitle('it("old title"'))).toEqual([]);
+    expect(
+      resolveCitations([["r", [c]]], () => withTitle('it("old title"')),
+    ).toEqual([]);
+    expect(citedTestGaps("r", c, withTitle('it.skip("old title"'))).toEqual([
+      'r: the cited test "new title" in x.test.ts is skipped',
+    ]);
+    expect(citedTestGaps("r", c, withTitle('it("unrelated"'))).toEqual([
+      'r: no test "new title" under "outer" in x.test.ts',
+    ]);
+    expect(
+      resolveCitations([["r", [c]]], () => withTitle('it("unrelated"')),
+    ).toEqual(['r: no test "new title" in x.test.ts']);
+  });
+
+  it("robots.txt citation resolves on both pre- and post-#5186 titles, and flags unlisted renames", () => {
+    const f = "apps/server/test/skeleton.test.ts";
+    const oldTitle =
+      "robots.txt on the app host: only the agent guides are open";
+    const newTitle =
+      "robots.txt on the app host: only the agent guides are open, including /skill/*.md";
+    const withSkeleton = (fn: (t: string) => string) =>
+      retiredGaps(manifest(), (p) =>
+        p === f ? fn(readRepoFile(p) ?? "") : readRepoFile(p),
+      );
+    expect(withSkeleton((t) => t)).toEqual([]);
+    expect(
+      withSkeleton((t) =>
+        t.includes(newTitle)
+          ? t.replaceAll(newTitle, oldTitle)
+          : t.replaceAll(oldTitle, newTitle),
+      ),
+    ).toEqual([]);
+    const unlisted = withSkeleton((t) =>
+      t.replaceAll(newTitle, "renamed").replaceAll(oldTitle, "renamed"),
+    );
+    expect(unlisted).toContain(
+      `live/guard.test.ts > agent guides > a: /llms.txt is on the app host only; robots.txt opens only the guides: no test "${newTitle}" under "skeleton" in ${f}`,
+    );
+    expect(unlisted).toContain(
+      `live/guard.test.ts > agent guides > a: /llms.txt is on the app host only; robots.txt opens only the guides: no test "${newTitle}" in ${f}`,
+    );
   });
 
   it("on the real files: P44's cited test, or its whole suite, skipped is a gap", () => {

@@ -257,6 +257,16 @@ export interface Citation {
   file: string;
   describe: string;
   test?: string;
+  /** Exact prior/alternate test titles accepted across a public pin transition. */
+  testAliases?: readonly string[];
+}
+
+/** Every non-empty exact test title a citation accepts (`test` plus any `testAliases`). */
+export function citedTestNames(
+  c: Pick<Citation, "test" | "testAliases">,
+): string[] {
+  if (c.test === undefined) return [];
+  return [c.test, ...(c.testAliases ?? [])].filter((s) => s.length > 0);
 }
 
 const MATRIX = "apps/server/test/authz.surface-matrix.test.ts";
@@ -487,7 +497,10 @@ export function resolveCitations(
       else {
         if (!quoted(text, c.describe))
           gaps.push(`${name}: no describe "${c.describe}" in ${c.file}`);
-        if (c.test !== undefined && !quoted(text, c.test))
+        if (
+          c.test !== undefined &&
+          !citedTestNames(c).some((t) => quoted(text, t))
+        )
           gaps.push(`${name}: no test "${c.test}" in ${c.file}`);
       }
     }
