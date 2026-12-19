@@ -290,6 +290,42 @@ describe("semantic compatibility", () => {
     }
   });
 
+  it("accepts only the reviewed interactive bus agent profile GET and its exact gate", () => {
+    const route = "GET /api/v1/bus/agent-profile";
+    const connect = { auth: "org", action: "mcp.connect" } as const;
+    const rule = {
+      ...connect,
+      interactive: true,
+      runtimeFlags: ["agents.consolidated_view"],
+    } satisfies HostedContract["routes"][string];
+    const next = fresh();
+    next.routes[route] = rule;
+    expect(report(bootstrap, next).ok).toBe(true);
+    expect(report(next, bootstrap).ok).toBe(false);
+
+    for (const other of [
+      connect, // Even though plain mcp.connect is already a known scoped gate.
+      { ...connect, interactive: true },
+      // Unfixed v0.536.0 export omitted INTERACTIVE_ROUTES; must still require review.
+      { ...connect, runtimeFlags: rule.runtimeFlags },
+      { ...rule, runtimeFlags: ["artifacts.viewer_presence"] },
+      { ...rule, action: "github.read" },
+      { ...rule, readOnlyToken: true },
+      { auth: "public" },
+    ] satisfies HostedContract["routes"][string][]) {
+      const changed = fresh();
+      changed.routes[route] = other;
+      expect(report(bootstrap, changed).ok, JSON.stringify(other)).toBe(false);
+      expect(report(next, changed).ok).toBe(false);
+    }
+
+    for (const key of [route.replace("GET", "POST"), `${route}s`]) {
+      const other = fresh();
+      other.routes[key] = rule;
+      expect(report(bootstrap, other).ok, key).toBe(false);
+    }
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();

@@ -2106,24 +2106,22 @@ async function writeStripe(
   env: Env,
   install: string,
   now: number,
+  preloaded?: Latest,
 ): Promise<boolean> {
   const db = env.BILLING_DB;
-  const first = await db
-    .prepare(CONTACT_LATEST_SQL)
-    .bind(install)
-    .first<Latest>();
+  const first =
+    preloaded ??
+    (await db.prepare(CONTACT_LATEST_SQL).bind(install).first<Latest>());
   if (!first) return true;
   if (settled(first)) return true;
-  const start = await db
-    .prepare(STRIPE_START_SQL)
-    .bind(install, now)
-    .first<{ stripe_gen: number }>();
+  const [startRes, curRes] = await db.batch([
+    db.prepare(STRIPE_START_SQL).bind(install, now),
+    db.prepare(CONTACT_LATEST_SQL).bind(install),
+  ]);
+  const start = startRes?.results[0] as { stripe_gen: number } | undefined;
   if (!start) return true;
   const gen = start.stripe_gen;
-  const cur = await db
-    .prepare(CONTACT_LATEST_SQL)
-    .bind(install)
-    .first<Latest>();
+  const cur = curRes?.results[0] as Latest | undefined;
   if (!cur) return true;
   const customerId = cur.customer;
   if (!customerId) {
@@ -2209,7 +2207,7 @@ async function verifyStripe(env: Env, install: string, now: number) {
     .bind(install)
     .first<Latest>();
   if (!cur) return true;
-  if (!settled(cur)) return writeStripe(env, install, now);
+  if (!settled(cur)) return writeStripe(env, install, now, cur);
   await db.prepare(STRIPE_TRIED_SQL).bind(install, now).run();
   const customerId = cur.customer;
   const held = customerId

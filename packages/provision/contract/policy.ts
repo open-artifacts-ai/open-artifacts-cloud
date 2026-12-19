@@ -139,6 +139,15 @@ function compatibleAddition(
           interactive: true,
           runtimeFlags: ["artifacts.viewer_presence"],
         } satisfies HostedContract["routes"][string]);
+      // Public #5139. Check this before gate reuse so dropping the interactive
+      // session or the flag cannot pass as an ordinary mcp.connect read.
+      if (table === "routes" && key === "GET /api/v1/bus/agent-profile")
+        return isDeepStrictEqual(rule, {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.consolidated_view"],
+        } satisfies HostedContract["routes"][string]);
       // Reusing a known scoped gate needs no duplicate cloud entry. A new
       // permission, security exemption or deny-only disposition needs review.
       return (
