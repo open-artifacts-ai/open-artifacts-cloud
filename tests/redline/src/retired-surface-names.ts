@@ -110,6 +110,9 @@ export const RETIRED_SURFACE_NAMES: ReadonlySet<string> = new Set([
   "org DELETE /api/v1/tokens/:id [session]",
   "org GET /api/v1/audit [session]",
   "org GET /api/v1/audit/export [session]",
+  // Public #5139. The hosted matrix uses an interactive cookie and enables
+  // agents.consolidated_view. A hook session gets 404 before validation.
+  "org GET /api/v1/bus/agent-profile [session]",
   "org GET /api/v1/bus/agents [session]",
   "org GET /api/v1/bus/links [session]",
   "org GET /api/v1/bus/machines [session]",

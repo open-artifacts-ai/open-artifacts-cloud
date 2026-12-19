@@ -253,10 +253,14 @@ describe("the tripwire", () => {
   });
 
   it("keeps agent profile reads outside the events limiter and flags unexpected 429s", () => {
-    const url = `${A.app}/api/v1/artifacts/abc/agent-profile?viewer=seat`;
-    for (const r of [req("GET", url), req("GET", url, { cookie: "s=1" })]) {
-      expect(classify(r, T)).toEqual({ keys: [], known: false });
-      expect(() => tripwire(r, 429, T)).toThrow(InfraError);
+    for (const url of [
+      `${A.app}/api/v1/artifacts/abc/agent-profile?viewer=seat`,
+      `${A.app}/api/v1/bus/agent-profile?session=a`,
+    ]) {
+      for (const r of [req("GET", url), req("GET", url, { cookie: "s=1" })]) {
+        expect(classify(r, T)).toEqual({ keys: [], known: false });
+        expect(() => tripwire(r, 429, T)).toThrow(InfraError);
+      }
     }
   });
 

@@ -214,6 +214,32 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     });
   });
 
+  it("uses the hosted cookie matrix for the interactive bus agent profile when present", () => {
+    const route = "GET /api/v1/bus/agent-profile";
+    const name = "org GET /api/v1/bus/agent-profile [session]";
+    const probes = cases.filter((c) => c.routes.includes(route));
+    if (!pinnedContract().data.routes[route]) {
+      expect(probes).toEqual([]);
+      expect(surfaceCite(name)).toBeNull();
+      return;
+    }
+
+    expect(pinnedRoutes()).toContain(route);
+    expect(ROUTE_POLICY[route]).toEqual({
+      org: "mcp.connect",
+      runtimeFlag: "agents.consolidated_view",
+    });
+    expect(probes.map((c) => c.name)).toEqual([name]);
+    expect(KEPT_SURFACES.has(name)).toBe(false);
+    expect(surfaceCite(name)).toMatchObject({
+      each: {
+        table: "ORG_SURFACES",
+        value: route,
+        caller: "every caller",
+      },
+    });
+  });
+
   it("reports a route, MCP tool or content route added to public's policy tables without a probe", () => {
     const base = coverageReport(d);
     const cov = coverageReport(d, {

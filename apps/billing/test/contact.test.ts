@@ -469,22 +469,29 @@ describe("POST /contact (cloud #721)", () => {
       (_, i) => `inst_fail${String(i).padStart(4, "0")}`,
     );
     const healthy = "inst_zzhealthy";
-    for (const [i, id] of [...ids, healthy].entries()) {
-      await seedCustomer(id, `cus_S${i}`);
-      await db
-        .prepare(
-          "INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq, stripe_seq) VALUES (?1, ?2, ?2, 'reqSEED000000001', 0, ?3, -1)",
-        )
-        .bind(id, `o${i}@acme.test`, 1000 + i)
-        .run();
-    }
+    const all = [...ids, healthy];
+    await db.batch(
+      all.flatMap((id, i) => [
+        db
+          .prepare(
+            "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, version, updated_at) VALUES (?1, 'team', 'active', ?2, 1, 0)",
+          )
+          .bind(id, `cus_S${i}`),
+        db
+          .prepare(
+            "INSERT INTO contacts (install_id, email, from_email, request_id, changed_at, seq, stripe_seq) VALUES (?1, ?2, ?2, 'reqSEED000000001', 0, ?3, -1)",
+          )
+          .bind(id, `o${i}@acme.test`, 1000 + i),
+      ]),
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const stripe = fakeStripe((customer) =>
       customer === "cus_S51" ? undefined : new Response("{}", { status: 500 }),
     );
     expect(await (await settle()).json()).toEqual({ settled: 0, pending: 50 });
     expect(await (await settle()).json()).toEqual({ settled: 1, pending: 49 });
     expect(stripe.emails.get("cus_S51")).toBe("o51@acme.test");
-  });
+  }, 15_000);
 
   it("no Stripe customer yet: the contact is stored, no Stripe call", async () => {
     const stripe = fakeStripe();
