@@ -1049,10 +1049,10 @@ describe("deploy-platform-worker.sh", () => {
           '"WELCOME_FROM": "welcome@mail.open-artifacts.app"',
         );
         expect(snap).not.toMatch(new RegExp(`\\{\\{[A-Z0-9_]*_${up}\\}\\}`));
+        // The registry binding is filled where declared (#2520 / cross-instance sharing).
+        expect(snap).toContain(`"id": "${REG}"`);
         if (env === "staging") {
           expect(snap).toContain('"OIDC_REPOSITORY_ID": "1012345678"');
-          // The registry binding is filled where declared (#2520).
-          expect(snap).toContain(`"id": "${REG}"`);
         } else expect(snap).toContain("{{GITHUB_REPOSITORY_ID_STAGING}}");
         expect(r.out + r.err).not.toContain(KV);
       });

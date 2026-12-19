@@ -43,6 +43,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
         "ADMIN_SESSION_KEY",
+        "MEMBER_STORE_KEY",
       ],
     };
     it("first run: builds the SPA, creates the OAuth KV, deploys, makes both keys and the admin entry, reads back", () => {
@@ -94,6 +95,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
       expect(r.writes).toHaveLength(2);
       expect(puts(r.log)).toEqual([
         "ADMIN_SESSION_KEY",
+        "MEMBER_STORE_KEY",
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
       ]);
@@ -157,6 +159,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
         expect(r.writes.some((w) => w.includes("i00000signup"))).toBe(false);
         expect(puts(r.log)).toEqual([
           "ADMIN_SESSION_KEY",
+          "MEMBER_STORE_KEY",
           "ADMIN_BROKER_KEY",
           "ADMIN_IDENTITIES",
         ]);
@@ -181,6 +184,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
       expect(sp).toContain('"origin":"https://signup.open-artifacts.app"');
       expect(puts(r.log)).toEqual([
         "ADMIN_SESSION_KEY",
+        "MEMBER_STORE_KEY",
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
         "SIGNUP_BROKER_KEY",
@@ -619,7 +623,11 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
           exists: brokers,
           files: { ...live, "fail-put-ADMIN_IDENTITIES": "" },
           secrets: {
-            "oa-p-provisioning": ["ADMIN_BROKER_KEY", "ADMIN_SESSION_KEY"],
+            "oa-p-provisioning": [
+              "ADMIN_BROKER_KEY",
+              "ADMIN_SESSION_KEY",
+              "MEMBER_STORE_KEY",
+            ],
           },
         }).run("provisioning");
         expect(failed.code).toBe(1);
@@ -628,12 +636,16 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
           exists: [...brokers, "oa-p-provisioning"],
           files: live,
           secrets: {
-            "oa-p-provisioning": ["ADMIN_BROKER_KEY", "ADMIN_SESSION_KEY"],
+            "oa-p-provisioning": [
+              "ADMIN_BROKER_KEY",
+              "ADMIN_SESSION_KEY",
+              "MEMBER_STORE_KEY",
+            ],
           },
         }).run("provisioning", { VERIFY_ONLY: "1" });
         expect(unset.code).toBe(1);
         expect(unset.err).toContain(
-          "secrets are 'ADMIN_BROKER_KEY ADMIN_SESSION_KEY '",
+          "secrets are 'ADMIN_BROKER_KEY ADMIN_SESSION_KEY MEMBER_STORE_KEY '",
         );
         expect(leaks(unset)).not.toContain("never-appear");
       });
@@ -648,7 +660,7 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
       }).run("provisioning");
       expect(extra.code).toBe(1);
       expect(extra.err).toContain(
-        "secrets are 'ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY X '",
+        "secrets are 'ADMIN_BROKER_KEY ADMIN_IDENTITIES ADMIN_SESSION_KEY MEMBER_STORE_KEY X '",
       );
     });
     it("the read-back expects every committed rate limit, W5b's included", () => {

@@ -10,6 +10,7 @@ import {
   committedConsumers,
   committedMigrationTag,
   committedRateLimits,
+  committedSharingEvidence,
   committedSignups,
   committedVars,
   dedicatedConfig,
@@ -105,6 +106,17 @@ describe("wrangler-env.ts", () => {
       "has no value",
     );
     expect(committedSignups(cfg("dispatch"), "prod", {})).toBeNull();
+  });
+  it("sharing-evidence: reads provisioning's SHARING_EVIDENCE binding per env", () => {
+    expect(committedSharingEvidence(cfg("provisioning"), "staging")).toEqual({
+      service: "oa-s-provisioner",
+      entrypoint: "SharingEvidence",
+    });
+    expect(committedSharingEvidence(cfg("provisioning"), "prod")).toEqual({
+      service: "oa-p-provisioner",
+      entrypoint: "SharingEvidence",
+    });
+    expect(committedSharingEvidence(cfg("dispatch"), "prod")).toBeNull();
   });
   it("refuses a placeholder with no value, or another env's", () => {
     expect(() =>

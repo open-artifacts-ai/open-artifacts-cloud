@@ -289,17 +289,13 @@ export function schedulerBindings(
       entrypoint: "ProvisionerRpc",
     },
     { type: "service", name: "BILLING", service: `oa-${p}-billing` },
-    // cloud #849 Slice 3: staging's scheduler binds LOGIN (the member index sync).
-    ...(p === "s"
-      ? [
-          {
-            type: "service",
-            name: "LOGIN",
-            service: "oa-s-provisioning",
-            entrypoint: "LoginChangeGate",
-          },
-        ]
-      : []),
+    // cloud #849 Slice 3: both envs' schedulers bind LOGIN (member index sync).
+    {
+      type: "service",
+      name: "LOGIN",
+      service: `oa-${p}-provisioning`,
+      entrypoint: "LoginChangeGate",
+    },
     { type: "queue", name: "SIGNUPS", queue_name: `oa-${p}-signups` },
     { type: "queue", name: "FLEET_WAKE", queue_name: `oa-${p}-fleet-wake` },
     { type: "workflow", name: "PROVISION_INSTALL" },
@@ -362,6 +358,12 @@ export const NEXT: Record<string, string> = {
       service: "oa-p-directory-broker",
     },
     { type: "service", name: "BILLING", service: "oa-p-billing" },
+    {
+      type: "service",
+      name: "LOGIN",
+      service: "oa-p-provisioning",
+      entrypoint: "LoginChangeGate",
+    },
     { type: "plain_text", name: "OA_ENV", text: "prod" },
   ]),
   "oa-s-dispatch": settings([
@@ -469,26 +471,20 @@ export const provisioningBindings = (
   // #1176: the platform's own release tag (apps/provisioning/wrangler.jsonc).
   { type: "version_metadata", name: "CF_VERSION_METADATA" },
   { type: "kv_namespace", name: "OAUTH_KV", namespace_id: OAUTH },
-  // The install registry, read-only (#2520): staging's tag declares it.
-  ...(env === "staging"
-    ? [{ type: "kv_namespace", name: "BROKER_REGISTRY", namespace_id: REG }]
-    : []),
+  // The install registry, read-only (#2520 / cross-instance sharing): both envs.
+  { type: "kv_namespace", name: "BROKER_REGISTRY", namespace_id: REG },
   {
     type: "service",
     name: "PROVISIONER",
     service: `oa-${p}-provisioner`,
     entrypoint: "ProvisionerRpc",
   },
-  ...(env === "staging"
-    ? [
-        {
-          type: "service",
-          name: "SHARING_EVIDENCE",
-          service: "oa-s-provisioner",
-          entrypoint: "SharingEvidence",
-        },
-      ]
-    : []),
+  {
+    type: "service",
+    name: "SHARING_EVIDENCE",
+    service: `oa-${p}-provisioner`,
+    entrypoint: "SharingEvidence",
+  },
   { type: "service", name: "AUTH_BROKER", service: `oa-${p}-auth-broker` },
   // The tag declares billing's operator entrypoint (#66), staging and prod.
   {
@@ -536,13 +532,13 @@ export const provisioningBindings = (
   { type: "secret_text", name: "ADMIN_SESSION_KEY" },
   { type: "secret_text", name: "ADMIN_BROKER_KEY" },
   { type: "secret_text", name: "ADMIN_IDENTITIES" },
+  // The member index (cloud #849 Slice 3): its store key, both envs.
+  { type: "secret_text", name: "MEMBER_STORE_KEY" },
   // The staging tag turns the opt-out list on (open-artifacts#2652).
   ...(env === "staging"
     ? [
         { type: "secret_text", name: "OPTOUT_STORE_KEY" },
         { type: "secret_text", name: "OPTOUT_TOKEN_KEY" },
-        // ... and the member index (cloud #849 Slice 3): its store key.
-        { type: "secret_text", name: "MEMBER_STORE_KEY" },
       ]
     : []),
 ];
@@ -577,9 +573,8 @@ for (const [p, env] of [
       service: `oa-${p}-billing`,
       entrypoint: "BillingProvisionerRpc",
     });
-    // Staging's tag turns the opt-out list on (open-artifacts#2652): its root key.
-    if (env === "staging")
-      o.result.bindings.push({ type: "secret_text", name: "OPTOUT_ROOT_KEY" });
+    // Both envs' tags turn MEMBER_INDEX on (and staging turns OPTOUT_LIST on): root key.
+    o.result.bindings.push({ type: "secret_text", name: "OPTOUT_ROOT_KEY" });
     return JSON.stringify(o);
   })();
 NEXT["oa-p-provisioning"] = settings(provisioningBindings());
@@ -766,6 +761,19 @@ export const setup = (
     env: Record<string, string> = {},
     envName = "prod",
   ) => {
+    const provWorker = `oa-${envName === "staging" ? "s" : "p"}-provisioning`;
+    if (
+      (target === "dispatch" || target === "scheduler") &&
+      !opts.noProvisioning &&
+      !existsSync(join(state, `${provWorker}.exists`))
+    ) {
+      writeFileSync(join(state, `${provWorker}.exists`), "");
+      if (NEXT[provWorker])
+        writeFileSync(
+          join(state, `${provWorker}.settings.json`),
+          NEXT[provWorker] as string,
+        );
+    }
     const script =
       target === "scheduler" || opts.configs
         ? tree({ scheduler: SCHED_CONFIG, ...opts.configs })

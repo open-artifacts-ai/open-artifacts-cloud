@@ -116,15 +116,11 @@ describe("wrangler.jsonc", () => {
             service: `${p}provisioner`,
             entrypoint: "ProvisionerRpc",
           },
-          ...(env === "staging"
-            ? [
-                {
-                  binding: "SHARING_EVIDENCE",
-                  service: "oa-s-provisioner",
-                  entrypoint: "SharingEvidence",
-                },
-              ]
-            : []),
+          {
+            binding: "SHARING_EVIDENCE",
+            service: `${p}provisioner`,
+            entrypoint: "SharingEvidence",
+          },
           { binding: "AUTH_BROKER", service: `${p}auth-broker` },
           // Billing's operator entrypoint (#66), both envs.
           {
@@ -187,15 +183,11 @@ describe("wrangler.jsonc", () => {
             binding: "OAUTH_KV",
             id: `{{PROVISIONING_OAUTH_KV_ID_${env.toUpperCase()}}}`,
           },
-          // The install registry, read-only (#2520): staging only.
-          ...(env === "staging"
-            ? [
-                {
-                  binding: "BROKER_REGISTRY",
-                  id: "{{BROKER_REGISTRY_ID_STAGING}}",
-                },
-              ]
-            : []),
+          // The install registry, read-only (#2520 / cross-instance sharing): both envs.
+          {
+            binding: "BROKER_REGISTRY",
+            id: `{{BROKER_REGISTRY_ID_${env.toUpperCase()}}}`,
+          },
         ]);
       });
 

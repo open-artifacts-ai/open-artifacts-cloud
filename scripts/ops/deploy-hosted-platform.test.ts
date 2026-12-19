@@ -53,8 +53,6 @@ describe("deploy-hosted-platform.sh", () => {
               text: "1",
             });
           if (app === "provisioner") {
-            if (env === "prod")
-              bindings.push({ name: "OPTOUT_ROOT_KEY", type: "secret_text" });
             for (const [name, namespace_id] of Object.entries({
               HOSTS,
               BROKER_REGISTRY: REG,
@@ -306,32 +304,33 @@ describe("deploy-hosted-platform.sh", () => {
         }
       });
     }
-    it("staging dispatch, a tag that declares LOGIN: refuses until oa-s-provisioning exists, before any deploy; prod declares none and needs no provisioning (#2520)", () => {
-      const deps = [
-        "oa-s-auth-broker",
-        "oa-s-directory-broker",
-        "oa-s-billing",
-      ];
-      const none = setup({ exists: deps, noProvisioning: true }).run(
-        "dispatch",
-        {},
-        "staging",
-      );
-      expect(none.code).toBe(1);
-      expect(none.err).toContain(
-        "oa-s-provisioning does not exist: deploy it first",
-      );
-      expect(none.log.some((l) => l.startsWith("wrapper"))).toBe(false);
-      const ok = setup({ exists: deps }).run("dispatch", {}, "staging");
-      expect(ok.err).toBe("");
-      expect(ok.code).toBe(0);
-      const prod = setup({ exists: SCHED_DEPS("p"), noProvisioning: true }).run(
-        "dispatch",
-        {},
-        "prod",
-      );
-      expect(prod.err).toBe("");
-      expect(prod.code).toBe(0);
+    it("dispatch, a tag that declares LOGIN: refuses until oa-<p>-provisioning exists, before any deploy, in staging and prod (#2520)", () => {
+      for (const [p, env] of [
+        ["s", "staging"],
+        ["p", "prod"],
+      ] as const) {
+        const deps = [
+          `oa-${p}-auth-broker`,
+          `oa-${p}-directory-broker`,
+          `oa-${p}-billing`,
+        ];
+        const none = setup({ exists: deps, noProvisioning: true }).run(
+          "dispatch",
+          {},
+          env,
+        );
+        expect(none.code, env).toBe(1);
+        expect(none.err, env).toContain(
+          `oa-${p}-provisioning does not exist: deploy it first`,
+        );
+        expect(
+          none.log.some((l) => l.startsWith("wrapper")),
+          env,
+        ).toBe(false);
+        const ok = setup({ exists: deps }).run("dispatch", {}, env);
+        expect(ok.err, env).toBe("");
+        expect(ok.code, env).toBe(0);
+      }
     });
     it("staging never runs the TIER guard", () => {
       const stg = setup({
