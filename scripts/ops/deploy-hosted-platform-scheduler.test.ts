@@ -462,6 +462,7 @@ describe("deploy-hosted-platform.sh (scheduler and gates)", () => {
       expect(r.code, r.err).toBe(0);
       expect(puts(r.log)).toEqual([
         "ADMIN_SESSION_KEY",
+        "MEMBER_STORE_KEY",
         "ADMIN_BROKER_KEY",
         "ADMIN_IDENTITIES",
       ]);

@@ -407,14 +407,14 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       const p = env[0] as "s" | "p";
       // Historical scheduler configs predate these bindings.
       const live = JSON.parse(next);
-      for (const name of ["BILLING", "JOB_WAIT"]) {
+      for (const name of ["BILLING", "JOB_WAIT", "LOGIN"]) {
         if (!config.includes(JSON.stringify(name)))
           live.result.bindings = live.result.bindings.filter(
             (b: { name: string }) => b.name !== name,
           );
       }
       const s = setup({
-        exists: SCHED_DEPS(p),
+        exists: [...SCHED_DEPS(p), `oa-${p}-provisioning`],
         next: { [`oa-${p}-scheduler`]: JSON.stringify(live) },
       });
       const r = s.sb.run(

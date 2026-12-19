@@ -42,6 +42,7 @@ describe("wrangler.jsonc bus switches (open-artifacts#2325)", () => {
         {
           ...vars,
           ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+          OPTOUT_ROOT_KEY: "m".repeat(44),
           RELEASES: {} as R2Bucket,
           PROVISION_TOKEN: { get: async () => "t" } as SecretsStoreSecret,
         },

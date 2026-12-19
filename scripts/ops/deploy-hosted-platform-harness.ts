@@ -736,6 +736,9 @@ export const setup = (
     ...(opts.noBilling || opts.exists?.includes("oa-p-billing")
       ? []
       : ["oa-p-billing"]),
+    ...(opts.noProvisioning || opts.exists?.includes("oa-s-provisioning")
+      ? []
+      : ["oa-s-provisioning"]),
   ]) {
     writeFileSync(join(state, `${w}.exists`), "");
     if (NEXT[w])
