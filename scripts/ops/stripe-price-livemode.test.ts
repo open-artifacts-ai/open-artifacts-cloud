@@ -37,8 +37,35 @@ describe("livemodeProblems", () => {
   });
   it("skips an unset optional price", async () => {
     const { f, seen } = fake(() => Response.json({ livemode: true }));
-    await livemodeProblems({ ...PRICES, STRIPE_PRICE_TEAM_YEARLY: "" }, KEY, f);
+    await livemodeProblems(
+      {
+        ...PRICES,
+        STRIPE_PRICE_TEAM_YEARLY: "",
+        STRIPE_PRICE_AI_TOPUP_5: "",
+        STRIPE_PRICE_AI_TOPUP_20: "",
+      },
+      KEY,
+      f,
+    );
     expect(seen).toHaveLength(4);
+  });
+  it("checks configured AI top-up prices and refuses a test-mode one", async () => {
+    const { f } = fake((id) =>
+      Response.json({ livemode: id !== "price_AiTop5Test" }),
+    );
+    expect(
+      await livemodeProblems(
+        {
+          ...PRICES,
+          STRIPE_PRICE_AI_TOPUP_5: "price_AiTop5Test",
+          STRIPE_PRICE_AI_TOPUP_20: "price_AiTop20Live",
+        },
+        KEY,
+        f,
+      ),
+    ).toEqual([
+      "STRIPE_PRICE_AI_TOPUP_5: the price is not live mode (livemode is not true)",
+    ]);
   });
   it("refuses a price that is livemode false, naming its variable", async () => {
     const { f } = fake((id) =>

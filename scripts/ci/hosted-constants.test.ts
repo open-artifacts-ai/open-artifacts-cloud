@@ -467,6 +467,28 @@ describe("hosted-constants.sh", () => {
     expect(bad.code).toBe(1);
   });
 
+  it("stripe_price_ai_topup_5 and _20 are optional, validated when present, in both envs", () => {
+    for (const env of ["staging", "prod"] as const) {
+      const ok = load(
+        {
+          ...read(env),
+          stripe_price_ai_topup_5: "price_1AiTop5",
+          stripe_price_ai_topup_20: "price_1AiTop20",
+        },
+        env,
+      );
+      expect(ok.code, ok.err).toBe(0);
+      expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_5=price_1AiTop5\n");
+      expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_20=price_1AiTop20\n");
+      expect(
+        load({ ...read(env), stripe_price_ai_topup_5: "prod_1" }, env).code,
+      ).toBe(1);
+      expect(
+        load({ ...read(env), stripe_price_ai_topup_20: "prod_1" }, env).code,
+      ).toBe(1);
+    }
+  });
+
   it("stripe_portal_config is optional, validated when present, in both envs", () => {
     const { stripe_portal_config: _pinned, ...unpinned } = read("staging");
     const st = load(unpinned, "staging");

@@ -151,6 +151,8 @@ function block(src: string, env: Env): Block {
 const OPTIONAL = new Set([
   "STRIPE_PRICE_TEAM_YEARLY",
   "STRIPE_PRICE_BUSINESS_YEARLY",
+  "STRIPE_PRICE_AI_TOPUP_5",
+  "STRIPE_PRICE_AI_TOPUP_20",
   "STRIPE_PORTAL_CONFIG",
 ]);
 

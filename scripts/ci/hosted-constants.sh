@@ -87,6 +87,8 @@ stripe_price_solo_monthly STRIPE_PRICE_SOLO_MONTHLY 1
 stripe_price_solo_yearly STRIPE_PRICE_SOLO_YEARLY 1
 stripe_price_team_yearly STRIPE_PRICE_TEAM_YEARLY 0
 stripe_price_business_yearly STRIPE_PRICE_BUSINESS_YEARLY 0
+stripe_price_ai_topup_5 STRIPE_PRICE_AI_TOPUP_5 0
+stripe_price_ai_topup_20 STRIPE_PRICE_AI_TOPUP_20 0
 LIST
 # The Stripe portal configuration (bpc_...; Customer Portal with seats and plan
 # changes off): optional until made (scripts/ops/staging-portal-config.ts), in
@@ -96,7 +98,7 @@ if [ -n "$v" ]; then
   [[ "$v" =~ ^bpc_[A-Za-z0-9]{1,255}$ ]] || { echo "$file: stripe_portal_config is not a valid value: $v" >&2; exit 1; }
   lines+="STRIPE_PORTAL_CONFIG=$v"$'\n'
 fi
-[ "$(jq -r '[keys[] | select(startswith("stripe_") and (. as $k | ["stripe_price_team","stripe_price_business","stripe_price_solo_monthly","stripe_price_solo_yearly","stripe_price_team_yearly","stripe_price_business_yearly","stripe_portal_config"] | index($k) | not))] | length' "$file")" = 0 ] ||
+[ "$(jq -r '[keys[] | select(startswith("stripe_") and (. as $k | ["stripe_price_team","stripe_price_business","stripe_price_solo_monthly","stripe_price_solo_yearly","stripe_price_team_yearly","stripe_price_business_yearly","stripe_price_ai_topup_5","stripe_price_ai_topup_20","stripe_portal_config"] | index($k) | not))] | length' "$file")" = 0 ] ||
   { echo "$file: holds a stripe_* constant that is not a price id or the portal configuration" >&2; exit 1; }
 if [ "$1" = prod ]; then
   sd="$(jq -r '.signup_deploy | if type == "string" then . else "" end' "$file")" || exit 1

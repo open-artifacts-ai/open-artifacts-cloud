@@ -761,6 +761,10 @@ const lapses = (ev: StripeEvent): boolean =>
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 
 const INVOICE_ID = /^in_[A-Za-z0-9]{1,255}$/;
+const SESSION_ID = /^cs_[A-Za-z0-9_]{1,120}$/;
+const PAYMENT_INTENT_ID = /^pi_[A-Za-z0-9_]{1,255}$/;
+const AI_SCOPE_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
+const AI_USER_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const OVERAGE_INSTALL = /^i[a-z0-9]{11}$/;
 const OVERAGE_MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const OVERAGE_GUARD =
@@ -768,6 +772,122 @@ const OVERAGE_GUARD =
 const OVERAGE_PAID_SQL = `UPDATE overage SET paid_at = max(coalesce(paid_at, 0), ?4)${OVERAGE_GUARD}`;
 const OVERAGE_VOID_SQL = `UPDATE overage SET voided_at = max(coalesce(voided_at, 0), ?4)${OVERAGE_GUARD}`;
 const OVERAGE_FAILED_SQL = `UPDATE overage SET failed_at = max(coalesce(failed_at, 0), ?4), amount_due = coalesce(?6, amount_due), payment_attempts = payment_attempts + 1${OVERAGE_GUARD}`;
+const AI_TOPUP_INSERT_SQL =
+  "INSERT INTO ai_topups (grant_id, install_id, stripe_session_id, stripe_event_id, stripe_payment_intent_id, pack_usd, credit_micro_usd, kind, user_id, scope_id, created_at) SELECT ?1, t.install_id, ?2, ?3, ?4, ?5, ?6, 'prepaid_topup', ?7, ?8, ?9 FROM tiers t WHERE t.stripe_customer_id = ?10 AND t.install_id = ?11 AND changes() = 1 ON CONFLICT (stripe_session_id) DO NOTHING";
+
+const isAiTopupCheckout = (ev: StripeEvent): boolean =>
+  (ev.type === "checkout.session.completed" ||
+    ev.type === "checkout.session.async_payment_succeeded") &&
+  ev.object.mode === "payment" &&
+  isObj(ev.object.metadata) &&
+  ev.object.metadata.kind === "ai_topup";
+
+/**
+ * Paid one-time hosted AI credit top-up checkout (open-artifacts#5212).
+ * Records an immutable, idempotent grant in `ai_topups` for the customer's
+ * own install without touching subscription tier/status/ordering state.
+ */
+async function aiTopupPayment(
+  db: D1Database,
+  ev: StripeEvent,
+  customer: string,
+  now: number,
+): Promise<Response> {
+  const known = (
+    await db.prepare(KNOWN).bind(customer).first<{ known: number }>()
+  )?.known;
+  if (!known) {
+    if (now / 1000 - ev.created < UNKNOWN_RETRY_S) {
+      log("unknown_customer");
+      return json({ error: "unknown_customer" }, 409);
+    }
+    await db.prepare(INSERT_EVENT).bind(ev.id, now).run();
+    log("unknown_customer");
+    return json({ received: true });
+  }
+  if (ev.object.payment_status !== "paid") {
+    const res = await db.batch([
+      db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer),
+    ]);
+    log((res[0]?.meta.changes ?? 0) > 0 ? "ai_topup_unpaid" : "replay");
+    return json({ received: true });
+  }
+  const m = isObj(ev.object.metadata) ? ev.object.metadata : {};
+  const install = m.install_id;
+  const sessionId = ev.object.id;
+  const packUsd = m.pack_usd === "5" ? 5 : m.pack_usd === "20" ? 20 : null;
+  const expectedCents = packUsd === null ? null : packUsd * 100;
+  const creditMicroUsd = packUsd === null ? null : packUsd * 1_000_000;
+  const currency =
+    typeof ev.object.currency === "string"
+      ? ev.object.currency.toLowerCase()
+      : "";
+  const subtotal = ev.object.amount_subtotal;
+  const total = ev.object.amount_total;
+  const amountOk =
+    expectedCents !== null &&
+    (typeof subtotal === "number"
+      ? subtotal === expectedCents &&
+        (total === undefined ||
+          (typeof total === "number" && total >= expectedCents))
+      : total === expectedCents);
+  const metaMicroOk =
+    m.credit_micro_usd === undefined ||
+    m.credit_micro_usd === String(creditMicroUsd);
+  if (
+    typeof install !== "string" ||
+    !OVERAGE_INSTALL.test(install) ||
+    typeof sessionId !== "string" ||
+    !SESSION_ID.test(sessionId) ||
+    packUsd === null ||
+    creditMicroUsd === null ||
+    currency !== "usd" ||
+    !amountOk ||
+    !metaMicroOk
+  ) {
+    await db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer).run();
+    log("ai_topup_bad_metadata");
+    return json({ received: true });
+  }
+  const scopeId =
+    typeof m.scope_id === "string" && AI_SCOPE_ID.test(m.scope_id)
+      ? m.scope_id
+      : "workspace";
+  const userId =
+    typeof m.user_id === "string" && AI_USER_ID.test(m.user_id)
+      ? m.user_id
+      : null;
+  const pi = ev.object.payment_intent;
+  const paymentIntentId =
+    typeof pi === "string" && PAYMENT_INTENT_ID.test(pi) ? pi : null;
+  const res = await db.batch([
+    db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer),
+    db
+      .prepare(AI_TOPUP_INSERT_SQL)
+      .bind(
+        `topup_${sessionId}`,
+        sessionId,
+        ev.id,
+        paymentIntentId,
+        packUsd,
+        creditMicroUsd,
+        userId,
+        scopeId,
+        ev.created * 1000,
+        customer,
+        install,
+      ),
+  ]);
+  if ((res[0]?.meta.changes ?? 0) === 0) {
+    log("replay");
+    return json({ received: true });
+  }
+  log(
+    (res[1]?.meta.changes ?? 0) > 0 ? "ai_topup_recorded" : "ai_topup_ignored",
+    install,
+  );
+  return json({ received: true });
+}
 
 /**
  * invoice.paid / invoice.payment_failed of a yearly overage invoice (#2246):
@@ -1082,6 +1202,8 @@ export async function handleStripeWebhook(
       isOverage(ev.object)
     )
       return await overagePayment(db, ev, customer, now);
+    if (customer && isAiTopupCheckout(ev))
+      return await aiTopupPayment(db, ev, customer, now);
     if (!change || !customer) {
       const res = await db.batch([db.prepare(INSERT_EVENT).bind(ev.id, now)]);
       const fresh = (res[0]?.meta.changes ?? 0) > 0;

@@ -51,6 +51,8 @@ const WRAPPER_ENV_VARS = [
   "STRIPE_PRICE_SOLO_YEARLY",
   "STRIPE_PRICE_TEAM_YEARLY",
   "STRIPE_PRICE_BUSINESS_YEARLY",
+  "STRIPE_PRICE_AI_TOPUP_5",
+  "STRIPE_PRICE_AI_TOPUP_20",
   "STRIPE_PORTAL_CONFIG",
   "HOSTS_KV_ID",
   "PLATFORM_DB_ID",
@@ -1303,9 +1305,11 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain(
           `"STRIPE_PRICE_SOLO_YEARLY": "${PRICES.STRIPE_PRICE_SOLO_YEARLY}"`,
         );
-        // The optional yearly prices are deployed empty when unset.
+        // The optional yearly and AI top-up prices are deployed empty when unset.
         expect(snap).toContain('"STRIPE_PRICE_TEAM_YEARLY": ""');
         expect(snap).toContain('"STRIPE_PRICE_BUSINESS_YEARLY": ""');
+        expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_5": ""');
+        expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_20": ""');
         expect(snap).not.toMatch(new RegExp(`\\{\\{[A-Z0-9_]*_${up}\\}\\}`));
         // Only this env's placeholders are filled.
         const other = env === "staging" ? "PROD" : "STAGING";
@@ -1317,6 +1321,8 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain(`{{STRIPE_PRICE_SOLO_YEARLY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_TEAM_YEARLY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_BUSINESS_YEARLY_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_5_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_20_${other}}}`);
         expect(r.out + r.err).not.toContain(DB);
         expect(r.out + r.err).not.toContain(REG);
         expect(
@@ -1324,25 +1330,35 @@ describe("deploy-platform-worker.sh", () => {
         ).toBe(false);
       });
 
-    it("fills the yearly prices when set and refuses a malformed one", () => {
+    it("fills the yearly and AI top-up prices when set and refuses a malformed one", () => {
       const r = run(["billing", "staging"], {
         ...PRICES,
         ...IDS,
         STRIPE_PRICE_TEAM_YEARLY: "price_1TeamYr",
         STRIPE_PRICE_BUSINESS_YEARLY: "price_1BizYr",
+        STRIPE_PRICE_AI_TOPUP_5: "price_1AiTop5",
+        STRIPE_PRICE_AI_TOPUP_20: "price_1AiTop20",
         MIGRATION_LOCK: FROZEN,
       });
       expectCode(r, 0);
       const snap = readFileSync(r.snap, "utf8");
       expect(snap).toContain('"STRIPE_PRICE_TEAM_YEARLY": "price_1TeamYr"');
       expect(snap).toContain('"STRIPE_PRICE_BUSINESS_YEARLY": "price_1BizYr"');
-      const bad = run(["billing", "staging"], {
-        ...PRICES,
-        ...IDS,
-        STRIPE_PRICE_TEAM_YEARLY: "prod_1",
-        MIGRATION_LOCK: FROZEN,
-      });
-      expectCode(bad, 1);
+      expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_5": "price_1AiTop5"');
+      expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_20": "price_1AiTop20"');
+      for (const key of [
+        "STRIPE_PRICE_TEAM_YEARLY",
+        "STRIPE_PRICE_AI_TOPUP_5",
+        "STRIPE_PRICE_AI_TOPUP_20",
+      ]) {
+        const bad = run(["billing", "staging"], {
+          ...PRICES,
+          ...IDS,
+          [key]: "prod_1",
+          MIGRATION_LOCK: FROZEN,
+        });
+        expectCode(bad, 1);
+      }
     });
 
     it("fills STRIPE_PORTAL_CONFIG when set, leaves it empty when unset, refuses a malformed one", () => {
