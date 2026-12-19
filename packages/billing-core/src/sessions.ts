@@ -27,6 +27,21 @@ export interface StripeConfig {
 }
 
 export type CheckoutTier = "solo" | "team" | "business";
+export type AiTopupPackUsd = 5 | 20;
+
+export interface AiTopupCheckoutInput {
+  customerId: string;
+  installId: string;
+  priceId: string;
+  packUsd: AiTopupPackUsd;
+  creditMicroUsd: number;
+  scopeId: string;
+  userId?: string;
+  setupFutureUsage?: "off_session";
+  successUrl: string;
+  cancelUrl: string;
+  idempotencyKey: string;
+}
 
 export interface CheckoutInput {
   customerId: string;
@@ -106,6 +121,8 @@ const TEST_CLOCK = /^clock_[A-Za-z0-9]{1,255}$/;
 const SUBSCRIPTION = /^sub_[A-Za-z0-9]{1,255}$/;
 const CHECKOUT_URL = /^https:\/\/checkout\.stripe\.com\//;
 const PORTAL_URL = /^https:\/\/billing\.stripe\.com\//;
+const SAFE_SCOPE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SAFE_USER = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 function https(field: string, v: string): string {
   let u: URL;
@@ -231,6 +248,58 @@ export function createCheckoutSession(
         ...(input.trialEnd === undefined
           ? {}
           : { "subscription_data[trial_end]": String(input.trialEnd) }),
+      },
+      input.idempotencyKey,
+    ),
+    CHECKOUT_URL,
+  );
+}
+
+/** A one-time payment Checkout session for a hosted AI prepaid credit pack ($5 or $20). */
+export function createAiTopupCheckoutSession(
+  input: AiTopupCheckoutInput,
+  cfg: StripeConfig,
+): Promise<StripeSession> {
+  if (input.packUsd !== 5 && input.packUsd !== 20)
+    throw new StripeConfigError("packUsd");
+  if (input.creditMicroUsd !== input.packUsd * 1_000_000)
+    throw new StripeConfigError("creditMicroUsd");
+  const installId = check(INSTALL, "installId", input.installId);
+  const scopeId = check(SAFE_SCOPE, "scopeId", input.scopeId);
+  const userId =
+    input.userId === undefined
+      ? undefined
+      : check(SAFE_USER, "userId", input.userId);
+  if (
+    input.setupFutureUsage !== undefined &&
+    input.setupFutureUsage !== "off_session"
+  )
+    throw new StripeConfigError("setupFutureUsage");
+  return session(
+    post(
+      cfg,
+      "/v1/checkout/sessions",
+      {
+        mode: "payment",
+        customer: check(CUSTOMER, "customerId", input.customerId),
+        "line_items[0][price]": check(PRICE, "priceId", input.priceId),
+        "line_items[0][quantity]": "1",
+        success_url: https("successUrl", input.successUrl),
+        cancel_url: https("cancelUrl", input.cancelUrl),
+        "metadata[kind]": "ai_topup",
+        "metadata[install_id]": installId,
+        "metadata[pack_usd]": String(input.packUsd),
+        "metadata[credit_micro_usd]": String(input.creditMicroUsd),
+        "metadata[scope_id]": scopeId,
+        ...(userId === undefined ? {} : { "metadata[user_id]": userId }),
+        "payment_intent_data[metadata][kind]": "ai_topup",
+        "payment_intent_data[metadata][install_id]": installId,
+        "payment_intent_data[metadata][pack_usd]": String(input.packUsd),
+        ...(input.setupFutureUsage
+          ? {
+              "payment_intent_data[setup_future_usage]": input.setupFutureUsage,
+            }
+          : {}),
       },
       input.idempotencyKey,
     ),

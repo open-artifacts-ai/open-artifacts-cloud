@@ -71,6 +71,8 @@ describe("wrangler.jsonc", () => {
         STRIPE_PRICE_SOLO_YEARLY: `{{STRIPE_PRICE_SOLO_YEARLY_${up}}}`,
         STRIPE_PRICE_TEAM_YEARLY: `{{STRIPE_PRICE_TEAM_YEARLY_${up}}}`,
         STRIPE_PRICE_BUSINESS_YEARLY: `{{STRIPE_PRICE_BUSINESS_YEARLY_${up}}}`,
+        STRIPE_PRICE_AI_TOPUP_5: `{{STRIPE_PRICE_AI_TOPUP_5_${up}}}`,
+        STRIPE_PRICE_AI_TOPUP_20: `{{STRIPE_PRICE_AI_TOPUP_20_${up}}}`,
         STRIPE_PORTAL_CONFIG: `{{STRIPE_PORTAL_CONFIG_${up}}}`,
         // #2580: staging bills per member for the done-when run; prod is
         // off until Leo switches it on (see the test below).
@@ -117,7 +119,7 @@ describe("wrangler.jsonc", () => {
 });
 
 describe("migrations", () => {
-  it("0001_init, 0002_solo_tier, 0003_solo_checked_out, 0004_test_clock, 0005_usage_applied, 0006_overage, 0007_retry, 0008_cancels_at, 0009_seats, 0010_seat_jump and 0011_contacts are the migrations; 0001 creates the three tables", () => {
+  it("0001_init through 0012_ai_credits are the migrations; 0001 creates the three tables", () => {
     const dir = join(app, "migrations");
     expect(readdirSync(dir).sort()).toEqual([
       "0001_init.sql",
@@ -131,6 +133,7 @@ describe("migrations", () => {
       "0009_seats.sql",
       "0010_seat_jump.sql",
       "0011_contacts.sql",
+      "0012_ai_credits.sql",
     ]);
     const sql = readFileSync(join(dir, "0001_init.sql"), "utf8");
     for (const t of ["tiers", "stripe_events", "usage"])
@@ -210,6 +213,20 @@ describe("migrations", () => {
       /CREATE TABLE IF NOT EXISTS contacts \(\n {2}install_id TEXT PRIMARY KEY,/,
     );
     expect(sql).toMatch(/PRIMARY KEY \(install_id, request_id\)/);
+    expect(sql).not.toMatch(/ALTER|DROP|DELETE|UPDATE/);
+  });
+
+  it("0012 creates ai_topups and ai_auto_reload (open-artifacts#5212)", () => {
+    const sql = readFileSync(
+      join(app, "migrations/0012_ai_credits.sql"),
+      "utf8",
+    );
+    expect(sql).toMatch(
+      /CREATE TABLE IF NOT EXISTS ai_topups \(\n {2}grant_id TEXT PRIMARY KEY,/,
+    );
+    expect(sql).toMatch(
+      /CREATE TABLE IF NOT EXISTS ai_auto_reload \(\n {2}install_id TEXT PRIMARY KEY,/,
+    );
     expect(sql).not.toMatch(/ALTER|DROP|DELETE|UPDATE/);
   });
 

@@ -45,8 +45,10 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
+  type AiTopupPackUsd,
   type CheckoutTier,
   clearCustomerCredit,
+  createAiTopupCheckoutSession,
   createCheckoutSession,
   createCustomer,
   createOverageInvoice,
@@ -121,6 +123,9 @@ export interface Env {
   /** Per-creator yearly prices ($100 Team, $250 Business); empty string means unset (the Worker always receives the var). */
   STRIPE_PRICE_TEAM_YEARLY: string;
   STRIPE_PRICE_BUSINESS_YEARLY: string;
+  /** Hosted AI prepaid credit top-up packs ($5 and $20, open-artifacts#5212); optional until created in Stripe. */
+  STRIPE_PRICE_AI_TOPUP_5?: string;
+  STRIPE_PRICE_AI_TOPUP_20?: string;
   /**
    * The Stripe Customer Portal configuration (bpc_...) with seats and plan
    * changes off. Optional: unset or empty uses Stripe's default configuration.
@@ -414,6 +419,25 @@ const BODY_KEYS: Readonly<Record<string, readonly string[]>> = {
   "/usage": ["install", "ts", "month", "creators", "count"],
   "/seats": ["install", "ts", "members", "jumpAck"],
   "/contact": ["install", "ts", "requestId", "fromEmail", "toEmail"],
+  "/ai/topup-checkout": [
+    "install",
+    "ts",
+    "packUsd",
+    "amountCents",
+    "creditMicroUsd",
+    "userId",
+    "scopeId",
+  ],
+  "/ai/auto-reload": [
+    "install",
+    "ts",
+    "enabled",
+    "thresholdMicroUsd",
+    "packUsd",
+    "monthlyCapMicroUsd",
+    "scopeId",
+    "userId",
+  ],
 };
 /** Only a Stripe-hosted page is ever passed back. */
 const CHECKOUT_URL = /^https:\/\/checkout\.stripe\.com\//;
@@ -860,6 +884,162 @@ async function portal(
     ),
   );
   return answer(install, "portal", s.url, PORTAL_URL);
+}
+
+const AI_SCOPE_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
+const AI_USER_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const AI_TOPUPS_SQL =
+  "SELECT grant_id, pack_usd, credit_micro_usd, kind, stripe_session_id, stripe_event_id, user_id, created_at FROM ai_topups WHERE install_id = ?1 ORDER BY created_at DESC, grant_id DESC LIMIT 500";
+const AI_AUTO_RELOAD_READ_SQL =
+  "SELECT enabled FROM ai_auto_reload WHERE install_id = ?1";
+const AI_AUTO_RELOAD_UPSERT_SQL =
+  "INSERT INTO ai_auto_reload (install_id, enabled, threshold_micro_usd, pack_usd, monthly_cap_micro_usd, scope_id, user_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (install_id) DO UPDATE SET enabled = excluded.enabled, threshold_micro_usd = excluded.threshold_micro_usd, pack_usd = excluded.pack_usd, monthly_cap_micro_usd = excluded.monthly_cap_micro_usd, scope_id = excluded.scope_id, user_id = excluded.user_id, updated_at = excluded.updated_at";
+
+async function aiTopups(env: Env, install: string) {
+  const { results } = await env.BILLING_DB.prepare(AI_TOPUPS_SQL)
+    .bind(install)
+    .all<{
+      grant_id: string;
+      pack_usd: AiTopupPackUsd;
+      credit_micro_usd: number;
+      kind: "prepaid_topup" | "auto_reload";
+      stripe_session_id: string;
+      stripe_event_id: string;
+      user_id: string | null;
+      created_at: number;
+    }>();
+  return Response.json({
+    grants: results.map((r) => ({
+      grantId: r.grant_id,
+      packUsd: r.pack_usd,
+      creditMicroUsd: r.credit_micro_usd,
+      kind: r.kind,
+      sessionId: r.stripe_session_id,
+      eventId: r.stripe_event_id,
+      ...(r.user_id !== null ? { userId: r.user_id } : {}),
+      createdAt: r.created_at,
+    })),
+  });
+}
+
+async function aiTopupCheckout(
+  env: Env,
+  install: string,
+  appHost: string,
+  body: Record<string, unknown>,
+) {
+  const { packUsd, amountCents, creditMicroUsd, userId, scopeId } = body;
+  if (packUsd !== 5 && packUsd !== 20) return bad("bad_pack");
+  if (amountCents !== packUsd * 100) return bad("bad_body");
+  if (creditMicroUsd !== packUsd * 1_000_000) return bad("bad_body");
+  if (typeof userId !== "string" || !AI_USER_ID.test(userId))
+    return bad("bad_body");
+  if (typeof scopeId !== "string" || !AI_SCOPE_ID.test(scopeId))
+    return bad("bad_body");
+  const priceId =
+    packUsd === 5 ? env.STRIPE_PRICE_AI_TOPUP_5 : env.STRIPE_PRICE_AI_TOPUP_20;
+  if (!priceId) {
+    console.error("billing stripe ai topup price unset", install);
+    return bad("config", 503);
+  }
+  if (!PRICE_ID.test(priceId)) {
+    console.error("billing stripe config", install);
+    return bad("config", 500);
+  }
+  const cfg = stripeConfig(env);
+  const customerId = await customerFor(
+    env.BILLING_DB,
+    install,
+    cfg,
+    Date.now(),
+    isClockInstall(
+      env,
+      env.STAGING_TEST_CLOCK_INSTALLS,
+      install,
+      (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
+    ),
+  );
+  const reload = await env.BILLING_DB.prepare(AI_AUTO_RELOAD_READ_SQL)
+    .bind(install)
+    .first<{ enabled: number }>();
+  const base = `https://${appHost}${PLAN_PATH}`;
+  const s = await stripe(install, () =>
+    createAiTopupCheckoutSession(
+      {
+        customerId,
+        installId: install,
+        priceId,
+        packUsd,
+        creditMicroUsd,
+        scopeId,
+        userId,
+        ...(reload?.enabled === 1 ? { setupFutureUsage: "off_session" } : {}),
+        successUrl: `${base}?ai_topup=done`,
+        cancelUrl: `${base}?ai_topup=cancel`,
+        idempotencyKey: `ai-topup-${install}-${packUsd}-${body.ts}`,
+      },
+      cfg,
+    ),
+  );
+  if (!CHECKOUT_URL.test(s.url)) {
+    console.error("billing ai topup bad_url", install);
+    return bad("bad_upstream", 502);
+  }
+  return Response.json({ url: s.url, sessionId: s.id });
+}
+
+async function aiAutoReload(
+  env: Env,
+  install: string,
+  body: Record<string, unknown>,
+  now: number,
+) {
+  const {
+    enabled,
+    thresholdMicroUsd,
+    packUsd,
+    monthlyCapMicroUsd,
+    scopeId,
+    userId,
+  } = body;
+  if (typeof enabled !== "boolean") return bad("bad_body");
+  if (packUsd !== 5 && packUsd !== 20) return bad("bad_pack");
+  if (
+    typeof thresholdMicroUsd !== "number" ||
+    !Number.isInteger(thresholdMicroUsd) ||
+    thresholdMicroUsd < 100_000 ||
+    thresholdMicroUsd > 50_000_000
+  )
+    return bad("bad_body");
+  if (
+    typeof monthlyCapMicroUsd !== "number" ||
+    !Number.isInteger(monthlyCapMicroUsd) ||
+    monthlyCapMicroUsd < 5_000_000 ||
+    monthlyCapMicroUsd > 500_000_000
+  )
+    return bad("bad_body");
+  if (enabled && monthlyCapMicroUsd < packUsd * 1_000_000)
+    return bad("bad_body");
+  if (typeof scopeId !== "string" || !AI_SCOPE_ID.test(scopeId))
+    return bad("bad_body");
+  if (
+    userId !== undefined &&
+    (typeof userId !== "string" || !AI_USER_ID.test(userId))
+  )
+    return bad("bad_body");
+  await env.BILLING_DB.prepare(AI_AUTO_RELOAD_UPSERT_SQL)
+    .bind(
+      install,
+      enabled ? 1 : 0,
+      thresholdMicroUsd,
+      packUsd,
+      monthlyCapMicroUsd,
+      scopeId,
+      userId ?? null,
+      now,
+    )
+    .run();
+  return Response.json({ ok: true, enabled });
 }
 
 /** `{url}` only, and only a Stripe-hosted page (else 502 bad_upstream). */
@@ -2610,9 +2790,12 @@ const GATE = new Set([
   "POST /checkout",
   "POST /portal",
   "POST /contact",
+  "GET /ai/topups",
+  "POST /ai/topup-checkout",
+  "POST /ai/auto-reload",
 ]);
 
-/** True when two of the configured Team/Business price ids are the same (unset ones are skipped). */
+/** True when two of the configured plan or AI top-up price ids are the same (unset ones are skipped). */
 export function pricesCollide(
   env: Pick<
     Env,
@@ -2620,6 +2803,8 @@ export function pricesCollide(
     | "STRIPE_PRICE_BUSINESS"
     | "STRIPE_PRICE_TEAM_YEARLY"
     | "STRIPE_PRICE_BUSINESS_YEARLY"
+    | "STRIPE_PRICE_AI_TOPUP_5"
+    | "STRIPE_PRICE_AI_TOPUP_20"
   >,
 ): boolean {
   const ids = [
@@ -2627,6 +2812,8 @@ export function pricesCollide(
     env.STRIPE_PRICE_BUSINESS,
     env.STRIPE_PRICE_TEAM_YEARLY,
     env.STRIPE_PRICE_BUSINESS_YEARLY,
+    env.STRIPE_PRICE_AI_TOPUP_5,
+    env.STRIPE_PRICE_AI_TOPUP_20,
   ].filter((v) => typeof v === "string" && v !== "");
   return new Set(ids).size !== ids.length;
 }
@@ -2705,6 +2892,7 @@ export default {
             data?: {
               object?: {
                 id?: unknown;
+                mode?: unknown;
                 created?: unknown;
                 customer?: unknown;
                 subscription?: unknown;
@@ -2716,6 +2904,7 @@ export default {
           if (
             (ev.type === "checkout.session.completed" ||
               ev.type === "checkout.session.async_payment_succeeded") &&
+            ev.data?.object?.mode !== "payment" &&
             typeof customer === "string"
           ) {
             // A yearly plan's seat prorations bill monthly: set that first,
@@ -2836,10 +3025,15 @@ export default {
     const now = Date.now();
     try {
       if (route === "GET /tier") return await tier(env, install, now);
+      if (route === "GET /ai/topups") return await aiTopups(env, install);
       // Both POSTs: the install's signature first, before any write.
       const body = await signedBody(req, env, install, url.pathname, now);
       if (body instanceof Response) return body;
-      if (route === "POST /checkout" || route === "POST /portal") {
+      if (
+        route === "POST /checkout" ||
+        route === "POST /portal" ||
+        route === "POST /ai/topup-checkout"
+      ) {
         if (body.install !== install) return bad("install_mismatch", 403);
         if (!strictBody(body, url.pathname)) return bad("bad_body");
         // The redirect origin: the gate's header (its props), and only an
@@ -2852,13 +3046,19 @@ export default {
         try {
           return route === "POST /checkout"
             ? await checkout(env, install, appHost, body)
-            : await portal(env, install, appHost, body);
+            : route === "POST /portal"
+              ? await portal(env, install, appHost, body)
+              : await aiTopupCheckout(env, install, appHost, body);
         } catch (e) {
           if (e instanceof StripeFailure) return e.res;
           throw e;
         }
       }
       if (!strictBody(body, url.pathname)) return bad("bad_body");
+      if (route === "POST /ai/auto-reload") {
+        if (body.install !== install) return bad("install_mismatch", 403);
+        return await aiAutoReload(env, install, body, now);
+      }
       if (route === "POST /trial/start")
         return await trialStart(env, install, body, now);
       if (route === "POST /seats") return await seats(env, install, body, now);

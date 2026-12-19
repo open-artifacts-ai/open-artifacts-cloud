@@ -38,6 +38,9 @@
         // Per-creator yearly prices; empty until the ops script has made them.
         "STRIPE_PRICE_TEAM_YEARLY": "{{STRIPE_PRICE_TEAM_YEARLY_STAGING}}",
         "STRIPE_PRICE_BUSINESS_YEARLY": "{{STRIPE_PRICE_BUSINESS_YEARLY_STAGING}}",
+        // Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional until made.
+        "STRIPE_PRICE_AI_TOPUP_5": "{{STRIPE_PRICE_AI_TOPUP_5_STAGING}}",
+        "STRIPE_PRICE_AI_TOPUP_20": "{{STRIPE_PRICE_AI_TOPUP_20_STAGING}}",
         // Customer Portal configuration (bpc_...): seats and plan changes off. Empty: Stripe's default.
         "STRIPE_PORTAL_CONFIG": "{{STRIPE_PORTAL_CONFIG_STAGING}}",
         // Per-member billing start (#2580), epoch ms; empty = off. Only
@@ -88,6 +91,9 @@
         // Per-creator yearly prices; empty until the ops script has made them.
         "STRIPE_PRICE_TEAM_YEARLY": "{{STRIPE_PRICE_TEAM_YEARLY_PROD}}",
         "STRIPE_PRICE_BUSINESS_YEARLY": "{{STRIPE_PRICE_BUSINESS_YEARLY_PROD}}",
+        // Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional until made.
+        "STRIPE_PRICE_AI_TOPUP_5": "{{STRIPE_PRICE_AI_TOPUP_5_PROD}}",
+        "STRIPE_PRICE_AI_TOPUP_20": "{{STRIPE_PRICE_AI_TOPUP_20_PROD}}",
         // Customer Portal configuration (bpc_...): seats and plan changes off. Empty: Stripe's default.
         "STRIPE_PORTAL_CONFIG": "{{STRIPE_PORTAL_CONFIG_PROD}}",
         // Per-member billing start (#2580), epoch ms; empty = off.

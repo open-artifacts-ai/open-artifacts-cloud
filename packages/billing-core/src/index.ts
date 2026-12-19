@@ -5,11 +5,14 @@
 // routes. No Stripe
 // SDK; Stripe test mode only.
 export {
+  type AiTopupCheckoutInput,
+  type AiTopupPackUsd,
   type CheckoutInput,
   type CheckoutTier,
   type CustomerInput,
   cancelSubscription,
   clearCustomerCredit,
+  createAiTopupCheckoutSession,
   createCheckoutSession,
   createCustomer,
   createOverageInvoice,

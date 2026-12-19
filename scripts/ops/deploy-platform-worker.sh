@@ -243,6 +243,9 @@ case "$app" in
     # (scripts/ops/stripe-prices.ts); unset deploys them empty.
     fill_opt "STRIPE_PRICE_TEAM_YEARLY_${up}" "${STRIPE_PRICE_TEAM_YEARLY:-}"
     fill_opt "STRIPE_PRICE_BUSINESS_YEARLY_${up}" "${STRIPE_PRICE_BUSINESS_YEARLY:-}"
+    # Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212): optional until made.
+    fill_opt "STRIPE_PRICE_AI_TOPUP_5_${up}" "${STRIPE_PRICE_AI_TOPUP_5:-}"
+    fill_opt "STRIPE_PRICE_AI_TOPUP_20_${up}" "${STRIPE_PRICE_AI_TOPUP_20:-}"
     # The Customer Portal configuration (bpc_...): optional; unset deploys it
     # empty and billing uses Stripe's default portal.
     if [ -z "${STRIPE_PORTAL_CONFIG:-}" ]; then
