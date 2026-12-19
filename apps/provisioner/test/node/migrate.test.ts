@@ -10,7 +10,11 @@ import type { DoKind, DoSnapshot } from "@oa/provision/shared";
 import { expect, it, vi } from "vitest";
 import { TEST_PUBKEY } from "../../../../packages/provision/test/fixtures/release.js";
 import { runManage } from "../../src/manage.js";
-import { resetDirectory, restoreSource } from "../../src/migrate.js";
+import {
+  resetDirectory,
+  resetRecallLedger,
+  restoreSource,
+} from "../../src/migrate.js";
 import { workspace } from "../../src/tenant-config.js";
 import { runCreate } from "../../src/workflow.js";
 import {
@@ -563,4 +567,320 @@ it("transfers DOs within a page with bounded concurrency and stops scheduling on
   await expect(failPromise).rejects.toThrow();
   expect(started).toBe(6);
   expect(hosts()).toEqual([id, id]);
+});
+
+const RECALL_TABLES = [
+  "recall_vectors",
+  "user_word_vectors",
+  "user_word_vector_deletes",
+  "user_words_embed_queue",
+] as const;
+
+const RECALL_SETTINGS = [
+  "memory_embed_cursor",
+  "memory_prune_cursor",
+  "user_words_embed_paused_until",
+  "user_words_reconcile_at",
+  "user_words_reconcile_cursor",
+  "user_words_reset_pending",
+  "recall:purge",
+] as const;
+
+it("resetRecallLedger empties recall tables and drops recall settings while preserving unrelated state", () => {
+  const data: Snapshot = [
+    {
+      name: "recall_vectors",
+      columns: ["vector_id", "physical_id", "artifact_id", "user_id"],
+      rows: [
+        ["v1", "shared:inst:v1", "a1", "u1"],
+        ["v2", "shared:inst:v2", "a2", "u1"],
+      ],
+    },
+    {
+      name: "user_word_vectors",
+      columns: [
+        "_rowid_",
+        "vector_id",
+        "artifact_id",
+        "comment_id",
+        "user_id",
+        "kind",
+        "at",
+        "rev",
+        "model",
+        "fa",
+        "ga",
+      ],
+      rows: [[1, "v1", "a1", "", "u1", "note", "2026-01-01", "", "m", "", ""]],
+    },
+    {
+      name: "user_word_vector_deletes",
+      columns: ["vector_id"],
+      rows: [["v-del"]],
+    },
+    {
+      name: "user_words_embed_queue",
+      columns: ["artifact_id", "comment_id", "user_id", "kind", "attempts"],
+      rows: [["a1", "", "u1", "note", 2]],
+    },
+    {
+      name: "settings",
+      columns: ["_rowid_", "key", "value"],
+      rows: [
+        [1, "workspace_name", "Acme"],
+        ...RECALL_SETTINGS.map((key, i) => [i + 2, key, `val-${i}`]),
+        [99, "custom_flag", "enabled"],
+      ],
+    },
+    {
+      name: "artifacts",
+      columns: ["_rowid_", "id", "title"],
+      rows: [[1, "a1", "Keep me"]],
+    },
+  ];
+
+  resetRecallLedger(data);
+
+  for (const name of RECALL_TABLES) {
+    expect(data.find((t) => t.name === name)?.rows).toEqual([]);
+  }
+  expect(data.find((t) => t.name === "settings")?.rows).toEqual([
+    [1, "workspace_name", "Acme"],
+    [99, "custom_flag", "enabled"],
+  ]);
+  expect(data.find((t) => t.name === "artifacts")?.rows).toEqual([
+    [1, "a1", "Keep me"],
+  ]);
+});
+
+it("resetRecallLedger handles missing recall or settings tables gracefully", () => {
+  const withoutRecall: Snapshot = [
+    {
+      name: "users",
+      columns: ["_rowid_", "id", "email"],
+      rows: [[1, "u1", "owner@example.com"]],
+    },
+    {
+      name: "recall_vectors",
+      columns: ["vector_id"],
+      rows: [["v1"]],
+    },
+  ];
+  resetRecallLedger(withoutRecall);
+  expect(withoutRecall.find((t) => t.name === "recall_vectors")?.rows).toEqual(
+    [],
+  );
+  expect(withoutRecall.find((t) => t.name === "users")?.rows).toEqual([
+    [1, "u1", "owner@example.com"],
+  ]);
+
+  const emptySchema: Snapshot = [
+    {
+      name: "users",
+      columns: ["id"],
+      rows: [["u1"]],
+    },
+  ];
+  expect(() => resetRecallLedger(emptySchema)).not.toThrow();
+  expect(emptySchema[0]?.rows).toEqual([["u1"]]);
+
+  const badSettings: Snapshot = [
+    {
+      name: "settings",
+      columns: ["name", "value"],
+      rows: [["recall:purge", "1"]],
+    },
+  ];
+  expect(() => resetRecallLedger(badSettings)).toThrow("invalid_state");
+});
+
+it("resets recall ledger on destination in both migration directions without touching retained source", async () => {
+  const { w, id, run, db, snapshot, hosts } = await setup();
+  if (!db) throw new Error("missing dedicated db");
+  const user = db.prepare("SELECT id FROM users LIMIT 1").get()?.id as string;
+  db.prepare(
+    "INSERT INTO artifacts(id,owner_id,title,format,created_at,updated_at) VALUES('art-recall',?,'Recall Doc','html',1,1)",
+  ).run(user);
+  db.prepare(
+    "INSERT INTO user_word_vectors(vector_id,artifact_id,comment_id,user_id,kind,at,rev,model,fa,ga) VALUES('ded-v1','art-recall','',?,'note','2026-01-01','','m','','')",
+  ).run(user);
+  db.prepare(
+    "INSERT INTO user_word_vector_deletes(vector_id) VALUES('ded-del-1')",
+  ).run();
+  db.prepare(
+    "INSERT INTO user_words_embed_queue(artifact_id,comment_id,user_id,kind,attempts) VALUES('art-recall','',?,'note',1)",
+  ).run(user);
+  db.prepare(
+    "INSERT OR REPLACE INTO recall_vectors(vector_id,physical_id,artifact_id,user_id) VALUES('ded-v2','ded-phys-2','art-recall',?)",
+  ).run(user);
+  for (const key of RECALL_SETTINGS) {
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)").run(
+      key,
+      `ded-${key}`,
+    );
+  }
+  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)").run(
+    "workspace_banner",
+    "keep-ded",
+  );
+
+  // 1) dedicated -> shared: destination shared snapshot is reset; retained dedicated D1 is untouched.
+  await run("migrate_to_shared");
+  expect(w.install(id)?.topology).toBe("shared");
+  for (const table of RECALL_TABLES) {
+    expect(snapshot().find((t) => t.name === table)?.rows).toEqual([]);
+    const sourceCount = (
+      db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }
+    ).n;
+    expect(sourceCount).toBeGreaterThan(0);
+  }
+  const sharedSettings = snapshot().find((t) => t.name === "settings");
+  const sharedKeyIdx = sharedSettings?.columns.indexOf("key") ?? -1;
+  expect(sharedKeyIdx).toBeGreaterThanOrEqual(0);
+  const sharedSettingKeys = (sharedSettings?.rows ?? []).map(
+    (r) => r[sharedKeyIdx],
+  );
+  for (const key of RECALL_SETTINGS) {
+    expect(sharedSettingKeys).not.toContain(key);
+    expect(
+      db.prepare("SELECT value FROM settings WHERE key=?").get(key),
+    ).toEqual({ value: `ded-${key}` });
+  }
+  expect(sharedSettingKeys).toContain("workspace_banner");
+
+  // 2) Populate shared WorkspaceDbDO recall ledger (as accumulated while serving on shared),
+  //    then migrate shared -> dedicated.
+  const sharedSnap = snapshot();
+  const findTable = (name: string) => {
+    const t = sharedSnap.find((tbl) => tbl.name === name);
+    if (!t) throw new Error(`missing table ${name}`);
+    return t;
+  };
+  const makeRow = (name: string, values: Record<string, string | number>) =>
+    findTable(name).columns.map((col) =>
+      col in values ? values[col] : col === "checked_at" ? 0 : null,
+    );
+  findTable("recall_vectors").rows.push(
+    makeRow("recall_vectors", {
+      vector_id: "sh-v1",
+      physical_id: `${id}:sh-v1`,
+      artifact_id: "art-recall",
+      user_id: user,
+      checked_at: 0,
+    }),
+  );
+  findTable("user_word_vectors").rows.push(
+    makeRow("user_word_vectors", {
+      _rowid_: 1,
+      vector_id: "sh-v1",
+      artifact_id: "art-recall",
+      comment_id: "",
+      user_id: user,
+      kind: "note",
+      at: "2026-02-01",
+      rev: "",
+      model: "m",
+      fa: "",
+      ga: "",
+    }),
+  );
+  findTable("user_word_vector_deletes").rows.push(
+    makeRow("user_word_vector_deletes", { vector_id: "sh-del-1" }),
+  );
+  findTable("user_words_embed_queue").rows.push(
+    makeRow("user_words_embed_queue", {
+      artifact_id: "art-recall",
+      comment_id: "",
+      user_id: user,
+      kind: "note",
+      attempts: 3,
+    }),
+  );
+  const settingsTable = findTable("settings");
+  const nextRowId =
+    settingsTable.rows.reduce(
+      (max, r) => (typeof r[0] === "number" && r[0] > max ? r[0] : max),
+      0,
+    ) + 1;
+  for (const [i, key] of RECALL_SETTINGS.entries()) {
+    settingsTable.rows.push(
+      makeRow("settings", {
+        _rowid_: nextRowId + i,
+        key,
+        value: `sh-${key}`,
+      }),
+    );
+  }
+  settingsTable.rows.push(
+    makeRow("settings", {
+      _rowid_: nextRowId + RECALL_SETTINGS.length,
+      key: "shared_setting",
+      value: "keep-shared",
+    }),
+  );
+  const retainedBefore = structuredClone(sharedSnap);
+
+  await run("migrate_to_dedicated");
+  expect(w.install(id)?.topology).toBe("dedicated");
+  expect(hosts()).toEqual([id, id]);
+
+  // Destination dedicated D1 has empty recall tables and no recall settings,
+  // while preserving unrelated settings and artifacts.
+  for (const table of RECALL_TABLES) {
+    const destCount = (
+      db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }
+    ).n;
+    expect(destCount).toBe(0);
+  }
+  for (const key of RECALL_SETTINGS) {
+    expect(
+      db.prepare("SELECT value FROM settings WHERE key=?").get(key),
+    ).toBeUndefined();
+  }
+  expect(
+    db.prepare("SELECT value FROM settings WHERE key='shared_setting'").get(),
+  ).toEqual({ value: "keep-shared" });
+  expect(
+    db.prepare("SELECT title FROM artifacts WHERE id='art-recall'").get(),
+  ).toEqual({ title: "Recall Doc" });
+
+  // CRITICAL: Retained source WorkspaceDbDO snapshot is completely untouched
+  // so purgeRetainedShared still drains its vectors from oa-p-shared-recall.
+  expect(snapshot()).toEqual(retainedBefore);
+});
+
+it("aborts migrate_to_dedicated if retained shared source drifts before commit", async () => {
+  const { w, id, run, snapshot, hosts } = await setup();
+  await run("migrate_to_shared");
+  const settingsTable = snapshot().find((t) => t.name === "settings");
+  if (!settingsTable) throw new Error("missing settings table");
+  const baseRowId =
+    settingsTable.rows.reduce(
+      (max, r) => (typeof r[0] === "number" && r[0] > max ? r[0] : max),
+      0,
+    ) + 1;
+  settingsTable.rows.push(
+    settingsTable.columns.map((col) =>
+      col === "_rowid_" ? baseRowId : col === "key" ? "recall:purge" : "1",
+    ),
+  );
+  let mutated = false;
+  await expect(
+    run("migrate_to_dedicated", false, (stepName) => {
+      if (stepName === "commit_topology" && !mutated) {
+        mutated = true;
+        settingsTable.rows.push(
+          settingsTable.columns.map((col) =>
+            col === "_rowid_"
+              ? baseRowId + 1
+              : col === "key"
+                ? "drift_key"
+                : "late",
+          ),
+        );
+      }
+    }),
+  ).rejects.toThrow();
+  expect(w.install(id)?.topology).toBe("shared");
+  expect(hosts()).toEqual([`shared:${id}`, `shared:${id}`]);
 });
