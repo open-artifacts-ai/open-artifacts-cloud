@@ -94,7 +94,7 @@ describe("BillingGate: allowed calls", () => {
     );
   });
 
-  it("every POST: body unchanged, three headers plus the install; /checkout and /portal also the props' app host", async () => {
+  it("every POST: body unchanged, three headers plus the install; /checkout, /portal and /ai/topup-checkout also the props' app host", async () => {
     const w = world();
     const bodies = {
       "/trial/start": JSON.stringify({ install: A }),
@@ -114,6 +114,24 @@ describe("BillingGate: allowed calls", () => {
         fromEmail: "a@x.test",
         toEmail: "b@x.test",
       }),
+      "/ai/topup-checkout": JSON.stringify({
+        install: A,
+        ts: 1,
+        packUsd: 5,
+        amountCents: 500,
+        creditMicroUsd: 5_000_000,
+        userId: "u1",
+        scopeId: "workspace",
+      }),
+      "/ai/auto-reload": JSON.stringify({
+        install: A,
+        ts: 1,
+        enabled: true,
+        thresholdMicroUsd: 1_000_000,
+        packUsd: 5,
+        monthlyCapMicroUsd: 25_000_000,
+        scopeId: "workspace",
+      }),
     } as Record<string, string>;
     for (const path of BILLING_GATE_ROUTES.POST) {
       const r = await passBillingGate(
@@ -131,7 +149,7 @@ describe("BillingGate: allowed calls", () => {
           "content-type": "application/json",
           "x-oa-sig": "s",
           "x-oa-gate-install": A,
-          ...(p === "/checkout" || p === "/portal"
+          ...(p === "/checkout" || p === "/portal" || p === "/ai/topup-checkout"
             ? { "x-oa-gate-app-host": APP_HOST }
             : {}),
         },
@@ -140,14 +158,35 @@ describe("BillingGate: allowed calls", () => {
     );
   });
 
-  // Cloud #721: public open-artifacts#3758 adds POST /contact (the billing
-  // contact handover). Until the pin is past it, either list passes; after
-  // the bump, drop the first. (The pin is past #3693's /seats.)
-  it("the allowlist is exactly the fixed routes (with or without /contact)", () => {
-    expect(BILLING_GATE_ROUTES.GET).toEqual(["/tier", "/health"]);
+  // Cloud #721 + public #5221 (v0.544.0): allowlists span pre/post pin bumps for
+  // /contact and the hosted AI top-up/auto-reload routes until the pin lands.
+  it("the allowlist is exactly the fixed routes (pre/post AI credits & /contact)", () => {
+    expect([
+      ["/tier", "/health"],
+      ["/tier", "/health", "/ai/topups"],
+    ]).toContainEqual([...BILLING_GATE_ROUTES.GET]);
     expect([
       ["/trial/start", "/usage", "/seats", "/checkout", "/portal"],
       ["/trial/start", "/usage", "/seats", "/checkout", "/portal", "/contact"],
+      [
+        "/trial/start",
+        "/usage",
+        "/seats",
+        "/checkout",
+        "/portal",
+        "/ai/topup-checkout",
+        "/ai/auto-reload",
+      ],
+      [
+        "/trial/start",
+        "/usage",
+        "/seats",
+        "/checkout",
+        "/portal",
+        "/contact",
+        "/ai/topup-checkout",
+        "/ai/auto-reload",
+      ],
     ]).toContainEqual([...BILLING_GATE_ROUTES.POST]);
   });
 
@@ -380,6 +419,22 @@ describe("BillingGate: refusals (nothing reaches billing)", () => {
       for (const [path, body] of [
         ["/checkout", { install: A, ts: 1, plan: "team" }],
         ["/portal", { install: A, ts: 1 }],
+        ...(BILLING_GATE_ROUTES.POST.includes("/ai/topup-checkout")
+          ? ([
+              [
+                "/ai/topup-checkout",
+                {
+                  install: A,
+                  ts: 1,
+                  packUsd: 5,
+                  amountCents: 500,
+                  creditMicroUsd: 5_000_000,
+                  userId: "u1",
+                  scopeId: "workspace",
+                },
+              ],
+            ] as const)
+          : []),
       ] as const)
         expect(
           await err(

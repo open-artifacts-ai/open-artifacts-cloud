@@ -326,6 +326,173 @@ describe("semantic compatibility", () => {
     }
   });
 
+  it("accepts only the reviewed v0.544.0 hosted AI and AI-credit routes with their exact gates", () => {
+    const cases = [
+      [
+        "GET /api/v1/billing/ai-credits",
+        {
+          auth: "org",
+          action: "billing.manage",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "org", action: "billing.manage" },
+          { auth: "org", action: "billing.manage", interactive: true },
+          {
+            auth: "org",
+            action: "billing.manage",
+            runtimeFlags: ["agents.hosted_ai"],
+          },
+          {
+            auth: "org",
+            action: "billing.manage",
+            interactive: true,
+            runtimeFlags: ["docs.enabled"],
+          },
+          {
+            auth: "org",
+            action: "billing.manage",
+            interactive: true,
+            runtimeFlags: ["agents.hosted_ai"],
+            readOnlyToken: true,
+          },
+        ],
+      ],
+      [
+        "POST /api/v1/billing/ai-credits/checkout",
+        {
+          auth: "org",
+          action: "billing.manage",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "org", action: "billing.manage" },
+          {
+            auth: "org",
+            action: "billing.manage",
+            runtimeFlags: ["agents.hosted_ai"],
+          },
+          { auth: "org", action: "billing.manage", interactive: true },
+        ],
+      ],
+      [
+        "POST /api/v1/billing/ai-credits/sync",
+        {
+          auth: "org",
+          action: "billing.manage",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "org", action: "billing.manage" },
+          {
+            auth: "org",
+            action: "billing.manage",
+            runtimeFlags: ["agents.hosted_ai"],
+          },
+        ],
+      ],
+      [
+        "PATCH /api/v1/billing/ai-credits/auto-reload",
+        {
+          auth: "org",
+          action: "billing.manage",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "org", action: "billing.manage" },
+          {
+            auth: "org",
+            action: "billing.manage",
+            runtimeFlags: ["agents.hosted_ai"],
+          },
+        ],
+      ],
+      [
+        "POST /api/v1/ai/draft",
+        {
+          auth: "org",
+          action: "artifact.create",
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "org", action: "artifact.create" },
+          {
+            auth: "org",
+            action: "artifact.create",
+            runtimeFlags: ["docs.enabled"],
+          },
+          {
+            auth: "org",
+            action: "artifact.create",
+            runtimeFlags: ["agents.hosted_ai"],
+            readOnlyToken: true,
+          },
+          { auth: "public" },
+        ],
+      ],
+      [
+        "POST /api/v1/artifacts/:id/ai/ask",
+        {
+          auth: "artifact",
+          action: "comments.write",
+          signedIn: true,
+          runtimeFlags: ["agents.hosted_ai"],
+        },
+        [
+          { auth: "artifact", action: "comments.write", signedIn: true },
+          {
+            auth: "artifact",
+            action: "comments.write",
+            runtimeFlags: ["agents.hosted_ai"],
+          },
+          {
+            auth: "artifact",
+            action: "comments.write",
+            signedIn: true,
+            runtimeFlags: ["docs.enabled"],
+          },
+          {
+            auth: "artifact",
+            action: "comments.write",
+            signedIn: true,
+            runtimeFlags: ["agents.hosted_ai"],
+            readOnlyToken: true,
+          },
+        ],
+      ],
+    ] as const satisfies readonly [
+      string,
+      HostedContract["routes"][string],
+      readonly HostedContract["routes"][string][],
+    ][];
+
+    for (const [route, rule, rejected] of cases) {
+      const next = fresh();
+      next.routes[route] = rule;
+      expect(report(bootstrap, next).ok, route).toBe(true);
+      expect(report(next, bootstrap).ok, route).toBe(false);
+
+      for (const other of rejected) {
+        const changed = fresh();
+        changed.routes[route] = other;
+        expect(
+          report(bootstrap, changed).ok,
+          `${route}: ${JSON.stringify(other)}`,
+        ).toBe(false);
+        expect(report(next, changed).ok, route).toBe(false);
+      }
+
+      const typo = `${route}/extra`;
+      const other = fresh();
+      other.routes[typo] = rule;
+      expect(report(bootstrap, other).ok, typo).toBe(false);
+    }
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();
