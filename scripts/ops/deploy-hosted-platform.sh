@@ -1208,9 +1208,13 @@ case "$target" in
     jobwait_declared provisioning
     jobwait_bound "$S"
     SHARING_DECLARED=""
-    if [ "$env" = staging ] && grep -q '"binding": "SHARING_EVIDENCE"' "$root/apps/provisioning/wrangler.jsonc"; then
+    sharing_ev="$(committed provisioning sharing-evidence)" ||
+      { echo "can't read provisioning's committed SHARING_EVIDENCE binding" >&2; exit 1; }
+    if [ -n "$sharing_ev" ] && [ "$sharing_ev" != null ]; then
+      [ "$(jq -r '.service' <<< "$sharing_ev")" = "oa-$P-provisioner" ] ||
+        { echo "the tag's provisioning SHARING_EVIDENCE binding is not oa-$P-provisioner; refusing" >&2; exit 1; }
       SHARING_DECLARED=1
-      expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-s-provisioner SharingEvidence" "SHARING_EVIDENCE"
+      expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
     shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
     names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"

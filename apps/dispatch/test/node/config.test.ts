@@ -57,16 +57,12 @@ describe("wrangler.jsonc", () => {
           service: platformNames(env).directoryBroker,
         },
         { binding: "BILLING", service: platformNames(env).billing },
-        // #2520: provisioning's LoginChangeGate entrypoint, staging only.
-        ...(env === "staging"
-          ? [
-              {
-                binding: "LOGIN",
-                service: "oa-s-provisioning",
-                entrypoint: "LoginChangeGate",
-              },
-            ]
-          : []),
+        // Provisioning's LoginChangeGate entrypoint (LOGIN_CHANGE stays "0" on prod).
+        {
+          binding: "LOGIN",
+          service: `oa-${env === "staging" ? "s" : "p"}-provisioning`,
+          entrypoint: "LoginChangeGate",
+        },
       ]);
       expect(e.dispatch_namespaces).toEqual([
         { binding: "DISPATCHER", namespace: NAMESPACES[env] },

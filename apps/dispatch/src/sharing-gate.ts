@@ -73,7 +73,12 @@ export async function requestSharingProps(
   req: Request,
 ) {
   const props = sharingProps(gates, installId, env);
-  if (!props.SHARING || !env.LOGIN || env.OA_ENV !== "staging") return props;
+  if (
+    !props.SHARING ||
+    !env.LOGIN ||
+    (env.OA_ENV !== "staging" && env.OA_ENV !== "prod")
+  )
+    return props;
   const { hostname, pathname } = new URL(req.url);
   if (
     !isAppHost(hostname, env.OA_ENV) ||

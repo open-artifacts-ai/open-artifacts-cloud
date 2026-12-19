@@ -81,7 +81,7 @@
       "vars": {
         "OA_ENV": "prod",
         // Which installs are LOGIN_EDITABLE, as provisioning's (#2520): keep
-        // both Workers' values the same. Prod has no LOGIN binding yet.
+        // both Workers' values the same. LOGIN stays bound for SharingGate and member sync.
         "LOGIN_CHANGE": "0",
         "LOGIN_CHANGE_SLUGS": "",
         "AUTH_BROKER_ORIGIN": "https://auth.open-artifacts.app",
@@ -105,7 +105,14 @@
         },
         { "binding": "AUTH_BROKER", "service": "oa-p-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-p-directory-broker" },
-        { "binding": "BILLING", "service": "oa-p-billing" }
+        { "binding": "BILLING", "service": "oa-p-billing" },
+        // SharingGate and member sync through provisioning's LoginChangeGate entrypoint
+        // (LOGIN_CHANGE stays "0" on prod). oa-p-provisioning must be deployed first.
+        {
+          "binding": "LOGIN",
+          "service": "oa-p-provisioning",
+          "entrypoint": "LoginChangeGate"
+        }
       ],
       "observability": {
         "enabled": true,

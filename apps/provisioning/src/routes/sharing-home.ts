@@ -30,7 +30,7 @@ export async function stores(
 ): Promise<string[] | null> {
   const key = env.MEMBER_STORE_KEY;
   if (
-    env.OA_ENV !== "staging" ||
+    (env.OA_ENV !== "staging" && env.OA_ENV !== "prod") ||
     env.MEMBER_INDEX !== "1" ||
     !env.SHARING_EVIDENCE ||
     !key ||

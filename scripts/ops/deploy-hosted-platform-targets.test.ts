@@ -511,7 +511,9 @@ describe("deploy-hosted-platform.sh (targets)", () => {
         secrets: { "oa-p-provisioner": ["LEAK"] },
       }).run("provisioner");
       expect(sec.code).toBe(1);
-      expect(sec.err).toContain("oa-p-provisioner has secrets 'LEAK '");
+      expect(sec.err).toContain(
+        "oa-p-provisioner has secrets 'LEAK OPTOUT_ROOT_KEY '",
+      );
     });
   });
 
@@ -586,40 +588,45 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.code).toBe(1);
       expect(r.err).toContain("secrets are");
     });
-    it("prod (OPTOUT_LIST 0): neither is made and neither is allowed", () => {
+    it("prod (OPTOUT_LIST 0, MEMBER_INDEX 1): MEMBER_STORE_KEY is made, neither opt-out key is", () => {
       const r = setup({
         exists: ["oa-p-provisioner", "oa-p-auth-broker"],
       }).run("provisioning");
       expect(r.code, r.err).toBe(0);
-      for (const k of KEYS) expect(puts(r.log)).not.toContain(k);
+      expect(puts(r.log)).toContain("MEMBER_STORE_KEY");
+      for (const k of ["OPTOUT_STORE_KEY", "OPTOUT_TOKEN_KEY"])
+        expect(puts(r.log)).not.toContain(k);
     });
-    it("provisioner staging: OPTOUT_ROOT_KEY is made once, before the one deploy; absent from prod", () => {
-      const r = setup({ exists: ["oa-s-billing"] }).run(
-        "provisioner",
-        {},
-        "staging",
-      );
-      expect(r.code, r.err).toBe(0);
-      expect(puts(r.log)).toEqual(["OPTOUT_ROOT_KEY"]);
-      // Put before the one deploy: the Worker never serves without it.
-      const w = r.log.flatMap((l, i) =>
-        l.startsWith("wrapper provisioner") ? [i] : [],
-      );
-      expect(w).toHaveLength(1);
-      const put = r.log.findIndex((l) =>
-        l.startsWith("stdin-len OPTOUT_ROOT_KEY"),
-      );
-      expect(put).toBeGreaterThanOrEqual(0);
-      expect(put).toBeLessThan(w[0] as number);
-      clean(r);
-      const kept = setup({
-        exists: ["oa-s-billing", "oa-s-provisioner"],
-        secrets: { "oa-s-provisioner": ["OPTOUT_ROOT_KEY"] },
-      }).run("provisioner", {}, "staging");
-      expect(kept.code, kept.err).toBe(0);
-      expect(puts(kept.log)).toEqual([]);
-      const prod = setup().run("provisioner");
-      expect(puts(prod.log)).toEqual([]);
+    it("provisioner: OPTOUT_ROOT_KEY is made once, before the one deploy, in staging and prod", () => {
+      for (const [p, env] of [
+        ["s", "staging"],
+        ["p", "prod"],
+      ] as const) {
+        const r = setup({ exists: [`oa-${p}-billing`] }).run(
+          "provisioner",
+          {},
+          env,
+        );
+        expect(r.code, `${env}: ${r.err}`).toBe(0);
+        expect(puts(r.log), env).toEqual(["OPTOUT_ROOT_KEY"]);
+        // Put before the one deploy: the Worker never serves without it.
+        const w = r.log.flatMap((l, i) =>
+          l.startsWith("wrapper provisioner") ? [i] : [],
+        );
+        expect(w, env).toHaveLength(1);
+        const put = r.log.findIndex((l) =>
+          l.startsWith("stdin-len OPTOUT_ROOT_KEY"),
+        );
+        expect(put, env).toBeGreaterThanOrEqual(0);
+        expect(put, env).toBeLessThan(w[0] as number);
+        clean(r);
+        const kept = setup({
+          exists: [`oa-${p}-billing`, `oa-${p}-provisioner`],
+          secrets: { [`oa-${p}-provisioner`]: ["OPTOUT_ROOT_KEY"] },
+        }).run("provisioner", {}, env);
+        expect(kept.code, `${env}: ${kept.err}`).toBe(0);
+        expect(puts(kept.log), env).toEqual([]);
+      }
     });
     // open-artifacts#2479: POSTHOG_KEY is set by hand, present or absent is clean.
     it("provisioner: an optional POSTHOG_KEY secret (binding and name) passes the read-back", () => {
@@ -1367,43 +1374,53 @@ describe("the canary smoke's secrets (#1343)", () => {
     expect(r.log.filter((l) => l.startsWith("wrapper"))).toHaveLength(1);
   });
 
-  it("staging scheduler's LOGIN binding must be exactly oa-s-provisioning LoginChangeGate (cloud #849)", () => {
-    const ok = setup({ exists: SCHED_DEPS("s") }).run(
-      "scheduler",
-      {},
-      "staging",
-    );
-    expect(ok.err).toBe("");
-    expect(ok.code).toBe(0);
-    for (const [why, patch] of [
-      ["wrong service", { service: "oa-s-dispatch" }],
-      ["wrong entrypoint", { entrypoint: "BrokerGate" }],
-      ["no entrypoint", { entrypoint: undefined }],
+  it("scheduler's LOGIN binding must be exactly oa-<p>-provisioning LoginChangeGate in staging and prod (cloud #849)", () => {
+    for (const [p, env] of [
+      ["s", "staging"],
+      ["p", "prod"],
     ] as const) {
-      const next = JSON.parse(NEXT["oa-s-scheduler"] as string);
-      next.result.bindings = next.result.bindings.map((b: { name: string }) =>
-        b.name === "LOGIN" ? { ...b, ...patch } : b,
-      );
-      const bad = setup({
-        exists: SCHED_DEPS("s"),
-        next: { "oa-s-scheduler": JSON.stringify(next) },
-      }).run("scheduler", {}, "staging");
-      expect(bad.code, why).toBe(1);
-      expect(bad.err, why).toContain("scheduler LOGIN binding");
+      const ok = setup({ exists: SCHED_DEPS(p) }).run("scheduler", {}, env);
+      expect(ok.err, env).toBe("");
+      expect(ok.code, env).toBe(0);
+      for (const [why, patch] of [
+        ["wrong service", { service: `oa-${p}-dispatch` }],
+        ["wrong entrypoint", { entrypoint: "BrokerGate" }],
+        ["no entrypoint", { entrypoint: undefined }],
+      ] as const) {
+        const next = JSON.parse(NEXT[`oa-${p}-scheduler`] as string);
+        next.result.bindings = next.result.bindings.map(
+          (b: { name: string }) =>
+            b.name === "LOGIN" ? { ...b, ...patch } : b,
+        );
+        const bad = setup({
+          exists: SCHED_DEPS(p),
+          next: { [`oa-${p}-scheduler`]: JSON.stringify(next) },
+        }).run("scheduler", {}, env);
+        expect(bad.code, `${env} ${why}`).toBe(1);
+        expect(bad.err, `${env} ${why}`).toContain("scheduler LOGIN binding");
+      }
     }
   });
 
-  it("staging scheduler refuses before any deploy when oa-s-provisioning does not exist", () => {
-    const r = setup({ exists: SCHED_DEPS("s"), noProvisioning: true }).run(
-      "scheduler",
-      {},
-      "staging",
-    );
-    expect(r.code).toBe(1);
-    expect(r.err).toContain(
-      "oa-s-provisioning does not exist: deploy it first",
-    );
-    expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
+  it("scheduler refuses before any deploy when oa-<p>-provisioning does not exist in staging and prod", () => {
+    for (const [p, env] of [
+      ["s", "staging"],
+      ["p", "prod"],
+    ] as const) {
+      const r = setup({ exists: SCHED_DEPS(p), noProvisioning: true }).run(
+        "scheduler",
+        {},
+        env,
+      );
+      expect(r.code, env).toBe(1);
+      expect(r.err, env).toContain(
+        `oa-${p}-provisioning does not exist: deploy it first`,
+      );
+      expect(
+        r.log.some((l) => l.startsWith("wrapper")),
+        env,
+      ).toBe(false);
+    }
   });
 
   it("verify only: nothing put or deployed", () => {
@@ -1524,6 +1541,7 @@ describe("the canary smoke's secrets (#1343)", () => {
           "ADMIN_SESSION_KEY",
           "ADMIN_BROKER_KEY",
           "ADMIN_IDENTITIES",
+          "MEMBER_STORE_KEY",
         ],
       },
     }).run("provisioning", { DEPLOY_TAG: "v0.295.0" });

@@ -88,15 +88,11 @@ describe("wrangler.jsonc", () => {
           service: platformNames(env).directoryBroker,
         },
         { binding: "BILLING", service: platformNames(env).billing },
-        ...(env === "staging"
-          ? [
-              {
-                binding: "LOGIN",
-                service: "oa-s-provisioning",
-                entrypoint: "LoginChangeGate",
-              },
-            ]
-          : []),
+        {
+          binding: "LOGIN",
+          service: `oa-${env === "staging" ? "s" : "p"}-provisioning`,
+          entrypoint: "LoginChangeGate",
+        },
         {
           binding: "PROVISIONER",
           service: provisioner,

@@ -758,19 +758,24 @@ describe("shared and dedicated routing", () => {
       expect(probe).toHaveBeenCalledTimes(6);
     },
   );
-  it("never probes signup on prod, the content host or an install without a relay", async () => {
+  it("probes signup on prod, and never probes the content host or an install without a relay", async () => {
     const prod = "acme.open-artifacts.app";
     const f = fakes({ ...MAP, [prod]: A });
     const probe = vi.fn(async () => new Response(null, { status: 204 }));
     await call(f.env, `https://${host}/api/v1/me`);
     Object.assign(f.env, { LOGIN: { fetch: probe } });
     await call(f.env, `https://${vars.CONTENT_HOST}/api/v1/me`);
+    expect(probe).not.toHaveBeenCalled();
     f.env.OA_ENV = "prod";
     await call(f.env, `https://${prod}/api/v1/me`);
-    expect(probe).not.toHaveBeenCalled();
+    expect(probe).toHaveBeenCalledTimes(1);
     expect(f.args).toHaveLength(3);
-    for (const args of f.args)
-      expect(args).not.toHaveProperty("props.SHARING_HOME_URL");
+    expect(f.args[0]).not.toHaveProperty("props.SHARING_HOME_URL");
+    expect(f.args[1]).not.toHaveProperty("props.SHARING_HOME_URL");
+    expect(f.args[2]).toHaveProperty(
+      "props.SHARING_HOME_URL",
+      "https://signup.open-artifacts.app/sharing",
+    );
   });
   it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
     const f = fakes();

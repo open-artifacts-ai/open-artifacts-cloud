@@ -190,6 +190,10 @@ describe("platform sharing", () => {
     }
     env = { ...world(), OA_ENV: "prod" };
     expect((await check()).status).toBe(404);
+    env = { ...world(), OA_ENV: "prod", APP_DOMAIN: "open-artifacts.app" };
+    expect((await check()).status).toBe(204);
+    env = { ...world(), OA_ENV: "dev" as Env["OA_ENV"] };
+    expect((await check()).status).toBe(404);
     env = { ...world(), APP_DOMAIN: "wrong.example.org" };
     expect((await check()).status).toBe(404);
     env = world();

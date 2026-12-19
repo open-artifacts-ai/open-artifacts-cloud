@@ -215,7 +215,7 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       expect(r.code).toBe(0);
       expect(r.uploads).toHaveLength(1);
       expect(r.uploads[0]).toContain(
-        "secrets=ADMIN_IDENTITIES,ADMIN_SESSION_KEY",
+        "secrets=ADMIN_IDENTITIES,ADMIN_SESSION_KEY,MEMBER_STORE_KEY",
       );
       expect(r.uploads[0]).not.toContain("ADMIN_BROKER_KEY");
       expect(r.log.filter((l) => l.startsWith("pnpm --filter"))).toEqual([
@@ -435,8 +435,11 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
   });
 
   describe("provisioner", () => {
-    it("uploads with no secret (the tag wants none) and creates nothing it need not", () => {
-      const r = setup({ exists: ["oa-p-provisioner"] }).upload("provisioner");
+    it("uploads with OPTOUT_ROOT_KEY already present and creates nothing it need not", () => {
+      const r = setup({
+        exists: ["oa-p-provisioner"],
+        secrets: { "oa-p-provisioner": ["OPTOUT_ROOT_KEY"] },
+      }).upload("provisioner");
       expect(r.code, r.err).toBe(0);
       expect(r.uploads).toHaveLength(1);
       expect(none(r)).toEqual([]);

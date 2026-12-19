@@ -200,13 +200,14 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       "oa-p-provisioner",
       "oa-p-provisioning",
     ];
-    // v0.154.0 predates prod's BILLING binding and JOB_WAIT (cloud #264):
-    // its live Workers have neither.
+    // v0.154.0 predates prod's BILLING, JOB_WAIT (cloud #264) and LOGIN bindings:
+    // its live Workers have none of them.
     const live = (key: string) => {
       const next = JSON.parse(NEXT[key] as string);
       next.result.observability = { enabled: false };
       next.result.bindings = next.result.bindings.filter(
-        (b: { name: string }) => b.name !== "BILLING" && b.name !== "JOB_WAIT",
+        (b: { name: string }) =>
+          b.name !== "BILLING" && b.name !== "JOB_WAIT" && b.name !== "LOGIN",
       );
       return JSON.stringify(next);
     };
@@ -225,6 +226,9 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
               b.name !== "LOGIN_CHANGE_SLUGS" &&
               b.name !== "OPTOUT_LIST" &&
               b.name !== "MEMBER_INDEX" &&
+              b.name !== "MEMBER_STORE_KEY" &&
+              b.name !== "BROKER_REGISTRY" &&
+              b.name !== "SHARING_EVIDENCE" &&
               b.name !== "POSTHOG_HOST",
           )
           // v0.154.0 predates Antigravity redirect URIs (cloud #678).
@@ -244,6 +248,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
             b.name !== "OAUTH_BORN_D1" &&
             b.name !== "OPTOUT_LIST" &&
             b.name !== "MEMBER_INDEX" &&
+            b.name !== "OPTOUT_ROOT_KEY" &&
             b.name !== "POSTHOG_HOST",
         );
       return JSON.stringify(next);

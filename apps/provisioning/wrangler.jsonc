@@ -275,8 +275,8 @@
         "LOGIN_CHANGE_SLUGS": "",
         // The hosted email opt-out list (#2652): off on prod.
         "OPTOUT_LIST": "0",
-        // The member index (#849 Slice 3): off on prod until the staging proof.
-        "MEMBER_INDEX": "0",
+        // The member index (#849 Slice 3): "1" on, else the plain 404.
+        "MEMBER_INDEX": "1",
         "SIGNUP_DAILY_CAP": "{{SIGNUP_DAILY_CAP_PROD}}",
         // The sender of the approval email (#2096), the provisioner's value.
         "WELCOME_FROM": "{{WELCOME_FROM_PROD}}",
@@ -327,6 +327,11 @@
           "binding": "PROVISIONER",
           "service": "oa-p-provisioner",
           "entrypoint": "ProvisionerRpc"
+        },
+        {
+          "binding": "SHARING_EVIDENCE",
+          "service": "oa-p-provisioner",
+          "entrypoint": "SharingEvidence"
         },
         {
           "binding": "AUTH_BROKER",
@@ -425,6 +430,11 @@
         {
           "binding": "OAUTH_KV",
           "id": "{{PROVISIONING_OAUTH_KV_ID_PROD}}"
+        },
+        // The install registry, read-only: verifies install keys for cross-instance sharing.
+        {
+          "binding": "BROKER_REGISTRY",
+          "id": "{{BROKER_REGISTRY_ID_PROD}}"
         }
       ]
     }

@@ -279,6 +279,25 @@ export function committedLogin(
 }
 
 /**
+ * The env block's SHARING_EVIDENCE service binding (provisioning's hash
+ * evidence RPC on the provisioner's SharingEvidence), or null when absent.
+ */
+export function committedSharingEvidence(
+  src: string,
+  env: Env,
+): { service: string; entrypoint: string | null } | null {
+  const b = (block(src, env).services ?? []).filter(
+    (x) => x.binding === "SHARING_EVIDENCE",
+  );
+  if (b.length === 0) return null;
+  if (b.length > 1) throw new Error("more than one SHARING_EVIDENCE binding");
+  return {
+    service: String(b[0]?.service ?? ""),
+    entrypoint: b[0]?.entrypoint === undefined ? null : String(b[0].entrypoint),
+  };
+}
+
+/**
  * Whether the env block wires the scheduler's alerts at all: true when any
  * alert var or ALERT_EMAIL's destination_address is present.
  */
@@ -359,7 +378,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups|billing|login|job-wait|consumers|producers|migration-tag|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups|billing|login|sharing-evidence|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -384,6 +403,8 @@ if (
       out = false;
     } else if (what === "billing") out = committedBilling(src, env);
     else if (what === "login") out = committedLogin(src, env);
+    else if (what === "sharing-evidence")
+      out = committedSharingEvidence(src, env);
     else if (what === "job-wait")
       out =
         block(src, env).durable_objects?.bindings?.some(

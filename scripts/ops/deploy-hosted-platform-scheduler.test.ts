@@ -415,6 +415,7 @@ describe("deploy-hosted-platform.sh (scheduler and gates)", () => {
       "ADMIN_BROKER_KEY",
       "ADMIN_IDENTITIES",
       "ADMIN_SESSION_KEY",
+      "MEMBER_STORE_KEY",
       "SIGNUP_BROKER_KEY",
     ];
     const gets = (log: string[]) =>
@@ -724,12 +725,23 @@ describe("deploy-hosted-platform.sh (scheduler and gates)", () => {
       "r2-oa-p-releases": "",
     };
     const TARGETS: [string, string, string[], Record<string, string[]>][] = [
-      ["provisioner", cfg("provisioner"), [], {}],
+      [
+        "provisioner",
+        cfg("provisioner"),
+        [],
+        { "oa-p-provisioner": ["OPTOUT_ROOT_KEY"] },
+      ],
       [
         "provisioning",
         cfg("provisioning"),
         ["oa-p-provisioner", "oa-p-auth-broker"],
-        { "oa-p-provisioning": ["ADMIN_BROKER_KEY", "ADMIN_SESSION_KEY"] },
+        {
+          "oa-p-provisioning": [
+            "ADMIN_BROKER_KEY",
+            "ADMIN_SESSION_KEY",
+            "MEMBER_STORE_KEY",
+          ],
+        },
       ],
       ["scheduler", SCHED_CONFIG, SCHED_DEPS("p"), {}],
     ];
