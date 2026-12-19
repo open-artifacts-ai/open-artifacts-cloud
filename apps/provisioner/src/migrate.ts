@@ -132,6 +132,42 @@ export function resetDirectory(data: Snapshot) {
   }
 }
 
+const RECALL_LEDGER_TABLES = new Set([
+  "recall_vectors",
+  "user_word_vectors",
+  "user_word_vector_deletes",
+  "user_words_embed_queue",
+]);
+
+const RECALL_SETTINGS_KEYS = new Set([
+  "memory_embed_cursor",
+  "memory_prune_cursor",
+  "user_words_embed_paused_until",
+  "user_words_reconcile_at",
+  "user_words_reconcile_cursor",
+  "user_words_reset_pending",
+  "recall:purge",
+]);
+
+// Recall vectors, queues and cursors belong to the topology's Vectorize index.
+// Copying them verbatim into the destination database leaves vector IDs
+// pointing at the old index, deadlocking artifact purge, member erasure
+// and tenant recall purge.
+export function resetRecallLedger(data: Snapshot) {
+  for (const t of data) {
+    if (RECALL_LEDGER_TABLES.has(t.name)) {
+      t.rows = [];
+      continue;
+    }
+    if (t.name !== "settings") continue;
+    const k = t.columns.indexOf("key");
+    if (k < 0) throw refused("Unknown settings schema");
+    t.rows = t.rows.filter(
+      (r) => typeof r[k] !== "string" || !RECALL_SETTINGS_KEYS.has(r[k]),
+    );
+  }
+}
+
 async function hosts(ctx: OpsCtx, id: string, value: string) {
   const kv = ctx.env.HOSTS;
   if (!kv) throw refused("Missing HOSTS");
@@ -375,7 +411,7 @@ export async function migrate(
     false,
     run,
   );
-  const { digest, bookmark, plan, deployment } = await run(
+  const { digest, sharedDigest, bookmark, plan, deployment } = await run(
     "transfer_database",
     async () => {
       const row = await source();
@@ -387,11 +423,13 @@ export async function migrate(
         const bookmark = await cf.d1Bookmark(d1);
         const snapshot = await d1ExportSnapshot(cf, account, d1);
         if (job.allowDirectoryReset) resetDirectory(snapshot);
+        resetRecallLedger(snapshot);
         const digest = snapshotDigest(snapshot);
         await control.importSnapshot(id, snapshotStream(snapshot));
         verifyDigest(digest, await control.verifySnapshot(id));
         return {
           digest,
+          sharedDigest: digest,
           bookmark,
           plan: inventory(snapshot),
           deployment: null,
@@ -400,6 +438,11 @@ export async function migrate(
       if (!control.exportSnapshot) throw refused("Missing snapshot service");
       const { data } = await workspace(env, id, "manage");
       const snapshot = await readSnapshot(await control.exportSnapshot(id));
+      // Leave the retained source WorkspaceDbDO untouched so purgeRetainedShared
+      // still drains its vectors from the shared index; reset only the
+      // destination snapshot imported into dedicated D1.
+      const sharedDigest = snapshotDigest(snapshot);
+      resetRecallLedger(snapshot);
       const digest = snapshotDigest(snapshot);
       verifyDigest(digest, await d1ImportSnapshot(cf, account, d1, snapshot));
       const promotion = await promotionFor(data);
@@ -414,7 +457,13 @@ export async function migrate(
             data.tenant.vars.DIRECTORY_TOKEN_KEY ?? newSecret(),
         },
       );
-      return { digest, bookmark: null, plan: inventory(snapshot), deployment };
+      return {
+        digest,
+        sharedDigest,
+        bookmark: null,
+        plan: inventory(snapshot),
+        deployment,
+      };
     },
   );
   const doCopied = await transferObjects(
@@ -454,7 +503,7 @@ export async function migrate(
       );
     }
     if (!control.verifySnapshot) throw refused("Missing snapshot service");
-    verifyDigest(digest, await control.verifySnapshot(id));
+    verifyDigest(sharedDigest ?? digest, await control.verifySnapshot(id));
     if (
       target === "shared" &&
       (await (await clients()).cf.d1Bookmark(d1)) !== bookmark
