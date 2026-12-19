@@ -13,6 +13,65 @@ export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
+// Public #5211 / #5212 (v0.544.0): hosted built-in agent & AI credit routes
+// gated behind agents.hosted_ai (and interactive sessions on billing routes).
+const HOSTED_AI_ROUTES: ReadonlyMap<string, HostedContract["routes"][string]> =
+  new Map([
+    [
+      "GET /api/v1/billing/ai-credits",
+      {
+        auth: "org",
+        action: "billing.manage",
+        interactive: true,
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+    [
+      "POST /api/v1/billing/ai-credits/checkout",
+      {
+        auth: "org",
+        action: "billing.manage",
+        interactive: true,
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+    [
+      "POST /api/v1/billing/ai-credits/sync",
+      {
+        auth: "org",
+        action: "billing.manage",
+        interactive: true,
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+    [
+      "PATCH /api/v1/billing/ai-credits/auto-reload",
+      {
+        auth: "org",
+        action: "billing.manage",
+        interactive: true,
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+    [
+      "POST /api/v1/ai/draft",
+      {
+        auth: "org",
+        action: "artifact.create",
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+    [
+      "POST /api/v1/artifacts/:id/ai/ask",
+      {
+        auth: "artifact",
+        action: "comments.write",
+        signedIn: true,
+        runtimeFlags: ["agents.hosted_ai"],
+      },
+    ],
+  ]);
+
 // Only cloud can waive the conservative per-install ledger. A stable ID
 // alone is insufficient: moving an exemption to a new route, binding,
 // condition, prefix or scope needs another review.
@@ -148,6 +207,13 @@ function compatibleAddition(
           interactive: true,
           runtimeFlags: ["agents.consolidated_view"],
         } satisfies HostedContract["routes"][string]);
+      // Public #5211 / #5212 (v0.544.0): hosted built-in agent & AI credit
+      // routes gated behind agents.hosted_ai (billing routes also interactive).
+      // Check before gate reuse so dropping the flag or interactive gate fails.
+      if (table === "routes") {
+        const hostedAiRule = HOSTED_AI_ROUTES.get(key);
+        if (hostedAiRule) return isDeepStrictEqual(rule, hostedAiRule);
+      }
       // Reusing a known scoped gate needs no duplicate cloud entry. A new
       // permission, security exemption or deny-only disposition needs review.
       return (
