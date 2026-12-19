@@ -5,7 +5,7 @@ import {
   type SurfaceCite,
   surfaceCiteGaps,
 } from "./retired-split.ts";
-import { type Citation, resolveCitations } from "./surfaces.ts";
+import { type Citation, citedTestNames, resolveCitations } from "./surfaces.ts";
 
 // #1235: live cases taken out of the red-line run, each with the failure it
 // was mapped to in the failure model (#1137, artifact hqiYYAsXZiP7Bxeu) and
@@ -87,7 +87,11 @@ export const RETIRED: readonly Retired[] = [
       {
         file: "apps/server/test/skeleton.test.ts",
         describe: "skeleton",
-        test: "robots.txt on the app host: only the agent guides are open",
+        test: "robots.txt on the app host: only the agent guides are open, including /skill/*.md",
+        // Pre-open-artifacts#5186 title still present at PUBLIC_PIN v0.535.3.
+        testAliases: [
+          "robots.txt on the app host: only the agent guides are open",
+        ],
       },
       {
         file: "apps/server/test/skeleton.test.ts",
@@ -272,12 +276,13 @@ const disabled = (d: Decl | undefined): boolean =>
  */
 export function citedTestGaps(
   who: string,
-  c: { file: string; describe: string; test?: string },
+  c: Pick<Citation, "file" | "describe" | "test" | "testAliases">,
   text: string,
 ): string[] {
   if (!c.test) return [];
+  const names = new Set(citedTestNames(c));
   const hits = declarations(text).filter((d) => {
-    if (d.kind !== "test" || d.name !== c.test) return false;
+    if (d.kind !== "test" || !names.has(d.name)) return false;
     for (let p = d.parent; p; p = p.parent)
       if (p.name === c.describe) return true;
     return false;
@@ -489,6 +494,10 @@ export function retiredGaps(
       if (!c.test)
         gaps.push(
           `${key(r)}: a citation names no test (${c.file} "${c.describe}")`,
+        );
+      if (c.testAliases?.some((a) => !a))
+        gaps.push(
+          `${key(r)}: a citation has an empty testAlias (${c.file} "${c.describe}")`,
         );
       const each = (c as Partial<SurfaceCite>).each;
       if (each) gaps.push(...surfaceCiteGaps(key(r), c as SurfaceCite));
