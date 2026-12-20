@@ -207,6 +207,9 @@ async function ensureOneTimePack(
       meta.pack_usd === undefined ||
         meta.pack_usd === String(p.packUsd) ||
         "pack_usd",
+      meta.pack_credits === undefined ||
+        meta.pack_credits === String(p.packCredits) ||
+        "pack_credits",
       meta.credit_micro_usd === undefined ||
         meta.credit_micro_usd === String(p.creditMicroUsd) ||
         "credit_micro_usd",

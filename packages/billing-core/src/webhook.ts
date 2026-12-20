@@ -855,6 +855,10 @@ async function aiTopupPayment(
   const metaMicroOk =
     m.credit_micro_usd === undefined ||
     m.credit_micro_usd === String(creditMicroUsd);
+  const metaCreditsOk =
+    spec !== null &&
+    (m.pack_credits === undefined ||
+      m.pack_credits === String(spec.packCredits));
   if (
     !(ev.created > 0) ||
     typeof install !== "string" ||
@@ -865,7 +869,8 @@ async function aiTopupPayment(
     creditMicroUsd === null ||
     currency !== "usd" ||
     !amountOk ||
-    !metaMicroOk
+    !metaMicroOk ||
+    !metaCreditsOk
   ) {
     await db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer).run();
     log("ai_topup_bad_metadata");

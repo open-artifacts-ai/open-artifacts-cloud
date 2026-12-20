@@ -275,6 +275,25 @@ describe("stripe-prices", () => {
     await expect(
       run({ ...ENV, STRIPE_PRICE_SOLO_MONTHLY: "price_soloM" }, w.io),
     ).rejects.toThrow(/credit_micro_usd/);
+
+    const badCredits = world({
+      oa_ai_topup_10: {
+        id: "price_bad_credits_10",
+        unit_amount: 1000,
+        currency: "usd",
+        type: "one_time",
+        billing_scheme: "per_unit",
+        metadata: {
+          kind: "ai_topup",
+          pack_usd: "10",
+          pack_credits: "2000",
+          credit_micro_usd: "7500000",
+        },
+      },
+    });
+    await expect(
+      run({ ...ENV, STRIPE_PRICE_SOLO_MONTHLY: "price_soloM" }, badCredits.io),
+    ).rejects.toThrow(/pack_credits/);
   });
 });
 

@@ -818,6 +818,25 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
         )
       ).status,
     ).toBe(200);
+    // Wrong pack_credits metadata on Offer v2 $10 pack
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_BadPackCredits",
+            sessionId: "cs_bad_pack_credits",
+            paymentIntent: "pi_bad_pack_credits",
+            amountSubtotal: 1000,
+            amountTotal: 1000,
+            metadata: {
+              pack_usd: "10",
+              pack_credits: "2000",
+              credit_micro_usd: "7500000",
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
     // Cross-tenant: customer CUS_A with install_id B
     expect(
       (
@@ -916,6 +935,24 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
       pricesCollide({
         ...e,
         STRIPE_PRICE_SOLO_MONTHLY_LEGACY: e.STRIPE_PRICE_TEAM,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: e.STRIPE_PRICE_SOLO_MONTHLY,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: e.STRIPE_PRICE_SOLO_YEARLY,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_AI_TOPUP_10: e.STRIPE_PRICE_SOLO_MONTHLY,
       }),
     ).toBe(true);
     expect(

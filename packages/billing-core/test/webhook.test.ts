@@ -1338,17 +1338,82 @@ describe("Solo (#1568)", () => {
     expect(unknownPrice(one("price_TY"), prices)).toBe(true);
   });
 
-  it("grandfathered legacy Solo monthly/yearly prices still name solo and are not unknown (Offer v2 #1014)", () => {
-    const lp = {
-      ...prices,
-      soloMonthlyLegacy: "price_SoloLegacyM",
-      soloYearlyLegacy: "price_SoloLegacyY",
+  it("grandfathered legacy Solo monthly/yearly prices still name solo and are not unknown (Offer v2 #1014)", async () => {
+    const legacyEnv: WebhookEnv = {
+      ...soloEnv,
+      STRIPE_PRICE_SOLO_MONTHLY_LEGACY: "price_SoloLegacyM",
+      STRIPE_PRICE_SOLO_YEARLY_LEGACY: "price_SoloLegacyY",
     };
+    const lp = pricesOf(legacyEnv);
+    expect(lp.soloMonthlyLegacy).toBe("price_SoloLegacyM");
+    expect(lp.soloYearlyLegacy).toBe("price_SoloLegacyY");
+    expect(
+      pricesOf({
+        ...soloEnv,
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: "",
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: "",
+      }),
+    ).toMatchObject({
+      soloMonthlyLegacy: undefined,
+      soloYearlyLegacy: undefined,
+    });
     const one = (id: string) => sub({ items: { data: [{ price: { id } }] } });
     expect(tierFromSubscription(one("price_SoloLegacyM"), lp)).toBe("solo");
     expect(tierFromSubscription(one("price_SoloLegacyY"), lp)).toBe("solo");
     expect(unknownPrice(one("price_SoloLegacyM"), lp)).toBe(false);
     expect(unknownPrice(one("price_SoloLegacyY"), lp)).toBe(false);
+
+    // End-to-end handleStripeWebhook: legacy $1/mo and $10/yr Solo renewals
+    // with no metadata.tier still map cleanly to tier = solo.
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'free', status = 'lapsed', stripe_subscription_id = NULL WHERE install_id = ?",
+      )
+      .bind(A)
+      .run();
+    await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_LegacySolo1",
+          status: "active",
+          metadata: {},
+          items: { data: [{ price: { id: "price_SoloLegacyM" } }] },
+        }),
+        { id: "evt_LegacySoloM", created: T + 10 },
+      ),
+      { env: legacyEnv },
+    );
+    expect(await row(A)).toMatchObject({
+      tier: "solo",
+      status: "active",
+      stripe_subscription_id: "sub_LegacySolo1",
+    });
+
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'free', status = 'lapsed', stripe_subscription_id = NULL WHERE install_id = ?",
+      )
+      .bind(A)
+      .run();
+    await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_LegacySolo2",
+          status: "active",
+          metadata: {},
+          items: { data: [{ price: { id: "price_SoloLegacyY" } }] },
+        }),
+        { id: "evt_LegacySoloY", created: T + 20 },
+      ),
+      { env: legacyEnv },
+    );
+    expect(await row(A)).toMatchObject({
+      tier: "solo",
+      status: "active",
+      stripe_subscription_id: "sub_LegacySolo2",
+    });
   });
 
   it("either Solo price names the tier solo; an unknown price does not", () => {
