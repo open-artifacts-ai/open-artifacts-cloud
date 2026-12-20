@@ -51,7 +51,7 @@ function world(over: { subStatus?: string; clockStatus?: string[] } = {}) {
             {
               price: {
                 id: "price_solo",
-                unit_amount: 100,
+                unit_amount: 500,
                 currency: "usd",
                 recurring: { interval: "month" },
               },
@@ -61,7 +61,7 @@ function world(over: { subStatus?: string; clockStatus?: string[] } = {}) {
         latest_invoice: {
           id: "in_1",
           status: "paid",
-          amount_paid: 100,
+          amount_paid: 500,
           currency: "usd",
         },
       });
@@ -175,9 +175,9 @@ describe("advance", () => {
     );
     const out = w.io.lines.join("\n");
     expect(out).toContain("subscription.status: active");
-    expect(out).toContain("invoice.amount_paid: 100");
+    expect(out).toContain("invoice.amount_paid: 500");
     expect(out).toContain("invoice.currency: usd");
-    expect(out).toContain("price_solo unit_amount 100 usd per month");
+    expect(out).toContain("price_solo unit_amount 500 usd per month");
     expect(out).toContain("PROOF OK");
     expect(out).not.toContain(KEY);
   });
