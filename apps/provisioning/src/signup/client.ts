@@ -145,7 +145,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   // ---------- sign-in, then the address (design: round 2, address option A) ----------
   var refs = {};
-  var PRICE_TRIAL = "Solo: free for 30 days, then $50 a year ($4.17 a month) or $5 a month. No card needed.";
+  var PRICE_TRIAL = "Solo: free for 30 days, then $50 a year ($4.16 a month) or $5 a month. No card needed.";
   var PRICE_BETA = "Free during the private beta. No card needed.";
   function price() { return S.cfg && S.cfg.billing ? PRICE_TRIAL : PRICE_BETA; }
 
