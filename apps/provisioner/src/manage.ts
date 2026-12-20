@@ -1184,7 +1184,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   } else if (!expiry) await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
-    (["upgrade", "rollback", "release_lease"].includes(kind) ||
+    ((row.test_hooks === 1 && !expiry && kind !== "redline_creds") ||
+      ["upgrade", "rollback", "release_lease"].includes(kind) ||
       (kind === "redline_creds" &&
         (env !== "staging" ||
           !ctx.env.REDLINE_APP ||

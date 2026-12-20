@@ -369,7 +369,7 @@ function memberGuards(w: Write, j: NewJob, jobId: string, now: number) {
 
 type Caller = Pick<Write, "env" | "surface" | "principal">;
 
-function stagingRequest({ env, surface, principal }: Caller) {
+export function stagingRequest({ env, surface, principal }: Caller) {
   if (
     env.OA_ENV !== "staging" ||
     env.APP_DOMAIN !== STAGING_APP ||
@@ -385,7 +385,7 @@ function stagingRequest({ env, surface, principal }: Caller) {
   );
 }
 
-function signedAttempt(p: Principal): string | null {
+export function signedAttempt(p: Principal): string | null {
   return p.kind === "oidc" &&
     p.oidcWorkflow === "redline" &&
     p.actorKey === REDLINE_ACTOR &&
