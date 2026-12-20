@@ -498,7 +498,7 @@ export async function lifecycleWrite(
   const row = await loadInReach(a.env, id, a.principal, a.reach);
   const isolated =
     row.topology === "shared" && row.test_hooks === 1
-      ? await sharedRunWrite(a, id, row.slug, route)
+      ? await sharedRunWrite(a, id, row.slug, route, body)
       : null;
   if (route === "R11") {
     const f = checkPurgeFields(body, createPrincipal(a.principal));

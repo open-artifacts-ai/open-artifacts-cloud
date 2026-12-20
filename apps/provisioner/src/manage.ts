@@ -50,6 +50,10 @@ import {
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
 import {
+  retainedJob,
+  retainedSlug,
+} from "../../scheduler/src/provapi/fixture-credentials.js";
+import {
   DISCARD_INTERACTIVE,
   interactiveCleanupJob,
   interactiveCredential,
@@ -1291,12 +1295,18 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
           !ctx.env.REDLINE_APP ||
           !job.signup_id ||
           job.signup_id !== st.signup_id ||
-          (job.actor_key !== REDLINE_ACTOR &&
-            !(await ctx.env.PLATFORM_DB.prepare(
-              `SELECT 1 FROM jobs WHERE id=?1 AND ${interactiveCredential("?2")}`,
-            )
-              .bind(jobId, ctx.io.now())
-              .first())) ||
+          (retainedSlug(row.slug)
+            ? !(await ctx.env.PLATFORM_DB.prepare(
+                `SELECT 1 FROM jobs, ${retainedJob("?2")} AND jobs.id=?1`,
+              )
+                .bind(jobId, ctx.io.now())
+                .first())
+            : job.actor_key !== REDLINE_ACTOR &&
+              !(await ctx.env.PLATFORM_DB.prepare(
+                `SELECT 1 FROM jobs WHERE id=?1 AND ${interactiveCredential("?2")}`,
+              )
+                .bind(jobId, ctx.io.now())
+                .first())) ||
           row.test_hooks !== 1)))
   )
     throw refused("shared installs use the App release");

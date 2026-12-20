@@ -7,6 +7,12 @@ import {
   type TransitionActor,
 } from "@oa/provisioning-contract";
 import {
+  busLease,
+  MEMBER_ACTOR,
+  retainedAccess,
+  retainedSlug,
+} from "../../../scheduler/src/provapi/fixture-credentials.js";
+import {
   disposableName,
   FIXTURE_OWNER,
   INTERACTIVE_CLEANUP,
@@ -360,7 +366,7 @@ function memberGuards(w: Write, j: NewJob, jobId: string, now: number) {
       WHERE install_id=?5 AND role='rl-agents' AND role_state='retained' AND ${ENABLED}`,
       ).bind(
         "member-" + jobId,
-        p.fixtureRun ?? jobId,
+        j.signupId ? credentialAttempt(p) : (p.fixtureRun ?? jobId),
         now,
         now + 7 * DAY + 60 * 60_000,
         j.installId,
@@ -385,6 +391,16 @@ export function stagingRequest({ env, surface, principal }: Caller) {
       ((principal.kind === "admin" || principal.kind === "test-admin") &&
         host === "admin." + STAGING_APP))
   );
+}
+
+export function credentialAttempt(p: Principal) {
+  return p.kind === "oidc" &&
+    p.oidcWorkflow === "test-member" &&
+    p.actorKey === MEMBER_ACTOR &&
+    p.fixtureRun &&
+    p.fixtureAttempt
+    ? p.fixtureRun + "-" + p.fixtureAttempt
+    : signedAttempt(p);
 }
 
 export function signedAttempt(p: Principal): string | null {
@@ -504,8 +520,45 @@ export async function sharedRunWrite(
   id: string,
   slug: string,
   route: string,
+  request: { requestId: string; revoke?: unknown },
 ) {
   const p = a.principal;
+  if (route === "R26" && retainedSlug(slug)) {
+    const attempt = credentialAttempt(p);
+    if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
+    const role = slug.split("-g")[0];
+    const member = role === "rl-agents";
+    const expected = member
+      ? "test-member-" + attempt
+      : "rl" +
+        attempt +
+        (request.revoke === true ? "-revoke-" : "-creds-") +
+        role;
+    if (
+      member !== (p.oidcWorkflow === "test-member") ||
+      request.requestId !== expected
+    )
+      throw new ApiError("forbidden");
+    const sql = `SELECT f.signup_id FROM ${retainedAccess(request.revoke === true ? "1" : "0")}
+      AND (i.id=?1 AND f.role=?2 AND f.slug=?3)
+      ${member ? "" : `AND EXISTS (SELECT 1 FROM ${busLease("?5")} AND g.run_id=?4)`}`;
+    const args = member
+      ? [id, role, slug]
+      : [id, role, slug, attempt, Date.now()];
+    const row = await a.env.PLATFORM_DB.prepare(sql)
+      .bind(...args)
+      .first<{ signup_id: string }>();
+    if (!row) throw new ApiError("forbidden");
+    return {
+      signupId: row.signup_id,
+      check: guard(
+        a.env,
+        sql + " AND f.signup_id=?" + (args.length + 1),
+        ...args,
+        row.signup_id,
+      ),
+    };
+  }
   if (
     p.kind === "oidc" &&
     p.oidcWorkflow === "test-install" &&

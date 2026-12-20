@@ -1610,3 +1610,139 @@ it("resumes a failed owner's interrupted allocation purge only after expiry", as
   await p.execute(await p.phase(1, installId, "purge"));
   p.deleted(installId);
 });
+
+it.each(["bus", "member", "late", "wrong attempt"] as const)(
+  "rechecks the retained grant before rotating and sealing (%s)",
+  async (scenario) => {
+    const member = scenario === "member";
+    const role = member ? "rl-agents" : "rl-busa";
+    const { w, env, jobId, installId, fast, redline, config, request } =
+      await registeredCreate(role);
+    await fast(jobId);
+    const old = (await config(installId)).TEST_HOOK_KEY;
+    const target = "0.504.0";
+    const now = w.clock.t;
+    const binding = {
+      installId,
+      slug: role,
+      generation: 1,
+      topology: "shared",
+    };
+    w.db
+      .prepare(
+        "INSERT OR IGNORE INTO platform_state (key,value,updated_at) VALUES (?,1,1)",
+      )
+      .run("platform_verified:" + target);
+    w.db
+      .prepare(
+        "INSERT INTO staging_fixture_sets(environment,target,published_target,revision,bindings,updated_at) VALUES ('staging',?,?,1,?,?)",
+      )
+      .run(target, target, JSON.stringify({ [role]: binding }), now);
+    const pair = (await crypto.subtle.generateKey({ name: "X25519" }, true, [
+      "deriveBits",
+    ])) as CryptoKeyPair;
+    const recipientKey = Buffer.from(
+      await crypto.subtle.exportKey("raw", pair.publicKey),
+    ).toString("base64url");
+    const id = seedJob(w, {
+      kind: "redline_creds",
+      actor: "oidc",
+      actorKey: REDLINE_ACTOR + (member ? ":test-member" : ""),
+      installId,
+      signupId: jobId,
+      requestId: member
+        ? "test-member-815-3"
+        : scenario === "wrong attempt"
+          ? "rl815-2-creds-rl-busa"
+          : "rl815-3-creds-rl-busa",
+      args: { revoke: false, recipientKey },
+    });
+    const lease = member ? "member-" + id : "suite-815-3";
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id=?,expires_at=?,verified_version=? WHERE install_id=?",
+      )
+      .run(lease, now + 60000, target, installId);
+    w.db
+      .prepare(
+        "INSERT INTO staging_fixture_leases(lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES (?,?,1,'815-3',?,?,?)",
+      )
+      .run(lease, installId, member ? "member" : "nightly", now, now + 60000);
+    const { RedlineWakeConfig } = await import("../../src/tenant-config.js");
+    const wake = new RedlineWakeConfig({} as ExecutionContext, env);
+    const removed: string[] = [];
+    redline.compensateMint.mockResolvedValue(false);
+    const forTenant = vi.fn(
+      async ({
+        TENANT,
+      }: {
+        TENANT: { installId: string; vars: Record<string, string> };
+      }) => {
+        const current = await (
+          await wake.fetch(request(TENANT.installId))
+        ).json<{ serving: boolean; vars: Record<string, string> }>();
+        expect(current.serving).toBe(true);
+        expect(current.vars.TEST_HOOK_KEY).toBe(TENANT.vars.TEST_HOOK_KEY);
+        return {
+          fetch: async (req: Request) => {
+            const path = new URL(req.url).pathname;
+            if (path === "/__test/session") {
+              const body = await req.json<{ email?: string }>();
+              if (!body.email)
+                return Response.json(
+                  { error: { details: { reason: "bad_input" } } },
+                  { status: 404 },
+                );
+              return Response.json({ cookie: "fake" });
+            }
+            if (req.method === "DELETE") {
+              removed.push(path);
+              return new Response(null, { status: 204 });
+            }
+            if (path === "/api/v1/me") return Response.json({});
+            if (req.method === "POST" && path === "/api/v1/tokens")
+              return Response.json(
+                { id: "owned", token: "oa_pat_fixture" },
+                { status: 201 },
+              );
+            if (path === "/api/v1/tokens") {
+              if (scenario === "late")
+                w.db
+                  .prepare(
+                    "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
+                  )
+                  .run(now, installId);
+              return Response.json([{ id: "owned", label: "redline-" + id }]);
+            }
+            throw new Error("unexpected request");
+          },
+        };
+      },
+    );
+    env.REDLINE_APP = { forTenant };
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(
+      (error) => {
+        if (scenario !== "wrong attempt") throw error;
+      },
+    );
+    const key = (await config(installId)).TEST_HOOK_KEY;
+    if (scenario === "wrong attempt") {
+      expect(w.job(id)?.status).toBe("failed");
+      expect(forTenant).not.toHaveBeenCalled();
+      expect(key).toBe(old);
+      return;
+    }
+    expect(key).not.toBe(old);
+    expect(w.job(id)?.status).toBe("done");
+    if (scenario === "late") {
+      expect(w.job(id)?.sealed).toBeNull();
+      expect(removed).toEqual(["/api/v1/tokens/owned"]);
+    } else {
+      const { openSealed } = await import("../../src/seal.js");
+      expect(
+        JSON.parse(await openSealed(pair, w.job(id)?.sealed as string)),
+      ).toEqual({ pat: "oa_pat_fixture", hookKey: key });
+      expect(removed).toEqual([]);
+    }
+  },
+);
