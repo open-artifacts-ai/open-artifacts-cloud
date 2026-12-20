@@ -89,6 +89,10 @@
           {
             "name": "DOC_ROOM",
             "class_name": "DocRoom"
+          },
+          {
+            "name": "ASSISTANT_AGENT",
+            "class_name": "AssistantAgent"
           }
         ]
       },
@@ -104,6 +108,10 @@
             "StreamHub",
             "DocRoom"
           ]
+        },
+        {
+          "tag": "v2",
+          "new_sqlite_classes": ["AssistantAgent"]
         }
       ],
       "ratelimits": [
