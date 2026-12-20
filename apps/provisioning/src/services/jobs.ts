@@ -385,7 +385,7 @@ function stagingRequest({ env, surface, principal }: Caller) {
   );
 }
 
-function signedAttempt(p: Principal): string | null {
+export function signedAttempt(p: Principal): string | null {
   return p.kind === "oidc" &&
     p.oidcWorkflow === "redline" &&
     p.actorKey === REDLINE_ACTOR &&

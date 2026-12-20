@@ -393,7 +393,8 @@ export function renewFixture(
   return db
     .prepare(`UPDATE staging_fixtures AS f SET
     last_activity_at=?1,updated_at=?1,lease_id=?2,
-    expires_at=?1+CASE purpose WHEN 'legacy' THEN ${LEGACY_MS} WHEN 'run' THEN ${RUN_MS} ELSE ${DAY} END
+    expires_at=max(CASE WHEN f.topology='shared' AND f.purpose='run' THEN f.expires_at ELSE 0 END,
+      ?1+CASE purpose WHEN 'legacy' THEN ${LEGACY_MS} WHEN 'run' THEN ${RUN_MS} ELSE ${DAY} END)
     WHERE install_id=?3 AND slug=?4 AND role_state='disposable' AND expiry_started_at IS NULL
     AND lease_id<>'released-'||signup_id AND coalesce(last_activity_at,0)<=?1
     AND ((?5 IS NULL AND purpose IN ('interactive','legacy')) OR

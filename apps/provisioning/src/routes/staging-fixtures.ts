@@ -19,6 +19,7 @@ import {
   requiredRoles,
   slugFor,
   stable,
+  targetSet,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
 import {
@@ -35,8 +36,8 @@ import {
 import { ApiError } from "../errors.js";
 import { platformRelease } from "../services/cache.js";
 import { holdJob } from "../services/job-wait.js";
-import { guard, releaseRun } from "../services/jobs.js";
-import { createInstall } from "./create.js";
+import { guard, releaseRun, signedAttempt } from "../services/jobs.js";
+import { createInstall, createRunWorkspace } from "./create.js";
 import type { HandlerArgs } from "./handlers.js";
 import { lifecycleWrite } from "./writes.js";
 
@@ -268,8 +269,14 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   const parsed = input.safeParse(raw);
   if (!parsed.success) throw new ApiError("invalid_input");
   const { action, target, suite, passed, revision } = parsed.data;
+  // A retry shares its numeric run id with the previous attempt. Give the
+  // lease, coverage and finish CAS the same signed identity as the workspace.
+  const isolated = env.REDLINE_SHARED_RUNS === "1";
+  const attempt = isolated ? signedAttempt(p) : null;
+  if (isolated && !attempt) throw new ApiError("forbidden");
   const r = {
-    runId: p.fixtureRun,
+    runId: attempt ?? p.fixtureRun,
+    isolated,
     target,
     suite,
     practice: parsed.data.practice,
@@ -278,12 +285,21 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   const now = Date.now();
   // A new release may have arrived. Completion still belongs to the old run.
   if (action === "finish") {
-    await releaseRun(a, now);
-    return finishSet(db, r, now, passed === true, parsed.data.setupFailed);
+    if (!isolated) await releaseRun(a, now);
+    const result = await finishSet(
+      db,
+      r,
+      now,
+      passed === true,
+      parsed.data.setupFailed,
+    );
+    if (isolated && result.status !== "blocked") await releaseRun(a, now);
+    return result;
   }
   if (platformRelease(env) !== target) return { status: "blocked" };
   const mode = await fixtureMode(db, target);
   if (mode === "blocked") return { status: mode };
+  if (isolated && mode !== "active") return { status: "blocked" };
   if (action === "recovery") {
     const due =
       mode === "active" &&
@@ -297,6 +313,59 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     // A stranded release gate gets a full staging-only proof. It cannot
     // change the failed release workflow or authorize production.
     if (due.suite === "candidate") await pending(db, r, now);
+  }
+  if (isolated && action !== "cutover") {
+    const set = await targetSet(db, target, now);
+    if (!set || !env.SHARED_SIGNUPS) return { status: "blocked" };
+    if (revision !== undefined && set.revision !== revision)
+      return pending(db, r, now);
+    if (!r.practice) {
+      const completed = await db
+        .prepare(
+          "SELECT 1 FROM staging_fixture_coverage WHERE tag=? AND suite=? AND state<>'pending'",
+        )
+        .bind(target, suite)
+        .first();
+      if (completed) return selectSet(db, r, now, "prepare");
+    }
+    // Ordinary release preparation never waits for a singleton upgrade.
+    // The nightly still needs live proof of the retained bus pair.
+    if (suite === "nightly" && action !== "acquire") {
+      const state = await reconcileFixtures(env, now);
+      if (state === "blocked" || state === "observe")
+        return { status: "blocked" };
+    }
+    for (const role of suite === "candidate"
+      ? (["rl-a"] as const)
+      : (["rl-a", "rl-b"] as const)) {
+      const created = await createRunWorkspace(a, role, target);
+      const job = (created.body as { job: { id: string; status: string } }).job;
+      if (job.status === "done") continue;
+      if (
+        (job.status === "queued" || job.status === "running") &&
+        parsed.data.wait &&
+        env.JOB_WAIT &&
+        action === "prepare" &&
+        suite === "candidate"
+      ) {
+        const row = await db
+          .prepare(
+            "SELECT updated_at FROM jobs WHERE id=? AND status IN ('queued','running')",
+          )
+          .bind(job.id)
+          .first<{ updated_at: number }>();
+        if (row) await holdJob(env, job.id, 20000, row.updated_at);
+        return { status: "waiting" };
+      }
+      return pending(db, r, now);
+    }
+    return selectSet(
+      db,
+      r,
+      Date.now(),
+      action === "acquire" ? "acquire" : "prepare",
+      { revision },
+    );
   }
   if (action === "prepare" || action === "recovery") {
     const state = await reconcileFixtures(env, now);
