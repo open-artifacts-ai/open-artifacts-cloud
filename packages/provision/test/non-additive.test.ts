@@ -285,11 +285,19 @@ describe("nonAdditiveReason", () => {
           : line === "-- oa:additive-reviewed"
             ? "additive-reviewed"
             : "unmarked";
-      expect(markers[f], f).toBe(marker);
+      // Older exports call headerless files unmarked. Public #5381 can
+      // now certify them without a review header. Independently check the
+      // actual SQL under the same strict fleet rules as wfp.ts migrationHold.
+      const risk = nonAdditiveReason(sql, true);
+      if (markers[f] === "additive-verified") {
+        expect(marker, f).toBe("unmarked");
+        expect(risk, f).toBeNull();
+      } else {
+        expect(markers[f], f).toBe(marker);
+      }
       if (marker !== "unmarked" && f !== "0017_image_format.sql")
         expect(hasMigrationVerification(sql), f).toBe(true);
-      // Match wfp.ts migrationHold: fleet upgrades scan with fleet=true.
-      if (!nonAdditiveReason(sql, true)) continue;
+      if (!risk) continue;
       // Reviewed non-additive migrations (-- oa:non-additive on line 1 plus
       // -- oa:verify in the leading comment header, matching wfp.ts
       // migrationHold) pass automatically without needing a cloud port PR.
