@@ -335,6 +335,8 @@ export async function loginChange(
 
   const row = await env.PLATFORM_DB.prepare(ROW_SQL).bind(install).first<Row>();
   if (!row) return reply(404, "unknown_install");
+  if (env.SHARED_ONLY === "1" && row.topology !== "shared")
+    return reply(503, "unavailable");
   if (
     row.state !== "active" ||
     row.serving_mode !== "serving" ||

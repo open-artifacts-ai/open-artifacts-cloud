@@ -591,6 +591,19 @@ async function runEnvironment() {
   return { go, caller, start, e };
 }
 
+it("admits a signed shared candidate when dedicated hosting is disabled", async () => {
+  const { caller } = await runEnvironment();
+  const result = await fixtureRoute(
+    { ...caller, env: { ...caller.env, SHARED_ONLY: "1" } },
+    { action: "acquire", target, suite: "candidate" },
+  );
+  expect(result).toMatchObject({
+    status: "ready",
+    attempt: "123-1",
+    bindings: { "rl-a": { topology: "shared", slug: "rl-n-a-123-1" } },
+  });
+});
+
 it("creates one isolated attempt without a retained pair, rejects stale finish and releases only its own run", async () => {
   const { go, start } = await runEnvironment();
   expect(await go("prepare")).toMatchObject({ status: "ready", revision: 7 });

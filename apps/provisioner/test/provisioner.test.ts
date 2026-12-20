@@ -25,6 +25,7 @@ const mkEnv = (o: Partial<ProvisionerEnv> = {}, gets: string[] = []) =>
   ({
     OA_ENV: "staging",
     ACCOUNT_ID: ACCOUNT,
+    DISPATCHER: {} as DispatchNamespace,
     RELEASES: {} as R2Bucket,
     PROVISION_TOKEN: {
       get: async () => {
@@ -199,6 +200,15 @@ describe("provisionerOptions", () => {
       JOB,
     ).catch((x) => x);
     expect(e).toBeInstanceOf(NonRetryableError);
+    expect(gets).toEqual([]);
+  });
+
+  it("refuses a dedicated client before reading the provisioning token without dispatch", async () => {
+    const gets: string[] = [];
+    const env = mkEnv({ DISPATCHER: undefined }, gets);
+    await expect(provisionerFor(env, LABEL, io(), JOB)).rejects.toThrow(
+      /^invalid_state:/,
+    );
     expect(gets).toEqual([]);
   });
 

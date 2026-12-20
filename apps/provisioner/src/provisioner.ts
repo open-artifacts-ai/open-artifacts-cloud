@@ -22,9 +22,12 @@ import {
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import { ENABLED } from "../../scheduler/src/provapi/fixture-registry.js";
+import { StepRefusal } from "./errors.js";
 import { deriveOptoutHashKey } from "./optout-key.js";
 
 export interface ProvisionerEnv {
+  /** Absent on a shared-only platform. */
+  DISPATCHER?: DispatchNamespace;
   PROVISION_TOKEN: SecretsStoreSecret;
   RELEASES: R2Bucket;
   ACCOUNT_ID: string;
@@ -108,6 +111,10 @@ export async function provisionerOptions(
   jobId: string,
 ): Promise<WfpOptions> {
   const e = deployEnv(env.OA_ENV);
+  // A replay can resume directly in an upload step after a cutover.
+  // Never construct a dedicated client or read its token without dispatch.
+  if (!env.DISPATCHER)
+    throw new StepRefusal("invalid_state", "Dedicated hosting is disabled");
   const token = await transient(env.PROVISION_TOKEN.get());
   // open-artifacts#2652: on, a missing root is retried, as `internal` (an install without
   // the key could never honour an opt-out); off, the key is never derived.
@@ -206,6 +213,8 @@ export async function migrationClients(
   id: string,
   target: Topology,
 ) {
+  if (!env.DISPATCHER)
+    throw new StepRefusal("invalid_state", "Dedicated hosting is disabled");
   const token = await transient(env.PROVISION_TOKEN.get());
   const cf = cfClient({
     accountId: env.ACCOUNT_ID,

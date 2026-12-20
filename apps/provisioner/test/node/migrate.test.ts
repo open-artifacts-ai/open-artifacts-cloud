@@ -80,7 +80,7 @@ async function setup() {
     dedicated.set(key, data);
     return Response.json({ sha256: data.sha256 });
   });
-  const dispatcher = w.ctx.env.DISPATCHER;
+  const dispatcher = w.env.DISPATCHER;
   w.ctx.env.DISPATCHER = {
     get: (script: string, args?: { props?: { MIGRATION?: boolean } }) =>
       args?.props?.MIGRATION ? { fetch: transfer } : dispatcher.get(script),
@@ -222,6 +222,61 @@ it("refuses legacy KV and directory refresh tokens unless explicitly reset", asy
     [],
   );
   expect(w.install(id)?.topology).toBe("shared");
+});
+it.each([
+  "migrate_to_dedicated",
+  "drain",
+  "transfer_database",
+  "commit_topology",
+])(
+  "restores a shared source when a replay loses dispatch before %s",
+  async (evictBefore) => {
+    const { w, id, run, hosts } = await setup();
+    await run("migrate_to_shared");
+    const job = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: "migrate_to_dedicated",
+        reason: "migration test",
+        allowDirectoryReset: false,
+      },
+    });
+    const results = new Map<string, unknown>();
+    const first = stepRunner(w.clock, { results, evictBefore });
+    void runManage(w.ctx, event(job), first.step);
+    await first.evicted;
+    const paused =
+      evictBefore === "transfer_database" || evictBefore === "commit_topology";
+    expect(w.status(id)?.serving_mode).toBe(paused ? "paused" : "serving");
+    delete w.ctx.env.DISPATCHER;
+    const replay = stepRunner(w.clock, { results });
+    await expect(runManage(w.ctx, event(job), replay.step)).rejects.toThrow();
+    expect(w.job(job)).toMatchObject({
+      status: "failed",
+      error_code: "invalid_state",
+    });
+    expect(w.install(id)?.topology).toBe("shared");
+    expect(w.status(id)).toMatchObject({
+      serving_mode: "serving",
+      active_job_id: null,
+    });
+    expect(hosts()).toEqual([`shared:${id}`, `shared:${id}`]);
+    if (paused)
+      expect(replay.log.map((s) => s.name)).toContain("restore_source");
+  },
+);
+
+it("refuses promotion before pausing or exporting the shared source when dispatch is disabled", async () => {
+  const { w, id, run, control } = await setup();
+  await run("migrate_to_shared");
+  delete w.ctx.env.DISPATCHER;
+  const before = w.fake.writes().length;
+  await expect(run("migrate_to_dedicated")).rejects.toThrow(/invalid_state/);
+  expect(w.install(id)?.topology).toBe("shared");
+  expect(w.status(id)?.serving_mode).toBe("serving");
+  expect(control.exportSnapshot).not.toHaveBeenCalled();
+  expect(w.fake.writes()).toHaveLength(before);
 });
 it("drains shared directory sync before export and refuses a retained dedicated wake", async () => {
   const { w, id, run, control } = await setup();

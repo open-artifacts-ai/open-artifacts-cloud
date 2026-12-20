@@ -482,6 +482,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
   if (!job.signup_id) throw refused("the job has no signup");
   const s = await signupOf(ctx, job.signup_id);
   if (!s || s.job_id !== jobId) throw refused("the signup is not this job's");
+  if (s.topology !== "shared" && !ctx.env.DISPATCHER)
+    throw refused("Dedicated hosting is disabled");
   if (s.install_id !== null && s.install_id !== job.install_id)
     throw refused("the signup holds another install");
   const st = await readStatus(ctx, job.install_id);

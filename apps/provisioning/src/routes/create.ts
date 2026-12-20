@@ -318,6 +318,8 @@ async function admitInstall(
       (env.SHARED_NEW_SIGNUPS === "1" ||
         (env.SHARED_NEW_SIGNUPS === "admin" &&
           (p.kind === "admin" || p.kind === "token"))));
+  if (!shared && env.SHARED_ONLY === "1")
+    throw new ApiError("invalid_state", "Dedicated hosting is disabled");
   if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
   const version =
     shared && !runTarget

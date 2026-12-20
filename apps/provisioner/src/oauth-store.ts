@@ -99,6 +99,7 @@ async function installOf(ctx: CreateCtx, job: ManageJob): Promise<Install> {
   const row = await installRow(ctx, job.installId);
   if (!row || row.state !== "active")
     throw refused("the install is not active");
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const script = names(row.id, deployEnv(ctx.env.OA_ENV)).script;
   return {
     row,
@@ -547,6 +548,7 @@ const scriptTarget = (ctx: CreateCtx, installId: string) => {
 };
 
 async function putKey(ctx: CreateCtx, installId: string): Promise<string> {
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const { target, script } = scriptTarget(ctx, installId);
   const key = newSecret();
   await (await cfFor(ctx)).secretPut(target, script, KEY, key);

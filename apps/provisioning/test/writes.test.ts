@@ -120,6 +120,44 @@ describe("R4 topology selection", () => {
     },
   );
 
+  it("refuses a dedicated create and lifecycle write before admission on a shared-only platform", async () => {
+    const start = vi.fn();
+    const e = fakeEnv({
+      SHARED_ONLY: "1",
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_SIGNUPS: { start },
+    });
+    expect(
+      (await call(e, ADMIN_P, "R4", { body: leo({ version: "1.42.0" }) })).code,
+    ).toBe("invalid_state");
+    expect(await row("SELECT 1 FROM signups")).toBeNull();
+    expect(e.provisionInstall.created).toEqual([]);
+    const { id } = await seedInstall();
+    expect(
+      (
+        await call(e, ADMIN_P, "R7", {
+          params: { id },
+          body: { requestId: requestId(), reason: "unpaid" },
+        })
+      ).code,
+    ).toBe("invalid_state");
+    expect(e.manageInstall.created).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
+    expect((await call(e, ADMIN_P, "R4", { body: leo() })).status).toBe(202);
+    expect(start).toHaveBeenCalledTimes(1);
+    await db
+      .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+      .bind(id)
+      .run();
+    expect(
+      (
+        await call(e, ADMIN_P, "R7", {
+          params: { id },
+          body: { requestId: requestId(), reason: "unpaid" },
+        })
+      ).status,
+    ).toBe(202);
+  });
   it("rejects missing shared capability before committing a signup", async () => {
     const e = fakeEnv({ SHARED_NEW_SIGNUPS: "1" });
     expect((await call(e, ADMIN_P, "R4", { body: leo() })).code).toBe(

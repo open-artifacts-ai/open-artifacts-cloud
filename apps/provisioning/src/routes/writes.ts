@@ -508,6 +508,8 @@ export async function lifecycleWrite(
   const w = await writeOf(a.env, a.principal, a.surface, route, id, body);
   const prior = await replay(w);
   if (prior) return prior;
+  if (a.env.SHARED_ONLY === "1" && row.topology !== "shared")
+    throw new ApiError("invalid_state", "Dedicated hosting is disabled");
   if (body.confirmSlug !== undefined && body.confirmSlug !== row.slug)
     throw new ApiError("confirm_mismatch");
   if (row.active_job_id)

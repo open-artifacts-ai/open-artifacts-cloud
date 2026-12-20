@@ -332,6 +332,7 @@ async function rotateHook(ctx: CreateCtx, jobId: string, job: ManageJob) {
     );
   const script = names(row.id, e).script;
   const app = `https://${row.app_host}`;
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const f = directFetch(ctx.env.DISPATCHER, { appHost: row.app_host, script });
 
   if (/^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(row.slug)) {

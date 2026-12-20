@@ -300,10 +300,25 @@ describe("shared installs", () => {
     },
   );
 
+  it("refuses a queued dedicated signup without allocating resources when dispatch is disabled", async () => {
+    const { w, env } = await setup();
+    delete env.DISPATCHER;
+    const token = vi.spyOn(env.PROVISION_TOKEN, "get");
+    const { jobId, installId } = seedCreate(w, { slug: "disabled-dedicated" });
+    await expect(
+      runCreate(w.ctx, event(jobId), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(jobId)?.error_code).toBe("invalid_state");
+    expect(w.install(installId)).toBeFalsy();
+    expect(token).not.toHaveBeenCalled();
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
   it("serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning", async () => {
     const { w, env, fast, seed, config } = await setup();
     const token = vi.spyOn(env.PROVISION_TOKEN, "get");
     const io = vi.spyOn(w.ctx.io, "fetch");
+    delete env.DISPATCHER;
     const { jobId, installId: id } = seed({ slug: "shared-fast" });
     await fast(jobId);
     const v = await config(id);
@@ -427,6 +442,7 @@ describe("shared installs", () => {
     env.OA_ENV = "prod";
     env.OPTOUT_LIST = "0";
     env.MEMBER_INDEX = "0";
+    delete env.DISPATCHER;
     const id = await active("shared-prod");
     const host = "shared-prod.open-artifacts.app";
     expect((await config(id)).APP_HOST).toBe(host);
