@@ -1,21 +1,17 @@
-// Provisioning API staging spikes S1, S2, S3, S5, S7 (design v7 13.1, 14.4),
+// Provisioning API staging spikes S1, S3, S5, S7 (design v7 13.1, 14.4),
 // run by .github/workflows/provapi-staging-spikes.yml. Two throwaway Workers
 // share this file:
 // - oa-s-spike-<run>-wf (wrangler.workflow.jsonc) hosts the Workflow class;
-// - oa-s-spike-<run> (wrangler.jsonc) binds it cross-script, plus the
-//   staging dispatch namespace and a throwaway D1 database.
+// - oa-s-spike-<run> (wrangler.jsonc) binds it cross-script, plus a throwaway D1 database.
 // Neither has a route, workers.dev or preview URL. The caller runs once, on
 // its first cron tick (every minute, the shortest cron): every tick writes a
 // "started" row, the first then writes each spike's result (a throw is an
 // {ok: false, error} row) to its own D1 database, then a done row; every
 // later tick returns at that row;
-// CI reads them back over the D1 REST API. Reads only against rl-a and rl-b:
+// CI reads them back over the D1 REST API. S7 reads the staging canary.
 // every fetch below is a plain GET with no body.
 import { WorkflowEntrypoint } from "cloudflare:workers";
 
-interface Fetcher {
-  fetch(input: string, init?: RequestInit): Promise<Response>;
-}
 interface D1Result {
   meta: { changes: number };
   results: Record<string, unknown>[];
@@ -41,10 +37,8 @@ export interface Env {
   ROLE: string;
   RUN_ID: string;
   SPIKES: string;
-  RLB_SCRIPT: string;
-  RLA_HEALTHZ: string;
+  CANARY_HEALTHZ: string;
   DB: D1;
-  DISPATCHER: { get(name: string): Fetcher };
   WF: Wf;
 }
 
@@ -87,26 +81,6 @@ export async function s1(): Promise<Result> {
     spike: "s1",
     pass,
     observed: `verify=${ok} tampered=${bad} sig=${sig.byteLength}B pkcs8=${pkcs8.byteLength}B`,
-  };
-}
-
-export async function s2(env: Env): Promise<Result> {
-  const statuses: Record<string, number | string> = {};
-  for (const p of ["/healthz", "/mcp"]) {
-    try {
-      // A plain GET: read-only against rl-b.
-      const r = await env.DISPATCHER.get(env.RLB_SCRIPT).fetch(`https://x${p}`);
-      statuses[p] = r.status;
-      await r.body?.cancel();
-    } catch (e) {
-      statuses[p] = `threw ${errOf(e).name}: ${errOf(e).message}`;
-    }
-  }
-  return {
-    spike: "s2",
-    pass: statuses["/healthz"] === 200 && typeof statuses["/mcp"] === "number",
-    observed: `healthz=${statuses["/healthz"]} mcp=${statuses["/mcp"]}`,
-    detail: statuses,
   };
 }
 
@@ -170,26 +144,25 @@ export async function s5(env: Env): Promise<Result> {
 
 export async function s7(env: Env): Promise<Result> {
   try {
-    // A plain GET: read-only against rl-a.
-    const r = await fetch(env.RLA_HEALTHZ, { redirect: "manual" });
+    // A plain GET: read-only against the staging canary.
+    const r = await fetch(env.CANARY_HEALTHZ, { redirect: "manual" });
     await r.body?.cancel();
     return {
       spike: "s7",
       pass: r.status === 200,
-      observed: `${env.RLA_HEALTHZ} -> ${r.status}`,
+      observed: `${env.CANARY_HEALTHZ} -> ${r.status}`,
     };
   } catch (e) {
     return {
       spike: "s7",
       pass: false,
-      observed: `${env.RLA_HEALTHZ} threw ${errOf(e).name}: ${errOf(e).message}`,
+      observed: `${env.CANARY_HEALTHZ} threw ${errOf(e).name}: ${errOf(e).message}`,
     };
   }
 }
 
 const SPIKES: Record<string, (env: Env) => Promise<Result>> = {
   s1,
-  s2,
   s3,
   s5,
   s7,

@@ -4,24 +4,21 @@
 #   verify  provapi-token-verify.sh staging (token status, end date and id,
 #           both zones, the account, one read per permission group, the
 #           provisioning token secret's metadata)
-#   s8      rl-a and rl-b secret and binding names and types (never values)
-#   s6      rl-b's script versions
 #   s4      Secrets Store: write a throwaway secret on stdin, read its
 #           metadata back, delete it
-#   deploy  the throwaway Workers and D1 database for s1 s2 s3 s5 s7
+#   deploy  the throwaway Workers and D1 database for s1 s3 s5 s7
 #   collect those spikes' results, read back from the throwaway D1 database
 #   cleanup this run's resources and any oa-s-spike-* leftover over 1 h old
 #   summary spike-results.json and the job summary
-# Staging only. Never leo (i2ab26lvciok). Only GETs against rl-a and rl-b
-# (cf_get); every write goes through cf_write, which refuses any name not
-# starting with oa-s-spike- and any path in the dispatch namespace. Any
+# Staging only. Never leo (i2ab26lvciok). Every write goes through cf_write,
+# which refuses any name not starting with oa-s-spike- and any path in the dispatch namespace. Any
 # constant that resolves to prod is refused before a call is made.
 # The Cloudflare token is read from $TOKEN_FILE (0600) into curl's config on
 # a pipe (never argv), and into wrangler's environment; it is never printed.
 # Results hold names, types, statuses and times only.
 # Env: TOKEN_FILE, RESULTS_DIR, STATE_DIR, RUN_ID, HOSTED_DIR (holds
 # staging.json), SPIKES (summary only), GITHUB_STEP_SUMMARY (summary only).
-# Usage: scripts/ci/provapi-spikes.sh <verify|s8|s6|s4|deploy|collect|cleanup|summary>
+# Usage: scripts/ci/provapi-spikes.sh <verify|s4|deploy|collect|cleanup|summary>
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -31,7 +28,7 @@ RLA=ijzbmraouh5r
 RLB=i42fdk7ahvs2
 PREFIX=oa-s-spike-
 SPIKE_NAME_RE='^oa-s-spike-[a-z0-9-]+$'
-WORKER_SPIKES="s1 s2 s3 s5 s7"
+WORKER_SPIKES="s1 s3 s5 s7"
 
 refuse() {
   echo "refused: $*" >&2
@@ -67,32 +64,22 @@ load_constants() {
   CONTENT_ZONE="$(jq -r '.content_zone // ""' "$f")"
   # shellcheck disable=SC2034 # checked below through ${!v}
   EMAIL_ZONE="$(jq -r '.email_zone // ""' "$f")"
-  NAMESPACE="$(jq -r '.dispatch_namespace // ""' "$f")"
   [[ "$ACCOUNT" =~ ^[0-9a-f]{32}$ ]] || refuse "account_id is not 32 hex"
   for v in APP_ZONE CONTENT_ZONE EMAIL_ZONE; do
     [[ "${!v}" =~ ^[a-z0-9-]+-staging\.(app|page)$ ]] || refuse "$v is not a staging zone (${!v})"
     not_prod "${!v}" "$v"
   done
-  [ "$NAMESPACE" = oa-staging ] || refuse "dispatch_namespace is not oa-staging ($NAMESPACE)"
-  not_prod "$NAMESPACE" dispatch_namespace
-  # Script and secret names from @oa/provision (built dist), never copied.
+  # Provisioning token name from @oa/provision (built dist), never copied.
   local js="${PROVISION_NAMES_JS:-$root/packages/provision/dist/names.js}"
-  local out
-  out="$(node --input-type=module -e '
+  PROVISION_TOKEN_SECRET="$(node --input-type=module -e '
     const m = await import(process.argv[1]);
-    const n = (id) => m.names(id, "staging").script;
-    console.log([n(process.argv[2]), n(process.argv[3]), m.platformNames("staging").provisionToken].join(" "));
-  ' "$js" "$RLA" "$RLB")" || refuse "could not resolve names from $js"
-  read -r RLA_SCRIPT RLB_SCRIPT PROVISION_TOKEN_SECRET <<< "$out"
-  for v in RLA_SCRIPT RLB_SCRIPT PROVISION_TOKEN_SECRET; do
-    [[ "${!v}" == oa-s-* ]] || refuse "$v is not a staging name (${!v})"
-    not_prod "${!v}" "$v"
-  done
-  [ "$RLA_SCRIPT" = "oa-s-$RLA" ] && [ "$RLB_SCRIPT" = "oa-s-$RLB" ] || refuse "rl script names are unexpected"
+    console.log(m.platformNames("staging").provisionToken);
+  ' "$js")" || refuse "could not resolve names from $js"
+  [ "$PROVISION_TOKEN_SECRET" = oa-s-provision-token ] || refuse "unexpected provisioning token name"
+  [ "$APP_ZONE" = open-artifacts-staging.app ] || refuse "unexpected staging app zone"
   # shellcheck disable=SC2034 # read by render() through ${!k}
-  RLA_HEALTHZ="https://rl-a.$APP_ZONE/healthz"
+  CANARY_HEALTHZ="https://canary.$APP_ZONE/healthz"
   ACCT="/accounts/$ACCOUNT"
-  NS_PATH="$ACCT/workers/dispatch/namespaces/$NAMESPACE/scripts"
 }
 
 # ---- Cloudflare calls ----
@@ -224,41 +211,6 @@ store_id() {
 # script's own staging checks in main.
 spike_verify() { bash "$root/scripts/ci/provapi-token-verify.sh" staging verify; }
 
-# ---- s8 (read-only): rl-a, rl-b secret and binding names and types ----
-
-spike_s8() {
-  local s=s8 label script sec bind
-  for label in rl-a rl-b; do
-    [ "$label" = rl-a ] && script="$RLA_SCRIPT" || script="$RLB_SCRIPT"
-    cf_get "$NS_PATH/$script/secrets"
-    local hs="$HTTP"
-    sec="$(jq -c '[.result[]? | {name, type}] | sort_by(.name)' <<< "$BODY")"
-    if [ "$hs" = 200 ]; then :; else sec=null; fi
-    cf_get "$NS_PATH/$script/bindings"
-    local hb="$HTTP"
-    bind="$(jq -c '[.result[]? | {name, type}] | sort_by(.name)' <<< "$BODY")"
-    if [ "$hb" = 200 ]; then :; else bind=null; fi
-    record $s "$label ($script)" "$(tf test "$hs" = 200 -a "$hb" = 200)" \
-      "secrets HTTP $hs ($(jq -r 'if . == null then "none" else length end' <<< "$sec")); bindings HTTP $hb ($(jq -r 'if . == null then "none" else map("\(.name):\(.type)") | join(" ") end' <<< "$bind"))" \
-      "$(jq -nc --argjson a "$sec" --argjson b "$bind" '{secrets: $a, bindings: $b}')"
-  done
-}
-
-# ---- s6 (read-only): rl-b's script versions ----
-
-spike_s6() {
-  local s=s6 n1 h1 n2 h2
-  # Undocumented for namespace scripts: the account path's shape, under the namespace.
-  cf_get "$NS_PATH/$RLB_SCRIPT/versions"
-  h1="$HTTP"
-  n1="$(jq -r '(.result.items // .result // []) | if type == "array" then length else "?" end' <<< "$BODY")"
-  cf_get "$ACCT/workers/scripts/$RLB_SCRIPT/versions"
-  h2="$HTTP"
-  n2="$(jq -r '(.result.items // .result // []) | if type == "array" then length else "?" end' <<< "$BODY")"
-  record $s "versions $RLB_SCRIPT" "$(tf test "$h1" = 200 -o "$h2" = 200)" \
-    "namespace path HTTP $h1 ($n1 versions); account path HTTP $h2 ($n2 versions)"
-}
-
 # ---- s4: Secrets Store write on stdin, metadata read-back, delete ----
 
 spike_s4() {
@@ -291,7 +243,7 @@ spike_s4() {
   fi
 }
 
-# ---- deploy: throwaway Workers and D1 for s1 s2 s3 s5 s7 ----
+# ---- deploy: throwaway Workers and D1 for s1 s3 s5 s7 ----
 
 # wrangler with the token in its environment only (never argv, never printed).
 # The one accepted exception to "the token is only in a 0600 file or on a
@@ -305,7 +257,7 @@ wrangler_run() {
 render() {
   local src="$1" dst="$2" k v
   cp "$src" "$dst"
-  for k in RUN_ID SPIKES RLB_SCRIPT RLA_HEALTHZ NAMESPACE D1_ID; do
+  for k in RUN_ID SPIKES CANARY_HEALTHZ D1_ID; do
     v="${!k}"
     [[ "$v" =~ ^[A-Za-z0-9:/._,-]+$ ]] || refuse "render: $k has unexpected characters"
     sed -i.bak "s|{{$k}}|$v|g" "$dst" && rm -f "$dst.bak"
@@ -544,7 +496,7 @@ spike_summary() {
 }
 
 main() {
-  [ "$#" -eq 1 ] || { echo "usage: $0 <verify|s8|s6|s4|deploy|collect|cleanup|summary>" >&2; exit 2; }
+  [ "$#" -eq 1 ] || { echo "usage: $0 <verify|s4|deploy|collect|cleanup|summary>" >&2; exit 2; }
   CMD="$1"
   : "${RESULTS_DIR:?RESULTS_DIR is required}"
   : "${STATE_DIR:?STATE_DIR is required}"
@@ -553,7 +505,7 @@ main() {
   mkdir -p "$RESULTS_DIR" "$STATE_DIR"
   case "$CMD" in
   summary) spike_summary ;;
-  verify | s8 | s6 | s4 | deploy | collect | cleanup)
+  verify | s4 | deploy | collect | cleanup)
     check_token
     load_constants
     "spike_$CMD"
