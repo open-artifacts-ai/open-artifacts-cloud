@@ -80,7 +80,7 @@ async function setup() {
     dedicated.set(key, data);
     return Response.json({ sha256: data.sha256 });
   });
-  const dispatcher = w.ctx.env.DISPATCHER;
+  const dispatcher = w.env.DISPATCHER;
   w.ctx.env.DISPATCHER = {
     get: (script: string, args?: { props?: { MIGRATION?: boolean } }) =>
       args?.props?.MIGRATION ? { fetch: transfer } : dispatcher.get(script),
@@ -222,6 +222,17 @@ it("refuses legacy KV and directory refresh tokens unless explicitly reset", asy
     [],
   );
   expect(w.install(id)?.topology).toBe("shared");
+});
+it("refuses promotion before pausing or exporting the shared source when dispatch is disabled", async () => {
+  const { w, id, run, control } = await setup();
+  await run("migrate_to_shared");
+  delete w.ctx.env.DISPATCHER;
+  const before = w.fake.writes().length;
+  await expect(run("migrate_to_dedicated")).rejects.toThrow(/invalid_state/);
+  expect(w.install(id)?.topology).toBe("shared");
+  expect(w.status(id)?.serving_mode).toBe("serving");
+  expect(control.exportSnapshot).not.toHaveBeenCalled();
+  expect(w.fake.writes()).toHaveLength(before);
 });
 it("drains shared directory sync before export and refuses a retained dedicated wake", async () => {
   const { w, id, run, control } = await setup();

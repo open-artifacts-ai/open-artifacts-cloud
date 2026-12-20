@@ -20,6 +20,7 @@ async function ref(root: string): Promise<string> {
 const env = (o: Record<string, string | undefined>) =>
   ({
     PROVISION_TOKEN: { get: async () => "tok" },
+    DISPATCHER: {},
     RELEASES: {},
     ACCOUNT_ID: "a".repeat(32),
     OA_ENV: "staging",

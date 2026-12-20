@@ -239,6 +239,7 @@ export async function migrate(
   const { installId: id, jobId } = job;
   const db = env.PLATFORM_DB;
   const control = env.SHARED_CONTROL;
+  if (!env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const target = job.kind === "migrate_to_shared" ? "shared" : "dedicated";
   if (
     !workspaceId(id) ||

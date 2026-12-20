@@ -63,6 +63,7 @@ async function dedicated(
   name: string,
   payload?: DoSnapshot,
 ) {
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const worker = ctx.env.DISPATCHER.get(script, { props: { MIGRATION: true } });
   const url = `https://migration.internal/do/${kind}/${encodeURIComponent(name)}`;
   const res = await worker.fetch(url, {

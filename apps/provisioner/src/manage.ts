@@ -1118,6 +1118,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     kind === "update" &&
     (args.action === "migrate_to_shared" ||
       args.action === "migrate_to_dedicated");
+  if (!ctx.env.DISPATCHER && (migration || row?.topology === "dedicated"))
+    throw refused("Dedicated hosting is disabled");
   const selftestRevoke =
     kind === "update" && args.action === SELFTEST_REVOKE_ACTION;
   let selftestTargets: SelftestRevokeTarget[] | null = null;

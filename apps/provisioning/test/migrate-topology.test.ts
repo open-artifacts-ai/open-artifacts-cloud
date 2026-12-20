@@ -69,6 +69,31 @@ it.each([ADMIN_P, oauth])("accepts $kind once and audits replay", async (p) => {
     code: "job_in_progress",
   });
 });
+it.each(["dedicated", "shared"])(
+  "rejects a move to %s before starting a job on a shared-only platform",
+  async (target) => {
+    const e = fakeEnv({ SHARED_ONLY: "1" });
+    const { id, slug } = await seedInstall();
+    if (target === "dedicated")
+      await db
+        .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+        .bind(id)
+        .run();
+    await expect(
+      migrateTopology(
+        e.env,
+        ADMIN_P,
+        id,
+        { ...body(slug), target },
+        { kind: "http", client: { ip: "192.0.2.1", host: "admin.test" } },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_state" });
+    expect(e.manageInstall.created).toEqual([]);
+    expect(await audit(id)).toMatchObject([
+      { action: "job.refused", code: "invalid_state" },
+    ]);
+  },
+);
 it("denies every other principal and records each refusal", async () => {
   const { id, slug } = await seedInstall();
   const denied: Principal[] = [

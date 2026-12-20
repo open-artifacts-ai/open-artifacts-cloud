@@ -69,6 +69,9 @@ export async function migrateTopology(
     const row = await loadStatus(env, installId);
     if (!row) throw new ApiError("not_found");
     if (confirmSlug !== row.slug) throw new ApiError("confirm_mismatch");
+    // Both directions need a live dedicated namespace for the transfer.
+    if (env.SHARED_ONLY === "1")
+      throw new ApiError("invalid_state", "Dedicated hosting is disabled");
     if (row.active_job_id) throw new ApiError("job_in_progress");
     if (
       row.state !== "active" ||

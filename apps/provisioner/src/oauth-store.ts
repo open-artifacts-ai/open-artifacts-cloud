@@ -99,6 +99,7 @@ async function installOf(ctx: CreateCtx, job: ManageJob): Promise<Install> {
   const row = await installRow(ctx, job.installId);
   if (!row || row.state !== "active")
     throw refused("the install is not active");
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const script = names(row.id, deployEnv(ctx.env.OA_ENV)).script;
   return {
     row,

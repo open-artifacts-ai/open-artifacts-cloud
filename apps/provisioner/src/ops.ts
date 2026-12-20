@@ -37,14 +37,13 @@ import {
   provisionerOptions,
   transient,
 } from "./provisioner.js";
+import { refused } from "./recheck.js";
 import { markStep } from "./steps.js";
 import { controlFor, type SharedEnv, workspace } from "./tenant-config.js";
 import { turnstilePair } from "./turnstile.js";
 
 export interface OpsEnv extends ProvisionerEnv, SharedEnv {
   PLATFORM_DB: D1Database;
-  /** The install's script before any HOSTS mapping (5.2 f, directFetch). */
-  DISPATCHER: DispatchNamespace;
 }
 export type OpsCtx = { env: OpsEnv; io: ProvisionerIo };
 
@@ -120,6 +119,7 @@ export async function renderOptions(
   },
 ): Promise<WfpProvisioner> {
   const e = deployEnv(ctx.env.OA_ENV);
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const base = await provisionerOptions(ctx.env, o.label, ctx.io, o.jobId);
   const role =
     e === "staging" && o.testHooks
@@ -203,6 +203,7 @@ export async function callSystemJob(
           data.tenant.vars.REDLINE_ATTEMPT !== undefined,
         ).run(data.tenant, cron, ctx.io.now());
       }
+      if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
       const script = names(installId, deployEnv(ctx.env.OA_ENV)).script;
       return (
         ctx.env.DISPATCHER.get(script) as unknown as ScheduledFetcher
