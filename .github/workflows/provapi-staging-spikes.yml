@@ -1,18 +1,18 @@
-# The Provisioning API's staging spikes S1-S8 (design v7 13.1 "Spikes",
+# The Provisioning API's staging spikes (design v7 13.1 "Spikes",
 # 14.4) and a read-only check of the staging CI token, by hand only, on
 # main, in hosted-staging-deploy. Staging only: every constant comes from
 # main's .github/hosted/staging.json and @oa/provision's names, and
 # scripts/ci/provapi-spikes.sh refuses any that resolves to prod, and leo.
-# rl-a and rl-b are only read (GETs).
+# S2, S6 and S8 retired with dedicated scripts (#990). S7 reads the staging canary.
 #
 # How each spike runs:
-# - verify, s8, s6: Cloudflare REST GETs.
+# - verify: Cloudflare REST GETs.
 # - s4: Secrets Store REST: one throwaway secret oa-s-spike-<run> (value on
 #   stdin, made in the job, never printed), metadata read back, deleted.
-# - s1, s2, s3, s5, s7: two throwaway Workers with no route, workers.dev or
+# - s1, s3, s5, s7: two throwaway Workers with no route, workers.dev or
 #   preview URL (spikes/provapi-staging): oa-s-spike-<run>-wf hosts Workflow
 #   oa-s-spike-<run> (class SpikeWorkflow); oa-s-spike-<run> binds it
-#   cross-script, the staging dispatch namespace and the throwaway D1
+#   cross-script and binds the throwaway D1
 #   database oa-s-spike-<run>. deploy creates that database's results table
 #   first; the caller writes a "started" row on every cron tick, runs the
 #   spikes on its first and writes each result (a throw is an error row);
@@ -48,9 +48,9 @@ on:
           - staging
           - prod
       spikes:
-        description: "Comma list of verify,s1,s2,s3,s4,s5,s6,s7,s8"
+        description: "Comma list of verify,s1,s3,s4,s5,s7"
         required: true
-        default: "verify,s8,s6,s1,s2,s3,s4,s5,s7"
+        default: "verify,s1,s3,s4,s5,s7"
         type: string
 
 permissions:
@@ -89,7 +89,7 @@ jobs:
           [ "${#list[@]}" -gt 0 ] || { echo "no spikes"; exit 1; }
           seen=""
           for t in "${list[@]}"; do
-            case "$t" in verify | s1 | s2 | s3 | s4 | s5 | s6 | s7 | s8) ;; *) echo "unknown spike: $t"; exit 1 ;; esac
+            case "$t" in verify | s1 | s3 | s4 | s5 | s7) ;; *) echo "unknown spike: $t"; exit 1 ;; esac
             case " $seen " in *" $t "*) echo "duplicate spike: $t"; exit 1 ;; esac
             seen="$seen $t"
           done
@@ -105,8 +105,7 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
-      # @oa/provision's names (the rl-a, rl-b script names, the provisioning
-      # token secret's name) are read from its built dist.
+      # Resolve the staging provisioning token name from @oa/provision.
       - run: pnpm --filter @oa/provision build
       # The one secret: to a 0600 file, masked, never printed.
       - name: Write the Cloudflare token file
@@ -124,24 +123,16 @@ jobs:
         if: ${{ contains(format(',{0},', inputs.spikes), ',verify,') }}
         continue-on-error: true
         run: bash scripts/ci/provapi-spikes.sh verify
-      - name: S8 (read-only)
-        if: ${{ contains(format(',{0},', inputs.spikes), ',s8,') }}
-        continue-on-error: true
-        run: bash scripts/ci/provapi-spikes.sh s8
-      - name: S6 (read-only)
-        if: ${{ contains(format(',{0},', inputs.spikes), ',s6,') }}
-        continue-on-error: true
-        run: bash scripts/ci/provapi-spikes.sh s6
       - name: S4 (Secrets Store)
         if: ${{ contains(format(',{0},', inputs.spikes), ',s4,') }}
         continue-on-error: true
         run: bash scripts/ci/provapi-spikes.sh s4
-      - name: Deploy the throwaway spike Workers (S1 S2 S3 S5 S7)
+      - name: Deploy the throwaway spike Workers (S1 S3 S5 S7)
         id: deploy
-        if: ${{ contains(format(',{0},', inputs.spikes), ',s1,') || contains(format(',{0},', inputs.spikes), ',s2,') || contains(format(',{0},', inputs.spikes), ',s3,') || contains(format(',{0},', inputs.spikes), ',s5,') || contains(format(',{0},', inputs.spikes), ',s7,') }}
+        if: ${{ contains(format(',{0},', inputs.spikes), ',s1,') || contains(format(',{0},', inputs.spikes), ',s3,') || contains(format(',{0},', inputs.spikes), ',s5,') || contains(format(',{0},', inputs.spikes), ',s7,') }}
         continue-on-error: true
         run: bash scripts/ci/provapi-spikes.sh deploy
-      - name: S1 S2 S3 S5 S7 (results from the throwaway D1)
+      - name: S1 S3 S5 S7 (results from the throwaway D1)
         if: ${{ steps.deploy.outcome == 'success' }}
         continue-on-error: true
         run: bash scripts/ci/provapi-spikes.sh collect

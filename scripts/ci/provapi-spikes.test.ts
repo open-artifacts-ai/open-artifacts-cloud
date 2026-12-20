@@ -1,8 +1,8 @@
 // provapi-staging-spikes.yml and scripts/ci/provapi-spikes.sh: the staging
-// spikes S1-S8 and the read-only token verify. The workflow's shape (one
+// spikes and the read-only token verify. The workflow's shape (one
 // secret, a 0600 token file, staging only), the script's guards (prod, leo,
-// the oa-s-spike- prefix, the 1 h leftover filter), and that S8, S6, S2 and
-// S7 only read rl-a and rl-b. env=prod runs only the prod-verify job, with
+// the oa-s-spike- prefix, the 1 h leftover filter), and S7’s read-only
+// canary probe. env=prod runs only the prod-verify job, with
 // provapi-token-verify.sh (GETs only). curl is a stub; the token reaches it
 // in a config file on a pipe, never argv.
 import { spawnSync } from "node:child_process";
@@ -66,7 +66,7 @@ describe("provapi-staging-spikes.yml", () => {
       default: "staging",
     });
     expect(wf.on.workflow_dispatch.inputs.spikes.default).toBe(
-      "verify,s8,s6,s1,s2,s3,s4,s5,s7",
+      "verify,s1,s3,s4,s5,s7",
     );
   });
 
@@ -141,7 +141,7 @@ describe("provapi-staging-spikes.yml", () => {
   });
 
   it("runs each spike continue-on-error, cleanup always, and uploads spike-results.json", () => {
-    for (const cmd of ["verify", "s8", "s6", "s4", "deploy", "collect"]) {
+    for (const cmd of ["verify", "s4", "deploy", "collect"]) {
       const s = steps.find(
         (x) => x.run === `bash scripts/ci/provapi-spikes.sh ${cmd}`,
       );
@@ -173,12 +173,15 @@ describe("provapi-spikes.sh guards (static)", () => {
     expect(sh).toContain("SPIKE_NAME_RE='^oa-s-spike-[a-z0-9-]+$'");
   });
 
-  it("S8 and S6 only GET (cf_get), never cf_write or a raw curl", () => {
-    for (const f of ["spike_s8", "spike_s6"]) {
-      const b = fn(f);
-      expect(b, f).toContain("cf_get");
-      expect(b, f).not.toMatch(/cf_write|curl|-X |\b(POST|PUT|PATCH|DELETE)\b/);
+  it("rejects retired probes before reading credentials", () => {
+    const guard = steps.find((s) => s.name === "Check the inputs");
+    for (const SPIKES of ["s2", "s6", "s8", "verify,s2"]) {
+      const result = spawnSync("bash", ["-c", guard.run], { env: { SPIKES } });
+      expect(result.status).toBe(1);
+      expect(String(result.stdout)).toContain("unknown spike");
     }
+    expect(sh).not.toMatch(/dispatch_namespace|NS_PATH|RLB_SCRIPT/);
+    expect(worker).not.toMatch(/DISPATCHER|RLB_SCRIPT|RLA_HEALTHZ/);
   });
 
   it("every write is cf_write, which refuses the namespace, rl-a and rl-b", () => {
@@ -248,18 +251,11 @@ describe("provapi-spikes.sh guards (static)", () => {
 });
 
 describe("the spike Worker", () => {
-  it("S2 and S7 fetch rl-b and rl-a with GETs and no body", () => {
-    for (const f of ["s2", "s7"]) {
-      const b = wfn(f);
-      expect(b, f).not.toMatch(
-        /\bmethod\b|\bbody:|\b(POST|PUT|PATCH|DELETE)\b/,
-      );
-    }
-    expect(wfn("s2")).toContain(
-      "env.DISPATCHER.get(env.RLB_SCRIPT).fetch(`https://x${p}`)",
-    );
-    expect(wfn("s7")).toContain(
-      'fetch(env.RLA_HEALTHZ, { redirect: "manual" })',
+  it("S7 only reads the staging canary and follows no redirects", () => {
+    const probe = wfn("s7");
+    expect(probe).not.toMatch(/\bmethod\b|\bbody:|\b(POST|PUT|PATCH|DELETE)\b/);
+    expect(probe).toContain(
+      'fetch(env.CANARY_HEALTHZ, { redirect: "manual" })',
     );
   });
 
@@ -367,7 +363,12 @@ const setup = (
   );
   writeFileSync(
     join(hostedDir, `${envName}.json`),
-    JSON.stringify({ ...real, deploy_token_id: TID, ...hosted }),
+    JSON.stringify({
+      ...real,
+      dispatch_namespace: undefined,
+      deploy_token_id: TID,
+      ...hosted,
+    }),
   );
   const tokenFile = join(sb.dir, "cf-token");
   writeFileSync(tokenFile, TOK, { mode: 0o600 });
@@ -957,7 +958,7 @@ describe("provapi-token-verify.sh prod", () => {
 
 describe("provapi-spikes.sh refuses prod and leo", () => {
   for (const [what, hosted] of [
-    ["the prod namespace", { dispatch_namespace: "oa-prod" }],
+    ["an unrelated staging zone", { app_zone: "other-staging.app" }],
     ["the prod app zone", { app_zone: "open-artifacts.app" }],
     ["the prod content zone", { content_zone: "open-artifacts.page" }],
     ["the prod email zone", { email_zone: "open-artifacts.app" }],
@@ -978,7 +979,7 @@ describe("provapi-spikes.sh refuses prod and leo", () => {
       `export const names = (id) => ({ script: "oa-p-" + id });
        export const platformNames = () => ({ provisionToken: "oa-p-provision-token" });`,
     );
-    const r = t.run("s8", { PROVISION_NAMES_JS: js });
+    const r = t.run("s4", { PROVISION_NAMES_JS: js });
     expect(r.code).toBe(3);
     expect(t.reqs()).toEqual([]);
   });
@@ -997,57 +998,6 @@ describe("provapi-spikes.sh refuses prod and leo", () => {
       expect(r.err).toContain("leo (i2ab26lvciok) is never touched");
       expect(t.reqs()).toEqual([]);
     }
-  });
-});
-
-describe("provapi-spikes.sh S8 and S6", () => {
-  it("S8 writes rl-a and rl-b names and types only, from GETs", () => {
-    const fx: Record<string, string> = {};
-    for (const id of ["ijzbmraouh5r", "i42fdk7ahvs2"]) {
-      fx[key("GET", `${NS}/oa-s-${id}/secrets`)] = ok([
-        { name: "SESSION_KEY", type: "secret_text" },
-      ]);
-      fx[key("GET", `${NS}/oa-s-${id}/bindings`)] = ok([
-        {
-          name: "OA_ENV",
-          type: "plain_text",
-          text: "PLAIN_VALUE_NEVER_WRITTEN",
-        },
-        { name: "DB", type: "d1", id: "x" },
-      ]);
-    }
-    const t = setup(fx);
-    const r = t.run("s8");
-    expect(r.code, r.err).toBe(0);
-    const res = t.results("s8");
-    expect(res.map((x) => x.check)).toEqual([
-      "rl-a (oa-s-ijzbmraouh5r)",
-      "rl-b (oa-s-i42fdk7ahvs2)",
-    ]);
-    expect(res[0].detail).toEqual({
-      secrets: [{ name: "SESSION_KEY", type: "secret_text" }],
-      bindings: [
-        { name: "DB", type: "d1" },
-        { name: "OA_ENV", type: "plain_text" },
-      ],
-    });
-    expect(JSON.stringify(res)).not.toContain("PLAIN_VALUE_NEVER_WRITTEN");
-    expect(t.reqs().every((q) => q.startsWith("GET "))).toBe(true);
-    expect(t.reqs().some((q) => q.includes("i2ab26lvciok"))).toBe(false);
-  });
-
-  it("S6 reads rl-b's versions with GETs", () => {
-    const t = setup({
-      [key("GET", `${NS}/oa-s-i42fdk7ahvs2/versions`)]: ok({
-        items: [{ id: "v1" }, { id: "v2" }],
-      }),
-    });
-    const r = t.run("s6");
-    expect(r.code, r.err).toBe(0);
-    expect(t.results("s6")[0].observed).toContain(
-      "namespace path HTTP 200 (2 versions)",
-    );
-    expect(t.reqs().every((q) => q.startsWith("GET "))).toBe(true);
   });
 });
 
@@ -1355,13 +1305,11 @@ describe("the spike Workers bundle", () => {
       const out = join(dir, `${f}.test-${process.pid}.rendered.jsonc`);
       const t = readFileSync(join(dir, `${f}.jsonc`), "utf8")
         .replaceAll("{{RUN_ID}}", "1")
-        .replaceAll("{{SPIKES}}", "s1,s2,s3,s5,s7")
-        .replaceAll("{{RLB_SCRIPT}}", "oa-s-i42fdk7ahvs2")
+        .replaceAll("{{SPIKES}}", "s1,s3,s5,s7")
         .replaceAll(
-          "{{RLA_HEALTHZ}}",
-          "https://rl-a.open-artifacts-staging.app/healthz",
+          "{{CANARY_HEALTHZ}}",
+          "https://canary.open-artifacts-staging.app/healthz",
         )
-        .replaceAll("{{NAMESPACE}}", "oa-staging")
         .replaceAll("{{D1_ID}}", "00000000-0000-0000-0000-000000000000");
       writeFileSync(out, t);
       try {
@@ -1435,7 +1383,7 @@ describe("provapi-spikes.sh deploy render", () => {
     try {
       const r = t.run("deploy", {
         RUN_ID: runId,
-        SPIKES: "s1,s2,s3,s4,s5,s6,s7,s8",
+        SPIKES: "s1,s3,s4,s5,s7",
       });
       expect(r.code, r.err + r.out).toBe(0);
       for (const f of files) {
@@ -1452,8 +1400,11 @@ describe("provapi-spikes.sh deploy render", () => {
         "utf8",
       );
       expect(caller).toContain(`"database_id": "${d1}"`);
-      expect(caller).toContain('"SPIKES": "s1,s2,s3,s5,s7"');
-      expect(caller).toContain('"namespace": "oa-staging"');
+      expect(caller).toContain('"SPIKES": "s1,s3,s5,s7"');
+      expect(caller).not.toMatch(/dispatch_namespaces|DISPATCHER|oa-staging/);
+      expect(caller).toContain(
+        "https://canary.open-artifacts-staging.app/healthz",
+      );
       // The results table first (through cf_write's allowlist), then the
       // Workers; the schedules are only read back.
       expect(t.reqs()).toEqual([
@@ -1485,7 +1436,7 @@ describe("provapi-spikes.sh deploy render", () => {
       [
         "bash",
         "-c",
-        `set -euo pipefail; . "${script(SH)}"; RUN_ID=1 SPIKES=s1 RLB_SCRIPT=oa-s-x RLA_HEALTHZ=https://x/healthz NAMESPACE=oa-staging D1_ID=u render "${src}" "${t.sb.dir}/out.jsonc"`,
+        `set -euo pipefail; . "${script(SH)}"; RUN_ID=1 SPIKES=s1 CANARY_HEALTHZ=https://x/healthz D1_ID=u render "${src}" "${t.sb.dir}/out.jsonc"`,
       ],
       { env: t.env },
     );
