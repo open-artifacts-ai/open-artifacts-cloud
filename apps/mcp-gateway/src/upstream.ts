@@ -116,10 +116,7 @@ export function forwardHeaders(
 /** Live install states that may serve; anything else is gone for the gateway. */
 const SERVING = new Set(["active", "upgrading"]);
 
-async function hostedTarget(
-  env: Env,
-  ws: Workspace,
-): Promise<{ script: string; url: string; appHost: string; shared: boolean }> {
+async function hostedTarget(env: Env, ws: Workspace) {
   if (!ws.installId || !isInstallId(ws.installId))
     throw new GatewayError(
       403,
@@ -139,11 +136,19 @@ async function hostedTarget(
       "workspace_unavailable",
       "workspace is not available",
     );
+  const target = { url: `https://${row.app_host}/mcp`, appHost: row.app_host };
+  if (row.topology === "shared") return { ...target, shared: true as const };
+  if (row.topology !== "dedicated" || !env.DISPATCHER)
+    throw new GatewayError(
+      503,
+      "upstream_unavailable",
+      "workspace is unavailable",
+    );
   return {
+    ...target,
+    shared: false as const,
+    dispatcher: env.DISPATCHER,
     script: names(ws.installId, env.OA_ENV).script,
-    shared: row.topology === "shared",
-    url: `https://${row.app_host}/mcp`,
-    appHost: row.app_host,
   };
 }
 
@@ -206,7 +211,7 @@ export async function forward(
       if (!t.shared) await checkDedicated(env.TENANT_CONFIG, installId);
       const worker = t.shared
         ? await sharedWorker(env, installId, t.appHost, props)
-        : env.DISPATCHER.get(t.script, { props });
+        : t.dispatcher.get(t.script, { props });
       res = await worker.fetch(
         new Request(t.url, {
           method: init.method,

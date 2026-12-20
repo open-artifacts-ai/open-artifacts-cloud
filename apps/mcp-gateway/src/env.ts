@@ -21,7 +21,7 @@ export interface Env extends SharedBindings<Fetcher> {
   /** This gateway's public origin, e.g. https://mcp.open-artifacts.app. */
   GATEWAY_ORIGIN: string;
   /** This env's dispatch namespace: hosted installs' user Workers. */
-  DISPATCHER: DispatchNamespace;
+  DISPATCHER?: DispatchNamespace;
   /** The gateway's own D1: clients, grants, codes, tokens (migrations/). */
   GATEWAY_DB: D1Database;
   /** The platform D1, read only: install state, so a gone install stops at once. */

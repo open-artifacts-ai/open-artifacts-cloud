@@ -14,7 +14,7 @@ const src = join(dirname(fileURLToPath(import.meta.url)), "../../src");
  *
  * in one expression, with no stub variable (so there is no `s.fetch(`, no
  * `s["fetch"]`, no destructuring, no passing the namespace or a stub on). The
- * only other allowed mention is the Env member `DISPATCHER: DispatchNamespace`.
+ * only other allowed mentions are the Env member and a missing-binding guard.
  * Comments and strings are blanked first. Conservative on purpose: anything
  * else fails, and the fix is to keep to the one form.
  *
@@ -31,7 +31,12 @@ function violations(code: string): string[] {
   for (const m of text.matchAll(/\bDISPATCHER\b/g)) {
     const at = m.index as number;
     const rest = text.slice(at + "DISPATCHER".length);
-    if (/^\s*:\s*DispatchNamespace\s*;/.test(rest)) continue;
+    if (/^\s*\??\s*:\s*DispatchNamespace\s*;/.test(rest)) continue;
+    if (
+      /\bif\s*\(\s*!env\.$/.test(text.slice(0, at)) &&
+      /^\s*\)\s*\{/.test(rest)
+    )
+      continue;
     const get = /^\s*\.get\s*\(/.exec(rest);
     if (!get) {
       out.push(`DISPATCHER used other than .get( at ${at}`);
@@ -99,6 +104,8 @@ describe("DISPATCHER is only ever called with .scheduled(", () => {
 
   it("accepts the real forms", () => {
     expect(violations("DISPATCHER: DispatchNamespace;")).toEqual([]);
+    expect(violations("DISPATCHER?: DispatchNamespace;")).toEqual([]);
+    expect(violations("if (!env.DISPATCHER) { return; }")).toEqual([]);
     expect(
       violations(
         "await (env.DISPATCHER.get(names(id).script) as unknown as ScheduledFetcher).scheduled({})",
@@ -123,6 +130,8 @@ describe("DISPATCHER is only ever called with .scheduled(", () => {
     "const d = env.DISPATCHER; d.get(x).fetch(r)",
     "env.DISPATCHER['get'](x).fetch(r)",
     "fn(env.DISPATCHER)",
+    "if (!env.DISPATCHER.fetch(req)) { return; }",
+    "if (!env.DISPATCHER) { return; } fn(env.DISPATCHER)",
     "env.DISPATCHER.get(x",
     'env["DISPATCHER"].get(x).fetch(r)',
     "env['DISPATCHER'].get(x).fetch(r)",
