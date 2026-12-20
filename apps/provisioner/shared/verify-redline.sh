@@ -20,12 +20,16 @@ check_tag() {
   tag="$(bash scripts/ci/worker-tag.sh staging "$1")" || fail "Cannot verify staging $1"
   [[ "$tag" == "$DEPLOY_TAG" ]] || fail "Staging $1 is on $tag, expected $DEPLOY_TAG"
 }
-for worker in scheduler provisioner shared-app; do check_tag "$worker"; done
+for worker in scheduler provisioner provisioning dispatch shared-app; do check_tag "$worker"; done
 if [[ "$1" == --after ]]; then check_tag redline-app; fi
 
 app=oa-s-redline-app
 cfg=apps/provisioner/shared/wrangler.redline.jsonc
-settings="$(cf_ok "/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$app/settings" "$app settings")" || exit 1
+endpoint="/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$app"
+subdomain="$(cf_ok "$endpoint/subdomain" "$app subdomain")" || exit 1
+jq -e '.result.enabled == false and .result.previews_enabled == false' <<< "$subdomain" >/dev/null ||
+  fail "Check isolated staging Worker subdomain and preview URLs"
+settings="$(cf_ok "$endpoint/settings" "$app settings")" || exit 1
 # Check each isolated binding set against its staging target. A correct binding
 # alongside an unexpected second bucket, index or remote DO must fail.
 jq -e --arg app "$app" --slurpfile config "$cfg" '
@@ -43,16 +47,31 @@ jq -e --arg app "$app" --slurpfile config "$cfg" '
     and $s.r2_buckets == [{binding:"FILES",bucket_name:"oa-s-redline-files"}]) and
   ($s.durable_objects.bindings | any(.name == "ASSISTANT_AGENT" and .class_name == "AssistantAgent")
     and any(.name == "WORKSPACE_DB" and .class_name == "WorkspaceDbDO")) and
+  ($s.assets.binding == "ASSETS" and $s.browser.binding == "BROWSER" and
+    $s.images.binding == "IMAGES" and $s.send_email == [{name:"EMAIL"}]) and
+  ($s.ratelimits | map(.namespace_id) | sort) == [range(900301;900308) | tostring] and
   ($b | length == (map(.name) | unique | length)) and
+  # The complete inventory rejects any extra type, including a secret,
+  # text override, KV namespace, alternate database or dispatch namespace.
+  ($b | map([.type,.name]) | sort) == ([
+    ["service","TENANT_CONFIG"], ["ai","AI"], ["vectorize","RECALL_INDEX"],
+    ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
+    ["images","IMAGES"], ["send_email","EMAIL"],
+    ($s.ratelimits[] | ["ratelimit",.name]),
+    ($s.durable_objects.bindings[] | ["durable_object_namespace",.name])
+  ] | sort) and
+  (oftype("ratelimit") | map({name,namespace_id:(.namespace_id|tostring),simple}) | sort_by(.name)) ==
+    ($s.ratelimits | sort_by(.name)) and
+  (oftype("service") | all(.environment == null)) and
+  (oftype("r2_bucket") | all(.jurisdiction == null)) and
   (oftype("service") | map({name, service, entrypoint})) ==
     [{name:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
-  (oftype("ai") | map(.name)) == ["AI"] and
   (oftype("vectorize") | map({name,index_name})) ==
     [{name:"RECALL_INDEX",index_name:"oa-s-redline-recall"}] and
   (oftype("r2_bucket") | map({name,bucket_name})) ==
     [{name:"FILES",bucket_name:"oa-s-redline-files"}] and
   (oftype("durable_object_namespace") |
-    all(.script_name == null or .script_name == $app) and
+    all((.script_name == null or .script_name == $app) and .dispatch_namespace == null and .environment == null) and
     (map({name,class_name}) | sort_by(.name)) ==
       ($s.durable_objects.bindings | sort_by(.name)))
 ' <<< "$settings" >/dev/null || fail "Check isolated staging Worker bindings"

@@ -508,7 +508,7 @@ describe("isolated staging release readback", () => {
   const config = "apps/provisioner/shared/wrangler.redline.jsonc";
   const staging = JSON.parse(readFileSync(join(root, config), "utf8")).env
     .staging;
-  const bindings: { type: string; name: string; [k: string]: string }[] = [
+  const bindings: { type: string; name: string; [k: string]: unknown }[] = [
     {
       type: "service",
       name: "TENANT_CONFIG",
@@ -522,6 +522,17 @@ describe("isolated staging release readback", () => {
       name: "RECALL_INDEX",
       index_name: "oa-s-redline-recall",
     },
+    { type: "assets", name: "ASSETS" },
+    { type: "images", name: "IMAGES" },
+    { type: "browser", name: "BROWSER" },
+    { type: "send_email", name: "EMAIL" },
+    ...staging.ratelimits.map(
+      (b: { name: string; namespace_id: string; simple: object }) => ({
+        ...b,
+        type: "ratelimit",
+        namespace_id: Number(b.namespace_id),
+      }),
+    ),
     ...staging.durable_objects.bindings.map(
       (b: { name: string; class_name: string }) => ({
         ...b,
@@ -541,6 +552,7 @@ describe("isolated staging release readback", () => {
         [ "$line" = 'header = "Authorization: Bearer ${token}"' ] || exit 9
         id=12345678-1111-2222-3333-444444444444
         case "$4" in
+          */oa-s-redline-app/subdomain) printf '%s\\n200' "$SUBDOMAIN" ;;
           */oa-s-redline-app/settings) printf '%s\\n200' "$SETTINGS" ;;
           */deployments) printf '{"success":true,"result":{"deployments":[{"versions":[{"percentage":100,"version_id":"%s"}]}]}}\\n200' "$id" ;;
           */versions/"$id")
@@ -579,6 +591,10 @@ describe("isolated staging release readback", () => {
             success: true,
             result: { bindings: live },
           }),
+          SUBDOMAIN: JSON.stringify({
+            success: true,
+            result: { enabled: false, previews_enabled: false },
+          }),
           STALE: "none",
           CF_RETRY_SLEEP: "0",
           ...over,
@@ -602,12 +618,27 @@ describe("isolated staging release readback", () => {
     expect(read("--after", stale).code).toBe(1);
     expect(read("--after").code).toBe(0);
   });
-  it.each(["scheduler", "provisioner", "shared-app"])(
-    "rejects stale %s",
-    (target) => {
-      expect(read("--before", { STALE: `oa-s-${target}` }).code).toBe(1);
-    },
-  );
+  it.each([
+    "scheduler",
+    "provisioner",
+    "provisioning",
+    "dispatch",
+    "shared-app",
+  ])("rejects stale %s", (target) => {
+    expect(read("--before", { STALE: `oa-s-${target}` }).code).toBe(1);
+  });
+  it.each([
+    { enabled: true, previews_enabled: false },
+    { enabled: false, previews_enabled: true },
+    { enabled: false },
+    { previews_enabled: false },
+  ])("refuses a public or incomplete subdomain result %#", (result) => {
+    const r = read("--after", {
+      SUBDOMAIN: JSON.stringify({ success: true, result }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("subdomain");
+  });
   it("refuses prod, another account and a stale build before any API reads", () => {
     for (const result of [
       read("prod"),
@@ -619,8 +650,26 @@ describe("isolated staging release readback", () => {
       expect(result.log).toEqual([]);
     }
   });
+  const change = (name: string, extra: Record<string, unknown>) =>
+    bindings.map((b) => (b.name === name ? { ...b, ...extra } : b));
   it.each(
     [
+      ...[
+        "d1",
+        "kv_namespace",
+        "dispatch_namespace",
+        "secret_text",
+        "plain_text",
+      ].map((type) => [...bindings, { name: "OTHER", type }]),
+      ...["assets", "images", "browser", "send_email", "ratelimit"].map(
+        (type) => bindings.filter((b) => b.type !== type),
+      ),
+      change("ASSISTANT_AGENT", { dispatch_namespace: "oa-staging" }),
+      change("WORKSPACE_DB", { environment: "other" }),
+      change("FILES", { jurisdiction: "eu" }),
+      change("TENANT_CONFIG", { environment: "other" }),
+      change("RL_HOOKS", { namespace_id: "900105" }),
+      change("RL_AUTH", { simple: { limit: 200, period: 60 } }),
       bindings.map((b) =>
         b.name === "TENANT_CONFIG"
           ? { ...b, entrypoint: "WorkspaceWakeConfig" }
