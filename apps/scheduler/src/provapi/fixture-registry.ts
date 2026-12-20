@@ -136,6 +136,17 @@ export const MAY_VERIFY = `(${IDLE} OR (f.role='rl-agents' AND f.role_state='ret
     WHERE l.install_id=f.install_id AND l.generation=f.generation
       AND l.released_at IS NULL AND l.expires_at>?1 AND l.purpose<>'member')))`;
 
+// Always validate the complete logical manifest, including both app roles.
+// In isolated mode the runner leases those two from its signed attempt.
+export function retainedRoles(isolated: boolean, scan?: unknown) {
+  const required = requiredRoles(scan);
+  if (isolated) {
+    required.delete("rl-a");
+    required.delete("rl-b");
+  }
+  return required;
+}
+
 export const optionalRoles = roles.filter((role) => {
   const r = spec(role);
   return "optional" in r && r.optional;

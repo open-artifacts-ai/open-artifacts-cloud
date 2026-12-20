@@ -10,6 +10,8 @@ import type { JobWaitNamespace } from "./job-wait.js";
 export interface ProvapiEnv {
   PLATFORM_DB: D1Database;
   OA_ENV: OaEnv;
+  /** Staging scheduler and provisioning must agree on per-attempt app roles. */
+  REDLINE_SHARED_RUNS?: string;
   /** The scheduler's existing, independently configured staging origin. */
   AUTH_BROKER_ORIGIN?: string;
   /** oa-<p>-provision-install (ProvisionInstall on oa-<p>-provisioner). */
