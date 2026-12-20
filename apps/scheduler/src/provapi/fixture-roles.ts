@@ -31,6 +31,7 @@ import {
   STAGING_CONTENT,
   spec,
   stable,
+  successorProof,
   targetSet,
   VERIFIED,
   validBinding,
@@ -356,7 +357,8 @@ async function prepareOne(
     if (
       !prev ||
       prev.role !== f.role ||
-      prev.topology !== f.topology ||
+      (prev.topology !== f.topology &&
+        !(prev.topology === "dedicated" && f.topology === "shared")) ||
       prev.slug === f.slug ||
       prev.role_state !== "retained" ||
       prev.repair !== "replace" ||
@@ -367,15 +369,18 @@ async function prepareOne(
     // R26 revoke-only rotated the key, proved an admin session, checked the
     // tenant prerequisites and revoked all PATs. Acceptance alone proves none.
     predecessorRow = prev.row_version;
-    const proof = await db
-      .prepare(`SELECT 1 FROM jobs WHERE install_id=?1 AND kind='redline_creds'
+    const proof =
+      f.topology === "shared"
+        ? await db.prepare(successorProof).bind(f.install_id, current).first()
+        : await db
+            .prepare(`SELECT 1 FROM jobs WHERE install_id=?1 AND kind='redline_creds'
       AND actor_key=?2 AND request_id=?3 AND status='done' AND json_extract(args,'$.revoke')=1`)
-      .bind(
-        f.install_id,
-        f.created_by,
-        pendingId(f.install_id, f.generation, current),
-      )
-      .first();
+            .bind(
+              f.install_id,
+              f.created_by,
+              pendingId(f.install_id, f.generation, current),
+            )
+            .first();
     if (!proof) return null;
   }
   const ok = await db
