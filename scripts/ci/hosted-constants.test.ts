@@ -329,6 +329,7 @@ describe("hosted-constants.sh", () => {
         LOADED.length +
           STRIPE_KEYS.length +
           STRIPE_YEARLY_KEYS.length +
+          (env === "staging" ? STRIPE_OFFER_V2_STAGING_KEYS.length : 0) +
           (env === "prod" ? 1 : 0) +
           // staging pins its portal configuration (#2208)
           (env === "staging" ? 1 : 0) +
