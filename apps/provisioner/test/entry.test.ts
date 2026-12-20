@@ -31,6 +31,7 @@ describe("entrypoint", () => {
       "ManageInstall",
       "ProvisionInstall",
       "ProvisionerRpc",
+      "RedlineWakeConfig",
       "SharedSignups",
       "SharingEvidence",
       "TenantConfigService",
@@ -48,7 +49,11 @@ describe("entrypoint", () => {
       "constructor",
       "start",
     ]);
-    for (const c of [entry.TenantConfigService, entry.WorkspaceWakeConfig])
+    for (const c of [
+      entry.TenantConfigService,
+      entry.WorkspaceWakeConfig,
+      entry.RedlineWakeConfig,
+    ])
       expect(Object.getOwnPropertyNames(c.prototype)).toEqual([
         "constructor",
         "fetch",
