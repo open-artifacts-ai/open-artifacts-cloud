@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // M2 exit test, step 8 (staging only): proves a self-serve install's 30-day
-// Solo trial ends and the $1 Solo charge is paid, with a Stripe test clock.
+// Solo trial ends and the $5 Solo charge is paid, with a Stripe test clock.
 // Runs only in CI (.github/workflows/staging-solo-clock.yml); the Stripe key
 // never touches a laptop. The install must be listed in billing's
 // STAGING_TEST_CLOCK_INSTALLS so its customer was made on a clock
