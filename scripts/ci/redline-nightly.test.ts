@@ -279,6 +279,8 @@ describe("redline-nightly.yml", () => {
       { cron: "17 3 * * *" },
       { cron: "2,12,22,32,42,52 * * * *" },
     ]);
+    for (const job of Object.values<{ if: string }>(w.jobs))
+      expect(job.if).toContain("github.ref == 'refs/heads/main'");
     expect(w.permissions).toEqual({});
   });
 
@@ -286,7 +288,9 @@ describe("redline-nightly.yml", () => {
     const j = w.jobs.redline;
     expect(j.uses).toBe("./.github/workflows/redline-staging.yml");
     expect(j.needs).toBe("pick");
-    expect(j.if).toBe("needs.pick.outputs.run == 'true'");
+    expect(j.if).toBe(
+      "github.ref == 'refs/heads/main' && needs.pick.outputs.run == 'true'",
+    );
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal workflow expression
     expect(j.with).toEqual({
       prod_inventory: true,

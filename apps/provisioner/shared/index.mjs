@@ -6,6 +6,7 @@ import app from "@oa/server/src/index.ts";
 import { withTenantEnv } from "@oa/server/src/multitenant/env.ts";
 import shared, * as runtime from "@oa/server/src/multitenant/index.ts";
 import { validInstall } from "@oa/server/src/multitenant/namespace.ts";
+import { SYNC_DO_NAME } from "@oa/server/src/services/directory.ts";
 import { VERSION } from "@oa/server/src/version.gen.ts";
 
 import {
@@ -163,7 +164,29 @@ export class ArtifactRuntime extends tracked(
 export class DirectorySync extends tracked(
   runtime.DirectorySync,
   "DIRECTORY_SYNC",
-) {}
+) {
+  #stops = 0;
+  async stopForLifecycle() {
+    this.#stops++;
+    // Check the local prototype, not a remote stub (which fabricates RPC
+    // methods). Older pins have reset(): it invalidates the run epoch and
+    // drops the token, but schedules an immediate alarm to apply the reset.
+    if (typeof super.stop === "function") return super.stop();
+    await this.ctx.blockConcurrencyWhile(async () => {
+      await super.reset();
+      await this.ctx.storage.deleteAlarm();
+    });
+  }
+  async alarm() {
+    const before = this.#stops;
+    try {
+      await super.alarm();
+    } finally {
+      // The old engine re-arms in finally, even after losing its epoch.
+      if (before !== this.#stops) await this.ctx.storage.deleteAlarm();
+    }
+  }
+}
 export class UserPresence extends tracked(
   runtime.UserPresence,
   "USER_PRESENCE",
@@ -206,7 +229,18 @@ export class SharedTasks extends WorkerEntrypoint {
       ].includes(cron)
     )
       throw new Error("Invalid workspace task");
-    await this.ctx.exports.SharedScheduled({ props }).maintain(cron, now);
+    // Suspend, soft delete and shared-to-dedicated drain all close sockets
+    // under the primary routing fence. Keep the existing scheduler RPC so
+    // mixed versions need no new binding. Never revoke the directory grant.
+    try {
+      if (cron === "oa:close-sockets")
+        await this.env.DIRECTORY_SYNC.getByName(
+          `${props.TENANT.installId}:${SYNC_DO_NAME}`,
+        ).stopForLifecycle();
+    } finally {
+      // A stop failure must still close sockets and write the bus marker.
+      await this.ctx.exports.SharedScheduled({ props }).maintain(cron, now);
+    }
   }
   exportDo(tenant, kind, name) {
     return migrationObject(

@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   target:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -45,6 +46,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node --experimental-strip-types scripts/ci/redline-nightly.ts target --repo "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
   prepare:
+    if: github.ref == 'refs/heads/main'
     needs: target
     permissions:
       contents: read
@@ -56,6 +58,7 @@ jobs:
       t19_full: true
       fixture_action: ${{ github.event.schedule == '2,12,22,32,42,52 * * * *' && 'recovery' || 'prepare' }}
   pick:
+    if: github.ref == 'refs/heads/main'
     needs: [target, prepare]
     runs-on: ubuntu-latest
     permissions:
@@ -96,7 +99,7 @@ jobs:
           retention-days: 7
   cutover:
     needs: pick
-    if: needs.pick.outputs.maintenance == 'true'
+    if: github.ref == 'refs/heads/main' && needs.pick.outputs.maintenance == 'true'
     permissions:
       contents: read
       actions: read
@@ -109,7 +112,7 @@ jobs:
       t19_full: true
   redline:
     needs: pick
-    if: needs.pick.outputs.run == 'true'
+    if: github.ref == 'refs/heads/main' && needs.pick.outputs.run == 'true'
     # A called workflow's jobs can't hold more than this: id-token for the
     # redline job, `actions: read` for its t19 hand-off (the t19 job gets
     # only contents and actions, never id-token).
@@ -135,7 +138,7 @@ jobs:
       REDLINE_STG_PROVISIONER_TOKEN: ${{ secrets.REDLINE_STG_PROVISIONER_TOKEN }}
   report:
     needs: [target, prepare, pick, cutover, redline]
-    if: ${{ always() && (needs.pick.result != 'success' || needs.cutover.result == 'failure' || needs.prepare.outputs.fixture_alert == 'true' || needs.prepare.outputs.fixture_proven_run != '' || (needs.pick.outputs.run == 'true' && needs.redline.outputs.fixture_status != 'pending')) }}
+    if: ${{ github.ref == 'refs/heads/main' && always() && (needs.pick.result != 'success' || needs.cutover.result == 'failure' || needs.prepare.outputs.fixture_alert == 'true' || needs.prepare.outputs.fixture_proven_run != '' || (needs.pick.outputs.run == 'true' && needs.redline.outputs.fixture_status != 'pending')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

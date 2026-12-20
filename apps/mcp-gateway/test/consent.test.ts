@@ -40,7 +40,10 @@ import {
   resetDbs,
 } from "./helpers.js";
 
-const env = makeEnv();
+const env = makeEnv({
+  APP_DOMAIN: "gateway-zone.org",
+  CONTENT_DOMAIN: "gateway-content.org",
+});
 const db = (testEnv as unknown as { GATEWAY_DB: D1Database }).GATEWAY_DB;
 beforeEach(resetDbs);
 
@@ -546,6 +549,73 @@ describe("POST /oauth/authorize: the workspace URL (SSRF guard + OA check)", () 
         typed,
       );
     expect(fake.seen).toEqual([]);
+  });
+
+  it.each([
+    "mcp.open-artifacts.app",
+    "open-artifacts.app",
+    "api.open-artifacts.app",
+    "hq.open-artifacts.app",
+    "open-artifacts.page",
+    "a.b.open-artifacts.page",
+    "HQ.OPEN-ARTIFACTS.APP.",
+    "tenant.open-artifacts-staging.page",
+    "tenant.gateway-zone.org",
+    "gateway-content.org",
+    "tenant.gateway-content.org",
+    new URL(ORIGIN).hostname,
+  ])("blocks %s before DNS and throughout upstream discovery", async (host) => {
+    const c = await openConsent();
+    const url = `https://${host}`;
+    const typed = fakeWorkspace();
+    let resolutions = 0;
+    await expectProblem(
+      await submit(
+        c,
+        { decision: "approve", workspace_url: url },
+        {
+          ...typed.deps,
+          resolve: async () => {
+            resolutions++;
+            return ["8.8.8.8"];
+          },
+        },
+      ),
+      "private",
+      url,
+    );
+    expect(resolutions).toBe(0);
+    for (const opts of [
+      { prm: { resource: url, authorization_servers: [WS_ORIGIN] } },
+      { prm: { resource: WS_ORIGIN, authorization_servers: [WS_ORIGIN, url] } },
+      ...[
+        "authorization_endpoint",
+        "token_endpoint",
+        "registration_endpoint",
+      ].map((key) => ({
+        asMeta: {
+          issuer: WS_ORIGIN,
+          authorization_endpoint: WS_ORIGIN,
+          token_endpoint: WS_ORIGIN,
+          registration_endpoint: WS_ORIGIN,
+          code_challenge_methods_supported: ["S256"],
+          [key]: url,
+        },
+      })),
+    ]) {
+      const fake = fakeWorkspace(opts);
+      await expectProblem(
+        await submit(c, { decision: "approve", workspace_url: WS }, fake.deps),
+        "not_open_artifacts",
+        WS,
+      );
+      expect(
+        fake.seen.every(
+          (hop) =>
+            hop.method === "GET" && new URL(hop.url).origin === WS_ORIGIN,
+        ),
+      ).toBe(true);
+    }
   });
 
   it("Blocked URL: a public name that resolves to a private address (DNS rebinding)", async () => {

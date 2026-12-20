@@ -148,6 +148,7 @@ export async function workspace(
   if (!workspaceId(id)) throw unavailable();
   const row =
     await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
+      i.topology, i.row_version,
       l.serving_mode, l.suspended_at, l.deleted_at
     FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
     JOIN install_lifecycle l ON l.install_id=i.id
@@ -165,30 +166,32 @@ export async function workspace(
         vars: string;
         state: string;
         inputs_hash: string;
+        topology: string;
+        row_version: number;
         serving_mode: string | null;
         suspended_at: number | null;
         deleted_at: number | null;
       }>();
-  if (
-    !row ||
-    (access === "serve" &&
-      (row.state !== "active" ||
-        row.serving_mode !== "serving" ||
-        row.suspended_at !== null ||
-        row.deleted_at !== null))
-  )
-    throw unavailable();
+  if (!row) throw unavailable();
+  const active =
+    row.topology === "shared" &&
+    row.state === "active" &&
+    row.serving_mode === "serving" &&
+    row.suspended_at === null &&
+    row.deleted_at === null;
+  if (access === "serve" && !active) throw unavailable();
   const data = await open(env, ctx, id, row.sealed);
   const v = data.tenant.vars;
+  // Teardown still needs the last authenticated config after a failed login
+  // write. It must never acquire a serving lease from mismatched settings.
+  const serving = active && row.vars === data.settings;
   if (
     row.app_host !== v.APP_HOST ||
     row.content_host !== v.CONTENT_HOST ||
-    // Internal teardown must still work from the last authenticated config
-    // if a previous login job failed between the two writes.
-    (access === "serve" && row.vars !== data.settings)
+    (access === "serve" && !serving)
   )
     throw unavailable();
-  return { data, row };
+  return { data, row, serving };
 }
 
 async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
@@ -198,7 +201,18 @@ async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
   )?.[1];
   if (req.method === "GET" && workspaceId(id)) {
     try {
-      const { data } = await workspace(env, id, access);
+      const { data, row, serving } = await workspace(env, id, access);
+      if (access === "wake") {
+        // refreshShared updates installs in the same batch as the sealed
+        // config, advancing row_version even for two edits in the same ms.
+        // fenceShared also advances it on drain. Include the live gate so
+        // resume and restore invalidate a paused lease immediately.
+        const configVersion = `${row.row_version}:${row.serving_mode}:${serving}`;
+        return Response.json(
+          { ...data.tenant, serving, configVersion },
+          { headers },
+        );
+      }
       return Response.json(data.tenant, { headers });
     } catch {
       /* No errors, identifiers or config in logs or responses. */

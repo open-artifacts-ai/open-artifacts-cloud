@@ -33,7 +33,7 @@ const FULL_BILLING =
   "platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler";
 
 describe("deploy-hosted-platform.yml", () => {
-  it("runs by dispatch only, read-only, one at a time, in the env's Environment", () => {
+  it("runs by dispatch on main, with issue writes confined to deploy, one at a time, in the env's Environment", () => {
     expect(Object.keys(w.on)).toEqual(["workflow_dispatch"]);
     const inputs = w.on.workflow_dispatch.inputs;
     expect(Object.keys(inputs).sort()).toEqual(["env", "tag", "targets"]);
@@ -47,9 +47,11 @@ describe("deploy-hosted-platform.yml", () => {
     expect(w.permissions).toEqual({
       contents: "read",
       actions: "read",
-      issues: "write",
     });
-    expect(job.permissions).toBeUndefined();
+    expect(gateJob.permissions).toBeUndefined();
+    expect(job.permissions).toEqual({ ...w.permissions, issues: "write" });
+    for (const j of [gateJob, job])
+      expect(j.if).toBe("github.ref == 'refs/heads/main'");
     expect(job.environment).toBe(
       "${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}",
     );

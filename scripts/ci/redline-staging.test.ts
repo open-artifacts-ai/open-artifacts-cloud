@@ -717,7 +717,7 @@ describe("redline-staging.yml", () => {
       expect(check("")).toBe(0);
     });
 
-    it("the nightly and the T19 dry run keep the prod probe on", () => {
+    it("only the nightly opts into the prod probe", () => {
       for (const f of ["redline-nightly.yml", "t19-dry-run.yml"]) {
         const c: any = parse(
           readFileSync(join(root, ".github/workflows", f), "utf8"),
@@ -728,7 +728,7 @@ describe("redline-staging.yml", () => {
             !j.with.fixture_action &&
             !j.with.caller_only,
         ) as any;
-        expect(call.with.prod_inventory, f).toBe(true);
+        expect(call.with.prod_inventory, f).toBe(f === "redline-nightly.yml");
       }
     });
   });
@@ -2349,17 +2349,16 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
     const j = dry.jobs.redline;
     expect(j.needs).toBe("idle");
     expect(j.uses).toBe("./.github/workflows/redline-staging.yml");
-    // By name, exactly the callee's declared secrets; never inherit.
+    for (const job of [dry.jobs.idle, j])
+      expect(job.if).toBe("github.ref == 'refs/heads/main'");
+    // Only the staging secrets, never inherit.
     expect(j.secrets).toEqual({
       CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}",
-      REDLINE_PROD_R2_TOKEN: "${{ secrets.REDLINE_PROD_R2_TOKEN }}",
-      REDLINE_PROD_SCRIPTS_TOKEN: "${{ secrets.REDLINE_PROD_SCRIPTS_TOKEN }}",
       REDLINE_STG_PROVISIONER_TOKEN:
         "${{ secrets.REDLINE_STG_PROVISIONER_TOKEN }}",
     });
-    expect(Object.keys(w.on.workflow_call.secrets).sort()).toEqual(
-      Object.keys(j.secrets).sort(),
-    );
+    for (const key of Object.keys(j.secrets))
+      expect(w.on.workflow_call.secrets).toHaveProperty(key);
     // Every secret the callee names is declared, and nothing more.
     const named = [
       ...new Set(
@@ -2380,7 +2379,7 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
       actions: "read",
     });
     expect(j.with).toEqual({
-      prod_inventory: true,
+      prod_inventory: false,
       tag: "${{ inputs.tag }}",
       t19_public_branch: "${{ inputs.public_branch }}",
       t19_public_sha: "${{ inputs.public_sha }}",

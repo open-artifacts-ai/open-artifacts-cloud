@@ -34,10 +34,10 @@ export interface UpstreamServer {
 const trim = (s: string) => s.replace(/\/+$/, "");
 
 /** A public https URL from metadata, or an UpstreamOAuthError. */
-function publicUrl(v: unknown, what: string): string {
+function publicUrl(v: unknown, what: string, opts: GuardOptions): string {
   if (typeof v !== "string") throw new UpstreamOAuthError(`${what} is missing`);
   try {
-    return validatePublicHttpsUrl(v).toString();
+    return validatePublicHttpsUrl(v, opts.platform).toString();
   } catch {
     throw new UpstreamOAuthError(`${what} is not a public https URL`);
   }
@@ -61,7 +61,7 @@ export async function discoverServer(
   issuerUrl: string,
   opts: GuardOptions,
 ): Promise<UpstreamServer> {
-  const iss = validatePublicHttpsUrl(issuerUrl);
+  const iss = validatePublicHttpsUrl(issuerUrl, opts.platform);
   const path = trim(iss.pathname);
   const res = await guardedFetch(
     `${iss.origin}/.well-known/oauth-authorization-server${path}`,
@@ -93,12 +93,13 @@ export async function discoverServer(
     authorizationEndpoint: publicUrl(
       m.authorization_endpoint,
       "authorization_endpoint",
+      opts,
     ),
-    tokenEndpoint: publicUrl(m.token_endpoint, "token_endpoint"),
+    tokenEndpoint: publicUrl(m.token_endpoint, "token_endpoint", opts),
     registrationEndpoint:
       m.registration_endpoint === undefined
         ? null
-        : publicUrl(m.registration_endpoint, "registration_endpoint"),
+        : publicUrl(m.registration_endpoint, "registration_endpoint", opts),
   };
 }
 

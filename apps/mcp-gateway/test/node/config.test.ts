@@ -35,6 +35,7 @@ const APP = {
 
 describe("wrangler.jsonc", () => {
   it("names each env's Worker, its dispatch namespace, GATEWAY_DB and the platform D1", () => {
+    expect(cfg.compatibility_flags).toContain("global_fetch_strictly_public");
     expect(Object.keys(cfg.env).sort()).toEqual(["prod", "staging"]);
     for (const env of ENVS) {
       const e = cfg.env[env];
@@ -42,6 +43,9 @@ describe("wrangler.jsonc", () => {
       const up = env.toUpperCase();
       expect(e.name).toBe(`${p}mcp-gateway`);
       expect(e.main).toBe("src/index.ts");
+      expect(e.compatibility_flags ?? cfg.compatibility_flags).toContain(
+        "global_fetch_strictly_public",
+      );
       expect(e.vars).toEqual({
         OA_ENV: env,
         GATEWAY_ORIGIN: ORIGIN[env],

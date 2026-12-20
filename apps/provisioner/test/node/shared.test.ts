@@ -153,6 +153,81 @@ async function setup() {
 }
 
 describe("shared installs", () => {
+  it("renews wake leases only for serving installs and versions every settings edit", async () => {
+    const { w, active, config, edge, wake, request, manage, control } =
+      await setup();
+    const id = await active("shared-lease");
+    const read = async (serving: boolean) => {
+      const r = await wake.fetch(request(id));
+      expect(r.status).toBe(200);
+      const body = await r.json<{
+        installId: string;
+        serving: boolean;
+        configVersion: string;
+        vars: Record<string, string>;
+      }>();
+      expect(body).toMatchObject({
+        installId: id,
+        serving,
+        configVersion: expect.any(String),
+      });
+      expect((await edge.fetch(request(id))).status).toBe(serving ? 200 : 404);
+      return body;
+    };
+    const initial = await read(true);
+    expect(initial.vars).toEqual(await config(id));
+    expect(await read(true)).toEqual(initial);
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    await refreshShared(w.ctx, id, { ...settings, AUTH_DOMAINS: "other.test" });
+    const edited = await read(true);
+    expect(edited.vars.AUTH_DOMAINS).toBe("other.test");
+    expect(edited.configVersion).not.toBe(initial.configVersion);
+    await refreshShared(w.ctx, id, settings);
+    const restored = await read(true);
+    expect(restored.configVersion).not.toBe(initial.configVersion);
+    await manage(id, "suspend", { reason: "test" });
+    const paused = await read(false);
+    expect(paused.configVersion).not.toBe(restored.configVersion);
+    expect(control.run).toHaveBeenCalledWith(
+      expect.objectContaining({ installId: id }),
+      "oa:close-sockets",
+      expect.any(Number),
+    );
+    await manage(id, "resume");
+    const resumed = await read(true);
+    expect(resumed.configVersion).not.toBe(paused.configVersion);
+    expect(resumed.configVersion).not.toBe(restored.configVersion);
+    control.run.mockClear();
+    await manage(id, "delete");
+    const closed = await read(false);
+    expect(closed.configVersion).not.toBe(resumed.configVersion);
+    expect(control.run).toHaveBeenCalledWith(
+      expect.objectContaining({ installId: id }),
+      "oa:close-sockets",
+      expect.any(Number),
+    );
+    await manage(id, "restore");
+    expect((await read(true)).configVersion).not.toBe(closed.configVersion);
+  });
+
+  it.each([
+    "UPDATE installs SET state='upgrading' WHERE id=?",
+    "UPDATE installs SET vars='{}' WHERE id=?",
+    "UPDATE install_lifecycle SET serving_mode='paused' WHERE install_id=?",
+    "UPDATE install_lifecycle SET suspended_at=1 WHERE install_id=?",
+    "UPDATE install_lifecycle SET deleted_at=1, purge_at=2 WHERE install_id=?",
+  ])("denies a warm lease independently for %s", async (sql) => {
+    const { w, active, wake, request } = await setup();
+    const id = await active("shared-fence");
+    expect(await (await wake.fetch(request(id))).json()).toMatchObject({
+      serving: true,
+    });
+    w.db.prepare(sql).run(id);
+    expect(await (await wake.fetch(request(id))).json()).toMatchObject({
+      serving: false,
+    });
+  });
+
   it("staging fixture expiry drains only the proven workspace and resumes a partial erasure", async () => {
     const { w, active, control, config } = await setup();
     const id = await active("mt-test-drop", {

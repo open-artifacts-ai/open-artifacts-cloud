@@ -4,6 +4,26 @@
 // name), every resolved address public, no redirects, and a timeout budget of
 // at most 10 seconds (Anthropic's egress limit).
 
+import { HOSTED_DOMAINS } from "@oa/provision/names";
+import type { Env } from "./env.js";
+
+// Block both environments, plus configured zones during a domain cutover.
+// Hosted workspaces have a separate, authenticated dispatch path.
+const hostedZones = Object.values(HOSTED_DOMAINS).flatMap(
+  ({ app, content }) => [app, content],
+);
+type Platform = Pick<Env, "GATEWAY_ORIGIN" | "APP_DOMAIN" | "CONTENT_DOMAIN">;
+function platformHost(host: string, platform?: Platform) {
+  const within = (zone: string) => host === zone || host.endsWith(`.${zone}`);
+  if (hostedZones.some(within)) return true;
+  if (!platform) return false;
+  return [
+    new URL(platform.GATEWAY_ORIGIN).hostname,
+    platform.APP_DOMAIN,
+    platform.CONTENT_DOMAIN,
+  ].some((zone) => zone && within(zone.toLowerCase().replace(/\.$/, "")));
+}
+
 export class SsrfError extends Error {
   constructor(
     readonly reason:
@@ -175,7 +195,10 @@ const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
  * access, and returns its normalized origin (https://host, lowercase, no
  * trailing dot). Throws SsrfError on anything that is not a public https host.
  */
-export function validatePublicHttpsUrl(input: string): URL {
+export function validatePublicHttpsUrl(
+  input: string,
+  platform?: Platform,
+): URL {
   if (typeof input !== "string" || input.length > 2048)
     throw new SsrfError("bad_url", "not a URL");
   // Backslashes and control characters parse inconsistently across stacks.
@@ -208,6 +231,7 @@ export function validatePublicHttpsUrl(input: string): URL {
   if (/^[0-9]+$/.test(labels[labels.length - 1]))
     throw new SsrfError("internal_name", "not a public DNS name");
   if (
+    platformHost(host, platform) ||
     INTERNAL_NAMES.has(host) ||
     INTERNAL_SUFFIXES.some((s) => host.endsWith(s))
   )
@@ -217,8 +241,8 @@ export function validatePublicHttpsUrl(input: string): URL {
 }
 
 /** The normalized origin of a valid custom URL ("https://host"). */
-export function customOrigin(input: string): string {
-  return validatePublicHttpsUrl(input).origin;
+export function customOrigin(input: string, platform?: Platform): string {
+  return validatePublicHttpsUrl(input, platform).origin;
 }
 
 // --- DNS ---------------------------------------------------------------------
@@ -323,6 +347,7 @@ export async function assertPublicResolution(
 // --- The guarded fetch -------------------------------------------------------
 
 export interface GuardOptions {
+  platform?: Platform;
   fetcher?: typeof fetch;
   resolve?: Resolver;
   /** Clamped to MAX_TIMEOUT_MS. */
@@ -351,7 +376,7 @@ export async function guardedFetch(
   init: RequestInit,
   opts: GuardOptions = {},
 ): Promise<Response> {
-  const u = validatePublicHttpsUrl(url);
+  const u = validatePublicHttpsUrl(url, opts.platform);
   const fetcher = opts.fetcher ?? fetch;
   const signal = budgetSignal(opts);
   await assertPublicResolution(
@@ -425,7 +450,7 @@ export async function verifyUpstreamResource(
   input: string,
   opts: GuardOptions = {},
 ): Promise<UpstreamResource> {
-  const origin = customOrigin(input);
+  const origin = customOrigin(input, opts.platform);
   // Both metadata paths (and their DNS) share one MAX_TIMEOUT_MS budget.
   const hop: GuardOptions = { ...opts, signal: budgetSignal(opts) };
   let last: SsrfError | null = null;
@@ -465,7 +490,10 @@ export async function verifyUpstreamResource(
     let resourceOrigin: string;
     try {
       // The same rules as the workspace URL: https, public name, no userinfo.
-      resourceOrigin = validatePublicHttpsUrl(meta.resource).origin;
+      resourceOrigin = validatePublicHttpsUrl(
+        meta.resource,
+        opts.platform,
+      ).origin;
     } catch {
       throw new SsrfError(
         "upstream",
@@ -480,7 +508,7 @@ export async function verifyUpstreamResource(
     const valid = servers.filter((s): s is string => {
       if (typeof s !== "string") return false;
       try {
-        validatePublicHttpsUrl(s);
+        validatePublicHttpsUrl(s, opts.platform);
         return true;
       } catch {
         return false;

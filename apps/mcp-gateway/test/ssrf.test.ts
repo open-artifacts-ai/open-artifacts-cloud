@@ -46,6 +46,19 @@ describe("validatePublicHttpsUrl", () => {
     );
   });
 
+  it("blocks a separate gateway origin and matches only whole DNS labels", () => {
+    const platform = { GATEWAY_ORIGIN: "https://gateway.example.com/" };
+    expect(
+      reason(() => customOrigin("https://GATEWAY.example.com./", platform)),
+    ).toBe("internal_name");
+    for (const host of [
+      "notopen-artifacts.app",
+      "open-artifacts.app.example.com",
+      "mygateway.example.com",
+    ])
+      expect(customOrigin(`https://${host}`, platform)).toBe(`https://${host}`);
+  });
+
   it("allows a DNS name that merely starts with 0x (0x.org), and still blocks hex IPv4", () => {
     expect(customOrigin("https://0x.org")).toBe("https://0x.org");
     expect(customOrigin("https://0xproject.example.com")).toBe(

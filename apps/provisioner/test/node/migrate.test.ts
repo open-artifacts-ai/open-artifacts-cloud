@@ -15,7 +15,7 @@ import {
   resetRecallLedger,
   restoreSource,
 } from "../../src/migrate.js";
-import { workspace } from "../../src/tenant-config.js";
+import { WorkspaceWakeConfig, workspace } from "../../src/tenant-config.js";
 import { runCreate } from "../../src/workflow.js";
 import {
   ENV,
@@ -223,6 +223,28 @@ it("refuses legacy KV and directory refresh tokens unless explicitly reset", asy
   );
   expect(w.install(id)?.topology).toBe("shared");
 });
+it("drains shared directory sync before export and refuses a retained dedicated wake", async () => {
+  const { w, id, run, control } = await setup();
+  const wake = new WorkspaceWakeConfig({} as ExecutionContext, w.ctx.env);
+  const read = () =>
+    wake.fetch(new Request(`https://config.internal/workspaces/${id}`));
+  await run("migrate_to_shared");
+  expect(await (await read()).json()).toMatchObject({ serving: true });
+  const drain = vi.fn(async () => {
+    expect(await (await read()).json()).toMatchObject({ serving: false });
+    expect(control.exportSnapshot).not.toHaveBeenCalled();
+  });
+  control.run.mockImplementationOnce(drain);
+  await run("migrate_to_dedicated");
+  expect(drain).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ installId: id }),
+    "oa:close-sockets",
+    expect.any(Number),
+  );
+  expect(control.exportSnapshot).toHaveBeenCalled();
+  expect((await read()).status).toBe(404);
+});
+
 it("rolls back a checksum mismatch and a failed export, then promotes with the sealed identity", async () => {
   const { w, id, run, script, control, hosts } = await setup();
   control.verifySnapshot.mockResolvedValueOnce({

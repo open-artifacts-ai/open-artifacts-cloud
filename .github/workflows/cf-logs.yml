@@ -37,6 +37,7 @@ permissions: {}
 
 jobs:
   logs:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: cf-read
     timeout-minutes: 5
