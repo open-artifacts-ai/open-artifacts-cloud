@@ -2,6 +2,7 @@
 // its options (directFetch, onStep, the broker switch and the Turnstile pair
 // derived like the CLI's), the owner token sweep, the live HOSTS mode a fail
 // step reconciles install_lifecycle.serving_mode to, and the installs row.
+
 import {
   assertOwnResource,
   type Cf,
@@ -19,6 +20,7 @@ import {
   WfpProvisioner,
   type WfpStep,
 } from "@oa/provision";
+import { isolatedVars } from "@oa/provision/shared";
 import {
   compareVersions,
   isReleaseVersion,
@@ -198,10 +200,11 @@ export async function callSystemJob(
     const invoke = async () => {
       if ((await installRow(ctx, installId))?.topology === "shared") {
         const { data } = await workspace(ctx.env, installId, "manage");
-        return controlFor(
-          ctx.env,
-          data.tenant.vars.REDLINE_ATTEMPT !== undefined,
-        ).run(data.tenant, cron, ctx.io.now());
+        return controlFor(ctx.env, isolatedVars(data.tenant.vars)).run(
+          data.tenant,
+          cron,
+          ctx.io.now(),
+        );
       }
       if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
       const script = names(installId, deployEnv(ctx.env.OA_ENV)).script;

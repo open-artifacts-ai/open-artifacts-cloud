@@ -1083,3 +1083,113 @@ it.each([
   expect(forTenant).not.toHaveBeenCalled();
   expect(w.fake.writes()).toHaveLength(0);
 });
+
+it.each([
+  ["rl-busa", "rl-busa", 1],
+  ["rl-busb-g2", "rl-busb", 2],
+  ["rl-agents", "rl-agents", 1],
+  ["t-proof", null, 2],
+] as const)(
+  "checks signed registration and revalidates %s on every wake",
+  async (slug, role, generation) => {
+    const { env, active, w, edge, wake, request } = await setup();
+    const { RedlineWakeConfig, seal } = await import(
+      "../../src/tenant-config.js"
+    );
+    const fixture = new RedlineWakeConfig({} as ExecutionContext, env);
+    const owner = role ? REDLINE_OWNER : FIXTURE_OWNER;
+    const actor = role
+      ? REDLINE_ACTOR
+      : REDLINE_ACTOR + ":test-install:1234:" + "A".repeat(43);
+    const id = await active(slug, { email: owner, tier: "team" });
+    const { data, row } = await workspace(env, id, "manage");
+    const signup = row.inputs_hash;
+    const write = async (overrides: Record<string, string> = {}) => {
+      const sealed = await seal(env, {
+        ...data,
+        tenant: {
+          installId: id,
+          vars: {
+            ...data.tenant.vars,
+            TEST_DOMAIN: "oa-redline-a.fyi",
+            TEST_HOOKS: "1",
+            TEST_HOOK_KEY: "x".repeat(32),
+            FEATURES: "spaces,bus",
+            REDLINE_SIGNUP: signup,
+            REDLINE_GENERATION: String(generation),
+            ...(role ? { REDLINE_ROLE: role } : { REDLINE_VERSION: "0.504.0" }),
+            ...overrides,
+          },
+        },
+      });
+      w.db
+        .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+        .run(sealed, id);
+    };
+    const status = async () => (await edge.fetch(request(id))).status;
+    await write();
+    expect(await status()).toBe(404);
+    w.db.prepare("UPDATE installs SET test_hooks=1 WHERE id=?").run(id);
+    w.db
+      .prepare("UPDATE signups SET test_hooks=1 WHERE signup_id=?")
+      .run(signup);
+    w.db
+      .prepare("UPDATE jobs SET actor_kind='oidc', actor_key=? WHERE id=?")
+      .run(actor, signup);
+    expect(await status()).toBe(404);
+    w.db
+      .prepare(`INSERT INTO staging_fixtures
+ (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,run_id,generation,lease_id,expires_at,created_at,updated_at)
+ VALUES ('staging',?,?,?,?,'create',?,'shared',?,?,?,?, 'active',?,1,1)`)
+      .run(
+        id,
+        signup,
+        slug,
+        actor,
+        role ? "redline" : "interactive",
+        role ? "retained" : "disposable",
+        role,
+        role ? null : "1234",
+        generation,
+        role ? 0 : Date.now() + 60000,
+      );
+    expect(await status()).toBe(200);
+    expect((await wake.fetch(request(id))).status).toBe(404);
+    expect(await (await fixture.fetch(request(id))).json()).toMatchObject({
+      serving: true,
+      installId: id,
+      expiresAt: expect.any(Number),
+    });
+    for (const [key, value] of Object.entries({
+      REDLINE_GENERATION: "3",
+      REDLINE_SIGNUP: "0".repeat(26),
+      REDLINE_ATTEMPT: "1234-1",
+      REDLINE_ROLE: "rl-a",
+      REDLINE_VERSION: "1.2.3",
+      TEST_DOMAIN: "invalid.example",
+    })) {
+      await write({ [key]: value });
+      expect(await status(), key).toBe(404);
+    }
+    await write();
+    w.db.prepare("UPDATE jobs SET actor_kind='admin' WHERE id=?").run(signup);
+    expect(await status()).toBe(404);
+    w.db.prepare("UPDATE jobs SET actor_kind='oidc' WHERE id=?").run(signup);
+    expect(await status()).toBe(200);
+    w.db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .run(id);
+    expect(await status()).toBe(404);
+    w.db
+      .prepare(
+        role
+          ? "UPDATE staging_fixtures SET operator_hold=0,role_state='retiring' WHERE install_id=?"
+          : "UPDATE staging_fixtures SET operator_hold=0,expires_at=1 WHERE install_id=?",
+      )
+      .run(id);
+    expect(await status()).toBe(404);
+    expect(await (await fixture.fetch(request(id))).json()).toMatchObject({
+      serving: false,
+    });
+  },
+);

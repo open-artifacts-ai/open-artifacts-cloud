@@ -70,3 +70,40 @@ export function runSlug(role: RunRole, attempt: string) {
   if (slug.length > 32) throw new Error("red-line attempt exceeds slug limit");
   return slug;
 }
+
+// Retained roles follow the staging Worker. Interactive installs are
+// version-pinned. Neither may borrow an ephemeral attempt's identity.
+export type RetainedRole = Exclude<Role, RunRole>;
+export function isRetainedRole(role: string): role is RetainedRole {
+  return role === "rl-busa" || role === "rl-busb" || role === "rl-agents";
+}
+export function registeredSlug(v: Record<string, string>) {
+  const role = v.REDLINE_ROLE;
+  const slug = v.APP_HOST?.split(".")[0];
+  const generation = Number(v.REDLINE_GENERATION);
+  if (
+    v.REDLINE_ATTEMPT !== undefined ||
+    !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(v.REDLINE_SIGNUP ?? "") ||
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    String(generation) !== v.REDLINE_GENERATION ||
+    !slug ||
+    slug.length > 32 ||
+    v.APP_HOST !== slug + ".open-artifacts-staging.app" ||
+    v.CONTENT_HOST !== slug + ".open-artifacts-staging.page" ||
+    v.TEST_HOOKS !== "1" ||
+    !v.TEST_HOOK_KEY ||
+    v.TEST_HOOK_KEY.length < 32 ||
+    v.SITE_HOSTS ||
+    v.TEST_DOMAIN !== spec("rl-busa").testDomain ||
+    (role === undefined
+      ? !/^t-[a-z0-9-]*[a-z0-9]$/.test(slug) || !v.REDLINE_VERSION
+      : !isRetainedRole(role) ||
+        slugFor(role, generation) !== slug ||
+        !v.FEATURES?.split(",").includes("bus") ||
+        v.REDLINE_VERSION !== undefined ||
+        (spec(role).tier !== "inherit" && v.TIER !== spec(role).tier))
+  )
+    throw new Error("invalid registered fixture");
+  return slug;
+}

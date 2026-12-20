@@ -25,6 +25,7 @@ import type {
 } from "@oa/provision/shared";
 import {
   configOf,
+  isolatedVars,
   lookupTenant,
   SELFTEST_REVOKE_ACTION,
   type TenantConfig,
@@ -37,6 +38,7 @@ import {
   isReleaseVersion,
   REVOKE_MIN_VERSION,
 } from "@oa/provision/versions";
+import { registeredSlug } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   type LoginGateEnv,
   type LoginGateProps,
@@ -45,7 +47,7 @@ import {
 import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
-import { REDLINE_ACTOR } from "./provapi/fixture-expiry.js";
+import { REDLINE_ACTOR, REGISTERED_SHARED } from "./provapi/fixture-expiry.js";
 import {
   ENABLED,
   FIXTURE_ACTOR,
@@ -954,18 +956,36 @@ function isolatedTasks(env: Env) {
 
 // A released attempt must still be able to disconnect and purge. Recheck
 // ownership without granting a serving lease or accepting an ordinary ID.
-async function isolatedTarget(env: Env, id: string) {
+async function isolatedTarget(
+  env: Env,
+  id: string,
+  vars?: TenantConfig["vars"],
+) {
   const target = isolatedTasks(env);
-  if (
-    !workspaceId(id) ||
-    !(await env.PLATFORM_DB.prepare(`SELECT 1 FROM installs i JOIN staging_fixtures f
+  if (!workspaceId(id)) throw new Error("Invalid isolated target");
+  const row =
+    await env.PLATFORM_DB.prepare(`SELECT f.run_id AS attempt, NULL AS signup, f.generation, f.slug FROM installs i JOIN staging_fixtures f
     ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
-    WHERE i.id=? AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
-    AND f.provenance='create' AND f.purpose='run' AND f.created_by=?
+    WHERE i.id=?1 AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
+    AND f.provenance='create' AND f.purpose='run' AND f.created_by=?2
     AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
-    AND i.topology='shared' AND f.topology='shared' AND i.test_hooks=1`)
+    AND i.topology='shared' AND f.topology='shared' AND i.test_hooks=1
+    UNION ALL SELECT NULL, f.signup_id, f.generation, f.slug FROM ${REGISTERED_SHARED} AND i.id=?1`)
       .bind(id, REDLINE_ACTOR)
-      .first())
+      .first<{
+        attempt: string | null;
+        signup: string | null;
+        generation: number;
+        slug: string;
+      }>();
+  if (
+    !row ||
+    (vars &&
+      ((vars.REDLINE_ATTEMPT ?? null) !== row.attempt ||
+        (vars.REDLINE_SIGNUP ?? null) !== row.signup ||
+        (row.signup &&
+          (registeredSlug(vars) !== row.slug ||
+            Number(vars.REDLINE_GENERATION) !== row.generation))))
   )
     throw new Error("Invalid isolated target");
   return target;
@@ -980,7 +1000,7 @@ export class RedlineControl extends WorkerEntrypoint<Env> {
     const closed =
       await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM jobs j JOIN staging_fixtures f
       ON f.install_id=j.install_id AND f.signup_id=j.signup_id
-      WHERE j.id=? AND j.install_id=? AND j.kind='redline_creds' AND j.actor_kind='oidc'
+      WHERE f.purpose='run' AND j.id=? AND j.install_id=? AND j.kind='redline_creds' AND j.actor_kind='oidc'
       AND j.actor_key=f.created_by AND j.status IN ('running','failed') AND j.sealed IS NULL
       AND (f.lease_id='released-'||f.signup_id OR f.expires_at<=? OR f.expiry_started_at IS NOT NULL)`)
         .bind(jobId, id, Date.now())
@@ -994,14 +1014,14 @@ export class RedlineControl extends WorkerEntrypoint<Env> {
   }
   async run(tenant: TenantConfig, cron: string, now: number) {
     if (
-      !tenant.vars.REDLINE_ATTEMPT ||
+      !isolatedVars(tenant.vars) ||
       !["oa:resume", "oa:close-sockets", "oa:directory-disconnect"].includes(
         cron,
       )
     )
       throw new Error("Invalid isolated job");
     const id = tenant.installId;
-    const target = await isolatedTarget(this.env, id);
+    const target = await isolatedTarget(this.env, id, tenant.vars);
     const props = withGates(
       this.ctx.exports as unknown as GateExports,
       id,
@@ -1030,8 +1050,7 @@ function sharedRun(
   cron: string,
   now: number,
 ) {
-  if (tenant.vars.REDLINE_ATTEMPT !== undefined)
-    throw new Error("Invalid ordinary target");
+  if (isolatedVars(tenant.vars)) throw new Error("Invalid ordinary target");
   const id = tenant.installId;
   const props = withGates(gates, id, tenant.vars.APP_HOST, env)?.props;
   return tasks(env).run({ ...props, TENANT: configOf(tenant, id) }, cron, now);

@@ -2,7 +2,11 @@
 // tenant configuration from a request, or use a caller's copy after revoke.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { VERSION } from "@oa/server/src/version.gen.ts";
-import { runSlug, spec } from "../../../scripts/ci/cloud-fixture-manifest.ts";
+import {
+  registeredSlug,
+  runSlug,
+  spec,
+} from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import { SharedApp } from "./index.mjs";
 
 export {
@@ -33,19 +37,23 @@ export class RedlineGateway extends WorkerEntrypoint {
     const v = tenant.vars;
     const run = v?.REDLINE_ATTEMPT;
     const role = v?.REDLINE_ROLE;
-    const slug = runSlug(role, run);
+    const registered = v?.REDLINE_SIGNUP !== undefined;
+    const slug = registered ? registeredSlug(v) : runSlug(role, run);
     if (
       tenant.installId !== id ||
       tenant.serving !== true ||
-      v.REDLINE_VERSION !== VERSION.split("+")[0] ||
+      ((!registered || !role) && v.REDLINE_VERSION !== VERSION.split("+")[0]) ||
+      props.TENANT.vars?.REDLINE_SIGNUP !== v.REDLINE_SIGNUP ||
+      props.TENANT.vars?.REDLINE_GENERATION !== v.REDLINE_GENERATION ||
       v.APP_HOST !== slug + ".open-artifacts-staging.app" ||
       v.CONTENT_HOST !== slug + ".open-artifacts-staging.page" ||
       v.SITE_HOSTS ||
       v.TEST_HOOKS !== "1" ||
       !v.TEST_HOOK_KEY ||
       v.TEST_HOOK_KEY.length < 32 ||
-      v.TEST_DOMAIN !== spec(role).testDomain ||
-      v.TIER !== spec(role).tier ||
+      (!registered &&
+        (v.TEST_DOMAIN !== spec(role).testDomain ||
+          v.TIER !== spec(role).tier)) ||
       props.TENANT.vars?.REDLINE_ATTEMPT !== run ||
       props.TENANT.vars?.REDLINE_ROLE !== role
     )

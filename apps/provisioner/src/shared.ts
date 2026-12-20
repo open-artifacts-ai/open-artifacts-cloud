@@ -25,7 +25,11 @@ import {
   withDefaultVars,
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
-import { type TenantConfig, workspaceId } from "@oa/provision/shared";
+import {
+  isolatedVars,
+  type TenantConfig,
+  workspaceId,
+} from "@oa/provision/shared";
 import { parseTier, TIER_FEATURES } from "@oa/shared";
 import { spec } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
@@ -372,10 +376,10 @@ export async function setSharedMode(
       data.tenant.installId !== id
     )
       throw unavailable();
-    await controlFor(
-      ctx.env,
-      data.tenant.vars.REDLINE_ATTEMPT !== undefined,
-    ).cutSessions(id, true);
+    await controlFor(ctx.env, isolatedVars(data.tenant.vars)).cutSessions(
+      id,
+      true,
+    );
   }
   if (mode !== "serving") {
     // Close the primary-read gate before the eventually consistent KV writes.
@@ -401,7 +405,7 @@ export async function refreshShared(
 ) {
   const { data, row } = await workspace(ctx.env, id, "manage");
   if (row.state !== "active") throw unavailable();
-  if (data.tenant.vars.REDLINE_ATTEMPT !== undefined) throw unavailable();
+  if (isolatedVars(data.tenant.vars)) throw unavailable();
   const identity: Settings = {};
   for (const key of [
     "APP_HOST",
@@ -529,10 +533,7 @@ export async function purgeShared(
   if (!current) throw unavailable();
   if (current.state === "deleted") return true;
   const { data, row } = await workspace(ctx.env, id, "manage");
-  const control = controlFor(
-    ctx.env,
-    data.tenant.vars.REDLINE_ATTEMPT !== undefined,
-  );
+  const control = controlFor(ctx.env, isolatedVars(data.tenant.vars));
   if (expiry) {
     // A shared fixture never enters the migrated, retained-dedicated path.
     if (
