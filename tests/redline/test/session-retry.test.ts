@@ -1,6 +1,6 @@
 import type { Socket } from "node:net";
+import { hookWindowCount } from "@oa/dashboard/e2e/staging/hook-ledger.ts";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { hookWindowCount } from "../../../apps/dashboard/e2e/staging/hook-ledger.ts";
 import { hook } from "../src/http.ts";
 import { setCurrentTest, takeFileNotes } from "../src/notes.ts";
 import { liveBusIo } from "../src/provisioning-live.ts";

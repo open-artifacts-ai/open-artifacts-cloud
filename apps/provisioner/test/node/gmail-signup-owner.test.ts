@@ -7,22 +7,17 @@
 // Needs a public checkout that includes selfserve/google-no-domains (Google
 // sign-in with no AUTH_DOMAINS): the server refuses an empty AUTH_DOMAINS
 // before it.
+import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
-import { makeTestIdentity } from "@oa/auth-core/test-helpers";
+import { fileURLToPath } from "node:url";
 import { HOSTED_DOMAINS, NAMESPACES } from "@oa/provision";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
 import { TEST_PUBKEY } from "../../../../packages/provision/test/fixtures/release.js";
 import { signupVars } from "../../../provisioning/src/routes/create.js";
-import { authConfig } from "../../../server/src/auth/config.js";
-import type { Env as ServerEnv } from "../../../server/src/env.js";
-import { admit } from "../../../server/src/services/identity.js";
 import { runCreate } from "../../src/workflow.js";
 import {
   ENV,
   event,
-  FIX,
   seedCreate,
   stepRunner,
   type World,
@@ -41,27 +36,7 @@ vi.mock(
   }),
 );
 
-// admit never calls these on a sign-in; they only drag in the whole MCP
-// server and its generated version file.
-vi.mock("../../../server/src/mcp/oauth-api.js", () => ({
-  revokeAllGrants: async () => {},
-}));
-vi.mock("../../../server/src/runtime/revoke.js", () => ({
-  revokeUserLive: async () => {},
-}));
-
 const OWNER = "someone.personal@gmail.com";
-const STRANGER = "stranger@gmail.com";
-const identity = (email: string, subject: string) =>
-  makeTestIdentity({
-    email,
-    subject,
-    name: null,
-    // A Gmail account carries no hd; the server must not need one.
-    tenant: null,
-    authTime: null,
-  });
-
 let w: World;
 beforeEach(async () => {
   w = await world();
@@ -113,34 +88,26 @@ describe("Gmail sign-up: the owner can sign in", () => {
     });
     expect(plain.AUTH_DOMAINS ?? "").toBe("");
 
-    // The server's real schema on node:sqlite, the config as uploaded plus
-    // the one secret the platform adds.
-    const sqlite = new DatabaseSync(":memory:");
-    for (const m of FIX.MIGRATION_FILES)
-      sqlite.exec(new TextDecoder().decode(m.bytes));
-    // The install's send_email binding (EMAIL) and the Turnstile secret are
-    // not plain text; stand in for both.
-    const env = {
-      ...plain,
-      EMAIL: { send: async () => {} },
-      TURNSTILE_SECRET: "turnstile-secret",
-      BROKER_SIGNING_KEY: generateKeyPairSync("ed25519")
-        .privateKey.export({ type: "pkcs8", format: "der" })
-        .toString("base64url"),
-      DB: nodeD1(sqlite),
-    } as unknown as ServerEnv;
-    const cfg = authConfig(env);
-    expect(cfg.problems).toEqual([]);
-    expect(cfg.google).not.toBeNull();
-    // Guest email codes, not domain codes.
-    expect(cfg.emailCodes).toBe(true);
-    expect(cfg.domainCodes).toBe(false);
-    expect(cfg.domains).toEqual([]);
-    expect(cfg.domainJoin).toBe("invite");
-
-    const owner = await admit(env, cfg, identity(OWNER, "sub-owner"));
-    expect(owner).toMatchObject({ ok: true, user: { role: "owner" } });
-    const other = await admit(env, cfg, identity(STRANGER, "sub-stranger"));
-    expect(other).toEqual({ ok: false, reason: "no_access" });
+    // Hand the actual upload to an isolated Worker pool. Never load the
+    // server, its Durable Objects, or an SDK shim in this Node process.
+    const cli = fileURLToPath(
+      new URL("vitest.mjs", import.meta.resolve("vitest/package.json")),
+    );
+    execFileSync(
+      process.execPath,
+      [cli, "run", "-c", "vitest.gmail.config.ts"],
+      {
+        stdio: "inherit",
+        timeout: 55_000,
+        cwd: fileURLToPath(new URL("../../", import.meta.url)),
+        env: {
+          ...process.env,
+          GMAIL_FIXTURE: JSON.stringify(plain),
+          GMAIL_KEY: generateKeyPairSync("ed25519")
+            .privateKey.export({ type: "pkcs8", format: "der" })
+            .toString("base64url"),
+        },
+      },
+    );
   });
 });

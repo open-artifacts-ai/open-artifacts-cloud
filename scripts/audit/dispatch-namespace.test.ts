@@ -15,11 +15,13 @@
 //      A namespace receiver is any expression whose text contains DISPATCH
 //      (case-insensitive: DISPATCHER, dispatcher, dispatchNamespace) or a
 //      wrangler `dispatch_namespaces` binding name.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+
+import { cloudFiles } from "../ci/cloud-owned.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const NAMESPACE_APPS = [
@@ -34,45 +36,18 @@ const FETCH_APPS = ["apps/dispatch", "apps/mcp-gateway"];
 const MIGRATION_PATH = "apps/provisioner/src/migration-objects.ts";
 const FETCH_ALLOW = ["packages/provision/src/direct-fetch.ts"];
 
-function walk(dir: string, out: string[] = []): string[] {
-  const abs = join(ROOT, dir);
-  if (!existsSync(abs)) return out;
-  for (const e of readdirSync(abs, { withFileTypes: true })) {
-    if (
-      e.name === "node_modules" ||
-      e.name === "dist" ||
-      e.name.startsWith(".")
-    )
-      continue;
-    const rel = posix.join(dir, e.name);
-    if (e.isDirectory()) walk(rel, out);
-    else out.push(rel);
-  }
-  return out;
-}
-
-/** Non-test source files of every cloud app and package. */
-function sources(): string[] {
-  const roots = [
-    ...readdirSync(join(ROOT, "apps")).map((a) => `apps/${a}/src`),
-    ...readdirSync(join(ROOT, "packages")).map((p) => `packages/${p}/src`),
-  ];
-  return roots
-    .flatMap((r) => walk(r))
-    .filter((f) => /\.(ts|tsx|mts|cts|js|mjs)$/.test(f));
-}
+const files = cloudFiles(ROOT);
+const sources = () =>
+  files.filter((f) =>
+    /^(apps|packages)\/[^/]+\/src\/.*\.(ts|tsx|mts|cts|js|mjs)$/.test(f),
+  );
+const wranglers = () =>
+  files.filter((f) => /^apps\/[^/]+\/wrangler[^/]*\.jsonc$/.test(f));
 
 const strip = (s: string) =>
   s.replace(
     /("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
     (_m, str) => str ?? "",
-  );
-
-const wranglers = () =>
-  readdirSync(join(ROOT, "apps")).flatMap((a) =>
-    readdirSync(join(ROOT, "apps", a))
-      .filter((f) => /^wrangler.*\.jsonc$/.test(f))
-      .map((f) => `apps/${a}/${f}`),
   );
 
 describe("dispatch namespace access (cloud #849 invariant 1)", () => {
@@ -90,18 +65,9 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
   });
 
   it("the literal mcpGateway appears only in apps/mcp-gateway/src", () => {
-    // Install-side reader files that consume ctx.props.mcpGateway from the
-    // dispatch envelope. They read the props the gateway set; they cannot
-    // forge them because only apps/mcp-gateway has the dispatch_namespaces
-    // binding (rule 1) and sets the props on .get() (rule 3).
-    const INSTALL_READERS = new Set([
-      "apps/server/src/auth/broker-transport.ts",
-      "apps/server/src/mcp/gateway-entry.ts",
-    ]);
     const hits = sources().filter(
       (f) =>
         !f.startsWith("apps/mcp-gateway/src/") &&
-        !INSTALL_READERS.has(f) &&
         readFileSync(join(ROOT, f), "utf8").includes("mcpGateway"),
     );
     expect(hits).toEqual([]);

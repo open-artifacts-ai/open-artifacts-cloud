@@ -4,11 +4,11 @@
 // the share target, an existing member of the same domain (on prod, the
 // owner's own canary account).
 import { env } from "cloudflare:workers";
+import { createPat } from "@oa/server/src/auth/pat.ts";
+import { login } from "@oa/server/test/helpers.ts";
+import { callWorker, E } from "@oa/server/test/mcp-helpers.ts";
 import { newId } from "@oa/shared";
 import { describe, expect, it } from "vitest";
-import { createPat } from "../../../server/src/auth/pat.js";
-import { login } from "../../../server/test/helpers.js";
-import { callWorker, E } from "../../../server/test/mcp-helpers.js";
 import { SMOKE_TITLE_PREFIX, smoke } from "../../src/provapi/smoke.js";
 
 const INSTALL = "icanary00001";

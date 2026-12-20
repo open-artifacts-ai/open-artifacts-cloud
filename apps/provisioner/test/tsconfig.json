@@ -11,13 +11,14 @@
       "@cloudflare/vitest-plugin/types"
     ]
   },
-  // build-flags.d.ts: the server sources imported by gmail-signup-owner.test.ts
+  // build-flags.d.ts: the server sources imported by gmail.worker.ts
   // read the __OA_TEST_HOOKS_ALLOWED__ bundler define.
   "include": [
     ".",
     "../src",
     "../vitest.config.ts",
     "../vitest.node.config.ts",
+    "../vitest.gmail.config.ts",
     "../../server/src/build-flags.d.ts"
   ]
 }

@@ -227,6 +227,389 @@ describe("candidate data boundary", () => {
   });
 });
 
+type Rule = HostedContract["routes"][string];
+const disabled = { defaultEnabled: false, tier: "beta" } as const;
+const enabled = { defaultEnabled: true, tier: "ga" } as const;
+const initialDefaults = [
+  "folders.enabled",
+  "comments.ask_cards_v2",
+  "asks.phase2",
+  "library.header_v2",
+  "inbox.search_v2",
+  "docs.suggesting_and_ask_bar",
+  "artifacts.pdf_export",
+  "library.dnd_context_menu",
+];
+
+function exportedFlags(data: HostedContract) {
+  const flags: NonNullable<HostedContract["runtimeFlags"]> = {};
+  for (const table of [data.routes, data.contentRoutes, data.tools])
+    for (const rule of Object.values(table))
+      for (const flag of rule.runtimeFlags ?? []) flags[flag] = disabled;
+  for (const flag of initialDefaults) flags[flag] = enabled;
+  return flags;
+}
+
+// Isolate each precedent so a more permissive bootstrap rule can't mask a failure.
+function contract(overrides: Partial<HostedContract> = {}) {
+  return parseHostedContract(
+    JSON.stringify({
+      ...bootstrap,
+      rateLimits: {},
+      routes: {},
+      contentRoutes: {},
+      tools: {},
+      migrations: {},
+      ...overrides,
+    }),
+  );
+}
+
+describe("authenticated rule additions", () => {
+  const view = { auth: "artifact", action: "view" } as const;
+  const org = { auth: "org", action: "billing.manage" } as const;
+  const user = { auth: "user" } as const;
+  const gated = { interactive: true as const, runtimeFlags: ["preview"] };
+  const flags = { preview: disabled, live: enabled };
+
+  for (const table of ["routes", "contentRoutes", "tools"] as const) {
+    const key = table === "tools" ? "candidate" : "GET /candidate";
+    const prior = table === "tools" ? "prior" : "GET /prior";
+    function addition(
+      existing: Rule,
+      rule: Rule,
+      runtimeFlags?: HostedContract["runtimeFlags"],
+    ) {
+      const base = contract({ [table]: { [prior]: existing }, runtimeFlags });
+      const next = contract({
+        ...base,
+        [table]: { ...base[table], [key]: rule },
+      });
+      return report(base, next).ok;
+    }
+
+    it(`${table} accepts equal or narrower gates before flag export`, () => {
+      for (const [existing, rule] of [
+        [user, user],
+        [user, { ...user, team: true, interactive: true }],
+        [view, { ...view, signedIn: true }],
+        [org, { ...org, offWhen: "usage_off" }],
+        [
+          { ...org, runtimeFlags: ["one"] },
+          { ...org, runtimeFlags: ["two", "one"] },
+        ],
+      ] satisfies [Rule, Rule][])
+        expect(addition(existing, rule), JSON.stringify(rule)).toBe(true);
+    });
+
+    it(`${table} preserves structural gates even behind a disabled flag`, () => {
+      for (const [existing, rule] of [
+        [{ ...user, team: true }, user],
+        [{ ...user, interactive: true }, user],
+        [{ ...view, signedIn: true }, view],
+        [{ ...org, offWhen: "usage_off" }, org],
+        [
+          { ...org, offWhen: "usage_off" },
+          { ...org, offWhen: "other" },
+        ],
+      ] satisfies [Rule, Rule][]) {
+        expect(addition(existing, rule), JSON.stringify(existing)).toBe(false);
+        expect(
+          addition(existing, { ...rule, runtimeFlags: ["preview"] }, flags),
+          JSON.stringify(existing),
+        ).toBe(false);
+      }
+    });
+
+    it(`${table} only relaxes runtime flag coverage for a disabled flag`, () => {
+      const existing = {
+        ...org,
+        interactive: true,
+        runtimeFlags: ["other"],
+      } satisfies Rule;
+      const exported = { ...flags, other: enabled };
+      expect(
+        addition(
+          { ...org, runtimeFlags: ["one", "two"] },
+          { ...org, runtimeFlags: ["two"] },
+        ),
+      ).toBe(false);
+      expect(
+        addition(
+          existing,
+          { ...org, interactive: true, runtimeFlags: ["live"] },
+          exported,
+        ),
+      ).toBe(false);
+      expect(addition(existing, { ...org, ...gated }, exported)).toBe(true);
+    });
+
+    it(`${table} requires review for admins_only disclosure and a clean precedent for stealth`, () => {
+      const disclosure = { ...org, refuse: "admins_only" } as const;
+      expect(addition(org, disclosure)).toBe(false);
+      expect(addition(org, { ...disclosure, ...gated }, flags)).toBe(false);
+      expect(addition(disclosure, { ...org, ...gated }, flags)).toBe(false);
+      expect(addition(org, org)).toBe(true);
+    });
+
+    it(`${table} rejects unsafe auth, unknown scopes and exceptions even behind a disabled flag`, () => {
+      for (const auth of ["public", "signed", "oauth-provider"] as const)
+        expect(addition({ auth }, { auth, ...gated }, flags), auth).toBe(false);
+
+      for (const [existing, rule] of [
+        [org, { ...org, action: "admin.superuser" }],
+        [view, { ...view, action: "export.all" }],
+        [org, { ...view, action: org.action }],
+        [org, user],
+      ] satisfies [Rule, Rule][])
+        expect(
+          addition(existing, { ...rule, ...gated }, flags),
+          JSON.stringify(rule),
+        ).toBe(false);
+
+      for (const exception of [
+        { allowDeleted: true },
+        { planSharing: true },
+        { anon401: true },
+        { guestAction: "view" },
+        { firstThumbnail: true },
+      ] as const) {
+        expect(
+          addition(view, { ...view, ...exception, ...gated }, flags),
+          JSON.stringify(exception),
+        ).toBe(false);
+        expect(addition({ ...view, ...exception }, view)).toBe(false);
+        expect(
+          addition({ ...view, ...exception }, { ...view, ...gated }, flags),
+          JSON.stringify(exception),
+        ).toBe(false);
+      }
+    });
+
+    it(`${table} never auto-approves edits or removals`, () => {
+      const existing = { ...view, ...gated, signedIn: true } satisfies Rule;
+      const base = contract({
+        [table]: { [key]: existing },
+        runtimeFlags: flags,
+      });
+      for (const rule of [
+        { ...view, signedIn: true, runtimeFlags: ["preview"] },
+        { ...view, ...gated },
+        { ...view, interactive: true, signedIn: true },
+        { ...existing, readOnlyToken: true },
+        { ...existing, action: "comments.write" },
+        { ...existing, team: true },
+      ] satisfies Rule[]) {
+        const next = contract({ ...base, [table]: { [key]: rule } });
+        expect(report(base, next).ok, JSON.stringify(rule)).toBe(false);
+      }
+      expect(report(base, contract({ ...base, [table]: {} })).ok).toBe(false);
+    });
+
+    it(`${table} checks token access against the same scope`, () => {
+      const token = { ...view, readOnlyToken: true } as const;
+      expect(addition(token, view)).toBe(true);
+      expect(addition(token, token)).toBe(table !== "tools");
+      expect(addition(view, { ...token, ...gated }, flags)).toBe(false);
+    });
+
+    it(`${table} rejects undeclared flags including inherited names`, () => {
+      for (const flag of ["missing", "toString"])
+        expect(() =>
+          contract({
+            [table]: { [key]: { ...user, runtimeFlags: ["preview", flag] } },
+            runtimeFlags: flags,
+          }),
+        ).toThrow("Unknown runtime flag");
+    });
+  }
+
+  it("does not borrow a scope from another table or another candidate", () => {
+    const base = contract({
+      routes: { "GET /prior": view },
+      runtimeFlags: flags,
+    });
+    const next = contract({
+      ...base,
+      tools: { first: { ...view, ...gated }, second: view },
+    });
+    expect(report(base, next).text).toContain("2 need cloud review");
+  });
+
+  it("limits read-only tokens to GET and HEAD with a matching precedent", () => {
+    const token = { ...view, readOnlyToken: true } as const;
+    const base = contract({
+      routes: { "GET /prior": token },
+      runtimeFlags: flags,
+    });
+    for (const method of [
+      "GET",
+      "HEAD",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "ALL",
+    ]) {
+      const next = contract({
+        ...base,
+        routes: {
+          ...base.routes,
+          [`${method} /new`]: { ...token, ...gated },
+        },
+      });
+      expect(report(base, next).ok, method).toBe(
+        ["GET", "HEAD"].includes(method),
+      );
+    }
+  });
+
+  it("cannot combine a token precedent and a less restricted gate", () => {
+    const token = { ...view, readOnlyToken: true } as const;
+    const routes = {
+      "GET /plain": view,
+      "GET /other": { ...token, action: "edit" },
+      "GET /restricted": { ...token, team: true },
+    } satisfies HostedContract["routes"];
+    const base = contract({ routes, runtimeFlags: flags });
+    for (const candidate of [token, { ...token, ...gated }]) {
+      const next = contract({
+        ...base,
+        routes: { ...routes, "GET /new": candidate },
+      });
+      expect(report(base, next).ok).toBe(false);
+    }
+  });
+
+  it("cannot borrow read-only access from another action behind a disabled flag", () => {
+    const base = contract({
+      routes: {
+        "GET /plain": view,
+        "GET /other": { ...view, action: "edit", readOnlyToken: true },
+      },
+      runtimeFlags: flags,
+    });
+    const next = contract({
+      ...base,
+      routes: {
+        ...base.routes,
+        "GET /new": { ...view, ...gated, readOnlyToken: true },
+      },
+    });
+    expect(report(base, next).ok).toBe(false);
+  });
+});
+
+describe("contract rollout", () => {
+  it("diffs both new tables on first export and accepts existing GA defaults and verified SQL", () => {
+    const next = fresh();
+    next.runtimeFlags = exportedFlags(next);
+    next.provenInvariants = ["routes.authenticated", "billing.usage_off"];
+    for (const [file, marker] of Object.entries(next.migrations))
+      if (marker === "unmarked") next.migrations[file] = "additive-verified";
+    const parsed = parseHostedContract(JSON.stringify(next));
+    const outcome = report(bootstrap, parsed);
+    expect(outcome.ok, outcome.text).toBe(true);
+    expect(outcome.text).toContain("compatible change migrations");
+    expect(parsed.provenInvariants).toEqual([
+      "billing.usage_off",
+      "routes.authenticated",
+    ]);
+    expect(
+      report(
+        parsed,
+        parseHostedContract(
+          JSON.stringify({
+            ...next,
+            provenInvariants: next.provenInvariants.reverse(),
+          }),
+        ),
+      ).text,
+    ).toContain("0 changes");
+  });
+
+  it("limits default-on flags to the initial export and reviews every change or removal", () => {
+    const first = contract({ runtimeFlags: { preview: disabled } });
+    const extra = contract({
+      runtimeFlags: { preview: disabled, new: disabled },
+    });
+    expect(report(contract(), first).text).toContain(
+      "compatible add runtimeFlags preview",
+    );
+    expect(report(first, extra).ok).toBe(true);
+    expect(report(extra, first).ok).toBe(false);
+    expect(report(first, contract()).ok).toBe(false);
+    const on = contract({ runtimeFlags: { preview: enabled } });
+    expect(report(contract(), on).ok).toBe(false);
+    for (const name of [...initialDefaults, "unrecognized"]) {
+      const ga = contract({ runtimeFlags: { [name]: enabled } });
+      expect(report(contract({ runtimeFlags: {} }), ga).ok, name).toBe(false);
+    }
+    const flipped = contract({
+      runtimeFlags: { preview: { ...disabled, defaultEnabled: true } },
+    });
+    expect(report(first, flipped).ok).toBe(false);
+    expect(report(flipped, first).ok).toBe(false);
+    expect(report(flipped, on).ok).toBe(false);
+  });
+
+  it("accepts new proofs and reviews losses, including omission of the table", () => {
+    const one = contract({ provenInvariants: ["routes.authenticated"] });
+    const two = contract({
+      provenInvariants: ["routes.authenticated", "billing.usage_off"],
+    });
+    expect(report(contract(), one).text).toContain(
+      "compatible add provenInvariants routes.authenticated",
+    );
+    expect(report(one, two).ok).toBe(true);
+    expect(report(two, one).ok).toBe(false);
+    expect(report(one, contract()).ok).toBe(false);
+  });
+
+  it("requires strict flag metadata and unique, bounded, dotted proof IDs", () => {
+    for (const value of [
+      { tier: "beta" },
+      { ...enabled, tier: "preview" },
+      { ...enabled, defaultEnabled: "false" },
+      { ...enabled, extra: true },
+    ])
+      expect(() =>
+        parseHostedContract(
+          JSON.stringify({ ...contract(), runtimeFlags: { preview: value } }),
+        ),
+      ).toThrow();
+    for (const ids of [
+      [],
+      ["one"],
+      ["a.B"],
+      ["a..b"],
+      ["a.b", "a.b"],
+      [`a.${"b".repeat(127)}`],
+    ])
+      expect(() => contract({ provenInvariants: ids })).toThrow();
+  });
+
+  it("only accepts additive SQL additions and upgrades from unmarked", () => {
+    const markers = [
+      "unmarked",
+      "non-additive",
+      "additive-reviewed",
+      "additive-verified",
+    ] as const;
+    const sql = (marker: (typeof markers)[number]) =>
+      contract({ migrations: { "1000_new.sql": marker } });
+    for (const to of markers) {
+      const additive = to === "additive-verified" || to === "additive-reviewed";
+      expect(report(contract(), sql(to)).ok, to).toBe(additive);
+      expect(report(sql(to), contract()).ok, to).toBe(false);
+      for (const from of markers)
+        expect(report(sql(from), sql(to)).ok, `${from} -> ${to}`).toBe(
+          from === to || (from === "unmarked" && additive),
+        );
+    }
+  });
+});
+
 describe("semantic compatibility", () => {
   it("ignores map order and the order of every set", () => {
     const c = fresh();
@@ -254,252 +637,44 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next).ok).toBe(true);
   });
 
-  it("accepts only the reviewed interactive agent profile GET and its exact gate", () => {
-    const route = "GET /api/v1/artifacts/:id/agent-profile";
-    const view = { auth: "artifact", action: "view" } as const;
-    const rule = {
-      ...view,
-      interactive: true,
-      runtimeFlags: ["artifacts.viewer_presence"],
-    } satisfies HostedContract["routes"][string];
-    const next = fresh();
-    next.routes[route] = rule;
-    expect(report(bootstrap, next).ok).toBe(true);
-    expect(report(next, bootstrap).ok).toBe(false);
-
-    for (const other of [
-      view, // Even though plain view is already a known scoped gate.
-      { ...view, interactive: true },
-      { ...view, runtimeFlags: rule.runtimeFlags },
-      { ...rule, runtimeFlags: ["artifacts.agent_actions"] },
-      { ...rule, action: "publish" },
-      { ...rule, guestAction: "view" },
-      { ...rule, readOnlyToken: true },
-      { auth: "public" },
-    ] satisfies HostedContract["routes"][string][]) {
-      const changed = fresh();
-      changed.routes[route] = other;
-      expect(report(bootstrap, changed).ok, JSON.stringify(other)).toBe(false);
-      expect(report(next, changed).ok).toBe(false);
-    }
-
-    for (const key of [route.replace("GET", "POST"), `${route}s`]) {
-      const other = fresh();
-      other.routes[key] = rule;
-      expect(report(bootstrap, other).ok, key).toBe(false);
-    }
-  });
-
-  it("accepts only the reviewed interactive bus agent profile GET and its exact gate", () => {
-    const route = "GET /api/v1/bus/agent-profile";
-    const connect = { auth: "org", action: "mcp.connect" } as const;
-    const rule = {
-      ...connect,
-      interactive: true,
-      runtimeFlags: ["agents.consolidated_view"],
-    } satisfies HostedContract["routes"][string];
-    const next = fresh();
-    next.routes[route] = rule;
-    expect(report(bootstrap, next).ok).toBe(true);
-    expect(report(next, bootstrap).ok).toBe(false);
-
-    for (const other of [
-      connect, // Even though plain mcp.connect is already a known scoped gate.
-      { ...connect, interactive: true },
-      // Unfixed v0.536.0 export omitted INTERACTIVE_ROUTES; must still require review.
-      { ...connect, runtimeFlags: rule.runtimeFlags },
-      { ...rule, runtimeFlags: ["artifacts.viewer_presence"] },
-      { ...rule, action: "github.read" },
-      { ...rule, readOnlyToken: true },
-      { auth: "public" },
-    ] satisfies HostedContract["routes"][string][]) {
-      const changed = fresh();
-      changed.routes[route] = other;
-      expect(report(bootstrap, changed).ok, JSON.stringify(other)).toBe(false);
-      expect(report(next, changed).ok).toBe(false);
-    }
-
-    for (const key of [route.replace("GET", "POST"), `${route}s`]) {
-      const other = fresh();
-      other.routes[key] = rule;
-      expect(report(bootstrap, other).ok, key).toBe(false);
-    }
-  });
-
-  it("accepts only the reviewed v0.544.0 hosted AI and AI-credit routes with their exact gates", () => {
-    const cases = [
-      [
-        "GET /api/v1/billing/ai-credits",
-        {
-          auth: "org",
-          action: "billing.manage",
-          interactive: true,
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "org", action: "billing.manage" },
-          { auth: "org", action: "billing.manage", interactive: true },
-          {
-            auth: "org",
-            action: "billing.manage",
-            runtimeFlags: ["agents.hosted_ai"],
-          },
-          {
-            auth: "org",
-            action: "billing.manage",
-            interactive: true,
-            runtimeFlags: ["docs.enabled"],
-          },
-          {
-            auth: "org",
-            action: "billing.manage",
-            interactive: true,
-            runtimeFlags: ["agents.hosted_ai"],
-            readOnlyToken: true,
-          },
-        ],
-      ],
-      [
-        "POST /api/v1/billing/ai-credits/checkout",
-        {
-          auth: "org",
-          action: "billing.manage",
-          interactive: true,
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "org", action: "billing.manage" },
-          {
-            auth: "org",
-            action: "billing.manage",
-            runtimeFlags: ["agents.hosted_ai"],
-          },
-          { auth: "org", action: "billing.manage", interactive: true },
-        ],
-      ],
-      [
-        "POST /api/v1/billing/ai-credits/sync",
-        {
-          auth: "org",
-          action: "billing.manage",
-          interactive: true,
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "org", action: "billing.manage" },
-          {
-            auth: "org",
-            action: "billing.manage",
-            runtimeFlags: ["agents.hosted_ai"],
-          },
-        ],
-      ],
-      [
-        "PATCH /api/v1/billing/ai-credits/auto-reload",
-        {
-          auth: "org",
-          action: "billing.manage",
-          interactive: true,
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "org", action: "billing.manage" },
-          {
-            auth: "org",
-            action: "billing.manage",
-            runtimeFlags: ["agents.hosted_ai"],
-          },
-        ],
-      ],
-      [
-        "POST /api/v1/ai/draft",
-        {
-          auth: "org",
-          action: "artifact.create",
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "org", action: "artifact.create" },
-          {
-            auth: "org",
-            action: "artifact.create",
-            runtimeFlags: ["docs.enabled"],
-          },
-          {
-            auth: "org",
-            action: "artifact.create",
-            runtimeFlags: ["agents.hosted_ai"],
-            readOnlyToken: true,
-          },
-          { auth: "public" },
-        ],
-      ],
-      [
-        "POST /api/v1/artifacts/:id/ai/ask",
-        {
-          auth: "artifact",
-          action: "comments.write",
-          signedIn: true,
-          runtimeFlags: ["agents.hosted_ai"],
-        },
-        [
-          { auth: "artifact", action: "comments.write", signedIn: true },
-          {
-            auth: "artifact",
-            action: "comments.write",
-            runtimeFlags: ["agents.hosted_ai"],
-          },
-          {
-            auth: "artifact",
-            action: "comments.write",
-            signedIn: true,
-            runtimeFlags: ["docs.enabled"],
-          },
-          {
-            auth: "artifact",
-            action: "comments.write",
-            signedIn: true,
-            runtimeFlags: ["agents.hosted_ai"],
-            readOnlyToken: true,
-          },
-        ],
-      ],
-    ] as const satisfies readonly [
-      string,
-      HostedContract["routes"][string],
-      readonly HostedContract["routes"][string][],
-    ][];
-
-    for (const [route, rule, rejected] of cases) {
-      const next = fresh();
-      next.routes[route] = rule;
-      expect(report(bootstrap, next).ok, route).toBe(true);
-      expect(report(next, bootstrap).ok, route).toBe(false);
-
-      for (const other of rejected) {
-        const changed = fresh();
-        changed.routes[route] = other;
-        expect(
-          report(bootstrap, changed).ok,
-          `${route}: ${JSON.stringify(other)}`,
-        ).toBe(false);
-        expect(report(next, changed).ok, route).toBe(false);
-      }
-
-      const typo = `${route}/extra`;
-      const other = fresh();
-      other.routes[typo] = rule;
-      expect(report(bootstrap, other).ok, typo).toBe(false);
-    }
-  });
-
+  const billing = {
+    auth: "org",
+    action: "billing.manage",
+    interactive: true,
+    runtimeFlags: ["agents.hosted_ai"],
+  } satisfies Rule;
   const connector = {
     auth: "org",
     action: "mcp.connect",
     interactive: true,
     runtimeFlags: ["ai.connectors"],
-  } satisfies HostedContract["routes"][string];
-  const reviewedRoutes: HostedContract["routes"] = {
+  } satisfies Rule;
+  const historicalRoutes: HostedContract["routes"] = {
+    "GET /api/v1/artifacts/:id/agent-profile": {
+      auth: "artifact",
+      action: "view",
+      interactive: true,
+      runtimeFlags: ["artifacts.viewer_presence"],
+    },
+    "GET /api/v1/bus/agent-profile": {
+      ...connector,
+      runtimeFlags: ["agents.consolidated_view"],
+    },
+    "GET /api/v1/billing/ai-credits": billing,
+    "POST /api/v1/billing/ai-credits/checkout": billing,
+    "POST /api/v1/billing/ai-credits/sync": billing,
+    "PATCH /api/v1/billing/ai-credits/auto-reload": billing,
+    "POST /api/v1/ai/draft": {
+      auth: "org",
+      action: "artifact.create",
+      runtimeFlags: ["agents.hosted_ai"],
+    },
+    "POST /api/v1/artifacts/:id/ai/ask": {
+      auth: "artifact",
+      action: "comments.write",
+      signedIn: true,
+      runtimeFlags: ["agents.hosted_ai"],
+    },
     "DELETE /api/v1/ai/connectors/:id": connector,
     "GET /api/v1/ai/connectors": connector,
     "GET /api/v1/ai/connectors/oauth/callback": connector,
@@ -517,51 +692,24 @@ describe("semantic compatibility", () => {
     },
   };
 
-  for (const [route, rule] of Object.entries(reviewedRoutes)) {
-    it(`requires the exact reviewed gate for ${route}`, () => {
-      const next = fresh();
-      next.routes[route] = rule;
-      expect(report(bootstrap, next).ok).toBe(true);
-      expect(report(next, bootstrap).ok).toBe(false);
-
-      const moved = fresh();
-      moved.routes[`${route}/extra`] = rule;
-      expect(report(bootstrap, moved).ok).toBe(false);
-
-      const unflagged = { ...rule };
-      delete unflagged.runtimeFlags;
-      const noSession = { ...rule };
-      delete noSession.interactive;
-      if (noSession.auth === "artifact") delete noSession.signedIn;
-      const rejected: HostedContract["routes"][string][] = [
-        unflagged,
-        noSession,
-        { ...rule, runtimeFlags: ["docs.enabled"] },
-        { ...rule, readOnlyToken: true },
-        Object.assign({}, rule, { action: "artifact.create" }),
-        Object.assign({}, rule, {
-          auth: rule.auth === "org" ? "artifact" : "org",
-        }),
-        rule.auth === "org"
-          ? Object.assign({}, rule, { signedIn: true })
-          : { ...rule, interactive: true },
-        rule.auth === "org"
-          ? { auth: "org", action: "mcp.connect" }
-          : { auth: "artifact", action: "view" },
-      ];
-      for (const other of rejected) {
-        const changed = fresh();
-        changed.routes[route] = other;
-        const label = JSON.stringify(changed.routes[route]);
-        expect(report(bootstrap, changed).ok, label).toBe(false);
-        expect(report(next, changed).ok, label).toBe(false);
-      }
-    });
-  }
-
-  it("allows the reviewed routes with an unbound v7 AssistantAgent only", () => {
+  it("accepts all 18 historical additions with and without a flag export", () => {
+    expect(bootstrap).toStrictEqual(JSON.parse(raw.toString()));
     const next = fresh();
-    Object.assign(next.routes, reviewedRoutes);
+    Object.assign(next.routes, historicalRoutes);
+    const legacy = report(bootstrap, parseHostedContract(JSON.stringify(next)));
+    expect(legacy.ok, legacy.text).toBe(true);
+    expect(legacy.text).toContain("18 changes");
+    next.runtimeFlags = exportedFlags(next);
+    const exported = report(
+      bootstrap,
+      parseHostedContract(JSON.stringify(next)),
+    );
+    expect(exported.ok, exported.text).toBe(true);
+  });
+
+  it("allows historical routes with an unbound v7 AssistantAgent only", () => {
+    const next = fresh();
+    Object.assign(next.routes, historicalRoutes);
     next.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
     expect(report(bootstrap, next).ok).toBe(true);
     next.bindings.ASSISTANT_AGENT = {
@@ -582,7 +730,9 @@ describe("semantic compatibility", () => {
     expect(report(next, bootstrap).ok).toBe(false);
     const changed = structuredClone(next);
     changed.migrations[file] = "additive-reviewed";
-    expect(report(next, changed).ok).toBe(false);
+    expect(report(next, changed).ok).toBe(true);
+    changed.migrations[file] = "non-additive";
+    expect(report(bootstrap, changed).ok).toBe(false);
     next.migrations["0119_other.sql"] = "unmarked";
     expect(report(bootstrap, next).ok).toBe(false);
   });
@@ -600,9 +750,6 @@ describe("semantic compatibility", () => {
       },
       (c) => {
         c.hookRefusals.pop();
-      },
-      (c) => {
-        c.routes["POST /new"] = { auth: "user", interactive: true };
       },
       (c) => {
         c.routes["POST /new"] = { auth: "public" };

@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#real-auth-core": "@oa/auth-core"
+  },
   "engines": {
     "node": ">=22"
   },

@@ -24,14 +24,14 @@
 // TODO(public #3200): once PUBLIC_PIN is at or past the release with #3200,
 // drop the pre-#3200 branch (ledgerWaits, HOOK_GAP_MS, `sleep`) and import
 // the new names directly.
-import * as ledger from "../../../apps/dashboard/e2e/staging/hook-ledger.ts";
+import * as ledger from "@oa/dashboard/e2e/staging/hook-ledger.ts";
 
 export {
   HOOK_WINDOW_MS,
   HookBudgetError,
   hookLedgerDir,
   hookWindowCount,
-} from "../../../apps/dashboard/e2e/staging/hook-ledger.ts";
+} from "@oa/dashboard/e2e/staging/hook-ledger.ts";
 
 /** Claim options of either ledger; only the pre-#3200 one reads `sleep` and `deadline`. */
 export interface ClaimOpts {
