@@ -1,6 +1,6 @@
 import { STAGING_TEST_DOMAIN } from "@oa/provision/names";
 import {
-  type CreateInstallSchema,
+  CreateInstallSchema,
   type CreatePrincipal,
   canonicalJson,
   checkCreateFields,
@@ -12,7 +12,17 @@ import {
   type Tier,
 } from "@oa/provisioning-contract";
 import type { z } from "zod";
-import { slugFor } from "../../../scheduler/src/provapi/fixture-registry.js";
+import {
+  type RunRole,
+  runSlug,
+  spec,
+} from "../../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_OWNER } from "../../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  ENABLED,
+  slugFor,
+  VERIFIED,
+} from "../../../scheduler/src/provapi/fixture-registry.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import {
@@ -29,10 +39,12 @@ import { signedUp } from "../services/analytics.js";
 import { chargeSelfServeCreate } from "../services/counters.js";
 import {
   accept,
+  guard,
   type Replacement,
   registerFixture,
   registerReplacement,
   replay,
+  signedAttempt,
   writeOf,
 } from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
@@ -183,13 +195,53 @@ async function selfServePolicy(
   return { hd: p.hd ?? null, email: p.email, inviteCode, admittedByInvite };
 }
 
-export async function createInstall(
+export function createInstall(a: HandlerArgs, replacement?: Replacement) {
+  return admitInstall(a, replacement);
+}
+
+// Only the private fixture endpoint can choose the isolated topology.
+// Reconstruct every R4 field from the signed attempt and the role manifest.
+export function createRunWorkspace(
+  a: Pick<HandlerArgs, "env" | "ctx" | "surface" | "principal">,
+  role: RunRole,
+  target: string,
+) {
+  const attempt = signedAttempt(a.principal);
+  if (
+    !attempt ||
+    a.env.OA_ENV !== "staging" ||
+    a.env.REDLINE_SHARED_RUNS !== "1" ||
+    !a.env.SHARED_SIGNUPS
+  )
+    throw new ApiError("forbidden");
+  const slug = runSlug(role, attempt);
+  const policy = spec(role);
+  const body = CreateInstallSchema.parse({
+    requestId: "fixture-" + slug,
+    slug,
+    ownerEmail: REDLINE_OWNER,
+    tier: policy.tier,
+    auth: { providers: ["google", "email"], domains: [policy.tenant] },
+    testHooks: true,
+    version: target,
+  });
+  return admitInstall(
+    { ...a, route: "R4", reach: "own", input: { body } },
+    undefined,
+    target,
+  );
+}
+
+async function admitInstall(
   a: HandlerArgs,
   replacement?: Replacement,
+  runTarget?: string,
 ): Promise<RouteResult> {
   const { env } = a;
   const p = factsOf(a.principal);
   const body = a.input.body as Body;
+  if (!runTarget && /^rl-n-[ab]-[0-9]+-[0-9]+$/.test(body.slug))
+    throw new ApiError("slug_reserved");
   if (replacement) {
     if (
       env.OA_ENV !== "staging" ||
@@ -258,23 +310,25 @@ export async function createInstall(
   // Pin the topology alongside the admission. A retry or a flag change
   // must never turn an existing signup into a different kind of install.
   const shared =
-    (env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
-    !testHooks &&
-    !body.version &&
-    p.kind !== "oidc" &&
-    (env.SHARED_NEW_SIGNUPS === "1" ||
-      (env.SHARED_NEW_SIGNUPS === "admin" &&
-        (p.kind === "admin" || p.kind === "token")));
+    !!runTarget ||
+    ((env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
+      !testHooks &&
+      !body.version &&
+      p.kind !== "oidc" &&
+      (env.SHARED_NEW_SIGNUPS === "1" ||
+        (env.SHARED_NEW_SIGNUPS === "admin" &&
+          (p.kind === "admin" || p.kind === "token"))));
   if (!shared && env.SHARED_ONLY === "1")
     throw new ApiError("invalid_state", "Dedicated hosting is disabled");
   if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
-  const version = shared
-    ? null
-    : await resolveRelease(
-        env,
-        body.version,
-        testHooks ? "redline" : "release",
-      );
+  const version =
+    shared && !runTarget
+      ? null
+      : await resolveRelease(
+          env,
+          body.version,
+          testHooks ? "redline" : "release",
+        );
   const held = await slugState(env, body.slug, ss ? (p.sub as string) : null);
   // "cooling" is a purged address inside its 30 days (cloud #108); the
   // code stays slug_taken (the contract is public) and the message says why.
@@ -373,6 +427,18 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
   ];
   return accept(w, {
+    ...(runTarget
+      ? {
+          before: [
+            guard(
+              env,
+              `SELECT 1 FROM staging_fixture_sets
+       WHERE target=?1 AND ${VERIFIED} AND ${ENABLED}`,
+              runTarget,
+            ),
+          ],
+        }
+      : {}),
     job: {
       kind: "create",
       installId,

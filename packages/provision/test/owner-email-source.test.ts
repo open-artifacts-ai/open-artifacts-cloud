@@ -72,6 +72,8 @@ const ALLOWED: Record<string, RegExp[]> = {
   "apps/scheduler/src/trial-reminder.ts": [
     /^\s*"SELECT i\.id AS id, i\.app_host AS app_host, i\.owner_email AS owner_email FROM installs i";$/,
   ],
+  // Only test the server-selected owner for equality in the lease CAS.
+  "apps/scheduler/src/provapi/fixture-set.ts": [/^ {4}AND i\.owner_email=\?6$/],
   // Staging expiry only matches the reserved nonempty test address in SQL.
   // A purged owner can never match. Neither address leaves D1.
   "apps/scheduler/src/provapi/fixture-expiry.ts": [

@@ -180,90 +180,107 @@ it("reserves one equivalent replacement in the create batch and resumes a lost s
     "retiring",
   ]);
 });
-it("restores only a stranded #1954 suspension after its test lease and any holds end", async () => {
-  const { a } = await seed();
-  await mark(REHEARSED);
-  const role = "rl-busb";
-  const vars = {
-    TIER: "team",
-    TEST_DOMAIN: spec(role).testDomain,
-    AUTH_PROVIDERS: "email",
-  };
-  const bus = await seedInstall({
-    slug: role,
-    testHooks: true,
-    vars,
-    lifecycle: { suspended_at: 10, suspend_reason: BUS_TEST_SUSPENSION },
-  });
-  await host(bus.id, bus.slug);
-  const create = await seedJob(bus.id, { status: "done" });
-  await db
-    .prepare("UPDATE jobs SET signup_id=id WHERE id=?")
-    .bind(create)
-    .run();
-  await insert("signups", {
-    signup_id: create,
-    job_id: create,
-    install_id: bus.id,
-    source: "admin",
-    slug: role,
-    vars: JSON.stringify(vars),
-    status: "ready",
-    test_hooks: 1,
-    topology: "dedicated",
-    created_at: 1,
-    updated_at: 1,
-  });
-  const suspend = await seedJob(bus.id, {
-    kind: "suspend",
-    status: "done",
-    actor_key: principal.actorKey,
-    actor_kind: "admin",
-    request_id: "rl1234-1-busb-suspend",
-    args: JSON.stringify({ reason: BUS_TEST_SUSPENSION }),
-    created_at: 9,
-    updated_at: 11,
-  });
-  const resumes = async () => {
-    await fixtureRoute(a, body);
-    return (
-      await db.prepare("SELECT request_id FROM jobs WHERE kind='resume'").all()
-    ).results;
-  };
-  expect(await resumes()).toEqual([]);
-  await db
-    .prepare("UPDATE jobs SET actor_kind='oidc' WHERE id=?")
-    .bind(suspend)
-    .run();
-  await db
-    .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
-    .bind(bus.id)
-    .run();
-  expect(await resumes()).toEqual([]);
-  await db
-    .prepare("UPDATE staging_fixtures SET operator_hold=0 WHERE install_id=?")
-    .bind(bus.id)
-    .run();
-  await insert("staging_fixture_leases", {
-    lease_id: "held",
-    install_id: bus.id,
-    generation: 1,
-    run_id: "1234",
-    purpose: "nightly",
-    created_at: 1,
-    expires_at: Date.now() + 60_000,
-  });
-  expect(await resumes()).toEqual([]);
-  await db
-    .prepare(
-      "UPDATE staging_fixture_leases SET released_at=12 WHERE lease_id='held'",
-    )
-    .run();
-  expect(await resumes()).toEqual([
-    { request_id: "fixture-resume-" + suspend },
-  ]);
-  expect(await resumes()).toHaveLength(1);
-});
+it.each([false, true])(
+  "restores only a stranded #1954 suspension after its test lease and any holds end (isolated %s)",
+  async (isolated) => {
+    const { caller, start } = await runEnvironment();
+    const a = isolated
+      ? caller
+      : { ...caller, env: { ...caller.env, REDLINE_SHARED_RUNS: "0" } };
+    if (isolated)
+      await insert("staging_fixture_coverage", {
+        tag: target,
+        suite: "nightly",
+        state: "passed",
+        revision: 7,
+        run_id: "123-1",
+        updated_at: 1,
+      });
+    const role = "rl-busb";
+    const vars = {
+      TIER: "team",
+      TEST_DOMAIN: spec(role).testDomain,
+      AUTH_PROVIDERS: "email",
+    };
+    const bus = await seedInstall({
+      slug: role,
+      testHooks: true,
+      vars,
+      lifecycle: { suspended_at: 10, suspend_reason: BUS_TEST_SUSPENSION },
+    });
+    await host(bus.id, bus.slug);
+    const create = await seedJob(bus.id, { status: "done" });
+    await db
+      .prepare("UPDATE jobs SET signup_id=id WHERE id=?")
+      .bind(create)
+      .run();
+    await insert("signups", {
+      signup_id: create,
+      job_id: create,
+      install_id: bus.id,
+      source: "admin",
+      slug: role,
+      vars: JSON.stringify(vars),
+      status: "ready",
+      test_hooks: 1,
+      topology: "dedicated",
+      created_at: 1,
+      updated_at: 1,
+    });
+    const suspend = await seedJob(bus.id, {
+      kind: "suspend",
+      status: "done",
+      actor_key: a.principal.actorKey,
+      actor_kind: "admin",
+      request_id: "rl1234-1-busb-suspend",
+      args: JSON.stringify({ reason: BUS_TEST_SUSPENSION }),
+      created_at: 9,
+      updated_at: 11,
+    });
+    const resumes = async () => {
+      await fixtureRoute(a, body);
+      return (
+        await db
+          .prepare("SELECT request_id FROM jobs WHERE kind='resume'")
+          .all()
+      ).results;
+    };
+    expect(await resumes()).toEqual([]);
+    await db
+      .prepare("UPDATE jobs SET actor_kind='oidc' WHERE id=?")
+      .bind(suspend)
+      .run();
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .bind(bus.id)
+      .run();
+    expect(await resumes()).toEqual([]);
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=0 WHERE install_id=?")
+      .bind(bus.id)
+      .run();
+    await insert("staging_fixture_leases", {
+      lease_id: "held",
+      install_id: bus.id,
+      generation: 1,
+      run_id: "1234",
+      purpose: "nightly",
+      created_at: 1,
+      expires_at: Date.now() + 60_000,
+    });
+    expect(await resumes()).toEqual([]);
+    await db
+      .prepare(
+        "UPDATE staging_fixture_leases SET released_at=12 WHERE lease_id='held'",
+      )
+      .run();
+    expect(await resumes()).toEqual([
+      { request_id: "fixture-resume-" + suspend },
+    ]);
+    expect(await resumes()).toHaveLength(1);
+    expect(start).not.toHaveBeenCalled();
+  },
+);
 it("test-member loses list, detail, upgrade, credentials, replay and sealed job reach on its predecessor", async () => {
   const { e } = await seed();
   await mark(REHEARSED);
@@ -494,4 +511,394 @@ it("R26 requires the signed attempt even on replay and refuses released runs", a
   expect(await deliver("2")).toBeFalsy();
   expect(await stored()).toBe("blob");
   expect(e.manageInstall.created).toHaveLength(1);
+});
+
+async function runEnvironment() {
+  const { a, e } = await seed();
+  await mark(REHEARSED);
+  await insert("staging_fixture_sets", {
+    environment: "staging",
+    target,
+    revision: 7,
+    bindings: "{}",
+    updated_at: 1,
+  });
+  // Simulate the shared provisioner's atomic activation. All admission rows,
+  // role bindings, leases and coverage use the real API and local D1.
+  const start = vi.fn(async (id: string) => {
+    const rec = await db
+      .prepare("SELECT install_id,slug FROM staging_fixtures WHERE signup_id=?")
+      .bind(id)
+      .first<{ install_id: string; slug: string }>();
+    if (!rec) throw new Error("no run");
+    await db.batch([
+      db
+        .prepare(`INSERT INTO installs(id,slug,app_host,content_host,owner_email,rl_ns,inputs_hash,version,test_hooks,state,vars,topology,created_at,updated_at)
+       SELECT ?1,s.slug,?2,?3,x.owner_email,(SELECT min(0,min(rl_ns))-8 FROM installs),s.signup_id,s.version,s.test_hooks,'active',s.vars,s.topology,1,1
+       FROM signups s JOIN signup_secret x ON s.signup_id=x.signup_id WHERE s.signup_id=?4`)
+        .bind(
+          rec.install_id,
+          rec.slug + "." + STAGING_APP,
+          rec.slug + "." + STAGING_CONTENT,
+          id,
+        ),
+      db
+        .prepare(
+          "INSERT INTO shared_workspaces(install_id,sealed) VALUES (?,'test')",
+        )
+        .bind(rec.install_id),
+      db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='serving',health='ok' WHERE install_id=?",
+        )
+        .bind(rec.install_id),
+      db
+        .prepare(
+          "UPDATE signups SET status='ready',install_id=? WHERE signup_id=?",
+        )
+        .bind(rec.install_id, id),
+      db.prepare("UPDATE jobs SET status='done' WHERE id=?").bind(id),
+    ]);
+  });
+  const principal = {
+    ...a.principal,
+    actorKey: "oidc:1444667242",
+    fixtureAttempt: "1",
+  };
+  const surface = {
+    kind: "http" as const,
+    client: {
+      ip: "192.0.2.1",
+      host: "api." + STAGING_APP,
+      origin: "https://api." + STAGING_APP,
+    },
+  };
+  const caller = {
+    ...a,
+    surface,
+    principal,
+    env: { ...a.env, REDLINE_SHARED_RUNS: "1", SHARED_SIGNUPS: { start } },
+  };
+  const go = (
+    action: string,
+    fixtureAttempt = "1",
+    extra: Record<string, unknown> = {},
+  ) =>
+    fixtureRoute(
+      { ...caller, principal: { ...principal, fixtureAttempt } },
+      { action, target, suite: "candidate", ...extra },
+    );
+  return { go, caller, start, e };
+}
+
+it("admits a signed shared candidate when dedicated hosting is disabled", async () => {
+  const { caller } = await runEnvironment();
+  const result = await fixtureRoute(
+    { ...caller, env: { ...caller.env, SHARED_ONLY: "1" } },
+    { action: "acquire", target, suite: "candidate" },
+  );
+  expect(result).toMatchObject({
+    status: "ready",
+    attempt: "123-1",
+    bindings: { "rl-a": { topology: "shared", slug: "rl-n-a-123-1" } },
+  });
+});
+
+it("creates one isolated attempt without a retained pair, rejects stale finish and releases only its own run", async () => {
+  const { go, start } = await runEnvironment();
+  expect(await go("prepare")).toMatchObject({ status: "ready", revision: 7 });
+  expect(await go("prepare")).toMatchObject({ status: "ready" });
+  const leased = await go("acquire");
+  expect(leased).toMatchObject({
+    status: "ready",
+    attempt: "123-1",
+    bindings: {
+      "rl-a": {
+        slug: "rl-n-a-123-1",
+        generation: 1,
+        topology: "shared",
+        testDomain: spec("rl-a").testDomain,
+      },
+    },
+  });
+  expect(start).toHaveBeenCalledTimes(1);
+  expect((await go("finish", "2", { passed: true })).status).toBe("blocked");
+  expect(
+    await db
+      .prepare("SELECT state,run_id FROM staging_fixture_coverage")
+      .first(),
+  ).toEqual({ state: "running", run_id: "123-1" });
+  expect((await go("finish", "1", { passed: true })).status).toBe("passed");
+  expect(
+    await db
+      .prepare(
+        "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures",
+      )
+      .first(),
+  ).toEqual({ released: 1 });
+  expect(
+    await db.prepare("SELECT bindings FROM staging_fixture_sets").first(),
+  ).toEqual({ bindings: "{}" });
+});
+
+it("keeps overlapping staging rehearsals on different workspaces and never credits coverage", async () => {
+  const { go } = await runEnvironment();
+  const first = await go("acquire", "1", { practice: true });
+  const second = await go("acquire", "2", { practice: true });
+  expect(first.status).toBe("ready");
+  expect(second.status).toBe("ready");
+  expect(first.bindings?.["rl-a"]?.installId).not.toEqual(
+    second.bindings?.["rl-a"]?.installId,
+  );
+  expect(
+    (await go("finish", "1", { passed: true, practice: true })).status,
+  ).toBe("passed");
+  expect(
+    await db
+      .prepare(
+        "SELECT count(*) AS n FROM staging_fixture_leases WHERE released_at IS NULL AND run_id='123-2'",
+      )
+      .first(),
+  ).toEqual({ n: 1 });
+  expect(
+    await db.prepare("SELECT 1 FROM staging_fixture_coverage").first(),
+  ).toBeNull();
+});
+
+it("does not accept an unsigned runner, direct R4 name claim, missing service or stale revision", async () => {
+  const { go, caller, start, e } = await runEnvironment();
+  await expect(go("prepare", "")).rejects.toMatchObject({ code: "forbidden" });
+  await expect(go("prepare", "bad")).rejects.toMatchObject({
+    code: "forbidden",
+  });
+  const direct = await call(
+    e,
+    caller.principal,
+    "R4",
+    {
+      body: {
+        slug: "rl-n-a-123-1",
+        requestId: requestId(),
+        testHooks: true,
+        ownerEmail: "redline-owner@oa-redline-a.fyi",
+        tier: "team",
+        auth: {
+          providers: ["google", "email"],
+          domains: [spec("rl-a").tenant],
+        },
+      },
+    },
+    caller.surface,
+  );
+  expect(direct.code).toBe("slug_reserved");
+  expect(
+    await fixtureRoute(
+      { ...caller, env: { ...caller.env, SHARED_SIGNUPS: undefined } },
+      { action: "prepare", suite: "candidate", target },
+    ),
+  ).toEqual({ status: "blocked" });
+  expect((await go("acquire", "1", { revision: 6 })).status).toBe("pending");
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("can bootstrap candidate coverage with no published fixture set", async () => {
+  const { go } = await runEnvironment();
+  await db.prepare("DELETE FROM staging_fixture_sets").run();
+  expect(await go("prepare")).toMatchObject({ status: "ready", revision: 0 });
+  expect(await go("acquire", "1", { revision: 0 })).toMatchObject({
+    status: "ready",
+    revision: 0,
+    attempt: "123-1",
+  });
+});
+
+async function verifiedRole(
+  role: Parameters<typeof spec>[0],
+  predecessor?: string,
+) {
+  const generation = predecessor ? 2 : 1;
+  const slug = predecessor ? role + "-g2" : role;
+  const policy = spec(role);
+  const vars = {
+    TIER: policy.tier === "inherit" ? "team" : policy.tier,
+    TEST_DOMAIN: policy.testDomain,
+    AUTH_PROVIDERS: policy.tenant ? "google,email" : "email",
+    ...(policy.tenant ? { AUTH_DOMAINS: policy.tenant } : {}),
+  };
+  const { id } = await seedInstall({
+    slug,
+    vars,
+    testHooks: true,
+    version: target,
+  });
+  await host(id, slug);
+  const signup = await seedJob(id, {
+    actor_kind: "oidc",
+    actor_key: "oidc:1",
+    status: "done",
+  });
+  await db
+    .prepare("UPDATE jobs SET signup_id=id WHERE id=?")
+    .bind(signup)
+    .run();
+  await insert("signups", {
+    signup_id: signup,
+    job_id: signup,
+    install_id: id,
+    slug,
+    source: "admin",
+    vars: JSON.stringify(vars),
+    test_hooks: 1,
+    status: "ready",
+    topology: "dedicated",
+    created_at: 1,
+    updated_at: 1,
+  });
+  await insert("staging_fixtures", {
+    install_id: id,
+    signup_id: signup,
+    slug,
+    environment: "staging",
+    role,
+    role_state: predecessor ? "preparing" : "retained",
+    ...(predecessor
+      ? {
+          replaces_id: predecessor,
+          verified_predecessor_row: await db
+            .prepare("SELECT row_version FROM installs WHERE id=?")
+            .bind(predecessor)
+            .first("row_version"),
+        }
+      : {}),
+    topology: "dedicated",
+    generation,
+    provenance: "create",
+    created_by: "oidc:1",
+    purpose: "redline",
+    lease_id: "test",
+    expires_at: 0,
+    created_at: 1,
+    updated_at: 1,
+    verified_version: target,
+    verified_at: Date.now(),
+  });
+  return {
+    installId: id,
+    generation,
+    slug,
+    topology: "dedicated",
+    testDomain: spec(role).testDomain,
+  };
+}
+
+it.each([0, 7])(
+  "nightly publishes the verified retained set at revision %i and leases only run-owned app roles",
+  async (revision) => {
+    const { go } = await runEnvironment();
+    const entries = {
+      "rl-a": await verifiedRole("rl-a"),
+      "rl-b": await verifiedRole("rl-b"),
+      "rl-busa": await verifiedRole("rl-busa"),
+      "rl-busb": await verifiedRole("rl-busb"),
+      "rl-agents": await verifiedRole("rl-agents"),
+    };
+    const old = entries["rl-busb"].installId;
+    const next = { ...entries };
+    if (revision) {
+      await db
+        .prepare(
+          "UPDATE staging_fixtures SET repair='replace' WHERE install_id=?",
+        )
+        .bind(old)
+        .run();
+      next["rl-busb"] = await verifiedRole("rl-busb", old);
+    }
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+      )
+      .run();
+    await db
+      .prepare(
+        "UPDATE staging_fixture_sets SET revision=?, bindings=?, prepared=?, prepared_at=?",
+      )
+      .bind(
+        revision,
+        revision ? JSON.stringify(entries) : "{}",
+        JSON.stringify(next),
+        Date.now(),
+      )
+      .run();
+    const leased = await go("acquire", "2", { suite: "nightly", revision });
+    expect(leased).toMatchObject({
+      status: "ready",
+      revision: revision + 1,
+      attempt: "123-2",
+      bindings: {
+        "rl-a": { slug: "rl-n-a-123-2" },
+        "rl-b": { slug: "rl-n-b-123-2" },
+        "rl-busb": next["rl-busb"],
+      },
+    });
+    expect(
+      await db
+        .prepare("SELECT bindings FROM staging_fixture_sets")
+        .first("bindings"),
+    ).toBe(JSON.stringify(next));
+    if (revision)
+      expect(
+        await db
+          .prepare("SELECT role_state FROM staging_fixtures WHERE install_id=?")
+          .bind(old)
+          .first("role_state"),
+      ).toBe("retiring");
+  },
+);
+
+it("nightly proves both attempts and both retained bus endpoints, and invalidates drift", async () => {
+  const { go, start } = await runEnvironment();
+  const bindings = {
+    "rl-busa": await verifiedRole("rl-busa"),
+    "rl-busb": await verifiedRole("rl-busb"),
+  };
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+    )
+    .run();
+  await db
+    .prepare("UPDATE staging_fixture_sets SET bindings=?")
+    .bind(JSON.stringify(bindings))
+    .run();
+  const leased = await go("acquire", "2", { suite: "nightly" });
+  expect(leased).toMatchObject({
+    status: "ready",
+    attempt: "123-2",
+    bindings: {
+      ...bindings,
+      "rl-a": { slug: "rl-n-a-123-2" },
+      "rl-b": { slug: "rl-n-b-123-2" },
+    },
+  });
+  expect(
+    await go("finish", "2", { suite: "nightly", passed: true }),
+  ).toMatchObject({ status: "passed", provenRun: "123" });
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET repair='replace' WHERE role='rl-busb'",
+    )
+    .run();
+  start.mockClear();
+  expect(await go("prepare", "3", { suite: "nightly" })).not.toHaveProperty(
+    "provenRun",
+  );
+  expect(start).not.toHaveBeenCalled();
+  expect(
+    await db
+      .prepare(
+        "SELECT slug,role_state FROM staging_fixtures WHERE replaces_id=?",
+      )
+      .bind(bindings["rl-busb"].installId)
+      .first(),
+  ).toEqual({ slug: "rl-busb-g2", role_state: "preparing" });
 });

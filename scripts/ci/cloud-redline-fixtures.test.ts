@@ -78,3 +78,24 @@ it("ties the versioned consumers to the gate, full suite, paired bus and agent w
   expect(read("tests/redline/smoke/manifest.json")).toContain("rl-a");
   expect(read("tests/redline/src/lanes.ts")).toContain("live/bus.test.ts");
 });
+
+it("accepts revision zero only for an isolated candidate before the first bus set", async () => {
+  const reply = {
+    status: "ready",
+    revision: 0,
+    attempt: "123-1",
+    bindings: { "rl-a": {} },
+  };
+  await expect(
+    exchange({ tag, action: "acquire", full: false }, async () => reply),
+  ).resolves.toEqual(reply);
+  await expect(
+    exchange({ tag, action: "acquire", full: true }, async () => reply),
+  ).rejects.toThrow("missing leased");
+  await expect(
+    exchange({ tag, action: "acquire", full: false }, async () => ({
+      ...reply,
+      attempt: undefined,
+    })),
+  ).rejects.toThrow("missing leased");
+});
