@@ -76,6 +76,21 @@ done
 
 The rehearsal sets the signup switch to `"1"` in memory for both targets. It runs local workerd with temporary D1, KV, R2 and SQLite Durable Objects. It supplies test principals, Turnstile, billing, mail, token monitoring and two in-memory release versions. It measures both create requests, the first routed dashboard HTML and health responses, and the local version swap. Each workspace must report its own ID and the new version through dispatch. The check runs the scheduler tick, verifies daily maintenance and routed health for both installs, then checks settings refresh, suspension, stale KV, resume and scoped purge with stale settings. A third workspace cuts sessions before its first App request. The migration fixture moves a dedicated workspace to shared and back, verifies snapshots and R2 metadata, writes on shared and checks routed health and MCP authentication with the original PAT and machine token after both moves. Local adapters stand in for remote D1 REST, S3, script upload and the pending public DO snapshot methods. The proof uses real tracked DO storage and checks erasure after promotion. Repeat against the companion release before merging. This cannot measure Cloudflare propagation.
 
+### Isolated interactive fixtures on staging
+
+After the overlay builds above, run these dry runs from the overlay root. The rehearsal uses a local service binding from dispatch to the staging-only Worker. It neither needs nor changes the staging admission switch.
+
+```sh
+dir="$(mktemp -d)"
+pnpm --filter @oa/server exec wrangler deploy -c "$PWD/apps/provisioner/shared/wrangler.redline.jsonc" --env staging --dry-run --outdir "$dir/app"
+pnpm --filter @oa/dispatch exec wrangler deploy --env staging --dry-run --outdir "$dir/dispatch"
+node apps/provisioner/shared/prove-redline.mjs "$dir/app/redline.js" "$dir/dispatch/index.js"
+```
+
+Local workerd runs both bundles. The simulated directory keeps giving dispatch the same active fixture. Only the isolated Worker's lookup sees changes. Health must identify the expected install, release and test hooks. A different release, a pause and a replaced generation must each return 503. An expired lease must return 404. Restoring the matching release or renewing the lease must restore health. Any call to the ordinary shared gateway fails the proof.
+
+Before enabling [interactive admission](hosted.md), Runtime still needs to check the deployed service bindings and rehearse a signed create, release change, rollback and cleanup on staging. The local check varies the fixture's recorded version. It does not deploy another release, validate OIDC or call a model.
+
 ## Release checks and recovery
 
 Both hosted environments have completed bootstrap. A release requires a public pin with the shared entrypoint and a positive settings read for the existing App. A 404, including Cloudflare error 10007, stops the release. Preserve the bindings and investigate the missing Worker. Only the separate bootstrap workflows can create it.
