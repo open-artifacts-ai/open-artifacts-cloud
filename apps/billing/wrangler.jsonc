@@ -35,12 +35,18 @@
         "STRIPE_PRICE_BUSINESS": "{{STRIPE_PRICE_BUSINESS_STAGING}}",
         "STRIPE_PRICE_SOLO_MONTHLY": "{{STRIPE_PRICE_SOLO_MONTHLY_STAGING}}",
         "STRIPE_PRICE_SOLO_YEARLY": "{{STRIPE_PRICE_SOLO_YEARLY_STAGING}}",
+        // Optional grandfathered legacy $1/mo and $10/yr Solo price IDs (Offer v2 rollout, #1014).
+        "STRIPE_PRICE_SOLO_MONTHLY_LEGACY": "{{STRIPE_PRICE_SOLO_MONTHLY_LEGACY_STAGING}}",
+        "STRIPE_PRICE_SOLO_YEARLY_LEGACY": "{{STRIPE_PRICE_SOLO_YEARLY_LEGACY_STAGING}}",
         // Per-creator yearly prices; empty until the ops script has made them.
         "STRIPE_PRICE_TEAM_YEARLY": "{{STRIPE_PRICE_TEAM_YEARLY_STAGING}}",
         "STRIPE_PRICE_BUSINESS_YEARLY": "{{STRIPE_PRICE_BUSINESS_YEARLY_STAGING}}",
-        // Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional until made.
+        // Legacy hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional.
         "STRIPE_PRICE_AI_TOPUP_5": "{{STRIPE_PRICE_AI_TOPUP_5_STAGING}}",
         "STRIPE_PRICE_AI_TOPUP_20": "{{STRIPE_PRICE_AI_TOPUP_20_STAGING}}",
+        // Offer v2 hosted AI prepaid rollover credit packs ($10 / 1,500 cr and $24 / 4,000 cr, #1014); optional until made.
+        "STRIPE_PRICE_AI_TOPUP_10": "{{STRIPE_PRICE_AI_TOPUP_10_STAGING}}",
+        "STRIPE_PRICE_AI_TOPUP_24": "{{STRIPE_PRICE_AI_TOPUP_24_STAGING}}",
         // Customer Portal configuration (bpc_...): seats and plan changes off. Empty: Stripe's default.
         "STRIPE_PORTAL_CONFIG": "{{STRIPE_PORTAL_CONFIG_STAGING}}",
         // Per-member billing start (#2580), epoch ms; empty = off. Only
@@ -88,12 +94,18 @@
         "STRIPE_PRICE_BUSINESS": "{{STRIPE_PRICE_BUSINESS_PROD}}",
         "STRIPE_PRICE_SOLO_MONTHLY": "{{STRIPE_PRICE_SOLO_MONTHLY_PROD}}",
         "STRIPE_PRICE_SOLO_YEARLY": "{{STRIPE_PRICE_SOLO_YEARLY_PROD}}",
+        // Optional grandfathered legacy $1/mo and $10/yr Solo price IDs (Offer v2 rollout, #1014).
+        "STRIPE_PRICE_SOLO_MONTHLY_LEGACY": "{{STRIPE_PRICE_SOLO_MONTHLY_LEGACY_PROD}}",
+        "STRIPE_PRICE_SOLO_YEARLY_LEGACY": "{{STRIPE_PRICE_SOLO_YEARLY_LEGACY_PROD}}",
         // Per-creator yearly prices; empty until the ops script has made them.
         "STRIPE_PRICE_TEAM_YEARLY": "{{STRIPE_PRICE_TEAM_YEARLY_PROD}}",
         "STRIPE_PRICE_BUSINESS_YEARLY": "{{STRIPE_PRICE_BUSINESS_YEARLY_PROD}}",
-        // Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional until made.
+        // Legacy hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212); optional.
         "STRIPE_PRICE_AI_TOPUP_5": "{{STRIPE_PRICE_AI_TOPUP_5_PROD}}",
         "STRIPE_PRICE_AI_TOPUP_20": "{{STRIPE_PRICE_AI_TOPUP_20_PROD}}",
+        // Offer v2 hosted AI prepaid rollover credit packs ($10 / 1,500 cr and $24 / 4,000 cr, #1014); optional until made.
+        "STRIPE_PRICE_AI_TOPUP_10": "{{STRIPE_PRICE_AI_TOPUP_10_PROD}}",
+        "STRIPE_PRICE_AI_TOPUP_24": "{{STRIPE_PRICE_AI_TOPUP_24_PROD}}",
         // Customer Portal configuration (bpc_...): seats and plan changes off. Empty: Stripe's default.
         "STRIPE_PORTAL_CONFIG": "{{STRIPE_PORTAL_CONFIG_PROD}}",
         // Per-member billing start (#2580), epoch ms; empty = off.

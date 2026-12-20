@@ -1338,6 +1338,19 @@ describe("Solo (#1568)", () => {
     expect(unknownPrice(one("price_TY"), prices)).toBe(true);
   });
 
+  it("grandfathered legacy Solo monthly/yearly prices still name solo and are not unknown (Offer v2 #1014)", () => {
+    const lp = {
+      ...prices,
+      soloMonthlyLegacy: "price_SoloLegacyM",
+      soloYearlyLegacy: "price_SoloLegacyY",
+    };
+    const one = (id: string) => sub({ items: { data: [{ price: { id } }] } });
+    expect(tierFromSubscription(one("price_SoloLegacyM"), lp)).toBe("solo");
+    expect(tierFromSubscription(one("price_SoloLegacyY"), lp)).toBe("solo");
+    expect(unknownPrice(one("price_SoloLegacyM"), lp)).toBe(false);
+    expect(unknownPrice(one("price_SoloLegacyY"), lp)).toBe(false);
+  });
+
   it("either Solo price names the tier solo; an unknown price does not", () => {
     expect(tierFromSubscription(soloSub(), prices)).toBe("solo");
     expect(tierFromSubscription(soloSub({}, SOLO_Y), prices)).toBe("solo");

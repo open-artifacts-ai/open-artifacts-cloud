@@ -5,8 +5,25 @@
 // routes. No Stripe
 // SDK; Stripe test mode only.
 export {
-  type AiTopupCheckoutInput,
+  AI_MODEL_CREDIT_WEIGHTS,
+  AI_TOPUP_PACK_SPECS,
+  type AiModelCreditFamily,
+  type AiTopupAnyPackUsd,
+  type AiTopupLegacyPackUsd,
+  type AiTopupPackSpec,
   type AiTopupPackUsd,
+  aiTopupPackSpec,
+  aiTopupWebhookPackSpec,
+  LEGACY_AI_TOPUP_PACK_SPECS,
+  MICRO_USD_PER_AI_CREDIT,
+  MICRO_USD_PER_USD,
+  OFFER_V2_DEFAULT_OVERAGE_CAP_MICRO_USD,
+  OFFER_V2_PLAN_ALLOWANCES,
+  type OfferV2PlanAllowance,
+  type OfferV2PlanTier,
+} from "./ai-credits.js";
+export {
+  type AiTopupCheckoutInput,
   type CheckoutInput,
   type CheckoutTier,
   type CustomerInput,

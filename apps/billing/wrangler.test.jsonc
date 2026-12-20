@@ -14,6 +14,8 @@
     "STRIPE_PRICE_BUSINESS_YEARLY": "price_businessY1",
     "STRIPE_PRICE_AI_TOPUP_5": "price_ai5",
     "STRIPE_PRICE_AI_TOPUP_20": "price_ai20",
+    "STRIPE_PRICE_AI_TOPUP_10": "price_ai10",
+    "STRIPE_PRICE_AI_TOPUP_24": "price_ai24",
     // A fake test-mode key, for the provisioner RPC tests that reach the
     // entrypoint through a stub (its env is this file's).
     "STRIPE_SECRET_KEY": "sk_test_FAKEfakeFAKEfake0123456789"

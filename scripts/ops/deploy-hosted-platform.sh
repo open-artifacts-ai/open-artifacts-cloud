@@ -1383,8 +1383,8 @@ case "$target" in
       need "$k"
       [[ "${!k}" =~ ^price_[A-Za-z0-9]{1,255}$ ]] || { echo "$k is not a Stripe price id" >&2; exit 2; }
     done
-    # The yearly Team/Business and hosted AI top-up prices are optional until made.
-    for k in STRIPE_PRICE_TEAM_YEARLY STRIPE_PRICE_BUSINESS_YEARLY STRIPE_PRICE_AI_TOPUP_5 STRIPE_PRICE_AI_TOPUP_20; do
+    # The yearly Team/Business, legacy Solo, and hosted AI top-up prices are optional until made.
+    for k in STRIPE_PRICE_TEAM_YEARLY STRIPE_PRICE_BUSINESS_YEARLY STRIPE_PRICE_SOLO_MONTHLY_LEGACY STRIPE_PRICE_SOLO_YEARLY_LEGACY STRIPE_PRICE_AI_TOPUP_5 STRIPE_PRICE_AI_TOPUP_20 STRIPE_PRICE_AI_TOPUP_10 STRIPE_PRICE_AI_TOPUP_24; do
       [ -z "${!k:-}" ] || [[ "${!k}" =~ ^price_[A-Za-z0-9]{1,255}$ ]] || { echo "$k is not a Stripe price id" >&2; exit 2; }
     done
     # The portal configuration is optional (unset: Stripe's default portal).
@@ -1420,8 +1420,10 @@ case "$target" in
       BILLING_DB_ID="$BILLING_DB_ID" BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" \
         STRIPE_PRICE_TEAM="$STRIPE_PRICE_TEAM" STRIPE_PRICE_BUSINESS="$STRIPE_PRICE_BUSINESS" \
         STRIPE_PRICE_SOLO_MONTHLY="$STRIPE_PRICE_SOLO_MONTHLY" STRIPE_PRICE_SOLO_YEARLY="$STRIPE_PRICE_SOLO_YEARLY" \
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY="${STRIPE_PRICE_SOLO_MONTHLY_LEGACY:-}" STRIPE_PRICE_SOLO_YEARLY_LEGACY="${STRIPE_PRICE_SOLO_YEARLY_LEGACY:-}" \
         STRIPE_PRICE_TEAM_YEARLY="${STRIPE_PRICE_TEAM_YEARLY:-}" STRIPE_PRICE_BUSINESS_YEARLY="${STRIPE_PRICE_BUSINESS_YEARLY:-}" \
         STRIPE_PRICE_AI_TOPUP_5="${STRIPE_PRICE_AI_TOPUP_5:-}" STRIPE_PRICE_AI_TOPUP_20="${STRIPE_PRICE_AI_TOPUP_20:-}" \
+        STRIPE_PRICE_AI_TOPUP_10="${STRIPE_PRICE_AI_TOPUP_10:-}" STRIPE_PRICE_AI_TOPUP_24="${STRIPE_PRICE_AI_TOPUP_24:-}" \
         STRIPE_PORTAL_CONFIG="${STRIPE_PORTAL_CONFIG:-}" \
         deploy billing
     }

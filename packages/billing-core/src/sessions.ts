@@ -26,8 +26,10 @@ export interface StripeConfig {
   apiBase?: string;
 }
 
+import { type AiTopupPackUsd, aiTopupPackSpec } from "./ai-credits.js";
+
+export type { AiTopupPackUsd };
 export type CheckoutTier = "solo" | "team" | "business";
-export type AiTopupPackUsd = 5 | 20;
 
 export interface AiTopupCheckoutInput {
   customerId: string;
@@ -255,14 +257,14 @@ export function createCheckoutSession(
   );
 }
 
-/** A one-time payment Checkout session for a hosted AI prepaid credit pack ($5 or $20). */
+/** A one-time payment Checkout session for an Offer v2 hosted AI prepaid rollover pack ($10 / 1,500 cr or $24 / 4,000 cr). */
 export function createAiTopupCheckoutSession(
   input: AiTopupCheckoutInput,
   cfg: StripeConfig,
 ): Promise<StripeSession> {
-  if (input.packUsd !== 5 && input.packUsd !== 20)
-    throw new StripeConfigError("packUsd");
-  if (input.creditMicroUsd !== input.packUsd * 1_000_000)
+  const spec = aiTopupPackSpec(input.packUsd);
+  if (!spec) throw new StripeConfigError("packUsd");
+  if (input.creditMicroUsd !== spec.creditMicroUsd)
     throw new StripeConfigError("creditMicroUsd");
   const installId = check(INSTALL, "installId", input.installId);
   const scopeId = check(SAFE_SCOPE, "scopeId", input.scopeId);
@@ -288,13 +290,14 @@ export function createAiTopupCheckoutSession(
         cancel_url: https("cancelUrl", input.cancelUrl),
         "metadata[kind]": "ai_topup",
         "metadata[install_id]": installId,
-        "metadata[pack_usd]": String(input.packUsd),
-        "metadata[credit_micro_usd]": String(input.creditMicroUsd),
+        "metadata[pack_usd]": String(spec.packUsd),
+        "metadata[pack_credits]": String(spec.packCredits),
+        "metadata[credit_micro_usd]": String(spec.creditMicroUsd),
         "metadata[scope_id]": scopeId,
         ...(userId === undefined ? {} : { "metadata[user_id]": userId }),
         "payment_intent_data[metadata][kind]": "ai_topup",
         "payment_intent_data[metadata][install_id]": installId,
-        "payment_intent_data[metadata][pack_usd]": String(input.packUsd),
+        "payment_intent_data[metadata][pack_usd]": String(spec.packUsd),
         ...(input.setupFutureUsage
           ? {
               "payment_intent_data[setup_future_usage]": input.setupFutureUsage,

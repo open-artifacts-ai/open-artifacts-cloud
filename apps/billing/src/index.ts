@@ -45,7 +45,8 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
-  type AiTopupPackUsd,
+  type AiTopupAnyPackUsd,
+  aiTopupPackSpec,
   type CheckoutTier,
   clearCustomerCredit,
   createAiTopupCheckoutSession,
@@ -117,15 +118,21 @@ export interface Env {
   /** The env's Stripe price ids, one per paid plan (placeholders, filled at deploy). */
   STRIPE_PRICE_TEAM: string;
   STRIPE_PRICE_BUSINESS: string;
-  /** Solo's two prices (#1568): $1/month and $10/year, one per interval. */
+  /** Solo's two prices (#1568 / Offer v2 #1014): $5/month and $50/year, one per interval. */
   STRIPE_PRICE_SOLO_MONTHLY: string;
   STRIPE_PRICE_SOLO_YEARLY: string;
+  /** Optional grandfathered legacy $1/mo and $10/yr Solo price IDs for existing subscribers during Offer v2 rollout. */
+  STRIPE_PRICE_SOLO_MONTHLY_LEGACY?: string;
+  STRIPE_PRICE_SOLO_YEARLY_LEGACY?: string;
   /** Per-creator yearly prices ($100 Team, $250 Business); empty string means unset (the Worker always receives the var). */
   STRIPE_PRICE_TEAM_YEARLY: string;
   STRIPE_PRICE_BUSINESS_YEARLY: string;
-  /** Hosted AI prepaid credit top-up packs ($5 and $20, open-artifacts#5212); optional until created in Stripe. */
+  /** Legacy hosted AI prepaid credit top-up packs ($5 / $20, #5212); kept optional for collision checks during Offer v2 rollout. */
   STRIPE_PRICE_AI_TOPUP_5?: string;
   STRIPE_PRICE_AI_TOPUP_20?: string;
+  /** Offer v2 hosted AI prepaid rollover credit packs ($10 / 1,500 cr and $24 / 4,000 cr, #1014); optional until created in Stripe. */
+  STRIPE_PRICE_AI_TOPUP_10?: string;
+  STRIPE_PRICE_AI_TOPUP_24?: string;
   /**
    * The Stripe Customer Portal configuration (bpc_...) with seats and plan
    * changes off. Optional: unset or empty uses Stripe's default configuration.
@@ -900,7 +907,7 @@ async function aiTopups(env: Env, install: string) {
     .bind(install)
     .all<{
       grant_id: string;
-      pack_usd: AiTopupPackUsd;
+      pack_usd: AiTopupAnyPackUsd;
       credit_micro_usd: number;
       kind: "prepaid_topup" | "auto_reload";
       stripe_session_id: string;
@@ -929,15 +936,18 @@ async function aiTopupCheckout(
   body: Record<string, unknown>,
 ) {
   const { packUsd, amountCents, creditMicroUsd, userId, scopeId } = body;
-  if (packUsd !== 5 && packUsd !== 20) return bad("bad_pack");
-  if (amountCents !== packUsd * 100) return bad("bad_body");
-  if (creditMicroUsd !== packUsd * 1_000_000) return bad("bad_body");
+  const spec = typeof packUsd === "number" ? aiTopupPackSpec(packUsd) : null;
+  if (!spec) return bad("bad_pack");
+  if (amountCents !== spec.amountCents) return bad("bad_body");
+  if (creditMicroUsd !== spec.creditMicroUsd) return bad("bad_body");
   if (typeof userId !== "string" || !AI_USER_ID.test(userId))
     return bad("bad_body");
   if (typeof scopeId !== "string" || !AI_SCOPE_ID.test(scopeId))
     return bad("bad_body");
   const priceId =
-    packUsd === 5 ? env.STRIPE_PRICE_AI_TOPUP_5 : env.STRIPE_PRICE_AI_TOPUP_20;
+    spec.packUsd === 10
+      ? env.STRIPE_PRICE_AI_TOPUP_10
+      : env.STRIPE_PRICE_AI_TOPUP_24;
   if (!priceId) {
     console.error("billing stripe ai topup price unset", install);
     return bad("config", 503);
@@ -969,14 +979,14 @@ async function aiTopupCheckout(
         customerId,
         installId: install,
         priceId,
-        packUsd,
-        creditMicroUsd,
+        packUsd: spec.packUsd,
+        creditMicroUsd: spec.creditMicroUsd,
         scopeId,
         userId,
         ...(reload?.enabled === 1 ? { setupFutureUsage: "off_session" } : {}),
         successUrl: `${base}?ai_topup=done`,
         cancelUrl: `${base}?ai_topup=cancel`,
-        idempotencyKey: `ai-topup-${install}-${packUsd}-${body.ts}`,
+        idempotencyKey: `ai-topup-${install}-${spec.packUsd}-${body.ts}`,
       },
       cfg,
     ),
@@ -1003,7 +1013,8 @@ async function aiAutoReload(
     userId,
   } = body;
   if (typeof enabled !== "boolean") return bad("bad_body");
-  if (packUsd !== 5 && packUsd !== 20) return bad("bad_pack");
+  const spec = typeof packUsd === "number" ? aiTopupPackSpec(packUsd) : null;
+  if (!spec) return bad("bad_pack");
   if (
     typeof thresholdMicroUsd !== "number" ||
     !Number.isInteger(thresholdMicroUsd) ||
@@ -1018,7 +1029,7 @@ async function aiAutoReload(
     monthlyCapMicroUsd > 500_000_000
   )
     return bad("bad_body");
-  if (enabled && monthlyCapMicroUsd < packUsd * 1_000_000)
+  if (enabled && monthlyCapMicroUsd < spec.amountCents * 10_000)
     return bad("bad_body");
   if (typeof scopeId !== "string" || !AI_SCOPE_ID.test(scopeId))
     return bad("bad_body");
@@ -1032,7 +1043,7 @@ async function aiAutoReload(
       install,
       enabled ? 1 : 0,
       thresholdMicroUsd,
-      packUsd,
+      spec.packUsd,
       monthlyCapMicroUsd,
       scopeId,
       userId ?? null,
@@ -2803,8 +2814,12 @@ export function pricesCollide(
     | "STRIPE_PRICE_BUSINESS"
     | "STRIPE_PRICE_TEAM_YEARLY"
     | "STRIPE_PRICE_BUSINESS_YEARLY"
+    | "STRIPE_PRICE_SOLO_MONTHLY_LEGACY"
+    | "STRIPE_PRICE_SOLO_YEARLY_LEGACY"
     | "STRIPE_PRICE_AI_TOPUP_5"
     | "STRIPE_PRICE_AI_TOPUP_20"
+    | "STRIPE_PRICE_AI_TOPUP_10"
+    | "STRIPE_PRICE_AI_TOPUP_24"
   >,
 ): boolean {
   const ids = [
@@ -2812,8 +2827,12 @@ export function pricesCollide(
     env.STRIPE_PRICE_BUSINESS,
     env.STRIPE_PRICE_TEAM_YEARLY,
     env.STRIPE_PRICE_BUSINESS_YEARLY,
+    env.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
+    env.STRIPE_PRICE_SOLO_YEARLY_LEGACY,
     env.STRIPE_PRICE_AI_TOPUP_5,
     env.STRIPE_PRICE_AI_TOPUP_20,
+    env.STRIPE_PRICE_AI_TOPUP_10,
+    env.STRIPE_PRICE_AI_TOPUP_24,
   ].filter((v) => typeof v === "string" && v !== "");
   return new Set(ids).size !== ids.length;
 }
@@ -2879,6 +2898,9 @@ export default {
           STRIPE_PRICE_BUSINESS_YEARLY: env.STRIPE_PRICE_BUSINESS_YEARLY,
           STRIPE_PRICE_SOLO_MONTHLY: env.STRIPE_PRICE_SOLO_MONTHLY,
           STRIPE_PRICE_SOLO_YEARLY: env.STRIPE_PRICE_SOLO_YEARLY,
+          STRIPE_PRICE_SOLO_MONTHLY_LEGACY:
+            env.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
+          STRIPE_PRICE_SOLO_YEARLY_LEGACY: env.STRIPE_PRICE_SOLO_YEARLY_LEGACY,
           STRIPE_SECRET_KEY: env.STRIPE_SECRET_KEY,
           OA_ENV: env.OA_ENV,
         },
