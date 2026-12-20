@@ -39,9 +39,14 @@ import {
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
 import {
   type RunRole,
+  registeredSlug,
   runSlug,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
-import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  interactiveCredential,
+  interactiveJob,
+  REDLINE_ACTOR,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   generatedRole,
   STAGING_APP,
@@ -233,23 +238,25 @@ async function rotateShared(
   const v = data.tenant.vars;
   const role = v.REDLINE_ROLE as RunRole;
   const attempt = v.REDLINE_ATTEMPT;
+  const interactive =
+    v.REDLINE_SIGNUP !== undefined && v.REDLINE_ROLE === undefined;
   let slug: string;
   try {
-    slug = runSlug(role, attempt ?? "");
+    slug = interactive ? registeredSlug(v) : runSlug(role, attempt ?? "");
   } catch {
     throw refused("wrong shared fixture identity");
   }
   if (
     !gateway ||
     !ctx.env.REDLINE_CONTROL ||
-    !attempt ||
+    (!interactive && !attempt) ||
     install.slug !== slug ||
     v.APP_HOST !== install.app_host ||
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
-    v.TEST_DOMAIN !== spec(role).testDomain ||
+    (!interactive && v.TEST_DOMAIN !== spec(role).testDomain) ||
     v.TEST_HOOKS !== "1" ||
     v.REDLINE_VERSION !== install.version ||
-    v.TIER !== spec(role).tier
+    (!interactive && v.TIER !== spec(role).tier)
   )
     throw refused("wrong shared fixture identity");
   const hookKey = newSecret();
@@ -258,18 +265,7 @@ async function rotateShared(
   const db = ctx.env.PLATFORM_DB;
   const rotated = await db.batch([
     db
-      .prepare(`UPDATE installs SET row_version=row_version+1,updated_at=?1
-      WHERE id=?2 AND row_version=?3 AND topology='shared' AND test_hooks=1 AND state='active'
-      AND version=?4 AND slug=?5 AND EXISTS (
-        SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
-        JOIN install_lifecycle l ON l.install_id=j.install_id JOIN shared_workspaces w ON w.install_id=j.install_id
-        WHERE j.id=?6 AND j.kind='redline_creds' AND j.status='running' AND j.actor_kind='oidc'
-        AND j.actor_key=?7 AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
-        AND f.environment='staging' AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
-        AND f.provenance='create' AND f.purpose='run' AND f.created_by=?7 AND f.run_id=?8 AND f.slug=?5
-        AND f.expires_at>?1 AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
-        AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL
-        AND w.sealed=?9 AND w.login_change IS NULL)`)
+      .prepare(sharedRotation(interactive))
       .bind(
         ctx.io.now(),
         id,
@@ -277,8 +273,8 @@ async function rotateShared(
         install.version,
         install.slug,
         jobId,
-        REDLINE_ACTOR,
-        attempt,
+        interactive ? v.REDLINE_SIGNUP : REDLINE_ACTOR,
+        interactive ? Number(v.REDLINE_GENERATION) : attempt,
         row.sealed,
       ),
     db
@@ -296,7 +292,7 @@ async function rotateShared(
     return (await gateway.forTenant({ TENANT: tenant })).fetch(req);
   };
   await keyLive(ctx, f, app, hookKey);
-  return { f, app, installId: id, hookKey, testDomain: spec(role).testDomain };
+  return { f, app, installId: id, hookKey, testDomain: v.TEST_DOMAIN };
 }
 
 /**
@@ -537,7 +533,13 @@ async function rotateHookKeyOnly(
     throw refused("not a hookKeyOnly request");
   const { hookKey } = await rotateHook(ctx, jobId, job);
   return {
-    sealed: await storeSealed(ctx, jobId, args.recipientKey, { hookKey }),
+    sealed: await storeSealed(
+      ctx,
+      jobId,
+      args.recipientKey,
+      { hookKey },
+      job.shared,
+    ),
   };
 }
 
@@ -653,13 +655,7 @@ async function storeSealed(
   const r = await failingAt("seal", async () => {
     const sealed = await sealTo(recipientKey, JSON.stringify(payload));
     return transient(
-      ctx.env.PLATFORM_DB.prepare(
-        `UPDATE jobs SET sealed = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'
-          AND (?4=0 OR EXISTS (SELECT 1 FROM staging_fixtures f
-            WHERE f.signup_id=jobs.signup_id AND f.install_id=jobs.install_id AND f.created_by=jobs.actor_key
-            AND f.role_state='disposable' AND f.purpose='run' AND f.topology='shared'
-            AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3))`,
-      )
+      ctx.env.PLATFORM_DB.prepare(SEAL_CREDENTIAL)
         .bind(jobId, sealed, ctx.io.now(), isolated ? 1 : 0)
         .run(),
     );
@@ -668,3 +664,31 @@ async function storeSealed(
   await jobChanged(ctx.env, jobId);
   return true;
 }
+
+// Keep independent proofs flat. Nesting the interactive grant inside the
+// run grant can exceed D1's SQL expression limit before either branch runs.
+export function sharedRotation(interactive: boolean) {
+  const grant = interactive
+    ? `SELECT 1 FROM jobs, ${interactiveJob("?1")}
+        AND (jobs.id=?6 AND jobs.status='running' AND jobs.install_id=?2)
+        AND (f.signup_id=?7 AND f.generation=?8 AND f.signup_id=installs.inputs_hash)`
+    : `SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
+        JOIN install_lifecycle l ON l.install_id=j.install_id
+        WHERE j.id=?6 AND j.kind='redline_creds' AND j.status='running' AND j.actor_kind='oidc'
+        AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
+        AND j.actor_key=?7
+        AND f.environment='staging' AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
+        AND f.provenance='create' AND f.purpose='run' AND f.created_by=?7 AND f.run_id=?8 AND f.slug=?5
+        AND f.expires_at>?1 AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
+        AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL`;
+  return `UPDATE installs SET row_version=row_version+1,updated_at=?1
+      WHERE id=?2 AND row_version=?3 AND topology='shared' AND test_hooks=1 AND state='active'
+      AND version=?4 AND slug=?5 AND EXISTS (${grant})
+      AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=?2
+        AND w.sealed=?9 AND w.login_change IS NULL)`;
+}
+export const SEAL_CREDENTIAL = `UPDATE jobs SET sealed = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'
+          AND (?4=0 OR EXISTS (SELECT 1 FROM staging_fixtures f
+            WHERE f.signup_id=jobs.signup_id AND f.install_id=jobs.install_id AND f.created_by=jobs.actor_key
+            AND f.role_state='disposable' AND f.purpose='run' AND f.topology='shared'
+            AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3) OR ${interactiveCredential("?3")})`;

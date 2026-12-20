@@ -1368,3 +1368,71 @@ it("rechecks an interactive hold inside allocation after the version RPC", async
     w.get("SELECT 1 FROM hosts WHERE install_id=?", installId),
   ).toBeFalsy();
 });
+
+it("delivers only the interactive hook key and refuses sealing after a hold", async () => {
+  const { env, w, jobId, installId, fast, actor, config } =
+    await registeredCreate(null);
+  await fast(jobId);
+  const old = (await config(installId)).TEST_HOOK_KEY;
+  const { openSealed } = await import("../../src/seal.js");
+  const pair = (await crypto.subtle.generateKey({ name: "X25519" }, true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  const recipientKey = Buffer.from(
+    await crypto.subtle.exportKey("raw", pair.publicKey),
+  ).toString("base64url");
+  let hold = false;
+  const calls: string[] = [];
+  env.REDLINE_APP = {
+    async forTenant({ TENANT }) {
+      const current = await config(installId);
+      expect(TENANT.vars.TEST_HOOK_KEY).toBe(current.TEST_HOOK_KEY);
+      return {
+        async fetch(req) {
+          calls.push(new URL(req.url).pathname);
+          expect(req.headers.get("authorization")).toBe(
+            "Bearer " + current.TEST_HOOK_KEY,
+          );
+          if (hold)
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+              )
+              .run(installId);
+          return Response.json(
+            { error: { details: { reason: "bad_input" } } },
+            { status: 404 },
+          );
+        },
+      };
+    },
+  };
+  const rotate = async (actorKey: string, hook = true) => {
+    const id = seedJob(w, {
+      kind: "redline_creds",
+      installId,
+      signupId: jobId,
+      actor: "oidc",
+      actorKey,
+      args: hook ? { hookKeyOnly: true, recipientKey } : { recipientKey },
+    });
+    const runner = stepRunner(w.clock);
+    await runManage(w.ctx, event(id), runner.step).catch(() => {});
+    return w.job(id);
+  };
+  expect((await rotate(actor.replace(":1234:", ":999:")))?.status).toBe(
+    "failed",
+  );
+  expect((await rotate(actor, false))?.status).toBe("failed");
+  expect(calls).toEqual([]);
+  const job = await rotate(actor);
+  expect(job?.status).toBe("done");
+  const key = (await config(installId)).TEST_HOOK_KEY;
+  expect(key).not.toBe(old);
+  expect(JSON.parse(await openSealed(pair, job?.sealed as string))).toEqual({
+    hookKey: key,
+  });
+  hold = true;
+  expect((await rotate(actor))?.sealed).toBeNull();
+  expect(calls).toEqual(["/__test/session", "/__test/session"]);
+});

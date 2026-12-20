@@ -1,0 +1,28 @@
+import { env } from "cloudflare:workers";
+import { beforeAll, expect, it } from "vitest";
+import { splitSql } from "../../../packages/provision/test/fake-cf.js";
+import { SEAL_CREDENTIAL, sharedRotation } from "../src/redline.js";
+
+// Node's SQLite can accept deeply nested predicates that fail at D1's
+// expression depth limit. Exercise the exact writes on a migrated Worker DB.
+const { SIGNUPS_DB: db, FIXTURE_PLATFORM_SQL } = env as unknown as {
+  SIGNUPS_DB: D1Database;
+  FIXTURE_PLATFORM_SQL: string;
+};
+beforeAll(async () => {
+  for (const sql of splitSql(FIXTURE_PLATFORM_SQL)) await db.prepare(sql).run();
+});
+it.each([
+  ["interactive rotation", sharedRotation(true), 9],
+  ["run rotation", sharedRotation(false), 9],
+  ["credential sealing", SEAL_CREDENTIAL, 4],
+] as const)(
+  "D1 accepts %s against the platform schema",
+  async (_, sql, count) => {
+    const result = await db
+      .prepare(sql)
+      .bind(...Array(count).fill(null))
+      .run();
+    expect(result.meta.changes).toBe(0);
+  },
+);

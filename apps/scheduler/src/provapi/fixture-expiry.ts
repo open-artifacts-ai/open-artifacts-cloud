@@ -212,14 +212,14 @@ const REGISTERED_IDENTITY = `staging_fixtures f
   JOIN signups s ON s.signup_id=f.signup_id AND s.install_id=i.id AND s.slug=f.slug
   JOIN jobs c ON c.id=s.signup_id AND c.install_id=i.id AND c.signup_id=s.signup_id
   JOIN install_lifecycle l ON l.install_id=i.id
-  WHERE f.environment='staging' AND f.provenance='create'
-    AND i.topology='shared' AND f.topology='shared' AND s.topology='shared'
-    AND i.test_hooks=1 AND s.test_hooks=1 AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL
-    AND i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}'
-    AND s.source='admin' AND s.owner_sub IS NULL AND s.send_welcome=0
-    AND l.source='admin' AND l.owner_sub IS NULL
+  WHERE ((f.environment='staging' AND f.provenance='create'
+    AND i.topology='shared' AND f.topology='shared' AND s.topology='shared')
+    AND (i.test_hooks=1 AND s.test_hooks=1 AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL))
+    AND ((i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}'
+    AND s.source='admin' AND s.owner_sub IS NULL AND s.send_welcome=0)
+    AND (l.source='admin' AND l.owner_sub IS NULL
     AND c.kind='create' AND c.workflow='provision_install' AND c.actor_kind='oidc'
-    AND c.actor_key=f.created_by
+    AND c.actor_key=f.created_by))
     AND ((f.purpose='redline' AND f.role IN ('rl-busa','rl-busb','rl-agents')
       AND f.run_id IS NULL AND f.role_state IN ('retained','preparing','retiring')
       AND f.slug=CASE f.generation WHEN 1 THEN f.role ELSE f.role||'-g'||f.generation END
@@ -231,6 +231,18 @@ export const REGISTERED_READY = "c.status='done' AND s.status='ready'";
 export const REGISTERED_SHARED = `${REGISTERED_IDENTITY} AND ${REGISTERED_READY}`;
 export const REGISTERED_TEARDOWN = `${REGISTERED_IDENTITY} AND
   ((${REGISTERED_READY}) OR (c.status='failed' AND s.status='failed'))`;
+// Shared test-install may rotate only its own hook. Use the same live
+// registration when accepting, rotating, sealing and consuming the key.
+export const interactiveAccess = (now: string) => `${REGISTERED_SHARED}
+  AND ((f.purpose='interactive' AND f.operator_hold=0 AND f.migration_held=0)
+    AND (f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>${now}))
+  AND (i.state='active' AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL)
+  AND ${STAGING_DB}`;
+export const interactiveJob = (now: string) => `${interactiveAccess(now)}
+  AND (f.install_id=jobs.install_id AND f.signup_id=jobs.signup_id AND f.created_by=jobs.actor_key)
+  AND (jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND json_extract(jobs.args,'$.hookKeyOnly')=1)`;
+export const interactiveCredential = (now: string) =>
+  `EXISTS (SELECT 1 FROM ${interactiveJob(now)})`;
 const REDLINE_CREATE = `c.actor_kind='oidc' AND c.actor_key IN ('${REDLINE_ACTOR}','${TEST_ADMIN}')`;
 // SQL equality only, never read either address out. Pre-reserve failures
 // still have the signup secret. A blank or missing owner never matches.
@@ -431,6 +443,8 @@ export function renewFixture(
       ?1+CASE purpose WHEN 'legacy' THEN ${LEGACY_MS} WHEN 'run' THEN ${RUN_MS} ELSE ${DAY} END)
     WHERE install_id=?3 AND slug=?4 AND role_state='disposable' AND expiry_started_at IS NULL
     AND lease_id<>'released-'||signup_id AND coalesce(last_activity_at,0)<=?1
+    AND (topology<>'shared' OR purpose<>'interactive' OR
+      (expires_at>?1 AND operator_hold=0 AND migration_held=0))
     AND ((?5 IS NULL AND purpose IN ('interactive','legacy')) OR
       (created_by=?5 AND (purpose<>'run' OR run_id=?6)))
     AND EXISTS (SELECT 1 FROM ${SOURCE} WHERE ${PROVEN}

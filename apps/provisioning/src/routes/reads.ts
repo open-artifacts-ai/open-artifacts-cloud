@@ -14,6 +14,7 @@ import {
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
+import { interactiveCredential } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   STAGING_DB,
@@ -278,11 +279,12 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
     row.actor_key === p.actorKey &&
     row.sealed !== null
   ) {
-    const r = await a.env.PLATFORM_DB.prepare(
-      `UPDATE jobs SET sealed = NULL WHERE id = ?1 AND sealed = ?2
-       AND (((jobs.kind<>'redline_creds' OR jobs.signup_id IS NULL)
-          AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.id=jobs.install_id AND i.topology='shared' AND i.test_hooks=1))
-         OR EXISTS (SELECT 1 FROM staging_fixtures f JOIN installs i
+    // Keep each workflow's proof inside the one-time UPDATE. Combining
+    // all proofs with the member view exceeds D1's SQL depth limit.
+    const interactive = p.oidcWorkflow === "test-install";
+    const sharedProof = interactive
+      ? `(?3=1 AND ${interactiveCredential("?4")})`
+      : `EXISTS (SELECT 1 FROM staging_fixtures f JOIN installs i
           ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
           WHERE f.install_id=jobs.install_id AND f.signup_id=jobs.signup_id
           AND jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND f.created_by=jobs.actor_key
@@ -291,7 +293,12 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
           AND f.purpose='run' AND f.provenance='create' AND f.topology='shared'
           AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'
           AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
-          AND f.expires_at>?4 AND ${STAGING_DB}))
+          AND f.expires_at>?4 AND ${STAGING_DB})`;
+    const r = await a.env.PLATFORM_DB.prepare(
+      `UPDATE jobs SET sealed = NULL WHERE id = ?1 AND sealed = ?2
+       AND (((jobs.kind<>'redline_creds' OR jobs.signup_id IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.id=jobs.install_id AND i.topology='shared' AND i.test_hooks=1))
+         OR ${sharedProof})
        ${
          p.oidcWorkflow === "test-member"
            ? `AND EXISTS(SELECT 1 FROM install_status st
@@ -303,7 +310,11 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
       .bind(
         row.id,
         row.sealed,
-        stagingRequest(a) ? signedAttempt(p) : null,
+        stagingRequest(a)
+          ? interactive
+            ? Number(p.testInstallMode === "create")
+            : signedAttempt(p)
+          : null,
         Date.now(),
       )
       .first<{ sealed: string }>();
