@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, posix, relative } from "node:path";
-import { fileURLToPath } from "node:url";
 import * as shared from "@oa/shared";
 import ts from "typescript";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
@@ -35,8 +35,10 @@ export function pinnedRoutes(
  * `<METHOD> ?<expression>`.
  */
 
-export const SERVER_SRC = fileURLToPath(
-  new URL("./src", import.meta.resolve("@oa/server/package.json")),
+// Vitest loads the reporter in a Vite module runner without import.meta.resolve.
+export const SERVER_SRC = join(
+  dirname(createRequire(import.meta.url).resolve("@oa/server/package.json")),
+  "src",
 );
 
 export interface SourceFile {

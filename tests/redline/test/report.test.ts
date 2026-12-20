@@ -662,6 +662,10 @@ describe("reporter and gate end to end (vitest on a fixture)", () => {
           },
         },
       );
+      if (p.error) throw p.error;
+      if (!existsSync(join(dir, "report.json"))) {
+        throw new Error(`Fixture reporter produced no output: ${p.stderr}`);
+      }
       const report = JSON.parse(
         readFileSync(join(dir, "report.json"), "utf8"),
       ) as Report;
