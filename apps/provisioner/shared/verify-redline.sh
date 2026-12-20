@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Read-only staging rehearsal. The first bootstrap can be untagged. After
+# rollover the isolated Worker must serve the same release as the platform.
+set -euo pipefail
+fail() { echo "$1" >&2; exit 1; }
+[[ $# == 1 && ( "$1" == --before || "$1" == --after ) ]] ||
+  fail "usage: $0 --before|--after"
+cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
+[[ "${DEPLOY_ENVIRONMENT:-}" == hosted-staging-deploy ]] || fail "Expected staging"
+[[ "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected a release tag"
+grep -Fqx "export const VERSION = \"${DEPLOY_TAG#v}\";" apps/server/src/version.gen.ts ||
+  fail "Build the matching pinned server first"
+[[ "${CLOUDFLARE_ACCOUNT_ID:-}" =~ ^[0-9a-f]{32}$ ]] || fail "Missing account"
+jq -e --arg id "$CLOUDFLARE_ACCOUNT_ID" '.account_id == $id' .github/hosted/staging.json >/dev/null ||
+  fail "Unexpected staging account"
+# shellcheck source=scripts/ci/hosted-cf.sh
+. scripts/ci/hosted-cf.sh
+check_tag() {
+  local tag
+  tag="$(bash scripts/ci/worker-tag.sh staging "$1")" || fail "Cannot verify staging $1"
+  [[ "$tag" == "$DEPLOY_TAG" ]] || fail "Staging $1 is on $tag, expected $DEPLOY_TAG"
+}
+for worker in scheduler provisioner shared-app; do check_tag "$worker"; done
+if [[ "$1" == --after ]]; then check_tag redline-app; fi
+
+app=oa-s-redline-app
+cfg=apps/provisioner/shared/wrangler.redline.jsonc
+settings="$(cf_ok "/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$app/settings" "$app settings")" || exit 1
+# Check each isolated binding set against its staging target. A correct binding
+# alongside an unexpected second bucket, index or remote DO must fail.
+jq -e --arg app "$app" --slurpfile config "$cfg" '
+  $config[0].env.staging as $s |
+  .result.bindings as $b |
+  def oftype($type): [$b[] | select(.type == $type)];
+  ($config[0] | .workers_dev == false and .preview_urls == false
+    and .route == null and (.routes // []) == [] and (.env | keys) == ["staging"]) and
+  ($s.name == $app and $s.workers_dev == false and $s.preview_urls == false
+    and $s.main == "redline.mjs" and $s.define.__OA_TEST_HOOKS_ALLOWED__ == "true"
+    and $s.route == null and ($s.routes // []) == []) and
+  ($s.services == [{binding:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}]
+    and $s.ai.binding == "AI"
+    and $s.vectorize == [{binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"}]
+    and $s.r2_buckets == [{binding:"FILES",bucket_name:"oa-s-redline-files"}]) and
+  ($s.durable_objects.bindings | any(.name == "ASSISTANT_AGENT" and .class_name == "AssistantAgent")
+    and any(.name == "WORKSPACE_DB" and .class_name == "WorkspaceDbDO")) and
+  ($b | length == (map(.name) | unique | length)) and
+  (oftype("service") | map({name, service, entrypoint})) ==
+    [{name:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
+  (oftype("ai") | map(.name)) == ["AI"] and
+  (oftype("vectorize") | map({name,index_name})) ==
+    [{name:"RECALL_INDEX",index_name:"oa-s-redline-recall"}] and
+  (oftype("r2_bucket") | map({name,bucket_name})) ==
+    [{name:"FILES",bucket_name:"oa-s-redline-files"}] and
+  (oftype("durable_object_namespace") |
+    all(.script_name == null or .script_name == $app) and
+    (map({name,class_name}) | sort_by(.name)) ==
+      ($s.durable_objects.bindings | sort_by(.name)))
+' <<< "$settings" >/dev/null || fail "Check isolated staging Worker bindings"
+echo "$app $1 checks passed for $DEPLOY_TAG"
