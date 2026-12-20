@@ -9,16 +9,19 @@ export const retainedSlug = (slug: string | null) =>
 export const MEMBER_ACTOR = REDLINE_ACTOR + ":test-member";
 // A release can advance during a suite. Permit its final revoke on the
 // still-published physical binding, but freeze new mints until verification.
-export const retainedAccess = (revoke: string) => `${REGISTERED_SHARED}
+export const retainedBinding = (allowStale: string) => `${REGISTERED_SHARED}
   AND (f.purpose='redline' AND f.role_state='retained' AND f.expiry_started_at IS NULL)
   AND (f.operator_hold=0 AND f.migration_held=0)
-  AND (i.state='active' AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL)
+  AND (i.state='active' AND l.deleted_at IS NULL)
   AND ${ENABLED} AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id AND w.login_change IS NULL)
   AND EXISTS (SELECT 1 FROM staging_fixture_sets, json_each(bindings) b
     WHERE (environment='staging' AND revision>0 AND b.key=f.role)
-    AND ((${revoke}) OR (f.repair IS NULL AND target=published_target AND target=f.verified_version AND ${VERIFIED}))
+    AND ((${allowStale}) OR (f.repair IS NULL AND target=published_target AND target=f.verified_version AND ${VERIFIED}))
     AND (json_extract(b.value,'$.installId')=i.id AND json_extract(b.value,'$.generation')=f.generation)
     AND (json_extract(b.value,'$.slug')=f.slug AND json_extract(b.value,'$.topology')='shared'))`;
+
+export const retainedAccess = (revoke: string) => `${retainedBinding(revoke)}
+  AND l.serving_mode='serving' AND l.suspended_at IS NULL`;
 
 const liveLease = (now: string) => `staging_fixture_leases g WHERE
   (g.install_id=i.id AND g.generation=f.generation AND g.lease_id=f.lease_id)

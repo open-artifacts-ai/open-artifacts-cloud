@@ -72,6 +72,10 @@ import {
   stable,
   VERIFIED,
 } from "../../scheduler/src/provapi/fixture-registry.js";
+import {
+  busJob,
+  busUpdate,
+} from "../../scheduler/src/provapi/fixture-suspension.js";
 import { codeOf, tagFail } from "./errors.js";
 import { jobEnded } from "./job-wait.js";
 import { checkLoginJob, isLoginJob, loginRedeploy } from "./login-change.js";
@@ -119,7 +123,13 @@ import {
   type StatusRow,
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
-import { purgeRetainedShared, purgeShared, setSharedMode } from "./shared.js";
+import {
+  fenceShared,
+  publish,
+  purgeRetainedShared,
+  purgeShared,
+  setSharedMode,
+} from "./shared.js";
 import {
   argsOf,
   auditStatement,
@@ -132,6 +142,7 @@ import {
   markStep,
   readJob,
 } from "./steps.js";
+import { workspace } from "./tenant-config.js";
 import {
   type CreateCtx,
   RELEASE_GATE_STEP,
@@ -161,6 +172,7 @@ export type ManageJob = {
   shared?: true;
   retainedShared?: true;
   interactiveCleanup?: true;
+  busTransition?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   jobId: string;
@@ -329,6 +341,34 @@ export async function runManage(
   await wakeFleet(ctx, step, jobId);
 }
 
+// For isolated bus tests the primary-read gate is authoritative even
+// while KV propagates. Record the pause with its exact reason before
+// touching KV. Publish and clear the marker before reopening that gate.
+async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
+  const db = ctx.env.PLATFORM_DB;
+  const { data } = await workspace(ctx.env, job.installId, "manage");
+  const commit = async () => {
+    const result = await fenceShared(
+      db,
+      job.installId,
+      db
+        .prepare(busUpdate(suspend))
+        .bind(job.installId, job.jobId, ctx.io.now()),
+    );
+    if (!result.meta.changes) throw refused("bus session changed");
+  };
+  if (suspend) await commit();
+  else if (
+    !(await db
+      .prepare(busJob(false))
+      .bind(job.installId, job.jobId, ctx.io.now())
+      .first())
+  )
+    throw refused("bus suspension changed");
+  await publish(ctx, data, suspend ? "paused" : "serving");
+  if (!suspend) await commit();
+}
+
 /**
  * Reads the job's kind, then runs JOB_STEPS[kind], each its own step.do:
  * the recheck (state and the kind's TRANSITIONS) first, except for cleanup.
@@ -409,12 +449,14 @@ async function operate(
       break;
     case "suspend":
       await s("pause", LEASED_STEP, async () => {
-        if (job.shared) await setSharedMode(ctx, job.installId, "paused");
+        if (job.busTransition) await busMode(ctx, job, true);
+        else if (job.shared) await setSharedMode(ctx, job.installId, "paused");
         else
           await (await p(job)).pause(job.installId, "paused", {
             kind: "suspend",
           });
-        await transient(modeStatement(ctx, job.installId, "paused").run());
+        if (!job.busTransition)
+          await transient(modeStatement(ctx, job.installId, "paused").run());
         // #1182: then the sockets opened before the pause; never throws.
         const { outcome: closeSockets, attempts } =
           await closeInstallSocketsCounted(ctx, job.installId);
@@ -427,24 +469,28 @@ async function operate(
         );
         return { mode: "paused", closeSockets };
       });
-      await s("record", undefined, () =>
-        record(
-          ctx,
-          "UPDATE install_lifecycle SET suspended_at = COALESCE(suspended_at, ?2), suspend_reason = ?3, updated_at = ?2 WHERE install_id = ?1",
-          job.installId,
-          ctx.io.now(),
-          job.args.reason ?? null,
-        ),
+      await s("record", undefined, async () =>
+        job.busTransition
+          ? { changed: 1 }
+          : record(
+              ctx,
+              "UPDATE install_lifecycle SET suspended_at = COALESCE(suspended_at, ?2), suspend_reason = ?3, updated_at = ?2 WHERE install_id = ?1",
+              job.installId,
+              ctx.io.now(),
+              job.args.reason ?? null,
+            ),
       );
       break;
     case "resume":
-      await s("record", undefined, () =>
-        record(
-          ctx,
-          "UPDATE install_lifecycle SET suspended_at = NULL, suspend_reason = NULL, updated_at = ?2 WHERE install_id = ?1",
-          job.installId,
-          ctx.io.now(),
-        ),
+      await s("record", undefined, async () =>
+        job.busTransition
+          ? { changed: 0 }
+          : record(
+              ctx,
+              "UPDATE install_lifecycle SET suspended_at = NULL, suspend_reason = NULL, updated_at = ?2 WHERE install_id = ?1",
+              job.installId,
+              ctx.io.now(),
+            ),
       );
       await s("unpause", LEASED_STEP, async () => {
         // The install's bus suspend marker goes first: HOSTS is still paused,
@@ -453,6 +499,13 @@ async function operate(
         // (RESUME_JOB_MIN_VERSION) throws on a non-ok outcome, so the step
         // retries and the job goes red before HOSTS flips; an older install
         // rejects the unknown job, so it never fails the resume.
+        if (
+          job.busTransition &&
+          !(await ctx.env.PLATFORM_DB.prepare(busJob(false))
+            .bind(job.installId, jobId, ctx.io.now())
+            .first())
+        )
+          throw refused("bus suspension changed");
         const clear = await clearInstallSuspendMarker(ctx, job.installId);
         await auditResumeClear(
           ctx,
@@ -463,14 +516,16 @@ async function operate(
         );
         if (
           clear.outcome !== "ok" &&
-          (await installHasResumeJob(ctx, job.installId))
+          (job.busTransition || (await installHasResumeJob(ctx, job.installId)))
         )
           throw new Error(
             `resume: the install's bus suspend marker was not cleared (${clear.outcome} after ${clear.attempts} attempts)`,
           );
-        if (job.shared) await setSharedMode(ctx, job.installId, "serving");
+        if (job.busTransition) await busMode(ctx, job, false);
+        else if (job.shared) await setSharedMode(ctx, job.installId, "serving");
         else await (await p(job)).unpause(job.installId, { kind: "resume" });
-        await transient(modeStatement(ctx, job.installId, "serving").run());
+        if (!job.busTransition)
+          await transient(modeStatement(ctx, job.installId, "serving").run());
         return { mode: "serving" };
       });
       break;
@@ -1283,11 +1338,21 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       .first())
   )
     throw refused("invalid interactive cleanup");
+  const busTransition =
+    env === "staging" &&
+    !!ctx.env.REDLINE_CONTROL &&
+    row?.topology === "shared" &&
+    row.test_hooks === 1 &&
+    (kind === "suspend" || kind === "resume") &&
+    !!(await ctx.env.PLATFORM_DB.prepare(busJob(kind === "suspend"))
+      .bind(job.install_id, jobId, ctx.io.now())
+      .first());
   if (
     row?.topology === "shared" &&
     ((row.test_hooks === 1 &&
       !expiry &&
       !interactiveCleanup &&
+      !busTransition &&
       kind !== "redline_creds") ||
       ["upgrade", "rollback", "release_lease"].includes(kind) ||
       (kind === "redline_creds" &&
@@ -1313,6 +1378,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   const out: ManageJob = {
     ...(expiry ? { expiry } : {}),
     ...(interactiveCleanup ? { interactiveCleanup: true } : {}),
+    ...(busTransition ? { busTransition: true } : {}),
     ...(row?.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,

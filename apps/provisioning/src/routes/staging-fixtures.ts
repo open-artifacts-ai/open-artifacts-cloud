@@ -112,9 +112,11 @@ async function restoreBus(
   revision: number,
   now: number,
 ) {
-  const sql = `SELECT f.install_id, j.id, j.request_id FROM ${FIXTURES}
+  const sql = `SELECT f.install_id, j.id, j.request_id,f.topology FROM ${FIXTURES}
     JOIN jobs j ON j.id=(SELECT id FROM jobs
-      WHERE install_id=f.install_id AND kind IN ('suspend','resume') AND status='done'
+      WHERE install_id=f.install_id AND kind IN ('suspend','resume')
+        AND (status='done' OR (f.topology='shared' AND kind='suspend' AND status='failed'
+          AND st.suspended_at BETWEEN created_at AND updated_at))
       ORDER BY created_at DESC,id DESC LIMIT 1)
     WHERE f.role='rl-busb' AND f.role_state='retained' AND f.operator_hold=0 AND f.migration_held=0
       AND st.state='suspended' AND st.install_state='active' AND st.suspend_reason=?2
@@ -132,8 +134,21 @@ async function restoreBus(
   ];
   const job = await a.env.PLATFORM_DB.prepare(sql)
     .bind(...bindings)
-    .first<{ install_id: string; id: string; request_id: string }>();
+    .first<{
+      install_id: string;
+      id: string;
+      request_id: string;
+      topology: string;
+    }>();
   if (!job || !/^rl\d+-\d+-busb-suspend$/.test(job.request_id)) return;
+  // Never reuse a failed recovery forever. Retries in one signed attempt
+  // coalesce, but a later maintenance attempt can recover after a hold.
+  const attempt = signedAttempt(a.principal);
+  if (job.topology === "shared" && !attempt) return;
+  const requestId =
+    job.topology === "shared"
+      ? "resume-" + job.id + "-" + attempt
+      : "fixture-resume-" + job.id;
   await lifecycleWrite(
     {
       ...a,
@@ -141,18 +156,19 @@ async function restoreBus(
       reach: "own",
       input: {
         params: { id: job.install_id },
-        body: { requestId: "fixture-resume-" + job.id },
+        body: { requestId },
       },
     },
-    [
-      guard(
+    {
+      suspendId: job.id,
+      check: guard(
         a.env,
         sql + " AND j.id=?6 AND j.request_id=?7",
         ...bindings,
         job.id,
         job.request_id,
       ),
-    ],
+    },
   );
 }
 

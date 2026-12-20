@@ -486,7 +486,7 @@ const createPrincipal = (p: Principal) => fieldRulesOf(p.kind) ?? "admin";
 /** R5-R13, R26, R29 and R30: one handler, the route's planner. */
 export async function lifecycleWrite(
   a: HandlerArgs,
-  before?: D1PreparedStatement[],
+  recovery?: { suspendId: string; check: D1PreparedStatement },
 ): Promise<RouteResult> {
   const route = a.route;
   const plan = PLANS[route];
@@ -498,7 +498,7 @@ export async function lifecycleWrite(
   const row = await loadInReach(a.env, id, a.principal, a.reach);
   const isolated =
     row.topology === "shared" && row.test_hooks === 1
-      ? await sharedRunWrite(a, id, row.slug, route, body)
+      ? await sharedRunWrite(a, id, row.slug, route, body, recovery?.suspendId)
       : null;
   if (route === "R11") {
     const f = checkPurgeFields(body, createPrincipal(a.principal));
@@ -526,7 +526,7 @@ export async function lifecycleWrite(
   return accept(w, {
     job,
     before: [
-      ...(before ?? []),
+      ...(recovery ? [recovery.check] : []),
       ...(isolated ? [isolated.check] : []),
       ...(a.env.OA_ENV === "staging"
         ? [

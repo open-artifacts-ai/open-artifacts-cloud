@@ -907,50 +907,55 @@ it("nightly proves both attempts and both retained bus endpoints, and invalidate
   ).toEqual({ slug: "rl-busb-g2", role_state: "preparing" });
 });
 
+async function sharedRole(role: "rl-busa" | "rl-busb" | "rl-agents") {
+  const { e, a } = await seed();
+  await mark(REHEARSED);
+  const binding = await verifiedRole(role, undefined, true);
+  const id = binding.installId;
+  const actor = "oidc:1444667242";
+  const isMember = role === "rl-agents";
+  const p = {
+    ...(isMember ? member : principal),
+    fixtureAttempt: "2",
+    actorKey: actor + (isMember ? TEST_MEMBER.actorSuffix : ""),
+  };
+  const surface = {
+    kind: "http" as const,
+    client: {
+      ip: "192.0.2.1",
+      host: "api." + STAGING_APP,
+      origin: "https://api." + STAGING_APP,
+    },
+  };
+  const expiry = Date.now() + 60000;
+  await db
+    .prepare(
+      "UPDATE installs SET topology='shared',owner_email=?,rl_ns=-8,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+    )
+    .bind(REDLINE_OWNER, id, id)
+    .run();
+  await insert("shared_workspaces", { install_id: id, sealed: "test" });
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=?),lease_id='suite-123-2',expires_at=? WHERE install_id=?",
+    )
+    .bind(id, expiry, id)
+    .run();
+  await insert("staging_fixture_sets", {
+    environment: "staging",
+    revision: 1,
+    target,
+    published_target: target,
+    bindings: JSON.stringify({ [role]: binding }),
+    updated_at: 1,
+  });
+  return { e, a, id, binding, p, surface, expiry, isMember };
+}
 it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
   "fences %s shared R26 and sealed R15 by signed attempt, published generation and live lease",
   async (role) => {
-    const { e } = await seed();
-    await mark(REHEARSED);
-    const binding = await verifiedRole(role, undefined, true);
-    const id = binding.installId;
-    const actor = "oidc:1444667242";
-    const isMember = role === "rl-agents";
-    const p = {
-      ...(isMember ? member : principal),
-      fixtureAttempt: "2",
-      actorKey: actor + (isMember ? TEST_MEMBER.actorSuffix : ""),
-    };
-    const surface = {
-      kind: "http" as const,
-      client: {
-        ip: "192.0.2.1",
-        host: "api." + STAGING_APP,
-        origin: "https://api." + STAGING_APP,
-      },
-    };
-    const expiry = Date.now() + 60000;
-    await db
-      .prepare(
-        "UPDATE installs SET topology='shared',owner_email=?,rl_ns=-8,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
-      )
-      .bind(REDLINE_OWNER, id, id)
-      .run();
-    await insert("shared_workspaces", { install_id: id, sealed: "test" });
-    await db
-      .prepare(
-        "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=?),lease_id='suite-123-2',expires_at=? WHERE install_id=?",
-      )
-      .bind(id, expiry, id)
-      .run();
-    await insert("staging_fixture_sets", {
-      environment: "staging",
-      revision: 1,
-      target,
-      published_target: target,
-      bindings: JSON.stringify({ [role]: binding }),
-      updated_at: 1,
-    });
+    const { e, id, binding, p, surface, expiry, isMember } =
+      await sharedRole(role);
     const requestId = isMember ? "test-member-123-2" : "rl123-2-creds-" + role;
     const issue = (fixtureAttempt: string, request = requestId) =>
       call(
@@ -1059,5 +1064,124 @@ it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
         .bind(jobId)
         .first("sealed"),
     ).toBe("blob");
+  },
+);
+
+it.each(["resume", "cleanup", "recovery"])(
+  "only resumes a signed shared bus suspension via %s",
+  async (mode) => {
+    const { a, e, id, p, surface, expiry } = await sharedRole("rl-busb");
+    const suspend = (attempt = "2", reason = BUS_TEST_SUSPENSION) =>
+      call(
+        e,
+        { ...p, fixtureAttempt: attempt },
+        "R7",
+        { params: { id }, body: { requestId: "rl123-2-busb-suspend", reason } },
+        surface,
+      );
+    const resume = (requestId: string) =>
+      call(e, p, "R8", { params: { id }, body: { requestId } }, surface);
+    expect((await suspend()).code).toBe("forbidden");
+    await insert("staging_fixture_leases", {
+      lease_id: "suite-123-2",
+      install_id: id,
+      generation: 1,
+      run_id: "123-2",
+      purpose: "nightly",
+      created_at: 1,
+      expires_at: expiry,
+    });
+    expect((await suspend("1")).code).toBe("forbidden");
+    expect((await suspend("2", "other reason")).code).toBe("forbidden");
+    const pause = await suspend();
+    expect(pause.status, pause.code).toBe(202);
+    const jobId = pause.body.job.id;
+    const now = Date.now();
+    await db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='paused',suspended_at=?,suspend_reason=? WHERE install_id=?",
+      )
+      .bind(now, BUS_TEST_SUSPENSION, id)
+      .run();
+    await db
+      .prepare("UPDATE jobs SET status=?,updated_at=? WHERE id=?")
+      .bind(mode === "recovery" ? "failed" : "done", now, jobId)
+      .run();
+    const recovery = "resume-" + jobId + "-123-3";
+    expect((await resume(recovery)).code).toBe("forbidden");
+    expect((await resume("rl123-1-busb-resume")).code).toBe("forbidden");
+    if (mode === "recovery") {
+      const repair = async (attempt = "3") => {
+        await fixtureRoute(
+          { ...a, principal: { ...p, fixtureAttempt: attempt }, surface },
+          body,
+        );
+        return (
+          await db
+            .prepare("SELECT request_id FROM jobs WHERE kind='resume'")
+            .all()
+        ).results;
+      };
+      expect(await repair()).toEqual([]);
+      await db
+        .prepare(
+          "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
+        )
+        .bind(now, id)
+        .run();
+      await db
+        .prepare(
+          "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect(await repair()).toEqual([]);
+      await db
+        .prepare(
+          "UPDATE staging_fixtures SET operator_hold=0 WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect((await resume(recovery)).code).toBe("forbidden");
+      expect(await repair()).toEqual([{ request_id: recovery }]);
+      expect(await repair()).toHaveLength(1);
+      await db
+        .prepare("UPDATE jobs SET status='failed' WHERE request_id=?")
+        .bind(recovery)
+        .run();
+      expect(await repair()).toHaveLength(1);
+      expect(await repair("4")).toHaveLength(2);
+    } else {
+      const rid =
+        mode === "resume"
+          ? "rl123-2-busb-resume"
+          : "rl123-2-rl-busb-cleanup-resume";
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET suspend_reason='operator' WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect((await resume(rid)).code).toBe("forbidden");
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET suspend_reason=? WHERE install_id=?",
+        )
+        .bind(BUS_TEST_SUSPENSION, id)
+        .run();
+      const restarted = await resume(rid);
+      expect(restarted.status, restarted.code).toBe(202);
+      await db
+        .prepare("UPDATE jobs SET status='done' WHERE id=?")
+        .bind(restarted.body.job.id)
+        .run();
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='serving',suspended_at=NULL,suspend_reason=NULL WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect((await resume(rid)).body.job.id).toBe(restarted.body.job.id);
+    }
   },
 );
