@@ -1611,7 +1611,7 @@ it("resumes a failed owner's interrupted allocation purge only after expiry", as
   p.deleted(installId);
 });
 
-it.each(["bus", "member", "late", "wrong attempt"] as const)(
+it.each(["bus", "member", "late", "wrong attempt", "stale proof"] as const)(
   "rechecks the retained grant before rotating and sealing (%s)",
   async (scenario) => {
     const member = scenario === "member";
@@ -1657,12 +1657,23 @@ it.each(["bus", "member", "late", "wrong attempt"] as const)(
           : "rl815-3-creds-rl-busa",
       args: { revoke: false, recipientKey },
     });
+    const version = () =>
+      w.db.prepare("SELECT row_version FROM installs WHERE id=?").get(installId)
+        ?.row_version;
+    const verified = () =>
+      w.db
+        .prepare(
+          "SELECT verified_row_version FROM staging_fixtures WHERE install_id=?",
+        )
+        .get(installId)?.verified_row_version;
+    const before = Number(version());
+    const proof = scenario === "stale proof" ? before - 1 : before;
     const lease = member ? "member-" + id : "suite-815-3";
     w.db
       .prepare(
-        "UPDATE staging_fixtures SET lease_id=?,expires_at=?,verified_version=? WHERE install_id=?",
+        "UPDATE staging_fixtures SET lease_id=?,expires_at=?,verified_version=?,verified_row_version=? WHERE install_id=?",
       )
-      .run(lease, now + 60000, target, installId);
+      .run(lease, now + 60000, target, proof, installId);
     w.db
       .prepare(
         "INSERT INTO staging_fixture_leases(lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES (?,?,1,'815-3',?,?,?)",
@@ -1729,9 +1740,13 @@ it.each(["bus", "member", "late", "wrong attempt"] as const)(
     if (scenario === "wrong attempt") {
       expect(w.job(id)?.status).toBe("failed");
       expect(forTenant).not.toHaveBeenCalled();
+      expect(version()).toBe(before);
+      expect(verified()).toBe(proof);
       expect(key).toBe(old);
       return;
     }
+    expect(version()).toBe(before + 1);
+    expect(verified()).toBe(scenario === "stale proof" ? proof : before + 1);
     expect(key).not.toBe(old);
     expect(w.job(id)?.status).toBe("done");
     if (scenario === "late") {
