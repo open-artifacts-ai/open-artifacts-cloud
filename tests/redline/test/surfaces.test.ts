@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTENT_POLICY,
   OAUTH_PROVIDER_ROUTES,
@@ -8,20 +7,21 @@ import {
   ROUTE_POLICY,
   TEAM_ROUTES,
   TOOL_POLICY,
-} from "../../../apps/server/src/auth/route-policy-table.ts";
-import { FOREIGN_CALLERS } from "../../../apps/server/test/authz/expect.ts";
+} from "@oa/server/src/auth/route-policy-table.ts";
+import { FOREIGN_CALLERS } from "@oa/server/test/authz/expect.ts";
 import {
   ORG_SURFACES,
   SPACE_SURFACES,
   SURFACES,
-} from "../../../apps/server/test/authz/surfaces.ts";
-import { pinnedContract } from "../../../packages/provision/contract/read.ts";
+} from "@oa/server/test/authz/surfaces.ts";
 import {
   TEST_GROUP_ID,
   TEST_HOOK_REFUSALS,
   TEST_OTP_OUTCOMES,
   TestDirectoryGroupsInputSchema,
-} from "../../../packages/shared/src/hosted/test-hooks.ts";
+} from "@oa/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import { slot, slotValue } from "../src/creds.ts";
 import {
   HOOK_OTP_OUTCOMES,

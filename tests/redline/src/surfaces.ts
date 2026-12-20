@@ -7,14 +7,14 @@ import {
   type Policy,
   ROUTE_POLICY,
   TOOL_POLICY,
-} from "../../../apps/server/src/auth/route-policy-table.ts";
+} from "@oa/server/src/auth/route-policy-table.ts";
 import {
   expected,
   FOREIGN_CALLERS,
   type ForeignCaller,
   orgExpected,
   spaceExpected,
-} from "../../../apps/server/test/authz/expect.ts";
+} from "@oa/server/test/authz/expect.ts";
 import {
   hiddenToolAnswer,
   needsCookie,
@@ -26,7 +26,7 @@ import {
   SPACE_SURFACES,
   type SpaceTarget,
   SURFACES,
-} from "../../../apps/server/test/authz/surfaces.ts";
+} from "@oa/server/test/authz/surfaces.ts";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import type { HostedContract } from "../../../packages/provision/contract/schema.ts";
 import {

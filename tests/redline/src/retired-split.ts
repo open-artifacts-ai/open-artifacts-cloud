@@ -1,9 +1,9 @@
-import { CALLERS } from "../../../apps/server/test/authz/expect.ts";
+import { CALLERS } from "@oa/server/test/authz/expect.ts";
 import {
   ORG_SURFACES,
   SPACE_SURFACES,
   SURFACES,
-} from "../../../apps/server/test/authz/surfaces.ts";
+} from "@oa/server/test/authz/surfaces.ts";
 import { PROBES, type ProbeId } from "./provisioning.ts";
 import type { Retired } from "./retired.ts";
 import { RETIRED_SURFACE_NAMES } from "./retired-surface-names.ts";

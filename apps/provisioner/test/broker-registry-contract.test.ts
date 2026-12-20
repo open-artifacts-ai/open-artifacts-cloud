@@ -9,19 +9,17 @@
 // Moved from apps/auth-broker/test/registry-contract.test.ts (#1056): the
 // broker is public and must not depend on @oa/provision, so the contract
 // lives on the hosted side, in the provisioner (the registry's writer), and
-// reads the broker and @oa/auth-core by relative path. As the provisioner's
+// reads the broker and @oa/auth-core through workspace packages. As the provisioner's
 // other suites do, it builds its own binding: an in-memory KV with the one
 // method the reader calls (get(key, "json")), plus put and delete.
-import { registryEntry, registryKey } from "@oa/provision/names";
-import { beforeEach, describe, expect, it } from "vitest";
-import {
-  keyId,
-  publicFromPkcs8,
-} from "../../../packages/auth-core/src/index.js";
+
 import {
   clearRegistryCache,
   lookupInstall,
-} from "../../auth-broker/src/registry.js";
+} from "@oa/auth-broker/src/registry.ts";
+import { keyId, publicFromPkcs8 } from "@oa/auth-core";
+import { registryEntry, registryKey } from "@oa/provision/names";
+import { beforeEach, describe, expect, it } from "vitest";
 
 /** The KV surface lookupInstall uses, in memory. */
 function memoryKv() {

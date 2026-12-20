@@ -18,6 +18,7 @@
     "../src",
     "../vitest.config.ts",
     "../vitest.node.config.ts",
+    "../vitest.gmail.config.ts",
     "../../server/src/build-flags.d.ts"
   ]
 }

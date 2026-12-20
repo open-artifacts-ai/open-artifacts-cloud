@@ -1,9 +1,9 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix, relative } from "node:path";
 import * as shared from "@oa/shared";
+import { R } from "@oa/shared";
 import ts from "typescript";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
-import { R } from "../../../packages/shared/src/routes.ts";
 
 /** Only the pre-v1 pin needs the handler scanner. Missing or invalid v1
  * data must never silently select the legacy path. */
@@ -35,7 +35,7 @@ export function pinnedRoutes(
  * `<METHOD> ?<expression>`.
  */
 
-export const SERVER_SRC = join(import.meta.dirname, "../../../apps/server/src");
+export const SERVER_SRC = join(import.meta.dirname, "@oa/server/src");
 
 export interface SourceFile {
   path: string;
