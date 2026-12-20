@@ -1176,6 +1176,21 @@ it.each([
     expect(await status()).toBe(404);
     w.db.prepare("UPDATE jobs SET actor_kind='oidc' WHERE id=?").run(signup);
     expect(await status()).toBe(200);
+    // A failed create can wake for teardown only, even if a stale route
+    // and active install row would otherwise allow ordinary traffic.
+    w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(signup);
+    expect((await fixture.fetch(request(id))).status).toBe(404);
+    w.db
+      .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+      .run(signup);
+    expect(await status()).toBe(404);
+    expect(await (await fixture.fetch(request(id))).json()).toMatchObject({
+      serving: false,
+    });
+    w.db.prepare("UPDATE jobs SET status='done' WHERE id=?").run(signup);
+    w.db
+      .prepare("UPDATE signups SET status='ready' WHERE signup_id=?")
+      .run(signup);
     w.db
       .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
       .run(id);
