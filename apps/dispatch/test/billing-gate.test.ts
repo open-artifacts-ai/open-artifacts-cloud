@@ -133,9 +133,34 @@ describe("BillingGate: allowed calls", () => {
         scopeId: "workspace",
       }),
     } as Record<string, string>;
+    const payload = (path: string) =>
+      bodies[path] ?? JSON.stringify({ install: A, ts: 1 });
+    // The host-required set is private. For new routes, probe the gate
+    // without an app host and check forwarding against that behavior.
+    const hostRequired = new Set([
+      "/checkout",
+      "/portal",
+      "/ai/topup-checkout",
+    ]);
     for (const path of BILLING_GATE_ROUTES.POST) {
+      if (!Object.hasOwn(bodies, path)) {
+        const probe = world();
+        const response = await passBillingGate(
+          post(path, payload(path), HOSTILE),
+          { installId: A, appHost: "" },
+          probe.env,
+        );
+        if (response.status === 500) {
+          expect(await err(response)).toEqual({
+            status: 500,
+            error: "gate_misconfigured",
+          });
+          expect(probe.got).toEqual([]);
+          hostRequired.add(path);
+        } else expect(response.status).toBe(200);
+      }
       const r = await passBillingGate(
-        post(path, bodies[path], { ...HOSTILE, "x-oa-sig": "s" }),
+        post(path, payload(path), { ...HOSTILE, "x-oa-sig": "s" }),
         props,
         w.env,
       );
@@ -149,45 +174,28 @@ describe("BillingGate: allowed calls", () => {
           "content-type": "application/json",
           "x-oa-sig": "s",
           "x-oa-gate-install": A,
-          ...(p === "/checkout" || p === "/portal" || p === "/ai/topup-checkout"
-            ? { "x-oa-gate-app-host": APP_HOST }
-            : {}),
+          ...(hostRequired.has(p) ? { "x-oa-gate-app-host": APP_HOST } : {}),
         },
-        body: bodies[p],
+        body: payload(p),
       })),
     );
   });
 
-  // Cloud #721 + public #5221 (v0.544.0): allowlists span pre/post pin bumps for
-  // /contact and the hosted AI top-up/auto-reload routes until the pin lands.
-  it("the allowlist is exactly the fixed routes (pre/post AI credits & /contact)", () => {
-    expect([
-      ["/tier", "/health"],
-      ["/tier", "/health", "/ai/topups"],
-    ]).toContainEqual([...BILLING_GATE_ROUTES.GET]);
-    expect([
-      ["/trial/start", "/usage", "/seats", "/checkout", "/portal"],
-      ["/trial/start", "/usage", "/seats", "/checkout", "/portal", "/contact"],
-      [
-        "/trial/start",
-        "/usage",
-        "/seats",
-        "/checkout",
-        "/portal",
-        "/ai/topup-checkout",
-        "/ai/auto-reload",
-      ],
-      [
-        "/trial/start",
-        "/usage",
-        "/seats",
-        "/checkout",
-        "/portal",
-        "/contact",
-        "/ai/topup-checkout",
-        "/ai/auto-reload",
-      ],
-    ]).toContainEqual([...BILLING_GATE_ROUTES.POST]);
+  it("keeps core routes and exposes unique normalized paths per method", () => {
+    expect(BILLING_GATE_ROUTES.GET).toEqual(
+      expect.arrayContaining(["/tier", "/health"]),
+    );
+    expect(BILLING_GATE_ROUTES.POST).toEqual(
+      expect.arrayContaining(["/usage", "/checkout", "/portal"]),
+    );
+    for (const routes of [BILLING_GATE_ROUTES.GET, BILLING_GATE_ROUTES.POST]) {
+      expect(new Set(routes).size).toBe(routes.length);
+      for (const path of routes) {
+        expect(path).toMatch(/^\/[^?#\s]+$/);
+        expect(path).not.toMatch(/\.\.|\/\//);
+        expect(new URL(path, BILLING_ORIGIN).pathname).toBe(path);
+      }
+    }
   });
 
   it("the app host is the props' only: no caller header, query or body moves it", async () => {

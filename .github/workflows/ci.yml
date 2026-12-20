@@ -560,6 +560,19 @@ jobs:
             echo "::endgroup::"
             echo "test ran: $d"
           done < "$PLAN/shard.txt"
+      - name: Bundle and smoke-test prodclean-monitor
+        if: ${{ steps.ro.outputs.pin_only != 'true' && matrix.shard == 'other' }}
+        working-directory: public
+        run: |
+          pnpm --filter @oa/inventory bundle:monitor
+          set +e
+          out="$(env -i PATH="$PATH" NODE_NO_WARNINGS=1 node apps/inventory/dist/prodclean-monitor.mjs 2>&1)"
+          code=$?
+          set -e
+          if [ "$out" != "prod-clean: fail (not_configured)" ] || [ "$code" -eq 0 ]; then
+            echo "::error::prodclean-monitor smoke failed (exit=$code): $out"
+            exit 1
+          fi
       - if: ${{ steps.ro.outputs.pin_only != 'true' && startsWith(matrix.shard, 'root-') }}
         name: test (private scripts/ci, scripts/ops and scripts/audit)
         working-directory: public

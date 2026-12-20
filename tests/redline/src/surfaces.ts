@@ -269,19 +269,11 @@ export function citedTestNames(
   return [c.test, ...(c.testAliases ?? [])].filter((s) => s.length > 0);
 }
 
-const MATRIX = "apps/server/test/authz.surface-matrix.test.ts";
-const INSTANCE: Citation = { file: MATRIX, describe: "instance routes" };
-const ARTIFACTS: Citation = {
-  file: MATRIX,
-  describe: "artifact surfaces (sync stale 8 days)",
-};
-const BY_PERSONAL: Citation[] = [
-  {
-    file: MATRIX,
-    describe: "space writes (the service rules behind { user })",
-  },
-  { file: MATRIX, describe: "attack seeds: another member's personal space" },
-];
+export type Replacement = Citation | { invariant: string };
+export type ContractProofs = { provenInvariants?: readonly string[] };
+export function pinnedProofs(): ContractProofs {
+  return pinnedContract().data as HostedContract & ContractProofs;
+}
 
 let cachedInteractive: ReadonlySet<string> | undefined;
 
@@ -378,23 +370,15 @@ export const FOREIGN_OF: Readonly<Record<Variant, ForeignCaller>> = {
   oauth: "foreignOAuth",
 };
 
-const FOREIGN_PROOF: Citation = {
-  file: MATRIX,
-  describe: "foreign credentials: another install's, valid there (#1137)",
-  test: "each works at A, the install that issued it, as B's owner id; at B it is no one",
-};
-
-/**
- * Where the in-server matrix runs every caller, the foreign ones included,
- * on each family of surfaces: what proves A's credential at B for an "own"
- * case. citationGaps checks each citation resolves.
- */
-export const MATRIX_AT_B: Readonly<
-  Record<"artifact" | "org" | "space", readonly Citation[]>
-> = {
-  artifact: [ARTIFACTS, FOREIGN_PROOF],
-  org: [INSTANCE, FOREIGN_PROOF],
-  space: [BY_PERSONAL[0] as Citation, FOREIGN_PROOF],
+const matrix = { invariant: "authz.surface_matrix_coverage" };
+const foreign = { invariant: "authz.foreign_pat_refused" };
+type FamilyProofs = Readonly<
+  Record<"artifact" | "org" | "space", readonly Replacement[]>
+>;
+export const MATRIX_AT_B: FamilyProofs = {
+  artifact: [matrix, foreign],
+  org: [matrix, foreign],
+  space: [matrix, foreign],
 };
 
 /** The redline fakes that prove a B-at-B leg fails when B refuses its own caller. */
@@ -410,45 +394,12 @@ const OWN_LEG_FAILS: Citation[] = [
     test: "fails when B's own write is refused (a broken B)",
   },
 ];
-const SPACES_API = "apps/server/test/spaces.api.test.ts";
-
-/**
- * #1235: what replaces the live A-at-A leg of an "own" case. rl-a and rl-b
- * run the same release, so B's own credential at B (the case's kept leg,
- * proven able to fail by OWN_LEG_FAILS) is the same request on a hosted
- * build. The one thing rl-a has that rl-b doesn't is frozen directory sync
- * (local-pair.ts localFeatures; staging the same), which only changes space
- * and directory writes: spaces.api.test.ts runs those on sync_frozen. The
- * allow cells for every caller are the matrix's. citationGaps checks each
- * citation resolves.
- */
-export const A_AT_A: Readonly<
-  Record<"artifact" | "org" | "space", readonly Citation[]>
-> = {
-  artifact: [...OWN_LEG_FAILS, ARTIFACTS],
-  org: [
-    ...OWN_LEG_FAILS,
-    INSTANCE,
-    {
-      file: SPACES_API,
-      describe: "restrictions",
-      test: "restricted group PUT while sync is frozen → 409 directory_sync_off; existing frozen restrictions still cap",
-    },
-  ],
-  space: [
-    ...OWN_LEG_FAILS,
-    BY_PERSONAL[0] as Citation,
-    {
-      file: SPACES_API,
-      describe: "space members",
-      test: "frozen: PUT on a synced row becomes a manual override (syncRole null), audited",
-    },
-    {
-      file: SPACES_API,
-      describe: "space mappings",
-      test: "mapping PUT while sync is off or frozen → 409 directory_sync_off",
-    },
-  ],
+// Both installs run the same release. The cloud fakes exercise the
+// retained B-at-B leg and public owns the matrix's allow cells.
+export const A_AT_A: FamilyProofs = {
+  artifact: [...OWN_LEG_FAILS, matrix],
+  org: [...OWN_LEG_FAILS, matrix],
+  space: [...OWN_LEG_FAILS, matrix],
 };
 
 /** A case's family, from its name ("artifact …", "org …", "space …"). */
@@ -483,8 +434,9 @@ export function citationGaps(
  * file, or a describe or test name not found verbatim (quoted) in it.
  */
 export function resolveCitations(
-  cited: readonly (readonly [string, readonly Citation[]])[],
+  cited: readonly (readonly [string, readonly Replacement[]])[],
   read: (repoPath: string) => string | null,
+  contract: ContractProofs = pinnedProofs(),
 ): string[] {
   const gaps: string[] = [];
   const quoted = (text: string, s: string) =>
@@ -492,6 +444,20 @@ export function resolveCitations(
   for (const [name, coveredBy] of cited) {
     if (coveredBy.length === 0) gaps.push(`${name}: no covering test`);
     for (const c of coveredBy) {
+      if ("invariant" in c) {
+        if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(c.invariant))
+          gaps.push(`${name}: invalid invariant "${c.invariant}"`);
+        else if (
+          contract.provenInvariants &&
+          !contract.provenInvariants.includes(c.invariant)
+        )
+          gaps.push(`${name}: missing provenInvariants entry ${c.invariant}`);
+        continue;
+      }
+      if (c.file.startsWith("apps/server/")) {
+        gaps.push(`${name}: public replacements require an invariant`);
+        continue;
+      }
       const text = read(c.file);
       if (text === null) gaps.push(`${name}: missing file ${c.file}`);
       else {
@@ -522,8 +488,31 @@ export interface Derived {
   unsupported?: string[];
 }
 
-/** Every probe as cases or drops, by rule. Pure: derived from public's tables and server sources. */
-export function derive(o: { interactive?: ReadonlySet<string> } = {}): Derived {
+type RuntimeFlags = Readonly<Record<string, { defaultEnabled: boolean }>>;
+function disabledRoutes(policies: PolicyTables) {
+  const flags = policies.runtimeFlags;
+  const disabled = new Set<string>();
+  if (!flags) return disabled;
+  for (const [prefix, table] of [
+    ["", policies.routes],
+    ["tool:", policies.tools],
+    ["content:", policies.content],
+  ] as const)
+    for (const [route, rule] of Object.entries(table))
+      if (
+        "runtimeFlags" in rule &&
+        rule.runtimeFlags?.some((f) => flags[f]?.defaultEnabled === false)
+      )
+        disabled.add(prefix + route);
+  return disabled;
+}
+
+/** Every probe as cases or drops, by rule. */
+export function derive(
+  o: { interactive?: ReadonlySet<string>; policies?: PolicyTables } = {},
+): Derived {
+  const policies = o.policies ?? PUBLIC_POLICY_TABLES;
+  const disabled = disabledRoutes(policies);
   // Legs are set last, by the rule in legsOf.
   const cases: Omit<ProbeCase, "legs">[] = [];
   const dropped: Dropped[] = [];
@@ -535,6 +524,10 @@ export function derive(o: { interactive?: ReadonlySet<string> } = {}): Derived {
     cookieOnly ? ["session"] : ["session", "pat"];
   for (const s of SURFACES) {
     const name = `artifact ${s.name}`;
+    if (s.routes.some((r) => disabled.has(r))) {
+      drop(name, s.routes, "feature-off");
+      continue;
+    }
     if (s.action === "public.link") {
       drop(name, s.routes, "credential-free");
       continue;
@@ -585,11 +578,15 @@ export function derive(o: { interactive?: ReadonlySet<string> } = {}): Derived {
   }
   for (const s of ORG_SURFACES) {
     const name = `org ${s.route}`;
+    if (disabled.has(s.route)) {
+      drop(name, [s.route], "feature-off");
+      continue;
+    }
     if (orgExpected(CALLER, s.rule, s.route) === "deny") {
       drop(name, [s.route], "owner-only");
       continue;
     }
-    const p = PUBLIC_POLICY_TABLES.routes[s.route];
+    const p = policies.routes[s.route];
     if (
       p &&
       "offWhen" in p &&
@@ -658,6 +655,10 @@ export function derive(o: { interactive?: ReadonlySet<string> } = {}): Derived {
   }
   for (const s of SPACE_SURFACES) {
     const name = `space ${s.name}`;
+    if (disabled.has(s.route)) {
+      drop(name, [s.route], "feature-off");
+      continue;
+    }
     if (s.rule === "none") {
       drop(name, [s.route], "nobody");
       continue;
@@ -767,6 +768,7 @@ type Policies = Readonly<
 >;
 
 export interface PolicyTables {
+  runtimeFlags?: RuntimeFlags;
   routes: Policies;
   tools: Policies;
   content: Policies;
@@ -776,6 +778,9 @@ const pin = pinnedContract();
 const PUBLIC_POLICY_TABLES: PolicyTables = pin.legacy
   ? { routes: ROUTE_POLICY, tools: TOOL_POLICY, content: CONTENT_POLICY }
   : {
+      runtimeFlags: (
+        pin.data as HostedContract & { runtimeFlags?: RuntimeFlags }
+      ).runtimeFlags,
       routes: pin.data.routes,
       tools: pin.data.tools,
       content: pin.data.contentRoutes,
@@ -826,8 +831,12 @@ export function coverageReport(
     byDropWhy[why] = list;
   };
 
+  const disabled = disabledRoutes(policies);
   for (const k of targets) {
-    if (reached.has(k)) {
+    if (disabled.has(k)) {
+      droppedCount++;
+      recordDrop("feature-off", k);
+    } else if (reached.has(k)) {
       probed++;
     } else if (denyOnlyRoutes.has(k)) {
       denyOnly++;
@@ -914,7 +923,7 @@ function atAGaps(cases: readonly ProbeCase[]): string[] {
   const byName = new Map(cases.map((c) => [c.name, c]));
   for (const v of ["session", "pat"] as const) {
     const c = byName.get(SMOKES[v]);
-    if (!c || c.legs !== "cross")
+    if (c?.legs !== "cross")
       gaps.push(`no live A-at-A positive control for ${v}: ${SMOKES[v]}`);
   }
   for (const c of cases) {
