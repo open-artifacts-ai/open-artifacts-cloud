@@ -77,7 +77,7 @@ export async function exchange(
       r.status === "ready" &&
       (!r.bindings ||
         !Number.isSafeInteger(r.revision) ||
-        (r.revision ?? 0) < 1)
+        (r.revision ?? -1) < (r.attempt && !i.full ? 0 : 1))
     )
       throw new Error("missing leased fixture set");
     return r;

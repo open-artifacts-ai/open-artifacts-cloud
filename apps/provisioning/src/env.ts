@@ -118,6 +118,8 @@ export interface Env {
   SIGNUPS: Queue;
   /** Staging monitor can only ask the scheduler to recheck a missed pass. */
   STAGING_TTL_WAKE?: Pick<Queue<{ kind: "staging_install_ttl" }>, "send">;
+  /** Off until the isolated Worker and its controls have passed staging proof. */
+  REDLINE_SHARED_RUNS?: string;
   SHARED_NEW_SIGNUPS?: string;
   SHARED_SIGNUPS?: { start(jobId: string): Promise<void> };
   /** The admin SPA (single-page-application, Worker first). */

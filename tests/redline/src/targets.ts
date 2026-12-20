@@ -574,7 +574,10 @@ export function fixtureTargets(
   };
   if (
     !Number.isSafeInteger(snapshot.revision) ||
-    snapshot.revision < 1 ||
+    snapshot.revision <
+      (snapshot.attempt && Object.keys(snapshot.bindings ?? {}).length === 1
+        ? 0
+        : 1) ||
     !snapshot.bindings?.["rl-a"]
   )
     throw new Error("invalid fixture revision");

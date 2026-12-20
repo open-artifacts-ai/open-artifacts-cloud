@@ -141,3 +141,19 @@ it("binds the shared T19 handoff to the exact GitHub run and attempt", () => {
   desired.bindings["rl-a"].slug = "rl-a";
   expect(resolve).toThrow("invalid physical");
 });
+
+it("accepts an isolated smoke workspace before a retained set exists", () => {
+  vi.stubEnv("GITHUB_RUN_ID", "123");
+  vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
+  const a = {
+    ...snapshot().bindings["rl-a"],
+    slug: "rl-n-a-123-2",
+    generation: 1,
+    topology: "shared",
+  };
+  const raw = { revision: 0, attempt: "123-2", bindings: { "rl-a": a } };
+  expect(fixtureTargets(JSON.stringify(raw))).toEqual(raw);
+  expect(() =>
+    fixtureTargets(JSON.stringify({ ...raw, attempt: undefined })),
+  ).toThrow("revision");
+});

@@ -1,6 +1,11 @@
 // The staging red-line lock holder publishes and leases in one D1 batch.
 // No fetches, creates, job waits or upgrades on this path.
 import {
+  runSlug,
+  spec,
+} from "../../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_ACTOR, REDLINE_OWNER } from "./fixture-expiry.js";
+import {
   type Binding,
   type Bindings,
   checkSet,
@@ -17,6 +22,8 @@ import {
   RUNNABLE,
   readSet,
   requiredRoles,
+  STAGING_APP,
+  STAGING_CONTENT,
   STALE_MS,
   VERIFIED,
 } from "./fixture-registry.js";
@@ -27,6 +34,7 @@ export type Run = {
   suite: Suite;
   target: string;
   practice?: boolean;
+  isolated?: boolean;
 };
 type Coverage = {
   state: "pending" | "running" | "passed" | "failed";
@@ -46,6 +54,7 @@ export type Snapshot = {
     | "blocked";
   revision?: number;
   bindings?: Bindings;
+  attempt?: string;
   alert?: boolean;
   maintenance?: boolean;
   recovery?: boolean;
@@ -75,6 +84,29 @@ const coverage = (db: D1Database, r: Run) =>
 // still match its own released lease, including both bus endpoints.
 async function provenRun(db: D1Database, r: Run) {
   if (r.suite !== "nightly" || r.practice) return {};
+  if (r.isolated) {
+    // Retired disposable rows retain their immutable identity. Proof belongs
+    // to the exact attempt and both current bus generations, never a drill.
+    const passed = await db
+      .prepare(`SELECT c.run_id FROM staging_fixture_coverage c
+      JOIN staging_fixture_sets ON c.revision<=staging_fixture_sets.revision
+      WHERE c.tag=?1 AND c.suite='nightly' AND c.state='passed' AND target=?1
+      AND ${VERIFIED} AND ${ENABLED}
+      AND NOT EXISTS(SELECT 1 FROM json_each(?2) entry WHERE NOT EXISTS(
+        SELECT 1 FROM staging_fixture_leases l JOIN staging_fixtures f ON f.install_id=l.install_id
+        WHERE l.lease_id='suite-'||c.run_id AND l.run_id=c.run_id AND l.purpose='nightly'
+        AND l.released_at IS NOT NULL AND l.generation=f.generation
+        AND CASE WHEN entry.value IN ('rl-a','rl-b') THEN
+          f.run_id=c.run_id AND f.purpose='run' AND f.topology='shared' AND f.created_by=?3
+          AND f.slug='rl-n-'||substr(entry.value,-1)||'-'||c.run_id
+        ELSE f.role=entry.value AND f.role_state='retained' AND f.verified_version=?1 AND f.repair IS NULL
+          AND EXISTS (SELECT 1 FROM json_each(staging_fixture_sets.bindings) b WHERE b.key=entry.value
+             AND json_extract(b.value,'$.installId')=l.install_id AND json_extract(b.value,'$.generation')=l.generation)
+        END))`)
+      .bind(r.target, JSON.stringify([...needed("nightly")]), REDLINE_ACTOR)
+      .first<{ run_id: string }>();
+    return passed ? { provenRun: passed.run_id.split("-")[0] } : {};
+  }
   const row = await db
     .prepare(`SELECT c.run_id FROM staging_fixture_coverage c
     JOIN staging_fixture_sets ON c.revision<=staging_fixture_sets.revision
@@ -245,6 +277,29 @@ export async function pending(
   };
 }
 
+// Creation and lease acquisition are separate D1 transactions. Recheck
+// the authenticated signup, active routing and exact run again in the CAS.
+// Group predicates by record to stay within D1's expression depth limit
+// when the batch guard wraps this query and expands install_status.
+const readyRun = `SELECT i.id FROM ${FIXTURES} JOIN signups s ON s.signup_id=f.signup_id
+  JOIN jobs j ON j.id=s.signup_id JOIN shared_workspaces w ON w.install_id=i.id
+  WHERE (f.environment='staging' AND f.slug=?2 AND f.run_id=?3 AND f.role IS NULL
+    AND f.role_state='disposable' AND f.purpose='run' AND f.generation=1 AND f.provenance='create'
+    AND f.created_by=?4 AND f.topology='shared' AND f.operator_hold=0 AND f.migration_held=0)
+    AND (f.expiry_started_at IS NULL AND f.expires_at>?1 AND f.lease_id<>'released-'||f.signup_id
+    AND s.install_id=i.id AND s.status='ready' AND s.slug=f.slug AND s.source='admin'
+    AND s.owner_sub IS NULL AND s.topology='shared' AND s.test_hooks=1 AND s.version=?5)
+    AND (s.job_id=j.id AND j.actor_key=f.created_by AND j.actor_kind='oidc' AND j.kind='create'
+    AND j.status='done' AND j.signup_id=s.signup_id AND j.install_id=i.id
+    AND i.topology='shared' AND i.inputs_hash=s.signup_id)
+    AND i.owner_email=?6
+    AND (i.version=?5 AND i.test_hooks=1 AND i.slug=f.slug AND i.state='active'
+    AND i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}'
+    AND json_extract(i.vars,'$.TIER')=?7 AND json_extract(i.vars,'$.AUTH_DOMAINS')=?8
+    AND json_extract(i.vars,'$.AUTH_PROVIDERS')='google,email')
+    AND (st.state='active' AND st.active_job_id IS NULL AND st.serving_mode='serving'
+    AND w.login_change IS NULL) AND ${IDLE}`;
+
 export async function selectSet(
   db: D1Database,
   r: Run,
@@ -270,7 +325,11 @@ export async function selectSet(
   if (options.revision !== undefined && set.revision !== options.revision)
     return action === "cutover" ? { status: "blocked" } : pending(db, r, now);
   const required = options.required ?? requiredRoles();
-  const publish = maint;
+  // Nightly acquisition swaps the verified retained set under the lock
+  // before leasing its bus pair. Run-owned entries only enter the snapshot.
+  // Candidate smoke never publishes or waits for the retained set.
+  const isolated = r.isolated && action !== "cutover";
+  const publish = maint && !(isolated && r.suite === "candidate");
   let entries: Bindings;
   const revision = set.revision + Number(publish);
   // A persistent runner refusal cannot send the same repaired generation
@@ -293,7 +352,10 @@ export async function selectSet(
     entries = checkSet(set.bindings, new Set());
     // Selection may proceed for a current smoke install while other roles
     // are still catching up. It never publishes an incomplete set.
-    if (!set.revision || action === "cutover")
+    if (
+      (!set.revision && !(isolated && r.suite === "candidate")) ||
+      action === "cutover"
+    )
       return action === "cutover"
         ? { status: set.revision ? "ready" : "pending", revision: set.revision }
         : pending(db, r, now);
@@ -312,6 +374,34 @@ export async function selectSet(
   const selected: Bindings = {};
   if (action !== "cutover")
     for (const role of wants) {
+      if (isolated && (role === "rl-a" || role === "rl-b")) {
+        const slug = runSlug(role, r.runId);
+        const policy = spec(role);
+        const args = [
+          now,
+          slug,
+          r.runId,
+          REDLINE_ACTOR,
+          r.target,
+          REDLINE_OWNER,
+          policy.tier,
+          policy.tenant,
+        ];
+        const live = await db
+          .prepare(readyRun)
+          .bind(...args)
+          .first<{ id: string }>();
+        if (!live) return pending(db, r, now);
+        selected[role] = {
+          installId: live.id,
+          slug,
+          generation: 1,
+          testDomain: policy.testDomain,
+          topology: "shared",
+        };
+        ops.push(expect(db, readyRun + " AND i.id=?9", ...args, live.id));
+        continue;
+      }
       const b = entries[role];
       if (
         !b ||
@@ -405,6 +495,7 @@ export async function selectSet(
     status: "ready",
     revision,
     bindings: selected,
+    ...(isolated ? { attempt: r.runId } : {}),
     recovery: old?.state === "pending",
   };
 }
