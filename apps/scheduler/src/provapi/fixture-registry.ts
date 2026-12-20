@@ -256,6 +256,18 @@ export const RUNNABLE = `${PROVEN} AND f.operator_hold=0 AND st.state='active'
   AND coalesce(st.lease_until,0)<=?1 AND st.active_job_id IS NULL`;
 export const pendingId = (id: string, generation: number, version: string) =>
   `fixture-proof-${id}-${generation}-${version.replaceAll(".", "_")}`;
+// A shared successor needs a completed revoke-only proof on this exact
+// signup and target. Repeat it in the swap batch before retiring the old
+// generation. Once published, later Worker releases use normal readback.
+export const successorProof = `SELECT 1 FROM staging_fixtures f JOIN jobs j
+  ON j.install_id=f.install_id AND j.signup_id=f.signup_id
+  WHERE (f.install_id=?1 AND f.role_state='preparing' AND f.topology='shared')
+    AND (f.prepared_for=?2 AND f.replaces_id IS NOT NULL AND f.generation>1)
+    AND (j.workflow='manage_install' AND j.kind='redline_creds' AND j.status='done')
+    AND (j.actor_kind='oidc' AND j.actor_key=f.created_by AND j.sealed IS NULL)
+    AND j.request_id='fixture-proof-'||f.install_id||'-'||f.generation||'-'||replace(f.prepared_for,'.','_')
+    AND (json_type(j.args,'$.revoke')='true' AND json_type(j.args,'$.hookKeyOnly') IS NULL
+      AND json_type(j.args,'$.recipientKey') IS NULL)`;
 const compact = (v: string) =>
   v
     .split(".")

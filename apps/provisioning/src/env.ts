@@ -120,6 +120,8 @@ export interface Env {
   STAGING_TTL_WAKE?: Pick<Queue<{ kind: "staging_install_ttl" }>, "send">;
   /** Off until the isolated Worker and its controls have passed staging proof. */
   REDLINE_SHARED_RUNS?: string;
+  /** Staging preflight reads the isolated Worker version before certifying a shared role. */
+  REDLINE_TASKS?: { version(): Promise<string> };
   /** Set to "1" when dedicated dispatch is retired. No topology changes. */
   SHARED_ONLY?: string;
   SHARED_NEW_SIGNUPS?: string;
