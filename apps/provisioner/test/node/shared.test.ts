@@ -832,6 +832,13 @@ it("creates and retires a run in the isolated namespace without draining the nex
   expect(await config(second.installId)).toEqual(b);
 });
 
+it("rejects malformed run IDs terminally before shared creation", async () => {
+  const { create, fast, redline } = await isolated();
+  const s = create("713-1", {}, "malformed");
+  await expect(fast(s.jobId)).rejects.toThrow(/^invalid_state:/);
+  expect(redline.version).not.toHaveBeenCalled();
+});
+
 it.each([
   "binding",
   "actor",

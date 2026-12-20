@@ -1157,6 +1157,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       st.active_job_id !== jobId ||
       row?.state !== "active" ||
       row.topology !== "shared" ||
+      row.test_hooks !== 0 ||
       !expectedLabel ||
       !selftestTargets ||
       typeof args.reason !== "string" ||

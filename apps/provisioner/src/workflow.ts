@@ -589,9 +589,15 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
         .bind(jobId, job.install_id, slug, REDLINE_ACTOR, ctx.io.now())
         .first<{ run_id: string }>();
     const role = slug.startsWith("rl-n-a-") ? "rl-a" : "rl-b";
+    if (!lease) throw refused("invalid shared run");
+    let expected: string;
+    try {
+      expected = runSlug(role, lease.run_id);
+    } catch {
+      throw refused("invalid shared run");
+    }
     if (
-      !lease ||
-      slug !== runSlug(role, lease.run_id) ||
+      slug !== expected ||
       vars.TIER !== spec(role).tier ||
       vars.AUTH_DOMAINS !== spec(role).tenant ||
       vars.AUTH_PROVIDERS !== "google,email"
