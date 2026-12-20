@@ -8,9 +8,9 @@
 import {
   verifyGoogleIdToken as realVerify,
   verifyGoogleIdTokenAnyDomain as realVerifyAnyDomain,
-} from "../../../../packages/auth-core/src/index.ts";
+} from "#real-auth-core";
 
-export * from "../../../../packages/auth-core/src/index.ts";
+export * from "#real-auth-core";
 
 declare const __OA_FAKE_IDP__: string;
 declare const __OA_FAKE_IDP_JWK__: string;

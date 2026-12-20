@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal GitHub workflow expressions
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -86,14 +87,20 @@ describe("prodclean-monitor.yml", () => {
       "pnpm --filter @oa/provision build",
       "pnpm --filter @oa/inventory bundle:monitor",
       expect.stringContaining(
-        'env -i PATH="$PATH" node apps/inventory/dist/prodclean-monitor.mjs',
+        'env -i PATH="$PATH" NODE_NO_WARNINGS=1 node apps/inventory/dist/prodclean-monitor.mjs',
       ),
     ]);
     // The smoke step expects the fail-closed line and a non-zero exit, so a
     // bundle that never runs its entry point fails the build job.
     const smoke = runs.at(-1) ?? "";
-    expect(smoke).toContain('[ "$out" = "prod-clean: fail (not_configured)" ]');
-    expect(smoke).toContain('[ "$code" -ne 0 ]');
+    expect(smoke).toContain(
+      '[ "$out" != "prod-clean: fail (not_configured)" ]',
+    );
+    expect(smoke).toContain('[ "$code" -eq 0 ]');
+    expect(smoke).toContain(
+      "::error::prodclean-monitor smoke failed (exit=$code): $out",
+    );
+    expect(smoke).toContain("exit 1");
     // One self-contained ESM file for node, at the .nvmrc version.
     expect(pkg.scripts["bundle:monitor"]).toBe(
       "esbuild scripts/prodclean-monitor.ts --bundle --platform=node --format=esm --target=node$(cat ../../.nvmrc) --log-level=warning --outfile=dist/prodclean-monitor.mjs",
@@ -168,10 +175,16 @@ describe("prodclean-monitor.yml", () => {
     ]);
   });
 
-  it("prints nothing itself: no echo, and printf only into the token files", () => {
+  it("only the empty-env build smoke prints diagnostics, printf only writes token files", () => {
     for (const s of allSteps) {
       const run = s.run ?? "";
-      expect(run).not.toMatch(
+      const diagnostic =
+        'echo "::error::prodclean-monitor smoke failed (exit=$code): $out"';
+      const checked =
+        buildSteps.includes(s) && run.includes("env -i ")
+          ? run.replace(diagnostic, "")
+          : run;
+      expect(checked).not.toMatch(
         /\becho\b|::(notice|warning|error|debug)|GITHUB_STEP_SUMMARY|\btee\b|\bcat\b/,
       );
       for (const line of run.split("\n").filter((l) => /printf/.test(l)))

@@ -1,6 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTENT_POLICY,
   OAUTH_PROVIDER_ROUTES,
@@ -8,20 +7,21 @@ import {
   ROUTE_POLICY,
   TEAM_ROUTES,
   TOOL_POLICY,
-} from "../../../apps/server/src/auth/route-policy-table.ts";
-import { FOREIGN_CALLERS } from "../../../apps/server/test/authz/expect.ts";
+} from "@oa/server/src/auth/route-policy-table.ts";
+import { FOREIGN_CALLERS } from "@oa/server/test/authz/expect.ts";
 import {
   ORG_SURFACES,
   SPACE_SURFACES,
   SURFACES,
-} from "../../../apps/server/test/authz/surfaces.ts";
-import { pinnedContract } from "../../../packages/provision/contract/read.ts";
+} from "@oa/server/test/authz/surfaces.ts";
 import {
   TEST_GROUP_ID,
   TEST_HOOK_REFUSALS,
   TEST_OTP_OUTCOMES,
   TestDirectoryGroupsInputSchema,
-} from "../../../packages/shared/src/hosted/test-hooks.ts";
+} from "@oa/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import { slot, slotValue } from "../src/creds.ts";
 import {
   HOOK_OTP_OUTCOMES,
@@ -31,7 +31,11 @@ import {
   hookReason,
   SetupHookError,
 } from "../src/http.ts";
-import { interactiveRoutes, pinnedRoutes } from "../src/interactive-routes.ts";
+import {
+  interactiveRoutes,
+  pinnedRoutes,
+  SERVER_SRC,
+} from "../src/interactive-routes.ts";
 import {
   crossCheck,
   crossDenied,
@@ -66,7 +70,6 @@ import {
   hiddenToolGate,
   inShard,
   interactiveOrgRoutes,
-  MATRIX_AT_B,
   ORG_FRESH,
   type ProbeCase,
   pickOwnGrant,
@@ -138,6 +141,25 @@ describe("the two surfaces shards (#26)", () => {
 describe("probe cases (derived from public's route policy table and surfaces)", () => {
   const d = derive();
   const { cases, dropped } = d;
+  function featureOff(route: string) {
+    const { data } = pinnedContract();
+    const flags = (
+      data as typeof data & {
+        runtimeFlags?: Record<string, { defaultEnabled: boolean }>;
+      }
+    ).runtimeFlags;
+    if (
+      !data.routes[route]?.runtimeFlags?.some(
+        (flag) => flags?.[flag]?.defaultEnabled === false,
+      )
+    )
+      return false;
+    expect(dropped.find((x) => x.routes.includes(route))?.why).toBe(
+      "feature-off",
+    );
+    expect(cases.some((c) => c.routes.includes(route))).toBe(false);
+    return true;
+  }
 
   it("checks all pinned routes, tools, auth gates and hook refusals against the public tables", () => {
     const { data } = pinnedContract();
@@ -197,6 +219,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       return;
     }
 
+    if (featureOff(route)) return;
     expect(pinnedRoutes()).toContain(route);
     expect(ROUTE_POLICY[route]).toEqual({
       artifact: "view",
@@ -224,6 +247,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       return;
     }
 
+    if (featureOff(route)) return;
     expect(pinnedRoutes()).toContain(route);
     expect(ROUTE_POLICY[route]).toEqual({
       org: "mcp.connect",
@@ -314,6 +338,40 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     expect(withDrop.probed).toBe(coverageReport(d).probed - 1);
   });
 
+  it("drops routes gated by any default-off flag only when defaults are exported", () => {
+    const route = "GET /api/v1/me";
+    const { data } = pinnedContract();
+    const policies = {
+      routes: {
+        ...data.routes,
+        [route]: {
+          ...data.routes[route],
+          runtimeFlags: ["enabled", "preview"],
+        },
+      },
+      tools: data.tools,
+      content: data.contentRoutes,
+    };
+    expect(
+      derive({ policies }).cases.some((c) => c.routes.includes(route)),
+    ).toBe(true);
+    const gated = {
+      ...policies,
+      runtimeFlags: {
+        enabled: { defaultEnabled: true },
+        preview: { defaultEnabled: false },
+      },
+    };
+    const result = derive({ policies: gated });
+    expect(result.cases.some((c) => c.routes.includes(route))).toBe(false);
+    expect(result.dropped).toContainEqual(
+      expect.objectContaining({ routes: [route], why: "feature-off" }),
+    );
+    expect(coverageReport(result, gated).byDropWhy["feature-off"]).toContain(
+      route,
+    );
+  });
+
   it("drops a route a hosted FEATURES flag turns off (usage_off)", () => {
     expect(HOSTED_FEATURES).toContain("usage_off");
     expect(dropped.find((x) => x.name === "org GET /api/v1/usage")?.why).toBe(
@@ -385,6 +443,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       "DELETE /api/v1/bus/roles/:id",
     ]) {
       expect(interactive.has(r)).toBe(true);
+      if (featureOff(r)) continue;
       expect(dropped.find((y) => y.routes.includes(r))?.why).toBe(
         "interactive-only",
       );
@@ -397,6 +456,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       "GET /api/v1/bus/machines",
     ]) {
       expect(interactive.has(r)).toBe(false);
+      if (featureOff(r)) continue;
       expect(cases.some((c) => c.routes.includes(r) && !c.denyOnly)).toBe(true);
     }
     // Write routes sharing a write-flag helper stay interactive-only.
@@ -406,6 +466,7 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
       "DELETE /api/v1/me/push/subscriptions/:id",
     ]) {
       expect(interactive.has(r)).toBe(true);
+      if (featureOff(r)) continue;
       expect(cases.find((c) => c.routes.includes(r))?.denyOnly).toBe(true);
     }
     // A brand-new interactive route in apps/server/src becomes denyOnly automatically without cloud edits.
@@ -1153,8 +1214,9 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
   });
 
   it("#1235: flag an A-at-A citation that doesn't resolve", () => {
-    const file = A_AT_A.space[A_AT_A.space.length - 1]?.file ?? "";
-    const test = A_AT_A.space[A_AT_A.space.length - 1]?.test ?? "";
+    const cite = A_AT_A.space.find((c) => "file" in c);
+    const file = cite?.file ?? "";
+    const test = cite?.test ?? "";
     expect(test).not.toBe("");
     const gaps = citationGaps((p) =>
       p === file
@@ -1164,19 +1226,13 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     expect(gaps).toContain(`A at A (space): no test "${test}" in ${file}`);
   });
 
-  it("flag a matrix citation for A at B that doesn't resolve", () => {
-    const matrix = readRepoFile(MATRIX_AT_B.artifact[0]?.file ?? "") ?? "";
-    const foreign = MATRIX_AT_B.artifact[1]?.describe ?? "";
-    expect(foreign).not.toBe("");
-    const gaps = citationGaps((p) =>
-      p === MATRIX_AT_B.artifact[0]?.file
-        ? matrix.replaceAll(foreign, "renamed")
-        : readRepoFile(p),
-    );
-    for (const f of ["artifact", "org", "space"])
-      expect(gaps).toContain(
-        `A at B (${f}): no describe "${foreign}" in ${MATRIX_AT_B.artifact[0]?.file}`,
-      );
+  it("never reads public test titles for matrix coverage", () => {
+    expect(
+      citationGaps((p) => {
+        if (p.startsWith("apps/server/")) throw new Error(p);
+        return readRepoFile(p);
+      }),
+    ).toEqual([]);
   });
 
   it("grant cases get a timeout that outlasts their list waits", () => {
@@ -1812,9 +1868,7 @@ describe("citations and cleanup", () => {
   it("flag a citation whose describe or test isn't in the file", () => {
     const gaps = citationGaps(() => 'describe("something else")');
     expect(gaps.length).toBeGreaterThan(0);
-    expect(gaps.some((g) => /no describe "instance routes"/.test(g))).toBe(
-      true,
-    );
+    expect(gaps.some((g) => /no describe "crossProbe"/.test(g))).toBe(true);
     expect(citationGaps(() => null).some((g) => /missing file/.test(g))).toBe(
       true,
     );
@@ -2110,8 +2164,7 @@ describe("hiddenToolGate", () => {
 describe("surfaceCite: the matrix's named test for a retired surface case (cloud #264 step 2)", () => {
   it("names the matrix test for a cookie leg (REST, org, space) and a PAT leg on MCP", () => {
     expect(surfaceCite("artifact rest get [session]")).toMatchObject({
-      describe: "artifact surfaces (sync stale 8 days)",
-      test: "%s",
+      invariant: "authz.surface_matrix_coverage",
       each: { table: "SURFACES", value: "rest get", caller: "orgAdmin" },
     });
     expect(surfaceCite("artifact mcp get_artifact [pat]")).toMatchObject({
@@ -2122,8 +2175,7 @@ describe("surfaceCite: the matrix's named test for a retired surface case (cloud
       },
     });
     expect(surfaceCite("org GET /api/v1/me [session]")).toMatchObject({
-      describe: "instance routes",
-      test: "every caller",
+      invariant: "authz.surface_matrix_coverage",
       each: { table: "ORG_SURFACES", value: "GET /api/v1/me" },
     });
   });
@@ -2151,4 +2203,8 @@ describe("surfaceCite: the matrix's named test for a retired surface case (cloud
     ).toEqual(["x: the matrix's SURFACES has no gone"]);
     expect(surfaceCiteGaps("x", c)).toEqual([]);
   });
+});
+
+it("resolves the legacy scanner to the installed server sources", () => {
+  expect(existsSync(join(SERVER_SRC, "index.ts"))).toBe(true);
 });

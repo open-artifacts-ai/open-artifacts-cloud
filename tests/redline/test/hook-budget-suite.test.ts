@@ -5,8 +5,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { claimHookSlot } from "@oa/dashboard/e2e/staging/hook-ledger.ts";
 import { afterEach, describe, expect, it } from "vitest";
-import { claimHookSlot } from "../../../apps/dashboard/e2e/staging/hook-ledger.ts";
 import {
   claimCappedSlot,
   claimSuiteSlot,

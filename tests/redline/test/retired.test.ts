@@ -1,15 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { stringify } from "yaml";
-import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import { loadManifest } from "../src/reporter.ts";
-import {
-  citedTestGaps,
-  HOSTED_MATRIX_CI,
-  hostedContractCiGaps,
-  hostedMatrixCiGaps,
-  RETIRED,
-  retiredGaps,
-} from "../src/retired.ts";
+import { citedTestGaps, RETIRED, retiredGaps } from "../src/retired.ts";
 import { SPLIT_RETIRED } from "../src/retired-split.ts";
 import { RETIRED_SURFACE_NAMES } from "../src/retired-surface-names.ts";
 import { probeCases, readRepoFile, resolveCitations } from "../src/surfaces.ts";
@@ -46,9 +37,11 @@ describe("retired live cases (#1235)", () => {
   });
 
   it("flag a replacement whose test was renamed", () => {
-    const r = RETIRED.find((x) => x.name.startsWith("scheduler"));
+    const r = RETIRED.find((x) =>
+      x.name.startsWith("credentials > A's admin PAT"),
+    );
     const c = r?.coveredBy[0];
-    if (!r || !c?.test) throw new Error("no cited test");
+    if (!r || !c || !("file" in c) || !c.test) throw new Error("no cited test");
     const test = c.test;
     const gaps = retiredGaps(manifest(), (p) =>
       p === c.file
@@ -149,13 +142,13 @@ describe("retired live cases (#1235)", () => {
   it("every citation names its test: file, describe and test name", () => {
     for (const r of RETIRED)
       for (const c of r.coveredBy)
-        expect(c.test, `${r.name}: ${c.file}`).toBeTruthy();
+        if ("file" in c) expect(c.test, `${r.name}: ${c.file}`).toBeTruthy();
   });
 
   it("refuses a citation that names no test", () => {
-    const [r] = SPLIT_RETIRED;
+    const r = SPLIT_RETIRED.find((r) => r.coveredBy.some((c) => "file" in c));
     if (!r) throw new Error("no retired case");
-    const c = r.coveredBy[0];
+    const c = r.coveredBy.find((c) => "file" in c);
     if (!c) throw new Error("no citation");
     const saved = c.test;
     try {
@@ -172,7 +165,7 @@ describe("retired live cases (#1235)", () => {
     const of = (id: string) =>
       SPLIT_RETIRED.find((r) =>
         r.name.startsWith(`provisioning > ${id}: `),
-      )?.coveredBy.map((c) => c.test);
+      )?.coveredBy.map((c) => ("file" in c ? c.test : undefined));
     expect(of("P43")).toEqual([
       "no session, cross-site: 200 bounce page to the same URL plus b=1",
       "no session with b=1, or same-origin: the sign-in page links /auth/start with the query, b dropped",
@@ -281,35 +274,6 @@ describe("a skipped test is no replacement (cloud #264 step 2)", () => {
     ).toEqual(['r: no test "new title" in x.test.ts']);
   });
 
-  it("robots.txt citation resolves on both pre- and post-#5186 titles, and flags unlisted renames", () => {
-    const f = "apps/server/test/skeleton.test.ts";
-    const oldTitle =
-      "robots.txt on the app host: only the agent guides are open";
-    const newTitle =
-      "robots.txt on the app host: only the agent guides are open, including /skill/*.md";
-    const withSkeleton = (fn: (t: string) => string) =>
-      retiredGaps(manifest(), (p) =>
-        p === f ? fn(readRepoFile(p) ?? "") : readRepoFile(p),
-      );
-    expect(withSkeleton((t) => t)).toEqual([]);
-    expect(
-      withSkeleton((t) =>
-        t.includes(newTitle)
-          ? t.replaceAll(newTitle, oldTitle)
-          : t.replaceAll(oldTitle, newTitle),
-      ),
-    ).toEqual([]);
-    const unlisted = withSkeleton((t) =>
-      t.replaceAll(newTitle, "renamed").replaceAll(oldTitle, "renamed"),
-    );
-    expect(unlisted).toContain(
-      `live/guard.test.ts > agent guides > a: /llms.txt is on the app host only; robots.txt opens only the guides: no test "${newTitle}" under "skeleton" in ${f}`,
-    );
-    expect(unlisted).toContain(
-      `live/guard.test.ts > agent guides > a: /llms.txt is on the app host only; robots.txt opens only the guides: no test "${newTitle}" in ${f}`,
-    );
-  });
-
   it("on the real files: P44's cited test, or its whole suite, skipped is a gap", () => {
     const f = "apps/provisioning/test/oauth.test.ts";
     const skip = (fn: (t: string) => string) =>
@@ -335,161 +299,47 @@ describe("a skipped test is no replacement (cloud #264 step 2)", () => {
       ),
     ).toHaveLength(2);
   });
+});
 
-  it("checks the pinned PR and merge queue workflows for every hosted citation", () => {
-    const real = readRepoFile(HOSTED_MATRIX_CI.file);
-    expect(hostedMatrixCiGaps(real)).toEqual([]);
-    if (!pinnedContract().legacy)
-      expect(hostedContractCiGaps(real)).toEqual([]);
-    expect(
-      retiredGaps(manifest(), (path) =>
-        path === HOSTED_MATRIX_CI.file ? null : readRepoFile(path),
-      ),
-    ).toContainEqual(expect.stringContaining("hosted matrix check"));
-    expect(hostedMatrixCiGaps("jobs: [")).toHaveLength(1);
+describe("public contract proofs", () => {
+  const provenInvariants = [
+    "contract.pr_check_required",
+    "authz.hosted_matrix_required",
+    "authz.surface_matrix_coverage",
+    "authz.foreign_pat_refused",
+    "llms.app_host_only",
+    "robots.app_guides_only",
+    "robots.content_disallow_all",
+    "routes.api_404_json",
+  ];
+  const read = (file: string) => {
+    if (file.startsWith(".github/") || file.startsWith("apps/server/"))
+      throw new Error(file);
+    return readRepoFile(file);
+  };
+  it("reads only cloud citations before and after the export", () => {
+    expect(retiredGaps(manifest(), read, {})).toEqual([]);
+    expect(retiredGaps(manifest(), read, { provenInvariants })).toEqual([]);
   });
-
-  // #874. Change IDs, matrix axis, formatting and ordering independently
-  // from the live workflow. Each negative removes an actual obligation.
-  const matrix = () => ({
-    on: ["merge_group", "pull_request"],
-    jobs: {
-      "renamed-suite": {
-        "runs-on": "ubuntu-latest",
-        strategy: { matrix: { variant: ["hosted", "default"] } },
-        steps: [
-          {
-            run: "pnpm   --filter @oa/server run test:authz:hosted\n",
-            if: "steps.release.outputs.release_only!='true' && matrix.variant=='hosted' && steps.docs.outputs.docs_only != 'true'",
-            "continue-on-error": false,
-          },
-        ],
-      },
-      verify: {
-        "runs-on": "ubuntu-latest",
-        needs: "renamed-suite",
-        if: "always()",
-        steps: [
-          {
-            env: { OUTCOME: "${{needs.renamed-suite.result}}" },
-            run: 'test "$OUTCOME" = success',
-          },
-        ],
-      },
+  it.each(provenInvariants)(
+    "requires %s when proofs are exported",
+    (missing) => {
+      expect(
+        retiredGaps(manifest(), read, {
+          provenInvariants: provenInvariants.filter((id) => id !== missing),
+        }),
+      ).toContainEqual(
+        expect.stringContaining(`missing provenInvariants entry ${missing}`),
+      );
     },
-  });
-  it("accepts equivalent named, included and unsharded runs", () => {
-    const config = matrix();
-    expect(hostedMatrixCiGaps(stringify(config))).toEqual([]);
-    expect(
-      hostedMatrixCiGaps(
-        stringify({
-          ...config,
-          on: {
-            merge_group: { types: ["checks_requested"] },
-            pull_request: { types: ["synchronize", "reopened", "opened"] },
-          },
-        }),
-      ),
-    ).toEqual([]);
-    const run = config.jobs["renamed-suite"];
-    Object.assign(run.strategy, {
-      matrix: { include: [{ variant: "hosted" }, { variant: "default" }] },
-    });
-    expect(hostedMatrixCiGaps(stringify(config))).toEqual([]);
-    Object.assign(run, { strategy: undefined });
-    run.steps[0].if = "${{ steps.ro.outputs.release_only != 'true' }}";
-    expect(
-      hostedMatrixCiGaps(stringify({ on: config.on, jobs: { direct: run } })),
-    ).toEqual([]);
-  });
-
-  it("rejects skipped, disguised, missing and non-blocking hosted runs", () => {
-    type Config = ReturnType<typeof matrix>;
-    const cases: ((
-      config: Config,
-      shard: Config["jobs"]["renamed-suite"],
-      rollup: Config["jobs"]["verify"],
-    ) => unknown)[] = [
-      (c) => c.on.pop(),
-      (c) => c.on.shift(),
-      (c) =>
-        Object.assign(c, {
-          on: { pull_request: { paths: ["docs/**"] }, merge_group: null },
-        }),
-      (_, s) => s.strategy.matrix.variant.shift(),
-      (_, s) =>
-        Object.assign(s.strategy.matrix, { exclude: [{ variant: "hosted" }] }),
-      (_, s) => Object.assign(s, { if: "github.event_name == 'push'" }),
-      (_, s) => Object.assign(s, { "continue-on-error": "${{ true }}" }),
-      (_, s) => {
-        s.steps[0]["continue-on-error"] = true;
-      },
-      (_, s) => {
-        s.steps[0].if = "matrix.other == 'hosted'";
-      },
-      (_, s) => {
-        s.steps[0].if += " && github.event_name == 'push'";
-      },
-      (_, s) => {
-        s.steps[0].if = "${{ false }}";
-      },
-      (_, s) => {
-        s.steps[0].run = "echo " + s.steps[0].run;
-      },
-      (_, s) => {
-        s.steps[0].run = "echo ignored # " + s.steps[0].run;
-      },
-      ...[" || true", "; true", " | tee log", " &", "\ntrue"].map(
-        (tail) => (_: Config, s: Config["jobs"]["renamed-suite"]) => {
-          s.steps[0].run = s.steps[0].run.trim() + tail;
-        },
-      ),
-      (c) => Object.assign(c.jobs, { verify: undefined }),
-      (_, __, v) => {
-        v.needs = "unrelated";
-      },
-      (_, __, v) => {
-        v.if = "success()";
-      },
-      (_, __, v) => Object.assign(v, { "continue-on-error": true }),
-      (_, __, v) => Object.assign(v.steps[0], { "continue-on-error": true }),
-      (_, __, v) => Object.assign(v.steps[0], { if: "false" }),
-      (_, __, v) => {
-        v.steps[0].env.OUTCOME = "${{ needs.unrelated.result }}";
-      },
-      (_, __, v) => {
-        v.steps[0].run = 'echo "$OUTCOME"';
-      },
-      (_, __, v) => {
-        v.steps[0].run += " || true";
-      },
-      (_, __, v) => {
-        v.steps[0].run = '[ "$OTHER" = success ]';
-      },
-    ];
-    for (const change of cases) {
-      const c = matrix();
-      change(c, c.jobs["renamed-suite"], c.jobs.verify);
-      expect(hostedMatrixCiGaps(stringify(c)), String(change)).toHaveLength(1);
-    }
-  });
-
-  it("requires the public drift and disposition check to use the PR or merge-group base", () => {
-    const c = matrix();
-    const step = {
-      run: "pnpm check-hosted-contract",
-      env: {
-        BASE_SHA:
-          "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
-      },
-    };
-    Object.assign(c.jobs["renamed-suite"], {
-      strategy: undefined,
-      steps: [step],
-    });
-    expect(hostedContractCiGaps(stringify(c))).toEqual([]);
-    step.env.BASE_SHA = "${{ github.event.pull_request.base.sha }}";
-    expect(hostedContractCiGaps(stringify(c))).toHaveLength(1);
+  );
+  it("rejects malformed or absent replacements even before the export", () => {
+    for (const invariant of ["", "invalid", "bad.ID", "a..b"])
+      expect(
+        resolveCitations([["x", [{ invariant }]]], read, {}),
+      ).toContainEqual(expect.stringContaining("invalid invariant"));
+    expect(resolveCitations([["x", []]], read, {})).toContain(
+      "x: no covering test",
+    );
   });
 });

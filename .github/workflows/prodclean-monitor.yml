@@ -62,10 +62,13 @@ jobs:
       - name: Smoke-run the bundle
         run: |
           set +e
-          out="$(env -i PATH="$PATH" node apps/inventory/dist/prodclean-monitor.mjs 2>&1)"
+          out="$(env -i PATH="$PATH" NODE_NO_WARNINGS=1 node apps/inventory/dist/prodclean-monitor.mjs 2>&1)"
           code=$?
           set -e
-          [ "$out" = "prod-clean: fail (not_configured)" ] && [ "$code" -ne 0 ]
+          if [ "$out" != "prod-clean: fail (not_configured)" ] || [ "$code" -eq 0 ]; then
+            echo "::error::prodclean-monitor smoke failed (exit=$code): $out"
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: prodclean-monitor
