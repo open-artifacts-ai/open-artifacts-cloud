@@ -101,7 +101,7 @@ Creates, queries a readback test hook on, or deletes+purges a disposable staging
 test install (t-* with test hooks, ${FIXTURE_TEST_DOMAIN}, email codes) via ${WORKFLOW} on main.
 
   --slug t-<name>      disposable staging install slug (required)
-  --version X.Y.Z      exact release version on create (default: staging's current release)
+  --version X.Y.Z      pin on create (shared fixtures accept only staging's current release)
   --no-domains         create an invite-only email-code install with no sign-in domains
                        (like mit-ai) and invite people via the install owner instead of
                        domain-code seeding
@@ -1953,7 +1953,37 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
     };
     writeReceipt(receiptDir, receipt);
   }
-  if (watchErr) throw watchErr;
+  if (watchErr) {
+    // Only a definitive R4 refusal on the original attempt leaves no
+    // workspace to recover. Keep ownership for ambiguous or partial runs.
+    const rejected = markerValue(log, "current-release-only", "[0-9./]+");
+    const [run, attempt, current, extra] = rejected?.split("/") ?? [];
+    if (
+      req.version &&
+      run === runId &&
+      attempt === "1" &&
+      current &&
+      VERSION_RE.test(current) &&
+      current !== req.version &&
+      extra === undefined &&
+      !/(?:^|\s)test-install-(?:id|repo-id|initial-expiry|create-job|sealed):/.test(
+        stripAnsi(log),
+      )
+    ) {
+      const saved = readReceipt(receiptDir, req.slug);
+      if (
+        saved?.runId === runId &&
+        saved.ownerKey.publicKey === ownerKey.publicKey &&
+        !saved.installId &&
+        !saved.repositoryId
+      )
+        rmSync(receiptPath(receiptDir, req.slug));
+      throw new Error(
+        `Staging requires version ${current}. Omit --version or request that exact release.`,
+      );
+    }
+    throw watchErr;
+  }
 
   const got = parseCreateLog(log, req.slug);
   if (!got)

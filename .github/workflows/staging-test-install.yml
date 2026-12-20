@@ -31,7 +31,7 @@ on:
         required: true
         type: string
       version:
-        description: "Exact X.Y.Z release to install on create (omit for staging's current release)"
+        description: "Optional X.Y.Z pin on create. Shared fixtures require staging's current release."
         required: false
         default: ""
         type: string
@@ -210,6 +210,14 @@ jobs:
                 } + (if $v == "" then {} else { version: $v } end)
               ')"
               api_req r4 POST "/v1/installs" "$body"
+              if [ "$HTTP_STATUS" = 409 ] && [ -n "$VERSION" ]; then
+                current="$(jq -r '.error | select(.code == "invalid_state" and .details.reason == "current_release_only") | .details.currentVersion // empty' "$d/r4")"
+                if [[ "$current" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ && "$current" != "$VERSION" ]]; then
+                  echo "R4 refused this pin. Staging requires $current."
+                  echo "test-install-current-release-only: $RUN_ID/$RUN_ATTEMPT/$current"
+                  exit 1
+                fi
+              fi
               [ "$HTTP_STATUS" = 202 ] || { echo "R4 create failed: HTTP $HTTP_STATUS $(err_code r4)"; exit 1; }
               id="$(jq -r '.job.installId // empty' "$d/r4")"
               create_job="$(jq -r '.job.id // empty' "$d/r4")"

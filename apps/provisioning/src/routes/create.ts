@@ -319,17 +319,26 @@ async function admitInstall(
   const ss = user ? await selfServePolicy(a, p, body) : null;
   slugRule(body.slug, p, env, ss !== null);
   const testHooks = body.testHooks === true;
-  // Older explicit pins still require dedicated hosting. Never substitute
-  // the current release, or fall back to dedicated when its Worker is stale.
+  // Choose the hosting path before inspecting the requested release. A
+  // different version must never opt a signed fixture out of isolation.
   const interactive =
     env.REDLINE_SHARED_INTERACTIVE === "1" &&
     env.OA_ENV === "staging" &&
     p.kind === "oidc" &&
     p.oidcWorkflow === "test-install" &&
     testHooks &&
-    body.slug.startsWith("t-") &&
-    (!body.version || body.version === platformRelease(env));
-  if (interactive && !stagingRequest(w)) throw new ApiError("forbidden");
+    body.slug.startsWith("t-");
+  if (interactive) {
+    if (!stagingRequest(w)) throw new ApiError("forbidden");
+    const currentVersion = platformRelease(env);
+    if (!currentVersion) throw new ApiError("release_not_published");
+    if (body.version !== undefined && body.version !== currentVersion)
+      throw new ApiError(
+        "invalid_state",
+        `Staging test installs require the current release ${currentVersion}`,
+        { reason: "current_release_only", currentVersion },
+      );
+  }
   // Pin the topology alongside the admission. A retry or a flag change
   // must never turn an existing signup into a different kind of install.
   const shared =

@@ -184,6 +184,11 @@ case "$method $url" in
     ;;
   "POST https://api.open-artifacts-staging.app/v1/installs")
     printf '%s' "$data" > "${createBodyFile}"
+    if [ "$(cat "${probeMode}")" = "wrong-version" ]; then
+      printf '{"error":{"code":"invalid_state","message":"private","details":{"reason":"current_release_only","currentVersion":"0.272.1"}}}' > "$out"
+      printf '409'
+      exit 0
+    fi
     printf '{"job":{"id":"job-create-1","installId":"iabcdefgh234"}}' > "$out"
     code=202
     ;;
@@ -249,6 +254,18 @@ esac
       expect(unsupported.status).toBe(1);
       expect(unsupported.stdout).toContain("#504");
       expect(readFileSync(reqLog, "utf8")).not.toContain("/v1/installs");
+
+      writeFileSync(probeMode, "wrong-version");
+      const refused = spawnSync("bash", ["-c", run], {
+        env: { ...baseEnv, VERSION: "0.271.1" },
+        encoding: "utf8",
+      });
+      expect(refused.status).toBe(1);
+      expect(refused.stdout).toContain(
+        "test-install-current-release-only: 1/1/0.272.1",
+      );
+      expect(refused.stdout).not.toContain("private");
+      expect(readFileSync(reqLog, "utf8")).not.toContain("job-create-1");
 
       // With #504 live: holds on ?wait=25000, re-sends on unfinished, zero sleeps.
       rmSync(reqLog, { force: true });
@@ -923,6 +940,43 @@ describe("main", () => {
     expect(existsSync(receiptFile)).toBe(false);
     // No-bus fixture cleanup never requires Docker.
     expect(docker).not.toHaveBeenCalled();
+  });
+
+  it("shows the required release and frees only a confirmed first-attempt refusal for retry", async () => {
+    const file = join(receiptBase, "t-retry.json");
+    // GitHub prints the shell source above the step's real output.
+    let log = `${run}\nstep\t2026-12-20T08:00:00Z test-install-current-release-only: 77101/1/0.272.1`;
+    const deps: Deps = {
+      gh: async (...args) => {
+        if (args[0] === "api") return "77101";
+        if (args[1] === "view") return log;
+        throw new Error("watch failed");
+      },
+      docker: vi.fn(),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-retry",
+      tmp,
+      receiptBase,
+      log: vi.fn(),
+    };
+    const create = () =>
+      main(["--slug", "t-retry", "--version", "0.271.1"], deps);
+    await expect(create()).rejects.toThrow("0.272.1");
+    expect(existsSync(file)).toBe(false);
+    for (const ambiguous of [
+      "77102/1/0.272.1",
+      "77101/2/0.272.1",
+      "77101/1/0.271.1",
+      "77101/1/0.272.1\ntest-install-current-release-only: 77101/1/0.272.2",
+      "77101/1/0.272.1\ntest-install-id: iabcdefgh234",
+    ]) {
+      log = `test-install-current-release-only: ${ambiguous}`;
+      await expect(create()).rejects.toThrow("watch failed");
+      expect(existsSync(file)).toBe(true);
+      rmSync(file);
+    }
   });
 
   it("persists ownership before dispatch and recovers immutable installId for --delete after watch and log-read failures", async () => {

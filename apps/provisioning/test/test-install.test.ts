@@ -801,19 +801,47 @@ describe("isolated staging test-install admission", () => {
     expect(starts).toEqual([]);
   });
 
-  it("preserves dedicated admission when off or explicitly older, never substitutes the running release", async () => {
+  it("rejects older and newer pins before allocation even if dedicated hosting is available", async () => {
+    const { e, starts } = await isolatedStaging();
+    for (const sharedOnly of [undefined, "1"]) {
+      e.env.SHARED_ONLY = sharedOnly;
+      for (const version of ["1.41.2", "1.43.0"]) {
+        const input = { body: createBody("t-wrong", { version }) };
+        const refused = await call(e, TI_CREATE_A, "R4", input, surface);
+        expect(refused).toMatchObject({
+          code: "invalid_state",
+          status: 409,
+          details: { reason: "current_release_only", currentVersion: "1.42.0" },
+        });
+      }
+      e.env.REDLINE_TASKS = undefined;
+    }
+    expect(starts).toEqual([]);
+    for (const table of ["jobs", "signups", "staging_fixtures"])
+      expect(
+        await db.prepare("SELECT count(*) AS n FROM " + table).first("n"),
+      ).toBe(0);
+  });
+
+  it("refuses an untagged platform and checks the staging origin before reporting a version", async () => {
+    const { e, starts } = await isolatedStaging();
+    const input = { body: createBody("t-untagged", { version: "1.41.2" }) };
+    expect((await call(e, TI_CREATE_A, "R4", input)).code).toBe("forbidden");
+    e.env.CF_VERSION_METADATA = { tag: "preview" };
+    expect((await call(e, TI_CREATE_A, "R4", input, surface)).code).toBe(
+      "release_not_published",
+    );
+    expect(starts).toEqual([]);
+  });
+
+  it("preserves dedicated admission before activation", async () => {
     const { e, starts } = await isolatedStaging();
     e.env.REDLINE_TASKS = undefined;
+    e.env.REDLINE_SHARED_INTERACTIVE = undefined;
     const body = createBody("t-older", { version: "1.41.2" });
-    e.env.SHARED_ONLY = "1";
-    expect((await call(e, TI_CREATE_A, "R4", { body }, surface)).code).toBe(
-      "invalid_state",
-    );
-    e.env.SHARED_ONLY = undefined;
     const older = await call(e, TI_CREATE_A, "R4", { body }, surface);
     expect(older.status).toBe(202);
     expect(older.body.job.args).toEqual({ version: "1.41.2" });
-    e.env.REDLINE_SHARED_INTERACTIVE = undefined;
     const off = await call(
       e,
       TI_CREATE_A,
