@@ -76,6 +76,15 @@ const rateLimit = z.strictObject({
   when: z.enum(RATE_CONDITIONS).optional(),
 });
 
+const runtimeFlag = z.strictObject({
+  defaultEnabled: z.boolean(),
+  tier: z.enum(["internal", "beta", "ga"]),
+});
+const invariantId = z
+  .string()
+  .max(128)
+  .regex(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
+
 const yes = z.literal(true).optional();
 const common = {
   interactive: yes,
@@ -158,10 +167,31 @@ export const HostedContractSchema = z
         .string()
         .max(160)
         .regex(/^\d{4}_[a-z0-9_]+\.sql$/),
-      z.enum(["unmarked", "additive-reviewed", "non-additive"]),
+      z.enum([
+        "unmarked",
+        "additive-verified",
+        "additive-reviewed",
+        "non-additive",
+      ]),
     ),
+    runtimeFlags: z.record(name, runtimeFlag).optional(),
+    provenInvariants: z.array(invariantId).nonempty().refine(unique).optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.runtimeFlags) {
+      for (const table of ["routes", "contentRoutes", "tools"] as const) {
+        for (const [key, rule] of Object.entries(data[table])) {
+          for (const flag of rule.runtimeFlags ?? []) {
+            if (!Object.hasOwn(data.runtimeFlags, flag))
+              ctx.addIssue({
+                code: "custom",
+                path: [table, key, "runtimeFlags"],
+                message: `Unknown runtime flag ${flag}`,
+              });
+          }
+        }
+      }
+    }
     const prefixes = new Set<string>();
     for (const [id, row] of Object.entries(data.rateLimits)) {
       if (prefixes.has(row.prefix))
@@ -219,6 +249,7 @@ export function parseHostedContract(json: string): HostedContract {
   );
   // v1's arrays are sets. Maps are compared by entry, never by serialization.
   data.hookRefusals.sort();
+  data.provenInvariants?.sort();
   for (const row of Object.values(data.rateLimits)) row.routes.sort();
   for (const table of [data.routes, data.tools, data.contentRoutes])
     for (const row of Object.values(table)) row.runtimeFlags?.sort();

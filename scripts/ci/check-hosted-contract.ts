@@ -261,7 +261,7 @@ export function report(base: HostedContract, next: HostedContract) {
     );
   if (blocked.some((change) => change.table === "migrations"))
     lines.push(
-      "Check the SQL review marker, its leading oa:verify evidence and the public migration checks.",
+      "Check the SQL classification, oa:verify evidence and public migration checks. Only unmarked migrations can upgrade automatically to verified or reviewed additive SQL.",
     );
   if (blocked.length)
     lines.push(
@@ -291,7 +291,7 @@ export async function check(
     // Ordinary pin CI has already verified the released checkout's SHA.
     const publicRoot = join(root, "../public");
     const { data, legacy } = readPin(publicRoot, pin);
-    // The v1 export carries only the marker. Check the reviewed file even
+    // The v1 export carries only the classification. Check the reviewed file even
     // when the pin or the marker is unchanged, and only on a release checkout.
     for (const [file, digest] of reviewedAdditiveMigrations) {
       if (data.migrations[file] !== "unmarked") continue;

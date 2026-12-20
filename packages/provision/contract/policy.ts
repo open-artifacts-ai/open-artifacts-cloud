@@ -13,90 +13,17 @@ export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
-const connectorRule = {
-  auth: "org",
-  action: "mcp.connect",
-  interactive: true,
-  runtimeFlags: ["ai.connectors"],
-} satisfies HostedContract["routes"][string];
-
-const REVIEWED_ROUTES: ReadonlyMap<string, HostedContract["routes"][string]> =
-  new Map<string, HostedContract["routes"][string]>([
-    // Public #5313 (v0.550.0): personal MCP connectors.
-    ["DELETE /api/v1/ai/connectors/:id", connectorRule],
-    ["GET /api/v1/ai/connectors", connectorRule],
-    ["GET /api/v1/ai/connectors/oauth/callback", connectorRule],
-    ["PATCH /api/v1/ai/connectors/:id", connectorRule],
-    ["POST /api/v1/ai/connectors", connectorRule],
-    ["POST /api/v1/ai/connectors/:id/refresh", connectorRule],
-    ["POST /api/v1/ai/connectors/oauth/start", connectorRule],
-    ["POST /api/v1/ai/connectors/test", connectorRule],
-    ["PUT /api/v1/ai/connectors/:id/assistants/:assistantKey", connectorRule],
-    // Public #5261 (v0.551.0): live presentations.
-    [
-      "POST /api/v1/artifacts/:id/presentation",
-      {
-        auth: "artifact",
-        action: "view",
-        signedIn: true,
-        runtimeFlags: ["slides.live_present"],
-      },
-    ],
-    // Public #5211 / #5212 (v0.544.0): hosted AI and billing.
-    [
-      "GET /api/v1/billing/ai-credits",
-      {
-        auth: "org",
-        action: "billing.manage",
-        interactive: true,
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-    [
-      "POST /api/v1/billing/ai-credits/checkout",
-      {
-        auth: "org",
-        action: "billing.manage",
-        interactive: true,
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-    [
-      "POST /api/v1/billing/ai-credits/sync",
-      {
-        auth: "org",
-        action: "billing.manage",
-        interactive: true,
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-    [
-      "PATCH /api/v1/billing/ai-credits/auto-reload",
-      {
-        auth: "org",
-        action: "billing.manage",
-        interactive: true,
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-    [
-      "POST /api/v1/ai/draft",
-      {
-        auth: "org",
-        action: "artifact.create",
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-    [
-      "POST /api/v1/artifacts/:id/ai/ask",
-      {
-        auth: "artifact",
-        action: "comments.write",
-        signedIn: true,
-        runtimeFlags: ["agents.hosted_ai"],
-      },
-    ],
-  ]);
+// These defaults were already on before the first flag export.
+const INITIAL_GA_RUNTIME_FLAGS = new Set([
+  "folders.enabled",
+  "comments.ask_cards_v2",
+  "asks.phase2",
+  "library.header_v2",
+  "inbox.search_v2",
+  "docs.suggesting_and_ask_bar",
+  "artifacts.pdf_export",
+  "library.dnd_context_menu",
+]);
 
 // Only cloud can waive the conservative per-install ledger. A stable ID
 // alone is insufficient: moving an exemption to a new route, binding,
@@ -128,7 +55,33 @@ export function pacingFor(id: string, rate: RateLimit) {
   return { paced: false, why };
 }
 
-type Table = Exclude<keyof HostedContract, "schemaVersion">;
+const tables = [
+  "rateLimits",
+  "routes",
+  "contentRoutes",
+  "tools",
+  "hookRefusals",
+  "bindings",
+  "durableObjects",
+  "upgrade",
+  "migrations",
+  "runtimeFlags",
+  "provenInvariants",
+] as const;
+// Every contract field except the schema version must be compared.
+type ListedTable<T extends (typeof tables)[number]> = T;
+type Table = ListedTable<Exclude<keyof HostedContract, "schemaVersion">>;
+
+function entries(data: HostedContract, table: Table): Record<string, unknown> {
+  if (table === "hookRefusals" || table === "provenInvariants")
+    return Object.fromEntries((data[table] ?? []).map((id) => [id, true]));
+  return data[table] ?? {};
+}
+
+function additive(marker: HostedContract["migrations"][string]) {
+  return marker === "additive-verified" || marker === "additive-reviewed";
+}
+
 export interface Change {
   table: Table;
   key: string;
@@ -143,14 +96,9 @@ export function compareContracts(
   next: HostedContract,
 ): Change[] {
   const changes: Change[] = [];
-  for (const table of Object.keys(base) as (keyof HostedContract)[]) {
-    if (table === "schemaVersion") continue;
-    const entries = (data: HostedContract): Record<string, unknown> =>
-      table === "hookRefusals"
-        ? Object.fromEntries(data.hookRefusals.map((code) => [code, true]))
-        : data[table];
-    const before = entries(base);
-    const after = entries(next);
+  for (const table of tables) {
+    const before = entries(base, table);
+    const after = entries(next, table);
     for (const key of new Set([
       ...Object.keys(before),
       ...Object.keys(after),
@@ -161,11 +109,20 @@ export function compareContracts(
         : !Object.hasOwn(before, key)
           ? "add"
           : "change";
+      // Only a newly proven or reviewed additive classification can
+      // automatically change an existing entry. Removals always need review.
+      const compatible =
+        kind === "add"
+          ? compatibleAddition(table, key, base, next)
+          : kind === "change" &&
+            table === "migrations" &&
+            base.migrations[key] === "unmarked" &&
+            additive(next.migrations[key]);
       changes.push({
         table,
         key,
         kind,
-        review: kind !== "add" || !compatibleAddition(table, key, base, next),
+        review: !compatible,
       });
     }
   }
@@ -194,9 +151,17 @@ function compatibleAddition(
     case "migrations":
       // SQL and oa:verify still have to pass the ordinary full pin checks.
       return (
-        next.migrations[key] !== "unmarked" ||
-        reviewedAdditiveMigrations.has(key)
+        additive(next.migrations[key]) ||
+        (next.migrations[key] === "unmarked" &&
+          reviewedAdditiveMigrations.has(key))
       );
+    case "runtimeFlags":
+      return (
+        next.runtimeFlags?.[key].defaultEnabled === false ||
+        (base.runtimeFlags === undefined && INITIAL_GA_RUNTIME_FLAGS.has(key))
+      );
+    case "provenInvariants":
+      return true;
     case "durableObjects":
       // Installs that already applied a tag never run that step again.
       // A new step may introduce multiple classes, all still unbound.
@@ -210,50 +175,84 @@ function compatibleAddition(
       );
     case "routes":
     case "tools":
-    case "contentRoutes": {
-      const rule = next[table][key];
-      // Public #5073. Check this before gate reuse so dropping both the
-      // interactive session and the flag cannot pass as an ordinary view.
-      if (
-        table === "routes" &&
-        key === "GET /api/v1/artifacts/:id/agent-profile"
-      )
-        return isDeepStrictEqual(rule, {
-          auth: "artifact",
-          action: "view",
-          interactive: true,
-          runtimeFlags: ["artifacts.viewer_presence"],
-        } satisfies HostedContract["routes"][string]);
-      // Public #5139. Check this before gate reuse so dropping the interactive
-      // session or the flag cannot pass as an ordinary mcp.connect read.
-      if (table === "routes" && key === "GET /api/v1/bus/agent-profile")
-        return isDeepStrictEqual(rule, {
-          auth: "org",
-          action: "mcp.connect",
-          interactive: true,
-          runtimeFlags: ["agents.consolidated_view"],
-        } satisfies HostedContract["routes"][string]);
-      // Check exact gates before reuse so dropping a flag or session
-      // requirement cannot pass as an ordinary scoped route.
-      if (table === "routes") {
-        const reviewed = REVIEWED_ROUTES.get(key);
-        if (reviewed) return isDeepStrictEqual(rule, reviewed);
-      }
-      // Reusing a known scoped gate needs no duplicate cloud entry. A new
-      // permission, security exemption or deny-only disposition needs review.
-      return (
-        !rule.interactive &&
-        !rule.readOnlyToken &&
-        (rule.auth === "user" ||
-          rule.auth === "org" ||
-          rule.auth === "artifact") &&
-        Object.values(base[table]).some((existing) =>
-          isDeepStrictEqual(existing, rule),
-        )
-      );
-    }
+    case "contentRoutes":
+      return compatibleRule(table, key, base, next);
     default:
       // Includes all binding, hook refusal and upgrade policy changes.
       return false;
   }
+}
+
+type Rule = HostedContract["routes"][string];
+
+function hasException(rule: Rule) {
+  // admins_only reveals a resource with a 403 instead of hiding it with a 404.
+  if (rule.auth === "org") return rule.refuse !== undefined;
+  return (
+    rule.auth === "artifact" &&
+    (rule.allowDeleted !== undefined ||
+      rule.planSharing !== undefined ||
+      rule.anon401 !== undefined ||
+      rule.guestAction !== undefined ||
+      rule.firstThumbnail !== undefined)
+  );
+}
+
+// Compare against a single rule of the same scope. Combining restrictions
+// from different rules could admit a gate weaker than every precedent.
+function dominates(
+  rule: Rule,
+  existing: Rule,
+  hasDisabledFlag: boolean,
+): boolean {
+  if (hasException(existing)) return false;
+  if (existing.interactive && !rule.interactive) return false;
+  if (existing.team && !rule.team) return false;
+  if (rule.readOnlyToken && !existing.readOnlyToken) return false;
+  if (existing.auth === "org" && rule.auth === "org") {
+    if (existing.offWhen && existing.offWhen !== rule.offWhen) return false;
+  }
+  if (
+    existing.auth === "artifact" &&
+    rule.auth === "artifact" &&
+    existing.signedIn &&
+    !rule.signedIn
+  )
+    return false;
+  return (
+    hasDisabledFlag ||
+    (existing.runtimeFlags ?? []).every((flag) =>
+      rule.runtimeFlags?.includes(flag),
+    )
+  );
+}
+
+function compatibleRule(
+  table: "routes" | "contentRoutes" | "tools",
+  key: string,
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  const rule = next[table][key];
+  if (rule.auth !== "user" && rule.auth !== "org" && rule.auth !== "artifact")
+    return false;
+  if (hasException(rule)) return false;
+
+  const matches = Object.values(base[table]).filter((existing) => {
+    if (rule.auth === "org" || rule.auth === "artifact")
+      return existing.auth === rule.auth && existing.action === rule.action;
+    return existing.auth === "user";
+  });
+  if (
+    rule.readOnlyToken &&
+    (table === "tools" || !(key.startsWith("GET ") || key.startsWith("HEAD ")))
+  )
+    return false;
+
+  // A disabled default can replace flag gates only. Runtime overrides may enable it.
+  const hasDisabledFlag =
+    rule.runtimeFlags?.some(
+      (flag) => next.runtimeFlags?.[flag]?.defaultEnabled === false,
+    ) ?? false;
+  return matches.some((existing) => dominates(rule, existing, hasDisabledFlag));
 }
