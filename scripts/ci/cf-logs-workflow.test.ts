@@ -29,6 +29,7 @@ describe("cf-logs.yml", () => {
       "status5xx",
       "all",
     ]);
+    expect(w.jobs.logs.if).toBe("github.ref == 'refs/heads/main'");
     expect(w.permissions).toEqual({});
     expect(job.environment).toBe("cf-read");
     expect(job["timeout-minutes"]).toBeLessThanOrEqual(5);

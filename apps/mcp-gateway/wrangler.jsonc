@@ -22,6 +22,7 @@
 // URLs (authorization codes); the Worker logs fixed categories only.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "compatibility_date": "2026-10-01",
   "workers_dev": false,
   "preview_urls": false,

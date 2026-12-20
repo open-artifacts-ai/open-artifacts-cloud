@@ -39,6 +39,7 @@ export interface Env extends SharedBindings<Fetcher> {
   // serves only the custom-URL consent it had before. ---------------------
   /** The env's app domain; the broker is at auth.<APP_DOMAIN>. */
   APP_DOMAIN?: string;
+  CONTENT_DOMAIN?: string;
   /** The sender of sign-in code emails (the WELCOME_FROM of provisioning). */
   WELCOME_FROM?: string;
   /** Worker secret: the gateway's Ed25519 PKCS#8 key at the auth broker (principal i0000gateway). */

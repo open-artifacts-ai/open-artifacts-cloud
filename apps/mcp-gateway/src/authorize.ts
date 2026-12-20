@@ -361,6 +361,7 @@ export async function authorizeSubmit(
   try {
     workspaceOrigin = validatePublicHttpsUrl(
       normalizeWorkspaceUrl(typed),
+      env,
     ).origin;
   } catch (e) {
     return again(e instanceof SsrfError ? SSRF_PROBLEM[e.reason] : "invalid");
@@ -371,6 +372,7 @@ export async function authorizeSubmit(
   const budget = AbortSignal.timeout(MAX_TIMEOUT_MS);
   const hop: GuardOptions = {
     ...deps,
+    platform: env,
     signal: deps.signal ? AbortSignal.any([deps.signal, budget]) : budget,
   };
   const key = await importTokenKey(env.GATEWAY_TOKEN_KEY);
@@ -609,7 +611,7 @@ export async function callback(
         ),
         resource: row.upstream_resource,
       },
-      deps,
+      { ...deps, platform: env },
     );
   } catch (e) {
     if (e instanceof SsrfError || e instanceof UpstreamOAuthError)

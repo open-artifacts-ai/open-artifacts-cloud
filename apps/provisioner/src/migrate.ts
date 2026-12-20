@@ -41,7 +41,7 @@ import {
   provisionerOptions,
 } from "./provisioner.js";
 import { refused } from "./recheck.js";
-import { ownedHosts, publish, render } from "./shared.js";
+import { fenceShared, ownedHosts, publish, render } from "./shared.js";
 import { auditStatement, doneStatement, readJob } from "./steps.js";
 import { type SealedWorkspace, seal, workspace } from "./tenant-config.js";
 
@@ -383,12 +383,15 @@ export async function migrate(
       // A stale or unreadable token cannot prevent the requested reset.
       await callSystemJob(ctx, id, "oa:directory-disconnect", 30_000);
     }
-    const paused = await db
+    const pause = db
       .prepare(
         `UPDATE install_lifecycle SET serving_mode='paused' WHERE install_id=? AND suspended_at IS NULL AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='running')`,
       )
-      .bind(id, jobId)
-      .run();
+      .bind(id, jobId);
+    const paused =
+      row.topology === "shared"
+        ? await fenceShared(db, id, pause)
+        : await pause.run();
     if (!paused.meta.changes) throw refused("Lost migration job");
     await hosts(ctx, id, hostsValue(id, "paused", row.topology));
     if (row.topology === "shared")

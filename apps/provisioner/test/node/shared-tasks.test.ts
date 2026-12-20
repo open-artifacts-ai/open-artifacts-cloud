@@ -7,7 +7,11 @@ const runtimeMock = vi.hoisted(() => ({
   BusHub: class {},
   DocRoom: class {},
   ArtifactRuntime: class {},
-  DirectorySync: class {},
+  DirectorySync: class {
+    constructor(readonly ctx: unknown) {}
+    async reset() {}
+    async alarm() {}
+  },
   UserPresence: class {},
   StreamHub: class {},
 }));
@@ -24,6 +28,9 @@ vi.mock("@oa/server/src/multitenant/env.ts", () => ({
 vi.mock("@oa/server/src/multitenant/namespace.ts", () => ({
   validInstall: (id: unknown) =>
     typeof id === "string" && /^i[a-z0-9]{11}$/.test(id),
+}));
+vi.mock("@oa/server/src/services/directory.ts", () => ({
+  SYNC_DO_NAME: "install",
 }));
 vi.mock("@oa/server/src/version.gen.ts", () => ({
   VERSION: "0.526.0",
@@ -54,9 +61,72 @@ vi.mock("@oa/server/src/multitenant/index.ts", () => ({
 }));
 
 // @ts-expect-error ESM Worker adapter has no ambient .d.ts
-import { SharedTasks } from "../../shared/index.mjs";
+import { DirectorySync, SharedTasks } from "../../shared/index.mjs";
 
 const INSTALL_ID = "i123456789ab";
+
+describe("shared directory drain", () => {
+  it("stops only the physical tenant singleton before closing sockets", async () => {
+    const maintain = vi.fn();
+    const stopForLifecycle = vi.fn();
+    const getByName = vi.fn(() => ({ stopForLifecycle }));
+    const tasks = new SharedTasks(
+      { exports: { SharedScheduled: () => ({ maintain }) } },
+      { DIRECTORY_SYNC: { getByName } },
+    );
+    const props = { TENANT: { installId: INSTALL_ID } };
+    await tasks.run(props, "oa:close-sockets", 1);
+    expect(getByName).toHaveBeenCalledExactlyOnceWith(`${INSTALL_ID}:install`);
+    expect(stopForLifecycle).toHaveBeenCalledBefore(maintain);
+    await tasks.run(props, "oa:resume", 2);
+    await tasks.run(props, "oa:directory-sync", 3);
+    expect(stopForLifecycle).toHaveBeenCalledOnce();
+    stopForLifecycle.mockRejectedValueOnce(new Error("stop failed"));
+    await expect(tasks.run(props, "oa:close-sockets", 4)).rejects.toThrow(
+      "stop failed",
+    );
+    expect(maintain).toHaveBeenLastCalledWith("oa:close-sockets", 4);
+  });
+
+  it("uses the native stop when the App provides it", async () => {
+    const base = runtimeMock.DirectorySync.prototype;
+    const stop = vi.fn();
+    Object.assign(base, { stop });
+    try {
+      const obj = new DirectorySync(
+        { storage: { kv: { get: () => true } } },
+        {},
+      );
+      await obj.stopForLifecycle();
+      expect(stop).toHaveBeenCalledOnce();
+    } finally {
+      Reflect.deleteProperty(base, "stop");
+    }
+  });
+
+  it("invalidates the old pin's token and cancels even a concurrent alarm's rearm", async () => {
+    const storage = { kv: { get: () => true }, deleteAlarm: vi.fn() };
+    const obj = new DirectorySync(
+      { storage, blockConcurrencyWhile: (run: () => Promise<void>) => run() },
+      {},
+    );
+    const base = runtimeMock.DirectorySync.prototype;
+    const reset = vi.spyOn(base, "reset");
+    let finish!: () => void;
+    const running = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const alarm = vi.spyOn(base, "alarm").mockReturnValueOnce(running);
+    const pending = obj.alarm();
+    await obj.stopForLifecycle();
+    expect(reset).toHaveBeenCalledBefore(storage.deleteAlarm);
+    finish();
+    await pending;
+    expect(storage.deleteAlarm).toHaveBeenCalledTimes(2);
+    alarm.mockRestore();
+    reset.mockRestore();
+  });
+});
 
 function makeEnv(opts: { recallIndex?: object } = {}) {
   const db = {

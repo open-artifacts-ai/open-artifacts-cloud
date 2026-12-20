@@ -301,6 +301,24 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   return appHost;
 }
 
+// Advance the same generation as refreshShared atomically with the routing
+// fence. A pause and resume can share a timestamp and both fit in one lease.
+export async function fenceShared(
+  db: D1Database,
+  id: string,
+  pause: D1PreparedStatement,
+) {
+  const [result] = await db.batch([
+    pause,
+    db
+      .prepare(
+        "UPDATE installs SET row_version=row_version+1 WHERE id=? AND topology='shared' AND changes()=1",
+      )
+      .bind(id),
+  ]);
+  return result;
+}
+
 export async function setSharedMode(
   ctx: OpsCtx,
   id: string,
@@ -320,11 +338,16 @@ export async function setSharedMode(
   }
   if (mode !== "serving") {
     // Close the primary-read gate before the eventually consistent KV writes.
-    await ctx.env.PLATFORM_DB.prepare(
-      "UPDATE install_lifecycle SET serving_mode=? WHERE install_id=?",
-    )
-      .bind(mode, id)
-      .run();
+    const db = ctx.env.PLATFORM_DB;
+    await fenceShared(
+      db,
+      id,
+      db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode=? WHERE install_id=?",
+        )
+        .bind(mode, id),
+    );
   }
   await publish(ctx, data, mode);
 }

@@ -50,7 +50,6 @@ env:
 permissions:
   contents: read
   actions: read
-  issues: write
 
 concurrency:
   group: hosted-platform-${{ inputs.env }}
@@ -61,6 +60,7 @@ jobs:
   # can't vouch for itself), in a job with no deploy credentials (cloud #727).
   # It hands the deploy nothing but the tag it approved.
   gate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -110,7 +110,12 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: [gate]
+    permissions:
+      contents: read
+      actions: read
+      issues: write
     runs-on: ubuntu-latest
     environment: ${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}
     timeout-minutes: 45

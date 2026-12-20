@@ -126,9 +126,9 @@ on:
         required: false
         default: false
       # cloud #729: the read-only prod probe (prod-clean). Off unless the caller
-      # turns it on: the nightly and the T19 dry run pass true, release.yml
-      # passes `!inputs.drill`, so a release drill gets no prod token, no prod
-      # inventory origin or JWT, and no prod entry in the target list.
+      # turns it on. The nightly opts in and release.yml passes `!inputs.drill`.
+      # T19 dry runs and release drills get no prod token, inventory origin,
+      # JWT or prod entry in the target list.
       # workflow_dispatch has no such input: a gate dispatch always probes
       # prod (toJSON of the missing input is "null", not "false").
       prod_inventory:
@@ -138,7 +138,7 @@ on:
     # The four secrets this file names, each declared so a called run's jobs
     # can resolve it (without a declaration, t19-dry-run 43183209806 got an
     # empty CLOUDFLARE_API_TOKEN). The jobs that use them declare their
-    # Environment, whose secret is the one used. Callers pass these four by
+    # Environment, whose secret is the one used. Callers pass only what they need by
     # name, never inherit; the t19 job references none.
     secrets:
       CLOUDFLARE_API_TOKEN:

@@ -249,7 +249,7 @@ export async function forward(
       res = await guardedFetch(
         `${ws.origin}/mcp`,
         { method: init.method, headers, body: init.body },
-        deps,
+        { ...deps, platform: env },
       );
     } catch (e) {
       if (e instanceof SsrfError && e.reason === "timeout")
