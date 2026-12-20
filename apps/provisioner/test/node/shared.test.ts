@@ -678,3 +678,68 @@ describe("shared installs", () => {
     expect(w.fake.writes()).toHaveLength(0);
   });
 });
+
+it("isolates overlapping fixture attempts and refuses stale leases on warm config", async () => {
+  const { env, active, w, edge, wake, request } = await setup();
+  const { RedlineWakeConfig, seal } = await import(
+    "../../src/tenant-config.js"
+  );
+  const fixture = new RedlineWakeConfig({} as ExecutionContext, env);
+  const ordinary = await active("unrelated");
+  expect((await fixture.fetch(request(ordinary))).status).toBe(404);
+  const create = async (attempt: string) => {
+    const slug = "rl-n-a-" + attempt;
+    const id = await active(slug);
+    const { data, row } = await workspace(env, id, "manage");
+    const sealed = await seal(env, {
+      ...data,
+      tenant: {
+        installId: id,
+        vars: {
+          ...data.tenant.vars,
+          REDLINE_ATTEMPT: attempt,
+          REDLINE_ROLE: "rl-a",
+          REDLINE_VERSION: "0.504.0",
+          TIER: "team",
+          TEST_DOMAIN: "guests.oa-redline-a.fyi",
+          TEST_HOOKS: "1",
+          TEST_HOOK_KEY: "x".repeat(32),
+        },
+      },
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(sealed, id);
+    w.db.prepare("UPDATE installs SET test_hooks=1 WHERE id=?").run(id);
+    expect((await edge.fetch(request(id))).status).toBe(404);
+    w.db
+      .prepare(`INSERT INTO staging_fixtures
+    (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,created_at,updated_at)
+    VALUES ('staging',?,?,?,'oidc:1444667242','create','run','shared','disposable',?,1,'active',?,1,1)`)
+      .run(id, row.inputs_hash, slug, attempt, Date.now() + 60000);
+    expect((await wake.fetch(request(id))).status).toBe(404);
+    expect((await edge.fetch(request(id))).status).toBe(200);
+    expect(await (await fixture.fetch(request(id))).json()).toMatchObject({
+      serving: true,
+      installId: id,
+    });
+    return id;
+  };
+  const a = await create("135-1");
+  const b = await create("135-2");
+  w.db
+    .prepare(
+      "UPDATE staging_fixtures SET lease_id='released-'||signup_id WHERE run_id='135-1'",
+    )
+    .run();
+  expect((await edge.fetch(request(a))).status).toBe(404);
+  expect(await (await fixture.fetch(request(a))).json()).toMatchObject({
+    serving: false,
+  });
+  expect((await edge.fetch(request(b))).status).toBe(200);
+  w.db
+    .prepare("UPDATE staging_fixtures SET expires_at=1 WHERE install_id=?")
+    .run(b);
+  expect((await edge.fetch(request(b))).status).toBe(404);
+  expect((await edge.fetch(request(ordinary))).status).toBe(200);
+});

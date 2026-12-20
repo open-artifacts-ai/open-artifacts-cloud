@@ -55,3 +55,18 @@ export function requiredRoles(scan: unknown = manifest): Set<Role> {
   }
   return required;
 }
+
+// Physical identities of ephemeral shared workspaces. Keep the logical
+// names for secret files, billing expectations and the T19 handoff only.
+export type RunRole = "rl-a" | "rl-b";
+export function runSlug(role: RunRole, attempt: string) {
+  if (
+    (role !== "rl-a" && role !== "rl-b") ||
+    typeof attempt !== "string" ||
+    !/^[1-9]\d{0,31}-[1-9]\d{0,7}$/.test(attempt)
+  )
+    throw new Error("invalid signed red-line attempt");
+  const slug = `rl-n-${role.slice(-1)}-${attempt}`;
+  if (slug.length > 32) throw new Error("red-line attempt exceeds slug limit");
+  return slug;
+}

@@ -7,6 +7,12 @@ import {
   type TenantConfig,
   workspaceId,
 } from "@oa/provision/shared";
+import {
+  type RunRole,
+  runSlug,
+  spec,
+} from "../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
 import type { OpsEnv } from "./ops.js";
 
 export interface SharedEnv {
@@ -194,7 +200,12 @@ export async function workspace(
   return { data, row, serving };
 }
 
-async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
+async function lookup(
+  env: OpsEnv,
+  req: Request,
+  access: "serve" | "wake",
+  fixtureWake = false,
+) {
   const headers = { "cache-control": "private, no-store" };
   const id = /^https:\/\/config\.internal\/workspaces\/([a-z0-9]+)$/.exec(
     req.url,
@@ -202,14 +213,54 @@ async function lookup(env: OpsEnv, req: Request, access: "serve" | "wake") {
   if (req.method === "GET" && workspaceId(id)) {
     try {
       const { data, row, serving } = await workspace(env, id, access);
+      const v = data.tenant.vars;
+      const isRun = v.REDLINE_ATTEMPT !== undefined;
+      if (access === "wake" && fixtureWake !== isRun) throw unavailable();
+      let expiresAt: number | undefined;
+      if (isRun) {
+        const role = v.REDLINE_ROLE as RunRole;
+        const slug = runSlug(role, v.REDLINE_ATTEMPT);
+        if (
+          env.OA_ENV !== "staging" ||
+          v.TEST_DOMAIN !== spec(role).testDomain ||
+          v.TIER !== spec(role).tier ||
+          v.TEST_HOOKS !== "1" ||
+          !v.TEST_HOOK_KEY ||
+          v.APP_HOST !== slug + ".open-artifacts-staging.app" ||
+          v.CONTENT_HOST !== slug + ".open-artifacts-staging.page" ||
+          v.SITE_HOSTS
+        )
+          throw unavailable();
+        const lease =
+          await env.PLATFORM_DB.prepare(`SELECT f.expires_at FROM staging_fixtures f
+          JOIN installs i ON i.id=f.install_id AND i.inputs_hash=f.signup_id
+          WHERE f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
+          AND f.topology='shared' AND i.topology='shared' AND f.provenance='create'
+          AND f.purpose='run' AND f.created_by=?1 AND f.run_id=?2 AND f.install_id=?3
+          AND i.slug=f.slug AND f.slug=?4 AND i.version=?5 AND i.test_hooks=1 AND i.row_version=?6
+          AND f.lease_id<>'released-'||f.signup_id AND f.expiry_started_at IS NULL AND f.expires_at>?7`)
+            .bind(
+              REDLINE_ACTOR,
+              v.REDLINE_ATTEMPT,
+              id,
+              slug,
+              v.REDLINE_VERSION,
+              row.row_version,
+              Date.now(),
+            )
+            .first<{ expires_at: number }>();
+        expiresAt = lease?.expires_at;
+        if (!lease && access === "serve") throw unavailable();
+      }
       if (access === "wake") {
         // refreshShared updates installs in the same batch as the sealed
         // config, advancing row_version even for two edits in the same ms.
         // fenceShared also advances it on drain. Include the live gate so
         // resume and restore invalidate a paused lease immediately.
-        const configVersion = `${row.row_version}:${row.serving_mode}:${serving}`;
+        const live = serving && (!isRun || expiresAt !== undefined);
+        const configVersion = `${row.row_version}:${row.serving_mode}:${live}`;
         return Response.json(
-          { ...data.tenant, serving, configVersion },
+          { ...data.tenant, serving: live, configVersion, expiresAt },
           { headers },
         );
       }
@@ -242,5 +293,13 @@ export class TenantConfigService extends WorkerEntrypoint<OpsEnv> {
 export class WorkspaceWakeConfig extends WorkerEntrypoint<OpsEnv> {
   fetch(req: Request) {
     return lookup(this.env, req, "wake");
+  }
+}
+
+// Only bound to the fixture Worker. Paused and expired tenants may wake
+// for teardown, but can never obtain a serving lease.
+export class RedlineWakeConfig extends WorkerEntrypoint<OpsEnv> {
+  fetch(req: Request) {
+    return lookup(this.env, req, "wake", true);
   }
 }

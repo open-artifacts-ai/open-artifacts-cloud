@@ -7,7 +7,11 @@ export { JobWait } from "./job-wait.js";
 export { ManageInstall } from "./manage.js";
 export { ProvisionerRpc } from "./rpc.js";
 export { SharingEvidence } from "./sharing-evidence.js";
-export { TenantConfigService, WorkspaceWakeConfig } from "./tenant-config.js";
+export {
+  RedlineWakeConfig,
+  TenantConfigService,
+  WorkspaceWakeConfig,
+} from "./tenant-config.js";
 export { ProvisionInstall, SharedSignups } from "./workflow.js";
 
 export interface Env extends ConsumerEnv, WorkflowEnv, ManageEnv, RpcEnv {}
