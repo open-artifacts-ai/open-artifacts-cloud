@@ -777,6 +777,22 @@ describe("shared and dedicated routing", () => {
       "https://signup.open-artifacts.app/sharing",
     );
   });
+  it("serves shared hosts without a namespace and refuses stale dedicated hosts before tenant lookup", async () => {
+    const f = fakes({ ...MAP, [host]: "shared:" + A });
+    delete f.env.DISPATCHER;
+    const lookup = vi.fn(async () => Response.json(tenant));
+    const receive = vi.fn(async () => new Response("shared"));
+    Object.assign(f.env, {
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: { forTenant: async () => ({ fetch: receive }) },
+    });
+    const stale = await call(f.env, "https://beta.open-artifacts-staging.app/");
+    expect(await observe(stale)).toEqual(UNAVAILABLE);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(receive).not.toHaveBeenCalled();
+    expect(await (await call(f.env, "https://" + host)).text()).toBe("shared");
+    expect(receive).toHaveBeenCalledTimes(1);
+  });
   it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
     const f = fakes();
     const proof = {
@@ -835,6 +851,17 @@ describe("shared and dedicated routing", () => {
     );
     expect((await send()).status).toBe(503);
     expect(receive).toHaveBeenCalledTimes(1);
+    delete f.env.DISPATCHER;
+    expect((await send()).status).toBe(204);
+    Object.assign(f.env, {
+      LOGIN: {
+        fetch: async () => Response.json({ proof, op: "accept", installId: A }),
+      },
+    });
+    lookup.mockClear();
+    expect((await send()).status).toBe(503);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(receive).toHaveBeenCalledTimes(2);
     expect(f.scripts).toEqual([]);
   });
   it("preserves the original request and scoped gates and never crosses the two dispatch paths", async () => {

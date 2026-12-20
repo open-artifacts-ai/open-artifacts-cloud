@@ -24,7 +24,7 @@ import {
 type Env = SharedBindings<Fetcher> & {
   BILLING?: Fetcher;
   LOGIN?: Fetcher;
-  DISPATCHER: DispatchNamespace;
+  DISPATCHER?: DispatchNamespace;
   OA_ENV: OaEnv;
 };
 type Props = { installId: string };
@@ -175,11 +175,14 @@ async function deliver(
     ),
     ...sharingProps(gates, installId, env),
   };
-  if (topology !== "shared") await checkDedicated(env.TENANT_CONFIG, installId);
-  const worker =
-    topology === "shared"
-      ? await sharedWorker(env, installId, target.hostname, props)
-      : env.DISPATCHER.get(names(installId, env.OA_ENV).script, { props });
+  let worker: Fetcher;
+  if (topology === "shared") {
+    worker = await sharedWorker(env, installId, target.hostname, props);
+  } else {
+    if (!env.DISPATCHER) return empty(503);
+    await checkDedicated(env.TENANT_CONFIG, installId);
+    worker = env.DISPATCHER.get(names(installId, env.OA_ENV).script, { props });
+  }
   const result = await worker.fetch(
     new Request(proof.destination + path, {
       method: "POST",

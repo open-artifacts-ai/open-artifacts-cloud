@@ -113,7 +113,7 @@ export interface Env
     Partial<BillingGateEnv>,
     Partial<LoginGateEnv> {
   AUTH_BROKER_ORIGIN: string;
-  DISPATCHER: DispatchNamespace;
+  DISPATCHER?: DispatchNamespace;
   TENANT_CONFIG?: TenantLookup;
   REDLINE_TASKS?: Pick<
     NonNullable<Env["SHARED_TASKS"]>,
@@ -160,6 +160,7 @@ export type Reason = "timeout" | "not_found" | "canceled" | "exception";
 
 /** Why an install wasn't called; logged as `nightly skipped <reason> <id>`. */
 export type SkipReason =
+  | "disabled"
   | "state"
   | "deadline"
   | "capped"
@@ -545,6 +546,10 @@ export async function runNightly(
           decide(() => skip(id, "state"));
           return;
         }
+        if (!env.DISPATCHER) {
+          decide(() => skip(id, "disabled"));
+          return;
+        }
         // A timeout is reported now; the lane stays held until the call
         // settles, or until leakMs more, when it is given back as leaked.
         timer = setTimeout(() => {
@@ -745,6 +750,12 @@ async function runRevokeTick(
     version: unknown;
     app_host: unknown;
   }) => {
+    // A missing binding cannot prove a grant was revoked. Keep the row
+    // pending without spending the limited retry budget or enabling purge.
+    if (!env.DISPATCHER) {
+      console.warn("directory-revoke disabled", id);
+      return;
+    }
     const unsupported = async () => {
       await db.prepare(REVOKE_UNSUPPORTED_SQL).bind(id).run();
       console.log("directory-revoke unsupported", id);

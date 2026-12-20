@@ -17,6 +17,7 @@ import {
   SCHED_DEPS,
   setup,
 } from "./deploy-hosted-platform-harness.ts";
+import { stripJsonc } from "./wrangler-env.ts";
 
 describe("deploy-hosted-platform.sh", () => {
   describe.each(["staging", "prod"] as const)(
@@ -42,7 +43,7 @@ describe("deploy-hosted-platform.sh", () => {
         ["scheduler", ["SHARED_TASKS", "TENANT_CONFIG"]],
         ["provisioning", ["SHARED_SIGNUPS"]],
       ] as const) {
-        it(`requires the private service entrypoints on ${app}`, () => {
+        function readback() {
           const key = `oa-${p}-${app}`;
           const settings = JSON.parse(NEXT[key] as string);
           const bindings = settings.result.bindings;
@@ -70,12 +71,17 @@ describe("deploy-hosted-platform.sh", () => {
               entrypoint,
             });
           }
-          const deploy = () =>
-            setup({ exists, next: { [key]: JSON.stringify(settings) } }).run(
-              app,
-              stage,
-              env,
-            );
+          const deploy = (configs?: Record<string, string>, runtime = stage) =>
+            setup({
+              configs,
+              exists,
+              next: { [key]: JSON.stringify(settings) },
+            }).run(app, runtime, env);
+          return { bindings, deploy };
+        }
+
+        it(`requires the private service entrypoints on ${app}`, () => {
+          const { bindings, deploy } = readback();
           const ok = deploy();
           expect(ok.code, ok.err).toBe(0);
           bindings.at(-1).entrypoint = "WrongEntrypoint";
@@ -83,6 +89,74 @@ describe("deploy-hosted-platform.sh", () => {
           expect(bad.code).not.toBe(0);
           expect(bad.err).toContain(`wrong ${env} ${names.at(-1)} binding`);
         });
+
+        if (app === "provisioning") continue;
+        it(`verifies ${app} without a namespace only on a shared-only tag`, () => {
+          const { bindings, deploy } = readback();
+          const source = readFileSync(
+            join(root, "apps", app, "wrangler.jsonc"),
+            "utf8",
+          );
+          const tag = JSON.parse(stripJsonc(source));
+          delete tag.env[env].dispatch_namespaces;
+          const configs = {
+            [app]: JSON.stringify(tag),
+            provisioning: JSON.stringify({
+              env: { [env]: { vars: { SHARED_ONLY: "1" } } },
+            }),
+          };
+          const index = bindings.findIndex(
+            (b: { name: string }) => b.name === "DISPATCHER",
+          );
+          expect(index).toBeGreaterThanOrEqual(0);
+          const [old] = bindings.splice(index, 1);
+          const ok = deploy(configs);
+          expect(ok.code, ok.err).toBe(0);
+          bindings.push({ ...old, name: "STALE" });
+          const drift = deploy(configs);
+          expect(drift.code).not.toBe(0);
+          expect(drift.err).toContain("DISPATCHER");
+        });
+        if (app === "dispatch") {
+          it("rejects accidental loss of dispatch before deploying", () => {
+            const { bindings, deploy } = readback();
+            const tag = JSON.parse(
+              stripJsonc(
+                readFileSync(
+                  join(root, "apps/dispatch/wrangler.jsonc"),
+                  "utf8",
+                ),
+              ),
+            );
+            delete tag.env[env].dispatch_namespaces;
+            for (const enabled of ["0", "1"]) {
+              const refusal = deploy(
+                {
+                  dispatch: JSON.stringify(tag),
+                  provisioning: JSON.stringify({
+                    env: { [env]: { vars: { SHARED_ONLY: enabled } } },
+                  }),
+                },
+                { SHARED_RUNTIME_STAGE: enabled === "1" ? "0" : "1" },
+              );
+              expect(refusal.code).not.toBe(0);
+              expect(refusal.err).toContain("without DISPATCHER");
+              expect(refusal.writes).toEqual([]);
+              expect(
+                refusal.log.some((line) => line.startsWith("wrapper ")),
+              ).toBe(false);
+            }
+            bindings.splice(
+              bindings.findIndex(
+                (b: { name: string }) => b.name === "DISPATCHER",
+              ),
+              1,
+            );
+            const missing = deploy();
+            expect(missing.code).not.toBe(0);
+            expect(missing.err).toContain("DISPATCHER");
+          });
+        }
       }
     },
   );

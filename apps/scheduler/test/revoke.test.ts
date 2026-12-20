@@ -165,7 +165,7 @@ function captureLogs() {
 }
 
 const REVOKE_LINE =
-  /^(?:directory-revoke (?:done|unsupported|db_error) i[a-z0-9]{11}|directory-revoke (?:retry|failed) i[a-z0-9]{11} (?:exception|exceededCpu|exceededMemory|canceled|unknown|throw|timeout)|directory-revoke invalid ids=\d+|directory-revoke aborted exception|owner-email purged count=\d+)$/;
+  /^(?:directory-revoke (?:done|disabled|unsupported|db_error) i[a-z0-9]{11}|directory-revoke (?:retry|failed) i[a-z0-9]{11} (?:exception|exceededCpu|exceededMemory|canceled|unknown|throw|timeout)|directory-revoke invalid ids=\d+|directory-revoke aborted exception|owner-email purged count=\d+)$/;
 
 const controller = (cron: string, scheduledTime = NOW) =>
   ({ scheduledTime, cron, noRetry() {} }) as ScheduledController;
@@ -197,6 +197,22 @@ describe("the */2 revoke tick", () => {
     expect(plan).not.toMatch(/^SCAN installs$/m);
   });
 
+  it("holds pending revokes when dedicated dispatch is disabled, including old versions", async () => {
+    await seed([
+      { id: idOf(0), attempts: 4 },
+      { id: idOf(1), version: "0.55.9" },
+    ]);
+    const f = fakes();
+    delete f.env.DISPATCHER;
+    const before = await Promise.all([rowOf(idOf(0)), rowOf(idOf(1))]);
+    const lines = captureLogs();
+    await revokeTick(f.env, NOW);
+    expect(f.calls).toEqual([]);
+    expect(await Promise.all([rowOf(idOf(0)), rowOf(idOf(1))])).toEqual(before);
+    expect(lines.sort()).toEqual(
+      [0, 1].map((n) => "directory-revoke disabled " + idOf(n)),
+    );
+  });
   it("an empty result is a no-op", async () => {
     await seed([{ id: idOf(0), state: "active", revoke: null }]);
     const lines = captureLogs();
