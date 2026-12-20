@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { beforeAll, expect, it } from "vitest";
 import { splitSql } from "../../../packages/provision/test/fake-cf.js";
+import { DISCARD_INTERACTIVE } from "../../scheduler/src/provapi/fixture-expiry.js";
 import { SEAL_CREDENTIAL, sharedRotation } from "../src/redline.js";
 
 // Node's SQLite can accept deeply nested predicates that fail at D1's
@@ -16,6 +17,7 @@ it.each([
   ["interactive rotation", sharedRotation(true), 9],
   ["run rotation", sharedRotation(false), 9],
   ["credential sealing", SEAL_CREDENTIAL, 4],
+  ["signed discard", DISCARD_INTERACTIVE, 4],
 ] as const)(
   "D1 accepts %s against the platform schema",
   async (_, sql, count) => {

@@ -194,9 +194,9 @@ const SHARED_RUN = `s.topology='shared' AND c.actor_kind='oidc' AND c.actor_key=
 const ADMIN_CREATE = `((c.actor_kind='admin' AND c.actor_key GLOB 'admin:?*@?*.?*')
     OR (c.actor_kind='token' AND c.actor_key='token:'||c.token_id AND ${ULID("c.token_id")}))`;
 const RUN = `substr(c.actor_key,${TEST_INSTALL.length + 1},length(c.actor_key)-${TEST_INSTALL.length + 44})`;
-const TEST_INSTALL_CREATE = `c.actor_kind='oidc' AND c.actor_key GLOB '${TEST_INSTALL}*'
-  AND length(${RUN}) BETWEEN 1 AND 32 AND ${RUN} NOT GLOB '*[^0-9]*'
-  AND substr(c.actor_key,-44,1)=':' AND substr(c.actor_key,-43) NOT GLOB '*[^A-Za-z0-9_-]*'
+const TEST_INSTALL_CREATE = `(c.actor_kind='oidc' AND c.actor_key GLOB '${TEST_INSTALL}*')
+  AND (length(${RUN}) BETWEEN 1 AND 32 AND ${RUN} NOT GLOB '*[^0-9]*')
+  AND (substr(c.actor_key,-44,1)=':' AND substr(c.actor_key,-43) NOT GLOB '*[^A-Za-z0-9_-]*')
   AND substr(c.actor_key,-1) GLOB '[AEIMQUYcgkosw048]'`;
 // A signed t-* create must have its original registration even on a
 // failed provision. Never backfill or adopt an unregistered shared test.
@@ -355,7 +355,8 @@ const SAFE = `f.environment='staging' AND f.operator_hold=0 AND f.migration_held
 const PHASE = `CASE
   WHEN result.status='failed' AND s.status='failed' AND st.state='failed' AND i.id IS NULL THEN 'discard'
   WHEN result.status='failed' AND s.status='failed' AND (i.state='creating' OR
-    (f.expiry_started_at IS NOT NULL AND i.state='deleting')) THEN 'purge'
+    (i.state='deleting' AND (f.expiry_started_at IS NOT NULL OR
+      (f.purpose='interactive' AND f.topology='shared' AND st.deleted_at IS NULL)))) THEN 'purge'
   WHEN st.state='active' AND i.state='active' AND
     (st.serving_mode='serving' OR (f.expiry_started_at IS NOT NULL AND st.serving_mode='closed')) THEN 'delete'
   WHEN st.state='deleting' AND st.deleted_at>=f.expires_at AND f.expiry_started_at IS NOT NULL
@@ -378,35 +379,28 @@ const cleanupFrom = `staging_fixtures f JOIN install_lifecycle l ON l.install_id
   JOIN signups s ON s.signup_id=f.signup_id AND s.job_id=s.signup_id AND s.slug=f.slug
   JOIN jobs c ON c.id=s.signup_id AND c.install_id=f.install_id AND c.signup_id=c.id AND c.actor_key=f.created_by
   LEFT JOIN installs i ON i.id=f.install_id`;
-const cleanupScope = `f.environment='staging' AND f.provenance='create' AND f.purpose='interactive'
-  AND f.role IS NULL AND f.role_state='disposable' AND f.topology='shared' AND s.topology=f.topology
-  AND f.slug GLOB 't-?*' AND f.run_id=${RUN} AND ${TEST_INSTALL_CREATE} AND ${STAGING_DB}
-  AND c.kind='create' AND c.workflow='provision_install' AND ${TEST_OWNED}
-  AND l.source='admin' AND l.owner_sub IS NULL AND s.source='admin' AND s.owner_sub IS NULL
-  AND s.send_welcome=0 AND s.test_hooks=1 AND (s.install_id=f.install_id OR (s.install_id IS NULL AND i.id IS NULL))
+// Group predicates to leave room for the D1 write guard's outer EXISTS.
+const cleanupScope = `((f.environment='staging' AND f.provenance='create' AND f.purpose='interactive' AND f.role IS NULL)
+    AND (f.role_state='disposable' AND f.topology='shared' AND s.topology=f.topology AND f.slug GLOB 't-?*'))
+  AND ((f.run_id=${RUN} AND ${TEST_INSTALL_CREATE}) AND ${STAGING_DB}
+    AND (c.kind='create' AND c.workflow='provision_install' AND ${TEST_OWNED}))
+  AND ((l.source='admin' AND l.owner_sub IS NULL AND s.source='admin' AND s.owner_sub IS NULL)
+    AND (s.send_welcome=0 AND s.test_hooks=1 AND (s.install_id=f.install_id OR (s.install_id IS NULL AND i.id IS NULL))))
   AND ((c.status='done' AND s.status='ready' AND i.id IS NOT NULL) OR (c.status='failed' AND s.status='failed'))
   AND json_extract(CASE WHEN json_valid(s.vars) THEN s.vars END,'$.TEST_DOMAIN')='${STAGING_TEST_DOMAIN}'
   AND ((i.id IS NULL AND NOT EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=f.install_id)
     AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.install_id=f.install_id))
-    OR (i.inputs_hash=f.signup_id AND i.slug=f.slug AND i.topology=f.topology AND i.test_hooks=1
-      AND i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}'
-      AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL AND i.session_cut IS NULL
+    OR ((i.inputs_hash=f.signup_id AND i.slug=f.slug AND i.topology=f.topology AND i.test_hooks=1)
+      AND (i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}')
+      AND (i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL AND i.session_cut IS NULL)
       AND EXISTS (SELECT 1 FROM shared_workspaces sw WHERE sw.install_id=i.id)))
-  AND f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL AND l.suspended_at IS NULL`;
+  AND (f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL AND l.suspended_at IS NULL)`;
 export const INTERACTIVE_CLEANUP = `SELECT f.signup_id FROM ${cleanupFrom}
   WHERE f.install_id=?1 AND f.slug=?2 AND ${ownsInteractive("?3")} AND ${cleanupScope}`;
 
 // Revalidate at each destructive checkpoint. An abandoned owner delete
 // can only be completed by the ordinary scheduler after the full grace.
-export async function interactiveCleanupJob(
-  db: D1Database,
-  id: string,
-  kind: string,
-  jobId: string | null,
-  now: number,
-) {
-  return !!(await db
-    .prepare(`SELECT 1 FROM ${cleanupFrom}
+const cleanupJob = `SELECT 1 FROM ${cleanupFrom}
     JOIN jobs cleanup ON cleanup.install_id=f.install_id
     AND cleanup.signup_id=f.signup_id AND cleanup.workflow='manage_install'
     WHERE f.install_id=?1 AND cleanup.kind=?2 AND cleanup.kind IN ('delete','purge','discard')
@@ -416,9 +410,22 @@ export async function interactiveCleanupJob(
         AND cleanup.kind='purge' AND l.deleted_at IS NOT NULL AND l.purge_at<=?4
         AND EXISTS(SELECT 1 FROM jobs d WHERE d.install_id=f.install_id AND d.signup_id=f.signup_id
           AND d.kind='delete' AND d.status='done' AND d.actor_kind='oidc' AND ${ownsInteractive("d.actor_key")})))
-    AND ${cleanupScope}`)
-    .bind(id, kind, jobId, now)
-    .first());
+    AND ${cleanupScope}`;
+// Recheck the job, owner, holds and absence of every allocation at the write.
+export const DISCARD_INTERACTIVE = `UPDATE install_lifecycle SET
+  deleted_at=coalesce(deleted_at,?4),purge_at=coalesce(purge_at,?4),discarded_at=coalesce(discarded_at,?4),
+  serving_mode='unmapped',updated_at=?4 WHERE install_id=?1
+  AND EXISTS (${cleanupJob} AND (cleanup.kind='discard' AND cleanup.status='running'
+    AND i.id IS NULL AND c.status='failed'))`;
+
+export async function interactiveCleanupJob(
+  db: D1Database,
+  id: string,
+  kind: string,
+  jobId: string | null,
+  now: number,
+) {
+  return !!(await db.prepare(cleanupJob).bind(id, kind, jobId, now).first());
 }
 export const EXPIRY_COLUMNS = `f.*,c.actor_kind,result.status AS create_status,
   st.install_state,st.state,st.version,st.deleted_at,st.purge_at,(${PHASE}) AS phase`;

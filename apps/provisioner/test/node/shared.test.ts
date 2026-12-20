@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
 import {
   DISPOSABLE_GRACE_MS,
   FIXTURE_OWNER,
@@ -1538,3 +1539,74 @@ it.each(["discard", "purge"])(
     p.deleted(installId);
   },
 );
+
+it("refuses an operator hold arriving at the signed discard write", async () => {
+  const { w, jobId, installId, actor } = await registeredCreate(null);
+  w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(jobId);
+  w.db
+    .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+    .run(jobId);
+  const id = seedJob(w, {
+    kind: "discard",
+    actor: "oidc",
+    actorKey: actor,
+    installId,
+    signupId: jobId,
+  });
+  let raced = false;
+  w.ctx.env.PLATFORM_DB = nodeD1(w.db, {
+    onExec(sql) {
+      if (
+        !raced &&
+        /UPDATE install_lifecycle SET[\s\S]*discarded_at\s*=/i.test(sql)
+      ) {
+        raced = true;
+        w.db
+          .prepare(
+            "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+          )
+          .run(installId);
+      }
+    },
+  }) as unknown as D1Database;
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(raced).toBe(true);
+  expect(w.job(id)?.status).toBe("failed");
+  expect(w.status(installId)).toMatchObject({
+    discarded_at: null,
+    deleted_at: null,
+  });
+});
+
+it("resumes a failed owner's interrupted allocation purge only after expiry", async () => {
+  const { w, jobId, installId, actor, fast, p, redline } =
+    await registeredCreate(null);
+  await fast(jobId);
+  w.db
+    .prepare("UPDATE installs SET state='creating' WHERE id=?")
+    .run(installId);
+  w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(jobId);
+  w.db
+    .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+    .run(jobId);
+  const id = seedJob(w, {
+    kind: "purge",
+    actor: "oidc",
+    actorKey: actor,
+    installId,
+    signupId: jobId,
+  });
+  redline.purge.mockRejectedValue(new Error("interrupted"));
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(w.job(id)?.status).toBe("failed");
+  expect(w.status(installId)).toMatchObject({
+    install_state: "deleting",
+    deleted_at: null,
+  });
+  redline.purge.mockResolvedValue(true);
+  const remaining = Number(p.lookup(installId)?.expires_at) - w.clock.t;
+  expect(remaining).toBeGreaterThan(0);
+  expect(await p.tick(remaining - 1)).toEqual([]);
+  await p.execute(await p.phase(1, installId, "purge"));
+  p.deleted(installId);
+});

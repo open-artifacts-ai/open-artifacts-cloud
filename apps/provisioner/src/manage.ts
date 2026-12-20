@@ -50,6 +50,7 @@ import {
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
 import {
+  DISCARD_INTERACTIVE,
   interactiveCleanupJob,
   interactiveCredential,
   REDLINE_ACTOR,
@@ -644,7 +645,19 @@ async function operate(
             throw refused("fixture allocation changed");
           return { changed: 1 };
         }
-        if (job.interactiveCleanup) await checkOwner();
+        if (job.interactiveCleanup) {
+          const result = await record(
+            ctx,
+            DISCARD_INTERACTIVE,
+            job.installId,
+            job.kind,
+            jobId,
+            now,
+          );
+          if (!result.changed) throw refused("fixture allocation changed");
+          await dropMemberIndex(ctx, job.installId);
+          return result;
+        }
         const r = await record(
           ctx,
           "UPDATE install_lifecycle SET deleted_at = COALESCE(deleted_at, ?2), purge_at = COALESCE(purge_at, ?2), discarded_at = COALESCE(discarded_at, ?2), serving_mode = 'unmapped', updated_at = ?2 WHERE install_id = ?1",

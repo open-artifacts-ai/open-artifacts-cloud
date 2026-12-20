@@ -76,7 +76,8 @@ function authorizeExpiry(f: ExpiryRow, now: number) {
     failed &&
     (f.install_state === "creating" ||
       (f.install_state === "deleting" &&
-        f.expiry_started_at !== null &&
+        (f.expiry_started_at !== null ||
+          (f.topology === "shared" && f.purpose === "interactive")) &&
         f.deleted_at === null))
       ? "failed"
       : f.state;
