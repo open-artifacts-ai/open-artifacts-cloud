@@ -307,6 +307,35 @@ describe("staging fixture expiry", () => {
     await tick();
     expect(await jobs()).toEqual([]);
   });
+  it("separates missing evidence from invalid due rows without starting expiry", async () => {
+    await rows("DELETE FROM platform_state WHERE key=?", REHEARSED);
+    await seed("rl-n-123-1");
+    await seed("t-unknown", { legacy: true, actor: "user:untested" });
+    await install(installId(), host("t-orphan"));
+    expect(await dryRunExpiry(env, STAGING_ORIGIN, NOW)).toMatchObject({
+      mode: "observe",
+      unclassified: 2,
+      unclassifiedByReason: {
+        unprovenLegacy: 1,
+        missingLifecycle: 1,
+        mismatchedRegistration: 0,
+        invalidPageRows: 0,
+      },
+      phases: { delete: 1 },
+    });
+    const mismatch = await seed("t-drift");
+    await rows(
+      "UPDATE signups SET send_welcome=1 WHERE signup_id=?",
+      mismatch.signup,
+    );
+    await seed("t-invalid", { expires: NOW - 0.5 });
+    expect(await dryRunExpiry(env, STAGING_ORIGIN, NOW)).toMatchObject({
+      unclassified: 4,
+      unclassifiedByReason: { mismatchedRegistration: 1, invalidPageRows: 1 },
+      phases: { delete: 1 },
+    });
+    expect(await jobs()).toEqual([]);
+  });
   it("revisits unknown provenance and backfills from creator activity, never creation, probes or the label", async () => {
     const old = await seed("t-old", { legacy: true });
     const fresh = await seed("t-no-activity", { legacy: true });
@@ -332,6 +361,7 @@ describe("staging fixture expiry", () => {
         legacyDue: 1,
         backfill: 2,
         unclassified: 1,
+        unclassifiedByReason: { unprovenLegacy: 1 },
       });
       await tick();
       expect(warn).toHaveBeenCalledWith(
