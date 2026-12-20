@@ -672,3 +672,68 @@ describe("staging fixture registration in R4", () => {
     });
   });
 });
+
+it("binds shared interactive R26 and sealed R15 to the same live signed creator", async () => {
+  const e = await staging();
+  const slug = "t-isolated";
+  const created = await call(
+    e,
+    TI_CREATE_A,
+    "R4",
+    { body: createBody(slug) },
+    surface,
+  );
+  expect(created.status).toBe(202);
+  const { installId: id, id: signup } = created.body.job;
+  await activateFixture(id, slug, signup);
+  // Emulate the future admission selection without changing immutable registration fields.
+  await db.batch([
+    db.prepare("DELETE FROM staging_fixtures WHERE signup_id=?").bind(signup),
+    db
+      .prepare("UPDATE signups SET topology='shared' WHERE signup_id=?")
+      .bind(signup),
+    db
+      .prepare(
+        "UPDATE installs SET topology='shared',inputs_hash=?,rl_ns=-8 WHERE id=?",
+      )
+      .bind(signup, id),
+    db
+      .prepare(`INSERT INTO staging_fixtures
+ (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,created_at,updated_at)
+ VALUES ('staging',?1,?2,?3,?4,'create','interactive','shared','disposable','1001',1,'create-'||?2,?5,1,1)`)
+      .bind(id, signup, slug, TI_CREATE_A.actorKey, Date.now() + DAY),
+  ]);
+  const body = { requestId: requestId(), hookKeyOnly: true, recipientKey: KEY };
+  const issue = (p: Principal) =>
+    call(e, p, "R26", { params: { id }, body }, surface);
+  expect((await issue(TI_CREATE_B)).status).toBe(404);
+  const accepted = await issue(TI_CREATE_A);
+  expect(accepted.status).toBe(202);
+  const jobId = accepted.body.job.id;
+  const read = async (p: Principal) =>
+    call(e, p, "R15", { params: { jobId } }, surface);
+  const hold = (value: number) =>
+    db
+      .prepare("UPDATE staging_fixtures SET operator_hold=? WHERE install_id=?")
+      .bind(value, id)
+      .run();
+  await db
+    .prepare(
+      "UPDATE jobs SET status='done',sealed='blob',finished_at=3 WHERE id=? AND signup_id=?",
+    )
+    .bind(jobId, signup)
+    .run();
+  await hold(1);
+  expect((await issue(TI_CREATE_A)).status).toBe(403);
+  expect((await read(TI_CREATE_A)).body.sealed).toBeNull();
+  await hold(0);
+  expect((await read(TI_CREATE_B)).status).toBe(404);
+  expect((await read(TI_CREATE_A)).body.sealed).toBe("blob");
+  expect((await read(TI_CREATE_A)).body.sealed).toBeNull();
+  await db
+    .prepare("UPDATE staging_fixtures SET expires_at=1 WHERE install_id=?")
+    .bind(id)
+    .run();
+  await call(e, TI_CREATE_A, "R3", { params: { id } }, surface);
+  expect((await issue(TI_CREATE_A)).status).toBe(403);
+});

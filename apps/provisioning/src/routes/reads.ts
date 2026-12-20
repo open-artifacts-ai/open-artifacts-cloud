@@ -14,6 +14,7 @@ import {
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
+import { interactiveCredential } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   STAGING_DB,
@@ -291,7 +292,8 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
           AND f.purpose='run' AND f.provenance='create' AND f.topology='shared'
           AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'
           AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
-          AND f.expires_at>?4 AND ${STAGING_DB}))
+          AND f.expires_at>?4 AND ${STAGING_DB})
+         OR (?5=1 AND ${interactiveCredential("?4")}))
        ${
          p.oidcWorkflow === "test-member"
            ? `AND EXISTS(SELECT 1 FROM install_status st
@@ -305,6 +307,11 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
         row.sealed,
         stagingRequest(a) ? signedAttempt(p) : null,
         Date.now(),
+        stagingRequest(a) &&
+          p.oidcWorkflow === "test-install" &&
+          p.testInstallMode === "create"
+          ? 1
+          : 0,
       )
       .first<{ sealed: string }>();
     sealed = r?.sealed ?? null;

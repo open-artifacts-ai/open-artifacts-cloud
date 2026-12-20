@@ -39,9 +39,13 @@ import {
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
 import {
   type RunRole,
+  registeredSlug,
   runSlug,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
-import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  interactiveCredential,
+  REDLINE_ACTOR,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   generatedRole,
   STAGING_APP,
@@ -233,23 +237,25 @@ async function rotateShared(
   const v = data.tenant.vars;
   const role = v.REDLINE_ROLE as RunRole;
   const attempt = v.REDLINE_ATTEMPT;
+  const interactive =
+    v.REDLINE_SIGNUP !== undefined && v.REDLINE_ROLE === undefined;
   let slug: string;
   try {
-    slug = runSlug(role, attempt ?? "");
+    slug = interactive ? registeredSlug(v) : runSlug(role, attempt ?? "");
   } catch {
     throw refused("wrong shared fixture identity");
   }
   if (
     !gateway ||
     !ctx.env.REDLINE_CONTROL ||
-    !attempt ||
+    (!interactive && !attempt) ||
     install.slug !== slug ||
     v.APP_HOST !== install.app_host ||
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
-    v.TEST_DOMAIN !== spec(role).testDomain ||
+    (!interactive && v.TEST_DOMAIN !== spec(role).testDomain) ||
     v.TEST_HOOKS !== "1" ||
     v.REDLINE_VERSION !== install.version ||
-    v.TIER !== spec(role).tier
+    (!interactive && v.TIER !== spec(role).tier)
   )
     throw refused("wrong shared fixture identity");
   const hookKey = newSecret();
@@ -264,10 +270,13 @@ async function rotateShared(
         SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
         JOIN install_lifecycle l ON l.install_id=j.install_id JOIN shared_workspaces w ON w.install_id=j.install_id
         WHERE j.id=?6 AND j.kind='redline_creds' AND j.status='running' AND j.actor_kind='oidc'
-        AND j.actor_key=?7 AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
+        AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
+        AND ((?10 IS NULL AND j.actor_key=?7
         AND f.environment='staging' AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
         AND f.provenance='create' AND f.purpose='run' AND f.created_by=?7 AND f.run_id=?8 AND f.slug=?5
         AND f.expires_at>?1 AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
+        ) OR (j.signup_id=?10 AND f.generation=?11 AND EXISTS (
+          SELECT 1 FROM jobs WHERE jobs.id=?6 AND ${interactiveCredential("?1")})))
         AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL
         AND w.sealed=?9 AND w.login_change IS NULL)`)
       .bind(
@@ -278,8 +287,10 @@ async function rotateShared(
         install.slug,
         jobId,
         REDLINE_ACTOR,
-        attempt,
+        attempt ?? null,
         row.sealed,
+        v.REDLINE_SIGNUP ?? null,
+        interactive ? Number(v.REDLINE_GENERATION) : null,
       ),
     db
       .prepare(
@@ -296,7 +307,7 @@ async function rotateShared(
     return (await gateway.forTenant({ TENANT: tenant })).fetch(req);
   };
   await keyLive(ctx, f, app, hookKey);
-  return { f, app, installId: id, hookKey, testDomain: spec(role).testDomain };
+  return { f, app, installId: id, hookKey, testDomain: v.TEST_DOMAIN };
 }
 
 /**
@@ -537,7 +548,13 @@ async function rotateHookKeyOnly(
     throw refused("not a hookKeyOnly request");
   const { hookKey } = await rotateHook(ctx, jobId, job);
   return {
-    sealed: await storeSealed(ctx, jobId, args.recipientKey, { hookKey }),
+    sealed: await storeSealed(
+      ctx,
+      jobId,
+      args.recipientKey,
+      { hookKey },
+      job.shared,
+    ),
   };
 }
 
@@ -658,7 +675,7 @@ async function storeSealed(
           AND (?4=0 OR EXISTS (SELECT 1 FROM staging_fixtures f
             WHERE f.signup_id=jobs.signup_id AND f.install_id=jobs.install_id AND f.created_by=jobs.actor_key
             AND f.role_state='disposable' AND f.purpose='run' AND f.topology='shared'
-            AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3))`,
+            AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3) OR ${interactiveCredential("?3")})`,
       )
         .bind(jobId, sealed, ctx.io.now(), isolated ? 1 : 0)
         .run(),

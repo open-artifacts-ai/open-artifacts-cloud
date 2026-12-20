@@ -9,6 +9,7 @@ import {
 import {
   disposableName,
   FIXTURE_OWNER,
+  interactiveAccess,
   REDLINE_ACTOR,
   REDLINE_OWNER,
   RUN_MS,
@@ -503,6 +504,25 @@ export async function sharedRunWrite(
   slug: string,
   route: string,
 ) {
+  const p = a.principal;
+  if (
+    p.kind === "oidc" &&
+    p.oidcWorkflow === "test-install" &&
+    stagingRequest(a) &&
+    parseTestInstallActorKey(p.actorKey)?.mode === "create" &&
+    route === "R26"
+  ) {
+    const sql = `SELECT f.signup_id FROM ${interactiveAccess("?1")} AND i.id=?2 AND f.slug=?3 AND f.created_by=?4`;
+    const args = [Date.now(), id, slug, p.actorKey];
+    const row = await a.env.PLATFORM_DB.prepare(sql)
+      .bind(...args)
+      .first<{ signup_id: string }>();
+    if (!row) throw new ApiError("forbidden");
+    return {
+      signupId: row.signup_id,
+      check: guard(a.env, sql + " AND f.signup_id=?5", ...args, row.signup_id),
+    };
+  }
   const attempt = signedAttempt(a.principal);
   if (
     !attempt ||
