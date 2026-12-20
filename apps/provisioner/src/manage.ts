@@ -341,6 +341,21 @@ export async function runManage(
   await wakeFleet(ctx, step, jobId);
 }
 
+// This receipt is committed with the primary serving gate. A replay after
+// a lost step result must neither reopen the gate nor clear sockets twice.
+async function resumed(ctx: CreateCtx, job: ManageJob) {
+  return !!(await ctx.env.PLATFORM_DB.prepare(`SELECT 1 FROM jobs op
+    JOIN install_lifecycle l ON l.install_id=op.install_id
+    JOIN hosted_audit a ON a.install_id=op.install_id AND a.actor='job:'||op.id
+    WHERE op.id=?1 AND op.install_id=?2 AND op.status='running' AND op.kind='resume'
+      AND a.action='fixture.bus.resumed' AND a.at BETWEEN op.created_at AND ?3
+      AND l.serving_mode='serving' AND l.suspended_at IS NULL AND l.suspend_reason IS NULL
+      AND NOT EXISTS (SELECT 1 FROM jobs newer WHERE newer.install_id=op.install_id
+        AND newer.kind IN ('suspend','resume') AND (newer.created_at,newer.id)>(op.created_at,op.id))`)
+    .bind(job.jobId, job.installId, ctx.io.now())
+    .first());
+}
+
 // For isolated bus tests the primary-read gate is authoritative even
 // while KV propagates. Record the pause with its exact reason before
 // touching KV. Publish and clear the marker before reopening that gate.
@@ -354,19 +369,44 @@ async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
       db
         .prepare(busUpdate(suspend))
         .bind(job.installId, job.jobId, ctx.io.now()),
+      suspend
+        ? undefined
+        : db
+            .prepare(`INSERT INTO hosted_audit(at,install_id,action,actor)
+        SELECT ?1,?2,'fixture.bus.resumed','job:'||?3 WHERE changes()=1`)
+            .bind(ctx.io.now(), job.installId, job.jobId),
     );
     if (!result.meta.changes) throw refused("bus session changed");
   };
-  if (suspend) await commit();
-  else if (
+  if (suspend) {
+    await commit();
+    return publish(ctx, data, "paused");
+  }
+  if (
     !(await db
       .prepare(busJob(false))
       .bind(job.installId, job.jobId, ctx.io.now())
       .first())
   )
     throw refused("bus suspension changed");
-  await publish(ctx, data, suspend ? "paused" : "serving");
-  if (!suspend) await commit();
+  try {
+    await publish(ctx, data, "serving");
+    await commit();
+  } catch (error) {
+    // A KV write can succeed before another fails or a hold arrives.
+    // Read the primary before compensating an ambiguous D1 commit.
+    if (await resumed(ctx, job)) return;
+    if (
+      await db
+        .prepare(`SELECT 1 FROM install_lifecycle l JOIN installs i ON i.id=l.install_id
+        WHERE l.install_id=?1 AND l.serving_mode='paused' AND l.suspended_at IS NOT NULL
+          AND l.deleted_at IS NULL AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'`)
+        .bind(job.installId)
+        .first()
+    )
+      await publish(ctx, data, "paused", true);
+    throw error;
+  }
 }
 
 /**
@@ -499,6 +539,8 @@ async function operate(
         // (RESUME_JOB_MIN_VERSION) throws on a non-ok outcome, so the step
         // retries and the job goes red before HOSTS flips; an older install
         // rejects the unknown job, so it never fails the resume.
+        if (job.busTransition && (await resumed(ctx, job)))
+          return { mode: "serving" };
         if (
           job.busTransition &&
           !(await ctx.env.PLATFORM_DB.prepare(busJob(false))

@@ -1762,7 +1762,14 @@ it.each(["bus", "member", "late", "wrong attempt", "stale proof"] as const)(
   },
 );
 
-it.each(["normal", "recovery", "late hold"] as const)(
+it.each([
+  "normal",
+  "recovery",
+  "late hold",
+  "publish hold",
+  "publish error",
+  "replay",
+] as const)(
   "limits isolated bus suspension to the signed generation (%s)",
   async (scenario) => {
     const role = "rl-busb";
@@ -1813,11 +1820,15 @@ it.each(["normal", "recovery", "late hold"] as const)(
         requestId,
         args: kind === "suspend" ? { reason } : {},
       });
-      await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(
-        (error) => {
-          if (ok) throw error;
-        },
-      );
+      await runManage(
+        w.ctx,
+        event(id),
+        stepRunner(w.clock, {
+          twice: scenario === "replay" && kind === "resume" && ok,
+        }).step,
+      ).catch((error) => {
+        if (ok) throw error;
+      });
       expect(w.job(id)?.status).toBe(ok ? "done" : "failed");
       return id;
     };
@@ -1850,7 +1861,37 @@ it.each(["normal", "recovery", "late hold"] as const)(
         undefined,
         false,
       );
+      await transition(
+        "resume",
+        "resume-" + paused + "-815-4-7",
+        undefined,
+        false,
+      );
       await transition("resume", "resume-" + paused + "-815-4");
+    } else if (scenario === "publish hold" || scenario === "publish error") {
+      const put = env.HOSTS.put.bind(env.HOSTS);
+      vi.spyOn(env.HOSTS, "put").mockImplementation(
+        async (key, value, opts) => {
+          await put(key, value, opts);
+          if (key === host && value === "shared:" + installId) {
+            if (scenario === "publish error")
+              throw new Error("failed after write");
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+              )
+              .run(installId);
+          }
+        },
+      );
+      await transition("resume", "rl815-3-busb-resume", undefined, false);
+      expect(w.status(installId)).toMatchObject({
+        state: "suspended",
+        serving_mode: "paused",
+      });
+      expect(await env.HOSTS.get(host)).toBe("paused:shared:" + installId);
+      expect(w.signin(installId)?.disabled).toBe(true);
+      return;
     } else if (scenario === "late hold") {
       redline.run.mockImplementationOnce(async () => {
         w.db
@@ -1873,6 +1914,12 @@ it.each(["normal", "recovery", "late hold"] as const)(
       expect.any(Number),
     );
     expect(control.run).not.toHaveBeenCalled();
+    expect(
+      redline.run.mock.calls.filter((call) => call.at(1) === "oa:resume"),
+    ).toHaveLength(1);
+    expect(await env.HOSTS.get(host)).toBe("shared:" + installId);
+    expect(w.signin(installId)).toMatchObject({ installId });
+    expect(w.signin(installId)?.disabled).toBeUndefined();
     expect(w.status(installId)).toMatchObject({
       state: "active",
       serving_mode: "serving",

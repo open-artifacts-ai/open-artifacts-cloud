@@ -1184,6 +1184,19 @@ it.each(["resume", "cleanup", "recovery"])(
         .bind(id)
         .run();
       expect((await resume(recovery)).code).toBe("forbidden");
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='serving' WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect(await repair()).toEqual([]);
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='paused' WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
       expect(await repair()).toEqual([{ request_id: recovery }]);
       expect(await repair()).toHaveLength(1);
       await db
@@ -1213,7 +1226,7 @@ it.each(["resume", "cleanup", "recovery"])(
       const restarted = await resume(rid);
       expect(restarted.status, restarted.code).toBe(202);
       await db
-        .prepare("UPDATE jobs SET status='done' WHERE id=?")
+        .prepare("UPDATE jobs SET status='running' WHERE id=?")
         .bind(restarted.body.job.id)
         .run();
       await db
@@ -1221,6 +1234,13 @@ it.each(["resume", "cleanup", "recovery"])(
           "UPDATE install_lifecycle SET serving_mode='serving',suspended_at=NULL,suspend_reason=NULL WHERE install_id=?",
         )
         .bind(id)
+        .run();
+      const replay = await resume(rid);
+      expect(replay.status, replay.code).toBe(202);
+      expect(replay.body.job.id).toBe(restarted.body.job.id);
+      await db
+        .prepare("UPDATE jobs SET status='done' WHERE id=?")
+        .bind(restarted.body.job.id)
         .run();
       expect((await resume(rid)).body.job.id).toBe(restarted.body.job.id);
     }
