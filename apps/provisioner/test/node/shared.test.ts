@@ -1193,3 +1193,163 @@ it.each([
     });
   },
 );
+
+async function registeredCreate(
+  role: "rl-busa" | "rl-busb" | "rl-agents" | null,
+  overrides: Partial<CreateSeed> = {},
+  run = "1234",
+  generation = 1,
+) {
+  const local = await isolated();
+  const { w, seed } = local;
+  const p = policy(w);
+  const slug = role
+    ? generation === 1
+      ? role
+      : role + "-g" + generation
+    : "t-proof";
+  const actor = role
+    ? REDLINE_ACTOR
+    : REDLINE_ACTOR + ":test-install:1234:" + "A".repeat(43);
+  const create = seed({
+    actor: "oidc",
+    actorKey: actor,
+    email: role ? REDLINE_OWNER : FIXTURE_OWNER,
+    slug,
+    version: "0.504.0",
+    testHooks: true,
+    vars: {
+      AUTH_PROVIDERS: "email",
+      AUTH_DOMAINS: "",
+      TIER: role === "rl-agents" ? "business" : "team",
+      TEST_DOMAIN: "oa-redline-a.fyi",
+    },
+    ...overrides,
+  });
+  const next = role && generation > 1;
+  w.db
+    .prepare(`INSERT INTO staging_fixtures
+ (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,run_id,generation,lease_id,expires_at,last_activity_at,created_at,updated_at,replaces_id,prepared_for)
+ VALUES ('staging',?,?,?,?,'create',?,'shared',?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(
+      create.installId,
+      create.signupId,
+      slug,
+      actor,
+      role ? "redline" : "interactive",
+      role ? (next ? "preparing" : "retained") : "disposable",
+      role,
+      role ? null : run,
+      generation,
+      "create-" + create.signupId,
+      role ? 0 : w.clock.t + 86_400_000,
+      w.clock.t,
+      w.clock.t,
+      w.clock.t,
+      next ? "i123456abcde" : null,
+      next ? "0.504.0" : null,
+    );
+  return { ...local, ...create, p, actor };
+}
+
+it.each([
+  ["rl-busa", 1],
+  ["rl-busb", 2],
+  ["rl-agents", 1],
+] as const)(
+  "creates %s on the isolated Worker with bus",
+  async (role, generation) => {
+    const { fast, jobId, installId, config, edge, request, redline, control } =
+      await registeredCreate(role, {}, undefined, generation);
+    await fast(jobId);
+    const v = await config(installId);
+    expect(v).toMatchObject({
+      REDLINE_SIGNUP: jobId,
+      REDLINE_GENERATION: String(generation),
+      REDLINE_ROLE: role,
+      TEST_HOOKS: "1",
+      TIER: role === "rl-agents" ? "business" : "team",
+    });
+    expect(v.FEATURES.split(",")).toContain("bus");
+    expect(v.REDLINE_ATTEMPT).toBeUndefined();
+    expect(v.REDLINE_VERSION).toBeUndefined();
+    expect((await edge.fetch(request(installId))).status).toBe(200);
+    expect(redline.version).toHaveBeenCalledOnce();
+    expect(control.version).not.toHaveBeenCalled();
+  },
+);
+it("expires a signed interactive shared create only via its isolated control", async () => {
+  const { fast, jobId, installId, config, p, redline, control } =
+    await registeredCreate(null);
+  await fast(jobId);
+  expect(await config(installId)).toMatchObject({
+    REDLINE_SIGNUP: jobId,
+    REDLINE_VERSION: "0.504.0",
+    TEST_HOOKS: "1",
+    OWNER_EMAIL: FIXTURE_OWNER,
+  });
+  expect(await p.tick(86_400_000 - 1)).toEqual([]);
+  await p.execute(await p.phase(1, installId, "delete"));
+  await p.execute(await p.phase(DISPOSABLE_GRACE_MS, installId, "purge"));
+  p.deleted(installId);
+  expect(redline.cutSessions).toHaveBeenCalledWith(installId, true);
+  expect(redline.purge).toHaveBeenCalledWith(installId);
+  expect(control.purge).not.toHaveBeenCalled();
+});
+
+it.each([
+  "run",
+  "owner",
+  "version",
+  "hold",
+  "tier",
+  "creator",
+  "expired",
+  "prod",
+])("refuses a registered fixture with mismatched %s", async (bad) => {
+  const { fast, jobId, installId, w, control, env } = await registeredCreate(
+    bad === "tier" ? "rl-busa" : null,
+    {
+      ...(bad === "creator"
+        ? { actorKey: "oidc:99:test-install:1234:" + "A".repeat(43) }
+        : {}),
+      ...(bad === "owner" ? { email: EMAIL } : {}),
+      ...(bad === "version" ? { version: "0.505.0" } : {}),
+      ...(bad === "tier"
+        ? {
+            vars: {
+              AUTH_PROVIDERS: "email",
+              TIER: "business",
+              TEST_DOMAIN: "oa-redline-a.fyi",
+            },
+          }
+        : {}),
+    },
+    bad === "run" ? "111" : "1234",
+  );
+  if (bad === "prod") env.OA_ENV = "prod";
+  if (bad === "hold")
+    w.db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .run(installId);
+  if (bad === "expired") w.clock.t += 86_400_000;
+  await expect(fast(jobId)).rejects.toThrow();
+  expect(control.version).not.toHaveBeenCalled();
+  expect(w.get("SELECT 1 FROM installs WHERE id=?", installId)).toBeFalsy();
+});
+
+it("rechecks an interactive hold inside allocation after the version RPC", async () => {
+  const { redline, w, jobId, installId, fast } = await registeredCreate(null);
+  redline.version.mockImplementationOnce(async () => {
+    w.db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .run(installId);
+    return "0.504.0";
+  });
+  await expect(fast(jobId)).rejects.toThrow();
+  expect(redline.version).toHaveBeenCalledOnce();
+  expect(w.get("SELECT 1 FROM installs WHERE id=?", installId)).toBeFalsy();
+  expect(
+    w.get("SELECT 1 FROM hosts WHERE install_id=?", installId),
+  ).toBeFalsy();
+});

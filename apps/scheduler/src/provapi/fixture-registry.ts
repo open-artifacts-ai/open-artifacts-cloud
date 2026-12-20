@@ -274,6 +274,7 @@ export async function generatedRole(
   db: D1Database,
   installId: string,
   slug: string,
+  topology: "dedicated" | "shared" = "dedicated",
 ): Promise<Role | null> {
   const match = /^(rl-(?:a|b|busa|busb|agents))-g([1-9]\d*)$/.exec(slug);
   if (!match || !isRole(match[1]) || Number(match[2]) < 2) return null;
@@ -281,13 +282,14 @@ export async function generatedRole(
     .prepare(`SELECT 1 FROM staging_fixtures f
     JOIN signups s ON s.signup_id=f.signup_id JOIN jobs j ON j.id=s.signup_id
     WHERE f.install_id=?1 AND f.role=?2 AND f.generation=?3 AND f.slug=?4
-    AND f.provenance='create' AND f.environment='staging' AND f.topology='dedicated'
+    AND f.provenance='create' AND f.environment='staging' AND f.topology=?5 AND (f.topology='dedicated'
+      OR (f.topology='shared' AND f.role IN ('rl-busa','rl-busb','rl-agents')))
     AND f.role_state IN ('preparing','retained') AND f.replaces_id IS NOT NULL
     AND s.test_hooks=1 AND s.slug=f.slug AND s.source='admin' AND s.owner_sub IS NULL
     AND (s.install_id IS NULL OR s.install_id=f.install_id) AND s.topology=f.topology
     AND j.signup_id=f.signup_id AND j.install_id=f.install_id
     AND j.actor_kind='oidc' AND j.actor_key=f.created_by AND j.kind='create' AND ${ENABLED}`)
-    .bind(installId, match[1], Number(match[2]), slug)
+    .bind(installId, match[1], Number(match[2]), slug, topology)
     .first();
   return row ? match[1] : null;
 }
