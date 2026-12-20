@@ -229,13 +229,23 @@ jobs:
       # exits 1 when a list call fails or the list does not show namespaced
       # scripts, but the step is continue-on-error: an unproven check must not
       # block a release gate.
-      - name: Read the dispatch namespace
-        run: echo "DISPATCH_NAMESPACE=$(jq -er '.dispatch_namespace' .github/hosted/staging.json)" >> "$GITHUB_ENV"
       - name: Durable Object namespaces without their install Worker
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash scripts/ci/do-orphans.sh
+        run: |
+          set -euo pipefail
+          # After cutover no dedicated Worker can own these namespaces.
+          mode="$(jq -er '
+            if (has("dispatch_namespace") | not) then "retired"
+            elif .dispatch_namespace == "oa-staging" then "dedicated"
+            else error("unexpected staging namespace") end
+          ' .github/hosted/staging.json)"
+          if [ "$mode" = retired ]; then
+            echo "Skipping the dedicated Worker orphan report after namespace retirement"
+            exit 0
+          fi
+          DISPATCH_NAMESPACE=oa-staging bash scripts/ci/do-orphans.sh
   # The main-pinned workflow alone may prepare or publish fixture sets.
   # No deployment tokens, release checkout, test credentials or install inputs.
   fixtures:
