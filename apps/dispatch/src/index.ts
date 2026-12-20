@@ -43,7 +43,7 @@ export interface Env
     SharedBindings<Fetcher>,
     Partial<BillingGateEnv>,
     Partial<LoginGateEnv> {
-  DISPATCHER: DispatchNamespace;
+  DISPATCHER?: DispatchNamespace;
   /**
    * host -> HOSTS value (`<id>`, `paused:<id>` or `closed:<id>`), written by
    * provisioning; read only through parseHostsValue.
@@ -202,6 +202,7 @@ export default {
         const worker = await sharedWorker(env, id, host, props);
         return activity(req, await worker.fetch(req), env, ctx, host, id);
       }
+      if (!env.DISPATCHER) return unavailableNow();
       await checkDedicated(env.TENANT_CONFIG, id);
       const res = await env.DISPATCHER.get(names(id, env.OA_ENV).script, {
         props,

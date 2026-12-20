@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LIST_WORKSPACES_TOOL } from "../src/mcp.js";
 import {
   call,
@@ -238,6 +238,44 @@ describe("one authorized workspace: transparent passthrough", () => {
     const res = await call(env, mcpPost(t.access_token, toolsList()));
     expect(res.status).toBe(502);
     expect(res.headers.get("www-authenticate")).toBeNull();
+  });
+
+  it("refuses a stale dedicated workspace without a namespace and serves its shared mapping", async () => {
+    const id = "iaaaaaaaaaa1";
+    const target = fakeDispatcher(upstream);
+    const lookup = vi.fn(async () =>
+      Response.json({
+        installId: id,
+        vars: {
+          APP_HOST: "acme.open-artifacts-staging.app",
+          CONTENT_HOST: "acme.open-artifacts-staging.page",
+          SESSION_SECRET: "s",
+          CONTENT_SIGNING_KEY: "c",
+          OWNER_EMAIL: "owner@example.test",
+        },
+      }),
+    );
+    const env = makeEnv({
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: {
+        forTenant: async (props) => target.ns.get("shared", { props }),
+      },
+    });
+    delete env.DISPATCHER;
+    const t = await tokensFor(env, [hosted(id, "acme")]);
+    const send = () => call(env, mcpPost(t.access_token, toolsList()));
+    const refused = await send();
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("www-authenticate")).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(target.calls).toHaveLength(0);
+    await env.PLATFORM_DB.prepare(
+      "UPDATE installs SET topology='shared' WHERE id=?",
+    )
+      .bind(id)
+      .run();
+    expect((await send()).status).toBe(200);
+    expect(target.calls).toHaveLength(1);
   });
 
   it("a dispatch failure (deleted script) is a 502", async () => {
