@@ -51,6 +51,11 @@ import type {
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
 import {
+  type RunRole,
+  runSlug,
+} from "../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
   generatedRole,
   spec,
 } from "../../scheduler/src/provapi/fixture-registry.js";
@@ -144,6 +149,7 @@ export interface WorkflowEnv extends OpsEnv {
 /** The rechecked create job (2.5): what the later steps read. */
 export type CreateJob = {
   shared?: true;
+  runFixture?: { role: RunRole; attempt: string };
   jobId: string;
   kind: "create" | "retry";
   signupId: string;
@@ -555,12 +561,52 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     args.version !== s.version
   )
     throw refused("the job and signup versions disagree");
+  let runFixture: CreateJob["runFixture"];
   if (
     s.topology === "shared" &&
     (testHooks || v !== null || job.actor_kind === "oidc")
-  )
-    throw refused("invalid shared signup");
+  ) {
+    if (
+      env !== "staging" ||
+      !testHooks ||
+      !v ||
+      v !== s.version ||
+      args.version !== v ||
+      kind !== "create" ||
+      job.actor_kind !== "oidc" ||
+      job.actor_key !== REDLINE_ACTOR ||
+      jobId !== s.signup_id ||
+      s.source !== "admin" ||
+      !ctx.env.REDLINE_CONTROL
+    )
+      throw refused("invalid shared signup");
+    const lease =
+      await ctx.env.PLATFORM_DB.prepare(`SELECT run_id FROM staging_fixtures
+      WHERE environment='staging' AND provenance='create' AND topology='shared'
+      AND purpose='run' AND role_state='disposable' AND role IS NULL
+      AND signup_id=?1 AND install_id=?2 AND slug=?3 AND created_by=?4
+      AND lease_id='create-'||signup_id AND expiry_started_at IS NULL AND expires_at>?5`)
+        .bind(jobId, job.install_id, slug, REDLINE_ACTOR, ctx.io.now())
+        .first<{ run_id: string }>();
+    const role = slug.startsWith("rl-n-a-") ? "rl-a" : "rl-b";
+    if (!lease) throw refused("invalid shared run");
+    let expected: string;
+    try {
+      expected = runSlug(role, lease.run_id);
+    } catch {
+      throw refused("invalid shared run");
+    }
+    if (
+      slug !== expected ||
+      vars.TIER !== spec(role).tier ||
+      vars.AUTH_DOMAINS !== spec(role).tenant ||
+      vars.AUTH_PROVIDERS !== "google,email"
+    )
+      throw refused("invalid shared run");
+    runFixture = { role, attempt: lease.run_id };
+  }
   return {
+    ...(runFixture ? { runFixture } : {}),
     ...(s.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,

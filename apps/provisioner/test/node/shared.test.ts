@@ -3,6 +3,9 @@ import {
   DISPOSABLE_GRACE_MS,
   FIXTURE_OWNER,
   LEGACY_MS,
+  REDLINE_ACTOR,
+  REDLINE_OWNER,
+  RUN_MS,
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import type { ConsumerEnv } from "../../src/consumer.js";
 import { runManage } from "../../src/manage.js";
@@ -742,4 +745,139 @@ it("isolates overlapping fixture attempts and refuses stale leases on warm confi
     .run(b);
   expect((await edge.fetch(request(b))).status).toBe(404);
   expect((await edge.fetch(request(ordinary))).status).toBe(200);
+});
+
+async function isolated() {
+  const local = await setup();
+  const redline = {
+    version: vi.fn(async () => "0.504.0"),
+    run: vi.fn(async () => {}),
+    purge: vi.fn(async () => true),
+    cutSessions: vi.fn(async () => {}),
+  };
+  Object.assign(local.env, { REDLINE_CONTROL: redline });
+  const create = (
+    attempt: string,
+    overrides: Partial<CreateSeed> = {},
+    signed = attempt,
+  ) => {
+    const slug = "rl-n-a-" + attempt;
+    const s = local.seed({
+      actor: "oidc",
+      actorKey: REDLINE_ACTOR,
+      email: REDLINE_OWNER,
+      slug,
+      version: "0.504.0",
+      testHooks: true,
+      vars: {
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "oa-redline-a.fyi",
+        TIER: "team",
+        TEST_DOMAIN: "oa-redline-a.fyi",
+      },
+      ...overrides,
+    });
+    local.w.db
+      .prepare(`INSERT INTO staging_fixtures
+      (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,last_activity_at,created_at,updated_at)
+      VALUES ('staging',?,?,?,?,'create','run','shared','disposable',?,1,?,?,?,?,?)`)
+      .run(
+        s.installId,
+        s.signupId,
+        slug,
+        REDLINE_ACTOR,
+        signed,
+        "create-" + s.signupId,
+        local.w.clock.t + RUN_MS,
+        local.w.clock.t,
+        local.w.clock.t,
+        local.w.clock.t,
+      );
+    return s;
+  };
+  return { ...local, redline, create };
+}
+
+it("creates and retires a run in the isolated namespace without draining the next attempt", async () => {
+  const { w, create, config, fast, control, redline } = await isolated();
+  const p = policy(w);
+  const first = create("712-1");
+  const second = create("712-2");
+  for (const s of [first, second]) await fast(s.jobId);
+  const a = await config(first.installId);
+  const b = await config(second.installId);
+  expect(a).toMatchObject({
+    REDLINE_ATTEMPT: "712-1",
+    REDLINE_ROLE: "rl-a",
+    REDLINE_VERSION: "0.504.0",
+    TEST_HOOKS: "1",
+    TEST_DOMAIN: "guests.oa-redline-a.fyi",
+    TIER: "team",
+  });
+  expect(a.TEST_HOOK_KEY?.length).toBeGreaterThanOrEqual(32);
+  expect(a.TEST_HOOK_KEY).not.toBe(b.TEST_HOOK_KEY);
+  expect(control.version).not.toHaveBeenCalled();
+  w.db
+    .prepare(
+      "UPDATE staging_fixtures SET lease_id='released-'||signup_id,expires_at=? WHERE install_id=?",
+    )
+    .run(w.clock.t, first.installId);
+  await p.execute(await p.phase(0, first.installId, "delete"));
+  await p.execute(await p.phase(DISPOSABLE_GRACE_MS, first.installId, "purge"));
+  p.deleted(first.installId);
+  expect(redline.cutSessions).toHaveBeenCalledWith(first.installId, true);
+  expect(redline.purge).toHaveBeenCalledWith(first.installId);
+  expect(control.purge).not.toHaveBeenCalled();
+  expect(control.run).not.toHaveBeenCalled();
+  expect(await config(second.installId)).toEqual(b);
+});
+
+it("rejects malformed run IDs terminally before shared creation", async () => {
+  const { create, fast, redline } = await isolated();
+  const s = create("713-1", {}, "malformed");
+  await expect(fast(s.jobId)).rejects.toThrow(/^invalid_state:/);
+  expect(redline.version).not.toHaveBeenCalled();
+});
+
+it.each([
+  "binding",
+  "actor",
+  "attempt",
+  "expired",
+  "version",
+  "owner",
+  "domain",
+  "tier",
+  "prod",
+])("refuses a shared red-line signup with mismatched %s", async (bad) => {
+  const { w, create, env, fast, control } = await isolated();
+  if (bad === "binding") delete env.REDLINE_CONTROL;
+  if (bad === "prod") env.OA_ENV = "prod";
+  const s = create(
+    "713-1",
+    {
+      ...(bad === "actor" ? { actorKey: "oidc:99" } : {}),
+      ...(bad === "owner" ? { email: EMAIL } : {}),
+      ...(bad === "version" ? { version: "0.505.0" } : {}),
+      ...(bad === "tier" || bad === "domain"
+        ? {
+            vars: {
+              AUTH_PROVIDERS: "google,email",
+              AUTH_DOMAINS:
+                bad === "domain" ? "example.org" : "oa-redline-a.fyi",
+              TIER: bad === "tier" ? "business" : "team",
+              TEST_DOMAIN: "oa-redline-a.fyi",
+            },
+          }
+        : {}),
+    },
+    bad === "attempt" ? "713-2" : "713-1",
+  );
+  if (bad === "expired")
+    w.db.prepare("UPDATE staging_fixtures SET expires_at=1").run();
+  await expect(fast(s.jobId)).rejects.toThrow();
+  expect(control.version).not.toHaveBeenCalled();
+  expect(
+    w.get("SELECT 1 FROM shared_workspaces WHERE install_id=?", s.installId),
+  ).toBeFalsy();
 });

@@ -17,6 +17,7 @@ import scheduler, {
   nightly,
   nightOrder,
   REVOKE_CRON,
+  RedlineControl,
   runNightly,
   SharedControl,
   sharedMaintenance,
@@ -1496,6 +1497,77 @@ describe("nightly: the member index drain rides the LOGIN gate (cloud #849)", ()
 });
 
 describe("shared maintenance", () => {
+  it("exports the isolated RPC from the deployed Worker entrypoint", async () => {
+    expect((await import("../src/worker.js")).RedlineControl).toBe(
+      RedlineControl,
+    );
+  });
+  it("ordinary control refuses test workspaces and still purges retained data after promotion", async () => {
+    const id = idOf(92);
+    await seed([{ id, state: "active" }]);
+    await db
+      .prepare(
+        "INSERT INTO install_lifecycle(install_id,source,serving_mode,created_at,updated_at) VALUES (?,'admin','closed',1,1)",
+      )
+      .bind(id)
+      .run();
+    await db
+      .prepare(
+        "UPDATE installs SET state='deleting', topology='shared',test_hooks=1 WHERE id=?",
+      )
+      .bind(id)
+      .run();
+    const { env } = fakes("staging");
+    const tasks = {
+      version: vi.fn(),
+      run: vi.fn(),
+      cutSessions: vi.fn(),
+      purge: vi.fn(async () => true),
+    };
+    env.SHARED_TASKS = tasks;
+    const rpc = { env } as unknown as SharedControl;
+    for (const expiry of [false, true])
+      await expect(
+        SharedControl.prototype.cutSessions.call(rpc, id, expiry),
+      ).rejects.toThrow("Invalid ordinary target");
+    await expect(SharedControl.prototype.purge.call(rpc, id)).rejects.toThrow(
+      "Invalid ordinary target",
+    );
+    expect(tasks.cutSessions).not.toHaveBeenCalled();
+    expect(tasks.purge).not.toHaveBeenCalled();
+    await db
+      .prepare(
+        "UPDATE installs SET topology='dedicated',test_hooks=0 WHERE id=?",
+      )
+      .bind(id)
+      .run();
+    await expect(SharedControl.prototype.purge.call(rpc, id)).resolves.toBe(
+      true,
+    );
+    expect(tasks.purge).toHaveBeenCalledWith(id);
+  });
+  it("isolates control bindings and refuses unknown targets", async () => {
+    const { env } = fakes("staging");
+    const isolated = {
+      version: vi.fn(async () => "0.504.0"),
+      purge: vi.fn(),
+      cutSessions: vi.fn(),
+      run: vi.fn(),
+    };
+    env.SHARED_TASKS = { ...isolated, version: vi.fn() };
+    const rpc = { env } as unknown as RedlineControl;
+    expect(() => RedlineControl.prototype.version.call(rpc)).toThrow();
+    env.REDLINE_TASKS = isolated;
+    env.AUTH_BROKER_ORIGIN = "https://auth.open-artifacts-staging.app";
+    expect(await RedlineControl.prototype.version.call(rpc)).toBe("0.504.0");
+    await expect(
+      RedlineControl.prototype.purge.call(rpc, idOf(1)),
+    ).rejects.toThrow("Invalid isolated target");
+    expect(isolated.purge).not.toHaveBeenCalled();
+    expect(env.SHARED_TASKS.version).not.toHaveBeenCalled();
+    env.OA_ENV = "prod";
+    expect(() => RedlineControl.prototype.version.call(rpc)).toThrow();
+  });
   beforeEach(async () => {
     await db.prepare("DELETE FROM install_lifecycle").run();
   });
@@ -1504,7 +1576,7 @@ describe("shared maintenance", () => {
     "%s bounds and rotates claims, skips closed installs, and leaves WfP jobs dedicated",
     async (target) => {
       await seed(
-        Array.from({ length: 13 }, (_, i) => ({
+        Array.from({ length: 14 }, (_, i) => ({
           id: idOf(i),
           state: "active",
         })),
@@ -1530,6 +1602,10 @@ describe("shared maintenance", () => {
           "UPDATE install_lifecycle SET suspended_at=1 WHERE install_id=?",
         )
         .bind(idOf(10))
+        .run();
+      await db
+        .prepare("UPDATE installs SET test_hooks=1 WHERE id=?")
+        .bind(idOf(13))
         .run();
       const { env, scripts } = fakes(target);
       const calls: { id: string; cron: string }[] = [];
@@ -1656,6 +1732,19 @@ describe("SharedControl.revokeAbandonedSelftestTokens", () => {
       activeAfter: 1,
     });
     expect(revokeTask).toHaveBeenCalledTimes(1);
+
+    await db
+      .prepare("UPDATE installs SET test_hooks=1 WHERE id=?")
+      .bind(id)
+      .run();
+    await expect(call(validInput)).rejects.toThrow(
+      /Invalid selftest revoke state/,
+    );
+    expect(revokeTask).toHaveBeenCalledTimes(1);
+    await db
+      .prepare("UPDATE installs SET test_hooks=0 WHERE id=?")
+      .bind(id)
+      .run();
 
     // Wrong label refused before hitting SHARED_TASKS
     await expect(
