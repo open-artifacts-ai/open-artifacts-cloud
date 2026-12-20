@@ -13,6 +13,17 @@ export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
+// #1021. This rebuild preserves existing accounts, widens the pack CHECK
+// and changes defaults for new rows. Keep fleet restore-point and staging
+// requirements. Only full release CI can verify the exact SQL and header.
+export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
+  new Map([
+    [
+      "0125_offer_v2_ai_credit_packs.sql",
+      "d86fe5c5908d6c8bc688a1d925b03e18f844cf4bdbce90dd54b0ca3b2a47d376",
+    ],
+  ]);
+
 // These defaults were already on before the first flag export.
 const INITIAL_GA_RUNTIME_FLAGS = new Set([
   "folders.enabled",
@@ -94,6 +105,7 @@ export interface Change {
 export function compareContracts(
   base: HostedContract,
   next: HostedContract,
+  verifiedSql: ReadonlySet<string> = new Set(),
 ): Change[] {
   const changes: Change[] = [];
   for (const table of tables) {
@@ -113,7 +125,7 @@ export function compareContracts(
       // automatically change an existing entry. Removals always need review.
       const compatible =
         kind === "add"
-          ? compatibleAddition(table, key, base, next)
+          ? compatibleAddition(table, key, base, next, verifiedSql)
           : kind === "change" &&
             table === "migrations" &&
             base.migrations[key] === "unmarked" &&
@@ -134,6 +146,7 @@ function compatibleAddition(
   key: string,
   base: HostedContract,
   next: HostedContract,
+  verifiedSql: ReadonlySet<string>,
 ): boolean {
   switch (table) {
     case "rateLimits": {
@@ -149,6 +162,8 @@ function compatibleAddition(
       );
     }
     case "migrations":
+      if (reviewedNonAdditiveMigrations.has(key))
+        return next.migrations[key] === "non-additive" && verifiedSql.has(key);
       // SQL and oa:verify still have to pass the ordinary full pin checks.
       return (
         additive(next.migrations[key]) ||

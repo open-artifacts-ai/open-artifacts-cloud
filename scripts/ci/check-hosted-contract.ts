@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   compareContracts,
   reviewedAdditiveMigrations,
+  reviewedNonAdditiveMigrations,
 } from "../../packages/provision/contract/policy.ts";
 import {
   bootstrap,
@@ -235,8 +236,12 @@ export async function candidateHeads(fetcher: Fetch = fetch): Promise<Pull[]> {
   return candidates;
 }
 
-export function report(base: HostedContract, next: HostedContract) {
-  const changes = compareContracts(base, next);
+export function report(
+  base: HostedContract,
+  next: HostedContract,
+  verifiedSql?: ReadonlySet<string>,
+) {
+  const changes = compareContracts(base, next, verifiedSql);
   const blocked = changes.filter((c) => c.review);
   const lines = [
     `${changes.length} ${changes.length === 1 ? "change" : "changes"}. ${blocked.length} ${blocked.length === 1 ? "needs" : "need"} cloud review.`,
@@ -293,11 +298,19 @@ export async function check(
     const { data, legacy } = readPin(publicRoot, pin);
     // The v1 export carries only the classification. Check the reviewed file even
     // when the pin or the marker is unchanged, and only on a release checkout.
-    for (const [file, digest] of reviewedAdditiveMigrations) {
-      if (data.migrations[file] !== "unmarked") continue;
+    const verifiedSql = new Set<string>();
+    for (const [file, digest] of [
+      ...reviewedAdditiveMigrations,
+      ...reviewedNonAdditiveMigrations,
+    ]) {
+      const strict = reviewedNonAdditiveMigrations.has(file);
+      if (!strict && data.migrations[file] !== "unmarked") continue;
       const path = join(publicRoot, "apps/server/migrations", file);
       const info = lstatSync(path, { throwIfNoEntry: false });
+      // Releases before the reviewed migration contain neither record.
+      if (strict && !info && !Object.hasOwn(data.migrations, file)) continue;
       if (
+        (strict && data.migrations[file] !== "non-additive") ||
         !info?.isFile() ||
         info.size > LIMIT ||
         createHash("sha256").update(readFileSync(path)).digest("hex") !== digest
@@ -305,12 +318,14 @@ export async function check(
         console.error(`Missing or changed cloud-reviewed migration: ${file}`);
         return false;
       }
+      verifiedSql.add(file);
     }
     const previous = process.env.BASE_PIN;
     if (!exactSha(previous)) throw new Error("Missing previous PUBLIC_PIN");
     const outcome = report(
       previous === pin ? data : await baseAt(previous, fetcher),
       data,
+      verifiedSql,
     );
     console.log(legacy ? "Pre-v1 pin. Legacy checks required." : outcome.text);
     return outcome.ok;
