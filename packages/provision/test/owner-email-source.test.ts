@@ -74,9 +74,14 @@ const ALLOWED: Record<string, RegExp[]> = {
   ],
   // Only test the server-selected owner for equality in the lease CAS.
   "apps/scheduler/src/provapi/fixture-set.ts": [/^ {4}AND i\.owner_email=\?6$/],
-  // Staging expiry only matches the reserved nonempty test address in SQL.
-  // A purged owner can never match. Neither address leaves D1.
+  // Staging fixture wake and teardown compare reserved, nonempty owners
+  // inside D1. No address is selected or returned. Purged rows fail closed.
+  "apps/provisioner/src/tenant-config.ts": [
+    /^ {10}AND f\.generation=\?4 AND f\.slug=\?5 AND f\.role IS \?6 AND i\.owner_email=\?7$/,
+  ],
   "apps/scheduler/src/provapi/fixture-expiry.ts": [
+    /^ {6}AND c\.actor_key='\$\{REDLINE_ACTOR\}' AND i\.owner_email='\$\{REDLINE_OWNER\}'\)$/,
+    /^ {6}AND i\.owner_email='\$\{FIXTURE_OWNER\}'\)\)`;$/,
     /^const TEST_OWNED = `coalesce\(i\.owner_email,\(SELECT ss\.owner_email FROM signup_secret ss WHERE ss\.signup_id=s\.signup_id\)\) =$/,
   ],
   // The purge (a write).
