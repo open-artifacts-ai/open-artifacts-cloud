@@ -1,5 +1,5 @@
+import { normalizeHost } from "@oa/shared";
 import { describe, expect, it, vi } from "vitest";
-import { normalizeHost } from "../../../packages/shared/src/hosts";
 import dispatch, { type Env, hostOf } from "../src/index.js";
 import { passSharingGate } from "../src/sharing-gate.js";
 

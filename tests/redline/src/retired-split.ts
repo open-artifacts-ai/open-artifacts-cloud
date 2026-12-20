@@ -1,23 +1,21 @@
-import { CALLERS } from "../../../apps/server/test/authz/expect.ts";
+import { CALLERS } from "@oa/server/test/authz/expect.ts";
 import {
   ORG_SURFACES,
   SPACE_SURFACES,
   SURFACES,
-} from "../../../apps/server/test/authz/surfaces.ts";
+} from "@oa/server/test/authz/surfaces.ts";
 import { PROBES, type ProbeId } from "./provisioning.ts";
 import type { Retired } from "./retired.ts";
 import { RETIRED_SURFACE_NAMES } from "./retired-surface-names.ts";
-import { type Citation, probeCases } from "./surfaces.ts";
+import { type Citation, probeCases, type Replacement } from "./surfaces.ts";
 
 // Cloud #264 step 2 (red-line page vZ2GyzVGZ2DCB7oW v3, adopted by Leo
 // 2026-11-26 03:38:28Z): the live cases the page moves to PR CI, each taken
 // out only once its PR CI replacement is merged (the ports: public #3146,
-// #3150, #3158, cloud #472), and the cases the page deletes. Each names the
-// tests that guard it now; retiredGaps (src/retired.ts) resolves every
-// citation on every PR, so a replacement that goes away fails CI. The smoke
+// #3150, #3158, cloud #472), and the cases the page deletes. Each names a
+// cloud test or public contract invariant checked by retiredGaps. The smoke
 // cases and the nightly cases stay in the live suite, which runs nightly.
 
-const MATRIX = "apps/server/test/authz.surface-matrix.test.ts";
 const PROV = "apps/provisioning/test";
 /** A citation names its test: file, describe and test (retiredGaps refuses one without). */
 const c = (file: string, describe: string, test: string): Citation => ({
@@ -26,24 +24,11 @@ const c = (file: string, describe: string, test: string): Citation => ({
   test,
 });
 
-const FOREIGN = c(
-  MATRIX,
-  "foreign credentials: another install's, valid there (#1137)",
-  "each works at A, the install that issued it, as B's owner id; at B it is no one",
-);
-const FOREIGN_SIGNED = c(
-  MATRIX,
-  "foreign credentials: another install's, valid there (#1137)",
-  "foreign signed URLs: A's content tokens and upload signature for B's ids are refused at B",
-);
-const HOSTS = (test: string) =>
-  c(
-    "apps/server/test/hosts.test.ts",
-    "the Worker answers only its own hosts",
-    test,
-  );
-const CONTENT = (test: string) =>
-  c("apps/server/test/content-host.test.ts", "content host serving", test);
+// Public owns these suites. Where the contract has no per-behavior ID,
+// only the required public PR check is attested, not individual test titles.
+const PUBLIC_CHECK = { invariant: "contract.pr_check_required" };
+const FOREIGN = { invariant: "authz.surface_matrix_coverage" };
+const PAT = { invariant: "authz.foreign_pat_refused" };
 
 const PR_CI = "moved to PR CI (red-line page v3)";
 const DELETED = "deleted (red-line page v3)";
@@ -52,14 +37,14 @@ const one = (
   file: string,
   name: string,
   why: string,
-  coveredBy: Citation[],
+  coveredBy: Replacement[],
 ): Retired => ({ file: `live/${file}`, name, guards: "none", why, coveredBy });
 
 const both = (
   file: string,
   name: (k: "a" | "b") => string,
   why: string,
-  coveredBy: Citation[],
+  coveredBy: Replacement[],
 ): Retired[] =>
   (["a", "b"] as const).map((k) => one(file, name(k), why, coveredBy));
 
@@ -70,108 +55,63 @@ const CASES: Retired[] = [
     "guard.test.ts",
     "guard > both targets report ok, testHooks: true and their own installId",
     `${DELETED}: a check of the two-install setup; the smoke's shared health check reads each install's own id`,
-    [
-      c(
-        "apps/server/test/test-hooks.test.ts",
-        "hooks",
-        "/healthz reports testHooks",
-      ),
-      c(
-        "apps/server/test/skeleton.test.ts",
-        "skeleton",
-        "GET /healthz on app host",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   ...both(
     "guard.test.ts",
     (k) => `hooks > ${k}: a wrong hook key gets the 404`,
     `${PR_CI}: test hooks exist only on staging, and prod-clean proves prod has none`,
-    [
-      c(
-        "apps/server/test/test-hooks.audit.test.ts",
-        "POST /__test/audit",
-        "every gate is the identical 404",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   ...both(
     "guard.test.ts",
     (k) => `hooks > ${k}: the content host has no hooks`,
     `${PR_CI}: the content app has no API or hook routes, a code fact`,
-    [CONTENT("the API and auth routes 404 on the content host")],
+    [PUBLIC_CHECK],
   ),
   ...both(
     "guard.test.ts",
     (k) => `hooks > ${k}: a hook call is audited`,
     `${PR_CI}: the harness's own audit trail, no prod surface`,
-    [
-      c(
-        "apps/server/test/test-hooks.audit.test.ts",
-        "POST /__test/audit",
-        "a hook call shows up, and this call is itself audited",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "guard.test.ts",
     "credentials (harness smoke) > A's admin PAT at B: the host's own marker artifact",
     `${DELETED}: the same sign-in refusal (resolveSession) as A's PAT on /api/v1/me, which stays nightly`,
-    [FOREIGN],
+    [PAT],
   ),
   // credentials.test.ts
   one(
     "credentials.test.ts",
     "credentials > A's admin PAT at B: /mcp tools/list",
     `${DELETED}: the same sign-in refusal as A's PAT on /api/v1/me; the route can't change the answer`,
-    [FOREIGN],
+    [PAT],
   ),
   one(
     "credentials.test.ts",
     "credentials > A's session cookie at B: replayed under the alternate cookie name",
     `${PR_CI}: cookie names are code, and another install's key is refused by design`,
-    [
-      c(
-        "apps/server/test/host-session.test.ts",
-        "__Host- session cookie",
-        "prod ignores a planted plain cookie (validly signed); reads __Host-",
-      ),
-      FOREIGN,
-    ],
+    [PUBLIC_CHECK, FOREIGN],
   ),
   one(
     "credentials.test.ts",
     "credentials > B's content host ignores cookies, A's included",
     `${PR_CI} (public #3146)`,
-    [
-      CONTENT("a valid app login cookie does not unlock a private /p/ path"),
-      CONTENT("never sets cookies on any route"),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "credentials.test.ts",
     "credentials > OAuth endpoints > A's OAuth client_id in B's /authorize: no auto-grant",
     `${PR_CI} (public #3146)`,
-    [
-      c(
-        "apps/server/test/authz/foreign-oauth.test.ts",
-        "install A's OAuth client at install B's approval page",
-        "A's client id gets no consent screen and no grant code at B; at A it gets consent",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   ...(["A", "B"] as const).map((k) =>
     one(
       "credentials.test.ts",
       `credentials > OAuth endpoints > A's OAuth refresh token at B's /token (${k}'s client_id): no token`,
       `${PR_CI} (public #3146)`,
-      [
-        c(
-          "apps/server/test/authz/foreign-oauth.test.ts",
-          "install A's OAuth grants at install B's token endpoint",
-          "A's refresh token is refused at B with either client id, and still works at A",
-        ),
-      ],
+      [PUBLIC_CHECK],
     ),
   ),
   ...(["A", "B"] as const).map((k) =>
@@ -179,50 +119,32 @@ const CASES: Retired[] = [
       "credentials.test.ts",
       `credentials > OAuth endpoints > An unredeemed A authorization code at B's /token (${k}'s client_id): no token`,
       `${PR_CI} (public #3146)`,
-      [
-        c(
-          "apps/server/test/authz/foreign-oauth.test.ts",
-          "install A's OAuth grants at install B's token endpoint",
-          "A's unused grant code is refused at B with either client id, and A can still redeem it",
-        ),
-      ],
+      [PUBLIC_CHECK],
     ),
   ),
   one(
     "credentials.test.ts",
     "credentials > OAuth endpoints > An OAuth refresh straight after the redeem: a new token, on A and on B (#769)",
     `${PR_CI}: the store logic is tested with a stale cache; the smoke's health check requires oauthStore d1 or dual`,
-    [
-      c(
-        "apps/server/test/oauth-store.test.ts",
-        "#769 and revocation",
-        "a refresh straight after the exchange works in d1 and dual (stale KV edge cache); kv shows the bug",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "credentials.test.ts",
     "credentials > OAuth endpoints > A revoked OAuth refresh token is refused within KV's cache window, on A and on B",
     `${PR_CI}: revocation per store mode is covered locally; the smoke's health check requires d1 or dual`,
-    [
-      c(
-        "apps/server/test/oauth-store.test.ts",
-        "#769 and revocation",
-        "a revoked token is refused at once in d1 and dual (stale KV edge cache)",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "credentials.test.ts",
     "credentials > A's content signature with B's artifact id at B's content host",
     `${PR_CI}: a signature bound to one artifact id is code`,
-    [FOREIGN_SIGNED],
+    [FOREIGN],
   ),
   one(
     "credentials.test.ts",
     "credentials > A's signed upload URL at B",
     `${PR_CI}: the same per-install signing key as content links, whose reuse the nightly content-link check covers`,
-    [FOREIGN_SIGNED],
+    [FOREIGN],
   ),
   // Kept live: no single named PR test covers "another install's id is an
   // unknown id here" (credentials > B's private artifact id fetched with A's
@@ -245,174 +167,87 @@ const CASES: Retired[] = [
     (k) =>
       `content host > ${k}: never serves app routes, with the install's own session or PAT`,
     `${PR_CI}: routing is server code (and dispatch's own test sends both hosts of an install to one script); the smoke's view reaches the content address through the real edge`,
-    [CONTENT("the API and auth routes 404 on the content host")],
+    [PUBLIC_CHECK],
   ),
   ...both(
     "edge.test.ts",
     (k) => `content host > ${k}: ignores cookies`,
     `${PR_CI}: a server code property; the smoke's private view checks no cookie is set`,
-    [CONTENT("never sets cookies on any route")],
+    [PUBLIC_CHECK],
   ),
   one(
     "edge.test.ts",
     "mapping integrity > X-Forwarded-Host set to the other install is ignored",
     `${PR_CI}: the install is chosen from the real Host, in code`,
-    [HOSTS("ignores X-Forwarded-Host in the other direction too")],
+    [PUBLIC_CHECK],
   ),
   one(
     "edge.test.ts",
     "mapping integrity > a host that is neither APP_HOST nor CONTENT_HOST gets the server's own 404",
     `${PR_CI}: a foreign Host is refused before any sign-in check, in code`,
-    [
-      HOSTS("answers a foreign host with a plain 404 before auth"),
-      HOSTS("refuses foreign hosts on every pre-auth surface"),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "edge.test.ts",
     "unmapped host > A's host spelled differently (case, trailing dot, :443) never reaches another install",
     `${PR_CI}: host normalizing is edge router and server code (dispatch's own test maps case, trailing dot and port to one install)`,
-    [HOSTS("normalizes case, a trailing dot and an explicit port")],
+    [PUBLIC_CHECK],
   ),
   one(
     "edge.test.ts",
     "cross-site isolation > state-changing app requests without X-OA-Request are refused, and accepted with it",
     `${PR_CI}: pure server middleware`,
-    [
-      c(
-        "apps/server/test/csrf.test.ts",
-        "csrf",
-        "cookie POST without X-OA-Request → 403 csrf",
-      ),
-      c(
-        "apps/server/test/csrf.test.ts",
-        "csrf",
-        "cookie POST with the header passes",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   // signin.test.ts
   one(
     "signin.test.ts",
     "sign-in: OIDC state and nonce > A's OIDC state with B's own state cookie at B: no session",
     `${PR_CI}: tying the state to its cookie is code`,
-    [
-      c(
-        "apps/server/test/oidc.test.ts",
-        "GET /auth/callback",
-        "state mismatch → retry",
-      ),
-      c(
-        "apps/server/test/oidc.test.ts",
-        "GET /auth/callback",
-        "rejects forged state cookie",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: ID tokens > an ID token with hd of A at B's callback: no session",
     `${PR_CI}: it needed a human capture and was unproven live; the fake-Google PR test runs the real check`,
-    [
-      c(
-        "apps/server/test/xt-google.local.test.ts",
-        "login ID-token cases across installs (fake Google)",
-        "an ID token with a B email domain but hd of A: no session",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: ID tokens > A's code and broker state at B: no session",
     `${PR_CI}: it needed a human capture and was unproven live; the fake-Google PR test runs the real check`,
-    [
-      c(
-        "apps/server/test/xt-google.local.test.ts",
-        "login ID-token cases across installs (fake Google)",
-        "an ID token minted for A's client (aud) replayed at B: no session",
-      ),
-      c(
-        "apps/server/test/oidc.test.ts",
-        "GET /auth/callback",
-        "rejects wrong aud",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: broker > a tampered install id at the broker callback is refused",
     `${PR_CI}: the broker's signature check is code (the auth broker's own test: a broker state with the install swapped, or any tampering, is refused); a broken broker breaks the smoke's Google sign-in start`,
-    [
-      c(
-        "apps/server/test/google-broker.test.ts",
-        "Google through the broker",
-        "a broker refusal (401) is a failed login",
-      ),
-      c(
-        "apps/server/test/google-broker.test.ts",
-        "Google through the broker",
-        "a token minted through install A with B's client nonce is refused at B (accepted at A)",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: one-time codes > a code requested at B for an address not invited to B: no code sent, generic response",
     `${PR_CI}: who can get a code, and the answer's shape, are server code`,
-    [
-      c(
-        "apps/server/test/code-routes.test.ts",
-        "POST AUTH.codeRequest",
-        "the 202 is byte-identical for eligible, ineligible and email-off addresses",
-      ),
-      c(
-        "apps/server/test/code-send-outcomes.test.ts",
-        "deliverCode: one code_send line per outcome",
-        "ineligible",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: guests > a guest of A invited to B reads on B but can't publish via MCP or the data API there",
     `${PR_CI}: the guest limit is login policy in code`,
-    [
-      c(
-        "apps/server/test/guest-readonly.test.ts",
-        "guest read cap (direct login)",
-        "a guest with an editor share can read, but every write is refused",
-      ),
-      c(
-        "apps/server/test/auth-routes.test.ts",
-        "Me login fields",
-        "a guest under direct login is read-only with cap guest",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "signin.test.ts",
     "sign-in: OIDC state and nonce > A's OIDC state and state cookie (with its nonce) replayed at B: no session",
     `${DELETED}: each install has its own keys; the nightly login-cookie check proves the secrets differ`,
-    [
-      c(
-        "apps/server/test/xt-google.local.test.ts",
-        "login ID-token cases across installs (fake Google)",
-        "A's OIDC state and state cookie replayed at B: no session, never redeemed",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   ...(["B", "A"] as const).map((k) =>
     one(
       "signin.test.ts",
       `sign-in: one-time codes > a code issued by A, entered at B with ${k}'s pending cookie: refused`,
       `${DELETED}: each install keeps its codes in its own database`,
-      [
-        c(
-          "apps/server/test/codes.test.ts",
-          "verifyCode",
-          "a code from install A does not verify on install B",
-        ),
-      ],
+      [PUBLIC_CHECK],
     ),
   ),
   one(
@@ -428,15 +263,7 @@ const CASES: Retired[] = [
         "live.test.ts",
         `WebSocket at B with B's own session and A's Origin: refused > ${s} with Origin = A's ${o} origin`,
         `${PR_CI} (public #3146)`,
-        [
-          c(
-            "apps/server/test/socket-origin.test.ts",
-            "socket Origin check with hosted neighbouring addresses",
-            // A literal in the test file (its socket names are data-subscribe and events).
-            // biome-ignore lint/suspicious/noTemplateCurlyInString: the test's own title template
-            "${name}: every neighbouring origin is refused; B's own app origin connects",
-          ),
-        ],
+        [PUBLIC_CHECK],
       ),
     ),
   ),
@@ -444,30 +271,13 @@ const CASES: Retired[] = [
     "live.test.ts",
     "anonymous writes on a B public artifact > the fixture accepts an anonymous write",
     `${PR_CI}: plain app behaviour in the artifact's storage`,
-    [
-      c(
-        "apps/server/test/anon-id.test.ts",
-        "anonId issuance",
-        "a token-less write mints one and uses it",
-      ),
-      c(
-        "apps/server/test/anon-id.test.ts",
-        "publicActor",
-        "maps anonymous actors to anon / anon:{short}",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   one(
     "live.test.ts",
     "anonymous writes on a B public artifact > A's PAT sent along does not change the actor to A's user",
     `${PR_CI} (public #3146)`,
-    [
-      c(
-        "apps/server/test/anon-id.test.ts",
-        "anonId issuance",
-        "an unknown bearer on an allowAnonymousWrites PUT is stored as anon",
-      ),
-    ],
+    [PUBLIC_CHECK],
   ),
   ...(["data-subscribe", "events"] as const).flatMap((s) =>
     (["PAT", "session"] as const).map((k) =>
@@ -759,8 +569,8 @@ const PROBE_CASES: Retired[] = PROBES.filter((p) =>
  * stays live. Every caller runs in the same test, the foreign ones (another
  * install's session and PAT) included, so the A-at-B leg is covered too.
  */
-export interface SurfaceCite extends Citation {
-  test: string;
+export interface SurfaceCite {
+  invariant: "authz.surface_matrix_coverage";
   each: {
     table: "SURFACES" | "ORG_SURFACES" | "SPACE_SURFACES";
     value: string;
@@ -782,9 +592,7 @@ export function surfaceCite(name: string): SurfaceCite | null {
     // The matrix's credential for this surface: the PAT on MCP, else the cookie.
     if ((s.via === "mcp") !== (v === "pat")) return null;
     return {
-      file: MATRIX,
-      describe: "artifact surfaces (sync stale 8 days)",
-      test: "%s",
+      invariant: "authz.surface_matrix_coverage",
       each: { table: "SURFACES", value: s.name, caller: "orgAdmin" },
     };
   }
@@ -792,9 +600,7 @@ export function surfaceCite(name: string): SurfaceCite | null {
     const s = ORG_SURFACES.find((x) => x.route === base.slice("org ".length));
     if (!s || s.instance) return null;
     return {
-      file: MATRIX,
-      describe: "instance routes",
-      test: "every caller",
+      invariant: "authz.surface_matrix_coverage",
       each: { table: "ORG_SURFACES", value: s.route, caller: "every caller" },
     };
   }
@@ -804,9 +610,7 @@ export function surfaceCite(name: string): SurfaceCite | null {
     );
     if (!s) return null;
     return {
-      file: MATRIX,
-      describe: "space writes (the service rules behind { user })",
-      test: "every caller",
+      invariant: "authz.surface_matrix_coverage",
       each: { table: "SPACE_SURFACES", value: s.name, caller: "every caller" },
     };
   }

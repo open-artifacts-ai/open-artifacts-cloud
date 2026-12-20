@@ -1,18 +1,12 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { cloudFiles } from "./cloud-owned.ts";
 
 // cloud #729 PR 2: one release is one run of release.yml at one commit. Every
 // job checks out github.sha (or the public repo at the pinned commit, through
@@ -921,7 +915,7 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
 });
 
 // cloud #729 PR 3: the old chain is gone, and nothing else listens for it.
-const SCRIPTS = join(root, "scripts/ci");
+
 const DELETED = [
   ".github/workflows/cloud-release-stage.yml",
   ".github/workflows/cloud-release-prod.yml",
@@ -940,54 +934,40 @@ const DELETED = [
   "scripts/ci/tag-passed-checks.sh",
   "scripts/ci/tag-passed-checks.test.ts",
 ];
-/**
- * Workflows allowed an on.workflow_run trigger. The first three are this
- * repo's. The overlay tree these tests also run in holds the public repo's
- * workflows, and five of those listen too; they are not ours to remove.
- */
 const WORKFLOW_RUN_OK = [
   "release-watch.yml",
   "pin-land.yml",
   "cloud-flaky-tracker.yml",
-];
-const PUBLIC_WORKFLOW_RUN = [
-  "flaky-tracker.yml",
-  "landing-preview-cleanup.yml",
-  "landing-publish.yml",
-  "release-alert.yml",
-  "release-cadence.yml",
 ];
 const FORBIDDEN_TEXT = [
   "waiting 60s",
   "STAGING_RELEASE_CHAIN",
   "PROD_RELEASE_CHAIN",
 ];
-const filesIn = (dir: string, re: RegExp) =>
-  readdirSync(dir)
+const filesIn = (prefix: string, re: RegExp) =>
+  cloudFiles(root, prefix)
     .filter((f) => re.test(f))
-    .map((f) => join(dir, f));
+    .map((f) => join(root, f));
 
 describe("the old release chain is gone (cloud #729 PR 3)", () => {
   it("none of the deleted files exists", () => {
-    expect(DELETED.filter((f) => existsSync(join(root, f)))).toEqual([]);
+    expect(cloudFiles(root).filter((f) => DELETED.includes(f))).toEqual([]);
   });
 
   it("only release-watch, pin-land and the flaky tracker have an on.workflow_run trigger", () => {
-    const withTrigger = filesIn(DIR, /\.ya?ml$/)
+    const withTrigger = filesIn(".github/workflows/", /\.ya?ml$/)
       .filter((f) => {
         const on = parse(readFileSync(f, "utf8"))?.on ?? {};
         return Object.keys(on).includes("workflow_run");
       })
       .map((f) => f.split("/").pop());
-    expect(
-      withTrigger.filter((f) => !PUBLIC_WORKFLOW_RUN.includes(f ?? "")).sort(),
-    ).toEqual([...WORKFLOW_RUN_OK].sort());
+    expect(withTrigger.sort()).toEqual([...WORKFLOW_RUN_OK].sort());
   });
 
   it("no workflow or CI script waits 60s or reads a release chain variable", () => {
     const files = [
-      ...filesIn(DIR, /\.ya?ml$/),
-      ...filesIn(SCRIPTS, /\.(sh|ts|mjs)$/).filter(
+      ...filesIn(".github/workflows/", /\.ya?ml$/),
+      ...filesIn("scripts/ci/", /\.(sh|ts|mjs)$/).filter(
         (f) => !f.endsWith("release-workflow.test.ts"),
       ),
     ];
