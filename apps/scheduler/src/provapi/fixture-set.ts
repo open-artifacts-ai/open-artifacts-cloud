@@ -4,7 +4,11 @@ import {
   runSlug,
   spec,
 } from "../../../../scripts/ci/cloud-fixture-manifest.js";
-import { REDLINE_ACTOR, REDLINE_OWNER } from "./fixture-expiry.js";
+import {
+  REDLINE_ACTOR,
+  REDLINE_OWNER,
+  REGISTERED_SHARED,
+} from "./fixture-expiry.js";
 import {
   type Binding,
   type Bindings,
@@ -139,6 +143,10 @@ const verified = `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
   AND f.verified_at BETWEEN ?1-${FRESH_MS} AND ?1 AND i.row_version=f.verified_row_version
   AND (i.version=?7 OR (i.topology='shared' AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id)))
   AND ${RUNNABLE} AND ${MAY_VERIFY}`;
+// Keep the signed create separate from the deep install_status view. Both
+// predicates must still pass in the same D1 batch before a lease can start.
+const signedShared = `SELECT 1 FROM ${REGISTERED_SHARED} AND f.install_id=?1
+  AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id)`;
 const params = (now: number, role: Role, b: Binding, target: string) => [
   now,
   b.installId,
@@ -171,6 +179,8 @@ function swapStatements(
   ];
   for (const [key, b] of Object.entries(next)) {
     const role = key as Role;
+    if (b.topology === "shared")
+      ops.push(expect(db, signedShared, b.installId));
     if (required.has(role))
       ops.push(expect(db, verified, ...params(now, role, b, set.target)));
     else
@@ -411,6 +421,11 @@ export async function selectSet(
           .first())
       )
         return pending(db, r, now);
+      if (b.topology === "shared") {
+        if (!(await db.prepare(signedShared).bind(b.installId).first()))
+          return pending(db, r, now);
+        ops.push(expect(db, signedShared, b.installId));
+      }
       selected[role] = b;
       ops.push(
         expect(

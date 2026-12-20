@@ -3,6 +3,7 @@
 // the locked runner publishes a prepared set (fixture-set.ts).
 import { compareVersions } from "@oa/provision/versions";
 import type { ProvapiEnv } from "./env.js";
+import { REGISTERED_SHARED } from "./fixture-expiry.js";
 import {
   type Binding,
   type Bindings,
@@ -41,7 +42,7 @@ type FixtureEnv = Pick<
   "OA_ENV" | "PLATFORM_DB" | "MANAGE_INSTALL"
 > & {
   CF_VERSION_METADATA?: { tag?: string };
-  SHARED_TASKS?: { version(): Promise<string> };
+  REDLINE_TASKS?: { version(): Promise<string> };
 };
 
 interface Live extends Fixture {
@@ -116,7 +117,7 @@ async function enroll(db: D1Database, role: Role, now: number) {
     LEFT JOIN jobs j ON j.id=st.signup_id AND j.signup_id=st.signup_id AND j.install_id=i.id
       AND j.kind='create' AND j.status='done' AND j.actor_kind IN ('oidc','admin','token')
     LEFT JOIN hosted_audit a ON a.install_id=i.id AND a.action='create.active'
-    WHERE i.slug=?1 AND i.app_host=?2 AND i.content_host=?3 AND i.test_hooks=1
+    WHERE i.topology='dedicated' AND i.slug=?1 AND i.app_host=?2 AND i.content_host=?3 AND i.test_hooks=1
       AND st.source='admin' AND st.owner_sub IS NULL AND (st.state='active'
         OR (?1='rl-busb' AND st.state='suspended' AND st.suspend_reason=?4))
       AND (j.actor_key IS NOT NULL OR (?1 IN ('rl-a','rl-b') AND st.signup_id IS NULL AND a.id IS NOT NULL))
@@ -167,7 +168,9 @@ export async function readLive(
     .prepare(`SELECT f.*, i.version,i.vars,i.row_version, st.tier,
       v.metadata, EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=f.install_id) AS shared
     FROM ${FIXTURES} LEFT JOIN install_versions v ON v.install_id=i.id AND v.version=i.version
-    WHERE f.install_id=?2 AND f.role_state IN ('preparing','retained') AND ${RUNNABLE} AND ${verifyOnly ? MAY_VERIFY : IDLE}`)
+    WHERE f.install_id=?2 AND f.role_state IN ('preparing','retained') AND ${RUNNABLE}
+      AND (f.topology='dedicated' OR EXISTS (SELECT 1 FROM ${REGISTERED_SHARED} AND f.install_id=?2))
+      AND ${verifyOnly ? MAY_VERIFY : IDLE}`)
     .bind(now, id)
     .first<Live>();
 }
@@ -189,11 +192,9 @@ async function readback(
   const app = "https://" + f.slug + "." + STAGING_APP;
   const shared = f.topology === "shared";
   if (!!f.shared !== shared) return null;
-  const version = shared
-    ? env.SHARED_TASKS
-      ? await env.SHARED_TASKS.version()
-      : target
-    : f.version;
+  // The target and the ordinary shared Worker can both be ahead of the
+  // isolated app. Only the latter's own RPC and matching HTTP read count.
+  const version = shared ? await env.REDLINE_TASKS?.version() : f.version;
   if (!stable(version) || (shared && version !== target)) return null;
   const res = await probe(app);
   if (
@@ -385,6 +386,7 @@ async function prepareOne(
       AND coalesce(verified_at,0)<=?1 AND ${ENABLED}
       AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE target=?2 AND revision=?6 AND ${VERIFIED})
       AND EXISTS (SELECT 1 FROM installs WHERE id=?4 AND row_version=?3)
+      AND (f.topology='dedicated' OR EXISTS (SELECT 1 FROM ${REGISTERED_SHARED} AND f.install_id=?4))
       AND NOT EXISTS (SELECT 1 FROM jobs WHERE install_id=?4 AND status IN ('queued','running'))
     RETURNING install_id`)
     .bind(
