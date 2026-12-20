@@ -5,6 +5,7 @@ export {
   BrokerGate,
   default,
   LoginGate,
+  RedlineControl,
   SharedControl,
   SharingGate,
 } from "./index.js";

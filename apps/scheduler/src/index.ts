@@ -873,6 +873,21 @@ function tasks(env: Env) {
   return env.SHARED_TASKS;
 }
 
+// Ordinary control also purges retained shared data after promotion to
+// dedicated. Require the no-hooks marker independently of current topology.
+async function ordinaryTarget(env: Env, id: string) {
+  if (
+    !workspaceId(id) ||
+    !(await env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM installs WHERE id=? AND test_hooks=0",
+    )
+      .bind(id)
+      .first())
+  )
+    throw new Error("Invalid ordinary target");
+  return tasks(env);
+}
+
 async function purgeWorkspace(
   env: Env,
   id: string,
@@ -1057,6 +1072,7 @@ export class SharedControl extends WorkerEntrypoint<Env> {
       )
     )
       throw new Error("Invalid workspace job");
+    await ordinaryTarget(this.env, tenant.installId);
     await sharedRun(
       this.env,
       this.ctx.exports as unknown as GateExports,
@@ -1066,10 +1082,15 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     );
   }
   async purge(id: string) {
-    return purgeWorkspace(this.env, id, tasks(this.env));
+    return purgeWorkspace(this.env, id, await ordinaryTarget(this.env, id));
   }
   async cutSessions(id: string, expireFixture = false) {
-    await closeWorkspace(this.env, id, expireFixture, tasks(this.env));
+    await closeWorkspace(
+      this.env,
+      id,
+      expireFixture,
+      await ordinaryTarget(this.env, id),
+    );
   }
   async revokeAbandonedSelftestTokens(
     id: string,
@@ -1083,6 +1104,7 @@ export class SharedControl extends WorkerEntrypoint<Env> {
        JOIN install_status s ON s.install_id = i.id
        JOIN jobs j ON j.install_id = i.id
        WHERE i.id = ?1
+         AND i.test_hooks = 0
          AND i.topology = 'shared'
          AND i.state = 'active'
          AND s.state = 'active'
