@@ -178,7 +178,17 @@ const OWNED = `${IDENTITY} AND ${ULID("s.signup_id")}
   AND ((result.status='done' AND s.status='ready' AND i.id IS NOT NULL)
     OR (result.status='failed' AND s.status='failed'))
   AND ${ORIGINS}`;
-const TEST_BUNDLE = `s.test_hooks=1 AND s.topology='dedicated'
+// Shared test hooks are only eligible on an already registered red-line
+// attempt. No name match or inferred legacy activity can enroll one.
+const SHARED_RUN = `s.topology='shared' AND c.actor_kind='oidc' AND c.actor_key='${REDLINE_ACTOR}'
+  AND (i.id IS NULL OR (i.inputs_hash=s.signup_id AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL))
+  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE r.install_id=st.install_id AND r.signup_id=s.signup_id
+    AND r.environment='staging' AND r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL
+    AND r.provenance='create' AND r.purpose='run' AND r.created_by=c.actor_key AND r.slug=st.slug
+    AND r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id)
+    AND r.run_id NOT GLOB '*[^0-9-]*' AND r.run_id GLOB '[1-9]*-[1-9]*'
+    AND r.run_id NOT GLOB '*-*-*' AND length(r.run_id)-instr(r.run_id,'-')<=8)`;
+const TEST_BUNDLE = `s.test_hooks=1 AND (s.topology='dedicated' OR (${SHARED_RUN}))
   AND json_extract(CASE WHEN json_valid(s.vars) THEN s.vars END,'$.TEST_DOMAIN')='${STAGING_TEST_DOMAIN}'`;
 const ADMIN_CREATE = `((c.actor_kind='admin' AND c.actor_key GLOB 'admin:?*@?*.?*')
     OR (c.actor_kind='token' AND c.actor_key='token:'||c.token_id AND ${ULID("c.token_id")}))`;

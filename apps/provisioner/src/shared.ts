@@ -20,16 +20,24 @@ import {
   registryDomains,
   registryEntry,
   registryKey,
+  TURNSTILE_TEST_KEYS,
   validateHostedVars,
   withDefaultVars,
 } from "@oa/provision";
 import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import { type TenantConfig, workspaceId } from "@oa/provision/shared";
 import { parseTier, TIER_FEATURES } from "@oa/shared";
+import { spec } from "../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
 import { cfFor, type OpsCtx, storedVars } from "./ops.js";
 import { deriveOptoutHashKey } from "./optout-key.js";
 import { deployEnv } from "./provisioner.js";
-import { type SealedWorkspace, seal, workspace } from "./tenant-config.js";
+import {
+  controlFor,
+  type SealedWorkspace,
+  seal,
+  workspace,
+} from "./tenant-config.js";
 import { cachedTurnstilePair } from "./turnstile.js";
 import type { CreateJob } from "./workflow.js";
 
@@ -57,6 +65,7 @@ export async function render(
   slug: string,
   settings: Settings,
   identity: Settings,
+  run?: CreateJob["runFixture"],
 ): Promise<Settings> {
   const { env } = ctx;
   try {
@@ -123,11 +132,14 @@ export async function render(
   if (BROKER_GOOGLE_CLIENT_ID[target])
     vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID[target];
   if (codesOn(vars)) {
-    const pair = await cachedTurnstilePair(
-      { accountId: env.ACCOUNT_ID, env: target },
-      ctx.io.now(),
-      () => cfFor(ctx),
-    );
+    if (run && target !== "staging") throw unavailable();
+    const pair = run
+      ? TURNSTILE_TEST_KEYS
+      : await cachedTurnstilePair(
+          { accountId: env.ACCOUNT_ID, env: target },
+          ctx.io.now(),
+          () => cfFor(ctx),
+        );
     vars.TURNSTILE_SITE_KEY = pair.sitekey;
     vars.TURNSTILE_SECRET = pair.secret;
   }
@@ -232,20 +244,45 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
     { ...job.vars, OAUTH_STORE: "d1" },
     HOSTED_DEFAULT_VARS[target],
   );
+  // Check routing and broker bindings before inserting any state.
+  bindings(ctx);
+  const run = job.runFixture;
+  if (run && (target !== "staging" || owner !== REDLINE_OWNER))
+    throw unavailable();
+  const inputs = { ...settings };
+  if (run) delete inputs.TEST_DOMAIN;
   const { kid, pkcs8, x } = newBrokerKey();
   const [version, vars] = await Promise.all([
-    bindings(ctx).SHARED_CONTROL.version(),
-    render(ctx, job.slug, settings, {
-      APP_HOST: appHost,
-      CONTENT_HOST: contentHost,
-      OWNER_EMAIL: owner,
-      SESSION_SECRET: newSecret(),
-      CONTENT_SIGNING_KEY: newSecret(),
-      INSTALL_OPTOUT_KEY: newSecret(),
-      BROKER_SIGNING_KEY: pkcs8,
-    }),
+    controlFor(ctx.env, !!run).version(),
+    render(
+      ctx,
+      job.slug,
+      inputs,
+      {
+        APP_HOST: appHost,
+        CONTENT_HOST: contentHost,
+        OWNER_EMAIL: owner,
+        SESSION_SECRET: newSecret(),
+        CONTENT_SIGNING_KEY: newSecret(),
+        INSTALL_OPTOUT_KEY: newSecret(),
+        BROKER_SIGNING_KEY: pkcs8,
+      },
+      run,
+    ),
   ]);
   if (!isReleaseVersion(version)) throw unavailable();
+  if (run) {
+    if (job.version !== version) throw unavailable();
+    Object.assign(vars, {
+      TIER: spec(run.role).tier,
+      REDLINE_ROLE: run.role,
+      REDLINE_ATTEMPT: run.attempt,
+      REDLINE_VERSION: version,
+      TEST_HOOKS: "1",
+      TEST_HOOK_KEY: newSecret(),
+      TEST_DOMAIN: spec(run.role).testDomain,
+    });
+  }
   const raw = canonicalJson(settings);
   const sealed = await seal(ctx.env, {
     tenant: { installId: id, vars },
@@ -260,8 +297,8 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
     "id=?1 AND topology='shared' AND inputs_hash=?2 AND state='creating'";
   await db.batch([
     db
-      .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology)
-      SELECT ?1,?3,?4,?5,?6,?7,min(0,coalesce((SELECT min(rl_ns) FROM installs),0))-8,?2,?8,'creating',?9,?9,?10,'shared'
+      .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology,test_hooks)
+      SELECT ?1,?3,?4,?5,?6,?7,min(0,coalesce((SELECT min(rl_ns) FROM installs),0))-8,?2,?8,'creating',?9,?9,?10,'shared',?12
       WHERE EXISTS (SELECT 1 FROM signups WHERE signup_id=?2 AND install_id=?1 AND job_id=?11 AND status='creating' AND topology='shared')
       ON CONFLICT(id) DO NOTHING`)
       .bind(
@@ -276,6 +313,7 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
         now,
         raw,
         job.jobId,
+        run ? 1 : 0,
       ),
     ...[appHost, contentHost].map((host) =>
       db
@@ -334,7 +372,10 @@ export async function setSharedMode(
       data.tenant.installId !== id
     )
       throw unavailable();
-    await bindings(ctx).SHARED_CONTROL.cutSessions(id, true);
+    await controlFor(
+      ctx.env,
+      data.tenant.vars.REDLINE_ATTEMPT !== undefined,
+    ).cutSessions(id, true);
   }
   if (mode !== "serving") {
     // Close the primary-read gate before the eventually consistent KV writes.
@@ -360,6 +401,7 @@ export async function refreshShared(
 ) {
   const { data, row } = await workspace(ctx.env, id, "manage");
   if (row.state !== "active") throw unavailable();
+  if (data.tenant.vars.REDLINE_ATTEMPT !== undefined) throw unavailable();
   const identity: Settings = {};
   for (const key of [
     "APP_HOST",
@@ -483,6 +525,10 @@ export async function purgeShared(
   if (!current) throw unavailable();
   if (current.state === "deleted") return true;
   const { data, row } = await workspace(ctx.env, id, "manage");
+  const control = controlFor(
+    ctx.env,
+    data.tenant.vars.REDLINE_ATTEMPT !== undefined,
+  );
   if (expiry) {
     // A shared fixture never enters the migrated, retained-dedicated path.
     if (
@@ -514,11 +560,7 @@ export async function purgeShared(
     current.directory_revoke !== "skipped"
   ) {
     if (!skip && data.tenant.vars.DIRECTORY_BROKER_URL)
-      await b.SHARED_CONTROL.run(
-        data.tenant,
-        "oa:directory-disconnect",
-        ctx.io.now(),
-      );
+      await control.run(data.tenant, "oa:directory-disconnect", ctx.io.now());
     await db
       .prepare(
         "UPDATE installs SET directory_revoke=?,directory_revoked_at=? WHERE id=? AND topology='shared' AND state='deleting'",
@@ -540,7 +582,7 @@ export async function purgeShared(
   )
     return false;
   await expiry?.();
-  if (!(await b.SHARED_CONTROL.purge(id))) return false;
+  if (!(await control.purge(id))) return false;
   await Promise.all([
     b.BROKER_REGISTRY.delete(registryKey(id)),
     b.DIRECTORY_REGISTRY.delete(registryKey(id)),

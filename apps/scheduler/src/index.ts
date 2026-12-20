@@ -45,6 +45,7 @@ import {
 import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
+import { REDLINE_ACTOR } from "./provapi/fixture-expiry.js";
 import {
   ENABLED,
   FIXTURE_ACTOR,
@@ -114,6 +115,10 @@ export interface Env
   AUTH_BROKER_ORIGIN: string;
   DISPATCHER: DispatchNamespace;
   TENANT_CONFIG?: TenantLookup;
+  REDLINE_TASKS?: Pick<
+    NonNullable<Env["SHARED_TASKS"]>,
+    "version" | "cutSessions" | "purge" | "run"
+  >;
   SHARED_TASKS?: DoTransfer & {
     run(
       props: { TENANT: TenantConfig },
@@ -868,6 +873,114 @@ function tasks(env: Env) {
   return env.SHARED_TASKS;
 }
 
+async function purgeWorkspace(
+  env: Env,
+  id: string,
+  target: NonNullable<Env["REDLINE_TASKS"]>,
+) {
+  if (
+    !workspaceId(id) ||
+    !(await env.PLATFORM_DB.prepare(
+      `SELECT 1 FROM installs i JOIN install_lifecycle l ON l.install_id=i.id
+         WHERE i.id=? AND (i.state IN ('deleting','deleted') OR (l.deleted_at IS NOT NULL AND
+         EXISTS (SELECT 1 FROM jobs j WHERE j.install_id=i.id AND j.kind='purge' AND j.status='running')))`,
+    )
+      .bind(id)
+      .first())
+  )
+    throw new Error("Workspace not deleting");
+  return target.purge(id);
+}
+async function closeWorkspace(
+  env: Env,
+  id: string,
+  expireFixture: boolean,
+  target: NonNullable<Env["REDLINE_TASKS"]>,
+) {
+  if (!workspaceId(id)) throw new Error("Invalid workspace");
+  if (
+    expireFixture &&
+    (env.OA_ENV !== "staging" ||
+      env.AUTH_BROKER_ORIGIN !== `https://auth.${STAGING_APP}` ||
+      !(await env.PLATFORM_DB.prepare(`SELECT 1 FROM staging_fixtures f
+        JOIN jobs j ON j.install_id=f.install_id
+        WHERE f.install_id=? AND f.environment='staging' AND f.topology='shared' AND f.operator_hold=0
+          AND f.expiry_started_at IS NOT NULL AND f.role_state IN ('disposable','retiring') AND f.migration_held=0
+          AND j.kind='delete' AND j.status='running' AND j.actor_kind='system'
+          AND j.actor_key='${FIXTURE_ACTOR}' AND j.signup_id IS f.signup_id AND ${ENABLED}`)
+        .bind(id)
+        .first()))
+  )
+    throw new Error("Invalid fixture close");
+  if (expireFixture) await target.cutSessions(id, true);
+  else await target.cutSessions(id);
+}
+
+function isolatedTasks(env: Env) {
+  if (
+    env.OA_ENV !== "staging" ||
+    env.AUTH_BROKER_ORIGIN !== `https://auth.${STAGING_APP}` ||
+    !env.REDLINE_TASKS
+  )
+    throw new Error("Isolated tasks unavailable");
+  return env.REDLINE_TASKS;
+}
+
+// A released attempt must still be able to disconnect and purge. Recheck
+// ownership without granting a serving lease or accepting an ordinary ID.
+async function isolatedTarget(env: Env, id: string) {
+  const target = isolatedTasks(env);
+  if (
+    !workspaceId(id) ||
+    !(await env.PLATFORM_DB.prepare(`SELECT 1 FROM installs i JOIN staging_fixtures f
+    ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
+    WHERE i.id=? AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
+    AND f.provenance='create' AND f.purpose='run' AND f.created_by=?
+    AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
+    AND i.topology='shared' AND f.topology='shared' AND i.test_hooks=1`)
+      .bind(id, REDLINE_ACTOR)
+      .first())
+  )
+    throw new Error("Invalid isolated target");
+  return target;
+}
+
+// This control has no snapshot, transfer, migration or self-test RPCs.
+export class RedlineControl extends WorkerEntrypoint<Env> {
+  version() {
+    return isolatedTasks(this.env).version();
+  }
+  async run(tenant: TenantConfig, cron: string, now: number) {
+    if (
+      !tenant.vars.REDLINE_ATTEMPT ||
+      !["oa:resume", "oa:close-sockets", "oa:directory-disconnect"].includes(
+        cron,
+      )
+    )
+      throw new Error("Invalid isolated job");
+    const id = tenant.installId;
+    const target = await isolatedTarget(this.env, id);
+    const props = withGates(
+      this.ctx.exports as unknown as GateExports,
+      id,
+      tenant.vars.APP_HOST,
+      this.env,
+    )?.props;
+    await target.run({ ...props, TENANT: configOf(tenant, id) }, cron, now);
+  }
+  async purge(id: string) {
+    return purgeWorkspace(this.env, id, await isolatedTarget(this.env, id));
+  }
+  async cutSessions(id: string, expireFixture = false) {
+    await closeWorkspace(
+      this.env,
+      id,
+      expireFixture,
+      await isolatedTarget(this.env, id),
+    );
+  }
+}
+
 function sharedRun(
   env: Env,
   gates: GateExports,
@@ -875,6 +988,8 @@ function sharedRun(
   cron: string,
   now: number,
 ) {
+  if (tenant.vars.REDLINE_ATTEMPT !== undefined)
+    throw new Error("Invalid ordinary target");
   const id = tenant.installId;
   const props = withGates(gates, id, tenant.vars.APP_HOST, env)?.props;
   return tasks(env).run({ ...props, TENANT: configOf(tenant, id) }, cron, now);
@@ -951,37 +1066,10 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     );
   }
   async purge(id: string) {
-    if (
-      !workspaceId(id) ||
-      !(await this.env.PLATFORM_DB.prepare(
-        `SELECT 1 FROM installs i JOIN install_lifecycle l ON l.install_id=i.id
-         WHERE i.id=? AND (i.state IN ('deleting','deleted') OR (l.deleted_at IS NOT NULL AND
-         EXISTS (SELECT 1 FROM jobs j WHERE j.install_id=i.id AND j.kind='purge' AND j.status='running')))`,
-      )
-        .bind(id)
-        .first())
-    )
-      throw new Error("Workspace not deleting");
-    return tasks(this.env).purge(id);
+    return purgeWorkspace(this.env, id, tasks(this.env));
   }
   async cutSessions(id: string, expireFixture = false) {
-    if (!workspaceId(id)) throw new Error("Invalid workspace");
-    if (
-      expireFixture &&
-      (this.env.OA_ENV !== "staging" ||
-        this.env.AUTH_BROKER_ORIGIN !== `https://auth.${STAGING_APP}` ||
-        !(await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM staging_fixtures f
-        JOIN jobs j ON j.install_id=f.install_id
-        WHERE f.install_id=? AND f.environment='staging' AND f.topology='shared' AND f.operator_hold=0
-          AND f.expiry_started_at IS NOT NULL AND f.role_state IN ('disposable','retiring') AND f.migration_held=0
-          AND j.kind='delete' AND j.status='running' AND j.actor_kind='system'
-          AND j.actor_key='${FIXTURE_ACTOR}' AND j.signup_id IS f.signup_id AND ${ENABLED}`)
-          .bind(id)
-          .first()))
-    )
-      throw new Error("Invalid fixture close");
-    if (expireFixture) await tasks(this.env).cutSessions(id, true);
-    else await tasks(this.env).cutSessions(id);
+    await closeWorkspace(this.env, id, expireFixture, tasks(this.env));
   }
   async revokeAbandonedSelftestTokens(
     id: string,
@@ -1033,7 +1121,7 @@ export async function sharedMaintenance(
     .prepare(`UPDATE shared_workspaces SET maintenance_at=?1 WHERE install_id IN (
     SELECT w.install_id FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
     JOIN install_lifecycle l ON l.install_id=i.id
-    WHERE w.maintenance_at<=?2 AND i.topology='shared' AND i.state='active' AND l.serving_mode='serving'
+    WHERE w.maintenance_at<=?2 AND i.test_hooks=0 AND i.topology='shared' AND i.state='active' AND l.serving_mode='serving'
       AND l.suspended_at IS NULL AND l.deleted_at IS NULL
     ORDER BY w.maintenance_at,w.install_id LIMIT 8
   ) RETURNING install_id,daily_at`)

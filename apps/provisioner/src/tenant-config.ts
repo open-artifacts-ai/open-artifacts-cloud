@@ -19,6 +19,10 @@ export interface SharedEnv {
   HOSTS?: KVNamespace;
   BROKER_REGISTRY?: KVNamespace;
   DIRECTORY_REGISTRY?: KVNamespace;
+  REDLINE_CONTROL?: Pick<
+    NonNullable<SharedEnv["SHARED_CONTROL"]>,
+    "version" | "cutSessions" | "purge" | "run"
+  >;
   SHARED_CONTROL?: import("@oa/provision/shared").DoTransfer & {
     exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
     importSnapshot?(
@@ -35,6 +39,16 @@ export interface SharedEnv {
       input: RevokeSelftestTokensInput,
     ): Promise<RevokeSelftestTokensResult>;
   };
+}
+
+// All control calls must address the same Durable Object namespace as fetch.
+// A missing staging binding can never fall back to the ordinary App.
+export function controlFor(env: SharedEnv & { OA_ENV?: string }, run: boolean) {
+  const control = run
+    ? env.OA_ENV === "staging" && env.REDLINE_CONTROL
+    : env.SHARED_CONTROL;
+  if (!control) throw unavailable();
+  return control;
 }
 
 export interface SealedWorkspace {

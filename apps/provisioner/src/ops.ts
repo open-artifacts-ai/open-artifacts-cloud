@@ -38,7 +38,7 @@ import {
   transient,
 } from "./provisioner.js";
 import { markStep } from "./steps.js";
-import { type SharedEnv, workspace } from "./tenant-config.js";
+import { controlFor, type SharedEnv, workspace } from "./tenant-config.js";
 import { turnstilePair } from "./turnstile.js";
 
 export interface OpsEnv extends ProvisionerEnv, SharedEnv {
@@ -197,9 +197,11 @@ export async function callSystemJob(
   try {
     const invoke = async () => {
       if ((await installRow(ctx, installId))?.topology === "shared") {
-        if (!ctx.env.SHARED_CONTROL) throw new Error("Workspace unavailable");
         const { data } = await workspace(ctx.env, installId, "manage");
-        return ctx.env.SHARED_CONTROL.run(data.tenant, cron, ctx.io.now());
+        return controlFor(
+          ctx.env,
+          data.tenant.vars.REDLINE_ATTEMPT !== undefined,
+        ).run(data.tenant, cron, ctx.io.now());
       }
       const script = names(installId, deployEnv(ctx.env.OA_ENV)).script;
       return (
