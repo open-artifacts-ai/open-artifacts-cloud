@@ -310,6 +310,45 @@ describe("rehearsed staging", () => {
       0,
     );
   });
+  it("advances the R3 version once for each retained shared role and leases the same verified row", async () => {
+    for (const role of roles) {
+      const shared = role !== "rl-a" && role !== "rl-b";
+      await seed(role, shared ? "0.518.0" : target, 1, shared);
+    }
+    const served = () =>
+      rows(`SELECT st.version,i.row_version,f.verified_row_version
+      FROM install_status st JOIN installs i ON st.install_id=i.id
+      JOIN staging_fixtures f ON f.install_id=i.id WHERE f.topology='shared' ORDER BY f.role`);
+    const before = await served();
+    expect(before).toHaveLength(3);
+    expect(await tick()).toBe("ready");
+    expect(await served()).toEqual(
+      before.map((row) => ({
+        version: target,
+        row_version: Number(row.row_version) + 1,
+        verified_row_version: Number(row.row_version) + 1,
+      })),
+    );
+    const once = await served();
+    expect(await tick(now + 1)).toBe("ready");
+    expect(await served()).toEqual(once);
+    expect((await acquire(now + 2)).status).toBe("ready");
+    expect(await rows("SELECT id FROM jobs WHERE kind='upgrade'")).toEqual([]);
+  });
+  it("leaves the R3 version untouched when the registration changes during the probe", async () => {
+    const id = await seed("rl-busa", "0.518.0", 1, true);
+    const version = () =>
+      rows("SELECT version,row_version FROM installs WHERE id=?", id);
+    const before = await version();
+    const changed = vi.fn(async (app: string) => {
+      const result = await probe(app);
+      await loseRegistration("rl-busa");
+      return result;
+    });
+    await reconcileFixtures(env, now, { probe: changed });
+    expect(changed).toHaveBeenCalledOnce();
+    expect(await version()).toEqual(before);
+  });
   it("never substitutes the ordinary Worker or the requested target for the isolated version", async () => {
     await seed("rl-busa", target, 1, true);
     const ordinary = {

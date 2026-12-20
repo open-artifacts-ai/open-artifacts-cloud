@@ -13,6 +13,7 @@ import {
 } from "@oa/provisioning-contract";
 import type { z } from "zod";
 import {
+  isRetainedRole,
   type RunRole,
   runSlug,
   spec,
@@ -45,6 +46,7 @@ import {
   registerReplacement,
   replay,
   signedAttempt,
+  stagingRequest,
   writeOf,
 } from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
@@ -250,6 +252,14 @@ async function admitInstall(
       body.slug !== slugFor(replacement.role, replacement.generation) ||
       !body.testHooks ||
       body.version !== replacement.target ||
+      (replacement.shared &&
+        (!isRetainedRole(replacement.role) ||
+          env.REDLINE_SHARED_ROLES !== "1" ||
+          env.REDLINE_SHARED_RUNS !== "1" ||
+          !signedAttempt(a.principal) ||
+          !stagingRequest(a) ||
+          body.ownerEmail !== REDLINE_OWNER ||
+          body.sendWelcome === true)) ||
       replacement.generation < 2
     )
       throw new ApiError("forbidden");
@@ -311,6 +321,7 @@ async function admitInstall(
   // must never turn an existing signup into a different kind of install.
   const shared =
     !!runTarget ||
+    replacement?.shared === true ||
     ((env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
       !testHooks &&
       !body.version &&
@@ -322,7 +333,7 @@ async function admitInstall(
     throw new ApiError("invalid_state", "Dedicated hosting is disabled");
   if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
   const version =
-    shared && !runTarget
+    shared && !runTarget && !replacement
       ? null
       : await resolveRelease(
           env,

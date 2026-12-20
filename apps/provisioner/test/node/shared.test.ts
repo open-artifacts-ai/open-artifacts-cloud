@@ -1761,3 +1761,171 @@ it.each(["bus", "member", "late", "wrong attempt", "stale proof"] as const)(
     }
   },
 );
+
+it.each([
+  "normal",
+  "recovery",
+  "late hold",
+  "publish hold",
+  "publish error",
+  "replay",
+] as const)(
+  "limits isolated bus suspension to the signed generation (%s)",
+  async (scenario) => {
+    const role = "rl-busb";
+    const { w, env, jobId, installId, fast, redline, control, config } =
+      await registeredCreate(role);
+    await fast(jobId);
+    const host = (await config(installId)).APP_HOST;
+    const target = "0.504.0";
+    const now = w.clock.t;
+    const binding = {
+      installId,
+      slug: role,
+      generation: 1,
+      topology: "shared",
+    };
+    w.db
+      .prepare(
+        "INSERT OR IGNORE INTO platform_state (key,value,updated_at) VALUES (?,1,1)",
+      )
+      .run("platform_verified:" + target);
+    w.db
+      .prepare(
+        "INSERT INTO staging_fixture_sets(environment,target,published_target,revision,bindings,updated_at) VALUES ('staging',?,?,1,?,?)",
+      )
+      .run(target, target, JSON.stringify({ [role]: binding }), now);
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id='suite-815-3',expires_at=?,verified_version=? WHERE install_id=?",
+      )
+      .run(now + 60000, target, installId);
+    w.db
+      .prepare(
+        "INSERT INTO staging_fixture_leases(lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES ('suite-815-3',?,1,'815-3','nightly',?,?)",
+      )
+      .run(installId, now, now + 60000);
+    const transition = async (
+      kind: "suspend" | "resume",
+      requestId: string,
+      reason = "red-line hosted bus (#1954)",
+      ok = true,
+    ) => {
+      const id = seedJob(w, {
+        kind,
+        actor: "oidc",
+        actorKey: REDLINE_ACTOR,
+        installId,
+        signupId: jobId,
+        requestId,
+        args: kind === "suspend" ? { reason } : {},
+      });
+      await runManage(
+        w.ctx,
+        event(id),
+        stepRunner(w.clock, {
+          twice: scenario === "replay" && kind === "resume" && ok,
+        }).step,
+      ).catch((error) => {
+        if (ok) throw error;
+      });
+      expect(w.job(id)?.status).toBe(ok ? "done" : "failed");
+      return id;
+    };
+    await transition("suspend", "rl815-2-busb-suspend", undefined, false);
+    expect(redline.run).not.toHaveBeenCalled();
+    const paused = await transition("suspend", "rl815-3-busb-suspend");
+    expect(w.status(installId)).toMatchObject({
+      state: "suspended",
+      serving_mode: "paused",
+      suspend_reason: "red-line hosted bus (#1954)",
+    });
+    expect(await env.HOSTS.get(host)).toBe("paused:shared:" + installId);
+    expect(redline.run).toHaveBeenCalledWith(
+      expect.anything(),
+      "oa:close-sockets",
+      expect.any(Number),
+    );
+    await transition("resume", "rl815-2-busb-resume", undefined, false);
+    expect(redline.run).toHaveBeenCalledTimes(1);
+    if (scenario === "recovery") {
+      w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(paused);
+      w.db
+        .prepare(
+          "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
+        )
+        .run(now, installId);
+      await transition(
+        "resume",
+        "resume-" + "0".repeat(26) + "-815-4",
+        undefined,
+        false,
+      );
+      await transition(
+        "resume",
+        "resume-" + paused + "-815-4-7",
+        undefined,
+        false,
+      );
+      await transition("resume", "resume-" + paused + "-815-4");
+    } else if (scenario === "publish hold" || scenario === "publish error") {
+      const put = env.HOSTS.put.bind(env.HOSTS);
+      vi.spyOn(env.HOSTS, "put").mockImplementation(
+        async (key, value, opts) => {
+          await put(key, value, opts);
+          if (key === host && value === "shared:" + installId) {
+            if (scenario === "publish error")
+              throw new Error("failed after write");
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+              )
+              .run(installId);
+          }
+        },
+      );
+      await transition("resume", "rl815-3-busb-resume", undefined, false);
+      expect(w.status(installId)).toMatchObject({
+        state: "suspended",
+        serving_mode: "paused",
+      });
+      expect(await env.HOSTS.get(host)).toBe("paused:shared:" + installId);
+      expect(w.signin(installId)?.disabled).toBe(true);
+      return;
+    } else if (scenario === "late hold") {
+      redline.run.mockImplementationOnce(async () => {
+        w.db
+          .prepare(
+            "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+          )
+          .run(installId);
+      });
+      await transition("resume", "rl815-3-busb-resume", undefined, false);
+      expect(w.status(installId)).toMatchObject({
+        state: "suspended",
+        serving_mode: "paused",
+      });
+      expect(await env.HOSTS.get(host)).toBe("paused:shared:" + installId);
+      return;
+    } else await transition("resume", "rl815-3-busb-resume");
+    expect(redline.run).toHaveBeenCalledWith(
+      expect.anything(),
+      "oa:resume",
+      expect.any(Number),
+    );
+    expect(control.run).not.toHaveBeenCalled();
+    expect(
+      redline.run.mock.calls.filter((call) => call.at(1) === "oa:resume"),
+    ).toHaveLength(1);
+    expect(await env.HOSTS.get(host)).toBe("shared:" + installId);
+    expect(w.signin(installId)).toMatchObject({ installId });
+    expect(w.signin(installId)?.disabled).toBeUndefined();
+    expect(w.status(installId)).toMatchObject({
+      state: "active",
+      serving_mode: "serving",
+      suspended_at: null,
+      suspend_reason: null,
+    });
+    expect((await config(installId)).APP_HOST).toBe(host);
+  },
+);

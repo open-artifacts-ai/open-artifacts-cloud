@@ -383,10 +383,17 @@ async function prepareOne(
             .first();
     if (!proof) return null;
   }
-  const ok = await db
+  // R3 and the leased bus runner read installs.version. Ordinary shared
+  // maintenance excludes test hooks. Only advance a retained fixture after
+  // both the isolated version RPC and the exact tenant health probe agree.
+  const advance =
+    f.topology === "shared" &&
+    f.role_state === "retained" &&
+    f.version !== current;
+  const verify = db
     .prepare(`UPDATE staging_fixtures AS f SET verified_version=?2,
     progress_at=CASE WHEN verified_version IS NOT ?2 THEN ?1 ELSE progress_at END,
-    verified_at=?1, verified_row_version=?3,verified_predecessor_row=?7,updated_at=?1 WHERE install_id=?4
+    verified_at=?1, verified_row_version=?3+?8,verified_predecessor_row=?7,updated_at=?1 WHERE install_id=?4
       AND role_state=?5 AND operator_hold=0 AND repair IS NULL AND ${MAY_VERIFY}
       AND coalesce(verified_at,0)<=?1 AND ${ENABLED}
       AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE target=?2 AND revision=?6 AND ${VERIFIED})
@@ -402,9 +409,19 @@ async function prepareOne(
       f.role_state,
       set.revision,
       predecessorRow,
-    )
-    .first();
-  return ok ? b : null;
+      Number(advance),
+    );
+  if (!advance) return (await verify.first()) ? b : null;
+  // The verification CAS checks the exact row version and signed create.
+  // An intervening hold, active job or lost registration must skip both writes.
+  const changes = await db.batch([
+    verify,
+    db
+      .prepare(`UPDATE installs SET version=?1, row_version=row_version+1
+      WHERE id=?2 AND row_version=?3 AND topology='shared' AND test_hooks=1 AND changes()=1`)
+      .bind(current, f.install_id, f.row_version),
+  ]);
+  return changes.every((r) => r.meta.changes === 1) ? b : null;
 }
 
 export async function reconcileFixtures(
