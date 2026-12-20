@@ -1242,9 +1242,32 @@ describe("prodClean (spec 2026-10-26)", () => {
           "install_dirty",
         );
     });
+    it.each([7, 8])(
+      "accepts %i local classes during the shared App rollout",
+      async (count) => {
+        const w = sharedWorld();
+        w.appBindings = sharedBindings().filter(
+          (b) => count === 8 || b.name !== "ASSISTANT_AGENT",
+        );
+        expect(
+          w.appBindings.filter((b) => b.type === "durable_object_namespace"),
+        ).toHaveLength(count);
+        expect(await check(w)).toMatchObject({ level: "pass", installs: 2 });
+      },
+    );
+    it("refuses an unexpected class even in place of the optional assistant", async () => {
+      const w = sharedWorld();
+      w.appBindings = sharedBindings().map((b) =>
+        b.name === "ASSISTANT_AGENT" ? { ...b, name: "UNKNOWN" } : b,
+      );
+      expect(await failCode(check(w))).toBe("install_dirty");
+    });
     it.each([
+      ["ASSISTANT_AGENT", { script_name: "oa-p-other" }],
+      ["ASSISTANT_AGENT", { type: "plain_text" }],
       ["WORKSPACE_DB", { script_name: "oa-p-other" }],
       ["BUS_HUB", { class_name: "Other" }],
+      ["ASSISTANT_AGENT", { class_name: "Other" }],
       ["FILES", { bucket_name: "oa-s-shared-files" }],
       ["TENANT_CONFIG", { entrypoint: "TenantConfigService" }],
     ] as const)(

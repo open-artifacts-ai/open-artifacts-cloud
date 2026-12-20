@@ -4,6 +4,9 @@ const runtimeMock = vi.hoisted(() => ({
   purgeTenantRecall: undefined as ReturnType<typeof vi.fn> | undefined,
   reconcileTenantRecall: undefined as ReturnType<typeof vi.fn> | undefined,
   WorkspaceDbDO: class {},
+  AssistantAgent: class {
+    constructor(readonly ctx: unknown) {}
+  },
   BusHub: class {},
   DocRoom: class {},
   ArtifactRuntime: class {},
@@ -52,6 +55,7 @@ vi.mock("@oa/server/src/multitenant/index.ts", () => ({
     return runtimeMock.reconcileTenantRecall;
   },
   WorkspaceDbDO: runtimeMock.WorkspaceDbDO,
+  AssistantAgent: runtimeMock.AssistantAgent,
   BusHub: runtimeMock.BusHub,
   DocRoom: runtimeMock.DocRoom,
   ArtifactRuntime: runtimeMock.ArtifactRuntime,
@@ -61,9 +65,55 @@ vi.mock("@oa/server/src/multitenant/index.ts", () => ({
 }));
 
 // @ts-expect-error ESM Worker adapter has no ambient .d.ts
-import { DirectorySync, SharedTasks } from "../../shared/index.mjs";
+import * as shared from "../../shared/index.mjs";
+
+const { AssistantAgent, DirectorySync, SharedTasks } = shared;
 
 const INSTALL_ID = "i123456789ab";
+
+it("registers the tenant AssistantAgent and erases it during purge", async () => {
+  const name = `${INSTALL_ID}:assistant`;
+  const remember = vi.fn();
+  const { db, env } = makeEnv();
+  const objects = vi
+    .fn()
+    .mockResolvedValueOnce([["key", { binding: "ASSISTANT_AGENT", name }]])
+    .mockResolvedValue([]);
+  const storage = {
+    kv: {
+      get: (key: string) => (key === "workspace:name" ? name : undefined),
+      put: vi.fn(),
+    },
+    deleteAlarm: vi.fn(),
+    deleteAll: vi.fn(),
+  };
+  const ctx = {
+    storage,
+    id: { equals: (id: string) => id === name },
+    getWebSockets: () => [],
+    blockConcurrencyWhile: (run: () => Promise<void>) => run(),
+  };
+  const getByName = vi.fn();
+  const bindings = {
+    ...env,
+    WORKSPACE_DB: { getByName: () => ({ ...db, remember, objects }) },
+    ASSISTANT_AGENT: { getByName, idFromName: (id: string) => id },
+  };
+  const agent = new AssistantAgent(ctx, bindings);
+  expect(agent).toBeInstanceOf(runtimeMock.AssistantAgent);
+  expect(remember).toHaveBeenCalledExactlyOnceWith(
+    INSTALL_ID,
+    "ASSISTANT_AGENT",
+    name,
+  );
+  getByName.mockReturnValue(agent);
+  await expect(new SharedTasks({}, bindings).purge(INSTALL_ID)).resolves.toBe(
+    true,
+  );
+  expect(getByName).toHaveBeenCalledExactlyOnceWith(name);
+  expect(storage.deleteAlarm).toHaveBeenCalledOnce();
+  expect(storage.deleteAll).toHaveBeenCalledBefore(db.forget);
+});
 
 describe("shared directory drain", () => {
   it("stops only the physical tenant singleton before closing sockets", async () => {
