@@ -178,7 +178,7 @@ const NOW = Date.UTC(2026, 9, 24, 3, 17);
 
 /** The whole log vocabulary: install ids, fixed categories and counts. */
 const LOG_LINE =
-  /^(?:nightly failed (?:timeout|not_found|canceled|exception) i[a-z0-9]{11}|nightly skipped (?:state|deadline|capped|recheck|db_error) i[a-z0-9]{11}|nightly db_error i[a-z0-9]{11}|nightly leaked i[a-z0-9]{11}|nightly summary active=\d+ ok=\d+ failed=\d+ skipped=\d+ capped=\d+ db_errors=\d+ leaked=\d+|nightly invalid ids=\d+|nightly scale active=\d+ over 300|nightly aborted (?:env|exception)|email-quota skipped (?:no_token|config)|email-quota failed (?:http|graphql|timeout|shape)|email-quota (?:ok|warn) sent=\d+ limit=\d+ pct=\d+|directory-revoke (?:done|unsupported|db_error) i[a-z0-9]{11}|directory-revoke (?:retry|failed) i[a-z0-9]{11} (?:exception|exceededCpu|exceededMemory|canceled|unknown|throw|timeout)|directory-revoke invalid ids=\d+|directory-revoke aborted exception|owner-email purged count=\d+|owner-email failed db|provapi alert email_quota (?:opened|cleared|db_error)|provapi alert email_quota sent (?:open|remind|clear)|provapi alert email_quota send_failed [A-Za-z0-9_]+|provapi alert email_quota skipped no_destination)$/;
+  /^(?:nightly failed (?:timeout|not_found|canceled|exception) i[a-z0-9]{11}|nightly skipped (?:state|disabled|deadline|capped|recheck|db_error) i[a-z0-9]{11}|nightly db_error i[a-z0-9]{11}|nightly leaked i[a-z0-9]{11}|nightly summary active=\d+ ok=\d+ failed=\d+ skipped=\d+ capped=\d+ db_errors=\d+ leaked=\d+|nightly invalid ids=\d+|nightly scale active=\d+ over 300|nightly aborted (?:env|exception)|email-quota skipped (?:no_token|config)|email-quota failed (?:http|graphql|timeout|shape)|email-quota (?:ok|warn) sent=\d+ limit=\d+ pct=\d+|directory-revoke (?:done|disabled|unsupported|db_error) i[a-z0-9]{11}|directory-revoke (?:retry|failed) i[a-z0-9]{11} (?:exception|exceededCpu|exceededMemory|canceled|unknown|throw|timeout)|directory-revoke invalid ids=\d+|directory-revoke aborted exception|owner-email purged count=\d+|owner-email failed db|provapi alert email_quota (?:opened|cleared|db_error)|provapi alert email_quota sent (?:open|remind|clear)|provapi alert email_quota send_failed [A-Za-z0-9_]+|provapi alert email_quota skipped no_destination)$/;
 
 const DAY = 86_400_000;
 const GOLDEN = 0.3819660112501051;
@@ -1637,6 +1637,8 @@ describe("shared maintenance", () => {
         BillingGate: vi.fn(),
         LoginGate: vi.fn(),
       };
+      const dispatcher = env.DISPATCHER;
+      delete env.DISPATCHER;
       await sharedMaintenance(env, NOW, gates);
       expect(calls.filter((c) => c.cron === "oa:directory-sync")).toHaveLength(
         8,
@@ -1647,6 +1649,13 @@ describe("shared maintenance", () => {
         new Set(Array.from({ length: 10 }, (_, i) => idOf(i))),
       );
       expect(scripts).toEqual([]);
+      expect(await runNightly(env, NOW)).toMatchObject({
+        ok: [],
+        failed: [],
+        skipped: [idOf(12)],
+      });
+      expect(scripts).toEqual([]);
+      env.DISPATCHER = dispatcher;
       await runNightly(env, NOW);
       expect(scripts).toEqual([
         (target === "prod" ? "oa-p-" : "oa-s-") + idOf(12),
