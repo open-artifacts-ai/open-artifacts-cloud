@@ -125,7 +125,7 @@ import {
   NET_CODES,
   networkCode,
   noResponseCode,
-} from "../../../apps/dashboard/e2e/staging/net-codes.ts";
+} from "@oa/dashboard/e2e/staging/net-codes.ts";
 
 export { isNetworkError, NET_CODES, networkCode, noResponseCode };
 

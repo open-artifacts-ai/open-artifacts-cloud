@@ -21,7 +21,6 @@ export default defineConfig({
         find: /^cloudflare:workflows$/,
         replacement: shim("cloudflare-workflows.ts"),
       },
-      { find: /^agents$/, replacement: shim("agents.ts") },
       {
         find: /^@oa\/provision$/,
         replacement: fileURLToPath(
