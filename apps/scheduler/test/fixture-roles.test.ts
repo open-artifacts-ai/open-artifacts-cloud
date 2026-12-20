@@ -17,7 +17,11 @@ import {
   slugFor,
   spec,
 } from "../src/provapi/fixture-registry.js";
-import { nextHop, reconcileFixtures } from "../src/provapi/fixture-roles.js";
+import {
+  nextHop,
+  readLive,
+  reconcileFixtures,
+} from "../src/provapi/fixture-roles.js";
 import { finishSet, LEASE_MS, selectSet } from "../src/provapi/fixture-set.js";
 import {
   db,
@@ -323,25 +327,44 @@ describe("rehearsed staging", () => {
     await tick();
     expect(await rows("SELECT * FROM staging_fixtures")).toHaveLength(0);
   });
-  it("refuses a shared registration that loses its create identity during health readback", async () => {
+  // Change only a signup fact. An installs edit would bump row_version
+  // and exercise the pre-existing version guard instead of the signature.
+  const loseRegistration = async (slug: string) => {
+    const version = () =>
+      rows("SELECT row_version FROM installs WHERE slug=?", slug);
+    const before = await version();
+    await rows("UPDATE signups SET send_welcome=1 WHERE slug=?", slug);
+    expect(await version()).toEqual(before);
+  };
+  it("readLive rejects a shared row without a signed test signup", async () => {
     const id = await seed("rl-busa", target, 1, true);
-    await reconcileFixtures(env, now, {
-      probe: async (app) => {
-        const response = await probe(app);
-        await db
-          .prepare("UPDATE installs SET inputs_hash='changed' WHERE id=?")
-          .bind(id)
-          .run();
-        return response;
-      },
+    expect(await readLive(db, id, now)).toBeTruthy();
+    await loseRegistration("rl-busa");
+    expect(await readLive(db, id, now)).toBeNull();
+  });
+  it("refuses a shared registration that loses its create identity during health readback", async () => {
+    await seed("rl-busa", target, 1, true);
+    const changed = vi.fn(async (app: string) => {
+      const response = await probe(app);
+      await loseRegistration("rl-busa");
+      return response;
     });
+    await reconcileFixtures(env, now, { probe: changed });
+    expect(changed).toHaveBeenCalledOnce();
     expect(
-      (await rows("SELECT inputs_hash FROM installs WHERE id=?", id))[0]
-        .inputs_hash,
-    ).toBe("changed");
+      (await rows("SELECT send_welcome FROM signups WHERE slug='rl-busa'"))[0]
+        .send_welcome,
+    ).toBe(1);
     expect(
       (await rows("SELECT verified_at FROM staging_fixtures"))[0].verified_at,
     ).toBeNull();
+  });
+  it("cutover refuses a member that loses signed registration after verification", async () => {
+    for (const role of roles) await seed(role, target, 1, role === "rl-agents");
+    expect(await tick()).toBe("ready");
+    await loseRegistration("rl-agents");
+    expect((await selectSet(db, run, now, "cutover")).status).toBe("pending");
+    expect(await readSet(db)).toMatchObject({ revision: 0, bindings: "{}" });
   });
   it("publishes isolated bus and member roles and leases the bus pair without a dedicated upgrade", async () => {
     for (const role of roles)
@@ -367,9 +390,8 @@ describe("rehearsed staging", () => {
     for (const role of roles) await seed(role, target, 1, role === "rl-busa");
     expect(await tick()).toBe("ready");
     expect((await selectSet(db, run, now, "prepare")).status).toBe("ready");
-    await rows(
-      "UPDATE installs SET inputs_hash='changed' WHERE slug='rl-busa'",
-    );
+    await loseRegistration("rl-busa");
+    expect((await selectSet(db, run, now, "prepare")).status).toBe("pending");
     expect((await acquire()).status).toBe("pending");
     expect(await rows("SELECT * FROM staging_fixture_leases")).toHaveLength(0);
   });
