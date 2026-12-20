@@ -164,6 +164,14 @@ export class ProbeFail extends Error {
   override name = "ProbeFail";
 }
 
+function requireDone(j: Job, what: string, heldHint = ""): Job {
+  if (j.status === "done") return j;
+  const code = j.lastErrorCode ?? j.error?.code ?? "no code";
+  throw new ProbeFail(
+    `${what}: job ${j.status} (${code})${failText(j)}${code === "migration_held" ? heldHint : ""}`,
+  );
+}
+
 /** settledMode's timeout: the inventory never read `want`. */
 export class ModeNotSettled extends ProbeFail {
   override name = "ModeNotSettled";
@@ -460,12 +468,7 @@ export class Run {
     what: string,
     testUser?: "a" | "b" | "c",
   ): Promise<Job> {
-    const j = await this.waitJob(jobId, { testUser });
-    if (j.status !== "done")
-      throw new ProbeFail(
-        `${what}: job ${j.status} (${j.lastErrorCode ?? j.error?.code ?? "no code"})${failText(j)}`,
-      );
-    return j;
+    return requireDone(await this.waitJob(jobId, { testUser }), what);
   }
 
   /** Polls `check` until it returns true, within `ms`. */
@@ -2292,8 +2295,8 @@ export const PROBES: readonly Probe[] = [
       if (!p) return na("no older installable release, so no upgrade to kill");
       const a = run.accepted(
         await run.v1(`/installs/${p.id}/upgrade`, {
-          // nonAdditive as the bring-up: a release with a migration is crossed,
-          // so the first attempt's restore point (#1931) is in play.
+          // This disposable migration probe exercises the first attempt's
+          // restore point (#1931). Retained fixture bring-up must never opt in.
           body: {
             requestId: killUpgradeRid(run),
             version: run.c.version,
@@ -3423,7 +3426,11 @@ export async function bringUpgrade(
       }),
       `R5 ${slug}`,
     );
-    await run.done(a.job.id, `R5 ${slug}`);
+    requireDone(
+      await run.waitJob(a.job.id),
+      `R5 ${slug}`,
+      " Observation mode stopped before R26. Preserve the hold and verify a successor on a distinct host (docs/ops/hosted.md#retained-staging-fixtures).",
+    );
     if ((await detail()).version !== run.c.version)
       throw new ProbeFail(`${slug}: upgrade readback failed`);
   }
