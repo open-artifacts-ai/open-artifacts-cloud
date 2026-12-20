@@ -300,6 +300,13 @@ export function collect(
     }
     return out;
   }
+  // Parallel jobs can arrive in either order, even across pages. Keep
+  // release signatures and version evidence stable without sorting steps
+  // inside a job or dropping two failures with the same name.
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  out.failedJobs.sort(
+    (a, b) => compare(a.name, b.name) || compare(a.failedStep, b.failedStep),
+  );
   try {
     const list = json<{
       artifacts?: { id: number; name: string; expired?: boolean }[];
@@ -307,11 +314,11 @@ export function collect(
     if (!Array.isArray(list.artifacts))
       throw new Error("release-watch: unreadable artifact list");
     const texts: string[] = [];
-    for (const j of failed) {
+    for (const j of out.failedJobs) {
       const a = list.artifacts.find(
-        (x) => x.name === `worker-versions-${String(j.name)}` && !x.expired,
+        (x) => x.name === `worker-versions-${j.name}` && !x.expired,
       );
-      if (a) texts.push(`${String(j.name)}:\n${readArtifact(a.id).trim()}`);
+      if (a) texts.push(`${j.name}:\n${readArtifact(a.id).trim()}`);
     }
     if (texts.length) out.versions = texts.join("\n");
   } catch {

@@ -593,6 +593,48 @@ describe("collect", () => {
     return decide({ ...out, attempt: 1 });
   };
 
+  it("keeps the same evidence when parallel failures arrive in reverse order (#1027, #1033)", () => {
+    const failed = { status: "completed", conclusion: "failure" };
+    const job = (name: string, step: string) => ({
+      ...failed,
+      name,
+      steps: [{ ...failed, name: step }],
+    });
+    const upgrade = job("redline / redline", "Upgrade rl-a");
+    const handoff = job("redline / t19", "Wait for rl-a's sealed hook key");
+    const page = (...jobs: ReturnType<typeof job>[]) =>
+      JSON.stringify({ jobs });
+    const first = page(upgrade, handoff);
+    const reversed = [page(handoff), page(upgrade)].join("\n");
+    expect(verdict(reversed)).toEqual(verdict(first));
+    expect(verdict(reversed).action).toBe("rerun");
+    const changed = job(upgrade.name, "Install dependencies");
+    const read = (body: string) =>
+      collect(input, jobsExec(body), () => "x").failedJobs;
+    const artifacts = [handoff, upgrade].map((j, id) => ({
+      name: `worker-versions-${j.name}`,
+      id: id + 1,
+    }));
+    const versions = collect(
+      input,
+      (cmd, args) =>
+        args.join(" ").includes("/artifacts")
+          ? { code: 0, stdout: JSON.stringify({ artifacts }), stderr: "" }
+          : jobsExec(reversed)(cmd, args),
+      (id) => `from ${id}`,
+    );
+    expect(versions.versions).toBe(
+      "redline / redline:\nfrom 2\nredline / t19:\nfrom 1",
+    );
+    expect(read(reversed)).toEqual(read(first));
+    expect(read(page(changed, handoff))).not.toEqual(read(first));
+    // Repeated job names must retain every failure and sort by step.
+    expect(read(page(upgrade, changed))).toEqual([
+      { name: upgrade.name, failedStep: "Install dependencies" },
+      { name: upgrade.name, failedStep: "Upgrade rl-a" },
+    ]);
+  });
+
   it("does not rerun for a job completed with a null conclusion", () => {
     const body = JSON.stringify({
       jobs: [{ name: "staging", status: "completed", conclusion: null }],
