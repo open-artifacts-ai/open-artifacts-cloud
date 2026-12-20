@@ -9,6 +9,7 @@ import {
 import {
   disposableName,
   FIXTURE_OWNER,
+  INTERACTIVE_CLEANUP,
   interactiveAccess,
   REDLINE_ACTOR,
   REDLINE_OWNER,
@@ -521,6 +522,28 @@ export async function sharedRunWrite(
     return {
       signupId: row.signup_id,
       check: guard(a.env, sql + " AND f.signup_id=?5", ...args, row.signup_id),
+    };
+  }
+  if (
+    p.kind === "oidc" &&
+    p.oidcWorkflow === "test-install" &&
+    stagingRequest(a) &&
+    parseTestInstallActorKey(p.actorKey) &&
+    (route === "R9" || route === "R11")
+  ) {
+    const args = [id, slug, p.actorKey];
+    const row = await a.env.PLATFORM_DB.prepare(INTERACTIVE_CLEANUP)
+      .bind(...args)
+      .first<{ signup_id: string }>();
+    if (!row) throw new ApiError("forbidden");
+    return {
+      signupId: row.signup_id,
+      check: guard(
+        a.env,
+        INTERACTIVE_CLEANUP + " AND f.signup_id=?4",
+        ...args,
+        row.signup_id,
+      ),
     };
   }
   const attempt = signedAttempt(a.principal);

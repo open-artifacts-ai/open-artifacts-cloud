@@ -50,6 +50,7 @@ import {
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
 import {
+  interactiveCleanupJob,
   interactiveCredential,
   REDLINE_ACTOR,
 } from "../../scheduler/src/provapi/fixture-expiry.js";
@@ -154,6 +155,7 @@ export type ManageJob = {
   expiry?: { graceMs: number; failedCreate: boolean };
   shared?: true;
   retainedShared?: true;
+  interactiveCleanup?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   jobId: string;
@@ -347,6 +349,19 @@ async function operate(
   ) => jobStep(ctx, step, jobId, name, config, fn);
   if (kind === "cleanup") return cleanup(ctx, jobId, step);
   const job = await s("recheck", undefined, () => recheck(ctx, jobId));
+  const checkOwner = async () => {
+    if (
+      ctx.env.OA_ENV !== "staging" ||
+      !(await interactiveCleanupJob(
+        ctx.env.PLATFORM_DB,
+        job.installId,
+        job.kind,
+        jobId,
+        ctx.io.now(),
+      ))
+    )
+      throw refused("interactive fixture changed");
+  };
   const claimExpiry = async (lease?: string, verified?: boolean) => {
     await checkExpiry(ctx, jobId, job.installId, job.kind, { lease, verified });
   };
@@ -460,7 +475,13 @@ async function operate(
           await checkExpiry(ctx, jobId, job.installId, job.kind);
         if (job.shared) {
           if (job.expiry) await claimExpiry();
-          await setSharedMode(ctx, job.installId, "closed", !!job.expiry);
+          if (job.interactiveCleanup) await checkOwner();
+          await setSharedMode(
+            ctx,
+            job.installId,
+            "closed",
+            !!job.expiry || !!job.interactiveCleanup,
+          );
         } else
           await (await p(job)).pause(job.installId, "closed", {
             kind: "delete",
@@ -469,7 +490,7 @@ async function operate(
           const close = await closeInstallSocketsCounted(ctx, job.installId);
           if (close.outcome !== "ok") throw new Error("install close failed");
         }
-        if (job.expiry)
+        if (job.expiry || job.interactiveCleanup)
           await ctx.env.PLATFORM_DB.prepare(
             "UPDATE jobs SET sealed=NULL WHERE install_id=? AND kind='redline_creds' AND sealed IS NOT NULL",
           )
@@ -539,7 +560,9 @@ async function operate(
                     job.skipDirectoryRevoke,
                     job.expiry
                       ? (verified) => claimExpiry(undefined, verified)
-                      : undefined,
+                      : job.interactiveCleanup
+                        ? checkOwner
+                        : undefined,
                   )
                 : purgeRetainedShared(ctx, job.installId),
             page === 0 ? "unroute" : "teardown",
@@ -621,6 +644,7 @@ async function operate(
             throw refused("fixture allocation changed");
           return { changed: 1 };
         }
+        if (job.interactiveCleanup) await checkOwner();
         const r = await record(
           ctx,
           "UPDATE install_lifecycle SET deleted_at = COALESCE(deleted_at, ?2), purge_at = COALESCE(purge_at, ?2), discarded_at = COALESCE(discarded_at, ?2), serving_mode = 'unmapped', updated_at = ?2 WHERE install_id = ?1",
@@ -778,8 +802,35 @@ async function operate(
       job.kind === "update" ? "mode_live" : "health",
     );
   await s("done", undefined, async () => {
+    if (job.interactiveCleanup && job.kind !== "delete") {
+      const now = ctx.io.now();
+      const db = ctx.env.PLATFORM_DB;
+      // The TTL trigger only settles scheduler-claimed expiry jobs. An
+      // owner cleanup records its own receipt after the final route check.
+      await db.batch([
+        db
+          .prepare(`UPDATE install_lifecycle SET deleted_at=coalesce(deleted_at,?2),
+          purge_at=coalesce(purge_at,?2) WHERE install_id=?1 AND serving_mode='unmapped'
+          AND EXISTS(SELECT 1 FROM installs WHERE id=?1 AND state='deleted')`)
+          .bind(job.installId, now),
+        db
+          .prepare(`UPDATE staging_fixtures SET role_state='retired',expiry_cleanup_job=?2,
+          expiry_verified_at=?3,updated_at=?3 WHERE install_id=?1 AND signup_id=?4
+          AND role_state='disposable' AND purpose='interactive' AND topology='shared'
+          AND expiry_started_at IS NULL AND operator_hold=0 AND migration_held=0
+          AND EXISTS (SELECT 1 FROM install_status WHERE install_id=?1 AND active_job_id=?2
+            AND signup_id=?4 AND state='deleted' AND serving_mode='unmapped' AND deleted_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM hosts WHERE install_id=?1)
+          AND NOT EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?1)`)
+          .bind(job.installId, jobId, now, job.signupId),
+        db
+          .prepare(`DELETE FROM signup_secret WHERE signup_id=(SELECT signup_id FROM staging_fixtures
+          WHERE install_id=?1 AND expiry_cleanup_job=?2 AND expiry_verified_at IS NOT NULL)`)
+          .bind(job.installId, jobId),
+      ]);
+    }
     if (
-      job.expiry &&
+      (job.expiry || job.interactiveCleanup) &&
       job.kind !== "delete" &&
       !(await verifiedExpiry(ctx, job))
     )
@@ -1187,9 +1238,40 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid selftest revoke principal");
   } else if (!expiry) await checkKind(ctx, job, kind, st);
+  const interactiveCleanup =
+    !expiry &&
+    (!row || row.topology === "shared") &&
+    env === "staging" &&
+    st.test_hooks === 1 &&
+    ["delete", "purge", "discard"].includes(kind) &&
+    !!job.signup_id &&
+    job.signup_id === st.signup_id &&
+    (await interactiveCleanupJob(
+      ctx.env.PLATFORM_DB,
+      job.install_id,
+      kind,
+      jobId,
+      ctx.io.now(),
+    ));
+  if (
+    !row &&
+    kind === "discard" &&
+    !expiry &&
+    !interactiveCleanup &&
+    st.signup_id &&
+    (await ctx.env.PLATFORM_DB.prepare(
+      "SELECT 1 FROM signups WHERE signup_id=? AND topology='shared' AND test_hooks=1",
+    )
+      .bind(st.signup_id)
+      .first())
+  )
+    throw refused("invalid interactive cleanup");
   if (
     row?.topology === "shared" &&
-    ((row.test_hooks === 1 && !expiry && kind !== "redline_creds") ||
+    ((row.test_hooks === 1 &&
+      !expiry &&
+      !interactiveCleanup &&
+      kind !== "redline_creds") ||
       ["upgrade", "rollback", "release_lease"].includes(kind) ||
       (kind === "redline_creds" &&
         (env !== "staging" ||
@@ -1207,6 +1289,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     throw refused("shared installs use the App release");
   const out: ManageJob = {
     ...(expiry ? { expiry } : {}),
+    ...(interactiveCleanup ? { interactiveCleanup: true } : {}),
     ...(row?.topology === "shared" ? { shared: true } : {}),
     jobId,
     kind,
