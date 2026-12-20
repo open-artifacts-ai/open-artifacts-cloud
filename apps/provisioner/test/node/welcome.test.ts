@@ -18,7 +18,7 @@ describe("welcomeEmail", () => {
     const m = welcomeEmail({ ...base, trialEndsAt: Date.UTC(2026, 11, 9, 23) });
     for (const part of [m.text, m.html.replace(/&#39;/g, "'")])
       expect(part).toContain(
-        "You're on Solo: free until Dec 9, then $10 a year or $1 a month.",
+        "You're on Solo: free until Dec 9, then $50 a year or $5 a month.",
       );
   });
 
@@ -39,7 +39,7 @@ describe("welcomeEmail", () => {
         expect(part).toContain(
           "You're in the private beta: free, no card needed. We'll email you before paid plans start.",
         );
-        expect(part).not.toMatch(/Solo|30 days|\$10|free until/);
+        expect(part).not.toMatch(/Solo|30 days|\$50|free until/);
       }
     }
   });
@@ -162,7 +162,7 @@ describe("welcomeEmail", () => {
       trialEndsAt: Date.UTC(2026, 11, 9),
     });
     for (const part of [m.text, m.html])
-      expect(part).not.toMatch(/Google|Solo|\$1|\$12|free|trial|you created/i);
+      expect(part).not.toMatch(/Google|Solo|\$5|\$50|free|trial|you created/i);
     expect(m.text).toContain("Sign in with the account you signed up with");
     expect(m.text).toContain("Open acme.open-artifacts.app");
     expect(m.text).toContain("/llms.txt");

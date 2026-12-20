@@ -299,8 +299,8 @@ describe("ProvisionInstall: create", () => {
     });
     expect((await run(w, a.jobId)).error).toBeNull();
     const m = w.mail[0];
-    expect(m?.text).not.toMatch(/Google|Solo|\$1|you created/);
-    expect(m?.html).not.toMatch(/Google|Solo|\$1|you created/);
+    expect(m?.text).not.toMatch(/Google|Solo|\$5|\$50|you created/);
+    expect(m?.html).not.toMatch(/Google|Solo|\$5|\$50|you created/);
     const s = seedCreate(w, {
       slug: "ssowel",
       source: "self-serve",

@@ -1,5 +1,5 @@
 # M2 exit test, step 8 (staging only): proves a self-serve install's 30-day Solo
-# trial ends and the $1 Solo charge is paid, with a Stripe test clock.
+# trial ends and the $5 Solo charge is paid, with a Stripe test clock.
 # The install must be listed in apps/billing's STAGING_TEST_CLOCK_INSTALLS (so
 # its Stripe customer was made on a clock) and have started its Solo trial.
 #   advance: attach pm_card_visa, advance the clock to trial_end + 1h, wait for
