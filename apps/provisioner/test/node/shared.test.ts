@@ -750,6 +750,7 @@ it("isolates overlapping fixture attempts and refuses stale leases on warm confi
 async function isolated() {
   const local = await setup();
   const redline = {
+    compensateMint: vi.fn(async () => true),
     version: vi.fn(async () => "0.504.0"),
     run: vi.fn(async () => {}),
     purge: vi.fn(async () => true),
@@ -883,7 +884,10 @@ it.each([
 });
 
 it("rotates only the sealed run, verifies a fresh hook, seals one PAT and revokes it on finish", async () => {
-  const { env, w, create, fast, config } = await isolated();
+  const { env, w, create, fast, config, redline, request } = await isolated();
+  w.clock.t = Date.now();
+  const { RedlineWakeConfig } = await import("../../src/tenant-config.js");
+  const wake = new RedlineWakeConfig({} as ExecutionContext, env);
   const { openSealed } = await import("../../src/seal.js");
   const s = create("815-3");
   await fast(s.jobId);
@@ -898,7 +902,11 @@ it("rotates only the sealed run, verifies a fresh hook, seals one PAT and revoke
     }: {
       TENANT: { installId: string; vars: Record<string, string> };
     }) => {
-      const current = await config(TENANT.installId);
+      const currentTenant = await (
+        await wake.fetch(request(TENANT.installId))
+      ).json<{ serving: boolean; vars: Record<string, string> }>();
+      if (!currentTenant.serving) throw new Error("red-line identity changed");
+      const current = currentTenant.vars;
       expect(current.TEST_HOOK_KEY).toBe(TENANT.vars.TEST_HOOK_KEY);
       return {
         fetch: async (req: Request) => {
@@ -962,7 +970,7 @@ it("rotates only the sealed run, verifies a fresh hook, seals one PAT and revoke
     const runner = stepRunner(w.clock);
     await runManage(w.ctx, event(id), runner.step);
     expect(w.job(id)?.status).toBe("done");
-    return { sealed: w.job(id)?.sealed, log: runner.log };
+    return { id, sealed: w.job(id)?.sealed, log: runner.log };
   };
   const minted = await manage({ recipientKey });
   const key = (await config(s.installId)).TEST_HOOK_KEY;
@@ -981,40 +989,81 @@ it("rotates only the sealed run, verifies a fresh hook, seals one PAT and revoke
   releaseBeforeSeal = true;
   const late = await manage({ recipientKey });
   expect(late.sealed).toBeNull();
-  expect(removed).toHaveLength(2);
+  expect(removed).toHaveLength(1);
+  expect(redline.compensateMint).toHaveBeenCalledExactlyOnceWith(
+    s.installId,
+    late.id,
+  );
   expect(forTenant).toHaveBeenCalledTimes(calls.length);
   expect(w.fake.writes()).toHaveLength(0);
 });
 
-it.each(["released", "expired", "foreign", "login", "actor", "binding"])(
-  "R26 never rotates or contacts a %s shared run",
-  async (bad) => {
-    const { env, w, create, fast, config } = await isolated();
-    const s = create("815-4");
-    await fast(s.jobId);
-    const key = (await config(s.installId)).TEST_HOOK_KEY;
-    const forTenant = vi.fn();
-    if (bad !== "binding") env.REDLINE_APP = { forTenant };
-    if (bad === "expired")
-      w.db.prepare("UPDATE staging_fixtures SET expires_at=1").run();
-    if (bad === "released")
-      w.db
-        .prepare("UPDATE staging_fixtures SET lease_id='released-'||signup_id")
-        .run();
-    if (bad === "login")
-      w.db.prepare("UPDATE shared_workspaces SET login_change='{}'").run();
-    const id = seedJob(w, {
-      kind: "redline_creds",
-      installId: s.installId,
-      signupId: bad === "foreign" ? null : s.signupId,
-      actor: "oidc",
-      actorKey: bad === "actor" ? "oidc:99" : REDLINE_ACTOR,
-      args: { revoke: true },
+it("rejects ordinary management of shared runs even for a queued admin job", async () => {
+  const { w, create, fast } = await isolated();
+  const s = create("815-5");
+  await fast(s.jobId);
+  const id = seedJob(w, {
+    kind: "suspend",
+    installId: s.installId,
+    actor: "admin",
+    args: {},
+  });
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(w.job(id)?.status).toBe("failed");
+  expect(w.status(s.installId)?.state).toBe("active");
+});
+
+it.each([
+  "released",
+  "expired",
+  "foreign",
+  "login",
+  "actor",
+  "binding",
+  "malformed",
+  "control",
+])("R26 never rotates or contacts a %s shared run", async (bad) => {
+  const { env, w, create, fast, config } = await isolated();
+  const s = create("815-4");
+  await fast(s.jobId);
+  if (bad === "control") delete env.REDLINE_CONTROL;
+  if (bad === "malformed") {
+    const { seal } = await import("../../src/tenant-config.js");
+    const { data } = await workspace(env, s.installId, "serve");
+    const sealed = await seal(env, {
+      ...data,
+      tenant: {
+        ...data.tenant,
+        vars: { ...data.tenant.vars, REDLINE_ATTEMPT: "!" },
+      },
     });
-    await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
-    expect(w.job(id)?.status).toBe("failed");
-    expect((await config(s.installId)).TEST_HOOK_KEY).toBe(key);
-    expect(forTenant).not.toHaveBeenCalled();
-    expect(w.fake.writes()).toHaveLength(0);
-  },
-);
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(sealed, s.installId);
+  }
+  const key = (await config(s.installId)).TEST_HOOK_KEY;
+  const forTenant = vi.fn();
+  if (bad !== "binding") env.REDLINE_APP = { forTenant };
+  if (bad === "expired")
+    w.db.prepare("UPDATE staging_fixtures SET expires_at=1").run();
+  if (bad === "released")
+    w.db
+      .prepare("UPDATE staging_fixtures SET lease_id='released-'||signup_id")
+      .run();
+  if (bad === "login")
+    w.db.prepare("UPDATE shared_workspaces SET login_change='{}'").run();
+  const id = seedJob(w, {
+    kind: "redline_creds",
+    installId: s.installId,
+    signupId: bad === "foreign" ? null : s.signupId,
+    actor: "oidc",
+    actorKey: bad === "actor" ? "oidc:99" : REDLINE_ACTOR,
+    args: { revoke: true },
+  });
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(w.job(id)?.status).toBe("failed");
+  if (bad === "malformed") expect(w.job(id)?.error_code).toBe("invalid_state");
+  expect((await config(s.installId)).TEST_HOOK_KEY).toBe(key);
+  expect(forTenant).not.toHaveBeenCalled();
+  expect(w.fake.writes()).toHaveLength(0);
+});

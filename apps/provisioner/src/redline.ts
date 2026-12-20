@@ -233,10 +233,17 @@ async function rotateShared(
   const v = data.tenant.vars;
   const role = v.REDLINE_ROLE as RunRole;
   const attempt = v.REDLINE_ATTEMPT;
+  let slug: string;
+  try {
+    slug = runSlug(role, attempt ?? "");
+  } catch {
+    throw refused("wrong shared fixture identity");
+  }
   if (
     !gateway ||
+    !ctx.env.REDLINE_CONTROL ||
     !attempt ||
-    install.slug !== runSlug(role, attempt) ||
+    install.slug !== slug ||
     v.APP_HOST !== install.app_host ||
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
     v.TEST_DOMAIN !== spec(role).testDomain ||
@@ -554,6 +561,27 @@ async function rotateMintSeal(
   const { recipientKey } = args;
   const s = await openSession(ctx, jobId, job);
 
+  // A lease can close at any point in mint, including after a successful
+  // POST but before the verification request reaches the gateway.
+  try {
+    return await mintAndSeal(ctx, jobId, job, s, recipientKey);
+  } catch (error) {
+    if (
+      job.shared &&
+      (await ctx.env.REDLINE_CONTROL?.compensateMint(s.installId, jobId))
+    )
+      return { sealed: false };
+    throw error;
+  }
+}
+
+async function mintAndSeal(
+  ctx: CreateCtx,
+  jobId: string,
+  job: ManageJob,
+  s: Session,
+  recipientKey: string,
+) {
   // mint: one PAT, then every other live redline-* PAT of this install.
   await markStep(ctx, jobId, "mint");
   const m = await call(
@@ -595,6 +623,11 @@ async function rotateMintSeal(
     )
   )
     return { sealed: true };
+  if (
+    job.shared &&
+    (await ctx.env.REDLINE_CONTROL?.compensateMint(s.installId, jobId))
+  )
+    return { sealed: false };
   // The job closed under us (an R25 cancel, the sweep): no one can read the
   // PAT, so it is revoked here, before the step ends, never left live.
   await call(

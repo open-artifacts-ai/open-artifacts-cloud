@@ -450,6 +450,40 @@ it("R26 requires the signed attempt even on replay and refuses released runs", a
   ).toEqual({ signup_id: signup });
   expect((await issue("1")).code).toBe("forbidden");
   expect((await issue("2")).status).toBe(202);
+  const jobId = accepted.body.job.id;
+  const deliver = async (fixtureAttempt: string) =>
+    (
+      await call(
+        e,
+        { ...p, fixtureAttempt },
+        "R15",
+        { params: { jobId } },
+        surface,
+      )
+    ).body.sealed;
+  const seal = () =>
+    db.prepare("UPDATE jobs SET sealed='blob' WHERE id=?").bind(jobId).run();
+  const stored = () =>
+    db
+      .prepare("SELECT sealed FROM jobs WHERE id=?")
+      .bind(jobId)
+      .first("sealed");
+  await seal();
+  expect(await deliver("1")).toBeFalsy();
+  expect(await stored()).toBe("blob");
+  expect(await deliver("2")).toBe("blob");
+  expect(await stored()).toBeNull();
+  await seal();
+  await db
+    .prepare("UPDATE staging_fixtures SET expires_at=1 WHERE install_id=?")
+    .bind(id)
+    .run();
+  expect(await deliver("2")).toBeFalsy();
+  expect(await stored()).toBe("blob");
+  await db
+    .prepare("UPDATE staging_fixtures SET expires_at=? WHERE install_id=?")
+    .bind(Date.now() + 60000, id)
+    .run();
   await db
     .prepare(
       "UPDATE staging_fixtures SET lease_id='released-'||signup_id WHERE install_id=?",
@@ -457,6 +491,8 @@ it("R26 requires the signed attempt even on replay and refuses released runs", a
     .bind(id)
     .run();
   expect((await issue("2")).code).toBe("forbidden");
+  expect(await deliver("2")).toBeFalsy();
+  expect(await stored()).toBe("blob");
   expect(e.manageInstall.created).toHaveLength(1);
 });
 

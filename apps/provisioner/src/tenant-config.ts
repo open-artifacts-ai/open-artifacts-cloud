@@ -27,7 +27,7 @@ export interface SharedEnv {
   REDLINE_CONTROL?: Pick<
     NonNullable<SharedEnv["SHARED_CONTROL"]>,
     "version" | "cutSessions" | "purge" | "run"
-  >;
+  > & { compensateMint(id: string, jobId: string): Promise<boolean> };
   SHARED_CONTROL?: import("@oa/provision/shared").DoTransfer & {
     exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
     importSnapshot?(
