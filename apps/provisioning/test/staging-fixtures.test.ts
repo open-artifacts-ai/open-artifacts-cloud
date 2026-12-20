@@ -769,6 +769,7 @@ async function verifiedRole(
     ...(predecessor
       ? {
           replaces_id: predecessor,
+          prepared_for: target,
           verified_predecessor_row: await db
             .prepare("SELECT row_version FROM installs WHERE id=?")
             .bind(predecessor)
@@ -1495,3 +1496,70 @@ it.each(["resume", "cleanup", "recovery"])(
     }
   },
 );
+
+it("only internal signed repairs can request a revoke-only proof for a shared successor", async () => {
+  const { e, a } = await seed();
+  await mark(REHEARSED);
+  const role = "rl-busa";
+  const prev = await verifiedRole(role);
+  const fresh = await verifiedRole(role, prev.installId, true);
+  const id = fresh.installId;
+  const p = { ...principal, actorKey: "oidc:1444667242", fixtureAttempt: "3" };
+  const surface = {
+    kind: "http" as const,
+    client: {
+      ip: "192.0.2.1",
+      host: "api." + STAGING_APP,
+      origin: "https://api." + STAGING_APP,
+    },
+  };
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET repair='replace',migration_held=1 WHERE install_id=?",
+    )
+    .bind(prev.installId)
+    .run();
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_version=NULL,verified_at=NULL WHERE install_id=?",
+    )
+    .bind(id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE installs SET topology='shared',owner_email=?,rl_ns=-8,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+    )
+    .bind(REDLINE_OWNER, id, id)
+    .run();
+  await insert("shared_workspaces", { install_id: id, sealed: "test" });
+  const requestId = "fixture-proof-" + id + "-2-1_42_0";
+  const direct = () =>
+    call(
+      e,
+      p,
+      "R26",
+      { params: { id }, body: { requestId, revoke: true } },
+      surface,
+    );
+  expect((await direct()).code).toBe("forbidden");
+  const proof = async () => {
+    await fixtureRoute({ ...a, principal: p, surface }, body);
+    return (
+      await db
+        .prepare(
+          "SELECT signup_id,request_id,json_extract(args,'$.revoke') AS revoked FROM jobs WHERE install_id=? AND kind='redline_creds'",
+        )
+        .bind(id)
+        .all()
+    ).results;
+  };
+  const signup = await db
+    .prepare("SELECT signup_id FROM staging_fixtures WHERE install_id=?")
+    .bind(id)
+    .first("signup_id");
+  expect(await proof()).toEqual([
+    { signup_id: signup, request_id: requestId, revoked: 1 },
+  ]);
+  expect((await direct()).code).toBe("forbidden");
+  expect(await proof()).toHaveLength(1);
+});

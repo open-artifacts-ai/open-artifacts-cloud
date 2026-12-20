@@ -55,3 +55,33 @@ export const retainedCredential = (now: string, attempt?: string) =>
 export const ADVANCE_RETAINED_VERSION = `UPDATE staging_fixtures
   SET verified_row_version=?1+1 WHERE install_id=?2 AND verified_row_version=?1
   AND topology='shared' AND role_state='retained' AND changes()=1`;
+
+// Before publication, only the maintenance path can exercise a successor.
+// The proof rotates the hook and verifies an admin session without minting
+// credentials. Recheck both generations, the release and the absence of a
+// published binding or live lease at acceptance and at key rotation.
+export const replacementAccess = (
+  now: string,
+  request: string,
+) => `${REGISTERED_SHARED}
+  AND (f.purpose='redline' AND f.role_state='preparing' AND f.generation>1 AND f.repair IS NULL)
+  AND (f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL)
+  AND (i.state='active' AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL)
+  AND (i.version=f.prepared_for AND ${request}='fixture-proof-'||i.id||'-'||f.generation||'-'||replace(f.prepared_for,'.','_'))
+  AND ${ENABLED} AND EXISTS (SELECT 1 FROM shared_workspaces w WHERE w.install_id=i.id AND w.login_change IS NULL)
+  AND EXISTS (SELECT 1 FROM staging_fixtures prev
+    WHERE (prev.install_id=f.replaces_id AND prev.role=f.role AND prev.generation<f.generation)
+    AND (prev.role_state='retained' AND prev.repair='replace' AND prev.environment='staging')
+    AND (prev.operator_hold=0 AND prev.expiry_started_at IS NULL))
+  AND NOT EXISTS (SELECT 1 FROM staging_fixture_leases g WHERE g.install_id=i.id
+    AND g.released_at IS NULL AND g.expires_at>${now})
+  AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE environment='staging' AND target=f.prepared_for AND ${VERIFIED}
+    AND NOT EXISTS (SELECT 1 FROM json_each(bindings) WHERE json_extract(value,'$.installId')=i.id))`;
+
+export const replacementJob = (
+  now: string,
+) => `${replacementAccess(now, "jobs.request_id")}
+  AND (jobs.install_id=i.id AND jobs.signup_id=f.signup_id AND jobs.workflow='manage_install')
+  AND (jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND jobs.actor_key=f.created_by)
+  AND (json_type(jobs.args,'$.revoke')='true' AND json_type(jobs.args,'$.hookKeyOnly') IS NULL
+    AND json_type(jobs.args,'$.recipientKey') IS NULL)`;

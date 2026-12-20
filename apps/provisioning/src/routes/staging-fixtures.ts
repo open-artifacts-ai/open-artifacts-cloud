@@ -308,12 +308,15 @@ async function repairs(a: Caller, target: string, now: number) {
       )
         continue;
       const body = RedlineCredsSchema.parse({ requestId, revoke: true });
-      await lifecycleWrite({
-        ...a,
-        route: "R26",
-        reach: "own",
-        input: { params: { id: fresh.install_id }, body },
-      });
+      await lifecycleWrite(
+        {
+          ...a,
+          route: "R26",
+          reach: "own",
+          input: { params: { id: fresh.install_id }, body },
+        },
+        { proof: true },
+      );
     }
   }
 }

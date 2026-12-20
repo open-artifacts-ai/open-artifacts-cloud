@@ -1929,3 +1929,112 @@ it.each([
     expect((await config(installId)).APP_HOST).toBe(host);
   },
 );
+
+it.each(["proof", "hold", "late hold", "mint", "published", "target"])(
+  "keeps a shared replacement proof revoke-only (%s)",
+  async (scenario) => {
+    const role = "rl-busa";
+    const { w, fast, jobId, installId, config, env } = await registeredCreate(
+      role,
+      {},
+      undefined,
+      2,
+    );
+    await fast(jobId);
+    const old = (await config(installId)).TEST_HOOK_KEY;
+    const target = "0.504.0";
+    w.db
+      .prepare(
+        "INSERT OR IGNORE INTO platform_state (key,value,updated_at) VALUES (?,1,1)",
+      )
+      .run("platform_verified:" + target);
+    w.db
+      .prepare(
+        "INSERT INTO staging_fixture_sets(environment,target,published_target,revision,bindings,updated_at) VALUES ('staging',?,?,1,?,1)",
+      )
+      .run(
+        scenario === "target" ? "0.505.0" : target,
+        target,
+        JSON.stringify({
+          [role]: {
+            installId: scenario === "published" ? installId : "i123456abcde",
+          },
+        }),
+      );
+    w.db
+      .prepare(`INSERT INTO staging_fixtures
+ (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,lease_id,expires_at,created_at,updated_at,repair,operator_hold,migration_held)
+ VALUES ('staging','i123456abcde','previous',?,?,'create','redline','dedicated','retained',?,1,'old',0,1,1,'replace',?,1)`)
+      .run(role, REDLINE_ACTOR, role, Number(scenario === "hold"));
+    const id = seedJob(w, {
+      kind: "redline_creds",
+      actor: "oidc",
+      actorKey: REDLINE_ACTOR,
+      installId,
+      signupId: jobId,
+      requestId: "fixture-proof-" + installId + "-2-0_504_0",
+      args:
+        scenario === "mint"
+          ? { revoke: false, recipientKey: "A".repeat(43) }
+          : { revoke: true },
+    });
+    const paths: string[] = [];
+    env.REDLINE_APP = {
+      forTenant: async () => ({
+        fetch: async (req: Request) => {
+          const { origin, pathname } = new URL(req.url);
+          paths.push(req.method + " " + pathname);
+          if (pathname === "/__test/session") {
+            const input = await req.json<{ email?: string }>();
+            if (!input.email)
+              return Response.json(
+                { error: { details: { reason: "bad_input" } } },
+                { status: 404 },
+              );
+            return Response.json({ cookie: "fake" });
+          }
+          if (req.method !== "GET") throw new Error("unexpected mutation");
+          if (pathname === "/api/v1/me")
+            return Response.json({
+              user: { role: "admin", email: "redline-admin@oa-redline-a.fyi" },
+              instance: {
+                appUrl: origin,
+                hosted: true,
+                tier: "team",
+                features: ["spaces", "bus"],
+              },
+            });
+          return Response.json([]);
+        },
+      }),
+    };
+    let held = false;
+    const runner = stepRunner(w.clock, {
+      onStep(name) {
+        if (name === "revoke" && scenario === "late hold") {
+          held = true;
+          w.db
+            .prepare(
+              "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id='i123456abcde'",
+            )
+            .run();
+        }
+      },
+    });
+    await runManage(w.ctx, event(id), runner.step).catch((error) => {
+      if (scenario === "proof") throw error;
+    });
+    expect(held).toBe(scenario === "late hold");
+    expect(w.job(id)?.sealed).toBeNull();
+    if (scenario === "proof") {
+      expect(w.job(id)?.status).toBe("done");
+      expect(paths).toContain("GET /api/v1/bus/agents");
+      expect(paths).toContain("GET /api/v1/bus/machines");
+      expect((await config(installId)).TEST_HOOK_KEY).not.toBe(old);
+    } else {
+      expect(w.job(id)?.status).toBe("failed");
+      expect(paths).toEqual([]);
+      expect((await config(installId)).TEST_HOOK_KEY).toBe(old);
+    }
+  },
+);

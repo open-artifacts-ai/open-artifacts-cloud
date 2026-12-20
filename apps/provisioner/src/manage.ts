@@ -50,6 +50,7 @@ import {
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
 import {
+  replacementJob,
   retainedJob,
   retainedSlug,
 } from "../../scheduler/src/provapi/fixture-credentials.js";
@@ -173,6 +174,7 @@ export type ManageJob = {
   retainedShared?: true;
   interactiveCleanup?: true;
   busTransition?: true;
+  replacementProof?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   jobId: string;
@@ -1380,6 +1382,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       .first())
   )
     throw refused("invalid interactive cleanup");
+  const replacementProof =
+    kind === "redline_creds" && job.request_id.startsWith("fixture-proof-");
   const busTransition =
     env === "staging" &&
     !!ctx.env.REDLINE_CONTROL &&
@@ -1404,7 +1408,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
           job.signup_id !== st.signup_id ||
           (retainedSlug(row.slug)
             ? !(await ctx.env.PLATFORM_DB.prepare(
-                `SELECT 1 FROM jobs, ${retainedJob("?2")} AND jobs.id=?1`,
+                `SELECT 1 FROM jobs, ${replacementProof ? replacementJob("?2") : retainedJob("?2")} AND jobs.id=?1`,
               )
                 .bind(jobId, ctx.io.now())
                 .first())
@@ -1420,6 +1424,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   const out: ManageJob = {
     ...(expiry ? { expiry } : {}),
     ...(interactiveCleanup ? { interactiveCleanup: true } : {}),
+    ...(replacementProof ? { replacementProof: true } : {}),
     ...(busTransition ? { busTransition: true } : {}),
     ...(row?.topology === "shared" ? { shared: true } : {}),
     jobId,
