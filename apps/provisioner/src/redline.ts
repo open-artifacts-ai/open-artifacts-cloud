@@ -44,6 +44,7 @@ import {
   runSlug,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
+  ADVANCE_RETAINED_VERSION,
   retainedCredential,
   retainedJob,
   retainedSlug,
@@ -292,8 +293,12 @@ async function rotateShared(
         "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
       )
       .bind(next, id),
+    ...(mode === "retained"
+      ? [db.prepare(ADVANCE_RETAINED_VERSION).bind(row.row_version, id)]
+      : []),
   ]);
-  if (!rotated.every((r) => r.meta.changes > 0))
+  // A stale or missing role proof is left for the next scheduler probe.
+  if (!rotated.slice(0, 2).every((r) => r.meta.changes > 0))
     throw refused("shared fixture changed");
   const app = "https://" + install.app_host;
   const f: typeof fetch = async (input, init) => {
