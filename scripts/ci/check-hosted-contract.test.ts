@@ -293,7 +293,7 @@ describe("authenticated rule additions", () => {
         [user, user],
         [user, { ...user, team: true, interactive: true }],
         [view, { ...view, signedIn: true }],
-        [org, { ...org, offWhen: "usage_off", refuse: "admins_only" }],
+        [org, { ...org, offWhen: "usage_off" }],
         [
           { ...org, runtimeFlags: ["one"] },
           { ...org, runtimeFlags: ["two", "one"] },
@@ -302,7 +302,7 @@ describe("authenticated rule additions", () => {
         expect(addition(existing, rule), JSON.stringify(rule)).toBe(true);
     });
 
-    it(`${table} requires every restriction of one precedent unless gated off`, () => {
+    it(`${table} preserves structural gates even behind a disabled flag`, () => {
       for (const [existing, rule] of [
         [{ ...user, team: true }, user],
         [{ ...user, interactive: true }, user],
@@ -312,25 +312,44 @@ describe("authenticated rule additions", () => {
           { ...org, offWhen: "usage_off" },
           { ...org, offWhen: "other" },
         ],
-        [{ ...org, refuse: "admins_only" }, org],
-        [
+      ] satisfies [Rule, Rule][]) {
+        expect(addition(existing, rule), JSON.stringify(existing)).toBe(false);
+        expect(
+          addition(existing, { ...rule, runtimeFlags: ["preview"] }, flags),
+          JSON.stringify(existing),
+        ).toBe(false);
+      }
+    });
+
+    it(`${table} only relaxes runtime flag coverage for a disabled flag`, () => {
+      const existing = {
+        ...org,
+        interactive: true,
+        runtimeFlags: ["other"],
+      } satisfies Rule;
+      const exported = { ...flags, other: enabled };
+      expect(
+        addition(
           { ...org, runtimeFlags: ["one", "two"] },
           { ...org, runtimeFlags: ["two"] },
-        ],
-      ] satisfies [Rule, Rule][])
-        expect(addition(existing, rule), JSON.stringify(existing)).toBe(false);
-
-      const restricted = { ...view, signedIn: true } as const;
-      expect(
-        addition(restricted, { ...view, runtimeFlags: ["live"] }, flags),
+        ),
       ).toBe(false);
       expect(
         addition(
-          restricted,
-          { ...view, runtimeFlags: ["live", "preview"] },
-          flags,
+          existing,
+          { ...org, interactive: true, runtimeFlags: ["live"] },
+          exported,
         ),
-      ).toBe(true);
+      ).toBe(false);
+      expect(addition(existing, { ...org, ...gated }, exported)).toBe(true);
+    });
+
+    it(`${table} requires review for admins_only disclosure and a clean precedent for stealth`, () => {
+      const disclosure = { ...org, refuse: "admins_only" } as const;
+      expect(addition(org, disclosure)).toBe(false);
+      expect(addition(org, { ...disclosure, ...gated }, flags)).toBe(false);
+      expect(addition(disclosure, { ...org, ...gated }, flags)).toBe(false);
+      expect(addition(org, org)).toBe(true);
     });
 
     it(`${table} rejects unsafe auth, unknown scopes and exceptions even behind a disabled flag`, () => {
@@ -360,6 +379,10 @@ describe("authenticated rule additions", () => {
           JSON.stringify(exception),
         ).toBe(false);
         expect(addition({ ...view, ...exception }, view)).toBe(false);
+        expect(
+          addition({ ...view, ...exception }, { ...view, ...gated }, flags),
+          JSON.stringify(exception),
+        ).toBe(false);
       }
     });
 
@@ -448,12 +471,14 @@ describe("authenticated rule additions", () => {
       "GET /other": { ...token, action: "edit" },
       "GET /restricted": { ...token, team: true },
     } satisfies HostedContract["routes"];
-    expect(
-      report(
-        contract({ routes }),
-        contract({ routes: { ...routes, "GET /new": token } }),
-      ).ok,
-    ).toBe(false);
+    const base = contract({ routes, runtimeFlags: flags });
+    for (const candidate of [token, { ...token, ...gated }]) {
+      const next = contract({
+        ...base,
+        routes: { ...routes, "GET /new": candidate },
+      });
+      expect(report(base, next).ok).toBe(false);
+    }
   });
 
   it("cannot borrow read-only access from another action behind a disabled flag", () => {

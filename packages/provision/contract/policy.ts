@@ -68,7 +68,9 @@ const tables = [
   "runtimeFlags",
   "provenInvariants",
 ] as const;
-type Table = (typeof tables)[number];
+// Every contract field except the schema version must be compared.
+type ListedTable<T extends (typeof tables)[number]> = T;
+type Table = ListedTable<Exclude<keyof HostedContract, "schemaVersion">>;
 
 function entries(data: HostedContract, table: Table): Record<string, unknown> {
   if (table === "hookRefusals" || table === "provenInvariants")
@@ -184,6 +186,8 @@ function compatibleAddition(
 type Rule = HostedContract["routes"][string];
 
 function hasException(rule: Rule) {
+  // admins_only reveals a resource with a 403 instead of hiding it with a 404.
+  if (rule.auth === "org") return rule.refuse !== undefined;
   return (
     rule.auth === "artifact" &&
     (rule.allowDeleted !== undefined ||
@@ -196,14 +200,17 @@ function hasException(rule: Rule) {
 
 // Compare against a single rule of the same scope. Combining restrictions
 // from different rules could admit a gate weaker than every precedent.
-function dominates(rule: Rule, existing: Rule): boolean {
+function dominates(
+  rule: Rule,
+  existing: Rule,
+  hasDisabledFlag: boolean,
+): boolean {
   if (hasException(existing)) return false;
   if (existing.interactive && !rule.interactive) return false;
   if (existing.team && !rule.team) return false;
   if (rule.readOnlyToken && !existing.readOnlyToken) return false;
   if (existing.auth === "org" && rule.auth === "org") {
     if (existing.offWhen && existing.offWhen !== rule.offWhen) return false;
-    if (existing.refuse && existing.refuse !== rule.refuse) return false;
   }
   if (
     existing.auth === "artifact" &&
@@ -212,8 +219,11 @@ function dominates(rule: Rule, existing: Rule): boolean {
     !rule.signedIn
   )
     return false;
-  return (existing.runtimeFlags ?? []).every((flag) =>
-    rule.runtimeFlags?.includes(flag),
+  return (
+    hasDisabledFlag ||
+    (existing.runtimeFlags ?? []).every((flag) =>
+      rule.runtimeFlags?.includes(flag),
+    )
   );
 }
 
@@ -233,20 +243,16 @@ function compatibleRule(
       return existing.auth === rule.auth && existing.action === rule.action;
     return existing.auth === "user";
   });
-  if (!matches.length) return false;
   if (
     rule.readOnlyToken &&
-    (table === "tools" ||
-      !(key.startsWith("GET ") || key.startsWith("HEAD ")) ||
-      !matches.some((existing) => existing.readOnlyToken))
+    (table === "tools" || !(key.startsWith("GET ") || key.startsWith("HEAD ")))
   )
     return false;
 
-  // The schema verifies every reference when the flag table is present.
-  // Older exports can only establish safety through a base rule.
-  return (
+  // A disabled default can replace flag gates only. Runtime overrides may enable it.
+  const hasDisabledFlag =
     rule.runtimeFlags?.some(
       (flag) => next.runtimeFlags?.[flag]?.defaultEnabled === false,
-    ) || matches.some((existing) => dominates(rule, existing))
-  );
+    ) ?? false;
+  return matches.some((existing) => dominates(rule, existing, hasDisabledFlag));
 }
