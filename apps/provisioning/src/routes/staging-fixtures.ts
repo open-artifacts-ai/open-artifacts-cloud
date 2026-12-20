@@ -327,6 +327,14 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     if (!set || !env.SHARED_SIGNUPS) return { status: "blocked" };
     if (revision !== undefined && set.revision !== revision)
       return pending(db, r, now);
+    // Ordinary release preparation never waits for a singleton upgrade.
+    // The nightly still needs live proof of the retained bus pair.
+    if (suite === "nightly" && action !== "acquire") {
+      const state = await reconcileFixtures(env, now);
+      if (state === "blocked" || state === "observe")
+        return { status: "blocked" };
+      await repairs(a, target, now);
+    }
     if (!r.practice) {
       const completed = await db
         .prepare(
@@ -335,13 +343,6 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
         .bind(target, suite)
         .first();
       if (completed) return selectSet(db, r, now, "prepare");
-    }
-    // Ordinary release preparation never waits for a singleton upgrade.
-    // The nightly still needs live proof of the retained bus pair.
-    if (suite === "nightly" && action !== "acquire") {
-      const state = await reconcileFixtures(env, now);
-      if (state === "blocked" || state === "observe")
-        return { status: "blocked" };
     }
     for (const role of suite === "candidate"
       ? (["rl-a"] as const)

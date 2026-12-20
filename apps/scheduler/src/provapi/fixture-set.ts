@@ -325,10 +325,11 @@ export async function selectSet(
   if (options.revision !== undefined && set.revision !== options.revision)
     return action === "cutover" ? { status: "blocked" } : pending(db, r, now);
   const required = options.required ?? requiredRoles();
-  // Ephemeral bindings belong in the returned snapshot only. Publication
-  // of the ordinary role map remains a separate cutover under the lock.
+  // Nightly acquisition swaps the verified retained set under the lock
+  // before leasing its bus pair. Run-owned entries only enter the snapshot.
+  // Candidate smoke never publishes or waits for the retained set.
   const isolated = r.isolated && action !== "cutover";
-  const publish = maint && !isolated;
+  const publish = maint && !(isolated && r.suite === "candidate");
   let entries: Bindings;
   const revision = set.revision + Number(publish);
   // A persistent runner refusal cannot send the same repaired generation
