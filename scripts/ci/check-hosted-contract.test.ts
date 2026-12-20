@@ -765,6 +765,29 @@ describe("semantic compatibility", () => {
     }
   });
 
+  it("limits the non-additive 0125 review to a verified addition at the exact marker", () => {
+    const file = "0125_offer_v2_ai_credit_packs.sql";
+    const next = fresh();
+    next.migrations[file] = "non-additive";
+    const verified = new Set([file]);
+    expect(report(bootstrap, next).ok).toBe(false);
+    expect(report(bootstrap, next, verified).ok).toBe(true);
+    expect(report(next, bootstrap, verified).ok).toBe(false);
+    const changed = structuredClone(next);
+    for (const marker of [
+      "additive-reviewed",
+      "additive-verified",
+      "unmarked",
+    ] as const) {
+      changed.migrations[file] = marker;
+      expect(report(bootstrap, changed, verified).ok).toBe(false);
+      expect(report(changed, next, verified).ok).toBe(false);
+    }
+    const other = "0126_offer_v2_ai_credit_packs.sql";
+    next.migrations[other] = "non-additive";
+    expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();
@@ -1008,6 +1031,31 @@ describe("reconciliation", () => {
     await expect(check("--pin", get, root)).rejects.toThrow(
       "previous PUBLIC_PIN",
     );
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("requires the reviewed 0125 SQL on every pin, even after the initial addition", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    const file = "0125_offer_v2_ai_credit_packs.sql";
+    const sql = join(dir, "apps/server/migrations", file);
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    mkdirSync(join(dir, "apps/server/migrations"), { recursive: true });
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    const changed = fresh();
+    changed.migrations[file] = "non-additive";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    vi.stubEnv("BASE_PIN", sha);
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, "-- oa:non-additive\n-- oa:verify altered\nSELECT 1;");
+    expect(await check("--pin", get, root)).toBe(false);
+    changed.migrations[file] = "additive-verified";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(join(dir, CONTRACT_PATH), raw);
+    expect(await check("--pin", get, root)).toBe(false);
     expect(get).not.toHaveBeenCalled();
   });
 
