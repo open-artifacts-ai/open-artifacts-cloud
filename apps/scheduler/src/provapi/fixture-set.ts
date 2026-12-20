@@ -29,6 +29,7 @@ import {
   STAGING_APP,
   STAGING_CONTENT,
   STALE_MS,
+  successorProof,
   VERIFIED,
 } from "./fixture-registry.js";
 
@@ -179,8 +180,18 @@ function swapStatements(
   ];
   for (const [key, b] of Object.entries(next)) {
     const role = key as Role;
-    if (b.topology === "shared")
+    if (b.topology === "shared") {
       ops.push(expect(db, signedShared, b.installId));
+      ops.push(
+        expect(
+          db,
+          `SELECT 1 FROM staging_fixtures WHERE install_id=?1 AND
+        (role_state='retained' OR EXISTS (${successorProof}))`,
+          b.installId,
+          set.target,
+        ),
+      );
+    }
     if (required.has(role))
       ops.push(expect(db, verified, ...params(now, role, b, set.target)));
     else

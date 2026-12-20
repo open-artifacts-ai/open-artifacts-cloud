@@ -174,6 +174,7 @@ async function seed(
       created_at: now,
       updated_at: now,
       replaces_id: generation === 1 ? null : idOf(role),
+      prepared_for: generation === 1 ? null : version,
     });
   return id;
 }
@@ -476,6 +477,70 @@ describe("rehearsed staging", () => {
       1,
     );
   });
+  it.each(["rl-agents", "rl-busa", "rl-busb"] as const)(
+    "publishes an isolated successor for %s only after exact proof and lease drain",
+    async (role) => {
+      await all();
+      await tick();
+      expect((await selectSet(db, run, now, "cutover")).status).toBe("ready");
+      const old = idOf(role);
+      await rows(
+        "UPDATE staging_fixtures SET repair='replace' WHERE install_id=?",
+        old,
+      );
+      const id = await seed(role, target, 2, true);
+      const [{ signup_id }] = await rows(
+        "SELECT signup_id FROM staging_fixtures WHERE install_id=?",
+        id,
+      );
+      const proof = await job(id, {
+        kind: "redline_creds",
+        workflow: "manage_install",
+        args: '{"revoke":true}',
+        actor_kind: "oidc",
+        actor_key: REDLINE_ACTOR,
+        request_id: pendingId(id, 2, target),
+        status: "done",
+      });
+      expect(await tick(now + 1)).toBe("pending");
+      await rows("UPDATE jobs SET signup_id=? WHERE id=?", signup_id, proof);
+      expect(await tick(now + 2)).toBe("ready");
+      const swap = (at: number) =>
+        selectSet(db, run, now + at, "cutover", { revision: 1 });
+      await rows("UPDATE jobs SET sealed='unexpected' WHERE id=?", proof);
+      expect((await swap(3)).status).toBe("pending");
+      await rows("UPDATE jobs SET sealed=NULL WHERE id=?", proof);
+      await insert("staging_fixture_leases", {
+        lease_id: "in-use",
+        install_id: old,
+        generation: 1,
+        run_id: "agent",
+        purpose: role === "rl-agents" ? "member" : "nightly",
+        created_at: now,
+        expires_at: now + 50,
+      });
+      expect((await swap(4)).status).toBe("pending");
+      expect(
+        await rows(
+          "SELECT install_id FROM staging_fixtures WHERE role=? AND role_state='retained'",
+          role,
+        ),
+      ).toEqual([{ install_id: old }]);
+      expect((await swap(51)).revision).toBe(2);
+      expect(
+        await rows(
+          "SELECT install_id,topology FROM staging_fixtures WHERE role=? AND role_state='retained'",
+          role,
+        ),
+      ).toEqual([{ install_id: id, topology: "shared" }]);
+      expect(
+        await rows(
+          "SELECT role_state FROM staging_fixtures WHERE install_id=?",
+          old,
+        ),
+      ).toEqual([{ role_state: "retiring" }]);
+    },
+  );
   it("keeps the previous generation on interrupted proof, stale swaps and leases, then binds only the successor", async () => {
     await all();
     await tick();
