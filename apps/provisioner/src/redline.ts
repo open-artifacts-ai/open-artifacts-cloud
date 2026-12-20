@@ -38,6 +38,11 @@ import {
 } from "@oa/provisioning-contract";
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
 import {
+  type RunRole,
+  runSlug,
+} from "../../../scripts/ci/cloud-fixture-manifest.js";
+import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
   generatedRole,
   STAGING_APP,
   spec,
@@ -45,11 +50,18 @@ import {
 import { failingAt, tagFail } from "./errors.js";
 import { jobChanged } from "./job-wait.js";
 import type { ManageJob } from "./manage.js";
-import { cfFor, installRow, provisionerWith, storedVars } from "./ops.js";
+import {
+  cfFor,
+  type InstallRowLite,
+  installRow,
+  provisionerWith,
+  storedVars,
+} from "./ops.js";
 import { deployEnv, transient } from "./provisioner.js";
 import { refused } from "./recheck.js";
 import { sealTo } from "./seal.js";
 import { argsOf, type JobRow, jobStep, markStep, readJob } from "./steps.js";
+import { seal, workspace } from "./tenant-config.js";
 import type { CreateCtx } from "./workflow.js";
 
 /** The install's session cookie on a hosted install. */
@@ -207,6 +219,79 @@ type Session = {
   asAdmin: (init?: RequestInit) => RequestInit;
 };
 
+// A shared run has no dedicated script. Rotate its encrypted hook key under
+// the same D1 fence as its signed lease, job, login state and routing epoch.
+// Never mutate workspace()'s cached plaintext or reuse a loopback fetcher.
+async function rotateShared(
+  ctx: CreateCtx,
+  jobId: string,
+  install: InstallRowLite,
+) {
+  const id = install.id;
+  const gateway = ctx.env.REDLINE_APP;
+  const { data, row } = await workspace(ctx.env, id, "serve");
+  const v = data.tenant.vars;
+  const role = v.REDLINE_ROLE as RunRole;
+  const attempt = v.REDLINE_ATTEMPT;
+  if (
+    !gateway ||
+    !attempt ||
+    install.slug !== runSlug(role, attempt) ||
+    v.APP_HOST !== install.app_host ||
+    v.APP_HOST !== install.slug + "." + STAGING_APP ||
+    v.TEST_DOMAIN !== spec(role).testDomain ||
+    v.TEST_HOOKS !== "1" ||
+    v.REDLINE_VERSION !== install.version ||
+    v.TIER !== spec(role).tier
+  )
+    throw refused("wrong shared fixture identity");
+  const hookKey = newSecret();
+  const tenant = { ...data.tenant, vars: { ...v, TEST_HOOK_KEY: hookKey } };
+  const next = await seal(ctx.env, { ...data, tenant });
+  const db = ctx.env.PLATFORM_DB;
+  const rotated = await db.batch([
+    db
+      .prepare(`UPDATE installs SET row_version=row_version+1,updated_at=?1
+      WHERE id=?2 AND row_version=?3 AND topology='shared' AND test_hooks=1 AND state='active'
+      AND version=?4 AND slug=?5 AND EXISTS (
+        SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
+        JOIN install_lifecycle l ON l.install_id=j.install_id JOIN shared_workspaces w ON w.install_id=j.install_id
+        WHERE j.id=?6 AND j.kind='redline_creds' AND j.status='running' AND j.actor_kind='oidc'
+        AND j.actor_key=?7 AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
+        AND f.environment='staging' AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
+        AND f.provenance='create' AND f.purpose='run' AND f.created_by=?7 AND f.run_id=?8 AND f.slug=?5
+        AND f.expires_at>?1 AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
+        AND l.serving_mode='serving' AND l.deleted_at IS NULL AND l.suspended_at IS NULL
+        AND w.sealed=?9 AND w.login_change IS NULL)`)
+      .bind(
+        ctx.io.now(),
+        id,
+        row.row_version,
+        install.version,
+        install.slug,
+        jobId,
+        REDLINE_ACTOR,
+        attempt,
+        row.sealed,
+      ),
+    db
+      .prepare(
+        "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
+      )
+      .bind(next, id),
+  ]);
+  if (!rotated.every((r) => r.meta.changes > 0))
+    throw refused("shared fixture changed");
+  const app = "https://" + install.app_host;
+  const f: typeof fetch = async (input, init) => {
+    const req = new Request(input, { ...init, redirect: "manual" });
+    if (new URL(req.url).origin !== app) throw refused("wrong fixture host");
+    return (await gateway.forTenant({ TENANT: tenant })).fetch(req);
+  };
+  await keyLive(ctx, f, app, hookKey);
+  return { f, app, installId: id, hookKey, testDomain: spec(role).testDomain };
+}
+
 /**
  * The checks, the token check (`refuse`), and a fresh TEST_HOOK_KEY proven
  * live on the script. Never opens a session or mints a PAT.
@@ -224,6 +309,11 @@ async function rotateHook(ctx: CreateCtx, jobId: string, job: ManageJob) {
       "not an active test-hooks install",
       "invalid_state",
     );
+  if (job.shared || row.topology === "shared") {
+    if (!job.shared || row.topology !== "shared")
+      throw refused("fixture topology changed");
+    return rotateShared(ctx, jobId, row);
+  }
   const testDomain = storedVars(row.vars).TEST_DOMAIN;
   if (
     typeof testDomain !== "string" ||
@@ -495,7 +585,15 @@ async function rotateMintSeal(
   );
   await revokeRedline(s, minted.id);
 
-  if (await storeSealed(ctx, jobId, recipientKey, { pat, hookKey: s.hookKey }))
+  if (
+    await storeSealed(
+      ctx,
+      jobId,
+      recipientKey,
+      { pat, hookKey: s.hookKey },
+      job.shared,
+    )
+  )
     return { sealed: true };
   // The job closed under us (an R25 cancel, the sweep): no one can read the
   // PAT, so it is revoked here, before the step ends, never left live.
@@ -514,6 +612,7 @@ async function storeSealed(
   jobId: string,
   recipientKey: string,
   payload: { hookKey: string; pat?: string },
+  isolated = false,
 ): Promise<boolean> {
   // seal: only the ciphertext reaches D1, and only while the job is open.
   await markStep(ctx, jobId, "seal");
@@ -521,9 +620,13 @@ async function storeSealed(
     const sealed = await sealTo(recipientKey, JSON.stringify(payload));
     return transient(
       ctx.env.PLATFORM_DB.prepare(
-        "UPDATE jobs SET sealed = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
+        `UPDATE jobs SET sealed = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'running'
+          AND (?4=0 OR EXISTS (SELECT 1 FROM staging_fixtures f
+            WHERE f.signup_id=jobs.signup_id AND f.install_id=jobs.install_id AND f.created_by=jobs.actor_key
+            AND f.role_state='disposable' AND f.purpose='run' AND f.topology='shared'
+            AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3))`,
       )
-        .bind(jobId, sealed, ctx.io.now())
+        .bind(jobId, sealed, ctx.io.now(), isolated ? 1 : 0)
         .run(),
     );
   });

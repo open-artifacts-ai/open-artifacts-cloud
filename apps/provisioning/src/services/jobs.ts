@@ -494,6 +494,42 @@ export function registerFixture(
   ];
 }
 
+// All red-line OIDC jobs share the repository actor key. Check the signed
+// attempt before replay, then fence the same lease in the acceptance batch.
+// Stamp signup_id on R26 for the provisioner's independent generation check.
+export async function sharedRunWrite(
+  a: Caller,
+  id: string,
+  slug: string,
+  route: string,
+) {
+  const attempt = signedAttempt(a.principal);
+  if (
+    !attempt ||
+    !stagingRequest(a) ||
+    route !== "R26" ||
+    !["rl-n-a-" + attempt, "rl-n-b-" + attempt].includes(slug)
+  )
+    throw new ApiError("forbidden");
+  const sql = `SELECT f.signup_id FROM staging_fixtures f JOIN installs i
+    ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
+    WHERE f.install_id=?1 AND f.slug=?2 AND f.run_id=?3 AND f.created_by=?4
+    AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
+    AND f.purpose='run' AND f.provenance='create' AND f.topology='shared'
+    AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'
+    AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
+    AND f.expires_at>?5 AND ${STAGING_DB}`;
+  const args = [id, slug, attempt, REDLINE_ACTOR, Date.now()];
+  const lease = await a.env.PLATFORM_DB.prepare(sql)
+    .bind(...args)
+    .first<{ signup_id: string }>();
+  if (!lease) throw new ApiError("forbidden");
+  return {
+    signupId: lease.signup_id,
+    check: guard(a.env, sql + " AND f.signup_id=?6", ...args, lease.signup_id),
+  };
+}
+
 export function fixtureActivity(a: Caller, id: string, slug: string) {
   const p = a.principal;
   if (

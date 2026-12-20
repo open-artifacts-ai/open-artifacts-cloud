@@ -48,6 +48,7 @@ import {
   guard,
   type NewJob,
   replay,
+  sharedRunWrite,
   transitionActor,
   type Write,
   writeOf,
@@ -495,6 +496,10 @@ export async function lifecycleWrite(
     skipDirectoryRevoke?: unknown;
   };
   const row = await loadInReach(a.env, id, a.principal, a.reach);
+  const isolated =
+    row.topology === "shared" && row.test_hooks === 1
+      ? await sharedRunWrite(a, id, row.slug, route)
+      : null;
   if (route === "R11") {
     const f = checkPurgeFields(body, createPrincipal(a.principal));
     if (f) throw new ApiError(f.code, `${f.field} is not allowed`);
@@ -513,13 +518,14 @@ export async function lifecycleWrite(
   const job: NewJob = {
     kind: p.kind,
     installId: id,
-    signupId: p.signupId ?? null,
+    signupId: isolated?.signupId ?? p.signupId ?? null,
     args: p.args,
   };
   return accept(w, {
     job,
     before: [
       ...(before ?? []),
+      ...(isolated ? [isolated.check] : []),
       ...(a.env.OA_ENV === "staging"
         ? [
             guard(

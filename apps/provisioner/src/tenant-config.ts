@@ -19,6 +19,11 @@ export interface SharedEnv {
   HOSTS?: KVNamespace;
   BROKER_REGISTRY?: KVNamespace;
   DIRECTORY_REGISTRY?: KVNamespace;
+  REDLINE_APP?: {
+    forTenant(props: {
+      TENANT: TenantConfig;
+    }): Promise<{ fetch(request: Request): Promise<Response> }>;
+  };
   REDLINE_CONTROL?: Pick<
     NonNullable<SharedEnv["SHARED_CONTROL"]>,
     "version" | "cutSessions" | "purge" | "run"
