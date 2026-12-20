@@ -97,6 +97,8 @@ describe("Gmail sign-up: the owner can sign in", () => {
       process.execPath,
       [cli, "run", "-c", "vitest.gmail.config.ts"],
       {
+        stdio: "inherit",
+        timeout: 55_000,
         cwd: fileURLToPath(new URL("../../", import.meta.url)),
         env: {
           ...process.env,

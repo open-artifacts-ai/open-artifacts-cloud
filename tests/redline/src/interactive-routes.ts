@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as shared from "@oa/shared";
-import { R } from "@oa/shared";
 import ts from "typescript";
 import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 
@@ -35,7 +35,9 @@ export function pinnedRoutes(
  * `<METHOD> ?<expression>`.
  */
 
-export const SERVER_SRC = join(import.meta.dirname, "@oa/server/src");
+export const SERVER_SRC = fileURLToPath(
+  new URL("./src", import.meta.resolve("@oa/server/package.json")),
+);
 
 export interface SourceFile {
   path: string;
@@ -767,8 +769,8 @@ function resolvePathExpr(
       !isLocallyShadowed(scope, "R") &&
       !file.imports.has("R")
     ) {
-      const v = Object.hasOwn(R, e.name.text)
-        ? (R as Record<string, unknown>)[e.name.text]
+      const v = Object.hasOwn(shared.R, e.name.text)
+        ? (shared.R as Record<string, unknown>)[e.name.text]
         : undefined;
       return typeof v === "string" ? v : null;
     }

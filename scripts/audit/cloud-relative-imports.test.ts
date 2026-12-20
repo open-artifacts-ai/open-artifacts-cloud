@@ -98,6 +98,10 @@ function extractRelativePublicImports(file: string, source: string): string[] {
   for (const spec of collectModuleSpecifiers(file, source)) {
     const target = posix.normalize(posix.join(dir, spec));
     const parts = target.split("/");
+    if (parts[0] === "..") {
+      hits.add(`${file} -> ${target}`);
+      continue;
+    }
     if (parts.length < 3) continue;
     const pkg = `${parts[0]}/${parts[1]}`;
     if (CLOUD_PACKAGES.has(pkg)) continue;
@@ -171,7 +175,7 @@ describe("cloud imports across the public boundary", () => {
       'import { foo } from "../../../apps/server/src/foo.js";',
       'import { bar } from "../../../packages/shared/src/schemas.ts";',
       'import { ok } from "@oa/auth-core/test-helpers";',
-      'import { helper } from "../../../../packages/provision/test/d1-node.js";',
+      'import { helper } from "../../../packages/provision/test/d1-node.js";',
     ].join("\n");
     const found = extractRelativePublicImports(
       "apps/provisioner/test/new.test.ts",
@@ -183,6 +187,16 @@ describe("cloud imports across the public boundary", () => {
     ]);
   });
 
+  it("rejects escaping the checkout, including a sibling public tree", () => {
+    expect(
+      extractRelativePublicImports(
+        "apps/provisioner/test/new.ts",
+        'import "../../../../open-artifacts/apps/server/src/index.ts";',
+      ),
+    ).toEqual([
+      "apps/provisioner/test/new.ts -> ../open-artifacts/apps/server/src/index.ts",
+    ]);
+  });
   it("catches side-effect relative imports followed by normal imports without swallowing them", () => {
     const src = [
       'import "../../../apps/server/src/side-effect.js";',

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   CONTENT_POLICY,
@@ -31,7 +31,11 @@ import {
   hookReason,
   SetupHookError,
 } from "../src/http.ts";
-import { interactiveRoutes, pinnedRoutes } from "../src/interactive-routes.ts";
+import {
+  interactiveRoutes,
+  pinnedRoutes,
+  SERVER_SRC,
+} from "../src/interactive-routes.ts";
 import {
   crossCheck,
   crossDenied,
@@ -2151,4 +2155,8 @@ describe("surfaceCite: the matrix's named test for a retired surface case (cloud
     ).toEqual(["x: the matrix's SURFACES has no gone"]);
     expect(surfaceCiteGaps("x", c)).toEqual([]);
   });
+});
+
+it("resolves the legacy scanner to the installed server sources", () => {
+  expect(existsSync(join(SERVER_SRC, "index.ts"))).toBe(true);
 });
