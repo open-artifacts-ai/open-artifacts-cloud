@@ -406,6 +406,77 @@ describe("rehearsed staging", () => {
     expect((await selectSet(db, run, now, "cutover")).status).toBe("pending");
     expect(await readSet(db)).toMatchObject({ revision: 0, bindings: "{}" });
   });
+  it("publishes the retained set without a singleton pair only for isolated runs", async () => {
+    for (const role of ["rl-busa", "rl-busb", "rl-agents"] as const)
+      await seed(role, target, 1, true);
+    const isolated = { ...run, isolated: true, runId: "4201-2" };
+    const prepare = () =>
+      reconcileFixtures({ ...env, REDLINE_SHARED_RUNS: "1" }, now, { probe });
+    expect(await tick()).toBe("pending");
+    expect(await prepare()).toBe("ready");
+    expect((await selectSet(db, run, now, "cutover")).status).toBe("blocked");
+    expect(await readSet(db)).toMatchObject({ revision: 0, bindings: "{}" });
+    expect(await selectSet(db, isolated, now, "cutover")).toMatchObject({
+      status: "ready",
+      revision: 1,
+    });
+    expect(
+      Object.keys(JSON.parse((await readSet(db))!.bindings)).sort(),
+    ).toEqual(["rl-agents", "rl-busa", "rl-busb"]);
+    expect((await selectSet(db, isolated, now, "acquire")).status).toBe(
+      "pending",
+    );
+    expect(await rows("SELECT * FROM staging_fixture_leases")).toHaveLength(0);
+    expect(await tick(now + 1)).toBe("pending");
+  });
+  it("preserves previously enrolled physical app roles without probing, upgrading or retiring them", async () => {
+    await all();
+    expect(await tick()).toBe("ready");
+    const old = (await readSet(db))!.prepared;
+    await rows(
+      "UPDATE installs SET version='0.518.0' WHERE slug IN ('rl-a','rl-b')",
+    );
+    await insert("staging_fixture_leases", {
+      lease_id: "suite-old",
+      install_id: idOf("rl-b"),
+      generation: 1,
+      run_id: "old",
+      purpose: "nightly",
+      created_at: now,
+      expires_at: now + 2 * DAY,
+    });
+    const check = vi.fn(probe);
+    const isolated = { ...run, isolated: true, runId: "4201-2" };
+    for (const at of [now + 1, now + DAY + 2]) {
+      expect(
+        await reconcileFixtures({ ...env, REDLINE_SHARED_RUNS: "1" }, at, {
+          probe: check,
+        }),
+      ).toBe("ready");
+      expect(await selectSet(db, isolated, at, "cutover")).toMatchObject({
+        status: "ready",
+        revision: 1,
+      });
+      expect((await readSet(db))!.bindings).toEqual(old);
+    }
+    expect(
+      check.mock.calls.filter(([url]) => /^https:\/\/rl-[ab]\./.test(url)),
+    ).toHaveLength(0);
+    expect(await rows("SELECT * FROM jobs WHERE kind='upgrade'")).toHaveLength(
+      0,
+    );
+    expect(
+      await rows(
+        "SELECT * FROM staging_fixtures WHERE role_state<>'retained' OR unreferenced_at IS NOT NULL",
+      ),
+    ).toHaveLength(0);
+    expect(
+      await rows(
+        "SELECT lease_id FROM staging_fixture_leases WHERE released_at IS NULL",
+      ),
+    ).toEqual([{ lease_id: "suite-old" }]);
+  });
+
   it("publishes isolated bus and member roles and leases the bus pair without a dedicated upgrade", async () => {
     for (const role of roles)
       await seed(role, target, 1, role !== "rl-a" && role !== "rl-b");

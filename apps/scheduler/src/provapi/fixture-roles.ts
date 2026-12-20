@@ -25,7 +25,7 @@ import {
   type Role,
   type RoleSet,
   RUNNABLE,
-  requiredRoles,
+  retainedRoles,
   roles,
   STAGING_APP,
   STAGING_CONTENT,
@@ -40,7 +40,7 @@ import { insertFixtureUpgrade, startJob } from "./jobs.js";
 
 type FixtureEnv = Pick<
   ProvapiEnv,
-  "OA_ENV" | "PLATFORM_DB" | "MANAGE_INSTALL"
+  "OA_ENV" | "PLATFORM_DB" | "MANAGE_INSTALL" | "REDLINE_SHARED_RUNS"
 > & {
   CF_VERSION_METADATA?: { tag?: string };
   REDLINE_TASKS?: { version(): Promise<string> };
@@ -439,9 +439,10 @@ export async function reconcileFixtures(
   const db = env.PLATFORM_DB;
   const mode = await fixtureMode(db, target);
   if (mode === "blocked") return mode;
+  const isolated = env.REDLINE_SHARED_RUNS === "1";
   let required: Set<Role>;
   try {
-    required = requiredRoles(options.manifest);
+    required = retainedRoles(isolated, options.manifest);
   } catch (e) {
     // A prior successful scan must not survive a missing or invalid consumer.
     if (mode === "active")
@@ -490,6 +491,12 @@ export async function reconcileFixtures(
         (old && (!isRole(old.role) || !validBinding(role, bindingOf(old))))
       ) {
         complete = false;
+        return;
+      }
+      // Run-owned roles have no retained dependency. Preserve any old
+      // physical generation for rollback without probing or retiring it.
+      if (isolated && (role === "rl-a" || role === "rl-b")) {
+        if (old) selected[role] = bindingOf(old);
         return;
       }
       if (!required.has(role)) {

@@ -20,7 +20,7 @@ import {
   PROVEN,
   pendingId,
   readSet,
-  requiredRoles,
+  retainedRoles,
   slugFor,
   stable,
   targetSet,
@@ -210,7 +210,7 @@ async function repairs(a: Caller, target: string, now: number) {
   const set = await readSet(db);
   if (!set || set.target !== target) return;
   const isolateRoles = a.env.REDLINE_SHARED_ROLES === "1";
-  const required = requiredRoles();
+  const required = retainedRoles(a.env.REDLINE_SHARED_RUNS === "1");
   if (required.has("rl-busb")) await restoreBus(a, target, set.revision, now);
   const pending = await db
     .prepare(`SELECT f.role, f.install_id, p.install_id AS successor,

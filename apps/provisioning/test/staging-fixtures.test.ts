@@ -797,13 +797,47 @@ async function verifiedRole(
   };
 }
 
+it("skips stale singleton repair requests when the nightly uses run-owned app roles", async () => {
+  const { go, start } = await runEnvironment();
+  const old = await verifiedRole("rl-a");
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET repair='replace',migration_held=1 WHERE install_id=?",
+    )
+    .bind(old.installId)
+    .run();
+  await insert("staging_fixture_coverage", {
+    tag: target,
+    suite: "nightly",
+    state: "passed",
+    revision: 7,
+    run_id: "123-1",
+    updated_at: 1,
+  });
+  expect(await go("prepare", "2", { suite: "nightly" })).toMatchObject({
+    status: "passed",
+  });
+  expect(start).not.toHaveBeenCalled();
+  expect(
+    (
+      await db
+        .prepare("SELECT slug,repair,role_state FROM staging_fixtures")
+        .all()
+    ).results,
+  ).toEqual([{ slug: "rl-a", repair: "replace", role_state: "retained" }]);
+});
+
 it.each([0, 7])(
   "nightly publishes the verified retained set at revision %i and leases only run-owned app roles",
   async (revision) => {
     const { go } = await runEnvironment();
     const entries = {
-      "rl-a": await verifiedRole("rl-a"),
-      "rl-b": await verifiedRole("rl-b"),
+      ...(revision
+        ? {
+            "rl-a": await verifiedRole("rl-a"),
+            "rl-b": await verifiedRole("rl-b"),
+          }
+        : {}),
       "rl-busa": await verifiedRole("rl-busa"),
       "rl-busb": await verifiedRole("rl-busb"),
       "rl-agents": await verifiedRole("rl-agents"),

@@ -25,7 +25,7 @@ import {
   type RoleSet,
   RUNNABLE,
   readSet,
-  requiredRoles,
+  retainedRoles,
   STAGING_APP,
   STAGING_CONTENT,
   STALE_MS,
@@ -345,7 +345,7 @@ export async function selectSet(
     };
   if (options.revision !== undefined && set.revision !== options.revision)
     return action === "cutover" ? { status: "blocked" } : pending(db, r, now);
-  const required = options.required ?? requiredRoles();
+  const required = options.required ?? retainedRoles(r.isolated === true);
   // Nightly acquisition swaps the verified retained set under the lock
   // before leasing its bus pair. Run-owned entries only enter the snapshot.
   // Candidate smoke never publishes or waits for the retained set.
@@ -368,8 +368,13 @@ export async function selectSet(
   )
     return pending(db, r, now);
   const wants = needed(r.suite);
-  if (publish) entries = checkSet(set.prepared!, required);
-  else {
+  if (publish) {
+    entries = checkSet(set.prepared!, new Set());
+    // During rollback an isolated scheduler may have staged only the bus
+    // and member roles. A legacy reader cannot publish an incomplete set.
+    for (const role of required)
+      if (!entries[role]) return { status: "blocked" };
+  } else {
     entries = checkSet(set.bindings, new Set());
     // Selection may proceed for a current smoke install while other roles
     // are still catching up. It never publishes an incomplete set.
