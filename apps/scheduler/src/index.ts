@@ -47,7 +47,11 @@ import {
 import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
-import { REDLINE_ACTOR, REGISTERED_SHARED } from "./provapi/fixture-expiry.js";
+import {
+  REDLINE_ACTOR,
+  REGISTERED_SHARED,
+  REGISTERED_TEARDOWN,
+} from "./provapi/fixture-expiry.js";
 import {
   ENABLED,
   FIXTURE_ACTOR,
@@ -960,6 +964,7 @@ async function isolatedTarget(
   env: Env,
   id: string,
   vars?: TenantConfig["vars"],
+  resume = false,
 ) {
   const target = isolatedTasks(env);
   if (!workspaceId(id)) throw new Error("Invalid isolated target");
@@ -970,7 +975,7 @@ async function isolatedTarget(
     AND f.provenance='create' AND f.purpose='run' AND f.created_by=?2
     AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
     AND i.topology='shared' AND f.topology='shared' AND i.test_hooks=1
-    UNION ALL SELECT NULL, f.signup_id, f.generation, f.slug FROM ${REGISTERED_SHARED} AND i.id=?1`)
+    UNION ALL SELECT NULL, f.signup_id, f.generation, f.slug FROM ${resume ? REGISTERED_SHARED : REGISTERED_TEARDOWN} AND i.id=?1`)
       .bind(id, REDLINE_ACTOR)
       .first<{
         attempt: string | null;
@@ -1021,7 +1026,12 @@ export class RedlineControl extends WorkerEntrypoint<Env> {
     )
       throw new Error("Invalid isolated job");
     const id = tenant.installId;
-    const target = await isolatedTarget(this.env, id, tenant.vars);
+    const target = await isolatedTarget(
+      this.env,
+      id,
+      tenant.vars,
+      cron === "oa:resume",
+    );
     const props = withGates(
       this.ctx.exports as unknown as GateExports,
       id,
