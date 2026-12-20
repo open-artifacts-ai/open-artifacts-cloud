@@ -18,6 +18,7 @@ export interface TenantLookup {
 
 export interface SharedBindings<T> {
   TENANT_CONFIG?: TenantLookup;
+  REDLINE_APP?: { forTenant(props: { TENANT: TenantConfig }): Promise<T> };
   SHARED_APP?: {
     forTenant(props: { TENANT: TenantConfig }): Promise<T>;
   };
@@ -79,6 +80,20 @@ export async function sharedWorker<T>(
     !v.SITE_HOSTS?.split(",").some((site) => site.trim().toLowerCase() === host)
   )
     throw new Error("Workspace unavailable");
+  if (
+    v.REDLINE_ATTEMPT !== undefined ||
+    v.TEST_HOOKS !== undefined ||
+    v.TEST_HOOK_KEY !== undefined
+  ) {
+    if (
+      !env.REDLINE_APP ||
+      !v.REDLINE_ATTEMPT ||
+      v.TEST_HOOKS !== "1" ||
+      !v.TEST_HOOK_KEY
+    )
+      throw new Error("Fixture Worker unavailable");
+    return env.REDLINE_APP.forTenant({ ...props, TENANT });
+  }
   return env.SHARED_APP.forTenant({ ...props, TENANT });
 }
 

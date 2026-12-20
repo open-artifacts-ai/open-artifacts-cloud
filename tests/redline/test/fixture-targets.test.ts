@@ -112,3 +112,32 @@ it("pins both generated bus sides for credential use and revocation", () => {
   writeFileSync(join(dir, BUS_PAIR_SIDES_FILE), JSON.stringify([pair.busb]));
   expect(() => busPairSides(dir)).toThrow("leased generation");
 });
+
+it("binds the shared T19 handoff to the exact GitHub run and attempt", () => {
+  vi.stubEnv("GITHUB_RUN_ID", "50626777808");
+  vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
+  const desired = { ...snapshot(), attempt: "50626777808-2" };
+  for (const name of ["rl-a", "rl-b"] as const) {
+    Object.assign(desired.bindings[name], {
+      generation: 1,
+      topology: "shared",
+      slug: "rl-n-" + name.slice(-1) + "-" + desired.attempt,
+    });
+  }
+  const resolve = () =>
+    JSON.parse(resolveFixtureTargets(base, JSON.stringify(desired), false));
+  expect(resolve().a.app).toBe(
+    "https://rl-n-a-50626777808-2.open-artifacts-staging.app",
+  );
+  expect(resolve().b.content).toBe(
+    "https://rl-n-b-50626777808-2.open-artifacts-staging.page",
+  );
+  vi.stubEnv("GITHUB_RUN_ATTEMPT", "3");
+  expect(resolve).toThrow("attempt mismatch");
+  vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
+  desired.bindings["rl-a"].topology = "dedicated";
+  expect(resolve).toThrow("invalid physical");
+  desired.bindings["rl-a"].topology = "shared";
+  desired.bindings["rl-a"].slug = "rl-a";
+  expect(resolve).toThrow("invalid physical");
+});
