@@ -489,7 +489,11 @@ async function purgeRetained(
     (title !== null && title !== n.kv)
   )
     throw unavailable();
-  if (await cf.scriptExists(target, n.script))
+  // Migration preserves the dedicated rollback copy. Keep checking for it
+  // until the namespace has been emptied and the binding has been removed.
+  const retired =
+    ctx.env.DISPATCH_NAMESPACE_RETIRED === "1" && !ctx.env.DISPATCHER;
+  if (!retired && (await cf.scriptExists(target, n.script)))
     await cf.scriptDelete(target, n.script);
   if (kv && title) await cf.kvDelete(kv);
   if (await cf.r2Exists(n.r2)) {
