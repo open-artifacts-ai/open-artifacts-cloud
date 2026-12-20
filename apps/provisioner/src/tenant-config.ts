@@ -16,7 +16,8 @@ import {
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   REDLINE_ACTOR,
-  REGISTERED_SHARED,
+  REGISTERED_READY,
+  REGISTERED_TEARDOWN,
 } from "../../scheduler/src/provapi/fixture-expiry.js";
 import type { OpsEnv } from "./ops.js";
 
@@ -287,9 +288,9 @@ async function lookup(
         const slug = registeredSlug(v);
         const now = Date.now();
         const match = await env.PLATFORM_DB.prepare(`SELECT f.expires_at,
-          (f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL
+          (${REGISTERED_READY} AND f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL
           AND f.role_state<>'retiring' AND f.lease_id<>'released-'||f.signup_id) AS live
-          FROM ${REGISTERED_SHARED} AND i.id=?1 AND i.row_version=?2 AND f.signup_id=?3
+          FROM ${REGISTERED_TEARDOWN} AND i.id=?1 AND i.row_version=?2 AND f.signup_id=?3
           AND f.generation=?4 AND f.slug=?5 AND f.role IS ?6 AND i.owner_email=?7
           AND (f.role IS NOT NULL OR i.version=?8)`)
           .bind(

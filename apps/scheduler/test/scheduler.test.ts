@@ -1635,6 +1635,21 @@ describe("shared maintenance", () => {
     await cut();
     expect(cutSessions).toHaveBeenCalledWith(id);
     await db
+      .prepare("UPDATE jobs SET status='failed' WHERE id=?")
+      .bind(signup)
+      .run();
+    await expect(cut()).rejects.toThrow("Invalid isolated target");
+    await db
+      .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+      .bind(signup)
+      .run();
+    await db
+      .prepare("UPDATE installs SET state='deleting' WHERE id=?")
+      .bind(id)
+      .run();
+    await RedlineControl.prototype.purge.call(rpc, id);
+    expect(env.REDLINE_TASKS.purge).toHaveBeenCalledWith(id);
+    await db
       .prepare("UPDATE jobs SET actor_key='oidc:123' WHERE id=?")
       .bind(signup)
       .run();
