@@ -4,7 +4,7 @@
 // committed"). A {{NAME_<ENV>}} placeholder in a var is replaced by the
 // environment variable NAME (the value deploy-platform-worker.sh filled); an
 // unset or empty one exits 1, so a read-back never compares to a placeholder.
-// Usage: node scripts/ops/wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups
+// Usage: node scripts/ops/wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups
 // observability: true when the env block enables it (false when it says nothing).
 // signups: the env block's SIGNUPS_ENABLED as deployed (null when it has none).
 // alert-pins (the scheduler, design v7 4.8): "pinned" when the env block's
@@ -83,6 +83,7 @@ export interface RateLimit {
   period: number | undefined;
 }
 interface Block {
+  dispatch_namespaces?: { binding?: unknown; namespace?: unknown }[];
   durable_objects?: { bindings?: { name: string }[] };
   migrations?: { tag?: unknown }[];
   vars?: Record<string, unknown>;
@@ -145,6 +146,22 @@ function block(src: string, env: Env): Block {
   const b = JSON.parse(stripJsonc(src)).env?.[env] as Block | undefined;
   if (!b) throw new Error(`no env.${env} block`);
   return b;
+}
+
+/** Older tags require one environment-specific namespace. Only absence
+ * (or an empty list) can request the shared-only deployment path. */
+export function committedDispatcher(src: string, env: Env): boolean {
+  const { dispatch_namespaces: entries } = block(src, env);
+  if (entries === undefined) return false;
+  if (!Array.isArray(entries)) throw new Error("invalid dispatch_namespaces");
+  if (entries.length === 0) return false;
+  if (
+    entries.length !== 1 ||
+    entries[0]?.binding !== "DISPATCHER" ||
+    entries[0]?.namespace !== `oa-${env}`
+  )
+    throw new Error(`wrong ${env} DISPATCHER binding`);
+  return true;
 }
 
 /** Placeholders that may stay unset: the yearly prices, until they are made. */
@@ -344,6 +361,8 @@ export function dedicatedConfig(src: string, env: Env) {
   const config = JSON.parse(stripJsonc(src));
   const stage = config.env?.[env];
   if (!stage) throw new Error(`Missing ${env} config`);
+  if (stage.vars?.SHARED_ONLY === "1")
+    throw new Error("SHARED_ONLY requires the shared runtime");
   if (stage.vars) delete stage.vars.SHARED_NEW_SIGNUPS;
   if (stage.services) {
     if (
@@ -380,7 +399,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|vars|ratelimits|alert-pins|signups|billing|login|sharing-evidence|job-wait|consumers|producers|migration-tag|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups|billing|login|sharing-evidence|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -388,6 +407,9 @@ if (
     const src = readFileSync(file, "utf8");
     let out: unknown;
     if (what === "dedicated") out = dedicatedConfig(src, env);
+    else if (what === "dispatcher") out = committedDispatcher(src, env);
+    else if (what === "shared-only")
+      out = block(src, env).vars?.SHARED_ONLY === "1";
     else if (what === "vars")
       out = committedVars(
         process.env.SHARED_RUNTIME_STAGE !== "1"

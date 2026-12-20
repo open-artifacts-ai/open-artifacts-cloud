@@ -82,7 +82,6 @@ case "$env" in
   prod) P=p; ZONE=open-artifacts.app ;;
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
-NS="oa-$env"
 SHARED=""
 if [ "${SHARED_RUNTIME_STAGE:-0}" = 1 ]; then SHARED=1; fi
 export SHARED_RUNTIME_STAGE="${SHARED:-0}"
@@ -485,6 +484,26 @@ bundle_get() {
 # committed <app> <vars|ratelimits>: the tag's committed values for this env
 # (scripts/ops/wrangler-env.ts), placeholders filled from the environment.
 committed() { node --experimental-strip-types --no-warnings "$root/scripts/ops/wrangler-env.ts" "$root/apps/$1/wrangler.jsonc" "$env" "$2"; }
+# Derive the exact read-back from the release tag. Losing a binding by
+# accident must never authorize a deployment without dedicated routing.
+dispatcher_pre() {
+  DISPATCH_BINDING=""
+  local declared
+  declared="$(committed "$1" dispatcher)" || exit 1
+  case "$declared" in
+    true) DISPATCH_BINDING=DISPATCHER ;;
+    false)
+      [ -n "$SHARED" ] && [ "$(committed provisioning shared-only)" = true ] ||
+        { echo "$1 without DISPATCHER requires shared runtime and SHARED_ONLY=1" >&2; exit 1; }
+      ;;
+    *) echo "can't read $1 DISPATCHER declaration" >&2; exit 1 ;;
+  esac
+}
+dispatcher_bound() {
+  # Reject renamed namespaces and unrelated bindings using the reserved name.
+  expect "$1" '[.result.bindings[] | select(.type == "dispatch_namespace" or .name == "DISPATCHER") | [.type, .name, .namespace] | join(" ")] | join(",")' \
+    "${DISPATCH_BINDING:+dispatch_namespace DISPATCHER oa-$env}" "DISPATCHER"
+}
 # redact_vars <json object>: replaces values of known secret-shaped var names
 # with "<redacted>" so a misconfigured plain_text binding never prints a secret
 # to stderr on drift.
@@ -846,6 +865,7 @@ case "$target" in
     echo "$name: present in Secrets Store, modified $modified"
     ;;
   provisioner)
+    dispatcher_pre provisioner
     need PLATFORM_DB_ID; need SECRETS_STORE_ID; need SIGNUP_DAILY_CAP; need SIGNUPS_ENABLED
     welcome_declared provisioner
     if [ -n "$SHARED" ]; then
@@ -933,7 +953,7 @@ case "$target" in
       SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
     S="$(settings oa-$P-provisioner)"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
-    expect "$S" '.result.bindings[] | select(.name == "DISPATCHER") | .namespace' "$NS" "DISPATCHER"
+    dispatcher_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "RELEASES") | .bucket_name' "$bucket" "RELEASES"
     welcome_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "PROVISION_TOKEN") | "\(.type) \(.store_id) \(.secret_name)"' \
@@ -954,7 +974,7 @@ case "$target" in
       expect "$S" '.result.bindings[] | select(.name == "BROKER_REGISTRY") | .namespace_id' "$BROKER_REGISTRY_ID" "BROKER_REGISTRY"
       expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_REGISTRY") | .namespace_id' "$DIRECTORY_REGISTRY_ID" "DIRECTORY_REGISTRY"
     fi
-    names_are "$S" "${BILLING_DECLARED:+BILLING,}${SHARED:+BROKER_REGISTRY,DIRECTORY_REGISTRY,}DISPATCHER,${WAKE_DECLARED:+FLEET_WAKE,}${SHARED:+HOSTS,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${SHARED:+,SHARED_CONTROL}${WELCOME_DECLARED:+,WELCOME_EMAIL}"
+    names_are "$S" "${BILLING_DECLARED:+BILLING,}${SHARED:+BROKER_REGISTRY,DIRECTORY_REGISTRY,}${DISPATCH_BINDING:+DISPATCHER,}${WAKE_DECLARED:+FLEET_WAKE,}${SHARED:+HOSTS,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${SHARED:+,SHARED_CONTROL}${WELCOME_DECLARED:+,WELCOME_EMAIL}"
     signups_deployed "$S" oa-$P-provisioner
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
@@ -1437,6 +1457,7 @@ case "$target" in
     fi
     ;;
   dispatch)
+    dispatcher_pre dispatch
     need HOSTS_KV_ID
     need_workers oa-$P-auth-broker oa-$P-directory-broker
     # BILLING (#1568, when the tag declares it).
@@ -1454,7 +1475,7 @@ case "$target" in
     HOSTS_KV_ID="$HOSTS_KV_ID" deploy dispatch
     S="$(settings oa-$P-dispatch)"
     expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
-    expect "$S" '.result.bindings[] | select(.name == "DISPATCHER") | .namespace' "$NS" "DISPATCHER"
+    dispatcher_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "AUTH_BROKER") | .service' oa-$P-auth-broker "AUTH_BROKER"
     expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_BROKER") | .service' oa-$P-directory-broker "DIRECTORY_BROKER"
     shared_service "$S" SHARED_APP shared-app SharedGateway
@@ -1471,6 +1492,7 @@ case "$target" in
     [ -z "${names// /}" ] || { echo "oa-$P-dispatch has secrets '$names'; want none" >&2; exit 1; }
     ;;
   scheduler)
+    dispatcher_pre scheduler
     need PLATFORM_DB_ID; need EMAIL_ZONE_TAGS; need EMAIL_DAILY_LIMIT
     # An empty ALERT_TO fails the run (4.8): no alert is ever "sent" nowhere.
     need ALERT_TO; need ALERT_FROM; need SIGNUP_DAILY_CAP; need SIGNUPS_ENABLED
@@ -1617,7 +1639,7 @@ case "$target" in
     jobwait_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "ALERT_EMAIL") | .type' send_email "ALERT_EMAIL"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
-    expect "$S" '.result.bindings[] | select(.name == "DISPATCHER") | .namespace' "$NS" "DISPATCHER"
+    dispatcher_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "OA_ENV") | .text' "$env" "OA_ENV"
     expect "$S" '.result.bindings[] | select(.name == "EMAIL_QUOTA_ZONES") | .text' "$EMAIL_ZONE_TAGS" "EMAIL_QUOTA_ZONES"
     expect "$S" '.result.bindings[] | select(.name == "EMAIL_DAILY_LIMIT") | .text' "$EMAIL_DAILY_LIMIT" "EMAIL_DAILY_LIMIT"

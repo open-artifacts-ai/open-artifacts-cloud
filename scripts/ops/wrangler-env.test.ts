@@ -7,6 +7,7 @@ import {
   alertPinProblems,
   committedBilling,
   committedConsumers,
+  committedDispatcher,
   committedMigrationTag,
   committedRateLimits,
   committedSharingEvidence,
@@ -24,6 +25,27 @@ const cfg = (app: string) =>
   readFileSync(join(root, "apps", app, "wrangler.jsonc"), "utf8");
 
 describe("wrangler-env.ts", () => {
+  it("distinguishes a retired namespace from a malformed binding", () => {
+    const src = (entries: unknown) =>
+      JSON.stringify({ env: { prod: { dispatch_namespaces: entries } } });
+    const good = { binding: "DISPATCHER", namespace: "oa-prod" };
+    expect(committedDispatcher(src([good]), "prod")).toBe(true);
+    for (const entries of [undefined, []])
+      expect(committedDispatcher(src(entries), "prod")).toBe(false);
+    for (const entries of [
+      null,
+      {},
+      [good, good],
+      [{ ...good, namespace: "oa-staging" }],
+      [{ ...good, binding: "OTHER" }],
+    ])
+      expect(() => committedDispatcher(src(entries), "prod")).toThrow();
+    const tag = JSON.stringify({
+      env: { prod: { vars: { SHARED_ONLY: "1" } } },
+    });
+    expect(() => dedicatedConfig(tag, "prod")).toThrow(/shared runtime/);
+  });
+
   it.each(["staging", "prod"] as const)(
     "strips only %s shared bindings before bootstrap",
     (env) => {
