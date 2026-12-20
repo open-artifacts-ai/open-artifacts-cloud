@@ -49,6 +49,13 @@ export const retainedJob = (
 export const retainedCredential = (now: string, attempt?: string) =>
   `EXISTS (SELECT 1 FROM ${retainedJob(now, attempt)} AND json_extract(jobs.args,'$.revoke')=0)`;
 
+// A hook-only rotation changes the wake cache version but none of the
+// properties checked by the role probe. Carry forward only a matching
+// proof, immediately after the sealed write in the same D1 batch.
+export const ADVANCE_RETAINED_VERSION = `UPDATE staging_fixtures
+  SET verified_row_version=?1+1 WHERE install_id=?2 AND verified_row_version=?1
+  AND topology='shared' AND role_state='retained' AND changes()=1`;
+
 // Before publication, only the maintenance path can exercise a successor.
 // The proof rotates the hook and verifies an admin session without minting
 // credentials. Recheck both generations, the release and the absence of a

@@ -31,7 +31,9 @@ const paused = (
       AND (((old.released_at IS NULL AND old.expires_at>${now}) AND
         ${request} IN ('rl'||old.run_id||'-busb-resume','rl'||old.run_id||'-rl-busb-cleanup-resume'))
         OR (${request} GLOB 'resume-'||prior.id||'-[1-9]*-[1-9]*'
-          AND substr(${request},length('resume-'||prior.id||'-')+1) NOT GLOB '*[^0-9-]*' AND ${idle(now)}))))`;
+          AND (substr(${request},length('resume-'||prior.id||'-')+1) NOT GLOB '*[^0-9-]*'
+            AND substr(${request},length('resume-'||prior.id||'-')+1) NOT GLOB '*-*-*'
+            AND ${request} NOT GLOB '*-') AND ${idle(now)}))))`;
 
 const transition = (suspend: boolean, request: string, now: string) =>
   suspend
@@ -46,7 +48,7 @@ export const busAdmission = (
       suspend
         ? ""
         : `OR EXISTS (SELECT 1 FROM jobs done WHERE done.install_id=i.id AND done.signup_id=f.signup_id
-      AND done.kind='resume' AND done.status='done' AND done.request_id=?3 AND done.actor_key=f.created_by
+      AND done.kind='resume' AND done.status IN ('running','done') AND done.request_id=?3 AND done.actor_key=f.created_by
       AND EXISTS (SELECT 1 FROM ${busLease("?4")} AND ?3 IN ('rl'||g.run_id||'-busb-resume','rl'||g.run_id||'-rl-busb-cleanup-resume')))`
     })`;
 

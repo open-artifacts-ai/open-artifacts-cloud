@@ -1611,7 +1611,7 @@ it("resumes a failed owner's interrupted allocation purge only after expiry", as
   p.deleted(installId);
 });
 
-it.each(["bus", "member", "late", "wrong attempt"] as const)(
+it.each(["bus", "member", "late", "wrong attempt", "stale proof"] as const)(
   "rechecks the retained grant before rotating and sealing (%s)",
   async (scenario) => {
     const member = scenario === "member";
@@ -1657,12 +1657,23 @@ it.each(["bus", "member", "late", "wrong attempt"] as const)(
           : "rl815-3-creds-rl-busa",
       args: { revoke: false, recipientKey },
     });
+    const version = () =>
+      w.db.prepare("SELECT row_version FROM installs WHERE id=?").get(installId)
+        ?.row_version;
+    const verified = () =>
+      w.db
+        .prepare(
+          "SELECT verified_row_version FROM staging_fixtures WHERE install_id=?",
+        )
+        .get(installId)?.verified_row_version;
+    const before = Number(version());
+    const proof = scenario === "stale proof" ? before - 1 : before;
     const lease = member ? "member-" + id : "suite-815-3";
     w.db
       .prepare(
-        "UPDATE staging_fixtures SET lease_id=?,expires_at=?,verified_version=? WHERE install_id=?",
+        "UPDATE staging_fixtures SET lease_id=?,expires_at=?,verified_version=?,verified_row_version=? WHERE install_id=?",
       )
-      .run(lease, now + 60000, target, installId);
+      .run(lease, now + 60000, target, proof, installId);
     w.db
       .prepare(
         "INSERT INTO staging_fixture_leases(lease_id,install_id,generation,run_id,purpose,created_at,expires_at) VALUES (?,?,1,'815-3',?,?,?)",
@@ -1729,9 +1740,13 @@ it.each(["bus", "member", "late", "wrong attempt"] as const)(
     if (scenario === "wrong attempt") {
       expect(w.job(id)?.status).toBe("failed");
       expect(forTenant).not.toHaveBeenCalled();
+      expect(version()).toBe(before);
+      expect(verified()).toBe(proof);
       expect(key).toBe(old);
       return;
     }
+    expect(version()).toBe(before + 1);
+    expect(verified()).toBe(scenario === "stale proof" ? proof : before + 1);
     expect(key).not.toBe(old);
     expect(w.job(id)?.status).toBe("done");
     if (scenario === "late") {
@@ -1747,7 +1762,14 @@ it.each(["bus", "member", "late", "wrong attempt"] as const)(
   },
 );
 
-it.each(["normal", "recovery", "late hold"] as const)(
+it.each([
+  "normal",
+  "recovery",
+  "late hold",
+  "publish hold",
+  "publish error",
+  "replay",
+] as const)(
   "limits isolated bus suspension to the signed generation (%s)",
   async (scenario) => {
     const role = "rl-busb";
@@ -1798,11 +1820,15 @@ it.each(["normal", "recovery", "late hold"] as const)(
         requestId,
         args: kind === "suspend" ? { reason } : {},
       });
-      await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(
-        (error) => {
-          if (ok) throw error;
-        },
-      );
+      await runManage(
+        w.ctx,
+        event(id),
+        stepRunner(w.clock, {
+          twice: scenario === "replay" && kind === "resume" && ok,
+        }).step,
+      ).catch((error) => {
+        if (ok) throw error;
+      });
       expect(w.job(id)?.status).toBe(ok ? "done" : "failed");
       return id;
     };
@@ -1835,7 +1861,37 @@ it.each(["normal", "recovery", "late hold"] as const)(
         undefined,
         false,
       );
+      await transition(
+        "resume",
+        "resume-" + paused + "-815-4-7",
+        undefined,
+        false,
+      );
       await transition("resume", "resume-" + paused + "-815-4");
+    } else if (scenario === "publish hold" || scenario === "publish error") {
+      const put = env.HOSTS.put.bind(env.HOSTS);
+      vi.spyOn(env.HOSTS, "put").mockImplementation(
+        async (key, value, opts) => {
+          await put(key, value, opts);
+          if (key === host && value === "shared:" + installId) {
+            if (scenario === "publish error")
+              throw new Error("failed after write");
+            w.db
+              .prepare(
+                "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+              )
+              .run(installId);
+          }
+        },
+      );
+      await transition("resume", "rl815-3-busb-resume", undefined, false);
+      expect(w.status(installId)).toMatchObject({
+        state: "suspended",
+        serving_mode: "paused",
+      });
+      expect(await env.HOSTS.get(host)).toBe("paused:shared:" + installId);
+      expect(w.signin(installId)?.disabled).toBe(true);
+      return;
     } else if (scenario === "late hold") {
       redline.run.mockImplementationOnce(async () => {
         w.db
@@ -1858,6 +1914,12 @@ it.each(["normal", "recovery", "late hold"] as const)(
       expect.any(Number),
     );
     expect(control.run).not.toHaveBeenCalled();
+    expect(
+      redline.run.mock.calls.filter((call) => call.at(1) === "oa:resume"),
+    ).toHaveLength(1);
+    expect(await env.HOSTS.get(host)).toBe("shared:" + installId);
+    expect(w.signin(installId)).toMatchObject({ installId });
+    expect(w.signin(installId)?.disabled).toBeUndefined();
     expect(w.status(installId)).toMatchObject({
       state: "active",
       serving_mode: "serving",

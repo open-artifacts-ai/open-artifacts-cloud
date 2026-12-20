@@ -149,27 +149,39 @@ async function restoreBus(
     job.topology === "shared"
       ? "resume-" + job.id + "-" + attempt
       : "fixture-resume-" + job.id;
-  await lifecycleWrite(
-    {
-      ...a,
-      route: "R8",
-      reach: "own",
-      input: {
-        params: { id: job.install_id },
-        body: { requestId },
+  try {
+    await lifecycleWrite(
+      {
+        ...a,
+        route: "R8",
+        reach: "own",
+        input: {
+          params: { id: job.install_id },
+          body: { requestId },
+        },
       },
-    },
-    {
-      suspendId: job.id,
-      check: guard(
-        a.env,
-        sql + " AND j.id=?6 AND j.request_id=?7",
-        ...bindings,
-        job.id,
-        job.request_id,
-      ),
-    },
-  );
+      {
+        suspendId: job.id,
+        check: guard(
+          a.env,
+          sql + " AND j.id=?6 AND j.request_id=?7",
+          ...bindings,
+          job.id,
+          job.request_id,
+        ),
+      },
+    );
+  } catch (e) {
+    // Selection is advisory. A missing historical lease or a concurrent
+    // change can refuse recovery without invalidating unrelated repairs.
+    if (
+      job.topology === "shared" &&
+      e instanceof ApiError &&
+      ["forbidden", "invalid_state", "job_in_progress"].includes(e.code)
+    )
+      return;
+    throw e;
+  }
 }
 
 // Interrupted prepares resume the same generation. Reservation, signup,

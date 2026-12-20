@@ -1,5 +1,6 @@
 import { TEST_MEMBER } from "@oa/provisioning-contract";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ADVANCE_RETAINED_VERSION } from "../../scheduler/src/provapi/fixture-credentials.js";
 import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   BUS_TEST_SUSPENSION,
@@ -981,6 +982,10 @@ it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
         expires_at: expiry,
       });
     }
+    if (!isMember)
+      expect((await issue("1", "rl123-1-creds-" + role)).code).toBe(
+        "forbidden",
+      );
     expect((await issue("1")).code).toBe("forbidden");
     expect((await issue("2", requestId + "-forged")).code).toBe("forbidden");
     const publish = (generation: number) =>
@@ -1053,6 +1058,12 @@ it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
         .first("n"),
     ).toBe(1);
     await db
+      .prepare("UPDATE staging_fixture_sets SET target=?")
+      .bind(target)
+      .run();
+    expect(await deliver("2")).toBe("blob");
+    await seal();
+    await db
       .prepare(
         "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
       )
@@ -1065,6 +1076,36 @@ it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
         .bind(jobId)
         .first("sealed"),
     ).toBe("blob");
+    if (isMember) {
+      // Model rotateShared's hook-only row bump and sealed write on D1.
+      // No reconcile tick occurs before either subsequent signed mint.
+      const rotate = async (job: string) => {
+        const before = await db
+          .prepare("SELECT row_version FROM installs WHERE id=?")
+          .bind(id)
+          .first<number>("row_version");
+        await db.batch([
+          db
+            .prepare(
+              "UPDATE installs SET row_version=row_version+1 WHERE id=? AND row_version=?",
+            )
+            .bind(id, before),
+          db
+            .prepare(
+              "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
+            )
+            .bind(job, id),
+          db.prepare(ADVANCE_RETAINED_VERSION).bind(before, id),
+          db.prepare("UPDATE jobs SET status='done' WHERE id=?").bind(job),
+        ]);
+      };
+      await rotate(revoke.body.job.id);
+      const again = await issue("4", "test-member-123-4");
+      expect(again.status, again.code).toBe(202);
+      await rotate(again.body.job.id);
+      const next = await issue("5", "test-member-123-5");
+      expect(next.status, next.code).toBe(202);
+    }
   },
 );
 
@@ -1144,6 +1185,19 @@ it.each(["resume", "cleanup", "recovery"])(
         .bind(id)
         .run();
       expect((await resume(recovery)).code).toBe("forbidden");
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='serving' WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
+      expect(await repair()).toEqual([]);
+      await db
+        .prepare(
+          "UPDATE install_lifecycle SET serving_mode='paused' WHERE install_id=?",
+        )
+        .bind(id)
+        .run();
       expect(await repair()).toEqual([{ request_id: recovery }]);
       expect(await repair()).toHaveLength(1);
       await db
@@ -1173,7 +1227,7 @@ it.each(["resume", "cleanup", "recovery"])(
       const restarted = await resume(rid);
       expect(restarted.status, restarted.code).toBe(202);
       await db
-        .prepare("UPDATE jobs SET status='done' WHERE id=?")
+        .prepare("UPDATE jobs SET status='running' WHERE id=?")
         .bind(restarted.body.job.id)
         .run();
       await db
@@ -1181,6 +1235,13 @@ it.each(["resume", "cleanup", "recovery"])(
           "UPDATE install_lifecycle SET serving_mode='serving',suspended_at=NULL,suspend_reason=NULL WHERE install_id=?",
         )
         .bind(id)
+        .run();
+      const replay = await resume(rid);
+      expect(replay.status, replay.code).toBe(202);
+      expect(replay.body.job.id).toBe(restarted.body.job.id);
+      await db
+        .prepare("UPDATE jobs SET status='done' WHERE id=?")
+        .bind(restarted.body.job.id)
         .run();
       expect((await resume(rid)).body.job.id).toBe(restarted.body.job.id);
     }
