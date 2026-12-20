@@ -132,7 +132,7 @@ describe("doClassCheck", () => {
   it.each(["provisioner", "dispatch", "shared-app"])(
     "refuses a production %s DO downgrade or missing migration path",
     async (app) => {
-      await expect(check({ [app]: { tag: "v2" } }, [app])).rejects.toThrow(
+      await expect(check({ [app]: { tag: "v99" } }, [app])).rejects.toThrow(
         "Repair forward",
       );
     },
@@ -143,10 +143,15 @@ describe("doClassCheck", () => {
       await expect(
         check({ "shared-app": live }, ["shared-app"]),
       ).rejects.toThrow("after bootstrap");
-    expect(
-      (await check({ "shared-app": { tag: "v1" } }, ["shared-app"])).problems,
-    ).toEqual([]);
   });
+
+  it.each(["v1", "v2"])(
+    "accepts live shared-app %s on the v1 to v2 migration path",
+    async (tag) => {
+      const result = await check({ "shared-app": { tag } }, ["shared-app"]);
+      expect(result.problems).toEqual([]);
+    },
+  );
 
   it("names every Worker that changes", async () => {
     const r = await check(

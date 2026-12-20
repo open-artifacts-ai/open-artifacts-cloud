@@ -48,11 +48,15 @@ probe() {
     return 1
   fi
   [ "$code" = 200 ] || return 1
-  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg mode "$mode" --arg recall "$cfg_recall_index" '.success == true and
+  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg script "oa-$P-shared-app" --arg mode "$mode" --arg recall "$cfg_recall_index" '.success == true and
     (.result.bindings | any(.name=="FILES" and .bucket_name==$bucket)) and
     (.result.bindings | any(.name=="TENANT_CONFIG" and .service==$service and .entrypoint=="WorkspaceWakeConfig")) and
     (.result.bindings | any(.name=="WORKSPACE_DB" and .class_name=="WorkspaceDbDO")) and
     ($mode != "post" or (
+      ([.result.bindings[] | select(.name=="ASSISTANT_AGENT")] |
+        length == 1 and .[0].type == "durable_object_namespace" and
+        .[0].class_name == "AssistantAgent" and
+        (.[0].script_name == null or .[0].script_name == $script)) and
       if $recall != "" then
         (.result.bindings | any(.name=="AI" and .type=="ai")) and
         (.result.bindings | any(.name=="RECALL_INDEX" and .type=="vectorize" and .index_name==$recall))

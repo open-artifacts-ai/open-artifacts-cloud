@@ -50,6 +50,7 @@
           { "name": "DIRECTORY_SYNC", "class_name": "DirectorySync" },
           { "name": "USER_PRESENCE", "class_name": "UserPresence" },
           { "name": "STREAM_HUB", "class_name": "StreamHub" },
+          { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
           { "name": "DOC_ROOM", "class_name": "DocRoom" }
         ]
       },
@@ -65,7 +66,8 @@
             "StreamHub",
             "DocRoom"
           ]
-        }
+        },
+        { "tag": "v2", "new_sqlite_classes": ["AssistantAgent"] }
       ],
       "ratelimits": [
         {
@@ -151,6 +153,7 @@
           { "name": "DIRECTORY_SYNC", "class_name": "DirectorySync" },
           { "name": "USER_PRESENCE", "class_name": "UserPresence" },
           { "name": "STREAM_HUB", "class_name": "StreamHub" },
+          { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
           { "name": "DOC_ROOM", "class_name": "DocRoom" }
         ]
       },
@@ -166,7 +169,8 @@
             "StreamHub",
             "DocRoom"
           ]
-        }
+        },
+        { "tag": "v2", "new_sqlite_classes": ["AssistantAgent"] }
       ],
       "ratelimits": [
         {

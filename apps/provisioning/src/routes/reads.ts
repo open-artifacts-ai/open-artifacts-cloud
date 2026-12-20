@@ -14,7 +14,10 @@ import {
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
-import { ACTIVE_MEMBER } from "../../../scheduler/src/provapi/fixture-registry.js";
+import {
+  ACTIVE_MEMBER,
+  STAGING_DB,
+} from "../../../scheduler/src/provapi/fixture-registry.js";
 import { billingTiersOf } from "../billing-tiers.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
@@ -47,7 +50,11 @@ import {
 } from "../services/cache.js";
 import { ipKeyOf } from "../services/counters.js";
 import { holdJob } from "../services/job-wait.js";
-import { fixtureActivity } from "../services/jobs.js";
+import {
+  fixtureActivity,
+  signedAttempt,
+  stagingRequest,
+} from "../services/jobs.js";
 import { redactAuditEntry } from "../services/pii.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
@@ -272,16 +279,33 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
     row.sealed !== null
   ) {
     const r = await a.env.PLATFORM_DB.prepare(
-      `UPDATE jobs SET sealed = NULL WHERE id = ? AND sealed IS NOT NULL
+      `UPDATE jobs SET sealed = NULL WHERE id = ?1 AND sealed = ?2
+       AND (((jobs.kind<>'redline_creds' OR jobs.signup_id IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.id=jobs.install_id AND i.topology='shared' AND i.test_hooks=1))
+         OR EXISTS (SELECT 1 FROM staging_fixtures f JOIN installs i
+          ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
+          WHERE f.install_id=jobs.install_id AND f.signup_id=jobs.signup_id
+          AND jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND f.created_by=jobs.actor_key
+          AND f.run_id=?3 AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
+          AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
+          AND f.purpose='run' AND f.provenance='create' AND f.topology='shared'
+          AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'
+          AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id
+          AND f.expires_at>?4 AND ${STAGING_DB}))
        ${
          p.oidcWorkflow === "test-member"
            ? `AND EXISTS(SELECT 1 FROM install_status st
           WHERE st.install_id=jobs.install_id AND ${ACTIVE_MEMBER})`
            : ""
        }
-       RETURNING ? AS sealed`,
+       RETURNING ?2 AS sealed`,
     )
-      .bind(row.id, row.sealed)
+      .bind(
+        row.id,
+        row.sealed,
+        stagingRequest(a) ? signedAttempt(p) : null,
+        Date.now(),
+      )
       .first<{ sealed: string }>();
     sealed = r?.sealed ?? null;
   }

@@ -973,6 +973,22 @@ async function isolatedTarget(env: Env, id: string) {
 
 // This control has no snapshot, transfer, migration or self-test RPCs.
 export class RedlineControl extends WorkerEntrypoint<Env> {
+  // Once a run closes the serving gateway refuses every request, including
+  // token deletion. Only a matching unsealed mint may revoke the closed run.
+  async compensateMint(id: string, jobId: string) {
+    const target = await isolatedTarget(this.env, id);
+    const closed =
+      await this.env.PLATFORM_DB.prepare(`SELECT 1 FROM jobs j JOIN staging_fixtures f
+      ON f.install_id=j.install_id AND f.signup_id=j.signup_id
+      WHERE j.id=? AND j.install_id=? AND j.kind='redline_creds' AND j.actor_kind='oidc'
+      AND j.actor_key=f.created_by AND j.status IN ('running','failed') AND j.sealed IS NULL
+      AND (f.lease_id='released-'||f.signup_id OR f.expires_at<=? OR f.expiry_started_at IS NOT NULL)`)
+        .bind(jobId, id, Date.now())
+        .first();
+    if (!closed) return false;
+    await target.cutSessions(id, true);
+    return true;
+  }
   version() {
     return isolatedTasks(this.env).version();
   }
