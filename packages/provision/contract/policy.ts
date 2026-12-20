@@ -13,10 +13,36 @@ export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
-// Public #5211 / #5212 (v0.544.0): hosted built-in agent & AI credit routes
-// gated behind agents.hosted_ai (and interactive sessions on billing routes).
-const HOSTED_AI_ROUTES: ReadonlyMap<string, HostedContract["routes"][string]> =
-  new Map([
+const connectorRule = {
+  auth: "org",
+  action: "mcp.connect",
+  interactive: true,
+  runtimeFlags: ["ai.connectors"],
+} satisfies HostedContract["routes"][string];
+
+const REVIEWED_ROUTES: ReadonlyMap<string, HostedContract["routes"][string]> =
+  new Map<string, HostedContract["routes"][string]>([
+    // Public #5313 (v0.550.0): personal MCP connectors.
+    ["DELETE /api/v1/ai/connectors/:id", connectorRule],
+    ["GET /api/v1/ai/connectors", connectorRule],
+    ["GET /api/v1/ai/connectors/oauth/callback", connectorRule],
+    ["PATCH /api/v1/ai/connectors/:id", connectorRule],
+    ["POST /api/v1/ai/connectors", connectorRule],
+    ["POST /api/v1/ai/connectors/:id/refresh", connectorRule],
+    ["POST /api/v1/ai/connectors/oauth/start", connectorRule],
+    ["POST /api/v1/ai/connectors/test", connectorRule],
+    ["PUT /api/v1/ai/connectors/:id/assistants/:assistantKey", connectorRule],
+    // Public #5261 (v0.551.0): live presentations.
+    [
+      "POST /api/v1/artifacts/:id/presentation",
+      {
+        auth: "artifact",
+        action: "view",
+        signedIn: true,
+        runtimeFlags: ["slides.live_present"],
+      },
+    ],
+    // Public #5211 / #5212 (v0.544.0): hosted AI and billing.
     [
       "GET /api/v1/billing/ai-credits",
       {
@@ -207,12 +233,11 @@ function compatibleAddition(
           interactive: true,
           runtimeFlags: ["agents.consolidated_view"],
         } satisfies HostedContract["routes"][string]);
-      // Public #5211 / #5212 (v0.544.0): hosted built-in agent & AI credit
-      // routes gated behind agents.hosted_ai (billing routes also interactive).
-      // Check before gate reuse so dropping the flag or interactive gate fails.
+      // Check exact gates before reuse so dropping a flag or session
+      // requirement cannot pass as an ordinary scoped route.
       if (table === "routes") {
-        const hostedAiRule = HOSTED_AI_ROUTES.get(key);
-        if (hostedAiRule) return isDeepStrictEqual(rule, hostedAiRule);
+        const reviewed = REVIEWED_ROUTES.get(key);
+        if (reviewed) return isDeepStrictEqual(rule, reviewed);
       }
       // Reusing a known scoped gate needs no duplicate cloud entry. A new
       // permission, security exemption or deny-only disposition needs review.

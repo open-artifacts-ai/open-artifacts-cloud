@@ -493,6 +493,87 @@ describe("semantic compatibility", () => {
     }
   });
 
+  const connector = {
+    auth: "org",
+    action: "mcp.connect",
+    interactive: true,
+    runtimeFlags: ["ai.connectors"],
+  } satisfies HostedContract["routes"][string];
+  const reviewedRoutes: HostedContract["routes"] = {
+    "DELETE /api/v1/ai/connectors/:id": connector,
+    "GET /api/v1/ai/connectors": connector,
+    "GET /api/v1/ai/connectors/oauth/callback": connector,
+    "PATCH /api/v1/ai/connectors/:id": connector,
+    "POST /api/v1/ai/connectors": connector,
+    "POST /api/v1/ai/connectors/:id/refresh": connector,
+    "POST /api/v1/ai/connectors/oauth/start": connector,
+    "POST /api/v1/ai/connectors/test": connector,
+    "PUT /api/v1/ai/connectors/:id/assistants/:assistantKey": connector,
+    "POST /api/v1/artifacts/:id/presentation": {
+      auth: "artifact",
+      action: "view",
+      signedIn: true,
+      runtimeFlags: ["slides.live_present"],
+    },
+  };
+
+  for (const [route, rule] of Object.entries(reviewedRoutes)) {
+    it(`requires the exact reviewed gate for ${route}`, () => {
+      const next = fresh();
+      next.routes[route] = rule;
+      expect(report(bootstrap, next).ok).toBe(true);
+      expect(report(next, bootstrap).ok).toBe(false);
+
+      const moved = fresh();
+      moved.routes[`${route}/extra`] = rule;
+      expect(report(bootstrap, moved).ok).toBe(false);
+
+      const unflagged = { ...rule };
+      delete unflagged.runtimeFlags;
+      const noSession = { ...rule };
+      delete noSession.interactive;
+      if (noSession.auth === "artifact") delete noSession.signedIn;
+      const rejected: HostedContract["routes"][string][] = [
+        unflagged,
+        noSession,
+        { ...rule, runtimeFlags: ["docs.enabled"] },
+        { ...rule, readOnlyToken: true },
+        Object.assign({}, rule, { action: "artifact.create" }),
+        Object.assign({}, rule, {
+          auth: rule.auth === "org" ? "artifact" : "org",
+        }),
+        rule.auth === "org"
+          ? Object.assign({}, rule, { signedIn: true })
+          : { ...rule, interactive: true },
+        rule.auth === "org"
+          ? { auth: "org", action: "mcp.connect" }
+          : { auth: "artifact", action: "view" },
+      ];
+      for (const other of rejected) {
+        const changed = fresh();
+        changed.routes[route] = other;
+        const label = JSON.stringify(changed.routes[route]);
+        expect(report(bootstrap, changed).ok, label).toBe(false);
+        expect(report(next, changed).ok, label).toBe(false);
+      }
+    });
+  }
+
+  it("allows the reviewed routes with an unbound v7 AssistantAgent only", () => {
+    const next = fresh();
+    Object.assign(next.routes, reviewedRoutes);
+    next.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
+    expect(report(bootstrap, next).ok).toBe(true);
+    next.bindings.ASSISTANT_AGENT = {
+      type: "durable_object_namespace",
+      className: "AssistantAgent",
+    };
+    const bound = report(bootstrap, next);
+    expect(bound.ok).toBe(false);
+    expect(bound.text).toContain("review add bindings ASSISTANT_AGENT");
+    expect(bound.text).toContain("review add durableObjects AssistantAgent");
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();
