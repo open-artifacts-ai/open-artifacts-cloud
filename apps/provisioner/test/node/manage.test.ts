@@ -53,6 +53,7 @@ import {
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   DAY,
+  EXPIRY_SWITCH,
   FIXTURE_ACTOR,
   type Fixture,
   fixtureUpgradeHash,
@@ -453,6 +454,7 @@ describe("staging fixture expiry", () => {
     "origin",
     "prod",
     "database",
+    "expiry-disabled",
     "claim",
   ])(
     "refuses a stale or forged expiry under the worker's lease (%s)",
@@ -493,6 +495,10 @@ describe("staging fixture expiry", () => {
             w.db.exec(
               "UPDATE installs SET app_host='canary.open-artifacts.app' WHERE slug='canary'",
             );
+          if (fault === "expiry-disabled")
+            w.db
+              .prepare("UPDATE platform_state SET value=0 WHERE key=?")
+              .run(EXPIRY_SWITCH);
           if (fault === "claim")
             w.db.exec(`CREATE TRIGGER IF NOT EXISTS race AFTER UPDATE OF lease ON installs
           WHEN NEW.lease IS NOT NULL BEGIN UPDATE staging_fixtures SET lease_id='raced' WHERE install_id=NEW.id; END;`);
@@ -551,6 +557,27 @@ describe("staging fixture expiry", () => {
     await p.execute(await p.phase(LEGACY_MS, s.installId, "discard"));
     p.deleted(s.installId);
     expect(w.install(s.installId)).toBeFalsy();
+  });
+  it("refuses a discard if expiry is switched off after claiming the failed signup", async () => {
+    const s = seedCreate(w, { ...create, version: "0.30.0" });
+    await expect(
+      runCreate(w.ctx, event(s.jobId), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    const p = policy(w);
+    await p.tick();
+    const job = await p.phase(LEGACY_MS, s.installId, "discard");
+    w.db.exec(`CREATE TRIGGER stop_expiry AFTER UPDATE OF expiry_started_at ON staging_fixtures
+      WHEN NEW.expiry_started_at IS NOT NULL BEGIN
+      UPDATE platform_state SET value=0 WHERE key='${EXPIRY_SWITCH}'; END;`);
+    await expect(
+      runManage(w.ctx, event(job), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(p.lookup(s.installId)?.expiry_started_at).toBe(w.clock.t);
+    expect(p.lookup(s.installId)?.expiry_verified_at).toBeNull();
+    expect(w.status(s.installId)?.state).toBe("failed");
+    expect(
+      w.get("SELECT 1 FROM signup_secret WHERE signup_id=?", s.jobId),
+    ).toBeTruthy();
   });
   it("uses managed purge when a failed create allocated resources", async () => {
     const s = seedCreate(w, create);

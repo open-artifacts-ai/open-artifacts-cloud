@@ -79,7 +79,7 @@ export async function dryRunExpiry(
   const version = expiryVersion(env);
   if (env.OA_ENV !== "staging" || origin !== STAGING_ORIGIN || !version)
     return { mode: "blocked" } as const;
-  const mode = await fixtureMode(env.PLATFORM_DB, version);
+  const mode = await fixtureMode(env.PLATFORM_DB, version, "expiry");
   if (mode === "blocked") return { mode } as const;
   const db = env.PLATFORM_DB;
   const lastPass = await getState(db, EXPIRY_PASS_KEY);
@@ -150,7 +150,7 @@ export async function expiryPass(
     return "blocked";
   const version = expiryVersion(env);
   if (!version) return "blocked";
-  const mode = await fixtureMode(env.PLATFORM_DB, version);
+  const mode = await fixtureMode(env.PLATFORM_DB, version, "expiry");
   if (mode === "blocked") return mode;
   const db = env.PLATFORM_DB;
   checkTime();

@@ -26,6 +26,7 @@ export const STAGING_APP = "open-artifacts-staging.app";
 export const STAGING_CONTENT = "open-artifacts-staging.page";
 export const FIXTURE_ACTOR = "system:staging-fixtures";
 export const REHEARSED = "staging_fixtures_rehearsed:v1";
+export const EXPIRY_SWITCH = "staging_fixture_expiry_enabled:v1";
 export const BUS_TEST_SUSPENSION = "red-line hosted bus (#1954)";
 export const MAX_HOPS = 4;
 export const DAY = 86_400_000;
@@ -87,13 +88,23 @@ export const STAGING_DB = `EXISTS (
 export const ENABLED = `${STAGING_DB} AND EXISTS (
   SELECT 1 FROM platform_state WHERE key='${REHEARSED}' AND value>0
 )`;
+// The combined rehearsal permits signed role maintenance. Automatic cleanup
+// additionally needs an explicit opt-in, including on every renewed claim.
+export const EXPIRY_ENABLED = `${ENABLED} AND EXISTS (
+  SELECT 1 FROM platform_state WHERE key='${EXPIRY_SWITCH}' AND value=1
+)`;
 export const VERIFIED = `EXISTS (SELECT 1 FROM platform_state
   WHERE key='platform_verified:' || staging_fixture_sets.target)`;
 
-export async function fixtureMode(db: D1Database, version: string) {
+export async function fixtureMode(
+  db: D1Database,
+  version: string,
+  duty: "roles" | "expiry" = "roles",
+) {
   if (!stable(version)) return "blocked";
+  const gate = duty === "expiry" ? EXPIRY_ENABLED : ENABLED;
   const r = await db
-    .prepare(`SELECT (${ENABLED}) AS enabled
+    .prepare(`SELECT (${gate}) AS enabled
     WHERE ${STAGING_DB} AND EXISTS (SELECT 1 FROM platform_state WHERE key='platform_verified:' || ?1)`)
     .bind(version)
     .first<{ enabled: number }>();

@@ -17,7 +17,9 @@ import {
 } from "../src/provapi/fixture-expiry.js";
 import {
   DAY,
+  EXPIRY_SWITCH,
   FIXTURE_ACTOR,
+  fixtureMode,
   REHEARSED,
   STAGING_APP,
   STAGING_CONTENT,
@@ -170,6 +172,11 @@ beforeEach(async () => {
   await install(installId(), host("canary"));
   await mark("platform_verified:1.2.3");
   await mark(REHEARSED);
+  await insert("platform_state", {
+    key: EXPIRY_SWITCH,
+    value: 1,
+    updated_at: NOW,
+  });
 });
 
 describe("staging fixture expiry", () => {
@@ -206,6 +213,80 @@ describe("staging fixture expiry", () => {
     expect(await dryRunExpiry(env, STAGING_ORIGIN, NOW + 360000)).toMatchObject(
       { missed: true, oldestOverdueMs: 0 },
     );
+  });
+  it("keeps expiry in preview while rehearsed roles are active, even on a missed-pass wake", async () => {
+    const { id } = await seed("t-registered");
+    const legacy = await seed("t-legacy", { legacy: true });
+    const [candidate] = await due();
+    await rows("DELETE FROM platform_state WHERE key=?", EXPIRY_SWITCH);
+    expect(await fixtureMode(db, "1.2.3")).toBe("active");
+    expect(await dryRunExpiry(env, STAGING_ORIGIN, NOW)).toMatchObject({
+      mode: "observe",
+      due: 1,
+      backfill: 1,
+      missed: true,
+    });
+    const wake = wakeBatch([1], NOW, { kind: "staging_install_ttl" });
+    expect(await fleetWake(wake.batch, env, NOW)).toBe("ok");
+    expect(await getState(db, EXPIRY_PASS_KEY)).toBe(NOW);
+    expect(await insertFixtureExpiry(env, candidate, NOW)).toBeNull();
+    await db.prepare(BACKFILL).bind(NOW).run();
+    expect(
+      await rows(
+        "SELECT 1 FROM staging_fixtures WHERE install_id=?",
+        legacy.id,
+      ),
+    ).toEqual([]);
+    expect(await jobs()).toEqual([]);
+    expect(env.MANAGE_INSTALL.created).toHaveLength(0);
+    for (const value of [0, 2]) {
+      await rows(
+        "INSERT OR REPLACE INTO platform_state(key,value,updated_at) VALUES (?,?,?)",
+        EXPIRY_SWITCH,
+        value,
+        NOW,
+      );
+      expect(await tick(NOW + value + 1)).toBe("observe");
+    }
+    expect(await jobs()).toEqual([]);
+    await rows("UPDATE platform_state SET value=1 WHERE key=?", EXPIRY_SWITCH);
+    expect(await tick(NOW + 120000)).toBe("active");
+    expect(await jobs()).toMatchObject([{ install_id: id, kind: "delete" }]);
+    expect(
+      await rows(
+        "SELECT install_id FROM staging_fixtures WHERE install_id=?",
+        legacy.id,
+      ),
+    ).toEqual([{ install_id: legacy.id }]);
+  });
+  it("never enrolls a personal shared workspace by prefix when expiry is enabled", async () => {
+    const token = jobId();
+    const opts = { shared: true, legacy: true, actor: "token:" + token };
+    const personal = await seed("t-personal", opts);
+    const fixture = await seed("t-fixture", opts);
+    await rows(
+      "UPDATE jobs SET token_id=? WHERE id IN (?,?)",
+      token,
+      personal.signup,
+      fixture.signup,
+    );
+    await rows(
+      "UPDATE installs SET owner_email='personal@example.test' WHERE id=?",
+      personal.id,
+    );
+    expect(await dryRunExpiry(env, STAGING_ORIGIN, NOW)).toMatchObject({
+      mode: "active",
+      backfill: 1,
+      unclassified: 1,
+      unclassifiedByReason: { unprovenLegacy: 1 },
+    });
+    await db.prepare(BACKFILL).bind(NOW).run();
+    expect(await rows("SELECT install_id FROM staging_fixtures")).toEqual([
+      { install_id: fixture.id },
+    ]);
+    expect((await due(NOW + LEGACY_MS)).map((f) => f.install_id)).toEqual([
+      fixture.id,
+    ]);
   });
   it("refuses a production mt decoy, wrong origin, wrong DB, missing rehearsal and stale platform", async () => {
     await seed("mt-test-decoy");

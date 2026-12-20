@@ -2,6 +2,7 @@
 import { expect } from "vitest";
 import { STAGING_ORIGIN } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
+  EXPIRY_SWITCH,
   FIXTURE_ACTOR,
   REHEARSED,
   STAGING_APP,
@@ -17,7 +18,7 @@ export function policy(w: World) {
     .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,rl_ns,inputs_hash,state,created_at,updated_at)
     VALUES ('iabcdefghjkm','canary',?,?,'owner@example.test',8000008,'h','active',1,1)`)
     .run("canary." + STAGING_APP, "canary." + STAGING_CONTENT);
-  for (const key of [REHEARSED, "platform_verified:" + V2])
+  for (const key of [REHEARSED, EXPIRY_SWITCH, "platform_verified:" + V2])
     w.db
       .prepare(
         "INSERT INTO platform_state(key,value,updated_at) VALUES (?,1,1)",

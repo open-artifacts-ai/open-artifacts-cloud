@@ -733,7 +733,7 @@ The fleet checks every pending migration against the released SQL. A destructive
 
 If R5 reports `migration_held` during observation, check the staging `upgrade.held` audit entry for the pending files. Pin review and fleet approval do not authorize a retained install to cross a hold. R5 stops before R26 issues credentials, so a missing sealed hook key in T19 can be a consequence of that failure. Retrying the same upgrade against the same install cannot clear the hold.
 
-Check the newest verified staging tag, canary and combined rehearsal status first. In observation mode, stop and report the blocked rehearsal to the staging owner. The rehearsal marker also enables expiry. Once management is active, use signed fixture preparation and cutover to verify and lease a replacement on a distinct host. Confirm the new ID and version before rerunning the gate for the current tag. Keep the separate disposable migration tests enabled.
+Check the newest verified staging tag, canary and combined rehearsal status first. In observation mode, stop and report the blocked rehearsal to the staging owner. The rehearsal marker permits role replacement while automatic expiry can remain in observation. Once management is active, use signed fixture preparation and cutover to verify and lease a replacement on a distinct host. Confirm the new ID and version before rerunning the gate for the current tag. Keep the separate disposable migration tests enabled.
 
 Keep `REDLINE_SHARED_RUNS` consistent on staging provisioning and scheduler. Both default off. With `"1"`, the signed run supplies its own `rl-a` and `rl-b` identities. Maintenance verifies the retained bus and member roles, carries any existing app bindings through unchanged for rollback, and skips repairs of the old app pair. A reader in legacy mode refuses to publish a set missing its required pair. Verify a fresh nightly and a rollback before considering separate retirement of those installations.
 
@@ -749,7 +749,9 @@ Before a session the runner checks the exact origin, healthy version, install ID
 
 ### Automatic staging install expiry
 
-Migration 0025 adds the claim and deletion receipt to the registry. Admission records the first create job, physical install, signup, creator, topology and lease together. A replay returns the same admission. The scheduler checks the staging environment, exact hosts, staging canary and verified Worker tag. Without the combined rehearsal marker it reports candidates and a heartbeat only. The provisioning API cannot switch modes.
+Migration 0025 adds the claim and deletion receipt to the registry. Admission records the first create job, physical install, signup, creator, topology and lease together. A replay returns the same admission. The scheduler checks the staging environment, exact hosts, staging canary and verified Worker tag. Automatic expiry requires both the combined rehearsal marker and `staging_fixture_expiry_enabled:v1` set to exactly `1` in staging `platform_state`. If either is absent or disabled, the expiry pass reports candidates and a heartbeat only. The provisioning API cannot switch modes.
+
+Before enabling replacement alone, verify that the staging scheduler, provisioning API and provisioner all run the split controls. Older versions treated rehearsal alone as authorization for cleanup. Check that the signed role path reports `active` and the expiry preview reports `observe`. Review the due counts, holds and ownership evidence before separately enabling expiry. Disabling expiry stops new claims and subsequent guarded steps. It cannot undo completed operations. Before rolling back to a version with one control, return both duties to observation and verify that no cleanup jobs are in flight.
 
 | Fixture | When it becomes due |
 | --- | --- |

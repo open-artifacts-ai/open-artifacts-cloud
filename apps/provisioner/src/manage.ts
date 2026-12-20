@@ -63,6 +63,7 @@ import {
 import {
   ACTIVE_MEMBER,
   ENABLED,
+  EXPIRY_ENABLED,
   FIXTURE_ACTOR,
   FIXTURES,
   type Fixture,
@@ -727,7 +728,7 @@ async function operate(
               AND NOT EXISTS (SELECT 1 FROM installs WHERE id=?1)
               AND NOT EXISTS (SELECT 1 FROM hosts WHERE install_id=?1)
               AND NOT EXISTS (SELECT 1 FROM shared_workspaces WHERE install_id=?1)
-              AND suspended_at IS NULL AND ${ENABLED}
+              AND suspended_at IS NULL AND ${EXPIRY_ENABLED}
               AND EXISTS(SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.id=?3
                 WHERE f.install_id=?1 AND f.expiry_started_at IS NOT NULL AND f.operator_hold=0
                 AND f.migration_held=0 AND j.install_id=f.install_id AND j.signup_id=f.signup_id

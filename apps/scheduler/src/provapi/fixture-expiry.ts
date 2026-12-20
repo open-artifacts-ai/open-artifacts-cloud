@@ -14,7 +14,7 @@ import {
 } from "@oa/provisioning-contract/system";
 import {
   DAY,
-  ENABLED,
+  EXPIRY_ENABLED,
   FIXTURE_ACTOR,
   fixtureJobHash,
   IDLE,
@@ -279,7 +279,7 @@ export const BACKFILL = `INSERT INTO staging_fixtures
     CASE WHEN ${TEST_INSTALL_CREATE} THEN ${RUN} ELSE s.signup_id END,
     coalesce((SELECT max(generation) FROM staging_fixtures old WHERE old.slug=st.slug),0)+1,
     'legacy-'||s.signup_id,coalesce(${ACTIVITY},?1)+${LEGACY_MS},${ACTIVITY},?1,?1
-  ${UNCLASSIFIED} AND ${PROVEN} AND ${ENABLED} ORDER BY st.created_at,st.install_id LIMIT 20
+  ${UNCLASSIFIED} AND ${PROVEN} AND ${EXPIRY_ENABLED} ORDER BY st.created_at,st.install_id LIMIT 20
   ON CONFLICT DO NOTHING`;
 
 export const DISCOVERY = `SELECT count(*) AS missing,
@@ -479,7 +479,7 @@ export const ROLE_LAG = `SELECT f.role, max(0,?1-proof.value) AS lagMs FROM stag
   JOIN platform_state proof ON proof.key='platform_verified:'||?2
   WHERE f.role_state='retained' AND f.verified_version IS NOT ?2 AND f.role IN (${names(roles)})`;
 export const GUARDED_PHASE = `${DUE} AND (${PHASE})=?3 AND f.install_id=?2 AND f.generation=?4
-  AND f.lease_id=?5 AND f.expires_at=?6 AND f.signup_id IS ?7 AND ${ENABLED}`;
+  AND f.lease_id=?5 AND f.expires_at=?6 AND f.signup_id IS ?7 AND ${EXPIRY_ENABLED}`;
 export const expiryParams = (f: ExpiryRow, now: number) => [
   now,
   f.install_id,
