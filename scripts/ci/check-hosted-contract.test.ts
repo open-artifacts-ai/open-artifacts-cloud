@@ -722,6 +722,49 @@ describe("semantic compatibility", () => {
     expect(bound.text).toContain("review add durableObjects AssistantAgent");
   });
 
+  it("accepts only the reviewed AssistantAgent binding after its unbound v7 SQLite introduction", () => {
+    const base = fresh();
+    base.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
+    const next = structuredClone(base);
+    next.bindings.ASSISTANT_AGENT = {
+      type: "durable_object_namespace",
+      className: "AssistantAgent",
+    };
+    expect(report(base, next).ok).toBe(true);
+    expect(report(next, base).ok).toBe(false);
+    const review = (before: HostedContract, after: HostedContract) =>
+      expect(report(before, after).text).toContain(
+        "review add bindings ASSISTANT_AGENT",
+      );
+    review(bootstrap, next);
+    const wrong = structuredClone(next);
+    wrong.bindings.ASSISTANT_AGENT = {
+      type: "durable_object_namespace",
+      className: "BusHub",
+    };
+    review(base, wrong);
+    wrong.bindings.ASSISTANT_AGENT = { type: "service" };
+    review(base, wrong);
+    const alias = structuredClone(base);
+    alias.bindings.OTHER_AGENT = next.bindings.ASSISTANT_AGENT;
+    expect(report(base, alias).ok).toBe(false);
+    const duplicate = structuredClone(alias);
+    duplicate.bindings.ASSISTANT_AGENT = next.bindings.ASSISTANT_AGENT;
+    review(alias, duplicate);
+    for (const step of [
+      { tag: "v8", storage: "sqlite" },
+      { tag: "v7", storage: "kv" },
+    ] as const) {
+      const earlier = structuredClone(base);
+      earlier.durableObjects.AssistantAgent = step;
+      const later = structuredClone(next);
+      later.durableObjects.AssistantAgent = step;
+      review(earlier, next);
+      review(base, later);
+      review(earlier, later);
+    }
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();
