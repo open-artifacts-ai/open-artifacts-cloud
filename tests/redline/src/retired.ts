@@ -1,11 +1,16 @@
-import { parse as parseYaml } from "yaml";
-import { pinnedContract } from "../../../packages/provision/contract/read.ts";
 import {
   SPLIT_RETIRED,
   type SurfaceCite,
   surfaceCiteGaps,
 } from "./retired-split.ts";
-import { type Citation, citedTestNames, resolveCitations } from "./surfaces.ts";
+import {
+  type Citation,
+  type ContractProofs,
+  citedTestNames,
+  pinnedProofs,
+  type Replacement,
+  resolveCitations,
+} from "./surfaces.ts";
 
 // #1235: live cases taken out of the red-line run, each with the failure it
 // was mapped to in the failure model (#1137, artifact hqiYYAsXZiP7Bxeu) and
@@ -21,25 +26,15 @@ export interface Retired {
   /** The failure-model id it guarded, or "none". */
   guards: string;
   why: string;
-  coveredBy: readonly Citation[];
+  coveredBy: readonly Replacement[];
 }
 
 const GUARD = "tests/redline/live/guard.test.ts";
-const MATRIX = "apps/server/test/authz.surface-matrix.test.ts";
 const HARNESS = "credentials (harness smoke)";
 
-/** The matrix's foreign PAT on every data and storage route, and its proof (#1224). */
-const FOREIGN_PAT_ON_DATA: Citation[] = [
-  {
-    file: MATRIX,
-    describe: "refusal mode writes nothing on the world space",
-    test: "every refusal-mode instance write, every caller, both target shapes",
-  },
-  {
-    file: MATRIX,
-    describe: "foreign credentials: another install's, valid there (#1137)",
-    test: "each works at A, the install that issued it, as B's owner id; at B it is no one",
-  },
+const FOREIGN_PAT_ON_DATA = [
+  { invariant: "authz.foreign_pat_refused" },
+  { invariant: "authz.surface_matrix_coverage" },
 ];
 /** The live PAT checks that stay: A's PAT at B on deployed installs (CRED-2). */
 const LIVE_PAT: Citation[] = [
@@ -74,30 +69,9 @@ export const RETIRED: readonly Retired[] = [
     guards: "none",
     why: "a product smoke with no isolation failure (failure model group C); the server's own tests pin the same text and statuses",
     coveredBy: [
-      {
-        file: "apps/server/test/llms.test.ts",
-        describe: "GET /llms.txt",
-        test: "app host: 200 plain text, cacheable, ETag/304, HEAD",
-      },
-      {
-        file: "apps/server/test/llms.test.ts",
-        describe: "GET /llms.txt",
-        test: "content host: 404; every other method: 405",
-      },
-      {
-        file: "apps/server/test/skeleton.test.ts",
-        describe: "skeleton",
-        test: "robots.txt on the app host: only the agent guides are open, including /skill/*.md",
-        // Pre-open-artifacts#5186 title still present at PUBLIC_PIN v0.535.3.
-        testAliases: [
-          "robots.txt on the app host: only the agent guides are open",
-        ],
-      },
-      {
-        file: "apps/server/test/skeleton.test.ts",
-        describe: "skeleton",
-        test: "robots.txt on the content host: everything is disallowed",
-      },
+      { invariant: "llms.app_host_only" },
+      { invariant: "robots.app_guides_only" },
+      { invariant: "robots.content_disallow_all" },
     ],
   },
   {
@@ -106,16 +80,8 @@ export const RETIRED: readonly Retired[] = [
     guards: "none",
     why: "the same as a: one release, one bundle",
     coveredBy: [
-      {
-        file: "apps/server/test/llms.test.ts",
-        describe: "GET /llms.txt",
-        test: "app host: 200 plain text, cacheable, ETag/304, HEAD",
-      },
-      {
-        file: "apps/server/test/skeleton.test.ts",
-        describe: "skeleton",
-        test: "robots.txt on the content host: everything is disallowed",
-      },
+      { invariant: "llms.app_host_only" },
+      { invariant: "robots.content_disallow_all" },
     ],
   },
   {
@@ -124,16 +90,8 @@ export const RETIRED: readonly Retired[] = [
     guards: "none",
     why: "the route was never built; enforcePolicy answers 404 for any route not in ROUTE_POLICY (failure model group C)",
     coveredBy: [
-      {
-        file: "apps/server/test/fixes.test.ts",
-        describe: "app host SPA fallback",
-        test: "API paths 404 as JSON, not SPA",
-      },
-      {
-        file: MATRIX,
-        describe: "coverage (derived from the router and the registries)",
-        test: "every mounted app route is listed (artifact surface, instance route or public)",
-      },
+      { invariant: "routes.api_404_json" },
+      { invariant: "authz.surface_matrix_coverage" },
     ],
   },
   {
@@ -294,186 +252,10 @@ export function citedTestGaps(
   return [];
 }
 
-/** The public CI that runs the matrix once more with hosted settings (#3158). */
-export const HOSTED_MATRIX_CI = {
-  file: ".github/workflows/ci.yml",
-  text: "test:authz:hosted",
-} as const;
-
-type Fields = Record<string, unknown>;
-const fields = (x: unknown): Fields =>
-  x && typeof x === "object" && !Array.isArray(x) ? (x as Fields) : {};
-const steps = (job: Fields) =>
-  Array.isArray(job.steps) ? job.steps.map(fields) : [];
-const blocking = (x: Fields) =>
-  x["continue-on-error"] === undefined || x["continue-on-error"] === false;
-const expression = (x: unknown) =>
-  typeof x === "string"
-    ? x.trim().replace(/^\$\{\{\s*([\s\S]+?)\s*\}\}$/, "$1")
-    : "";
-
-const envExpression = (value: unknown) =>
-  typeof value === "string" && /^\$\{\{[\s\S]*\}\}$/.test(value.trim())
-    ? expression(value)
-    : "";
-
-function triggers(on: unknown, event: string) {
-  if (Array.isArray(on)) return on.includes(event);
-  const events = fields(on);
-  if (!Object.hasOwn(events, event)) return false;
-  const filter = events[event];
-  if (filter === null) return true;
-  if (!filter || typeof filter !== "object" || Array.isArray(filter))
-    return false;
-  if (!Object.keys(filter).length) return true;
-  const { types, ...other } = fields(filter);
-  const required =
-    event === "merge_group"
-      ? ["checks_requested"]
-      : ["opened", "reopened", "synchronize"];
-  return (
-    !Object.keys(other).length &&
-    Array.isArray(types) &&
-    required.every((type) => types.includes(type))
-  );
-}
-
-// Resolve a real hosted axis independently of the shard ID and YAML layout.
-// Exclusions or a dynamic matrix need a new proof that hosted actually runs.
-function hostedCondition(strategy: unknown, condition: unknown): boolean {
-  const mx = fields(fields(strategy).matrix);
-  const axes = Object.entries(mx).filter(([axis]) => axis !== "include");
-  if (
-    axes.some(([, values]) => !Array.isArray(values) || !values.length) ||
-    "exclude" in mx
-  )
-    return false;
-  const selectors: string[] = [];
-  if (condition !== undefined) {
-    for (const clause of expression(condition).split(/\s*&&\s*/)) {
-      if (
-        /^steps\.[\w-]+\.outputs\.(release_only|docs_only)\s*!=\s*'true'$/.test(
-          clause,
-        )
-      )
-        continue;
-      const match = /^matrix\.([\w-]+)\s*==\s*'hosted'$/.exec(clause);
-      if (!match) return false;
-      selectors.push(match[1]);
-    }
-  }
-  if (strategy === undefined) return !selectors.length;
-  if (selectors.length !== 1) return false;
-  const key = selectors[0];
-  if (Array.isArray(mx.include))
-    return (
-      !axes.length && mx.include.some((row) => fields(row)[key] === "hosted")
-    );
-  return (
-    !("include" in mx) && Array.isArray(mx[key]) && mx[key].includes("hosted")
-  );
-}
-
-// Reading a result (or echoing it) cannot make the rollup fail. Require a
-// final success test, alone or ANDed with the other required jobs' tests.
-function assertsSuccess(step: Fields, dependency: string): boolean {
-  if (step.if !== undefined || !blocking(step) || typeof step.run !== "string")
-    return false;
-  const lines = step.run
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("#"));
-  const last = lines.pop();
-  if (
-    !last ||
-    lines.some((line) => !/^echo "[\w. :-]*\$[A-Za-z_]\w*"$/.test(line))
-  )
-    return false;
-  let found = false;
-  for (const check of last.split(/\s*&&\s*/)) {
-    const match =
-      /^\[\s+"\$(\w+)"\s+=\s+success\s+\]$/.exec(check) ??
-      /^test\s+"\$(\w+)"\s+=\s+success$/.exec(check);
-    if (!match) return false;
-    if (
-      envExpression(fields(step.env)[match[1]]) === `needs.${dependency}.result`
-    )
-      found = true;
-  }
-  return found;
-}
-
-function requiresSuccess(jobs: Fields, name: string) {
-  return Object.values(jobs)
-    .map(fields)
-    .some((job) => {
-      const needs = Array.isArray(job.needs) ? job.needs : [job.needs];
-      return (
-        needs.includes(name) &&
-        blocking(job) &&
-        expression(job.if) === "always()" &&
-        steps(job).some((step) => assertsSuccess(step, name))
-      );
-    });
-}
-
-function blockingCheck(
-  text: string | null,
-  kind: "matrix" | "contract",
-): string[] {
-  const why = (reason: string) => [
-    `${HOSTED_MATRIX_CI.file}: ${reason}: hosted ${kind} check must block PRs`,
-  ];
-  if (!text) return why("unreadable");
-  let workflow: Fields;
-  try {
-    workflow = fields(parseYaml(text));
-  } catch {
-    return why("not YAML");
-  }
-  for (const event of ["pull_request", "merge_group"])
-    if (!triggers(workflow.on, event))
-      return why(`missing or filtered ${event} trigger`);
-  const jobs = fields(workflow.jobs);
-  for (const [name, raw] of Object.entries(jobs)) {
-    const job = fields(raw);
-    if (job.if !== undefined || job.needs !== undefined || !blocking(job))
-      continue;
-    for (const step of steps(job)) {
-      if (typeof step.run !== "string" || !blocking(step)) continue;
-      const command = step.run.trim().replace(/[ \t]+/g, " ");
-      if (kind === "matrix") {
-        if (
-          !/^pnpm --filter @oa\/server (?:run )?test:authz:hosted$/.test(
-            command,
-          )
-        )
-          continue;
-        if (!hostedCondition(job.strategy, step.if)) continue;
-        if (!job.strategy || requiresSuccess(jobs, name)) return [];
-      } else if (
-        step.if === undefined &&
-        job.strategy === undefined &&
-        /^pnpm (?:run )?check-hosted-contract$/.test(command) &&
-        /^github\.event\.pull_request\.base\.sha\s*\|\|\s*github\.event\.merge_group\.base_sha$/.test(
-          envExpression(fields(step.env).BASE_SHA),
-        ) &&
-        requiresSuccess(jobs, name)
-      )
-        return [];
-    }
-  }
-  return why("missing command, unsafe condition or non-blocking rollup");
-}
-
-export const hostedMatrixCiGaps = (text: string | null) =>
-  blockingCheck(text, "matrix");
-export const hostedContractCiGaps = (text: string | null) =>
-  blockingCheck(text, "contract");
-
 export function retiredGaps(
   manifest: readonly { file: string; name: string }[],
   read: (repoPath: string) => string | null,
+  contract: ContractProofs = pinnedProofs(),
 ): string[] {
   const key = (x: { file: string; name: string }) => `${x.file} > ${x.name}`;
   const listed = new Set(manifest.map(key));
@@ -491,6 +273,12 @@ export function retiredGaps(
   // matrix's table (src/retired-split.ts surfaceCiteGaps).
   for (const r of RETIRED)
     for (const c of r.coveredBy) {
+      if ("invariant" in c) {
+        if ("each" in c)
+          gaps.push(...surfaceCiteGaps(key(r), c as SurfaceCite));
+        continue;
+      }
+      if (c.file.startsWith("apps/server/")) continue;
       if (!c.test)
         gaps.push(
           `${key(r)}: a citation names no test (${c.file} "${c.describe}")`,
@@ -499,22 +287,25 @@ export function retiredGaps(
         gaps.push(
           `${key(r)}: a citation has an empty testAlias (${c.file} "${c.describe}")`,
         );
-      const each = (c as Partial<SurfaceCite>).each;
-      if (each) gaps.push(...surfaceCiteGaps(key(r), c as SurfaceCite));
       // A skipped test is no replacement, nor one under a skipped describe.
       const text = read(c.file);
       if (text !== null) gaps.push(...citedTestGaps(key(r), c, text));
     }
-  // The hosted matrix run must still be in public's CI for its citations.
-  if (RETIRED.some((r) => r.coveredBy.some((c) => c.file === MATRIX)))
-    gaps.push(...hostedMatrixCiGaps(read(HOSTED_MATRIX_CI.file)));
-  if (!pinnedContract().legacy)
-    gaps.push(...hostedContractCiGaps(read(HOSTED_MATRIX_CI.file)));
   return [
     ...gaps,
     ...resolveCitations(
-      RETIRED.map((r) => [key(r), r.coveredBy] as const),
+      [
+        [
+          "public CI",
+          [
+            { invariant: "authz.hosted_matrix_required" },
+            { invariant: "contract.pr_check_required" },
+          ],
+        ],
+        ...RETIRED.map((r) => [key(r), r.coveredBy] as const),
+      ],
       read,
+      contract,
     ),
   ];
 }

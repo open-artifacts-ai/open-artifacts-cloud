@@ -15,7 +15,7 @@ import {
   wrongKeyLedger,
 } from "./hook-ledger-compat.ts";
 import { note } from "./notes.ts";
-import { countHook } from "./rl-anon.ts";
+import { countHook } from "./pacing-stats.ts";
 import { secretsOf, setPat, type Target } from "./targets.ts";
 import { idempotent, pacedRetry } from "./transport.ts";
 
