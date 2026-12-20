@@ -18,6 +18,7 @@ import {
 } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   DAY,
+  REHEARSED,
   STAGING_APP,
   STAGING_CONTENT,
 } from "../../scheduler/src/provapi/fixture-registry.js";
@@ -674,8 +675,164 @@ describe("staging fixture registration in R4", () => {
   });
 });
 
-async function sharedInteractive() {
+async function isolatedStaging() {
   const e = await staging();
+  const starts: string[] = [];
+  e.env.REDLINE_SHARED_INTERACTIVE = "1";
+  e.env.REDLINE_TASKS = { version: async () => "1.42.0" };
+  e.env.SHARED_SIGNUPS = {
+    start: async (id) => {
+      starts.push(id);
+    },
+  };
+  for (const key of [REHEARSED, "platform_verified:1.42.0"])
+    await insert("platform_state", { key, value: 1, updated_at: 1 });
+  return { e, starts };
+}
+
+describe("isolated staging test-install admission", () => {
+  it("pins the signed interactive create and replays without a second start after flags or release change", async () => {
+    const { e, starts } = await isolatedStaging();
+    e.env.SHARED_ONLY = "1";
+    for (const version of [undefined, "1.42.0"]) {
+      const body = createBody(version ? "t-pinned" : "t-default", { version });
+      const first = await call(e, TI_CREATE_A, "R4", { body }, surface);
+      expect(first.status).toBe(202);
+      const job = first.body.job;
+      expect(job.args).toEqual({ version: "1.42.0" });
+      expect(starts.at(-1)).toBe(job.id);
+      expect(
+        await db
+          .prepare(`SELECT s.version,s.topology,f.purpose,f.created_by,f.run_id,f.expires_at-f.created_at AS ttl
+      FROM signups s JOIN staging_fixtures f ON f.signup_id=s.signup_id AND f.topology=s.topology
+      WHERE s.signup_id=? AND f.install_id=?`)
+          .bind(job.id, job.installId)
+          .first(),
+      ).toEqual({
+        version: "1.42.0",
+        topology: "shared",
+        purpose: "interactive",
+        created_by: TI_CREATE_A.actorKey,
+        run_id: "1001",
+        ttl: DAY,
+      });
+      const replay = await call(
+        {
+          ...e,
+          env: {
+            ...e.env,
+            REDLINE_SHARED_INTERACTIVE: undefined,
+            REDLINE_TASKS: undefined,
+            SHARED_SIGNUPS: undefined,
+            CF_VERSION_METADATA: { tag: "v1.43.0" },
+          },
+        },
+        TI_CREATE_A,
+        "R4",
+        { body },
+        surface,
+      );
+      expect(replay.status).toBe(202);
+      expect(replay.body.job.id).toBe(job.id);
+    }
+    expect(starts).toHaveLength(2);
+  });
+
+  it("never allocates or falls back to dedicated without a live, verified isolated target", async () => {
+    const { e, starts } = await isolatedStaging();
+    for (const env of [
+      { SHARED_SIGNUPS: undefined },
+      { REDLINE_TASKS: undefined },
+      { REDLINE_TASKS: { version: async () => "1.41.2" } },
+      {
+        REDLINE_TASKS: {
+          version: async () => {
+            throw new Error("offline");
+          },
+        },
+      },
+      {
+        REDLINE_TASKS: {
+          version: async () => {
+            await db
+              .prepare(
+                "DELETE FROM platform_state WHERE key='platform_verified:1.42.0'",
+              )
+              .run();
+            return "1.42.0";
+          },
+        },
+      },
+    ]) {
+      const r = await call(
+        { ...e, env: { ...e.env, ...env } },
+        TI_CREATE_A,
+        "R4",
+        { body: createBody("t-stale") },
+        surface,
+      );
+      expect(r.code).toBe("unavailable");
+    }
+    expect(starts).toEqual([]);
+    for (const table of ["jobs", "signups", "staging_fixtures"])
+      expect(
+        await db.prepare("SELECT count(*) AS n FROM " + table).first("n"),
+      ).toBe(0);
+  });
+
+  it("requires the signed repository, staging request and completed rehearsal", async () => {
+    const { e, starts } = await isolatedStaging();
+    const input = { body: createBody("t-guards") };
+    expect(
+      (await call(e, tiCreate("1001", KEY_ID_A, "9999"), "R4", input, surface))
+        .code,
+    ).toBe("forbidden");
+    expect((await call(e, TI_CREATE_A, "R4", input)).code).toBe("forbidden");
+    await db
+      .prepare("DELETE FROM platform_state WHERE key=?")
+      .bind(REHEARSED)
+      .run();
+    expect((await call(e, TI_CREATE_A, "R4", input, surface)).code).toBe(
+      "unavailable",
+    );
+    expect(await db.prepare("SELECT count(*) AS n FROM jobs").first("n")).toBe(
+      0,
+    );
+    expect(starts).toEqual([]);
+  });
+
+  it("preserves dedicated admission when off or explicitly older, never substitutes the running release", async () => {
+    const { e, starts } = await isolatedStaging();
+    e.env.REDLINE_TASKS = undefined;
+    const body = createBody("t-older", { version: "1.41.2" });
+    e.env.SHARED_ONLY = "1";
+    expect((await call(e, TI_CREATE_A, "R4", { body }, surface)).code).toBe(
+      "invalid_state",
+    );
+    e.env.SHARED_ONLY = undefined;
+    const older = await call(e, TI_CREATE_A, "R4", { body }, surface);
+    expect(older.status).toBe(202);
+    expect(older.body.job.args).toEqual({ version: "1.41.2" });
+    e.env.REDLINE_SHARED_INTERACTIVE = undefined;
+    const off = await call(
+      e,
+      TI_CREATE_A,
+      "R4",
+      { body: createBody("t-off") },
+      surface,
+    );
+    expect(off.status).toBe(202);
+    expect(
+      await db
+        .prepare("SELECT count(*) AS n FROM signups WHERE topology='dedicated'")
+        .first("n"),
+    ).toBe(2);
+    expect(starts).toEqual([]);
+  });
+});
+
+async function sharedInteractive() {
+  const { e } = await isolatedStaging();
   const slug = "t-isolated";
   const created = await call(
     e,
@@ -687,27 +844,17 @@ async function sharedInteractive() {
   expect(created.status).toBe(202);
   const { installId: id, id: signup } = created.body.job;
   await activateFixture(id, slug, signup);
-  // Emulate the future admission selection without changing immutable registration fields.
   await db.batch([
     db
       .prepare(
         "INSERT INTO shared_workspaces(install_id,sealed) VALUES (?,'test')",
       )
       .bind(id),
-    db.prepare("DELETE FROM staging_fixtures WHERE signup_id=?").bind(signup),
-    db
-      .prepare("UPDATE signups SET topology='shared' WHERE signup_id=?")
-      .bind(signup),
     db
       .prepare(
         "UPDATE installs SET topology='shared',inputs_hash=?,rl_ns=-8 WHERE id=?",
       )
       .bind(signup, id),
-    db
-      .prepare(`INSERT INTO staging_fixtures
- (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,created_at,updated_at)
- VALUES ('staging',?1,?2,?3,?4,'create','interactive','shared','disposable','1001',1,'create-'||?2,?5,1,1)`)
-      .bind(id, signup, slug, TI_CREATE_A.actorKey, Date.now() + DAY),
   ]);
   return { e, id, signup, slug };
 }

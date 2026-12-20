@@ -122,6 +122,8 @@ export interface Env {
   REDLINE_SHARED_RUNS?: string;
   /** Staging preflight reads the isolated Worker version before certifying a shared role. */
   REDLINE_TASKS?: { version(): Promise<string> };
+  /** Staging only. Admit signed t-* creates at the isolated Worker's exact release. */
+  REDLINE_SHARED_INTERACTIVE?: string;
   /** Set to "1" when dedicated dispatch is retired. No topology changes. */
   SHARED_ONLY?: string;
   SHARED_NEW_SIGNUPS?: string;

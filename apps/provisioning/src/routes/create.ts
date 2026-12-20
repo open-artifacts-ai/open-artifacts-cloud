@@ -20,6 +20,7 @@ import {
 import { REDLINE_OWNER } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ENABLED,
+  fixtureMode,
   slugFor,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
@@ -36,6 +37,7 @@ import {
 import { newInstallId } from "../ids.js";
 import type { Principal } from "../principal.js";
 import { signedUp } from "../services/analytics.js";
+import { platformRelease } from "../services/cache.js";
 import { chargeSelfServeCreate } from "../services/counters.js";
 import {
   accept,
@@ -45,6 +47,7 @@ import {
   registerReplacement,
   replay,
   signedAttempt,
+  stagingRequest,
   writeOf,
 } from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
@@ -199,7 +202,7 @@ export function createInstall(a: HandlerArgs, replacement?: Replacement) {
   return admitInstall(a, replacement);
 }
 
-// Only the private fixture endpoint can choose the isolated topology.
+// Only the private fixture endpoint can create an isolated run pair.
 // Reconstruct every R4 field from the signed attempt and the role manifest.
 export function createRunWorkspace(
   a: Pick<HandlerArgs, "env" | "ctx" | "surface" | "principal">,
@@ -307,9 +310,21 @@ async function admitInstall(
   const ss = user ? await selfServePolicy(a, p, body) : null;
   slugRule(body.slug, p, env, ss !== null);
   const testHooks = body.testHooks === true;
+  // Older explicit pins still require dedicated hosting. Never substitute
+  // the current release, or fall back to dedicated when its Worker is stale.
+  const interactive =
+    env.REDLINE_SHARED_INTERACTIVE === "1" &&
+    env.OA_ENV === "staging" &&
+    p.kind === "oidc" &&
+    p.oidcWorkflow === "test-install" &&
+    testHooks &&
+    body.slug.startsWith("t-") &&
+    (!body.version || body.version === platformRelease(env));
+  if (interactive && !stagingRequest(w)) throw new ApiError("forbidden");
   // Pin the topology alongside the admission. A retry or a flag change
   // must never turn an existing signup into a different kind of install.
   const shared =
+    interactive ||
     !!runTarget ||
     ((env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
       !testHooks &&
@@ -320,15 +335,20 @@ async function admitInstall(
           (p.kind === "admin" || p.kind === "token"))));
   if (!shared && env.SHARED_ONLY === "1")
     throw new ApiError("invalid_state", "Dedicated hosting is disabled");
-  if (shared && !env.SHARED_SIGNUPS) throw new ApiError("internal");
+  if (shared && !env.SHARED_SIGNUPS)
+    throw new ApiError(interactive ? "unavailable" : "internal");
   const version =
-    shared && !runTarget
+    shared && !interactive && !runTarget
       ? null
       : await resolveRelease(
           env,
           body.version,
           testHooks ? "redline" : "release",
         );
+  if (interactive) {
+    const live = await env.REDLINE_TASKS?.version().catch(() => null);
+    if (!version || live !== version) throw new ApiError("unavailable");
+  }
   const held = await slugState(env, body.slug, ss ? (p.sub as string) : null);
   // "cooling" is a purged address inside its 30 days (cloud #108); the
   // code stays slug_taken (the contract is public) and the message says why.
@@ -426,19 +446,26 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     // One live install per account (7): claim, or reclaim a freed row.
     ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
   ];
-  return accept(w, {
-    ...(runTarget
-      ? {
-          before: [
-            guard(
-              env,
-              `SELECT 1 FROM staging_fixture_sets
+  const before = [];
+  if (interactive)
+    before.push(
+      guard(
+        env,
+        `SELECT 1 FROM platform_state WHERE key='platform_verified:'||?1 AND ${ENABLED}`,
+        version,
+      ),
+    );
+  if (runTarget)
+    before.push(
+      guard(
+        env,
+        `SELECT 1 FROM staging_fixture_sets
        WHERE target=?1 AND ${VERIFIED} AND ${ENABLED}`,
-              runTarget,
-            ),
-          ],
-        }
-      : {}),
+        runTarget,
+      ),
+    );
+  return accept(w, {
+    before,
     job: {
       kind: "create",
       installId,
@@ -447,6 +474,12 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     },
     after,
     onConflict: async () => {
+      if (
+        interactive &&
+        version &&
+        (await fixtureMode(db, version)) !== "active"
+      )
+        throw new ApiError("unavailable");
       if (claimedCode && ownerSub)
         await releaseInviteClaim(db, claimedCode, ownerSub, now);
       if (ownerSub && (await liveClaim(env, ownerSub)))
