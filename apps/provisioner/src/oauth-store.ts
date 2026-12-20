@@ -548,6 +548,7 @@ const scriptTarget = (ctx: CreateCtx, installId: string) => {
 };
 
 async function putKey(ctx: CreateCtx, installId: string): Promise<string> {
+  if (!ctx.env.DISPATCHER) throw refused("Dedicated hosting is disabled");
   const { target, script } = scriptTarget(ctx, installId);
   const key = newSecret();
   await (await cfFor(ctx)).secretPut(target, script, KEY, key);

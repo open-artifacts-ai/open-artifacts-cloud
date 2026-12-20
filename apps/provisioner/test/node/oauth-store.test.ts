@@ -924,6 +924,26 @@ describe("update: the KV to D1 copy (R30)", () => {
     return { id, f, r };
   }
 
+  it("refuses a key upload when dispatch disappears after precheck", async () => {
+    const id = await active();
+    await dual(id);
+    const start = w.fake.log.length;
+    const result = await run(COPY, id, {
+      onStep: (name) => {
+        if (name === "put_key") delete w.ctx.env.DISPATCHER;
+      },
+    });
+    expect(result.job).toMatchObject({
+      status: "failed",
+      error_code: "invalid_state",
+    });
+    expect(
+      w.fake.log
+        .slice(start)
+        .some((e) => e.method === "PUT" && e.path.endsWith("/secrets")),
+    ).toBe(false);
+  });
+
   it("probes, walks the cursors, deletes the key, then reads backfilled", async () => {
     const { id, f, r } = await copied();
     expect(r.error).toBeNull();

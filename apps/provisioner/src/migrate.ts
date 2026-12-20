@@ -232,14 +232,20 @@ export async function migrate(
   ctx: OpsCtx,
   job: MigrationJob,
   local?: MigrationServices,
-  run: MigrationStep = (_, work) => work(),
+  checkpoint: MigrationStep = (_, work) => work(),
 ) {
   const { env } = ctx;
   const e = deployEnv(env.OA_ENV);
   const { installId: id, jobId } = job;
   const db = env.PLATFORM_DB;
   const control = env.SHARED_CONTROL;
-  if (!env.DISPATCHER) throw refused("Dedicated hosting is disabled");
+  // Replays skip completed steps. Refuse inside the first unfinished one
+  // so jobStep records invalid_state and a checkpointed drain is recovered.
+  const run: MigrationStep = (name, work) =>
+    checkpoint(name, async () => {
+      if (!env.DISPATCHER) throw refused("Dedicated hosting is disabled");
+      return work();
+    });
   const target = job.kind === "migrate_to_shared" ? "shared" : "dedicated";
   if (
     !workspaceId(id) ||

@@ -405,6 +405,20 @@ describe("hd", () => {
 });
 
 describe("accepted change", () => {
+  it("refuses a dedicated login change on a shared-only platform before writing vars or starting a job", async () => {
+    const { env, manageInstall } = await world();
+    const before = await vars(id);
+    const r = await call(await req(body(), { install: id }), {
+      ...env,
+      SHARED_ONLY: "1",
+    });
+    expect(await err(r)).toEqual({ status: 503, error: "unavailable" });
+    expect(await vars(id)).toEqual(before);
+    expect(await jobsOf(id)).toEqual([]);
+    expect(manageInstall.created).toEqual([]);
+    expect(await auditOf(id)).toEqual([]);
+  });
+
   it("stages a shared login change for its job without changing serving vars if the workflow stalls", async () => {
     const { env, manageInstall } = await world();
     await db.batch([
@@ -417,10 +431,10 @@ describe("accepted change", () => {
     ]);
     const before = await vars(id);
     manageInstall.failNextCreate(new Error("down"));
-    const r = await call(
-      await req(body({ autoJoin: true }), { install: id }),
-      env,
-    );
+    const r = await call(await req(body({ autoJoin: true }), { install: id }), {
+      ...env,
+      SHARED_ONLY: "1",
+    });
     expect(r.status).toBe(202);
     expect(await vars(id)).toEqual(before);
     const jobs = await jobsOf(id);
