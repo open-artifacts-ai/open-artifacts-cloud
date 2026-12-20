@@ -49,6 +49,7 @@ import {
   type WorkflowParams,
   WorkflowParamsSchema,
 } from "@oa/provisioning-contract";
+import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   ENABLED,
@@ -1183,7 +1184,15 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   } else if (!expiry) await checkKind(ctx, job, kind, st);
   if (
     row?.topology === "shared" &&
-    ["upgrade", "rollback", "release_lease", "redline_creds"].includes(kind)
+    ((row.test_hooks === 1 && !expiry && kind !== "redline_creds") ||
+      ["upgrade", "rollback", "release_lease"].includes(kind) ||
+      (kind === "redline_creds" &&
+        (env !== "staging" ||
+          !ctx.env.REDLINE_APP ||
+          !job.signup_id ||
+          job.signup_id !== st.signup_id ||
+          job.actor_key !== REDLINE_ACTOR ||
+          row.test_hooks !== 1)))
   )
     throw refused("shared installs use the App release");
   const out: ManageJob = {

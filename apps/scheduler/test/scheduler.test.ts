@@ -1546,6 +1546,52 @@ describe("shared maintenance", () => {
     );
     expect(tasks.purge).toHaveBeenCalledWith(id);
   });
+  it("only compensates an unsealed mint on its own closed run", async () => {
+    const id = idOf(91);
+    const { env } = fakes("staging");
+    env.AUTH_BROKER_ORIGIN = "https://auth.open-artifacts-staging.app";
+    const cutSessions = vi.fn();
+    env.REDLINE_TASKS = {
+      version: vi.fn(),
+      purge: vi.fn(),
+      run: vi.fn(),
+      cutSessions,
+    };
+    const rpc = { env } as unknown as RedlineControl;
+    const signup = "01M7SIGNUP0000000000000091";
+    const job = "01M7JOB0000000000000000091";
+    await seed([{ id, state: "active" }]);
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',test_hooks=1,slug='rl-n-a-123-1',inputs_hash=? WHERE id=?",
+      )
+      .bind(signup, id)
+      .run();
+    await db
+      .prepare(`INSERT INTO staging_fixtures
+     (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,created_at,updated_at)
+     VALUES ('staging',?,?,'rl-n-a-123-1','oidc:1444667242','create','run','shared','disposable','123-1',1,'active',?,1,1)`)
+      .bind(id, signup, Date.now() + 60000)
+      .run();
+    await db
+      .prepare(`INSERT INTO jobs (id,kind,status,install_id,signup_id,workflow,request_id,actor_kind,actor_key,actor_label,body_hash,args,created_at,updated_at)
+      VALUES (?,'redline_creds','running',?,?,'manage_install','req-91','oidc','oidc:1444667242','runner','h','{}',0,0)`)
+      .bind(job, id, signup)
+      .run();
+    const compensate = (j = job) =>
+      RedlineControl.prototype.compensateMint.call(rpc, id, j);
+    expect(await compensate()).toBe(false);
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id='released-'||signup_id WHERE install_id=?",
+      )
+      .bind(id)
+      .run();
+    expect(await compensate("other")).toBe(false);
+    expect(cutSessions).not.toHaveBeenCalled();
+    expect(await compensate()).toBe(true);
+    expect(cutSessions).toHaveBeenCalledWith(id, true);
+  });
   it("isolates control bindings and refuses unknown targets", async () => {
     const { env } = fakes("staging");
     const isolated = {

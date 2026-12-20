@@ -391,3 +391,107 @@ it("R15 returns only a validated typed intermediate, independent of job text", a
     );
   }
 });
+
+it("R26 requires the signed attempt even on replay and refuses released runs", async () => {
+  const { e } = await seed();
+  const slug = "rl-n-a-123-2";
+  const { id } = await seedInstall({ slug, testHooks: true });
+  const signup = await seedJob(id, { status: "done" });
+  await db
+    .prepare("UPDATE installs SET topology='shared',inputs_hash=? WHERE id=?")
+    .bind(signup, id)
+    .run();
+  const actorKey = "oidc:1444667242";
+  const p = { ...principal, actorKey, fixtureAttempt: "2" };
+  const surface = {
+    kind: "http" as const,
+    client: {
+      ip: "192.0.2.1",
+      host: "api." + STAGING_APP,
+      origin: "https://api." + STAGING_APP,
+    },
+  };
+  await insert("staging_fixtures", {
+    install_id: id,
+    signup_id: signup,
+    slug,
+    created_by: actorKey,
+    purpose: "run",
+    generation: 1,
+    topology: "shared",
+    provenance: "create",
+    role_state: "disposable",
+    environment: "staging",
+    lease_id: "create-" + signup,
+    run_id: "123-2",
+    expires_at: Date.now() + 60000,
+    created_at: 1,
+    updated_at: 1,
+  });
+  const issue = (fixtureAttempt: string) =>
+    call(
+      e,
+      { ...p, fixtureAttempt },
+      "R26",
+      {
+        params: { id },
+        body: { requestId: "attempt-credentials-1", revoke: true },
+      },
+      surface,
+    );
+  expect((await issue("1")).code).toBe("forbidden");
+  const accepted = await issue("2");
+  expect(accepted.status).toBe(202);
+  expect(
+    await db
+      .prepare("SELECT signup_id FROM jobs WHERE id=?")
+      .bind(accepted.body.job.id)
+      .first(),
+  ).toEqual({ signup_id: signup });
+  expect((await issue("1")).code).toBe("forbidden");
+  expect((await issue("2")).status).toBe(202);
+  const jobId = accepted.body.job.id;
+  const deliver = async (fixtureAttempt: string) =>
+    (
+      await call(
+        e,
+        { ...p, fixtureAttempt },
+        "R15",
+        { params: { jobId } },
+        surface,
+      )
+    ).body.sealed;
+  const seal = () =>
+    db.prepare("UPDATE jobs SET sealed='blob' WHERE id=?").bind(jobId).run();
+  const stored = () =>
+    db
+      .prepare("SELECT sealed FROM jobs WHERE id=?")
+      .bind(jobId)
+      .first("sealed");
+  await seal();
+  expect(await deliver("1")).toBeFalsy();
+  expect(await stored()).toBe("blob");
+  expect(await deliver("2")).toBe("blob");
+  expect(await stored()).toBeNull();
+  await seal();
+  await db
+    .prepare("UPDATE staging_fixtures SET expires_at=1 WHERE install_id=?")
+    .bind(id)
+    .run();
+  expect(await deliver("2")).toBeFalsy();
+  expect(await stored()).toBe("blob");
+  await db
+    .prepare("UPDATE staging_fixtures SET expires_at=? WHERE install_id=?")
+    .bind(Date.now() + 60000, id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET lease_id='released-'||signup_id WHERE install_id=?",
+    )
+    .bind(id)
+    .run();
+  expect((await issue("2")).code).toBe("forbidden");
+  expect(await deliver("2")).toBeFalsy();
+  expect(await stored()).toBe("blob");
+  expect(e.manageInstall.created).toHaveLength(1);
+});
