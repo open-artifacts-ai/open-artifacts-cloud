@@ -18,6 +18,38 @@ export const monitorDiagnostic = (error: unknown) =>
     ? error.message
     : "Could not verify the staging scheduler pass.";
 
+// The monitor on main can precede the staging release that adds the breakdown.
+function classificationCounts(value: unknown, total: number) {
+  if (value === undefined) return undefined;
+  const invalid = new MonitorFailure("Invalid staging classification counts");
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw invalid;
+  const {
+    unprovenLegacy,
+    missingLifecycle,
+    mismatchedRegistration,
+    invalidPageRows,
+  } = value as Record<string, unknown>;
+  if (
+    !count(unprovenLegacy) ||
+    !count(missingLifecycle) ||
+    !count(mismatchedRegistration) ||
+    !count(invalidPageRows) ||
+    unprovenLegacy +
+      missingLifecycle +
+      mismatchedRegistration +
+      invalidPageRows !==
+      total
+  )
+    throw invalid;
+  return {
+    unprovenLegacy,
+    missingLifecycle,
+    mismatchedRegistration,
+    invalidPageRows,
+  };
+}
+
 export async function inspectStaging(
   env: NodeJS.ProcessEnv,
   request: typeof fetch = fetch,
@@ -68,6 +100,7 @@ export async function inspectStaging(
     missed,
     wakeRequested,
     unclassified,
+    unclassifiedByReason,
     backfill,
     exhausted,
     phases,
@@ -127,6 +160,10 @@ export async function inspectStaging(
     missed: stale,
     wakeRequested: stale,
     unclassified,
+    unclassifiedByReason: classificationCounts(
+      unclassifiedByReason,
+      unclassified,
+    ),
     backfill,
     exhausted,
     eligible,

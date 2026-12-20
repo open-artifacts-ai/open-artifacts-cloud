@@ -64,6 +64,35 @@ describe("staging-install-ttl", () => {
     expect(calls[1].body).toBeNull();
     expect(calls.map((r) => r.redirect)).toEqual(["error", "error"]);
   });
+  it("prints only known counts and keeps unknown provenance red during rollout", async () => {
+    const counts = {
+      unprovenLegacy: 1,
+      missingLifecycle: 0,
+      mismatchedRegistration: 1,
+      invalidPageRows: 0,
+    };
+    const report = await preview({
+      unclassified: 2,
+      unclassifiedByReason: { ...counts, workspace: "redacted" },
+    }).result;
+    expect(report.ok).toBe(false);
+    expect(report.unclassifiedByReason).toEqual(counts);
+    expect(JSON.stringify(report)).not.toContain("redacted");
+    for (const reasons of [
+      null,
+      [],
+      {},
+      counts,
+      { ...counts, missingLifecycle: -2 },
+      { ...counts, unprovenLegacy: "redacted" },
+    ]) {
+      expect(
+        await preview({ unclassifiedByReason: reasons }).result.catch(
+          monitorDiagnostic,
+        ),
+      ).toBe("Invalid staging classification counts");
+    }
+  });
   it("reports the failing stage without logging response bodies, signed URLs or transport errors", async () => {
     const refused = () => new Response("sensitive body", { status: 400 });
     expect(

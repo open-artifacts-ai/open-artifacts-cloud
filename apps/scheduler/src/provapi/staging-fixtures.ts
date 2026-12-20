@@ -47,6 +47,12 @@ async function inspect(db: D1Database, now: number, version: string) {
   } = backlog.results[0] as Record<string, number>;
   const page = (due.results as unknown as ExpiryRow[]).filter(validExpiry);
   const capacity = Math.max(0, EXPIRY_CONCURRENCY - pending);
+  const unclassifiedByReason = {
+    unprovenLegacy: missing - proven,
+    missingLifecycle: orphans,
+    mismatchedRegistration: mismatches,
+    invalidPageRows: due.results.length - page.length,
+  };
   return {
     page,
     capacity,
@@ -54,13 +60,11 @@ async function inspect(db: D1Database, now: number, version: string) {
     due: total,
     oldestOverdueMs,
     deferred: waiting - Math.min(page.length, capacity),
-    unclassified:
-      missing -
-      proven +
-      orphans +
-      mismatches +
-      due.results.length -
-      page.length,
+    unclassified: Object.values(unclassifiedByReason).reduce(
+      (sum, n) => sum + n,
+      0,
+    ),
+    unclassifiedByReason,
     backfill: proven,
     exhausted,
   };
@@ -82,6 +86,7 @@ export async function dryRunExpiry(
   const {
     page,
     unclassified,
+    unclassifiedByReason,
     backfill,
     exhausted,
     legacyDue,
@@ -107,6 +112,7 @@ export async function dryRunExpiry(
     lastPass,
     now,
     unclassified,
+    unclassifiedByReason,
     backfill,
     phases,
     exhausted,
