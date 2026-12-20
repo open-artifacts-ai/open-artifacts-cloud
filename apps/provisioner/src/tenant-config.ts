@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
 import {
   configOf,
+  isolatedVars,
   type RevokeSelftestTokensInput,
   type RevokeSelftestTokensResult,
   type TenantConfig,
@@ -9,10 +10,15 @@ import {
 } from "@oa/provision/shared";
 import {
   type RunRole,
+  registeredSlug,
   runSlug,
   spec,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
-import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  REDLINE_ACTOR,
+  REGISTERED_READY,
+  REGISTERED_TEARDOWN,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
 import type { OpsEnv } from "./ops.js";
 
 export interface SharedEnv {
@@ -173,7 +179,7 @@ export async function workspace(
   if (!workspaceId(id)) throw unavailable();
   const row =
     await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
-      i.topology, i.row_version,
+      i.topology, i.row_version, i.test_hooks,
       l.serving_mode, l.suspended_at, l.deleted_at
     FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
     JOIN install_lifecycle l ON l.install_id=i.id
@@ -193,6 +199,7 @@ export async function workspace(
         inputs_hash: string;
         topology: string;
         row_version: number;
+        test_hooks: number;
         serving_mode: string | null;
         suspended_at: number | null;
         deleted_at: number | null;
@@ -234,7 +241,15 @@ async function lookup(
       const { data, row, serving } = await workspace(env, id, access);
       const v = data.tenant.vars;
       const isRun = v.REDLINE_ATTEMPT !== undefined;
-      if (access === "wake" && fixtureWake !== isRun) throw unavailable();
+      const isolated = isolatedVars(v);
+      if (
+        (access === "wake" && fixtureWake !== isolated) ||
+        row.test_hooks !== (isolated ? 1 : 0) ||
+        (isolated &&
+          (env.OA_ENV !== "staging" ||
+            isRun === (v.REDLINE_SIGNUP !== undefined)))
+      )
+        throw unavailable();
       let expiresAt: number | undefined;
       if (isRun) {
         const role = v.REDLINE_ROLE as RunRole;
@@ -269,14 +284,39 @@ async function lookup(
             )
             .first<{ expires_at: number }>();
         expiresAt = lease?.expires_at;
-        if (!lease && access === "serve") throw unavailable();
+      } else if (isolated) {
+        const slug = registeredSlug(v);
+        const now = Date.now();
+        const match = await env.PLATFORM_DB.prepare(`SELECT f.expires_at,
+          (${REGISTERED_READY} AND f.operator_hold=0 AND f.migration_held=0 AND f.expiry_started_at IS NULL
+          AND f.role_state<>'retiring' AND f.lease_id<>'released-'||f.signup_id) AS live
+          FROM ${REGISTERED_TEARDOWN} AND i.id=?1 AND i.row_version=?2 AND f.signup_id=?3
+          AND f.generation=?4 AND f.slug=?5 AND f.role IS ?6 AND i.owner_email=?7
+          AND (f.role IS NOT NULL OR i.version=?8)`)
+          .bind(
+            id,
+            row.row_version,
+            v.REDLINE_SIGNUP,
+            Number(v.REDLINE_GENERATION),
+            slug,
+            v.REDLINE_ROLE ?? null,
+            v.OWNER_EMAIL,
+            v.REDLINE_VERSION ?? null,
+          )
+          .first<{ expires_at: number; live: number }>();
+        if (!match) throw unavailable();
+        // A retained role's expires_at records its last reservation, not
+        // its lifetime. Bound each fetched capability even on idle roles.
+        if (match.live && (v.REDLINE_ROLE || match.expires_at > now))
+          expiresAt = v.REDLINE_ROLE ? now + 60_000 : match.expires_at;
       }
+      if (isolated && access === "serve" && !expiresAt) throw unavailable();
       if (access === "wake") {
         // refreshShared updates installs in the same batch as the sealed
         // config, advancing row_version even for two edits in the same ms.
         // fenceShared also advances it on drain. Include the live gate so
         // resume and restore invalidate a paused lease immediately.
-        const live = serving && (!isRun || expiresAt !== undefined);
+        const live = serving && (!isolated || expiresAt !== undefined);
         const configVersion = `${row.row_version}:${row.serving_mode}:${live}`;
         return Response.json(
           { ...data.tenant, serving: live, configVersion, expiresAt },

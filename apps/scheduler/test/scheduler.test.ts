@@ -1592,6 +1592,70 @@ describe("shared maintenance", () => {
     expect(await compensate()).toBe(true);
     expect(cutSessions).toHaveBeenCalledWith(id, true);
   });
+  it("isolated teardown requires the signed create of the registered generation", async () => {
+    const id = idOf(93);
+    const signup = "01M7SIGNUP0000000000000093";
+    const { env } = fakes("staging");
+    env.AUTH_BROKER_ORIGIN = "https://auth.open-artifacts-staging.app";
+    const cutSessions = vi.fn();
+    env.REDLINE_TASKS = {
+      version: vi.fn(),
+      purge: vi.fn(),
+      run: vi.fn(),
+      cutSessions,
+    };
+    const rpc = { env } as unknown as RedlineControl;
+    await seed([{ id, state: "active" }]);
+    await db.batch([
+      db
+        .prepare(`UPDATE installs SET topology='shared',test_hooks=1,slug='rl-busa-g2',inputs_hash=?,
+       app_host='rl-busa-g2.open-artifacts-staging.app',content_host='rl-busa-g2.open-artifacts-staging.page',
+       owner_email='redline-owner@oa-redline-a.fyi',rl_ns=-8 WHERE id=?`)
+        .bind(signup, id),
+      db
+        .prepare(
+          "INSERT INTO install_lifecycle(install_id,source,serving_mode,created_at,updated_at) VALUES (?,'admin','closed',1,1)",
+        )
+        .bind(id),
+      db
+        .prepare(`INSERT INTO jobs (id,kind,status,install_id,signup_id,workflow,request_id,actor_kind,actor_key,actor_label,body_hash,args,created_at,updated_at)
+      VALUES (?1,'create','done',?2,?1,'provision_install','req-93','oidc','oidc:1444667242','runner','h','{}',0,0)`)
+        .bind(signup, id),
+      db
+        .prepare(`INSERT INTO signups (signup_id,source,slug,job_id,install_id,vars,topology,test_hooks,send_welcome,status,created_at,updated_at)
+      VALUES (?1,'admin','rl-busa-g2',?1,?2,'{}','shared',1,0,'ready',1,1)`)
+        .bind(signup, id),
+      db
+        .prepare(`INSERT INTO staging_fixtures
+     (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,lease_id,expires_at,created_at,updated_at)
+     VALUES ('staging',?,?,'rl-busa-g2','oidc:1444667242','create','redline','shared','retiring','rl-busa',2,'active',0,1,1)`)
+        .bind(id, signup),
+    ]);
+    const cut = () => RedlineControl.prototype.cutSessions.call(rpc, id);
+    await cut();
+    expect(cutSessions).toHaveBeenCalledWith(id);
+    await db
+      .prepare("UPDATE jobs SET status='failed' WHERE id=?")
+      .bind(signup)
+      .run();
+    await expect(cut()).rejects.toThrow("Invalid isolated target");
+    await db
+      .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+      .bind(signup)
+      .run();
+    await db
+      .prepare("UPDATE installs SET state='deleting' WHERE id=?")
+      .bind(id)
+      .run();
+    await RedlineControl.prototype.purge.call(rpc, id);
+    expect(env.REDLINE_TASKS.purge).toHaveBeenCalledWith(id);
+    await db
+      .prepare("UPDATE jobs SET actor_key='oidc:123' WHERE id=?")
+      .bind(signup)
+      .run();
+    await expect(cut()).rejects.toThrow("Invalid isolated target");
+    expect(cutSessions).toHaveBeenCalledTimes(1);
+  });
   it("isolates control bindings and refuses unknown targets", async () => {
     const { env } = fakes("staging");
     const isolated = {

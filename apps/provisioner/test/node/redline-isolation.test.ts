@@ -65,5 +65,17 @@ it("never falls through to the ordinary shared Worker on a missing fixture bindi
       {},
     ),
   ).toBe("isolated");
+  const marked = { ...env, REDLINE_APP: fixture };
+  Object.assign(vars, { REDLINE_SIGNUP: "0".repeat(26) });
+  await expect(
+    sharedWorker(marked, installId, vars.APP_HOST, {}),
+  ).rejects.toThrow("unavailable");
+  Reflect.deleteProperty(vars, "REDLINE_ATTEMPT");
+  expect(await sharedWorker(marked, installId, vars.APP_HOST, {})).toBe(
+    "isolated",
+  );
+  await expect(sharedWorker(env, installId, vars.APP_HOST, {})).rejects.toThrow(
+    "unavailable",
+  );
   expect(ordinary.forTenant).not.toHaveBeenCalled();
 });

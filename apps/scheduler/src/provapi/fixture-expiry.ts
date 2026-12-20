@@ -197,6 +197,32 @@ const TEST_INSTALL_CREATE = `c.actor_kind='oidc' AND c.actor_key GLOB '${TEST_IN
   AND length(${RUN}) BETWEEN 1 AND 32 AND ${RUN} NOT GLOB '*[^0-9]*'
   AND substr(c.actor_key,-44,1)=':' AND substr(c.actor_key,-43) NOT GLOB '*[^A-Za-z0-9_-]*'
   AND substr(c.actor_key,-1) GLOB '[AEIMQUYcgkosw048]'`;
+// Shared identity for signed, registered creates. Teardown can also
+// reopen an allocation left behind by a failed create.
+const REGISTERED_IDENTITY = `staging_fixtures f
+  JOIN installs i ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
+  JOIN signups s ON s.signup_id=f.signup_id AND s.install_id=i.id AND s.slug=f.slug
+  JOIN jobs c ON c.id=s.signup_id AND c.install_id=i.id AND c.signup_id=s.signup_id
+  JOIN install_lifecycle l ON l.install_id=i.id
+  WHERE f.environment='staging' AND f.provenance='create'
+    AND i.topology='shared' AND f.topology='shared' AND s.topology='shared'
+    AND i.test_hooks=1 AND s.test_hooks=1 AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL
+    AND i.app_host=f.slug||'.${STAGING_APP}' AND i.content_host=f.slug||'.${STAGING_CONTENT}'
+    AND s.source='admin' AND s.owner_sub IS NULL AND s.send_welcome=0
+    AND l.source='admin' AND l.owner_sub IS NULL
+    AND c.kind='create' AND c.workflow='provision_install' AND c.actor_kind='oidc'
+    AND c.actor_key=f.created_by
+    AND ((f.purpose='redline' AND f.role IN ('rl-busa','rl-busb','rl-agents')
+      AND f.run_id IS NULL AND f.role_state IN ('retained','preparing','retiring')
+      AND f.slug=CASE f.generation WHEN 1 THEN f.role ELSE f.role||'-g'||f.generation END
+      AND c.actor_key='${REDLINE_ACTOR}' AND i.owner_email='${REDLINE_OWNER}')
+    OR (f.purpose='interactive' AND f.role IS NULL AND f.role_state='disposable'
+      AND f.slug GLOB 't-?*' AND f.run_id=${RUN} AND ${TEST_INSTALL_CREATE}
+      AND i.owner_email='${FIXTURE_OWNER}'))`;
+export const REGISTERED_READY = "c.status='done' AND s.status='ready'";
+export const REGISTERED_SHARED = `${REGISTERED_IDENTITY} AND ${REGISTERED_READY}`;
+export const REGISTERED_TEARDOWN = `${REGISTERED_IDENTITY} AND
+  ((${REGISTERED_READY}) OR (c.status='failed' AND s.status='failed'))`;
 const REDLINE_CREATE = `c.actor_kind='oidc' AND c.actor_key IN ('${REDLINE_ACTOR}','${TEST_ADMIN}')`;
 // SQL equality only, never read either address out. Pre-reserve failures
 // still have the signup secret. A blank or missing owner never matches.

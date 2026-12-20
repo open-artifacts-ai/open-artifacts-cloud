@@ -63,6 +63,15 @@ export async function lookupTenant(
   return configOf(await r.json(), id);
 }
 
+export function isolatedVars(v: TenantConfig["vars"]) {
+  return (
+    v.REDLINE_ATTEMPT !== undefined ||
+    v.REDLINE_SIGNUP !== undefined ||
+    v.TEST_HOOKS !== undefined ||
+    v.TEST_HOOK_KEY !== undefined
+  );
+}
+
 // Only loopback bindings support dynamic ctx.props. The private App factory
 // returns a loopback Fetcher, keeping capabilities out of the HTTP request.
 export async function sharedWorker<T>(
@@ -80,14 +89,11 @@ export async function sharedWorker<T>(
     !v.SITE_HOSTS?.split(",").some((site) => site.trim().toLowerCase() === host)
   )
     throw new Error("Workspace unavailable");
-  if (
-    v.REDLINE_ATTEMPT !== undefined ||
-    v.TEST_HOOKS !== undefined ||
-    v.TEST_HOOK_KEY !== undefined
-  ) {
+  if (isolatedVars(v)) {
     if (
       !env.REDLINE_APP ||
-      !v.REDLINE_ATTEMPT ||
+      (v.REDLINE_ATTEMPT === undefined) === (v.REDLINE_SIGNUP === undefined) ||
+      !(v.REDLINE_ATTEMPT || v.REDLINE_SIGNUP) ||
       v.TEST_HOOKS !== "1" ||
       !v.TEST_HOOK_KEY
     )
