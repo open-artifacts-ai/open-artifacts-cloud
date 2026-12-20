@@ -10,6 +10,14 @@ const MAX_AGE = 3 * 120_000;
 const count = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 
+// Only fixed local diagnostics and numeric HTTP statuses may reach CI.
+// In particular, a network exception can contain the signed OIDC URL.
+class MonitorFailure extends Error {}
+export const monitorDiagnostic = (error: unknown) =>
+  error instanceof MonitorFailure
+    ? error.message
+    : "Could not verify the staging scheduler pass.";
+
 export async function inspectStaging(
   env: NodeJS.ProcessEnv,
   request: typeof fetch = fetch,
@@ -22,7 +30,7 @@ export async function inspectStaging(
     !env.ACTIONS_ID_TOKEN_REQUEST_URL ||
     !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
   )
-    throw new Error("Missing staging monitor identity");
+    throw new MonitorFailure("Missing staging monitor identity");
   const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
   if (
     url.protocol !== "https:" ||
@@ -31,24 +39,28 @@ export async function inspectStaging(
     url.username ||
     url.password
   )
-    throw new Error("Invalid Actions OIDC origin");
+    throw new MonitorFailure("Invalid Actions OIDC origin");
   url.searchParams.set("audience", API);
   const auth = await request(url, {
     redirect: "error",
     signal: AbortSignal.timeout(20_000),
     headers: { authorization: "Bearer " + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
   });
-  if (!auth.ok) throw new Error("Actions OIDC failed");
+  if (!auth.ok)
+    throw new MonitorFailure(`Actions OIDC failed (HTTP ${auth.status})`);
   const { value } = await auth.json();
   if (typeof value !== "string" || !value)
-    throw new Error("Missing OIDC token");
+    throw new MonitorFailure("Missing OIDC token");
   const res = await request(API + "/v1/staging-install-ttl", {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(30_000),
     headers: { authorization: "Bearer " + value },
   });
-  if (!res.ok) throw new Error("Staging policy check refused");
+  if (!res.ok)
+    throw new MonitorFailure(
+      `Staging policy check refused (HTTP ${res.status})`,
+    );
   const {
     mode,
     now,
@@ -103,11 +115,11 @@ export async function inspectStaging(
     !count(phases?.discard) ||
     phases.delete + phases.purge + phases.discard > 20
   )
-    throw new Error("Invalid staging preview");
+    throw new MonitorFailure("Invalid staging preview");
   const stale =
     lastPass === null || lastPass > now || now - lastPass >= MAX_AGE;
   if (missed !== stale || wakeRequested !== stale)
-    throw new Error("Inconsistent staging heartbeat");
+    throw new MonitorFailure("Inconsistent staging heartbeat");
   // Print only validated counts and timestamps, never the API response.
   return {
     mode,
@@ -155,9 +167,8 @@ if (
       );
       process.exitCode = 1;
     }
-  } catch {
-    // Network errors can include the signed OIDC request URL.
-    console.error("::error::Could not verify the staging scheduler pass.");
+  } catch (error) {
+    console.error("::error::" + monitorDiagnostic(error));
     process.exitCode = 1;
   }
 }
