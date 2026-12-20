@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { inspectStaging } from "./staging-install-ttl.ts";
+import { inspectStaging, monitorDiagnostic } from "./staging-install-ttl.ts";
 
 const env = {
   GITHUB_REPOSITORY: "open-artifacts-ai/open-artifacts-cloud",
@@ -63,6 +63,24 @@ describe("staging-install-ttl", () => {
     expect(calls[1].method).toBe("POST");
     expect(calls[1].body).toBeNull();
     expect(calls.map((r) => r.redirect)).toEqual(["error", "error"]);
+  });
+  it("reports the failing stage without logging response bodies, signed URLs or transport errors", async () => {
+    const refused = () => new Response("sensitive body", { status: 400 });
+    expect(
+      await inspectStaging(env, async () => refused()).catch(monitorDiagnostic),
+    ).toBe("Actions OIDC failed (HTTP 400)");
+    expect(
+      await inspectStaging(env, async (url) =>
+        String(url).startsWith(api)
+          ? refused()
+          : Response.json({ value: "jwt" }),
+      ).catch(monitorDiagnostic),
+    ).toBe("Staging policy check refused (HTTP 400)");
+    expect(
+      await inspectStaging(env, async (url) => {
+        throw new Error("sensitive transport error " + url);
+      }).catch(monitorDiagnostic),
+    ).toBe("Could not verify the staging scheduler pass.");
   });
   it("fails on a missed pass even after requesting recovery, unknown ownership, or a terminal failure", async () => {
     for (const over of [

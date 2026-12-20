@@ -14,6 +14,25 @@ export const TTL_WORKFLOW =
   REPOSITORY +
   "/.github/workflows/cloud-staging-install-ttl.yml@refs/heads/main";
 
+// Node sends Content-Length: 0 on an empty POST. Across the HTTP
+// boundary workerd exposes that as a stream already at EOF. Require both
+// the declared zero length and immediate EOF before accepting a stream.
+async function emptyPost(req: Request): Promise<boolean> {
+  const length = req.headers.get("content-length");
+  if (req.method !== "POST" || req.headers.has("transfer-encoding"))
+    return false;
+  if (req.body === null) return length === null || length === "0";
+  if (length !== "0" || req.bodyUsed || req.body.locked) return false;
+  const reader = req.body.getReader();
+  try {
+    return (await reader.read()).done === true;
+  } catch {
+    return false;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 // This principal is deliberately outside WORKFLOW_SCOPES. It cannot reach
 // R4, R9, R11, test-user impersonation, or any of the redline APIs.
 export async function monitorExpiry(
@@ -31,8 +50,7 @@ export async function monitorExpiry(
     req.url !== STAGING_ORIGIN + "/v1/staging-install-ttl"
   )
     throw new ApiError("not_found");
-  if (req.method !== "POST" || req.body !== null)
-    throw new ApiError("invalid_input");
+  if (!(await emptyPost(req))) throw new ApiError("invalid_input");
   const token = /^Bearer (\S+)$/.exec(
     req.headers.get("authorization") ?? "",
   )?.[1];

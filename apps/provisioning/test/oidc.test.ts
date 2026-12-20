@@ -206,6 +206,50 @@ describe("staging TTL monitor", () => {
       missed: false,
       wakeRequested: false,
     });
+    // Node's empty POST reaches workerd over HTTP as a zero-length
+    // stream. A locally constructed Request with no body misses this case.
+    const wire = async (data?: string, length = "0") => {
+      const r = await request();
+      const headers = new Headers(r.headers);
+      headers.set("content-length", length);
+      return new Request(r.url, {
+        method: "POST",
+        headers,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (data) controller.enqueue(new TextEncoder().encode(data));
+            controller.close();
+          },
+        }),
+      });
+    };
+    const empty = await wire();
+    expect(empty.body).not.toBeNull();
+    expect(
+      await (await monitorExpiry(empty, env, vopts())).json(),
+    ).toMatchObject({
+      mode: "observe",
+      missed: false,
+      wakeRequested: false,
+    });
+    const chunked = await wire();
+    chunked.headers.set("transfer-encoding", "chunked");
+    const unknownLength = await wire();
+    unknownLength.headers.delete("content-length");
+    for (const bad of [
+      await wire("x"),
+      await wire(undefined, "1"),
+      chunked,
+      unknownLength,
+    ])
+      await expect(monitorExpiry(bad, env, vopts())).rejects.toMatchObject({
+        code: "invalid_input",
+      });
+    const unsigned = await wire();
+    unsigned.headers.delete("authorization");
+    await expect(monitorExpiry(unsigned, env, vopts())).rejects.toMatchObject({
+      code: "unauthenticated",
+    });
     expect(sent).toEqual([{ kind: "staging_install_ttl" }]);
     expect(await db.prepare("SELECT 1 FROM jobs").first()).toBeNull();
   });
