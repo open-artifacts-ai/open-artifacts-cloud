@@ -9,6 +9,7 @@ type Reply = {
   status: string;
   revision?: number;
   bindings?: unknown;
+  attempt?: string;
   alert?: boolean;
   recovery?: boolean;
   maintenance?: boolean;
@@ -131,8 +132,19 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     },
     request,
   );
+  if (
+    r.attempt !== undefined &&
+    (!e.GITHUB_RUN_ID ||
+      !e.GITHUB_RUN_ATTEMPT ||
+      r.attempt !== e.GITHUB_RUN_ID + "-" + e.GITHUB_RUN_ATTEMPT)
+  )
+    throw new Error("fixture attempt mismatch");
   const snapshot = r.bindings
-    ? JSON.stringify({ revision: r.revision, bindings: r.bindings })
+    ? JSON.stringify({
+        revision: r.revision,
+        bindings: r.bindings,
+        attempt: r.attempt,
+      })
     : "";
   if (r.provenRun && !/^\d{1,32}$/.test(r.provenRun))
     throw new Error("malformed fixture proof");

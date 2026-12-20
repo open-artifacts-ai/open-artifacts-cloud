@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   consumers,
   type Role,
+  runSlug,
   slugFor,
   spec,
 } from "../../../scripts/ci/cloud-fixture-manifest.ts";
@@ -568,6 +569,7 @@ export function fixtureTargets(
   if (!json) return null; // observation
   const snapshot = JSON.parse(json) as {
     revision: number;
+    attempt?: string;
     bindings: Partial<Record<RunnerRole, RoleTarget>>;
   };
   if (
@@ -576,14 +578,30 @@ export function fixtureTargets(
     !snapshot.bindings?.["rl-a"]
   )
     throw new Error("invalid fixture revision");
+  const attempt = snapshot.attempt;
+  if (
+    attempt !== undefined &&
+    (typeof attempt !== "string" ||
+      !process.env.GITHUB_RUN_ID ||
+      !process.env.GITHUB_RUN_ATTEMPT ||
+      attempt !==
+        process.env.GITHUB_RUN_ID + "-" + process.env.GITHUB_RUN_ATTEMPT)
+  )
+    throw new Error("fixture attempt mismatch");
   const ids = new Set<string>();
   for (const [role, b] of Object.entries(snapshot.bindings)) {
+    const ephemeral =
+      attempt !== undefined && (role === "rl-a" || role === "rl-b");
     if (
       !consumers["redline-nightly.yml"].includes(role) ||
       !b ||
       !Number.isSafeInteger(b.generation) ||
       b.generation < 1 ||
-      b.slug !== slugFor(role as RunnerRole, b.generation) ||
+      (ephemeral
+        ? b.topology !== "shared" ||
+          b.generation !== 1 ||
+          b.slug !== runSlug(role, attempt)
+        : b.slug !== slugFor(role as RunnerRole, b.generation)) ||
       b.testDomain !== spec(role as RunnerRole).testDomain ||
       !["dedicated", "shared"].includes(b.topology) ||
       !/^i[a-z0-9]{11}$/.test(b.installId) ||
