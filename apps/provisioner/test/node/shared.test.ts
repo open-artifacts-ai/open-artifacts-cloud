@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
 import {
   DISPOSABLE_GRACE_MS,
   FIXTURE_OWNER,
@@ -1435,4 +1436,177 @@ it("delivers only the interactive hook key and refuses sealing after a hold", as
   hold = true;
   expect((await rotate(actor))?.sealed).toBeNull();
   expect(calls).toEqual(["/__test/session", "/__test/session"]);
+});
+
+it.each(["owner", "creator", "scheduler"])(
+  "deletes an isolated interactive install and checks %s purge",
+  async (mode) => {
+    const { env, w, jobId, installId, fast, actor, redline, control, p } =
+      await registeredCreate(null);
+    await fast(jobId);
+    const proof =
+      "oidc:1444667242:test-install-delete:" + "A".repeat(43) + ":" + installId;
+    const attempt = async (
+      kind: string,
+      actorKey: string,
+      signupId = jobId,
+    ) => {
+      const id = seedJob(w, {
+        kind,
+        actor: actorKey.startsWith("system:") ? "system" : "oidc",
+        actorKey,
+        installId,
+        signupId,
+      });
+      await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(
+        () => {},
+      );
+      return w.job(id)?.status;
+    };
+    const hold = (v: number) =>
+      w.db
+        .prepare(
+          "UPDATE staging_fixtures SET operator_hold=? WHERE install_id=?",
+        )
+        .run(v, installId);
+    expect(await attempt("delete", proof.replace("AAA", "BBB"))).toBe("failed");
+    expect(await attempt("delete", actor.replace(":1234:", ":5678:"))).toBe(
+      "failed",
+    );
+    expect(await attempt("delete", proof, "0".repeat(26))).toBe("failed");
+    hold(1);
+    expect(await attempt("delete", proof)).toBe("failed");
+    hold(0);
+    expect(redline.cutSessions).not.toHaveBeenCalled();
+    expect(await attempt("delete", mode === "creator" ? actor : proof)).toBe(
+      "done",
+    );
+    expect(redline.cutSessions).toHaveBeenCalledWith(installId, true);
+    expect(w.status(installId)?.serving_mode).toBe("closed");
+    expect(await attempt("purge", "system:scheduler")).toBe("failed");
+    expect(await attempt("purge", proof.replace("AAA", "BBB"))).toBe("failed");
+    hold(1);
+    expect(await attempt("purge", proof)).toBe("failed");
+    hold(0);
+    expect(redline.purge).not.toHaveBeenCalled();
+    if (mode === "scheduler") w.clock.t += 120 * 86400000;
+    expect(
+      await attempt(
+        "purge",
+        mode === "scheduler"
+          ? "system:scheduler"
+          : mode === "creator"
+            ? actor
+            : proof,
+      ),
+    ).toBe("done");
+    expect(redline.purge).toHaveBeenCalledWith(installId);
+    expect(w.status(installId)?.state).toBe("deleted");
+    p.deleted(installId);
+    expect(control.cutSessions).not.toHaveBeenCalled();
+    expect(control.purge).not.toHaveBeenCalled();
+    expect(
+      await workspace(env, installId, "manage").catch(() => null),
+    ).toBeNull();
+  },
+);
+
+it.each(["discard", "purge"])(
+  "signed cleanup after failed interactive allocation uses %s",
+  async (kind) => {
+    const { w, jobId, installId, fast, actor, p, redline } =
+      await registeredCreate(null);
+    if (kind === "purge") {
+      await fast(jobId);
+      w.db
+        .prepare("UPDATE installs SET state='creating' WHERE id=?")
+        .run(installId);
+    }
+    w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(jobId);
+    w.db
+      .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+      .run(jobId);
+    const id = seedJob(w, {
+      kind,
+      actor: "oidc",
+      actorKey: actor,
+      installId,
+      signupId: jobId,
+    });
+    await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+    expect(w.job(id)?.status).toBe("done");
+    expect(redline.purge).toHaveBeenCalledTimes(kind === "purge" ? 1 : 0);
+    p.deleted(installId);
+  },
+);
+
+it("refuses an operator hold arriving at the signed discard write", async () => {
+  const { w, jobId, installId, actor } = await registeredCreate(null);
+  w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(jobId);
+  w.db
+    .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+    .run(jobId);
+  const id = seedJob(w, {
+    kind: "discard",
+    actor: "oidc",
+    actorKey: actor,
+    installId,
+    signupId: jobId,
+  });
+  let raced = false;
+  w.ctx.env.PLATFORM_DB = nodeD1(w.db, {
+    onExec(sql) {
+      if (
+        !raced &&
+        /UPDATE install_lifecycle SET[\s\S]*discarded_at\s*=/i.test(sql)
+      ) {
+        raced = true;
+        w.db
+          .prepare(
+            "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+          )
+          .run(installId);
+      }
+    },
+  }) as unknown as D1Database;
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(raced).toBe(true);
+  expect(w.job(id)?.status).toBe("failed");
+  expect(w.status(installId)).toMatchObject({
+    discarded_at: null,
+    deleted_at: null,
+  });
+});
+
+it("resumes a failed owner's interrupted allocation purge only after expiry", async () => {
+  const { w, jobId, installId, actor, fast, p, redline } =
+    await registeredCreate(null);
+  await fast(jobId);
+  w.db
+    .prepare("UPDATE installs SET state='creating' WHERE id=?")
+    .run(installId);
+  w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(jobId);
+  w.db
+    .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+    .run(jobId);
+  const id = seedJob(w, {
+    kind: "purge",
+    actor: "oidc",
+    actorKey: actor,
+    installId,
+    signupId: jobId,
+  });
+  redline.purge.mockRejectedValue(new Error("interrupted"));
+  await runManage(w.ctx, event(id), stepRunner(w.clock).step).catch(() => {});
+  expect(w.job(id)?.status).toBe("failed");
+  expect(w.status(installId)).toMatchObject({
+    install_state: "deleting",
+    deleted_at: null,
+  });
+  redline.purge.mockResolvedValue(true);
+  const remaining = Number(p.lookup(installId)?.expires_at) - w.clock.t;
+  expect(remaining).toBeGreaterThan(0);
+  expect(await p.tick(remaining - 1)).toEqual([]);
+  await p.execute(await p.phase(1, installId, "purge"));
+  p.deleted(installId);
 });

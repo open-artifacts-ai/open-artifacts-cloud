@@ -48,6 +48,7 @@ import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { billingHealth } from "./billing-health.js";
 import { alertFor, stepAlert } from "./provapi/alerts.js";
 import {
+  interactiveCleanupJob,
   REDLINE_ACTOR,
   REGISTERED_SHARED,
   REGISTERED_TEARDOWN,
@@ -1044,12 +1045,21 @@ export class RedlineControl extends WorkerEntrypoint<Env> {
     return purgeWorkspace(this.env, id, await isolatedTarget(this.env, id));
   }
   async cutSessions(id: string, expireFixture = false) {
-    await closeWorkspace(
-      this.env,
-      id,
-      expireFixture,
-      await isolatedTarget(this.env, id),
-    );
+    const target = await isolatedTarget(this.env, id);
+    if (
+      expireFixture &&
+      (await interactiveCleanupJob(
+        this.env.PLATFORM_DB,
+        id,
+        "delete",
+        null,
+        Date.now(),
+      ))
+    ) {
+      await target.cutSessions(id, true);
+      return;
+    }
+    await closeWorkspace(this.env, id, expireFixture, target);
   }
 }
 

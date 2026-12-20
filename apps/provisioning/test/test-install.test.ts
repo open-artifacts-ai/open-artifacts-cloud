@@ -11,6 +11,7 @@ import {
 } from "@oa/provisioning-contract";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  interactiveCleanupJob,
   REDLINE_ACTOR,
   RUN_MS,
   STAGING_ORIGIN,
@@ -673,7 +674,7 @@ describe("staging fixture registration in R4", () => {
   });
 });
 
-it("binds shared interactive R26 and sealed R15 to the same live signed creator", async () => {
+async function sharedInteractive() {
   const e = await staging();
   const slug = "t-isolated";
   const created = await call(
@@ -688,6 +689,11 @@ it("binds shared interactive R26 and sealed R15 to the same live signed creator"
   await activateFixture(id, slug, signup);
   // Emulate the future admission selection without changing immutable registration fields.
   await db.batch([
+    db
+      .prepare(
+        "INSERT INTO shared_workspaces(install_id,sealed) VALUES (?,'test')",
+      )
+      .bind(id),
     db.prepare("DELETE FROM staging_fixtures WHERE signup_id=?").bind(signup),
     db
       .prepare("UPDATE signups SET topology='shared' WHERE signup_id=?")
@@ -703,6 +709,11 @@ it("binds shared interactive R26 and sealed R15 to the same live signed creator"
  VALUES ('staging',?1,?2,?3,?4,'create','interactive','shared','disposable','1001',1,'create-'||?2,?5,1,1)`)
       .bind(id, signup, slug, TI_CREATE_A.actorKey, Date.now() + DAY),
   ]);
+  return { e, id, signup, slug };
+}
+
+it("binds shared interactive R26 and sealed R15 to the same live signed creator", async () => {
+  const { e, id, signup } = await sharedInteractive();
   const body = { requestId: requestId(), hookKeyOnly: true, recipientKey: KEY };
   const issue = (p: Principal) =>
     call(e, p, "R26", { params: { id }, body }, surface);
@@ -736,4 +747,67 @@ it("binds shared interactive R26 and sealed R15 to the same live signed creator"
     .run();
   await call(e, TI_CREATE_A, "R3", { params: { id } }, surface);
   expect((await issue(TI_CREATE_A)).status).toBe(403);
+});
+
+it("stamps the verified interactive signup on signed delete and purge", async () => {
+  const { e, id, signup, slug } = await sharedInteractive();
+  const owner = tiDelete(KEY_ID_A, id);
+  const action = (p: Principal, route: "R9" | "R11") =>
+    call(
+      e,
+      p,
+      route,
+      { params: { id }, body: { requestId: requestId(), confirmSlug: slug } },
+      surface,
+    );
+  expect((await action(tiDelete(KEY_ID_B, id), "R9")).status).toBe(404);
+  const hold = (v: number) =>
+    db
+      .prepare("UPDATE staging_fixtures SET operator_hold=? WHERE install_id=?")
+      .bind(v, id)
+      .run();
+  await hold(1);
+  expect((await action(owner, "R9")).status).toBe(403);
+  await hold(0);
+  const del = await action(owner, "R9");
+  expect(del.status).toBe(202);
+  const check = async (jobId: string) =>
+    expect(
+      await db
+        .prepare("SELECT signup_id FROM jobs WHERE id=?")
+        .bind(jobId)
+        .first(),
+    ).toEqual({ signup_id: signup });
+  await check(del.body.job.id);
+  // Only a running delete can authorize the scheduler's session cut.
+  const canCut = () =>
+    interactiveCleanupJob(db, id, "delete", null, Date.now());
+  expect(await canCut()).toBe(false);
+  await db
+    .prepare("UPDATE jobs SET status='running' WHERE id=?")
+    .bind(del.body.job.id)
+    .run();
+  expect(await canCut()).toBe(true);
+  expect(
+    await interactiveCleanupJob(db, id, "delete", del.body.job.id, Date.now()),
+  ).toBe(true);
+  await hold(1);
+  expect(
+    await interactiveCleanupJob(db, id, "delete", del.body.job.id, Date.now()),
+  ).toBe(false);
+  await hold(0);
+  await db
+    .prepare("UPDATE jobs SET status='done',finished_at=3 WHERE id=?")
+    .bind(del.body.job.id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE install_lifecycle SET serving_mode='closed',deleted_at=4,purge_at=9999999999999 WHERE install_id=?",
+    )
+    .bind(id)
+    .run();
+  expect((await action(tiDelete(KEY_ID_B, id), "R11")).status).toBe(404);
+  const purge = await action(owner, "R11");
+  expect(purge.status).toBe(202);
+  await check(purge.body.job.id);
 });
