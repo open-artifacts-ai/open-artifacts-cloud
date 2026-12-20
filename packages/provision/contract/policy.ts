@@ -162,6 +162,25 @@ function compatibleAddition(
       );
     case "provenInvariants":
       return true;
+    case "bindings": {
+      // #996 wired the cloud Workers. Public #5369 introduced v7 unbound,
+      // then #5389 activated exactly this namespace in a later release.
+      const step = { tag: "v7", storage: "sqlite" };
+      return (
+        key === "ASSISTANT_AGENT" &&
+        isDeepStrictEqual(next.bindings[key], {
+          type: "durable_object_namespace",
+          className: "AssistantAgent",
+        }) &&
+        isDeepStrictEqual(base.durableObjects.AssistantAgent, step) &&
+        isDeepStrictEqual(next.durableObjects.AssistantAgent, step) &&
+        !Object.values(base.bindings).some(
+          (b) =>
+            b.type === "durable_object_namespace" &&
+            b.className === "AssistantAgent",
+        )
+      );
+    }
     case "durableObjects":
       // Installs that already applied a tag never run that step again.
       // A new step may introduce multiple classes, all still unbound.
@@ -178,7 +197,7 @@ function compatibleAddition(
     case "contentRoutes":
       return compatibleRule(table, key, base, next);
     default:
-      // Includes all binding, hook refusal and upgrade policy changes.
+      // Includes hook refusal and upgrade policy changes.
       return false;
   }
 }
