@@ -15,13 +15,15 @@ import {
 } from "vitest";
 import billing, { type Env, pricesCollide } from "../src/index.js";
 
-// Hosted AI prepaid credit top-ups & auto-reload (open-artifacts#5212):
+// Hosted AI prepaid credit top-ups & auto-reload (open-artifacts#5212, Offer v2 #1014):
 // - POST /ai/topup-checkout creates a one-time payment Stripe Checkout session
-//   for $5 or $20 using pinned optional STRIPE_PRICE_AI_TOPUP_5/_20 vars,
-//   failing closed (503 config) when unset.
+//   for Offer v2 packs ($10 / 1,500 cr = 7_500_000 µUSD, $24 / 4,000 cr = 20_000_000 µUSD)
+//   using pinned optional STRIPE_PRICE_AI_TOPUP_10/_24 vars, failing closed (503 config)
+//   when unset, and refusing legacy ($5/$20) packs on new checkouts.
 // - POST /stripe/webhook verifies paid mode=payment metadata.kind=ai_topup
-//   checkouts, writes immutable idempotent grants into ai_topups without
-//   touching subscription tiers, and ignores invalid or cross-tenant events.
+//   checkouts for Offer v2 ($10/$24) and grandfathered in-flight legacy ($5/$20)
+//   packs, writes immutable idempotent grants into ai_topups without touching
+//   subscription tiers, and ignores invalid or cross-tenant events.
 // - GET /ai/topups lists confirmed grants scoped strictly to the gate install.
 // - POST /ai/auto-reload stores validated auto-reload preferences and causes
 //   subsequent top-up checkouts to request off-session card setup.
@@ -46,6 +48,8 @@ const baseEnv = (over: Partial<Env> = {}): Env => ({
   STRIPE_PRICE_BUSINESS_YEARLY: "",
   STRIPE_PRICE_AI_TOPUP_5: "price_aiTopup5",
   STRIPE_PRICE_AI_TOPUP_20: "price_aiTopup20",
+  STRIPE_PRICE_AI_TOPUP_10: "price_aiTopup10",
+  STRIPE_PRICE_AI_TOPUP_24: "price_aiTopup24",
   ...over,
 });
 
@@ -180,9 +184,21 @@ function topupWebhookBody(
     metadata?: Record<string, string | undefined>;
   } = {},
 ) {
-  const packUsd = over.metadata?.pack_usd ?? "5";
-  const cents = packUsd === "20" ? 2000 : 500;
-  const micro = packUsd === "20" ? "20000000" : "5000000";
+  const packUsd = over.metadata?.pack_usd ?? "10";
+  const cents =
+    packUsd === "24"
+      ? 2400
+      : packUsd === "20"
+        ? 2000
+        : packUsd === "10"
+          ? 1000
+          : 500;
+  const micro =
+    packUsd === "24" || packUsd === "20"
+      ? "20000000"
+      : packUsd === "10"
+        ? "7500000"
+        : "5000000";
   return JSON.stringify({
     id: over.id ?? "evt_AiTopup001",
     object: "event",
@@ -268,18 +284,18 @@ afterEach(() => {
 });
 
 describe("POST /ai/topup-checkout", () => {
-  it("creates a one-time payment Stripe Checkout session for $5 and $20 packs", async () => {
+  it("creates a one-time payment Stripe Checkout session for Offer v2 $10 (1,500 cr) and $24 (4,000 cr) packs", async () => {
     await seedCustomers();
     const calls = fakeStripe();
-    const r5 = await signedPost("/ai/topup-checkout", {
-      packUsd: 5,
-      amountCents: 500,
-      creditMicroUsd: 5_000_000,
+    const r10 = await signedPost("/ai/topup-checkout", {
+      packUsd: 10,
+      amountCents: 1000,
+      creditMicroUsd: 7_500_000,
       userId: "usr_alice_1",
       scopeId: "workspace",
     });
-    expect(r5.status).toBe(200);
-    expect(await r5.json()).toEqual({
+    expect(r10.status).toBe(200);
+    expect(await r10.json()).toEqual({
       url: "https://checkout.stripe.com/c/pay/cs_test_ai_1",
       sessionId: "cs_test_ai_1",
     });
@@ -287,38 +303,41 @@ describe("POST /ai/topup-checkout", () => {
     expect(calls[0]).toMatchObject({
       method: "POST",
       path: "/v1/checkout/sessions",
-      key: `ai-topup-${A}-5-${NOW}`,
+      key: `ai-topup-${A}-10-${NOW}`,
     });
     expect(calls[0]?.form).toMatchObject({
       mode: "payment",
       customer: CUS_A,
-      "line_items[0][price]": "price_aiTopup5",
+      "line_items[0][price]": "price_aiTopup10",
       "line_items[0][quantity]": "1",
       success_url: `https://${HOST_A}/settings/plan?ai_topup=done`,
       cancel_url: `https://${HOST_A}/settings/plan?ai_topup=cancel`,
       "metadata[kind]": "ai_topup",
       "metadata[install_id]": A,
-      "metadata[pack_usd]": "5",
-      "metadata[credit_micro_usd]": "5000000",
+      "metadata[pack_usd]": "10",
+      "metadata[pack_credits]": "1500",
+      "metadata[credit_micro_usd]": "7500000",
       "metadata[scope_id]": "workspace",
       "metadata[user_id]": "usr_alice_1",
       "payment_intent_data[metadata][kind]": "ai_topup",
       "payment_intent_data[metadata][install_id]": A,
+      "payment_intent_data[metadata][pack_usd]": "10",
     });
     expect(
       calls[0]?.form["payment_intent_data[setup_future_usage]"],
     ).toBeUndefined();
 
-    const r20 = await signedPost("/ai/topup-checkout", {
-      packUsd: 20,
-      amountCents: 2000,
+    const r24 = await signedPost("/ai/topup-checkout", {
+      packUsd: 24,
+      amountCents: 2400,
       creditMicroUsd: 20_000_000,
       userId: "usr_alice_1",
       scopeId: "workspace",
     });
-    expect(r20.status).toBe(200);
-    expect(calls[1]?.form["line_items[0][price]"]).toBe("price_aiTopup20");
-    expect(calls[1]?.form["metadata[pack_usd]"]).toBe("20");
+    expect(r24.status).toBe(200);
+    expect(calls[1]?.form["line_items[0][price]"]).toBe("price_aiTopup24");
+    expect(calls[1]?.form["metadata[pack_usd]"]).toBe("24");
+    expect(calls[1]?.form["metadata[pack_credits]"]).toBe("4000");
     expect(calls[1]?.form["metadata[credit_micro_usd]"]).toBe("20000000");
   });
 
@@ -328,7 +347,7 @@ describe("POST /ai/topup-checkout", () => {
     const save = await signedPost("/ai/auto-reload", {
       enabled: true,
       thresholdMicroUsd: 1_000_000,
-      packUsd: 5,
+      packUsd: 10,
       monthlyCapMicroUsd: 25_000_000,
       scopeId: "workspace",
       userId: "usr_alice_1",
@@ -337,9 +356,9 @@ describe("POST /ai/topup-checkout", () => {
     expect(await save.json()).toEqual({ ok: true, enabled: true });
 
     const r = await signedPost("/ai/topup-checkout", {
-      packUsd: 5,
-      amountCents: 500,
-      creditMicroUsd: 5_000_000,
+      packUsd: 10,
+      amountCents: 1000,
+      creditMicroUsd: 7_500_000,
       userId: "usr_alice_1",
       scopeId: "workspace",
     });
@@ -355,43 +374,59 @@ describe("POST /ai/topup-checkout", () => {
     const r = await signedPost(
       "/ai/topup-checkout",
       {
-        packUsd: 5,
-        amountCents: 500,
-        creditMicroUsd: 5_000_000,
+        packUsd: 10,
+        amountCents: 1000,
+        creditMicroUsd: 7_500_000,
         userId: "usr_alice_1",
         scopeId: "workspace",
       },
-      { env: baseEnv({ STRIPE_PRICE_AI_TOPUP_5: "" }) },
+      { env: baseEnv({ STRIPE_PRICE_AI_TOPUP_10: "" }) },
     );
     expect(r.status).toBe(503);
     expect(await r.json()).toEqual({ error: "config" });
     expect(calls).toHaveLength(0);
   });
 
-  it("validates pack, amounts, app host, signature, install match, strict keys, and gate boundary", async () => {
+  it("validates pack (refusing legacy $5/$20), amounts, app host, signature, install match, strict keys, and gate boundary", async () => {
     await seedCustomers();
     const calls = fakeStripe();
     const valid = {
-      packUsd: 5,
-      amountCents: 500,
-      creditMicroUsd: 5_000_000,
+      packUsd: 10,
+      amountCents: 1000,
+      creditMicroUsd: 7_500_000,
       userId: "usr_alice_1",
       scopeId: "workspace",
     };
 
     expect(
-      (await signedPost("/ai/topup-checkout", { ...valid, packUsd: 10 }))
-        .status,
+      (
+        await signedPost("/ai/topup-checkout", {
+          ...valid,
+          packUsd: 5,
+          amountCents: 500,
+          creditMicroUsd: 5_000_000,
+        })
+      ).status,
     ).toBe(400);
     expect(
-      (await signedPost("/ai/topup-checkout", { ...valid, amountCents: 600 }))
+      (
+        await signedPost("/ai/topup-checkout", {
+          ...valid,
+          packUsd: 20,
+          amountCents: 2000,
+          creditMicroUsd: 20_000_000,
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await signedPost("/ai/topup-checkout", { ...valid, amountCents: 1100 }))
         .status,
     ).toBe(400);
     expect(
       (
         await signedPost("/ai/topup-checkout", {
           ...valid,
-          creditMicroUsd: 6_000_000,
+          creditMicroUsd: 10_000_000,
         })
       ).status,
     ).toBe(400);
@@ -421,11 +456,11 @@ describe("POST /ai/topup-checkout", () => {
 });
 
 describe("POST /ai/auto-reload", () => {
-  it("persists and updates settings and rejects invalid caps, packs, and bounds", async () => {
+  it("persists and updates Offer v2 settings and rejects invalid caps, legacy packs, and bounds", async () => {
     const r1 = await signedPost("/ai/auto-reload", {
       enabled: true,
       thresholdMicroUsd: 1_000_000,
-      packUsd: 20,
+      packUsd: 24,
       monthlyCapMicroUsd: 100_000_000,
       scopeId: "workspace",
       userId: "usr_alice_1",
@@ -441,7 +476,7 @@ describe("POST /ai/auto-reload", () => {
       install_id: A,
       enabled: 1,
       threshold_micro_usd: 1_000_000,
-      pack_usd: 20,
+      pack_usd: 24,
       monthly_cap_micro_usd: 100_000_000,
       scope_id: "workspace",
       user_id: "usr_alice_1",
@@ -454,19 +489,30 @@ describe("POST /ai/auto-reload", () => {
         await signedPost("/ai/auto-reload", {
           enabled: true,
           thresholdMicroUsd: 1_000_000,
-          packUsd: 20,
-          monthlyCapMicroUsd: 5_000_000,
+          packUsd: 24,
+          monthlyCapMicroUsd: 20_000_000,
           scopeId: "workspace",
         })
       ).status,
     ).toBe(400);
 
-    // Out-of-range threshold and unsupported pack rejected.
+    // Out-of-range threshold and legacy/unsupported packs rejected.
     expect(
       (
         await signedPost("/ai/auto-reload", {
           enabled: false,
           thresholdMicroUsd: 10,
+          packUsd: 10,
+          monthlyCapMicroUsd: 25_000_000,
+          scopeId: "workspace",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await signedPost("/ai/auto-reload", {
+          enabled: false,
+          thresholdMicroUsd: 1_000_000,
           packUsd: 5,
           monthlyCapMicroUsd: 25_000_000,
           scopeId: "workspace",
@@ -485,12 +531,12 @@ describe("POST /ai/auto-reload", () => {
       ).status,
     ).toBe(400);
 
-    // Disabling keeps the row updated cleanly.
+    // Disabling keeps the row updated cleanly (even with a legacy $5 monthly cap).
     const r2 = await signedPost("/ai/auto-reload", {
       enabled: false,
       thresholdMicroUsd: 500_000,
-      packUsd: 5,
-      monthlyCapMicroUsd: 25_000_000,
+      packUsd: 10,
+      monthlyCapMicroUsd: 5_000_000,
       scopeId: "workspace",
     });
     expect(r2.status).toBe(200);
@@ -502,7 +548,7 @@ describe("POST /ai/auto-reload", () => {
         )
         .bind(A)
         .first(),
-    ).toEqual({ enabled: 0, pack_usd: 5 });
+    ).toEqual({ enabled: 0, pack_usd: 10 });
   });
 });
 
@@ -538,8 +584,8 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
       grants: [
         {
           grantId: "topup_cs_test_ai_paid_1",
-          packUsd: 5,
-          creditMicroUsd: 5_000_000,
+          packUsd: 10,
+          creditMicroUsd: 7_500_000,
           kind: "prepaid_topup",
           sessionId: "cs_test_ai_paid_1",
           eventId: "evt_AiTopup001",
@@ -590,7 +636,7 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
       .first<{ n: number }>();
     expect(count?.n).toBe(1);
 
-    // Tax-inclusive amount_total above subtotal is accepted when subtotal matches pack.
+    // Tax-inclusive amount_total above subtotal is accepted when subtotal matches Offer v2 $24 pack.
     expect(
       (
         await sendWebhook(
@@ -598,8 +644,37 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
             id: "evt_AiTopup003",
             sessionId: "cs_test_ai_paid_tax",
             paymentIntent: "pi_test_ai_tax",
+            amountSubtotal: 2400,
+            amountTotal: 2598,
+            metadata: { pack_usd: "24", credit_micro_usd: "20000000" },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    // Grandfathered in-flight legacy $5 and $20 webhooks are honored cleanly.
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_AiTopupLegacy5",
+            sessionId: "cs_test_ai_legacy_5",
+            paymentIntent: "pi_test_ai_legacy_5",
+            amountSubtotal: 500,
+            amountTotal: 500,
+            metadata: { pack_usd: "5", credit_micro_usd: "5000000" },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_AiTopupLegacy20",
+            sessionId: "cs_test_ai_legacy_20",
+            paymentIntent: "pi_test_ai_legacy_20",
             amountSubtotal: 2000,
-            amountTotal: 2165,
+            amountTotal: 2000,
             metadata: { pack_usd: "20", credit_micro_usd: "20000000" },
           }),
         )
@@ -611,7 +686,31 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
           .prepare("SELECT COUNT(*) AS n FROM ai_topups")
           .first<{ n: number }>()
       )?.n,
-    ).toBe(2);
+    ).toBe(4);
+    const grants = (
+      await (
+        await call(
+          new Request(`${ORIGIN}/ai/topups`, {
+            method: "GET",
+            headers: { "x-oa-gate-install": A },
+          }),
+        )
+      ).json<{
+        grants: Array<{
+          sessionId: string;
+          packUsd: number;
+          creditMicroUsd: number;
+        }>;
+      }>()
+    ).grants;
+    expect(
+      grants.map((g) => [g.sessionId, g.packUsd, g.creditMicroUsd]).sort(),
+    ).toEqual([
+      ["cs_test_ai_legacy_20", 20, 20_000_000],
+      ["cs_test_ai_legacy_5", 5, 5_000_000],
+      ["cs_test_ai_paid_1", 10, 7_500_000],
+      ["cs_test_ai_paid_tax", 24, 20_000_000],
+    ]);
   });
 
   it("returns the 500 newest grants when an install exceeds 500 lifetime top-ups", async () => {
@@ -704,6 +803,40 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
         )
       ).status,
     ).toBe(200);
+    // Wrong credit_micro_usd (e.g. legacy 1:1 math on Offer v2 $10 pack)
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_BadMicro",
+            sessionId: "cs_bad_micro",
+            paymentIntent: "pi_bad_micro",
+            amountSubtotal: 1000,
+            amountTotal: 1000,
+            metadata: { pack_usd: "10", credit_micro_usd: "10000000" },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    // Wrong pack_credits metadata on Offer v2 $10 pack
+    expect(
+      (
+        await sendWebhook(
+          topupWebhookBody({
+            id: "evt_BadPackCredits",
+            sessionId: "cs_bad_pack_credits",
+            paymentIntent: "pi_bad_pack_credits",
+            amountSubtotal: 1000,
+            amountTotal: 1000,
+            metadata: {
+              pack_usd: "10",
+              pack_credits: "2000",
+              credit_micro_usd: "7500000",
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
     // Cross-tenant: customer CUS_A with install_id B
     expect(
       (
@@ -791,6 +924,39 @@ describe("POST /stripe/webhook + GET /ai/topups", () => {
         ...e,
         STRIPE_PRICE_AI_TOPUP_20: e.STRIPE_PRICE_AI_TOPUP_5,
       }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_AI_TOPUP_24: e.STRIPE_PRICE_AI_TOPUP_10,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: e.STRIPE_PRICE_TEAM,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: e.STRIPE_PRICE_SOLO_MONTHLY,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: e.STRIPE_PRICE_SOLO_YEARLY,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({
+        ...e,
+        STRIPE_PRICE_AI_TOPUP_10: e.STRIPE_PRICE_SOLO_MONTHLY,
+      }),
+    ).toBe(true);
+    expect(
+      pricesCollide({ ...e, STRIPE_PRICE_AI_TOPUP_10: e.STRIPE_PRICE_TEAM }),
     ).toBe(true);
     expect(
       pricesCollide({ ...e, STRIPE_PRICE_AI_TOPUP_5: e.STRIPE_PRICE_TEAM }),

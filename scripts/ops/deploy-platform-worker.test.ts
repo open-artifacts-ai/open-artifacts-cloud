@@ -49,10 +49,14 @@ const WRAPPER_ENV_VARS = [
   "STRIPE_PRICE_BUSINESS",
   "STRIPE_PRICE_SOLO_MONTHLY",
   "STRIPE_PRICE_SOLO_YEARLY",
+  "STRIPE_PRICE_SOLO_MONTHLY_LEGACY",
+  "STRIPE_PRICE_SOLO_YEARLY_LEGACY",
   "STRIPE_PRICE_TEAM_YEARLY",
   "STRIPE_PRICE_BUSINESS_YEARLY",
   "STRIPE_PRICE_AI_TOPUP_5",
   "STRIPE_PRICE_AI_TOPUP_20",
+  "STRIPE_PRICE_AI_TOPUP_10",
+  "STRIPE_PRICE_AI_TOPUP_24",
   "STRIPE_PORTAL_CONFIG",
   "HOSTS_KV_ID",
   "PLATFORM_DB_ID",
@@ -1308,8 +1312,12 @@ describe("deploy-platform-worker.sh", () => {
         // The optional yearly and AI top-up prices are deployed empty when unset.
         expect(snap).toContain('"STRIPE_PRICE_TEAM_YEARLY": ""');
         expect(snap).toContain('"STRIPE_PRICE_BUSINESS_YEARLY": ""');
+        expect(snap).toContain('"STRIPE_PRICE_SOLO_MONTHLY_LEGACY": ""');
+        expect(snap).toContain('"STRIPE_PRICE_SOLO_YEARLY_LEGACY": ""');
         expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_5": ""');
         expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_20": ""');
+        expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_10": ""');
+        expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_24": ""');
         expect(snap).not.toMatch(new RegExp(`\\{\\{[A-Z0-9_]*_${up}\\}\\}`));
         // Only this env's placeholders are filled.
         const other = env === "staging" ? "PROD" : "STAGING";
@@ -1319,10 +1327,14 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain(`{{STRIPE_PRICE_BUSINESS_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_SOLO_MONTHLY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_SOLO_YEARLY_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_SOLO_MONTHLY_LEGACY_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_SOLO_YEARLY_LEGACY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_TEAM_YEARLY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_BUSINESS_YEARLY_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_5_${other}}}`);
         expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_20_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_10_${other}}}`);
+        expect(snap).toContain(`{{STRIPE_PRICE_AI_TOPUP_24_${other}}}`);
         expect(r.out + r.err).not.toContain(DB);
         expect(r.out + r.err).not.toContain(REG);
         expect(
@@ -1336,20 +1348,36 @@ describe("deploy-platform-worker.sh", () => {
         ...IDS,
         STRIPE_PRICE_TEAM_YEARLY: "price_1TeamYr",
         STRIPE_PRICE_BUSINESS_YEARLY: "price_1BizYr",
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: "price_1SoloMLegacy",
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: "price_1SoloYLegacy",
         STRIPE_PRICE_AI_TOPUP_5: "price_1AiTop5",
         STRIPE_PRICE_AI_TOPUP_20: "price_1AiTop20",
+        STRIPE_PRICE_AI_TOPUP_10: "price_1AiTop10",
+        STRIPE_PRICE_AI_TOPUP_24: "price_1AiTop24",
         MIGRATION_LOCK: FROZEN,
       });
       expectCode(r, 0);
       const snap = readFileSync(r.snap, "utf8");
       expect(snap).toContain('"STRIPE_PRICE_TEAM_YEARLY": "price_1TeamYr"');
       expect(snap).toContain('"STRIPE_PRICE_BUSINESS_YEARLY": "price_1BizYr"');
+      expect(snap).toContain(
+        '"STRIPE_PRICE_SOLO_MONTHLY_LEGACY": "price_1SoloMLegacy"',
+      );
+      expect(snap).toContain(
+        '"STRIPE_PRICE_SOLO_YEARLY_LEGACY": "price_1SoloYLegacy"',
+      );
       expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_5": "price_1AiTop5"');
       expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_20": "price_1AiTop20"');
+      expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_10": "price_1AiTop10"');
+      expect(snap).toContain('"STRIPE_PRICE_AI_TOPUP_24": "price_1AiTop24"');
       for (const key of [
         "STRIPE_PRICE_TEAM_YEARLY",
+        "STRIPE_PRICE_SOLO_MONTHLY_LEGACY",
+        "STRIPE_PRICE_SOLO_YEARLY_LEGACY",
         "STRIPE_PRICE_AI_TOPUP_5",
         "STRIPE_PRICE_AI_TOPUP_20",
+        "STRIPE_PRICE_AI_TOPUP_10",
+        "STRIPE_PRICE_AI_TOPUP_24",
       ]) {
         const bad = run(["billing", "staging"], {
           ...PRICES,

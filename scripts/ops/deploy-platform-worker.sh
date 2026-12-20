@@ -236,16 +236,22 @@ case "$app" in
     # This env's Stripe test-mode price per paid plan (/checkout).
     fill "STRIPE_PRICE_TEAM_${up}" "${STRIPE_PRICE_TEAM:-}" "$price"
     fill "STRIPE_PRICE_BUSINESS_${up}" "${STRIPE_PRICE_BUSINESS:-}" "$price"
-    # Solo's two prices (#1568), one per billing interval.
+    # Solo's two prices (#1568 / Offer v2 #1014), one per billing interval.
     fill "STRIPE_PRICE_SOLO_MONTHLY_${up}" "${STRIPE_PRICE_SOLO_MONTHLY:-}" "$price"
     fill "STRIPE_PRICE_SOLO_YEARLY_${up}" "${STRIPE_PRICE_SOLO_YEARLY:-}" "$price"
+    # Optional grandfathered legacy $1/mo and $10/yr Solo price IDs for Offer v2 rollout (#1014).
+    fill_opt "STRIPE_PRICE_SOLO_MONTHLY_LEGACY_${up}" "${STRIPE_PRICE_SOLO_MONTHLY_LEGACY:-}"
+    fill_opt "STRIPE_PRICE_SOLO_YEARLY_LEGACY_${up}" "${STRIPE_PRICE_SOLO_YEARLY_LEGACY:-}"
     # The per-creator yearly Team and Business prices: optional until made
     # (scripts/ops/stripe-prices.ts); unset deploys them empty.
     fill_opt "STRIPE_PRICE_TEAM_YEARLY_${up}" "${STRIPE_PRICE_TEAM_YEARLY:-}"
     fill_opt "STRIPE_PRICE_BUSINESS_YEARLY_${up}" "${STRIPE_PRICE_BUSINESS_YEARLY:-}"
-    # Hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212): optional until made.
+    # Legacy hosted AI prepaid credit top-up packs ($5 / $20, open-artifacts#5212): optional.
     fill_opt "STRIPE_PRICE_AI_TOPUP_5_${up}" "${STRIPE_PRICE_AI_TOPUP_5:-}"
     fill_opt "STRIPE_PRICE_AI_TOPUP_20_${up}" "${STRIPE_PRICE_AI_TOPUP_20:-}"
+    # Offer v2 hosted AI prepaid rollover credit packs ($10 / $24, #1014): optional until made.
+    fill_opt "STRIPE_PRICE_AI_TOPUP_10_${up}" "${STRIPE_PRICE_AI_TOPUP_10:-}"
+    fill_opt "STRIPE_PRICE_AI_TOPUP_24_${up}" "${STRIPE_PRICE_AI_TOPUP_24:-}"
     # The Customer Portal configuration (bpc_...): optional; unset deploys it
     # empty and billing uses Stripe's default portal.
     if [ -z "${STRIPE_PORTAL_CONFIG:-}" ]; then

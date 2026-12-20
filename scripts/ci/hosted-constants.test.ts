@@ -479,25 +479,41 @@ describe("hosted-constants.sh", () => {
     expect(bad.code).toBe(1);
   });
 
-  it("stripe_price_ai_topup_5 and _20 are optional, validated when present, in both envs", () => {
+  it("stripe_price_ai_topup_5/_20/_10/_24 and legacy solo prices are optional, validated when present, in both envs", () => {
     for (const env of ["staging", "prod"] as const) {
       const ok = load(
         {
           ...read(env),
+          stripe_price_solo_monthly_legacy: "price_1SoloLegM",
+          stripe_price_solo_yearly_legacy: "price_1SoloLegY",
           stripe_price_ai_topup_5: "price_1AiTop5",
           stripe_price_ai_topup_20: "price_1AiTop20",
+          stripe_price_ai_topup_10: "price_1AiTop10",
+          stripe_price_ai_topup_24: "price_1AiTop24",
         },
         env,
       );
       expect(ok.code, ok.err).toBe(0);
+      expect(ok.ghEnv).toContain(
+        "STRIPE_PRICE_SOLO_MONTHLY_LEGACY=price_1SoloLegM\n",
+      );
+      expect(ok.ghEnv).toContain(
+        "STRIPE_PRICE_SOLO_YEARLY_LEGACY=price_1SoloLegY\n",
+      );
       expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_5=price_1AiTop5\n");
       expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_20=price_1AiTop20\n");
-      expect(
-        load({ ...read(env), stripe_price_ai_topup_5: "prod_1" }, env).code,
-      ).toBe(1);
-      expect(
-        load({ ...read(env), stripe_price_ai_topup_20: "prod_1" }, env).code,
-      ).toBe(1);
+      expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_10=price_1AiTop10\n");
+      expect(ok.ghEnv).toContain("STRIPE_PRICE_AI_TOPUP_24=price_1AiTop24\n");
+      for (const k of [
+        "stripe_price_solo_monthly_legacy",
+        "stripe_price_solo_yearly_legacy",
+        "stripe_price_ai_topup_5",
+        "stripe_price_ai_topup_20",
+        "stripe_price_ai_topup_10",
+        "stripe_price_ai_topup_24",
+      ] as const) {
+        expect(load({ ...read(env), [k]: "prod_1" }, env).code).toBe(1);
+      }
     }
   });
 

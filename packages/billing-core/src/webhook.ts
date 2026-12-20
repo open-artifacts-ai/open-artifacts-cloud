@@ -47,9 +47,12 @@ export interface WebhookEnv {
   /** Per-creator yearly prices (#2136); empty means unset. */
   STRIPE_PRICE_TEAM_YEARLY?: string;
   STRIPE_PRICE_BUSINESS_YEARLY?: string;
-  /** Solo's two prices (#1568); either one names the tier solo. */
+  /** Solo's two prices (#1568 / Offer v2 #1014); either one names the tier solo. */
   STRIPE_PRICE_SOLO_MONTHLY?: string;
   STRIPE_PRICE_SOLO_YEARLY?: string;
+  /** Optional grandfathered legacy $1/mo and $10/yr Solo price IDs kept during Offer v2 rollout. */
+  STRIPE_PRICE_SOLO_MONTHLY_LEGACY?: string;
+  STRIPE_PRICE_SOLO_YEARLY_LEGACY?: string;
   /**
    * Stripe key (a Worker secret: test on staging, restricted live on prod),
    * only for cancelling the subscription an upgrade replaces. Without it (or
@@ -70,6 +73,8 @@ export type PriceIds = {
   businessYearly?: string;
   soloMonthly?: string;
   soloYearly?: string;
+  soloMonthlyLegacy?: string;
+  soloYearlyLegacy?: string;
 };
 
 /** The price ids of a webhook env, in PriceIds' shape. */
@@ -80,6 +85,8 @@ export const pricesOf = (env: WebhookEnv): PriceIds => ({
   businessYearly: env.STRIPE_PRICE_BUSINESS_YEARLY || undefined,
   soloMonthly: env.STRIPE_PRICE_SOLO_MONTHLY,
   soloYearly: env.STRIPE_PRICE_SOLO_YEARLY,
+  soloMonthlyLegacy: env.STRIPE_PRICE_SOLO_MONTHLY_LEGACY || undefined,
+  soloYearlyLegacy: env.STRIPE_PRICE_SOLO_YEARLY_LEGACY || undefined,
 });
 
 const anyConfigured = (p: PriceIds): boolean =>
@@ -89,9 +96,12 @@ const anyConfigured = (p: PriceIds): boolean =>
       p.teamYearly ||
       p.businessYearly ||
       p.soloMonthly ||
-      p.soloYearly,
+      p.soloYearly ||
+      p.soloMonthlyLegacy ||
+      p.soloYearlyLegacy,
   );
 
+import { aiTopupWebhookPackSpec } from "./ai-credits.js";
 import {
   cancelSubscription,
   retrieveSubscription,
@@ -191,7 +201,12 @@ export function tierFromSubscription(
           ? "team"
           : p.id === prices.business || p.id === prices.businessYearly
             ? "business"
-            : p.id === prices.soloMonthly || p.id === prices.soloYearly
+            : p.id === prices.soloMonthly ||
+                p.id === prices.soloYearly ||
+                (prices.soloMonthlyLegacy !== undefined &&
+                  p.id === prices.soloMonthlyLegacy) ||
+                (prices.soloYearlyLegacy !== undefined &&
+                  p.id === prices.soloYearlyLegacy)
               ? "solo"
               : null
         : null;
@@ -232,7 +247,11 @@ export function unknownPrice(
         (prices.teamYearly !== undefined && id === prices.teamYearly) ||
         (prices.businessYearly !== undefined && id === prices.businessYearly) ||
         id === prices.soloMonthly ||
-        id === prices.soloYearly,
+        id === prices.soloYearly ||
+        (prices.soloMonthlyLegacy !== undefined &&
+          id === prices.soloMonthlyLegacy) ||
+        (prices.soloYearlyLegacy !== undefined &&
+          id === prices.soloYearlyLegacy),
     )
   );
 }
@@ -815,9 +834,11 @@ async function aiTopupPayment(
   const m = isObj(ev.object.metadata) ? ev.object.metadata : {};
   const install = m.install_id;
   const sessionId = ev.object.id;
-  const packUsd = m.pack_usd === "5" ? 5 : m.pack_usd === "20" ? 20 : null;
-  const expectedCents = packUsd === null ? null : packUsd * 100;
-  const creditMicroUsd = packUsd === null ? null : packUsd * 1_000_000;
+  const spec =
+    typeof m.pack_usd === "string" ? aiTopupWebhookPackSpec(m.pack_usd) : null;
+  const packUsd = spec?.packUsd ?? null;
+  const expectedCents = spec?.amountCents ?? null;
+  const creditMicroUsd = spec?.creditMicroUsd ?? null;
   const currency =
     typeof ev.object.currency === "string"
       ? ev.object.currency.toLowerCase()
@@ -834,6 +855,10 @@ async function aiTopupPayment(
   const metaMicroOk =
     m.credit_micro_usd === undefined ||
     m.credit_micro_usd === String(creditMicroUsd);
+  const metaCreditsOk =
+    spec !== null &&
+    (m.pack_credits === undefined ||
+      m.pack_credits === String(spec.packCredits));
   if (
     !(ev.created > 0) ||
     typeof install !== "string" ||
@@ -844,7 +869,8 @@ async function aiTopupPayment(
     creditMicroUsd === null ||
     currency !== "usd" ||
     !amountOk ||
-    !metaMicroOk
+    !metaMicroOk ||
+    !metaCreditsOk
   ) {
     await db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer).run();
     log("ai_topup_bad_metadata");

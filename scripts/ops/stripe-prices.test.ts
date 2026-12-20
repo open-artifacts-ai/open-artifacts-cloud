@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { PLANS, Refused, run } from "./stripe-prices.ts";
+import {
+  OFFER_V2_PACKS,
+  OFFER_V2_PLANS,
+  PLANS,
+  Refused,
+  run,
+} from "./stripe-prices.ts";
 
 const KEY = "sk_test_FAKEfakeFAKEfake0123";
 const ENV = {
@@ -183,6 +189,111 @@ describe("stripe-prices", () => {
     expect(ids).toEqual({});
     expect(w.calls.every((c) => c.method === "GET")).toBe(true);
     expect(w.logs.join("\n")).toContain("dry run");
+  });
+
+  it("creates Offer v2 Solo ($5/mo, $50/yr) and prepaid rollover packs ($10/1,500 cr, $24/4,000 cr) when STRIPE_PRICE_SOLO_MONTHLY is set", async () => {
+    expect(
+      OFFER_V2_PLANS.map((p) => [p.lookupKey, p.cents, p.interval]),
+    ).toEqual([
+      ["oa_solo_monthly_v2", 500, "month"],
+      ["oa_solo_yearly_v2", 5000, "year"],
+    ]);
+    expect(
+      OFFER_V2_PACKS.map((p) => [
+        p.lookupKey,
+        p.cents,
+        p.packCredits,
+        p.creditMicroUsd,
+      ]),
+    ).toEqual([
+      ["oa_ai_topup_10", 1000, 1500, 7_500_000],
+      ["oa_ai_topup_24", 2400, 4000, 20_000_000],
+    ]);
+    const w = world();
+    const ids = await run(
+      { ...ENV, STRIPE_PRICE_SOLO_MONTHLY: "price_soloM" },
+      w.io,
+    );
+    expect(ids).toEqual({
+      STRIPE_PRICE_TEAM_YEARLY: "price_new_oa_team_yearly",
+      STRIPE_PRICE_BUSINESS_YEARLY: "price_new_oa_business_yearly",
+      STRIPE_PRICE_SOLO_MONTHLY: "price_new_oa_solo_monthly_v2",
+      STRIPE_PRICE_SOLO_YEARLY: "price_new_oa_solo_yearly_v2",
+      STRIPE_PRICE_AI_TOPUP_10: "price_new_oa_ai_topup_10",
+      STRIPE_PRICE_AI_TOPUP_24: "price_new_oa_ai_topup_24",
+    });
+    const posts = w.calls.filter((c) => c.method === "POST");
+    expect(posts.map((c) => c.form)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          lookup_key: "oa_solo_monthly_v2",
+          unit_amount: "500",
+          "recurring[interval]": "month",
+          product: "prod_1",
+        }),
+        expect.objectContaining({
+          lookup_key: "oa_solo_yearly_v2",
+          unit_amount: "5000",
+          "recurring[interval]": "year",
+          product: "prod_1",
+        }),
+        expect.objectContaining({
+          lookup_key: "oa_ai_topup_10",
+          unit_amount: "1000",
+          "metadata[kind]": "ai_topup",
+          "metadata[pack_usd]": "10",
+          "metadata[pack_credits]": "1500",
+          "metadata[credit_micro_usd]": "7500000",
+        }),
+        expect.objectContaining({
+          lookup_key: "oa_ai_topup_24",
+          unit_amount: "2400",
+          "metadata[kind]": "ai_topup",
+          "metadata[pack_usd]": "24",
+          "metadata[pack_credits]": "4000",
+          "metadata[credit_micro_usd]": "20000000",
+        }),
+      ]),
+    );
+  });
+
+  it("refuses a mismatched existing Offer v2 pack price", async () => {
+    const w = world({
+      oa_ai_topup_10: {
+        id: "price_bad_10",
+        unit_amount: 1000,
+        currency: "usd",
+        type: "one_time",
+        billing_scheme: "per_unit",
+        metadata: {
+          kind: "ai_topup",
+          pack_usd: "10",
+          credit_micro_usd: "10000000",
+        },
+      },
+    });
+    await expect(
+      run({ ...ENV, STRIPE_PRICE_SOLO_MONTHLY: "price_soloM" }, w.io),
+    ).rejects.toThrow(/credit_micro_usd/);
+
+    const badCredits = world({
+      oa_ai_topup_10: {
+        id: "price_bad_credits_10",
+        unit_amount: 1000,
+        currency: "usd",
+        type: "one_time",
+        billing_scheme: "per_unit",
+        metadata: {
+          kind: "ai_topup",
+          pack_usd: "10",
+          pack_credits: "2000",
+          credit_micro_usd: "7500000",
+        },
+      },
+    });
+    await expect(
+      run({ ...ENV, STRIPE_PRICE_SOLO_MONTHLY: "price_soloM" }, badCredits.io),
+    ).rejects.toThrow(/pack_credits/);
   });
 });
 

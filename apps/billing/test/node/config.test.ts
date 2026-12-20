@@ -69,10 +69,14 @@ describe("wrangler.jsonc", () => {
         STRIPE_PRICE_BUSINESS: `{{STRIPE_PRICE_BUSINESS_${up}}}`,
         STRIPE_PRICE_SOLO_MONTHLY: `{{STRIPE_PRICE_SOLO_MONTHLY_${up}}}`,
         STRIPE_PRICE_SOLO_YEARLY: `{{STRIPE_PRICE_SOLO_YEARLY_${up}}}`,
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: `{{STRIPE_PRICE_SOLO_MONTHLY_LEGACY_${up}}}`,
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: `{{STRIPE_PRICE_SOLO_YEARLY_LEGACY_${up}}}`,
         STRIPE_PRICE_TEAM_YEARLY: `{{STRIPE_PRICE_TEAM_YEARLY_${up}}}`,
         STRIPE_PRICE_BUSINESS_YEARLY: `{{STRIPE_PRICE_BUSINESS_YEARLY_${up}}}`,
         STRIPE_PRICE_AI_TOPUP_5: `{{STRIPE_PRICE_AI_TOPUP_5_${up}}}`,
         STRIPE_PRICE_AI_TOPUP_20: `{{STRIPE_PRICE_AI_TOPUP_20_${up}}}`,
+        STRIPE_PRICE_AI_TOPUP_10: `{{STRIPE_PRICE_AI_TOPUP_10_${up}}}`,
+        STRIPE_PRICE_AI_TOPUP_24: `{{STRIPE_PRICE_AI_TOPUP_24_${up}}}`,
         STRIPE_PORTAL_CONFIG: `{{STRIPE_PORTAL_CONFIG_${up}}}`,
         // #2580: staging bills per member for the done-when run; prod is
         // off until Leo switches it on (see the test below).
@@ -119,7 +123,7 @@ describe("wrangler.jsonc", () => {
 });
 
 describe("migrations", () => {
-  it("0001_init through 0012_ai_credits are the migrations; 0001 creates the three tables", () => {
+  it("0001_init through 0013_ai_credits_offer_v2 are the migrations; 0001 creates the three tables", () => {
     const dir = join(app, "migrations");
     expect(readdirSync(dir).sort()).toEqual([
       "0001_init.sql",
@@ -134,6 +138,7 @@ describe("migrations", () => {
       "0010_seat_jump.sql",
       "0011_contacts.sql",
       "0012_ai_credits.sql",
+      "0013_ai_credits_offer_v2.sql",
     ]);
     const sql = readFileSync(join(dir, "0001_init.sql"), "utf8");
     for (const t of ["tiers", "stripe_events", "usage"])
@@ -346,7 +351,31 @@ describe("bundle", () => {
     ).toThrow(/entry-point/);
   });
 
-  it("wrangler deploy --dry-run is under 128 KB per env", () => {
+  it("0013 widens pack_usd CHECK on ai_topups and ai_auto_reload for Offer v2 (#1014)", () => {
+    const sql = readFileSync(
+      join(app, "migrations/0013_ai_credits_offer_v2.sql"),
+      "utf8",
+    );
+    expect(sql).toMatch(/CREATE TABLE ai_topups_new \(/);
+    expect(sql).toMatch(/CREATE TABLE ai_auto_reload_new \(/);
+    expect(
+      sql.match(
+        /pack_usd INTEGER NOT NULL CHECK \(pack_usd IN \(5, 10, 20, 24\)\)/g,
+      ),
+    ).toHaveLength(2);
+    expect(sql).toMatch(
+      /DROP TABLE ai_topups;\nALTER TABLE ai_topups_new RENAME TO ai_topups;/,
+    );
+    expect(sql).toMatch(/CREATE INDEX IF NOT EXISTS ai_topups_install_created/);
+    expect(sql).toMatch(
+      /CREATE UNIQUE INDEX IF NOT EXISTS ai_topups_payment_intent/,
+    );
+    expect(sql).toMatch(
+      /DROP TABLE ai_auto_reload;\nALTER TABLE ai_auto_reload_new RENAME TO ai_auto_reload;/,
+    );
+  });
+
+  it("wrangler deploy --dry-run is under 160 KB per env", () => {
     for (const env of ENVS) {
       const out = mkdtempSync(join(tmpdir(), "oa-billing-"));
       wrangler(["--env", env, "--outdir", out]);
@@ -360,8 +389,9 @@ describe("bundle", () => {
       // 80 KB until the yearly overage invoice (#2235);
       // 128 KB with per-member seats (#2580);
       // 144 KB with the contact handover and its Stripe settle (#721);
+      // 160 KB with hosted AI top-ups (#974) and Offer v2 pack/legacy Solo support (#1014);
       // 96 KB until the cron retry and overage payment state (#2210, #2246).
-      expect(bytes).toBeLessThan(144 * 1024);
+      expect(bytes).toBeLessThan(160 * 1024);
     }
   });
 });

@@ -41,30 +41,40 @@ describe("livemodeProblems", () => {
       {
         ...PRICES,
         STRIPE_PRICE_TEAM_YEARLY: "",
+        STRIPE_PRICE_SOLO_MONTHLY_LEGACY: "",
+        STRIPE_PRICE_SOLO_YEARLY_LEGACY: "",
         STRIPE_PRICE_AI_TOPUP_5: "",
         STRIPE_PRICE_AI_TOPUP_20: "",
+        STRIPE_PRICE_AI_TOPUP_10: "",
+        STRIPE_PRICE_AI_TOPUP_24: "",
       },
       KEY,
       f,
     );
     expect(seen).toHaveLength(4);
   });
-  it("checks configured AI top-up prices and refuses a test-mode one", async () => {
+  it("checks configured AI top-up and legacy Solo prices and refuses a test-mode one", async () => {
     const { f } = fake((id) =>
-      Response.json({ livemode: id !== "price_AiTop5Test" }),
+      Response.json({
+        livemode: id !== "price_AiTop5Test" && id !== "price_AiTop10Test",
+      }),
     );
     expect(
       await livemodeProblems(
         {
           ...PRICES,
+          STRIPE_PRICE_SOLO_MONTHLY_LEGACY: "price_SoloLegMLive",
           STRIPE_PRICE_AI_TOPUP_5: "price_AiTop5Test",
           STRIPE_PRICE_AI_TOPUP_20: "price_AiTop20Live",
+          STRIPE_PRICE_AI_TOPUP_10: "price_AiTop10Test",
+          STRIPE_PRICE_AI_TOPUP_24: "price_AiTop24Live",
         },
         KEY,
         f,
       ),
     ).toEqual([
       "STRIPE_PRICE_AI_TOPUP_5: the price is not live mode (livemode is not true)",
+      "STRIPE_PRICE_AI_TOPUP_10: the price is not live mode (livemode is not true)",
     ]);
   });
   it("refuses a price that is livemode false, naming its variable", async () => {
