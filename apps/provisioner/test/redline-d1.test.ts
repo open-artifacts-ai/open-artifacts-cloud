@@ -2,7 +2,11 @@ import { env } from "cloudflare:workers";
 import { beforeAll, expect, it } from "vitest";
 import { splitSql } from "../../../packages/provision/test/fake-cf.js";
 import { DISCARD_INTERACTIVE } from "../../scheduler/src/provapi/fixture-expiry.js";
-import { SEAL_CREDENTIAL, sharedRotation } from "../src/redline.js";
+import {
+  SEAL_CREDENTIAL,
+  SEAL_RETAINED,
+  sharedRotation,
+} from "../src/redline.js";
 
 // Node's SQLite can accept deeply nested predicates that fail at D1's
 // expression depth limit. Exercise the exact writes on a migrated Worker DB.
@@ -14,9 +18,11 @@ beforeAll(async () => {
   for (const sql of splitSql(FIXTURE_PLATFORM_SQL)) await db.prepare(sql).run();
 });
 it.each([
-  ["interactive rotation", sharedRotation(true), 9],
-  ["run rotation", sharedRotation(false), 9],
+  ["interactive rotation", sharedRotation("interactive"), 9],
+  ["run rotation", sharedRotation("run"), 9],
   ["credential sealing", SEAL_CREDENTIAL, 4],
+  ["retained rotation", sharedRotation("retained"), 9],
+  ["retained sealing", SEAL_RETAINED, 4],
   ["signed discard", DISCARD_INTERACTIVE, 4],
 ] as const)(
   "D1 accepts %s against the platform schema",

@@ -16,6 +16,7 @@
 // in `refuse` mode (5.7). Each variant runs in one step.do, so no
 // credential is ever a step output; D1 holds only the ciphertext, and no
 // log line, error or audit row carries a value.
+
 import type { WorkflowStep } from "cloudflare:workers";
 import {
   directFetch,
@@ -42,6 +43,12 @@ import {
   registeredSlug,
   runSlug,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
+import {
+  ADVANCE_RETAINED_VERSION,
+  retainedCredential,
+  retainedJob,
+  retainedSlug,
+} from "../../scheduler/src/provapi/fixture-credentials.js";
 import {
   interactiveCredential,
   interactiveJob,
@@ -238,25 +245,29 @@ async function rotateShared(
   const v = data.tenant.vars;
   const role = v.REDLINE_ROLE as RunRole;
   const attempt = v.REDLINE_ATTEMPT;
-  const interactive =
-    v.REDLINE_SIGNUP !== undefined && v.REDLINE_ROLE === undefined;
+  const registered = v.REDLINE_SIGNUP !== undefined;
+  const mode = !registered
+    ? "run"
+    : v.REDLINE_ROLE === undefined
+      ? "interactive"
+      : "retained";
   let slug: string;
   try {
-    slug = interactive ? registeredSlug(v) : runSlug(role, attempt ?? "");
+    slug = registered ? registeredSlug(v) : runSlug(role, attempt ?? "");
   } catch {
     throw refused("wrong shared fixture identity");
   }
   if (
     !gateway ||
     !ctx.env.REDLINE_CONTROL ||
-    (!interactive && !attempt) ||
+    (!registered && !attempt) ||
     install.slug !== slug ||
     v.APP_HOST !== install.app_host ||
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
-    (!interactive && v.TEST_DOMAIN !== spec(role).testDomain) ||
+    (!registered && v.TEST_DOMAIN !== spec(role).testDomain) ||
     v.TEST_HOOKS !== "1" ||
-    v.REDLINE_VERSION !== install.version ||
-    (!interactive && v.TIER !== spec(role).tier)
+    (mode !== "retained" && v.REDLINE_VERSION !== install.version) ||
+    (!registered && v.TIER !== spec(role).tier)
   )
     throw refused("wrong shared fixture identity");
   const hookKey = newSecret();
@@ -265,7 +276,7 @@ async function rotateShared(
   const db = ctx.env.PLATFORM_DB;
   const rotated = await db.batch([
     db
-      .prepare(sharedRotation(interactive))
+      .prepare(sharedRotation(mode))
       .bind(
         ctx.io.now(),
         id,
@@ -273,8 +284,8 @@ async function rotateShared(
         install.version,
         install.slug,
         jobId,
-        interactive ? v.REDLINE_SIGNUP : REDLINE_ACTOR,
-        interactive ? Number(v.REDLINE_GENERATION) : attempt,
+        registered ? v.REDLINE_SIGNUP : REDLINE_ACTOR,
+        registered ? Number(v.REDLINE_GENERATION) : attempt,
         row.sealed,
       ),
     db
@@ -282,8 +293,12 @@ async function rotateShared(
         "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
       )
       .bind(next, id),
+    ...(mode === "retained"
+      ? [db.prepare(ADVANCE_RETAINED_VERSION).bind(row.row_version, id)]
+      : []),
   ]);
-  if (!rotated.every((r) => r.meta.changes > 0))
+  // A stale or missing role proof is left for the next scheduler probe.
+  if (!rotated.slice(0, 2).every((r) => r.meta.changes > 0))
     throw refused("shared fixture changed");
   const app = "https://" + install.app_host;
   const f: typeof fetch = async (input, init) => {
@@ -332,7 +347,12 @@ async function rotateHook(ctx: CreateCtx, jobId: string, job: ManageJob) {
   const f = directFetch(ctx.env.DISPATCHER, { appHost: row.app_host, script });
 
   if (/^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(row.slug)) {
-    const role = await generatedRole(ctx.env.PLATFORM_DB, row.id, row.slug);
+    const role = await generatedRole(
+      ctx.env.PLATFORM_DB,
+      row.id,
+      row.slug,
+      row.topology,
+    );
     if (
       !role ||
       row.app_host !== row.slug + "." + STAGING_APP ||
@@ -481,7 +501,12 @@ async function revokeAll(
   // admin must see the right tenant, tier, workspace data and bus endpoints.
   const row = await installRow(ctx, job.installId);
   if (row && /^rl-(?:a|b|busa|busb|agents)-g\d+$/.test(row.slug)) {
-    const role = await generatedRole(ctx.env.PLATFORM_DB, row.id, row.slug);
+    const role = await generatedRole(
+      ctx.env.PLATFORM_DB,
+      row.id,
+      row.slug,
+      row.topology,
+    );
     if (!role) throw refused("unregistered fixture");
     const get = async (path: string) =>
       (
@@ -533,13 +558,7 @@ async function rotateHookKeyOnly(
     throw refused("not a hookKeyOnly request");
   const { hookKey } = await rotateHook(ctx, jobId, job);
   return {
-    sealed: await storeSealed(
-      ctx,
-      jobId,
-      args.recipientKey,
-      { hookKey },
-      job.shared,
-    ),
+    sealed: await storeSealed(ctx, jobId, args.recipientKey, { hookKey }, job),
   };
 }
 
@@ -622,7 +641,7 @@ async function mintAndSeal(
       jobId,
       recipientKey,
       { pat, hookKey: s.hookKey },
-      job.shared,
+      job,
     )
   )
     return { sealed: true };
@@ -648,15 +667,17 @@ async function storeSealed(
   jobId: string,
   recipientKey: string,
   payload: { hookKey: string; pat?: string },
-  isolated = false,
+  job: ManageJob,
 ): Promise<boolean> {
   // seal: only the ciphertext reaches D1, and only while the job is open.
   await markStep(ctx, jobId, "seal");
   const r = await failingAt("seal", async () => {
     const sealed = await sealTo(recipientKey, JSON.stringify(payload));
     return transient(
-      ctx.env.PLATFORM_DB.prepare(SEAL_CREDENTIAL)
-        .bind(jobId, sealed, ctx.io.now(), isolated ? 1 : 0)
+      ctx.env.PLATFORM_DB.prepare(
+        job.shared && retainedSlug(job.slug) ? SEAL_RETAINED : SEAL_CREDENTIAL,
+      )
+        .bind(jobId, sealed, ctx.io.now(), job.shared ? 1 : 0)
         .run(),
     );
   });
@@ -667,12 +688,13 @@ async function storeSealed(
 
 // Keep independent proofs flat. Nesting the interactive grant inside the
 // run grant can exceed D1's SQL expression limit before either branch runs.
-export function sharedRotation(interactive: boolean) {
-  const grant = interactive
-    ? `SELECT 1 FROM jobs, ${interactiveJob("?1")}
+export function sharedRotation(mode: "interactive" | "retained" | "run") {
+  const grant =
+    mode !== "run"
+      ? `SELECT 1 FROM jobs, ${mode === "retained" ? retainedJob("?1") : interactiveJob("?1")}
         AND (jobs.id=?6 AND jobs.status='running' AND jobs.install_id=?2)
         AND (f.signup_id=?7 AND f.generation=?8 AND f.signup_id=installs.inputs_hash)`
-    : `SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
+      : `SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id
         JOIN install_lifecycle l ON l.install_id=j.install_id
         WHERE j.id=?6 AND j.kind='redline_creds' AND j.status='running' AND j.actor_kind='oidc'
         AND j.install_id=?2 AND j.signup_id=installs.inputs_hash
@@ -692,3 +714,6 @@ export const SEAL_CREDENTIAL = `UPDATE jobs SET sealed = ?2, updated_at = ?3 WHE
             WHERE f.signup_id=jobs.signup_id AND f.install_id=jobs.install_id AND f.created_by=jobs.actor_key
             AND f.role_state='disposable' AND f.purpose='run' AND f.topology='shared'
             AND f.expiry_started_at IS NULL AND f.lease_id<>'released-'||f.signup_id AND f.expires_at>?3) OR ${interactiveCredential("?3")})`;
+
+export const SEAL_RETAINED = `UPDATE jobs SET sealed=?2,updated_at=?3 WHERE id=?1 AND status='running'
+  AND ?4=1 AND ${retainedCredential("?3")}`;

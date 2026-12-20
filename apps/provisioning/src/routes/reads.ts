@@ -14,6 +14,10 @@ import {
   slugRule,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
+import {
+  retainedCredential,
+  retainedSlug,
+} from "../../../scheduler/src/provapi/fixture-credentials.js";
 import { interactiveCredential } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
@@ -52,8 +56,8 @@ import {
 import { ipKeyOf } from "../services/counters.js";
 import { holdJob } from "../services/job-wait.js";
 import {
+  credentialAttempt,
   fixtureActivity,
-  signedAttempt,
   stagingRequest,
 } from "../services/jobs.js";
 import { redactAuditEntry } from "../services/pii.js";
@@ -240,6 +244,7 @@ export async function listJobs(a: HandlerArgs): Promise<RouteResult> {
 export async function getJob(a: HandlerArgs): Promise<RouteResult> {
   const { jobId } = a.input.params as { jobId: string };
   const p = a.principal;
+  let retained = false;
   const read = async () => {
     const row = await loadJob(a.env, jobId);
     if (!row) throw new ApiError("not_found");
@@ -247,6 +252,10 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
       const install = await loadStatus(a.env, row.install_id);
       if (!install || !inReach(install, p, a.reach))
         throw new ApiError("not_found");
+      retained =
+        install.topology === "shared" &&
+        install.test_hooks === 1 &&
+        retainedSlug(install.slug);
     }
     return row;
   };
@@ -282,9 +291,11 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
     // Keep each workflow's proof inside the one-time UPDATE. Combining
     // all proofs with the member view exceeds D1's SQL depth limit.
     const interactive = p.oidcWorkflow === "test-install";
-    const sharedProof = interactive
-      ? `(?3=1 AND ${interactiveCredential("?4")})`
-      : `EXISTS (SELECT 1 FROM staging_fixtures f JOIN installs i
+    const sharedProof = retained
+      ? retainedCredential("?4", "?3")
+      : interactive
+        ? `(?3=1 AND ${interactiveCredential("?4")})`
+        : `EXISTS (SELECT 1 FROM staging_fixtures f JOIN installs i
           ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
           WHERE f.install_id=jobs.install_id AND f.signup_id=jobs.signup_id
           AND jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND f.created_by=jobs.actor_key
@@ -300,7 +311,7 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
           AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.id=jobs.install_id AND i.topology='shared' AND i.test_hooks=1))
          OR ${sharedProof})
        ${
-         p.oidcWorkflow === "test-member"
+         p.oidcWorkflow === "test-member" && !retained
            ? `AND EXISTS(SELECT 1 FROM install_status st
           WHERE st.install_id=jobs.install_id AND ${ACTIVE_MEMBER})`
            : ""
@@ -313,7 +324,7 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
         stagingRequest(a)
           ? interactive
             ? Number(p.testInstallMode === "create")
-            : signedAttempt(p)
+            : credentialAttempt(p)
           : null,
         Date.now(),
       )

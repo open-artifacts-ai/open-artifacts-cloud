@@ -1,5 +1,7 @@
 import { TEST_MEMBER } from "@oa/provisioning-contract";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ADVANCE_RETAINED_VERSION } from "../../scheduler/src/provapi/fixture-credentials.js";
+import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   BUS_TEST_SUSPENSION,
   generatedRole,
@@ -715,7 +717,10 @@ it("can bootstrap candidate coverage with no published fixture set", async () =>
 async function verifiedRole(
   role: Parameters<typeof spec>[0],
   predecessor?: string,
+  shared = false,
 ) {
+  const topology = shared ? "shared" : "dedicated";
+  const actor = shared ? "oidc:1444667242" : "oidc:1";
   const generation = predecessor ? 2 : 1;
   const slug = predecessor ? role + "-g2" : role;
   const policy = spec(role);
@@ -734,7 +739,7 @@ async function verifiedRole(
   await host(id, slug);
   const signup = await seedJob(id, {
     actor_kind: "oidc",
-    actor_key: "oidc:1",
+    actor_key: actor,
     status: "done",
   });
   await db
@@ -750,7 +755,7 @@ async function verifiedRole(
     vars: JSON.stringify(vars),
     test_hooks: 1,
     status: "ready",
-    topology: "dedicated",
+    topology,
     created_at: 1,
     updated_at: 1,
   });
@@ -770,10 +775,10 @@ async function verifiedRole(
             .first("row_version"),
         }
       : {}),
-    topology: "dedicated",
+    topology,
     generation,
     provenance: "create",
-    created_by: "oidc:1",
+    created_by: actor,
     purpose: "redline",
     lease_id: "test",
     expires_at: 0,
@@ -786,7 +791,7 @@ async function verifiedRole(
     installId: id,
     generation,
     slug,
-    topology: "dedicated",
+    topology,
     testDomain: spec(role).testDomain,
   };
 }
@@ -902,3 +907,198 @@ it("nightly proves both attempts and both retained bus endpoints, and invalidate
       .first(),
   ).toEqual({ slug: "rl-busb-g2", role_state: "preparing" });
 });
+
+it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
+  "fences %s shared R26 and sealed R15 by signed attempt, published generation and live lease",
+  async (role) => {
+    const { e } = await seed();
+    await mark(REHEARSED);
+    const binding = await verifiedRole(role, undefined, true);
+    const id = binding.installId;
+    const actor = "oidc:1444667242";
+    const isMember = role === "rl-agents";
+    const p = {
+      ...(isMember ? member : principal),
+      fixtureAttempt: "2",
+      actorKey: actor + (isMember ? TEST_MEMBER.actorSuffix : ""),
+    };
+    const surface = {
+      kind: "http" as const,
+      client: {
+        ip: "192.0.2.1",
+        host: "api." + STAGING_APP,
+        origin: "https://api." + STAGING_APP,
+      },
+    };
+    const expiry = Date.now() + 60000;
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',owner_email=?,rl_ns=-8,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+      )
+      .bind(REDLINE_OWNER, id, id)
+      .run();
+    await insert("shared_workspaces", { install_id: id, sealed: "test" });
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=?),lease_id='suite-123-2',expires_at=? WHERE install_id=?",
+      )
+      .bind(id, expiry, id)
+      .run();
+    await insert("staging_fixture_sets", {
+      environment: "staging",
+      revision: 1,
+      target,
+      published_target: target,
+      bindings: JSON.stringify({ [role]: binding }),
+      updated_at: 1,
+    });
+    const requestId = isMember ? "test-member-123-2" : "rl123-2-creds-" + role;
+    const issue = (fixtureAttempt: string, request = requestId) =>
+      call(
+        e,
+        { ...p, fixtureAttempt },
+        "R26",
+        {
+          params: { id },
+          body: { requestId: request, recipientKey: "A".repeat(43) },
+        },
+        surface,
+      );
+    if (!isMember) {
+      expect((await issue("2")).code).toBe("forbidden");
+      await insert("staging_fixture_leases", {
+        lease_id: "suite-123-2",
+        install_id: id,
+        generation: 1,
+        run_id: "123-2",
+        purpose: "nightly",
+        created_at: 1,
+        expires_at: expiry,
+      });
+    }
+    if (!isMember)
+      expect((await issue("1", "rl123-1-creds-" + role)).code).toBe(
+        "forbidden",
+      );
+    expect((await issue("1")).code).toBe("forbidden");
+    expect((await issue("2", requestId + "-forged")).code).toBe("forbidden");
+    const publish = (generation: number) =>
+      db
+        .prepare("UPDATE staging_fixture_sets SET bindings=?")
+        .bind(JSON.stringify({ [role]: { ...binding, generation } }))
+        .run();
+    await publish(2);
+    expect((await issue("2")).status).toBeGreaterThanOrEqual(400);
+    await publish(1);
+    const issued = await issue("2");
+    expect(issued.status, issued.code).toBe(202);
+    const jobId = issued.body.job.id;
+    const deliver = async (fixtureAttempt: string, status = 200) => {
+      const result = await call(
+        e,
+        { ...p, fixtureAttempt },
+        "R15",
+        { params: { jobId } },
+        surface,
+      );
+      expect(result.status).toBe(status);
+      return result.body?.sealed;
+    };
+    const seal = () =>
+      db.prepare("UPDATE jobs SET sealed='blob' WHERE id=?").bind(jobId).run();
+    await seal();
+    expect(await deliver("1")).toBeFalsy();
+    await publish(2);
+    expect(await deliver("2", isMember ? 404 : 200)).toBeFalsy();
+    await publish(1);
+    expect(await deliver("2")).toBe("blob");
+    expect(await deliver("2")).toBeFalsy();
+    await seal();
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .bind(id)
+      .run();
+    expect(await deliver("2")).toBeFalsy();
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=0 WHERE install_id=?")
+      .bind(id)
+      .run();
+    await db
+      .prepare("UPDATE jobs SET status='done' WHERE id=?")
+      .bind(jobId)
+      .run();
+    await db.prepare("UPDATE staging_fixture_sets SET target='1.43.0'").run();
+    expect((await issue("2")).code).toBe("forbidden");
+    const revoke = await call(
+      e,
+      { ...p, fixtureAttempt: isMember ? "3" : "2" },
+      "R26",
+      {
+        params: { id },
+        body: {
+          revoke: true,
+          requestId: isMember ? "test-member-123-3" : "rl123-2-revoke-" + role,
+        },
+      },
+      surface,
+    );
+    expect(revoke.status, revoke.code).toBe(202);
+    expect(
+      await db
+        .prepare(
+          "SELECT count(*) AS n FROM staging_fixture_leases WHERE install_id=?",
+        )
+        .bind(id)
+        .first("n"),
+    ).toBe(1);
+    await db
+      .prepare("UPDATE staging_fixture_sets SET target=?")
+      .bind(target)
+      .run();
+    expect(await deliver("2")).toBe("blob");
+    await seal();
+    await db
+      .prepare(
+        "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
+      )
+      .bind(Date.now(), id)
+      .run();
+    expect(await deliver("2")).toBeFalsy();
+    expect(
+      await db
+        .prepare("SELECT sealed FROM jobs WHERE id=?")
+        .bind(jobId)
+        .first("sealed"),
+    ).toBe("blob");
+    if (isMember) {
+      // Model rotateShared's hook-only row bump and sealed write on D1.
+      // No reconcile tick occurs before either subsequent signed mint.
+      const rotate = async (job: string) => {
+        const before = await db
+          .prepare("SELECT row_version FROM installs WHERE id=?")
+          .bind(id)
+          .first<number>("row_version");
+        await db.batch([
+          db
+            .prepare(
+              "UPDATE installs SET row_version=row_version+1 WHERE id=? AND row_version=?",
+            )
+            .bind(id, before),
+          db
+            .prepare(
+              "UPDATE shared_workspaces SET sealed=? WHERE install_id=? AND changes()=1",
+            )
+            .bind(job, id),
+          db.prepare(ADVANCE_RETAINED_VERSION).bind(before, id),
+          db.prepare("UPDATE jobs SET status='done' WHERE id=?").bind(job),
+        ]);
+      };
+      await rotate(revoke.body.job.id);
+      const again = await issue("4", "test-member-123-4");
+      expect(again.status, again.code).toBe(202);
+      await rotate(again.body.job.id);
+      const next = await issue("5", "test-member-123-5");
+      expect(next.status, next.code).toBe(202);
+    }
+  },
+);
