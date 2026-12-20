@@ -1,7 +1,11 @@
 import { FakeWorkflow } from "@oa/provisioning-contract/fakes";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { manifest } from "../../../scripts/ci/cloud-fixture-manifest.ts";
-import { REDLINE_ACTOR, REDLINE_OWNER } from "../src/provapi/fixture-expiry.js";
+import {
+  REDLINE_ACTOR,
+  REDLINE_OWNER,
+  SELECT_DUE,
+} from "../src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   DAY,
@@ -213,6 +217,82 @@ it("observes by default and fails closed on production, a foreign database and u
   expect(await tick()).toBe("blocked");
   expect(await rows("SELECT * FROM staging_fixtures")).toHaveLength(0);
   expect(await rows("SELECT * FROM jobs WHERE kind='upgrade'")).toHaveLength(0);
+});
+it("replays #1027 from observation to the first leased release without crossing any migration hold", async () => {
+  const release = "0.566.0";
+  const candidate = { ...run, suite: "candidate" as const, target: release };
+  const staging = { ...env, CF_VERSION_METADATA: { tag: "v" + release } };
+  const reconcile = (at: number) => reconcileFixtures(staging, at, { probe });
+  await mark("platform_verified:" + release);
+  for (const role of roles)
+    await seed(
+      role,
+      role === "rl-a"
+        ? "0.561.0"
+        : role === "rl-agents"
+          ? "0.519.0"
+          : "0.535.3",
+    );
+  expect(await reconcile(now)).toBe("observe");
+  expect(await rows("SELECT * FROM staging_fixtures")).toHaveLength(0);
+  await mark(REHEARSED);
+  expect(await reconcile(now + 1)).toBe("pending");
+  const upgrades = () =>
+    rows(
+      "SELECT args FROM jobs WHERE kind='upgrade' AND actor_key=?",
+      FIXTURE_ACTOR,
+    );
+  expect(await upgrades()).toHaveLength(roles.length);
+  for (const h of await upgrades())
+    expect(JSON.parse(String(h.args))).not.toHaveProperty("nonAdditive");
+  await rows(
+    "UPDATE jobs SET status='failed', error_code='migration_held' WHERE kind='upgrade'",
+  );
+  expect(await reconcile(now + 2)).toBe("pending");
+  const held = () =>
+    rows(
+      "SELECT role_state FROM staging_fixtures WHERE generation=1 AND migration_held=1 AND repair='replace'",
+    );
+  expect(await held()).toHaveLength(roles.length);
+  const successors = new Map<Role, string>();
+  // Model successful creates. A new host alone cannot authorize a handoff.
+  for (const role of roles) successors.set(role, await seed(role, release, 2));
+  expect(await reconcile(now + 3)).toBe("pending");
+  expect((await readSet(db))?.revision).toBe(0);
+  expect((await selectSet(db, candidate, now + 4, "acquire")).status).toBe(
+    "pending",
+  );
+  for (const id of successors.values())
+    await job(id, {
+      kind: "redline_creds",
+      workflow: "manage_install",
+      args: '{"revoke":true}',
+      actor_kind: "oidc",
+      actor_key: "oidc:1",
+      request_id: pendingId(id, 2, release),
+      status: "done",
+    });
+  expect(await reconcile(now + 5)).toBe("ready");
+  const snapshot = await selectSet(db, candidate, now + 6, "acquire");
+  expect(snapshot).toMatchObject({
+    status: "ready",
+    revision: 1,
+    bindings: {
+      "rl-a": {
+        generation: 2,
+        slug: "rl-a-g2",
+        installId: successors.get("rl-a"),
+      },
+    },
+  });
+  expect(
+    await rows(
+      "SELECT install_id FROM staging_fixture_leases WHERE released_at IS NULL",
+    ),
+  ).toEqual([{ install_id: successors.get("rl-a") }]);
+  expect(await held()).toEqual(roles.map(() => ({ role_state: "retiring" })));
+  expect(await rows(SELECT_DUE, now + DAY, release)).toEqual([]);
+  expect(await upgrades()).toHaveLength(roles.length);
 });
 describe("rehearsed staging", () => {
   beforeEach(async () => {
