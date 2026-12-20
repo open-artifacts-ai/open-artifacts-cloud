@@ -7,6 +7,7 @@ import { SharedApp } from "./index.mjs";
 
 export {
   ArtifactRuntime,
+  AssistantAgent,
   BusHub,
   DirectorySync,
   DocRoom,

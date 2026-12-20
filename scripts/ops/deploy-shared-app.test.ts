@@ -35,6 +35,11 @@ const vectorizeMetadataList = JSON.stringify({
     ],
   },
 });
+const assistant = {
+  name: "ASSISTANT_AGENT",
+  type: "durable_object_namespace",
+  class_name: "AssistantAgent",
+};
 const settings = JSON.stringify({
   success: true,
   result: {
@@ -49,26 +54,29 @@ const settings = JSON.stringify({
     ],
   },
 });
-const stagingRecallSettings = JSON.stringify({
-  success: true,
-  result: {
-    bindings: [
-      { name: "FILES", bucket_name: "oa-s-shared-files" },
-      {
-        name: "TENANT_CONFIG",
-        service: "oa-s-provisioner",
-        entrypoint: "WorkspaceWakeConfig",
-      },
-      { name: "WORKSPACE_DB", class_name: "WorkspaceDbDO" },
-      { name: "AI", type: "ai" },
-      {
-        name: "RECALL_INDEX",
-        type: "vectorize",
-        index_name: "oa-s-shared-recall",
-      },
-    ],
-  },
-});
+const recallSettings = (...agents: unknown[]) =>
+  JSON.stringify({
+    success: true,
+    result: {
+      bindings: [
+        { name: "FILES", bucket_name: "oa-s-shared-files" },
+        {
+          name: "TENANT_CONFIG",
+          service: "oa-s-provisioner",
+          entrypoint: "WorkspaceWakeConfig",
+        },
+        { name: "WORKSPACE_DB", class_name: "WorkspaceDbDO" },
+        ...agents,
+        { name: "AI", type: "ai" },
+        {
+          name: "RECALL_INDEX",
+          type: "vectorize",
+          index_name: "oa-s-shared-recall",
+        },
+      ],
+    },
+  });
+const stagingRecallSettings = recallSettings(assistant);
 type RunOpts = {
   runtime?: boolean;
   entryContent?: string;
@@ -196,6 +204,22 @@ describe("shared App release", () => {
         .size,
     ).toBe(7);
   });
+  it.each(
+    [
+      [],
+      [{ ...assistant, class_name: "Other" }],
+      [{ ...assistant, script_name: "oa-s-other" }],
+      [{ ...assistant, type: "plain_text" }],
+      [assistant, assistant],
+    ].map((bindings) => ({ bindings })),
+  )(
+    "rejects invalid post-deploy assistant settings $bindings",
+    ({ bindings }) => {
+      const fx = { FX: recallSettings(...bindings) };
+      expect(run("--probe", fx).code).toBe(0);
+      expect(run("--release", fx).code).toBe(1);
+    },
+  );
   it("probes only prod and uses the prod target for bootstrap, prepare and release", () => {
     const prod = {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
@@ -382,6 +406,7 @@ describe("shared App release", () => {
       result: {
         bindings: [
           ...JSON.parse(prodBase.FX).result.bindings,
+          assistant,
           { name: "AI", type: "ai" },
         ],
       },
@@ -391,6 +416,7 @@ describe("shared App release", () => {
       result: {
         bindings: [
           ...JSON.parse(prodBase.FX).result.bindings,
+          assistant,
           {
             name: "RECALL_INDEX",
             type: "vectorize",

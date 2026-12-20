@@ -1051,7 +1051,11 @@ async function scan(
           { name: "DIRECTORY_SYNC", class_name: "DirectorySync" },
           { name: "USER_PRESENCE", class_name: "UserPresence" },
           { name: "STREAM_HUB", class_name: "StreamHub" },
-          { name: "ASSISTANT_AGENT", class_name: "AssistantAgent" },
+          // prodClean runs before deploy. Accept v1 until the post-deploy
+          // probe requires v2, but validate any binding already using this name.
+          ...(app.some((b) => b.name === "ASSISTANT_AGENT")
+            ? [{ name: "ASSISTANT_AGENT", class_name: "AssistantAgent" }]
+            : []),
           { name: "DOC_ROOM", class_name: "DocRoom" },
         ],
         SHARED_APP_SCRIPT,
