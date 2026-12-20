@@ -58,6 +58,36 @@ async function seedSharedActive() {
 }
 
 describe("ManageInstall revoke_abandoned_selftest_tokens", () => {
+  it("refuses selftest cleanup on a shared test-hooks install", async () => {
+    const { w, c, revokeAbandonedSelftestTokens } = await seedSharedActive();
+    w.db
+      .prepare("UPDATE installs SET test_hooks=1 WHERE id=?")
+      .run(c.installId);
+    const id = seedJob(w, {
+      kind: "update",
+      installId: c.installId,
+      actor: "admin",
+      actorKey: "admin:leo",
+      args: {
+        action: SELFTEST_REVOKE_ACTION,
+        reason: "selftest cleanup",
+        approvalRef: "ref-1",
+        tokens: [
+          {
+            id: "tok-1",
+            userId: "u1",
+            label: `ss-${c.signupId}`,
+            createdAt: 1796000001000,
+          },
+        ],
+      },
+    });
+    await expect(
+      runManage(w.ctx, event(id), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(revokeAbandonedSelftestTokens).not.toHaveBeenCalled();
+  });
+
   it("runs guarded shared revoke for an OAuth installs:write job and writes hosted_audit", async () => {
     const { w, c, revokeAbandonedSelftestTokens } = await seedSharedActive();
     const label = `ss-${c.signupId}`;
