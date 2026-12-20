@@ -45,6 +45,7 @@ export class SharedScheduled extends WorkerEntrypoint {
 }
 
 const namespaces = new Set([
+  "ASSISTANT_AGENT",
   "BUS_HUB",
   "DOC_ROOM",
   "DIRECTORY_SYNC",
@@ -155,6 +156,10 @@ function tracked(Base, binding) {
     }
   };
 }
+export class AssistantAgent extends tracked(
+  runtime.AssistantAgent,
+  "ASSISTANT_AGENT",
+) {}
 export class BusHub extends tracked(runtime.BusHub, "BUS_HUB") {}
 export class DocRoom extends tracked(runtime.DocRoom, "DOC_ROOM") {}
 export class ArtifactRuntime extends tracked(

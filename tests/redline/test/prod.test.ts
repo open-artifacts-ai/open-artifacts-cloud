@@ -1245,6 +1245,7 @@ describe("prodClean (spec 2026-10-26)", () => {
     it.each([
       ["WORKSPACE_DB", { script_name: "oa-p-other" }],
       ["BUS_HUB", { class_name: "Other" }],
+      ["ASSISTANT_AGENT", { class_name: "Other" }],
       ["FILES", { bucket_name: "oa-s-shared-files" }],
       ["TENANT_CONFIG", { entrypoint: "TenantConfigService" }],
     ] as const)(

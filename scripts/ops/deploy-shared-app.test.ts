@@ -172,12 +172,25 @@ describe("shared App release", () => {
         entrypoint: "WorkspaceWakeConfig",
       },
     ]);
+    for (const target of [s, c.env.prod]) {
+      expect(target.durable_objects.bindings).toContainEqual({
+        name: "ASSISTANT_AGENT",
+        class_name: "AssistantAgent",
+      });
+      expect(target.migrations).toEqual([
+        expect.objectContaining({ tag: "v1" }),
+        { tag: "v2", new_sqlite_classes: ["AssistantAgent"] },
+      ]);
+    }
+    const classes = s.migrations.flatMap(
+      (m: { new_sqlite_classes: string[] }) => m.new_sqlite_classes,
+    );
+    expect(new Set(classes).size).toBe(8);
     expect(
       s.durable_objects.bindings
         .map((b: { class_name: string }) => b.class_name)
         .sort(),
-    ).toEqual([...s.migrations[0].new_sqlite_classes].sort());
-    expect(s.durable_objects.bindings).toHaveLength(7);
+    ).toEqual(classes.sort());
     expect(
       new Set(s.ratelimits.map((b: { namespace_id: string }) => b.namespace_id))
         .size,

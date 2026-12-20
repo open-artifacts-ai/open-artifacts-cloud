@@ -1051,6 +1051,7 @@ async function scan(
           { name: "DIRECTORY_SYNC", class_name: "DirectorySync" },
           { name: "USER_PRESENCE", class_name: "UserPresence" },
           { name: "STREAM_HUB", class_name: "StreamHub" },
+          { name: "ASSISTANT_AGENT", class_name: "AssistantAgent" },
           { name: "DOC_ROOM", class_name: "DocRoom" },
         ],
         SHARED_APP_SCRIPT,
