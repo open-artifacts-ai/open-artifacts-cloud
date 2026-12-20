@@ -6,6 +6,7 @@ import {
   STAGING_TEST_DOMAIN,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
+import { runSlug } from "../../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   BUS_TEST_SUSPENSION,
   ENABLED,
@@ -274,6 +275,13 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   const isolated = env.REDLINE_SHARED_RUNS === "1";
   const attempt = isolated ? signedAttempt(p) : null;
   if (isolated && !attempt) throw new ApiError("forbidden");
+  if (attempt) {
+    try {
+      runSlug("rl-a", attempt);
+    } catch {
+      throw new ApiError("forbidden");
+    }
+  }
   const r = {
     runId: attempt ?? p.fixtureRun,
     isolated,

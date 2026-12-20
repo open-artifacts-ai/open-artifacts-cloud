@@ -638,6 +638,9 @@ it("keeps overlapping staging rehearsals on different workspaces and never credi
 it("does not accept an unsigned runner, direct R4 name claim, missing service or stale revision", async () => {
   const { go, caller, start, e } = await runEnvironment();
   await expect(go("prepare", "")).rejects.toMatchObject({ code: "forbidden" });
+  await expect(go("prepare", "bad")).rejects.toMatchObject({
+    code: "forbidden",
+  });
   const direct = await call(
     e,
     caller.principal,
