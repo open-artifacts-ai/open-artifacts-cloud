@@ -31,8 +31,15 @@ import {
   workspaceId,
 } from "@oa/provision/shared";
 import { parseTier, TIER_FEATURES } from "@oa/shared";
-import { spec } from "../../../scripts/ci/cloud-fixture-manifest.js";
-import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
+import {
+  registeredSlug,
+  spec,
+} from "../../../scripts/ci/cloud-fixture-manifest.js";
+import {
+  FIXTURE_OWNER,
+  REDLINE_OWNER,
+} from "../../scheduler/src/provapi/fixture-expiry.js";
+import { STAGING_DB } from "../../scheduler/src/provapi/fixture-registry.js";
 import { cfFor, type OpsCtx, storedVars } from "./ops.js";
 import { deriveOptoutHashKey } from "./optout-key.js";
 import { deployEnv } from "./provisioner.js";
@@ -69,7 +76,7 @@ export async function render(
   slug: string,
   settings: Settings,
   identity: Settings,
-  run?: CreateJob["runFixture"],
+  fixture?: CreateJob["runFixture"] | CreateJob["registeredFixture"],
 ): Promise<Settings> {
   const { env } = ctx;
   try {
@@ -95,7 +102,8 @@ export async function render(
     throw unavailable();
   const bus =
     target === "staging"
-      ? (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
+      ? (fixture && "generation" in fixture && !!fixture.role) ||
+        (env.STAGING_BUS_ALL === "1" && !slug.startsWith("rl-")) ||
         parseBusSlugs(env.STAGING_BUS_SLUGS).includes(slug)
       : env.PROD_BUS_ALL === "1" && !slug.startsWith("rl-");
   const vars: Settings = {
@@ -136,8 +144,8 @@ export async function render(
   if (BROKER_GOOGLE_CLIENT_ID[target])
     vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID[target];
   if (codesOn(vars)) {
-    if (run && target !== "staging") throw unavailable();
-    const pair = run
+    if (fixture && target !== "staging") throw unavailable();
+    const pair = fixture
       ? TURNSTILE_TEST_KEYS
       : await cachedTurnstilePair(
           { accountId: env.ACCOUNT_ID, env: target },
@@ -238,6 +246,24 @@ export async function publish(
   ]);
 }
 
+// The workflow can replay after its initial check. Require the same
+// signed create and a live registration in the allocation batch too.
+export const REGISTERED_CREATE = `SELECT f.role, f.generation, f.run_id FROM staging_fixtures f
+  JOIN jobs j ON j.id=f.signup_id AND j.signup_id=j.id AND j.install_id=f.install_id
+  JOIN signups s ON s.signup_id=f.signup_id JOIN install_lifecycle l ON l.install_id=f.install_id
+  WHERE f.environment='staging' AND f.provenance='create' AND f.topology='shared'
+  AND f.signup_id=?1 AND f.install_id=?2 AND f.slug=?3 AND f.created_by=j.actor_key
+  AND j.kind='create' AND j.actor_kind='oidc' AND j.workflow='provision_install'
+  AND s.topology=f.topology AND s.job_id=f.signup_id AND s.slug=f.slug AND s.test_hooks=1
+  AND s.version=?5 AND s.source='admin' AND s.send_welcome=0
+  AND f.lease_id='create-'||f.signup_id AND f.expiry_started_at IS NULL
+  AND f.operator_hold=0 AND f.migration_held=0 AND s.owner_sub IS NULL AND l.owner_sub IS NULL
+  AND l.source='admin' AND ${STAGING_DB}
+  AND ((f.purpose='interactive' AND f.role_state='disposable' AND f.role IS NULL AND f.expires_at>?4)
+    OR (f.purpose='redline' AND f.run_id IS NULL AND (
+      (f.role_state='retained' AND f.generation=1 AND f.replaces_id IS NULL) OR
+      (f.role_state='preparing' AND f.generation>1 AND f.replaces_id IS NOT NULL AND f.prepared_for=?5))))`;
+
 export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   const id = job.installId;
   if (!job.shared || !workspaceId(id) || !owner) throw unavailable();
@@ -251,13 +277,21 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   // Check routing and broker bindings before inserting any state.
   bindings(ctx);
   const run = job.runFixture;
-  if (run && (target !== "staging" || owner !== REDLINE_OWNER))
+  const registered = job.registeredFixture;
+  const fixture = run ?? registered;
+  if (
+    job.testHooks !== !!fixture ||
+    (run && registered) ||
+    (fixture &&
+      (target !== "staging" ||
+        owner !== (fixture.role ? REDLINE_OWNER : FIXTURE_OWNER)))
+  )
     throw unavailable();
   const inputs = { ...settings };
-  if (run) delete inputs.TEST_DOMAIN;
+  if (fixture) delete inputs.TEST_DOMAIN;
   const { kid, pkcs8, x } = newBrokerKey();
   const [version, vars] = await Promise.all([
-    controlFor(ctx.env, !!run).version(),
+    controlFor(ctx.env, !!fixture).version(),
     render(
       ctx,
       job.slug,
@@ -271,19 +305,31 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
         INSTALL_OPTOUT_KEY: newSecret(),
         BROKER_SIGNING_KEY: pkcs8,
       },
-      run,
+      fixture,
     ),
   ]);
   if (!isReleaseVersion(version)) throw unavailable();
-  if (run) {
+  if (fixture) {
     if (job.version !== version) throw unavailable();
+    Object.assign(vars, { TEST_HOOKS: "1", TEST_HOOK_KEY: newSecret() });
+  }
+  if (registered) {
+    Object.assign(vars, {
+      REDLINE_SIGNUP: job.signupId,
+      REDLINE_GENERATION: String(registered.generation),
+      TEST_DOMAIN: settings.TEST_DOMAIN,
+      ...(registered.role
+        ? { REDLINE_ROLE: registered.role }
+        : { REDLINE_VERSION: version }),
+    });
+    if (registeredSlug(vars) !== job.slug) throw unavailable();
+  }
+  if (run) {
     Object.assign(vars, {
       TIER: spec(run.role).tier,
       REDLINE_ROLE: run.role,
       REDLINE_ATTEMPT: run.attempt,
       REDLINE_VERSION: version,
-      TEST_HOOKS: "1",
-      TEST_HOOK_KEY: newSecret(),
       TEST_DOMAIN: spec(run.role).testDomain,
     });
   }
@@ -300,6 +346,23 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
   const belongs =
     "id=?1 AND topology='shared' AND inputs_hash=?2 AND state='creating'";
   await db.batch([
+    ...(registered
+      ? [
+          db
+            .prepare(`INSERT INTO jobs (id) SELECT NULL WHERE NOT EXISTS (
+      ${REGISTERED_CREATE} AND f.generation=?6 AND f.role IS ?7 AND j.status IN ('queued','running')
+      AND s.status='creating' AND s.install_id=f.install_id)`)
+            .bind(
+              job.signupId,
+              id,
+              job.slug,
+              now,
+              version,
+              registered.generation,
+              registered.role,
+            ),
+        ]
+      : []),
     db
       .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology,test_hooks)
       SELECT ?1,?3,?4,?5,?6,?7,min(0,coalesce((SELECT min(rl_ns) FROM installs),0))-8,?2,?8,'creating',?9,?9,?10,'shared',?12
@@ -317,7 +380,7 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
         now,
         raw,
         job.jobId,
-        run ? 1 : 0,
+        fixture ? 1 : 0,
       ),
     ...[appHost, contentHost].map((host) =>
       db
@@ -336,6 +399,10 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
     row.inputs_hash !== job.signupId ||
     row.app_host !== appHost ||
     data.settings !== raw ||
+    (registered &&
+      (data.tenant.vars.REDLINE_SIGNUP !== job.signupId ||
+        data.tenant.vars.REDLINE_GENERATION !== String(registered.generation) ||
+        registeredSlug(data.tenant.vars) !== job.slug)) ||
     data.tenant.vars.OWNER_EMAIL !== owner
   )
     throw unavailable();

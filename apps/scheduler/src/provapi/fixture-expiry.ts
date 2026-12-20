@@ -188,8 +188,6 @@ const SHARED_RUN = `s.topology='shared' AND c.actor_kind='oidc' AND c.actor_key=
     AND r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id)
     AND r.run_id NOT GLOB '*[^0-9-]*' AND r.run_id GLOB '[1-9]*-[1-9]*'
     AND r.run_id NOT GLOB '*-*-*' AND length(r.run_id)-instr(r.run_id,'-')<=8)`;
-const TEST_BUNDLE = `s.test_hooks=1 AND (s.topology='dedicated' OR (${SHARED_RUN}))
-  AND json_extract(CASE WHEN json_valid(s.vars) THEN s.vars END,'$.TEST_DOMAIN')='${STAGING_TEST_DOMAIN}'`;
 const ADMIN_CREATE = `((c.actor_kind='admin' AND c.actor_key GLOB 'admin:?*@?*.?*')
     OR (c.actor_kind='token' AND c.actor_key='token:'||c.token_id AND ${ULID("c.token_id")}))`;
 const RUN = `substr(c.actor_key,${TEST_INSTALL.length + 1},length(c.actor_key)-${TEST_INSTALL.length + 44})`;
@@ -197,6 +195,16 @@ const TEST_INSTALL_CREATE = `c.actor_kind='oidc' AND c.actor_key GLOB '${TEST_IN
   AND length(${RUN}) BETWEEN 1 AND 32 AND ${RUN} NOT GLOB '*[^0-9]*'
   AND substr(c.actor_key,-44,1)=':' AND substr(c.actor_key,-43) NOT GLOB '*[^A-Za-z0-9_-]*'
   AND substr(c.actor_key,-1) GLOB '[AEIMQUYcgkosw048]'`;
+// A signed t-* create must have its original registration even on a
+// failed provision. Never backfill or adopt an unregistered shared test.
+const SHARED_INTERACTIVE = `s.topology='shared' AND ${TEST_INSTALL_CREATE}
+  AND (i.id IS NULL OR (i.inputs_hash=s.signup_id AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL))
+  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE r.install_id=st.install_id AND r.signup_id=s.signup_id
+    AND r.environment='staging' AND r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL
+    AND r.provenance='create' AND r.purpose='interactive' AND r.created_by=c.actor_key AND r.slug=st.slug
+    AND r.slug GLOB 't-?*' AND r.run_id=${RUN})`;
+const TEST_BUNDLE = `s.test_hooks=1 AND (s.topology='dedicated' OR (${SHARED_RUN}) OR (${SHARED_INTERACTIVE}))
+  AND json_extract(CASE WHEN json_valid(s.vars) THEN s.vars END,'$.TEST_DOMAIN')='${STAGING_TEST_DOMAIN}'`;
 // Shared identity for signed, registered creates. Teardown can also
 // reopen an allocation left behind by a failed create.
 const REGISTERED_IDENTITY = `staging_fixtures f
