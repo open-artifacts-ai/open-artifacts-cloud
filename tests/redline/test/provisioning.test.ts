@@ -1812,6 +1812,37 @@ describe("bring-up and revoke (R5, R26)", () => {
     }) as typeof fetch,
   });
 
+  it.each([
+    ["migration_held", true],
+    ["upgrade_incomplete", false],
+  ] as const)(
+    "leaves R5 fail-closed on %s and identifies only migration holds",
+    async (code, held) => {
+      const f = fakeApi();
+      const io = rewrite(
+        f,
+        (u) => u.pathname.startsWith("/v1/jobs/"),
+        (b) => Object.assign(b, { status: "failed", lastErrorCode: code }),
+      );
+      const run = new Run(CONFIG, io);
+      const request = vi.spyOn(run, "v1");
+      const result = bringUpgrade(run, CONFIG.rlA.id, "rl-a");
+      await expect(result).rejects.toThrow(`R5 rl-a: job failed (${code})`);
+      const hint =
+        "Preserve the hold and verify a successor on a distinct host";
+      if (held) await expect(result).rejects.toThrow(hint);
+      else await expect(result).rejects.not.toThrow(hint);
+      const upgrades = request.mock.calls.filter(([path]) =>
+        path.endsWith("/upgrade"),
+      );
+      expect(upgrades).toHaveLength(1);
+      expect(upgrades[0]?.[1]?.body).toEqual({
+        requestId: expect.any(String),
+        version: CONFIG.version,
+      });
+    },
+  );
+
   it("requires a real identity and version readback even after an accepted, done R5", async () => {
     for (const override of [{ version: "0.81.0" }, { id: CONFIG.rlB.id }]) {
       const f = fakeApi();
