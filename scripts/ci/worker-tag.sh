@@ -18,6 +18,7 @@ case "$1" in
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
 case "$2" in
+  redline-app) [ "$1" = staging ] || { echo "redline-app is staging-only" >&2; exit 2; } ;;
   auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing | shared-app) ;;
   *) echo "app must be a platform Worker" >&2; exit 2 ;;
 esac

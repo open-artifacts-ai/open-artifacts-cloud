@@ -503,3 +503,202 @@ describe("shared App release", () => {
     ).toBe(1);
   });
 });
+describe("isolated staging release readback", () => {
+  const script = "apps/provisioner/shared/verify-redline.sh";
+  const config = "apps/provisioner/shared/wrangler.redline.jsonc";
+  const staging = JSON.parse(readFileSync(join(root, config), "utf8")).env
+    .staging;
+  const bindings: { type: string; name: string; [k: string]: unknown }[] = [
+    {
+      type: "service",
+      name: "TENANT_CONFIG",
+      service: "oa-s-provisioner",
+      entrypoint: "RedlineWakeConfig",
+    },
+    { type: "r2_bucket", name: "FILES", bucket_name: "oa-s-redline-files" },
+    { type: "ai", name: "AI" },
+    {
+      type: "vectorize",
+      name: "RECALL_INDEX",
+      index_name: "oa-s-redline-recall",
+    },
+    { type: "assets", name: "ASSETS" },
+    { type: "images", name: "IMAGES" },
+    { type: "browser", name: "BROWSER" },
+    { type: "send_email", name: "EMAIL" },
+    ...staging.ratelimits.map(
+      (b: { name: string; namespace_id: string; simple: object }) => ({
+        ...b,
+        type: "ratelimit",
+        namespace_id: Number(b.namespace_id),
+      }),
+    ),
+    ...staging.durable_objects.bindings.map(
+      (b: { name: string; class_name: string }) => ({
+        ...b,
+        type: "durable_object_namespace",
+      }),
+    ),
+  ];
+  function read(
+    mode: string,
+    over: Record<string, string> = {},
+    live: unknown[] = bindings,
+  ) {
+    const sb = sandbox({
+      curl: `
+        [ "$#" = 4 ] && [ "$1 $2 $3" = "-sS -K -" ] || exit 9
+        read -r line
+        [ "$line" = 'header = "Authorization: Bearer ${token}"' ] || exit 9
+        id=12345678-1111-2222-3333-444444444444
+        case "$4" in
+          */oa-s-redline-app/subdomain) printf '%s\\n200' "$SUBDOMAIN" ;;
+          */oa-s-redline-app/settings) printf '%s\\n200' "$SETTINGS" ;;
+          */deployments) printf '{"success":true,"result":{"deployments":[{"versions":[{"percentage":100,"version_id":"%s"}]}]}}\\n200' "$id" ;;
+          */versions/"$id")
+            tag="$DEPLOY_TAG"
+            case "$4" in */"$STALE"/versions/*) tag=v0.556.0 ;; esac
+            printf '{"success":true,"result":{"id":"%s","annotations":{"workers/tag":"%s"}}}\\n200' "$id" "$tag" ;;
+          *) exit 8 ;;
+        esac`,
+    });
+    for (const path of [
+      script,
+      config,
+      "scripts/ci/hosted-cf.sh",
+      "scripts/ci/worker-tag.sh",
+    ])
+      write(join(sb.dir, path), readFileSync(join(root, path), "utf8"));
+    write(
+      join(sb.dir, "apps/server/src/version.gen.ts"),
+      'export const VERSION = "0.911.0";',
+    );
+    write(
+      join(sb.dir, ".github/hosted/staging.json"),
+      JSON.stringify({ account_id: "f".repeat(32) }),
+    );
+    const r = sb.run(
+      mode === "prod"
+        ? ["bash", "scripts/ci/worker-tag.sh", "prod", "redline-app"]
+        : ["bash", script, mode],
+      {
+        env: {
+          DEPLOY_ENVIRONMENT: "hosted-staging-deploy",
+          DEPLOY_TAG: "v0.911.0",
+          CLOUDFLARE_ACCOUNT_ID: "f".repeat(32),
+          CLOUDFLARE_API_TOKEN: token,
+          SETTINGS: JSON.stringify({
+            success: true,
+            result: { bindings: live },
+          }),
+          SUBDOMAIN: JSON.stringify({
+            success: true,
+            result: { enabled: false, previews_enabled: false },
+          }),
+          STALE: "none",
+          CF_RETRY_SLEEP: "0",
+          ...over,
+        },
+      },
+    );
+    const log = sb.log();
+    expect([...log, r.err, r.out].join("\n")).not.toContain(token);
+    expect(
+      log.every(
+        (line) =>
+          line.startsWith("curl -sS -K - https://api.cloudflare.com/") &&
+          !line.includes("oa-p-"),
+      ),
+    ).toBe(true);
+    return { ...r, log };
+  }
+  it("only requires the isolated release tag after rollover", () => {
+    const stale = { STALE: "oa-s-redline-app" };
+    expect(read("--before", stale).code).toBe(0);
+    expect(read("--after", stale).code).toBe(1);
+    expect(read("--after").code).toBe(0);
+  });
+  it.each([
+    "scheduler",
+    "provisioner",
+    "provisioning",
+    "dispatch",
+    "shared-app",
+  ])("rejects stale %s", (target) => {
+    expect(read("--before", { STALE: `oa-s-${target}` }).code).toBe(1);
+  });
+  it.each([
+    { enabled: true, previews_enabled: false },
+    { enabled: false, previews_enabled: true },
+    { enabled: false },
+    { previews_enabled: false },
+  ])("refuses a public or incomplete subdomain result %#", (result) => {
+    const r = read("--after", {
+      SUBDOMAIN: JSON.stringify({ success: true, result }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("subdomain");
+  });
+  it("refuses prod, another account and a stale build before any API reads", () => {
+    for (const result of [
+      read("prod"),
+      read("--after", { DEPLOY_ENVIRONMENT: "hosted-prod-deploy" }),
+      read("--before", { CLOUDFLARE_ACCOUNT_ID: "a".repeat(32) }),
+      read("--after", { DEPLOY_TAG: "v0.912.0" }),
+    ]) {
+      expect(result.code).not.toBe(0);
+      expect(result.log).toEqual([]);
+    }
+  });
+  const change = (name: string, extra: Record<string, unknown>) =>
+    bindings.map((b) => (b.name === name ? { ...b, ...extra } : b));
+  it.each(
+    [
+      ...[
+        "d1",
+        "kv_namespace",
+        "dispatch_namespace",
+        "secret_text",
+        "plain_text",
+      ].map((type) => [...bindings, { name: "OTHER", type }]),
+      ...["assets", "images", "browser", "send_email", "ratelimit"].map(
+        (type) => bindings.filter((b) => b.type !== type),
+      ),
+      change("ASSISTANT_AGENT", { dispatch_namespace: "oa-staging" }),
+      change("WORKSPACE_DB", { environment: "other" }),
+      change("FILES", { jurisdiction: "eu" }),
+      change("TENANT_CONFIG", { environment: "other" }),
+      change("RL_HOOKS", { namespace_id: "900105" }),
+      change("RL_AUTH", { simple: { limit: 200, period: 60 } }),
+      bindings.map((b) =>
+        b.name === "TENANT_CONFIG"
+          ? { ...b, entrypoint: "WorkspaceWakeConfig" }
+          : b,
+      ),
+      bindings.map((b) =>
+        b.name === "FILES" ? { ...b, bucket_name: "oa-s-shared-files" } : b,
+      ),
+      bindings.map((b) =>
+        b.name === "RECALL_INDEX"
+          ? { ...b, index_name: "oa-s-shared-recall" }
+          : b,
+      ),
+      bindings.map((b) =>
+        b.name === "ASSISTANT_AGENT"
+          ? { ...b, script_name: "oa-s-shared-app" }
+          : b,
+      ),
+      bindings.filter((b) => b.name !== "AI"),
+      bindings.filter((b) => b.name !== "ASSISTANT_AGENT"),
+      [...bindings, bindings[0]],
+      [
+        ...bindings,
+        { type: "r2_bucket", name: "OTHER", bucket_name: "oa-s-shared-files" },
+      ],
+    ].map((changed) => ({ changed })),
+  )("rejects invalid isolated binding set %#", ({ changed }) => {
+    const r = read("--before", {}, changed);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("Check isolated staging Worker bindings");
+  });
+});
