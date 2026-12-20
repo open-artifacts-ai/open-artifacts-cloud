@@ -855,6 +855,255 @@ it.each([0, 7])(
   },
 );
 
+it("keeps isolated replacement off by default and requires the signed staging workflow", async () => {
+  const { caller } = await runEnvironment();
+  await verifiedRole("rl-busa");
+  const version = vi.fn(async () => target);
+  const env = { ...caller.env, REDLINE_TASKS: { version } };
+  await fixtureRoute({ ...caller, env }, body);
+  const on = { ...env, REDLINE_SHARED_ROLES: "1" };
+  for (const bad of [
+    { ...caller, env: { ...on, REDLINE_SHARED_RUNS: "0" } },
+    {
+      ...caller,
+      env: on,
+      principal: { ...caller.principal, fixtureAttempt: undefined },
+    },
+    { ...caller, env: on, surface: HTTP },
+  ]) {
+    await expect(fixtureRoute(bad, body)).rejects.toMatchObject({
+      code: "forbidden",
+    });
+  }
+  expect(version).not.toHaveBeenCalled();
+  expect(
+    (
+      await db
+        .prepare("SELECT repair FROM staging_fixtures WHERE role='rl-busa'")
+        .all()
+    ).results,
+  ).toEqual([{ repair: null }]);
+});
+
+it.each(["rl-busa", "rl-busb", "rl-agents"] as const)(
+  "reserves exactly one isolated replacement for %s and preserves its predecessor",
+  async (role) => {
+    const { caller, start } = await runEnvironment();
+    const old = await verifiedRole(role);
+    await db
+      .prepare(
+        "UPDATE staging_fixture_sets SET bindings=?,published_target=target",
+      )
+      .bind(JSON.stringify({ [role]: old }))
+      .run();
+    const version = vi.fn(async () => target);
+    const env = {
+      ...caller.env,
+      REDLINE_SHARED_ROLES: "1",
+      REDLINE_TASKS: { version },
+      SHARED_ONLY: "1",
+    };
+    const prepare = () => fixtureRoute({ ...caller, env }, body);
+    const rows = async () =>
+      (
+        await db
+          .prepare(`SELECT f.install_id,f.repair,f.role_state,f.topology,f.slug,f.replaces_id,f.prepared_for,
+      s.topology AS signup,s.version,s.send_welcome,s.test_hooks,j.actor_key,j.status
+    FROM staging_fixtures f JOIN signups s ON s.signup_id=f.signup_id JOIN jobs j ON j.id=f.signup_id
+    WHERE f.role=? ORDER BY f.generation`)
+          .bind(role)
+          .all()
+      ).results;
+    await insert("staging_fixture_leases", {
+      lease_id: "busy",
+      install_id: old.installId,
+      generation: 1,
+      run_id: "123-0",
+      purpose: role === "rl-agents" ? "member" : "nightly",
+      created_at: 1,
+      expires_at: Date.now() + 60000,
+    });
+    await prepare();
+    expect(await rows()).toMatchObject([
+      { role_state: "retained", repair: null },
+    ]);
+    await db
+      .prepare(
+        "UPDATE staging_fixture_leases SET released_at=? WHERE install_id=?",
+      )
+      .bind(Date.now(), old.installId)
+      .run();
+    await prepare();
+    expect(await rows()).toMatchObject([
+      {
+        install_id: old.installId,
+        role_state: "retained",
+        repair: "replace",
+        topology: "dedicated",
+      },
+      {
+        role_state: "preparing",
+        topology: "shared",
+        signup: "shared",
+        slug: role + "-g2",
+        replaces_id: old.installId,
+        prepared_for: target,
+        version: target,
+        send_welcome: 0,
+        test_hooks: 1,
+        actor_key: caller.principal.actorKey,
+        status: "done",
+      },
+    ]);
+    expect(version).toHaveBeenCalled();
+    expect(
+      await db
+        .prepare("SELECT bindings FROM staging_fixture_sets")
+        .first("bindings"),
+    ).toBe(JSON.stringify({ [role]: old }));
+    expect(start).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("refuses isolated replacement when the staging Worker is stale or ownership changes during readback", async () => {
+  const { caller } = await runEnvironment();
+  const old = await verifiedRole("rl-busa");
+  const noChange = async () =>
+    expect(
+      (
+        await db
+          .prepare("SELECT repair FROM staging_fixtures WHERE role='rl-busa'")
+          .all()
+      ).results,
+    ).toEqual([{ repair: null }]);
+  const check = async (version: () => Promise<string>) =>
+    fixtureRoute(
+      {
+        ...caller,
+        env: {
+          ...caller.env,
+          REDLINE_SHARED_ROLES: "1",
+          REDLINE_TASKS: { version },
+        },
+      },
+      body,
+    );
+  await check(async () => "1.41.0");
+  await noChange();
+  await expect(
+    check(async () => {
+      await db
+        .prepare(
+          "UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?",
+        )
+        .bind(old.installId)
+        .run();
+      return target;
+    }),
+  ).rejects.toMatchObject({ code: "slug_taken" });
+  await noChange();
+  expect(
+    await db
+      .prepare("SELECT count(*) AS n FROM signups WHERE slug='rl-busa-g2'")
+      .first("n"),
+  ).toBe(0);
+});
+
+it.each(["failed", "overtaken", "proof failed"] as const)(
+  "retries an isolated replacement only after its interrupted generation can retire (%s)",
+  async (scenario) => {
+    const { caller, start } = await runEnvironment();
+    const prev = await verifiedRole("rl-busa");
+    const prior = scenario === "overtaken" ? "1.41.2" : target;
+    if (prior !== target) await mark("platform_verified:" + prior);
+    await db
+      .prepare(
+        "UPDATE staging_fixture_sets SET target=?,bindings=?,published_target=?",
+      )
+      .bind(prior, JSON.stringify({ "rl-busa": prev }), prior)
+      .run();
+    const prepare = (tag: string, attempt: string) =>
+      fixtureRoute(
+        {
+          ...caller,
+          principal: { ...caller.principal, fixtureAttempt: attempt },
+          env: {
+            ...caller.env,
+            CF_VERSION_METADATA: { tag: "v" + tag },
+            REDLINE_SHARED_ROLES: "1",
+            REDLINE_TASKS: { version: async () => tag },
+          },
+        },
+        { ...body, target: tag },
+      );
+    if (scenario === "failed")
+      start.mockImplementationOnce(async (id) => {
+        await db
+          .prepare("UPDATE jobs SET status='failed' WHERE id=?")
+          .bind(id)
+          .run();
+        await db
+          .prepare("UPDATE signups SET status='failed' WHERE signup_id=?")
+          .bind(id)
+          .run();
+      });
+    await prepare(prior, "1");
+    const roles = async () =>
+      (
+        await db
+          .prepare(
+            "SELECT role_state,slug,prepared_for,topology FROM staging_fixtures WHERE role='rl-busa' ORDER BY generation",
+          )
+          .all()
+      ).results;
+    expect(await roles()).toHaveLength(2);
+    if (scenario === "proof failed") {
+      const rec = await db
+        .prepare(
+          "SELECT install_id,signup_id FROM staging_fixtures WHERE slug='rl-busa-g2'",
+        )
+        .first<{ install_id: string; signup_id: string }>();
+      if (!rec) throw new Error("no successor");
+      await seedJob(rec.install_id, {
+        kind: "redline_creds",
+        workflow: "manage_install",
+        signup_id: rec.signup_id,
+        status: "failed",
+        actor_kind: "oidc",
+        actor_key: caller.principal.actorKey,
+        args: JSON.stringify({ revoke: true }),
+        request_id: "fixture-proof-" + rec.install_id + "-2-1_42_0",
+      });
+    }
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET operator_hold=1 WHERE slug='rl-busa-g2'",
+      )
+      .run();
+    await prepare(target, "2");
+    expect(await roles()).toMatchObject([
+      { role_state: "retained" },
+      { role_state: "preparing" },
+    ]);
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET operator_hold=0 WHERE slug='rl-busa-g2'",
+      )
+      .run();
+    await prepare(target, "3");
+    expect(await roles()).toMatchObject([
+      { role_state: "retained", slug: "rl-busa" },
+      { role_state: "retiring", slug: "rl-busa-g2", prepared_for: prior },
+      {
+        role_state: "preparing",
+        slug: "rl-busa-g3",
+        topology: "shared",
+        prepared_for: target,
+      },
+    ]);
+  },
+);
+
 it("nightly proves both attempts and both retained bus endpoints, and invalidates drift", async () => {
   const { go, start } = await runEnvironment();
   const bindings = {
