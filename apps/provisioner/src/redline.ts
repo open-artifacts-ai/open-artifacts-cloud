@@ -44,6 +44,7 @@ import {
   runSlug,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
+  replacementJob,
   retainedCredential,
   retainedJob,
   retainedSlug,
@@ -237,6 +238,7 @@ async function rotateShared(
   ctx: CreateCtx,
   jobId: string,
   install: InstallRowLite,
+  proof: boolean,
 ) {
   const id = install.id;
   const gateway = ctx.env.REDLINE_APP;
@@ -249,7 +251,9 @@ async function rotateShared(
     ? "run"
     : v.REDLINE_ROLE === undefined
       ? "interactive"
-      : "retained";
+      : proof
+        ? "replacement"
+        : "retained";
   let slug: string;
   try {
     slug = registered ? registeredSlug(v) : runSlug(role, attempt ?? "");
@@ -265,7 +269,9 @@ async function rotateShared(
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
     (!registered && v.TEST_DOMAIN !== spec(role).testDomain) ||
     v.TEST_HOOKS !== "1" ||
-    (mode !== "retained" && v.REDLINE_VERSION !== install.version) ||
+    (mode !== "replacement" &&
+      mode !== "retained" &&
+      v.REDLINE_VERSION !== install.version) ||
     (!registered && v.TIER !== spec(role).tier)
   )
     throw refused("wrong shared fixture identity");
@@ -325,7 +331,7 @@ async function rotateHook(ctx: CreateCtx, jobId: string, job: ManageJob) {
   if (job.shared || row.topology === "shared") {
     if (!job.shared || row.topology !== "shared")
       throw refused("fixture topology changed");
-    return rotateShared(ctx, jobId, row);
+    return rotateShared(ctx, jobId, row, !!job.replacementProof);
   }
   const testDomain = storedVars(row.vars).TEST_DOMAIN;
   if (
@@ -683,10 +689,12 @@ async function storeSealed(
 
 // Keep independent proofs flat. Nesting the interactive grant inside the
 // run grant can exceed D1's SQL expression limit before either branch runs.
-export function sharedRotation(mode: "interactive" | "retained" | "run") {
+export function sharedRotation(
+  mode: "interactive" | "retained" | "run" | "replacement",
+) {
   const grant =
     mode !== "run"
-      ? `SELECT 1 FROM jobs, ${mode === "retained" ? retainedJob("?1") : interactiveJob("?1")}
+      ? `SELECT 1 FROM jobs, ${mode === "replacement" ? replacementJob("?1") : mode === "retained" ? retainedJob("?1") : interactiveJob("?1")}
         AND (jobs.id=?6 AND jobs.status='running' AND jobs.install_id=?2)
         AND (f.signup_id=?7 AND f.generation=?8 AND f.signup_id=installs.inputs_hash)`
       : `SELECT 1 FROM staging_fixtures f JOIN jobs j ON j.install_id=f.install_id AND j.signup_id=f.signup_id

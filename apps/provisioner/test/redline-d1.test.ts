@@ -22,6 +22,7 @@ it.each([
   ["interactive rotation", sharedRotation("interactive"), 9],
   ["run rotation", sharedRotation("run"), 9],
   ["credential sealing", SEAL_CREDENTIAL, 4],
+  ["replacement rotation", sharedRotation("replacement"), 9],
   ["retained rotation", sharedRotation("retained"), 9],
   ["retained sealing", SEAL_RETAINED, 4],
   ["bus suspend", busUpdate(true), 3],

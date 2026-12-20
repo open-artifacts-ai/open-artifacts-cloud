@@ -9,6 +9,7 @@ import {
 import {
   busLease,
   MEMBER_ACTOR,
+  replacementAccess,
   retainedAccess,
   retainedSlug,
 } from "../../../scheduler/src/provapi/fixture-credentials.js";
@@ -514,6 +515,10 @@ export function registerFixture(
   ];
 }
 
+export type FixtureMaintenance =
+  | { suspendId: string; check: D1PreparedStatement }
+  | { proof: true };
+
 // All red-line OIDC jobs share the repository actor key. Check the signed
 // attempt before replay, then fence the same lease in the acceptance batch.
 // Stamp signup_id on R26 for the provisioner's independent generation check.
@@ -523,12 +528,16 @@ export async function sharedRunWrite(
   slug: string,
   route: string,
   request: { requestId: string; revoke?: unknown; reason?: unknown },
-  recoverySuspendId?: string,
+  maintenance?: FixtureMaintenance,
 ) {
   const p = a.principal;
   if (route === "R7" || route === "R8") {
     const attempt = signedAttempt(p);
     if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
+    const recoverySuspendId =
+      maintenance && "suspendId" in maintenance
+        ? maintenance.suspendId
+        : undefined;
     const prefix = "rl" + attempt + "-";
     const allowed =
       route === "R7"
@@ -553,6 +562,25 @@ export async function sharedRunWrite(
   if (route === "R26" && retainedSlug(slug)) {
     const attempt = credentialAttempt(p);
     if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
+    if (maintenance && "proof" in maintenance) {
+      if (!signedAttempt(p) || request.revoke !== true)
+        throw new ApiError("forbidden");
+      const sql = `SELECT f.signup_id FROM ${replacementAccess("?1", "?2")} AND i.id=?3 AND f.slug=?4`;
+      const args = [Date.now(), request.requestId, id, slug];
+      const row = await a.env.PLATFORM_DB.prepare(sql)
+        .bind(...args)
+        .first<{ signup_id: string }>();
+      if (!row) throw new ApiError("forbidden");
+      return {
+        signupId: row.signup_id,
+        check: guard(
+          a.env,
+          sql + " AND f.signup_id=?5",
+          ...args,
+          row.signup_id,
+        ),
+      };
+    }
     const role = slug.split("-g")[0];
     const member = role === "rl-agents";
     const expected = member
