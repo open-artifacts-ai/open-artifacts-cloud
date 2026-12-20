@@ -26,6 +26,7 @@ import {
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
+  BUS_TEST_SUSPENSION,
   DAY,
   ENABLED,
   FIXTURES,
@@ -37,6 +38,7 @@ import {
   STAGING_DB,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
+import { busAdmission } from "../../../scheduler/src/provapi/fixture-suspension.js";
 import { auditStatement } from "../audit.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
@@ -520,9 +522,34 @@ export async function sharedRunWrite(
   id: string,
   slug: string,
   route: string,
-  request: { requestId: string; revoke?: unknown },
+  request: { requestId: string; revoke?: unknown; reason?: unknown },
+  recoverySuspendId?: string,
 ) {
   const p = a.principal;
+  if (route === "R7" || route === "R8") {
+    const attempt = signedAttempt(p);
+    if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
+    const prefix = "rl" + attempt + "-";
+    const allowed =
+      route === "R7"
+        ? request.requestId === prefix + "busb-suspend" &&
+          request.reason === BUS_TEST_SUSPENSION
+        : recoverySuspendId
+          ? request.requestId === "resume-" + recoverySuspendId + "-" + attempt
+          : request.requestId === prefix + "busb-resume" ||
+            request.requestId === prefix + "rl-busb-cleanup-resume";
+    if (!allowed) throw new ApiError("forbidden");
+    const sql = busAdmission(route === "R7");
+    const args = [id, slug, request.requestId, Date.now()];
+    const row = await a.env.PLATFORM_DB.prepare(sql)
+      .bind(...args)
+      .first<{ signup_id: string }>();
+    if (!row) throw new ApiError("forbidden");
+    return {
+      signupId: row.signup_id,
+      check: guard(a.env, sql + " AND f.signup_id=?5", ...args, row.signup_id),
+    };
+  }
   if (route === "R26" && retainedSlug(slug)) {
     const attempt = credentialAttempt(p);
     if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
@@ -656,6 +683,7 @@ export async function releaseRun(a: Caller, now: number) {
 }
 
 export type Replacement = {
+  shared: boolean;
   role: Role;
   generation: number;
   previousGeneration: number;
@@ -673,12 +701,13 @@ export function registerReplacement(
   creator: string,
   now: number,
 ) {
-  // A losing R4 must leave no orphan job, slug reservation or signup.
+  // Mark the predecessor only in the same D1 batch as its successor.
+  // A concurrent lease, hold or failed signup must roll back both.
   return [
     guard(
       env,
       `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
-    AND f.role_state='retained' AND f.generation=?4 AND f.repair='replace'
+    AND f.role_state='retained' AND f.generation=?4 AND (f.repair='replace' OR (?9=1 AND f.repair IS NULL))
     AND ?8=(SELECT max(generation)+1 FROM staging_fixtures WHERE role=f.role)
     AND i.row_version=?5 AND f.topology='dedicated' AND ${RUNNABLE} AND ${IDLE} AND ${ENABLED}
     AND EXISTS (SELECT 1 FROM staging_fixture_sets WHERE target=?6 AND revision=?7 AND ${VERIFIED})`,
@@ -690,11 +719,19 @@ export function registerReplacement(
       old.target,
       old.revision,
       old.generation,
+      Number(old.shared),
     ),
+    ...(old.shared
+      ? [
+          env.PLATFORM_DB.prepare(
+            "UPDATE staging_fixtures SET repair='replace',verified_at=NULL,updated_at=? WHERE install_id=?",
+          ).bind(now, old.previous),
+        ]
+      : []),
     env.PLATFORM_DB.prepare(`INSERT INTO staging_fixtures
       (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,role,generation,
        lease_id,expires_at,created_at,updated_at,replaces_id,prepared_for)
-      VALUES ('staging',?1,?2,?3,?4,'create','redline','dedicated','preparing',?5,?6,?7,0,?8,?8,?9,?10)`).bind(
+      VALUES ('staging',?1,?2,?3,?4,'create','redline',?11,'preparing',?5,?6,?7,0,?8,?8,?9,?10)`).bind(
       installId,
       jobId,
       slug,
@@ -705,6 +742,7 @@ export function registerReplacement(
       now,
       old.previous,
       old.target,
+      old.shared ? "shared" : "dedicated",
     ),
   ];
 }

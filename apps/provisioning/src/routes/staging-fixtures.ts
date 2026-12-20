@@ -6,7 +6,10 @@ import {
   STAGING_TEST_DOMAIN,
 } from "@oa/provisioning-contract";
 import { z } from "zod";
-import { runSlug } from "../../../../scripts/ci/cloud-fixture-manifest.js";
+import {
+  isRetainedRole,
+  runSlug,
+} from "../../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   BUS_TEST_SUSPENSION,
   ENABLED,
@@ -37,7 +40,12 @@ import {
 import { ApiError } from "../errors.js";
 import { platformRelease } from "../services/cache.js";
 import { holdJob } from "../services/job-wait.js";
-import { guard, releaseRun, signedAttempt } from "../services/jobs.js";
+import {
+  guard,
+  releaseRun,
+  signedAttempt,
+  stagingRequest,
+} from "../services/jobs.js";
 import { createInstall, createRunWorkspace } from "./create.js";
 import type { HandlerArgs } from "./handlers.js";
 import { lifecycleWrite } from "./writes.js";
@@ -67,16 +75,20 @@ async function retireFailedPrepare(
   target: string,
   revision: number,
   now: number,
+  shared: boolean,
 ) {
   const result =
     await a.env.PLATFORM_DB.prepare(`UPDATE staging_fixtures AS f SET
     role_state='retiring',retire_at=?1,expires_at=?1,updated_at=?1
     WHERE install_id=?2 AND role_state='preparing' AND created_by=?3
-      AND replaces_id=?4 AND generation=?5 AND provenance='create' AND topology='dedicated'
+      AND (replaces_id=?4 AND generation=?5 AND provenance='create')
+      AND (topology='dedicated' OR (?9=1 AND topology='shared' AND migration_held=0
+        AND purpose='redline' AND expiry_started_at IS NULL AND slug=role||'-g'||generation))
       AND operator_hold=0 AND ${IDLE} AND ${ENABLED}
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE install_id=f.install_id AND status IN ('queued','running'))
       AND NOT EXISTS(SELECT 1 FROM installs WHERE id=f.install_id AND lease_until>?1)
       AND EXISTS(SELECT 1 FROM staging_fixture_sets WHERE target=?6 AND revision=?7 AND ${VERIFIED}
+        AND NOT EXISTS(SELECT 1 FROM json_each(staging_fixture_sets.prepared) WHERE json_extract(value,'$.installId')=f.install_id)
         AND NOT EXISTS(SELECT 1 FROM json_each(staging_fixture_sets.bindings) WHERE json_extract(value,'$.installId')=f.install_id))
       AND EXISTS(SELECT 1 FROM staging_fixtures old WHERE old.role=f.role AND old.install_id=?4
         AND old.role_state='retained' AND old.repair='replace' AND old.operator_hold=0)
@@ -85,10 +97,16 @@ async function retireFailedPrepare(
           AND j.kind='create' AND j.actor_kind='oidc' AND j.actor_key=f.created_by
           AND s.test_hooks=1 AND s.source='admin' AND s.owner_sub IS NULL AND s.slug=f.slug
           AND (s.install_id IS NULL OR s.install_id=f.install_id)
+          AND (f.topology='dedicated' OR (s.topology='shared' AND s.send_welcome=0
+            AND s.version=f.prepared_for AND j.workflow='provision_install'))
           AND ((j.status='failed' AND s.status='failed')
-            OR (j.status='done' AND s.status='ready' AND (f.repair='replace' OR EXISTS(
+            OR (j.status='done' AND s.status='ready' AND (f.repair='replace'
+              OR (f.topology='shared' AND f.prepared_for<>?6)
+              OR EXISTS(
              SELECT 1 FROM jobs proof WHERE proof.install_id=f.install_id AND proof.kind='redline_creds'
-             AND proof.actor_key=f.created_by AND proof.status='failed' AND proof.request_id=?8)))))
+             AND proof.actor_key=f.created_by AND proof.status='failed' AND proof.request_id=?8
+             AND (f.topology='dedicated' OR (proof.signup_id=f.signup_id AND proof.actor_kind='oidc'
+               AND proof.workflow='manage_install' AND json_type(proof.args,'$.revoke')='true')))))))
     RETURNING install_id`)
       .bind(
         now,
@@ -99,6 +117,7 @@ async function retireFailedPrepare(
         target,
         revision,
         pendingId(id, generation, target),
+        Number(shared),
       )
       .first();
   return !!result;
@@ -112,9 +131,11 @@ async function restoreBus(
   revision: number,
   now: number,
 ) {
-  const sql = `SELECT f.install_id, j.id, j.request_id FROM ${FIXTURES}
+  const sql = `SELECT f.install_id, j.id, j.request_id,f.topology FROM ${FIXTURES}
     JOIN jobs j ON j.id=(SELECT id FROM jobs
-      WHERE install_id=f.install_id AND kind IN ('suspend','resume') AND status='done'
+      WHERE install_id=f.install_id AND kind IN ('suspend','resume')
+        AND (status='done' OR (f.topology='shared' AND kind='suspend' AND status='failed'
+          AND st.suspended_at BETWEEN created_at AND updated_at))
       ORDER BY created_at DESC,id DESC LIMIT 1)
     WHERE f.role='rl-busb' AND f.role_state='retained' AND f.operator_hold=0 AND f.migration_held=0
       AND st.state='suspended' AND st.install_state='active' AND st.suspend_reason=?2
@@ -132,28 +153,54 @@ async function restoreBus(
   ];
   const job = await a.env.PLATFORM_DB.prepare(sql)
     .bind(...bindings)
-    .first<{ install_id: string; id: string; request_id: string }>();
+    .first<{
+      install_id: string;
+      id: string;
+      request_id: string;
+      topology: string;
+    }>();
   if (!job || !/^rl\d+-\d+-busb-suspend$/.test(job.request_id)) return;
-  await lifecycleWrite(
-    {
-      ...a,
-      route: "R8",
-      reach: "own",
-      input: {
-        params: { id: job.install_id },
-        body: { requestId: "fixture-resume-" + job.id },
+  // Never reuse a failed recovery forever. Retries in one signed attempt
+  // coalesce, but a later maintenance attempt can recover after a hold.
+  const attempt = signedAttempt(a.principal);
+  if (job.topology === "shared" && !attempt) return;
+  const requestId =
+    job.topology === "shared"
+      ? "resume-" + job.id + "-" + attempt
+      : "fixture-resume-" + job.id;
+  try {
+    await lifecycleWrite(
+      {
+        ...a,
+        route: "R8",
+        reach: "own",
+        input: {
+          params: { id: job.install_id },
+          body: { requestId },
+        },
       },
-    },
-    [
-      guard(
-        a.env,
-        sql + " AND j.id=?6 AND j.request_id=?7",
-        ...bindings,
-        job.id,
-        job.request_id,
-      ),
-    ],
-  );
+      {
+        suspendId: job.id,
+        check: guard(
+          a.env,
+          sql + " AND j.id=?6 AND j.request_id=?7",
+          ...bindings,
+          job.id,
+          job.request_id,
+        ),
+      },
+    );
+  } catch (e) {
+    // Selection is advisory. A missing historical lease or a concurrent
+    // change can refuse recovery without invalidating unrelated repairs.
+    if (
+      job.topology === "shared" &&
+      e instanceof ApiError &&
+      ["forbidden", "invalid_state", "job_in_progress"].includes(e.code)
+    )
+      return;
+    throw e;
+  }
 }
 
 // Interrupted prepares resume the same generation. Reservation, signup,
@@ -162,6 +209,7 @@ async function repairs(a: Caller, target: string, now: number) {
   const db = a.env.PLATFORM_DB;
   const set = await readSet(db);
   if (!set || set.target !== target) return;
+  const isolateRoles = a.env.REDLINE_SHARED_ROLES === "1";
   const required = requiredRoles();
   if (required.has("rl-busb")) await restoreBus(a, target, set.revision, now);
   const pending = await db
@@ -170,9 +218,10 @@ async function repairs(a: Caller, target: string, now: number) {
     (SELECT count(*) FROM staging_fixtures WHERE role=f.role AND prepared_for=?1) AS attempts
     FROM staging_fixtures f
     LEFT JOIN staging_fixtures p ON p.role=f.role AND p.role_state='preparing' AND p.replaces_id=f.install_id
-    WHERE f.role_state='retained' AND f.repair='replace' AND f.operator_hold=0 AND f.topology='dedicated'
+    WHERE f.role_state='retained' AND f.operator_hold=0 AND f.topology='dedicated'
+      AND (f.repair='replace' OR (?2=1 AND f.repair IS NULL AND f.role IN ('rl-busa','rl-busb','rl-agents')))
     ORDER BY f.role LIMIT 5`)
-    .bind(target)
+    .bind(target, Number(isolateRoles))
     .all<{
       role: string;
       install_id: string;
@@ -182,8 +231,14 @@ async function repairs(a: Caller, target: string, now: number) {
     }>();
   for (const item of pending.results) {
     if (!isRole(item.role) || !required.has(item.role)) continue;
+    const shared = isolateRoles && isRetainedRole(item.role);
     const prev = await readLive(db, item.install_id, now);
-    if (!prev || prev.role !== item.role || prev.repair !== "replace") continue;
+    if (
+      !prev ||
+      prev.role !== item.role ||
+      (prev.repair !== "replace" && !(shared && prev.repair === null))
+    )
+      continue;
     const role = item.role;
     const resume =
       item.successor &&
@@ -195,12 +250,16 @@ async function repairs(a: Caller, target: string, now: number) {
         target,
         set.revision,
         now,
+        shared,
       ));
     const generation = item.latest + Number(!resume);
     const slug = slugFor(role, generation);
     const { tier, ...auth } = policyFor(role, prev.vars, prev.tier);
     if (!resume || !item.successor) {
       if (item.attempts >= 2) continue;
+      // Wait for the isolated Worker to catch up without reserving a slug
+      // or interrupting the published role. Never fall back to dedicated.
+      if (shared && (await a.env.REDLINE_TASKS?.version()) !== target) continue;
       const body = CreateInstallSchema.parse({
         requestId: `fixture-create-${item.install_id}-${generation}`,
         slug,
@@ -219,6 +278,7 @@ async function repairs(a: Caller, target: string, now: number) {
         {
           role,
           generation,
+          shared,
           previousGeneration: prev.generation,
           previous: prev.install_id,
           rowVersion: prev.row_version,
@@ -274,6 +334,12 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   // lease, coverage and finish CAS the same signed identity as the workspace.
   const isolated = env.REDLINE_SHARED_RUNS === "1";
   const attempt = isolated ? signedAttempt(p) : null;
+  if (
+    env.REDLINE_SHARED_ROLES === "1" &&
+    action !== "finish" &&
+    (!isolated || !stagingRequest(a))
+  )
+    throw new ApiError("forbidden");
   if (isolated && !attempt) throw new ApiError("forbidden");
   if (attempt) {
     try {

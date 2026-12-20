@@ -13,6 +13,7 @@ import {
 } from "@oa/provisioning-contract";
 import type { z } from "zod";
 import {
+  isRetainedRole,
   type RunRole,
   runSlug,
   spec,
@@ -253,6 +254,14 @@ async function admitInstall(
       body.slug !== slugFor(replacement.role, replacement.generation) ||
       !body.testHooks ||
       body.version !== replacement.target ||
+      (replacement.shared &&
+        (!isRetainedRole(replacement.role) ||
+          env.REDLINE_SHARED_ROLES !== "1" ||
+          env.REDLINE_SHARED_RUNS !== "1" ||
+          !signedAttempt(a.principal) ||
+          !stagingRequest(a) ||
+          body.ownerEmail !== REDLINE_OWNER ||
+          body.sendWelcome === true)) ||
       replacement.generation < 2
     )
       throw new ApiError("forbidden");
@@ -326,6 +335,7 @@ async function admitInstall(
   const shared =
     interactive ||
     !!runTarget ||
+    replacement?.shared === true ||
     ((env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
       !testHooks &&
       !body.version &&
@@ -338,7 +348,7 @@ async function admitInstall(
   if (shared && !env.SHARED_SIGNUPS)
     throw new ApiError(interactive ? "unavailable" : "internal");
   const version =
-    shared && !interactive && !runTarget
+    shared && !interactive && !runTarget && !replacement
       ? null
       : await resolveRelease(
           env,

@@ -120,6 +120,8 @@ export interface Env {
   STAGING_TTL_WAKE?: Pick<Queue<{ kind: "staging_install_ttl" }>, "send">;
   /** Off until the isolated Worker and its controls have passed staging proof. */
   REDLINE_SHARED_RUNS?: string;
+  /** Staging nightly only. Reserve isolated replacements for retained bus and member roles. */
+  REDLINE_SHARED_ROLES?: string;
   /** Staging preflight reads the isolated Worker version before certifying a shared role. */
   REDLINE_TASKS?: { version(): Promise<string> };
   /** Staging only. Admit signed t-* creates at the isolated Worker's exact release. */
