@@ -26,6 +26,7 @@ import {
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
+  BUS_TEST_SUSPENSION,
   DAY,
   ENABLED,
   FIXTURES,
@@ -37,6 +38,7 @@ import {
   STAGING_DB,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
+import { busAdmission } from "../../../scheduler/src/provapi/fixture-suspension.js";
 import { auditStatement } from "../audit.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
@@ -520,9 +522,34 @@ export async function sharedRunWrite(
   id: string,
   slug: string,
   route: string,
-  request: { requestId: string; revoke?: unknown },
+  request: { requestId: string; revoke?: unknown; reason?: unknown },
+  recoverySuspendId?: string,
 ) {
   const p = a.principal;
+  if (route === "R7" || route === "R8") {
+    const attempt = signedAttempt(p);
+    if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");
+    const prefix = "rl" + attempt + "-";
+    const allowed =
+      route === "R7"
+        ? request.requestId === prefix + "busb-suspend" &&
+          request.reason === BUS_TEST_SUSPENSION
+        : recoverySuspendId
+          ? request.requestId === "resume-" + recoverySuspendId + "-" + attempt
+          : request.requestId === prefix + "busb-resume" ||
+            request.requestId === prefix + "rl-busb-cleanup-resume";
+    if (!allowed) throw new ApiError("forbidden");
+    const sql = busAdmission(route === "R7");
+    const args = [id, slug, request.requestId, Date.now()];
+    const row = await a.env.PLATFORM_DB.prepare(sql)
+      .bind(...args)
+      .first<{ signup_id: string }>();
+    if (!row) throw new ApiError("forbidden");
+    return {
+      signupId: row.signup_id,
+      check: guard(a.env, sql + " AND f.signup_id=?5", ...args, row.signup_id),
+    };
+  }
   if (route === "R26" && retainedSlug(slug)) {
     const attempt = credentialAttempt(p);
     if (!attempt || !stagingRequest(a)) throw new ApiError("forbidden");

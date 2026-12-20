@@ -197,6 +197,15 @@ export async function ownedHosts(ctx: OpsCtx, tenant: TenantConfig) {
   return { wanted, results };
 }
 
+// A failed publication may need compensation. Finish every in-flight
+// write before the caller starts restoring the previous route.
+async function finishWrites(writes: Promise<void>[]) {
+  const failed = (await Promise.allSettled(writes)).find(
+    (r) => r.status === "rejected",
+  );
+  if (failed) throw failed.reason;
+}
+
 export async function publish(
   ctx: OpsCtx,
   data: SealedWorkspace,
@@ -226,7 +235,7 @@ export async function publish(
       throw unavailable();
     await ns.put(k, v);
   };
-  await Promise.all([
+  await finishWrites([
     put(b.BROKER_REGISTRY, key, JSON.stringify(entry)),
     // The directory broker must still accept disconnects during teardown.
     put(
@@ -237,7 +246,7 @@ export async function publish(
   ]);
   // During cutover every broker must recognize the committed identity
   // before any edge route is opened.
-  await Promise.all([
+  await finishWrites([
     ...owned.results.map(async ({ host }) => {
       if (force || owned.wanted.has(host)) await put(b.HOSTS, host, value);
       else if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
@@ -416,6 +425,7 @@ export async function fenceShared(
   db: D1Database,
   id: string,
   pause: D1PreparedStatement,
+  receipt?: D1PreparedStatement,
 ) {
   const [result] = await db.batch([
     pause,
@@ -424,6 +434,7 @@ export async function fenceShared(
         "UPDATE installs SET row_version=row_version+1 WHERE id=? AND topology='shared' AND changes()=1",
       )
       .bind(id),
+    ...(receipt ? [receipt] : []),
   ]);
   return result;
 }
