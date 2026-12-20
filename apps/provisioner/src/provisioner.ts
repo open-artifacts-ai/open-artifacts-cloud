@@ -28,6 +28,9 @@ import { deriveOptoutHashKey } from "./optout-key.js";
 export interface ProvisionerEnv {
   /** Absent on a shared-only platform. */
   DISPATCHER?: DispatchNamespace;
+  /** Set only after Operations verifies the namespace has no scripts.
+   * Removing the binding alone says nothing about retained resources. */
+  DISPATCH_NAMESPACE_RETIRED?: string;
   PROVISION_TOKEN: SecretsStoreSecret;
   RELEASES: R2Bucket;
   ACCOUNT_ID: string;

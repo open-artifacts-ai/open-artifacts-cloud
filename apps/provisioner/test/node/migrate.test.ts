@@ -190,6 +190,45 @@ it("retains dedicated resources through cutover and purges both copies on deleti
   expect(w.fake.r2.has(n.r2)).toBe(false);
 });
 
+it.each([
+  { retired: true, bound: false },
+  { retired: false, bound: false },
+  { retired: true, bound: true },
+])(
+  "purges retained storage with retired=$retired and bound=$bound",
+  async ({ retired, bound }) => {
+    const { w, id, run, script, d1, n, control } = await setup();
+    await run("migrate_to_shared");
+    await run("delete");
+    const start = w.fake.log.length;
+    expect(script()).toBeDefined();
+    if (!bound) delete w.ctx.env.DISPATCHER;
+    if (retired) w.ctx.env.DISPATCH_NAMESPACE_RETIRED = "1";
+    if (retired && !bound) {
+      // Operations already emptied the namespace. Even a settings GET
+      // would require access to a service the account no longer has.
+      expect(w.fake.scripts.delete(`${NAMESPACES[ENV]}/${n.script}`)).toBe(
+        true,
+      );
+    }
+    await run("purge");
+    const calls = w.fake.log
+      .slice(start)
+      .filter((e) => e.path.includes("/dispatch/namespaces/"));
+    if (retired && !bound) expect(calls).toEqual([]);
+    else expect(calls.some((e) => e.method === "DELETE")).toBe(true);
+    expect(script()).toBeUndefined();
+    expect(control.purge).toHaveBeenCalledWith(id);
+    expect(w.fake.d1.has(d1)).toBe(false);
+    expect(w.fake.r2.has(n.r2)).toBe(false);
+    expect(w.install(id)).toMatchObject({
+      state: "deleted",
+      d1_id: null,
+      kv_id: null,
+    });
+  },
+);
+
 it("refuses legacy KV and directory refresh tokens unless explicitly reset", async () => {
   const { w, id, run, db, hosts, snapshot } = await setup();
   w.db
