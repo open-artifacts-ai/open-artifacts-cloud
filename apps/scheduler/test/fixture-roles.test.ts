@@ -1,6 +1,7 @@
 import { FakeWorkflow } from "@oa/provisioning-contract/fakes";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { manifest } from "../../../scripts/ci/cloud-fixture-manifest.ts";
+import { REDLINE_ACTOR, REDLINE_OWNER } from "../src/provapi/fixture-expiry.js";
 import {
   ACTIVE_MEMBER,
   DAY,
@@ -39,7 +40,7 @@ const env = {
   OA_ENV: "staging" as const,
   CF_VERSION_METADATA: { tag: "v" + target },
   MANAGE_INSTALL: new FakeWorkflow(),
-  SHARED_TASKS: { version: async () => target },
+  REDLINE_TASKS: { version: async () => target },
 };
 const idOf = (role: Role) =>
   role === "rl-agents"
@@ -96,9 +97,17 @@ async function seed(
     AUTH_PROVIDERS: config.tenant ? "google,email" : "email",
     AUTH_DOMAINS: config.tenant,
   });
+  const signup = jobId();
   const topology = shared ? "shared" : "dedicated";
   await install(id, {
     ...host(slug),
+    ...(shared
+      ? {
+          inputs_hash: signup,
+          rl_ns: -8 * (roles.indexOf(role) + 1),
+          owner_email: REDLINE_OWNER,
+        }
+      : {}),
     state: "active",
     test_hooks: 1,
     version,
@@ -115,7 +124,6 @@ async function seed(
     metadata: metadata(role, id),
     updated_at: now,
   });
-  const signup = jobId();
   if (generation === 1 && (role === "rl-a" || role === "rl-b")) {
     await insert("hosted_audit", {
       install_id: id,
@@ -127,7 +135,7 @@ async function seed(
       id: signup,
       signup_id: signup,
       status: "done",
-      actor_key: "oidc:1",
+      actor_key: shared ? REDLINE_ACTOR : "oidc:1",
       actor_kind: "oidc",
     });
     await insert("signups", {
@@ -144,24 +152,24 @@ async function seed(
       updated_at: now,
     });
   }
-  if (generation !== 1)
+  if (generation !== 1 || shared)
     await insert("staging_fixtures", {
       install_id: id,
       signup_id: signup,
       slug,
       environment: "staging",
       role,
-      role_state: "preparing",
+      role_state: generation === 1 ? "retained" : "preparing",
       topology,
       generation,
       provenance: "create",
-      created_by: "oidc:1",
+      created_by: shared ? REDLINE_ACTOR : "oidc:1",
       purpose: "redline",
       lease_id: "create-" + signup,
       expires_at: 0,
       created_at: now,
       updated_at: now,
-      replaces_id: idOf(role),
+      replaces_id: generation === 1 ? null : idOf(role),
     });
   return id;
 }
@@ -284,7 +292,7 @@ describe("rehearsed staging", () => {
         .verified_version,
     ).toBe(target);
     await reconcileFixtures(
-      { ...env, SHARED_TASKS: { version: async () => "0.520.0" } },
+      { ...env, REDLINE_TASKS: { version: async () => "0.520.0" } },
       now + 1,
       { probe },
     );
@@ -296,6 +304,74 @@ describe("rehearsed staging", () => {
     expect(await rows("SELECT * FROM jobs WHERE kind='upgrade'")).toHaveLength(
       0,
     );
+  });
+  it("never substitutes the ordinary Worker or the requested target for the isolated version", async () => {
+    await seed("rl-busa", target, 1, true);
+    const ordinary = {
+      ...env,
+      REDLINE_TASKS: undefined,
+      SHARED_TASKS: { version: async () => target },
+    };
+    await reconcileFixtures(ordinary, now, { probe });
+    expect(
+      (await rows("SELECT verified_at FROM staging_fixtures"))[0].verified_at,
+    ).toBeNull();
+  });
+  it("never adopts an unregistered shared test by its name", async () => {
+    await seed("rl-busa", target, 1, true);
+    await db.prepare("DELETE FROM staging_fixtures").run();
+    await tick();
+    expect(await rows("SELECT * FROM staging_fixtures")).toHaveLength(0);
+  });
+  it("refuses a shared registration that loses its create identity during health readback", async () => {
+    const id = await seed("rl-busa", target, 1, true);
+    await reconcileFixtures(env, now, {
+      probe: async (app) => {
+        const response = await probe(app);
+        await db
+          .prepare("UPDATE installs SET inputs_hash='changed' WHERE id=?")
+          .bind(id)
+          .run();
+        return response;
+      },
+    });
+    expect(
+      (await rows("SELECT inputs_hash FROM installs WHERE id=?", id))[0]
+        .inputs_hash,
+    ).toBe("changed");
+    expect(
+      (await rows("SELECT verified_at FROM staging_fixtures"))[0].verified_at,
+    ).toBeNull();
+  });
+  it("publishes isolated bus and member roles and leases the bus pair without a dedicated upgrade", async () => {
+    for (const role of roles)
+      await seed(role, target, 1, role !== "rl-a" && role !== "rl-b");
+    expect(await tick()).toBe("ready");
+    expect((await acquire()).status).toBe("ready");
+    expect(
+      await rows(
+        "SELECT * FROM staging_fixtures WHERE topology='shared' AND verified_version=?",
+        target,
+      ),
+    ).toHaveLength(3);
+    expect(
+      await rows(
+        "SELECT * FROM staging_fixture_leases l JOIN staging_fixtures f ON f.install_id=l.install_id WHERE f.topology='shared'",
+      ),
+    ).toHaveLength(2);
+    expect(await rows("SELECT * FROM jobs WHERE kind='upgrade'")).toHaveLength(
+      0,
+    );
+  });
+  it("checks the signed shared registration again before leasing a prepared set", async () => {
+    for (const role of roles) await seed(role, target, 1, role === "rl-busa");
+    expect(await tick()).toBe("ready");
+    expect((await selectSet(db, run, now, "prepare")).status).toBe("ready");
+    await rows(
+      "UPDATE installs SET inputs_hash='changed' WHERE slug='rl-busa'",
+    );
+    expect((await acquire()).status).toBe("pending");
+    expect(await rows("SELECT * FROM staging_fixture_leases")).toHaveLength(0);
   });
   it("does not certify a wrong ID, a bad tier or a missing bus", async () => {
     await all();
