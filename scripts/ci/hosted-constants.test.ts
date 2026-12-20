@@ -33,6 +33,13 @@ const STRIPE_YEARLY_KEYS = [
   "stripe_price_business_yearly",
   "stripe_price_team_yearly",
 ];
+// Offer v2 (#1014): legacy Solo grandfathered prices + $10/$24 AI credit top-up packs on staging.
+const STRIPE_OFFER_V2_STAGING_KEYS = [
+  "stripe_price_ai_topup_10",
+  "stripe_price_ai_topup_24",
+  "stripe_price_solo_monthly_legacy",
+  "stripe_price_solo_yearly_legacy",
+];
 // Read by provapi-spikes.sh and provapi-token-verify.sh only; hosted-constants.sh does not load them.
 const SPIKE_KEYS = ["app_zone", "content_zone", "deploy_token_id"];
 const LOADED = KEYS.filter((k) => !SPIKE_KEYS.includes(k));
@@ -83,6 +90,7 @@ describe(".github/hosted/<env>.json", () => {
         ...keysFor("staging"),
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
+        ...STRIPE_OFFER_V2_STAGING_KEYS,
         "stripe_portal_config",
       ].sort(),
     );
@@ -97,16 +105,24 @@ describe(".github/hosted/<env>.json", () => {
   });
 
   // From the user's Stripe sandbox page (test mode); a price id is not a secret.
-  it("staging's price ids are the sandbox's four, each a price id", () => {
+  it("staging's price ids are the sandbox's Offer v2 + legacy ids, each a price id", () => {
     expect(read("staging")).toMatchObject({
-      stripe_price_solo_monthly: "price_1UYx2tJuK8jgC2cZS0mg3Uiz",
-      stripe_price_solo_yearly: "price_1UaImwJuK8jgC2cZKiXgN6nX",
+      stripe_price_solo_monthly: "price_1Uop08JuK8jgC2cZ8JhOTwE6",
+      stripe_price_solo_monthly_legacy: "price_1UYx2tJuK8jgC2cZS0mg3Uiz",
+      stripe_price_solo_yearly: "price_1Uop08JuK8jgC2cZInZUxDa6",
+      stripe_price_solo_yearly_legacy: "price_1UaImwJuK8jgC2cZKiXgN6nX",
+      stripe_price_ai_topup_10: "price_1Uop08JuK8jgC2cZ5F2D5yMO",
+      stripe_price_ai_topup_24: "price_1Uop08JuK8jgC2cZEqJIBObj",
       stripe_price_team: "price_1UYx2vJuK8jgC2cZAcUMAQpw",
       stripe_price_business: "price_1UYx2vJuK8jgC2cZr02sKqwQ",
       stripe_price_team_yearly: "price_1UamQGJuK8jgC2cZYOU7jxrn",
       stripe_price_business_yearly: "price_1UamSJJuK8jgC2cZImmC9P8p",
     });
-    for (const k of [...STRIPE_KEYS, ...STRIPE_YEARLY_KEYS])
+    for (const k of [
+      ...STRIPE_KEYS,
+      ...STRIPE_YEARLY_KEYS,
+      ...STRIPE_OFFER_V2_STAGING_KEYS,
+    ])
       expect(read("staging")[k], k).toMatch(/^price_[A-Za-z0-9]+$/);
   });
 
@@ -313,6 +329,7 @@ describe("hosted-constants.sh", () => {
         LOADED.length +
           STRIPE_KEYS.length +
           STRIPE_YEARLY_KEYS.length +
+          (env === "staging" ? STRIPE_OFFER_V2_STAGING_KEYS.length : 0) +
           (env === "prod" ? 1 : 0) +
           // staging pins its portal configuration (#2208)
           (env === "staging" ? 1 : 0) +
@@ -565,10 +582,14 @@ describe("hosted-constants.sh", () => {
     for (const l of [
       "STRIPE_PRICE_TEAM=price_1UYx2vJuK8jgC2cZAcUMAQpw",
       "STRIPE_PRICE_BUSINESS=price_1UYx2vJuK8jgC2cZr02sKqwQ",
-      "STRIPE_PRICE_SOLO_MONTHLY=price_1UYx2tJuK8jgC2cZS0mg3Uiz",
-      "STRIPE_PRICE_SOLO_YEARLY=price_1UaImwJuK8jgC2cZKiXgN6nX",
+      "STRIPE_PRICE_SOLO_MONTHLY=price_1Uop08JuK8jgC2cZ8JhOTwE6",
+      "STRIPE_PRICE_SOLO_MONTHLY_LEGACY=price_1UYx2tJuK8jgC2cZS0mg3Uiz",
+      "STRIPE_PRICE_SOLO_YEARLY=price_1Uop08JuK8jgC2cZInZUxDa6",
+      "STRIPE_PRICE_SOLO_YEARLY_LEGACY=price_1UaImwJuK8jgC2cZKiXgN6nX",
       "STRIPE_PRICE_TEAM_YEARLY=price_1UamQGJuK8jgC2cZYOU7jxrn",
       "STRIPE_PRICE_BUSINESS_YEARLY=price_1UamSJJuK8jgC2cZImmC9P8p",
+      "STRIPE_PRICE_AI_TOPUP_10=price_1Uop08JuK8jgC2cZ5F2D5yMO",
+      "STRIPE_PRICE_AI_TOPUP_24=price_1Uop08JuK8jgC2cZEqJIBObj",
     ])
       expect(st.ghEnv).toContain(`${l}\n`);
     for (const k of STRIPE_KEYS) {

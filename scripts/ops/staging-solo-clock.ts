@@ -305,9 +305,9 @@ export async function advance(
   const ok =
     sub.status === "active" &&
     inv.status === "paid" &&
-    inv.amount_paid === 100 &&
+    inv.amount_paid === 500 &&
     inv.amount_paid === price.unit_amount;
-  log(ok ? "PROOF OK: trial ended, $1.00 Solo charge paid" : "PROOF FAILED");
+  log(ok ? "PROOF OK: trial ended, $5.00 Solo charge paid" : "PROOF FAILED");
   if (!ok) throw new Refused("the proof did not hold");
 }
 
