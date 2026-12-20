@@ -184,7 +184,6 @@ describe("redline-staging.yml", () => {
       ps[0]?.uses,
       "Load the hosted constants",
       "Every staging platform Worker runs the tag",
-      "Read the dispatch namespace",
       "Durable Object namespaces without their install Worker",
     ]);
     expect(ps[1]?.run).toBe(
@@ -215,10 +214,49 @@ describe("redline-staging.yml", () => {
         .map((s) => s.run),
     ).toEqual([
       'bash scripts/ci/platform-tags.sh staging "$TAG"',
-      "bash scripts/ci/do-orphans.sh",
+      expect.stringContaining(
+        "DISPATCH_NAMESPACE=oa-staging bash scripts/ci/do-orphans.sh",
+      ),
     ]);
     expect(JSON.stringify(job)).not.toContain("CLOUDFLARE_API_TOKEN");
     expect(JSON.stringify(t19Job)).not.toContain("CLOUDFLARE_API_TOKEN");
+  });
+
+  it("only runs the report for the active staging namespace", () => {
+    const report = pick(
+      w.jobs["platform-tags"].steps,
+      "Durable Object namespaces without their install Worker",
+    );
+    const dir = mkdtempSync(join(tmpdir(), "oa-orphans-"));
+    try {
+      mkdirSync(join(dir, ".github/hosted"), { recursive: true });
+      mkdirSync(join(dir, "scripts/ci"), { recursive: true });
+      writeFileSync(
+        join(dir, "scripts/ci/do-orphans.sh"),
+        'echo "probe $DISPATCH_NAMESPACE"',
+      );
+      const run = (config: unknown) => {
+        writeFileSync(
+          join(dir, ".github/hosted/staging.json"),
+          JSON.stringify(config),
+        );
+        return runBash(report.run, {}, dir);
+      };
+      const active = run({ dispatch_namespace: "oa-staging" });
+      expect(active.status).toBe(0);
+      expect(active.stdout.trim()).toBe("probe oa-staging");
+      const retired = run({});
+      expect(retired.status).toBe(0);
+      expect(retired.stdout).toContain("Skipping");
+      expect(retired.stdout).not.toContain("probe");
+      for (const value of ["oa-prod", null, "", "oa-staging\nOTHER=value"]) {
+        const refused = run({ dispatch_namespace: value });
+        expect(refused.status).not.toBe(0);
+        expect(refused.stdout).not.toContain("probe");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   // P30 runs only with this set, and without it a dispatched or push-triggered

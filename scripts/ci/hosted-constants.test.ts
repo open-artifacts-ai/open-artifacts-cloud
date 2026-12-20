@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { committedDispatcher } from "../ops/wrangler-env.ts";
 import { root, sandbox, script } from "./stubs.ts";
 
 const KEYS = [
@@ -12,7 +13,6 @@ const KEYS = [
   "app_zone",
   "content_zone",
   "deploy_token_id",
-  "dispatch_namespace",
   "email_daily_limit",
   "email_zone",
   "google_client_id",
@@ -34,15 +34,19 @@ const STRIPE_YEARLY_KEYS = [
   "stripe_price_team_yearly",
 ];
 // Read by provapi-spikes.sh and provapi-token-verify.sh only; hosted-constants.sh does not load them.
-const SPIKE_KEYS = [
-  "app_zone",
-  "content_zone",
-  "deploy_token_id",
-  "dispatch_namespace",
-];
+const SPIKE_KEYS = ["app_zone", "content_zone", "deploy_token_id"];
 const LOADED = KEYS.filter((k) => !SPIKE_KEYS.includes(k));
 const read = (env: string): Record<string, unknown> =>
   JSON.parse(readFileSync(join(root, `.github/hosted/${env}.json`), "utf8"));
+
+// Keep the report's namespace in lockstep with the Worker during cutover.
+const usesDispatch = (env: "prod" | "staging") =>
+  committedDispatcher(
+    readFileSync(join(root, "apps/dispatch/wrangler.jsonc"), "utf8"),
+    env,
+  );
+const keysFor = (env: "prod" | "staging") =>
+  usesDispatch(env) ? [...KEYS, "dispatch_namespace"] : KEYS;
 
 /** provision's BROKER_GOOGLE_CLIENT_ID[env], through deploy-hosted-platform.sh's own reader. */
 const brokerPin = (env: string): string => {
@@ -65,13 +69,18 @@ const brokerPin = (env: string): string => {
 };
 
 describe(".github/hosted/<env>.json", () => {
-  it("prod and staging hold the same keys; both hold billing's six price ids (prod's are the live-mode ids), prod adds signup_deploy", () => {
+  it("pins the hosted keys for each environment and its dispatch mode", () => {
     expect(Object.keys(read("prod")).sort()).toEqual(
-      [...KEYS, ...STRIPE_KEYS, ...STRIPE_YEARLY_KEYS, "signup_deploy"].sort(),
+      [
+        ...keysFor("prod"),
+        ...STRIPE_KEYS,
+        ...STRIPE_YEARLY_KEYS,
+        "signup_deploy",
+      ].sort(),
     );
     expect(Object.keys(read("staging")).sort()).toEqual(
       [
-        ...KEYS,
+        ...keysFor("staging"),
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
         "stripe_portal_config",
@@ -101,8 +110,7 @@ describe(".github/hosted/<env>.json", () => {
       expect(read("staging")[k], k).toMatch(/^price_[A-Za-z0-9]+$/);
   });
 
-  // Read by provapi-spikes.sh (the staging spikes); pinned to provision's
-  // HOSTED_DOMAINS and NAMESPACES so the two never drift.
+  // The staging probes use the zones. Only the legacy orphan report uses the namespace.
   it("app_zone, content_zone and dispatch_namespace are provision's, per env", () => {
     const names = readFileSync(
       join(root, "packages/provision/src/names.ts"),
@@ -112,19 +120,23 @@ describe(".github/hosted/<env>.json", () => {
       join(root, "packages/provision/src/wfp.ts"),
       "utf8",
     );
-    for (const env of ["prod", "staging"]) {
+    for (const env of ["prod", "staging"] as const) {
       const d = new RegExp(
         `${env}: Object\\.freeze\\(\\{\\s*app: "([^"]+)",\\s*content: "([^"]+)"`,
       ).exec(names);
       expect(d, env).not.toBeNull();
       expect(read(env).app_zone, env).toBe(d?.[1]);
       expect(read(env).content_zone, env).toBe(d?.[2]);
+      if (!usesDispatch(env)) {
+        expect(read(env)).not.toHaveProperty("dispatch_namespace");
+        continue;
+      }
       const ns = new RegExp(
         `NAMESPACES[^=]*= Object\\.freeze\\(\\{[^}]*${env}: "([^"]+)"`,
       ).exec(wfp);
+      expect(ns?.[1]).toBe(`oa-${env}`);
       expect(read(env).dispatch_namespace, env).toBe(ns?.[1]);
     }
-    expect(read("staging").dispatch_namespace).toBe("oa-staging");
   });
 
   it("google_client_id is provision's broker pin, per env", () => {
