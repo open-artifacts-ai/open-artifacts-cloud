@@ -69,6 +69,11 @@ const recallSettings = (...agents: unknown[]) =>
         ...agents,
         { name: "AI", type: "ai" },
         {
+          name: "AI_GATEWAY_ID",
+          type: "plain_text",
+          text: "oa-staging",
+        },
+        {
           name: "RECALL_INDEX",
           type: "vectorize",
           index_name: "oa-s-shared-recall",
@@ -76,6 +81,8 @@ const recallSettings = (...agents: unknown[]) =>
       ],
     },
   });
+const toProdSettings = (fx: string) =>
+  fx.replaceAll("oa-s-", "oa-p-").replaceAll('"oa-staging"', '"oa-prod"');
 const stagingRecallSettings = recallSettings(assistant);
 type RunOpts = {
   runtime?: boolean;
@@ -146,10 +153,12 @@ describe("shared App release", () => {
     expect(Object.keys(c.env)).toEqual(["staging", "prod"]);
     const s = c.env.staging;
     expect(s.ai).toEqual({ binding: "AI" });
+    expect(s.vars).toEqual({ AI_GATEWAY_ID: "oa-staging" });
     expect(s.vectorize).toEqual([
       { binding: "RECALL_INDEX", index_name: "oa-s-shared-recall" },
     ]);
     expect(c.env.prod.ai).toEqual({ binding: "AI" });
+    expect(c.env.prod.vars).toEqual({ AI_GATEWAY_ID: "oa-prod" });
     expect(c.env.prod.vectorize).toEqual([
       { binding: "RECALL_INDEX", index_name: "oa-p-shared-recall" },
     ]);
@@ -157,6 +166,7 @@ describe("shared App release", () => {
       JSON.parse(
         JSON.stringify(s)
           .replaceAll("oa-s-", "oa-p-")
+          .replaceAll('"oa-staging"', '"oa-prod"')
           .replaceAll("90010", "90020"),
       ),
     );
@@ -227,7 +237,7 @@ describe("shared App release", () => {
     };
     const prodRecall = {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
-      FX: stagingRecallSettings.replaceAll("oa-s-", "oa-p-"),
+      FX: toProdSettings(stagingRecallSettings),
     };
     const probe = run("--probe", prod, "prod");
     expect(probe.code).toBe(0);
@@ -253,12 +263,25 @@ describe("shared App release", () => {
         expect.stringContaining("wrangler deploy --env prod "),
       );
     }
-    // Pre-rollout --probe still passes without AI/RECALL_INDEX on prod, while
-    // prod --release and --bootstrap require both bindings on oa-p-shared-recall.
+    // Pre-rollout --probe still passes without AI/RECALL_INDEX/AI_GATEWAY_ID on prod,
+    // while prod --release and --bootstrap require all three bindings.
     expect(run("--release", prod, "prod").code).toBe(1);
     expect(
       run("--release", { ...prodRecall, FX: stagingRecallSettings }, "prod")
         .code,
+    ).toBe(1);
+    expect(
+      run(
+        "--release",
+        {
+          ...prodRecall,
+          FX: toProdSettings(stagingRecallSettings).replace(
+            '"oa-prod"',
+            '"oa-staging"',
+          ),
+        },
+        "prod",
+      ).code,
     ).toBe(1);
     expect(run("--bootstrap", prod, "prod").code).toBe(1);
   });
@@ -357,7 +380,7 @@ describe("shared App release", () => {
     // Prod also enforces the P0-1 pin guard now that env.prod binds oa-p-shared-recall.
     const prod = {
       DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
-      FX: stagingRecallSettings.replaceAll("oa-s-", "oa-p-"),
+      FX: toProdSettings(stagingRecallSettings),
     };
     expect(run("--prepare", prod, "prod", { recallContent: null }).code).toBe(
       2,
@@ -367,6 +390,7 @@ describe("shared App release", () => {
     const unconfiguredProd = structuredClone(rawCfg);
     delete unconfiguredProd.env.prod.ai;
     delete unconfiguredProd.env.prod.vectorize;
+    delete unconfiguredProd.env.prod.vars;
     expect(
       run("--prepare", prod, "prod", {
         recallContent: null,
@@ -388,12 +412,70 @@ describe("shared App release", () => {
         configContent: JSON.stringify(wrongIndex),
       }).code,
     ).toBe(2);
+    const wrongGateway = structuredClone(rawCfg);
+    wrongGateway.env.staging.vars.AI_GATEWAY_ID = "oa-prod";
+    expect(
+      run("--dry-run", {}, "staging", {
+        configContent: JSON.stringify(wrongGateway),
+      }).code,
+    ).toBe(2);
+    const wrongProdGateway = structuredClone(rawCfg);
+    wrongProdGateway.env.prod.vars.AI_GATEWAY_ID = "oa-staging";
+    expect(
+      run("--dry-run", prod, "prod", {
+        configContent: JSON.stringify(wrongProdGateway),
+      }).code,
+    ).toBe(2);
+  });
+  it("verifies AI_GATEWAY_ID on post-deploy read-back and rejects unexpected values", () => {
+    const parsed = JSON.parse(stagingRecallSettings);
+    const withoutGateway = JSON.stringify({
+      ...parsed,
+      result: {
+        bindings: parsed.result.bindings.filter(
+          (b: { name: string }) => b.name !== "AI_GATEWAY_ID",
+        ),
+      },
+    });
+    const wrongTypeGateway = JSON.stringify({
+      ...parsed,
+      result: {
+        bindings: parsed.result.bindings.map(
+          (b: { name: string; [k: string]: unknown }) =>
+            b.name === "AI_GATEWAY_ID" ? { ...b, type: "secret_text" } : b,
+        ),
+      },
+    });
+    const wrongEnvGateway = stagingRecallSettings.replace(
+      '"oa-staging"',
+      '"oa-prod"',
+    );
+    expect(run("--probe", { FX: withoutGateway }).code).toBe(0);
+    expect(run("--release", { FX: withoutGateway }).code).toBe(1);
+    expect(run("--bootstrap", { FX: withoutGateway }).code).toBe(1);
+    expect(run("--release", { FX: wrongTypeGateway }).code).toBe(1);
+    expect(run("--release", { FX: wrongEnvGateway }).code).toBe(1);
+
+    const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    const unconfiguredStaging = structuredClone(rawCfg);
+    delete unconfiguredStaging.env.staging.vars;
+    expect(
+      run("--release", { FX: stagingRecallSettings }, "staging", {
+        configContent: JSON.stringify(unconfiguredStaging),
+      }).code,
+    ).toBe(1);
+    expect(
+      run("--release", { FX: withoutGateway }, "staging", {
+        configContent: JSON.stringify(unconfiguredStaging),
+      }).code,
+    ).toBe(0);
   });
   it("rejects unexpected recall bindings when unconfigured and verifies live index schema (P1-5)", () => {
     const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
     const unconfiguredProd = structuredClone(rawCfg);
     delete unconfiguredProd.env.prod.ai;
     delete unconfiguredProd.env.prod.vectorize;
+    delete unconfiguredProd.env.prod.vars;
     const unconfiguredOpts = {
       configContent: JSON.stringify(unconfiguredProd),
     };

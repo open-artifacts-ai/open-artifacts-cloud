@@ -23,6 +23,11 @@ if [ "$cfg_has_ai" = true ] || [ "$cfg_has_vectorize" = true ]; then
   ' "$cfg" >/dev/null 2>&1 || { echo "Invalid recall bindings in $cfg for $env" >&2; exit 2; }
   cfg_recall_index="oa-$P-shared-recall"
 fi
+cfg_ai_gateway_id="$(jq -r --arg env "$env" '.env[$env].vars.AI_GATEWAY_ID // ""' "$cfg")"
+if [ -n "$cfg_ai_gateway_id" ] && [ "$cfg_ai_gateway_id" != "oa-$env" ]; then
+  echo "Invalid AI_GATEWAY_ID in $cfg for $env" >&2
+  exit 2
+fi
 case "$2" in
   --probe|--release|--bootstrap)
     [ "${DEPLOY_ENVIRONMENT:-}" = "hosted-$env-deploy" ] || { echo "Requires hosted-$env-deploy" >&2; exit 2; }
@@ -48,7 +53,7 @@ probe() {
     return 1
   fi
   [ "$code" = 200 ] || return 1
-  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg script "oa-$P-shared-app" --arg mode "$mode" --arg recall "$cfg_recall_index" '.success == true and
+  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg script "oa-$P-shared-app" --arg mode "$mode" --arg recall "$cfg_recall_index" --arg gateway "$cfg_ai_gateway_id" '.success == true and
     (.result.bindings | any(.name=="FILES" and .bucket_name==$bucket)) and
     (.result.bindings | any(.name=="TENANT_CONFIG" and .service==$service and .entrypoint=="WorkspaceWakeConfig")) and
     (.result.bindings | any(.name=="WORKSPACE_DB" and .class_name=="WorkspaceDbDO")) and
@@ -57,12 +62,17 @@ probe() {
         length == 1 and .[0].type == "durable_object_namespace" and
         .[0].class_name == "AssistantAgent" and
         (.[0].script_name == null or .[0].script_name == $script)) and
-      if $recall != "" then
+      (if $recall != "" then
         (.result.bindings | any(.name=="AI" and .type=="ai")) and
         (.result.bindings | any(.name=="RECALL_INDEX" and .type=="vectorize" and .index_name==$recall))
       else
         (.result.bindings | any(.name=="AI" or .type=="ai" or .name=="RECALL_INDEX" or .type=="vectorize") | not)
-      end
+      end) and
+      (if $gateway != "" then
+        (.result.bindings | any(.name=="AI_GATEWAY_ID" and .type=="plain_text" and .text==$gateway))
+      else
+        (.result.bindings | any(.name=="AI_GATEWAY_ID") | not)
+      end)
     ))' <<< "${data%$'\n'*}" >/dev/null 2>&1 || return 1
 }
 verify_recall_index() {

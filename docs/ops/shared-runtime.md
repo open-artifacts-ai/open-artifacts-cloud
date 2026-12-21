@@ -128,3 +128,7 @@ Both shared Apps (`oa-s-shared-app` and `oa-p-shared-app`) bind Workers AI (`AI`
 `SharedTasks.purge(id)` fences and drains recall vectors via `purgeTenantRecall` before erasing tracked Durable Objects, R2 files, or `WorkspaceDbDO` SQL (and fails closed if `RECALL_INDEX` is bound without `purgeTenantRecall`), with `ManageInstall` spacing resumable passes while Vectorize deletions settle. `SharedTasks.reconcileRecall(id, physicalIds)` exposes bounded pre-ledger orphan reconciliation on the scheduler-only entrypoint.
 
 Rollout in production is gated per-install by the Quonfig flag `memory.semantic_recall` (default `false`); installs where the flag is off make zero AI or Vectorize calls.
+
+## AI Gateway routing (cloud #1044)
+
+Both shared Apps bind `AI_GATEWAY_ID` as a `plain_text` var in `apps/provisioner/shared/wrangler.jsonc`: `oa-staging` on `oa-s-shared-app` and `oa-prod` on `oa-p-shared-app`. Requests made through the Worker `AI` binding (`env.AI.run(..., { gateway: { id } })` and `env.AI.gateway(id).run(...)`) are pre-authenticated within the Cloudflare account, so no `cf-aig-authorization` header or `CF_AIG_TOKEN` secret is required even when gateway authentication is enabled (`authentication: true`). `deploy-shared-app.sh` rejects cross-environment `AI_GATEWAY_ID` values before build/deploy and verifies the exact `plain_text` binding on post-deploy `--release` and `--bootstrap` read-back (while keeping pre-deploy `--probe` compatible with existing Workers).
