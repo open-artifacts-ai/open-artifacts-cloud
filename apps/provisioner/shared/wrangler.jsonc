@@ -33,6 +33,7 @@
       "images": { "binding": "IMAGES" },
       "send_email": [{ "name": "EMAIL" }],
       "ai": { "binding": "AI" },
+      "vars": { "AI_GATEWAY_ID": "oa-staging" },
       "vectorize": [
         { "binding": "RECALL_INDEX", "index_name": "oa-s-shared-recall" }
       ],
@@ -136,6 +137,7 @@
       "images": { "binding": "IMAGES" },
       "send_email": [{ "name": "EMAIL" }],
       "ai": { "binding": "AI" },
+      "vars": { "AI_GATEWAY_ID": "oa-prod" },
       "vectorize": [
         { "binding": "RECALL_INDEX", "index_name": "oa-p-shared-recall" }
       ],
