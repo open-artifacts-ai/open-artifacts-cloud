@@ -227,6 +227,10 @@ OVERLAY_ONLY=(
   .github/workflows/cloud-candidate-proof.yml
   scripts/ci/cloud-candidate-proof.ts
   scripts/ci/cloud-candidate-proof.test.ts
+  # One-shot staging WFP two-step DO spike (Phase 2D, cloud#1057).
+  .github/workflows/cloud-wfp-two-step-do-spike.yml
+  scripts/ci/cloud-wfp-two-step-do-spike.ts
+  scripts/ci/cloud-wfp-two-step-do-spike.test.ts
   scripts/ops/deploy-hosted-platform-upload.test.ts
   scripts/ops/deploy-platform-worker-versions.test.ts
   scripts/ops/do-class-check.ts
