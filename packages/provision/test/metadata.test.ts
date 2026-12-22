@@ -21,7 +21,7 @@ import {
   userWorkerMetadata,
 } from "../src/index.js";
 import { loadTemplate } from "../src/internal/template.js";
-import { durableObjectIntroductions } from "../src/metadata.js";
+import { durableObjectIntroductions, isHookBinding } from "../src/metadata.js";
 import { scheduleFields } from "./schedule-fields.js";
 
 const TEMPLATE_PATH = new URL(
@@ -231,7 +231,7 @@ describe("userWorkerMetadata", () => {
       if (entry.category === "test_only")
         expect(have.has(name), `${name} is test_only`).toBe(false);
     }
-    for (const n of have) expect(/hook/i.test(n), n).toBe(false);
+    for (const b of m.bindings) expect(isHookBinding(b), b.name).toBe(false);
     for (const n of Object.keys(TEMPLATE_BINDINGS_EXCLUDED)) {
       expect(have.has(n), `${n} must not be uploaded`).toBe(false);
       // ai and vectorize (public #3857) are in templates from v0.334.0 on;

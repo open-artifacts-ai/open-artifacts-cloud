@@ -35,6 +35,7 @@ import { RELEASE_PUBKEY_PLACEHOLDER } from "../src/internal/gates.js";
 import { loadTemplate } from "../src/internal/template.js";
 import {
   HOSTED_ADDED,
+  isHookBinding,
   type Template,
   userWorkerMetadata,
 } from "../src/metadata.js";
@@ -1518,8 +1519,8 @@ describe("WfpProvisioner.create", () => {
           (b) => b.name,
         ),
         ...((tpl.ratelimits ?? []) as { name: string }[])
-          .map((r) => r.name)
-          .filter((n) => !/hook/i.test(n)),
+          .filter((r) => !isHookBinding({ name: r.name, type: "ratelimit" }))
+          .map((r) => r.name),
         "DIRECTORY_TOKEN_KEY",
         "DB",
         "FILES",
@@ -1531,8 +1532,8 @@ describe("WfpProvisioner.create", () => {
     // Public #3200's RL_HOOKS is the test variant's only: a red-line install
     // gets every template hook binding, this release create none.
     const hooks = ((t.ratelimits ?? []) as { name: string }[])
-      .map((r) => r.name)
-      .filter((n) => /hook/i.test(n));
+      .filter((r) => isHookBinding({ name: r.name, type: "ratelimit" }))
+      .map((r) => r.name);
     await s.p.create(hookInput());
     const test = metaOf(uploads(s.fake).at(-1)?.body as string);
     const testNames = test.bindings.map((b: { name: string }) => b.name);
@@ -1741,7 +1742,16 @@ describe("WfpProvisioner.create", () => {
       expect(names).not.toContain("TEST_HOOKS");
       expect(names).not.toContain("TEST_HOOK_KEY");
       expect(names).not.toContain("TEST_DOMAIN");
-      expect(metaWithoutRandom(sc?.metadata, inst.id)).not.toMatch(/hook/i);
+      const withoutWebhookRl = sc?.metadata
+        ? {
+            ...sc.metadata,
+            bindings: sc.metadata.bindings.filter(
+              (b: { name: string; type: string }) =>
+                !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
+            ),
+          }
+        : undefined;
+      expect(metaWithoutRandom(withoutWebhookRl, inst.id)).not.toMatch(/hook/i);
       const audit = s
         .db()
         .prepare(
@@ -2602,14 +2612,19 @@ describe("WfpProvisioner.create", () => {
         expect(by).toEqual(
           Object.fromEntries(
             tplRl.flatMap((r, k) =>
-              /hook/i.test(r.name) ? [] : [[r.name, String(row.rl_ns + k)]],
+              isHookBinding({ name: r.name, type: "ratelimit" })
+                ? []
+                : [[r.name, String(row.rl_ns + k)]],
             ),
           ),
         );
         ids.push(...Object.values(by as Record<string, string>));
       }
       expect(new Set(ids).size).toBe(
-        2 * tplRl.filter((r) => !/hook/i.test(r.name)).length,
+        2 *
+          tplRl.filter(
+            (r) => !isHookBinding({ name: r.name, type: "ratelimit" }),
+          ).length,
       );
       for (const r of tplRl) expect(ids).not.toContain(r.namespace_id);
     });
