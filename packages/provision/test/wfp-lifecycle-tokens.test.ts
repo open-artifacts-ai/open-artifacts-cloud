@@ -14,7 +14,6 @@ import { directFetch } from "../src/direct-fetch.js";
 import { loadTemplate } from "../src/internal/template.js";
 import {
   HOSTED_ADDED,
-  isHookBinding,
   TEMPLATE_BINDINGS_EXCLUDED,
   type Template,
 } from "../src/metadata.js";
@@ -41,6 +40,7 @@ import {
   WfpProvisioner,
   type WfpStep,
 } from "../src/wfp.js";
+import { testOnlyNames } from "./binding-manifest.js";
 
 const H = vi.hoisted(() => ({ SENSITIVE: new Set<string>() }));
 const G = vi.hoisted(() => ({
@@ -859,7 +859,7 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
     }[];
     const expectedRls: StoredBinding[] = templateRls
       .map((r, idx) => ({ r, idx }))
-      .filter(({ r }) => !isHookBinding({ name: r.name, type: "ratelimit" }))
+      .filter(({ r }) => !testOnlyNames.has(r.name))
       .map(({ r, idx }) => ({
         name: r.name,
         namespace_id: String(1_000_000 + idx),

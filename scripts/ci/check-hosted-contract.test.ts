@@ -24,6 +24,7 @@ import {
   HOSTED_CONTRACT_MAX_BYTES as LIMIT,
   parseHostedContract,
 } from "../../packages/provision/contract/schema.ts";
+import { POLICY_FILES } from "../../packages/provision/contract/verdict.ts";
 import {
   candidateHeads,
   check,
@@ -1262,8 +1263,8 @@ describe("trusted workflow", () => {
     expect(job.if).toContain(
       "github.repository == 'open-artifacts-ai/open-artifacts-cloud'",
     );
-    expect(job.steps).toHaveLength(4);
-    const [checkout, node, install, reader] = job.steps;
+    expect(job.steps).toHaveLength(5);
+    const [checkout, node, install, reader, verdict] = job.steps;
     expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
     expect(checkout.with.ref).toBe("refs/heads/main");
     expect(checkout.with.repository).toBeUndefined();
@@ -1277,6 +1278,20 @@ describe("trusted workflow", () => {
       "node --experimental-strip-types scripts/ci/check-hosted-contract.ts",
     );
     expect(reader.run).not.toMatch(/\$\{\{|PUBLIC_SHA|eval|git |curl |source /);
+    // Manual runs only. The scheduled reconciliation stays as it was.
+    expect(verdict.if).toBe(
+      "${{ !cancelled() && github.event_name == 'workflow_dispatch' }}",
+    );
+    expect(verdict.env).toEqual(reader.env);
+    expect(verdict.run).toBe(
+      "node --experimental-strip-types scripts/ci/check-hosted-contract.ts --verdict",
+    );
+    const checkedOut = checkout.with["sparse-checkout"].trim().split("\n");
+    for (const file of POLICY_FILES)
+      expect(
+        checkedOut.some((path: string) => `/${file}`.startsWith(path)),
+        file,
+      ).toBe(true);
     expect(source).not.toMatch(/pull_request_target|secrets\.|write-all/);
     const script = readFileSync(
       join(ROOT, "scripts/ci/check-hosted-contract.ts"),
