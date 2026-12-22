@@ -405,6 +405,53 @@ describe("hosted-resource-ids.sh", () => {
     expect(missing.ghEnv).toBe("");
   });
 
+  it("mcp-gateway: resolves GATEWAY_DB_ID only when TARGETS names mcp-gateway, on staging and prod", () => {
+    const GUUID = "88888888-8888-4888-8888-888888888888";
+    for (const [env, p] of [
+      ["staging", "s"],
+      ["prod", "p"],
+    ] as const) {
+      const fx = {
+        d1: [
+          ok([
+            { uuid: UUID, name: `oa-${p}-platform` },
+            { uuid: GUUID, name: `oa-${p}-mcp-gateway` },
+          ]),
+        ],
+        kv: [
+          ok([
+            { id: KV.hosts, title: `oa-${p}-hosts` },
+            { id: KV.broker, title: `oa-${p}-broker-registry` },
+            { id: KV.directory, title: `oa-${p}-directory-registry` },
+          ]),
+        ],
+        zones: [ok(zones())],
+        stores: [ok(stores())],
+      };
+      const hit = run(["bash", script("hosted-resource-ids.sh"), env], fx, {
+        TARGETS: "platform-db,mcp-gateway",
+      });
+      expect(hit.code, hit.err).toBe(0);
+      expect(hit.ghEnv).toContain(`GATEWAY_DB_ID=${GUUID}\n`);
+      expect(hit.out).toContain(`oa-${p}-mcp-gateway: ${GUUID}`);
+
+      const omit = run(["bash", script("hosted-resource-ids.sh"), env], fx, {
+        TARGETS: "platform-db,dispatch",
+      });
+      expect(omit.code, omit.err).toBe(0);
+      expect(omit.ghEnv).not.toContain("GATEWAY_DB_ID");
+
+      const missing = run(
+        ["bash", script("hosted-resource-ids.sh"), env],
+        { ...fx, d1: [ok([{ uuid: UUID, name: `oa-${p}-platform` }])] },
+        { TARGETS: "mcp-gateway" },
+      );
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain(`oa-${p}-mcp-gateway`);
+      expect(missing.ghEnv).toBe("");
+    }
+  });
+
   it("the sending zone: a zone of that name on another account never counts", () => {
     const o = good();
     o.zones = [ok(zones().slice(1))];

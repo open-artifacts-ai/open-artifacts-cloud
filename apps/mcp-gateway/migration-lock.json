@@ -1,0 +1,9 @@
+{
+  "_doc": "MCP gateway D1 migration lock (scripts/ops/check-migration-lock.mjs). Frozen: the deploy (deploy-hosted-platform.sh mcp-gateway) applies these files to oa-<p>-mcp-gateway and records each by sha256 in gateway_migrations; from now on a pinned file never changes (add a new migration) and main's lock must keep every pin (scripts/ops/mcp-gateway-db.ts).",
+  "frozen": true,
+  "pins": {
+    "0001_init.sql": "8da6a1c4b87a2cafde8e4e99b390d1a25c25aff141a7bbec3139c6ff05d3ac9a",
+    "0002_upstream_oauth.sql": "926ee268bdeb6e812ec3f509035fff5f2cab6e39ee0d9fcda0b33f4e8121be9c",
+    "0003_hosted_signin.sql": "dad571cf146c5f3515aa86da8d03878cd699225386afc1b33747c2d3911ecae1"
+  }
+}

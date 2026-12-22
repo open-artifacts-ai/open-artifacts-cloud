@@ -23,9 +23,13 @@ env="$1"
 app="$2"
 vid="$3"
 case "$app" in
-  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing) ;;
+  auth-broker | directory-broker | provisioner | dispatch | mcp-gateway | scheduler | inventory | provisioning | billing) ;;
   *) echo "app must be a platform Worker" >&2; exit 2 ;;
 esac
+if [ "$env" = prod ] && [ "$app" = mcp-gateway ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+  echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod promote" >&2
+  exit 1
+fi
 uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 [[ "$vid" =~ $uuid ]] || { echo "the version id must be a uuid" >&2; exit 2; }
 [[ "${DEPLOY_TAG:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "DEPLOY_TAG must be a stable vX.Y.Z release tag" >&2; exit 2; }

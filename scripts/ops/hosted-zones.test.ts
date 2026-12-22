@@ -513,4 +513,108 @@ describe("hosted-zones.sh", () => {
       }
     });
   });
+
+  describe("mcp-gateway route (staging state-based, prod gated by PROD_MCP_GATEWAY_DEPLOY=on, #867)", () => {
+    const STG_BASE = [
+      "oa-s-dispatch",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-provisioning",
+      "oa-s-billing",
+    ];
+    const PROD_BASE = [
+      "oa-p-dispatch",
+      "oa-p-auth-broker",
+      "oa-p-directory-broker",
+      "oa-p-provisioning",
+      "oa-p-billing",
+    ];
+    const STG_ROUTE = "mcp.open-artifacts-staging.app/*";
+    const PROD_ROUTE = "mcp.open-artifacts.app/*";
+
+    it("staging: adds mcp.<app>/* when oa-s-mcp-gateway exists and leaves it out when absent", () => {
+      const up = setup({}, [...STG_BASE, "oa-s-mcp-gateway"]).run(
+        "apply",
+        "staging",
+      );
+      expect(up.code, up.err).toBe(0);
+      expect(up.out).toContain(`route ${STG_ROUTE} -> oa-s-mcp-gateway: add`);
+      const routes = up.writes.filter((w) => w.includes("/workers/routes "));
+      expect(routes).toHaveLength(9);
+      expect(routes.filter((w) => w.includes("mcp-gateway"))).toEqual([
+        `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"${STG_ROUTE}","script":"oa-s-mcp-gateway"}`,
+      ]);
+
+      const down = setup({}, STG_BASE).run("apply", "staging");
+      expect(down.code, down.err).toBe(0);
+      expect(down.out).toContain(
+        `oa-s-mcp-gateway does not exist yet: its route (${STG_ROUTE}) is left out`,
+      );
+      expect(down.writes.filter((w) => w.includes("mcp-gateway"))).toEqual([]);
+    });
+
+    it("staging: lookup error for oa-s-mcp-gateway fails closed without writes", () => {
+      for (const file of ["fail-oa-s-mcp-gateway", "neterr-oa-s-mcp-gateway"]) {
+        const r = setup({ [file]: "" }, STG_BASE).run("apply", "staging");
+        expect(r.code, file).toBe(1);
+        expect(r.err, file).toContain("look up oa-s-mcp-gateway failed");
+        expect(r.writes, file).toEqual([]);
+      }
+    });
+
+    it("prod: omits mcp.<app>/* while PROD_MCP_GATEWAY_DEPLOY is off even if oa-p-mcp-gateway exists, and adds it when on", () => {
+      for (const extra of [
+        {},
+        { PROD_MCP_GATEWAY_DEPLOY: "off" },
+        { PROD_MCP_GATEWAY_DEPLOY: "" },
+      ] as Record<string, string>[]) {
+        const off = setup({}, [...PROD_BASE, "oa-p-mcp-gateway"]).run(
+          "apply",
+          "prod",
+          extra,
+        );
+        expect(off.code, off.err).toBe(0);
+        expect(off.out).not.toContain("mcp-gateway");
+        expect(off.writes.filter((w) => w.includes("mcp-gateway"))).toEqual([]);
+      }
+
+      const on = setup({}, [...PROD_BASE, "oa-p-mcp-gateway"]).run(
+        "apply",
+        "prod",
+        { PROD_MCP_GATEWAY_DEPLOY: "on" },
+      );
+      expect(on.code, on.err).toBe(0);
+      expect(on.out).toContain(`route ${PROD_ROUTE} -> oa-p-mcp-gateway: add`);
+      expect(on.writes.filter((w) => w.includes("mcp-gateway"))).toEqual([
+        `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"${PROD_ROUTE}","script":"oa-p-mcp-gateway"}`,
+      ]);
+
+      const onMissing = setup({}, PROD_BASE).run("apply", "prod", {
+        PROD_MCP_GATEWAY_DEPLOY: "on",
+      });
+      expect(onMissing.code, onMissing.err).toBe(0);
+      expect(onMissing.out).toContain(
+        `oa-p-mcp-gateway does not exist yet: its route (${PROD_ROUTE}) is left out`,
+      );
+    });
+
+    it("prod with mcp_gateway_deploy off and a leftover mcp.<app>/* route: refused naming the switch, nothing written", () => {
+      const files = {
+        ...DONE,
+        [`routes-${APPZ}.json`]: JSON.stringify([
+          ...JSON.parse(DONE[`routes-${APPZ}.json`] as string),
+          { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
+        ]),
+      };
+      for (const mode of ["plan", "apply"]) {
+        const r = setup(files).run(mode, "prod", {
+          PROD_MCP_GATEWAY_DEPLOY: "off",
+        });
+        expect(r.code, mode).toBe(1);
+        expect(r.err).toContain("mcp_gateway_deploy is off");
+        expect(r.err).toContain("remove the route by hand");
+        expect(r.writes).toEqual([]);
+      }
+    });
+  });
 });

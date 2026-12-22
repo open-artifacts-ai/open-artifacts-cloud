@@ -17,6 +17,11 @@
 #           route is left out, the plan says so, and the run does not refuse.
 #           A lookup that fails (not a clear "not found") fails the run. Same
 #           on staging and prod.
+#   (cloud #849 / #867), while oa-<p>-mcp-gateway EXISTS (on staging, and on
+#           prod only when mcp_gateway_deploy is "on" in prod.json): the route
+#           mcp.<app>/* -> oa-<p>-mcp-gateway. Same state-based 10007 lookup as
+#           billing; on prod while mcp_gateway_deploy is off, a leftover
+#           mcp.<app>/* route is refused naming the switch.
 # `plan` reads only and prints each change (and "ok" for what already matches),
 # also to $GITHUB_STEP_SUMMARY. `apply` plans first, refuses unless every change
 # is an addition or setting change from that fixed set, makes them, then reads
@@ -89,6 +94,22 @@ if [ "$env" = staging ] || [ "$env" = prod ]; then
     exit 1
   fi
 fi
+# (cloud #849 / #867): does oa-<p>-mcp-gateway exist? Same 10007 check as
+# billing. On prod when mcp_gateway_deploy is off, skip adding the route (and
+# refuse any foreign mcp.<app>/* route below).
+GATEWAY_UP=""
+if [ "$env" = staging ] || { [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" = on ]; }; then
+  g="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-mcp-gateway/settings")" ||
+    { echo "look up oa-$P-mcp-gateway failed: no answer; refusing" >&2; exit 1; }
+  if [ "$(jq -r '.success' <<< "$g" 2> /dev/null)" = true ]; then
+    GATEWAY_UP=1
+  elif [ "$(jq -r '.success == false and ([.errors[]?.code] | index(10007) != null)' <<< "$g" 2> /dev/null)" = true ]; then
+    GATEWAY_UP=""
+  else
+    echo "look up oa-$P-mcp-gateway failed: $(jq -c '.errors' <<< "$g" 2> /dev/null || echo 'unparsable response'); refusing" >&2
+    exit 1
+  fi
+fi
 status="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/user/tokens/verify" | must "verify CLOUDFLARE_API_TOKEN" | jq -r '.result.status')"
 [ "$status" = active ] || { echo "CLOUDFLARE_API_TOKEN is $status, not active" >&2; exit 1; }
 
@@ -122,6 +143,13 @@ fi
 [ -z "$BILLING_UP" ] || ROUTES+=("$APP_ZONE billing.$APP/stripe/webhook oa-$P-billing")
 if [ -z "$BILLING_UP" ]; then
   say "oa-$P-billing does not exist yet: its webhook route (billing.$APP/stripe/webhook) is left out"
+fi
+if [ "$env" = staging ] || { [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" = on ]; }; then
+  if [ -n "$GATEWAY_UP" ]; then
+    ROUTES+=("$APP_ZONE mcp.$APP/* oa-$P-mcp-gateway")
+  else
+    say "oa-$P-mcp-gateway does not exist yet: its route (mcp.$APP/*) is left out"
+  fi
 fi
 EXPECTED=()
 for pair in "$APP:$APP_ZONE" "$PAGE:$PAGE_ZONE"; do
@@ -187,6 +215,8 @@ inspect() {
         if [[ "$foreign" == $pat ]]; then
           if [ "$foreign" = "signup.$APP/*" ] && [ "$env" = prod ]; then
             echo "route $foreign exists, but signup_deploy is off in .github/hosted/prod.json (it was on): remove the route by hand (dashboard > $APP > Workers Routes), or set signup_deploy to on; refusing" >&2
+          elif [ "$foreign" = "mcp.$APP/*" ] && [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+            echo "route $foreign exists, but mcp_gateway_deploy is off in .github/hosted/prod.json (it was on): remove the route by hand (dashboard > $APP > Workers Routes), or set mcp_gateway_deploy to on; refusing" >&2
           else
             echo "route $foreign is not ours but matches $pat; refusing" >&2
           fi

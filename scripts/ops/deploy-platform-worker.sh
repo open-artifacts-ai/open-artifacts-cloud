@@ -15,6 +15,7 @@
 #            STRIPE_PRICE_SOLO_MONTHLY=<price_...> STRIPE_PRICE_SOLO_YEARLY=<price_...>
 #            [STRIPE_PRICE_TEAM_YEARLY=<price_...> STRIPE_PRICE_BUSINESS_YEARLY=<price_...>]
 #   dispatch: HOSTS_KV_ID=<32 hex>
+#   mcp-gateway: GATEWAY_DB_ID=<D1 uuid> PLATFORM_DB_ID=<D1 uuid> WELCOME_FROM=<address>
 #   scheduler: PLATFORM_DB_ID=<uuid> EMAIL_ZONE_TAGS=<32 hex>[,...] (at most 10) EMAIL_DAILY_LIMIT=<1-9 digits>
 #              ALERT_TO=<address> ALERT_FROM=<address> SIGNUP_DAILY_CAP=<1-9999>
 #              SIGNUPS_ENABLED (as the provisioner's): filled where the config holds
@@ -66,6 +67,14 @@ case "$mode" in
   *) echo "WRANGLER_MODE must be upload, promote or rollback" >&2; exit 2 ;;
 esac
 
+# Production mcp-gateway stays gated behind prod.json's mcp_gateway_deploy
+# switch (exported as PROD_MCP_GATEWAY_DEPLOY=on). Rollback stays allowed so
+# recovery never depends on the deploy switch.
+if [ "$app" = mcp-gateway ] && [ "$env" = prod ] && [ "$mode" != rollback ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+  echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod ${mode:-deploy}" >&2
+  exit 1
+fi
+
 # The release tag each deployed version carries. In CI it is required (fail
 # closed); outside CI it is optional, and checked when given.
 tag_args=()
@@ -101,6 +110,7 @@ case "$app" in
   auth-broker) dir=apps/auth-broker ;;
   directory-broker) dir=apps/directory-broker ;;
   dispatch) dir=apps/dispatch ;;
+  mcp-gateway) dir=apps/mcp-gateway ;;
   scheduler) dir=apps/scheduler ;;
   inventory) dir=apps/inventory ;;
   provisioner) dir=apps/provisioner ;;
@@ -266,6 +276,14 @@ case "$app" in
     ;;
   dispatch)
     fill "HOSTS_KV_ID_${up}" "${HOSTS_KV_ID:-}" "$hex32"
+    ;;
+  mcp-gateway)
+    fill "GATEWAY_DB_ID_${up}" "${GATEWAY_DB_ID:-}" "$uuid"
+    fill "PLATFORM_DB_ID_${up}" "${PLATFORM_DB_ID:-}" "$uuid"
+    fill "WELCOME_FROM_${up}" "${WELCOME_FROM:-}" "$email"
+    # Its D1 migrations are pinned once deployed: the lock must be frozen and
+    # match every file (MIGRATION_LOCK overrides the lock path, tests only).
+    node ../../scripts/ops/check-migration-lock.mjs migrations "${MIGRATION_LOCK:-migration-lock.json}"
     ;;
   scheduler)
     fill "PLATFORM_DB_ID_${up}" "${PLATFORM_DB_ID:-}" "$uuid"

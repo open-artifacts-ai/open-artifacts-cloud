@@ -45,6 +45,7 @@ const WRAPPER_ENV_VARS = [
   "DIRECTORY_REGISTRY_ID",
   "GOOGLE_DIRECTORY_CLIENT_ID_PROD",
   "BILLING_DB_ID",
+  "GATEWAY_DB_ID",
   "STRIPE_PRICE_TEAM",
   "STRIPE_PRICE_BUSINESS",
   "STRIPE_PRICE_SOLO_MONTHLY",
@@ -106,16 +107,16 @@ const mirror = (app: string | undefined) => {
     if (existsSync(wrangler)) {
       mkdirSync(join(t, "apps", app), { recursive: true });
       cpSync(wrangler, join(t, "apps", app, "wrangler.jsonc"));
-      if (app === "billing") {
+      if (app === "billing" || app === "mcp-gateway") {
         const lock = join(srcApp, "migration-lock.json");
         if (existsSync(lock))
-          cpSync(lock, join(t, "apps/billing/migration-lock.json"));
+          cpSync(lock, join(t, "apps", app, "migration-lock.json"));
         const migDir = join(srcApp, "migrations");
         if (existsSync(migDir)) {
-          mkdirSync(join(t, "apps/billing/migrations"), { recursive: true });
+          mkdirSync(join(t, "apps", app, "migrations"), { recursive: true });
           for (const f of readdirSync(migDir)) {
             if (f.endsWith(".sql"))
-              cpSync(join(migDir, f), join(t, "apps/billing/migrations", f));
+              cpSync(join(migDir, f), join(t, "apps", app, "migrations", f));
           }
         }
       }
@@ -1508,6 +1509,111 @@ describe("deploy-platform-worker.sh", () => {
     it("the repo's own lock is frozen and holds: the first deploy needs no other lock (#1568)", () => {
       const r = run(["billing", "staging"], { ...PRICES, ...IDS });
       expectCode(r, 0);
+    });
+  });
+
+  describe("mcp-gateway (#867)", () => {
+    const GW_ENV = {
+      GATEWAY_DB_ID: "8e8e8e8e-8e8e-4e8e-8e8e-8e8e8e8e8e8e",
+      PLATFORM_DB_ID: "6ca9103e-507e-4541-b3bb-2485e699512b",
+      WELCOME_FROM: "welcome@mail.open-artifacts-staging.app",
+      SHARED_RUNTIME_STAGE: "1",
+    };
+
+    it("fills GATEWAY_DB_ID, PLATFORM_DB_ID and WELCOME_FROM, validates migration lock, and keeps MEMBER_HASH + SHARED_APP", () => {
+      const r = run(["mcp-gateway", "staging"], GW_ENV);
+      expectCode(r, 0);
+      const snap = readFileSync(r.snap, "utf8");
+      const parsed = JSON.parse(stripJsonc(snap));
+      expect(parsed.env.staging.vars.WELCOME_FROM).toBe(GW_ENV.WELCOME_FROM);
+      expect(parsed.env.staging.d1_databases).toEqual([
+        {
+          binding: "GATEWAY_DB",
+          database_name: "oa-s-mcp-gateway",
+          database_id: GW_ENV.GATEWAY_DB_ID,
+        },
+        {
+          binding: "PLATFORM_DB",
+          database_name: "oa-s-platform",
+          database_id: GW_ENV.PLATFORM_DB_ID,
+        },
+      ]);
+      expect(parsed.env.staging.services).toContainEqual({
+        binding: "MEMBER_HASH",
+        service: "oa-s-provisioner",
+        entrypoint: "GatewayMemberHash",
+      });
+      expect(parsed.env.staging.services).toContainEqual({
+        binding: "SHARED_APP",
+        service: "oa-s-shared-app",
+        entrypoint: "SharedGateway",
+      });
+      expect(snap).not.toContain("_STAGING}}");
+    });
+
+    it("refuses missing/malformed GATEWAY_DB_ID, PLATFORM_DB_ID, WELCOME_FROM or unfrozen migration lock", () => {
+      const unfrozen = join(makeTemp("oa-gw-lock-"), "lock.json");
+      writeFileSync(unfrozen, JSON.stringify({ frozen: false, pins: {} }));
+      for (const [why, over] of [
+        ["missing gateway db", { GATEWAY_DB_ID: "" }],
+        ["bad gateway db", { GATEWAY_DB_ID: "not-a-uuid" }],
+        ["missing platform db", { PLATFORM_DB_ID: "" }],
+        ["bad welcome_from", { WELCOME_FROM: "bad" }],
+        ["unfrozen lock", { MIGRATION_LOCK: unfrozen }],
+      ] as [string, Record<string, string>][]) {
+        const r = run(["mcp-gateway", "staging"], { ...GW_ENV, ...over });
+        expectCode(r, 1, why);
+        expect(r.log, why).toEqual([]);
+      }
+    });
+
+    it("refuses prod deploy, upload and promote while PROD_MCP_GATEWAY_DEPLOY is not on; allows prod when on and keeps rollback available", () => {
+      const PROD_GW_ENV = {
+        ...GW_ENV,
+        WELCOME_FROM: "welcome@mail.open-artifacts.app",
+      };
+      const VID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      for (const mode of ["", "upload", "promote"] as const) {
+        for (const extra of [
+          {},
+          { PROD_MCP_GATEWAY_DEPLOY: "off" },
+          { PROD_MCP_GATEWAY_DEPLOY: "" },
+        ] as Record<string, string>[]) {
+          const r = run(["mcp-gateway", "prod"], {
+            ...PROD_GW_ENV,
+            ...(mode ? { WRANGLER_MODE: mode } : {}),
+            DEPLOY_TAG: "v1.2.3",
+            RELEASE_NONCE: "nonce-1",
+            VERSION_OUT: "/tmp/unused",
+            VERSION_ID: VID,
+            ...extra,
+          });
+          expectCode(
+            r,
+            1,
+            `mode=${mode || "deploy"} switch=${extra.PROD_MCP_GATEWAY_DEPLOY ?? "unset"}`,
+          );
+          expect(r.err).toContain("mcp_gateway_deploy is off");
+          expect(r.log).toEqual([]);
+        }
+      }
+
+      const ok = run(["mcp-gateway", "prod"], {
+        ...PROD_GW_ENV,
+        PROD_MCP_GATEWAY_DEPLOY: "on",
+      });
+      expectCode(ok, 0);
+
+      const rb = run(["mcp-gateway", "prod"], {
+        WRANGLER_MODE: "rollback",
+        VERSION_ID: VID,
+        DEPLOY_TAG: "v1.2.3",
+        PROD_MCP_GATEWAY_DEPLOY: "off",
+      });
+      expectCode(rb, 0, "rollback must remain allowed when switch is off");
+      expect(
+        rb.log.some((l) => l.includes(`versions deploy ${VID}@100%`)),
+      ).toBe(true);
     });
   });
 });

@@ -167,6 +167,32 @@ describe("promote-worker.sh", () => {
     expect(t.code).not.toBe(0);
     expect(t.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
   });
+
+  it("refuses prod mcp-gateway promote while PROD_MCP_GATEWAY_DEPLOY is not on, and allows it when on", () => {
+    for (const extra of [
+      {},
+      { PROD_MCP_GATEWAY_DEPLOY: "off" },
+      { PROD_MCP_GATEWAY_DEPLOY: "" },
+    ] as Record<string, string>[]) {
+      const s = setup([OLDDEP], { [OLD]: "v1.2.2", [NEW]: TAG });
+      s.after([OLDDEP, { at: "2026-03-01T00:00:00Z", versions: [[NEW, 100]] }]);
+      const r = s.run(PROMOTE, ["prod", "mcp-gateway", NEW], extra);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("mcp_gateway_deploy is off");
+      expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+    }
+
+    const okSetup = setup([OLDDEP], { [OLD]: "v1.2.2", [NEW]: TAG });
+    okSetup.after([
+      OLDDEP,
+      { at: "2026-03-01T00:00:00Z", versions: [[NEW, 100]] },
+    ]);
+    const ok = okSetup.run(PROMOTE, ["prod", "mcp-gateway", NEW], {
+      PROD_MCP_GATEWAY_DEPLOY: "on",
+    });
+    expect(ok.code, ok.all).toBe(0);
+    expect(ok.out).toContain(`oa-p-mcp-gateway is on ${NEW}`);
+  });
 });
 
 describe("rollback-worker.sh", () => {
@@ -435,6 +461,24 @@ describe("rollback-worker.sh", () => {
       const r = s.run(ROLLBACK, ["staging", "dispatch", OLD, "v1.2.2"]);
       expect(r.code).not.toBe(0);
       expect(r.out).not.toContain("ROLLED_BACK_TO");
+    });
+
+    it("allows prod mcp-gateway rollback even when PROD_MCP_GATEWAY_DEPLOY is off", () => {
+      const s = setup(DEPS, TAGS);
+      s.after([
+        ...DEPS,
+        { at: "2026-04-01T00:00:00Z", versions: [[OLD, 100]] },
+      ]);
+      const r = s.run(ROLLBACK, ["prod", "mcp-gateway", OLD, "v1.2.2"], {
+        PROD_MCP_GATEWAY_DEPLOY: "off",
+      });
+      expect(r.code, r.all).toBe(0);
+      expect(r.log).toContain(
+        `wrapper mcp-gateway prod mode=rollback version=${OLD} tag=${TAG}`,
+      );
+      expect(r.out.trim().split("\n").at(-1)).toBe(
+        `ROLLED_BACK_TO v1.2.2 ${OLD}`,
+      );
     });
   });
 });

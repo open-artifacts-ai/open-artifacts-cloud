@@ -1581,3 +1581,186 @@ describe("the canary smoke's secrets (#1343)", () => {
     expect(deployIdx).toBeGreaterThan(lastPut);
   });
 });
+
+describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
+  const DEPS = (p: "s" | "p") => [
+    `oa-${p}-provisioner`,
+    `oa-${p}-provisioning`,
+    `oa-${p}-auth-broker`,
+    `oa-${p}-directory-broker`,
+    `oa-${p}-billing`,
+    `oa-${p}-shared-app`,
+  ];
+
+  it("staging bootstrap: runs migrations, deploys, generates GATEWAY_TOKEN_KEY + GATEWAY_BROKER_KEY + install:i0000gateway, and verifies bindings + observability=false + exact secrets", () => {
+    const s = setup({ exists: DEPS("s"), node: "billing" });
+    const r = s.run(
+      "mcp-gateway",
+      { SHARED_RUNTIME_STAGE: "1", DEPLOY_TAG: "v0.621.0" },
+      "staging",
+    );
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(puts(r.log)).toEqual(["GATEWAY_TOKEN_KEY", "GATEWAY_BROKER_KEY"]);
+    const regWrite = r.writes.find((w) =>
+      w.includes("/values/install:i0000gateway "),
+    );
+    expect(regWrite).toBeDefined();
+    expect(regWrite).toContain('"installId":"i0000gateway"');
+    expect(regWrite).toContain(
+      '"origin":"https://mcp.open-artifacts-staging.app"',
+    );
+    expect(regWrite).toContain('"domains":[]');
+    expect(r.out).toContain("staging mcp-gateway: deployed and verified");
+    clean(r);
+  });
+
+  it("refuses prod deploy while PROD_MCP_GATEWAY_DEPLOY is not on, and allows prod when on", () => {
+    for (const extra of [
+      {},
+      { PROD_MCP_GATEWAY_DEPLOY: "off" },
+      { PROD_MCP_GATEWAY_DEPLOY: "" },
+    ] as Record<string, string>[]) {
+      const r = setup({ exists: DEPS("p"), node: "billing" }).run(
+        "mcp-gateway",
+        { SHARED_RUNTIME_STAGE: "1", ...extra },
+        "prod",
+      );
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("mcp_gateway_deploy is off");
+      expect(noDeploy(r.log)).toEqual([]);
+    }
+
+    const ok = setup({ exists: DEPS("p"), node: "billing" }).run(
+      "mcp-gateway",
+      { SHARED_RUNTIME_STAGE: "1", PROD_MCP_GATEWAY_DEPLOY: "on" },
+      "prod",
+    );
+    expect(ok.err).toBe("");
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain("prod mcp-gateway: deployed and verified");
+  });
+
+  it("refuses extra secrets such as MEMBER_HASH_KEY or missing required Workers", () => {
+    const extraSecret = setup({
+      exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+      secrets: {
+        "oa-s-mcp-gateway": [
+          "GATEWAY_TOKEN_KEY",
+          "GATEWAY_BROKER_KEY",
+          "MEMBER_HASH_KEY",
+        ],
+      },
+      node: "billing",
+    }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+    expect(extraSecret.code).toBe(1);
+    expect(extraSecret.err).toContain("MEMBER_HASH_KEY");
+
+    const missingDep = setup({
+      exists: DEPS("s").filter((w) => w !== "oa-s-shared-app"),
+      node: "billing",
+    }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+    expect(missingDep.code).toBe(1);
+    expect(missingDep.err).toContain("oa-s-shared-app does not exist");
+  });
+
+  it("verifies type, target service, entrypoint (including default) and environment across all 7 gateway services", () => {
+    const SERVICES = [
+      {
+        name: "SHARED_APP",
+        service: "oa-s-shared-app",
+        entrypoint: "SharedGateway",
+      },
+      {
+        name: "TENANT_CONFIG",
+        service: "oa-s-provisioner",
+        entrypoint: "TenantConfigService",
+      },
+      {
+        name: "MEMBER_HASH",
+        service: "oa-s-provisioner",
+        entrypoint: "GatewayMemberHash",
+      },
+      {
+        name: "MEMBERS",
+        service: "oa-s-provisioning",
+        entrypoint: "MemberLookup",
+      },
+      {
+        name: "AUTH_BROKER",
+        service: "oa-s-auth-broker",
+        entrypoint: null,
+      },
+      {
+        name: "DIRECTORY_BROKER",
+        service: "oa-s-directory-broker",
+        entrypoint: null,
+      },
+      {
+        name: "BILLING",
+        service: "oa-s-billing",
+        entrypoint: null,
+      },
+    ] as const;
+
+    const runWithBindings = (
+      mutate: (bindings: Record<string, unknown>[]) => void,
+    ) => {
+      const parsed = JSON.parse(NEXT["oa-s-mcp-gateway"] as string) as {
+        result: { bindings: Record<string, unknown>[] };
+      };
+      mutate(parsed.result.bindings);
+      return setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": ["GATEWAY_TOKEN_KEY", "GATEWAY_BROKER_KEY"],
+        },
+        next: { "oa-s-mcp-gateway": JSON.stringify(parsed) },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+    };
+
+    // Cloudflare's default "production" environment is accepted on all 7 services.
+    const withDefaultEnv = runWithBindings((bindings) => {
+      for (const svc of SERVICES) {
+        const b = bindings.find((x) => x.name === svc.name);
+        expect(b, svc.name).toBeDefined();
+        if (b) b.environment = "production";
+      }
+    });
+    expect(withDefaultEnv.code, withDefaultEnv.err).toBe(0);
+
+    // Every service rejects wrong environment, wrong service, wrong/unexpected entrypoint, and wrong type.
+    for (const svc of SERVICES) {
+      const badCases: [string, Record<string, unknown>][] = [
+        ["wrong environment", { environment: "wrong" }],
+        ["empty environment", { environment: "" }],
+        ["wrong service", { service: "oa-p-wrong" }],
+        [
+          "wrong entrypoint",
+          svc.entrypoint === null
+            ? { entrypoint: "UnexpectedRpc" }
+            : { entrypoint: "WrongEntrypoint" },
+        ],
+        ...(svc.entrypoint !== null
+          ? ([["missing entrypoint", { entrypoint: null }]] as [
+              string,
+              Record<string, unknown>,
+            ][])
+          : []),
+        ["wrong type", { type: "kv_namespace" }],
+      ];
+      for (const [why, patch] of badCases) {
+        const r = runWithBindings((bindings) => {
+          const idx = bindings.findIndex((x) => x.name === svc.name);
+          expect(idx, `${svc.name} (${why})`).toBeGreaterThanOrEqual(0);
+          bindings[idx] = { ...bindings[idx], ...patch };
+        });
+        expect(r.code, `${svc.name} (${why})`).toBe(1);
+        expect(r.err, `${svc.name} (${why})`).toContain(
+          `wrong staging ${svc.name} binding`,
+        );
+      }
+    }
+  });
+});

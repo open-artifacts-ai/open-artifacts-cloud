@@ -8,6 +8,8 @@
 #   BILLING_DB_ID          D1 oa-<p>-billing (its uuid), only when TARGETS names
 #                          billing (the database must exist; Platform creates
 #                          it on prod, empty)
+#   GATEWAY_DB_ID          D1 oa-<p>-mcp-gateway (its uuid), only when TARGETS
+#                          names mcp-gateway (the database must exist)
 #   EMAIL_ZONE_TAGS        the id of the sending zone $EMAIL_ZONE, on this account
 #   SECRETS_STORE_ID       the account's Secrets Store default_secrets_store
 #                          (the provisioner's PROVISION_TOKEN, design v7 2.5),
@@ -41,6 +43,8 @@ ACCT="/accounts/$CLOUDFLARE_ACCOUNT_ID"
 
 want_billing=""
 case ",${TARGETS:-}," in *,billing,*) want_billing=1 ;; esac
+want_gateway=""
+case ",${TARGETS:-}," in *,mcp-gateway,*) want_gateway=1 ;; esac
 
 db="oa-$P-platform"
 kvs=("oa-$P-hosts" "oa-$P-broker-registry" "oa-$P-directory-registry")
@@ -70,6 +74,10 @@ if [ -n "$want_billing" ]; then
   BILLING_DB_ID="$(one "$d1" name "oa-$P-billing" uuid "D1 database")" || exit 1
   [[ "$BILLING_DB_ID" =~ $uuid ]] || { echo "D1 database oa-$P-billing: its uuid is not a uuid" >&2; exit 1; }
 fi
+if [ -n "$want_gateway" ]; then
+  GATEWAY_DB_ID="$(one "$d1" name "oa-$P-mcp-gateway" uuid "D1 database")" || exit 1
+  [[ "$GATEWAY_DB_ID" =~ $uuid ]] || { echo "D1 database oa-$P-mcp-gateway: its uuid is not a uuid" >&2; exit 1; }
+fi
 EMAIL_ZONE_TAGS="$(one "$zones" name "$EMAIL_ZONE" id "zone")" || exit 1
 [[ "$EMAIL_ZONE_TAGS" =~ $hex32 ]] || { echo "zone $EMAIL_ZONE: its id is not 32 hex" >&2; exit 1; }
 if [ -n "$want_store" ]; then
@@ -86,9 +94,11 @@ fi
   echo "EMAIL_ZONE_TAGS=$EMAIL_ZONE_TAGS"
   [ -z "$want_store" ] || echo "SECRETS_STORE_ID=$SECRETS_STORE_ID"
   [ -z "$want_billing" ] || echo "BILLING_DB_ID=$BILLING_DB_ID"
+  [ -z "$want_gateway" ] || echo "GATEWAY_DB_ID=$GATEWAY_DB_ID"
 } >> "$GITHUB_ENV"
 echo "$db: $PLATFORM_DB_ID"
 for i in 0 1 2; do echo "${kvs[$i]}: ${ids[$i]}"; done
 echo "$EMAIL_ZONE: $EMAIL_ZONE_TAGS"
 [ -z "$want_billing" ] || echo "oa-$P-billing: $BILLING_DB_ID"
+[ -z "$want_gateway" ] || echo "oa-$P-mcp-gateway: $GATEWAY_DB_ID"
 [ -z "$want_store" ] || echo "$store: $SECRETS_STORE_ID"

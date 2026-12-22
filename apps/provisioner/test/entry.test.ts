@@ -25,8 +25,9 @@ import {
 const JOB = "01JBQ4ZKXW5V9R3M2N8P6T7Y0A";
 
 describe("entrypoint", () => {
-  it("exports the default handler, both Workflows, ProvisionerRpc and JobWait plus the isolated sharing evidence binding", () => {
+  it("exports the default handler, both Workflows, ProvisionerRpc and JobWait plus the isolated hash bindings", () => {
     expect(Object.keys(entry).sort()).toEqual([
+      "GatewayMemberHash",
       "JobWait",
       "ManageInstall",
       "ProvisionInstall",
@@ -60,10 +61,13 @@ describe("entrypoint", () => {
       ]);
   });
 
-  it("shares only the bounded hash operation", () => {
+  it("shares only the bounded hash operations", () => {
     expect(Object.getOwnPropertyNames(entry.SharingEvidence.prototype)).toEqual(
       ["constructor", "hashes"],
     );
+    expect(
+      Object.getOwnPropertyNames(entry.GatewayMemberHash.prototype),
+    ).toEqual(["constructor", "hashEmail"]);
   });
 
   it("the default handler has a queue consumer and no fetch handler", () => {

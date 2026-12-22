@@ -16,6 +16,11 @@ export interface MemberLookupRpc {
   lookup(h1: string): Promise<MemberHit[]>;
 }
 
+/** The RPC surface of provisioner's GatewayMemberHash entrypoint. */
+export interface MemberHashRpc {
+  hashEmail(address: string): Promise<string | null>;
+}
+
 export interface Env extends SharedBindings<Fetcher> {
   OA_ENV: OaEnv;
   /** This gateway's public origin, e.g. https://mcp.open-artifacts.app. */
@@ -44,7 +49,9 @@ export interface Env extends SharedBindings<Fetcher> {
   WELCOME_FROM?: string;
   /** Worker secret: the gateway's Ed25519 PKCS#8 key at the auth broker (principal i0000gateway). */
   GATEWAY_BROKER_KEY?: string;
-  /** Worker secret: the per-env key every install hashes member addresses with. */
+  /** Service binding: provisioner's GatewayMemberHash entrypoint. */
+  MEMBER_HASH?: MemberHashRpc;
+  /** Fallback/test-only key for hashing member addresses when MEMBER_HASH is unbound. */
   MEMBER_HASH_KEY?: string;
   /** Service binding: provisioning's MemberLookup entrypoint. */
   MEMBERS?: MemberLookupRpc;

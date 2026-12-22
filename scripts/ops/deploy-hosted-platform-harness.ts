@@ -32,6 +32,7 @@ export const DIRREG = "55d5f7d77ef240e5a2255fe43f2c5170";
 export const HOSTS = "32737a5cd6224418bf14e15fa2732bab";
 export const DB = "6ca9103e-507e-4541-b3bb-2485e699512b";
 export const BDB = "7d7d7d7d-7d7d-4d7d-8d7d-7d7d7d7d7d7d";
+export const GDB = "8e8e8e8e-8e8e-4e8e-8e8e-8e8e8e8e8e8e";
 // Billing's Stripe secrets, marked so a leak shows; test-mode shapes.
 export const STRIPE_KEY = "rk_test_NEVERAPPEARstripekey0123456789";
 export const STRIPE_WH = "whsec_NEVERAPPEARwebhooksecret0123456789";
@@ -584,6 +585,65 @@ for (const [p, env] of [
     o.result.bindings.push({ type: "secret_text", name: "OPTOUT_ROOT_KEY" });
     return JSON.stringify(o);
   })();
+for (const [p, env] of [
+  ["s", "staging"],
+  ["p", "prod"],
+] as const)
+  NEXT[`oa-${p}-mcp-gateway`] = settingsOff([
+    { type: "d1", name: "GATEWAY_DB", id: GDB },
+    { type: "d1", name: "PLATFORM_DB", id: DB },
+    { type: "dispatch_namespace", name: "DISPATCHER", namespace: `oa-${env}` },
+    { type: "send_email", name: "WELCOME_EMAIL" },
+    {
+      type: "service",
+      name: "SHARED_APP",
+      service: `oa-${p}-shared-app`,
+      entrypoint: "SharedGateway",
+    },
+    {
+      type: "service",
+      name: "TENANT_CONFIG",
+      service: `oa-${p}-provisioner`,
+      entrypoint: "TenantConfigService",
+    },
+    {
+      type: "service",
+      name: "MEMBER_HASH",
+      service: `oa-${p}-provisioner`,
+      entrypoint: "GatewayMemberHash",
+    },
+    { type: "service", name: "AUTH_BROKER", service: `oa-${p}-auth-broker` },
+    {
+      type: "service",
+      name: "DIRECTORY_BROKER",
+      service: `oa-${p}-directory-broker`,
+    },
+    { type: "service", name: "BILLING", service: `oa-${p}-billing` },
+    {
+      type: "service",
+      name: "MEMBERS",
+      service: `oa-${p}-provisioning`,
+      entrypoint: "MemberLookup",
+    },
+    ...committedRateLimits(
+      readFileSync(join(root, "apps/mcp-gateway/wrangler.jsonc"), "utf8"),
+      env,
+    ).map((r) => ({
+      type: "ratelimit",
+      name: r.name,
+      namespace_id: r.namespace_id,
+      simple: { limit: r.limit, period: r.period },
+    })),
+    ...Object.entries(
+      committedVars(
+        readFileSync(join(root, "apps/mcp-gateway/wrangler.jsonc"), "utf8"),
+        env,
+        { WELCOME_FROM: FILLS.WELCOME_FROM },
+      ),
+    ).map(([name, text]) => ({ type: "plain_text", name, text })),
+    { type: "secret_text", name: "GATEWAY_BROKER_KEY" },
+    { type: "secret_text", name: "GATEWAY_TOKEN_KEY" },
+  ]);
 NEXT["oa-p-provisioning"] = settings(provisioningBindings());
 NEXT["oa-s-provisioning"] = settings(provisioningBindings("s", "staging"));
 
@@ -620,6 +680,11 @@ export const ENV = {
   NEW_KV: OAUTH,
   BILLING_DB_ID: BDB,
   MAIN_BILLING_MIGRATION_LOCK: join(root, "apps/billing/migration-lock.json"),
+  GATEWAY_DB_ID: GDB,
+  MAIN_GATEWAY_MIGRATION_LOCK: join(
+    root,
+    "apps/mcp-gateway/migration-lock.json",
+  ),
   STRIPE_SECRET_KEY: STRIPE_KEY,
   STRIPE_WEBHOOK_SECRET: STRIPE_WH,
   ...PRICES,
@@ -684,7 +749,7 @@ export const setup = (
     pins?: { staging?: string | null; prod?: string | null };
     /** Extra state files (name -> content). */
     files?: Record<string, string>;
-    /** Stub node (logs its argv, exits $NODE_EXIT); "billing": only billing-db.ts is stubbed. */
+    /** Stub node (logs its argv, exits $NODE_EXIT); "billing": only billing-db.ts / mcp-gateway-db.ts are stubbed. */
     node?: boolean | "billing";
     // The account's queue listing; null: the listing fails.
     queues?: string | null;
@@ -696,7 +761,7 @@ export const setup = (
     openssl,
     ...(opts.node === "billing"
       ? {
-          node: `case "$*" in *billing-db.ts*) exit "\${NODE_EXIT:-0}" ;; *billing-tier-check.ts*) exit "\${TIER_CHECK_EXIT:-0}" ;; *stripe-price-livemode.ts*) exit "\${PRICE_CHECK_EXIT:-0}" ;; esac\nexec "$REAL_NODE" "$@"`,
+          node: `case "$*" in *billing-db.ts*|*mcp-gateway-db.ts*) exit "\${NODE_EXIT:-0}" ;; *billing-tier-check.ts*) exit "\${TIER_CHECK_EXIT:-0}" ;; *stripe-price-livemode.ts*) exit "\${PRICE_CHECK_EXIT:-0}" ;; esac\nexec "$REAL_NODE" "$@"`,
         }
       : opts.node
         ? { node: `exit "\${NODE_EXIT:-0}"` }

@@ -17,6 +17,10 @@ const sets = {
     join(root, "apps/billing/migrations"),
     join(root, "apps/billing/migration-lock.json"),
   ),
+  gateway_migrations: loadMigrations(
+    join(root, "apps/mcp-gateway/migrations"),
+    join(root, "apps/mcp-gateway/migration-lock.json"),
+  ),
 } as const;
 
 const fake = (table: keyof typeof sets, rows: [string, string][] | null) => {
@@ -46,7 +50,11 @@ const fake = (table: keyof typeof sets, rows: [string, string][] | null) => {
 const applied = (table: keyof typeof sets, n: number): [string, string][] =>
   sets[table].slice(0, n).map((m) => [m.name, m.sha256]);
 
-for (const table of ["platform_migrations", "billing_migrations"] as const) {
+for (const table of [
+  "platform_migrations",
+  "billing_migrations",
+  "gateway_migrations",
+] as const) {
   describe(`preflightTracker (${table})`, () => {
     const migrations = sets[table];
     const go = (f: ReturnType<typeof fake>) =>

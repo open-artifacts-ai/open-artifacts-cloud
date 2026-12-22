@@ -234,6 +234,13 @@ OVERLAY_ONLY=(
   scripts/ops/promote-worker.sh
   scripts/ops/promote-worker.test.ts
   scripts/ops/rollback-worker.sh
+  # MCP gateway D1 migration runner and staging bootstrap (cloud #849 / #867).
+  scripts/ops/mcp-gateway-db.ts
+  scripts/ops/mcp-gateway-db.test.ts
+  scripts/ops/bootstrap-mcp-gateway.sh
+  scripts/ops/bootstrap-mcp-gateway.test.ts
+  .github/workflows/hosted-staging-mcp-gateway-bootstrap.yml
+  scripts/ci/hosted-staging-mcp-gateway-bootstrap-workflow.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

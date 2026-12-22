@@ -586,7 +586,7 @@ export async function preflightTracker({
 }: {
   db: Db;
   migrations: Migration[];
-  table: "platform_migrations" | "billing_migrations";
+  table: "platform_migrations" | "billing_migrations" | "gateway_migrations";
 }): Promise<{ tracked: number; pending: number }> {
   const exists = await db.all(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",

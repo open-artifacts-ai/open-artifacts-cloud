@@ -35,6 +35,12 @@
 #                    fails before anything changes)
 #   dispatch         HOSTS_KV_ID (both brokers must exist; on staging, when the
 #                    tag declares a BILLING binding, oa-<p>-billing too, #1568)
+#   mcp-gateway      GATEWAY_DB_ID PLATFORM_DB_ID BROKER_REGISTRY_ID WELCOME_FROM
+#                    MAIN_GATEWAY_MIGRATION_LOCK (main's
+#                    apps/mcp-gateway/migration-lock.json; migrations,
+#                    scripts/ops/mcp-gateway-db.ts; provisioner, provisioning,
+#                    both brokers, billing and shared-app must exist; prod also
+#                    needs PROD_MCP_GATEWAY_DEPLOY=on)
 #   scheduler        PLATFORM_DB_ID EMAIL_ZONE_TAGS EMAIL_DAILY_LIMIT ALERT_TO ALERT_FROM
 #                    SIGNUP_DAILY_CAP SIGNUPS_ENABLED (both brokers,
 #                    oa-<p>-provisioner and the oa-<p>-signups queue must exist;
@@ -68,11 +74,12 @@
 #                 INVENTORY_KEY, provisioning's bundle, billing's and the
 #                 scheduler's cron triggers, and the Workers Logs setting of
 #                 the provisioner, provisioning and dispatch: an upload can only
-#                 read the live Worker's, so that check moved here). Nothing else.
+#                 read the live Worker's, so that check moved here). Refuses
+#                 VERIFY_ONLY. Nothing else.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
-  echo "usage: $0 staging|prod platform-db|auth-broker|directory-broker|billing|provision-token|provisioner|dispatch|scheduler|inventory|provisioning" >&2
+  echo "usage: $0 staging|prod platform-db|auth-broker|directory-broker|billing|provision-token|provisioner|dispatch|mcp-gateway|scheduler|inventory|provisioning" >&2
   exit 2
 fi
 env="$1"
@@ -94,7 +101,10 @@ VERIFY_ONLY="${VERIFY_ONLY:-}"
 DEPLOY_MODE="${DEPLOY_MODE:-}"
 UPLOAD=""
 case "$DEPLOY_MODE" in
-  "" | post-promote) ;;
+  "") ;;
+  post-promote)
+    [ -z "$VERIFY_ONLY" ] || { echo "DEPLOY_MODE=post-promote and VERIFY_ONLY are exclusive" >&2; exit 2; }
+    ;;
   upload)
     UPLOAD=1
     [ -z "$VERIFY_ONLY" ] || { echo "DEPLOY_MODE=upload and VERIFY_ONLY are exclusive" >&2; exit 2; }
@@ -104,6 +114,13 @@ case "$DEPLOY_MODE" in
     ;;
   *) echo "DEPLOY_MODE must be upload or post-promote" >&2; exit 2 ;;
 esac
+# Production mcp-gateway stays gated behind prod.json's mcp_gateway_deploy
+# switch (exported as PROD_MCP_GATEWAY_DEPLOY=on) before any mode dispatch
+# (deploy, upload, post-promote, verify-only).
+if [ "$target" = mcp-gateway ] && [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+  echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod deploy" >&2
+  exit 1
+fi
 # The release tag every deployed Worker version carries (the wrapper passes it
 # to wrangler as --tag, #1040). In CI a deploy needs it, checked before
 # anything changes; verify_only deploys nothing.
@@ -443,14 +460,14 @@ kv_get() {
     *) echo "read $2 from KV $1 failed (HTTP $code)" >&2; return 1 ;;
   esac
 }
-# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin>:
+# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin> [<app dir>]:
 # Creates or repairs a matched Ed25519 broker key pair (private secret + public
 # KV registry entry). Deletes any stale registry entry first, then puts the
 # private secret BEFORE writing the public entry, so an interrupted repair
 # always leaves the registry entry absent and retry never skips repair with a
 # mismatched pair.
 write_broker_key_pair() {
-  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5"
+  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5" app="${6:-provisioning}"
   local rc=0 key entry
   kv_get "$BROKER_REGISTRY_ID" "$rkey" > /dev/null || rc=$?
   [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
@@ -459,7 +476,7 @@ write_broker_key_pair() {
   fi
   key="$(node --experimental-strip-types --no-warnings "$root/scripts/ops/broker-key.ts")"
   entry="$(jq -c --arg id "$rid" --arg o "$rorig" '{installId: $id, origin: $o, keys: [{kid, x}], domains: []}' <<< "$key")"
-  if ! jq -r '.pkcs8' <<< "$key" | put_secret "$w" provisioning "$skey"; then
+  if ! jq -r '.pkcs8' <<< "$key" | put_secret "$w" "$app" "$skey"; then
     key=""
     echo "$w: $skey was not set; $rkey left absent, rerun to make both" >&2
     exit 1
@@ -569,12 +586,31 @@ member_declared() {
     { echo "can't read $1's committed vars" >&2; exit 1; }
   [ "$(jq -r '.MEMBER_INDEX // ""' <<< "$v")" = 1 ]
 }
+# service_bound <settings json> <binding> <service> [entrypoint]: verifies that
+# <binding> is a single service binding targeting <service> with the exact
+# <entrypoint> ("" for the default entrypoint) and absent or default
+# "production" environment.
+service_bound() {
+  local ok got
+  ok="$(jq -r --arg name "$2" --arg svc "$3" --arg ep "${4:-}" '
+    [.result.bindings[] | select(.name == $name)]
+    | length == 1
+      and .[0].type == "service"
+      and .[0].service == $svc
+      and ((.[0].entrypoint == null) or (.[0].entrypoint | type == "string"))
+      and ((.[0].entrypoint // "") == $ep)
+      and (.[0].environment == null or .[0].environment == "production")
+  ' <<< "$1")"
+  if [ "$ok" != true ]; then
+    got="$(jq -c --arg name "$2" '[.result.bindings[] | select(.name == $name)]' <<< "$1")"
+    echo "wrong $env $2 binding: got $got, want service $3${4:+ $4} (environment absent or production)" >&2
+    exit 1
+  fi
+}
 # A private service must retain its exact named entrypoint on read-back.
 shared_service() {
   [ -n "$SHARED" ] || return 0
-  local actual
-  actual="$(jq -r --arg name "$2" '[.result.bindings[] | select(.name==$name) | [.type,.service,.entrypoint] | join(" ")] | join(",")' <<< "$1")"
-  [ "$actual" = "service oa-$P-$3 $4" ] || { echo "wrong $env $2 binding" >&2; exit 1; }
+  service_bound "$1" "$2" "oa-$P-$3" "$4"
 }
 # redline_bound <settings json> <app>: the live bindings to the red-line
 # fixtures' isolated Worker are exactly the tag's (none on prod). Leaves their
@@ -841,6 +877,30 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       # Workers Logs: the committed setting must be the live one (upload can't read it).
       S="$(cf_get "/workers/scripts/oa-$P-$target/settings" | must "read oa-$P-$target settings")" || exit 1
       observability_is "$S" "$target"
+      ;;
+    mcp-gateway)
+      W="oa-$P-mcp-gateway"
+      broker_key_put=""
+      if [ -n "${VERSIONS_DIR:-}" ]; then
+        pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.pending"
+        if [ -f "$pending" ]; then
+          need BROKER_REGISTRY_ID
+          write_broker_key_pair "$W" "install:i0000gateway" GATEWAY_BROKER_KEY i0000gateway "https://mcp.$ZONE" mcp-gateway
+          broker_key_put=1
+          rc=0
+          entry="$(kv_get "$BROKER_REGISTRY_ID" "install:i0000gateway")" || rc=$?
+          [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "install:i0000gateway is not in oa-$P-broker-registry" >&2; exit 1; }
+          ok="$(jq -r --arg o "https://mcp.$ZONE" '.installId == "i0000gateway" and .origin == $o and .domains == [] and (.keys | length) >= 1
+            and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+          [ "$ok" = true ] || { echo "install:i0000gateway in oa-$P-broker-registry is not the gateway entry" >&2; exit 1; }
+          command rm -f "$pending"
+        fi
+      fi
+      if [ -n "$broker_key_put" ]; then
+        GATEWAY_DB_ID="${GATEWAY_DB_ID:-}" PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy mcp-gateway
+      fi
+      S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
+      observability_is "$S" mcp-gateway
       ;;
     billing | scheduler)
       want_crons="17 3 * * *"
@@ -1749,6 +1809,84 @@ case "$target" in
     [ -z "$RETIRED_OK" ] || names="$(grep -vx INVENTORY_KEY <<< "$names" || true)"
     names="$(tr '\n' ' ' <<< "$names")"
     [ -z "${names// /}" ] || { echo "oa-$P-inventory has secrets '$names'; want none" >&2; exit 1; }
+    ;;
+  mcp-gateway)
+    need GATEWAY_DB_ID; need PLATFORM_DB_ID; need BROKER_REGISTRY_ID; need WELCOME_FROM; need MAIN_GATEWAY_MIGRATION_LOCK
+    dispatcher_pre mcp-gateway
+    need_workers oa-$P-provisioner oa-$P-provisioning oa-$P-auth-broker oa-$P-directory-broker oa-$P-billing oa-$P-shared-app
+    # The schema first: the gateway never runs on a stale one. mcp-gateway-db.ts
+    # applies each pinned file once (a frozen lock, main's pins kept) and reads
+    # it back; VERIFY_ONLY passes through and fails while one is pending.
+    GATEWAY_DB_ID="$GATEWAY_DB_ID" MAIN_GATEWAY_MIGRATION_LOCK="$MAIN_GATEWAY_MIGRATION_LOCK" \
+      node --experimental-strip-types --no-warnings "$root/scripts/ops/mcp-gateway-db.ts" "$env"
+    gateway_deploy() {
+      GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" WELCOME_FROM="$WELCOME_FROM" \
+        deploy mcp-gateway
+    }
+    W="oa-$P-mcp-gateway"
+    # First-time bootstrap only: create the Worker before secret puts; when it
+    # already exists, put secrets first and deploy once with the release tag (#644).
+    if [ -z "$VERIFY_ONLY" ] && ! worker_exists "$W"; then
+      gateway_deploy
+    fi
+    have="$(secret_names "$W")"
+    # AES-256-GCM token sealing key: generated once when truly absent, never
+    # overwritten, never printed.
+    if ! grep -qx GATEWAY_TOKEN_KEY <<< "$have" && secret_absent "$W" GATEWAY_TOKEN_KEY; then
+      openssl rand -base64 32 | put_secret "$W" mcp-gateway GATEWAY_TOKEN_KEY
+    fi
+    # The gateway's Ed25519 broker key pair (principal i0000gateway,
+    # https://mcp.<zone>). Deferred to post-promote in DEPLOY_MODE=upload so
+    # prepare never mutates live broker-registry KV.
+    GKEY="install:i0000gateway"
+    GATEWAY_REGISTRY_STAGED=""
+    rc=0
+    kv_get "$BROKER_REGISTRY_ID" "$GKEY" > /dev/null || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
+    if [ -z "$VERIFY_ONLY" ] && { [ "$rc" -eq 3 ] || { ! grep -qx GATEWAY_BROKER_KEY <<< "$have" && secret_absent "$W" GATEWAY_BROKER_KEY; }; }; then
+      if [ -n "$UPLOAD" ]; then
+        : > "$VERSIONS_DIR/mcp-gateway.broker-key.gateway.pending"
+        GATEWAY_REGISTRY_STAGED=1
+        echo "$W: broker key pair ($GKEY / GATEWAY_BROKER_KEY) deferred to post-promote"
+      else
+        write_broker_key_pair "$W" "$GKEY" GATEWAY_BROKER_KEY i0000gateway "https://mcp.$ZONE" mcp-gateway
+      fi
+    fi
+    gateway_deploy
+    S="$(settings "$W")"
+    expect "$S" '.result.bindings[] | select(.name == "GATEWAY_DB") | .id' "$GATEWAY_DB_ID" "GATEWAY_DB"
+    expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
+    dispatcher_bound "$S"
+    expect "$S" '.result.bindings[] | select(.name == "WELCOME_EMAIL") | .type' send_email "WELCOME_EMAIL"
+    shared_service "$S" SHARED_APP shared-app SharedGateway
+    service_bound "$S" TENANT_CONFIG "oa-$P-provisioner" TenantConfigService
+    service_bound "$S" MEMBER_HASH "oa-$P-provisioner" GatewayMemberHash
+    service_bound "$S" AUTH_BROKER "oa-$P-auth-broker"
+    service_bound "$S" DIRECTORY_BROKER "oa-$P-directory-broker"
+    service_bound "$S" BILLING "oa-$P-billing"
+    service_bound "$S" MEMBERS "oa-$P-provisioning" MemberLookup
+    want="$(committed mcp-gateway ratelimits | jq -c .)" || want=""
+    [ -n "$want" ] || { echo "can't read mcp-gateway's committed rate limits" >&2; exit 1; }
+    got="$(jq -c '[.result.bindings[] | select(.type == "ratelimit") | {name, namespace_id: (.namespace_id | tostring), limit: .simple.limit, period: .simple.period}] | sort_by(.name)' <<< "$S")"
+    [ "$got" = "$want" ] || { echo "rate limits: got $got, want $want" >&2; exit 1; }
+    names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
+    vars_are "$S" mcp-gateway
+    observability_is "$S" mcp-gateway
+    names="$(secret_names "$W" | sort | tr '\n' ' ')"
+    want_names="GATEWAY_BROKER_KEY GATEWAY_TOKEN_KEY "
+    if [ -n "$GATEWAY_REGISTRY_STAGED" ]; then
+      names="${names/GATEWAY_BROKER_KEY /}"
+      want_names="${want_names/GATEWAY_BROKER_KEY /}"
+    fi
+    [ "$names" = "$want_names" ] || { echo "$W secrets are '$names'; want '${want_names% }'" >&2; exit 1; }
+    if [ -z "$GATEWAY_REGISTRY_STAGED" ]; then
+      rc=0
+      entry="$(kv_get "$BROKER_REGISTRY_ID" "$GKEY")" || rc=$?
+      [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "$GKEY is not in oa-$P-broker-registry" >&2; exit 1; }
+      ok="$(jq -r --arg o "https://mcp.$ZONE" '.installId == "i0000gateway" and .origin == $o and .domains == [] and (.keys | length) >= 1
+        and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+      [ "$ok" = true ] || { echo "$GKEY in oa-$P-broker-registry is not the gateway entry" >&2; exit 1; }
+    fi
     ;;
   *)
     echo "unknown target: $target" >&2

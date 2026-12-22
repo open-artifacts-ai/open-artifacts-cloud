@@ -117,7 +117,7 @@ DRILL=""
 INORDER=""
 if [ -n "${DRILL_FAULT:-}" ]; then
   [ "$ENV_NAME" = staging ] || { echo "DRILL_FAULT is set and the env is $ENV_NAME; a drill runs on staging only; refusing" >&2; exit 2; }
-  [[ "$DRILL_FAULT" =~ ^(start|upload:last|promote:[1-8]|deploy:[1-8])$ ]] || { echo "DRILL_FAULT must be start, upload:last or promote:N (deploy:N is an alias of it); refusing" >&2; exit 2; }
+  [[ "$DRILL_FAULT" =~ ^(start|upload:last|promote:[1-9]|deploy:[1-9])$ ]] || { echo "DRILL_FAULT must be start, upload:last or promote:N (deploy:N is an alias of it); refusing" >&2; exit 2; }
   # deploy:N is the old name of promote:N.
   DRILL_FAULT_NAMED="$DRILL_FAULT"
   DRILL_FAULT="${DRILL_FAULT/#deploy:/promote:}"
@@ -132,10 +132,10 @@ if [ -n "${DRILL_FAULT:-}" ]; then
   esac
   # promote:N counts the Workers in this target list; the last is the
   # scheduler. An N past it would never fire, so it is refused.
-  if [[ "$DRILL_FAULT" =~ ^promote:([1-8])$ ]]; then
+  if [[ "$DRILL_FAULT" =~ ^promote:([1-9])$ ]]; then
     want="${BASH_REMATCH[1]}"
     n_workers=0
-    all_workers=" auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler "
+    all_workers=" auth-broker directory-broker billing provisioner provisioning dispatch mcp-gateway inventory scheduler "
     IFS=, read -ra _t <<< "${TARGETS:-}"
     for _x in ${_t[@]+"${_t[@]}"}; do
       case "$all_workers" in *" $_x "*) n_workers=$((n_workers + 1)) ;; esac
@@ -156,7 +156,7 @@ path() {
   fi
 }
 # The Workers the drill counts (deploy-waves.sh's targets that deploy a Worker).
-WORKERS=" auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler "
+WORKERS=" auth-broker directory-broker billing provisioner provisioning dispatch mcp-gateway inventory scheduler "
 is_worker() { case "$WORKERS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 # live_of <target>: "; live vX.Y.Z" or "; live unreadable" for a Worker, else
 # nothing. Read-only, and never fails.
@@ -174,9 +174,13 @@ NODE_TS=(node --experimental-strip-types --no-warnings)
 
 FULL="platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler"
 FULL_BILLING="platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler"
+FULL_GATEWAY="platform-db,auth-broker,directory-broker,provision-token,provisioner,provisioning,dispatch,inventory,mcp-gateway,zones,scheduler"
+FULL_BILLING_GATEWAY="platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,mcp-gateway,zones,scheduler"
 TARGETS="${TARGETS:-}"
 BILLING=""
 case ",$TARGETS," in *,billing,*) BILLING=1 ;; esac
+MCP_GATEWAY=""
+case ",$TARGETS," in *,mcp-gateway,*) MCP_GATEWAY=1 ;; esac
 
 # One more place to say what ran: the per-target results.
 declare -A RES=()
@@ -308,8 +312,8 @@ check_inputs() {
   for n in TARGETS DEPLOY_TAG CLOUDFLARE_API_TOKEN OA_OWNER_EMAIL; do
     [ -n "${!n:-}" ] || { echo "$n is not set" >&2; bad=1; }
   done
-  [ -z "$TARGETS" ] || [ "$TARGETS" = "$FULL" ] || [ "$TARGETS" = "$FULL_BILLING" ] ||
-    { echo "TARGETS must be the whole release, in order (with or without billing)" >&2; bad=1; }
+  [ -z "$TARGETS" ] || [ "$TARGETS" = "$FULL" ] || [ "$TARGETS" = "$FULL_BILLING" ] || [ "$TARGETS" = "$FULL_GATEWAY" ] || [ "$TARGETS" = "$FULL_BILLING_GATEWAY" ] ||
+    { echo "TARGETS must be the whole release, in order (with or without billing/mcp-gateway)" >&2; bad=1; }
   # Each secret a target unconditionally needs in the Environment: the target
   # refuses without it, so refuse here, before any target runs. The two Google
   # broker secrets are checked in check_broker_secrets once CLOUDFLARE_ACCOUNT_ID
@@ -373,6 +377,7 @@ prepare() {
   export DEPLOY_ENV="$ENV_NAME" DEPLOY_ENVIRONMENT="hosted-$ENV_NAME-deploy" VERIFY_ONLY=""
   export MAIN_MIGRATION_LOCK="$ROOT/apps/platform-db/migration-lock.json"
   export MAIN_BILLING_MIGRATION_LOCK="$ROOT/apps/billing/migration-lock.json"
+  export MAIN_GATEWAY_MIGRATION_LOCK="$ROOT/apps/mcp-gateway/migration-lock.json"
   export BROKER_PIN_FILE="$ROOT/packages/provision/src/wfp.ts"
   export TARGETS DEPLOY_TAG
   # The canary smoke's two secrets reach the scheduler alone.
@@ -385,6 +390,39 @@ prepare() {
   load_env
   bash "$(path scripts/ci/deploy-token-identity.sh)" "$ENV_NAME" "$ROOT/.github/hosted"
   IDENTITY_OK=1
+  # MCP gateway (cloud #849 / #867): never deployed on prod while
+  # mcp_gateway_deploy is off; on staging (or prod with mcp_gateway_deploy on),
+  # auto-include mcp-gateway whenever oa-<p>-mcp-gateway already exists.
+  if [ "$ENV_NAME" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+    if [ -n "$MCP_GATEWAY" ]; then
+      echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing mcp-gateway on prod" >&2
+      exit 1
+    fi
+  elif [ -z "$MCP_GATEWAY" ]; then
+    local gw_body
+    gw_body="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+      curl -sS -K - "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-mcp-gateway/settings")" ||
+      { echo "look up oa-$P-mcp-gateway failed: no answer; refusing" >&2; exit 1; }
+    if [ "$(jq -r '.success' <<< "$gw_body" 2> /dev/null)" = true ]; then
+      MCP_GATEWAY=1
+      TARGETS="${TARGETS/,zones,/,mcp-gateway,zones,}"
+      export TARGETS
+      local next_all=() _a
+      for _a in "${ALL[@]}"; do
+        [ "$_a" != zones ] || next_all+=(mcp-gateway)
+        next_all+=("$_a")
+      done
+      ALL=("${next_all[@]}")
+      RES[mcp-gateway]="not started"
+      [ -z "${DRILL_LAST_WORKER:-}" ] || DRILL_LAST_WORKER=$((DRILL_LAST_WORKER + 1))
+      echo "oa-$P-mcp-gateway exists: including mcp-gateway in $ENV_NAME deploy"
+    elif [ "$(jq -r '.success == false and ([.errors[]?.code] | index(10007) != null)' <<< "$gw_body" 2> /dev/null)" = true ]; then
+      echo "oa-$P-mcp-gateway does not exist yet: left out until bootstrapped"
+    else
+      echo "look up oa-$P-mcp-gateway failed: $(jq -c '.errors' <<< "$gw_body" 2> /dev/null || echo 'unparsable response'); refusing" >&2
+      exit 1
+    fi
+  fi
   bash "$(path scripts/ci/hosted-resource-ids.sh)" "$ENV_NAME"
   load_env
   HOSTED_DIR="$ROOT/.github/hosted" bash "$(path scripts/ci/provapi-token-verify.sh)" "$ENV_NAME" sending
@@ -443,6 +481,9 @@ preflight_checks() {
     if [ "$ENV_NAME" = prod ]; then
       "${NODE_TS[@]}" "$(path scripts/ops/stripe-price-livemode.ts)" prod || rc=1
     fi
+  fi
+  if [ -n "$MCP_GATEWAY" ]; then
+    "${NODE_TS[@]}" "$(path scripts/ops/mcp-gateway-db.ts)" preflight "$ENV_NAME" || rc=1
   fi
   return "$rc"
 }
@@ -687,7 +728,7 @@ final_check() {
     step redline-app bash "$(path scripts/ops/deploy-redline-app.sh)" staging --release
   fi
   # This waits out read lag, so the exact read-back after it can fail at once.
-  PLATFORM_TAGS_BILLING="$BILLING" PLATFORM_TAGS_REDLINE="$redline" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
+  PLATFORM_TAGS_BILLING="$BILLING" PLATFORM_TAGS_MCP_GATEWAY="$MCP_GATEWAY" PLATFORM_TAGS_REDLINE="$redline" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
   [ -z "$redline" ] || bash "$(path apps/provisioner/shared/verify-redline.sh)" --after
   "${NODE_TS[@]}" "$(path scripts/ops/platform-db.ts)" mark-verified "$ENV_NAME" "$DEPLOY_TAG"
   # This commit's scheduler must take the wake; one that does not is a
@@ -702,8 +743,8 @@ final_check() {
 
 # The Workers in promote order: each after what it needs (auth-broker and
 # directory-broker, billing, the inventory, then provisioner, provisioning,
-# dispatch), the scheduler after the zones.
-PROMOTE_ORDER=(auth-broker directory-broker billing inventory provisioner provisioning dispatch)
+# dispatch, mcp-gateway), the scheduler after the zones.
+PROMOTE_ORDER=(auth-broker directory-broker billing inventory provisioner provisioning dispatch mcp-gateway)
 PROMOTED=()
 FAILED_APP=""
 PROMOTE_T0=""
@@ -902,7 +943,7 @@ promote_workers() {
   # every other target, the zones included, has succeeded.
   promote_one scheduler || { recover; return 1; }
   # What an upload could not read: the live bundle, cron triggers and Workers Logs.
-  for w in billing provisioner provisioning dispatch scheduler; do
+  for w in billing provisioner provisioning dispatch mcp-gateway scheduler; do
     in_targets "$w" || continue
     post_promote "$w" || return 1
   done

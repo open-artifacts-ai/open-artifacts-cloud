@@ -10,9 +10,12 @@
 // wired by the gated ops step (Slice 3), never from this file. GATEWAY_ORIGIN
 // is the one place the public host is named, so a rebrand is config + DNS.
 // GATEWAY_TOKEN_KEY (base64 of 32 bytes, AES-256-GCM for custom-domain
-// upstream tokens), GATEWAY_BROKER_KEY (this gateway's Ed25519 key at the auth
-// broker, principal i0000gateway) and MEMBER_HASH_KEY (the per-env key every
-// install hashes member addresses with) are Worker secrets, never vars here.
+// upstream tokens) and GATEWAY_BROKER_KEY (this gateway's Ed25519 key at the
+// auth broker, principal i0000gateway) are Worker secrets, never vars here.
+// Member address hashing goes through the MEMBER_HASH RPC binding on
+// oa-<p>-provisioner (GatewayMemberHash), replacing a static MEMBER_HASH_KEY
+// secret on the gateway so OPTOUT_ROOT_KEY and MEMBER_HASH_KEY never leave
+// the provisioner.
 // Hosted sign-in (Slice 3): the auth broker for Google, MemberLookup on
 // provisioning for the membership index, BILLING and the directory broker only
 // so the BrokerGate and BillingGate exports can hand them to an install, and
@@ -51,6 +54,11 @@
           "binding": "TENANT_CONFIG",
           "service": "oa-s-provisioner",
           "entrypoint": "TenantConfigService"
+        },
+        {
+          "binding": "MEMBER_HASH",
+          "service": "oa-s-provisioner",
+          "entrypoint": "GatewayMemberHash"
         },
         { "binding": "AUTH_BROKER", "service": "oa-s-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-s-directory-broker" },
@@ -129,6 +137,11 @@
           "binding": "TENANT_CONFIG",
           "service": "oa-p-provisioner",
           "entrypoint": "TenantConfigService"
+        },
+        {
+          "binding": "MEMBER_HASH",
+          "service": "oa-p-provisioner",
+          "entrypoint": "GatewayMemberHash"
         },
         { "binding": "AUTH_BROKER", "service": "oa-p-auth-broker" },
         { "binding": "DIRECTORY_BROKER", "service": "oa-p-directory-broker" },
