@@ -4,7 +4,6 @@ import ts from "typescript";
 import { expect, it } from "vitest";
 import {
   isReservedHostedBindingName,
-  RESERVED_HOSTED_BINDING_NAMES,
   VERIFIED_SHARED_DO_BINDINGS,
 } from "../../packages/provision/contract/policy.ts";
 
@@ -171,95 +170,6 @@ it("keeps both shared Workers in sync with the pinned runtime", () => {
   expect(isReservedHostedBindingName("WORKSPACE_DB")).toBe(true);
   for (const [bindingName] of policyBindings) {
     expect(isReservedHostedBindingName(bindingName), bindingName).toBe(false);
-  }
-});
-
-it("matches VERIFIED_SHARED_DO_BINDINGS against shared/redline Wrangler configs, index.mjs, and redline.mjs", () => {
-  const parseJsonc = (file: string) => {
-    const { config, error } = ts.parseConfigFileTextToJson(
-      file,
-      readFileSync(join(shared, file), "utf8"),
-    );
-    if (error) {
-      throw new Error(
-        `Failed to parse ${file}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`,
-      );
-    }
-    return config as {
-      env: Record<
-        string,
-        {
-          durable_objects: { bindings: Binding[] };
-          migrations: {
-            new_sqlite_classes?: string[];
-            new_classes?: string[];
-          }[];
-        }
-      >;
-    };
-  };
-
-  const sharedWrangler = parseJsonc("wrangler.jsonc");
-  const redlineWrangler = parseJsonc("wrangler.redline.jsonc");
-  const indexSrc = readFileSync(join(shared, "index.mjs"), "utf8");
-  const redlineSrc = readFileSync(join(shared, "redline.mjs"), "utf8");
-
-  const configs = [
-    { label: "wrangler.jsonc staging", env: sharedWrangler.env.staging },
-    { label: "wrangler.jsonc prod", env: sharedWrangler.env.prod },
-    {
-      label: "wrangler.redline.jsonc staging",
-      env: redlineWrangler.env.staging,
-    },
-  ];
-
-  expect(VERIFIED_SHARED_DO_BINDINGS.size).toBeGreaterThan(0);
-  expect(VERIFIED_SHARED_DO_BINDINGS.has("WORKSPACE_DB")).toBe(false);
-  expect(RESERVED_HOSTED_BINDING_NAMES.has("WORKSPACE_DB")).toBe(true);
-
-  for (const [bindingName, className] of VERIFIED_SHARED_DO_BINDINGS) {
-    expect(isReservedHostedBindingName(bindingName), bindingName).toBe(false);
-    for (const { label, env } of configs) {
-      expect(
-        env.durable_objects.bindings,
-        `${label} ${bindingName}`,
-      ).toContainEqual({
-        name: bindingName,
-        class_name: className,
-      });
-      const migrated = env.migrations.flatMap((m) => [
-        ...(m.new_sqlite_classes ?? []),
-        ...(m.new_classes ?? []),
-      ]);
-      expect(migrated, `${label} migration ${className}`).toContain(className);
-    }
-    // Tracked export + erase registry in apps/provisioner/shared/index.mjs.
-    expect(indexSrc, `index.mjs namespaces ${bindingName}`).toContain(
-      `"${bindingName}"`,
-    );
-    expect(indexSrc, `index.mjs tracked export ${className}`).toMatch(
-      new RegExp(
-        `export class ${className} extends tracked\\(\\s*runtime\\.${className},\\s*"${bindingName}",?\\s*\\)`,
-      ),
-    );
-    // Re-export in apps/provisioner/shared/redline.mjs.
-    expect(redlineSrc, `redline.mjs re-export ${className}`).toMatch(
-      new RegExp(`\\b${className}\\b`),
-    );
-  }
-
-  // And every non-WORKSPACE_DB DO binding in staging/prod/redline configs is represented.
-  for (const { label, env } of configs) {
-    const tenantPairs = env.durable_objects.bindings
-      .filter((b) => b.name !== "WORKSPACE_DB")
-      .map((b) => [b.name, b.class_name] as const)
-      .sort(([a], [b]) => a.localeCompare(b));
-    expect(
-      [...VERIFIED_SHARED_DO_BINDINGS.entries()].sort(([a], [b]) =>
-        a.localeCompare(b),
-      ),
-      label,
-    ).toEqual(tenantPairs);
   }
 });
 

@@ -395,45 +395,55 @@ describe("contract policy parity with hosted runtime", () => {
     assertBlockedFutureBindings(pinned, baseTemplate);
   });
 
-  it("derives next migration tag cleanly when a pin already ships v8", () => {
+  it("derives next migration tag cleanly when a future pin advances past the current maximum", () => {
     const pinned = pinnedContract().data;
     const baseTemplate = parseTemplate(
       readFileSync(join(ROOT, "apps/server/wrangler.template.jsonc"), "utf8"),
     );
-    const alreadyHasV8 = (
-      (baseTemplate.migrations ?? []) as { tag?: string }[]
-    ).some((m) => m.tag === "v8");
+    const { latestTag: baseLatestTag, nextTag: injectedTag } =
+      deriveMigrationTags(pinned, baseTemplate);
+    const baseMax = Number(baseLatestTag.slice(1));
+    const expectedNextTag = `v${baseMax + 2}`;
 
-    const syntheticContract = alreadyHasV8
-      ? pinned
-      : parseHostedContract(
-          JSON.stringify({
-            ...pinned,
-            durableObjects: {
-              ...pinned.durableObjects,
-              AlreadyShippedV8: { tag: "v8", storage: "sqlite" },
-            },
-          }),
-        );
+    const syntheticContract = parseHostedContract(
+      JSON.stringify({
+        ...pinned,
+        durableObjects: {
+          ...pinned.durableObjects,
+          AlreadyShippedNext: { tag: injectedTag, storage: "sqlite" },
+        },
+      }),
+    );
     const syntheticTemplate = structuredClone(baseTemplate);
-    if (!alreadyHasV8) {
-      syntheticTemplate.migrations = [
-        ...((syntheticTemplate.migrations ?? []) as Record<string, unknown>[]),
-        { tag: "v8", new_sqlite_classes: ["AlreadyShippedV8"] },
-      ];
-    }
+    syntheticTemplate.migrations = [
+      ...((syntheticTemplate.migrations ?? []) as Record<string, unknown>[]),
+      { tag: injectedTag, new_sqlite_classes: ["AlreadyShippedNext"] },
+    ];
 
     const { latestTag, nextTag } = assertBlockedFutureBindings(
       syntheticContract,
       syntheticTemplate,
     );
-    const latestNum = Number(latestTag.slice(1));
-    expect(latestNum).toBeGreaterThanOrEqual(8);
-    expect(nextTag).toBe(`v${latestNum + 1}`);
-    if (!alreadyHasV8) {
-      expect(latestTag).toBe("v8");
-      expect(nextTag).toBe("v9");
-    }
+    expect(latestTag).toBe(injectedTag);
+    expect(nextTag).toBe(expectedNextTag);
+
+    // Gapped progressions (e.g. legal v7 -> v9 skipping v8) must still derive v10.
+    expect(
+      deriveMigrationTags(
+        {
+          durableObjects: {
+            Alpha: { tag: "v7", storage: "sqlite" },
+            Gamma: { tag: "v9", storage: "sqlite" },
+          },
+        },
+        {
+          migrations: [
+            { tag: "v7", new_sqlite_classes: ["Alpha"] },
+            { tag: "v9", new_sqlite_classes: ["Gamma"] },
+          ],
+        },
+      ),
+    ).toEqual({ latestTag: "v9", nextTag: "v10" });
   });
 
   // Cross-package parity of VERIFIED_SHARED_DO_BINDINGS against
