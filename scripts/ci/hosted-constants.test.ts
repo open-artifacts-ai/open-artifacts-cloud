@@ -82,6 +82,7 @@ describe(".github/hosted/<env>.json", () => {
         ...keysFor("prod"),
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
+        "mcp_gateway_deploy",
         "signup_deploy",
       ].sort(),
     );
@@ -301,6 +302,7 @@ describe("hosted-constants.sh", () => {
         "WELCOME_FROM=welcome@mail.open-artifacts.app",
         ...PROD_PRICE_LINES(),
         "PROD_SIGNUP_DEPLOY=on",
+        "PROD_MCP_GATEWAY_DEPLOY=off",
         "ALERT_TO=me@test.invalid",
         "",
       ].join("\n"),
@@ -330,7 +332,7 @@ describe("hosted-constants.sh", () => {
           STRIPE_KEYS.length +
           STRIPE_YEARLY_KEYS.length +
           (env === "staging" ? STRIPE_OFFER_V2_STAGING_KEYS.length : 0) +
-          (env === "prod" ? 1 : 0) +
+          (env === "prod" ? 2 : 0) +
           // staging pins its portal configuration (#2208)
           (env === "staging" ? 1 : 0) +
           1,
@@ -453,6 +455,47 @@ describe("hosted-constants.sh", () => {
     expect(st.err).toContain("staging holds no signup_deploy");
     expect(load(read("staging"), "staging").ghEnv).not.toContain(
       "PROD_SIGNUP_DEPLOY",
+    );
+  });
+
+  it("prod commits mcp_gateway_deploy off; it loads as PROD_MCP_GATEWAY_DEPLOY, exactly on or off, prod only (#867)", () => {
+    expect(read("prod").mcp_gateway_deploy).toBe("off");
+    const off = load(PROD());
+    expect(off.code, off.err).toBe(0);
+    expect(off.ghEnv).toContain("PROD_MCP_GATEWAY_DEPLOY=off\n");
+    const on = load({ ...PROD(), mcp_gateway_deploy: "on" });
+    expect(on.code, on.err).toBe(0);
+    expect(on.ghEnv).toContain("PROD_MCP_GATEWAY_DEPLOY=on\n");
+    for (const v of [
+      "ON",
+      "Off",
+      "true",
+      "1",
+      "yes",
+      " off",
+      "off ",
+      "",
+      null,
+      false,
+      0,
+    ]) {
+      const r = load({ ...PROD(), mcp_gateway_deploy: v });
+      expect(r.code, JSON.stringify(v)).toBe(1);
+      expect(r.err).toContain(
+        'mcp_gateway_deploy must be exactly "on" or "off"',
+      );
+      expect(r.ghEnv).toBe("");
+    }
+    const { mcp_gateway_deploy: _, ...missing } = PROD();
+    expect(load(missing).code).toBe(1);
+    const st = load(
+      { ...read("staging"), mcp_gateway_deploy: "on" },
+      "staging",
+    );
+    expect(st.code).toBe(1);
+    expect(st.err).toContain("staging holds no mcp_gateway_deploy");
+    expect(load(read("staging"), "staging").ghEnv).not.toContain(
+      "PROD_MCP_GATEWAY_DEPLOY",
     );
   });
 

@@ -23,7 +23,7 @@ env="$1"
 app="$2"
 vid="$3"
 case "$app" in
-  auth-broker | directory-broker | provisioner | dispatch | scheduler | inventory | provisioning | billing) ;;
+  auth-broker | directory-broker | provisioner | dispatch | mcp-gateway | scheduler | inventory | provisioning | billing) ;;
   *) echo "app must be a platform Worker" >&2; exit 2 ;;
 esac
 uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'

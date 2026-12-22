@@ -96,6 +96,11 @@ apps=(auth-broker directory-broker provisioner dispatch scheduler inventory prov
 if [ -n "${PLATFORM_TAGS_BILLING:-}" ]; then
   apps+=(billing)
 fi
+# The MCP gateway (cloud #849 / #867): read back too when the run deployed it
+# (deploy-env.sh sets PLATFORM_TAGS_MCP_GATEWAY).
+if [ -n "${PLATFORM_TAGS_MCP_GATEWAY:-}" ]; then
+  apps+=(mcp-gateway)
+fi
 # Neither a standalone read nor a stale rollout flag can omit the App.
 apps+=(shared-app)
 # The red-line fixtures' isolated Worker, staging only: read back when the run

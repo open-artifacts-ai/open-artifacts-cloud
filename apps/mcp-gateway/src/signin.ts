@@ -122,12 +122,12 @@ export function offered(env: Env): { google: boolean; email: boolean } {
   };
 }
 
-/** Hosted sign-in is on: the index, the address hash key and at least one method. */
+/** Hosted sign-in is on: the index, the address hasher and at least one method. */
 export function hostedEnabled(env: Env): boolean {
   const o = offered(env);
   return (
     !!env.MEMBERS &&
-    !!env.MEMBER_HASH_KEY &&
+    !!(env.MEMBER_HASH || env.MEMBER_HASH_KEY) &&
     !!env.GATEWAY_TOKEN_KEY &&
     (o.google || o.email)
   );
@@ -900,8 +900,14 @@ async function lookupWorkspaces(
   method: "google" | "email",
 ): Promise<WorkspaceInput[] | null> {
   try {
+    const hash = env.MEMBER_HASH
+      ? await env.MEMBER_HASH.hashEmail(email)
+      : env.MEMBER_HASH_KEY
+        ? await memberHash1(env.MEMBER_HASH_KEY, email)
+        : null;
+    if (!hash) return null;
     const hits = await (env.MEMBERS as NonNullable<Env["MEMBERS"]>).lookup(
-      await memberHash1(env.MEMBER_HASH_KEY as string, email),
+      hash,
     );
     if (!Array.isArray(hits)) return null;
     const seen = new Set<string>();

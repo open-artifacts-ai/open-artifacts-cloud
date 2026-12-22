@@ -836,4 +836,59 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=post-promote", () => {
       expect(r.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
     }
   });
+
+  it("mcp-gateway upload defers missing broker key pair with zero KV writes, and post-promote commits KV + secret + tagged deploy + observability=false check", () => {
+    const deps = [
+      "oa-s-provisioner",
+      "oa-s-provisioning",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-billing",
+      "oa-s-shared-app",
+      "oa-s-mcp-gateway",
+    ];
+    const s = setup({ exists: deps, node: "billing" });
+    const up = s.upload(
+      "mcp-gateway",
+      { SHARED_RUNTIME_STAGE: "1" },
+      "staging",
+    );
+    expect(up.err).toBe("");
+    expect(up.code).toBe(0);
+    expect(up.uploads).toHaveLength(1);
+    expect(up.uploads[0]).toContain("secrets=GATEWAY_TOKEN_KEY");
+    expect(up.uploads[0]).not.toContain("GATEWAY_BROKER_KEY");
+    expect(
+      up.writes.filter((w) => w.includes(`/storage/kv/namespaces/${REG}/`)),
+    ).toEqual([]);
+    expect(up.out).toContain(
+      "broker key pair (install:i0000gateway / GATEWAY_BROKER_KEY) deferred to post-promote",
+    );
+
+    const p = s.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: join(s.sb.dir, "versions"),
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(p.err).toBe("");
+    expect(p.code).toBe(0);
+    expect(
+      p.writes.filter((w) =>
+        w.includes(`/storage/kv/namespaces/${REG}/values/install:i0000gateway`),
+      ),
+    ).toHaveLength(1);
+    expect(
+      p.log
+        .filter((l) => l.startsWith("stdin-len "))
+        .map((l) => l.split(" ")[1]),
+    ).toEqual(["GATEWAY_BROKER_KEY"]);
+    expect(
+      p.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
+    ).toHaveLength(1);
+  });
 });

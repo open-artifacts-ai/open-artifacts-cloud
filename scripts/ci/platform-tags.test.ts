@@ -227,6 +227,39 @@ describe("platform-tags.sh", () => {
     expect(plain.log.some((l) => l.includes("oa-p-billing"))).toBe(false);
   });
 
+  it("mcp-gateway is read back when PLATFORM_TAGS_MCP_GATEWAY is set, on staging and prod, and omitted otherwise", () => {
+    for (const [env, p] of [
+      ["staging", "s"],
+      ["prod", "p"],
+    ] as const) {
+      const fx = allTagged(p);
+      fx[`oa-${p}-mcp-gateway`] = {
+        deployments: deployment([{ version_id: vid(9), percentage: 100 }]),
+        versions: [[vid(9), version(vid(9), TAG)]],
+      };
+      const okRes = run(fx, [env, TAG], { PLATFORM_TAGS_MCP_GATEWAY: "1" });
+      expect(okRes.code, okRes.err).toBe(0);
+      expect(okRes.out).toContain(`ok oa-${p}-mcp-gateway runs ${TAG}`);
+
+      fx[`oa-${p}-mcp-gateway`] = {
+        deployments: deployment([{ version_id: vid(9), percentage: 100 }]),
+        versions: [[vid(9), version(vid(9), "v0.1.0")]],
+      };
+      const bad = run(fx, [env, TAG], {
+        PLATFORM_TAGS_MCP_GATEWAY: "1",
+        PLATFORM_TAGS_ATTEMPTS: "1",
+      });
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain(`oa-${p}-mcp-gateway runs v0.1.0`);
+
+      const plain = run(fx, [env, TAG]);
+      expect(plain.code, plain.err).toBe(0);
+      expect(plain.log.some((l) => l.includes(`oa-${p}-mcp-gateway`))).toBe(
+        false,
+      );
+    }
+  });
+
   it("prod reads the oa-p- Workers", () => {
     const r = run(allTagged("p"), ["prod", TAG]);
     expect(r.code, r.err).toBe(0);

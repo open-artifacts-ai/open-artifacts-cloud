@@ -59,8 +59,10 @@ const PROMOTE_ORDER = [
 const ACCT = "26ac346086d4405f7a976d48747a2a75";
 const PDB = "6ca9103e-507e-4541-b3bb-2485e699512b";
 const BDB = "7d7d7d7d-7d7d-4d7d-8d7d-7d7d7d7d7d7d";
+const GDB = "8e8e8e8e-8e8e-4e8e-8e8e-8e8e8e8e8e8e";
 const FULL =
   "platform-db,auth-broker,directory-broker,billing,provision-token,provisioner,provisioning,dispatch,inventory,zones,scheduler";
+const FULL_GW = FULL.replace(",zones,", ",mcp-gateway,zones,");
 const NOBILLING = FULL.replace("billing,", "");
 const WORKERS = [
   "auth-broker",
@@ -93,6 +95,10 @@ const billingPins = loadMigrations(
   join(root, "apps/billing/migrations"),
   join(root, "apps/billing/migration-lock.json"),
 );
+const gatewayPins = loadMigrations(
+  join(root, "apps/mcp-gateway/migrations"),
+  join(root, "apps/mcp-gateway/migration-lock.json"),
+);
 const rows = (m: typeof platformPins, n = m.length) =>
   m.slice(0, n).map((x) => [x.name, x.sha256]);
 
@@ -112,6 +118,13 @@ path="\${url#*/client/v4}"
 code=""; case "$cfg" in *write-out*) code=$'\\n200' ;; esac
 ok() { printf '%s%s' "{\\"success\\":true,\\"result\\":$1}" "$code"; }
 case "$m $path" in
+  GET*/workers/scripts/*/settings)
+    w="\${path#*/workers/scripts/}"; w="\${w%%/*}"
+    if [ -f "$STATE/exists-$w" ]; then
+      ok '{}'
+    else
+      echo '{"success":false,"errors":[{"code":10007,"message":"not found"}]}'
+    fi ;;
   GET*/workers/scripts/*/deployments)
     ok '{"deployments":[{"created_on":"2026-01-01T00:00:00Z","versions":[{"version_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","percentage":100}]}]}' ;;
   GET*/workers/scripts/*/versions/*)
@@ -147,7 +160,7 @@ const dbs = new Map();
 const open = (id) => {
   if (dbs.has(id)) return dbs.get(id);
   const db = new DatabaseSync(":memory:");
-  const which = id === process.env.STUB_PDB ? "platform" : "billing";
+  const which = id === process.env.STUB_PDB ? "platform" : id === process.env.STUB_GDB ? "gateway" : "billing";
   db.exec("CREATE TABLE platform_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
   const f = state + "/" + which + "-tracker.json";
   if (existsSync(f)) {
@@ -223,7 +236,10 @@ STRIPE_PRICE_BUSINESS=price_1BizXyz
 STRIPE_PRICE_SOLO_MONTHLY=price_1SoloMo
 STRIPE_PRICE_SOLO_YEARLY=price_1SoloYr
 ALERT_TO=$OA_OWNER_EMAIL
-EOF`,
+EOF
+if [ "$1" = prod ]; then
+  echo "PROD_MCP_GATEWAY_DEPLOY=$(cat "$STATE/prod-mcp-gateway" 2>/dev/null || echo off)" >> "$GITHUB_ENV"
+fi`,
   ),
   "scripts/ci/deploy-token-identity.sh": ci("deploy-token-identity"),
   "scripts/ci/hosted-resource-ids.sh": ci(
@@ -232,6 +248,7 @@ EOF`,
   echo "PLATFORM_DB_ID=${PDB}"
   echo "HOSTS_KV_ID=11111111111111111111111111111111"
   case ",$TARGETS," in *,billing,*) echo "BILLING_DB_ID=${BDB}" ;; esac
+  case ",$TARGETS," in *,mcp-gateway,*) echo "GATEWAY_DB_ID=${GDB}" ;; esac
 } >> "$GITHUB_ENV"`,
   ),
   "scripts/ci/provapi-token-verify.sh": ci("provapi-token-verify"),
@@ -282,7 +299,7 @@ case "$2" in
   platform-db | provision-token) ;;
   *)
     n=0; i=0
-    for w in auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler; do i=$((i + 1)); [ "$w" != "$2" ] || n=$i; done
+    for w in auth-broker directory-broker billing provisioner provisioning dispatch inventory scheduler mcp-gateway; do i=$((i + 1)); [ "$w" != "$2" ] || n=$i; done
     printf '%s' "bbbbbbbb-bbbb-4bbb-8bbb-$(printf '%012d' "$n")" > "$VERSIONS_DIR/$2" ;;
 esac
 exit 0
@@ -337,6 +354,9 @@ interface Opts {
   env_?: Record<string, string | undefined>;
   platformTracker?: string[][] | null;
   billingTracker?: string[][] | null;
+  gatewayTracker?: string[][] | null;
+  gatewayExists?: boolean;
+  prodMcpGatewayDeploy?: "on" | "off";
   priceMode?: "test";
   noMark?: boolean;
   wakeFail?: boolean;
@@ -387,6 +407,14 @@ const go = (o: Opts = {}) => {
       "billing-tracker.json",
       JSON.stringify(o.billingTracker ?? rows(billingPins)),
     );
+  if (o.gatewayTracker !== null)
+    put(
+      "gateway-tracker.json",
+      JSON.stringify(o.gatewayTracker ?? rows(gatewayPins)),
+    );
+  if (o.gatewayExists)
+    put(`exists-oa-${env === "prod" ? "p" : "s"}-mcp-gateway`, "");
+  if (o.prodMcpGatewayDeploy) put("prod-mcp-gateway", o.prodMcpGatewayDeploy);
   if (o.priceMode) put("price-mode", o.priceMode);
   if (o.noMark) put("no-mark", "");
   if (o.wakeFail) put("wake-fail", "");
@@ -431,6 +459,7 @@ const go = (o: Opts = {}) => {
     STATE: state,
     REAL_ROOT: root,
     STUB_PDB: PDB,
+    STUB_GDB: GDB,
     NODE_OPTIONS: `--import=${preload}`,
     DEPLOY_ENV_OVERRIDE: fake,
     WORKER_VERSIONS_FILE: versions,
@@ -615,8 +644,9 @@ describe("deploy-env.sh", () => {
       expect(r.code, r.err + r.out).toBe(0);
       expect(r.all).not.toContain("UNSTUBBED");
       const all = r.log.map(norm);
-      // The isolated red-line Worker is staging's alone: its own test below.
-      const own = /redline/;
+      // The isolated red-line Worker and the staging-only mcp-gateway probe
+      // (prod leaves mcp_gateway_deploy off by default) are staging's alone.
+      const own = /redline|mcp-gateway\/settings/;
       if (env === "prod") expect(all.filter((l) => own.test(l))).toEqual([]);
       const lines = all.filter((l) => !own.test(l));
       if (env === "prod") {
@@ -2086,6 +2116,7 @@ exit 0
       STATE: state,
       REAL_ROOT: root,
       STUB_PDB: PDB,
+      STUB_GDB: GDB,
       NODE_OPTIONS: `--import=${preload}`,
       DEPLOY_ENV_OVERRIDE: fake,
       CF_RETRY_SLEEP: "0",
@@ -2135,4 +2166,71 @@ exit 0
       rmSync(promoteCfg, { force: true });
     }
   }, 15_000);
+
+  describe("mcp-gateway deployment wiring (#867)", () => {
+    it("staging: auto-includes mcp-gateway when oa-s-mcp-gateway exists and skips it when absent", () => {
+      const absent = go({ env: "staging" });
+      expect(absent.code, absent.err).toBe(0);
+      expect(targetsRun(absent.log)).not.toContain("mcp-gateway");
+      expect(absent.out).toContain(
+        "oa-s-mcp-gateway does not exist yet: left out until bootstrapped",
+      );
+
+      const present = go({ env: "staging", gatewayExists: true });
+      expect(present.code, present.err).toBe(0);
+      expect(present.out).toContain(
+        "oa-s-mcp-gateway exists: including mcp-gateway in staging deploy",
+      );
+      expect(targetsRun(present.log)).toContain("mcp-gateway");
+      expect(
+        present.log
+          .filter((l) => l.startsWith("promote "))
+          .map((l) => l.split(" ")[2]),
+      ).toEqual([
+        "auth-broker",
+        "directory-broker",
+        "billing",
+        "inventory",
+        "provisioner",
+        "provisioning",
+        "dispatch",
+        "mcp-gateway",
+        "scheduler",
+      ]);
+      expect(present.log).toContain("post-promote staging mcp-gateway");
+      expect(present.versions).toContain(`mcp-gateway: ${TAG}`);
+    });
+
+    it("staging: explicit FULL_GW --preflight checks gateway_migrations read-only with zero writes", () => {
+      const r = go({
+        env: "staging",
+        targets: FULL_GW,
+        args: ["--preflight"],
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(r.writes).toEqual([]);
+      expect(r.log).toContain("d1 gateway read");
+      expect(r.out).toContain("oa-s-mcp-gateway: preflight ok");
+    });
+
+    it("prod: skips mcp-gateway while mcp_gateway_deploy is off (even if Worker exists), refuses explicit mcp-gateway, and includes it when on", () => {
+      const offAuto = go({ env: "prod", gatewayExists: true });
+      expect(offAuto.code, offAuto.err).toBe(0);
+      expect(targetsRun(offAuto.log)).not.toContain("mcp-gateway");
+
+      const offExplicit = go({ env: "prod", targets: FULL_GW });
+      expect(offExplicit.code).toBe(1);
+      expect(offExplicit.err).toContain("mcp_gateway_deploy is off");
+      expect(targetsRun(offExplicit.log)).toEqual([]);
+
+      const onAuto = go({
+        env: "prod",
+        gatewayExists: true,
+        prodMcpGatewayDeploy: "on",
+      });
+      expect(onAuto.code, onAuto.err).toBe(0);
+      expect(targetsRun(onAuto.log)).toContain("mcp-gateway");
+      expect(onAuto.log).toContain("post-promote prod mcp-gateway");
+    });
+  });
 });

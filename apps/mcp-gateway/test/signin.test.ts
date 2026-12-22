@@ -1339,3 +1339,57 @@ describe("a custom domain from the picker", () => {
     expect(carried.ws.map((x) => x.id)).toEqual([`hosted:${INSTALLS.acme}`]);
   });
 });
+
+describe("MEMBER_HASH RPC binding (cloud #867)", () => {
+  beforeEach(resetDbs);
+
+  it("hashes member addresses through MEMBER_HASH without MEMBER_HASH_KEY", async () => {
+    const hashed: string[] = [];
+    const w = world({
+      MEMBER_HASH_KEY: undefined,
+      MEMBER_HASH: {
+        hashEmail: async (address: string) => {
+          hashed.push(address);
+          return memberHash1(HASH_KEY, address);
+        },
+      },
+    });
+    await w.list(ADA, [hit("acme")]);
+    const o = await open(w);
+    expect(o.html).toContain("Continue with Google");
+    const { verify, html } = await emailSignIn(w, o);
+    expect(verify.status).toBe(200);
+    expect(html).toContain("Allow Claude to access acme?");
+    expect(hashed).toEqual([ADA]);
+    expect(w.lookups).toEqual([await memberHash1(HASH_KEY, ADA)]);
+  });
+
+  it("fails closed when MEMBER_HASH returns null, never falling back to MEMBER_HASH_KEY", async () => {
+    const w = world({
+      MEMBER_HASH: { hashEmail: async () => null },
+    });
+    await w.list(ADA, [hit("acme")]);
+    const o = await open(w);
+    const { verify, html } = await emailSignIn(w, o);
+    expect(verify.status).toBe(503);
+    expect(html).toContain("We could not find your workspaces");
+    expect(w.lookups).toEqual([]);
+  });
+
+  it("fails closed when MEMBER_HASH throws", async () => {
+    const w = world({
+      MEMBER_HASH_KEY: undefined,
+      MEMBER_HASH: {
+        hashEmail: async () => {
+          throw new Error("rpc unavailable");
+        },
+      },
+    });
+    await w.list(ADA, [hit("acme")]);
+    const o = await open(w);
+    const { verify, html } = await emailSignIn(w, o);
+    expect(verify.status).toBe(503);
+    expect(html).toContain("We could not find your workspaces");
+    expect(w.lookups).toEqual([]);
+  });
+});

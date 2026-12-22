@@ -19,9 +19,10 @@
 #   provisioning     provisioner and auth-broker (need_workers), billing
 #                    (binding), directory-broker, platform-db
 #   dispatch         both brokers and billing (need_workers), provisioning (LOGIN)
-#   zones            dispatch, both brokers, provisioning, billing: its routes
-#                    send traffic to them, so they change only once those
-#                    Workers' new releases passed
+#   mcp-gateway      platform-db, both brokers, billing, provisioner, provisioning
+#   zones            dispatch, mcp-gateway, both brokers, provisioning, billing:
+#                    its routes send traffic to them, so they change only once
+#                    those Workers' new releases passed
 #   scheduler        every other target: its tag is the fleet's target (#1343)
 #
 # With `build` (the workflow passes it when provisioning is in the list and the
@@ -33,7 +34,7 @@
 # Exit 2 on an unknown or repeated target, or a list out of canonical order.
 set -euo pipefail
 
-ORDER=(platform-db auth-broker directory-broker billing provision-token provisioner provisioning dispatch inventory zones scheduler)
+ORDER=(platform-db auth-broker directory-broker billing provision-token provisioner provisioning dispatch inventory mcp-gateway zones scheduler)
 
 needs() {
   case "$1" in
@@ -42,8 +43,9 @@ needs() {
     provisioner) echo "platform-db billing provision-token" ;;
     provisioning) echo "platform-db provisioner auth-broker directory-broker billing" ;;
     dispatch) echo "platform-db auth-broker directory-broker billing provisioning" ;;
-    zones) echo "platform-db auth-broker directory-broker billing provisioning dispatch" ;;
-    scheduler) echo "platform-db auth-broker directory-broker billing provision-token provisioner provisioning dispatch inventory zones" ;;
+    mcp-gateway) echo "platform-db auth-broker directory-broker billing provisioner provisioning" ;;
+    zones) echo "platform-db auth-broker directory-broker billing provisioning dispatch mcp-gateway" ;;
+    scheduler) echo "platform-db auth-broker directory-broker billing provision-token provisioner provisioning dispatch inventory mcp-gateway zones" ;;
     *) return 1 ;;
   esac
 }

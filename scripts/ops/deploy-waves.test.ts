@@ -16,6 +16,7 @@ const ORDER = [
   "provisioning",
   "dispatch",
   "inventory",
+  "mcp-gateway",
   "zones",
   "scheduler",
 ];
@@ -63,6 +64,15 @@ const NEEDS: Record<string, string[]> = {
     "billing",
     "provisioning",
   ],
+  // need_workers on provisioner, provisioning, both brokers and billing.
+  "mcp-gateway": [
+    "platform-db",
+    "auth-broker",
+    "directory-broker",
+    "billing",
+    "provisioner",
+    "provisioning",
+  ],
   // Routes send traffic to these Workers: never before their releases passed.
   zones: [
     "platform-db",
@@ -71,6 +81,7 @@ const NEEDS: Record<string, string[]> = {
     "billing",
     "provisioning",
     "dispatch",
+    "mcp-gateway",
   ],
   // Last: its tag is the fleet's target (#1343).
   scheduler: ORDER.filter((t) => t !== "scheduler"),

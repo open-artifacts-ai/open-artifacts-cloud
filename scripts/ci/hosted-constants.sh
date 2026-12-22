@@ -20,11 +20,11 @@
 # (STRIPE_PRICE_TEAM_YEARLY, _BUSINESS_YEARLY). Staging requires the four.
 # Prod's file holds all six keys; an empty value is "not filled yet" and loads
 # nothing (the billing target then refuses for the missing price).
-# PROD ONLY (#40): signup_deploy, exactly "on" or "off" (case-sensitive, a
-# string), loads as PROD_SIGNUP_DEPLOY: prod's sign-up steps (the signup.<app>
-# route, the i00000signup registry entry, SIGNUP_BROKER_KEY and
-# TURNSTILE_SITEKEY). Committed "off"; going live is a reviewed PR. Staging's
-# file must not hold it (staging always does the steps).
+# PROD ONLY (#40, #867): signup_deploy and mcp_gateway_deploy, each exactly
+# "on" or "off" (case-sensitive, a string), load as PROD_SIGNUP_DEPLOY and
+# PROD_MCP_GATEWAY_DEPLOY. Committed "off"; going live is a reviewed PR.
+# Staging's file must not hold either (staging always enables sign-up steps and
+# enables mcp-gateway once bootstrapped).
 # Usage: scripts/ci/hosted-constants.sh staging|prod <dir>
 set -euo pipefail
 
@@ -108,9 +108,14 @@ if [ "$1" = prod ]; then
   sd="$(jq -r '.signup_deploy | if type == "string" then . else "" end' "$file")" || exit 1
   [ "$sd" = on ] || [ "$sd" = off ] || { echo "$file: signup_deploy must be exactly \"on\" or \"off\"" >&2; exit 1; }
   lines+="PROD_SIGNUP_DEPLOY=$sd"$'\n'
+  mgd="$(jq -r '.mcp_gateway_deploy | if type == "string" then . else "" end' "$file")" || exit 1
+  [ "$mgd" = on ] || [ "$mgd" = off ] || { echo "$file: mcp_gateway_deploy must be exactly \"on\" or \"off\"" >&2; exit 1; }
+  lines+="PROD_MCP_GATEWAY_DEPLOY=$mgd"$'\n'
 else
   [ "$(jq -r 'has("signup_deploy")' "$file")" = false ] ||
     { echo "$file: staging holds no signup_deploy (it always does the sign-up steps)" >&2; exit 1; }
+  [ "$(jq -r 'has("mcp_gateway_deploy")' "$file")" = false ] ||
+    { echo "$file: staging holds no mcp_gateway_deploy (staging enables mcp-gateway once bootstrapped)" >&2; exit 1; }
 fi
 owner=""
 if [ -n "${OA_OWNER_EMAIL:-}" ]; then

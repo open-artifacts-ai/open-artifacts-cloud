@@ -103,6 +103,11 @@ describe("wrangler.jsonc", () => {
           service: `${p2}provisioner`,
           entrypoint: "TenantConfigService",
         },
+        {
+          binding: "MEMBER_HASH",
+          service: `${p2}provisioner`,
+          entrypoint: "GatewayMemberHash",
+        },
         { binding: "AUTH_BROKER", service: `${p2}auth-broker` },
         { binding: "DIRECTORY_BROKER", service: `${p2}directory-broker` },
         { binding: "BILLING", service: `${p2}billing` },

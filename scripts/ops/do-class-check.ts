@@ -28,6 +28,7 @@ const WORKERS = [
   "provisioner",
   "provisioning",
   "dispatch",
+  "mcp-gateway",
   "inventory",
   "scheduler",
   "shared-app",
