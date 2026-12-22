@@ -9,14 +9,16 @@ import {
   VERIFIED_SHARED_DO_BINDINGS,
 } from "../contract/policy.ts";
 import { pinnedContract, ROOT } from "../contract/read.ts";
-import { parseHostedContract } from "../contract/schema.ts";
+import {
+  type HostedContract,
+  parseHostedContract,
+} from "../contract/schema.ts";
 import { evaluateVerdict, type VerdictSubject } from "../contract/verdict.ts";
 import {
   HOSTED_ADDED,
   HOSTED_VARS,
   KNOWN_SECRETS,
   parseTemplate,
-  stripJsonc,
   TEMPLATE_BINDINGS_EXCLUDED,
   userWorkerMetadata,
 } from "../src/metadata.ts";
@@ -45,6 +47,29 @@ function extractBindingLiterals(source: string): string[] {
     if (match[1]) names.add(match[1]);
   }
   return [...names].sort();
+}
+
+function deriveMigrationTags(
+  contract: Pick<HostedContract, "durableObjects">,
+  template: { migrations?: unknown[] },
+): { latestTag: string; nextTag: string } {
+  const tags = [
+    ...Object.values(contract.durableObjects).map((d) => d.tag),
+    ...((template.migrations ?? []) as { tag?: string }[]).flatMap((m) =>
+      typeof m.tag === "string" ? [m.tag] : [],
+    ),
+  ];
+  let maxN = 0;
+  for (const tag of tags) {
+    const match = /^v(\d+)$/.exec(tag);
+    if (match) maxN = Math.max(maxN, Number(match[1]));
+  }
+  if (maxN < 1) {
+    throw new Error(
+      `Expected at least one numeric v<N> migration tag, found: ${tags.join(", ")}`,
+    );
+  }
+  return { latestTag: `v${maxN}`, nextTag: `v${maxN + 1}` };
 }
 
 describe("contract policy parity with hosted runtime", () => {
@@ -143,12 +168,13 @@ describe("contract policy parity with hosted runtime", () => {
       contentHost: "demo.open-artifacts.page",
       ownerEmail: "owner@example.com",
     };
+    const { latestTag } = deriveMigrationTags(pinnedContract().data, template);
     const baseResource = {
       d1Id: "00000000-0000-0000-0000-000000000001",
       kvId: null,
       version: "0.616.2",
       rlNs: 2_000_000,
-      doMigrationTag: "v7",
+      doMigrationTag: latestTag,
       target: "namespace" as const,
       mainModule: "index.js",
       keepAssets: true,
@@ -219,10 +245,13 @@ describe("contract policy parity with hosted runtime", () => {
     }
   });
 
-  it("blocks INSTALL_ID, SESSION_SECRET, DOCS_PREVIEW, and unwired FUTURE_NS against the pinned contract and prod metadata", () => {
-    const pinned = pinnedContract().data;
-    const baseTemplate = parseTemplate(
-      readFileSync(join(ROOT, "apps/server/wrangler.template.jsonc"), "utf8"),
+  function assertBlockedFutureBindings(
+    baseContract: HostedContract,
+    baseTemplate: ReturnType<typeof parseTemplate>,
+  ): { latestTag: string; nextTag: string } {
+    const { latestTag, nextTag } = deriveMigrationTags(
+      baseContract,
+      baseTemplate,
     );
     const subject: VerdictSubject = {
       publicCommitSha: "a".repeat(40),
@@ -231,22 +260,22 @@ describe("contract policy parity with hosted runtime", () => {
       pinnedVersion: { tag: "v0.616.2", sha: "d".repeat(40) },
     };
 
-    // Unbound Future@v8 stays compatible (0 reviews).
+    // Unbound Future@<nextTag> stays compatible (0 reviews).
     const unboundNext = parseHostedContract(
       JSON.stringify({
-        ...pinned,
+        ...baseContract,
         durableObjects: {
-          ...pinned.durableObjects,
-          Future: { tag: "v8", storage: "sqlite" },
+          ...baseContract.durableObjects,
+          Future: { tag: nextTag, storage: "sqlite" },
         },
       }),
     );
     expect(
-      compareContracts(pinned, unboundNext).filter((c) => c.review),
+      compareContracts(baseContract, unboundNext).filter((c) => c.review),
     ).toEqual([]);
-    expect(evaluateVerdict(subject, pinned, unboundNext, false).verdict).toBe(
-      "pass",
-    );
+    expect(
+      evaluateVerdict(subject, baseContract, unboundNext, false).verdict,
+    ).toBe("pass");
 
     const install = {
       id: "i123456789ab" as InstallId,
@@ -260,7 +289,7 @@ describe("contract policy parity with hosted runtime", () => {
       const template = structuredClone(baseTemplate);
       template.migrations = [
         ...((template.migrations ?? []) as Record<string, unknown>[]),
-        { tag: "v8", new_sqlite_classes: ["Future"] },
+        { tag: nextTag, new_sqlite_classes: ["Future"] },
       ];
       template.durable_objects = {
         bindings: [
@@ -276,7 +305,7 @@ describe("contract policy parity with hosted runtime", () => {
         kvId: null,
         version: "0.616.2",
         rlNs: 2_000_000,
-        doMigrationTag: "v7",
+        doMigrationTag: latestTag,
         env: "prod",
         target: "namespace",
         mode,
@@ -331,14 +360,15 @@ describe("contract policy parity with hosted runtime", () => {
           },
         }),
       );
-      const sameReleaseReviews = compareContracts(pinned, boundNext).filter(
-        (c) => c.review,
-      );
+      const sameReleaseReviews = compareContracts(
+        baseContract,
+        boundNext,
+      ).filter((c) => c.review);
       expect(sameReleaseReviews, name).toEqual([
         { table: "bindings", key: name, kind: "add", review: true },
       ]);
       expect(
-        evaluateVerdict(subject, pinned, boundNext, false).verdict,
+        evaluateVerdict(subject, baseContract, boundNext, false).verdict,
         name,
       ).toBe("review_required");
 
@@ -353,83 +383,69 @@ describe("contract policy parity with hosted runtime", () => {
         `${name} later`,
       ).toBe("review_required");
     }
+
+    return { latestTag, nextTag };
+  }
+
+  it("blocks INSTALL_ID, SESSION_SECRET, DOCS_PREVIEW, and unwired FUTURE_NS against the pinned contract and prod metadata", () => {
+    const pinned = pinnedContract().data;
+    const baseTemplate = parseTemplate(
+      readFileSync(join(ROOT, "apps/server/wrangler.template.jsonc"), "utf8"),
+    );
+    assertBlockedFutureBindings(pinned, baseTemplate);
   });
 
-  it("matches VERIFIED_SHARED_DO_BINDINGS against shared/redline Wrangler configs, index.mjs, and redline.mjs", () => {
-    const sharedDir = join(ROOT, "apps/provisioner/shared");
-    const sharedWrangler = JSON.parse(
-      stripJsonc(readFileSync(join(sharedDir, "wrangler.jsonc"), "utf8")),
+  it("derives next migration tag cleanly when a pin already ships v8", () => {
+    const pinned = pinnedContract().data;
+    const baseTemplate = parseTemplate(
+      readFileSync(join(ROOT, "apps/server/wrangler.template.jsonc"), "utf8"),
     );
-    const redlineWrangler = JSON.parse(
-      stripJsonc(
-        readFileSync(join(sharedDir, "wrangler.redline.jsonc"), "utf8"),
-      ),
+    const alreadyHasV8 = (
+      (baseTemplate.migrations ?? []) as { tag?: string }[]
+    ).some((m) => m.tag === "v8");
+
+    const syntheticContract = alreadyHasV8
+      ? pinned
+      : parseHostedContract(
+          JSON.stringify({
+            ...pinned,
+            durableObjects: {
+              ...pinned.durableObjects,
+              AlreadyShippedV8: { tag: "v8", storage: "sqlite" },
+            },
+          }),
+        );
+    const syntheticTemplate = structuredClone(baseTemplate);
+    if (!alreadyHasV8) {
+      syntheticTemplate.migrations = [
+        ...((syntheticTemplate.migrations ?? []) as Record<string, unknown>[]),
+        { tag: "v8", new_sqlite_classes: ["AlreadyShippedV8"] },
+      ];
+    }
+
+    const { latestTag, nextTag } = assertBlockedFutureBindings(
+      syntheticContract,
+      syntheticTemplate,
     );
-    const indexSrc = readFileSync(join(sharedDir, "index.mjs"), "utf8");
-    const redlineSrc = readFileSync(join(sharedDir, "redline.mjs"), "utf8");
+    const latestNum = Number(latestTag.slice(1));
+    expect(latestNum).toBeGreaterThanOrEqual(8);
+    expect(nextTag).toBe(`v${latestNum + 1}`);
+    if (!alreadyHasV8) {
+      expect(latestTag).toBe("v8");
+      expect(nextTag).toBe("v9");
+    }
+  });
 
-    const configs = [
-      { label: "wrangler.jsonc staging", env: sharedWrangler.env.staging },
-      { label: "wrangler.jsonc prod", env: sharedWrangler.env.prod },
-      {
-        label: "wrangler.redline.jsonc staging",
-        env: redlineWrangler.env.staging,
-      },
-    ];
-
+  // Cross-package parity of VERIFIED_SHARED_DO_BINDINGS against
+  // apps/provisioner/shared lives in scripts/audit/shared-do-parity.test.ts so
+  // packages/provision has no undeclared cross-package read of @oa/provisioner.
+  it("keeps VERIFIED_SHARED_DO_BINDINGS non-empty and disjoint from reserved hosted bindings", () => {
     expect(VERIFIED_SHARED_DO_BINDINGS.size).toBeGreaterThan(0);
     expect(VERIFIED_SHARED_DO_BINDINGS.has("WORKSPACE_DB")).toBe(false);
     expect(RESERVED_HOSTED_BINDING_NAMES.has("WORKSPACE_DB")).toBe(true);
 
-    for (const [bindingName, className] of VERIFIED_SHARED_DO_BINDINGS) {
+    for (const [bindingName] of VERIFIED_SHARED_DO_BINDINGS) {
       expect(isReservedHostedBindingName(bindingName), bindingName).toBe(false);
-      for (const { label, env } of configs) {
-        expect(
-          env.durable_objects.bindings,
-          `${label} ${bindingName}`,
-        ).toContainEqual({
-          name: bindingName,
-          class_name: className,
-        });
-        const migrated = env.migrations.flatMap(
-          (m: { new_sqlite_classes?: string[]; new_classes?: string[] }) => [
-            ...(m.new_sqlite_classes ?? []),
-            ...(m.new_classes ?? []),
-          ],
-        );
-        expect(migrated, `${label} migration ${className}`).toContain(
-          className,
-        );
-      }
-      // Tracked export + erase registry in apps/provisioner/shared/index.mjs.
-      expect(indexSrc, `index.mjs namespaces ${bindingName}`).toContain(
-        `"${bindingName}"`,
-      );
-      expect(indexSrc, `index.mjs tracked export ${className}`).toMatch(
-        new RegExp(
-          `export class ${className} extends tracked\\(\\s*runtime\\.${className},\\s*"${bindingName}",?\\s*\\)`,
-        ),
-      );
-      // Re-export in apps/provisioner/shared/redline.mjs.
-      expect(redlineSrc, `redline.mjs re-export ${className}`).toMatch(
-        new RegExp(`\\b${className}\\b`),
-      );
-    }
-
-    // And every non-WORKSPACE_DB DO binding in staging/prod/redline configs is represented.
-    for (const { label, env } of configs) {
-      const tenantPairs = (
-        env.durable_objects.bindings as { name: string; class_name: string }[]
-      )
-        .filter((b) => b.name !== "WORKSPACE_DB")
-        .map((b) => [b.name, b.class_name] as const)
-        .sort(([a], [b]) => a.localeCompare(b));
-      expect(
-        [...VERIFIED_SHARED_DO_BINDINGS.entries()].sort(([a], [b]) =>
-          a.localeCompare(b),
-        ),
-        label,
-      ).toEqual(tenantPairs);
     }
   });
 });
