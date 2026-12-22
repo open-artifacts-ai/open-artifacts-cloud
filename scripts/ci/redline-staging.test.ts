@@ -2511,6 +2511,7 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
   it("the dry run is workflow_dispatch only; its run name never starts with redline-staging; it calls the callee with the nightly's permissions", () => {
     expect(Object.keys(dry.on)).toEqual(["workflow_dispatch"]);
     expect(Object.keys(dry.on.workflow_dispatch.inputs).sort()).toEqual([
+      "gate_only",
       "public_branch",
       "public_sha",
       "tag",
@@ -2569,7 +2570,8 @@ describe("t19-dry-run: a non-gate T19 run with a public branch's specs", () => {
       tag: "${{ inputs.tag }}",
       t19_public_branch: "${{ inputs.public_branch }}",
       t19_public_sha: "${{ inputs.public_sha }}",
-      t19_full: true,
+      fixture_practice: true,
+      t19_full: "${{ !inputs.gate_only }}",
     });
     const nightly = parse(
       readFileSync(join(root, ".github/workflows/redline-nightly.yml"), "utf8"),
@@ -2736,12 +2738,25 @@ describe("t19 gate tier", () => {
     expect(String(step.run)).not.toContain("${{");
   });
 
-  it("the nightly and the dry run run every spec; nothing the release chain reads is the nightly", () => {
+  it("the nightly and default branch run stay full and practice cannot count toward release", () => {
     expect(nightly.jobs.redline.with.t19_full).toBe(true);
     const dry = parse(
       readFileSync(join(root, ".github/workflows/t19-dry-run.yml"), "utf8"),
     );
-    expect(dry.jobs.redline.with.t19_full).toBe(true);
+    expect(dry.on.workflow_dispatch.inputs.gate_only).toMatchObject({
+      type: "boolean",
+      default: false,
+    });
+    expect(dry.jobs.redline.with.t19_full).toBe("${{ !inputs.gate_only }}");
+    expect(dry.jobs.redline.with.fixture_practice).toBe(true);
+    for (const [job, step] of [
+      ["fixtures", "fixture"],
+      ["finish-fixtures", "finish"],
+    ] as const) {
+      expect(pick(w.jobs[job].steps, step).env.PRACTICE).toContain(
+        "inputs.fixture_practice",
+      );
+    }
     // The release workflow calls redline-staging.yml and the release gate reads
     // release.yml's runs only; neither names the nightly or t19_full.
     for (const f of [
