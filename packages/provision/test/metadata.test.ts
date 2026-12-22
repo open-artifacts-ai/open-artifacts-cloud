@@ -21,35 +21,21 @@ import {
   userWorkerMetadata,
 } from "../src/index.js";
 import { loadTemplate } from "../src/internal/template.js";
-import { durableObjectIntroductions, isHookBinding } from "../src/metadata.js";
+import { durableObjectIntroductions } from "../src/metadata.js";
+import {
+  type BindingsManifest,
+  expectReleaseBindings,
+  HOSTED_RELEASE_BINDING_TYPES,
+  manifest,
+  testOnlyNames,
+} from "./binding-manifest.js";
 import { scheduleFields } from "./schedule-fields.js";
 
 const TEMPLATE_PATH = new URL(
   "../../../apps/server/wrangler.template.jsonc",
   import.meta.url,
 );
-const MANIFEST_PATH = new URL(
-  "../../../apps/server/bindings.manifest.json",
-  import.meta.url,
-);
-type BindingCategory =
-  | "required"
-  | "optional_provisioned"
-  | "optional_zero_cost"
-  | "test_only";
-type ManifestEntry = {
-  category: BindingCategory;
-  section: string;
-  reason: string;
-};
-type BindingsManifest = {
-  version: number;
-  bindings: Record<string, ManifestEntry>;
-};
 const tpl = parseTemplate(await readFile(TEMPLATE_PATH, "utf8"));
-const manifest = JSON.parse(
-  await readFile(MANIFEST_PATH, "utf8"),
-) as BindingsManifest;
 
 // Explicit binding-name allowlist for section-level exclusions (e.g. cloud#744).
 // A brand-new binding in `ai` or `vectorize` must NEVER silently inherit an
@@ -156,16 +142,95 @@ describe("recall by meaning stays off on hosted (cloud #744)", () => {
     for (const b of m.bindings)
       expect(["ai", "vectorize"], b.name).not.toContain(b.type);
   });
-  it("public minimal-env.test.ts exists and covers AI/RECALL_INDEX omission + keyword fallback", async () => {
-    const minEnvPath = new URL(
-      "../../../apps/server/test/minimal-env.test.ts",
-      import.meta.url,
+  it("the public contract allows hosted releases to omit both recall bindings", () => {
+    for (const [name, section] of [
+      ["AI", "ai"],
+      ["RECALL_INDEX", "vectorize"],
+    ] as const) {
+      expect(manifest.bindings[name]).toMatchObject({
+        category: "optional_provisioned",
+        section,
+      });
+      expect(pinnedContract().data.bindings[name]).toEqual({ type: section });
+    }
+  });
+});
+
+describe("release binding expectations", () => {
+  // Exercise the new limiter even when testing an older public pin.
+  const declared = { RL_GITHUB_WEBHOOK: { type: "ratelimit" } };
+  const secrets = [
+    "SESSION_SECRET",
+    "CONTENT_SIGNING_KEY",
+    "DIRECTORY_TOKEN_KEY",
+    "INSTALL_OPTOUT_KEY",
+  ];
+
+  it("accepts a declared webhook limiter and correctly typed hosted bindings", () => {
+    expectReleaseBindings(
+      [
+        { name: "RL_GITHUB_WEBHOOK", type: "ratelimit" },
+        { name: "HOSTED", type: "plain_text" },
+        ...secrets.map((name) => ({ name, type: "secret_text" })),
+      ],
+      declared,
     );
-    const src = await readFile(minEnvPath, "utf8");
-    expect(src).toContain("minimalEnv.AI");
-    expect(src).toContain("minimalEnv.RECALL_INDEX");
-    expect(src).toContain("recallBound(minimalEnv)");
-    expect(src).toContain('"keyword"');
+  });
+
+  it("rejects empty uploads and inherited property names", () => {
+    expect(() => expectReleaseBindings([], declared)).toThrow();
+    expect(() =>
+      expectReleaseBindings(
+        [{ name: "constructor", type: "plain_text" }],
+        declared,
+      ),
+    ).toThrow();
+  });
+
+  it.each([
+    "plain_text",
+    "secret_text",
+    "kv_namespace",
+    "d1",
+    "r2_bucket",
+    "service",
+  ])("rejects mismatched %s bindings", (type) => {
+    const wrong = ["RL_GITHUB_WEBHOOK"];
+    if (type !== "plain_text") wrong.push("HOSTED");
+    if (type !== "secret_text") wrong.push(...secrets);
+    for (const name of wrong) {
+      expect(
+        () => expectReleaseBindings([{ name, type }], declared),
+        name,
+      ).toThrow();
+    }
+  });
+
+  it("refuses a public declaration that reclassifies a hosted secret", () => {
+    expect(() =>
+      expectReleaseBindings([{ name: "SESSION_SECRET", type: "plain_text" }], {
+        SESSION_SECRET: { type: "plain_text" },
+      }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["RL_HOOKS", "ratelimit"],
+    ["TEST_HOOKS", "plain_text"],
+    ["TEST_HOOK_KEY", "secret_text"],
+    ["TEST_DOMAIN", "plain_text"],
+  ])("rejects %s even if the template declares it", (name, type) => {
+    expect(() =>
+      expectReleaseBindings([{ name, type }], { [name]: { type } }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["NEW_HOOK", "plain_text"],
+    ["UNDECLARED_KEY", "secret_text"],
+    ["RL_GITHUB_WEBHOOK", "ratelimit"],
+  ])("rejects undeclared %s", (name, type) => {
+    expect(() => expectReleaseBindings([{ name, type }], {})).toThrow();
   });
 });
 
@@ -226,12 +291,7 @@ describe("userWorkerMetadata", () => {
       "excluded optional_provisioned bindings must cite a tracking issue",
     ).toEqual([]);
 
-    // test_only bindings (e.g. RL_HOOKS) must never be uploaded on production renders.
-    for (const [name, entry] of Object.entries(manifest.bindings)) {
-      if (entry.category === "test_only")
-        expect(have.has(name), `${name} is test_only`).toBe(false);
-    }
-    for (const b of m.bindings) expect(isHookBinding(b), b.name).toBe(false);
+    expectReleaseBindings(m.bindings);
     for (const n of Object.keys(TEMPLATE_BINDINGS_EXCLUDED)) {
       expect(have.has(n), `${n} must not be uploaded`).toBe(false);
       // ai and vectorize (public #3857) are in templates from v0.334.0 on;
@@ -302,8 +362,15 @@ describe("userWorkerMetadata", () => {
         expect(binding.class_name, binding.name).toBe(expected.className);
     }
     const fullNames = new Set(full.bindings.map((b) => b.name));
-    for (const n of want.filter((x) => /hook/i.test(x)))
+    for (const n of want.filter((x) => testOnlyNames.has(x)))
       expect(fullNames.has(n), n).toBe(true);
+    for (const name of HOSTED_ADDED) {
+      expect(
+        Object.hasOwn(HOSTED_RELEASE_BINDING_TYPES, name) ||
+          testOnlyNames.has(name),
+        name,
+      ).toBe(true);
+    }
     expect(HOSTED_ADDED).toContain("TEST_HOOKS");
     expect(HOSTED_ADDED).toContain("TEST_HOOK_KEY");
     for (const [, why] of Object.entries(TEMPLATE_BINDINGS_EXCLUDED))
@@ -748,7 +815,7 @@ describe("userWorkerMetadata", () => {
       simple: { limit: 600, period: 60 },
     };
     const rest = (tpl.ratelimits as { name: string }[]).filter(
-      (e) => e.name !== "RL_HOOKS",
+      (e) => !testOnlyNames.has(e.name),
     );
     // RL_HOOKS first, so a drop that renumbered would shift every other id.
     const first = { ...tpl, ratelimits: [HOOKS, ...rest] };
@@ -769,13 +836,7 @@ describe("userWorkerMetadata", () => {
       (env) => {
         const m = userWorkerMetadata(inst(), res({ env, template: first }));
         expect(m.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
-        const nonWebhookRatelimit = {
-          ...m,
-          bindings: m.bindings.filter(
-            (b) => !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
-          ),
-        };
-        expect(JSON.stringify(nonWebhookRatelimit)).not.toMatch(/hook/i);
+        expectReleaseBindings(m.bindings);
         expect(rl(m)).toEqual(
           Object.fromEntries(
             rest.map((e, k) => [e.name, String(2_000_001 + k)]),
@@ -783,6 +844,15 @@ describe("userWorkerMetadata", () => {
         );
       },
     );
+
+    it("permits webhook text in a release hostname", () => {
+      const m = userWorkerMetadata(
+        inst({ appHost: "webhook.app.test" }),
+        res(),
+      );
+      expect(text(m.bindings, "APP_HOST")).toBe("webhook.app.test");
+      expectReleaseBindings(m.bindings);
+    });
 
     it("a test-hook render binds RL_HOOKS in its own slot", () => {
       const m = userWorkerMetadata(
@@ -831,6 +901,9 @@ describe("userWorkerMetadata", () => {
         { name: "RL_GITHUB_WEBHOOK", type: "plain_text" },
         { name: "RL_GITHUB_WEBHOOK", type: "secret_text" },
         { name: "RL_GITHUB_WEBHOOK", type: "kv_namespace" },
+        { name: "RL_GITHUB_WEBHOOK", type: "d1" },
+        { name: "RL_GITHUB_WEBHOOK", type: "r2_bucket" },
+        { name: "RL_GITHUB_WEBHOOK", type: "service" },
         { name: "RL_HOOKS", type: "ratelimit" },
       ])
         expect(() => assertNoHookBindings([bad], false)).toThrow(

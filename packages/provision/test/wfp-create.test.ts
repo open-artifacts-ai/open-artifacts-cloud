@@ -35,7 +35,6 @@ import { RELEASE_PUBKEY_PLACEHOLDER } from "../src/internal/gates.js";
 import { loadTemplate } from "../src/internal/template.js";
 import {
   HOSTED_ADDED,
-  isHookBinding,
   type Template,
   userWorkerMetadata,
 } from "../src/metadata.js";
@@ -93,6 +92,7 @@ import {
   type WfpOptions,
   WfpProvisioner,
 } from "../src/wfp.js";
+import { expectReleaseBindings, testOnlyNames } from "./binding-manifest.js";
 import { type FakeCf as Fake, FakeCf, splitSql } from "./fake-cf.js";
 import {
   ASSETS,
@@ -115,26 +115,6 @@ import { streamHubReleases } from "./fixtures/streamhub-releases.js";
 
 const hostsOf = (slug: string) =>
   hostsOf0(slug, { app: "app.test", content: "content.test" });
-
-/** Upload metadata with random secret values and install id redacted, so /hook/i only checks deterministic metadata (#1356). */
-function metaWithoutRandom(
-  meta:
-    | {
-        bindings: { type: string; text?: string; [k: string]: unknown }[];
-        [k: string]: unknown;
-      }
-    | undefined,
-  installId: string,
-): string {
-  return JSON.stringify({
-    ...meta,
-    bindings: meta?.bindings.map((b) =>
-      b.type === "secret_text" ? { ...b, text: "<secret>" } : b,
-    ),
-  })
-    .split(installId)
-    .join("<id>");
-}
 
 // Every generated secret, PAT and broker private key is captured at the
 // generator, so values that were generated and then discarded (resumes,
@@ -1519,7 +1499,7 @@ describe("WfpProvisioner.create", () => {
           (b) => b.name,
         ),
         ...((tpl.ratelimits ?? []) as { name: string }[])
-          .filter((r) => !isHookBinding({ name: r.name, type: "ratelimit" }))
+          .filter((r) => !testOnlyNames.has(r.name))
           .map((r) => r.name),
         "DIRECTORY_TOKEN_KEY",
         "DB",
@@ -1532,7 +1512,7 @@ describe("WfpProvisioner.create", () => {
     // Public #3200's RL_HOOKS is the test variant's only: a red-line install
     // gets every template hook binding, this release create none.
     const hooks = ((t.ratelimits ?? []) as { name: string }[])
-      .filter((r) => isHookBinding({ name: r.name, type: "ratelimit" }))
+      .filter((r) => testOnlyNames.has(r.name))
       .map((r) => r.name);
     await s.p.create(hookInput());
     const test = metaOf(uploads(s.fake).at(-1)?.body as string);
@@ -1738,20 +1718,8 @@ describe("WfpProvisioner.create", () => {
         new TextDecoder().decode(rel.modules[0]?.bytes),
       );
       expect(bundleSha256(rel)).toBe(recordOf("release").sha256);
-      const names = sc?.metadata.bindings.map((b: { name: string }) => b.name);
-      expect(names).not.toContain("TEST_HOOKS");
-      expect(names).not.toContain("TEST_HOOK_KEY");
-      expect(names).not.toContain("TEST_DOMAIN");
-      const withoutWebhookRl = sc?.metadata
-        ? {
-            ...sc.metadata,
-            bindings: sc.metadata.bindings.filter(
-              (b: { name: string; type: string }) =>
-                !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
-            ),
-          }
-        : undefined;
-      expect(metaWithoutRandom(withoutWebhookRl, inst.id)).not.toMatch(/hook/i);
+      if (!sc) throw new Error("Missing uploaded script");
+      expectReleaseBindings(sc.metadata.bindings);
       const audit = s
         .db()
         .prepare(
@@ -2612,7 +2580,7 @@ describe("WfpProvisioner.create", () => {
         expect(by).toEqual(
           Object.fromEntries(
             tplRl.flatMap((r, k) =>
-              isHookBinding({ name: r.name, type: "ratelimit" })
+              testOnlyNames.has(r.name)
                 ? []
                 : [[r.name, String(row.rl_ns + k)]],
             ),
@@ -2621,10 +2589,7 @@ describe("WfpProvisioner.create", () => {
         ids.push(...Object.values(by as Record<string, string>));
       }
       expect(new Set(ids).size).toBe(
-        2 *
-          tplRl.filter(
-            (r) => !isHookBinding({ name: r.name, type: "ratelimit" }),
-          ).length,
+        2 * tplRl.filter((r) => !testOnlyNames.has(r.name)).length,
       );
       for (const r of tplRl) expect(ids).not.toContain(r.namespace_id);
     });
@@ -2696,24 +2661,17 @@ describe("WfpProvisioner.create", () => {
           row.rl_ns +
             ((t.ratelimits ?? []) as Rl[]).findIndex((r) => r.name === n),
         );
-      return { t, meta, rl, slot, id: inst.id };
+      return { t, meta, rl, slot };
     };
 
     it.each(["staging", "prod"] as const)(
       "a %s release create has no hook binding even when the template has RL_HOOKS",
       async (env) => {
-        const { t, meta, rl, slot, id } = await created(env, input());
-        expect(meta.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
-        const withoutWebhookRl = {
-          ...meta,
-          bindings: meta.bindings.filter(
-            (b) => !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
-          ),
-        };
-        expect(metaWithoutRandom(withoutWebhookRl, id)).not.toMatch(/hook/i);
+        const { t, meta, rl, slot } = await created(env, input());
+        expectReleaseBindings(meta.bindings);
         // The other limiters keep their rlNs + index slots.
         const rest = ((t.ratelimits ?? []) as Rl[]).filter(
-          (r) => r.name !== "RL_HOOKS",
+          (r) => !testOnlyNames.has(r.name),
         );
         expect(rl).toEqual(
           Object.fromEntries(rest.map((r) => [r.name, slot(r.name)])),
