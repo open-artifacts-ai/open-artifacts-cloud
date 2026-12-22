@@ -78,6 +78,7 @@ import {
   googleNewlyEnabled,
   isHookBinding,
   KNOWN_SECRETS,
+  newlyBoundDoClasses,
   parseTemplate,
   scriptSubdomainSettings,
   type Template,
@@ -359,6 +360,15 @@ export interface WfpOptions {
   /** Tests only: verify_clean's reads (VERIFY_CLEAN_ATTEMPTS) and their spacing. */
   verifyCleanAttempts?: number;
   verifyCleanIntervalMs?: number;
+  /**
+   * Phase 2D: when true, an existing-script upload whose target release both
+   * introduces a new Durable Object class and binds it runs an automated
+   * two-step upload (Step A: migrate with newly bound DO bindings omitted;
+   * Step B: attach full bindings with keep_assets: true and no migrations)
+   * instead of refusing with DoStepRequired. Stays false by default until the
+   * live staging WFP spike retires assertDoClassesShipFirst / DoStepRequired.
+   */
+  autoTwoStepDoUpload?: boolean;
 }
 
 /**
@@ -1045,22 +1055,7 @@ export function assertDoClassesShipFirst(
   t: Template,
   live: string | null,
 ): void {
-  const all = (t.migrations ?? []) as Record<string, unknown>[];
-  const at = live === null ? -1 : tagsOf(t).indexOf(live);
-  if (live !== null && at < 0)
-    throw new Error(
-      `the live Durable Object migration tag ${live} is not in this release; forward-fix only`,
-    );
-  const added = all
-    .slice(at + 1)
-    .flatMap((m) => [
-      ...((m.new_classes ?? []) as string[]),
-      ...((m.new_sqlite_classes ?? []) as string[]),
-    ]);
-  const bound = (
-    (t.durable_objects?.bindings ?? []) as { class_name: string }[]
-  ).map((b) => b.class_name);
-  const both = added.filter((c) => bound.includes(c));
+  const both = newlyBoundDoClasses(t, live);
   if (both.length > 0)
     throw new Error(
       `this release adds Durable Object class ${both.join(", ")} and binds it in the same version; a class ships one release before the code that uses it: upgrade first to a release that adds it unbound, then to this one`,
@@ -1247,6 +1242,8 @@ interface UploadOut {
   reached: string | null;
   /** True from just before a script upload is sent until Cloudflare definitely refuses it. */
   maybe: boolean;
+  /** True once Step A of a two-step DO upload has succeeded on Cloudflare. */
+  stepALanded?: boolean;
 }
 
 /** A 4xx from Cloudflare: the request was refused and changed nothing. */
@@ -2908,7 +2905,9 @@ export class WfpProvisioner {
       tag: string | null;
       mode: "create" | "update";
       secrets: Record<string, string>;
-      assetsJwt: string;
+      assetsJwt?: string;
+      keepAssets?: boolean;
+      omitDoClasses?: readonly string[];
       /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
       broker: boolean;
     },
@@ -2934,7 +2933,11 @@ export class WfpProvisioner {
         mode: r.mode,
         secrets: known,
         mainModule: b.mainModule,
-        assetsJwt: r.assetsJwt,
+        ...(r.assetsJwt !== undefined ? { assetsJwt: r.assetsJwt } : {}),
+        ...(r.keepAssets !== undefined ? { keepAssets: r.keepAssets } : {}),
+        ...(r.omitDoClasses !== undefined
+          ? { omitDoClasses: r.omitDoClasses }
+          : {}),
         template: b.template,
       },
     );
@@ -3148,6 +3151,10 @@ export class WfpProvisioner {
         tags,
         send,
         broker: this.o.brokerEnabled === true,
+        onStepAMigrated: async (migratedTag) => {
+          await this.hold();
+          await this.write({ do_migration_tag: migratedTag });
+        },
         out,
       });
       sent = up;
@@ -3313,18 +3320,31 @@ export class WfpProvisioner {
     send: Record<string, string>;
     probe?: boolean;
     onLive?: (live: string | null) => void;
+    /** Called immediately after Step A of a two-step DO upload lands, to persist the migrated tag. */
+    onStepAMigrated?: (tag: string) => Promise<void>;
     /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
     broker: boolean;
     /** Filled as the upload goes: the tag reached, and whether it may have landed. */
     out?: UploadOut;
   }): Promise<UploadMetadata> {
     const { cf, env, target } = this;
+    const autoTwoStep = this.o.autoTwoStepDoUpload === true;
     let sent: UploadMetadata | undefined;
     const render = (
       mods: { mainModule: string },
       template: Template,
       tag: string | null,
-      jwt: string,
+      opts:
+        | {
+            assetsJwt: string;
+            keepAssets?: undefined;
+            omitDoClasses?: readonly string[];
+          }
+        | {
+            assetsJwt?: undefined;
+            keepAssets: true;
+            omitDoClasses?: readonly string[];
+          },
     ) =>
       this.metadata(
         u.id,
@@ -3337,17 +3357,26 @@ export class WfpProvisioner {
           tag,
           mode: u.exists ? "update" : "create",
           secrets: u.send,
-          assetsJwt: jwt,
+          ...(opts.assetsJwt !== undefined
+            ? { assetsJwt: opts.assetsJwt }
+            : { keepAssets: true }),
+          ...(opts.omitDoClasses !== undefined
+            ? { omitDoClasses: opts.omitDoClasses }
+            : {}),
           broker: u.broker,
         },
       );
     /** Every script PUT: `maybe` is true from just before it until Cloudflare refuses it. */
-    const send = async (meta: UploadMetadata, modules: Module[]) => {
+    const send = async (
+      meta: UploadMetadata,
+      modules: Module[],
+      keepMaybeOnRefusal = false,
+    ) => {
       if (u.out) u.out.maybe = true;
       try {
         await cf.scriptUpload(target, u.script, meta, modules);
       } catch (e) {
-        if (u.out && refusedByCf(e)) u.out.maybe = false;
+        if (u.out && refusedByCf(e) && !keepMaybeOnRefusal) u.out.maybe = false;
         throw e;
       }
     };
@@ -3356,12 +3385,48 @@ export class WfpProvisioner {
       const mods = await this.readModules(u.rec);
       const assets = await this.readAssets(u.rec);
       const template = await this.readTemplate(u.rec);
+      const newlyBound =
+        !probe && u.exists && autoTwoStep
+          ? newlyBoundDoClasses(template, tag)
+          : [];
       const { jwt } = await cf.assetsUpload(target, u.script, assets);
-      const meta = render(mods, template, tag, jwt);
-      if (probe && meta.migrations) meta.migrations.old_tag = PROBE_TAG;
-      assertOwnResource(u.script, env);
-      await send(meta, mods.modules);
-      sent = meta;
+      if (newlyBound.length > 0) {
+        // Automated two-step DO upload (Phase 2D):
+        // Step A migrates the new DO class(es) while omitting only their bindings
+        // (already-live DO bindings remain attached). Step B then attaches the
+        // full bindings with keep_assets: true and no migrations.
+        const stepAMeta = render(mods, template, tag, {
+          assetsJwt: jwt,
+          omitDoClasses: newlyBound,
+        });
+        assertOwnResource(u.script, env);
+        await send(stepAMeta, mods.modules);
+        const migratedTag = stepAMeta.migrations?.new_tag ?? tag;
+        if (u.out) {
+          u.out.reached = migratedTag;
+          u.out.stepALanded = true;
+        }
+        if (migratedTag !== null) {
+          await u.onStepAMigrated?.(migratedTag);
+          this.notes.push(
+            `do-two-step: migrated to ${migratedTag} unbound (${newlyBound.join(", ")}), attaching bindings with keep_assets`,
+          );
+        }
+        const stepBMeta = render(mods, template, migratedTag, {
+          keepAssets: true,
+        });
+        assertOwnResource(u.script, env);
+        await send(stepBMeta, mods.modules, true);
+        sent = stepBMeta;
+      } else {
+        const meta = render(mods, template, tag, { assetsJwt: jwt });
+        if (probe && meta.migrations) meta.migrations.old_tag = PROBE_TAG;
+        assertOwnResource(u.script, env);
+        await send(meta, mods.modules);
+        sent = meta;
+        // What the script now runs: the new tag when steps went, else the one sent against.
+        if (u.out) u.out.reached = meta.migrations?.new_tag ?? tag;
+      }
       // keep_bindings keeps every secret, so a key the platform no longer has
       // is deleted here (open-artifacts#2479): absent there is absent here.
       if (u.exists && u.m.sitekey === null) {
@@ -3386,8 +3451,6 @@ export class WfpProvisioner {
         await this.dropOptoutKey(u.script, u.broker);
         await this.dropMemberKey(u.script, u.broker);
       }
-      // What the script now runs: the new tag when steps went, else the one sent against.
-      if (u.out) u.out.reached = meta.migrations?.new_tag ?? tag;
     };
     let journal = u.exists ? u.journal : null;
     if (u.probe && u.exists) {
@@ -3398,7 +3461,12 @@ export class WfpProvisioner {
       try {
         live = await this.probeTag(
           u.script,
-          render(mods, template, null, "probe"),
+          render(mods, template, null, {
+            assetsJwt: "probe",
+            ...(autoTwoStep
+              ? { omitDoClasses: newlyBoundDoClasses(template, null) }
+              : {}),
+          }),
           mods.modules,
         );
       } catch (e) {
@@ -4442,6 +4510,37 @@ export class WfpProvisioner {
   }
 
   /**
+   * Forward-fix check for automated two-step DO uploads: still refuses an
+   * unknown/foreign live DO tag, while permitting newly introduced bound
+   * classes that uploadRelease() ships in two steps.
+   */
+  private knownDoTagRule(t: Template): (live: string | null) => void {
+    return (live) => {
+      try {
+        newlyBoundDoClasses(t, live);
+      } catch (e) {
+        throw new ProvisionRefused((e as Error).message, "invalid_state");
+      }
+    };
+  }
+
+  /** Pre-flight forward-fix DO tag check when autoTwoStepDoUpload is enabled. */
+  private checkKnownDoTag(
+    id: InstallId,
+    t: Template,
+    live: string | null,
+  ): void {
+    try {
+      newlyBoundDoClasses(t, live);
+    } catch (e) {
+      throw new ProvisionRefused(
+        `install ${id}: ${(e as Error).message}`,
+        "invalid_state",
+      );
+    }
+  }
+
+  /**
    * The DO rule before upgrade's claim. A refusal names the install and, when
    * the published versions are known, the release it must take first, so the
    * fleet's halt says what a person does next (#1343).
@@ -4601,7 +4700,9 @@ export class WfpProvisioner {
       version: to,
       bundle: m.testHooks ? "redline" : "release",
     });
-    await this.doRuleOrStep(id, from, to, rel, row.do_migration_tag);
+    if (this.o.autoTwoStepDoUpload === true)
+      this.checkKnownDoTag(id, rel.template, row.do_migration_tag);
+    else await this.doRuleOrStep(id, from, to, rel, row.do_migration_tag);
     const { d1Id, kvId } = await this.liveInstall(row, m);
     await this.checkMigrationOrder(rel, d1Id);
     const restorePoint = await this.migrationHold(
@@ -4629,6 +4730,7 @@ export class WfpProvisioner {
 
     await this.claim(row, ["active"], "upgrading", "upgrade", ["upgrading"]);
     let uploaded = false;
+    const out: UploadOut = { reached: null, maybe: false };
     try {
       const mintForCheck = await this.ciTokenUnderLease(
         d1Id,
@@ -4658,7 +4760,6 @@ export class WfpProvisioner {
       // upgrading under its lease; the job's retry sees it upgrading and runs.
       if (o.testFailCheck === "kill" && row.state !== "upgrading")
         throw new LostLease("injected kill (testFailCheck)");
-      const out: UploadOut = { reached: null, maybe: false };
       await this.hold();
       const sent = await this.uploadRelease({
         id,
@@ -4673,7 +4774,14 @@ export class WfpProvisioner {
         tags: tagsOf(rel.template),
         send: {},
         probe: true,
-        onLive: this.doRule(rel.template),
+        onLive:
+          this.o.autoTwoStepDoUpload === true
+            ? this.knownDoTagRule(rel.template)
+            : this.doRule(rel.template),
+        onStepAMigrated: async (migratedTag) => {
+          await this.hold();
+          await this.write({ do_migration_tag: migratedTag });
+        },
         broker: row.broker_kid !== null,
         out,
       });
@@ -4758,7 +4866,7 @@ export class WfpProvisioner {
       return { id, from, to, ok: true, rolledBack: false };
     } catch (e) {
       if (e instanceof LostLease) throw e;
-      if (!uploaded && !(e instanceof ProbeAccepted)) {
+      if (!uploaded && !out.stepALanded && !(e instanceof ProbeAccepted)) {
         await this.releaseQuietly("active", e);
         throw e;
       }
@@ -5300,7 +5408,14 @@ export class WfpProvisioner {
           tags: tagsOf(rel.template),
           send,
           probe: true,
-          onLive: this.doRule(rel.template),
+          onLive:
+            this.o.autoTwoStepDoUpload === true
+              ? this.knownDoTagRule(rel.template)
+              : this.doRule(rel.template),
+          onStepAMigrated: async (migratedTag) => {
+            await this.hold();
+            await this.write({ do_migration_tag: migratedTag });
+          },
           broker: row.broker_kid !== null,
           out,
         });

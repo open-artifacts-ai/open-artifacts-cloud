@@ -26,6 +26,7 @@ export interface FakeScript {
   modules: Map<string, { type: string; bytes: Uint8Array }>;
   secrets: Map<string, string>;
   migrationTag: string | null;
+  migratedClasses: Set<string>;
   hasAssets: boolean;
   subdomain?: { enabled: boolean; previews_enabled: boolean };
   uploads: number;
@@ -213,6 +214,12 @@ export class FakeCf {
   dispatch?: { hostsKvId: string; ns: string | null };
   /** Accept any old_tag (a Cloudflare that does not check the DO tag; R-L3). */
   ignoreMigrationTag = false;
+  /**
+   * Enforce Cloudflare's #1315 / 10061 rule on existing-script updates: refuse
+   * binding a Durable Object class that is not already migrated (including one
+   * introduced in the same upload), and refuse duplicate class migrations.
+   */
+  enforceDoClassBeforeBind = false;
   /** /healthz override for a script (e.g. to simulate a slow start). */
   health?: (s: FakeScript) => unknown;
   /**
@@ -875,6 +882,8 @@ export class FakeCf {
     if (!modules.has(meta.main_module)) return fail(400, "main module missing");
     // Durable Object migrations (spike-verified behaviour).
     let tag = prev?.migrationTag ?? null;
+    const prevClasses = new Set<string>(prev?.migratedClasses ?? []);
+    const introduced: string[] = [];
     if (meta.migrations) {
       const sent = meta.migrations.old_tag ?? "";
       if (sent !== (tag ?? "") && !this.ignoreMigrationTag)
@@ -883,7 +892,43 @@ export class FakeCf {
           `Actor migration tag precondition failed, got tag '${sent}' when expected tag is '${tag ?? ""}'`,
           10079,
         );
+      for (const step of (meta.migrations.steps ?? []) as {
+        new_classes?: string[];
+        new_sqlite_classes?: string[];
+      }[]) {
+        for (const cls of [
+          ...(step.new_classes ?? []),
+          ...(step.new_sqlite_classes ?? []),
+        ]) {
+          if (this.enforceDoClassBeforeBind && prevClasses.has(cls))
+            return fail(
+              400,
+              `Durable Object class '${cls}' is already migrated`,
+              10061,
+            );
+          introduced.push(cls);
+        }
+      }
       tag = meta.migrations.new_tag;
+    }
+    const migratedClasses = new Set<string>([...prevClasses, ...introduced]);
+    if (this.enforceDoClassBeforeBind) {
+      const allowedBound = prev ? prevClasses : migratedClasses;
+      for (const b of (meta.bindings ?? []) as {
+        type?: string;
+        class_name?: string;
+      }[]) {
+        if (
+          b.type === "durable_object_namespace" &&
+          typeof b.class_name === "string" &&
+          !allowedBound.has(b.class_name)
+        )
+          return fail(
+            400,
+            `Cannot bind Durable Object class '${b.class_name}' before its migration has shipped (#1315)`,
+            10061,
+          );
+      }
     }
     let hasAssets = prev?.hasAssets ?? false;
     if (meta.assets?.jwt !== undefined) {
@@ -907,6 +952,7 @@ export class FakeCf {
       modules,
       secrets,
       migrationTag: tag,
+      migratedClasses,
       hasAssets,
       subdomain: prev?.subdomain,
       uploads: (prev?.uploads ?? 0) + 1,

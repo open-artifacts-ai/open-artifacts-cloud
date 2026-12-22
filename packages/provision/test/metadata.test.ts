@@ -21,7 +21,10 @@ import {
   userWorkerMetadata,
 } from "../src/index.js";
 import { loadTemplate } from "../src/internal/template.js";
-import { durableObjectIntroductions } from "../src/metadata.js";
+import {
+  durableObjectIntroductions,
+  newlyBoundDoClasses,
+} from "../src/metadata.js";
 import {
   type BindingsManifest,
   expectReleaseBindings,
@@ -1692,5 +1695,109 @@ describe("page_chat feature flag (staging and test-hook installs only)", () => {
 
   it("no standalone PAGE_CHAT var is in HOSTED_ADDED", () => {
     expect(HOSTED_ADDED).not.toContain("PAGE_CHAT");
+  });
+});
+
+describe("Phase 2D: newlyBoundDoClasses and omitDoClasses", () => {
+  const baseMigrations = [
+    { tag: "v1", new_sqlite_classes: ["ArtifactRuntime"] },
+    { tag: "v2", new_sqlite_classes: ["DirectorySync"] },
+  ];
+  const makeTpl = (
+    extraMigrations: Record<string, unknown>[],
+    extraBindings: { name: string; class_name: string }[],
+  ): Template => ({
+    ...tpl,
+    migrations: [...baseMigrations, ...extraMigrations],
+    durable_objects: {
+      bindings: [
+        { name: "ARTIFACT_RUNTIME", class_name: "ArtifactRuntime" },
+        { name: "DIRECTORY_SYNC", class_name: "DirectorySync" },
+        ...extraBindings,
+      ],
+    },
+  });
+
+  it("returns empty when live tag is already latest or new classes are unbound", () => {
+    const unbound = makeTpl(
+      [{ tag: "v3", new_sqlite_classes: ["StreamHub"] }],
+      [],
+    );
+    expect(newlyBoundDoClasses(unbound, "v2")).toEqual([]);
+    expect(newlyBoundDoClasses(unbound, "v3")).toEqual([]);
+  });
+
+  it("detects newly bound new_sqlite_classes and new_classes across multi-tag jumps", () => {
+    const multi = makeTpl(
+      [
+        { tag: "v3", new_sqlite_classes: ["StreamHub"] },
+        {
+          tag: "v4",
+          new_classes: ["LegacyRoom"],
+          new_sqlite_classes: ["UnboundHelper"],
+        },
+      ],
+      [
+        { name: "STREAM_HUB", class_name: "StreamHub" },
+        { name: "LEGACY_ROOM", class_name: "LegacyRoom" },
+      ],
+    );
+    expect(newlyBoundDoClasses(multi, "v2")).toEqual([
+      "StreamHub",
+      "LegacyRoom",
+    ]);
+    expect(newlyBoundDoClasses(multi, "v3")).toEqual(["LegacyRoom"]);
+    expect(newlyBoundDoClasses(multi, "v4")).toEqual([]);
+  });
+
+  it("refuses an unknown/foreign live migration tag", () => {
+    const t = makeTpl([], []);
+    expect(() => newlyBoundDoClasses(t, "v99")).toThrow(/forward-fix only/);
+  });
+
+  it("omitDoClasses strips only the target DO bindings while keeping live DOs and typed manifest invariants", () => {
+    const stepA = userWorkerMetadata(
+      inst(),
+      res({
+        template: tpl,
+        doMigrationTag: "v5",
+        mode: "update",
+        secrets: {},
+        omitDoClasses: ["StreamHub", "AssistantAgent"],
+      }),
+    );
+    const stepB = userWorkerMetadata(
+      inst(),
+      res({
+        template: tpl,
+        doMigrationTag:
+          (tpl.migrations as { tag: string }[]).at(-1)?.tag ?? null,
+        mode: "update",
+        secrets: {},
+        assetsJwt: undefined,
+        keepAssets: true,
+      }),
+    );
+    const doClasses = (m: { bindings: Binding[] }) =>
+      m.bindings
+        .filter((b) => b.type === "durable_object_namespace")
+        .map((b) => String(b.class_name));
+    expect(doClasses(stepA)).not.toContain("StreamHub");
+    expect(doClasses(stepA)).not.toContain("AssistantAgent");
+    expect(doClasses(stepA)).toContain("ArtifactRuntime");
+    expect(doClasses(stepA)).toContain("DocRoom");
+    expect(stepA.migrations).toBeDefined();
+    expect(stepA.assets.jwt).toBe("jwt");
+    expect(stepA.keep_assets).toBeUndefined();
+
+    expect(stepB.migrations).toBeUndefined();
+    expect(stepB.assets.jwt).toBeUndefined();
+    expect(stepB.keep_assets).toBe(true);
+    expect(doClasses(stepB)).toEqual(
+      expect.arrayContaining(["ArtifactRuntime", "DocRoom"]),
+    );
+
+    expectReleaseBindings(stepA.bindings);
+    expectReleaseBindings(stepB.bindings);
   });
 });

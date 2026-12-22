@@ -1,14 +1,41 @@
-// #1188: the mock-parity cases (packages/provisioning-contract/test/
-// mock-parity.ts) against the worker, through invokeRoute as an admin, on D1
-// seeded with the MSW mock's own starting world (mockWorld).
+// #1188: the mock-parity cases (@oa/provisioning-contract/mock-parity)
+// against the worker, through invokeRoute as an admin, on D1 seeded with the
+// MSW mock's own starting world (mockWorld).
 import { mockWorld } from "@oa/provisioning-contract";
-import { beforeEach } from "vitest";
-import {
-  mockParity,
-  type ParityDriver,
-} from "../../../packages/provisioning-contract/test/mock-parity.js";
+import { beforeEach, describe, expect, it } from "vitest";
 import { call } from "./call.js";
 import { ADMIN_P, fakeEnv, insert, jobId, next, resetDb } from "./fakes.js";
+
+type ParityRoute = "R2" | "R14" | "R17";
+type ParityDriver = {
+  mock: boolean;
+  fresh: () => Promise<void>;
+  call: (
+    route: ParityRoute,
+    input?: {
+      params?: Record<string, string>;
+      query?: Record<string, string>;
+    },
+  ) => Promise<{ status: number; body: unknown }>;
+  addPendingSignup: (slug: string, email: string) => Promise<void>;
+};
+
+type ParityTestApi = {
+  describe: typeof describe;
+  expect: typeof expect;
+  it: typeof it;
+};
+
+type MockParityModule = {
+  mockParity: (d: ParityDriver, api?: ParityTestApi) => string[];
+};
+
+// Transitional dynamic import so typecheck passes while main is pinned on
+// v0.615.0 (before `@oa/provisioning-contract/mock-parity` was exported in
+// v0.616.0); vitest.config.ts aliases it on v0.615.0 and resolves the real
+// package export on v0.616.0+.
+const mockParitySpecifier: string = "@oa/provisioning-contract/mock-parity";
+const { mockParity } = (await import(mockParitySpecifier)) as MockParityModule;
 
 beforeEach(() => resetDb());
 
@@ -163,4 +190,4 @@ const worker: ParityDriver = {
   },
 };
 
-mockParity(worker);
+mockParity(worker, { describe, expect, it });
