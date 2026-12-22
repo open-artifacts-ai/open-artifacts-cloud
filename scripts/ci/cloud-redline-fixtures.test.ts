@@ -157,3 +157,31 @@ it("accepts revision zero only for an isolated candidate before the first bus se
     })),
   ).rejects.toThrow("missing leased");
 });
+
+it("keeps a gate-only branch dry run in practice through preparation, acquisition and finish", async () => {
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "ready", revision: 0 })
+    .mockResolvedValueOnce({
+      status: "ready",
+      revision: 0,
+      attempt: "123-1",
+      bindings: { "rl-a": {} },
+    })
+    .mockResolvedValueOnce({ status: "passed" });
+  const practice = { tag, full: false, practice: true };
+  await admit({ ...practice, action: "acquire" }, request);
+  await admit({ ...practice, action: "finish", passed: true }, request);
+  expect(
+    request.mock.calls.map(([r]) => [r.action, r.suite, r.practice]),
+  ).toEqual([
+    ["prepare", "candidate", true],
+    ["acquire", "candidate", true],
+    ["finish", "candidate", true],
+  ]);
+  await expect(
+    admit({ ...practice, action: "acquire" }, async () => ({
+      status: "observe",
+    })),
+  ).rejects.toThrow("workspace of this run's own");
+});

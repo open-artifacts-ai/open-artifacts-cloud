@@ -17,6 +17,10 @@ on:
       tag:
         description: "The release staging runs (vX.Y.Z)"
         required: true
+      gate_only:
+        description: "Use a fresh staging workspace for the release smoke and @gate specs. Off runs the full nightly set."
+        type: boolean
+        default: false
       public_branch:
         description: "A branch of open-artifacts-ai/open-artifacts"
         required: true
@@ -27,8 +31,8 @@ on:
 permissions: {}
 
 jobs:
-  # A gate run and this one would both bring rl-a up and run the R26 revoke,
-  # which rotates rl-a's hook key: one would cut the other off. Whether the
+  # A full dry run can share retained workspaces with the nightly. Their
+  # R26 revokes would cut one another off. Whether the
   # callee's own `concurrency: redline` holds for a called run is not
   # documented, so refuse to start while any redline-staging run (or another
   # dry run) is queued or running. A check, not a lock: dispatch by hand, when
@@ -70,7 +74,10 @@ jobs:
       tag: ${{ inputs.tag }}
       t19_public_branch: ${{ inputs.public_branch }}
       t19_public_sha: ${{ inputs.public_sha }}
-      t19_full: true
+      # Both modes are practice. The shorter run must never record a
+      # candidate result or fall back to the retained nightly fixtures.
+      fixture_practice: true
+      t19_full: ${{ !inputs.gate_only }}
     # Staging only. The T19 job itself references no secrets.
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -118,7 +118,7 @@ on:
         type: string
         required: false
         default: ""
-      # The nightly and the dry run pass true: T19 runs every spec. Unset (a gate
+      # Nightly and full branch runs pass true for every spec. Unset (a gate
       # dispatch can't set it, workflow_dispatch has no such input) it runs only
       # the specs tagged @gate, the short happy path that blocks a release.
       t19_full:
@@ -504,7 +504,7 @@ jobs:
           if [ -n "${GITHUB_ENV:-}" ]; then echo "T19_TESTED_VERSION=$T19_EXPECT_VERSION" >> "$GITHUB_ENV"; fi
           # The set (the user's "trim", 2026-11-18): a gate run (T19_FULL unset)
           # runs only the specs tagged @gate, which live beside the tests in
-          # apps/dashboard/e2e/staging; the nightly and the dry run (T19_FULL
+          # apps/dashboard/e2e/staging; nightly and full branch runs (T19_FULL
           # true) run every spec. A tag's public version without any @gate spec
           # falls back to every spec, never to none. The selection is counted
           # with --list first (with --shard, an empty --grep exits 0 on
