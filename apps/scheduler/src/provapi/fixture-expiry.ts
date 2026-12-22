@@ -493,8 +493,11 @@ export const INVENTORY = `SELECT
 export const ROLE_LAG = `SELECT f.role, max(0,?1-proof.value) AS lagMs FROM staging_fixtures f
   JOIN platform_state proof ON proof.key='platform_verified:'||?2
   WHERE f.role_state='retained' AND f.verified_version IS NOT ?2 AND f.role IN (${names(roles)})`;
-export const GUARDED_PHASE = `${DUE} AND (${PHASE})=?3 AND f.install_id=?2 AND f.generation=?4
-  AND f.lease_id=?5 AND f.expires_at=?6 AND f.signup_id IS ?7 AND ${EXPIRY_ALLOWED}`;
+// Keep the identity comparisons grouped. The exact phase match also
+// excludes rows whose phase is NULL, as required by DUE.
+export const GUARDED_PHASE = `(${SAFE} AND (${PHASE})=?3)
+  AND ((f.install_id=?2 AND f.generation=?4 AND f.lease_id=?5)
+    AND (f.expires_at=?6 AND f.signup_id IS ?7 AND ${EXPIRY_ALLOWED}))`;
 export const expiryParams = (f: ExpiryRow, now: number) => [
   now,
   f.install_id,
