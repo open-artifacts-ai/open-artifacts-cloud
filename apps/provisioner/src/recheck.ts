@@ -135,6 +135,35 @@ function authorizeExpiry(f: ExpiryRow, now: number) {
   return graceMs;
 }
 
+const jobRelease = `json_extract(CASE WHEN json_valid(j.args) THEN j.args END,'$.release')`;
+const expiryOwner = (
+  jobParam: string,
+  leaseParam: string,
+) => `j.id=${jobParam} AND j.install_id=?2 AND j.kind=?3 AND j.signup_id IS f.signup_id
+    AND j.workflow='manage_install' AND j.status='running' AND j.parent_job_id IS NULL
+    AND j.actor_kind='system' AND j.actor_key='${FIXTURE_ACTOR}' AND j.actor_label='staging-fixtures'
+    AND j.token_id IS NULL AND j.id=st.active_job_id
+    AND ${retryAllowed("j.kind", jobRelease)}
+    AND ((${leaseParam} IS NULL AND coalesce(i.lease_until,0)<=?1)
+      OR (i.lease=${leaseParam} AND i.lease_until>?1 AND i.topology='dedicated'))`;
+const expiryFrom = `${EXPIRY_FROM} JOIN jobs j ON j.install_id=f.install_id`;
+export const READ_EXPIRY = `SELECT ${EXPIRY_COLUMNS},${FAILED("j.kind")} AS tries,
+    ${jobRelease} AS release,j.args,j.request_id,j.body_hash FROM ${expiryFrom}
+    WHERE ${DUE} AND ${EXPIRY_ALLOWED} AND (${expiryOwner("?4", "?5")})`;
+// A CTE gives D1 room to expand the install_status view. Inlining the
+// guard in WHERE EXISTS exceeds its expression depth limit of 100.
+// Read and freeze the exact generation in the same statement.
+export const CLAIM_EXPIRY = `WITH candidate AS (
+    SELECT f.install_id FROM ${expiryFrom}
+    WHERE (${GUARDED_PHASE}) AND ((${expiryOwner("?8", "?9")})
+      AND (j.args=?10 AND j.request_id=?11 AND j.body_hash=?12))
+  )
+  UPDATE staging_fixtures SET
+    expiry_started_at=coalesce(expiry_started_at,?1),updated_at=?1,
+    expiry_cleanup_job=CASE WHEN ?13=1 AND ?3='purge' THEN ?8 ELSE expiry_cleanup_job END
+  WHERE install_id=?2 AND install_id IN (SELECT install_id FROM candidate)
+  RETURNING install_id`;
+
 // A job may refer only to its own install's *current* lease. An unleased
 // inspection is advisory. The conditional UPDATE below is the winner of
 // the race with a signed renewal. For shared and unallocated installs the
@@ -159,22 +188,8 @@ export async function checkExpiry(
   if (lease !== null && !lease.startsWith(leaseJobPart(jobHolder(jobId))))
     throw refused("foreign provisioner lease");
   const db = env.PLATFORM_DB;
-  const release = `json_extract(CASE WHEN json_valid(j.args) THEN j.args END,'$.release')`;
-  const owned = (
-    jobParam: string,
-    leaseParam: string,
-  ) => `j.id=${jobParam} AND j.install_id=?2 AND j.kind=?3 AND j.signup_id IS f.signup_id
-    AND j.workflow='manage_install' AND j.status='running' AND j.parent_job_id IS NULL
-    AND j.actor_kind='system' AND j.actor_key='${FIXTURE_ACTOR}' AND j.actor_label='staging-fixtures'
-    AND j.token_id IS NULL AND j.id=st.active_job_id
-    AND ${retryAllowed("j.kind", release)}
-    AND ((${leaseParam} IS NULL AND coalesce(i.lease_until,0)<=?1)
-      OR (i.lease=${leaseParam} AND i.lease_until>?1 AND i.topology='dedicated'))`;
-  const from = `${EXPIRY_FROM} JOIN jobs j ON j.install_id=f.install_id`;
   const row = await db
-    .prepare(`SELECT ${EXPIRY_COLUMNS},${FAILED("j.kind")} AS tries,
-    ${release} AS release,j.args,j.request_id,j.body_hash FROM ${from}
-    WHERE ${DUE} AND ${EXPIRY_ALLOWED} AND ${owned("?4", "?5")}`)
+    .prepare(READ_EXPIRY)
     .bind(now, installId, kind, jobId, lease)
     .first<
       ExpiryRow & { args: string; request_id: string; body_hash: string }
@@ -190,12 +205,7 @@ export async function checkExpiry(
   const graceMs = authorizeExpiry(row, now);
   if (claim) {
     const ok = await db
-      .prepare(`UPDATE staging_fixtures SET
-      expiry_started_at=coalesce(expiry_started_at,?1),updated_at=?1,
-      expiry_cleanup_job=CASE WHEN ?13=1 AND ?3='purge' THEN ?8 ELSE expiry_cleanup_job END
-      WHERE install_id=?2 AND EXISTS (SELECT 1 FROM ${from}
-        WHERE ${GUARDED_PHASE} AND ${owned("?8", "?9")} AND j.args=?10 AND j.request_id=?11 AND j.body_hash=?12)
-      RETURNING install_id`)
+      .prepare(CLAIM_EXPIRY)
       .bind(
         ...expiryParams(row, now),
         jobId,

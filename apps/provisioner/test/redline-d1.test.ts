@@ -3,6 +3,7 @@ import { beforeAll, expect, it } from "vitest";
 import { splitSql } from "../../../packages/provision/test/fake-cf.js";
 import { DISCARD_INTERACTIVE } from "../../scheduler/src/provapi/fixture-expiry.js";
 import { busUpdate } from "../../scheduler/src/provapi/fixture-suspension.js";
+import { CLAIM_EXPIRY, READ_EXPIRY } from "../src/recheck.js";
 import {
   SEAL_CREDENTIAL,
   SEAL_RETAINED,
@@ -27,6 +28,8 @@ it.each([
   ["retained sealing", SEAL_RETAINED, 4],
   ["bus suspend", busUpdate(true), 3],
   ["bus resume", busUpdate(false), 3],
+  ["fixture expiry read", READ_EXPIRY, 5],
+  ["fixture expiry claim", CLAIM_EXPIRY, 13],
   ["signed discard", DISCARD_INTERACTIVE, 4],
 ] as const)(
   "D1 accepts %s against the platform schema",

@@ -843,6 +843,10 @@ it.each([true, false])(
       )
       .run(w.clock.t, first.installId);
     await p.execute(await p.phase(0, first.installId, "delete"));
+    expect(p.lookup(first.installId)?.expiry_started_at).toEqual(
+      expect.any(Number),
+    );
+    expect(p.lookup(second.installId)?.expiry_started_at).toBeNull();
     await p.execute(
       await p.phase(DISPOSABLE_GRACE_MS, first.installId, "purge"),
     );
