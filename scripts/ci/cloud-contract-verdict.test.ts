@@ -184,6 +184,40 @@ describe("verdict evaluation", () => {
     expect(status(verdict).status).toBe("needs_full_pin_evidence");
   });
 
+  it("clears a monotonic same-release DO class + binding addition and blocks tag reuse", () => {
+    const ok = evaluate(
+      edit((c) => {
+        c.durableObjects.NewFeatureDO = { tag: "v7", storage: "sqlite" };
+        c.bindings.NEW_FEATURE_DO = {
+          type: "durable_object_namespace",
+          className: "NewFeatureDO",
+        };
+      }),
+    );
+    expect(ok).toMatchObject({
+      verdict: "pass",
+      needsFullPinEvidence: false,
+      changeCount: 2,
+      reviewCount: 0,
+    });
+    expect(status(ok).status).toBe("clear");
+
+    const reused = evaluate(
+      edit((c) => {
+        c.durableObjects.NewFeatureDO = { tag: "v6", storage: "sqlite" };
+        c.bindings.NEW_FEATURE_DO = {
+          type: "durable_object_namespace",
+          className: "NewFeatureDO",
+        };
+      }),
+    );
+    expect(reused).toMatchObject({
+      verdict: "review_required",
+      reviewCount: 2,
+    });
+    expect(status(reused).status).toBe("review_required");
+  });
+
   it("asks for pin evidence on a dropped class or a moved upgrade floor", () => {
     for (const change of [
       (c: HostedContract) => {

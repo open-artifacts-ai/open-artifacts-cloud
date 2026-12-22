@@ -292,7 +292,7 @@ export function report(
   if (changes.length > 40) lines.push("  Additional changes omitted.");
   if (blocked.some((change) => change.table === "durableObjects"))
     lines.push(
-      "Introduce classes unbound under a fresh migration tag before activating their bindings.",
+      "Add Durable Object classes monotonically under a fresh migration tag; never reuse tags or remove or alter existing classes.",
     );
   if (blocked.some((change) => change.table === "migrations"))
     lines.push(

@@ -180,6 +180,41 @@ function additive(marker: HostedContract["migrations"][string]) {
   return marker === "additive-verified" || marker === "additive-reviewed";
 }
 
+const CANONICAL_DO_TAG = /^v([1-9]\d*)$/;
+
+function isMonotonicDurableObjects(
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  for (const [cls, intro] of Object.entries(base.durableObjects)) {
+    if (!isDeepStrictEqual(next.durableObjects[cls], intro)) return false;
+  }
+  return true;
+}
+
+function isFreshMonotonicDoTag(base: HostedContract, tag: string): boolean {
+  const match = CANONICAL_DO_TAG.exec(tag);
+  if (!match) return false;
+  const num = Number(match[1]);
+  for (const step of Object.values(base.durableObjects)) {
+    if (step.tag === tag) return false;
+    const baseMatch = CANONICAL_DO_TAG.exec(step.tag);
+    if (baseMatch && num <= Number(baseMatch[1])) return false;
+  }
+  return true;
+}
+
+function compatibleDurableObjectAddition(
+  className: string,
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  if (!isMonotonicDurableObjects(base, next)) return false;
+  const intro = next.durableObjects[className];
+  if (!intro) return false;
+  return isFreshMonotonicDoTag(base, intro.tag);
+}
+
 export interface Change {
   table: Table;
   key: string;
@@ -265,35 +300,45 @@ function compatibleAddition(
     case "bindings": {
       const reviewed = REVIEWED_BINDING_ADDITIONS.get(key);
       if (reviewed) return isDeepStrictEqual(next.bindings[key], reviewed);
-      // #996 wired the cloud Workers. Public #5369 introduced v7 unbound,
-      // then #5389 activated exactly this namespace in a later release.
-      const step = { tag: "v7", storage: "sqlite" };
-      return (
-        key === "ASSISTANT_AGENT" &&
-        isDeepStrictEqual(next.bindings[key], {
-          type: "durable_object_namespace",
-          className: "AssistantAgent",
-        }) &&
-        isDeepStrictEqual(base.durableObjects.AssistantAgent, step) &&
-        isDeepStrictEqual(next.durableObjects.AssistantAgent, step) &&
-        !Object.values(base.bindings).some(
+      const binding = next.bindings[key];
+      if (binding.type !== "durable_object_namespace") return false;
+      // Hook-like binding names are refused on production non-test installs.
+      if (/hook/i.test(key) || key === "TEST_DOMAIN") return false;
+      const target = binding.className;
+      if (!Object.hasOwn(next.durableObjects, target)) return false;
+      if (!isMonotonicDurableObjects(base, next)) return false;
+      // Refuse duplicate/alias bindings to a DO class that is already bound in
+      // base or bound more than once in next.
+      if (
+        Object.values(base.bindings).some(
           (b) =>
-            b.type === "durable_object_namespace" &&
-            b.className === "AssistantAgent",
+            b.type === "durable_object_namespace" && b.className === target,
         )
-      );
+      )
+        return false;
+      if (
+        Object.values(next.bindings).filter(
+          (b) =>
+            b.type === "durable_object_namespace" && b.className === target,
+        ).length !== 1
+      )
+        return false;
+      // Phase 2D: WfpProvisioner executes automated two-step DO uploads by
+      // default, so binding either a newly added DO class in the same release
+      // (fresh monotonic tag) or an unchanged previously unbound DO class from
+      // base is safe without a separate cloud PR.
+      return Object.hasOwn(base.durableObjects, target)
+        ? isDeepStrictEqual(
+            base.durableObjects[target],
+            next.durableObjects[target],
+          )
+        : isFreshMonotonicDoTag(base, next.durableObjects[target].tag);
     }
     case "durableObjects":
-      // Installs that already applied a tag never run that step again.
-      // A new step may introduce multiple classes, all still unbound.
-      return (
-        !Object.values(base.durableObjects).some(
-          (step) => step.tag === next.durableObjects[key].tag,
-        ) &&
-        !Object.values(next.bindings).some(
-          (b) => b.type === "durable_object_namespace" && b.className === key,
-        )
-      );
+      // Phase 2D: adding new DO classes (unbound or bound in the same release)
+      // is safe when monotonic and non-destructive: existing classes stay
+      // intact and the new tag is fresh and strictly greater than prior tags.
+      return compatibleDurableObjectAddition(key, base, next);
     case "routes": {
       const reviewedRoute = REVIEWED_ROUTE_ADDITIONS.get(key);
       if (reviewedRoute) {

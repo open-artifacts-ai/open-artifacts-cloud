@@ -361,12 +361,12 @@ export interface WfpOptions {
   verifyCleanAttempts?: number;
   verifyCleanIntervalMs?: number;
   /**
-   * Phase 2D: when true, an existing-script upload whose target release both
-   * introduces a new Durable Object class and binds it runs an automated
-   * two-step upload (Step A: migrate with newly bound DO bindings omitted;
-   * Step B: attach full bindings with keep_assets: true and no migrations)
-   * instead of refusing with DoStepRequired. Stays false by default until the
-   * live staging WFP spike retires assertDoClassesShipFirst / DoStepRequired.
+   * Phase 2D: enabled by default (`autoTwoStepDoUpload !== false`). An
+   * existing-script upload whose target release both introduces a new Durable
+   * Object class and binds it runs an automated two-step upload (Step A:
+   * migrate with newly bound DO bindings omitted; Step B: attach full bindings
+   * with keep_assets: true and no migrations). Set `false` only for legacy
+   * compatibility tests of `DoStepRequired` / `assertDoClassesShipFirst`.
    */
   autoTwoStepDoUpload?: boolean;
 }
@@ -3328,7 +3328,7 @@ export class WfpProvisioner {
     out?: UploadOut;
   }): Promise<UploadMetadata> {
     const { cf, env, target } = this;
-    const autoTwoStep = this.o.autoTwoStepDoUpload === true;
+    const autoTwoStep = this.o.autoTwoStepDoUpload !== false;
     let sent: UploadMetadata | undefined;
     const render = (
       mods: { mainModule: string },
@@ -4700,7 +4700,7 @@ export class WfpProvisioner {
       version: to,
       bundle: m.testHooks ? "redline" : "release",
     });
-    if (this.o.autoTwoStepDoUpload === true)
+    if (this.o.autoTwoStepDoUpload !== false)
       this.checkKnownDoTag(id, rel.template, row.do_migration_tag);
     else await this.doRuleOrStep(id, from, to, rel, row.do_migration_tag);
     const { d1Id, kvId } = await this.liveInstall(row, m);
@@ -4775,7 +4775,7 @@ export class WfpProvisioner {
         send: {},
         probe: true,
         onLive:
-          this.o.autoTwoStepDoUpload === true
+          this.o.autoTwoStepDoUpload !== false
             ? this.knownDoTagRule(rel.template)
             : this.doRule(rel.template),
         onStepAMigrated: async (migratedTag) => {
@@ -5409,7 +5409,7 @@ export class WfpProvisioner {
           send,
           probe: true,
           onLive:
-            this.o.autoTwoStepDoUpload === true
+            this.o.autoTwoStepDoUpload !== false
               ? this.knownDoTagRule(rel.template)
               : this.doRule(rel.template),
           onStepAMigrated: async (migratedTag) => {
