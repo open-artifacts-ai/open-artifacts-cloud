@@ -287,6 +287,12 @@ export interface ResourceMetaInput {
   /** Exactly one of assetsJwt (assets were uploaded) and keepAssets. */
   assetsJwt?: string;
   keepAssets?: boolean;
+  /**
+   * Optional Durable Object class names whose durable_object_namespace
+   * bindings are omitted from this upload (Step A of automated two-step DO
+   * upload, so newly migrated classes ship unbound before Step B binds them).
+   */
+  omitDoClasses?: readonly string[];
   /** The release's server template (verified against the signed record). */
   template: Template;
   /**
@@ -386,6 +392,36 @@ export function durableObjectIntroductions(template: Template) {
     if (!introduced) throw new Error("missing Durable Object class step");
   }
   return classes;
+}
+
+/**
+ * Durable Object classes introduced by `template`'s migrations after `live`
+ * (via `new_classes` or `new_sqlite_classes`) that are also bound in
+ * `template.durable_objects.bindings`. Throws if a non-null `live` tag is
+ * absent from `template.migrations` (forward-fix only).
+ */
+export function newlyBoundDoClasses(
+  template: Template,
+  live: string | null,
+): string[] {
+  const all = (template.migrations ?? []) as Record<string, unknown>[];
+  const at = live === null ? -1 : all.findIndex((m) => m.tag === live);
+  if (live !== null && at < 0)
+    throw new Error(
+      `the live Durable Object migration tag ${live} is not in this release; forward-fix only`,
+    );
+  const added = all
+    .slice(at + 1)
+    .flatMap((m) => [
+      ...((m.new_classes ?? []) as string[]),
+      ...((m.new_sqlite_classes ?? []) as string[]),
+    ]);
+  const bound = new Set(
+    (
+      (template.durable_objects?.bindings ?? []) as { class_name: string }[]
+    ).map((b) => b.class_name),
+  );
+  return added.filter((c) => bound.has(c));
 }
 
 function migrationsFor(
@@ -618,15 +654,17 @@ export function userWorkerMetadata(
         name: e.binding,
         namespace_id: r.kvId,
       });
+  const omitDo = new Set(r.omitDoClasses ?? []);
   for (const e of (t.durable_objects?.bindings ?? []) as {
     name: string;
     class_name: string;
   }[])
-    bindings.push({
-      type: "durable_object_namespace",
-      name: e.name,
-      class_name: e.class_name,
-    });
+    if (!omitDo.has(e.class_name))
+      bindings.push({
+        type: "durable_object_namespace",
+        name: e.name,
+        class_name: e.class_name,
+      });
 
   const rls = (t.ratelimits ?? []) as {
     name: string;
