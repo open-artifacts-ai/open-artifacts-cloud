@@ -85,6 +85,7 @@ describe("wrangler-env.ts", () => {
       { entrypoint: "SharedTasks" },
       { binding: "REDLINE_NEW" },
       { environment: "prod" },
+      { environment: "production" },
       { environment: "staging" },
       { environment: null },
     ])

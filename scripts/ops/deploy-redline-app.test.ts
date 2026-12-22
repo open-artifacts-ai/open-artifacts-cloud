@@ -99,7 +99,13 @@ function run(
 
 describe("the isolated red-line Worker's release", () => {
   it("probes read-only, bundles without deploying, then deploys the exact tag (both bootstrap subset and full bindings)", () => {
-    for (const live of [coreBindings, fullBindings]) {
+    for (const live of [
+      coreBindings,
+      fullBindings,
+      fullBindings.map((b) =>
+        b.type === "service" ? { ...b, environment: "production" } : b,
+      ),
+    ]) {
       const probe = run("--probe", { SETTINGS: ok({ bindings: live }) });
       expect(probe.code, probe.err).toBe(0);
       expect(probe.deploys).toEqual([]);
@@ -255,7 +261,7 @@ describe("the isolated red-line Worker's release", () => {
     [
       "TENANT_CONFIG service has environment",
       (c: ReturnType<typeof cloneCfg>) => {
-        c.env.staging.services[0].environment = "prod";
+        c.env.staging.services[0].environment = "production";
       },
     ],
     [
