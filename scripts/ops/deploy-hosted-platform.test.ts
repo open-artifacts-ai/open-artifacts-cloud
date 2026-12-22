@@ -146,7 +146,10 @@ describe("deploy-hosted-platform.sh", () => {
           const at = bindings.findIndex(
             (b: { name: string }) => b.name === REDLINE[app][0]?.[0],
           );
-          const good = bindings[at];
+          const good = { ...bindings[at], environment: "production" };
+          bindings[at] = good;
+          const live = deploy();
+          expect(live.code, live.err).toBe(0);
           for (const over of [
             { service: "oa-s-shared-app" },
             { service: "oa-p-redline-app" },

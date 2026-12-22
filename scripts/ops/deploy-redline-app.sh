@@ -71,7 +71,9 @@ probe() {
   # Pre-deploy isolation check: allow only bindings declared by the isolated
   # staging config (the incoming tag may add isolated bindings, so an earlier
   # bootstrap may have a subset), while rejecting any extra/foreign binding,
-  # wrong type, qualified environment/jurisdiction, or remote/dispatched DO.
+  # wrong type, nondefault service environment, jurisdiction, or remote DO.
+  # Cloudflare reports "production" for the default environment even on
+  # oa-s-* Workers. The committed service must still omit environment.
   jq -e --arg app "$app" --slurpfile config "$cfg" '
     $config[0].env.staging as $s |
     .result.bindings as $b |
@@ -93,7 +95,8 @@ probe() {
       all(.name == "RECALL_INDEX" and .index_name == "oa-s-redline-recall")) and
     (oftype("service") |
       length == 1 and
-      all(.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig" and .environment == null)) and
+      all(.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig"
+          and (.environment == null or .environment == "production"))) and
     (oftype("durable_object_namespace") |
       any(.name == "WORKSPACE_DB" and .class_name == "WorkspaceDbDO") and
       all((.script_name == null or .script_name == $app)

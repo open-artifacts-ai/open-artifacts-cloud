@@ -734,6 +734,20 @@ describe("isolated staging release readback", () => {
   });
   const change = (name: string, extra: Record<string, unknown>) =>
     bindings.map((b) => (b.name === name ? { ...b, ...extra } : b));
+  it("accepts the default environment only for the isolated staging service", () => {
+    const live = change("TENANT_CONFIG", { environment: "production" });
+    expect(read("--after", {}, live).code).toBe(0);
+    for (const over of [
+      { service: "oa-p-provisioner" },
+      { entrypoint: "WorkspaceWakeConfig" },
+    ]) {
+      const wrong = change("TENANT_CONFIG", {
+        environment: "production",
+        ...over,
+      });
+      expect(read("--after", {}, wrong).code).toBe(1);
+    }
+  });
   it.each(
     [
       ...[

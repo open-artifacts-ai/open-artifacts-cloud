@@ -62,7 +62,8 @@ jq -e --arg app "$app" --slurpfile config "$cfg" '
   ] | sort) and
   (oftype("ratelimit") | map({name,namespace_id:(.namespace_id|tostring),simple}) | sort_by(.name)) ==
     ($s.ratelimits | sort_by(.name)) and
-  (oftype("service") | all(.environment == null)) and
+  # "production" is the default environment of the exact staging service below.
+  (oftype("service") | all(.environment == null or .environment == "production")) and
   (oftype("r2_bucket") | all(.jurisdiction == null)) and
   (oftype("service") | map({name, service, entrypoint})) ==
     [{name:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
