@@ -13,8 +13,7 @@ export class WorkflowEntrypoint<E = unknown, _P = unknown> {
     readonly env: E,
   ) {}
 }
-// The server's Durable Objects extend this; the sign-in tests import its
-// modules without running one.
+// The provisioner's own JobWait extends this (src/job-wait.ts).
 export class DurableObject<E = unknown> {
   constructor(
     readonly ctx: unknown,

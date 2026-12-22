@@ -1484,10 +1484,9 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
       problems: string[];
     };
   };
-  const server = async (): Promise<Server> =>
-    (await import(
-      /* @vite-ignore */ new URL("apps/server/src/auth/config.ts", ROOT).href
-    )) as Server;
+  // importActual with a type argument: the specifier stays a literal the
+  // import audit can read, and the server's Env stays out of this typecheck.
+  const server = () => vi.importActual<Server>("@oa/server/src/auth/config.ts");
   const renderedEnv = (s: S, id: string) => {
     const sc = s.scriptOf(id);
     const env: Record<string, unknown> = {};
@@ -1553,10 +1552,7 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
     expect(env.DIRECTORY_BROKER_URL).toBe(
       "https://directory.open-artifacts-staging.app",
     );
-    const { directoryTransport, HOSTED_NEEDS_BROKER } = (await import(
-      /* @vite-ignore */ new URL("apps/server/src/directory/transport.ts", ROOT)
-        .href
-    )) as {
+    const { directoryTransport, HOSTED_NEEDS_BROKER } = await vi.importActual<{
       directoryTransport(env: Record<string, unknown>): {
         kind: string;
         brokerUrl?: string;
@@ -1564,7 +1560,7 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
         problem?: string;
       };
       HOSTED_NEEDS_BROKER: string;
-    };
+    }>("@oa/server/src/directory/transport.ts");
     expect(directoryTransport({ ...env })).toMatchObject({
       kind: "broker",
       brokerUrl: "https://directory.open-artifacts-staging.app",
@@ -1709,12 +1705,10 @@ describe("validateHostedEnv across install variants", () => {
     for (const [k, v] of sc?.secrets ?? []) env[k] = v;
     return env;
   };
-  const loadValidator = async () =>
-    (await import(
-      /* @vite-ignore */ new URL("apps/server/src/hosted-env.ts", ROOT).href
-    )) as {
+  const loadValidator = () =>
+    vi.importActual<{
       validateHostedEnv(env: Record<string, unknown>): string[];
-    };
+    }>("@oa/server/src/hosted-env.ts");
 
   const withRecallAndAccess = (plan: "free" | "paid") => ({
     ...BASE_TEMPLATE,

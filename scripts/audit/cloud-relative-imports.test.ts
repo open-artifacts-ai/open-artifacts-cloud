@@ -1,5 +1,7 @@
-// No cloud relative imports into public apps or package sources.
-// Workspace packages own the public side of this boundary.
+// No cloud import reaches into a public app or package by path, written out
+// or computed (`import(new URL("apps/server/src/x.ts", ROOT).href)`).
+// Workspace packages own the public side of this boundary. Nothing may be
+// added here: a missing export goes into public first.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -48,7 +50,51 @@ function literalText(node: ts.Node | undefined): string | null {
   return null;
 }
 
-function collectModuleSpecifiers(file: string, source: string): string[] {
+function variableInitializers(sf: ts.SourceFile): Map<string, ts.Node[]> {
+  const found = new Map<string, ts.Node[]>();
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    )
+      found.set(node.name.text, [
+        ...(found.get(node.name.text) ?? []),
+        node.initializer,
+      ]);
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/**
+ * The path literals a computed specifier is built from: those in the
+ * expression, and in the initializers of the file's variables it names.
+ */
+function computedPaths(
+  expr: ts.Node,
+  initializers: ReadonlyMap<string, ts.Node[]>,
+): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) {
+      if (/^(\.\.?\/|apps\/|packages\/)/.test(node.text)) found.push(node.text);
+    } else if (ts.isIdentifier(node) && !seen.has(node.text)) {
+      seen.add(node.text);
+      for (const init of initializers.get(node.text) ?? []) visit(init);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(expr);
+  return found;
+}
+
+function collectModuleSpecifiers(
+  file: string,
+  source: string,
+): { written: string[]; computed: string[] } {
   const sf = ts.createSourceFile(
     file,
     source,
@@ -56,28 +102,36 @@ function collectModuleSpecifiers(file: string, source: string): string[] {
     false,
     scriptKindFor(file),
   );
-  const specs: string[] = [];
+  const written: string[] = [];
+  const computed: string[] = [];
   const push = (s: string | null) => {
-    if (s?.startsWith("..")) specs.push(s);
+    if (s?.startsWith("..")) written.push(s);
+  };
+  // Collected only for a file that computes a specifier: few do.
+  let initializers: Map<string, ts.Node[]> | undefined;
+  const pushArgument = (arg: ts.Node | undefined) => {
+    if (!arg || literalText(arg) !== null) return push(literalText(arg));
+    initializers ??= variableInitializers(sf);
+    computed.push(...computedPaths(arg, initializers));
   };
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       push(literalText(node.moduleSpecifier));
     } else if (ts.isCallExpression(node)) {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-        push(literalText(node.arguments[0]));
+        pushArgument(node.arguments[0]);
       } else if (
         ts.isIdentifier(node.expression) &&
         node.expression.text === "require"
       ) {
-        push(literalText(node.arguments[0]));
+        pushArgument(node.arguments[0]);
       } else if (
         ts.isPropertyAccessExpression(node.expression) &&
         ts.isIdentifier(node.expression.expression) &&
         node.expression.expression.text === "vi" &&
         VI_IMPORT_METHODS.has(node.expression.name.text)
       ) {
-        push(literalText(node.arguments[0]));
+        pushArgument(node.arguments[0]);
       }
     } else if (ts.isImportTypeNode(node)) {
       if (ts.isLiteralTypeNode(node.argument)) {
@@ -89,29 +143,30 @@ function collectModuleSpecifiers(file: string, source: string): string[] {
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return specs;
+  return { written, computed };
+}
+
+/** Whether a checkout path is inside an app or package this repo doesn't own. */
+function isPublic(target: string): boolean {
+  const [top, name] = target.split("/");
+  return (
+    (top === "apps" || top === "packages") &&
+    !!name &&
+    !CLOUD_PACKAGES.has(`${top}/${name}`)
+  );
 }
 
 function extractRelativePublicImports(file: string, source: string): string[] {
   const hits = new Set<string>();
   const dir = posix.dirname(file);
-  for (const spec of collectModuleSpecifiers(file, source)) {
-    const target = posix.normalize(posix.join(dir, spec));
-    const parts = target.split("/");
-    if (parts[0] === "..") {
+  const { written, computed } = collectModuleSpecifiers(file, source);
+  const add = (target: string) => {
+    if (target.startsWith("../") || isPublic(target))
       hits.add(`${file} -> ${target}`);
-      continue;
-    }
-    if (parts.length < 3) continue;
-    const pkg = `${parts[0]}/${parts[1]}`;
-    if (CLOUD_PACKAGES.has(pkg)) continue;
-    if (
-      parts[0] === "apps" ||
-      (parts[0] === "packages" && parts[2] === "src")
-    ) {
-      hits.add(`${file} -> ${target}`);
-    }
-  }
+  };
+  for (const spec of written) add(posix.normalize(posix.join(dir, spec)));
+  for (const path of computed)
+    add(posix.normalize(path.startsWith(".") ? posix.join(dir, path) : path));
   return [...hits].sort();
 }
 
@@ -158,7 +213,7 @@ function listCloudSourceFiles(root: string): string[] {
 }
 
 describe("cloud imports across the public boundary", () => {
-  it("allows zero relative imports into public apps or package sources", () => {
+  it("has none, but for one test helper public does not export yet", () => {
     const files = listCloudSourceFiles(ROOT);
     expect(files.length).toBeGreaterThan(0);
     const actual = files.flatMap((file) =>
@@ -167,7 +222,31 @@ describe("cloud imports across the public boundary", () => {
         readFileSync(join(ROOT, file), "utf8"),
       ),
     );
-    expect(actual, "Use a public workspace package export instead").toEqual([]);
+    // provisioning-contract's `exports` hides test/. Once the pinned release
+    // exports "./mock-parity", import that and make this toEqual([]).
+    expect(actual, "Use a public workspace package export instead").toEqual([
+      "apps/provisioning/test/mock-parity.test.ts -> packages/provisioning-contract/test/mock-parity.js",
+    ]);
+  });
+
+  it("sees an import whose path is computed", () => {
+    const src = [
+      'const ROOT = new URL("../../../", import.meta.url);',
+      'const SERVER = new URL("../../../apps/server/", import.meta.url);',
+      "const load = (rel) => import(new URL(`src/${rel}`, SERVER).href);",
+      'await import(/* @vite-ignore */ new URL("apps/server/src/env.ts", ROOT).href);',
+      'await import(join(root, "packages/shared/src/index.ts"));',
+      'await import(join(root, "packages/provision/dist/index.js"));',
+      'await vi.importActual("@oa/server/src/env.ts");',
+      'readFileSync(new URL("apps/server/wrangler.template.jsonc", ROOT));',
+    ].join("\n");
+    expect(
+      extractRelativePublicImports("packages/provision/test/new.test.ts", src),
+    ).toEqual([
+      "packages/provision/test/new.test.ts -> apps/server/",
+      "packages/provision/test/new.test.ts -> apps/server/src/env.ts",
+      "packages/provision/test/new.test.ts -> packages/shared/src/index.ts",
+    ]);
   });
 
   it("distinguishes workspace imports and cloud-internal relative imports", () => {

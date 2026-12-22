@@ -36,12 +36,13 @@ vi.mock(
   }),
 );
 
-// The server's modules, loaded at run time: the provisioner's typecheck stays
-// off the server's graph (its build-time defines, its Env), and its Hono is
-// the server's own (the provisioner doesn't depend on hono).
-const SERVER = new URL("../../../server/", import.meta.url);
-const load = (rel: string) => import(new URL(`src/${rel}`, SERVER).href);
-const hono = createRequire(new URL("package.json", SERVER)).resolve("hono");
+// The server's modules, through its workspace package. importActual with a
+// type argument keeps the provisioner's typecheck off the server's graph (its
+// build-time defines, its Env). Hono is the server's own (the provisioner
+// doesn't depend on hono).
+const hono = createRequire(
+  createRequire(import.meta.url).resolve("@oa/server/package.json"),
+).resolve("hono");
 type Handler = { fetch(r: Request, env: unknown): Promise<Response> };
 type App = Handler & {
   onError(f: (e: unknown) => Response): void;
@@ -49,23 +50,23 @@ type App = Handler & {
 const { Hono } = (await import(pathToFileURL(hono).href)) as {
   Hono: new () => App;
 };
-const { toErrorResponse } = (await load("http/errors.ts")) as {
+const { toErrorResponse } = await vi.importActual<{
   toErrorResponse(e: unknown): Response;
-};
-const { mountOAuthCopy } = (await load("mcp/oauth-copy.ts")) as {
+}>("@oa/server/src/http/errors.ts");
+const { mountOAuthCopy } = await vi.importActual<{
   mountOAuthCopy(app: App): void;
-};
+}>("@oa/server/src/mcp/oauth-copy.ts");
 const {
   BACKFILLED_KEY,
   KV_WRITES_OFF_KEY,
   oauthStoreHealth,
   resetOAuthStoreMarkers,
-} = (await load("mcp/oauth-store.ts")) as {
+} = await vi.importActual<{
   BACKFILLED_KEY: string;
   KV_WRITES_OFF_KEY: string;
   oauthStoreHealth(env: unknown): Promise<unknown>;
   resetOAuthStoreMarkers(): void;
-};
+}>("@oa/server/src/mcp/oauth-store.ts");
 
 const KEY = "OAUTH_COPY_KEY";
 let w: World;
