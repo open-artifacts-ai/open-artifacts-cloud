@@ -30,6 +30,13 @@ export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
       "0129_drop_assistant_watches.sql",
       "71134a786fe2543dbe08a687efcde77e430c1a929f521de24090d4e7d0ee5696",
     ],
+    // Public PR #5342 (#4651). Drops retired chat_pictures and chat_messages
+    // tables (unreferenced by runtime code since earlier releases) while
+    // preserving artifact rows, indexes, FTS matches, and foreign keys.
+    [
+      "0132_drop_page_chat.sql",
+      "1f6e14c9066cb0d848d72855f4890b983152ecc6b911bdaa1911f92e71188adf",
+    ],
   ]);
 
 // These defaults were already on before the first flag export.

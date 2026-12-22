@@ -837,6 +837,29 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
   });
 
+  it("limits the non-additive 0132 review to a verified addition at the exact marker", () => {
+    const file = "0132_drop_page_chat.sql";
+    const next = fresh();
+    next.migrations[file] = "non-additive";
+    const verified = new Set([file]);
+    expect(report(bootstrap, next).ok).toBe(false);
+    expect(report(bootstrap, next, verified).ok).toBe(true);
+    expect(report(next, bootstrap, verified).ok).toBe(false);
+    const changed = structuredClone(next);
+    for (const marker of [
+      "additive-reviewed",
+      "additive-verified",
+      "unmarked",
+    ] as const) {
+      changed.migrations[file] = marker;
+      expect(report(bootstrap, changed, verified).ok).toBe(false);
+      expect(report(changed, next, verified).ok).toBe(false);
+    }
+    const other = "0133_drop_page_chat.sql";
+    next.migrations[other] = "non-additive";
+    expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
+  });
+
   it("limits #1048 reviewed binding additions, challenge route narrowing, allocation routes, and retired flag removals to exact entries", () => {
     const base = contract({
       routes: {
@@ -1393,6 +1416,44 @@ describe("reconciliation", () => {
       "DROP TABLE IF EXISTS assistant_watches;",
       "--> statement-breakpoint",
       "DELETE FROM ask_effects WHERE kind = 'assistant_watch';",
+      "",
+    ].join("\n");
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    mkdirSync(join(dir, "apps/server/migrations"), { recursive: true });
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    const changed = fresh();
+    changed.migrations[file] = "non-additive";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    vi.stubEnv("BASE_PIN", sha);
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, "-- oa:non-additive\n-- oa:verify altered\nSELECT 1;");
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, exactSql);
+    expect(await check("--pin", get, root)).toBe(true);
+    vi.stubEnv("BASE_PIN", LEGACY_SHA);
+    expect(await check("--pin", get, root)).toBe(true);
+    changed.migrations[file] = "additive-verified";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(join(dir, CONTRACT_PATH), raw);
+    expect(await check("--pin", get, root)).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("requires the reviewed 0132 SQL on every pin, even after the initial addition", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    const file = "0132_drop_page_chat.sql";
+    const sql = join(dir, "apps/server/migrations", file);
+    const exactSql = [
+      "-- oa:non-additive",
+      "-- oa:verify On empty and populated upgrades, compare artifact rows, indexes and FTS matches, check foreign keys and confirm only the retired Page Chat tables disappear (#4651).",
+      "DROP TABLE IF EXISTS chat_pictures;",
+      "--> statement-breakpoint",
+      "DROP TABLE IF EXISTS chat_messages;",
       "",
     ].join("\n");
     mkdirSync(join(dir, "contracts"), { recursive: true });
