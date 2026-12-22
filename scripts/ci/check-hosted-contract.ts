@@ -21,9 +21,19 @@ import {
   HOSTED_CONTRACT_MAX_BYTES as LIMIT,
   parseHostedContract,
 } from "../../packages/provision/contract/schema.ts";
+import {
+  type ContractVerdict,
+  errorVerdict,
+  evaluateVerdict,
+  parsePinnedVersion,
+  policyRevision,
+  safeKey,
+  serializeVerdict,
+} from "../../packages/provision/contract/verdict.ts";
 
 const PUBLIC = "open-artifacts-ai/open-artifacts";
 const API = "https://api.github.com";
+const MIGRATIONS_PATH = "apps/server/migrations";
 const SHA = /^[a-f0-9]{40}$/;
 const exactSha = (value: unknown): value is string =>
   typeof value === "string" && SHA.test(value);
@@ -105,10 +115,11 @@ type FileEntry = {
 
 // The Contents API can follow symlinks. Commit.file returns the Git tree
 // entry's mode (decimal 33188 for 100644) before any file body is fetched.
-export async function fetchContract(
+async function treeEntry(
   sha: string,
-  fetcher: Fetch = fetch,
-): Promise<HostedContract> {
+  path: typeof CONTRACT_PATH | typeof MIGRATIONS_PATH,
+  fetcher: Fetch,
+): Promise<FileEntry> {
   if (!exactSha(sha)) throw new Error("Expected an exact public SHA");
   const { object } = await graphql<{
     object: { oid: string; file: FileEntry };
@@ -117,19 +128,26 @@ export async function fetchContract(
     `query Entry($sha: GitObjectID!) {
       ${repository} {
         object(oid:$sha) { ... on Commit {
-          oid file(path:"${CONTRACT_PATH}") { path mode type size oid }
+          oid file(path:"${path}") { path mode type size oid }
         } }
       }
     }`,
     { sha },
   );
   const file = object?.file;
+  if (object?.oid !== sha || file?.path !== path || !exactSha(file.oid))
+    throw new Error("Missing or unsafe contract tree entry");
+  return file;
+}
+
+async function contractBlob(
+  sha: string,
+  fetcher: Fetch,
+): Promise<{ oid: string; bytes: Buffer }> {
+  const file = await treeEntry(sha, CONTRACT_PATH, fetcher);
   if (
-    object?.oid !== sha ||
-    file?.path !== CONTRACT_PATH ||
     file.type !== "blob" ||
     file.mode !== 0o100644 ||
-    !exactSha(file.oid) ||
     !Number.isSafeInteger(file.size) ||
     file.size < 1 ||
     file.size > LIMIT
@@ -146,9 +164,25 @@ export async function fetchContract(
     .digest("hex");
   if (bytes.length !== file.size || oid !== file.oid)
     throw new Error("Contract blob mismatch");
-  return parseHostedContract(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-  );
+  return { oid, bytes };
+}
+
+const parseBlob = (bytes: Buffer) =>
+  parseHostedContract(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+
+export async function fetchContract(
+  sha: string,
+  fetcher: Fetch = fetch,
+): Promise<HostedContract> {
+  return parseBlob((await contractBlob(sha, fetcher)).bytes);
+}
+
+// Any edit under migrations changes this ID, including one to a file whose
+// class in the contract stays the same. Reads the ID only, never the SQL.
+async function sqlTree(sha: string, fetcher: Fetch): Promise<string> {
+  const { type, oid } = await treeEntry(sha, MIGRATIONS_PATH, fetcher);
+  if (type !== "tree") throw new Error("Expected a migrations directory");
+  return oid;
 }
 
 interface Page<T> {
@@ -251,12 +285,8 @@ export function report(
     0,
     40,
   )) {
-    const name = change.key
-      .replace(/[^A-Za-z0-9._:/ -]/g, "_")
-      .replaceAll("::", "__")
-      .slice(0, 128);
     lines.push(
-      `  ${change.review ? "review" : "compatible"} ${change.kind} ${change.table} ${name}`,
+      `  ${change.review ? "review" : "compatible"} ${change.kind} ${change.table} ${safeKey(change.key)}`,
     );
   }
   if (changes.length > 40) lines.push("  Additional changes omitted.");
@@ -280,6 +310,52 @@ export function report(
 
 const baseAt = (sha: string, fetcher: Fetch) =>
   sha === LEGACY_SHA ? bootstrap : fetchContract(sha, fetcher);
+
+// Throws only when there is no exact commit or pin to bind a verdict to.
+export async function readVerdict(
+  publicCommitSha: string | undefined,
+  fetcher: Fetch = fetch,
+  root = process.cwd(),
+): Promise<ContractVerdict> {
+  if (!exactSha(publicCommitSha))
+    throw new Error("Expected an exact public SHA");
+  const pinnedVersion = parsePinnedVersion(
+    readFileSync(join(root, "PUBLIC_PIN"), "utf8"),
+  );
+  const subject = {
+    publicCommitSha,
+    cloudPolicyRevision: policyRevision(),
+    pinnedVersion,
+  };
+  let base: HostedContract;
+  let baseSql: string;
+  try {
+    base = await baseAt(pinnedVersion.sha, fetcher);
+    baseSql = await sqlTree(pinnedVersion.sha, fetcher);
+  } catch {
+    return errorVerdict(subject, "baseline_unreadable");
+  }
+  let blob: { oid: string; bytes: Buffer };
+  let nextSql: string;
+  try {
+    blob = await contractBlob(publicCommitSha, fetcher);
+    nextSql = await sqlTree(publicCommitSha, fetcher);
+  } catch {
+    return errorVerdict(subject, "contract_unreadable");
+  }
+  let next: HostedContract;
+  try {
+    next = parseBlob(blob.bytes);
+  } catch {
+    return errorVerdict(subject, "contract_invalid", blob.oid);
+  }
+  return evaluateVerdict(
+    { ...subject, contractBlobSha: blob.oid },
+    base,
+    next,
+    baseSql !== nextSql,
+  );
+}
 
 export async function check(
   mode: string,
@@ -329,6 +405,12 @@ export async function check(
     );
     console.log(legacy ? "Pre-v1 pin. Legacy checks required." : outcome.text);
     return outcome.ok;
+  }
+  if (mode === "--verdict") {
+    // Stdout is exactly one JSON line. The exit code also fails closed.
+    const verdict = await readVerdict(process.env.PUBLIC_SHA, fetcher, root);
+    console.log(serializeVerdict(verdict));
+    return verdict.verdict === "pass";
   }
   const heads =
     mode === "--reconcile"

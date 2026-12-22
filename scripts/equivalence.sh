@@ -219,6 +219,7 @@ OVERLAY_ONLY=(
   .github/workflows/check-hosted-contract.yml
   scripts/ci/check-hosted-contract.ts
   scripts/ci/check-hosted-contract.test.ts
+  scripts/ci/cloud-contract-verdict.test.ts
   scripts/ops/deploy-hosted-platform-upload.test.ts
   scripts/ops/deploy-platform-worker-versions.test.ts
   scripts/ops/do-class-check.ts

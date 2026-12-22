@@ -145,7 +145,7 @@ export function pacingFor(id: string, rate: RateLimit) {
   return { paced: false, why };
 }
 
-const tables = [
+export const tables = [
   "rateLimits",
   "routes",
   "contentRoutes",

@@ -183,6 +183,15 @@ unsupported schema or missing file fails closed.
   Keep the direct commit limited to `PUBLIC_PIN`, `SYNCED_FROM` and
   `pnpm-lock.yaml`. The preview never writes a pin or posts on a public PR.
 
+A manual run also prints one JSON line, the
+[contract verdict](packages/provision/contract/verdict.ts). It holds at most
+8 KiB and 20 reasons, and names what it was computed from: the public commit,
+the contract blob, a digest of the policy files and `PUBLIC_PIN`. If any of
+them differs, `resolveVerdict` returns `stale`. `pass` covers the contract
+only. With `needsFullPinEvidence` set, the change also needs full pin CI,
+because the contract cannot show SQL edits, dropped classes or a moved upgrade
+floor. The verdict is an observation. It sets no check on the public PR.
+
 The pre-contract release v0.530.0 alone uses the legacy scanner and the
 frozen [first export](packages/provision/contract/hosted.v1.json) from
 [public #5065](https://github.com/open-artifacts-ai/open-artifacts/pull/5065),
