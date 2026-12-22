@@ -1663,4 +1663,104 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
     expect(missingDep.code).toBe(1);
     expect(missingDep.err).toContain("oa-s-shared-app does not exist");
   });
+
+  it("verifies type, target service, entrypoint (including default) and environment across all 7 gateway services", () => {
+    const SERVICES = [
+      {
+        name: "SHARED_APP",
+        service: "oa-s-shared-app",
+        entrypoint: "SharedGateway",
+      },
+      {
+        name: "TENANT_CONFIG",
+        service: "oa-s-provisioner",
+        entrypoint: "TenantConfigService",
+      },
+      {
+        name: "MEMBER_HASH",
+        service: "oa-s-provisioner",
+        entrypoint: "GatewayMemberHash",
+      },
+      {
+        name: "MEMBERS",
+        service: "oa-s-provisioning",
+        entrypoint: "MemberLookup",
+      },
+      {
+        name: "AUTH_BROKER",
+        service: "oa-s-auth-broker",
+        entrypoint: null,
+      },
+      {
+        name: "DIRECTORY_BROKER",
+        service: "oa-s-directory-broker",
+        entrypoint: null,
+      },
+      {
+        name: "BILLING",
+        service: "oa-s-billing",
+        entrypoint: null,
+      },
+    ] as const;
+
+    const runWithBindings = (
+      mutate: (bindings: Record<string, unknown>[]) => void,
+    ) => {
+      const parsed = JSON.parse(NEXT["oa-s-mcp-gateway"] as string) as {
+        result: { bindings: Record<string, unknown>[] };
+      };
+      mutate(parsed.result.bindings);
+      return setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": ["GATEWAY_TOKEN_KEY", "GATEWAY_BROKER_KEY"],
+        },
+        next: { "oa-s-mcp-gateway": JSON.stringify(parsed) },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+    };
+
+    // Cloudflare's default "production" environment is accepted on all 7 services.
+    const withDefaultEnv = runWithBindings((bindings) => {
+      for (const svc of SERVICES) {
+        const b = bindings.find((x) => x.name === svc.name);
+        expect(b, svc.name).toBeDefined();
+        if (b) b.environment = "production";
+      }
+    });
+    expect(withDefaultEnv.code, withDefaultEnv.err).toBe(0);
+
+    // Every service rejects wrong environment, wrong service, wrong/unexpected entrypoint, and wrong type.
+    for (const svc of SERVICES) {
+      const badCases: [string, Record<string, unknown>][] = [
+        ["wrong environment", { environment: "wrong" }],
+        ["empty environment", { environment: "" }],
+        ["wrong service", { service: "oa-p-wrong" }],
+        [
+          "wrong entrypoint",
+          svc.entrypoint === null
+            ? { entrypoint: "UnexpectedRpc" }
+            : { entrypoint: "WrongEntrypoint" },
+        ],
+        ...(svc.entrypoint !== null
+          ? ([["missing entrypoint", { entrypoint: null }]] as [
+              string,
+              Record<string, unknown>,
+            ][])
+          : []),
+        ["wrong type", { type: "kv_namespace" }],
+      ];
+      for (const [why, patch] of badCases) {
+        const r = runWithBindings((bindings) => {
+          const idx = bindings.findIndex((x) => x.name === svc.name);
+          expect(idx, `${svc.name} (${why})`).toBeGreaterThanOrEqual(0);
+          bindings[idx] = { ...bindings[idx], ...patch };
+        });
+        expect(r.code, `${svc.name} (${why})`).toBe(1);
+        expect(r.err, `${svc.name} (${why})`).toContain(
+          `wrong staging ${svc.name} binding`,
+        );
+      }
+    }
+  });
 });

@@ -74,7 +74,8 @@
 #                 INVENTORY_KEY, provisioning's bundle, billing's and the
 #                 scheduler's cron triggers, and the Workers Logs setting of
 #                 the provisioner, provisioning and dispatch: an upload can only
-#                 read the live Worker's, so that check moved here). Nothing else.
+#                 read the live Worker's, so that check moved here). Refuses
+#                 VERIFY_ONLY. Nothing else.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -100,7 +101,10 @@ VERIFY_ONLY="${VERIFY_ONLY:-}"
 DEPLOY_MODE="${DEPLOY_MODE:-}"
 UPLOAD=""
 case "$DEPLOY_MODE" in
-  "" | post-promote) ;;
+  "") ;;
+  post-promote)
+    [ -z "$VERIFY_ONLY" ] || { echo "DEPLOY_MODE=post-promote and VERIFY_ONLY are exclusive" >&2; exit 2; }
+    ;;
   upload)
     UPLOAD=1
     [ -z "$VERIFY_ONLY" ] || { echo "DEPLOY_MODE=upload and VERIFY_ONLY are exclusive" >&2; exit 2; }
@@ -110,6 +114,13 @@ case "$DEPLOY_MODE" in
     ;;
   *) echo "DEPLOY_MODE must be upload or post-promote" >&2; exit 2 ;;
 esac
+# Production mcp-gateway stays gated behind prod.json's mcp_gateway_deploy
+# switch (exported as PROD_MCP_GATEWAY_DEPLOY=on) before any mode dispatch
+# (deploy, upload, post-promote, verify-only).
+if [ "$target" = mcp-gateway ] && [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+  echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod deploy" >&2
+  exit 1
+fi
 # The release tag every deployed Worker version carries (the wrapper passes it
 # to wrangler as --tag, #1040). In CI a deploy needs it, checked before
 # anything changes; verify_only deploys nothing.
@@ -575,12 +586,31 @@ member_declared() {
     { echo "can't read $1's committed vars" >&2; exit 1; }
   [ "$(jq -r '.MEMBER_INDEX // ""' <<< "$v")" = 1 ]
 }
+# service_bound <settings json> <binding> <service> [entrypoint]: verifies that
+# <binding> is a single service binding targeting <service> with the exact
+# <entrypoint> ("" for the default entrypoint) and absent or default
+# "production" environment.
+service_bound() {
+  local ok got
+  ok="$(jq -r --arg name "$2" --arg svc "$3" --arg ep "${4:-}" '
+    [.result.bindings[] | select(.name == $name)]
+    | length == 1
+      and .[0].type == "service"
+      and .[0].service == $svc
+      and ((.[0].entrypoint == null) or (.[0].entrypoint | type == "string"))
+      and ((.[0].entrypoint // "") == $ep)
+      and (.[0].environment == null or .[0].environment == "production")
+  ' <<< "$1")"
+  if [ "$ok" != true ]; then
+    got="$(jq -c --arg name "$2" '[.result.bindings[] | select(.name == $name)]' <<< "$1")"
+    echo "wrong $env $2 binding: got $got, want service $3${4:+ $4} (environment absent or production)" >&2
+    exit 1
+  fi
+}
 # A private service must retain its exact named entrypoint on read-back.
 shared_service() {
   [ -n "$SHARED" ] || return 0
-  local actual
-  actual="$(jq -r --arg name "$2" '[.result.bindings[] | select(.name==$name) | [.type,.service,.entrypoint] | join(" ")] | join(",")' <<< "$1")"
-  [ "$actual" = "service oa-$P-$3 $4" ] || { echo "wrong $env $2 binding" >&2; exit 1; }
+  service_bound "$1" "$2" "oa-$P-$3" "$4"
 }
 # redline_bound <settings json> <app>: the live bindings to the red-line
 # fixtures' isolated Worker are exactly the tag's (none on prod). Leaves their
@@ -1781,10 +1811,6 @@ case "$target" in
     [ -z "${names// /}" ] || { echo "oa-$P-inventory has secrets '$names'; want none" >&2; exit 1; }
     ;;
   mcp-gateway)
-    if [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
-      echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod deploy" >&2
-      exit 1
-    fi
     need GATEWAY_DB_ID; need PLATFORM_DB_ID; need BROKER_REGISTRY_ID; need WELCOME_FROM; need MAIN_GATEWAY_MIGRATION_LOCK
     dispatcher_pre mcp-gateway
     need_workers oa-$P-provisioner oa-$P-provisioning oa-$P-auth-broker oa-$P-directory-broker oa-$P-billing oa-$P-shared-app
@@ -1833,15 +1859,12 @@ case "$target" in
     dispatcher_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "WELCOME_EMAIL") | .type' send_email "WELCOME_EMAIL"
     shared_service "$S" SHARED_APP shared-app SharedGateway
-    expect "$S" '[.result.bindings[] | select(.name == "TENANT_CONFIG") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' \
-      "service oa-$P-provisioner TenantConfigService" "TENANT_CONFIG"
-    expect "$S" '[.result.bindings[] | select(.name == "MEMBER_HASH") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' \
-      "service oa-$P-provisioner GatewayMemberHash" "MEMBER_HASH"
-    expect "$S" '.result.bindings[] | select(.name == "AUTH_BROKER") | .service' "oa-$P-auth-broker" "AUTH_BROKER"
-    expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_BROKER") | .service' "oa-$P-directory-broker" "DIRECTORY_BROKER"
-    expect "$S" '.result.bindings[] | select(.name == "BILLING") | .service' "oa-$P-billing" "BILLING"
-    expect "$S" '[.result.bindings[] | select(.name == "MEMBERS") | "\(.type) \(.service) \(.entrypoint // "")"] | join(",")' \
-      "service oa-$P-provisioning MemberLookup" "MEMBERS"
+    service_bound "$S" TENANT_CONFIG "oa-$P-provisioner" TenantConfigService
+    service_bound "$S" MEMBER_HASH "oa-$P-provisioner" GatewayMemberHash
+    service_bound "$S" AUTH_BROKER "oa-$P-auth-broker"
+    service_bound "$S" DIRECTORY_BROKER "oa-$P-directory-broker"
+    service_bound "$S" BILLING "oa-$P-billing"
+    service_bound "$S" MEMBERS "oa-$P-provisioning" MemberLookup
     want="$(committed mcp-gateway ratelimits | jq -c .)" || want=""
     [ -n "$want" ] || { echo "can't read mcp-gateway's committed rate limits" >&2; exit 1; }
     got="$(jq -c '[.result.bindings[] | select(.type == "ratelimit") | {name, namespace_id: (.namespace_id | tostring), limit: .simple.limit, period: .simple.period}] | sort_by(.name)' <<< "$S")"

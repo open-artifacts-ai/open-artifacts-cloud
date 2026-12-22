@@ -1566,6 +1566,55 @@ describe("deploy-platform-worker.sh", () => {
         expect(r.log, why).toEqual([]);
       }
     });
+
+    it("refuses prod deploy, upload and promote while PROD_MCP_GATEWAY_DEPLOY is not on; allows prod when on and keeps rollback available", () => {
+      const PROD_GW_ENV = {
+        ...GW_ENV,
+        WELCOME_FROM: "welcome@mail.open-artifacts.app",
+      };
+      const VID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      for (const mode of ["", "upload", "promote"] as const) {
+        for (const extra of [
+          {},
+          { PROD_MCP_GATEWAY_DEPLOY: "off" },
+          { PROD_MCP_GATEWAY_DEPLOY: "" },
+        ] as Record<string, string>[]) {
+          const r = run(["mcp-gateway", "prod"], {
+            ...PROD_GW_ENV,
+            ...(mode ? { WRANGLER_MODE: mode } : {}),
+            DEPLOY_TAG: "v1.2.3",
+            RELEASE_NONCE: "nonce-1",
+            VERSION_OUT: "/tmp/unused",
+            VERSION_ID: VID,
+            ...extra,
+          });
+          expectCode(
+            r,
+            1,
+            `mode=${mode || "deploy"} switch=${extra.PROD_MCP_GATEWAY_DEPLOY ?? "unset"}`,
+          );
+          expect(r.err).toContain("mcp_gateway_deploy is off");
+          expect(r.log).toEqual([]);
+        }
+      }
+
+      const ok = run(["mcp-gateway", "prod"], {
+        ...PROD_GW_ENV,
+        PROD_MCP_GATEWAY_DEPLOY: "on",
+      });
+      expectCode(ok, 0);
+
+      const rb = run(["mcp-gateway", "prod"], {
+        WRANGLER_MODE: "rollback",
+        VERSION_ID: VID,
+        DEPLOY_TAG: "v1.2.3",
+        PROD_MCP_GATEWAY_DEPLOY: "off",
+      });
+      expectCode(rb, 0, "rollback must remain allowed when switch is off");
+      expect(
+        rb.log.some((l) => l.includes(`versions deploy ${VID}@100%`)),
+      ).toBe(true);
+    });
   });
 });
 

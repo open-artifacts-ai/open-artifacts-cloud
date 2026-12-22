@@ -891,4 +891,103 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=post-promote", () => {
       p.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
     ).toHaveLength(1);
   });
+
+  it("mcp-gateway prod post-promote, upload and verify-only fail closed while PROD_MCP_GATEWAY_DEPLOY is off: zero writes, zero deploys, pending marker preserved", () => {
+    const deps = [
+      "oa-p-provisioner",
+      "oa-p-provisioning",
+      "oa-p-auth-broker",
+      "oa-p-directory-broker",
+      "oa-p-billing",
+      "oa-p-shared-app",
+      "oa-p-mcp-gateway",
+    ];
+    for (const extra of [
+      {},
+      { PROD_MCP_GATEWAY_DEPLOY: "off" },
+      { PROD_MCP_GATEWAY_DEPLOY: "" },
+    ] as Record<string, string>[]) {
+      const s = setup({ exists: deps, node: "billing" });
+      const versions = join(s.sb.dir, "versions");
+      const pending = join(versions, "mcp-gateway.broker-key.gateway.pending");
+      write(pending, "");
+
+      const p = s.run(
+        "mcp-gateway",
+        {
+          DEPLOY_MODE: "post-promote",
+          VERSIONS_DIR: versions,
+          DEPLOY_TAG: UPLOAD_TAG,
+          SHARED_RUNTIME_STAGE: "1",
+          ...extra,
+        },
+        "prod",
+      );
+      expect(p.code).toBe(1);
+      expect(p.err).toContain("mcp_gateway_deploy is off");
+      expect(p.writes).toEqual([]);
+      expect(p.log.filter((l) => l.startsWith("stdin-len "))).toEqual([]);
+      expect(p.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+      expect(existsSync(pending)).toBe(true);
+
+      const up = s.upload(
+        "mcp-gateway",
+        { SHARED_RUNTIME_STAGE: "1", ...extra },
+        "prod",
+      );
+      expect(up.code).toBe(1);
+      expect(up.err).toContain("mcp_gateway_deploy is off");
+      expect(up.writes).toEqual([]);
+      expect(up.uploads).toEqual([]);
+      expect(up.id).toBeNull();
+      expect(existsSync(pending)).toBe(true);
+
+      const vo = s.run(
+        "mcp-gateway",
+        { SHARED_RUNTIME_STAGE: "1", VERIFY_ONLY: "1", ...extra },
+        "prod",
+      );
+      expect(vo.code).toBe(1);
+      expect(vo.err).toContain("mcp_gateway_deploy is off");
+      expect(vo.writes).toEqual([]);
+      expect(vo.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+      expect(existsSync(pending)).toBe(true);
+    }
+  });
+
+  it("mcp-gateway staging post-promote with VERIFY_ONLY=1 is rejected up front: zero writes, zero deploys, pending marker preserved", () => {
+    const deps = [
+      "oa-s-provisioner",
+      "oa-s-provisioning",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-billing",
+      "oa-s-shared-app",
+      "oa-s-mcp-gateway",
+    ];
+    const s = setup({ exists: deps, node: "billing" });
+    const versions = join(s.sb.dir, "versions");
+    const pending = join(versions, "mcp-gateway.broker-key.gateway.pending");
+    write(pending, "");
+
+    const p = s.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERIFY_ONLY: "1",
+        VERSIONS_DIR: versions,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(p.code).toBe(2);
+    expect(p.err).toContain(
+      "DEPLOY_MODE=post-promote and VERIFY_ONLY are exclusive",
+    );
+    expect(p.writes).toEqual([]);
+    expect(p.log.filter((l) => l.startsWith("stdin-len "))).toEqual([]);
+    expect(p.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+    expect(existsSync(pending)).toBe(true);
+  });
 });

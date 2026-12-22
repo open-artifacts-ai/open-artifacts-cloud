@@ -67,6 +67,14 @@ case "$mode" in
   *) echo "WRANGLER_MODE must be upload, promote or rollback" >&2; exit 2 ;;
 esac
 
+# Production mcp-gateway stays gated behind prod.json's mcp_gateway_deploy
+# switch (exported as PROD_MCP_GATEWAY_DEPLOY=on). Rollback stays allowed so
+# recovery never depends on the deploy switch.
+if [ "$app" = mcp-gateway ] && [ "$env" = prod ] && [ "$mode" != rollback ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+  echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing prod ${mode:-deploy}" >&2
+  exit 1
+fi
+
 # The release tag each deployed version carries. In CI it is required (fail
 # closed); outside CI it is optional, and checked when given.
 tag_args=()
