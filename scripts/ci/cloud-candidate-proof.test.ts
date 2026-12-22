@@ -586,6 +586,130 @@ describe("verifyCandidatePin and prepareDisposablePrivateTree", () => {
     expect(badPrepare.status).not.toBe(0);
     expect(existsSync(outDir)).toBe(false);
   });
+
+  it("replays historical commits absent from an initial clone on a candidate tree predating cloud-candidate-proof.ts", () => {
+    const { dir: upstream, base } = createFixtureRepo(tmp, "hist-upstream");
+
+    // Stage historical pin-land/v0.614.2 and a historical PR commit on base (predating proof script).
+    gitOk(upstream, "checkout", "-q", "-b", "pin-land/v0.614.2", base);
+    writePin(upstream, "v0.614.2", SHA_NEW);
+    const candSha = commitAll(
+      upstream,
+      "chore(pin): bump PUBLIC_PIN to v0.614.2",
+    );
+
+    gitOk(upstream, "checkout", "-q", "-b", "fix/historical-compat", base);
+    writeFileSync(
+      join(upstream, "packages/provision/src/metadata.ts"),
+      "export const v = 42;\n",
+    );
+    const prHead = commitAll(upstream, "fix(pin): historical compat PR");
+
+    // Delete branch refs on upstream while keeping reachable only via detached object store
+    // (or custom hidden refs mimicking GitHub's restaged/squash-merged commit objects).
+    gitOk(upstream, "checkout", "-q", "main");
+    gitOk(upstream, "update-ref", "refs/keep/cand", candSha);
+    gitOk(upstream, "update-ref", "refs/keep/pr", prHead);
+    gitOk(
+      upstream,
+      "branch",
+      "-D",
+      "pin-land/v0.614.2",
+      "fix/historical-compat",
+    );
+
+    // Fresh single-branch clone over upload-pack (--no-local) of main lacks both candSha and prHead.
+    gitOk(upstream, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const fresh = join(tmp, "hist-fresh");
+    gitOk(
+      tmp,
+      "clone",
+      "--quiet",
+      "--no-local",
+      "--single-branch",
+      "--branch",
+      "main",
+      "--",
+      upstream,
+      fresh,
+    );
+    expect(
+      realGit(["cat-file", "-e", `${candSha}^{commit}`], { cwd: fresh }).code,
+    ).not.toBe(0);
+    expect(
+      realGit(["cat-file", "-e", `${prHead}^{commit}`], { cwd: fresh }).code,
+    ).not.toBe(0);
+
+    // Explicit read-only fetch by exact 40-char SHAs resolves both commits.
+    gitOk(
+      fresh,
+      "fetch",
+      "--no-tags",
+      "--quiet",
+      `file://${upstream}`,
+      candSha,
+      prHead,
+    );
+    expect(
+      realGit(["cat-file", "-e", `${candSha}^{commit}`], { cwd: fresh }).code,
+    ).toBe(0);
+    expect(
+      realGit(["cat-file", "-e", `${prHead}^{commit}`], { cwd: fresh }).code,
+    ).toBe(0);
+
+    // Prepare candidate tree (which has NO scripts/ci/cloud-candidate-proof.ts!) and run select-suites from repo's copy.
+    const outDir = join(tmp, "hist-disposable");
+    prepareDisposablePrivateTree(realGit, {
+      repoDir: fresh,
+      outDir,
+      baseSha: base,
+      headSha: prHead,
+      candidateRef: "pin-land/v0.614.2",
+      candidateSha: candSha,
+    });
+    expect(
+      existsSync(join(outDir, "scripts/ci/cloud-candidate-proof.ts")),
+    ).toBe(false);
+
+    const planDir = join(tmp, "hist-plan");
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(
+      join(planDir, "packages.txt"),
+      "apps/dispatch\npackages/provision\n",
+    );
+    writeFileSync(
+      join(planDir, "root-tests.txt"),
+      "scripts/ci/check-hosted-contract.test.ts\n",
+    );
+    writeFileSync(join(planDir, "public-tests.txt"), "");
+
+    const cli = join(privateRoot, "scripts/ci/cloud-candidate-proof.ts");
+    const sel = spawnSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--no-warnings",
+        cli,
+        "select-suites",
+        "--repo-dir",
+        fresh,
+        "--base",
+        base,
+        "--head",
+        prHead,
+        "--plan-dir",
+        planDir,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(sel.status, sel.stderr).toBe(0);
+    expect(readFileSync(join(planDir, "candidate-packages.txt"), "utf8")).toBe(
+      "apps/dispatch\npackages/provision\n",
+    );
+    expect(
+      readFileSync(join(planDir, "candidate-root-tests.txt"), "utf8"),
+    ).toBe("scripts/ci/check-hosted-contract.test.ts\n");
+  });
 });
 
 describe("selectAffectedSuites", () => {
@@ -723,6 +847,25 @@ describe("cloud-candidate-proof.yml workflow invariants", () => {
       run?: string;
       env?: Record<string, string>;
     }> = doc.jobs["candidate-proof"].steps;
+    const fetchStep = steps.find((s) =>
+      s.run?.includes("git -C repo fetch --no-tags"),
+    );
+    expect(fetchStep).toBeDefined();
+    expect(fetchStep?.env?.REPO_URL).toBe(
+      "https://github.com/open-artifacts-ai/open-artifacts-cloud.git",
+    );
+    expect(fetchStep?.run).toContain("^[0-9a-f]{40}$");
+    expect(fetchStep?.run).toContain("GIT_CONFIG_GLOBAL=");
+
+    const suitesStep = steps.find((s) => s.run?.includes("select-suites"));
+    expect(suitesStep).toBeDefined();
+    expect(suitesStep?.run).toContain(
+      "repo/scripts/ci/cloud-candidate-proof.ts",
+    );
+    expect(suitesStep?.run).not.toContain(
+      "candidate/private/scripts/ci/cloud-candidate-proof.ts",
+    );
+
     const contractStep = steps.find((s) =>
       s.run?.includes("check-hosted-contract.ts --pin"),
     );

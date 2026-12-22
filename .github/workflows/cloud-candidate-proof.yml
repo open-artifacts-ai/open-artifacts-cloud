@@ -65,6 +65,42 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: repo/.nvmrc
+      - name: Fetch explicit historical commits for manual replay
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_URL: https://github.com/open-artifacts-ai/open-artifacts-cloud.git
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for sha in "$INPUT_BASE_SHA" "$INPUT_HEAD_SHA" "$INPUT_CANDIDATE_SHA"; do
+            [ -n "$sha" ] || continue
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::manual replay SHA '$sha' must be exactly 40 lowercase hex characters"
+              exit 1
+            fi
+            if ! git -C repo cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              missing+=("$sha")
+            fi
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            exit 0
+          fi
+          auth_cfg=$(mktemp "$RUNNER_TEMP/git-auth.XXXXXX")
+          trap 'rm -f "$auth_cfg"' EXIT
+          chmod 600 "$auth_cfg"
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          printf '[http "https://github.com/"]\n\textraHeader = Authorization: Basic %s\n' "$basic" > "$auth_cfg"
+          GIT_CONFIG_GLOBAL="$auth_cfg" git -C repo fetch --no-tags --quiet "$REPO_URL" "${missing[@]}"
+          for sha in "${missing[@]}"; do
+            if ! git -C repo cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              echo "::error::historical commit $sha could not be fetched from $REPO_URL"
+              exit 1
+            fi
+          done
       - id: plan
         name: Verify candidate pin branch and plan disposable proof
         env:
@@ -196,7 +232,7 @@ jobs:
           set -euo pipefail
           candidate/private/scripts/ci-plan.sh candidate/public candidate/private "$PLAN"
           args=(
-            candidate/private/scripts/ci/cloud-candidate-proof.ts
+            repo/scripts/ci/cloud-candidate-proof.ts
             select-suites
             --repo-dir repo
             --base "$BASE_SHA"
