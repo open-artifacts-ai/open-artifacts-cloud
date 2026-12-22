@@ -36,6 +36,85 @@ const INITIAL_GA_RUNTIME_FLAGS = new Set([
   "library.dnd_context_menu",
 ]);
 
+// #1048: Reviewed GA/default-on runtime flag retirements (public #5471, #5510, #5525, #5548).
+// Only removing an exact reviewed default-on entry (and stripping only those retired flags
+// from otherwise-unchanged routes) is compatible; any other removal or edit needs review.
+const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
+  string,
+  { defaultEnabled: true; tier: "ga" | "internal" }
+> = new Map([
+  ["artifacts.pdf_export", { defaultEnabled: true, tier: "ga" }],
+  ["asks.phase2", { defaultEnabled: true, tier: "internal" }],
+  ["comments.ask_cards_v2", { defaultEnabled: true, tier: "internal" }],
+  ["docs.suggesting_and_ask_bar", { defaultEnabled: true, tier: "ga" }],
+  ["folders.enabled", { defaultEnabled: true, tier: "ga" }],
+  ["inbox.search_v2", { defaultEnabled: true, tier: "ga" }],
+  ["library.dnd_context_menu", { defaultEnabled: true, tier: "internal" }],
+  ["library.header_v2", { defaultEnabled: true, tier: "internal" }],
+]);
+
+// #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
+// Exact flag and route matches only; never allows removing other default-off flags or routes.
+const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
+  string,
+  { defaultEnabled: false; tier: "internal" }
+> = new Map([
+  ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
+]);
+
+const AI_WATCH_ROUTE_RULE: Rule = {
+  auth: "org",
+  action: "mcp.connect",
+  interactive: true,
+  runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+};
+const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map([
+  ["GET /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
+  ["POST /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
+  ["POST /api/v1/ai/watches/:id/stop", AI_WATCH_ROUTE_RULE],
+]);
+
+// #1048: Reviewed template binding additions (public #5463; AI_GATEWAY_ID wired by cloud #1045,
+// RL_GITHUB_READ and RL_GITHUB_WEBHOOK bound in shared/redline configs and preserved on WfP).
+const REVIEWED_BINDING_ADDITIONS: ReadonlyMap<
+  string,
+  HostedContract["bindings"][string]
+> = new Map([
+  ["AI_GATEWAY_ID", { type: "plain_text" }],
+  ["RL_GITHUB_READ", { type: "ratelimit" }],
+  ["RL_GITHUB_WEBHOOK", { type: "ratelimit" }],
+]);
+
+// #1048: Reviewed route transition (public #5469 / #5429). System ask challenge
+// delegates domain-flag enforcement to each card's authorize() handler while keeping
+// the outer asks.system gate fail-closed by default.
+const SYSTEM_ASK_CHALLENGE_ROUTE = "POST /api/v1/me/system-asks/:id/challenge";
+const SYSTEM_ASK_CHALLENGE_BEFORE: Rule = {
+  auth: "org",
+  action: "mcp.connect",
+  interactive: true,
+  runtimeFlags: ["asks.system", "mcp.instance_config"],
+};
+const SYSTEM_ASK_CHALLENGE_AFTER: Rule = {
+  auth: "org",
+  action: "mcp.connect",
+  interactive: true,
+  runtimeFlags: ["asks.system"],
+};
+
+// #1048: Reviewed owner-only interactive allocation routes (public v0.614.0,
+// billing.allocate = uncapped owner only, gated behind two default-off flags).
+const BILLING_ALLOCATE_RULE: Rule = {
+  auth: "org",
+  action: "billing.allocate",
+  interactive: true,
+  runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
+};
+const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map([
+  ["GET /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
+  ["POST /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
+]);
+
 // Only cloud can waive the conservative per-install ledger. A stable ID
 // alone is insufficient: moving an exemption to a new route, binding,
 // condition, prefix or scope needs another review.
@@ -121,15 +200,13 @@ export function compareContracts(
         : !Object.hasOwn(before, key)
           ? "add"
           : "change";
-      // Only a newly proven or reviewed additive classification can
-      // automatically change an existing entry. Removals always need review.
+      // Only reviewed compatible additions, changes or removals pass without review.
       const compatible =
         kind === "add"
           ? compatibleAddition(table, key, base, next, verifiedSql)
-          : kind === "change" &&
-            table === "migrations" &&
-            base.migrations[key] === "unmarked" &&
-            additive(next.migrations[key]);
+          : kind === "remove"
+            ? compatibleRemoval(table, key, base)
+            : compatibleChange(table, key, base, next);
       changes.push({
         table,
         key,
@@ -178,6 +255,8 @@ function compatibleAddition(
     case "provenInvariants":
       return true;
     case "bindings": {
+      const reviewed = REVIEWED_BINDING_ADDITIONS.get(key);
+      if (reviewed) return isDeepStrictEqual(next.bindings[key], reviewed);
       // #996 wired the cloud Workers. Public #5369 introduced v7 unbound,
       // then #5389 activated exactly this namespace in a later release.
       const step = { tag: "v7", storage: "sqlite" };
@@ -207,7 +286,18 @@ function compatibleAddition(
           (b) => b.type === "durable_object_namespace" && b.className === key,
         )
       );
-    case "routes":
+    case "routes": {
+      const reviewedRoute = REVIEWED_ROUTE_ADDITIONS.get(key);
+      if (reviewedRoute) {
+        return (
+          isDeepStrictEqual(next.routes[key], reviewedRoute) &&
+          (reviewedRoute.runtimeFlags ?? []).every(
+            (flag) => next.runtimeFlags?.[flag]?.defaultEnabled === false,
+          )
+        );
+      }
+      return compatibleRule(table, key, base, next);
+    }
     case "tools":
     case "contentRoutes":
       return compatibleRule(table, key, base, next);
@@ -215,6 +305,74 @@ function compatibleAddition(
       // Includes hook refusal and upgrade policy changes.
       return false;
   }
+}
+
+function compatibleRemoval(
+  table: Table,
+  key: string,
+  base: HostedContract,
+): boolean {
+  if (table === "runtimeFlags") {
+    const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(key);
+    if (retired !== undefined) {
+      return isDeepStrictEqual(base.runtimeFlags?.[key], retired);
+    }
+    const removed = REVIEWED_REMOVED_RUNTIME_FLAGS.get(key);
+    return (
+      removed !== undefined &&
+      isDeepStrictEqual(base.runtimeFlags?.[key], removed)
+    );
+  }
+  if (table === "routes") {
+    const removedRoute = REVIEWED_REMOVED_ROUTES.get(key);
+    return (
+      removedRoute !== undefined &&
+      isDeepStrictEqual(base.routes[key], removedRoute)
+    );
+  }
+  return false;
+}
+
+function compatibleChange(
+  table: Table,
+  key: string,
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  if (table === "migrations") {
+    return (
+      base.migrations[key] === "unmarked" && additive(next.migrations[key])
+    );
+  }
+  if (table === "routes") {
+    if (
+      key === SYSTEM_ASK_CHALLENGE_ROUTE &&
+      isDeepStrictEqual(base.routes[key], SYSTEM_ASK_CHALLENGE_BEFORE) &&
+      isDeepStrictEqual(next.routes[key], SYSTEM_ASK_CHALLENGE_AFTER) &&
+      next.runtimeFlags?.["asks.system"]?.defaultEnabled === false
+    ) {
+      return true;
+    }
+    const before = base.routes[key];
+    const after = next.routes[key];
+    if (before.runtimeFlags && before.runtimeFlags.length > 0) {
+      const remaining = before.runtimeFlags.filter((flag) => {
+        const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(flag);
+        return !(
+          retired !== undefined &&
+          isDeepStrictEqual(base.runtimeFlags?.[flag], retired) &&
+          !Object.hasOwn(next.runtimeFlags ?? {}, flag)
+        );
+      });
+      if (remaining.length < before.runtimeFlags.length) {
+        const expected = structuredClone(before);
+        if (remaining.length === 0) delete expected.runtimeFlags;
+        else expected.runtimeFlags = remaining;
+        return isDeepStrictEqual(after, expected);
+      }
+    }
+  }
+  return false;
 }
 
 type Rule = HostedContract["routes"][string];

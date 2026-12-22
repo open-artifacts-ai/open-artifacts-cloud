@@ -14,6 +14,7 @@ import { directFetch } from "../src/direct-fetch.js";
 import { loadTemplate } from "../src/internal/template.js";
 import {
   HOSTED_ADDED,
+  isHookBinding,
   TEMPLATE_BINDINGS_EXCLUDED,
   type Template,
 } from "../src/metadata.js";
@@ -858,7 +859,7 @@ describe("H-DV: the stored row a create writes (the scheduler's purge fixture)",
     }[];
     const expectedRls: StoredBinding[] = templateRls
       .map((r, idx) => ({ r, idx }))
-      .filter(({ r }) => !/hook/i.test(r.name))
+      .filter(({ r }) => !isHookBinding({ name: r.name, type: "ratelimit" }))
       .map(({ r, idx }) => ({
         name: r.name,
         namespace_id: String(1_000_000 + idx),

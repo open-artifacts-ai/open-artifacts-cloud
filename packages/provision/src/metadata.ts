@@ -695,7 +695,7 @@ export function userWorkerMetadata(
   // test-hook installs only. Dropped after the ids are given out, so the other
   // ratelimits keep their rlNs + index slots whatever is dropped.
   if (!i.testHooks)
-    meta.bindings = meta.bindings.filter((b) => !isHookBinding(b.name));
+    meta.bindings = meta.bindings.filter((b) => !isHookBinding(b));
   assertNoHookBindings(meta.bindings, i.testHooks);
   assertUniqueBindings(meta.bindings);
   // open-artifacts#2641: also on what is rendered, so a release template's
@@ -706,21 +706,39 @@ export function userWorkerMetadata(
 }
 
 /**
- * A binding for test hooks only (public #3200's RL_HOOKS, TEST_HOOKS,
- * TEST_HOOK_KEY): its name matches /hook/i. A release install has none.
+ * Exact non-test bindings whose name matches /hook/i (cloud #1048 / public #5463).
+ * Limited strictly to the reviewed (name, type) pair; a secret or any other binding
+ * type with the same name stays treated as a hook binding and is refused.
  */
-export function isHookBinding(name: string): boolean {
+const NON_TEST_HOOK_BINDINGS: ReadonlyMap<string, string> = new Map([
+  ["RL_GITHUB_WEBHOOK", "ratelimit"],
+]);
+
+/**
+ * A binding for test hooks only (public #3200's RL_HOOKS, TEST_HOOKS,
+ * TEST_HOOK_KEY): its name matches /hook/i, excluding exact reviewed
+ * non-test bindings by (name, type). Passing only a name (e.g. a secret name
+ * or untyped object) never receives the exception.
+ */
+export function isHookBinding(
+  binding: string | { name: string; type?: string },
+): boolean {
+  const name = typeof binding === "string" ? binding : binding.name;
+  const type = typeof binding === "string" ? undefined : binding.type;
+  if (type !== undefined && NON_TEST_HOOK_BINDINGS.get(name) === type) {
+    return false;
+  }
   return /hook/i.test(name);
 }
 
 /** The production hook guard: a non-test install's upload names no hook. */
 export function assertNoHookBindings(
-  bindings: readonly { name: string }[],
+  bindings: readonly { name: string; type?: string }[],
   testHooks: boolean,
 ): void {
   if (testHooks) return;
   const hook = bindings.find(
-    (b) => isHookBinding(b.name) || b.name === "TEST_DOMAIN",
+    (b) => isHookBinding(b) || b.name === "TEST_DOMAIN",
   );
   if (hook)
     throw new Error(

@@ -788,6 +788,161 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
   });
 
+  it("limits #1048 reviewed binding additions, challenge route narrowing, allocation routes, and retired flag removals to exact entries", () => {
+    const base = contract({
+      routes: {
+        "POST /api/v1/me/system-asks/:id/challenge": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["asks.system", "mcp.instance_config"],
+        },
+        "GET /api/v1/inbox/search": {
+          auth: "user",
+          runtimeFlags: ["inbox.search_v2"],
+        },
+        "GET /api/v1/ai/watches": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
+        "POST /api/v1/ai/watches": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
+        "POST /api/v1/ai/watches/:id/stop": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
+      },
+      runtimeFlags: {
+        "agents.hosted_ai": { defaultEnabled: false, tier: "internal" },
+        "ai.assistant_watches": { defaultEnabled: false, tier: "internal" },
+        "asks.system": { defaultEnabled: false, tier: "internal" },
+        "mcp.instance_config": { defaultEnabled: false, tier: "internal" },
+        "custom.unreviewed_ga": { defaultEnabled: true, tier: "ga" },
+        "artifacts.pdf_export": { defaultEnabled: true, tier: "ga" },
+        "asks.phase2": { defaultEnabled: true, tier: "internal" },
+        "comments.ask_cards_v2": { defaultEnabled: true, tier: "internal" },
+        "docs.suggesting_and_ask_bar": { defaultEnabled: true, tier: "ga" },
+        "folders.enabled": { defaultEnabled: true, tier: "ga" },
+        "inbox.search_v2": { defaultEnabled: true, tier: "ga" },
+        "library.dnd_context_menu": { defaultEnabled: true, tier: "internal" },
+        "library.header_v2": { defaultEnabled: true, tier: "internal" },
+      },
+    });
+
+    const next = structuredClone(base);
+    next.bindings.AI_GATEWAY_ID = { type: "plain_text" };
+    next.bindings.RL_GITHUB_READ = { type: "ratelimit" };
+    next.bindings.RL_GITHUB_WEBHOOK = { type: "ratelimit" };
+    next.routes["POST /api/v1/me/system-asks/:id/challenge"] = {
+      auth: "org",
+      action: "mcp.connect",
+      interactive: true,
+      runtimeFlags: ["asks.system"],
+    };
+    next.routes["GET /api/v1/inbox/search"] = { auth: "user" };
+    if (next.runtimeFlags) {
+      next.runtimeFlags["ai.member_credits"] = {
+        defaultEnabled: false,
+        tier: "internal",
+      };
+    }
+    next.routes["GET /api/v1/billing/ai-credits/allocations"] = {
+      auth: "org",
+      action: "billing.allocate",
+      interactive: true,
+      runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
+    };
+    next.routes["POST /api/v1/billing/ai-credits/allocations"] = {
+      auth: "org",
+      action: "billing.allocate",
+      interactive: true,
+      runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
+    };
+    for (const route of [
+      "GET /api/v1/ai/watches",
+      "POST /api/v1/ai/watches",
+      "POST /api/v1/ai/watches/:id/stop",
+    ]) {
+      delete next.routes[route];
+    }
+    for (const flag of [
+      "ai.assistant_watches",
+      "artifacts.pdf_export",
+      "asks.phase2",
+      "comments.ask_cards_v2",
+      "docs.suggesting_and_ask_bar",
+      "folders.enabled",
+      "inbox.search_v2",
+      "library.dnd_context_menu",
+      "library.header_v2",
+    ]) {
+      delete next.runtimeFlags?.[flag];
+    }
+    const ok = report(base, parseHostedContract(JSON.stringify(next)));
+    expect(ok.ok, ok.text).toBe(true);
+    expect(ok.text).toContain("20 changes");
+
+    // Wrong binding type or unreviewed binding still fails closed.
+    const badBinding = structuredClone(base);
+    badBinding.bindings.RL_GITHUB_WEBHOOK = { type: "plain_text" };
+    expect(report(base, badBinding).ok).toBe(false);
+    const badGateway = structuredClone(base);
+    badGateway.bindings.AI_GATEWAY_ID = { type: "service" };
+    expect(report(base, badGateway).ok).toBe(false);
+
+    // Weakening the challenge route or allocation routes fails closed.
+    const noInteractive = structuredClone(next);
+    noInteractive.routes["POST /api/v1/me/system-asks/:id/challenge"] = {
+      auth: "org",
+      action: "mcp.connect",
+      runtimeFlags: ["asks.system"],
+    };
+    expect(report(base, noInteractive).ok).toBe(false);
+    const allocNoInteractive = structuredClone(next);
+    allocNoInteractive.routes["POST /api/v1/billing/ai-credits/allocations"] = {
+      auth: "org",
+      action: "billing.allocate",
+      runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
+    };
+    expect(report(base, allocNoInteractive).ok).toBe(false);
+    const enabledAskFlag = structuredClone(next);
+    if (enabledAskFlag.runtimeFlags) {
+      enabledAskFlag.runtimeFlags["asks.system"] = {
+        defaultEnabled: true,
+        tier: "internal",
+      };
+    }
+    expect(report(base, enabledAskFlag).ok).toBe(false);
+
+    // Stripping a retired flag while also mutating auth/interactive fails closed.
+    const mutatedInbox = structuredClone(next);
+    mutatedInbox.routes["GET /api/v1/inbox/search"] = { auth: "public" };
+    expect(report(base, mutatedInbox).ok).toBe(false);
+
+    // Removing an unreviewed GA flag or a default-off retired flag fails closed.
+    const unreviewedFlag = structuredClone(base);
+    delete unreviewedFlag.runtimeFlags?.["custom.unreviewed_ga"];
+    expect(report(base, unreviewedFlag).ok).toBe(false);
+    const defaultOffBase = structuredClone(base);
+    if (defaultOffBase.runtimeFlags) {
+      defaultOffBase.runtimeFlags["artifacts.pdf_export"] = {
+        defaultEnabled: false,
+        tier: "ga",
+      };
+    }
+    const defaultOffNext = structuredClone(defaultOffBase);
+    delete defaultOffNext.runtimeFlags?.["artifacts.pdf_export"];
+    expect(report(defaultOffBase, defaultOffNext).ok).toBe(false);
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();

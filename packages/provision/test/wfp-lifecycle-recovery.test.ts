@@ -631,6 +631,64 @@ describe("verify_clean retries Cloudflare read lag, nothing else (#1352)", () =>
         v,
       ),
     ).toEqual([]);
+    // #1048: RL_GITHUB_WEBHOOK is clean only as a planned ratelimit binding;
+    // a same-name secret or non-ratelimit binding is still refused.
+    const withWebhookRl = {
+      ...v,
+      sent: {
+        bindings: [
+          ...v.sent.bindings,
+          { name: "RL_GITHUB_WEBHOOK", type: "ratelimit" },
+        ],
+      },
+    };
+    expect(
+      verifyCleanProblems(
+        {
+          bindings: [
+            { name: "PLAN", type: "plain_text", text: "paid" },
+            { name: "RL_GITHUB_WEBHOOK", type: "ratelimit" },
+          ],
+          secrets: [...CREATE_SECRETS, BROKER],
+        },
+        withWebhookRl,
+      ),
+    ).toEqual([]);
+    expect(
+      verifyCleanProblems(
+        {
+          bindings: [{ name: "PLAN", type: "plain_text", text: "paid" }],
+          secrets: [...CREATE_SECRETS, BROKER, "RL_GITHUB_WEBHOOK"],
+        },
+        v,
+      ),
+    ).toEqual(
+      expect.arrayContaining([
+        {
+          kind: "other",
+          reason: "RL_GITHUB_WEBHOOK is set on a non-test install",
+        },
+      ]),
+    );
+    expect(
+      verifyCleanProblems(
+        {
+          bindings: [
+            { name: "PLAN", type: "plain_text", text: "paid" },
+            { name: "RL_GITHUB_WEBHOOK", type: "plain_text", text: "x" },
+          ],
+          secrets: [...CREATE_SECRETS, BROKER],
+        },
+        v,
+      ),
+    ).toEqual(
+      expect.arrayContaining([
+        {
+          kind: "other",
+          reason: "RL_GITHUB_WEBHOOK is set on a non-test install",
+        },
+      ]),
+    );
   });
 });
 

@@ -120,10 +120,37 @@ describe("BrokerGate: allowed calls", () => {
   });
 
   it("the allowlist is exactly the server's POST routes", () => {
-    expect(GATE_ROUTES).toEqual({
-      auth: ["/google/redeem"],
-      directory: ["/google/directory/token", "/google/directory/revoke"],
-    });
+    const authPrePin = ["/google/redeem"];
+    // Public #5482 adds the four authenticated GitHub/Slack connector redeem & refresh routes.
+    const authWithConnectors = [
+      "/google/redeem",
+      "/connectors/github/redeem",
+      "/connectors/github/refresh",
+      "/connectors/slack/redeem",
+      "/connectors/slack/refresh",
+    ];
+    expect([authPrePin, authWithConnectors]).toContainEqual(GATE_ROUTES.auth);
+    expect(GATE_ROUTES.directory).toEqual([
+      "/google/directory/token",
+      "/google/directory/revoke",
+    ]);
+    expect(Object.keys(GATE_ROUTES).sort()).toEqual(["auth", "directory"]);
+  });
+
+  it("forwards every allowlisted auth route to the auth broker only, with install stamped", async () => {
+    const w = world();
+    for (const path of GATE_ROUTES.auth) {
+      const r = await passGate(
+        post(`${AUTH}${path}`, { install: A }),
+        auth,
+        w.env,
+      );
+      expect(r.status, path).toBe(200);
+    }
+    expect(w.auth.map((g) => g.url)).toEqual(
+      GATE_ROUTES.auth.map((p) => `${AUTH}${p}`),
+    );
+    expect(w.dir).toEqual([]);
   });
 });
 
@@ -135,6 +162,12 @@ describe("BrokerGate: refusals (nothing reaches a broker)", () => {
       [post(`${DIR}/google/redeem`, { install: A }), dir],
       [post(`${AUTH}/google/redeem/`, { install: A }), auth],
       [post(`${AUTH}/google/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/github/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/github/callback`, { install: A }), auth],
+      [post(`${AUTH}/connectors/slack/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/slack/callback`, { install: A }), auth],
+      [post(`${DIR}/connectors/github/redeem`, { install: A }), dir],
+      [post(`${DIR}/connectors/slack/refresh`, { install: A }), dir],
       [post(`${AUTH}/google/redeem?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/google/redeem`), auth],
       [

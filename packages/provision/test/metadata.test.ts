@@ -21,7 +21,7 @@ import {
   userWorkerMetadata,
 } from "../src/index.js";
 import { loadTemplate } from "../src/internal/template.js";
-import { durableObjectIntroductions } from "../src/metadata.js";
+import { durableObjectIntroductions, isHookBinding } from "../src/metadata.js";
 import { scheduleFields } from "./schedule-fields.js";
 
 const TEMPLATE_PATH = new URL(
@@ -231,7 +231,7 @@ describe("userWorkerMetadata", () => {
       if (entry.category === "test_only")
         expect(have.has(name), `${name} is test_only`).toBe(false);
     }
-    for (const n of have) expect(/hook/i.test(n), n).toBe(false);
+    for (const b of m.bindings) expect(isHookBinding(b), b.name).toBe(false);
     for (const n of Object.keys(TEMPLATE_BINDINGS_EXCLUDED)) {
       expect(have.has(n), `${n} must not be uploaded`).toBe(false);
       // ai and vectorize (public #3857) are in templates from v0.334.0 on;
@@ -769,7 +769,13 @@ describe("userWorkerMetadata", () => {
       (env) => {
         const m = userWorkerMetadata(inst(), res({ env, template: first }));
         expect(m.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
-        expect(JSON.stringify(m)).not.toMatch(/hook/i);
+        const nonWebhookRatelimit = {
+          ...m,
+          bindings: m.bindings.filter(
+            (b) => !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
+          ),
+        };
+        expect(JSON.stringify(nonWebhookRatelimit)).not.toMatch(/hook/i);
         expect(rl(m)).toEqual(
           Object.fromEntries(
             rest.map((e, k) => [e.name, String(2_000_001 + k)]),
@@ -813,12 +819,50 @@ describe("userWorkerMetadata", () => {
       expect(() =>
         assertNoHookBindings([{ name: "TEST_DOMAIN" }], false),
       ).toThrow(/non-test install/);
+      // #1048: RL_GITHUB_WEBHOOK is allowed only as an exact ratelimit binding.
+      expect(() =>
+        assertNoHookBindings(
+          [{ name: "RL_GITHUB_WEBHOOK", type: "ratelimit" }],
+          false,
+        ),
+      ).not.toThrow();
+      for (const bad of [
+        { name: "RL_GITHUB_WEBHOOK" },
+        { name: "RL_GITHUB_WEBHOOK", type: "plain_text" },
+        { name: "RL_GITHUB_WEBHOOK", type: "secret_text" },
+        { name: "RL_GITHUB_WEBHOOK", type: "kv_namespace" },
+        { name: "RL_HOOKS", type: "ratelimit" },
+      ])
+        expect(() => assertNoHookBindings([bad], false)).toThrow(
+          /non-test install/,
+        );
       expect(() =>
         assertNoHookBindings([{ name: "RL_HOOKS" }], true),
       ).not.toThrow();
       expect(() =>
         assertNoHookBindings([{ name: "RL_ANON" }], false),
       ).not.toThrow();
+    });
+
+    it("keeps RL_GITHUB_WEBHOOK ratelimit on release installs while dropping same-name non-ratelimit bindings (#1048)", () => {
+      const withWebhook = {
+        ...tpl,
+        ratelimits: [
+          HOOKS,
+          { name: "RL_ANON", simple: { limit: 100, period: 60 } },
+          { name: "RL_GITHUB_WEBHOOK", simple: { limit: 60, period: 60 } },
+        ],
+        vars: { ...tpl.vars, RL_GITHUB_WEBHOOK_TEXT: "nope" },
+      };
+      const m = userWorkerMetadata(inst(), res({ template: withWebhook }));
+      expect(rl(m)).toEqual({
+        RL_ANON: "2000001",
+        RL_GITHUB_WEBHOOK: "2000002",
+      });
+      expect(m.bindings.map((b) => b.name)).not.toContain(
+        "RL_GITHUB_WEBHOOK_TEXT",
+      );
+      expect(m.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
     });
   });
 

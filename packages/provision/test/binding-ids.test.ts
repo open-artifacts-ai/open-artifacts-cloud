@@ -160,6 +160,32 @@ describe("plannedBindings: hook limiters (public #3200)", () => {
     ]);
     expect(rl(false)).toEqual(["RL_A:1000009", "RL_B:1000010"]);
   });
+
+  it("plans RL_GITHUB_WEBHOOK ratelimit on non-test installs while dropping same-name non-ratelimit bindings (#1048)", () => {
+    const withWebhook = {
+      ...TEMPLATE,
+      kv_namespaces: [
+        ...TEMPLATE.kv_namespaces,
+        { binding: "RL_GITHUB_WEBHOOK" },
+      ],
+      ratelimits: [
+        { name: "RL_HOOKS" },
+        { name: "RL_A" },
+        { name: "RL_GITHUB_WEBHOOK" },
+      ],
+    };
+    const planned = plannedBindings(withWebhook, RL_NS, false);
+    expect(
+      planned
+        .filter((b) => b.type === "ratelimit")
+        .map((b) => `${b.name}:${b.namespaceId}`),
+    ).toEqual(["RL_A:1000009", "RL_GITHUB_WEBHOOK:1000010"]);
+    expect(
+      planned.some(
+        (b) => b.type === "kv_namespace" && b.name === "RL_GITHUB_WEBHOOK",
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("doNamespaceDigest", () => {

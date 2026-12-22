@@ -65,7 +65,7 @@ export function plannedBindings(
       name: e.name,
       namespaceId: String(rlNs + k),
     })),
-  ].filter((b) => testHooks || !isHookBinding(b.name));
+  ].filter((b) => testHooks || !isHookBinding(b));
 }
 
 /** Binding types that hold no reference to any resource. */
