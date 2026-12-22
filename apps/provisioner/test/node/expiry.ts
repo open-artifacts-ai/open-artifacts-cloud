@@ -12,13 +12,16 @@ import { expiryPass } from "../../../scheduler/src/provapi/staging-fixtures.js";
 import { runManage } from "../../src/manage.js";
 import { event, stepRunner, V2, type World } from "./world.js";
 
-export function policy(w: World) {
+export function policy(w: World, rehearsed = true) {
   w.ctx.env.STAGING_FIXTURE_ORIGIN = STAGING_ORIGIN;
   w.db
     .prepare(`INSERT INTO installs (id,slug,app_host,content_host,owner_email,rl_ns,inputs_hash,state,created_at,updated_at)
     VALUES ('iabcdefghjkm','canary',?,?,'owner@example.test',8000008,'h','active',1,1)`)
     .run("canary." + STAGING_APP, "canary." + STAGING_CONTENT);
-  for (const key of [REHEARSED, EXPIRY_SWITCH, "platform_verified:" + V2])
+  for (const key of [
+    ...(rehearsed ? [REHEARSED, EXPIRY_SWITCH] : []),
+    "platform_verified:" + V2,
+  ])
     w.db
       .prepare(
         "INSERT INTO platform_state(key,value,updated_at) VALUES (?,1,1)",
@@ -35,7 +38,9 @@ export function policy(w: World) {
     w.get("SELECT * FROM staging_fixtures WHERE install_id=?", id);
   const tick = async (ms = 0) => {
     w.clock.t += ms;
-    expect(await expiryPass(env, w.clock.t)).toBe("active");
+    expect(await expiryPass(env, w.clock.t)).toBe(
+      rehearsed ? "active" : "observe",
+    );
     return w.all<{ id: string; install_id: string; kind: string }>(
       "SELECT id,install_id,kind FROM jobs WHERE actor_key=? AND status='queued'",
       FIXTURE_ACTOR,

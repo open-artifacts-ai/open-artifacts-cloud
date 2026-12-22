@@ -327,7 +327,7 @@ jobs:
   t19:
     name: t19
     needs: [platform-tags, fixtures]
-    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -501,6 +501,7 @@ jobs:
           T19_EXPECT_VERSION="$(cat "$RUNNER_TEMP/t19-sealed/version.txt")"
           if [ -z "$T19_EXPECT_VERSION" ]; then echo "T19: no staged version to pin"; exit 1; fi
           export T19_EXPECT_VERSION
+          if [ -n "${GITHUB_ENV:-}" ]; then echo "T19_TESTED_VERSION=$T19_EXPECT_VERSION" >> "$GITHUB_ENV"; fi
           # The set (the user's "trim", 2026-11-18): a gate run (T19_FULL unset)
           # runs only the specs tagged @gate, which live beside the tests in
           # apps/dashboard/e2e/staging; the nightly and the dry run (T19_FULL
@@ -617,9 +618,13 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          TAG: ${{ inputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/t19-result"
           if [ "$JOB_STATUS" = success ]; then printf success > "$RUNNER_TEMP/t19-result/result"; else printf failure > "$RUNNER_TEMP/t19-result/result"; fi
+          printf '%s' "${TAG:-}" > "$RUNNER_TEMP/t19-result/tag"
+          printf '%s' "${GITHUB_SHA:-}" > "$RUNNER_TEMP/t19-result/sha"
+          printf '%s' "${T19_TESTED_VERSION:-}" > "$RUNNER_TEMP/t19-result/version"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -629,7 +634,7 @@ jobs:
           if-no-files-found: error
   redline:
     needs: [platform-tags, fixtures]
-    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))
     runs-on: ubuntu-latest
     environment: redline-staging
     outputs:
@@ -693,6 +698,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
+      # A failed-jobs rerun is a new attempt, but the fixtures job that passed
+      # does not run again: its snapshot names the last attempt's workspace,
+      # which is already being torn down. Lease this attempt its own, with
+      # main's script, before any secret file exists.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: ${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format('"attempt":"{0}-{1}"', github.run_id, github.run_attempt)) }}
+        with:
+          ref: ${{ github.sha }}
+          path: _main
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - id: lease
+        name: Lease a fresh workspace for a rerun
+        if: ${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format('"attempt":"{0}-{1}"', github.run_id, github.run_attempt)) }}
+        env:
+          FIXTURE_ACTION: acquire
+          TAG: ${{ inputs.tag }}
+          PRACTICE: ${{ inputs.fixture_practice }}
+        run: node --experimental-strip-types _main/scripts/ci/cloud-redline-fixtures.ts
       # No lifecycle scripts: every step of this job can reach the OIDC
       # request token (id-token: write is job-wide), and an install script
       # could mint as O. pnpm already skips dependency scripts.
@@ -747,7 +771,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           REDLINE_TARGETS_BASE: ${{ vars.REDLINE_TARGETS }}
-          REDLINE_FIXTURES: ${{ needs.fixtures.outputs.snapshot }}
+          REDLINE_FIXTURES: ${{ steps.lease.outputs.snapshot || needs.fixtures.outputs.snapshot }}
           FIXTURE_STATUS: ${{ needs.fixtures.outputs.status }}
           REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
           # JSON ids only (accountId, platformDbId, signupsQueueId,
@@ -837,24 +861,34 @@ jobs:
       # the suite (its results are still wanted), but the job's last step fails
       # it: a run whose T19 never got its key is never green.
       # A re-run of only this job after t19 passed in an earlier attempt skips the
-      # hand-off (t19-prior): it runs the suite alone. With no earlier t19 pass, a
-      # partial re-run is refused as before.
+      # hand-off (t19-prior): it runs the suite alone. With ephemeral workspaces,
+      # the earlier t19 pass ran on rl-n-a-<run>-<n> while this retry runs on
+      # rl-n-a-<run>-<attempt>. Carrying that t19 pass forward across workspaces
+      # is valid ONLY because both attempts belong to the same run and prove the
+      # exact same release: inputs.tag, github.sha, and the staged oa-s-redline-app
+      # version (re-verified by lease + staged on this attempt) must all match the
+      # earlier t19 result artifact. With no matching earlier t19 pass, a partial
+      # re-run is refused as before.
       - id: t19-prior
         name: Look for the t19 job, or a t19 pass in an earlier attempt
         if: steps.staged.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           # The t19 job's presence artifact (or its result, if it already ended)
           # shows within PRESENCE_WAIT_S in a normal attempt. A missing one means
           # this is a re-run of this job alone. Alone, the suite runs without the
           # hand-off only when an earlier attempt's t19 result is exactly
-          # `success`; a missing, unreadable or other result is unknown, and
-          # unknown refuses (t19-key says so). Only artifacts are read.
+          # `success` AND its recorded tag, sha, and tested version match this
+          # attempt's inputs.tag, GITHUB_SHA, and staged version (both equal to
+          # ${TAG#v}); any missing, unreadable or mismatched value refuses
+          # (t19-key says so). Only artifacts are read.
           presence_s="${PRESENCE_WAIT_S:-600}"
           deadline=$(( $(date +%s) + presence_s ))
           d="$RUNNER_TEMP/t19-prior"
+          staged_ver="$(tr -d '[:space:]' < "$RUNNER_TEMP/redline-staged/version.txt" 2> /dev/null || true)"
           while :; do
             rm -rf "$d"
             for n in "t19-up-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "t19-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; do
@@ -866,16 +900,21 @@ jobs:
           n=1
           while [ "$n" -lt "$GITHUB_RUN_ATTEMPT" ]; do
             rm -rf "$d"
-            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "t19-result-${GITHUB_RUN_ID}-${n}" -D "$d" > /dev/null 2>&1 && [ "$(tr -d '[:space:]' < "$d/result" 2> /dev/null)" = success ]; then
+            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "t19-result-${GITHUB_RUN_ID}-${n}" -D "$d" > /dev/null 2>&1 \
+              && [ "$(tr -d '[:space:]' < "$d/result" 2> /dev/null)" = success ] \
+              && [ -n "${TAG:-}" ] && [ "$(tr -d '[:space:]' < "$d/tag" 2> /dev/null)" = "$TAG" ] \
+              && [ -n "${GITHUB_SHA:-}" ] && [ "$(tr -d '[:space:]' < "$d/sha" 2> /dev/null)" = "$GITHUB_SHA" ] \
+              && [ -n "$staged_ver" ] && [ "$staged_ver" = "${TAG#v}" ] \
+              && [ "$(tr -d '[:space:]' < "$d/version" 2> /dev/null)" = "$staged_ver" ]; then
               rm -rf "$d"
-              echo "t19 passed in attempt $n; this rerun runs the red-line suite alone"
+              echo "t19 passed in attempt $n for $TAG ($staged_ver @ $GITHUB_SHA); this rerun runs the red-line suite alone"
               echo "alone=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             n=$(( n + 1 ))
           done
           rm -rf "$d"
-          echo "the t19 job is not part of this attempt and no earlier attempt has a t19 pass"
+          echo "the t19 job is not part of this attempt and no earlier attempt has a matching t19 pass"
           echo "absent=true" >> "$GITHUB_OUTPUT"
       - id: t19-key
         name: Seal rl-a's hook key for the t19 job

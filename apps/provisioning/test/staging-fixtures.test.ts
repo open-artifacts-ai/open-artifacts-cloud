@@ -515,9 +515,9 @@ it("R26 requires the signed attempt even on replay and refuses released runs", a
   expect(e.manageInstall.created).toHaveLength(1);
 });
 
-async function runEnvironment() {
+async function runEnvironment(rehearsed = true) {
   const { a, e } = await seed();
-  await mark(REHEARSED);
+  if (rehearsed) await mark(REHEARSED);
   await insert("staging_fixture_sets", {
     environment: "staging",
     target,
@@ -579,7 +579,12 @@ async function runEnvironment() {
     ...a,
     surface,
     principal,
-    env: { ...a.env, REDLINE_SHARED_RUNS: "1", SHARED_SIGNUPS: { start } },
+    env: {
+      ...a.env,
+      REDLINE_SHARED_RUNS: "1",
+      SHARED_SIGNUPS: { start },
+      REDLINE_TASKS: { version: async () => target },
+    },
   };
   const go = (
     action: string,
@@ -606,8 +611,8 @@ it("admits a signed shared candidate when dedicated hosting is disabled", async 
   });
 });
 
-it("creates one isolated attempt without a retained pair, rejects stale finish and releases only its own run", async () => {
-  const { go, start } = await runEnvironment();
+it("creates one isolated attempt without a retained pair, rejects foreign finish and releases only its own run", async () => {
+  const { go, caller, start } = await runEnvironment();
   expect(await go("prepare")).toMatchObject({ status: "ready", revision: 7 });
   expect(await go("prepare")).toMatchObject({ status: "ready" });
   const leased = await go("acquire");
@@ -624,7 +629,21 @@ it("creates one isolated attempt without a retained pair, rejects stale finish a
     },
   });
   expect(start).toHaveBeenCalledTimes(1);
-  expect((await go("finish", "2", { passed: true })).status).toBe("blocked");
+  expect(
+    (
+      await fixtureRoute(
+        {
+          ...caller,
+          principal: {
+            ...caller.principal,
+            fixtureRun: "124",
+            fixtureAttempt: "1",
+          },
+        },
+        { action: "finish", target, suite: "candidate", passed: true },
+      )
+    ).status,
+  ).toBe("blocked");
   expect(
     await db
       .prepare("SELECT state,run_id FROM staging_fixture_coverage")
@@ -642,6 +661,152 @@ it("creates one isolated attempt without a retained pair, rejects stale finish a
     await db.prepare("SELECT bindings FROM staging_fixture_sets").first(),
   ).toEqual({ bindings: "{}" });
 });
+
+// The held singleton must survive a gate run byte for byte.
+const heldRow = (id: string) =>
+  db
+    .prepare(`SELECT i.version,i.state,i.row_version,l.serving_mode,
+      (SELECT count(*) FROM staging_fixtures WHERE install_id=i.id) AS enrolled,
+      (SELECT count(*) FROM jobs WHERE install_id=i.id) AS jobs
+      FROM installs i JOIN install_lifecycle l ON l.install_id=i.id WHERE i.id=?`)
+    .bind(id)
+    .first();
+
+it("gates a release on its own workspace before any rehearsal, and never reads or writes the held rl-a", async () => {
+  const { go, start } = await runEnvironment(false);
+  await db.prepare("DELETE FROM staging_fixture_sets").run();
+  const held = await seedInstall({
+    slug: "rl-a",
+    testHooks: true,
+    version: "1.41.0",
+  });
+  await host(held.id, "rl-a");
+  const before = await heldRow(held.id);
+  expect(await go("prepare")).toMatchObject({ status: "ready", revision: 0 });
+  const leased = await go("acquire", "1", { revision: 0 });
+  expect(leased).toMatchObject({
+    status: "ready",
+    attempt: "123-1",
+    bindings: { "rl-a": { slug: "rl-n-a-123-1", topology: "shared" } },
+  });
+  expect(leased.bindings?.["rl-a"]?.installId).not.toBe(held.id);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect((await go("finish", "1", { passed: true })).status).toBe("passed");
+  expect(
+    await db
+      .prepare(
+        "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures",
+      )
+      .first(),
+  ).toEqual({ released: 1 });
+  expect(await heldRow(held.id)).toEqual(before);
+  // The rehearsal marker was neither needed nor written.
+  expect(
+    await db
+      .prepare("SELECT 1 FROM platform_state WHERE key=?")
+      .bind(REHEARSED)
+      .first(),
+  ).toBeNull();
+});
+
+it("keeps every retained role duty in observation until the combined rehearsal", async () => {
+  const { go, start } = await runEnvironment(false);
+  const nightly = { suite: "nightly" };
+  for (const action of ["prepare", "acquire", "cutover"])
+    expect(await go(action, "1", nightly)).toEqual({ status: "observe" });
+  expect(await go("recovery", "1", nightly)).toEqual({ status: "blocked" });
+  // A candidate can lease its run but can never publish the retained set.
+  expect(await go("cutover")).toEqual({ status: "blocked" });
+  expect(await go("recovery")).toEqual({ status: "blocked" });
+  expect(start).not.toHaveBeenCalled();
+  expect(
+    await db.prepare("SELECT 1 FROM staging_fixture_coverage").first(),
+  ).toBeNull();
+});
+
+it("fails closed without a staging database, a verified release or a matching isolated Worker", async () => {
+  const { go, caller, start } = await runEnvironment(false);
+  for (const version of [
+    async () => "1.41.0",
+    async () => {
+      throw new Error("no Worker");
+    },
+    undefined,
+  ]) {
+    for (const action of ["prepare", "acquire"])
+      expect(
+        await fixtureRoute(
+          {
+            ...caller,
+            env: {
+              ...caller.env,
+              REDLINE_TASKS: version ? { version } : undefined,
+            },
+          },
+          { action, target, suite: "candidate" },
+        ),
+      ).toEqual({ status: "blocked" });
+  }
+  await db
+    .prepare("DELETE FROM platform_state WHERE key=?")
+    .bind("platform_verified:" + target)
+    .run();
+  expect(await go("prepare")).toEqual({ status: "blocked" });
+  await mark("platform_verified:" + target);
+  await db
+    .prepare("UPDATE installs SET test_hooks=1 WHERE slug='canary'")
+    .run();
+  expect(await go("prepare")).toEqual({ status: "blocked" });
+  expect(start).not.toHaveBeenCalled();
+  expect(await db.prepare("SELECT 1 FROM signups").first()).toBeNull();
+});
+
+it.each([true, false])(
+  "a rerun leases its own workspace, and only a later attempt of the same run can (rehearsed %s)",
+  async (rehearsed) => {
+    const { go, caller, start } = await runEnvironment(rehearsed);
+    const first = await go("acquire");
+    expect(first.status).toBe("ready");
+    expect((await go("finish", "1", { passed: false })).status).toBe("failed");
+    // The same attempt is spent.
+    expect((await go("acquire")).status).toBe("failed");
+    // Another run of the same tag cannot turn a red verdict green.
+    const other = await fixtureRoute(
+      { ...caller, principal: { ...caller.principal, fixtureRun: "124" } },
+      { action: "acquire", target, suite: "candidate" },
+    );
+    expect(other.status).toBe("failed");
+    expect(start).toHaveBeenCalledTimes(1);
+    const second = await go("acquire", "2");
+    expect(second).toMatchObject({
+      status: "ready",
+      attempt: "123-2",
+      bindings: { "rl-a": { slug: "rl-n-a-123-2" } },
+    });
+    expect(second.bindings?.["rl-a"]?.installId).not.toBe(
+      first.bindings?.["rl-a"]?.installId,
+    );
+    // The older attempt can neither finish nor take the newer verdict back.
+    expect((await go("finish", "1", { passed: true })).status).toBe("blocked");
+    expect((await go("acquire", "1")).status).toBe("running");
+    expect((await go("finish", "2", { passed: true })).status).toBe("passed");
+    expect(
+      await db
+        .prepare("SELECT state,run_id FROM staging_fixture_coverage")
+        .first(),
+    ).toEqual({ state: "passed", run_id: "123-2" });
+    // Both attempts stay on record.
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT run_id FROM staging_fixture_leases WHERE released_at IS NOT NULL ORDER BY run_id",
+          )
+          .all()
+      ).results,
+    ).toEqual([{ run_id: "123-1" }, { run_id: "123-2" }]);
+  },
+);
 
 it("keeps overlapping staging rehearsals on different workspaces and never credits coverage", async () => {
   const { go } = await runEnvironment();
@@ -665,6 +830,204 @@ it("keeps overlapping staging rehearsals on different workspaces and never credi
   expect(
     await db.prepare("SELECT 1 FROM staging_fixture_coverage").first(),
   ).toBeNull();
+});
+
+it.each([false, true])(
+  "recovers finish-only reruns before and after commit for practice=%s without letting stale attempts finish a newer lease",
+  async (practice) => {
+    const { go, caller } = await runEnvironment(false);
+    const opts = practice ? { practice: true } : {};
+
+    // 1. Acquire on attempt 1 (123-1). Simulate finish-fixtures failing BEFORE commit:
+    // attempt 2 (123-2) reruns only finish-fixtures and must commit + release both
+    // the lease and the disposable staging_fixtures row for 123-1.
+    const first = await go("acquire", "1", opts);
+    expect(first).toMatchObject({ status: "ready", attempt: "123-1" });
+    const firstId = first.bindings?.["rl-a"]?.installId;
+    expect(firstId).toBeTruthy();
+
+    // A foreign run cannot finish 123-1.
+    expect(
+      (
+        await fixtureRoute(
+          {
+            ...caller,
+            principal: {
+              ...caller.principal,
+              fixtureRun: "124",
+              fixtureAttempt: "2",
+            },
+          },
+          {
+            action: "finish",
+            target,
+            suite: "candidate",
+            passed: true,
+            ...opts,
+          },
+        )
+      ).status,
+    ).toBe("blocked");
+
+    // Attempt 2 finishes 123-1 before commit.
+    expect((await go("finish", "2", { passed: true, ...opts })).status).toBe(
+      "passed",
+    );
+    expect(
+      await db
+        .prepare(
+          "SELECT count(*) AS n FROM staging_fixture_leases WHERE run_id='123-1' AND released_at IS NOT NULL",
+        )
+        .first(),
+    ).toEqual({ n: 1 });
+    expect(
+      await db
+        .prepare(
+          "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures WHERE install_id=?",
+        )
+        .bind(firstId)
+        .first(),
+    ).toEqual({ released: 1 });
+    if (!practice) {
+      expect(
+        await db
+          .prepare("SELECT state,run_id FROM staging_fixture_coverage")
+          .first(),
+      ).toEqual({ state: "passed", run_id: "123-1" });
+      // A conflicting verdict on replay is refused.
+      expect((await go("finish", "3", { passed: false, ...opts })).status).toBe(
+        "blocked",
+      );
+      // A practice finish cannot spoof/replay a coverage-tracked run.
+      expect(
+        (await go("finish", "3", { passed: true, practice: true })).status,
+      ).toBe("blocked");
+    } else {
+      expect(
+        await db.prepare("SELECT 1 FROM staging_fixture_coverage").first(),
+      ).toBeNull();
+    }
+
+    // 2. Simulate failure AFTER commit (response lost before returning to runner,
+    // or crash between finishSet and releaseRun): attempt 3 replays idempotently.
+    expect((await go("finish", "3", { passed: true, ...opts })).status).toBe(
+      "passed",
+    );
+    // Even if staging_fixtures had not been released yet on the prior attempt
+    // (crashed right after finishSet committed), replay completes releaseRun.
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id='suite-123-1' WHERE install_id=?",
+      )
+      .bind(firstId)
+      .run()
+      .catch(() => {
+        // Trigger protects released rows; test the unreleased-between-calls path
+        // directly below on a fresh acquire.
+      });
+
+    // 3. Fresh acquire on attempt 4 (123-4), commit finishSet directly without
+    // releaseRun, then replay on attempt 5 (123-5) to prove releaseRun completes.
+    const { finishSet } = await import(
+      "../../scheduler/src/provapi/fixture-set.js"
+    );
+    const fourth = await go("acquire", "4", opts);
+    expect(fourth).toMatchObject({ status: "ready", attempt: "123-4" });
+    const fourthId = fourth.bindings?.["rl-a"]?.installId;
+    expect(fourthId).not.toBe(firstId);
+
+    // Stale attempt 1 or 3 can NEVER finish active attempt 4's lease!
+    for (const stale of ["1", "3"]) {
+      expect(
+        (await go("finish", stale, { passed: true, ...opts })).status,
+      ).toBe("blocked");
+    }
+    expect(
+      await db
+        .prepare(
+          "SELECT count(*) AS n FROM staging_fixture_leases WHERE run_id='123-4' AND released_at IS NULL",
+        )
+        .first(),
+    ).toEqual({ n: 1 });
+
+    // Commit finishSet for 123-4 directly (simulating crash before releaseRun / response loss).
+    const committed = await finishSet(
+      db,
+      {
+        runId: "123-4",
+        isolated: true,
+        target,
+        suite: "candidate",
+        practice,
+      },
+      Date.now(),
+      false,
+    );
+    expect(committed.status).toBe("failed");
+    expect(
+      await db
+        .prepare(
+          "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures WHERE install_id=?",
+        )
+        .bind(fourthId)
+        .first(),
+    ).toEqual({ released: 0 });
+
+    // Attempt 5 replays finish with matching verdict (passed: false) and completes releaseRun!
+    expect((await go("finish", "5", { passed: false, ...opts })).status).toBe(
+      "failed",
+    );
+    expect(
+      await db
+        .prepare(
+          "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures WHERE install_id=?",
+        )
+        .bind(fourthId)
+        .first(),
+    ).toEqual({ released: 1 });
+
+    // And stale attempt 3 is STILL refused after 123-4 finalized.
+    expect((await go("finish", "3", { passed: false, ...opts })).status).toBe(
+      "blocked",
+    );
+  },
+);
+
+it("recovers setupFailed finish-only retries before and after commit, while refusing prepare-only rows with no lease", async () => {
+  const { go } = await runEnvironment(false);
+  // Prepare-only writes no lease; finish(setupFailed) must stay blocked.
+  await insert("staging_fixture_coverage", {
+    tag: target,
+    suite: "candidate",
+    state: "pending",
+    revision: 0,
+    run_id: "123-1",
+    pending_since: 1,
+    updated_at: 1,
+  });
+  expect(
+    (await go("finish", "2", { passed: false, setupFailed: true })).status,
+  ).toBe("blocked");
+
+  const acquired = await go("acquire", "2");
+  expect(acquired).toMatchObject({ status: "ready", attempt: "123-2" });
+  const id = acquired.bindings?.["rl-a"]?.installId;
+  // Finish-only retry on attempt 3 before commit sets pending and releases lease + workspace.
+  expect(
+    (await go("finish", "3", { passed: false, setupFailed: true })).status,
+  ).toBe("pending");
+  expect(
+    await db
+      .prepare(
+        "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures WHERE install_id=?",
+      )
+      .bind(id)
+      .first(),
+  ).toEqual({ released: 1 });
+  // Finish-only replay on attempt 4 after commit succeeds idempotently.
+  expect(
+    (await go("finish", "4", { passed: false, setupFailed: true })).status,
+  ).toBe("pending");
 });
 
 it("does not accept an unsigned runner, direct R4 name claim, missing service or stale revision", async () => {

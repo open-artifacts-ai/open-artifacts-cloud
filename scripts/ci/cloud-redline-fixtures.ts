@@ -67,6 +67,10 @@ export async function exchange(
       ].includes(r?.status)
     )
       throw new Error("unknown staging fixture state");
+    // Observation means the retained rl-a and rl-b. Only the nightly may
+    // still run on those; a release gate has a workspace of its own or none.
+    if (!i.full && r.status === "observe")
+      throw new Error("staging offers no workspace of this run's own");
     if (
       i.action === "finish" &&
       r.status !== (i.setupFailed ? "pending" : i.passed ? "passed" : "failed")
@@ -77,11 +81,28 @@ export async function exchange(
       r.status === "ready" &&
       (!r.bindings ||
         !Number.isSafeInteger(r.revision) ||
-        (r.revision ?? -1) < (r.attempt && !i.full ? 0 : 1))
+        (i.full ? (r.revision ?? 0) < 1 : !r.attempt))
     )
       throw new Error("missing leased fixture set");
     return r;
   }
+}
+
+/**
+ * A release gate creates (or finds) this attempt's workspace, then leases it:
+ * a rerun is a new attempt, and nothing before it prepared one. The nightly
+ * leases what its own preparation published.
+ */
+export async function admit(
+  i: Inputs,
+  request: (body: unknown) => Promise<Reply>,
+  now = Date.now,
+) {
+  if (i.action !== "acquire" || i.full) return exchange(i, request, now);
+  const { revision: _, ...run } = i;
+  const ready = await exchange({ ...run, action: "prepare" }, request, now);
+  if (ready.status !== "ready") return ready;
+  return exchange({ ...run, revision: ready.revision }, request, now);
 }
 
 async function request(body: unknown): Promise<Reply> {
@@ -116,7 +137,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   if (e.GITHUB_REF !== "refs/heads/main")
     throw new Error("redline fixtures require main");
   const action = (e.FIXTURE_ACTION || "acquire") as Action;
-  const r = await exchange(
+  const r = await admit(
     {
       tag: e.TAG ?? "",
       action,

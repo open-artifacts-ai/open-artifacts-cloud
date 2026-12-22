@@ -117,6 +117,28 @@ const run = (
 };
 
 describe("platform-tags.sh", () => {
+  it("checks the isolated red-line Worker when the run deployed it, on staging only", () => {
+    const app = "oa-s-redline-app";
+    const env = { PLATFORM_TAGS_REDLINE: "1", PLATFORM_TAGS_ATTEMPTS: "2" };
+    const on = (tags: string[]): Fx => ({
+      ...allTagged(),
+      [app]: {
+        deployments: deployment([{ version_id: vid(9), percentage: 100 }]),
+        versions: [[vid(9), tags.map((t) => version(vid(9), t))]],
+      },
+    });
+    expect(run(allTagged(), undefined, env).code).toBe(1);
+    expect(run(on(["v0.1.0"]), undefined, env).code).toBe(1);
+    // Read lag just after its deploy is waited out.
+    const ok = run(on(["v0.1.0", TAG]), undefined, env);
+    expect(ok.code, ok.err).toBe(0);
+    expect(ok.out).toContain(`ok ${app} runs ${TAG}`);
+    // Unset, a stale one is neither read nor required.
+    expect(run(on(["v0.1.0"])).code).toBe(0);
+    const prod = run(allTagged("p"), ["prod", TAG], env);
+    expect(prod.code).toBe(2);
+    expect(prod.log).toEqual([]);
+  });
   it.each(["staging", "prod"])(
     "checks the active shared version when %s was bootstrapped",
     (target) => {

@@ -28,6 +28,7 @@ import {
   retainedRoles,
   STAGING_APP,
   STAGING_CONTENT,
+  STAGING_DB,
   STALE_MS,
   successorProof,
   VERIFIED,
@@ -76,6 +77,30 @@ const needed = (suite: Suite) =>
       suite === "candidate" ? "redline-staging.yml" : "redline-nightly.yml"
     ] as Role[],
   );
+// A candidate on its own workspace reads and writes no retained role.
+export const runsOnly = (r: Pick<Run, "isolated" | "suite">) =>
+  r.isolated === true && r.suite === "candidate";
+const gateOf = (r: Run) => (runsOnly(r) ? STAGING_DB : ENABLED);
+function parseAttempt(id: string): [string, number] | null {
+  const m = /^(\d+)-(\d+)$/.exec(id);
+  return m ? [m[1], Number(m[2])] : null;
+}
+
+export function sameRunNotNewer(current: string, prior: string) {
+  if (current === prior) return true;
+  const a = parseAttempt(current);
+  const b = parseAttempt(prior);
+  return !!a && !!b && a[0] === b[0] && b[1] <= a[1];
+}
+
+// GitHub starts attempt N+1 of a run only after attempt N has ended. A signed
+// rerun may therefore replace its own earlier verdict, on a new workspace.
+// Another run, or an older attempt, can never replace one.
+export function earlierAttempt(r: Run, previous: string) {
+  const a = parseAttempt(r.runId);
+  const b = parseAttempt(previous);
+  return runsOnly(r) && !!a && !!b && b[0] === a[0] && b[1] < a[1];
+}
 const coverage = (db: D1Database, r: Run) =>
   db
     .prepare("SELECT * FROM staging_fixture_coverage WHERE tag=?1 AND suite=?2")
@@ -137,7 +162,8 @@ function expect(db: D1Database, exists: string, ...args: unknown[]) {
     .bind(...args);
 }
 
-const CURRENT = `SELECT 1 FROM staging_fixture_sets WHERE target=?1 AND revision=?2 AND ${VERIFIED} AND ${ENABLED}`;
+const current = (gate: string) =>
+  `SELECT 1 FROM staging_fixture_sets WHERE target=?1 AND revision=?2 AND ${VERIFIED} AND ${gate}`;
 const verified = `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
   AND f.generation=?4 AND f.slug=?5 AND f.topology=?6 AND f.verified_version=?7
   AND f.role_state IN ('preparing','retained') AND f.migration_held=0 AND f.repair IS NULL
@@ -168,7 +194,7 @@ function swapStatements(
   const ops = [
     expect(
       db,
-      CURRENT +
+      current(ENABLED) +
         ` AND prepared=?3 AND prepared_at BETWEEN ?4-${FRESH_MS} AND ?4
       AND bindings=?5`,
       set.target,
@@ -266,11 +292,15 @@ export async function pending(
     .prepare(`INSERT INTO staging_fixture_coverage
     (tag,suite,state,revision,run_id,pending_since,updated_at)
     SELECT target,?1,'pending',revision,?2,?3,?3 FROM staging_fixture_sets
-    WHERE target=?4 AND ${ENABLED} AND ${VERIFIED}
+    WHERE target=?4 AND ${gateOf(r)} AND ${VERIFIED}
     ON CONFLICT(tag,suite) DO UPDATE SET updated_at=?3 WHERE state='pending' RETURNING *`)
     .bind(r.suite, r.runId, now, r.target)
     .first<Coverage>();
-  if (!row) return { status: (await coverage(db, r))?.state ?? "blocked" };
+  if (!row) {
+    const old = await coverage(db, r);
+    if (old && earlierAttempt(r, old.run_id)) return { status: "pending" };
+    return { status: old?.state ?? "blocked" };
+  }
   // Tick timestamps are not progress. Only a first verified readback of
   // this tag or a successful hop/create/proof for a required role counts.
   const progress = await db
@@ -328,11 +358,18 @@ export async function selectSet(
   action: "prepare" | "acquire" | "cutover",
   options: { revision?: number; required?: Set<Role> } = {},
 ): Promise<Snapshot> {
-  const mode = await fixtureMode(db, r.target);
+  // Publishing the retained set always needs the rehearsal, whoever asks.
+  const mode = await fixtureMode(
+    db,
+    r.target,
+    runsOnly(r) && action !== "cutover" ? "runs" : "roles",
+  );
   if (mode !== "active") return { status: mode };
   const set = await readSet(db);
   if (!set || set.target !== r.target) return { status: "blocked" };
-  const old = r.practice ? null : await coverage(db, r);
+  const last = r.practice ? null : await coverage(db, r);
+  const replaced = last && earlierAttempt(r, last.run_id) ? last.run_id : null;
+  const old = replaced ? null : last;
   const maint =
     !!set.prepared &&
     (set.bindings !== set.prepared || set.published_target !== set.target);
@@ -391,7 +428,7 @@ export async function selectSet(
     : [
         expect(
           db,
-          CURRENT + " AND bindings=?3",
+          current(gateOf(r)) + " AND bindings=?3",
           set.target,
           set.revision,
           set.bindings,
@@ -473,8 +510,8 @@ export async function selectSet(
           .prepare(`INSERT INTO staging_fixture_coverage (tag,suite,state,revision,run_id,updated_at)
       VALUES (?1,?2,'running',?3,?4,?5)
       ON CONFLICT(tag,suite) DO UPDATE SET state='running',revision=?3,run_id=?4,updated_at=?5
-      WHERE state='pending'`)
-          .bind(r.target, r.suite, revision, r.runId, now),
+      WHERE state='pending' OR run_id=?6`)
+          .bind(r.target, r.suite, revision, r.runId, now, replaced),
       );
     if (!r.practice)
       ops.push(
@@ -537,42 +574,127 @@ export async function finishSet(
   now: number,
   passed: boolean,
   setupFailed = false,
+  onRun?: (runId: string) => void,
 ): Promise<Snapshot> {
   if (setupFailed && passed) return { status: "blocked" };
   const state = setupFailed ? "pending" : passed ? "passed" : "failed";
-  const settled = db
-    .prepare(`UPDATE staging_fixtures AS f SET
-    expires_at=min(expires_at,?1),last_activity_at=?1,updated_at=?1
-    WHERE lease_id=?2 AND ${IDLE} AND EXISTS (SELECT 1 FROM staging_fixture_leases l
-      WHERE l.install_id=f.install_id AND l.generation=f.generation AND l.lease_id=?2
-        AND l.released_at=?1 AND l.run_id=?3 AND l.purpose=?4)`)
-    .bind(now, "suite-" + r.runId, r.runId, r.suite);
+  const settled = (leaseRun: string) =>
+    db
+      .prepare(`UPDATE staging_fixtures AS f SET
+      expires_at=min(expires_at,?1),last_activity_at=?1,updated_at=?1
+      WHERE lease_id=?2 AND f.expiry_started_at IS NULL AND f.role_state<>'retired' AND ${IDLE}
+        AND EXISTS (SELECT 1 FROM staging_fixture_leases l
+          WHERE l.install_id=f.install_id AND l.generation=f.generation AND l.lease_id=?2
+            AND l.released_at=?1 AND l.run_id=?3 AND l.purpose=?4)`)
+      .bind(now, "suite-" + leaseRun, leaseRun, r.suite);
+  const allLeasesReleased = async (leaseRun: string, practiceOnly: boolean) => {
+    const row = await db
+      .prepare(`SELECT count(*) AS total,
+        sum(CASE WHEN released_at IS NOT NULL THEN 1 ELSE 0 END) AS released
+        FROM staging_fixture_leases
+        WHERE lease_id=?1 AND run_id=?2 AND purpose=?3${
+          practiceOnly
+            ? " AND NOT EXISTS(SELECT 1 FROM staging_fixture_coverage WHERE run_id=?2)"
+            : ""
+        }`)
+      .bind("suite-" + leaseRun, leaseRun, r.suite)
+      .first<{ total: number; released: number | null }>();
+    return !!row && row.total > 0 && row.released === row.total;
+  };
   if (r.practice) {
+    let leaseRun = r.runId;
+    if (r.isolated) {
+      const current = parseAttempt(r.runId);
+      if (!current) return { status: "blocked" };
+      const rows = (
+        await db
+          .prepare(`SELECT run_id,
+            min(CASE WHEN released_at IS NULL THEN 0 ELSE 1 END) AS all_released
+            FROM staging_fixture_leases
+            WHERE purpose=?1 AND lease_id='suite-'||run_id AND (run_id=?2 OR run_id LIKE ?3)
+            GROUP BY run_id`)
+          .bind(r.suite, r.runId, current[0] + "-%")
+          .all<{ run_id: string; all_released: number }>()
+      ).results
+        .map((row) => ({
+          row,
+          parsed: parseAttempt(row.run_id),
+        }))
+        .filter(
+          (
+            entry,
+          ): entry is {
+            row: { run_id: string; all_released: number };
+            parsed: [string, number];
+          } => !!entry.parsed && entry.parsed[0] === current[0],
+        );
+      const exactActive = rows.find(
+        (entry) => entry.row.run_id === r.runId && entry.row.all_released === 0,
+      );
+      if (exactActive) {
+        leaseRun = exactActive.row.run_id;
+      } else {
+        if (rows.some((entry) => entry.parsed[1] > current[1]))
+          return { status: "blocked" };
+        const latest = rows
+          .filter((entry) => entry.parsed[1] <= current[1])
+          .sort((a, b) => b.parsed[1] - a.parsed[1])[0];
+        if (!latest) return { status: "blocked" };
+        leaseRun = latest.row.run_id;
+      }
+    }
     const [done] = await db.batch([
       db
         .prepare(`UPDATE staging_fixture_leases SET released_at=?1
       WHERE lease_id=?2 AND run_id=?3 AND purpose=?4 AND released_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM staging_fixture_coverage WHERE run_id=?3 AND state='running')`)
-        .bind(now, "suite-" + r.runId, r.runId, r.suite),
-      settled,
+      AND NOT EXISTS(SELECT 1 FROM staging_fixture_coverage WHERE run_id=?3)`)
+        .bind(now, "suite-" + leaseRun, leaseRun, r.suite),
+      settled(leaseRun),
     ]);
-    return { status: done.meta.changes ? state : "blocked" };
+    if (done.meta.changes || (await allLeasesReleased(leaseRun, true))) {
+      onRun?.(leaseRun);
+      return { status: state };
+    }
+    return { status: "blocked" };
   }
-  const [result] = await db.batch([
-    db
-      .prepare(`UPDATE staging_fixture_coverage SET state=?1,updated_at=?2,
-      pending_since=CASE WHEN ?1='pending' THEN ?2 ELSE pending_since END
-      WHERE tag=?3 AND suite=?4 AND run_id=?5 AND state='running'`)
-      .bind(state, now, r.target, r.suite, r.runId),
-    db
-      .prepare(`UPDATE staging_fixture_leases SET released_at=?1
-      WHERE lease_id=?2 AND run_id=?3 AND purpose=?4 AND released_at IS NULL
-      AND EXISTS(SELECT 1 FROM staging_fixture_coverage
-        WHERE tag=?5 AND suite=?4 AND run_id=?3 AND state=?6)`)
-      .bind(now, "suite-" + r.runId, r.runId, r.suite, r.target, state),
-    settled,
-  ]);
-  if (!result.meta.changes) return { status: "blocked" };
-  if (setupFailed) return pending(db, r, now);
-  return { status: state, ...(passed ? await provenRun(db, r) : {}) };
+  const cov = await coverage(db, r);
+  if (!cov) return { status: "blocked" };
+  const owned = r.isolated
+    ? sameRunNotNewer(r.runId, cov.run_id)
+    : cov.run_id === r.runId;
+  if (!owned) return { status: "blocked" };
+  const leaseRun = cov.run_id;
+  if (cov.state === "running") {
+    const [result] = await db.batch([
+      db
+        .prepare(`UPDATE staging_fixture_coverage SET state=?1,updated_at=?2,
+        pending_since=CASE WHEN ?1='pending' THEN ?2 ELSE pending_since END
+        WHERE tag=?3 AND suite=?4 AND run_id=?5 AND state='running'`)
+        .bind(state, now, r.target, r.suite, leaseRun),
+      db
+        .prepare(`UPDATE staging_fixture_leases SET released_at=?1
+        WHERE lease_id=?2 AND run_id=?3 AND purpose=?4 AND released_at IS NULL
+        AND EXISTS(SELECT 1 FROM staging_fixture_coverage
+          WHERE tag=?5 AND suite=?4 AND run_id=?3 AND state=?6)`)
+        .bind(now, "suite-" + leaseRun, leaseRun, r.suite, r.target, state),
+      settled(leaseRun),
+    ]);
+    if (result.meta.changes) {
+      onRun?.(leaseRun);
+      if (setupFailed) return pending(db, r, now);
+      return { status: state, ...(passed ? await provenRun(db, r) : {}) };
+    }
+  }
+  const after = cov.state === "running" ? await coverage(db, r) : cov;
+  if (
+    after &&
+    after.run_id === leaseRun &&
+    after.state === state &&
+    (await allLeasesReleased(leaseRun, false))
+  ) {
+    onRun?.(leaseRun);
+    if (setupFailed) return pending(db, r, now);
+    return { status: state, ...(passed ? await provenRun(db, r) : {}) };
+  }
+  return { status: "blocked" };
 }

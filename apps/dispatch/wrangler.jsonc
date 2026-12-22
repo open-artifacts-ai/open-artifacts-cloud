@@ -42,6 +42,13 @@
           "service": "oa-s-shared-app",
           "entrypoint": "SharedGateway"
         },
+        // Red-line fixtures' own Worker (docs/ops/hosted.md). STAGING ONLY: the
+        // deploy refuses any REDLINE_ binding on prod and reads these back.
+        {
+          "binding": "REDLINE_APP",
+          "service": "oa-s-redline-app",
+          "entrypoint": "RedlineGateway"
+        },
         {
           "binding": "TENANT_CONFIG",
           "service": "oa-s-provisioner",

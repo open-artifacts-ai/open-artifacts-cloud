@@ -39,6 +39,7 @@ import {
   STAGING_DB,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
+import { sameRunNotNewer } from "../../../scheduler/src/provapi/fixture-set.js";
 import { busAdmission } from "../../../scheduler/src/provapi/fixture-suspension.js";
 import { auditStatement } from "../audit.js";
 import type { Env } from "../env.js";
@@ -699,14 +700,16 @@ export function fixtureActivity(a: Caller, id: string, slug: string) {
   ];
 }
 
-export async function releaseRun(a: Caller, now: number) {
+export async function releaseRun(a: Caller, now: number, targetRun?: string) {
   const run = signedAttempt(a.principal);
   if (!run || !stagingRequest(a)) return;
+  const leaseRun = targetRun ?? run;
+  if (!sameRunNotNewer(run, leaseRun)) return;
   await a.env.PLATFORM_DB.prepare(`UPDATE staging_fixtures SET
     lease_id='released-'||signup_id, expires_at=min(expires_at,?1), updated_at=?1
     WHERE purpose='run' AND run_id=?2 AND created_by=?3 AND role_state='disposable'
     AND expiry_started_at IS NULL AND lease_id<>'released-'||signup_id AND ${STAGING_DB}`)
-    .bind(now, run, a.principal.actorKey)
+    .bind(now, leaseRun, a.principal.actorKey)
     .run();
 }
 

@@ -22,6 +22,7 @@ import { REDLINE_OWNER } from "../../../scheduler/src/provapi/fixture-expiry.js"
 import {
   ENABLED,
   fixtureMode,
+  STAGING_DB,
   slugFor,
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
@@ -209,6 +210,8 @@ export function createRunWorkspace(
   a: Pick<HandlerArgs, "env" | "ctx" | "surface" | "principal">,
   role: RunRole,
   target: string,
+  // Only the release gate runs before the retained-role rehearsal.
+  candidate: boolean,
 ) {
   const attempt = signedAttempt(a.principal);
   if (
@@ -232,14 +235,14 @@ export function createRunWorkspace(
   return admitInstall(
     { ...a, route: "R4", reach: "own", input: { body } },
     undefined,
-    target,
+    { target, gate: candidate ? STAGING_DB : ENABLED },
   );
 }
 
 async function admitInstall(
   a: HandlerArgs,
   replacement?: Replacement,
-  runTarget?: string,
+  runTarget?: { target: string; gate: string },
 ): Promise<RouteResult> {
   const { env } = a;
   const p = factsOf(a.principal);
@@ -479,8 +482,8 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
       guard(
         env,
         `SELECT 1 FROM staging_fixture_sets
-       WHERE target=?1 AND ${VERIFIED} AND ${ENABLED}`,
-        runTarget,
+       WHERE target=?1 AND ${VERIFIED} AND ${runTarget.gate}`,
+        runTarget.target,
       ),
     );
   return accept(w, {

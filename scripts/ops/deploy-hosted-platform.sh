@@ -576,6 +576,21 @@ shared_service() {
   actual="$(jq -r --arg name "$2" '[.result.bindings[] | select(.name==$name) | [.type,.service,.entrypoint] | join(" ")] | join(",")' <<< "$1")"
   [ "$actual" = "service oa-$P-$3 $4" ] || { echo "wrong $env $2 binding" >&2; exit 1; }
 }
+# redline_bound <settings json> <app>: the live bindings to the red-line
+# fixtures' isolated Worker are exactly the tag's (none on prod). Leaves their
+# names in REDLINE_NAMES for names_are.
+redline_bound() {
+  local want
+  want="$(committed "$2" redline)" || { echo "can't read $2's committed REDLINE_ bindings" >&2; exit 1; }
+  if [ "$env" = prod ]; then
+    expect "$1" '[.result.bindings[] | select(.name | startswith("REDLINE_")) | "\(.name) \(.type)"] | sort | join(",")' \
+      "" "$2 REDLINE_ bindings"
+  else
+    expect "$1" '[.result.bindings[] | select(.type != "plain_text" and (.name | startswith("REDLINE_"))) | if .type == "service" and .environment == null then "\(.name) \(.service) \(.entrypoint)" else "\(.name) \(.type)" end] | sort | join(",")' \
+      "$(jq -r 'join(",")' <<< "$want")" "$2 REDLINE_ bindings"
+  fi
+  REDLINE_NAMES="$(jq -r 'map(split(" ")[0]) | join(",")' <<< "$want")"
+}
 
 # names_are <settings json> <want>: the non-var, non-secret binding names, sorted, comma-joined.
 names_are() {
@@ -969,12 +984,13 @@ case "$target" in
       expect "$S" '.result.bindings[] | select(.name == "FLEET_WAKE") | "\(.type) \(.queue_name)"' "queue oa-$P-fleet-wake" "FLEET_WAKE"
     fi
     shared_service "$S" SHARED_CONTROL scheduler SharedControl
+    redline_bound "$S" provisioner
     if [ -n "$SHARED" ]; then
       expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
       expect "$S" '.result.bindings[] | select(.name == "BROKER_REGISTRY") | .namespace_id' "$BROKER_REGISTRY_ID" "BROKER_REGISTRY"
       expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_REGISTRY") | .namespace_id' "$DIRECTORY_REGISTRY_ID" "DIRECTORY_REGISTRY"
     fi
-    names_are "$S" "${BILLING_DECLARED:+BILLING,}${SHARED:+BROKER_REGISTRY,DIRECTORY_REGISTRY,}${DISPATCH_BINDING:+DISPATCHER,}${WAKE_DECLARED:+FLEET_WAKE,}${SHARED:+HOSTS,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,RELEASES${SHARED:+,SHARED_CONTROL}${WELCOME_DECLARED:+,WELCOME_EMAIL}"
+    names_are "$S" "${BILLING_DECLARED:+BILLING,}${SHARED:+BROKER_REGISTRY,DIRECTORY_REGISTRY,}${DISPATCH_BINDING:+DISPATCHER,}${WAKE_DECLARED:+FLEET_WAKE,}${SHARED:+HOSTS,}${JOBWAIT_DECLARED:+JOB_WAIT,}MANAGE_INSTALL,PLATFORM_DB,PROVISION_INSTALL,PROVISION_TOKEN,${REDLINE_NAMES:+$REDLINE_NAMES,}RELEASES${SHARED:+,SHARED_CONTROL}${WELCOME_DECLARED:+,WELCOME_EMAIL}"
     signups_deployed "$S" oa-$P-provisioner
     vars_are "$S" provisioner
     # The settings API's key for query-string redaction is not recorded, so it is not read.
@@ -1237,7 +1253,8 @@ case "$target" in
       expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
     shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
-    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end)) | sort | join(",")' <<< "$want")"
+    redline_bound "$S" provisioning
+    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" --arg rl "$REDLINE_NAMES" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end) + ($rl | split(","))) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }
@@ -1481,6 +1498,7 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "AUTH_BROKER") | .service' oa-$P-auth-broker "AUTH_BROKER"
     expect "$S" '.result.bindings[] | select(.name == "DIRECTORY_BROKER") | .service' oa-$P-directory-broker "DIRECTORY_BROKER"
     shared_service "$S" SHARED_APP shared-app SharedGateway
+    redline_bound "$S" dispatch
     shared_service "$S" TENANT_CONFIG provisioner TenantConfigService
     billing_bound "$S" dispatch ""
     if [ -n "$login" ] && [ "$login" != null ]; then
@@ -1636,6 +1654,7 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "MANAGE_INSTALL") | .type' workflow "MANAGE_INSTALL"
     # JobWait on the provisioner (cloud #264), when the tag declares it.
     shared_service "$S" SHARED_TASKS shared-app SharedTasks
+    redline_bound "$S" scheduler
     shared_service "$S" TENANT_CONFIG provisioner TenantConfigService
     jobwait_declared scheduler
     jobwait_bound "$S"

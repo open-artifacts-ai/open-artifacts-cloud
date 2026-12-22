@@ -89,7 +89,12 @@ interface Block {
   vars?: Record<string, unknown>;
   send_email?: { name?: string; destination_address?: string }[];
   observability?: { enabled?: boolean };
-  services?: { binding?: string; service?: string; entrypoint?: string }[];
+  services?: {
+    binding?: string;
+    service?: string;
+    entrypoint?: string;
+    environment?: unknown;
+  }[];
   queues?: {
     consumers?: { queue?: unknown }[];
     producers?: { binding?: unknown; queue?: unknown }[];
@@ -320,6 +325,34 @@ export function committedSharingEvidence(
   };
 }
 
+const REDLINE_SERVICES: Record<string, string> = {
+  REDLINE_APP: "oa-s-redline-app RedlineGateway",
+  REDLINE_CONTROL: "oa-s-scheduler RedlineControl",
+  REDLINE_TASKS: "oa-s-redline-app SharedTasks",
+};
+
+/**
+ * The env block's bindings to the red-line fixtures' isolated Worker, as
+ * "<binding> <service> <entrypoint>", sorted. Staging only: any REDLINE_
+ * binding or var a prod deploy would carry throws, as does a wrong target.
+ */
+export function committedRedline(src: string, env: Env): string[] {
+  const { env: _, ...top } = JSON.parse(stripJsonc(src));
+  const b = block(src, env);
+  if (env === "prod" && JSON.stringify([top, b]).includes('"REDLINE_'))
+    throw new Error("REDLINE_ bindings and vars are staging only");
+  return (b.services ?? [])
+    .filter((s) => s.binding?.startsWith("REDLINE_"))
+    .map((s) => {
+      const name = String(s.binding);
+      const target = `${s.service} ${s.entrypoint}`;
+      if (s.environment !== undefined || REDLINE_SERVICES[name] !== target)
+        throw new Error(`wrong ${name} binding`);
+      return `${name} ${target}`;
+    })
+    .sort();
+}
+
 /**
  * Whether the env block wires the scheduler's alerts at all: true when any
  * alert var or ALERT_EMAIL's destination_address is present.
@@ -367,7 +400,10 @@ export function dedicatedConfig(src: string, env: Env) {
   if (!stage) throw new Error(`Missing ${env} config`);
   if (stage.vars?.SHARED_ONLY === "1")
     throw new Error("SHARED_ONLY requires the shared runtime");
-  if (stage.vars) delete stage.vars.SHARED_NEW_SIGNUPS;
+  if (stage.vars) {
+    delete stage.vars.SHARED_NEW_SIGNUPS;
+    delete stage.vars.REDLINE_SHARED_RUNS;
+  }
   if (stage.services) {
     if (
       stage.services.some(
@@ -386,6 +422,7 @@ export function dedicatedConfig(src: string, env: Env) {
       (s: { binding: string }) =>
         // Both edge workers fence stale dedicated routes even before bootstrap.
         !s.binding.startsWith("SHARED_") &&
+        !s.binding.startsWith("REDLINE_") &&
         (s.binding !== "TENANT_CONFIG" ||
           !stage.services.some(
             (b: { binding: string }) => b.binding === "SHARED_TASKS",
@@ -403,7 +440,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups|billing|login|sharing-evidence|job-wait|consumers|producers|migration-tag|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups|billing|login|redline|sharing-evidence|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -431,6 +468,11 @@ if (
       out = false;
     } else if (what === "billing") out = committedBilling(src, env);
     else if (what === "login") out = committedLogin(src, env);
+    else if (what === "redline")
+      out =
+        process.env.SHARED_RUNTIME_STAGE === "1"
+          ? committedRedline(src, env)
+          : [];
     else if (what === "sharing-evidence")
       out = committedSharingEvidence(src, env);
     else if (what === "job-wait")

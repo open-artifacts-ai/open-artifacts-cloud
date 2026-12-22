@@ -67,7 +67,8 @@
 #   WORKER_VERSIONS_FILE            optional: one line per target, "<target>:
 #                                   <status>", kept current and written on any
 #                                   exit. Includes the separately promoted
-#                                   shared-app. A Worker's status: "uploaded <version
+#                                   shared-app and, on staging, the red-line
+#                                   fixtures' redline-app. A Worker's status: "uploaded <version
 #                                   id>" once uploaded and verified, the tag
 #                                   once promoted, "rolled back to <tag>",
 #                                   "failed" or "not started". A Worker that
@@ -161,7 +162,7 @@ is_worker() { case "$WORKERS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 # nothing. Read-only, and never fails.
 live_of() {
   local v
-  is_worker "$1" || [ "$1" = shared-app ] || return 0
+  is_worker "$1" || [ "$1" = shared-app ] || [ "$1" = redline-app ] || return 0
   if v="$(timeout 60 bash "$(path scripts/ci/worker-tag.sh)" "$ENV_NAME" "$1" 2> /dev/null)" && [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "; live $v"
   else
@@ -183,6 +184,9 @@ declare -A RES=()
 # the attempt artifact, even if a platform step prevents its promotion.
 IFS=, read -ra ALL <<< "$TARGETS"
 ALL+=(shared-app)
+# The red-line fixtures' isolated Worker follows every staging release: the
+# release gates run in it, on workspaces of their own. Prod has none.
+[ "$ENV_NAME" != staging ] || ALL+=(redline-app)
 for t in ${ALL[@]+"${ALL[@]}"}; do RES[$t]="not started"; done
 write_results() {
   [ "$PREFLIGHT" = 0 ] && [ -n "${WORKER_VERSIONS_FILE:-}" ] || return 0
@@ -390,6 +394,10 @@ prepare() {
   export SHARED_RUNTIME_STAGE=1
   bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --probe ||
     { echo "Cannot verify $ENV_NAME shared App" >&2; exit 1; }
+  if [ "$ENV_NAME" = staging ]; then
+    bash "$(path scripts/ops/deploy-redline-app.sh)" staging --probe ||
+      { echo "Cannot verify the isolated red-line Worker" >&2; exit 1; }
+  fi
   if [ "$ENV_NAME" = prod ]; then
     # A previous attempt can have promoted just one side. Refuse an older
     # target before any migration or upload. Same-tag repair stays possible.
@@ -673,7 +681,14 @@ wave_deploy() {
 # platform is marked verified (and read back), the fleet is woken.
 final_check() {
   step shared-app bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --release
-  PLATFORM_TAGS_BILLING="$BILLING" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
+  local redline=""
+  if [ "$ENV_NAME" = staging ]; then
+    redline=1
+    step redline-app bash "$(path scripts/ops/deploy-redline-app.sh)" staging --release
+  fi
+  # This waits out read lag, so the exact read-back after it can fail at once.
+  PLATFORM_TAGS_BILLING="$BILLING" PLATFORM_TAGS_REDLINE="$redline" bash "$(path scripts/ci/platform-tags.sh)" "$ENV_NAME" "$DEPLOY_TAG"
+  [ -z "$redline" ] || bash "$(path apps/provisioner/shared/verify-redline.sh)" --after
   "${NODE_TS[@]}" "$(path scripts/ops/platform-db.ts)" mark-verified "$ENV_NAME" "$DEPLOY_TAG"
   # This commit's scheduler must take the wake; one that does not is a
   # misconfigured release, not one to skip the wake for.
@@ -934,6 +949,7 @@ main() {
     return
   fi
   bash "$(path scripts/ops/deploy-shared-app.sh)" "$ENV_NAME" --prepare
+  [ "$ENV_NAME" != staging ] || bash "$(path scripts/ops/deploy-redline-app.sh)" staging --prepare
   if [ -n "$INORDER" ]; then
     # A release with a class change: no prepare, today's path.
     if [ "$DRILL" = upload:last ]; then

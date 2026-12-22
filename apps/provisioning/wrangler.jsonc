@@ -51,6 +51,9 @@
       "vars": {
         "SHARED_NEW_SIGNUPS": "1",
         "OA_ENV": "staging",
+        // Each release gate creates its own isolated workspace instead of
+        // upgrading the retained rl-a. STAGING ONLY; keep equal to the scheduler's.
+        "REDLINE_SHARED_RUNS": "1",
         "ADMIN_SESSION_TTL_HOURS": "168",
         "APP_DOMAIN": "open-artifacts-staging.app",
         "SIGNUPS_ENABLED": "{{SIGNUPS_ENABLED_STAGING}}",
@@ -120,6 +123,13 @@
           "binding": "SHARED_SIGNUPS",
           "service": "oa-s-provisioner",
           "entrypoint": "SharedSignups"
+        },
+        // Red-line fixtures' own Worker (docs/ops/hosted.md). STAGING ONLY: the
+        // deploy refuses any REDLINE_ binding on prod and reads these back.
+        {
+          "binding": "REDLINE_TASKS",
+          "service": "oa-s-redline-app",
+          "entrypoint": "SharedTasks"
         },
         {
           "binding": "PROVISIONER",

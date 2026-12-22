@@ -96,13 +96,19 @@ export const EXPIRY_ENABLED = `${ENABLED} AND EXISTS (
 export const VERIFIED = `EXISTS (SELECT 1 FROM platform_state
   WHERE key='platform_verified:' || staging_fixture_sets.target)`;
 
+// "runs" covers only a signed release gate on a workspace it created itself.
+// It never touches a retained role, so it needs the staging database and a
+// verified release, not the replacement rehearsal. The committed staging
+// switch REDLINE_SHARED_RUNS turns it on. Roles and expiry keep their markers.
 export async function fixtureMode(
   db: D1Database,
   version: string,
-  duty: "roles" | "expiry" = "roles",
+  duty: "roles" | "expiry" | "runs" = "roles",
 ) {
   if (!stable(version)) return "blocked";
-  const gate = duty === "expiry" ? EXPIRY_ENABLED : ENABLED;
+  const gate = { roles: ENABLED, expiry: EXPIRY_ENABLED, runs: STAGING_DB }[
+    duty
+  ];
   const r = await db
     .prepare(`SELECT (${gate}) AS enabled
     WHERE ${STAGING_DB} AND EXISTS (SELECT 1 FROM platform_state WHERE key='platform_verified:' || ?1)`)

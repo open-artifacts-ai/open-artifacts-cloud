@@ -156,6 +156,49 @@ describe("redline-staging.yml", () => {
     expect(w.on.workflow_dispatch.inputs.fixture_action).toBeUndefined();
   });
 
+  it("a failed-jobs rerun leases its own workspace with main's script, before the suite's code or a secret file", () => {
+    const lease = named("lease");
+    const at = steps.indexOf(lease);
+    const main = steps[at - 1] as Record<string, any>;
+    // Only a release gate, and only when the snapshot is another attempt's.
+    const other =
+      '${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format(\'"attempt":"{0}-{1}"\', github.run_id, github.run_attempt)) }}';
+    expect(main.if).toBe(other);
+    expect(lease.if).toBe(other);
+    expect(main.with).toEqual({
+      ref: "${{ github.sha }}",
+      path: "_main",
+      "sparse-checkout": "scripts/ci",
+      "persist-credentials": false,
+    });
+    expect(lease.run).toBe(
+      "node --experimental-strip-types _main/scripts/ci/cloud-redline-fixtures.ts",
+    );
+    // No revision: the last attempt's may be old.
+    expect(lease.env).toEqual({
+      FIXTURE_ACTION: "acquire",
+      TAG: "${{ inputs.tag }}",
+      PRACTICE: "${{ inputs.fixture_practice }}",
+    });
+    expect(lease["continue-on-error"]).toBeUndefined();
+    for (const later of [
+      "prep",
+      "Write the suite's secrets as 0600 files",
+      "Set the targets",
+    ])
+      expect(steps.indexOf(named(later)), later).toBeGreaterThan(at);
+    expect(named("Set the targets").env.REDLINE_FIXTURES).toBe(
+      "${{ steps.lease.outputs.snapshot || needs.fixtures.outputs.snapshot }}",
+    );
+    // The condition matches the snapshot exactly as the script writes it.
+    const script = readFileSync(
+      join(import.meta.dirname, "cloud-redline-fixtures.ts"),
+      "utf8",
+    );
+    expect(script).toMatch(/JSON\.stringify\(\{[^}]*attempt: r\.attempt/);
+    expect(JSON.stringify({ attempt: "12-3" })).toContain('"attempt":"12-3"');
+  });
+
   it("refuses to start on a stale Worker: platform-tags (main's script, the staging deploy token) runs first (#1040)", () => {
     const pt = w.jobs["platform-tags"];
     expect(job.needs).toEqual(["platform-tags", "fixtures"]);
@@ -279,8 +322,10 @@ describe("redline-staging.yml", () => {
       const checkouts = list.filter((s) =>
         String(s.uses).startsWith("actions/checkout@"),
       );
-      expect(checkouts).toHaveLength(1);
-      expect(checkouts[0]?.with?.["persist-credentials"]).toBe(false);
+      // The redline job's second is main's fixture script, on a rerun only.
+      expect(checkouts).toHaveLength(list === steps ? 2 : 1);
+      for (const c of checkouts)
+        expect(c.with?.["persist-credentials"]).toBe(false);
       for (const s of list) expect(s.with?.cache).toBeUndefined();
     }
   });
@@ -931,7 +976,10 @@ describe("redline-staging.yml", () => {
     it("a failed T19 fails the run: nothing in the job is allowed to fail softly", () => {
       expect(t19Job["continue-on-error"]).toBeUndefined();
       expect(t19Job.if).toBe(job.if);
-      expect(t19Job.if).toContain("needs.fixtures.outputs.status == 'observe'");
+      // Only the nightly may run on the retained installs.
+      expect(t19Job.if).toBe(
+        "inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))",
+      );
       for (const s of t19Steps) expect(s["continue-on-error"]).toBeUndefined();
       // The soft steps of the workflow are the redline job's seal and its two
       // uploads; a missing key fails the t19 job (its wait step) AND the redline
@@ -1281,6 +1329,8 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         GITHUB_RUN_ID: "42",
         GITHUB_RUN_ATTEMPT: "2",
         GITHUB_REPOSITORY: "o/r",
+        GITHUB_SHA: "a".repeat(40),
+        TAG: "v0.911.0",
         POLL_S: "0",
         ...extra,
       });
@@ -1294,8 +1344,23 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       };
       const putUp = (job: "redline" | "t19", attempt = 2) =>
         put(`${job}-up-42-${attempt}`);
-      const putResult = (value: string, attempt = 2) =>
+      const putResult = (
+        value: string,
+        attempt = 2,
+        meta: { tag?: string; sha?: string; version?: string } = {
+          tag: "v0.911.0",
+          sha: "a".repeat(40),
+          version: "0.911.0",
+        },
+      ) => {
         put(`t19-result-42-${attempt}`, "result", value);
+        if (meta.tag !== undefined)
+          put(`t19-result-42-${attempt}`, "tag", meta.tag);
+        if (meta.sha !== undefined)
+          put(`t19-result-42-${attempt}`, "sha", meta.sha);
+        if (meta.version !== undefined)
+          put(`t19-result-42-${attempt}`, "version", meta.version);
+      };
       // Nothing may list this run's jobs.
       const noJobReads = () => {
         const all = `${read("log")}\n${read("log.art")}`;
@@ -1459,7 +1524,10 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         env: Record<string, string> = {},
       ) => {
         mkdirSync(join(sb.temp, "redline-staged"), { recursive: true });
-        writeFileSync(join(sb.temp, "redline-staged", "version.txt"), "1\n");
+        writeFileSync(
+          join(sb.temp, "redline-staged", "version.txt"),
+          "0.911.0\n",
+        );
         const out = join(sb.temp, "gh-output");
         writeFileSync(out, "");
         const r = runBash(
@@ -1495,10 +1563,13 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         expect(res.if).toBe("always()");
         const write = t19Steps.at(-2) ?? {};
         expect(write.if).toBe("always()");
-        expect(write.env).toEqual({ JOB_STATUS: "${{ job.status }}" });
+        expect(write.env).toEqual({
+          JOB_STATUS: "${{ job.status }}",
+          TAG: "${{ inputs.tag }}",
+        });
         const rm = t19Named("Remove the hook key and the private key");
         expect(t19Steps.indexOf(write)).toBeGreaterThan(t19Steps.indexOf(rm));
-        // The write step makes exactly `success` or `failure`.
+        // The write step makes exactly `success` or `failure` and records tag, sha, version.
         for (const [status, want] of [
           ["success", "success"],
           ["failure", "failure"],
@@ -1509,12 +1580,25 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
           try {
             const r = runBash(
               String(write.run),
-              sb.env({ JOB_STATUS: status }),
+              sb.env({
+                JOB_STATUS: status,
+                TAG: "v0.911.0",
+                T19_TESTED_VERSION: "0.911.0",
+              }),
             );
             expect(r.status).toBe(0);
             expect(
               readFileSync(join(sb.temp, "t19-result", "result"), "utf8"),
             ).toBe(want);
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "tag"), "utf8"),
+            ).toBe("v0.911.0");
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "sha"), "utf8"),
+            ).toBe("a".repeat(40));
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "version"), "utf8"),
+            ).toBe("0.911.0");
           } finally {
             rmSync(sb.dir, { recursive: true, force: true });
           }
@@ -1589,7 +1673,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
           const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
           expect(prior.r.status, prior.r.stdout + prior.r.stderr).toBe(0);
           expect(prior.r.stdout).toContain(
-            "t19 passed in attempt 1; this rerun runs the red-line suite alone",
+            "t19 passed in attempt 1 for v0.911.0 (0.911.0 @",
           );
           expect(prior.output).toContain("alone=true");
           // The hand-off steps and the closing failure all key off it.
@@ -1628,6 +1712,57 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
               );
             },
           ],
+          [
+            "mismatched tag",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.910.0",
+                sha: "a".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "missing tag",
+            (sb) =>
+              sb.putResult("success", 1, {
+                sha: "a".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "mismatched sha",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "b".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "missing sha",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "mismatched oa-s-redline-app version",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "a".repeat(40),
+                version: "0.910.0",
+              }),
+          ],
+          [
+            "missing version",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "a".repeat(40),
+              }),
+          ],
         ];
         for (const [label, setup] of earlier)
           withSandbox((sb) => {
@@ -1647,6 +1782,19 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
             expect(sb.read("pnpm"), label).toBe("");
             sb.noJobReads();
           });
+        // Even with a matching prior artifact, if this attempt's staged version
+        // differs from TAG, cross-workspace carry-forward is refused.
+        withSandbox((sb) => {
+          dropArtifact(sb, "t19-up-42-2");
+          sb.putResult("success", 1);
+          const prior = run(sb, named("t19-prior"), {
+            PRESENCE_WAIT_S: "0",
+            TAG: "v0.912.0",
+          });
+          expect(prior.r.status).toBe(0);
+          expect(prior.output).toContain("absent=true");
+          expect(prior.output).not.toContain("alone=true");
+        });
       });
 
       it("a t19 job whose presence shows late is waited for, and its result alone also counts as present", () => {

@@ -1,0 +1,393 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { root, sandbox, write } from "../ci/stubs.ts";
+
+const script = "scripts/ops/deploy-redline-app.sh";
+const config = "apps/provisioner/shared/wrangler.redline.jsonc";
+const stagingJson = ".github/hosted/staging.json";
+const accountId = JSON.parse(readFileSync(join(root, stagingJson), "utf8"))
+  .account_id as string;
+const token = "fixture-local-token";
+const coreBindings = [
+  { name: "FILES", type: "r2_bucket", bucket_name: "oa-s-redline-files" },
+  {
+    name: "RECALL_INDEX",
+    type: "vectorize",
+    index_name: "oa-s-redline-recall",
+  },
+  {
+    name: "TENANT_CONFIG",
+    type: "service",
+    service: "oa-s-provisioner",
+    entrypoint: "RedlineWakeConfig",
+  },
+  {
+    name: "WORKSPACE_DB",
+    type: "durable_object_namespace",
+    class_name: "WorkspaceDbDO",
+  },
+];
+const parsedCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+const fullBindings = [
+  ...coreBindings,
+  { name: "AI", type: "ai" },
+  { name: "ASSETS", type: "assets" },
+  { name: "BROWSER", type: "browser" },
+  { name: "IMAGES", type: "images" },
+  { name: "EMAIL", type: "send_email" },
+  ...parsedCfg.env.staging.durable_objects.bindings
+    .filter((b: { name: string }) => b.name !== "WORKSPACE_DB")
+    .map((b: { name: string; class_name: string }) => ({
+      name: b.name,
+      type: "durable_object_namespace",
+      class_name: b.class_name,
+    })),
+  ...parsedCfg.env.staging.ratelimits.map(
+    (r: { name: string; namespace_id: string; simple: unknown }) => ({
+      name: r.name,
+      type: "ratelimit",
+      namespace_id: r.namespace_id,
+      simple: r.simple,
+    }),
+  ),
+];
+const ok = (result: unknown) => JSON.stringify({ success: true, result });
+const cloneCfg = () => JSON.parse(readFileSync(join(root, config), "utf8"));
+
+function run(
+  mode: string,
+  over: Record<string, string> = {},
+  stage = "staging",
+  cfg = readFileSync(join(root, config), "utf8"),
+) {
+  const sb = sandbox({
+    pnpm: "exit 0",
+    curl: `
+      read -r line
+      [ "$line" = 'header = "Authorization: Bearer ${token}"' ] || exit 9
+      case "\${@: -1}" in
+        */accounts/${accountId}/workers/scripts/oa-s-redline-app/settings) printf '%s\\n%s' "$SETTINGS" "$CODE" ;;
+        */accounts/${accountId}/workers/scripts/oa-s-redline-app/subdomain) printf '%s\\n200' "$SUBDOMAIN" ;;
+        *) exit 8 ;;
+      esac`,
+  });
+  for (const path of [script, "scripts/ci/hosted-cf.sh", stagingJson])
+    write(join(sb.dir, path), readFileSync(join(root, path), "utf8"));
+  write(join(sb.dir, config), cfg);
+  write(
+    join(sb.dir, "apps/server/src/version.gen.ts"),
+    'export const VERSION = "0.911.0";',
+  );
+  const r = sb.run(["bash", script, stage, mode], {
+    env: {
+      DEPLOY_ENVIRONMENT: "hosted-staging-deploy",
+      DEPLOY_TAG: "v0.911.0",
+      CLOUDFLARE_ACCOUNT_ID: accountId,
+      CLOUDFLARE_API_TOKEN: token,
+      CF_RETRY_SLEEP: "0",
+      CODE: "200",
+      SETTINGS: ok({ bindings: coreBindings }),
+      SUBDOMAIN: ok({ enabled: false, previews_enabled: false }),
+      ...over,
+    },
+  });
+  const log = sb.log();
+  expect([...log, r.out, r.err].join("\n")).not.toContain(token);
+  return { ...r, log, deploys: log.filter((l) => l.startsWith("pnpm ")) };
+}
+
+describe("the isolated red-line Worker's release", () => {
+  it("probes read-only, bundles without deploying, then deploys the exact tag (both bootstrap subset and full bindings)", () => {
+    for (const live of [coreBindings, fullBindings]) {
+      const probe = run("--probe", { SETTINGS: ok({ bindings: live }) });
+      expect(probe.code, probe.err).toBe(0);
+      expect(probe.deploys).toEqual([]);
+
+      const release = run("--release", { SETTINGS: ok({ bindings: live }) });
+      expect(release.code, release.err).toBe(0);
+      expect(release.deploys).toHaveLength(1);
+      expect(release.deploys[0]).toMatch(
+        /wrangler deploy --env staging -c \S+wrangler\.redline\.jsonc --tag v0\.911\.0$/,
+      );
+      expect(release.log.at(-1)).toBe(release.deploys[0]);
+    }
+
+    const prepare = run("--prepare");
+    expect(prepare.code, prepare.err).toBe(0);
+    expect(prepare.log).toHaveLength(1);
+    expect(prepare.deploys[0]).toMatch(
+      /wrangler deploy --env staging -c \S+wrangler\.redline\.jsonc --dry-run$/,
+    );
+  });
+
+  it("never creates the Worker: a missing one refuses the release", () => {
+    for (const mode of ["--probe", "--release"]) {
+      const r = run(mode, {
+        CODE: "404",
+        SETTINGS: '{"success":false,"errors":[{"code":10007}]}',
+      });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("oa-s-redline-app settings failed");
+      expect(r.deploys).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["FILES shared bucket", "FILES", { bucket_name: "oa-s-shared-files" }],
+    ["FILES wrong type", "FILES", { type: "kv_namespace" }],
+    ["FILES jurisdiction", "FILES", { jurisdiction: "eu" }],
+    [
+      "RECALL_INDEX shared index",
+      "RECALL_INDEX",
+      { index_name: "oa-s-shared-recall" },
+    ],
+    ["RECALL_INDEX wrong type", "RECALL_INDEX", { type: "r2_bucket" }],
+    [
+      "TENANT_CONFIG wrong entrypoint",
+      "TENANT_CONFIG",
+      { entrypoint: "WorkspaceWakeConfig" },
+    ],
+    [
+      "TENANT_CONFIG wrong service",
+      "TENANT_CONFIG",
+      { service: "oa-p-provisioner" },
+    ],
+    [
+      "TENANT_CONFIG qualified environment",
+      "TENANT_CONFIG",
+      { environment: "prod" },
+    ],
+    ["TENANT_CONFIG wrong type", "TENANT_CONFIG", { type: "kv_namespace" }],
+    [
+      "WORKSPACE_DB remote script",
+      "WORKSPACE_DB",
+      { script_name: "oa-s-shared-app" },
+    ],
+    [
+      "WORKSPACE_DB dispatch-qualified",
+      "WORKSPACE_DB",
+      { dispatch_namespace: "oa-staging" },
+    ],
+    [
+      "WORKSPACE_DB environment-qualified",
+      "WORKSPACE_DB",
+      { environment: "staging" },
+    ],
+    ["WORKSPACE_DB wrong class", "WORKSPACE_DB", { class_name: "OtherDO" }],
+  ])(
+    "refuses to deploy over drifted live binding (%s) with zero deploy calls",
+    (_label, name, over) => {
+      const live = coreBindings.map((b) =>
+        b.name === name ? { ...b, ...over } : b,
+      );
+      for (const list of [live, [...coreBindings, { ...live[0], name }]]) {
+        const r = run("--release", { SETTINGS: ok({ bindings: list }) });
+        expect(r.code).not.toBe(0);
+        expect(r.err).toContain("wrong bindings");
+        expect(r.deploys).toEqual([]);
+      }
+    },
+  );
+
+  it.each([
+    ["extra KV", { name: "HOSTS", type: "kv_namespace", namespace_id: "x" }],
+    ["extra D1", { name: "PLATFORM_DB", type: "d1", id: "x" }],
+    [
+      "extra dispatch namespace",
+      {
+        name: "DISPATCHER",
+        type: "dispatch_namespace",
+        namespace: "oa-staging",
+      },
+    ],
+    ["extra secret", { name: "SECRET_KEY", type: "secret_text" }],
+    ["extra plain_text var", { name: "OA_ENV", type: "plain_text", text: "x" }],
+    [
+      "extra R2 bucket",
+      {
+        name: "OTHER_FILES",
+        type: "r2_bucket",
+        bucket_name: "oa-s-shared-files",
+      },
+    ],
+    [
+      "extra Vectorize index",
+      {
+        name: "OTHER_RECALL",
+        type: "vectorize",
+        index_name: "oa-s-shared-recall",
+      },
+    ],
+    [
+      "foreign service",
+      { name: "SHARED_APP", type: "service", service: "oa-s-shared-app" },
+    ],
+    [
+      "wrong ratelimit namespace",
+      { name: "RL_ANON", type: "ratelimit", namespace_id: "900101" },
+    ],
+  ])(
+    "rejects any extra or forbidden live binding (%s) before deploy",
+    (_label, extra) => {
+      const r = run("--release", {
+        SETTINGS: ok({ bindings: [...coreBindings, extra] }),
+      });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("wrong bindings");
+      expect(r.deploys).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "FILES points at shared storage",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.r2_buckets[0].bucket_name = "oa-s-shared-files";
+      },
+    ],
+    [
+      "RECALL_INDEX points at shared recall",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vectorize[0].index_name = "oa-s-shared-recall";
+      },
+    ],
+    [
+      "TENANT_CONFIG service has environment",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services[0].environment = "prod";
+      },
+    ],
+    [
+      "top-level workers_dev true",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.workers_dev = true;
+      },
+    ],
+    [
+      "env.staging workers_dev true",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.workers_dev = true;
+      },
+    ],
+    [
+      "env.staging preview_urls true",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.preview_urls = true;
+      },
+    ],
+    [
+      "routes set on staging",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.routes = [{ pattern: "example.test/*" }];
+      },
+    ],
+    [
+      "route set at top level",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.route = "example.test/*";
+      },
+    ],
+    [
+      "test hooks disabled",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.define.__OA_TEST_HOOKS_ALLOWED__ = "false";
+      },
+    ],
+    [
+      "remote DO script_name",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.durable_objects.bindings[0].script_name =
+          "oa-s-shared-app";
+      },
+    ],
+    [
+      "dispatch-qualified DO",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.durable_objects.bindings[0].dispatch_namespace =
+          "oa-staging";
+      },
+    ],
+    [
+      "wrong ratelimit namespace",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.ratelimits[0].namespace_id = "900101";
+      },
+    ],
+    [
+      "local kv_namespaces present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.kv_namespaces = [{ binding: "HOSTS", id: "abc" }];
+      },
+    ],
+    [
+      "local d1_databases present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.d1_databases = [{ binding: "DB", database_id: "abc" }];
+      },
+    ],
+    [
+      "local dispatch_namespaces present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.dispatch_namespaces = [
+          { binding: "DISPATCHER", namespace: "oa-staging" },
+        ];
+      },
+    ],
+    [
+      "prod env block present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.prod = c.env.staging;
+      },
+    ],
+  ])(
+    "refuses drifted local wrangler.redline.jsonc (%s) before any Cloudflare call or deploy",
+    (_label, mutate) => {
+      const c = cloneCfg();
+      mutate(c);
+      for (const mode of ["--probe", "--prepare", "--release"]) {
+        const r = run(mode, {}, "staging", JSON.stringify(c));
+        expect(r.code).not.toBe(0);
+        expect(r.err).toContain("Invalid isolated Worker config");
+        expect(r.log).toEqual([]);
+        expect(r.deploys).toEqual([]);
+      }
+    },
+  );
+
+  it.each([
+    { enabled: true, previews_enabled: false },
+    { enabled: false, previews_enabled: true },
+    {},
+  ])("refuses a public or unreadable URL state %j", (state) => {
+    const r = run("--release", { SUBDOMAIN: ok(state) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("no public URL");
+    expect(r.deploys).toEqual([]);
+  });
+
+  it("pins CLOUDFLARE_ACCOUNT_ID to .github/hosted/staging.json before any Cloudflare call or deploy", () => {
+    for (const mode of ["--probe", "--release"]) {
+      const r = run(mode, { CLOUDFLARE_ACCOUNT_ID: "0".repeat(32) });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("Unexpected staging account");
+      expect(r.log).toEqual([]);
+      expect(r.deploys).toEqual([]);
+    }
+  });
+
+  it("refuses prod, another environment, a bad tag, a stale build and a missing account before any call", () => {
+    for (const r of [
+      run("--release", {}, "prod"),
+      run("--bootstrap"),
+      run("--release", { DEPLOY_ENVIRONMENT: "hosted-prod-deploy" }),
+      run("--release", { DEPLOY_TAG: "main" }),
+      run("--prepare", { DEPLOY_TAG: "v0.912.0" }),
+      run("--release", { CLOUDFLARE_ACCOUNT_ID: "" }),
+    ]) {
+      expect(r.code).not.toBe(0);
+      expect(r.log).toEqual([]);
+    }
+    expect(run("--release", { DEPLOY_TAG: "v0.912.0" }).deploys).toEqual([]);
+  });
+});

@@ -41,6 +41,8 @@
       "preview_urls": false,
       "vars": {
         "OA_ENV": "staging",
+        // The release gate brings its own rl-a: keep equal to provisioning's.
+        "REDLINE_SHARED_RUNS": "1",
         "EMAIL_QUOTA_ZONES": "{{EMAIL_ZONE_TAG_STAGING}}",
         "EMAIL_DAILY_LIMIT": "{{EMAIL_DAILY_LIMIT_STAGING}}",
         "ALERT_TO": "{{ALERT_TO_STAGING}}",
@@ -79,6 +81,13 @@
         {
           "binding": "SHARED_TASKS",
           "service": "oa-s-shared-app",
+          "entrypoint": "SharedTasks"
+        },
+        // Red-line fixtures' own Worker (docs/ops/hosted.md). STAGING ONLY: the
+        // deploy refuses any REDLINE_ binding on prod and reads these back.
+        {
+          "binding": "REDLINE_TASKS",
+          "service": "oa-s-redline-app",
           "entrypoint": "SharedTasks"
         },
         {

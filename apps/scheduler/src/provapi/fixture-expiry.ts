@@ -152,6 +152,15 @@ export function validExpiry(f: ExpiryRow): boolean {
   );
 }
 
+// One signed attempt's own workspace, registered at its create (the identity
+// columns are immutable). Its teardown is part of the gate, so it does not wait
+// for the switch that lets the scheduler expire anything else. DUE still checks
+// the owner, holds, leases and signup at every step.
+export const RUN_OWNED = `(f.environment='staging' AND f.provenance='create' AND f.purpose='run'
+  AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
+  AND f.created_by='${REDLINE_ACTOR}' AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id))`;
+export const EXPIRY_ALLOWED = `((${EXPIRY_ENABLED}) OR (${STAGING_DB} AND ${RUN_OWNED}))`;
+
 // c is always the first create. A retry can only supply the outcome of that
 // same signup on that same physical install. Before reserve, s.install_id
 // may be NULL. The view falls back to the job's signup in that case.
@@ -447,9 +456,15 @@ export const retryAllowed = (phase: string, version: string) => `EXISTS (
         AND proof.value<=?1 AND count(*) FILTER (WHERE json_extract(CASE WHEN json_valid(prev.args)
           THEN prev.args END,'$.release')=${version})=0)))
     ${failures(phase)}))`;
-export const SELECT_DUE = `SELECT ${EXPIRY_COLUMNS}, ${FAILED(`(${PHASE})`)} AS tries, ?2 AS release
-  FROM ${EXPIRY_FROM} WHERE ${DUE} AND st.active_job_id IS NULL AND coalesce(i.lease_until,0)<=?1
+const selectDue = (
+  only: string,
+) => `SELECT ${EXPIRY_COLUMNS}, ${FAILED(`(${PHASE})`)} AS tries, ?2 AS release
+  FROM ${EXPIRY_FROM} WHERE ${only}${DUE} AND st.active_job_id IS NULL AND coalesce(i.lease_until,0)<=?1
   AND ${retryAllowed(`(${PHASE})`, "?2")} ORDER BY coalesce(st.purge_at,f.expires_at),f.install_id LIMIT 20`;
+export const SELECT_DUE = selectDue("");
+// In observation the preview page can fill with rows nothing may claim yet.
+// Page the claimable runs on their own so those rows never starve them.
+export const SELECT_DUE_RUNS = selectDue(`${RUN_OWNED} AND `);
 // This query returns counts only. Claims that are waiting for an install
 // lease, delayed by backoff, or beyond the first page still count as due.
 export const BACKLOG = `SELECT
@@ -479,7 +494,7 @@ export const ROLE_LAG = `SELECT f.role, max(0,?1-proof.value) AS lagMs FROM stag
   JOIN platform_state proof ON proof.key='platform_verified:'||?2
   WHERE f.role_state='retained' AND f.verified_version IS NOT ?2 AND f.role IN (${names(roles)})`;
 export const GUARDED_PHASE = `${DUE} AND (${PHASE})=?3 AND f.install_id=?2 AND f.generation=?4
-  AND f.lease_id=?5 AND f.expires_at=?6 AND f.signup_id IS ?7 AND ${EXPIRY_ENABLED}`;
+  AND f.lease_id=?5 AND f.expires_at=?6 AND f.signup_id IS ?7 AND ${EXPIRY_ALLOWED}`;
 export const expiryParams = (f: ExpiryRow, now: number) => [
   now,
   f.install_id,
