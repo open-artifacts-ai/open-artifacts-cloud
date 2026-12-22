@@ -473,7 +473,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     before.push(
       guard(
         env,
-        `SELECT 1 FROM platform_state WHERE key='platform_verified:'||?1 AND ${ENABLED}`,
+        `SELECT 1 FROM platform_state WHERE key='platform_verified:'||?1 AND ${STAGING_DB}`,
         version,
       ),
     );
@@ -499,7 +499,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
       if (
         interactive &&
         version &&
-        (await fixtureMode(db, version)) !== "active"
+        (await fixtureMode(db, version, "interactive")) !== "active"
       )
         throw new ApiError("unavailable");
       if (claimedCode && ownerSub)

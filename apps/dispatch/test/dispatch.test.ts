@@ -975,6 +975,57 @@ describe("shared and dedicated routing", () => {
       expect(f.scripts).toEqual([]);
     },
   );
+  it("routes an interactive shared t-* fixture to REDLINE_APP and returns 503 on version mismatch without touching SHARED_APP", async () => {
+    const tHost = "t-proof.open-artifacts-staging.app";
+    const tTenant = {
+      installId: A,
+      vars: {
+        ...tenant.vars,
+        APP_HOST: tHost,
+        CONTENT_HOST: "t-proof.open-artifacts-staging.page",
+        REDLINE_SIGNUP: "0" + "A".repeat(25),
+        REDLINE_GENERATION: "1",
+        REDLINE_VERSION: "0.504.0",
+        TEST_HOOKS: "1",
+        TEST_HOOK_KEY: "k".repeat(48),
+      },
+    };
+    let liveVersion = "0.504.0";
+    const f = fakes({ [tHost]: "shared:" + A });
+    const ordinary = vi.fn();
+    f.env.TENANT_CONFIG = {
+      fetch: vi.fn(async () => Response.json(tTenant)),
+    };
+    f.env.SHARED_APP = { forTenant: ordinary };
+    f.env.REDLINE_APP = {
+      forTenant: vi.fn(async ({ TENANT }) => {
+        if (TENANT.vars.REDLINE_VERSION !== liveVersion)
+          throw new Error("red-line identity changed");
+        return {
+          fetch: async () =>
+            Response.json({
+              installId: TENANT.installId,
+              version: liveVersion,
+              testHooks: true,
+            }),
+        } as unknown as Awaited<
+          ReturnType<NonNullable<Env["REDLINE_APP"]>["forTenant"]>
+        >;
+      }),
+    };
+    const ok = await call(f.env, "https://" + tHost + "/healthz");
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({
+      installId: A,
+      version: "0.504.0",
+      testHooks: true,
+    });
+    liveVersion = "0.505.0";
+    const mismatch = await call(f.env, "https://" + tHost + "/healthz");
+    expect(await observe(mismatch)).toEqual(UNAVAILABLE);
+    expect(ordinary).not.toHaveBeenCalled();
+    expect(f.scripts).toEqual([]);
+  });
 });
 
 describe("staging fixture activity", () => {

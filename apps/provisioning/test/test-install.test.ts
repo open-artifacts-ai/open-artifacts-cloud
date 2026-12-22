@@ -18,7 +18,7 @@ import {
 } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   DAY,
-  REHEARSED,
+  fixtureMode,
   STAGING_APP,
   STAGING_CONTENT,
 } from "../../scheduler/src/provapi/fixture-registry.js";
@@ -685,8 +685,11 @@ async function isolatedStaging() {
       starts.push(id);
     },
   };
-  for (const key of [REHEARSED, "platform_verified:1.42.0"])
-    await insert("platform_state", { key, value: 1, updated_at: 1 });
+  await insert("platform_state", {
+    key: "platform_verified:1.42.0",
+    value: 1,
+    updated_at: 1,
+  });
   return { e, starts };
 }
 
@@ -780,21 +783,21 @@ describe("isolated staging test-install admission", () => {
       ).toBe(0);
   });
 
-  it("requires the signed repository, staging request and completed rehearsal", async () => {
+  it("requires the signed repository, staging request and staging canary, without waiting for retained-role rehearsal", async () => {
     const { e, starts } = await isolatedStaging();
     const input = { body: createBody("t-guards") };
+    expect(await fixtureMode(db, "1.42.0", "roles")).toBe("observe");
+    expect(await fixtureMode(db, "1.42.0", "expiry")).toBe("observe");
+    expect(await fixtureMode(db, "1.42.0", "interactive")).toBe("active");
     expect(
       (await call(e, tiCreate("1001", KEY_ID_A, "9999"), "R4", input, surface))
         .code,
     ).toBe("forbidden");
     expect((await call(e, TI_CREATE_A, "R4", input)).code).toBe("forbidden");
-    await db
-      .prepare("DELETE FROM platform_state WHERE key=?")
-      .bind(REHEARSED)
-      .run();
-    expect((await call(e, TI_CREATE_A, "R4", input, surface)).code).toBe(
-      "unavailable",
-    );
+    await db.prepare("DELETE FROM installs WHERE slug='canary'").run();
+    expect(await fixtureMode(db, "1.42.0", "interactive")).toBe("blocked");
+    const blocked = await call(e, TI_CREATE_A, "R4", input, surface);
+    expect(blocked).toMatchObject({ status: 503, code: "unavailable" });
     expect(await db.prepare("SELECT count(*) AS n FROM jobs").first("n")).toBe(
       0,
     );
@@ -985,4 +988,55 @@ it("stamps the verified interactive signup on signed delete and purge", async ()
   const purge = await action(owner, "R11");
   expect(purge.status).toBe(202);
   await check(purge.body.job.id);
+});
+
+it("still admits signed delete and purge of an active interactive shared fixture after a release change", async () => {
+  const { e, id, signup, slug } = await sharedInteractive();
+  const newer = {
+    ...e,
+    env: {
+      ...e.env,
+      CF_VERSION_METADATA: { tag: "v1.43.0" },
+      REDLINE_TASKS: { version: async () => "1.43.0" },
+    },
+  };
+  const owner = tiDelete(KEY_ID_A, id);
+  const del = await call(
+    newer,
+    owner,
+    "R9",
+    { params: { id }, body: { requestId: requestId(), confirmSlug: slug } },
+    surface,
+  );
+  expect(del.status).toBe(202);
+  expect(
+    await db
+      .prepare("SELECT signup_id FROM jobs WHERE id=?")
+      .bind(del.body.job.id)
+      .first(),
+  ).toEqual({ signup_id: signup });
+  await db
+    .prepare("UPDATE jobs SET status='done',finished_at=3 WHERE id=?")
+    .bind(del.body.job.id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE install_lifecycle SET serving_mode='closed',deleted_at=4,purge_at=9999999999999 WHERE install_id=?",
+    )
+    .bind(id)
+    .run();
+  const purge = await call(
+    newer,
+    owner,
+    "R11",
+    { params: { id }, body: { requestId: requestId(), confirmSlug: slug } },
+    surface,
+  );
+  expect(purge.status).toBe(202);
+  expect(
+    await db
+      .prepare("SELECT signup_id FROM jobs WHERE id=?")
+      .bind(purge.body.job.id)
+      .first(),
+  ).toEqual({ signup_id: signup });
 });
