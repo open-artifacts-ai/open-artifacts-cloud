@@ -2,6 +2,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { expect, it } from "vitest";
+import {
+  isReservedHostedBindingName,
+  VERIFIED_SHARED_DO_BINDINGS,
+} from "../../packages/provision/contract/policy.ts";
 
 const root = join(import.meta.dirname, "../..");
 const server = join(root, "apps/server/src");
@@ -150,6 +154,22 @@ it("keeps both shared Workers in sync with the pinned runtime", () => {
     const [runtime, binding] = base.arguments;
     expect(runtime.getText()).toBe(`runtime.${cls}`);
     expect(ts.isStringLiteral(binding) && binding.text).toBe(name);
+  }
+
+  // Keep the standalone contract policy's verified shared/redline DO coverage
+  // table in exact lockstep with the live runtime, Wrangler configs, tracked
+  // exports, erase registry, and redline re-exports.
+  const expectedTenantBindings = expected
+    .filter(({ name }) => name !== "WORKSPACE_DB")
+    .map(({ name, class_name }) => [name, class_name] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const policyBindings = [...VERIFIED_SHARED_DO_BINDINGS.entries()].sort(
+    ([a], [b]) => a.localeCompare(b),
+  );
+  expect(policyBindings).toEqual(expectedTenantBindings);
+  expect(isReservedHostedBindingName("WORKSPACE_DB")).toBe(true);
+  for (const [bindingName] of policyBindings) {
+    expect(isReservedHostedBindingName(bindingName), bindingName).toBe(false);
   }
 });
 

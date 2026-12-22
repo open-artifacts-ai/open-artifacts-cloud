@@ -1121,24 +1121,92 @@ describe("semantic compatibility", () => {
       className: "Backfill",
     };
     expect(report(gappedBase, backward).ok).toBe(false);
-    // Fresh monotonic tag v7 with multiple classes (both sqlite & kv), unbound or bound, passes.
+    // Fresh monotonic tag v7 with multiple classes (both sqlite & kv), unbound, passes.
     added.durableObjects.Next.tag = "v7";
     added.durableObjects.Other = { tag: "v7", storage: "kv" };
     expect(report(bootstrap, added).ok).toBe(true);
-    added.bindings.NEXT = {
+    // Unwired DO binding pairs stay review-required (same release AND later activation).
+    const unwiredSameRelease = structuredClone(added);
+    unwiredSameRelease.bindings.NEXT = {
       type: "durable_object_namespace",
       className: "Next",
     };
-    added.bindings.OTHER = {
+    unwiredSameRelease.bindings.OTHER = {
       type: "durable_object_namespace",
       className: "Other",
     };
-    expect(report(bootstrap, added).ok).toBe(true);
+    const unwiredSameReport = report(bootstrap, unwiredSameRelease);
+    expect(unwiredSameReport.ok).toBe(false);
+    expect(unwiredSameReport.text).toContain("review add bindings NEXT");
+    expect(unwiredSameReport.text).toContain("review add bindings OTHER");
+    expect(unwiredSameReport.text).toContain(
+      "verified shared and redline Worker coverage",
+    );
+    const unwiredLaterReport = report(added, unwiredSameRelease);
+    expect(unwiredLaterReport.ok).toBe(false);
+    expect(unwiredLaterReport.text).toContain("review add bindings NEXT");
+    // Mismatched class name for a verified binding or unwired binding for a verified class is blocked.
+    const mismatchedClass = fresh();
+    mismatchedClass.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+    mismatchedClass.bindings.ASSISTANT_AGENT = {
+      type: "durable_object_namespace",
+      className: "Future",
+    };
+    expect(report(bootstrap, mismatchedClass).ok).toBe(false);
+    expect(report(bootstrap, mismatchedClass).text).toContain(
+      "review add bindings ASSISTANT_AGENT",
+    );
+    const mismatchedBinding = fresh();
+    mismatchedBinding.durableObjects.AssistantAgent = {
+      tag: "v7",
+      storage: "sqlite",
+    };
+    mismatchedBinding.bindings.FUTURE_NS = {
+      type: "durable_object_namespace",
+      className: "AssistantAgent",
+    };
+    expect(report(bootstrap, mismatchedBinding).ok).toBe(false);
+    expect(report(bootstrap, mismatchedBinding).text).toContain(
+      "review add bindings FUTURE_NS",
+    );
     // Deleting an existing DO class while adding a new one is strictly blocked.
     const replaced = structuredClone(added);
     delete replaced.bindings.STREAM_HUB;
     delete replaced.durableObjects.StreamHub;
     expect(report(bootstrap, replaced).ok).toBe(false);
+  });
+
+  it("rejects hosted-only, reserved, and production-forbidden DO binding names", () => {
+    for (const name of [
+      "INSTALL_ID",
+      "SESSION_SECRET",
+      "DOCS_PREVIEW",
+      "HOSTED",
+      "FEATURES",
+      "TEST_DOMAIN",
+      "TEST_HOOKS",
+      "DIRECTORY_TOKEN_KEY",
+      "OPTOUT_HASH_KEY",
+      "QUONFIG_SDK_KEY",
+      "WORKSPACE_DB",
+      "TENANT_CONFIG",
+    ]) {
+      const next = fresh();
+      next.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+      next.bindings[name] = {
+        type: "durable_object_namespace",
+        className: "Future",
+      };
+      const outcome = report(bootstrap, next);
+      expect(outcome.ok, name).toBe(false);
+      expect(outcome.text, name).toContain(`review add bindings ${name}`);
+      expect(outcome.text, name).toContain(
+        "hosted-only, reserved, or production-forbidden names",
+      );
+      expect(outcome.text, name).toContain(
+        "compatible add durableObjects Future",
+      );
+    }
   });
 
   it("caps output and prints only sanitized keys, never values or annotations", () => {

@@ -180,6 +180,128 @@ function additive(marker: HostedContract["migrations"][string]) {
   return marker === "additive-verified" || marker === "additive-reviewed";
 }
 
+// Hosted-only, platform-injected, tunable, excluded-template, and
+// production-forbidden binding names that a public Durable Object binding must
+// never collide with. Kept in sync with packages/provision/src/metadata.ts,
+// packages/provision/src/wfp.ts, packages/provision/src/names.ts, @oa/shared
+// TUNABLES, and apps/provisioner/shared/wrangler*.jsonc via parity tests
+// (without loading runtime code in this standalone contract reader).
+export const RESERVED_HOSTED_BINDING_NAMES: ReadonlySet<string> = new Set([
+  // Hosted-added vars and secrets (metadata.ts HOSTED_ADDED / HOSTED_VARS / plain)
+  "HOSTED",
+  "INSTALL_ID",
+  "FEATURES",
+  "TIER",
+  "PLAN",
+  "ENVIRONMENT",
+  "EMAIL_FROM",
+  "EMAIL_DAILY_CAP",
+  "CODE_EMAILS_PER_DAY",
+  "EMAIL_CODE_DOMAIN",
+  "AUTH_PROVIDERS",
+  "AUTH_DOMAINS",
+  "AUTH_DOMAIN_JOIN",
+  "AUTH_DOMAIN_JOIN_SOURCE",
+  "AUTH_BROKER_URL",
+  "DIRECTORY_BROKER_URL",
+  "GOOGLE_CLIENT_ID",
+  "NIGHTLY_PUBKEY",
+  "OAUTH_STORE",
+  "SESSION_SECRET",
+  "CONTENT_SIGNING_KEY",
+  "INSTALL_OPTOUT_KEY",
+  // Production-forbidden / staging-only / test-only names
+  "DOCS_PREVIEW",
+  "TEST_DOMAIN",
+  "TEST_HOOKS",
+  "TEST_HOOK_KEY",
+  "RL_HOOKS",
+  // WfP and shared platform-injected vars and secrets (wfp.ts / shared.ts)
+  "DIRECTORY_TOKEN_KEY",
+  "BROKER_SIGNING_KEY",
+  "TURNSTILE_SITE_KEY",
+  "TURNSTILE_SECRET",
+  "OPTOUT_HASH_KEY",
+  "OPTOUT_UNSUBSCRIBE_URL",
+  "OPTOUT_PLATFORM",
+  "MEMBER_HASH_KEY",
+  "POSTHOG_KEY",
+  "POSTHOG_HOST",
+  "QUONFIG_SDK_KEY",
+  "QUONFIG_ENV",
+  "OAUTH_COPY_KEY",
+  "VAPID_PUBLIC_KEY",
+  "VAPID_PRIVATE_KEY",
+  // Setup tunables and hosted defaults (@oa/shared TUNABLES / HOSTED_DEFAULT_VARS)
+  "PUBLIC_HOME",
+  "EMBED_ORIGINS",
+  "SITE_HOSTS",
+  "EMBED_ALLOW_SAME_SITE",
+  "ANON_WRITES_PER_MIN",
+  "DATA_DOC_BYTES",
+  "DATA_DAILY_WRITES",
+  "FREE_STORAGE_BYTES",
+  "FREE_DATA_DOCS",
+  "FREE_DATA_DAILY_WRITES",
+  "FREE_DATA_DAILY_WRITES_TOTAL",
+  "AUDIT_TEAM_WINDOW_DAYS",
+  "AI_GATEWAY_ID",
+  "FLAG_OVERRIDES",
+  // Template-excluded / forbidden-on-hosted vars (metadata.ts TEMPLATE_BINDINGS_EXCLUDED)
+  "ANALYTICS_TOKEN",
+  "ACCESS_TEAM_DOMAIN",
+  "ACCESS_CLIENT_ID",
+  "ACCESS_CLIENT_SECRET",
+  "CF_ACCOUNT_ID",
+  "OAUTH_KV_ID",
+  // Core template identity vars and shared/redline Worker platform bindings
+  "WORKER_NAME",
+  "APP_HOST",
+  "CONTENT_HOST",
+  "OWNER_EMAIL",
+  "WORKSPACE_DB",
+  "TENANT_CONFIG",
+  "IMAGES",
+  "APNS_KEY_P8",
+  "APNS_KEY_ID",
+  "APNS_TEAM_ID",
+  "APNS_BUNDLE_ID",
+  "GITHUB_MCP_CLIENT_ID",
+  "GITHUB_MCP_CLIENT_SECRET",
+  "SLACK_MCP_CLIENT_ID",
+  "SLACK_MCP_CLIENT_SECRET",
+  "REDLINE_ATTEMPT",
+  "REDLINE_ROLE",
+  "REDLINE_SIGNUP",
+  "REDLINE_GENERATION",
+  "REDLINE_VERSION",
+]);
+
+export function isReservedHostedBindingName(name: string): boolean {
+  // Hook-like binding names are refused on production non-test installs.
+  return /hook/i.test(name) || RESERVED_HOSTED_BINDING_NAMES.has(name);
+}
+
+// Verified tenant Durable Object (bindingName -> className) pairs wired across
+// the shared staging/prod and redline Workers (apps/provisioner/shared/wrangler*.jsonc,
+// tracked exports and erase registry in apps/provisioner/shared/index.mjs,
+// re-exports in apps/provisioner/shared/redline.mjs, and the public multitenant
+// adapter). Platform-only WORKSPACE_DB / WorkspaceDbDO is intentionally excluded.
+//
+// Fresh unbound DO classes stay compatible under `durableObjects`; binding a DO
+// class in the public contract requires verified shared/redline coverage first.
+export const VERIFIED_SHARED_DO_BINDINGS: ReadonlyMap<string, string> = new Map(
+  [
+    ["ARTIFACT_RUNTIME", "ArtifactRuntime"],
+    ["ASSISTANT_AGENT", "AssistantAgent"],
+    ["BUS_HUB", "BusHub"],
+    ["DIRECTORY_SYNC", "DirectorySync"],
+    ["DOC_ROOM", "DocRoom"],
+    ["STREAM_HUB", "StreamHub"],
+    ["USER_PRESENCE", "UserPresence"],
+  ],
+);
+
 const CANONICAL_DO_TAG = /^v([1-9]\d*)$/;
 
 function isMonotonicDurableObjects(
@@ -302,9 +424,16 @@ function compatibleAddition(
       if (reviewed) return isDeepStrictEqual(next.bindings[key], reviewed);
       const binding = next.bindings[key];
       if (binding.type !== "durable_object_namespace") return false;
-      // Hook-like binding names are refused on production non-test installs.
-      if (/hook/i.test(key) || key === "TEST_DOMAIN") return false;
+      // Reject hosted-only, reserved, hook-like, and production-forbidden names
+      // so a clean verdict can never admit an unusable production upload.
+      if (isReservedHostedBindingName(key)) return false;
       const target = binding.className;
+      // Gate DO binding additions on verified shared/redline Worker coverage
+      // (staging/prod + redline Wrangler configs, tracked exports, erase
+      // registry, and public multitenant adapter). Fresh unbound classes stay
+      // compatible under `durableObjects`; unmatched binding pairs stay
+      // review-required until shared/redline support lands in cloud.
+      if (VERIFIED_SHARED_DO_BINDINGS.get(key) !== target) return false;
       if (!Object.hasOwn(next.durableObjects, target)) return false;
       if (!isMonotonicDurableObjects(base, next)) return false;
       // Refuse duplicate/alias bindings to a DO class that is already bound in
@@ -326,7 +455,7 @@ function compatibleAddition(
       // Phase 2D: WfpProvisioner executes automated two-step DO uploads by
       // default, so binding either a newly added DO class in the same release
       // (fresh monotonic tag) or an unchanged previously unbound DO class from
-      // base is safe without a separate cloud PR.
+      // base is safe once shared/redline coverage is verified.
       return Object.hasOwn(base.durableObjects, target)
         ? isDeepStrictEqual(
             base.durableObjects[target],

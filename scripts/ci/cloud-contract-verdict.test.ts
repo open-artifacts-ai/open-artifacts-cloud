@@ -184,30 +184,62 @@ describe("verdict evaluation", () => {
     expect(status(verdict).status).toBe("needs_full_pin_evidence");
   });
 
-  it("clears a monotonic same-release DO class + binding addition and blocks tag reuse", () => {
-    const ok = evaluate(
-      edit((c) => {
-        c.durableObjects.NewFeatureDO = { tag: "v7", storage: "sqlite" };
-        c.bindings.NEW_FEATURE_DO = {
-          type: "durable_object_namespace",
-          className: "NewFeatureDO",
-        };
-      }),
-    );
-    expect(ok).toMatchObject({
+  it("clears fresh unbound DO classes and wired DO binding pairs, while holding unwired or reserved binding names for review", () => {
+    // Fresh unbound DO class stays compatible without shared/redline binding wiring.
+    const unboundFuture = edit((c) => {
+      c.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+    });
+    const unboundVerdict = evaluate(unboundFuture);
+    expect(unboundVerdict).toMatchObject({
+      verdict: "pass",
+      needsFullPinEvidence: false,
+      changeCount: 1,
+      reviewCount: 0,
+    });
+    expect(status(unboundVerdict).status).toBe("clear");
+
+    // Wired pair added in the same release clears cleanly.
+    const wiredSame = edit((c) => {
+      c.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
+      c.bindings.ASSISTANT_AGENT = {
+        type: "durable_object_namespace",
+        className: "AssistantAgent",
+      };
+    });
+    const wiredSameVerdict = evaluate(wiredSame);
+    expect(wiredSameVerdict).toMatchObject({
       verdict: "pass",
       needsFullPinEvidence: false,
       changeCount: 2,
       reviewCount: 0,
     });
-    expect(status(ok).status).toBe("clear");
+    expect(status(wiredSameVerdict).status).toBe("clear");
 
+    // Wired pair activating a previously unbound class in a later release clears cleanly.
+    const unboundWired = edit((c) => {
+      c.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
+    });
+    const wiredLaterVerdict = evaluateVerdict(
+      subject,
+      unboundWired,
+      wiredSame,
+      false,
+    );
+    expect(wiredLaterVerdict).toMatchObject({
+      verdict: "pass",
+      needsFullPinEvidence: false,
+      changeCount: 1,
+      reviewCount: 0,
+    });
+    expect(status(wiredLaterVerdict).status).toBe("clear");
+
+    // Tag reuse stays blocked even for a wired pair.
     const reused = evaluate(
       edit((c) => {
-        c.durableObjects.NewFeatureDO = { tag: "v6", storage: "sqlite" };
-        c.bindings.NEW_FEATURE_DO = {
+        c.durableObjects.AssistantAgent = { tag: "v6", storage: "sqlite" };
+        c.bindings.ASSISTANT_AGENT = {
           type: "durable_object_namespace",
-          className: "NewFeatureDO",
+          className: "AssistantAgent",
         };
       }),
     );
@@ -216,6 +248,89 @@ describe("verdict evaluation", () => {
       reviewCount: 2,
     });
     expect(status(reused).status).toBe("review_required");
+
+    // Missing/unwired pair stays review-required both on same-release intro and later activation.
+    const unwiredBound = edit((c) => {
+      c.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+      c.bindings.FUTURE_NS = {
+        type: "durable_object_namespace",
+        className: "Future",
+      };
+    });
+    const unwiredSameVerdict = evaluate(unwiredBound);
+    expect(unwiredSameVerdict).toMatchObject({
+      verdict: "review_required",
+      needsFullPinEvidence: false,
+      changeCount: 2,
+      reviewCount: 1,
+      reasons: [
+        {
+          code: "change_needs_review",
+          table: "bindings",
+          kind: "add",
+          key: "FUTURE_NS",
+        },
+      ],
+    });
+    expect(status(unwiredSameVerdict).status).toBe("review_required");
+
+    const unwiredLaterVerdict = evaluateVerdict(
+      subject,
+      unboundFuture,
+      unwiredBound,
+      false,
+    );
+    expect(unwiredLaterVerdict).toMatchObject({
+      verdict: "review_required",
+      needsFullPinEvidence: false,
+      changeCount: 1,
+      reviewCount: 1,
+      reasons: [
+        {
+          code: "change_needs_review",
+          table: "bindings",
+          kind: "add",
+          key: "FUTURE_NS",
+        },
+      ],
+    });
+    expect(status(unwiredLaterVerdict).status).toBe("review_required");
+
+    // Hosted-only, reserved, and production-forbidden binding names fail closed.
+    for (const reserved of [
+      "INSTALL_ID",
+      "SESSION_SECRET",
+      "DOCS_PREVIEW",
+      "WORKSPACE_DB",
+      "TENANT_CONFIG",
+      "TEST_DOMAIN",
+      "MY_HOOK_DO",
+    ]) {
+      const verdict = evaluate(
+        edit((c) => {
+          c.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+          c.bindings[reserved] = {
+            type: "durable_object_namespace",
+            className: "Future",
+          };
+        }),
+      );
+      expect(verdict, reserved).toMatchObject({
+        verdict: "review_required",
+        needsFullPinEvidence: false,
+        changeCount: 2,
+        reviewCount: 1,
+        reasons: [
+          {
+            code: "change_needs_review",
+            table: "bindings",
+            kind: "add",
+            key: reserved,
+          },
+        ],
+      });
+      expect(status(verdict).status, reserved).toBe("review_required");
+    }
   });
 
   it("asks for pin evidence on a dropped class or a moved upgrade floor", () => {
