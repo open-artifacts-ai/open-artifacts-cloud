@@ -44,3 +44,11 @@ jobs:
           mode=--sha
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then mode=--reconcile; fi
           node --experimental-strip-types scripts/ci/check-hosted-contract.ts "$mode"
+      # Observation only. One bounded JSON line in this private log. It sets no
+      # check on the public PR and needs no permission beyond the reads above.
+      - name: Print the bounded contract verdict
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_SHA: ${{ inputs.public_sha }}
+        run: node --experimental-strip-types scripts/ci/check-hosted-contract.ts --verdict
