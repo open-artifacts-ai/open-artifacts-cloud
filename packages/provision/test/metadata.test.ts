@@ -25,6 +25,7 @@ import { durableObjectIntroductions } from "../src/metadata.js";
 import {
   type BindingsManifest,
   expectReleaseBindings,
+  HOSTED_RELEASE_BINDING_TYPES,
   manifest,
   testOnlyNames,
 } from "./binding-manifest.js";
@@ -152,6 +153,84 @@ describe("recall by meaning stays off on hosted (cloud #744)", () => {
       });
       expect(pinnedContract().data.bindings[name]).toEqual({ type: section });
     }
+  });
+});
+
+describe("release binding expectations", () => {
+  // Exercise the new limiter even when testing an older public pin.
+  const declared = { RL_GITHUB_WEBHOOK: { type: "ratelimit" } };
+  const secrets = [
+    "SESSION_SECRET",
+    "CONTENT_SIGNING_KEY",
+    "DIRECTORY_TOKEN_KEY",
+    "INSTALL_OPTOUT_KEY",
+  ];
+
+  it("accepts a declared webhook limiter and correctly typed hosted bindings", () => {
+    expectReleaseBindings(
+      [
+        { name: "RL_GITHUB_WEBHOOK", type: "ratelimit" },
+        { name: "HOSTED", type: "plain_text" },
+        ...secrets.map((name) => ({ name, type: "secret_text" })),
+      ],
+      declared,
+    );
+  });
+
+  it("rejects empty uploads and inherited property names", () => {
+    expect(() => expectReleaseBindings([], declared)).toThrow();
+    expect(() =>
+      expectReleaseBindings(
+        [{ name: "constructor", type: "plain_text" }],
+        declared,
+      ),
+    ).toThrow();
+  });
+
+  it.each([
+    "plain_text",
+    "secret_text",
+    "kv_namespace",
+    "d1",
+    "r2_bucket",
+    "service",
+  ])("rejects mismatched %s bindings", (type) => {
+    const wrong = ["RL_GITHUB_WEBHOOK"];
+    if (type !== "plain_text") wrong.push("HOSTED");
+    if (type !== "secret_text") wrong.push(...secrets);
+    for (const name of wrong) {
+      expect(
+        () => expectReleaseBindings([{ name, type }], declared),
+        name,
+      ).toThrow();
+    }
+  });
+
+  it("refuses a public declaration that reclassifies a hosted secret", () => {
+    expect(() =>
+      expectReleaseBindings([{ name: "SESSION_SECRET", type: "plain_text" }], {
+        SESSION_SECRET: { type: "plain_text" },
+      }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["RL_HOOKS", "ratelimit"],
+    ["TEST_HOOKS", "plain_text"],
+    ["TEST_HOOK_KEY", "secret_text"],
+    ["TEST_DOMAIN", "plain_text"],
+  ])("rejects %s even if the template declares it", (name, type) => {
+    expect(() =>
+      expectReleaseBindings([{ name, type }], { [name]: { type } }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["NEW_HOOK", "plain_text"],
+    ["UNDECLARED_KEY", "secret_text"],
+    ["RL_GITHUB_WEBHOOK", "ratelimit"],
+  ])("rejects undeclared %s", (name, type) => {
+    expect(() => expectReleaseBindings([{ name, type }], {})).toThrow();
   });
 });
 
@@ -285,6 +364,13 @@ describe("userWorkerMetadata", () => {
     const fullNames = new Set(full.bindings.map((b) => b.name));
     for (const n of want.filter((x) => testOnlyNames.has(x)))
       expect(fullNames.has(n), n).toBe(true);
+    for (const name of HOSTED_ADDED) {
+      expect(
+        Object.hasOwn(HOSTED_RELEASE_BINDING_TYPES, name) ||
+          testOnlyNames.has(name),
+        name,
+      ).toBe(true);
+    }
     expect(HOSTED_ADDED).toContain("TEST_HOOKS");
     expect(HOSTED_ADDED).toContain("TEST_HOOK_KEY");
     for (const [, why] of Object.entries(TEMPLATE_BINDINGS_EXCLUDED))
@@ -729,7 +815,7 @@ describe("userWorkerMetadata", () => {
       simple: { limit: 600, period: 60 },
     };
     const rest = (tpl.ratelimits as { name: string }[]).filter(
-      (e) => e.name !== "RL_HOOKS",
+      (e) => !testOnlyNames.has(e.name),
     );
     // RL_HOOKS first, so a drop that renumbered would shift every other id.
     const first = { ...tpl, ratelimits: [HOOKS, ...rest] };
@@ -815,6 +901,9 @@ describe("userWorkerMetadata", () => {
         { name: "RL_GITHUB_WEBHOOK", type: "plain_text" },
         { name: "RL_GITHUB_WEBHOOK", type: "secret_text" },
         { name: "RL_GITHUB_WEBHOOK", type: "kv_namespace" },
+        { name: "RL_GITHUB_WEBHOOK", type: "d1" },
+        { name: "RL_GITHUB_WEBHOOK", type: "r2_bucket" },
+        { name: "RL_GITHUB_WEBHOOK", type: "service" },
         { name: "RL_HOOKS", type: "ratelimit" },
       ])
         expect(() => assertNoHookBindings([bad], false)).toThrow(
