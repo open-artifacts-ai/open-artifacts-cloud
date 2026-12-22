@@ -582,8 +582,13 @@ shared_service() {
 redline_bound() {
   local want
   want="$(committed "$2" redline)" || { echo "can't read $2's committed REDLINE_ bindings" >&2; exit 1; }
-  expect "$1" '[.result.bindings[] | select(.type != "plain_text" and (.name | startswith("REDLINE_"))) | if .type == "service" and .environment == null then "\(.name) \(.service) \(.entrypoint)" else "\(.name) \(.type)" end] | sort | join(",")' \
-    "$(jq -r 'join(",")' <<< "$want")" "$2 REDLINE_ bindings"
+  if [ "$env" = prod ]; then
+    expect "$1" '[.result.bindings[] | select(.name | startswith("REDLINE_")) | "\(.name) \(.type)"] | sort | join(",")' \
+      "" "$2 REDLINE_ bindings"
+  else
+    expect "$1" '[.result.bindings[] | select(.type != "plain_text" and (.name | startswith("REDLINE_"))) | if .type == "service" and .environment == null then "\(.name) \(.service) \(.entrypoint)" else "\(.name) \(.type)" end] | sort | join(",")' \
+      "$(jq -r 'join(",")' <<< "$want")" "$2 REDLINE_ bindings"
+  fi
   REDLINE_NAMES="$(jq -r 'map(split(" ")[0]) | join(",")' <<< "$want")"
 }
 

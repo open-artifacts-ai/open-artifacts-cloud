@@ -365,14 +365,19 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
   // A new release may have arrived. Completion still belongs to the old run.
   if (action === "finish") {
     if (!isolated) await releaseRun(a, now);
+    let finishedRun = r.runId;
     const result = await finishSet(
       db,
       r,
       now,
       passed === true,
       parsed.data.setupFailed,
+      (runId) => {
+        finishedRun = runId;
+      },
     );
-    if (isolated && result.status !== "blocked") await releaseRun(a, now);
+    if (isolated && result.status !== "blocked")
+      await releaseRun(a, now, finishedRun);
     return result;
   }
   if (platformRelease(env) !== target) return { status: "blocked" };

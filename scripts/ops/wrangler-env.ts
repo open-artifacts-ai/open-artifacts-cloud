@@ -89,7 +89,12 @@ interface Block {
   vars?: Record<string, unknown>;
   send_email?: { name?: string; destination_address?: string }[];
   observability?: { enabled?: boolean };
-  services?: { binding?: string; service?: string; entrypoint?: string }[];
+  services?: {
+    binding?: string;
+    service?: string;
+    entrypoint?: string;
+    environment?: unknown;
+  }[];
   queues?: {
     consumers?: { queue?: unknown }[];
     producers?: { binding?: unknown; queue?: unknown }[];
@@ -341,7 +346,7 @@ export function committedRedline(src: string, env: Env): string[] {
     .map((s) => {
       const name = String(s.binding);
       const target = `${s.service} ${s.entrypoint}`;
-      if (REDLINE_SERVICES[name] !== target)
+      if (s.environment !== undefined || REDLINE_SERVICES[name] !== target)
         throw new Error(`wrong ${name} binding`);
       return `${name} ${target}`;
     })

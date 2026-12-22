@@ -738,7 +738,7 @@ The release `redline` and `t19` jobs never use the retained `rl-a` or `rl-b`. Ea
 
 `REDLINE_SHARED_RUNS` in the staging `wrangler.jsonc` of `provisioning` and `scheduler` turns this on. Prod refuses any `REDLINE_` binding or variable. These workspaces do not wait for the retained-role rehearsal or the expiry marker below: a signed run creates and removes only its own. Those markers still control retained roles and every other expiry.
 
-A gate with no workspace of its own fails. It does not fall back to a retained install. Rerunning failed jobs leases a new workspace for the new attempt. If only `finish-fixtures` failed, rerun all jobs. The nightly still uses the retained installs until the rehearsal is done.
+A gate with no workspace of its own fails. It does not fall back to a retained install. Rerunning failed jobs leases a new workspace for the new attempt. If only `finish-fixtures` failed (before or after committing the verdict), rerunning failed jobs finalizes and releases that run's existing workspace idempotently without re-running the release or test jobs. If `t19` passed in an earlier attempt and only `redline` is rerun on a new workspace (`rl-n-a-<run>-<attempt>`), `t19-prior` carries the earlier `t19` pass forward only when the exact `tag`, `github.sha`, and staged `oa-s-redline-app` version match. The nightly still uses the retained installs until the rehearsal is done.
 
 ### Retained staging fixtures
 

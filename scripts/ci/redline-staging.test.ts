@@ -1329,6 +1329,8 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         GITHUB_RUN_ID: "42",
         GITHUB_RUN_ATTEMPT: "2",
         GITHUB_REPOSITORY: "o/r",
+        GITHUB_SHA: "a".repeat(40),
+        TAG: "v0.911.0",
         POLL_S: "0",
         ...extra,
       });
@@ -1342,8 +1344,23 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
       };
       const putUp = (job: "redline" | "t19", attempt = 2) =>
         put(`${job}-up-42-${attempt}`);
-      const putResult = (value: string, attempt = 2) =>
+      const putResult = (
+        value: string,
+        attempt = 2,
+        meta: { tag?: string; sha?: string; version?: string } = {
+          tag: "v0.911.0",
+          sha: "a".repeat(40),
+          version: "0.911.0",
+        },
+      ) => {
         put(`t19-result-42-${attempt}`, "result", value);
+        if (meta.tag !== undefined)
+          put(`t19-result-42-${attempt}`, "tag", meta.tag);
+        if (meta.sha !== undefined)
+          put(`t19-result-42-${attempt}`, "sha", meta.sha);
+        if (meta.version !== undefined)
+          put(`t19-result-42-${attempt}`, "version", meta.version);
+      };
       // Nothing may list this run's jobs.
       const noJobReads = () => {
         const all = `${read("log")}\n${read("log.art")}`;
@@ -1507,7 +1524,10 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         env: Record<string, string> = {},
       ) => {
         mkdirSync(join(sb.temp, "redline-staged"), { recursive: true });
-        writeFileSync(join(sb.temp, "redline-staged", "version.txt"), "1\n");
+        writeFileSync(
+          join(sb.temp, "redline-staged", "version.txt"),
+          "0.911.0\n",
+        );
         const out = join(sb.temp, "gh-output");
         writeFileSync(out, "");
         const r = runBash(
@@ -1543,10 +1563,13 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
         expect(res.if).toBe("always()");
         const write = t19Steps.at(-2) ?? {};
         expect(write.if).toBe("always()");
-        expect(write.env).toEqual({ JOB_STATUS: "${{ job.status }}" });
+        expect(write.env).toEqual({
+          JOB_STATUS: "${{ job.status }}",
+          TAG: "${{ inputs.tag }}",
+        });
         const rm = t19Named("Remove the hook key and the private key");
         expect(t19Steps.indexOf(write)).toBeGreaterThan(t19Steps.indexOf(rm));
-        // The write step makes exactly `success` or `failure`.
+        // The write step makes exactly `success` or `failure` and records tag, sha, version.
         for (const [status, want] of [
           ["success", "success"],
           ["failure", "failure"],
@@ -1557,12 +1580,25 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
           try {
             const r = runBash(
               String(write.run),
-              sb.env({ JOB_STATUS: status }),
+              sb.env({
+                JOB_STATUS: status,
+                TAG: "v0.911.0",
+                T19_TESTED_VERSION: "0.911.0",
+              }),
             );
             expect(r.status).toBe(0);
             expect(
               readFileSync(join(sb.temp, "t19-result", "result"), "utf8"),
             ).toBe(want);
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "tag"), "utf8"),
+            ).toBe("v0.911.0");
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "sha"), "utf8"),
+            ).toBe("a".repeat(40));
+            expect(
+              readFileSync(join(sb.temp, "t19-result", "version"), "utf8"),
+            ).toBe("0.911.0");
           } finally {
             rmSync(sb.dir, { recursive: true, force: true });
           }
@@ -1637,7 +1673,7 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
           const prior = run(sb, named("t19-prior"), { PRESENCE_WAIT_S: "0" });
           expect(prior.r.status, prior.r.stdout + prior.r.stderr).toBe(0);
           expect(prior.r.stdout).toContain(
-            "t19 passed in attempt 1; this rerun runs the red-line suite alone",
+            "t19 passed in attempt 1 for v0.911.0 (0.911.0 @",
           );
           expect(prior.output).toContain("alone=true");
           // The hand-off steps and the closing failure all key off it.
@@ -1676,6 +1712,57 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
               );
             },
           ],
+          [
+            "mismatched tag",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.910.0",
+                sha: "a".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "missing tag",
+            (sb) =>
+              sb.putResult("success", 1, {
+                sha: "a".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "mismatched sha",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "b".repeat(40),
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "missing sha",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                version: "0.911.0",
+              }),
+          ],
+          [
+            "mismatched oa-s-redline-app version",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "a".repeat(40),
+                version: "0.910.0",
+              }),
+          ],
+          [
+            "missing version",
+            (sb) =>
+              sb.putResult("success", 1, {
+                tag: "v0.911.0",
+                sha: "a".repeat(40),
+              }),
+          ],
         ];
         for (const [label, setup] of earlier)
           withSandbox((sb) => {
@@ -1695,6 +1782,19 @@ case "$*" in *t19-seal*) echo "sealed-by-pnpm" > "$last";; esac
             expect(sb.read("pnpm"), label).toBe("");
             sb.noJobReads();
           });
+        // Even with a matching prior artifact, if this attempt's staged version
+        // differs from TAG, cross-workspace carry-forward is refused.
+        withSandbox((sb) => {
+          dropArtifact(sb, "t19-up-42-2");
+          sb.putResult("success", 1);
+          const prior = run(sb, named("t19-prior"), {
+            PRESENCE_WAIT_S: "0",
+            TAG: "v0.912.0",
+          });
+          expect(prior.r.status).toBe(0);
+          expect(prior.output).toContain("absent=true");
+          expect(prior.output).not.toContain("alone=true");
+        });
       });
 
       it("a t19 job whose presence shows late is waited for, and its result alone also counts as present", () => {

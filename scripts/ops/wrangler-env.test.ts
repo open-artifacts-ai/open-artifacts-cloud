@@ -84,6 +84,9 @@ describe("wrangler-env.ts", () => {
       { service: "oa-p-redline-app" },
       { entrypoint: "SharedTasks" },
       { binding: "REDLINE_NEW" },
+      { environment: "prod" },
+      { environment: "staging" },
+      { environment: null },
     ])
       expect(() =>
         committedRedline(

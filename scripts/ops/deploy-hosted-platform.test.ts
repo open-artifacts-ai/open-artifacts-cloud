@@ -127,7 +127,22 @@ describe("deploy-hosted-platform.sh", () => {
           });
           refused("an extra binding");
           bindings.pop();
-          if (env === "prod") return;
+          if (env === "prod") {
+            bindings.push({
+              name: "REDLINE_SHARED_RUNS",
+              type: "plain_text",
+              text: "1",
+            });
+            refused("a plain_text REDLINE_ var on prod");
+            bindings.pop();
+            bindings.push({
+              name: "REDLINE_SECRET",
+              type: "secret_text",
+            });
+            refused("a secret_text REDLINE_ binding on prod");
+            bindings.pop();
+            return;
+          }
           const at = bindings.findIndex(
             (b: { name: string }) => b.name === REDLINE[app][0]?.[0],
           );
