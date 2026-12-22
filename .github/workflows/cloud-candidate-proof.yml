@@ -1,0 +1,281 @@
+# Isolated, read-only candidate pin validation for compatibility PRs (Phase 1).
+#
+# When a generated pin-land/vX.Y.Z branch is staged ahead of main's PUBLIC_PIN,
+# standard PR CI runs on main's older pin. This workflow verifies the generated
+# pin branch descends from the exact base and changes only the allowed pin files
+# (PUBLIC_PIN, SYNCED_FROM, pnpm-lock.yaml), applies the proposed cloud diff in
+# a disposable tree, compares the old pin against the candidate public release,
+# and runs the entire affected suites plus the prodclean-monitor smoke test.
+#
+# Strictly read-only: no write permissions, no secrets, no environments, and
+# ordinary pull_request triggers only. Preserves all existing checks in ci.yml.
+name: cloud-candidate-proof
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: Optional candidate pin branch (pin-land/vX.Y.Z); auto-discovers newest staged pin-land/* when blank
+        required: false
+        type: string
+        default: ""
+      candidate_sha:
+        description: Optional exact 40-char commit SHA for the candidate pin (for historical replay)
+        required: false
+        type: string
+        default: ""
+      base_sha:
+        description: Optional exact 40-char base commit SHA (defaults to checked-out HEAD)
+        required: false
+        type: string
+        default: ""
+      head_sha:
+        description: Optional exact 40-char proposed head commit SHA (defaults to checked-out HEAD)
+        required: false
+        type: string
+        default: ""
+      run_all:
+        description: Run every private package and root test suite on the candidate overlay
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-candidate-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate-proof:
+    if: github.repository == 'open-artifacts-ai/open-artifacts-cloud' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OA_REQUIRE_REAL_BUILD: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: repo
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: repo/.nvmrc
+      - id: plan
+        name: Verify candidate pin branch and plan disposable proof
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_CANDIDATE_REF: ${{ inputs.candidate_ref }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base_sha="$PR_BASE_SHA"
+            head_sha="$PR_HEAD_SHA"
+            cand_ref=""
+            cand_sha=""
+          else
+            default_sha=$(git -C repo rev-parse HEAD)
+            base_sha="${INPUT_BASE_SHA:-$default_sha}"
+            head_sha="${INPUT_HEAD_SHA:-$default_sha}"
+            cand_ref="${INPUT_CANDIDATE_REF:-}"
+            cand_sha="${INPUT_CANDIDATE_SHA:-}"
+          fi
+          args=(
+            repo/scripts/ci/cloud-candidate-proof.ts
+            plan
+            --repo-dir repo
+            --base "$base_sha"
+            --head "$head_sha"
+          )
+          if [ -n "$cand_ref" ]; then
+            args+=(--candidate-ref "$cand_ref")
+          fi
+          if [ -n "$cand_sha" ]; then
+            args+=(--candidate-sha "$cand_sha")
+          fi
+          out=$(node --experimental-strip-types --no-warnings "${args[@]}")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
+      - name: No candidate pin validation needed
+        if: ${{ steps.plan.outputs.run != 'true' }}
+        env:
+          REASON: ${{ steps.plan.outputs.reason }}
+        run: |
+          set -euo pipefail
+          echo "cloud-candidate-proof: skipped ($REASON)"
+      - name: Prepare disposable candidate private tree
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        env:
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          CANDIDATE_BRANCH: ${{ steps.plan.outputs.candidate_branch }}
+          CANDIDATE_SHA: ${{ steps.plan.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf candidate
+          mkdir -p candidate
+          node --experimental-strip-types --no-warnings \
+            repo/scripts/ci/cloud-candidate-proof.ts \
+            prepare \
+            --repo-dir repo \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --candidate-ref "$CANDIDATE_BRANCH" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --out candidate/private
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        with:
+          repository: open-artifacts-ai/open-artifacts
+          ref: refs/tags/${{ steps.plan.outputs.candidate_tag }}
+          path: candidate/public
+          persist-credentials: false
+      - name: Build disposable candidate overlay
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        env:
+          CANDIDATE_PUBLIC_SHA: ${{ steps.plan.outputs.candidate_public_sha }}
+        run: |
+          set -euo pipefail
+          actual_sha=$(git -C candidate/public rev-parse HEAD)
+          if [ "$actual_sha" != "$CANDIDATE_PUBLIC_SHA" ]; then
+            echo "::error::candidate public checkout is $actual_sha, expected $CANDIDATE_PUBLIC_SHA"
+            exit 1
+          fi
+          candidate/private/scripts/overlay.sh --auto-split candidate/public candidate/private
+          candidate/private/scripts/place-workflows.sh candidate/private candidate/public
+          cmp candidate/private/.nvmrc candidate/public/.nvmrc
+      - name: Install locked cloud contract reader
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/private
+        run: |
+          set -euo pipefail
+          npm ci --prefix packages/provision/contract --ignore-scripts --no-audit --no-fund
+      - name: Compare old pin against candidate public release
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/private
+        env:
+          BASE_PIN: ${{ steps.plan.outputs.base_pin_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types scripts/ci/check-hosted-contract.ts --pin
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        with:
+          package_json_file: candidate/public/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        with:
+          node-version-file: candidate/public/.nvmrc
+          cache: pnpm
+          cache-dependency-path: candidate/public/pnpm-lock.yaml
+      - name: Install candidate overlay dependencies
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/public
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+      - id: suites
+        name: Plan affected suites on the candidate overlay
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        env:
+          PLAN: ${{ runner.temp }}/candidate-plan
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          RUN_ALL: ${{ inputs.run_all }}
+        run: |
+          set -euo pipefail
+          candidate/private/scripts/ci-plan.sh candidate/public candidate/private "$PLAN"
+          args=(
+            candidate/private/scripts/ci/cloud-candidate-proof.ts
+            select-suites
+            --repo-dir repo
+            --base "$BASE_SHA"
+            --head "$HEAD_SHA"
+            --plan-dir "$PLAN"
+          )
+          if [ "${RUN_ALL:-false}" = true ]; then
+            args+=(--run-all)
+          fi
+          out=$(node --experimental-strip-types --no-warnings "${args[@]}")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
+          echo "dir=$PLAN" >> "$GITHUB_OUTPUT"
+          echo "affected packages:"
+          cat "$PLAN/candidate-packages.txt"
+          echo "affected root tests:"
+          cat "$PLAN/candidate-root-tests.txt"
+      - name: Build and typecheck affected packages
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/public
+        env:
+          PLAN: ${{ steps.suites.outputs.dir }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @oa/server run gen
+          pnpm -r --if-present --filter "{./packages/provision}..." build
+          while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            echo "::group::build & typecheck $d"
+            pnpm -r --if-present --filter "{./$d}..." build
+            pnpm --filter "./$d" run typecheck
+            echo "::endgroup::"
+          done < "$PLAN/candidate-packages.txt"
+      - name: Run affected package test suites
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/public
+        env:
+          PLAN: ${{ steps.suites.outputs.dir }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            echo "::group::test $d"
+            pnpm --filter "./$d" run test
+            echo "::endgroup::"
+          done < "$PLAN/candidate-packages.txt"
+      - name: Run affected root and public-package test suites
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/public
+        env:
+          PLAN: ${{ steps.suites.outputs.dir }}
+          RUN_OVERLAY_TESTS: ${{ steps.suites.outputs.run_overlay_tests }}
+        run: |
+          set -euo pipefail
+          root_tests=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && root_tests+=("$f")
+          done < "$PLAN/candidate-root-tests.txt"
+          if [ "${#root_tests[@]}" -gt 0 ]; then
+            pnpm exec vitest run "${root_tests[@]}"
+          fi
+          if [ -s "$PLAN/candidate/public-tests.txt" ]; then
+            ../private/scripts/ci-public-tests.sh . "$PLAN/candidate"
+          fi
+          if [ "${RUN_OVERLAY_TESTS:-false}" = true ]; then
+            ../private/scripts/overlay.test.sh
+          fi
+      - name: Bundle and smoke-test prodclean-monitor
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        working-directory: candidate/public
+        run: |
+          set -euo pipefail
+          pnpm --filter @oa/inventory bundle:monitor
+          set +e
+          out="$(env -i PATH="$PATH" NODE_NO_WARNINGS=1 node apps/inventory/dist/prodclean-monitor.mjs 2>&1)"
+          code=$?
+          set -e
+          if [ "$out" != "prod-clean: fail (not_configured)" ] || [ "$code" -eq 0 ]; then
+            echo "::error::prodclean-monitor smoke failed (exit=$code): $out"
+            exit 1
+          fi
+          echo "prodclean-monitor smoke passed (exit=$code): $out"
