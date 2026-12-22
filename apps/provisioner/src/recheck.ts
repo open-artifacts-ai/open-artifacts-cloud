@@ -28,6 +28,7 @@ import {
 import {
   DISPOSABLE_GRACE_MS,
   DUE,
+  EXPIRY_ALLOWED,
   EXPIRY_COLUMNS,
   EXPIRY_FROM,
   type ExpiryRow,
@@ -44,10 +45,7 @@ import {
   TEST_ADMIN,
   validExpiry,
 } from "../../scheduler/src/provapi/fixture-expiry.js";
-import {
-  EXPIRY_ENABLED,
-  FIXTURE_ACTOR,
-} from "../../scheduler/src/provapi/fixture-registry.js";
+import { FIXTURE_ACTOR } from "../../scheduler/src/provapi/fixture-registry.js";
 import { StepRefusal } from "./errors.js";
 import { jobHolder, transient } from "./provisioner.js";
 import { auditStatement, type JobRow, type StepCtx } from "./steps.js";
@@ -176,7 +174,7 @@ export async function checkExpiry(
   const row = await db
     .prepare(`SELECT ${EXPIRY_COLUMNS},${FAILED("j.kind")} AS tries,
     ${release} AS release,j.args,j.request_id,j.body_hash FROM ${from}
-    WHERE ${DUE} AND ${EXPIRY_ENABLED} AND ${owned("?4", "?5")}`)
+    WHERE ${DUE} AND ${EXPIRY_ALLOWED} AND ${owned("?4", "?5")}`)
     .bind(now, installId, kind, jobId, lease)
     .first<
       ExpiryRow & { args: string; request_id: string; body_hash: string }

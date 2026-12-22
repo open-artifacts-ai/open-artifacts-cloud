@@ -52,11 +52,13 @@ import {
   REDLINE_ACTOR,
   REGISTERED_SHARED,
   REGISTERED_TEARDOWN,
+  RUN_OWNED,
 } from "./provapi/fixture-expiry.js";
 import {
   ENABLED,
   FIXTURE_ACTOR,
   STAGING_APP,
+  STAGING_DB,
 } from "./provapi/fixture-registry.js";
 import { type ProvapiEnv, provapiTick, writeTick } from "./provapi/index.js";
 import { fleetWake } from "./provapi/wake.js";
@@ -940,7 +942,8 @@ async function closeWorkspace(
         WHERE f.install_id=? AND f.environment='staging' AND f.topology='shared' AND f.operator_hold=0
           AND f.expiry_started_at IS NOT NULL AND f.role_state IN ('disposable','retiring') AND f.migration_held=0
           AND j.kind='delete' AND j.status='running' AND j.actor_kind='system'
-          AND j.actor_key='${FIXTURE_ACTOR}' AND j.signup_id IS f.signup_id AND ${ENABLED}`)
+          AND j.actor_key='${FIXTURE_ACTOR}' AND j.signup_id IS f.signup_id
+          AND ((${ENABLED}) OR (${STAGING_DB} AND ${RUN_OWNED}))`)
         .bind(id)
         .first()))
   )

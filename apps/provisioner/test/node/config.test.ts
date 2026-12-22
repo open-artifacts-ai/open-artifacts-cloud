@@ -205,6 +205,21 @@ describe("wrangler.jsonc", () => {
           service: `oa-${p}-scheduler`,
           entrypoint: "SharedControl",
         },
+        // The red-line fixtures' isolated Worker: staging only.
+        ...(env === "staging"
+          ? [
+              {
+                binding: "REDLINE_APP",
+                service: "oa-s-redline-app",
+                entrypoint: "RedlineGateway",
+              },
+              {
+                binding: "REDLINE_CONTROL",
+                service: "oa-s-scheduler",
+                entrypoint: "RedlineControl",
+              },
+            ]
+          : []),
         {
           binding: "BILLING",
           service: platformNames(env).billing,

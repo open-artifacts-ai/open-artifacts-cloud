@@ -156,6 +156,49 @@ describe("redline-staging.yml", () => {
     expect(w.on.workflow_dispatch.inputs.fixture_action).toBeUndefined();
   });
 
+  it("a failed-jobs rerun leases its own workspace with main's script, before the suite's code or a secret file", () => {
+    const lease = named("lease");
+    const at = steps.indexOf(lease);
+    const main = steps[at - 1] as Record<string, any>;
+    // Only a release gate, and only when the snapshot is another attempt's.
+    const other =
+      '${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format(\'"attempt":"{0}-{1}"\', github.run_id, github.run_attempt)) }}';
+    expect(main.if).toBe(other);
+    expect(lease.if).toBe(other);
+    expect(main.with).toEqual({
+      ref: "${{ github.sha }}",
+      path: "_main",
+      "sparse-checkout": "scripts/ci",
+      "persist-credentials": false,
+    });
+    expect(lease.run).toBe(
+      "node --experimental-strip-types _main/scripts/ci/cloud-redline-fixtures.ts",
+    );
+    // No revision: the last attempt's may be old.
+    expect(lease.env).toEqual({
+      FIXTURE_ACTION: "acquire",
+      TAG: "${{ inputs.tag }}",
+      PRACTICE: "${{ inputs.fixture_practice }}",
+    });
+    expect(lease["continue-on-error"]).toBeUndefined();
+    for (const later of [
+      "prep",
+      "Write the suite's secrets as 0600 files",
+      "Set the targets",
+    ])
+      expect(steps.indexOf(named(later)), later).toBeGreaterThan(at);
+    expect(named("Set the targets").env.REDLINE_FIXTURES).toBe(
+      "${{ steps.lease.outputs.snapshot || needs.fixtures.outputs.snapshot }}",
+    );
+    // The condition matches the snapshot exactly as the script writes it.
+    const script = readFileSync(
+      join(import.meta.dirname, "cloud-redline-fixtures.ts"),
+      "utf8",
+    );
+    expect(script).toMatch(/JSON\.stringify\(\{[^}]*attempt: r\.attempt/);
+    expect(JSON.stringify({ attempt: "12-3" })).toContain('"attempt":"12-3"');
+  });
+
   it("refuses to start on a stale Worker: platform-tags (main's script, the staging deploy token) runs first (#1040)", () => {
     const pt = w.jobs["platform-tags"];
     expect(job.needs).toEqual(["platform-tags", "fixtures"]);
@@ -279,8 +322,10 @@ describe("redline-staging.yml", () => {
       const checkouts = list.filter((s) =>
         String(s.uses).startsWith("actions/checkout@"),
       );
-      expect(checkouts).toHaveLength(1);
-      expect(checkouts[0]?.with?.["persist-credentials"]).toBe(false);
+      // The redline job's second is main's fixture script, on a rerun only.
+      expect(checkouts).toHaveLength(list === steps ? 2 : 1);
+      for (const c of checkouts)
+        expect(c.with?.["persist-credentials"]).toBe(false);
       for (const s of list) expect(s.with?.cache).toBeUndefined();
     }
   });
@@ -931,7 +976,10 @@ describe("redline-staging.yml", () => {
     it("a failed T19 fails the run: nothing in the job is allowed to fail softly", () => {
       expect(t19Job["continue-on-error"]).toBeUndefined();
       expect(t19Job.if).toBe(job.if);
-      expect(t19Job.if).toContain("needs.fixtures.outputs.status == 'observe'");
+      // Only the nightly may run on the retained installs.
+      expect(t19Job.if).toBe(
+        "inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))",
+      );
       for (const s of t19Steps) expect(s["continue-on-error"]).toBeUndefined();
       // The soft steps of the workflow are the redline job's seal and its two
       // uploads; a missing key fails the t19 job (its wait step) AND the redline

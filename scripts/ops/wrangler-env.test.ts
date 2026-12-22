@@ -10,6 +10,7 @@ import {
   committedDispatcher,
   committedMigrationTag,
   committedRateLimits,
+  committedRedline,
   committedSharingEvidence,
   committedSignups,
   committedVars,
@@ -46,6 +47,54 @@ describe("wrangler-env.ts", () => {
     expect(() => dedicatedConfig(tag, "prod")).toThrow(/shared runtime/);
   });
 
+  it("binds the red-line Worker on staging alone, with the run switch equal on both sides", () => {
+    const [app, control, tasks] = [
+      "REDLINE_APP oa-s-redline-app RedlineGateway",
+      "REDLINE_CONTROL oa-s-scheduler RedlineControl",
+      "REDLINE_TASKS oa-s-redline-app SharedTasks",
+    ] as const;
+    for (const [name, want, runs] of [
+      ["dispatch", [app], undefined],
+      ["provisioner", [app, control], undefined],
+      ["scheduler", [tasks], "1"],
+      ["provisioning", [tasks], "1"],
+    ] as const) {
+      expect(committedRedline(cfg(name), "staging"), name).toEqual(want);
+      expect(committedRedline(cfg(name), "prod"), name).toEqual([]);
+      const vars = JSON.parse(stripJsonc(cfg(name))).env.staging.vars ?? {};
+      expect(vars.REDLINE_SHARED_RUNS, name).toBe(runs);
+    }
+  });
+
+  it("refuses a red-line binding or var on prod, and a wrong staging target", () => {
+    const service = {
+      binding: "REDLINE_APP",
+      service: "oa-s-redline-app",
+      entrypoint: "RedlineGateway",
+    };
+    for (const src of [
+      { env: { prod: { services: [service] } } },
+      { env: { prod: { vars: { REDLINE_SHARED_RUNS: "0" } } } },
+      { vars: { REDLINE_SHARED_RUNS: "1" }, env: { prod: {} } },
+    ])
+      expect(() => committedRedline(JSON.stringify(src), "prod")).toThrow(
+        /staging only/,
+      );
+    for (const over of [
+      { service: "oa-p-redline-app" },
+      { entrypoint: "SharedTasks" },
+      { binding: "REDLINE_NEW" },
+    ])
+      expect(() =>
+        committedRedline(
+          JSON.stringify({
+            env: { staging: { services: [{ ...service, ...over }] } },
+          }),
+          "staging",
+        ),
+      ).toThrow(/wrong REDLINE_/);
+  });
+
   it.each(["staging", "prod"] as const)(
     "strips only %s shared bindings before bootstrap",
     (env) => {
@@ -61,7 +110,7 @@ describe("wrangler-env.ts", () => {
         const after = dedicatedConfig(src, env).env;
         const other = env === "prod" ? "staging" : "prod";
         expect(after[other]).toEqual(before[other]);
-        expect(JSON.stringify(after[env])).not.toMatch(/SHARED_/);
+        expect(JSON.stringify(after[env])).not.toMatch(/SHARED_|REDLINE_/);
         expect(JSON.stringify(after[env]).includes("TENANT_CONFIG")).toBe(
           ["dispatch", "mcp-gateway"].includes(app),
         );

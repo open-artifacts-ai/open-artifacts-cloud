@@ -203,6 +203,16 @@ case "$2" in
 
 esac
 `,
+  "scripts/ops/deploy-redline-app.sh": `#!/usr/bin/env bash
+echo "redline-app $*" >> "$STUB_LOG"
+[ "$1" = staging ] && [ "$DEPLOY_ENVIRONMENT" = hosted-staging-deploy ] || exit 2
+[ ! -f "$STATE/fail-redline$2" ] || exit 1
+[ "$2" != --release ] || touch "$STATE/promoted-oa-s-redline-app"
+`,
+  "apps/provisioner/shared/verify-redline.sh": ci(
+    "verify-redline",
+    `[ ! -f "$STATE/fail-verify-redline" ] || exit 1`,
+  ),
   "scripts/ci/hosted-constants.sh": ci(
     "hosted-constants",
     `cat >> "$GITHUB_ENV" <<EOF
@@ -347,6 +357,8 @@ interface Opts {
   failRollback?: string[];
   /** Targets whose post-promote step fails. */
   failPost?: string[];
+  /** The isolated red-line Worker's step that fails. */
+  failRedline?: "--probe" | "--prepare" | "--release" | "verify";
   /** The Durable Object class check finds a change. */
   doChange?: boolean;
   /** The Durable Object class check can't read a Worker. */
@@ -390,6 +402,13 @@ const go = (o: Opts = {}) => {
   for (const t of o.failPromote ?? []) put(`fail-promote-${t}`, "");
   for (const t of o.failRollback ?? []) put(`fail-rollback-${t}`, "");
   for (const t of o.failPost ?? []) put(`fail-post-${t}`, "");
+  if (o.failRedline)
+    put(
+      o.failRedline === "verify"
+        ? "fail-verify-redline"
+        : `fail-redline${o.failRedline}`,
+      "",
+    );
   if (o.doChange) put("do-change", "");
   if (o.doReadError) put("do-read-error", "");
   for (const [w, why] of Object.entries(o.unknownRollback ?? {}))
@@ -595,7 +614,11 @@ describe("deploy-env.sh", () => {
       expect(r.err).not.toContain("UNSTUBBED");
       expect(r.code, r.err + r.out).toBe(0);
       expect(r.all).not.toContain("UNSTUBBED");
-      const lines = r.log.map(norm);
+      const all = r.log.map(norm);
+      // The isolated red-line Worker is staging's alone: its own test below.
+      const own = /redline/;
+      if (env === "prod") expect(all.filter((l) => own.test(l))).toEqual([]);
+      const lines = all.filter((l) => !own.test(l));
       if (env === "prod") {
         const start = lines.indexOf("worker-tag ENV scheduler");
         expect(start).toBeGreaterThan(0);
@@ -698,6 +721,56 @@ describe("deploy-env.sh", () => {
       idx(/^fleet-wake-capable /),
     );
     expect(rest.at(-1)).toBe("deploy-token-expiry ENV");
+  });
+
+  describe("the isolated red-line Worker, staging only", () => {
+    const own = (log: string[]) =>
+      log.filter((l) => /^(redline-app|verify-redline) /.test(l));
+    it("is probed before anything is prepared, then deployed and read back before the release is marked verified", () => {
+      const r = go({ env: "staging" });
+      expect(r.code, r.err).toBe(0);
+      expect(own(r.log)).toEqual([
+        "redline-app staging --probe",
+        "redline-app staging --prepare",
+        "redline-app staging --release",
+        "verify-redline --after",
+      ]);
+      const at = (l: string) => r.log.indexOf(l);
+      const first = (re: RegExp) => r.log.findIndex((l) => re.test(l));
+      expect(at("redline-app staging --probe")).toBeLessThan(first(/^target /));
+      expect(at("redline-app staging --release")).toBeGreaterThan(
+        at("shared staging --release"),
+      );
+      const read = first(/scripts\/oa-s-redline-app\/deployments/);
+      expect(read).toBeGreaterThan(at("redline-app staging --release"));
+      expect(at("verify-redline --after")).toBeGreaterThan(read);
+      expect(
+        first(/^WRITE POST d1 platform INSERT INTO platform_state/),
+      ).toBeGreaterThan(at("verify-redline --after"));
+      expect(r.versions).toContain(`redline-app: ${TAG}`);
+      expect(go().versions?.join("|")).not.toContain("redline-app");
+    });
+    it.each(["--probe", "--prepare", "--release", "verify"] as const)(
+      "%s failing never marks the release verified or wakes the fleet",
+      (failRedline) => {
+        const r = go({ env: "staging", failRedline });
+        expect(r.code).not.toBe(0);
+        expect(marks(r.log)).toEqual([]);
+        expect(wakes(r.log)).toEqual([]);
+        const early = failRedline === "--probe" || failRedline === "--prepare";
+        expect(targetsRun(r.log).length === 0).toBe(early);
+        if (early) expect(r.writes).toEqual([]);
+      },
+    );
+    it("a stale read-back fails the release", () => {
+      const r = go({ env: "staging", tags: { "redline-app": OLD } });
+      expect(r.code).not.toBe(0);
+      expect(r.versions).toContain(
+        `redline-app: attempted ${TAG}; live ${OLD}`,
+      );
+      expect(own(r.log)).not.toContain("verify-redline --after");
+      expect(marks(r.log)).toEqual([]);
+    });
   });
 
   describe("prepare: every Worker is uploaded, none promoted", () => {

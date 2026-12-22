@@ -19,6 +19,17 @@ import {
 } from "./deploy-hosted-platform-harness.ts";
 import { stripJsonc } from "./wrangler-env.ts";
 
+// The red-line fixtures' isolated Worker: staging only.
+const REDLINE = {
+  dispatch: [["REDLINE_APP", "oa-s-redline-app", "RedlineGateway"]],
+  provisioner: [
+    ["REDLINE_APP", "oa-s-redline-app", "RedlineGateway"],
+    ["REDLINE_CONTROL", "oa-s-scheduler", "RedlineControl"],
+  ],
+  scheduler: [["REDLINE_TASKS", "oa-s-redline-app", "SharedTasks"]],
+  provisioning: [["REDLINE_TASKS", "oa-s-redline-app", "SharedTasks"]],
+} as const;
+
 describe("deploy-hosted-platform.sh", () => {
   describe.each(["staging", "prod"] as const)(
     "bootstrapped %s runtime",
@@ -35,6 +46,7 @@ describe("deploy-hosted-platform.sh", () => {
         ...SCHED_DEPS(p),
         `oa-${p}-shared-app`,
         `oa-${p}-scheduler`,
+        ...(env === "staging" ? ["oa-s-redline-app"] : []),
       ];
       const stage = { SHARED_RUNTIME_STAGE: "1" };
       for (const [app, names] of [
@@ -62,6 +74,16 @@ describe("deploy-hosted-platform.sh", () => {
               bindings.push({ name, type: "kv_namespace", namespace_id });
             }
           }
+          if (env === "staging") {
+            for (const [name, service, entrypoint] of REDLINE[app])
+              bindings.push({ name, type: "service", service, entrypoint });
+            if (app === "scheduler" || app === "provisioning")
+              bindings.push({
+                name: "REDLINE_SHARED_RUNS",
+                type: "plain_text",
+                text: "1",
+              });
+          }
           for (const name of names) {
             const [worker, entrypoint] = config[name];
             bindings.push({
@@ -88,6 +110,39 @@ describe("deploy-hosted-platform.sh", () => {
           const bad = deploy();
           expect(bad.code).not.toBe(0);
           expect(bad.err).toContain(`wrong ${env} ${names.at(-1)} binding`);
+        });
+
+        it(`reads back ${app}'s red-line bindings, none on prod`, () => {
+          const { bindings, deploy } = readback();
+          const refused = (why: string) => {
+            const r = deploy();
+            expect(r.code, why).not.toBe(0);
+            expect(r.err, why).toContain(`${app} REDLINE_ bindings`);
+          };
+          bindings.push({
+            name: "REDLINE_EXTRA",
+            type: "service",
+            service: "oa-s-redline-app",
+            entrypoint: "RedlineGateway",
+          });
+          refused("an extra binding");
+          bindings.pop();
+          if (env === "prod") return;
+          const at = bindings.findIndex(
+            (b: { name: string }) => b.name === REDLINE[app][0]?.[0],
+          );
+          const good = bindings[at];
+          for (const over of [
+            { service: "oa-s-shared-app" },
+            { service: "oa-p-redline-app" },
+            { entrypoint: "Other" },
+            { environment: "prod" },
+          ]) {
+            bindings[at] = { ...good, ...over };
+            refused(JSON.stringify(over));
+          }
+          bindings.splice(at, 1);
+          refused("a missing binding");
         });
 
         if (app === "provisioning") continue;

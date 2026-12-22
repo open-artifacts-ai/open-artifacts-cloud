@@ -528,7 +528,9 @@ export const provisioningBindings = (
   }),
   ...ratelimits(env),
   // This fixture represents a platform before the App bootstrap.
-  ...varsOf("provisioning", env).filter((v) => v.name !== "SHARED_NEW_SIGNUPS"),
+  ...varsOf("provisioning", env).filter(
+    (v) => !["SHARED_NEW_SIGNUPS", "REDLINE_SHARED_RUNS"].includes(v.name),
+  ),
   { type: "secret_text", name: "ADMIN_SESSION_KEY" },
   { type: "secret_text", name: "ADMIN_BROKER_KEY" },
   { type: "secret_text", name: "ADMIN_IDENTITIES" },

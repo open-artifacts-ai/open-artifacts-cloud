@@ -66,6 +66,9 @@ ALLOW=(
   # Private App release wrapper, tests, bootstrap workflows and runbook (cloud #910).
   scripts/ops/deploy-shared-app.sh
   scripts/ops/deploy-shared-app.test.ts
+  # The isolated red-line Worker's staging release wrapper and its test.
+  scripts/ops/deploy-redline-app.sh
+  scripts/ops/deploy-redline-app.test.ts
   docs/ops/shared-runtime.md
   .github/workflows/hosted-staging-shared-app-bootstrap.yml
   .github/workflows/hosted-prod-shared-app-bootstrap.yml

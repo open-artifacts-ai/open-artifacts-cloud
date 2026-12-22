@@ -46,6 +46,16 @@ describe("wrangler.jsonc", () => {
           service: `oa-${env === "staging" ? "s" : "p"}-shared-app`,
           entrypoint: "SharedGateway",
         },
+        // The red-line fixtures' isolated Worker: staging only.
+        ...(env === "staging"
+          ? [
+              {
+                binding: "REDLINE_APP",
+                service: "oa-s-redline-app",
+                entrypoint: "RedlineGateway",
+              },
+            ]
+          : []),
         {
           binding: "TENANT_CONFIG",
           service: `oa-${env === "staging" ? "s" : "p"}-provisioner`,

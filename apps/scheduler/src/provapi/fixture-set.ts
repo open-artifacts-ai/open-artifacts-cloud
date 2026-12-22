@@ -28,6 +28,7 @@ import {
   retainedRoles,
   STAGING_APP,
   STAGING_CONTENT,
+  STAGING_DB,
   STALE_MS,
   successorProof,
   VERIFIED,
@@ -76,6 +77,18 @@ const needed = (suite: Suite) =>
       suite === "candidate" ? "redline-staging.yml" : "redline-nightly.yml"
     ] as Role[],
   );
+// A candidate on its own workspace reads and writes no retained role.
+export const runsOnly = (r: Pick<Run, "isolated" | "suite">) =>
+  r.isolated === true && r.suite === "candidate";
+const gateOf = (r: Run) => (runsOnly(r) ? STAGING_DB : ENABLED);
+// GitHub starts attempt N+1 of a run only after attempt N has ended. A signed
+// rerun may therefore replace its own earlier verdict, on a new workspace.
+// Another run, or an older attempt, can never replace one.
+export function earlierAttempt(r: Run, previous: string) {
+  const [run, attempt] = r.runId.split("-");
+  const [prior, n] = previous.split("-");
+  return runsOnly(r) && prior === run && Number(n) < Number(attempt);
+}
 const coverage = (db: D1Database, r: Run) =>
   db
     .prepare("SELECT * FROM staging_fixture_coverage WHERE tag=?1 AND suite=?2")
@@ -137,7 +150,8 @@ function expect(db: D1Database, exists: string, ...args: unknown[]) {
     .bind(...args);
 }
 
-const CURRENT = `SELECT 1 FROM staging_fixture_sets WHERE target=?1 AND revision=?2 AND ${VERIFIED} AND ${ENABLED}`;
+const current = (gate: string) =>
+  `SELECT 1 FROM staging_fixture_sets WHERE target=?1 AND revision=?2 AND ${VERIFIED} AND ${gate}`;
 const verified = `SELECT 1 FROM ${FIXTURES} WHERE f.install_id=?2 AND f.role=?3
   AND f.generation=?4 AND f.slug=?5 AND f.topology=?6 AND f.verified_version=?7
   AND f.role_state IN ('preparing','retained') AND f.migration_held=0 AND f.repair IS NULL
@@ -168,7 +182,7 @@ function swapStatements(
   const ops = [
     expect(
       db,
-      CURRENT +
+      current(ENABLED) +
         ` AND prepared=?3 AND prepared_at BETWEEN ?4-${FRESH_MS} AND ?4
       AND bindings=?5`,
       set.target,
@@ -266,11 +280,15 @@ export async function pending(
     .prepare(`INSERT INTO staging_fixture_coverage
     (tag,suite,state,revision,run_id,pending_since,updated_at)
     SELECT target,?1,'pending',revision,?2,?3,?3 FROM staging_fixture_sets
-    WHERE target=?4 AND ${ENABLED} AND ${VERIFIED}
+    WHERE target=?4 AND ${gateOf(r)} AND ${VERIFIED}
     ON CONFLICT(tag,suite) DO UPDATE SET updated_at=?3 WHERE state='pending' RETURNING *`)
     .bind(r.suite, r.runId, now, r.target)
     .first<Coverage>();
-  if (!row) return { status: (await coverage(db, r))?.state ?? "blocked" };
+  if (!row) {
+    const old = await coverage(db, r);
+    if (old && earlierAttempt(r, old.run_id)) return { status: "pending" };
+    return { status: old?.state ?? "blocked" };
+  }
   // Tick timestamps are not progress. Only a first verified readback of
   // this tag or a successful hop/create/proof for a required role counts.
   const progress = await db
@@ -328,11 +346,18 @@ export async function selectSet(
   action: "prepare" | "acquire" | "cutover",
   options: { revision?: number; required?: Set<Role> } = {},
 ): Promise<Snapshot> {
-  const mode = await fixtureMode(db, r.target);
+  // Publishing the retained set always needs the rehearsal, whoever asks.
+  const mode = await fixtureMode(
+    db,
+    r.target,
+    runsOnly(r) && action !== "cutover" ? "runs" : "roles",
+  );
   if (mode !== "active") return { status: mode };
   const set = await readSet(db);
   if (!set || set.target !== r.target) return { status: "blocked" };
-  const old = r.practice ? null : await coverage(db, r);
+  const last = r.practice ? null : await coverage(db, r);
+  const replaced = last && earlierAttempt(r, last.run_id) ? last.run_id : null;
+  const old = replaced ? null : last;
   const maint =
     !!set.prepared &&
     (set.bindings !== set.prepared || set.published_target !== set.target);
@@ -391,7 +416,7 @@ export async function selectSet(
     : [
         expect(
           db,
-          CURRENT + " AND bindings=?3",
+          current(gateOf(r)) + " AND bindings=?3",
           set.target,
           set.revision,
           set.bindings,
@@ -473,8 +498,8 @@ export async function selectSet(
           .prepare(`INSERT INTO staging_fixture_coverage (tag,suite,state,revision,run_id,updated_at)
       VALUES (?1,?2,'running',?3,?4,?5)
       ON CONFLICT(tag,suite) DO UPDATE SET state='running',revision=?3,run_id=?4,updated_at=?5
-      WHERE state='pending'`)
-          .bind(r.target, r.suite, revision, r.runId, now),
+      WHERE state='pending' OR run_id=?6`)
+          .bind(r.target, r.suite, revision, r.runId, now, replaced),
       );
     if (!r.practice)
       ops.push(

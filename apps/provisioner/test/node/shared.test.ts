@@ -816,38 +816,64 @@ async function isolated() {
   return { ...local, redline, create };
 }
 
-it("creates and retires a run in the isolated namespace without draining the next attempt", async () => {
-  const { w, create, config, fast, control, redline } = await isolated();
-  const p = policy(w);
-  const first = create("712-1");
-  const second = create("712-2");
-  for (const s of [first, second]) await fast(s.jobId);
-  const a = await config(first.installId);
-  const b = await config(second.installId);
-  expect(a).toMatchObject({
-    REDLINE_ATTEMPT: "712-1",
-    REDLINE_ROLE: "rl-a",
-    REDLINE_VERSION: "0.504.0",
-    TEST_HOOKS: "1",
-    TEST_DOMAIN: "guests.oa-redline-a.fyi",
-    TIER: "team",
-  });
-  expect(a.TEST_HOOK_KEY?.length).toBeGreaterThanOrEqual(32);
-  expect(a.TEST_HOOK_KEY).not.toBe(b.TEST_HOOK_KEY);
-  expect(control.version).not.toHaveBeenCalled();
+it.each([true, false])(
+  "creates and retires a run in the isolated namespace without draining the next attempt (rehearsed %s)",
+  async (rehearsed) => {
+    const { w, create, config, fast, control, redline } = await isolated();
+    const p = policy(w, rehearsed);
+    const first = create("712-1");
+    const second = create("712-2");
+    for (const s of [first, second]) await fast(s.jobId);
+    const a = await config(first.installId);
+    const b = await config(second.installId);
+    expect(a).toMatchObject({
+      REDLINE_ATTEMPT: "712-1",
+      REDLINE_ROLE: "rl-a",
+      REDLINE_VERSION: "0.504.0",
+      TEST_HOOKS: "1",
+      TEST_DOMAIN: "guests.oa-redline-a.fyi",
+      TIER: "team",
+    });
+    expect(a.TEST_HOOK_KEY?.length).toBeGreaterThanOrEqual(32);
+    expect(a.TEST_HOOK_KEY).not.toBe(b.TEST_HOOK_KEY);
+    expect(control.version).not.toHaveBeenCalled();
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id='released-'||signup_id,expires_at=? WHERE install_id=?",
+      )
+      .run(w.clock.t, first.installId);
+    await p.execute(await p.phase(0, first.installId, "delete"));
+    await p.execute(
+      await p.phase(DISPOSABLE_GRACE_MS, first.installId, "purge"),
+    );
+    p.deleted(first.installId);
+    expect(redline.cutSessions).toHaveBeenCalledWith(first.installId, true);
+    expect(redline.purge).toHaveBeenCalledWith(first.installId);
+    expect(control.purge).not.toHaveBeenCalled();
+    expect(control.run).not.toHaveBeenCalled();
+    expect(await config(second.installId)).toEqual(b);
+  },
+);
+
+it("discards a run that failed before allocation without the expiry switch", async () => {
+  const { w, create, redline, control } = await isolated();
+  const p = policy(w, false);
+  const s = create("714-1");
+  w.db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(s.jobId);
   w.db
     .prepare(
-      "UPDATE staging_fixtures SET lease_id='released-'||signup_id,expires_at=? WHERE install_id=?",
+      "UPDATE signups SET status='failed',install_id=NULL WHERE signup_id=?",
     )
-    .run(w.clock.t, first.installId);
-  await p.execute(await p.phase(0, first.installId, "delete"));
-  await p.execute(await p.phase(DISPOSABLE_GRACE_MS, first.installId, "purge"));
-  p.deleted(first.installId);
-  expect(redline.cutSessions).toHaveBeenCalledWith(first.installId, true);
-  expect(redline.purge).toHaveBeenCalledWith(first.installId);
+    .run(s.signupId);
+  w.db
+    .prepare(
+      "UPDATE staging_fixtures SET lease_id='released-'||signup_id,expires_at=?",
+    )
+    .run(w.clock.t);
+  await p.execute(await p.phase(0, s.installId, "discard"));
+  p.deleted(s.installId);
+  expect(redline.purge).not.toHaveBeenCalled();
   expect(control.purge).not.toHaveBeenCalled();
-  expect(control.run).not.toHaveBeenCalled();
-  expect(await config(second.installId)).toEqual(b);
 });
 
 it("rejects malformed run IDs terminally before shared creation", async () => {

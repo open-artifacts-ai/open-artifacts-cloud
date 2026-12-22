@@ -12,6 +12,7 @@ import {
   INVENTORY,
   ROLE_LAG,
   SELECT_DUE,
+  SELECT_DUE_RUNS,
   STAGING_ORIGIN,
   validExpiry,
 } from "./fixture-expiry.js";
@@ -179,12 +180,23 @@ export async function expiryPass(
       console.error("provapi fixture_expiry unclassified", unclassified);
     if (exhausted)
       console.error("provapi fixture_expiry attempts exhausted", exhausted);
-    if (mode === "active" && capacity && page.length) {
+    // Without the expiry switch only a run's own workspace can be claimed.
+    // insertFixtureExpiry checks that again in the same statement.
+    const claimable =
+      mode === "active"
+        ? page
+        : (
+            await db
+              .prepare(SELECT_DUE_RUNS)
+              .bind(now, version)
+              .all<ExpiryRow>()
+          ).results.filter(validExpiry);
+    if (capacity && claimable.length) {
       const manage = bound(env.MANAGE_INSTALL);
       // Claim in page order, then start the Workflows concurrently. The
       // INSERT also caps outstanding jobs across ticks and lost starts.
       const ids: string[] = [];
-      for (const f of page) {
+      for (const f of claimable) {
         checkTime();
         const id = await insertFixtureExpiry(env, f, now);
         if (id) ids.push(id);

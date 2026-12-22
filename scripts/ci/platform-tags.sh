@@ -98,6 +98,12 @@ if [ -n "${PLATFORM_TAGS_BILLING:-}" ]; then
 fi
 # Neither a standalone read nor a stale rollout flag can omit the App.
 apps+=(shared-app)
+# The red-line fixtures' isolated Worker, staging only: read back when the run
+# deployed it (deploy-env.sh sets PLATFORM_TAGS_REDLINE).
+if [ -n "${PLATFORM_TAGS_REDLINE:-}" ]; then
+  [ "$p" = s ] || { echo "the red-line Worker is staging-only" >&2; exit 2; }
+  apps+=(redline-app)
+fi
 for app in "${apps[@]}"; do
   if line="$(check "oa-$p-$app")"; then echo "$line"; else bad=1; fi
 done

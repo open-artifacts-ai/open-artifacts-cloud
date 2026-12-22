@@ -32,8 +32,10 @@ import {
   reconcileFixtures,
 } from "../../../scheduler/src/provapi/fixture-roles.js";
 import {
+  earlierAttempt,
   finishSet,
   pending,
+  runsOnly,
   type Snapshot,
   selectSet,
 } from "../../../scheduler/src/provapi/fixture-set.js";
@@ -374,9 +376,18 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     return result;
   }
   if (platformRelease(env) !== target) return { status: "blocked" };
-  const mode = await fixtureMode(db, target);
+  // A release gate on its own workspace does not wait for the retained-role
+  // rehearsal. Everything that can touch a retained role still does.
+  const runs = runsOnly(r) && (action === "prepare" || action === "acquire");
+  const mode = await fixtureMode(db, target, runs ? "runs" : "roles");
   if (mode === "blocked") return { status: mode };
-  if (isolated && mode !== "active") return { status: "blocked" };
+  if (isolated && mode !== "active")
+    return {
+      status: suite === "nightly" && action !== "recovery" ? mode : "blocked",
+    };
+  // Never reserve a name or a workspace the isolated Worker would refuse.
+  if (runs && (await env.REDLINE_TASKS?.version().catch(() => null)) !== target)
+    return { status: "blocked" };
   if (action === "recovery") {
     const due =
       mode === "active" &&
@@ -407,16 +418,17 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     if (!r.practice) {
       const completed = await db
         .prepare(
-          "SELECT 1 FROM staging_fixture_coverage WHERE tag=? AND suite=? AND state<>'pending'",
+          "SELECT run_id FROM staging_fixture_coverage WHERE tag=? AND suite=? AND state<>'pending'",
         )
         .bind(target, suite)
-        .first();
-      if (completed) return selectSet(db, r, now, "prepare");
+        .first<{ run_id: string }>();
+      if (completed && !earlierAttempt(r, completed.run_id))
+        return selectSet(db, r, now, "prepare");
     }
     for (const role of suite === "candidate"
       ? (["rl-a"] as const)
       : (["rl-a", "rl-b"] as const)) {
-      const created = await createRunWorkspace(a, role, target);
+      const created = await createRunWorkspace(a, role, target, runs);
       const job = (created.body as { job: { id: string; status: string } }).job;
       if (job.status === "done") continue;
       if (

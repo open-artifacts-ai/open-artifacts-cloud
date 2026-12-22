@@ -82,12 +82,14 @@ async function seed(
     expires?: number;
     actor?: string;
     purpose?: string;
+    hooks?: boolean;
+    run?: string;
   } = {},
 ) {
   const id = installId();
   const signup = jobId();
   const shared = opts.shared ?? slug.startsWith("mt-");
-  const hooks = Number(!shared);
+  const hooks = Number(opts.hooks ?? !shared);
   const topology = shared ? "shared" : "dedicated";
   const actor =
     opts.actor ??
@@ -154,7 +156,7 @@ async function seed(
       created_by: actor,
       provenance: "create",
       purpose: opts.purpose ?? (slug.startsWith("rl-") ? "run" : "interactive"),
-      run_id: slug.startsWith("rl-") ? "123-1" : "123",
+      run_id: opts.run ?? (slug.startsWith("rl-") ? "123-1" : "123"),
       generation: 1,
       lease_id: "admitted-" + signup,
       expires_at: expires,
@@ -258,6 +260,57 @@ describe("staging fixture expiry", () => {
         legacy.id,
       ),
     ).toEqual([{ install_id: legacy.id }]);
+  });
+  it("retires only signed, registered run workspaces while every other duty observes", async () => {
+    const run = { shared: true, hooks: true, actor: REDLINE_ACTOR };
+    // Older due rows of every other family fill more than one page.
+    for (let i = 0; i < 21; i++)
+      await seed("t-old" + i, { expires: NOW - 10 * DAY });
+    await seed("rl-n-dedicated");
+    await seed("rl-n-c-123-1", run);
+    await seed("rl-n-a-123-2", run);
+    await seed("rl-n-b-7-1", { ...run, run: "7-1", expires: NOW + 1 });
+    const { id } = await seed("rl-n-a-123-1", run);
+    await rows(
+      "DELETE FROM platform_state WHERE key<>'platform_verified:1.2.3'",
+    );
+    expect(await fixtureMode(db, "1.2.3", "expiry")).toBe("observe");
+    expect(await tick()).toBe("observe");
+    expect(await jobs()).toMatchObject([{ install_id: id, kind: "delete" }]);
+    expect(env.MANAGE_INSTALL.created).toHaveLength(1);
+    const page = await due();
+    expect(page.length).toBe(20);
+    for (const f of page) {
+      if (f.install_id !== id)
+        expect(await insertFixtureExpiry(env, f, NOW)).toBeNull();
+    }
+    expect(await jobs()).toHaveLength(1);
+  });
+  it.each([
+    ["staging_fixtures", "operator_hold=1"],
+    ["staging_fixtures", "migration_held=1"],
+    ["installs", "owner_email='ordinary@example.test'"],
+    ["installs", "test_hooks=0"],
+    ["signups", "owner_sub='a'"],
+    ["install_lifecycle", "suspended_at=1"],
+  ])("never retires a run workspace after %s SET %s", async (table, set) => {
+    const { id } = await seed("rl-n-a-123-1", {
+      shared: true,
+      hooks: true,
+      actor: REDLINE_ACTOR,
+    });
+    await rows(
+      "DELETE FROM platform_state WHERE key<>'platform_verified:1.2.3'",
+    );
+    const [f] = await due();
+    expect(f.install_id).toBe(id);
+    await rows(
+      `UPDATE ${table} SET ${set} WHERE ${table === "installs" ? "id" : "install_id"}=?`,
+      id,
+    );
+    expect(await insertFixtureExpiry(env, f, NOW)).toBeNull();
+    await tick();
+    expect(await jobs()).toEqual([]);
   });
   it("never enrolls a personal shared workspace by prefix when expiry is enabled", async () => {
     const token = jobId();

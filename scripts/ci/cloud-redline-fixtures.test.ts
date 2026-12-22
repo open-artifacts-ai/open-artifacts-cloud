@@ -1,14 +1,19 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import { exchange } from "./cloud-redline-fixtures.ts";
+import { admit, exchange } from "./cloud-redline-fixtures.ts";
 
 const tag = "v0.519.0";
 it("holds only on job progress outside the gate and makes one admission call", async () => {
   const call = vi
     .fn()
     .mockResolvedValueOnce({ status: "waiting" })
-    .mockResolvedValue({ status: "ready", revision: 1, bindings: {} });
+    .mockResolvedValue({
+      status: "ready",
+      revision: 1,
+      attempt: "123-1",
+      bindings: {},
+    });
   await exchange({ tag, action: "prepare", full: false }, call, () => 1);
   expect(call).toHaveBeenCalledTimes(2);
   expect(call.mock.calls[0][0]).toMatchObject({
@@ -77,6 +82,59 @@ it("ties the versioned consumers to the gate, full suite, paired bus and agent w
   );
   expect(read("tests/redline/smoke/manifest.json")).toContain("rl-a");
   expect(read("tests/redline/src/lanes.ts")).toContain("live/bus.test.ts");
+});
+
+it("a release gate never falls back to the retained installs: observation is refused, the nightly's accepted", async () => {
+  const observe = async () => ({ status: "observe" });
+  for (const action of ["prepare", "acquire"] as const) {
+    await expect(admit({ tag, action, full: false }, observe)).rejects.toThrow(
+      "workspace of this run's own",
+    );
+    await expect(admit({ tag, action, full: true }, observe)).resolves.toEqual({
+      status: "observe",
+    });
+  }
+  // A leased set without a signed attempt is the retained one.
+  await expect(
+    admit({ tag, action: "acquire", full: false }, async () => ({
+      status: "ready",
+      revision: 3,
+      bindings: { "rl-a": {} },
+    })),
+  ).rejects.toThrow("missing leased");
+});
+
+it("a release gate's lease first waits for this attempt's own workspace, at the live revision", async () => {
+  const ready = {
+    status: "ready",
+    revision: 4,
+    attempt: "123-2",
+    bindings: { "rl-a": {} },
+  };
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "waiting" })
+    .mockResolvedValue(ready);
+  await expect(
+    admit({ tag, action: "acquire", full: false, revision: 3 }, call),
+  ).resolves.toEqual(ready);
+  expect(call.mock.calls.map(([b]) => [b.action, b.revision, b.wait])).toEqual([
+    ["prepare", undefined, true],
+    ["prepare", undefined, true],
+    ["acquire", 4, false],
+  ]);
+  // No workspace: nothing is leased.
+  for (const status of ["blocked", "pending", "failed"]) {
+    const no = vi.fn(async () => ({ status }));
+    await expect(
+      admit({ tag, action: "acquire", full: false }, no),
+    ).resolves.toEqual({ status });
+    expect(no).toHaveBeenCalledTimes(1);
+  }
+  // The nightly's lease is one call, on what its preparation published.
+  const nightly = vi.fn(async () => ({ ...ready, attempt: undefined }));
+  await admit({ tag, action: "acquire", full: true, revision: 4 }, nightly);
+  expect(nightly).toHaveBeenCalledTimes(1);
 });
 
 it("accepts revision zero only for an isolated candidate before the first bus set", async () => {

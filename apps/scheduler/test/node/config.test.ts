@@ -35,6 +35,8 @@ describe("wrangler.jsonc", () => {
       // token is a secret (wrangler secret put), never a var.
       expect(e.vars).toEqual({
         OA_ENV: env,
+        // Release gates run on their own workspaces: staging only.
+        ...(env === "staging" ? { REDLINE_SHARED_RUNS: "1" } : {}),
         EMAIL_QUOTA_ZONES: `{{EMAIL_ZONE_TAG_${env.toUpperCase()}}}`,
         EMAIL_DAILY_LIMIT: `{{EMAIL_DAILY_LIMIT_${env.toUpperCase()}}}`,
         AUTH_BROKER_ORIGIN: `https://auth.${HOSTED_DOMAINS[env].app}`,
@@ -77,6 +79,16 @@ describe("wrangler.jsonc", () => {
           service: `oa-${env === "staging" ? "s" : "p"}-shared-app`,
           entrypoint: "SharedTasks",
         },
+        // The red-line fixtures' isolated Worker: staging only.
+        ...(env === "staging"
+          ? [
+              {
+                binding: "REDLINE_TASKS",
+                service: "oa-s-redline-app",
+                entrypoint: "SharedTasks",
+              },
+            ]
+          : []),
         {
           binding: "TENANT_CONFIG",
           service: `oa-${env === "staging" ? "s" : "p"}-provisioner`,

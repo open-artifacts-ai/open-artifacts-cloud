@@ -1592,6 +1592,65 @@ describe("shared maintenance", () => {
     expect(await compensate()).toBe(true);
     expect(cutSessions).toHaveBeenCalledWith(id, true);
   });
+  it("closes a run workspace for its own expiry before rehearsal, and no other fixture", async () => {
+    const id = idOf(92);
+    const signup = "01M7SIGNUP0000000000000092";
+    const { env } = fakes("staging");
+    env.AUTH_BROKER_ORIGIN = "https://auth.open-artifacts-staging.app";
+    const cutSessions = vi.fn();
+    env.REDLINE_TASKS = {
+      version: vi.fn(),
+      purge: vi.fn(),
+      run: vi.fn(),
+      cutSessions,
+    };
+    const rpc = { env } as unknown as RedlineControl;
+    await seed([
+      { id, state: "active" },
+      { id: idOf(94), state: "active" },
+    ]);
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE installs SET topology='shared',test_hooks=1,slug='rl-n-a-123-1',inputs_hash=? WHERE id=?",
+        )
+        .bind(signup, id),
+      db
+        .prepare(`UPDATE installs SET slug='canary',test_hooks=0,app_host='canary.open-artifacts-staging.app',
+          content_host='canary.open-artifacts-staging.page' WHERE id=?`)
+        .bind(idOf(94)),
+      db.prepare(
+        "DELETE FROM platform_state WHERE key LIKE 'staging_fixture%'",
+      ),
+      db
+        .prepare(`INSERT INTO staging_fixtures
+     (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,expiry_started_at,created_at,updated_at)
+     VALUES ('staging',?1,?2,'rl-n-a-123-1','oidc:1444667242','create','run','shared','disposable','123-1',1,'released-'||?2,1,1,1,1)`)
+        .bind(id, signup),
+      db
+        .prepare(`INSERT INTO jobs (id,kind,status,install_id,signup_id,workflow,request_id,actor_kind,actor_key,actor_label,body_hash,args,created_at,updated_at)
+      VALUES ('01M7JOB0000000000000000092','delete','running',?,?,'manage_install','req-92','system','system:staging-fixtures','staging-fixtures','h','{}',0,0)`)
+        .bind(id, signup),
+    ]);
+    const close = () =>
+      RedlineControl.prototype.cutSessions.call(rpc, id, true);
+    await close();
+    expect(cutSessions).toHaveBeenCalledWith(id, true);
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=1 WHERE install_id=?")
+      .bind(id)
+      .run();
+    await expect(close()).rejects.toThrow("Invalid fixture close");
+    await db
+      .prepare("UPDATE staging_fixtures SET operator_hold=0 WHERE install_id=?")
+      .bind(id)
+      .run();
+    await db
+      .prepare("UPDATE installs SET test_hooks=1 WHERE slug='canary'")
+      .run();
+    await expect(close()).rejects.toThrow("Invalid fixture close");
+    expect(cutSessions).toHaveBeenCalledTimes(1);
+  });
   it("isolated teardown requires the signed create of the registered generation", async () => {
     const id = idOf(93);
     const signup = "01M7SIGNUP0000000000000093";

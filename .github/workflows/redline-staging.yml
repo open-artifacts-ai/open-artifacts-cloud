@@ -327,7 +327,7 @@ jobs:
   t19:
     name: t19
     needs: [platform-tags, fixtures]
-    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -629,7 +629,7 @@ jobs:
           if-no-files-found: error
   redline:
     needs: [platform-tags, fixtures]
-    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || needs.fixtures.outputs.status == 'observe')
+    if: inputs.fixture_action == '' && (needs.fixtures.outputs.status == 'ready' || (inputs.t19_full && needs.fixtures.outputs.status == 'observe'))
     runs-on: ubuntu-latest
     environment: redline-staging
     outputs:
@@ -693,6 +693,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
+      # A failed-jobs rerun is a new attempt, but the fixtures job that passed
+      # does not run again: its snapshot names the last attempt's workspace,
+      # which is already being torn down. Lease this attempt its own, with
+      # main's script, before any secret file exists.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: ${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format('"attempt":"{0}-{1}"', github.run_id, github.run_attempt)) }}
+        with:
+          ref: ${{ github.sha }}
+          path: _main
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - id: lease
+        name: Lease a fresh workspace for a rerun
+        if: ${{ !inputs.t19_full && !contains(needs.fixtures.outputs.snapshot, format('"attempt":"{0}-{1}"', github.run_id, github.run_attempt)) }}
+        env:
+          FIXTURE_ACTION: acquire
+          TAG: ${{ inputs.tag }}
+          PRACTICE: ${{ inputs.fixture_practice }}
+        run: node --experimental-strip-types _main/scripts/ci/cloud-redline-fixtures.ts
       # No lifecycle scripts: every step of this job can reach the OIDC
       # request token (id-token: write is job-wide), and an install script
       # could mint as O. pnpm already skips dependency scripts.
@@ -747,7 +766,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           REDLINE_TARGETS_BASE: ${{ vars.REDLINE_TARGETS }}
-          REDLINE_FIXTURES: ${{ needs.fixtures.outputs.snapshot }}
+          REDLINE_FIXTURES: ${{ steps.lease.outputs.snapshot || needs.fixtures.outputs.snapshot }}
           FIXTURE_STATUS: ${{ needs.fixtures.outputs.status }}
           REDLINE_SIDES: ${{ inputs.t19_full && 'ab' || 'a' }}
           # JSON ids only (accountId, platformDbId, signupsQueueId,

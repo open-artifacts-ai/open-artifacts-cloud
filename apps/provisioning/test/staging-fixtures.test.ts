@@ -515,9 +515,9 @@ it("R26 requires the signed attempt even on replay and refuses released runs", a
   expect(e.manageInstall.created).toHaveLength(1);
 });
 
-async function runEnvironment() {
+async function runEnvironment(rehearsed = true) {
   const { a, e } = await seed();
-  await mark(REHEARSED);
+  if (rehearsed) await mark(REHEARSED);
   await insert("staging_fixture_sets", {
     environment: "staging",
     target,
@@ -579,7 +579,12 @@ async function runEnvironment() {
     ...a,
     surface,
     principal,
-    env: { ...a.env, REDLINE_SHARED_RUNS: "1", SHARED_SIGNUPS: { start } },
+    env: {
+      ...a.env,
+      REDLINE_SHARED_RUNS: "1",
+      SHARED_SIGNUPS: { start },
+      REDLINE_TASKS: { version: async () => target },
+    },
   };
   const go = (
     action: string,
@@ -642,6 +647,152 @@ it("creates one isolated attempt without a retained pair, rejects stale finish a
     await db.prepare("SELECT bindings FROM staging_fixture_sets").first(),
   ).toEqual({ bindings: "{}" });
 });
+
+// The held singleton must survive a gate run byte for byte.
+const heldRow = (id: string) =>
+  db
+    .prepare(`SELECT i.version,i.state,i.row_version,l.serving_mode,
+      (SELECT count(*) FROM staging_fixtures WHERE install_id=i.id) AS enrolled,
+      (SELECT count(*) FROM jobs WHERE install_id=i.id) AS jobs
+      FROM installs i JOIN install_lifecycle l ON l.install_id=i.id WHERE i.id=?`)
+    .bind(id)
+    .first();
+
+it("gates a release on its own workspace before any rehearsal, and never reads or writes the held rl-a", async () => {
+  const { go, start } = await runEnvironment(false);
+  await db.prepare("DELETE FROM staging_fixture_sets").run();
+  const held = await seedInstall({
+    slug: "rl-a",
+    testHooks: true,
+    version: "1.41.0",
+  });
+  await host(held.id, "rl-a");
+  const before = await heldRow(held.id);
+  expect(await go("prepare")).toMatchObject({ status: "ready", revision: 0 });
+  const leased = await go("acquire", "1", { revision: 0 });
+  expect(leased).toMatchObject({
+    status: "ready",
+    attempt: "123-1",
+    bindings: { "rl-a": { slug: "rl-n-a-123-1", topology: "shared" } },
+  });
+  expect(leased.bindings?.["rl-a"]?.installId).not.toBe(held.id);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect((await go("finish", "1", { passed: true })).status).toBe("passed");
+  expect(
+    await db
+      .prepare(
+        "SELECT lease_id='released-'||signup_id AS released FROM staging_fixtures",
+      )
+      .first(),
+  ).toEqual({ released: 1 });
+  expect(await heldRow(held.id)).toEqual(before);
+  // The rehearsal marker was neither needed nor written.
+  expect(
+    await db
+      .prepare("SELECT 1 FROM platform_state WHERE key=?")
+      .bind(REHEARSED)
+      .first(),
+  ).toBeNull();
+});
+
+it("keeps every retained role duty in observation until the combined rehearsal", async () => {
+  const { go, start } = await runEnvironment(false);
+  const nightly = { suite: "nightly" };
+  for (const action of ["prepare", "acquire", "cutover"])
+    expect(await go(action, "1", nightly)).toEqual({ status: "observe" });
+  expect(await go("recovery", "1", nightly)).toEqual({ status: "blocked" });
+  // A candidate can lease its run but can never publish the retained set.
+  expect(await go("cutover")).toEqual({ status: "blocked" });
+  expect(await go("recovery")).toEqual({ status: "blocked" });
+  expect(start).not.toHaveBeenCalled();
+  expect(
+    await db.prepare("SELECT 1 FROM staging_fixture_coverage").first(),
+  ).toBeNull();
+});
+
+it("fails closed without a staging database, a verified release or a matching isolated Worker", async () => {
+  const { go, caller, start } = await runEnvironment(false);
+  for (const version of [
+    async () => "1.41.0",
+    async () => {
+      throw new Error("no Worker");
+    },
+    undefined,
+  ]) {
+    for (const action of ["prepare", "acquire"])
+      expect(
+        await fixtureRoute(
+          {
+            ...caller,
+            env: {
+              ...caller.env,
+              REDLINE_TASKS: version ? { version } : undefined,
+            },
+          },
+          { action, target, suite: "candidate" },
+        ),
+      ).toEqual({ status: "blocked" });
+  }
+  await db
+    .prepare("DELETE FROM platform_state WHERE key=?")
+    .bind("platform_verified:" + target)
+    .run();
+  expect(await go("prepare")).toEqual({ status: "blocked" });
+  await mark("platform_verified:" + target);
+  await db
+    .prepare("UPDATE installs SET test_hooks=1 WHERE slug='canary'")
+    .run();
+  expect(await go("prepare")).toEqual({ status: "blocked" });
+  expect(start).not.toHaveBeenCalled();
+  expect(await db.prepare("SELECT 1 FROM signups").first()).toBeNull();
+});
+
+it.each([true, false])(
+  "a rerun leases its own workspace, and only a later attempt of the same run can (rehearsed %s)",
+  async (rehearsed) => {
+    const { go, caller, start } = await runEnvironment(rehearsed);
+    const first = await go("acquire");
+    expect(first.status).toBe("ready");
+    expect((await go("finish", "1", { passed: false })).status).toBe("failed");
+    // The same attempt is spent.
+    expect((await go("acquire")).status).toBe("failed");
+    // Another run of the same tag cannot turn a red verdict green.
+    const other = await fixtureRoute(
+      { ...caller, principal: { ...caller.principal, fixtureRun: "124" } },
+      { action: "acquire", target, suite: "candidate" },
+    );
+    expect(other.status).toBe("failed");
+    expect(start).toHaveBeenCalledTimes(1);
+    const second = await go("acquire", "2");
+    expect(second).toMatchObject({
+      status: "ready",
+      attempt: "123-2",
+      bindings: { "rl-a": { slug: "rl-n-a-123-2" } },
+    });
+    expect(second.bindings?.["rl-a"]?.installId).not.toBe(
+      first.bindings?.["rl-a"]?.installId,
+    );
+    // The older attempt can neither finish nor take the newer verdict back.
+    expect((await go("finish", "1", { passed: true })).status).toBe("blocked");
+    expect((await go("acquire", "1")).status).toBe("running");
+    expect((await go("finish", "2", { passed: true })).status).toBe("passed");
+    expect(
+      await db
+        .prepare("SELECT state,run_id FROM staging_fixture_coverage")
+        .first(),
+    ).toEqual({ state: "passed", run_id: "123-2" });
+    // Both attempts stay on record.
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT run_id FROM staging_fixture_leases WHERE released_at IS NOT NULL ORDER BY run_id",
+          )
+          .all()
+      ).results,
+    ).toEqual([{ run_id: "123-1" }, { run_id: "123-2" }]);
+  },
+);
 
 it("keeps overlapping staging rehearsals on different workspaces and never credits coverage", async () => {
   const { go } = await runEnvironment();

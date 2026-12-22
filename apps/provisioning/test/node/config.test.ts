@@ -111,6 +111,16 @@ describe("wrangler.jsonc", () => {
             service: `${p}provisioner`,
             entrypoint: "SharedSignups",
           },
+          // The red-line fixtures' isolated Worker: staging only.
+          ...(env === "staging"
+            ? [
+                {
+                  binding: "REDLINE_TASKS",
+                  service: "oa-s-redline-app",
+                  entrypoint: "SharedTasks",
+                },
+              ]
+            : []),
           {
             binding: "PROVISIONER",
             service: `${p}provisioner`,
@@ -205,6 +215,11 @@ describe("wrangler.jsonc", () => {
             : "{{SIGNUPS_ENABLED_STAGING}}",
         );
         expect(e.vars.SHARED_NEW_SIGNUPS).toBe("1");
+        // Only release gates use the isolated Worker: staging only, and the
+        // role and interactive switches stay off.
+        expect(
+          Object.entries(e.vars).filter(([k]) => k.startsWith("REDLINE_")),
+        ).toEqual(env === "staging" ? [["REDLINE_SHARED_RUNS", "1"]] : []);
         expect(e.vars.SELF_SERVE_TIER).toBe("trial");
         // The provisioner's placeholder, one deploy value for both (9A.5).
         expect(e.vars.SIGNUP_DAILY_CAP).toBe(
