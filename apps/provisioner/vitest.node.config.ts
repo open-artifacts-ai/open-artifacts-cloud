@@ -1,26 +1,19 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+import { cloudflareShims } from "./test/node/shims/resolve.js";
 
 const ROOT = new URL("../../", import.meta.url);
-const shim = (f: string) =>
-  fileURLToPath(new URL(`test/node/shims/${f}`, import.meta.url));
 
 /**
  * Config and bundle checks that need Node (fs, wrangler), and the Workflow
- * suites on fake-cf (node:sqlite), with cloudflare:* shimmed and
- * @oa/provision from source (the gates mock applies to it).
+ * suites on fake-cf (node:sqlite), with cloudflare:* shimmed for the
+ * provisioner's own code only (shims/resolve.ts) and @oa/provision from
+ * source (the gates mock applies to it).
  */
 export default defineConfig({
+  plugins: [cloudflareShims()],
   resolve: {
     alias: [
-      {
-        find: /^cloudflare:workers$/,
-        replacement: shim("cloudflare-workers.ts"),
-      },
-      {
-        find: /^cloudflare:workflows$/,
-        replacement: shim("cloudflare-workflows.ts"),
-      },
       {
         find: /^@oa\/provision$/,
         replacement: fileURLToPath(
