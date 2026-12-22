@@ -13,14 +13,22 @@ export const reviewedAdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
-// #1021. This rebuild preserves existing accounts, widens the pack CHECK
-// and changes defaults for new rows. Keep fleet restore-point and staging
-// requirements. Only full release CI can verify the exact SQL and header.
+// Only full release CI can verify the exact SQL and header. Keep fleet
+// restore-point and staging requirements for every reviewed non-additive step.
 export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
   new Map([
+    // #1021. Rebuilds ai_credit_packs to preserve existing accounts, widen the
+    // pack CHECK, and change defaults for new rows.
     [
       "0125_offer_v2_ai_credit_packs.sql",
       "d86fe5c5908d6c8bc688a1d925b03e18f844cf4bdbce90dd54b0ca3b2a47d376",
+    ],
+    // Public v0.616.2 (#5634). Drops retired assistant_watch_events and
+    // assistant_watches tables (unreferenced since v0.616.1 / #5622) and
+    // deletes historical assistant_watch rows from ask_effects.
+    [
+      "0129_drop_assistant_watches.sql",
+      "71134a786fe2543dbe08a687efcde77e430c1a929f521de24090d4e7d0ee5696",
     ],
   ]);
 
