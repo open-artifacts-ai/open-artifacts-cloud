@@ -220,6 +220,10 @@ OVERLAY_ONLY=(
   scripts/ci/check-hosted-contract.ts
   scripts/ci/check-hosted-contract.test.ts
   scripts/ci/cloud-contract-verdict.test.ts
+  # Isolated read-only candidate pin validation (Phase 1). Refuse any public path collision.
+  .github/workflows/cloud-candidate-proof.yml
+  scripts/ci/cloud-candidate-proof.ts
+  scripts/ci/cloud-candidate-proof.test.ts
   scripts/ops/deploy-hosted-platform-upload.test.ts
   scripts/ops/deploy-platform-worker-versions.test.ts
   scripts/ops/do-class-check.ts
