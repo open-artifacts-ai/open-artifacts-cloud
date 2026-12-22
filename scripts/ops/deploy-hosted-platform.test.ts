@@ -83,6 +83,12 @@ describe("deploy-hosted-platform.sh", () => {
                 type: "plain_text",
                 text: "1",
               });
+            if (app === "provisioning")
+              bindings.push({
+                name: "REDLINE_SHARED_INTERACTIVE",
+                type: "plain_text",
+                text: "1",
+              });
           }
           for (const name of names) {
             const [worker, entrypoint] = config[name];
@@ -134,6 +140,13 @@ describe("deploy-hosted-platform.sh", () => {
               text: "1",
             });
             refused("a plain_text REDLINE_ var on prod");
+            bindings.pop();
+            bindings.push({
+              name: "REDLINE_SHARED_INTERACTIVE",
+              type: "plain_text",
+              text: "1",
+            });
+            refused("REDLINE_SHARED_INTERACTIVE on prod");
             bindings.pop();
             bindings.push({
               name: "REDLINE_SECRET",

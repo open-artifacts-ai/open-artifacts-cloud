@@ -274,7 +274,10 @@ describe("staging fixture expiry", () => {
     await rows(
       "DELETE FROM platform_state WHERE key<>'platform_verified:1.2.3'",
     );
+    expect(await fixtureMode(db, "1.2.3", "roles")).toBe("observe");
     expect(await fixtureMode(db, "1.2.3", "expiry")).toBe("observe");
+    expect(await fixtureMode(db, "1.2.3", "runs")).toBe("active");
+    expect(await fixtureMode(db, "1.2.3", "interactive")).toBe("active");
     expect(await tick()).toBe("observe");
     expect(await jobs()).toMatchObject([{ install_id: id, kind: "delete" }]);
     expect(env.MANAGE_INSTALL.created).toHaveLength(1);

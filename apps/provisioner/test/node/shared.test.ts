@@ -1541,6 +1541,70 @@ it.each(["owner", "creator", "scheduler"])(
   },
 );
 
+it("purges an active interactive shared fixture cleanly after oa-s-redline-app moves to a newer release without rehearsal", async () => {
+  const { env, w, jobId, installId, fast, edge, request, redline, control, p } =
+    await registeredCreate(null);
+  const { RedlineWakeConfig } = await import("../../src/tenant-config.js");
+  const fixture = new RedlineWakeConfig({} as ExecutionContext, env);
+  // No retained-role rehearsal or automatic expiry markers required.
+  w.db
+    .prepare(
+      "DELETE FROM platform_state WHERE key IN ('staging_fixtures_rehearsed:v1','staging_fixture_expiry_enabled:v1')",
+    )
+    .run();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => w.clock.t);
+  try {
+    await fast(jobId);
+    const host = "t-proof.open-artifacts-staging.app";
+    expect(await env.HOSTS?.get(host)).toBe(`shared:${installId}`);
+    expect((await edge.fetch(request(installId))).status).toBe(200);
+    const wakeBefore = (await (
+      await fixture.fetch(request(installId))
+    ).json()) as { serving: boolean; vars: Record<string, string> };
+    expect(wakeBefore.serving).toBe(true);
+    expect(wakeBefore.vars.REDLINE_VERSION).toBe("0.504.0");
+
+    // Simulate oa-s-redline-app rolling to a newer release while the fixture is active.
+    redline.version.mockResolvedValue("0.505.0");
+    const wakeAfterRoll = (await (
+      await fixture.fetch(request(installId))
+    ).json()) as { serving: boolean; vars: Record<string, string> };
+    // The sealed tenant still pins 0.504.0, so RedlineGateway's version check
+    // (v.REDLINE_VERSION !== VERSION) refuses serving against 0.505.0.
+    expect(wakeAfterRoll.vars.REDLINE_VERSION).toBe("0.504.0");
+    expect(wakeAfterRoll.vars.REDLINE_VERSION).not.toBe(
+      await redline.version(),
+    );
+
+    // Signed delete and purge still succeed cleanly across the version mismatch.
+    const proof =
+      "oidc:1444667242:test-install-delete:" + "A".repeat(43) + ":" + installId;
+    for (const kind of ["delete", "purge"] as const) {
+      const id = seedJob(w, {
+        kind,
+        actor: "oidc",
+        actorKey: proof,
+        installId,
+        signupId: jobId,
+      });
+      await runManage(w.ctx, event(id), stepRunner(w.clock).step);
+      expect(w.job(id)?.status, kind).toBe("done");
+    }
+    expect(redline.cutSessions).toHaveBeenCalledWith(installId, true);
+    expect(redline.purge).toHaveBeenCalledWith(installId);
+    expect(control.cutSessions).not.toHaveBeenCalled();
+    expect(control.purge).not.toHaveBeenCalled();
+    expect(w.status(installId)?.state).toBe("deleted");
+    expect(await env.HOSTS?.get(host)).toBeNull();
+    p.deleted(installId);
+    expect(
+      await workspace(env, installId, "manage").catch(() => null),
+    ).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it.each(["discard", "purge"])(
   "signed cleanup after failed interactive allocation uses %s",
   async (kind) => {

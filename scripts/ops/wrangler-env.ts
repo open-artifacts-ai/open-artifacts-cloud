@@ -403,6 +403,7 @@ export function dedicatedConfig(src: string, env: Env) {
   if (stage.vars) {
     delete stage.vars.SHARED_NEW_SIGNUPS;
     delete stage.vars.REDLINE_SHARED_RUNS;
+    delete stage.vars.REDLINE_SHARED_INTERACTIVE;
   }
   if (stage.services) {
     if (

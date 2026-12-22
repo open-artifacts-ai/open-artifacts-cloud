@@ -54,6 +54,9 @@
         // Each release gate creates its own isolated workspace instead of
         // upgrading the retained rl-a. STAGING ONLY; keep equal to the scheduler's.
         "REDLINE_SHARED_RUNS": "1",
+        // Each signed interactive t-* test-install creates its own isolated
+        // workspace on oa-s-redline-app. STAGING ONLY.
+        "REDLINE_SHARED_INTERACTIVE": "1",
         "ADMIN_SESSION_TTL_HOURS": "168",
         "APP_DOMAIN": "open-artifacts-staging.app",
         "SIGNUPS_ENABLED": "{{SIGNUPS_ENABLED_STAGING}}",

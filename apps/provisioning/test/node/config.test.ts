@@ -215,11 +215,18 @@ describe("wrangler.jsonc", () => {
             : "{{SIGNUPS_ENABLED_STAGING}}",
         );
         expect(e.vars.SHARED_NEW_SIGNUPS).toBe("1");
-        // Only release gates use the isolated Worker: staging only, and the
-        // role and interactive switches stay off.
+        // Release gates and interactive t-* fixtures use the isolated Worker:
+        // staging only, and the retained-role switch stays off.
         expect(
           Object.entries(e.vars).filter(([k]) => k.startsWith("REDLINE_")),
-        ).toEqual(env === "staging" ? [["REDLINE_SHARED_RUNS", "1"]] : []);
+        ).toEqual(
+          env === "staging"
+            ? [
+                ["REDLINE_SHARED_RUNS", "1"],
+                ["REDLINE_SHARED_INTERACTIVE", "1"],
+              ]
+            : [],
+        );
         expect(e.vars.SELF_SERVE_TIER).toBe("trial");
         // The provisioner's placeholder, one deploy value for both (9A.5).
         expect(e.vars.SIGNUP_DAILY_CAP).toBe(
