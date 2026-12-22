@@ -53,6 +53,27 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   ["library.header_v2", { defaultEnabled: true, tier: "internal" }],
 ]);
 
+// #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
+// Exact flag and route matches only; never allows removing other default-off flags or routes.
+const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
+  string,
+  { defaultEnabled: false; tier: "internal" }
+> = new Map([
+  ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
+]);
+
+const AI_WATCH_ROUTE_RULE: Rule = {
+  auth: "org",
+  action: "mcp.connect",
+  interactive: true,
+  runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+};
+const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map([
+  ["GET /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
+  ["POST /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
+  ["POST /api/v1/ai/watches/:id/stop", AI_WATCH_ROUTE_RULE],
+]);
+
 // #1048: Reviewed template binding additions (public #5463; AI_GATEWAY_ID wired by cloud #1045,
 // RL_GITHUB_READ and RL_GITHUB_WEBHOOK bound in shared/redline configs and preserved on WfP).
 const REVIEWED_BINDING_ADDITIONS: ReadonlyMap<
@@ -291,12 +312,25 @@ function compatibleRemoval(
   key: string,
   base: HostedContract,
 ): boolean {
-  if (table !== "runtimeFlags") return false;
-  const expected = REVIEWED_RETIRED_RUNTIME_FLAGS.get(key);
-  return (
-    expected !== undefined &&
-    isDeepStrictEqual(base.runtimeFlags?.[key], expected)
-  );
+  if (table === "runtimeFlags") {
+    const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(key);
+    if (retired !== undefined) {
+      return isDeepStrictEqual(base.runtimeFlags?.[key], retired);
+    }
+    const removed = REVIEWED_REMOVED_RUNTIME_FLAGS.get(key);
+    return (
+      removed !== undefined &&
+      isDeepStrictEqual(base.runtimeFlags?.[key], removed)
+    );
+  }
+  if (table === "routes") {
+    const removedRoute = REVIEWED_REMOVED_ROUTES.get(key);
+    return (
+      removedRoute !== undefined &&
+      isDeepStrictEqual(base.routes[key], removedRoute)
+    );
+  }
+  return false;
 }
 
 function compatibleChange(

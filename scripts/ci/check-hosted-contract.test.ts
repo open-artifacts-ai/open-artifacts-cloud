@@ -801,9 +801,28 @@ describe("semantic compatibility", () => {
           auth: "user",
           runtimeFlags: ["inbox.search_v2"],
         },
+        "GET /api/v1/ai/watches": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
+        "POST /api/v1/ai/watches": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
+        "POST /api/v1/ai/watches/:id/stop": {
+          auth: "org",
+          action: "mcp.connect",
+          interactive: true,
+          runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
+        },
       },
       runtimeFlags: {
         "agents.hosted_ai": { defaultEnabled: false, tier: "internal" },
+        "ai.assistant_watches": { defaultEnabled: false, tier: "internal" },
         "asks.system": { defaultEnabled: false, tier: "internal" },
         "mcp.instance_config": { defaultEnabled: false, tier: "internal" },
         "custom.unreviewed_ga": { defaultEnabled: true, tier: "ga" },
@@ -847,7 +866,15 @@ describe("semantic compatibility", () => {
       interactive: true,
       runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
     };
+    for (const route of [
+      "GET /api/v1/ai/watches",
+      "POST /api/v1/ai/watches",
+      "POST /api/v1/ai/watches/:id/stop",
+    ]) {
+      delete next.routes[route];
+    }
     for (const flag of [
+      "ai.assistant_watches",
       "artifacts.pdf_export",
       "asks.phase2",
       "comments.ask_cards_v2",
@@ -861,7 +888,7 @@ describe("semantic compatibility", () => {
     }
     const ok = report(base, parseHostedContract(JSON.stringify(next)));
     expect(ok.ok, ok.text).toBe(true);
-    expect(ok.text).toContain("16 changes");
+    expect(ok.text).toContain("20 changes");
 
     // Wrong binding type or unreviewed binding still fails closed.
     const badBinding = structuredClone(base);
