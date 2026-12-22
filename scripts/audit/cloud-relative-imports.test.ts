@@ -213,7 +213,7 @@ function listCloudSourceFiles(root: string): string[] {
 }
 
 describe("cloud imports across the public boundary", () => {
-  it("has none, but for one test helper public does not export yet", () => {
+  it("has none", () => {
     const files = listCloudSourceFiles(ROOT);
     expect(files.length).toBeGreaterThan(0);
     const actual = files.flatMap((file) =>
@@ -222,11 +222,7 @@ describe("cloud imports across the public boundary", () => {
         readFileSync(join(ROOT, file), "utf8"),
       ),
     );
-    // provisioning-contract's `exports` hides test/. Once the pinned release
-    // exports "./mock-parity", import that and make this toEqual([]).
-    expect(actual, "Use a public workspace package export instead").toEqual([
-      "apps/provisioning/test/mock-parity.test.ts -> packages/provisioning-contract/test/mock-parity.js",
-    ]);
+    expect(actual, "Use a public workspace package export instead").toEqual([]);
   });
 
   it("sees an import whose path is computed", () => {
