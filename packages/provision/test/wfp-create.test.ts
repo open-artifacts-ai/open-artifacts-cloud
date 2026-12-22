@@ -2689,7 +2689,13 @@ describe("WfpProvisioner.create", () => {
       async (env) => {
         const { t, meta, rl, slot, id } = await created(env, input());
         expect(meta.bindings.map((b) => b.name)).not.toContain("RL_HOOKS");
-        expect(metaWithoutRandom(meta, id)).not.toMatch(/hook/i);
+        const withoutWebhookRl = {
+          ...meta,
+          bindings: meta.bindings.filter(
+            (b) => !(b.name === "RL_GITHUB_WEBHOOK" && b.type === "ratelimit"),
+          ),
+        };
+        expect(metaWithoutRandom(withoutWebhookRl, id)).not.toMatch(/hook/i);
         // The other limiters keep their rlNs + index slots.
         const rest = ((t.ratelimits ?? []) as Rl[]).filter(
           (r) => r.name !== "RL_HOOKS",

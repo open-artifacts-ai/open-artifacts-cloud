@@ -588,10 +588,14 @@ export function verifyCleanProblems(
   for (const b of live.bindings)
     if (refused.includes(b.type))
       other(`binding ${b.name} is a ${b.type} binding`);
-  if (!v.testHooks)
-    for (const n of [...live.secrets, ...live.bindings.map((b) => b.name)])
+  if (!v.testHooks) {
+    for (const n of live.secrets)
       if (HOOK_NAMES.includes(n) || isHookBinding(n))
         other(`${n} is set on a non-test install`);
+    for (const b of live.bindings)
+      if (HOOK_NAMES.includes(b.name) || isHookBinding(b))
+        other(`${b.name} is set on a non-test install`);
+  }
   const plain = (bs: readonly { name: string; type: string }[]) =>
     bs.filter((b) => !b.type.startsWith("secret") && b.name !== "OWNER_EMAIL");
   const key = (b: { name: string; type: string }) => `${b.name} (${b.type})`;
