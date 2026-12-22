@@ -71,7 +71,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
   it("normal release (no new bound DO class) keeps single-step upload unchanged", async () => {
     const s = setup();
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const inst = keep(await p.create(input()));
     const from = s.fake.log.length;
 
@@ -91,7 +91,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
   it("unbound DO class addition keeps single-step upload unchanged", async () => {
     const s = setup();
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const inst = keep(await p.create(input()));
     const from = s.fake.log.length;
 
@@ -110,7 +110,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
     expect(s.row(inst.id).do_migration_tag).toBe(LEDGER_TAG);
   });
 
-  it("default (autoTwoStepDoUpload unset/false) keeps DoStepRequired safety guard intact", async () => {
+  it("explicit opt-out (autoTwoStepDoUpload: false) preserves legacy DoStepRequired safety guard", async () => {
     const { v5, bridge, bound } = streamHubReleases(BASE_TEMPLATE);
     const s = setup({
       specs: {
@@ -120,14 +120,17 @@ describe("Phase 2D: automated two-step DO upload", () => {
       },
     });
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ releaseVersions: async () => ["0.24.0", "0.25.0"] });
+    const p = s.mk({
+      autoTwoStepDoUpload: false,
+      releaseVersions: async () => ["0.24.0", "0.25.0"],
+    });
     const { id } = keep(await p.create(input()));
     const e = await fails(p.upgrade(id, "0.25.0"));
     expect(e).toBeInstanceOf(DoStepRequired);
     expect((e as DoStepRequired).step).toBe("0.24.0");
   });
 
-  it("new bound SQLite DO class (v5 -> v6 StreamHub) executes Step A unbound+migrations then Step B keep_assets+full bindings", async () => {
+  it("default WfpProvisioner executes Step A unbound+migrations then Step B keep_assets+full bindings for new bound SQLite DO class (v5 -> v6 StreamHub)", async () => {
     const { v5, bound } = streamHubReleases(BASE_TEMPLATE);
     const s = setup({
       specs: {
@@ -136,7 +139,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
       },
     });
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const { id } = keep(await p.create(input()));
     expect(s.row(id).do_migration_tag).toBe("v5");
     expect(s.scriptOf(id)?.migratedClasses.has("StreamHub")).toBe(false);
@@ -243,7 +246,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
       },
     });
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const { id } = keep(await p.create(input()));
     expect(s.row(id).do_migration_tag).toBe("v3");
 
@@ -293,7 +296,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
       },
     });
     s.fake.enforceDoClassBeforeBind = true;
-    const p1 = s.mk({ autoTwoStepDoUpload: true });
+    const p1 = s.mk();
     const { id } = keep(await p1.create(input()));
 
     // Fail Step B (skip probe PUT + Step A PUT, fail all 3 cfClient retries on Step B).
@@ -327,13 +330,11 @@ describe("Phase 2D: automated two-step DO upload", () => {
     ]);
 
     // Rollback across the already-migrated Step A tag is refused.
-    await fails(s.mk({ autoTwoStepDoUpload: true }).rollback(id));
+    await fails(s.mk().rollback(id));
 
     // Retry the exact same upgrade: probes v6, skips Step A, sends NO migrations, attaches full bindings!
     const retryFrom = s.fake.log.length;
-    const second = keep(
-      await s.mk({ autoTwoStepDoUpload: true }).upgrade(id, "0.25.0"),
-    );
+    const second = keep(await s.mk().upgrade(id, "0.25.0"));
     expect(second).toMatchObject({ ok: true, rolledBack: false, to: "0.25.0" });
 
     const retryUps = uploads(s.fake, retryFrom);
@@ -368,7 +369,6 @@ describe("Phase 2D: automated two-step DO upload", () => {
     // intercept Step B's PUT by rotating the lease to another attempt of the same job first.
     let scriptPuts = 0;
     const p1 = s.mk({
-      autoTwoStepDoUpload: true,
       leaseHolder: JOB,
       cf: s.cfWith((async (u: RequestInfo | URL, init?: RequestInit) => {
         const req = new Request(u, init);
@@ -406,9 +406,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
     // Workflow retries with the same leaseHolder: resumes upgrading, probes v6, completes Step B!
     const retryFrom = s.fake.log.length;
     const recovered = keep(
-      await s
-        .mk({ autoTwoStepDoUpload: true, leaseHolder: JOB })
-        .upgrade(id, "0.25.0"),
+      await s.mk({ leaseHolder: JOB }).upgrade(id, "0.25.0"),
     );
     expect(recovered).toMatchObject({ ok: true, to: "0.25.0" });
     const retryUps = uploads(s.fake, retryFrom);
@@ -439,7 +437,6 @@ describe("Phase 2D: automated two-step DO upload", () => {
     // Fail the D1 UPDATE that writes do_migration_tag right after Step A lands.
     let failD1TagWrite = true;
     const p1 = s.mk({
-      autoTwoStepDoUpload: true,
       cf: s.cfWith((async (u: RequestInfo | URL, init?: RequestInit) => {
         const req = new Request(u, init);
         if (
@@ -478,7 +475,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
 
     // Retry probes Cloudflare -> sees live v6 (overrides stale D1 v5) -> skips Step A -> binds StreamHub!
     const retryFrom = s.fake.log.length;
-    const p2 = s.mk({ autoTwoStepDoUpload: true });
+    const p2 = s.mk();
     const recovered = keep(await p2.upgrade(id, "0.25.0"));
     expect(recovered).toMatchObject({ ok: true, to: "0.25.0" });
     expect(p2.notes.join("\n")).toMatch(
@@ -506,7 +503,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
       },
     });
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const { id } = keep(await p.create(input()));
     const beforeScriptUploads = s.scriptOf(id)?.uploads ?? 0;
 
@@ -536,9 +533,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
 
     // Subsequent retry succeeds cleanly with full Step A -> Step B.
     const retryFrom = s.fake.log.length;
-    const r = keep(
-      await s.mk({ autoTwoStepDoUpload: true }).upgrade(id, "0.25.0"),
-    );
+    const r = keep(await s.mk().upgrade(id, "0.25.0"));
     expect(r).toMatchObject({ ok: true, to: "0.25.0" });
     expect(uploads(s.fake, retryFrom).map((u) => u.status)).toEqual([200, 200]);
     expect(s.row(id)).toMatchObject({
@@ -551,7 +546,7 @@ describe("Phase 2D: automated two-step DO upload", () => {
   it("refuses an unknown/foreign live DO tag even when autoTwoStepDoUpload is enabled", async () => {
     const s = setup();
     s.fake.enforceDoClassBeforeBind = true;
-    const p = s.mk({ autoTwoStepDoUpload: true });
+    const p = s.mk();
     const inst = keep(await p.create(input()));
 
     // Pre-flight refusal when Platform D1 journal holds a foreign tag.

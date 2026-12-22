@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   compareContracts,
+  isReservedHostedBindingName,
   reviewedAdditiveMigrations,
   reviewedNonAdditiveMigrations,
+  VERIFIED_SHARED_DO_BINDINGS,
 } from "../../packages/provision/contract/policy.ts";
 import {
   bootstrap,
@@ -292,7 +294,34 @@ export function report(
   if (changes.length > 40) lines.push("  Additional changes omitted.");
   if (blocked.some((change) => change.table === "durableObjects"))
     lines.push(
-      "Introduce classes unbound under a fresh migration tag before activating their bindings.",
+      "Add Durable Object classes monotonically under a fresh migration tag; never reuse tags or remove or alter existing classes.",
+    );
+  const blockedDoBindingAdds = blocked.filter(
+    (change) =>
+      change.table === "bindings" &&
+      change.kind === "add" &&
+      next.bindings[change.key]?.type === "durable_object_namespace",
+  );
+  if (
+    blockedDoBindingAdds.some((change) =>
+      isReservedHostedBindingName(change.key),
+    )
+  )
+    lines.push(
+      "Durable Object binding names must not collide with hosted-only, reserved, or production-forbidden names.",
+    );
+  if (
+    blockedDoBindingAdds.some((change) => {
+      const binding = next.bindings[change.key];
+      return (
+        binding?.type === "durable_object_namespace" &&
+        !isReservedHostedBindingName(change.key) &&
+        VERIFIED_SHARED_DO_BINDINGS.get(change.key) !== binding.className
+      );
+    })
+  )
+    lines.push(
+      "New Durable Object bindings require verified shared and redline Worker coverage in cloud before binding in public.",
     );
   if (blocked.some((change) => change.table === "migrations"))
     lines.push(

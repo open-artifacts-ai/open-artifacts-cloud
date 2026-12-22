@@ -261,27 +261,35 @@ describe("upgrade", () => {
     expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
   });
 
-  it("an upgrade whose release adds a DO class and first uses it in the same version is refused", async () => {
+  it("an upgrade whose release adds a DO class and binds it in the same version succeeds by default via automated two-step upload (and legacy autoTwoStepDoUpload: false refuses)", async () => {
     const s = setup();
+    s.fake.enforceDoClassBeforeBind = true;
     const inst = keep(await s.p.create(input()));
+    // Legacy opt-out still refuses pre-flight without writes.
     const w = s.fake.writes().length;
-    const e = await fails(s.p.upgrade(inst.id, "0.26.0"));
+    const e = await fails(
+      s.mk({ autoTwoStepDoUpload: false }).upgrade(inst.id, "0.26.0"),
+    );
     expect(e).toBeInstanceOf(ProvisionRefused);
     expect(e.message).toMatch(/Ledger/);
     expect(e.message).toMatch(/one release before/);
     expect(s.fake.writes().length).toBe(w);
-    // The same class, added unbound one release earlier, is fine.
-    const r = keep(await s.p.upgrade(inst.id, "0.25.0"));
+    // Default WfpProvisioner upgrades directly via automated two-step upload.
+    const r = keep(await s.p.upgrade(inst.id, "0.26.0"));
     expect(r.ok).toBe(true);
-    expect(s.row(inst.id).do_migration_tag).toBe(LEDGER_TAG);
+    expect(s.row(inst.id)).toMatchObject({
+      version: "0.26.0",
+      do_migration_tag: LEDGER_TAG,
+    });
   });
 
-  it("#1343: the DO rule's refusal names the install and the release to step through first", async () => {
+  it("#1343 (legacy opt-out): the DO rule's refusal names the install and the release to step through first", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
     const all = Object.keys(s.rel.st.specs);
     let listed = 0;
     const p = s.mk({
+      autoTwoStepDoUpload: false,
       releaseVersions: async () => {
         listed++;
         return all;
@@ -310,12 +318,15 @@ describe("upgrade", () => {
     });
   });
 
-  it("#1343: with no release to step through, or no listing, the refusal still names the install", async () => {
+  it("#1343 (legacy opt-out): with no release to step through, or no listing, the refusal still names the install", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
     const none = await fails(
       s
-        .mk({ releaseVersions: async () => ["0.24.0", "0.24.2", "0.26.0"] })
+        .mk({
+          autoTwoStepDoUpload: false,
+          releaseVersions: async () => ["0.24.0", "0.24.2", "0.26.0"],
+        })
         .upgrade(inst.id, "0.26.0"),
     );
     expect(none.message).toMatch(
@@ -327,6 +338,7 @@ describe("upgrade", () => {
     const down = await fails(
       s
         .mk({
+          autoTwoStepDoUpload: false,
           releaseVersions: async () => {
             throw new Error("r2 down");
           },
@@ -338,13 +350,15 @@ describe("upgrade", () => {
     expect(down.message).toMatch(new RegExp(`^install ${inst.id}: `));
   });
 
-  it("#1343: of two releases the install could step through, the newer is named", async () => {
+  it("#1343 (legacy opt-out): of two releases the install could step through, the newer is named", async () => {
     // 0.25.5 adds Ledger unbound too, so 0.25.0 and 0.25.5 both qualify.
     const s = setup({ specs: { "0.25.5": V25_TAG } });
     const inst = keep(await s.p.create(input()));
     const all = Object.keys(s.rel.st.specs);
     const e = await fails(
-      s.mk({ releaseVersions: async () => all }).upgrade(inst.id, "0.26.0"),
+      s
+        .mk({ autoTwoStepDoUpload: false, releaseVersions: async () => all })
+        .upgrade(inst.id, "0.26.0"),
     );
     expect((e as DoStepRequired).step).toBe("0.25.5");
     expect(e.message).toMatch(
@@ -352,7 +366,7 @@ describe("upgrade", () => {
     );
   });
 
-  it("#1427: an install on v3 upgrading to the real template is refused before any write", async () => {
+  it("#1427: an install on v3 upgrading to the real template succeeds by default via two-step DO upload (and legacy opt-out still refuses)", async () => {
     const liveV3 = introducedClasses(migrationsThrough(BASE_TEMPLATE, "v3"));
     const bindings = BASE_TEMPLATE.durable_objects.bindings as {
       class_name: string;
@@ -362,17 +376,23 @@ describe("upgrade", () => {
       .filter((cls) => !liveV3.has(cls));
     expect(missing).toEqual(expect.arrayContaining(["BusHub", "DocRoom"]));
     const s = setup();
+    s.fake.enforceDoClassBeforeBind = true;
     const inst = keep(await s.p.create(input()));
     s.db()
       .prepare("UPDATE installs SET do_migration_tag = 'v3' WHERE id = ?")
       .run(inst.id);
     const script = s.scriptOf(inst.id);
-    if (script) script.migrationTag = "v3";
+    if (script) {
+      script.migrationTag = "v3";
+      for (const cls of missing) script.migratedClasses.delete(cls);
+    }
     const w = s.fake.writes().length;
     const from = s.fake.log.length;
-    const e = await fails(s.p.upgrade(inst.id, "0.24.0"));
+    const e = await fails(
+      s.mk({ autoTwoStepDoUpload: false }).upgrade(inst.id, "0.24.0"),
+    );
     expect(e).toBeInstanceOf(ProvisionRefused);
-    // #1343: the DO rule's refusal is do_step_required.
+    // #1343: the legacy DO rule's refusal is do_step_required.
     expect(e.code).toBe("do_step_required");
     const named = e.message.match(
       /adds Durable Object class (.+) and binds it.*upgrade first to a release that adds it unbound/,
@@ -381,9 +401,21 @@ describe("upgrade", () => {
     expect(uploads(s.fake, from)).toHaveLength(0);
     expect(s.fake.writes().length).toBe(w);
     expect(s.row(inst.id)).toMatchObject({ state: "active", lease: null });
+
+    // Default WfpProvisioner upgrades directly from v3 via Step A + Step B.
+    const upFrom = s.fake.log.length;
+    const r = keep(await s.p.upgrade(inst.id, "0.24.0"));
+    expect(r.ok).toBe(true);
+    expect(uploads(s.fake, upFrom).map((u) => u.status)).toEqual([200, 200]);
+    expect(s.row(inst.id)).toMatchObject({
+      state: "active",
+      version: "0.24.0",
+      do_migration_tag: BASE_TAG,
+      lease: null,
+    });
   });
 
-  it("#1315: a v5 install must upgrade through the unbound v6 release before binding StreamHub", async () => {
+  it("#1315: a v5 install upgrades directly to StreamHub via default two-step DO upload (legacy opt-out still requires bridge)", async () => {
     const { v5, bridge, bound } = streamHubReleases(BASE_TEMPLATE);
     const s = setup({
       specs: {
@@ -392,7 +424,10 @@ describe("upgrade", () => {
         "0.25.0": { template: bound },
       },
     });
-    const p = s.mk({ releaseVersions: async () => ["0.24.0", "0.25.0"] });
+    const p = s.mk({
+      autoTwoStepDoUpload: false,
+      releaseVersions: async () => ["0.24.0", "0.25.0"],
+    });
     const { id } = keep(await p.create(input()));
     const before = s.row(id);
     expect(before).toMatchObject({
@@ -2031,6 +2066,7 @@ describe("signed staging fixture hops", () => {
       const s = releases();
       const seen: string[] = [];
       const p = s.mk({
+        autoTwoStepDoUpload: false,
         releaseVersions: async () => versions,
         fixtureSteps: {
           find: async () => [],
@@ -2081,6 +2117,7 @@ describe("signed staging fixture hops", () => {
       const v = "0.372.3";
       const reader = s.opts().release;
       const p = s.mk({
+        autoTwoStepDoUpload: false,
         release: {
           ...reader,
           record: async (version, variant) =>

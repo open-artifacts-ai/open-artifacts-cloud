@@ -1142,77 +1142,77 @@ describe("upgrade and rollback (5.4)", () => {
     },
   );
 
-  it("#1343: an install on DO tag v3, to a release binding BusHub: do_step_required names the step, and the fleet halt shows it", async () => {
-    // The server template binds BusHub (#1425): the target. The step,
-    // 0.24.5, is the same template with BusHub added but unbound. V2 binds
-    // it too, so it is no step.
+  it("Phase 2D: an install on DO tag v3 upgrades directly to a release binding BusHub via automated two-step DO upload", async () => {
     const TARGET = "0.25.0";
-    const STEP = "0.24.5";
     const tpl = parseTemplate(new TextDecoder().decode(FIX.TEMPLATE_BYTES));
-    // The step unbinds BusHub and every class a later migration adds (public
-    // v0.179.0 also binds DocRoom, v5), so it stays "the release just before
-    // BusHub" for any future class.
     const migrations = (tpl.migrations ?? []) as {
       tag: string;
       new_sqlite_classes?: string[];
+      new_classes?: string[];
     }[];
     const busHubAt = migrations.findIndex((m) =>
       m.new_sqlite_classes?.includes("BusHub"),
     );
     expect(busHubAt).toBeGreaterThanOrEqual(0);
     const newer = new Set(
-      migrations.slice(busHubAt).flatMap((m) => m.new_sqlite_classes ?? []),
+      migrations
+        .slice(busHubAt)
+        .flatMap((m) => [
+          ...(m.new_sqlite_classes ?? []),
+          ...(m.new_classes ?? []),
+        ]),
     );
-    const unbound = {
-      ...tpl,
-      durable_objects: {
-        bindings: (tpl.durable_objects?.bindings ?? []).filter(
-          (x: { class_name: string }) => !newer.has(x.class_name),
-        ),
-      },
-    };
+    const lastTag = migrations.at(-1)?.tag;
+    expect(lastTag).toBeTruthy();
     for (const variant of ["release", "redline"] as const) {
       await seedRelease(w.r2, FIX.makeRelease(), TARGET, variant);
-      await seedRelease(
-        w.r2,
-        FIX.makeRelease({ template: unbound }),
-        STEP,
-        variant,
-      );
     }
     const s = await active({ slug: "stepco", version: V1 });
-    // An install from before BusHub: its live tag is v3.
+    // An install from before BusHub: both D1 and live Cloudflare script are on v3,
+    // and enforceDoClassBeforeBind simulates Cloudflare #1315 / 10061.
     w.db
       .prepare("UPDATE installs SET do_migration_tag = 'v3' WHERE id = ?")
       .run(s.installId);
-    const writes = w.fake.writes().length;
-    const r = await manage("upgrade", s.installId, {
-      args: { from: V1, to: TARGET },
-      actor: "system",
-      actorKey: SYSTEM_ACTOR.key,
-      requestId: fleetRequestId(s.installId, TARGET),
-    });
-    expect(r.job).toMatchObject({
-      status: "failed",
-      error_code: "do_step_required",
-      intermediate_version: STEP,
-    });
-    // #461: the step's text first, then the refusal's redacted reason.
-    const msg = String(r.job?.error_message ?? "");
-    expect(
-      msg.startsWith(
-        `Upgrade this install to ${STEP} first: the target adds Durable Object classes it can't jump to. Reason: `,
-      ),
-    ).toBe(true);
-    expect(msg).toContain("BusHub");
-    // The install id is a request value: redacted.
-    expect(msg).not.toContain(s.installId);
-    expect(msg).toContain("Reason: install [value]");
-    expect(msg.length).toBeLessThanOrEqual(ERROR_MESSAGE_MAX);
-    expect(w.fake.writes().length).toBe(writes);
-    expect(w.install(s.installId)).toMatchObject({ version: V1, lease: null });
-    // The fleet reads what was stored: the install from the row, the step
-    // from the stored text.
+    const sc = w.fake.script(NAMESPACES[ENV], `oa-s-${s.installId}`);
+    expect(sc).toBeTruthy();
+    if (sc) {
+      sc.migrationTag = "v3";
+      for (const cls of newer) sc.migratedClasses.delete(cls);
+    }
+    w.fake.enforceDoClassBeforeBind = true;
+    let r: Awaited<ReturnType<typeof manage>>;
+    try {
+      r = await manage("upgrade", s.installId, {
+        args: { from: V1, to: TARGET },
+        actor: "system",
+        actorKey: SYSTEM_ACTOR.key,
+        requestId: fleetRequestId(s.installId, TARGET),
+      });
+      expect(r.job).toMatchObject({
+        status: "done",
+        error_code: null,
+      });
+      expect(w.install(s.installId)).toMatchObject({
+        state: "active",
+        version: TARGET,
+        do_migration_tag: lastTag,
+        lease: null,
+      });
+      const afterSc = w.fake.script(NAMESPACES[ENV], `oa-s-${s.installId}`);
+      expect(afterSc?.migrationTag).toBe(lastTag);
+      expect(afterSc?.migratedClasses.has("BusHub")).toBe(true);
+    } finally {
+      w.fake.enforceDoClassBeforeBind = false;
+    }
+    // Historical do_step_required rows in jobs still surface cleanly in fleetConditions.
+    w.db
+      .prepare(
+        "UPDATE jobs SET status = 'failed', error_code = 'do_step_required', error_message = ?2 WHERE id = ?1",
+      )
+      .run(
+        r.id,
+        "Upgrade this install to 0.24.5 first: the target adds Durable Object classes it can't jump to.",
+      );
     const c = await fleetConditions(
       {
         PLATFORM_DB: w.env.PLATFORM_DB,
@@ -1229,7 +1229,7 @@ describe("upgrade and rollback (5.4)", () => {
         code: "do_step_required",
         version: TARGET,
         message: expect.stringContaining(
-          `Upgrade this install to ${STEP} first`,
+          "Upgrade this install to 0.24.5 first",
         ),
       }),
     );

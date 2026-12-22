@@ -708,7 +708,7 @@ describe("semantic compatibility", () => {
     expect(exported.ok, exported.text).toBe(true);
   });
 
-  it("allows historical routes with an unbound v7 AssistantAgent only", () => {
+  it("allows historical routes with a monotonic v7 AssistantAgent both unbound and bound in the same release (Phase 2D)", () => {
     const next = fresh();
     Object.assign(next.routes, historicalRoutes);
     next.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
@@ -718,12 +718,14 @@ describe("semantic compatibility", () => {
       className: "AssistantAgent",
     };
     const bound = report(bootstrap, next);
-    expect(bound.ok).toBe(false);
-    expect(bound.text).toContain("review add bindings ASSISTANT_AGENT");
-    expect(bound.text).toContain("review add durableObjects AssistantAgent");
+    expect(bound.ok, bound.text).toBe(true);
+    expect(bound.text).toContain("compatible add bindings ASSISTANT_AGENT");
+    expect(bound.text).toContain(
+      "compatible add durableObjects AssistantAgent",
+    );
   });
 
-  it("accepts only the reviewed AssistantAgent binding after its unbound v7 SQLite introduction", () => {
+  it("auto-approves monotonic DO bindings (same-release or after unbound intro) while blocking duplicates, mutations, tag reuse, and non-DO bindings", () => {
     const base = fresh();
     base.durableObjects.AssistantAgent = { tag: "v7", storage: "sqlite" };
     const next = structuredClone(base);
@@ -731,27 +733,49 @@ describe("semantic compatibility", () => {
       type: "durable_object_namespace",
       className: "AssistantAgent",
     };
+    // Activating an unbound DO class from base is compatible.
     expect(report(base, next).ok).toBe(true);
+    // Removing a DO binding is strictly blocked.
     expect(report(next, base).ok).toBe(false);
+    // Adding a new DO class AND binding it in the same release (bootstrap -> next) is compatible.
+    expect(report(bootstrap, next).ok).toBe(true);
     const review = (before: HostedContract, after: HostedContract) =>
       expect(report(before, after).text).toContain(
         "review add bindings ASSISTANT_AGENT",
       );
-    review(bootstrap, next);
+    // Adding a second/alias binding to an already-bound class (BusHub) is blocked.
     const wrong = structuredClone(next);
     wrong.bindings.ASSISTANT_AGENT = {
       type: "durable_object_namespace",
       className: "BusHub",
     };
     review(base, wrong);
+    // Adding an unreviewed non-DO binding is blocked.
     wrong.bindings.ASSISTANT_AGENT = { type: "service" };
     review(base, wrong);
+    // Adding two bindings for the same new class in one release is blocked.
+    const doubleBind = structuredClone(next);
+    doubleBind.bindings.OTHER_AGENT = next.bindings.ASSISTANT_AGENT;
+    expect(report(bootstrap, doubleBind).ok).toBe(false);
+    expect(report(base, doubleBind).ok).toBe(false);
+    // Adding a duplicate binding to a class already bound in base is blocked.
     const alias = structuredClone(base);
     alias.bindings.OTHER_AGENT = next.bindings.ASSISTANT_AGENT;
-    expect(report(base, alias).ok).toBe(false);
     const duplicate = structuredClone(alias);
     duplicate.bindings.ASSISTANT_AGENT = next.bindings.ASSISTANT_AGENT;
     review(alias, duplicate);
+    // Hook-like DO binding names are blocked.
+    const hookDo = fresh();
+    hookDo.durableObjects.HookRunner = { tag: "v7", storage: "sqlite" };
+    hookDo.bindings.MY_HOOK_DO = {
+      type: "durable_object_namespace",
+      className: "HookRunner",
+    };
+    expect(report(bootstrap, hookDo).ok).toBe(false);
+    expect(report(bootstrap, hookDo).text).toContain(
+      "review add bindings MY_HOOK_DO",
+    );
+    // Altering an existing DO class's tag or storage is strictly blocked.
     for (const step of [
       { tag: "v8", storage: "sqlite" },
       { tag: "v7", storage: "kv" },
@@ -762,7 +786,8 @@ describe("semantic compatibility", () => {
       later.durableObjects.AssistantAgent = step;
       review(earlier, next);
       review(base, later);
-      review(earlier, later);
+      // Unchanged monotonic v8/sqlite or v7/kv in both base and next activates cleanly.
+      expect(report(earlier, later).ok).toBe(true);
     }
   });
 
@@ -1044,27 +1069,144 @@ describe("semantic compatibility", () => {
     }
   });
 
-  it("allows the unbound StreamHub bridge and holds activation for review", () => {
+  it("allows adding and binding StreamHub in the same release or across a bridge, while blocking removals", () => {
     const bridge = fresh();
     delete bridge.bindings.STREAM_HUB;
     const before = parseHostedContract(JSON.stringify(bridge));
     delete before.durableObjects.StreamHub;
     expect(report(before, bridge).ok).toBe(true);
-    expect(report(before, bootstrap).ok).toBe(false);
-    expect(report(bridge, bootstrap).text).toContain(
-      "review add bindings STREAM_HUB",
-    );
+    expect(report(before, bootstrap).ok).toBe(true);
+    expect(report(bridge, bootstrap).ok).toBe(true);
+    // Destructive removals remain strictly blocked.
+    expect(report(bootstrap, before).ok).toBe(false);
+    expect(report(bootstrap, bridge).ok).toBe(false);
   });
 
-  it("requires a fresh step for new classes even while unbound", () => {
+  it("requires a fresh monotonic migration tag for new classes (unbound or bound) and blocks reuse, non-monotonic tags, or concurrent deletions", () => {
     const added = fresh();
     added.durableObjects.Next = { tag: "v6", storage: "sqlite" };
     const reused = report(bootstrap, added);
     expect(reused.ok).toBe(false);
     expect(reused.text).toContain("fresh migration tag");
+    // Reusing an existing tag while also binding is blocked on both tables.
+    const reusedBound = structuredClone(added);
+    reusedBound.bindings.NEXT = {
+      type: "durable_object_namespace",
+      className: "Next",
+    };
+    expect(report(bootstrap, reusedBound).ok).toBe(false);
+    expect(report(bootstrap, reusedBound).text).toContain(
+      "review add bindings NEXT",
+    );
+    expect(report(bootstrap, reusedBound).text).toContain(
+      "review add durableObjects Next",
+    );
+    // Non-monotonic or non-canonical tags are strictly blocked.
+    for (const badTag of ["v0", "v07", "v7-kv", "custom"]) {
+      const bad = fresh();
+      bad.durableObjects.Next = { tag: badTag, storage: "sqlite" };
+      bad.bindings.NEXT = {
+        type: "durable_object_namespace",
+        className: "Next",
+      };
+      expect(report(bootstrap, bad).ok, badTag).toBe(false);
+    }
+    const gappedBase = fresh();
+    delete gappedBase.bindings.DIRECTORY_SYNC;
+    delete gappedBase.durableObjects.DirectorySync;
+    const backward = structuredClone(gappedBase);
+    backward.durableObjects.Backfill = { tag: "v3", storage: "sqlite" };
+    backward.bindings.BACKFILL = {
+      type: "durable_object_namespace",
+      className: "Backfill",
+    };
+    expect(report(gappedBase, backward).ok).toBe(false);
+    // Fresh monotonic tag v7 with multiple classes (both sqlite & kv), unbound, passes.
     added.durableObjects.Next.tag = "v7";
     added.durableObjects.Other = { tag: "v7", storage: "kv" };
     expect(report(bootstrap, added).ok).toBe(true);
+    // Unwired DO binding pairs stay review-required (same release AND later activation).
+    const unwiredSameRelease = structuredClone(added);
+    unwiredSameRelease.bindings.NEXT = {
+      type: "durable_object_namespace",
+      className: "Next",
+    };
+    unwiredSameRelease.bindings.OTHER = {
+      type: "durable_object_namespace",
+      className: "Other",
+    };
+    const unwiredSameReport = report(bootstrap, unwiredSameRelease);
+    expect(unwiredSameReport.ok).toBe(false);
+    expect(unwiredSameReport.text).toContain("review add bindings NEXT");
+    expect(unwiredSameReport.text).toContain("review add bindings OTHER");
+    expect(unwiredSameReport.text).toContain(
+      "verified shared and redline Worker coverage",
+    );
+    const unwiredLaterReport = report(added, unwiredSameRelease);
+    expect(unwiredLaterReport.ok).toBe(false);
+    expect(unwiredLaterReport.text).toContain("review add bindings NEXT");
+    // Mismatched class name for a verified binding or unwired binding for a verified class is blocked.
+    const mismatchedClass = fresh();
+    mismatchedClass.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+    mismatchedClass.bindings.ASSISTANT_AGENT = {
+      type: "durable_object_namespace",
+      className: "Future",
+    };
+    expect(report(bootstrap, mismatchedClass).ok).toBe(false);
+    expect(report(bootstrap, mismatchedClass).text).toContain(
+      "review add bindings ASSISTANT_AGENT",
+    );
+    const mismatchedBinding = fresh();
+    mismatchedBinding.durableObjects.AssistantAgent = {
+      tag: "v7",
+      storage: "sqlite",
+    };
+    mismatchedBinding.bindings.FUTURE_NS = {
+      type: "durable_object_namespace",
+      className: "AssistantAgent",
+    };
+    expect(report(bootstrap, mismatchedBinding).ok).toBe(false);
+    expect(report(bootstrap, mismatchedBinding).text).toContain(
+      "review add bindings FUTURE_NS",
+    );
+    // Deleting an existing DO class while adding a new one is strictly blocked.
+    const replaced = structuredClone(added);
+    delete replaced.bindings.STREAM_HUB;
+    delete replaced.durableObjects.StreamHub;
+    expect(report(bootstrap, replaced).ok).toBe(false);
+  });
+
+  it("rejects hosted-only, reserved, and production-forbidden DO binding names", () => {
+    for (const name of [
+      "INSTALL_ID",
+      "SESSION_SECRET",
+      "DOCS_PREVIEW",
+      "HOSTED",
+      "FEATURES",
+      "TEST_DOMAIN",
+      "TEST_HOOKS",
+      "DIRECTORY_TOKEN_KEY",
+      "OPTOUT_HASH_KEY",
+      "QUONFIG_SDK_KEY",
+      "WORKSPACE_DB",
+      "TENANT_CONFIG",
+    ]) {
+      const next = fresh();
+      next.durableObjects.Future = { tag: "v7", storage: "sqlite" };
+      next.bindings[name] = {
+        type: "durable_object_namespace",
+        className: "Future",
+      };
+      const outcome = report(bootstrap, next);
+      expect(outcome.ok, name).toBe(false);
+      expect(outcome.text, name).toContain(`review add bindings ${name}`);
+      expect(outcome.text, name).toContain(
+        "hosted-only, reserved, or production-forbidden names",
+      );
+      expect(outcome.text, name).toContain(
+        "compatible add durableObjects Future",
+      );
+    }
   });
 
   it("caps output and prints only sanitized keys, never values or annotations", () => {
