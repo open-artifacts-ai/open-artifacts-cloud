@@ -25,7 +25,14 @@
 //   node --experimental-strip-types scripts/ci/cloud-candidate-proof.ts select-suites \
 //     --repo-dir <dir> --base <sha> --head <sha> --plan-dir <dir> [--run-all] [--json]
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { compareTags, type Pin, pinPair } from "./pin-bump.ts";
@@ -306,6 +313,9 @@ export function verifyCandidatePin(
 
   let candidateRef = opts.candidateRef?.trim() ?? "";
   let candidateSha = opts.candidateSha?.trim() ?? "";
+  if (candidateSha && !candidateRef) {
+    throw new Error("candidate_sha requires candidate_ref");
+  }
   if (!candidateRef) {
     if (touchedPinFiles.length && opts.allowSkipOnPinChange) {
       return {
@@ -508,42 +518,49 @@ export function prepareDisposablePrivateTree(
   }
   mkdirSync(dirname(opts.outDir), { recursive: true });
 
-  runGitOk(git, [
-    "clone",
-    "--no-checkout",
-    "--quiet",
-    opts.repoDir,
-    opts.outDir,
-  ]);
-  // Disconnect from the source repo so nothing inside the disposable tree can push.
-  runGitOk(git, ["remote", "remove", "origin"], { cwd: opts.outDir });
-  runGitOk(git, ["checkout", "--quiet", "--detach", plan.candidateSha], {
-    cwd: opts.outDir,
-  });
-
-  const patch = runGitOk(
-    git,
-    ["diff", "--binary", "--full-index", plan.mergeBase, plan.headSha],
-    { cwd: opts.repoDir },
-  ).stdoutBuf;
-  if (patch.byteLength > 0) {
-    runGitOk(git, ["apply", "--index", "--whitespace=nowarn"], {
+  try {
+    runGitOk(git, [
+      "clone",
+      "--no-checkout",
+      "--quiet",
+      "--",
+      opts.repoDir,
+      opts.outDir,
+    ]);
+    // Disconnect from the source repo so nothing inside the disposable tree can push.
+    runGitOk(git, ["remote", "remove", "origin"], { cwd: opts.outDir });
+    runGitOk(git, ["checkout", "--quiet", "--detach", plan.candidateSha], {
       cwd: opts.outDir,
-      input: patch,
     });
-  }
 
-  // Re-verify pin files remained byte-identical to the verified candidate commit.
-  for (const file of REQUIRED_PIN_FILES) {
-    const expected = runGitOk(git, ["show", `${plan.candidateSha}:${file}`], {
-      cwd: opts.repoDir,
-    }).stdoutBuf;
-    const actual = readFileSync(join(opts.outDir, file));
-    if (!actual.equals(expected)) {
-      throw new Error(
-        `disposable tree ${file} drifted from verified candidate ${plan.candidateSha}`,
-      );
+    const patch = runGitOk(
+      git,
+      ["diff", "--binary", "--full-index", plan.mergeBase, plan.headSha],
+      { cwd: opts.repoDir },
+    ).stdoutBuf;
+    if (patch.byteLength > 0) {
+      runGitOk(git, ["apply", "--index", "--whitespace=nowarn"], {
+        cwd: opts.outDir,
+        input: patch,
+      });
     }
+
+    // Re-verify every candidate pin file (including pnpm-lock.yaml when changed)
+    // remained byte-identical to the verified candidate commit.
+    for (const file of plan.candidateChangedFiles) {
+      const expected = runGitOk(git, ["show", `${plan.candidateSha}:${file}`], {
+        cwd: opts.repoDir,
+      }).stdoutBuf;
+      const actual = readFileSync(join(opts.outDir, file));
+      if (!actual.equals(expected)) {
+        throw new Error(
+          `disposable tree ${file} drifted from verified candidate ${plan.candidateSha}`,
+        );
+      }
+    }
+  } catch (err) {
+    rmSync(opts.outDir, { recursive: true, force: true });
+    throw err;
   }
   return plan;
 }
@@ -854,7 +871,7 @@ function main(argv: string[]) {
 
 if (
   process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
+  import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 ) {
   try {
     main(process.argv.slice(2));

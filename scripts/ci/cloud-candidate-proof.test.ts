@@ -489,6 +489,102 @@ describe("verifyCandidatePin and prepareDisposablePrivateTree", () => {
         allowSkipOnPinChange: false,
       }),
     ).toThrow(/proposed diff modifies pin file/);
+
+    // Explicit candidateSha without candidateRef must fail closed instead of falling back to auto-discovery.
+    expect(() =>
+      verifyCandidatePin(realGit, {
+        repoDir: dir,
+        baseSha: base,
+        headSha: base,
+        candidateSha: okSha,
+        allowSkipOnPinChange: true,
+      }),
+    ).toThrow(/candidate_sha requires candidate_ref/);
+  });
+
+  it("cleans up disposable outDir on git apply failure and exits non-zero from CLI on invalid input or apply failure", () => {
+    const { dir, base: m0 } = createFixtureRepo(tmp, "apply-fail");
+
+    // PR edits metadata.ts starting from m0.
+    gitOk(dir, "checkout", "-q", "-b", "fix/conflict", m0);
+    writeFileSync(
+      join(dir, "packages/provision/src/metadata.ts"),
+      "export const v = 2;\n",
+    );
+    const prHead = commitAll(dir, "pr edit on metadata.ts");
+
+    // Meanwhile main advances to m1 with a conflicting edit on metadata.ts.
+    gitOk(dir, "checkout", "-q", "main");
+    writeFileSync(
+      join(dir, "packages/provision/src/metadata.ts"),
+      "export const v = 999;\n",
+    );
+    const m1 = commitAll(dir, "conflicting main edit");
+
+    // Candidate pin-land/v0.614.2 descends directly from m1.
+    gitOk(dir, "checkout", "-q", "-b", "pin-land/v0.614.2", m1);
+    writePin(dir, "v0.614.2", SHA_NEW);
+    const candSha = commitAll(dir, "chore(pin): bump PUBLIC_PIN to v0.614.2");
+    gitOk(dir, "update-ref", "refs/remotes/origin/pin-land/v0.614.2", candSha);
+    gitOk(dir, "checkout", "-q", "main");
+
+    const outDir = join(tmp, "disposable-conflict");
+    expect(() =>
+      prepareDisposablePrivateTree(realGit, {
+        repoDir: dir,
+        outDir,
+        baseSha: m1,
+        headSha: prHead,
+        candidateRef: "pin-land/v0.614.2",
+      }),
+    ).toThrow(/git apply/);
+    expect(existsSync(outDir)).toBe(false);
+
+    // CLI exits non-zero on both candidate_sha without candidate_ref and git apply failure.
+    const cli = join(privateRoot, "scripts/ci/cloud-candidate-proof.ts");
+    const badPlan = spawnSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--no-warnings",
+        cli,
+        "plan",
+        "--repo-dir",
+        dir,
+        "--base",
+        m1,
+        "--head",
+        m1,
+        "--candidate-sha",
+        candSha,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(badPlan.status).not.toBe(0);
+    expect(badPlan.stderr).toContain("candidate_sha requires candidate_ref");
+
+    const badPrepare = spawnSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--no-warnings",
+        cli,
+        "prepare",
+        "--repo-dir",
+        dir,
+        "--base",
+        m1,
+        "--head",
+        prHead,
+        "--candidate-ref",
+        "pin-land/v0.614.2",
+        "--out",
+        outDir,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(badPrepare.status).not.toBe(0);
+    expect(existsSync(outDir)).toBe(false);
   });
 });
 
@@ -598,6 +694,10 @@ describe("cloud-candidate-proof.yml workflow invariants", () => {
     expect(job.env?.OA_REQUIRE_REAL_BUILD).toBe("1");
 
     for (const step of job.steps) {
+      expect(
+        step["continue-on-error"],
+        `${step.name ?? step.uses ?? "step"} must not ignore failures`,
+      ).toBeUndefined();
       if (typeof step.uses === "string") {
         expect(step.uses, step.uses).toMatch(/@[a-f0-9]{40}$/);
         if (step.uses.startsWith("actions/checkout@")) {
@@ -611,6 +711,10 @@ describe("cloud-candidate-proof.yml workflow invariants", () => {
         expect(step.run, step.name ?? "run").not.toContain("${{");
       }
     }
+    const teardown = job.steps[job.steps.length - 1];
+    expect(teardown?.if).toBe("${{ always() }}");
+    expect(teardown?.env?.PLAN_DIR).toBe("${{ runner.temp }}/candidate-plan");
+    expect(teardown?.run).toContain('rm -rf candidate "$PLAN_DIR"');
   });
 
   it("compares old pin against candidate tree, runs affected suites, and preserves release checks and prodclean-monitor smoke test", () => {

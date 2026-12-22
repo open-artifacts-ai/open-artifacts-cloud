@@ -279,3 +279,10 @@ jobs:
             exit 1
           fi
           echo "prodclean-monitor smoke passed (exit=$code): $out"
+      - name: Clean up disposable candidate tree and plan
+        if: ${{ always() }}
+        env:
+          PLAN_DIR: ${{ runner.temp }}/candidate-plan
+        run: |
+          set -euo pipefail
+          rm -rf candidate "$PLAN_DIR"
