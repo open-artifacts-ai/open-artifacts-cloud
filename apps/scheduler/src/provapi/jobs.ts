@@ -44,6 +44,17 @@ import {
 /** One Workflow call (create, get, status) past this counts as an rpc_error. */
 export const WORKFLOW_CALL_TIMEOUT_MS = 5_000;
 
+export const INSERT_FIXTURE_EXPIRY = `INSERT INTO jobs
+    (id,kind,workflow,install_id,signup_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at)
+    SELECT ?9,?3,'manage_install',f.install_id,f.signup_id,'system','${FIXTURE_ACTOR}',
+      'staging-fixtures',?10,?11,?12,'queued',?1,?1 FROM ${EXPIRY_FROM}
+    WHERE ${GUARDED_PHASE} AND st.active_job_id IS NULL AND coalesce(i.lease_until,0)<=?1
+      AND ${FAILED("?3")}=?8 AND f.created_by=?13 AND f.slug=?14 AND f.topology=?15
+      AND ${retryAllowed("?3", "?16")}
+      AND (SELECT count(*) FROM jobs pending WHERE pending.actor_key='${FIXTURE_ACTOR}'
+        AND pending.kind IN ('delete','purge','discard') AND pending.status IN ('queued','running'))<${EXPIRY_CONCURRENCY}
+    ON CONFLICT DO NOTHING RETURNING id`;
+
 /** Re-read the exact claim and failure count in the INSERT. A concurrent
  * renewal, hold, job, lease or replacement makes this a no-op. */
 export async function insertFixtureExpiry(
@@ -58,16 +69,7 @@ export async function insertFixtureExpiry(
     f.release !== expiryVersion(env)
   )
     return null;
-  const row = await env.PLATFORM_DB.prepare(`INSERT INTO jobs
-    (id,kind,workflow,install_id,signup_id,actor_kind,actor_key,actor_label,request_id,body_hash,args,status,created_at,updated_at)
-    SELECT ?9,?3,'manage_install',f.install_id,f.signup_id,'system','${FIXTURE_ACTOR}',
-      'staging-fixtures',?10,?11,?12,'queued',?1,?1 FROM ${EXPIRY_FROM}
-    WHERE ${GUARDED_PHASE} AND st.active_job_id IS NULL AND coalesce(i.lease_until,0)<=?1
-      AND ${FAILED("?3")}=?8 AND f.created_by=?13 AND f.slug=?14 AND f.topology=?15
-      AND ${retryAllowed("?3", "?16")}
-      AND (SELECT count(*) FROM jobs pending WHERE pending.actor_key='${FIXTURE_ACTOR}'
-        AND pending.kind IN ('delete','purge','discard') AND pending.status IN ('queued','running'))<${EXPIRY_CONCURRENCY}
-    ON CONFLICT DO NOTHING RETURNING id`)
+  const row = await env.PLATFORM_DB.prepare(INSERT_FIXTURE_EXPIRY)
     .bind(
       ...expiryParams(f, now),
       f.tries,

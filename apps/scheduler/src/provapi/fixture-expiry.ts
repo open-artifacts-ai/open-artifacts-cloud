@@ -192,14 +192,17 @@ const OWNED = `${IDENTITY} AND ${ULID("s.signup_id")}
   AND ${ORIGINS}`;
 // Shared test hooks are only eligible on an already registered red-line
 // attempt. No name match or inferred legacy activity can enroll one.
+// Group the shared registration checks so discovery and renewal can nest
+// this predicate below D1's expression depth limit.
 const SHARED_RUN = `s.topology='shared' AND c.actor_kind='oidc' AND c.actor_key='${REDLINE_ACTOR}'
   AND (i.id IS NULL OR (i.inputs_hash=s.signup_id AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL))
-  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE r.install_id=st.install_id AND r.signup_id=s.signup_id
-    AND r.environment='staging' AND r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL
-    AND r.provenance='create' AND r.purpose='run' AND r.created_by=c.actor_key AND r.slug=st.slug
-    AND r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id)
-    AND r.run_id NOT GLOB '*[^0-9-]*' AND r.run_id GLOB '[1-9]*-[1-9]*'
-    AND r.run_id NOT GLOB '*-*-*' AND length(r.run_id)-instr(r.run_id,'-')<=8)`;
+  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE
+    ((r.install_id=st.install_id AND r.signup_id=s.signup_id AND r.environment='staging')
+    AND (r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL))
+    AND (r.provenance='create' AND r.purpose='run' AND r.created_by=c.actor_key AND r.slug=st.slug)
+    AND (r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id)
+    AND r.run_id NOT GLOB '*[^0-9-]*' AND r.run_id GLOB '[1-9]*-[1-9]*')
+    AND (r.run_id NOT GLOB '*-*-*' AND length(r.run_id)-instr(r.run_id,'-')<=8))`;
 const ADMIN_CREATE = `((c.actor_kind='admin' AND c.actor_key GLOB 'admin:?*@?*.?*')
     OR (c.actor_kind='token' AND c.actor_key='token:'||c.token_id AND ${ULID("c.token_id")}))`;
 const RUN = `substr(c.actor_key,${TEST_INSTALL.length + 1},length(c.actor_key)-${TEST_INSTALL.length + 44})`;
@@ -211,10 +214,11 @@ const TEST_INSTALL_CREATE = `(c.actor_kind='oidc' AND c.actor_key GLOB '${TEST_I
 // failed provision. Never backfill or adopt an unregistered shared test.
 const SHARED_INTERACTIVE = `s.topology='shared' AND ${TEST_INSTALL_CREATE}
   AND (i.id IS NULL OR (i.inputs_hash=s.signup_id AND i.rl_ns<0 AND i.d1_id IS NULL AND i.kv_id IS NULL))
-  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE r.install_id=st.install_id AND r.signup_id=s.signup_id
-    AND r.environment='staging' AND r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL
-    AND r.provenance='create' AND r.purpose='interactive' AND r.created_by=c.actor_key AND r.slug=st.slug
-    AND r.slug GLOB 't-?*' AND r.run_id=${RUN})`;
+  AND EXISTS (SELECT 1 FROM staging_fixtures r WHERE
+    ((r.install_id=st.install_id AND r.signup_id=s.signup_id AND r.environment='staging')
+    AND (r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL))
+    AND (r.provenance='create' AND r.purpose='interactive' AND r.created_by=c.actor_key AND r.slug=st.slug)
+    AND (r.slug GLOB 't-?*' AND r.run_id=${RUN}))`;
 const TEST_BUNDLE = `s.test_hooks=1 AND (s.topology='dedicated' OR (${SHARED_RUN}) OR (${SHARED_INTERACTIVE}))
   AND json_extract(CASE WHEN json_valid(s.vars) THEN s.vars END,'$.TEST_DOMAIN')='${STAGING_TEST_DOMAIN}'`;
 // Shared identity for signed, registered creates. Teardown can also
@@ -508,6 +512,21 @@ export const expiryParams = (f: ExpiryRow, now: number) => [
   f.signup_id,
 ];
 
+export const RENEW_FIXTURE = `UPDATE staging_fixtures AS f SET
+    last_activity_at=?1,updated_at=?1,lease_id=?2,
+    expires_at=max(CASE WHEN f.topology='shared' AND f.purpose='run' THEN f.expires_at ELSE 0 END,
+      ?1+CASE purpose WHEN 'legacy' THEN ${LEGACY_MS} WHEN 'run' THEN ${RUN_MS} ELSE ${DAY} END)
+    WHERE install_id=?3 AND slug=?4 AND role_state='disposable' AND expiry_started_at IS NULL
+    AND lease_id<>'released-'||signup_id AND coalesce(last_activity_at,0)<=?1
+    AND (topology<>'shared' OR purpose<>'interactive' OR
+      (expires_at>?1 AND operator_hold=0 AND migration_held=0))
+    AND ((?5 IS NULL AND purpose IN ('interactive','legacy')) OR
+      (created_by=?5 AND (purpose<>'run' OR run_id=?6)))
+    AND EXISTS (SELECT 1 FROM ${SOURCE} WHERE ${PROVEN}
+      AND (i.id=f.install_id AND i.slug=f.slug AND s.signup_id=f.signup_id AND c.actor_key=f.created_by)
+      AND (i.topology=f.topology AND i.state='active' AND st.state='active' AND st.serving_mode='serving'))
+    AND ${STAGING_DB}`;
+
 // Renew only a proved generation. Authenticated activity may beat a queued
 // job. Once the provisioner claims retirement the compare-and-swap cannot
 // succeed, even if the workflow is replayed or another run reuses the slug.
@@ -519,20 +538,7 @@ export function renewFixture(
   by: { actor: string; run: string | null } | "workspace",
 ) {
   return db
-    .prepare(`UPDATE staging_fixtures AS f SET
-    last_activity_at=?1,updated_at=?1,lease_id=?2,
-    expires_at=max(CASE WHEN f.topology='shared' AND f.purpose='run' THEN f.expires_at ELSE 0 END,
-      ?1+CASE purpose WHEN 'legacy' THEN ${LEGACY_MS} WHEN 'run' THEN ${RUN_MS} ELSE ${DAY} END)
-    WHERE install_id=?3 AND slug=?4 AND role_state='disposable' AND expiry_started_at IS NULL
-    AND lease_id<>'released-'||signup_id AND coalesce(last_activity_at,0)<=?1
-    AND (topology<>'shared' OR purpose<>'interactive' OR
-      (expires_at>?1 AND operator_hold=0 AND migration_held=0))
-    AND ((?5 IS NULL AND purpose IN ('interactive','legacy')) OR
-      (created_by=?5 AND (purpose<>'run' OR run_id=?6)))
-    AND EXISTS (SELECT 1 FROM ${SOURCE} WHERE ${PROVEN}
-      AND i.id=f.install_id AND i.slug=f.slug AND s.signup_id=f.signup_id AND c.actor_key=f.created_by
-      AND i.topology=f.topology AND i.state='active' AND st.state='active' AND st.serving_mode='serving')
-    AND ${STAGING_DB}`)
+    .prepare(RENEW_FIXTURE)
     .bind(
       now,
       crypto.randomUUID(),
