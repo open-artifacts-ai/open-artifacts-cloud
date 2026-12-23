@@ -56,9 +56,9 @@ describe("assertStripeKeyForEnv", () => {
     ).not.toThrow();
     expect(() => assertStripeKeyForEnv("staging", LIVE_KEY)).toThrow(Refused);
     expect(() => assertStripeKeyForEnv("prod", LIVE_KEY)).not.toThrow();
-    expect(() =>
-      assertStripeKeyForEnv("prod", "sk_live_notareal0123"),
-    ).toThrow(Refused);
+    expect(() => assertStripeKeyForEnv("prod", "sk_live_notareal0123")).toThrow(
+      Refused,
+    );
     expect(() => assertStripeKeyForEnv("prod", TEST_KEY)).toThrow(Refused);
   });
 });
