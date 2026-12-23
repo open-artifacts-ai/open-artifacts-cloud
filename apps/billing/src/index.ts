@@ -461,7 +461,7 @@ const ENSURE_ROW_SQL =
 const CUSTOMER_SQL =
   "SELECT stripe_customer_id FROM tiers WHERE install_id = ?1";
 const SUBSCRIPTION_SQL =
-  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status FROM tiers WHERE install_id = ?1";
+  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status, solo_checked_out FROM tiers WHERE install_id = ?1";
 // Only where none is mapped yet: a concurrent winner's id is kept.
 const CLOCK_SQL =
   "SELECT stripe_customer_id, stripe_test_clock_id FROM tiers WHERE install_id = ?1";
@@ -727,15 +727,16 @@ async function checkout(
       tier: string | null;
       solo_trial_ends_at: number | null;
       solo_status: string | null;
+      solo_checked_out: number | null;
     }>();
   // A live Team or Business subscription is changed in the Portal, and so is
   // a suspended one. A live Solo subscription (its own row's, or, during the
   // 30-day Business trial, the one kept in solo_status) refuses a second Solo
-  // (a card is added through Checkout only while it is still the no-card
-  // trial, #1568) but is upgraded through Checkout: the webhook cancels it
-  // once the Team or Business subscription is paid, so there is never a
-  // double bill. A trial or free row whose id is an unfinished first payment
-  // may retry.
+  // (a card is added through Checkout only while it is still an unconverted
+  // no-card trial, #1568 / #1014) but is upgraded through Checkout: the
+  // webhook cancels it once the Team or Business subscription is paid, so
+  // there is never a double bill. A trial or free row whose id is an
+  // unfinished first payment may retry.
   const heldSolo = held?.tier === "solo" || held?.tier === "trial";
   const soloState = held?.tier === "trial" ? held.solo_status : held?.status;
   const soloLive =
@@ -745,6 +746,7 @@ async function checkout(
   const inSoloTrial =
     soloLive &&
     soloState === "active" &&
+    held?.solo_checked_out !== 1 &&
     held?.solo_trial_ends_at != null &&
     held.solo_trial_ends_at > Date.now();
   if (

@@ -1356,9 +1356,58 @@ describe("POST /checkout, Solo in its no-card trial (#1568)", () => {
     }
   });
 
-  it("team Checkout is allowed while the Solo subscription is live, trial or paid or past_due (the upgrade)", async () => {
+  it("a converted Solo trial (solo_checked_out = 1) refuses a second Solo Checkout with 409 and zero Stripe calls, even with trial days remaining", async () => {
+    for (const [label, endsAt, intervals] of [
+      ["10 days left", NOW + 10 * DAY, ["month", "year"] as const],
+      ["1 day left", NOW + DAY, ["month"] as const],
+    ] as const) {
+      for (const interval of intervals) {
+        await db.prepare("DELETE FROM tiers").run();
+        await solo("solo_trial_ends_at = ?1, solo_checked_out = 1", endsAt);
+        const s = fakeStripe();
+        const r = await buy(interval);
+        expect([r.status, await r.json(), label, interval]).toEqual([
+          409,
+          { error: "subscription_exists" },
+          label,
+          interval,
+        ]);
+        expect(s.calls).toEqual([]);
+        s.spy.mockRestore();
+      }
+    }
+  });
+
+  it("controls: unconverted no-card Solo trial (solo_checked_out = null) and lapsed Solo with historical solo_checked_out = 1 are still allowed", async () => {
+    await db.prepare("DELETE FROM tiers").run();
+    await solo(
+      "solo_trial_ends_at = ?1, solo_checked_out = NULL",
+      NOW + 10 * DAY,
+    );
+    let s = fakeStripe();
+    expect((await buy("month")).status).toBe(200);
+    expect(s.calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
+    s.spy.mockRestore();
+
+    await db.prepare("DELETE FROM tiers").run();
+    await solo(
+      "status = 'lapsed', solo_trial_ends_at = ?1, solo_checked_out = 1",
+      NOW - DAY,
+    );
+    s = fakeStripe();
+    expect((await buy("month")).status).toBe(200);
+    expect(s.calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
+    s.spy.mockRestore();
+  });
+
+  it("team Checkout is allowed while the Solo subscription is live, trial or converted trial or paid or past_due (the upgrade)", async () => {
     for (const [why, set, bind] of [
       ["no-card trial", "solo_trial_ends_at = ?1", NOW + 10 * DAY],
+      [
+        "converted trial (solo_checked_out = 1)",
+        "solo_trial_ends_at = ?1, solo_checked_out = 1",
+        NOW + 10 * DAY,
+      ],
       ["paid", "solo_trial_ends_at = ?1", NOW - DAY],
       ["past_due", "status = 'past_due'", 0],
     ] as const) {
@@ -1418,6 +1467,26 @@ describe("POST /checkout on a row in its Business trial over a Solo subscription
       409,
       { error: "subscription_exists" },
     ]);
+    expect((await buy("team")).status).toBe(200);
+    expect(s.calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
+  });
+
+  it("a trial row over a converted Solo trial (solo_checked_out = 1, future solo_trial_ends_at) refuses Solo Checkout with 409 and zero Stripe calls, while still allowing Team", async () => {
+    await trial("active", NOW + 10 * DAY);
+    await db
+      .prepare("UPDATE tiers SET solo_checked_out = 1 WHERE install_id = ?1")
+      .bind(A)
+      .run();
+    const s = fakeStripe();
+    for (const interval of ["month", "year"] as const) {
+      const r = await buy("solo", interval);
+      expect([r.status, await r.json(), interval]).toEqual([
+        409,
+        { error: "subscription_exists" },
+        interval,
+      ]);
+    }
+    expect(s.calls).toEqual([]);
     expect((await buy("team")).status).toBe(200);
     expect(s.calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
   });
