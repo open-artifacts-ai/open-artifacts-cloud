@@ -110,9 +110,26 @@ function fakeStripe() {
     }
     if (c.path === "/v1/checkout/sessions") {
       const id = `cs_test_ai_${seq}`;
+      const packUsd = Number(c.form["metadata[pack_usd]"] ?? "10");
       return Response.json({
         id,
         url: `https://checkout.stripe.com/c/pay/${id}`,
+        ...(c.form["expand[0]"] === "line_items"
+          ? {
+              line_items: {
+                data: [
+                  {
+                    quantity: 1,
+                    price: {
+                      id: c.form["line_items[0][price]"],
+                      unit_amount: packUsd * 100,
+                      currency: "usd",
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
       });
     }
     return Response.json({ error: { message: "unexpected" } }, { status: 404 });

@@ -244,6 +244,9 @@ OVERLAY_ONLY=(
   # Read-only WfP retirement readiness checker and tests (cloud #990).
   scripts/ops/wfp-retire-readiness.ts
   scripts/ops/wfp-retire-readiness.test.ts
+  # Subscription pricing backfill script and tests (cloud #1089).
+  scripts/ops/backfill-subscription-pricing.ts
+  scripts/ops/backfill-subscription-pricing.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

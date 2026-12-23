@@ -8,7 +8,9 @@ import {
   getOnly,
   type Io,
   inspect,
+  parseSoloPriceScenario,
   Refused,
+  SOLO_PRICE_SCENARIOS,
   stripeClient,
 } from "./staging-solo-clock.ts";
 
@@ -18,7 +20,14 @@ const TRIAL_END = 1_800_000_000;
 
 type Call = { method: string; path: string; form: Record<string, string> };
 
-function world(over: { subStatus?: string; clockStatus?: string[] } = {}) {
+function world(
+  over: {
+    subStatus?: string;
+    clockStatus?: string[];
+    unitAmount?: number;
+    interval?: "month" | "year";
+  } = {},
+) {
   const calls: Call[] = [];
   const queries: string[] = [];
   const rows: Record<string, unknown>[] = [
@@ -51,9 +60,9 @@ function world(over: { subStatus?: string; clockStatus?: string[] } = {}) {
             {
               price: {
                 id: "price_solo",
-                unit_amount: 500,
+                unit_amount: over.unitAmount ?? 500,
                 currency: "usd",
-                recurring: { interval: "month" },
+                recurring: { interval: over.interval ?? "month" },
               },
             },
           ],
@@ -61,7 +70,7 @@ function world(over: { subStatus?: string; clockStatus?: string[] } = {}) {
         latest_invoice: {
           id: "in_1",
           status: "paid",
-          amount_paid: 500,
+          amount_paid: over.unitAmount ?? 500,
           currency: "usd",
         },
       });
@@ -198,6 +207,32 @@ describe("advance", () => {
     const w = world({ subStatus: "active" });
     await expect(advance(w.io, w.call, A)).rejects.toThrow(/not trialing/);
     expect(w.calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("supports parameterized price scenarios (legacy $1/mo, current $50/yr, legacy $10/yr) and refuses mismatches", async () => {
+    expect(parseSoloPriceScenario(undefined)).toEqual(
+      SOLO_PRICE_SCENARIOS["current-monthly"],
+    );
+    expect(() => parseSoloPriceScenario("bogus")).toThrow(Refused);
+    for (const [mode, unitAmount, interval] of [
+      ["legacy-monthly", 100, "month"],
+      ["current-yearly", 5_000, "year"],
+      ["legacy-yearly", 1_000, "year"],
+    ] as const) {
+      const w = world({ unitAmount, interval });
+      await advance(w.io, w.call, A, parseSoloPriceScenario(mode));
+      expect(w.io.lines.join("\n"), mode).toContain(`PROOF OK`);
+      expect(w.io.lines.join("\n"), mode).toContain(mode);
+    }
+    const mismatch = world({ unitAmount: 100, interval: "month" });
+    await expect(
+      advance(
+        mismatch.io,
+        mismatch.call,
+        A,
+        SOLO_PRICE_SCENARIOS["current-monthly"],
+      ),
+    ).rejects.toThrow(/proof did not hold/);
   });
 });
 

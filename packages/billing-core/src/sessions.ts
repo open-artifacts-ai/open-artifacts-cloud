@@ -43,6 +43,10 @@ export interface AiTopupCheckoutInput {
   successUrl: string;
   cancelUrl: string;
   idempotencyKey: string;
+  /** Optional expected unit amount in minor units; when set, expands line_items and fails closed on mismatch. */
+  expectedAmountCents?: number;
+  /** Optional expected lowercase ISO currency (defaults to "usd" when expectedAmountCents is set). */
+  expectedCurrency?: string;
 }
 
 export interface CheckoutInput {
@@ -66,6 +70,10 @@ export interface CheckoutInput {
    * needs it at least 48 hours ahead: the caller checks.
    */
   trialEnd?: number;
+  /** Optional expected unit amount in minor units; when set, expands line_items and fails closed on mismatch. */
+  expectedAmountCents?: number;
+  /** Optional expected lowercase ISO currency (defaults to "usd" when expectedAmountCents is set). */
+  expectedCurrency?: string;
 }
 
 export interface PortalInput {
@@ -202,16 +210,54 @@ const post = (
   idempotencyKey: string,
 ) => send(cfg, "POST", path, form, idempotencyKey);
 
+/** Verifies expanded Checkout line_items match expected price, amount, currency, and quantity (fail closed). */
+function verifyCheckoutLineItems(
+  out: Record<string, unknown> | null,
+  status: number,
+  expected: {
+    priceId: string;
+    unitAmountCents: number;
+    currency: string;
+    quantity: number;
+  },
+): void {
+  const lineItems = out?.line_items as { data?: unknown } | undefined;
+  const data = Array.isArray(lineItems?.data) ? lineItems.data : null;
+  if (data?.length !== 1) throw new StripeApiError(status, "bad_answer");
+  const item = data[0] as {
+    quantity?: unknown;
+    price?: { id?: unknown; unit_amount?: unknown; currency?: unknown };
+  } | null;
+  const price = item?.price;
+  if (
+    !item ||
+    !price ||
+    price.id !== expected.priceId ||
+    price.unit_amount !== expected.unitAmountCents ||
+    typeof price.currency !== "string" ||
+    price.currency.toLowerCase() !== expected.currency ||
+    item.quantity !== expected.quantity
+  )
+    throw new StripeApiError(status, "bad_answer");
+}
+
 /** A session answer: its id and a Stripe-hosted URL, else bad_answer. */
 async function session(
   answer: Promise<{ status: number; out: Record<string, unknown> | null }>,
   urlHost: RegExp,
+  expectedLineItem?: {
+    priceId: string;
+    unitAmountCents: number;
+    currency: string;
+    quantity: number;
+  },
 ): Promise<StripeSession> {
   const { status, out } = await answer;
   const id = out?.id;
   const url = out?.url;
   if (typeof id !== "string" || typeof url !== "string" || !urlHost.test(url))
     throw new StripeApiError(status, "bad_answer");
+  if (expectedLineItem) verifyCheckoutLineItems(out, status, expectedLineItem);
   return { id, url };
 }
 
@@ -234,6 +280,18 @@ export function createCheckoutSession(
     input.tier !== "business"
   )
     throw new StripeConfigError("tier");
+  if (
+    input.expectedAmountCents !== undefined &&
+    !(
+      Number.isSafeInteger(input.expectedAmountCents) &&
+      input.expectedAmountCents >= 0
+    )
+  )
+    throw new StripeConfigError("expectedAmountCents");
+  const expectedCurrency = (input.expectedCurrency ?? "usd").toLowerCase();
+  if (!/^[a-z]{3}$/.test(expectedCurrency))
+    throw new StripeConfigError("expectedCurrency");
+  const priceId = check(PRICE, "priceId", input.priceId);
   return session(
     post(
       cfg,
@@ -241,7 +299,7 @@ export function createCheckoutSession(
       {
         mode: "subscription",
         customer: check(CUSTOMER, "customerId", input.customerId),
-        "line_items[0][price]": check(PRICE, "priceId", input.priceId),
+        "line_items[0][price]": priceId,
         "line_items[0][quantity]": String(quantity),
         success_url: https("successUrl", input.successUrl),
         cancel_url: https("cancelUrl", input.cancelUrl),
@@ -250,10 +308,21 @@ export function createCheckoutSession(
         ...(input.trialEnd === undefined
           ? {}
           : { "subscription_data[trial_end]": String(input.trialEnd) }),
+        ...(input.expectedAmountCents === undefined
+          ? {}
+          : { "expand[0]": "line_items" }),
       },
       input.idempotencyKey,
     ),
     CHECKOUT_URL,
+    input.expectedAmountCents === undefined
+      ? undefined
+      : {
+          priceId,
+          unitAmountCents: input.expectedAmountCents,
+          currency: expectedCurrency,
+          quantity,
+        },
   );
 }
 
@@ -266,6 +335,14 @@ export function createAiTopupCheckoutSession(
   if (!spec) throw new StripeConfigError("packUsd");
   if (input.creditMicroUsd !== spec.creditMicroUsd)
     throw new StripeConfigError("creditMicroUsd");
+  if (
+    input.expectedAmountCents !== undefined &&
+    input.expectedAmountCents !== spec.amountCents
+  )
+    throw new StripeConfigError("expectedAmountCents");
+  const expectedCurrency = (input.expectedCurrency ?? "usd").toLowerCase();
+  if (!/^[a-z]{3}$/.test(expectedCurrency))
+    throw new StripeConfigError("expectedCurrency");
   const installId = check(INSTALL, "installId", input.installId);
   const scopeId = check(SAFE_SCOPE, "scopeId", input.scopeId);
   const userId =
@@ -277,6 +354,7 @@ export function createAiTopupCheckoutSession(
     input.setupFutureUsage !== "off_session"
   )
     throw new StripeConfigError("setupFutureUsage");
+  const priceId = check(PRICE, "priceId", input.priceId);
   return session(
     post(
       cfg,
@@ -284,7 +362,7 @@ export function createAiTopupCheckoutSession(
       {
         mode: "payment",
         customer: check(CUSTOMER, "customerId", input.customerId),
-        "line_items[0][price]": check(PRICE, "priceId", input.priceId),
+        "line_items[0][price]": priceId,
         "line_items[0][quantity]": "1",
         success_url: https("successUrl", input.successUrl),
         cancel_url: https("cancelUrl", input.cancelUrl),
@@ -303,10 +381,21 @@ export function createAiTopupCheckoutSession(
               "payment_intent_data[setup_future_usage]": input.setupFutureUsage,
             }
           : {}),
+        ...(input.expectedAmountCents === undefined
+          ? {}
+          : { "expand[0]": "line_items" }),
       },
       input.idempotencyKey,
     ),
     CHECKOUT_URL,
+    input.expectedAmountCents === undefined
+      ? undefined
+      : {
+          priceId,
+          unitAmountCents: input.expectedAmountCents,
+          currency: expectedCurrency,
+          quantity: 1,
+        },
   );
 }
 

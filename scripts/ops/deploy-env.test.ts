@@ -193,7 +193,21 @@ globalThis.fetch = async (url, init = {}) => {
     if ((init.method ?? "GET") !== "GET") log("WRITE " + init.method + " stripe prices");
     log("stripe GET prices/" + price[1]);
     const test = existsSync(state + "/price-mode") && readFileSync(state + "/price-mode", "utf8") === "test";
-    return json({ livemode: !test });
+    const specs = {
+      price_1TeamAbc: { unit_amount: 1000, interval: "month" },
+      price_1BizXyz: { unit_amount: 2500, interval: "month" },
+      price_1SoloMo: { unit_amount: 500, interval: "month" },
+      price_1SoloYr: { unit_amount: 5000, interval: "year" },
+    };
+    const spec = specs[price[1]] ?? { unit_amount: 0, interval: "month" };
+    return json({
+      livemode: !test,
+      active: true,
+      currency: "usd",
+      unit_amount: spec.unit_amount,
+      type: "recurring",
+      recurring: { interval: spec.interval, interval_count: 1 },
+    });
   }
   log("UNSTUBBED fetch " + u);
   throw new Error("unstubbed fetch");

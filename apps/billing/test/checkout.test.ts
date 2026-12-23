@@ -115,6 +115,28 @@ function fakeStripe(override?: Override) {
       const k = `${c.path} ${c.key}`;
       if (!replay.has(k)) {
         n++;
+        const priceId = c.form["line_items[0][price]"] ?? "";
+        const qty = Number(c.form["line_items[0][quantity]"] ?? "1");
+        const unitAmount =
+          priceId === "price_soloM1"
+            ? 500
+            : priceId === "price_soloY1"
+              ? 5000
+              : priceId === "price_team1"
+                ? 1000
+                : priceId === "price_teamY1"
+                  ? 10000
+                  : priceId === "price_business1"
+                    ? 2500
+                    : priceId === "price_businessY1"
+                      ? 25000
+                      : c.form["metadata[tier]"] === "solo"
+                        ? c.key?.includes("-year")
+                          ? 5000
+                          : 500
+                        : c.key?.includes("-year-")
+                          ? 10000
+                          : 1000;
         replay.set(
           k,
           c.path === "/v1/customers"
@@ -125,6 +147,22 @@ function fakeStripe(override?: Override) {
                 ? {
                     id: `cs_test_${n}`,
                     url: `https://checkout.stripe.com/c/pay/cs_test_${n}`,
+                    ...(c.form["expand[0]"] === "line_items"
+                      ? {
+                          line_items: {
+                            data: [
+                              {
+                                quantity: qty,
+                                price: {
+                                  id: priceId,
+                                  unit_amount: unitAmount,
+                                  currency: "usd",
+                                },
+                              },
+                            ],
+                          },
+                        }
+                      : {}),
                   }
                 : {
                     id: `bps_${n}`,
@@ -287,6 +325,7 @@ describe("POST /checkout", () => {
       cancel_url: `https://${HOST_A}/settings/plan?checkout=cancel`,
       "metadata[tier]": "team",
       "subscription_data[metadata][tier]": "team",
+      "expand[0]": "line_items",
     });
     for (const c of s.calls) expect(c.auth).toBe(`Bearer ${SECRET}`);
     expect(await rowOf(A)).toMatchObject({

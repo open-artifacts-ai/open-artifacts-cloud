@@ -45,9 +45,14 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
+  AI_TOPUP_PACK_SPECS,
   type AiTopupAnyPackUsd,
   aiTopupPackSpec,
+  type BillingInterval,
+  CHECKOUT_QUOTE_TTL_MS,
   type CheckoutTier,
+  catalogPlanPriceCents,
+  checkoutQuoteAction,
   clearCustomerCredit,
   createAiTopupCheckoutSession,
   createCheckoutSession,
@@ -64,7 +69,13 @@ import {
   findOverageInvoice,
   findOverageItem,
   handleStripeWebhook,
+  issueAiTopupQuote,
+  issueCheckoutQuote,
+  MAX_CHECKOUT_QUOTE_LENGTH,
+  OFFER_CATALOG_REVISION,
+  type PricingBasis,
   pruneStripeEvents,
+  type QuoteBasis,
   retrieveCustomerEmail,
   retrieveCustomerPaymentMethod,
   retrieveInvoiceStatus,
@@ -72,8 +83,10 @@ import {
   type SetTierError,
   type SetTierResult,
   type SetTierTier,
+  SOLO_MONTHLY_CENTS,
   SOLO_START_RETRYABLE,
   SOLO_TRIAL_DAYS,
+  SOLO_YEARLY_CENTS,
   type SoloStartError,
   type SoloStartInstall,
   type SoloStartResult,
@@ -86,9 +99,14 @@ import {
   setCustomerEmail,
   setSeatQuantity,
   setSubscriptionQuantity,
+  sourceSubHash,
+  TEAM_MONTHLY_CENTS,
+  TEAM_YEARLY_CENTS,
   TIERS_OF_MAX,
   type TierOfView,
   type TiersOfResult,
+  verifyAiTopupQuote,
+  verifyCheckoutQuote,
 } from "@oa/billing-core";
 import {
   ASSERTION_SKEW_MS,
@@ -182,15 +200,38 @@ interface TierRow {
   trial_ends_at: number | null;
   grace_until: number | null;
   solo_trial_ends_at: number | null;
+  solo_status: string | null;
   /** 1 when tiers.stripe_customer_id is set, else 0 (see COLS). */
   has_customer: number;
+  /** 1 when tiers.stripe_subscription_id is set, else 0 (never exposed). */
+  has_subscription: number;
+  /** Internal subscription id used ONLY for hashed quote binding (NEVER serialized). */
+  stripe_subscription_id: string | null;
   /** tiers.solo_checked_out: 1 once a Checkout put a card on file, else null. */
   solo_checked_out: number | null;
+  /** tiers.has_payment_method: 1 when card committed via Checkout or Portal. */
+  has_payment_method: number | null;
   /** tiers.cancels_at: when a scheduled cancel takes effect (ms), else null. */
   cancels_at: number | null;
   /** tiers.renews_at (ms) and billing_interval ('month' | 'year'). */
   renews_at: number | null;
   billing_interval: string | null;
+  /** Verified subscription pricing snapshot columns (0014_subscription_pricing.sql). */
+  unit_amount_cents: number | null;
+  currency: string | null;
+  price_interval: string | null;
+  interval_count: number | null;
+  price_quantity: number | null;
+  pricing_basis: string | null;
+  price_observed_at: number | null;
+  pricing_legacy: number | null;
+  transition_ends_at: number | null;
+  current_period_end: number | null;
+  next_price_amount_cents: number | null;
+  next_price_currency: string | null;
+  next_price_interval: string | null;
+  next_price_interval_count: number | null;
+  next_price_effective_at: number | null;
   version: number;
 }
 
@@ -228,6 +269,379 @@ async function overageDueOf(
   };
 }
 
+/** Signing secret for bound Checkout quotes (domain-separated inside billing-core). */
+const quoteSecret = (env: Env): string =>
+  env.STRIPE_WEBHOOK_SECRET || env.STRIPE_SECRET_KEY || "";
+
+export interface SubscriptionPriceView {
+  amountCents: number | null;
+  currency: string;
+  interval: BillingInterval;
+  intervalCount: number;
+  basis: PricingBasis;
+  quantity: number;
+  legacy: boolean;
+  transitionEndsAt: number | null;
+  currentPeriodEnd: number | null;
+  nextPrice: {
+    amountCents: number;
+    currency: string;
+    interval: BillingInterval;
+    intervalCount: number;
+    effectiveAt: number;
+  } | null;
+  observedAt: number;
+}
+
+export interface OfferQuoteView {
+  amountCents: number;
+  currency: "usd";
+  interval: BillingInterval;
+  intervalCount: 1;
+  basis: QuoteBasis;
+  firstChargeAt: number | null;
+  quote?: string;
+}
+
+export interface AiPackOfferView {
+  packUsd: 10 | 24;
+  amountCents: number;
+  currency: "usd";
+  credits: number;
+  creditMicroUsd: number;
+  quote?: string;
+}
+
+export interface OffersCatalogView {
+  revision: typeof OFFER_CATALOG_REVISION;
+  expiresAt: number;
+  solo?: {
+    month?: OfferQuoteView;
+    year?: OfferQuoteView;
+  };
+  team?: {
+    month: OfferQuoteView;
+    year?: OfferQuoteView;
+  };
+  aiTopups?: {
+    pack10?: AiPackOfferView;
+    pack24?: AiPackOfferView;
+  };
+}
+
+function subscriptionPriceOf(
+  r: TierRow | null,
+  now: number,
+): SubscriptionPriceView | null {
+  if (!r) return null;
+  // Uncommitted no-card Solo trials must never surface an underlying trial
+  // price as a committed rate (Leo's decision current_offer_explicit_confirm).
+  // Paid legacy Solos past their trial keep surfacing their verified rate even
+  // if their customer-level payment method is later removed.
+  const uncommittedNoCardSoloTrial =
+    (r.tier === "solo" || (r.tier === "trial" && r.solo_status === "active")) &&
+    r.solo_trial_ends_at !== null &&
+    r.solo_trial_ends_at > now &&
+    r.solo_checked_out !== 1 &&
+    r.has_payment_method !== 1;
+  if (uncommittedNoCardSoloTrial) return null;
+  const subLive =
+    r.tier === "trial"
+      ? r.solo_status === "active" || r.solo_status === "past_due"
+      : r.status === "active" || r.status === "past_due";
+  if (!subLive) return null;
+  const paidTier =
+    r.tier === "solo" ||
+    r.tier === "team" ||
+    r.tier === "business" ||
+    (r.tier === "trial" &&
+      (r.solo_status === "active" || r.solo_status === "past_due"));
+  if (!paidTier) return null;
+  const basis = r.pricing_basis;
+  if (
+    r.price_observed_at === null ||
+    (basis !== "flat" &&
+      basis !== "per_member" &&
+      basis !== "per_creator" &&
+      basis !== "contract")
+  )
+    return null;
+  if (
+    basis !== "contract" &&
+    (r.unit_amount_cents === null ||
+      !r.currency ||
+      (r.price_interval !== "month" && r.price_interval !== "year"))
+  )
+    return null;
+  const nextPrice =
+    r.next_price_amount_cents !== null &&
+    typeof r.next_price_currency === "string" &&
+    (r.next_price_interval === "month" || r.next_price_interval === "year") &&
+    r.next_price_interval_count !== null &&
+    r.next_price_effective_at !== null
+      ? {
+          amountCents: r.next_price_amount_cents,
+          currency: r.next_price_currency,
+          interval: r.next_price_interval as BillingInterval,
+          intervalCount: r.next_price_interval_count,
+          effectiveAt: r.next_price_effective_at,
+        }
+      : null;
+  return {
+    amountCents: r.unit_amount_cents,
+    currency: r.currency ?? "usd",
+    interval: r.price_interval === "year" ? "year" : "month",
+    intervalCount: r.interval_count ?? 1,
+    basis,
+    quantity: r.price_quantity ?? 1,
+    legacy: r.pricing_legacy === 1,
+    transitionEndsAt: r.pricing_legacy === 1 ? r.transition_ends_at : null,
+    currentPeriodEnd: r.current_period_end,
+    nextPrice,
+    observedAt: r.price_observed_at,
+  };
+}
+
+interface QuoteSourceRow {
+  tier: string | null;
+  status: string | null;
+  stripe_subscription_id: string | null;
+  solo_trial_ends_at: number | null;
+  solo_status: string | null;
+  solo_checked_out: number | null;
+  has_payment_method: number | null;
+  billing_interval: string | null;
+  pricing_legacy: number | null;
+}
+
+/**
+ * Computes the canonical quote-binding source context (action inputs, hashed
+ * subscription identity, source interval, legacy flag, and commitment state)
+ * shared between offer issuance (`buildOffers`) and `POST /checkout`.
+ */
+async function checkoutSourceContext(r: QuoteSourceRow | null, now: number) {
+  const hasSub = Boolean(r?.stripe_subscription_id);
+  const committed =
+    r !== null &&
+    r.status !== "lapsed" &&
+    (r.solo_checked_out === 1 || r.has_payment_method === 1);
+  const heldSolo = r !== null && (r.tier === "solo" || r.tier === "trial");
+  const soloState = r?.tier === "trial" ? r.solo_status : r?.status;
+  const soloLive =
+    hasSub && heldSolo && (soloState === "active" || soloState === "past_due");
+  const inSoloTrial =
+    soloLive &&
+    soloState === "active" &&
+    !committed &&
+    r?.solo_trial_ends_at != null &&
+    r.solo_trial_ends_at > now;
+  const lapsed =
+    r !== null &&
+    (r.status === "lapsed" ||
+      (r.tier === "trial" && r.solo_status === "lapsed"));
+  const srcInt: BillingInterval | null =
+    r?.billing_interval === "month" || r?.billing_interval === "year"
+      ? r.billing_interval
+      : null;
+  const srcLeg: 0 | 1 = r?.pricing_legacy === 1 ? 1 : 0;
+  const srcCom: 0 | 1 = committed ? 1 : 0;
+  const srcSub = await sourceSubHash(r?.stripe_subscription_id);
+  return {
+    hasSub,
+    committed,
+    heldSolo,
+    soloState,
+    soloLive,
+    inSoloTrial,
+    lapsed,
+    srcSub,
+    srcInt,
+    srcLeg,
+    srcCom,
+  };
+}
+
+/**
+ * Builds the offer catalog for GET /tier and POST /trial/start, emitting ONLY
+ * offer slots that POST /checkout (and POST /ai/topup-checkout) will actually
+ * accept for this install right now, each with an expiring bound quote when a
+ * signing secret is configured.
+ */
+async function buildOffers(
+  env: Env,
+  install: string,
+  r: TierRow | null,
+  now: number,
+): Promise<OffersCatalogView> {
+  const expiresAt = now + CHECKOUT_QUOTE_TTL_MS;
+  const secret = quoteSecret(env);
+
+  const src = await checkoutSourceContext(r, now);
+  const { hasSub, soloLive, inSoloTrial, lapsed } = src;
+  const liveTeamOrBiz =
+    hasSub &&
+    (r?.tier === "team" || r?.tier === "business") &&
+    (r.status === "active" || r.status === "past_due");
+  const suspended = hasSub && r?.status === "suspended";
+  const lapsedTeamOrBiz =
+    !liveTeamOrBiz &&
+    !suspended &&
+    (r?.tier === "team" || r?.tier === "business");
+  const soloInterval = src.srcInt;
+
+  const allowSoloMonth =
+    !suspended &&
+    !liveTeamOrBiz &&
+    !lapsedTeamOrBiz &&
+    (!soloLive || inSoloTrial || soloInterval === "year");
+  const allowSoloYear =
+    !suspended &&
+    !liveTeamOrBiz &&
+    !lapsedTeamOrBiz &&
+    (!soloLive || inSoloTrial || soloInterval === "month");
+  const allowTeam = !suspended && !liveTeamOrBiz;
+
+  const soloFirstChargeAt =
+    inSoloTrial &&
+    r?.solo_trial_ends_at != null &&
+    r.solo_trial_ends_at - now >= MIN_TRIAL_END_MS
+      ? r.solo_trial_ends_at
+      : null;
+
+  const makeOffer = async (
+    plan: "solo" | "team",
+    interval: BillingInterval,
+    amountCents: number,
+    basis: QuoteBasis,
+    firstChargeAt: number | null,
+  ): Promise<OfferQuoteView> => {
+    const act = checkoutQuoteAction({ soloLive, inSoloTrial, lapsed }, plan);
+    const quote = await issueCheckoutQuote(
+      {
+        installId: install,
+        plan,
+        interval,
+        amountCents,
+        currency: "usd",
+        basis,
+        act,
+        srcSub: src.srcSub,
+        srcInt: src.srcInt,
+        srcLeg: src.srcLeg,
+        srcCom: src.srcCom,
+        firstChargeAt,
+        expiresAt,
+      },
+      secret,
+    );
+    return {
+      amountCents,
+      currency: "usd",
+      interval,
+      intervalCount: 1,
+      basis,
+      firstChargeAt,
+      ...(quote ? { quote } : {}),
+    };
+  };
+
+  let solo: OffersCatalogView["solo"];
+  if (allowSoloMonth || allowSoloYear) {
+    solo = {};
+    if (allowSoloMonth)
+      solo.month = await makeOffer(
+        "solo",
+        "month",
+        SOLO_MONTHLY_CENTS,
+        "flat",
+        soloFirstChargeAt,
+      );
+    if (allowSoloYear)
+      solo.year = await makeOffer(
+        "solo",
+        "year",
+        SOLO_YEARLY_CENTS,
+        "flat",
+        soloFirstChargeAt,
+      );
+  }
+
+  let team: OffersCatalogView["team"];
+  if (allowTeam) {
+    const teamBasis: QuoteBasis =
+      perMemberFrom(env) !== undefined ? "per_member" : "per_creator";
+    const month = await makeOffer(
+      "team",
+      "month",
+      TEAM_MONTHLY_CENTS,
+      teamBasis,
+      null,
+    );
+    const hasYearlyTeam =
+      typeof env.STRIPE_PRICE_TEAM_YEARLY === "string" &&
+      PRICE_ID.test(env.STRIPE_PRICE_TEAM_YEARLY);
+    team = {
+      month,
+      ...(hasYearlyTeam
+        ? {
+            year: await makeOffer(
+              "team",
+              "year",
+              TEAM_YEARLY_CENTS,
+              teamBasis,
+              null,
+            ),
+          }
+        : {}),
+    };
+  }
+
+  const makeAiPack = async (packUsd: 10 | 24): Promise<AiPackOfferView> => {
+    const spec = AI_TOPUP_PACK_SPECS[packUsd];
+    const quote = await issueAiTopupQuote(
+      {
+        installId: install,
+        packUsd,
+        amountCents: spec.amountCents,
+        currency: "usd",
+        packCredits: spec.packCredits,
+        creditMicroUsd: spec.creditMicroUsd,
+        expiresAt,
+      },
+      secret,
+    );
+    return {
+      packUsd,
+      amountCents: spec.amountCents,
+      currency: "usd",
+      credits: spec.packCredits,
+      creditMicroUsd: spec.creditMicroUsd,
+      ...(quote ? { quote } : {}),
+    };
+  };
+
+  const hasPack10 =
+    typeof env.STRIPE_PRICE_AI_TOPUP_10 === "string" &&
+    PRICE_ID.test(env.STRIPE_PRICE_AI_TOPUP_10);
+  const hasPack24 =
+    typeof env.STRIPE_PRICE_AI_TOPUP_24 === "string" &&
+    PRICE_ID.test(env.STRIPE_PRICE_AI_TOPUP_24);
+  let aiTopups: OffersCatalogView["aiTopups"];
+  if (hasPack10 || hasPack24) {
+    aiTopups = {};
+    if (hasPack10) aiTopups.pack10 = await makeAiPack(10);
+    if (hasPack24) aiTopups.pack24 = await makeAiPack(24);
+  }
+
+  return {
+    revision: OFFER_CATALOG_REVISION,
+    expiresAt,
+    ...(solo ? { solo } : {}),
+    ...(team ? { team } : {}),
+    ...(aiTopups ? { aiTopups } : {}),
+  };
+}
+
 /** What an install sees: no Stripe ids, ever. */
 function view(
   r: TierRow | null,
@@ -244,14 +658,19 @@ function view(
       soloTrialEndsAt: null,
       hasCustomer: false,
       soloCheckedOut: false,
+      hasPaymentMethod: false,
       cancelsAt: null,
       renewsAt: null,
       interval: null,
       yearlyTeamBusiness,
       overageDue: null,
+      subscriptionPrice: null,
       version: 0,
       asOf: now,
     };
+  const hasPaymentMethod =
+    r.status !== "lapsed" &&
+    (r.has_payment_method === 1 || r.solo_checked_out === 1);
   return {
     tier: r.tier,
     status: r.status,
@@ -270,6 +689,8 @@ function view(
     // A Checkout put a card on file (solo_checked_out): a Solo in its free
     // days that has already paid is charged at the trial's end.
     soloCheckedOut: r.solo_checked_out === 1,
+    // True once a card is committed via Checkout OR Stripe Customer Portal.
+    hasPaymentMethod,
     // When a scheduled cancel (Stripe cancel_at_period_end) takes effect, in ms.
     cancelsAt: r.cancels_at,
     // When the next charge is due (ms; null while a cancel is scheduled) and
@@ -283,13 +704,29 @@ function view(
     // A yearly overage invoice whose payment failed and is unpaid (#2246).
     // A notice only: it never moves tier, status or grace.
     overageDue,
+    // Verified committed subscription price snapshot (null for uncommitted trials
+    // or rows without a verified snapshot).
+    subscriptionPrice: subscriptionPriceOf(r, now),
     version: r.version,
     asOf: now,
   };
 }
 
+async function tierView(
+  env: Env,
+  install: string,
+  r: TierRow | null,
+  now: number,
+  overageDue: OverageDue | null = null,
+) {
+  return {
+    ...view(r, now, yearlyOn(env), overageDue),
+    offers: await buildOffers(env, install, r, now),
+  };
+}
+
 const COLS =
-  "tier, status, trial_ends_at, grace_until, solo_trial_ends_at, (stripe_customer_id IS NOT NULL) AS has_customer, solo_checked_out, cancels_at, renews_at, billing_interval, version";
+  "tier, status, trial_ends_at, grace_until, solo_trial_ends_at, solo_status, (stripe_customer_id IS NOT NULL) AS has_customer, (stripe_subscription_id IS NOT NULL) AS has_subscription, stripe_subscription_id, solo_checked_out, has_payment_method, cancels_at, renews_at, billing_interval, unit_amount_cents, currency, price_interval, interval_count, price_quantity, pricing_basis, price_observed_at, pricing_legacy, transition_ends_at, current_period_end, next_price_amount_cents, next_price_currency, next_price_interval, next_price_interval_count, next_price_effective_at, version";
 // The read records last_read_at on the install's own row and writes nothing
 // when there is no row (create writes rows, not this route).
 const READ_SQL = `UPDATE tiers SET last_read_at = ?2 WHERE install_id = ?1 RETURNING ${COLS}`;
@@ -304,7 +741,7 @@ const SELECT_SQL = `SELECT ${COLS} FROM tiers WHERE install_id = ?1`;
 // paid Solo checkout); an id with none is a pending first payment. Solo's own
 // 30-day no-card trial is a Stripe
 // subscription and never sets trial_ends_at, so it doesn't use this up.
-const TRIAL_SQL = `INSERT INTO tiers (install_id, tier, status, trial_ends_at, version, updated_at) VALUES (?1, 'trial', 'active', ?2, 1, ?3) ON CONFLICT (install_id) DO UPDATE SET tier = 'trial', trial_ends_at = ?2, solo_status = CASE WHEN tiers.stripe_subscription_id IS NOT NULL AND tiers.solo_trial_ends_at IS NOT NULL THEN 'active' END, solo_grace_until = NULL, version = tiers.version + 1, updated_at = ?3 WHERE tiers.tier IN ('solo', 'free') AND tiers.status = 'active' AND tiers.trial_ends_at IS NULL RETURNING ${COLS}`;
+const TRIAL_SQL = `INSERT INTO tiers (install_id, tier, status, trial_ends_at, version, updated_at) VALUES (?1, 'trial', 'active', ?2, 1, ?3) ON CONFLICT (install_id) DO UPDATE SET tier = 'trial', trial_ends_at = ?2, solo_status = CASE WHEN tiers.stripe_subscription_id IS NOT NULL AND (tiers.solo_trial_ends_at IS NOT NULL OR tiers.solo_checked_out = 1 OR tiers.has_payment_method = 1) THEN 'active' END, solo_grace_until = NULL, version = tiers.version + 1, updated_at = ?3 WHERE tiers.tier IN ('solo', 'free') AND tiers.status = 'active' AND tiers.trial_ends_at IS NULL RETURNING ${COLS}`;
 // The 30-day Business trial ended (trial_ends_at, set once, stays set so it
 // never restarts): the row is Solo again, active while the Solo subscription
 // it kept (solo_status, recorded by the webhook while the trial ran) is
@@ -420,6 +857,7 @@ const BODY_KEYS: Readonly<Record<string, readonly string[]>> = {
     "creators",
     "members",
     "seats",
+    "quote",
   ],
   "/portal": ["install", "ts"],
   "/trial/start": ["install", "ts"],
@@ -434,6 +872,7 @@ const BODY_KEYS: Readonly<Record<string, readonly string[]>> = {
     "creditMicroUsd",
     "userId",
     "scopeId",
+    "quote",
   ],
   "/ai/auto-reload": [
     "install",
@@ -458,10 +897,10 @@ const PRICE_ID = /^price_[A-Za-z0-9]{1,255}$/;
 // Version 0 is what GET /tier shows for no row, so the view is unchanged.
 const ENSURE_ROW_SQL =
   "INSERT INTO tiers (install_id, tier, status, version, updated_at) VALUES (?1, 'solo', 'active', 0, ?2) ON CONFLICT (install_id) DO NOTHING";
-const CUSTOMER_SQL =
-  "SELECT stripe_customer_id FROM tiers WHERE install_id = ?1";
+const PORTAL_SQL =
+  "SELECT stripe_customer_id, tier, status, stripe_subscription_id, solo_trial_ends_at, solo_status, solo_checked_out, has_payment_method FROM tiers WHERE install_id = ?1";
 const SUBSCRIPTION_SQL =
-  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status, solo_checked_out FROM tiers WHERE install_id = ?1";
+  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status, solo_checked_out, has_payment_method, billing_interval, pricing_legacy FROM tiers WHERE install_id = ?1";
 // Only where none is mapped yet: a concurrent winner's id is kept.
 const CLOCK_SQL =
   "SELECT stripe_customer_id, stripe_test_clock_id FROM tiers WHERE install_id = ?1";
@@ -625,7 +1064,14 @@ async function checkout(
   appHost: string,
   body: Record<string, unknown>,
 ) {
-  const { plan, interval, creators, members, seats } = body;
+  const { plan, interval, creators, members, seats, quote } = body;
+  if (
+    quote !== undefined &&
+    (typeof quote !== "string" ||
+      quote.length === 0 ||
+      quote.length > MAX_CHECKOUT_QUOTE_LENGTH)
+  )
+    return bad("bad_body");
   if (plan !== "solo" && plan !== "team" && plan !== "business")
     return bad("bad_plan");
   // #2404: Business has no self-serve checkout; nothing is created for it.
@@ -718,43 +1164,32 @@ async function checkout(
     return bad("config", 500);
   }
   // A live subscription is changed in the Portal, never by a second
-  // Checkout (a second subscription would be billed alongside the first).
+  // Checkout (a second subscription would be billed alongside the first),
+  // except a quote-verified Solo interval switch (month <-> year; Leo's
+  // decision current_destination_price) or a Solo -> Team upgrade where the
+  // webhook cancels the replaced subscription atomically.
+  const now = Date.now();
   const held = await env.BILLING_DB.prepare(SUBSCRIPTION_SQL)
     .bind(install)
-    .first<{
-      stripe_subscription_id: string | null;
-      status: string;
-      tier: string | null;
-      solo_trial_ends_at: number | null;
-      solo_status: string | null;
-      solo_checked_out: number | null;
-    }>();
-  // A live Team or Business subscription is changed in the Portal, and so is
-  // a suspended one. A live Solo subscription (its own row's, or, during the
-  // 30-day Business trial, the one kept in solo_status) refuses a second Solo
-  // (a card is added through Checkout only while it is still an unconverted
-  // no-card trial, #1568 / #1014) but is upgraded through Checkout: the
-  // webhook cancels it once the Team or Business subscription is paid, so
-  // there is never a double bill. A trial or free row whose id is an
-  // unfinished first payment may retry.
-  const heldSolo = held?.tier === "solo" || held?.tier === "trial";
-  const soloState = held?.tier === "trial" ? held.solo_status : held?.status;
-  const soloLive =
-    Boolean(held?.stripe_subscription_id) &&
-    heldSolo &&
-    (soloState === "active" || soloState === "past_due");
-  const inSoloTrial =
+    .first<QuoteSourceRow>();
+  const resolvedInterval: BillingInterval =
+    plan === "solo" ? (interval as BillingInterval) : yearly ? "year" : "month";
+  const src = await checkoutSourceContext(held, now);
+  const { soloLive, inSoloTrial, lapsed } = src;
+  const heldInterval = src.srcInt;
+  const canSwitchSoloInterval =
+    plan === "solo" &&
     soloLive &&
-    soloState === "active" &&
-    held?.solo_checked_out !== 1 &&
-    held?.solo_trial_ends_at != null &&
-    held.solo_trial_ends_at > Date.now();
+    !inSoloTrial &&
+    typeof quote === "string" &&
+    heldInterval !== null &&
+    resolvedInterval !== heldInterval;
   if (
     held?.stripe_subscription_id &&
     (held.status === "suspended" ||
       ((held.tier === "team" || held.tier === "business") &&
         (held.status === "active" || held.status === "past_due")) ||
-      (plan === "solo" && soloLive && !inSoloTrial))
+      (plan === "solo" && soloLive && !inSoloTrial && !canSwitchSoloInterval))
   ) {
     console.log("billing checkout subscription_exists", install);
     return bad("subscription_exists", 409);
@@ -772,26 +1207,11 @@ async function checkout(
     console.log("billing checkout plan_conflict", install);
     return bad("plan_conflict", 409);
   }
-  const cfg = stripeConfig(env);
-  const customerId = await customerFor(
-    env.BILLING_DB,
-    install,
-    cfg,
-    Date.now(),
-    isClockInstall(
-      env,
-      env.STAGING_TEST_CLOCK_INSTALLS,
-      install,
-      (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
-    ),
-  );
-  const base = `https://${appHost}${PLAN_PATH}`;
   // Paying during the no-card Solo trial keeps the free days: the new
   // subscription's trial ends where the old one's does, so no money moves
   // until then and the card is collected. Stripe needs trial_end at least 48
   // hours ahead (checked here with a safety hour for the time it takes to
   // arrive); with less left the Checkout charges now.
-  const now = Date.now();
   const trialEnd =
     plan === "solo" &&
     inSoloTrial &&
@@ -799,6 +1219,55 @@ async function checkout(
     held.solo_trial_ends_at - now >= MIN_TRIAL_END_MS
       ? Math.floor(held.solo_trial_ends_at / 1000)
       : undefined;
+  const expectedAmountCents = catalogPlanPriceCents(plan, resolvedInterval);
+  const expectedBasis: QuoteBasis =
+    plan === "solo" ? "flat" : perMember ? "per_member" : "per_creator";
+  const expectedAct = checkoutQuoteAction(
+    { soloLive, inSoloTrial, lapsed },
+    plan,
+  );
+  // When a bound quote is supplied, ALWAYS verify it (signature, expiry,
+  // catalog price, basis, quoted action, source commitment state, and charge
+  // timing) before any Stripe call.
+  if (quote !== undefined) {
+    const ok = await verifyCheckoutQuote(
+      quote as string,
+      {
+        installId: install,
+        plan,
+        interval: resolvedInterval,
+        amountCents: expectedAmountCents,
+        currency: "usd",
+        basis: expectedBasis,
+        act: expectedAct,
+        srcSub: src.srcSub,
+        srcInt: src.srcInt,
+        srcLeg: src.srcLeg,
+        srcCom: src.srcCom,
+        trialEndSec: trialEnd ?? null,
+      },
+      quoteSecret(env),
+      now,
+    );
+    if (!ok) {
+      console.log("billing checkout quote_mismatch", install);
+      return bad("quote_mismatch", 409);
+    }
+  }
+  const cfg = stripeConfig(env);
+  const customerId = await customerFor(
+    env.BILLING_DB,
+    install,
+    cfg,
+    now,
+    isClockInstall(
+      env,
+      env.STAGING_TEST_CLOCK_INSTALLS,
+      install,
+      (await lookupInstall(env.BROKER_REGISTRY, install, now))?.origin,
+    ),
+  );
+  const base = `https://${appHost}${PLAN_PATH}`;
   // Plan (and Solo's interval) in the key: the same ts with another plan is a
   // new session, never Stripe's 400 for a reused key with other params.
   const idempotencyKey =
@@ -828,6 +1297,8 @@ async function checkout(
         tier,
         ...(quantity === undefined ? {} : { quantity }),
         ...(trialEnd === undefined ? {} : { trialEnd }),
+        expectedAmountCents,
+        expectedCurrency: "usd",
         successUrl: `${base}?checkout=done`,
         cancelUrl: `${base}?checkout=cancel`,
         idempotencyKey,
@@ -869,13 +1340,33 @@ async function portal(
   install: string,
   appHost: string,
   body: Record<string, unknown>,
+  now: number,
 ) {
-  const row = await env.BILLING_DB.prepare(CUSTOMER_SQL)
-    .bind(install)
-    .first<{ stripe_customer_id: string | null }>();
+  const row = await env.BILLING_DB.prepare(PORTAL_SQL).bind(install).first<{
+    stripe_customer_id: string | null;
+    tier: string | null;
+    status: string | null;
+    stripe_subscription_id: string | null;
+    solo_trial_ends_at: number | null;
+    solo_status: string | null;
+    solo_checked_out: number | null;
+    has_payment_method: number | null;
+  }>();
   const customerId = row?.stripe_customer_id;
   if (!customerId) {
     console.log("billing portal no_customer", install);
+    return bad("no_customer", 409);
+  }
+  const inUncommittedSoloTrial =
+    Boolean(row.stripe_subscription_id) &&
+    (row.tier === "solo" || row.tier === "trial") &&
+    (row.tier === "trial" ? row.solo_status : row.status) === "active" &&
+    row.solo_checked_out !== 1 &&
+    row.has_payment_method !== 1 &&
+    row.solo_trial_ends_at != null &&
+    row.solo_trial_ends_at > now;
+  if (inUncommittedSoloTrial) {
+    console.log("billing portal trial_uncommitted", install);
     return bad("no_customer", 409);
   }
   const cfg = stripeConfig(env);
@@ -936,8 +1427,16 @@ async function aiTopupCheckout(
   install: string,
   appHost: string,
   body: Record<string, unknown>,
+  now: number,
 ) {
-  const { packUsd, amountCents, creditMicroUsd, userId, scopeId } = body;
+  const { packUsd, amountCents, creditMicroUsd, userId, scopeId, quote } = body;
+  if (
+    quote !== undefined &&
+    (typeof quote !== "string" ||
+      quote.length === 0 ||
+      quote.length > MAX_CHECKOUT_QUOTE_LENGTH)
+  )
+    return bad("bad_body");
   const spec = typeof packUsd === "number" ? aiTopupPackSpec(packUsd) : null;
   if (!spec) return bad("bad_pack");
   if (amountCents !== spec.amountCents) return bad("bad_body");
@@ -958,17 +1457,36 @@ async function aiTopupCheckout(
     console.error("billing stripe config", install);
     return bad("config", 500);
   }
+  if (quote !== undefined) {
+    const ok = await verifyAiTopupQuote(
+      quote,
+      {
+        installId: install,
+        packUsd: spec.packUsd,
+        amountCents: spec.amountCents,
+        currency: "usd",
+        packCredits: spec.packCredits,
+        creditMicroUsd: spec.creditMicroUsd,
+      },
+      quoteSecret(env),
+      now,
+    );
+    if (!ok) {
+      console.log("billing ai_topup quote_mismatch", install);
+      return bad("quote_mismatch", 409);
+    }
+  }
   const cfg = stripeConfig(env);
   const customerId = await customerFor(
     env.BILLING_DB,
     install,
     cfg,
-    Date.now(),
+    now,
     isClockInstall(
       env,
       env.STAGING_TEST_CLOCK_INSTALLS,
       install,
-      (await lookupInstall(env.BROKER_REGISTRY, install, Date.now()))?.origin,
+      (await lookupInstall(env.BROKER_REGISTRY, install, now))?.origin,
     ),
   );
   const reload = await env.BILLING_DB.prepare(AI_AUTO_RELOAD_READ_SQL)
@@ -985,6 +1503,8 @@ async function aiTopupCheckout(
         creditMicroUsd: spec.creditMicroUsd,
         scopeId,
         userId,
+        expectedAmountCents: spec.amountCents,
+        expectedCurrency: "usd",
         ...(reload?.enabled === 1 ? { setupFutureUsage: "off_session" } : {}),
         successUrl: `${base}?ai_topup=done`,
         cancelUrl: `${base}?ai_topup=cancel`,
@@ -1071,19 +1591,24 @@ async function tier(env: Env, install: string, now: number) {
   const r = await db.prepare(READ_SQL).bind(install, now).first<TierRow>();
   console.log("billing tier", r ? "row" : "default", install);
   return Response.json(
-    view(r, now, yearlyOn(env), r ? await overageDueOf(db, install) : null),
+    await tierView(
+      env,
+      install,
+      r,
+      now,
+      r ? await overageDueOf(db, install) : null,
+    ),
   );
 }
 
 // Solo trials ending in (from, to], oldest install id first, after a cursor.
 // Only a live no-card Solo trial: a Solo row (or a Solo kept live under the
 // 30-day Business trial, tier trial with solo_status active), active, that
-// never checked out. Another tier, a lapsed or suspended status, a Solo that
-// paid (solo_trial_ends_at is then past) and one that checked out during the
-// trial (it keeps solo_trial_ends_at but has a card, solo_checked_out) never
-// match.
+// never checked out and has no card added via Stripe Customer Portal. Another
+// tier, a lapsed or suspended status, a Solo that paid (solo_trial_ends_at is
+// then past) and one with a card on file never match.
 const SOLO_ENDING_SQL =
-  "SELECT install_id, solo_trial_ends_at FROM tiers WHERE ((tier = 'solo' AND status = 'active') OR (tier = 'trial' AND status = 'active' AND solo_status = 'active')) AND solo_checked_out IS NULL AND solo_trial_ends_at > ?1 AND solo_trial_ends_at <= ?2 AND install_id > ?3 ORDER BY install_id LIMIT ?4";
+  "SELECT install_id, solo_trial_ends_at FROM tiers WHERE ((tier = 'solo' AND status = 'active') OR (tier = 'trial' AND status = 'active' AND solo_status = 'active')) AND solo_checked_out IS NULL AND coalesce(has_payment_method, 0) = 0 AND solo_trial_ends_at > ?1 AND solo_trial_ends_at <= ?2 AND install_id > ?3 ORDER BY install_id LIMIT ?4";
 const SOLO_ENDING_MAX = 200;
 
 /** GET /solo/trial-ending?from=<ms>&to=<ms>[&after=<install>][&limit=<n>]. */
@@ -1135,14 +1660,26 @@ async function trialStart(
   if (started) {
     console.log("billing trial started", install);
     return Response.json(
-      view(started, now, yearlyOn(env), await overageDueOf(db, install)),
+      await tierView(
+        env,
+        install,
+        started,
+        now,
+        await overageDueOf(db, install),
+      ),
     );
   }
   // Any other state: unchanged, and still a 200.
   const r = await db.prepare(SELECT_SQL).bind(install).first<TierRow>();
   console.log("billing trial unchanged", install);
   return Response.json(
-    view(r, now, yearlyOn(env), r ? await overageDueOf(db, install) : null),
+    await tierView(
+      env,
+      install,
+      r,
+      now,
+      r ? await overageDueOf(db, install) : null,
+    ),
   );
 }
 
@@ -2907,6 +3444,7 @@ export default {
           STRIPE_PRICE_SOLO_MONTHLY_LEGACY:
             env.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
           STRIPE_PRICE_SOLO_YEARLY_LEGACY: env.STRIPE_PRICE_SOLO_YEARLY_LEGACY,
+          PER_MEMBER_FROM: env.PER_MEMBER_FROM,
           STRIPE_SECRET_KEY: env.STRIPE_SECRET_KEY,
           OA_ENV: env.OA_ENV,
         },
@@ -3075,8 +3613,8 @@ export default {
           return route === "POST /checkout"
             ? await checkout(env, install, appHost, body)
             : route === "POST /portal"
-              ? await portal(env, install, appHost, body)
-              : await aiTopupCheckout(env, install, appHost, body);
+              ? await portal(env, install, appHost, body, now)
+              : await aiTopupCheckout(env, install, appHost, body, now);
         } catch (e) {
           if (e instanceof StripeFailure) return e.res;
           throw e;

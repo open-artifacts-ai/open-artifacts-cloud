@@ -53,6 +53,8 @@ export interface WebhookEnv {
   /** Optional grandfathered legacy $1/mo and $10/yr Solo price IDs kept during Offer v2 rollout. */
   STRIPE_PRICE_SOLO_MONTHLY_LEGACY?: string;
   STRIPE_PRICE_SOLO_YEARLY_LEGACY?: string;
+  /** Per-member billing start epoch ms (optional); sets pricing_basis on Team/Business snapshots. */
+  PER_MEMBER_FROM?: string;
   /**
    * Stripe key (a Worker secret: test on staging, restricted live on prod),
    * only for cancelling the subscription an upgrade replaces. Without it (or
@@ -103,11 +105,18 @@ const anyConfigured = (p: PriceIds): boolean =>
 
 import { aiTopupWebhookPackSpec } from "./ai-credits.js";
 import {
+  customerHasDefaultPaymentMethod,
+  extractSubscriptionPriceSnapshot,
+  type SubscriptionPriceSnapshot,
+} from "./catalog.js";
+import {
   cancelSubscription,
   retrieveSubscription,
   type StripeConfig,
 } from "./sessions.js";
 import { verifyStripeSignature } from "./signature.js";
+
+export { extractSubscriptionPriceSnapshot, type SubscriptionPriceSnapshot };
 
 export type PaidTier = "solo" | "team" | "business";
 export type TierStatus = "active" | "past_due" | "lapsed" | "suspended";
@@ -128,6 +137,7 @@ export const HANDLED = [
   // A delayed payment method's checkout paid later (#1568): the same change
   // as a paid completed.
   "checkout.session.async_payment_succeeded",
+  "customer.updated",
   "customer.subscription.created",
   "customer.subscription.updated",
   "customer.subscription.deleted",
@@ -167,10 +177,17 @@ export function parseEvent(text: string): StripeEvent | null {
   return { id, type, livemode, created, object: data.object };
 }
 
-/** An object's customer id (a string or an expanded customer), or null. */
+/** An object's customer id (a string, an expanded customer, or a Customer object itself), or null. */
 export function customerOf(o: Record<string, unknown>): string | null {
   const c = o.customer;
-  const id = typeof c === "string" ? c : isObj(c) ? c.id : null;
+  const id =
+    typeof c === "string"
+      ? c
+      : isObj(c)
+        ? c.id
+        : o.object === "customer"
+          ? o.id
+          : null;
   return typeof id === "string" && CUSTOMER_ID.test(id) ? id : null;
 }
 
@@ -359,6 +376,235 @@ export function renewalSets(o: Record<string, unknown>): Set[] {
 /** One column assignment in the row update: SQL and its binds. */
 type Set = { sql: string; args: unknown[] };
 
+const parsePerMemberFrom = (raw?: string): number | undefined => {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+};
+
+const isPerMemberSub = (
+  sub: Record<string, unknown>,
+  perMemberFromMs?: number,
+): boolean =>
+  perMemberFromMs !== undefined &&
+  typeof sub.created === "number" &&
+  Number.isFinite(sub.created) &&
+  sub.created * 1000 >= perMemberFromMs;
+
+const SNAPSHOT_CLEAR_COLS = [
+  "price_id",
+  "unit_amount_cents",
+  "currency",
+  "price_interval",
+  "interval_count",
+  "price_quantity",
+  "pricing_basis",
+  "price_source_subscription_id",
+  "price_observed_at",
+  "offer_revision",
+  "pricing_legacy",
+  "transition_ends_at",
+  "current_period_end",
+  "next_price_amount_cents",
+  "next_price_currency",
+  "next_price_interval",
+  "next_price_interval_count",
+  "next_price_effective_at",
+] as const;
+
+const NEXT_PRICE_COLS = [
+  "next_price_amount_cents",
+  "next_price_currency",
+  "next_price_interval",
+  "next_price_interval_count",
+  "next_price_effective_at",
+] as const;
+
+function clearPricingSnapshotSets(
+  opts: { includePaymentMethod?: boolean; onlyWhenReplacingSub?: string } = {},
+): Set[] {
+  if (opts.onlyWhenReplacingSub) {
+    const subId = opts.onlyWhenReplacingSub;
+    const cols: readonly string[] = [
+      ...SNAPSHOT_CLEAR_COLS,
+      "sub_has_payment_method",
+    ];
+    return cols.map((col) => ({
+      sql: `${col} = CASE WHEN stripe_subscription_id IS NOT ? THEN NULL ELSE ${col} END`,
+      args: [subId],
+    }));
+  }
+  const sets: Set[] = SNAPSHOT_CLEAR_COLS.map((col) => ({
+    sql: `${col} = NULL`,
+    args: [],
+  }));
+  if (opts.includePaymentMethod) {
+    sets.push(
+      { sql: "sub_has_payment_method = NULL", args: [] },
+      {
+        sql: "has_payment_method = CASE WHEN coalesce(customer_has_payment_method, 0) = 1 THEN 1 ELSE NULL END",
+        args: [],
+      },
+    );
+  }
+  return sets;
+}
+
+function paymentMethodSets(
+  sub: Record<string, unknown>,
+  subPm: 0 | 1,
+  custPm: 0 | 1 | null,
+  fromCheckout: boolean,
+): Set[] {
+  const hasSubPmField =
+    subPm === 1 ||
+    Object.hasOwn(sub, "default_payment_method") ||
+    Object.hasOwn(sub, "default_source");
+  const sets: Set[] = [];
+  if (fromCheckout) {
+    if (hasSubPmField)
+      sets.push({ sql: "sub_has_payment_method = ?", args: [subPm] });
+    if (custPm !== null)
+      sets.push({ sql: "customer_has_payment_method = ?", args: [custPm] });
+    return sets;
+  }
+  if (hasSubPmField) {
+    sets.push({ sql: "sub_has_payment_method = ?", args: [subPm] });
+    if (custPm !== null) {
+      sets.push(
+        { sql: "customer_has_payment_method = ?", args: [custPm] },
+        {
+          sql: "has_payment_method = ?",
+          args: [subPm === 1 || custPm === 1 ? 1 : 0],
+        },
+      );
+    } else {
+      sets.push({
+        sql: "has_payment_method = CASE WHEN ? = 1 OR coalesce(customer_has_payment_method, 0) = 1 THEN 1 ELSE 0 END",
+        args: [subPm],
+      });
+    }
+  } else if (custPm !== null) {
+    sets.push(
+      { sql: "customer_has_payment_method = ?", args: [custPm] },
+      {
+        sql: "has_payment_method = CASE WHEN coalesce(sub_has_payment_method, 0) = 1 OR ? = 1 THEN 1 ELSE 0 END",
+        args: [custPm],
+      },
+    );
+  }
+  return sets;
+}
+
+function pricingSnapshotSets(
+  sub: Record<string, unknown>,
+  prices: PriceIds,
+  now: number,
+  perMember: boolean,
+  fromCheckout: boolean,
+): Set[] {
+  const snap = extractSubscriptionPriceSnapshot(sub, prices, now, perMember);
+  const subId =
+    typeof sub.id === "string" && SUB_ID.test(sub.id) ? sub.id : null;
+  const sets: Set[] = [];
+  if (snap) {
+    sets.push(
+      { sql: "price_id = ?", args: [snap.priceId] },
+      { sql: "unit_amount_cents = ?", args: [snap.unitAmountCents] },
+      { sql: "currency = ?", args: [snap.currency] },
+      { sql: "price_interval = ?", args: [snap.priceInterval] },
+      { sql: "interval_count = ?", args: [snap.intervalCount] },
+      { sql: "price_quantity = ?", args: [snap.priceQuantity] },
+      { sql: "pricing_basis = ?", args: [snap.pricingBasis] },
+      {
+        sql: "price_source_subscription_id = ?",
+        args: [snap.sourceSubscriptionId],
+      },
+      { sql: "price_observed_at = ?", args: [snap.observedAt] },
+      { sql: "current_period_end = ?", args: [snap.currentPeriodEnd] },
+    );
+    if (snap.pricingLegacy === 1) {
+      sets.push(
+        { sql: "offer_revision = ?", args: [snap.offerRevision] },
+        { sql: "pricing_legacy = 1", args: [] },
+        {
+          sql: "transition_ends_at = CASE WHEN price_source_subscription_id IS ? THEN coalesce(transition_ends_at, ?) ELSE ? END",
+          args: [
+            snap.sourceSubscriptionId,
+            snap.transitionEndsAt,
+            snap.transitionEndsAt,
+          ],
+        },
+      );
+      for (const col of NEXT_PRICE_COLS)
+        sets.push({
+          sql: `${col} = CASE WHEN price_source_subscription_id IS NOT ? OR price_id IS NOT ? THEN NULL ELSE ${col} END`,
+          args: [snap.sourceSubscriptionId, snap.priceId],
+        });
+    } else if (snap.pricingLegacy === 0) {
+      sets.push(
+        { sql: "offer_revision = ?", args: [snap.offerRevision] },
+        { sql: "pricing_legacy = 0", args: [] },
+        { sql: "transition_ends_at = NULL", args: [] },
+      );
+      for (const col of NEXT_PRICE_COLS)
+        sets.push({ sql: `${col} = NULL`, args: [] });
+    } else {
+      // Unclassified price (e.g. incomplete price map or custom contract):
+      // preserve existing legacy/transition columns on the same subscription.
+      const sameSub =
+        "stripe_subscription_id IS NULL OR stripe_subscription_id IS ?";
+      sets.push(
+        {
+          sql: `offer_revision = CASE WHEN ${sameSub} THEN offer_revision ELSE NULL END`,
+          args: [snap.sourceSubscriptionId],
+        },
+        {
+          sql: `pricing_legacy = CASE WHEN ${sameSub} THEN pricing_legacy ELSE NULL END`,
+          args: [snap.sourceSubscriptionId],
+        },
+        {
+          sql: `transition_ends_at = CASE WHEN ${sameSub} THEN transition_ends_at ELSE NULL END`,
+          args: [snap.sourceSubscriptionId],
+        },
+      );
+      for (const col of NEXT_PRICE_COLS)
+        sets.push({
+          sql: `${col} = CASE WHEN ${sameSub} THEN ${col} ELSE NULL END`,
+          args: [snap.sourceSubscriptionId],
+        });
+    }
+    sets.push(
+      ...paymentMethodSets(
+        sub,
+        snap.subHasPaymentMethod,
+        snap.customerHasPaymentMethod,
+        fromCheckout,
+      ),
+    );
+    return sets;
+  }
+
+  // Incomplete stub subscription: still record period end / payment method if present.
+  const end =
+    periodEndOf(sub) ??
+    (sub.status === "trialing" ? toMs(sub.trial_end) : null);
+  if (end !== null) sets.push({ sql: "current_period_end = ?", args: [end] });
+  const subPm: 0 | 1 =
+    (typeof sub.default_payment_method === "string"
+      ? sub.default_payment_method.length > 0
+      : sub.default_payment_method != null) ||
+    (typeof sub.default_source === "string"
+      ? sub.default_source.length > 0
+      : sub.default_source != null)
+      ? 1
+      : 0;
+  const custPm = customerHasDefaultPaymentMethod(sub.customer);
+  sets.push(...paymentMethodSets(sub, subPm, custPm, fromCheckout));
+  void subId;
+  return sets;
+}
+
 /**
  * The change an event makes to its customer's row, or null for an event we
  * don't act on. Pure. Grace runs from the event's own time (`created`), not
@@ -383,6 +629,10 @@ export function changeFor(
    * stale).
    */
   live: Record<string, unknown> | null = null,
+  /** Observation timestamp in epoch ms (defaults to the event's `created * 1000`). */
+  now: number = ev.created * 1000,
+  /** Optional PER_MEMBER_FROM cutoff in epoch ms for pricing_basis classification. */
+  perMemberFromMs?: number,
 ): Set[] | null {
   const o = ev.object;
   const graceEnd = ev.created * 1000 + GRACE_MS;
@@ -465,7 +715,11 @@ export function changeFor(
         // A paid (or nothing-to-pay) Checkout means a card is on file: the
         // no-card trial reminder must skip this install (it keeps
         // solo_trial_ends_at when the Checkout kept the free days).
-        if (payNow) sets.push({ sql: "solo_checked_out = 1", args: [] });
+        if (payNow)
+          sets.push(
+            { sql: "solo_checked_out = 1", args: [] },
+            { sql: "has_payment_method = 1", args: [] },
+          );
         sets.push(
           payNow
             ? { sql: "stripe_subscription_id = ?", args: [sub] }
@@ -537,6 +791,32 @@ export function changeFor(
         });
       if (payNow && sub && live && tierFromSubscription(live, prices))
         sets.push(...renewalSets(live));
+      if (payNow && sub) {
+        const liveSnap = live
+          ? extractSubscriptionPriceSnapshot(
+              live,
+              prices,
+              now,
+              isPerMemberSub(live, perMemberFromMs),
+            )
+          : null;
+        if (live && liveSnap) {
+          sets.push(
+            ...pricingSnapshotSets(
+              live,
+              prices,
+              now,
+              isPerMemberSub(live, perMemberFromMs),
+              true,
+            ),
+          );
+        } else {
+          // Replacing an older subscription without a readable pricing
+          // snapshot must clear stale pricing columns (never keep old legacy
+          // pricing on a newly adopted subscription).
+          sets.push(...clearPricingSnapshotSets({ onlyWhenReplacingSub: sub }));
+        }
+      }
       // This checkout's session is no longer open.
       if (typeof o.id === "string" && CHECKOUT_SESSION_ID.test(o.id))
         sets.push({
@@ -669,6 +949,17 @@ export function changeFor(
       ) {
         sets.push(...renewalSets(o));
       }
+      if (status === "active" || status === "past_due") {
+        sets.push(
+          ...pricingSnapshotSets(
+            o,
+            prices,
+            now,
+            isPerMemberSub(o, perMemberFromMs),
+            false,
+          ),
+        );
+      }
       // incomplete (status null) changes nothing, not even the id.
       if (status && subId)
         sets.push({ sql: "stripe_subscription_id = ?", args: [subId] });
@@ -682,6 +973,7 @@ export function changeFor(
         { sql: "cancels_at = NULL", args: [] },
         { sql: "renews_at = NULL", args: [] },
         { sql: "billing_interval = NULL", args: [] },
+        ...clearPricingSnapshotSets({ includePaymentMethod: true }),
         guarded("status", "'lapsed'", [], { paid: true }),
         guarded("grace_until", "NULL", [], { paid: true }),
         ...(tierFromSubscription(o, prices) === "solo"
@@ -989,6 +1281,47 @@ async function overagePayment(
   return json({ received: true });
 }
 
+const CUSTOMER_PM_UPDATE_SQL =
+  "UPDATE tiers SET customer_has_payment_method = ?1, has_payment_method = CASE WHEN coalesce(sub_has_payment_method, 0) = 1 OR ?1 = 1 THEN 1 ELSE 0 END, last_customer_event_created = ?2, version = version + 1, updated_at = ?3 WHERE stripe_customer_id = ?4 AND changes() = 1 AND (?2 > coalesce(last_customer_event_created, 0) OR (?2 = coalesce(last_customer_event_created, 0) AND ?1 = 1)) RETURNING install_id";
+
+/**
+ * `customer.updated`: reconciles the customer-level default payment method
+ * (`invoice_settings.default_payment_method` / `default_source`) with any
+ * subscription-level payment method override (`sub_has_payment_method`) without
+ * moving subscription/invoice/checkout ordering keys.
+ */
+async function customerUpdated(
+  db: D1Database,
+  ev: StripeEvent,
+  customer: string,
+  now: number,
+): Promise<Response> {
+  const known = (
+    await db.prepare(KNOWN).bind(customer).first<{ known: number }>()
+  )?.known;
+  if (!known) {
+    if (now / 1000 - ev.created < UNKNOWN_RETRY_S) {
+      log("unknown_customer");
+      return json({ error: "unknown_customer" }, 409);
+    }
+    await db.prepare(INSERT_EVENT).bind(ev.id, now).run();
+    log("unknown_customer");
+    return json({ received: true });
+  }
+  const custPm: 0 | 1 = customerHasDefaultPaymentMethod(ev.object) ?? 0;
+  const res = await db.batch<{ install_id?: string }>([
+    db.prepare(INSERT_KNOWN_EVENT).bind(ev.id, now, customer),
+    db.prepare(CUSTOMER_PM_UPDATE_SQL).bind(custPm, ev.created, now, customer),
+  ]);
+  if ((res[0]?.meta.changes ?? 0) === 0) {
+    log("replay");
+    return json({ received: true });
+  }
+  const install = res[1]?.results[0]?.install_id ?? null;
+  log(install ? "customer_updated" : "stale", install);
+  return json({ received: true });
+}
+
 /** One fixed-category line, the install id only (never a Stripe id). */
 const log = (category: string, install?: string | null) =>
   console.log("billing webhook", category, ...(install ? [install] : []));
@@ -1022,7 +1355,9 @@ async function rawText(req: Request): Promise<string | null> {
       buf.set(p, at);
       at += p.byteLength;
     }
-    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+      buf,
+    );
   } catch {
     await reader.cancel().catch(() => {});
     return null;
@@ -1216,7 +1551,15 @@ export async function handleStripeWebhook(
     log("livemode_ignored");
     return json({ received: true });
   }
-  let change = changeFor(ev, pricesOf(env));
+  const perMemberFromMs = parsePerMemberFrom(env.PER_MEMBER_FROM);
+  let change = changeFor(
+    ev,
+    pricesOf(env),
+    "active",
+    null,
+    now,
+    perMemberFromMs,
+  );
   const customer = customerOf(ev.object);
   try {
     const db = env.BILLING_DB;
@@ -1231,6 +1574,18 @@ export async function handleStripeWebhook(
       return await overagePayment(db, ev, customer, now);
     if (customer && isAiTopupCheckout(ev))
       return await aiTopupPayment(db, ev, customer, now);
+    if (ev.type === "customer.updated") {
+      const custId =
+        typeof ev.object.id === "string" && CUSTOMER_ID.test(ev.object.id)
+          ? ev.object.id
+          : null;
+      if (!custId) {
+        const res = await db.batch([db.prepare(INSERT_EVENT).bind(ev.id, now)]);
+        log((res[0]?.meta.changes ?? 0) > 0 ? "no_customer" : "replay");
+        return json({ received: true });
+      }
+      return await customerUpdated(db, ev, custId, now);
+    }
     if (!change || !customer) {
       const res = await db.batch([db.prepare(INSERT_EVENT).bind(ev.id, now)]);
       const fresh = (res[0]?.meta.changes ?? 0) > 0;
@@ -1362,7 +1717,9 @@ export async function handleStripeWebhook(
       }
     }
     if (adopted !== "active" || live)
-      change = changeFor(ev, pricesOf(env), adopted, live) ?? change;
+      change =
+        changeFor(ev, pricesOf(env), adopted, live, now, perMemberFromMs) ??
+        change;
     const stream = streamOf(ev.type);
     const sets = [
       ...change,
