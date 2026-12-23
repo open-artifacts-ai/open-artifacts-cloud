@@ -1579,10 +1579,26 @@ describe("trusted workflow", () => {
     const expected = ["PUBLIC_PIN", "SYNCED_FROM", "pnpm-lock.yaml"];
     expect(DIRECT_FILES).toEqual(expected);
     expect(PIN_FILES).toEqual(expected);
-    expect(
-      workflow("pin-bump")
-        .match(/for f in (PUBLIC_PIN [^;]+); do/)?.[1]
-        .split(/\s+/),
-    ).toEqual(expected);
+    const stageSteps = parse(workflow("pin-bump")).jobs.stage.steps;
+    const commitIdx = stageSteps.findIndex(
+      (s: { id?: string }) => s.id === "commit",
+    );
+    expect(commitIdx).toBeGreaterThan(-1);
+    const commitStep = stageSteps[commitIdx];
+    expect(commitStep.run).toBe(
+      'node --experimental-strip-types scripts/ci/pin-bump.ts commit --repo "$REPO" --base "$BASE" --tag "$TAG" >> "$GITHUB_OUTPUT"',
+    );
+    expect(commitStep.env).toMatchObject({
+      REPO: "${{ github.repository }}",
+      BASE: "${{ steps.base.outputs.commit }}",
+      TAG: "${{ steps.plan.outputs.tag }}",
+    });
+    const stageIdx = stageSteps.findIndex(
+      (s: { name?: string }) => s.name === "Stage the pin for CI",
+    );
+    expect(stageIdx).toBeGreaterThan(commitIdx);
+    expect(stageSteps[stageIdx].env.COMMIT).toBe(
+      "${{ steps.commit.outputs.commit }}",
+    );
   });
 });

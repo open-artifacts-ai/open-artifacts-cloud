@@ -193,6 +193,8 @@ jobs:
       # The commit is made through the git-data API with the App token, never with
       # local git: GitHub then records the App's bot as author and committer and
       # signs it (verified), and the push needs only the App's contents write.
+      # A contract sync needs its own reviewed PR. Never stage generated
+      # data or policy here, even after a successful contract preflight.
       - id: commit
         if: steps.plan.outputs.bump == 'true'
         name: Commit the pin (App-signed, through the API)
@@ -201,23 +203,7 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
           REPO: ${{ github.repository }}
           BASE: ${{ steps.base.outputs.commit }}
-        run: |
-          set -euo pipefail
-          entries='[]'
-          # A contract sync needs its own reviewed PR. Never stage generated
-          # data or policy here, even after a successful contract preflight.
-          for f in PUBLIC_PIN SYNCED_FROM pnpm-lock.yaml; do
-            base64 < "$f" | tr -d '\n' | jq -Rs '{content: ., encoding: "base64"}' > "$RUNNER_TEMP/blob.json"
-            blob=$(gh api "repos/$REPO/git/blobs" --input "$RUNNER_TEMP/blob.json" --jq .sha)
-            entries=$(jq -c --arg p "$f" --arg s "$blob" '. + [{path: $p, mode: "100644", type: "blob", sha: $s}]' <<< "$entries")
-          done
-          base_tree=$(gh api "repos/$REPO/git/commits/$BASE" --jq .tree.sha)
-          jq -n --arg b "$base_tree" --argjson e "$entries" '{base_tree: $b, tree: $e}' > "$RUNNER_TEMP/tree.json"
-          tree=$(gh api "repos/$REPO/git/trees" --input "$RUNNER_TEMP/tree.json" --jq .sha)
-          jq -n --arg m "chore(pin): bump PUBLIC_PIN to $TAG" --arg t "$tree" --arg p "$BASE" '{message: $m, tree: $t, parents: [$p]}' > "$RUNNER_TEMP/commit.json"
-          commit=$(gh api "repos/$REPO/git/commits" --input "$RUNNER_TEMP/commit.json" --jq .sha)
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "committed $commit on $BASE"
+        run: node --experimental-strip-types scripts/ci/pin-bump.ts commit --repo "$REPO" --base "$BASE" --tag "$TAG" >> "$GITHUB_OUTPUT"
       # The commit goes to pin-land/<tag> for CI; main does not move here.
       - if: steps.plan.outputs.bump == 'true'
         name: Stage the pin for CI

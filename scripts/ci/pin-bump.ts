@@ -14,6 +14,7 @@
 // own App (PIN_LAND_APP_*), the only bypass actor main's ruleset needs, never
 // with the release App.
 //        node --experimental-strip-types scripts/ci/pin-bump.ts plan-direct --repo owner/name [--public owner/name]
+//        node --experimental-strip-types scripts/ci/pin-bump.ts commit --repo owner/name --base <sha> --tag vX.Y.Z [--dir .]
 //        node --experimental-strip-types scripts/ci/pin-bump.ts stage --repo owner/name --base <sha> --commit <sha> --tag vX.Y.Z --sha <sha>
 //        node --experimental-strip-types scripts/ci/pin-bump.ts land --repo owner/name [--public owner/name]   (READ_TOKEN reads, GH_TOKEN writes, LAND_BOT is the land App's bot)
 //        node --experimental-strip-types scripts/ci/pin-bump.ts apply --tag vX.Y.Z --sha <40 hex> [--dir .]
@@ -25,6 +26,7 @@ import {
   appendFileSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -778,21 +780,114 @@ type GitCommit = {
 const NOT_FAST_FORWARD = /not a fast.?forward/i;
 
 /**
- * POSTs a JSON body (from a file: gh api reads a nested body only that way) and
- * returns the new object's sha. Used for trees and commits, which are content
- * data: a retried write makes a duplicate object, never a second ref move.
+ * Bounded exponential backoff for GitHub Git Data API replica-propagation
+ * races (`git/blobs` -> `git/trees` -> `git/commits`), where a read replica
+ * briefly returns `HTTP 422: ... is not a valid blob` or `is not a valid tree`
+ * right after the object was created (pin-bump run 51259232014, v0.628.0).
  */
-function post(exec: Exec, repo: string, path: string, body: unknown): string {
+export const GIT_DATA_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
+
+/**
+ * True only for transient GitHub Git Data API object-propagation 422s
+ * (`is not a valid blob` / `is not a valid tree`), never for 403/404 or
+ * other 422 validation errors.
+ */
+export function isGitDataPropagationError(stderr: string): boolean {
+  return (
+    /\bHTTP 422\b/i.test(stderr) &&
+    /\bis not a valid (?:blob|tree)\b/i.test(stderr)
+  );
+}
+
+/**
+ * POSTs a JSON body (from a file: gh api reads a nested body only that way) and
+ * returns the new object's sha. Used for blobs, trees and commits, which are
+ * content-addressed data: a retried write makes the same or a duplicate object,
+ * never a second ref move.
+ */
+function post(
+  exec: Exec,
+  repo: string,
+  path: string,
+  body: unknown,
+  opts: { retryPropagation?: boolean } = {},
+): string {
   const dir = mkdtempSync(join(tmpdir(), "pin-land-"));
   const file = join(dir, "body.json");
   writeFileSync(file, JSON.stringify(body));
-  const sha = gh(
-    exec,
-    ["api", `repos/${repo}/${path}`, "--input", file, "-q", ".sha"],
-    { write: true, idempotent: true },
-  ).trim();
-  if (!SHA.test(sha)) throw new Error(`POST ${path} gave '${sha}', not a sha`);
-  return sha;
+  try {
+    const sha = gh(
+      exec,
+      ["api", `repos/${repo}/${path}`, "--input", file, "-q", ".sha"],
+      {
+        write: true,
+        idempotent: true,
+        ...(opts.retryPropagation
+          ? {
+              retryable: isGitDataPropagationError,
+              backoffMs: GIT_DATA_BACKOFF_MS,
+            }
+          : {}),
+      },
+    ).trim();
+    if (!SHA.test(sha))
+      throw new Error(`POST ${path} gave '${sha}', not a sha`);
+    return sha;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Creates the App-signed pin commit through the GitHub Git Data API, staging
+ * ONLY DIRECT_FILES (`PUBLIC_PIN`, `SYNCED_FROM`, `pnpm-lock.yaml`) on `base`.
+ * Never uses local git (so GitHub records the App's bot and signs the commit),
+ * and never stages generated data or policy. Retries transient 5xx/network
+ * errors and Git Data blob/tree propagation 422s with bounded backoff.
+ */
+export function commitPin(o: {
+  exec: Exec;
+  repo: string;
+  base: string;
+  tag: string;
+  dir?: string;
+}): string {
+  parts(o.tag);
+  if (!SHA.test(o.base)) throw new Error(`--base ${o.base} isn't a full sha`);
+  const dir = o.dir ?? ".";
+  const entries = DIRECT_FILES.map((file) => {
+    const content = readFileSync(join(dir, file)).toString("base64");
+    const blob = post(o.exec, o.repo, "git/blobs", {
+      content,
+      encoding: "base64",
+    });
+    return { path: file, mode: "100644", type: "blob", sha: blob };
+  });
+  const baseTree = reader(o.exec, o.repo).json<GitCommit>(
+    `git/commits/${o.base}`,
+  ).tree.sha;
+  if (!SHA.test(baseTree))
+    throw new Error(
+      `base commit ${o.base} tree '${baseTree}' isn't a full sha`,
+    );
+  const tree = post(
+    o.exec,
+    o.repo,
+    "git/trees",
+    { base_tree: baseTree, tree: entries },
+    { retryPropagation: true },
+  );
+  return post(
+    o.exec,
+    o.repo,
+    "git/commits",
+    {
+      message: `chore(pin): bump PUBLIC_PIN to ${o.tag}`,
+      tree,
+      parents: [o.base],
+    },
+    { retryPropagation: true },
+  );
 }
 
 export const reader = (exec: Exec, repo: string) => {
@@ -1337,20 +1432,32 @@ export function landBranch(o: {
   }
   // The same blobs, on main's tree, in a commit on main; CI runs on it next.
   const mainTree = r.json<GitCommit>(`git/commits/${main}`).tree.sha;
-  const tree = post(o.exec, o.repo, "git/trees", {
-    base_tree: mainTree,
-    tree: files.map((f) => ({
-      path: f.filename,
-      mode: "100644",
-      type: "blob",
-      sha: f.sha,
-    })),
-  });
-  const next = post(o.exec, o.repo, "git/commits", {
-    message,
-    tree,
-    parents: [main],
-  });
+  const tree = post(
+    o.exec,
+    o.repo,
+    "git/trees",
+    {
+      base_tree: mainTree,
+      tree: files.map((f) => ({
+        path: f.filename,
+        mode: "100644",
+        type: "blob",
+        sha: f.sha,
+      })),
+    },
+    { retryPropagation: true },
+  );
+  const next = post(
+    o.exec,
+    o.repo,
+    "git/commits",
+    {
+      message,
+      tree,
+      parents: [main],
+    },
+    { retryPropagation: true },
+  );
   if (!stillCurrent() || r.sha("git/ref/heads/main") !== main)
     return { action: "waiting", why: "pin, CI or main changed during rebuild" };
   // Only rebuild the existing staged branch, never recreate a vanished
@@ -1491,6 +1598,19 @@ function main(argv: string[]) {
     );
     return;
   }
+  if (mode === "commit") {
+    const base = flag(argv, "base");
+    const commit = commitPin({
+      exec: realExec,
+      repo: flag(argv, "repo"),
+      base,
+      tag: flag(argv, "tag"),
+      dir: flag(argv, "dir", "."),
+    });
+    console.log(`commit=${commit}`);
+    console.error(`pin-bump: committed ${commit} on ${base}`);
+    return;
+  }
   if (mode === "stage") {
     const r = stage({
       exec: realExec,
@@ -1588,7 +1708,7 @@ function main(argv: string[]) {
     return;
   }
   throw new Error(
-    "usage: pin-bump.ts <plan-direct|stage|land|apply|merge-lockfile|verify-lockfile> ...",
+    "usage: pin-bump.ts <plan-direct|commit|stage|land|apply|merge-lockfile|verify-lockfile> ...",
   );
 }
 

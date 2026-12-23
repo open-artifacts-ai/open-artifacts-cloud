@@ -41,18 +41,23 @@ export const sleeper = {
 export function gh(
   exec: Exec,
   args: string[],
-  opts: { write?: boolean; idempotent?: boolean } = {},
+  opts: {
+    write?: boolean;
+    idempotent?: boolean;
+    retryable?: (stderr: string) => boolean;
+    backoffMs?: readonly number[];
+  } = {},
 ): string {
-  const attempts = opts.write && !opts.idempotent ? 1 : BACKOFF_MS.length + 1;
+  const backoff = opts.backoffMs ?? BACKOFF_MS;
+  const attempts = opts.write && !opts.idempotent ? 1 : backoff.length + 1;
   for (let i = 0; ; i++) {
     const r = exec("gh", args);
     if (r.code === 0) return r.stdout;
-    if (
-      i + 1 < attempts &&
-      !/HTTP 4\d\d\b/i.test(r.stderr) &&
-      TRANSIENT.test(r.stderr)
-    ) {
-      sleeper.sleep(BACKOFF_MS[i] ?? 0);
+    const transient =
+      (!/HTTP 4\d\d\b/i.test(r.stderr) && TRANSIENT.test(r.stderr)) ||
+      Boolean(opts.retryable?.(r.stderr));
+    if (i + 1 < attempts && transient) {
+      sleeper.sleep(backoff[i] ?? 0);
       continue;
     }
     throw new Error(
