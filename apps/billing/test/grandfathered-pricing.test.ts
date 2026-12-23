@@ -858,6 +858,18 @@ describe("POST /portal uncommitted trial guard & customer.updated end-to-end", (
     const tierAfter = await getTier();
     expect(tierAfter.hasPaymentMethod).toBe(false);
     expect(tierAfter.subscriptionPrice).toBeNull();
+
+    // 4. Strictly newer add (T + 2) -> DOES apply, restoring 409 subscription_exists with 0 Stripe calls!
+    await postCustomerUpdated("evt_add_after_rm", T + 2, "pm_readded");
+    const dupAgain = await signedPost("/checkout", {
+      plan: "solo",
+      interval: "month",
+    });
+    expect([dupAgain.status, await dupAgain.json()]).toEqual([
+      409,
+      { error: "subscription_exists" },
+    ]);
+    expect(calls).toEqual([]);
   });
 
   it("keeps surfacing verified subscriptionPrice for paid legacy Solo past its trial even after customer PM removal, while suppressing it for uncommitted no-card trials", async () => {

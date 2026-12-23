@@ -194,12 +194,14 @@ export async function backfillSubscriptionPricing(
   };
 
   for (const row of rows) {
+    const fetchStartMs = now();
     const sub = await fetchSubscription(
       row.stripe_subscription_id,
       opts.env,
       opts.stripeKey,
       f,
     );
+    const fetchEndMs = now();
     if (!sub) {
       summary.skippedMissing += 1;
       log(`${row.install_id}: skipped (subscription missing in Stripe)`);
@@ -210,7 +212,8 @@ export async function backfillSubscriptionPricing(
       log(`${row.install_id}: skipped (terminal status=${sub.status})`);
       continue;
     }
-    const ts = now();
+    const startSec = Math.floor(fetchStartMs / 1000);
+    const endSec = Math.floor(fetchEndMs / 1000);
     const perMember =
       opts.perMemberFromMs !== undefined &&
       typeof sub.created === "number" &&
@@ -219,7 +222,7 @@ export async function backfillSubscriptionPricing(
     const snap = extractSubscriptionPriceSnapshot(
       sub,
       opts.prices,
-      ts,
+      fetchStartMs,
       perMember,
     );
     if (!snap) {
@@ -234,6 +237,14 @@ export async function backfillSubscriptionPricing(
         ? 1
         : 0;
     summary.eligible += 1;
+    if (custPm !== null && endSec !== startSec) {
+      summary.conflicts += 1;
+      summary.conflictInstallIds.push(row.install_id);
+      log(
+        `${row.install_id}: ${opts.apply ? "" : "[dry-run] "}conflict (clock_boundary)`,
+      );
+      continue;
+    }
     const desc = `amount=${String(snap.unitAmountCents)} ${String(snap.currency)}/${String(snap.priceInterval)} basis=${snap.pricingBasis} legacy=${String(snap.pricingLegacy)} subPm=${subPm} custPm=${String(custPm)} hasPm=${effectiveHasPm}`;
     if (!opts.apply) {
       log(`${row.install_id}: [dry-run] would backfill (${desc})`);
@@ -254,7 +265,7 @@ export async function backfillSubscriptionPricing(
       snap.transitionEndsAt,
       subPm,
       custPm,
-      Math.floor(snap.observedAt / 1000),
+      startSec,
       snap.currentPeriodEnd,
       row.install_id,
       row.version,

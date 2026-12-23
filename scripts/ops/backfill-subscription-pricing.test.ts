@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
@@ -46,6 +47,37 @@ function makeDb() {
     },
   };
   return { sqlite, db, writes };
+}
+
+// Exact SQL from packages/billing-core/src/webhook.ts (asserted below so it cannot drift).
+const INSERT_KNOWN_EVENT_SQL =
+  "INSERT INTO stripe_events (event_id, received_at) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tiers WHERE stripe_customer_id = ?3) ON CONFLICT (event_id) DO NOTHING";
+const CUSTOMER_PM_UPDATE_SQL =
+  "UPDATE tiers SET customer_has_payment_method = ?1, has_payment_method = CASE WHEN coalesce(sub_has_payment_method, 0) = 1 OR ?1 = 1 THEN 1 ELSE 0 END, last_customer_event_created = ?2, version = version + 1, updated_at = ?3 WHERE stripe_customer_id = ?4 AND changes() = 1 AND (?2 > coalesce(last_customer_event_created, 0) OR (?2 = coalesce(last_customer_event_created, 0) AND ?1 = 1)) RETURNING install_id";
+
+function applyCustomerUpdatedEvent(
+  sqlite: DatabaseSync,
+  opts: {
+    id: string;
+    customerId: string;
+    created: number;
+    pm: string | null;
+    nowMs: number;
+  },
+): void {
+  const webhookSrc = readFileSync(
+    join(root, "packages/billing-core/src/webhook.ts"),
+    "utf8",
+  );
+  expect(webhookSrc).toContain(INSERT_KNOWN_EVENT_SQL);
+  expect(webhookSrc).toContain(CUSTOMER_PM_UPDATE_SQL);
+  const custPm: 0 | 1 = opts.pm ? 1 : 0;
+  sqlite
+    .prepare(INSERT_KNOWN_EVENT_SQL)
+    .run(opts.id, opts.nowMs, opts.customerId);
+  sqlite
+    .prepare(CUSTOMER_PM_UPDATE_SQL)
+    .all(custPm, opts.created, opts.nowMs, opts.customerId);
 }
 
 describe("assertStripeKeyForEnv", () => {
@@ -526,6 +558,7 @@ describe("backfillSubscriptionPricing", () => {
       prices: PRICES,
       apply: true,
       fetch: f,
+      now: () => 1_765_000_000_000,
     });
     expect(summary).toMatchObject({
       scanned: 1,
@@ -590,6 +623,7 @@ describe("backfillSubscriptionPricing", () => {
       prices: PRICES,
       apply: true,
       fetch: f,
+      now: () => 1_765_000_000_000,
     });
     expect(summary).toMatchObject({
       scanned: 1,
@@ -779,6 +813,356 @@ describe("backfillSubscriptionPricing", () => {
       updated: 0,
       conflicts: 1,
       conflictInstallIds: ["i44444444444"],
+    });
+  });
+
+  it("add-in-flight: skips backfill write when expanded customer read crosses a whole-second boundary, so customer.updated(T+1, add) applies cleanly", async () => {
+    const { sqlite, db, writes } = makeDb();
+    const T = 1_800_000_100;
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, version, updated_at) VALUES ('i55555555551', 'solo', 'active', 'cus_add1', 'sub_add1', NULL, 0, 0, 0, 1, 0)",
+      )
+      .run();
+    const logs: string[] = [];
+    const clocks = [T * 1000, (T + 2) * 1000];
+    let idx = 0;
+    const f = (async () =>
+      Response.json({
+        id: "sub_add1",
+        status: "trialing",
+        livemode: false,
+        created: T - 100,
+        trial_end: T + 30 * 86_400,
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: "cus_add1",
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      })) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => clocks[idx++] ?? (T + 2) * 1000,
+      log: (m) => logs.push(m),
+    });
+
+    expect(summary).toMatchObject({
+      scanned: 1,
+      eligible: 1,
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i55555555551"],
+    });
+    expect(writes).toEqual([]);
+    expect(logs.join("\n")).toContain(
+      "i55555555551: conflict (clock_boundary)",
+    );
+
+    // Subsequent delayed customer.updated(created = T + 1, pm = add) is NOT rejected by a stale T+2 watermark.
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_add_inflight",
+      customerId: "cus_add1",
+      created: T + 1,
+      pm: "pm_added_t1",
+      nowMs: (T + 3) * 1000,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555551'",
+        )
+        .get(),
+    ).toEqual({
+      has_payment_method: 1,
+      customer_has_payment_method: 1,
+      last_customer_event_created: T + 1,
+    });
+  });
+
+  it("inverse removal-in-flight: skips backfill write when expanded customer read crosses a whole-second boundary (or clock skews backward), so customer.updated(T+1, remove) applies cleanly", async () => {
+    const { sqlite, db, writes } = makeDb();
+    const T = 1_800_000_200;
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, version, updated_at) VALUES ('i55555555552', 'solo', 'active', 'cus_rm1', 'sub_rm1', NULL, 1, 0, 1, 1, 0)",
+      )
+      .run();
+    const clocks = [T * 1000, (T + 2) * 1000];
+    let idx = 0;
+    const f = (async () =>
+      Response.json({
+        id: "sub_rm1",
+        status: "trialing",
+        livemode: false,
+        created: T - 100,
+        trial_end: T + 30 * 86_400,
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: "cus_rm1",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_existing" },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      })) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => clocks[idx++] ?? (T + 2) * 1000,
+    });
+
+    expect(summary).toMatchObject({
+      scanned: 1,
+      eligible: 1,
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i55555555552"],
+    });
+    expect(writes).toEqual([]);
+
+    // Backward clock skew (endSec < startSec) also conflicts without writing.
+    const skewClocks = [T * 1000, (T - 1) * 1000];
+    let skewIdx = 0;
+    const skewSummary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => skewClocks[skewIdx++] ?? (T - 1) * 1000,
+    });
+    expect(skewSummary).toMatchObject({
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i55555555552"],
+    });
+    expect(writes).toEqual([]);
+
+    // Subsequent delayed customer.updated(created = T + 1, pm = remove) applies cleanly!
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_rm_inflight",
+      customerId: "cus_rm1",
+      created: T + 1,
+      pm: null,
+      nowMs: (T + 3) * 1000,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555552'",
+        )
+        .get(),
+    ).toEqual({
+      has_payment_method: 0,
+      customer_has_payment_method: 0,
+      last_customer_event_created: T + 1,
+    });
+  });
+
+  it("within-same-second control: stamps pre-fetch startSec watermark T; ignores T-60 and tie T removals while applying T+1 add and T+1 removal", async () => {
+    const { sqlite, db } = makeDb();
+    const T = 1_800_000_300;
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, version, updated_at) VALUES ('i55555555553', 'solo', 'active', 'cus_same1', 'sub_same1', NULL, 0, 0, 0, 1, 0)",
+      )
+      .run();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, version, updated_at) VALUES ('i55555555554', 'solo', 'active', 'cus_same2', 'sub_same2', NULL, 0, 0, 0, 1, 0)",
+      )
+      .run();
+
+    // Two rows, each fetched within the same second: T*1000+100 -> T*1000+400.
+    const clocks = [
+      T * 1000 + 100,
+      T * 1000 + 400,
+      T * 1000 + 100,
+      T * 1000 + 400,
+    ];
+    let idx = 0;
+    const f = (async (url: string) => {
+      const id = new URL(url).pathname.split("/").pop();
+      const isFirst = id === "sub_same1";
+      return Response.json({
+        id,
+        status: "trialing",
+        livemode: false,
+        created: T - 100,
+        trial_end: T + 30 * 86_400,
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: isFirst ? "cus_same1" : "cus_same2",
+          object: "customer",
+          invoice_settings: {
+            default_payment_method: isFirst ? "pm_same1" : null,
+          },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => clocks[idx++] ?? T * 1000 + 400,
+    });
+
+    expect(summary).toMatchObject({
+      scanned: 2,
+      eligible: 2,
+      updated: 2,
+      conflicts: 0,
+      conflictInstallIds: [],
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT price_observed_at, has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555553'",
+        )
+        .get(),
+    ).toEqual({
+      price_observed_at: T * 1000 + 100,
+      has_payment_method: 1,
+      customer_has_payment_method: 1,
+      last_customer_event_created: T,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT price_observed_at, has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555554'",
+        )
+        .get(),
+    ).toEqual({
+      price_observed_at: T * 1000 + 100,
+      has_payment_method: 0,
+      customer_has_payment_method: 0,
+      last_customer_event_created: T,
+    });
+
+    // Row 1 (has PM=1 at watermark T): delayed T-60 removal and tie T removal are ignored!
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_same_pre",
+      customerId: "cus_same1",
+      created: T - 60,
+      pm: null,
+      nowMs: (T + 2) * 1000,
+    });
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_same_tie",
+      customerId: "cus_same1",
+      created: T,
+      pm: null,
+      nowMs: (T + 2) * 1000,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555553'",
+        )
+        .get(),
+    ).toEqual({ has_payment_method: 1, last_customer_event_created: T });
+
+    // Row 1: strictly newer T+1 removal DOES apply!
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_same_rm_new",
+      customerId: "cus_same1",
+      created: T + 1,
+      pm: null,
+      nowMs: (T + 2) * 1000,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555553'",
+        )
+        .get(),
+    ).toEqual({
+      has_payment_method: 0,
+      customer_has_payment_method: 0,
+      last_customer_event_created: T + 1,
+    });
+
+    // Row 2 (has PM=0 at watermark T): strictly newer T+1 add DOES apply!
+    applyCustomerUpdatedEvent(sqlite, {
+      id: "evt_same_add_new",
+      customerId: "cus_same2",
+      created: T + 1,
+      pm: "pm_added_same2",
+      nowMs: (T + 2) * 1000,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT has_payment_method, customer_has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i55555555554'",
+        )
+        .get(),
+    ).toEqual({
+      has_payment_method: 1,
+      customer_has_payment_method: 1,
+      last_customer_event_created: T + 1,
     });
   });
 });
