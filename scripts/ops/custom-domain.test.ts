@@ -29,6 +29,10 @@ function makeFixture(
   opts: {
     row?: Partial<InstallDbRow>;
     hostsTable?: Record<string, string>;
+    claimsTable?: Record<
+      string,
+      { host: string; state: "binding" | "active" | "unbinding" }
+    >;
     installsByHost?: Record<string, string>;
     kv?: Record<string, string>;
     customHostname?: CustomHostnameRecord | null;
@@ -54,6 +58,10 @@ function makeFixture(
     [CONTENT_HOST]: ID,
     ...(opts.hostsTable ?? {}),
   };
+  const claimsTable: Record<
+    string,
+    { host: string; state: "binding" | "active" | "unbinding" }
+  > = { ...(opts.claimsTable ?? {}) };
   const kv = new Map<string, string>(
     Object.entries({
       [DEFAULT_HOST]: `shared:${ID}`,
@@ -84,16 +92,16 @@ function makeFixture(
           ? [row as unknown as Record<string, unknown>]
           : [];
       }
-      if (sql.includes("FROM hosts WHERE install_id")) {
-        const installId = String(params[0]);
-        const defaultH = String(params[1]);
-        const contentH = String(params[2]);
-        return Object.entries(hostsTable)
-          .filter(
-            ([h, owner]) =>
-              owner === installId && h !== defaultH && h !== contentH,
-          )
-          .map(([host]) => ({ host }));
+      if (sql.includes("FROM custom_domain_claims WHERE install_id")) {
+        const claim = claimsTable[String(params[0])];
+        return claim ? [claim] : [];
+      }
+      if (sql.includes("FROM custom_domain_claims WHERE host")) {
+        const target = String(params[0]);
+        const entry = Object.entries(claimsTable).find(
+          ([, c]) => c.host === target,
+        );
+        return entry ? [{ install_id: entry[0] }] : [];
       }
       if (sql.includes("FROM hosts WHERE host")) {
         const owner = hostsTable[String(params[0])];
@@ -557,42 +565,24 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(f.provisioning.setCustomDomain).not.toHaveBeenCalled();
   });
 
-  it("unbind requires a durable D1 ownership record, supports recovery via provisioning API when pending in hosts, and refuses unrecorded hostnames (R2 Findings 1 & 2)", async () => {
-    // 1. Recovery when installs.app_host is already on defaultHost BUT D1 `hosts`
-    //    still holds the durable pending-cleanup reservation -> submits recovery unbind job.
-    const recovery = makeFixture({
-      row: { app_host: DEFAULT_HOST },
-      hostsTable: { [CUSTOM]: ID },
-      customHostname: {
-        id: "ch_dangling",
-        hostname: CUSTOM,
-        status: "active",
-        ssl: { status: "active" },
-      },
-      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
-    });
-    const recRes = await runCustomDomain({
-      args: parseCliArgs([
-        "unbind",
-        "--env",
-        "staging",
-        "--install",
-        ID,
-        "--hostname",
-        CUSTOM,
-        "--apply",
-      ]),
-      cf: recovery.cf,
-      provisioning: recovery.provisioning,
-      log: recovery.log,
-    });
-    expect(recRes.applied).toBe(true);
-    expect(recRes.jobId).toBe("01JOBCUSTOMDOMAIN0000000001");
-    expect(recovery.writes).toEqual([`prov:${ID}:null`]);
-
-    // 2. Mistyped --hostname against a pending D1 `hosts` record fails closed.
-    await expect(
-      runCustomDomain({
+  it("unbind requires a durable D1 ownership record, supports recovery via provisioning API for binding/unbinding claims, and refuses unrecorded hostnames (R2 Findings 1 & 2)", async () => {
+    // 1. Recovery when installs.app_host is already on defaultHost BUT D1
+    //    `custom_domain_claims` still holds a 'binding' or 'unbinding' claim ->
+    //    submits recovery unbind job.
+    for (const claimState of ["unbinding", "binding"] as const) {
+      const recovery = makeFixture({
+        row: { app_host: DEFAULT_HOST },
+        hostsTable: { [CUSTOM]: ID },
+        claimsTable: { [ID]: { host: CUSTOM, state: claimState } },
+        customHostname: {
+          id: "ch_dangling",
+          hostname: CUSTOM,
+          status: "active",
+          ssl: { status: "active" },
+        },
+        turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+      });
+      const recRes = await runCustomDomain({
         args: parseCliArgs([
           "unbind",
           "--env",
@@ -600,17 +590,57 @@ describe("custom-domain operator flows (cloud #1090)", () => {
           "--install",
           ID,
           "--hostname",
-          "wrong.example.com",
+          CUSTOM,
           "--apply",
         ]),
         cf: recovery.cf,
         provisioning: recovery.provisioning,
         log: recovery.log,
-      }),
-    ).rejects.toThrow(/hostname mismatch/);
+      });
+      expect(recRes.applied).toBe(true);
+      expect(recRes.jobId).toBe("01JOBCUSTOMDOMAIN0000000001");
+      expect(recovery.writes).toEqual([`prov:${ID}:null`]);
 
-    // 3. No durable ownership record in installs.app_host OR D1 hosts -> refuses
-    //    even if a dangling CF Custom Hostname / Turnstile domain exists!
+      // 2. Mistyped --hostname against a pending D1 claim fails closed.
+      await expect(
+        runCustomDomain({
+          args: parseCliArgs([
+            "unbind",
+            "--env",
+            "staging",
+            "--install",
+            ID,
+            "--hostname",
+            "wrong.example.com",
+            "--apply",
+          ]),
+          cf: recovery.cf,
+          provisioning: recovery.provisioning,
+          log: recovery.log,
+        }),
+      ).rejects.toThrow(/hostname mismatch/);
+
+      // 4. Competing attach/activate while pending claim exists is refused.
+      await expect(
+        runCustomDomain({
+          args: parseCliArgs([
+            "attach",
+            "--env",
+            "staging",
+            "--install",
+            ID,
+            "--hostname",
+            "docs.finqore.com",
+            "--apply",
+          ]),
+          cf: recovery.cf,
+          log: recovery.log,
+        }),
+      ).rejects.toThrow(/unbind it before attaching/);
+    }
+
+    // 3. No durable ownership record in installs.app_host OR custom_domain_claims
+    //    -> refuses even if a dangling CF Custom Hostname / Turnstile domain exists!
     const unrecorded = makeFixture({
       row: { app_host: DEFAULT_HOST },
       customHostname: {
@@ -637,27 +667,91 @@ describe("custom-domain operator flows (cloud #1090)", () => {
         provisioning: unrecorded.provisioning,
         log: unrecorded.log,
       }),
-    ).rejects.toThrow(/no recorded custom domain in D1 installs or hosts/);
+    ).rejects.toThrow(
+      /no recorded custom domain in D1 installs or custom_domain_claims/,
+    );
     expect(unrecorded.writes).toEqual([]);
     expect(unrecorded.provisioning.setCustomDomain).not.toHaveBeenCalled();
+  });
 
-    // 4. Competing attach/activate while pending row exists in D1 `hosts` is refused.
+  it("does not mistake registered SITE_HOSTS in D1 hosts for pending custom APP_HOSTs across attach, status, activate, and unbind (R3 Finding 3)", async () => {
+    const siteHost = "docs.finqore.com";
+    const activeCh: CustomHostnameRecord = {
+      id: "ch_active",
+      hostname: CUSTOM,
+      status: "active",
+      ssl: { status: "active" },
+    };
+    const f = makeFixture({
+      row: { app_host: DEFAULT_HOST },
+      hostsTable: { [siteHost]: ID },
+      customHostname: activeCh,
+    });
+
+    // 1. status reports hostname: null (ignores siteHost in D1 hosts).
+    const statusRes = await runCustomDomain({
+      args: parseCliArgs(["status", "--env", "staging", "--install", ID]),
+      cf: f.cf,
+      lookupTxt: f.lookupTxt,
+      log: f.log,
+    });
+    expect(statusRes.hostname).toBeNull();
+
+    // 2. attach allows attaching CUSTOM alongside siteHost.
+    const attachRes = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+      ]),
+      cf: f.cf,
+      log: f.log,
+    });
+    expect(attachRes.hostname).toBe(CUSTOM);
+
+    // 3. activate allows activating CUSTOM alongside siteHost.
+    const activateRes = await runCustomDomain({
+      args: parseCliArgs([
+        "activate",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: f.cf,
+      provisioning: f.provisioning,
+      lookupTxt: f.lookupTxt,
+      log: f.log,
+    });
+    expect(activateRes.applied).toBe(true);
+    expect(f.writes).toEqual([`prov:${ID}:${CUSTOM}`]);
+
+    // 4. unbind refuses when no custom APP_HOST claim exists (never touches siteHost!).
     await expect(
       runCustomDomain({
         args: parseCliArgs([
-          "attach",
+          "unbind",
           "--env",
           "staging",
           "--install",
           ID,
-          "--hostname",
-          "docs.finqore.com",
           "--apply",
         ]),
-        cf: recovery.cf,
-        log: recovery.log,
+        cf: f.cf,
+        provisioning: f.provisioning,
+        log: f.log,
       }),
-    ).rejects.toThrow(/unbind it before attaching/);
+    ).rejects.toThrow(
+      /no recorded custom domain in D1 installs or custom_domain_claims/,
+    );
+    expect(f.provisioningCalls).toHaveLength(1);
   });
 
   it("createProvisioningClient polls R15 top-level status with wait=25000 in 1 poll for activate & unbind, and aborts cleanup on failed/403/500/timeout (Finding 2)", async () => {

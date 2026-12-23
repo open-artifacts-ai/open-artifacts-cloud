@@ -557,19 +557,29 @@ function assertActiveShared(row: InstallDbRow): void {
   }
 }
 
-async function loadPendingCustomHosts(
+interface CustomDomainClaimRow {
+  host: string;
+  state: "binding" | "active" | "unbinding";
+}
+
+async function loadCustomDomainClaim(
   cf: CustomDomainCfClient,
   dbId: string,
   installId: string,
-  defaultAppHost: string,
-  contentHost: string,
-): Promise<string[]> {
-  const rows = await cf.d1Query<{ host: string }>(
+): Promise<CustomDomainClaimRow | null> {
+  const rows = await cf.d1Query<Record<string, unknown>>(
     dbId,
-    "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3 ORDER BY host",
-    [installId, defaultAppHost, contentHost],
+    "SELECT host, state FROM custom_domain_claims WHERE install_id = ?1",
+    [installId],
   );
-  return rows.map((r) => r.host);
+  const row = rows[0];
+  if (!row || typeof row.host !== "string" || typeof row.state !== "string") {
+    return null;
+  }
+  return {
+    host: row.host,
+    state: row.state as CustomDomainClaimRow["state"],
+  };
 }
 
 async function assertNotHijacked(
@@ -579,6 +589,16 @@ async function assertNotHijacked(
   installId: string,
   hostname: string,
 ): Promise<void> {
+  const claimRows = await cf.d1Query<{ install_id: string }>(
+    dbId,
+    "SELECT install_id FROM custom_domain_claims WHERE host = ?1",
+    [hostname],
+  );
+  if (claimRows[0] && claimRows[0].install_id !== installId) {
+    throw new Refused(
+      `anti-hijack: ${hostname} is already claimed in D1 custom_domain_claims by ${claimRows[0].install_id}`,
+    );
+  }
   const hostRows = await cf.d1Query<{ install_id: string }>(
     dbId,
     "SELECT install_id FROM hosts WHERE host = ?1",
@@ -634,19 +654,14 @@ export async function runCustomDomain(
   if (args.subcommand === "attach") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
-    const pendingHosts = await loadPendingCustomHosts(
-      cf,
-      dbId,
-      args.installId,
-      defaultAppHost,
-      row.content_host,
-    );
+    const claim = await loadCustomDomainClaim(cf, dbId, args.installId);
     if (
       (row.app_host !== defaultAppHost && row.app_host !== hostname) ||
-      pendingHosts.some((h) => h !== hostname)
+      (claim !== null &&
+        (claim.host !== hostname || claim.state === "unbinding"))
     ) {
       throw new Refused(
-        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : pendingHosts[0]}; unbind it before attaching ${hostname}`,
+        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : (claim?.host ?? "")}; unbind it before attaching ${hostname}`,
       );
     }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
@@ -682,18 +697,10 @@ export async function runCustomDomain(
   }
 
   if (args.subcommand === "status") {
-    const pendingHosts = await loadPendingCustomHosts(
-      cf,
-      dbId,
-      args.installId,
-      defaultAppHost,
-      row.content_host,
-    );
+    const claim = await loadCustomDomainClaim(cf, dbId, args.installId);
     const hostname =
       args.hostname ??
-      (row.app_host !== defaultAppHost
-        ? row.app_host
-        : (pendingHosts[0] ?? null));
+      (row.app_host !== defaultAppHost ? row.app_host : (claim?.host ?? null));
     const [ch, oaVerifyTxt, widget, regRaw, defaultKv, contentKv, customKv] =
       await Promise.all([
         hostname
@@ -773,19 +780,14 @@ export async function runCustomDomain(
   if (args.subcommand === "activate") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
-    const pendingHosts = await loadPendingCustomHosts(
-      cf,
-      dbId,
-      args.installId,
-      defaultAppHost,
-      row.content_host,
-    );
+    const claim = await loadCustomDomainClaim(cf, dbId, args.installId);
     if (
       (row.app_host !== defaultAppHost && row.app_host !== hostname) ||
-      pendingHosts.some((h) => h !== hostname)
+      (claim !== null &&
+        (claim.host !== hostname || claim.state === "unbinding"))
     ) {
       throw new Refused(
-        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : pendingHosts[0]}; unbind it before activating ${hostname}`,
+        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : (claim?.host ?? "")}; unbind it before activating ${hostname}`,
       );
     }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
@@ -878,22 +880,16 @@ export async function runCustomDomain(
 
   // unbind
   assertActiveShared(row);
-  const pendingHosts = await loadPendingCustomHosts(
-    cf,
-    dbId,
-    args.installId,
-    defaultAppHost,
-    row.content_host,
-  );
+  const claim = await loadCustomDomainClaim(cf, dbId, args.installId);
   const durableHosts = [
     ...new Set([
       ...(row.app_host !== defaultAppHost ? [row.app_host] : []),
-      ...pendingHosts,
+      ...(claim ? [claim.host] : []),
     ]),
   ];
   if (durableHosts.length === 0) {
     throw new Refused(
-      `install ${args.installId} (${row.slug}) has no recorded custom domain in D1 installs or hosts`,
+      `install ${args.installId} (${row.slug}) has no recorded custom domain in D1 installs or custom_domain_claims`,
     );
   }
   if (args.hostname !== undefined && !durableHosts.includes(args.hostname)) {

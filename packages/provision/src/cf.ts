@@ -155,6 +155,7 @@ export interface Cf {
   turnstileUpdateDomains(
     widget: TurnstileWidget,
     domains: string[],
+    opts?: { signal?: AbortSignal },
   ): Promise<TurnstileWidget>;
   /** Look up a zone ID by exact zone name on this account (read-only). */
   zoneIdByName(zoneName: string): Promise<string | null>;
@@ -303,6 +304,8 @@ type CallInit = {
   maxBytes?: number;
   /** One try only: a create that is not idempotent (the caller re-lists first). */
   once?: boolean;
+  /** Optional abort signal bounding the request lifetime (e.g. lock lease TTL). */
+  signal?: AbortSignal;
 };
 
 /** The body, refused as soon as it passes `max` bytes (content-length or streamed). */
@@ -399,11 +402,21 @@ export function cfClient(o: {
     }
     let last: CfError | undefined;
     for (let i = 0; i < (init.once ? 1 : TRIES); i++) {
+      if (init.signal?.aborted)
+        throw init.signal.reason ?? new Error("aborted");
       if (i > 0) await sleep(500 * 2 ** (i - 1));
+      if (init.signal?.aborted)
+        throw init.signal.reason ?? new Error("aborted");
       let res: Response;
       try {
-        res = await f(`${API}${path}`, { method, headers, body });
+        res = await f(`${API}${path}`, {
+          method,
+          headers,
+          body,
+          ...(init.signal ? { signal: init.signal } : {}),
+        });
       } catch (e) {
+        if (init.signal?.aborted) throw init.signal.reason ?? e;
         last = new CfError(method, route, 0, `network: ${(e as Error).name}`);
         continue;
       }
@@ -844,7 +857,7 @@ export function cfClient(o: {
         throw new Error("Turnstile create returned no sitekey or secret");
       return { sitekey: r.sitekey, secret: r.secret };
     },
-    async turnstileUpdateDomains(widget, domains) {
+    async turnstileUpdateDomains(widget, domains, opts) {
       const r = await result<TurnstileWidget>(
         "PUT",
         `${acct}/challenges/widgets/${seg(widget.sitekey)}`,
@@ -854,6 +867,8 @@ export function cfClient(o: {
             mode: widget.mode ?? "managed",
             domains,
           },
+          once: true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         },
       );
       return {

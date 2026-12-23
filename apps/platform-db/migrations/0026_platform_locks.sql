@@ -6,3 +6,14 @@ CREATE TABLE IF NOT EXISTS platform_locks (
   expires_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- Durable lifecycle ledger for hosted custom APP_HOST subdomains (cloud #1090).
+-- Kept separate from `hosts` (which also holds published `SITE_HOSTS`) so
+-- pending bind/unbind recovery, Turnstile reconciliation, and anti-hijack
+-- checks never collide with published site hosts.
+CREATE TABLE IF NOT EXISTS custom_domain_claims (
+  install_id TEXT PRIMARY KEY,
+  host TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL CHECK (state IN ('binding', 'active', 'unbinding')),
+  updated_at INTEGER NOT NULL
+);

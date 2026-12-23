@@ -932,30 +932,8 @@ async function operate(
           committed.alreadyDefault &&
           committed.pendingCustomHosts.length === 0
         ) {
-          await jobStep(
-            ctx,
-            step,
-            jobId,
-            "custom_domain_cleanup_stale",
-            LEASED_STEP,
-            async () => {
-              await transient(
-                auditStatement(
-                  ctx,
-                  job.installId,
-                  "custom_domain.unbind",
-                  {
-                    appHost: committed.appHost,
-                    previousAppHost: committed.previousAppHost,
-                    noop: true,
-                  },
-                  jobId,
-                ).run(),
-              );
-              return { deleted: false, cleanedHosts: [] };
-            },
-            "update_vars",
-          );
+          // Genuine no-op unbind (already on default host with no active or
+          // pending custom_domain_claims row): do not emit custom_domain.unbind.
           break;
         }
         await jobStep(
@@ -1513,18 +1491,18 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid custom domain change");
     const defaultAppHost = `${row.slug}.${HOSTED_DOMAINS[env].app}`;
-    const pendingRows = await transient(
+    const claim = await transient(
       ctx.env.PLATFORM_DB.prepare(
-        "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3",
+        "SELECT host, state FROM custom_domain_claims WHERE install_id = ?1",
       )
-        .bind(job.install_id, defaultAppHost, row.content_host)
-        .all<{ host: string }>(),
+        .bind(job.install_id)
+        .first<{ host: string; state: string }>(),
     );
-    const pendingCustomHosts = pendingRows.results.map((r) => r.host);
     if (
       args.customHost !== null &&
       ((row.app_host !== defaultAppHost && row.app_host !== args.customHost) ||
-        pendingCustomHosts.some((h) => h !== args.customHost))
+        (claim !== null &&
+          (claim.host !== args.customHost || claim.state === "unbinding")))
     )
       throw refused(
         "unbind the current custom domain before attaching a new one",

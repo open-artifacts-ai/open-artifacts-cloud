@@ -1,9 +1,4 @@
-import {
-  canonicalJson,
-  HOSTED_DOMAINS,
-  isCustomAppHost,
-  sha256Hex,
-} from "@oa/provision";
+import { canonicalJson, isCustomAppHost, sha256Hex } from "@oa/provision";
 import { CUSTOM_DOMAIN_ACTION } from "@oa/provision/shared";
 import { INSTALL_ID_RE, REQUEST_ID_RE } from "@oa/provisioning-contract";
 import { z } from "zod";
@@ -93,25 +88,32 @@ export async function setCustomDomain(
     )
       throw new ApiError("invalid_state");
     const defaultAppHost = `${row.slug}.${env.APP_DOMAIN}`;
-    const contentHost =
-      row.content_host ??
-      `${row.slug}.${HOSTED_DOMAINS[env.OA_ENV === "prod" ? "prod" : "staging"].content}`;
-    const pendingRows = await env.PLATFORM_DB.prepare(
-      "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3",
+    const claim = await env.PLATFORM_DB.prepare(
+      "SELECT host, state FROM custom_domain_claims WHERE install_id = ?1",
     )
-      .bind(installId, defaultAppHost, contentHost)
-      .all<{ host: string }>();
-    const pendingCustomHosts = pendingRows.results.map((r) => r.host);
+      .bind(installId)
+      .first<{ host: string; state: string }>();
     if (customHost !== null) {
       if (
         (row.app_host &&
           row.app_host !== defaultAppHost &&
           row.app_host !== customHost) ||
-        pendingCustomHosts.some((h) => h !== customHost)
+        (claim !== null &&
+          (claim.host !== customHost || claim.state === "unbinding"))
       )
         throw new ApiError(
           "invalid_state",
           "unbind the current custom domain before attaching a new one",
+        );
+      const claimOwner = await env.PLATFORM_DB.prepare(
+        "SELECT install_id FROM custom_domain_claims WHERE host = ?1",
+      )
+        .bind(customHost)
+        .first<{ install_id: string }>();
+      if (claimOwner && claimOwner.install_id !== installId)
+        throw new ApiError(
+          "slug_taken",
+          "customHost is owned by another install",
         );
       const taken = await env.PLATFORM_DB.prepare(
         "SELECT install_id FROM hosts WHERE host = ?",
@@ -139,13 +141,16 @@ export async function setCustomDomain(
               guard(
                 env,
                 `SELECT 1 WHERE NOT EXISTS (
-                   SELECT 1 FROM hosts h
-                   WHERE h.install_id = ? AND h.host != ? AND h.host != ? AND h.host != ?
+                   SELECT 1 FROM custom_domain_claims c
+                   WHERE c.install_id = ? AND (c.host != ? OR c.state = 'unbinding')
+                 ) AND NOT EXISTS (
+                   SELECT 1 FROM custom_domain_claims c
+                   WHERE c.host = ? AND c.install_id != ?
                  )`,
                 installId,
-                defaultAppHost,
-                contentHost,
                 customHost,
+                customHost,
+                installId,
               ),
             ]
           : []),

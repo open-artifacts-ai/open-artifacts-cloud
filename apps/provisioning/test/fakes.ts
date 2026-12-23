@@ -64,6 +64,8 @@ const TABLES = [
   "sharing_home",
   "sharing_key",
   "install_versions",
+  "custom_domain_claims",
+  "platform_locks",
   "hosts",
   "shared_workspaces",
   "installs",
