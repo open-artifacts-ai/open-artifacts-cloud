@@ -5,6 +5,7 @@ import { keyId, publicFromPkcs8, signRequest } from "@oa/auth-core";
 import {
   CHECKOUT_QUOTE_TTL_MS,
   OFFER_CATALOG_REVISION,
+  signStripePayload,
 } from "@oa/billing-core";
 import { clearRegistryCache } from "@oa/broker-core";
 import {
@@ -98,6 +99,11 @@ function mockStripe(
     seq += 1;
     if (c.path === "/v1/customers")
       return Response.json({ id: `cus_new${seq}` });
+    if (c.path === "/v1/billing_portal/sessions")
+      return Response.json({
+        id: `bps_test_${seq}`,
+        url: `https://billing.stripe.com/p/session/bps_test_${seq}`,
+      });
     if (c.path === "/v1/checkout/sessions") {
       const priceId = c.form["line_items[0][price]"] ?? "";
       const qty = Number(c.form["line_items[0][quantity]"] ?? "1");
@@ -601,6 +607,182 @@ describe("POST /checkout bound quotes, Solo interval switching, and portal-card 
       502,
       { error: "bad_upstream" },
     ]);
+  });
+
+  it("refuses stale trial-conversion solo/year quote after second session converts to paid monthly Solo (409 quote_mismatch, 0 Stripe calls), then accepts fresh switch quote and never embeds raw sub_", async () => {
+    // 24h left on uncommitted no-card legacy Solo trial -> firstChargeAt is null (immediate charge).
+    const trialEnd = NOW + 24 * 3_600_000;
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, billing_interval, solo_checked_out, has_payment_method, pricing_legacy, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_conv1', 'sub_trialOld1', ?2, 'month', NULL, 0, 1, 1, 0)",
+      )
+      .bind(A, trialEnd)
+      .run();
+
+    const trialTier = await getTier();
+    expect(trialTier.offers.solo.year.firstChargeAt).toBeNull();
+    const staleYearQuote = trialTier.offers.solo.year.quote as string;
+    const decodeQuoteBody = (token: string) => {
+      const b64 = token.split(".")[0]!.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+      return JSON.parse(atob(b64 + pad)) as Record<string, unknown>;
+    };
+    const decodedTrial = decodeQuoteBody(staleYearQuote);
+    expect(decodedTrial.act).toBe("convert");
+    expect(decodedTrial.srcCom).toBe(0);
+    expect(decodedTrial.srcLeg).toBe(1);
+    expect(decodedTrial.srcSub).toMatch(/^[0-9a-f]{16}$/);
+    expect(String(decodedTrial.srcSub)).not.toContain("sub_");
+
+    // Second session converts the install to a committed paid monthly Solo with a new subscription ID.
+    await db
+      .prepare(
+        "UPDATE tiers SET stripe_subscription_id = 'sub_paidMonth2', billing_interval = 'month', solo_checked_out = 1, has_payment_method = 1, pricing_legacy = 0, version = version + 1 WHERE install_id = ?1",
+      )
+      .bind(A)
+      .run();
+
+    const calls = mockStripe();
+    // Submitting the original solo/year conversion quote MUST fail with 409 quote_mismatch and 0 Stripe calls!
+    const staleRes = await signedPost("/checkout", {
+      plan: "solo",
+      interval: "year",
+      quote: staleYearQuote,
+    });
+    expect([staleRes.status, await staleRes.json()]).toEqual([
+      409,
+      { error: "quote_mismatch" },
+    ]);
+    expect(calls).toEqual([]);
+
+    // Fetch fresh /tier -> act is now "switch_interval", srcCom = 1, srcSub is new 16-hex hash (never sub_).
+    const freshTier = await getTier();
+    const freshYearQuote = freshTier.offers.solo.year.quote as string;
+    const decodedSwitch = decodeQuoteBody(freshYearQuote);
+    expect(decodedSwitch.act).toBe("switch_interval");
+    expect(decodedSwitch.srcCom).toBe(1);
+    expect(decodedSwitch.srcLeg).toBe(0);
+    expect(decodedSwitch.srcSub).toMatch(/^[0-9a-f]{16}$/);
+    expect(decodedSwitch.srcSub).not.toBe(decodedTrial.srcSub);
+    expect(String(decodedSwitch.srcSub)).not.toContain("sub_");
+
+    // Submitting the fresh switch quote succeeds and creates the Stripe Checkout session!
+    const okRes = await signedPost("/checkout", {
+      plan: "solo",
+      interval: "year",
+      quote: freshYearQuote,
+    });
+    expect(okRes.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.form["line_items[0][price]"]).toBe("price_soloY50");
+  });
+});
+
+describe("POST /portal uncommitted trial guard & customer.updated end-to-end", () => {
+  it("refuses POST /portal on uncommitted no-card Solo trial (0 Stripe calls) and allows committed Solo trial", async () => {
+    const trialEnd = NOW + 15 * 86_400_000;
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, solo_checked_out, has_payment_method, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_uncom1', 'sub_uncom1', ?2, NULL, 0, 1, 0)",
+      )
+      .bind(A, trialEnd)
+      .run();
+
+    const calls = mockStripe();
+    const refused = await signedPost("/portal", {});
+    expect([refused.status, await refused.json()]).toEqual([
+      409,
+      { error: "no_customer" },
+    ]);
+    expect(calls).toEqual([]);
+
+    // Also refused while uncommitted Solo trial sits under a 30-day Business trial.
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'trial', solo_status = 'active', trial_ends_at = ?1 WHERE install_id = ?2",
+      )
+      .bind(NOW + 25 * 86_400_000, A)
+      .run();
+    const refusedUnderTrial = await signedPost("/portal", {});
+    expect([refusedUnderTrial.status, await refusedUnderTrial.json()]).toEqual([
+      409,
+      { error: "no_customer" },
+    ]);
+    expect(calls).toEqual([]);
+
+    // Once committed via has_payment_method = 1, POST /portal succeeds (200).
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'solo', has_payment_method = 1 WHERE install_id = ?1",
+      )
+      .bind(A)
+      .run();
+    const ok = await signedPost("/portal", {});
+    expect(ok.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.path).toBe("/v1/billing_portal/sessions");
+  });
+
+  it("customer.updated adding default_payment_method sets has_payment_method=1, refuses duplicate Solo /checkout (0 Stripe calls), and suppresses /solo/trial-ending", async () => {
+    const trialEnd = NOW + 3 * 86_400_000;
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, billing_interval, solo_checked_out, has_payment_method, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_custpm1', 'sub_custpm1', ?2, 'month', NULL, 0, 1, 0)",
+      )
+      .bind(A, trialEnd)
+      .run();
+
+    const payload = JSON.stringify({
+      id: "evt_cust_pm_add_1",
+      object: "event",
+      type: "customer.updated",
+      livemode: false,
+      created: Math.floor(NOW / 1000),
+      data: {
+        object: {
+          id: "cus_custpm1",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_portal_card_1" },
+          default_source: null,
+        },
+      },
+    });
+    const sig = await signStripePayload(payload, WHSEC, Math.floor(NOW / 1000));
+    const wh = await billing.fetch(
+      new Request("https://billing.open-artifacts-staging.app/stripe/webhook", {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "1.2.3.4",
+          "content-type": "application/json",
+          "stripe-signature": sig,
+        },
+        body: payload,
+      }) as Parameters<typeof billing.fetch>[0],
+      baseEnv(),
+    );
+    expect(wh.status).toBe(200);
+
+    // Duplicate Solo /checkout (same interval) is refused with 409 subscription_exists and 0 Stripe calls!
+    const calls = mockStripe();
+    const dup = await signedPost("/checkout", {
+      plan: "solo",
+      interval: "month",
+    });
+    expect([dup.status, await dup.json()]).toEqual([
+      409,
+      { error: "subscription_exists" },
+    ]);
+    expect(calls).toEqual([]);
+
+    // GET /solo/trial-ending suppresses the install now that customer PM is on file!
+    const ending = await billing.fetch(
+      new Request(
+        `${ORIGIN}/solo/trial-ending?from=${NOW}&to=${NOW + 7 * 86_400_000}`,
+      ) as Parameters<typeof billing.fetch>[0],
+      baseEnv(),
+    );
+    expect(ending.status).toBe(200);
+    expect(await ending.json()).toEqual({ installs: [], next: null });
   });
 });
 

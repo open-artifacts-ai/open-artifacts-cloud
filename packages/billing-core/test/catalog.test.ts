@@ -4,6 +4,8 @@ import {
   BUSINESS_MONTHLY_USD,
   CHECKOUT_QUOTE_TTL_MS,
   catalogPlanPriceCents,
+  checkoutQuoteAction,
+  customerHasDefaultPaymentMethod,
   EXPECTED_PRICE_SPECS,
   extractSubscriptionPriceSnapshot,
   issueAiTopupQuote,
@@ -15,6 +17,7 @@ import {
   OFFER_V2_PLAN_ALLOWANCES,
   SOLO_MONTHLY_USD,
   SOLO_YEARLY_USD,
+  sourceSubHash,
   TEAM_MONTHLY_USD,
   tierFromSubscription,
   verifyAiTopupQuote,
@@ -135,9 +138,52 @@ describe("Offer v2 catalog & expected Stripe price specs (#1089)", () => {
 });
 
 describe("bound Checkout quotes", () => {
-  it("issues and verifies a compact subscription quote (<1024 chars) and enforces expiry, install, terms, and charge timing", async () => {
+  it("sourceSubHash produces a 16-hex-char digest without raw sub_ prefix and checkoutQuoteAction classifies transitions", async () => {
+    expect(await sourceSubHash(null)).toBeNull();
+    expect(await sourceSubHash(undefined)).toBeNull();
+    expect(await sourceSubHash("")).toBeNull();
+    const h = await sourceSubHash("sub_secretTrial123");
+    expect(h).toMatch(/^[0-9a-f]{16}$/);
+    expect(h).not.toContain("sub_");
+    expect(await sourceSubHash("sub_secretTrial123")).toBe(h);
+    expect(await sourceSubHash("sub_otherSub456")).not.toBe(h);
+
+    expect(
+      checkoutQuoteAction(
+        { soloLive: true, inSoloTrial: true, lapsed: false },
+        "solo",
+      ),
+    ).toBe("convert");
+    expect(
+      checkoutQuoteAction(
+        { soloLive: true, inSoloTrial: false, lapsed: false },
+        "solo",
+      ),
+    ).toBe("switch_interval");
+    expect(
+      checkoutQuoteAction(
+        { soloLive: true, inSoloTrial: false, lapsed: false },
+        "team",
+      ),
+    ).toBe("upgrade");
+    expect(
+      checkoutQuoteAction(
+        { soloLive: false, inSoloTrial: false, lapsed: true },
+        "solo",
+      ),
+    ).toBe("restart");
+    expect(
+      checkoutQuoteAction(
+        { soloLive: false, inSoloTrial: false, lapsed: false },
+        "solo",
+      ),
+    ).toBe("new");
+  });
+
+  it("issues and verifies a compact subscription quote (<1024 chars) and enforces expiry, install, terms, source state, and charge timing", async () => {
     const trialEndMs = NOW + 10 * 86_400_000;
     const trialEndSec = Math.floor(trialEndMs / 1000);
+    const srcSub = await sourceSubHash("sub_trial_1");
     const quote = await issueCheckoutQuote(
       {
         installId: INSTALL,
@@ -146,6 +192,11 @@ describe("bound Checkout quotes", () => {
         amountCents: 500,
         currency: "usd",
         basis: "flat",
+        act: "convert",
+        srcSub,
+        srcInt: "month",
+        srcLeg: 1,
+        srcCom: 0,
         firstChargeAt: trialEndMs,
         expiresAt: NOW + CHECKOUT_QUOTE_TTL_MS,
       },
@@ -161,11 +212,57 @@ describe("bound Checkout quotes", () => {
       amountCents: 500,
       currency: "usd" as const,
       basis: "flat" as const,
+      act: "convert" as const,
+      srcSub,
+      srcInt: "month" as const,
+      srcLeg: 1 as const,
+      srcCom: 0 as const,
       trialEndSec,
     };
     expect(
       await verifyCheckoutQuote(quote as string, expected, SECRET, NOW),
     ).toBe(true);
+    // Changing action, source subscription, source interval, legacy flag, or commitment fails!
+    expect(
+      await verifyCheckoutQuote(
+        quote as string,
+        { ...expected, act: "switch_interval" },
+        SECRET,
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      await verifyCheckoutQuote(
+        quote as string,
+        { ...expected, srcSub: await sourceSubHash("sub_paid_2") },
+        SECRET,
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      await verifyCheckoutQuote(
+        quote as string,
+        { ...expected, srcInt: "year" },
+        SECRET,
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      await verifyCheckoutQuote(
+        quote as string,
+        { ...expected, srcLeg: 0 },
+        SECRET,
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      await verifyCheckoutQuote(
+        quote as string,
+        { ...expected, srcCom: 1 },
+        SECRET,
+        NOW,
+      ),
+    ).toBe(false);
     // Crossing below 49h (trialEndSec becomes null) fails verification!
     expect(
       await verifyCheckoutQuote(
@@ -321,9 +418,114 @@ describe("extractSubscriptionPriceSnapshot", () => {
       observedAt: NOW,
       offerRevision: LEGACY_OFFER_REVISION,
       pricingLegacy: 1,
+      preserveLegacy: false,
       transitionEndsAt: createdS * 1000 + LEGACY_TRANSITION_MS,
+      subHasPaymentMethod: 1,
+      customerHasPaymentMethod: null,
       hasPaymentMethod: 1,
       currentPeriodEnd: periodEndS * 1000,
+    });
+  });
+
+  it("reconciles customer-level default payment method from expanded customer and handles unexpanded strings", () => {
+    expect(customerHasDefaultPaymentMethod("cus_123")).toBeNull();
+    expect(customerHasDefaultPaymentMethod(null)).toBeNull();
+    expect(customerHasDefaultPaymentMethod({ id: "cus_123" })).toBeNull();
+    expect(
+      customerHasDefaultPaymentMethod({
+        id: "cus_123",
+        object: "customer",
+        invoice_settings: { default_payment_method: "pm_cust1" },
+        default_source: null,
+      }),
+    ).toBe(1);
+    expect(
+      customerHasDefaultPaymentMethod({
+        id: "cus_123",
+        object: "customer",
+        invoice_settings: { default_payment_method: null },
+        default_source: "card_1",
+      }),
+    ).toBe(1);
+    expect(
+      customerHasDefaultPaymentMethod({
+        id: "cus_123",
+        object: "customer",
+        invoice_settings: { default_payment_method: null },
+        default_source: null,
+      }),
+    ).toBe(0);
+
+    const snap = extractSubscriptionPriceSnapshot(
+      {
+        id: "sub_custpm1",
+        status: "trialing",
+        created: Math.floor(NOW / 1000),
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: "cus_123",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_123" },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      PRICES,
+      NOW,
+      false,
+    );
+    expect(snap).toMatchObject({
+      subHasPaymentMethod: 0,
+      customerHasPaymentMethod: 1,
+      hasPaymentMethod: 1,
+    });
+  });
+
+  it("returns pricingLegacy: null and preserveLegacy: true for unclassified prices or empty price maps", () => {
+    const snap = extractSubscriptionPriceSnapshot(
+      {
+        id: "sub_unclass1",
+        status: "active",
+        created: Math.floor(NOW / 1000),
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: "price_soloMLeg",
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      {},
+      NOW,
+      false,
+    );
+    expect(snap).toMatchObject({
+      unitAmountCents: 100,
+      pricingLegacy: null,
+      offerRevision: null,
+      preserveLegacy: true,
+      transitionEndsAt: null,
     });
   });
 

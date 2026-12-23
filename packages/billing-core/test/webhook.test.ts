@@ -4291,9 +4291,275 @@ describe("subscription pricing snapshots & grandfathered Solo (#1089)", () => {
       pricing_legacy: null,
       transition_ends_at: null,
       has_payment_method: null,
+      sub_has_payment_method: null,
       current_period_end: null,
       next_price_amount_cents: null,
       next_price_effective_at: null,
+    });
+  });
+
+  it("reconciles customer.updated and subscription payment methods with two-way override precedence and monotonic ordering", async () => {
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'solo', status = 'active', stripe_subscription_id = 'sub_Pm1', version = 1 WHERE install_id = ?",
+      )
+      .bind(A)
+      .run();
+
+    // 1. customer.updated adds customer default payment method -> has_payment_method = 1, version bumps, last_event_created untouched.
+    const r1 = await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_cust_1" },
+          default_source: null,
+        },
+        { created: T + 10 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(r1.status).toBe(200);
+    expect(await row(A)).toMatchObject({
+      customer_has_payment_method: 1,
+      sub_has_payment_method: null,
+      has_payment_method: 1,
+      version: 2,
+      last_event_created: null,
+      last_customer_event_created: T + 10,
+    });
+
+    // 2. subscription.updated with default_payment_method = null and unexpanded customer string keeps has_payment_method = 1 because customer_has_payment_method = 1!
+    await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_Pm1",
+          status: "trialing",
+          created: T,
+          trial_end: T + 20 * 86_400,
+          default_payment_method: null,
+          default_source: null,
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: PRICE_ENV.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        }),
+        { created: T + 5 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+    });
+
+    // 3. subscription.updated sets sub default_payment_method -> sub_has_payment_method = 1.
+    await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_Pm1",
+          status: "active",
+          created: T,
+          default_payment_method: "pm_sub_1",
+          default_source: null,
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: PRICE_ENV.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        }),
+        { created: T + 15 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 1,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+    });
+
+    // 4. customer.updated removes customer default PM while sub_has_payment_method = 1 -> has_payment_method REMAINS 1!
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        { created: T + 20 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 1,
+      customer_has_payment_method: 0,
+      has_payment_method: 1,
+    });
+
+    // 5. Out-of-order older customer.updated (created T + 12 < T + 20) is ignored as stale!
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_stale" },
+          default_source: null,
+        },
+        { created: T + 12 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      customer_has_payment_method: 0,
+      has_payment_method: 1,
+    });
+
+    // 6. Clearing sub_has_payment_method when customer_has_payment_method = 0 flips has_payment_method to 0!
+    await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_Pm1",
+          status: "active",
+          created: T,
+          default_payment_method: null,
+          default_source: null,
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: PRICE_ENV.STRIPE_PRICE_SOLO_MONTHLY_LEGACY,
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        }),
+        { created: T + 25 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 0,
+      has_payment_method: 0,
+    });
+
+    // 7. Adding customer default PM back and then removing it when sub_has_payment_method = 0 flips 1 -> 0!
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_cust_2" },
+          default_source: null,
+        },
+        { created: T + 30 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+    });
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        { created: T + 35 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 0,
+      has_payment_method: 0,
+    });
+  });
+
+  it("preserves existing pricing_legacy and transition_ends_at when webhook arrives with empty or unmapped prices", async () => {
+    const existingTransition = NOW + 250 * 86_400_000;
+    await db
+      .prepare(
+        "UPDATE tiers SET tier = 'solo', status = 'active', stripe_subscription_id = 'sub_LegUnmapped', price_id = 'price_SoloM1Leg', unit_amount_cents = 100, currency = 'usd', price_interval = 'month', pricing_basis = 'flat', price_source_subscription_id = 'sub_LegUnmapped', price_observed_at = 1, offer_revision = 'offer-v1-legacy', pricing_legacy = 1, transition_ends_at = ?1, next_price_amount_cents = 500, next_price_currency = 'usd', next_price_interval = 'month', next_price_interval_count = 1, next_price_effective_at = ?1, has_payment_method = 1, sub_has_payment_method = 1 WHERE install_id = ?2",
+      )
+      .bind(existingTransition, A)
+      .run();
+
+    // Deliver update with empty price map (`env` has no STRIPE_PRICE_* vars).
+    const r = await deliver(
+      event(
+        "customer.subscription.updated",
+        sub({
+          id: "sub_LegUnmapped",
+          status: "active",
+          created: T - 10,
+          default_payment_method: "pm_1",
+          metadata: { tier: "solo" },
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: "price_SoloM1Leg",
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        }),
+        { created: T + 10 },
+      ),
+      { env },
+    );
+    expect(r.status).toBe(200);
+    expect(await row(A)).toMatchObject({
+      unit_amount_cents: 100,
+      offer_revision: "offer-v1-legacy",
+      pricing_legacy: 1,
+      transition_ends_at: existingTransition,
+      next_price_amount_cents: 500,
+      next_price_effective_at: existingTransition,
     });
   });
 });

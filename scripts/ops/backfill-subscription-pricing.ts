@@ -32,6 +32,7 @@ const STRIPE = "https://api.stripe.com";
 const TEST_KEY = /^(sk|rk)_test_[A-Za-z0-9]{8,255}$/;
 const LIVE_KEY = /^rk_live_[A-Za-z0-9]{8,255}$/;
 const SUB_ID = /^sub_[A-Za-z0-9]{1,255}$/;
+const PRICE_ID = /^price_[A-Za-z0-9]{1,255}$/;
 
 export type BackfillEnv = "staging" | "prod";
 
@@ -41,6 +42,11 @@ export interface BackfillRow {
   tier: string | null;
   status: string | null;
   solo_checked_out: number | null;
+  version: number;
+  has_payment_method: number | null;
+  sub_has_payment_method: number | null;
+  customer_has_payment_method: number | null;
+  pricing_legacy: number | null;
   transition_ends_at: number | null;
 }
 
@@ -48,6 +54,8 @@ export interface BackfillSummary {
   scanned: number;
   eligible: number;
   updated: number;
+  conflicts: number;
+  conflictInstallIds: string[];
   skippedMissing: number;
   skippedTerminal: number;
   skippedNoSnapshot: number;
@@ -66,11 +74,56 @@ export interface BackfillOptions {
   log?: (msg: string) => void;
 }
 
+const REQUIRED_PRICE_FIELDS: readonly [keyof SnapshotPriceIds, string][] = [
+  ["soloMonthly", "STRIPE_PRICE_SOLO_MONTHLY"],
+  ["soloYearly", "STRIPE_PRICE_SOLO_YEARLY"],
+  ["soloMonthlyLegacy", "STRIPE_PRICE_SOLO_MONTHLY_LEGACY"],
+  ["soloYearlyLegacy", "STRIPE_PRICE_SOLO_YEARLY_LEGACY"],
+  ["team", "STRIPE_PRICE_TEAM"],
+  ["business", "STRIPE_PRICE_BUSINESS"],
+];
+
+const OPTIONAL_PRICE_FIELDS: readonly [keyof SnapshotPriceIds, string][] = [
+  ["teamYearly", "STRIPE_PRICE_TEAM_YEARLY"],
+  ["businessYearly", "STRIPE_PRICE_BUSINESS_YEARLY"],
+];
+
+export function assertCompleteCatalogPrices(prices: SnapshotPriceIds): void {
+  const seen = new Map<string, string>();
+  for (const [key, envName] of REQUIRED_PRICE_FIELDS) {
+    const val = prices[key];
+    if (typeof val !== "string" || !PRICE_ID.test(val))
+      throw new Refused(
+        `incomplete catalog price mapping: ${envName} must be a valid Stripe price_* ID`,
+      );
+    const prev = seen.get(val);
+    if (prev)
+      throw new Refused(
+        `catalog price collision between ${prev} and ${envName}`,
+      );
+    seen.set(val, envName);
+  }
+  for (const [key, envName] of OPTIONAL_PRICE_FIELDS) {
+    const val = prices[key];
+    if (val === undefined || val === "") continue;
+    if (typeof val !== "string" || !PRICE_ID.test(val))
+      throw new Refused(
+        `malformed catalog price mapping: ${envName} must be a valid Stripe price_* ID`,
+      );
+    const prev = seen.get(val);
+    if (prev)
+      throw new Refused(
+        `catalog price collision between ${prev} and ${envName}`,
+      );
+    seen.set(val, envName);
+  }
+}
+
 const SELECT_SUBS_SQL =
-  "SELECT install_id, stripe_subscription_id, tier, status, solo_checked_out, transition_ends_at FROM tiers WHERE stripe_subscription_id IS NOT NULL ORDER BY install_id";
+  "SELECT install_id, stripe_subscription_id, tier, status, solo_checked_out, version, has_payment_method, sub_has_payment_method, customer_has_payment_method, pricing_legacy, transition_ends_at FROM tiers WHERE stripe_subscription_id IS NOT NULL ORDER BY install_id";
 
 const UPDATE_SNAPSHOT_SQL =
-  "UPDATE tiers SET price_id = ?1, unit_amount_cents = ?2, currency = ?3, price_interval = ?4, interval_count = ?5, price_quantity = ?6, pricing_basis = ?7, price_source_subscription_id = ?8, price_observed_at = ?9, offer_revision = ?10, pricing_legacy = ?11, transition_ends_at = CASE WHEN ?11 = 1 THEN coalesce(transition_ends_at, ?12) ELSE NULL END, has_payment_method = ?13, current_period_end = ?14 WHERE install_id = ?15 AND stripe_subscription_id = ?16";
+  "UPDATE tiers SET price_id = ?1, unit_amount_cents = ?2, currency = ?3, price_interval = ?4, interval_count = ?5, price_quantity = ?6, pricing_basis = ?7, price_source_subscription_id = ?8, price_observed_at = ?9, offer_revision = coalesce(?10, offer_revision), pricing_legacy = CASE WHEN ?11 IS NULL THEN pricing_legacy ELSE ?11 END, transition_ends_at = CASE WHEN ?11 IS NULL THEN transition_ends_at WHEN ?11 = 1 THEN coalesce(transition_ends_at, ?12) ELSE NULL END, sub_has_payment_method = ?13, customer_has_payment_method = coalesce(?14, customer_has_payment_method), has_payment_method = CASE WHEN ?13 = 1 OR coalesce(?14, customer_has_payment_method, 0) = 1 THEN 1 ELSE 0 END, current_period_end = ?15 WHERE install_id = ?16 AND version = ?17 AND stripe_subscription_id = ?18 AND coalesce(has_payment_method, 0) = ?19 AND coalesce(sub_has_payment_method, 0) = ?20 AND coalesce(customer_has_payment_method, 0) = ?21 AND coalesce(pricing_legacy, -1) = ?22 AND transition_ends_at IS ?23 RETURNING install_id";
 
 export function assertStripeKeyForEnv(env: BackfillEnv, key: string): void {
   if (env === "prod") {
@@ -92,11 +145,14 @@ async function fetchSubscription(
 ): Promise<Record<string, unknown> | null> {
   if (!SUB_ID.test(subscriptionId))
     throw new Refused("invalid stripe_subscription_id in tiers row");
-  const res = await f(`${STRIPE}/v1/subscriptions/${subscriptionId}`, {
-    method: "GET",
-    headers: { authorization: `Bearer ${key}` },
-    redirect: "manual",
-  });
+  const res = await f(
+    `${STRIPE}/v1/subscriptions/${encodeURIComponent(subscriptionId)}?expand[]=customer`,
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${key}` },
+      redirect: "manual",
+    },
+  );
   if (res.status === 404) return null;
   if (!res.ok)
     throw new Refused(
@@ -118,6 +174,7 @@ export async function backfillSubscriptionPricing(
   opts: BackfillOptions,
 ): Promise<BackfillSummary> {
   assertStripeKeyForEnv(opts.env, opts.stripeKey);
+  assertCompleteCatalogPrices(opts.prices);
   const f = opts.fetch ?? fetch;
   const now = opts.now ?? (() => Date.now());
   const log = opts.log ?? (() => {});
@@ -127,6 +184,8 @@ export async function backfillSubscriptionPricing(
     scanned: rows.length,
     eligible: 0,
     updated: 0,
+    conflicts: 0,
+    conflictInstallIds: [],
     skippedMissing: 0,
     skippedTerminal: 0,
     skippedNoSnapshot: 0,
@@ -167,15 +226,19 @@ export async function backfillSubscriptionPricing(
       log(`${row.install_id}: skipped (no extractable pricing snapshot)`);
       continue;
     }
-    const hasPm: 0 | 1 =
-      snap.hasPaymentMethod === 1 || row.solo_checked_out === 1 ? 1 : 0;
+    const subPm: 0 | 1 = snap.subHasPaymentMethod;
+    const custPm: 0 | 1 | null = snap.customerHasPaymentMethod;
+    const effectiveHasPm: 0 | 1 =
+      subPm === 1 || (custPm ?? row.customer_has_payment_method ?? 0) === 1
+        ? 1
+        : 0;
     summary.eligible += 1;
-    const desc = `amount=${String(snap.unitAmountCents)} ${String(snap.currency)}/${String(snap.priceInterval)} basis=${snap.pricingBasis} legacy=${snap.pricingLegacy} hasPm=${hasPm}`;
+    const desc = `amount=${String(snap.unitAmountCents)} ${String(snap.currency)}/${String(snap.priceInterval)} basis=${snap.pricingBasis} legacy=${String(snap.pricingLegacy)} subPm=${subPm} custPm=${String(custPm)} hasPm=${effectiveHasPm}`;
     if (!opts.apply) {
       log(`${row.install_id}: [dry-run] would backfill (${desc})`);
       continue;
     }
-    await opts.db.all(UPDATE_SNAPSHOT_SQL, [
+    const written = await opts.db.all(UPDATE_SNAPSHOT_SQL, [
       snap.priceId,
       snap.unitAmountCents,
       snap.currency,
@@ -188,17 +251,30 @@ export async function backfillSubscriptionPricing(
       snap.offerRevision,
       snap.pricingLegacy,
       snap.transitionEndsAt,
-      hasPm,
+      subPm,
+      custPm,
       snap.currentPeriodEnd,
       row.install_id,
+      row.version,
       row.stripe_subscription_id,
+      row.has_payment_method ?? 0,
+      row.sub_has_payment_method ?? 0,
+      row.customer_has_payment_method ?? 0,
+      row.pricing_legacy ?? -1,
+      row.transition_ends_at,
     ]);
-    summary.updated += 1;
-    log(`${row.install_id}: updated (${desc})`);
+    if (written.length === 1) {
+      summary.updated += 1;
+      log(`${row.install_id}: updated (${desc})`);
+    } else {
+      summary.conflicts += 1;
+      summary.conflictInstallIds.push(row.install_id);
+      log(`${row.install_id}: conflict (row changed concurrently; retry)`);
+    }
   }
 
   log(
-    `summary (${opts.apply ? "apply" : "dry-run"}): scanned=${summary.scanned} eligible=${summary.eligible} updated=${summary.updated} missing=${summary.skippedMissing} terminal=${summary.skippedTerminal} no_snapshot=${summary.skippedNoSnapshot}`,
+    `summary (${opts.apply ? "apply" : "dry-run"}): scanned=${summary.scanned} eligible=${summary.eligible} updated=${summary.updated} conflicts=${summary.conflicts} missing=${summary.skippedMissing} terminal=${summary.skippedTerminal} no_snapshot=${summary.skippedNoSnapshot}`,
   );
   return summary;
 }

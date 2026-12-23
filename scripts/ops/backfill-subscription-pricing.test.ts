@@ -112,6 +112,8 @@ describe("backfillSubscriptionPricing", () => {
       scanned: 1,
       eligible: 1,
       updated: 0,
+      conflicts: 0,
+      conflictInstallIds: [],
       skippedMissing: 0,
       skippedTerminal: 0,
       skippedNoSnapshot: 0,
@@ -276,6 +278,8 @@ describe("backfillSubscriptionPricing", () => {
       scanned: 5,
       eligible: 3,
       updated: 3,
+      conflicts: 0,
+      conflictInstallIds: [],
       skippedMissing: 1,
       skippedTerminal: 1,
       skippedNoSnapshot: 0,
@@ -401,5 +405,265 @@ describe("backfillSubscriptionPricing", () => {
     const badProd = exec(["prod"], "sk_live_notareal9999");
     expect(badProd.status).toBe(1);
     expect(badProd.stdout + badProd.stderr).not.toContain("sk_live_notareal");
+  });
+
+  it("expands customer on Stripe read and reconciles customer-level default_payment_method when subscription overrides are null", async () => {
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('i11111111111', 'solo', 'active', 'cus_cust1', 'sub_custpm1', 2, 10)",
+      )
+      .run();
+    const seenUrls: string[] = [];
+    const createdS = 1_760_000_000;
+    const f = (async (url: string) => {
+      seenUrls.push(url);
+      return Response.json({
+        id: "sub_custpm1",
+        status: "trialing",
+        livemode: false,
+        created: createdS,
+        trial_end: createdS + 30 * 86_400,
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: "cus_cust1",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_123" },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => 1_765_000_000_000,
+    });
+    expect(seenUrls).toHaveLength(1);
+    expect(
+      new URL(seenUrls[0] as string).searchParams.getAll("expand[]"),
+    ).toEqual(["customer"]);
+    expect(summary).toMatchObject({ updated: 1, conflicts: 0 });
+    const row = sqlite
+      .prepare("SELECT * FROM tiers WHERE install_id = 'i11111111111'")
+      .get() as Record<string, unknown>;
+    expect(row).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+      pricing_legacy: 1,
+    });
+  });
+
+  it("optimistic CAS refuses concurrent version/has_payment_method update during Stripe read and reports updated: 0, conflicts: 1", async () => {
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, has_payment_method, version, updated_at) VALUES ('i11111111111', 'solo', 'active', 'cus_cas1', 'sub_cas1', 0, 2, 10)",
+      )
+      .run();
+    const createdS = 1_760_000_000;
+    const f = (async () => {
+      // Concurrent webhook advances row version 2 -> 3 with newer has_payment_method = 1!
+      sqlite
+        .prepare(
+          "UPDATE tiers SET version = 3, has_payment_method = 1, customer_has_payment_method = 1 WHERE install_id = 'i11111111111'",
+        )
+        .run();
+      return Response.json({
+        id: "sub_cas1",
+        status: "trialing",
+        livemode: false,
+        created: createdS,
+        default_payment_method: null,
+        default_source: null,
+        customer: {
+          id: "cus_cas1",
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+    });
+    expect(summary).toMatchObject({
+      scanned: 1,
+      eligible: 1,
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i11111111111"],
+    });
+    const row = sqlite
+      .prepare("SELECT * FROM tiers WHERE install_id = 'i11111111111'")
+      .get() as Record<string, unknown>;
+    expect(row).toMatchObject({
+      version: 3,
+      has_payment_method: 1,
+      customer_has_payment_method: 1,
+      unit_amount_cents: null,
+    });
+  });
+
+  it("optimistic CAS refuses concurrent stripe_subscription_id change during Stripe read and reports updated: 0, conflicts: 1", async () => {
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('i22222222222', 'solo', 'active', 'cus_cas2', 'sub_old1', 2, 10)",
+      )
+      .run();
+    const createdS = 1_760_000_000;
+    const f = (async () => {
+      // Concurrent Checkout replaces stripe_subscription_id during Stripe read!
+      sqlite
+        .prepare(
+          "UPDATE tiers SET stripe_subscription_id = 'sub_new2' WHERE install_id = 'i22222222222'",
+        )
+        .run();
+      return Response.json({
+        id: "sub_old1",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_1",
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+    });
+    expect(summary).toMatchObject({
+      scanned: 1,
+      eligible: 1,
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i22222222222"],
+    });
+    const row = sqlite
+      .prepare("SELECT * FROM tiers WHERE install_id = 'i22222222222'")
+      .get() as Record<string, unknown>;
+    expect(row).toMatchObject({
+      stripe_subscription_id: "sub_new2",
+      unit_amount_cents: null,
+    });
+  });
+
+  it("refuses empty, partial, or colliding catalog price maps before any Stripe calls or DB writes", async () => {
+    const { sqlite, db, writes } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, pricing_legacy, version, updated_at) VALUES ('i33333333333', 'solo', 'active', 'cus_cat1', 'sub_cat1', 1, 1, 0)",
+      )
+      .run();
+    let fetchCalled = false;
+    const f = (async () => {
+      fetchCalled = true;
+      return Response.json({});
+    }) as unknown as typeof fetch;
+
+    // Empty price map
+    await expect(
+      backfillSubscriptionPricing({
+        env: "staging",
+        db,
+        stripeKey: TEST_KEY,
+        prices: {},
+        apply: true,
+        fetch: f,
+      }),
+    ).rejects.toThrow(Refused);
+
+    // Partial price map (missing soloMonthlyLegacy)
+    const { soloMonthlyLegacy: _omitted, ...partial } = PRICES;
+    await expect(
+      backfillSubscriptionPricing({
+        env: "staging",
+        db,
+        stripeKey: TEST_KEY,
+        prices: partial,
+        apply: true,
+        fetch: f,
+      }),
+    ).rejects.toThrow(Refused);
+
+    // Colliding legacy/current price IDs
+    await expect(
+      backfillSubscriptionPricing({
+        env: "staging",
+        db,
+        stripeKey: TEST_KEY,
+        prices: { ...PRICES, soloMonthlyLegacy: PRICES.soloMonthly },
+        apply: true,
+        fetch: f,
+      }),
+    ).rejects.toThrow(Refused);
+
+    expect(fetchCalled).toBe(false);
+    expect(writes).toEqual([]);
+    const row = sqlite
+      .prepare(
+        "SELECT pricing_legacy FROM tiers WHERE install_id = 'i33333333333'",
+      )
+      .get() as { pricing_legacy: number };
+    expect(row.pricing_legacy).toBe(1);
   });
 });

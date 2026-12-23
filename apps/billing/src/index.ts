@@ -52,6 +52,7 @@ import {
   CHECKOUT_QUOTE_TTL_MS,
   type CheckoutTier,
   catalogPlanPriceCents,
+  checkoutQuoteAction,
   clearCustomerCredit,
   createAiTopupCheckoutSession,
   createCheckoutSession,
@@ -98,6 +99,7 @@ import {
   setCustomerEmail,
   setSeatQuantity,
   setSubscriptionQuantity,
+  sourceSubHash,
   TEAM_MONTHLY_CENTS,
   TEAM_YEARLY_CENTS,
   TIERS_OF_MAX,
@@ -203,6 +205,8 @@ interface TierRow {
   has_customer: number;
   /** 1 when tiers.stripe_subscription_id is set, else 0 (never exposed). */
   has_subscription: number;
+  /** Internal subscription id used ONLY for hashed quote binding (NEVER serialized). */
+  stripe_subscription_id: string | null;
   /** tiers.solo_checked_out: 1 once a Checkout put a card on file, else null. */
   solo_checked_out: number | null;
   /** tiers.has_payment_method: 1 when card committed via Checkout or Portal. */
@@ -387,6 +391,65 @@ function subscriptionPriceOf(r: TierRow | null): SubscriptionPriceView | null {
   };
 }
 
+interface QuoteSourceRow {
+  tier: string | null;
+  status: string | null;
+  stripe_subscription_id: string | null;
+  solo_trial_ends_at: number | null;
+  solo_status: string | null;
+  solo_checked_out: number | null;
+  has_payment_method: number | null;
+  billing_interval: string | null;
+  pricing_legacy: number | null;
+}
+
+/**
+ * Computes the canonical quote-binding source context (action inputs, hashed
+ * subscription identity, source interval, legacy flag, and commitment state)
+ * shared between offer issuance (`buildOffers`) and `POST /checkout`.
+ */
+async function checkoutSourceContext(r: QuoteSourceRow | null, now: number) {
+  const hasSub = Boolean(r?.stripe_subscription_id);
+  const committed =
+    r !== null &&
+    r.status !== "lapsed" &&
+    (r.solo_checked_out === 1 || r.has_payment_method === 1);
+  const heldSolo = r !== null && (r.tier === "solo" || r.tier === "trial");
+  const soloState = r?.tier === "trial" ? r.solo_status : r?.status;
+  const soloLive =
+    hasSub && heldSolo && (soloState === "active" || soloState === "past_due");
+  const inSoloTrial =
+    soloLive &&
+    soloState === "active" &&
+    !committed &&
+    r?.solo_trial_ends_at != null &&
+    r.solo_trial_ends_at > now;
+  const lapsed =
+    r !== null &&
+    (r.status === "lapsed" ||
+      (r.tier === "trial" && r.solo_status === "lapsed"));
+  const srcInt: BillingInterval | null =
+    r?.billing_interval === "month" || r?.billing_interval === "year"
+      ? r.billing_interval
+      : null;
+  const srcLeg: 0 | 1 = r?.pricing_legacy === 1 ? 1 : 0;
+  const srcCom: 0 | 1 = committed ? 1 : 0;
+  const srcSub = await sourceSubHash(r?.stripe_subscription_id);
+  return {
+    hasSub,
+    committed,
+    heldSolo,
+    soloState,
+    soloLive,
+    inSoloTrial,
+    lapsed,
+    srcSub,
+    srcInt,
+    srcLeg,
+    srcCom,
+  };
+}
+
 /**
  * Builds the offer catalog for GET /tier and POST /trial/start, emitting ONLY
  * offer slots that POST /checkout (and POST /ai/topup-checkout) will actually
@@ -402,20 +465,8 @@ async function buildOffers(
   const expiresAt = now + CHECKOUT_QUOTE_TTL_MS;
   const secret = quoteSecret(env);
 
-  const hasSub = Boolean(r && r.has_subscription === 1);
-  const hasPm = Boolean(
-    r && (r.has_payment_method === 1 || r.solo_checked_out === 1),
-  );
-  const heldSolo = r !== null && (r.tier === "solo" || r.tier === "trial");
-  const soloState = r?.tier === "trial" ? r.solo_status : r?.status;
-  const soloLive =
-    hasSub && heldSolo && (soloState === "active" || soloState === "past_due");
-  const inSoloTrial =
-    soloLive &&
-    soloState === "active" &&
-    !hasPm &&
-    r?.solo_trial_ends_at != null &&
-    r.solo_trial_ends_at > now;
+  const src = await checkoutSourceContext(r, now);
+  const { hasSub, soloLive, inSoloTrial, lapsed } = src;
   const liveTeamOrBiz =
     hasSub &&
     (r?.tier === "team" || r?.tier === "business") &&
@@ -425,10 +476,7 @@ async function buildOffers(
     !liveTeamOrBiz &&
     !suspended &&
     (r?.tier === "team" || r?.tier === "business");
-  const soloInterval: BillingInterval | null =
-    r?.billing_interval === "month" || r?.billing_interval === "year"
-      ? r.billing_interval
-      : null;
+  const soloInterval = src.srcInt;
 
   const allowSoloMonth =
     !suspended &&
@@ -456,6 +504,7 @@ async function buildOffers(
     basis: QuoteBasis,
     firstChargeAt: number | null,
   ): Promise<OfferQuoteView> => {
+    const act = checkoutQuoteAction({ soloLive, inSoloTrial, lapsed }, plan);
     const quote = await issueCheckoutQuote(
       {
         installId: install,
@@ -464,6 +513,11 @@ async function buildOffers(
         amountCents,
         currency: "usd",
         basis,
+        act,
+        srcSub: src.srcSub,
+        srcInt: src.srcInt,
+        srcLeg: src.srcLeg,
+        srcCom: src.srcCom,
         firstChargeAt,
         expiresAt,
       },
@@ -604,7 +658,8 @@ function view(
       asOf: now,
     };
   const hasPaymentMethod =
-    r.has_payment_method === 1 || r.solo_checked_out === 1;
+    r.status !== "lapsed" &&
+    (r.has_payment_method === 1 || r.solo_checked_out === 1);
   return {
     tier: r.tier,
     status: r.status,
@@ -660,7 +715,7 @@ async function tierView(
 }
 
 const COLS =
-  "tier, status, trial_ends_at, grace_until, solo_trial_ends_at, solo_status, (stripe_customer_id IS NOT NULL) AS has_customer, (stripe_subscription_id IS NOT NULL) AS has_subscription, solo_checked_out, has_payment_method, cancels_at, renews_at, billing_interval, unit_amount_cents, currency, price_interval, interval_count, price_quantity, pricing_basis, price_observed_at, pricing_legacy, transition_ends_at, current_period_end, next_price_amount_cents, next_price_currency, next_price_interval, next_price_interval_count, next_price_effective_at, version";
+  "tier, status, trial_ends_at, grace_until, solo_trial_ends_at, solo_status, (stripe_customer_id IS NOT NULL) AS has_customer, (stripe_subscription_id IS NOT NULL) AS has_subscription, stripe_subscription_id, solo_checked_out, has_payment_method, cancels_at, renews_at, billing_interval, unit_amount_cents, currency, price_interval, interval_count, price_quantity, pricing_basis, price_observed_at, pricing_legacy, transition_ends_at, current_period_end, next_price_amount_cents, next_price_currency, next_price_interval, next_price_interval_count, next_price_effective_at, version";
 // The read records last_read_at on the install's own row and writes nothing
 // when there is no row (create writes rows, not this route).
 const READ_SQL = `UPDATE tiers SET last_read_at = ?2 WHERE install_id = ?1 RETURNING ${COLS}`;
@@ -831,10 +886,10 @@ const PRICE_ID = /^price_[A-Za-z0-9]{1,255}$/;
 // Version 0 is what GET /tier shows for no row, so the view is unchanged.
 const ENSURE_ROW_SQL =
   "INSERT INTO tiers (install_id, tier, status, version, updated_at) VALUES (?1, 'solo', 'active', 0, ?2) ON CONFLICT (install_id) DO NOTHING";
-const CUSTOMER_SQL =
-  "SELECT stripe_customer_id FROM tiers WHERE install_id = ?1";
+const PORTAL_SQL =
+  "SELECT stripe_customer_id, tier, status, stripe_subscription_id, solo_trial_ends_at, solo_status, solo_checked_out, has_payment_method FROM tiers WHERE install_id = ?1";
 const SUBSCRIPTION_SQL =
-  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status, solo_checked_out, has_payment_method, billing_interval FROM tiers WHERE install_id = ?1";
+  "SELECT stripe_subscription_id, status, tier, solo_trial_ends_at, solo_status, solo_checked_out, has_payment_method, billing_interval, pricing_legacy FROM tiers WHERE install_id = ?1";
 // Only where none is mapped yet: a concurrent winner's id is kept.
 const CLOCK_SQL =
   "SELECT stripe_customer_id, stripe_test_clock_id FROM tiers WHERE install_id = ?1";
@@ -1105,35 +1160,12 @@ async function checkout(
   const now = Date.now();
   const held = await env.BILLING_DB.prepare(SUBSCRIPTION_SQL)
     .bind(install)
-    .first<{
-      stripe_subscription_id: string | null;
-      status: string;
-      tier: string | null;
-      solo_trial_ends_at: number | null;
-      solo_status: string | null;
-      solo_checked_out: number | null;
-      has_payment_method: number | null;
-      billing_interval: string | null;
-    }>();
+    .first<QuoteSourceRow>();
   const resolvedInterval: BillingInterval =
     plan === "solo" ? (interval as BillingInterval) : yearly ? "year" : "month";
-  const heldSolo = held?.tier === "solo" || held?.tier === "trial";
-  const soloState = held?.tier === "trial" ? held.solo_status : held?.status;
-  const soloLive =
-    Boolean(held?.stripe_subscription_id) &&
-    heldSolo &&
-    (soloState === "active" || soloState === "past_due");
-  const hasPm = held?.solo_checked_out === 1 || held?.has_payment_method === 1;
-  const inSoloTrial =
-    soloLive &&
-    soloState === "active" &&
-    !hasPm &&
-    held?.solo_trial_ends_at != null &&
-    held.solo_trial_ends_at > now;
-  const heldInterval: BillingInterval | null =
-    held?.billing_interval === "month" || held?.billing_interval === "year"
-      ? held.billing_interval
-      : null;
+  const src = await checkoutSourceContext(held, now);
+  const { soloLive, inSoloTrial, lapsed } = src;
+  const heldInterval = src.srcInt;
   const canSwitchSoloInterval =
     plan === "solo" &&
     soloLive &&
@@ -1179,8 +1211,13 @@ async function checkout(
   const expectedAmountCents = catalogPlanPriceCents(plan, resolvedInterval);
   const expectedBasis: QuoteBasis =
     plan === "solo" ? "flat" : perMember ? "per_member" : "per_creator";
+  const expectedAct = checkoutQuoteAction(
+    { soloLive, inSoloTrial, lapsed },
+    plan,
+  );
   // When a bound quote is supplied, ALWAYS verify it (signature, expiry,
-  // catalog price, basis, and charge timing) before any Stripe call.
+  // catalog price, basis, quoted action, source commitment state, and charge
+  // timing) before any Stripe call.
   if (quote !== undefined) {
     const ok = await verifyCheckoutQuote(
       quote as string,
@@ -1191,6 +1228,11 @@ async function checkout(
         amountCents: expectedAmountCents,
         currency: "usd",
         basis: expectedBasis,
+        act: expectedAct,
+        srcSub: src.srcSub,
+        srcInt: src.srcInt,
+        srcLeg: src.srcLeg,
+        srcCom: src.srcCom,
         trialEndSec: trialEnd ?? null,
       },
       quoteSecret(env),
@@ -1287,13 +1329,33 @@ async function portal(
   install: string,
   appHost: string,
   body: Record<string, unknown>,
+  now: number,
 ) {
-  const row = await env.BILLING_DB.prepare(CUSTOMER_SQL)
-    .bind(install)
-    .first<{ stripe_customer_id: string | null }>();
+  const row = await env.BILLING_DB.prepare(PORTAL_SQL).bind(install).first<{
+    stripe_customer_id: string | null;
+    tier: string | null;
+    status: string | null;
+    stripe_subscription_id: string | null;
+    solo_trial_ends_at: number | null;
+    solo_status: string | null;
+    solo_checked_out: number | null;
+    has_payment_method: number | null;
+  }>();
   const customerId = row?.stripe_customer_id;
   if (!customerId) {
     console.log("billing portal no_customer", install);
+    return bad("no_customer", 409);
+  }
+  const inUncommittedSoloTrial =
+    Boolean(row.stripe_subscription_id) &&
+    (row.tier === "solo" || row.tier === "trial") &&
+    (row.tier === "trial" ? row.solo_status : row.status) === "active" &&
+    row.solo_checked_out !== 1 &&
+    row.has_payment_method !== 1 &&
+    row.solo_trial_ends_at != null &&
+    row.solo_trial_ends_at > now;
+  if (inUncommittedSoloTrial) {
+    console.log("billing portal trial_uncommitted", install);
     return bad("no_customer", 409);
   }
   const cfg = stripeConfig(env);
@@ -3540,7 +3602,7 @@ export default {
           return route === "POST /checkout"
             ? await checkout(env, install, appHost, body)
             : route === "POST /portal"
-              ? await portal(env, install, appHost, body)
+              ? await portal(env, install, appHost, body, now)
               : await aiTopupCheckout(env, install, appHost, body, now);
         } catch (e) {
           if (e instanceof StripeFailure) return e.res;

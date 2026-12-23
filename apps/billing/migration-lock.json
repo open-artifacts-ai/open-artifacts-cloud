@@ -15,6 +15,6 @@
     "0011_contacts.sql": "e3d0db464cd7d3efac4718affd4f9d82f13f8b24c4d3618943b608b17e2b10b4",
     "0012_ai_credits.sql": "ab14379d83c19c1cd50754f9edbd5244675030def04856683af85c75815acbf2",
     "0013_ai_credits_offer_v2.sql": "bbe51565b877a99584aae6b06d1c0ff7d68fe00224d0b0664c38f683f9198802",
-    "0014_subscription_pricing.sql": "ad76303d4c0ed10ab904df8f728fa7e98742964e35e5a6729d6e2acd9604eb72"
+    "0014_subscription_pricing.sql": "bcd3ecb944b9829f2ebd6da99b84639afd7ae436a4597282460d43740507748d"
   }
 }

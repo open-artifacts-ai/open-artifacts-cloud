@@ -176,8 +176,61 @@ export function catalogPlanPriceCents(
 // ------------------------------------------------- bound Checkout quotes
 
 const QUOTE_DOMAIN = "oa-billing-quote-v1:";
+const SUB_HASH_DOMAIN = "oa-billing-sub-v1:";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+export type CheckoutQuoteAction =
+  | "convert"
+  | "switch_interval"
+  | "upgrade"
+  | "restart"
+  | "new";
+
+export interface CheckoutQuoteActionState {
+  soloLive: boolean;
+  inSoloTrial: boolean;
+  lapsed: boolean;
+}
+
+/**
+ * Computes a domain-separated 16-hex-char SHA-256 digest of a Stripe
+ * subscription ID for binding quotes without ever embedding raw `sub_*` IDs.
+ */
+export async function sourceSubHash(
+  subId: string | null | undefined,
+): Promise<string | null> {
+  if (typeof subId !== "string" || subId.length === 0) return null;
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      encoder.encode(`${SUB_HASH_DOMAIN}${subId}`),
+    ),
+  );
+  let hex = "";
+  for (let i = 0; i < 8; i++)
+    hex += (digest[i] ?? 0).toString(16).padStart(2, "0");
+  return hex;
+}
+
+/**
+ * Classifies the checkout action for an install's current billing state and
+ * target plan. Shared between `/tier` offer issuance and `POST /checkout`
+ * quote verification so a trial-conversion quote can never silently become a
+ * paid interval switch or upgrade after state changes.
+ */
+export function checkoutQuoteAction(
+  state: CheckoutQuoteActionState,
+  plan: QuotePlan,
+): CheckoutQuoteAction {
+  if (plan === "solo") {
+    if (state.inSoloTrial) return "convert";
+    if (state.soloLive) return "switch_interval";
+    return state.lapsed ? "restart" : "new";
+  }
+  if (state.soloLive) return "upgrade";
+  return state.lapsed ? "restart" : "new";
+}
 
 function toBase64Url(bytes: Uint8Array): string {
   let s = "";
@@ -276,6 +329,16 @@ export interface CheckoutQuoteInput {
   amountCents: number;
   currency: "usd";
   basis: QuoteBasis;
+  /** Quoted transition kind (bound to current row state). */
+  act: CheckoutQuoteAction;
+  /** 16-hex-char SHA-256 digest of source `stripe_subscription_id`, or null. */
+  srcSub: string | null;
+  /** Current row's billing interval, or null. */
+  srcInt: BillingInterval | null;
+  /** Whether the source row currently holds grandfathered legacy pricing (0 | 1). */
+  srcLeg: 0 | 1;
+  /** Whether the source row is currently payment-committed (0 | 1). */
+  srcCom: 0 | 1;
   /** Epoch ms when the first charge occurs (deferred trial end), or null for immediate charge. */
   firstChargeAt: number | null;
   /** Epoch ms when the quote expires. */
@@ -289,6 +352,11 @@ export interface CheckoutQuoteExpected {
   amountCents: number;
   currency?: "usd";
   basis: QuoteBasis;
+  act: CheckoutQuoteAction;
+  srcSub: string | null;
+  srcInt: BillingInterval | null;
+  srcLeg: 0 | 1;
+  srcCom: 0 | 1;
   /** Epoch seconds to pass as Stripe `trial_end`, or null if charging immediately. */
   trialEndSec: number | null;
 }
@@ -309,6 +377,11 @@ export function issueCheckoutQuote(
       a: input.amountCents,
       c: input.currency,
       b: input.basis,
+      act: input.act,
+      srcSub: input.srcSub,
+      srcInt: input.srcInt,
+      srcLeg: input.srcLeg,
+      srcCom: input.srcCom,
       fc: input.firstChargeAt,
       exp: input.expiresAt,
     },
@@ -316,7 +389,7 @@ export function issueCheckoutQuote(
   );
 }
 
-/** Verifies a bound subscription Checkout quote (signature, expiry, terms, and charge timing). */
+/** Verifies a bound subscription Checkout quote (signature, expiry, terms, source state, and charge timing). */
 export async function verifyCheckoutQuote(
   token: string,
   expected: CheckoutQuoteExpected,
@@ -335,6 +408,11 @@ export async function verifyCheckoutQuote(
   if (p.a !== expected.amountCents) return false;
   if (p.c !== (expected.currency ?? "usd")) return false;
   if (p.b !== expected.basis) return false;
+  if (p.act !== expected.act) return false;
+  if (p.srcSub !== expected.srcSub) return false;
+  if (p.srcInt !== expected.srcInt) return false;
+  if (p.srcLeg !== expected.srcLeg) return false;
+  if (p.srcCom !== expected.srcCom) return false;
   if (p.fc === null) {
     if (expected.trialEndSec !== null) return false;
   } else if (
@@ -440,9 +518,13 @@ export interface SubscriptionPriceSnapshot {
   pricingBasis: PricingBasis;
   sourceSubscriptionId: string | null;
   observedAt: number;
-  offerRevision: string;
-  pricingLegacy: 0 | 1;
+  offerRevision: string | null;
+  pricingLegacy: 0 | 1 | null;
+  /** True when the price ID is unclassified and existing legacy/transition columns must be preserved. */
+  preserveLegacy: boolean;
   transitionEndsAt: number | null;
+  subHasPaymentMethod: 0 | 1;
+  customerHasPaymentMethod: 0 | 1 | null;
   hasPaymentMethod: 0 | 1;
   currentPeriodEnd: number | null;
 }
@@ -453,6 +535,33 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const toMs = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? v * 1000 : null;
+const hasNonEmptyRef = (v: unknown): boolean =>
+  typeof v === "string" ? v.length > 0 : v != null;
+
+/**
+ * Extracts whether an expanded Stripe Customer object carries a default
+ * payment method (`invoice_settings.default_payment_method` or `default_source`).
+ * Returns `null` when `customer` is unexpanded (string ID, absent, or stub
+ * lacking customer payment-method fields). Pure.
+ */
+export function customerHasDefaultPaymentMethod(
+  customer: unknown,
+): 0 | 1 | null {
+  if (!isObj(customer)) return null;
+  if (
+    customer.object !== "customer" &&
+    !Object.hasOwn(customer, "invoice_settings") &&
+    !Object.hasOwn(customer, "default_source")
+  )
+    return null;
+  const invSettings = isObj(customer.invoice_settings)
+    ? customer.invoice_settings
+    : null;
+  const hasInvPm =
+    invSettings !== null && hasNonEmptyRef(invSettings.default_payment_method);
+  const hasDefaultSrc = hasNonEmptyRef(customer.default_source);
+  return hasInvPm || hasDefaultSrc ? 1 : 0;
+}
 
 const anyConfiguredPrice = (p: SnapshotPriceIds): boolean =>
   Boolean(
@@ -471,13 +580,16 @@ const anyConfiguredPrice = (p: SnapshotPriceIds): boolean =>
  * object. Returns `null` when the payload carries no item pricing attributes.
  * Multi-item, tiered, metered, fractional, or non-integer subscriptions yield a
  * fail-closed `"contract"` snapshot with `unitAmountCents: null` (never invents
- * a flat total). Pure.
+ * a flat total). Unclassified single-item prices return `pricingLegacy: null`,
+ * `offerRevision: null`, and `preserveLegacy: true` so callers never erase
+ * grandfathered status when price maps are incomplete or custom. Pure.
  */
 export function extractSubscriptionPriceSnapshot(
   sub: Record<string, unknown>,
   prices: SnapshotPriceIds = {},
   now: number = Date.now(),
   perMember = false,
+  customer?: unknown,
 ): SubscriptionPriceSnapshot | null {
   const items =
     isObj(sub.items) && Array.isArray(sub.items.data) ? sub.items.data : [];
@@ -485,8 +597,16 @@ export function extractSubscriptionPriceSnapshot(
 
   const subId =
     typeof sub.id === "string" && SNAP_SUB_ID.test(sub.id) ? sub.id : null;
+  const subHasPaymentMethod: 0 | 1 =
+    hasNonEmptyRef(sub.default_payment_method) ||
+    hasNonEmptyRef(sub.default_source)
+      ? 1
+      : 0;
+  const customerHasPaymentMethod = customerHasDefaultPaymentMethod(
+    customer !== undefined ? customer : sub.customer,
+  );
   const hasPaymentMethod: 0 | 1 =
-    sub.default_payment_method != null || sub.default_source != null ? 1 : 0;
+    subHasPaymentMethod === 1 || customerHasPaymentMethod === 1 ? 1 : 0;
   const first = isObj(items[0]) ? items[0] : {};
   const currentPeriodEnd =
     toMs(sub.current_period_end) ??
@@ -528,7 +648,10 @@ export function extractSubscriptionPriceSnapshot(
     observedAt: now,
     offerRevision: OFFER_CATALOG_REVISION,
     pricingLegacy: 0,
+    preserveLegacy: false,
     transitionEndsAt: null,
+    subHasPaymentMethod,
+    customerHasPaymentMethod,
     hasPaymentMethod,
     currentPeriodEnd,
   });
@@ -632,14 +755,27 @@ export function extractSubscriptionPriceSnapshot(
     pricingBasis = "contract";
   }
 
-  const pricingLegacy: 0 | 1 = isSoloLegacy ? 1 : 0;
-  const offerRevision = isSoloLegacy
-    ? LEGACY_OFFER_REVISION
-    : OFFER_CATALOG_REVISION;
-  const subCreatedMs = toMs(sub.created);
-  const transitionEndsAt = isSoloLegacy
-    ? (subCreatedMs ?? now) + LEGACY_TRANSITION_MS
-    : null;
+  let pricingLegacy: 0 | 1 | null;
+  let offerRevision: string | null;
+  let preserveLegacy: boolean;
+  let transitionEndsAt: number | null;
+  if (isSoloLegacy) {
+    pricingLegacy = 1;
+    offerRevision = LEGACY_OFFER_REVISION;
+    preserveLegacy = false;
+    const subCreatedMs = toMs(sub.created);
+    transitionEndsAt = (subCreatedMs ?? now) + LEGACY_TRANSITION_MS;
+  } else if (isSoloCurrent || isTeamOrBiz) {
+    pricingLegacy = 0;
+    offerRevision = OFFER_CATALOG_REVISION;
+    preserveLegacy = false;
+    transitionEndsAt = null;
+  } else {
+    pricingLegacy = null;
+    offerRevision = null;
+    preserveLegacy = true;
+    transitionEndsAt = null;
+  }
 
   return {
     priceId,
@@ -653,7 +789,10 @@ export function extractSubscriptionPriceSnapshot(
     observedAt: now,
     offerRevision,
     pricingLegacy,
+    preserveLegacy,
     transitionEndsAt,
+    subHasPaymentMethod,
+    customerHasPaymentMethod,
     hasPaymentMethod,
     currentPeriodEnd,
   };
