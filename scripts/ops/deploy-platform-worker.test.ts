@@ -71,6 +71,7 @@ const WRAPPER_ENV_VARS = [
   "CLOUDFLARE_ACCOUNT_ID",
   "SECRETS_STORE_ID",
   "PROVISIONING_OAUTH_KV_ID",
+  "CUSTOM_DOMAINS_DEPLOY",
 ];
 const HERMETIC: Record<string, string> = Object.fromEntries([
   ...Object.keys(process.env)
@@ -844,6 +845,34 @@ describe("deploy-platform-worker.sh", () => {
       );
     });
 
+    it("fills optional CUSTOM_DOMAINS_DEPLOY (empty by default, on/off when set) and refuses invalid values for provisioner", () => {
+      for (const env of ["staging", "prod"] as const) {
+        for (const [input, expected] of [
+          [undefined, ""],
+          ["", ""],
+          ["off", "off"],
+          ["on", "on"],
+        ] as const) {
+          const r = run(
+            ["provisioner", env],
+            input === undefined ? OK : { ...OK, CUSTOM_DOMAINS_DEPLOY: input },
+          );
+          expectCode(r, 0, `${env} ${String(input)}`);
+          expect(readFileSync(r.snap, "utf8")).toContain(
+            `"CUSTOM_DOMAINS_DEPLOY": "${expected}"`,
+          );
+        }
+        for (const badVal of ["1", "true", "ON", "Off", "on;bad"]) {
+          const r = run(["provisioner", env], {
+            ...OK,
+            CUSTOM_DOMAINS_DEPLOY: badVal,
+          });
+          expectCode(r, 1, `${env} ${badVal}`);
+          expect(r.log).toEqual([]);
+        }
+      }
+    });
+
     it("refuses an unfilled or invalid value", () => {
       const bad: Record<string, string[]> = {
         SIGNUP_DAILY_CAP: ["", "0", "10000", "020", "1e3", "-1", "20 "],
@@ -1071,6 +1100,7 @@ describe("deploy-platform-worker.sh", () => {
         GITHUB_REPOSITORY_ID: ["", "0123", "12a", "1/2"],
         SIGNUP_DAILY_CAP: ["", "0", "10000", "1e3"],
         WELCOME_FROM: ["", "a@b", "x y@mail.open-artifacts.app"],
+        CUSTOM_DOMAINS_DEPLOY: ["1", "true", "ON", "Off", "on;bad"],
       };
       for (const env of ["staging", "prod"])
         for (const [key, values] of Object.entries(bad))
@@ -1083,6 +1113,27 @@ describe("deploy-platform-worker.sh", () => {
             expectCode(r, 1, `${env} ${key}=${v}`);
             expect(r.log).toEqual([]);
           }
+    });
+
+    it("fills optional CUSTOM_DOMAINS_DEPLOY (empty by default, on/off when set) for provisioning", () => {
+      for (const env of ["staging", "prod"] as const) {
+        for (const [input, expected] of [
+          [undefined, ""],
+          ["", ""],
+          ["off", "off"],
+          ["on", "on"],
+        ] as const) {
+          const r = run(
+            ["provisioning", env],
+            input === undefined ? OK : { ...OK, CUSTOM_DOMAINS_DEPLOY: input },
+            tree(CONFIG),
+          );
+          expectCode(r, 0, `${env} ${String(input)}`);
+          expect(readFileSync(r.snap, "utf8")).toContain(
+            `"CUSTOM_DOMAINS_DEPLOY": "${expected}"`,
+          );
+        }
+      }
     });
 
     // main's wrapper deploys the tag's own config: a tag cut before the

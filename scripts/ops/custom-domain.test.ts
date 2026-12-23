@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   type CustomDomainCfClient,
   type CustomHostnameRecord,
+  createProvisioningClient,
+  customDomainVerifyName,
+  customDomainVerifyValue,
   HOSTED_DOMAINS,
   type InstallDbRow,
   isCustomAppHost,
@@ -30,6 +33,7 @@ function makeFixture(
     kv?: Record<string, string>;
     customHostname?: CustomHostnameRecord | null;
     turnstileDomains?: string[];
+    txtRecords?: Record<string, string[]>;
   } = {},
 ) {
   const row: InstallDbRow = {
@@ -141,11 +145,16 @@ function makeFixture(
       return { jobId: "01JOBCUSTOMDOMAIN0000000001", status: "done" };
     }),
   };
+  const txtRecords: Record<string, string[]> = opts.txtRecords ?? {
+    [customDomainVerifyName(CUSTOM)]: [customDomainVerifyValue(ID, "staging")],
+  };
+  const lookupTxt = vi.fn(async (fqdn: string) => txtRecords[fqdn] ?? []);
   const logs: string[] = [];
   return {
     cf,
     provisioning,
     provisioningCalls,
+    lookupTxt,
     writes,
     logs,
     log: (l: string) => logs.push(l),
@@ -248,9 +257,15 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(f.writes).toEqual([`cf:create:${CUSTOM}`]);
     expect(applied.dns?.map((d) => `${d.type}:${d.name}`)).toEqual([
       `CNAME:${CUSTOM}`,
+      `TXT:_oa-verify.${CUSTOM}`,
       `TXT:_cf-custom-hostname.${CUSTOM}`,
       `TXT:_acme-challenge.${CUSTOM}`,
     ]);
+    expect(applied.dns?.[1]).toMatchObject({
+      type: "TXT",
+      name: `_oa-verify.${CUSTOM}`,
+      value: `oa-install=${ID};env=staging`,
+    });
   });
 
   it("attach & activate enforce anti-hijack across D1 hosts, installs, and HOSTS KV", async () => {
@@ -295,7 +310,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(kvHijack.writes).toEqual([]);
   });
 
-  it("activate fails closed unless CF Custom Hostname status === active AND ssl.status === active", async () => {
+  it("activate fails closed unless CF Custom Hostname status === active, ssl.status === active, AND _oa-verify TXT matches", async () => {
     for (const ch of [
       null,
       {
@@ -326,9 +341,50 @@ describe("custom-domain operator flows (cloud #1090)", () => {
           ]),
           cf: f.cf,
           provisioning: f.provisioning,
+          lookupTxt: f.lookupTxt,
           log: f.log,
         }),
       ).rejects.toThrow(Refused);
+      expect(f.writes).toEqual([]);
+    }
+
+    // Missing, wrong-install, or wrong-env _oa-verify TXT refuses with zero writes.
+    const activeCh: CustomHostnameRecord = {
+      id: "ch_active",
+      hostname: CUSTOM,
+      status: "active",
+      ssl: { status: "active" },
+    };
+    for (const badTxt of [
+      {},
+      {
+        [customDomainVerifyName(CUSTOM)]: [
+          customDomainVerifyValue(OTHER, "staging"),
+        ],
+      },
+      {
+        [customDomainVerifyName(CUSTOM)]: [customDomainVerifyValue(ID, "prod")],
+      },
+    ]) {
+      const f = makeFixture({ customHostname: activeCh, txtRecords: badTxt });
+      await expect(
+        runCustomDomain({
+          args: parseCliArgs([
+            "activate",
+            "--env",
+            "staging",
+            "--install",
+            ID,
+            "--hostname",
+            CUSTOM,
+            "--apply",
+          ]),
+          cf: f.cf,
+          provisioning: f.provisioning,
+          lookupTxt: f.lookupTxt,
+          log: f.log,
+        }),
+      ).rejects.toThrow(/missing or mismatched TXT record/);
       expect(f.writes).toEqual([]);
     }
   });
@@ -354,6 +410,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       ]),
       cf: f.cf,
       provisioning: f.provisioning,
+      lookupTxt: f.lookupTxt,
       log: f.log,
     });
     expect(dry.applied).toBe(false);
@@ -373,6 +430,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       ]),
       cf: f.cf,
       provisioning: f.provisioning,
+      lookupTxt: f.lookupTxt,
       log: f.log,
       requestId: () => "cd-act-fixed123",
     });
@@ -392,7 +450,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     });
   });
 
-  it("status reports CF Custom Hostname, D1 app_host, HOSTS KV, BROKER_REGISTRY, and Turnstile without mutating", async () => {
+  it("status reports CF Custom Hostname, _oa-verify TXT, D1 app_host, HOSTS KV, BROKER_REGISTRY, and Turnstile without mutating", async () => {
     const f = makeFixture({
       row: { app_host: CUSTOM },
       kv: {
@@ -428,6 +486,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
         CUSTOM,
       ]),
       cf: f.cf,
+      lookupTxt: f.lookupTxt,
       log: f.log,
     });
     expect(f.writes).toEqual([]);
@@ -435,6 +494,365 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(res.brokerOrigin).toBe(`https://${CUSTOM}`);
     expect(res.turnstileDomainsIncludesHost).toBe(true);
     expect(res.customHostname?.status).toBe("active");
+    expect(res.oaVerifyTxt).toEqual({
+      name: `_oa-verify.${CUSTOM}`,
+      expected: `oa-install=${ID};env=staging`,
+      found: [`oa-install=${ID};env=staging`],
+      verified: true,
+    });
+  });
+
+  it("refuses direct customA -> customB replacement and mistyped --hostname on unbind with zero writes (Finding 5)", async () => {
+    const f = makeFixture({
+      row: { app_host: CUSTOM },
+      customHostname: {
+        id: "ch_active",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+    });
+    // Direct customA -> customB on activate refused.
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "activate",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          "docs.finqore.com",
+          "--apply",
+        ]),
+        cf: f.cf,
+        provisioning: f.provisioning,
+        lookupTxt: f.lookupTxt,
+        log: f.log,
+      }),
+    ).rejects.toThrow(/unbind it before activating/);
+    expect(f.writes).toEqual([]);
+
+    // Mistyped --hostname on unbind refused with ZERO API/Turnstile/CF calls.
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "unbind",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          "wrong.example.com",
+          "--apply",
+        ]),
+        cf: f.cf,
+        provisioning: f.provisioning,
+        log: f.log,
+      }),
+    ).rejects.toThrow(/hostname mismatch/);
+    expect(f.writes).toEqual([]);
+    expect(f.cf.turnstileFind).not.toHaveBeenCalled();
+    expect(f.cf.customHostnameFind).not.toHaveBeenCalled();
+    expect(f.provisioning.setCustomDomain).not.toHaveBeenCalled();
+  });
+
+  it("unbind propagates Turnstile/CF cleanup failures (never reports applied: true) and supports dangling provider cleanup recovery (Finding 5)", async () => {
+    const f = makeFixture({
+      row: { app_host: CUSTOM },
+      customHostname: {
+        id: "ch_active",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+    });
+    vi.mocked(f.cf.customHostnameDelete).mockRejectedValueOnce(
+      new Refused("CF 503"),
+    );
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "unbind",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--apply",
+        ]),
+        cf: f.cf,
+        provisioning: f.provisioning,
+        log: f.log,
+      }),
+    ).rejects.toThrow(/CF 503/);
+
+    // Dangling recovery: D1 is already on defaultHost, CF Custom Hostname still exists -> cleans up cleanly.
+    const recovery = makeFixture({
+      row: { app_host: DEFAULT_HOST },
+      customHostname: {
+        id: "ch_dangling",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+      turnstileDomains: ["open-artifacts-staging.app"],
+    });
+    const recRes = await runCustomDomain({
+      args: parseCliArgs([
+        "unbind",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: recovery.cf,
+      provisioning: recovery.provisioning,
+      log: recovery.log,
+    });
+    expect(recRes.applied).toBe(true);
+    expect(recovery.writes).toEqual(["cf:delete:ch_dangling"]);
+
+    // When D1 is on defaultHost AND no dangling Turnstile or CF entry exists -> refuses cleanly.
+    const clean = makeFixture({ row: { app_host: DEFAULT_HOST } });
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "unbind",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          CUSTOM,
+          "--apply",
+        ]),
+        cf: clean.cf,
+        provisioning: clean.provisioning,
+        log: clean.log,
+      }),
+    ).rejects.toThrow(/no dangling Turnstile or CF Custom Hostname/);
+  });
+
+  it("createProvisioningClient polls R15 top-level status with wait=25000 in 1 poll for activate & unbind, and aborts cleanup on failed/403/500/timeout (Finding 2)", async () => {
+    const jobId = "01JOBR15TEST00000000000001";
+
+    // 1. activate --apply with real HTTP client: POST returns 202 { id, status: "queued" },
+    //    R15 GET /v1/jobs/:id?wait=25000 returns top-level { id, status: "done" } in 1 poll.
+    const activateCalls: string[] = [];
+    const activateFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      activateCalls.push(url);
+      if (url.endsWith(`/v1/installs/${ID}/custom-domain`)) {
+        return new Response(JSON.stringify({ id: jobId, status: "queued" }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith(`/v1/jobs/${jobId}?wait=25000`)) {
+        return new Response(JSON.stringify({ id: jobId, status: "done" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const actFix = makeFixture({
+      customHostname: {
+        id: "ch_active",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+    });
+    const actRes = await runCustomDomain({
+      args: parseCliArgs([
+        "activate",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: actFix.cf,
+      provisioning: createProvisioningClient({
+        env: "staging",
+        token: "oauth-tok",
+        fetcher: activateFetch,
+      }),
+      lookupTxt: actFix.lookupTxt,
+      log: actFix.log,
+    });
+    expect(actRes.applied).toBe(true);
+    expect(actRes.jobId).toBe(jobId);
+    expect(activateCalls).toEqual([
+      `https://api.open-artifacts-staging.app/v1/installs/${ID}/custom-domain`,
+      `https://api.open-artifacts-staging.app/v1/jobs/${jobId}?wait=25000`,
+    ]);
+
+    // 2. unbind --apply with real HTTP client: waits for R15 "done" in 1 poll BEFORE Turnstile & CF cleanup.
+    const unbindEvents: string[] = [];
+    const unbindFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/v1/installs/${ID}/custom-domain`)) {
+        unbindEvents.push("post");
+        return new Response(
+          JSON.stringify({ job: { id: jobId, status: "queued" } }),
+          { status: 202, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith(`/v1/jobs/${jobId}?wait=25000`)) {
+        unbindEvents.push("r15:done");
+        return new Response(JSON.stringify({ id: jobId, status: "done" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const unbFix = makeFixture({
+      row: { app_host: CUSTOM },
+      customHostname: {
+        id: "ch_active",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+    });
+    const origTs = unbFix.cf.turnstileUpdateDomains;
+    unbFix.cf.turnstileUpdateDomains = vi.fn(async (w, d) => {
+      unbindEvents.push("turnstile:remove");
+      return origTs(w, d);
+    });
+    const origDel = unbFix.cf.customHostnameDelete;
+    unbFix.cf.customHostnameDelete = vi.fn(async (z, id) => {
+      unbindEvents.push("cf:delete");
+      return origDel(z, id);
+    });
+
+    const unbRes = await runCustomDomain({
+      args: parseCliArgs([
+        "unbind",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--apply",
+      ]),
+      cf: unbFix.cf,
+      provisioning: createProvisioningClient({
+        env: "staging",
+        token: "oauth-tok",
+        fetcher: unbindFetch,
+      }),
+      log: unbFix.log,
+    });
+    expect(unbRes.applied).toBe(true);
+    expect(unbindEvents).toEqual([
+      "post",
+      "r15:done",
+      "turnstile:remove",
+      "cf:delete",
+    ]);
+
+    // 3. R15 terminal failed, HTTP 403 (missing installs:read), HTTP 500, and timeout -> throw & skip unbind cleanup!
+    for (const [label, pollResponse, expectMsg] of [
+      [
+        "failed",
+        () =>
+          new Response(
+            JSON.stringify({
+              id: jobId,
+              status: "failed",
+              error: { code: "invalid_state", message: "verification failed" },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        /failed.*invalid_state/,
+      ],
+      [
+        "403",
+        () =>
+          new Response(
+            JSON.stringify({
+              error: { code: "forbidden", message: "missing scope" },
+            }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          ),
+        /installs:read/,
+      ],
+      [
+        "500",
+        () =>
+          new Response(JSON.stringify({ error: { code: "internal" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        /HTTP 500/,
+      ],
+      [
+        "timeout",
+        () =>
+          new Response(JSON.stringify({ id: jobId, status: "running" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        /timed out/,
+      ],
+    ] as const) {
+      const failFix = makeFixture({
+        row: { app_host: CUSTOM },
+        customHostname: {
+          id: "ch_active",
+          hostname: CUSTOM,
+          status: "active",
+          ssl: { status: "active" },
+        },
+        turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+      });
+      const failFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith(`/v1/installs/${ID}/custom-domain`)) {
+          return new Response(
+            JSON.stringify({ job: { id: jobId, status: "queued" } }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        return pollResponse();
+      }) as unknown as typeof fetch;
+
+      await expect(
+        runCustomDomain({
+          args: parseCliArgs([
+            "unbind",
+            "--env",
+            "staging",
+            "--install",
+            ID,
+            "--apply",
+          ]),
+          cf: failFix.cf,
+          provisioning: createProvisioningClient({
+            env: "staging",
+            token: "oauth-tok",
+            fetcher: failFetch,
+            maxPolls: 2,
+          }),
+          log: failFix.log,
+        }),
+        label,
+      ).rejects.toThrow(expectMsg);
+      expect(failFix.writes, label).toEqual([]);
+    }
   });
 
   it("unbind --apply restores default host via provisioning API, removes Turnstile domain, and deletes CF Custom Hostname", async () => {
@@ -484,17 +902,28 @@ describe("custom-domain operator flows (cloud #1090)", () => {
 });
 
 describe("parity with packages/provision/src/names.ts", () => {
-  it("matches isCustomAppHost, HOSTED_DOMAINS, isInstallId, registryKey, and parseHostsValue", async () => {
+  it("matches isCustomAppHost, customDomainVerifyName/Value, HOSTED_DOMAINS, isInstallId, registryKey, and parseHostsValue", async () => {
     const namesPath = "../../packages/provision/src/names.ts";
     const names = (await import(namesPath)) as {
       HOSTED_DOMAINS: Record<OaEnv, { app: string; content: string }>;
       isCustomAppHost: (host: unknown, env: OaEnv) => boolean;
+      customDomainVerifyName: (host: string) => string;
+      customDomainVerifyValue: (installId: string, env: OaEnv) => string;
       isInstallId: (s: string) => boolean;
       parseHostsValue: (v: unknown) => { installId: string } | null;
       registryKey: (id: string) => string;
     };
 
     expect(HOSTED_DOMAINS).toEqual(names.HOSTED_DOMAINS);
+    expect(customDomainVerifyName(CUSTOM)).toBe(
+      names.customDomainVerifyName(CUSTOM),
+    );
+    expect(customDomainVerifyValue(ID, "staging")).toBe(
+      names.customDomainVerifyValue(ID, "staging"),
+    );
+    expect(customDomainVerifyValue(ID, "prod")).toBe(
+      names.customDomainVerifyValue(ID, "prod"),
+    );
     for (const id of [ID, OTHER, "bad", "i000000admin", "iABC123def45"]) {
       expect(isInstallId(id), id).toBe(names.isInstallId(id));
     }

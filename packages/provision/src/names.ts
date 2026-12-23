@@ -344,6 +344,16 @@ export function isCustomAppHost(host: unknown, env: Env): host is string {
   return Object.hasOwn(HOSTED_DOMAINS, env) && isValidCustomHostShape(host);
 }
 
+/** DNS TXT record name binding a custom subdomain to a specific install and env (cloud #1090). */
+export function customDomainVerifyName(hostname: string): string {
+  return `_oa-verify.${hostname.toLowerCase()}`;
+}
+
+/** Expected DNS TXT value at `_oa-verify.<hostname>` binding it to `(installId, env)` (cloud #1090). */
+export function customDomainVerifyValue(installId: string, env: Env): string {
+  return `oa-install=${installId};env=${env}`;
+}
+
 /**
  * The app host of the install that holds `host` (its app or its content
  * host: both are <slug>.<domain>, the same slug), or null for any other

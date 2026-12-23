@@ -51,6 +51,15 @@ export interface TurnstileWidget {
   secret?: string;
 }
 
+export interface CustomHostnameInfo {
+  id: string;
+  hostname: string;
+  status: string;
+  ssl?: {
+    status?: string;
+  };
+}
+
 export interface Cf {
   readonly accountId: string;
   tokenVerify(): Promise<TokenInfo>;
@@ -142,6 +151,20 @@ export interface Cf {
     domains: string[];
     mode: "managed";
   }): Promise<{ sitekey: string; secret: string }>;
+  /** PUT a Turnstile widget's allowed domains list. */
+  turnstileUpdateDomains(
+    widget: TurnstileWidget,
+    domains: string[],
+  ): Promise<TurnstileWidget>;
+  /** Look up a zone ID by exact zone name on this account (read-only). */
+  zoneIdByName(zoneName: string): Promise<string | null>;
+  /** List Cloudflare for SaaS Custom Hostnames matching `hostname` on `zoneId` (read-only). */
+  listCustomHostnamesByName(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameInfo[]>;
+  /** Delete a Cloudflare for SaaS Custom Hostname by ID on `zoneId` (404 treated as already deleted). */
+  deleteCustomHostname(zoneId: string, id: string): Promise<void>;
   /**
    * Reads of an env's releases bucket (platformNames(env).releases),
    * account-scoped REST routes only. null when the object does not exist.
@@ -820,6 +843,84 @@ export function cfClient(o: {
       if (typeof r?.sitekey !== "string" || typeof r?.secret !== "string")
         throw new Error("Turnstile create returned no sitekey or secret");
       return { sitekey: r.sitekey, secret: r.secret };
+    },
+    async turnstileUpdateDomains(widget, domains) {
+      const r = await result<TurnstileWidget>(
+        "PUT",
+        `${acct}/challenges/widgets/${seg(widget.sitekey)}`,
+        {
+          json: {
+            name: widget.name,
+            mode: widget.mode ?? "managed",
+            domains,
+          },
+        },
+      );
+      return {
+        sitekey: r?.sitekey ?? widget.sitekey,
+        name: r?.name ?? widget.name,
+        domains: Array.isArray(r?.domains) ? r.domains.map(String) : domains,
+        ...(typeof r?.mode === "string"
+          ? { mode: r.mode }
+          : widget.mode
+            ? { mode: widget.mode }
+            : {}),
+      };
+    },
+    async zoneIdByName(zoneName) {
+      const r = await result<
+        { id?: unknown; name?: unknown; account?: { id?: unknown } }[]
+      >("GET", `/zones?name=${seg(zoneName)}&account.id=${seg(o.accountId)}`);
+      const hits = (Array.isArray(r) ? r : []).filter(
+        (z) =>
+          z?.name === zoneName &&
+          typeof z.id === "string" &&
+          (!z.account?.id || z.account.id === o.accountId),
+      );
+      return hits.length === 1 ? (hits[0]?.id as string) : null;
+    },
+    async listCustomHostnamesByName(zoneId, hostname) {
+      const r = await result<
+        {
+          id?: unknown;
+          hostname?: unknown;
+          status?: unknown;
+          ssl?: { status?: unknown };
+        }[]
+      >(
+        "GET",
+        `/zones/${seg(zoneId)}/custom_hostnames?hostname=${seg(hostname)}`,
+      );
+      if (!Array.isArray(r)) return [];
+      return r
+        .filter(
+          (h) =>
+            typeof h?.id === "string" &&
+            typeof h.hostname === "string" &&
+            typeof h.status === "string",
+        )
+        .map((h) => ({
+          id: h.id as string,
+          hostname: h.hostname as string,
+          status: h.status as string,
+          ...(h.ssl && typeof h.ssl === "object"
+            ? {
+                ssl: {
+                  ...(typeof h.ssl.status === "string"
+                    ? { status: h.ssl.status }
+                    : {}),
+                },
+              }
+            : {}),
+        }));
+    },
+    async deleteCustomHostname(zoneId, id) {
+      await call(
+        "DELETE",
+        `/zones/${seg(zoneId)}/custom_hostnames/${seg(id)}`,
+        {},
+        [404],
+      );
     },
   };
 }

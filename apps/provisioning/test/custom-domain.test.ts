@@ -1,4 +1,5 @@
 import { beforeEach, expect, it } from "vitest";
+import { handle } from "../src/app.js";
 import { HOSTED_TOOLS } from "../src/hosted-tools.js";
 import type { Principal } from "../src/principal.js";
 import {
@@ -6,7 +7,10 @@ import {
   setCustomDomain,
 } from "../src/routes/custom-domain.js";
 import {
+  ADMIN,
   ADMIN_P,
+  API,
+  ctx,
   db,
   fakeEnv,
   OIDC_P,
@@ -38,11 +42,81 @@ const body = (
   requestId: crypto.randomUUID(),
 });
 
-const call = (p: Principal, id: string, input: unknown) =>
-  setCustomDomain(fakeEnv().env, p, id, input, {
-    kind: "http",
-    client: { ip: "192.0.2.1", host: "api.test" },
-  });
+const call = (
+  p: Principal,
+  id: string,
+  input: unknown,
+  customDomainsDeploy: string | null = "on",
+) =>
+  setCustomDomain(
+    fakeEnv({
+      CUSTOM_DOMAINS_DEPLOY:
+        customDomainsDeploy === null ? undefined : customDomainsDeploy,
+    }).env,
+    p,
+    id,
+    input,
+    {
+      kind: "http",
+      client: { ip: "192.0.2.1", host: "api.test" },
+    },
+  );
+
+it("fails closed when CUSTOM_DOMAINS_DEPLOY is not on (HTTP API, admin route, and MCP tool)", async () => {
+  const { id, slug } = await seedShared();
+  const tool = HOSTED_TOOLS.find((t) => t.name === CUSTOM_DOMAIN_TOOL);
+  expect(tool).toBeDefined();
+
+  for (const val of [undefined, "", "off", "1", "true", "ON"]) {
+    // Direct route handler refusal (not_found -> 404).
+    await expect(
+      call(ADMIN_P, id, body(slug), val ?? null),
+    ).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    // HTTP /v1/installs/:id/custom-domain and /api/v1/installs/:id/custom-domain -> 404.
+    const env = fakeEnv({ CUSTOM_DOMAINS_DEPLOY: val }).env;
+    const apiRes = await handle(
+      new Request(`${API}/v1/installs/${id}/custom-domain`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "192.0.2.1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body(slug)),
+      }),
+      env,
+      ctx(),
+    );
+    expect(apiRes.status).toBe(404);
+
+    const adminRes = await handle(
+      new Request(`${ADMIN}/api/v1/installs/${id}/custom-domain`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "192.0.2.1",
+          origin: ADMIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body(slug)),
+      }),
+      env,
+      ctx(),
+    );
+    expect(adminRes.status).toBe(404);
+
+    // MCP hosted tool fails closed cleanly.
+    await expect(
+      tool?.run(
+        env,
+        oauth,
+        { id, ...body(slug) },
+        { version: "1.0.0", ctx: ctx() },
+      ),
+    ).rejects.toMatchObject({ code: "not_found" });
+  }
+});
 
 it.each([ADMIN_P, oauth])(
   "accepts $kind for valid custom subdomain and unbind, replays idempotently",
@@ -61,6 +135,17 @@ it.each([ADMIN_P, oauth])(
     });
   },
 );
+
+it("rejects direct customA -> customB replacement without unbinding first", async () => {
+  const { id, slug } = await seedShared();
+  await db
+    .prepare("UPDATE installs SET app_host=? WHERE id=?")
+    .bind("artifacts.finqore.com", id)
+    .run();
+  await expect(
+    call(ADMIN_P, id, body(slug, "docs.finqore.com")),
+  ).rejects.toMatchObject({ code: "invalid_state" });
+});
 
 it("rejects unauthorized principals, dedicated installs, invalid hostnames, and host hijacks", async () => {
   const { id, slug } = await seedShared();

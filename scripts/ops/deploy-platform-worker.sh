@@ -324,6 +324,15 @@ case "$app" in
     fill "ACCOUNT_ID_${up}" "${CLOUDFLARE_ACCOUNT_ID:-}" "$hex32"
     fill "SECRETS_STORE_ID_${up}" "${SECRETS_STORE_ID:-}" "$hex32"
     fill "PLATFORM_DB_ID_${up}" "${PLATFORM_DB_ID:-}" "$uuid"
+    # Optional custom subdomains rollout switch (cloud #1090): "on", "off", or unset/empty (off).
+    if grep -q "{{CUSTOM_DOMAINS_DEPLOY_${up}}}" wrangler.jsonc; then
+      if [ -z "${CUSTOM_DOMAINS_DEPLOY:-}" ]; then
+        sed -i.bak "s/{{CUSTOM_DOMAINS_DEPLOY_${up}}}//g" "$copy"
+        command rm -f "$copy.bak"
+      else
+        fill "CUSTOM_DOMAINS_DEPLOY_${up}" "$CUSTOM_DOMAINS_DEPLOY" '^(on|off)$'
+      fi
+    fi
     ;;
   provisioning)
     fill "PLATFORM_DB_ID_${up}" "${PLATFORM_DB_ID:-}" "$uuid"
@@ -344,6 +353,15 @@ case "$app" in
     # declares it (staging first; an older tag has none).
     if grep -q "{{BROKER_REGISTRY_ID_${up}}}" wrangler.jsonc; then
       fill "BROKER_REGISTRY_ID_${up}" "${BROKER_REGISTRY_ID:-}" "$hex32"
+    fi
+    # Optional custom subdomains rollout switch (cloud #1090): "on", "off", or unset/empty (off).
+    if grep -q "{{CUSTOM_DOMAINS_DEPLOY_${up}}}" wrangler.jsonc; then
+      if [ -z "${CUSTOM_DOMAINS_DEPLOY:-}" ]; then
+        sed -i.bak "s/{{CUSTOM_DOMAINS_DEPLOY_${up}}}//g" "$copy"
+        command rm -f "$copy.bak"
+      else
+        fill "CUSTOM_DOMAINS_DEPLOY_${up}" "$CUSTOM_DOMAINS_DEPLOY" '^(on|off)$'
+      fi
     fi
     ;;
 esac

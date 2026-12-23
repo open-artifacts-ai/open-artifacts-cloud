@@ -285,6 +285,8 @@ async function route(
         ? CUSTOM_DOMAIN_API_PATH_RE.exec(path)
         : null;
   if (tierPath || topologyPath || revokeSelftestPath || customDomainPath) {
+    if (customDomainPath && env.CUSTOM_DOMAINS_DEPLOY !== "on")
+      return notFound();
     if (req.method !== "POST") return methodNotAllowed("POST");
     return operatorRoute(
       req,

@@ -38,6 +38,8 @@ export async function setCustomDomain(
   body: unknown,
   surface: Surface,
 ) {
+  if (env.CUSTOM_DOMAINS_DEPLOY !== "on")
+    throw new ApiError("not_found", "custom domains are disabled");
   const rl = await limit(env, "write", p.rateKey);
   if (rl) throw new ApiError(rl.code);
   const installId =
@@ -86,6 +88,16 @@ export async function setCustomDomain(
     )
       throw new ApiError("invalid_state");
     if (customHost !== null) {
+      const defaultAppHost = `${row.slug}.${env.APP_DOMAIN}`;
+      if (
+        row.app_host &&
+        row.app_host !== defaultAppHost &&
+        row.app_host !== customHost
+      )
+        throw new ApiError(
+          "invalid_state",
+          "unbind the current custom domain before attaching a new one",
+        );
       const taken = await env.PLATFORM_DB.prepare(
         "SELECT install_id FROM hosts WHERE host = ?",
       )

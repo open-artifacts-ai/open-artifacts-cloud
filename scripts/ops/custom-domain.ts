@@ -15,8 +15,10 @@
 //   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames, Turnstile, D1 Read, KV Read)
 //   CLOUDFLARE_ACCOUNT_ID  (required; 32 hex chars)
 //   OA_PROVISIONING_TOKEN  (required for activate --apply and unbind --apply;
-//                           admin OAuth token with installs:write scope to trigger
-//                           the atomic sealed APP_HOST flip inside oa-<p>-provisioner)
+//                           admin OAuth token with BOTH installs:write and
+//                           installs:read scopes — installs:write submits the
+//                           atomic sealed APP_HOST flip and installs:read polls
+//                           R15 GET /v1/jobs/:id?wait=25000 until completion)
 
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -100,6 +102,69 @@ function isValidCustomHostShape(host: unknown): host is string {
 
 export function isCustomAppHost(host: unknown, env: OaEnv): host is string {
   return Object.hasOwn(HOSTED_DOMAINS, env) && isValidCustomHostShape(host);
+}
+
+/** DNS TXT record name binding a custom subdomain to a specific install and env (cloud #1090). */
+export function customDomainVerifyName(hostname: string): string {
+  return `_oa-verify.${hostname.toLowerCase()}`;
+}
+
+/** Expected DNS TXT value at `_oa-verify.<hostname>` binding it to `(installId, env)` (cloud #1090). */
+export function customDomainVerifyValue(installId: string, env: OaEnv): string {
+  return `oa-install=${installId};env=${env}`;
+}
+
+const DOH_URL = "https://cloudflare-dns.com/dns-query";
+
+function parseDohTxtData(raw: string): string {
+  const s = raw.trim();
+  if (!s.startsWith('"')) return s;
+  let out = "";
+  let inQuote = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i] as string;
+    if (!inQuote) {
+      if (ch === '"') inQuote = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      out += s[++i] as string;
+    } else if (ch === '"') {
+      inQuote = false;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export async function lookupTxtDoh(
+  fqdn: string,
+  fetcher: typeof fetch = fetch,
+): Promise<string[]> {
+  const norm = fqdn.toLowerCase().replace(/\.$/, "");
+  const res = await fetcher(
+    `${DOH_URL}?name=${encodeURIComponent(norm)}&type=TXT`,
+    { headers: { accept: "application/dns-json" } },
+  );
+  if (!res.ok) {
+    throw new Refused(`DNS TXT lookup for ${norm} failed: HTTP ${res.status}`);
+  }
+  const body = (await res.json().catch(() => null)) as {
+    Status?: unknown;
+    Answer?: { name?: unknown; type?: unknown; data?: unknown }[];
+  } | null;
+  if (!body || typeof body.Status !== "number") {
+    throw new Refused(`DNS TXT lookup for ${norm} returned malformed response`);
+  }
+  if (body.Status !== 0 || !Array.isArray(body.Answer)) return [];
+  return body.Answer.filter(
+    (a) =>
+      a?.type === 16 &&
+      typeof a.name === "string" &&
+      a.name.toLowerCase().replace(/\.$/, "") === norm &&
+      typeof a.data === "string",
+  ).map((a) => parseDohTxtData(a.data as string));
 }
 
 export type HostsMode = "serving" | "paused" | "closed";
@@ -298,6 +363,7 @@ export interface RunOptions {
   args: CliArgs;
   cf: CustomDomainCfClient;
   provisioning?: ProvisioningApiClient;
+  lookupTxt?: (fqdn: string) => Promise<string[]>;
   log?: (line: string) => void;
   requestId?: () => string;
 }
@@ -307,6 +373,13 @@ export interface DnsInstruction {
   name: string;
   value: string;
   purpose: string;
+}
+
+export interface OaVerifyTxtStatus {
+  name: string;
+  expected: string;
+  found: string[];
+  verified: boolean;
 }
 
 export interface CustomDomainResult {
@@ -320,6 +393,7 @@ export interface CustomDomainResult {
   currentAppHost: string;
   dns?: DnsInstruction[];
   customHostname?: CustomHostnameRecord | null;
+  oaVerifyTxt?: OaVerifyTxtStatus | null;
   turnstileDomainsIncludesHost?: boolean;
   hostsKv?: Record<string, string | null>;
   brokerOrigin?: string | null;
@@ -391,6 +465,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
 function dnsInstructionsFor(
   env: OaEnv,
+  installId: string,
   hostname: string,
   ch: CustomHostnameRecord | null,
 ): DnsInstruction[] {
@@ -400,6 +475,13 @@ function dnsInstructionsFor(
       name: hostname,
       value: `fallback.${HOSTED_DOMAINS[env].app}`,
       purpose: "Route subdomain traffic to Open Artifacts SaaS fallback origin",
+    },
+    {
+      type: "TXT",
+      name: customDomainVerifyName(hostname),
+      value: customDomainVerifyValue(installId, env),
+      purpose:
+        "Open Artifacts install and environment ownership binding (verified server-side)",
     },
   ];
   if (ch?.ownership_verification?.name && ch.ownership_verification.value) {
@@ -421,6 +503,22 @@ function dnsInstructionsFor(
     }
   }
   return out;
+}
+
+async function checkOaVerifyTxt(
+  lookupTxt: (fqdn: string) => Promise<string[]>,
+  hostname: string,
+  installId: string,
+  env: OaEnv,
+): Promise<OaVerifyTxtStatus> {
+  const name = customDomainVerifyName(hostname);
+  const expected = customDomainVerifyValue(installId, env);
+  const found = await lookupTxt(name);
+  const hasExpected = found.some((v) => v === expected);
+  const hasConflict = found.some(
+    (v) => v.startsWith("oa-install=") && v !== expected,
+  );
+  return { name, expected, found, verified: hasExpected && !hasConflict };
 }
 
 async function loadInstall(
@@ -509,6 +607,7 @@ export async function runCustomDomain(
 ): Promise<CustomDomainResult> {
   const { args, cf } = opts;
   const log = opts.log ?? console.log;
+  const lookupTxt = opts.lookupTxt ?? ((fqdn) => lookupTxtDoh(fqdn));
   const names = platformNames(args.env);
   const appZone = HOSTED_DOMAINS[args.env].app;
   const [zoneId, dbId, hostsKvId, regKvId] = await Promise.all([
@@ -523,13 +622,18 @@ export async function runCustomDomain(
   if (args.subcommand === "attach") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
+    if (row.app_host !== defaultAppHost && row.app_host !== hostname) {
+      throw new Refused(
+        `install ${args.installId} already has custom domain ${row.app_host}; unbind it before attaching ${hostname}`,
+      );
+    }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
     const existing = await cf.customHostnameFind(zoneId, hostname);
     let ch = existing;
     if (args.apply && !ch) {
       ch = await cf.customHostnameCreate(zoneId, hostname);
     }
-    const dns = dnsInstructionsFor(args.env, hostname, ch);
+    const dns = dnsInstructionsFor(args.env, args.installId, hostname, ch);
     log(
       existing
         ? `custom hostname ${hostname} already exists (status=${existing.status}, ssl=${existing.ssl?.status ?? "unknown"})`
@@ -558,10 +662,13 @@ export async function runCustomDomain(
   if (args.subcommand === "status") {
     const hostname =
       args.hostname ?? (row.app_host !== defaultAppHost ? row.app_host : null);
-    const [ch, widget, regRaw, defaultKv, contentKv, customKv] =
+    const [ch, oaVerifyTxt, widget, regRaw, defaultKv, contentKv, customKv] =
       await Promise.all([
         hostname
           ? cf.customHostnameFind(zoneId, hostname)
+          : Promise.resolve(null),
+        hostname
+          ? checkOaVerifyTxt(lookupTxt, hostname, args.installId, args.env)
           : Promise.resolve(null),
         cf.turnstileFind(names.turnstile),
         cf.kvGet(regKvId, registryKey(args.installId)),
@@ -604,6 +711,7 @@ export async function runCustomDomain(
                 sslValidationRecords: ch.ssl?.validation_records ?? [],
               }
             : null,
+          oaVerifyTxt,
           turnstileWidget: widget.name,
           turnstileDomainsIncludesHost: inTurnstile,
           brokerOrigin: brokerOriginVal,
@@ -623,6 +731,7 @@ export async function runCustomDomain(
       defaultAppHost,
       currentAppHost: row.app_host,
       customHostname: ch,
+      oaVerifyTxt,
       turnstileDomainsIncludesHost: inTurnstile,
       hostsKv,
       brokerOrigin: brokerOriginVal,
@@ -632,6 +741,11 @@ export async function runCustomDomain(
   if (args.subcommand === "activate") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
+    if (row.app_host !== defaultAppHost && row.app_host !== hostname) {
+      throw new Refused(
+        `install ${args.installId} already has custom domain ${row.app_host}; unbind it before activating ${hostname}`,
+      );
+    }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
     const ch = await cf.customHostnameFind(zoneId, hostname);
     if (!ch) {
@@ -644,10 +758,23 @@ export async function runCustomDomain(
         `cannot activate ${hostname}: CF Custom Hostname is not active (status=${ch.status}, ssl.status=${ch.ssl?.status ?? "unknown"})`,
       );
     }
+    const oaVerifyTxt = await checkOaVerifyTxt(
+      lookupTxt,
+      hostname,
+      args.installId,
+      args.env,
+    );
+    if (!oaVerifyTxt.verified) {
+      throw new Refused(
+        `cannot activate ${hostname}: missing or mismatched TXT record ${oaVerifyTxt.name} (expected ${JSON.stringify(oaVerifyTxt.expected)})`,
+      );
+    }
     const widget = await cf.turnstileFind(names.turnstile);
     const needsTurnstile = !widget.domains.includes(hostname);
     if (!args.apply) {
-      log(`[dry-run] CF Custom Hostname ${hostname} is active with active SSL`);
+      log(
+        `[dry-run] CF Custom Hostname ${hostname} is active with active SSL and verified ${oaVerifyTxt.name} TXT`,
+      );
       log(
         needsTurnstile
           ? `[dry-run] would add ${hostname} to Turnstile widget ${widget.name}`
@@ -666,6 +793,7 @@ export async function runCustomDomain(
         defaultAppHost,
         currentAppHost: row.app_host,
         customHostname: ch,
+        oaVerifyTxt,
         turnstileDomainsIncludesHost: !needsTurnstile,
       };
     }
@@ -704,6 +832,7 @@ export async function runCustomDomain(
       defaultAppHost,
       currentAppHost: hostname,
       customHostname: ch,
+      oaVerifyTxt,
       turnstileDomainsIncludesHost: true,
       jobId: res.jobId,
     };
@@ -711,23 +840,38 @@ export async function runCustomDomain(
 
   // unbind
   assertActiveShared(row);
-  const currentCustom =
-    args.hostname ?? (row.app_host !== defaultAppHost ? row.app_host : null);
-  if (!currentCustom) {
+  const recordedCustom = row.app_host !== defaultAppHost ? row.app_host : null;
+  if (recordedCustom !== null) {
+    if (args.hostname !== undefined && args.hostname !== recordedCustom) {
+      throw new Refused(
+        `hostname mismatch: install ${args.installId} is bound to ${recordedCustom}, not ${args.hostname}`,
+      );
+    }
+  } else if (!args.hostname) {
     throw new Refused(
       `install ${args.installId} (${row.slug}) is already on default host ${defaultAppHost} and no --hostname was specified`,
     );
+  } else {
+    // Recovery cleanup for a dangling provider entry after D1 already unbound:
+    // verify the hostname is not owned by another install first.
+    await assertNotHijacked(cf, dbId, hostsKvId, args.installId, args.hostname);
   }
+  const currentCustom = recordedCustom ?? (args.hostname as string);
   const [widget, ch] = await Promise.all([
     cf.turnstileFind(names.turnstile),
     cf.customHostnameFind(zoneId, currentCustom),
   ]);
   const hasTurnstile = widget.domains.includes(currentCustom);
+  if (recordedCustom === null && !hasTurnstile && !ch) {
+    throw new Refused(
+      `install ${args.installId} (${row.slug}) is already on ${defaultAppHost} and no dangling Turnstile or CF Custom Hostname exists for ${currentCustom}`,
+    );
+  }
   if (!args.apply) {
     log(
-      row.app_host === defaultAppHost
+      recordedCustom === null
         ? `[dry-run] install ${args.installId} already on ${defaultAppHost}`
-        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${defaultAppHost} via provisioning API`,
+        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${recordedCustom} -> ${defaultAppHost} via provisioning API`,
     );
     log(
       hasTurnstile
@@ -753,7 +897,7 @@ export async function runCustomDomain(
     };
   }
   let jobId: string | undefined;
-  if (row.app_host !== defaultAppHost) {
+  if (recordedCustom !== null) {
     if (!opts.provisioning) {
       throw new Refused(
         "OA_PROVISIONING_TOKEN is required for unbind --apply to restore sealed APP_HOST via provisioning API",
@@ -962,13 +1106,30 @@ export function createCfClient(o: {
   };
 }
 
+function formatJobError(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err && typeof err === "object") {
+    const o = err as { code?: unknown; message?: unknown };
+    const parts = [
+      typeof o.code === "string" ? o.code : "",
+      typeof o.message === "string" ? o.message : "",
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join(": ");
+  }
+  return fallback;
+}
+
 export function createProvisioningClient(o: {
   env: OaEnv;
   token: string;
   fetcher?: typeof fetch;
+  maxPolls?: number;
+  waitMs?: number;
 }): ProvisioningApiClient {
   const f = o.fetcher ?? fetch;
   const base = `https://api.${HOSTED_DOMAINS[o.env].app}`;
+  const maxPolls = o.maxPolls ?? 12;
+  const waitMs = o.waitMs ?? 25_000;
   return {
     async setCustomDomain(input) {
       const res = await f(
@@ -988,27 +1149,61 @@ export function createProvisioningClient(o: {
         },
       );
       const body = (await res.json().catch(() => ({}))) as {
+        id?: string;
+        status?: string;
         job?: { id?: string; status?: string };
-        error?: { code?: string; message?: string };
+        error?: { code?: string; message?: string } | string;
       };
-      if (!res.ok || !body.job?.id) {
+      const jobId = body.job?.id ?? body.id;
+      if (!res.ok || !jobId) {
         throw new Refused(
-          `provisioning API refused custom-domain job (HTTP ${res.status}): ${body.error?.code ?? "unknown"}`,
+          `provisioning API refused custom-domain job (HTTP ${res.status}): ${formatJobError(body.error, "unknown")}`,
         );
       }
-      const jobId = body.job.id;
-      let status = body.job.status ?? "queued";
-      for (let i = 0; i < 30 && status !== "done" && status !== "failed"; i++) {
+      let status = body.job?.status ?? body.status ?? "queued";
+      if (status === "done") return { jobId, status: "done" };
+      if (status === "failed" || status === "canceled") {
+        throw new Refused(
+          `custom domain job ${jobId} ${status}: ${formatJobError(body.error, status)}`,
+        );
+      }
+      // R15 GET /v1/jobs/:id?wait=25000 returns the Job object directly at top
+      // level ({ id, status, error, ... }) and requires installs:read scope.
+      for (let i = 0; i < maxPolls; i++) {
         const poll = await f(
-          `${base}/v1/jobs/${encodeURIComponent(jobId)}?wait=1`,
+          `${base}/v1/jobs/${encodeURIComponent(jobId)}?wait=${waitMs}`,
           { headers: { authorization: `Bearer ${o.token}` } },
         );
         const jb = (await poll.json().catch(() => ({}))) as {
-          job?: { status?: string };
+          id?: string;
+          status?: string;
+          error?: { code?: string; message?: string } | string | null;
         };
-        if (poll.ok && jb.job?.status) status = jb.job.status;
+        if (!poll.ok) {
+          const scopeHint =
+            poll.status === 401 || poll.status === 403
+              ? " (ensure OA_PROVISIONING_TOKEN has installs:read scope in addition to installs:write)"
+              : "";
+          throw new Refused(
+            `R15 job poll for ${jobId} failed (HTTP ${poll.status}): ${formatJobError(jb.error, `HTTP ${poll.status}`)}${scopeHint}`,
+          );
+        }
+        if (typeof jb.status !== "string") {
+          throw new Refused(
+            `R15 job poll for ${jobId} returned malformed response (missing top-level status)`,
+          );
+        }
+        status = jb.status;
+        if (status === "done") return { jobId, status: "done" };
+        if (status === "failed" || status === "canceled") {
+          throw new Refused(
+            `custom domain job ${jobId} ${status}: ${formatJobError(jb.error, status)}`,
+          );
+        }
       }
-      return { jobId, status };
+      throw new Refused(
+        `custom domain job ${jobId} timed out with status=${status}`,
+      );
     },
   };
 }

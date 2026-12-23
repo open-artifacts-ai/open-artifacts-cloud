@@ -1,4 +1,6 @@
 import {
+  customDomainVerifyName,
+  customDomainVerifyValue,
   formatHostsRedirect,
   formatHostsValue,
   hostsValue,
@@ -18,7 +20,11 @@ import {
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import type { ConsumerEnv } from "../../src/consumer.js";
 import { runManage } from "../../src/manage.js";
-import { refreshShared } from "../../src/shared.js";
+import {
+  purgeShared,
+  refreshShared,
+  setSharedCustomDomain,
+} from "../../src/shared.js";
 import {
   TenantConfigService,
   WorkspaceWakeConfig,
@@ -2204,13 +2210,419 @@ it.each(["proof", "hold", "late hold", "mint", "published", "target"])(
 );
 
 describe("shared custom subdomains (cloud #1090)", () => {
+  const STAGING_ZONE_ID = "11111111111111111111111111111111";
+
+  function seedVerifiedEvidence(
+    w: Awaited<ReturnType<typeof setup>>["w"],
+    installId: string,
+    hostname: string,
+    opts: {
+      cfStatus?: string;
+      sslStatus?: string;
+      txt?: string[] | null;
+      chId?: string;
+    } = {},
+  ) {
+    const chId = opts.chId ?? `ch_${hostname.replace(/[^a-z0-9]/g, "_")}`;
+    let zoneMap = w.fake.customHostnames.get(STAGING_ZONE_ID);
+    if (!zoneMap) {
+      zoneMap = new Map();
+      w.fake.customHostnames.set(STAGING_ZONE_ID, zoneMap);
+    }
+    zoneMap.set(chId, {
+      id: chId,
+      hostname,
+      status: opts.cfStatus ?? "active",
+      ssl: { status: opts.sslStatus ?? "active" },
+    });
+    const txtName = customDomainVerifyName(hostname);
+    if (opts.txt === null) {
+      w.fake.dnsTxt.delete(txtName);
+    } else {
+      w.fake.dnsTxt.set(
+        txtName,
+        opts.txt ?? [customDomainVerifyValue(installId, "staging")],
+      );
+    }
+    return chId;
+  }
+
+  it("enforces CUSTOM_DOMAINS_DEPLOY rollout gate and server-side CF Custom Hostname + SSL + _oa-verify TXT evidence (Finding 1)", async () => {
+    const { w, env, active, control } = await setup();
+    const id = await active("finqore");
+    const other = await active("rival");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+
+    // (a) Default-off gate: unset or "off" refuses in ManageInstall and setSharedCustomDomain before touching D1/KV.
+    seedVerifiedEvidence(w, id, customHost);
+    for (const gate of [undefined, "", "off", "1"]) {
+      env.CUSTOM_DOMAINS_DEPLOY = gate;
+      await expect(
+        setSharedCustomDomain(w.ctx, id, customHost),
+      ).rejects.toThrow(/invalid_state/);
+      const gateJob = seedJob(w, {
+        kind: "update",
+        installId: id,
+        args: {
+          action: CUSTOM_DOMAIN_ACTION,
+          customHost,
+          reason: "Try while rollout gate off",
+        },
+        actor: "admin",
+      });
+      await expect(
+        runManage(w.ctx, event(gateJob), stepRunner(w.clock).step),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.job(gateJob)?.status).toBe("failed");
+      expect(w.install(id)?.app_host).toBe(defaultHost);
+      expect(await env.HOSTS.get(customHost)).toBeNull();
+    }
+
+    // Turn gate ON.
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+
+    // (b) Missing CF Custom Hostname -> refused.
+    w.fake.customHostnames.clear();
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (c) Pending CF Custom Hostname -> refused.
+    seedVerifiedEvidence(w, id, customHost, {
+      cfStatus: "pending",
+      sslStatus: "active",
+    });
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (d) Active CF Custom Hostname but pending SSL -> refused.
+    seedVerifiedEvidence(w, id, customHost, {
+      cfStatus: "active",
+      sslStatus: "pending_validation",
+    });
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (e) Missing, wrong-install, or wrong-env _oa-verify TXT -> refused.
+    for (const badTxt of [
+      null,
+      [],
+      [customDomainVerifyValue(other, "staging")],
+      [customDomainVerifyValue(id, "prod")],
+      [
+        customDomainVerifyValue(id, "staging"),
+        customDomainVerifyValue(other, "staging"),
+      ],
+    ]) {
+      seedVerifiedEvidence(w, id, customHost, {
+        cfStatus: "active",
+        sslStatus: "active",
+        txt: badTxt,
+      });
+      await expect(
+        setSharedCustomDomain(w.ctx, id, customHost),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.install(id)?.app_host).toBe(defaultHost);
+      expect(await env.HOSTS.get(customHost)).toBeNull();
+    }
+
+    // (f) Enabled + active CF hostname + active SSL + matching _oa-verify TXT -> succeeds!
+    seedVerifiedEvidence(w, id, customHost);
+    const res = await setSharedCustomDomain(w.ctx, id, customHost);
+    expect(res).toEqual({ appHost: customHost, previousAppHost: defaultHost });
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(control.cutSessions).toHaveBeenCalledWith(id);
+  });
+
+  it("guards EVERY statement in the D1 batch against concurrent sealed mutation on both bind and unbind (Finding 3)", async () => {
+    const { w, env, active } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    seedVerifiedEvidence(w, id, customHost);
+
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+
+    // Race on BIND: mutate shared_workspaces.sealed right before db.batch executes.
+    const origBatch = env.PLATFORM_DB.batch.bind(env.PLATFORM_DB);
+    const bindHostsBefore = hostsFor();
+    let racedBind = false;
+    env.PLATFORM_DB.batch = (async (stmts) => {
+      if (!racedBind) {
+        racedBind = true;
+        w.db
+          .prepare(
+            "UPDATE shared_workspaces SET sealed=sealed||'race' WHERE install_id=?",
+          )
+          .run(id);
+      }
+      return origBatch(stmts);
+    }) as typeof env.PLATFORM_DB.batch;
+
+    const bindSealedBefore = w.get<{ sealed: string }>(
+      "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+      id,
+    )?.sealed;
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(racedBind).toBe(true);
+    // Zero stale host reservations; installs.app_host and hosts untouched!
+    expect(hostsFor()).toEqual(bindHostsBefore);
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(`${bindSealedBefore}race`);
+
+    // Restore valid sealed value and perform a real bind.
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(bindSealedBefore, id);
+    env.PLATFORM_DB.batch = origBatch;
+    await setSharedCustomDomain(w.ctx, id, customHost);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    const boundHosts = hostsFor();
+    expect(boundHosts).toContain(customHost);
+    expect(boundHosts).toContain(defaultHost);
+
+    // Race on UNBIND: mutate shared_workspaces.sealed right before db.batch executes.
+    let racedUnbind = false;
+    const unbindSealedBefore = w.get<{ sealed: string }>(
+      "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+      id,
+    )?.sealed;
+    env.PLATFORM_DB.batch = (async (stmts) => {
+      if (!racedUnbind) {
+        racedUnbind = true;
+        w.db
+          .prepare(
+            "UPDATE shared_workspaces SET sealed=sealed||'race2' WHERE install_id=?",
+          )
+          .run(id);
+      }
+      return origBatch(stmts);
+    }) as typeof env.PLATFORM_DB.batch;
+
+    await expect(setSharedCustomDomain(w.ctx, id, null)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(racedUnbind).toBe(true);
+    // Zero stale host deletions; original host set and installs.app_host preserved!
+    expect(hostsFor()).toEqual(boundHosts);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(`${unbindSealedBefore}race2`);
+  });
+
+  it("resumes cutSessions before publish and retries stale KV deletion with readback verification (Finding 4)", async () => {
+    const { w, env, active, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    seedVerifiedEvidence(w, id, customHost);
+
+    // Fault injection 1: cutSessions fails transiently on attempt 1 during bind.
+    // Must retry cutSessions BEFORE publishing new HOSTS/registry entries.
+    const events: string[] = [];
+    let cutCalls = 0;
+    control.cutSessions.mockImplementation(async () => {
+      cutCalls++;
+      events.push(`cut:${cutCalls}`);
+      if (cutCalls === 1) throw new Error("transient cutSessions failure");
+    });
+    const origHostsPut = env.HOSTS.put.bind(env.HOSTS);
+    env.HOSTS.put = (async (k: string, v: string) => {
+      if (k === customHost) events.push("publish:hosts");
+      return origHostsPut(k, v);
+    }) as typeof env.HOSTS.put;
+
+    const bindJob = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Bind with transient cutSessions fault",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(bindJob), stepRunner(w.clock).step);
+    expect(w.job(bindJob)?.status).toBe("done");
+    expect(cutCalls).toBe(2);
+    expect(events.indexOf("cut:2")).toBeGreaterThan(-1);
+    expect(events.indexOf("publish:hosts")).toBeGreaterThan(
+      events.indexOf("cut:2"),
+    );
+    expect(await env.HOSTS.get(customHost)).not.toBeNull();
+
+    // Fault injection 2: on unbind, HOSTS.delete(customHost) fails transiently on attempt 1,
+    // then succeeds on attempt 2, and readback confirms HOSTS.get(customHost) === null.
+    control.cutSessions.mockImplementation(async () => {});
+    let delCalls = 0;
+    let staleReadbackOnce = true;
+    const origHostsDelete = env.HOSTS.delete.bind(env.HOSTS);
+    const origHostsGet = env.HOSTS.get.bind(env.HOSTS);
+    env.HOSTS.delete = (async (k: string) => {
+      if (k === customHost) {
+        delCalls++;
+        if (delCalls === 1) throw new Error("transient KV delete error");
+        if (delCalls === 2 && staleReadbackOnce) {
+          // Simulate eventual-consistency / dropped delete where readback still sees old value!
+          staleReadbackOnce = false;
+          return;
+        }
+      }
+      return origHostsDelete(k);
+    }) as typeof env.HOSTS.delete;
+    env.HOSTS.get = origHostsGet;
+
+    const unbindJob = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind with transient KV delete and stale readback fault",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(unbindJob), stepRunner(w.clock).step);
+    expect(w.job(unbindJob)?.status).toBe("done");
+    expect(delCalls).toBe(3);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+  });
+
+  it("refuses direct customA -> customB replacement and makes purge provider cleanup retryable + reusable (Finding 5)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("finqore");
+    const customA = "artifacts.finqore.com";
+    const customB = "docs.finqore.com";
+    const chId = seedVerifiedEvidence(w, id1, customA);
+    seedVerifiedEvidence(w, id1, customB);
+
+    // Add customA to Turnstile widget so purge must remove it too.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(customA);
+    }
+
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Bind customA",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(customA);
+
+    // Direct customA -> customB replacement MUST be refused without mutating D1 or KV.
+    await expect(setSharedCustomDomain(w.ctx, id1, customB)).rejects.toThrow(
+      /invalid_state/,
+    );
+    const replaceJob = seedJob(w, {
+      kind: "update",
+      installId: id1,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Attempt direct customA -> customB replacement",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(replaceJob), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.install(id1)?.app_host).toBe(customA);
+    expect(await env.HOSTS.get(customB)).toBeNull();
+
+    // Soft-delete install 1.
+    await manage(id1, "delete", { reason: "retire install" });
+    w.clock.t += 8 * 86_400_000;
+
+    // Inject 503 on CF Custom Hostname DELETE (all 3 retries inside cfClient fail -> 503 throws).
+    w.fake.inject(
+      (method, path) =>
+        method === "DELETE" &&
+        path === `/zones/${STAGING_ZONE_ID}/custom_hostnames/${chId}`,
+      { status: 503, message: "service unavailable", times: 3 },
+    );
+
+    // Attempt 1 of purgeShared MUST throw and preserve installs.app_host & hosts reservation!
+    await expect(purgeShared(w.ctx, id1, "test")).rejects.toThrow(/503/);
+    expect(w.install(id1)?.state).toBe("deleting");
+    expect(w.install(id1)?.app_host).toBe(customA);
+    expect(
+      w.get<{ install_id: string }>(
+        "SELECT install_id FROM hosts WHERE host=?",
+        customA,
+      )?.install_id,
+    ).toBe(id1);
+
+    // Attempt 2: CF Custom Hostname DELETE now succeeds (200) -> purge finishes and releases customA!
+    expect(await purgeShared(w.ctx, id1, "test")).toBe(true);
+    expect(w.install(id1)?.state).toBe("deleted");
+    expect(w.install(id1)?.app_host).toBe(`${customA}~${id1}`);
+    expect(
+      w.get("SELECT install_id FROM hosts WHERE host=?", customA),
+    ).toBeUndefined();
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    for (const widget of w.fake.turnstile.values()) {
+      expect(widget.domains).not.toContain(customA);
+    }
+
+    // Subsequent install 2 can cleanly bind & activate the exact same customA hostname!
+    const id2 = await active("finqore-v2");
+    seedVerifiedEvidence(w, id2, customA, { chId: "ch_reuse_2" });
+    await manage(
+      id2,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Reuse customA on new workspace",
+      },
+      "admin",
+    );
+    expect(w.install(id2)?.app_host).toBe(customA);
+    expect(parseHostsValue(await env.HOSTS.get(customA))?.installId).toBe(id2);
+  });
+
   it("binds, refreshes without slug drift, suspends/resumes all three hosts, unbinds, blocks hijack, and purges cleanly", async () => {
     const { w, env, active, config, manage, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
     const id = await active("finqore");
     const other = await active("rival");
     const customHost = "artifacts.finqore.com";
     const defaultHost = "finqore.open-artifacts-staging.app";
     const contentHost = "finqore.open-artifacts-staging.page";
+    seedVerifiedEvidence(w, id, customHost);
 
     // 1. Bind custom subdomain via ManageInstall update job.
     await manage(
@@ -2344,7 +2756,8 @@ describe("shared custom subdomains (cloud #1090)", () => {
         .origin,
     ).toBe(`https://${defaultHost}`);
 
-    // 7. Re-bind, then soft-delete + purge: deletes all three HOSTS KV keys cleanly.
+    // 7. Re-bind, then soft-delete + purge: deletes all three HOSTS KV keys cleanly and releases customHost.
+    seedVerifiedEvidence(w, id, customHost);
     await manage(
       id,
       "update",
@@ -2367,5 +2780,6 @@ describe("shared custom subdomains (cloud #1090)", () => {
     expect(await env.HOSTS.get(customHost)).toBeNull();
     expect(await env.HOSTS.get(contentHost)).toBeNull();
     expect(await env.HOSTS.get(defaultHost)).toBeNull();
+    expect(w.install(id)?.app_host).toBe(`${customHost}~${id}`);
   });
 });

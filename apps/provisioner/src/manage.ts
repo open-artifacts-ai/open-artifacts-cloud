@@ -19,6 +19,7 @@ import {
 import { NonRetryableError } from "cloudflare:workflows";
 import {
   bucketVersions,
+  HOSTED_DOMAINS,
   isCustomAppHost,
   leaseJobPart,
   OwnerTokenLimit,
@@ -128,11 +129,14 @@ import {
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
 import {
+  cleanupStaleCustomDomainHost,
+  commitCustomDomainDb,
+  cutCustomDomainSessions,
   fenceShared,
   publish,
+  publishCustomDomain,
   purgeRetainedShared,
   purgeShared,
-  setSharedCustomDomain,
   setSharedMode,
 } from "./shared.js";
 import {
@@ -897,17 +901,52 @@ async function operate(
       }
       if (job.customDomain) {
         const cd = job.customDomain;
+        const committed = await jobStep(
+          ctx,
+          step,
+          jobId,
+          "custom_domain_db",
+          LEASED_STEP,
+          () =>
+            commitCustomDomainDb(
+              ctx,
+              job.installId,
+              cd.customHost,
+              job.appHost ?? undefined,
+            ),
+          "update_vars",
+        );
         await jobStep(
           ctx,
           step,
           jobId,
-          "set_custom_domain",
+          "custom_domain_cut_sessions",
+          LEASED_STEP,
+          () => cutCustomDomainSessions(ctx, job.installId),
+          "update_vars",
+        );
+        await jobStep(
+          ctx,
+          step,
+          jobId,
+          "custom_domain_publish",
+          LEASED_STEP,
+          () => publishCustomDomain(ctx, job.installId),
+          "update_vars",
+        );
+        await jobStep(
+          ctx,
+          step,
+          jobId,
+          "custom_domain_cleanup_stale",
           LEASED_STEP,
           async () => {
-            const res = await setSharedCustomDomain(
+            const cleanup = await cleanupStaleCustomDomainHost(
               ctx,
               job.installId,
-              cd.customHost,
+              committed.previousAppHost,
+              committed.appHost,
+              committed.defaultAppHost,
             );
             await transient(
               auditStatement(
@@ -917,13 +956,13 @@ async function operate(
                   ? "custom_domain.unbind"
                   : "custom_domain.set",
                 {
-                  appHost: res.appHost,
-                  previousAppHost: res.previousAppHost,
+                  appHost: committed.appHost,
+                  previousAppHost: committed.previousAppHost,
                 },
                 jobId,
               ).run(),
             );
-            return res;
+            return cleanup;
           },
           "update_vars",
         );
@@ -1396,6 +1435,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid selftest revoke principal");
   } else if (customDomain) {
+    if (ctx.env.CUSTOM_DOMAINS_DEPLOY !== "on")
+      throw refused("custom domains are disabled");
     if (
       st.state !== "active" ||
       st.active_job_id !== jobId ||
@@ -1407,6 +1448,15 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       args.reason.trim().length < 8
     )
       throw refused("Invalid custom domain change");
+    const defaultAppHost = `${row.slug}.${HOSTED_DOMAINS[env].app}`;
+    if (
+      args.customHost !== null &&
+      row.app_host !== defaultAppHost &&
+      row.app_host !== args.customHost
+    )
+      throw refused(
+        "unbind the current custom domain before attaching a new one",
+      );
     if (
       job.actor_kind !== "admin" &&
       !(

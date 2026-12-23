@@ -1353,6 +1353,8 @@ export const CF_WRITES: ReadonlySet<string> = new Set([
   "scriptSubdomain",
   "assetsUpload",
   "turnstileCreate",
+  "turnstileUpdateDomains",
+  "deleteCustomHostname",
 ]);
 
 /** `cf` with `fence` awaited before every CF_WRITES call. */
