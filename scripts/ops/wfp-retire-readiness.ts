@@ -3,7 +3,10 @@
 //
 // Proves every prerequisite before removing dispatch_namespaces bindings or
 // deleting an empty dispatch namespace:
-//   1. Zero non-deleted `dedicated` installs (ordinary, retained/untracked rl-*
+//   0. Account ID and dispatch namespace match .github/hosted/<env>.json, and
+//      read-only D1 metadata confirms PLATFORM_DB_ID matches the exact target
+//      database name (`oa-s-platform` or `oa-p-platform`) and UUID.
+//   1. Zero non-deleted `dedicated` installs (ordinary, retained/untracked
 //      fixtures, and disposable fixtures).
 //   2. Zero open platform jobs (status not in done/failed/cancelled/canceled).
 //   3. Zero active install leases (lease IS NOT NULL AND lease_until > now) and
@@ -12,28 +15,54 @@
 //      resources (d1_id, kv_id, or rl_ns >= 0) has a hosted_audit `job.done`
 //      record for `migrate_to_shared` AND has cleared the 168h (7-day) rollback
 //      retention window (docs/ops/shared-runtime.md).
-//   5. On staging: `staging_fixture_sets` has a published_target (revision > 0)
-//      whose required retained roles are all backed by live `shared` installs
-//      and no bound role still points to `dedicated`.
+//   5. On staging: `staging_fixture_sets` has a stable `published_target` equal
+//      to `target` (verified in `platform_state` as `platform_verified:<target>`
+//      > 0, `revision > 0`), distinct `installId`s per bound role, zero
+//      dedicated bound roles, and every required retained role backed by a
+//      verified `staging_fixtures` row, `shared_workspaces` row, and active
+//      serving `installs` + `install_lifecycle` test install without holds.
 //   6. Live Cloudflare dispatch namespace reports script_count === 0 AND the
 //      paginated GET /scripts list returns 0 scripts.
 //
 // Strictly read-only: only SELECT queries against platform D1 and GET requests
-// against Cloudflare's dispatch namespace endpoints. Never mutates state.
-// Token is sent only in the Authorization header, never argv or logs.
+// against Cloudflare's D1 metadata and dispatch namespace endpoints. Never
+// mutates state. Token is sent only in the Authorization header, never argv or
+// logs.
 //
 // Usage:
 //   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... PLATFORM_DB_ID=... \
 //     node --experimental-strip-types scripts/ops/wfp-retire-readiness.ts staging|prod
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isRetainedRole, requiredRoles } from "../ci/cloud-fixture-manifest.ts";
+import {
+  isRetainedRole,
+  requiredRoles,
+  slugFor,
+  spec,
+} from "../ci/cloud-fixture-manifest.ts";
 
 export const RETENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const DISPATCH_NAMESPACES = {
   staging: "oa-staging",
   prod: "oa-prod",
+} as const;
+
+export const PLATFORM_DB_NAMES = {
+  staging: "oa-s-platform",
+  prod: "oa-p-platform",
+} as const;
+
+export const ENV_ZONES = {
+  staging: {
+    app: "open-artifacts-staging.app",
+    content: "open-artifacts-staging.page",
+  },
+  prod: {
+    app: "open-artifacts.app",
+    content: "open-artifacts.page",
+  },
 } as const;
 
 export type TargetEnv = keyof typeof DISPATCH_NAMESPACES;
@@ -51,6 +80,13 @@ export interface NamespaceSnapshot {
 
 export interface ReadOnlyNamespace {
   read: () => Promise<NamespaceSnapshot>;
+}
+
+export interface HostedEnvConfig {
+  accountId: string;
+  dispatchNamespace: string;
+  appZone: string;
+  contentZone: string;
 }
 
 export interface RetentionPendingItem {
@@ -88,11 +124,14 @@ export interface ReadinessCounts {
 export interface StagingSuccessorsStatus {
   checked: boolean;
   ok: boolean;
+  target: string | null;
   publishedTarget: string | null;
+  targetVerified: boolean;
   revision: number | null;
   requiredRoles: string[];
   missingOrUnprovenRoles: string[];
   dedicatedBoundRoles: string[];
+  duplicateInstallIds: string[];
 }
 
 export interface WfpReadinessReport {
@@ -108,6 +147,15 @@ export interface WfpReadinessReport {
 }
 
 export class ReadinessError extends Error {}
+
+const DEFAULT_HOSTED_DIR = fileURLToPath(
+  new URL("../../.github/hosted", import.meta.url),
+);
+const HEX32_RE = /^[0-9a-f]{32}$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const STABLE_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+const DISPOSABLE_PURPOSES = new Set(["run", "interactive", "legacy"]);
 
 const WRITE_SQL_RE =
   /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
@@ -157,7 +205,104 @@ const toInt = (v: unknown): number | null => {
   return null;
 };
 
-/** Read-only D1 REST client: enforces assertReadOnlySql on every call. */
+/** Loads and validates .github/hosted/<env>.json for account/namespace pinning. */
+export function loadHostedConfig(
+  env: TargetEnv,
+  hostedDir = DEFAULT_HOSTED_DIR,
+): HostedEnvConfig {
+  const path = join(hostedDir, `${env}.json`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new ReadinessError(
+      `Failed to read hosted config for ${env} at ${path}`,
+    );
+  }
+  const obj = raw as Record<string, unknown> | null;
+  const accountId = obj?.account_id;
+  const dispatchNamespace = obj?.dispatch_namespace;
+  const appZone = obj?.app_zone;
+  const contentZone = obj?.content_zone;
+  if (typeof accountId !== "string" || !HEX32_RE.test(accountId))
+    throw new ReadinessError(`Invalid account_id in hosted config for ${env}`);
+  if (dispatchNamespace !== DISPATCH_NAMESPACES[env])
+    throw new ReadinessError(
+      `Invalid dispatch_namespace in hosted config for ${env}: expected ${DISPATCH_NAMESPACES[env]}, got ${String(dispatchNamespace)}`,
+    );
+  if (typeof appZone !== "string" || !appZone)
+    throw new ReadinessError(`Invalid app_zone in hosted config for ${env}`);
+  if (typeof contentZone !== "string" || !contentZone)
+    throw new ReadinessError(
+      `Invalid content_zone in hosted config for ${env}`,
+    );
+  return {
+    accountId,
+    dispatchNamespace: DISPATCH_NAMESPACES[env],
+    appZone,
+    contentZone,
+  };
+}
+
+/**
+ * Verifies by read-only GET metadata that PLATFORM_DB_ID belongs to accountId
+ * and has the exact expected platform DB name (`oa-s-platform` / `oa-p-platform`)
+ * and UUID before any inventory SQL runs.
+ */
+export async function verifyPlatformDatabase({
+  token,
+  accountId,
+  databaseId,
+  env,
+  fetch: f = fetch,
+}: {
+  token: string;
+  accountId: string;
+  databaseId: string;
+  env: TargetEnv;
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
+}): Promise<{ uuid: string; name: string }> {
+  const expectedName = PLATFORM_DB_NAMES[env];
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}`;
+  let res: Response;
+  try {
+    res = await f(url, {
+      method: "GET",
+      redirect: "error",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    throw new ReadinessError(
+      `D1 metadata lookup for ${expectedName} failed: network error`,
+    );
+  }
+  let body: { success?: unknown; result?: unknown; errors?: unknown };
+  try {
+    body = (await res.json()) as typeof body;
+  } catch {
+    throw new ReadinessError(
+      `D1 metadata lookup for ${expectedName} failed (HTTP ${res.status}): unparsable response`,
+    );
+  }
+  if (!res.ok || body?.success !== true)
+    throw new ReadinessError(
+      `D1 metadata lookup for ${expectedName} failed (HTTP ${res.status}): ${JSON.stringify(body?.errors ?? null)}`,
+    );
+  const result = body.result as { uuid?: unknown; name?: unknown } | null;
+  if (result?.uuid !== databaseId)
+    throw new ReadinessError(
+      `D1 database UUID mismatch for ${env}: expected ${databaseId}, got ${String(result?.uuid ?? null)}`,
+    );
+  if (result?.name !== expectedName)
+    throw new ReadinessError(
+      `D1 database name mismatch for ${env}: expected ${expectedName}, got ${String(result?.name ?? null)}`,
+    );
+  return { uuid: databaseId, name: expectedName };
+}
+
+/** Read-only D1 REST client: enforces assertReadOnlySql and strict reply checks. */
 export function readOnlyD1({
   token,
   accountId,
@@ -170,13 +315,13 @@ export function readOnlyD1({
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }): ReadOnlyDb {
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
-  type Result = { success?: boolean; results?: Row[] };
+  type Result = { success?: unknown; results?: unknown };
   return {
     all: async (sql: string, params?: unknown[]): Promise<Row[]> => {
       assertReadOnlySql(sql);
-      let body: { success?: unknown; result?: unknown; errors?: unknown };
+      let res: Response;
       try {
-        const res = await f(url, {
+        res = await f(url, {
           method: "POST",
           redirect: "error",
           headers: {
@@ -185,22 +330,37 @@ export function readOnlyD1({
           },
           body: JSON.stringify(params ? { sql, params } : { sql }),
         });
+      } catch {
+        throw new ReadinessError("D1 query failed: network error");
+      }
+      let body: { success?: unknown; result?: unknown; errors?: unknown };
+      try {
         body = (await res.json()) as typeof body;
       } catch {
         throw new ReadinessError(
-          "D1 query failed: network error or unparsable response",
+          `D1 query failed (HTTP ${res.status}): unparsable response`,
         );
       }
+      if (!res.ok)
+        throw new ReadinessError(
+          `D1 query failed (HTTP ${res.status}): ${JSON.stringify(body?.errors ?? null)}`,
+        );
       if (body?.success !== true || !Array.isArray(body.result))
         throw new ReadinessError(
           `D1 query failed: ${JSON.stringify(body?.errors ?? null)}`,
         );
-      const results = body.result as Result[];
-      for (const r of results) {
-        if (r?.success === false)
-          throw new ReadinessError("D1 query failed: statement error");
-      }
-      return results[0]?.results ?? [];
+      if (body.result.length !== 1)
+        throw new ReadinessError(
+          `D1 query failed: expected 1 statement result, got ${body.result.length}`,
+        );
+      const stmt = body.result[0] as Result | null | undefined;
+      if (stmt?.success !== true)
+        throw new ReadinessError("D1 query failed: statement error");
+      if (!Array.isArray(stmt.results))
+        throw new ReadinessError(
+          "D1 query failed: missing statement results array",
+        );
+      return stmt.results as Row[];
     },
   };
 }
@@ -331,9 +491,37 @@ export async function evaluateWfpReadiness(
   if (!isSafeInt(now) || now <= 0)
     throw new ReadinessError("now must be a positive epoch ms integer");
 
+  // 0. Defense-in-depth database environment identity sanity check.
+  const otherEnv: TargetEnv = env === "staging" ? "prod" : "staging";
+  const otherZones = ENV_ZONES[otherEnv];
+  const foreignHostRows = await db.all(
+    `SELECT id, slug, app_host, content_host
+     FROM installs
+     WHERE state <> 'deleted'
+       AND (app_host LIKE ?1 OR content_host LIKE ?2)
+     LIMIT 1`,
+    [`%.${otherZones.app}`, `%.${otherZones.content}`],
+  );
+  if (foreignHostRows.length > 0) {
+    const f = foreignHostRows[0];
+    throw new ReadinessError(
+      `Database identity mismatch for ${env}: found ${otherEnv} install host (${String(f?.app_host ?? "")})`,
+    );
+  }
+  if (env === "prod") {
+    const stagingSetInProd = await db.all(
+      `SELECT environment FROM staging_fixture_sets LIMIT 1`,
+    );
+    if (stagingSetInProd.length > 0) {
+      throw new ReadinessError(
+        "Database identity mismatch for prod: staging_fixture_sets is populated",
+      );
+    }
+  }
+
   const blockers: string[] = [];
 
-  // 1. Non-deleted dedicated installs (broken down by fixture classification).
+  // 1. Non-deleted dedicated installs (broken down by registry classification).
   const dedicatedRows = await db.all(
     `SELECT
        i.id,
@@ -341,7 +529,9 @@ export async function evaluateWfpReadiness(
        i.state,
        i.test_hooks,
        f.install_id AS fixture_install_id,
-       f.role_state AS fixture_role_state
+       f.role_state AS fixture_role_state,
+       f.role AS fixture_role,
+       f.purpose AS fixture_purpose
      FROM installs i
      LEFT JOIN staging_fixtures f ON f.install_id = i.id
      WHERE i.state <> 'deleted' AND i.topology = 'dedicated'
@@ -351,17 +541,21 @@ export async function evaluateWfpReadiness(
   let dedicatedRetainedOrUntrackedFixtures = 0;
   let dedicatedDisposableFixtures = 0;
   for (const r of dedicatedRows) {
-    const slug = String(r.slug ?? "");
     const testHooks = toInt(r.test_hooks) ?? 0;
     const hasFixtureRow = r.fixture_install_id !== null;
     const roleState =
       typeof r.fixture_role_state === "string" ? r.fixture_role_state : null;
+    const role = typeof r.fixture_role === "string" ? r.fixture_role : null;
+    const purpose =
+      typeof r.fixture_purpose === "string" ? r.fixture_purpose : null;
     if (testHooks === 0) {
       dedicatedNonFixture++;
     } else if (
       hasFixtureRow &&
       roleState === "disposable" &&
-      !slug.startsWith("rl-")
+      role === null &&
+      purpose !== null &&
+      DISPOSABLE_PURPOSES.has(purpose)
     ) {
       dedicatedDisposableFixtures++;
     } else {
@@ -525,16 +719,19 @@ export async function evaluateWfpReadiness(
 
   // 5. Staging shared role successors in staging_fixture_sets.
   const requiredRetainedRoles = [...requiredRoles()]
-    .filter((r) => isRetainedRole(r))
+    .filter(isRetainedRole)
     .sort();
   let stagingSuccessors: StagingSuccessorsStatus = {
     checked: false,
     ok: true,
+    target: null,
     publishedTarget: null,
+    targetVerified: false,
     revision: null,
     requiredRoles: [],
     missingOrUnprovenRoles: [],
     dedicatedBoundRoles: [],
+    duplicateInstallIds: [],
   };
   if (env === "staging") {
     const setRows = await db.all(
@@ -544,12 +741,35 @@ export async function evaluateWfpReadiness(
        LIMIT 1`,
     );
     const setRow = setRows[0];
+    const target =
+      typeof setRow?.target === "string" && setRow.target.length > 0
+        ? setRow.target
+        : null;
     const publishedTarget =
       typeof setRow?.published_target === "string" &&
       setRow.published_target.length > 0
         ? setRow.published_target
         : null;
     const revision = setRow ? toNonNegInt(setRow.revision) : null;
+    const targetStable = target !== null && STABLE_VERSION_RE.test(target);
+    const publishedStable =
+      publishedTarget !== null && STABLE_VERSION_RE.test(publishedTarget);
+    const targetMatchesPublished =
+      targetStable && publishedStable && target === publishedTarget;
+
+    let targetVerified = false;
+    if (publishedStable) {
+      const verifiedRows = await db.all(
+        `SELECT value
+         FROM platform_state
+         WHERE key = 'platform_verified:' || ?1
+         LIMIT 1`,
+        [publishedTarget],
+      );
+      const val = verifiedRows[0] ? toNonNegInt(verifiedRows[0].value) : null;
+      targetVerified = val !== null && val > 0;
+    }
+
     let parsedBindings: Record<string, unknown> | null = null;
     if (typeof setRow?.bindings === "string") {
       try {
@@ -560,32 +780,118 @@ export async function evaluateWfpReadiness(
         parsedBindings = null;
       }
     }
-    const liveSharedRows = await db.all(
-      `SELECT id
-       FROM installs
-       WHERE state <> 'deleted' AND topology = 'shared'`,
-    );
-    const liveSharedIds = new Set(liveSharedRows.map((r) => String(r.id)));
+
+    // Match fixture-expiry.ts / fixture-set.ts / fixture-credentials.ts
+    // invariants: verified retained staging_fixtures row, shared_workspaces
+    // row, active serving test install at published_target, and zero holds.
+    const provenRows = publishedStable
+      ? await db.all(
+          `SELECT
+             f.install_id,
+             f.role,
+             f.slug,
+             f.generation
+           FROM staging_fixtures f
+           JOIN installs i ON i.id = f.install_id
+           JOIN install_lifecycle l ON l.install_id = i.id
+           JOIN shared_workspaces sw ON sw.install_id = i.id
+           WHERE f.environment = 'staging'
+             AND f.topology = 'shared'
+             AND f.purpose = 'redline'
+             AND f.role_state = 'retained'
+             AND f.verified_version = ?1
+             AND f.operator_hold = 0
+             AND f.migration_held = 0
+             AND f.repair IS NULL
+             AND f.retire_at IS NULL
+             AND f.expiry_started_at IS NULL
+             AND f.expiry_verified_at IS NULL
+             AND i.state = 'active'
+             AND i.topology = 'shared'
+             AND i.test_hooks = 1
+             AND i.slug = f.slug
+             AND i.version = ?1
+             AND i.app_host = f.slug || '.${ENV_ZONES.staging.app}'
+             AND i.content_host = f.slug || '.${ENV_ZONES.staging.content}'
+             AND l.serving_mode = 'serving'
+             AND l.suspended_at IS NULL
+             AND l.deleted_at IS NULL
+             AND l.discarded_at IS NULL
+             AND length(sw.sealed) > 0
+             AND sw.login_change IS NULL`,
+          [publishedTarget],
+        )
+      : [];
+
+    const provenByRole = new Map<
+      string,
+      { installId: string; slug: string; generation: number }
+    >();
+    for (const r of provenRows) {
+      const role = typeof r.role === "string" ? r.role : null;
+      const installId = typeof r.install_id === "string" ? r.install_id : null;
+      const slug = typeof r.slug === "string" ? r.slug : null;
+      const generation = toNonNegInt(r.generation);
+      if (role && installId && slug && generation !== null && generation > 0) {
+        provenByRole.set(role, { installId, slug, generation });
+      }
+    }
+
     const dedicatedBoundRoles: string[] = [];
     const missingOrUnprovenRoles: string[] = [];
+    const duplicateInstallIdSet = new Set<string>();
+    const seenInstallIds = new Map<string, string>();
 
     if (parsedBindings) {
       for (const [role, entry] of Object.entries(parsedBindings)) {
-        const topology = (entry as { topology?: unknown } | null)?.topology;
-        if (topology !== "shared") dedicatedBoundRoles.push(role);
+        const b = entry as { topology?: unknown; installId?: unknown } | null;
+        if (b?.topology !== "shared") dedicatedBoundRoles.push(role);
+        if (typeof b?.installId === "string" && b.installId.length > 0) {
+          if (seenInstallIds.has(b.installId)) {
+            duplicateInstallIdSet.add(b.installId);
+          } else {
+            seenInstallIds.set(b.installId, role);
+          }
+        }
       }
       dedicatedBoundRoles.sort();
+
       for (const role of requiredRetainedRoles) {
         const entry = parsedBindings[role] as {
           topology?: unknown;
           installId?: unknown;
+          generation?: unknown;
+          slug?: unknown;
+          testDomain?: unknown;
         } | null;
-        if (
-          !entry ||
-          entry.topology !== "shared" ||
-          typeof entry.installId !== "string" ||
-          !liveSharedIds.has(entry.installId)
-        ) {
+        const generation = toNonNegInt(entry?.generation);
+        const expectedSlug =
+          generation !== null && generation > 0
+            ? slugFor(role, generation)
+            : null;
+        const expectedTestDomain = spec(role).testDomain;
+        const proven = provenByRole.get(role);
+        const installId =
+          typeof entry?.installId === "string" ? entry.installId : null;
+
+        const entryValid =
+          entry !== null &&
+          entry !== undefined &&
+          entry.topology === "shared" &&
+          installId !== null &&
+          installId.length > 0 &&
+          !duplicateInstallIdSet.has(installId) &&
+          generation !== null &&
+          generation > 0 &&
+          expectedSlug !== null &&
+          entry.slug === expectedSlug &&
+          entry.testDomain === expectedTestDomain &&
+          proven !== undefined &&
+          proven.installId === installId &&
+          proven.slug === expectedSlug &&
+          proven.generation === generation;
+
+        if (!entryValid) {
           missingOrUnprovenRoles.push(role);
         }
       }
@@ -593,31 +899,53 @@ export async function evaluateWfpReadiness(
       missingOrUnprovenRoles.push(...requiredRetainedRoles);
     }
 
+    const duplicateInstallIds = [...duplicateInstallIdSet].sort();
     const ok =
-      publishedTarget !== null &&
+      targetMatchesPublished &&
+      targetVerified &&
       revision !== null &&
       revision > 0 &&
       parsedBindings !== null &&
       dedicatedBoundRoles.length === 0 &&
+      duplicateInstallIds.length === 0 &&
       missingOrUnprovenRoles.length === 0;
     stagingSuccessors = {
       checked: true,
       ok,
+      target,
       publishedTarget,
+      targetVerified,
       revision,
       requiredRoles: requiredRetainedRoles,
       missingOrUnprovenRoles,
       dedicatedBoundRoles,
+      duplicateInstallIds,
     };
     if (!ok) {
       const reasons: string[] = [];
-      if (publishedTarget === null) reasons.push("published_target is null");
+      if (!targetStable) reasons.push(`target=${String(target)} is not stable`);
+      if (!publishedStable)
+        reasons.push(
+          `published_target=${String(publishedTarget)} is null or not stable`,
+        );
+      else if (targetStable && target !== publishedTarget)
+        reasons.push(
+          `target (${target}) !== published_target (${publishedTarget})`,
+        );
+      if (publishedStable && !targetVerified)
+        reasons.push(
+          `platform_verified:${publishedTarget} missing or not positive`,
+        );
       if (revision === null || revision <= 0)
         reasons.push(`revision=${String(revision)}`);
       if (parsedBindings === null) reasons.push("bindings JSON invalid");
       if (dedicatedBoundRoles.length > 0)
         reasons.push(
           `dedicated bound roles: ${dedicatedBoundRoles.join(", ")}`,
+        );
+      if (duplicateInstallIds.length > 0)
+        reasons.push(
+          `duplicate bound installIds: ${duplicateInstallIds.join(", ")}`,
         );
       if (missingOrUnprovenRoles.length > 0)
         reasons.push(
@@ -668,6 +996,7 @@ export interface RunDeps {
   now?: () => number;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
+  hostedDir?: string;
 }
 
 export async function run(
@@ -698,16 +1027,12 @@ export async function run(
     stderr(error);
     return { exitCode: 2, error };
   }
-  if (!/^[0-9a-f]{32}$/.test(CLOUDFLARE_ACCOUNT_ID ?? "")) {
+  if (!HEX32_RE.test(CLOUDFLARE_ACCOUNT_ID ?? "")) {
     const error = "CLOUDFLARE_ACCOUNT_ID must be 32 hex";
     stderr(error);
     return { exitCode: 2, error };
   }
-  if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
-      PLATFORM_DB_ID ?? "",
-    )
-  ) {
+  if (!UUID_RE.test(PLATFORM_DB_ID ?? "")) {
     const error = "PLATFORM_DB_ID must be a uuid";
     stderr(error);
     return { exitCode: 2, error };
@@ -719,6 +1044,22 @@ export async function run(
     return { exitCode: 2, error };
   }
   try {
+    const hosted = loadHostedConfig(target, deps.hostedDir);
+    if (CLOUDFLARE_ACCOUNT_ID !== hosted.accountId)
+      throw new ReadinessError(
+        `CLOUDFLARE_ACCOUNT_ID mismatch for ${target}: expected ${hosted.accountId}, got ${CLOUDFLARE_ACCOUNT_ID}`,
+      );
+    if (namespace !== hosted.dispatchNamespace)
+      throw new ReadinessError(
+        `DISPATCH_NAMESPACE mismatch for ${target}: expected ${hosted.dispatchNamespace}, got ${namespace}`,
+      );
+    await verifyPlatformDatabase({
+      token: CLOUDFLARE_API_TOKEN,
+      accountId: CLOUDFLARE_ACCOUNT_ID as string,
+      databaseId: PLATFORM_DB_ID as string,
+      env: target,
+      fetch: deps.fetch,
+    });
     const db = readOnlyD1({
       token: CLOUDFLARE_API_TOKEN,
       accountId: CLOUDFLARE_ACCOUNT_ID as string,

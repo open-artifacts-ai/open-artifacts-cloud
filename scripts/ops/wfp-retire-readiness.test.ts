@@ -6,8 +6,11 @@ import { describe, expect, it } from "vitest";
 import {
   assertReadOnlySql,
   DISPATCH_NAMESPACES,
+  ENV_ZONES,
   evaluateWfpReadiness,
+  loadHostedConfig,
   type NamespaceSnapshot,
+  PLATFORM_DB_NAMES,
   RETENTION_WINDOW_MS,
   ReadinessError,
   type ReadOnlyDb,
@@ -15,12 +18,16 @@ import {
   readOnlyD1,
   readOnlyDispatchNamespace,
   run,
+  type TargetEnv,
+  verifyPlatformDatabase,
 } from "./wfp-retire-readiness.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const MIGRATIONS_DIR = join(ROOT, "apps/platform-db/migrations");
-const ACCT = "a".repeat(32);
-const DB_ID = "11111111-2222-4333-8444-555555555555";
+const HOSTED_ACCOUNT_ID = loadHostedConfig("prod").accountId;
+const WRONG_ACCT = "b".repeat(32);
+const PROD_DB_ID = "11111111-2222-4333-8444-555555555555";
+const STAGING_DB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const TOKEN = "secret-cf-token-never-printed";
 
 const T0 = Date.parse("2026-12-20T16:30:32.000Z");
@@ -59,8 +66,10 @@ function insertInstall(
   o: {
     id: string;
     slug: string;
+    env?: TargetEnv;
     topology?: "dedicated" | "shared";
     state?: "creating" | "active" | "upgrading" | "deleting" | "deleted";
+    version?: string;
     testHooks?: 0 | 1;
     d1Id?: string | null;
     kvId?: string | null;
@@ -70,6 +79,7 @@ function insertInstall(
   },
 ) {
   const topology = o.topology ?? "shared";
+  const zones = ENV_ZONES[o.env ?? "staging"];
   const rlNs =
     o.rlNs !== undefined
       ? o.rlNs
@@ -81,15 +91,16 @@ function insertInstall(
       `INSERT INTO installs
        (id, slug, app_host, content_host, owner_email, d1_id, kv_id, version, rl_ns,
         test_hooks, inputs_hash, state, created_at, updated_at, topology, lease, lease_until)
-       VALUES (?, ?, ?, ?, 'owner@example.test', ?, ?, '0.623.0', ?, ?, 'hash', ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, 'owner@example.test', ?, ?, ?, ?, ?, 'hash', ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       o.id,
       o.slug,
-      `${o.slug}.open-artifacts-staging.app`,
-      `${o.slug}.open-artifacts-staging.page`,
+      `${o.slug}.${zones.app}`,
+      `${o.slug}.${zones.content}`,
       o.d1Id ?? null,
       o.kvId ?? null,
+      o.version ?? "0.623.0",
       rlNs,
       o.testHooks ?? 0,
       o.state ?? "active",
@@ -99,6 +110,48 @@ function insertInstall(
       o.lease ?? null,
       o.leaseUntil ?? null,
     );
+}
+
+function insertLifecycle(
+  sqlite: DatabaseSync,
+  o: {
+    installId: string;
+    servingMode?: "serving" | "paused" | "closed" | "unmapped";
+    suspendedAt?: number | null;
+    deletedAt?: number | null;
+    purgeAt?: number | null;
+    discardedAt?: number | null;
+  },
+) {
+  sqlite
+    .prepare(
+      `INSERT INTO install_lifecycle
+       (install_id, source, serving_mode, suspended_at, deleted_at, purge_at, discarded_at, created_at, updated_at)
+       VALUES (?, 'admin', ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      o.installId,
+      o.servingMode ?? "serving",
+      o.suspendedAt ?? null,
+      o.deletedAt ?? null,
+      o.purgeAt ?? null,
+      o.discardedAt ?? null,
+      T0 - 10_000,
+      T0 - 10_000,
+    );
+}
+
+function insertSharedWorkspace(
+  sqlite: DatabaseSync,
+  installId: string,
+  o: { sealed?: string; loginChange?: string | null } = {},
+) {
+  sqlite
+    .prepare(
+      `INSERT INTO shared_workspaces (install_id, sealed, login_change)
+       VALUES (?, ?, ?)`,
+    )
+    .run(installId, o.sealed ?? "sealed-v1-ciphertext", o.loginChange ?? null);
 }
 
 function insertMigrationAudit(
@@ -157,38 +210,86 @@ function insertJob(
     );
 }
 
-function seedProvenStagingSuccessors(sqlite: DatabaseSync) {
-  const roles = [
-    {
-      role: "rl-busa",
-      id: "isharedbusa1",
-      slug: "rl-busa-g2",
-      testDomain: "guests.oa-redline-a.fyi",
-    },
-    {
-      role: "rl-busb",
-      id: "isharedbusb1",
-      slug: "rl-busb-g2",
-      testDomain: "guests.oa-redline-a.fyi",
-    },
-    {
-      role: "rl-agents",
-      id: "isharedagnt1",
-      slug: "rl-agents-g2",
-      testDomain: "guests.oa-redline-a.fyi",
-    },
-  ] as const;
+const STAGING_SUCCESSOR_ROLES = [
+  {
+    role: "rl-busa",
+    id: "isharedbusa1",
+    signupId: "01J0000000000000000000BUSA",
+    slug: "rl-busa-g2",
+    generation: 2,
+    testDomain: "oa-redline-a.fyi",
+  },
+  {
+    role: "rl-busb",
+    id: "isharedbusb1",
+    signupId: "01J0000000000000000000BUSB",
+    slug: "rl-busb-g2",
+    generation: 2,
+    testDomain: "oa-redline-a.fyi",
+  },
+  {
+    role: "rl-agents",
+    id: "isharedagnt1",
+    signupId: "01J0000000000000000000AGNT",
+    slug: "rl-agents-g2",
+    generation: 2,
+    testDomain: "oa-redline-a.fyi",
+  },
+] as const;
+
+function seedProvenStagingSuccessors(
+  sqlite: DatabaseSync,
+  version = "0.623.0",
+) {
+  sqlite
+    .prepare(
+      `INSERT INTO platform_state (key, value, updated_at)
+       VALUES (?, ?, ?)`,
+    )
+    .run(`platform_verified:${version}`, T0, T0);
+
   const bindings: Record<string, unknown> = {};
-  for (const r of roles) {
+  for (const r of STAGING_SUCCESSOR_ROLES) {
     insertInstall(sqlite, {
       id: r.id,
       slug: r.slug,
+      env: "staging",
       topology: "shared",
+      state: "active",
+      version,
       testHooks: 1,
     });
+    insertLifecycle(sqlite, {
+      installId: r.id,
+      servingMode: "serving",
+    });
+    insertSharedWorkspace(sqlite, r.id);
+    sqlite
+      .prepare(
+        `INSERT INTO staging_fixtures
+         (environment, install_id, signup_id, slug, created_by, provenance, purpose,
+          topology, role_state, role, run_id, generation, lease_id, expires_at,
+          created_at, updated_at, operator_hold, migration_held, retire_at,
+          verified_version, verified_at, repair, expiry_started_at, expiry_verified_at)
+         VALUES ('staging', ?, ?, ?, 'oidc:1444667242', 'create', 'redline',
+                 'shared', 'retained', ?, NULL, ?, 'bootstrap-g2', ?,
+                 ?, ?, 0, 0, NULL, ?, ?, NULL, NULL, NULL)`,
+      )
+      .run(
+        r.id,
+        r.signupId,
+        r.slug,
+        r.role,
+        r.generation,
+        T0,
+        T0 - 10_000,
+        T0,
+        version,
+        T0,
+      );
     bindings[r.role] = {
       installId: r.id,
-      generation: 2,
+      generation: r.generation,
       slug: r.slug,
       topology: "shared",
       testDomain: r.testDomain,
@@ -198,9 +299,9 @@ function seedProvenStagingSuccessors(sqlite: DatabaseSync) {
     .prepare(
       `INSERT INTO staging_fixture_sets
        (environment, target, published_target, revision, bindings, updated_at)
-       VALUES ('staging', '0.623.0', '0.623.0', 4, ?, ?)`,
+       VALUES ('staging', ?, ?, 4, ?, ?)`,
     )
-    .run(JSON.stringify(bindings), T0);
+    .run(version, version, JSON.stringify(bindings), T0);
 }
 
 const emptyNs = (
@@ -236,11 +337,14 @@ describe("assertReadOnlySql & readOnlyD1", () => {
     let fetchCalls = 0;
     const client = readOnlyD1({
       token: TOKEN,
-      accountId: ACCT,
-      databaseId: DB_ID,
+      accountId: HOSTED_ACCOUNT_ID,
+      databaseId: PROD_DB_ID,
       fetch: async () => {
         fetchCalls++;
-        return Response.json({ success: true, result: [{ results: [] }] });
+        return Response.json({
+          success: true,
+          result: [{ success: true, results: [] }],
+        });
       },
     });
     await expect(client.all("DELETE FROM installs")).rejects.toThrow(
@@ -248,22 +352,86 @@ describe("assertReadOnlySql & readOnlyD1", () => {
     );
     expect(fetchCalls).toBe(0);
   });
+
+  it("enforces HTTP 2xx, exactly one successful statement, and an actual results array while accepting valid zero-row SELECTs", async () => {
+    const okClient = readOnlyD1({
+      token: TOKEN,
+      accountId: HOSTED_ACCOUNT_ID,
+      databaseId: PROD_DB_ID,
+      fetch: async () =>
+        Response.json({
+          success: true,
+          result: [{ success: true, results: [] }],
+        }),
+    });
+    expect(await okClient.all("SELECT 1 WHERE 0")).toEqual([]);
+
+    const badReplies: Array<{ label: string; response: () => Response }> = [
+      {
+        label: "empty result array",
+        response: () => Response.json({ success: true, result: [] }),
+      },
+      {
+        label: "missing results array on statement",
+        response: () =>
+          Response.json({ success: true, result: [{ success: true }] }),
+      },
+      {
+        label: "HTTP 503 with success-shaped body",
+        response: () =>
+          Response.json(
+            { success: true, result: [{ success: true, results: [] }] },
+            { status: 503 },
+          ),
+      },
+      {
+        label: "missing statement success=true",
+        response: () =>
+          Response.json({ success: true, result: [{ results: [] }] }),
+      },
+      {
+        label: "multiple statement results",
+        response: () =>
+          Response.json({
+            success: true,
+            result: [
+              { success: true, results: [] },
+              { success: true, results: [] },
+            ],
+          }),
+      },
+    ];
+
+    for (const tc of badReplies) {
+      const client = readOnlyD1({
+        token: TOKEN,
+        accountId: HOSTED_ACCOUNT_ID,
+        databaseId: PROD_DB_ID,
+        fetch: async () => tc.response(),
+      });
+      await expect(client.all("SELECT 1"), tc.label).rejects.toThrow(
+        ReadinessError,
+      );
+    }
+  });
 });
 
 describe("evaluateWfpReadiness", () => {
-  it("returns ready: true on staging when all prerequisites pass (including migrated installs at >= 168h)", async () => {
+  it("returns ready: true on staging when all prerequisites pass (including real successor evidence and migrated installs at >= 168h)", async () => {
     const { sqlite, db, queries } = makePlatformDb();
     seedProvenStagingSuccessors(sqlite);
     // Native shared install (negative rl_ns, no d1_id/kv_id) needs no migration audit.
     insertInstall(sqlite, {
       id: "inativeshrd1",
       slug: "native-shared",
+      env: "staging",
       topology: "shared",
     });
     // Migrated shared install with retained d1_id, completed at T0 -> eligible at exact AFTER_168H.
     insertInstall(sqlite, {
       id: "imigrated001",
       slug: "finqore",
+      env: "staging",
       topology: "shared",
       d1Id: "d1-old-finqore",
       rlNs: 10000,
@@ -280,12 +448,13 @@ describe("evaluateWfpReadiness", () => {
     insertInstall(sqlite, {
       id: "ideletedded1",
       slug: "old-deleted",
+      env: "staging",
       topology: "dedicated",
       state: "deleted",
       lease: "old-lease",
       leaseUntil: AFTER_168H - 1,
     });
-    // Retired and released staging fixture rows do not block.
+    // Retired staging fixture row does not block.
     sqlite
       .prepare(
         `INSERT INTO staging_fixtures
@@ -307,13 +476,17 @@ describe("evaluateWfpReadiness", () => {
     expect(report.ready).toBe(true);
     expect(report.blockers).toEqual([]);
     expect(report.retentionPending).toEqual([]);
-    expect(report.stagingSuccessors).toMatchObject({
+    expect(report.stagingSuccessors).toEqual({
       checked: true,
       ok: true,
+      target: "0.623.0",
       publishedTarget: "0.623.0",
+      targetVerified: true,
       revision: 4,
+      requiredRoles: ["rl-agents", "rl-busa", "rl-busb"],
       missingOrUnprovenRoles: [],
       dedicatedBoundRoles: [],
+      duplicateInstallIds: [],
     });
     expect(report.counts).toEqual({
       dedicatedTotal: 0,
@@ -338,6 +511,7 @@ describe("evaluateWfpReadiness", () => {
     insertInstall(sqlite, {
       id: "iprodshared1",
       slug: "hq",
+      env: "prod",
       topology: "shared",
       d1Id: "d1-old-hq",
       rlNs: 20000,
@@ -357,12 +531,294 @@ describe("evaluateWfpReadiness", () => {
     expect(report.stagingSuccessors.ok).toBe(true);
   });
 
+  describe("staging successor invariants (one broken invariant per negative test)", () => {
+    const runBroken = async (mutate: (sqlite: DatabaseSync) => void) => {
+      const { sqlite, db } = makePlatformDb();
+      seedProvenStagingSuccessors(sqlite);
+      mutate(sqlite);
+      return evaluateWfpReadiness({
+        env: "staging",
+        db,
+        namespaceReader: emptyNs(),
+        now: AFTER_168H,
+      });
+    };
+
+    it("blocks when target advances past published_target", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixture_sets SET target = '0.624.0' WHERE environment = 'staging'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.target).toBe("0.624.0");
+      expect(report.stagingSuccessors.publishedTarget).toBe("0.623.0");
+      expect(report.blockers.join("\n")).toContain(
+        "target (0.624.0) !== published_target (0.623.0)",
+      );
+    });
+
+    it("blocks when platform_verified:<published_target> is missing or not positive", async () => {
+      const missing = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "DELETE FROM platform_state WHERE key = 'platform_verified:0.623.0'",
+          )
+          .run();
+      });
+      expect(missing.ready).toBe(false);
+      expect(missing.stagingSuccessors.ok).toBe(false);
+      expect(missing.stagingSuccessors.targetVerified).toBe(false);
+
+      const zero = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE platform_state SET value = 0 WHERE key = 'platform_verified:0.623.0'",
+          )
+          .run();
+      });
+      expect(zero.ready).toBe(false);
+      expect(zero.stagingSuccessors.ok).toBe(false);
+      expect(zero.stagingSuccessors.targetVerified).toBe(false);
+    });
+
+    it("blocks when a bound role install is deleting", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE installs SET state = 'deleting' WHERE id = 'isharedagnt1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+      ]);
+    });
+
+    it("blocks when a bound role install has test_hooks = 0", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE installs SET test_hooks = 0 WHERE id = 'isharedagnt1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+      ]);
+    });
+
+    it("blocks when all roles are bound to a single installId", async () => {
+      const report = await runBroken((sqlite) => {
+        const dupBindings = {
+          "rl-busa": {
+            installId: "isharedbusa1",
+            generation: 2,
+            slug: "rl-busa-g2",
+            topology: "shared",
+            testDomain: "oa-redline-a.fyi",
+          },
+          "rl-busb": {
+            installId: "isharedbusa1",
+            generation: 2,
+            slug: "rl-busb-g2",
+            topology: "shared",
+            testDomain: "oa-redline-a.fyi",
+          },
+          "rl-agents": {
+            installId: "isharedbusa1",
+            generation: 2,
+            slug: "rl-agents-g2",
+            topology: "shared",
+            testDomain: "oa-redline-a.fyi",
+          },
+        };
+        sqlite
+          .prepare(
+            "UPDATE staging_fixture_sets SET bindings = ? WHERE environment = 'staging'",
+          )
+          .run(JSON.stringify(dupBindings));
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.duplicateInstallIds).toEqual([
+        "isharedbusa1",
+      ]);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+        "rl-busa",
+        "rl-busb",
+      ]);
+    });
+
+    it("blocks when binding generation or slug disagrees with registry", async () => {
+      const report = await runBroken((sqlite) => {
+        const row = sqlite
+          .prepare(
+            "SELECT bindings FROM staging_fixture_sets WHERE environment = 'staging'",
+          )
+          .get() as { bindings: string };
+        const bindings = JSON.parse(row.bindings) as Record<
+          string,
+          Record<string, unknown>
+        >;
+        bindings["rl-busb"].generation = 3;
+        bindings["rl-busb"].slug = "rl-busb-g3";
+        sqlite
+          .prepare(
+            "UPDATE staging_fixture_sets SET bindings = ? WHERE environment = 'staging'",
+          )
+          .run(JSON.stringify(bindings));
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
+      ]);
+    });
+
+    it("blocks when a bound role is missing its staging_fixtures row", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "DELETE FROM staging_fixtures WHERE install_id = 'isharedbusa1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+    });
+
+    it("blocks when a bound role is missing its shared_workspaces row", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "DELETE FROM shared_workspaces WHERE install_id = 'isharedbusb1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
+      ]);
+    });
+
+    it("blocks when a bound role install_lifecycle has serving_mode='closed'", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE install_lifecycle SET serving_mode = 'closed' WHERE install_id = 'isharedagnt1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+      ]);
+    });
+
+    it("blocks when a bound role has operator_hold = 1", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixtures SET operator_hold = 1 WHERE install_id = 'isharedbusa1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+    });
+
+    it("blocks when a bound role has migration_held = 1", async () => {
+      const report = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixtures SET migration_held = 1 WHERE install_id = 'isharedbusb1'",
+          )
+          .run();
+      });
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
+      ]);
+    });
+
+    it("blocks when a bound role has retire_at or expiry_started_at set", async () => {
+      const retiring = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixtures SET retire_at = ? WHERE install_id = 'isharedbusa1'",
+          )
+          .run(AFTER_168H);
+      });
+      expect(retiring.ready).toBe(false);
+      expect(retiring.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+
+      const expiring = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixtures SET expiry_started_at = ? WHERE install_id = 'isharedbusb1'",
+          )
+          .run(AFTER_168H);
+      });
+      expect(expiring.ready).toBe(false);
+      expect(expiring.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
+      ]);
+    });
+
+    it("blocks when verified_version or installs.version lags behind published_target", async () => {
+      const staleVerified = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE staging_fixtures SET verified_version = '0.622.0' WHERE install_id = 'isharedbusa1'",
+          )
+          .run();
+      });
+      expect(staleVerified.ready).toBe(false);
+      expect(staleVerified.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+
+      const staleInstall = await runBroken((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE installs SET version = '0.622.0' WHERE id = 'isharedagnt1'",
+          )
+          .run();
+      });
+      expect(staleInstall.ready).toBe(false);
+      expect(staleInstall.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+      ]);
+    });
+  });
+
   it("blocks at 167h59m59s and 1ms short of 168h, naming exact install & eligibleAt, and passes at exact 168h00m00s", async () => {
     const { sqlite, db } = makePlatformDb();
     seedProvenStagingSuccessors(sqlite);
     insertInstall(sqlite, {
       id: "imigwindow01",
       slug: "leo-1click",
+      env: "staging",
       topology: "shared",
       d1Id: "d1-leo-1click",
       rlNs: 10008,
@@ -431,6 +887,7 @@ describe("evaluateWfpReadiness", () => {
     insertInstall(sqlite, {
       id: "imissingaud1",
       slug: "orphan-mig",
+      env: "prod",
       topology: "shared",
       d1Id: "d1-orphan",
       kvId: "kv-orphan",
@@ -472,13 +929,68 @@ describe("evaluateWfpReadiness", () => {
     expect(report.blockers[0]).toContain("missing hosted_audit");
   });
 
-  it("blocks on dedicated installs (ordinary, rl-* / retained, disposable), open jobs, leases, missing staging successors, and non-empty namespace", async () => {
+  it("classifies registered dedicated rl-n-* disposable fixtures from the registry while keeping untracked roles conservative", async () => {
+    const { sqlite, db } = makePlatformDb();
+    seedProvenStagingSuccessors(sqlite);
+
+    // Registered dedicated rl-n-a-500-1 with role_state='disposable', purpose='run' -> disposable.
+    insertInstall(sqlite, {
+      id: "idedrln50001",
+      slug: "rl-n-a-500-1",
+      env: "staging",
+      topology: "dedicated",
+      testHooks: 1,
+    });
+    sqlite
+      .prepare(
+        `INSERT INTO staging_fixtures
+         (environment, install_id, signup_id, slug, created_by, provenance, purpose,
+          topology, role_state, role, run_id, generation, lease_id, expires_at, created_at, updated_at)
+         VALUES ('staging', 'idedrln50001', 'sg_rln5001', 'rl-n-a-500-1', 'oidc:1444667242', 'create',
+                 'run', 'dedicated', 'disposable', NULL, '500-1', 1, 'released-sg_rln5001', ?, ?, ?)`,
+      )
+      .run(T0, T0, T0);
+
+    const onlyDisposable = await evaluateWfpReadiness({
+      env: "staging",
+      db,
+      namespaceReader: emptyNs(),
+      now: AFTER_168H,
+    });
+    expect(onlyDisposable.ready).toBe(false);
+    expect(onlyDisposable.counts.dedicatedTotal).toBe(1);
+    expect(onlyDisposable.counts.dedicatedDisposableFixtures).toBe(1);
+    expect(onlyDisposable.counts.dedicatedRetainedOrUntrackedFixtures).toBe(0);
+
+    // Adding an untracked dedicated rl-a stays conservative (retainedOrUntrackedFixtures: 1).
+    insertInstall(sqlite, {
+      id: "idedrlauntr1",
+      slug: "rl-a",
+      env: "staging",
+      topology: "dedicated",
+      testHooks: 1,
+    });
+
+    const withUntracked = await evaluateWfpReadiness({
+      env: "staging",
+      db,
+      namespaceReader: emptyNs(),
+      now: AFTER_168H,
+    });
+    expect(withUntracked.ready).toBe(false);
+    expect(withUntracked.counts.dedicatedTotal).toBe(2);
+    expect(withUntracked.counts.dedicatedDisposableFixtures).toBe(1);
+    expect(withUntracked.counts.dedicatedRetainedOrUntrackedFixtures).toBe(1);
+  });
+
+  it("blocks on dedicated installs (ordinary, retained/untracked, disposable), open jobs, leases, missing staging successors, and non-empty namespace", async () => {
     const { sqlite, db } = makePlatformDb();
 
     // 1. Dedicated installs: 1 non-fixture, 2 retained/untracked fixtures (rl-a + untracked), 1 disposable fixture.
     insertInstall(sqlite, {
       id: "idedord00001",
       slug: "legacy-team",
+      env: "staging",
       topology: "dedicated",
       testHooks: 0,
       lease: "job:lease1",
@@ -487,18 +999,21 @@ describe("evaluateWfpReadiness", () => {
     insertInstall(sqlite, {
       id: "idedrla00001",
       slug: "rl-a",
+      env: "staging",
       topology: "dedicated",
       testHooks: 1,
     });
     insertInstall(sqlite, {
       id: "ideduntrk001",
       slug: "t-untracked",
+      env: "staging",
       topology: "dedicated",
       testHooks: 1,
     });
     insertInstall(sqlite, {
       id: "ideddisp0001",
       slug: "t-disposable",
+      env: "staging",
       topology: "dedicated",
       testHooks: 1,
     });
@@ -587,6 +1102,9 @@ describe("evaluateWfpReadiness", () => {
       "rl-a",
       "rl-busa",
     ]);
+    expect(report.stagingSuccessors.duplicateInstallIds).toEqual([
+      "idedrla00001",
+    ]);
     expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
       "rl-agents",
       "rl-busa",
@@ -595,7 +1113,7 @@ describe("evaluateWfpReadiness", () => {
     expect(report.blockers).toHaveLength(7);
   });
 
-  it("rejects cross-environment namespace mismatch", async () => {
+  it("rejects cross-environment namespace mismatch and cross-environment database contents", async () => {
     const { db } = makePlatformDb();
     await expect(
       evaluateWfpReadiness({
@@ -606,10 +1124,45 @@ describe("evaluateWfpReadiness", () => {
         now: AFTER_168H,
       }),
     ).rejects.toThrow(ReadinessError);
+
+    // Defense-in-depth: prod pointed at a DB with a staging install host fails closed.
+    const stagingInProd = makePlatformDb();
+    insertInstall(stagingInProd.sqlite, {
+      id: "istgshared01",
+      slug: "canary",
+      env: "staging",
+      topology: "shared",
+    });
+    await expect(
+      evaluateWfpReadiness({
+        env: "prod",
+        db: stagingInProd.db,
+        namespaceReader: emptyNs(),
+        now: AFTER_168H,
+      }),
+    ).rejects.toThrow(ReadinessError);
+
+    // Defense-in-depth: prod pointed at a DB with staging_fixture_sets populated fails closed.
+    const setsInProd = makePlatformDb();
+    setsInProd.sqlite
+      .prepare(
+        `INSERT INTO staging_fixture_sets
+         (environment, target, published_target, revision, bindings, updated_at)
+         VALUES ('staging', '0.623.0', '0.623.0', 1, '{}', ?)`,
+      )
+      .run(T0);
+    await expect(
+      evaluateWfpReadiness({
+        env: "prod",
+        db: setsInProd.db,
+        namespaceReader: emptyNs(),
+        now: AFTER_168H,
+      }),
+    ).rejects.toThrow(ReadinessError);
   });
 });
 
-describe("readOnlyDispatchNamespace & CLI run()", () => {
+describe("verifyPlatformDatabase, readOnlyDispatchNamespace & CLI run()", () => {
   it("uses only GET requests for dispatch namespace checks and paginates scripts", async () => {
     const requests: Array<{ method: string; url: string; auth: string }> = [];
     const fakeFetch = async (url: string, init: RequestInit) => {
@@ -644,7 +1197,7 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
 
     const ns = readOnlyDispatchNamespace({
       token: TOKEN,
-      accountId: ACCT,
+      accountId: HOSTED_ACCOUNT_ID,
       namespace: "oa-staging",
       fetch: fakeFetch,
     });
@@ -660,22 +1213,220 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
     }
   });
 
-  it("run() returns exitCode 0 when ready, 1 when blocked, asserts zero non-SELECT SQL and zero non-GET namespace HTTP", async () => {
+  it("verifies exact D1 metadata UUID and name via GET and rejects crossed or failing metadata", async () => {
+    const methods: string[] = [];
+    const okMeta = await verifyPlatformDatabase({
+      token: TOKEN,
+      accountId: HOSTED_ACCOUNT_ID,
+      databaseId: PROD_DB_ID,
+      env: "prod",
+      fetch: async (url, init) => {
+        methods.push(init.method ?? "GET");
+        expect(url).toBe(
+          `https://api.cloudflare.com/client/v4/accounts/${HOSTED_ACCOUNT_ID}/d1/database/${PROD_DB_ID}`,
+        );
+        return Response.json({
+          success: true,
+          result: { uuid: PROD_DB_ID, name: PLATFORM_DB_NAMES.prod },
+        });
+      },
+    });
+    expect(okMeta).toEqual({ uuid: PROD_DB_ID, name: "oa-p-platform" });
+    expect(methods).toEqual(["GET"]);
+
+    // Wrong DB name (oa-s-platform for prod)
+    await expect(
+      verifyPlatformDatabase({
+        token: TOKEN,
+        accountId: HOSTED_ACCOUNT_ID,
+        databaseId: STAGING_DB_ID,
+        env: "prod",
+        fetch: async () =>
+          Response.json({
+            success: true,
+            result: { uuid: STAGING_DB_ID, name: PLATFORM_DB_NAMES.staging },
+          }),
+      }),
+    ).rejects.toThrow(/oa-p-platform/);
+
+    // Wrong UUID in body
+    await expect(
+      verifyPlatformDatabase({
+        token: TOKEN,
+        accountId: HOSTED_ACCOUNT_ID,
+        databaseId: PROD_DB_ID,
+        env: "prod",
+        fetch: async () =>
+          Response.json({
+            success: true,
+            result: { uuid: STAGING_DB_ID, name: PLATFORM_DB_NAMES.prod },
+          }),
+      }),
+    ).rejects.toThrow(/UUID mismatch/);
+
+    // HTTP 503 with success-shaped body
+    await expect(
+      verifyPlatformDatabase({
+        token: TOKEN,
+        accountId: HOSTED_ACCOUNT_ID,
+        databaseId: PROD_DB_ID,
+        env: "prod",
+        fetch: async () =>
+          Response.json(
+            {
+              success: true,
+              result: { uuid: PROD_DB_ID, name: PLATFORM_DB_NAMES.prod },
+            },
+            { status: 503 },
+          ),
+      }),
+    ).rejects.toThrow(/HTTP 503/);
+  });
+
+  it("run() fails closed before any inventory queries when staging/prod DB IDs or account IDs are crossed", async () => {
+    const dbMetaByUuid: Record<string, string> = {
+      [STAGING_DB_ID]: PLATFORM_DB_NAMES.staging,
+      [PROD_DB_ID]: PLATFORM_DB_NAMES.prod,
+    };
+
+    const makeIdentityOnlyFetch = () => {
+      let queryCalls = 0;
+      let nsCalls = 0;
+      let metaCalls = 0;
+      const fakeFetch = async (url: string, init: RequestInit) => {
+        if (url.endsWith("/query")) {
+          queryCalls++;
+          throw new Error("inventory query must not execute on identity fail");
+        }
+        if (url.includes("/workers/dispatch/namespaces/")) {
+          nsCalls++;
+          throw new Error(
+            "dispatch namespace read must not execute on identity fail",
+          );
+        }
+        const m = /\/d1\/database\/([0-9a-f-]+)$/.exec(url);
+        if (m) {
+          expect(init.method).toBe("GET");
+          metaCalls++;
+          const uuid = m[1];
+          return Response.json({
+            success: true,
+            result: { uuid, name: dbMetaByUuid[uuid] },
+          });
+        }
+        throw new Error(`unexpected URL ${url}`);
+      };
+      return {
+        fakeFetch,
+        counts: () => ({ metaCalls, queryCalls, nsCalls }),
+      };
+    };
+
+    // 1. prod pointed at oa-s-platform UUID -> fails closed, 0 inventory queries.
+    const prodCrossed = makeIdentityOnlyFetch();
+    const prodCrossedErr: string[] = [];
+    const r1 = await run(
+      ["prod"],
+      {
+        CLOUDFLARE_API_TOKEN: TOKEN,
+        CLOUDFLARE_ACCOUNT_ID: HOSTED_ACCOUNT_ID,
+        PLATFORM_DB_ID: STAGING_DB_ID,
+      },
+      {
+        fetch: prodCrossed.fakeFetch,
+        now: () => AFTER_168H,
+        stdout: () => {},
+        stderr: (s) => prodCrossedErr.push(s),
+      },
+    );
+    expect(r1.exitCode).toBe(1);
+    expect(prodCrossedErr.join("\n")).toContain("oa-p-platform");
+    expect(prodCrossedErr.join("\n")).toContain("oa-s-platform");
+    expect(prodCrossed.counts()).toEqual({
+      metaCalls: 1,
+      queryCalls: 0,
+      nsCalls: 0,
+    });
+
+    // 2. staging pointed at oa-p-platform UUID -> fails closed, 0 inventory queries.
+    const stagingCrossed = makeIdentityOnlyFetch();
+    const stagingCrossedErr: string[] = [];
+    const r2 = await run(
+      ["staging"],
+      {
+        CLOUDFLARE_API_TOKEN: TOKEN,
+        CLOUDFLARE_ACCOUNT_ID: HOSTED_ACCOUNT_ID,
+        PLATFORM_DB_ID: PROD_DB_ID,
+      },
+      {
+        fetch: stagingCrossed.fakeFetch,
+        now: () => AFTER_168H,
+        stdout: () => {},
+        stderr: (s) => stagingCrossedErr.push(s),
+      },
+    );
+    expect(r2.exitCode).toBe(1);
+    expect(stagingCrossedErr.join("\n")).toContain("oa-s-platform");
+    expect(stagingCrossedErr.join("\n")).toContain("oa-p-platform");
+    expect(stagingCrossed.counts()).toEqual({
+      metaCalls: 1,
+      queryCalls: 0,
+      nsCalls: 0,
+    });
+
+    // 3. wrong accountId -> fails closed with 0 fetch calls at all.
+    const wrongAcct = makeIdentityOnlyFetch();
+    const wrongAcctErr: string[] = [];
+    const r3 = await run(
+      ["prod"],
+      {
+        CLOUDFLARE_API_TOKEN: TOKEN,
+        CLOUDFLARE_ACCOUNT_ID: WRONG_ACCT,
+        PLATFORM_DB_ID: PROD_DB_ID,
+      },
+      {
+        fetch: wrongAcct.fakeFetch,
+        now: () => AFTER_168H,
+        stdout: () => {},
+        stderr: (s) => wrongAcctErr.push(s),
+      },
+    );
+    expect(r3.exitCode).toBe(1);
+    expect(wrongAcctErr.join("\n")).toContain("CLOUDFLARE_ACCOUNT_ID mismatch");
+    expect(wrongAcct.counts()).toEqual({
+      metaCalls: 0,
+      queryCalls: 0,
+      nsCalls: 0,
+    });
+  });
+
+  it("run() returns exitCode 0 when ready, 1 when blocked or D1 reply is malformed, asserts zero non-SELECT SQL and zero non-GET metadata/namespace HTTP", async () => {
     const { sqlite } = makePlatformDb();
     insertInstall(sqlite, {
       id: "iprodok00001",
       slug: "hq",
+      env: "prod",
       topology: "shared",
       d1Id: "d1-old",
       rlNs: 10000,
     });
     insertMigrationAudit(sqlite, "iprodok00001", T0);
 
-    const makeFetch = (scriptCount: number) => {
+    const makeFetch = (
+      scriptCount: number,
+      overrideD1Response?: () => Response,
+    ) => {
       const sqlSeen: string[] = [];
-      const nsMethods: string[] = [];
+      const readMethods: string[] = [];
       const fakeFetch = async (url: string, init: RequestInit) => {
-        if (url.includes(`/d1/database/${DB_ID}/query`)) {
+        if (url.endsWith(`/d1/database/${PROD_DB_ID}`)) {
+          readMethods.push(init.method ?? "GET");
+          return Response.json({
+            success: true,
+            result: { uuid: PROD_DB_ID, name: PLATFORM_DB_NAMES.prod },
+          });
+        }
+        if (url.includes(`/d1/database/${PROD_DB_ID}/query`)) {
           expect(init.method).toBe("POST");
           const body = JSON.parse(String(init.body)) as {
             sql: string;
@@ -683,6 +1434,7 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
           };
           assertReadOnlySql(body.sql);
           sqlSeen.push(body.sql);
+          if (overrideD1Response) return overrideD1Response();
           const rows = sqlite
             .prepare(body.sql)
             .all(...(body.params ?? [])) as Row[];
@@ -692,7 +1444,7 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
           });
         }
         if (url.includes("/workers/dispatch/namespaces/")) {
-          nsMethods.push(init.method ?? "GET");
+          readMethods.push(init.method ?? "GET");
           if (url.endsWith("/oa-prod")) {
             return Response.json({
               success: true,
@@ -707,13 +1459,13 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
         }
         throw new Error(`unexpected URL ${url}`);
       };
-      return { fakeFetch, sqlSeen, nsMethods };
+      return { fakeFetch, sqlSeen, readMethods };
     };
 
     const envVars: NodeJS.ProcessEnv = {
       CLOUDFLARE_API_TOKEN: TOKEN,
-      CLOUDFLARE_ACCOUNT_ID: ACCT,
-      PLATFORM_DB_ID: DB_ID,
+      CLOUDFLARE_ACCOUNT_ID: HOSTED_ACCOUNT_ID,
+      PLATFORM_DB_ID: PROD_DB_ID,
     };
 
     // Ready -> exitCode 0
@@ -731,7 +1483,7 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
     expect(okErr).toEqual([]);
     expect(okOut.join("\n")).not.toContain(TOKEN);
     expect(okMock.sqlSeen.length).toBeGreaterThan(0);
-    expect(okMock.nsMethods).toEqual(["GET", "GET"]);
+    expect(okMock.readMethods).toEqual(["GET", "GET", "GET"]);
 
     // Blocked by script_count > 0 -> exitCode 1
     const blockedOut: string[] = [];
@@ -744,7 +1496,27 @@ describe("readOnlyDispatchNamespace & CLI run()", () => {
     });
     expect(blockedRes.exitCode).toBe(1);
     expect(blockedRes.report?.ready).toBe(false);
-    expect(blockedMock.nsMethods).toEqual(["GET", "GET"]);
+    expect(blockedMock.readMethods).toEqual(["GET", "GET", "GET"]);
+
+    // Broken D1 replies with empty namespace -> all exit 1 (never 0)
+    for (const makeBad of [
+      () => Response.json({ success: true, result: [] }),
+      () => Response.json({ success: true, result: [{ success: true }] }),
+      () =>
+        Response.json(
+          { success: true, result: [{ success: true, results: [] }] },
+          { status: 503 },
+        ),
+    ]) {
+      const badMock = makeFetch(0, makeBad);
+      const res = await run(["prod"], envVars, {
+        fetch: badMock.fakeFetch,
+        now: () => AFTER_168H,
+        stdout: () => {},
+        stderr: () => {},
+      });
+      expect(res.exitCode).toBe(1);
+    }
 
     // Bad usage / env mismatch -> exitCode 2
     const badRes = await run(
