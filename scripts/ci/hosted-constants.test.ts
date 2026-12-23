@@ -33,8 +33,8 @@ const STRIPE_YEARLY_KEYS = [
   "stripe_price_business_yearly",
   "stripe_price_team_yearly",
 ];
-// Offer v2 (#1014): legacy Solo grandfathered prices + $10/$24 AI credit top-up packs on staging.
-const STRIPE_OFFER_V2_STAGING_KEYS = [
+// Offer v2 (#1014): legacy Solo grandfathered prices + $10/$24 AI credit top-up packs.
+const STRIPE_OFFER_V2_KEYS = [
   "stripe_price_ai_topup_10",
   "stripe_price_ai_topup_24",
   "stripe_price_solo_monthly_legacy",
@@ -82,6 +82,8 @@ describe(".github/hosted/<env>.json", () => {
         ...keysFor("prod"),
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
+        ...STRIPE_OFFER_V2_KEYS,
+        "stripe_portal_config",
         "mcp_gateway_deploy",
         "signup_deploy",
       ].sort(),
@@ -91,7 +93,7 @@ describe(".github/hosted/<env>.json", () => {
         ...keysFor("staging"),
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
-        ...STRIPE_OFFER_V2_STAGING_KEYS,
+        ...STRIPE_OFFER_V2_KEYS,
         "stripe_portal_config",
       ].sort(),
     );
@@ -99,9 +101,12 @@ describe(".github/hosted/<env>.json", () => {
 
   // #2208: the staging sandbox's portal configuration (plan changes and
   // quantities off), made by staging-portal-config portal-ensure on 11-13.
-  it("staging pins its portal configuration, from the staging sandbox", () => {
+  it("staging and prod each pin their portal configuration", () => {
     expect(read("staging").stripe_portal_config).toBe(
       "bpc_1UbKyQJuK8jgC2cZNSV0UYXl",
+    );
+    expect(read("prod").stripe_portal_config).toBe(
+      "bpc_1UbI1lFXnzkboexsjUt7U2b1",
     );
   });
 
@@ -122,9 +127,31 @@ describe(".github/hosted/<env>.json", () => {
     for (const k of [
       ...STRIPE_KEYS,
       ...STRIPE_YEARLY_KEYS,
-      ...STRIPE_OFFER_V2_STAGING_KEYS,
+      ...STRIPE_OFFER_V2_KEYS,
     ])
       expect(read("staging")[k], k).toMatch(/^price_[A-Za-z0-9]+$/);
+  });
+
+  // Live Stripe Offer v2 + grandfathered legacy Solo price ids (#1014).
+  it("prod's price ids are the live Offer v2 + legacy ids, each a price id", () => {
+    expect(read("prod")).toMatchObject({
+      stripe_price_solo_monthly: "price_1UpqsdFXnzkboexsHZKgu6y7",
+      stripe_price_solo_monthly_legacy: "price_1UbHrGFXnzkboexsWhwsSZIy",
+      stripe_price_solo_yearly: "price_1UpqsdFXnzkboexsw2wQP7Rx",
+      stripe_price_solo_yearly_legacy: "price_1UbHrFFXnzkboexsxeWooFhL",
+      stripe_price_ai_topup_10: "price_1UpqseFXnzkboexscMgCh1LL",
+      stripe_price_ai_topup_24: "price_1UpqsfFXnzkboexsq1tdDVPa",
+      stripe_price_team: "price_1UbHrCFXnzkboexsX7fjaf5D",
+      stripe_price_business: "price_1UbHrCFXnzkboexsnYZYBmo4",
+      stripe_price_team_yearly: "price_1UbHrBFXnzkboexsPe5jMTqQ",
+      stripe_price_business_yearly: "price_1UbHrBFXnzkboexsYtoHtT0U",
+    });
+    for (const k of [
+      ...STRIPE_KEYS,
+      ...STRIPE_YEARLY_KEYS,
+      ...STRIPE_OFFER_V2_KEYS,
+    ])
+      expect(read("prod")[k], k).toMatch(/^price_[A-Za-z0-9]+$/);
   });
 
   // The staging probes use the zones. Only the legacy orphan report uses the namespace.
@@ -268,8 +295,13 @@ describe("hosted-constants.sh", () => {
     return { ...r, ghEnv: readFileSync(ghEnv, "utf8") };
   };
   const PROD = () => read("prod");
-  const PRICE_KEYS = [...STRIPE_KEYS, ...STRIPE_YEARLY_KEYS];
-  // The loader's order: the four, then the two yearly (team before business).
+  const PRICE_KEYS = [
+    ...STRIPE_KEYS,
+    ...STRIPE_YEARLY_KEYS,
+    ...STRIPE_OFFER_V2_KEYS,
+  ];
+  // The loader's order: the four, then the two yearly (team before business),
+  // then legacy Solo prices, then AI credit top-ups.
   const PROD_PRICE_LINES = () =>
     [
       "stripe_price_team",
@@ -278,10 +310,15 @@ describe("hosted-constants.sh", () => {
       "stripe_price_solo_yearly",
       "stripe_price_team_yearly",
       "stripe_price_business_yearly",
+      "stripe_price_solo_monthly_legacy",
+      "stripe_price_solo_yearly_legacy",
+      "stripe_price_ai_topup_10",
+      "stripe_price_ai_topup_24",
     ].map((k) => `${k.toUpperCase()}=${String(read("prod")[k])}`);
   const BLANK_PRICES = () => ({
     ...PROD(),
     ...Object.fromEntries(PRICE_KEYS.map((k) => [k, ""])),
+    stripe_portal_config: "",
   });
 
   it("loads every constant into GITHUB_ENV", () => {
@@ -301,6 +338,7 @@ describe("hosted-constants.sh", () => {
         "SIGNUPS_ENABLED=invite",
         "WELCOME_FROM=welcome@mail.open-artifacts.app",
         ...PROD_PRICE_LINES(),
+        `STRIPE_PORTAL_CONFIG=${String(read("prod").stripe_portal_config)}`,
         "PROD_SIGNUP_DEPLOY=on",
         "PROD_MCP_GATEWAY_DEPLOY=off",
         "ALERT_TO=me@test.invalid",
@@ -331,10 +369,10 @@ describe("hosted-constants.sh", () => {
         LOADED.length +
           STRIPE_KEYS.length +
           STRIPE_YEARLY_KEYS.length +
-          (env === "staging" ? STRIPE_OFFER_V2_STAGING_KEYS.length : 0) +
+          STRIPE_OFFER_V2_KEYS.length +
+          // both staging and prod pin their portal configuration (#2208, #1014)
+          1 +
           (env === "prod" ? 2 : 0) +
-          // staging pins its portal configuration (#2208)
-          (env === "staging" ? 1 : 0) +
           1,
       );
     }
@@ -578,34 +616,26 @@ describe("hosted-constants.sh", () => {
   });
 
   it("stripe_portal_config is optional, validated when present, in both envs", () => {
-    const { stripe_portal_config: _pinned, ...unpinned } = read("staging");
-    const st = load(unpinned, "staging");
-    expect(st.code, st.err).toBe(0);
-    expect(st.ghEnv).not.toContain("STRIPE_PORTAL_CONFIG");
-    expect(load(read("staging"), "staging").ghEnv).toContain(
-      "STRIPE_PORTAL_CONFIG=bpc_1UbKyQJuK8jgC2cZNSV0UYXl\n",
-    );
-    const ok = load(
-      { ...read("staging"), stripe_portal_config: "bpc_1Abc" },
-      "staging",
-    );
-    expect(ok.code, ok.err).toBe(0);
-    expect(ok.ghEnv).toContain("STRIPE_PORTAL_CONFIG=bpc_1Abc\n");
-    for (const v of ["pc_1", "bpc_", "bpc_1 2", "price_1Abc"])
-      expect(
-        load({ ...read("staging"), stripe_portal_config: v }, "staging").code,
-        v,
-      ).toBe(1);
-    // Prod takes its own (live) portal configuration the same way.
-    const prod = load(
-      { ...read("prod"), stripe_portal_config: "bpc_1Live" },
-      "prod",
-    );
-    expect(prod.code, prod.err).toBe(0);
-    expect(prod.ghEnv).toContain("STRIPE_PORTAL_CONFIG=bpc_1Live\n");
-    expect(
-      load({ ...read("prod"), stripe_portal_config: "pc_1" }, "prod").code,
-    ).toBe(1);
+    for (const [env, pinned] of [
+      ["staging", "bpc_1UbKyQJuK8jgC2cZNSV0UYXl"],
+      ["prod", "bpc_1UbI1lFXnzkboexsjUt7U2b1"],
+    ] as const) {
+      const { stripe_portal_config: _pinned, ...unpinned } = read(env);
+      const absent = load(unpinned, env);
+      expect(absent.code, absent.err).toBe(0);
+      expect(absent.ghEnv).not.toContain("STRIPE_PORTAL_CONFIG");
+      expect(load(read(env), env).ghEnv).toContain(
+        `STRIPE_PORTAL_CONFIG=${pinned}\n`,
+      );
+      const ok = load({ ...read(env), stripe_portal_config: "bpc_1Abc" }, env);
+      expect(ok.code, ok.err).toBe(0);
+      expect(ok.ghEnv).toContain("STRIPE_PORTAL_CONFIG=bpc_1Abc\n");
+      for (const v of ["pc_1", "bpc_", "bpc_1 2", "price_1Abc"])
+        expect(
+          load({ ...read(env), stripe_portal_config: v }, env).code,
+          `${env} ${v}`,
+        ).toBe(1);
+    }
   });
 
   it("SIGNUPS_ENABLED invite (the private beta, #2096) loads for staging and prod", () => {
@@ -657,8 +687,8 @@ describe("hosted-constants.sh", () => {
     }
   }, 30_000);
 
-  it("prod's price ids: committed, six filled well-formed ids each load as STRIPE_PRICE_*; blanked, they load nothing and break no other run; malformed fails; any other stripe_* key is refused", () => {
-    // Committed: the six live-mode ids, each well-formed and loaded.
+  it("prod's price ids: committed, ten filled well-formed ids each load as STRIPE_PRICE_*; blanked, they load nothing and break no other run; malformed fails; any other stripe_* key is refused", () => {
+    // Committed: the ten live-mode ids (six base/yearly + four Offer v2/legacy), each well-formed and loaded.
     const committed = load(PROD(), "prod");
     expect(committed.code, committed.err).toBe(0);
     for (const k of PRICE_KEYS) {
@@ -680,6 +710,10 @@ describe("hosted-constants.sh", () => {
       stripe_price_solo_yearly: "price_ProdSoloY1",
       stripe_price_team_yearly: "price_ProdTeamY1",
       stripe_price_business_yearly: "price_ProdBusinessY1",
+      stripe_price_solo_monthly_legacy: "price_ProdSoloMLeg1",
+      stripe_price_solo_yearly_legacy: "price_ProdSoloYLeg1",
+      stripe_price_ai_topup_10: "price_ProdTopup10",
+      stripe_price_ai_topup_24: "price_ProdTopup24",
     };
     const f = load(filled, "prod");
     expect(f.code, f.err).toBe(0);
@@ -690,9 +724,13 @@ describe("hosted-constants.sh", () => {
       "STRIPE_PRICE_SOLO_YEARLY=price_ProdSoloY1",
       "STRIPE_PRICE_TEAM_YEARLY=price_ProdTeamY1",
       "STRIPE_PRICE_BUSINESS_YEARLY=price_ProdBusinessY1",
+      "STRIPE_PRICE_SOLO_MONTHLY_LEGACY=price_ProdSoloMLeg1",
+      "STRIPE_PRICE_SOLO_YEARLY_LEGACY=price_ProdSoloYLeg1",
+      "STRIPE_PRICE_AI_TOPUP_10=price_ProdTopup10",
+      "STRIPE_PRICE_AI_TOPUP_24=price_ProdTopup24",
     ])
       expect(f.ghEnv).toContain(`${l}\n`);
-    for (const k of [...STRIPE_KEYS, ...STRIPE_YEARLY_KEYS]) {
+    for (const k of PRICE_KEYS) {
       for (const v of ["prod_1Abc", "price_1 Abc", "price_{{FILL}}"]) {
         const r = load({ ...PROD(), [k]: v }, "prod");
         expect(r.code, `${k}=${v}`).toBe(1);
