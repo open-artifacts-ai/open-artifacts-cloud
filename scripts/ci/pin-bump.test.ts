@@ -13,9 +13,12 @@ import {
   branchOf,
   CI_WORKFLOW,
   CLOUD_OWNED_PATHS,
+  commitPin,
   compareTags,
   DIRECT_FILES,
   type Exec,
+  GIT_DATA_BACKOFF_MS,
+  isGitDataPropagationError,
   isPrivatePath,
   land,
   landBranch,
@@ -370,6 +373,17 @@ describe("pin-bump.yml", () => {
       expect(mergePos).toBeGreaterThan(-1);
       expect(installPos).toBeGreaterThan(mergePos);
       expect(verifyPos).toBeGreaterThan(installPos);
+    });
+
+    it("commits the pin through pin-bump.ts commit with the App token (no raw unretried git/trees call)", () => {
+      const commitStep = stepsOf("stage").find((s) => s.id === "commit");
+      expect(commitStep).toBeDefined();
+      expect(commitStep.env.GH_TOKEN).toBe("${{ steps.app.outputs.token }}");
+      expect(String(commitStep.run ?? "")).toContain(
+        "scripts/ci/pin-bump.ts commit",
+      );
+      expect(String(commitStep.run ?? "")).toContain('>> "$GITHUB_OUTPUT"');
+      expect(String(commitStep.run ?? "")).not.toContain("git/trees");
     });
   });
 });
@@ -2711,5 +2725,327 @@ describe("lockfile seeding and verification (mergeLockfiles / verifyMergedLockfi
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("commitPin (Git Data API blob/tree propagation retry, run 51259232014)", () => {
+  const BASE = "b".repeat(40);
+  const BASE_TREE = "1".repeat(40);
+  const TREE = "2".repeat(40);
+  const COMMIT = "3".repeat(40);
+  const TAG = "v0.628.0";
+
+  const makeFixtureDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), "pin-commit-"));
+    writeFileSync(join(dir, "PUBLIC_PIN"), `tag=${TAG}\nsha=${NEW_SHA}\n`);
+    writeFileSync(join(dir, "SYNCED_FROM"), `tag=${TAG}\nsha=${NEW_SHA}\n`);
+    writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    // Extra generated/untracked files must never be staged.
+    writeFileSync(join(dir, "generated-policy.json"), '{"ignored":true}\n');
+    return dir;
+  };
+
+  it("creates blobs for DIRECT_FILES only, then tree and App-signed commit with exact message on BASE", () => {
+    const dir = makeFixtureDir();
+    try {
+      const blobShas: Record<string, string> = {
+        PUBLIC_PIN: "a".repeat(40),
+        SYNCED_FROM: "c".repeat(40),
+        "pnpm-lock.yaml": "d".repeat(40),
+      };
+      const requests: { path: string; body?: unknown }[] = [];
+      let blobIdx = 0;
+      const exec: Exec = (_cmd, args) => {
+        const path = args[1] ?? "";
+        const inputIdx = args.indexOf("--input");
+        const body =
+          inputIdx >= 0
+            ? JSON.parse(readFileSync(args[inputIdx + 1] ?? "", "utf8"))
+            : undefined;
+        requests.push({ path, body });
+        if (path === `repos/${REPO}/git/blobs`) {
+          const name = DIRECT_FILES[blobIdx++] ?? "";
+          return { code: 0, stdout: `${blobShas[name]}\n`, stderr: "" };
+        }
+        if (path === `repos/${REPO}/git/commits/${BASE}`) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              sha: BASE,
+              message: "prev",
+              tree: { sha: BASE_TREE },
+              parents: [],
+            }),
+            stderr: "",
+          };
+        }
+        if (path === `repos/${REPO}/git/trees`) {
+          return { code: 0, stdout: `${TREE}\n`, stderr: "" };
+        }
+        if (path === `repos/${REPO}/git/commits`) {
+          return { code: 0, stdout: `${COMMIT}\n`, stderr: "" };
+        }
+        throw new Error(`unexpected ${args.join(" ")}`);
+      };
+
+      expect(commitPin({ exec, repo: REPO, base: BASE, tag: TAG, dir })).toBe(
+        COMMIT,
+      );
+
+      const blobReqs = requests.filter(
+        (r) => r.path === `repos/${REPO}/git/blobs`,
+      );
+      expect(blobReqs).toHaveLength(3);
+      expect(
+        blobReqs.map((r) =>
+          Buffer.from(
+            (r.body as { content: string }).content,
+            "base64",
+          ).toString("utf8"),
+        ),
+      ).toEqual([
+        `tag=${TAG}\nsha=${NEW_SHA}\n`,
+        `tag=${TAG}\nsha=${NEW_SHA}\n`,
+        "lockfileVersion: '9.0'\n",
+      ]);
+
+      const treeReq = requests.find(
+        (r) => r.path === `repos/${REPO}/git/trees`,
+      );
+      expect(treeReq?.body).toEqual({
+        base_tree: BASE_TREE,
+        tree: [
+          {
+            path: "PUBLIC_PIN",
+            mode: "100644",
+            type: "blob",
+            sha: blobShas.PUBLIC_PIN,
+          },
+          {
+            path: "SYNCED_FROM",
+            mode: "100644",
+            type: "blob",
+            sha: blobShas.SYNCED_FROM,
+          },
+          {
+            path: "pnpm-lock.yaml",
+            mode: "100644",
+            type: "blob",
+            sha: blobShas["pnpm-lock.yaml"],
+          },
+        ],
+      });
+
+      const commitReq = requests.find(
+        (r) => r.path === `repos/${REPO}/git/commits`,
+      );
+      expect(commitReq?.body).toEqual({
+        message: `chore(pin): bump PUBLIC_PIN to ${TAG}`,
+        tree: TREE,
+        parents: [BASE],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient HTTP 422 blob-propagation errors on git/trees and tree-propagation errors on git/commits with bounded exponential backoff", () => {
+    const dir = makeFixtureDir();
+    const sleeps: number[] = [];
+    vi.spyOn(sleeper, "sleep").mockImplementation((ms) => {
+      sleeps.push(ms);
+    });
+    try {
+      let treeAttempts = 0;
+      let commitAttempts = 0;
+      const exec: Exec = (_cmd, args) => {
+        const path = args[1] ?? "";
+        if (path === `repos/${REPO}/git/blobs`)
+          return { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
+        if (path === `repos/${REPO}/git/commits/${BASE}`)
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              sha: BASE,
+              message: "prev",
+              tree: { sha: BASE_TREE },
+              parents: [],
+            }),
+            stderr: "",
+          };
+        if (path === `repos/${REPO}/git/trees`) {
+          treeAttempts++;
+          if (treeAttempts <= 2) {
+            return {
+              code: 1,
+              stdout: "",
+              stderr:
+                "gh: tree.sha 32c71b7d64f921ca1e99ecdf29f8f286f2e26bfa is not a valid blob (HTTP 422)",
+            };
+          }
+          return { code: 0, stdout: `${TREE}\n`, stderr: "" };
+        }
+        if (path === `repos/${REPO}/git/commits`) {
+          commitAttempts++;
+          if (commitAttempts === 1) {
+            return {
+              code: 1,
+              stdout: "",
+              stderr: `gh: Tree ${TREE} is not a valid tree (HTTP 422)`,
+            };
+          }
+          return { code: 0, stdout: `${COMMIT}\n`, stderr: "" };
+        }
+        throw new Error(`unexpected ${args.join(" ")}`);
+      };
+
+      expect(commitPin({ exec, repo: REPO, base: BASE, tag: TAG, dir })).toBe(
+        COMMIT,
+      );
+      expect(treeAttempts).toBe(3);
+      expect(commitAttempts).toBe(2);
+      expect(sleeps).toEqual([
+        GIT_DATA_BACKOFF_MS[0],
+        GIT_DATA_BACKOFF_MS[1],
+        GIT_DATA_BACKOFF_MS[0],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient 5xx/network errors on git/blobs and git/trees and bounds retries when propagation never recovers", () => {
+    const dir = makeFixtureDir();
+    const sleeps: number[] = [];
+    vi.spyOn(sleeper, "sleep").mockImplementation((ms) => {
+      sleeps.push(ms);
+    });
+    try {
+      let blobCalls = 0;
+      let treeCalls = 0;
+      const exec: Exec = (_cmd, args) => {
+        const path = args[1] ?? "";
+        if (path === `repos/${REPO}/git/blobs`) {
+          blobCalls++;
+          if (blobCalls === 1) {
+            return {
+              code: 1,
+              stdout: "",
+              stderr: "gh: Server Error (HTTP 502)",
+            };
+          }
+          return { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
+        }
+        if (path === `repos/${REPO}/git/commits/${BASE}`)
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              sha: BASE,
+              message: "prev",
+              tree: { sha: BASE_TREE },
+              parents: [],
+            }),
+            stderr: "",
+          };
+        if (path === `repos/${REPO}/git/trees`) {
+          treeCalls++;
+          return {
+            code: 1,
+            stdout: "",
+            stderr:
+              "gh: tree.sha 32c71b7d64f921ca1e99ecdf29f8f286f2e26bfa is not a valid blob (HTTP 422)",
+          };
+        }
+        throw new Error(`unexpected ${args.join(" ")}`);
+      };
+
+      expect(() =>
+        commitPin({ exec, repo: REPO, base: BASE, tag: TAG, dir }),
+      ).toThrow(/is not a valid blob \(HTTP 422\)/);
+      expect(blobCalls).toBe(4); // 1 failed + 3 succeeded
+      expect(treeCalls).toBe(GIT_DATA_BACKOFF_MS.length + 1);
+      expect(sleeps).toEqual([2000, ...GIT_DATA_BACKOFF_MS]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["HTTP 403", "gh: Resource not accessible by integration (HTTP 403)"],
+    ["HTTP 404", "gh: Not Found (HTTP 404)"],
+    ["non-propagation HTTP 422", "gh: Validation Failed (HTTP 422)"],
+  ])("fails fast on %s without retrying", (_label, stderr) => {
+    const dir = makeFixtureDir();
+    const sleeps: number[] = [];
+    vi.spyOn(sleeper, "sleep").mockImplementation((ms) => {
+      sleeps.push(ms);
+    });
+    try {
+      let treeCalls = 0;
+      const exec: Exec = (_cmd, args) => {
+        const path = args[1] ?? "";
+        if (path === `repos/${REPO}/git/blobs`)
+          return { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
+        if (path === `repos/${REPO}/git/commits/${BASE}`)
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              sha: BASE,
+              message: "prev",
+              tree: { sha: BASE_TREE },
+              parents: [],
+            }),
+            stderr: "",
+          };
+        if (path === `repos/${REPO}/git/trees`) {
+          treeCalls++;
+          return { code: 1, stdout: "", stderr };
+        }
+        throw new Error(`unexpected ${args.join(" ")}`);
+      };
+
+      expect(() =>
+        commitPin({ exec, repo: REPO, base: BASE, tag: TAG, dir }),
+      ).toThrow();
+      expect(treeCalls).toBe(1);
+      expect(sleeps).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isGitDataPropagationError matches only HTTP 422 blob/tree propagation messages", () => {
+    expect(
+      isGitDataPropagationError(
+        "gh: tree.sha 32c71b7d64f921ca1e99ecdf29f8f286f2e26bfa is not a valid blob (HTTP 422)",
+      ),
+    ).toBe(true);
+    expect(
+      isGitDataPropagationError("gh: Tree abc is not a valid tree (HTTP 422)"),
+    ).toBe(true);
+    expect(isGitDataPropagationError("gh: Validation Failed (HTTP 422)")).toBe(
+      false,
+    );
+    expect(
+      isGitDataPropagationError("gh: Reference already exists (HTTP 422)"),
+    ).toBe(false);
+    expect(
+      isGitDataPropagationError("gh: is not a valid blob (HTTP 403)"),
+    ).toBe(false);
+    expect(
+      isGitDataPropagationError("gh: is not a valid tree (HTTP 404)"),
+    ).toBe(false);
+  });
+
+  it("refuses invalid --tag or --base before making any API call", () => {
+    const exec: Exec = () => {
+      throw new Error("should not call gh");
+    };
+    expect(() =>
+      commitPin({ exec, repo: REPO, base: BASE, tag: "latest" }),
+    ).toThrow("vX.Y.Z");
+    expect(() =>
+      commitPin({ exec, repo: REPO, base: "abc", tag: TAG }),
+    ).toThrow("--base");
   });
 });

@@ -75,4 +75,54 @@ describe("gh retry", () => {
     expect(() => gh(s.exec, ["pr", "create"], { write: true })).toThrow(/502/);
     expect(s.calls()).toBe(1);
   });
+
+  it("an idempotent write with custom retryable and backoff retries matching 422s and fails fast on non-matching 4xx", () => {
+    const retryable = (stderr: string) =>
+      /HTTP 422/i.test(stderr) && /is not a valid blob/i.test(stderr);
+    const s = script([
+      fail(
+        "gh: tree.sha 32c71b7d64f921ca1e99ecdf29f8f286f2e26bfa is not a valid blob (HTTP 422)",
+      ),
+      ok("tree-sha"),
+    ]);
+    expect(
+      gh(s.exec, ["api", "repos/o/r/git/trees"], {
+        write: true,
+        idempotent: true,
+        retryable,
+        backoffMs: [1000, 2000],
+      }),
+    ).toBe("tree-sha");
+    expect(s.calls()).toBe(2);
+    expect(sleeps).toEqual([1000]);
+
+    sleeps.length = 0;
+    const bad = script([fail("gh: Validation Failed (HTTP 422)"), ok("no")]);
+    expect(() =>
+      gh(bad.exec, ["api", "repos/o/r/git/trees"], {
+        write: true,
+        idempotent: true,
+        retryable,
+        backoffMs: [1000, 2000],
+      }),
+    ).toThrow(/422/);
+    expect(bad.calls()).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("a non-idempotent write ignores retryable", () => {
+    const s = script([
+      fail("gh: tree.sha abc is not a valid blob (HTTP 422)"),
+      ok("no"),
+    ]);
+    expect(() =>
+      gh(s.exec, ["api", "repos/o/r/git/trees"], {
+        write: true,
+        retryable: () => true,
+        backoffMs: [1000],
+      }),
+    ).toThrow(/422/);
+    expect(s.calls()).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
 });
