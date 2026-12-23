@@ -13,6 +13,7 @@ import {
 } from "vitest";
 import scheduler, {
   CRON,
+  directorySync,
   type Env,
   nightly,
   nightOrder,
@@ -1819,6 +1820,11 @@ describe("shared maintenance", () => {
       );
       expect(scripts).toEqual([]);
       expect(await runNightly(env, NOW)).toMatchObject({
+        ok: [],
+        failed: [],
+        skipped: [idOf(12)],
+      });
+      expect(await directorySync(env, NOW, gates)).toMatchObject({
         ok: [],
         failed: [],
         skipped: [idOf(12)],

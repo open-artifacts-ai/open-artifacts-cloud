@@ -793,6 +793,42 @@ describe("shared and dedicated routing", () => {
     expect(await (await call(f.env, "https://" + host)).text()).toBe("shared");
     expect(receive).toHaveBeenCalledTimes(1);
   });
+  it("fails closed with 503 for dedicated app and content hosts when DISPATCHER is undefined while serving shared 200", async () => {
+    const f = fakes({
+      [host]: "shared:" + A,
+      [vars.CONTENT_HOST]: "shared:" + A,
+      "beta.open-artifacts-staging.app": B,
+      "beta.open-artifacts-staging.page": B,
+    });
+    f.env.DISPATCHER = undefined;
+    const lookup = vi.fn(async () => Response.json(tenant));
+    const receive = vi.fn(
+      async () => new Response("shared-ok", { status: 200 }),
+    );
+    Object.assign(f.env, {
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: { forTenant: async () => ({ fetch: receive }) },
+    });
+    for (const url of [
+      "https://beta.open-artifacts-staging.app/",
+      "https://beta.open-artifacts-staging.page/p/abc",
+    ]) {
+      const res = await call(f.env, url);
+      expect(res.status).toBe(503);
+      expect(await observe(res)).toEqual(UNAVAILABLE);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    expect(receive).not.toHaveBeenCalled();
+    for (const url of [
+      `https://${host}/api/v1/health`,
+      `https://${vars.CONTENT_HOST}/p/abc`,
+    ]) {
+      const res = await call(f.env, url);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("shared-ok");
+    }
+    expect(receive).toHaveBeenCalledTimes(2);
+  });
   it("uses only the permitted recipient's gates and config for shared deliveries", async () => {
     const f = fakes();
     const proof = {

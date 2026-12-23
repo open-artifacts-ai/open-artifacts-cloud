@@ -315,6 +315,68 @@ describe("shared installs", () => {
     expect(w.fake.writes()).toHaveLength(0);
   });
 
+  it("refuses ManageInstall dedicated ops and migrate_to_dedicated cleanly when DISPATCHER is undefined while keeping topology schema intact", async () => {
+    const { w, env, active } = await setup();
+    const sharedId = await active("shared-keep");
+    const dedId = "idedicated01";
+    w.db
+      .prepare(
+        `INSERT INTO installs
+         (id, slug, app_host, content_host, owner_email, version, rl_ns,
+          inputs_hash, state, created_at, updated_at, topology, vars)
+         VALUES (?, 'ded-keep', 'ded-keep.open-artifacts-staging.app',
+                 'ded-keep.open-artifacts-staging.page', ?, '0.504.0', 8,
+                 'h', 'active', 1000, 1000, 'dedicated', '{"OAUTH_STORE":"d1","TIER":"team"}')`,
+      )
+      .run(dedId, EMAIL);
+    w.db
+      .prepare(
+        `INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at)
+         VALUES (?, 'admin', 'serving', 1000, 1000)`,
+      )
+      .run(dedId);
+
+    env.DISPATCHER = undefined;
+    const token = vi.spyOn(env.PROVISION_TOKEN, "get");
+    const writesBefore = w.fake.writes().length;
+
+    for (const kind of ["upgrade", "suspend", "purge"] as const) {
+      const jobId = seedJob(w, {
+        kind,
+        installId: dedId,
+        args:
+          kind === "upgrade"
+            ? { version: "0.505.0" }
+            : kind === "suspend"
+              ? { reason: "test" }
+              : {},
+      });
+      await expect(
+        runManage(w.ctx, event(jobId), stepRunner(w.clock).step),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.job(jobId)?.error_code).toBe("invalid_state");
+    }
+
+    const migrateJob = seedJob(w, {
+      kind: "update",
+      installId: sharedId,
+      args: {
+        action: "migrate_to_dedicated",
+        reason: "regression check",
+        allowDirectoryReset: false,
+      },
+    });
+    await expect(
+      runManage(w.ctx, event(migrateJob), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(migrateJob)?.error_code).toBe("invalid_state");
+    expect(w.install(sharedId)?.topology).toBe("shared");
+    expect(w.install(dedId)?.topology).toBe("dedicated");
+    expect(w.status(sharedId)?.serving_mode).toBe("serving");
+    expect(token).not.toHaveBeenCalled();
+    expect(w.fake.writes()).toHaveLength(writesBefore);
+  });
+
   it("serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning", async () => {
     const { w, env, fast, seed, config } = await setup();
     const token = vi.spyOn(env.PROVISION_TOKEN, "get");

@@ -220,4 +220,46 @@ describe("what stops a hosted call at the gateway", () => {
     const res = await call(env, mcpPost(t.access_token, LIST));
     expect(res.status).toBe(502);
   });
+
+  it("with DISPATCHER undefined, dedicated fails closed with 503 upstream_unavailable while shared serves 200 via SHARED_APP", async () => {
+    const sharedTarget = fakeDispatcher(ok);
+    const lookup = vi.fn(async () =>
+      Response.json({
+        installId: ID,
+        vars: {
+          APP_HOST: "acme.open-artifacts-staging.app",
+          CONTENT_HOST: "acme.open-artifacts-staging.page",
+          SESSION_SECRET: "s",
+          CONTENT_SIGNING_KEY: "c",
+          OWNER_EMAIL: "owner@example.test",
+        },
+      }),
+    );
+    const env = makeEnv({
+      DISPATCHER: undefined,
+      TENANT_CONFIG: { fetch: lookup },
+      SHARED_APP: {
+        forTenant: async (props) => sharedTarget.ns.get("shared", { props }),
+      },
+    });
+    const t = await tokensFor(env, [hosted(ID, "acme")]);
+
+    const dedRes = await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(dedRes.status).toBe(503);
+    expect(dedRes.headers.get("www-authenticate")).toBeNull();
+    expect(await rpcMessage(dedRes)).toBe("workspace is unavailable");
+    expect(lookup).not.toHaveBeenCalled();
+    expect(sharedTarget.calls).toHaveLength(0);
+
+    await platform
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(ID)
+      .run();
+    const sharedRes = await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(sharedRes.status).toBe(200);
+    expect(sharedTarget.calls).toHaveLength(1);
+    expect(sharedTarget.calls[0]?.props.mcpGateway.workspaceId).toBe(
+      `hosted:${ID}`,
+    );
+  });
 });
