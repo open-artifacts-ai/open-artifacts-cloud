@@ -529,7 +529,7 @@ export async function reconcile(
   installId: string,
 ): Promise<D1PreparedStatement[]> {
   const row = await installRow(ctx, installId);
-  if (!row || row.topology === "shared") return [];
+  if (!row || row.topology === "shared" || !ctx.env.DISPATCHER) return [];
   try {
     return [modeStatement(ctx, installId, await liveMode(ctx, row))];
   } catch {
