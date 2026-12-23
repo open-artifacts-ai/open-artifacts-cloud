@@ -76,6 +76,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/ops
+            packages/billing-core/src/catalog.ts
             scripts/ci
             .github/hosted
           sparse-checkout-cone-mode: false

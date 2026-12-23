@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -445,14 +447,65 @@ describe("staging-solo-clock.yml", () => {
       "utf8",
     ),
   );
-  it("is dispatch only, staging only, main only, with the two inputs", () => {
+  it("is dispatch only, staging only, main only, with the Solo scenarios", () => {
     expect(Object.keys(w.on)).toEqual(["workflow_dispatch"]);
     expect(Object.keys(w.on.workflow_dispatch.inputs)).toEqual([
       "install_id",
       "action",
+      "solo_price_mode",
     ]);
+    expect(w.on.workflow_dispatch.inputs.solo_price_mode).toMatchObject({
+      type: "choice",
+      default: "current-monthly",
+      options: Object.keys(SOLO_PRICE_SCENARIOS),
+    });
+    expect(w.jobs.clock.steps.at(-1).env.SOLO_PRICE_MODE).toBe(
+      `\${{ inputs.solo_price_mode }}`,
+    );
     expect(w.permissions).toEqual({ contents: "read" });
     expect(w.jobs.clock.environment).toBe("hosted-staging-deploy");
     expect(w.jobs.clock.steps[0].run).toContain("refs/heads/main");
   });
+});
+
+// These entrypoints import the same catalog, two of them transitively.
+// A normal Vitest import can see the entire overlay, unlike a dispatch.
+it.each([
+  ["staging-solo-clock", "clock", "staging-solo-clock"],
+  ["staging-member-clock", "clock", "staging-member-clock"],
+  ["staging-stripe-prices", "prices", "stripe-prices"],
+])("%s starts with just its sparse checkout", (workflow, job, script) => {
+  const root = join(import.meta.dirname, "../..");
+  const yaml = readFileSync(
+    join(root, ".github/workflows", `${workflow}.yml`),
+    "utf8",
+  );
+  const steps = parse(yaml).jobs[job].steps;
+  const checkout = steps.find((step: { uses?: string }) =>
+    step.uses?.startsWith("actions/checkout@"),
+  );
+  const paths = checkout.with["sparse-checkout"].trim().split("\n");
+  expect(checkout.with["sparse-checkout-cone-mode"]).toBe(false);
+  expect(steps.at(-1).run).toContain(`scripts/ops/${script}.ts`);
+  const cwd = mkdtempSync(join(tmpdir(), "oa-billing-checkout-"));
+  try {
+    for (const path of paths) {
+      expect(path).toMatch(/^(scripts|packages|\.github)\/[\w./-]+$/);
+      expect(path.split("/")).not.toContain("..");
+      cpSync(join(root, path), join(cwd, path), { recursive: true });
+    }
+    execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--no-warnings",
+        "--input-type=module",
+        "-e",
+        `await import("./scripts/ops/${script}.ts")`,
+      ],
+      { cwd, env: {}, timeout: 5000 },
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
