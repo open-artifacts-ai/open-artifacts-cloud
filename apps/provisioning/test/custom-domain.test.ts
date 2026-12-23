@@ -147,6 +147,26 @@ it("rejects direct customA -> customB replacement without unbinding first", asyn
   ).rejects.toMatchObject({ code: "invalid_state" });
 });
 
+it("blocks new bind while a pending custom host remains in hosts, and accepts a fresh recovery unbind", async () => {
+  const { id, slug } = await seedShared();
+  // Simulate post-DB-commit unbind retry exhaustion: installs.app_host is back
+  // on default host, but the old custom domain row is still reserved in `hosts`.
+  await db
+    .prepare("INSERT INTO hosts (host, install_id) VALUES (?, ?)")
+    .bind("artifacts.finqore.com", id)
+    .run();
+  await expect(
+    call(ADMIN_P, id, body(slug, "docs.finqore.com")),
+  ).rejects.toMatchObject({ code: "invalid_state" });
+
+  // Fresh recovery unbind (customHost: null) is accepted to finish cleanup.
+  const recovery = await call(ADMIN_P, id, body(slug, null));
+  expect(recovery).toMatchObject({
+    status: 202,
+    body: { job: { kind: "update" }, install: { id } },
+  });
+});
+
 it("rejects unauthorized principals, dedicated installs, invalid hostnames, and host hijacks", async () => {
   const { id, slug } = await seedShared();
   const other = await seedShared("rival");

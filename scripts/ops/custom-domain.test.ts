@@ -84,6 +84,17 @@ function makeFixture(
           ? [row as unknown as Record<string, unknown>]
           : [];
       }
+      if (sql.includes("FROM hosts WHERE install_id")) {
+        const installId = String(params[0]);
+        const defaultH = String(params[1]);
+        const contentH = String(params[2]);
+        return Object.entries(hostsTable)
+          .filter(
+            ([h, owner]) =>
+              owner === installId && h !== defaultH && h !== contentH,
+          )
+          .map(([host]) => ({ host }));
+      }
       if (sql.includes("FROM hosts WHERE host")) {
         const owner = hostsTable[String(params[0])];
         return owner ? [{ install_id: owner }] : [];
@@ -124,16 +135,7 @@ function makeFixture(
       };
       return ch;
     }),
-    customHostnameDelete: vi.fn(async (_z, id) => {
-      writes.push(`cf:delete:${id}`);
-      ch = null;
-    }),
     turnstileFind: vi.fn(async () => widget),
-    turnstileUpdateDomains: vi.fn(async (w, domains) => {
-      writes.push(`turnstile:${domains.join(",")}`);
-      widget.domains = domains;
-      return { ...w, domains };
-    }),
   };
   const provisioningCalls: Parameters<
     ProvisioningApiClient["setCustomDomain"]
@@ -389,7 +391,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     }
   });
 
-  it("activate --apply adds host to Turnstile widget domains and flips sealed APP_HOST via provisioning API", async () => {
+  it("activate --apply delegates Turnstile and sealed APP_HOST lifecycle to provisioning API without client-side Turnstile writes", async () => {
     const activeCh: CustomHostnameRecord = {
       id: "ch_active",
       hostname: CUSTOM,
@@ -416,7 +418,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(dry.applied).toBe(false);
     expect(f.writes).toEqual([]);
 
-    // Apply: Turnstile domain added BEFORE provisioning API flip.
+    // Apply: delegates Turnstile + D1/KV flip exclusively to provisioning API.
     const applied = await runCustomDomain({
       args: parseCliArgs([
         "activate",
@@ -437,10 +439,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(applied.applied).toBe(true);
     expect(applied.currentAppHost).toBe(CUSTOM);
     expect(applied.jobId).toBe("01JOBCUSTOMDOMAIN0000000001");
-    expect(f.writes).toEqual([
-      `turnstile:open-artifacts-staging.app,${CUSTOM}`,
-      `prov:${ID}:${CUSTOM}`,
-    ]);
+    expect(f.writes).toEqual([`prov:${ID}:${CUSTOM}`]);
     expect(f.provisioningCalls[0]).toEqual({
       installId: ID,
       customHost: CUSTOM,
@@ -558,46 +557,19 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(f.provisioning.setCustomDomain).not.toHaveBeenCalled();
   });
 
-  it("unbind propagates Turnstile/CF cleanup failures (never reports applied: true) and supports dangling provider cleanup recovery (Finding 5)", async () => {
-    const f = makeFixture({
-      row: { app_host: CUSTOM },
-      customHostname: {
-        id: "ch_active",
-        hostname: CUSTOM,
-        status: "active",
-        ssl: { status: "active" },
-      },
-      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
-    });
-    vi.mocked(f.cf.customHostnameDelete).mockRejectedValueOnce(
-      new Refused("CF 503"),
-    );
-    await expect(
-      runCustomDomain({
-        args: parseCliArgs([
-          "unbind",
-          "--env",
-          "staging",
-          "--install",
-          ID,
-          "--apply",
-        ]),
-        cf: f.cf,
-        provisioning: f.provisioning,
-        log: f.log,
-      }),
-    ).rejects.toThrow(/CF 503/);
-
-    // Dangling recovery: D1 is already on defaultHost, CF Custom Hostname still exists -> cleans up cleanly.
+  it("unbind requires a durable D1 ownership record, supports recovery via provisioning API when pending in hosts, and refuses unrecorded hostnames (R2 Findings 1 & 2)", async () => {
+    // 1. Recovery when installs.app_host is already on defaultHost BUT D1 `hosts`
+    //    still holds the durable pending-cleanup reservation -> submits recovery unbind job.
     const recovery = makeFixture({
       row: { app_host: DEFAULT_HOST },
+      hostsTable: { [CUSTOM]: ID },
       customHostname: {
         id: "ch_dangling",
         hostname: CUSTOM,
         status: "active",
         ssl: { status: "active" },
       },
-      turnstileDomains: ["open-artifacts-staging.app"],
+      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
     });
     const recRes = await runCustomDomain({
       args: parseCliArgs([
@@ -615,10 +587,40 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       log: recovery.log,
     });
     expect(recRes.applied).toBe(true);
-    expect(recovery.writes).toEqual(["cf:delete:ch_dangling"]);
+    expect(recRes.jobId).toBe("01JOBCUSTOMDOMAIN0000000001");
+    expect(recovery.writes).toEqual([`prov:${ID}:null`]);
 
-    // When D1 is on defaultHost AND no dangling Turnstile or CF entry exists -> refuses cleanly.
-    const clean = makeFixture({ row: { app_host: DEFAULT_HOST } });
+    // 2. Mistyped --hostname against a pending D1 `hosts` record fails closed.
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "unbind",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          "wrong.example.com",
+          "--apply",
+        ]),
+        cf: recovery.cf,
+        provisioning: recovery.provisioning,
+        log: recovery.log,
+      }),
+    ).rejects.toThrow(/hostname mismatch/);
+
+    // 3. No durable ownership record in installs.app_host OR D1 hosts -> refuses
+    //    even if a dangling CF Custom Hostname / Turnstile domain exists!
+    const unrecorded = makeFixture({
+      row: { app_host: DEFAULT_HOST },
+      customHostname: {
+        id: "ch_unrecorded",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+      turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+    });
     await expect(
       runCustomDomain({
         args: parseCliArgs([
@@ -631,11 +633,31 @@ describe("custom-domain operator flows (cloud #1090)", () => {
           CUSTOM,
           "--apply",
         ]),
-        cf: clean.cf,
-        provisioning: clean.provisioning,
-        log: clean.log,
+        cf: unrecorded.cf,
+        provisioning: unrecorded.provisioning,
+        log: unrecorded.log,
       }),
-    ).rejects.toThrow(/no dangling Turnstile or CF Custom Hostname/);
+    ).rejects.toThrow(/no recorded custom domain in D1 installs or hosts/);
+    expect(unrecorded.writes).toEqual([]);
+    expect(unrecorded.provisioning.setCustomDomain).not.toHaveBeenCalled();
+
+    // 4. Competing attach/activate while pending row exists in D1 `hosts` is refused.
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "attach",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          "docs.finqore.com",
+          "--apply",
+        ]),
+        cf: recovery.cf,
+        log: recovery.log,
+      }),
+    ).rejects.toThrow(/unbind it before attaching/);
   });
 
   it("createProvisioningClient polls R15 top-level status with wait=25000 in 1 poll for activate & unbind, and aborts cleanup on failed/403/500/timeout (Finding 2)", async () => {
@@ -697,7 +719,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       `https://api.open-artifacts-staging.app/v1/jobs/${jobId}?wait=25000`,
     ]);
 
-    // 2. unbind --apply with real HTTP client: waits for R15 "done" in 1 poll BEFORE Turnstile & CF cleanup.
+    // 2. unbind --apply with real HTTP client: waits for R15 "done" in 1 poll (all cleanup runs server-side).
     const unbindEvents: string[] = [];
     const unbindFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -728,16 +750,6 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       },
       turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
     });
-    const origTs = unbFix.cf.turnstileUpdateDomains;
-    unbFix.cf.turnstileUpdateDomains = vi.fn(async (w, d) => {
-      unbindEvents.push("turnstile:remove");
-      return origTs(w, d);
-    });
-    const origDel = unbFix.cf.customHostnameDelete;
-    unbFix.cf.customHostnameDelete = vi.fn(async (z, id) => {
-      unbindEvents.push("cf:delete");
-      return origDel(z, id);
-    });
 
     const unbRes = await runCustomDomain({
       args: parseCliArgs([
@@ -757,12 +769,8 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       log: unbFix.log,
     });
     expect(unbRes.applied).toBe(true);
-    expect(unbindEvents).toEqual([
-      "post",
-      "r15:done",
-      "turnstile:remove",
-      "cf:delete",
-    ]);
+    expect(unbindEvents).toEqual(["post", "r15:done"]);
+    expect(unbFix.writes).toEqual([]);
 
     // 3. R15 terminal failed, HTTP 403 (missing installs:read), HTTP 500, and timeout -> throw & skip unbind cleanup!
     for (const [label, pollResponse, expectMsg] of [
@@ -855,7 +863,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     }
   });
 
-  it("unbind --apply restores default host via provisioning API, removes Turnstile domain, and deletes CF Custom Hostname", async () => {
+  it("unbind --apply delegates default host restoration and provider cleanup exclusively to provisioning API", async () => {
     const f = makeFixture({
       row: { app_host: CUSTOM },
       customHostname: {
@@ -876,7 +884,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(dry.applied).toBe(false);
     expect(f.writes).toEqual([]);
 
-    // Apply: flips host back first, then removes Turnstile domain, then deletes CF Custom Hostname.
+    // Apply: delegates host restore, Turnstile removal, and CF Custom Hostname delete to provisioning API.
     const res = await runCustomDomain({
       args: parseCliArgs([
         "unbind",
@@ -893,11 +901,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     });
     expect(res.applied).toBe(true);
     expect(res.currentAppHost).toBe(DEFAULT_HOST);
-    expect(f.writes).toEqual([
-      `prov:${ID}:null`,
-      "turnstile:open-artifacts-staging.app",
-      "cf:delete:ch_active",
-    ]);
+    expect(f.writes).toEqual([`prov:${ID}:null`]);
   });
 });
 

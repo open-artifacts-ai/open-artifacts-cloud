@@ -94,6 +94,8 @@ const VERB: Record<string, string> = {
   "oauth_store.mode_live": "switched where agent sign-ins are stored",
   "oauth_copy.counts": "counted agent sign-ins to move",
   "oauth_copy.key_gone": "removed the key for moving agent sign-ins",
+  "custom_domain.set": "set a custom subdomain",
+  "custom_domain.unbind": "removed the custom subdomain",
   "fleet.wake": "evaluated the fleet rollout",
   "fleet.halted": "halted the fleet rollout",
   // Anonymous refusals, counted per bucket (audit_refusals); signin.refused is above.

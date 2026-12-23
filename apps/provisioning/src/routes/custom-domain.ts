@@ -1,4 +1,9 @@
-import { canonicalJson, isCustomAppHost, sha256Hex } from "@oa/provision";
+import {
+  canonicalJson,
+  HOSTED_DOMAINS,
+  isCustomAppHost,
+  sha256Hex,
+} from "@oa/provision";
 import { CUSTOM_DOMAIN_ACTION } from "@oa/provision/shared";
 import { INSTALL_ID_RE, REQUEST_ID_RE } from "@oa/provisioning-contract";
 import { z } from "zod";
@@ -87,12 +92,22 @@ export async function setCustomDomain(
       row.test_hooks !== 0
     )
       throw new ApiError("invalid_state");
+    const defaultAppHost = `${row.slug}.${env.APP_DOMAIN}`;
+    const contentHost =
+      row.content_host ??
+      `${row.slug}.${HOSTED_DOMAINS[env.OA_ENV === "prod" ? "prod" : "staging"].content}`;
+    const pendingRows = await env.PLATFORM_DB.prepare(
+      "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3",
+    )
+      .bind(installId, defaultAppHost, contentHost)
+      .all<{ host: string }>();
+    const pendingCustomHosts = pendingRows.results.map((r) => r.host);
     if (customHost !== null) {
-      const defaultAppHost = `${row.slug}.${env.APP_DOMAIN}`;
       if (
-        row.app_host &&
-        row.app_host !== defaultAppHost &&
-        row.app_host !== customHost
+        (row.app_host &&
+          row.app_host !== defaultAppHost &&
+          row.app_host !== customHost) ||
+        pendingCustomHosts.some((h) => h !== customHost)
       )
         throw new ApiError(
           "invalid_state",
@@ -119,6 +134,21 @@ export async function setCustomDomain(
           installId,
           confirmSlug,
         ),
+        ...(customHost !== null
+          ? [
+              guard(
+                env,
+                `SELECT 1 WHERE NOT EXISTS (
+                   SELECT 1 FROM hosts h
+                   WHERE h.install_id = ? AND h.host != ? AND h.host != ? AND h.host != ?
+                 )`,
+                installId,
+                defaultAppHost,
+                contentHost,
+                customHost,
+              ),
+            ]
+          : []),
       ],
       job: {
         kind: "update",

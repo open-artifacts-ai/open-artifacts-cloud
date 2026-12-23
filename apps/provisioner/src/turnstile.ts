@@ -10,7 +10,9 @@ import {
   ProvisionRefused,
   platformNames,
   TURNSTILE_TEST_KEYS,
+  type TurnstileWidget,
 } from "@oa/provision";
+import type { ProvisionerIo } from "./provisioner.js";
 
 const SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 
@@ -106,4 +108,163 @@ export async function siteverify(
   if (b?.success !== true) return false;
   if (o.secret === TURNSTILE_TEST_KEYS.secret) return true;
   return b.action === o.action && b.hostname === o.hostname;
+}
+
+const DEFAULT_LOCK_TTL_MS = 30_000;
+const DEFAULT_LOCK_MAX_ATTEMPTS = 15;
+const DEFAULT_LOCK_RETRY_MS = 200;
+
+/**
+ * Serializes access to a shared external platform resource (such as an env's
+ * Turnstile widget) via a D1 lease row in `platform_locks`. Acquires with a
+ * single atomic UPSERT ... RETURNING statement so contending callers never
+ * race, expired leases are cleanly taken over, and release only removes rows
+ * still owned by this holder.
+ */
+export async function withPlatformLock<T>(
+  opts: { db: D1Database; io: ProvisionerIo },
+  lockKey: string,
+  fn: () => Promise<T>,
+  lockOpts?: {
+    leaseTtlMs?: number;
+    maxAttempts?: number;
+    retryDelayMs?: number;
+  },
+): Promise<T> {
+  const leaseTtlMs = lockOpts?.leaseTtlMs ?? DEFAULT_LOCK_TTL_MS;
+  const maxAttempts = lockOpts?.maxAttempts ?? DEFAULT_LOCK_MAX_ATTEMPTS;
+  const retryDelayMs = lockOpts?.retryDelayMs ?? DEFAULT_LOCK_RETRY_MS;
+  const owner = crypto.randomUUID();
+  let acquired = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const now = opts.io.now();
+    const expiresAt = now + leaseTtlMs;
+    const row = await opts.db
+      .prepare(
+        `INSERT INTO platform_locks (lock_key, owner, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(lock_key) DO UPDATE SET
+           owner = excluded.owner,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at
+         WHERE platform_locks.expires_at <= excluded.updated_at
+            OR platform_locks.owner = excluded.owner
+         RETURNING owner`,
+      )
+      .bind(lockKey, owner, expiresAt, now)
+      .first<{ owner: string }>();
+    if (row?.owner === owner) {
+      acquired = true;
+      break;
+    }
+    if (attempt + 1 < maxAttempts) {
+      await opts.io.sleep(retryDelayMs);
+    }
+  }
+  if (!acquired) {
+    throw new Error(`platform lock busy: ${lockKey}`);
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      await opts.db
+        .prepare(
+          "DELETE FROM platform_locks WHERE lock_key = ?1 AND owner = ?2",
+        )
+        .bind(lockKey, owner)
+        .run();
+    } catch {
+      // Bounded TTL cleans up if D1 release fails; never mask the primary error.
+    }
+  }
+}
+
+/**
+ * Serialized, read-modify-write + readback-verified Turnstile widget domain
+ * mutation for an environment's `oa-<p>-turnstile` widget (cloud #1090).
+ * Reads the current widget inside the D1 lock so concurrent installs can never
+ * clobber unrelated domains, then reads back to verify final membership.
+ */
+export async function ensureTurnstileDomain(
+  opts: {
+    db: D1Database;
+    io: ProvisionerIo;
+    cf: () => Promise<Cf>;
+  },
+  env: DeployEnv,
+  hostname: string,
+  op: "add" | "remove",
+  lockOpts?: {
+    leaseTtlMs?: number;
+    maxAttempts?: number;
+    retryDelayMs?: number;
+  },
+): Promise<{ sitekey: string; changed: boolean }> {
+  const host = hostname.toLowerCase();
+  const widgetName = platformNames(env).turnstile;
+  return withPlatformLock(
+    { db: opts.db, io: opts.io },
+    `turnstile:${widgetName}`,
+    async () => {
+      const cf = await opts.cf();
+      const matches = (await cf.turnstileList()).filter(
+        (w) => w.name === widgetName,
+      );
+      if (matches.length !== 1) {
+        throw new ProvisionRefused(
+          `${matches.length} Turnstile widgets are named ${widgetName}; exactly one is needed`,
+          "turnstile_missing",
+        );
+      }
+      const sitekey = (matches[0] as TurnstileWidget).sitekey;
+      const current = await cf.turnstileWidget(sitekey);
+      if (
+        !current ||
+        current.name !== widgetName ||
+        current.sitekey !== sitekey
+      ) {
+        throw new ProvisionRefused(
+          `the Turnstile widget ${widgetName} could not be read`,
+          "turnstile_missing",
+        );
+      }
+      const currentDomains = current.domains.map(String);
+      let changed = false;
+      if (op === "add") {
+        if (!currentDomains.some((d) => d.toLowerCase() === host)) {
+          await cf.turnstileUpdateDomains(current, [...currentDomains, host]);
+          changed = true;
+        }
+      } else {
+        const nextDomains = currentDomains.filter(
+          (d) => d.toLowerCase() !== host,
+        );
+        if (nextDomains.length !== currentDomains.length) {
+          await cf.turnstileUpdateDomains(current, nextDomains);
+          changed = true;
+        }
+      }
+      const verified = changed ? await cf.turnstileWidget(sitekey) : current;
+      if (!verified) {
+        throw new Error(
+          `Turnstile widget ${widgetName} readback returned null`,
+        );
+      }
+      const verifiedDomains = verified.domains.map((d) => d.toLowerCase());
+      const present = verifiedDomains.includes(host);
+      if (op === "add" && !present) {
+        throw new Error(
+          `Turnstile widget ${widgetName} readback missing ${host}`,
+        );
+      }
+      if (op === "remove" && present) {
+        throw new Error(
+          `Turnstile widget ${widgetName} readback still contains ${host}`,
+        );
+      }
+      return { sitekey, changed };
+    },
+    lockOpts,
+  );
 }

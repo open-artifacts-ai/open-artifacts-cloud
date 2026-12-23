@@ -2391,6 +2391,8 @@ describe("shared custom subdomains (cloud #1090)", () => {
     ).toBe(`${bindSealedBefore}race`);
 
     // Restore valid sealed value and perform a real bind.
+    if (typeof bindSealedBefore !== "string")
+      throw new Error("expected sealed");
     w.db
       .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
       .run(bindSealedBefore, id);
@@ -2781,5 +2783,368 @@ describe("shared custom subdomains (cloud #1090)", () => {
     expect(await env.HOSTS.get(contentHost)).toBeNull();
     expect(await env.HOSTS.get(defaultHost)).toBeNull();
     expect(w.install(id)?.app_host).toBe(`${customHost}~${id}`);
+  });
+
+  it("owns Turnstile + CF Custom Hostname lifecycle inside ManageInstall without CLI side effects and preserves hosts reservation until cleanup succeeds (R2 Finding 1)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const chId = seedVerifiedEvidence(w, id, customHost);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+
+    // Pre-condition: Turnstile widget does NOT contain customHost.
+    expect(widgetDomains()).not.toContain(customHost);
+
+    // 1. Direct ManageInstall bind (admin/API/MCP path, zero CLI calls):
+    //    must add customHost to Turnstile widget AND update D1/KV/registries.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Direct managed bind without CLI",
+      },
+      "admin",
+    );
+    expect(widgetDomains()).toContain(customHost);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(hostsFor()).toContain(customHost);
+    expect(await env.HOSTS.get(customHost)).not.toBeNull();
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+
+    // 2. Inject persistent 503 on CF Custom Hostname DELETE during unbind:
+    //    unbind fails and MUST keep customHost reserved in D1 `hosts`!
+    let failChDelete = true;
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (
+        failChDelete &&
+        method === "DELETE" &&
+        url.includes(`/zones/${STAGING_ZONE_ID}/custom_hostnames/${chId}`)
+      ) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 503, message: "service unavailable" }],
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    const failedUnbind = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind while CF Custom Hostname delete is failing",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(failedUnbind), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(failedUnbind)?.status).toBe("failed");
+    // Reservation in D1 `hosts` MUST remain intact while CF Custom Hostname still exists!
+    expect(hostsFor()).toContain(customHost);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(true);
+
+    // 3. Clear fault and run fresh ManageInstall unbind:
+    //    MUST clean Turnstile, CF Custom Hostname, HOSTS KV, and release D1 `hosts` reservation!
+    failChDelete = false;
+    w.ctx.io.fetch = origFetch;
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Retry direct managed unbind",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(widgetDomains()).not.toContain(customHost);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    expect(hostsFor()).not.toContain(customHost);
+
+    // 4. Clean no-op unbind when already on defaultHost with zero pending hosts.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Idempotent unbind when already on default",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+  });
+
+  it("recovers pending custom host across fresh job IDs after unbind retry exhaustion and blocks competing binds until cleaned (R2 Finding 2)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customA = "artifacts.finqore.com";
+    const customB = "docs.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const chId = seedVerifiedEvidence(w, id, customA);
+    seedVerifiedEvidence(w, id, customB);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Bind customA before exhausted unbind test",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(customA);
+    expect(widgetDomains()).toContain(customA);
+
+    // Force HOSTS.delete(customA) to fail throughout Job #1 so every retry in
+    // custom_domain_cleanup_stale exhausts AFTER custom_domain_db committed defaultHost.
+    const origHostsDelete = env.HOSTS.delete.bind(env.HOSTS);
+    env.HOSTS.delete = (async (k: string) => {
+      if (k === customA) throw new Error("persistent KV outage");
+      return origHostsDelete(k);
+    }) as typeof env.HOSTS.delete;
+
+    const job1 = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind job 1 exhausts retries on KV delete",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(job1), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(job1)?.status).toBe("failed");
+
+    // D1 installs.app_host is back on defaultHost, BUT customA is STILL durably
+    // reserved in `hosts` and still serving in HOSTS KV + Turnstile + CF!
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(hostsFor()).toContain(customA);
+    expect(await env.HOSTS.get(customA)).not.toBeNull();
+    expect(widgetDomains()).toContain(customA);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(true);
+
+    // Binding a different custom domain customB MUST be refused while customA cleanup is pending!
+    const competingBind = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Attempt bind while prior unbind cleanup is still pending",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(competingBind), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(competingBind)?.status).toBe("failed");
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customB)).toBeNull();
+
+    // Restore HOSTS.delete and submit a BRAND-NEW unbind Job #2:
+    // MUST discover customA from D1 `hosts`, delete HOSTS KV + verify null,
+    // remove Turnstile + delete CF Custom Hostname, and release D1 `hosts`!
+    env.HOSTS.delete = origHostsDelete;
+    const job2 = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Fresh recovery unbind job 2 finishes pending cleanup",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(job2), stepRunner(w.clock).step);
+    expect(w.job(job2)?.status).toBe("done");
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customA)).toBeNull();
+    expect(widgetDomains()).not.toContain(customA);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    expect(hostsFor()).not.toContain(customA);
+
+    // Now that cleanup is complete, binding customB succeeds cleanly!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Bind customB after pending customA cleanup finished",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(customB);
+    expect(widgetDomains()).toContain(customB);
+  });
+
+  it("serializes concurrent Turnstile widget updates across two installations with zero dropped domains (R2 Finding 3)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idA = await active("alpha");
+    const idB = await active("beta");
+    const hostA = "a.finqore.com";
+    const hostB = "b.finqore.com";
+    const unrelated = "unrelated.example.org";
+
+    // Seed an unrelated domain on the widget + verified custom hostnames for A and B.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(unrelated);
+    }
+    seedVerifiedEvidence(w, idA, hostA);
+    seedVerifiedEvidence(w, idB, hostB);
+
+    // Bind install B first so B is active on hostB and present in Turnstile.
+    await manage(
+      idB,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostB,
+        reason: "Bind beta before concurrent Turnstile test",
+      },
+      "admin",
+    );
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      unrelated,
+      hostB,
+    ]);
+
+    // Pause install A mid-read-modify-write inside the D1 Turnstile lock (right
+    // before its Turnstile PUT) until install B hits lock contention and waits!
+    let releasePutA: () => void = () => {};
+    const putABarrier = new Promise<void>((r) => {
+      releasePutA = r;
+    });
+    let hitPutA: () => void = () => {};
+    const reachedPutA = new Promise<void>((r) => {
+      hitPutA = r;
+    });
+    let pausedOnce = false;
+    let bContendedBeforePutA = false;
+    let putCount = 0;
+
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && url.includes("/challenges/widgets/")) {
+        putCount++;
+        if (!pausedOnce) {
+          pausedOnce = true;
+          hitPutA();
+          await putABarrier;
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const origSleep = w.ctx.io.sleep;
+    w.ctx.io.sleep = async (ms: number) => {
+      // Install B hit lock contention while Install A is paused before PUT.
+      if (pausedOnce && !bContendedBeforePutA) {
+        bContendedBeforePutA = true;
+        // Verify B has NOT issued a concurrent Turnstile PUT while A holds the lock!
+        expect(putCount).toBe(1);
+        releasePutA();
+      }
+      return origSleep(ms);
+    };
+
+    const jobA = seedJob(w, {
+      kind: "update",
+      installId: idA,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostA,
+        reason: "Concurrent bind for alpha",
+      },
+      actor: "admin",
+    });
+    const jobB = seedJob(w, {
+      kind: "update",
+      installId: idB,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Concurrent unbind for beta",
+      },
+      actor: "admin",
+    });
+
+    const runA = runManage(w.ctx, event(jobA), stepRunner(w.clock).step);
+    await reachedPutA;
+    const runB = runManage(w.ctx, event(jobB), stepRunner(w.clock).step);
+    await Promise.all([runA, runB]);
+
+    expect(bContendedBeforePutA).toBe(true);
+    expect(putCount).toBe(2);
+    expect(w.job(jobA)?.status).toBe("done");
+    expect(w.job(jobB)?.status).toBe("done");
+    expect(w.install(idA)?.app_host).toBe(hostA);
+    expect(w.install(idB)?.app_host).toBe("beta.open-artifacts-staging.app");
+
+    // Final Turnstile widget membership preserves ALL unrelated domains AND hostA,
+    // with hostB cleanly removed (zero dropped domains!).
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      unrelated,
+      hostA,
+    ]);
+    // D1 platform_locks row cleanly released.
+    expect(w.all("SELECT * FROM platform_locks")).toEqual([]);
   });
 });

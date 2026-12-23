@@ -12,13 +12,15 @@
 //   unbind   --env staging|prod --install <id> [--apply] [--reason <text>]
 //
 // Environment:
-//   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames, Turnstile, D1 Read, KV Read)
+//   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames Create/Read,
+//                           Turnstile Read, D1 Read, KV Read)
 //   CLOUDFLARE_ACCOUNT_ID  (required; 32 hex chars)
 //   OA_PROVISIONING_TOKEN  (required for activate --apply and unbind --apply;
 //                           admin OAuth token with BOTH installs:write and
-//                           installs:read scopes — installs:write submits the
-//                           atomic sealed APP_HOST flip and installs:read polls
-//                           R15 GET /v1/jobs/:id?wait=25000 until completion)
+//                           installs:read scopes — oa-*-provisioner owns all
+//                           Turnstile, CF Custom Hostname cleanup, sealed
+//                           APP_HOST, and HOSTS KV mutations; installs:read
+//                           polls R15 GET /v1/jobs/:id?wait=25000 until done)
 
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -341,12 +343,7 @@ export interface CustomDomainCfClient {
     zoneId: string,
     hostname: string,
   ): Promise<CustomHostnameRecord>;
-  customHostnameDelete(zoneId: string, id: string): Promise<void>;
   turnstileFind(name: string): Promise<TurnstileWidgetInfo>;
-  turnstileUpdateDomains(
-    widget: TurnstileWidgetInfo,
-    domains: string[],
-  ): Promise<TurnstileWidgetInfo>;
 }
 
 export interface ProvisioningApiClient {
@@ -560,6 +557,21 @@ function assertActiveShared(row: InstallDbRow): void {
   }
 }
 
+async function loadPendingCustomHosts(
+  cf: CustomDomainCfClient,
+  dbId: string,
+  installId: string,
+  defaultAppHost: string,
+  contentHost: string,
+): Promise<string[]> {
+  const rows = await cf.d1Query<{ host: string }>(
+    dbId,
+    "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3 ORDER BY host",
+    [installId, defaultAppHost, contentHost],
+  );
+  return rows.map((r) => r.host);
+}
+
 async function assertNotHijacked(
   cf: CustomDomainCfClient,
   dbId: string,
@@ -622,9 +634,19 @@ export async function runCustomDomain(
   if (args.subcommand === "attach") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
-    if (row.app_host !== defaultAppHost && row.app_host !== hostname) {
+    const pendingHosts = await loadPendingCustomHosts(
+      cf,
+      dbId,
+      args.installId,
+      defaultAppHost,
+      row.content_host,
+    );
+    if (
+      (row.app_host !== defaultAppHost && row.app_host !== hostname) ||
+      pendingHosts.some((h) => h !== hostname)
+    ) {
       throw new Refused(
-        `install ${args.installId} already has custom domain ${row.app_host}; unbind it before attaching ${hostname}`,
+        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : pendingHosts[0]}; unbind it before attaching ${hostname}`,
       );
     }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
@@ -660,8 +682,18 @@ export async function runCustomDomain(
   }
 
   if (args.subcommand === "status") {
+    const pendingHosts = await loadPendingCustomHosts(
+      cf,
+      dbId,
+      args.installId,
+      defaultAppHost,
+      row.content_host,
+    );
     const hostname =
-      args.hostname ?? (row.app_host !== defaultAppHost ? row.app_host : null);
+      args.hostname ??
+      (row.app_host !== defaultAppHost
+        ? row.app_host
+        : (pendingHosts[0] ?? null));
     const [ch, oaVerifyTxt, widget, regRaw, defaultKv, contentKv, customKv] =
       await Promise.all([
         hostname
@@ -741,9 +773,19 @@ export async function runCustomDomain(
   if (args.subcommand === "activate") {
     const hostname = args.hostname as string;
     assertActiveShared(row);
-    if (row.app_host !== defaultAppHost && row.app_host !== hostname) {
+    const pendingHosts = await loadPendingCustomHosts(
+      cf,
+      dbId,
+      args.installId,
+      defaultAppHost,
+      row.content_host,
+    );
+    if (
+      (row.app_host !== defaultAppHost && row.app_host !== hostname) ||
+      pendingHosts.some((h) => h !== hostname)
+    ) {
       throw new Refused(
-        `install ${args.installId} already has custom domain ${row.app_host}; unbind it before activating ${hostname}`,
+        `install ${args.installId} already has custom domain ${row.app_host !== defaultAppHost ? row.app_host : pendingHosts[0]}; unbind it before activating ${hostname}`,
       );
     }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
@@ -777,7 +819,7 @@ export async function runCustomDomain(
       );
       log(
         needsTurnstile
-          ? `[dry-run] would add ${hostname} to Turnstile widget ${widget.name}`
+          ? `[dry-run] provisioner would add ${hostname} to Turnstile widget ${widget.name}`
           : `[dry-run] Turnstile widget ${widget.name} already includes ${hostname}`,
       );
       log(
@@ -801,10 +843,6 @@ export async function runCustomDomain(
       throw new Refused(
         "OA_PROVISIONING_TOKEN is required for activate --apply to flip sealed APP_HOST via provisioning API",
       );
-    }
-    if (needsTurnstile) {
-      await cf.turnstileUpdateDomains(widget, [...widget.domains, hostname]);
-      log(`added ${hostname} to Turnstile widget ${widget.name}`);
     }
     const reqId = (opts.requestId ?? (() => defaultRequestId("cd-act")))();
     const res = await opts.provisioning.setCustomDomain({
@@ -840,47 +878,49 @@ export async function runCustomDomain(
 
   // unbind
   assertActiveShared(row);
-  const recordedCustom = row.app_host !== defaultAppHost ? row.app_host : null;
-  if (recordedCustom !== null) {
-    if (args.hostname !== undefined && args.hostname !== recordedCustom) {
-      throw new Refused(
-        `hostname mismatch: install ${args.installId} is bound to ${recordedCustom}, not ${args.hostname}`,
-      );
-    }
-  } else if (!args.hostname) {
+  const pendingHosts = await loadPendingCustomHosts(
+    cf,
+    dbId,
+    args.installId,
+    defaultAppHost,
+    row.content_host,
+  );
+  const durableHosts = [
+    ...new Set([
+      ...(row.app_host !== defaultAppHost ? [row.app_host] : []),
+      ...pendingHosts,
+    ]),
+  ];
+  if (durableHosts.length === 0) {
     throw new Refused(
-      `install ${args.installId} (${row.slug}) is already on default host ${defaultAppHost} and no --hostname was specified`,
-    );
-  } else {
-    // Recovery cleanup for a dangling provider entry after D1 already unbound:
-    // verify the hostname is not owned by another install first.
-    await assertNotHijacked(cf, dbId, hostsKvId, args.installId, args.hostname);
-  }
-  const currentCustom = recordedCustom ?? (args.hostname as string);
-  const [widget, ch] = await Promise.all([
-    cf.turnstileFind(names.turnstile),
-    cf.customHostnameFind(zoneId, currentCustom),
-  ]);
-  const hasTurnstile = widget.domains.includes(currentCustom);
-  if (recordedCustom === null && !hasTurnstile && !ch) {
-    throw new Refused(
-      `install ${args.installId} (${row.slug}) is already on ${defaultAppHost} and no dangling Turnstile or CF Custom Hostname exists for ${currentCustom}`,
+      `install ${args.installId} (${row.slug}) has no recorded custom domain in D1 installs or hosts`,
     );
   }
+  if (args.hostname !== undefined && !durableHosts.includes(args.hostname)) {
+    throw new Refused(
+      `hostname mismatch: install ${args.installId} has recorded custom domain(s) ${durableHosts.join(", ")}, not ${args.hostname}`,
+    );
+  }
+  const currentCustom = args.hostname ?? (durableHosts[0] as string);
   if (!args.apply) {
+    const [widget, ch] = await Promise.all([
+      cf.turnstileFind(names.turnstile),
+      cf.customHostnameFind(zoneId, currentCustom),
+    ]);
+    const hasTurnstile = widget.domains.includes(currentCustom);
     log(
-      recordedCustom === null
-        ? `[dry-run] install ${args.installId} already on ${defaultAppHost}`
-        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${recordedCustom} -> ${defaultAppHost} via provisioning API`,
+      row.app_host === defaultAppHost
+        ? `[dry-run] install ${args.installId} already on ${defaultAppHost} with pending cleanup for ${currentCustom}; would submit recovery unbind via provisioning API`
+        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${defaultAppHost} via provisioning API`,
     );
     log(
       hasTurnstile
-        ? `[dry-run] would remove ${currentCustom} from Turnstile widget ${widget.name}`
+        ? `[dry-run] provisioner would remove ${currentCustom} from Turnstile widget ${widget.name}`
         : `[dry-run] Turnstile widget ${widget.name} does not contain ${currentCustom}`,
     );
     log(
       ch
-        ? `[dry-run] would delete CF Custom Hostname ${currentCustom} (id=${ch.id})`
+        ? `[dry-run] provisioner would delete CF Custom Hostname ${currentCustom} (id=${ch.id})`
         : `[dry-run] CF Custom Hostname ${currentCustom} not found`,
     );
     return {
@@ -896,42 +936,27 @@ export async function runCustomDomain(
       turnstileDomainsIncludesHost: hasTurnstile,
     };
   }
-  let jobId: string | undefined;
-  if (recordedCustom !== null) {
-    if (!opts.provisioning) {
-      throw new Refused(
-        "OA_PROVISIONING_TOKEN is required for unbind --apply to restore sealed APP_HOST via provisioning API",
-      );
-    }
-    const reqId = (opts.requestId ?? (() => defaultRequestId("cd-unb")))();
-    const res = await opts.provisioning.setCustomDomain({
-      installId: args.installId,
-      customHost: null,
-      confirmSlug: row.slug,
-      reason: args.reason ?? `Unbind custom subdomain ${currentCustom}`,
-      requestId: reqId,
-    });
-    if (res.status !== "done") {
-      throw new Refused(
-        `custom domain unbind job ${res.jobId} ended with status=${res.status}`,
-      );
-    }
-    jobId = res.jobId;
-    log(
-      `restored ${defaultAppHost} for ${args.installId} (${row.slug}) via job ${jobId}`,
+  if (!opts.provisioning) {
+    throw new Refused(
+      "OA_PROVISIONING_TOKEN is required for unbind --apply to restore sealed APP_HOST and run provider cleanup via provisioning API",
     );
   }
-  if (hasTurnstile) {
-    await cf.turnstileUpdateDomains(
-      widget,
-      widget.domains.filter((d) => d !== currentCustom),
+  const reqId = (opts.requestId ?? (() => defaultRequestId("cd-unb")))();
+  const res = await opts.provisioning.setCustomDomain({
+    installId: args.installId,
+    customHost: null,
+    confirmSlug: row.slug,
+    reason: args.reason ?? `Unbind custom subdomain ${currentCustom}`,
+    requestId: reqId,
+  });
+  if (res.status !== "done") {
+    throw new Refused(
+      `custom domain unbind job ${res.jobId} ended with status=${res.status}`,
     );
-    log(`removed ${currentCustom} from Turnstile widget ${widget.name}`);
   }
-  if (ch) {
-    await cf.customHostnameDelete(zoneId, ch.id);
-    log(`deleted CF Custom Hostname ${currentCustom} (id=${ch.id})`);
-  }
+  log(
+    `restored ${defaultAppHost} and cleaned up ${currentCustom} for ${args.installId} (${row.slug}) via job ${res.jobId}`,
+  );
   return {
     subcommand: "unbind",
     env: args.env,
@@ -943,7 +968,7 @@ export async function runCustomDomain(
     currentAppHost: defaultAppHost,
     customHostname: null,
     turnstileDomainsIncludesHost: false,
-    jobId,
+    jobId: res.jobId,
   };
 }
 
@@ -1072,12 +1097,6 @@ export function createCfClient(o: {
       );
       return result;
     },
-    async customHostnameDelete(zoneId, id) {
-      await call(
-        "DELETE",
-        `/zones/${encodeURIComponent(zoneId)}/custom_hostnames/${encodeURIComponent(id)}`,
-      );
-    },
     async turnstileFind(name) {
       const { result } = await call<TurnstileWidgetInfo[]>(
         "GET",
@@ -1090,18 +1109,6 @@ export function createCfClient(o: {
         );
       }
       return hits[0];
-    },
-    async turnstileUpdateDomains(widget, domains) {
-      const { result } = await call<TurnstileWidgetInfo>(
-        "PUT",
-        `${acct}/challenges/widgets/${encodeURIComponent(widget.sitekey)}`,
-        {
-          name: widget.name,
-          mode: widget.mode ?? "managed",
-          domains,
-        },
-      );
-      return result;
     },
   };
 }

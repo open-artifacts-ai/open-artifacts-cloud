@@ -56,7 +56,7 @@ import {
   seal,
   workspace,
 } from "./tenant-config.js";
-import { cachedTurnstilePair } from "./turnstile.js";
+import { cachedTurnstilePair, ensureTurnstileDomain } from "./turnstile.js";
 import type { CreateJob } from "./workflow.js";
 
 const unavailable = () => new Error("Shared workspace unavailable");
@@ -219,6 +219,7 @@ export async function publish(
   mode: HostsMode,
   force = false,
   slugArg?: string,
+  opts?: { preservePendingHosts?: boolean },
 ) {
   const b = bindings(ctx);
   const { installId: id, vars } = data.tenant;
@@ -285,7 +286,11 @@ export async function publish(
     ...[...hostSet].map(async (host) => {
       if (isCustom && host === defaultAppHost) {
         await put(b.HOSTS, host, legacyAppValue);
-      } else if (force || owned.wanted.has(host)) {
+      } else if (owned.wanted.has(host)) {
+        await put(b.HOSTS, host, value);
+      } else if (opts?.preservePendingHosts) {
+        return;
+      } else if (force && mode !== "serving") {
         await put(b.HOSTS, host, value);
       } else if (parseHostsValue(await b.HOSTS.get(host))?.installId === id) {
         await b.HOSTS.delete(host);
@@ -612,23 +617,140 @@ async function verifyCustomDomainOwnership(
   }
 }
 
+function siteHostsOf(vars: Record<string, string>): string[] {
+  return (vars.SITE_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+async function listPendingCustomHosts(
+  db: D1Database,
+  installId: string,
+  defaultAppHost: string,
+  contentHost: string,
+  siteHosts: readonly string[] = [],
+): Promise<string[]> {
+  const { results } = await db
+    .prepare(
+      "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3 ORDER BY host",
+    )
+    .bind(installId, defaultAppHost, contentHost)
+    .all<{ host: string }>();
+  const ignored = new Set(siteHosts.map((h) => h.toLowerCase()));
+  return results
+    .map((r) => r.host)
+    .filter((h) => !ignored.has(h.toLowerCase()));
+}
+
+async function assertCustomHostAvailable(
+  db: D1Database,
+  hostsKv: KVNamespace,
+  id: string,
+  customHost: string,
+): Promise<void> {
+  const priorKv = await hostsKv.get(customHost);
+  if (priorKv !== null && parseHostsValue(priorKv)?.installId !== id) {
+    throw new StepRefusal(
+      "slug_taken",
+      "customHost is owned by another install",
+    );
+  }
+  const hostOwner = await db
+    .prepare("SELECT install_id FROM hosts WHERE host=?")
+    .bind(customHost)
+    .first<{ install_id: string }>();
+  if (hostOwner && hostOwner.install_id !== id) {
+    throw new StepRefusal(
+      "slug_taken",
+      "customHost is owned by another install",
+    );
+  }
+  const installOwner = await db
+    .prepare("SELECT id FROM installs WHERE app_host=?")
+    .bind(customHost)
+    .first<{ id: string }>();
+  if (installOwner && installOwner.id !== id) {
+    throw new StepRefusal(
+      "slug_taken",
+      "customHost is owned by another install",
+    );
+  }
+}
+
 export type CustomDomainCommit = {
   appHost: string;
   previousAppHost: string;
   defaultAppHost: string;
+  pendingCustomHosts: string[];
+  alreadyDefault?: boolean;
 };
 
 /**
- * Step 1 of custom domain flip: enforces the rollout gate, server-side
- * Cloudflare Custom Hostname + SSL + `_oa-verify` TXT evidence (on bind),
- * anti-hijack, no direct `customA -> customB` replacement, and executes the
- * fully-guarded atomic D1 batch.
+ * Bind Step 1: verifies the rollout gate, anti-hijack, no competing bound or
+ * pending custom host in D1 `hosts`, authoritative CF Custom Hostname + SSL +
+ * `_oa-verify` TXT ownership, and adds `customHost` to the env's Turnstile
+ * widget under the serialized D1 widget lock (with readback verification).
+ */
+export async function setupCustomDomainProvider(
+  ctx: OpsCtx,
+  id: string,
+  customHost: string,
+): Promise<{ hostname: string; turnstileSitekey: string }> {
+  if (ctx.env.CUSTOM_DOMAINS_DEPLOY !== "on") {
+    throw new StepRefusal("invalid_state", "custom domains are disabled");
+  }
+  const b = bindings(ctx);
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (row.state !== "active") throw unavailable();
+  if (isolatedVars(data.tenant.vars)) throw unavailable();
+  const target = deployEnv(ctx.env.OA_ENV);
+  const defaultAppHost = `${row.slug}.${HOSTED_DOMAINS[target].app}`;
+  if (!isCustomAppHost(customHost, target)) {
+    throw new StepRefusal("invalid_state", "invalid customHost");
+  }
+  const db = ctx.env.PLATFORM_DB;
+  const pendingCustomHosts = await listPendingCustomHosts(
+    db,
+    id,
+    defaultAppHost,
+    row.content_host,
+    siteHostsOf(data.tenant.vars),
+  );
+  if (
+    (row.app_host !== defaultAppHost && row.app_host !== customHost) ||
+    pendingCustomHosts.some((h) => h !== customHost)
+  ) {
+    throw new StepRefusal(
+      "invalid_state",
+      "unbind the current custom domain before attaching a new one",
+    );
+  }
+  await assertCustomHostAvailable(db, b.HOSTS, id, customHost);
+  await verifyCustomDomainOwnership(ctx, target, id, customHost);
+  const ts = await ensureTurnstileDomain(
+    { db, io: ctx.io, cf: () => cfFor(ctx) },
+    target,
+    customHost,
+    "add",
+  );
+  return { hostname: customHost, turnstileSitekey: ts.sitekey };
+}
+
+/**
+ * D1 commit step for custom domain bind/unbind:
+ * - On bind: inserts `customHost` into `hosts` and flips `shared_workspaces.sealed`
+ *   + `installs.app_host` atomically under the exact pre-change `(app_host, sealed)` guard.
+ * - On unbind: flips `shared_workspaces.sealed` + `installs.app_host` back to
+ *   `defaultAppHost` while KEEPING the custom host row in `hosts` as the durable
+ *   reservation & pending-cleanup ledger until KV + Turnstile + CF Custom Hostname
+ *   are all verified gone. On a fresh recovery unbind after retry exhaustion, sees
+ *   pending rows in `hosts` and skips the already-committed D1 flip cleanly.
  */
 export async function commitCustomDomainDb(
   ctx: OpsCtx,
   id: string,
   customHost: string | null,
-  expectedPreviousHost?: string,
 ): Promise<CustomDomainCommit> {
   if (ctx.env.CUSTOM_DOMAINS_DEPLOY !== "on") {
     throw new StepRefusal("invalid_state", "custom domains are disabled");
@@ -645,12 +767,20 @@ export async function commitCustomDomainDb(
   const nextAppHost = customHost ?? defaultAppHost;
   const previousAppHost = row.app_host;
   const db = ctx.env.PLATFORM_DB;
+  const pendingCustomHosts = await listPendingCustomHosts(
+    db,
+    id,
+    defaultAppHost,
+    row.content_host,
+    siteHostsOf(data.tenant.vars),
+  );
 
-  // Refuse direct replacement of one custom domain with another without unbind.
+  // Refuse direct replacement of one custom domain with another (or binding
+  // while a prior unbind's custom host is still pending cleanup in `hosts`).
   if (
     customHost !== null &&
-    previousAppHost !== defaultAppHost &&
-    previousAppHost !== nextAppHost
+    ((previousAppHost !== defaultAppHost && previousAppHost !== nextAppHost) ||
+      pendingCustomHosts.some((h) => h !== nextAppHost))
   ) {
     throw new StepRefusal(
       "invalid_state",
@@ -660,47 +790,38 @@ export async function commitCustomDomainDb(
 
   // Anti-hijack checks across HOSTS KV, hosts table, and installs table.
   if (customHost !== null) {
-    const priorKv = await b.HOSTS.get(customHost);
-    if (priorKv !== null && parseHostsValue(priorKv)?.installId !== id) {
-      throw new StepRefusal(
-        "slug_taken",
-        "customHost is owned by another install",
-      );
-    }
-    const hostOwner = await db
-      .prepare("SELECT install_id FROM hosts WHERE host=?")
-      .bind(customHost)
-      .first<{ install_id: string }>();
-    if (hostOwner && hostOwner.install_id !== id) {
-      throw new StepRefusal(
-        "slug_taken",
-        "customHost is owned by another install",
-      );
-    }
-    const installOwner = await db
-      .prepare("SELECT id FROM installs WHERE app_host=?")
-      .bind(customHost)
-      .first<{ id: string }>();
-    if (installOwner && installOwner.id !== id) {
-      throw new StepRefusal(
-        "slug_taken",
-        "customHost is owned by another install",
-      );
-    }
+    await assertCustomHostAvailable(db, b.HOSTS, id, customHost);
   }
 
-  // Authoritative server-side verification before any D1 mutation on bind.
-  if (nextAppHost !== defaultAppHost) {
-    await verifyCustomDomainOwnership(ctx, target, id, nextAppHost);
+  // Unbind when installs.app_host is already defaultAppHost:
+  // - If pending rows remain in `hosts`, this is a fresh recovery unbind (or replay)
+  //   that must continue to cut/publish/cleanup those durable pending hosts.
+  // - If no pending rows remain, return a clean no-op already-default result.
+  if (customHost === null && previousAppHost === defaultAppHost) {
+    if (pendingCustomHosts.length === 0) {
+      return {
+        appHost: defaultAppHost,
+        previousAppHost: defaultAppHost,
+        defaultAppHost,
+        pendingCustomHosts: [],
+        alreadyDefault: true,
+      };
+    }
+    return {
+      appHost: defaultAppHost,
+      previousAppHost: pendingCustomHosts[0] as string,
+      defaultAppHost,
+      pendingCustomHosts,
+    };
   }
 
-  // D1 already committed on an earlier attempt before this step checkpointed:
-  // preserve the durable previousAppHost so later cut/publish/cleanup steps run.
+  // Bind replay after D1 already committed before this step checkpointed.
   if (previousAppHost === nextAppHost) {
     return {
       appHost: nextAppHost,
-      previousAppHost: expectedPreviousHost ?? previousAppHost,
+      previousAppHost,
       defaultAppHost,
+      pendingCustomHosts,
     };
   }
 
@@ -743,11 +864,15 @@ export async function commitCustomDomainDb(
     );
   }
   if (previousAppHost !== defaultAppHost && previousAppHost !== nextAppHost) {
+    // On unbind, ensure previousAppHost remains reserved in `hosts` as the
+    // durable pending-cleanup record until KV + Turnstile + CF Custom Hostname
+    // cleanup are all verified complete.
     stmts.push(
       db
         .prepare(
-          `DELETE FROM hosts
-           WHERE host=?1 AND install_id=?2
+          `INSERT INTO hosts(host,install_id)
+           SELECT ?1,?2
+           WHERE NOT EXISTS (SELECT 1 FROM hosts WHERE host=?1 AND install_id=?2)
              AND ${precondSql}`,
         )
         .bind(previousAppHost, id, previousAppHost, row.sealed),
@@ -783,10 +908,22 @@ export async function commitCustomDomainDb(
   if (swResult?.meta.changes !== 1 || installResult?.meta.changes !== 1) {
     throw new StepRefusal("invalid_state", "concurrent workspace mutation");
   }
-  return { appHost: nextAppHost, previousAppHost, defaultAppHost };
+  const allPending = [
+    ...new Set([
+      ...pendingCustomHosts,
+      ...(previousAppHost !== defaultAppHost ? [previousAppHost] : []),
+      ...(nextAppHost !== defaultAppHost ? [nextAppHost] : []),
+    ]),
+  ];
+  return {
+    appHost: nextAppHost,
+    previousAppHost,
+    defaultAppHost,
+    pendingCustomHosts: allPending,
+  };
 }
 
-/** Step 2: invalidate active sessions before publishing new routes. */
+/** Step 2/3: invalidate active sessions before publishing new routes. */
 export async function cutCustomDomainSessions(
   ctx: OpsCtx,
   id: string,
@@ -795,7 +932,7 @@ export async function cutCustomDomainSessions(
   return { cut: true };
 }
 
-/** Step 3: republish BROKER_REGISTRY, DIRECTORY_REGISTRY, and HOSTS KV. */
+/** Republish BROKER_REGISTRY, DIRECTORY_REGISTRY, and wanted HOSTS KV entries. */
 export async function publishCustomDomain(
   ctx: OpsCtx,
   id: string,
@@ -808,60 +945,102 @@ export async function publishCustomDomain(
       : row.suspended_at !== null
         ? "paused"
         : "serving";
-  await publish(ctx, data, mode, true, row.slug);
+  await publish(ctx, data, mode, true, row.slug, {
+    preservePendingHosts: true,
+  });
   return { published: true };
 }
 
-/** Step 4: delete stale custom host KV entry on unbind and verify readback. */
+/**
+ * Unbind Step 4: reads durable pending custom hosts from D1 `hosts` (never
+ * relying solely on in-memory step state), verifies HOSTS KV deletion,
+ * serialized Turnstile removal, and CF Custom Hostname deletion, and ONLY
+ * releases each D1 `hosts` reservation after all three are verified gone.
+ */
 export async function cleanupStaleCustomDomainHost(
   ctx: OpsCtx,
   id: string,
-  previousAppHost: string,
-  appHost: string,
-  defaultAppHost: string,
-): Promise<{ deleted: boolean }> {
-  if (previousAppHost === appHost || previousAppHost === defaultAppHost) {
-    return { deleted: false };
-  }
+): Promise<{ deleted: boolean; cleanedHosts: string[] }> {
   const b = bindings(ctx);
-  const oldKv = await b.HOSTS.get(previousAppHost);
-  if (oldKv !== null && parseHostsValue(oldKv)?.installId === id) {
-    await b.HOSTS.delete(previousAppHost);
+  const db = ctx.env.PLATFORM_DB;
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (row.state !== "active") throw unavailable();
+  const target = deployEnv(ctx.env.OA_ENV);
+  const defaultAppHost = `${row.slug}.${HOSTED_DOMAINS[target].app}`;
+  const pendingCustomHosts = (
+    await listPendingCustomHosts(
+      db,
+      id,
+      defaultAppHost,
+      row.content_host,
+      siteHostsOf(data.tenant.vars),
+    )
+  ).filter((h) => h !== row.app_host);
+  if (pendingCustomHosts.length === 0) {
+    return { deleted: false, cleanedHosts: [] };
   }
-  const after = await b.HOSTS.get(previousAppHost);
-  if (after !== null && parseHostsValue(after)?.installId === id) {
-    throw new Error("stale custom domain host still present in HOSTS KV");
+  const cleanedHosts: string[] = [];
+  for (const oldHost of pendingCustomHosts) {
+    const oldKv = await b.HOSTS.get(oldHost);
+    if (oldKv !== null) {
+      const parsed = parseHostsValue(oldKv);
+      if (parsed && parsed.installId !== id) {
+        throw new StepRefusal(
+          "slug_taken",
+          "stale custom domain host in HOSTS KV belongs to another install",
+        );
+      }
+      await b.HOSTS.delete(oldHost);
+    }
+    if ((await b.HOSTS.get(oldHost)) !== null) {
+      throw new Error("stale custom domain host still present in HOSTS KV");
+    }
+    if (isCustomAppHost(oldHost, target)) {
+      await cleanupCustomDomainExternal(ctx, target, oldHost);
+    }
+    await db
+      .prepare(
+        `DELETE FROM hosts
+         WHERE host = ?1 AND install_id = ?2
+           AND NOT EXISTS (
+             SELECT 1 FROM installs WHERE id = ?2 AND app_host = ?1
+           )`,
+      )
+      .bind(oldHost, id)
+      .run();
+    cleanedHosts.push(oldHost);
   }
-  return { deleted: true };
+  return { deleted: true, cleanedHosts };
 }
 
 /**
  * Atomically flips a shared workspace's APP_HOST between its default
  * `<slug>.<app>` host and a verified custom subdomain (cloud #1090).
- * Always executes in strict order: guarded D1 flip -> cutSessions -> publish ->
- * stale custom host KV deletion & readback verification.
  */
 export async function setSharedCustomDomain(
   ctx: OpsCtx,
   id: string,
   customHost: string | null,
-  opts?: { previousAppHost?: string },
 ): Promise<{ appHost: string; previousAppHost: string }> {
-  const committed = await commitCustomDomainDb(
-    ctx,
-    id,
-    customHost,
-    opts?.previousAppHost,
-  );
+  if (customHost !== null) {
+    await setupCustomDomainProvider(ctx, id, customHost);
+  }
+  const committed = await commitCustomDomainDb(ctx, id, customHost);
+  if (
+    customHost === null &&
+    committed.alreadyDefault &&
+    committed.pendingCustomHosts.length === 0
+  ) {
+    return {
+      appHost: committed.appHost,
+      previousAppHost: committed.previousAppHost,
+    };
+  }
   await cutCustomDomainSessions(ctx, id);
   await publishCustomDomain(ctx, id);
-  await cleanupStaleCustomDomainHost(
-    ctx,
-    id,
-    committed.previousAppHost,
-    committed.appHost,
-    committed.defaultAppHost,
-  );
+  if (customHost === null) {
+    await cleanupStaleCustomDomainHost(ctx, id);
+  }
   return {
     appHost: committed.appHost,
     previousAppHost: committed.previousAppHost,
@@ -1052,8 +1231,22 @@ export async function purgeShared(
     .prepare("SELECT host FROM hosts WHERE install_id=?")
     .bind(id)
     .all<{ host: string }>();
+  const pendingCustomHosts = await listPendingCustomHosts(
+    db,
+    id,
+    defaultAppHost,
+    row.content_host,
+    siteHostsOf(data.tenant.vars),
+  );
+  const customHostsToClean = [
+    ...new Set([
+      ...(row.app_host !== defaultAppHost ? [row.app_host] : []),
+      ...pendingCustomHosts,
+    ]),
+  ].filter((h) => isCustomAppHost(h, target));
   const purgeHosts = new Set([
     ...owned.results.map((r) => r.host),
+    ...customHostsToClean,
     row.app_host,
     row.content_host,
     defaultAppHost,
@@ -1061,12 +1254,15 @@ export async function purgeShared(
   for (const host of purgeHosts) {
     if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
       await b.HOSTS.delete(host);
+    if (
+      customHostsToClean.includes(host) &&
+      (await b.HOSTS.get(host)) !== null
+    ) {
+      throw new Error("stale custom domain host still present in HOSTS KV");
+    }
   }
-  if (
-    row.app_host !== defaultAppHost &&
-    isCustomAppHost(row.app_host, target)
-  ) {
-    await cleanupCustomDomainExternal(ctx, target, row.app_host);
+  for (const customHost of customHostsToClean) {
+    await cleanupCustomDomainExternal(ctx, target, customHost);
   }
   if (
     (current.d1_id || current.rl_ns > 0) &&
@@ -1130,27 +1326,25 @@ export async function purgeRetainedShared(ctx: OpsCtx, id: string) {
   return true;
 }
 
-// Durable external cleanup on workspace purge when a custom subdomain is
-// still bound: remove from Turnstile widget domains and delete the CF Custom
-// Hostname. Propagates Cloudflare API errors (non-404) so the purge workflow
-// retries while keeping installs.app_host and hosts reserved until cleanup lands.
+// Durable external cleanup on unbind or workspace purge: remove from the
+// serialized Turnstile widget domains (with readback verification) and delete
+// the CF Custom Hostname (handling 404 as already gone, verifying empty list
+// readback). Propagates Cloudflare API errors (non-404) so the workflow retries
+// while keeping D1 reservations intact until cleanup lands.
 async function cleanupCustomDomainExternal(
   ctx: OpsCtx,
   env: "staging" | "prod",
   customHost: string,
 ): Promise<void> {
+  // 1. Remove from oa-<p>-turnstile widget domains under the D1 widget lock.
+  await ensureTurnstileDomain(
+    { db: ctx.env.PLATFORM_DB, io: ctx.io, cf: () => cfFor(ctx) },
+    env,
+    customHost,
+    "remove",
+  );
+  // 2. Delete CF Custom Hostname on the env's app zone and verify readback.
   const cf = await cfFor(ctx);
-  // 1. Remove from oa-<p>-turnstile widget domains if present.
-  const widgetName = platformNames(env).turnstile;
-  const widgets = await cf.turnstileList();
-  const widget = widgets.find((w) => w.name === widgetName && w.sitekey);
-  if (widget && widget.domains.includes(customHost)) {
-    await cf.turnstileUpdateDomains(
-      widget,
-      widget.domains.filter((d) => d !== customHost),
-    );
-  }
-  // 2. Delete CF Custom Hostname on the env's app zone if present.
   const appZone = HOSTED_DOMAINS[env].app;
   const zoneId = await cf.zoneIdByName(appZone);
   if (!zoneId) {
@@ -1161,5 +1355,11 @@ async function cleanupCustomDomainExternal(
   );
   for (const h of hits) {
     await cf.deleteCustomHostname(zoneId, h.id);
+  }
+  const remaining = (
+    await cf.listCustomHostnamesByName(zoneId, customHost)
+  ).filter((h) => h.hostname.toLowerCase() === customHost);
+  if (remaining.length > 0) {
+    throw new Error("CF Custom Hostname still present after delete");
   }
 }

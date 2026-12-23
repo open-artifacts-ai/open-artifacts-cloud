@@ -138,6 +138,7 @@ import {
   purgeRetainedShared,
   purgeShared,
   setSharedMode,
+  setupCustomDomainProvider,
 } from "./shared.js";
 import {
   argsOf,
@@ -901,21 +902,62 @@ async function operate(
       }
       if (job.customDomain) {
         const cd = job.customDomain;
+        if (cd.customHost !== null) {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_provider_setup",
+            LEASED_STEP,
+            () =>
+              setupCustomDomainProvider(
+                ctx,
+                job.installId,
+                cd.customHost as string,
+              ),
+            "update_vars",
+          );
+        }
         const committed = await jobStep(
           ctx,
           step,
           jobId,
           "custom_domain_db",
           LEASED_STEP,
-          () =>
-            commitCustomDomainDb(
-              ctx,
-              job.installId,
-              cd.customHost,
-              job.appHost ?? undefined,
-            ),
+          () => commitCustomDomainDb(ctx, job.installId, cd.customHost),
           "update_vars",
         );
+        if (
+          cd.customHost === null &&
+          committed.alreadyDefault &&
+          committed.pendingCustomHosts.length === 0
+        ) {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_cleanup_stale",
+            LEASED_STEP,
+            async () => {
+              await transient(
+                auditStatement(
+                  ctx,
+                  job.installId,
+                  "custom_domain.unbind",
+                  {
+                    appHost: committed.appHost,
+                    previousAppHost: committed.previousAppHost,
+                    noop: true,
+                  },
+                  jobId,
+                ).run(),
+              );
+              return { deleted: false, cleanedHosts: [] };
+            },
+            "update_vars",
+          );
+          break;
+        }
         await jobStep(
           ctx,
           step,
@@ -934,38 +976,60 @@ async function operate(
           () => publishCustomDomain(ctx, job.installId),
           "update_vars",
         );
-        await jobStep(
-          ctx,
-          step,
-          jobId,
-          "custom_domain_cleanup_stale",
-          LEASED_STEP,
-          async () => {
-            const cleanup = await cleanupStaleCustomDomainHost(
-              ctx,
-              job.installId,
-              committed.previousAppHost,
-              committed.appHost,
-              committed.defaultAppHost,
-            );
-            await transient(
-              auditStatement(
+        if (cd.customHost === null) {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_cleanup_stale",
+            LEASED_STEP,
+            async () => {
+              const cleanup = await cleanupStaleCustomDomainHost(
                 ctx,
                 job.installId,
-                cd.customHost === null
-                  ? "custom_domain.unbind"
-                  : "custom_domain.set",
-                {
-                  appHost: committed.appHost,
-                  previousAppHost: committed.previousAppHost,
-                },
-                jobId,
-              ).run(),
-            );
-            return cleanup;
-          },
-          "update_vars",
-        );
+              );
+              await transient(
+                auditStatement(
+                  ctx,
+                  job.installId,
+                  "custom_domain.unbind",
+                  {
+                    appHost: committed.appHost,
+                    previousAppHost: committed.previousAppHost,
+                    cleanedHosts: cleanup.cleanedHosts.join(","),
+                  },
+                  jobId,
+                ).run(),
+              );
+              return cleanup;
+            },
+            "update_vars",
+          );
+        } else {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_audit",
+            LEASED_STEP,
+            async () => {
+              await transient(
+                auditStatement(
+                  ctx,
+                  job.installId,
+                  "custom_domain.set",
+                  {
+                    appHost: committed.appHost,
+                    previousAppHost: committed.previousAppHost,
+                  },
+                  jobId,
+                ).run(),
+              );
+              return { audited: true };
+            },
+            "update_vars",
+          );
+        }
         break;
       }
       if (job.login)
@@ -1449,10 +1513,18 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid custom domain change");
     const defaultAppHost = `${row.slug}.${HOSTED_DOMAINS[env].app}`;
+    const pendingRows = await transient(
+      ctx.env.PLATFORM_DB.prepare(
+        "SELECT host FROM hosts WHERE install_id = ?1 AND host != ?2 AND host != ?3",
+      )
+        .bind(job.install_id, defaultAppHost, row.content_host)
+        .all<{ host: string }>(),
+    );
+    const pendingCustomHosts = pendingRows.results.map((r) => r.host);
     if (
       args.customHost !== null &&
-      row.app_host !== defaultAppHost &&
-      row.app_host !== args.customHost
+      ((row.app_host !== defaultAppHost && row.app_host !== args.customHost) ||
+        pendingCustomHosts.some((h) => h !== args.customHost))
     )
       throw refused(
         "unbind the current custom domain before attaching a new one",
