@@ -46,6 +46,7 @@ export interface BackfillRow {
   has_payment_method: number | null;
   sub_has_payment_method: number | null;
   customer_has_payment_method: number | null;
+  last_customer_event_created: number | null;
   pricing_legacy: number | null;
   transition_ends_at: number | null;
 }
@@ -120,10 +121,10 @@ export function assertCompleteCatalogPrices(prices: SnapshotPriceIds): void {
 }
 
 const SELECT_SUBS_SQL =
-  "SELECT install_id, stripe_subscription_id, tier, status, solo_checked_out, version, has_payment_method, sub_has_payment_method, customer_has_payment_method, pricing_legacy, transition_ends_at FROM tiers WHERE stripe_subscription_id IS NOT NULL ORDER BY install_id";
+  "SELECT install_id, stripe_subscription_id, tier, status, solo_checked_out, version, has_payment_method, sub_has_payment_method, customer_has_payment_method, last_customer_event_created, pricing_legacy, transition_ends_at FROM tiers WHERE stripe_subscription_id IS NOT NULL ORDER BY install_id";
 
 const UPDATE_SNAPSHOT_SQL =
-  "UPDATE tiers SET price_id = ?1, unit_amount_cents = ?2, currency = ?3, price_interval = ?4, interval_count = ?5, price_quantity = ?6, pricing_basis = ?7, price_source_subscription_id = ?8, price_observed_at = ?9, offer_revision = coalesce(?10, offer_revision), pricing_legacy = CASE WHEN ?11 IS NULL THEN pricing_legacy ELSE ?11 END, transition_ends_at = CASE WHEN ?11 IS NULL THEN transition_ends_at WHEN ?11 = 1 THEN coalesce(transition_ends_at, ?12) ELSE NULL END, sub_has_payment_method = ?13, customer_has_payment_method = coalesce(?14, customer_has_payment_method), has_payment_method = CASE WHEN ?13 = 1 OR coalesce(?14, customer_has_payment_method, 0) = 1 THEN 1 ELSE 0 END, current_period_end = ?15 WHERE install_id = ?16 AND version = ?17 AND stripe_subscription_id = ?18 AND coalesce(has_payment_method, 0) = ?19 AND coalesce(sub_has_payment_method, 0) = ?20 AND coalesce(customer_has_payment_method, 0) = ?21 AND coalesce(pricing_legacy, -1) = ?22 AND transition_ends_at IS ?23 RETURNING install_id";
+  "UPDATE tiers SET price_id = ?1, unit_amount_cents = ?2, currency = ?3, price_interval = ?4, interval_count = ?5, price_quantity = ?6, pricing_basis = ?7, price_source_subscription_id = ?8, price_observed_at = ?9, offer_revision = coalesce(?10, offer_revision), pricing_legacy = CASE WHEN ?11 IS NULL THEN pricing_legacy ELSE ?11 END, transition_ends_at = CASE WHEN ?11 IS NULL THEN transition_ends_at WHEN ?11 = 1 THEN coalesce(transition_ends_at, ?12) ELSE NULL END, sub_has_payment_method = ?13, customer_has_payment_method = coalesce(?14, customer_has_payment_method), has_payment_method = CASE WHEN ?13 = 1 OR coalesce(?14, customer_has_payment_method, 0) = 1 THEN 1 ELSE 0 END, last_customer_event_created = CASE WHEN ?14 IS NOT NULL THEN max(coalesce(last_customer_event_created, 0), ?15) ELSE last_customer_event_created END, current_period_end = ?16 WHERE install_id = ?17 AND version = ?18 AND stripe_subscription_id = ?19 AND coalesce(has_payment_method, 0) = ?20 AND coalesce(sub_has_payment_method, 0) = ?21 AND coalesce(customer_has_payment_method, 0) = ?22 AND coalesce(last_customer_event_created, 0) = ?23 AND coalesce(pricing_legacy, -1) = ?24 AND transition_ends_at IS ?25 RETURNING install_id";
 
 export function assertStripeKeyForEnv(env: BackfillEnv, key: string): void {
   if (env === "prod") {
@@ -253,6 +254,7 @@ export async function backfillSubscriptionPricing(
       snap.transitionEndsAt,
       subPm,
       custPm,
+      Math.floor(snap.observedAt / 1000),
       snap.currentPeriodEnd,
       row.install_id,
       row.version,
@@ -260,6 +262,7 @@ export async function backfillSubscriptionPricing(
       row.has_payment_method ?? 0,
       row.sub_has_payment_method ?? 0,
       row.customer_has_payment_method ?? 0,
+      row.last_customer_event_created ?? 0,
       row.pricing_legacy ?? -1,
       row.transition_ends_at,
     ]);
@@ -283,10 +286,10 @@ if (
   process.argv[1] &&
   realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
 ) {
-  const fail = (msg: string, code = 1): never => {
+  function fail(msg: string, code = 1): never {
     console.error(`backfill-subscription-pricing: ${msg}`);
     process.exit(code);
-  };
+  }
   const args = process.argv.slice(2);
   const envArg = args[0];
   const rest = args.slice(1);
@@ -296,12 +299,13 @@ if (
     fail("usage: backfill-subscription-pricing.ts staging|prod [--apply]", 2);
   const apply = rest.includes("--apply");
   const e = process.env;
-  if (!e.CLOUDFLARE_API_TOKEN) fail("CLOUDFLARE_API_TOKEN is required", 2);
-  if (!/^[0-9a-f]{32}$/.test(e.CLOUDFLARE_ACCOUNT_ID ?? ""))
+  const token = e.CLOUDFLARE_API_TOKEN;
+  if (!token) fail("CLOUDFLARE_API_TOKEN is required", 2);
+  const accountId = e.CLOUDFLARE_ACCOUNT_ID ?? "";
+  if (!/^[0-9a-f]{32}$/.test(accountId))
     fail("CLOUDFLARE_ACCOUNT_ID must be 32 hex", 2);
-  if (
-    !/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(e.BILLING_DB_ID ?? "")
-  )
+  const databaseId = e.BILLING_DB_ID ?? "";
+  if (!/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(databaseId))
     fail("BILLING_DB_ID must be a uuid", 2);
   const perMemberRaw = Number(e.PER_MEMBER_FROM);
   const perMemberFromMs =
@@ -312,9 +316,9 @@ if (
     await backfillSubscriptionPricing({
       env: envArg,
       db: d1({
-        token: e.CLOUDFLARE_API_TOKEN,
-        accountId: e.CLOUDFLARE_ACCOUNT_ID as string,
-        databaseId: e.BILLING_DB_ID as string,
+        token,
+        accountId,
+        databaseId,
       }),
       stripeKey: e.STRIPE_SECRET_KEY ?? "",
       prices: {

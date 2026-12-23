@@ -666,4 +666,119 @@ describe("backfillSubscriptionPricing", () => {
       .get() as { pricing_legacy: number };
     expect(row.pricing_legacy).toBe(1);
   });
+
+  it("writes last_customer_event_created from authoritative ?expand[]=customer read and guards it in CAS WHERE", async () => {
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('i44444444444', 'solo', 'active', 'cus_ts1', 'sub_ts1', 1, 0)",
+      )
+      .run();
+    const observedMs = 1_800_000_050_500;
+    const expectedSec = Math.floor(observedMs / 1000);
+    const f = (async () =>
+      Response.json({
+        id: "sub_ts1",
+        status: "active",
+        livemode: false,
+        created: expectedSec - 100,
+        current_period_end: expectedSec + 86_400,
+        default_payment_method: null,
+        customer: {
+          id: "cus_ts1",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_cust_ts1" },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      })) as unknown as typeof fetch;
+
+    const first = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: f,
+      now: () => observedMs,
+    });
+    expect(first).toMatchObject({ updated: 1, conflicts: 0 });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT sub_has_payment_method, customer_has_payment_method, has_payment_method, last_customer_event_created FROM tiers WHERE install_id = 'i44444444444'",
+        )
+        .get(),
+    ).toEqual({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+      last_customer_event_created: expectedSec,
+    });
+
+    // If a concurrent customer.updated advances last_customer_event_created between SELECT and UPDATE, CAS detects a conflict.
+    const racingFetch = (async () => {
+      sqlite
+        .prepare(
+          "UPDATE tiers SET last_customer_event_created = ?1 WHERE install_id = 'i44444444444'",
+        )
+        .run(expectedSec + 10);
+      return Response.json({
+        id: "sub_ts1",
+        status: "active",
+        livemode: false,
+        created: expectedSec - 100,
+        current_period_end: expectedSec + 86_400,
+        default_payment_method: null,
+        customer: {
+          id: "cus_ts1",
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_cust_ts1" },
+          default_source: null,
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const second = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: true,
+      fetch: racingFetch,
+      now: () => observedMs + 1000,
+    });
+    expect(second).toMatchObject({
+      updated: 0,
+      conflicts: 1,
+      conflictInstallIds: ["i44444444444"],
+    });
+  });
 });

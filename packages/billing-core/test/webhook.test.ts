@@ -4512,6 +4512,67 @@ describe("subscription pricing snapshots & grandfathered Solo (#1089)", () => {
       customer_has_payment_method: 0,
       has_payment_method: 0,
     });
+
+    // 8. Same-second tie resolution: addition (0 -> 1) wins at exact T + 35,
+    //    while a same-second tie removal (1 -> 0) at T + 35 is rejected; only
+    //    a strictly newer removal at T + 36 applies!
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: "pm_tie_add" },
+          default_source: null,
+        },
+        { created: T + 35 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+      last_customer_event_created: T + 35,
+    });
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        { created: T + 35 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 1,
+      has_payment_method: 1,
+      last_customer_event_created: T + 35,
+    });
+    await deliver(
+      event(
+        "customer.updated",
+        {
+          id: CUS_A,
+          object: "customer",
+          invoice_settings: { default_payment_method: null },
+          default_source: null,
+        },
+        { created: T + 36 },
+      ),
+      { env: PRICE_ENV },
+    );
+    expect(await row(A)).toMatchObject({
+      sub_has_payment_method: 0,
+      customer_has_payment_method: 0,
+      has_payment_method: 0,
+      last_customer_event_created: T + 36,
+    });
   });
 
   it("preserves existing pricing_legacy and transition_ends_at when webhook arrives with empty or unmapped prices", async () => {

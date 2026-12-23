@@ -3,8 +3,6 @@
 // Every link points at the install's own app host and carries no token or
 // secret; the owner signs in on the install's own sign-in page.
 
-import { SOLO_MONTHLY_USD, SOLO_YEARLY_USD } from "@oa/billing-core";
-
 export interface Welcome {
   from: string;
   to: string;
@@ -87,8 +85,8 @@ export function welcomeEmail(o: {
       : !o.billing
         ? "You're in the private beta: free, no card needed. We'll email you before paid plans start."
         : end
-          ? `You're on Solo: free until ${end}, then $${SOLO_YEARLY_USD} a year or $${SOLO_MONTHLY_USD} a month. No card on file; we'll remind you a week before.`
-          : `You're on Solo: free for 30 days, then $${SOLO_YEARLY_USD} a year or $${SOLO_MONTHLY_USD} a month. No card on file; we'll remind you a week before.`,
+          ? `You're on Solo: free until ${end}, then $50 a year or $5 a month. No card on file; we'll remind you a week before.`
+          : "You're on Solo: free for 30 days, then $50 a year or $5 a month. No card on file; we'll remind you a week before.",
     why: selfServe
       ? `You got this because you signed up and created ${host}.`
       : "You got this because you signed up for Open Artifacts.",

@@ -784,6 +784,124 @@ describe("POST /portal uncommitted trial guard & customer.updated end-to-end", (
     expect(ending.status).toBe(200);
     expect(await ending.json()).toEqual({ installs: [], next: null });
   });
+
+  it("ignores delayed pre-backfill (T-60) and same-second tie (T) customer.updated removals, keeping 409 subscription_exists, while applying strictly newer (T+1) removal", async () => {
+    const trialEnd = NOW + 3 * 86_400_000;
+    const T = Math.floor(NOW / 1000);
+    // Row state as written by authoritative backfill read at T:
+    // customer_has_payment_method=1, sub_has_payment_method=0, has_payment_method=1, last_customer_event_created=T.
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, billing_interval, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, last_customer_event_created, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_backfill1', 'sub_backfill1', ?2, 'month', NULL, 1, 0, 1, ?3, 2, 0)",
+      )
+      .bind(A, trialEnd, T)
+      .run();
+
+    const postCustomerUpdated = async (
+      id: string,
+      created: number,
+      pm: string | null,
+    ) => {
+      const payload = JSON.stringify({
+        id,
+        object: "event",
+        type: "customer.updated",
+        livemode: false,
+        created,
+        data: {
+          object: {
+            id: "cus_backfill1",
+            object: "customer",
+            invoice_settings: { default_payment_method: pm },
+            default_source: null,
+          },
+        },
+      });
+      const sig = await signStripePayload(payload, WHSEC, T);
+      const res = await billing.fetch(
+        new Request(
+          "https://billing.open-artifacts-staging.app/stripe/webhook",
+          {
+            method: "POST",
+            headers: {
+              "cf-connecting-ip": "1.2.3.4",
+              "content-type": "application/json",
+              "stripe-signature": sig,
+            },
+            body: payload,
+          },
+        ) as Parameters<typeof billing.fetch>[0],
+        baseEnv(),
+      );
+      expect(res.status).toBe(200);
+    };
+
+    // 1. Delayed pre-backfill removal (T - 60) -> ignored!
+    await postCustomerUpdated("evt_rm_pre", T - 60, null);
+    // 2. Same-second tie removal (T) -> ignored!
+    await postCustomerUpdated("evt_rm_tie", T, null);
+
+    // has_payment_method remains 1; duplicate same-interval Solo Checkout still returns 409 with 0 Stripe calls.
+    const calls = mockStripe();
+    const dup = await signedPost("/checkout", {
+      plan: "solo",
+      interval: "month",
+    });
+    expect([dup.status, await dup.json()]).toEqual([
+      409,
+      { error: "subscription_exists" },
+    ]);
+    expect(calls).toEqual([]);
+
+    // 3. Strictly newer removal (T + 1) -> DOES apply!
+    await postCustomerUpdated("evt_rm_new", T + 1, null);
+    const tierAfter = await getTier();
+    expect(tierAfter.hasPaymentMethod).toBe(false);
+    expect(tierAfter.subscriptionPrice).toBeNull();
+  });
+
+  it("keeps surfacing verified subscriptionPrice for paid legacy Solo past its trial even after customer PM removal, while suppressing it for uncommitted no-card trials", async () => {
+    const pastTrialEnd = NOW - 10 * 86_400_000;
+    const futureTrialEnd = NOW + 5 * 86_400_000;
+    const transitionEnd = NOW + 365 * 86_400_000;
+    const periodEnd = NOW + 20 * 86_400_000;
+
+    // Install A: active paid legacy $1/mo Solo past its trial, solo_checked_out = NULL, has_payment_method = 0 after true customer.updated removal.
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, billing_interval, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, price_id, unit_amount_cents, currency, price_interval, interval_count, price_quantity, pricing_basis, price_source_subscription_id, price_observed_at, offer_revision, pricing_legacy, transition_ends_at, current_period_end, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_paidleg', 'sub_paidleg', ?2, 'month', NULL, 0, 0, 0, 'price_soloMonthlyLeg', 100, 'usd', 'month', 1, 1, 'flat', 'sub_paidleg', ?3, 'offer-v1-legacy', 1, ?4, ?5, 2, 0)",
+      )
+      .bind(A, pastTrialEnd, NOW - 1000, transitionEnd, periodEnd)
+      .run();
+
+    const paidView = await getTier(A);
+    expect(paidView.hasPaymentMethod).toBe(false);
+    expect(paidView.subscriptionPrice).toEqual({
+      amountCents: 100,
+      currency: "usd",
+      interval: "month",
+      intervalCount: 1,
+      basis: "flat",
+      quantity: 1,
+      legacy: true,
+      transitionEndsAt: transitionEnd,
+      currentPeriodEnd: periodEnd,
+      nextPrice: null,
+      observedAt: NOW - 1000,
+    });
+
+    // Install B: active uncommitted no-card Solo trial WITH future solo_trial_ends_at -> STILL returns subscriptionPrice: null!
+    await db
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, solo_trial_ends_at, billing_interval, solo_checked_out, has_payment_method, sub_has_payment_method, customer_has_payment_method, price_id, unit_amount_cents, currency, price_interval, interval_count, price_quantity, pricing_basis, price_source_subscription_id, price_observed_at, offer_revision, pricing_legacy, transition_ends_at, current_period_end, version, updated_at) VALUES (?1, 'solo', 'active', 'cus_trialuncom', 'sub_trialuncom', ?2, 'month', NULL, 0, 0, 0, 'price_soloMonthlyLeg', 100, 'usd', 'month', 1, 1, 'flat', 'sub_trialuncom', ?3, 'offer-v1-legacy', 1, ?4, ?5, 1, 0)",
+      )
+      .bind(B, futureTrialEnd, NOW - 1000, transitionEnd, periodEnd)
+      .run();
+
+    const trialView = await getTier(B);
+    expect(trialView.hasPaymentMethod).toBe(false);
+    expect(trialView.subscriptionPrice).toBeNull();
+  });
 });
 
 describe("POST /ai/topup-checkout bound quotes & line-item verification", () => {

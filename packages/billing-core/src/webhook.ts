@@ -1282,7 +1282,7 @@ async function overagePayment(
 }
 
 const CUSTOMER_PM_UPDATE_SQL =
-  "UPDATE tiers SET customer_has_payment_method = ?1, has_payment_method = CASE WHEN coalesce(sub_has_payment_method, 0) = 1 OR ?1 = 1 THEN 1 ELSE 0 END, last_customer_event_created = ?2, version = version + 1, updated_at = ?3 WHERE stripe_customer_id = ?4 AND changes() = 1 AND ?2 >= coalesce(last_customer_event_created, 0) RETURNING install_id";
+  "UPDATE tiers SET customer_has_payment_method = ?1, has_payment_method = CASE WHEN coalesce(sub_has_payment_method, 0) = 1 OR ?1 = 1 THEN 1 ELSE 0 END, last_customer_event_created = ?2, version = version + 1, updated_at = ?3 WHERE stripe_customer_id = ?4 AND changes() = 1 AND (?2 > coalesce(last_customer_event_created, 0) OR (?2 = coalesce(last_customer_event_created, 0) AND ?1 = 1)) RETURNING install_id";
 
 /**
  * `customer.updated`: reconciles the customer-level default payment method

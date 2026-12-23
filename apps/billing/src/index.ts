@@ -329,12 +329,22 @@ export interface OffersCatalogView {
   };
 }
 
-function subscriptionPriceOf(r: TierRow | null): SubscriptionPriceView | null {
+function subscriptionPriceOf(
+  r: TierRow | null,
+  now: number,
+): SubscriptionPriceView | null {
   if (!r) return null;
-  const hasPm = r.has_payment_method === 1 || r.solo_checked_out === 1;
   // Uncommitted no-card Solo trials must never surface an underlying trial
   // price as a committed rate (Leo's decision current_offer_explicit_confirm).
-  if ((r.tier === "solo" || r.tier === "trial") && !hasPm) return null;
+  // Paid legacy Solos past their trial keep surfacing their verified rate even
+  // if their customer-level payment method is later removed.
+  const uncommittedNoCardSoloTrial =
+    (r.tier === "solo" || (r.tier === "trial" && r.solo_status === "active")) &&
+    r.solo_trial_ends_at !== null &&
+    r.solo_trial_ends_at > now &&
+    r.solo_checked_out !== 1 &&
+    r.has_payment_method !== 1;
+  if (uncommittedNoCardSoloTrial) return null;
   const subLive =
     r.tier === "trial"
       ? r.solo_status === "active" || r.solo_status === "past_due"
@@ -344,7 +354,8 @@ function subscriptionPriceOf(r: TierRow | null): SubscriptionPriceView | null {
     r.tier === "solo" ||
     r.tier === "team" ||
     r.tier === "business" ||
-    (r.tier === "trial" && hasPm);
+    (r.tier === "trial" &&
+      (r.solo_status === "active" || r.solo_status === "past_due"));
   if (!paidTier) return null;
   const basis = r.pricing_basis;
   if (
@@ -695,7 +706,7 @@ function view(
     overageDue,
     // Verified committed subscription price snapshot (null for uncommitted trials
     // or rows without a verified snapshot).
-    subscriptionPrice: subscriptionPriceOf(r),
+    subscriptionPrice: subscriptionPriceOf(r, now),
     version: r.version,
     asOf: now,
   };
