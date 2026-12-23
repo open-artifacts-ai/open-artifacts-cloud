@@ -1,17 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  formatHostsRedirect,
-  formatHostsValue,
-  hostsValue,
-  registryKey,
-} from "../../packages/provision/src/names.ts";
-import {
   type CustomDomainCfClient,
   type CustomHostnameRecord,
+  HOSTED_DOMAINS,
   type InstallDbRow,
+  isCustomAppHost,
+  isInstallId,
+  type OaEnv,
   type ProvisioningApiClient,
   parseCliArgs,
+  parseHostsValue,
   Refused,
+  registryKey,
   runCustomDomain,
   type TurnstileWidgetInfo,
 } from "./custom-domain.ts";
@@ -52,8 +52,8 @@ function makeFixture(
   };
   const kv = new Map<string, string>(
     Object.entries({
-      [DEFAULT_HOST]: hostsValue(ID, "serving", "shared"),
-      [CONTENT_HOST]: hostsValue(ID, "serving", "shared"),
+      [DEFAULT_HOST]: `shared:${ID}`,
+      [CONTENT_HOST]: `shared:${ID}`,
       [registryKey(ID)]: JSON.stringify({
         installId: ID,
         origin: `https://${row.app_host}`,
@@ -274,7 +274,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(d1HostHijack.writes).toEqual([]);
 
     const kvHijack = makeFixture({
-      kv: { [CUSTOM]: hostsValue(OTHER, "serving", "shared") },
+      kv: { [CUSTOM]: `shared:${OTHER}` },
     });
     await expect(
       runCustomDomain({
@@ -396,14 +396,18 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     const f = makeFixture({
       row: { app_host: CUSTOM },
       kv: {
-        [CUSTOM]: formatHostsValue({
+        [CUSTOM]: JSON.stringify({
           id: ID,
           topology: "shared",
           mode: "serving",
           appHost: CUSTOM,
           slug: "finqore",
         }),
-        [DEFAULT_HOST]: formatHostsRedirect({ id: ID, redirectTo: CUSTOM }),
+        [DEFAULT_HOST]: JSON.stringify({
+          id: ID,
+          mode: "redirect",
+          redirectTo: CUSTOM,
+        }),
       },
       customHostname: {
         id: "ch_active",
@@ -476,5 +480,86 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       "turnstile:open-artifacts-staging.app",
       "cf:delete:ch_active",
     ]);
+  });
+});
+
+describe("parity with packages/provision/src/names.ts", () => {
+  it("matches isCustomAppHost, HOSTED_DOMAINS, isInstallId, registryKey, and parseHostsValue", async () => {
+    const namesPath = "../../packages/provision/src/names.ts";
+    const names = (await import(namesPath)) as {
+      HOSTED_DOMAINS: Record<OaEnv, { app: string; content: string }>;
+      isCustomAppHost: (host: unknown, env: OaEnv) => boolean;
+      isInstallId: (s: string) => boolean;
+      parseHostsValue: (v: unknown) => { installId: string } | null;
+      registryKey: (id: string) => string;
+    };
+
+    expect(HOSTED_DOMAINS).toEqual(names.HOSTED_DOMAINS);
+    for (const id of [ID, OTHER, "bad", "i000000admin", "iABC123def45"]) {
+      expect(isInstallId(id), id).toBe(names.isInstallId(id));
+    }
+    expect(registryKey(ID)).toBe(names.registryKey(ID));
+
+    const hostCases: unknown[] = [
+      "artifacts.finqore.com",
+      "docs.sub.finqore.co.uk",
+      "a.b.c",
+      "finqore.com",
+      "www.finqore.com",
+      "Artifacts.FinQore.com",
+      "a.open-artifacts.app",
+      "a.open-artifacts.page",
+      "a.open-artifacts-staging.app",
+      "a.open-artifacts-staging.page",
+      "open-artifacts.app",
+      "open-artifacts-staging.app",
+      "xn--bcher-kva.example.com",
+      "a.b.localhost",
+      "a.b.local",
+      "a.b.internal",
+      "a.b.arpa",
+      "a.b.invalid",
+      "a.b.example",
+      "a.b.test",
+      "1.2.3.4",
+      "a.-bad.com",
+      "a.bad-.com",
+      "",
+      null,
+      42,
+      `${"a".repeat(64)}.finqore.com`,
+      `${"a.".repeat(127)}com`,
+    ];
+    for (const env of ["staging", "prod"] as const) {
+      for (const h of hostCases) {
+        expect(isCustomAppHost(h, env), `${env}:${String(h)}`).toBe(
+          names.isCustomAppHost(h, env),
+        );
+      }
+    }
+
+    const kvCases: unknown[] = [
+      ID,
+      `shared:${ID}`,
+      `paused:shared:${ID}`,
+      `closed:${ID}`,
+      "i000000admin",
+      JSON.stringify({
+        id: ID,
+        topology: "shared",
+        mode: "serving",
+        appHost: CUSTOM,
+        slug: "finqore",
+      }),
+      JSON.stringify({ id: ID, mode: "redirect", redirectTo: CUSTOM }),
+      JSON.stringify({ id: ID, mode: "redirect", redirectTo: "finqore.com" }),
+      "{not-json",
+      "",
+    ];
+    for (const v of kvCases) {
+      expect(parseHostsValue(v)?.installId ?? null, String(v)).toBe(
+        names.parseHostsValue(v)?.installId ?? null,
+      );
+    }
   });
 });

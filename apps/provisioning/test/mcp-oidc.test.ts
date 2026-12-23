@@ -181,6 +181,7 @@ describe("OIDC on staging /mcp (9A.10)", () => {
       "resend_beta_email",
       "migrate_install_topology",
       "revoke_abandoned_selftest_tokens",
+      "set_install_custom_domain",
       "set_install_tier",
       "set_install_domain_codes",
     ]);

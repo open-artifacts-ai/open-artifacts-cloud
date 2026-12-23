@@ -21,15 +21,184 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import {
-  HOSTED_DOMAINS,
-  isCustomAppHost,
-  isInstallId,
-  type Env as OaEnv,
-  parseHostsValue,
-  platformNames,
-  registryKey,
-} from "../../packages/provision/src/names.ts";
+
+export type OaEnv = "staging" | "prod";
+
+// Kept local (mirrors packages/provision/src/names.ts, pinned by parity tests
+// in custom-domain.test.ts) so this standalone CLI runs and typechecks without
+// building workspace packages.
+export const HOSTED_DOMAINS: Readonly<
+  Record<OaEnv, Readonly<{ app: string; content: string }>>
+> = Object.freeze({
+  staging: Object.freeze({
+    app: "open-artifacts-staging.app",
+    content: "open-artifacts-staging.page",
+  }),
+  prod: Object.freeze({
+    app: "open-artifacts.app",
+    content: "open-artifacts.page",
+  }),
+});
+
+const ID_RE = /^i[a-z0-9]{11}$/;
+const PLATFORM_PRINCIPAL_IDS: readonly string[] = Object.freeze([
+  "i000000admin",
+  "i00000signup",
+]);
+const HOSTS_VALUE_RE = /^(?:(paused|closed):)?(shared:)?(i[a-z0-9]{11})$/;
+const APP_LABEL = /^[a-z0-9-]+$/;
+const CUSTOM_HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const RESERVED_CUSTOM_TLDS = new Set([
+  "localhost",
+  "local",
+  "internal",
+  "arpa",
+  "invalid",
+  "example",
+  "test",
+]);
+
+export function isInstallId(s: string): boolean {
+  return ID_RE.test(s);
+}
+
+function isPlatformPrincipalId(id: unknown): boolean {
+  return typeof id === "string" && PLATFORM_PRINCIPAL_IDS.includes(id);
+}
+
+function isAppHost(host: unknown, env: OaEnv): host is string {
+  if (typeof host !== "string" || !Object.hasOwn(HOSTED_DOMAINS, env))
+    return false;
+  const suffix = `.${HOSTED_DOMAINS[env].app}`;
+  return host.endsWith(suffix) && APP_LABEL.test(host.slice(0, -suffix.length));
+}
+
+function isValidCustomHostShape(host: unknown): host is string {
+  if (typeof host !== "string" || host.length === 0 || host.length > 253)
+    return false;
+  if (host !== host.toLowerCase()) return false;
+  const labels = host.split(".");
+  if (labels.length < 3) return false;
+  if (labels[0] === "www") return false;
+  for (const label of labels) {
+    if (!CUSTOM_HOST_LABEL_RE.test(label) || label.startsWith("xn--"))
+      return false;
+  }
+  const tld = labels[labels.length - 1] as string;
+  if (/^[0-9]+$/.test(tld) || RESERVED_CUSTOM_TLDS.has(tld)) return false;
+  for (const d of Object.values(HOSTED_DOMAINS)) {
+    if (
+      host === d.app ||
+      host.endsWith(`.${d.app}`) ||
+      host === d.content ||
+      host.endsWith(`.${d.content}`)
+    )
+      return false;
+  }
+  return true;
+}
+
+export function isCustomAppHost(host: unknown, env: OaEnv): host is string {
+  return Object.hasOwn(HOSTED_DOMAINS, env) && isValidCustomHostShape(host);
+}
+
+export type HostsMode = "serving" | "paused" | "closed";
+export type Topology = "dedicated" | "shared";
+
+export type ParsedHostsValue =
+  | {
+      installId: string;
+      mode: HostsMode;
+      topology: Topology;
+      appHost?: string;
+      slug?: string;
+    }
+  | {
+      installId: string;
+      mode: "redirect";
+      redirectTo: string;
+    };
+
+export function parseHostsValue(v: unknown): ParsedHostsValue | null {
+  if (typeof v !== "string") return null;
+  if (v.startsWith("{")) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(v);
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const o = raw as Record<string, unknown>;
+    if (
+      typeof o.id !== "string" ||
+      !isInstallId(o.id) ||
+      isPlatformPrincipalId(o.id)
+    )
+      return null;
+    const keys = Object.keys(o);
+    if (o.mode === "redirect") {
+      if (keys.length !== 3 || !isValidCustomHostShape(o.redirectTo))
+        return null;
+      return {
+        installId: o.id,
+        mode: "redirect",
+        redirectTo: o.redirectTo,
+      };
+    }
+    if (
+      (o.mode === "serving" || o.mode === "paused" || o.mode === "closed") &&
+      (o.topology === "shared" || o.topology === "dedicated") &&
+      keys.length === 5 &&
+      typeof o.appHost === "string" &&
+      (isValidCustomHostShape(o.appHost) ||
+        isAppHost(o.appHost, "staging") ||
+        isAppHost(o.appHost, "prod")) &&
+      typeof o.slug === "string" &&
+      o.slug.length > 0
+    ) {
+      return {
+        installId: o.id,
+        mode: o.mode,
+        topology: o.topology,
+        appHost: o.appHost,
+        slug: o.slug,
+      };
+    }
+    return null;
+  }
+  const m = HOSTS_VALUE_RE.exec(v);
+  if (!m || isPlatformPrincipalId(m[3])) return null;
+  return {
+    installId: m[3] as string,
+    topology: m[2] ? "shared" : "dedicated",
+    mode: (m[1] as "paused" | "closed" | undefined) ?? "serving",
+  };
+}
+
+function platformNames(env: OaEnv): {
+  db: string;
+  hosts: string;
+  registry: string;
+  turnstile: string;
+} {
+  const p = env === "staging" ? "oa-s-" : "oa-p-";
+  return {
+    db: `${p}platform`,
+    hosts: `${p}hosts`,
+    registry: `${p}broker-registry`,
+    turnstile: `${p}turnstile`,
+  };
+}
+
+export function registryKey(id: string): string {
+  if (!isInstallId(id)) {
+    throw new Refused(
+      `registry key: ${JSON.stringify(id)} is not an install id`,
+    );
+  }
+  return `install:${id}`;
+}
 
 export class Refused extends Error {
   constructor(message: string) {
