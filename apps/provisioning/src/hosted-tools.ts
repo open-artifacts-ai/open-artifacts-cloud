@@ -25,6 +25,11 @@ import {
   ListBusinessInput,
   listBusinessRequests,
 } from "./routes/business.js";
+import {
+  CUSTOM_DOMAIN_TOOL,
+  SetCustomDomainInput,
+  setCustomDomain,
+} from "./routes/custom-domain.js";
 import { DOMAIN_CODES_TOOL, DomainCodesBody } from "./routes/domain-codes.js";
 import { invokeRoute } from "./routes/invoke.js";
 import {
@@ -230,6 +235,26 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
       const r = await revokeSelftestTokens(env, principal, id, body, {
         kind: "mcp",
         tool: REVOKE_SELFTEST_TOKENS_TOOL,
+        clientVersion: client.version,
+      });
+      const result = r.body as Record<string, unknown>;
+      return {
+        body: result,
+        text: json(result),
+        replayed: r.headers["oa-idempotent-replay"] === "1",
+      };
+    },
+  },
+  {
+    name: CUSTOM_DOMAIN_TOOL,
+    description:
+      "Bind a verified custom subdomain (e.g. artifacts.finqore.com) to an active shared workspace, or pass customHost: null to unbind back to <slug>.<app_domain>. Atomically rotates APP_HOST in sealed workspace config, installs, hosts, broker registries, and HOSTS KV.",
+    input: SetCustomDomainInput,
+    annotations: { ...WRITE, idempotentHint: true, destructiveHint: true },
+    async run(env, principal, { id, ...body }, client) {
+      const r = await setCustomDomain(env, principal, id, body, {
+        kind: "mcp",
+        tool: CUSTOM_DOMAIN_TOOL,
         clientVersion: client.version,
       });
       const result = r.body as Record<string, unknown>;

@@ -1,0 +1,869 @@
+#!/usr/bin/env node
+// Operator CLI for hosted custom subdomains via Cloudflare for SaaS
+// (open-artifacts-cloud#1090).
+//
+// Read-only / dry-run by default: explicit `--apply` is required for any
+// Cloudflare API mutation or provisioning job submission.
+//
+// Subcommands:
+//   attach   --env staging|prod --install <id> --hostname <host> [--apply]
+//   status   --env staging|prod --install <id> [--hostname <host>]
+//   activate --env staging|prod --install <id> --hostname <host> [--apply] [--reason <text>]
+//   unbind   --env staging|prod --install <id> [--apply] [--reason <text>]
+//
+// Environment:
+//   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames, Turnstile, D1 Read, KV Read)
+//   CLOUDFLARE_ACCOUNT_ID  (required; 32 hex chars)
+//   OA_PROVISIONING_TOKEN  (required for activate --apply and unbind --apply;
+//                           admin OAuth token with installs:write scope to trigger
+//                           the atomic sealed APP_HOST flip inside oa-<p>-provisioner)
+
+import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  HOSTED_DOMAINS,
+  isCustomAppHost,
+  isInstallId,
+  type Env as OaEnv,
+  parseHostsValue,
+  platformNames,
+  registryKey,
+} from "../../packages/provision/src/names.ts";
+
+export class Refused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "Refused";
+  }
+}
+
+export type Subcommand = "attach" | "status" | "activate" | "unbind";
+
+export interface CliArgs {
+  subcommand: Subcommand;
+  env: OaEnv;
+  installId: string;
+  hostname?: string;
+  apply: boolean;
+  reason?: string;
+}
+
+export interface CustomHostnameRecord {
+  id: string;
+  hostname: string;
+  status: string;
+  ownership_verification?: {
+    type?: string;
+    name?: string;
+    value?: string;
+  };
+  ssl?: {
+    status?: string;
+    method?: string;
+    type?: string;
+    validation_records?: {
+      txt_name?: string;
+      txt_value?: string;
+    }[];
+  };
+}
+
+export interface TurnstileWidgetInfo {
+  sitekey: string;
+  name: string;
+  mode?: string;
+  domains: string[];
+}
+
+export interface InstallDbRow {
+  id: string;
+  slug: string;
+  app_host: string;
+  content_host: string;
+  topology: string;
+  state: string;
+  test_hooks: number;
+  serving_mode: string | null;
+  suspended_at: number | null;
+  deleted_at: number | null;
+}
+
+export interface CustomDomainCfClient {
+  zoneId(zoneName: string): Promise<string>;
+  d1Find(name: string): Promise<string>;
+  d1Query<T extends Record<string, unknown>>(
+    dbId: string,
+    sql: string,
+    params?: unknown[],
+  ): Promise<T[]>;
+  kvFind(title: string): Promise<string>;
+  kvGet(kvId: string, key: string): Promise<string | null>;
+  customHostnameFind(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameRecord | null>;
+  customHostnameCreate(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameRecord>;
+  customHostnameDelete(zoneId: string, id: string): Promise<void>;
+  turnstileFind(name: string): Promise<TurnstileWidgetInfo>;
+  turnstileUpdateDomains(
+    widget: TurnstileWidgetInfo,
+    domains: string[],
+  ): Promise<TurnstileWidgetInfo>;
+}
+
+export interface ProvisioningApiClient {
+  setCustomDomain(input: {
+    installId: string;
+    customHost: string | null;
+    confirmSlug: string;
+    reason: string;
+    requestId: string;
+  }): Promise<{ jobId: string; status: string }>;
+}
+
+export interface RunOptions {
+  args: CliArgs;
+  cf: CustomDomainCfClient;
+  provisioning?: ProvisioningApiClient;
+  log?: (line: string) => void;
+  requestId?: () => string;
+}
+
+export interface DnsInstruction {
+  type: "CNAME" | "TXT";
+  name: string;
+  value: string;
+  purpose: string;
+}
+
+export interface CustomDomainResult {
+  subcommand: Subcommand;
+  env: OaEnv;
+  installId: string;
+  slug: string;
+  applied: boolean;
+  hostname: string | null;
+  defaultAppHost: string;
+  currentAppHost: string;
+  dns?: DnsInstruction[];
+  customHostname?: CustomHostnameRecord | null;
+  turnstileDomainsIncludesHost?: boolean;
+  hostsKv?: Record<string, string | null>;
+  brokerOrigin?: string | null;
+  jobId?: string;
+}
+
+const CF_API = "https://api.cloudflare.com/client/v4";
+const HEX32 = /^[0-9a-f]{32}$/;
+
+export function parseCliArgs(argv: string[]): CliArgs {
+  const [sub, ...rest] = argv;
+  if (
+    sub !== "attach" &&
+    sub !== "status" &&
+    sub !== "activate" &&
+    sub !== "unbind"
+  ) {
+    throw new Refused(
+      "subcommand must be one of: attach, status, activate, unbind",
+    );
+  }
+  let env: string | undefined;
+  let installId: string | undefined;
+  let hostname: string | undefined;
+  let reason: string | undefined;
+  let apply = false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--apply") {
+      apply = true;
+      continue;
+    }
+    const next = rest[i + 1];
+    if (arg === "--env") {
+      env = next;
+      i++;
+    } else if (arg === "--install") {
+      installId = next;
+      i++;
+    } else if (arg === "--hostname") {
+      hostname = next?.trim().toLowerCase();
+      i++;
+    } else if (arg === "--reason") {
+      reason = next;
+      i++;
+    } else {
+      throw new Refused(`unknown argument: ${String(arg)}`);
+    }
+  }
+  if (env !== "staging" && env !== "prod") {
+    throw new Refused("--env must be staging or prod");
+  }
+  if (!installId || !isInstallId(installId)) {
+    throw new Refused("--install must be a valid install id (i...)");
+  }
+  if ((sub === "attach" || sub === "activate") && !hostname) {
+    throw new Refused(`${sub} requires --hostname <subdomain>`);
+  }
+  if (hostname !== undefined && !isCustomAppHost(hostname, env)) {
+    throw new Refused(
+      `invalid custom subdomain ${JSON.stringify(hostname)} for ${env}`,
+    );
+  }
+  if (sub === "status" && apply) {
+    throw new Refused("status is read-only and does not accept --apply");
+  }
+  return { subcommand: sub, env, installId, hostname, apply, reason };
+}
+
+function dnsInstructionsFor(
+  env: OaEnv,
+  hostname: string,
+  ch: CustomHostnameRecord | null,
+): DnsInstruction[] {
+  const out: DnsInstruction[] = [
+    {
+      type: "CNAME",
+      name: hostname,
+      value: `fallback.${HOSTED_DOMAINS[env].app}`,
+      purpose: "Route subdomain traffic to Open Artifacts SaaS fallback origin",
+    },
+  ];
+  if (ch?.ownership_verification?.name && ch.ownership_verification.value) {
+    out.push({
+      type: "TXT",
+      name: ch.ownership_verification.name,
+      value: ch.ownership_verification.value,
+      purpose: "Cloudflare for SaaS hostname ownership verification",
+    });
+  }
+  for (const rec of ch?.ssl?.validation_records ?? []) {
+    if (rec.txt_name && rec.txt_value) {
+      out.push({
+        type: "TXT",
+        name: rec.txt_name,
+        value: rec.txt_value,
+        purpose: "Cloudflare for SaaS TLS certificate DCV",
+      });
+    }
+  }
+  return out;
+}
+
+async function loadInstall(
+  cf: CustomDomainCfClient,
+  dbId: string,
+  installId: string,
+): Promise<InstallDbRow> {
+  const rows = await cf.d1Query<Record<string, unknown>>(
+    dbId,
+    `SELECT i.id, i.slug, i.app_host, i.content_host, i.topology, i.state, i.test_hooks,
+            l.serving_mode, l.suspended_at, l.deleted_at
+       FROM installs i
+       LEFT JOIN install_lifecycle l ON l.install_id = i.id
+      WHERE i.id = ?1`,
+    [installId],
+  );
+  const row = rows[0] as unknown as InstallDbRow | undefined;
+  if (!row) throw new Refused(`install ${installId} not found in platform D1`);
+  return row;
+}
+
+function assertActiveShared(row: InstallDbRow): void {
+  if (row.topology !== "shared") {
+    throw new Refused(
+      `install ${row.id} has topology=${row.topology}; custom subdomains require shared topology`,
+    );
+  }
+  if (
+    row.state !== "active" ||
+    row.suspended_at !== null ||
+    row.deleted_at !== null
+  ) {
+    throw new Refused(
+      `install ${row.id} is not active (state=${row.state}, suspended=${row.suspended_at !== null}, deleted=${row.deleted_at !== null})`,
+    );
+  }
+  if (row.test_hooks !== 0) {
+    throw new Refused(`install ${row.id} is a test-hooks fixture`);
+  }
+}
+
+async function assertNotHijacked(
+  cf: CustomDomainCfClient,
+  dbId: string,
+  hostsKvId: string,
+  installId: string,
+  hostname: string,
+): Promise<void> {
+  const hostRows = await cf.d1Query<{ install_id: string }>(
+    dbId,
+    "SELECT install_id FROM hosts WHERE host = ?1",
+    [hostname],
+  );
+  if (hostRows[0] && hostRows[0].install_id !== installId) {
+    throw new Refused(
+      `anti-hijack: ${hostname} is already claimed in D1 hosts by ${hostRows[0].install_id}`,
+    );
+  }
+  const installRows = await cf.d1Query<{ id: string }>(
+    dbId,
+    "SELECT id FROM installs WHERE app_host = ?1",
+    [hostname],
+  );
+  if (installRows[0] && installRows[0].id !== installId) {
+    throw new Refused(
+      `anti-hijack: ${hostname} is already installs.app_host for ${installRows[0].id}`,
+    );
+  }
+  const kvVal = await cf.kvGet(hostsKvId, hostname);
+  if (kvVal !== null) {
+    const parsed = parseHostsValue(kvVal);
+    if (!parsed || parsed.installId !== installId) {
+      throw new Refused(
+        `anti-hijack: ${hostname} already exists in HOSTS KV for ${parsed?.installId ?? "unknown"}`,
+      );
+    }
+  }
+}
+
+function defaultRequestId(prefix: string): string {
+  return `${prefix}-${randomBytes(8).toString("hex")}`;
+}
+
+export async function runCustomDomain(
+  opts: RunOptions,
+): Promise<CustomDomainResult> {
+  const { args, cf } = opts;
+  const log = opts.log ?? console.log;
+  const names = platformNames(args.env);
+  const appZone = HOSTED_DOMAINS[args.env].app;
+  const [zoneId, dbId, hostsKvId, regKvId] = await Promise.all([
+    cf.zoneId(appZone),
+    cf.d1Find(names.db),
+    cf.kvFind(names.hosts),
+    cf.kvFind(names.registry),
+  ]);
+  const row = await loadInstall(cf, dbId, args.installId);
+  const defaultAppHost = `${row.slug}.${appZone}`;
+
+  if (args.subcommand === "attach") {
+    const hostname = args.hostname as string;
+    assertActiveShared(row);
+    await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
+    const existing = await cf.customHostnameFind(zoneId, hostname);
+    let ch = existing;
+    if (args.apply && !ch) {
+      ch = await cf.customHostnameCreate(zoneId, hostname);
+    }
+    const dns = dnsInstructionsFor(args.env, hostname, ch);
+    log(
+      existing
+        ? `custom hostname ${hostname} already exists (status=${existing.status}, ssl=${existing.ssl?.status ?? "unknown"})`
+        : args.apply
+          ? `created custom hostname ${hostname} (id=${ch?.id}, status=${ch?.status}, ssl=${ch?.ssl?.status ?? "unknown"})`
+          : `[dry-run] would create CF Custom Hostname ${hostname} (ssl: txt/dv) on zone ${appZone}`,
+    );
+    log("DNS instructions for customer:");
+    for (const d of dns) {
+      log(`  ${d.type} ${d.name} -> ${d.value} (${d.purpose})`);
+    }
+    return {
+      subcommand: "attach",
+      env: args.env,
+      installId: args.installId,
+      slug: row.slug,
+      applied: args.apply && !existing,
+      hostname,
+      defaultAppHost,
+      currentAppHost: row.app_host,
+      dns,
+      customHostname: ch,
+    };
+  }
+
+  if (args.subcommand === "status") {
+    const hostname =
+      args.hostname ?? (row.app_host !== defaultAppHost ? row.app_host : null);
+    const [ch, widget, regRaw, defaultKv, contentKv, customKv] =
+      await Promise.all([
+        hostname
+          ? cf.customHostnameFind(zoneId, hostname)
+          : Promise.resolve(null),
+        cf.turnstileFind(names.turnstile),
+        cf.kvGet(regKvId, registryKey(args.installId)),
+        cf.kvGet(hostsKvId, defaultAppHost),
+        cf.kvGet(hostsKvId, row.content_host),
+        hostname ? cf.kvGet(hostsKvId, hostname) : Promise.resolve(null),
+      ]);
+    let brokerOriginVal: string | null = null;
+    if (regRaw) {
+      try {
+        const parsed = JSON.parse(regRaw) as { origin?: unknown };
+        if (typeof parsed.origin === "string") brokerOriginVal = parsed.origin;
+      } catch {
+        brokerOriginVal = null;
+      }
+    }
+    const hostsKv: Record<string, string | null> = {
+      [defaultAppHost]: defaultKv,
+      [row.content_host]: contentKv,
+      ...(hostname ? { [hostname]: customKv } : {}),
+    };
+    const inTurnstile = hostname ? widget.domains.includes(hostname) : false;
+    log(
+      JSON.stringify(
+        {
+          env: args.env,
+          installId: args.installId,
+          slug: row.slug,
+          topology: row.topology,
+          state: row.state,
+          appHost: row.app_host,
+          defaultAppHost,
+          customHostname: ch
+            ? {
+                id: ch.id,
+                hostname: ch.hostname,
+                status: ch.status,
+                sslStatus: ch.ssl?.status ?? null,
+                ownershipVerification: ch.ownership_verification ?? null,
+                sslValidationRecords: ch.ssl?.validation_records ?? [],
+              }
+            : null,
+          turnstileWidget: widget.name,
+          turnstileDomainsIncludesHost: inTurnstile,
+          brokerOrigin: brokerOriginVal,
+          hostsKv,
+        },
+        null,
+        2,
+      ),
+    );
+    return {
+      subcommand: "status",
+      env: args.env,
+      installId: args.installId,
+      slug: row.slug,
+      applied: false,
+      hostname,
+      defaultAppHost,
+      currentAppHost: row.app_host,
+      customHostname: ch,
+      turnstileDomainsIncludesHost: inTurnstile,
+      hostsKv,
+      brokerOrigin: brokerOriginVal,
+    };
+  }
+
+  if (args.subcommand === "activate") {
+    const hostname = args.hostname as string;
+    assertActiveShared(row);
+    await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
+    const ch = await cf.customHostnameFind(zoneId, hostname);
+    if (!ch) {
+      throw new Refused(
+        `cannot activate ${hostname}: CF Custom Hostname not found (run attach first)`,
+      );
+    }
+    if (ch.status !== "active" || ch.ssl?.status !== "active") {
+      throw new Refused(
+        `cannot activate ${hostname}: CF Custom Hostname is not active (status=${ch.status}, ssl.status=${ch.ssl?.status ?? "unknown"})`,
+      );
+    }
+    const widget = await cf.turnstileFind(names.turnstile);
+    const needsTurnstile = !widget.domains.includes(hostname);
+    if (!args.apply) {
+      log(`[dry-run] CF Custom Hostname ${hostname} is active with active SSL`);
+      log(
+        needsTurnstile
+          ? `[dry-run] would add ${hostname} to Turnstile widget ${widget.name}`
+          : `[dry-run] Turnstile widget ${widget.name} already includes ${hostname}`,
+      );
+      log(
+        `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${hostname} via provisioning API (with 308 redirect on ${defaultAppHost})`,
+      );
+      return {
+        subcommand: "activate",
+        env: args.env,
+        installId: args.installId,
+        slug: row.slug,
+        applied: false,
+        hostname,
+        defaultAppHost,
+        currentAppHost: row.app_host,
+        customHostname: ch,
+        turnstileDomainsIncludesHost: !needsTurnstile,
+      };
+    }
+    if (!opts.provisioning) {
+      throw new Refused(
+        "OA_PROVISIONING_TOKEN is required for activate --apply to flip sealed APP_HOST via provisioning API",
+      );
+    }
+    if (needsTurnstile) {
+      await cf.turnstileUpdateDomains(widget, [...widget.domains, hostname]);
+      log(`added ${hostname} to Turnstile widget ${widget.name}`);
+    }
+    const reqId = (opts.requestId ?? (() => defaultRequestId("cd-act")))();
+    const res = await opts.provisioning.setCustomDomain({
+      installId: args.installId,
+      customHost: hostname,
+      confirmSlug: row.slug,
+      reason: args.reason ?? `Activate custom subdomain ${hostname}`,
+      requestId: reqId,
+    });
+    if (res.status !== "done") {
+      throw new Refused(
+        `custom domain flip job ${res.jobId} ended with status=${res.status}`,
+      );
+    }
+    log(
+      `activated ${hostname} for ${args.installId} (${row.slug}) via job ${res.jobId}`,
+    );
+    return {
+      subcommand: "activate",
+      env: args.env,
+      installId: args.installId,
+      slug: row.slug,
+      applied: true,
+      hostname,
+      defaultAppHost,
+      currentAppHost: hostname,
+      customHostname: ch,
+      turnstileDomainsIncludesHost: true,
+      jobId: res.jobId,
+    };
+  }
+
+  // unbind
+  assertActiveShared(row);
+  const currentCustom =
+    args.hostname ?? (row.app_host !== defaultAppHost ? row.app_host : null);
+  if (!currentCustom) {
+    throw new Refused(
+      `install ${args.installId} (${row.slug}) is already on default host ${defaultAppHost} and no --hostname was specified`,
+    );
+  }
+  const [widget, ch] = await Promise.all([
+    cf.turnstileFind(names.turnstile),
+    cf.customHostnameFind(zoneId, currentCustom),
+  ]);
+  const hasTurnstile = widget.domains.includes(currentCustom);
+  if (!args.apply) {
+    log(
+      row.app_host === defaultAppHost
+        ? `[dry-run] install ${args.installId} already on ${defaultAppHost}`
+        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${defaultAppHost} via provisioning API`,
+    );
+    log(
+      hasTurnstile
+        ? `[dry-run] would remove ${currentCustom} from Turnstile widget ${widget.name}`
+        : `[dry-run] Turnstile widget ${widget.name} does not contain ${currentCustom}`,
+    );
+    log(
+      ch
+        ? `[dry-run] would delete CF Custom Hostname ${currentCustom} (id=${ch.id})`
+        : `[dry-run] CF Custom Hostname ${currentCustom} not found`,
+    );
+    return {
+      subcommand: "unbind",
+      env: args.env,
+      installId: args.installId,
+      slug: row.slug,
+      applied: false,
+      hostname: currentCustom,
+      defaultAppHost,
+      currentAppHost: row.app_host,
+      customHostname: ch,
+      turnstileDomainsIncludesHost: hasTurnstile,
+    };
+  }
+  let jobId: string | undefined;
+  if (row.app_host !== defaultAppHost) {
+    if (!opts.provisioning) {
+      throw new Refused(
+        "OA_PROVISIONING_TOKEN is required for unbind --apply to restore sealed APP_HOST via provisioning API",
+      );
+    }
+    const reqId = (opts.requestId ?? (() => defaultRequestId("cd-unb")))();
+    const res = await opts.provisioning.setCustomDomain({
+      installId: args.installId,
+      customHost: null,
+      confirmSlug: row.slug,
+      reason: args.reason ?? `Unbind custom subdomain ${currentCustom}`,
+      requestId: reqId,
+    });
+    if (res.status !== "done") {
+      throw new Refused(
+        `custom domain unbind job ${res.jobId} ended with status=${res.status}`,
+      );
+    }
+    jobId = res.jobId;
+    log(
+      `restored ${defaultAppHost} for ${args.installId} (${row.slug}) via job ${jobId}`,
+    );
+  }
+  if (hasTurnstile) {
+    await cf.turnstileUpdateDomains(
+      widget,
+      widget.domains.filter((d) => d !== currentCustom),
+    );
+    log(`removed ${currentCustom} from Turnstile widget ${widget.name}`);
+  }
+  if (ch) {
+    await cf.customHostnameDelete(zoneId, ch.id);
+    log(`deleted CF Custom Hostname ${currentCustom} (id=${ch.id})`);
+  }
+  return {
+    subcommand: "unbind",
+    env: args.env,
+    installId: args.installId,
+    slug: row.slug,
+    applied: true,
+    hostname: currentCustom,
+    defaultAppHost,
+    currentAppHost: defaultAppHost,
+    customHostname: null,
+    turnstileDomainsIncludesHost: false,
+    jobId,
+  };
+}
+
+export function createCfClient(o: {
+  accountId: string;
+  token: string;
+  fetcher?: typeof fetch;
+}): CustomDomainCfClient {
+  if (!HEX32.test(o.accountId)) {
+    throw new Refused("CLOUDFLARE_ACCOUNT_ID must be 32 hex chars");
+  }
+  const f = o.fetcher ?? fetch;
+  const acct = `/accounts/${o.accountId}`;
+
+  async function call<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    allow404 = false,
+  ): Promise<{ status: number; result: T; body: Record<string, unknown> }> {
+    const res = await f(`${CF_API}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${o.token}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+    if (allow404 && res.status === 404) {
+      return { status: 404, result: null as T, body: parsed };
+    }
+    if (!res.ok || parsed.success === false) {
+      const errs = Array.isArray(parsed.errors)
+        ? (parsed.errors as { code?: unknown; message?: unknown }[])
+            .map((e) => `${e.code ?? ""} ${String(e.message ?? "")}`.trim())
+            .join("; ")
+        : `HTTP ${res.status}`;
+      throw new Refused(
+        `Cloudflare API ${method} ${path.split("?")[0]}: ${errs}`,
+      );
+    }
+    return { status: res.status, result: parsed.result as T, body: parsed };
+  }
+
+  return {
+    async zoneId(zoneName) {
+      const { result } = await call<
+        { id: string; name: string; account?: { id?: string } }[]
+      >(
+        "GET",
+        `/zones?name=${encodeURIComponent(zoneName)}&account.id=${o.accountId}`,
+      );
+      const hits = result.filter(
+        (z) => z.name === zoneName && z.account?.id === o.accountId,
+      );
+      if (hits.length !== 1) {
+        throw new Refused(
+          `zone ${zoneName} not found (or not unique) on account`,
+        );
+      }
+      return hits[0].id;
+    },
+    async d1Find(name) {
+      const { result } = await call<{ uuid: string; name: string }[]>(
+        "GET",
+        `${acct}/d1/database?name=${encodeURIComponent(name)}&per_page=100`,
+      );
+      const hit = result.find((d) => d.name === name);
+      if (!hit) throw new Refused(`D1 database ${name} not found`);
+      return hit.uuid;
+    },
+    async d1Query<T extends Record<string, unknown>>(
+      dbId: string,
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> {
+      const { result } = await call<{ results?: T[] }[]>(
+        "POST",
+        `${acct}/d1/database/${encodeURIComponent(dbId)}/query`,
+        { sql, params },
+      );
+      return result[0]?.results ?? [];
+    },
+    async kvFind(title) {
+      for (let page = 1; page <= 50; page++) {
+        const { result } = await call<{ id: string; title: string }[]>(
+          "GET",
+          `${acct}/storage/kv/namespaces?per_page=100&page=${page}`,
+        );
+        const hit = result.find((n) => n.title === title);
+        if (hit) return hit.id;
+        if (result.length < 100) break;
+      }
+      throw new Refused(`KV namespace ${title} not found`);
+    },
+    async kvGet(kvId, key) {
+      const res = await f(
+        `${CF_API}${acct}/storage/kv/namespaces/${encodeURIComponent(kvId)}/values/${encodeURIComponent(key)}`,
+        { headers: { authorization: `Bearer ${o.token}` } },
+      );
+      if (res.status === 404) return null;
+      if (!res.ok) {
+        throw new Refused(`KV GET ${key} failed: HTTP ${res.status}`);
+      }
+      return res.text();
+    },
+    async customHostnameFind(zoneId, hostname) {
+      const { result } = await call<CustomHostnameRecord[]>(
+        "GET",
+        `/zones/${encodeURIComponent(zoneId)}/custom_hostnames?hostname=${encodeURIComponent(hostname)}`,
+      );
+      return result.find((h) => h.hostname === hostname) ?? null;
+    },
+    async customHostnameCreate(zoneId, hostname) {
+      const { result } = await call<CustomHostnameRecord>(
+        "POST",
+        `/zones/${encodeURIComponent(zoneId)}/custom_hostnames`,
+        { hostname, ssl: { method: "txt", type: "dv" } },
+      );
+      return result;
+    },
+    async customHostnameDelete(zoneId, id) {
+      await call(
+        "DELETE",
+        `/zones/${encodeURIComponent(zoneId)}/custom_hostnames/${encodeURIComponent(id)}`,
+      );
+    },
+    async turnstileFind(name) {
+      const { result } = await call<TurnstileWidgetInfo[]>(
+        "GET",
+        `${acct}/challenges/widgets?per_page=50`,
+      );
+      const hits = result.filter((w) => w.name === name);
+      if (hits.length !== 1) {
+        throw new Refused(
+          `expected 1 Turnstile widget named ${name}, found ${hits.length}`,
+        );
+      }
+      return hits[0];
+    },
+    async turnstileUpdateDomains(widget, domains) {
+      const { result } = await call<TurnstileWidgetInfo>(
+        "PUT",
+        `${acct}/challenges/widgets/${encodeURIComponent(widget.sitekey)}`,
+        {
+          name: widget.name,
+          mode: widget.mode ?? "managed",
+          domains,
+        },
+      );
+      return result;
+    },
+  };
+}
+
+export function createProvisioningClient(o: {
+  env: OaEnv;
+  token: string;
+  fetcher?: typeof fetch;
+}): ProvisioningApiClient {
+  const f = o.fetcher ?? fetch;
+  const base = `https://api.${HOSTED_DOMAINS[o.env].app}`;
+  return {
+    async setCustomDomain(input) {
+      const res = await f(
+        `${base}/v1/installs/${encodeURIComponent(input.installId)}/custom-domain`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${o.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            customHost: input.customHost,
+            confirmSlug: input.confirmSlug,
+            reason: input.reason,
+            requestId: input.requestId,
+          }),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        job?: { id?: string; status?: string };
+        error?: { code?: string; message?: string };
+      };
+      if (!res.ok || !body.job?.id) {
+        throw new Refused(
+          `provisioning API refused custom-domain job (HTTP ${res.status}): ${body.error?.code ?? "unknown"}`,
+        );
+      }
+      const jobId = body.job.id;
+      let status = body.job.status ?? "queued";
+      for (let i = 0; i < 30 && status !== "done" && status !== "failed"; i++) {
+        const poll = await f(
+          `${base}/v1/jobs/${encodeURIComponent(jobId)}?wait=1`,
+          { headers: { authorization: `Bearer ${o.token}` } },
+        );
+        const jb = (await poll.json().catch(() => ({}))) as {
+          job?: { status?: string };
+        };
+        if (poll.ok && jb.job?.status) status = jb.job.status;
+      }
+      return { jobId, status };
+    },
+  };
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  const token = process.env.CLOUDFLARE_API_TOKEN ?? "";
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID ?? "";
+  if (!token) throw new Refused("CLOUDFLARE_API_TOKEN is required");
+  if (!accountId) throw new Refused("CLOUDFLARE_ACCOUNT_ID is required");
+  const cf = createCfClient({ accountId, token });
+  const provToken = process.env.OA_PROVISIONING_TOKEN ?? "";
+  const provisioning = provToken
+    ? createProvisioningClient({ env: args.env, token: provToken })
+    : undefined;
+  await runCustomDomain({ args, cf, provisioning });
+}
+
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  main().catch((e: unknown) => {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  });
+}

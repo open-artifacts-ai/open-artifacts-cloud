@@ -753,4 +753,25 @@ describe("hosted-constants.sh", () => {
     expect(load(null, "prod", "{not json").code).toBe(1);
     expect(load(PROD(), "dev").code).toBe(2);
   });
+
+  it("custom_domains_deploy is optional (absent by default), validated as on/off when present, in both envs (cloud #1090)", () => {
+    for (const env of ["staging", "prod"] as const) {
+      expect(read(env)).not.toHaveProperty("custom_domains_deploy");
+      expect(load(read(env), env).ghEnv).not.toContain("CUSTOM_DOMAINS_DEPLOY");
+      const off = load({ ...read(env), custom_domains_deploy: "off" }, env);
+      expect(off.code, off.err).toBe(0);
+      expect(off.ghEnv).toContain("CUSTOM_DOMAINS_DEPLOY=off\n");
+      const on = load({ ...read(env), custom_domains_deploy: "on" }, env);
+      expect(on.code, on.err).toBe(0);
+      expect(on.ghEnv).toContain("CUSTOM_DOMAINS_DEPLOY=on\n");
+      for (const bad of ["ON", "Off", "true", "1", "", null, true]) {
+        const r = load({ ...read(env), custom_domains_deploy: bad }, env);
+        expect(r.code, `${env} ${JSON.stringify(bad)}`).toBe(1);
+        expect(r.err).toContain(
+          'custom_domains_deploy must be exactly "on" or "off"',
+        );
+        expect(r.ghEnv).toBe("");
+      }
+    }
+  });
 });

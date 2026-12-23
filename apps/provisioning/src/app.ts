@@ -34,6 +34,11 @@ import { refuse } from "./refuse.js";
 import { BETA_PATH_RE, betaApi } from "./routes/beta.js";
 import { BUSINESS_PATH_RE, businessApi } from "./routes/business.js";
 import { CLAIM_FREE_PATH, freeClaim } from "./routes/claim-free.js";
+import {
+  CUSTOM_DOMAIN_API_PATH_RE,
+  CUSTOM_DOMAIN_PATH_RE,
+  setCustomDomain,
+} from "./routes/custom-domain.js";
 import { bodyKeys, invokeRoute } from "./routes/invoke.js";
 import {
   MIGRATE_TOPOLOGY_PATH_RE,
@@ -273,18 +278,30 @@ async function route(
     host === "admin" ? MIGRATE_TOPOLOGY_PATH_RE.exec(path) : null;
   const revokeSelftestPath =
     host === "admin" ? REVOKE_SELFTEST_TOKENS_PATH_RE.exec(path) : null;
-  if (tierPath || topologyPath || revokeSelftestPath) {
+  const customDomainPath =
+    host === "admin"
+      ? CUSTOM_DOMAIN_PATH_RE.exec(path)
+      : host === "api"
+        ? CUSTOM_DOMAIN_API_PATH_RE.exec(path)
+        : null;
+  if (tierPath || topologyPath || revokeSelftestPath || customDomainPath) {
     if (req.method !== "POST") return methodNotAllowed("POST");
     return operatorRoute(
       req,
       env,
       clientIp(req),
-      tierPath?.[1] ?? topologyPath?.[1] ?? revokeSelftestPath?.[1],
+      tierPath?.[1] ??
+        topologyPath?.[1] ??
+        revokeSelftestPath?.[1] ??
+        customDomainPath?.[1],
       topologyPath
         ? "topology"
         : revokeSelftestPath
           ? "revoke_selftest"
-          : "tier",
+          : customDomainPath
+            ? "custom_domain"
+            : "tier",
+      host,
     );
   }
 
@@ -463,13 +480,29 @@ async function operatorRoute(
   env: Env,
   ip: string,
   installId: string | undefined,
-  kind: "tier" | "topology" | "revoke_selftest",
+  kind: "tier" | "topology" | "revoke_selftest" | "custom_domain",
+  host: HostKind = "admin",
 ): Promise<Response> {
-  const p = await authenticate(req, env, "admin");
+  const p = await authenticate(req, env, host);
   if (isRefusal(p)) return refuse(env, "auth", p.code, req);
-  const c = checkCsrf(req, env, p);
-  if (c) return refuse(env, "csrf", c.code, req);
+  if (host === "admin") {
+    const c = checkCsrf(req, env, p);
+    if (c) return refuse(env, "csrf", c.code, req);
+  }
   return guard(async () => {
+    if (kind === "custom_domain") {
+      const r = await setCustomDomain(
+        env,
+        p,
+        installId,
+        () => readJsonBody(req),
+        { kind: "http", client: { ip, host: new URL(req.url).hostname } },
+      );
+      return Response.json(r.body, {
+        status: r.status,
+        headers: { "cache-control": "no-store", ...r.headers },
+      });
+    }
     if (kind === "topology") {
       const r = await migrateTopology(
         env,

@@ -142,6 +142,9 @@ export interface DoTransfer {
   ): Promise<{ sha256: string }>;
 }
 
+/** ManageInstall update action for atomic custom-subdomain bind/unbind (cloud #1090). */
+export const CUSTOM_DOMAIN_ACTION = "set_custom_domain";
+
 export {
   MAX_SELFTEST_REVOKE_TOKENS,
   parseSelftestRevokeTargets,

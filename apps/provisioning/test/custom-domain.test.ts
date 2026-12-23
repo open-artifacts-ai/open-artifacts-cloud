@@ -1,0 +1,132 @@
+import { beforeEach, expect, it } from "vitest";
+import { HOSTED_TOOLS } from "../src/hosted-tools.js";
+import type { Principal } from "../src/principal.js";
+import {
+  CUSTOM_DOMAIN_TOOL,
+  setCustomDomain,
+} from "../src/routes/custom-domain.js";
+import {
+  ADMIN_P,
+  db,
+  fakeEnv,
+  OIDC_P,
+  resetDb,
+  seedInstall,
+  tokenP,
+  userP,
+} from "./fakes.js";
+
+beforeEach(resetDb);
+const oauth: Principal = { ...tokenP(["installs:write"]), tokenKind: "oauth" };
+
+async function seedShared(slug = "finqore") {
+  const s = await seedInstall({ slug });
+  await db
+    .prepare("UPDATE installs SET topology='shared' WHERE id=?")
+    .bind(s.id)
+    .run();
+  return s;
+}
+
+const body = (
+  confirmSlug: string,
+  customHost: string | null = "artifacts.finqore.com",
+) => ({
+  confirmSlug,
+  customHost,
+  reason: "approved custom subdomain",
+  requestId: crypto.randomUUID(),
+});
+
+const call = (p: Principal, id: string, input: unknown) =>
+  setCustomDomain(fakeEnv().env, p, id, input, {
+    kind: "http",
+    client: { ip: "192.0.2.1", host: "api.test" },
+  });
+
+it.each([ADMIN_P, oauth])(
+  "accepts $kind for valid custom subdomain and unbind, replays idempotently",
+  async (p) => {
+    const { id, slug } = await seedShared();
+    const input = body(slug);
+    const res = await call(p, id, input);
+    expect(res).toMatchObject({
+      status: 202,
+      body: { job: { kind: "update" }, install: { id } },
+    });
+    expect(await call(p, id, input)).toMatchObject({
+      status: 202,
+      body: res.body,
+      headers: { "oa-idempotent-replay": "1" },
+    });
+  },
+);
+
+it("rejects unauthorized principals, dedicated installs, invalid hostnames, and host hijacks", async () => {
+  const { id, slug } = await seedShared();
+  const other = await seedShared("rival");
+  const denied: Principal[] = [
+    OIDC_P,
+    userP("u", "u@example.test"),
+    { ...ADMIN_P, kind: "test-admin" },
+    tokenP(["installs:write"]),
+    { ...oauth, scopes: ["installs:read"] },
+  ];
+  for (const p of denied) {
+    await expect(call(p, id, body(slug))).rejects.toMatchObject({
+      code: "forbidden",
+    });
+  }
+
+  for (const badHost of [
+    "finqore.com",
+    "www.finqore.com",
+    "a.open-artifacts.app",
+    "a.open-artifacts-staging.app",
+    "1.2.3.4",
+    "a.b.test",
+  ]) {
+    await expect(call(ADMIN_P, id, body(slug, badHost))).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+  }
+
+  // Dedicated install is refused.
+  const ded = await seedInstall({ slug: "ded1" });
+  await expect(call(ADMIN_P, ded.id, body(ded.slug))).rejects.toMatchObject({
+    code: "invalid_state",
+  });
+
+  // Anti-hijack: host already in hosts table for another install is refused.
+  await db
+    .prepare("INSERT INTO hosts (host, install_id) VALUES (?, ?)")
+    .bind("artifacts.finqore.com", other.id)
+    .run();
+  await expect(call(ADMIN_P, id, body(slug))).rejects.toMatchObject({
+    code: "slug_taken",
+  });
+});
+
+it("registers the hosted MCP tool with strict input", () => {
+  const tool = HOSTED_TOOLS.find((t) => t.name === CUSTOM_DOMAIN_TOOL);
+  expect(tool).toBeDefined();
+  expect(
+    tool?.input.safeParse({
+      id: "iaaaaaaaaaaa",
+      ...body("finqore", "artifacts.finqore.com"),
+    }).success,
+  ).toBe(true);
+  expect(
+    tool?.input.safeParse({
+      id: "iaaaaaaaaaaa",
+      ...body("finqore", null),
+    }).success,
+  ).toBe(true);
+  expect(
+    tool?.input.safeParse({
+      id: "iaaaaaaaaaaa",
+      ...body("finqore", "artifacts.finqore.com"),
+      extra: 1,
+    }).success,
+  ).toBe(false);
+});

@@ -1,3 +1,11 @@
+import {
+  formatHostsRedirect,
+  formatHostsValue,
+  hostsValue,
+  parseHostsValue,
+  registryKey,
+} from "@oa/provision";
+import { CUSTOM_DOMAIN_ACTION } from "@oa/provision/shared";
 import { describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
 import {
@@ -2194,3 +2202,170 @@ it.each(["proof", "hold", "late hold", "mint", "published", "target"])(
     }
   },
 );
+
+describe("shared custom subdomains (cloud #1090)", () => {
+  it("binds, refreshes without slug drift, suspends/resumes all three hosts, unbinds, blocks hijack, and purges cleanly", async () => {
+    const { w, env, active, config, manage, control } = await setup();
+    const id = await active("finqore");
+    const other = await active("rival");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const contentHost = "finqore.open-artifacts-staging.page";
+
+    // 1. Bind custom subdomain via ManageInstall update job.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Enable FinQore custom subdomain",
+      },
+      "token",
+    );
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect((await config(id)).APP_HOST).toBe(customHost);
+    expect(control.cutSessions).toHaveBeenCalledWith(id);
+    expect(await env.HOSTS.get(customHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+    expect(
+      JSON.parse((await env.DIRECTORY_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+
+    // 2. Anti-hijack: another install trying to claim artifacts.finqore.com fails.
+    const hijackJob = seedJob(w, {
+      kind: "update",
+      installId: other,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Attempted hijack of FinQore subdomain",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(hijackJob), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.install(other)?.app_host).toBe("rival.open-artifacts-staging.app");
+
+    // 3. refreshShared keeps canonical slug="finqore" and custom HOSTS/redirect.
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    await refreshShared(w.ctx, id, {
+      ...settings,
+      AUTH_DOMAINS: "finqore.com",
+    });
+    expect((await config(id)).APP_HOST).toBe(customHost);
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+
+    // 4. Suspend pauses customHost, contentHost, AND defaultHost (no 308 while paused).
+    await manage(id, "suspend", { reason: "maintenance" });
+    expect(parseHostsValue(await env.HOSTS.get(customHost))?.mode).toBe(
+      "paused",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(contentHost))?.mode).toBe(
+      "paused",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(defaultHost))?.mode).toBe(
+      "paused",
+    );
+
+    // 5. Resume restores serving JSON on customHost & contentHost and 308 redirect on defaultHost.
+    await manage(id, "resume");
+    expect(await env.HOSTS.get(customHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+
+    // 6. Unbind restores defaultHost across sealed config, D1, registries, and HOSTS KV.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Roll back FinQore custom subdomain",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect((await config(id)).APP_HOST).toBe(defaultHost);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      hostsValue(id, "serving", "shared"),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      hostsValue(id, "serving", "shared"),
+    );
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${defaultHost}`);
+
+    // 7. Re-bind, then soft-delete + purge: deletes all three HOSTS KV keys cleanly.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Re-enable custom subdomain before delete",
+      },
+      "admin",
+    );
+    await manage(id, "delete", { reason: "test delete" });
+    expect(parseHostsValue(await env.HOSTS.get(customHost))?.mode).toBe(
+      "closed",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(defaultHost))?.mode).toBe(
+      "closed",
+    );
+    w.clock.t += 8 * 86_400_000;
+    await manage(id, "purge", { skipDirectoryRevoke: "test" });
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(await env.HOSTS.get(contentHost)).toBeNull();
+    expect(await env.HOSTS.get(defaultHost)).toBeNull();
+  });
+});

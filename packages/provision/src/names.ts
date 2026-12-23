@@ -58,14 +58,110 @@ export const REDLINE_TEST_DOMAINS: readonly string[] = Object.freeze([
 export type HostsMode = "serving" | "paused" | "closed";
 export type Topology = "dedicated" | "shared";
 
+export type ParsedHostsValue =
+  | {
+      installId: InstallId;
+      mode: HostsMode;
+      topology: Topology;
+      appHost?: string;
+      slug?: string;
+    }
+  | {
+      installId: InstallId;
+      mode: "redirect";
+      redirectTo: string;
+    };
+
+const CUSTOM_HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const RESERVED_CUSTOM_TLDS = new Set([
+  "localhost",
+  "local",
+  "internal",
+  "arpa",
+  "invalid",
+  "example",
+  "test",
+]);
+
+function isValidCustomHostShape(host: unknown): host is string {
+  if (typeof host !== "string" || host.length === 0 || host.length > 253)
+    return false;
+  if (host !== host.toLowerCase()) return false;
+  const labels = host.split(".");
+  if (labels.length < 3) return false;
+  if (labels[0] === "www") return false;
+  for (const label of labels) {
+    if (!CUSTOM_HOST_LABEL_RE.test(label) || label.startsWith("xn--"))
+      return false;
+  }
+  const tld = labels[labels.length - 1] as string;
+  if (/^[0-9]+$/.test(tld) || RESERVED_CUSTOM_TLDS.has(tld)) return false;
+  for (const d of Object.values(HOSTED_DOMAINS)) {
+    if (
+      host === d.app ||
+      host.endsWith(`.${d.app}`) ||
+      host === d.content ||
+      host.endsWith(`.${d.content}`)
+    )
+      return false;
+  }
+  return true;
+}
+
 /**
  * A bare id always means dedicated. The shared: marker stays inside a
  * pause/close prefix so either topology can be resumed without guessing.
+ * Structured JSON entries carry canonical appHost/slug or a 308 redirect
+ * target for custom-domain installs (cloud #1090).
  */
-export function parseHostsValue(
-  v: unknown,
-): { installId: InstallId; mode: HostsMode; topology: Topology } | null {
+export function parseHostsValue(v: unknown): ParsedHostsValue | null {
   if (typeof v !== "string") return null;
+  if (v.startsWith("{")) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(v);
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const o = raw as Record<string, unknown>;
+    if (
+      typeof o.id !== "string" ||
+      !isInstallId(o.id) ||
+      isPlatformPrincipalId(o.id)
+    )
+      return null;
+    const keys = Object.keys(o);
+    if (o.mode === "redirect") {
+      if (keys.length !== 3 || !isValidCustomHostShape(o.redirectTo))
+        return null;
+      return {
+        installId: o.id,
+        mode: "redirect",
+        redirectTo: o.redirectTo,
+      };
+    }
+    if (
+      (o.mode === "serving" || o.mode === "paused" || o.mode === "closed") &&
+      (o.topology === "shared" || o.topology === "dedicated") &&
+      keys.length === 5 &&
+      typeof o.appHost === "string" &&
+      (isValidCustomHostShape(o.appHost) ||
+        isAppHost(o.appHost, "staging") ||
+        isAppHost(o.appHost, "prod")) &&
+      typeof o.slug === "string" &&
+      slugRule(o.slug) === "ok"
+    ) {
+      return {
+        installId: o.id,
+        mode: o.mode,
+        topology: o.topology,
+        appHost: o.appHost,
+        slug: o.slug,
+      };
+    }
+    return null;
+  }
   const m = HOSTS_VALUE_RE.exec(v);
   // A platform principal is never an install (4.1), so never a serving host.
   if (!m || isPlatformPrincipalId(m[3])) return null;
@@ -74,6 +170,65 @@ export function parseHostsValue(
     topology: m[2] ? "shared" : "dedicated",
     mode: (m[1] as "paused" | "closed" | undefined) ?? "serving",
   };
+}
+
+/** Structured serving/paused/closed HOSTS value carrying canonical appHost & slug. */
+export function formatHostsValue(entry: {
+  id: InstallId;
+  topology: Topology;
+  mode: HostsMode;
+  appHost: string;
+  slug: string;
+}): string {
+  if (!isInstallId(entry.id))
+    throw new Error("formatHostsValue needs an install id");
+  if (isPlatformPrincipalId(entry.id))
+    throw new Error(
+      "formatHostsValue: a platform principal is never an install",
+    );
+  if (entry.topology !== "dedicated" && entry.topology !== "shared")
+    throw new Error("unknown HOSTS topology");
+  if (
+    entry.mode !== "serving" &&
+    entry.mode !== "paused" &&
+    entry.mode !== "closed"
+  )
+    throw new Error(`unknown HOSTS mode ${String(entry.mode)}`);
+  if (
+    !isValidCustomHostShape(entry.appHost) &&
+    !isAppHost(entry.appHost, "staging") &&
+    !isAppHost(entry.appHost, "prod")
+  )
+    throw new Error(`invalid HOSTS appHost: ${String(entry.appHost)}`);
+  if (slugRule(entry.slug) !== "ok")
+    throw new Error(`invalid HOSTS slug: ${String(entry.slug)}`);
+  return JSON.stringify({
+    id: entry.id,
+    topology: entry.topology,
+    mode: entry.mode,
+    appHost: entry.appHost,
+    slug: entry.slug,
+  });
+}
+
+/** Structured redirect HOSTS value for a legacy <slug>.<app> host (cloud #1090). */
+export function formatHostsRedirect(entry: {
+  id: InstallId;
+  redirectTo: string;
+}): string {
+  if (!isInstallId(entry.id))
+    throw new Error("formatHostsRedirect needs an install id");
+  if (isPlatformPrincipalId(entry.id))
+    throw new Error(
+      "formatHostsRedirect: a platform principal is never an install",
+    );
+  if (!isValidCustomHostShape(entry.redirectTo))
+    throw new Error(`invalid HOSTS redirectTo: ${String(entry.redirectTo)}`);
+  return JSON.stringify({
+    id: entry.id,
+    mode: "redirect",
+    redirectTo: entry.redirectTo,
+  });
 }
 
 /** The HOSTS value for `id` in `mode`; parseHostsValue reads it back. */
@@ -177,6 +332,16 @@ export function isAppHost(host: unknown, env: Env): host is string {
     return false;
   const suffix = `.${HOSTED_DOMAINS[env].app}`;
   return host.endsWith(suffix) && APP_LABEL.test(host.slice(0, -suffix.length));
+}
+
+/**
+ * True only for a customer-owned subdomain (at least 3 labels, e.g.
+ * `artifacts.finqore.com`), rejecting apex domains, `www.*`, IP literals,
+ * reserved/internal TLDs, punycode `xn--*` labels, and all platform/hosted
+ * domains across every environment (cloud #1090).
+ */
+export function isCustomAppHost(host: unknown, env: Env): host is string {
+  return Object.hasOwn(HOSTED_DOMAINS, env) && isValidCustomHostShape(host);
 }
 
 /**

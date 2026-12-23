@@ -19,6 +19,7 @@ import {
 import { NonRetryableError } from "cloudflare:workflows";
 import {
   bucketVersions,
+  isCustomAppHost,
   leaseJobPart,
   OwnerTokenLimit,
   ProvisionRefused,
@@ -33,6 +34,7 @@ import {
   type UpgradeResult,
 } from "@oa/provision";
 import {
+  CUSTOM_DOMAIN_ACTION,
   parseSelftestRevokeTargets,
   SELFTEST_REVOKE_ACTION,
   type SelftestRevokeTarget,
@@ -130,6 +132,7 @@ import {
   publish,
   purgeRetainedShared,
   purgeShared,
+  setSharedCustomDomain,
   setSharedMode,
 } from "./shared.js";
 import {
@@ -178,6 +181,7 @@ export type ManageJob = {
   replacementProof?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
+  customDomain?: { customHost: string | null };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -364,7 +368,7 @@ async function resumed(ctx: CreateCtx, job: ManageJob) {
 // touching KV. Publish and clear the marker before reopening that gate.
 async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
   const db = ctx.env.PLATFORM_DB;
-  const { data } = await workspace(ctx.env, job.installId, "manage");
+  const { data, row } = await workspace(ctx.env, job.installId, "manage");
   const commit = async () => {
     const result = await fenceShared(
       db,
@@ -383,7 +387,7 @@ async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
   };
   if (suspend) {
     await commit();
-    return publish(ctx, data, "paused");
+    return publish(ctx, data, "paused", false, row.slug);
   }
   if (
     !(await db
@@ -393,7 +397,7 @@ async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
   )
     throw refused("bus suspension changed");
   try {
-    await publish(ctx, data, "serving");
+    await publish(ctx, data, "serving", false, row.slug);
     await commit();
   } catch (error) {
     // A KV write can succeed before another fails or a hold arrives.
@@ -407,7 +411,7 @@ async function busMode(ctx: CreateCtx, job: ManageJob, suspend: boolean) {
         .bind(job.installId)
         .first()
     )
-      await publish(ctx, data, "paused", true);
+      await publish(ctx, data, "paused", true, row.slug);
     throw error;
   }
 }
@@ -891,6 +895,40 @@ async function operate(
         );
         break;
       }
+      if (job.customDomain) {
+        const cd = job.customDomain;
+        await jobStep(
+          ctx,
+          step,
+          jobId,
+          "set_custom_domain",
+          LEASED_STEP,
+          async () => {
+            const res = await setSharedCustomDomain(
+              ctx,
+              job.installId,
+              cd.customHost,
+            );
+            await transient(
+              auditStatement(
+                ctx,
+                job.installId,
+                cd.customHost === null
+                  ? "custom_domain.unbind"
+                  : "custom_domain.set",
+                {
+                  appHost: res.appHost,
+                  previousAppHost: res.previousAppHost,
+                },
+                jobId,
+              ).run(),
+            );
+            return res;
+          },
+          "update_vars",
+        );
+        break;
+      }
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
           loginRedeploy(ctx, job, labelOf(job)),
@@ -1087,6 +1125,7 @@ async function render(
     jobId: job.jobId,
     label: labelOf(job),
     installId: job.installId,
+    slug: row.slug,
     appHost: row.app_host,
     vars: storedVars(row.vars),
     testHooks: row.test_hooks === 1,
@@ -1293,6 +1332,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     throw refused("Dedicated hosting is disabled");
   const selftestRevoke =
     kind === "update" && args.action === SELFTEST_REVOKE_ACTION;
+  const customDomain =
+    kind === "update" && args.action === CUSTOM_DOMAIN_ACTION;
   let selftestTargets: SelftestRevokeTarget[] | null = null;
   if (migration) {
     if (
@@ -1354,6 +1395,31 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       )
     )
       throw refused("Invalid selftest revoke principal");
+  } else if (customDomain) {
+    if (
+      st.state !== "active" ||
+      st.active_job_id !== jobId ||
+      row?.state !== "active" ||
+      row.topology !== "shared" ||
+      row.test_hooks !== 0 ||
+      (args.customHost !== null && !isCustomAppHost(args.customHost, env)) ||
+      typeof args.reason !== "string" ||
+      args.reason.trim().length < 8
+    )
+      throw refused("Invalid custom domain change");
+    if (
+      job.actor_kind !== "admin" &&
+      !(
+        job.actor_kind === "token" &&
+        job.token_id &&
+        (await ctx.env.PLATFORM_DB.prepare(
+          "SELECT 1 FROM agent_tokens,json_each(agent_tokens.scopes) s WHERE agent_tokens.id=? AND kind='oauth' AND s.value='installs:write'",
+        )
+          .bind(job.token_id)
+          .first())
+      )
+    )
+      throw refused("Invalid custom domain principal");
   } else if (!expiry) await checkKind(ctx, job, kind, st);
   const interactiveCleanup =
     !expiry &&
@@ -1659,6 +1725,12 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         out.selftestRevoke = {
           approvalRef: (args.approvalRef as string).trim(),
           tokens: selftestTargets,
+        };
+        break;
+      }
+      if (customDomain) {
+        out.customDomain = {
+          customHost: args.customHost as string | null,
         };
         break;
       }

@@ -4,6 +4,7 @@
 
 import { env as testEnv } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveWorkspace } from "../src/mcp.js";
 import type { GateExports } from "../src/upstream.js";
 import {
   call,
@@ -260,6 +261,67 @@ describe("what stops a hosted call at the gateway", () => {
     expect(sharedTarget.calls).toHaveLength(1);
     expect(sharedTarget.calls[0]?.props.mcpGateway.workspaceId).toBe(
       `hosted:${ID}`,
+    );
+  });
+
+  it("routes a hosted shared workspace on a custom subdomain (cloud #1090) with its custom appHost", async () => {
+    const customHost = "artifacts.finqore.com";
+    await platform
+      .prepare(
+        "UPDATE installs SET topology = 'shared', slug = 'finqore', app_host = ?1, content_host = 'finqore.open-artifacts-staging.page' WHERE id = ?2",
+      )
+      .bind(customHost, ID)
+      .run();
+    const sharedTarget = fakeDispatcher(ok);
+    const env = makeEnv({
+      DISPATCHER: undefined,
+      BILLING: {} as Fetcher,
+      TENANT_CONFIG: {
+        fetch: async () =>
+          Response.json({
+            installId: ID,
+            vars: {
+              APP_HOST: customHost,
+              CONTENT_HOST: "finqore.open-artifacts-staging.page",
+              SESSION_SECRET: "s",
+              CONTENT_SIGNING_KEY: "c",
+              OWNER_EMAIL: "owner@finqore.com",
+            },
+          }),
+      },
+      SHARED_APP: {
+        forTenant: async (props) => sharedTarget.ns.get("shared", { props }),
+      },
+    });
+    const ws = {
+      id: `hosted:${ID}`,
+      kind: "hosted" as const,
+      slug: "finqore",
+      origin: `https://${customHost}`,
+      installId: ID,
+    };
+    const t = await tokensFor(env, [ws]);
+    const res = await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(res.status).toBe(200);
+    expect(sharedTarget.calls).toHaveLength(1);
+    expect(sharedTarget.calls[0]?.url).toBe(`https://${customHost}/mcp`);
+    expect(sharedTarget.calls[0]?.props.BILLING).toEqual({
+      gate: "billing",
+      installId: ID,
+      appHost: customHost,
+    });
+    const fakeGrant = {
+      id: "g1",
+      clientId: "c1",
+      userId: "u1",
+      defaultWorkspaceId: ws.id,
+      workspaces: [ws],
+      createdAt: T,
+    };
+    expect(resolveWorkspace(fakeGrant, "finqore")?.id).toBe(ws.id);
+    expect(resolveWorkspace(fakeGrant, customHost)?.id).toBe(ws.id);
+    expect(resolveWorkspace(fakeGrant, `https://${customHost}`)?.id).toBe(
+      ws.id,
     );
   });
 });

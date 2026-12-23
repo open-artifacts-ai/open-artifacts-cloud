@@ -178,7 +178,7 @@ export async function workspace(
   const ctx = contextFor(env);
   if (!workspaceId(id)) throw unavailable();
   const row =
-    await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
+    await env.PLATFORM_DB.prepare(`SELECT w.sealed, i.slug, i.app_host, i.content_host, i.vars, i.state, i.inputs_hash,
       i.topology, i.row_version, i.test_hooks,
       l.serving_mode, l.suspended_at, l.deleted_at
     FROM shared_workspaces w JOIN installs i ON i.id=w.install_id
@@ -192,6 +192,7 @@ export async function workspace(
       .bind(id, access === "wake" ? 1 : 0)
       .first<{
         sealed: string;
+        slug: string;
         app_host: string;
         content_host: string;
         vars: string;

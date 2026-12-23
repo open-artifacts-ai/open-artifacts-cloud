@@ -10,6 +10,8 @@ import {
 } from "@oa/broker-core/gate";
 import {
   appHostFor,
+  isAppHost,
+  isCustomAppHost,
   names,
   type Env as OaEnv,
   parseHostsValue,
@@ -179,24 +181,49 @@ export default {
     // The one parser; null (a bad value or a platform principal) is the 404.
     const parsed = parseHostsValue(value);
     if (!parsed) return notFound();
+    // Legacy <slug>.<app> host redirecting permanently to an active custom
+    // subdomain (cloud #1090). Never forward credentials or call the tenant.
+    if (parsed.mode === "redirect") {
+      if (!isCustomAppHost(parsed.redirectTo, env.OA_ENV)) return notFound();
+      const url = new URL(req.url);
+      return new Response(null, {
+        status: 308,
+        headers: {
+          location: `https://${parsed.redirectTo}${url.pathname}${url.search}`,
+          "cache-control": "no-store",
+        },
+      });
+    }
     // Suspended or deleting: answered here, the install is never called.
     if (parsed.mode !== "serving") return unavailable(req, parsed.mode);
     const id = parsed.installId;
+    // Canonical appHost and slug: when the HOSTS entry carries structured
+    // metadata (custom-domain installs), validate appHost against env.OA_ENV
+    // and never derive slug from appHost.split(".")[0].
+    let appHost: string;
+    if (parsed.appHost !== undefined) {
+      if (
+        !isAppHost(parsed.appHost, env.OA_ENV) &&
+        !isCustomAppHost(parsed.appHost, env.OA_ENV)
+      )
+        return notFound();
+      appHost = parsed.appHost;
+    } else {
+      appHost = appHostFor(host, env.OA_ENV) ?? "";
+    }
+    const slug =
+      parsed.slug ??
+      (appHostFor(host, env.OA_ENV) ? (appHost.split(".")[0] ?? "") : "");
     try {
       // The original Request, unread and unchanged (body, Upgrade, Cookie),
       // with this install's broker and billing gates in ctx.props for this
       // request only.
       const gates = ctx.exports as unknown as GateExports;
-      // The install's app host comes from the HOSTS lookup: `host` is a key
-      // HOSTS maps to this install (its app or content host, one slug), so
-      // the app host is that slug on the env's app domain. "" for any other
-      // mapping: the gate then refuses /checkout and /portal.
-      const appHost = appHostFor(host, env.OA_ENV) ?? "";
       const props = {
         ...brokerProps(gates, id),
-        ...(await requestSharingProps(gates, id, env, req)),
+        ...(await requestSharingProps(gates, id, env, req, appHost)),
         ...billingProps(gates, id, appHost, env),
-        ...loginProps(gates, id, appHost.split(".")[0] ?? "", env),
+        ...loginProps(gates, id, slug, env),
       };
       if (parsed.topology === "shared") {
         const worker = await sharedWorker(env, id, host, props);

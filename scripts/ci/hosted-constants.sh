@@ -117,6 +117,13 @@ else
   [ "$(jq -r 'has("mcp_gateway_deploy")' "$file")" = false ] ||
     { echo "$file: staging holds no mcp_gateway_deploy (staging enables mcp-gateway once bootstrapped)" >&2; exit 1; }
 fi
+# Optional Cloudflare for SaaS custom subdomains toggle (cloud #1090): absent by
+# default in both envs until Cloudflare for SaaS is enabled in the Dashboard.
+if [ "$(jq -r 'has("custom_domains_deploy")' "$file")" = true ]; then
+  cdd="$(jq -r '.custom_domains_deploy | if type == "string" then . else "" end' "$file")" || exit 1
+  [ "$cdd" = on ] || [ "$cdd" = off ] || { echo "$file: custom_domains_deploy must be exactly \"on\" or \"off\"" >&2; exit 1; }
+  lines+="CUSTOM_DOMAINS_DEPLOY=$cdd"$'\n'
+fi
 owner=""
 if [ -n "${OA_OWNER_EMAIL:-}" ]; then
   [[ "$OA_OWNER_EMAIL" != *$'\n'* && "$OA_OWNER_EMAIL" =~ $email ]] || { echo "OA_OWNER_EMAIL is not a valid address" >&2; exit 1; }

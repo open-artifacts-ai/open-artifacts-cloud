@@ -101,6 +101,7 @@ export async function loginRedeploy(
     jobId: job.jobId,
     label,
     installId: job.installId,
+    slug: row.slug,
     appHost: row.app_host,
     vars,
     testHooks: row.test_hooks === 1,

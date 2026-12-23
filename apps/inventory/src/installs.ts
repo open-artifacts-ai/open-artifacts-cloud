@@ -85,6 +85,8 @@ export async function listInstalls(
       (mapped || mustRoute) &&
       (app?.installId !== r.install_id ||
         content?.installId !== r.install_id ||
+        app.mode === "redirect" ||
+        content.mode === "redirect" ||
         app.topology !== topology ||
         content.topology !== topology ||
         app.mode !== content.mode ||
@@ -93,7 +95,7 @@ export async function listInstalls(
         (r.state === "deleted" && app.mode === "serving"))
     )
       throw new Error("Inconsistent install routes");
-    const mode = mapped && app ? app.mode : null;
+    const mode = mapped && app && app.mode !== "redirect" ? app.mode : null;
     // Shared versions in installs are maintenance snapshots. The reader
     // takes the live App deployment as the version for every shared tenant.
     const dedicated = topology === "dedicated" && mode === "serving";
