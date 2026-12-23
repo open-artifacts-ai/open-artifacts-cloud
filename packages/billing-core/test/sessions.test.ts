@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cancelSubscription,
+  createAiTopupCheckoutSession,
   createCheckoutSession,
   createCustomer,
   createPortalSession,
@@ -1011,5 +1012,140 @@ describe("live mode (prod)", () => {
       expect(e).toBeInstanceOf(StripeConfigError);
     }
     expect(seen).toEqual([]);
+  });
+});
+
+describe("Checkout line-item verification (#1089)", () => {
+  it("createCheckoutSession expands line_items and verifies price, amount, currency, and quantity", async () => {
+    const { seen, f } = fake({
+      id: "cs_test_verified",
+      url: "https://checkout.stripe.com/c/pay/cs_test_verified",
+      line_items: {
+        data: [
+          {
+            quantity: 2,
+            price: { id: "price_Team1", unit_amount: 1000, currency: "usd" },
+          },
+        ],
+      },
+    });
+    const out = await createCheckoutSession(
+      {
+        ...checkout,
+        quantity: 2,
+        expectedAmountCents: 1000,
+        expectedCurrency: "usd",
+      },
+      { secretKey: KEY, fetch: f },
+    );
+    expect(out.id).toBe("cs_test_verified");
+    expect(form(seen[0] as Seen)["expand[0]"]).toBe("line_items");
+
+    // Missing or mismatched line_items fail closed with bad_answer.
+    for (const badAnswer of [
+      { id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1" },
+      {
+        id: "cs_1",
+        url: "https://checkout.stripe.com/c/pay/cs_1",
+        line_items: { data: [] },
+      },
+      {
+        id: "cs_1",
+        url: "https://checkout.stripe.com/c/pay/cs_1",
+        line_items: {
+          data: [
+            {
+              quantity: 1,
+              price: { id: "price_Team1", unit_amount: 100, currency: "usd" },
+            },
+          ],
+        },
+      },
+      {
+        id: "cs_1",
+        url: "https://checkout.stripe.com/c/pay/cs_1",
+        line_items: {
+          data: [
+            {
+              quantity: 1,
+              price: { id: "price_Other", unit_amount: 1000, currency: "usd" },
+            },
+          ],
+        },
+      },
+      {
+        id: "cs_1",
+        url: "https://checkout.stripe.com/c/pay/cs_1",
+        line_items: {
+          data: [
+            {
+              quantity: 1,
+              price: { id: "price_Team1", unit_amount: 1000, currency: "eur" },
+            },
+          ],
+        },
+      },
+    ]) {
+      const bad = fake(badAnswer);
+      const err = await createCheckoutSession(
+        { ...checkout, expectedAmountCents: 1000, expectedCurrency: "usd" },
+        { secretKey: KEY, fetch: bad.f },
+      ).catch((x) => x);
+      expect(err).toBeInstanceOf(StripeApiError);
+      expect((err as StripeApiError).type).toBe("bad_answer");
+    }
+  });
+
+  it("createAiTopupCheckoutSession expands line_items and fails closed on mismatch", async () => {
+    const base = {
+      customerId: "cus_Test1",
+      installId: "iabc123def45",
+      priceId: "price_Top10",
+      packUsd: 10 as const,
+      creditMicroUsd: 7_500_000,
+      scopeId: "workspace",
+      successUrl: "https://app.example.com/settings/plan?ai_topup=done",
+      cancelUrl: "https://app.example.com/settings/plan?ai_topup=cancel",
+      idempotencyKey: "ai-topup-iabc123def45-10-1",
+      expectedAmountCents: 1000,
+      expectedCurrency: "usd",
+    };
+    const ok = fake({
+      id: "cs_ai_1",
+      url: "https://checkout.stripe.com/c/pay/cs_ai_1",
+      line_items: {
+        data: [
+          {
+            quantity: 1,
+            price: { id: "price_Top10", unit_amount: 1000, currency: "usd" },
+          },
+        ],
+      },
+    });
+    const out = await createAiTopupCheckoutSession(base, {
+      secretKey: KEY,
+      fetch: ok.f,
+    });
+    expect(out.id).toBe("cs_ai_1");
+    expect(form(ok.seen[0] as Seen)["expand[0]"]).toBe("line_items");
+
+    const bad = fake({
+      id: "cs_ai_bad",
+      url: "https://checkout.stripe.com/c/pay/cs_ai_bad",
+      line_items: {
+        data: [
+          {
+            quantity: 1,
+            price: { id: "price_Top10", unit_amount: 500, currency: "usd" },
+          },
+        ],
+      },
+    });
+    const err = await createAiTopupCheckoutSession(base, {
+      secretKey: KEY,
+      fetch: bad.f,
+    }).catch((x) => x);
+    expect(err).toBeInstanceOf(StripeApiError);
+    expect((err as StripeApiError).type).toBe("bad_answer");
   });
 });

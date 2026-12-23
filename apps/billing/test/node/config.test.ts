@@ -123,7 +123,7 @@ describe("wrangler.jsonc", () => {
 });
 
 describe("migrations", () => {
-  it("0001_init through 0013_ai_credits_offer_v2 are the migrations; 0001 creates the three tables", () => {
+  it("0001_init through 0014_subscription_pricing are the migrations; 0001 creates the three tables", () => {
     const dir = join(app, "migrations");
     expect(readdirSync(dir).sort()).toEqual([
       "0001_init.sql",
@@ -139,6 +139,7 @@ describe("migrations", () => {
       "0011_contacts.sql",
       "0012_ai_credits.sql",
       "0013_ai_credits_offer_v2.sql",
+      "0014_subscription_pricing.sql",
     ]);
     const sql = readFileSync(join(dir, "0001_init.sql"), "utf8");
     for (const t of ["tiers", "stripe_events", "usage"])
@@ -375,7 +376,37 @@ describe("bundle", () => {
     );
   });
 
-  it("wrangler deploy --dry-run is under 160 KB per env", () => {
+  it("0014 adds nullable subscription pricing snapshot columns to tiers (#1089)", () => {
+    const sql = readFileSync(
+      join(app, "migrations/0014_subscription_pricing.sql"),
+      "utf8",
+    );
+    for (const col of [
+      "price_id TEXT",
+      "unit_amount_cents INTEGER",
+      "currency TEXT",
+      "price_interval TEXT",
+      "interval_count INTEGER",
+      "price_quantity INTEGER",
+      "pricing_basis TEXT",
+      "price_source_subscription_id TEXT",
+      "price_observed_at INTEGER",
+      "offer_revision TEXT",
+      "pricing_legacy INTEGER",
+      "transition_ends_at INTEGER",
+      "has_payment_method INTEGER",
+      "current_period_end INTEGER",
+      "next_price_amount_cents INTEGER",
+      "next_price_currency TEXT",
+      "next_price_interval TEXT",
+      "next_price_interval_count INTEGER",
+      "next_price_effective_at INTEGER",
+    ])
+      expect(sql).toContain(`ALTER TABLE tiers ADD COLUMN ${col};`);
+    expect(sql).not.toMatch(/DROP|DELETE|UPDATE|CREATE TABLE/);
+  });
+
+  it("wrangler deploy --dry-run is under 192 KB per env", () => {
     for (const env of ENVS) {
       const out = mkdtempSync(join(tmpdir(), "oa-billing-"));
       wrangler(["--env", env, "--outdir", out]);
@@ -390,8 +421,9 @@ describe("bundle", () => {
       // 128 KB with per-member seats (#2580);
       // 144 KB with the contact handover and its Stripe settle (#721);
       // 160 KB with hosted AI top-ups (#974) and Offer v2 pack/legacy Solo support (#1014);
+      // 192 KB with subscription pricing snapshots, offer catalog, and bound Checkout quotes (#1089);
       // 96 KB until the cron retry and overage payment state (#2210, #2246).
-      expect(bytes).toBeLessThan(160 * 1024);
+      expect(bytes).toBeLessThan(192 * 1024);
     }
   });
 });

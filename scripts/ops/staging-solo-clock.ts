@@ -17,14 +17,72 @@
 //            customer's subscriptions, balance, last invoices and last events.
 //            Works on any install with a customer, clock or not.
 //
-// Env: INSTALL_ID, ACTION (advance|cleanup|inspect), STRIPE_SECRET_KEY (test key only),
-// CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, BILLING_DB_ID. Secrets are
-// never printed.
+// Env: INSTALL_ID, ACTION (advance|cleanup|inspect), optional SOLO_PRICE_MODE
+// (current-monthly|legacy-monthly|current-yearly|legacy-yearly; default
+// current-monthly), STRIPE_SECRET_KEY (test key only), CLOUDFLARE_API_TOKEN,
+// CLOUDFLARE_ACCOUNT_ID, BILLING_DB_ID. Secrets are never printed.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import {
+  SOLO_MONTHLY_CENTS,
+  SOLO_MONTHLY_LEGACY_CENTS,
+  SOLO_YEARLY_CENTS,
+  SOLO_YEARLY_LEGACY_CENTS,
+} from "../../packages/billing-core/src/catalog.ts";
 import { type Db, d1, Refused } from "./platform-db.ts";
 
 export { Refused };
+
+export type SoloPriceMode =
+  | "current-monthly"
+  | "legacy-monthly"
+  | "current-yearly"
+  | "legacy-yearly";
+
+export interface SoloPriceScenario {
+  readonly mode: SoloPriceMode;
+  readonly amountCents: number;
+  readonly interval: "month" | "year";
+  readonly legacy: boolean;
+}
+
+export const SOLO_PRICE_SCENARIOS: Readonly<
+  Record<SoloPriceMode, SoloPriceScenario>
+> = {
+  "current-monthly": {
+    mode: "current-monthly",
+    amountCents: SOLO_MONTHLY_CENTS,
+    interval: "month",
+    legacy: false,
+  },
+  "legacy-monthly": {
+    mode: "legacy-monthly",
+    amountCents: SOLO_MONTHLY_LEGACY_CENTS,
+    interval: "month",
+    legacy: true,
+  },
+  "current-yearly": {
+    mode: "current-yearly",
+    amountCents: SOLO_YEARLY_CENTS,
+    interval: "year",
+    legacy: false,
+  },
+  "legacy-yearly": {
+    mode: "legacy-yearly",
+    amountCents: SOLO_YEARLY_LEGACY_CENTS,
+    interval: "year",
+    legacy: true,
+  },
+};
+
+export function parseSoloPriceScenario(raw?: string): SoloPriceScenario {
+  if (!raw) return SOLO_PRICE_SCENARIOS["current-monthly"];
+  if (Object.hasOwn(SOLO_PRICE_SCENARIOS, raw))
+    return SOLO_PRICE_SCENARIOS[raw as SoloPriceMode];
+  throw new Refused(
+    `SOLO_PRICE_MODE must be one of ${Object.keys(SOLO_PRICE_SCENARIOS).join(", ")}`,
+  );
+}
 
 const STRIPE = "https://api.stripe.com";
 const INSTALL = /^i[a-z0-9]{11}$/;
@@ -126,7 +184,7 @@ async function rowOf(db: Db, install: string): Promise<Row | null> {
 async function tierView(db: Db, install: string) {
   const r = (
     await db.all(
-      "SELECT tier, status, trial_ends_at, grace_until, solo_trial_ends_at, solo_status, version FROM tiers WHERE install_id = ?1",
+      "SELECT tier, status, trial_ends_at, grace_until, solo_trial_ends_at, solo_status, unit_amount_cents, price_interval, pricing_legacy, transition_ends_at, has_payment_method, version FROM tiers WHERE install_id = ?1",
       [install],
     )
   )[0];
@@ -232,6 +290,7 @@ export async function advance(
   io: Io,
   call: ReturnType<typeof stripeClient>,
   install: string,
+  scenario: SoloPriceScenario = SOLO_PRICE_SCENARIOS["current-monthly"],
 ): Promise<void> {
   const { db, log } = io;
   const row = await rowOf(db, install);
@@ -298,16 +357,22 @@ export async function advance(
   log(`invoice.amount_paid: ${String(inv.amount_paid)}`);
   log(`invoice.status: ${String(inv.status)}`);
   log(`invoice.currency: ${String(inv.currency)}`);
+  const interval = (price.recurring as Obj | undefined)?.interval;
   log(
-    `solo price: ${String(price.id)} unit_amount ${String(price.unit_amount)} ${String(price.currency)} per ${String((price.recurring as Obj | undefined)?.interval)}`,
+    `solo price: ${String(price.id)} unit_amount ${String(price.unit_amount)} ${String(price.currency)} per ${String(interval)}`,
   );
   log(`tier row (the /tier answer): ${JSON.stringify(tier)}`);
   const ok =
     sub.status === "active" &&
     inv.status === "paid" &&
-    inv.amount_paid === 500 &&
-    inv.amount_paid === price.unit_amount;
-  log(ok ? "PROOF OK: trial ended, $5.00 Solo charge paid" : "PROOF FAILED");
+    inv.amount_paid === scenario.amountCents &&
+    inv.amount_paid === price.unit_amount &&
+    interval === scenario.interval;
+  log(
+    ok
+      ? `PROOF OK: trial ended, $${(scenario.amountCents / 100).toFixed(2)} Solo (${scenario.mode}) charge paid`
+      : "PROOF FAILED",
+  );
   if (!ok) throw new Refused("the proof did not hold");
 }
 
@@ -399,8 +464,12 @@ if (
       e.STRIPE_SECRET_KEY ?? "",
       action === "inspect" ? getOnly(fetch) : fetch,
     );
+    const flagIdx = process.argv.indexOf("--scenario");
+    const scenarioArg =
+      flagIdx !== -1 ? process.argv[flagIdx + 1] : e.SOLO_PRICE_MODE;
+    const scenario = parseSoloPriceScenario(scenarioArg);
     if (action === "inspect") await inspect(io, call, install);
-    else if (action === "advance") await advance(io, call, install);
+    else if (action === "advance") await advance(io, call, install, scenario);
     else await cleanup(io, call, install);
   } catch (err) {
     fail(err instanceof Refused ? err.message : "failed");

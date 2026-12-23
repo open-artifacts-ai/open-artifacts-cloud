@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+// Idempotent subscription pricing snapshot backfill (open-artifacts-cloud#1089).
+//
+// Reads every tiers row that holds a stripe_subscription_id, fetches the live
+// Stripe Subscription (GET /v1/subscriptions/<id>), computes the verified
+// 0014_subscription_pricing snapshot via @oa/billing-core's
+// extractSubscriptionPriceSnapshot, and updates ONLY the 0014 pricing columns.
+//
+// - Dry-run by default: prints planned updates and executes ZERO SQL writes.
+// - Requires explicit `--apply` to persist UPDATE statements.
+// - Never mutates `tier`, `status`, or Stripe subscriptions; never logs
+//   secrets, Stripe customer emails, or raw Stripe response bodies.
+// - Enforces key/env mode parity: staging takes sk_test_/rk_test_; prod takes
+//   rk_live_ ONLY (never sk_live_ or test keys).
+//
+// Usage:
+//   STRIPE_SECRET_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID BILLING_DB_ID \
+//   [STRIPE_PRICE_*] [PER_MEMBER_FROM] \
+//     node scripts/ops/backfill-subscription-pricing.ts staging|prod [--apply]
+
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  extractSubscriptionPriceSnapshot,
+  type SnapshotPriceIds,
+} from "../../packages/billing-core/src/catalog.ts";
+import { type Db, d1, Refused } from "./platform-db.ts";
+
+export { Refused };
+
+const STRIPE = "https://api.stripe.com";
+const TEST_KEY = /^(sk|rk)_test_[A-Za-z0-9]{8,255}$/;
+const LIVE_KEY = /^rk_live_[A-Za-z0-9]{8,255}$/;
+const SUB_ID = /^sub_[A-Za-z0-9]{1,255}$/;
+
+export type BackfillEnv = "staging" | "prod";
+
+export interface BackfillRow {
+  install_id: string;
+  stripe_subscription_id: string;
+  tier: string | null;
+  status: string | null;
+  solo_checked_out: number | null;
+  transition_ends_at: number | null;
+}
+
+export interface BackfillSummary {
+  scanned: number;
+  eligible: number;
+  updated: number;
+  skippedMissing: number;
+  skippedTerminal: number;
+  skippedNoSnapshot: number;
+  apply: boolean;
+}
+
+export interface BackfillOptions {
+  env: BackfillEnv;
+  db: Db;
+  stripeKey: string;
+  prices: SnapshotPriceIds;
+  perMemberFromMs?: number;
+  apply: boolean;
+  fetch?: typeof fetch;
+  now?: () => number;
+  log?: (msg: string) => void;
+}
+
+const SELECT_SUBS_SQL =
+  "SELECT install_id, stripe_subscription_id, tier, status, solo_checked_out, transition_ends_at FROM tiers WHERE stripe_subscription_id IS NOT NULL ORDER BY install_id";
+
+const UPDATE_SNAPSHOT_SQL =
+  "UPDATE tiers SET price_id = ?1, unit_amount_cents = ?2, currency = ?3, price_interval = ?4, interval_count = ?5, price_quantity = ?6, pricing_basis = ?7, price_source_subscription_id = ?8, price_observed_at = ?9, offer_revision = ?10, pricing_legacy = ?11, transition_ends_at = CASE WHEN ?11 = 1 THEN coalesce(transition_ends_at, ?12) ELSE NULL END, has_payment_method = ?13, current_period_end = ?14 WHERE install_id = ?15 AND stripe_subscription_id = ?16";
+
+export function assertStripeKeyForEnv(env: BackfillEnv, key: string): void {
+  if (env === "prod") {
+    if (!LIVE_KEY.test(key))
+      throw new Refused(
+        "prod requires a restricted live key (rk_live_); refusing sk_live_ or test keys",
+      );
+    return;
+  }
+  if (!TEST_KEY.test(key))
+    throw new Refused("staging requires a Stripe test key (sk_test_/rk_test_)");
+}
+
+async function fetchSubscription(
+  subscriptionId: string,
+  env: BackfillEnv,
+  key: string,
+  f: typeof fetch,
+): Promise<Record<string, unknown> | null> {
+  if (!SUB_ID.test(subscriptionId))
+    throw new Refused("invalid stripe_subscription_id in tiers row");
+  const res = await f(`${STRIPE}/v1/subscriptions/${subscriptionId}`, {
+    method: "GET",
+    headers: { authorization: `Bearer ${key}` },
+    redirect: "manual",
+  });
+  if (res.status === 404) return null;
+  if (!res.ok)
+    throw new Refused(
+      `Stripe GET /v1/subscriptions/<id> answered ${res.status}`,
+    );
+  const body = (await res.json()) as Record<string, unknown>;
+  if (typeof body !== "object" || body === null)
+    throw new Refused("malformed Stripe subscription response");
+  if (body.livemode !== (env === "prod"))
+    throw new Refused(
+      `Stripe subscription livemode=${String(body.livemode)} does not match env=${env}`,
+    );
+  return body;
+}
+
+const TERMINAL_STATUSES = new Set(["canceled", "incomplete_expired"]);
+
+export async function backfillSubscriptionPricing(
+  opts: BackfillOptions,
+): Promise<BackfillSummary> {
+  assertStripeKeyForEnv(opts.env, opts.stripeKey);
+  const f = opts.fetch ?? fetch;
+  const now = opts.now ?? (() => Date.now());
+  const log = opts.log ?? (() => {});
+
+  const rows = (await opts.db.all(SELECT_SUBS_SQL)) as unknown as BackfillRow[];
+  const summary: BackfillSummary = {
+    scanned: rows.length,
+    eligible: 0,
+    updated: 0,
+    skippedMissing: 0,
+    skippedTerminal: 0,
+    skippedNoSnapshot: 0,
+    apply: opts.apply,
+  };
+
+  for (const row of rows) {
+    const sub = await fetchSubscription(
+      row.stripe_subscription_id,
+      opts.env,
+      opts.stripeKey,
+      f,
+    );
+    if (!sub) {
+      summary.skippedMissing += 1;
+      log(`${row.install_id}: skipped (subscription missing in Stripe)`);
+      continue;
+    }
+    if (typeof sub.status === "string" && TERMINAL_STATUSES.has(sub.status)) {
+      summary.skippedTerminal += 1;
+      log(`${row.install_id}: skipped (terminal status=${sub.status})`);
+      continue;
+    }
+    const ts = now();
+    const perMember =
+      opts.perMemberFromMs !== undefined &&
+      typeof sub.created === "number" &&
+      Number.isFinite(sub.created) &&
+      sub.created * 1000 >= opts.perMemberFromMs;
+    const snap = extractSubscriptionPriceSnapshot(
+      sub,
+      opts.prices,
+      ts,
+      perMember,
+    );
+    if (!snap) {
+      summary.skippedNoSnapshot += 1;
+      log(`${row.install_id}: skipped (no extractable pricing snapshot)`);
+      continue;
+    }
+    const hasPm: 0 | 1 =
+      snap.hasPaymentMethod === 1 || row.solo_checked_out === 1 ? 1 : 0;
+    summary.eligible += 1;
+    const desc = `amount=${String(snap.unitAmountCents)} ${String(snap.currency)}/${String(snap.priceInterval)} basis=${snap.pricingBasis} legacy=${snap.pricingLegacy} hasPm=${hasPm}`;
+    if (!opts.apply) {
+      log(`${row.install_id}: [dry-run] would backfill (${desc})`);
+      continue;
+    }
+    await opts.db.all(UPDATE_SNAPSHOT_SQL, [
+      snap.priceId,
+      snap.unitAmountCents,
+      snap.currency,
+      snap.priceInterval,
+      snap.intervalCount,
+      snap.priceQuantity,
+      snap.pricingBasis,
+      snap.sourceSubscriptionId,
+      snap.observedAt,
+      snap.offerRevision,
+      snap.pricingLegacy,
+      snap.transitionEndsAt,
+      hasPm,
+      snap.currentPeriodEnd,
+      row.install_id,
+      row.stripe_subscription_id,
+    ]);
+    summary.updated += 1;
+    log(`${row.install_id}: updated (${desc})`);
+  }
+
+  log(
+    `summary (${opts.apply ? "apply" : "dry-run"}): scanned=${summary.scanned} eligible=${summary.eligible} updated=${summary.updated} missing=${summary.skippedMissing} terminal=${summary.skippedTerminal} no_snapshot=${summary.skippedNoSnapshot}`,
+  );
+  return summary;
+}
+
+if (
+  process.argv[1] &&
+  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+) {
+  const fail = (msg: string, code = 1): never => {
+    console.error(`backfill-subscription-pricing: ${msg}`);
+    process.exit(code);
+  };
+  const args = process.argv.slice(2);
+  const envArg = args[0];
+  const rest = args.slice(1);
+  if (envArg !== "staging" && envArg !== "prod")
+    fail("usage: backfill-subscription-pricing.ts staging|prod [--apply]", 2);
+  if (rest.some((a) => a !== "--apply"))
+    fail("usage: backfill-subscription-pricing.ts staging|prod [--apply]", 2);
+  const apply = rest.includes("--apply");
+  const e = process.env;
+  if (!e.CLOUDFLARE_API_TOKEN) fail("CLOUDFLARE_API_TOKEN is required", 2);
+  if (!/^[0-9a-f]{32}$/.test(e.CLOUDFLARE_ACCOUNT_ID ?? ""))
+    fail("CLOUDFLARE_ACCOUNT_ID must be 32 hex", 2);
+  if (
+    !/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(e.BILLING_DB_ID ?? "")
+  )
+    fail("BILLING_DB_ID must be a uuid", 2);
+  const perMemberRaw = Number(e.PER_MEMBER_FROM);
+  const perMemberFromMs =
+    e.PER_MEMBER_FROM && Number.isFinite(perMemberRaw) && perMemberRaw > 0
+      ? perMemberRaw
+      : undefined;
+  try {
+    await backfillSubscriptionPricing({
+      env: envArg,
+      db: d1({
+        token: e.CLOUDFLARE_API_TOKEN,
+        accountId: e.CLOUDFLARE_ACCOUNT_ID as string,
+        databaseId: e.BILLING_DB_ID as string,
+      }),
+      stripeKey: e.STRIPE_SECRET_KEY ?? "",
+      prices: {
+        team: e.STRIPE_PRICE_TEAM || undefined,
+        business: e.STRIPE_PRICE_BUSINESS || undefined,
+        teamYearly: e.STRIPE_PRICE_TEAM_YEARLY || undefined,
+        businessYearly: e.STRIPE_PRICE_BUSINESS_YEARLY || undefined,
+        soloMonthly: e.STRIPE_PRICE_SOLO_MONTHLY || undefined,
+        soloYearly: e.STRIPE_PRICE_SOLO_YEARLY || undefined,
+        soloMonthlyLegacy: e.STRIPE_PRICE_SOLO_MONTHLY_LEGACY || undefined,
+        soloYearlyLegacy: e.STRIPE_PRICE_SOLO_YEARLY_LEGACY || undefined,
+      },
+      perMemberFromMs,
+      apply,
+      log: (s) => console.log(`backfill-subscription-pricing: ${s}`),
+    });
+  } catch (err) {
+    fail(err instanceof Refused ? err.message : "failed");
+  }
+}
