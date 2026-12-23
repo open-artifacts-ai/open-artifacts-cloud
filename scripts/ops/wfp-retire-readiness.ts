@@ -17,10 +17,16 @@
 //      retention window (docs/ops/shared-runtime.md).
 //   5. On staging: `staging_fixture_sets` has a stable `published_target` equal
 //      to `target` (verified in `platform_state` as `platform_verified:<target>`
-//      > 0, `revision > 0`), distinct `installId`s per bound role, zero
-//      dedicated bound roles, and every required retained role backed by a
-//      verified `staging_fixtures` row, `shared_workspaces` row, and active
-//      serving `installs` + `install_lifecycle` test install without holds.
+//      > 0, `revision > 0`), passes full scheduler binding-map validation
+//      (`isRole`, valid installId/generation/slug/testDomain, distinct
+//      `installId`s, zero dedicated bound roles), satisfies scheduler `ENABLED`
+//      evidence (active staging `canary` with `test_hooks = 0` and
+//      `staging_fixtures_rehearsed:v1 > 0`), and backs every required retained
+//      role with scheduler `REGISTERED_SHARED` + `retainedAccess` evidence
+//      (signed `oidc` create job, ready admin `signups` row with
+//      `send_welcome = 0`, verified `staging_fixtures` row, `shared_workspaces`
+//      row, and active serving `installs` + `install_lifecycle` row without
+//      holds). Requires neither an active suite lease nor the expiry switch.
 //   6. Live Cloudflare dispatch namespace reports script_count === 0 AND the
 //      paginated GET /scripts list returns 0 scripts.
 //
@@ -37,6 +43,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isRetainedRole,
+  isRole,
+  type Role,
   requiredRoles,
   slugFor,
   spec,
@@ -127,10 +135,13 @@ export interface StagingSuccessorsStatus {
   target: string | null;
   publishedTarget: string | null;
   targetVerified: boolean;
+  canaryActive: boolean;
+  rehearsed: boolean;
   revision: number | null;
   requiredRoles: string[];
   missingOrUnprovenRoles: string[];
   dedicatedBoundRoles: string[];
+  invalidBoundRoles: string[];
   duplicateInstallIds: string[];
 }
 
@@ -155,7 +166,34 @@ const HEX32_RE = /^[0-9a-f]{32}$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const STABLE_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+const PLATFORM_PRINCIPAL_IDS = new Set(["i000000admin", "i00000signup"]);
+const STAGING_REHEARSED_KEY = "staging_fixtures_rehearsed:v1";
+const REDLINE_ACTOR = "oidc:1444667242";
+const STAGING_TEST_DOMAIN = spec("rl-busa").testDomain;
+const REDLINE_OWNER = `redline-owner@${STAGING_TEST_DOMAIN}`;
 const DISPOSABLE_PURPOSES = new Set(["run", "interactive", "legacy"]);
+
+const isInstallId = (s: unknown): s is string =>
+  typeof s === "string" && INSTALL_ID_RE.test(s);
+
+const isPlatformPrincipalId = (id: unknown): boolean =>
+  typeof id === "string" && PLATFORM_PRINCIPAL_IDS.has(id);
+
+function isValidSchedulerBinding(role: Role, raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const b = raw as Record<string, unknown>;
+  return (
+    isInstallId(b.installId) &&
+    !isPlatformPrincipalId(b.installId) &&
+    typeof b.generation === "number" &&
+    Number.isSafeInteger(b.generation) &&
+    b.generation > 0 &&
+    b.slug === slugFor(role, b.generation) &&
+    b.testDomain === spec(role).testDomain &&
+    (b.topology === "dedicated" || b.topology === "shared")
+  );
+}
 
 const WRITE_SQL_RE =
   /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
@@ -727,10 +765,13 @@ export async function evaluateWfpReadiness(
     target: null,
     publishedTarget: null,
     targetVerified: false,
+    canaryActive: false,
+    rehearsed: false,
     revision: null,
     requiredRoles: [],
     missingOrUnprovenRoles: [],
     dedicatedBoundRoles: [],
+    invalidBoundRoles: [],
     duplicateInstallIds: [],
   };
   if (env === "staging") {
@@ -770,6 +811,29 @@ export async function evaluateWfpReadiness(
       targetVerified = val !== null && val > 0;
     }
 
+    // Match scheduler ENABLED (STAGING_DB canary + rehearsal marker), without
+    // requiring the separate expiry switch or an active suite lease.
+    const enabledRows = await db.all(
+      `SELECT
+         EXISTS (
+           SELECT 1
+           FROM installs
+           WHERE slug = 'canary'
+             AND app_host = 'canary.${ENV_ZONES.staging.app}'
+             AND content_host = 'canary.${ENV_ZONES.staging.content}'
+             AND state = 'active'
+             AND test_hooks = 0
+         ) AS canary_active,
+         EXISTS (
+           SELECT 1
+           FROM platform_state
+           WHERE key = '${STAGING_REHEARSED_KEY}'
+             AND value > 0
+         ) AS rehearsed`,
+    );
+    const canaryActive = toInt(enabledRows[0]?.canary_active) === 1;
+    const rehearsed = toInt(enabledRows[0]?.rehearsed) === 1;
+
     let parsedBindings: Record<string, unknown> | null = null;
     if (typeof setRow?.bindings === "string") {
       try {
@@ -781,47 +845,105 @@ export async function evaluateWfpReadiness(
       }
     }
 
-    // Match fixture-expiry.ts / fixture-set.ts / fixture-credentials.ts
-    // invariants: verified retained staging_fixtures row, shared_workspaces
-    // row, active serving test install at published_target, and zero holds.
-    const provenRows = publishedStable
-      ? await db.all(
-          `SELECT
-             f.install_id,
-             f.role,
-             f.slug,
-             f.generation
-           FROM staging_fixtures f
-           JOIN installs i ON i.id = f.install_id
-           JOIN install_lifecycle l ON l.install_id = i.id
-           JOIN shared_workspaces sw ON sw.install_id = i.id
-           WHERE f.environment = 'staging'
-             AND f.topology = 'shared'
-             AND f.purpose = 'redline'
-             AND f.role_state = 'retained'
-             AND f.verified_version = ?1
-             AND f.operator_hold = 0
-             AND f.migration_held = 0
-             AND f.repair IS NULL
-             AND f.retire_at IS NULL
-             AND f.expiry_started_at IS NULL
-             AND f.expiry_verified_at IS NULL
-             AND i.state = 'active'
-             AND i.topology = 'shared'
-             AND i.test_hooks = 1
-             AND i.slug = f.slug
-             AND i.version = ?1
-             AND i.app_host = f.slug || '.${ENV_ZONES.staging.app}'
-             AND i.content_host = f.slug || '.${ENV_ZONES.staging.content}'
-             AND l.serving_mode = 'serving'
-             AND l.suspended_at IS NULL
-             AND l.deleted_at IS NULL
-             AND l.discarded_at IS NULL
-             AND length(sw.sealed) > 0
-             AND sw.login_change IS NULL`,
-          [publishedTarget],
-        )
-      : [];
+    // Intersect existing release, hold, identity and lifecycle checks with the
+    // scheduler's REGISTERED_SHARED + retainedAccess("0") conditions (matching
+    // admin signup with send_welcome=0, signed OIDC create job, owner_email,
+    // inputs_hash, native shared resource markers, shared_workspaces, and
+    // published staging_fixture_sets binding), without requiring an active
+    // suite lease or the separate expiry switch.
+    const provenRows =
+      publishedStable && parsedBindings !== null
+        ? await db.all(
+            `SELECT
+               f.install_id,
+               f.role,
+               f.slug,
+               f.generation
+             FROM staging_fixtures f
+             JOIN installs i
+               ON i.id = f.install_id
+              AND i.inputs_hash = f.signup_id
+              AND i.slug = f.slug
+             JOIN signups s
+               ON s.signup_id = f.signup_id
+              AND s.install_id = i.id
+              AND s.slug = f.slug
+             JOIN jobs c
+               ON c.id = s.signup_id
+              AND c.install_id = i.id
+              AND c.signup_id = s.signup_id
+             JOIN install_lifecycle l
+               ON l.install_id = i.id
+             JOIN shared_workspaces sw
+               ON sw.install_id = i.id
+             WHERE f.environment = 'staging'
+               AND f.provenance = 'create'
+               AND f.topology = 'shared'
+               AND f.purpose = 'redline'
+               AND f.role IN ('rl-busa', 'rl-busb', 'rl-agents')
+               AND f.run_id IS NULL
+               AND f.role_state = 'retained'
+               AND f.slug = CASE f.generation WHEN 1 THEN f.role ELSE f.role || '-g' || f.generation END
+               AND f.verified_version = ?1
+               AND f.operator_hold = 0
+               AND f.migration_held = 0
+               AND f.repair IS NULL
+               AND f.retire_at IS NULL
+               AND f.expiry_started_at IS NULL
+               AND f.expiry_verified_at IS NULL
+               AND i.state = 'active'
+               AND i.topology = 'shared'
+               AND i.test_hooks = 1
+               AND i.rl_ns < 0
+               AND i.d1_id IS NULL
+               AND i.kv_id IS NULL
+               AND i.version = ?1
+               AND i.app_host = f.slug || '.${ENV_ZONES.staging.app}'
+               AND i.content_host = f.slug || '.${ENV_ZONES.staging.content}'
+               AND i.owner_email = '${REDLINE_OWNER}'
+               AND s.topology = 'shared'
+               AND s.test_hooks = 1
+               AND s.source = 'admin'
+               AND s.owner_sub IS NULL
+               AND s.send_welcome = 0
+               AND s.status = 'ready'
+               AND c.kind = 'create'
+               AND c.workflow = 'provision_install'
+               AND c.actor_kind = 'oidc'
+               AND c.actor_key = f.created_by
+               AND c.actor_key = '${REDLINE_ACTOR}'
+               AND c.status = 'done'
+               AND l.source = 'admin'
+               AND l.owner_sub IS NULL
+               AND l.serving_mode = 'serving'
+               AND l.suspended_at IS NULL
+               AND l.deleted_at IS NULL
+               AND l.discarded_at IS NULL
+               AND length(sw.sealed) > 0
+               AND sw.login_change IS NULL
+               AND EXISTS (
+                 SELECT 1
+                 FROM staging_fixture_sets, json_each(bindings) b
+                 WHERE environment = 'staging'
+                   AND revision > 0
+                   AND target = published_target
+                   AND target = f.verified_version
+                   AND json_valid(bindings)
+                   AND EXISTS (
+                     SELECT 1
+                     FROM platform_state
+                     WHERE key = 'platform_verified:' || staging_fixture_sets.target
+                       AND value > 0
+                   )
+                   AND b.key = f.role
+                   AND json_extract(b.value, '$.installId') = i.id
+                   AND json_extract(b.value, '$.generation') = f.generation
+                   AND json_extract(b.value, '$.slug') = f.slug
+                   AND json_extract(b.value, '$.topology') = 'shared'
+               )`,
+            [publishedTarget],
+          )
+        : [];
 
     const provenByRole = new Map<
       string,
@@ -838,14 +960,26 @@ export async function evaluateWfpReadiness(
     }
 
     const dedicatedBoundRoles: string[] = [];
+    const invalidBoundRoles: string[] = [];
     const missingOrUnprovenRoles: string[] = [];
     const duplicateInstallIdSet = new Set<string>();
     const seenInstallIds = new Map<string, string>();
 
     if (parsedBindings) {
+      // Validate the entire binding map exactly as scheduler checkSet does
+      // (every key must be a manifest role with valid binding shape and unique
+      // installId), plus require zero dedicated bindings for WfP retirement.
       for (const [role, entry] of Object.entries(parsedBindings)) {
-        const b = entry as { topology?: unknown; installId?: unknown } | null;
-        if (b?.topology !== "shared") dedicatedBoundRoles.push(role);
+        const b =
+          entry !== null && typeof entry === "object" && !Array.isArray(entry)
+            ? (entry as Record<string, unknown>)
+            : null;
+        if (!isRole(role) || !isValidSchedulerBinding(role, b)) {
+          invalidBoundRoles.push(role);
+        }
+        if (b?.topology === "dedicated") {
+          dedicatedBoundRoles.push(role);
+        }
         if (typeof b?.installId === "string" && b.installId.length > 0) {
           if (seenInstallIds.has(b.installId)) {
             duplicateInstallIdSet.add(b.installId);
@@ -854,6 +988,7 @@ export async function evaluateWfpReadiness(
           }
         }
       }
+      invalidBoundRoles.sort();
       dedicatedBoundRoles.sort();
 
       for (const role of requiredRetainedRoles) {
@@ -869,23 +1004,18 @@ export async function evaluateWfpReadiness(
           generation !== null && generation > 0
             ? slugFor(role, generation)
             : null;
-        const expectedTestDomain = spec(role).testDomain;
         const proven = provenByRole.get(role);
         const installId =
           typeof entry?.installId === "string" ? entry.installId : null;
 
         const entryValid =
-          entry !== null &&
-          entry !== undefined &&
-          entry.topology === "shared" &&
+          isValidSchedulerBinding(role, entry) &&
+          entry?.topology === "shared" &&
           installId !== null &&
-          installId.length > 0 &&
           !duplicateInstallIdSet.has(installId) &&
           generation !== null &&
           generation > 0 &&
           expectedSlug !== null &&
-          entry.slug === expectedSlug &&
-          entry.testDomain === expectedTestDomain &&
           proven !== undefined &&
           proven.installId === installId &&
           proven.slug === expectedSlug &&
@@ -903,10 +1033,13 @@ export async function evaluateWfpReadiness(
     const ok =
       targetMatchesPublished &&
       targetVerified &&
+      canaryActive &&
+      rehearsed &&
       revision !== null &&
       revision > 0 &&
       parsedBindings !== null &&
       dedicatedBoundRoles.length === 0 &&
+      invalidBoundRoles.length === 0 &&
       duplicateInstallIds.length === 0 &&
       missingOrUnprovenRoles.length === 0;
     stagingSuccessors = {
@@ -915,14 +1048,21 @@ export async function evaluateWfpReadiness(
       target,
       publishedTarget,
       targetVerified,
+      canaryActive,
+      rehearsed,
       revision,
       requiredRoles: requiredRetainedRoles,
       missingOrUnprovenRoles,
       dedicatedBoundRoles,
+      invalidBoundRoles,
       duplicateInstallIds,
     };
     if (!ok) {
       const reasons: string[] = [];
+      if (!canaryActive)
+        reasons.push("staging canary install missing or inactive");
+      if (!rehearsed)
+        reasons.push(`${STAGING_REHEARSED_KEY} missing or not positive`);
       if (!targetStable) reasons.push(`target=${String(target)} is not stable`);
       if (!publishedStable)
         reasons.push(
@@ -939,6 +1079,8 @@ export async function evaluateWfpReadiness(
       if (revision === null || revision <= 0)
         reasons.push(`revision=${String(revision)}`);
       if (parsedBindings === null) reasons.push("bindings JSON invalid");
+      if (invalidBoundRoles.length > 0)
+        reasons.push(`invalid bound roles: ${invalidBoundRoles.join(", ")}`);
       if (dedicatedBoundRoles.length > 0)
         reasons.push(
           `dedicated bound roles: ${dedicatedBoundRoles.join(", ")}`,

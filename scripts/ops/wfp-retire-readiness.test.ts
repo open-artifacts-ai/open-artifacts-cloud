@@ -71,6 +71,8 @@ function insertInstall(
     state?: "creating" | "active" | "upgrading" | "deleting" | "deleted";
     version?: string;
     testHooks?: 0 | 1;
+    ownerEmail?: string;
+    inputsHash?: string;
     d1Id?: string | null;
     kvId?: string | null;
     rlNs?: number;
@@ -91,24 +93,74 @@ function insertInstall(
       `INSERT INTO installs
        (id, slug, app_host, content_host, owner_email, d1_id, kv_id, version, rl_ns,
         test_hooks, inputs_hash, state, created_at, updated_at, topology, lease, lease_until)
-       VALUES (?, ?, ?, ?, 'owner@example.test', ?, ?, ?, ?, ?, 'hash', ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       o.id,
       o.slug,
       `${o.slug}.${zones.app}`,
       `${o.slug}.${zones.content}`,
+      o.ownerEmail ?? "owner@example.test",
       o.d1Id ?? null,
       o.kvId ?? null,
       o.version ?? "0.623.0",
       rlNs,
       o.testHooks ?? 0,
+      o.inputsHash ?? "hash",
       o.state ?? "active",
       T0 - 10_000,
       T0 - 10_000,
       topology,
       o.lease ?? null,
       o.leaseUntil ?? null,
+    );
+}
+
+function insertSignup(
+  sqlite: DatabaseSync,
+  o: {
+    signupId: string;
+    slug: string;
+    installId: string | null;
+    jobId?: string;
+    source?: "admin" | "self-serve";
+    ownerSub?: string | null;
+    vars?: Record<string, unknown>;
+    version?: string | null;
+    testHooks?: 0 | 1;
+    sendWelcome?: 0 | 1;
+    status?:
+      | "pending"
+      | "queued"
+      | "waiting_cap"
+      | "creating"
+      | "ready"
+      | "failed";
+    topology?: "dedicated" | "shared";
+  },
+) {
+  sqlite
+    .prepare(
+      `INSERT INTO signups
+       (signup_id, source, owner_sub, slug, install_id, job_id, vars, version,
+        test_hooks, send_welcome, status, topology, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      o.signupId,
+      o.source ?? "admin",
+      o.ownerSub ?? null,
+      o.slug,
+      o.installId,
+      o.jobId ?? o.signupId,
+      JSON.stringify(o.vars ?? { TEST_DOMAIN: "oa-redline-a.fyi" }),
+      o.version ?? "0.623.0",
+      o.testHooks ?? 1,
+      o.sendWelcome ?? 0,
+      o.status ?? "ready",
+      o.topology ?? "shared",
+      T0 - 10_000,
+      T0 - 10_000,
     );
 }
 
@@ -183,7 +235,13 @@ function insertJob(
   o: {
     id: string;
     installId: string;
+    signupId?: string | null;
     kind?: string;
+    workflow?: "provision_install" | "manage_install" | "none";
+    actorKind?: "admin" | "token" | "user" | "oidc" | "system";
+    actorKey?: string;
+    actorLabel?: string;
+    requestId?: string;
     status: "queued" | "running" | "done" | "failed";
     args?: Record<string, unknown>;
     finishedAt?: number | null;
@@ -192,16 +250,20 @@ function insertJob(
   sqlite
     .prepare(
       `INSERT INTO jobs
-       (id, kind, workflow, install_id, actor_kind, actor_key, actor_label,
+       (id, kind, workflow, install_id, signup_id, actor_kind, actor_key, actor_label,
         request_id, body_hash, args, status, created_at, finished_at, updated_at)
-       VALUES (?, ?, 'manage_install', ?, 'admin', 'admin:a@example.test', 'a@example.test',
-               ?, 'bh', ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'bh', ?, ?, ?, ?, ?)`,
     )
     .run(
       o.id,
       o.kind ?? "update",
+      o.workflow ?? "manage_install",
       o.installId,
-      `req_${o.id}`,
+      o.signupId ?? null,
+      o.actorKind ?? "admin",
+      o.actorKey ?? "admin:a@example.test",
+      o.actorLabel ?? "a@example.test",
+      o.requestId ?? `req_${o.id}`,
       JSON.stringify(o.args ?? {}),
       o.status,
       T0 - 5_000,
@@ -241,12 +303,30 @@ function seedProvenStagingSuccessors(
   sqlite: DatabaseSync,
   version = "0.623.0",
 ) {
+  // Active staging canary with test_hooks = 0 (scheduler STAGING_DB).
+  insertInstall(sqlite, {
+    id: "icanary00001",
+    slug: "canary",
+    env: "staging",
+    topology: "shared",
+    state: "active",
+    version,
+    testHooks: 0,
+  });
+  // Platform verification + combined rehearsal marker (scheduler VERIFIED + ENABLED).
+  // Deliberately omits staging_fixture_expiry_enabled:v1 and any active suite lease.
   sqlite
     .prepare(
       `INSERT INTO platform_state (key, value, updated_at)
        VALUES (?, ?, ?)`,
     )
     .run(`platform_verified:${version}`, T0, T0);
+  sqlite
+    .prepare(
+      `INSERT INTO platform_state (key, value, updated_at)
+       VALUES ('staging_fixtures_rehearsed:v1', ?, ?)`,
+    )
+    .run(T0, T0);
 
   const bindings: Record<string, unknown> = {};
   for (const r of STAGING_SUCCESSOR_ROLES) {
@@ -258,12 +338,37 @@ function seedProvenStagingSuccessors(
       state: "active",
       version,
       testHooks: 1,
+      ownerEmail: "redline-owner@oa-redline-a.fyi",
+      inputsHash: r.signupId,
     });
     insertLifecycle(sqlite, {
       installId: r.id,
       servingMode: "serving",
     });
     insertSharedWorkspace(sqlite, r.id);
+    insertSignup(sqlite, {
+      signupId: r.signupId,
+      slug: r.slug,
+      installId: r.id,
+      version,
+      testHooks: 1,
+      sendWelcome: 0,
+      status: "ready",
+      topology: "shared",
+    });
+    insertJob(sqlite, {
+      id: r.signupId,
+      installId: r.id,
+      signupId: r.signupId,
+      kind: "create",
+      workflow: "provision_install",
+      actorKind: "oidc",
+      actorKey: "oidc:1444667242",
+      actorLabel: "open-artifacts-ai/open-artifacts-cloud",
+      requestId: `create-${r.signupId}`,
+      status: "done",
+      finishedAt: T0 - 9_000,
+    });
     sqlite
       .prepare(
         `INSERT INTO staging_fixtures
@@ -482,10 +587,13 @@ describe("evaluateWfpReadiness", () => {
       target: "0.623.0",
       publishedTarget: "0.623.0",
       targetVerified: true,
+      canaryActive: true,
+      rehearsed: true,
       revision: 4,
       requiredRoles: ["rl-agents", "rl-busa", "rl-busb"],
       missingOrUnprovenRoles: [],
       dedicatedBoundRoles: [],
+      invalidBoundRoles: [],
       duplicateInstallIds: [],
     });
     expect(report.counts).toEqual({
@@ -808,6 +916,252 @@ describe("evaluateWfpReadiness", () => {
       expect(staleInstall.ready).toBe(false);
       expect(staleInstall.stagingSuccessors.missingOrUnprovenRoles).toEqual([
         "rl-agents",
+      ]);
+    });
+  });
+
+  describe("scheduler retainedAccess + checkSet parity", () => {
+    const loadSchedulerHelpers = async () => {
+      const credsUrl = new URL(
+        "../../apps/scheduler/src/provapi/fixture-credentials.ts",
+        import.meta.url,
+      ).href;
+      const registryUrl = new URL(
+        "../../apps/scheduler/src/provapi/fixture-registry.ts",
+        import.meta.url,
+      ).href;
+      const { retainedAccess } = (await import(credsUrl)) as {
+        retainedAccess: (revoke: string) => string;
+      };
+      const { checkSet } = (await import(registryUrl)) as {
+        checkSet: (text: string, required?: Set<string>) => unknown;
+      };
+      return { retainedAccess, checkSet };
+    };
+
+    const runParity = async (mutate?: (sqlite: DatabaseSync) => void) => {
+      const { retainedAccess, checkSet } = await loadSchedulerHelpers();
+      const { sqlite, db } = makePlatformDb();
+      seedProvenStagingSuccessors(sqlite);
+      mutate?.(sqlite);
+
+      const schedulerRoles = (
+        sqlite
+          .prepare(`SELECT f.role FROM ${retainedAccess("0")} ORDER BY f.role`)
+          .all() as Array<{ role: string }>
+      ).map((r) => r.role);
+
+      const setRow = sqlite
+        .prepare(
+          "SELECT bindings FROM staging_fixture_sets WHERE environment = 'staging'",
+        )
+        .get() as { bindings: string } | undefined;
+      let checkSetOk = false;
+      if (setRow) {
+        try {
+          checkSet(setRow.bindings, new Set());
+          checkSetOk = true;
+        } catch {
+          checkSetOk = false;
+        }
+      }
+
+      const report = await evaluateWfpReadiness({
+        env: "staging",
+        db,
+        namespaceReader: emptyNs(),
+        now: AFTER_168H,
+      });
+      return { sqlite, schedulerRoles, checkSetOk, report };
+    };
+
+    it("1. positive working 3-role seed passes scheduler retainedAccess, checkSet, and readiness without active lease or expiry switch", async () => {
+      const { sqlite, schedulerRoles, checkSetOk, report } = await runParity();
+
+      const leaseCount = (
+        sqlite
+          .prepare("SELECT count(*) AS n FROM staging_fixture_leases")
+          .get() as { n: number }
+      ).n;
+      const expirySwitch = sqlite
+        .prepare(
+          "SELECT value FROM platform_state WHERE key = 'staging_fixture_expiry_enabled:v1'",
+        )
+        .get();
+      expect(leaseCount).toBe(0);
+      expect(expirySwitch).toBeUndefined();
+
+      expect(schedulerRoles).toEqual(["rl-agents", "rl-busa", "rl-busb"]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(true);
+      expect(report.stagingSuccessors.ok).toBe(true);
+    });
+
+    it("2. removing ONLY canary drops scheduler to 0 roles and readiness to false", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          sqlite.prepare("DELETE FROM installs WHERE slug = 'canary'").run();
+        },
+      );
+      expect(schedulerRoles).toEqual([]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.canaryActive).toBe(false);
+    });
+
+    it("3. removing ONLY rehearsal marker drops scheduler to 0 roles and readiness to false", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          sqlite
+            .prepare(
+              "DELETE FROM platform_state WHERE key = 'staging_fixtures_rehearsed:v1'",
+            )
+            .run();
+        },
+      );
+      expect(schedulerRoles).toEqual([]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.rehearsed).toBe(false);
+    });
+
+    it("4. changing ONLY rl-agents signup send_welcome to 1 drops scheduler to 2 roles and readiness to false", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          sqlite
+            .prepare(
+              "UPDATE signups SET send_welcome = 1 WHERE install_id = 'isharedagnt1'",
+            )
+            .run();
+        },
+      );
+      expect(schedulerRoles).toEqual(["rl-busa", "rl-busb"]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-agents",
+      ]);
+    });
+
+    it("5. failing ONLY rl-busa create job drops scheduler to 2 roles and readiness to false", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          sqlite
+            .prepare(
+              "UPDATE jobs SET status = 'failed' WHERE id = '01J0000000000000000000BUSA'",
+            )
+            .run();
+        },
+      );
+      expect(schedulerRoles).toEqual(["rl-agents", "rl-busb"]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+    });
+
+    it("6. removing ONLY rl-busb signup drops scheduler to 2 roles and readiness to false", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          sqlite
+            .prepare(
+              "DELETE FROM signups WHERE signup_id = '01J0000000000000000000BUSB'",
+            )
+            .run();
+        },
+      );
+      expect(schedulerRoles).toEqual(["rl-agents", "rl-busa"]);
+      expect(checkSetOk).toBe(true);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
+      ]);
+    });
+
+    it("7. adding an unknown key with topology='shared' to bindings fails checkSet and readiness", async () => {
+      const { schedulerRoles, checkSetOk, report } = await runParity(
+        (sqlite) => {
+          const row = sqlite
+            .prepare(
+              "SELECT bindings FROM staging_fixture_sets WHERE environment = 'staging'",
+            )
+            .get() as { bindings: string };
+          const bindings = JSON.parse(row.bindings) as Record<string, unknown>;
+          bindings["rl-unknown"] = {
+            installId: "iunknown0001",
+            generation: 1,
+            slug: "rl-unknown",
+            topology: "shared",
+            testDomain: "oa-redline-a.fyi",
+          };
+          sqlite
+            .prepare(
+              "UPDATE staging_fixture_sets SET bindings = ? WHERE environment = 'staging'",
+            )
+            .run(JSON.stringify(bindings));
+        },
+      );
+      expect(schedulerRoles).toEqual(["rl-agents", "rl-busa", "rl-busb"]);
+      expect(checkSetOk).toBe(false);
+      expect(report.ready).toBe(false);
+      expect(report.stagingSuccessors.ok).toBe(false);
+      expect(report.stagingSuccessors.invalidBoundRoles).toEqual([
+        "rl-unknown",
+      ]);
+    });
+
+    it("also rejects platform principal installId on an extra known role and owner_email/inputs_hash drift", async () => {
+      const principal = await runParity((sqlite) => {
+        const row = sqlite
+          .prepare(
+            "SELECT bindings FROM staging_fixture_sets WHERE environment = 'staging'",
+          )
+          .get() as { bindings: string };
+        const bindings = JSON.parse(row.bindings) as Record<string, unknown>;
+        bindings["rl-a"] = {
+          installId: "i000000admin",
+          generation: 1,
+          slug: "rl-a",
+          topology: "shared",
+          testDomain: "guests.oa-redline-a.fyi",
+        };
+        sqlite
+          .prepare(
+            "UPDATE staging_fixture_sets SET bindings = ? WHERE environment = 'staging'",
+          )
+          .run(JSON.stringify(bindings));
+      });
+      expect(principal.checkSetOk).toBe(false);
+      expect(principal.report.ready).toBe(false);
+      expect(principal.report.stagingSuccessors.invalidBoundRoles).toEqual([
+        "rl-a",
+      ]);
+
+      const badOwner = await runParity((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE installs SET owner_email = 'other@example.test' WHERE id = 'isharedbusa1'",
+          )
+          .run();
+      });
+      expect(badOwner.schedulerRoles).toEqual(["rl-agents", "rl-busb"]);
+      expect(badOwner.report.ready).toBe(false);
+      expect(badOwner.report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busa",
+      ]);
+
+      const badHash = await runParity((sqlite) => {
+        sqlite
+          .prepare(
+            "UPDATE installs SET inputs_hash = 'wrong-hash' WHERE id = 'isharedbusb1'",
+          )
+          .run();
+      });
+      expect(badHash.schedulerRoles).toEqual(["rl-agents", "rl-busa"]);
+      expect(badHash.report.ready).toBe(false);
+      expect(badHash.report.stagingSuccessors.missingOrUnprovenRoles).toEqual([
+        "rl-busb",
       ]);
     });
   });
