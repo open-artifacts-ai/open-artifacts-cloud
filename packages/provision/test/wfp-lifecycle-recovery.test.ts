@@ -868,18 +868,21 @@ describe("the binding id audit, stage 1 (#1137)", () => {
   it("fails open when the settings read throws in a var change", async () => {
     const s = setup();
     const inst = keep(await s.p.create(input()));
+    const base = s.cfWith();
     let reads = 0;
     const p = s.mk({
       cf: {
-        ...s.cfWith(),
-        scriptSettings: () => {
+        ...base,
+        scriptSettings: (target, script) => {
           reads++;
+          // First read is pre-flight liveInstall; second read is bindingIdAudit.
+          if (reads === 1) return base.scriptSettings(target, script);
           return Promise.reject(new TypeError("down"));
         },
       },
     });
     await p.updateVars(inst.id, {});
-    expect(reads).toBe(1);
+    expect(reads).toBe(2);
     expect(lines(s, inst.id)).toHaveLength(1);
   });
 

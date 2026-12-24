@@ -1127,3 +1127,95 @@ it("backfills BYOK_ENCRYPTION_KEY on shared->dedicated if absent in legacy seale
     /^[A-Za-z0-9_-]{64}$/,
   );
 });
+
+it("refuses shared->dedicated when BYOK_ENCRYPTION_KEY is absent and exported snapshot has active ai_byok_credentials, retaining shared source; allows empty and tombstone-only snapshots", async () => {
+  const { seal } = await import("../../src/tenant-config.js");
+  const BYOK_TABLE_SQL = `CREATE TABLE IF NOT EXISTS ai_byok_credentials (
+    scope_owner TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    key_ciphertext TEXT,
+    key_version TEXT,
+    key_last4 TEXT,
+    fallback_to_oa_credits INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL,
+    tombstone INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`;
+
+  for (const fixture of [
+    "active_row",
+    "empty_table",
+    "tombstone_only",
+  ] as const) {
+    const { w, id, run, db, script, hosts } = await setup();
+    db?.exec(BYOK_TABLE_SQL);
+    if (fixture === "tombstone_only") {
+      db?.exec(`INSERT INTO ai_byok_credentials
+        (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+        VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', NULL, NULL, NULL, 0, 2, 1, 1, 2)`);
+    }
+    await run("migrate_to_shared");
+    // Strip BYOK_ENCRYPTION_KEY from sealed config to simulate a legacy shared install.
+    const current = (await workspace(w.ctx.env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = current.tenant.vars;
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(
+        await seal(w.ctx.env, {
+          ...current,
+          tenant: { installId: id, vars: legacyVars },
+        }),
+        id,
+      );
+
+    if (fixture === "active_row") {
+      // Inject an active credential into the exported shared snapshot.
+      const prevExport = w.ctx.env.SHARED_CONTROL?.exportSnapshot;
+      if (!prevExport) throw new Error("missing exportSnapshot");
+      const { readSnapshot, snapshotStream } = await import("@oa/provision");
+      w.ctx.env.SHARED_CONTROL!.exportSnapshot = async (installId: string) => {
+        const snap = await readSnapshot(await prevExport(installId));
+        const byokTable = snap.find((t) => t.name === "ai_byok_credentials");
+        if (!byokTable) throw new Error("missing ai_byok_credentials table");
+        byokTable.rows.push(
+          byokTable.columns.map((col) => {
+            if (col === "scope_owner") return "org";
+            if (col === "provider") return "openai";
+            if (col === "endpoint") return "https://api.openai.com/v1";
+            if (col === "model") return "gpt-4o";
+            if (col === "key_ciphertext") return "1.sealedcipher";
+            if (col === "key_version") return "1";
+            if (col === "key_last4") return "1234";
+            if (col === "fallback_to_oa_credits") return 0;
+            if (col === "revision") return 1;
+            if (col === "tombstone") return 0;
+            return 1;
+          }),
+        );
+        return snapshotStream(snap);
+      };
+
+      await expect(run("migrate_to_dedicated")).rejects.toThrow();
+      expect(w.install(id)?.topology).toBe("shared");
+      expect(w.status(id)?.serving_mode).toBe("serving");
+      expect(hosts()).toEqual([`shared:${id}`, `shared:${id}`]);
+      const refusedAudit = w.db
+        .prepare(
+          "SELECT detail FROM hosted_audit WHERE install_id=? AND action='job.refused' ORDER BY id DESC LIMIT 1",
+        )
+        .get(id) as { detail: string } | undefined;
+      expect(JSON.parse(refusedAudit?.detail ?? "{}")).toMatchObject({
+        code: "byok_key_missing_with_active_credentials",
+      });
+    } else {
+      await run("migrate_to_dedicated");
+      expect(w.install(id)?.topology).toBe("dedicated");
+      expect(script()?.secrets.get("BYOK_ENCRYPTION_KEY")).toMatch(
+        /^[A-Za-z0-9_-]{64}$/,
+      );
+    }
+  }
+});

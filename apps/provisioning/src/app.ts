@@ -31,6 +31,10 @@ import { limit, limitRoute } from "./limits.js";
 import { handleMcp } from "./mcp/index.js";
 import { isRefusal } from "./principal.js";
 import { refuse } from "./refuse.js";
+import {
+  BACKFILL_BYOK_KEY_PATH_RE,
+  backfillByokKey,
+} from "./routes/backfill-byok-key.js";
 import { BETA_PATH_RE, betaApi } from "./routes/beta.js";
 import { BUSINESS_PATH_RE, businessApi } from "./routes/business.js";
 import { CLAIM_FREE_PATH, freeClaim } from "./routes/claim-free.js";
@@ -276,6 +280,8 @@ async function route(
   const tierPath = host === "admin" ? SET_TIER_PATH_RE.exec(path) : null;
   const topologyPath =
     host === "admin" ? MIGRATE_TOPOLOGY_PATH_RE.exec(path) : null;
+  const backfillByokKeyPath =
+    host === "admin" ? BACKFILL_BYOK_KEY_PATH_RE.exec(path) : null;
   const revokeSelftestPath =
     host === "admin" ? REVOKE_SELFTEST_TOKENS_PATH_RE.exec(path) : null;
   const customDomainPath =
@@ -284,7 +290,13 @@ async function route(
       : host === "api"
         ? CUSTOM_DOMAIN_API_PATH_RE.exec(path)
         : null;
-  if (tierPath || topologyPath || revokeSelftestPath || customDomainPath) {
+  if (
+    tierPath ||
+    topologyPath ||
+    backfillByokKeyPath ||
+    revokeSelftestPath ||
+    customDomainPath
+  ) {
     if (customDomainPath && env.CUSTOM_DOMAINS_DEPLOY !== "on")
       return notFound();
     if (req.method !== "POST") return methodNotAllowed("POST");
@@ -294,15 +306,18 @@ async function route(
       clientIp(req),
       tierPath?.[1] ??
         topologyPath?.[1] ??
+        backfillByokKeyPath?.[1] ??
         revokeSelftestPath?.[1] ??
         customDomainPath?.[1],
       topologyPath
         ? "topology"
-        : revokeSelftestPath
-          ? "revoke_selftest"
-          : customDomainPath
-            ? "custom_domain"
-            : "tier",
+        : backfillByokKeyPath
+          ? "backfill_byok_key"
+          : revokeSelftestPath
+            ? "revoke_selftest"
+            : customDomainPath
+              ? "custom_domain"
+              : "tier",
       host,
     );
   }
@@ -482,7 +497,12 @@ async function operatorRoute(
   env: Env,
   ip: string,
   installId: string | undefined,
-  kind: "tier" | "topology" | "revoke_selftest" | "custom_domain",
+  kind:
+    | "tier"
+    | "topology"
+    | "backfill_byok_key"
+    | "revoke_selftest"
+    | "custom_domain",
   host: HostKind = "admin",
 ): Promise<Response> {
   const p = await authenticate(req, env, host);
@@ -507,6 +527,19 @@ async function operatorRoute(
     }
     if (kind === "topology") {
       const r = await migrateTopology(
+        env,
+        p,
+        installId,
+        () => readJsonBody(req),
+        { kind: "http", client: { ip, host: new URL(req.url).hostname } },
+      );
+      return Response.json(r.body, {
+        status: r.status,
+        headers: { "cache-control": "no-store", ...r.headers },
+      });
+    }
+    if (kind === "backfill_byok_key") {
+      const r = await backfillByokKey(
         env,
         p,
         installId,

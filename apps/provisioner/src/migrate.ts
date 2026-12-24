@@ -19,6 +19,7 @@ import {
   type Snapshot,
   sha256Hex,
   snapshotDigest,
+  snapshotHasActiveByokCredentials,
   snapshotStream,
   type Topology,
   verifyDigest,
@@ -152,7 +153,7 @@ function hasActiveByokRotation(
 ): boolean {
   const version = vars.BYOK_ENCRYPTION_KEY_VERSION?.trim();
   return Boolean(
-    (version && version !== "1") ||
+    (version && (version !== "1" || !vars.BYOK_ENCRYPTION_KEY)) ||
       vars.BYOK_ENCRYPTION_KEY_PREVIOUS ||
       vars.BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION,
   );
@@ -396,6 +397,23 @@ export async function migrate(
         ).run();
         throw refused("byok_rotation_active");
       }
+      if (
+        !data.tenant.vars.BYOK_ENCRYPTION_KEY &&
+        typeof control.hasActiveByokCredentials === "function" &&
+        (await control.hasActiveByokCredentials(id))
+      ) {
+        await auditStatement(
+          ctx,
+          job.installId,
+          "job.refused",
+          {
+            jobId: job.jobId,
+            code: "byok_key_missing_with_active_credentials",
+          },
+          job.jobId,
+        ).run();
+        throw refused("byok_key_missing_with_active_credentials");
+      }
       const promotion = await promotionFor(data);
       const existing = await cf.d1Get(n.d1);
       if (d1 && existing && existing !== d1)
@@ -518,6 +536,22 @@ export async function migrate(
         throw refused("byok_rotation_active");
       }
       const snapshot = await readSnapshot(await control.exportSnapshot(id));
+      if (
+        !data.tenant.vars.BYOK_ENCRYPTION_KEY &&
+        snapshotHasActiveByokCredentials(snapshot)
+      ) {
+        await auditStatement(
+          ctx,
+          job.installId,
+          "job.refused",
+          {
+            jobId: job.jobId,
+            code: "byok_key_missing_with_active_credentials",
+          },
+          job.jobId,
+        ).run();
+        throw refused("byok_key_missing_with_active_credentials");
+      }
       // Leave the retained source WorkspaceDbDO untouched so purgeRetainedShared
       // still drains its vectors from the shared index; reset only the
       // destination snapshot imported into dedicated D1.

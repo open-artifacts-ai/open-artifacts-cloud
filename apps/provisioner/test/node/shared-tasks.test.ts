@@ -67,7 +67,7 @@ vi.mock("@oa/server/src/multitenant/index.ts", () => ({
 // @ts-expect-error ESM Worker adapter has no ambient .d.ts
 import * as shared from "../../shared/index.mjs";
 
-const { AssistantAgent, DirectorySync, SharedTasks } = shared;
+const { AssistantAgent, DirectorySync, SharedTasks, WorkspaceDbDO } = shared;
 
 const INSTALL_ID = "i123456789ab";
 
@@ -289,6 +289,52 @@ describe("SharedTasks semantic recall purge & reconcile (P0-2)", () => {
     runtimeMock.reconcileTenantRecall = undefined;
     await expect(tasks.reconcileRecall(INSTALL_ID, [])).rejects.toThrow(
       "Recall reconcile unavailable",
+    );
+  });
+});
+
+describe("WorkspaceDbDO & SharedTasks hasActiveByokCredentials (open-artifacts#5711)", () => {
+  it("distinguishes missing table, empty table, tombstone-only, and active credential rows without mutating used state", () => {
+    const kvPut = vi.fn();
+    const runWith = (tableRows: unknown[], credRows: unknown[]) => {
+      const exec = vi.fn((sql: string) => ({
+        toArray: () => (sql.includes("sqlite_master") ? tableRows : credRows),
+      }));
+      const dobj = new WorkspaceDbDO();
+      (dobj as unknown as { ctx: unknown }).ctx = {
+        storage: { sql: { exec }, kv: { put: kvPut } },
+      };
+      return { dobj, exec };
+    };
+
+    expect(runWith([], []).dobj.hasActiveByokCredentials()).toBe(false);
+    expect(
+      runWith(
+        [{ name: "ai_byok_credentials" }],
+        [],
+      ).dobj.hasActiveByokCredentials(),
+    ).toBe(false);
+    expect(
+      runWith(
+        [{ name: "ai_byok_credentials" }],
+        [{ 1: 1 }],
+      ).dobj.hasActiveByokCredentials(),
+    ).toBe(true);
+    expect(kvPut).not.toHaveBeenCalled();
+
+    const hasActiveByokCredentials = vi.fn(() => true);
+    const tasks = new SharedTasks(
+      {},
+      {
+        WORKSPACE_DB: {
+          getByName: vi.fn(() => ({ hasActiveByokCredentials })),
+        },
+      },
+    );
+    expect(tasks.hasActiveByokCredentials(INSTALL_ID)).toBe(true);
+    expect(hasActiveByokCredentials).toHaveBeenCalledOnce();
+    expect(() => tasks.hasActiveByokCredentials("bad-id")).toThrow(
+      "Invalid workspace",
     );
   });
 });

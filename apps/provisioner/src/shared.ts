@@ -23,9 +23,11 @@ import {
   parseBusSlugs,
   parseHostsValue,
   platformNames,
+  readSnapshot,
   registryDomains,
   registryEntry,
   registryKey,
+  snapshotHasActiveByokCredentials,
   TURNSTILE_TEST_KEYS,
   validateHostedVars,
   withDefaultVars,
@@ -1730,6 +1732,121 @@ export async function setSharedCustomDomain(
   };
 }
 
+const BYOK_ROTATION_KEYS = [
+  "BYOK_ENCRYPTION_KEY_VERSION",
+  "BYOK_ENCRYPTION_KEY_PREVIOUS",
+  "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION",
+] as const;
+
+async function assertNoActiveSharedByokCredentials(
+  control: NonNullable<OpsCtx["env"]["SHARED_CONTROL"]>,
+  id: string,
+): Promise<void> {
+  if (typeof control.hasActiveByokCredentials === "function") {
+    if (await control.hasActiveByokCredentials(id)) {
+      throw new StepRefusal(
+        "invalid_state",
+        "byok_key_missing_with_active_credentials",
+      );
+    }
+    return;
+  }
+  if (typeof control.exportSnapshot === "function") {
+    const snapshot = await readSnapshot(await control.exportSnapshot(id));
+    if (snapshotHasActiveByokCredentials(snapshot)) {
+      throw new StepRefusal(
+        "invalid_state",
+        "byok_key_missing_with_active_credentials",
+      );
+    }
+    return;
+  }
+  throw new StepRefusal("invalid_state", "byok_credential_check_unavailable");
+}
+
+/**
+ * Idempotent rollout helper for existing shared workspaces (open-artifacts#5711):
+ * - If `BYOK_ENCRYPTION_KEY` is already present, returns `{ status: "already_present" }`
+ *   without mutating sealed config, D1, or KV (keeping the existing key stable).
+ * - If `BYOK_ENCRYPTION_KEY` is absent, refuses partial rotation vars, proves no
+ *   active `ai_byok_credentials` rows exist in `WorkspaceDbDO` (missing table, empty,
+ *   and tombstone-only rows are valid legacy states), mints a fresh 48-byte key,
+ *   updates `shared_workspaces.sealed` + `installs.row_version` atomically without
+ *   altering login/OAuth/tier/custom-domain settings, and publishes routes/registries.
+ */
+export async function backfillSharedByokKey(
+  ctx: OpsCtx,
+  id: string,
+): Promise<{ status: "already_present" | "backfilled" }> {
+  const b = bindings(ctx);
+  const { data, row } = await workspace(ctx.env, id, "manage");
+  if (row.state !== "active" || row.topology !== "shared")
+    throw new StepRefusal(
+      "invalid_state",
+      "install is not an active shared workspace",
+    );
+  if (isolatedVars(data.tenant.vars))
+    throw new StepRefusal("invalid_state", "install is a test-hooks fixture");
+  if (row.vars !== data.settings)
+    throw new StepRefusal("invalid_state", "shared workspace settings drift");
+  if (data.tenant.vars.BYOK_ENCRYPTION_KEY) {
+    return { status: "already_present" };
+  }
+  if (BYOK_ROTATION_KEYS.some((k) => Boolean(data.tenant.vars[k]))) {
+    throw new StepRefusal("invalid_state", "byok_rotation_without_key");
+  }
+  await assertNoActiveSharedByokCredentials(b.SHARED_CONTROL, id);
+  const next: SealedWorkspace = {
+    tenant: {
+      installId: id,
+      vars: { ...data.tenant.vars, BYOK_ENCRYPTION_KEY: newSecret() },
+    },
+    broker: data.broker,
+    settings: data.settings,
+  };
+  await ownedHosts(ctx, next.tenant);
+  const sealed = await seal(ctx.env, next);
+  const now = ctx.io.now();
+  const db = ctx.env.PLATFORM_DB;
+  const result = await db.batch([
+    db
+      .prepare(
+        `UPDATE shared_workspaces
+         SET sealed = ?1
+         WHERE install_id = ?2 AND sealed = ?3
+           AND EXISTS (
+             SELECT 1 FROM installs
+             WHERE id = ?2 AND topology = 'shared' AND state = 'active' AND vars = ?4
+           )`,
+      )
+      .bind(sealed, id, row.sealed, row.vars),
+    db
+      .prepare(
+        `UPDATE installs
+         SET updated_at = ?1, row_version = row_version + 1
+         WHERE id = ?2 AND topology = 'shared' AND state = 'active' AND vars = ?3
+           AND EXISTS (
+             SELECT 1 FROM shared_workspaces
+             WHERE install_id = ?2 AND sealed = ?4
+           )`,
+      )
+      .bind(now, id, row.vars, sealed),
+  ]);
+  if (result[0]?.meta.changes !== 1 || result[1]?.meta.changes !== 1) {
+    throw new StepRefusal("invalid_state", "concurrent workspace mutation");
+  }
+  const mode: HostsMode =
+    row.deleted_at !== null
+      ? "closed"
+      : row.suspended_at !== null
+        ? "paused"
+        : "serving";
+  await publish(ctx, next, mode, false, row.slug, {
+    preservePendingHosts: true,
+  });
+  return { status: "backfilled" };
+}
+
 export async function refreshShared(
   ctx: OpsCtx,
   id: string,
@@ -1757,14 +1874,17 @@ export async function refreshShared(
   if (data.tenant.vars.DIRECTORY_TOKEN_KEY)
     identity.DIRECTORY_TOKEN_KEY = data.tenant.vars.DIRECTORY_TOKEN_KEY;
   // Preserve BYOK encryption key and any active rotation vars across edits;
-  // render() backfills BYOK_ENCRYPTION_KEY for older workspaces lacking one.
-  for (const key of [
-    "BYOK_ENCRYPTION_KEY",
-    "BYOK_ENCRYPTION_KEY_VERSION",
-    "BYOK_ENCRYPTION_KEY_PREVIOUS",
-    "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION",
-  ]) {
+  // render() backfills BYOK_ENCRYPTION_KEY for older workspaces lacking one,
+  // but only after proving no active ai_byok_credentials rows exist.
+  for (const key of ["BYOK_ENCRYPTION_KEY", ...BYOK_ROTATION_KEYS]) {
     if (data.tenant.vars[key]) identity[key] = data.tenant.vars[key];
+  }
+  const b = bindings(ctx);
+  if (!identity.BYOK_ENCRYPTION_KEY) {
+    if (BYOK_ROTATION_KEYS.some((k) => Boolean(identity[k]))) {
+      throw new StepRefusal("invalid_state", "byok_rotation_without_key");
+    }
+    await assertNoActiveSharedByokCredentials(b.SHARED_CONTROL, id);
   }
   const slug = row.slug;
   const vars = await render(ctx, slug, settings, identity);
@@ -1773,7 +1893,6 @@ export async function refreshShared(
     broker: data.broker,
     settings: canonicalJson(settings),
   };
-  const b = bindings(ctx);
   // Reject domain mismatches before rotating the stored settings or sessions.
   await ownedHosts(ctx, next.tenant);
   const sealed = await seal(ctx.env, next);

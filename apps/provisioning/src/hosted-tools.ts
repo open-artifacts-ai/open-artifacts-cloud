@@ -5,6 +5,11 @@ import { ApiError } from "./errors.js";
 import { limit } from "./limits.js";
 import type { Principal } from "./principal.js";
 import {
+  BACKFILL_BYOK_KEY_TOOL,
+  BackfillByokKeyInput,
+  backfillByokKey,
+} from "./routes/backfill-byok-key.js";
+import {
   AllowInput,
   ApproveInput,
   add,
@@ -205,6 +210,26 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
         ? `emailed ${String(b.email)}`
         : `failed to email ${String(b.email)}: ${String(b.emailError ?? "send_failed")}`,
   ),
+  {
+    name: BACKFILL_BYOK_KEY_TOOL,
+    description:
+      "Idempotently backfill BYOK_ENCRYPTION_KEY in a legacy shared workspace's sealed config without modifying login, OAuth, tier, or custom-domain settings. No-ops if a key is already present; refuses if active ai_byok_credentials rows exist without a key.",
+    input: BackfillByokKeyInput,
+    annotations: { ...WRITE, idempotentHint: true },
+    async run(env, principal, { id, ...body }, client) {
+      const r = await backfillByokKey(env, principal, id, body, {
+        kind: "mcp",
+        tool: BACKFILL_BYOK_KEY_TOOL,
+        clientVersion: client.version,
+      });
+      const result = r.body as Record<string, unknown>;
+      return {
+        body: result,
+        text: json(result),
+        replayed: r.headers["oa-idempotent-replay"] === "1",
+      };
+    },
+  },
   {
     name: MIGRATE_TOOL,
     description:

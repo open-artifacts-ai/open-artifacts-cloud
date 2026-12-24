@@ -1921,6 +1921,348 @@ describe("BYOK encryption key (open-artifacts#5711)", () => {
       before.get("SESSION_SECRET"),
     );
   });
+
+  const KV = "BYOK_ENCRYPTION_KEY_VERSION";
+  const KP = "BYOK_ENCRYPTION_KEY_PREVIOUS";
+  const KPV = "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION";
+  const BYOK_TABLE_SQL = `CREATE TABLE IF NOT EXISTS ai_byok_credentials (
+    scope_owner TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    key_ciphertext TEXT,
+    key_version TEXT,
+    key_last4 TEXT,
+    fallback_to_oa_credits INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL,
+    tombstone INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`;
+  const installDb = (s: ReturnType<typeof setup>, id: string) => {
+    const row = s
+      .db()
+      .prepare("SELECT d1_id FROM installs WHERE id = ?")
+      .get(id) as { d1_id: string };
+    const entry = s.fake.d1.get(row.d1_id);
+    if (!entry) throw new Error(`missing D1 for ${id}`);
+    return entry.db;
+  };
+
+  it("preserves supported BYOK rotation secrets through upgrade (0.23.0 -> 0.24.0 -> 0.24.2), updateVars, and rollback while still refusing unrelated secrets", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input("rotsec")));
+    const origKey = s.scriptOf(inst.id)?.secrets.get(K) as string;
+    const prevKey = "p".repeat(64);
+    const seedRotation = () => {
+      const sc = s.scriptOf(inst.id);
+      if (!sc) throw new Error("missing script");
+      sc.secrets.set(KV, "2");
+      sc.secrets.set(KP, prevKey);
+      sc.secrets.set(KPV, "1");
+    };
+    const expectRotation = () => {
+      const sc = s.scriptOf(inst.id);
+      expect(sc?.secrets.get(K)).toBe(origKey);
+      expect(sc?.secrets.get(KV)).toBe("2");
+      expect(sc?.secrets.get(KP)).toBe(prevKey);
+      expect(sc?.secrets.get(KPV)).toBe("1");
+    };
+    seedRotation();
+
+    // Upgrade 0.23.0 -> 0.24.0 (same schema, rollbackable) preserves all 4 rotation secrets.
+    const up0 = keep(await s.p.upgrade(inst.id, "0.24.0"));
+    expect(up0).toMatchObject({ ok: true, rolledBack: false });
+    expect(up0.prodDirty).toBeUndefined();
+    expectRotation();
+
+    // updateVars preserves all 4 rotation secrets intact.
+    expect(
+      keep(await s.p.updateVars(inst.id, { EMAIL_DAILY_CAP: "60" })),
+    ).toMatchObject({ ok: true });
+    expectRotation();
+
+    // Rollback 0.24.0 -> 0.23.0 succeeds cleanly and preserves all 4 rotation secrets.
+    const rb = keep(await s.p.rollback(inst.id));
+    expect(rb).toMatchObject({ ok: true, rolledBack: true });
+    expect(rb.prodDirty).toBeUndefined();
+    expectRotation();
+
+    // Upgrade 0.23.0 -> 0.24.2 (with migration, matching R1 repro) succeeds cleanly.
+    const up2 = keep(await s.p.upgrade(inst.id, "0.24.2"));
+    expect(up2).toMatchObject({ ok: true, rolledBack: false });
+    expect(up2.prodDirty).toBeUndefined();
+    expectRotation();
+
+    // An unrelated extra secret MUST still fail verify_clean with prodDirty: true.
+    const s2 = setup();
+    const inst2 = keep(await s2.p.create(input("rotdirty")));
+    const sc2 = s2.scriptOf(inst2.id);
+    if (!sc2) throw new Error("missing script");
+    sc2.secrets.set(KV, "2");
+    sc2.secrets.set(KP, prevKey);
+    sc2.secrets.set(KPV, "1");
+    sc2.secrets.set("UNRELATED_SECRET", "nope");
+    const dirty = keep(await s2.p.upgrade(inst2.id, "0.24.2"));
+    expect(dirty).toMatchObject({
+      ok: false,
+      rolledBack: false,
+      forwardFix: true,
+      prodDirty: true,
+    });
+    expect(dirty.reason).toContain("secret UNRELATED_SECRET is not expected");
+  });
+
+  it("preserves plain_text BYOK rotation version bindings alongside secret_text keys through upgrade, updateVars, and rollback", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input("rotplain")));
+    const sc0 = s.scriptOf(inst.id);
+    if (!sc0) throw new Error("missing script");
+    const origKey = sc0.secrets.get(K) as string;
+    const prevKey = "q".repeat(64);
+    sc0.secrets.set(KP, prevKey);
+    (
+      sc0.metadata.bindings as { type: string; name: string; text?: string }[]
+    ).push(
+      { type: "plain_text", name: KV, text: "2" },
+      { type: "plain_text", name: KPV, text: "1" },
+    );
+
+    const checkPlain = () => {
+      const sc = s.scriptOf(inst.id);
+      if (!sc) throw new Error("missing script");
+      const bs = sc.metadata.bindings as {
+        type: string;
+        name: string;
+        text?: string;
+      }[];
+      expect(bs.find((b) => b.name === KV)).toEqual({
+        type: "plain_text",
+        name: KV,
+        text: "2",
+      });
+      expect(bs.find((b) => b.name === KPV)).toEqual({
+        type: "plain_text",
+        name: KPV,
+        text: "1",
+      });
+      expect(sc.secrets.get(K)).toBe(origKey);
+      expect(sc.secrets.get(KP)).toBe(prevKey);
+    };
+
+    expect(keep(await s.p.upgrade(inst.id, "0.24.0"))).toMatchObject({
+      ok: true,
+      rolledBack: false,
+    });
+    checkPlain();
+
+    expect(
+      keep(await s.p.updateVars(inst.id, { EMAIL_DAILY_CAP: "75" })),
+    ).toMatchObject({ ok: true });
+    checkPlain();
+
+    expect(keep(await s.p.rollback(inst.id))).toMatchObject({
+      ok: true,
+      rolledBack: true,
+    });
+    checkPlain();
+
+    expect(keep(await s.p.upgrade(inst.id, "0.24.2"))).toMatchObject({
+      ok: true,
+      rolledBack: false,
+    });
+    checkPlain();
+  });
+
+  it("refuses unsupported BYOK binding types and invalid rotation combinations BEFORE any mutation", async () => {
+    const cases: {
+      label: string;
+      mutate: (
+        sc: NonNullable<ReturnType<ReturnType<typeof setup>["scriptOf"]>>,
+      ) => void;
+      match: RegExp;
+    }[] = [
+      {
+        label: "BYOK_ENCRYPTION_KEY_PREVIOUS as plain_text",
+        mutate: (sc) => {
+          sc.secrets.set(KV, "2");
+          (
+            sc.metadata.bindings as {
+              type: string;
+              name: string;
+              text?: string;
+            }[]
+          ).push({
+            type: "plain_text",
+            name: KP,
+            text: "p".repeat(64),
+          });
+        },
+        match: /BYOK_ENCRYPTION_KEY_PREVIOUS must be a secret_text binding/,
+      },
+      {
+        label: "BYOK_ENCRYPTION_KEY_VERSION as kv_namespace",
+        mutate: (sc) => {
+          (
+            sc.metadata.bindings as {
+              type: string;
+              name: string;
+              namespace_id?: string;
+            }[]
+          ).push({
+            type: "kv_namespace",
+            name: KV,
+            namespace_id: "0".repeat(32),
+          });
+        },
+        match:
+          /BYOK_ENCRYPTION_KEY_VERSION has unsupported binding type kv_namespace/,
+      },
+      {
+        label: "BYOK_ENCRYPTION_KEY_PREVIOUS without BYOK_ENCRYPTION_KEY",
+        mutate: (sc) => {
+          sc.secrets.delete(K);
+          sc.secrets.set(KV, "2");
+          sc.secrets.set(KP, "p".repeat(64));
+        },
+        match:
+          /BYOK rotation bindings cannot be set without BYOK_ENCRYPTION_KEY/,
+      },
+      {
+        label:
+          "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION without BYOK_ENCRYPTION_KEY_PREVIOUS",
+        mutate: (sc) => {
+          sc.secrets.set(KV, "2");
+          sc.secrets.set(KPV, "1");
+        },
+        match:
+          /BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION requires BYOK_ENCRYPTION_KEY_PREVIOUS/,
+      },
+      {
+        label:
+          "BYOK_ENCRYPTION_KEY_PREVIOUS without BYOK_ENCRYPTION_KEY_VERSION",
+        mutate: (sc) => {
+          sc.secrets.set(KP, "p".repeat(64));
+        },
+        match:
+          /BYOK_ENCRYPTION_KEY_PREVIOUS requires BYOK_ENCRYPTION_KEY_VERSION/,
+      },
+      {
+        label: "identical plain_text current and previous rotation versions",
+        mutate: (sc) => {
+          sc.secrets.set(KP, "p".repeat(64));
+          (
+            sc.metadata.bindings as {
+              type: string;
+              name: string;
+              text?: string;
+            }[]
+          ).push(
+            { type: "plain_text", name: KV, text: "2" },
+            { type: "plain_text", name: KPV, text: "2" },
+          );
+        },
+        match: /must differ during rotation/,
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const s = setup();
+      const inst = keep(await s.p.create(input(`badrot${i}`)));
+      const sc = s.scriptOf(inst.id);
+      if (!sc) throw new Error("missing script");
+      c.mutate(sc);
+      const uploadsBefore = uploads(s.fake).length;
+      const err = await fails(s.p.upgrade(inst.id, "0.24.2"));
+      expect(err, c.label).toBeInstanceOf(ProvisionRefused);
+      expect(err.message, c.label).toMatch(c.match);
+      // Zero script uploads occurred (refused before mutation, not prodDirty).
+      expect(uploads(s.fake).length, c.label).toBe(uploadsBefore);
+      expect(
+        s
+          .db()
+          .prepare("SELECT version, state FROM installs WHERE id = ?")
+          .get(inst.id) as { version: string; state: string },
+        c.label,
+      ).toEqual({ version: "0.23.0", state: "active" });
+    }
+  });
+
+  it("refuses dedicated backfill before mutation when active ai_byok_credentials exist, across upgrade, updateVars, and rollback", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input("byokguard")));
+    // Upgrade once so rollback also has a valid previous version.
+    expect(keep(await s.p.upgrade(inst.id, "0.24.0"))).toMatchObject({
+      ok: true,
+    });
+    const sc = s.scriptOf(inst.id);
+    if (!sc) throw new Error("missing script");
+    sc.secrets.delete(K);
+
+    const db = installDb(s, inst.id);
+    db.exec(BYOK_TABLE_SQL);
+    db.exec(`INSERT INTO ai_byok_credentials
+      (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+      VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', '1.sealed', '1', '1234', 0, 1, 0, 1, 1)`);
+
+    const uploadsBefore = uploads(s.fake).length;
+    for (const op of [
+      () => s.p.upgrade(inst.id, "0.24.2"),
+      () => s.p.updateVars(inst.id, { EMAIL_DAILY_CAP: "40" }),
+      () => s.p.rollback(inst.id),
+    ]) {
+      const err = await fails(op());
+      expect(err).toBeInstanceOf(ProvisionRefused);
+      expect(err.message).toContain("byok_key_missing_with_active_credentials");
+      expect(uploads(s.fake).length).toBe(uploadsBefore);
+      expect(sc.secrets.has(K)).toBe(false);
+    }
+
+    // Tombstone row with non-null key_ciphertext is ALSO refused fail-closed.
+    db.exec("DROP TABLE ai_byok_credentials");
+    db.exec(BYOK_TABLE_SQL);
+    db.exec(`INSERT INTO ai_byok_credentials
+      (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+      VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', '1.dangling', '1', '1234', 0, 2, 1, 1, 2)`);
+    const errDangling = await fails(s.p.upgrade(inst.id, "0.24.2"));
+    expect(errDangling).toBeInstanceOf(ProvisionRefused);
+    expect(errDangling.message).toContain(
+      "byok_key_missing_with_active_credentials",
+    );
+    expect(uploads(s.fake).length).toBe(uploadsBefore);
+  });
+
+  it("allows dedicated BYOK backfill for missing-table, empty-table, and tombstone-only fixtures", async () => {
+    for (const fixture of [
+      "missing_table",
+      "empty_table",
+      "tombstone_only",
+    ] as const) {
+      const s = setup();
+      const inst = keep(await s.p.create(input(`leg${fixture.slice(0, 5)}`)));
+      const sc = s.scriptOf(inst.id);
+      if (!sc) throw new Error("missing script");
+      sc.secrets.delete(K);
+      const db = installDb(s, inst.id);
+      if (fixture === "missing_table") {
+        db.exec("DROP TABLE IF EXISTS ai_byok_credentials");
+      } else {
+        db.exec(BYOK_TABLE_SQL);
+        db.exec("DELETE FROM ai_byok_credentials");
+      }
+      if (fixture === "tombstone_only") {
+        db.exec(`INSERT INTO ai_byok_credentials
+          (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+          VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', NULL, NULL, NULL, 0, 2, 1, 1, 2)`);
+      }
+      const up = keep(await s.p.upgrade(inst.id, "0.24.2"));
+      expect(up, fixture).toMatchObject({ ok: true, rolledBack: false });
+      expect(s.scriptOf(inst.id)?.secrets.get(K), fixture).toMatch(
+        /^[A-Za-z0-9_-]{64}$/,
+      );
+    }
+  });
 });
 
 describe("push keys (#3024 step 7)", () => {

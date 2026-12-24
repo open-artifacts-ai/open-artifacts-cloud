@@ -1,11 +1,11 @@
 import { configOf } from "@oa/provision/shared";
-import { describe, expect, it } from "vitest";
 import {
   byokStorageReady,
   openByokKey,
   sealByokKey,
-} from "../../server/src/ai/byok-crypto.js";
-import { withTenantEnv } from "../../server/src/multitenant/env.js";
+} from "@oa/server/src/ai/byok-crypto.ts";
+import { withTenantEnv } from "@oa/server/src/multitenant/env.ts";
+import { describe, expect, it } from "vitest";
 
 // Verifies in workerd that the shared-app runtime forwards BYOK_ENCRYPTION_KEY
 // (and optional rotation vars) from TenantConfig into per-tenant env and can

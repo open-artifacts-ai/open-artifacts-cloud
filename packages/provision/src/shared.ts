@@ -145,6 +145,9 @@ export interface DoTransfer {
 /** ManageInstall update action for atomic custom-subdomain bind/unbind (cloud #1090). */
 export const CUSTOM_DOMAIN_ACTION = "set_custom_domain";
 
+/** ManageInstall update action for idempotent shared BYOK_ENCRYPTION_KEY backfill (open-artifacts#5711). */
+export const BACKFILL_BYOK_KEY_ACTION = "backfill_byok_key";
+
 export {
   MAX_SELFTEST_REVOKE_TOKENS,
   parseSelftestRevokeTargets,

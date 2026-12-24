@@ -49,6 +49,7 @@ export interface SharedEnv {
       id: string,
       input: RevokeSelftestTokensInput,
     ): Promise<RevokeSelftestTokensResult>;
+    hasActiveByokCredentials?(id: string): Promise<boolean>;
   };
 }
 

@@ -132,3 +132,17 @@ Rollout in production is gated per-install by the Quonfig flag `memory.semantic_
 ## AI Gateway routing (cloud #1044)
 
 Both shared Apps bind `AI_GATEWAY_ID` as a `plain_text` var in `apps/provisioner/shared/wrangler.jsonc`: `oa-staging` on `oa-s-shared-app` and `oa-prod` on `oa-p-shared-app`. Requests made through the Worker `AI` binding (`env.AI.run(..., { gateway: { id } })` and `env.AI.gateway(id).run(...)`) are pre-authenticated within the Cloudflare account, so no `cf-aig-authorization` header or `CF_AIG_TOKEN` secret is required even when gateway authentication is enabled (`authentication: true`). `deploy-shared-app.sh` rejects cross-environment `AI_GATEWAY_ID` values before build/deploy and verifies the exact `plain_text` binding on post-deploy `--release` and `--bootstrap` read-back (while keeping pre-deploy `--probe` compatible with existing Workers).
+
+## Workspace BYOK encryption key rollout (open-artifacts #5711)
+
+New shared workspaces mint a per-workspace 48-byte `BYOK_ENCRYPTION_KEY` in their sealed config at creation. Pre-BYOK shared workspaces retain their existing sealed config on ordinary lookup and scheduled maintenance (which only updates `installs.version`).
+
+Before enabling the `ai.byok` Quonfig flag for an existing shared workspace, run the idempotent BYOK key backfill without altering any login, OAuth, tier, or custom-domain settings:
+
+- Hosted MCP tool `backfill_shared_byok_key` (OAuth token with `installs:write`), or
+- Admin session `POST /api/v1/installs/<id>/backfill-byok-key` with `{ "confirmSlug", "reason", "requestId" }`.
+
+`ManageInstall` runs `backfillSharedByokKey`:
+- If `BYOK_ENCRYPTION_KEY` is already present in sealed config, it returns `already_present` without rewriting D1, sealed config, or KV (the existing key remains stable on repeat runs).
+- If `BYOK_ENCRYPTION_KEY` is absent, it queries `WorkspaceDbDO.hasActiveByokCredentials` via `SharedControl` and refuses fail-closed (`byok_key_missing_with_active_credentials`) if any non-tombstoned row or non-null `key_ciphertext` exists in `ai_byok_credentials`. Missing-table, empty-table, and tombstone-only (`tombstone = 1 AND key_ciphertext IS NULL`) workspaces mint a fresh key, commit `shared_workspaces.sealed` and `installs.row_version` atomically, and publish routes/registries.
+- The same active-credential guard also protects legacy shared settings refreshes (`refreshShared`), shared-to-dedicated promotions (`migrate_to_dedicated`, pre-flight and post-drain snapshot), and dedicated Worker upgrades, var updates, and rollbacks.
