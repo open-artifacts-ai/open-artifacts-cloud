@@ -86,12 +86,16 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
 ]);
 
 // #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
-// Exact flag and route matches only; never allows removing other default-off flags or routes.
+// #4984 (open-artifacts#5787): Reviewed removal of unused bus.send_only feature
+// per Leo's pick `disable_and_remove` (9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc).
+// Exact flag, route, and rate-limit matches only; never allows removing other default-off flags,
+// routes, or rate limits, or shrinking arbitrary rate-limit route lists.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
   { defaultEnabled: false; tier: "internal" }
 > = new Map([
   ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
+  ["bus.send_only", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {
@@ -100,11 +104,98 @@ const AI_WATCH_ROUTE_RULE: Rule = {
   interactive: true,
   runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
 };
-const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map([
+const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map<
+  string,
+  Rule
+>([
   ["GET /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
   ["POST /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
   ["POST /api/v1/ai/watches/:id/stop", AI_WATCH_ROUTE_RULE],
+  [
+    "POST /bus/send",
+    {
+      auth: "signed",
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
+  [
+    "PUT /api/v1/bus/send-keys/:name",
+    {
+      auth: "org",
+      action: "mcp.connect",
+      interactive: true,
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
+  [
+    "DELETE /api/v1/bus/send-keys/:name",
+    {
+      auth: "user",
+      interactive: true,
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
 ]);
+
+// #4984 (open-artifacts#5787; Leo's pick `disable_and_remove` on 9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc):
+// Reviewed removal of the bus.send_only per-IP rate limit and removal of the
+// deleted PUT /api/v1/bus/send-keys/:name route from busWrite.
+const REVIEWED_REMOVED_RATE_LIMITS: ReadonlyMap<string, RateLimit> = new Map([
+  [
+    "busSend",
+    {
+      binding: "RL_ANON",
+      prefix: "bus-send:ip:",
+      routes: ["POST /bus/send"],
+      scope: "ip",
+    },
+  ],
+]);
+
+const BUS_WRITE_RATE_LIMIT_KEY = "busWrite";
+const BUS_WRITE_RATE_LIMIT_AFTER: RateLimit = {
+  binding: "RL_ANON",
+  prefix: "bus-write:u:",
+  routes: [
+    "DELETE /api/v1/bus/links/:id",
+    "DELETE /api/v1/bus/reach/:id",
+    "DELETE /api/v1/bus/roles/:id",
+    "DELETE /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/machines/:id/install-now",
+    "POST /api/v1/bus/roles",
+    "POST /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/roles/cleared/acknowledge",
+    "POST /api/v1/bus/roles/proposals/:id",
+    "POST /api/v1/me/system-asks/:id/answer",
+    "PUT /api/v1/bus/links",
+    "PUT /api/v1/bus/reach",
+    "PUT /api/v1/bus/roles",
+    "PUT /api/v1/bus/run-version",
+    "PUT /api/v1/bus/updates-paused",
+  ],
+  scope: "user",
+};
+const BUS_WRITE_RATE_LIMIT_BEFORE: RateLimit = {
+  ...BUS_WRITE_RATE_LIMIT_AFTER,
+  routes: [
+    "DELETE /api/v1/bus/links/:id",
+    "DELETE /api/v1/bus/reach/:id",
+    "DELETE /api/v1/bus/roles/:id",
+    "DELETE /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/machines/:id/install-now",
+    "POST /api/v1/bus/roles",
+    "POST /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/roles/cleared/acknowledge",
+    "POST /api/v1/bus/roles/proposals/:id",
+    "POST /api/v1/me/system-asks/:id/answer",
+    "PUT /api/v1/bus/links",
+    "PUT /api/v1/bus/reach",
+    "PUT /api/v1/bus/roles",
+    "PUT /api/v1/bus/run-version",
+    "PUT /api/v1/bus/send-keys/:name",
+    "PUT /api/v1/bus/updates-paused",
+  ],
+};
 
 // #1048: Reviewed template binding additions (public #5463; AI_GATEWAY_ID wired by cloud #1045,
 // RL_GITHUB_READ and RL_GITHUB_WEBHOOK bound in shared/redline configs and preserved on WfP).
@@ -558,6 +649,13 @@ function compatibleRemoval(
       isDeepStrictEqual(base.routes[key], removedRoute)
     );
   }
+  if (table === "rateLimits") {
+    const removedRateLimit = REVIEWED_REMOVED_RATE_LIMITS.get(key);
+    return (
+      removedRateLimit !== undefined &&
+      isDeepStrictEqual(base.rateLimits[key], removedRateLimit)
+    );
+  }
   return false;
 }
 
@@ -608,6 +706,14 @@ function compatibleChange(
       next.routes[key],
       base,
       next,
+    );
+  }
+  if (table === "rateLimits") {
+    return (
+      key === BUS_WRITE_RATE_LIMIT_KEY &&
+      isDeepStrictEqual(base.rateLimits[key], BUS_WRITE_RATE_LIMIT_BEFORE) &&
+      isDeepStrictEqual(next.rateLimits[key], BUS_WRITE_RATE_LIMIT_AFTER) &&
+      !Object.hasOwn(next.runtimeFlags ?? {}, "bus.send_only")
     );
   }
   if (table === "tools") {
