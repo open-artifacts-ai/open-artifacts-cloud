@@ -971,12 +971,13 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
     }
   });
 
-  it("#937: bus send and a fresh prefix on a parameterized route need no cloud row", () => {
+  it("#937: existing rate limit and a fresh prefix on a parameterized route need no cloud row", () => {
     const data = structuredClone(pinnedContract().data);
-    delete data.rateLimits.busSend;
-    const send = req("POST", `${A.app}/bus/send`);
-    expect(rateClassifier(data).classify(send, T).known).toBe(false);
-    data.rateLimits.busSend = pinnedContract().data.rateLimits.busSend;
+    delete data.rateLimits.oauthRegister;
+    const register = req("POST", `${A.app}/oauth/register`);
+    expect(rateClassifier(data).classify(register, T).known).toBe(false);
+    data.rateLimits.oauthRegister =
+      pinnedContract().data.rateLimits.oauthRegister;
     data.routes["POST /api/v1/tasks/:id/run"] = { auth: "user" };
     data.rateLimits.task = {
       prefix: "tasks:",
@@ -987,9 +988,9 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
     const { classify: run } = rateClassifier(
       parseHostedContract(JSON.stringify(data)),
     );
-    expect(run(send, T)).toEqual({
+    expect(run(register, T)).toEqual({
       known: true,
-      keys: [`bus-send:ip:${A.installId}`],
+      keys: [`reg:ip:${A.installId}`],
     });
     expect(
       run(req("POST", `${B.app}/api/v1/tasks/abc/run?q=1`), T).keys,
@@ -1005,7 +1006,7 @@ describe("drift: the server's RL_ANON keys against KEY_TABLE", () => {
 
   it("refuses a widened exemption, even with the reviewed stable ID", () => {
     const data = structuredClone(pinnedContract().data);
-    data.rateLimits.testHook.routes.push("POST /bus/send");
+    data.rateLimits.testHook.routes.push("POST /oauth/register");
     const changed = parseHostedContract(JSON.stringify(data));
     expect(() => rateClassifier(changed)).toThrow(/exemption/);
   });
