@@ -1,8 +1,19 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import {
   LEGACY_OFFER_REVISION,
   LEGACY_TRANSITION_MS,
@@ -12,6 +23,7 @@ import {
   assertStripeKeyForEnv,
   backfillSubscriptionPricing,
   Refused,
+  runBackfillCli,
 } from "./backfill-subscription-pricing.ts";
 import { loadMigrations } from "./platform-db.ts";
 
@@ -149,6 +161,12 @@ describe("backfillSubscriptionPricing", () => {
       skippedMissing: 0,
       skippedTerminal: 0,
       skippedNoSnapshot: 0,
+      legacy: 1,
+      current: 0,
+      withPm: 1,
+      withoutPm: 0,
+      hasTransitionEnd: 1,
+      byInterval: { month: 1, year: 0 },
       apply: false,
     });
     expect(writes).toEqual([]);
@@ -315,6 +333,12 @@ describe("backfillSubscriptionPricing", () => {
       skippedMissing: 1,
       skippedTerminal: 1,
       skippedNoSnapshot: 0,
+      legacy: 2,
+      current: 1,
+      withPm: 2,
+      withoutPm: 1,
+      hasTransitionEnd: 2,
+      byInterval: { month: 2, year: 1 },
       apply: true,
     });
 
@@ -1164,5 +1188,795 @@ describe("backfillSubscriptionPricing", () => {
       customer_has_payment_method: 1,
       last_customer_event_created: T + 1,
     });
+  });
+
+  it("summaryOnly: true logs ONLY the aggregate summary with exact cohort counts and ZERO install/Stripe IDs", async () => {
+    const { sqlite, db } = makeDb();
+    const insert = sqlite.prepare(
+      "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0)",
+    );
+    insert.run("isecret00001", "solo", "active", "cus_secret1", "sub_secret1");
+    insert.run("isecret00002", "solo", "active", "cus_secret2", "sub_secret2");
+    insert.run("isecret00003", "team", "active", "cus_secret3", "sub_secret3");
+    insert.run("isecret00004", "solo", "lapsed", "cus_secret4", "sub_secret4");
+    insert.run("isecret00005", "solo", "lapsed", "cus_secret5", "sub_secret5");
+    insert.run("isecret00006", "solo", "active", "cus_secret6", "sub_secret6");
+
+    const createdS = 1_760_000_000;
+    const subs: Record<string, Record<string, unknown>> = {
+      sub_secret1: {
+        id: "sub_secret1",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_1",
+        customer: {
+          id: "cus_secret1",
+          email: "alice@example.com",
+          invoice_settings: { default_payment_method: null },
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret2: {
+        id: "sub_secret2",
+        status: "trialing",
+        livemode: false,
+        created: createdS,
+        default_payment_method: null,
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloYearlyLegacy,
+                unit_amount: 1_000,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "year", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret3: {
+        id: "sub_secret3",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_3",
+        items: {
+          data: [
+            {
+              quantity: 2,
+              price: {
+                id: PRICES.team,
+                unit_amount: 1_000,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret5: {
+        id: "sub_secret5",
+        status: "canceled",
+        livemode: false,
+        created: createdS,
+        items: { data: [] },
+      },
+      sub_secret6: {
+        id: "sub_secret6",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        items: { data: [] },
+      },
+    };
+    const f = (async (url: string) => {
+      const id = new URL(url).pathname.split("/").pop() as string;
+      if (!subs[id]) return Response.json({ error: {} }, { status: 404 });
+      return Response.json(subs[id]);
+    }) as unknown as typeof fetch;
+
+    const logs: string[] = [];
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: false,
+      summaryOnly: true,
+      fetch: f,
+      now: () => 1_765_000_000_000,
+      log: (m) => logs.push(m),
+    });
+
+    expect(summary).toEqual({
+      scanned: 6,
+      eligible: 3,
+      updated: 0,
+      conflicts: 0,
+      conflictInstallIds: [],
+      skippedMissing: 1,
+      skippedTerminal: 1,
+      skippedNoSnapshot: 1,
+      legacy: 2,
+      current: 1,
+      withPm: 2,
+      withoutPm: 1,
+      hasTransitionEnd: 2,
+      byInterval: { month: 2, year: 1 },
+      apply: false,
+    });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toBe(
+      "summary (dry-run): scanned=6 eligible=3 updated=0 conflicts=0 missing=1 terminal=1 no_snapshot=1 legacy=2 current=1 with_pm=2 without_pm=1 transition_end=2 month=2 year=1",
+    );
+    const out = logs.join("\n");
+    expect(out).not.toMatch(/isecret\d+/);
+    expect(out).not.toMatch(/sub_/);
+    expect(out).not.toMatch(/cus_/);
+    expect(out).not.toMatch(/price_/);
+    expect(out).not.toContain("alice@example.com");
+  });
+
+  it("runBackfillCli forces summary-only when CI=true or GITHUB_ACTIONS=true and exits 1 when conflicts > 0", async () => {
+    const baseEnv = {
+      STRIPE_SECRET_KEY: TEST_KEY,
+      STRIPE_PRICE_TEAM: PRICES.team,
+      STRIPE_PRICE_TEAM_YEARLY: PRICES.teamYearly,
+      STRIPE_PRICE_BUSINESS: PRICES.business,
+      STRIPE_PRICE_BUSINESS_YEARLY: PRICES.businessYearly,
+      STRIPE_PRICE_SOLO_MONTHLY: PRICES.soloMonthly,
+      STRIPE_PRICE_SOLO_YEARLY: PRICES.soloYearly,
+      STRIPE_PRICE_SOLO_MONTHLY_LEGACY: PRICES.soloMonthlyLegacy,
+      STRIPE_PRICE_SOLO_YEARLY_LEGACY: PRICES.soloYearlyLegacy,
+    };
+
+    for (const ciEnv of [{ CI: "true" }, { GITHUB_ACTIONS: "true" }]) {
+      const { sqlite, db } = makeDb();
+      sqlite
+        .prepare(
+          "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('ici000000001', 'solo', 'active', 'cus_ci1', 'sub_ci1', 1, 0)",
+        )
+        .run();
+      const createdS = 1_760_000_000;
+      const f = (async () =>
+        Response.json({
+          id: "sub_ci1",
+          status: "active",
+          livemode: false,
+          created: createdS,
+          default_payment_method: "pm_ci1",
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: PRICES.soloMonthlyLegacy,
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        })) as unknown as typeof fetch;
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const code = await runBackfillCli(
+        ["staging"],
+        { ...baseEnv, ...ciEnv },
+        {
+          db,
+          fetch: f,
+          now: () => 1_765_000_000_000,
+          log: (m) => logs.push(m),
+          error: (m) => errs.push(m),
+        },
+      );
+      expect(code).toBe(0);
+      expect(errs).toEqual([]);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("summary (dry-run):");
+      expect(logs.join("\n")).not.toContain("ici000000001");
+      expect(logs.join("\n")).not.toContain("sub_ci1");
+      expect(logs.join("\n")).not.toContain("cus_ci1");
+    }
+
+    // Conflict causes non-zero exit (1) while still suppressing install IDs in CI.
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('ici000000002', 'solo', 'active', 'cus_ci2', 'sub_ci2', 1, 0)",
+      )
+      .run();
+    const createdS = 1_760_000_000;
+    const racingFetch = (async () => {
+      sqlite
+        .prepare(
+          "UPDATE tiers SET version = 2 WHERE install_id = 'ici000000002'",
+        )
+        .run();
+      return Response.json({
+        id: "sub_ci2",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_ci2",
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const conflictLogs: string[] = [];
+    const conflictCode = await runBackfillCli(
+      ["staging", "--apply"],
+      { ...baseEnv, CI: "true" },
+      {
+        db,
+        fetch: racingFetch,
+        now: () => 1_765_000_000_000,
+        log: (m) => conflictLogs.push(m),
+      },
+    );
+    expect(conflictCode).toBe(1);
+    expect(conflictLogs).toHaveLength(1);
+    expect(conflictLogs[0]).toContain("conflicts=1");
+    expect(conflictLogs.join("\n")).not.toContain("ici000000002");
+  });
+
+  it("summaryOnly error sanitization: D1 HTTP 400 and Stripe HTTP 500/401 emit only allowlisted categories and zero sentinels", async () => {
+    const baseEnv = {
+      CI: "true",
+      GITHUB_ACTIONS: "true",
+      STRIPE_SECRET_KEY: TEST_KEY,
+      CLOUDFLARE_API_TOKEN: "cf_tok_test",
+      CLOUDFLARE_ACCOUNT_ID: "26ac346086d4405f7a976d48747a2a75",
+      BILLING_DB_ID: "6ca9103e-507e-4541-b3bb-2485e699512b",
+      STRIPE_PRICE_TEAM: PRICES.team,
+      STRIPE_PRICE_TEAM_YEARLY: PRICES.teamYearly,
+      STRIPE_PRICE_BUSINESS: PRICES.business,
+      STRIPE_PRICE_BUSINESS_YEARLY: PRICES.businessYearly,
+      STRIPE_PRICE_SOLO_MONTHLY: PRICES.soloMonthly,
+      STRIPE_PRICE_SOLO_YEARLY: PRICES.soloYearly,
+      STRIPE_PRICE_SOLO_MONTHLY_LEGACY: PRICES.soloMonthlyLegacy,
+      STRIPE_PRICE_SOLO_YEARLY_LEGACY: PRICES.soloYearlyLegacy,
+    };
+    const sentinels = [
+      "synthetic-only",
+      "sub_testid",
+      "cus_testid",
+      "price_testid",
+    ];
+
+    // 1. D1 HTTP 400 returning sentinel strings in errors[0].message
+    const d1Out: string[] = [];
+    const d1Err: string[] = [];
+    const d1Code = await runBackfillCli(
+      ["staging", "--summary-only"],
+      baseEnv,
+      {
+        fetch: (async () =>
+          Response.json(
+            {
+              success: false,
+              errors: [
+                {
+                  message: "synthetic-only sub_testid cus_testid price_testid",
+                },
+              ],
+            },
+            { status: 400 },
+          )) as unknown as typeof fetch,
+        log: (m) => d1Out.push(m),
+        error: (m) => d1Err.push(m),
+      },
+    );
+    expect(d1Code).toBe(1);
+    expect(d1Out).toEqual([]);
+    expect(d1Err).toEqual([
+      "backfill-subscription-pricing: failed (d1_request_failed)",
+    ]);
+    for (const s of sentinels)
+      expect(d1Out.join("\n") + d1Err.join("\n")).not.toContain(s);
+
+    // 2. Stripe HTTP 500 and HTTP 401 returning sentinel strings in error.message
+    for (const status of [500, 401]) {
+      const { sqlite, db } = makeDb();
+      sqlite
+        .prepare(
+          "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('isecret99999', 'solo', 'active', 'cus_testid', 'sub_testid', 1, 0)",
+        )
+        .run();
+      const sOut: string[] = [];
+      const sErr: string[] = [];
+      const sCode = await runBackfillCli(
+        ["staging", "--summary-only"],
+        baseEnv,
+        {
+          db,
+          fetch: (async () =>
+            Response.json(
+              {
+                error: {
+                  message: "synthetic-only sub_testid cus_testid price_testid",
+                },
+              },
+              { status },
+            )) as unknown as typeof fetch,
+          log: (m) => sOut.push(m),
+          error: (m) => sErr.push(m),
+        },
+      );
+      expect(sCode).toBe(1);
+      expect(sOut).toEqual([]);
+      expect(sErr).toEqual([
+        "backfill-subscription-pricing: failed (stripe_request_failed)",
+      ]);
+      for (const s of sentinels)
+        expect(sOut.join("\n") + sErr.join("\n")).not.toContain(s);
+    }
+
+    // 3. Generic Refused error from custom db is also sanitized to allowlisted category
+    const rOut: string[] = [];
+    const rErr: string[] = [];
+    const rCode = await runBackfillCli(["staging", "--summary-only"], baseEnv, {
+      db: {
+        all: async () => {
+          throw new Refused(
+            "synthetic-only sub_testid cus_testid price_testid",
+          );
+        },
+        exec: async () => {},
+      },
+      log: (m) => rOut.push(m),
+      error: (m) => rErr.push(m),
+    });
+    expect(rCode).toBe(1);
+    expect(rOut).toEqual([]);
+    expect(rErr).toEqual([
+      "backfill-subscription-pricing: failed (backfill_failed)",
+    ]);
+    for (const s of sentinels)
+      expect(rOut.join("\n") + rErr.join("\n")).not.toContain(s);
+  });
+
+  it("d1Strict rejects malformed HTTP 200 D1 envelopes and preserves valid empty SELECT and CAS conflict UPDATE RETURNING", async () => {
+    const baseEnv = {
+      STRIPE_SECRET_KEY: TEST_KEY,
+      CLOUDFLARE_API_TOKEN: "cf_tok_test",
+      CLOUDFLARE_ACCOUNT_ID: "26ac346086d4405f7a976d48747a2a75",
+      BILLING_DB_ID: "6ca9103e-507e-4541-b3bb-2485e699512b",
+      STRIPE_PRICE_TEAM: PRICES.team,
+      STRIPE_PRICE_TEAM_YEARLY: PRICES.teamYearly,
+      STRIPE_PRICE_BUSINESS: PRICES.business,
+      STRIPE_PRICE_BUSINESS_YEARLY: PRICES.businessYearly,
+      STRIPE_PRICE_SOLO_MONTHLY: PRICES.soloMonthly,
+      STRIPE_PRICE_SOLO_YEARLY: PRICES.soloYearly,
+      STRIPE_PRICE_SOLO_MONTHLY_LEGACY: PRICES.soloMonthlyLegacy,
+      STRIPE_PRICE_SOLO_YEARLY_LEGACY: PRICES.soloYearlyLegacy,
+    };
+
+    const malformedPayloads = [
+      { success: true, result: [] },
+      { success: true, result: [{ success: false, results: [] }] },
+      { success: true, result: [{ success: true }] },
+    ];
+    for (const payload of malformedPayloads) {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runBackfillCli(
+        ["staging", "--summary-only"],
+        baseEnv,
+        {
+          fetch: (async () =>
+            Response.json(payload, { status: 200 })) as unknown as typeof fetch,
+          log: (m) => out.push(m),
+          error: (m) => err.push(m),
+        },
+      );
+      expect(code).toBe(1);
+      expect(out).toEqual([]);
+      expect(err).toEqual([
+        "backfill-subscription-pricing: failed (d1_malformed_response)",
+      ]);
+    }
+
+    // Valid empty SELECT -> exit 0, scanned=0
+    const emptyOut: string[] = [];
+    const emptyErr: string[] = [];
+    const emptyCode = await runBackfillCli(
+      ["staging", "--summary-only"],
+      baseEnv,
+      {
+        fetch: (async () =>
+          Response.json(
+            { success: true, result: [{ success: true, results: [] }] },
+            { status: 200 },
+          )) as unknown as typeof fetch,
+        log: (m) => emptyOut.push(m),
+        error: (m) => emptyErr.push(m),
+      },
+    );
+    expect(emptyCode).toBe(0);
+    expect(emptyErr).toEqual([]);
+    expect(emptyOut).toHaveLength(1);
+    expect(emptyOut[0]).toContain("scanned=0");
+
+    // Valid zero-row UPDATE RETURNING -> CAS conflict (conflicts=1), exit 1
+    let d1Calls = 0;
+    const createdS = 1_760_000_000;
+    const casOut: string[] = [];
+    const casErr: string[] = [];
+    const casCode = await runBackfillCli(
+      ["staging", "--apply", "--summary-only"],
+      baseEnv,
+      {
+        now: () => 1_765_000_000_000,
+        fetch: (async (url: string) => {
+          if (url.includes("/d1/database/")) {
+            d1Calls += 1;
+            if (d1Calls === 1) {
+              return Response.json(
+                {
+                  success: true,
+                  result: [
+                    {
+                      success: true,
+                      results: [
+                        {
+                          install_id: "icas00000001",
+                          stripe_subscription_id: "sub_casd1",
+                          tier: "solo",
+                          status: "active",
+                          solo_checked_out: 1,
+                          version: 1,
+                          has_payment_method: 0,
+                          sub_has_payment_method: 0,
+                          customer_has_payment_method: 0,
+                          last_customer_event_created: 0,
+                          pricing_legacy: null,
+                          transition_ends_at: null,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                { status: 200 },
+              );
+            }
+            // UPDATE RETURNING returns 0 rows (CAS conflict)
+            return Response.json(
+              { success: true, result: [{ success: true, results: [] }] },
+              { status: 200 },
+            );
+          }
+          return Response.json({
+            id: "sub_casd1",
+            status: "active",
+            livemode: false,
+            created: createdS,
+            default_payment_method: "pm_cas_1",
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  price: {
+                    id: PRICES.soloMonthlyLegacy,
+                    unit_amount: 100,
+                    currency: "usd",
+                    billing_scheme: "per_unit",
+                    recurring: { interval: "month", interval_count: 1 },
+                  },
+                },
+              ],
+            },
+          });
+        }) as unknown as typeof fetch,
+        log: (m) => casOut.push(m),
+        error: (m) => casErr.push(m),
+      },
+    );
+    expect(d1Calls).toBe(2);
+    expect(casCode).toBe(1);
+    expect(casErr).toEqual([]);
+    expect(casOut).toHaveLength(1);
+    expect(casOut[0]).toContain("conflicts=1");
+  });
+});
+
+describe("hosted-billing-pricing-backfill.yml", () => {
+  const wfPath = join(
+    root,
+    ".github/workflows/hosted-billing-pricing-backfill.yml",
+  );
+  const wfText = readFileSync(wfPath, "utf8");
+  // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+  const wf: any = parse(wfText);
+  // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+  type Step = Record<string, any>;
+  const steps: Step[] = wf.jobs.backfill.steps;
+
+  it("is dispatch-only, dry-run by default, main-only, prod-confirmed, and always --summary-only", () => {
+    expect(wf.name).toBe("billing-pricing-backfill");
+    expect(Object.keys(wf.on)).toEqual(["workflow_dispatch"]);
+    const inputs = wf.on.workflow_dispatch.inputs;
+    expect(Object.keys(inputs).sort()).toEqual(["confirm", "dry_run", "env"]);
+    expect(inputs.env.options).toEqual(["staging", "prod"]);
+    expect(inputs.dry_run.default).toBe(true);
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(wf.concurrency).toEqual({
+      group: "billing-pricing-backfill-${{ inputs.env }}",
+      "cancel-in-progress": false,
+    });
+    expect(wf.jobs.backfill.environment).toBe(
+      "${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}",
+    );
+    const guard = steps[0] as Step;
+    expect(guard.run).toContain("refs/heads/main");
+    expect(guard.run).toContain('"write prod"');
+    expect(guard.run).toContain(
+      '[ "$DEPLOY_ENV" = prod ] && [ "$DRY_RUN" != true ]',
+    );
+    const runStep = steps.at(-1) as Step;
+    expect(runStep.run).toContain("--summary-only");
+    expect(runStep.run).toContain('if [ "$DRY_RUN" != true ]; then');
+    expect(runStep.run).toContain("flags+=(--apply)");
+    expect(runStep.env.STRIPE_SECRET_KEY).toBe(
+      "${{ secrets.STRIPE_SECRET_KEY }}",
+    );
+    expect(runStep.env.CLOUDFLARE_API_TOKEN).toBe(
+      "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    );
+  });
+
+  it("starts with just its sparse checkout and resolves PER_MEMBER_FROM for staging and prod", () => {
+    const checkout = steps.find((s) =>
+      s.uses?.startsWith("actions/checkout@"),
+    ) as Step;
+    const paths = checkout.with["sparse-checkout"].trim().split("\n");
+    expect(checkout.with["sparse-checkout-cone-mode"]).toBe(false);
+    const cwd = mkdtempSync(join(tmpdir(), "oa-backfill-wf-checkout-"));
+    try {
+      for (const path of paths) {
+        expect(path).toMatch(/^(scripts|packages|\.github|apps)\/[\w./-]+$/);
+        expect(path.split("/")).not.toContain("..");
+        cpSync(join(root, path), join(cwd, path), { recursive: true });
+      }
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--no-warnings",
+          "--input-type=module",
+          "-e",
+          `await import("./scripts/ops/backfill-subscription-pricing.ts")`,
+        ],
+        { cwd, env: {}, timeout: 5000 },
+      );
+      for (const deployEnv of ["staging", "prod"]) {
+        const out = execFileSync(
+          process.execPath,
+          [
+            "-e",
+            `
+              const fs = require("node:fs");
+              const raw = fs.readFileSync("apps/billing/wrangler.jsonc", "utf8").replace(/^\\s*\\/\\/.*$/gm, "");
+              const cfg = JSON.parse(raw);
+              const v = cfg.env?.[process.env.DEPLOY_ENV]?.vars?.PER_MEMBER_FROM ?? "";
+              if (typeof v !== "string" || !/^(\\d+)?$/.test(v)) process.exit(1);
+              process.stdout.write(v);
+            `,
+          ],
+          { cwd, env: { DEPLOY_ENV: deployEnv }, encoding: "utf8" },
+        );
+        if (deployEnv === "staging") expect(out).toMatch(/^\d+$/);
+        else expect(out).toBe("");
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("actual workflow setup keeps helper output and GITHUB_ENV private in both staging and prod dry-run and on failure", () => {
+    const checkout = steps.find((s) =>
+      s.uses?.startsWith("actions/checkout@"),
+    ) as Step;
+    const paths = checkout.with["sparse-checkout"].trim().split("\n");
+    const runStep = steps.find(
+      (s) => s.name === "Backfill subscription pricing snapshots",
+    ) as Step;
+    expect(runStep).toBeDefined();
+    // No separate hosted-constants or hosted-resource-ids steps exporting to GITHUB_ENV.
+    expect(
+      steps.filter(
+        (s) =>
+          typeof s.run === "string" && s.run.includes("hosted-constants.sh"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      steps.filter(
+        (s) =>
+          typeof s.run === "string" && s.run.includes("hosted-resource-ids.sh"),
+      ),
+    ).toHaveLength(1);
+
+    const cwd = mkdtempSync(join(tmpdir(), "oa-backfill-wf-privacy-"));
+    try {
+      for (const path of paths) {
+        cpSync(join(root, path), join(cwd, path), { recursive: true });
+      }
+      const binDir = join(cwd, "mock-bin");
+      mkdirSync(binDir);
+      const mockCurl = join(binDir, "curl");
+      writeFileSync(
+        mockCurl,
+        `#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+url="\${!#}"
+if [ "\${MOCK_CURL_FAIL:-0}" = 1 ]; then
+  printf '{"success":false,"errors":[{"message":"synthetic_billing_db_id_leak price_leak"}]}\\n400'
+  exit 0
+fi
+case "$url" in
+  *"/d1/database?"*)
+    printf '{"success":true,"result":[{"name":"oa-s-platform","uuid":"11111111-1111-4111-8111-111111111111"},{"name":"oa-s-billing","uuid":"22222222-2222-4222-8222-222222222222"},{"name":"oa-p-platform","uuid":"33333333-3333-4333-8333-333333333333"},{"name":"oa-p-billing","uuid":"44444444-4444-4444-8444-444444444444"}],"result_info":{"total_pages":1}}\\n200'
+    ;;
+  *"/storage/kv/namespaces?"*)
+    printf '{"success":true,"result":[{"title":"oa-s-hosts","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"title":"oa-s-broker-registry","id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"title":"oa-s-directory-registry","id":"cccccccccccccccccccccccccccccccc"},{"title":"oa-p-hosts","id":"dddddddddddddddddddddddddddddddd"},{"title":"oa-p-broker-registry","id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},{"title":"oa-p-directory-registry","id":"ffffffffffffffffffffffffffffffff"}],"result_info":{"total_pages":1}}\\n200'
+    ;;
+  *"/zones?"*)
+    printf '{"success":true,"result":[{"name":"open-artifacts-staging.app","id":"1234567890abcdef1234567890abcdef","account":{"id":"26ac346086d4405f7a976d48747a2a75"}},{"name":"open-artifacts.app","id":"fedcba0987654321fedcba0987654321","account":{"id":"26ac346086d4405f7a976d48747a2a75"}}],"result_info":{"total_pages":1}}\\n200'
+    ;;
+  *)
+    printf '{"success":false,"errors":[{"message":"unexpected url"}]}\\n404'
+    ;;
+esac
+`,
+      );
+      chmodSync(mockCurl, 0o755);
+
+      const mockFetchPath = join(cwd, "mock-fetch.mjs");
+      writeFileSync(
+        mockFetchPath,
+        `globalThis.fetch = async (url) => {
+  if (String(url).includes("/d1/database/")) {
+    return Response.json({ success: true, result: [{ success: true, results: [] }] });
+  }
+  return Response.json({ error: { message: "unexpected" } }, { status: 500 });
+};
+`,
+      );
+
+      for (const [deployEnv, stripeKey] of [
+        ["staging", TEST_KEY],
+        ["prod", LIVE_KEY],
+      ] as const) {
+        const ghEnvFile = join(cwd, `github-env-${deployEnv}`);
+        writeFileSync(ghEnvFile, "");
+        const res = spawnSync("bash", ["-e", "-c", runStep.run as string], {
+          cwd,
+          env: {
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            GITHUB_ENV: ghEnvFile,
+            CI: "true",
+            GITHUB_ACTIONS: "true",
+            DEPLOY_ENV: deployEnv,
+            DRY_RUN: "true",
+            STRIPE_SECRET_KEY: stripeKey,
+            CLOUDFLARE_API_TOKEN: "cf_tok_mock_1234",
+            CF_RETRY_SLEEP: "0",
+            NODE_OPTIONS: `--import ${mockFetchPath}`,
+          },
+          encoding: "utf8",
+        });
+        expect(res.status, res.stderr).toBe(0);
+        expect(res.stderr).toBe("");
+        expect(res.stdout.trim()).toBe(
+          "backfill-subscription-pricing: summary (dry-run): scanned=0 eligible=0 updated=0 conflicts=0 missing=0 terminal=0 no_snapshot=0 legacy=0 current=0 with_pm=0 without_pm=0 transition_end=0 month=0 year=0",
+        );
+        const combined = res.stdout + res.stderr;
+        expect(combined).not.toMatch(/=price_/);
+        expect(combined).not.toMatch(/price_/);
+        expect(combined).not.toContain("BILLING_DB_ID");
+        expect(combined).not.toContain("CLOUDFLARE_ACCOUNT_ID");
+        expect(combined).not.toContain("26ac346086d4405f7a976d48747a2a75");
+        expect(combined).not.toContain("22222222-2222-4222-8222-222222222222");
+        expect(combined).not.toContain("44444444-4444-4444-8444-444444444444");
+        expect(combined).not.toContain("sub_");
+        expect(combined).not.toContain("cus_");
+        expect(combined).not.toContain("install_id");
+        expect(readFileSync(ghEnvFile, "utf8")).toBe("");
+      }
+
+      // Failure case 1: hosted-resource-ids.sh fails -> fixed safe diagnostic, empty GITHUB_ENV
+      const failIdsEnv = join(cwd, "github-env-fail-ids");
+      writeFileSync(failIdsEnv, "");
+      const failIds = spawnSync("bash", ["-e", "-c", runStep.run as string], {
+        cwd,
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GITHUB_ENV: failIdsEnv,
+          CI: "true",
+          GITHUB_ACTIONS: "true",
+          DEPLOY_ENV: "staging",
+          DRY_RUN: "true",
+          STRIPE_SECRET_KEY: TEST_KEY,
+          CLOUDFLARE_API_TOKEN: "cf_tok_mock_1234",
+          CF_RETRY_SLEEP: "0",
+          MOCK_CURL_FAIL: "1",
+        },
+        encoding: "utf8",
+      });
+      expect(failIds.status).toBe(1);
+      expect(failIds.stdout).toBe("");
+      expect(failIds.stderr.trim()).toBe(
+        "backfill-subscription-pricing: failed to resolve billing database",
+      );
+      expect(failIds.stdout + failIds.stderr).not.toContain("price_leak");
+      expect(failIds.stdout + failIds.stderr).not.toContain(
+        "synthetic_billing_db_id_leak",
+      );
+      expect(readFileSync(failIdsEnv, "utf8")).toBe("");
+
+      // Failure case 2: hosted-constants.sh fails -> fixed safe diagnostic, empty GITHUB_ENV
+      writeFileSync(join(cwd, ".github/hosted/staging.json"), "{bad json");
+      const failConstEnv = join(cwd, "github-env-fail-const");
+      writeFileSync(failConstEnv, "");
+      const failConst = spawnSync("bash", ["-e", "-c", runStep.run as string], {
+        cwd,
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GITHUB_ENV: failConstEnv,
+          CI: "true",
+          GITHUB_ACTIONS: "true",
+          DEPLOY_ENV: "staging",
+          DRY_RUN: "true",
+          STRIPE_SECRET_KEY: TEST_KEY,
+          CLOUDFLARE_API_TOKEN: "cf_tok_mock_1234",
+          CF_RETRY_SLEEP: "0",
+        },
+        encoding: "utf8",
+      });
+      expect(failConst.status).toBe(1);
+      expect(failConst.stdout).toBe("");
+      expect(failConst.stderr.trim()).toBe(
+        "backfill-subscription-pricing: failed to load hosted constants",
+      );
+      expect(readFileSync(failConstEnv, "utf8")).toBe("");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
