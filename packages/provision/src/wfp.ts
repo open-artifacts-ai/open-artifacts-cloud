@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { parseDomains } from "@oa/auth-core/domains";
+import { newJobId } from "@oa/provisioning-contract/system";
 import { isId, newId, newPat } from "@oa/shared";
 import {
   bindingIdProblems,
@@ -45,9 +46,11 @@ import {
   type AssetFile,
   assetHash,
   type Cf,
+  D1MalformedResponseError,
   type Module,
   type SettingsBinding,
   type Target,
+  WorkflowStartError,
 } from "./cf.js";
 import { type DirectRoute, directRouteOf } from "./direct-fetch.js";
 import { type ClassStepIndex, fixtureStep } from "./fixture-steps.js";
@@ -65,10 +68,12 @@ import {
   cfAuditDetail,
   DoStepRequired,
   NEAR_EXPIRY_MODE,
+  PROVISION_ERROR_CODES,
   PROVISION_JOB_KINDS,
   type ProvisionJobKind,
   ProvisionRefused,
   ProvisionRetry,
+  provisionErrorCode,
 } from "./jobs.js";
 import {
   assertNoHookBindings,
@@ -106,10 +111,12 @@ import {
   registryDomains,
   registryEntry,
   registryKey,
+  type Topology,
   withDefaultVars,
 } from "./names.js";
 import { isReviewedNonAdditive, nonAdditiveReason } from "./non-additive.js";
 import {
+  AuditReadError,
   canonicalJson,
   type DirectoryRevoke,
   holderLease,
@@ -141,6 +148,10 @@ import {
   sha256Hex,
   TEST_HOOKS_DEFINE,
 } from "./release.js";
+import {
+  BACKFILL_BYOK_KEY_ACTION,
+  HOSTED_BACKFILL_ACTOR_KEY,
+} from "./shared.js";
 import type {
   CreateInput,
   Install,
@@ -1325,6 +1336,53 @@ export interface RotationResult {
   planned?: boolean;
 }
 
+export type ByokBackfillOutcome =
+  | "already_present"
+  | "would_backfill"
+  | "pending_check"
+  | "backfilled"
+  | "busy"
+  | "refused_active_credentials"
+  | "failed";
+
+export interface ByokBackfillResult {
+  id: InstallId;
+  topology: Topology;
+  outcome: ByokBackfillOutcome;
+  /** Fixed allowlisted error category (never raw provider/D1 error text). */
+  reason?: string;
+}
+
+export interface ByokBackfillOptions {
+  dryRun?: boolean;
+  /** Shared ManageInstall poll interval in ms (defaults to 1_000). */
+  pollMs?: number;
+  /** Per-install shared ManageInstall wait deadline in ms (defaults to 120_000). */
+  timeoutMs?: number;
+}
+
+const BYOK_JOB_POLL_MS = 1_000;
+const BYOK_JOB_WAIT_MS = 120_000;
+
+function allowlistedJobErrorCategory(code: string | null): string {
+  if (code && (PROVISION_ERROR_CODES as readonly string[]).includes(code)) {
+    return code;
+  }
+  return "failed";
+}
+
+function byokPerInstallErrorCategory(e: unknown): string {
+  if (e instanceof D1MalformedResponseError) return "d1_malformed_response";
+  if (e instanceof WorkflowStartError) return "workflow_start_failed";
+  if (e instanceof AuditReadError) return "audit_read_failed";
+  if (e instanceof CfError) {
+    if (e.route.includes("/d1/database")) return "d1_request_failed";
+    if (e.route.includes("/workflows/")) return "workflow_start_failed";
+    return "cf_request_failed";
+  }
+  return allowlistedJobErrorCategory(provisionErrorCode(e));
+}
+
 /** H-DV: what delete prints when the directory revoke is skipped. */
 export const DIRECTORY_REVOKE_SKIPPED_NOTE =
   "the Google grant stays live; revoke it in the customer's Google Admin console: Security > Access and data control > API controls > Manage Third-Party App Access (Manage App Access in newer consoles), find the Open Artifacts Directory app, then Change access to Blocked";
@@ -1547,6 +1605,7 @@ export const CF_WRITES: ReadonlySet<string> = new Set([
   "turnstileUpdateDomains",
   "createCustomHostname",
   "deleteCustomHostname",
+  "workflowCreateInstance",
 ]);
 
 /** `cf` with `fence` awaited before every CF_WRITES call. */
@@ -5967,6 +6026,374 @@ export class WfpProvisioner {
       }
       return out;
     });
+  }
+
+  /**
+   * open-artifacts#5711: ensures every active non-test-hook install of `env`
+   * (both shared and dedicated, including paused shared installs) holds
+   * `BYOK_ENCRYPTION_KEY`, without rotating existing keys or touching HOSTS /
+   * broker registries:
+   * - `--dry-run` is strictly read-only: ZERO jobs, ZERO workflow instances,
+   *   ZERO per-install `hosted_audit` rows, ZERO secrets, ZERO leases. Active
+   *   shared installs are inspected via pure read-only D1 SELECTs against
+   *   `shared_workspaces`, `jobs`, and prior apply `vars.done` receipts
+   *   (reporting `already_present`, `pending_check`, `busy`, or `failed`).
+   * - Apply runs shared installs through internal `ManageInstall`
+   *   (`oa-{s|p}-manage-install`, `actor_kind = 'system'`,
+   *   `actor_key = 'system:hosted-backfill'`, `{ action: "backfill_byok_key" }`),
+   *   reconciling uncertain enqueues by exact job ID/identity and settling
+   *   queued jobs if workflow creation fails.
+   * - Dedicated installs validate live bindings (`inspectByokLiveBindings`) and
+   *   refuse if active `ai_byok_credentials` exist, then backfill only
+   *   `BYOK_ENCRYPTION_KEY` under a `vars` lease when `!dryRun`.
+   * Never emits secrets or raw provider/D1 error strings in results.
+   */
+  async backfillByokKey(
+    env: Env,
+    opts: ByokBackfillOptions = {},
+  ): Promise<ByokBackfillResult[]> {
+    return this.guarded(async () => {
+      this.checkOptions();
+      if (env !== this.env)
+        throw new ProvisionRefused(
+          `this provisioner is for ${this.env}, not ${String(env)}`,
+          "invalid_state",
+        );
+      await this.checkToken();
+      await this.resolvePlatform();
+      const dryRun = opts.dryRun === true;
+      const pollMs = opts.pollMs ?? BYOK_JOB_POLL_MS;
+      const timeoutMs = opts.timeoutMs ?? BYOK_JOB_WAIT_MS;
+      const workflowName = platformNames(this.env).manageInstall;
+      assertOwnResource(workflowName, this.env);
+      const rows = await this.platform.activeInstallsForByokBackfill();
+      const sharedDryRun =
+        dryRun &&
+        rows.some((r) => r.topology === "shared" && r.state === "active")
+          ? await this.platform.sharedByokDryRunSnapshot()
+          : null;
+      const out: ByokBackfillResult[] = [];
+      for (const row of rows) {
+        const topology: Topology =
+          row.topology === "shared" ? "shared" : "dedicated";
+        if (row.state !== "active") {
+          out.push({
+            id: row.id,
+            topology,
+            outcome: "busy",
+            reason: "install_not_active",
+          });
+          continue;
+        }
+        if (topology === "shared") {
+          if (dryRun) {
+            const snap = sharedDryRun?.get(row.id);
+            if (snap?.hasActiveJob) {
+              out.push({
+                id: row.id,
+                topology: "shared",
+                outcome: "busy",
+                reason: "job_in_progress",
+              });
+            } else if (!snap?.hasSealed) {
+              out.push({
+                id: row.id,
+                topology: "shared",
+                outcome: "failed",
+                reason: "invalid_state",
+              });
+            } else if (snap.hasBackfillReceipt) {
+              out.push({
+                id: row.id,
+                topology: "shared",
+                outcome: "already_present",
+              });
+            } else {
+              out.push({
+                id: row.id,
+                topology: "shared",
+                outcome: "pending_check",
+              });
+            }
+            continue;
+          }
+          out.push(
+            await this.backfillSharedInstallByokKey(row.id, workflowName, {
+              pollMs,
+              timeoutMs,
+            }),
+          );
+          continue;
+        }
+        out.push(await this.backfillDedicatedInstallByokKey(row, dryRun));
+      }
+      return out;
+    });
+  }
+
+  private async backfillSharedInstallByokKey(
+    id: InstallId,
+    workflowName: string,
+    opts: { pollMs: number; timeoutMs: number },
+  ): Promise<ByokBackfillResult> {
+    try {
+      const jobId = newJobId(this.now());
+      const requestId = `byok-backfill-${jobId}`;
+      const args = JSON.stringify({
+        action: BACKFILL_BYOK_KEY_ACTION,
+      });
+      const bodyHash = sha256Hex(
+        new TextEncoder().encode(
+          canonicalJson({
+            action: BACKFILL_BYOK_KEY_ACTION,
+            installId: id,
+          }),
+        ),
+      );
+      let enqueued = false;
+      let enqueueError: unknown = null;
+      try {
+        enqueued = await this.platform.enqueueByokBackfillJob({
+          jobId,
+          installId: id,
+          requestId,
+          bodyHash,
+          args,
+        });
+      } catch (e) {
+        if (
+          e instanceof D1MalformedResponseError ||
+          (e instanceof CfError && (e.status === 0 || e.status >= 500))
+        ) {
+          enqueued = false;
+          enqueueError = e;
+        } else {
+          throw e;
+        }
+      }
+      let ownCommittedStatus: string | null = null;
+      if (!enqueued) {
+        const own = await this.platform.readByokBackfillJobIdentity(jobId);
+        if (own !== null) {
+          const matchesOwn =
+            own.id === jobId &&
+            own.install_id === id &&
+            own.kind === "update" &&
+            own.workflow === "manage_install" &&
+            own.actor_kind === "system" &&
+            own.actor_key === HOSTED_BACKFILL_ACTOR_KEY &&
+            own.token_id === null &&
+            own.request_id === requestId &&
+            own.body_hash === bodyHash &&
+            own.args === args;
+          if (!matchesOwn) {
+            return {
+              id,
+              topology: "shared",
+              outcome: "failed",
+              reason: "enqueue_failed",
+            };
+          }
+          ownCommittedStatus = own.status;
+        } else {
+          if (enqueueError instanceof D1MalformedResponseError) {
+            throw enqueueError;
+          }
+          const competingId = await this.platform.activeJobIdForInstall(id);
+          if (competingId !== null && competingId !== jobId) {
+            return {
+              id,
+              topology: "shared",
+              outcome: "busy",
+              reason: "job_in_progress",
+            };
+          }
+          return {
+            id,
+            topology: "shared",
+            outcome: "failed",
+            reason: "enqueue_failed",
+          };
+        }
+      }
+      if (ownCommittedStatus === null || ownCommittedStatus === "queued") {
+        try {
+          assertOwnResource(workflowName, this.env);
+          await this.cf.workflowCreateInstance(workflowName, {
+            id: jobId,
+            params: { jobId },
+          });
+        } catch {
+          const rolledBack = await this.platform
+            .failQueuedByokBackfillJob(jobId)
+            .catch(() => true);
+          if (rolledBack) {
+            return {
+              id,
+              topology: "shared",
+              outcome: "failed",
+              reason: "workflow_start_failed",
+            };
+          }
+        }
+      }
+      for (let waited = 0; ; waited += opts.pollMs) {
+        const job = await this.platform.readByokBackfillJob(jobId);
+        if (!job) {
+          return {
+            id,
+            topology: "shared",
+            outcome: "failed",
+            reason: "job_missing",
+          };
+        }
+        if (job.status === "done") {
+          const outcome = await this.platform.readByokBackfillOutcome(
+            id,
+            jobId,
+          );
+          if (outcome === "already_present" || outcome === "backfilled") {
+            return { id, topology: "shared", outcome };
+          }
+          return {
+            id,
+            topology: "shared",
+            outcome: "failed",
+            reason: "missing_outcome",
+          };
+        }
+        if (job.status === "failed") {
+          if (
+            typeof job.error_message === "string" &&
+            job.error_message.includes(
+              "byok_key_missing_with_active_credentials",
+            )
+          ) {
+            return {
+              id,
+              topology: "shared",
+              outcome: "refused_active_credentials",
+              reason: "byok_key_missing_with_active_credentials",
+            };
+          }
+          return {
+            id,
+            topology: "shared",
+            outcome: "failed",
+            reason: allowlistedJobErrorCategory(job.error_code),
+          };
+        }
+        if (waited >= opts.timeoutMs) {
+          return {
+            id,
+            topology: "shared",
+            outcome: "failed",
+            reason: "job_timeout",
+          };
+        }
+        await this.sleep(opts.pollMs);
+      }
+    } catch (e) {
+      return {
+        id,
+        topology: "shared",
+        outcome: "failed",
+        reason: byokPerInstallErrorCategory(e),
+      };
+    }
+  }
+
+  private async backfillDedicatedInstallByokKey(
+    row: InstallRow,
+    dryRun: boolean,
+  ): Promise<ByokBackfillResult> {
+    try {
+      const script = names(row.id, this.env).script;
+      assertOwnResource(script, this.env);
+      const have = await this.cf.secretList(this.target, script);
+      const { bindings: liveBindings } = await this.cf.scriptSettings(
+        this.target,
+        script,
+      );
+      const byok = inspectByokLiveBindings(row.id, liveBindings, have);
+      if (byok.hasKey) {
+        return {
+          id: row.id,
+          topology: "dedicated",
+          outcome: "already_present",
+        };
+      }
+      const res = await this.resources(row);
+      if (!res.d1)
+        throw new ProvisionRefused(
+          `install ${row.id} has no D1`,
+          "invalid_state",
+        );
+      await this.assertNoActiveDedicatedByokCredentials(res.d1, row.id);
+      if (dryRun) {
+        return {
+          id: row.id,
+          topology: "dedicated",
+          outcome: "would_backfill",
+        };
+      }
+      await this.claim(row, ["active"], "active", "vars");
+      try {
+        if (
+          (await this.cf.secretList(this.target, script)).includes(
+            BYOK_ENCRYPTION_KEY,
+          )
+        ) {
+          await this.release("active");
+          return {
+            id: row.id,
+            topology: "dedicated",
+            outcome: "already_present",
+          };
+        }
+        const key = newSecret();
+        this.sensitive.add(key);
+        assertOwnResource(script, this.env);
+        await this.hold();
+        await this.cf.secretPut(this.target, script, BYOK_ENCRYPTION_KEY, key);
+        await this.logged("vars.done", { action: BACKFILL_BYOK_KEY_ACTION });
+        await this.release("active");
+      } catch (e) {
+        if (!(e instanceof LostLease)) await this.releaseQuietly("active", e);
+        throw e;
+      }
+      return {
+        id: row.id,
+        topology: "dedicated",
+        outcome: "backfilled",
+      };
+    } catch (e) {
+      if (
+        e instanceof ProvisionRefused &&
+        e.message.includes("byok_key_missing_with_active_credentials")
+      ) {
+        return {
+          id: row.id,
+          topology: "dedicated",
+          outcome: "refused_active_credentials",
+          reason: "byok_key_missing_with_active_credentials",
+        };
+      }
+      if (e instanceof ProvisionRetry && e.code === "lease_held") {
+        return {
+          id: row.id,
+          topology: "dedicated",
+          outcome: "busy",
+          reason: "lease_held",
+        };
+      }
+      return {
+        id: row.id,
+        topology: "dedicated",
+        outcome: "failed",
+        reason: byokPerInstallErrorCategory(e),
+      };
+    }
   }
 
   /** L1: the name Cloudflare holds for the id about to be deleted must be names(id)'s. */

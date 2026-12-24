@@ -219,6 +219,7 @@ describe("refusals before any call", () => {
       "publish-floor",
       "clean-partial",
       "backfill-optout-key",
+      "backfill-byok-key",
     ]);
   });
 
@@ -1389,5 +1390,570 @@ describe("backfills (open-artifacts#2820)", () => {
       expect(lastLine(w)).toMatchObject({ step: "args", status: "error" });
       noCalls(w);
     }
+  });
+});
+
+describe("backfill-byok-key (open-artifacts#5711)", () => {
+  const K = "BYOK_ENCRYPTION_KEY";
+  const scriptOf = (w: W, id: string) =>
+    w.fake.script(NAMESPACES[w.env], names(id, w.env).script);
+
+  let nextRlNs = 1_100_000;
+  function seedSharedInstall(w: W, id: string, slug: string) {
+    const rlNs = nextRlNs;
+    nextRlNs += 8;
+    w.db()
+      .prepare(
+        `INSERT INTO installs (id, slug, app_host, content_host, owner_email, inputs_hash, test_hooks, state, topology, rl_ns, created_at, updated_at)
+VALUES (?, ?, ?, ?, 'owner@example.com', 'h', 0, 'active', 'shared', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        slug,
+        `${slug}.open-artifacts-staging.app`,
+        `${slug}.open-artifacts-staging.page`,
+        rlNs,
+        NOW,
+        NOW,
+      );
+    w.db()
+      .prepare(
+        "INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at) VALUES (?, 'admin', 'serving', ?, ?)",
+      )
+      .run(id, NOW, NOW);
+    w.db()
+      .prepare(
+        "INSERT INTO shared_workspaces (install_id, sealed) VALUES (?, ?)",
+      )
+      .run(id, "v1.sealed-opaque-payload");
+  }
+
+  function wireManageInstallStub(
+    w: W,
+    presentIds: Set<string>,
+    activeCredsIds: Set<string> = new Set(),
+  ) {
+    w.fake.onWorkflowCreate = (_workflow, body) => {
+      const row = w
+        .db()
+        .prepare("SELECT install_id, args FROM jobs WHERE id = ?")
+        .get(body.id) as { install_id: string; args: string };
+      expect(JSON.parse(row.args)).toEqual({ action: "backfill_byok_key" });
+      if (activeCredsIds.has(row.install_id)) {
+        w.db()
+          .prepare(
+            "UPDATE jobs SET status='failed', error_code='invalid_state', error_message='The install is not in a state that allows this job. Reason: byok_key_missing_with_active_credentials', updated_at=? WHERE id=?",
+          )
+          .run(NOW, body.id);
+        return;
+      }
+      const status = presentIds.has(row.install_id)
+        ? "already_present"
+        : "backfilled";
+      if (status === "backfilled") presentIds.add(row.install_id);
+      w.db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          row.install_id,
+          JSON.stringify({
+            action: "backfill_byok_key",
+            status,
+          }),
+        );
+      w.db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+  }
+
+  function ciWorld() {
+    const c = world({ ci: true });
+    c.files.set("/ci/token", {
+      bytes: new TextEncoder().encode(`${c.fake.token}\n`),
+      info: { mode: 0o100600, uid: 501, isFile: true },
+    });
+    c.deps.env.OA_HOSTED_TOKEN_FILE = "/ci/token";
+    return c;
+  }
+
+  it("runs read-only dry-run, apply, post-apply dry-run, and idempotent rerun across both shared and dedicated installs", async () => {
+    const w = world();
+    const dedMissing = await w.seed({}, "ded-alpha");
+    const dedHolding = await w.seed({}, "ded-beta");
+    scriptOf(w, dedMissing)?.secrets.delete(K);
+    const dedKeptBefore = scriptOf(w, dedHolding)?.secrets.get(K);
+
+    const shMissing = "isharedcli01";
+    const shHolding = "isharedcli02";
+    seedSharedInstall(w, shMissing, "shared-alpha");
+    seedSharedInstall(w, shHolding, "shared-beta");
+    const presentShared = new Set<string>([shHolding]);
+    wireManageInstallStub(w, presentShared);
+
+    // Dry-run: strictly read-only on installs and control-plane jobs (shared installs without prior apply receipt report pending_check).
+    expect(
+      await main(
+        ["backfill-byok-key", "--env", "staging", "--dry-run"],
+        w.deps,
+      ),
+    ).toBe(0);
+    expect(
+      w.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+    ).toEqual({
+      dry_run: true,
+      scanned: 4,
+      already_present: 1,
+      would_backfill: 1,
+      pending_check: 2,
+      backfilled: 0,
+      busy: 0,
+      refused_active_credentials: 0,
+      failed: 0,
+      failed_total: 0,
+    });
+    expect(scriptOf(w, dedMissing)?.secrets.has(K)).toBe(false);
+    expect(w.fake.workflowInstances.length).toBe(0);
+    expect(
+      (w.db().prepare("SELECT count(*) AS n FROM jobs").get() as { n: number })
+        .n,
+    ).toBe(0);
+    expect(w.audit().filter((a) => !a.action.startsWith("cli."))).toEqual([]);
+
+    // Apply: backfills both missing installs, leaves existing keys untouched.
+    w.lines.length = 0;
+    expect(await main(["backfill-byok-key", "--env", "staging"], w.deps)).toBe(
+      0,
+    );
+    expect(
+      w.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+    ).toEqual({
+      dry_run: false,
+      scanned: 4,
+      already_present: 2,
+      would_backfill: 0,
+      pending_check: 0,
+      backfilled: 2,
+      busy: 0,
+      refused_active_credentials: 0,
+      failed: 0,
+      failed_total: 0,
+    });
+    const mintedDed = scriptOf(w, dedMissing)?.secrets.get(K) as string;
+    expect(mintedDed).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(scriptOf(w, dedHolding)?.secrets.get(K)).toBe(dedKeptBefore);
+    expect(w.lines.join("\n")).not.toContain(mintedDed);
+
+    // Post-apply dry-run: read-only, sees all 4 as already_present (pending_check: 0, would_backfill: 0).
+    w.lines.length = 0;
+    const wfCountAfterApply = w.fake.workflowInstances.length;
+    expect(
+      await main(
+        ["backfill-byok-key", "--env", "staging", "--dry-run"],
+        w.deps,
+      ),
+    ).toBe(0);
+    expect(
+      w.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+    ).toEqual({
+      dry_run: true,
+      scanned: 4,
+      already_present: 4,
+      would_backfill: 0,
+      pending_check: 0,
+      backfilled: 0,
+      busy: 0,
+      refused_active_credentials: 0,
+      failed: 0,
+      failed_total: 0,
+    });
+    expect(w.fake.workflowInstances.length).toBe(wfCountAfterApply);
+
+    // Apply rerun: idempotent already_present across all 4.
+    w.lines.length = 0;
+    expect(await main(["backfill-byok-key", "--env", "staging"], w.deps)).toBe(
+      0,
+    );
+    expect(
+      w.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+    ).toEqual({
+      dry_run: false,
+      scanned: 4,
+      already_present: 4,
+      would_backfill: 0,
+      pending_check: 0,
+      backfilled: 0,
+      busy: 0,
+      refused_active_credentials: 0,
+      failed: 0,
+      failed_total: 0,
+    });
+    expect(scriptOf(w, dedMissing)?.secrets.get(K)).toBe(mintedDed);
+  });
+
+  it("enforces CI privacy: refuses --detail, exits non-zero on failures, and emits zero install IDs, slugs, secrets, or raw provider errors", async () => {
+    const c = ciWorld();
+
+    // --detail is refused in CI before any call with a fixed allowlisted error category.
+    expect(
+      await main(["backfill-byok-key", "--env", "staging", "--detail"], c.deps),
+    ).toBe(1);
+    expect(lastLine(c)).toMatchObject({
+      step: "args",
+      status: "error",
+      error: "invalid_usage",
+      message: "invalid_usage",
+    });
+    noCalls(c);
+
+    // Seed mixed failure modes with sentinel strings that must NEVER appear in CI logs.
+    c.lines.length = 0;
+    const dedErr = await c.seed({}, "secret-customer-slug-ded");
+    scriptOf(c, dedErr)?.secrets.delete(K);
+    const shRefused = "isharedpriv1";
+    const shBusy = "isharedpriv2";
+    seedSharedInstall(c, shRefused, "secret-customer-slug-sh1");
+    seedSharedInstall(c, shBusy, "secret-customer-slug-sh2");
+    c.db()
+      .prepare(
+        `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+VALUES ('01JEBUSYJOB000000000000001', 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'r-busy', 'h', '{}', 'running', ?, ?)`,
+      )
+      .run(shBusy, NOW, NOW);
+    wireManageInstallStub(c, new Set(), new Set([shRefused]));
+
+    // Inject raw CF error with sentinel string for dedErr.
+    c.fake.inject(
+      (m, p) => m === "GET" && p.includes(names(dedErr, "staging").script),
+      { status: 500, message: "SENTINEL_RAW_CF_PROVIDER_ERROR_TEXT", times: 5 },
+    );
+
+    expect(await main(["backfill-byok-key", "--env", "staging"], c.deps)).toBe(
+      1,
+    );
+    const data = c.parsed().find((l) => l.step === "backfill-byok-key")?.data;
+    expect(data).toEqual({
+      dry_run: false,
+      scanned: 3,
+      already_present: 0,
+      would_backfill: 0,
+      pending_check: 0,
+      backfilled: 0,
+      busy: 1,
+      refused_active_credentials: 1,
+      failed: 1,
+      failed_total: 3,
+    });
+    const output = `${c.lines.join("\n")}\n${c.errLines.join("\n")}`;
+    for (const secret of [
+      dedErr,
+      shRefused,
+      shBusy,
+      "secret-customer-slug-ded",
+      "secret-customer-slug-sh1",
+      "secret-customer-slug-sh2",
+      "SENTINEL_RAW_CF_PROVIDER_ERROR_TEXT",
+      c.fake.token,
+    ]) {
+      expect(output).not.toContain(secret);
+    }
+  });
+
+  it("emits ONLY fixed allowlisted error categories on pre-loop and stage failures in CI (ZERO sentinel on stdout AND stderr)", async () => {
+    const SENTINEL = "synthetic-sentinel-d1-secret-id";
+    const http400Sentinel = () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 7500, message: SENTINEL }],
+          messages: [],
+          result: null,
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+
+    // 1. Inventory SELECT HTTP 400 with sentinel D1 error message.
+    {
+      const c = ciWorld();
+      seedSharedInstall(c, "isharedinv01", "slug-inv-secret");
+      c.deps.cf = (o) =>
+        cfClient({
+          ...o,
+          sleep: async () => {},
+          fetch: async (inputArg, init) => {
+            const url =
+              typeof inputArg === "string" ? inputArg : inputArg.toString();
+            if (
+              url.includes("/d1/database/") &&
+              url.endsWith("/query") &&
+              init?.body &&
+              String(init.body).includes("FROM installs i")
+            ) {
+              return http400Sentinel();
+            }
+            return c.fake.fetch(inputArg, init);
+          },
+        });
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(1);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key"),
+      ).toMatchObject({
+        step: "backfill-byok-key",
+        status: "error",
+        error: "d1_request_failed",
+        message: "d1_request_failed",
+      });
+      expect(c.lines.join("\n")).not.toContain(SENTINEL);
+      expect(c.errLines.join("\n")).not.toContain(SENTINEL);
+    }
+
+    // 2. Audit SELECT HTTP 400 with sentinel D1 error message (during dry-run shared snapshot).
+    {
+      const c = ciWorld();
+      seedSharedInstall(c, "isharedaud01", "slug-aud-secret");
+      c.deps.cf = (o) =>
+        cfClient({
+          ...o,
+          sleep: async () => {},
+          fetch: async (inputArg, init) => {
+            const url =
+              typeof inputArg === "string" ? inputArg : inputArg.toString();
+            if (
+              url.includes("/d1/database/") &&
+              url.endsWith("/query") &&
+              init?.body &&
+              String(init.body).includes("FROM hosted_audit a")
+            ) {
+              return http400Sentinel();
+            }
+            return c.fake.fetch(inputArg, init);
+          },
+        });
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(1);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key"),
+      ).toMatchObject({
+        step: "backfill-byok-key",
+        status: "error",
+        error: "audit_read_failed",
+        message: "audit_read_failed",
+      });
+      expect(c.lines.join("\n")).not.toContain(SENTINEL);
+      expect(c.errLines.join("\n")).not.toContain(SENTINEL);
+    }
+
+    // 3. Token read failure (both bad file open error carrying sentinel AND tokenVerify HTTP 400 with sentinel).
+    {
+      const c = ciWorld();
+      c.deps.openNoFollow = () => {
+        const err = new Error(SENTINEL) as Error & { code?: string };
+        err.code = SENTINEL;
+        throw err;
+      };
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(1);
+      expect(lastLine(c)).toMatchObject({
+        step: "token",
+        status: "error",
+        error: "token_read_failed",
+        message: "token_read_failed",
+      });
+      expect(c.lines.join("\n")).not.toContain(SENTINEL);
+      expect(c.errLines.join("\n")).not.toContain(SENTINEL);
+    }
+    {
+      const c = ciWorld();
+      c.deps.cf = (o) =>
+        cfClient({
+          ...o,
+          sleep: async () => {},
+          fetch: async (inputArg, init) => {
+            const url =
+              typeof inputArg === "string" ? inputArg : inputArg.toString();
+            if (url.endsWith("/user/tokens/verify")) {
+              return http400Sentinel();
+            }
+            return c.fake.fetch(inputArg, init);
+          },
+        });
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(1);
+      expect(lastLine(c)).toMatchObject({
+        step: "token",
+        status: "error",
+        error: "token_read_failed",
+        message: "token_read_failed",
+      });
+      expect(c.lines.join("\n")).not.toContain(SENTINEL);
+      expect(c.errLines.join("\n")).not.toContain(SENTINEL);
+    }
+
+    // 4. Workflow create failure (HTTP 400 with sentinel).
+    {
+      const c = ciWorld();
+      seedSharedInstall(c, "isharedwf001", "slug-wf-secret");
+      c.deps.cf = (o) =>
+        cfClient({
+          ...o,
+          sleep: async () => {},
+          fetch: async (inputArg, init) => {
+            const url =
+              typeof inputArg === "string" ? inputArg : inputArg.toString();
+            if (url.includes("/workflows/oa-s-manage-install/instances")) {
+              return http400Sentinel();
+            }
+            return c.fake.fetch(inputArg, init);
+          },
+        });
+      expect(
+        await main(["backfill-byok-key", "--env", "staging"], c.deps),
+      ).toBe(1);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+      ).toMatchObject({
+        scanned: 1,
+        failed: 1,
+        failed_total: 1,
+      });
+      expect(c.lines.join("\n")).not.toContain(SENTINEL);
+      expect(c.errLines.join("\n")).not.toContain(SENTINEL);
+    }
+  });
+
+  it("fails non-zero on malformed D1 HTTP 200 envelopes and rejects dryRun:true receipts on apply (keeps genuine empty SELECT exit 0)", async () => {
+    for (const bad of [
+      { success: true, result: [] },
+      { success: true, result: [{ success: false, results: [] }] },
+      { success: true, result: [{ success: true }] },
+    ]) {
+      const c = ciWorld();
+      seedSharedInstall(c, "isharedmalf1", "slug-malf");
+      c.deps.cf = (o) =>
+        cfClient({
+          ...o,
+          sleep: async () => {},
+          fetch: async (inputArg, init) => {
+            const url =
+              typeof inputArg === "string" ? inputArg : inputArg.toString();
+            if (
+              url.includes("/d1/database/") &&
+              url.endsWith("/query") &&
+              init?.body &&
+              String(init.body).includes("FROM installs i")
+            ) {
+              return new Response(JSON.stringify(bad), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return c.fake.fetch(inputArg, init);
+          },
+        });
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(1);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key"),
+      ).toMatchObject({
+        step: "backfill-byok-key",
+        status: "error",
+        error: "d1_malformed_response",
+        message: "d1_malformed_response",
+      });
+    }
+
+    // Genuine empty SELECT exits 0 with scanned: 0.
+    {
+      const c = ciWorld();
+      expect(
+        await main(
+          ["backfill-byok-key", "--env", "staging", "--dry-run"],
+          c.deps,
+        ),
+      ).toBe(0);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+      ).toMatchObject({ scanned: 0, failed_total: 0 });
+    }
+
+    // Feeding apply a dryRun:true receipt (would_backfill OR already_present) MUST fail non-zero!
+    for (const badReceipt of [
+      { action: "backfill_byok_key", status: "would_backfill", dryRun: true },
+      { action: "backfill_byok_key", status: "already_present", dryRun: true },
+    ]) {
+      const c = ciWorld();
+      const id = "isharedrcp01";
+      seedSharedInstall(c, id, "slug-rcp");
+      c.fake.onWorkflowCreate = (_wf, body) => {
+        c.db()
+          .prepare(
+            "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+          )
+          .run(NOW, `job:${body.id}`, id, JSON.stringify(badReceipt));
+        c.db()
+          .prepare(
+            "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+          )
+          .run(NOW, NOW, body.id);
+      };
+      expect(
+        await main(["backfill-byok-key", "--env", "staging"], c.deps),
+      ).toBe(1);
+      expect(
+        c.parsed().find((l) => l.step === "backfill-byok-key")?.data,
+      ).toMatchObject({
+        scanned: 1,
+        backfilled: 0,
+        already_present: 0,
+        failed: 1,
+        failed_total: 1,
+      });
+    }
+  });
+
+  it("supports --detail on a laptop with topology and outcome", async () => {
+    const w = world();
+    const dedId = await w.seed({}, "lap-ded");
+    const shId = "isharedlap01";
+    seedSharedInstall(w, shId, "lap-shared");
+    expect(
+      await main(
+        ["backfill-byok-key", "--env", "staging", "--dry-run", "--detail"],
+        w.deps,
+      ),
+    ).toBe(0);
+    const data = w.parsed().find((l) => l.step === "backfill-byok-key")?.data;
+    expect(data.detail).toEqual(
+      [
+        { id: dedId, topology: "dedicated", outcome: "already_present" },
+        { id: shId, topology: "shared", outcome: "pending_check" },
+      ].sort((a, b) => (a.id < b.id ? -1 : 1)),
+    );
   });
 });

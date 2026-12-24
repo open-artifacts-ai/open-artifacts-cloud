@@ -37,6 +37,7 @@ import {
 import {
   BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
+  HOSTED_BACKFILL_ACTOR_KEY,
   parseSelftestRevokeTargets,
   SELFTEST_REVOKE_ACTION,
   type SelftestRevokeTarget,
@@ -1071,7 +1072,10 @@ async function operate(
                 ctx,
                 job.installId,
                 "vars.done",
-                { action: BACKFILL_BYOK_KEY_ACTION, status: res.status },
+                {
+                  action: BACKFILL_BYOK_KEY_ACTION,
+                  status: res.status,
+                },
                 jobId,
               ).run(),
             );
@@ -1600,17 +1604,25 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid custom domain principal");
   } else if (backfillByokKey) {
+    const isSystemBackfill =
+      job.actor_kind === "system" &&
+      job.actor_key === HOSTED_BACKFILL_ACTOR_KEY &&
+      job.token_id === null;
+    const hasValidReason =
+      typeof args.reason === "string" && args.reason.trim().length >= 8;
     if (
       st.state !== "active" ||
       st.active_job_id !== jobId ||
       row?.state !== "active" ||
       row.topology !== "shared" ||
       row.test_hooks !== 0 ||
-      typeof args.reason !== "string" ||
-      args.reason.trim().length < 8
+      args.dryRun !== undefined ||
+      (!isSystemBackfill && !hasValidReason) ||
+      (args.reason !== undefined && !hasValidReason)
     )
       throw refused("Invalid BYOK key backfill");
     if (
+      !isSystemBackfill &&
       job.actor_kind !== "admin" &&
       !(
         job.actor_kind === "token" &&

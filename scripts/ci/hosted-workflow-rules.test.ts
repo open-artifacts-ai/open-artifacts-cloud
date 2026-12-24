@@ -72,6 +72,7 @@ describe("W9b: the retired hosted writes stay retired", () => {
             "publish-floor",
             "clean-partial",
             "backfill-optout-key",
+            "backfill-byok-key",
           ],
           `${f}: ${cmd}`,
         ).toContain(cmd ?? "(argv)");

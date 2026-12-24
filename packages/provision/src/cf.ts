@@ -14,6 +14,22 @@ export type Target = { kind: "account" } | { kind: "namespace"; ns: string };
 
 export { CfError } from "./jobs.js";
 
+/** Thrown when a strict D1 REST query receives a malformed or unsuccessful envelope. */
+export class D1MalformedResponseError extends Error {
+  override name = "D1MalformedResponseError";
+  constructor(message = "d1_malformed_response") {
+    super(message);
+  }
+}
+
+/** Thrown when Cloudflare Workflows instance creation returns a malformed reply. */
+export class WorkflowStartError extends Error {
+  override name = "WorkflowStartError";
+  constructor(message = "workflow_start_failed") {
+    super(message);
+  }
+}
+
 export interface Module {
   name: string;
   type: "esm" | "wasm";
@@ -70,12 +86,14 @@ export interface Cf {
   /**
    * `once` (#845): one try, no retry on a lost answer or a 5xx (the caller
    * reads what landed before it sends anything again).
+   * `strict`: validates HTTP 2xx, `body.success === true`, `body.result.length === 1`,
+   * `body.result[0].success === true`, and `Array.isArray(body.result[0].results)`.
    */
   d1Query(
     id: string,
     sql: string,
     params?: unknown[],
-    o?: { once?: boolean },
+    o?: { once?: boolean; strict?: boolean },
   ): Promise<D1Result[]>;
   /** GET .../time_travel/bookmark: where the database is now. Read-only. */
   d1Bookmark(id: string): Promise<string>;
@@ -192,6 +210,11 @@ export interface Cf {
   r2InstallKeys(bucket: string): Promise<string[]>;
   /** Deletes one object from an install's own bucket; any other bucket is refused. */
   r2InstallDeleteObject(bucket: string, key: string): Promise<void>;
+  /** Starts one Cloudflare Workflow instance (`POST /accounts/{id}/workflows/{name}/instances`). */
+  workflowCreateInstance(
+    workflowName: string,
+    body: { id: string; params: Record<string, unknown> },
+  ): Promise<{ id: string; alreadyExists?: boolean }>;
 }
 
 /** The only buckets the R2 object calls touch: the releases bucket of an env. */
@@ -520,11 +543,53 @@ export function cfClient(o: {
         throw new Error("D1 answered no bookmark");
       return r.bookmark;
     },
-    d1Query: (id, sql, params = [], q = {}) =>
-      result<D1Result[]>("POST", `${acct}/d1/database/${seg(id)}/query`, {
+    async d1Query(id, sql, params = [], q = {}) {
+      if (!q.strict) {
+        return result<D1Result[]>(
+          "POST",
+          `${acct}/d1/database/${seg(id)}/query`,
+          {
+            json: { sql, params },
+            ...(q.once ? { once: true } : {}),
+          },
+        );
+      }
+      const res = await call("POST", `${acct}/d1/database/${seg(id)}/query`, {
         json: { sql, params },
         ...(q.once ? { once: true } : {}),
-      }),
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new D1MalformedResponseError();
+      }
+      const b = res.body as {
+        success?: unknown;
+        result?: unknown;
+      } | null;
+      if (
+        !b ||
+        typeof b !== "object" ||
+        Array.isArray(b) ||
+        b.success !== true ||
+        !Array.isArray(b.result) ||
+        b.result.length !== 1
+      ) {
+        throw new D1MalformedResponseError();
+      }
+      const first = b.result[0] as {
+        success?: unknown;
+        results?: unknown;
+      } | null;
+      if (
+        !first ||
+        typeof first !== "object" ||
+        Array.isArray(first) ||
+        first.success !== true ||
+        !Array.isArray(first.results)
+      ) {
+        throw new D1MalformedResponseError();
+      }
+      return b.result as D1Result[];
+    },
     d1Batch: (id, stmts, options) =>
       result<D1Result[]>("POST", `${acct}/d1/database/${seg(id)}/query`, {
         json: {
@@ -976,6 +1041,40 @@ export function cfClient(o: {
         {},
         [404],
       );
+    },
+    async workflowCreateInstance(workflowName, body) {
+      const res = await call(
+        "POST",
+        `${acct}/workflows/${seg(workflowName)}/instances`,
+        { json: body, once: true },
+        [409],
+      );
+      if (res.status === 409) {
+        return { id: body.id, alreadyExists: true };
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new WorkflowStartError();
+      }
+      const b = res.body as {
+        success?: unknown;
+        result?: { id?: unknown } | null;
+      } | null;
+      const instanceId =
+        b &&
+        typeof b === "object" &&
+        !Array.isArray(b) &&
+        b.success === true &&
+        b.result &&
+        typeof b.result === "object" &&
+        !Array.isArray(b.result) &&
+        typeof b.result.id === "string" &&
+        b.result.id.length > 0
+          ? b.result.id
+          : null;
+      if (!instanceId || (body.id && instanceId !== body.id)) {
+        throw new WorkflowStartError();
+      }
+      return { id: instanceId, alreadyExists: false };
     },
   };
 }

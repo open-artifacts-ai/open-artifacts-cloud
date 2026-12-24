@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { D1MalformedResponseError } from "../src/cf.js";
 import { epochBumpSql } from "../src/metadata.js";
 import { type Env, registryKey } from "../src/names.js";
 import { canonicalJson } from "../src/platform.js";
@@ -2615,4 +2616,886 @@ describe("signed staging fixture hops", () => {
       expect(s.row(id).version).toBe("0.368.5");
     },
   );
+});
+
+describe("backfillByokKey (open-artifacts#5711)", () => {
+  const K = "BYOK_ENCRYPTION_KEY";
+  const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+  const keyOf = (s: S, id: string) => s.scriptOf(id)?.secrets.get(K);
+
+  let nextRlNs = 1_100_000;
+  function seedShared(
+    s: S,
+    id: string,
+    slug: string,
+    o: {
+      servingMode?: "serving" | "paused";
+      testHooks?: number;
+      sealed?: string | null;
+    } = {},
+  ) {
+    const now = NOW;
+    const rlNs = nextRlNs;
+    nextRlNs += 8;
+    s.db()
+      .prepare(
+        `INSERT INTO installs (id, slug, app_host, content_host, owner_email, inputs_hash, test_hooks, state, topology, rl_ns, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 'h', ?, 'active', 'shared', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        slug,
+        `${slug}.open-artifacts-staging.app`,
+        `${slug}.open-artifacts-staging.page`,
+        "owner@example.com",
+        o.testHooks ?? 0,
+        rlNs,
+        now,
+        now,
+      );
+    s.db()
+      .prepare(
+        `INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at)
+VALUES (?, 'admin', ?, ?, ?)`,
+      )
+      .run(id, o.servingMode ?? "serving", now, now);
+    if (o.sealed !== null) {
+      s.db()
+        .prepare(
+          "INSERT INTO shared_workspaces (install_id, sealed) VALUES (?, ?)",
+        )
+        .run(id, o.sealed ?? "v1.sealed-opaque-payload");
+    }
+  }
+
+  it("handles dedicated installs (already_present, would_backfill, backfilled, refused_active_credentials) with vars.done audit and skips test_hooks fixtures", async () => {
+    const s = setup();
+    const missing = keep(await s.p.create(input("ded-missing")));
+    const present = keep(await s.p.create(input("ded-present")));
+    const activeCreds = keep(await s.p.create(input("ded-active-creds")));
+    const fixture = keep(
+      await s.p.create(
+        input("rl-a", { testHooks: true, bundle: "redline", vars: HOOK_VARS }),
+      ),
+    );
+    s.scriptOf(missing.id)?.secrets.delete(K);
+    s.scriptOf(activeCreds.id)?.secrets.delete(K);
+    s.scriptOf(fixture.id)?.secrets.delete(K);
+    s.installDb(activeCreds.id).exec(
+      `INSERT INTO ai_byok_credentials
+        (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+        VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', '1.sealed', '1', '1234', 0, 1, 0, 1, 1);`,
+    );
+
+    const keptKey = keyOf(s, present.id);
+    const writesBefore = s.fake.writes().length;
+
+    // Dry-run writes nothing, takes no lease, skips fixture.
+    const dry = keep(await s.p.backfillByokKey("staging", { dryRun: true }));
+    const dryById = Object.fromEntries(dry.map((r) => [r.id, r]));
+    expect(dryById[missing.id]).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "would_backfill",
+    });
+    expect(dryById[present.id]).toEqual({
+      id: present.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(dryById[activeCreds.id]).toEqual({
+      id: activeCreds.id,
+      topology: "dedicated",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(dryById[fixture.id]).toBeUndefined();
+    expect(s.fake.writes().length).toBe(writesBefore);
+    expect(keyOf(s, missing.id)).toBeUndefined();
+    expect(keyOf(s, fixture.id)).toBeUndefined();
+
+    // Apply writes only missing, keeps present untouched, refuses activeCreds, skips fixture.
+    const applied = keep(await s.p.backfillByokKey("staging"));
+    const appById = Object.fromEntries(applied.map((r) => [r.id, r]));
+    expect(appById[missing.id]).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "backfilled",
+    });
+    expect(appById[present.id]).toEqual({
+      id: present.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(appById[activeCreds.id]).toEqual({
+      id: activeCreds.id,
+      topology: "dedicated",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(appById[fixture.id]).toBeUndefined();
+    const minted = keyOf(s, missing.id) as string;
+    expect(minted).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(Buffer.from(minted, "base64url").length).toBe(48);
+    expect(keyOf(s, present.id)).toBe(keptKey);
+    expect(keyOf(s, activeCreds.id)).toBeUndefined();
+    expect(keyOf(s, fixture.id)).toBeUndefined();
+    // Uses existing labelled 'vars.done' audit action (not unlabelled 'byok_key.*').
+    expect(s.audit(missing.id)).toContain("vars.done");
+    expect(s.audit(missing.id)).not.toContain("byok_key.backfill");
+    const varsDone = s
+      .db()
+      .prepare(
+        "SELECT detail FROM hosted_audit WHERE install_id = ? AND action = 'vars.done' ORDER BY id DESC LIMIT 1",
+      )
+      .get(missing.id) as { detail: string };
+    expect(JSON.parse(varsDone.detail)).toEqual({
+      action: "backfill_byok_key",
+    });
+    expect(s.row(missing.id).lease).toBeNull();
+    expect(
+      JSON.stringify([
+        applied,
+        s.db().prepare("SELECT * FROM hosted_audit").all(),
+      ]),
+    ).not.toContain(minted);
+
+    // Rerun is idempotent and never rotates.
+    const rerun = keep(await s.p.backfillByokKey("staging"));
+    expect(rerun.find((r) => r.id === missing.id)).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(keyOf(s, missing.id)).toBe(minted);
+  });
+
+  it("shared --dry-run is strictly read-only (ZERO INSERT/UPDATE/DELETE SQL, ZERO jobs, ZERO hosted_audit, ZERO workflow starts)", async () => {
+    const s = setup();
+    const shPending = "ishareddry01";
+    const shConfirmed = "ishareddry02";
+    const shDryReceiptOnly = "ishareddry03";
+    const shPaused = "ishareddry04";
+    const shBusy = "ishareddry05";
+    const shNoSealed = "ishareddry06";
+    const shFixture = "ishareddry07";
+    seedShared(s, shPending, "sh-dry-pending");
+    seedShared(s, shConfirmed, "sh-dry-confirmed");
+    seedShared(s, shDryReceiptOnly, "sh-dry-stale-receipt");
+    seedShared(s, shPaused, "sh-dry-paused", { servingMode: "paused" });
+    seedShared(s, shBusy, "sh-dry-busy");
+    seedShared(s, shNoSealed, "sh-dry-nosealed", { sealed: null });
+    seedShared(s, shFixture, "sh-dry-fixture", { testHooks: 1 });
+
+    // shConfirmed has a valid prior apply receipt; shDryReceiptOnly has only a dryRun:true receipt (must NOT count).
+    s.db()
+      .prepare(
+        "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, 'job:01JPRIORAPPLY00000000000001', ?, 'vars.done', ?)",
+      )
+      .run(
+        NOW,
+        shConfirmed,
+        JSON.stringify({ action: "backfill_byok_key", status: "backfilled" }),
+      );
+    s.db()
+      .prepare(
+        "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, 'job:01JPRIORDRY0000000000000001', ?, 'vars.done', ?)",
+      )
+      .run(
+        NOW,
+        shDryReceiptOnly,
+        JSON.stringify({
+          action: "backfill_byok_key",
+          status: "already_present",
+          dryRun: true,
+        }),
+      );
+    // Pre-existing active job on shBusy.
+    const existingJobId = "01JEBUSYDRY000000000000001";
+    s.db()
+      .prepare(
+        `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-dry-busy', 'h', '{}', 'running', ?, ?)`,
+      )
+      .run(existingJobId, shBusy, NOW, NOW);
+
+    const jobsBefore = (
+      s.db().prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }
+    ).n;
+    const auditBefore = (
+      s.db().prepare("SELECT count(*) AS n FROM hosted_audit").get() as {
+        n: number;
+      }
+    ).n;
+    const writesBefore = s.fake.writes().length;
+    const workflowsBefore = s.fake.workflowInstances.length;
+    const sqlSeen: string[] = [];
+    const wrappedFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body
+      ) {
+        const parsed = JSON.parse(String(init.body)) as { sql?: string };
+        if (typeof parsed.sql === "string") sqlSeen.push(parsed.sql);
+      }
+      return s.fake.fetch(inputArg, init);
+    };
+    const p = s.mk({ cf: s.cfWith(wrappedFetch) });
+
+    const dry = keep(
+      await p.backfillByokKey("staging", {
+        dryRun: true,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const byId = Object.fromEntries(dry.map((r) => [r.id, r]));
+    expect(byId[shPending]).toEqual({
+      id: shPending,
+      topology: "shared",
+      outcome: "pending_check",
+    });
+    expect(byId[shConfirmed]).toEqual({
+      id: shConfirmed,
+      topology: "shared",
+      outcome: "already_present",
+    });
+    expect(byId[shDryReceiptOnly]).toEqual({
+      id: shDryReceiptOnly,
+      topology: "shared",
+      outcome: "pending_check",
+    });
+    expect(byId[shPaused]).toEqual({
+      id: shPaused,
+      topology: "shared",
+      outcome: "pending_check",
+    });
+    expect(byId[shBusy]).toEqual({
+      id: shBusy,
+      topology: "shared",
+      outcome: "busy",
+      reason: "job_in_progress",
+    });
+    expect(byId[shNoSealed]).toEqual({
+      id: shNoSealed,
+      topology: "shared",
+      outcome: "failed",
+      reason: "invalid_state",
+    });
+    expect(byId[shFixture]).toBeUndefined();
+
+    // Strictly read-only proof: ZERO INSERT/UPDATE/DELETE SQL, ZERO jobs, ZERO hosted_audit, ZERO workflow starts.
+    expect(sqlSeen.length).toBeGreaterThan(0);
+    for (const sql of sqlSeen) {
+      expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i);
+    }
+    expect(s.fake.writes().length).toBe(writesBefore);
+    expect(s.fake.workflowInstances.length).toBe(workflowsBefore);
+    expect(
+      (s.db().prepare("SELECT count(*) AS n FROM jobs").get() as { n: number })
+        .n,
+    ).toBe(jobsBefore);
+    expect(
+      (
+        s.db().prepare("SELECT count(*) AS n FROM hosted_audit").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(auditBefore);
+  });
+
+  it("handles shared apply via ManageInstall (backfilled, already_present, busy conflict, workflow start rollback, refused_active_credentials) and post-apply dry-run", async () => {
+    const s = setup();
+    const shMissing = "isharedaaaa1";
+    const shPresent = "isharedbbbb2";
+    const shPaused = "isharedcccc3";
+    const shBusy = "ishareddddd4";
+    const shActiveCreds = "isharedeeee5";
+    const shStartFail = "isharedffff6";
+    const shFixture = "isharedgggg7";
+    seedShared(s, shMissing, "sh-missing");
+    seedShared(s, shPresent, "sh-present");
+    seedShared(s, shPaused, "sh-paused", { servingMode: "paused" });
+    seedShared(s, shBusy, "sh-busy");
+    seedShared(s, shActiveCreds, "sh-active-creds");
+    seedShared(s, shStartFail, "sh-start-fail");
+    seedShared(s, shFixture, "sh-fixture", { testHooks: 1 });
+
+    // Pre-existing active job on shBusy (jobs_one_active conflict).
+    const existingJobId = "01JEEXISTING00000000000001";
+    s.db()
+      .prepare(
+        `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-existing', 'h', '{}', 'running', ?, ?)`,
+      )
+      .run(existingJobId, shBusy, NOW, NOW);
+
+    const keyPresent = new Set<string>([shPresent]);
+    let failStartOnce = true;
+
+    s.fake.onWorkflowCreate = (workflow, body) => {
+      expect(workflow).toBe("oa-s-manage-install");
+      expect(body.id).toMatch(ULID_RE);
+      expect(body.params).toEqual({ jobId: body.id });
+      const row = s
+        .db()
+        .prepare(
+          "SELECT install_id, actor_kind, actor_key, token_id, args FROM jobs WHERE id = ?",
+        )
+        .get(body.id) as {
+        install_id: string;
+        actor_kind: string;
+        actor_key: string;
+        token_id: string | null;
+        args: string;
+      };
+      expect(row.actor_kind).toBe("system");
+      expect(row.actor_key).toBe("system:hosted-backfill");
+      expect(row.token_id).toBeNull();
+      const args = JSON.parse(row.args) as { action: string; dryRun?: boolean };
+      expect(args).toEqual({ action: "backfill_byok_key" });
+
+      if (row.install_id === shActiveCreds) {
+        s.db()
+          .prepare(
+            "UPDATE jobs SET status='failed', error_code='invalid_state', error_message='The install is not in a state that allows this job. Reason: byok_key_missing_with_active_credentials', updated_at=? WHERE id=?",
+          )
+          .run(NOW, body.id);
+        return;
+      }
+
+      const status = keyPresent.has(row.install_id)
+        ? "already_present"
+        : "backfilled";
+      if (status === "backfilled") keyPresent.add(row.install_id);
+      s.db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          row.install_id,
+          JSON.stringify({
+            action: "backfill_byok_key",
+            status,
+          }),
+        );
+      s.db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+
+    // Inject a one-shot 500 on workflow start for shStartFail.
+    s.fake.inject(
+      (method, path) => {
+        if (
+          method !== "POST" ||
+          !/\/workflows\/oa-s-manage-install\/instances$/.test(path)
+        )
+          return false;
+        const queuedForFail = s
+          .db()
+          .prepare(
+            "SELECT 1 FROM jobs WHERE install_id = ? AND status = 'queued'",
+          )
+          .get(shStartFail);
+        if (queuedForFail && failStartOnce) {
+          failStartOnce = false;
+          return true;
+        }
+        return false;
+      },
+      { status: 500, message: "sentinel-cf-workflow-500-error", times: 1 },
+    );
+
+    const firstApply = keep(
+      await s.p.backfillByokKey("staging", {
+        dryRun: false,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const firstById = Object.fromEntries(firstApply.map((r) => [r.id, r]));
+    expect(firstById[shMissing]).toEqual({
+      id: shMissing,
+      topology: "shared",
+      outcome: "backfilled",
+    });
+    expect(firstById[shPresent]).toEqual({
+      id: shPresent,
+      topology: "shared",
+      outcome: "already_present",
+    });
+    expect(firstById[shPaused]).toEqual({
+      id: shPaused,
+      topology: "shared",
+      outcome: "backfilled",
+    });
+    expect(firstById[shBusy]).toEqual({
+      id: shBusy,
+      topology: "shared",
+      outcome: "busy",
+      reason: "job_in_progress",
+    });
+    expect(firstById[shActiveCreds]).toEqual({
+      id: shActiveCreds,
+      topology: "shared",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(firstById[shStartFail]).toEqual({
+      id: shStartFail,
+      topology: "shared",
+      outcome: "failed",
+      reason: "workflow_start_failed",
+    });
+    expect(firstById[shFixture]).toBeUndefined();
+    expect(JSON.stringify(firstApply)).not.toContain(
+      "sentinel-cf-workflow-500-error",
+    );
+
+    // Verify shBusy's pre-existing running job was untouched.
+    expect(
+      s.db().prepare("SELECT status FROM jobs WHERE id = ?").get(existingJobId),
+    ).toEqual({ status: "running" });
+    // Verify shStartFail's queued job was cleanly rolled back to 'failed' (NOT wedging jobs_one_active!).
+    expect(
+      s
+        .db()
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE install_id = ? AND status IN ('queued', 'running')",
+        )
+        .get(shStartFail),
+    ).toEqual({ n: 0 });
+
+    // Second apply now succeeds on shStartFail (proving jobs_one_active wasn't wedged).
+    const secondApply = keep(
+      await s.p.backfillByokKey("staging", {
+        dryRun: false,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const secondById = Object.fromEntries(secondApply.map((r) => [r.id, r]));
+    expect(secondById[shStartFail]?.outcome).toBe("backfilled");
+    expect(secondById[shMissing]?.outcome).toBe("already_present");
+    expect(secondById[shPaused]?.outcome).toBe("already_present");
+    expect(secondById[shPresent]?.outcome).toBe("already_present");
+
+    // Subsequent read-only dry-run now sees all backfilled/verified installs as already_present.
+    const postDry = keep(
+      await s.p.backfillByokKey("staging", {
+        dryRun: true,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const postDryById = Object.fromEntries(postDry.map((r) => [r.id, r]));
+    expect(postDryById[shMissing]?.outcome).toBe("already_present");
+    expect(postDryById[shPresent]?.outcome).toBe("already_present");
+    expect(postDryById[shPaused]?.outcome).toBe("already_present");
+    expect(postDryById[shStartFail]?.outcome).toBe("already_present");
+    expect(postDryById[shBusy]?.outcome).toBe("busy");
+  });
+
+  it("validates D1 envelopes strictly (fails on malformed HTTP 200; keeps genuine empty SELECT valid)", async () => {
+    const s = setup();
+    seedShared(s, "isharedenv01", "sh-env-01");
+
+    const badPayloads: unknown[] = [
+      { success: true, result: [] },
+      { success: true, result: [{ success: false, results: [] }] },
+      { success: true, result: [{ success: true }] },
+      { success: false, result: [{ success: true, results: [] }] },
+      {},
+    ];
+    for (const bad of badPayloads) {
+      const wrappedFetch: typeof fetch = async (inputArg, init) => {
+        const url =
+          typeof inputArg === "string" ? inputArg : inputArg.toString();
+        if (
+          url.includes("/d1/database/") &&
+          url.endsWith("/query") &&
+          init?.body &&
+          String(init.body).includes("FROM installs i")
+        ) {
+          return new Response(JSON.stringify(bad), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return s.fake.fetch(inputArg, init);
+      };
+      const p = s.mk({ cf: s.cfWith(wrappedFetch) });
+      const err = await fails(p.backfillByokKey("staging", { dryRun: true }));
+      expect(err).toBeInstanceOf(D1MalformedResponseError);
+    }
+
+    // Genuine empty SELECT ({ success: true, result: [{ success: true, results: [] }] }) is valid empty.
+    const emptySetup = setup();
+    const emptyRes = keep(
+      await emptySetup.p.backfillByokKey("staging", { dryRun: true }),
+    );
+    expect(emptyRes).toEqual([]);
+  });
+
+  it("rejects dryRun:true and non-apply vars.done receipts on apply", async () => {
+    for (const badReceipt of [
+      { action: "backfill_byok_key", status: "would_backfill", dryRun: true },
+      { action: "backfill_byok_key", status: "already_present", dryRun: true },
+      { action: "backfill_byok_key", status: "would_backfill" },
+      { action: "other_action", status: "backfilled" },
+    ]) {
+      const s = setup();
+      const id = "isharedrcpt1";
+      seedShared(s, id, "sh-rcpt");
+      s.fake.onWorkflowCreate = (_workflow, body) => {
+        s.db()
+          .prepare(
+            "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+          )
+          .run(NOW, `job:${body.id}`, id, JSON.stringify(badReceipt));
+        s.db()
+          .prepare(
+            "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+          )
+          .run(NOW, NOW, body.id);
+      };
+      const res = keep(
+        await s.p.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      );
+      expect(res).toEqual([
+        {
+          id,
+          topology: "shared",
+          outcome: "failed",
+          reason: "missing_outcome",
+        },
+      ]);
+    }
+  });
+
+  it("reconciles uncertain enqueue after dropped HTTP response without duplicating workflow instances, distinguishes competing active jobs, and rejects malformed workflow-create replies", async () => {
+    // 1. Exact reviewer reproduction: SQLite INSERT commits, then HTTP response is dropped so automatic D1 retry hits ON CONFLICT DO NOTHING (changes === 0).
+    const s = setup();
+    const id = "isharedrec01";
+    seedShared(s, id, "sh-reconcile");
+    let dropInsertOnce = true;
+    const wrappedFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        dropInsertOnce &&
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body &&
+        String(init.body).includes("INSERT INTO jobs")
+      ) {
+        dropInsertOnce = false;
+        // Let SQLite actually commit the INSERT, then drop the HTTP response!
+        await s.fake.fetch(inputArg, init);
+        throw new TypeError("simulated dropped HTTP response after commit");
+      }
+      return s.fake.fetch(inputArg, init);
+    };
+    s.fake.onWorkflowCreate = (_workflow, body) => {
+      s.db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          id,
+          JSON.stringify({ action: "backfill_byok_key", status: "backfilled" }),
+        );
+      s.db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+    const p = s.mk({ cf: s.cfWith(wrappedFetch) });
+    const res = keep(
+      await p.backfillByokKey("staging", {
+        dryRun: false,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    expect(res).toEqual([{ id, topology: "shared", outcome: "backfilled" }]);
+    // Workflow was started ONCE (no duplicate instance, no stranded queued job).
+    expect(s.fake.workflowInstances.length).toBe(1);
+    expect(dropInsertOnce).toBe(false);
+
+    // 2. Real competing active job returns busy without touching the competing job or starting a workflow.
+    const sBusy = setup();
+    const busyId = "isharedcmp01";
+    seedShared(sBusy, busyId, "sh-competing");
+    const competingJobId = "01JECOMPETING0000000000001";
+    sBusy
+      .db()
+      .prepare(
+        `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-competing', 'h', '{}', 'running', ?, ?)`,
+      )
+      .run(competingJobId, busyId, NOW, NOW);
+    const busyRes = keep(
+      await sBusy.p.backfillByokKey("staging", {
+        dryRun: false,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    expect(busyRes).toEqual([
+      {
+        id: busyId,
+        topology: "shared",
+        outcome: "busy",
+        reason: "job_in_progress",
+      },
+    ]);
+    expect(sBusy.fake.workflowInstances.length).toBe(0);
+    expect(
+      sBusy
+        .db()
+        .prepare("SELECT status FROM jobs WHERE id = ?")
+        .get(competingJobId),
+    ).toEqual({ status: "running" });
+
+    // 3. Malformed workflowCreateInstance replies ({}, { success: true, result: {} }, mismatched ID) roll back the queued job and report workflow_start_failed.
+    for (const badReply of [
+      {},
+      { success: true, result: {} },
+      { success: true, result: { id: "wrong-instance-id" } },
+      { success: false, result: { id: "any" } },
+    ]) {
+      const sBad = setup();
+      const badId = "isharedmal01";
+      seedShared(sBad, badId, "sh-malformed-wf");
+      const badWfFetch: typeof fetch = async (inputArg, init) => {
+        const url =
+          typeof inputArg === "string" ? inputArg : inputArg.toString();
+        if (url.includes("/workflows/oa-s-manage-install/instances")) {
+          return new Response(JSON.stringify(badReply), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return sBad.fake.fetch(inputArg, init);
+      };
+      const pBad = sBad.mk({ cf: sBad.cfWith(badWfFetch) });
+      const badRes = keep(
+        await pBad.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      );
+      expect(badRes).toEqual([
+        {
+          id: badId,
+          topology: "shared",
+          outcome: "failed",
+          reason: "workflow_start_failed",
+        },
+      ]);
+      // Queued job was rolled back to 'failed' so jobs_one_active is not wedged.
+      expect(
+        sBad
+          .db()
+          .prepare(
+            "SELECT count(*) AS n FROM jobs WHERE install_id = ? AND status IN ('queued', 'running')",
+          )
+          .get(badId),
+      ).toEqual({ n: 0 });
+    }
+
+    // 4. Workflow create HTTP 409 (already exists on reconciled retry) polls to completion cleanly without duplicating an instance.
+    const s409 = setup();
+    const id409 = "ishared40901";
+    seedShared(s409, id409, "sh-409");
+    const fetch409: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        url.includes("/workflows/oa-s-manage-install/instances") &&
+        init?.body
+      ) {
+        const parsed = JSON.parse(String(init.body)) as { id: string };
+        // Simulate instance already existing and completing the job.
+        s409
+          .db()
+          .prepare(
+            "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+          )
+          .run(
+            NOW,
+            `job:${parsed.id}`,
+            id409,
+            JSON.stringify({
+              action: "backfill_byok_key",
+              status: "backfilled",
+            }),
+          );
+        s409
+          .db()
+          .prepare(
+            "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+          )
+          .run(NOW, NOW, parsed.id);
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 10200, message: "already exists" }],
+            messages: [],
+            result: null,
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      return s409.fake.fetch(inputArg, init);
+    };
+    const p409 = s409.mk({ cf: s409.cfWith(fetch409) });
+    expect(
+      keep(
+        await p409.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      ),
+    ).toEqual([{ id: id409, topology: "shared", outcome: "backfilled" }]);
+
+    // 5. Committed INSERT INTO jobs + malformed HTTP 200 {"success":true,"result":[]} response:
+    // reconciles by exact job ID + immutable identity/args, starts workflow ONCE, and verifies outcome
+    // with zero stranded queued jobs.
+    const sMalCommit = setup();
+    const idMalCommit = "isharedmc001";
+    seedShared(sMalCommit, idMalCommit, "sh-mal-commit");
+    let malCommitOnce = true;
+    const malCommitFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        malCommitOnce &&
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body &&
+        String(init.body).includes("INSERT INTO jobs")
+      ) {
+        malCommitOnce = false;
+        // Let SQLite actually commit INSERT INTO jobs, then return a malformed HTTP 200 envelope.
+        await sMalCommit.fake.fetch(inputArg, init);
+        return new Response(JSON.stringify({ success: true, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return sMalCommit.fake.fetch(inputArg, init);
+    };
+    sMalCommit.fake.onWorkflowCreate = (_workflow, body) => {
+      sMalCommit
+        .db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          idMalCommit,
+          JSON.stringify({
+            action: "backfill_byok_key",
+            status: "backfilled",
+          }),
+        );
+      sMalCommit
+        .db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+    const pMalCommit = sMalCommit.mk({ cf: sMalCommit.cfWith(malCommitFetch) });
+    expect(
+      keep(
+        await pMalCommit.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      ),
+    ).toEqual([{ id: idMalCommit, topology: "shared", outcome: "backfilled" }]);
+    expect(sMalCommit.fake.workflowInstances.length).toBe(1);
+    expect(malCommitOnce).toBe(false);
+    expect(
+      sMalCommit
+        .db()
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE install_id = ? AND status IN ('queued', 'running')",
+        )
+        .get(idMalCommit),
+    ).toEqual({ n: 0 });
+
+    // 6. Uncommitted INSERT INTO jobs + malformed HTTP 200 {"success":true,"result":[]} response:
+    // reconciles (row absent), fails cleanly with d1_malformed_response and ZERO workflow starts.
+    const sMalNoCommit = setup();
+    const idMalNoCommit = "isharedmn001";
+    seedShared(sMalNoCommit, idMalNoCommit, "sh-mal-nocommit");
+    const malNoCommitFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body &&
+        String(init.body).includes("INSERT INTO jobs")
+      ) {
+        // Return malformed HTTP 200 envelope WITHOUT committing INSERT INTO jobs.
+        return new Response(JSON.stringify({ success: true, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return sMalNoCommit.fake.fetch(inputArg, init);
+    };
+    const pMalNoCommit = sMalNoCommit.mk({
+      cf: sMalNoCommit.cfWith(malNoCommitFetch),
+    });
+    expect(
+      keep(
+        await pMalNoCommit.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      ),
+    ).toEqual([
+      {
+        id: idMalNoCommit,
+        topology: "shared",
+        outcome: "failed",
+        reason: "d1_malformed_response",
+      },
+    ]);
+    expect(sMalNoCommit.fake.workflowInstances.length).toBe(0);
+    expect(
+      sMalNoCommit
+        .db()
+        .prepare("SELECT count(*) AS n FROM jobs WHERE install_id = ?")
+        .get(idMalNoCommit),
+    ).toEqual({ n: 0 });
+  });
+
+  it("refuses another env", async () => {
+    const s = setup();
+    expect(await fails(s.p.backfillByokKey("prod" as Env))).toBeInstanceOf(
+      ProvisionRefused,
+    );
+  });
 });
