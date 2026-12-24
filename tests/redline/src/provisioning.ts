@@ -37,7 +37,6 @@ export const HOSTED_TOOL_NAMES: readonly string[] = [
   "migrate_install_topology",
   "revoke_abandoned_selftest_tokens",
   "set_install_custom_domain",
-  "backfill_shared_byok_key",
   "set_install_tier",
   "set_install_domain_codes",
   "allow_signup",

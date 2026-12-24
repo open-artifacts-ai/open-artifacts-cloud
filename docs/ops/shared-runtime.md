@@ -137,12 +137,9 @@ Both shared Apps bind `AI_GATEWAY_ID` as a `plain_text` var in `apps/provisioner
 
 New shared workspaces mint a per-workspace 48-byte `BYOK_ENCRYPTION_KEY` in their sealed config at creation. Pre-BYOK shared workspaces retain their existing sealed config on ordinary lookup and scheduled maintenance (which only updates `installs.version`).
 
-Before enabling the `ai.byok` Quonfig flag for an existing shared workspace, run the idempotent BYOK key backfill without altering any login, OAuth, tier, or custom-domain settings:
-
-- Hosted MCP tool `backfill_shared_byok_key` (OAuth token with `installs:write`), or
-- Admin session `POST /api/v1/installs/<id>/backfill-byok-key` with `{ "confirmSlug", "reason", "requestId" }`.
+Keep the `ai.byok` Quonfig flag **off** until existing shared tenants are provisioned with `BYOK_ENCRYPTION_KEY`. Backfill is intentionally internal to `apps/provisioner` (`backfillSharedByokKey` and the `ManageInstall` `backfill_byok_key` update action), with no external HTTP route or hosted MCP tool surface.
 
 `ManageInstall` runs `backfillSharedByokKey`:
 - If `BYOK_ENCRYPTION_KEY` is already present in sealed config, it returns `already_present` without rewriting D1, sealed config, or KV (the existing key remains stable on repeat runs).
-- If `BYOK_ENCRYPTION_KEY` is absent, it queries `WorkspaceDbDO.hasActiveByokCredentials` via `SharedControl` and refuses fail-closed (`byok_key_missing_with_active_credentials`) if any non-tombstoned row or non-null `key_ciphertext` exists in `ai_byok_credentials`. Missing-table, empty-table, and tombstone-only (`tombstone = 1 AND key_ciphertext IS NULL`) workspaces mint a fresh key, commit `shared_workspaces.sealed` and `installs.row_version` atomically, and publish routes/registries.
+- If `BYOK_ENCRYPTION_KEY` is absent, it queries `WorkspaceDbDO.hasActiveByokCredentials` via `SharedControl` and refuses fail-closed (`byok_key_missing_with_active_credentials`) if any non-tombstoned row or non-null `key_ciphertext` exists in `ai_byok_credentials`. Missing-table, empty-table, and tombstone-only (`tombstone = 1 AND key_ciphertext IS NULL`) workspaces mint a fresh key and commit `shared_workspaces.sealed` and `installs.row_version` atomically without altering login, OAuth, tier, custom-domain settings, `HOSTS` KV, or broker registries (so paused workspaces stay paused).
 - The same active-credential guard also protects legacy shared settings refreshes (`refreshShared`), shared-to-dedicated promotions (`migrate_to_dedicated`, pre-flight and post-drain snapshot), and dedicated Worker upgrades, var updates, and rollbacks.

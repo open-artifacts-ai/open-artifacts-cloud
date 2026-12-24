@@ -179,7 +179,6 @@ describe("OIDC on staging /mcp (9A.10)", () => {
       "allow_signup",
       "remove_allowed",
       "resend_beta_email",
-      "backfill_shared_byok_key",
       "migrate_install_topology",
       "revoke_abandoned_selftest_tokens",
       "set_install_custom_domain",

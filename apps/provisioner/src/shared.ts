@@ -1770,9 +1770,9 @@ async function assertNoActiveSharedByokCredentials(
  *   without mutating sealed config, D1, or KV (keeping the existing key stable).
  * - If `BYOK_ENCRYPTION_KEY` is absent, refuses partial rotation vars, proves no
  *   active `ai_byok_credentials` rows exist in `WorkspaceDbDO` (missing table, empty,
- *   and tombstone-only rows are valid legacy states), mints a fresh 48-byte key,
+ *   and tombstone-only rows are valid legacy states), mints a fresh 48-byte key, and
  *   updates `shared_workspaces.sealed` + `installs.row_version` atomically without
- *   altering login/OAuth/tier/custom-domain settings, and publishes routes/registries.
+ *   altering login/OAuth/tier/custom-domain settings or rewriting HOSTS/registries.
  */
 export async function backfillSharedByokKey(
   ctx: OpsCtx,
@@ -1835,15 +1835,6 @@ export async function backfillSharedByokKey(
   if (result[0]?.meta.changes !== 1 || result[1]?.meta.changes !== 1) {
     throw new StepRefusal("invalid_state", "concurrent workspace mutation");
   }
-  const mode: HostsMode =
-    row.deleted_at !== null
-      ? "closed"
-      : row.suspended_at !== null
-        ? "paused"
-        : "serving";
-  await publish(ctx, next, mode, false, row.slug, {
-    preservePendingHosts: true,
-  });
   return { status: "backfilled" };
 }
 

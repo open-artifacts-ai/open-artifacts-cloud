@@ -403,7 +403,6 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
       "allow_signup",
       "remove_allowed",
       "resend_beta_email",
-      "backfill_shared_byok_key",
       "migrate_install_topology",
       "revoke_abandoned_selftest_tokens",
       "set_install_custom_domain",
@@ -413,7 +412,6 @@ describe("server identity, tools, resources, prompts (9A.5)", () => {
     for (const t of tools.filter(
       (x) =>
         x.name !== "set_install_domain_codes" &&
-        x.name !== "backfill_shared_byok_key" &&
         x.name !== "migrate_install_topology" &&
         x.name !== "revoke_abandoned_selftest_tokens" &&
         x.name !== "set_install_custom_domain" &&

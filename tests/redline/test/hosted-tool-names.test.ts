@@ -68,7 +68,6 @@ describe("HOSTED_TOOL_NAMES", () => {
         src("routes/migrate-topology.ts"),
         src("routes/revoke-selftest-tokens.ts"),
         src("routes/custom-domain.ts"),
-        src("routes/backfill-byok-key.ts"),
         src("routes/set-tier.ts"),
         src("routes/domain-codes.ts"),
         src("routes/beta.ts"),

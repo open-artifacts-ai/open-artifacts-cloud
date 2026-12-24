@@ -984,12 +984,21 @@ describe("shared installs", () => {
       )?.row_version,
     ).toBe(beforeInstall?.row_version);
 
-    // Run through ManageInstall update action: provisions key without altering settings.
+    const hostsPut = vi.spyOn(env.HOSTS, "put");
+    const hostsDelete = vi.spyOn(env.HOSTS, "delete");
+    const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
+    const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
+
+    // Run through ManageInstall update action: provisions key without altering settings or routing KV.
     control.hasActiveByokCredentials.mockResolvedValueOnce(false);
     await manage(id, "update", {
       action: BACKFILL_BYOK_KEY_ACTION,
       reason: "rollout shared BYOK encryption key before flag enable",
     });
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
     const afterFirst = await config(id);
     const mintedKey = afterFirst.BYOK_ENCRYPTION_KEY;
     expect(mintedKey).toMatch(/^[A-Za-z0-9_-]{64}$/);
@@ -1008,12 +1017,17 @@ describe("shared installs", () => {
       "SELECT row_version FROM installs WHERE id=?",
       id,
     )?.row_version;
+    expect(rowVersionAfterFirst).toBe((beforeInstall?.row_version ?? 0) + 1);
 
-    // Repeat run is a pure idempotent no-op: key, sealed ciphertext, and row_version stay identical.
+    // Repeat run is a pure idempotent no-op: key, sealed ciphertext, row_version, and KV stay untouched.
     control.hasActiveByokCredentials.mockClear();
     const repeat = await backfillSharedByokKey(w.ctx, id);
     expect(repeat).toEqual({ status: "already_present" });
     expect(control.hasActiveByokCredentials).not.toHaveBeenCalled();
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
     expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(mintedKey);
     expect(
       w.get<{ sealed: string }>(
@@ -1027,6 +1041,112 @@ describe("shared installs", () => {
         id,
       )?.row_version,
     ).toBe(rowVersionAfterFirst);
+  });
+
+  it("backfill_byok_key leaves paused workspaces paused with zero HOSTS or registry writes", async () => {
+    const { w, env, active, config, control, manage } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+
+    const id = await active("shared-paused-backfill");
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    const legacySealed = await seal(env, {
+      ...existing,
+      tenant: { installId: id, vars: legacyVars },
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(legacySealed, id);
+
+    // Put the workspace into the exact migration-paused state:
+    // serving_mode='paused', null suspended_at/deleted_at, paused HOSTS entry, and disabled broker entry.
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='paused', suspended_at=NULL, deleted_at=NULL WHERE install_id=?",
+      )
+      .run(id);
+    const appHost = existing.tenant.vars.APP_HOST as string;
+    const contentHost = existing.tenant.vars.CONTENT_HOST as string;
+    const pausedHostsVal = hostsValue(id, "paused", "shared");
+    await env.HOSTS.put(appHost, pausedHostsVal);
+    await env.HOSTS.put(contentHost, pausedHostsVal);
+    const regKey = registryKey(id);
+    const brokerBefore = JSON.parse(
+      (await env.BROKER_REGISTRY.get(regKey)) as string,
+    ) as Record<string, unknown>;
+    const disabledBrokerVal = JSON.stringify({
+      ...brokerBefore,
+      disabled: true,
+    });
+    await env.BROKER_REGISTRY.put(regKey, disabledBrokerVal);
+    const dirBefore = await env.DIRECTORY_REGISTRY.get(regKey);
+
+    const beforeRowVersion = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+
+    const hostsPut = vi.spyOn(env.HOSTS, "put");
+    const hostsDelete = vi.spyOn(env.HOSTS, "delete");
+    const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
+    const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
+
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    await manage(id, "update", {
+      action: BACKFILL_BYOK_KEY_ACTION,
+      reason: "rollout shared BYOK encryption key on paused workspace",
+    });
+
+    // Sealed config + row_version updated cleanly.
+    const mintedKey = (await workspace(env, id, "manage")).data.tenant.vars
+      .BYOK_ENCRYPTION_KEY;
+    expect(mintedKey).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    const afterRowVersion = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+    expect(afterRowVersion).toBe((beforeRowVersion ?? 0) + 1);
+
+    // Lifecycle, HOSTS, and broker registry remain paused/disabled with zero KV writes.
+    expect(w.status(id)).toMatchObject({
+      serving_mode: "paused",
+      suspended_at: null,
+      deleted_at: null,
+    });
+    expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
+    expect(await env.HOSTS.get(contentHost)).toBe(pausedHostsVal);
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(regKey)) as string),
+    ).toMatchObject({ disabled: true });
+    expect(await env.DIRECTORY_REGISTRY.get(regKey)).toBe(dirBefore);
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
+
+    // Repeat managed run is also a pure no-op with zero KV writes.
+    await manage(id, "update", {
+      action: BACKFILL_BYOK_KEY_ACTION,
+      reason: "idempotent repeat backfill on paused workspace",
+    });
+    expect(
+      (await workspace(env, id, "manage")).data.tenant.vars.BYOK_ENCRYPTION_KEY,
+    ).toBe(mintedKey);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(afterRowVersion);
+    expect(w.status(id)?.serving_mode).toBe("paused");
+    expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(regKey)) as string),
+    ).toMatchObject({ disabled: true });
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
   });
 });
 

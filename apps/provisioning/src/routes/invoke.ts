@@ -59,7 +59,6 @@ export type Surface =
       tool:
         | AdminToolName
         | typeof DOMAIN_CODES_TOOL
-        | "backfill_shared_byok_key"
         | "migrate_install_topology"
         | "revoke_abandoned_selftest_tokens"
         | "set_install_custom_domain";
