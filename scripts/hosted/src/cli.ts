@@ -119,7 +119,7 @@ Commands:
   clean-partial   --tag v<version>  (hosted-publish.yml only: deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
   backfill-byok-key    [--dry-run] [--detail]  (BYOK_ENCRYPTION_KEY on every active non-test-hook install that lacks it; shared via ManageInstall on apply, dedicated via secretPut; never rotates it)
-                       --dry-run is strictly read-only (writes zero jobs, per-install audit rows, secrets, or sealed configs, and takes no leases; unverified shared installs count as pending_check); --detail lists installs (never in CI: logs are public)
+                       --dry-run makes no install, secret, job, lease, or per-install audit writes (records only the CLI's start/done audit rows; unverified shared workspaces count as pending_check); --detail lists installs (never in CI: logs are public)
 
 Install writes (create, upgrade, rollback, update-vars, delete, release-lease,
 owner tokens, red-line creds) go through the Provisioning API.

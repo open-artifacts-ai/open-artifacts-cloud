@@ -3373,6 +3373,123 @@ VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-comp
         }),
       ),
     ).toEqual([{ id: id409, topology: "shared", outcome: "backfilled" }]);
+
+    // 5. Committed INSERT INTO jobs + malformed HTTP 200 {"success":true,"result":[]} response:
+    // reconciles by exact job ID + immutable identity/args, starts workflow ONCE, and verifies outcome
+    // with zero stranded queued jobs.
+    const sMalCommit = setup();
+    const idMalCommit = "isharedmc001";
+    seedShared(sMalCommit, idMalCommit, "sh-mal-commit");
+    let malCommitOnce = true;
+    const malCommitFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        malCommitOnce &&
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body &&
+        String(init.body).includes("INSERT INTO jobs")
+      ) {
+        malCommitOnce = false;
+        // Let SQLite actually commit INSERT INTO jobs, then return a malformed HTTP 200 envelope.
+        await sMalCommit.fake.fetch(inputArg, init);
+        return new Response(JSON.stringify({ success: true, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return sMalCommit.fake.fetch(inputArg, init);
+    };
+    sMalCommit.fake.onWorkflowCreate = (_workflow, body) => {
+      sMalCommit
+        .db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          idMalCommit,
+          JSON.stringify({
+            action: "backfill_byok_key",
+            status: "backfilled",
+          }),
+        );
+      sMalCommit
+        .db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+    const pMalCommit = sMalCommit.mk({ cf: sMalCommit.cfWith(malCommitFetch) });
+    expect(
+      keep(
+        await pMalCommit.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      ),
+    ).toEqual([{ id: idMalCommit, topology: "shared", outcome: "backfilled" }]);
+    expect(sMalCommit.fake.workflowInstances.length).toBe(1);
+    expect(malCommitOnce).toBe(false);
+    expect(
+      sMalCommit
+        .db()
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE install_id = ? AND status IN ('queued', 'running')",
+        )
+        .get(idMalCommit),
+    ).toEqual({ n: 0 });
+
+    // 6. Uncommitted INSERT INTO jobs + malformed HTTP 200 {"success":true,"result":[]} response:
+    // reconciles (row absent), fails cleanly with d1_malformed_response and ZERO workflow starts.
+    const sMalNoCommit = setup();
+    const idMalNoCommit = "isharedmn001";
+    seedShared(sMalNoCommit, idMalNoCommit, "sh-mal-nocommit");
+    const malNoCommitFetch: typeof fetch = async (inputArg, init) => {
+      const url = typeof inputArg === "string" ? inputArg : inputArg.toString();
+      if (
+        url.includes("/d1/database/") &&
+        url.endsWith("/query") &&
+        init?.body &&
+        String(init.body).includes("INSERT INTO jobs")
+      ) {
+        // Return malformed HTTP 200 envelope WITHOUT committing INSERT INTO jobs.
+        return new Response(JSON.stringify({ success: true, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return sMalNoCommit.fake.fetch(inputArg, init);
+    };
+    const pMalNoCommit = sMalNoCommit.mk({
+      cf: sMalNoCommit.cfWith(malNoCommitFetch),
+    });
+    expect(
+      keep(
+        await pMalNoCommit.backfillByokKey("staging", {
+          dryRun: false,
+          pollMs: 1,
+          timeoutMs: 5,
+        }),
+      ),
+    ).toEqual([
+      {
+        id: idMalNoCommit,
+        topology: "shared",
+        outcome: "failed",
+        reason: "d1_malformed_response",
+      },
+    ]);
+    expect(sMalNoCommit.fake.workflowInstances.length).toBe(0);
+    expect(
+      sMalNoCommit
+        .db()
+        .prepare("SELECT count(*) AS n FROM jobs WHERE install_id = ?")
+        .get(idMalNoCommit),
+    ).toEqual({ n: 0 });
   });
 
   it("refuses another env", async () => {

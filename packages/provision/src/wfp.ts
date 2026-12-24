@@ -6151,6 +6151,7 @@ export class WfpProvisioner {
         ),
       );
       let enqueued = false;
+      let enqueueError: unknown = null;
       try {
         enqueued = await this.platform.enqueueByokBackfillJob({
           jobId,
@@ -6160,8 +6161,12 @@ export class WfpProvisioner {
           args,
         });
       } catch (e) {
-        if (e instanceof CfError && (e.status === 0 || e.status >= 500)) {
+        if (
+          e instanceof D1MalformedResponseError ||
+          (e instanceof CfError && (e.status === 0 || e.status >= 500))
+        ) {
           enqueued = false;
+          enqueueError = e;
         } else {
           throw e;
         }
@@ -6191,6 +6196,9 @@ export class WfpProvisioner {
           }
           ownCommittedStatus = own.status;
         } else {
+          if (enqueueError instanceof D1MalformedResponseError) {
+            throw enqueueError;
+          }
           const competingId = await this.platform.activeJobIdForInstall(id);
           if (competingId !== null && competingId !== jobId) {
             return {
