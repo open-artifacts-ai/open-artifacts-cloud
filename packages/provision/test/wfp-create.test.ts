@@ -5030,6 +5030,8 @@ describe("a job's lease across its attempts (#1326: fenced by attempt)", () => {
       "scriptSettings",
       "turnstileWidget",
       "turnstileList",
+      "zoneIdByName",
+      "listCustomHostnamesByName",
       "r2ObjectGet",
       "r2ObjectList",
       "r2InstallKeys",

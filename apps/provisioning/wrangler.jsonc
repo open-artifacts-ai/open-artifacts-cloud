@@ -59,6 +59,7 @@
         "REDLINE_SHARED_INTERACTIVE": "1",
         "ADMIN_SESSION_TTL_HOURS": "168",
         "APP_DOMAIN": "open-artifacts-staging.app",
+        "CUSTOM_DOMAINS_DEPLOY": "{{CUSTOM_DOMAINS_DEPLOY_STAGING}}",
         "SIGNUPS_ENABLED": "{{SIGNUPS_ENABLED_STAGING}}",
         "SELF_SERVE_TIER": "trial",
         // An instance's login-domain change (#2520): "1" on, anything else
@@ -276,6 +277,7 @@
         // Prod PostHog project is on EU cloud (open-artifacts#2879); inert without POSTHOG_KEY.
         "POSTHOG_HOST": "https://eu.i.posthog.com",
         "APP_DOMAIN": "open-artifacts.app",
+        "CUSTOM_DOMAINS_DEPLOY": "{{CUSTOM_DOMAINS_DEPLOY_PROD}}",
         // The prod.json value, filled at deploy like staging's: the provisioner and the
         // scheduler take it from there too, and a literal here left provisioning on
         // false while they got invite.

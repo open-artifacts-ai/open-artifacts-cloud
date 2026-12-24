@@ -658,5 +658,18 @@ describe("#845 the provisioner's verified install", () => {
         origin: "https://bnew.open-artifacts.app",
       }),
     ).toBe("https://bnew.open-artifacts.app");
+    // Custom subdomains (cloud #1090) are accepted too; apex/reserved domains stay rejected.
+    expect(
+      verifiedOrigin({ OA_ENV: "prod" }, B, {
+        installId: B,
+        origin: "https://artifacts.finqore.com",
+      }),
+    ).toBe("https://artifacts.finqore.com");
+    expect(
+      verifiedOrigin({ OA_ENV: "prod" }, B, {
+        installId: B,
+        origin: "https://finqore.com",
+      }),
+    ).toBeNull();
   });
 });

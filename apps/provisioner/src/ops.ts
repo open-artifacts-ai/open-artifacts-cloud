@@ -109,6 +109,7 @@ export async function renderOptions(
     jobId: string;
     label: string;
     installId: string;
+    slug: string;
     appHost: string;
     vars: Record<string, string>;
     testHooks: boolean;
@@ -125,11 +126,7 @@ export async function renderOptions(
   const base = await provisionerOptions(ctx.env, o.label, ctx.io, o.jobId);
   const role =
     e === "staging" && o.testHooks
-      ? await generatedRole(
-          ctx.env.PLATFORM_DB,
-          o.installId,
-          o.appHost.split(".")[0],
-        )
+      ? await generatedRole(ctx.env.PLATFORM_DB, o.installId, o.slug)
       : null;
   const turnstile =
     codesOn(o.vars) && !o.testHooks
@@ -493,7 +490,13 @@ export async function liveMode(
     if (!ctx.env.HOSTS) throw new Error("Workspace unavailable");
     for (const host of [row.app_host, row.content_host]) {
       const v = parseHostsValue(await ctx.env.HOSTS.get(host));
-      if (v?.topology === "shared" && v.installId === row.id) return v.mode;
+      if (
+        v &&
+        v.mode !== "redirect" &&
+        v.topology === "shared" &&
+        v.installId === row.id
+      )
+        return v.mode;
     }
     return "unmapped";
   }
@@ -503,7 +506,7 @@ export async function liveMode(
   if (!kv) return "unmapped";
   for (const h of [row.app_host, row.content_host]) {
     const v = parseHostsValue(await cf.kvGet(kv, h));
-    if (v?.installId === row.id) return v.mode;
+    if (v && v.mode !== "redirect" && v.installId === row.id) return v.mode;
   }
   return "unmapped";
 }

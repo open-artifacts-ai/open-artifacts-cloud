@@ -229,7 +229,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
               b.name !== "MEMBER_STORE_KEY" &&
               b.name !== "BROKER_REGISTRY" &&
               b.name !== "SHARING_EVIDENCE" &&
-              b.name !== "POSTHOG_HOST",
+              b.name !== "POSTHOG_HOST" &&
+              b.name !== "CUSTOM_DOMAINS_DEPLOY",
           )
           // v0.154.0 predates Antigravity redirect URIs (cloud #678).
           .map((b: { name: string; text?: string }) =>
@@ -249,7 +250,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
             b.name !== "OPTOUT_LIST" &&
             b.name !== "MEMBER_INDEX" &&
             b.name !== "OPTOUT_ROOT_KEY" &&
-            b.name !== "POSTHOG_HOST",
+            b.name !== "POSTHOG_HOST" &&
+            b.name !== "CUSTOM_DOMAINS_DEPLOY",
         );
       return JSON.stringify(next);
     };

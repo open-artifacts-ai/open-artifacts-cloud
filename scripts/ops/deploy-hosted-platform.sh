@@ -844,7 +844,8 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
           OAUTH_KV_ID="$(jq -r --arg t "$ns" '[.[] | select(.title == $t) | .id] | join(" ")' <<< "$kvs")"
         fi
         PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="${GITHUB_REPOSITORY_ID:-}" \
-          SIGNUP_DAILY_CAP="${SIGNUP_DAILY_CAP:-}" SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
+          SIGNUP_DAILY_CAP="${SIGNUP_DAILY_CAP:-}" SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" \
+          CUSTOM_DOMAINS_DEPLOY="${CUSTOM_DOMAINS_DEPLOY:-}" deploy provisioning
         S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
       fi
       # The sign-in stub never reaches a deployed bundle (12.1).
@@ -865,7 +866,8 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
           # through the allowlisted wrapper so the serving version carries
           # DEPLOY_TAG (#1040).
           PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" SECRETS_STORE_ID="${SECRETS_STORE_ID:-}" SIGNUP_DAILY_CAP="${SIGNUP_DAILY_CAP:-}" \
-            SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
+            SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-}" WELCOME_FROM="${WELCOME_FROM:-}" \
+            CUSTOM_DOMAINS_DEPLOY="${CUSTOM_DOMAINS_DEPLOY:-}" deploy provisioner
           command rm -f "$pending"
         fi
       fi
@@ -1026,7 +1028,8 @@ case "$target" in
     fi
     quonfig_key=""
     PLATFORM_DB_ID="$PLATFORM_DB_ID" SECRETS_STORE_ID="$SECRETS_STORE_ID" SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" \
-      SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioner
+      SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" \
+      CUSTOM_DOMAINS_DEPLOY="${CUSTOM_DOMAINS_DEPLOY:-}" deploy provisioner
     S="$(settings oa-$P-provisioner)"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
     dispatcher_bound "$S"
@@ -1177,7 +1180,8 @@ case "$target" in
     # already exists, put secrets first and deploy once with the release tag (#644).
     if [ -z "$VERIFY_ONLY" ] && ! worker_exists "$W"; then
       PLATFORM_DB_ID="$PLATFORM_DB_ID" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
-        SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
+        SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" \
+        CUSTOM_DOMAINS_DEPLOY="${CUSTOM_DOMAINS_DEPLOY:-}" deploy provisioning
     fi
     have="$(secret_names "$W")"
     if ! grep -qx ADMIN_SESSION_KEY <<< "$have" && secret_absent "$W" ADMIN_SESSION_KEY; then
@@ -1274,7 +1278,8 @@ case "$target" in
     fi
     # Again after the secrets: the serving version carries the tag.
     PLATFORM_DB_ID="$PLATFORM_DB_ID" PROVISIONING_OAUTH_KV_ID="$OAUTH_KV_ID" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
-      SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" deploy provisioning
+      SIGNUP_DAILY_CAP="$SIGNUP_DAILY_CAP" SIGNUPS_ENABLED="$SIGNUPS_ENABLED" WELCOME_FROM="${WELCOME_FROM:-}" \
+      CUSTOM_DOMAINS_DEPLOY="${CUSTOM_DOMAINS_DEPLOY:-}" deploy provisioning
     S="$(settings "$W")"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
     expect "$S" '.result.bindings[] | select(.name == "OAUTH_KV") | .namespace_id' "$OAUTH_KV_ID" "OAUTH_KV"

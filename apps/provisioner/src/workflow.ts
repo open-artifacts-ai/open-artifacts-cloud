@@ -781,6 +781,7 @@ async function create(
     jobId: job.jobId,
     label,
     installId,
+    slug: job.slug,
     appHost,
     vars: job.vars,
     testHooks: job.testHooks,

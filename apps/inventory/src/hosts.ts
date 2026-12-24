@@ -20,7 +20,11 @@ type Host = z.infer<typeof InventoryHostSchema>;
 
 export function hostEntry(host: string, value: unknown): Host {
   const p = parseHostsValue(value);
-  return { host, installId: p?.installId ?? null, mode: p?.mode ?? null };
+  return {
+    host,
+    installId: p?.installId ?? null,
+    mode: p ? (p.mode === "redirect" ? "serving" : p.mode) : null,
+  };
 }
 
 /** HOSTS values for `keys`, in bulk gets of at most GET_BULK. */

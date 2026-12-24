@@ -164,6 +164,37 @@ export class FakeCf {
       secret?: string;
     }
   >();
+  /** Zones by zone name -> zone id (for Cloudflare for SaaS custom hostnames). */
+  readonly zones = new Map<string, string>([
+    ["open-artifacts-staging.app", "11111111111111111111111111111111"],
+    ["open-artifacts.app", "22222222222222222222222222222222"],
+  ]);
+  /** Custom hostnames by zoneId -> (id -> record). */
+  readonly customHostnames = new Map<
+    string,
+    Map<
+      string,
+      {
+        id: string;
+        hostname: string;
+        status: string;
+        ownership_verification?: {
+          type?: string;
+          name?: string;
+          value?: string;
+        };
+        ssl?: {
+          status?: string;
+          method?: string;
+          type?: string;
+          validation_records?: { txt_name?: string; txt_value?: string }[];
+        };
+      }
+    >
+  >();
+  private nextCustomHostnameSeq = 0;
+  /** DNS TXT answers for Cloudflare DoH (lowercase FQDN -> list of raw TXT strings). */
+  readonly dnsTxt = new Map<string, string[]>();
   /**
    * The scheduler's 2-minute revoke cron, emulated: runs on a D1 right before
    * provision polls an install's revoke state. Default: a pending revoke on
@@ -371,6 +402,46 @@ export class FakeCf {
   private async route(req: Request, url: URL, body: string): Promise<Response> {
     if (url.host === `${this.accountId}.r2.cloudflarestorage.com`)
       return this.s3(req, url);
+    if (
+      url.origin === "https://cloudflare-dns.com" &&
+      url.pathname === "/dns-query"
+    ) {
+      for (const f of this.faults) {
+        if (f.times > 0 && f.when(req.method, "/dns-query")) {
+          if (f.skip > 0) {
+            f.skip--;
+            continue;
+          }
+          f.times--;
+          return new Response("upstream error", { status: f.status });
+        }
+      }
+      const name = (url.searchParams.get("name") ?? "")
+        .toLowerCase()
+        .replace(/\.$/, "");
+      const records = this.dnsTxt.get(name);
+      if (!records || records.length === 0) {
+        return new Response(JSON.stringify({ Status: 3, Answer: [] }), {
+          status: 200,
+          headers: { "content-type": "application/dns-json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          Status: 0,
+          Answer: records.map((v) => ({
+            name: `${name}.`,
+            type: 16,
+            TTL: 60,
+            data: `"${v}"`,
+          })),
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/dns-json" },
+        },
+      );
+    }
     if (url.origin !== new URL(API).origin) return this.serve(req, url, body);
     const p = url.pathname.replace(/^\/client\/v4/, "");
     for (const f of this.faults) {
@@ -389,6 +460,88 @@ export class FakeCf {
     if (req.headers.get("authorization") !== `Bearer ${this.token}`)
       return fail(401, "Authentication error", 10000);
     if (p === "/user/tokens/verify") return env(this.tokenInfo);
+    if (p === "/zones" && req.method === "GET") {
+      const name = url.searchParams.get("name");
+      const acctFilter = url.searchParams.get("account.id");
+      if (acctFilter && acctFilter !== this.accountId) return env([]);
+      const hits = [...this.zones.entries()]
+        .filter(([zName]) => !name || zName === name)
+        .map(([zName, id]) => ({
+          id,
+          name: zName,
+          account: { id: this.accountId },
+        }));
+      return env(hits);
+    }
+    let zm = p.match(/^\/zones\/([^/]+)\/custom_hostnames$/);
+    if (zm && req.method === "GET") {
+      const zoneId = decodeURIComponent(zm[1] as string);
+      const filterHost = url.searchParams.get("hostname")?.toLowerCase();
+      const map = this.customHostnames.get(zoneId);
+      const list = map
+        ? [...map.values()].filter(
+            (h) => !filterHost || h.hostname.toLowerCase() === filterHost,
+          )
+        : [];
+      return env(list);
+    }
+    if (zm && req.method === "POST") {
+      const zoneId = decodeURIComponent(zm[1] as string);
+      if (![...this.zones.values()].includes(zoneId)) {
+        return fail(404, "zone not found", 1003);
+      }
+      const parsed = (body ? JSON.parse(body) : {}) as {
+        hostname?: unknown;
+        ssl?: { method?: string; type?: string };
+      };
+      if (typeof parsed.hostname !== "string" || !parsed.hostname.trim()) {
+        return fail(400, "invalid hostname", 1400);
+      }
+      const hostname = parsed.hostname.trim().toLowerCase();
+      let map = this.customHostnames.get(zoneId);
+      if (!map) {
+        map = new Map();
+        this.customHostnames.set(zoneId, map);
+      }
+      for (const existing of map.values()) {
+        if (existing.hostname.toLowerCase() === hostname) {
+          return fail(409, "duplicate custom hostname", 1406);
+        }
+      }
+      const id = `ch_${++this.nextCustomHostnameSeq}`;
+      const record = {
+        id,
+        hostname,
+        status: "pending",
+        ownership_verification: {
+          type: "txt",
+          name: `_cf-custom-hostname.${hostname}`,
+          value: `cf-verify-${id}`,
+        },
+        ssl: {
+          status: "pending_validation",
+          method: parsed.ssl?.method ?? "txt",
+          type: parsed.ssl?.type ?? "dv",
+          validation_records: [
+            {
+              txt_name: `_acme-challenge.${hostname}`,
+              txt_value: `dcv-${id}`,
+            },
+          ],
+        },
+      };
+      map.set(id, record);
+      return env(record);
+    }
+    zm = p.match(/^\/zones\/([^/]+)\/custom_hostnames\/([^/]+)$/);
+    if (zm && req.method === "DELETE") {
+      const zoneId = decodeURIComponent(zm[1] as string);
+      const id = decodeURIComponent(zm[2] as string);
+      const map = this.customHostnames.get(zoneId);
+      if (!map?.has(id)) return fail(404, "custom hostname not found", 1436);
+      map.delete(id);
+      return env({ id });
+    }
     if (!p.startsWith(`${a}/`)) return fail(403, "wrong account");
     const r = p.slice(a.length);
     const json = () => (body ? JSON.parse(body) : {});
@@ -507,6 +660,20 @@ export class FakeCf {
       const w = this.turnstile.get(decodeURIComponent(m[1] as string));
       if (!w) return fail(404, "widget not found", 10404);
       return env({ ...w, created_on: "2026-10-01T00:00:00Z" });
+    }
+    if (m && req.method === "PUT") {
+      const key = decodeURIComponent(m[1] as string);
+      const w = this.turnstile.get(key);
+      if (!w) return fail(404, "widget not found", 10404);
+      const { name, domains, mode } = json();
+      const updated = {
+        ...w,
+        ...(typeof name === "string" ? { name } : {}),
+        ...(Array.isArray(domains) ? { domains: domains.map(String) } : {}),
+        ...(typeof mode === "string" ? { mode } : {}),
+      };
+      this.turnstile.set(key, updated);
+      return env(updated);
     }
     m = r.match(/^\/d1\/database\/([^/]+)\/time_travel\/bookmark$/);
     if (m && req.method === "GET") {

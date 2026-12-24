@@ -4576,4 +4576,61 @@ describe("per-member seats: POST /seats (#2580)", () => {
       expect(r.status, JSON.stringify(body)).toBe(400);
     }
   });
+
+  it("custom subdomain APP_HOST is accepted on /checkout and /portal only when matching BROKER_REGISTRY origin (cloud #1090)", async () => {
+    const customHost = "artifacts.finqore.com";
+    const x = await publicFromPkcs8(KEYS[A] as string);
+    await registry.put(
+      `install:${A}`,
+      JSON.stringify({
+        installId: A,
+        origin: `https://${customHost}`,
+        keys: [{ kid: await keyId(x), x }],
+      }),
+    );
+    clearRegistryCache();
+
+    // Matching custom host -> 200 and Stripe return URLs point at https://artifacts.finqore.com/settings/billing.
+    const s = fakeStripe();
+    const okCheckout = await call(
+      req(
+        "/checkout",
+        { install: A, plan: "team", members: 2 },
+        { appHost: customHost },
+      ),
+    );
+    expect(okCheckout.status).toBe(200);
+    const checkoutCall = s.calls.find((c) => c.path === CHECKOUT);
+    expect(checkoutCall?.form.success_url).toBe(
+      `https://${customHost}/settings/plan?checkout=done`,
+    );
+    expect(checkoutCall?.form.cancel_url).toBe(
+      `https://${customHost}/settings/plan?checkout=cancel`,
+    );
+
+    const okPortal = await call(
+      req("/portal", { install: A }, { appHost: customHost }),
+    );
+    expect(okPortal.status).toBe(200);
+    const portalCall = s.calls.find(
+      (c) => c.path === "/v1/billing_portal/sessions",
+    );
+    expect(portalCall?.form.return_url).toBe(
+      `https://${customHost}/settings/plan`,
+    );
+
+    // Mismatched custom host (open-redirect attempt) -> 500 bad_app_host, zero new Stripe calls.
+    const beforeCalls = s.calls.length;
+    const spoofed = await call(
+      req(
+        "/checkout",
+        { install: A, plan: "team", members: 2 },
+        { appHost: "evil.attacker.com" },
+      ),
+    );
+    expect(spoofed.status).toBe(500);
+    expect(await spoofed.json()).toEqual({ error: "bad_app_host" });
+    expect(s.calls.length).toBe(beforeCalls);
+    s.spy.mockRestore();
+  });
 });

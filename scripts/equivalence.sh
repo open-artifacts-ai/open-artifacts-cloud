@@ -248,6 +248,9 @@ OVERLAY_ONLY=(
   .github/workflows/hosted-billing-pricing-backfill.yml
   scripts/ops/backfill-subscription-pricing.ts
   scripts/ops/backfill-subscription-pricing.test.ts
+  # Operator custom-subdomain CLI and tests (cloud #1090).
+  scripts/ops/custom-domain.ts
+  scripts/ops/custom-domain.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

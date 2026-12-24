@@ -51,6 +51,7 @@
         "ACCOUNT_ID": "{{ACCOUNT_ID_STAGING}}",
         // The Workflow's env: it refuses any other value.
         "OA_ENV": "staging",
+        "CUSTOM_DOMAINS_DEPLOY": "{{CUSTOM_DOMAINS_DEPLOY_STAGING}}",
         "STAGING_FIXTURE_ORIGIN": "https://api.open-artifacts-staging.app",
         // #1299 part 6: installs (exact slugs) that get the bus feature. Staging only.
         // rl-busa, rl-busb: the hosted bus red-line pair (cloud #202).
@@ -187,6 +188,7 @@
         "ACCOUNT_ID": "{{ACCOUNT_ID_PROD}}",
         // The Workflow's env: it refuses any other value.
         "OA_ENV": "prod",
+        "CUSTOM_DOMAINS_DEPLOY": "{{CUSTOM_DOMAINS_DEPLOY_PROD}}",
         // Prod PostHog project is on EU cloud; installs default to the US host (open-artifacts#2879).
         // Passed to installs only when POSTHOG_KEY is also bound.
         "POSTHOG_HOST": "https://eu.i.posthog.com",

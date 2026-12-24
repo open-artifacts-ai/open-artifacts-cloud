@@ -71,6 +71,8 @@ export interface ProvisionerEnv {
   POSTHOG_HOST?: string;
   /** Secret, optional (open-artifacts#3947): the env's Quonfig SDK key; every install gets it as QUONFIG_SDK_KEY (plus QUONFIG_ENV) at create and upgrade. Unset: none do. */
   QUONFIG_SDK_KEY?: string;
+  /** "on" enables hosted custom subdomains (cloud #1090); anything else fails closed. */
+  CUSTOM_DOMAINS_DEPLOY?: string;
 }
 
 /** The runtime's network and clock; the tests' run on fakes. */

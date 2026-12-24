@@ -180,6 +180,7 @@ const OPTIONAL = new Set([
   "STRIPE_PRICE_AI_TOPUP_10",
   "STRIPE_PRICE_AI_TOPUP_24",
   "STRIPE_PORTAL_CONFIG",
+  "CUSTOM_DOMAINS_DEPLOY",
 ]);
 
 /** One var's committed value, each {{NAME_<ENV>}} filled from `values[NAME]`. */

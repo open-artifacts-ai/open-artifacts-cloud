@@ -117,7 +117,12 @@ import {
   GATE_APP_HOST_HEADER,
   GATE_INSTALL_HEADER,
 } from "@oa/broker-core/gate-header";
-import { isAppHost, type Env as OaEnv, TRIAL_MS } from "@oa/provision/names";
+import {
+  isAppHost,
+  isCustomAppHost,
+  type Env as OaEnv,
+  TRIAL_MS,
+} from "@oa/provision/names";
 import { isClockInstall } from "./test-clock.js";
 
 /** Dashboard page Checkout and the portal return to. */
@@ -1801,7 +1806,10 @@ export function verifiedOrigin(
     typeof v.origin === "string"
       ? /^https:\/\/([a-z0-9.-]+)$/.exec(v.origin)
       : null;
-  if (!m || !isAppHost(m[1], env.OA_ENV)) {
+  if (
+    !m ||
+    (!isAppHost(m[1], env.OA_ENV) && !isCustomAppHost(m[1], env.OA_ENV))
+  ) {
     console.warn("billing solo verified_ignored", install);
     return null;
   }
@@ -3602,10 +3610,26 @@ export default {
       ) {
         if (body.install !== install) return bad("install_mismatch", 403);
         if (!strictBody(body, url.pathname)) return bad("bad_body");
-        // The redirect origin: the gate's header (its props), and only an
-        // app host on this env's app domain.
+        // The redirect origin: the gate's header (its props), either an app
+        // host on this env's app domain or a custom subdomain matching the
+        // install's verified BROKER_REGISTRY origin (prevents open redirects).
         const appHost = req.headers.get(GATE_APP_HOST_HEADER);
-        if (!isAppHost(appHost, env.OA_ENV)) {
+        let validAppHost = isAppHost(appHost, env.OA_ENV);
+        if (!validAppHost && isCustomAppHost(appHost, env.OA_ENV)) {
+          const entry = await lookupInstall(env.BROKER_REGISTRY, install, now);
+          if (entry) {
+            try {
+              const u = new URL(entry.origin);
+              validAppHost =
+                u.protocol === "https:" &&
+                u.port === "" &&
+                u.hostname === appHost;
+            } catch {
+              validAppHost = false;
+            }
+          }
+        }
+        if (!validAppHost || appHost === null) {
           console.error("billing bad_app_host", install);
           return bad("bad_app_host", 500);
         }
