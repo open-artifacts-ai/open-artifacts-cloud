@@ -86,16 +86,12 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
 ]);
 
 // #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
-// #4984 (open-artifacts#5787): Reviewed removal of unused bus.send_only feature
-// per Leo's pick `disable_and_remove` (9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc).
-// Exact flag, route, and rate-limit matches only; never allows removing other default-off flags,
-// routes, or rate limits, or shrinking arbitrary rate-limit route lists.
+// Exact flag and route matches only; never allows removing other default-off flags or routes.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
   { defaultEnabled: false; tier: "internal" }
 > = new Map([
   ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
-  ["bus.send_only", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {
@@ -104,13 +100,23 @@ const AI_WATCH_ROUTE_RULE: Rule = {
   interactive: true,
   runtimeFlags: ["agents.hosted_ai", "ai.assistant_watches"],
 };
-const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map<
-  string,
-  Rule
->([
+const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map([
   ["GET /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
   ["POST /api/v1/ai/watches", AI_WATCH_ROUTE_RULE],
   ["POST /api/v1/ai/watches/:id/stop", AI_WATCH_ROUTE_RULE],
+]);
+
+// #4984 (open-artifacts#5787; Leo's pick `disable_and_remove` on 9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc):
+// Atomic reviewed removal of the unused bus.send_only feature. All 6 contract
+// changes (flag, 3 routes, busSend rate limit, and busWrite route-list update)
+// must land together with exact before/after shapes; any partial subset requires
+// cloud review.
+const BUS_SEND_ONLY_FLAG_KEY = "bus.send_only";
+const BUS_SEND_ONLY_FLAG_META = {
+  defaultEnabled: false,
+  tier: "internal",
+} as const;
+const BUS_SEND_ONLY_ROUTES: ReadonlyMap<string, Rule> = new Map<string, Rule>([
   [
     "POST /bus/send",
     {
@@ -136,21 +142,13 @@ const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map<
     },
   ],
 ]);
-
-// #4984 (open-artifacts#5787; Leo's pick `disable_and_remove` on 9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc):
-// Reviewed removal of the bus.send_only per-IP rate limit and removal of the
-// deleted PUT /api/v1/bus/send-keys/:name route from busWrite.
-const REVIEWED_REMOVED_RATE_LIMITS: ReadonlyMap<string, RateLimit> = new Map([
-  [
-    "busSend",
-    {
-      binding: "RL_ANON",
-      prefix: "bus-send:ip:",
-      routes: ["POST /bus/send"],
-      scope: "ip",
-    },
-  ],
-]);
+const BUS_SEND_RATE_LIMIT_KEY = "busSend";
+const BUS_SEND_RATE_LIMIT_BEFORE: RateLimit = {
+  binding: "RL_ANON",
+  prefix: "bus-send:ip:",
+  routes: ["POST /bus/send"],
+  scope: "ip",
+};
 
 const BUS_WRITE_RATE_LIMIT_KEY = "busWrite";
 const BUS_WRITE_RATE_LIMIT_AFTER: RateLimit = {
@@ -507,7 +505,7 @@ export function compareContracts(
         kind === "add"
           ? compatibleAddition(table, key, base, next, verifiedSql)
           : kind === "remove"
-            ? compatibleRemoval(table, key, base)
+            ? compatibleRemoval(table, key, base, next)
             : compatibleChange(table, key, base, next);
       changes.push({
         table,
@@ -626,10 +624,53 @@ function compatibleAddition(
   }
 }
 
+function isReviewedBusSendOnlyRemoval(
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  if (
+    !isDeepStrictEqual(
+      base.runtimeFlags?.[BUS_SEND_ONLY_FLAG_KEY],
+      BUS_SEND_ONLY_FLAG_META,
+    ) ||
+    Object.hasOwn(next.runtimeFlags ?? {}, BUS_SEND_ONLY_FLAG_KEY)
+  ) {
+    return false;
+  }
+  for (const [route, rule] of BUS_SEND_ONLY_ROUTES) {
+    if (
+      !isDeepStrictEqual(base.routes[route], rule) ||
+      Object.hasOwn(next.routes, route)
+    ) {
+      return false;
+    }
+  }
+  if (
+    !isDeepStrictEqual(
+      base.rateLimits[BUS_SEND_RATE_LIMIT_KEY],
+      BUS_SEND_RATE_LIMIT_BEFORE,
+    ) ||
+    Object.hasOwn(next.rateLimits, BUS_SEND_RATE_LIMIT_KEY)
+  ) {
+    return false;
+  }
+  return (
+    isDeepStrictEqual(
+      base.rateLimits[BUS_WRITE_RATE_LIMIT_KEY],
+      BUS_WRITE_RATE_LIMIT_BEFORE,
+    ) &&
+    isDeepStrictEqual(
+      next.rateLimits[BUS_WRITE_RATE_LIMIT_KEY],
+      BUS_WRITE_RATE_LIMIT_AFTER,
+    )
+  );
+}
+
 function compatibleRemoval(
   table: Table,
   key: string,
   base: HostedContract,
+  next: HostedContract,
 ): boolean {
   if (table === "runtimeFlags") {
     const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(key);
@@ -637,23 +678,26 @@ function compatibleRemoval(
       return isDeepStrictEqual(base.runtimeFlags?.[key], retired);
     }
     const removed = REVIEWED_REMOVED_RUNTIME_FLAGS.get(key);
+    if (removed !== undefined) {
+      return isDeepStrictEqual(base.runtimeFlags?.[key], removed);
+    }
     return (
-      removed !== undefined &&
-      isDeepStrictEqual(base.runtimeFlags?.[key], removed)
+      key === BUS_SEND_ONLY_FLAG_KEY && isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   if (table === "routes") {
     const removedRoute = REVIEWED_REMOVED_ROUTES.get(key);
+    if (removedRoute !== undefined) {
+      return isDeepStrictEqual(base.routes[key], removedRoute);
+    }
     return (
-      removedRoute !== undefined &&
-      isDeepStrictEqual(base.routes[key], removedRoute)
+      BUS_SEND_ONLY_ROUTES.has(key) && isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   if (table === "rateLimits") {
-    const removedRateLimit = REVIEWED_REMOVED_RATE_LIMITS.get(key);
     return (
-      removedRateLimit !== undefined &&
-      isDeepStrictEqual(base.rateLimits[key], removedRateLimit)
+      key === BUS_SEND_RATE_LIMIT_KEY &&
+      isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   return false;
@@ -711,9 +755,7 @@ function compatibleChange(
   if (table === "rateLimits") {
     return (
       key === BUS_WRITE_RATE_LIMIT_KEY &&
-      isDeepStrictEqual(base.rateLimits[key], BUS_WRITE_RATE_LIMIT_BEFORE) &&
-      isDeepStrictEqual(next.rateLimits[key], BUS_WRITE_RATE_LIMIT_AFTER) &&
-      !Object.hasOwn(next.runtimeFlags ?? {}, "bus.send_only")
+      isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   if (table === "tools") {

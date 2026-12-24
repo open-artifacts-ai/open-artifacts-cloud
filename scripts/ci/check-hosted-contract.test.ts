@@ -1234,7 +1234,7 @@ describe("semantic compatibility", () => {
     ).toBe(false);
   });
 
-  it("limits #4984 (open-artifacts#5787) bus.send_only flag, route, and rate-limit removals/edits to exact entries", () => {
+  it("requires #4984 (open-artifacts#5787) bus.send_only removal to land atomically with exact entries", () => {
     const busWriteAfterRoutes = [
       "DELETE /api/v1/bus/links/:id",
       "DELETE /api/v1/bus/reach/:id",
@@ -1310,73 +1310,147 @@ describe("semantic compatibility", () => {
       },
     });
 
-    // Positive: removing bus.send_only flag, all 3 routes, busSend rate limit,
-    // and updating busWrite from exact before -> exact after passes cleanly.
-    const next = structuredClone(base);
-    delete next.runtimeFlags?.["bus.send_only"];
-    delete next.routes["POST /bus/send"];
-    delete next.routes["PUT /api/v1/bus/send-keys/:name"];
-    delete next.routes["DELETE /api/v1/bus/send-keys/:name"];
-    delete next.rateLimits.busSend;
-    next.rateLimits.busWrite = {
-      binding: "RL_ANON",
-      prefix: "bus-write:u:",
-      routes: busWriteAfterRoutes,
-      scope: "user",
+    const sixChanges: readonly {
+      name: string;
+      apply: (c: HostedContract) => void;
+    }[] = [
+      {
+        name: "remove runtimeFlags bus.send_only",
+        apply: (c) => {
+          delete c.runtimeFlags?.["bus.send_only"];
+        },
+      },
+      {
+        name: "remove routes POST /bus/send",
+        apply: (c) => {
+          delete c.routes["POST /bus/send"];
+        },
+      },
+      {
+        name: "remove routes PUT /api/v1/bus/send-keys/:name",
+        apply: (c) => {
+          delete c.routes["PUT /api/v1/bus/send-keys/:name"];
+        },
+      },
+      {
+        name: "remove routes DELETE /api/v1/bus/send-keys/:name",
+        apply: (c) => {
+          delete c.routes["DELETE /api/v1/bus/send-keys/:name"];
+        },
+      },
+      {
+        name: "remove rateLimits busSend",
+        apply: (c) => {
+          delete c.rateLimits.busSend;
+        },
+      },
+      {
+        name: "change rateLimits busWrite",
+        apply: (c) => {
+          c.rateLimits.busWrite = {
+            binding: "RL_ANON",
+            prefix: "bus-write:u:",
+            routes: [...busWriteAfterRoutes],
+            scope: "user",
+          };
+        },
+      },
+    ];
+
+    const applyMask = (
+      source: HostedContract,
+      mask: number,
+    ): HostedContract => {
+      const candidate = structuredClone(source);
+      for (let i = 0; i < sixChanges.length; i++) {
+        if ((mask & (1 << i)) !== 0) sixChanges[i].apply(candidate);
+      }
+      return candidate;
     };
-    const ok = report(base, parseHostedContract(JSON.stringify(next)));
+
+    const fullMask = (1 << sixChanges.length) - 1;
+
+    // Positive: complete 6-change removal passes cleanly.
+    const next = parseHostedContract(JSON.stringify(applyMask(base, fullMask)));
+    const ok = report(base, next);
     expect(ok.ok, ok.text).toBe(true);
     expect(ok.text).toContain("6 changes");
 
-    // Positive: removing bus.send_only flag alone passes when exact.
-    const flagOnlyBase = contract({
-      runtimeFlags: {
-        "bus.send_only": { defaultEnabled: false, tier: "internal" },
-      },
-    });
-    expect(report(flagOnlyBase, contract({ runtimeFlags: {} })).ok).toBe(true);
+    // Positive: complete 6-change removal alongside unrelated compatible
+    // additions (a new default-off flag and an additive migration) passes.
+    const nextWithCompatibleAdditions = structuredClone(next);
+    if (nextWithCompatibleAdditions.runtimeFlags) {
+      nextWithCompatibleAdditions.runtimeFlags["other.new_flag"] = {
+        defaultEnabled: false,
+        tier: "internal",
+      };
+    }
+    nextWithCompatibleAdditions.migrations["0199_unrelated_additive.sql"] =
+      "additive-verified";
+    const okWithAdditions = report(
+      base,
+      parseHostedContract(JSON.stringify(nextWithCompatibleAdditions)),
+    );
+    expect(okWithAdditions.ok, okWithAdditions.text).toBe(true);
+    expect(okWithAdditions.text).toContain("8 changes");
 
-    // Positive: removing each of the 3 routes individually with exact rules passes.
-    for (const [route, rule] of Object.entries(removedSendOnlyRoutes)) {
-      const routeBase = contract({
-        routes: { [route]: rule },
-        runtimeFlags: {
-          "bus.send_only": { defaultEnabled: false, tier: "internal" },
-        },
-      });
-      const routeNext = contract({
-        routes: {},
-        runtimeFlags: {
-          "bus.send_only": { defaultEnabled: false, tier: "internal" },
-        },
-      });
-      expect(report(routeBase, routeNext).ok, `remove ${route}`).toBe(true);
+    // Negative (exhaustive): every one of the 62 nonempty proper subsets
+    // (mask = 1..62) of the 6 changes must require review.
+    for (let mask = 1; mask < fullMask; mask++) {
+      const label = sixChanges
+        .filter((_, i) => (mask & (1 << i)) !== 0)
+        .map((c) => c.name)
+        .join(" + ");
+      const candidate = applyMask(base, mask);
+      expect(report(base, candidate).ok, `partial mask ${mask}: ${label}`).toBe(
+        false,
+      );
     }
 
-    // Positive: removing rateLimits.busSend alone with its exact rule passes.
-    const busSendOnlyNext = structuredClone(base);
-    delete busSendOnlyNext.rateLimits.busSend;
-    expect(
-      report(base, parseHostedContract(JSON.stringify(busSendOnlyNext))).ok,
-    ).toBe(true);
+    // Explicit schema-valid single-change regressions:
+    // 1) Dropping ONLY rateLimits.busSend while POST /bus/send stays live.
+    const busSendOnlyNext = parseHostedContract(
+      JSON.stringify(applyMask(base, 1 << 4)),
+    );
+    const busSendOnlyReport = report(base, busSendOnlyNext);
+    expect(busSendOnlyReport.ok, busSendOnlyReport.text).toBe(false);
+    expect(busSendOnlyReport.text).toContain(
+      "review remove rateLimits busSend",
+    );
 
-    // Negative: removing bus.send_only with defaultEnabled: true or wrong tier fails.
+    // 2) Dropping ONLY DELETE /api/v1/bus/send-keys/:name while PUT + POST stay live.
+    const deleteRouteOnlyNext = parseHostedContract(
+      JSON.stringify(applyMask(base, 1 << 3)),
+    );
+    const deleteRouteOnlyReport = report(base, deleteRouteOnlyNext);
+    expect(deleteRouteOnlyReport.ok, deleteRouteOnlyReport.text).toBe(false);
+    expect(deleteRouteOnlyReport.text).toContain(
+      "review remove routes DELETE /api/v1/bus/send-keys/:name",
+    );
+
+    // Negative: removing bus.send_only with defaultEnabled: true or wrong tier fails
+    // even when all 6 changes land together.
     for (const badMeta of [
       { defaultEnabled: true, tier: "internal" },
       { defaultEnabled: false, tier: "beta" },
       { defaultEnabled: false, tier: "ga" },
     ] as const) {
-      const badFlagBase = contract({
-        runtimeFlags: { "bus.send_only": badMeta },
-      });
+      const badFlagBase = structuredClone(base);
+      if (badFlagBase.runtimeFlags) {
+        badFlagBase.runtimeFlags["bus.send_only"] = badMeta;
+      }
+      const parsedBadBase = parseHostedContract(JSON.stringify(badFlagBase));
+      const parsedBadNext = parseHostedContract(
+        JSON.stringify(applyMask(parsedBadBase, fullMask)),
+      );
       expect(
-        report(badFlagBase, contract({ runtimeFlags: {} })).ok,
+        report(parsedBadBase, parsedBadNext).ok,
         JSON.stringify(badMeta),
       ).toBe(false);
     }
 
-    // Negative: removing any of the 3 routes with a mutated rule fails, and
-    // removing an unreviewed route fails.
+    // Negative: removing any of the 3 routes with a mutated rule fails even
+    // when all 6 changes land together, and removing an unreviewed route fails.
     for (const [route, mutatedRule] of [
       ["POST /bus/send", { auth: "public", runtimeFlags: ["bus.send_only"] }],
       ["POST /bus/send", { auth: "signed" }],
@@ -1405,23 +1479,17 @@ describe("semantic compatibility", () => {
         },
       ],
     ] as [string, Rule][]) {
-      const badRouteBase = contract({
-        routes: { [route]: mutatedRule },
-        runtimeFlags: {
-          "bus.send_only": { defaultEnabled: false, tier: "internal" },
-        },
-      });
-      const badRouteNext = contract({
-        routes: {},
-        runtimeFlags: {
-          "bus.send_only": { defaultEnabled: false, tier: "internal" },
-        },
-      });
-      expect(report(badRouteBase, badRouteNext).ok, `mutated ${route}`).toBe(
+      const badRouteBase = structuredClone(base);
+      badRouteBase.routes[route] = mutatedRule;
+      const parsedBadBase = parseHostedContract(JSON.stringify(badRouteBase));
+      const parsedBadNext = parseHostedContract(
+        JSON.stringify(applyMask(parsedBadBase, fullMask)),
+      );
+      expect(report(parsedBadBase, parsedBadNext).ok, `mutated ${route}`).toBe(
         false,
       );
     }
-    const unreviewedRouteRemoved = structuredClone(base);
+    const unreviewedRouteRemoved = structuredClone(next);
     delete unreviewedRouteRemoved.rateLimits.busOther;
     delete unreviewedRouteRemoved.routes["GET /api/v1/bus/unreviewed"];
     expect(
@@ -1429,8 +1497,8 @@ describe("semantic compatibility", () => {
         .ok,
     ).toBe(false);
 
-    // Negative: removing rateLimits.busSend with a mutated rule or removing an
-    // unreviewed rate limit fails.
+    // Negative: removing rateLimits.busSend with a mutated rule fails even when
+    // all 6 changes land together, and removing an unreviewed rate limit fails.
     for (const mutate of [
       (c: HostedContract) => {
         c.rateLimits.busSend.scope = "user";
@@ -1450,17 +1518,15 @@ describe("semantic compatibility", () => {
     ]) {
       const badSendBase = structuredClone(base);
       mutate(badSendBase);
-      const badSendNext = structuredClone(badSendBase);
-      delete badSendNext.rateLimits.busSend;
-      expect(
-        report(
-          parseHostedContract(JSON.stringify(badSendBase)),
-          parseHostedContract(JSON.stringify(badSendNext)),
-        ).ok,
-        String(mutate),
-      ).toBe(false);
+      const parsedBadBase = parseHostedContract(JSON.stringify(badSendBase));
+      const parsedBadNext = parseHostedContract(
+        JSON.stringify(applyMask(parsedBadBase, fullMask)),
+      );
+      expect(report(parsedBadBase, parsedBadNext).ok, String(mutate)).toBe(
+        false,
+      );
     }
-    const unreviewedRateLimitRemoved = structuredClone(base);
+    const unreviewedRateLimitRemoved = structuredClone(next);
     delete unreviewedRateLimitRemoved.rateLimits.busOther;
     expect(
       report(
@@ -1469,24 +1535,8 @@ describe("semantic compatibility", () => {
       ).ok,
     ).toBe(false);
 
-    // Negative: changing rateLimits.busWrite while bus.send_only is still
-    // present in next.runtimeFlags fails.
-    const busWriteWhileFlagPresent = structuredClone(next);
-    if (busWriteWhileFlagPresent.runtimeFlags) {
-      busWriteWhileFlagPresent.runtimeFlags["bus.send_only"] = {
-        defaultEnabled: false,
-        tier: "internal",
-      };
-    }
-    expect(
-      report(
-        base,
-        parseHostedContract(JSON.stringify(busWriteWhileFlagPresent)),
-      ).ok,
-    ).toBe(false);
-
     // Negative: changing rateLimits.busWrite with a different route list,
-    // binding, prefix, or scope fails.
+    // binding, prefix, or scope fails even when all other 5 changes land.
     for (const mutate of [
       (c: HostedContract) => {
         c.rateLimits.busWrite.routes = busWriteAfterRoutes.slice(1);
