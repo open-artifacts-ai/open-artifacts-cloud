@@ -3551,4 +3551,379 @@ describe("shared custom subdomains (cloud #1090)", () => {
       )?.install_id,
     ).toBe(id);
   });
+
+  it("R4 Repro 1: pre-DNS attaching claim is ignored by Turnstile reconciliation, unbinds cleanly without touching Turnstile, and purges exact owned CF hostname after delete + 8 days", async () => {
+    const { w, env, active, manage, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("finqore-one");
+    const id2 = await active("finqore-two");
+    const id3 = await active("finqore-three");
+    const attachHost1 = "pending-one.finqore.com";
+    const attachHost2 = "pending-two.finqore.com";
+    const activeHost3 = "active-three.finqore.com";
+    const defaultHost1 = "finqore-one.open-artifacts-staging.app";
+
+    // Seed pending CF Custom Hostnames (no TXT!) as `attach --apply` does, and
+    // record durable pre-DNS `'attaching'` claims with exact `cf_hostname_id`.
+    const ch1 = seedVerifiedEvidence(w, id1, attachHost1, {
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+      chId: "ch_attaching_1",
+    });
+    const ch2 = seedVerifiedEvidence(w, id2, attachHost2, {
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+      chId: "ch_attaching_2",
+    });
+    seedVerifiedEvidence(w, id3, activeHost3, { chId: "ch_active_3" });
+
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(id1, attachHost1, ch1, w.clock.t);
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(id2, attachHost2, ch2, w.clock.t);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+
+    // 1. Turnstile reconciliation during id3's bind MUST ignore `'attaching'` rows!
+    await manage(
+      id3,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: activeHost3,
+        reason: "Bind install 3 while installs 1 & 2 are attaching",
+      },
+      "admin",
+    );
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      activeHost3,
+    ]);
+    expect(widgetDomains()).not.toContain(attachHost1);
+    expect(widgetDomains()).not.toContain(attachHost2);
+
+    // 2. Even if attachHost1 happened to be a pre-existing Turnstile domain,
+    //    cancelling an `'attaching'` claim via managed unbind MUST NOT remove it
+    //    from Turnstile, MUST NOT cut active sessions, MUST delete ch1, and MUST
+    //    clear custom_domain_claims + emit custom_domain.unbind!
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(attachHost1);
+    }
+    control.cutSessions.mockClear();
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Immediate unbind after pre-DNS attach",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(defaultHost1);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id1),
+    ).toBeUndefined();
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch1) ?? false).toBe(
+      false,
+    );
+    expect(widgetDomains()).toContain(attachHost1);
+    expect(control.cutSessions).not.toHaveBeenCalledWith(id1);
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id1,
+      ),
+    ).toHaveLength(1);
+
+    // 3. Soft-delete install 2 + 8 simulated days + purgeShared with the same
+    //    pending `'attaching'` hostname (no TXT, default app_host):
+    //    - Add attachHost2 as a pre-existing Turnstile entry to prove purge leaves Turnstile untouched.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(attachHost2);
+    }
+    await manage(id2, "delete", {
+      reason: "delete install with attaching host",
+    });
+    w.clock.t += 8 * 86_400_000;
+
+    //    - If CF DELETE fails (503), purgeShared MUST throw and MUST NOT return true
+    //      while leaving the owned hostname behind!
+    w.fake.inject(
+      (method, path) =>
+        method === "DELETE" &&
+        path === `/zones/${STAGING_ZONE_ID}/custom_hostnames/${ch2}`,
+      { status: 503, message: "service unavailable", times: 3 },
+    );
+    await expect(purgeShared(w.ctx, id2, "test")).rejects.toThrow(/503/);
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch2) ?? false).toBe(
+      true,
+    );
+    expect(
+      w.get<{ state: string }>(
+        "SELECT state FROM custom_domain_claims WHERE install_id=?",
+        id2,
+      )?.state,
+    ).toBe("attaching");
+
+    //    - Retry succeeds: deletes exact owned ch2, clears claim, leaves Turnstile untouched, returns true!
+    expect(await purgeShared(w.ctx, id2, "test")).toBe(true);
+    expect(w.install(id2)?.state).toBe("deleted");
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch2) ?? false).toBe(
+      false,
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id2),
+    ).toBeUndefined();
+    expect(widgetDomains()).toContain(attachHost2);
+  });
+
+  it("R4 Repro 2: managed unbind and purgeShared scope CF deletion strictly to owned cf_hostname_id and never delete a replacement CF record", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("scoped-unbind");
+    const id2 = await active("scoped-purge");
+    const host1 = "scoped-one.finqore.com";
+    const host2 = "scoped-two.finqore.com";
+
+    // 1. Managed bind pins cf_hostname_id = 'ch_owned_1'.
+    seedVerifiedEvidence(w, id1, host1, { chId: "ch_owned_1" });
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host1,
+        reason: "Bind host1 with owned CF record",
+      },
+      "admin",
+    );
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        id1,
+      ),
+    ).toEqual({
+      host: host1,
+      state: "active",
+      cf_hostname_id: "ch_owned_1",
+    });
+
+    // Replace CF Custom Hostname object with a DIFFERENT ID for the same hostname
+    // (pending validation, no TXT) — exact R4 Repro 2!
+    const zoneMap = w.fake.customHostnames.get(STAGING_ZONE_ID);
+    zoneMap?.delete("ch_owned_1");
+    seedVerifiedEvidence(w, id1, host1, {
+      chId: "ch_replacement_1",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+
+    // Managed unbind MUST succeed (404 on ch_owned_1 treated as gone) and
+    // MUST NOT delete ch_replacement_1!
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind after external CF record replacement",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(
+      "scoped-unbind.open-artifacts-staging.app",
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id1),
+    ).toBeUndefined();
+    expect(zoneMap?.has("ch_replacement_1")).toBe(true);
+
+    // 2. Same protection for soft-delete + 8 days + purgeShared!
+    seedVerifiedEvidence(w, id2, host2, { chId: "ch_owned_2" });
+    await manage(
+      id2,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host2,
+        reason: "Bind host2 before purge replacement test",
+      },
+      "admin",
+    );
+    zoneMap?.delete("ch_owned_2");
+    seedVerifiedEvidence(w, id2, host2, {
+      chId: "ch_replacement_2",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+    await manage(id2, "delete", { reason: "delete scoped-purge install" });
+    w.clock.t += 8 * 86_400_000;
+
+    expect(await purgeShared(w.ctx, id2, "test")).toBe(true);
+    expect(w.install(id2)?.state).toBe("deleted");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id2),
+    ).toBeUndefined();
+    expect(zoneMap?.has("ch_replacement_2")).toBe(true);
+  });
+
+  it("R4 interrupted creation & ID verification: fails closed on unlinked live CF records, cleans empty attaching claims when CF is absent, and pins attaching -> active transition", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idAmb = await active("ambiguous-inst");
+    const idEmpty = await active("empty-inst");
+    const idTrans = await active("transition-inst");
+    const hostAmb = "ambiguous.finqore.com";
+    const hostEmpty = "empty.finqore.com";
+    const hostTrans = "transition.finqore.com";
+    const hostOther = "other-trans.finqore.com";
+
+    // 1. Interrupted pre-create (cf_hostname_id = NULL) while live CF has ch_mystery:
+    //    BOTH managed unbind AND purgeShared MUST refuse and NEVER delete ch_mystery!
+    seedVerifiedEvidence(w, idAmb, hostAmb, {
+      chId: "ch_mystery",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idAmb, hostAmb, w.clock.t);
+
+    const ambUnbind = seedJob(w, {
+      kind: "update",
+      installId: idAmb,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind ambiguous unlinked attaching claim",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(ambUnbind), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(ambUnbind)?.status).toBe("failed");
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has("ch_mystery")).toBe(
+      true,
+    );
+    expect(
+      w.get<{ state: string }>(
+        "SELECT state FROM custom_domain_claims WHERE install_id=?",
+        idAmb,
+      )?.state,
+    ).toBe("attaching");
+
+    await manage(idAmb, "delete", { reason: "delete ambiguous install" });
+    w.clock.t += 8 * 86_400_000;
+    await expect(purgeShared(w.ctx, idAmb, "test")).rejects.toMatchObject({
+      message: expect.stringMatching(/invalid_state/),
+      detail: expect.stringMatching(/ambiguous CF Custom Hostname ownership/),
+    });
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has("ch_mystery")).toBe(
+      true,
+    );
+
+    // 2. Interrupted pre-create (cf_hostname_id = NULL) when live CF has NO object:
+    //    managed unbind AND soft-delete + 8 days + purgeShared cleanly delete
+    //    the empty attaching row without touching Turnstile!
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idEmpty, hostEmpty, w.clock.t);
+    await manage(
+      idEmpty,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind empty attaching claim with no CF record",
+      },
+      "admin",
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idEmpty),
+    ).toBeUndefined();
+
+    // Same empty attaching claim (no CF record) -> soft-delete + 8 days + purgeShared returns true.
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idEmpty, hostEmpty, w.clock.t);
+    await manage(idEmpty, "delete", {
+      reason: "delete empty attaching install",
+    });
+    w.clock.t += 8 * 86_400_000;
+    expect(await purgeShared(w.ctx, idEmpty, "test")).toBe(true);
+    expect(w.install(idEmpty)?.state).toBe("deleted");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idEmpty),
+    ).toBeUndefined();
+
+    // 3. Attaching -> active transition:
+    //    - Competing bind for another host is refused while attaching exists.
+    //    - Mismatched live CF hostname id is refused on bind.
+    //    - Matching active CF hostname id transitions attaching -> binding -> active!
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(idTrans, hostTrans, "ch_trans_owned", w.clock.t);
+
+    seedVerifiedEvidence(w, idTrans, hostOther, { chId: "ch_other_trans" });
+    await expect(
+      setSharedCustomDomain(w.ctx, idTrans, hostOther),
+    ).rejects.toThrow(/invalid_state/);
+
+    seedVerifiedEvidence(w, idTrans, hostTrans, { chId: "ch_trans_wrong" });
+    await expect(
+      setSharedCustomDomain(w.ctx, idTrans, hostTrans),
+    ).rejects.toThrow(/invalid_state/);
+    expect(
+      w.get<{ state: string; cf_hostname_id: string | null }>(
+        "SELECT state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        idTrans,
+      ),
+    ).toEqual({ state: "attaching", cf_hostname_id: "ch_trans_owned" });
+
+    w.fake.customHostnames.get(STAGING_ZONE_ID)?.delete("ch_trans_wrong");
+    seedVerifiedEvidence(w, idTrans, hostTrans, { chId: "ch_trans_owned" });
+    await manage(
+      idTrans,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostTrans,
+        reason: "Activate verified attaching claim with matching CF id",
+      },
+      "admin",
+    );
+    expect(w.install(idTrans)?.app_host).toBe(hostTrans);
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        idTrans,
+      ),
+    ).toEqual({
+      host: hostTrans,
+      state: "active",
+      cf_hostname_id: "ch_trans_owned",
+    });
+  });
 });

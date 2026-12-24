@@ -9,11 +9,13 @@ CREATE TABLE IF NOT EXISTS platform_locks (
 
 -- Durable lifecycle ledger for hosted custom APP_HOST subdomains (cloud #1090).
 -- Kept separate from `hosts` (which also holds published `SITE_HOSTS`) so
--- pending bind/unbind recovery, Turnstile reconciliation, and anti-hijack
--- checks never collide with published site hosts.
+-- pre-DNS attaching, pending bind/unbind recovery, Turnstile reconciliation,
+-- exact CF Custom Hostname scoping (`cf_hostname_id`), and anti-hijack checks
+-- never collide with published site hosts or unrelated CF records.
 CREATE TABLE IF NOT EXISTS custom_domain_claims (
   install_id TEXT PRIMARY KEY,
   host TEXT NOT NULL UNIQUE,
-  state TEXT NOT NULL CHECK (state IN ('binding', 'active', 'unbinding')),
+  state TEXT NOT NULL CHECK (state IN ('attaching', 'binding', 'active', 'unbinding')),
+  cf_hostname_id TEXT,
   updated_at INTEGER NOT NULL
 );

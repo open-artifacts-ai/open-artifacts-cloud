@@ -147,29 +147,49 @@ it("rejects direct customA -> customB replacement without unbinding first", asyn
   ).rejects.toMatchObject({ code: "invalid_state" });
 });
 
-it("blocks new bind while a pending custom_domain_claims row exists (binding or unbinding), and accepts a fresh recovery unbind", async () => {
-  for (const state of ["binding", "unbinding"] as const) {
+it("blocks new bind while a pending custom_domain_claims row exists (attaching, binding, or unbinding), allows activating an attaching claim's same host, and accepts a fresh recovery unbind", async () => {
+  for (const state of ["attaching", "binding", "unbinding"] as const) {
     const { id, slug } = await seedShared(`finqore-${state}`);
-    // Simulate failed bind after Turnstile add ('binding') or post-DB-commit
-    // unbind retry exhaustion ('unbinding'): installs.app_host is on defaultHost,
-    // while `custom_domain_claims` durably tracks the pending custom APP_HOST.
+    const host = `artifacts-${state}.finqore.com`;
+    // Simulate pre-DNS attach ('attaching'), failed bind after Turnstile add
+    // ('binding'), or post-DB-commit unbind retry exhaustion ('unbinding'):
+    // installs.app_host is on defaultHost, while `custom_domain_claims` durably
+    // tracks the pending custom APP_HOST.
     await db
       .prepare(
-        "INSERT INTO custom_domain_claims (install_id, host, state, updated_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, ?, ?, ?)",
       )
-      .bind(id, `artifacts-${state}.finqore.com`, state, 1000)
+      .bind(id, host, state, `ch_${state}`, 1000)
       .run();
     await expect(
       call(ADMIN_P, id, body(slug, `other-${state}.finqore.com`)),
     ).rejects.toMatchObject({ code: "invalid_state" });
 
-    // Fresh recovery unbind (customHost: null) is accepted to finish cleanup.
+    // Fresh cancellation/recovery unbind (customHost: null) is accepted to finish cleanup.
     const recovery = await call(ADMIN_P, id, body(slug, null));
     expect(recovery).toMatchObject({
       status: 202,
       body: { job: { kind: "update" }, install: { id } },
     });
   }
+
+  // Activating the SAME host that is currently in 'attaching' is accepted.
+  const attaching = await seedShared("finqore-attach-ok");
+  await db
+    .prepare(
+      "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+    )
+    .bind(attaching.id, "attach-ok.finqore.com", "ch_attach_ok", 1000)
+    .run();
+  const activate = await call(
+    ADMIN_P,
+    attaching.id,
+    body(attaching.slug, "attach-ok.finqore.com"),
+  );
+  expect(activate).toMatchObject({
+    status: 202,
+    body: { job: { kind: "update" }, install: { id: attaching.id } },
+  });
 });
 
 it("does not mistake registered SITE_HOSTS in D1 hosts for pending custom APP_HOSTs", async () => {
@@ -187,18 +207,21 @@ it("does not mistake registered SITE_HOSTS in D1 hosts for pending custom APP_HO
   });
 });
 
-it("rejects host hijacks via custom_domain_claims held by another install", async () => {
-  const { id, slug } = await seedShared("victim");
-  const other = await seedShared("claimer");
-  await db
-    .prepare(
-      "INSERT INTO custom_domain_claims (install_id, host, state, updated_at) VALUES (?, ?, ?, ?)",
-    )
-    .bind(other.id, "artifacts.finqore.com", "binding", 1000)
-    .run();
-  await expect(
-    call(ADMIN_P, id, body(slug, "artifacts.finqore.com")),
-  ).rejects.toMatchObject({ code: "slug_taken" });
+it("rejects host hijacks via custom_domain_claims held by another install (including attaching)", async () => {
+  for (const state of ["attaching", "binding"] as const) {
+    const { id, slug } = await seedShared(`victim-${state}`);
+    const other = await seedShared(`claimer-${state}`);
+    const host = `hijack-${state}.finqore.com`;
+    await db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(other.id, host, state, `ch_${state}`, 1000)
+      .run();
+    await expect(call(ADMIN_P, id, body(slug, host))).rejects.toMatchObject({
+      code: "slug_taken",
+    });
+  }
 });
 
 it("rejects unauthorized principals, dedicated installs, invalid hostnames, and host hijacks", async () => {

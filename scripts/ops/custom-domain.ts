@@ -13,7 +13,7 @@
 //
 // Environment:
 //   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames Create/Read,
-//                           Turnstile Read, D1 Read, KV Read)
+//                           Turnstile Read, D1 Read/Write, KV Read)
 //   CLOUDFLARE_ACCOUNT_ID  (required; 32 hex chars)
 //   OA_PROVISIONING_TOKEN  (required for activate --apply and unbind --apply;
 //                           admin OAuth token with BOTH installs:write and
@@ -363,6 +363,7 @@ export interface RunOptions {
   lookupTxt?: (fqdn: string) => Promise<string[]>;
   log?: (line: string) => void;
   requestId?: () => string;
+  now?: () => number;
 }
 
 export interface DnsInstruction {
@@ -557,9 +558,10 @@ function assertActiveShared(row: InstallDbRow): void {
   }
 }
 
-interface CustomDomainClaimRow {
+export interface CustomDomainClaimRow {
   host: string;
-  state: "binding" | "active" | "unbinding";
+  state: "attaching" | "binding" | "active" | "unbinding";
+  cf_hostname_id: string | null;
 }
 
 async function loadCustomDomainClaim(
@@ -569,7 +571,7 @@ async function loadCustomDomainClaim(
 ): Promise<CustomDomainClaimRow | null> {
   const rows = await cf.d1Query<Record<string, unknown>>(
     dbId,
-    "SELECT host, state FROM custom_domain_claims WHERE install_id = ?1",
+    "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id = ?1",
     [installId],
   );
   const row = rows[0];
@@ -579,6 +581,10 @@ async function loadCustomDomainClaim(
   return {
     host: row.host,
     state: row.state as CustomDomainClaimRow["state"],
+    cf_hostname_id:
+      typeof row.cf_hostname_id === "string" && row.cf_hostname_id.length > 0
+        ? row.cf_hostname_id
+        : null,
   };
 }
 
@@ -666,17 +672,104 @@ export async function runCustomDomain(
     }
     await assertNotHijacked(cf, dbId, hostsKvId, args.installId, hostname);
     const existing = await cf.customHostnameFind(zoneId, hostname);
+    if (existing) {
+      const ownedByThisInstall =
+        claim !== null &&
+        claim.host === hostname &&
+        claim.cf_hostname_id !== null &&
+        claim.cf_hostname_id === existing.id;
+      if (!ownedByThisInstall) {
+        if (
+          claim !== null &&
+          claim.host === hostname &&
+          claim.cf_hostname_id === null
+        ) {
+          throw new Refused(
+            `ambiguous ownership: CF Custom Hostname ${hostname} (id=${existing.id}) exists while install ${args.installId} has unlinked claim (cf_hostname_id is NULL); verify ownership and resolve before retrying`,
+          );
+        }
+        throw new Refused(
+          `refused: pre-existing or unrelated CF Custom Hostname ${hostname} (id=${existing.id}) is not owned by install ${args.installId}`,
+        );
+      }
+    } else if (
+      claim !== null &&
+      claim.host === hostname &&
+      (claim.cf_hostname_id !== null || claim.state !== "attaching")
+    ) {
+      throw new Refused(
+        `install ${args.installId} already has ${claim.state} claim for ${hostname}${claim.cf_hostname_id ? ` (cf_hostname_id=${claim.cf_hostname_id})` : ""}, but CF Custom Hostname is missing; unbind it before re-attaching`,
+      );
+    }
     let ch = existing;
     if (args.apply && !ch) {
-      ch = await cf.customHostnameCreate(zoneId, hostname);
+      const now = (opts.now ?? (() => Date.now()))();
+      // Durably record pre-DNS 'attaching' ownership in D1 BEFORE creating the
+      // CF Custom Hostname so immediate unbind or soft-delete+purge can clean up
+      // the exact owned provider object without touching Turnstile.
+      const reserved = await cf.d1Query<Record<string, unknown>>(
+        dbId,
+        `INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at)
+         VALUES (?1, ?2, 'attaching', NULL, ?3)
+         ON CONFLICT(install_id) DO UPDATE SET
+           updated_at = excluded.updated_at
+         WHERE custom_domain_claims.host = excluded.host
+           AND custom_domain_claims.state = 'attaching'
+           AND custom_domain_claims.cf_hostname_id IS NULL
+         RETURNING install_id, host, state, cf_hostname_id`,
+        [args.installId, hostname, now],
+      );
+      if (reserved.length !== 1) {
+        throw new Refused(
+          `could not reserve attaching claim for ${hostname} on install ${args.installId}`,
+        );
+      }
+      try {
+        ch = await cf.customHostnameCreate(zoneId, hostname);
+      } catch (err) {
+        // Release the empty 'attaching' row ONLY when CF confirms no hostname
+        // was created; if a record exists (or lookup fails), keep the unlinked
+        // row so ownership ambiguity fails closed instead of wedging silently.
+        try {
+          const afterErr = await cf.customHostnameFind(zoneId, hostname);
+          if (afterErr === null) {
+            await cf.d1Query(
+              dbId,
+              "DELETE FROM custom_domain_claims WHERE install_id = ?1 AND host = ?2 AND state = 'attaching' AND cf_hostname_id IS NULL",
+              [args.installId, hostname],
+            );
+          }
+        } catch {
+          // Preserve original create error and keep fail-closed unlinked row.
+        }
+        throw err;
+      }
+      if (!ch || typeof ch.id !== "string" || ch.id.length === 0) {
+        throw new Refused(
+          `CF Custom Hostname create for ${hostname} returned missing id`,
+        );
+      }
+      const linked = await cf.d1Query<Record<string, unknown>>(
+        dbId,
+        `UPDATE custom_domain_claims
+         SET cf_hostname_id = ?1, updated_at = ?2
+         WHERE install_id = ?3 AND host = ?4 AND state = 'attaching' AND cf_hostname_id IS NULL
+         RETURNING install_id, cf_hostname_id`,
+        [ch.id, (opts.now ?? (() => Date.now()))(), args.installId, hostname],
+      );
+      if (linked.length !== 1) {
+        throw new Refused(
+          `created CF Custom Hostname ${hostname} (id=${ch.id}) but failed to link cf_hostname_id on attaching claim for ${args.installId}`,
+        );
+      }
     }
     const dns = dnsInstructionsFor(args.env, args.installId, hostname, ch);
     log(
       existing
-        ? `custom hostname ${hostname} already exists (status=${existing.status}, ssl=${existing.ssl?.status ?? "unknown"})`
+        ? `custom hostname ${hostname} already exists (id=${existing.id}, status=${existing.status}, ssl=${existing.ssl?.status ?? "unknown"})`
         : args.apply
           ? `created custom hostname ${hostname} (id=${ch?.id}, status=${ch?.status}, ssl=${ch?.ssl?.status ?? "unknown"})`
-          : `[dry-run] would create CF Custom Hostname ${hostname} (ssl: txt/dv) on zone ${appZone}`,
+          : `[dry-run] would record attaching claim in D1 custom_domain_claims and create CF Custom Hostname ${hostname} (ssl: txt/dv) on zone ${appZone}`,
     );
     log("DNS instructions for customer:");
     for (const d of dns) {
@@ -797,6 +890,15 @@ export async function runCustomDomain(
         `cannot activate ${hostname}: CF Custom Hostname not found (run attach first)`,
       );
     }
+    if (
+      claim !== null &&
+      claim.cf_hostname_id !== null &&
+      ch.id !== claim.cf_hostname_id
+    ) {
+      throw new Refused(
+        `cannot activate ${hostname}: live CF Custom Hostname id=${ch.id} does not match claimed cf_hostname_id=${claim.cf_hostname_id}`,
+      );
+    }
     if (ch.status !== "active" || ch.ssl?.status !== "active") {
       throw new Refused(
         `cannot activate ${hostname}: CF Custom Hostname is not active (status=${ch.status}, ssl.status=${ch.ssl?.status ?? "unknown"})`,
@@ -904,20 +1006,32 @@ export async function runCustomDomain(
       cf.customHostnameFind(zoneId, currentCustom),
     ]);
     const hasTurnstile = widget.domains.includes(currentCustom);
+    const attachingOnly =
+      row.app_host === defaultAppHost && claim?.state === "attaching";
     log(
-      row.app_host === defaultAppHost
-        ? `[dry-run] install ${args.installId} already on ${defaultAppHost} with pending cleanup for ${currentCustom}; would submit recovery unbind via provisioning API`
-        : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${defaultAppHost} via provisioning API`,
+      attachingOnly
+        ? `[dry-run] install ${args.installId} has pre-DNS attaching claim for ${currentCustom}; would submit cancellation unbind via provisioning API`
+        : row.app_host === defaultAppHost
+          ? `[dry-run] install ${args.installId} already on ${defaultAppHost} with pending cleanup for ${currentCustom}; would submit recovery unbind via provisioning API`
+          : `[dry-run] would flip ${args.installId} (${row.slug}) APP_HOST ${row.app_host} -> ${defaultAppHost} via provisioning API`,
     );
     log(
-      hasTurnstile
-        ? `[dry-run] provisioner would remove ${currentCustom} from Turnstile widget ${widget.name}`
-        : `[dry-run] Turnstile widget ${widget.name} does not contain ${currentCustom}`,
+      attachingOnly
+        ? `[dry-run] attaching claim was never bound to Turnstile widget ${widget.name}; widget will not be modified`
+        : hasTurnstile
+          ? `[dry-run] provisioner would remove ${currentCustom} from Turnstile widget ${widget.name}`
+          : `[dry-run] Turnstile widget ${widget.name} does not contain ${currentCustom}`,
     );
     log(
-      ch
-        ? `[dry-run] provisioner would delete CF Custom Hostname ${currentCustom} (id=${ch.id})`
-        : `[dry-run] CF Custom Hostname ${currentCustom} not found`,
+      claim?.cf_hostname_id
+        ? ch && ch.id === claim.cf_hostname_id
+          ? `[dry-run] provisioner would delete owned CF Custom Hostname ${currentCustom} (id=${ch.id})`
+          : ch
+            ? `[dry-run] live CF Custom Hostname ${currentCustom} has different id=${ch.id} (owned id=${claim.cf_hostname_id}); provisioner will not delete unrelated record`
+            : `[dry-run] owned CF Custom Hostname ${currentCustom} (id=${claim.cf_hostname_id}) already absent`
+        : ch
+          ? `[dry-run] ambiguous ownership: live CF Custom Hostname ${currentCustom} (id=${ch.id}) exists with unlinked claim (cf_hostname_id is NULL); provisioner will refuse deletion`
+          : `[dry-run] CF Custom Hostname ${currentCustom} not found`,
     );
     return {
       subcommand: "unbind",

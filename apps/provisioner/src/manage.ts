@@ -936,24 +936,26 @@ async function operate(
           // pending custom_domain_claims row): do not emit custom_domain.unbind.
           break;
         }
-        await jobStep(
-          ctx,
-          step,
-          jobId,
-          "custom_domain_cut_sessions",
-          LEASED_STEP,
-          () => cutCustomDomainSessions(ctx, job.installId),
-          "update_vars",
-        );
-        await jobStep(
-          ctx,
-          step,
-          jobId,
-          "custom_domain_publish",
-          LEASED_STEP,
-          () => publishCustomDomain(ctx, job.installId),
-          "update_vars",
-        );
+        if (!committed.attachingOnly) {
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_cut_sessions",
+            LEASED_STEP,
+            () => cutCustomDomainSessions(ctx, job.installId),
+            "update_vars",
+          );
+          await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_publish",
+            LEASED_STEP,
+            () => publishCustomDomain(ctx, job.installId),
+            "update_vars",
+          );
+        }
         if (cd.customHost === null) {
           await jobStep(
             ctx,

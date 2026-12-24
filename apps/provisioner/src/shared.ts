@@ -574,7 +574,8 @@ async function verifyCustomDomainOwnership(
   target: "staging" | "prod",
   installId: string,
   targetHost: string,
-): Promise<void> {
+  expectedCfHostnameId?: string | null,
+): Promise<{ customHostnameId: string }> {
   const cf = await cfFor(ctx);
   const appZone = HOSTED_DOMAINS[target].app;
   const zoneId = await cf.zoneIdByName(appZone);
@@ -585,10 +586,19 @@ async function verifyCustomDomainOwnership(
     );
   }
   const hostnamesList = await cf.listCustomHostnamesByName(zoneId, targetHost);
-  const match = hostnamesList.find(
+  const matches = hostnamesList.filter(
     (item) => item.hostname.toLowerCase() === targetHost,
   );
+  const match = expectedCfHostnameId
+    ? matches.find((item) => item.id === expectedCfHostnameId)
+    : matches[0];
   if (!match) {
+    if (expectedCfHostnameId && matches.length > 0) {
+      throw new StepRefusal(
+        "invalid_state",
+        `CF Custom Hostname id mismatch (expected ${expectedCfHostnameId})`,
+      );
+    }
     throw new StepRefusal("invalid_state", "CF Custom Hostname not found");
   }
   if (match.status !== "active") {
@@ -615,6 +625,7 @@ async function verifyCustomDomainOwnership(
       "DNS TXT ownership record does not match install and environment",
     );
   }
+  return { customHostnameId: match.id };
 }
 
 function siteHostsOf(vars: Record<string, string>): string[] {
@@ -627,7 +638,8 @@ function siteHostsOf(vars: Record<string, string>): string[] {
 type CustomDomainClaim = {
   install_id: string;
   host: string;
-  state: "binding" | "active" | "unbinding";
+  state: "attaching" | "binding" | "active" | "unbinding";
+  cf_hostname_id: string | null;
   updated_at: number;
 };
 
@@ -637,7 +649,7 @@ async function getCustomDomainClaim(
 ): Promise<CustomDomainClaim | null> {
   return db
     .prepare(
-      "SELECT install_id, host, state, updated_at FROM custom_domain_claims WHERE install_id = ?1",
+      "SELECT install_id, host, state, cf_hostname_id, updated_at FROM custom_domain_claims WHERE install_id = ?1",
     )
     .bind(installId)
     .first<CustomDomainClaim>();
@@ -694,6 +706,7 @@ export type CustomDomainCommit = {
   defaultAppHost: string;
   pendingCustomHosts: string[];
   alreadyDefault?: boolean;
+  attachingOnly?: boolean;
 };
 
 /**
@@ -740,20 +753,27 @@ export async function setupCustomDomainProvider(
     );
   }
   await assertCustomHostAvailable(db, b.HOSTS, id, customHost);
-  await verifyCustomDomainOwnership(ctx, target, id, customHost);
+  const { customHostnameId } = await verifyCustomDomainOwnership(
+    ctx,
+    target,
+    id,
+    customHost,
+    claim?.cf_hostname_id,
+  );
 
   const now = ctx.io.now();
   if (row.app_host === defaultAppHost) {
-    // Durably record the 'binding' claim + hosts reservation BEFORE mutating
-    // Turnstile so any subsequent D1 error still leaves a recoverable claim.
+    // Durably record the 'binding' claim (with exact verified cf_hostname_id) +
+    // hosts reservation BEFORE mutating Turnstile so any subsequent D1 error
+    // still leaves a recoverable claim scoped to the exact CF record.
     await db.batch([
       db
         .prepare(
-          `INSERT INTO custom_domain_claims (install_id, host, state, updated_at)
-           SELECT ?1, ?2, 'binding', ?3
+          `INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at)
+           SELECT ?1, ?2, 'binding', ?3, ?4
            WHERE EXISTS (
              SELECT 1 FROM installs
-             WHERE id = ?1 AND topology = 'shared' AND state = 'active' AND app_host = ?4
+             WHERE id = ?1 AND topology = 'shared' AND state = 'active' AND app_host = ?5
            )
            AND NOT EXISTS (
              SELECT 1 FROM custom_domain_claims WHERE host = ?2 AND install_id != ?1
@@ -762,11 +782,17 @@ export async function setupCustomDomainProvider(
              SELECT 1 FROM hosts WHERE host = ?2 AND install_id != ?1
            )
            ON CONFLICT(install_id) DO UPDATE SET
+             state = 'binding',
+             cf_hostname_id = COALESCE(custom_domain_claims.cf_hostname_id, excluded.cf_hostname_id),
              updated_at = excluded.updated_at
            WHERE custom_domain_claims.host = excluded.host
-             AND custom_domain_claims.state = 'binding'`,
+             AND custom_domain_claims.state IN ('attaching', 'binding')
+             AND (
+               custom_domain_claims.cf_hostname_id IS NULL
+               OR custom_domain_claims.cf_hostname_id = excluded.cf_hostname_id
+             )`,
         )
-        .bind(id, customHost, now, defaultAppHost),
+        .bind(id, customHost, customHostnameId, now, defaultAppHost),
       db
         .prepare(
           `INSERT OR IGNORE INTO hosts (host, install_id)
@@ -790,6 +816,7 @@ export async function setupCustomDomainProvider(
       !verifiedClaim ||
       verifiedClaim.host !== customHost ||
       verifiedClaim.state !== "binding" ||
+      verifiedClaim.cf_hostname_id !== customHostnameId ||
       verifiedHost?.install_id !== id
     ) {
       await assertCustomHostAvailable(db, b.HOSTS, id, customHost);
@@ -802,14 +829,23 @@ export async function setupCustomDomainProvider(
     // Idempotent replay of an already-bound legacy custom domain without a claim row.
     await db
       .prepare(
-        `INSERT OR IGNORE INTO custom_domain_claims (install_id, host, state, updated_at)
-         SELECT ?1, ?2, 'active', ?3
+        `INSERT OR IGNORE INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at)
+         SELECT ?1, ?2, 'active', ?3, ?4
          WHERE EXISTS (
            SELECT 1 FROM installs
            WHERE id = ?1 AND topology = 'shared' AND state = 'active' AND app_host = ?2
          )`,
       )
-      .bind(id, customHost, now)
+      .bind(id, customHost, customHostnameId, now)
+      .run();
+  } else if (claim.cf_hostname_id === null) {
+    await db
+      .prepare(
+        `UPDATE custom_domain_claims
+         SET cf_hostname_id = ?1, updated_at = ?2
+         WHERE install_id = ?3 AND host = ?4 AND cf_hostname_id IS NULL`,
+      )
+      .bind(customHostnameId, now, id, customHost)
       .run();
   }
 
@@ -887,9 +923,13 @@ export async function commitCustomDomainDb(
   }
 
   // Unbind when installs.app_host is already defaultAppHost:
-  // - If a durable claim remains in `custom_domain_claims` (e.g. a failed bind
-  //   after Turnstile add, or an unbind whose Step 4 exhausted retries), mark
-  //   it `'unbinding'` and continue to cut/publish/cleanup!
+  // - If a pre-DNS `'attaching'` claim exists, keep it `'attaching'` (never
+  //   bound to Turnstile/hosts/HOSTS KV) and return `attachingOnly: true` so
+  //   cancellation deletes only the exact owned CF Custom Hostname without
+  //   mutating Turnstile or active sessions.
+  // - If a `'binding'`, `'active'`, or `'unbinding'` claim remains (e.g. a
+  //   failed bind after Turnstile add, or an unbind whose Step 4 exhausted
+  //   retries), mark it `'unbinding'` and continue to cut/publish/cleanup!
   // - If no claim exists, return a clean no-op already-default result.
   if (customHost === null && previousAppHost === defaultAppHost) {
     if (!claim) {
@@ -899,6 +939,15 @@ export async function commitCustomDomainDb(
         defaultAppHost,
         pendingCustomHosts: [],
         alreadyDefault: true,
+      };
+    }
+    if (claim.state === "attaching") {
+      return {
+        appHost: defaultAppHost,
+        previousAppHost: claim.host,
+        defaultAppHost,
+        pendingCustomHosts: [claim.host],
+        attachingOnly: true,
       };
     }
     if (claim.state !== "unbinding") {
@@ -1163,11 +1212,16 @@ export async function publishCustomDomain(
 }
 
 /**
- * Unbind Step 4: reads durable `'unbinding'` claims from `custom_domain_claims`
- * (never scanning `hosts`, which also stores published `SITE_HOSTS`), verifies
- * HOSTS KV deletion, serialized & fenced Turnstile removal, and CF Custom
- * Hostname deletion, and ONLY releases `hosts` and `custom_domain_claims` after
- * all three are verified gone.
+ * Unbind Step 4: reads durable `'attaching'` and `'unbinding'` claims from
+ * `custom_domain_claims` (never scanning `hosts`, which also stores published
+ * `SITE_HOSTS`):
+ * - For `'attaching'` claims: never touches Turnstile, `hosts`, or `HOSTS` KV;
+ *   deletes ONLY the exact owned `cf_hostname_id` and removes the claim row
+ *   after verifying deletion.
+ * - For `'unbinding'` claims: verifies HOSTS KV deletion, serialized & fenced
+ *   Turnstile removal, and exact owned `cf_hostname_id` deletion, and ONLY
+ *   releases `hosts` and `custom_domain_claims` after all three are verified
+ *   gone.
  */
 export async function cleanupStaleCustomDomainHost(
   ctx: OpsCtx,
@@ -1180,38 +1234,47 @@ export async function cleanupStaleCustomDomainHost(
   const target = deployEnv(ctx.env.OA_ENV);
   const { results } = await db
     .prepare(
-      "SELECT host FROM custom_domain_claims WHERE install_id = ?1 AND state = 'unbinding' ORDER BY host",
+      "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id = ?1 AND state IN ('attaching', 'unbinding') ORDER BY host",
     )
     .bind(id)
-    .all<{ host: string }>();
-  const pendingCustomHosts = results
-    .map((r) => r.host)
-    .filter((h) => h !== row.app_host);
-  if (pendingCustomHosts.length === 0) {
+    .all<{
+      host: string;
+      state: "attaching" | "unbinding";
+      cf_hostname_id: string | null;
+    }>();
+  const pendingClaims = results.filter((r) => r.host !== row.app_host);
+  if (pendingClaims.length === 0) {
     return { deleted: false, cleanedHosts: [] };
   }
   const siteHosts = new Set(siteHostsOf(data.tenant.vars));
   const cleanedHosts: string[] = [];
-  for (const oldHost of pendingCustomHosts) {
-    const oldKv = await b.HOSTS.get(oldHost);
-    if (oldKv !== null) {
-      const parsed = parseHostsValue(oldKv);
-      if (parsed && parsed.installId !== id) {
-        throw new StepRefusal(
-          "slug_taken",
-          "stale custom domain host in HOSTS KV belongs to another install",
-        );
+  for (const pending of pendingClaims) {
+    const oldHost = pending.host;
+    const attachingOnly = pending.state === "attaching";
+    if (!attachingOnly) {
+      const oldKv = await b.HOSTS.get(oldHost);
+      if (oldKv !== null) {
+        const parsed = parseHostsValue(oldKv);
+        if (parsed && parsed.installId !== id) {
+          throw new StepRefusal(
+            "slug_taken",
+            "stale custom domain host in HOSTS KV belongs to another install",
+          );
+        }
+        await b.HOSTS.delete(oldHost);
       }
-      await b.HOSTS.delete(oldHost);
-    }
-    if ((await b.HOSTS.get(oldHost)) !== null) {
-      throw new Error("stale custom domain host still present in HOSTS KV");
+      if ((await b.HOSTS.get(oldHost)) !== null) {
+        throw new Error("stale custom domain host still present in HOSTS KV");
+      }
     }
     if (isCustomAppHost(oldHost, target)) {
-      await cleanupCustomDomainExternal(ctx, target, oldHost);
+      await cleanupCustomDomainExternal(ctx, target, oldHost, {
+        removeTurnstile: !attachingOnly,
+        ownedCfHostnameId: pending.cf_hostname_id,
+      });
     }
     await db.batch([
-      ...(!siteHosts.has(oldHost.toLowerCase())
+      ...(!attachingOnly && !siteHosts.has(oldHost.toLowerCase())
         ? [
             db
               .prepare(
@@ -1227,12 +1290,12 @@ export async function cleanupStaleCustomDomainHost(
       db
         .prepare(
           `DELETE FROM custom_domain_claims
-           WHERE install_id = ?1 AND host = ?2 AND state = 'unbinding'
+           WHERE install_id = ?1 AND host = ?2 AND state = ?3
              AND NOT EXISTS (
                SELECT 1 FROM installs WHERE id = ?1 AND app_host = ?2
              )`,
         )
-        .bind(id, oldHost),
+        .bind(id, oldHost, pending.state),
     ]);
     cleanedHosts.push(oldHost);
   }
@@ -1262,8 +1325,10 @@ export async function setSharedCustomDomain(
       previousAppHost: committed.previousAppHost,
     };
   }
-  await cutCustomDomainSessions(ctx, id);
-  await publishCustomDomain(ctx, id);
+  if (!committed.attachingOnly) {
+    await cutCustomDomainSessions(ctx, id);
+    await publishCustomDomain(ctx, id);
+  }
   if (customHost === null) {
     await cleanupStaleCustomDomainHost(ctx, id);
   }
@@ -1458,23 +1523,45 @@ export async function purgeShared(
     .bind(id)
     .all<{ host: string }>();
   const claim = await getCustomDomainClaim(db, id);
-  const customHostsToClean = [
-    ...new Set([
-      ...(row.app_host !== defaultAppHost ? [row.app_host] : []),
-      ...(claim ? [claim.host] : []),
-    ]),
-  ].filter((h) => isCustomAppHost(h, target));
-  if (claim && claim.state !== "unbinding") {
+  const customCleanups: {
+    host: string;
+    removeTurnstile: boolean;
+    ownedCfHostnameId: string | null;
+  }[] = [];
+  if (claim && isCustomAppHost(claim.host, target)) {
+    const attachingOnly =
+      claim.state === "attaching" && row.app_host === defaultAppHost;
+    customCleanups.push({
+      host: claim.host,
+      removeTurnstile: !attachingOnly,
+      ownedCfHostnameId: claim.cf_hostname_id,
+    });
+  }
+  if (
+    row.app_host !== defaultAppHost &&
+    isCustomAppHost(row.app_host, target) &&
+    !customCleanups.some((c) => c.host === row.app_host)
+  ) {
+    customCleanups.push({
+      host: row.app_host,
+      removeTurnstile: true,
+      ownedCfHostnameId: null,
+    });
+  }
+  if (claim && (claim.state === "binding" || claim.state === "active")) {
     await db
       .prepare(
-        "UPDATE custom_domain_claims SET state = 'unbinding', updated_at = ?1 WHERE install_id = ?2",
+        "UPDATE custom_domain_claims SET state = 'unbinding', updated_at = ?1 WHERE install_id = ?2 AND state IN ('binding', 'active')",
       )
       .bind(ctx.io.now(), id)
       .run();
   }
+  const boundCustomHosts = customCleanups
+    .filter((c) => c.removeTurnstile)
+    .map((c) => c.host);
   const purgeHosts = new Set([
     ...owned.results.map((r) => r.host),
-    ...customHostsToClean,
+    ...boundCustomHosts,
     row.app_host,
     row.content_host,
     defaultAppHost,
@@ -1482,15 +1569,15 @@ export async function purgeShared(
   for (const host of purgeHosts) {
     if (parseHostsValue(await b.HOSTS.get(host))?.installId === id)
       await b.HOSTS.delete(host);
-    if (
-      customHostsToClean.includes(host) &&
-      (await b.HOSTS.get(host)) !== null
-    ) {
+    if (boundCustomHosts.includes(host) && (await b.HOSTS.get(host)) !== null) {
       throw new Error("stale custom domain host still present in HOSTS KV");
     }
   }
-  for (const customHost of customHostsToClean) {
-    await cleanupCustomDomainExternal(ctx, target, customHost);
+  for (const item of customCleanups) {
+    await cleanupCustomDomainExternal(ctx, target, item.host, {
+      removeTurnstile: item.removeTurnstile,
+      ownedCfHostnameId: item.ownedCfHostnameId,
+    });
   }
   if (
     (current.d1_id || current.rl_ns > 0) &&
@@ -1555,39 +1642,59 @@ export async function purgeRetainedShared(ctx: OpsCtx, id: string) {
   return true;
 }
 
-// Durable external cleanup on unbind or workspace purge: remove from the
-// serialized Turnstile widget domains (with readback verification) and delete
-// the CF Custom Hostname (handling 404 as already gone, verifying empty list
-// readback). Propagates Cloudflare API errors (non-404) so the workflow retries
-// while keeping D1 reservations intact until cleanup lands.
+// Durable external cleanup on unbind or workspace purge:
+// 1. When `removeTurnstile` is true (never for pre-DNS `'attaching'` claims),
+//    remove `customHost` from the serialized Turnstile widget domains (with
+//    readback verification).
+// 2. Delete ONLY the exact owned CF Custom Hostname (`ownedCfHostnameId`),
+//    treating 404 as already gone and verifying that exact ID is absent on
+//    readback — NEVER deleting an unrelated or replacement CF Custom Hostname
+//    with a different ID. When `ownedCfHostnameId` is null (e.g. interrupted
+//    pre-create), succeed only if no live CF record exists and fail closed on
+//    any live record (ambiguous ownership).
 async function cleanupCustomDomainExternal(
   ctx: OpsCtx,
   env: "staging" | "prod",
   customHost: string,
+  opts: {
+    removeTurnstile: boolean;
+    ownedCfHostnameId: string | null;
+  },
 ): Promise<void> {
-  // 1. Remove from oa-<p>-turnstile widget domains under the D1 widget lock.
-  await ensureTurnstileDomain(
-    { db: ctx.env.PLATFORM_DB, io: ctx.io, cf: () => cfFor(ctx) },
-    env,
-    customHost,
-    "remove",
-  );
-  // 2. Delete CF Custom Hostname on the env's app zone and verify readback.
+  if (opts.removeTurnstile) {
+    await ensureTurnstileDomain(
+      { db: ctx.env.PLATFORM_DB, io: ctx.io, cf: () => cfFor(ctx) },
+      env,
+      customHost,
+      "remove",
+    );
+  }
   const cf = await cfFor(ctx);
   const appZone = HOSTED_DOMAINS[env].app;
   const zoneId = await cf.zoneIdByName(appZone);
   if (!zoneId) {
     throw new Error("app zone not found for custom domain cleanup");
   }
-  const hits = (await cf.listCustomHostnamesByName(zoneId, customHost)).filter(
-    (h) => h.hostname.toLowerCase() === customHost,
-  );
-  for (const h of hits) {
-    await cf.deleteCustomHostname(zoneId, h.id);
+  if (opts.ownedCfHostnameId === null) {
+    const hits = (
+      await cf.listCustomHostnamesByName(zoneId, customHost)
+    ).filter((h) => h.hostname.toLowerCase() === customHost);
+    if (hits.length === 0) {
+      return;
+    }
+    throw new StepRefusal(
+      "invalid_state",
+      `ambiguous CF Custom Hostname ownership for ${customHost}: live record(s) ${hits.map((h) => h.id).join(",")} exist with no recorded cf_hostname_id; refusing to auto-delete`,
+    );
   }
+  await cf.deleteCustomHostname(zoneId, opts.ownedCfHostnameId);
   const remaining = (
     await cf.listCustomHostnamesByName(zoneId, customHost)
-  ).filter((h) => h.hostname.toLowerCase() === customHost);
+  ).filter(
+    (h) =>
+      h.hostname.toLowerCase() === customHost &&
+      h.id === opts.ownedCfHostnameId,
+  );
   if (remaining.length > 0) {
     throw new Error("CF Custom Hostname still present after delete");
   }

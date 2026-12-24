@@ -27,6 +27,6 @@
     "0023_shared_workspaces.sql": "d5dd30b3b4b8d3061651daee42c93d412d27658dd05de20efdc5f6330bfc4feb",
     "0024_staging_fixtures.sql": "cc01b53d9314342f07fdb61792486fd20e74f1011f0ecd80866cdf663449f57d",
     "0025_staging_fixture_expiry.sql": "c8385895f2d6e66e718f624c67089af8e5c2d9cc907ece6dffbc7415d427f658",
-    "0026_platform_locks.sql": "63eb9c69cf70887b2af60240845e648b41fa5f55613db4ec7bf088abb6e02942"
+    "0026_platform_locks.sql": "aa193a5ee4d2d8510bc8b94cda70614ee0872bfe44726be4710d9f0fd1606602"
   }
 }

@@ -31,7 +31,11 @@ function makeFixture(
     hostsTable?: Record<string, string>;
     claimsTable?: Record<
       string,
-      { host: string; state: "binding" | "active" | "unbinding" }
+      {
+        host: string;
+        state: "attaching" | "binding" | "active" | "unbinding";
+        cf_hostname_id?: string | null;
+      }
     >;
     installsByHost?: Record<string, string>;
     kv?: Record<string, string>;
@@ -60,8 +64,21 @@ function makeFixture(
   };
   const claimsTable: Record<
     string,
-    { host: string; state: "binding" | "active" | "unbinding" }
-  > = { ...(opts.claimsTable ?? {}) };
+    {
+      host: string;
+      state: "attaching" | "binding" | "active" | "unbinding";
+      cf_hostname_id: string | null;
+    }
+  > = Object.fromEntries(
+    Object.entries(opts.claimsTable ?? {}).map(([k, v]) => [
+      k,
+      {
+        host: v.host,
+        state: v.state,
+        cf_hostname_id: v.cf_hostname_id ?? null,
+      },
+    ]),
+  );
   const kv = new Map<string, string>(
     Object.entries({
       [DEFAULT_HOST]: `shared:${ID}`,
@@ -91,6 +108,69 @@ function makeFixture(
         return params[0] === row.id
           ? [row as unknown as Record<string, unknown>]
           : [];
+      }
+      if (sql.includes("INSERT INTO custom_domain_claims")) {
+        const installId = String(params[0]);
+        const host = String(params[1]);
+        const conflictHost = Object.entries(claimsTable).find(
+          ([k, c]) => c.host === host && k !== installId,
+        );
+        if (conflictHost) {
+          throw new Refused(
+            "UNIQUE constraint failed: custom_domain_claims.host",
+          );
+        }
+        const existingClaim = claimsTable[installId];
+        if (!existingClaim) {
+          claimsTable[installId] = {
+            host,
+            state: "attaching",
+            cf_hostname_id: null,
+          };
+          writes.push(`d1:claim:reserve:${host}`);
+          return [{ install_id: installId, ...claimsTable[installId] }];
+        }
+        if (
+          existingClaim.host === host &&
+          existingClaim.state === "attaching" &&
+          existingClaim.cf_hostname_id === null
+        ) {
+          writes.push(`d1:claim:reserve:${host}`);
+          return [{ install_id: installId, ...existingClaim }];
+        }
+        return [];
+      }
+      if (sql.includes("UPDATE custom_domain_claims")) {
+        const cfHostnameId = String(params[0]);
+        const installId = String(params[2]);
+        const host = String(params[3]);
+        const existingClaim = claimsTable[installId];
+        if (
+          existingClaim &&
+          existingClaim.host === host &&
+          existingClaim.state === "attaching" &&
+          existingClaim.cf_hostname_id === null
+        ) {
+          existingClaim.cf_hostname_id = cfHostnameId;
+          writes.push(`d1:claim:link:${host}:${cfHostnameId}`);
+          return [{ install_id: installId, cf_hostname_id: cfHostnameId }];
+        }
+        return [];
+      }
+      if (sql.includes("DELETE FROM custom_domain_claims")) {
+        const installId = String(params[0]);
+        const host = String(params[1]);
+        const existingClaim = claimsTable[installId];
+        if (
+          existingClaim &&
+          existingClaim.host === host &&
+          existingClaim.state === "attaching" &&
+          existingClaim.cf_hostname_id === null
+        ) {
+          delete claimsTable[installId];
+          writes.push(`d1:claim:delete:${host}`);
+        }
+        return [];
       }
       if (sql.includes("FROM custom_domain_claims WHERE install_id")) {
         const claim = claimsTable[String(params[0])];
@@ -167,6 +247,12 @@ function makeFixture(
     lookupTxt,
     writes,
     logs,
+    claimsTable,
+    widget,
+    getCustomHostname: () => ch,
+    setCustomHostname: (next: CustomHostnameRecord | null) => {
+      ch = next;
+    },
     log: (l: string) => logs.push(l),
   };
 }
@@ -264,7 +350,16 @@ describe("custom-domain operator flows (cloud #1090)", () => {
       log: f.log,
     });
     expect(applied.applied).toBe(true);
-    expect(f.writes).toEqual([`cf:create:${CUSTOM}`]);
+    expect(f.writes).toEqual([
+      `d1:claim:reserve:${CUSTOM}`,
+      `cf:create:${CUSTOM}`,
+      `d1:claim:link:${CUSTOM}:ch_123`,
+    ]);
+    expect(f.claimsTable[ID]).toEqual({
+      host: CUSTOM,
+      state: "attaching",
+      cf_hostname_id: "ch_123",
+    });
     expect(applied.dns?.map((d) => `${d.type}:${d.name}`)).toEqual([
       `CNAME:${CUSTOM}`,
       `TXT:_oa-verify.${CUSTOM}`,
@@ -567,20 +662,32 @@ describe("custom-domain operator flows (cloud #1090)", () => {
 
   it("unbind requires a durable D1 ownership record, supports recovery via provisioning API for binding/unbinding claims, and refuses unrecorded hostnames (R2 Findings 1 & 2)", async () => {
     // 1. Recovery when installs.app_host is already on defaultHost BUT D1
-    //    `custom_domain_claims` still holds a 'binding' or 'unbinding' claim ->
-    //    submits recovery unbind job.
-    for (const claimState of ["unbinding", "binding"] as const) {
+    //    `custom_domain_claims` still holds an 'attaching', 'binding', or
+    //    'unbinding' claim -> submits cancellation/recovery unbind job.
+    for (const claimState of ["attaching", "unbinding", "binding"] as const) {
       const recovery = makeFixture({
         row: { app_host: DEFAULT_HOST },
-        hostsTable: { [CUSTOM]: ID },
-        claimsTable: { [ID]: { host: CUSTOM, state: claimState } },
+        hostsTable: claimState === "attaching" ? {} : { [CUSTOM]: ID },
+        claimsTable: {
+          [ID]: {
+            host: CUSTOM,
+            state: claimState,
+            cf_hostname_id: "ch_dangling",
+          },
+        },
         customHostname: {
           id: "ch_dangling",
           hostname: CUSTOM,
-          status: "active",
-          ssl: { status: "active" },
+          status: claimState === "attaching" ? "pending" : "active",
+          ssl: {
+            status:
+              claimState === "attaching" ? "pending_validation" : "active",
+          },
         },
-        turnstileDomains: ["open-artifacts-staging.app", CUSTOM],
+        turnstileDomains:
+          claimState === "attaching"
+            ? ["open-artifacts-staging.app"]
+            : ["open-artifacts-staging.app", CUSTOM],
       });
       const recRes = await runCustomDomain({
         args: parseCliArgs([
@@ -674,6 +781,288 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(unrecorded.provisioning.setCustomDomain).not.toHaveBeenCalled();
   });
 
+  it("R4 Repro 1: attach --apply durably records pre-DNS attaching claim and immediate unbind --apply on the same fixture succeeds without touching Turnstile", async () => {
+    const f = makeFixture({ txtRecords: {} });
+
+    // 1. attach --apply reserves 'attaching' in D1 BEFORE cf.customHostnameCreate,
+    //    then links cf_hostname_id = 'ch_123' without touching Turnstile.
+    const attached = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: f.cf,
+      provisioning: f.provisioning,
+      lookupTxt: f.lookupTxt,
+      log: f.log,
+    });
+    expect(attached.applied).toBe(true);
+    expect(f.writes).toEqual([
+      `d1:claim:reserve:${CUSTOM}`,
+      `cf:create:${CUSTOM}`,
+      `d1:claim:link:${CUSTOM}:ch_123`,
+    ]);
+    expect(f.claimsTable[ID]).toEqual({
+      host: CUSTOM,
+      state: "attaching",
+      cf_hostname_id: "ch_123",
+    });
+    expect(f.widget.domains).toEqual(["open-artifacts-staging.app"]);
+
+    // 2. Idempotent attach --apply on the same owned CF record succeeds with applied: false.
+    const repeatAttach = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: f.cf,
+      provisioning: f.provisioning,
+      lookupTxt: f.lookupTxt,
+      log: f.log,
+    });
+    expect(repeatAttach.applied).toBe(false);
+    expect(f.writes).toHaveLength(3);
+
+    // 3. Dry-run unbind immediately after attach --apply discovers the attaching claim.
+    const dryUnbind = await runCustomDomain({
+      args: parseCliArgs(["unbind", "--env", "staging", "--install", ID]),
+      cf: f.cf,
+      provisioning: f.provisioning,
+      log: f.log,
+    });
+    expect(dryUnbind.applied).toBe(false);
+    expect(dryUnbind.hostname).toBe(CUSTOM);
+    expect(dryUnbind.turnstileDomainsIncludesHost).toBe(false);
+
+    // 4. Immediate unbind --apply on the SAME fixture succeeds (no longer fails at line 891!).
+    const unbound = await runCustomDomain({
+      args: parseCliArgs([
+        "unbind",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--apply",
+      ]),
+      cf: f.cf,
+      provisioning: f.provisioning,
+      log: f.log,
+      requestId: () => "cd-unb-r4repro1",
+    });
+    expect(unbound.applied).toBe(true);
+    expect(unbound.hostname).toBe(CUSTOM);
+    expect(unbound.jobId).toBe("01JOBCUSTOMDOMAIN0000000001");
+    expect(f.provisioningCalls).toEqual([
+      {
+        installId: ID,
+        customHost: null,
+        confirmSlug: "finqore",
+        reason: `Unbind custom subdomain ${CUSTOM}`,
+        requestId: "cd-unb-r4repro1",
+      },
+    ]);
+    expect(f.widget.domains).toEqual(["open-artifacts-staging.app"]);
+  });
+
+  it("R4 refusal & recovery: refuses pre-existing/unrelated CF records, refuses mismatched activate IDs, handles interrupted pre-create, and cleans empty claim on CF create failure", async () => {
+    // 1. Pre-existing CF Custom Hostname with NO owned claim -> BOTH dry-run
+    //    and --apply attach REFUSE with zero writes and never adopt it.
+    const preExisting = makeFixture({
+      customHostname: {
+        id: "ch_preexisting",
+        hostname: CUSTOM,
+        status: "pending",
+        ssl: { status: "pending_validation" },
+      },
+    });
+    for (const extra of [[], ["--apply"]]) {
+      await expect(
+        runCustomDomain({
+          args: parseCliArgs([
+            "attach",
+            "--env",
+            "staging",
+            "--install",
+            ID,
+            "--hostname",
+            CUSTOM,
+            ...extra,
+          ]),
+          cf: preExisting.cf,
+          log: preExisting.log,
+        }),
+      ).rejects.toThrow(/pre-existing or unrelated CF Custom Hostname/);
+      expect(preExisting.writes).toEqual([]);
+      expect(preExisting.claimsTable[ID]).toBeUndefined();
+    }
+
+    // 2. Interrupted pre-create (attaching with cf_hostname_id = NULL) while
+    //    a live CF object exists -> attach REFUSES with ambiguous ownership.
+    const ambiguous = makeFixture({
+      claimsTable: {
+        [ID]: { host: CUSTOM, state: "attaching", cf_hostname_id: null },
+      },
+      customHostname: {
+        id: "ch_mystery",
+        hostname: CUSTOM,
+        status: "pending",
+        ssl: { status: "pending_validation" },
+      },
+    });
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "attach",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          CUSTOM,
+          "--apply",
+        ]),
+        cf: ambiguous.cf,
+        log: ambiguous.log,
+      }),
+    ).rejects.toThrow(/ambiguous ownership/);
+    expect(ambiguous.writes).toEqual([]);
+
+    // 3. Interrupted pre-create (attaching with cf_hostname_id = NULL) when CF
+    //    has NO object -> attach --apply retries cleanly and links cf_hostname_id!
+    const retryable = makeFixture({
+      claimsTable: {
+        [ID]: { host: CUSTOM, state: "attaching", cf_hostname_id: null },
+      },
+      customHostname: null,
+    });
+    const retried = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        ID,
+        "--hostname",
+        CUSTOM,
+        "--apply",
+      ]),
+      cf: retryable.cf,
+      log: retryable.log,
+    });
+    expect(retried.applied).toBe(true);
+    expect(retryable.claimsTable[ID]).toEqual({
+      host: CUSTOM,
+      state: "attaching",
+      cf_hostname_id: "ch_123",
+    });
+
+    // 4. Failed customHostnameCreate when CF still has null -> cleans empty
+    //    'attaching' row so the install is not wedged.
+    const failedCreate = makeFixture();
+    failedCreate.cf.customHostnameCreate = vi.fn(async () => {
+      throw new Refused("Cloudflare API POST custom_hostnames: HTTP 503");
+    });
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "attach",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          CUSTOM,
+          "--apply",
+        ]),
+        cf: failedCreate.cf,
+        log: failedCreate.log,
+      }),
+    ).rejects.toThrow(/503/);
+    expect(failedCreate.claimsTable[ID]).toBeUndefined();
+    expect(failedCreate.writes).toEqual([
+      `d1:claim:reserve:${CUSTOM}`,
+      `d1:claim:delete:${CUSTOM}`,
+    ]);
+
+    // 5. Failed customHostnameCreate after CF actually created the record (lost
+    //    reply) -> preserves empty 'attaching' row fail-closed!
+    const lostReply = makeFixture();
+    lostReply.cf.customHostnameCreate = vi.fn(async (_z, hostname) => {
+      lostReply.setCustomHostname({
+        id: "ch_lost_reply",
+        hostname,
+        status: "pending",
+        ssl: { status: "pending_validation" },
+      });
+      throw new Refused("Cloudflare API POST custom_hostnames: HTTP 502");
+    });
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "attach",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          CUSTOM,
+          "--apply",
+        ]),
+        cf: lostReply.cf,
+        log: lostReply.log,
+      }),
+    ).rejects.toThrow(/502/);
+    expect(lostReply.claimsTable[ID]).toEqual({
+      host: CUSTOM,
+      state: "attaching",
+      cf_hostname_id: null,
+    });
+
+    // 6. activate refuses when live CF Custom Hostname id != claimed cf_hostname_id!
+    const mismatchedActivate = makeFixture({
+      claimsTable: {
+        [ID]: { host: CUSTOM, state: "attaching", cf_hostname_id: "ch_owned" },
+      },
+      customHostname: {
+        id: "ch_other",
+        hostname: CUSTOM,
+        status: "active",
+        ssl: { status: "active" },
+      },
+    });
+    await expect(
+      runCustomDomain({
+        args: parseCliArgs([
+          "activate",
+          "--env",
+          "staging",
+          "--install",
+          ID,
+          "--hostname",
+          CUSTOM,
+          "--apply",
+        ]),
+        cf: mismatchedActivate.cf,
+        provisioning: mismatchedActivate.provisioning,
+        lookupTxt: mismatchedActivate.lookupTxt,
+        log: mismatchedActivate.log,
+      }),
+    ).rejects.toThrow(/does not match claimed cf_hostname_id/);
+    expect(mismatchedActivate.writes).toEqual([]);
+  });
+
   it("does not mistake registered SITE_HOSTS in D1 hosts for pending custom APP_HOSTs across attach, status, activate, and unbind (R3 Finding 3)", async () => {
     const siteHost = "docs.finqore.com";
     const activeCh: CustomHostnameRecord = {
@@ -685,7 +1074,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     const f = makeFixture({
       row: { app_host: DEFAULT_HOST },
       hostsTable: { [siteHost]: ID },
-      customHostname: activeCh,
+      customHostname: null,
     });
 
     // 1. status reports hostname: null (ignores siteHost in D1 hosts).
@@ -714,6 +1103,7 @@ describe("custom-domain operator flows (cloud #1090)", () => {
     expect(attachRes.hostname).toBe(CUSTOM);
 
     // 3. activate allows activating CUSTOM alongside siteHost.
+    f.setCustomHostname(activeCh);
     const activateRes = await runCustomDomain({
       args: parseCliArgs([
         "activate",
