@@ -153,6 +153,17 @@ export class FakeCf {
   readonly scripts = new Map<string, FakeScript>();
   readonly namespaces = new Set(["oa-staging", "oa-prod"]);
   readonly assetHashes = new Set<string>();
+  /** Created Workflow instances (`POST /workflows/{name}/instances`). */
+  readonly workflowInstances: {
+    workflow: string;
+    id: string;
+    params: Record<string, unknown>;
+  }[] = [];
+  /** Hook invoked when a Workflow instance is created in tests. */
+  onWorkflowCreate?: (
+    workflow: string,
+    body: { id: string; params: Record<string, unknown> },
+  ) => void | Promise<void>;
   /** Turnstile widgets by sitekey (read-only for create). */
   readonly turnstile = new Map<
     string,
@@ -921,6 +932,31 @@ export class FakeCf {
       if (!this.kv.delete(m[1] as string))
         return fail(404, "namespace not found", 10013);
       return env(null);
+    }
+    m = r.match(/^\/workflows\/([^/]+)\/instances$/);
+    if (m && req.method === "POST") {
+      const workflow = decodeURIComponent(m[1] as string);
+      const b = json() as { id?: unknown; params?: unknown };
+      if (
+        typeof b.id !== "string" ||
+        b.id === "" ||
+        !b.params ||
+        typeof b.params !== "object" ||
+        Array.isArray(b.params)
+      ) {
+        return fail(400, "invalid workflow instance payload");
+      }
+      const entry = {
+        workflow,
+        id: b.id,
+        params: b.params as Record<string, unknown>,
+      };
+      this.workflowInstances.push(entry);
+      await this.onWorkflowCreate?.(workflow, {
+        id: entry.id,
+        params: entry.params,
+      });
+      return env({ id: entry.id, status: "queued" }, 201);
     }
     return fail(404, `fake: no route ${req.method} ${r}`);
   }

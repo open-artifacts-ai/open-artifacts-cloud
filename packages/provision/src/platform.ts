@@ -4,7 +4,13 @@
 import { createHash } from "node:crypto";
 import type { Cf, D1Result } from "./cf.js";
 import { type CfAuditDetail, canonicalJson } from "./jobs.js";
-import { assertOwnResource, type Env, isPlatformPrincipalId } from "./names.js";
+import {
+  assertOwnResource,
+  type Env,
+  isPlatformPrincipalId,
+  type Topology,
+} from "./names.js";
+import { BACKFILL_BYOK_KEY_ACTION } from "./shared.js";
 import type { InstallId } from "./types.js";
 
 export interface InstallRow {
@@ -44,6 +50,8 @@ export interface InstallRow {
   directory_revoke_attempts: number;
   /** When this delete attempt began; a done older than it is stale (0005). */
   directory_revoke_requested_at: number | null;
+  /** Shared vs dedicated workspace topology (0023). */
+  topology?: Topology;
 }
 
 /** pending: the scheduler's revoke tick owns it; the rest are final for delete. */
@@ -336,6 +344,123 @@ FROM installs WHERE rl_ns >= ?8 AND rl_ns < ?10`,
       `SELECT * FROM installs WHERE state IN (${states.map((_, i) => `?${i + 1}`).join(", ")}) ORDER BY id`,
       states,
     );
+  }
+
+  /**
+   * Active (and in-flight upgrading) non-test-hook installs eligible for
+   * BYOK_ENCRYPTION_KEY backfill (open-artifacts#5711), including paused
+   * shared installs while excluding deleting/discarded/suspended-shared rows.
+   */
+  async activeInstallsForByokBackfill(): Promise<InstallRow[]> {
+    return this.read(
+      `SELECT i.*
+FROM installs i
+LEFT JOIN install_lifecycle l ON l.install_id = i.id
+WHERE i.state IN ('active', 'upgrading')
+  AND i.test_hooks = 0
+  AND l.deleted_at IS NULL
+  AND l.discarded_at IS NULL
+  AND (COALESCE(i.topology, 'dedicated') = 'dedicated' OR l.suspended_at IS NULL)
+ORDER BY i.id`,
+      [],
+    );
+  }
+
+  /**
+   * Atomically queues a system `backfill_byok_key` ManageInstall job while
+   * respecting `jobs_one_active`. Returns false if another job is active.
+   */
+  async enqueueByokBackfillJob(o: {
+    jobId: string;
+    installId: InstallId;
+    requestId: string;
+    bodyHash: string;
+    args: string;
+  }): Promise<boolean> {
+    const now = this.now();
+    const r = await this.write(
+      `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+SELECT ?1, 'update', 'manage_install', ?2, 'system', 'system:hosted-backfill', 'hosted-backfill', ?3, ?4, ?5, 'queued', ?6, ?6
+WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE install_id = ?2 AND status IN ('queued', 'running'))
+ON CONFLICT DO NOTHING
+RETURNING id`,
+      [o.jobId, o.installId, o.requestId, o.bodyHash, o.args, now],
+    );
+    return one(r);
+  }
+
+  /**
+   * Settles a queued BYOK backfill job as failed when workflow start fails,
+   * so `jobs_one_active` is never wedged. Returns false if the job already
+   * moved past `queued` (the workflow actually started).
+   */
+  async failQueuedByokBackfillJob(jobId: string): Promise<boolean> {
+    const now = this.now();
+    const r = await this.write(
+      `UPDATE jobs
+SET status = 'failed', error_code = 'cf_error', error_message = 'Workflow start failed', finished_at = ?2, updated_at = ?2
+WHERE id = ?1 AND status = 'queued'
+RETURNING id`,
+      [jobId, now],
+    );
+    return one(r);
+  }
+
+  /** Reads a queued/running/terminal BYOK backfill job's status and error fields. */
+  async readByokBackfillJob(jobId: string): Promise<{
+    status: string;
+    error_code: string | null;
+    error_message: string | null;
+  } | null> {
+    const r = (
+      await this.cf.d1Query(
+        this.db.id,
+        "SELECT status, error_code, error_message FROM jobs WHERE id = ?1",
+        [jobId],
+      )
+    )[0]?.results?.[0];
+    if (!r) return null;
+    return {
+      status: String(r.status ?? ""),
+      error_code:
+        typeof r.error_code === "string" && r.error_code !== ""
+          ? r.error_code
+          : null,
+      error_message:
+        typeof r.error_message === "string" && r.error_message !== ""
+          ? r.error_message
+          : null,
+    };
+  }
+
+  /**
+   * Reads the `vars.done` audit outcome recorded by ManageInstall for a
+   * completed `backfill_byok_key` job.
+   */
+  async readByokBackfillOutcome(
+    installId: InstallId,
+    jobId: string,
+  ): Promise<"already_present" | "would_backfill" | "backfilled" | null> {
+    const r = (
+      await this.cf.d1Query(
+        this.db.id,
+        "SELECT detail FROM hosted_audit WHERE install_id = ?1 AND actor = ?2 AND action = 'vars.done' ORDER BY id DESC LIMIT 1",
+        [installId, `job:${jobId}`],
+      )
+    )[0]?.results?.[0];
+    if (typeof r?.detail !== "string") return null;
+    try {
+      const parsed = JSON.parse(r.detail) as Record<string, unknown>;
+      if (parsed.action !== BACKFILL_BYOK_KEY_ACTION) return null;
+      if (
+        parsed.status === "already_present" ||
+        parsed.status === "would_backfill" ||
+        parsed.status === "backfilled"
+      ) {
+        return parsed.status;
+      }
+    } catch {}
+    return null;
   }
 
   /**

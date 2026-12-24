@@ -192,7 +192,7 @@ export type ManageJob = {
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   customDomain?: { customHost: string | null; attachOnly?: boolean };
-  backfillByokKey?: true;
+  backfillByokKey?: { dryRun: boolean };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -1058,6 +1058,7 @@ async function operate(
         break;
       }
       if (job.backfillByokKey) {
+        const { dryRun } = job.backfillByokKey;
         await jobStep(
           ctx,
           step,
@@ -1065,13 +1066,19 @@ async function operate(
           "backfill_byok_key",
           LEASED_STEP,
           async () => {
-            const res = await backfillSharedByokKey(ctx, job.installId);
+            const res = await backfillSharedByokKey(ctx, job.installId, {
+              dryRun,
+            });
             await transient(
               auditStatement(
                 ctx,
                 job.installId,
                 "vars.done",
-                { action: BACKFILL_BYOK_KEY_ACTION, status: res.status },
+                {
+                  action: BACKFILL_BYOK_KEY_ACTION,
+                  status: res.status,
+                  ...(dryRun ? { dryRun: true } : {}),
+                },
                 jobId,
               ).run(),
             );
@@ -1600,17 +1607,25 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     )
       throw refused("Invalid custom domain principal");
   } else if (backfillByokKey) {
+    const isSystemBackfill =
+      job.actor_kind === "system" &&
+      job.token_id === null &&
+      job.actor_key.startsWith("system:");
+    const hasValidReason =
+      typeof args.reason === "string" && args.reason.trim().length >= 8;
     if (
       st.state !== "active" ||
       st.active_job_id !== jobId ||
       row?.state !== "active" ||
       row.topology !== "shared" ||
       row.test_hooks !== 0 ||
-      typeof args.reason !== "string" ||
-      args.reason.trim().length < 8
+      (args.dryRun !== undefined && typeof args.dryRun !== "boolean") ||
+      (!isSystemBackfill && !hasValidReason) ||
+      (args.reason !== undefined && !hasValidReason)
     )
       throw refused("Invalid BYOK key backfill");
     if (
+      !isSystemBackfill &&
       job.actor_kind !== "admin" &&
       !(
         job.actor_kind === "token" &&
@@ -1939,7 +1954,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         break;
       }
       if (backfillByokKey) {
-        out.backfillByokKey = true;
+        out.backfillByokKey = { dryRun: args.dryRun === true };
         break;
       }
       // #2520: an instance's login change is the platform's own job, with

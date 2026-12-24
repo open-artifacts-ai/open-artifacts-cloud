@@ -1,9 +1,10 @@
 # One operator-run backfill on one env's hosted installs: the email opt-out key
-# (open-artifacts#2820) on every active install that lacks it. The browser push
-# pair's backfill is gone (#3024 step 7): the server derives it from
-# SESSION_SECRET, so no install needs one. By hand only (workflow_dispatch on main),
-# in the env's deploy Environment, through `oa:hosted backfill-*` (the same
-# token, audit rows and prod guard as hosted-publish).
+# (open-artifacts#2820) or the workspace BYOK encryption key (open-artifacts#5711)
+# on every active install that lacks it. The browser push pair's backfill is gone
+# (#3024 step 7): the server derives it from SESSION_SECRET, so no install needs
+# one. By hand only (workflow_dispatch on main), in the env's deploy Environment,
+# through `oa:hosted backfill-*` (the same token, audit rows and prod guard as
+# hosted-publish).
 #
 # dry_run defaults to true: it reads the installs' secret names and prints
 # counts per outcome, writes no secret and takes no lease. A real run on prod
@@ -22,7 +23,7 @@ on:
         description: "Which backfill"
         required: true
         type: choice
-        options: [optout-key]
+        options: [optout-key, byok-key]
       env:
         description: "Which env"
         required: true
@@ -107,8 +108,8 @@ jobs:
           [ "$DRY_RUN" = true ] && flags+=(--dry-run)
           case "$DEPLOY_ENV" in staging | prod) ;; *) echo "unknown env"; exit 1 ;; esac
           case "$OP" in
-
             optout-key) pnpm -s --filter @oa/hosted start backfill-optout-key --env "$DEPLOY_ENV" "${flags[@]}" ;;
+            byok-key) pnpm -s --filter @oa/hosted start backfill-byok-key --env "$DEPLOY_ENV" "${flags[@]}" ;;
             *) echo "unknown op"; exit 1 ;;
           esac
       - name: Remove the token file

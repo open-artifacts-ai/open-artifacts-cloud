@@ -44,6 +44,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
+  type ByokBackfillOutcome,
+  type ByokBackfillResult,
   type Cf,
   cfClient,
   cleanPartialRelease,
@@ -90,7 +92,10 @@ export const RETIRED_COMMANDS = [
  * The browser push pair's backfill is gone (#3024 step 7): the key derives from
  * SESSION_SECRET on the server, so no install needs one.
  */
-export const BACKFILL_COMMANDS = ["backfill-optout-key"] as const;
+export const BACKFILL_COMMANDS = [
+  "backfill-optout-key",
+  "backfill-byok-key",
+] as const;
 
 export const COMMANDS = [
   "status",
@@ -109,6 +114,7 @@ Commands:
   publish-floor   --floor <path to floor-<env>-<seq>.sig.json>
   clean-partial   --tag v<version>  (hosted-publish.yml only: deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
+  backfill-byok-key    [--dry-run] [--detail]  (BYOK_ENCRYPTION_KEY on every active non-test-hook install that lacks it; shared via ManageInstall, dedicated via secretPut; never rotates it)
                        --dry-run reads only and counts what it would write; --detail lists installs (never in CI: logs are public)
 
 Install writes (create, upgrade, rollback, update-vars, delete, release-lease,
@@ -738,6 +744,34 @@ export function summarize(results: RotationResult[], dryRun: boolean) {
   };
 }
 
+/** Counts per BYOK backfill outcome: no install id, slug, raw error text, or key. */
+export function summarizeByokBackfill(
+  results: ByokBackfillResult[],
+  dryRun: boolean,
+) {
+  const counts: Record<ByokBackfillOutcome, number> = {
+    already_present: 0,
+    would_backfill: 0,
+    backfilled: 0,
+    busy: 0,
+    refused_active_credentials: 0,
+    failed: 0,
+  };
+  for (const r of results) counts[r.outcome]++;
+  return {
+    dry_run: dryRun,
+    scanned: results.length,
+    already_present: counts.already_present,
+    would_backfill: counts.would_backfill,
+    backfilled: counts.backfilled,
+    busy: counts.busy,
+    refused_active_credentials: counts.refused_active_credentials,
+    failed: counts.failed,
+    failed_total:
+      counts.busy + counts.refused_active_credentials + counts.failed,
+  };
+}
+
 async function run(
   cmd: Command,
   f: Flags,
@@ -771,6 +805,25 @@ async function run(
               detail: results.map((r) => ({
                 id: r.id,
                 outcome: outcomeOf(r),
+                ...(r.reason ? { reason: r.reason } : {}),
+              })),
+            }
+          : sum,
+      };
+    }
+    case "backfill-byok-key": {
+      const dryRun = f.dryRun === true;
+      const results = await prov.backfillByokKey(env, { dryRun });
+      const sum = summarizeByokBackfill(results, dryRun);
+      return {
+        ok: sum.failed_total === 0,
+        data: f.detail
+          ? {
+              ...sum,
+              detail: results.map((r) => ({
+                id: r.id,
+                topology: r.topology,
+                outcome: r.outcome,
                 ...(r.reason ? { reason: r.reason } : {}),
               })),
             }

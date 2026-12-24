@@ -2616,3 +2616,324 @@ describe("signed staging fixture hops", () => {
     },
   );
 });
+
+describe("backfillByokKey (open-artifacts#5711)", () => {
+  const K = "BYOK_ENCRYPTION_KEY";
+  const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+  const keyOf = (s: S, id: string) => s.scriptOf(id)?.secrets.get(K);
+
+  let nextRlNs = 1_100_000;
+  function seedShared(
+    s: S,
+    id: string,
+    slug: string,
+    o: { servingMode?: "serving" | "paused"; testHooks?: number } = {},
+  ) {
+    const now = NOW;
+    const rlNs = nextRlNs;
+    nextRlNs += 8;
+    s.db()
+      .prepare(
+        `INSERT INTO installs (id, slug, app_host, content_host, owner_email, inputs_hash, test_hooks, state, topology, rl_ns, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 'h', ?, 'active', 'shared', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        slug,
+        `${slug}.open-artifacts-staging.app`,
+        `${slug}.open-artifacts-staging.page`,
+        "owner@example.com",
+        o.testHooks ?? 0,
+        rlNs,
+        now,
+        now,
+      );
+    s.db()
+      .prepare(
+        `INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at)
+VALUES (?, 'admin', ?, ?, ?)`,
+      )
+      .run(id, o.servingMode ?? "serving", now, now);
+  }
+
+  it("handles dedicated installs (already_present, would_backfill, backfilled, refused_active_credentials) and skips test_hooks fixtures", async () => {
+    const s = setup();
+    const missing = keep(await s.p.create(input("ded-missing")));
+    const present = keep(await s.p.create(input("ded-present")));
+    const activeCreds = keep(await s.p.create(input("ded-active-creds")));
+    const fixture = keep(
+      await s.p.create(
+        input("rl-a", { testHooks: true, bundle: "redline", vars: HOOK_VARS }),
+      ),
+    );
+    s.scriptOf(missing.id)?.secrets.delete(K);
+    s.scriptOf(activeCreds.id)?.secrets.delete(K);
+    s.scriptOf(fixture.id)?.secrets.delete(K);
+    s.installDb(activeCreds.id).exec(
+      `INSERT INTO ai_byok_credentials
+        (scope_owner, provider, endpoint, model, key_ciphertext, key_version, key_last4, fallback_to_oa_credits, revision, tombstone, created_at, updated_at)
+        VALUES ('org', 'openai', 'https://api.openai.com/v1', 'gpt-4o', '1.sealed', '1', '1234', 0, 1, 0, 1, 1);`,
+    );
+
+    const keptKey = keyOf(s, present.id);
+    const writesBefore = s.fake.writes().length;
+
+    // Dry-run writes nothing, takes no lease, skips fixture.
+    const dry = keep(await s.p.backfillByokKey("staging", { dryRun: true }));
+    const dryById = Object.fromEntries(dry.map((r) => [r.id, r]));
+    expect(dryById[missing.id]).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "would_backfill",
+    });
+    expect(dryById[present.id]).toEqual({
+      id: present.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(dryById[activeCreds.id]).toEqual({
+      id: activeCreds.id,
+      topology: "dedicated",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(dryById[fixture.id]).toBeUndefined();
+    expect(s.fake.writes().length).toBe(writesBefore);
+    expect(keyOf(s, missing.id)).toBeUndefined();
+    expect(keyOf(s, fixture.id)).toBeUndefined();
+
+    // Apply writes only missing, keeps present untouched, refuses activeCreds, skips fixture.
+    const applied = keep(await s.p.backfillByokKey("staging"));
+    const appById = Object.fromEntries(applied.map((r) => [r.id, r]));
+    expect(appById[missing.id]).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "backfilled",
+    });
+    expect(appById[present.id]).toEqual({
+      id: present.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(appById[activeCreds.id]).toEqual({
+      id: activeCreds.id,
+      topology: "dedicated",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(appById[fixture.id]).toBeUndefined();
+    const minted = keyOf(s, missing.id) as string;
+    expect(minted).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(Buffer.from(minted, "base64url").length).toBe(48);
+    expect(keyOf(s, present.id)).toBe(keptKey);
+    expect(keyOf(s, activeCreds.id)).toBeUndefined();
+    expect(keyOf(s, fixture.id)).toBeUndefined();
+    expect(s.audit(missing.id)).toContain("byok_key.backfill");
+    expect(s.row(missing.id).lease).toBeNull();
+    expect(
+      JSON.stringify([
+        applied,
+        s.db().prepare("SELECT * FROM hosted_audit").all(),
+      ]),
+    ).not.toContain(minted);
+
+    // Rerun is idempotent and never rotates.
+    const rerun = keep(await s.p.backfillByokKey("staging"));
+    expect(rerun.find((r) => r.id === missing.id)).toEqual({
+      id: missing.id,
+      topology: "dedicated",
+      outcome: "already_present",
+    });
+    expect(keyOf(s, missing.id)).toBe(minted);
+  });
+
+  it("handles shared installs via ManageInstall (dry-run, apply, busy conflict, workflow start rollback, refused_active_credentials)", async () => {
+    const s = setup();
+    const shMissing = "isharedaaaa1";
+    const shPresent = "isharedbbbb2";
+    const shPaused = "isharedcccc3";
+    const shBusy = "ishareddddd4";
+    const shActiveCreds = "isharedeeee5";
+    const shStartFail = "isharedffff6";
+    const shFixture = "isharedgggg7";
+    seedShared(s, shMissing, "sh-missing");
+    seedShared(s, shPresent, "sh-present");
+    seedShared(s, shPaused, "sh-paused", { servingMode: "paused" });
+    seedShared(s, shBusy, "sh-busy");
+    seedShared(s, shActiveCreds, "sh-active-creds");
+    seedShared(s, shStartFail, "sh-start-fail");
+    seedShared(s, shFixture, "sh-fixture", { testHooks: 1 });
+
+    // Pre-existing active job on shBusy (jobs_one_active conflict).
+    const existingJobId = "01JEEXISTING00000000000001";
+    s.db()
+      .prepare(
+        `INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at)
+VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-existing', 'h', '{}', 'running', ?, ?)`,
+      )
+      .run(existingJobId, shBusy, NOW, NOW);
+
+    const keyPresent = new Set<string>([shPresent]);
+    let failStartOnce = true;
+
+    s.fake.onWorkflowCreate = (workflow, body) => {
+      expect(workflow).toBe("oa-s-manage-install");
+      expect(body.id).toMatch(ULID_RE);
+      expect(body.params).toEqual({ jobId: body.id });
+      const row = s
+        .db()
+        .prepare(
+          "SELECT install_id, actor_kind, actor_key, args FROM jobs WHERE id = ?",
+        )
+        .get(body.id) as {
+        install_id: string;
+        actor_kind: string;
+        actor_key: string;
+        args: string;
+      };
+      expect(row.actor_kind).toBe("system");
+      expect(row.actor_key).toBe("system:hosted-backfill");
+      const args = JSON.parse(row.args) as { action: string; dryRun?: boolean };
+      expect(args.action).toBe("backfill_byok_key");
+
+      if (row.install_id === shActiveCreds) {
+        s.db()
+          .prepare(
+            "UPDATE jobs SET status='failed', error_code='invalid_state', error_message='The install is not in a state that allows this job. Reason: byok_key_missing_with_active_credentials', updated_at=? WHERE id=?",
+          )
+          .run(NOW, body.id);
+        return;
+      }
+
+      const status = keyPresent.has(row.install_id)
+        ? "already_present"
+        : args.dryRun
+          ? "would_backfill"
+          : "backfilled";
+      if (status === "backfilled") keyPresent.add(row.install_id);
+      s.db()
+        .prepare(
+          "INSERT INTO hosted_audit (at, actor, install_id, action, detail) VALUES (?, ?, ?, 'vars.done', ?)",
+        )
+        .run(
+          NOW,
+          `job:${body.id}`,
+          row.install_id,
+          JSON.stringify({
+            action: "backfill_byok_key",
+            status,
+            ...(args.dryRun ? { dryRun: true } : {}),
+          }),
+        );
+      s.db()
+        .prepare(
+          "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
+        )
+        .run(NOW, NOW, body.id);
+    };
+
+    // Inject a one-shot 500 on workflow start for shStartFail.
+    s.fake.inject(
+      (method, path) => {
+        if (
+          method !== "POST" ||
+          !/\/workflows\/oa-s-manage-install\/instances$/.test(path)
+        )
+          return false;
+        const queuedForFail = s
+          .db()
+          .prepare(
+            "SELECT 1 FROM jobs WHERE install_id = ? AND status = 'queued'",
+          )
+          .get(shStartFail);
+        if (queuedForFail && failStartOnce) {
+          failStartOnce = false;
+          return true;
+        }
+        return false;
+      },
+      { status: 500, message: "sentinel-cf-workflow-500-error", times: 1 },
+    );
+
+    const dry = keep(
+      await s.p.backfillByokKey("staging", {
+        dryRun: true,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const dryById = Object.fromEntries(dry.map((r) => [r.id, r]));
+    expect(dryById[shMissing]).toEqual({
+      id: shMissing,
+      topology: "shared",
+      outcome: "would_backfill",
+    });
+    expect(dryById[shPresent]).toEqual({
+      id: shPresent,
+      topology: "shared",
+      outcome: "already_present",
+    });
+    expect(dryById[shPaused]).toEqual({
+      id: shPaused,
+      topology: "shared",
+      outcome: "would_backfill",
+    });
+    expect(dryById[shBusy]).toEqual({
+      id: shBusy,
+      topology: "shared",
+      outcome: "busy",
+      reason: "job_in_progress",
+    });
+    expect(dryById[shActiveCreds]).toEqual({
+      id: shActiveCreds,
+      topology: "shared",
+      outcome: "refused_active_credentials",
+      reason: "byok_key_missing_with_active_credentials",
+    });
+    expect(dryById[shStartFail]).toEqual({
+      id: shStartFail,
+      topology: "shared",
+      outcome: "failed",
+      reason: "workflow_start_failed",
+    });
+    expect(dryById[shFixture]).toBeUndefined();
+    expect(JSON.stringify(dry)).not.toContain("sentinel-cf-workflow-500-error");
+
+    // Verify shBusy's pre-existing running job was untouched.
+    expect(
+      s.db().prepare("SELECT status FROM jobs WHERE id = ?").get(existingJobId),
+    ).toEqual({ status: "running" });
+    // Verify shStartFail's queued job was cleanly rolled back to 'failed' (NOT wedging jobs_one_active!).
+    expect(
+      s
+        .db()
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE install_id = ? AND status IN ('queued', 'running')",
+        )
+        .get(shStartFail),
+    ).toEqual({ n: 0 });
+
+    // Apply run now succeeds on shStartFail (proving jobs_one_active wasn't wedged), shMissing, and shPaused.
+    const applied = keep(
+      await s.p.backfillByokKey("staging", {
+        dryRun: false,
+        pollMs: 1,
+        timeoutMs: 5,
+      }),
+    );
+    const appById = Object.fromEntries(applied.map((r) => [r.id, r]));
+    expect(appById[shMissing]?.outcome).toBe("backfilled");
+    expect(appById[shPaused]?.outcome).toBe("backfilled");
+    expect(appById[shStartFail]?.outcome).toBe("backfilled");
+    expect(appById[shPresent]?.outcome).toBe("already_present");
+    expect(appById[shBusy]?.outcome).toBe("busy");
+    expect(appById[shActiveCreds]?.outcome).toBe("refused_active_credentials");
+  });
+
+  it("refuses another env", async () => {
+    const s = setup();
+    expect(await fails(s.p.backfillByokKey("prod" as Env))).toBeInstanceOf(
+      ProvisionRefused,
+    );
+  });
+});

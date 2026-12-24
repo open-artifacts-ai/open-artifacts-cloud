@@ -192,6 +192,11 @@ export interface Cf {
   r2InstallKeys(bucket: string): Promise<string[]>;
   /** Deletes one object from an install's own bucket; any other bucket is refused. */
   r2InstallDeleteObject(bucket: string, key: string): Promise<void>;
+  /** Starts one Cloudflare Workflow instance (`POST /accounts/{id}/workflows/{name}/instances`). */
+  workflowCreateInstance(
+    workflowName: string,
+    body: { id: string; params: Record<string, unknown> },
+  ): Promise<{ id: string }>;
 }
 
 /** The only buckets the R2 object calls touch: the releases bucket of an env. */
@@ -976,6 +981,16 @@ export function cfClient(o: {
         {},
         [404],
       );
+    },
+    async workflowCreateInstance(workflowName, body) {
+      const r = await result<{ id?: unknown }>(
+        "POST",
+        `${acct}/workflows/${seg(workflowName)}/instances`,
+        { json: body, once: true },
+      );
+      return {
+        id: typeof r?.id === "string" && r.id.length > 0 ? r.id : body.id,
+      };
     },
   };
 }

@@ -152,6 +152,7 @@ async function setup() {
     });
     await runManage(w.ctx, event(id), stepRunner(w.clock).step);
     expect(w.job(id)?.status).toBe("done");
+    return id;
   };
   const stageLogin = (installId: string, domains: string, join = "invite") => {
     const jobId = seedJob(w, {
@@ -1147,6 +1148,175 @@ describe("shared installs", () => {
     expect(hostsDelete).not.toHaveBeenCalled();
     expect(brokerPut).not.toHaveBeenCalled();
     expect(dirPut).not.toHaveBeenCalled();
+  });
+
+  it("backfillSharedByokKey dryRun and ManageInstall system actor support dry-run and apply without OAuth grant or KV writes", async () => {
+    const { w, env, active, control, manage } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+    const managedVars = async (installId: string) =>
+      (await workspace(env, installId, "manage")).data.tenant.vars;
+
+    const id = await active("shared-sys-byok");
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    const legacySealed = await seal(env, {
+      ...existing,
+      tenant: { installId: id, vars: legacyVars },
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(legacySealed, id);
+    // Pause workspace to confirm both dryRun and apply leave paused workspaces paused.
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='paused', suspended_at=NULL, deleted_at=NULL WHERE install_id=?",
+      )
+      .run(id);
+    const appHost = existing.tenant.vars.APP_HOST as string;
+    const contentHost = existing.tenant.vars.CONTENT_HOST as string;
+    const pausedHostsVal = hostsValue(id, "paused", "shared");
+    await env.HOSTS.put(appHost, pausedHostsVal);
+    await env.HOSTS.put(contentHost, pausedHostsVal);
+
+    const beforeRowVersion = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+
+    const hostsPut = vi.spyOn(env.HOSTS, "put");
+    const hostsDelete = vi.spyOn(env.HOSTS, "delete");
+    const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
+    const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
+
+    // 1. Direct dryRun returns would_backfill with zero D1/KV writes and no key minted.
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    expect(await backfillSharedByokKey(w.ctx, id, { dryRun: true })).toEqual({
+      status: "would_backfill",
+    });
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(legacySealed);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(beforeRowVersion);
+    expect((await managedVars(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+
+    // 2. Direct dryRun still refuses fail-closed when active credentials exist.
+    control.hasActiveByokCredentials.mockResolvedValueOnce(true);
+    await expect(
+      backfillSharedByokKey(w.ctx, id, { dryRun: true }),
+    ).rejects.toMatchObject({
+      detail: "byok_key_missing_with_active_credentials",
+    });
+
+    // 3. ManageInstall with actor_kind='system' and dryRun:true (no reason, no OAuth grant).
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    const dryJobId = await manage(
+      id,
+      "update",
+      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: true },
+      "system",
+    );
+    expect(w.job(dryJobId)?.status).toBe("done");
+    const dryAudit = w.get<{ detail: string }>(
+      "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
+      id,
+      `job:${dryJobId}`,
+    );
+    expect(JSON.parse(dryAudit?.detail ?? "{}")).toEqual({
+      action: BACKFILL_BYOK_KEY_ACTION,
+      dryRun: true,
+      status: "would_backfill",
+    });
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(legacySealed);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(beforeRowVersion);
+
+    // 4. ManageInstall with actor_kind='system' and dryRun:false mints key and stays paused.
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    const applyJobId = await manage(
+      id,
+      "update",
+      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: false },
+      "system",
+    );
+    expect(w.job(applyJobId)?.status).toBe("done");
+    const applyAudit = w.get<{ detail: string }>(
+      "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
+      id,
+      `job:${applyJobId}`,
+    );
+    expect(JSON.parse(applyAudit?.detail ?? "{}")).toEqual({
+      action: BACKFILL_BYOK_KEY_ACTION,
+      status: "backfilled",
+    });
+    const mintedKey = (await managedVars(id)).BYOK_ENCRYPTION_KEY;
+    expect(mintedKey).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe((beforeRowVersion ?? 0) + 1);
+    expect(w.status(id)?.serving_mode).toBe("paused");
+    expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
+
+    // 5. Repeat system dryRun returns already_present without calling hasActiveByokCredentials.
+    control.hasActiveByokCredentials.mockClear();
+    const repeatDryJobId = await manage(
+      id,
+      "update",
+      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: true },
+      "system",
+    );
+    expect(w.job(repeatDryJobId)?.status).toBe("done");
+    expect(control.hasActiveByokCredentials).not.toHaveBeenCalled();
+    const repeatAudit = w.get<{ detail: string }>(
+      "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
+      id,
+      `job:${repeatDryJobId}`,
+    );
+    expect(JSON.parse(repeatAudit?.detail ?? "{}")).toEqual({
+      action: BACKFILL_BYOK_KEY_ACTION,
+      dryRun: true,
+      status: "already_present",
+    });
+    expect((await managedVars(id)).BYOK_ENCRYPTION_KEY).toBe(mintedKey);
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
+
+    // 6. Non-system unauthorized principal ('user') cannot forge backfill_byok_key.
+    const forgedId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: BACKFILL_BYOK_KEY_ACTION,
+        reason: "forged user backfill attempt",
+      },
+      actor: "user",
+    });
+    await expect(
+      runManage(w.ctx, event(forgedId), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(forgedId)?.status).toBe("failed");
+    expect(w.job(forgedId)?.error_code).toBe("invalid_state");
   });
 });
 
