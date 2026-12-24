@@ -10,6 +10,7 @@ import {
 import {
   BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
+  HOSTED_BACKFILL_ACTOR_KEY,
 } from "@oa/provision/shared";
 import { describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
@@ -1150,8 +1151,8 @@ describe("shared installs", () => {
     expect(dirPut).not.toHaveBeenCalled();
   });
 
-  it("backfillSharedByokKey dryRun and ManageInstall system actor support dry-run and apply without OAuth grant or KV writes", async () => {
-    const { w, env, active, control, manage } = await setup();
+  it("ManageInstall backfill_byok_key restricts system principal strictly to system:hosted-backfill with null token_id and rejects dryRun", async () => {
+    const { w, env, active, control } = await setup();
     const { seal } = await import("../../src/tenant-config.js");
     const managedVars = async (installId: string) =>
       (await workspace(env, installId, "manage")).data.tenant.vars;
@@ -1166,7 +1167,7 @@ describe("shared installs", () => {
     w.db
       .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
       .run(legacySealed, id);
-    // Pause workspace to confirm both dryRun and apply leave paused workspaces paused.
+    // Pause workspace to confirm apply leaves paused workspaces paused.
     w.db
       .prepare(
         "UPDATE install_lifecycle SET serving_mode='paused', suspended_at=NULL, deleted_at=NULL WHERE install_id=?",
@@ -1188,73 +1189,67 @@ describe("shared installs", () => {
     const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
     const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
 
-    // 1. Direct dryRun returns would_backfill with zero D1/KV writes and no key minted.
-    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
-    expect(await backfillSharedByokKey(w.ctx, id, { dryRun: true })).toEqual({
-      status: "would_backfill",
+    // 1. Negative: unrelated system actor ('system:x' and 'system:other') is REFUSED even with a valid reason.
+    for (const badActorKey of ["system:x", "system:other"]) {
+      const badSysId = seedJob(w, {
+        kind: "update",
+        installId: id,
+        args: {
+          action: BACKFILL_BYOK_KEY_ACTION,
+          reason: "unrelated system actor attempt",
+        },
+        actor: "system",
+        actorKey: badActorKey,
+      });
+      await expect(
+        runManage(w.ctx, event(badSysId), stepRunner(w.clock).step),
+      ).rejects.toThrow();
+      expect(w.job(badSysId)?.status).toBe("failed");
+      expect(w.job(badSysId)?.error_code).toBe("invalid_state");
+    }
+
+    // 2. Negative: system:hosted-backfill with non-null token_id is REFUSED.
+    const badTokenSysId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: { action: BACKFILL_BYOK_KEY_ACTION },
+      actor: "system",
+      actorKey: HOSTED_BACKFILL_ACTOR_KEY,
     });
-    expect(
-      w.get<{ sealed: string }>(
-        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
-        id,
-      )?.sealed,
-    ).toBe(legacySealed);
-    expect(
-      w.get<{ row_version: number }>(
-        "SELECT row_version FROM installs WHERE id=?",
-        id,
-      )?.row_version,
-    ).toBe(beforeRowVersion);
+    w.db
+      .prepare("UPDATE jobs SET token_id=? WHERE id=?")
+      .run(seedToken(w, { kind: "oauth" }), badTokenSysId);
+    await expect(
+      runManage(w.ctx, event(badTokenSysId), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(badTokenSysId)?.status).toBe("failed");
+    expect(w.job(badTokenSysId)?.error_code).toBe("invalid_state");
+
+    // 3. Negative: dryRun is refused by ManageInstall (dry-run is strictly read-only in @oa/provision).
+    const dryRejectedId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: { action: BACKFILL_BYOK_KEY_ACTION, dryRun: true },
+      actor: "system",
+      actorKey: HOSTED_BACKFILL_ACTOR_KEY,
+    });
+    await expect(
+      runManage(w.ctx, event(dryRejectedId), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(dryRejectedId)?.status).toBe("failed");
+    expect(w.job(dryRejectedId)?.error_code).toBe("invalid_state");
     expect((await managedVars(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
 
-    // 2. Direct dryRun still refuses fail-closed when active credentials exist.
-    control.hasActiveByokCredentials.mockResolvedValueOnce(true);
-    await expect(
-      backfillSharedByokKey(w.ctx, id, { dryRun: true }),
-    ).rejects.toMatchObject({
-      detail: "byok_key_missing_with_active_credentials",
-    });
-
-    // 3. ManageInstall with actor_kind='system' and dryRun:true (no reason, no OAuth grant).
+    // 4. Positive: exact actor_kind='system', actor_key='system:hosted-backfill', token_id=null mints key and stays paused.
     control.hasActiveByokCredentials.mockResolvedValueOnce(false);
-    const dryJobId = await manage(
-      id,
-      "update",
-      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: true },
-      "system",
-    );
-    expect(w.job(dryJobId)?.status).toBe("done");
-    const dryAudit = w.get<{ detail: string }>(
-      "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
-      id,
-      `job:${dryJobId}`,
-    );
-    expect(JSON.parse(dryAudit?.detail ?? "{}")).toEqual({
-      action: BACKFILL_BYOK_KEY_ACTION,
-      dryRun: true,
-      status: "would_backfill",
+    const applyJobId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: { action: BACKFILL_BYOK_KEY_ACTION },
+      actor: "system",
+      actorKey: HOSTED_BACKFILL_ACTOR_KEY,
     });
-    expect(
-      w.get<{ sealed: string }>(
-        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
-        id,
-      )?.sealed,
-    ).toBe(legacySealed);
-    expect(
-      w.get<{ row_version: number }>(
-        "SELECT row_version FROM installs WHERE id=?",
-        id,
-      )?.row_version,
-    ).toBe(beforeRowVersion);
-
-    // 4. ManageInstall with actor_kind='system' and dryRun:false mints key and stays paused.
-    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
-    const applyJobId = await manage(
-      id,
-      "update",
-      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: false },
-      "system",
-    );
+    await runManage(w.ctx, event(applyJobId), stepRunner(w.clock).step);
     expect(w.job(applyJobId)?.status).toBe("done");
     const applyAudit = w.get<{ detail: string }>(
       "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
@@ -1276,24 +1271,25 @@ describe("shared installs", () => {
     expect(w.status(id)?.serving_mode).toBe("paused");
     expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
 
-    // 5. Repeat system dryRun returns already_present without calling hasActiveByokCredentials.
+    // 5. Repeat system apply returns already_present without calling hasActiveByokCredentials or mutating key/KV.
     control.hasActiveByokCredentials.mockClear();
-    const repeatDryJobId = await manage(
-      id,
-      "update",
-      { action: BACKFILL_BYOK_KEY_ACTION, dryRun: true },
-      "system",
-    );
-    expect(w.job(repeatDryJobId)?.status).toBe("done");
+    const repeatJobId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: { action: BACKFILL_BYOK_KEY_ACTION },
+      actor: "system",
+      actorKey: HOSTED_BACKFILL_ACTOR_KEY,
+    });
+    await runManage(w.ctx, event(repeatJobId), stepRunner(w.clock).step);
+    expect(w.job(repeatJobId)?.status).toBe("done");
     expect(control.hasActiveByokCredentials).not.toHaveBeenCalled();
     const repeatAudit = w.get<{ detail: string }>(
       "SELECT detail FROM hosted_audit WHERE install_id=? AND actor=? AND action='vars.done'",
       id,
-      `job:${repeatDryJobId}`,
+      `job:${repeatJobId}`,
     );
     expect(JSON.parse(repeatAudit?.detail ?? "{}")).toEqual({
       action: BACKFILL_BYOK_KEY_ACTION,
-      dryRun: true,
       status: "already_present",
     });
     expect((await managedVars(id)).BYOK_ENCRYPTION_KEY).toBe(mintedKey);

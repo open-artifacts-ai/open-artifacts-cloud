@@ -1770,18 +1770,14 @@ async function assertNoActiveSharedByokCredentials(
  *   without mutating sealed config, D1, or KV (keeping the existing key stable).
  * - If `BYOK_ENCRYPTION_KEY` is absent, refuses partial rotation vars, proves no
  *   active `ai_byok_credentials` rows exist in `WorkspaceDbDO` (missing table, empty,
- *   and tombstone-only rows are valid legacy states), and verifies host ownership.
- * - With `opts.dryRun === true`, returns `{ status: "would_backfill" }` with zero
- *   D1, KV, or registry writes and without minting a key.
- * - Otherwise mints a fresh 48-byte key and updates `shared_workspaces.sealed` +
- *   `installs.row_version` atomically without altering login/OAuth/tier/custom-domain
- *   settings or rewriting HOSTS/registries.
+ *   and tombstone-only rows are valid legacy states), mints a fresh 48-byte key, and
+ *   updates `shared_workspaces.sealed` + `installs.row_version` atomically without
+ *   altering login/OAuth/tier/custom-domain settings or rewriting HOSTS/registries.
  */
 export async function backfillSharedByokKey(
   ctx: OpsCtx,
   id: string,
-  opts?: { dryRun?: boolean },
-): Promise<{ status: "already_present" | "would_backfill" | "backfilled" }> {
+): Promise<{ status: "already_present" | "backfilled" }> {
   const b = bindings(ctx);
   const { data, row } = await workspace(ctx.env, id, "manage");
   if (row.state !== "active" || row.topology !== "shared")
@@ -1800,10 +1796,6 @@ export async function backfillSharedByokKey(
     throw new StepRefusal("invalid_state", "byok_rotation_without_key");
   }
   await assertNoActiveSharedByokCredentials(b.SHARED_CONTROL, id);
-  await ownedHosts(ctx, data.tenant);
-  if (opts?.dryRun === true) {
-    return { status: "would_backfill" };
-  }
   const next: SealedWorkspace = {
     tenant: {
       installId: id,
@@ -1812,6 +1804,7 @@ export async function backfillSharedByokKey(
     broker: data.broker,
     settings: data.settings,
   };
+  await ownedHosts(ctx, next.tenant);
   const sealed = await seal(ctx.env, next);
   const now = ctx.io.now();
   const db = ctx.env.PLATFORM_DB;

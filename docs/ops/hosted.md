@@ -974,11 +974,11 @@ The browser push key pair's backfill is gone (#3024 step 7). Since #3024 the ser
 Run by hand: the `hosted-backfill` workflow (Actions > hosted-backfill > Run workflow, on main). Inputs: `op` (`optout-key` or `byok-key`), `env`, `dry_run` (default true), `confirm`. Steps, staging then prod:
 
 1. `op` X, `env` staging, `dry_run` true. Read the counts.
-2. Same with `dry_run` false. Rerun the dry run: `would_write` / `would_backfill` is 0.
+2. Same with `dry_run` false. Rerun the dry run: `would_write` / `would_backfill` and `pending_check` are 0.
 3. Prod, `dry_run` true, read the counts.
 4. Prod with `dry_run` false and `confirm` = `write prod`, on the user's go.
 
-The job runs in the env's deploy Environment through `pnpm -s --filter @oa/hosted start backfill-optout-key|backfill-byok-key --env <env> [--dry-run]` (same token and audit rows as the other CLI commands; each real write also adds `optout_key.backfill` or `byok_key.backfill` / `ManageInstall` `vars.done` for its install). The run log is public, so it prints aggregate counts only — for `optout-key`: `installs`, `would_write`, `written`, `present`, `not_active`, `half_pair`, `failed`, `failed_total`; for `byok-key`: `dry_run`, `scanned`, `already_present`, `would_backfill`, `backfilled`, `busy`, `refused_active_credentials`, `failed`, `failed_total` (the exit code is 1 when `failed_total` is not 0). A dry run writes no secret or sealed config and takes no dedicated lease. To see which installs, run the command on a laptop with `--detail` (refused in CI).
+The job runs in the env's deploy Environment through `pnpm -s --filter @oa/hosted start backfill-optout-key|backfill-byok-key --env <env> [--dry-run]` (same token and audit rows as the other CLI commands; each real write also adds `optout_key.backfill` or `vars.done` with `{ action: "backfill_byok_key" }` for its install). The run log is public, so it prints aggregate counts only — for `optout-key`: `installs`, `would_write`, `written`, `present`, `not_active`, `half_pair`, `failed`, `failed_total`; for `byok-key`: `dry_run`, `scanned`, `already_present`, `would_backfill`, `pending_check`, `backfilled`, `busy`, `refused_active_credentials`, `failed`, `failed_total` (the exit code is 1 when `failed_total` is not 0). A dry run is strictly read-only on installs and control-plane jobs (writes no jobs, per-install audit rows, secrets, or sealed configs, and takes no leases; it adds only the CLI's own before and after audit rows). To see which installs, run the command on a laptop with `--detail` (refused in CI).
 
 ## Reading one Worker's logs as counts (`cf-logs.yml`)
 

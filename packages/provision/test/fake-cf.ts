@@ -946,6 +946,13 @@ export class FakeCf {
       ) {
         return fail(400, "invalid workflow instance payload");
       }
+      if (
+        this.workflowInstances.some(
+          (x) => x.workflow === workflow && x.id === b.id,
+        )
+      ) {
+        return fail(409, "workflow instance already exists", 10200);
+      }
       const entry = {
         workflow,
         id: b.id,

@@ -6,10 +6,12 @@
 # through `oa:hosted backfill-*` (the same token, audit rows and prod guard as
 # hosted-publish).
 #
-# dry_run defaults to true: it reads the installs' secret names and prints
-# counts per outcome, writes no secret and takes no lease. A real run on prod
-# needs `confirm` = "write prod". Idempotent: a rerun finds the key there and
-# changes nothing; an existing key is never rotated.
+# dry_run defaults to true: it is strictly read-only on installs and control-plane
+# state — it prints counts per outcome, writes no jobs, no per-install audit rows,
+# no secrets, no sealed configs, and takes no leases (shared installs without a
+# prior apply receipt are reported as pending_check). A real run on prod needs
+# `confirm` = "write prod". Idempotent: a rerun finds the key there and changes
+# nothing; an existing key is never rotated.
 # The run log is PUBLIC: counts only, never an install id, slug, customer name
 # or key (the CLI refuses --detail in CI). Per-install detail: run the same
 # command on a laptop with --detail (docs/ops/hosted.md, "Hosted backfills").

@@ -37,6 +37,7 @@ import {
 import {
   BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
+  HOSTED_BACKFILL_ACTOR_KEY,
   parseSelftestRevokeTargets,
   SELFTEST_REVOKE_ACTION,
   type SelftestRevokeTarget,
@@ -192,7 +193,7 @@ export type ManageJob = {
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   customDomain?: { customHost: string | null; attachOnly?: boolean };
-  backfillByokKey?: { dryRun: boolean };
+  backfillByokKey?: true;
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -1058,7 +1059,6 @@ async function operate(
         break;
       }
       if (job.backfillByokKey) {
-        const { dryRun } = job.backfillByokKey;
         await jobStep(
           ctx,
           step,
@@ -1066,9 +1066,7 @@ async function operate(
           "backfill_byok_key",
           LEASED_STEP,
           async () => {
-            const res = await backfillSharedByokKey(ctx, job.installId, {
-              dryRun,
-            });
+            const res = await backfillSharedByokKey(ctx, job.installId);
             await transient(
               auditStatement(
                 ctx,
@@ -1077,7 +1075,6 @@ async function operate(
                 {
                   action: BACKFILL_BYOK_KEY_ACTION,
                   status: res.status,
-                  ...(dryRun ? { dryRun: true } : {}),
                 },
                 jobId,
               ).run(),
@@ -1609,8 +1606,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   } else if (backfillByokKey) {
     const isSystemBackfill =
       job.actor_kind === "system" &&
-      job.token_id === null &&
-      job.actor_key.startsWith("system:");
+      job.actor_key === HOSTED_BACKFILL_ACTOR_KEY &&
+      job.token_id === null;
     const hasValidReason =
       typeof args.reason === "string" && args.reason.trim().length >= 8;
     if (
@@ -1619,7 +1616,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       row?.state !== "active" ||
       row.topology !== "shared" ||
       row.test_hooks !== 0 ||
-      (args.dryRun !== undefined && typeof args.dryRun !== "boolean") ||
+      args.dryRun !== undefined ||
       (!isSystemBackfill && !hasValidReason) ||
       (args.reason !== undefined && !hasValidReason)
     )
@@ -1954,7 +1951,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
         break;
       }
       if (backfillByokKey) {
-        out.backfillByokKey = { dryRun: args.dryRun === true };
+        out.backfillByokKey = true;
         break;
       }
       // #2520: an instance's login change is the platform's own job, with

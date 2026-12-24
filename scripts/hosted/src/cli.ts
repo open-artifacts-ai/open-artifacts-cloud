@@ -44,11 +44,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
+  AuditReadError,
   type ByokBackfillOutcome,
   type ByokBackfillResult,
   type Cf,
+  CfError,
   cfClient,
   cleanPartialRelease,
+  D1MalformedResponseError,
   DEFAULT_MAX_TOKEN_DAYS,
   type Env,
   googleNewlyEnabled,
@@ -69,6 +72,7 @@ import {
   r2S3Client,
   updateCatalogIndex,
   WfpProvisioner,
+  WorkflowStartError,
 } from "@oa/provision";
 
 /** Retired by W9b (design 10.1): install writes are the Provisioning API's. */
@@ -114,8 +118,8 @@ Commands:
   publish-floor   --floor <path to floor-<env>-<seq>.sig.json>
   clean-partial   --tag v<version>  (hosted-publish.yml only: deletes only one interrupted/abandoned tag's record-less release/ files; refuses recorded releases)
   backfill-optout-key  [--dry-run] [--detail]  (the email opt-out key on every active install that has none; never rotates it)
-  backfill-byok-key    [--dry-run] [--detail]  (BYOK_ENCRYPTION_KEY on every active non-test-hook install that lacks it; shared via ManageInstall, dedicated via secretPut; never rotates it)
-                       --dry-run reads only and counts what it would write; --detail lists installs (never in CI: logs are public)
+  backfill-byok-key    [--dry-run] [--detail]  (BYOK_ENCRYPTION_KEY on every active non-test-hook install that lacks it; shared via ManageInstall on apply, dedicated via secretPut; never rotates it)
+                       --dry-run is strictly read-only (writes zero jobs, per-install audit rows, secrets, or sealed configs, and takes no leases; unverified shared installs count as pending_check); --detail lists installs (never in CI: logs are public)
 
 Install writes (create, upgrade, rollback, update-vars, delete, release-lease,
 owner tokens, red-line creds) go through the Provisioning API.
@@ -490,8 +494,46 @@ async function actorOf(d: Deps): Promise<string> {
   return email;
 }
 
+/** Fixed allowlisted error categories emitted for redacted backfill-byok-key runs (never raw error text). */
+export const BYOK_CLI_ERROR_CATEGORIES = Object.freeze([
+  "invalid_usage",
+  "invalid_config",
+  "token_read_failed",
+  "d1_request_failed",
+  "d1_malformed_response",
+  "workflow_start_failed",
+  "audit_read_failed",
+  "cf_request_failed",
+  "backfill_failed",
+] as const);
+export type ByokCliErrorCategory = (typeof BYOK_CLI_ERROR_CATEGORIES)[number];
+
+function classifyByokError(
+  step: string,
+  e: unknown,
+  fallback?: ByokCliErrorCategory,
+): ByokCliErrorCategory {
+  if (step === "args") return "invalid_usage";
+  if (e instanceof D1MalformedResponseError) return "d1_malformed_response";
+  if (e instanceof WorkflowStartError) return "workflow_start_failed";
+  if (e instanceof AuditReadError) return "audit_read_failed";
+  if (e instanceof CfError) {
+    if (e.route.includes("/d1/database")) return "d1_request_failed";
+    if (e.route.includes("/workflows/")) return "workflow_start_failed";
+    if (step === "token") return "token_read_failed";
+    return "cf_request_failed";
+  }
+  if (fallback) return fallback;
+  if (step === "token") return "token_read_failed";
+  if (step === "audit") return "d1_request_failed";
+  return "backfill_failed";
+}
+
 export async function main(argv: string[], d: Deps): Promise<number> {
   const secrets: string[] = [];
+  const isByokArgv = argv.includes("backfill-byok-key");
+  let redactByokErrors =
+    isByokArgv && (inCi(d.env) || !argv.includes("--detail"));
   const emit = (line: Record<string, unknown>) => {
     let s = JSON.stringify(line).replace(PAT_RE, "[redacted]");
     for (const x of secrets)
@@ -503,7 +545,21 @@ export async function main(argv: string[], d: Deps): Promise<number> {
           .join("[redacted]");
     d.out(s);
   };
-  const fail = (step: string, e: unknown) => {
+  const fail = (
+    step: string,
+    e: unknown,
+    byokFallback?: ByokCliErrorCategory,
+  ) => {
+    if (redactByokErrors) {
+      const category = classifyByokError(step, e, byokFallback);
+      emit({
+        step,
+        status: "error",
+        error: category,
+        message: category,
+      });
+      return 1;
+    }
     emit({
       step,
       status: "error",
@@ -522,16 +578,19 @@ export async function main(argv: string[], d: Deps): Promise<number> {
   try {
     ({ cmd, f } = parse(argv, d.env));
   } catch (e) {
-    return fail("args", e);
+    return fail("args", e, "invalid_usage");
   }
   const env = f.env;
+  redactByokErrors = cmd === "backfill-byok-key" && (inCi(d.env) || !f.detail);
 
   let cf: Cf;
   let r2: R2Releases | undefined;
   let actor: string;
+  let tokenStage: ByokCliErrorCategory = "token_read_failed";
   try {
     const token = await readToken(d, env);
     secrets.push(token);
+    tokenStage = "invalid_config";
     actor = await actorOf(d);
     const accountId = d.env.CLOUDFLARE_ACCOUNT_ID ?? "";
     if (!/^[0-9a-f]{32}$/.test(accountId))
@@ -542,12 +601,13 @@ export async function main(argv: string[], d: Deps): Promise<number> {
       cmd === "publish-floor" ||
       cmd === "clean-partial"
     ) {
+      tokenStage = "token_read_failed";
       const credentials = await readR2(d, env);
       secrets.push(credentials.accessKeyId, credentials.secretAccessKey);
       r2 = d.r2({ accountId, env, credentials });
     }
   } catch (e) {
-    return fail("token", e);
+    return fail("token", e, tokenStage);
   }
 
   const mk = (brokerEnabled: boolean) =>
@@ -571,7 +631,7 @@ export async function main(argv: string[], d: Deps): Promise<number> {
   let prov = mk(false);
   const notes = () => {
     for (const n of prov.notes.splice(0))
-      emit({ step: "note", status: "ok", message: n });
+      if (!redactByokErrors) emit({ step: "note", status: "ok", message: n });
   };
 
   // The provisioner's token checks, before this CLI's first write. status
@@ -581,7 +641,7 @@ export async function main(argv: string[], d: Deps): Promise<number> {
     notes();
     emit({ step: "token", status: "ok", message: `${env} token verified` });
   } catch (e) {
-    return fail("token", e);
+    return fail("token", e, "token_read_failed");
   }
 
   let audit: PlatformDb;
@@ -595,7 +655,7 @@ export async function main(argv: string[], d: Deps): Promise<number> {
     await audit.auditAs(actor, subject, `cli.${cmd}.start`, { cmd });
     emit({ step: "audit", status: "ok", message: "before row written" });
   } catch (e) {
-    return fail("audit", e);
+    return fail("audit", e, "d1_request_failed");
   }
 
   let code = 0;
@@ -752,6 +812,7 @@ export function summarizeByokBackfill(
   const counts: Record<ByokBackfillOutcome, number> = {
     already_present: 0,
     would_backfill: 0,
+    pending_check: 0,
     backfilled: 0,
     busy: 0,
     refused_active_credentials: 0,
@@ -763,6 +824,7 @@ export function summarizeByokBackfill(
     scanned: results.length,
     already_present: counts.already_present,
     would_backfill: counts.would_backfill,
+    pending_check: counts.pending_check,
     backfilled: counts.backfilled,
     busy: counts.busy,
     refused_active_credentials: counts.refused_active_credentials,
