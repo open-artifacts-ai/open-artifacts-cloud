@@ -1,8 +1,11 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: literal workflow expressions
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import {
   LEGACY_OFFER_REVISION,
   LEGACY_TRANSITION_MS,
@@ -12,6 +15,7 @@ import {
   assertStripeKeyForEnv,
   backfillSubscriptionPricing,
   Refused,
+  runBackfillCli,
 } from "./backfill-subscription-pricing.ts";
 import { loadMigrations } from "./platform-db.ts";
 
@@ -149,6 +153,12 @@ describe("backfillSubscriptionPricing", () => {
       skippedMissing: 0,
       skippedTerminal: 0,
       skippedNoSnapshot: 0,
+      legacy: 1,
+      current: 0,
+      withPm: 1,
+      withoutPm: 0,
+      hasTransitionEnd: 1,
+      byInterval: { month: 1, year: 0 },
       apply: false,
     });
     expect(writes).toEqual([]);
@@ -315,6 +325,12 @@ describe("backfillSubscriptionPricing", () => {
       skippedMissing: 1,
       skippedTerminal: 1,
       skippedNoSnapshot: 0,
+      legacy: 2,
+      current: 1,
+      withPm: 2,
+      withoutPm: 1,
+      hasTransitionEnd: 2,
+      byInterval: { month: 2, year: 1 },
       apply: true,
     });
 
@@ -1164,5 +1180,364 @@ describe("backfillSubscriptionPricing", () => {
       customer_has_payment_method: 1,
       last_customer_event_created: T + 1,
     });
+  });
+
+  it("summaryOnly: true logs ONLY the aggregate summary with exact cohort counts and ZERO install/Stripe IDs", async () => {
+    const { sqlite, db } = makeDb();
+    const insert = sqlite.prepare(
+      "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0)",
+    );
+    insert.run("isecret00001", "solo", "active", "cus_secret1", "sub_secret1");
+    insert.run("isecret00002", "solo", "active", "cus_secret2", "sub_secret2");
+    insert.run("isecret00003", "team", "active", "cus_secret3", "sub_secret3");
+    insert.run("isecret00004", "solo", "lapsed", "cus_secret4", "sub_secret4");
+    insert.run("isecret00005", "solo", "lapsed", "cus_secret5", "sub_secret5");
+    insert.run("isecret00006", "solo", "active", "cus_secret6", "sub_secret6");
+
+    const createdS = 1_760_000_000;
+    const subs: Record<string, Record<string, unknown>> = {
+      sub_secret1: {
+        id: "sub_secret1",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_1",
+        customer: {
+          id: "cus_secret1",
+          email: "alice@example.com",
+          invoice_settings: { default_payment_method: null },
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret2: {
+        id: "sub_secret2",
+        status: "trialing",
+        livemode: false,
+        created: createdS,
+        default_payment_method: null,
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloYearlyLegacy,
+                unit_amount: 1_000,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "year", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret3: {
+        id: "sub_secret3",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_3",
+        items: {
+          data: [
+            {
+              quantity: 2,
+              price: {
+                id: PRICES.team,
+                unit_amount: 1_000,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      },
+      sub_secret5: {
+        id: "sub_secret5",
+        status: "canceled",
+        livemode: false,
+        created: createdS,
+        items: { data: [] },
+      },
+      sub_secret6: {
+        id: "sub_secret6",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        items: { data: [] },
+      },
+    };
+    const f = (async (url: string) => {
+      const id = new URL(url).pathname.split("/").pop() as string;
+      if (!subs[id]) return Response.json({ error: {} }, { status: 404 });
+      return Response.json(subs[id]);
+    }) as unknown as typeof fetch;
+
+    const logs: string[] = [];
+    const summary = await backfillSubscriptionPricing({
+      env: "staging",
+      db,
+      stripeKey: TEST_KEY,
+      prices: PRICES,
+      apply: false,
+      summaryOnly: true,
+      fetch: f,
+      now: () => 1_765_000_000_000,
+      log: (m) => logs.push(m),
+    });
+
+    expect(summary).toEqual({
+      scanned: 6,
+      eligible: 3,
+      updated: 0,
+      conflicts: 0,
+      conflictInstallIds: [],
+      skippedMissing: 1,
+      skippedTerminal: 1,
+      skippedNoSnapshot: 1,
+      legacy: 2,
+      current: 1,
+      withPm: 2,
+      withoutPm: 1,
+      hasTransitionEnd: 2,
+      byInterval: { month: 2, year: 1 },
+      apply: false,
+    });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toBe(
+      "summary (dry-run): scanned=6 eligible=3 updated=0 conflicts=0 missing=1 terminal=1 no_snapshot=1 legacy=2 current=1 with_pm=2 without_pm=1 transition_end=2 month=2 year=1",
+    );
+    const out = logs.join("\n");
+    expect(out).not.toMatch(/isecret\d+/);
+    expect(out).not.toMatch(/sub_/);
+    expect(out).not.toMatch(/cus_/);
+    expect(out).not.toMatch(/price_/);
+    expect(out).not.toContain("alice@example.com");
+  });
+
+  it("runBackfillCli forces summary-only when CI=true or GITHUB_ACTIONS=true and exits 1 when conflicts > 0", async () => {
+    const baseEnv = {
+      STRIPE_SECRET_KEY: TEST_KEY,
+      STRIPE_PRICE_TEAM: PRICES.team,
+      STRIPE_PRICE_TEAM_YEARLY: PRICES.teamYearly,
+      STRIPE_PRICE_BUSINESS: PRICES.business,
+      STRIPE_PRICE_BUSINESS_YEARLY: PRICES.businessYearly,
+      STRIPE_PRICE_SOLO_MONTHLY: PRICES.soloMonthly,
+      STRIPE_PRICE_SOLO_YEARLY: PRICES.soloYearly,
+      STRIPE_PRICE_SOLO_MONTHLY_LEGACY: PRICES.soloMonthlyLegacy,
+      STRIPE_PRICE_SOLO_YEARLY_LEGACY: PRICES.soloYearlyLegacy,
+    };
+
+    for (const ciEnv of [{ CI: "true" }, { GITHUB_ACTIONS: "true" }]) {
+      const { sqlite, db } = makeDb();
+      sqlite
+        .prepare(
+          "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('ici000000001', 'solo', 'active', 'cus_ci1', 'sub_ci1', 1, 0)",
+        )
+        .run();
+      const createdS = 1_760_000_000;
+      const f = (async () =>
+        Response.json({
+          id: "sub_ci1",
+          status: "active",
+          livemode: false,
+          created: createdS,
+          default_payment_method: "pm_ci1",
+          items: {
+            data: [
+              {
+                quantity: 1,
+                price: {
+                  id: PRICES.soloMonthlyLegacy,
+                  unit_amount: 100,
+                  currency: "usd",
+                  billing_scheme: "per_unit",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+        })) as unknown as typeof fetch;
+
+      const logs: string[] = [];
+      const errs: string[] = [];
+      const code = await runBackfillCli(
+        ["staging"],
+        { ...baseEnv, ...ciEnv },
+        {
+          db,
+          fetch: f,
+          now: () => 1_765_000_000_000,
+          log: (m) => logs.push(m),
+          error: (m) => errs.push(m),
+        },
+      );
+      expect(code).toBe(0);
+      expect(errs).toEqual([]);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("summary (dry-run):");
+      expect(logs.join("\n")).not.toContain("ici000000001");
+      expect(logs.join("\n")).not.toContain("sub_ci1");
+      expect(logs.join("\n")).not.toContain("cus_ci1");
+    }
+
+    // Conflict causes non-zero exit (1) while still suppressing install IDs in CI.
+    const { sqlite, db } = makeDb();
+    sqlite
+      .prepare(
+        "INSERT INTO tiers (install_id, tier, status, stripe_customer_id, stripe_subscription_id, version, updated_at) VALUES ('ici000000002', 'solo', 'active', 'cus_ci2', 'sub_ci2', 1, 0)",
+      )
+      .run();
+    const createdS = 1_760_000_000;
+    const racingFetch = (async () => {
+      sqlite
+        .prepare(
+          "UPDATE tiers SET version = 2 WHERE install_id = 'ici000000002'",
+        )
+        .run();
+      return Response.json({
+        id: "sub_ci2",
+        status: "active",
+        livemode: false,
+        created: createdS,
+        default_payment_method: "pm_ci2",
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: PRICES.soloMonthlyLegacy,
+                unit_amount: 100,
+                currency: "usd",
+                billing_scheme: "per_unit",
+                recurring: { interval: "month", interval_count: 1 },
+              },
+            },
+          ],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const conflictLogs: string[] = [];
+    const conflictCode = await runBackfillCli(
+      ["staging", "--apply"],
+      { ...baseEnv, CI: "true" },
+      {
+        db,
+        fetch: racingFetch,
+        now: () => 1_765_000_000_000,
+        log: (m) => conflictLogs.push(m),
+      },
+    );
+    expect(conflictCode).toBe(1);
+    expect(conflictLogs).toHaveLength(1);
+    expect(conflictLogs[0]).toContain("conflicts=1");
+    expect(conflictLogs.join("\n")).not.toContain("ici000000002");
+  });
+});
+
+describe("hosted-billing-pricing-backfill.yml", () => {
+  const wfPath = join(
+    root,
+    ".github/workflows/hosted-billing-pricing-backfill.yml",
+  );
+  const wfText = readFileSync(wfPath, "utf8");
+  // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+  const wf: any = parse(wfText);
+  // biome-ignore lint/suspicious/noExplicitAny: untyped YAML
+  type Step = Record<string, any>;
+  const steps: Step[] = wf.jobs.backfill.steps;
+
+  it("is dispatch-only, dry-run by default, main-only, prod-confirmed, and always --summary-only", () => {
+    expect(wf.name).toBe("billing-pricing-backfill");
+    expect(Object.keys(wf.on)).toEqual(["workflow_dispatch"]);
+    const inputs = wf.on.workflow_dispatch.inputs;
+    expect(Object.keys(inputs).sort()).toEqual(["confirm", "dry_run", "env"]);
+    expect(inputs.env.options).toEqual(["staging", "prod"]);
+    expect(inputs.dry_run.default).toBe(true);
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(wf.concurrency).toEqual({
+      group: "billing-pricing-backfill-${{ inputs.env }}",
+      "cancel-in-progress": false,
+    });
+    expect(wf.jobs.backfill.environment).toBe(
+      "${{ inputs.env == 'prod' && 'hosted-prod-deploy' || 'hosted-staging-deploy' }}",
+    );
+    const guard = steps[0] as Step;
+    expect(guard.run).toContain("refs/heads/main");
+    expect(guard.run).toContain('"write prod"');
+    expect(guard.run).toContain(
+      '[ "$DEPLOY_ENV" = prod ] && [ "$DRY_RUN" != true ]',
+    );
+    const runStep = steps.at(-1) as Step;
+    expect(runStep.run).toContain("--summary-only");
+    expect(runStep.run).toContain('if [ "$DRY_RUN" != true ]; then');
+    expect(runStep.run).toContain("flags+=(--apply)");
+    expect(runStep.env.STRIPE_SECRET_KEY).toBe(
+      "${{ secrets.STRIPE_SECRET_KEY }}",
+    );
+    expect(runStep.env.CLOUDFLARE_API_TOKEN).toBe(
+      "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    );
+  });
+
+  it("starts with just its sparse checkout and resolves PER_MEMBER_FROM for staging and prod", () => {
+    const checkout = steps.find((s) =>
+      s.uses?.startsWith("actions/checkout@"),
+    ) as Step;
+    const paths = checkout.with["sparse-checkout"].trim().split("\n");
+    expect(checkout.with["sparse-checkout-cone-mode"]).toBe(false);
+    const cwd = mkdtempSync(join(tmpdir(), "oa-backfill-wf-checkout-"));
+    try {
+      for (const path of paths) {
+        expect(path).toMatch(/^(scripts|packages|\.github|apps)\/[\w./-]+$/);
+        expect(path.split("/")).not.toContain("..");
+        cpSync(join(root, path), join(cwd, path), { recursive: true });
+      }
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--no-warnings",
+          "--input-type=module",
+          "-e",
+          `await import("./scripts/ops/backfill-subscription-pricing.ts")`,
+        ],
+        { cwd, env: {}, timeout: 5000 },
+      );
+      for (const deployEnv of ["staging", "prod"]) {
+        const out = execFileSync(
+          process.execPath,
+          [
+            "-e",
+            `
+              const fs = require("node:fs");
+              const raw = fs.readFileSync("apps/billing/wrangler.jsonc", "utf8").replace(/^\\s*\\/\\/.*$/gm, "");
+              const cfg = JSON.parse(raw);
+              const v = cfg.env?.[process.env.DEPLOY_ENV]?.vars?.PER_MEMBER_FROM ?? "";
+              if (typeof v !== "string" || !/^(\\d+)?$/.test(v)) process.exit(1);
+              process.stdout.write(v);
+            `,
+          ],
+          { cwd, env: { DEPLOY_ENV: deployEnv }, encoding: "utf8" },
+        );
+        if (deployEnv === "staging") expect(out).toMatch(/^\d+$/);
+        else expect(out).toBe("");
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
