@@ -106,6 +106,95 @@ const REVIEWED_REMOVED_ROUTES: ReadonlyMap<string, Rule> = new Map([
   ["POST /api/v1/ai/watches/:id/stop", AI_WATCH_ROUTE_RULE],
 ]);
 
+// #4984 (open-artifacts#5787; Leo's pick `disable_and_remove` on 9sjRjcLewkcsCsnD Ask qPqJd4CohnUNs5Sc):
+// Atomic reviewed removal of the unused bus.send_only feature. All 6 contract
+// changes (flag, 3 routes, busSend rate limit, and busWrite route-list update)
+// must land together with exact before/after shapes; any partial subset requires
+// cloud review.
+const BUS_SEND_ONLY_FLAG_KEY = "bus.send_only";
+const BUS_SEND_ONLY_FLAG_META = {
+  defaultEnabled: false,
+  tier: "internal",
+} as const;
+const BUS_SEND_ONLY_ROUTES: ReadonlyMap<string, Rule> = new Map<string, Rule>([
+  [
+    "POST /bus/send",
+    {
+      auth: "signed",
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
+  [
+    "PUT /api/v1/bus/send-keys/:name",
+    {
+      auth: "org",
+      action: "mcp.connect",
+      interactive: true,
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
+  [
+    "DELETE /api/v1/bus/send-keys/:name",
+    {
+      auth: "user",
+      interactive: true,
+      runtimeFlags: ["bus.send_only"],
+    },
+  ],
+]);
+const BUS_SEND_RATE_LIMIT_KEY = "busSend";
+const BUS_SEND_RATE_LIMIT_BEFORE: RateLimit = {
+  binding: "RL_ANON",
+  prefix: "bus-send:ip:",
+  routes: ["POST /bus/send"],
+  scope: "ip",
+};
+
+const BUS_WRITE_RATE_LIMIT_KEY = "busWrite";
+const BUS_WRITE_RATE_LIMIT_AFTER: RateLimit = {
+  binding: "RL_ANON",
+  prefix: "bus-write:u:",
+  routes: [
+    "DELETE /api/v1/bus/links/:id",
+    "DELETE /api/v1/bus/reach/:id",
+    "DELETE /api/v1/bus/roles/:id",
+    "DELETE /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/machines/:id/install-now",
+    "POST /api/v1/bus/roles",
+    "POST /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/roles/cleared/acknowledge",
+    "POST /api/v1/bus/roles/proposals/:id",
+    "POST /api/v1/me/system-asks/:id/answer",
+    "PUT /api/v1/bus/links",
+    "PUT /api/v1/bus/reach",
+    "PUT /api/v1/bus/roles",
+    "PUT /api/v1/bus/run-version",
+    "PUT /api/v1/bus/updates-paused",
+  ],
+  scope: "user",
+};
+const BUS_WRITE_RATE_LIMIT_BEFORE: RateLimit = {
+  ...BUS_WRITE_RATE_LIMIT_AFTER,
+  routes: [
+    "DELETE /api/v1/bus/links/:id",
+    "DELETE /api/v1/bus/reach/:id",
+    "DELETE /api/v1/bus/roles/:id",
+    "DELETE /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/machines/:id/install-now",
+    "POST /api/v1/bus/roles",
+    "POST /api/v1/bus/roles/cleared/:id",
+    "POST /api/v1/bus/roles/cleared/acknowledge",
+    "POST /api/v1/bus/roles/proposals/:id",
+    "POST /api/v1/me/system-asks/:id/answer",
+    "PUT /api/v1/bus/links",
+    "PUT /api/v1/bus/reach",
+    "PUT /api/v1/bus/roles",
+    "PUT /api/v1/bus/run-version",
+    "PUT /api/v1/bus/send-keys/:name",
+    "PUT /api/v1/bus/updates-paused",
+  ],
+};
+
 // #1048: Reviewed template binding additions (public #5463; AI_GATEWAY_ID wired by cloud #1045,
 // RL_GITHUB_READ and RL_GITHUB_WEBHOOK bound in shared/redline configs and preserved on WfP).
 const REVIEWED_BINDING_ADDITIONS: ReadonlyMap<
@@ -416,7 +505,7 @@ export function compareContracts(
         kind === "add"
           ? compatibleAddition(table, key, base, next, verifiedSql)
           : kind === "remove"
-            ? compatibleRemoval(table, key, base)
+            ? compatibleRemoval(table, key, base, next)
             : compatibleChange(table, key, base, next);
       changes.push({
         table,
@@ -535,10 +624,53 @@ function compatibleAddition(
   }
 }
 
+function isReviewedBusSendOnlyRemoval(
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  if (
+    !isDeepStrictEqual(
+      base.runtimeFlags?.[BUS_SEND_ONLY_FLAG_KEY],
+      BUS_SEND_ONLY_FLAG_META,
+    ) ||
+    Object.hasOwn(next.runtimeFlags ?? {}, BUS_SEND_ONLY_FLAG_KEY)
+  ) {
+    return false;
+  }
+  for (const [route, rule] of BUS_SEND_ONLY_ROUTES) {
+    if (
+      !isDeepStrictEqual(base.routes[route], rule) ||
+      Object.hasOwn(next.routes, route)
+    ) {
+      return false;
+    }
+  }
+  if (
+    !isDeepStrictEqual(
+      base.rateLimits[BUS_SEND_RATE_LIMIT_KEY],
+      BUS_SEND_RATE_LIMIT_BEFORE,
+    ) ||
+    Object.hasOwn(next.rateLimits, BUS_SEND_RATE_LIMIT_KEY)
+  ) {
+    return false;
+  }
+  return (
+    isDeepStrictEqual(
+      base.rateLimits[BUS_WRITE_RATE_LIMIT_KEY],
+      BUS_WRITE_RATE_LIMIT_BEFORE,
+    ) &&
+    isDeepStrictEqual(
+      next.rateLimits[BUS_WRITE_RATE_LIMIT_KEY],
+      BUS_WRITE_RATE_LIMIT_AFTER,
+    )
+  );
+}
+
 function compatibleRemoval(
   table: Table,
   key: string,
   base: HostedContract,
+  next: HostedContract,
 ): boolean {
   if (table === "runtimeFlags") {
     const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(key);
@@ -546,16 +678,26 @@ function compatibleRemoval(
       return isDeepStrictEqual(base.runtimeFlags?.[key], retired);
     }
     const removed = REVIEWED_REMOVED_RUNTIME_FLAGS.get(key);
+    if (removed !== undefined) {
+      return isDeepStrictEqual(base.runtimeFlags?.[key], removed);
+    }
     return (
-      removed !== undefined &&
-      isDeepStrictEqual(base.runtimeFlags?.[key], removed)
+      key === BUS_SEND_ONLY_FLAG_KEY && isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   if (table === "routes") {
     const removedRoute = REVIEWED_REMOVED_ROUTES.get(key);
+    if (removedRoute !== undefined) {
+      return isDeepStrictEqual(base.routes[key], removedRoute);
+    }
     return (
-      removedRoute !== undefined &&
-      isDeepStrictEqual(base.routes[key], removedRoute)
+      BUS_SEND_ONLY_ROUTES.has(key) && isReviewedBusSendOnlyRemoval(base, next)
+    );
+  }
+  if (table === "rateLimits") {
+    return (
+      key === BUS_SEND_RATE_LIMIT_KEY &&
+      isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   return false;
@@ -608,6 +750,12 @@ function compatibleChange(
       next.routes[key],
       base,
       next,
+    );
+  }
+  if (table === "rateLimits") {
+    return (
+      key === BUS_WRITE_RATE_LIMIT_KEY &&
+      isReviewedBusSendOnlyRemoval(base, next)
     );
   }
   if (table === "tools") {
