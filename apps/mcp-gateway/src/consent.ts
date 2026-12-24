@@ -448,7 +448,11 @@ export function pageHeaders(opts: {
     "content-security-policy": csp,
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    // same-origin (not no-referrer): browsers send `Origin: null` on POST forms
+    // from a `no-referrer` page, tripping `crossSite()`, while `same-origin`
+    // sends the real `Origin` on same-origin POSTs and suppresses `Referer` on
+    // all cross-origin navigations and redirects.
+    "referrer-policy": "same-origin",
     "cross-origin-opener-policy": "same-origin",
     "cross-origin-resource-policy": "same-origin",
     "cache-control": "no-store",
@@ -473,7 +477,7 @@ function page(opts: {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <meta name="theme-color" content="#eef0f3" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#131518" media="(prefers-color-scheme: dark)">
 <title>${esc(opts.title)}</title>

@@ -238,7 +238,9 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
     expect(csp).toContain("form-action 'self' https:");
     expect(csp).not.toMatch(/unsafe-eval|script-src[^;]*unsafe-inline/);
     expect(c.res.headers.get("x-frame-options")).toBe("DENY");
-    expect(c.res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(c.res.headers.get("referrer-policy")).toBe("same-origin");
+    expect(c.html).toContain('<meta name="referrer" content="same-origin">');
+    expect(c.html).not.toContain('content="no-referrer"');
     expect(c.res.headers.get("cache-control")).toBe("no-store");
     expect(c.res.headers.get("x-content-type-options")).toBe("nosniff");
     // The page's only script is exactly the hashed one.
@@ -384,15 +386,37 @@ describe("POST /oauth/authorize: CSRF and fetch metadata", () => {
     }
   });
 
-  it("refuses a foreign Origin", async () => {
+  it("refuses a foreign Origin (including Origin: null)", async () => {
     const c = await openConsent();
-    const res = await submit(
-      c,
-      { decision: "deny" },
-      {},
+    for (const headers of [
       { origin: "https://evil.example.com" },
-    );
-    expect(res.status).toBe(403);
+      { origin: "null", "sec-fetch-site": "same-origin" },
+      { origin: "null", "sec-fetch-site": "" },
+    ]) {
+      // Omit sec-fetch-site when empty to test Origin: null with it absent.
+      const body = new URLSearchParams({ ...c.fields, decision: "deny" });
+      const reqHeaders: Record<string, string> = {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: `${CSRF_COOKIE}=${c.nonce}`,
+        origin: headers.origin,
+      };
+      if (headers["sec-fetch-site"]) {
+        reqHeaders["sec-fetch-site"] = headers["sec-fetch-site"];
+      }
+      const res = await call(
+        env,
+        new Request(`${ORIGIN}/oauth/authorize`, {
+          method: "POST",
+          headers: reqHeaders,
+          body,
+        }),
+      );
+      expect(res.status).toBe(403);
+      expect(res.headers.get("location")).toBeNull();
+      expect(await res.text()).toContain(
+        "This page can&#39;t be submitted from another site",
+      );
+    }
   });
 
   it("refuses a missing or mismatched CSRF token or cookie", async () => {
