@@ -1,5 +1,19 @@
+import {
+  customDomainVerifyName,
+  customDomainVerifyValue,
+  formatHostsRedirect,
+  formatHostsValue,
+  hostsValue,
+  parseHostsValue,
+  registryKey,
+} from "@oa/provision";
+import { CUSTOM_DOMAIN_ACTION } from "@oa/provision/shared";
 import { describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
+import {
+  parseCliArgs,
+  runCustomDomain,
+} from "../../../../scripts/ops/custom-domain.js";
 import {
   DISPOSABLE_GRACE_MS,
   FIXTURE_OWNER,
@@ -10,12 +24,25 @@ import {
 } from "../../../scheduler/src/provapi/fixture-expiry.js";
 import type { ConsumerEnv } from "../../src/consumer.js";
 import { runManage } from "../../src/manage.js";
-import { refreshShared } from "../../src/shared.js";
+import {
+  commitCustomDomainAttach,
+  commitCustomDomainDb,
+  createCustomDomainAttach,
+  purgeShared,
+  refreshShared,
+  reserveCustomDomainAttach,
+  setSharedCustomDomain,
+  setupCustomDomainProvider,
+} from "../../src/shared.js";
 import {
   TenantConfigService,
   WorkspaceWakeConfig,
   workspace,
 } from "../../src/tenant-config.js";
+import {
+  ensureTurnstileDomain,
+  PlatformLockLostError,
+} from "../../src/turnstile.js";
 import { runCreate, startShared } from "../../src/workflow.js";
 import { policy } from "./expiry.js";
 import {
@@ -2194,3 +2221,2234 @@ it.each(["proof", "hold", "late hold", "mint", "published", "target"])(
     }
   },
 );
+
+describe("shared custom subdomains (cloud #1090)", () => {
+  const STAGING_ZONE_ID = "11111111111111111111111111111111";
+
+  function seedVerifiedEvidence(
+    w: Awaited<ReturnType<typeof setup>>["w"],
+    installId: string,
+    hostname: string,
+    opts: {
+      cfStatus?: string;
+      sslStatus?: string;
+      txt?: string[] | null;
+      chId?: string;
+    } = {},
+  ) {
+    const chId = opts.chId ?? `ch_${hostname.replace(/[^a-z0-9]/g, "_")}`;
+    let zoneMap = w.fake.customHostnames.get(STAGING_ZONE_ID);
+    if (!zoneMap) {
+      zoneMap = new Map();
+      w.fake.customHostnames.set(STAGING_ZONE_ID, zoneMap);
+    }
+    zoneMap.set(chId, {
+      id: chId,
+      hostname,
+      status: opts.cfStatus ?? "active",
+      ssl: { status: opts.sslStatus ?? "active" },
+    });
+    const txtName = customDomainVerifyName(hostname);
+    if (opts.txt === null) {
+      w.fake.dnsTxt.delete(txtName);
+    } else {
+      w.fake.dnsTxt.set(
+        txtName,
+        opts.txt ?? [customDomainVerifyValue(installId, "staging")],
+      );
+    }
+    return chId;
+  }
+
+  it("enforces CUSTOM_DOMAINS_DEPLOY rollout gate and server-side CF Custom Hostname + SSL + _oa-verify TXT evidence (Finding 1)", async () => {
+    const { w, env, active, control } = await setup();
+    const id = await active("finqore");
+    const other = await active("rival");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+
+    // (a) Default-off gate: unset or "off" refuses in ManageInstall and setSharedCustomDomain before touching D1/KV.
+    seedVerifiedEvidence(w, id, customHost);
+    for (const gate of [undefined, "", "off", "1"]) {
+      env.CUSTOM_DOMAINS_DEPLOY = gate;
+      await expect(
+        setSharedCustomDomain(w.ctx, id, customHost),
+      ).rejects.toThrow(/invalid_state/);
+      const gateJob = seedJob(w, {
+        kind: "update",
+        installId: id,
+        args: {
+          action: CUSTOM_DOMAIN_ACTION,
+          customHost,
+          reason: "Try while rollout gate off",
+        },
+        actor: "admin",
+      });
+      await expect(
+        runManage(w.ctx, event(gateJob), stepRunner(w.clock).step),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.job(gateJob)?.status).toBe("failed");
+      expect(w.install(id)?.app_host).toBe(defaultHost);
+      expect(await env.HOSTS.get(customHost)).toBeNull();
+    }
+
+    // Turn gate ON.
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+
+    // (b) Missing CF Custom Hostname -> refused.
+    w.fake.customHostnames.clear();
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (c) Pending CF Custom Hostname -> refused.
+    seedVerifiedEvidence(w, id, customHost, {
+      cfStatus: "pending",
+      sslStatus: "active",
+    });
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (d) Active CF Custom Hostname but pending SSL -> refused.
+    seedVerifiedEvidence(w, id, customHost, {
+      cfStatus: "active",
+      sslStatus: "pending_validation",
+    });
+    await expect(setSharedCustomDomain(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+
+    // (e) Missing, wrong-install, or wrong-env _oa-verify TXT -> refused.
+    for (const badTxt of [
+      null,
+      [],
+      [customDomainVerifyValue(other, "staging")],
+      [customDomainVerifyValue(id, "prod")],
+      [
+        customDomainVerifyValue(id, "staging"),
+        customDomainVerifyValue(other, "staging"),
+      ],
+    ]) {
+      seedVerifiedEvidence(w, id, customHost, {
+        cfStatus: "active",
+        sslStatus: "active",
+        txt: badTxt,
+      });
+      await expect(
+        setSharedCustomDomain(w.ctx, id, customHost),
+      ).rejects.toThrow(/invalid_state/);
+      expect(w.install(id)?.app_host).toBe(defaultHost);
+      expect(await env.HOSTS.get(customHost)).toBeNull();
+    }
+
+    // (f) Enabled + active CF hostname + active SSL + matching _oa-verify TXT -> succeeds!
+    seedVerifiedEvidence(w, id, customHost);
+    const res = await setSharedCustomDomain(w.ctx, id, customHost);
+    expect(res).toEqual({ appHost: customHost, previousAppHost: defaultHost });
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(control.cutSessions).toHaveBeenCalledWith(id);
+  });
+
+  it("guards EVERY statement in the D1 batch against concurrent sealed mutation on both bind and unbind (Finding 3)", async () => {
+    const { w, env, active } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    seedVerifiedEvidence(w, id, customHost);
+
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+    const claimFor = () =>
+      w.get<{ host: string; state: string }>(
+        "SELECT host, state FROM custom_domain_claims WHERE install_id=?",
+        id,
+      );
+
+    // Calling commitCustomDomainDb directly without a 'binding' claim refuses cleanly.
+    const hostsBeforeSetup = hostsFor();
+    await expect(commitCustomDomainDb(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(hostsFor()).toEqual(hostsBeforeSetup);
+    expect(claimFor()).toBeUndefined();
+
+    // Run Step 1 so the durable 'binding' claim exists before Step 2 commits.
+    await setupCustomDomainProvider(w.ctx, id, customHost);
+    expect(claimFor()).toEqual({ host: customHost, state: "binding" });
+
+    // Race on BIND Step 2: mutate shared_workspaces.sealed right before commitCustomDomainDb's db.batch executes.
+    const origBatch = env.PLATFORM_DB.batch.bind(env.PLATFORM_DB);
+    let racedBind = false;
+    env.PLATFORM_DB.batch = (async (stmts) => {
+      if (!racedBind) {
+        racedBind = true;
+        w.db
+          .prepare(
+            "UPDATE shared_workspaces SET sealed=sealed||'race' WHERE install_id=?",
+          )
+          .run(id);
+      }
+      return origBatch(stmts);
+    }) as typeof env.PLATFORM_DB.batch;
+
+    const bindSealedBefore = w.get<{ sealed: string }>(
+      "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+      id,
+    )?.sealed;
+    await expect(commitCustomDomainDb(w.ctx, id, customHost)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(racedBind).toBe(true);
+    // installs.app_host and sealed untouched; durable 'binding' claim preserved (NOT flipped to 'active')!
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(claimFor()).toEqual({ host: customHost, state: "binding" });
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(`${bindSealedBefore}race`);
+
+    // Restore valid sealed value and perform a real bind.
+    if (typeof bindSealedBefore !== "string")
+      throw new Error("expected sealed");
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(bindSealedBefore, id);
+    env.PLATFORM_DB.batch = origBatch;
+    await setSharedCustomDomain(w.ctx, id, customHost);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(claimFor()).toEqual({ host: customHost, state: "active" });
+    const boundHosts = hostsFor();
+    expect(boundHosts).toContain(customHost);
+    expect(boundHosts).toContain(defaultHost);
+
+    // Race on UNBIND: mutate shared_workspaces.sealed right before db.batch executes.
+    let racedUnbind = false;
+    const unbindSealedBefore = w.get<{ sealed: string }>(
+      "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+      id,
+    )?.sealed;
+    env.PLATFORM_DB.batch = (async (stmts) => {
+      if (!racedUnbind) {
+        racedUnbind = true;
+        w.db
+          .prepare(
+            "UPDATE shared_workspaces SET sealed=sealed||'race2' WHERE install_id=?",
+          )
+          .run(id);
+      }
+      return origBatch(stmts);
+    }) as typeof env.PLATFORM_DB.batch;
+
+    await expect(setSharedCustomDomain(w.ctx, id, null)).rejects.toThrow(
+      /invalid_state/,
+    );
+    expect(racedUnbind).toBe(true);
+    // Zero stale host deletions or claim state flips; original host set, active claim, and installs.app_host preserved!
+    expect(hostsFor()).toEqual(boundHosts);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(claimFor()).toEqual({ host: customHost, state: "active" });
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(`${unbindSealedBefore}race2`);
+  });
+
+  it("resumes cutSessions before publish and retries stale KV deletion with readback verification (Finding 4)", async () => {
+    const { w, env, active, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    seedVerifiedEvidence(w, id, customHost);
+
+    // Fault injection 1: cutSessions fails transiently on attempt 1 during bind.
+    // Must retry cutSessions BEFORE publishing new HOSTS/registry entries.
+    const events: string[] = [];
+    let cutCalls = 0;
+    control.cutSessions.mockImplementation(async () => {
+      cutCalls++;
+      events.push(`cut:${cutCalls}`);
+      if (cutCalls === 1) throw new Error("transient cutSessions failure");
+    });
+    const origHostsPut = env.HOSTS.put.bind(env.HOSTS);
+    env.HOSTS.put = (async (k: string, v: string) => {
+      if (k === customHost) events.push("publish:hosts");
+      return origHostsPut(k, v);
+    }) as typeof env.HOSTS.put;
+
+    const bindJob = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Bind with transient cutSessions fault",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(bindJob), stepRunner(w.clock).step);
+    expect(w.job(bindJob)?.status).toBe("done");
+    expect(cutCalls).toBe(2);
+    expect(events.indexOf("cut:2")).toBeGreaterThan(-1);
+    expect(events.indexOf("publish:hosts")).toBeGreaterThan(
+      events.indexOf("cut:2"),
+    );
+    expect(await env.HOSTS.get(customHost)).not.toBeNull();
+
+    // Fault injection 2: on unbind, HOSTS.delete(customHost) fails transiently on attempt 1,
+    // then succeeds on attempt 2, and readback confirms HOSTS.get(customHost) === null.
+    control.cutSessions.mockImplementation(async () => {});
+    let delCalls = 0;
+    let staleReadbackOnce = true;
+    const origHostsDelete = env.HOSTS.delete.bind(env.HOSTS);
+    const origHostsGet = env.HOSTS.get.bind(env.HOSTS);
+    env.HOSTS.delete = (async (k: string) => {
+      if (k === customHost) {
+        delCalls++;
+        if (delCalls === 1) throw new Error("transient KV delete error");
+        if (delCalls === 2 && staleReadbackOnce) {
+          // Simulate eventual-consistency / dropped delete where readback still sees old value!
+          staleReadbackOnce = false;
+          return;
+        }
+      }
+      return origHostsDelete(k);
+    }) as typeof env.HOSTS.delete;
+    env.HOSTS.get = origHostsGet;
+
+    const unbindJob = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind with transient KV delete and stale readback fault",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(unbindJob), stepRunner(w.clock).step);
+    expect(w.job(unbindJob)?.status).toBe("done");
+    expect(delCalls).toBe(3);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+  });
+
+  it("refuses direct customA -> customB replacement and makes purge provider cleanup retryable + reusable (Finding 5)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("finqore");
+    const customA = "artifacts.finqore.com";
+    const customB = "docs.finqore.com";
+    const chId = seedVerifiedEvidence(w, id1, customA);
+    seedVerifiedEvidence(w, id1, customB);
+
+    // Add customA to Turnstile widget so purge must remove it too.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(customA);
+    }
+
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Bind customA",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(customA);
+
+    // Direct customA -> customB replacement MUST be refused without mutating D1 or KV.
+    await expect(setSharedCustomDomain(w.ctx, id1, customB)).rejects.toThrow(
+      /invalid_state/,
+    );
+    const replaceJob = seedJob(w, {
+      kind: "update",
+      installId: id1,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Attempt direct customA -> customB replacement",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(replaceJob), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.install(id1)?.app_host).toBe(customA);
+    expect(await env.HOSTS.get(customB)).toBeNull();
+
+    // Soft-delete install 1.
+    await manage(id1, "delete", { reason: "retire install" });
+    w.clock.t += 8 * 86_400_000;
+
+    // Inject 503 on CF Custom Hostname DELETE (all 3 retries inside cfClient fail -> 503 throws).
+    w.fake.inject(
+      (method, path) =>
+        method === "DELETE" &&
+        path === `/zones/${STAGING_ZONE_ID}/custom_hostnames/${chId}`,
+      { status: 503, message: "service unavailable", times: 3 },
+    );
+
+    // Attempt 1 of purgeShared MUST throw and preserve installs.app_host & hosts reservation!
+    await expect(purgeShared(w.ctx, id1, "test")).rejects.toThrow(/503/);
+    expect(w.install(id1)?.state).toBe("deleting");
+    expect(w.install(id1)?.app_host).toBe(customA);
+    expect(
+      w.get<{ install_id: string }>(
+        "SELECT install_id FROM hosts WHERE host=?",
+        customA,
+      )?.install_id,
+    ).toBe(id1);
+
+    // Attempt 2: CF Custom Hostname DELETE now succeeds (200) -> purge finishes and releases customA!
+    expect(await purgeShared(w.ctx, id1, "test")).toBe(true);
+    expect(w.install(id1)?.state).toBe("deleted");
+    expect(w.install(id1)?.app_host).toBe(`${customA}~${id1}`);
+    expect(
+      w.get("SELECT install_id FROM hosts WHERE host=?", customA),
+    ).toBeUndefined();
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    for (const widget of w.fake.turnstile.values()) {
+      expect(widget.domains).not.toContain(customA);
+    }
+
+    // Subsequent install 2 can cleanly bind & activate the exact same customA hostname!
+    const id2 = await active("finqore-v2");
+    seedVerifiedEvidence(w, id2, customA, { chId: "ch_reuse_2" });
+    await manage(
+      id2,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Reuse customA on new workspace",
+      },
+      "admin",
+    );
+    expect(w.install(id2)?.app_host).toBe(customA);
+    expect(parseHostsValue(await env.HOSTS.get(customA))?.installId).toBe(id2);
+  });
+
+  it("binds, refreshes without slug drift, suspends/resumes all three hosts, unbinds, blocks hijack, and purges cleanly", async () => {
+    const { w, env, active, config, manage, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const other = await active("rival");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const contentHost = "finqore.open-artifacts-staging.page";
+    seedVerifiedEvidence(w, id, customHost);
+
+    // 1. Bind custom subdomain via ManageInstall update job.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Enable FinQore custom subdomain",
+      },
+      "token",
+    );
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect((await config(id)).APP_HOST).toBe(customHost);
+    expect(control.cutSessions).toHaveBeenCalledWith(id);
+    expect(await env.HOSTS.get(customHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+    expect(
+      JSON.parse((await env.DIRECTORY_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+
+    // 2. Anti-hijack: another install trying to claim artifacts.finqore.com fails.
+    const hijackJob = seedJob(w, {
+      kind: "update",
+      installId: other,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Attempted hijack of FinQore subdomain",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(hijackJob), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.install(other)?.app_host).toBe("rival.open-artifacts-staging.app");
+
+    // 3. refreshShared keeps canonical slug="finqore" and custom HOSTS/redirect.
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    await refreshShared(w.ctx, id, {
+      ...settings,
+      AUTH_DOMAINS: "finqore.com",
+    });
+    expect((await config(id)).APP_HOST).toBe(customHost);
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+
+    // 4. Suspend pauses customHost, contentHost, AND defaultHost (no 308 while paused).
+    await manage(id, "suspend", { reason: "maintenance" });
+    expect(parseHostsValue(await env.HOSTS.get(customHost))?.mode).toBe(
+      "paused",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(contentHost))?.mode).toBe(
+      "paused",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(defaultHost))?.mode).toBe(
+      "paused",
+    );
+
+    // 5. Resume restores serving JSON on customHost & contentHost and 308 redirect on defaultHost.
+    await manage(id, "resume");
+    expect(await env.HOSTS.get(customHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      formatHostsValue({
+        id,
+        topology: "shared",
+        mode: "serving",
+        appHost: customHost,
+        slug: "finqore",
+      }),
+    );
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      formatHostsRedirect({ id, redirectTo: customHost }),
+    );
+
+    // 6. Unbind restores defaultHost across sealed config, D1, registries, and HOSTS KV.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Roll back FinQore custom subdomain",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect((await config(id)).APP_HOST).toBe(defaultHost);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(await env.HOSTS.get(defaultHost)).toBe(
+      hostsValue(id, "serving", "shared"),
+    );
+    expect(await env.HOSTS.get(contentHost)).toBe(
+      hostsValue(id, "serving", "shared"),
+    );
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${defaultHost}`);
+
+    // 7. Re-bind, then soft-delete + purge: deletes all three HOSTS KV keys cleanly and releases customHost.
+    seedVerifiedEvidence(w, id, customHost);
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Re-enable custom subdomain before delete",
+      },
+      "admin",
+    );
+    await manage(id, "delete", { reason: "test delete" });
+    expect(parseHostsValue(await env.HOSTS.get(customHost))?.mode).toBe(
+      "closed",
+    );
+    expect(parseHostsValue(await env.HOSTS.get(defaultHost))?.mode).toBe(
+      "closed",
+    );
+    w.clock.t += 8 * 86_400_000;
+    await manage(id, "purge", { skipDirectoryRevoke: "test" });
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(await env.HOSTS.get(contentHost)).toBeNull();
+    expect(await env.HOSTS.get(defaultHost)).toBeNull();
+    expect(w.install(id)?.app_host).toBe(`${customHost}~${id}`);
+  });
+
+  it("owns Turnstile + CF Custom Hostname lifecycle inside ManageInstall without CLI side effects and preserves hosts reservation until cleanup succeeds (R2 Finding 1)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const chId = seedVerifiedEvidence(w, id, customHost);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+
+    // Pre-condition: Turnstile widget does NOT contain customHost.
+    expect(widgetDomains()).not.toContain(customHost);
+
+    // 1. Direct ManageInstall bind (admin/API/MCP path, zero CLI calls):
+    //    must add customHost to Turnstile widget AND update D1/KV/registries.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost,
+        reason: "Direct managed bind without CLI",
+      },
+      "admin",
+    );
+    expect(widgetDomains()).toContain(customHost);
+    expect(w.install(id)?.app_host).toBe(customHost);
+    expect(hostsFor()).toContain(customHost);
+    expect(await env.HOSTS.get(customHost)).not.toBeNull();
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(registryKey(id))) ?? "{}")
+        .origin,
+    ).toBe(`https://${customHost}`);
+
+    // 2. Inject persistent 503 on CF Custom Hostname DELETE during unbind:
+    //    unbind fails and MUST keep customHost reserved in D1 `hosts`!
+    let failChDelete = true;
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (
+        failChDelete &&
+        method === "DELETE" &&
+        url.includes(`/zones/${STAGING_ZONE_ID}/custom_hostnames/${chId}`)
+      ) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 503, message: "service unavailable" }],
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    const failedUnbind = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind while CF Custom Hostname delete is failing",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(failedUnbind), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(failedUnbind)?.status).toBe("failed");
+    // Reservation in D1 `hosts` MUST remain intact while CF Custom Hostname still exists!
+    expect(hostsFor()).toContain(customHost);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(true);
+
+    // 3. Clear fault and run fresh ManageInstall unbind:
+    //    MUST clean Turnstile, CF Custom Hostname, HOSTS KV, and release D1 `hosts` reservation!
+    failChDelete = false;
+    w.ctx.io.fetch = origFetch;
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Retry direct managed unbind",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customHost)).toBeNull();
+    expect(widgetDomains()).not.toContain(customHost);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    expect(hostsFor()).not.toContain(customHost);
+
+    // 4. Clean no-op unbind when already on defaultHost with zero pending claims:
+    //    must NOT emit a duplicate custom_domain.unbind audit row!
+    const unbindAuditsBeforeNoop = w.all<{ action: string }>(
+      "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+      id,
+    );
+    expect(unbindAuditsBeforeNoop).toHaveLength(1);
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Idempotent unbind when already on default",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("recovers pending custom host across fresh job IDs after unbind retry exhaustion and blocks competing binds until cleaned (R2 Finding 2)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customA = "artifacts.finqore.com";
+    const customB = "docs.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const chId = seedVerifiedEvidence(w, id, customA);
+    seedVerifiedEvidence(w, id, customB);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const hostsFor = () =>
+      w
+        .all<{ host: string }>(
+          "SELECT host FROM hosts WHERE install_id=? ORDER BY host",
+          id,
+        )
+        .map((r) => r.host);
+
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Bind customA before exhausted unbind test",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(customA);
+    expect(widgetDomains()).toContain(customA);
+
+    // Force HOSTS.delete(customA) to fail throughout Job #1 so every retry in
+    // custom_domain_cleanup_stale exhausts AFTER custom_domain_db committed defaultHost.
+    const origHostsDelete = env.HOSTS.delete.bind(env.HOSTS);
+    env.HOSTS.delete = (async (k: string) => {
+      if (k === customA) throw new Error("persistent KV outage");
+      return origHostsDelete(k);
+    }) as typeof env.HOSTS.delete;
+
+    const job1 = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind job 1 exhausts retries on KV delete",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(job1), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(job1)?.status).toBe("failed");
+
+    // D1 installs.app_host is back on defaultHost, BUT customA is STILL durably
+    // reserved in `hosts` and still serving in HOSTS KV + Turnstile + CF!
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(hostsFor()).toContain(customA);
+    expect(await env.HOSTS.get(customA)).not.toBeNull();
+    expect(widgetDomains()).toContain(customA);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(true);
+
+    // Binding a different custom domain customB MUST be refused while customA cleanup is pending!
+    const competingBind = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Attempt bind while prior unbind cleanup is still pending",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(competingBind), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(competingBind)?.status).toBe("failed");
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customB)).toBeNull();
+
+    // Restore HOSTS.delete and submit a BRAND-NEW unbind Job #2:
+    // MUST discover customA from D1 `hosts`, delete HOSTS KV + verify null,
+    // remove Turnstile + delete CF Custom Hostname, and release D1 `hosts`!
+    env.HOSTS.delete = origHostsDelete;
+    const job2 = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Fresh recovery unbind job 2 finishes pending cleanup",
+      },
+      actor: "admin",
+    });
+    await runManage(w.ctx, event(job2), stepRunner(w.clock).step);
+    expect(w.job(job2)?.status).toBe("done");
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(await env.HOSTS.get(customA)).toBeNull();
+    expect(widgetDomains()).not.toContain(customA);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    expect(hostsFor()).not.toContain(customA);
+
+    // Now that cleanup is complete, binding customB succeeds cleanly!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Bind customB after pending customA cleanup finished",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(customB);
+    expect(widgetDomains()).toContain(customB);
+  });
+
+  it("serializes concurrent Turnstile widget updates across two installations with zero dropped domains (R2 Finding 3)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idA = await active("alpha");
+    const idB = await active("beta");
+    const hostA = "a.finqore.com";
+    const hostB = "b.finqore.com";
+    const unrelated = "unrelated.example.org";
+
+    // Seed an unrelated domain on the widget + verified custom hostnames for A and B.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(unrelated);
+    }
+    seedVerifiedEvidence(w, idA, hostA);
+    seedVerifiedEvidence(w, idB, hostB);
+
+    // Bind install B first so B is active on hostB and present in Turnstile.
+    await manage(
+      idB,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostB,
+        reason: "Bind beta before concurrent Turnstile test",
+      },
+      "admin",
+    );
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      unrelated,
+      hostB,
+    ]);
+
+    // Pause install A mid-read-modify-write inside the D1 Turnstile lock (right
+    // before its Turnstile PUT) until install B hits lock contention and waits!
+    let releasePutA: () => void = () => {};
+    const putABarrier = new Promise<void>((r) => {
+      releasePutA = r;
+    });
+    let hitPutA: () => void = () => {};
+    const reachedPutA = new Promise<void>((r) => {
+      hitPutA = r;
+    });
+    let pausedOnce = false;
+    let bContendedBeforePutA = false;
+    let putCount = 0;
+
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && url.includes("/challenges/widgets/")) {
+        putCount++;
+        if (!pausedOnce) {
+          pausedOnce = true;
+          hitPutA();
+          await putABarrier;
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const origSleep = w.ctx.io.sleep;
+    w.ctx.io.sleep = async (ms: number) => {
+      // Install B hit lock contention while Install A is paused before PUT.
+      if (pausedOnce && !bContendedBeforePutA) {
+        bContendedBeforePutA = true;
+        // Verify B has NOT issued a concurrent Turnstile PUT while A holds the lock!
+        expect(putCount).toBe(1);
+        releasePutA();
+      }
+      return origSleep(ms);
+    };
+
+    const jobA = seedJob(w, {
+      kind: "update",
+      installId: idA,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostA,
+        reason: "Concurrent bind for alpha",
+      },
+      actor: "admin",
+    });
+    const jobB = seedJob(w, {
+      kind: "update",
+      installId: idB,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Concurrent unbind for beta",
+      },
+      actor: "admin",
+    });
+
+    const runA = runManage(w.ctx, event(jobA), stepRunner(w.clock).step);
+    await reachedPutA;
+    const runB = runManage(w.ctx, event(jobB), stepRunner(w.clock).step);
+    await Promise.all([runA, runB]);
+
+    expect(bContendedBeforePutA).toBe(true);
+    expect(putCount).toBe(2);
+    expect(w.job(jobA)?.status).toBe("done");
+    expect(w.job(jobB)?.status).toBe("done");
+    expect(w.install(idA)?.app_host).toBe(hostA);
+    expect(w.install(idB)?.app_host).toBe("beta.open-artifacts-staging.app");
+
+    // Final Turnstile widget membership preserves ALL unrelated domains AND hostA,
+    // with hostB cleanly removed (zero dropped domains!).
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      unrelated,
+      hostA,
+    ]);
+    // D1 platform_locks row cleanly released.
+    expect(w.all("SELECT * FROM platform_locks")).toEqual([]);
+  });
+
+  it("fences stale Turnstile widget reads past 31s lease expiry with zero stale PUTs and restarts cleanly (R3 Finding 1)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idA = await active("alpha");
+    const idB = await active("beta");
+    const hostA = "a.finqore.com";
+    const hostB = "b.finqore.com";
+    seedVerifiedEvidence(w, idA, hostA);
+    seedVerifiedEvidence(w, idB, hostB);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const putPayloads: string[][] = [];
+    const putSignals: (AbortSignal | null | undefined)[] = [];
+
+    // Part 1: Exact 31s stale-read repro with maxFenceRetries: 0 -> throws
+    // PlatformLockLostError and makes ZERO stale PUTs (leaving B's bind intact).
+    let releaseGetA: () => void = () => {};
+    const getABarrier = new Promise<void>((r) => {
+      releaseGetA = r;
+    });
+    let hitGetA: () => void = () => {};
+    const reachedGetA = new Promise<void>((r) => {
+      hitGetA = r;
+    });
+    let pauseNextWidgetGet = true;
+
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && url.includes("/challenges/widgets/")) {
+        putSignals.push(init?.signal);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          domains?: string[];
+        };
+        putPayloads.push(body.domains ?? []);
+      }
+      const res = await origFetch(input, init);
+      if (
+        pauseNextWidgetGet &&
+        method === "GET" &&
+        /\/challenges\/widgets\/[^/?]+$/.test(url)
+      ) {
+        pauseNextWidgetGet = false;
+        hitGetA();
+        await getABarrier;
+      }
+      return res;
+    }) as typeof fetch;
+
+    const cfFactory = async () =>
+      (await import("../../src/ops.js")).cfFor(w.ctx);
+
+    // Holder A acquires lease at T=0 (expires_at = T+30_000), reads widget [base], pauses.
+    const staleA = ensureTurnstileDomain(
+      { db: env.PLATFORM_DB, io: w.ctx.io, cf: cfFactory },
+      "staging",
+      hostA,
+      "add",
+      { maxFenceRetries: 0 },
+    );
+    await reachedGetA;
+
+    // Advance fake clock 31s past Holder A's 30s lease expiry.
+    w.clock.t += 31_000;
+
+    // Holder B takes over the expired lease and completes a full bind for hostB.
+    await manage(
+      idB,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostB,
+        reason: "Bind beta after alpha lease expired",
+      },
+      "admin",
+    );
+    expect(widgetDomains()).toEqual(["open-artifacts-staging.app", hostB]);
+    expect(putPayloads).toEqual([["open-artifacts-staging.app", hostB]]);
+    expect(putSignals[0]).toBeInstanceOf(AbortSignal);
+
+    // Resume Holder A at T+31.5s: pre-PUT fence() MUST reject with PlatformLockLostError
+    // and issue ZERO stale PUT calls (hostB stays 100% intact!).
+    w.clock.t += 500;
+    releaseGetA();
+    await expect(staleA).rejects.toThrow(PlatformLockLostError);
+    expect(putPayloads).toEqual([["open-artifacts-staging.app", hostB]]);
+    expect(widgetDomains()).toEqual(["open-artifacts-staging.app", hostB]);
+
+    // Part 2: With default bounded lease-loss restart, a stale read past 31s
+    // makes ZERO stale PUTs, restarts cleanly from a fresh lock + fresh GET,
+    // and finishes with BOTH hostB and hostA on the widget!
+    let releaseGetA2: () => void = () => {};
+    const getA2Barrier = new Promise<void>((r) => {
+      releaseGetA2 = r;
+    });
+    let hitGetA2: () => void = () => {};
+    const reachedGetA2 = new Promise<void>((r) => {
+      hitGetA2 = r;
+    });
+    pauseNextWidgetGet = true;
+    hitGetA = hitGetA2;
+    const origBarrier = getA2Barrier;
+    // Rewire the single-shot barrier for Part 2.
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && url.includes("/challenges/widgets/")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          domains?: string[];
+        };
+        putPayloads.push(body.domains ?? []);
+      }
+      const res = await origFetch(input, init);
+      if (
+        pauseNextWidgetGet &&
+        method === "GET" &&
+        /\/challenges\/widgets\/[^/?]+$/.test(url)
+      ) {
+        pauseNextWidgetGet = false;
+        hitGetA2();
+        await origBarrier;
+      }
+      return res;
+    }) as typeof fetch;
+
+    const jobA = seedJob(w, {
+      kind: "update",
+      installId: idA,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostA,
+        reason: "Bind alpha with 31s pause and automatic fenced restart",
+      },
+      actor: "admin",
+    });
+    const runA = runManage(w.ctx, event(jobA), stepRunner(w.clock).step);
+    await reachedGetA2;
+    w.clock.t += 31_000;
+    releaseGetA2();
+    await runA;
+
+    expect(w.job(jobA)?.status).toBe("done");
+    expect(w.install(idA)?.app_host).toBe(hostA);
+    expect(w.install(idB)?.app_host).toBe(hostB);
+    // Every PUT payload kept hostB intact; final widget has BOTH hostB and hostA!
+    expect(putPayloads).toEqual([
+      ["open-artifacts-staging.app", hostB],
+      ["open-artifacts-staging.app", hostB, hostA],
+    ]);
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      hostB,
+      hostA,
+    ]);
+    expect(w.all("SELECT * FROM platform_locks")).toEqual([]);
+  });
+
+  it("recovers orphaned Turnstile domain via fresh unbind after D1 bind failure while preserving pre-existing widget domains (R3 Finding 2)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const customA = "artifacts.finqore.com";
+    const customB = "other.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    const preexisting = "keep-me.example.org";
+    const chId = seedVerifiedEvidence(w, id, customA);
+    seedVerifiedEvidence(w, id, customB);
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(preexisting);
+    }
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+    const claimFor = () =>
+      w.get<{ host: string; state: string }>(
+        "SELECT host, state FROM custom_domain_claims WHERE install_id=?",
+        id,
+      );
+
+    // Abort installs.app_host update in D1 AFTER Step 1 recorded 'binding' and added Turnstile.
+    w.db.exec(
+      "CREATE TRIGGER abort_bind_host BEFORE UPDATE OF app_host ON installs BEGIN SELECT RAISE(ABORT, 'simulated d1 failure'); END;",
+    );
+    const failedBind = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customA,
+        reason: "Bind that fails in D1 after Turnstile add",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(failedBind), stepRunner(w.clock).step),
+    ).rejects.toThrow();
+    expect(w.job(failedBind)?.status).toBe("failed");
+
+    // installs.app_host is still defaultHost, Turnstile already has customA,
+    // AND custom_domain_claims durably holds ('binding', customA)!
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(claimFor()).toEqual({ host: customA, state: "binding" });
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      preexisting,
+      customA,
+    ]);
+
+    // Competing bind for another custom domain is refused while 'binding' claim exists.
+    const competing = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customB,
+        reason: "Compete while binding claim is still pending",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(competing), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(competing)?.status).toBe("failed");
+
+    // Remove D1 fault and submit a fresh managed unbind:
+    // MUST clean customA from Turnstile + CF Custom Hostname + hosts + custom_domain_claims,
+    // preserve pre-existing widget domains, and emit custom_domain.unbind audit!
+    w.db.exec("DROP TRIGGER abort_bind_host;");
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Recover orphaned Turnstile domain from failed bind",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(claimFor()).toBeUndefined();
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      preexisting,
+    ]);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chId) ?? false,
+    ).toBe(false);
+    expect(
+      w.get("SELECT install_id FROM hosts WHERE host=?", customA),
+    ).toBeUndefined();
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id,
+      ),
+    ).toHaveLength(1);
+
+    // Genuine no-op unbind afterward emits ZERO additional custom_domain.unbind audit rows!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Genuine no-op unbind after recovery completed",
+      },
+      "admin",
+    );
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not mistake registered SITE_HOSTS in D1 hosts for pending custom APP_HOSTs across recheck, bind, unbind, and no-op unbind (R3 Finding 3)", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("finqore");
+    const siteHost = "docs.finqore.com";
+    const customAppHost = "artifacts.finqore.com";
+    const defaultHost = "finqore.open-artifacts-staging.app";
+    seedVerifiedEvidence(w, id, customAppHost);
+
+    // Register a published site custom host in D1 `hosts` (custom_domain_claims is empty).
+    w.db
+      .prepare("INSERT INTO hosts (host, install_id) VALUES (?, ?)")
+      .run(siteHost, id);
+
+    // 1. Genuine no-op unbind while only SITE_HOSTS exist in `hosts`:
+    //    must NOT touch siteHost and must NOT emit custom_domain.unbind!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "No-op unbind with registered SITE_HOSTS present",
+      },
+      "admin",
+    );
+    expect(
+      w.get<{ install_id: string }>(
+        "SELECT install_id FROM hosts WHERE host=?",
+        siteHost,
+      )?.install_id,
+    ).toBe(id);
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id,
+      ),
+    ).toHaveLength(0);
+
+    // 2. Bind customAppHost MUST succeed (recheck and provider setup ignore SITE_HOSTS in `hosts`).
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: customAppHost,
+        reason: "Bind custom APP_HOST alongside registered SITE_HOSTS",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(customAppHost);
+    expect(
+      w.get<{ host: string; state: string }>(
+        "SELECT host, state FROM custom_domain_claims WHERE install_id=?",
+        id,
+      ),
+    ).toEqual({ host: customAppHost, state: "active" });
+    expect(
+      w.get<{ install_id: string }>(
+        "SELECT install_id FROM hosts WHERE host=?",
+        siteHost,
+      )?.install_id,
+    ).toBe(id);
+
+    // 3. Unbind customAppHost cleans up ONLY customAppHost, keeping siteHost intact in D1 `hosts`!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind custom APP_HOST while preserving SITE_HOSTS",
+      },
+      "admin",
+    );
+    expect(w.install(id)?.app_host).toBe(defaultHost);
+    expect(
+      w.get("SELECT install_id FROM hosts WHERE host=?", customAppHost),
+    ).toBeUndefined();
+    expect(
+      w.get("SELECT host FROM custom_domain_claims WHERE install_id=?", id),
+    ).toBeUndefined();
+    expect(
+      w.get<{ install_id: string }>(
+        "SELECT install_id FROM hosts WHERE host=?",
+        siteHost,
+      )?.install_id,
+    ).toBe(id);
+  });
+
+  it("R4 Repro 1: pre-DNS attaching claim is ignored by Turnstile reconciliation, unbinds cleanly without touching Turnstile, and purges exact owned CF hostname after delete + 8 days", async () => {
+    const { w, env, active, manage, control } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("finqore-one");
+    const id2 = await active("finqore-two");
+    const id3 = await active("finqore-three");
+    const attachHost1 = "pending-one.finqore.com";
+    const attachHost2 = "pending-two.finqore.com";
+    const activeHost3 = "active-three.finqore.com";
+    const defaultHost1 = "finqore-one.open-artifacts-staging.app";
+
+    // Seed pending CF Custom Hostnames (no TXT!) as `attach --apply` does, and
+    // record durable pre-DNS `'attaching'` claims with exact `cf_hostname_id`.
+    const ch1 = seedVerifiedEvidence(w, id1, attachHost1, {
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+      chId: "ch_attaching_1",
+    });
+    const ch2 = seedVerifiedEvidence(w, id2, attachHost2, {
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+      chId: "ch_attaching_2",
+    });
+    seedVerifiedEvidence(w, id3, activeHost3, { chId: "ch_active_3" });
+
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(id1, attachHost1, ch1, w.clock.t);
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(id2, attachHost2, ch2, w.clock.t);
+
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+
+    // 1. Turnstile reconciliation during id3's bind MUST ignore `'attaching'` rows!
+    await manage(
+      id3,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: activeHost3,
+        reason: "Bind install 3 while installs 1 & 2 are attaching",
+      },
+      "admin",
+    );
+    expect(widgetDomains()).toEqual([
+      "open-artifacts-staging.app",
+      activeHost3,
+    ]);
+    expect(widgetDomains()).not.toContain(attachHost1);
+    expect(widgetDomains()).not.toContain(attachHost2);
+
+    // 2. Even if attachHost1 happened to be a pre-existing Turnstile domain,
+    //    cancelling an `'attaching'` claim via managed unbind MUST NOT remove it
+    //    from Turnstile, MUST NOT cut active sessions, MUST delete ch1, and MUST
+    //    clear custom_domain_claims + emit custom_domain.unbind!
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(attachHost1);
+    }
+    control.cutSessions.mockClear();
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Immediate unbind after pre-DNS attach",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(defaultHost1);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id1),
+    ).toBeUndefined();
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch1) ?? false).toBe(
+      false,
+    );
+    expect(widgetDomains()).toContain(attachHost1);
+    expect(control.cutSessions).not.toHaveBeenCalledWith(id1);
+    expect(
+      w.all<{ action: string }>(
+        "SELECT action FROM hosted_audit WHERE install_id=? AND action='custom_domain.unbind'",
+        id1,
+      ),
+    ).toHaveLength(1);
+
+    // 3. Soft-delete install 2 + 8 simulated days + purgeShared with the same
+    //    pending `'attaching'` hostname (no TXT, default app_host):
+    //    - Add attachHost2 as a pre-existing Turnstile entry to prove purge leaves Turnstile untouched.
+    for (const widget of w.fake.turnstile.values()) {
+      widget.domains.push(attachHost2);
+    }
+    await manage(id2, "delete", {
+      reason: "delete install with attaching host",
+    });
+    w.clock.t += 8 * 86_400_000;
+
+    //    - If CF DELETE fails (503), purgeShared MUST throw and MUST NOT return true
+    //      while leaving the owned hostname behind!
+    w.fake.inject(
+      (method, path) =>
+        method === "DELETE" &&
+        path === `/zones/${STAGING_ZONE_ID}/custom_hostnames/${ch2}`,
+      { status: 503, message: "service unavailable", times: 3 },
+    );
+    await expect(purgeShared(w.ctx, id2, "test")).rejects.toThrow(/503/);
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch2) ?? false).toBe(
+      true,
+    );
+    expect(
+      w.get<{ state: string }>(
+        "SELECT state FROM custom_domain_claims WHERE install_id=?",
+        id2,
+      )?.state,
+    ).toBe("attaching");
+
+    //    - Retry succeeds: deletes exact owned ch2, clears claim, leaves Turnstile untouched, returns true!
+    expect(await purgeShared(w.ctx, id2, "test")).toBe(true);
+    expect(w.install(id2)?.state).toBe("deleted");
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(ch2) ?? false).toBe(
+      false,
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id2),
+    ).toBeUndefined();
+    expect(widgetDomains()).toContain(attachHost2);
+  });
+
+  it("R4 Repro 2: managed unbind and purgeShared scope CF deletion strictly to owned cf_hostname_id and never delete a replacement CF record", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id1 = await active("scoped-unbind");
+    const id2 = await active("scoped-purge");
+    const host1 = "scoped-one.finqore.com";
+    const host2 = "scoped-two.finqore.com";
+
+    // 1. Managed bind pins cf_hostname_id = 'ch_owned_1'.
+    seedVerifiedEvidence(w, id1, host1, { chId: "ch_owned_1" });
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host1,
+        reason: "Bind host1 with owned CF record",
+      },
+      "admin",
+    );
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        id1,
+      ),
+    ).toEqual({
+      host: host1,
+      state: "active",
+      cf_hostname_id: "ch_owned_1",
+    });
+
+    // Replace CF Custom Hostname object with a DIFFERENT ID for the same hostname
+    // (pending validation, no TXT) — exact R4 Repro 2!
+    const zoneMap = w.fake.customHostnames.get(STAGING_ZONE_ID);
+    zoneMap?.delete("ch_owned_1");
+    seedVerifiedEvidence(w, id1, host1, {
+      chId: "ch_replacement_1",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+
+    // Managed unbind MUST succeed (404 on ch_owned_1 treated as gone) and
+    // MUST NOT delete ch_replacement_1!
+    await manage(
+      id1,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind after external CF record replacement",
+      },
+      "admin",
+    );
+    expect(w.install(id1)?.app_host).toBe(
+      "scoped-unbind.open-artifacts-staging.app",
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id1),
+    ).toBeUndefined();
+    expect(zoneMap?.has("ch_replacement_1")).toBe(true);
+
+    // 2. Same protection for soft-delete + 8 days + purgeShared!
+    seedVerifiedEvidence(w, id2, host2, { chId: "ch_owned_2" });
+    await manage(
+      id2,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host2,
+        reason: "Bind host2 before purge replacement test",
+      },
+      "admin",
+    );
+    zoneMap?.delete("ch_owned_2");
+    seedVerifiedEvidence(w, id2, host2, {
+      chId: "ch_replacement_2",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+    await manage(id2, "delete", { reason: "delete scoped-purge install" });
+    w.clock.t += 8 * 86_400_000;
+
+    expect(await purgeShared(w.ctx, id2, "test")).toBe(true);
+    expect(w.install(id2)?.state).toBe("deleted");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id2),
+    ).toBeUndefined();
+    expect(zoneMap?.has("ch_replacement_2")).toBe(true);
+  });
+
+  it("R4 interrupted creation & ID verification: fails closed on unlinked live CF records, cleans empty attaching claims when CF is absent, and pins attaching -> active transition", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idAmb = await active("ambiguous-inst");
+    const idEmpty = await active("empty-inst");
+    const idTrans = await active("transition-inst");
+    const hostAmb = "ambiguous.finqore.com";
+    const hostEmpty = "empty.finqore.com";
+    const hostTrans = "transition.finqore.com";
+    const hostOther = "other-trans.finqore.com";
+
+    // 1. Interrupted pre-create (cf_hostname_id = NULL) while live CF has ch_mystery:
+    //    BOTH managed unbind AND purgeShared MUST refuse and NEVER delete ch_mystery!
+    seedVerifiedEvidence(w, idAmb, hostAmb, {
+      chId: "ch_mystery",
+      cfStatus: "pending",
+      sslStatus: "pending_validation",
+      txt: null,
+    });
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idAmb, hostAmb, w.clock.t);
+
+    const ambUnbind = seedJob(w, {
+      kind: "update",
+      installId: idAmb,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind ambiguous unlinked attaching claim",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(ambUnbind), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(ambUnbind)?.status).toBe("failed");
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has("ch_mystery")).toBe(
+      true,
+    );
+    expect(
+      w.get<{ state: string }>(
+        "SELECT state FROM custom_domain_claims WHERE install_id=?",
+        idAmb,
+      )?.state,
+    ).toBe("attaching");
+
+    await manage(idAmb, "delete", { reason: "delete ambiguous install" });
+    w.clock.t += 8 * 86_400_000;
+    await expect(purgeShared(w.ctx, idAmb, "test")).rejects.toMatchObject({
+      message: expect.stringMatching(/invalid_state/),
+      detail: expect.stringMatching(/ambiguous CF Custom Hostname ownership/),
+    });
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has("ch_mystery")).toBe(
+      true,
+    );
+
+    // 2. Interrupted pre-create (cf_hostname_id = NULL) when live CF has NO object:
+    //    managed unbind AND soft-delete + 8 days + purgeShared cleanly delete
+    //    the empty attaching row without touching Turnstile!
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idEmpty, hostEmpty, w.clock.t);
+    await manage(
+      idEmpty,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind empty attaching claim with no CF record",
+      },
+      "admin",
+    );
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idEmpty),
+    ).toBeUndefined();
+
+    // Same empty attaching claim (no CF record) -> soft-delete + 8 days + purgeShared returns true.
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', NULL, ?)",
+      )
+      .run(idEmpty, hostEmpty, w.clock.t);
+    await manage(idEmpty, "delete", {
+      reason: "delete empty attaching install",
+    });
+    w.clock.t += 8 * 86_400_000;
+    expect(await purgeShared(w.ctx, idEmpty, "test")).toBe(true);
+    expect(w.install(idEmpty)?.state).toBe("deleted");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idEmpty),
+    ).toBeUndefined();
+
+    // 3. Attaching -> active transition:
+    //    - Competing bind for another host is refused while attaching exists.
+    //    - Mismatched live CF hostname id is refused on bind.
+    //    - Matching active CF hostname id transitions attaching -> binding -> active!
+    w.db
+      .prepare(
+        "INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at) VALUES (?, ?, 'attaching', ?, ?)",
+      )
+      .run(idTrans, hostTrans, "ch_trans_owned", w.clock.t);
+
+    seedVerifiedEvidence(w, idTrans, hostOther, { chId: "ch_other_trans" });
+    await expect(
+      setSharedCustomDomain(w.ctx, idTrans, hostOther),
+    ).rejects.toThrow(/invalid_state/);
+
+    seedVerifiedEvidence(w, idTrans, hostTrans, { chId: "ch_trans_wrong" });
+    await expect(
+      setSharedCustomDomain(w.ctx, idTrans, hostTrans),
+    ).rejects.toThrow(/invalid_state/);
+    expect(
+      w.get<{ state: string; cf_hostname_id: string | null }>(
+        "SELECT state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        idTrans,
+      ),
+    ).toEqual({ state: "attaching", cf_hostname_id: "ch_trans_owned" });
+
+    w.fake.customHostnames.get(STAGING_ZONE_ID)?.delete("ch_trans_wrong");
+    seedVerifiedEvidence(w, idTrans, hostTrans, { chId: "ch_trans_owned" });
+    await manage(
+      idTrans,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: hostTrans,
+        reason: "Activate verified attaching claim with matching CF id",
+      },
+      "admin",
+    );
+    expect(w.install(idTrans)?.app_host).toBe(hostTrans);
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        idTrans,
+      ),
+    ).toEqual({
+      host: hostTrans,
+      state: "active",
+      cf_hostname_id: "ch_trans_owned",
+    });
+  });
+
+  it("R5 Race 1: serialized ManageInstall attach blocks concurrent unbind/delete/purge mid-createCustomHostname, commits cf_hostname_id, and defense-in-depth rolls back any unlinked CF record", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const id = await active("r5-race1");
+    const host = "r5-race1.finqore.com";
+
+    // Deferred barrier that pauses POST /zones/.../custom_hostnames mid-flight.
+    let reachedCreate!: () => void;
+    const atCreate = new Promise<void>((resolve) => {
+      reachedCreate = resolve;
+    });
+    let releaseCreate!: () => void;
+    const createReleased = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const baseFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (
+        init?.method === "POST" &&
+        u.includes("/custom_hostnames") &&
+        !u.includes("/custom_hostnames/")
+      ) {
+        reachedCreate();
+        await createReleased;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    const attachJobId = seedJob(w, {
+      kind: "update",
+      installId: id,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host,
+        attachOnly: true,
+        reason: "Attach custom subdomain before DNS",
+      },
+      actor: "admin",
+    });
+    const attachRun = runManage(
+      w.ctx,
+      event(attachJobId),
+      stepRunner(w.clock).step,
+    );
+
+    // Wait until ManageInstall has durably reserved 'attaching' (cf_hostname_id NULL)
+    // and entered cf.createCustomHostname.
+    await atCreate;
+
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        id,
+      ),
+    ).toEqual({ host, state: "attaching", cf_hostname_id: null });
+
+    // While attach is mid-createCustomHostname:
+    // 1. Concurrent managed unbind MUST be blocked by jobs_one_active!
+    expect(() =>
+      seedJob(w, {
+        kind: "update",
+        installId: id,
+        args: {
+          action: CUSTOM_DOMAIN_ACTION,
+          customHost: null,
+          reason: "Concurrent unbind while attach is in flight",
+        },
+        actor: "admin",
+      }),
+    ).toThrow(/UNIQUE constraint failed/);
+
+    // 2. Concurrent managed delete MUST be blocked by jobs_one_active!
+    expect(() =>
+      seedJob(w, {
+        kind: "delete",
+        installId: id,
+        args: { reason: "Concurrent delete while attach is in flight" },
+        actor: "admin",
+      }),
+    ).toThrow(/UNIQUE constraint failed/);
+
+    // 3. Direct purgeShared MUST defer (return false) while a non-purge job is active!
+    expect(await purgeShared(w.ctx, id, "test")).toBe(false);
+
+    // Verify the 'attaching' claim was NOT deleted while createCustomHostname is paused!
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        id,
+      ),
+    ).toEqual({ host, state: "attaching", cf_hostname_id: null });
+
+    // Release createCustomHostname -> attach completes and commits exact cf_hostname_id.
+    releaseCreate();
+    await attachRun;
+    w.ctx.io.fetch = baseFetch;
+
+    expect(w.job(attachJobId)?.status).toBe("done");
+    const claim = w.get<{
+      host: string;
+      state: string;
+      cf_hostname_id: string | null;
+    }>(
+      "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+      id,
+    );
+    expect(claim?.host).toBe(host);
+    expect(claim?.state).toBe("attaching");
+    expect(claim?.cf_hostname_id).toBeTruthy();
+    const createdId = claim?.cf_hostname_id as string;
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(createdId) ?? false,
+    ).toBe(true);
+
+    // Idempotent second attachOnly job reuses owned CF record without creating a duplicate.
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: host,
+        attachOnly: true,
+        reason: "Idempotent repeat attach on owned record",
+      },
+      "admin",
+    );
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.size).toBe(1);
+
+    // Managed unbind after attach completes deletes the exact cf_hostname_id with zero orphan!
+    await manage(
+      id,
+      "update",
+      {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: null,
+        reason: "Unbind attached custom domain",
+      },
+      "admin",
+    );
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(createdId) ?? false,
+    ).toBe(false);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", id),
+    ).toBeUndefined();
+
+    // 4. Defense-in-depth orphan prevention: if commitCustomDomainAttach's D1 UPDATE
+    //    returns changes === 0 (e.g. missing claim row OR retired install), it MUST
+    //    immediately delete the exact created CF Custom Hostname before refusing!
+    const idRollback = await active("r5-rollback");
+    const rbHost = "r5-rollback.finqore.com";
+    await reserveCustomDomainAttach(w.ctx, idRollback, rbHost);
+    const { customHostnameId: rbCfId } = await createCustomDomainAttach(
+      w.ctx,
+      idRollback,
+      rbHost,
+    );
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(rbCfId) ?? false,
+    ).toBe(true);
+    // Simulate vanished claim before link step commits.
+    w.db
+      .prepare("DELETE FROM custom_domain_claims WHERE install_id = ?")
+      .run(idRollback);
+    await expect(
+      commitCustomDomainAttach(w.ctx, idRollback, rbHost, rbCfId),
+    ).rejects.toThrow(/invalid_state/);
+    expect(
+      w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(rbCfId) ?? false,
+    ).toBe(false);
+  });
+
+  it("R5 Race 2: stale attach refuses after soft-delete AND after completed purge (zero claims, zero CF hostnames), and delete+purge after completed attach cleans up cleanly", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const idRetired = await active("r5-retired");
+    const retiredHost = "r5-retired.finqore.com";
+
+    // 1. Soft-delete install -> both reserveCustomDomainAttach AND ManageInstall
+    //    attachOnly MUST refuse (invalid_state), inserting 0 claims and 0 CF hostnames!
+    await manage(idRetired, "delete", {
+      reason: "retire install before attach",
+    });
+    await expect(
+      reserveCustomDomainAttach(w.ctx, idRetired, retiredHost),
+    ).rejects.toThrow(/invalid_state/);
+    const staleSoftDelJob = seedJob(w, {
+      kind: "update",
+      installId: idRetired,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: retiredHost,
+        attachOnly: true,
+        reason: "Stale attach after soft-delete",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(staleSoftDelJob), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(staleSoftDelJob)?.status).toBe("failed");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idRetired),
+    ).toBeUndefined();
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.size ?? 0).toBe(0);
+
+    // 2. Advance 8 days + complete purgeShared -> both reserveCustomDomainAttach
+    //    AND ManageInstall attachOnly MUST refuse (invalid_state), 0 claims, 0 CF hostnames!
+    w.clock.t += 8 * 86_400_000;
+    expect(await purgeShared(w.ctx, idRetired, "test")).toBe(true);
+    expect(w.install(idRetired)?.state).toBe("deleted");
+
+    await expect(
+      reserveCustomDomainAttach(w.ctx, idRetired, retiredHost),
+    ).rejects.toThrow(/invalid_state/);
+    const stalePurgedJob = seedJob(w, {
+      kind: "update",
+      installId: idRetired,
+      args: {
+        action: CUSTOM_DOMAIN_ACTION,
+        customHost: retiredHost,
+        attachOnly: true,
+        reason: "Stale attach after completed purge",
+      },
+      actor: "admin",
+    });
+    await expect(
+      runManage(w.ctx, event(stalePurgedJob), stepRunner(w.clock).step),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.job(stalePurgedJob)?.status).toBe("failed");
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idRetired),
+    ).toBeUndefined();
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.size ?? 0).toBe(0);
+
+    // 3. Attach error handling:
+    //    - 503 with no CF record cleans empty 'attaching' claim so install is not wedged.
+    //    - 502 after CF created record (lost reply) preserves unlinked 'attaching' claim
+    //      fail-closed and retry refuses with ambiguous ownership instead of duplicating!
+    const idErr = await active("r5-err");
+    const errHost = "r5-err.finqore.com";
+    const origFetch = w.ctx.io.fetch;
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (init?.method === "POST" && u.includes("/custom_hostnames")) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 1000, message: "service unavailable" }],
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    await reserveCustomDomainAttach(w.ctx, idErr, errHost);
+    await expect(
+      createCustomDomainAttach(w.ctx, idErr, errHost),
+    ).rejects.toThrow(/503/);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idErr),
+    ).toBeUndefined();
+
+    // Lost reply: CF actually creates the record, then 502 is returned to caller.
+    w.ctx.io.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (init?.method === "POST" && u.includes("/custom_hostnames")) {
+        await origFetch(input, init);
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 1000, message: "bad gateway" }],
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    await reserveCustomDomainAttach(w.ctx, idErr, errHost);
+    await expect(
+      createCustomDomainAttach(w.ctx, idErr, errHost),
+    ).rejects.toThrow(/502/);
+    w.ctx.io.fetch = origFetch;
+    expect(
+      w.get<{ host: string; state: string; cf_hostname_id: string | null }>(
+        "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id=?",
+        idErr,
+      ),
+    ).toEqual({ host: errHost, state: "attaching", cf_hostname_id: null });
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.size).toBe(1);
+    await expect(
+      createCustomDomainAttach(w.ctx, idErr, errHost),
+    ).rejects.toThrow(/invalid_state/);
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.size).toBe(1);
+  });
+
+  it("R5 end-to-end: runCustomDomain wired against the real provisioner test world (same D1, KV, FakeCf) passes attach -> unbind, attach -> activate -> unbind, and attach -> delete + purgeShared", async () => {
+    const { w, env, active, manage } = await setup();
+    env.CUSTOM_DOMAINS_DEPLOY = "on";
+    const widgetDomains = () =>
+      [...w.fake.turnstile.values()].flatMap((widget) => widget.domains);
+
+    // Wire runCustomDomain's read-only CF client and provisioning client directly
+    // to this test world's real D1, KV, FakeCf, and ManageInstall!
+    const cliCf = {
+      zoneId: async (zoneName: string) => {
+        const id = w.fake.zones.get(zoneName);
+        if (!id) throw new Error(`zone ${zoneName} not found`);
+        return id;
+      },
+      d1Find: async () => "platform-db",
+      d1Query: async <T extends Record<string, unknown>>(
+        _dbId: string,
+        sql: string,
+        params: unknown[] = [],
+      ): Promise<T[]> => {
+        if (!/^\s*SELECT\b/i.test(sql)) {
+          throw new Error(`CLI attempted non-SELECT D1 query: ${sql}`);
+        }
+        const stmt = w.db.prepare(sql);
+        return stmt.all(...(params as string[])) as unknown as T[];
+      },
+      kvFind: async (title: string) =>
+        title === "oa-s-hosts" ? w.hostsId : w.regId,
+      kvGet: async (kvId: string, key: string) =>
+        w.fake.kvValues(kvId).get(key) ?? null,
+      customHostnameFind: async (zoneId: string, hostname: string) => {
+        const map = w.fake.customHostnames.get(zoneId);
+        if (!map) return null;
+        return (
+          [...map.values()].find(
+            (h) => h.hostname.toLowerCase() === hostname.toLowerCase(),
+          ) ?? null
+        );
+      },
+      turnstileFind: async (name: string) => {
+        const hit = [...w.fake.turnstile.values()].find((x) => x.name === name);
+        if (!hit) throw new Error(`widget ${name} not found`);
+        return hit;
+      },
+    };
+    const cliProvisioning = {
+      setCustomDomain: async (input: {
+        installId: string;
+        customHost: string | null;
+        attachOnly?: boolean;
+        confirmSlug: string;
+        reason: string;
+        requestId: string;
+      }) => {
+        const jobId = seedJob(w, {
+          kind: "update",
+          installId: input.installId,
+          args: {
+            action: CUSTOM_DOMAIN_ACTION,
+            customHost: input.customHost,
+            ...(input.attachOnly ? { attachOnly: true } : {}),
+            reason: input.reason,
+          },
+          actor: "admin",
+        });
+        await runManage(w.ctx, event(jobId), stepRunner(w.clock).step);
+        return { jobId, status: String(w.job(jobId)?.status ?? "failed") };
+      },
+    };
+    const lookupTxt = async (fqdn: string) =>
+      w.fake.dnsTxt.get(fqdn.toLowerCase()) ?? [];
+    const logs: string[] = [];
+
+    // Flow A: attach --apply -> immediate unbind --apply (zero Turnstile touch, zero orphan).
+    const idA = await active("e2e-flow-a");
+    const hostA = "e2e-a.finqore.com";
+    const attA = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        idA,
+        "--hostname",
+        hostA,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    expect(attA.applied).toBe(true);
+    expect(attA.customHostname?.id).toBeTruthy();
+    const chA = attA.customHostname?.id as string;
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chA)).toBe(true);
+    expect(widgetDomains()).not.toContain(hostA);
+
+    const unbA = await runCustomDomain({
+      args: parseCliArgs([
+        "unbind",
+        "--env",
+        "staging",
+        "--install",
+        idA,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    expect(unbA.applied).toBe(true);
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chA)).toBe(false);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idA),
+    ).toBeUndefined();
+    expect(widgetDomains()).not.toContain(hostA);
+
+    // Flow B: attach --apply -> DNS + active CF -> activate --apply -> unbind --apply.
+    const idB = await active("e2e-flow-b");
+    const hostB = "e2e-b.finqore.com";
+    const attB = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        idB,
+        "--hostname",
+        hostB,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    const chB = attB.customHostname?.id as string;
+    // Simulate DNS propagation and CF validation completing.
+    const recB = w.fake.customHostnames.get(STAGING_ZONE_ID)?.get(chB);
+    expect(recB).toBeDefined();
+    if (recB) {
+      recB.status = "active";
+      recB.ssl = { ...(recB.ssl ?? {}), status: "active" };
+    }
+    w.fake.dnsTxt.set(customDomainVerifyName(hostB), [
+      customDomainVerifyValue(idB, "staging"),
+    ]);
+
+    const actB = await runCustomDomain({
+      args: parseCliArgs([
+        "activate",
+        "--env",
+        "staging",
+        "--install",
+        idB,
+        "--hostname",
+        hostB,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    expect(actB.applied).toBe(true);
+    expect(w.install(idB)?.app_host).toBe(hostB);
+    expect(widgetDomains()).toContain(hostB);
+
+    const unbB = await runCustomDomain({
+      args: parseCliArgs([
+        "unbind",
+        "--env",
+        "staging",
+        "--install",
+        idB,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    expect(unbB.applied).toBe(true);
+    expect(w.install(idB)?.app_host).toBe(
+      "e2e-flow-b.open-artifacts-staging.app",
+    );
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chB)).toBe(false);
+    expect(widgetDomains()).not.toContain(hostB);
+
+    // Flow C: attach --apply -> delete + 8d + purgeShared cleans exact CF record!
+    const idC = await active("e2e-flow-c");
+    const hostC = "e2e-c.finqore.com";
+    const attC = await runCustomDomain({
+      args: parseCliArgs([
+        "attach",
+        "--env",
+        "staging",
+        "--install",
+        idC,
+        "--hostname",
+        hostC,
+        "--apply",
+      ]),
+      cf: cliCf,
+      provisioning: cliProvisioning,
+      lookupTxt,
+      log: (l) => logs.push(l),
+    });
+    const chC = attC.customHostname?.id as string;
+    await manage(idC, "delete", { reason: "delete flow C install" });
+    w.clock.t += 8 * 86_400_000;
+    expect(await purgeShared(w.ctx, idC, "test")).toBe(true);
+    expect(w.install(idC)?.state).toBe("deleted");
+    expect(w.fake.customHostnames.get(STAGING_ZONE_ID)?.has(chC)).toBe(false);
+    expect(
+      w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idC),
+    ).toBeUndefined();
+  });
+});

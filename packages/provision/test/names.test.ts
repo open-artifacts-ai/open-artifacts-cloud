@@ -5,10 +5,13 @@ import {
   assertOwnResource,
   ENV_PREFIX,
   ForeignResource,
+  formatHostsRedirect,
+  formatHostsValue,
   hosts,
   hostsKvTitle,
   hostsValue,
   isAppHost,
+  isCustomAppHost,
   isInstallId,
   isPlatformPrincipalId,
   names,
@@ -240,6 +243,123 @@ describe("HOSTS values (5.5)", () => {
   });
   it("is on the workerd-safe @oa/provision/names entry", () => {
     expect(namesEntry.parseHostsValue).toBe(parseHostsValue);
+    expect(namesEntry.isCustomAppHost).toBe(isCustomAppHost);
+    expect(namesEntry.formatHostsValue).toBe(formatHostsValue);
+    expect(namesEntry.formatHostsRedirect).toBe(formatHostsRedirect);
+  });
+
+  it("parses structured JSON serving/paused/closed and redirect values (cloud #1090)", () => {
+    const serving = formatHostsValue({
+      id: ID,
+      topology: "shared",
+      mode: "serving",
+      appHost: "artifacts.finqore.com",
+      slug: "finqore",
+    });
+    expect(parseHostsValue(serving)).toEqual({
+      installId: ID,
+      topology: "shared",
+      mode: "serving",
+      appHost: "artifacts.finqore.com",
+      slug: "finqore",
+    });
+    const paused = formatHostsValue({
+      id: ID,
+      topology: "shared",
+      mode: "paused",
+      appHost: "artifacts.finqore.com",
+      slug: "finqore",
+    });
+    expect(parseHostsValue(paused)).toEqual({
+      installId: ID,
+      topology: "shared",
+      mode: "paused",
+      appHost: "artifacts.finqore.com",
+      slug: "finqore",
+    });
+    const redir = formatHostsRedirect({
+      id: ID,
+      redirectTo: "artifacts.finqore.com",
+    });
+    expect(parseHostsValue(redir)).toEqual({
+      installId: ID,
+      mode: "redirect",
+      redirectTo: "artifacts.finqore.com",
+    });
+
+    // Reject malformed, tampered, or unsafe JSON values.
+    for (const bad of [
+      "{not json",
+      "[]",
+      JSON.stringify({
+        id: "i000000admin",
+        mode: "redirect",
+        redirectTo: "artifacts.finqore.com",
+      }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "https://artifacts.finqore.com",
+      }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "artifacts.finqore.com/path",
+      }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "artifacts.finqore.com:443",
+      }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "user@artifacts.finqore.com",
+      }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "acme.open-artifacts.app",
+      }),
+      JSON.stringify({ id: ID, mode: "redirect", redirectTo: "finqore.com" }),
+      JSON.stringify({
+        id: ID,
+        mode: "redirect",
+        redirectTo: "artifacts.finqore.com",
+        extra: 1,
+      }),
+      JSON.stringify({
+        id: ID,
+        topology: "shared",
+        mode: "serving",
+        appHost: "finqore.com",
+        slug: "finqore",
+      }),
+      JSON.stringify({
+        id: ID,
+        topology: "shared",
+        mode: "serving",
+        appHost: "artifacts.finqore.com",
+        slug: "INVALID",
+      }),
+      JSON.stringify({
+        id: ID,
+        topology: "shared",
+        mode: "serving",
+        appHost: "artifacts.finqore.com",
+        slug: "finqore",
+        extra: true,
+      }),
+      JSON.stringify({
+        id: ID,
+        topology: "other",
+        mode: "serving",
+        appHost: "artifacts.finqore.com",
+        slug: "finqore",
+      }),
+    ]) {
+      expect(parseHostsValue(bad), bad).toBeNull();
+    }
   });
 });
 
@@ -308,6 +428,58 @@ describe("app hosts (the billing gate's appHost)", () => {
     ] as [unknown, "staging"][])
       expect(isAppHost(h, env)).toBe(false);
   });
+  it("isCustomAppHost: strict customer-owned subdomains only (cloud #1090)", () => {
+    for (const env of ["staging", "prod"] as const) {
+      expect(isCustomAppHost("artifacts.finqore.com", env)).toBe(true);
+      expect(isCustomAppHost("docs.eng.acme.co.uk", env)).toBe(true);
+      expect(isCustomAppHost("a1-b2.sub-1.finqore.io", env)).toBe(true);
+      for (const bad of [
+        "",
+        "localhost",
+        "finqore.com", // apex rejected
+        "www.finqore.com", // www.* rejected
+        "www.sub.finqore.com",
+        "Artifacts.finqore.com", // uppercase
+        "artifacts.finqore.com.", // trailing dot
+        ".artifacts.finqore.com",
+        "-a.finqore.com",
+        "a-.finqore.com",
+        "1.2.3.4",
+        "127.0.0.1",
+        "[::1]",
+        "a.b.localhost",
+        "a.b.local",
+        "a.b.internal",
+        "a.b.arpa",
+        "a.b.invalid",
+        "a.b.example",
+        "a.b.test",
+        "xn--bcher.finqore.com",
+        "artifacts.xn--finqore.com",
+        "open-artifacts.app",
+        "acme.open-artifacts.app",
+        "a.b.open-artifacts.app",
+        "acme.open-artifacts.page",
+        "acme.open-artifacts-staging.app",
+        "acme.open-artifacts-staging.page",
+        "https://artifacts.finqore.com",
+        "artifacts.finqore.com:443",
+        "artifacts.finqore.com/x",
+        "user@artifacts.finqore.com",
+        `${"a".repeat(64)}.finqore.com`,
+        `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(63)}.com`,
+        null,
+        undefined,
+        123,
+      ]) {
+        expect(isCustomAppHost(bad, env), `${env} ${String(bad)}`).toBe(false);
+      }
+    }
+    expect(isCustomAppHost("artifacts.finqore.com", "dev" as "prod")).toBe(
+      false,
+    );
+  });
+
   it("appHostFor: the app or content host's slug on the app domain, else null", () => {
     expect(appHostFor("acme.open-artifacts-staging.app", "staging")).toBe(
       "acme.open-artifacts-staging.app",

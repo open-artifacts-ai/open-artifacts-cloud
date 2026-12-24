@@ -152,6 +152,7 @@ describe("wrangler.jsonc", () => {
         ACCOUNT_ID: `{{ACCOUNT_ID_${E}}}`,
         // Literal, not filled: the Workflow refuses anything but these two.
         OA_ENV: env,
+        CUSTOM_DOMAINS_DEPLOY: `{{CUSTOM_DOMAINS_DEPLOY_${E}}}`,
         // #1299 part 6: staging only, exact slugs; prod has no such key.
         ...(env === "staging"
           ? {

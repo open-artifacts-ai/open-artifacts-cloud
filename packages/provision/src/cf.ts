@@ -51,6 +51,15 @@ export interface TurnstileWidget {
   secret?: string;
 }
 
+export interface CustomHostnameInfo {
+  id: string;
+  hostname: string;
+  status: string;
+  ssl?: {
+    status?: string;
+  };
+}
+
 export interface Cf {
   readonly accountId: string;
   tokenVerify(): Promise<TokenInfo>;
@@ -142,6 +151,26 @@ export interface Cf {
     domains: string[];
     mode: "managed";
   }): Promise<{ sitekey: string; secret: string }>;
+  /** PUT a Turnstile widget's allowed domains list. */
+  turnstileUpdateDomains(
+    widget: TurnstileWidget,
+    domains: string[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<TurnstileWidget>;
+  /** Look up a zone ID by exact zone name on this account (read-only). */
+  zoneIdByName(zoneName: string): Promise<string | null>;
+  /** List Cloudflare for SaaS Custom Hostnames matching `hostname` on `zoneId` (read-only). */
+  listCustomHostnamesByName(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameInfo[]>;
+  /** Create a Cloudflare for SaaS Custom Hostname (ssl: txt/dv) on `zoneId`. */
+  createCustomHostname(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameInfo>;
+  /** Delete a Cloudflare for SaaS Custom Hostname by ID on `zoneId` (404 treated as already deleted). */
+  deleteCustomHostname(zoneId: string, id: string): Promise<void>;
   /**
    * Reads of an env's releases bucket (platformNames(env).releases),
    * account-scoped REST routes only. null when the object does not exist.
@@ -280,6 +309,8 @@ type CallInit = {
   maxBytes?: number;
   /** One try only: a create that is not idempotent (the caller re-lists first). */
   once?: boolean;
+  /** Optional abort signal bounding the request lifetime (e.g. lock lease TTL). */
+  signal?: AbortSignal;
 };
 
 /** The body, refused as soon as it passes `max` bytes (content-length or streamed). */
@@ -376,11 +407,21 @@ export function cfClient(o: {
     }
     let last: CfError | undefined;
     for (let i = 0; i < (init.once ? 1 : TRIES); i++) {
+      if (init.signal?.aborted)
+        throw init.signal.reason ?? new Error("aborted");
       if (i > 0) await sleep(500 * 2 ** (i - 1));
+      if (init.signal?.aborted)
+        throw init.signal.reason ?? new Error("aborted");
       let res: Response;
       try {
-        res = await f(`${API}${path}`, { method, headers, body });
+        res = await f(`${API}${path}`, {
+          method,
+          headers,
+          body,
+          ...(init.signal ? { signal: init.signal } : {}),
+        });
       } catch (e) {
+        if (init.signal?.aborted) throw init.signal.reason ?? e;
         last = new CfError(method, route, 0, `network: ${(e as Error).name}`);
         continue;
       }
@@ -820,6 +861,121 @@ export function cfClient(o: {
       if (typeof r?.sitekey !== "string" || typeof r?.secret !== "string")
         throw new Error("Turnstile create returned no sitekey or secret");
       return { sitekey: r.sitekey, secret: r.secret };
+    },
+    async turnstileUpdateDomains(widget, domains, opts) {
+      const r = await result<TurnstileWidget>(
+        "PUT",
+        `${acct}/challenges/widgets/${seg(widget.sitekey)}`,
+        {
+          json: {
+            name: widget.name,
+            mode: widget.mode ?? "managed",
+            domains,
+          },
+          once: true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      );
+      return {
+        sitekey: r?.sitekey ?? widget.sitekey,
+        name: r?.name ?? widget.name,
+        domains: Array.isArray(r?.domains) ? r.domains.map(String) : domains,
+        ...(typeof r?.mode === "string"
+          ? { mode: r.mode }
+          : widget.mode
+            ? { mode: widget.mode }
+            : {}),
+      };
+    },
+    async zoneIdByName(zoneName) {
+      const r = await result<
+        { id?: unknown; name?: unknown; account?: { id?: unknown } }[]
+      >("GET", `/zones?name=${seg(zoneName)}&account.id=${seg(o.accountId)}`);
+      const hits = (Array.isArray(r) ? r : []).filter(
+        (z) =>
+          z?.name === zoneName &&
+          typeof z.id === "string" &&
+          (!z.account?.id || z.account.id === o.accountId),
+      );
+      return hits.length === 1 ? (hits[0]?.id as string) : null;
+    },
+    async listCustomHostnamesByName(zoneId, hostname) {
+      const r = await result<
+        {
+          id?: unknown;
+          hostname?: unknown;
+          status?: unknown;
+          ssl?: { status?: unknown };
+        }[]
+      >(
+        "GET",
+        `/zones/${seg(zoneId)}/custom_hostnames?hostname=${seg(hostname)}`,
+      );
+      if (!Array.isArray(r)) return [];
+      return r
+        .filter(
+          (h) =>
+            typeof h?.id === "string" &&
+            typeof h.hostname === "string" &&
+            typeof h.status === "string",
+        )
+        .map((h) => ({
+          id: h.id as string,
+          hostname: h.hostname as string,
+          status: h.status as string,
+          ...(h.ssl && typeof h.ssl === "object"
+            ? {
+                ssl: {
+                  ...(typeof h.ssl.status === "string"
+                    ? { status: h.ssl.status }
+                    : {}),
+                },
+              }
+            : {}),
+        }));
+    },
+    async createCustomHostname(zoneId, hostname) {
+      const r = await result<{
+        id?: unknown;
+        hostname?: unknown;
+        status?: unknown;
+        ssl?: { status?: unknown };
+      }>("POST", `/zones/${seg(zoneId)}/custom_hostnames`, {
+        json: { hostname, ssl: { method: "txt", type: "dv" } },
+        once: true,
+      });
+      if (
+        typeof r?.id !== "string" ||
+        r.id.length === 0 ||
+        typeof r.hostname !== "string" ||
+        typeof r.status !== "string"
+      ) {
+        throw new Error(
+          `createCustomHostname(${hostname}): Cloudflare returned malformed record`,
+        );
+      }
+      return {
+        id: r.id,
+        hostname: r.hostname,
+        status: r.status,
+        ...(r.ssl && typeof r.ssl === "object"
+          ? {
+              ssl: {
+                ...(typeof r.ssl.status === "string"
+                  ? { status: r.ssl.status }
+                  : {}),
+              },
+            }
+          : {}),
+      };
+    },
+    async deleteCustomHostname(zoneId, id) {
+      await call(
+        "DELETE",
+        `/zones/${seg(zoneId)}/custom_hostnames/${seg(id)}`,
+        {},
+        [404],
+      );
     },
   };
 }

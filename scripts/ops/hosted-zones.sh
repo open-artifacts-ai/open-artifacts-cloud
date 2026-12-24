@@ -151,11 +151,23 @@ if [ "$env" = staging ] || { [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-
     say "oa-$P-mcp-gateway does not exist yet: its route (mcp.$APP/*) is left out"
   fi
 fi
+# (cloud #1090), gated behind CUSTOM_DOMAINS_DEPLOY=on (from optional
+# custom_domains_deploy in .github/hosted/<env>.json; off/absent by default
+# until Cloudflare for SaaS is enabled in the Dashboard): catch-all route to
+# dispatch alongside higher-specificity auth/directory/admin/api/signup/billing/mcp
+# routes, plus fallback.<app> DNS and SaaS fallback_origin.
+if [ "${CUSTOM_DOMAINS_DEPLOY:-}" = on ]; then
+  ROUTES+=("$APP_ZONE */* oa-$P-dispatch")
+fi
 EXPECTED=()
 for pair in "$APP:$APP_ZONE" "$PAGE:$PAGE_ZONE"; do
   EXPECTED+=("dns ${pair#*:} ${pair%%:*}")
   for s in "${SETTINGS[@]}"; do EXPECTED+=("setting ${pair#*:} ${s%%:*} ${s#*:}"); done
 done
+if [ "${CUSTOM_DOMAINS_DEPLOY:-}" = on ]; then
+  EXPECTED+=("dns_fallback $APP_ZONE $APP")
+  EXPECTED+=("fallback_origin $APP_ZONE fallback.$APP")
+fi
 for r in "${ROUTES[@]}"; do EXPECTED+=("route $r"); done
 
 # inspect <report>: reads only. Fills CHANGES with what differs from the
@@ -163,7 +175,7 @@ for r in "${ROUTES[@]}"; do EXPECTED+=("route $r"); done
 # our patterns on another Worker, or another route our patterns match. With
 # report, each line goes to the summary.
 inspect() {
-  local rep="$1" pair name zid base wild s k v cur r rz pat scr have routes foreign
+  local rep="$1" pair name zid base wild s k v cur r rz pat scr have routes foreign fb_dns fb_raw fb_cur
   CHANGES=()
   for pair in "$APP:$APP_ZONE" "$PAGE:$PAGE_ZONE"; do
     name="${pair%%:*}"
@@ -188,6 +200,35 @@ inspect() {
       fi
     done
   done
+  if [ "${CUSTOM_DOMAINS_DEPLOY:-}" = on ]; then
+    fb_dns="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/dns_records?name=fallback.$APP" | must "read the fallback record on $APP" |
+      jq -c '[.result[] | {type, content, proxied}]')"
+    case "$fb_dns" in
+      '[]') CHANGES+=("dns_fallback $APP_ZONE $APP"); [ -z "$rep" ] || say "$APP: create AAAA fallback -> 100:: (proxied)" ;;
+      "$WILD") [ -z "$rep" ] || say "$APP: AAAA fallback -> 100:: ok" ;;
+      *) echo "$APP has a different fallback record: $fb_dns; refusing" >&2; exit 1 ;;
+    esac
+    fb_raw="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/custom_hostnames/fallback_origin")" ||
+      { echo "read fallback_origin on $APP failed: no answer; refusing" >&2; exit 1; }
+    if [ "$(jq -r '.success' <<< "$fb_raw" 2> /dev/null)" = true ]; then
+      fb_cur="$(jq -r '.result.origin // ""' <<< "$fb_raw")"
+      if [ "$fb_cur" = "fallback.$APP" ]; then
+        [ -z "$rep" ] || say "$APP: fallback_origin = fallback.$APP ok"
+      elif [ -z "$fb_cur" ]; then
+        CHANGES+=("fallback_origin $APP_ZONE fallback.$APP")
+        [ -z "$rep" ] || say "$APP: set fallback_origin -> fallback.$APP"
+      else
+        echo "$APP has a different fallback_origin: $fb_cur; refusing" >&2
+        exit 1
+      fi
+    elif [ "$(jq -r '.success == false and ([.errors[]?.code] | index(1436) != null)' <<< "$fb_raw" 2> /dev/null)" = true ]; then
+      CHANGES+=("fallback_origin $APP_ZONE fallback.$APP")
+      [ -z "$rep" ] || say "$APP: set fallback_origin -> fallback.$APP"
+    else
+      echo "read fallback_origin on $APP failed: $(jq -c '.errors' <<< "$fb_raw" 2> /dev/null || echo 'unparsable response'); refusing" >&2
+      exit 1
+    fi
+  fi
   for zid in "$APP_ZONE" "$PAGE_ZONE"; do
     routes="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$zid/workers/routes" | must "list routes" | jq -c '[.result[] | {pattern, script}]')"
     for r in "${ROUTES[@]}"; do
@@ -208,6 +249,10 @@ inspect() {
     # a more specific route would take traffic from ours.
     while IFS= read -r foreign; do
       [ -n "$foreign" ] || continue
+      if [ "$zid" = "$APP_ZONE" ] && [ "$foreign" = "*/*" ] && [ "${CUSTOM_DOMAINS_DEPLOY:-}" != on ]; then
+        echo "route $foreign exists, but custom_domains_deploy is off in .github/hosted/$env.json (it was on): remove the route by hand (dashboard > $APP > Workers Routes), or set custom_domains_deploy to on; refusing" >&2
+        exit 1
+      fi
       for r in "${ROUTES[@]}"; do
         read -r rz pat scr <<< "$r"
         [ "$rz" = "$zid" ] || continue
@@ -246,6 +291,12 @@ for c in ${CHANGES[@]+"${CHANGES[@]}"}; do
     dns)
       cf "$CLOUDFLARE_API_TOKEN" POST "$CF/zones/$zid/dns_records" -d '{"type":"AAAA","name":"*","content":"100::","proxied":true}' |
         must "create AAAA * on $a" > /dev/null ;;
+    dns_fallback)
+      cf "$CLOUDFLARE_API_TOKEN" POST "$CF/zones/$zid/dns_records" -d '{"type":"AAAA","name":"fallback","content":"100::","proxied":true}' |
+        must "create AAAA fallback on $a" > /dev/null ;;
+    fallback_origin)
+      cf "$CLOUDFLARE_API_TOKEN" PUT "$CF/zones/$zid/custom_hostnames/fallback_origin" -d "{\"origin\":\"$a\"}" |
+        must "set fallback_origin on $APP" > /dev/null ;;
     setting)
       got="$(cf "$CLOUDFLARE_API_TOKEN" PATCH "$CF/zones/$zid/settings/$a" -d "{\"value\":$b}" | must "set $a" | jq -c '.result.value')"
       [ "$got" = "$b" ] || { echo "$a is $got after the change, not $b" >&2; exit 1; } ;;

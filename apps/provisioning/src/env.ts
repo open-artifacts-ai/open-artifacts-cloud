@@ -193,4 +193,6 @@ export interface Env {
   STAGING_BUS_SLUGS?: string;
   /** "1" turns the referral invites feature on (#862); else every referral route is the plain 404. */
   REFERRAL_INVITES?: string;
+  /** "on" enables hosted custom subdomains (cloud #1090); anything else fails closed. */
+  CUSTOM_DOMAINS_DEPLOY?: string;
 }

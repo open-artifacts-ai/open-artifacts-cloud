@@ -7,10 +7,11 @@ import { GATE_INSTALL_HEADER } from "@oa/broker-core/gate-header";
 import {
   appHostFor,
   HOSTED_DOMAINS,
-  isAppHost,
+  isCustomAppHost,
   isInstallId,
   names,
   type Env as OaEnv,
+  parseHostsValue,
 } from "@oa/provision/names";
 
 import {
@@ -25,6 +26,7 @@ type Env = SharedBindings<Fetcher> & {
   BILLING?: Fetcher;
   LOGIN?: Fetcher;
   DISPATCHER?: DispatchNamespace;
+  HOSTS?: KVNamespace;
   OA_ENV: OaEnv;
 };
 type Props = { installId: string };
@@ -71,6 +73,7 @@ export async function requestSharingProps(
   installId: string,
   env: Pick<Env, "LOGIN" | "OA_ENV">,
   req: Request,
+  appHost?: string,
 ) {
   const props = sharingProps(gates, installId, env);
   if (
@@ -80,8 +83,11 @@ export async function requestSharingProps(
   )
     return props;
   const { hostname, pathname } = new URL(req.url);
+  const reqHost = hostname.toLowerCase().replace(/\.$/, "");
+  const effectiveAppHost = appHost ?? appHostFor(reqHost, env.OA_ENV) ?? "";
   if (
-    !isAppHost(hostname, env.OA_ENV) ||
+    !effectiveAppHost ||
+    reqHost !== effectiveAppHost ||
     !(
       (pathname === "/api/v1/me" &&
         (req.method === "GET" || req.method === "PATCH")) ||
@@ -155,10 +161,26 @@ async function deliver(
   if (
     target.origin !== proof.destination ||
     target.protocol !== "https:" ||
-    target.port ||
-    appHostFor(target.hostname, env.OA_ENV) !== target.hostname
+    target.port
   )
     return empty(404);
+  const isDefaultAppHost =
+    appHostFor(target.hostname, env.OA_ENV) === target.hostname;
+  if (!isDefaultAppHost) {
+    if (!isCustomAppHost(target.hostname, env.OA_ENV) || !env.HOSTS)
+      return empty(404);
+    const parsed = parseHostsValue(
+      await env.HOSTS.get(target.hostname, { cacheTtl: 60 }),
+    );
+    if (
+      !parsed ||
+      parsed.mode !== "serving" ||
+      parsed.installId !== installId ||
+      (parsed.appHost ?? appHostFor(target.hostname, env.OA_ENV)) !==
+        target.hostname
+    )
+      return empty(404);
+  }
   // No incoming credentials, request headers, cookies, destination URL or
   // raw response headers are forwarded. The tenant gets only its own gate.
   if (!env.BILLING || !gates.BillingGate || !gates.SharingGate)

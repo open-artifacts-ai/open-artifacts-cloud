@@ -1,3 +1,4 @@
+import { formatHostsRedirect, formatHostsValue } from "@oa/provision/names";
 import { normalizeHost } from "@oa/shared";
 import { describe, expect, it, vi } from "vitest";
 import dispatch, { type Env, hostOf } from "../src/index.js";
@@ -1128,4 +1129,209 @@ describe("staging fixture activity", () => {
       }
     },
   );
+});
+
+describe("custom subdomains (cloud #1090)", () => {
+  const customHost = "artifacts.finqore.com";
+  const contentHost = "finqore.open-artifacts-staging.page";
+  const legacyHost = "finqore.open-artifacts-staging.app";
+
+  it("308 permanently redirects legacy <slug>.<app> with path & query, cache-control: no-store, never calling tenant", async () => {
+    const f = fakes({
+      [legacyHost]: formatHostsRedirect({ id: A, redirectTo: customHost }),
+    });
+    const res = await call(
+      f.env,
+      `https://${legacyHost}/a/123?tab=preview&x=1`,
+      {
+        headers: {
+          cookie: "__Host-oa_session=secret",
+          authorization: "Bearer secret",
+        },
+      },
+    );
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toBe(
+      `https://${customHost}/a/123?tab=preview&x=1`,
+    );
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(f.scripts).toEqual([]);
+    expect(f.seen).toEqual([]);
+  });
+
+  it("fails closed 404 when serving JSON carries an appHost from another env", async () => {
+    const f = fakes({
+      [customHost]: formatHostsValue({
+        id: A,
+        topology: "shared",
+        mode: "serving",
+        appHost: "finqore.open-artifacts.app",
+        slug: "finqore",
+      }),
+    });
+    const res = await call(f.env, `https://${customHost}/api/v1/me`);
+    expect(res.status).toBe(404);
+    expect(f.scripts).toEqual([]);
+  });
+
+  it("propagates canonical appHost and slug (not appHost.split('.')[0]) to BillingGate, LoginGate, and requestSharingProps", async () => {
+    const servingVal = formatHostsValue({
+      id: A,
+      topology: "shared",
+      mode: "serving",
+      appHost: customHost,
+      slug: "finqore",
+    });
+    const seenProps: Record<string, unknown>[] = [];
+    const f = fakes({
+      [customHost]: servingVal,
+      [contentHost]: servingVal,
+    });
+    f.env.LOGIN = {
+      fetch: async () => new Response(null, { status: 204 }),
+    } as unknown as Env["LOGIN"];
+    f.env.LOGIN_CHANGE_SLUGS = "finqore";
+    f.env.TENANT_CONFIG = {
+      fetch: async () =>
+        Response.json({
+          installId: A,
+          vars: {
+            APP_HOST: customHost,
+            CONTENT_HOST: contentHost,
+            SESSION_SECRET: "s",
+            CONTENT_SIGNING_KEY: "c",
+            OWNER_EMAIL: "owner@finqore.com",
+          },
+        }),
+    };
+    f.env.SHARED_APP = {
+      forTenant: async (props: Record<string, unknown>) => {
+        seenProps.push(props);
+        return { fetch: async () => Response.json({ ok: true }) };
+      },
+    } as unknown as Env["SHARED_APP"];
+
+    // 1. Request on custom app host gets canonical appHost, slug="finqore" (LOGIN_EDITABLE), AND SHARING_HOME_URL.
+    const rApp = await call(f.env, `https://${customHost}/api/v1/me`);
+    expect(rApp.status).toBe(200);
+    expect(seenProps[0]).toMatchObject({
+      BILLING: { billingGate: { installId: A, appHost: customHost } },
+      LOGIN_EDITABLE: true,
+      SHARING_HOME_URL: "https://signup.open-artifacts-staging.app/sharing",
+    });
+
+    // 2. Request on <slug>.open-artifacts-staging.page gets canonical appHost & slug="finqore", but NO SHARING_HOME_URL.
+    const rContent = await call(f.env, `https://${contentHost}/api/v1/me`);
+    expect(rContent.status).toBe(200);
+    expect(seenProps[1]).toMatchObject({
+      BILLING: { billingGate: { installId: A, appHost: customHost } },
+      LOGIN_EDITABLE: true,
+    });
+    expect(seenProps[1]).not.toHaveProperty("SHARING_HOME_URL");
+  });
+
+  it("SharingGate delivers to a verified custom subdomain via HOSTS KV and rejects unmapped/mismatched hosts", async () => {
+    const servingVal = formatHostsValue({
+      id: B,
+      topology: "shared",
+      mode: "serving",
+      appHost: customHost,
+      slug: "finqore",
+    });
+    let deliveredTo: string | null = null;
+    const makeEnv = (hostsMap: Record<string, string>) => {
+      const f = fakes(hostsMap);
+      f.env.LOGIN = {
+        fetch: async () =>
+          Response.json({
+            installId: B,
+            topology: "shared",
+            op: "accept",
+            proof: {
+              source: "https://acme.open-artifacts-staging.app",
+              destination: `https://${customHost}`,
+              x: "pub",
+              digest: "dig",
+              expires: Math.floor(Date.now() / 1000) + 60,
+              home: true,
+            },
+          }),
+      } as unknown as Env["LOGIN"];
+      f.env.TENANT_CONFIG = {
+        fetch: async () =>
+          Response.json({
+            installId: B,
+            vars: {
+              APP_HOST: customHost,
+              CONTENT_HOST: contentHost,
+              SESSION_SECRET: "s",
+              CONTENT_SIGNING_KEY: "c",
+              OWNER_EMAIL: "owner@finqore.com",
+            },
+          }),
+      };
+      f.env.SHARED_APP = {
+        forTenant: async () => ({
+          fetch: async (req: Request) => {
+            deliveredTo = req.url;
+            return new Response(null, { status: 204 });
+          },
+        }),
+      } as unknown as Env["SHARED_APP"];
+      return f.env;
+    };
+
+    const gateReq = () =>
+      new Request("https://sharing.oa.internal/xshare/v1/requests", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+    const gateExports = ctx.exports as unknown as Parameters<
+      typeof passSharingGate
+    >[3];
+    const wait = { waitUntil: () => {} };
+
+    // Verified custom host serving B -> 204 delivered.
+    const ok = await passSharingGate(
+      gateReq(),
+      makeEnv({ [customHost]: servingVal }),
+      { installId: A },
+      gateExports,
+      wait,
+    );
+    expect(ok.status).toBe(204);
+    expect(deliveredTo).toBe(`https://${customHost}/xshare/v1/requests`);
+
+    // Missing in HOSTS KV -> 404.
+    deliveredTo = null;
+    const missing = await passSharingGate(
+      gateReq(),
+      makeEnv({}),
+      { installId: A },
+      gateExports,
+      wait,
+    );
+    expect(missing.status).toBe(404);
+    expect(deliveredTo).toBeNull();
+
+    // Mapped to a different install (A instead of B) -> 404.
+    const wrongOwner = await passSharingGate(
+      gateReq(),
+      makeEnv({
+        [customHost]: formatHostsValue({
+          id: A,
+          topology: "shared",
+          mode: "serving",
+          appHost: customHost,
+          slug: "acme",
+        }),
+      }),
+      { installId: A },
+      gateExports,
+      wait,
+    );
+    expect(wrongOwner.status).toBe(404);
+    expect(deliveredTo).toBeNull();
+  });
 });

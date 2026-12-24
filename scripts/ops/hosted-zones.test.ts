@@ -43,12 +43,29 @@ case "$path" in
     case "$q" in *"&account.id=$STUB_ACCT") ;; *) echo '{"success":false}'; exit 0 ;; esac
     case "$n" in *.page) id="$PAGEZ" ;; *) id="$APPZ" ;; esac
     ok "[{\\"id\\":\\"$id\\",\\"name\\":\\"$n\\",\\"account\\":{\\"id\\":\\"\${ZONE_OWNER:-$STUB_ACCT}\\"}}]" ;;
+  /zones/*/dns_records\\?name=fallback.*)
+    z="\${path#/zones/}"; z="\${z%%/*}"; ok "$(cat "$STATE/fallback-$z.json" 2>/dev/null || echo '[]')" ;;
   /zones/*/dns_records\\?name=*)
     z="\${path#/zones/}"; z="\${z%%/*}"; ok "$(cat "$STATE/wild-$z.json" 2>/dev/null || echo '[]')" ;;
   /zones/*/dns_records)
     z="\${path#/zones/}"; z="\${z%%/*}"
-    [ "$DROP" = dns ] || echo '[{"type":"AAAA","content":"100::","proxied":true}]' > "$STATE/wild-$z.json"
+    if [[ "$body" == *'"name":"fallback"'* ]]; then
+      [ "$DROP" = dns_fallback ] || echo '[{"type":"AAAA","content":"100::","proxied":true}]' > "$STATE/fallback-$z.json"
+    else
+      [ "$DROP" = dns ] || echo '[{"type":"AAAA","content":"100::","proxied":true}]' > "$STATE/wild-$z.json"
+    fi
     ok '{}' ;;
+  /zones/*/custom_hostnames/fallback_origin)
+    z="\${path#/zones/}"; z="\${z%%/*}"
+    f="$STATE/fallback-origin-$z.json"
+    if [ "$m" = PUT ]; then
+      [ "$DROP" = fallback_origin ] || printf '%s' "$body" > "$f"
+      ok "$(cat "$f" 2>/dev/null || echo "$body")"
+    elif [ -f "$f" ]; then
+      ok "$(cat "$f")"
+    else
+      echo '{"success":false,"errors":[{"code":1436,"message":"Custom Hostname Fallback Origin not found"}]}'
+    fi ;;
   /zones/*/settings/*)
     z="\${path#/zones/}"; z="\${z%%/*}"; k="\${path##*/}"
     if [ "$m" = PATCH ]; then v="\${body#*:}"; v="\${v%\\}}"
@@ -613,6 +630,93 @@ describe("hosted-zones.sh", () => {
         expect(r.code, mode).toBe(1);
         expect(r.err).toContain("mcp_gateway_deploy is off");
         expect(r.err).toContain("remove the route by hand");
+        expect(r.writes).toEqual([]);
+      }
+    });
+  });
+
+  describe("Cloudflare for SaaS fallback origin and */* route (CUSTOM_DOMAINS_DEPLOY=on, cloud #1090)", () => {
+    it("omits fallback DNS, fallback_origin, and */* when CUSTOM_DOMAINS_DEPLOY is unset or off", () => {
+      for (const extra of [
+        {},
+        { CUSTOM_DOMAINS_DEPLOY: "off" },
+        { CUSTOM_DOMAINS_DEPLOY: "" },
+      ] as Record<string, string>[]) {
+        const r = setup().run("apply", "prod", extra);
+        expect(r.code, r.err).toBe(0);
+        expect(r.out).not.toContain("fallback");
+        expect(r.out).not.toContain("*/*");
+        expect(r.writes.filter((w) => w.includes("fallback_origin"))).toEqual(
+          [],
+        );
+      }
+    });
+
+    it("plans, applies, and reads back fallback AAAA, fallback_origin, and */* -> oa-p-dispatch when CUSTOM_DOMAINS_DEPLOY=on", () => {
+      const plan = setup().run("plan", "prod", { CUSTOM_DOMAINS_DEPLOY: "on" });
+      expect(plan.code, plan.err).toBe(0);
+      expect(plan.writes).toEqual([]);
+      expect(plan.out).toContain(
+        "open-artifacts.app: create AAAA fallback -> 100:: (proxied)",
+      );
+      expect(plan.out).toContain(
+        "open-artifacts.app: set fallback_origin -> fallback.open-artifacts.app",
+      );
+      expect(plan.out).toContain("route */* -> oa-p-dispatch: add");
+
+      const apply = setup().run("apply", "prod", {
+        CUSTOM_DOMAINS_DEPLOY: "on",
+      });
+      expect(apply.code, apply.err).toBe(0);
+      expect(apply.writes).toContain(
+        `WRITE POST /zones/${APPZ}/dns_records {"type":"AAAA","name":"fallback","content":"100::","proxied":true}`,
+      );
+      expect(apply.writes).toContain(
+        `WRITE PUT /zones/${APPZ}/custom_hostnames/fallback_origin {"origin":"fallback.open-artifacts.app"}`,
+      );
+      expect(apply.writes).toContain(
+        `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"*/*","script":"oa-p-dispatch"}`,
+      );
+      expect(apply.out).toContain(
+        "applied and read back: matches the expected set",
+      );
+      clean(apply);
+    });
+
+    it("refuses a different fallback DNS record or different fallback_origin before any write", () => {
+      const badDns = setup({
+        ...DONE,
+        [`fallback-${APPZ}.json`]:
+          '[{"type":"A","content":"192.0.2.1","proxied":true}]',
+      }).run("apply", "prod", { CUSTOM_DOMAINS_DEPLOY: "on" });
+      expect(badDns.code).toBe(1);
+      expect(badDns.err).toContain("has a different fallback record");
+      expect(badDns.writes).toEqual([]);
+
+      const badOrigin = setup({
+        ...DONE,
+        [`fallback-${APPZ}.json`]: WILD,
+        [`fallback-origin-${APPZ}.json`]: '{"origin":"other.example.com"}',
+      }).run("apply", "prod", { CUSTOM_DOMAINS_DEPLOY: "on" });
+      expect(badOrigin.code).toBe(1);
+      expect(badOrigin.err).toContain("has a different fallback_origin");
+      expect(badOrigin.writes).toEqual([]);
+    });
+
+    it("refuses a leftover */* route when CUSTOM_DOMAINS_DEPLOY is off", () => {
+      const files = {
+        ...DONE,
+        [`routes-${APPZ}.json`]: JSON.stringify([
+          ...JSON.parse(DONE[`routes-${APPZ}.json`] as string),
+          { pattern: "*/*", script: "oa-p-dispatch" },
+        ]),
+      };
+      for (const mode of ["plan", "apply"]) {
+        const r = setup(files).run(mode, "prod", {
+          CUSTOM_DOMAINS_DEPLOY: "off",
+        });
+        expect(r.code, mode).toBe(1);
+        expect(r.err).toContain("custom_domains_deploy is off");
         expect(r.writes).toEqual([]);
       }
     });
