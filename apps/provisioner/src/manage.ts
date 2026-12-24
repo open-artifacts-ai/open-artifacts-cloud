@@ -130,13 +130,16 @@ import {
 import { redlineArgs, redlineCreds } from "./redline.js";
 import {
   cleanupStaleCustomDomainHost,
+  commitCustomDomainAttach,
   commitCustomDomainDb,
+  createCustomDomainAttach,
   cutCustomDomainSessions,
   fenceShared,
   publish,
   publishCustomDomain,
   purgeRetainedShared,
   purgeShared,
+  reserveCustomDomainAttach,
   setSharedMode,
   setupCustomDomainProvider,
 } from "./shared.js";
@@ -186,7 +189,7 @@ export type ManageJob = {
   replacementProof?: true;
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
-  customDomain?: { customHost: string | null };
+  customDomain?: { customHost: string | null; attachOnly?: boolean };
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -902,6 +905,45 @@ async function operate(
       }
       if (job.customDomain) {
         const cd = job.customDomain;
+        if (cd.attachOnly) {
+          const hostname = cd.customHost as string;
+          const reserved = await jobStep(
+            ctx,
+            step,
+            jobId,
+            "custom_domain_attach_reserve",
+            LEASED_STEP,
+            () => reserveCustomDomainAttach(ctx, job.installId, hostname),
+            "update_vars",
+          );
+          if (!reserved.alreadyOwned) {
+            const created = await jobStep(
+              ctx,
+              step,
+              jobId,
+              "custom_domain_attach_create",
+              LEASED_STEP,
+              () => createCustomDomainAttach(ctx, job.installId, hostname),
+              "update_vars",
+            );
+            await jobStep(
+              ctx,
+              step,
+              jobId,
+              "custom_domain_attach_link",
+              LEASED_STEP,
+              () =>
+                commitCustomDomainAttach(
+                  ctx,
+                  job.installId,
+                  hostname,
+                  created.customHostnameId,
+                ),
+              "update_vars",
+            );
+          }
+          break;
+        }
         if (cd.customHost !== null) {
           await jobStep(
             ctx,
@@ -1481,6 +1523,12 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
   } else if (customDomain) {
     if (ctx.env.CUSTOM_DOMAINS_DEPLOY !== "on")
       throw refused("custom domains are disabled");
+    const attachOnly = args.attachOnly === true;
+    if (
+      (args.attachOnly !== undefined && typeof args.attachOnly !== "boolean") ||
+      (attachOnly && args.customHost === null)
+    )
+      throw refused("Invalid custom domain change");
     if (
       st.state !== "active" ||
       st.active_job_id !== jobId ||
@@ -1833,6 +1881,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       if (customDomain) {
         out.customDomain = {
           customHost: args.customHost as string | null,
+          ...(args.attachOnly === true ? { attachOnly: true } : {}),
         };
         break;
       }

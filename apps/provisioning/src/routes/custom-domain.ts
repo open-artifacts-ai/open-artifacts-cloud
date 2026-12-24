@@ -21,6 +21,7 @@ const action = "install.set_custom_domain";
 const bodySchema = z
   .object({
     customHost: z.string().nullable(),
+    attachOnly: z.boolean().optional(),
     confirmSlug: z.string(),
     reason: z.string().trim().min(8).max(500),
     requestId: z.string().regex(REQUEST_ID_RE),
@@ -59,7 +60,13 @@ export async function setCustomDomain(
       typeof body === "function" ? await body() : body,
     );
     if (!parsed.success) throw new ApiError("invalid_input");
-    const { customHost, confirmSlug, reason, requestId } = parsed.data;
+    const { customHost, attachOnly, confirmSlug, reason, requestId } =
+      parsed.data;
+    if (attachOnly && customHost === null)
+      throw new ApiError(
+        "invalid_input",
+        "attachOnly requires a non-null customHost",
+      );
     if (customHost !== null && !isCustomAppHost(customHost, env.OA_ENV))
       throw new ApiError(
         "invalid_input",
@@ -79,7 +86,10 @@ export async function setCustomDomain(
     const row = await loadStatus(env, installId);
     if (!row) throw new ApiError("not_found");
     if (confirmSlug !== row.slug) throw new ApiError("confirm_mismatch");
-    if (row.active_job_id) throw new ApiError("job_in_progress");
+    if (row.active_job_id)
+      throw new ApiError("job_in_progress", "a job is running", {
+        jobId: row.active_job_id,
+      });
     if (
       row.state !== "active" ||
       row.install_state !== "active" ||
@@ -125,6 +135,16 @@ export async function setCustomDomain(
           "slug_taken",
           "customHost is owned by another install",
         );
+      const installOwner = await env.PLATFORM_DB.prepare(
+        "SELECT id FROM installs WHERE app_host = ?",
+      )
+        .bind(customHost)
+        .first<{ id: string }>();
+      if (installOwner && installOwner.id !== installId)
+        throw new ApiError(
+          "slug_taken",
+          "customHost is owned by another install",
+        );
     }
     return await accept(w, {
       before: [
@@ -146,9 +166,19 @@ export async function setCustomDomain(
                  ) AND NOT EXISTS (
                    SELECT 1 FROM custom_domain_claims c
                    WHERE c.host = ? AND c.install_id != ?
+                 ) AND NOT EXISTS (
+                   SELECT 1 FROM hosts h
+                   WHERE h.host = ? AND h.install_id != ?
+                 ) AND NOT EXISTS (
+                   SELECT 1 FROM installs i
+                   WHERE i.app_host = ? AND i.id != ?
                  )`,
                 installId,
                 customHost,
+                customHost,
+                installId,
+                customHost,
+                installId,
                 customHost,
                 installId,
               ),
@@ -161,10 +191,20 @@ export async function setCustomDomain(
         args: {
           action: CUSTOM_DOMAIN_ACTION,
           customHost,
+          ...(attachOnly ? { attachOnly: true } : {}),
           reason,
         },
       },
       async onConflict() {
+        const open = await env.PLATFORM_DB.prepare(
+          "SELECT id FROM jobs WHERE install_id = ? AND status IN ('queued', 'running') LIMIT 1",
+        )
+          .bind(installId)
+          .first<{ id: string }>();
+        if (open)
+          throw new ApiError("job_in_progress", "a job is running", {
+            jobId: open.id,
+          });
         throw new ApiError("invalid_state");
       },
     });

@@ -248,7 +248,7 @@ export const HOSTED_TOOLS: readonly HostedTool[] = [
   {
     name: CUSTOM_DOMAIN_TOOL,
     description:
-      "Bind a verified custom subdomain (e.g. artifacts.finqore.com) to an active shared workspace, or pass customHost: null to unbind back to <slug>.<app_domain>. Atomically rotates APP_HOST in sealed workspace config, installs, hosts, broker registries, and HOSTS KV.",
+      "Reserve and create a pre-DNS custom subdomain (attachOnly: true), bind a verified custom subdomain (e.g. artifacts.finqore.com) to an active shared workspace, or pass customHost: null to unbind back to <slug>.<app_domain>. Serialized per install; activation atomically rotates APP_HOST in sealed workspace config, installs, hosts, broker registries, and HOSTS KV.",
     input: SetCustomDomainInput,
     annotations: { ...WRITE, idempotentHint: true, destructiveHint: true },
     async run(env, principal, { id, ...body }, client) {

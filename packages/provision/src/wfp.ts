@@ -1354,6 +1354,7 @@ export const CF_WRITES: ReadonlySet<string> = new Set([
   "assetsUpload",
   "turnstileCreate",
   "turnstileUpdateDomains",
+  "createCustomHostname",
   "deleteCustomHostname",
 ]);
 

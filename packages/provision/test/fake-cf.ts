@@ -178,10 +178,21 @@ export class FakeCf {
         id: string;
         hostname: string;
         status: string;
-        ssl?: { status?: string };
+        ownership_verification?: {
+          type?: string;
+          name?: string;
+          value?: string;
+        };
+        ssl?: {
+          status?: string;
+          method?: string;
+          type?: string;
+          validation_records?: { txt_name?: string; txt_value?: string }[];
+        };
       }
     >
   >();
+  private nextCustomHostnameSeq = 0;
   /** DNS TXT answers for Cloudflare DoH (lowercase FQDN -> list of raw TXT strings). */
   readonly dnsTxt = new Map<string, string[]>();
   /**
@@ -473,6 +484,54 @@ export class FakeCf {
           )
         : [];
       return env(list);
+    }
+    if (zm && req.method === "POST") {
+      const zoneId = decodeURIComponent(zm[1] as string);
+      if (![...this.zones.values()].includes(zoneId)) {
+        return fail(404, "zone not found", 1003);
+      }
+      const parsed = (body ? JSON.parse(body) : {}) as {
+        hostname?: unknown;
+        ssl?: { method?: string; type?: string };
+      };
+      if (typeof parsed.hostname !== "string" || !parsed.hostname.trim()) {
+        return fail(400, "invalid hostname", 1400);
+      }
+      const hostname = parsed.hostname.trim().toLowerCase();
+      let map = this.customHostnames.get(zoneId);
+      if (!map) {
+        map = new Map();
+        this.customHostnames.set(zoneId, map);
+      }
+      for (const existing of map.values()) {
+        if (existing.hostname.toLowerCase() === hostname) {
+          return fail(409, "duplicate custom hostname", 1406);
+        }
+      }
+      const id = `ch_${++this.nextCustomHostnameSeq}`;
+      const record = {
+        id,
+        hostname,
+        status: "pending",
+        ownership_verification: {
+          type: "txt",
+          name: `_cf-custom-hostname.${hostname}`,
+          value: `cf-verify-${id}`,
+        },
+        ssl: {
+          status: "pending_validation",
+          method: parsed.ssl?.method ?? "txt",
+          type: parsed.ssl?.type ?? "dv",
+          validation_records: [
+            {
+              txt_name: `_acme-challenge.${hostname}`,
+              txt_value: `dcv-${id}`,
+            },
+          ],
+        },
+      };
+      map.set(id, record);
+      return env(record);
     }
     zm = p.match(/^\/zones\/([^/]+)\/custom_hostnames\/([^/]+)$/);
     if (zm && req.method === "DELETE") {

@@ -6,21 +6,22 @@
 // Cloudflare API mutation or provisioning job submission.
 //
 // Subcommands:
-//   attach   --env staging|prod --install <id> --hostname <host> [--apply]
+//   attach   --env staging|prod --install <id> --hostname <host> [--apply] [--reason <text>]
 //   status   --env staging|prod --install <id> [--hostname <host>]
 //   activate --env staging|prod --install <id> --hostname <host> [--apply] [--reason <text>]
 //   unbind   --env staging|prod --install <id> [--apply] [--reason <text>]
 //
 // Environment:
-//   CLOUDFLARE_API_TOKEN   (required; Zone Custom Hostnames Create/Read,
-//                           Turnstile Read, D1 Read/Write, KV Read)
+//   CLOUDFLARE_API_TOKEN   (required; read-only: Zone Custom Hostnames Read,
+//                           Turnstile Read, D1 Read, KV Read)
 //   CLOUDFLARE_ACCOUNT_ID  (required; 32 hex chars)
-//   OA_PROVISIONING_TOKEN  (required for activate --apply and unbind --apply;
-//                           admin OAuth token with BOTH installs:write and
-//                           installs:read scopes — oa-*-provisioner owns all
-//                           Turnstile, CF Custom Hostname cleanup, sealed
-//                           APP_HOST, and HOSTS KV mutations; installs:read
-//                           polls R15 GET /v1/jobs/:id?wait=25000 until done)
+//   OA_PROVISIONING_TOKEN  (required for attach --apply, activate --apply, and
+//                           unbind --apply; admin OAuth token with BOTH
+//                           installs:write and installs:read scopes —
+//                           oa-*-provisioner owns ALL mutations: CF Custom
+//                           Hostname create/delete, D1 claims, Turnstile,
+//                           sealed APP_HOST, and HOSTS KV; installs:read polls
+//                           R15 GET /v1/jobs/:id?wait=25000 until done)
 
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -339,10 +340,6 @@ export interface CustomDomainCfClient {
     zoneId: string,
     hostname: string,
   ): Promise<CustomHostnameRecord | null>;
-  customHostnameCreate(
-    zoneId: string,
-    hostname: string,
-  ): Promise<CustomHostnameRecord>;
   turnstileFind(name: string): Promise<TurnstileWidgetInfo>;
 }
 
@@ -350,6 +347,7 @@ export interface ProvisioningApiClient {
   setCustomDomain(input: {
     installId: string;
     customHost: string | null;
+    attachOnly?: boolean;
     confirmSlug: string;
     reason: string;
     requestId: string;
@@ -702,74 +700,37 @@ export async function runCustomDomain(
       );
     }
     let ch = existing;
+    let jobId: string | undefined;
     if (args.apply && !ch) {
-      const now = (opts.now ?? (() => Date.now()))();
-      // Durably record pre-DNS 'attaching' ownership in D1 BEFORE creating the
-      // CF Custom Hostname so immediate unbind or soft-delete+purge can clean up
-      // the exact owned provider object without touching Turnstile.
-      const reserved = await cf.d1Query<Record<string, unknown>>(
-        dbId,
-        `INSERT INTO custom_domain_claims (install_id, host, state, cf_hostname_id, updated_at)
-         VALUES (?1, ?2, 'attaching', NULL, ?3)
-         ON CONFLICT(install_id) DO UPDATE SET
-           updated_at = excluded.updated_at
-         WHERE custom_domain_claims.host = excluded.host
-           AND custom_domain_claims.state = 'attaching'
-           AND custom_domain_claims.cf_hostname_id IS NULL
-         RETURNING install_id, host, state, cf_hostname_id`,
-        [args.installId, hostname, now],
-      );
-      if (reserved.length !== 1) {
+      if (!opts.provisioning) {
         throw new Refused(
-          `could not reserve attaching claim for ${hostname} on install ${args.installId}`,
+          "OA_PROVISIONING_TOKEN is required for attach --apply to reserve attaching claim and create CF Custom Hostname via provisioning API",
         );
       }
-      try {
-        ch = await cf.customHostnameCreate(zoneId, hostname);
-      } catch (err) {
-        // Release the empty 'attaching' row ONLY when CF confirms no hostname
-        // was created; if a record exists (or lookup fails), keep the unlinked
-        // row so ownership ambiguity fails closed instead of wedging silently.
-        try {
-          const afterErr = await cf.customHostnameFind(zoneId, hostname);
-          if (afterErr === null) {
-            await cf.d1Query(
-              dbId,
-              "DELETE FROM custom_domain_claims WHERE install_id = ?1 AND host = ?2 AND state = 'attaching' AND cf_hostname_id IS NULL",
-              [args.installId, hostname],
-            );
-          }
-        } catch {
-          // Preserve original create error and keep fail-closed unlinked row.
-        }
-        throw err;
-      }
-      if (!ch || typeof ch.id !== "string" || ch.id.length === 0) {
+      const reqId = (opts.requestId ?? (() => defaultRequestId("cd-att")))();
+      const res = await opts.provisioning.setCustomDomain({
+        installId: args.installId,
+        customHost: hostname,
+        attachOnly: true,
+        confirmSlug: row.slug,
+        reason: args.reason ?? `Attach custom subdomain ${hostname}`,
+        requestId: reqId,
+      });
+      if (res.status !== "done") {
         throw new Refused(
-          `CF Custom Hostname create for ${hostname} returned missing id`,
+          `custom domain attach job ${res.jobId} ended with status=${res.status}`,
         );
       }
-      const linked = await cf.d1Query<Record<string, unknown>>(
-        dbId,
-        `UPDATE custom_domain_claims
-         SET cf_hostname_id = ?1, updated_at = ?2
-         WHERE install_id = ?3 AND host = ?4 AND state = 'attaching' AND cf_hostname_id IS NULL
-         RETURNING install_id, cf_hostname_id`,
-        [ch.id, (opts.now ?? (() => Date.now()))(), args.installId, hostname],
-      );
-      if (linked.length !== 1) {
-        throw new Refused(
-          `created CF Custom Hostname ${hostname} (id=${ch.id}) but failed to link cf_hostname_id on attaching claim for ${args.installId}`,
-        );
-      }
+      jobId = res.jobId;
+      ch = await cf.customHostnameFind(zoneId, hostname);
     }
     const dns = dnsInstructionsFor(args.env, args.installId, hostname, ch);
     log(
       existing
         ? `custom hostname ${hostname} already exists (id=${existing.id}, status=${existing.status}, ssl=${existing.ssl?.status ?? "unknown"})`
         : args.apply
-          ? `created custom hostname ${hostname} (id=${ch?.id}, status=${ch?.status}, ssl=${ch?.ssl?.status ?? "unknown"})`
-          : `[dry-run] would record attaching claim in D1 custom_domain_claims and create CF Custom Hostname ${hostname} (ssl: txt/dv) on zone ${appZone}`,
+          ? `created custom hostname ${hostname} (id=${ch?.id}, status=${ch?.status}, ssl=${ch?.ssl?.status ?? "unknown"}) via job ${jobId}`
+          : `[dry-run] would submit attach job via provisioning API to reserve attaching claim and create CF Custom Hostname ${hostname} (ssl: txt/dv) on zone ${appZone}`,
     );
     log("DNS instructions for customer:");
     for (const d of dns) {
@@ -786,6 +747,7 @@ export async function runCustomDomain(
       currentAppHost: row.app_host,
       dns,
       customHostname: ch,
+      ...(jobId ? { jobId } : {}),
     };
   }
 
@@ -1199,14 +1161,6 @@ export function createCfClient(o: {
       );
       return result.find((h) => h.hostname === hostname) ?? null;
     },
-    async customHostnameCreate(zoneId, hostname) {
-      const { result } = await call<CustomHostnameRecord>(
-        "POST",
-        `/zones/${encodeURIComponent(zoneId)}/custom_hostnames`,
-        { hostname, ssl: { method: "txt", type: "dv" } },
-      );
-      return result;
-    },
     async turnstileFind(name) {
       const { result } = await call<TurnstileWidgetInfo[]>(
         "GET",
@@ -1259,6 +1213,7 @@ export function createProvisioningClient(o: {
           },
           body: JSON.stringify({
             customHost: input.customHost,
+            ...(input.attachOnly ? { attachOnly: true } : {}),
             confirmSlug: input.confirmSlug,
             reason: input.reason,
             requestId: input.requestId,

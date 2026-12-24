@@ -164,6 +164,11 @@ export interface Cf {
     zoneId: string,
     hostname: string,
   ): Promise<CustomHostnameInfo[]>;
+  /** Create a Cloudflare for SaaS Custom Hostname (ssl: txt/dv) on `zoneId`. */
+  createCustomHostname(
+    zoneId: string,
+    hostname: string,
+  ): Promise<CustomHostnameInfo>;
   /** Delete a Cloudflare for SaaS Custom Hostname by ID on `zoneId` (404 treated as already deleted). */
   deleteCustomHostname(zoneId: string, id: string): Promise<void>;
   /**
@@ -928,6 +933,41 @@ export function cfClient(o: {
               }
             : {}),
         }));
+    },
+    async createCustomHostname(zoneId, hostname) {
+      const r = await result<{
+        id?: unknown;
+        hostname?: unknown;
+        status?: unknown;
+        ssl?: { status?: unknown };
+      }>("POST", `/zones/${seg(zoneId)}/custom_hostnames`, {
+        json: { hostname, ssl: { method: "txt", type: "dv" } },
+        once: true,
+      });
+      if (
+        typeof r?.id !== "string" ||
+        r.id.length === 0 ||
+        typeof r.hostname !== "string" ||
+        typeof r.status !== "string"
+      ) {
+        throw new Error(
+          `createCustomHostname(${hostname}): Cloudflare returned malformed record`,
+        );
+      }
+      return {
+        id: r.id,
+        hostname: r.hostname,
+        status: r.status,
+        ...(r.ssl && typeof r.ssl === "object"
+          ? {
+              ssl: {
+                ...(typeof r.ssl.status === "string"
+                  ? { status: r.ssl.status }
+                  : {}),
+              },
+            }
+          : {}),
+      };
     },
     async deleteCustomHostname(zoneId, id) {
       await call(
