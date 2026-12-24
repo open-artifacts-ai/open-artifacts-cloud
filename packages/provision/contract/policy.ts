@@ -125,7 +125,25 @@ const BILLING_ALLOCATE_RULE: Rule = {
   interactive: true,
   runtimeFlags: ["agents.hosted_ai", "ai.member_credits"],
 };
+// #1095: owners and admins can still inspect or remove a workspace key
+// under the hosted plan cap. Saving and testing need settings.manage.
+const BYOK_REMOVE_RULE: Rule = {
+  auth: "org",
+  action: "byok.remove",
+  interactive: true,
+  refuse: "admins_only",
+  runtimeFlags: ["ai.byok"],
+};
+const BYOK_MANAGE_RULE: Rule = {
+  ...BYOK_REMOVE_RULE,
+  action: "settings.manage",
+};
 const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map([
+  ["GET /api/v1/ai/byok", BYOK_REMOVE_RULE],
+  ["DELETE /api/v1/ai/byok", BYOK_REMOVE_RULE],
+  ["POST /api/v1/ai/byok/challenge", BYOK_REMOVE_RULE],
+  ["PUT /api/v1/ai/byok", BYOK_MANAGE_RULE],
+  ["POST /api/v1/ai/byok/test", BYOK_MANAGE_RULE],
   ["GET /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
   ["POST /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
 ]);
