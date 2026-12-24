@@ -1664,7 +1664,7 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
     expect(missingDep.err).toContain("oa-s-shared-app does not exist");
   });
 
-  it("verifies type, target service, entrypoint (including default) and environment across all 7 gateway services", () => {
+  describe("gateway service bindings", () => {
     const SERVICES = [
       {
         name: "SHARED_APP",
@@ -1720,18 +1720,19 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
       }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
     };
 
-    // Cloudflare's default "production" environment is accepted on all 7 services.
-    const withDefaultEnv = runWithBindings((bindings) => {
-      for (const svc of SERVICES) {
-        const b = bindings.find((x) => x.name === svc.name);
-        expect(b, svc.name).toBeDefined();
-        if (b) b.environment = "production";
-      }
+    it("accepts the default production environment for every service", () => {
+      const withDefaultEnv = runWithBindings((bindings) => {
+        for (const svc of SERVICES) {
+          const b = bindings.find((x) => x.name === svc.name);
+          expect(b, svc.name).toBeDefined();
+          if (b) b.environment = "production";
+        }
+      });
+      expect(withDefaultEnv.code, withDefaultEnv.err).toBe(0);
     });
-    expect(withDefaultEnv.code, withDefaultEnv.err).toBe(0);
 
-    // Every service rejects wrong environment, wrong service, wrong/unexpected entrypoint, and wrong type.
-    for (const svc of SERVICES) {
+    // Each case runs the deploy harness. Give each service its own test budget.
+    it.each(SERVICES)("rejects incorrect $name bindings", (svc) => {
       const badCases: [string, Record<string, unknown>][] = [
         ["wrong environment", { environment: "wrong" }],
         ["empty environment", { environment: "" }],
@@ -1761,6 +1762,6 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
           `wrong staging ${svc.name} binding`,
         );
       }
-    }
+    });
   });
 });
