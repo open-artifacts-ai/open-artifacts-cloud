@@ -72,16 +72,6 @@ jobs:
           # The cloud repo has no .nvmrc of its own (the public tree brings it in
           # overlay runs); this job runs only node: built-ins, so pin the major.
           node-version: "22"
-      - name: Load hosted constants
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-        run: bash scripts/ci/hosted-constants.sh "$DEPLOY_ENV" .github/hosted
-      - name: Resolve billing D1 database
-        env:
-          DEPLOY_ENV: ${{ inputs.env }}
-          TARGETS: billing
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bash scripts/ci/hosted-resource-ids.sh "$DEPLOY_ENV"
       - name: Backfill subscription pricing snapshots
         env:
           DEPLOY_ENV: ${{ inputs.env }}
@@ -90,21 +80,100 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
+          tmp_env=""
+          tmp_env_ids=""
+          trap 'rm -f "$tmp_env" "$tmp_env_ids"' EXIT
+          tmp_env="$(mktemp)"
+          tmp_env_ids="$(mktemp)"
+
+          GITHUB_ENV="$tmp_env" bash scripts/ci/hosted-constants.sh "$DEPLOY_ENV" .github/hosted >/dev/null 2>&1 \
+            || { echo "backfill-subscription-pricing: failed to load hosted constants" >&2; exit 1; }
+
+          CLOUDFLARE_ACCOUNT_ID=""
+          EMAIL_ZONE=""
+          STRIPE_PRICE_TEAM=""
+          STRIPE_PRICE_BUSINESS=""
+          STRIPE_PRICE_SOLO_MONTHLY=""
+          STRIPE_PRICE_SOLO_YEARLY=""
+          STRIPE_PRICE_SOLO_MONTHLY_LEGACY=""
+          STRIPE_PRICE_SOLO_YEARLY_LEGACY=""
+          STRIPE_PRICE_TEAM_YEARLY=""
+          STRIPE_PRICE_BUSINESS_YEARLY=""
+          while IFS='=' read -r k v; do
+            case "$k" in
+              CLOUDFLARE_ACCOUNT_ID) CLOUDFLARE_ACCOUNT_ID="$v" ;;
+              EMAIL_ZONE) EMAIL_ZONE="$v" ;;
+              STRIPE_PRICE_TEAM) STRIPE_PRICE_TEAM="$v" ;;
+              STRIPE_PRICE_BUSINESS) STRIPE_PRICE_BUSINESS="$v" ;;
+              STRIPE_PRICE_SOLO_MONTHLY) STRIPE_PRICE_SOLO_MONTHLY="$v" ;;
+              STRIPE_PRICE_SOLO_YEARLY) STRIPE_PRICE_SOLO_YEARLY="$v" ;;
+              STRIPE_PRICE_SOLO_MONTHLY_LEGACY) STRIPE_PRICE_SOLO_MONTHLY_LEGACY="$v" ;;
+              STRIPE_PRICE_SOLO_YEARLY_LEGACY) STRIPE_PRICE_SOLO_YEARLY_LEGACY="$v" ;;
+              STRIPE_PRICE_TEAM_YEARLY) STRIPE_PRICE_TEAM_YEARLY="$v" ;;
+              STRIPE_PRICE_BUSINESS_YEARLY) STRIPE_PRICE_BUSINESS_YEARLY="$v" ;;
+            esac
+          done < "$tmp_env"
+
+          hex32='^[0-9a-f]{32}$'
+          uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          price='^price_[A-Za-z0-9]{1,255}$'
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ $hex32 ]] \
+            || { echo "backfill-subscription-pricing: invalid hosted constants" >&2; exit 1; }
+          [[ "$EMAIL_ZONE" =~ ^[a-z0-9.-]+$ ]] \
+            || { echo "backfill-subscription-pricing: invalid hosted constants" >&2; exit 1; }
+          for p in \
+            "$STRIPE_PRICE_TEAM" \
+            "$STRIPE_PRICE_BUSINESS" \
+            "$STRIPE_PRICE_SOLO_MONTHLY" \
+            "$STRIPE_PRICE_SOLO_YEARLY" \
+            "$STRIPE_PRICE_SOLO_MONTHLY_LEGACY" \
+            "$STRIPE_PRICE_SOLO_YEARLY_LEGACY"; do
+            [[ "$p" =~ $price ]] \
+              || { echo "backfill-subscription-pricing: invalid hosted constants" >&2; exit 1; }
+          done
+          for p in "$STRIPE_PRICE_TEAM_YEARLY" "$STRIPE_PRICE_BUSINESS_YEARLY"; do
+            [ -z "$p" ] || [[ "$p" =~ $price ]] \
+              || { echo "backfill-subscription-pricing: invalid hosted constants" >&2; exit 1; }
+          done
+
+          GITHUB_ENV="$tmp_env_ids" \
+            CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+            EMAIL_ZONE="$EMAIL_ZONE" \
+            TARGETS=billing \
+            bash scripts/ci/hosted-resource-ids.sh "$DEPLOY_ENV" >/dev/null 2>&1 \
+            || { echo "backfill-subscription-pricing: failed to resolve billing database" >&2; exit 1; }
+
+          BILLING_DB_ID=""
+          while IFS='=' read -r k v; do
+            if [ "$k" = BILLING_DB_ID ]; then BILLING_DB_ID="$v"; fi
+          done < "$tmp_env_ids"
+          [[ "$BILLING_DB_ID" =~ $uuid ]] \
+            || { echo "backfill-subscription-pricing: invalid billing database id" >&2; exit 1; }
+
           PER_MEMBER_FROM="$(node -e '
             const fs = require("node:fs");
             const raw = fs.readFileSync("apps/billing/wrangler.jsonc", "utf8").replace(/^\s*\/\/.*$/gm, "");
             const cfg = JSON.parse(raw);
             const v = cfg.env?.[process.env.DEPLOY_ENV]?.vars?.PER_MEMBER_FROM ?? "";
-            if (typeof v !== "string" || !/^(\d+)?$/.test(v)) {
-              console.error("invalid PER_MEMBER_FROM in apps/billing/wrangler.jsonc");
-              process.exit(1);
-            }
+            if (typeof v !== "string" || !/^(\d+)?$/.test(v)) process.exit(1);
             process.stdout.write(v);
-          ')"
-          export PER_MEMBER_FROM
+          ' 2>/dev/null)" || { echo "backfill-subscription-pricing: failed to read PER_MEMBER_FROM" >&2; exit 1; }
+
           flags=(--summary-only)
           if [ "$DRY_RUN" != true ]; then
             flags+=(--apply)
           fi
-          node --experimental-strip-types --no-warnings \
-            scripts/ops/backfill-subscription-pricing.ts "$DEPLOY_ENV" "${flags[@]}"
+
+          CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+            BILLING_DB_ID="$BILLING_DB_ID" \
+            PER_MEMBER_FROM="$PER_MEMBER_FROM" \
+            STRIPE_PRICE_TEAM="$STRIPE_PRICE_TEAM" \
+            STRIPE_PRICE_BUSINESS="$STRIPE_PRICE_BUSINESS" \
+            STRIPE_PRICE_SOLO_MONTHLY="$STRIPE_PRICE_SOLO_MONTHLY" \
+            STRIPE_PRICE_SOLO_YEARLY="$STRIPE_PRICE_SOLO_YEARLY" \
+            STRIPE_PRICE_SOLO_MONTHLY_LEGACY="$STRIPE_PRICE_SOLO_MONTHLY_LEGACY" \
+            STRIPE_PRICE_SOLO_YEARLY_LEGACY="$STRIPE_PRICE_SOLO_YEARLY_LEGACY" \
+            STRIPE_PRICE_TEAM_YEARLY="$STRIPE_PRICE_TEAM_YEARLY" \
+            STRIPE_PRICE_BUSINESS_YEARLY="$STRIPE_PRICE_BUSINESS_YEARLY" \
+            node --experimental-strip-types --no-warnings \
+              scripts/ops/backfill-subscription-pricing.ts "$DEPLOY_ENV" "${flags[@]}"
