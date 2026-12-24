@@ -52,12 +52,19 @@ const INITIAL_GA_RUNTIME_FLAGS = new Set([
 ]);
 
 // #1048: Reviewed GA/default-on runtime flag retirements (public #5471, #5510, #5525, #5548).
-// Only removing an exact reviewed default-on entry (and stripping only those retired flags
-// from otherwise-unchanged routes) is compatible; any other removal or edit needs review.
+// #1102: Reviewed Dec 21 production-live runtime flag retirements:
+//   - Batch 1 (open-artifacts#5740, live in v0.643.0): artifacts.attachments,
+//     artifacts.inline_edit, asks.undo_send, labs.early_access,
+//     settings.theme_picker, slides.enabled.
+//   - Batch 2 (open-artifacts#5755): viewer.top_nav_v2, share.panel_v2.
+// Only removing an exact reviewed entry (matching both defaultEnabled and tier)
+// and stripping only those retired flags from otherwise-unchanged routes/tools
+// is compatible; any other removal or edit needs review.
 const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   string,
-  { defaultEnabled: true; tier: "ga" | "internal" }
+  { defaultEnabled: boolean; tier: "ga" | "beta" | "internal" }
 > = new Map([
+  // #1048 (public #5471, #5510, #5525, #5548)
   ["artifacts.pdf_export", { defaultEnabled: true, tier: "ga" }],
   ["asks.phase2", { defaultEnabled: true, tier: "internal" }],
   ["comments.ask_cards_v2", { defaultEnabled: true, tier: "internal" }],
@@ -66,6 +73,16 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   ["inbox.search_v2", { defaultEnabled: true, tier: "ga" }],
   ["library.dnd_context_menu", { defaultEnabled: true, tier: "internal" }],
   ["library.header_v2", { defaultEnabled: true, tier: "internal" }],
+  // #1102 Batch 1 (open-artifacts#5740, v0.643.0)
+  ["artifacts.attachments", { defaultEnabled: false, tier: "internal" }],
+  ["artifacts.inline_edit", { defaultEnabled: false, tier: "beta" }],
+  ["asks.undo_send", { defaultEnabled: false, tier: "internal" }],
+  ["labs.early_access", { defaultEnabled: false, tier: "internal" }],
+  ["settings.theme_picker", { defaultEnabled: false, tier: "internal" }],
+  ["slides.enabled", { defaultEnabled: false, tier: "beta" }],
+  // #1102 Batch 2 (open-artifacts#5755)
+  ["viewer.top_nav_v2", { defaultEnabled: false, tier: "internal" }],
+  ["share.panel_v2", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 // #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
@@ -544,6 +561,28 @@ function compatibleRemoval(
   return false;
 }
 
+function onlyStripsReviewedRetiredFlags(
+  before: Rule,
+  after: Rule,
+  base: HostedContract,
+  next: HostedContract,
+): boolean {
+  if (!before.runtimeFlags || before.runtimeFlags.length === 0) return false;
+  const remaining = before.runtimeFlags.filter((flag) => {
+    const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(flag);
+    return !(
+      retired !== undefined &&
+      isDeepStrictEqual(base.runtimeFlags?.[flag], retired) &&
+      !Object.hasOwn(next.runtimeFlags ?? {}, flag)
+    );
+  });
+  if (remaining.length >= before.runtimeFlags.length) return false;
+  const expected = structuredClone(before);
+  if (remaining.length === 0) delete expected.runtimeFlags;
+  else expected.runtimeFlags = remaining;
+  return isDeepStrictEqual(after, expected);
+}
+
 function compatibleChange(
   table: Table,
   key: string,
@@ -564,24 +603,20 @@ function compatibleChange(
     ) {
       return true;
     }
-    const before = base.routes[key];
-    const after = next.routes[key];
-    if (before.runtimeFlags && before.runtimeFlags.length > 0) {
-      const remaining = before.runtimeFlags.filter((flag) => {
-        const retired = REVIEWED_RETIRED_RUNTIME_FLAGS.get(flag);
-        return !(
-          retired !== undefined &&
-          isDeepStrictEqual(base.runtimeFlags?.[flag], retired) &&
-          !Object.hasOwn(next.runtimeFlags ?? {}, flag)
-        );
-      });
-      if (remaining.length < before.runtimeFlags.length) {
-        const expected = structuredClone(before);
-        if (remaining.length === 0) delete expected.runtimeFlags;
-        else expected.runtimeFlags = remaining;
-        return isDeepStrictEqual(after, expected);
-      }
-    }
+    return onlyStripsReviewedRetiredFlags(
+      base.routes[key],
+      next.routes[key],
+      base,
+      next,
+    );
+  }
+  if (table === "tools") {
+    return onlyStripsReviewedRetiredFlags(
+      base.tools[key],
+      next.tools[key],
+      base,
+      next,
+    );
   }
   return false;
 }

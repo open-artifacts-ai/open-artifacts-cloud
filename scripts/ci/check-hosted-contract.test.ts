@@ -1060,6 +1060,180 @@ describe("semantic compatibility", () => {
     expect(report(defaultOffBase, defaultOffNext).ok).toBe(false);
   });
 
+  it("limits #1102 Dec 21 retired runtime flags (Batch 1 #5740 and Batch 2 #5755) and route/tool stripping to exact entries", () => {
+    const retiredFlags = [
+      ["artifacts.attachments", { defaultEnabled: false, tier: "internal" }],
+      ["artifacts.inline_edit", { defaultEnabled: false, tier: "beta" }],
+      ["asks.undo_send", { defaultEnabled: false, tier: "internal" }],
+      ["labs.early_access", { defaultEnabled: false, tier: "internal" }],
+      ["settings.theme_picker", { defaultEnabled: false, tier: "internal" }],
+      ["slides.enabled", { defaultEnabled: false, tier: "beta" }],
+      ["viewer.top_nav_v2", { defaultEnabled: false, tier: "internal" }],
+      ["share.panel_v2", { defaultEnabled: false, tier: "internal" }],
+    ] as const;
+
+    const base = contract({
+      routes: {
+        "POST /api/v1/artifacts/:id/attachments": {
+          auth: "artifact",
+          action: "edit",
+          interactive: true,
+          runtimeFlags: ["artifacts.attachments"],
+        },
+        "POST /api/v1/artifacts/:id/slides/edit": {
+          auth: "artifact",
+          action: "edit",
+          runtimeFlags: ["agents.hosted_ai", "slides.enabled"],
+        },
+      },
+      tools: {
+        attach_artifact: {
+          auth: "artifact",
+          action: "edit",
+          runtimeFlags: ["artifacts.attachments"],
+        },
+        detach_artifact: {
+          auth: "artifact",
+          action: "edit",
+          runtimeFlags: ["agents.hosted_ai", "artifacts.attachments"],
+        },
+      },
+      runtimeFlags: {
+        ...Object.fromEntries(retiredFlags),
+        "agents.hosted_ai": { defaultEnabled: false, tier: "internal" },
+        "custom.unreviewed_off": { defaultEnabled: false, tier: "internal" },
+      },
+    });
+
+    // Positive: removing all 8 reviewed retired flags with exact metadata and
+    // stripping them from routes and tools (both emptying runtimeFlags and
+    // preserving remaining unretired flags) passes cleanly.
+    const next = structuredClone(base);
+    next.routes["POST /api/v1/artifacts/:id/attachments"] = {
+      auth: "artifact",
+      action: "edit",
+      interactive: true,
+    };
+    next.routes["POST /api/v1/artifacts/:id/slides/edit"] = {
+      auth: "artifact",
+      action: "edit",
+      runtimeFlags: ["agents.hosted_ai"],
+    };
+    next.tools.attach_artifact = {
+      auth: "artifact",
+      action: "edit",
+    };
+    next.tools.detach_artifact = {
+      auth: "artifact",
+      action: "edit",
+      runtimeFlags: ["agents.hosted_ai"],
+    };
+    for (const [flag] of retiredFlags) {
+      delete next.runtimeFlags?.[flag];
+    }
+    const ok = report(base, parseHostedContract(JSON.stringify(next)));
+    expect(ok.ok, ok.text).toBe(true);
+    expect(ok.text).toContain("12 changes");
+
+    // Positive: each of the 8 flags can be removed individually when its exact
+    // { defaultEnabled, tier } matches.
+    for (const [flag, meta] of retiredFlags) {
+      const singleBase = contract({ runtimeFlags: { [flag]: meta } });
+      const singleNext = contract({ runtimeFlags: {} });
+      expect(report(singleBase, singleNext).ok, flag).toBe(true);
+
+      // Negative: mismatched defaultEnabled: true fails closed.
+      const wrongDefaultBase = contract({
+        runtimeFlags: { [flag]: { ...meta, defaultEnabled: true } },
+      });
+      expect(
+        report(wrongDefaultBase, singleNext).ok,
+        `${flag} defaultEnabled=true`,
+      ).toBe(false);
+
+      // Negative: wrong tier fails closed.
+      const wrongTier = meta.tier === "beta" ? "internal" : "beta";
+      const wrongTierBase = contract({
+        runtimeFlags: { [flag]: { ...meta, tier: wrongTier } },
+      });
+      expect(
+        report(wrongTierBase, singleNext).ok,
+        `${flag} tier=${wrongTier}`,
+      ).toBe(false);
+    }
+
+    // Negative: removing an unreviewed defaultEnabled: false flag still fails.
+    const unreviewedRemoved = structuredClone(base);
+    delete unreviewedRemoved.runtimeFlags?.["custom.unreviewed_off"];
+    expect(report(base, unreviewedRemoved).ok).toBe(false);
+
+    // Negative: stripping a retired flag from a route or tool while keeping the
+    // flag in next.runtimeFlags fails closed.
+    const keptFlagRoute = structuredClone(base);
+    keptFlagRoute.routes["POST /api/v1/artifacts/:id/attachments"] = {
+      auth: "artifact",
+      action: "edit",
+      interactive: true,
+    };
+    expect(report(base, keptFlagRoute).ok).toBe(false);
+
+    const keptFlagTool = structuredClone(base);
+    keptFlagTool.tools.attach_artifact = {
+      auth: "artifact",
+      action: "edit",
+    };
+    expect(report(base, keptFlagTool).ok).toBe(false);
+
+    // Negative: stripping a retired flag from a route while also mutating
+    // action, auth, or interactive fails closed.
+    for (const mutatedRule of [
+      { auth: "artifact", action: "view", interactive: true },
+      { auth: "user", interactive: true },
+      { auth: "artifact", action: "edit" },
+      {
+        auth: "artifact",
+        action: "edit",
+        interactive: true,
+        readOnlyToken: true,
+      },
+    ] as Rule[]) {
+      const mutatedRoute = structuredClone(next);
+      mutatedRoute.routes["POST /api/v1/artifacts/:id/attachments"] =
+        mutatedRule;
+      expect(
+        report(base, parseHostedContract(JSON.stringify(mutatedRoute))).ok,
+        `route ${JSON.stringify(mutatedRule)}`,
+      ).toBe(false);
+    }
+
+    // Negative: stripping a retired flag from a tool while also mutating
+    // action, auth, interactive, or another field fails closed.
+    for (const mutatedRule of [
+      { auth: "artifact", action: "view" },
+      { auth: "user" },
+      { auth: "artifact", action: "edit", interactive: true },
+      { auth: "artifact", action: "edit", signedIn: true },
+    ] as Rule[]) {
+      const mutatedTool = structuredClone(next);
+      mutatedTool.tools.attach_artifact = mutatedRule;
+      expect(
+        report(base, parseHostedContract(JSON.stringify(mutatedTool))).ok,
+        `tool ${JSON.stringify(mutatedRule)}`,
+      ).toBe(false);
+    }
+
+    // Negative: stripping an unretired flag from a tool fails closed.
+    const strippedUnretiredTool = structuredClone(next);
+    strippedUnretiredTool.tools.detach_artifact = {
+      auth: "artifact",
+      action: "edit",
+    };
+    expect(
+      report(base, parseHostedContract(JSON.stringify(strippedUnretiredTool)))
+        .ok,
+    ).toBe(false);
+  });
+
   it("limits the cloud review of ask_follows to that one addition", () => {
     const file = "0119_ask_follows.sql";
     const next = fresh();
