@@ -148,6 +148,7 @@ export async function render(
     vars.DIRECTORY_BROKER_URL = `https://directory.${domains.app}`;
     vars.DIRECTORY_TOKEN_KEY ??= newSecret();
   }
+  vars.BYOK_ENCRYPTION_KEY ??= newSecret();
   if (BROKER_GOOGLE_CLIENT_ID[target])
     vars.GOOGLE_CLIENT_ID = BROKER_GOOGLE_CLIENT_ID[target];
   if (codesOn(vars)) {
@@ -356,6 +357,7 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
         SESSION_SECRET: newSecret(),
         CONTENT_SIGNING_KEY: newSecret(),
         INSTALL_OPTOUT_KEY: newSecret(),
+        BYOK_ENCRYPTION_KEY: newSecret(),
         BROKER_SIGNING_KEY: pkcs8,
       },
       fixture,
@@ -1754,6 +1756,16 @@ export async function refreshShared(
   // Keep the key across edits, including removing and later restoring a domain.
   if (data.tenant.vars.DIRECTORY_TOKEN_KEY)
     identity.DIRECTORY_TOKEN_KEY = data.tenant.vars.DIRECTORY_TOKEN_KEY;
+  // Preserve BYOK encryption key and any active rotation vars across edits;
+  // render() backfills BYOK_ENCRYPTION_KEY for older workspaces lacking one.
+  for (const key of [
+    "BYOK_ENCRYPTION_KEY",
+    "BYOK_ENCRYPTION_KEY_VERSION",
+    "BYOK_ENCRYPTION_KEY_PREVIOUS",
+    "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION",
+  ]) {
+    if (data.tenant.vars[key]) identity[key] = data.tenant.vars[key];
+  }
   const slug = row.slug;
   const vars = await render(ctx, slug, settings, identity);
   const next = {

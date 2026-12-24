@@ -243,6 +243,10 @@ export const RESERVED_HOSTED_BINDING_NAMES: ReadonlySet<string> = new Set([
   "RL_HOOKS",
   // WfP and shared platform-injected vars and secrets (wfp.ts / shared.ts)
   "DIRECTORY_TOKEN_KEY",
+  "BYOK_ENCRYPTION_KEY",
+  "BYOK_ENCRYPTION_KEY_VERSION",
+  "BYOK_ENCRYPTION_KEY_PREVIOUS",
+  "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION",
   "BROKER_SIGNING_KEY",
   "TURNSTILE_SITE_KEY",
   "TURNSTILE_SECRET",

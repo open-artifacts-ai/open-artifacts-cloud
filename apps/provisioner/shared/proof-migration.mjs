@@ -82,6 +82,7 @@ export async function rehearse(c, id, target) {
         "SESSION_SECRET",
         "CONTENT_SIGNING_KEY",
         "DIRECTORY_TOKEN_KEY",
+        "BYOK_ENCRYPTION_KEY",
         "INSTALL_OPTOUT_KEY",
         "BROKER_SIGNING_KEY",
       ])

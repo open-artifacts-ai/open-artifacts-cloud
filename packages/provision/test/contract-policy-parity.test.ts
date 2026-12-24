@@ -25,6 +25,7 @@ import {
 import { HOSTED_DEFAULT_VARS } from "../src/names.ts";
 import type { InstallId } from "../src/types.ts";
 import {
+  BYOK_ENCRYPTION_KEY,
   CREATE_SECRETS,
   expectedSecretNames,
   INSTALL_OPTOUT_KEY,
@@ -103,6 +104,10 @@ describe("contract policy parity with hosted runtime", () => {
       ...KNOWN_SECRETS,
       ...CREATE_SECRETS,
       ...LEGACY_PUSH_SECRETS,
+      BYOK_ENCRYPTION_KEY,
+      "BYOK_ENCRYPTION_KEY_VERSION",
+      "BYOK_ENCRYPTION_KEY_PREVIOUS",
+      "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION",
       INSTALL_OPTOUT_KEY,
       POSTHOG_KEY,
       QUONFIG_SDK_KEY,

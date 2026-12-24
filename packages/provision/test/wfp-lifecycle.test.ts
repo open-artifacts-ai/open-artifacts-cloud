@@ -1803,6 +1803,126 @@ describe("install opt-out key (open-artifacts#2820)", () => {
   });
 });
 
+describe("BYOK encryption key (open-artifacts#5711)", () => {
+  const K = "BYOK_ENCRYPTION_KEY";
+  const keyOf = (s: ReturnType<typeof setup>, id: string) =>
+    s.scriptOf(id)?.secrets.get(K);
+  const lastUploadMeta = (s: ReturnType<typeof setup>) =>
+    metaOf(uploads(s.fake).at(-1)?.body as string) as {
+      bindings?: { type: string; name: string }[];
+      keep_bindings?: string[];
+    };
+
+  it("create mints 48 random bytes, base64url, per install, kept out of notes and audit", async () => {
+    const s = setup();
+    const a = keep(await s.p.create(input("alpha")));
+    const b = keep(await s.p.create(input("beta")));
+    const ka = keyOf(s, a.id) as string;
+    expect(ka).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(Buffer.from(ka, "base64url").length).toBe(48);
+    expect(keyOf(s, b.id)).not.toBe(ka);
+    const said = JSON.stringify([
+      a,
+      s.p.notes,
+      s.db().prepare("SELECT * FROM hosted_audit").all(),
+    ]);
+    expect(said).not.toContain(ka);
+  });
+
+  it("upgrade backfills BYOK_ENCRYPTION_KEY with keep_bindings when missing and never rotates it when present", async () => {
+    const s = setup();
+    const legacy = keep(await s.p.create(input("alpha")));
+    const current = keep(await s.p.create(input("beta")));
+    const legacyBefore = new Map(s.scriptOf(legacy.id)?.secrets);
+    s.scriptOf(legacy.id)?.secrets.delete(K);
+    const currentBefore = new Map(s.scriptOf(current.id)?.secrets);
+
+    expect(keep(await s.p.upgrade(legacy.id, "0.24.2"))).toMatchObject({
+      ok: true,
+      rolledBack: false,
+    });
+    const legacyMeta = lastUploadMeta(s);
+    expect(
+      (legacyMeta.bindings ?? [])
+        .filter((b) => b.type === "secret_text")
+        .map((b) => b.name),
+    ).toEqual([K]);
+    expect(legacyMeta.keep_bindings).toEqual(
+      expect.arrayContaining(["secret_text"]),
+    );
+    const legacyAfter = s.scriptOf(legacy.id)?.secrets as Map<string, string>;
+    expect(legacyAfter.get(K)).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(legacyAfter.get(K)).not.toBe(legacyBefore.get(K));
+    for (const kept of [
+      "SESSION_SECRET",
+      "CONTENT_SIGNING_KEY",
+      "DIRECTORY_TOKEN_KEY",
+      "INSTALL_OPTOUT_KEY",
+    ]) {
+      expect(legacyAfter.get(kept)).toBe(legacyBefore.get(kept));
+    }
+    expect(
+      JSON.stringify([
+        s.p.notes,
+        s.db().prepare("SELECT * FROM hosted_audit").all(),
+      ]),
+    ).not.toContain(legacyAfter.get(K));
+
+    expect(keep(await s.p.upgrade(current.id, "0.24.2"))).toMatchObject({
+      ok: true,
+      rolledBack: false,
+    });
+    const currentMeta = lastUploadMeta(s);
+    expect(
+      (currentMeta.bindings ?? [])
+        .filter((b) => b.type === "secret_text")
+        .map((b) => b.name),
+    ).toEqual([]);
+    expect(keyOf(s, current.id)).toBe(currentBefore.get(K));
+  });
+
+  it("updateVars and rollback backfill BYOK_ENCRYPTION_KEY when missing and preserve it when present", async () => {
+    const s = setup();
+    const inst = keep(await s.p.create(input("gamma")));
+    const before = new Map(s.scriptOf(inst.id)?.secrets);
+    s.scriptOf(inst.id)?.secrets.delete(K);
+
+    expect(
+      keep(await s.p.updateVars(inst.id, { EMAIL_DAILY_CAP: "50" })),
+    ).toMatchObject({ ok: true });
+    const varsMeta = lastUploadMeta(s);
+    expect(
+      (varsMeta.bindings ?? [])
+        .filter((b) => b.type === "secret_text")
+        .map((b) => b.name),
+    ).toEqual([K]);
+    const minted = keyOf(s, inst.id) as string;
+    expect(minted).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(s.scriptOf(inst.id)?.secrets.get("SESSION_SECRET")).toBe(
+      before.get("SESSION_SECRET"),
+    );
+
+    // Subsequent upgrade + rollback preserve the existing key verbatim.
+    expect(keep(await s.p.upgrade(inst.id, "0.24.0"))).toMatchObject({
+      ok: true,
+    });
+    expect(keyOf(s, inst.id)).toBe(minted);
+    expect(keep(await s.p.rollback(inst.id))).toMatchObject({ ok: true });
+    expect(keyOf(s, inst.id)).toBe(minted);
+
+    // Rollback on a legacy script lacking BYOK_ENCRYPTION_KEY also backfills it cleanly.
+    expect(keep(await s.p.upgrade(inst.id, "0.24.0"))).toMatchObject({
+      ok: true,
+    });
+    s.scriptOf(inst.id)?.secrets.delete(K);
+    expect(keep(await s.p.rollback(inst.id))).toMatchObject({ ok: true });
+    expect(keyOf(s, inst.id)).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(s.scriptOf(inst.id)?.secrets.get("SESSION_SECRET")).toBe(
+      before.get("SESSION_SECRET"),
+    );
+  });
+});
+
 describe("push keys (#3024 step 7)", () => {
   it("create puts no browser push pair on a new install", async () => {
     const s = setup();

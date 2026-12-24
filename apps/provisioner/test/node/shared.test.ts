@@ -437,11 +437,13 @@ describe("shared installs", () => {
         v.CONTENT_SIGNING_KEY,
         v.INSTALL_OPTOUT_KEY,
         v.DIRECTORY_TOKEN_KEY,
+        v.BYOK_ENCRYPTION_KEY,
       ]).size,
-    ).toBe(4);
+    ).toBe(5);
     expect(v).toMatchObject({
       TIER: "business",
       DIRECTORY_TOKEN_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
+      BYOK_ENCRYPTION_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
       DIRECTORY_BROKER_URL: "https://directory.open-artifacts-staging.app",
       OPTOUT_PLATFORM: "on",
       OPTOUT_UNSUBSCRIBE_URL:
@@ -464,6 +466,7 @@ describe("shared installs", () => {
       v.INSTALL_OPTOUT_KEY,
       v.BROKER_SIGNING_KEY,
       v.DIRECTORY_TOKEN_KEY,
+      v.BYOK_ENCRYPTION_KEY,
     ])
       expect(atRest).not.toContain(secret);
     expect(token).not.toHaveBeenCalled();
@@ -784,7 +787,76 @@ describe("shared installs", () => {
     });
     expect((await config(id)).SITE_HOSTS).toBe("site.example.test");
     expect((await config(id)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(
+      first.BYOK_ENCRYPTION_KEY,
+    );
     expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("backfills BYOK_ENCRYPTION_KEY on refreshShared when absent and preserves it and rotation vars across edits", async () => {
+    const { w, env, active, config } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+
+    const id = await active("shared-byok");
+    const initial = await config(id);
+    expect(initial.BYOK_ENCRYPTION_KEY).toMatch(/^[A-Za-z0-9_-]{64}$/);
+
+    // Simulate a legacy pre-BYOK shared workspace whose sealed config lacks BYOK_ENCRYPTION_KEY.
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(
+        await seal(env, {
+          ...existing,
+          tenant: { installId: id, vars: legacyVars },
+        }),
+        id,
+      );
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+
+    // refreshShared auto-backfills a 64-char BYOK_ENCRYPTION_KEY.
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    await refreshShared(w.ctx, id, settings);
+    const backfilled = await config(id);
+    expect(backfilled.BYOK_ENCRYPTION_KEY).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(backfilled.SESSION_SECRET).toBe(initial.SESSION_SECRET);
+
+    // Subsequent refreshShared preserves BYOK_ENCRYPTION_KEY verbatim (never rotates).
+    await refreshShared(w.ctx, id, { ...settings, TIER: "team" });
+    const afterTier = await config(id);
+    expect(afterTier.BYOK_ENCRYPTION_KEY).toBe(backfilled.BYOK_ENCRYPTION_KEY);
+
+    // Rotation vars (if present in sealed config) are preserved across refreshShared.
+    const rotated = (await workspace(env, id, "manage")).data;
+    const prevKey = backfilled.BYOK_ENCRYPTION_KEY as string;
+    const nextKey = "k".repeat(64);
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(
+        await seal(env, {
+          ...rotated,
+          tenant: {
+            installId: id,
+            vars: {
+              ...rotated.tenant.vars,
+              BYOK_ENCRYPTION_KEY: nextKey,
+              BYOK_ENCRYPTION_KEY_VERSION: "2",
+              BYOK_ENCRYPTION_KEY_PREVIOUS: prevKey,
+              BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION: "1",
+            },
+          },
+        }),
+        id,
+      );
+    await refreshShared(w.ctx, id, { ...settings, TIER: "business" });
+    const afterRotationEdit = await config(id);
+    expect(afterRotationEdit).toMatchObject({
+      BYOK_ENCRYPTION_KEY: nextKey,
+      BYOK_ENCRYPTION_KEY_VERSION: "2",
+      BYOK_ENCRYPTION_KEY_PREVIOUS: prevKey,
+      BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION: "1",
+    });
   });
 });
 
@@ -2718,12 +2790,15 @@ describe("shared custom subdomains (cloud #1090)", () => {
     expect(w.install(other)?.app_host).toBe("rival.open-artifacts-staging.app");
 
     // 3. refreshShared keeps canonical slug="finqore" and custom HOSTS/redirect.
+    const byokBeforeCustom = (await config(id)).BYOK_ENCRYPTION_KEY;
+    expect(byokBeforeCustom).toMatch(/^[A-Za-z0-9_-]{64}$/);
     const settings = JSON.parse(w.install(id)?.vars as string);
     await refreshShared(w.ctx, id, {
       ...settings,
       AUTH_DOMAINS: "finqore.com",
     });
     expect((await config(id)).APP_HOST).toBe(customHost);
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(byokBeforeCustom);
     expect(await env.HOSTS.get(defaultHost)).toBe(
       formatHostsRedirect({ id, redirectTo: customHost }),
     );

@@ -484,6 +484,14 @@ export const INSTALL_OPTOUT_KEY = "INSTALL_OPTOUT_KEY";
 export const POSTHOG_KEY = "POSTHOG_KEY";
 
 /**
+ * open-artifacts#5711: the install's AES-256-GCM sealing key for workspace
+ * BYOK model credentials (48 random bytes, base64url). Minted once at create
+ * (or backfilled on the next update of a pre-BYOK dedicated install) and never
+ * rotated automatically.
+ */
+export const BYOK_ENCRYPTION_KEY = "BYOK_ENCRYPTION_KEY";
+
+/**
  * open-artifacts#3947: the platform's Quonfig SDK key on an install, so the
  * public server evaluates Quonfig flags. verify_clean checks its presence or
  * absence matches whether the platform supplied quonfigSdkKey.
@@ -856,11 +864,20 @@ export async function allInOrder<T extends readonly unknown[]>(
 export const CREATE_SECRETS = [
   ...KNOWN_SECRETS,
   "DIRECTORY_TOKEN_KEY",
+  BYOK_ENCRYPTION_KEY,
 ] as const;
+/**
+ * CREATE_SECRETS added after earlier dedicated installs were created: an
+ * update (upgrade, updateVars, rollback) injects only the missing ones with
+ * keep_bindings rather than refusing the install, and never overwrites them
+ * once present.
+ */
+const AUTO_BACKFILL_SECRETS: readonly string[] = [BYOK_ENCRYPTION_KEY];
 /** Secrets metadata.ts does not know; appended to its bindings here. */
 const EXTRA_SECRETS: readonly string[] = [
   "BROKER_SIGNING_KEY",
   "DIRECTORY_TOKEN_KEY",
+  BYOK_ENCRYPTION_KEY,
   "TURNSTILE_SECRET",
   INSTALL_OPTOUT_KEY,
 ];
@@ -1269,6 +1286,8 @@ interface RollbackPlan {
   /** R-L1: the PAT was refused; the rollback checks /healthz only. */
   refused?: string;
   raiseFloor: boolean;
+  /** Missing AUTO_BACKFILL_SECRETS to inject on upload (never rotates present ones). */
+  backfill: string[];
 }
 
 /**
@@ -4382,7 +4401,13 @@ export class WfpProvisioner {
     row: InstallRow,
     m: Meta,
     dropKv = false,
-  ): Promise<{ d1Id: string; kvId: string | null; kvToDrop: string | null }> {
+  ): Promise<{
+    d1Id: string;
+    kvId: string | null;
+    kvToDrop: string | null;
+    have: string[];
+    backfill: string[];
+  }> {
     const res = await this.resources(row);
     const onD1 = this.storedVarsOrEmpty(row).OAUTH_STORE === "d1";
     if (!res.d1 || (!res.kv && !onD1))
@@ -4403,7 +4428,7 @@ export class WfpProvisioner {
       );
     const have = await this.cf.secretList(this.target, script);
     const missing = [
-      ...CREATE_SECRETS,
+      ...CREATE_SECRETS.filter((k) => !AUTO_BACKFILL_SECRETS.includes(k)),
       ...(m.testHooks ? ["TEST_HOOK_KEY"] : []),
     ].filter((k) => !have.includes(k));
     if (missing.length > 0)
@@ -4411,10 +4436,13 @@ export class WfpProvisioner {
         `install ${row.id} is missing secret ${missing.join(", ")}; repair it first`,
         "invalid_state",
       );
+    const backfill = AUTO_BACKFILL_SECRETS.filter((k) => !have.includes(k));
     return {
       d1Id: res.d1,
       kvId: dropKv ? null : res.kv,
       kvToDrop: dropKv ? res.kv : null,
+      have,
+      backfill,
     };
   }
 
@@ -4706,7 +4734,7 @@ export class WfpProvisioner {
     if (this.o.autoTwoStepDoUpload !== false)
       this.checkKnownDoTag(id, rel.template, row.do_migration_tag);
     else await this.doRuleOrStep(id, from, to, rel, row.do_migration_tag);
-    const { d1Id, kvId } = await this.liveInstall(row, m);
+    const { d1Id, kvId, backfill } = await this.liveInstall(row, m);
     await this.checkMigrationOrder(rel, d1Id);
     const restorePoint = await this.migrationHold(
       id,
@@ -4717,13 +4745,19 @@ export class WfpProvisioner {
     );
     const own = await this.ownerToken(row, m.appHost);
     const n = names(id, this.env);
+    const send: Record<string, string> = {};
+    for (const k of backfill) {
+      const v = newSecret();
+      this.sensitive.add(v);
+      send[k] = v;
+    }
     this.metadata(id, m, rel, {
       d1Id,
       kvId,
       rlNs: row.rl_ns,
       tag: row.do_migration_tag,
       mode: "update",
-      secrets: {},
+      secrets: send,
       assetsJwt: "dry-run",
       broker: row.broker_kid !== null,
     });
@@ -4775,7 +4809,7 @@ export class WfpProvisioner {
         exists: true,
         journal: row.do_migration_tag,
         tags: tagsOf(rel.template),
-        send: {},
+        send,
         probe: true,
         onLive:
           this.o.autoTwoStepDoUpload !== false
@@ -5042,7 +5076,7 @@ export class WfpProvisioner {
         "invalid_state",
       );
     const tok = own ?? (await this.ownerToken(row, m.appHost, true));
-    const { d1Id, kvId } = await this.liveInstall(row, m);
+    const { d1Id, kvId, backfill } = await this.liveInstall(row, m);
     // #1106: never old code on a newer schema. Read-only, before any write.
     const doTag = row.do_migration_tag;
     if (doTag !== null && !tagsOf(rel.template).includes(doTag))
@@ -5126,6 +5160,7 @@ export class WfpProvisioner {
       ...(tok.patFile === undefined ? {} : { patFile: tok.patFile }),
       ...(tok.refused === undefined ? {} : { refused: tok.refused }),
       raiseFloor,
+      backfill,
     };
   }
 
@@ -5183,6 +5218,14 @@ export class WfpProvisioner {
     const { jwt } = await this.cf.assetsUpload(this.target, n.script, assets);
     const meta: UploadMetadata = {
       ...p.upload,
+      bindings: [
+        ...p.upload.bindings,
+        ...p.backfill.map((name) => {
+          const text = newSecret();
+          this.sensitive.add(text);
+          return { type: "secret_text", name, text };
+        }),
+      ],
       assets: { ...p.upload.assets, jwt },
     };
     try {
@@ -5323,28 +5366,31 @@ export class WfpProvisioner {
         version,
         bundle: m.testHooks ? "redline" : "release",
       });
-      const { d1Id, kvId, kvToDrop } = await this.liveInstall(
+      const { d1Id, kvId, kvToDrop, have, backfill } = await this.liveInstall(
         row,
         m,
         opts.dropKv === true,
       );
       const own = await this.ownerToken(row, m.appHost);
       const n = names(id, this.env);
-      const have = await this.cf.secretList(this.target, n.script);
       // Codes newly on: the env's widget secret goes up with the vars. A
       // test-hooks install always gets the test secret, so one that holds the
-      // env's secret is moved to the test pair.
-      const send: Record<string, string> =
-        m.sitekey === null
-          ? {}
-          : m.testHooks
-            ? { TURNSTILE_SECRET: TURNSTILE_TEST_KEYS.secret }
-            : !have.includes("TURNSTILE_SECRET")
-              ? {
-                  TURNSTILE_SECRET: (this.o.turnstile as { secret: string })
-                    .secret,
-                }
-              : {};
+      // env's secret is moved to the test pair. Missing AUTO_BACKFILL_SECRETS
+      // (such as BYOK_ENCRYPTION_KEY on pre-BYOK scripts) are injected once
+      // with keep_bindings; existing values are never overwritten.
+      const send: Record<string, string> = {};
+      for (const k of backfill) {
+        const v = newSecret();
+        this.sensitive.add(v);
+        send[k] = v;
+      }
+      if (m.sitekey !== null) {
+        if (m.testHooks) send.TURNSTILE_SECRET = TURNSTILE_TEST_KEYS.secret;
+        else if (!have.includes("TURNSTILE_SECRET"))
+          send.TURNSTILE_SECRET = (
+            this.o.turnstile as { secret: string }
+          ).secret;
+      }
       this.metadata(id, m, rel, {
         d1Id,
         kvId,

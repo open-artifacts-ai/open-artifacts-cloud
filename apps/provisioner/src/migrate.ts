@@ -111,6 +111,53 @@ async function directoryGuard(
   }
 }
 
+// Dedicated Worker secrets are write-only, so moving to shared must mint a
+// fresh BYOK_ENCRYPTION_KEY. Active ai_byok_credentials rows (non-tombstoned)
+// hold AES-GCM ciphertext sealed under the dedicated key and would silently
+// fail decryption after cutover. Refuse fail-closed until the admin removes
+// the saved key (leaving only tombstone rows with key_ciphertext IS NULL).
+async function byokGuard(
+  ctx: OpsCtx,
+  job: MigrationJob,
+  cf: MigrationServices["cf"],
+  id: string,
+) {
+  const query = async (sql: string) => {
+    const [r] = await cf.d1Query(id, sql);
+    if (!r?.results || r.success === false)
+      throw new Error("BYOK check failed");
+    return r.results;
+  };
+  const tables = await query(
+    "select name from sqlite_master where type='table' and name='ai_byok_credentials'",
+  );
+  if (!tables.length) return;
+  const rows = await query(
+    "select 1 from ai_byok_credentials where tombstone=0 or key_ciphertext is not null limit 1",
+  );
+  if (rows.length) {
+    await auditStatement(
+      ctx,
+      job.installId,
+      "job.refused",
+      { jobId: job.jobId, code: "byok_credentials_active" },
+      job.jobId,
+    ).run();
+    throw refused("byok_credentials_active");
+  }
+}
+
+function hasActiveByokRotation(
+  vars: Readonly<Record<string, string>>,
+): boolean {
+  const version = vars.BYOK_ENCRYPTION_KEY_VERSION?.trim();
+  return Boolean(
+    (version && version !== "1") ||
+      vars.BYOK_ENCRYPTION_KEY_PREVIOUS ||
+      vars.BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION,
+  );
+}
+
 // Match directory/store.ts wipeState. A mismatch tombstone and retirement
 // markers still protect users from a previous directory after reconnect.
 export function resetDirectory(data: Snapshot) {
@@ -317,6 +364,7 @@ export async function migrate(
       )
         throw refused("Missing migration source");
       await directoryGuard(ctx, job, cf, d1, job.allowDirectoryReset);
+      await byokGuard(ctx, job, cf, d1);
       const { kid, pkcs8, x } = newBrokerKey();
       const vars = await render(ctx, row.slug, settings, {
         APP_HOST: row.app_host,
@@ -326,6 +374,7 @@ export async function migrate(
         CONTENT_SIGNING_KEY: newSecret(),
         INSTALL_OPTOUT_KEY: newSecret(),
         DIRECTORY_TOKEN_KEY: newSecret(),
+        BYOK_ENCRYPTION_KEY: newSecret(),
         BROKER_SIGNING_KEY: pkcs8,
       });
       data = {
@@ -337,6 +386,16 @@ export async function migrate(
       data = (await workspace(env, id, "manage")).data;
       if (data.settings !== row.vars || !control.exportSnapshot)
         throw refused("Invalid shared settings");
+      if (hasActiveByokRotation(data.tenant.vars)) {
+        await auditStatement(
+          ctx,
+          job.installId,
+          "job.refused",
+          { jobId: job.jobId, code: "byok_rotation_active" },
+          job.jobId,
+        ).run();
+        throw refused("byok_rotation_active");
+      }
       const promotion = await promotionFor(data);
       const existing = await cf.d1Get(n.d1);
       if (d1 && existing && existing !== d1)
@@ -430,6 +489,7 @@ export async function migrate(
         if (!control.importSnapshot || !control.verifySnapshot)
           throw refused("Missing snapshot service");
         await directoryGuard(ctx, job, cf, d1, job.allowDirectoryReset);
+        await byokGuard(ctx, job, cf, d1);
         const bookmark = await cf.d1Bookmark(d1);
         const snapshot = await d1ExportSnapshot(cf, account, d1);
         if (job.allowDirectoryReset) resetDirectory(snapshot);
@@ -447,6 +507,16 @@ export async function migrate(
       }
       if (!control.exportSnapshot) throw refused("Missing snapshot service");
       const { data } = await workspace(env, id, "manage");
+      if (hasActiveByokRotation(data.tenant.vars)) {
+        await auditStatement(
+          ctx,
+          job.installId,
+          "job.refused",
+          { jobId: job.jobId, code: "byok_rotation_active" },
+          job.jobId,
+        ).run();
+        throw refused("byok_rotation_active");
+      }
       const snapshot = await readSnapshot(await control.exportSnapshot(id));
       // Leave the retained source WorkspaceDbDO untouched so purgeRetainedShared
       // still drains its vectors from the shared index; reset only the
@@ -465,6 +535,8 @@ export async function migrate(
           ...data.tenant.vars,
           DIRECTORY_TOKEN_KEY:
             data.tenant.vars.DIRECTORY_TOKEN_KEY ?? newSecret(),
+          BYOK_ENCRYPTION_KEY:
+            data.tenant.vars.BYOK_ENCRYPTION_KEY ?? newSecret(),
         },
       );
       return {
