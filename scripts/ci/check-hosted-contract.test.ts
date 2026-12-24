@@ -266,6 +266,51 @@ function contract(overrides: Partial<HostedContract> = {}) {
   );
 }
 
+describe("workspace model key route review (#1095)", () => {
+  it.each([
+    ["GET /api/v1/ai/byok", "byok.remove"],
+    ["DELETE /api/v1/ai/byok", "byok.remove"],
+    ["POST /api/v1/ai/byok/challenge", "byok.remove"],
+    ["PUT /api/v1/ai/byok", "settings.manage"],
+    ["POST /api/v1/ai/byok/test", "settings.manage"],
+  ])("accepts only the reviewed interactive, admin-only %s", (key, action) => {
+    const rule: Extract<Rule, { auth: "org" }> = {
+      auth: "org",
+      action,
+      interactive: true,
+      refuse: "admins_only",
+      runtimeFlags: ["ai.byok"],
+    };
+    const flags = { "ai.byok": disabled, "ai.other": disabled };
+    const base = contract({ runtimeFlags: flags });
+    function accepts(route: string, changes: Partial<typeof rule> = {}) {
+      const next = contract({
+        runtimeFlags: flags,
+        routes: { [route]: { ...rule, ...changes } },
+      });
+      return report(base, next).ok;
+    }
+    expect(accepts(key)).toBe(true);
+    expect(accepts(`${key}/extra`)).toBe(false);
+    expect(accepts(key, { interactive: undefined })).toBe(false);
+    expect(accepts(key, { refuse: undefined })).toBe(false);
+    expect(accepts(key, { readOnlyToken: true })).toBe(false);
+    expect(accepts(key, { runtimeFlags: ["ai.other"] })).toBe(false);
+    expect(accepts(key, { runtimeFlags: undefined })).toBe(false);
+    const other = action === "byok.remove" ? "settings.manage" : "byok.remove";
+    expect(accepts(key, { action: other })).toBe(false);
+
+    // Keep the flag on in both snapshots to isolate the route verdict.
+    const live = { "ai.byok": enabled };
+    const before = contract({ runtimeFlags: live });
+    const after = contract({
+      runtimeFlags: live,
+      routes: { [key]: rule },
+    });
+    expect(report(before, after).ok).toBe(false);
+  });
+});
+
 describe("authenticated rule additions", () => {
   const view = { auth: "artifact", action: "view" } as const;
   const org = { auth: "org", action: "billing.manage" } as const;
