@@ -13,6 +13,32 @@ type Cell =
   | Uint8Array
   | { integer: string };
 export type Snapshot = { name: string; columns: string[]; rows: Cell[][] }[];
+
+/**
+ * Returns true if the snapshot's `ai_byok_credentials` table contains any
+ * non-tombstone row or any row with non-null `key_ciphertext`. Missing table,
+ * empty table, and tombstone-only rows (`tombstone = 1` AND
+ * `key_ciphertext IS NULL`) return false. Fails closed if the table exists
+ * without the expected columns.
+ */
+export function snapshotHasActiveByokCredentials(snapshot: Snapshot): boolean {
+  const table = snapshot.find((t) => t.name === "ai_byok_credentials");
+  if (!table) return false;
+  const tombstoneIdx = table.columns.indexOf("tombstone");
+  const cipherIdx = table.columns.indexOf("key_ciphertext");
+  if (tombstoneIdx < 0 || cipherIdx < 0)
+    throw new Error("Unknown ai_byok_credentials schema");
+  return table.rows.some((row) => {
+    const tomb = row[tombstoneIdx];
+    const isTombstone =
+      tomb === 1 ||
+      (typeof tomb === "object" &&
+        tomb !== null &&
+        "integer" in tomb &&
+        tomb.integer === "1");
+    return !isTombstone || row[cipherIdx] !== null;
+  });
+}
 const hash = () => createHash("sha256");
 const sha = (data: unknown) =>
   hash().update(JSON.stringify(data)).digest("hex");

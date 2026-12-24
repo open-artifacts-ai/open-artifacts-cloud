@@ -35,6 +35,7 @@ import {
   type UpgradeResult,
 } from "@oa/provision";
 import {
+  BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
   parseSelftestRevokeTargets,
   SELFTEST_REVOKE_ACTION,
@@ -129,6 +130,7 @@ import {
 } from "./recheck.js";
 import { redlineArgs, redlineCreds } from "./redline.js";
 import {
+  backfillSharedByokKey,
   cleanupStaleCustomDomainHost,
   commitCustomDomainAttach,
   commitCustomDomainDb,
@@ -190,6 +192,7 @@ export type ManageJob = {
   migration?: { kind: MigrationAction; allowDirectoryReset: boolean };
   selftestRevoke?: { approvalRef: string; tokens: SelftestRevokeTarget[] };
   customDomain?: { customHost: string | null; attachOnly?: boolean };
+  backfillByokKey?: true;
   jobId: string;
   kind: ManageKind;
   installId: string;
@@ -1054,6 +1057,30 @@ async function operate(
         }
         break;
       }
+      if (job.backfillByokKey) {
+        await jobStep(
+          ctx,
+          step,
+          jobId,
+          "backfill_byok_key",
+          LEASED_STEP,
+          async () => {
+            const res = await backfillSharedByokKey(ctx, job.installId);
+            await transient(
+              auditStatement(
+                ctx,
+                job.installId,
+                "vars.done",
+                { action: BACKFILL_BYOK_KEY_ACTION, status: res.status },
+                jobId,
+              ).run(),
+            );
+            return res;
+          },
+          "update_vars",
+        );
+        break;
+      }
       if (job.login)
         await s("redeploy", MANAGE_UPLOAD_STEP, () =>
           loginRedeploy(ctx, job, labelOf(job)),
@@ -1459,6 +1486,8 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
     kind === "update" && args.action === SELFTEST_REVOKE_ACTION;
   const customDomain =
     kind === "update" && args.action === CUSTOM_DOMAIN_ACTION;
+  const backfillByokKey =
+    kind === "update" && args.action === BACKFILL_BYOK_KEY_ACTION;
   let selftestTargets: SelftestRevokeTarget[] | null = null;
   if (migration) {
     if (
@@ -1570,6 +1599,30 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
       )
     )
       throw refused("Invalid custom domain principal");
+  } else if (backfillByokKey) {
+    if (
+      st.state !== "active" ||
+      st.active_job_id !== jobId ||
+      row?.state !== "active" ||
+      row.topology !== "shared" ||
+      row.test_hooks !== 0 ||
+      typeof args.reason !== "string" ||
+      args.reason.trim().length < 8
+    )
+      throw refused("Invalid BYOK key backfill");
+    if (
+      job.actor_kind !== "admin" &&
+      !(
+        job.actor_kind === "token" &&
+        job.token_id &&
+        (await ctx.env.PLATFORM_DB.prepare(
+          "SELECT 1 FROM agent_tokens,json_each(agent_tokens.scopes) s WHERE agent_tokens.id=? AND kind='oauth' AND s.value='installs:write'",
+        )
+          .bind(job.token_id)
+          .first())
+      )
+    )
+      throw refused("Invalid BYOK key backfill principal");
   } else if (!expiry) await checkKind(ctx, job, kind, st);
   const interactiveCleanup =
     !expiry &&
@@ -1883,6 +1936,10 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<ManageJob> {
           customHost: args.customHost as string | null,
           ...(args.attachOnly === true ? { attachOnly: true } : {}),
         };
+        break;
+      }
+      if (backfillByokKey) {
+        out.backfillByokKey = true;
         break;
       }
       // #2520: an instance's login change is the platform's own job, with

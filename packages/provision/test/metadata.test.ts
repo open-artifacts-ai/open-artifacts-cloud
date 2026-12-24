@@ -166,6 +166,7 @@ describe("release binding expectations", () => {
     "SESSION_SECRET",
     "CONTENT_SIGNING_KEY",
     "DIRECTORY_TOKEN_KEY",
+    "BYOK_ENCRYPTION_KEY",
     "INSTALL_OPTOUT_KEY",
   ];
 

@@ -7,7 +7,10 @@ import {
   parseHostsValue,
   registryKey,
 } from "@oa/provision";
-import { CUSTOM_DOMAIN_ACTION } from "@oa/provision/shared";
+import {
+  BACKFILL_BYOK_KEY_ACTION,
+  CUSTOM_DOMAIN_ACTION,
+} from "@oa/provision/shared";
 import { describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
 import {
@@ -25,6 +28,7 @@ import {
 import type { ConsumerEnv } from "../../src/consumer.js";
 import { runManage } from "../../src/manage.js";
 import {
+  backfillSharedByokKey,
   commitCustomDomainAttach,
   commitCustomDomainDb,
   createCustomDomainAttach,
@@ -75,6 +79,7 @@ async function setup() {
     run: vi.fn(async () => {}),
     purge: vi.fn(async () => true),
     cutSessions: vi.fn(async () => {}),
+    hasActiveByokCredentials: vi.fn(async () => false),
   };
   const soloStart = vi.fn(
     async () =>
@@ -437,11 +442,13 @@ describe("shared installs", () => {
         v.CONTENT_SIGNING_KEY,
         v.INSTALL_OPTOUT_KEY,
         v.DIRECTORY_TOKEN_KEY,
+        v.BYOK_ENCRYPTION_KEY,
       ]).size,
-    ).toBe(4);
+    ).toBe(5);
     expect(v).toMatchObject({
       TIER: "business",
       DIRECTORY_TOKEN_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
+      BYOK_ENCRYPTION_KEY: expect.stringMatching(/^[A-Za-z0-9_-]{64}$/),
       DIRECTORY_BROKER_URL: "https://directory.open-artifacts-staging.app",
       OPTOUT_PLATFORM: "on",
       OPTOUT_UNSUBSCRIBE_URL:
@@ -464,6 +471,7 @@ describe("shared installs", () => {
       v.INSTALL_OPTOUT_KEY,
       v.BROKER_SIGNING_KEY,
       v.DIRECTORY_TOKEN_KEY,
+      v.BYOK_ENCRYPTION_KEY,
     ])
       expect(atRest).not.toContain(secret);
     expect(token).not.toHaveBeenCalled();
@@ -784,7 +792,361 @@ describe("shared installs", () => {
     });
     expect((await config(id)).SITE_HOSTS).toBe("site.example.test");
     expect((await config(id)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(
+      first.BYOK_ENCRYPTION_KEY,
+    );
     expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("backfills BYOK_ENCRYPTION_KEY on refreshShared when absent and preserves it and rotation vars across edits", async () => {
+    const { w, env, active, config } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+
+    const id = await active("shared-byok");
+    const initial = await config(id);
+    expect(initial.BYOK_ENCRYPTION_KEY).toMatch(/^[A-Za-z0-9_-]{64}$/);
+
+    // Simulate a legacy pre-BYOK shared workspace whose sealed config lacks BYOK_ENCRYPTION_KEY.
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(
+        await seal(env, {
+          ...existing,
+          tenant: { installId: id, vars: legacyVars },
+        }),
+        id,
+      );
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+
+    // refreshShared auto-backfills a 64-char BYOK_ENCRYPTION_KEY.
+    const settings = JSON.parse(w.install(id)?.vars as string);
+    await refreshShared(w.ctx, id, settings);
+    const backfilled = await config(id);
+    expect(backfilled.BYOK_ENCRYPTION_KEY).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(backfilled.SESSION_SECRET).toBe(initial.SESSION_SECRET);
+
+    // Subsequent refreshShared preserves BYOK_ENCRYPTION_KEY verbatim (never rotates).
+    await refreshShared(w.ctx, id, { ...settings, TIER: "team" });
+    const afterTier = await config(id);
+    expect(afterTier.BYOK_ENCRYPTION_KEY).toBe(backfilled.BYOK_ENCRYPTION_KEY);
+
+    // Rotation vars (if present in sealed config) are preserved across refreshShared.
+    const rotated = (await workspace(env, id, "manage")).data;
+    const prevKey = backfilled.BYOK_ENCRYPTION_KEY as string;
+    const nextKey = "k".repeat(64);
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(
+        await seal(env, {
+          ...rotated,
+          tenant: {
+            installId: id,
+            vars: {
+              ...rotated.tenant.vars,
+              BYOK_ENCRYPTION_KEY: nextKey,
+              BYOK_ENCRYPTION_KEY_VERSION: "2",
+              BYOK_ENCRYPTION_KEY_PREVIOUS: prevKey,
+              BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION: "1",
+            },
+          },
+        }),
+        id,
+      );
+    await refreshShared(w.ctx, id, { ...settings, TIER: "business" });
+    const afterRotationEdit = await config(id);
+    expect(afterRotationEdit).toMatchObject({
+      BYOK_ENCRYPTION_KEY: nextKey,
+      BYOK_ENCRYPTION_KEY_VERSION: "2",
+      BYOK_ENCRYPTION_KEY_PREVIOUS: prevKey,
+      BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION: "1",
+    });
+  });
+
+  it("refuses refreshShared when BYOK_ENCRYPTION_KEY is absent and active ai_byok_credentials exist, and allows missing/empty/tombstone-only fixtures", async () => {
+    const { snapshotStream } = await import("@oa/provision");
+    const { seal } = await import("../../src/tenant-config.js");
+
+    // 1. Active credential via hasActiveByokCredentials -> refused without mutating sealed config.
+    {
+      const { w, env, active, config, control } = await setup();
+      const id = await active("shared-byok-guard");
+      const existing = (await workspace(env, id, "manage")).data;
+      const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } =
+        existing.tenant.vars;
+      const legacySealed = await seal(env, {
+        ...existing,
+        tenant: { installId: id, vars: legacyVars },
+      });
+      w.db
+        .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+        .run(legacySealed, id);
+      control.hasActiveByokCredentials.mockResolvedValueOnce(true);
+      const settings = JSON.parse(w.install(id)?.vars as string);
+      await expect(refreshShared(w.ctx, id, settings)).rejects.toMatchObject({
+        detail: "byok_key_missing_with_active_credentials",
+      });
+      expect((await config(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+      expect(
+        w.get<{ sealed: string }>(
+          "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+          id,
+        )?.sealed,
+      ).toBe(legacySealed);
+    }
+
+    // 2. Fallback to exportSnapshot: refuses active row, accepts missing-table, empty-table, tombstone-only.
+    for (const fixture of [
+      "active_row",
+      "missing_table",
+      "empty_table",
+      "tombstone_only",
+    ] as const) {
+      const { w, env, active, config } = await setup();
+      const id = await active(`sbyok-${fixture.slice(0, 5)}`);
+      const existing = (await workspace(env, id, "manage")).data;
+      const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } =
+        existing.tenant.vars;
+      w.db
+        .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+        .run(
+          await seal(env, {
+            ...existing,
+            tenant: { installId: id, vars: legacyVars },
+          }),
+          id,
+        );
+      const snapshot =
+        fixture === "missing_table"
+          ? [{ name: "settings", columns: ["key", "value"], rows: [] }]
+          : [
+              {
+                name: "ai_byok_credentials",
+                columns: ["scope_owner", "key_ciphertext", "tombstone"],
+                rows:
+                  fixture === "empty_table"
+                    ? []
+                    : fixture === "tombstone_only"
+                      ? [["org", null, 1]]
+                      : [["org", "1.sealedcipher", 0]],
+              },
+            ];
+      // Remove hasActiveByokCredentials to exercise exportSnapshot fallback.
+      const ctrl = env.SHARED_CONTROL as unknown as Record<string, unknown>;
+      delete ctrl.hasActiveByokCredentials;
+      ctrl.exportSnapshot = vi.fn(async () => snapshotStream(snapshot));
+      const settings = JSON.parse(w.install(id)?.vars as string);
+      if (fixture === "active_row") {
+        await expect(refreshShared(w.ctx, id, settings)).rejects.toMatchObject({
+          detail: "byok_key_missing_with_active_credentials",
+        });
+        expect((await config(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+      } else {
+        await refreshShared(w.ctx, id, settings);
+        expect((await config(id)).BYOK_ENCRYPTION_KEY).toMatch(
+          /^[A-Za-z0-9_-]{64}$/,
+        );
+      }
+    }
+  });
+
+  it("backfillSharedByokKey and ManageInstall backfill_byok_key provision legacy shared tenants idempotently without unrelated settings edits", async () => {
+    const { w, env, active, config, control, manage } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+
+    const id = await active("shared-backfill");
+    const initial = await config(id);
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    const legacySealed = await seal(env, {
+      ...existing,
+      tenant: { installId: id, vars: legacyVars },
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(legacySealed, id);
+    const beforeInstall = w.get<{ vars: string; row_version: number }>(
+      "SELECT vars, row_version FROM installs WHERE id=?",
+      id,
+    );
+
+    // Active credential refuses backfill without modifying sealed config or row_version.
+    control.hasActiveByokCredentials.mockResolvedValueOnce(true);
+    await expect(backfillSharedByokKey(w.ctx, id)).rejects.toMatchObject({
+      detail: "byok_key_missing_with_active_credentials",
+    });
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBeUndefined();
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(beforeInstall?.row_version);
+
+    const hostsPut = vi.spyOn(env.HOSTS, "put");
+    const hostsDelete = vi.spyOn(env.HOSTS, "delete");
+    const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
+    const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
+
+    // Run through ManageInstall update action: provisions key without altering settings or routing KV.
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    await manage(id, "update", {
+      action: BACKFILL_BYOK_KEY_ACTION,
+      reason: "rollout shared BYOK encryption key before flag enable",
+    });
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
+    const afterFirst = await config(id);
+    const mintedKey = afterFirst.BYOK_ENCRYPTION_KEY;
+    expect(mintedKey).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(afterFirst.SESSION_SECRET).toBe(initial.SESSION_SECRET);
+    expect(afterFirst.APP_HOST).toBe(initial.APP_HOST);
+    expect(afterFirst.OAUTH_STORE).toBe(initial.OAUTH_STORE);
+    expect(afterFirst.TIER).toBe(initial.TIER);
+    expect(
+      w.get<{ vars: string }>("SELECT vars FROM installs WHERE id=?", id)?.vars,
+    ).toBe(beforeInstall?.vars);
+    const sealedAfterFirst = w.get<{ sealed: string }>(
+      "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+      id,
+    )?.sealed;
+    const rowVersionAfterFirst = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+    expect(rowVersionAfterFirst).toBe((beforeInstall?.row_version ?? 0) + 1);
+
+    // Repeat run is a pure idempotent no-op: key, sealed ciphertext, row_version, and KV stay untouched.
+    control.hasActiveByokCredentials.mockClear();
+    const repeat = await backfillSharedByokKey(w.ctx, id);
+    expect(repeat).toEqual({ status: "already_present" });
+    expect(control.hasActiveByokCredentials).not.toHaveBeenCalled();
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(mintedKey);
+    expect(
+      w.get<{ sealed: string }>(
+        "SELECT sealed FROM shared_workspaces WHERE install_id=?",
+        id,
+      )?.sealed,
+    ).toBe(sealedAfterFirst);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(rowVersionAfterFirst);
+  });
+
+  it("backfill_byok_key leaves paused workspaces paused with zero HOSTS or registry writes", async () => {
+    const { w, env, active, config, control, manage } = await setup();
+    const { seal } = await import("../../src/tenant-config.js");
+
+    const id = await active("shared-paused-backfill");
+    const existing = (await workspace(env, id, "manage")).data;
+    const { BYOK_ENCRYPTION_KEY: _drop, ...legacyVars } = existing.tenant.vars;
+    const legacySealed = await seal(env, {
+      ...existing,
+      tenant: { installId: id, vars: legacyVars },
+    });
+    w.db
+      .prepare("UPDATE shared_workspaces SET sealed=? WHERE install_id=?")
+      .run(legacySealed, id);
+
+    // Put the workspace into the exact migration-paused state:
+    // serving_mode='paused', null suspended_at/deleted_at, paused HOSTS entry, and disabled broker entry.
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='paused', suspended_at=NULL, deleted_at=NULL WHERE install_id=?",
+      )
+      .run(id);
+    const appHost = existing.tenant.vars.APP_HOST as string;
+    const contentHost = existing.tenant.vars.CONTENT_HOST as string;
+    const pausedHostsVal = hostsValue(id, "paused", "shared");
+    await env.HOSTS.put(appHost, pausedHostsVal);
+    await env.HOSTS.put(contentHost, pausedHostsVal);
+    const regKey = registryKey(id);
+    const brokerBefore = JSON.parse(
+      (await env.BROKER_REGISTRY.get(regKey)) as string,
+    ) as Record<string, unknown>;
+    const disabledBrokerVal = JSON.stringify({
+      ...brokerBefore,
+      disabled: true,
+    });
+    await env.BROKER_REGISTRY.put(regKey, disabledBrokerVal);
+    const dirBefore = await env.DIRECTORY_REGISTRY.get(regKey);
+
+    const beforeRowVersion = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+
+    const hostsPut = vi.spyOn(env.HOSTS, "put");
+    const hostsDelete = vi.spyOn(env.HOSTS, "delete");
+    const brokerPut = vi.spyOn(env.BROKER_REGISTRY, "put");
+    const dirPut = vi.spyOn(env.DIRECTORY_REGISTRY, "put");
+
+    control.hasActiveByokCredentials.mockResolvedValueOnce(false);
+    await manage(id, "update", {
+      action: BACKFILL_BYOK_KEY_ACTION,
+      reason: "rollout shared BYOK encryption key on paused workspace",
+    });
+
+    // Sealed config + row_version updated cleanly.
+    const mintedKey = (await workspace(env, id, "manage")).data.tenant.vars
+      .BYOK_ENCRYPTION_KEY;
+    expect(mintedKey).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    const afterRowVersion = w.get<{ row_version: number }>(
+      "SELECT row_version FROM installs WHERE id=?",
+      id,
+    )?.row_version;
+    expect(afterRowVersion).toBe((beforeRowVersion ?? 0) + 1);
+
+    // Lifecycle, HOSTS, and broker registry remain paused/disabled with zero KV writes.
+    expect(w.status(id)).toMatchObject({
+      serving_mode: "paused",
+      suspended_at: null,
+      deleted_at: null,
+    });
+    expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
+    expect(await env.HOSTS.get(contentHost)).toBe(pausedHostsVal);
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(regKey)) as string),
+    ).toMatchObject({ disabled: true });
+    expect(await env.DIRECTORY_REGISTRY.get(regKey)).toBe(dirBefore);
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
+
+    // Repeat managed run is also a pure no-op with zero KV writes.
+    await manage(id, "update", {
+      action: BACKFILL_BYOK_KEY_ACTION,
+      reason: "idempotent repeat backfill on paused workspace",
+    });
+    expect(
+      (await workspace(env, id, "manage")).data.tenant.vars.BYOK_ENCRYPTION_KEY,
+    ).toBe(mintedKey);
+    expect(
+      w.get<{ row_version: number }>(
+        "SELECT row_version FROM installs WHERE id=?",
+        id,
+      )?.row_version,
+    ).toBe(afterRowVersion);
+    expect(w.status(id)?.serving_mode).toBe("paused");
+    expect(await env.HOSTS.get(appHost)).toBe(pausedHostsVal);
+    expect(
+      JSON.parse((await env.BROKER_REGISTRY.get(regKey)) as string),
+    ).toMatchObject({ disabled: true });
+    expect(hostsPut).not.toHaveBeenCalled();
+    expect(hostsDelete).not.toHaveBeenCalled();
+    expect(brokerPut).not.toHaveBeenCalled();
+    expect(dirPut).not.toHaveBeenCalled();
   });
 });
 
@@ -2718,12 +3080,15 @@ describe("shared custom subdomains (cloud #1090)", () => {
     expect(w.install(other)?.app_host).toBe("rival.open-artifacts-staging.app");
 
     // 3. refreshShared keeps canonical slug="finqore" and custom HOSTS/redirect.
+    const byokBeforeCustom = (await config(id)).BYOK_ENCRYPTION_KEY;
+    expect(byokBeforeCustom).toMatch(/^[A-Za-z0-9_-]{64}$/);
     const settings = JSON.parse(w.install(id)?.vars as string);
     await refreshShared(w.ctx, id, {
       ...settings,
       AUTH_DOMAINS: "finqore.com",
     });
     expect((await config(id)).APP_HOST).toBe(customHost);
+    expect((await config(id)).BYOK_ENCRYPTION_KEY).toBe(byokBeforeCustom);
     expect(await env.HOSTS.get(defaultHost)).toBe(
       formatHostsRedirect({ id, redirectTo: customHost }),
     );

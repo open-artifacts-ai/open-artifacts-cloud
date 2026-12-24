@@ -147,6 +147,7 @@ export interface Env
       id: string,
       input: RevokeSelftestTokensInput,
     ): Promise<RevokeSelftestTokensResult>;
+    hasActiveByokCredentials?(id: string): Promise<boolean>;
   };
   /** Platform D1 (installs metadata only; no customer data). */
   PLATFORM_DB: D1Database;
@@ -1194,6 +1195,12 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     if (!t.revokeAbandonedSelftestTokens)
       throw new Error("Selftest revoke unavailable");
     return t.revokeAbandonedSelftestTokens(id, checked);
+  }
+  async hasActiveByokCredentials(id: string): Promise<boolean> {
+    const t = await ordinaryTarget(this.env, id);
+    if (!t.hasActiveByokCredentials)
+      throw new Error("BYOK credential check unavailable");
+    return t.hasActiveByokCredentials(id);
   }
 }
 

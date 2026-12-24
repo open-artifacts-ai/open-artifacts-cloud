@@ -48,6 +48,7 @@ export const HOSTED_RELEASE_BINDING_TYPES: Readonly<
   CONTENT_SIGNING_KEY: "secret_text",
   INSTALL_OPTOUT_KEY: "secret_text",
   DIRECTORY_TOKEN_KEY: "secret_text",
+  BYOK_ENCRYPTION_KEY: "secret_text",
 };
 
 export const testOnlyNames: ReadonlySet<string> = new Set([

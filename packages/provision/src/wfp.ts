@@ -484,6 +484,174 @@ export const INSTALL_OPTOUT_KEY = "INSTALL_OPTOUT_KEY";
 export const POSTHOG_KEY = "POSTHOG_KEY";
 
 /**
+ * open-artifacts#5711: the install's AES-256-GCM sealing key for workspace
+ * BYOK model credentials (48 random bytes, base64url). Minted once at create
+ * (or backfilled on the next update of a pre-BYOK dedicated install) and never
+ * rotated automatically.
+ */
+export const BYOK_ENCRYPTION_KEY = "BYOK_ENCRYPTION_KEY";
+export const BYOK_ENCRYPTION_KEY_VERSION = "BYOK_ENCRYPTION_KEY_VERSION";
+export const BYOK_ENCRYPTION_KEY_PREVIOUS = "BYOK_ENCRYPTION_KEY_PREVIOUS";
+export const BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION =
+  "BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION";
+
+/** Supported optional BYOK key-rotation binding names on a dedicated install. */
+export const BYOK_ROTATION_NAMES = [
+  BYOK_ENCRYPTION_KEY_VERSION,
+  BYOK_ENCRYPTION_KEY_PREVIOUS,
+  BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION,
+] as const;
+
+const BYOK_ALL_NAMES = [BYOK_ENCRYPTION_KEY, ...BYOK_ROTATION_NAMES] as const;
+const BYOK_VERSION_RE = /^[A-Za-z0-9_-]{1,16}$/;
+
+export interface ByokLiveBindings {
+  hasKey: boolean;
+  /** Validated BYOK rotation bindings currently present as secret_text, sorted. */
+  rotationSecrets: string[];
+  /** Validated BYOK rotation version bindings currently present as plain_text. */
+  rotationPlainVars: { name: string; text: string }[];
+}
+
+/**
+ * Validates the live BYOK bindings on a dedicated Worker script BEFORE any
+ * mutation. Matches apps/server/src/ai/byok-crypto.ts:
+ * - BYOK_ENCRYPTION_KEY and BYOK_ENCRYPTION_KEY_PREVIOUS must be secret_text only.
+ * - BYOK_ENCRYPTION_KEY_VERSION and BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION may be
+ *   secret_text or plain_text (with a valid /^[A-Za-z0-9_-]{1,16}$/ version).
+ * - Any other binding type, duplicate binding, or unsupported combination
+ *   (rotation bindings without BYOK_ENCRYPTION_KEY, PREVIOUS_VERSION without
+ *   PREVIOUS, PREVIOUS without VERSION, or identical plain_text versions) is
+ *   refused fail-closed before mutation.
+ */
+export function inspectByokLiveBindings(
+  id: InstallId,
+  liveBindings: readonly SettingsBinding[],
+  liveSecrets: readonly string[],
+): ByokLiveBindings {
+  const byName = new Map<string, SettingsBinding>();
+  for (const b of liveBindings) {
+    if (!(BYOK_ALL_NAMES as readonly string[]).includes(b.name)) continue;
+    if (byName.has(b.name))
+      throw new ProvisionRefused(
+        `install ${id}: duplicate BYOK binding ${b.name}`,
+        "invalid_state",
+      );
+    byName.set(b.name, b);
+  }
+  const secretSet = new Set<string>();
+  for (const s of liveSecrets) {
+    if (!(BYOK_ALL_NAMES as readonly string[]).includes(s)) continue;
+    if (secretSet.has(s))
+      throw new ProvisionRefused(
+        `install ${id}: duplicate BYOK secret ${s}`,
+        "invalid_state",
+      );
+    secretSet.add(s);
+  }
+
+  const secretOnly = new Set<string>([
+    BYOK_ENCRYPTION_KEY,
+    BYOK_ENCRYPTION_KEY_PREVIOUS,
+  ]);
+  const rotationSecrets: string[] = [];
+  const rotationPlainVars: { name: string; text: string }[] = [];
+  const kindOf = new Map<string, "secret_text" | "plain_text">();
+  const plainTextOf = new Map<string, string>();
+
+  for (const name of BYOK_ALL_NAMES) {
+    const b = byName.get(name);
+    const inSecrets = secretSet.has(name);
+    if (!b && !inSecrets) continue;
+    if (b) {
+      if (secretOnly.has(name)) {
+        if (b.type !== "secret_text")
+          throw new ProvisionRefused(
+            `install ${id}: ${name} must be a secret_text binding, got ${b.type}`,
+            "invalid_state",
+          );
+        if (!inSecrets)
+          throw new ProvisionRefused(
+            `install ${id}: ${name} is missing from the secret list`,
+            "invalid_state",
+          );
+        kindOf.set(name, "secret_text");
+      } else if (b.type === "secret_text") {
+        if (!inSecrets)
+          throw new ProvisionRefused(
+            `install ${id}: ${name} is missing from the secret list`,
+            "invalid_state",
+          );
+        kindOf.set(name, "secret_text");
+      } else if (b.type === "plain_text") {
+        if (inSecrets)
+          throw new ProvisionRefused(
+            `install ${id}: ${name} is bound as both plain_text and secret_text`,
+            "invalid_state",
+          );
+        if (typeof b.text !== "string" || !BYOK_VERSION_RE.test(b.text.trim()))
+          throw new ProvisionRefused(
+            `install ${id}: ${name} has an invalid version value`,
+            "invalid_state",
+          );
+        kindOf.set(name, "plain_text");
+        plainTextOf.set(name, b.text.trim());
+        rotationPlainVars.push({ name, text: b.text });
+      } else {
+        throw new ProvisionRefused(
+          `install ${id}: ${name} has unsupported binding type ${b.type}`,
+          "invalid_state",
+        );
+      }
+    } else {
+      // Present in secretList without a settings binding entry.
+      kindOf.set(name, "secret_text");
+    }
+    if (name !== BYOK_ENCRYPTION_KEY && kindOf.get(name) === "secret_text") {
+      rotationSecrets.push(name);
+    }
+  }
+
+  const hasKey = kindOf.has(BYOK_ENCRYPTION_KEY);
+  const hasVer = kindOf.has(BYOK_ENCRYPTION_KEY_VERSION);
+  const hasPrev = kindOf.has(BYOK_ENCRYPTION_KEY_PREVIOUS);
+  const hasPrevVer = kindOf.has(BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION);
+
+  if (!hasKey && (hasVer || hasPrev || hasPrevVer))
+    throw new ProvisionRefused(
+      `install ${id}: BYOK rotation bindings cannot be set without ${BYOK_ENCRYPTION_KEY}`,
+      "invalid_state",
+    );
+  if (hasPrevVer && !hasPrev)
+    throw new ProvisionRefused(
+      `install ${id}: ${BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION} requires ${BYOK_ENCRYPTION_KEY_PREVIOUS}`,
+      "invalid_state",
+    );
+  if (hasPrev && !hasVer)
+    throw new ProvisionRefused(
+      `install ${id}: ${BYOK_ENCRYPTION_KEY_PREVIOUS} requires ${BYOK_ENCRYPTION_KEY_VERSION}`,
+      "invalid_state",
+    );
+  if (hasPrev) {
+    const curVer = plainTextOf.get(BYOK_ENCRYPTION_KEY_VERSION) ?? null;
+    const prevVer = hasPrevVer
+      ? (plainTextOf.get(BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION) ?? null)
+      : "1";
+    if (curVer !== null && prevVer !== null && curVer === prevVer)
+      throw new ProvisionRefused(
+        `install ${id}: ${BYOK_ENCRYPTION_KEY_VERSION} and ${BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION} must differ during rotation`,
+        "invalid_state",
+      );
+  }
+
+  return {
+    hasKey,
+    rotationSecrets: rotationSecrets.sort(),
+    rotationPlainVars,
+  };
+}
+
+/**
  * open-artifacts#3947: the platform's Quonfig SDK key on an install, so the
  * public server evaluates Quonfig flags. verify_clean checks its presence or
  * absence matches whether the platform supplied quonfigSdkKey.
@@ -515,15 +683,23 @@ export function expectedSecretNames(o: {
   member?: boolean;
   /** open-artifacts#3947: the install carries QUONFIG_SDK_KEY. */
   quonfig?: boolean;
+  /** open-artifacts#5711: validated BYOK rotation secrets preserved on this script. */
+  byokRotationSecrets?: readonly string[];
 }): string[] {
+  const rotation = (o.byokRotationSecrets ?? []).filter((n) =>
+    (BYOK_ROTATION_NAMES as readonly string[]).includes(n),
+  );
   return [
-    ...CREATE_SECRETS,
-    ...(o.broker ? ["BROKER_SIGNING_KEY"] : []),
-    ...(o.codes ? ["TURNSTILE_SECRET"] : []),
-    ...(o.testHooks ? ["TEST_HOOK_KEY"] : []),
-    ...(o.optout ? ["OPTOUT_HASH_KEY"] : []),
-    ...(o.member ? ["MEMBER_HASH_KEY"] : []),
-    ...(o.quonfig ? [QUONFIG_SDK_KEY] : []),
+    ...new Set([
+      ...CREATE_SECRETS,
+      ...(o.broker ? ["BROKER_SIGNING_KEY"] : []),
+      ...(o.codes ? ["TURNSTILE_SECRET"] : []),
+      ...(o.testHooks ? ["TEST_HOOK_KEY"] : []),
+      ...(o.optout ? ["OPTOUT_HASH_KEY"] : []),
+      ...(o.member ? ["MEMBER_HASH_KEY"] : []),
+      ...(o.quonfig ? [QUONFIG_SDK_KEY] : []),
+      ...rotation,
+    ]),
   ].sort();
 }
 
@@ -562,6 +738,8 @@ export interface VerifyCleanInput {
   member?: boolean;
   /** open-artifacts#3947: the render carries QUONFIG_SDK_KEY. */
   quonfig?: boolean;
+  /** open-artifacts#5711: validated BYOK rotation secrets preserved on this script. */
+  byokRotationSecrets?: readonly string[];
   /** The template's last Durable Object migration tag (null: none). */
   lastTag: string | null;
   /** The tag the script runs: the upload's, or the row's when none ran. */
@@ -856,11 +1034,20 @@ export async function allInOrder<T extends readonly unknown[]>(
 export const CREATE_SECRETS = [
   ...KNOWN_SECRETS,
   "DIRECTORY_TOKEN_KEY",
+  BYOK_ENCRYPTION_KEY,
 ] as const;
+/**
+ * CREATE_SECRETS added after earlier dedicated installs were created: an
+ * update (upgrade, updateVars, rollback) injects only the missing ones with
+ * keep_bindings rather than refusing the install, and never overwrites them
+ * once present.
+ */
+const AUTO_BACKFILL_SECRETS: readonly string[] = [BYOK_ENCRYPTION_KEY];
 /** Secrets metadata.ts does not know; appended to its bindings here. */
 const EXTRA_SECRETS: readonly string[] = [
   "BROKER_SIGNING_KEY",
   "DIRECTORY_TOKEN_KEY",
+  BYOK_ENCRYPTION_KEY,
   "TURNSTILE_SECRET",
   INSTALL_OPTOUT_KEY,
 ];
@@ -1269,6 +1456,10 @@ interface RollbackPlan {
   /** R-L1: the PAT was refused; the rollback checks /healthz only. */
   refused?: string;
   raiseFloor: boolean;
+  /** Missing AUTO_BACKFILL_SECRETS to inject on upload (never rotates present ones). */
+  backfill: string[];
+  /** Validated BYOK rotation secret_text names preserved across the rollback. */
+  byokRotationSecrets: string[];
 }
 
 /**
@@ -2913,6 +3104,8 @@ export class WfpProvisioner {
       omitDoClasses?: readonly string[];
       /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
       broker: boolean;
+      /** Validated plain_text BYOK rotation version bindings preserved across updates. */
+      byokRotationPlainVars?: readonly { name: string; text: string }[];
     },
   ): UploadMetadata {
     const known = Object.fromEntries(
@@ -3017,6 +3210,10 @@ export class WfpProvisioner {
         },
       );
     }
+    // open-artifacts#5711: preserve validated plain_text BYOK rotation version vars across updates.
+    for (const v of r.byokRotationPlainVars ?? []) {
+      meta.bindings.push({ type: "plain_text", name: v.name, text: v.text });
+    }
     // An update never drops the secrets already on the script.
     if (r.mode === "update") meta.keep_bindings = ["secret_text", "secret_key"];
     // The production hook guard, on the full render: no binding named like a
@@ -3114,6 +3311,9 @@ export class WfpProvisioner {
     ];
     const have = exists ? await cf.secretList(target, n.script) : [];
     const missing = required.filter((k) => !have.includes(k));
+    if (exists && missing.includes(BYOK_ENCRYPTION_KEY)) {
+      await this.assertNoActiveDedicatedByokCredentials(d1Id, id);
+    }
     const behind = row.version !== version || row.do_migration_tag !== latest;
     // What verify_clean compares with: this upload's render, or the stored
     // render of `version` when the script is already current.
@@ -3327,6 +3527,8 @@ export class WfpProvisioner {
     onStepAMigrated?: (tag: string) => Promise<void>;
     /** The install holds (or is about to hold) BROKER_SIGNING_KEY. */
     broker: boolean;
+    /** Validated plain_text BYOK rotation version bindings preserved across updates. */
+    byokRotationPlainVars?: readonly { name: string; text: string }[];
     /** Filled as the upload goes: the tag reached, and whether it may have landed. */
     out?: UploadOut;
   }): Promise<UploadMetadata> {
@@ -3367,6 +3569,9 @@ export class WfpProvisioner {
             ? { omitDoClasses: opts.omitDoClasses }
             : {}),
           broker: u.broker,
+          ...(u.byokRotationPlainVars?.length
+            ? { byokRotationPlainVars: u.byokRotationPlainVars }
+            : {}),
         },
       );
     /** Every script PUT: `maybe` is true from just before it until Cloudflare refuses it. */
@@ -4372,6 +4577,41 @@ export class WfpProvisioner {
   }
 
   /**
+   * Fails closed if a dedicated install is missing BYOK_ENCRYPTION_KEY while
+   * active ai_byok_credentials rows exist in its D1 database (non-tombstoned or
+   * with non-null key_ciphertext). Missing table, empty table, and
+   * tombstone-only rows (`tombstone = 1 AND key_ciphertext IS NULL`) are valid
+   * legacy states that may safely backfill a fresh key.
+   */
+  private async assertNoActiveDedicatedByokCredentials(
+    d1Id: string,
+    id: InstallId,
+  ): Promise<void> {
+    const query = async (sql: string) => {
+      const r = await this.cf.d1Query(d1Id, sql);
+      const first = r?.[0];
+      if (!first || first.success === false || !Array.isArray(first.results))
+        throw new ProvisionRefused(
+          `install ${id}: BYOK credential check failed`,
+          "invalid_state",
+        );
+      return first.results;
+    };
+    const tables = await query(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ai_byok_credentials'",
+    );
+    if (tables.length === 0) return;
+    const rows = await query(
+      "SELECT 1 FROM ai_byok_credentials WHERE tombstone = 0 OR key_ciphertext IS NOT NULL LIMIT 1",
+    );
+    if (rows.length > 0)
+      throw new ProvisionRefused(
+        `install ${id}: BYOK_ENCRYPTION_KEY is missing while active ai_byok_credentials exist (byok_key_missing_with_active_credentials)`,
+        "invalid_state",
+      );
+  }
+
+  /**
    * The install's D1 and script, both present, and every secret create sends.
    * Its OAuth namespace is present too, unless the install's stored vars say
    * d1 (#1008: born on d1, or past the namespace's removal): then there is
@@ -4382,7 +4622,15 @@ export class WfpProvisioner {
     row: InstallRow,
     m: Meta,
     dropKv = false,
-  ): Promise<{ d1Id: string; kvId: string | null; kvToDrop: string | null }> {
+  ): Promise<{
+    d1Id: string;
+    kvId: string | null;
+    kvToDrop: string | null;
+    have: string[];
+    backfill: string[];
+    byokRotationSecrets: string[];
+    byokRotationPlainVars: { name: string; text: string }[];
+  }> {
     const res = await this.resources(row);
     const onD1 = this.storedVarsOrEmpty(row).OAUTH_STORE === "d1";
     if (!res.d1 || (!res.kv && !onD1))
@@ -4402,8 +4650,13 @@ export class WfpProvisioner {
         "invalid_state",
       );
     const have = await this.cf.secretList(this.target, script);
+    const { bindings: liveBindings } = await this.cf.scriptSettings(
+      this.target,
+      script,
+    );
+    const byok = inspectByokLiveBindings(row.id, liveBindings, have);
     const missing = [
-      ...CREATE_SECRETS,
+      ...CREATE_SECRETS.filter((k) => !AUTO_BACKFILL_SECRETS.includes(k)),
       ...(m.testHooks ? ["TEST_HOOK_KEY"] : []),
     ].filter((k) => !have.includes(k));
     if (missing.length > 0)
@@ -4411,10 +4664,18 @@ export class WfpProvisioner {
         `install ${row.id} is missing secret ${missing.join(", ")}; repair it first`,
         "invalid_state",
       );
+    const backfill = AUTO_BACKFILL_SECRETS.filter((k) => !have.includes(k));
+    if (backfill.includes(BYOK_ENCRYPTION_KEY)) {
+      await this.assertNoActiveDedicatedByokCredentials(res.d1, row.id);
+    }
     return {
       d1Id: res.d1,
       kvId: dropKv ? null : res.kv,
       kvToDrop: dropKv ? res.kv : null,
+      have,
+      backfill,
+      byokRotationSecrets: byok.rotationSecrets,
+      byokRotationPlainVars: byok.rotationPlainVars,
     };
   }
 
@@ -4706,7 +4967,8 @@ export class WfpProvisioner {
     if (this.o.autoTwoStepDoUpload !== false)
       this.checkKnownDoTag(id, rel.template, row.do_migration_tag);
     else await this.doRuleOrStep(id, from, to, rel, row.do_migration_tag);
-    const { d1Id, kvId } = await this.liveInstall(row, m);
+    const { d1Id, kvId, backfill, byokRotationSecrets, byokRotationPlainVars } =
+      await this.liveInstall(row, m);
     await this.checkMigrationOrder(rel, d1Id);
     const restorePoint = await this.migrationHold(
       id,
@@ -4717,15 +4979,22 @@ export class WfpProvisioner {
     );
     const own = await this.ownerToken(row, m.appHost);
     const n = names(id, this.env);
+    const send: Record<string, string> = {};
+    for (const k of backfill) {
+      const v = newSecret();
+      this.sensitive.add(v);
+      send[k] = v;
+    }
     this.metadata(id, m, rel, {
       d1Id,
       kvId,
       rlNs: row.rl_ns,
       tag: row.do_migration_tag,
       mode: "update",
-      secrets: {},
+      secrets: send,
       assetsJwt: "dry-run",
       broker: row.broker_kid !== null,
+      byokRotationPlainVars,
     });
     const raiseFloor = await this.checkFloorSeq(rel.floor);
     if (m.sitekey !== null) await this.checkWidget(m.sitekey, m.testHooks);
@@ -4775,7 +5044,7 @@ export class WfpProvisioner {
         exists: true,
         journal: row.do_migration_tag,
         tags: tagsOf(rel.template),
-        send: {},
+        send,
         probe: true,
         onLive:
           this.o.autoTwoStepDoUpload !== false
@@ -4786,6 +5055,7 @@ export class WfpProvisioner {
           await this.write({ do_migration_tag: migratedTag });
         },
         broker: row.broker_kid !== null,
+        byokRotationPlainVars,
         out,
       });
       uploaded = true;
@@ -4822,6 +5092,7 @@ export class WfpProvisioner {
             optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
             member: this.memberKeyFor(row.broker_kid !== null) !== undefined,
             quonfig: this.o.quonfigSdkKey !== undefined,
+            byokRotationSecrets,
             testHooks: m.testHooks,
             lastTag: tagsOf(rel.template).at(-1) ?? null,
             tag: reached,
@@ -5042,7 +5313,8 @@ export class WfpProvisioner {
         "invalid_state",
       );
     const tok = own ?? (await this.ownerToken(row, m.appHost, true));
-    const { d1Id, kvId } = await this.liveInstall(row, m);
+    const { d1Id, kvId, backfill, byokRotationSecrets, byokRotationPlainVars } =
+      await this.liveInstall(row, m);
     // #1106: never old code on a newer schema. Read-only, before any write.
     const doTag = row.do_migration_tag;
     if (doTag !== null && !tagsOf(rel.template).includes(doTag))
@@ -5070,6 +5342,7 @@ export class WfpProvisioner {
         secrets: {},
         assetsJwt: "dry-run",
         broker: row.broker_kid !== null,
+        byokRotationPlainVars,
       });
     let fresh: UploadMetadata;
     try {
@@ -5095,6 +5368,9 @@ export class WfpProvisioner {
       // Derived from AUTH_DOMAINS + brokerEnabled: follows current vars so
       // adding or removing AUTH_DOMAINS never blocks a rollback.
       "DIRECTORY_BROKER_URL",
+      // Validated plain_text BYOK rotation version vars preserved across rollback.
+      BYOK_ENCRYPTION_KEY_VERSION,
+      BYOK_ENCRYPTION_KEY_PREVIOUS_VERSION,
     ]);
     const notVars = (x: Record<string, unknown>) =>
       canonicalJson({
@@ -5126,6 +5402,8 @@ export class WfpProvisioner {
       ...(tok.patFile === undefined ? {} : { patFile: tok.patFile }),
       ...(tok.refused === undefined ? {} : { refused: tok.refused }),
       raiseFloor,
+      backfill,
+      byokRotationSecrets,
     };
   }
 
@@ -5183,6 +5461,14 @@ export class WfpProvisioner {
     const { jwt } = await this.cf.assetsUpload(this.target, n.script, assets);
     const meta: UploadMetadata = {
       ...p.upload,
+      bindings: [
+        ...p.upload.bindings,
+        ...p.backfill.map((name) => {
+          const text = newSecret();
+          this.sensitive.add(text);
+          return { type: "secret_text", name, text };
+        }),
+      ],
       assets: { ...p.upload.assets, jwt },
     };
     try {
@@ -5217,6 +5503,7 @@ export class WfpProvisioner {
           optout: this.optoutKeyFor(row.broker_kid !== null) !== undefined,
           member: this.memberKeyFor(row.broker_kid !== null) !== undefined,
           quonfig: this.o.quonfigSdkKey !== undefined,
+          byokRotationSecrets: p.byokRotationSecrets,
           testHooks: p.m.testHooks,
           lastTag: tagsOf(rel.template).at(-1) ?? null,
           tag: row.do_migration_tag,
@@ -5323,28 +5610,28 @@ export class WfpProvisioner {
         version,
         bundle: m.testHooks ? "redline" : "release",
       });
-      const { d1Id, kvId, kvToDrop } = await this.liveInstall(
-        row,
-        m,
-        opts.dropKv === true,
-      );
+      const { d1Id, kvId, kvToDrop, have, backfill, byokRotationPlainVars } =
+        await this.liveInstall(row, m, opts.dropKv === true);
       const own = await this.ownerToken(row, m.appHost);
       const n = names(id, this.env);
-      const have = await this.cf.secretList(this.target, n.script);
       // Codes newly on: the env's widget secret goes up with the vars. A
       // test-hooks install always gets the test secret, so one that holds the
-      // env's secret is moved to the test pair.
-      const send: Record<string, string> =
-        m.sitekey === null
-          ? {}
-          : m.testHooks
-            ? { TURNSTILE_SECRET: TURNSTILE_TEST_KEYS.secret }
-            : !have.includes("TURNSTILE_SECRET")
-              ? {
-                  TURNSTILE_SECRET: (this.o.turnstile as { secret: string })
-                    .secret,
-                }
-              : {};
+      // env's secret is moved to the test pair. Missing AUTO_BACKFILL_SECRETS
+      // (such as BYOK_ENCRYPTION_KEY on pre-BYOK scripts) are injected once
+      // with keep_bindings; existing values are never overwritten.
+      const send: Record<string, string> = {};
+      for (const k of backfill) {
+        const v = newSecret();
+        this.sensitive.add(v);
+        send[k] = v;
+      }
+      if (m.sitekey !== null) {
+        if (m.testHooks) send.TURNSTILE_SECRET = TURNSTILE_TEST_KEYS.secret;
+        else if (!have.includes("TURNSTILE_SECRET"))
+          send.TURNSTILE_SECRET = (
+            this.o.turnstile as { secret: string }
+          ).secret;
+      }
       this.metadata(id, m, rel, {
         d1Id,
         kvId,
@@ -5354,6 +5641,7 @@ export class WfpProvisioner {
         secrets: send,
         assetsJwt: "dry-run",
         broker: row.broker_kid !== null,
+        byokRotationPlainVars,
       });
       const raiseFloor = await this.checkFloorSeq(rel.floor);
       if (m.sitekey !== null) await this.checkWidget(m.sitekey, m.testHooks);
@@ -5420,6 +5708,7 @@ export class WfpProvisioner {
             await this.write({ do_migration_tag: migratedTag });
           },
           broker: row.broker_kid !== null,
+          byokRotationPlainVars,
           out,
         });
         uploaded = true;

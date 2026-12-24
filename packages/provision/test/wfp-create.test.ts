@@ -610,6 +610,34 @@ describe("WfpProvisioner.create", () => {
     );
   });
 
+  it("an upload that introduces BYOK_ENCRYPTION_KEY sends only that secret binding, with keep_bindings, and leaves the others untouched", async () => {
+    const s = setup();
+    await failAtHealth(s);
+    const [row] = s.rows();
+    const sc = s.scriptOf(row.id);
+    if (!sc) throw new Error("no script");
+    const before = new Map(sc.secrets);
+    sc.secrets.delete("BYOK_ENCRYPTION_KEY");
+    await s.p.create(input());
+    const ups = uploads(s.fake);
+    expect(ups).toHaveLength(2);
+    const meta = metaOf(ups[1]?.body as string);
+    expect(secretBindings(meta)).toEqual(["BYOK_ENCRYPTION_KEY"]);
+    expect(meta.keep_bindings).toEqual(expect.arrayContaining(["secret_text"]));
+    const after = s.scriptOf(row.id)?.secrets as Map<string, string>;
+    expect(after.get("SESSION_SECRET")).toBe(before.get("SESSION_SECRET"));
+    expect(after.get("CONTENT_SIGNING_KEY")).toBe(
+      before.get("CONTENT_SIGNING_KEY"),
+    );
+    expect(after.get("DIRECTORY_TOKEN_KEY")).toBe(
+      before.get("DIRECTORY_TOKEN_KEY"),
+    );
+    expect(after.get("BYOK_ENCRYPTION_KEY")).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    expect(after.get("BYOK_ENCRYPTION_KEY")).not.toBe(
+      before.get("BYOK_ENCRYPTION_KEY"),
+    );
+  });
+
   describe("resume by slug", () => {
     it("a creating row is resumed with the same id", async () => {
       const s = setup();
@@ -1898,6 +1926,7 @@ describe("WfpProvisioner.create", () => {
       "SESSION_SECRET",
       "CONTENT_SIGNING_KEY",
       "DIRECTORY_TOKEN_KEY",
+      "BYOK_ENCRYPTION_KEY",
     ]) {
       expect(Buffer.from(sa.get(k) as string, "base64url")).toHaveLength(48);
       expect(Buffer.from(sb.get(k) as string, "base64url")).toHaveLength(48);
@@ -1996,6 +2025,7 @@ describe("WfpProvisioner.create", () => {
       [...s.fake.kv.values()].filter((k) => k.title === `${n}-oauth`),
     ).toHaveLength(1);
     expect([...(s.scriptOf(inst.id)?.secrets.keys() ?? [])].sort()).toEqual([
+      "BYOK_ENCRYPTION_KEY",
       "CONTENT_SIGNING_KEY",
       "DIRECTORY_TOKEN_KEY",
       "INSTALL_OPTOUT_KEY",

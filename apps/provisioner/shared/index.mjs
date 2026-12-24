@@ -118,6 +118,26 @@ export class WorkspaceDbDO extends runtime.WorkspaceDbDO {
   async eraseWorkspace() {
     await erase(this.ctx);
   }
+  /**
+   * Read-only check for active workspace BYOK credentials (open-artifacts#5711).
+   * Returns true if `ai_byok_credentials` exists and contains any non-tombstone
+   * row or any row with non-null `key_ciphertext`. Never mutates `used` state.
+   */
+  hasActiveByokCredentials() {
+    const { sql } = this.ctx.storage;
+    const table = sql
+      .exec(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='ai_byok_credentials'",
+      )
+      .toArray();
+    if (!table.length) return false;
+    const rows = sql
+      .exec(
+        "SELECT 1 FROM ai_byok_credentials WHERE tombstone = 0 OR key_ciphertext IS NOT NULL LIMIT 1",
+      )
+      .toArray();
+    return rows.length > 0;
+  }
   revokeAbandonedSelftestTokens(input) {
     const { storage } = this.ctx;
     return storage.transactionSync(() => {
@@ -290,6 +310,11 @@ export class SharedTasks extends WorkerEntrypoint {
     return this.env.WORKSPACE_DB.getByName(
       check(id),
     ).revokeAbandonedSelftestTokens(input);
+  }
+  hasActiveByokCredentials(id) {
+    return this.env.WORKSPACE_DB.getByName(
+      check(id),
+    ).hasActiveByokCredentials();
   }
   async reconcileRecall(id, physicalIds) {
     if (typeof runtime.reconcileTenantRecall !== "function")

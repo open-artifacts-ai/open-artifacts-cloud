@@ -71,6 +71,7 @@ export const HOSTED_ADDED = [
   "SESSION_SECRET",
   "CONTENT_SIGNING_KEY",
   "INSTALL_OPTOUT_KEY",
+  "BYOK_ENCRYPTION_KEY",
 ] as const;
 
 /** Secrets every install has (TEST_HOOK_KEY is added for test installs). */
