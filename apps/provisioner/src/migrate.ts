@@ -185,6 +185,9 @@ const RECALL_LEDGER_TABLES = new Set([
   "user_word_vectors",
   "user_word_vector_deletes",
   "user_words_embed_queue",
+  "library_search_state",
+  "library_search_changes",
+  "library_search_cursors",
 ]);
 
 const RECALL_SETTINGS_KEYS = new Set([
@@ -197,10 +200,10 @@ const RECALL_SETTINGS_KEYS = new Set([
   "recall:purge",
 ]);
 
-// Recall vectors, queues and cursors belong to the topology's Vectorize index.
-// Copying them verbatim into the destination database leaves vector IDs
-// pointing at the old index, deadlocking artifact purge, member erasure
-// and tenant recall purge.
+// Recall and Library semantic search tables, queues, cursors and settings
+// belong to the topology's Vectorize index. Copying them verbatim into the
+// destination database leaves vector IDs and search state pointing at the old
+// index, deadlocking artifact purge, member erasure and tenant recall purge.
 export function resetRecallLedger(data: Snapshot) {
   for (const t of data) {
     if (RECALL_LEDGER_TABLES.has(t.name)) {
@@ -211,7 +214,9 @@ export function resetRecallLedger(data: Snapshot) {
     const k = t.columns.indexOf("key");
     if (k < 0) throw refused("Unknown settings schema");
     t.rows = t.rows.filter(
-      (r) => typeof r[k] !== "string" || !RECALL_SETTINGS_KEYS.has(r[k]),
+      (r) =>
+        typeof r[k] !== "string" ||
+        (!RECALL_SETTINGS_KEYS.has(r[k]) && !r[k].startsWith("library:")),
     );
   }
 }

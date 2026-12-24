@@ -770,6 +770,78 @@ it("resetRecallLedger empties recall tables and drops recall settings while pres
   ]);
 });
 
+it("resetRecallLedger empties library search tables and strips library:* settings while preserving unrelated keys", () => {
+  const LIBRARY_TABLES = [
+    "library_search_state",
+    "library_search_changes",
+    "library_search_cursors",
+  ] as const;
+  const LIBRARY_SETTINGS = [
+    "library:index",
+    "library:sweep",
+    "library:checked_at",
+    "library:paused_until",
+    "library:future_cursor",
+  ] as const;
+
+  const data: Snapshot = [
+    {
+      name: "library_search_state",
+      columns: [
+        "artifact_id",
+        "source_seq",
+        "indexed_seq",
+        "projection_hash",
+        "active_id",
+        "priority",
+        "due_at",
+        "attempts",
+      ],
+      rows: [["a1", 2, 2, "hash-1", "l:vec-1", 0, 0, 0]],
+    },
+    {
+      name: "library_search_changes",
+      columns: ["artifact_id"],
+      rows: [["a1"], ["a2"]],
+    },
+    {
+      name: "library_search_cursors",
+      columns: ["id", "user_id", "digest", "results", "expires_at"],
+      rows: [["cur-1", "u1", "dig-1", '["a1","a2"]', 9999999999]],
+    },
+    {
+      name: "settings",
+      columns: ["_rowid_", "key", "value"],
+      rows: [
+        [1, "theme", "dark"],
+        [2, "org.name", "Acme"],
+        [3, "library_non_prefixed", "keep"],
+        ...LIBRARY_SETTINGS.map((key, i) => [i + 10, key, `val-${i}`]),
+        [99, "recall:purge", "1"],
+      ],
+    },
+    {
+      name: "artifacts",
+      columns: ["_rowid_", "id", "title"],
+      rows: [[1, "a1", "Keep me"]],
+    },
+  ];
+
+  resetRecallLedger(data);
+
+  for (const name of LIBRARY_TABLES) {
+    expect(data.find((t) => t.name === name)?.rows).toEqual([]);
+  }
+  expect(data.find((t) => t.name === "settings")?.rows).toEqual([
+    [1, "theme", "dark"],
+    [2, "org.name", "Acme"],
+    [3, "library_non_prefixed", "keep"],
+  ]);
+  expect(data.find((t) => t.name === "artifacts")?.rows).toEqual([
+    [1, "a1", "Keep me"],
+  ]);
+});
+
 it("resetRecallLedger handles missing recall or settings tables gracefully", () => {
   const withoutRecall: Snapshot = [
     {
