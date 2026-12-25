@@ -146,8 +146,18 @@ export function fixtureTelemetrySnapshot(
       total24h: 3,
       total7d: 15,
       byCode: [
-        { code: "upload_too_large", count24h: 2, count7d: 11 },
-        { code: "rate_limited", count24h: 1, count7d: 4 },
+        {
+          code: "upload_too_large",
+          count24h: 2,
+          count7d: 11,
+          lastSeenAt: now - 19 * 60_000,
+        },
+        {
+          code: "rate_limited",
+          count24h: 1,
+          count7d: 4,
+          lastSeenAt: now - 348 * 60_000,
+        },
       ],
     },
     sparklines30d: {

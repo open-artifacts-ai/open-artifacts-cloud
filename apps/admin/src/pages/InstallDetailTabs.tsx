@@ -34,6 +34,7 @@ import { ActionDialog } from "../components/ActionDialog";
 import {
   fmtBytes,
   fmtBytesParts,
+  fmtClock,
   fmtDayMonthClock,
   fmtDayYear,
   fmtInt,
@@ -296,8 +297,8 @@ export function OverviewTelemetry({
         <KpiTile label="Storage" value={storage.value} sub={storage.unit} />
         <KpiTile
           label="Errors, 24h"
-          value={fmtInt(snap.errors.total24h)}
-          warn={snap.errors.total24h > 0}
+          value={snap.errors != null ? fmtInt(snap.errors.total24h) : "–"}
+          warn={(snap.errors?.total24h ?? 0) > 0}
         />
         <KpiTile
           label="AI credits"
@@ -350,19 +351,6 @@ function billingPlanLabel(tier: string | null): string {
     business: "Business",
   };
   return map[tier] ?? tier;
-}
-
-function directoryModeLabel(
-  mode: "off" | "sync_google" | "sync_frozen",
-  status: string | null,
-): string {
-  const base =
-    mode === "sync_google"
-      ? "Google Workspace"
-      : mode === "sync_frozen"
-        ? "Frozen"
-        : "Off";
-  return status ? `${base} (${status})` : base;
 }
 
 export function FeaturesTab({
@@ -440,12 +428,6 @@ export function FeaturesTab({
           <h2>Settings</h2>
           <dl className="oa-fields oa-fields-flat">
             <div>
-              <dt>Default visibility</dt>
-              <dd>
-                {snap.config.defaultVisibility === "team" ? "Team" : "Private"}
-              </dd>
-            </div>
-            <div>
               <dt>Public sharing</dt>
               <dd>{snap.config.publicSharingEnabled ? "On" : "Off"}</dd>
             </div>
@@ -456,10 +438,6 @@ export function FeaturesTab({
             <div>
               <dt>Join by domain</dt>
               <dd>{snap.config.domainJoinEnabled ? "On" : "Off"}</dd>
-            </div>
-            <div>
-              <dt>Outside sharing</dt>
-              <dd>{snap.config.outsideSharingEnabled ? "On" : "Off"}</dd>
             </div>
             <div>
               <dt>Trash retention</dt>
@@ -491,15 +469,6 @@ export function FeaturesTab({
               <dd>
                 {fmtInt(snap.agents.busMachinesActive)} active ·{" "}
                 {fmtInt(snap.agents.busMachinesTotal)} machines
-              </dd>
-            </div>
-            <div>
-              <dt>Directory sync</dt>
-              <dd>
-                {directoryModeLabel(
-                  snap.config.directoryMode,
-                  snap.config.directoryStatus,
-                )}
               </dd>
             </div>
           </dl>
@@ -1027,7 +996,11 @@ export function StorageTab({
             </div>
             <div>
               <dt>Dimensions</dt>
-              <dd>{fmtInt(st.vectorDimensions)}</dd>
+              <dd>
+                {st.vectorDimensions != null
+                  ? fmtInt(st.vectorDimensions)
+                  : "–"}
+              </dd>
             </div>
             <div>
               <dt>Waiting to index</dt>
@@ -1119,6 +1092,13 @@ function shortAuditAction(action: string): string {
   return phrase.charAt(0).toUpperCase() + phrase.slice(1);
 }
 
+function fmtErrorLastSeen(ms: number | null, refMs: number): string {
+  if (ms == null) return "–";
+  return Math.abs(refMs - ms) < 86_400_000
+    ? fmtClock(ms)
+    : fmtDayMonthClock(ms);
+}
+
 export function DiagnosticsTab({
   install,
   telemetry,
@@ -1129,23 +1109,28 @@ export function DiagnosticsTab({
   const qc = useQueryClient();
   const [broker, setBroker] = useState<BrokerCheckResult | null>(null);
   const [liveDomain, setLiveDomain] = useState<DomainHealthReport | null>(null);
-  const brokerCheck = useMutation({
-    mutationFn: () => runInstallBrokerCheck(install.id),
-    onSuccess: (res) => {
-      setBroker(res);
-      void qc.invalidateQueries({ queryKey: ["audit"] });
+  const runChecks = useMutation({
+    mutationFn: async () => {
+      const [brokerRes, domainRes] = await Promise.allSettled([
+        runInstallBrokerCheck(install.id),
+        runInstallDomainCheck(install.id),
+      ]);
+      if (brokerRes.status === "fulfilled") setBroker(brokerRes.value);
+      if (domainRes.status === "fulfilled") setLiveDomain(domainRes.value);
+      if (brokerRes.status === "rejected" && domainRes.status === "rejected") {
+        throw brokerRes.reason;
+      }
+      if (brokerRes.status === "rejected") throw brokerRes.reason;
+      if (domainRes.status === "rejected") throw domainRes.reason;
     },
-  });
-  const domainCheck = useMutation({
-    mutationFn: () => runInstallDomainCheck(install.id),
-    onSuccess: (res) => {
-      setLiveDomain(res);
+    onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["audit"] });
     },
   });
   const auditLog = useQuery(auditQuery({ installId: install.id }));
   const snap = telemetry?.snapshot;
   const dh = liveDomain ?? telemetry?.domainHealth ?? null;
+  const refMs = telemetry?.collectedAt ?? Date.now();
 
   return (
     <>
@@ -1174,15 +1159,15 @@ export function DiagnosticsTab({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={brokerCheck.isPending}
-                  onClick={() => brokerCheck.mutate()}
+                  disabled={runChecks.isPending}
+                  onClick={() => runChecks.mutate()}
                 >
-                  {brokerCheck.isPending ? "Checking…" : "Run check"}
+                  {runChecks.isPending ? "Checking…" : "Run check"}
                 </Button>
               </span>
-              {brokerCheck.isError && (
+              {runChecks.isError && (
                 <span className="oa-help oa-help-bad" role="alert">
-                  {errorCopy(brokerCheck.error)}
+                  {errorCopy(runChecks.error)}
                 </span>
               )}
             </dd>
@@ -1190,29 +1175,13 @@ export function DiagnosticsTab({
           <div>
             <dt>DNS</dt>
             <dd>
-              <span className="oa-check-row">
-                {dh ? (
-                  <span className="oa-st" data-tone={domainTone(dh.dns)}>
-                    {dh.dns.detail}
-                  </span>
-                ) : (
-                  <span className="oa-st" data-tone="muted">
-                    Unknown
-                  </span>
-                )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={domainCheck.isPending}
-                  onClick={() => domainCheck.mutate()}
-                >
-                  {domainCheck.isPending ? "Checking…" : "Check domains"}
-                </Button>
-              </span>
-              {domainCheck.isError && (
-                <span className="oa-help oa-help-bad" role="alert">
-                  {errorCopy(domainCheck.error)}
+              {dh ? (
+                <span className="oa-st" data-tone={domainTone(dh.dns)}>
+                  {dh.dns.detail}
+                </span>
+              ) : (
+                <span className="oa-st" data-tone="muted">
+                  Unknown
                 </span>
               )}
             </dd>
@@ -1249,7 +1218,7 @@ export function DiagnosticsTab({
       </section>
 
       <h2>Errors by code</h2>
-      {!snap ? (
+      {!snap || snap.errors == null ? (
         <section className="oa-card">
           <p className="oa-note">
             Unavailable on{" "}
@@ -1271,6 +1240,7 @@ export function DiagnosticsTab({
                 <TableHead>Code</TableHead>
                 <TableHead>24 hours</TableHead>
                 <TableHead>7 days</TableHead>
+                <TableHead>Last seen</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1281,6 +1251,9 @@ export function DiagnosticsTab({
                   </TableCell>
                   <TableCell>{fmtInt(e.count24h)}</TableCell>
                   <TableCell>{fmtInt(e.count7d)}</TableCell>
+                  <TableCell className="oa-mono">
+                    {fmtErrorLastSeen(e.lastSeenAt, refMs)}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

@@ -161,7 +161,7 @@ describe("AdminObservability entrypoint", () => {
       },
     } as unknown as OpsEnv;
 
-    const dohNoSpf = vi.fn(async () =>
+    const dohNoSpf = vi.fn(async (_url: unknown, _init?: RequestInit) =>
       Response.json({ Answer: [{ data: '"other=1"' }] }),
     );
     const report = await probeInstallDomainHealth(
@@ -170,6 +170,10 @@ describe("AdminObservability entrypoint", () => {
       "mail.acme.example",
       dohNoSpf as unknown as typeof fetch,
       NOW,
+    );
+    expect(dohNoSpf).toHaveBeenCalledWith(
+      "https://cloudflare-dns.com/dns-query?name=mail.acme.example&type=TXT",
+      expect.objectContaining({ redirect: "manual" }),
     );
     expect(report).toEqual({
       checkedAt: NOW,

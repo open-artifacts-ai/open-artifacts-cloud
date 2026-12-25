@@ -83,6 +83,7 @@ async function checkEmailDomain(
         {
           method: "GET",
           headers: { accept: "application/dns-json" },
+          redirect: "manual",
         },
       ),
       PROBE_TIMEOUT_MS,
@@ -167,8 +168,9 @@ export async function probeInstallDomainHealth(
       },
     };
   }
+  const appHost = row.app_host;
 
-  const emailDomain = await checkEmailDomain(
+  const emailDomainPromise = checkEmailDomain(
     env,
     emailFromDomain,
     defaultAppDomain,
@@ -194,76 +196,82 @@ export async function probeInstallDomainHealth(
         detail: `Install is ${row.state}`,
         domain: row.app_host,
       },
-      emailDomain,
+      emailDomain: await emailDomainPromise,
     };
   }
 
-  const claim = await env.PLATFORM_DB.prepare(
-    "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id = ?1",
-  )
-    .bind(installId)
-    .first<{
-      host: string;
-      state: string;
-      cf_hostname_id: string | null;
-    }>()
-    .catch(() => null);
+  const probeDnsTls = async (): Promise<{
+    dns: DomainCheckItem;
+    tls: DomainCheckItem;
+  }> => {
+    const claim = await env.PLATFORM_DB.prepare(
+      "SELECT host, state, cf_hostname_id FROM custom_domain_claims WHERE install_id = ?1",
+    )
+      .bind(installId)
+      .first<{
+        host: string;
+        state: string;
+        cf_hostname_id: string | null;
+      }>()
+      .catch(() => null);
 
-  let dns: DomainCheckItem;
-  let tls: DomainCheckItem;
-
-  if (claim) {
-    if (claim.state !== "active") {
-      dns = {
-        status: "pending",
-        detail: `Custom domain ${claim.state}`,
-        domain: claim.host,
-      };
-      tls = {
-        status: "pending",
-        detail: "Waiting for domain verification",
-        domain: claim.host,
-      };
-    } else if (env.PROVISION_TOKEN && env.ACCOUNT_ID) {
-      try {
-        const token = await withTimeout(
-          transient(env.PROVISION_TOKEN.get()),
-          PROBE_TIMEOUT_MS,
-        );
-        const cf = cfClient({
-          accountId: env.ACCOUNT_ID,
-          token,
-          fetch: doFetch,
-        });
-        const zoneId = await withTimeout(
-          cf.zoneIdByName(defaultAppDomain),
-          PROBE_TIMEOUT_MS,
-        );
-        const list = zoneId
-          ? await withTimeout(
-              cf.listCustomHostnamesByName(zoneId, claim.host),
-              PROBE_TIMEOUT_MS,
-            )
-          : [];
-        const match =
-          list.find((h) =>
-            claim.cf_hostname_id
-              ? h.id === claim.cf_hostname_id
-              : h.hostname.toLowerCase() === claim.host.toLowerCase(),
-          ) ?? null;
-        if (!match) {
-          dns = {
-            status: "degraded",
-            detail: "Custom hostname record missing",
+    if (claim) {
+      if (claim.state !== "active") {
+        return {
+          dns: {
+            status: "pending",
+            detail: `Custom domain ${claim.state}`,
             domain: claim.host,
-          };
-          tls = {
-            status: "degraded",
-            detail: "Certificate unavailable",
+          },
+          tls: {
+            status: "pending",
+            detail: "Waiting for domain verification",
             domain: claim.host,
-          };
-        } else {
-          dns =
+          },
+        };
+      }
+      if (env.PROVISION_TOKEN && env.ACCOUNT_ID) {
+        try {
+          const token = await withTimeout(
+            transient(env.PROVISION_TOKEN.get()),
+            PROBE_TIMEOUT_MS,
+          );
+          const cf = cfClient({
+            accountId: env.ACCOUNT_ID,
+            token,
+            fetch: doFetch,
+          });
+          const zoneId = await withTimeout(
+            cf.zoneIdByName(defaultAppDomain),
+            PROBE_TIMEOUT_MS,
+          );
+          const list = zoneId
+            ? await withTimeout(
+                cf.listCustomHostnamesByName(zoneId, claim.host),
+                PROBE_TIMEOUT_MS,
+              )
+            : [];
+          const match =
+            list.find((h) =>
+              claim.cf_hostname_id
+                ? h.id === claim.cf_hostname_id
+                : h.hostname.toLowerCase() === claim.host.toLowerCase(),
+            ) ?? null;
+          if (!match) {
+            return {
+              dns: {
+                status: "degraded",
+                detail: "Custom hostname record missing",
+                domain: claim.host,
+              },
+              tls: {
+                status: "degraded",
+                detail: "Certificate unavailable",
+                domain: claim.host,
+              },
+            };
+          }
+          const dns: DomainCheckItem =
             match.status === "active"
               ? { status: "ok", detail: "Correct", domain: claim.host }
               : match.status.startsWith("pending")
@@ -278,7 +286,7 @@ export async function probeInstallDomainHealth(
                     domain: claim.host,
                   };
           const sslStatus = match.ssl?.status ?? "unknown";
-          tls =
+          const tls: DomainCheckItem =
             sslStatus === "active"
               ? { status: "ok", detail: "Active", domain: claim.host }
               : sslStatus.startsWith("pending")
@@ -292,51 +300,62 @@ export async function probeInstallDomainHealth(
                     detail: `Certificate ${sslStatus}`,
                     domain: claim.host,
                   };
+          return { dns, tls };
+        } catch {
+          return {
+            dns: {
+              status: "degraded",
+              detail: "Could not verify custom hostname",
+              domain: claim.host,
+            },
+            tls: {
+              status: "degraded",
+              detail: "Could not verify TLS status",
+              domain: claim.host,
+            },
+          };
         }
-      } catch {
-        dns = {
-          status: "degraded",
-          detail: "Could not verify custom hostname",
-          domain: claim.host,
-        };
-        tls = {
-          status: "degraded",
-          detail: "Could not verify TLS status",
-          domain: claim.host,
-        };
       }
-    } else {
-      dns = { status: "ok", detail: "Correct", domain: claim.host };
-      tls = { status: "ok", detail: "Active", domain: claim.host };
+      return {
+        dns: { status: "ok", detail: "Correct", domain: claim.host },
+        tls: { status: "ok", detail: "Active", domain: claim.host },
+      };
     }
-  } else {
+
     // Platform-managed subdomain (*.open-artifacts.app / *.open-artifacts-staging.app):
     // DNS and Universal TLS are platform-managed; verify routing map when HOSTS is bound.
     let mapped = true;
     if (env.HOSTS) {
       try {
         mapped =
-          (await withTimeout(env.HOSTS.get(row.app_host), PROBE_TIMEOUT_MS)) !==
+          (await withTimeout(env.HOSTS.get(appHost), PROBE_TIMEOUT_MS)) !==
           null;
       } catch {
         mapped = true;
       }
     }
-    dns = mapped
-      ? { status: "ok", detail: "Correct", domain: row.app_host }
-      : {
-          status: "degraded",
-          detail: "Host route missing",
-          domain: row.app_host,
-        };
-    tls = mapped
-      ? { status: "ok", detail: "Active", domain: row.app_host }
-      : {
-          status: "degraded",
-          detail: "Routing inactive",
-          domain: row.app_host,
-        };
-  }
+    return {
+      dns: mapped
+        ? { status: "ok", detail: "Correct", domain: appHost }
+        : {
+            status: "degraded",
+            detail: "Host route missing",
+            domain: appHost,
+          },
+      tls: mapped
+        ? { status: "ok", detail: "Active", domain: appHost }
+        : {
+            status: "degraded",
+            detail: "Routing inactive",
+            domain: appHost,
+          },
+    };
+  };
+
+  const [emailDomain, { dns, tls }] = await Promise.all([
+    emailDomainPromise,
+    probeDnsTls(),
+  ]);
 
   return { checkedAt: now, dns, tls, emailDomain };
 }

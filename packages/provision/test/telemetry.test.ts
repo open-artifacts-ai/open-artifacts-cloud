@@ -111,8 +111,18 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
       total24h: 3,
       total7d: 15,
       byCode: [
-        { code: "upload_too_large", count24h: 2, count7d: 11 },
-        { code: "rate_limited", count24h: 1, count7d: 4 },
+        {
+          code: "upload_too_large",
+          count24h: 2,
+          count7d: 11,
+          lastSeenAt: new Date(NOW - 19 * 60_000).toISOString(),
+        },
+        {
+          code: "rate_limited",
+          count24h: 1,
+          count7d: 4,
+          lastSeenAt: null,
+        },
       ],
     },
     sparklines30d: {
@@ -174,8 +184,18 @@ describe("telemetry contract (OA PR #5910 + Slice 2)", () => {
       total24h: 3,
       total7d: 15,
       byCode: [
-        { code: "upload_too_large", count24h: 2, count7d: 11 },
-        { code: "rate_limited", count24h: 1, count7d: 4 },
+        {
+          code: "upload_too_large",
+          count24h: 2,
+          count7d: 11,
+          lastSeenAt: NOW - 19 * 60_000,
+        },
+        {
+          code: "rate_limited",
+          count24h: 1,
+          count7d: 4,
+          lastSeenAt: null,
+        },
       ],
     });
     expect(parsed.aiCredits.byFeature).toHaveLength(3);
@@ -212,7 +232,7 @@ describe("telemetry contract (OA PR #5910 + Slice 2)", () => {
     });
   });
 
-  it("stays backward-compatible with OA Slice 1 snapshots missing Slice 2 additive fields", () => {
+  it("stays backward-compatible with OA Slice 1 snapshots without inventing defaults", () => {
     const raw = validRawSnapshot();
     const slice1 = {
       ...raw,
@@ -228,12 +248,23 @@ describe("telemetry contract (OA PR #5910 + Slice 2)", () => {
     };
     const parsed = parseTelemetrySnapshot(slice1, NOW);
     expect(parsed).not.toBeNull();
-    expect(parsed?.errors).toEqual({ total24h: 0, total7d: 0, byCode: [] });
-    expect(parsed?.aiCredits.byFeature).toEqual([]);
-    expect(parsed?.storage.nextPurgeAt).toBeNull();
-    expect(parsed?.storage.vectorDimensions).toBe(768);
-    expect(parsed?.config.emailFromDomain).toBeNull();
-    expect(parsed?.supportAccess.members).toEqual([]);
+    if (!parsed) throw new Error("expected parsed slice1 snapshot");
+    expect(parsed.errors).toBeNull();
+    expect(parsed.aiCredits.byFeature).toEqual([]);
+    expect(parsed.storage.nextPurgeAt).toBeNull();
+    expect(parsed.storage.vectorDimensions).toBeNull();
+    expect(parsed.config.emailFromDomain).toBeNull();
+    expect(parsed.supportAccess.members).toEqual([]);
+    expect(telemetryRollupColumns(parsed).errors24h).toBeNull();
+
+    // Preserves non-768 vectorDimensions verbatim (e.g. 256).
+    const dims256 = parseTelemetrySnapshot(
+      validRawSnapshot({
+        storage: { ...raw.storage, vectorDimensions: 256 },
+      }),
+      NOW,
+    );
+    expect(dims256?.storage.vectorDimensions).toBe(256);
   });
 
   it("rejects malformed snapshots, wrong schemaVersion, or non-30-day sparklines", () => {

@@ -48,6 +48,7 @@ export interface TelemetryErrorCodeBucket {
   code: string;
   count24h: number;
   count7d: number;
+  lastSeenAt: number | null;
 }
 
 export interface TelemetryAiFeatureUsage {
@@ -135,7 +136,7 @@ export interface InstallTelemetrySnapshot {
     sqlitePageSize: number | null;
     sqliteBytes: number | null;
     vectorCount: number;
-    vectorDimensions: number;
+    vectorDimensions: number | null;
     vectorPendingCount: number;
     lastIndexedAt: number | null;
   };
@@ -164,7 +165,7 @@ export interface InstallTelemetrySnapshot {
     total24h: number;
     total7d: number;
     byCode: TelemetryErrorCodeBucket[];
-  };
+  } | null;
   sparklines30d: {
     publishes: number[];
     activeMembers: number[];
@@ -426,8 +427,9 @@ const parseErrors = (
   total24h: number;
   total7d: number;
   byCode: TelemetryErrorCodeBucket[];
-} => {
-  if (!isObj(v)) return { total24h: 0, total7d: 0, byCode: [] };
+} | null => {
+  if (v === undefined || v === null) return null;
+  if (!isObj(v)) return null;
   const byCode: TelemetryErrorCodeBucket[] = [];
   if (Array.isArray(v.byCode)) {
     for (const item of v.byCode.slice(0, 50)) {
@@ -437,7 +439,9 @@ const parseErrors = (
       const count24h = strictNnInt(item.count24h);
       const count7d = strictNnInt(item.count7d);
       if (count24h === null || count7d === null) continue;
-      byCode.push({ code: item.code, count24h, count7d });
+      const rawLastSeen = optTimestampMs(item.lastSeenAt);
+      const lastSeenAt = rawLastSeen === "invalid" ? null : rawLastSeen;
+      byCode.push({ code: item.code, count24h, count7d, lastSeenAt });
     }
   }
   const sum24 = byCode.reduce((acc, e) => acc + e.count24h, 0);
@@ -668,10 +672,9 @@ export function parseTelemetrySnapshot(
   const sPageSize = optNnInt(s.sqlitePageSize);
   const sSqliteBytes = optNnInt(s.sqliteBytes);
   const sVectors = strictNnInt(s.vectorCount);
+  const sVectorDimsRaw = optNnInt(s.vectorDimensions);
   const sVectorDims =
-    s.vectorDimensions === undefined
-      ? 768
-      : (strictNnInt(s.vectorDimensions) ?? 768);
+    sVectorDimsRaw !== null && sVectorDimsRaw >= 1 ? sVectorDimsRaw : null;
   const sPending = strictNnInt(s.vectorPendingCount);
   const sLastIndexed = optTimestampMs(s.lastIndexedAt);
   if (
@@ -684,6 +687,9 @@ export function parseTelemetrySnapshot(
     sVectors === null ||
     sPending === null ||
     sLastIndexed === "invalid" ||
+    (s.vectorDimensions !== null &&
+      s.vectorDimensions !== undefined &&
+      sVectorDims === null) ||
     (s.sqlitePageCount !== null &&
       s.sqlitePageCount !== undefined &&
       sPageCount === null) ||
@@ -905,7 +911,7 @@ export function telemetryRollupColumns(
     storageBytes,
     membersTotal: snap.members.total,
     artifactsTotal: snap.content.artifactsTotal,
-    errors24h: snap.errors.total24h,
+    errors24h: snap.errors ? snap.errors.total24h : null,
     aiCreditsUsedPct,
   };
 }

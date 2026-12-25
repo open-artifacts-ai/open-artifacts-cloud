@@ -95,10 +95,16 @@ export function fmtDayYear(ms: number): string {
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 }
 
-/** "26 Dec 14:00" (UTC). */
-export function fmtDayMonthClock(ms: number): string {
+/** "13:41" (UTC). */
+export function fmtClock(ms: number): string {
   const d = new Date(ms);
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${hh}:${mm}`;
+  return `${hh}:${mm}`;
+}
+
+/** "26 Dec 14:00" (UTC). */
+export function fmtDayMonthClock(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${fmtClock(ms)}`;
 }

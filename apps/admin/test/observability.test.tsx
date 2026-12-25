@@ -5,6 +5,7 @@ import { installsByState } from "../src/mocks/fixtures";
 import {
   fixtureDomainHealth,
   fixtureTelemetryResponse,
+  fixtureTelemetrySnapshot,
 } from "../src/mocks/observability";
 import { http, json, renderApp, use } from "./harness";
 
@@ -86,12 +87,16 @@ describe("InstallDetail observability (cloud #1132, DoR v3 = v1)", () => {
     await waitFor(() => expect(refreshHits).toBe(1));
     expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
 
-    // Features & Config tab is strictly read-only with external links (no switches/checkboxes).
+    // Features & Config tab is strictly read-only with external links (no switches/checkboxes)
+    // and omits rows not in DoR v3 (Default visibility, Outside sharing, Directory sync).
     fireEvent.click(screen.getByRole("tab", { name: "Features & Config" }));
     expect(
       await screen.findByText("Read only. Change these where they live."),
     ).toBeInTheDocument();
     expect(screen.getByText("spaces.enabled")).toBeInTheDocument();
+    expect(screen.queryByText("Default visibility")).not.toBeInTheDocument();
+    expect(screen.queryByText("Outside sharing")).not.toBeInTheDocument();
+    expect(screen.queryByText("Directory sync")).not.toBeInTheDocument();
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     expect(screen.getAllByText("Quonfig ↗").length).toBeGreaterThan(0);
@@ -141,17 +146,65 @@ describe("InstallDetail observability (cloud #1132, DoR v3 = v1)", () => {
     expect(screen.getByText("768")).toBeInTheDocument();
     expect(screen.getByText("Next purge")).toBeInTheDocument();
 
-    // Diagnostics & Audit tab: Broker, DNS, TLS, Email domain, Errors by code, Operator audit log.
+    // Diagnostics & Audit tab: single Run check triggers broker + domain checks, Errors by code has Last seen column.
     fireEvent.click(screen.getByRole("tab", { name: "Diagnostics & Audit" }));
     expect(await screen.findByText("Errors by code")).toBeInTheDocument();
+    expect(screen.getByText("Last seen")).toBeInTheDocument();
+    expect(screen.getByText("13:41")).toBeInTheDocument();
+    expect(screen.getByText("08:12")).toBeInTheDocument();
     expect(screen.getByText("upload_too_large")).toBeInTheDocument();
     expect(screen.getByText("rate_limited")).toBeInTheDocument();
     expect(screen.getByText("Correct")).toBeInTheDocument();
     expect(screen.getByText("Not verified")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Check domains" }),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Run check" }));
     expect(await screen.findByText(/Reachable, \d+ ms/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Check domains" }));
     expect(await screen.findByText("Verified")).toBeInTheDocument();
+  });
+
+  it("renders – without invented defaults when Slice 1 snapshot omits errors and vectorDimensions", async () => {
+    const inst = { ...installsByState.active, version: "0.659.0" };
+    const slice1Snap = fixtureTelemetrySnapshot(NOW);
+    slice1Snap.errors = null;
+    slice1Snap.storage.vectorDimensions = null;
+    use(
+      http.get("*/api/v1/me", () =>
+        json(
+          fixtureMe({
+            principal: "admin",
+            csrf: "mock-csrf",
+            tokenId: null,
+            tokenKind: null,
+            tokenExpiresAt: null,
+            authAt: Date.now() - 60_000,
+          }),
+        ),
+      ),
+      http.get(`*/api/v1/installs/${inst.id}`, () => json(inst)),
+      http.get("*/api/v1/installs/:id/telemetry", ({ params }) =>
+        json(
+          fixtureTelemetryResponse(String(params.id), NOW, {
+            snapshot: slice1Snap,
+          }),
+        ),
+      ),
+    );
+
+    renderApp(`/installs/${inst.id}`);
+    const errLabel = await screen.findByText("Errors, 24h");
+    expect(errLabel.closest(".oa-tile")).toHaveTextContent("–");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Storage & Resources" }));
+    const dimsLabel = await screen.findByText("Dimensions");
+    expect(dimsLabel.closest("div")).toHaveTextContent("–");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Diagnostics & Audit" }));
+    expect(await screen.findByText("Errors by code")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Upgrade the install to see this\./),
+    ).toBeInTheDocument();
   });
 
   it("replaces Overview metric tiles with an UnavailableCard on older installs while keeping Status, Facts, and Recent jobs (Design HOLD fix)", async () => {
