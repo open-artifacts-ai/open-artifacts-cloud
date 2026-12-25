@@ -122,6 +122,7 @@ function world() {
     ci: run("ci", 49961457445, sha("b"), "failure", landBranchOf(first.tag)),
     release: undefined as Run | undefined,
     previousRelease: undefined as Run | undefined,
+    previousPin: undefined as Pin | undefined,
     jobs: undefined as ReturnType<typeof job>[] | undefined,
     earlierCi: [] as Run[],
     prod: "success",
@@ -188,6 +189,8 @@ function world() {
     if (route === `git/ref/heads/${branch()}`) return ok(api.head);
     if (route.startsWith("contents/")) {
       const ref = route.split("?ref=")[1];
+      if (api.previousPin && ref === api.previousRelease?.head_sha)
+        return ok(pinFile(api.previousPin));
       if (ref === api.head) return ok(pinFile(api.target));
       return ok(pinFile(api.pin) + api.extraPin);
     }
@@ -1087,6 +1090,127 @@ describe("exact push CI retry", () => {
 });
 
 describe("release retries are independent of pin delivery", () => {
+  // #963. A human retried 50307273202 after 50312352353 had started.
+  // The earlier completion must reconcile only its own open blocker.
+  function overlappingReleases() {
+    const w = world();
+    const { api, watch, sync } = w;
+    watch.event = undefined;
+    api.staged = false;
+    api.target = api.pin;
+    const earlier = run("release", 50307273202, api.main, "failure");
+    api.release = earlier;
+    sync();
+    api.previousRelease = earlier;
+    api.previousPin = api.pin;
+    earlier.run_attempt = 3;
+    earlier.conclusion = "success";
+    api.target = api.pin = first;
+    api.main = api.head;
+    api.release = run("release", 50312352353, api.main, "failure");
+    return { ...w, earlier };
+  }
+
+  it.each(["event", "sweep"])(
+    "#963: %s closes the older prod issue and leaves the newer retry intact",
+    (wake) => {
+      const { watch, earlier, api, issues, writes, sync, apply } =
+        overlappingReleases();
+      if (wake === "event")
+        watch.event = { workflow: "release", id: earlier.id, attempt: 1 };
+      const out = inspect(watch);
+      expect(out.repair).toMatchObject({
+        kind: "release",
+        id: 50312352353,
+        attempt: 1,
+      });
+      sync();
+      expect(issues).toHaveLength(2);
+      expect(issues[0].state).toBe("closed");
+      expect(issues[0].body).toContain("/50307273202/attempts/3");
+      expect(issues[0].body).toContain("/50307273202/job/100");
+      expect(issues[0].body).toContain("/50307273202/attempts/1");
+      expect(issues[1].state).toBe("open");
+      expect(issues[1].body).toContain("/50312352353/attempts/1");
+      expect(sync()).toEqual([]);
+      expect(apply(repairKey(out))).toBe(true);
+      expect(writes.filter((args) => args[0] === "run")).toEqual([
+        ["run", "rerun", String(api.release?.id), "--failed", "--repo", repo],
+      ]);
+    },
+  );
+
+  it.each([
+    "skipped prod",
+    "jobs unavailable",
+    "different tag",
+    "moved tag",
+    "different run",
+    "newer attempt recorded",
+    "no marker",
+    "staging drill",
+    "same tag in progress",
+    "no existing issue",
+  ])("does not close a past release with %s", (condition) => {
+    const { api, earlier, issues, sync, writes, tags, watch } =
+      overlappingReleases();
+    if (!api.release) throw new Error("missing release");
+    api.release.status = "in_progress";
+    api.release.conclusion = null;
+    switch (condition) {
+      case "skipped prod":
+        api.prod = "skipped";
+        break;
+      case "jobs unavailable":
+        api.missing = "/50307273202/attempts/3/jobs";
+        break;
+      case "different tag":
+        api.previousPin = last;
+        break;
+      case "moved tag":
+        tags.set(old.tag, last.sha);
+        break;
+      case "different run":
+        earlier.id++;
+        break;
+      case "newer attempt recorded":
+        issues[0].body = issues[0].body.replaceAll(
+          "/attempts/1",
+          "/attempts/4",
+        );
+        break;
+      case "no marker":
+        issues[0].body = issues[0].body.slice(issues[0].body.indexOf("\n") + 1);
+        break;
+      case "staging drill":
+        earlier.event = "workflow_dispatch";
+        earlier.display_title = "release (drill)";
+        break;
+      case "same tag in progress":
+        api.target = api.pin = old;
+        break;
+      case "no existing issue":
+        issues.length = 0;
+        break;
+    }
+    const before = writes.length;
+    expect(sync()).toEqual([]);
+    expect(writes).toHaveLength(before);
+    expect(inspect(watch).repair).toBeUndefined();
+  });
+
+  it("checks the latest attempt again before writing a late closure", () => {
+    const { watch, earlier, publish, issues, writes } = overlappingReleases();
+    const closure = inspect(watch).notices.find((n) => n.close);
+    expect(closure?.issue?.number).toBe(issues[0].number);
+    earlier.run_attempt++;
+    earlier.status = "in_progress";
+    earlier.conclusion = null;
+    expect(publish(closure?.key ?? "")).toBe(false);
+    expect(issues[0].state).toBe("open");
+    expect(writes).toHaveLength(1);
+  });
+
   it("keeps a failed production attempt visible when a later staging drill passes", () => {
     const { api, watch, sync, issues } = world();
     watch.event = undefined;
