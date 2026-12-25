@@ -64,9 +64,11 @@ probe() {
         (.[0].script_name == null or .[0].script_name == $script)) and
       (if $recall != "" then
         (.result.bindings | any(.name=="AI" and .type=="ai")) and
-        (.result.bindings | any(.name=="RECALL_INDEX" and .type=="vectorize" and .index_name==$recall))
+        ([.result.bindings[] | select(.type=="vectorize")] |
+          length == 1 and .[0].name == "RECALL_INDEX" and .[0].index_name == $recall) and
+        (.result.bindings | any(.name=="LIBRARY_BENCH_INDEX") | not)
       else
-        (.result.bindings | any(.name=="AI" or .type=="ai" or .name=="RECALL_INDEX" or .type=="vectorize") | not)
+        (.result.bindings | any(.name=="AI" or .type=="ai" or .name=="RECALL_INDEX" or .name=="LIBRARY_BENCH_INDEX" or .type=="vectorize") | not)
       end) and
       (if $gateway != "" then
         (.result.bindings | any(.name=="AI_GATEWAY_ID" and .type=="plain_text" and .text==$gateway))

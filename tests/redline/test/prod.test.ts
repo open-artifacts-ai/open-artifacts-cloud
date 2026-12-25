@@ -1350,6 +1350,11 @@ describe("prodClean (spec 2026-10-26)", () => {
       w2.scriptMissing = true;
       w2.sharedApp = { secretNames: [], bindings: ["DOCS_PREVIEW"] };
       expect(await failCode(check(w2))).toBe("install_dirty");
+
+      const w3 = cleanWorld();
+      w3.scriptMissing = true;
+      w3.sharedApp = { secretNames: [], bindings: ["LIBRARY_BENCH_INDEX"] };
+      expect(await failCode(check(w3))).toBe("install_dirty");
     });
 
     it("fails install_dirty if shared /healthz reports testHooks or mismatched installId", async () => {

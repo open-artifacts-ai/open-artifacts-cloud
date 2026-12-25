@@ -38,7 +38,10 @@ jq -e --arg app "$app" '
   $s.define.__OA_TEST_HOOKS_ALLOWED__ == "true" and
   $s.services == [{binding:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
   $s.r2_buckets == [{binding:"FILES",bucket_name:"oa-s-redline-files"}] and
-  $s.vectorize == [{binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"}] and
+  $s.vectorize == [
+    {binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"},
+    {binding:"LIBRARY_BENCH_INDEX",index_name:"oa-s-library-bench-bge-384"}
+  ] and
   $s.ai.binding == "AI" and
   $s.assets.binding == "ASSETS" and
   $s.browser.binding == "BROWSER" and
@@ -79,7 +82,8 @@ probe() {
     .result.bindings as $b |
     def oftype($type): [$b[] | select(.type == $type)];
     ([
-      ["service","TENANT_CONFIG"], ["ai","AI"], ["vectorize","RECALL_INDEX"],
+      ["service","TENANT_CONFIG"], ["ai","AI"],
+      ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
       ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
       ["images","IMAGES"], ["send_email","EMAIL"],
       ($s.ratelimits[] | ["ratelimit",.name]),
@@ -91,8 +95,11 @@ probe() {
       length == 1 and
       all(.name == "FILES" and .bucket_name == "oa-s-redline-files" and .jurisdiction == null)) and
     (oftype("vectorize") |
-      length == 1 and
-      all(.name == "RECALL_INDEX" and .index_name == "oa-s-redline-recall")) and
+      any(.name == "RECALL_INDEX" and .index_name == "oa-s-redline-recall") and
+      all(
+        (.name == "RECALL_INDEX" and .index_name == "oa-s-redline-recall") or
+        (.name == "LIBRARY_BENCH_INDEX" and .index_name == "oa-s-library-bench-bge-384")
+      )) and
     (oftype("service") |
       length == 1 and
       all(.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig"

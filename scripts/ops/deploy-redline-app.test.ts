@@ -31,6 +31,11 @@ const coreBindings = [
 const parsedCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
 const fullBindings = [
   ...coreBindings,
+  {
+    name: "LIBRARY_BENCH_INDEX",
+    type: "vectorize",
+    index_name: "oa-s-library-bench-bge-384",
+  },
   { name: "AI", type: "ai" },
   { name: "ASSETS", type: "assets" },
   { name: "BROWSER", type: "browser" },
@@ -226,6 +231,38 @@ describe("the isolated red-line Worker's release", () => {
       },
     ],
     [
+      "LIBRARY_BENCH_INDEX points at shared recall",
+      {
+        name: "LIBRARY_BENCH_INDEX",
+        type: "vectorize",
+        index_name: "oa-s-shared-recall",
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX points at prod recall",
+      {
+        name: "LIBRARY_BENCH_INDEX",
+        type: "vectorize",
+        index_name: "oa-p-shared-recall",
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX points at redline recall",
+      {
+        name: "LIBRARY_BENCH_INDEX",
+        type: "vectorize",
+        index_name: "oa-s-redline-recall",
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX wrong type",
+      {
+        name: "LIBRARY_BENCH_INDEX",
+        type: "r2_bucket",
+        bucket_name: "oa-s-redline-files",
+      },
+    ],
+    [
       "foreign service",
       { name: "SHARED_APP", type: "service", service: "oa-s-shared-app" },
     ],
@@ -256,6 +293,26 @@ describe("the isolated red-line Worker's release", () => {
       "RECALL_INDEX points at shared recall",
       (c: ReturnType<typeof cloneCfg>) => {
         c.env.staging.vectorize[0].index_name = "oa-s-shared-recall";
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX missing",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vectorize = c.env.staging.vectorize.filter(
+          (v: { binding: string }) => v.binding !== "LIBRARY_BENCH_INDEX",
+        );
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX points at shared recall",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vectorize[1].index_name = "oa-s-shared-recall";
+      },
+    ],
+    [
+      "LIBRARY_BENCH_INDEX points at prod recall",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vectorize[1].index_name = "oa-p-shared-recall";
       },
     ],
     [
@@ -380,6 +437,21 @@ describe("the isolated red-line Worker's release", () => {
       expect(r.log).toEqual([]);
       expect(r.deploys).toEqual([]);
     }
+  });
+
+  it("refuses live bindings that drop RECALL_INDEX even when LIBRARY_BENCH_INDEX is present", () => {
+    const onlyBench = [
+      ...coreBindings.filter((b) => b.name !== "RECALL_INDEX"),
+      {
+        name: "LIBRARY_BENCH_INDEX",
+        type: "vectorize",
+        index_name: "oa-s-library-bench-bge-384",
+      },
+    ];
+    const r = run("--release", { SETTINGS: ok({ bindings: onlyBench }) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("wrong bindings");
+    expect(r.deploys).toEqual([]);
   });
 
   it("refuses prod, another environment, a bad tag, a stale build and a missing account before any call", () => {
