@@ -1908,6 +1908,10 @@ case "$target" in
     vars_are "$S" mcp-gateway
     observability_is "$S" mcp-gateway
     names="$(secret_names "$W" | sort | tr '\n' ' ')"
+    # Optional directory verification secrets (set out-of-band when verifying
+    # OpenAI / Google connector domains) are permitted without being required.
+    names="${names/GOOGLE_CONNECTED_APPS_CHALLENGE /}"
+    names="${names/OPENAI_APPS_CHALLENGE /}"
     want_names="GATEWAY_BROKER_KEY GATEWAY_TOKEN_KEY "
     if [ -n "$GATEWAY_REGISTRY_STAGED" ]; then
       names="${names/GATEWAY_BROKER_KEY /}"

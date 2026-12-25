@@ -1930,5 +1930,35 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
         );
       }
     });
+
+    it("permits optional directory verification secrets and rejects unknown secrets", () => {
+      const ok = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_TOKEN_KEY",
+            "GATEWAY_BROKER_KEY",
+            "OPENAI_APPS_CHALLENGE",
+            "GOOGLE_CONNECTED_APPS_CHALLENGE",
+          ],
+        },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+      expect(ok.code, ok.err).toBe(0);
+
+      const bad = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_TOKEN_KEY",
+            "GATEWAY_BROKER_KEY",
+            "UNEXPECTED_SECRET",
+          ],
+        },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain("UNEXPECTED_SECRET");
+    });
   });
 });

@@ -82,11 +82,13 @@ describe("wrangler.jsonc", () => {
         "RL_GW_SIGNIN",
       ]);
       expect(e.observability).toEqual({ enabled: false });
-      // The keys are secrets, never vars.
+      // The keys and directory verification challenges are secrets, never vars.
       for (const secret of [
         "GATEWAY_TOKEN_KEY",
         "GATEWAY_BROKER_KEY",
         "MEMBER_HASH_KEY",
+        "OPENAI_APPS_CHALLENGE",
+        "GOOGLE_CONNECTED_APPS_CHALLENGE",
       ])
         expect(JSON.stringify(e)).not.toContain(secret);
       // Hosted sign-in's bindings: the brokers and billing the gates hand to

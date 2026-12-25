@@ -67,4 +67,10 @@ export interface Env extends SharedBindings<Fetcher> {
   WELCOME_EMAIL?: SendEmail;
   /** Per-IP limit on starting a hosted sign-in. */
   RL_GW_SIGNIN?: RateLimit;
+
+  // --- Connector directory domain verification (optional Worker secrets). ---
+  /** Plain-text verification token served at /.well-known/openai-apps-challenge. */
+  OPENAI_APPS_CHALLENGE?: string;
+  /** JSON verification payload served at /.well-known/google-connected-apps. */
+  GOOGLE_CONNECTED_APPS_CHALLENGE?: string;
 }
