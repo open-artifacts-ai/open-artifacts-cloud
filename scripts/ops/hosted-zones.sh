@@ -28,14 +28,21 @@
 # everything back and fails unless it equals the set exactly. Both refuse when
 # a `*` record or one of these routes exists but differs (nothing is replaced),
 # or when a route that isn't ours matches one of our patterns.
+# `apply-mcp-gateway` is a gateway-only route mode for bootstrap: it checks
+# PROD_MCP_GATEWAY_DEPLOY=on (for prod), requires oa-<p>-mcp-gateway to exist
+# (never tolerating 10007), resolves only the app zone (never touching the page
+# zone, DNS, zone settings, or unrelated routes), adds mcp.<app>/* ->
+# oa-<p>-mcp-gateway if absent (refusing conflicting routes with zero writes,
+# and performing zero writes when the exact route already exists), and
+# positively reads back the app zone's routes to confirm the exact mapping.
 # Token: CLOUDFLARE_API_TOKEN, the env's one Cloudflare token (Zone Read, Zone
 # Settings Edit, DNS Edit and Workers Routes Edit on these two zones, and
 # Workers Scripts to check the target Workers exist). It reaches curl on stdin.
-# Usage: scripts/ops/hosted-zones.sh staging|prod plan|apply
+# Usage: scripts/ops/hosted-zones.sh staging|prod plan|apply|apply-mcp-gateway
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
-  echo "usage: $0 staging|prod plan|apply" >&2
+  echo "usage: $0 staging|prod plan|apply|apply-mcp-gateway" >&2
   exit 2
 fi
 env="$1"
@@ -45,7 +52,7 @@ case "$env" in
   prod) P=p; APP=open-artifacts.app; PAGE=open-artifacts.page ;;
   *) echo "env must be staging or prod" >&2; exit 2 ;;
 esac
-case "$mode" in plan | apply) ;; *) echo "mode must be plan or apply" >&2; exit 2 ;; esac
+case "$mode" in plan | apply | apply-mcp-gateway) ;; *) echo "mode must be plan, apply, or apply-mcp-gateway" >&2; exit 2 ;; esac
 : "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}"
 : "${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}"
 [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "CLOUDFLARE_ACCOUNT_ID must be 32 hex" >&2; exit 2; }
@@ -71,7 +78,81 @@ must() {
 }
 say() { echo "$1"; echo "- $1" >> "$SUMMARY"; }
 
+# zone_id <name>: the id of the one zone of that name on the hosted account.
+zone_id() {
+  cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones?name=$1&account.id=$CLOUDFLARE_ACCOUNT_ID" | must "look up zone $1" |
+    jq -r --arg n "$1" --arg a "$CLOUDFLARE_ACCOUNT_ID" \
+      '[.result[] | select(.name == $n and .account.id == $a)] | if length == 1 then .[0].id else "" end'
+}
+
 echo "### Zones for $env ($mode)" >> "$SUMMARY"
+
+if [ "$mode" = apply-mcp-gateway ]; then
+  if [ "$env" = prod ] && [ "${PROD_MCP_GATEWAY_DEPLOY:-}" != on ]; then
+    echo "oa-p-mcp-gateway: mcp_gateway_deploy is off in .github/hosted/prod.json; refusing mcp-gateway route apply" >&2
+    exit 1
+  fi
+  gw="oa-$P-mcp-gateway"
+  g="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$gw/settings")" ||
+    { echo "look up $gw failed: no answer; refusing" >&2; exit 1; }
+  if [ "$(jq -r '.success' <<< "$g" 2> /dev/null)" != true ]; then
+    echo "$gw does not exist or lookup failed: $(jq -c '.errors' <<< "$g" 2> /dev/null || echo 'unparsable response'); refusing" >&2
+    exit 1
+  fi
+  status="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/user/tokens/verify" | must "verify CLOUDFLARE_API_TOKEN" | jq -r '.result.status')"
+  [ "$status" = active ] || { echo "CLOUDFLARE_API_TOKEN is $status, not active" >&2; exit 1; }
+
+  APP_ZONE="$(zone_id "$APP")"
+  [[ "$APP_ZONE" =~ ^[0-9a-f]{32}$ ]] || { echo "zone $APP not found (or not unique)" >&2; exit 1; }
+
+  gw_host="$(printf '%s' "mcp.$APP" | tr '[:upper:]' '[:lower:]')"
+  gw_pat="mcp.$APP/*"
+  GW_EXACT_COUNT=0
+  inspect_gateway_routes() {
+    local routes="$1" phase="$2" conflicts
+    conflicts="$(jq -r --arg h "$gw_host" --arg p "$gw_pat" --arg s "$gw" '
+      def norm_host:
+        ((. // "") | sub("^[Hh][Tt][Tt][Pp][Ss]?://"; "") | split("/")[0] | ascii_downcase);
+      [ .[]
+        | select((.pattern | norm_host) == $h)
+        | select((.pattern == $p and .script == $s) | not)
+        | "\(.pattern // "<none>") -> \(.script // "<none>")"
+      ] | join(", ")
+    ' <<< "$routes")"
+    if [ -n "$conflicts" ]; then
+      echo "$phase: conflicting route(s) targeting $gw_host: $conflicts (want only $gw_pat -> $gw); refusing" >&2
+      exit 1
+    fi
+    GW_EXACT_COUNT="$(jq -r --arg p "$gw_pat" --arg s "$gw" '
+      [.[] | select(.pattern == $p and .script == $s)] | length
+    ' <<< "$routes")"
+  }
+
+  routes="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/workers/routes" | must "list routes on $APP" | jq -c '[.result[] | {pattern, script}]')"
+  inspect_gateway_routes "$routes" "pre-write"
+  if [ "$GW_EXACT_COUNT" -eq 1 ]; then
+    say "route $gw_pat -> $gw ok"
+    exit 0
+  elif [ "$GW_EXACT_COUNT" -gt 1 ]; then
+    echo "pre-write: route $gw_pat has $GW_EXACT_COUNT duplicate entries pointing at $gw, want 1; refusing" >&2
+    exit 1
+  fi
+
+  say "route $gw_pat -> $gw: add"
+  cf "$CLOUDFLARE_API_TOKEN" POST "$CF/zones/$APP_ZONE/workers/routes" \
+    -d "$(jq -nc --arg p "$gw_pat" --arg s "$gw" '{pattern: $p, script: $s}')" |
+    must "add route $gw_pat" > /dev/null
+
+  routes_after="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/workers/routes" | must "read back routes on $APP" | jq -c '[.result[] | {pattern, script}]')"
+  inspect_gateway_routes "$routes_after" "after apply-mcp-gateway"
+  if [ "$GW_EXACT_COUNT" -ne 1 ]; then
+    echo "after apply-mcp-gateway, route $gw_pat readback failed (count=$GW_EXACT_COUNT, want 1 pointing at $gw)" >&2
+    exit 1
+  fi
+  say "applied and read back: route $gw_pat -> $gw ok"
+  exit 0
+fi
+
 WORKERS=("oa-$P-dispatch" "oa-$P-auth-broker" "oa-$P-directory-broker" "oa-$P-provisioning")
 for w in "${WORKERS[@]}"; do
   ok="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$w/settings" | jq -r '.success' 2> /dev/null)"
@@ -113,12 +194,6 @@ fi
 status="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/user/tokens/verify" | must "verify CLOUDFLARE_API_TOKEN" | jq -r '.result.status')"
 [ "$status" = active ] || { echo "CLOUDFLARE_API_TOKEN is $status, not active" >&2; exit 1; }
 
-# zone_id <name>: the id of the one zone of that name on the hosted account.
-zone_id() {
-  cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones?name=$1&account.id=$CLOUDFLARE_ACCOUNT_ID" | must "look up zone $1" |
-    jq -r --arg n "$1" --arg a "$CLOUDFLARE_ACCOUNT_ID" \
-      '[.result[] | select(.name == $n and .account.id == $a)] | if length == 1 then .[0].id else "" end'
-}
 APP_ZONE="$(zone_id "$APP")"
 PAGE_ZONE="$(zone_id "$PAGE")"
 [[ "$APP_ZONE" =~ ^[0-9a-f]{32}$ && "$PAGE_ZONE" =~ ^[0-9a-f]{32}$ ]] || { echo "zones $APP / $PAGE not found (or not unique)" >&2; exit 1; }

@@ -234,13 +234,15 @@ OVERLAY_ONLY=(
   scripts/ops/promote-worker.sh
   scripts/ops/promote-worker.test.ts
   scripts/ops/rollback-worker.sh
-  # MCP gateway D1 migration runner and staging bootstrap (cloud #849 / #867).
+  # MCP gateway D1 migration runner and staging/prod bootstraps (cloud #849 / #867 / #868).
   scripts/ops/mcp-gateway-db.ts
   scripts/ops/mcp-gateway-db.test.ts
   scripts/ops/bootstrap-mcp-gateway.sh
   scripts/ops/bootstrap-mcp-gateway.test.ts
   .github/workflows/hosted-staging-mcp-gateway-bootstrap.yml
   scripts/ci/hosted-staging-mcp-gateway-bootstrap-workflow.test.ts
+  .github/workflows/hosted-prod-mcp-gateway-bootstrap.yml
+  scripts/ci/hosted-prod-mcp-gateway-bootstrap-workflow.test.ts
   # Read-only WfP retirement readiness checker and tests (cloud #990).
   scripts/ops/wfp-retire-readiness.ts
   scripts/ops/wfp-retire-readiness.test.ts

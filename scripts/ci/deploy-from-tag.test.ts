@@ -22,6 +22,7 @@ const RELEASE = [
   "hosted-staging-shared-app-bootstrap.yml",
   "hosted-prod-shared-app-bootstrap.yml",
   "hosted-staging-mcp-gateway-bootstrap.yml",
+  "hosted-prod-mcp-gateway-bootstrap.yml",
 ];
 /** Actions a releasing job may use besides the tag checkout. */
 const USES = [
@@ -66,6 +67,7 @@ const GATE_OF: Record<string, string> = {
   "hosted-staging-shared-app-bootstrap.yml": "gate",
   "hosted-prod-shared-app-bootstrap.yml": "gate",
   "hosted-staging-mcp-gateway-bootstrap.yml": "gate",
+  "hosted-prod-mcp-gateway-bootstrap.yml": "gate",
 };
 
 /** Jobs that hold an env's deploy credentials (they deploy or publish). */
@@ -174,6 +176,7 @@ describe("a releasing job reads only the tag (#727)", () => {
         "hosted-staging-shared-app-bootstrap.yml#bootstrap",
         "hosted-prod-shared-app-bootstrap.yml#bootstrap",
         "hosted-staging-mcp-gateway-bootstrap.yml#bootstrap",
+        "hosted-prod-mcp-gateway-bootstrap.yml#bootstrap",
       ].sort(),
     );
   });
