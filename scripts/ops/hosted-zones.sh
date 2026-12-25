@@ -105,34 +105,36 @@ if [ "$mode" = apply-mcp-gateway ]; then
   APP_ZONE="$(zone_id "$APP")"
   [[ "$APP_ZONE" =~ ^[0-9a-f]{32}$ ]] || { echo "zone $APP not found (or not unique)" >&2; exit 1; }
 
+  gw_host="$(printf '%s' "mcp.$APP" | tr '[:upper:]' '[:lower:]')"
   gw_pat="mcp.$APP/*"
-  check_gateway_routes() {
-    local routes="$1" foreign
-    while IFS= read -r foreign; do
-      [ -n "$foreign" ] || continue
-      # shellcheck disable=SC2053 # $gw_pat is a glob on purpose
-      if [[ "$foreign" == $gw_pat ]]; then
-        echo "route $foreign is not ours but matches $gw_pat; refusing" >&2
-        exit 1
-      fi
-    done < <(jq -r --arg p "$gw_pat" '.[] | select(.pattern != $p) | .pattern // ""' <<< "$routes")
+  GW_EXACT_COUNT=0
+  inspect_gateway_routes() {
+    local routes="$1" phase="$2" conflicts
+    conflicts="$(jq -r --arg h "$gw_host" --arg p "$gw_pat" --arg s "$gw" '
+      def norm_host:
+        ((. // "") | sub("^[Hh][Tt][Tt][Pp][Ss]?://"; "") | split("/")[0] | ascii_downcase);
+      [ .[]
+        | select((.pattern | norm_host) == $h)
+        | select((.pattern == $p and .script == $s) | not)
+        | "\(.pattern // "<none>") -> \(.script // "<none>")"
+      ] | join(", ")
+    ' <<< "$routes")"
+    if [ -n "$conflicts" ]; then
+      echo "$phase: conflicting route(s) targeting $gw_host: $conflicts (want only $gw_pat -> $gw); refusing" >&2
+      exit 1
+    fi
+    GW_EXACT_COUNT="$(jq -r --arg p "$gw_pat" --arg s "$gw" '
+      [.[] | select(.pattern == $p and .script == $s)] | length
+    ' <<< "$routes")"
   }
 
   routes="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/workers/routes" | must "list routes on $APP" | jq -c '[.result[] | {pattern, script}]')"
-  check_gateway_routes "$routes"
-  matches="$(jq -c --arg p "$gw_pat" '[.[] | select(.pattern == $p)]' <<< "$routes")"
-  match_count="$(jq -r 'length' <<< "$matches")"
-  if [ "$match_count" -eq 1 ]; then
-    match_script="$(jq -r '.[0].script // ""' <<< "$matches")"
-    if [ "$match_script" = "$gw" ]; then
-      say "route $gw_pat -> $gw ok"
-      exit 0
-    fi
-    echo "route $gw_pat points at ${match_script:-<none>}, not $gw; refusing" >&2
-    exit 1
-  elif [ "$match_count" -gt 1 ]; then
-    scripts="$(jq -r '[.[].script // "<none>"] | join(",")' <<< "$matches")"
-    echo "route $gw_pat has $match_count conflicting entries ($scripts), want 1 pointing at $gw; refusing" >&2
+  inspect_gateway_routes "$routes" "pre-write"
+  if [ "$GW_EXACT_COUNT" -eq 1 ]; then
+    say "route $gw_pat -> $gw ok"
+    exit 0
+  elif [ "$GW_EXACT_COUNT" -gt 1 ]; then
+    echo "pre-write: route $gw_pat has $GW_EXACT_COUNT duplicate entries pointing at $gw, want 1; refusing" >&2
     exit 1
   fi
 
@@ -142,13 +144,9 @@ if [ "$mode" = apply-mcp-gateway ]; then
     must "add route $gw_pat" > /dev/null
 
   routes_after="$(cf "$CLOUDFLARE_API_TOKEN" GET "$CF/zones/$APP_ZONE/workers/routes" | must "read back routes on $APP" | jq -c '[.result[] | {pattern, script}]')"
-  check_gateway_routes "$routes_after"
-  after_matches="$(jq -c --arg p "$gw_pat" '[.[] | select(.pattern == $p)]' <<< "$routes_after")"
-  after_count="$(jq -r 'length' <<< "$after_matches")"
-  after_script="$(jq -r '.[0].script // ""' <<< "$after_matches")"
-  if [ "$after_count" -ne 1 ] || [ "$after_script" != "$gw" ]; then
-    after_scripts="$(jq -r '[.[].script // "<none>"] | join(",")' <<< "$after_matches")"
-    echo "after apply-mcp-gateway, route $gw_pat readback failed (count=$after_count, scripts=${after_scripts:-<none>}, want $gw)" >&2
+  inspect_gateway_routes "$routes_after" "after apply-mcp-gateway"
+  if [ "$GW_EXACT_COUNT" -ne 1 ]; then
+    echo "after apply-mcp-gateway, route $gw_pat readback failed (count=$GW_EXACT_COUNT, want 1 pointing at $gw)" >&2
     exit 1
   fi
   say "applied and read back: route $gw_pat -> $gw ok"

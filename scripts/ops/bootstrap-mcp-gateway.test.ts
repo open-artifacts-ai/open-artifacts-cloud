@@ -96,6 +96,9 @@ case "$m $path" in
       if [ -f "$STATE/wrong-route-readback" ]; then
         wrong="$(cat "$STATE/wrong-route-readback")"
         jq -c --argjson r "$body" --arg s "$wrong" '. + [$r + {script: $s}]' "$f" > "$f.new" && mv "$f.new" "$f"
+      elif [ -f "$STATE/readback-inject-route.json" ]; then
+        extra="$(cat "$STATE/readback-inject-route.json")"
+        jq -c --argjson r "$body" --argjson extra "$extra" '. + [$r, $extra]' "$f" > "$f.new" && mv "$f.new" "$f"
       else
         jq -c --argjson r "$body" '. + [$r]' "$f" > "$f.new" && mv "$f.new" "$f"
       fi
@@ -127,6 +130,7 @@ type SetupOpts = {
   settings10007?: string[];
   dropRouteWrite?: boolean;
   wrongRouteReadback?: string;
+  readbackInjectRoute?: { pattern: string; script: string | null };
   extraFiles?: Record<string, string>;
 };
 
@@ -246,6 +250,12 @@ EOF`,
     writeFileSync(
       join(sb.dir, "wrong-route-readback"),
       opts.wrongRouteReadback,
+    );
+  }
+  if (opts.readbackInjectRoute) {
+    writeFileSync(
+      join(sb.dir, "readback-inject-route.json"),
+      JSON.stringify(opts.readbackInjectRoute),
     );
   }
   for (const w of opts.settings10007 ?? []) {
@@ -447,7 +457,9 @@ describe("bootstrap-mcp-gateway.sh (integrated with real hosted-zones.sh and wor
       wrongRouteReadback: "other-worker",
     }).run(["prod"], PROD_ENV);
     expect(wrongReadback.code).toBe(1);
-    expect(wrongReadback.err).toContain("scripts=other-worker");
+    expect(wrongReadback.err).toContain(
+      "mcp.open-artifacts.app/* -> other-worker",
+    );
     expect(wrongReadback.out).not.toContain("prod mcp-gateway bootstrapped");
 
     const existingWrong = setupTree({
@@ -459,10 +471,129 @@ describe("bootstrap-mcp-gateway.sh (integrated with real hosted-zones.sh and wor
     }).run(["prod"], PROD_ENV);
     expect(existingWrong.code).toBe(1);
     expect(existingWrong.err).toContain(
-      "route mcp.open-artifacts.app/* points at other-worker, not oa-p-mcp-gateway",
+      "mcp.open-artifacts.app/* -> other-worker",
     );
     expect(existingWrong.writes).toEqual([]);
     expect(existingWrong.out).not.toContain("prod mcp-gateway bootstrapped");
+  });
+
+  it("prod scheme-qualified and mixed-case gateway host routes fail closed on initial, repeat, and readback runs while preserving wildcard and unrelated HTTPS controls", () => {
+    const conflicts = [
+      {
+        label: "https sub-route with script",
+        route: {
+          pattern: "https://mcp.open-artifacts.app/mcp",
+          script: "old-worker",
+        },
+        expectedErr: "https://mcp.open-artifacts.app/mcp -> old-worker",
+      },
+      {
+        label: "https oauth sub-route with null script",
+        route: {
+          pattern: "https://mcp.open-artifacts.app/oauth/*",
+          script: null,
+        },
+        expectedErr: "https://mcp.open-artifacts.app/oauth/* -> <none>",
+      },
+      {
+        label: "mixed-case host oauth sub-route with null script",
+        route: {
+          pattern: "MCP.open-artifacts.app/oauth/*",
+          script: null,
+        },
+        expectedErr: "MCP.open-artifacts.app/oauth/* -> <none>",
+      },
+      {
+        label: "https catch-all on gateway worker",
+        route: {
+          pattern: "https://mcp.open-artifacts.app/*",
+          script: "oa-p-mcp-gateway",
+        },
+        expectedErr: "https://mcp.open-artifacts.app/* -> oa-p-mcp-gateway",
+      },
+    ] as const;
+
+    const controls = [
+      { pattern: "*.open-artifacts.app/*", script: "oa-p-dispatch" },
+      {
+        pattern: "https://other.open-artifacts.app/mcp",
+        script: "other-worker",
+      },
+    ];
+
+    // Controls pass cleanly on initial and repeat runs.
+    const ctrlInitial = setupTree({
+      d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+      workers: ["oa-p-mcp-gateway"],
+      routesApp: controls,
+    }).run(["prod"], PROD_ENV);
+    expect(ctrlInitial.code, ctrlInitial.err).toBe(0);
+    expect(ctrlInitial.writes).toEqual([
+      `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"mcp.open-artifacts.app/*","script":"oa-p-mcp-gateway"}`,
+    ]);
+    expect(ctrlInitial.out).toContain(
+      `prod mcp-gateway bootstrapped on ${TAG}`,
+    );
+
+    const ctrlRepeat = setupTree({
+      d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+      workers: ["oa-p-mcp-gateway"],
+      routesApp: [
+        ...controls,
+        { pattern: "mcp.open-artifacts.app/*", script: "oa-p-mcp-gateway" },
+      ],
+    }).run(["prod"], PROD_ENV);
+    expect(ctrlRepeat.code, ctrlRepeat.err).toBe(0);
+    expect(ctrlRepeat.writes).toEqual([]);
+    expect(ctrlRepeat.out).toContain(`prod mcp-gateway bootstrapped on ${TAG}`);
+
+    for (const { label, route, expectedErr } of conflicts) {
+      // (a) Initial run: refuses with zero route writes.
+      const initial = setupTree({
+        d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+        workers: ["oa-p-mcp-gateway"],
+        routesApp: [...controls, route],
+      }).run(["prod"], PROD_ENV);
+      expect(initial.code, `initial ${label}`).toBe(1);
+      expect(initial.err, `initial ${label}`).toContain(expectedErr);
+      expect(initial.writes, `initial ${label}`).toEqual([]);
+      expect(initial.out, `initial ${label}`).not.toContain(
+        "prod mcp-gateway bootstrapped",
+      );
+
+      // (b) Repeat run: canonical route already present alongside conflict -> refuses with zero route writes.
+      const repeat = setupTree({
+        d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+        workers: ["oa-p-mcp-gateway"],
+        routesApp: [
+          ...controls,
+          { pattern: "mcp.open-artifacts.app/*", script: "oa-p-mcp-gateway" },
+          route,
+        ],
+      }).run(["prod"], PROD_ENV);
+      expect(repeat.code, `repeat ${label}`).toBe(1);
+      expect(repeat.err, `repeat ${label}`).toContain(expectedErr);
+      expect(repeat.writes, `repeat ${label}`).toEqual([]);
+      expect(repeat.out, `repeat ${label}`).not.toContain(
+        "prod mcp-gateway bootstrapped",
+      );
+
+      // (c) Readback-only conflict: clean before POST, conflict appears on readback -> fails closed, never prints bootstrapped.
+      const readback = setupTree({
+        d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+        workers: ["oa-p-mcp-gateway"],
+        routesApp: controls,
+        readbackInjectRoute: route,
+      }).run(["prod"], PROD_ENV);
+      expect(readback.code, `readback ${label}`).toBe(1);
+      expect(readback.err, `readback ${label}`).toContain(
+        "after apply-mcp-gateway",
+      );
+      expect(readback.err, `readback ${label}`).toContain(expectedErr);
+      expect(readback.out, `readback ${label}`).not.toContain(
+        "prod mcp-gateway bootstrapped",
+      );
+    }
   });
 
   it("prod unrelated zone drift (content-zone min_tls_version, DNS, unrelated/foreign routes) is left completely untouched", () => {

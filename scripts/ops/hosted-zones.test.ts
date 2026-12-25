@@ -80,6 +80,8 @@ case "$path" in
         [ -f "$f" ] || echo '[]' > "$f"
         if [ -n "\${READBACK_SCRIPT:-}" ]; then
           jq -c --argjson r "$body" --arg s "$READBACK_SCRIPT" '. + [$r + {script: $s}]' "$f" > "$f.new" && mv "$f.new" "$f"
+        elif [ -n "\${READBACK_INJECT_ROUTE:-}" ]; then
+          jq -c --argjson r "$body" --argjson extra "$READBACK_INJECT_ROUTE" '. + [$r, $extra]' "$f" > "$f.new" && mv "$f.new" "$f"
         else
           jq -c --argjson r "$body" '. + [$r]' "$f" > "$f.new" && mv "$f.new" "$f"
         fi
@@ -854,35 +856,181 @@ describe("hosted-zones.sh", () => {
         [
           "wrong script",
           [{ pattern: PROD_ROUTE, script: "other-worker" }],
-          `route ${PROD_ROUTE} points at other-worker, not oa-p-mcp-gateway`,
+          `${PROD_ROUTE} -> other-worker`,
         ],
         [
           "null script",
           [{ pattern: PROD_ROUTE, script: null }],
-          `route ${PROD_ROUTE} points at <none>, not oa-p-mcp-gateway`,
+          `${PROD_ROUTE} -> <none>`,
         ],
         [
-          "duplicate entries",
+          "duplicate canonical entries",
+          [
+            { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
+            { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
+          ],
+          `route ${PROD_ROUTE} has 2 duplicate entries`,
+        ],
+        [
+          "duplicate mixed entries",
           [
             { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
             { pattern: PROD_ROUTE, script: "other-worker" },
           ],
-          `route ${PROD_ROUTE} has 2 conflicting entries`,
+          `${PROD_ROUTE} -> other-worker`,
         ],
         [
           "shadowing sub-route",
           [{ pattern: "mcp.open-artifacts.app/v1", script: "evil-worker" }],
-          `route mcp.open-artifacts.app/v1 is not ours but matches ${PROD_ROUTE}`,
+          "mcp.open-artifacts.app/v1 -> evil-worker",
+        ],
+        [
+          "bare gateway host",
+          [{ pattern: "mcp.open-artifacts.app", script: "oa-p-mcp-gateway" }],
+          "mcp.open-artifacts.app -> oa-p-mcp-gateway",
         ],
       ] as const;
 
-      for (const [label, routes, errRe] of cases) {
+      for (const [label, routes, errSub] of cases) {
         const r = setup({ [`routes-${APPZ}.json`]: JSON.stringify(routes) }, [
           "oa-p-mcp-gateway",
         ]).run("apply-mcp-gateway", "prod", { PROD_MCP_GATEWAY_DEPLOY: "on" });
         expect(r.code, label).toBe(1);
-        expect(r.err, label).toContain(errRe);
+        expect(r.err, label).toContain(errSub);
         expect(r.writes, label).toEqual([]);
+      }
+    });
+
+    it("refuses scheme-qualified and mixed-case gateway host routes on initial, repeat, and readback runs while preserving wildcard and unrelated HTTPS controls", () => {
+      const conflicts = [
+        {
+          label: "https sub-route with script",
+          route: {
+            pattern: "https://mcp.open-artifacts.app/mcp",
+            script: "old-worker",
+          },
+          expectedErr: "https://mcp.open-artifacts.app/mcp -> old-worker",
+        },
+        {
+          label: "https oauth sub-route with null script",
+          route: {
+            pattern: "https://mcp.open-artifacts.app/oauth/*",
+            script: null,
+          },
+          expectedErr: "https://mcp.open-artifacts.app/oauth/* -> <none>",
+        },
+        {
+          label: "mixed-case host oauth sub-route with null script",
+          route: {
+            pattern: "MCP.open-artifacts.app/oauth/*",
+            script: null,
+          },
+          expectedErr: "MCP.open-artifacts.app/oauth/* -> <none>",
+        },
+        {
+          label: "https scheme-qualified catch-all even on gateway worker",
+          route: {
+            pattern: "https://mcp.open-artifacts.app/*",
+            script: "oa-p-mcp-gateway",
+          },
+          expectedErr: "https://mcp.open-artifacts.app/* -> oa-p-mcp-gateway",
+        },
+        {
+          label: "http scheme-qualified catch-all even on gateway worker",
+          route: {
+            pattern: "http://mcp.open-artifacts.app/*",
+            script: "oa-p-mcp-gateway",
+          },
+          expectedErr: "http://mcp.open-artifacts.app/* -> oa-p-mcp-gateway",
+        },
+        {
+          label: "mixed-case catch-all even on gateway worker",
+          route: {
+            pattern: "MCP.open-artifacts.app/*",
+            script: "oa-p-mcp-gateway",
+          },
+          expectedErr: "MCP.open-artifacts.app/* -> oa-p-mcp-gateway",
+        },
+      ] as const;
+
+      const controls = [
+        { pattern: "*.open-artifacts.app/*", script: "oa-p-dispatch" },
+        {
+          pattern: "https://other.open-artifacts.app/mcp",
+          script: "other-worker",
+        },
+      ];
+
+      // Controls pass cleanly on initial run (writes only canonical route)
+      // and repeat run (writes nothing).
+      const ctrlInitial = setup(
+        { [`routes-${APPZ}.json`]: JSON.stringify(controls) },
+        ["oa-p-mcp-gateway"],
+      ).run("apply-mcp-gateway", "prod", { PROD_MCP_GATEWAY_DEPLOY: "on" });
+      expect(ctrlInitial.code, ctrlInitial.err).toBe(0);
+      expect(ctrlInitial.writes).toEqual([
+        `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"${PROD_ROUTE}","script":"oa-p-mcp-gateway"}`,
+      ]);
+      expect(ctrlInitial.out).toContain(
+        `applied and read back: route ${PROD_ROUTE} -> oa-p-mcp-gateway ok`,
+      );
+
+      const ctrlRepeat = setup(
+        {
+          [`routes-${APPZ}.json`]: JSON.stringify([
+            ...controls,
+            { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
+          ]),
+        },
+        ["oa-p-mcp-gateway"],
+      ).run("apply-mcp-gateway", "prod", { PROD_MCP_GATEWAY_DEPLOY: "on" });
+      expect(ctrlRepeat.code, ctrlRepeat.err).toBe(0);
+      expect(ctrlRepeat.writes).toEqual([]);
+      expect(ctrlRepeat.out).toContain(
+        `route ${PROD_ROUTE} -> oa-p-mcp-gateway ok`,
+      );
+
+      for (const { label, route, expectedErr } of conflicts) {
+        // (a) Initial run: refuses with zero route writes.
+        const initial = setup(
+          { [`routes-${APPZ}.json`]: JSON.stringify([...controls, route]) },
+          ["oa-p-mcp-gateway"],
+        ).run("apply-mcp-gateway", "prod", { PROD_MCP_GATEWAY_DEPLOY: "on" });
+        expect(initial.code, `initial ${label}`).toBe(1);
+        expect(initial.err, `initial ${label}`).toContain(expectedErr);
+        expect(initial.writes, `initial ${label}`).toEqual([]);
+
+        // (b) Repeat run: canonical route already present alongside conflict -> refuses with zero writes.
+        const repeat = setup(
+          {
+            [`routes-${APPZ}.json`]: JSON.stringify([
+              ...controls,
+              { pattern: PROD_ROUTE, script: "oa-p-mcp-gateway" },
+              route,
+            ]),
+          },
+          ["oa-p-mcp-gateway"],
+        ).run("apply-mcp-gateway", "prod", { PROD_MCP_GATEWAY_DEPLOY: "on" });
+        expect(repeat.code, `repeat ${label}`).toBe(1);
+        expect(repeat.err, `repeat ${label}`).toContain(expectedErr);
+        expect(repeat.writes, `repeat ${label}`).toEqual([]);
+
+        // (c) Readback-only conflict: clean before POST, conflict appears on readback -> fails closed.
+        const readback = setup(
+          { [`routes-${APPZ}.json`]: JSON.stringify(controls) },
+          ["oa-p-mcp-gateway"],
+        ).run("apply-mcp-gateway", "prod", {
+          PROD_MCP_GATEWAY_DEPLOY: "on",
+          READBACK_INJECT_ROUTE: JSON.stringify(route),
+        });
+        expect(readback.code, `readback ${label}`).toBe(1);
+        expect(readback.err, `readback ${label}`).toContain(
+          "after apply-mcp-gateway",
+        );
+        expect(readback.err, `readback ${label}`).toContain(expectedErr);
+        expect(readback.out, `readback ${label}`).not.toContain(
+          "applied and read back",
+        );
       }
     });
 
@@ -902,7 +1050,7 @@ describe("hosted-zones.sh", () => {
         { PROD_MCP_GATEWAY_DEPLOY: "on", READBACK_SCRIPT: "other-worker" },
       );
       expect(wrongScript.code).toBe(1);
-      expect(wrongScript.err).toContain("scripts=other-worker");
+      expect(wrongScript.err).toContain(`${PROD_ROUTE} -> other-worker`);
       expect(wrongScript.out).not.toContain("applied and read back");
     });
   });
