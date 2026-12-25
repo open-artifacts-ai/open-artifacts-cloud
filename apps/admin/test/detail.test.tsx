@@ -904,11 +904,9 @@ it("a purged install shows Purged, with Health and Serving n/a", async () => {
   };
   await open(i);
   expect(screen.getByTestId("state")).toHaveTextContent("Purged");
-  const facts = within(screen.getByRole("region", { name: "Facts" }));
-  expect(facts.getByText("Health").nextElementSibling).toHaveTextContent("n/a");
-  expect(facts.getByText("Serving").nextElementSibling).toHaveTextContent(
-    "n/a",
-  );
+  const status = within(screen.getByRole("region", { name: "Status" }));
+  expect(status.getByText("n/a")).toBeInTheDocument();
+  expect(status.getByText(/Serving n\/a/)).toBeInTheDocument();
 });
 
 it("a purged install hides a stale version and health the API sent", async () => {
@@ -919,21 +917,19 @@ it("a purged install hides a stale version and health the API sent", async () =>
     health: "ok" as const,
   };
   await open(i);
-  const facts = within(screen.getByRole("region", { name: "Facts" }));
-  expect(facts.queryByText("OK")).toBeNull();
-  expect(facts.queryByText("0.147.0")).toBeNull();
-  expect(facts.queryByText(/0\.146\.0/)).toBeNull();
+  const status = within(screen.getByRole("region", { name: "Status" }));
+  expect(status.queryByText("OK")).toBeNull();
+  expect(status.queryByText("0.147.0")).toBeNull();
+  expect(status.queryByText(/0\.146\.0/)).toBeNull();
 });
 
 it("a deleted install in its grace window is unchanged", async () => {
   const i = installsByState.deleting;
   await open(i);
   expect(screen.getByTestId("state")).toHaveTextContent("Deleted, restorable");
-  const facts = within(screen.getByRole("region", { name: "Facts" }));
-  expect(facts.getByText("Health").nextElementSibling).toHaveTextContent("OK");
-  expect(facts.getByText("Serving").nextElementSibling).not.toHaveTextContent(
-    "n/a",
-  );
+  const status = within(screen.getByRole("region", { name: "Status" }));
+  expect(status.getByText("OK")).toBeInTheDocument();
+  expect(status.queryByText(/Serving n\/a/)).toBeNull();
 });
 
 it("recent jobs: an unlabeled agent token shows its id, not unnamed", async () => {

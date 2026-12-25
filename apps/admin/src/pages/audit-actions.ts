@@ -39,6 +39,11 @@ const VERB: Record<string, string> = {
   "beta.resend": "resent an approval email",
   "beta.email_failed": "couldn't send an approval email",
   "business_request.status": "changed a Business request's status",
+  "telemetry.read": "read telemetry",
+  "telemetry.refresh": "refreshed telemetry",
+  "diagnostics.broker_check": "ran a broker check",
+  "impersonation.start": "started a View as user session",
+  "impersonation.refused": "had View as user refused",
   // The provisioner's step rows (#1136); job.done and job.failed sum them up.
   "create.start": "started creating the install",
   "create.resume": "resumed creating the install",
@@ -182,6 +187,11 @@ export const AUDIT_ACTIONS = [
   "prod_dirty.snapshot",
   "delete.revoke_unsupported",
   "vars.session_cut_failed",
+  "telemetry.read",
+  "telemetry.refresh",
+  "diagnostics.broker_check",
+  "impersonation.start",
+  "impersonation.refused",
   ...Object.keys(REFUSAL_REASON).map((b) => `${b}.refused`),
   "rate_limited",
 ];

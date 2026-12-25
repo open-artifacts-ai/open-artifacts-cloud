@@ -1,4 +1,5 @@
 import { RELEASE_EVENTS_HEADER } from "@oa/gh-oidc";
+import type { FleetTelemetrySummary } from "@oa/provision/telemetry";
 import {
   type AuditEntry,
   InstallIdSchema,
@@ -123,6 +124,38 @@ const OWNER_EMAIL_COLS = [
   "(SELECT ss.owner_email FROM signup_secret ss WHERE ss.signup_id = st.signup_id)",
 ];
 
+/** Batch-loads cached fleet rollup columns from install_telemetry (cloud #1132). */
+async function telemetrySummariesOf(
+  env: Env,
+  ids: string[],
+): Promise<Map<string, FleetTelemetrySummary>> {
+  const out = new Map<string, FleetTelemetrySummary>();
+  if (ids.length === 0) return out;
+  const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+  const rows = (
+    await env.PLATFORM_DB.prepare(
+      `SELECT install_id, last_active_at, creators_30d, storage_bytes
+       FROM install_telemetry
+       WHERE status = 'ok' AND install_id IN (${placeholders})`,
+    )
+      .bind(...ids)
+      .all<{
+        install_id: string;
+        last_active_at: number | null;
+        creators_30d: number | null;
+        storage_bytes: number | null;
+      }>()
+  ).results;
+  for (const r of rows) {
+    out.set(r.install_id, {
+      lastActiveAt: r.last_active_at,
+      creators30d: r.creators_30d,
+      storageBytes: r.storage_bytes,
+    });
+  }
+  return out;
+}
+
 /** R2: install_status newest first, by (created_at desc, install_id desc). */
 export async function listInstalls(a: HandlerArgs): Promise<RouteResult> {
   const query = q(a);
@@ -180,11 +213,20 @@ export async function listInstalls(a: HandlerArgs): Promise<RouteResult> {
     page.map((x) => x.install_id),
     new Map(page.map((x) => [x.install_id, x.tier])),
   );
-  const items: InstallSummary[] = page.map((x) => ({
-    ...summaryOf(a.env, x),
-    billingTier: billing.get(x.install_id)?.billingTier ?? null,
-    billingStatus: billing.get(x.install_id)?.billingStatus ?? null,
-  }));
+  const telemetry = await telemetrySummariesOf(
+    a.env,
+    page.map((x) => x.install_id),
+  );
+  const items: (InstallSummary & { telemetry?: FleetTelemetrySummary })[] =
+    page.map((x) => {
+      const t = telemetry.get(x.install_id);
+      return {
+        ...summaryOf(a.env, x),
+        billingTier: billing.get(x.install_id)?.billingTier ?? null,
+        billingStatus: billing.get(x.install_id)?.billingStatus ?? null,
+        ...(t ? { telemetry: t } : {}),
+      };
+    });
   const last = rows.length > n ? rows[n - 1] : undefined;
   return ok({
     items,

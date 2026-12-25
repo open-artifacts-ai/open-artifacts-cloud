@@ -22,11 +22,15 @@ import {
   TableHeader,
   TableRow,
 } from "@oa/ui/shadcn";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { ApiError, api, type Results } from "../api/client";
 import { errorCopy } from "../api/errorCopy";
+import {
+  installTelemetryQuery,
+  refreshInstallTelemetry,
+} from "../api/observability";
 import {
   installJobsQuery,
   installQuery,
@@ -60,6 +64,15 @@ import {
 import { useAction } from "../hooks/useAction";
 import { canCall } from "../hooks/useEnv";
 import { LoadError } from "../layout/LoadError";
+import {
+  DETAIL_TABS,
+  type DetailTabId,
+  DiagnosticsTab,
+  FeaturesTab,
+  OverviewTelemetry,
+  StorageTab,
+  UsageTab,
+} from "./InstallDetailTabs";
 
 type Install = Results["R3"];
 type Dialog =
@@ -592,8 +605,52 @@ function ActiveJob({ jobId, installId }: { jobId: string; installId: string }) {
 }
 
 export function InstallDetail({ id }: { id: string }) {
+  const qc = useQueryClient();
   const q = useQuery(installQuery(id));
   const jobs = useQuery(installJobsQuery(id));
+  const telemetry = useQuery(installTelemetryQuery(id));
+  const [tab, setTab] = useState<DetailTabId>("overview");
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const serverCooldown = telemetry.data?.refreshCooldownSeconds ?? 0;
+    if (serverCooldown > 0) setCooldownLeft(serverCooldown);
+  }, [telemetry.data?.refreshCooldownSeconds]);
+
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const timer = setInterval(() => {
+      setCooldownLeft((c) => (c <= 1 ? 0 : c - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldownLeft > 0]);
+
+  const refresh = useMutation({
+    mutationFn: () => refreshInstallTelemetry(id),
+    onMutate: () => {
+      setRefreshError(null);
+    },
+    onSuccess: (data) => {
+      qc.setQueryData(["install-telemetry", id], data);
+      setCooldownLeft(data.refreshCooldownSeconds);
+      void qc.invalidateQueries({ queryKey: ["audit"] });
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === "rate_limited") {
+        const d = err.details as { retryAfterSeconds?: unknown } | undefined;
+        const sec =
+          typeof d?.retryAfterSeconds === "number" && d.retryAfterSeconds > 0
+            ? Math.ceil(d.retryAfterSeconds)
+            : 60;
+        setCooldownLeft(sec);
+        setRefreshError(null);
+        return;
+      }
+      setRefreshError(errorCopy(err));
+    },
+  });
+
   if (q.isError)
     return q.error instanceof ApiError && q.error.status === 404 ? (
       <>
@@ -625,6 +682,11 @@ export function InstallDetail({ id }: { id: string }) {
   const failedCode = failed
     ? (failed.error?.code ?? failed.lastErrorCode ?? null)
     : null;
+  const collectedAt = telemetry.data?.collectedAt ?? null;
+  const collectedLabel =
+    collectedAt != null ? `${fmtClock(collectedAt)} UTC` : null;
+  const runtimeLabel =
+    i.topology === "shared" ? "Shared runtime" : "Dedicated runtime";
   return (
     <>
       <p className="oa-crumbs">
@@ -644,6 +706,56 @@ export function InstallDetail({ id }: { id: string }) {
           <p className="oa-sub oa-host">{i.appHost}</p>
         </div>
         <Actions install={i} />
+      </div>
+      <div className="oa-fresh" data-testid="telemetry-freshness">
+        {refreshError ? (
+          <>
+            <span className="oa-note oa-fresh-err" role="alert">
+              Couldn't refresh.{" "}
+              {collectedLabel ? `Showing ${collectedLabel}.` : refreshError}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={refresh.isPending}
+              onClick={() => refresh.mutate()}
+            >
+              Try again
+            </Button>
+          </>
+        ) : (
+          <>
+            <span className="oa-note">
+              {collectedLabel
+                ? `Data from ${collectedLabel}`
+                : "No telemetry yet"}
+              {cooldownLeft > 0 ? ` · again in ${cooldownLeft}s` : ""}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={refresh.isPending || cooldownLeft > 0}
+              onClick={() => refresh.mutate()}
+            >
+              {refresh.isPending ? "Refreshing…" : "Refresh"}
+            </Button>
+          </>
+        )}
+      </div>
+      <div className="oa-tabs" role="tablist" aria-label="Sections">
+        {DETAIL_TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
       </div>
       {i.activeJobId && <ActiveJob jobId={i.activeJobId} installId={i.id} />}
       {i.mismatch && (
@@ -705,123 +817,142 @@ export function InstallDetail({ id }: { id: string }) {
           A job holds the lease until {fmtTime(i.lease.until)}.
         </p>
       )}
-      <div className="oa-detail">
-        <section className="oa-card" aria-label="Facts">
-          <dl className="oa-fields">
-            <div>
-              <dt>Health</dt>
-              <dd>
-                {i.state === "deleted" ? (
-                  "n/a"
-                ) : (
-                  <span className="oa-st" data-tone={HEALTH_TONE[i.health]}>
-                    {HEALTH_LABEL[i.health]}
-                  </span>
-                )}
-              </dd>
-            </div>
-            <div>
-              <dt>Serving</dt>
-              <dd>
-                {i.state === "deleted" ? (
-                  "n/a"
-                ) : i.version ? (
-                  <span className="oa-mono">{i.version}</span>
-                ) : (
-                  "nothing"
-                )}
-                {i.state !== "deleted" && i.previousVersion && (
-                  <>
-                    {" "}
-                    (previous{" "}
-                    <span className="oa-mono">{i.previousVersion}</span>)
-                  </>
-                )}
-              </dd>
-            </div>
-            <div>
-              <dt>Routing</dt>
-              <dd>{SERVING_LABEL[i.servingMode]}</dd>
-            </div>
-            <div>
-              <dt>Tier · Sign-in</dt>
-              <dd>
-                {tierText(i) ?? <span className="oa-note">–</span>} ·{" "}
-                {i.auth.providers.map(providerLabel).join(", ")}
-                {i.auth.domains.length > 0 &&
-                  ` · ${i.auth.domains.length} ${i.auth.domains.length === 1 ? "domain" : "domains"}`}
-              </dd>
-            </div>
-            {/* A caller without pii gets no ownerEmail: no row (Design). */}
-            {i.ownerEmail && (
-              <div>
-                <dt>Owner</dt>
-                <dd>{i.ownerEmail}</dd>
-              </div>
+      {tab === "overview" && (
+        <div className="oa-detail">
+          <section className="oa-card oa-strip" aria-label="Status">
+            {i.state === "deleted" ? (
+              <span className="oa-st" data-tone="muted">
+                n/a
+              </span>
+            ) : (
+              <span className="oa-st" data-tone={HEALTH_TONE[i.health]}>
+                {HEALTH_LABEL[i.health]}
+              </span>
             )}
-            <div>
-              <dt>Created</dt>
-              <dd>{fmtDay(i.createdAt)}</dd>
+            <span>
+              Serving{" "}
+              {i.state === "deleted" ? (
+                "n/a"
+              ) : i.version ? (
+                <span className="oa-mono">{i.version}</span>
+              ) : (
+                "nothing"
+              )}
+              {i.state !== "deleted" && i.previousVersion && (
+                <>
+                  {" "}
+                  (previous <span className="oa-mono">{i.previousVersion}</span>
+                  )
+                </>
+              )}
+            </span>
+            <span className="oa-note">{runtimeLabel}</span>
+            <span className="oa-note">
+              {tierText(i) ?? "–"} ·{" "}
+              {i.auth.providers.map(providerLabel).join(", ")}
+            </span>
+          </section>
+          <OverviewTelemetry
+            telemetry={telemetry.data}
+            onOpenDiagnostics={() => setTab("diagnostics")}
+          />
+          <section className="oa-card" aria-label="Facts">
+            <h2>Facts</h2>
+            <dl className="oa-fields">
+              <div>
+                <dt>Routing</dt>
+                <dd>{SERVING_LABEL[i.servingMode]}</dd>
+              </div>
+              <div>
+                <dt>Tier · Sign-in</dt>
+                <dd>
+                  {tierText(i) ?? <span className="oa-note">–</span>} ·{" "}
+                  {i.auth.providers.map(providerLabel).join(", ")}
+                  {i.auth.domains.length > 0 &&
+                    ` · ${i.auth.domains.length} ${i.auth.domains.length === 1 ? "domain" : "domains"}`}
+                </dd>
+              </div>
+              {/* A caller without pii gets no ownerEmail: no row (Design). */}
+              {i.ownerEmail && (
+                <div>
+                  <dt>Owner</dt>
+                  <dd>{i.ownerEmail}</dd>
+                </div>
+              )}
+              <div>
+                <dt>Created</dt>
+                <dd>{fmtDay(i.createdAt)}</dd>
+              </div>
+              <div>
+                <dt>Domains</dt>
+                <dd>{i.auth.domains.join(", ") || "none"}</dd>
+              </div>
+              <div>
+                <dt>Install id</dt>
+                <dd className="oa-mono">{i.id}</dd>
+              </div>
+            </dl>
+          </section>
+          <h2>Recent jobs</h2>
+          {jobs.data && jobs.data.items.length === 0 ? (
+            <div className="oa-card oa-empty">
+              <p>No jobs yet.</p>
             </div>
-            <div>
-              <dt>Domains</dt>
-              <dd>{i.auth.domains.join(", ") || "none"}</dd>
-            </div>
-            <div>
-              <dt>Install id</dt>
-              <dd className="oa-mono">{i.id}</dd>
-            </div>
-          </dl>
-        </section>
-        <h2>Recent jobs</h2>
-        {jobs.data && jobs.data.items.length === 0 ? (
-          <div className="oa-card oa-empty">
-            <p>No jobs yet.</p>
-          </div>
-        ) : jobs.data ? (
-          <div className="oa-tablewrap oa-recent-jobs">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Job</TableHead>
-                  <TableHead>Step</TableHead>
-                  <TableHead>State</TableHead>
-                  <TableHead>Started</TableHead>
-                  <TableHead>By</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {jobs.data.items.map((j) => (
-                  <TableRow key={j.id}>
-                    <TableCell>
-                      <Link to="/jobs/$id" params={{ id: j.id }}>
-                        {JOB_VERB[j.kind].noun}
-                      </Link>
-                      {jobTarget(j.args) && (
-                        <span className="oa-mut">{jobTarget(j.args)}</span>
-                      )}
-                    </TableCell>
-                    <TableCell>{jobStep(j)}</TableCell>
-                    <TableCell>
-                      <StatusBadge status={j.status} />
-                    </TableCell>
-                    <TableCell
-                      className="oa-mono"
-                      title={fmtTime(j.startedAt ?? j.createdAt)}
-                    >
-                      {fmtDay(j.startedAt ?? j.createdAt)}{" "}
-                      {fmtClock(j.startedAt ?? j.createdAt)}
-                    </TableCell>
-                    <TableCell className="oa-note">
-                      {actorName(j.actor)}
-                    </TableCell>
+          ) : jobs.data ? (
+            <div className="oa-tablewrap oa-recent-jobs">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Job</TableHead>
+                    <TableHead>Step</TableHead>
+                    <TableHead>State</TableHead>
+                    <TableHead>Started</TableHead>
+                    <TableHead>By</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        ) : null}
-      </div>
+                </TableHeader>
+                <TableBody>
+                  {jobs.data.items.map((j) => (
+                    <TableRow key={j.id}>
+                      <TableCell>
+                        <Link to="/jobs/$id" params={{ id: j.id }}>
+                          {JOB_VERB[j.kind].noun}
+                        </Link>
+                        {jobTarget(j.args) && (
+                          <span className="oa-mut">{jobTarget(j.args)}</span>
+                        )}
+                      </TableCell>
+                      <TableCell>{jobStep(j)}</TableCell>
+                      <TableCell>
+                        <StatusBadge status={j.status} />
+                      </TableCell>
+                      <TableCell
+                        className="oa-mono"
+                        title={fmtTime(j.startedAt ?? j.createdAt)}
+                      >
+                        {fmtDay(j.startedAt ?? j.createdAt)}{" "}
+                        {fmtClock(j.startedAt ?? j.createdAt)}
+                      </TableCell>
+                      <TableCell className="oa-note">
+                        {actorName(j.actor)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          ) : null}
+        </div>
+      )}
+      {tab === "features" && (
+        <FeaturesTab install={i} telemetry={telemetry.data} />
+      )}
+      {tab === "usage" && <UsageTab install={i} telemetry={telemetry.data} />}
+      {tab === "storage" && (
+        <StorageTab install={i} telemetry={telemetry.data} />
+      )}
+      {tab === "diagnostics" && (
+        <DiagnosticsTab install={i} telemetry={telemetry.data} />
+      )}
     </>
   );
 }

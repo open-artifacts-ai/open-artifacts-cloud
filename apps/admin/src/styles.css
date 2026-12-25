@@ -1698,7 +1698,8 @@ code.oa-code,
   cursor: pointer;
   white-space: nowrap;
 }
-.oa-tabs button[aria-pressed="true"] {
+.oa-tabs button[aria-pressed="true"],
+.oa-tabs button[aria-selected="true"] {
   color: var(--oa-text);
   border-color: var(--oa-text);
   font-weight: 500;
@@ -1979,7 +1980,30 @@ code.oa-code,
     color: var(--oa-text-2);
   }
   .oa-installs td:nth-child(4),
-  .oa-installs td:nth-child(7) {
+  .oa-installs td:nth-child(10) {
+    display: none;
+  }
+  .oa-installs tbody tr::after {
+    content: "";
+    order: 6;
+    flex-basis: 100%;
+    height: 0;
+  }
+  .oa-installs td:nth-child(7),
+  .oa-installs td:nth-child(8),
+  .oa-installs td:nth-child(9) {
+    display: block;
+    order: 7;
+    font-size: 12px;
+    color: var(--oa-text-muted);
+  }
+  .oa-installs td:nth-child(7)::before {
+    content: "Active ";
+  }
+  .oa-installs td:nth-child(8)::after {
+    content: " creators";
+  }
+  .oa-installs td:has(> [title^="Unavailable"]) {
     display: none;
   }
 }
@@ -2528,4 +2552,99 @@ code.oa-code,
   .oa-beta-spin {
     animation: none;
   }
+}
+
+/* ---------- Install observability (cloud #1132, DoR J9yzBFEWY1qt38YW v1) ---------- */
+.oa-kpis {
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)) !important;
+}
+.oa-tablewrap .num,
+.oa-tablewrap.nums td + td,
+.oa-tablewrap.nums th + th {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.oa-fresh {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin: -4px 0 8px;
+  font-size: 12px;
+}
+.oa-fresh .oa-fresh-err {
+  color: var(--oa-danger);
+}
+.oa-strip {
+  display: flex;
+  gap: 6px 18px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.oa-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0 14px;
+  align-items: start;
+}
+.oa-cols > * {
+  margin-bottom: 14px;
+}
+.oa-sp svg {
+  display: block;
+  width: 100%;
+  height: 40px;
+  margin-top: 6px;
+}
+.oa-bars {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  gap: 6px 10px;
+  align-items: center;
+  font-size: 12.5px;
+}
+.oa-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--oa-sunken);
+  overflow: hidden;
+}
+.oa-bar b {
+  display: block;
+  height: 100%;
+  background: var(--oa-accent);
+}
+.oa-bars .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.oa-card .oa-tablewrap {
+  margin-bottom: 0;
+}
+.oa-ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--oa-accent-fg);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.oa-tablewrap td a.oa-ext-link {
+  color: var(--oa-text);
+  font-weight: 600;
+  text-decoration: none;
+}
+.oa-tablewrap td a.oa-ext-link:hover {
+  text-decoration: underline;
+}
+.oa-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.oa-fields-flat > div {
+  display: contents;
 }

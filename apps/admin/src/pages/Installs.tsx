@@ -2,7 +2,6 @@ import {
   type Attention,
   type InstallState,
   InstallStateSchema,
-  type InstallSummary,
   type JobListItem,
   type World,
 } from "@oa/provisioning-contract";
@@ -23,8 +22,10 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
+import type { AdminInstallSummary } from "../api/client";
 import { installsQuery, worldQuery } from "../api/queries";
 import { Pager } from "../components/Bits";
+import { fmtBytes, fmtInt, fmtRelShort } from "../components/format";
 import {
   alertLabel,
   fmtClock,
@@ -182,7 +183,7 @@ function StateCell({
   job,
   alerts,
 }: {
-  i: InstallSummary;
+  i: AdminInstallSummary;
   job: JobListItem | undefined;
   alerts: Attention[];
 }) {
@@ -221,12 +222,31 @@ function StateCell({
   );
 }
 
-type SortKey = "slug" | "version" | "createdAt";
-const SORTS: { key: SortKey; label: string }[] = [
+type SortKey =
+  | "slug"
+  | "version"
+  | "lastActiveAt"
+  | "creators30d"
+  | "storageBytes"
+  | "createdAt";
+const SORTS: { key: SortKey; label: string; numeric?: boolean }[] = [
   { key: "slug", label: "Install" },
   { key: "version", label: "Release" },
+  { key: "lastActiveAt", label: "Last active" },
+  { key: "creators30d", label: "Creators", numeric: true },
+  { key: "storageBytes", label: "Storage", numeric: true },
   { key: "createdAt", label: "Created" },
 ];
+
+function sortValue(
+  i: AdminInstallSummary,
+  key: SortKey,
+): string | number | null {
+  if (key === "lastActiveAt") return i.telemetry?.lastActiveAt ?? null;
+  if (key === "creators30d") return i.telemetry?.creators30d ?? null;
+  if (key === "storageBytes") return i.telemetry?.storageBytes ?? null;
+  return i[key] ?? null;
+}
 
 export function Installs() {
   // The overview is R27; a session it refuses (the test admin) skips it.
@@ -283,9 +303,12 @@ export function Installs() {
       (i) => filter !== ATTENTION || alerted.has(i.id),
     );
     if (!sort) return items;
-    return items.sort((a, b) => {
-      const av = a[sort.key] ?? "";
-      const bv = b[sort.key] ?? "";
+    return [...items].sort((a, b) => {
+      const av = sortValue(a, sort.key);
+      const bv = sortValue(b, sort.key);
+      if (av === null && bv === null) return 0;
+      if (av === null) return 1;
+      if (bv === null) return -1;
       return (av < bv ? -1 : av > bv ? 1 : 0) * sort.dir;
     });
   }, [list.data, sort, filter, alerted]);
@@ -444,6 +467,9 @@ export function Installs() {
                   <TableHead>State</TableHead>
                   <TableHead>Health</TableHead>
                   <SortHead s={SORTS[2]} sort={sort} set={setSort} />
+                  <SortHead s={SORTS[3]} sort={sort} set={setSort} />
+                  <SortHead s={SORTS[4]} sort={sort} set={setSort} />
+                  <SortHead s={SORTS[5]} sort={sort} set={setSort} />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -451,6 +477,12 @@ export function Installs() {
                   const alerts = (world.data?.attention ?? []).filter(
                     (a) => a.installId === i.id,
                   );
+                  const unavailTitle = i.version
+                    ? `Unavailable on ${i.version}`
+                    : "Unavailable";
+                  const lastActive = fmtRelShort(i.telemetry?.lastActiveAt);
+                  const creators = i.telemetry?.creators30d;
+                  const storage = i.telemetry?.storageBytes;
                   return (
                     <TableRow key={i.id}>
                       <TableCell>
@@ -512,6 +544,31 @@ export function Installs() {
                           </span>
                         )}
                       </TableCell>
+                      <TableCell>
+                        {lastActive ?? (
+                          <span className="oa-note" title={unavailTitle}>
+                            –
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="num">
+                        {creators != null ? (
+                          fmtInt(creators)
+                        ) : (
+                          <span className="oa-note" title={unavailTitle}>
+                            –
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="num">
+                        {storage != null ? (
+                          fmtBytes(storage)
+                        ) : (
+                          <span className="oa-note" title={unavailTitle}>
+                            –
+                          </span>
+                        )}
+                      </TableCell>
                       <TableCell className="oa-note">
                         {fmtDay(i.createdAt)}
                       </TableCell>
@@ -538,13 +595,14 @@ function SortHead({
   sort,
   set,
 }: {
-  s: { key: SortKey; label: string };
+  s: { key: SortKey; label: string; numeric?: boolean };
   sort: { key: SortKey; dir: 1 | -1 } | null;
   set: (v: { key: SortKey; dir: 1 | -1 } | null) => void;
 }) {
   const on = sort?.key === s.key;
   return (
     <TableHead
+      className={s.numeric ? "num" : undefined}
       aria-sort={on ? (sort.dir === 1 ? "ascending" : "descending") : "none"}
     >
       <button

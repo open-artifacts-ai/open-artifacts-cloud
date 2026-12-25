@@ -43,6 +43,12 @@
       "workerd": "./src/shared.ts",
       "import": "./dist/shared.js",
       "default": "./dist/shared.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry.d.ts",
+      "workerd": "./src/telemetry.ts",
+      "import": "./dist/telemetry.js",
+      "default": "./dist/telemetry.js"
     }
   },
   "files": [

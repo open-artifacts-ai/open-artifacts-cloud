@@ -15,6 +15,7 @@ async function startMocks() {
     { createMock },
     { createBetaMock },
     { createBusinessMock },
+    { createObservabilityMock },
     { autoAdvance },
   ] = await Promise.all([
     import("msw/browser"),
@@ -22,6 +23,7 @@ async function startMocks() {
     import("./mocks/handlers"),
     import("./mocks/beta"),
     import("./mocks/business"),
+    import("./mocks/observability"),
     import("./mocks/autoAdvance"),
   ]);
   // ?mock=unauth: GET /api/v1/me answers 401.
@@ -162,10 +164,12 @@ async function startMocks() {
     ...(flag === "beta-empty" ? { waitlist: [], allowed: [] } : {}),
   });
   const business = createBusinessMock({ now: Date.now });
+  const observability = createObservabilityMock({ now: Date.now });
   const worker = setupWorker(
     ...extra,
     ...beta.handlers,
     ...business.handlers,
+    ...observability.handlers,
     ...mock.handlers,
   );
   autoAdvance(worker.events, mock, 1500);
