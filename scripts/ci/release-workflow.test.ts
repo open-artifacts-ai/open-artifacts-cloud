@@ -517,6 +517,33 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     expect(w.jobs.prod["continue-on-error"]).toBeUndefined();
   });
 
+  it("every deploy-env.sh step passes the connector presets' four optional Environment secrets, as deploy-hosted-platform.yml does (#1080)", () => {
+    const NAMES = [
+      "GITHUB_MCP_CLIENT_ID",
+      "GITHUB_MCP_CLIENT_SECRET",
+      "SLACK_MCP_CLIENT_ID",
+      "SLACK_MCP_CLIENT_SECRET",
+    ];
+    const manual = parse(
+      readFileSync(join(DIR, "deploy-hosted-platform.yml"), "utf8"),
+    );
+    const deploys: [string, Any][] = [];
+    for (const [n, j] of jobsOf(wf()))
+      for (const s of stepsOf(j))
+        if (/scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""))
+          deploys.push([`${n}/${s.name}`, s]);
+    // staging, the prod preflight and the prod deploy.
+    expect(deploys).toHaveLength(3);
+    const manualEnv = stepsOf(manual.jobs.deploy).find((s) =>
+      /scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""),
+    ).env;
+    for (const [n, s] of deploys)
+      for (const k of NAMES) {
+        expect(s.env[k], `${n} ${k}`).toBe(`\${{ secrets.${k} }}`);
+        expect(s.env[k], `${n} ${k}`).toBe(manualEnv[k]);
+      }
+  });
+
   it("the preflight is read-only: deploy-env.sh --preflight, nothing else", () => {
     const steps = stepsOf(wf().jobs["prod-preflight"]).filter((s) =>
       /deploy-env\.sh/.test(s.run ?? ""),

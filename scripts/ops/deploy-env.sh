@@ -55,6 +55,9 @@
 #   OA_OWNER_EMAIL                  secret, trimmed and lowercase
 #   GOOGLE_CLIENT_SECRET            secret (auth-broker; optional when the live Worker already has it)
 #   GOOGLE_DIRECTORY_CLIENT_SECRET  secret (directory-broker; optional when the live Worker already has it)
+#   GITHUB_MCP_CLIENT_ID, GITHUB_MCP_CLIENT_SECRET   secrets, optional, as a pair (auth-broker's GitHub
+#                                   connector preset; one without the other is refused)
+#   SLACK_MCP_CLIENT_ID, SLACK_MCP_CLIENT_SECRET     secrets, optional, as a pair (the Slack preset)
 #   ADMIN_IDENTITIES                secret (provisioning)
 #   STRIPE_SECRET_KEY               secret, when billing is a target: prod a
 #                                   restricted live key (rk_live_), staging a
@@ -324,6 +327,18 @@ check_inputs() {
     found=""
     case ",$TARGETS," in *",${t%%:*},"*) found=1 ;; esac
     [ -z "$found" ] || [ -n "${!n:-}" ] || { echo "$n is not set; the ${t%%:*} target needs it" >&2; bad=1; }
+  done
+  # The auth broker's connector presets (#1080): a preset's OAuth app id and
+  # secret come together or not at all (neither: the preset stays
+  # not_configured). The target refuses a half pair too; refuse here first,
+  # before any target runs.
+  for t in GITHUB SLACK; do
+    id="${t}_MCP_CLIENT_ID"
+    sec="${t}_MCP_CLIENT_SECRET"
+    if { [ -n "${!id:-}" ] && [ -z "${!sec:-}" ]; } || { [ -z "${!id:-}" ] && [ -n "${!sec:-}" ]; }; then
+      echo "$id and $sec must be set together: only one is set" >&2
+      bad=1
+    fi
   done
   [ -z "${DEPLOY_TAG:-}" ] || [[ "$DEPLOY_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     { echo "DEPLOY_TAG must be a stable vX.Y.Z" >&2; bad=1; }

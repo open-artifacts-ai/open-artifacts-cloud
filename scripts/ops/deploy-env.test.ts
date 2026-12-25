@@ -1626,6 +1626,31 @@ describe("deploy-env.sh", () => {
     }
   });
 
+  it("refuses a half connector pair before any target runs, and takes whole or absent pairs (#1080)", () => {
+    for (const half of [
+      { GITHUB_MCP_CLIENT_ID: "gh-id" },
+      { GITHUB_MCP_CLIENT_SECRET: "gh-secret" },
+      { SLACK_MCP_CLIENT_ID: "sl-id" },
+      { SLACK_MCP_CLIENT_SECRET: "sl-secret" },
+    ]) {
+      const r = go({ env_: half });
+      const name = Object.keys(half)[0] as string;
+      expect(r.code, name).not.toBe(0);
+      expect(r.err, name).toContain("must be set together");
+      expect(r.writes, name).toEqual([]);
+      expect(targetsRun(r.log), name).toEqual([]);
+    }
+    const ok = go({
+      env_: {
+        GITHUB_MCP_CLIENT_ID: "gh-id",
+        GITHUB_MCP_CLIENT_SECRET: "gh-secret",
+        SLACK_MCP_CLIENT_ID: "",
+        SLACK_MCP_CLIENT_SECRET: "",
+      },
+    });
+    expect(ok.err).not.toContain("must be set together");
+  });
+
   it("refuses a bad tag and a bad env", () => {
     const r = go({ env_: { DEPLOY_TAG: "v1.2" } });
     expect(r.code).not.toBe(0);
