@@ -626,7 +626,9 @@ describe("waitlist join email (#2460)", () => {
       "Thanks for joining. Open Artifacts is in private beta, and we're letting people in a few at a time. We'll email you at this address when it's your turn.",
     );
     for (const part of [msg.text, msg.html]) {
-      expect(part).toContain("https://open-artifacts.com/docs/setup/");
+      expect(part).toContain(
+        "https://docs.open-artifacts.com/technical-details/self-hosting-set-up",
+      );
       expect(part).toContain("Run it yourself");
     }
     expect(msg.text).toContain(
@@ -741,7 +743,9 @@ describe("waitlistEmail render", () => {
 
   it("has the link and no em dashes", () => {
     const m = msg("s.test");
-    expect(m.html).toContain('href="https://open-artifacts.com/docs/setup/"');
+    expect(m.html).toContain(
+      'href="https://docs.open-artifacts.com/technical-details/self-hosting-set-up"',
+    );
     expect(m.html + m.text).not.toContain("—");
   });
 

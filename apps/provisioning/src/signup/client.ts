@@ -50,7 +50,7 @@ export const CLIENT_JS = String.raw`(function () {
     });
   }
 
-  var HOSTED_URL = "https://open-artifacts.com/docs/hosted/";
+  var HOSTED_URL = "https://docs.open-artifacts.com/technical-details/hosted";
   function nw(t) { return h("span", { class: "nw" }, [t]); }
   function host(slug) { return slug + "." + S.cfg.appDomain; }
   function rid() {
@@ -131,7 +131,7 @@ export const CLIENT_JS = String.raw`(function () {
     shell(h("div", { class: "panel" }, [
       h("h1", {}, ["Sign-ups are closed for now"]),
       h("p", {}, ["We're not opening new instances yet. You can run Open Artifacts yourself today, free and open source."]),
-      h("a", { class: "btn pri", href: "https://open-artifacts.com/docs/setup/", rel: "noopener" }, ["Run it yourself"]),
+      h("a", { class: "btn pri", href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself"]),
       h("p", { class: "muted small mt" }, ["It runs on your own Cloudflare account."]),
       h("div", { class: "or" }, ["or"]),
       h("div", { class: "field tight" }, [
@@ -245,7 +245,7 @@ export const CLIENT_JS = String.raw`(function () {
       h("h1", {}, ["You're on the list"]),
       whoRow(),
       h("p", { class: "lead" }, ["We'll email " + S.me.email + " when you're in. Nothing else to do for now."]),
-      h("p", { class: "muted small mt" }, ["Don't want to wait? ", h("a", { href: "https://open-artifacts.com/docs/setup/", rel: "noopener" }, ["Run it yourself, free."])])
+      h("p", { class: "muted small mt" }, ["Don't want to wait? ", h("a", { href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself, free."])])
     ]));
   }
 

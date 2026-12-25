@@ -119,7 +119,7 @@ export function signupConfig(env: Env): Response {
       turnstileSiteKey: env.TURNSTILE_SITEKEY ?? null,
       // Billing is configured only where the BILLING binding exists (staging).
       billing: !!env.BILLING,
-      docsUrl: "https://open-artifacts.com",
+      docsUrl: "https://docs.open-artifacts.com",
       githubUrl: "https://github.com/open-artifacts-ai/open-artifacts",
       referralInvites: env.REFERRAL_INVITES === "1",
     },

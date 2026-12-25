@@ -19,7 +19,8 @@ import {
 
 export const WAITLIST_SUBJECT = "You're on the Open Artifacts waitlist";
 export const WAITLIST_PREHEADER = "We'll email you when it's your turn.";
-export const SELF_HOST_URL = "https://open-artifacts.com/docs/setup/";
+export const SELF_HOST_URL =
+  "https://docs.open-artifacts.com/technical-details/self-hosting-set-up";
 
 const HEADLINE = "You're on the list";
 const BODY =
