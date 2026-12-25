@@ -3329,7 +3329,14 @@ VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-comp
         url.includes("/workflows/oa-s-manage-install/instances") &&
         init?.body
       ) {
-        const parsed = JSON.parse(String(init.body)) as { id: string };
+        const parsed = JSON.parse(String(init.body)) as {
+          instance_id?: string;
+          id?: string;
+        };
+        expect(typeof parsed.instance_id).toBe("string");
+        expect(parsed.instance_id).not.toBe("");
+        expect(parsed.id).toBeUndefined();
+        const instanceId = parsed.instance_id as string;
         // Simulate instance already existing and completing the job.
         s409
           .db()
@@ -3338,7 +3345,7 @@ VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-comp
           )
           .run(
             NOW,
-            `job:${parsed.id}`,
+            `job:${instanceId}`,
             id409,
             JSON.stringify({
               action: "backfill_byok_key",
@@ -3350,11 +3357,11 @@ VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:x', 'admin', 'req-comp
           .prepare(
             "UPDATE jobs SET status='done', finished_at=?, updated_at=? WHERE id=?",
           )
-          .run(NOW, NOW, parsed.id);
+          .run(NOW, NOW, instanceId);
         return new Response(
           JSON.stringify({
             success: false,
-            errors: [{ code: 10200, message: "already exists" }],
+            errors: [{ code: 10405, message: "already exists" }],
             messages: [],
             result: null,
           }),
