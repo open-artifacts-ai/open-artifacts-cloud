@@ -928,6 +928,75 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
   });
 
+  it("limits the non-additive 0140 review to a verified addition at the exact marker", () => {
+    const file = "0140_drop_artifacts_chat_columns.sql";
+    const next = fresh();
+    next.migrations[file] = "non-additive";
+    const verified = new Set([file]);
+    expect(report(bootstrap, next).ok).toBe(false);
+    expect(report(bootstrap, next, verified).ok).toBe(true);
+    expect(report(next, bootstrap, verified).ok).toBe(false);
+    const changed = structuredClone(next);
+    for (const marker of [
+      "additive-reviewed",
+      "additive-verified",
+      "unmarked",
+    ] as const) {
+      changed.migrations[file] = marker;
+      expect(report(bootstrap, changed, verified).ok).toBe(false);
+      expect(report(changed, next, verified).ok).toBe(false);
+    }
+    const other = "0141_drop_artifacts_chat_columns.sql";
+    next.migrations[other] = "non-additive";
+    expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
+  });
+
+  it("allows only the exact analytics.onboarding flag removal (open-artifacts#5083 / #5877) without relaxing route or tool gates", () => {
+    const key = "analytics.onboarding";
+    const meta = { defaultEnabled: false, tier: "internal" } as const;
+    const sibling = {
+      "analytics.mcp_tracking": { defaultEnabled: false, tier: "internal" },
+    } as const;
+    const base = contract({ runtimeFlags: { ...sibling, [key]: meta } });
+    const next = contract({ runtimeFlags: { ...sibling } });
+
+    expect(report(base, next).ok).toBe(true);
+
+    // Negative: removing a sibling flag fails closed.
+    expect(report(base, contract({ runtimeFlags: {} })).ok).toBe(false);
+
+    // Negative: mismatched defaultEnabled or tier fails closed.
+    for (const badMeta of [
+      { defaultEnabled: true, tier: "internal" },
+      { defaultEnabled: false, tier: "beta" },
+      { defaultEnabled: false, tier: "ga" },
+    ] as const) {
+      const wrongBase = contract({
+        runtimeFlags: { ...sibling, [key]: badMeta },
+      });
+      expect(report(wrongBase, next).ok, JSON.stringify(badMeta)).toBe(false);
+    }
+
+    // Negative: removing analytics.onboarding never allows relaxing a route or tool gate.
+    const rule = { auth: "artifact", action: "edit" } as const;
+    const gated = { ...rule, runtimeFlags: [key] };
+    const route = "POST /api/v1/artifacts/:id";
+    const before = contract({
+      ...base,
+      routes: { [route]: gated },
+      tools: { update_artifact: gated },
+    });
+    const after = contract({
+      ...next,
+      routes: { [route]: rule },
+      tools: { update_artifact: rule },
+    });
+    const outcome = report(before, after);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.text).toContain(`review change routes ${route}`);
+    expect(outcome.text).toContain("review change tools update_artifact");
+  });
+
   it("limits #1048 reviewed binding additions, challenge route narrowing, allocation routes, and retired flag removals to exact entries", () => {
     const base = contract({
       routes: {
@@ -2098,6 +2167,49 @@ describe("reconciliation", () => {
       "-- oa:non-additive",
       "-- oa:verify Drops retired bus_send_keys table and its unique index (unreferenced since v0.645.4 / #5787) on empty and populated upgrades while preserving users, bus_machines, all other tables, foreign keys, and database integrity (#5795).",
       "DROP TABLE IF EXISTS bus_send_keys;",
+      "",
+    ].join("\n");
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    mkdirSync(join(dir, "apps/server/migrations"), { recursive: true });
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    const changed = fresh();
+    changed.migrations[file] = "non-additive";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    vi.stubEnv("BASE_PIN", sha);
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, "-- oa:non-additive\n-- oa:verify altered\nSELECT 1;");
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, exactSql);
+    expect(await check("--pin", get, root)).toBe(true);
+    vi.stubEnv("BASE_PIN", LEGACY_SHA);
+    expect(await check("--pin", get, root)).toBe(true);
+    changed.migrations[file] = "additive-verified";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    changed.migrations[file] = "unmarked";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(join(dir, CONTRACT_PATH), raw);
+    expect(await check("--pin", get, root)).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("requires the reviewed 0140 SQL on every pin, even after the initial addition", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    const file = "0140_drop_artifacts_chat_columns.sql";
+    const sql = join(dir, "apps/server/migrations", file);
+    const exactSql = [
+      "-- oa:non-additive",
+      "-- oa:verify On empty, populated and fresh databases, compare artifact rows, rowids, indexes and FTS matches, check foreign keys and integrity, and confirm only the retired chat, chat_agent and chat_agent_name columns disappear from artifacts (#4651, #5679).",
+      "ALTER TABLE artifacts DROP COLUMN chat;",
+      "--> statement-breakpoint",
+      "ALTER TABLE artifacts DROP COLUMN chat_agent;",
+      "--> statement-breakpoint",
+      "ALTER TABLE artifacts DROP COLUMN chat_agent_name;",
       "",
     ].join("\n");
     mkdirSync(join(dir, "contracts"), { recursive: true });

@@ -44,6 +44,14 @@ export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
       "0138_drop_bus_send_keys.sql",
       "a167ca7d3a52c0e6741268e03335636067b2a1e831921b5d1bb6a5afeba687c2",
     ],
+    // Public v0.654.1 (#5679 / #5865). Drops retired artifacts.chat,
+    // chat_agent, and chat_agent_name columns (unreferenced by runtime code
+    // since before v0.650.0) while preserving artifact rows, rowids, indexes,
+    // FTS matches, foreign keys, and DB integrity.
+    [
+      "0140_drop_artifacts_chat_columns.sql",
+      "0f61efd7283aa145328ce29096021ebaa7d6911bbdecc0bc4a47f3301795ad17",
+    ],
   ]);
 
 // These defaults were already on before the first flag export.
@@ -94,6 +102,7 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
 
 // #1048: @Assistant background watches (public #5620 / #5622).
 // #1116: the superseded stale-tab banner (public #5834), flag removal only.
+// #1123: Public v0.654.1 (#5083 / #5877), flag removal only.
 // Exact flag and route matches only; never allows removing other default-off flags or routes.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
@@ -101,6 +110,7 @@ const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
 > = new Map([
   ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
   ["app.stale_tab_reload", { defaultEnabled: false, tier: "internal" }],
+  ["analytics.onboarding", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {
