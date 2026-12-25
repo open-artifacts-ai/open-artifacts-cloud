@@ -92,6 +92,92 @@ describe("redlineVerdict", () => {
     expect(redlineVerdict([ok("redline-staging")]).ok).toBe(false);
     expect(redlineVerdict([ok("not redline")]).ok).toBe(false);
   });
+  it("accepts modern release.yml shape where redline / caller is skipped because caller / caller succeeded", () => {
+    const modernReleaseJobs = [
+      ok("caller / caller"),
+      job("caller / platform-tags", "completed", "skipped"),
+      job("caller / fixtures", "completed", "skipped"),
+      job("caller / t19", "completed", "skipped"),
+      job("caller / redline", "completed", "skipped"),
+      job("caller / finish-fixtures", "completed", "skipped"),
+      job("redline / caller", "completed", "skipped"),
+      ok("redline / platform-tags"),
+      ok("redline / fixtures"),
+      ok("redline / t19"),
+      ok("redline / redline"),
+      ok("redline / finish-fixtures"),
+      job("redline-fault", "completed", "skipped"),
+    ];
+    expect(redlineVerdict(modernReleaseJobs)).toEqual({ ok: true });
+  });
+  it("refuses skipped redline / caller when caller / caller is missing", () => {
+    const v = redlineVerdict([
+      ...allRelease(),
+      job("redline / caller", "completed", "skipped"),
+    ]);
+    expect(v.ok).toBe(false);
+    if (!v.ok) {
+      expect(v.why).toContain("redline / caller");
+      expect(v.why).toContain("caller / caller");
+    }
+  });
+  it("refuses skipped redline / caller when caller / caller is not green or is duplicated", () => {
+    for (const callerJobs of [
+      [job("caller / caller", "completed", "failure")],
+      [job("caller / caller", "completed", "skipped")],
+      [job("caller / caller", "completed", "cancelled")],
+      [job("caller / caller", "in_progress", null)],
+      [ok("caller / caller"), ok("caller / caller")],
+    ]) {
+      const v = redlineVerdict([
+        ...callerJobs,
+        ...allRelease(),
+        job("redline / caller", "completed", "skipped"),
+      ]);
+      expect(v.ok, JSON.stringify(callerJobs)).toBe(false);
+      if (!v.ok) {
+        expect(v.why).toContain("redline / caller");
+        expect(v.why).toContain("caller / caller");
+      }
+    }
+  });
+  it("refuses non-skipped, non-success redline / caller even when caller / caller succeeded", () => {
+    for (const bad of [
+      job("redline / caller", "completed", "failure"),
+      job("redline / caller", "completed", "cancelled"),
+      job("redline / caller", "in_progress", null),
+      job("redline / caller", "completed", null),
+    ]) {
+      expect(
+        redlineVerdict([ok("caller / caller"), ...allRelease(), bad]).ok,
+        JSON.stringify(bad),
+      ).toBe(false);
+    }
+  });
+  it("refuses any other skipped redline / * job even when caller / caller succeeded", () => {
+    for (const skipped of [
+      job("redline / fixtures", "completed", "skipped"),
+      job("redline / finish-fixtures", "completed", "skipped"),
+      job("redline / extra", "completed", "skipped"),
+    ]) {
+      expect(
+        redlineVerdict([ok("caller / caller"), ...allRelease(), skipped]).ok,
+        JSON.stringify(skipped),
+      ).toBe(false);
+    }
+  });
+  it("does not apply the release caller / caller exception to legacy redline-staging.yml verdicts", () => {
+    expect(
+      redlineVerdict(
+        [
+          ok("caller / caller"),
+          ...allLegacy(),
+          job("redline / caller", "completed", "skipped"),
+        ],
+        REQUIRED_LEGACY_REDLINE_JOBS,
+      ).ok,
+    ).toBe(false);
+  });
 });
 
 type Api = Record<string, unknown>;

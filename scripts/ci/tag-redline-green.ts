@@ -6,7 +6,10 @@
 //   1. a non-drill release.yml run (push or workflow_dispatch, display_title
 //      "release") whose head sha is the tag's commit and whose required called
 //      jobs (`redline / platform-tags`, `redline / t19`, `redline / redline`,
-//      plus any other `redline / *` job) all read as success through reading(); or
+//      plus any other `redline / *` job) all read as success through reading(),
+//      except `redline / caller` may read skipped iff `caller / caller` is
+//      present once and reads success (release.yml runs the OIDC check in the
+//      pre-build `caller` job and skips it in the post-staging `redline` job); or
 //   2. for pre-cutover tags staged before release.yml existed, a completed
 //      successful legacy redline-staging.yml workflow_dispatch run on main
 //      whose display_title is `redline-staging <tag>` and whose required jobs
@@ -45,7 +48,7 @@ export const REQUIRED_LEGACY_REDLINE_JOBS = [
 const isRedline = (n: unknown) =>
   typeof n === "string" && (n === "redline" || n.startsWith("redline / "));
 
-/** Pure: green only when every required redline job (and any other redline job) reads success. */
+/** Pure: green only when every required redline job (and any other redline job, except `redline / caller` skipped when `caller / caller` succeeded in a release run) reads success. */
 export function redlineVerdict(
   jobs: Job[],
   required: readonly string[] = REQUIRED_RELEASE_REDLINE_JOBS,
@@ -68,11 +71,30 @@ export function redlineVerdict(
   for (const j of jobs) {
     if (isRedline(j.name) && !required.includes(j.name as string)) {
       const r = reading(j.status, j.conclusion);
-      if (r !== "success")
+      if (r === "success") continue;
+      if (
+        required === REQUIRED_RELEASE_REDLINE_JOBS &&
+        j.name === "redline / caller" &&
+        r === "skipped"
+      ) {
+        const callers = jobs.filter((c) => c.name === "caller / caller");
+        if (callers.length !== 1)
+          return {
+            ok: false,
+            why: `redline / caller reads skipped and caller / caller is ${callers.length === 0 ? "missing" : "more than one"}`,
+          };
+        const caller = callers[0] as Job;
+        const cr = reading(caller.status, caller.conclusion);
+        if (cr === "success") continue;
         return {
           ok: false,
-          why: `${String(j.name)} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`,
+          why: `redline / caller reads skipped and caller / caller reads ${cr} (status ${String(caller.status)}, conclusion ${String(caller.conclusion)})`,
         };
+      }
+      return {
+        ok: false,
+        why: `${String(j.name)} reads ${r} (status ${String(j.status)}, conclusion ${String(j.conclusion)})`,
+      };
     }
   }
   return { ok: true };
