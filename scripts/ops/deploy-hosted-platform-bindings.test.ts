@@ -230,7 +230,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
               b.name !== "BROKER_REGISTRY" &&
               b.name !== "SHARING_EVIDENCE" &&
               b.name !== "POSTHOG_HOST" &&
-              b.name !== "CUSTOM_DOMAINS_DEPLOY",
+              b.name !== "CUSTOM_DOMAINS_DEPLOY" &&
+              b.name !== "FLEET_CANARY",
           )
           // v0.154.0 predates Antigravity redirect URIs (cloud #678).
           .map((b: { name: string; text?: string }) =>
