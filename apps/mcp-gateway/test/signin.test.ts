@@ -867,6 +867,7 @@ describe("the picker", () => {
       expect(html).toContain(t);
     expect(html).toContain("<details");
     expect(html).not.toContain("<details open");
+    expect(html).toContain('<div class="ws-row is-default">');
     expect(html).toContain(`acme.${APP}`);
     expect(html).toContain(
       "Only approve if you just started this from Claude.",
@@ -889,6 +890,10 @@ describe("the picker", () => {
     expect(html).toContain(
       `name="default" value="hosted:${INSTALLS.acme}" checked`,
     );
+    // Multi-workspace rows never hard-code `is-default` (`.ws-row:has(.def-radio:checked)`
+    // drives the active default highlight in both JS and no-JS modes; #1110).
+    expect(html).not.toContain('class="ws-row checked is-default"');
+    expect(html.match(/<div class="ws-row checked" data-ws>/g)).toHaveLength(3);
     expect(html).toContain("Approve (3 workspaces)");
     expect(html).toContain(`<script>${PICKER_SCRIPT}</script>`);
     expect(verify.headers.get("content-security-policy")).toContain(
