@@ -340,7 +340,7 @@ describe("hosted-constants.sh", () => {
         ...PROD_PRICE_LINES(),
         `STRIPE_PORTAL_CONFIG=${String(read("prod").stripe_portal_config)}`,
         "PROD_SIGNUP_DEPLOY=on",
-        "PROD_MCP_GATEWAY_DEPLOY=off",
+        "PROD_MCP_GATEWAY_DEPLOY=on",
         "ALERT_TO=me@test.invalid",
         "",
       ].join("\n"),
@@ -496,12 +496,12 @@ describe("hosted-constants.sh", () => {
     );
   });
 
-  it("prod commits mcp_gateway_deploy off; it loads as PROD_MCP_GATEWAY_DEPLOY, exactly on or off, prod only (#867)", () => {
-    expect(read("prod").mcp_gateway_deploy).toBe("off");
-    const off = load(PROD());
+  it("prod commits mcp_gateway_deploy on; it loads as PROD_MCP_GATEWAY_DEPLOY, exactly on or off, prod only (#867, #868)", () => {
+    expect(read("prod").mcp_gateway_deploy).toBe("on");
+    const off = load({ ...PROD(), mcp_gateway_deploy: "off" });
     expect(off.code, off.err).toBe(0);
     expect(off.ghEnv).toContain("PROD_MCP_GATEWAY_DEPLOY=off\n");
-    const on = load({ ...PROD(), mcp_gateway_deploy: "on" });
+    const on = load(PROD());
     expect(on.code, on.err).toBe(0);
     expect(on.ghEnv).toContain("PROD_MCP_GATEWAY_DEPLOY=on\n");
     for (const v of [

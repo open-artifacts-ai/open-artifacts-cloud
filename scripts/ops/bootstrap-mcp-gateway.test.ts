@@ -35,7 +35,8 @@ case "$m $path" in
     if [ -f "$STATE/fail-create" ]; then
       echo '{"success":false,"errors":[{"code":1,"message":"boom"}]}'
     else
-      echo "{\\"success\\":true,\\"result\\":{\\"uuid\\":\\"$GW_DB\\",\\"name\\":\\"oa-s-mcp-gateway\\"}}"
+      name="$(jq -r '.name' <<< "$body")"
+      echo "{\\"success\\":true,\\"result\\":{\\"uuid\\":\\"$GW_DB\\",\\"name\\":\\"$name\\"}}"
     fi ;;
   *) echo "UNEXPECTED $m $path" >> "$STUB_LOG"; echo '{"success":false}' ;;
 esac`;
@@ -178,13 +179,84 @@ describe("bootstrap-mcp-gateway.sh", () => {
     expect(r.out).toContain("D1 database oa-s-mcp-gateway already exists");
   });
 
-  it("refuses prod, wrong DEPLOY_ENVIRONMENT, duplicate D1 databases, and tag mismatch", () => {
-    expect(setupTree({ d1List: [] }).run(["prod"]).code).toBe(2);
+  it("prod: creates oa-p-mcp-gateway D1 when absent, deploys mcp-gateway, applies prod zones, and verifies the tag", () => {
+    const r = setupTree({
+      d1List: [{ uuid: PDB, name: "oa-p-platform" }],
+    }).run(["prod"], {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      PROD_MCP_GATEWAY_DEPLOY: "on",
+      EMAIL_ZONE: "open-artifacts.app",
+      WELCOME_FROM: "welcome@mail.open-artifacts.app",
+    });
+    expect(r.code, r.err).toBe(0);
+    expect(r.writes).toEqual([
+      `WRITE POST /accounts/${ACCT}/d1/database {"name":"oa-p-mcp-gateway"}`,
+    ]);
+    expect(r.log).toContain(
+      "token-identity prod " +
+        r.log
+          .find((l) => l.startsWith("token-identity "))
+          ?.slice("token-identity prod ".length),
+    );
+    expect(r.log).toContain("pnpm --filter @oa/provision build");
+    expect(r.log).toContain(
+      "resource-ids prod TARGETS=platform-db,mcp-gateway",
+    );
+    expect(
+      r.log.some((l) =>
+        l.includes(
+          `deploy-hosted-platform prod mcp-gateway SHARED=1 GW_DB=${GW_DB} PDB=${PDB}`,
+        ),
+      ),
+    ).toBe(true);
+    expect(r.log).toContain("hosted-zones prod apply");
+    expect(r.log).toContain("worker-tag prod mcp-gateway");
+    expect(r.out).toContain(`prod mcp-gateway bootstrapped on ${TAG}`);
+  });
+
+  it("prod: is idempotent when oa-p-mcp-gateway D1 already exists (creates nothing)", () => {
+    const r = setupTree({
+      d1List: [
+        { uuid: PDB, name: "oa-p-platform" },
+        { uuid: GW_DB, name: "oa-p-mcp-gateway" },
+      ],
+    }).run(["prod"], {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      PROD_MCP_GATEWAY_DEPLOY: "on",
+      EMAIL_ZONE: "open-artifacts.app",
+      WELCOME_FROM: "welcome@mail.open-artifacts.app",
+    });
+    expect(r.code, r.err).toBe(0);
+    expect(r.writes).toEqual([]);
+    expect(r.out).toContain("D1 database oa-p-mcp-gateway already exists");
+  });
+
+  it("refuses bad env arg, wrong DEPLOY_ENVIRONMENT, prod with PROD_MCP_GATEWAY_DEPLOY != on, duplicate D1 databases, and tag mismatch", () => {
+    expect(setupTree({ d1List: [] }).run(["dev"]).code).toBe(2);
+    expect(setupTree({ d1List: [] }).run([]).code).toBe(2);
     expect(
       setupTree({ d1List: [] }).run(["staging"], {
         DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
       }).code,
     ).toBe(2);
+    const prodWrongEnv = setupTree({ d1List: [] }).run(["prod"], {
+      DEPLOY_ENVIRONMENT: "hosted-staging-deploy",
+      PROD_MCP_GATEWAY_DEPLOY: "on",
+    });
+    expect(prodWrongEnv.code).toBe(2);
+    expect(prodWrongEnv.writes).toEqual([]);
+
+    for (const val of ["off", "", "ON", "true"]) {
+      const prodOff = setupTree({ d1List: [] }).run(["prod"], {
+        DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+        PROD_MCP_GATEWAY_DEPLOY: val,
+      });
+      expect(prodOff.code, val).toBe(1);
+      expect(prodOff.err).toContain("mcp_gateway_deploy is off");
+      expect(prodOff.writes).toEqual([]);
+      expect(prodOff.log).toEqual([]);
+    }
+
     const dup = setupTree({
       d1List: [
         { uuid: GW_DB, name: "oa-s-mcp-gateway" },
@@ -200,6 +272,20 @@ describe("bootstrap-mcp-gateway.sh", () => {
       liveTag: "v0.1.0",
     }).run();
     expect(mismatch.code).toBe(1);
-    expect(mismatch.err).toContain(`runs 'v0.1.0', want ${TAG}`);
+    expect(mismatch.err).toContain(
+      `oa-s-mcp-gateway runs 'v0.1.0', want ${TAG}`,
+    );
+
+    const prodMismatch = setupTree({
+      d1List: [{ uuid: GW_DB, name: "oa-p-mcp-gateway" }],
+      liveTag: "v0.1.0",
+    }).run(["prod"], {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      PROD_MCP_GATEWAY_DEPLOY: "on",
+    });
+    expect(prodMismatch.code).toBe(1);
+    expect(prodMismatch.err).toContain(
+      `oa-p-mcp-gateway runs 'v0.1.0', want ${TAG}`,
+    );
   });
 });
