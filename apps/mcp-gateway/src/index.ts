@@ -29,6 +29,12 @@ import {
 } from "./oauth.js";
 import { GOOGLE_CALLBACK_PATH, googleCallback } from "./signin.js";
 import type { Deps, GateExports } from "./upstream.js";
+import {
+  GOOGLE_CONNECTED_APPS_PATH,
+  googleConnectedApps,
+  OPENAI_APPS_CHALLENGE_PATH,
+  openaiAppsChallenge,
+} from "./well-known.js";
 
 export type { Env } from "./env.js";
 // A hosted install's only path to the brokers and to billing: this Worker hands
@@ -47,12 +53,20 @@ export async function handle(
   const { pathname } = new URL(req.url);
   const only = (method: string, fn: () => Promise<Response> | Response) =>
     req.method === method ? fn() : methodNotAllowed(method);
+  const getOrHead = (fn: () => Promise<Response> | Response) =>
+    req.method === "GET" || req.method === "HEAD"
+      ? fn()
+      : methodNotAllowed("GET, HEAD");
   switch (pathname) {
     case PRM_PATH:
     case `${PRM_PATH}${MCP_PATH}`:
       return only("GET", () => protectedResourceMetadata(env));
     case ASM_PATH:
       return only("GET", () => authorizationServerMetadata(env));
+    case OPENAI_APPS_CHALLENGE_PATH:
+      return getOrHead(() => openaiAppsChallenge(req, env));
+    case GOOGLE_CONNECTED_APPS_PATH:
+      return getOrHead(() => googleConnectedApps(req, env));
     case "/oauth/register":
       return only("POST", () => register(req, env));
     case "/oauth/token":

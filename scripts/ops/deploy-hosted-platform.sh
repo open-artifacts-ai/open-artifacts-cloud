@@ -1907,7 +1907,10 @@ case "$target" in
     names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
     vars_are "$S" mcp-gateway
     observability_is "$S" mcp-gateway
-    names="$(secret_names "$W" | sort | tr '\n' ' ')"
+    raw="$(secret_names "$W")"
+    # Optional directory verification secrets (set out-of-band when verifying
+    # OpenAI / Google connector domains) are permitted without being required.
+    names="$(grep -vxe GOOGLE_CONNECTED_APPS_CHALLENGE -e OPENAI_APPS_CHALLENGE -e '' <<< "$raw" | LC_ALL=C sort | tr '\n' ' ' || true)"
     want_names="GATEWAY_BROKER_KEY GATEWAY_TOKEN_KEY "
     if [ -n "$GATEWAY_REGISTRY_STAGED" ]; then
       names="${names/GATEWAY_BROKER_KEY /}"

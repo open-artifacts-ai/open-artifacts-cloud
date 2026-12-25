@@ -1930,5 +1930,69 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
         );
       }
     });
+
+    it("permits optional directory verification secrets and rejects unknown secrets", () => {
+      const ok = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_TOKEN_KEY",
+            "GATEWAY_BROKER_KEY",
+            "OPENAI_APPS_CHALLENGE",
+            "GOOGLE_CONNECTED_APPS_CHALLENGE",
+          ],
+        },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+      expect(ok.code, ok.err).toBe(0);
+
+      const bad = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_TOKEN_KEY",
+            "GATEWAY_BROKER_KEY",
+            "UNEXPECTED_SECRET",
+          ],
+        },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain("UNEXPECTED_SECRET");
+
+      const spliced = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_BROKER_KEY",
+            "GATEWAY_OPENAI_APPS_CHALLENGE",
+            "TOKEN_KEY",
+          ],
+        },
+        node: "billing",
+      }).run("mcp-gateway", { SHARED_RUNTIME_STAGE: "1" }, "staging");
+      expect(spliced.code).toBe(1);
+      expect(spliced.err).toContain("GATEWAY_OPENAI_APPS_CHALLENGE");
+
+      const missingRequired = setup({
+        exists: [...DEPS("s"), "oa-s-mcp-gateway"],
+        secrets: {
+          "oa-s-mcp-gateway": [
+            "GATEWAY_BROKER_KEY",
+            "OPENAI_APPS_CHALLENGE",
+            "GOOGLE_CONNECTED_APPS_CHALLENGE",
+          ],
+        },
+        node: "billing",
+      }).run(
+        "mcp-gateway",
+        { SHARED_RUNTIME_STAGE: "1", VERIFY_ONLY: "1" },
+        "staging",
+      );
+      expect(missingRequired.code).toBe(1);
+      expect(missingRequired.err).toContain(
+        "want 'GATEWAY_BROKER_KEY GATEWAY_TOKEN_KEY'",
+      );
+    });
   });
 });
