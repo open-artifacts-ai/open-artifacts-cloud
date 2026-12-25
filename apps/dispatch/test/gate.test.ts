@@ -120,16 +120,19 @@ describe("BrokerGate: allowed calls", () => {
   });
 
   it("the allowlist is exactly the server's POST routes", () => {
-    const authPrePin = ["/google/redeem"];
-    // Public #5482 adds the four authenticated GitHub/Slack connector redeem & refresh routes.
-    const authWithConnectors = [
+    // Public #5852 adds both signed status calls together. During the pin
+    // transition require one of the two complete lists, including order.
+    const withStatus = [
       "/google/redeem",
       "/connectors/github/redeem",
       "/connectors/github/refresh",
+      "/connectors/github/status",
       "/connectors/slack/redeem",
       "/connectors/slack/refresh",
+      "/connectors/slack/status",
     ];
-    expect([authPrePin, authWithConnectors]).toContainEqual(GATE_ROUTES.auth);
+    const beforeStatus = withStatus.filter((path) => !path.endsWith("/status"));
+    expect([beforeStatus, withStatus]).toContainEqual(GATE_ROUTES.auth);
     expect(GATE_ROUTES.directory).toEqual([
       "/google/directory/token",
       "/google/directory/revoke",
@@ -168,6 +171,11 @@ describe("BrokerGate: refusals (nothing reaches a broker)", () => {
       [post(`${AUTH}/connectors/slack/callback`, { install: A }), auth],
       [post(`${DIR}/connectors/github/redeem`, { install: A }), dir],
       [post(`${DIR}/connectors/slack/refresh`, { install: A }), dir],
+      [post(`${DIR}/connectors/github/status`, { install: A }), dir],
+      [post(`${DIR}/connectors/slack/status`, { install: A }), dir],
+      [post(`${AUTH}/connectors/unknown/status`, { install: A }), auth],
+      [post(`${AUTH}/connectors/github/status?x=1`, { install: A }), auth],
+      [new Request(`${AUTH}/connectors/slack/status`), auth],
       [post(`${AUTH}/google/redeem?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/google/redeem`), auth],
       [

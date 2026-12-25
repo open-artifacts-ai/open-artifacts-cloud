@@ -92,13 +92,15 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   ["share.panel_v2", { defaultEnabled: false, tier: "internal" }],
 ]);
 
-// #1048: Reviewed removal of @Assistant background watches (public #5620 / #5622, v0.614.2).
+// #1048: @Assistant background watches (public #5620 / #5622).
+// #1116: the superseded stale-tab banner (public #5834), flag removal only.
 // Exact flag and route matches only; never allows removing other default-off flags or routes.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
   { defaultEnabled: false; tier: "internal" }
 > = new Map([
   ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
+  ["app.stale_tab_reload", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {

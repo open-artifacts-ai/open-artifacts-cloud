@@ -1083,6 +1083,36 @@ describe("semantic compatibility", () => {
     expect(report(defaultOffBase, defaultOffNext).ok).toBe(false);
   });
 
+  it("allows only the exact stale-tab flag removal without relaxing route or tool gates (#1116)", () => {
+    const key = "app.stale_tab_reload";
+    const flag = { defaultEnabled: false, tier: "internal" } as const;
+    const keep = { "dashboard.auto_reload": flag };
+    const base = contract({ runtimeFlags: { ...keep, [key]: flag } });
+    const next = contract({ runtimeFlags: keep });
+    expect(report(base, next).ok).toBe(true);
+    expect(report(base, contract({ runtimeFlags: {} })).ok).toBe(false);
+    for (const other of [{ ...flag, defaultEnabled: true }, disabled]) {
+      const wrong = contract({ runtimeFlags: { ...keep, [key]: other } });
+      expect(report(wrong, next).ok).toBe(false);
+    }
+    const rule = { auth: "artifact", action: "edit" } as const;
+    const gated = { ...rule, runtimeFlags: [key] };
+    const route = "POST /api/v1/artifacts/:id";
+    const before = contract({
+      ...base,
+      routes: { [route]: gated },
+      tools: { update_artifact: gated },
+    });
+    const after = contract({
+      ...next,
+      routes: { [route]: rule },
+      tools: { update_artifact: rule },
+    });
+    const result = report(before, after);
+    expect(result.text).toContain(`review change routes ${route}`);
+    expect(result.text).toContain("review change tools update_artifact");
+  });
+
   it("limits #1102 Dec 21 retired runtime flags (Batch 1 #5740 and Batch 2 #5755) and route/tool stripping to exact entries", () => {
     const retiredFlags = [
       ["artifacts.attachments", { defaultEnabled: false, tier: "internal" }],
