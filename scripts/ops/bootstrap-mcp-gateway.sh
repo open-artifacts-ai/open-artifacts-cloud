@@ -16,9 +16,12 @@
 #      mcp-gateway (applies D1 migrations, generates GATEWAY_TOKEN_KEY and
 #      GATEWAY_BROKER_KEY + install:i0000gateway if absent, verifies bindings,
 #      vars, observability=false, and exact secrets).
-#   6. Apply routes via hosted-zones.sh <env> apply so
-#      mcp.<app_zone>/* routes to oa-<p>-mcp-gateway.
-#   7. Verify oa-<p>-mcp-gateway reports DEPLOY_TAG via worker-tag.sh.
+#   6. Verify oa-<p>-mcp-gateway reports 100% serving DEPLOY_TAG via
+#      worker-tag.sh before exposing any route.
+#   7. Apply ONLY the mcp.<app_zone>/* -> oa-<p>-mcp-gateway route via
+#      hosted-zones.sh <env> apply-mcp-gateway (fails closed on 10007 or
+#      missing/wrong route on positive readback, and leaves unrelated zone
+#      settings, DNS, content zone, and routes untouched).
 #
 # Usage: scripts/ops/bootstrap-mcp-gateway.sh staging|prod
 set -euo pipefail
@@ -100,8 +103,9 @@ done < "$ENV_FILE"
 export SHARED_RUNTIME_STAGE=1
 export MAIN_GATEWAY_MIGRATION_LOCK="$ROOT/apps/mcp-gateway/migration-lock.json"
 bash "$ROOT/scripts/ops/deploy-hosted-platform.sh" "$ENV" mcp-gateway
-bash "$ROOT/scripts/ops/hosted-zones.sh" "$ENV" apply
 
-live="$(bash "$ROOT/scripts/ci/worker-tag.sh" "$ENV" mcp-gateway)"
+live="$(bash "$ROOT/scripts/ci/worker-tag.sh" "$ENV" mcp-gateway)" || exit 1
 [ "$live" = "$DEPLOY_TAG" ] || { echo "oa-$P-mcp-gateway runs '$live', want $DEPLOY_TAG" >&2; exit 1; }
+
+bash "$ROOT/scripts/ops/hosted-zones.sh" "$ENV" apply-mcp-gateway
 echo "$ENV mcp-gateway bootstrapped on $DEPLOY_TAG"
