@@ -936,10 +936,14 @@ export class FakeCf {
     m = r.match(/^\/workflows\/([^/]+)\/instances$/);
     if (m && req.method === "POST") {
       const workflow = decodeURIComponent(m[1] as string);
-      const b = json() as { id?: unknown; params?: unknown };
+      const b = json() as Record<string, unknown> | null;
       if (
-        typeof b.id !== "string" ||
-        b.id === "" ||
+        !b ||
+        typeof b !== "object" ||
+        Array.isArray(b) ||
+        "id" in b ||
+        typeof b.instance_id !== "string" ||
+        b.instance_id === "" ||
         !b.params ||
         typeof b.params !== "object" ||
         Array.isArray(b.params)
@@ -948,14 +952,14 @@ export class FakeCf {
       }
       if (
         this.workflowInstances.some(
-          (x) => x.workflow === workflow && x.id === b.id,
+          (x) => x.workflow === workflow && x.id === b.instance_id,
         )
       ) {
-        return fail(409, "workflow instance already exists", 10200);
+        return fail(409, "workflow instance already exists", 10405);
       }
       const entry = {
         workflow,
-        id: b.id,
+        id: b.instance_id,
         params: b.params as Record<string, unknown>,
       };
       this.workflowInstances.push(entry);
@@ -963,7 +967,7 @@ export class FakeCf {
         id: entry.id,
         params: entry.params,
       });
-      return env({ id: entry.id, status: "queued" }, 201);
+      return env({ id: entry.id, status: "queued" }, 200);
     }
     return fail(404, `fake: no route ${req.method} ${r}`);
   }

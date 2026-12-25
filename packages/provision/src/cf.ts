@@ -1046,11 +1046,26 @@ export function cfClient(o: {
       const res = await call(
         "POST",
         `${acct}/workflows/${seg(workflowName)}/instances`,
-        { json: body, once: true },
-        [409],
+        { json: { instance_id: body.id, params: body.params }, once: true },
+        [400, 409],
       );
       if (res.status === 409) {
         return { id: body.id, alreadyExists: true };
+      }
+      if (res.status === 400) {
+        const errs = (res.body as { errors?: unknown } | null)?.errors;
+        const alreadyExists =
+          Array.isArray(errs) &&
+          errs.some(
+            (e) =>
+              e !== null &&
+              typeof e === "object" &&
+              (e as { code?: unknown }).code === 10405,
+          );
+        if (alreadyExists) {
+          return { id: body.id, alreadyExists: true };
+        }
+        throw new WorkflowStartError();
       }
       if (res.status < 200 || res.status >= 300) {
         throw new WorkflowStartError();
