@@ -8,6 +8,15 @@ import { limit } from "../limits.js";
 import { loadStatus } from "../model.js";
 import type { Principal } from "../principal.js";
 import { accept, guard, replay } from "../services/jobs.js";
+import {
+  configuredCanaryId,
+  guardCanaryNotSharedOrMigrating,
+  guardNoOtherDedicatedOrInFlight,
+  hasOtherDedicatedOrInFlight,
+  isCanarySharedOrMigrating,
+  migrateCanaryToSharedError,
+  migrateToDedicatedCanaryError,
+} from "./canary-guard.js";
 import type { Surface } from "./invoke.js";
 
 export const MIGRATE_TOPOLOGY_PATH_RE =
@@ -82,56 +91,25 @@ export async function migrateTopology(
     )
       throw new ApiError("invalid_state");
     // #1118: Prevent topology migrations from creating a mixed fleet with a
-    // shared canary. Migrating the canary itself to dedicated is allowed (it
-    // prepares a dedicated canary); migrating the canary to shared requires all
-    // other dedicated non-test installs to be migrated or deleted first.
-    const rawCanary = env.FLEET_CANARY?.trim() ?? "";
-    const canaryId = INSTALL_ID_RE.test(rawCanary) ? rawCanary : null;
-    const sharedCanaryActive = async () =>
-      canaryId !== null &&
-      (await env.PLATFORM_DB.prepare(
-        "SELECT 1 AS x FROM installs WHERE id = ?1 AND state <> 'deleted' AND topology = 'shared'",
-      )
-        .bind(canaryId)
-        .first()) !== null;
-    const otherDedicatedNonTest = async () =>
-      (await env.PLATFORM_DB.prepare(
-        "SELECT 1 AS x FROM installs WHERE id <> ?1 AND topology IS NOT 'shared' AND state <> 'deleted' AND COALESCE(test_hooks, 0) = 0 LIMIT 1",
-      )
-        .bind(installId)
-        .first()) !== null;
-    const sharedCanaryMismatchError = () =>
-      new ApiError(
-        "invalid_state",
-        `Cannot migrate install to dedicated while fleet canary ${canaryId} is shared; fleet upgrades would stop (canary_topology_mismatch). Migrate ${canaryId} to dedicated or explicitly configure a dedicated canary first.`,
-        {
-          reason: "canary_topology_mismatch",
-          canaryId,
-          canaryTopology: "shared",
-          recovery:
-            "Keep the install shared, or migrate/configure an explicitly designated dedicated FLEET_CANARY first (never auto-select a customer install).",
-        },
-      );
-    const canaryToSharedMismatchError = () =>
-      new ApiError(
-        "invalid_state",
-        `Cannot migrate fleet canary ${canaryId} to shared while other dedicated non-test installs remain; fleet upgrades would stop (canary_topology_mismatch). Migrate or delete the other dedicated non-test installs first, or explicitly configure another dedicated canary.`,
-        {
-          reason: "canary_topology_mismatch",
-          canaryId,
-          canaryTopology: "dedicated",
-          recovery:
-            "Migrate or delete all other dedicated non-test installs before moving FLEET_CANARY to shared, or explicitly configure another dedicated canary first.",
-        },
-      );
+    // shared canary (covering committed rows and in-flight jobs/signups).
+    // Migrating the canary itself to dedicated is allowed; migrating the canary
+    // to shared requires no other dedicated non-test installs, signups, or
+    // migrations to dedicated.
+    const canaryId = configuredCanaryId(env);
     const checkDedicatedWithSharedCanary =
       target === "dedicated" && canaryId !== null && installId !== canaryId;
     const checkCanaryToSharedWithDedicated =
       target === "shared" && canaryId !== null && installId === canaryId;
-    if (checkDedicatedWithSharedCanary && (await sharedCanaryActive()))
-      throw sharedCanaryMismatchError();
-    if (checkCanaryToSharedWithDedicated && (await otherDedicatedNonTest()))
-      throw canaryToSharedMismatchError();
+    if (
+      checkDedicatedWithSharedCanary &&
+      (await isCanarySharedOrMigrating(env, canaryId))
+    )
+      throw migrateToDedicatedCanaryError(canaryId);
+    if (
+      checkCanaryToSharedWithDedicated &&
+      (await hasOtherDedicatedOrInFlight(env, canaryId))
+    )
+      throw migrateCanaryToSharedError(canaryId);
     return await accept(w, {
       before: [
         guard(
@@ -144,22 +122,10 @@ export async function migrateTopology(
           target,
         ),
         ...(checkDedicatedWithSharedCanary
-          ? [
-              guard(
-                env,
-                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM installs WHERE id=? AND state<>'deleted' AND topology='shared')",
-                canaryId,
-              ),
-            ]
+          ? [guardCanaryNotSharedOrMigrating(env, canaryId)]
           : []),
         ...(checkCanaryToSharedWithDedicated
-          ? [
-              guard(
-                env,
-                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM installs WHERE id<>? AND topology IS NOT 'shared' AND state<>'deleted' AND COALESCE(test_hooks, 0)=0)",
-                installId,
-              ),
-            ]
+          ? [guardNoOtherDedicatedOrInFlight(env, canaryId)]
           : []),
       ],
       job: {
@@ -172,10 +138,16 @@ export async function migrateTopology(
         },
       },
       async onConflict() {
-        if (checkDedicatedWithSharedCanary && (await sharedCanaryActive()))
-          throw sharedCanaryMismatchError();
-        if (checkCanaryToSharedWithDedicated && (await otherDedicatedNonTest()))
-          throw canaryToSharedMismatchError();
+        if (
+          checkDedicatedWithSharedCanary &&
+          (await isCanarySharedOrMigrating(env, canaryId))
+        )
+          throw migrateToDedicatedCanaryError(canaryId);
+        if (
+          checkCanaryToSharedWithDedicated &&
+          (await hasOtherDedicatedOrInFlight(env, canaryId))
+        )
+          throw migrateCanaryToSharedError(canaryId);
         throw new ApiError("invalid_state");
       },
     });

@@ -1948,6 +1948,7 @@ describe("deploy-env.sh", () => {
       expect(r.code, r.err).toBe(0);
       expect(r.out).toContain("platform verified");
       expect(r.out).toContain(`fleet_done:${TAG.slice(1)}`);
+      expect(r.out).not.toContain("\u2014");
       clean(r);
     });
   });

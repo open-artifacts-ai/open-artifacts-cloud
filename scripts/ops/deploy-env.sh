@@ -1015,7 +1015,7 @@ main() {
     deploy_in_order
     DONE=1
     bash "$(path scripts/ci/deploy-token-expiry.sh)" "$ENV_NAME"
-    local summary="$ENV_NAME $DEPLOY_TAG: platform verified (every Worker runs the tag; fleet wake queued — fleet coverage is tracked separately via fleet_done:${DEPLOY_TAG#v})"
+    local summary="$ENV_NAME $DEPLOY_TAG: platform verified (every Worker runs the tag; fleet wake queued; fleet coverage is tracked separately via fleet_done:${DEPLOY_TAG#v})"
     echo "$summary"
     [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"
     return
@@ -1043,7 +1043,7 @@ main() {
   promote
   DONE=1
   bash "$(path scripts/ci/deploy-token-expiry.sh)" "$ENV_NAME"
-  local summary="$ENV_NAME $DEPLOY_TAG: platform verified (every Worker runs the tag; fleet wake queued — fleet coverage is tracked separately via fleet_done:${DEPLOY_TAG#v})"
+  local summary="$ENV_NAME $DEPLOY_TAG: platform verified (every Worker runs the tag; fleet wake queued; fleet coverage is tracked separately via fleet_done:${DEPLOY_TAG#v})"
   echo "$summary"
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"
 }

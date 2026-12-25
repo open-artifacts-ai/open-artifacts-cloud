@@ -942,6 +942,34 @@ describe("the rollout", () => {
     ).toBe(false);
   });
 
+  it("#1118: an ineligible shared canary (test_hooks=1 or deleting) in a mixed fleet reports canary_unavailable, not canary_topology_mismatch", async () => {
+    await on("0.92.0");
+    for (const kind of ["test_hooks", "deleting"] as const) {
+      const badCanary = await shared(
+        kind === "test_hooks" ? { test_hooks: 1 } : {},
+      );
+      if (kind === "deleting")
+        await db
+          .prepare("UPDATE installs SET state = 'deleting' WHERE id = ?")
+          .bind(badCanary)
+          .run();
+      const f = fakes({
+        canary: badCanary,
+        answers: new Map([[badCanary, TARGET]]),
+      });
+      const env = {
+        ...f.env,
+        SHARED_TASKS: { version: async () => TARGET },
+      };
+      const run = await fleetPass(env, NOW, f.opts);
+      expect(run.reason).toBe("canary_unavailable");
+      const cond = await fleetConditions(env, NOW);
+      expect(cond.fleet_halted.rows.map((r) => r.code)).not.toContain(
+        "canary_topology_mismatch",
+      );
+    }
+  });
+
   it("a red-line, suspended, paused or missing canary stops the rollout", async () => {
     for (const canary of [
       await on("0.92.0", { test_hooks: 1 }),

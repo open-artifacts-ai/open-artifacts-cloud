@@ -54,6 +54,12 @@ import {
   type Write,
   writeOf,
 } from "../services/jobs.js";
+import {
+  configuredCanaryId,
+  dedicatedAdmissionCanaryError,
+  guardCanaryNotSharedOrMigrating,
+  isCanarySharedOrMigrating,
+} from "./canary-guard.js";
 import { DOMAIN_CODES_TOOL, type DomainCodesBody } from "./domain-codes.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
@@ -136,6 +142,8 @@ type Plan = {
   kind: JobKind;
   args: Record<string, unknown>;
   signupId?: string | null;
+  /** Atomic D1 guards run in the job's batch before the job row (R12). */
+  before?: D1PreparedStatement[];
   /** Rows written in the job's batch after the job row (R12). */
   after?: (jobId: string) => D1PreparedStatement[];
   /** How a constraint error maps besides job_in_progress (R12). */
@@ -270,12 +278,31 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const db = env.PLATFORM_DB;
     const sub = row.source === "self-serve" ? row.owner_sub : null;
     const except = { installId: row.install_id, signupId: sid };
+    // #1118: Retrying a failed dedicated non-test signup must enforce the same
+    // shared-canary topology guard (including in-flight migrate_to_shared) as
+    // initial admission so it cannot introduce a dedicated install under a
+    // shared canary.
+    const canaryId = configuredCanaryId(env);
+    const checkCanaryGuard =
+      row.topology !== "shared" &&
+      row.test_hooks === 0 &&
+      canaryId !== null &&
+      row.install_id !== canaryId;
+    const canaryError = () =>
+      a.principal.kind === "user"
+        ? new ApiError("unavailable")
+        : dedicatedAdmissionCanaryError(canaryId as string, "retry");
+    if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
+      throw canaryError();
     // A failed signup freed its slug and account (3.6 settleFailed); the
     // retry holds them again or is refused like a create.
-    const conflict = async () =>
-      sub && (await claimedByOther(env, sub, sid))
+    const conflict = async () => {
+      if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
+        return canaryError();
+      return sub && (await claimedByOther(env, sub, sid))
         ? new ApiError("signup_limit")
         : new ApiError("slug_taken");
+    };
     // The create's rule (slugState, owner included): a purged install's
     // address is the same account's at once and others' after 30 days.
     const held = await slugState(env, row.slug, sub, except);
@@ -287,6 +314,9 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
       kind: "retry",
       args: {},
       signupId: sid,
+      before: checkCanaryGuard
+        ? [guardCanaryNotSharedOrMigrating(env, canaryId)]
+        : [],
       conflict,
       // signups.job_id is the current create or retry job (8.2); a live
       // status puts the slug back under signups_live_slug.
@@ -529,6 +559,7 @@ export async function lifecycleWrite(
     before: [
       ...(maintenance && "check" in maintenance ? [maintenance.check] : []),
       ...(isolated ? [isolated.check] : []),
+      ...(p.before ?? []),
       ...(a.env.OA_ENV === "staging"
         ? [
             guard(

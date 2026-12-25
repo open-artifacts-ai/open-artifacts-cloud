@@ -996,7 +996,7 @@ describe("platform-db.ts", () => {
       });
     });
 
-    it("passes on an empty database or disabled canary, and refuses deleted or test-hook canaries", async () => {
+    it("passes on an empty database or disabled canary, and refuses deleted, deleting, creating, or test-hook canaries", async () => {
       const empty = new DatabaseSync(":memory:");
       const emptyDb = {
         all: async (sql: string, params?: SQLInputValue[]) =>
@@ -1020,9 +1020,22 @@ describe("platform-db.ts", () => {
           "INSERT INTO installs (id, state, topology, test_hooks) VALUES (?1, ?2, ?3, ?4)",
         )
         .run(CANARY, "deleted", "shared", 0);
-      await expect(
-        preflightCanary({ db: f.db, canaryId: CANARY }),
-      ).rejects.toThrow(/canary_unavailable.*deleted/);
+      for (const badState of ["deleted", "deleting", "creating"]) {
+        f.sqlite
+          .prepare("UPDATE installs SET state = ?1 WHERE id = ?2")
+          .run(badState, CANARY);
+        await expect(
+          preflightCanary({ db: f.db, canaryId: CANARY }),
+        ).rejects.toThrow(new RegExp(`canary_unavailable.*'${badState}'`));
+      }
+
+      // An actively upgrading canary remains eligible during preflight.
+      f.sqlite
+        .prepare("UPDATE installs SET state = 'upgrading' WHERE id = ?1")
+        .run(CANARY);
+      expect(
+        await preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).toMatchObject({ status: "ok (shared)" });
 
       f.sqlite
         .prepare(

@@ -696,9 +696,9 @@ export async function preflightCanary({
   const state = String(canaryRow.state ?? "");
   const topology = String(canaryRow.topology ?? "");
   const testHooks = Number(canaryRow.test_hooks ?? 0);
-  if (state === "deleted")
+  if (state !== "active" && state !== "upgrading")
     throw new Refused(
-      `canary_unavailable: configured FLEET_CANARY ${canaryId} is deleted. Recovery: explicitly configure an eligible active non-test canary in FLEET_CANARY (never auto-select a customer install).`,
+      `canary_unavailable: configured FLEET_CANARY ${canaryId} is in state '${state}' (must be 'active' or 'upgrading'). Recovery: explicitly configure an eligible active non-test canary in FLEET_CANARY (never auto-select a customer install).`,
     );
   if (testHooks !== 0)
     throw new Refused(

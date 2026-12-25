@@ -328,7 +328,7 @@ const CANARY = `SELECT s.install_id, s.version, s.app_host, s.state, s.install_s
 const CANARY_MISMATCH = `SELECT
   (SELECT COUNT(*) FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND COALESCE(test_hooks, 0) = 0) AS dedicated_non_test
   FROM installs
-  WHERE id = ?1 AND state <> 'deleted' AND topology = 'shared'`;
+  WHERE id = ?1 AND state IN ('active', 'upgrading') AND COALESCE(test_hooks, 0) = 0 AND topology = 'shared'`;
 // The canary's latest upgrade to ?2, any actor.
 const CANARY_JOB = `SELECT status, error_code FROM jobs WHERE install_id = ?1 AND kind = 'upgrade' AND json_extract(args, '$.to') = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`;
 const BEHIND = `SELECT install_id, version, serving_mode, health FROM install_status WHERE ${ELIGIBLE} AND version <> ?1 AND install_id <> ?2 ORDER BY created_at, install_id`;
@@ -681,6 +681,15 @@ async function readCanary(
   );
   if (!row) return { kind: "unavailable" };
   if (row.topology === "shared") {
+    // Check canary eligibility before topology_mismatch so deleted, deleting,
+    // creating, or test-hook canaries report unavailable consistently with
+    // CANARY_MISMATCH and preflightCanary().
+    if (
+      row.state !== "active" ||
+      row.install_state !== "active" ||
+      (row.test_hooks ?? 0) !== 0
+    )
+      return { kind: "unavailable" };
     if (row.dedicated_non_test > 0)
       return {
         kind: "topology_mismatch",
@@ -688,9 +697,6 @@ async function readCanary(
       };
     if (
       !env.SHARED_TASKS ||
-      row.state !== "active" ||
-      row.install_state !== "active" ||
-      row.test_hooks !== 0 ||
       row.serving_mode !== "serving" ||
       row.active_job_id !== null
     )
