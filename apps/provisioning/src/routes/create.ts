@@ -5,6 +5,7 @@ import {
   canonicalJson,
   checkCreateFields,
   fieldRulesOf,
+  INSTALL_ID_RE,
   type OidcWorkflow,
   parseTestInstallActorKey,
   signupSlugError,
@@ -357,6 +358,32 @@ async function admitInstall(
           (p.kind === "admin" || p.kind === "token"))));
   if (!shared && env.SHARED_ONLY === "1")
     throw new ApiError("invalid_state", "Dedicated hosting is disabled");
+  // #1118: A shared FLEET_CANARY cannot verify dedicated upgrades once any
+  // non-deleted dedicated non-test install exists. Refuse dedicated non-test
+  // admission while the configured canary is shared and name the recovery path.
+  const rawCanary = env.FLEET_CANARY?.trim() ?? "";
+  const canaryId = INSTALL_ID_RE.test(rawCanary) ? rawCanary : null;
+  const canaryMismatchError = () =>
+    new ApiError(
+      "invalid_state",
+      `Cannot admit a dedicated non-test install while fleet canary ${canaryId} is shared; fleet upgrades would stop (canary_topology_mismatch). Omit version to admit as shared, or configure an explicitly designated dedicated canary first.`,
+      {
+        reason: "canary_topology_mismatch",
+        canaryId,
+        canaryTopology: "shared",
+        recovery:
+          "Admit as shared (omit version while SHARED_NEW_SIGNUPS is enabled) or migrate/configure an explicitly designated dedicated FLEET_CANARY before admitting dedicated non-test installs.",
+      },
+    );
+  const sharedCanaryActive = async () =>
+    canaryId !== null &&
+    (await env.PLATFORM_DB.prepare(
+      "SELECT 1 AS x FROM installs WHERE id = ?1 AND state <> 'deleted' AND topology = 'shared'",
+    )
+      .bind(canaryId)
+      .first()) !== null;
+  if (!shared && !testHooks && (await sharedCanaryActive()))
+    throw canaryMismatchError();
   if (shared && !env.SHARED_SIGNUPS)
     throw new ApiError(interactive ? "unavailable" : "internal");
   const version =
@@ -469,6 +496,14 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
   ];
   const before = [];
+  if (!shared && !testHooks && canaryId)
+    before.push(
+      guard(
+        env,
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM installs WHERE id=? AND state<>'deleted' AND topology='shared')",
+        canaryId,
+      ),
+    );
   if (interactive)
     before.push(
       guard(
@@ -504,6 +539,8 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         throw new ApiError("unavailable");
       if (claimedCode && ownerSub)
         await releaseInviteClaim(db, claimedCode, ownerSub, now);
+      if (!shared && !testHooks && (await sharedCanaryActive()))
+        throw canaryMismatchError();
       if (ownerSub && (await liveClaim(env, ownerSub)))
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");

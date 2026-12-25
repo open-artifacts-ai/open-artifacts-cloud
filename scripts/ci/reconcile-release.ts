@@ -517,7 +517,7 @@ function inspectReleaseRun(
       (j) => j.name === "prod",
     );
     if (prod && reading(prod.status, prod.conclusion) === "success") {
-      const proof = `${progress} · [prod job passed](${repoUrl(o)}/actions/runs/${run.id}/job/${prod.id})`;
+      const proof = `${progress} · [prod job passed](${repoUrl(o)}/actions/runs/${run.id}/job/${prod.id}) · platform verified (fleet coverage tracked separately via fleet_done)`;
       if (issue)
         notice(
           out,

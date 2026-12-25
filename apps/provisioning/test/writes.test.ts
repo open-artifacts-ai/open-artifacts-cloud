@@ -166,6 +166,69 @@ describe("R4 topology selection", () => {
     expect(await row("SELECT 1 FROM signups")).toBeNull();
     expect(e.provisionInstall.created).toHaveLength(0);
   });
+
+  it("#1118: refuses explicit-version dedicated non-test admission while FLEET_CANARY is shared, allows test-hook-only and dedicated-canary controls", async () => {
+    const start = vi.fn();
+    const canary = await seedInstall({ slug: "canary" });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_SIGNUPS: { start },
+      FLEET_CANARY: canary.id,
+    });
+    // Explicit-version non-test create would land as dedicated and disqualify the shared canary.
+    const refused = await call(e, ADMIN_P, "R4", {
+      body: leo({ version: "1.42.0" }),
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.code).toBe("invalid_state");
+    expect(refused.details).toMatchObject({
+      reason: "canary_topology_mismatch",
+      canaryId: canary.id,
+      canaryTopology: "shared",
+      recovery: expect.stringContaining("FLEET_CANARY"),
+    });
+    expect(await row("SELECT 1 FROM signups")).toBeNull();
+    expect(e.provisionInstall.created).toEqual([]);
+
+    // Omitting version admits on the shared runtime cleanly.
+    const sharedOk = await call(e, ADMIN_P, "R4", { body: leo() });
+    expect(sharedOk.status).toBe(202);
+    expect(start).toHaveBeenCalledTimes(1);
+
+    // Test-hook-only dedicated control on staging is allowed alongside a shared canary.
+    const stg = fakeEnv({
+      OA_ENV: "staging",
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_SIGNUPS: { start },
+      FLEET_CANARY: canary.id,
+    });
+    const testHookOk = await call(stg, ADMIN_P, "R4", {
+      body: leo({
+        slug: "t-control",
+        version: "1.42.0",
+        testHooks: true,
+        auth: { providers: ["google"], domains: ["test.open-artifacts.app"] },
+      }),
+    });
+    expect(testHookOk.status).toBe(202);
+    expect(stg.provisionInstall.created).toHaveLength(1);
+
+    // Once the configured canary is dedicated, explicit-version dedicated admission succeeds.
+    await db
+      .prepare("UPDATE installs SET topology = 'dedicated' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const dedicatedOk = await call(e, ADMIN_P, "R4", {
+      body: leo({ slug: "ded-ok", version: "1.42.0" }),
+    });
+    expect(dedicatedOk.status).toBe(202);
+    expect(e.provisionInstall.created).toHaveLength(1);
+  });
 });
 
 describe("R4 create by an admin session", () => {

@@ -10,10 +10,12 @@ import {
   fleetTarget,
 } from "../../apps/scheduler/src/provapi/fleet.ts";
 import {
+  configuredFleetCanary,
   d1,
   loadMigrations,
   markVerified,
   pinDrift,
+  preflightCanary,
   Refused,
   run,
   unmarkVerified,
@@ -915,6 +917,121 @@ describe("platform-db.ts", () => {
           PLATFORM_DB_ID: "x",
         }).status,
       ).toBe(2);
+    });
+  });
+
+  describe("preflightCanary (#1118)", () => {
+    const CANARY = "ifhx5rpmrhwh";
+    const mkDb = () => {
+      const sqlite = new DatabaseSync(":memory:");
+      sqlite.exec(
+        "CREATE TABLE installs (id TEXT PRIMARY KEY, state TEXT NOT NULL, topology TEXT NOT NULL, test_hooks INTEGER NOT NULL DEFAULT 0)",
+      );
+      return {
+        sqlite,
+        db: {
+          all: async (sql: string, params?: SQLInputValue[]) =>
+            sqlite.prepare(sql).all(...(params ?? [])),
+          exec: async (sql: string) => sqlite.exec(sql),
+        },
+      };
+    };
+
+    it("reads committed FLEET_CANARY from scheduler wrangler.jsonc", () => {
+      const cfg = join(
+        import.meta.dirname,
+        "../../apps/scheduler/wrangler.jsonc",
+      );
+      expect(configuredFleetCanary(cfg, "staging")).toBe("i33m6mbc3zuz");
+      expect(configuredFleetCanary(cfg, "prod")).toBe("ifhx5rpmrhwh");
+    });
+
+    it("passes for an all-shared fleet plus a dedicated test-hook-only control, fails closed when a dedicated non-test install joins, and passes after recovery", async () => {
+      const f = mkDb();
+      const ins = f.sqlite.prepare(
+        "INSERT INTO installs (id, state, topology, test_hooks) VALUES (?1, ?2, ?3, ?4)",
+      );
+      ins.run(CANARY, "active", "shared", 0);
+      ins.run("ishared00001", "active", "shared", 0);
+      // Test-hook-only dedicated control does not disqualify the shared canary.
+      ins.run("itesthook001", "active", "dedicated", 1);
+      expect(
+        await preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).toMatchObject({
+        status: "ok (shared)",
+        canaryId: CANARY,
+        dedicatedNonTest: 0,
+      });
+
+      // Adding one active non-test dedicated install fails preflight with reason + recovery path.
+      ins.run("icustded0001", "active", "dedicated", 0);
+      await expect(
+        preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).rejects.toThrow(
+        /canary_topology_mismatch.*ifhx5rpmrhwh.*1 non-deleted dedicated non-test.*Recovery:/,
+      );
+
+      // Recovery A: explicitly designate a dedicated non-test canary.
+      ins.run("idedcanary01", "active", "dedicated", 0);
+      expect(
+        await preflightCanary({ db: f.db, canaryId: "idedcanary01" }),
+      ).toMatchObject({
+        status: "ok (dedicated)",
+        canaryId: "idedcanary01",
+        dedicatedNonTest: 2,
+      });
+
+      // Recovery B: return to all-shared topology (test-hook-only row stays dedicated).
+      f.sqlite
+        .prepare(
+          "UPDATE installs SET topology = 'shared' WHERE id IN ('icustded0001', 'idedcanary01')",
+        )
+        .run();
+      expect(
+        await preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).toMatchObject({
+        status: "ok (shared)",
+        canaryId: CANARY,
+        dedicatedNonTest: 0,
+      });
+    });
+
+    it("passes on an empty database or disabled canary, and refuses deleted or test-hook canaries", async () => {
+      const empty = new DatabaseSync(":memory:");
+      const emptyDb = {
+        all: async (sql: string, params?: SQLInputValue[]) =>
+          empty.prepare(sql).all(...(params ?? [])),
+        exec: async (sql: string) => empty.exec(sql),
+      };
+      expect(
+        await preflightCanary({ db: emptyDb, canaryId: CANARY }),
+      ).toMatchObject({ status: "no_installs_table" });
+      expect(
+        await preflightCanary({ db: emptyDb, canaryId: null }),
+      ).toMatchObject({ status: "disabled" });
+
+      const f = mkDb();
+      expect(
+        await preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).toMatchObject({ status: "unprovisioned" });
+
+      f.sqlite
+        .prepare(
+          "INSERT INTO installs (id, state, topology, test_hooks) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .run(CANARY, "deleted", "shared", 0);
+      await expect(
+        preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).rejects.toThrow(/canary_unavailable.*deleted/);
+
+      f.sqlite
+        .prepare(
+          "UPDATE installs SET state = 'active', test_hooks = 1 WHERE id = ?1",
+        )
+        .run(CANARY);
+      await expect(
+        preflightCanary({ db: f.db, canaryId: CANARY }),
+      ).rejects.toThrow(/canary_unavailable.*test_hooks=1/);
     });
   });
 });

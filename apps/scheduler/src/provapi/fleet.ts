@@ -317,12 +317,18 @@ const WAITED = `${DEDICATED} AND state = 'active' AND install_state = 'active' A
 const UNFINISHED = `SELECT version, active_job_id FROM install_status WHERE ${WAITED} AND install_id <> ?2 AND (version <> ?1 OR active_job_id IS NOT NULL)`;
 // A shared canary can verify the App only in an all-shared fleet. It
 // cannot exercise a dedicated upgrade path, even if a WfP script remains.
+// Read the canary row alongside the count of non-deleted dedicated non-test
+// installs so topology mismatches are reported explicitly without ever
+// auto-selecting another install as canary.
 const CANARY = `SELECT s.install_id, s.version, s.app_host, s.state, s.install_state, s.serving_mode,
-  s.active_job_id, s.test_hooks, s.health, i.topology
+  s.active_job_id, s.test_hooks, s.health, i.topology,
+  (SELECT COUNT(*) FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND COALESCE(test_hooks, 0) = 0) AS dedicated_non_test
   FROM install_status s JOIN installs i ON i.id = s.install_id
-  WHERE s.install_id = ?1 AND (i.topology = 'dedicated' OR
-    (i.topology = 'shared' AND NOT EXISTS (
-      SELECT 1 FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND test_hooks = 0)))`;
+  WHERE s.install_id = ?1`;
+const CANARY_MISMATCH = `SELECT
+  (SELECT COUNT(*) FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND COALESCE(test_hooks, 0) = 0) AS dedicated_non_test
+  FROM installs
+  WHERE id = ?1 AND state <> 'deleted' AND topology = 'shared'`;
 // The canary's latest upgrade to ?2, any actor.
 const CANARY_JOB = `SELECT status, error_code FROM jobs WHERE install_id = ?1 AND kind = 'upgrade' AND json_extract(args, '$.to') = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`;
 const BEHIND = `SELECT install_id, version, serving_mode, health FROM install_status WHERE ${ELIGIBLE} AND version <> ?1 AND install_id <> ?2 ORDER BY created_at, install_id`;
@@ -421,6 +427,15 @@ interface CanaryRow {
   test_hooks: number | null;
   health: string | null;
 }
+
+interface CanaryQueryRow extends CanaryRow {
+  dedicated_non_test: number;
+}
+
+type CanaryRead =
+  | { kind: "ok"; row: CanaryRow }
+  | { kind: "topology_mismatch"; dedicatedNonTest: number }
+  | { kind: "unavailable" };
 
 interface Watched {
   install_id: string;
@@ -652,31 +667,45 @@ export type FleetEnv = ProvapiEnv & {
 // D1's shared version is a maintenance snapshot. Require the active App
 // before the usual public identity probe, soak and smoke. A mismatched App
 // holds the release. There is no per-workspace upgrade to repair it with.
+// A shared canary cannot verify dedicated upgrades when any non-deleted
+// dedicated non-test install exists: report topology_mismatch and never
+// auto-select another install.
 async function readCanary(
   env: FleetEnv,
   id: string,
   target: string,
   ms: number,
-) {
+): Promise<CanaryRead> {
   const row = await d1(
-    env.PLATFORM_DB.prepare(CANARY).bind(id).first<CanaryRow>(),
+    env.PLATFORM_DB.prepare(CANARY).bind(id).first<CanaryQueryRow>(),
   );
-  if (row?.topology !== "shared") return row;
-  if (
-    !env.SHARED_TASKS ||
-    row.state !== "active" ||
-    row.install_state !== "active" ||
-    row.test_hooks !== 0 ||
-    row.serving_mode !== "serving" ||
-    row.active_job_id !== null
-  )
-    return null;
-  try {
-    const version = await within(env.SHARED_TASKS.version(), ms);
-    return version === target ? { ...row, version } : null;
-  } catch {
-    return null;
+  if (!row) return { kind: "unavailable" };
+  if (row.topology === "shared") {
+    if (row.dedicated_non_test > 0)
+      return {
+        kind: "topology_mismatch",
+        dedicatedNonTest: row.dedicated_non_test,
+      };
+    if (
+      !env.SHARED_TASKS ||
+      row.state !== "active" ||
+      row.install_state !== "active" ||
+      row.test_hooks !== 0 ||
+      row.serving_mode !== "serving" ||
+      row.active_job_id !== null
+    )
+      return { kind: "unavailable" };
+    try {
+      const version = await within(env.SHARED_TASKS.version(), ms);
+      return version === target
+        ? { kind: "ok", row: { ...row, version } }
+        : { kind: "unavailable" };
+    } catch {
+      return { kind: "unavailable" };
+    }
   }
+  if (row.topology !== "dedicated") return { kind: "unavailable" };
+  return { kind: "ok", row };
 }
 
 /**
@@ -780,8 +809,11 @@ async function onePass(
     console.log("provapi fleet no_target");
     return "idle";
   }
-  const canary =
-    canaryId === null ? null : await readCanary(env, canaryId, target, ms);
+  const canaryRead: CanaryRead =
+    canaryId === null
+      ? { kind: "unavailable" }
+      : await readCanary(env, canaryId, target, ms);
+  const canary = canaryRead.kind === "ok" ? canaryRead.row : null;
   // Runs with or without a canary: switching the rollout off never drops an
   // upgrade already made.
   const mode = fleetSmokeMode(env.FLEET_SMOKE);
@@ -834,7 +866,7 @@ async function onePass(
     env,
     now,
     st,
-    canary,
+    canaryRead,
     target,
     manage,
     o,
@@ -848,8 +880,10 @@ async function onePass(
     const fresh =
       canary?.topology === "dedicated"
         ? await readCanary(env, canaryId, target, ms)
-        : canary;
-    return canaryPending(st, fresh, target) ? "canary" : "idle";
+        : canaryRead;
+    return canaryPending(st, fresh.kind === "ok" ? fresh.row : null, target)
+      ? "canary"
+      : "idle";
   }
   await clearBlocked(db, st);
   if (canary?.topology === "shared") {
@@ -1112,7 +1146,7 @@ async function canaryReady(
   env: FleetEnv,
   now: number,
   st: FleetState,
-  canary: CanaryRow | null,
+  canaryRead: CanaryRead,
   target: string,
   manage: NonNullable<ProvapiEnv["MANAGE_INSTALL"]>,
   o: FleetOptions,
@@ -1124,6 +1158,9 @@ async function canaryReady(
     console.log("provapi fleet canary_blocked", why);
     return false;
   };
+  if (canaryRead.kind === "topology_mismatch")
+    return stuck("topology_mismatch");
+  const canary = canaryRead.kind === "ok" ? canaryRead.row : null;
   if (
     canary?.state !== "active" ||
     (canary.test_hooks ?? 0) !== 0 ||
@@ -1384,9 +1421,10 @@ export async function runQueuedSmoke(
     !st.rows.has(soakedKey(target, id))
   )
     return false;
-  const canary = await readCanary(env, id, target, FLEET_PROBE_TIMEOUT_MS);
+  const canaryRead = await readCanary(env, id, target, FLEET_PROBE_TIMEOUT_MS);
+  if (canaryRead.kind !== "ok") return false;
+  const canary = canaryRead.row;
   if (
-    !canary ||
     canary.version !== target ||
     !canary.app_host ||
     canary.state !== "active" ||
@@ -1844,6 +1882,24 @@ export async function fleetConditions(
             version: target,
           }),
         );
+      if (canary !== null && target !== null) {
+        const mismatch = await d1(
+          db
+            .prepare(CANARY_MISMATCH)
+            .bind(canary)
+            .first<{ dedicated_non_test: number }>(),
+        );
+        if (mismatch && mismatch.dedicated_non_test > 0)
+          rows.push(
+            row({
+              install_id: canary,
+              code: "canary_topology_mismatch",
+              message: `${mismatch.dedicated_non_test} dedicated non-test install(s) with shared canary`,
+              since: st.rows.get(blockedKey(target))?.value ?? now,
+              version: target,
+            }),
+          );
+      }
       if (
         canary !== null &&
         since !== null &&

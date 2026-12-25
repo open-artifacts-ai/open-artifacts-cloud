@@ -600,6 +600,30 @@ describe("fleet_halted copy (#1083 re-review N5)", () => {
     expect(text).toMatch(/stays on the new version/);
     expect(text).toMatch(/upgrade_rolled_back is an older job's/);
   });
+  it("explains canary_topology_mismatch and its operator recovery path (#1118)", () => {
+    const a = alertFor(
+      "fleet_halted",
+      "prod",
+      factsOf([
+        {
+          install_id: "ifhx5rpmrhwh",
+          job_id: null,
+          job_kind: null,
+          code: "canary_topology_mismatch",
+          message: "1 dedicated non-test install(s) with shared canary",
+          since: 1,
+          version: "0.651.0",
+        },
+      ]),
+    );
+    const text = a.text("open", 1);
+    expect(text).toContain("canary_topology_mismatch");
+    expect(text).toContain("ifhx5rpmrhwh");
+    expect(text).toContain("0.651.0");
+    expect(text).toMatch(/all-shared topology/);
+    expect(text).toMatch(/dedicated canary/);
+    expect(text).toMatch(/never auto-select a customer install/);
+  });
 });
 
 describe("runbook pointer", () => {

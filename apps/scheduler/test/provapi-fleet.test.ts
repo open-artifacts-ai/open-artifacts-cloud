@@ -771,12 +771,176 @@ describe("the rollout", () => {
       };
       const run = await fleetPass(env, NOW, f.opts);
       expect(run.reason).not.toBe("fleet_done");
+      if (fault === "mixed")
+        expect(run.reason).toBe("canary_topology_mismatch");
       if (fault === "paused" || fault === "mixed") expect(f.probed).toEqual([]);
       expect(f.smokes).toEqual([]);
       expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([]);
       expect(await fleetJobs()).toEqual([]);
     },
   );
+
+  it("#1118: all-shared fleet with test-hook-only dedicated control completes; adding a dedicated non-test install stops with canary_topology_mismatch and recovers via all-shared or explicit dedicated canary", async () => {
+    // 1. All-shared fleet (15 shared installs including the shared canary) plus
+    //    a dedicated test-hook-only control (test_hooks=1).
+    const sharedCanary = await shared();
+    for (let i = 0; i < 14; i++) await shared();
+    await on("0.92.0", { test_hooks: 1 });
+    const sharedVersion = vi.fn(async () => TARGET);
+    const allShared = fakes({
+      canary: sharedCanary,
+      answers: new Map([[sharedCanary, TARGET]]),
+    });
+    const allSharedEnv = {
+      ...allShared.env,
+      SHARED_TASKS: { version: sharedVersion },
+    };
+    const r1 = await fleetPass(allSharedEnv, NOW, allShared.opts);
+    expect(r1.reason).toBe("fleet_done");
+    expect(allShared.probed).toEqual([sharedCanary]);
+    expect(allShared.smokes).toHaveLength(1);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toEqual([
+      FLEET_DONE_PREFIX + TARGET,
+    ]);
+    expect((await fleetConditions(allSharedEnv, NOW)).fleet_halted.open).toBe(
+      false,
+    );
+
+    // 2. Add one active, serving, non-test dedicated install on an older
+    //    version while the same shared canary remains configured, on the next
+    //    release (0.94.0). Canary selection excludes the shared canary, never
+    //    auto-selects the customer install, reports canary_topology_mismatch
+    //    immediately in fleet_halted, and writes no fleet_done.
+    const nextTarget = "0.94.0";
+    await db
+      .prepare(
+        "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+      )
+      .bind(FLEET_VERIFIED_PREFIX + nextTarget, NOW + MIN)
+      .run();
+    const customerDedicated = await on("0.92.0");
+    const mixed = fakes({
+      canary: sharedCanary,
+      tag: `v${nextTarget}`,
+      answers: new Map([
+        [sharedCanary, nextTarget],
+        [customerDedicated, "0.92.0"],
+      ]),
+    });
+    const mixedEnv = {
+      ...mixed.env,
+      SHARED_TASKS: { version: async () => nextTarget },
+    };
+    const lines = captureLogs(vi.spyOn);
+    const r2 = await fleetPass(mixedEnv, NOW + MIN, mixed.opts);
+    vi.restoreAllMocks();
+    expect(r2.reason).toBe("canary_topology_mismatch");
+    expect(lines).toContain("provapi fleet canary_blocked topology_mismatch");
+    expect(mixed.probed).toEqual([]);
+    expect(mixed.smokes).toEqual([]);
+    expect(await fleetJobs()).toEqual([]);
+    expect(await stateKeys(FLEET_BLOCKED_PREFIX)).toEqual([
+      FLEET_BLOCKED_PREFIX + nextTarget,
+    ]);
+    expect(await stateKeys(FLEET_BEHIND_PREFIX)).toEqual([
+      FLEET_BEHIND_PREFIX + customerDedicated,
+    ]);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).not.toContain(
+      FLEET_DONE_PREFIX + nextTarget,
+    );
+    const cond = await fleetConditions(mixedEnv, NOW + MIN);
+    expect(cond.fleet_halted).toMatchObject({
+      open: true,
+      rows: [
+        expect.objectContaining({
+          install_id: sharedCanary,
+          code: "canary_topology_mismatch",
+          version: nextTarget,
+        }),
+      ],
+    });
+
+    // 3a. Recovery path A: explicitly designate a dedicated non-test canary
+    //     (never auto-selected). Canary upgrades, settles, and smokes first;
+    //     only then does the customer dedicated install upgrade and fleet_done
+    //     complete cleanly.
+    const dedicatedCanary = await on("0.92.0");
+    const answers = new Map([
+      [dedicatedCanary, "0.92.0"],
+      [customerDedicated, "0.92.0"],
+    ]);
+    const rec = fakes({
+      canary: dedicatedCanary,
+      tag: `v${nextTarget}`,
+      answers,
+    });
+    const r3 = await fleetPass(rec.env, NOW + 2 * MIN, rec.opts);
+    expect(r3.reason).toBe("canary_job_queued");
+    // Only the explicitly designated canary is queued first; customer waits.
+    expect(await queued()).toEqual([dedicatedCanary]);
+    const [canaryJob] = await fleetJobs();
+    await finish(canaryJob?.id, "done", NOW + 3 * MIN);
+    await setVersion(dedicatedCanary, nextTarget);
+    answers.set(dedicatedCanary, nextTarget);
+
+    // Canary probes + smokes, then queues the customer dedicated install.
+    const r4 = await fleetPass(rec.env, NOW + 4 * MIN, rec.opts);
+    expect(r4.reason).toBe("fleet_jobs_queued");
+    expect(rec.smokes).toHaveLength(1);
+    expect(await queued()).toEqual([customerDedicated]);
+
+    const customerJob = (await fleetJobs()).find(
+      (j) => j.install_id === customerDedicated,
+    );
+    await finish(customerJob?.id, "done", NOW + 5 * MIN);
+    await setVersion(customerDedicated, nextTarget);
+    answers.set(customerDedicated, nextTarget);
+
+    const r5 = await fleetPass(rec.env, NOW + 6 * MIN, rec.opts);
+    expect(r5.reason).toBe("fleet_done");
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toContain(
+      FLEET_DONE_PREFIX + nextTarget,
+    );
+    expect(await stateKeys(FLEET_BLOCKED_PREFIX)).toEqual([]);
+    expect(await stateKeys(FLEET_BEHIND_PREFIX)).toEqual([]);
+    expect(
+      (await fleetConditions(rec.env, NOW + 6 * MIN)).fleet_halted.open,
+    ).toBe(false);
+
+    // 3b. Recovery path B: return to all-shared topology (migrate both
+    //     dedicated non-test installs to shared, keeping the test-hook-only
+    //     dedicated install in place) -> shared canary leads the next release.
+    const thirdTarget = "0.95.0";
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id IN (?1, ?2)")
+      .bind(customerDedicated, dedicatedCanary)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO platform_state (key, value, updated_at) VALUES (?1, ?2, ?2)",
+      )
+      .bind(FLEET_VERIFIED_PREFIX + thirdTarget, NOW + 7 * MIN)
+      .run();
+    const backShared = fakes({
+      canary: sharedCanary,
+      tag: `v${thirdTarget}`,
+      answers: new Map([[sharedCanary, thirdTarget]]),
+    });
+    const backSharedEnv = {
+      ...backShared.env,
+      SHARED_TASKS: { version: async () => thirdTarget },
+    };
+    const r6 = await fleetPass(backSharedEnv, NOW + 7 * MIN, backShared.opts);
+    expect(r6.reason).toBe("fleet_done");
+    expect(backShared.probed).toEqual([sharedCanary]);
+    expect(backShared.smokes).toHaveLength(1);
+    expect(await stateKeys(FLEET_DONE_PREFIX)).toContain(
+      FLEET_DONE_PREFIX + thirdTarget,
+    );
+    expect(
+      (await fleetConditions(backSharedEnv, NOW + 7 * MIN)).fleet_halted.open,
+    ).toBe(false);
+  });
 
   it("a red-line, suspended, paused or missing canary stops the rollout", async () => {
     for (const canary of [
