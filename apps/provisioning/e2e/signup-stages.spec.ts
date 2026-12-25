@@ -357,7 +357,7 @@ test("closed view reads exactly, newcomer first", async ({ page }) => {
   const run = page.getByRole("link", { name: "Run it yourself" });
   await expect(run).toHaveAttribute(
     "href",
-    "https://open-artifacts.com/docs/setup/",
+    "https://docs.open-artifacts.com/technical-details/self-hosting-set-up",
   );
   await expect(run).toHaveClass(/pri/);
   await expect(page.locator(".or")).toHaveText("or");
@@ -409,7 +409,7 @@ test("footer links: Docs, Hosted and GitHub; no support@ anywhere", async ({
   await expect(links).toHaveText(["Docs", "Hosted", "GitHub"]);
   await expect(links.nth(1)).toHaveAttribute(
     "href",
-    "https://open-artifacts.com/docs/hosted/",
+    "https://docs.open-artifacts.com/technical-details/hosted",
   );
   await expect(
     page.getByRole("link", { name: "Email support" }),
@@ -507,7 +507,10 @@ test("beta: waitlisted goes straight to on the list", async ({ page }) => {
   await expect(page.locator("textarea")).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "Run it yourself, free." }),
-  ).toHaveAttribute("href", "https://open-artifacts.com/docs/setup/");
+  ).toHaveAttribute(
+    "href",
+    "https://docs.open-artifacts.com/technical-details/self-hosting-set-up",
+  );
 });
 
 test("beta: allowed goes to the address step as today", async ({ page }) => {
