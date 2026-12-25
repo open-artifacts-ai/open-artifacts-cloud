@@ -106,19 +106,24 @@ async function candidates(env: Env, hash: string, email: string, sub: string) {
   if (result.results.length > 50) return [];
   // Only this projection may leave provisioning. The raw install row can
   // have a purged address and contains private operational metadata.
-  const options = result.results.map(
-    (r): Candidate => ({
-      installId: r.id,
-      appHost: r.app_host,
-      owned: Number(
-        r.membership === "owner" &&
-          ownerEmailOf(r)?.toLowerCase() === email &&
-          (r.ownerSub === null || r.ownerSub === sub),
-      ),
-    }),
-  );
-  const owned = options.filter((c) => c.owned === 1);
-  return owned.length ? owned : options;
+  // Keep every eligible workspace selectable (owned first, then member/admin).
+  return result.results
+    .map(
+      (r): Candidate => ({
+        installId: r.id,
+        appHost: r.app_host,
+        owned: Number(
+          r.membership === "owner" &&
+            ownerEmailOf(r)?.toLowerCase() === email &&
+            (r.ownerSub === null || r.ownerSub === sub),
+        ),
+      }),
+    )
+    .sort(
+      (a, b) =>
+        b.owned - a.owned ||
+        (a.appHost < b.appHost ? -1 : a.appHost > b.appHost ? 1 : 0),
+    );
 }
 
 // Ordinary fresh sign-in can select the sole platform-verified owner.
@@ -132,11 +137,13 @@ export async function registerOwner(
   if (!email || !googleEvidenceStrong(email, true, id.hd)) return;
   const hashes = await stores(env, [email]);
   if (!hashes) return;
-  const choices = await candidates(env, hashes[0], email, id.sub);
-  if (choices.length !== 1 || !choices[0].owned) return;
+  const owned = (await candidates(env, hashes[0], email, id.sub)).filter(
+    (c) => c.owned === 1,
+  );
+  if (owned.length !== 1) return;
   await env.PLATFORM_DB.prepare(`INSERT INTO sharing_home(store_hash,install_id,generation,verified_s)
     VALUES(?1,?2,1,?3) ON CONFLICT(store_hash) DO NOTHING`)
-    .bind(hashes[0], choices[0].installId, Math.floor(now / 1000))
+    .bind(hashes[0], owned[0].installId, Math.floor(now / 1000))
     .run();
 }
 

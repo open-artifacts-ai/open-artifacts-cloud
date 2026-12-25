@@ -436,6 +436,91 @@ describe("platform sharing", () => {
     enabled = false;
     expect((await home()).status).toBe(404);
   });
+  it("lists non-owned member workspaces alongside owned workspaces with owned first", async () => {
+    // Bob owns `bob` and is also an active member of `alice` (sorts before `bob`)
+    // and `third` (sorts after `bob`).
+    const bobHash = await hash(B);
+    await insert("member_index", {
+      store_hash: bobHash,
+      install_id: a.id,
+      role: "member",
+      status: "active",
+      updated_at: t * 1000,
+    });
+    await insert("member_index", {
+      store_hash: bobHash,
+      install_id: c.id,
+      role: "admin",
+      status: "active",
+      updated_at: t * 1000,
+    });
+    // Fresh sign-in still auto-registers the sole platform-verified owned workspace.
+    await register(b);
+    const sid = await createSignupSession(
+      env,
+      { ...mail(b), authAt: t * 1000 },
+      t * 1000,
+    );
+    const origin = `https://signup.${zone}`;
+    const csrf = await csrfToken(env, `signup\n${sid}`);
+    const home = (body?: unknown) =>
+      sharingHome(
+        new Request(`${origin}/sharing/home`, {
+          method: body ? "PUT" : "GET",
+          headers: {
+            origin,
+            cookie: `${SIGNUP_COOKIE}=${sid}`,
+            "x-csrf-token": csrf,
+            "content-type": "application/json",
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+        env,
+        t * 1000,
+      );
+    // Owned workspace stays first, followed by non-owned workspaces sorted by appHost.
+    expect(await (await home()).json()).toEqual({
+      options: [
+        { installId: b.id, appHost: `bob.${zone}`, owned: 1 },
+        { installId: a.id, appHost: `alice.${zone}`, owned: 0 },
+        { installId: c.id, appHost: `third.${zone}`, owned: 0 },
+      ],
+      installId: b.id,
+      generation: 1,
+    });
+    // Bob can confirm on his owned home and move his sharing home to a non-owned workspace.
+    const move = { installId: c.id, generation: 1 };
+    expect(
+      (
+        await call(
+          b.id,
+          "/xshare/v1/confirm-home",
+          JSON.stringify({
+            ...move,
+            email: B,
+            appHost: `third.${zone}`,
+          }),
+        )
+      ).status,
+    ).toBe(204);
+    expect((await home(move)).status).toBe(204);
+    expect(await (await home()).json()).toEqual({
+      options: [
+        { installId: b.id, appHost: `bob.${zone}`, owned: 1 },
+        { installId: a.id, appHost: `alice.${zone}`, owned: 0 },
+        { installId: c.id, appHost: `third.${zone}`, owned: 0 },
+      ],
+      installId: c.id,
+      generation: 2,
+    });
+    // A share admitted before/after the move routes to the newly selected member workspace.
+    const next = await note();
+    expect((await auth(next)).status).toBe(202);
+    expect(await (await auth(next, true)).json()).toMatchObject({
+      installId: c.id,
+      proof: { destination: c.origin },
+    });
+  });
   it("keeps all destination proof and transport headers inside the gate", async () => {
     await register(a, b);
     const delivered: { script: string; props: unknown; req: Request }[] = [];
