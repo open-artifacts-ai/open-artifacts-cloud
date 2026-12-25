@@ -44,10 +44,18 @@ export function googleConnectedApps(req: Request, env: Env): Response {
   const head = req.method === "HEAD";
   const raw = env.GOOGLE_CONNECTED_APPS_CHALLENGE?.trim();
   if (!raw) return notFound(head);
+  let parsed: unknown;
   try {
-    JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch {
     // Fixed category only: never log the raw secret value.
+    console.error(
+      "mcp-gateway well-known",
+      "invalid_google_connected_apps_json",
+    );
+    return notFound(head);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     console.error(
       "mcp-gateway well-known",
       "invalid_google_connected_apps_json",

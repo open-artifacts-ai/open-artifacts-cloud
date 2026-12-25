@@ -156,6 +156,33 @@ describe("directory verification .well-known routes", () => {
       }
     });
 
+    it.each(['"raw-token"', "12345", "true", "null", '["token"]'])(
+      "fails closed with 404 on GET and HEAD for non-object JSON payload %s without leaking it",
+      async (payload) => {
+        const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const env = makeEnv({ GOOGLE_CONNECTED_APPS_CHALLENGE: payload });
+          for (const method of ["GET", "HEAD"] as const) {
+            errSpy.mockClear();
+            const res = await call(
+              env,
+              new Request(`${ORIGIN}/.well-known/google-connected-apps`, {
+                method,
+              }),
+            );
+            expect(res.status).toBe(404);
+            if (method === "HEAD") expect(await res.text()).toBe("");
+            expect(errSpy).toHaveBeenCalledTimes(1);
+            const logged = errSpy.mock.calls.flat().join(" ");
+            expect(logged).toContain("invalid_google_connected_apps_json");
+            expect(logged).not.toContain(payload);
+          }
+        } finally {
+          errSpy.mockRestore();
+        }
+      },
+    );
+
     it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])(
       "rejects %s with 405 and Allow: GET, HEAD",
       async (method) => {
