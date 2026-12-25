@@ -826,13 +826,16 @@ export const PICKER_MAX = 50;
 
 /**
  * Multi picker: unchecking the default promotes the next checked row; with
- * nothing checked Approve is disabled. The server checks the same things, so
- * the form works without the script.
+ * nothing checked Approve is disabled. Pointer clicks on the Default pill blur
+ * the hidden radio after activation so a lingering focus ring never appears
+ * after mouse/touch selection while keyboard Tab/Arrow focus stays intact. The
+ * server checks the same selection rules, so the form works without the script.
  */
 export const PICKER_SCRIPT =
   '(function(){var f=document.getElementById("picker-form");if(!f)return;' +
   'var rows=f.querySelectorAll(".ws-row[data-ws]");var ok=f.querySelector("[data-approve]");' +
   'var lbl=f.querySelector("[data-approve-lbl]");var none=f.querySelector("[data-none]");var hint=f.querySelector("[data-hint]");' +
+  "var ptr=false;" +
   "function sync(){var n=0,first=null,def=null;" +
   'rows.forEach(function(r){var c=r.querySelector(".ws-check"),d=r.querySelector(".def-radio");' +
   'r.classList.toggle("checked",c.checked);d.disabled=!c.checked;' +
@@ -840,6 +843,9 @@ export const PICKER_SCRIPT =
   "if(!def&&first){first.checked=true}" +
   'ok.disabled=n===0;lbl.textContent=n>1?"Approve ("+n+" workspaces)":"Approve";' +
   "if(none)none.hidden=n!==0;if(hint)hint.hidden=n===0}" +
+  'f.addEventListener("pointerdown",function(e){var t=e.target;if(t&&t.nodeType!==1)t=t.parentElement;if(t&&t.closest&&t.closest(".def-btn"))ptr=true});' +
+  'document.addEventListener("keydown",function(){ptr=false});' +
+  'f.addEventListener("click",function(e){if(ptr&&e.target&&e.target.classList&&e.target.classList.contains("def-radio")){ptr=false;e.target.blur()}});' +
   'f.addEventListener("change",sync);sync();' +
   'f.addEventListener("submit",function(e){if(f.getAttribute("aria-busy")==="true"){e.preventDefault();return}f.setAttribute("aria-busy","true")});' +
   'addEventListener("pageshow",function(){f.removeAttribute("aria-busy")})})();';
@@ -928,10 +934,12 @@ export function renderPicker(v: PickerView): string {
   }
 
   // Multi: every row checked at first, the first slug the default.
+  // Do NOT hard-code `is-default` on multi-workspace rows; `.ws-row:has(.def-radio:checked)`
+  // drives the active default highlight in both JS-enabled and JS-disabled modes.
   const rows = ws
     .map(
       (w, i) =>
-        `<div class="ws-row checked${i === 0 ? " is-default" : ""}" data-ws>` +
+        '<div class="ws-row checked" data-ws>' +
         `<input type="checkbox" class="ws-check" name="ws" value="${esc(w.id)}" checked aria-label="Allow ${esc(w.name)}">` +
         '<div class="ws-info">' +
         `<div class="ws-name"><span class="ws-name-t">${esc(w.name)}</span></div>` +
