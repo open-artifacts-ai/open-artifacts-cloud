@@ -54,6 +54,12 @@ import {
 } from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
 import { checkTurnstile } from "../signup/turnstile.js";
+import {
+  configuredCanaryId,
+  dedicatedAdmissionCanaryError,
+  guardCanaryNotSharedOrMigrating,
+  isCanarySharedOrMigrating,
+} from "./canary-guard.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
 import { releaseDeletedSignupSlug, slugState } from "./reads.js";
@@ -357,6 +363,18 @@ async function admitInstall(
           (p.kind === "admin" || p.kind === "token"))));
   if (!shared && env.SHARED_ONLY === "1")
     throw new ApiError("invalid_state", "Dedicated hosting is disabled");
+  // #1118: A shared FLEET_CANARY cannot verify dedicated upgrades once any
+  // non-deleted dedicated non-test install exists. Refuse dedicated non-test
+  // admission while the configured canary is shared or migrating to shared.
+  // Never leak internal canary/env details to external self-serve users.
+  const canaryId = configuredCanaryId(env);
+  const canaryMismatchError = () =>
+    ss !== null
+      ? new ApiError("unavailable")
+      : dedicatedAdmissionCanaryError(canaryId as string, "create");
+  const checkCanaryGuard = !shared && !testHooks && canaryId !== null;
+  if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
+    throw canaryMismatchError();
   if (shared && !env.SHARED_SIGNUPS)
     throw new ApiError(interactive ? "unavailable" : "internal");
   const version =
@@ -469,6 +487,8 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
   ];
   const before = [];
+  if (checkCanaryGuard)
+    before.push(guardCanaryNotSharedOrMigrating(env, canaryId));
   if (interactive)
     before.push(
       guard(
@@ -504,6 +524,8 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         throw new ApiError("unavailable");
       if (claimedCode && ownerSub)
         await releaseInviteClaim(db, claimedCode, ownerSub, now);
+      if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
+        throw canaryMismatchError();
       if (ownerSub && (await liveClaim(env, ownerSub)))
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");

@@ -8,6 +8,15 @@ import { limit } from "../limits.js";
 import { loadStatus } from "../model.js";
 import type { Principal } from "../principal.js";
 import { accept, guard, replay } from "../services/jobs.js";
+import {
+  configuredCanaryId,
+  guardCanaryNotSharedOrMigrating,
+  guardNoOtherDedicatedOrInFlight,
+  hasOtherDedicatedOrInFlight,
+  isCanarySharedOrMigrating,
+  migrateCanaryToSharedError,
+  migrateToDedicatedCanaryError,
+} from "./canary-guard.js";
 import type { Surface } from "./invoke.js";
 
 export const MIGRATE_TOPOLOGY_PATH_RE =
@@ -81,6 +90,26 @@ export async function migrateTopology(
       row.serving_mode !== "serving"
     )
       throw new ApiError("invalid_state");
+    // #1118: Prevent topology migrations from creating a mixed fleet with a
+    // shared canary (covering committed rows and in-flight jobs/signups).
+    // Migrating the canary itself to dedicated is allowed; migrating the canary
+    // to shared requires no other dedicated non-test installs, signups, or
+    // migrations to dedicated.
+    const canaryId = configuredCanaryId(env);
+    const checkDedicatedWithSharedCanary =
+      target === "dedicated" && canaryId !== null && installId !== canaryId;
+    const checkCanaryToSharedWithDedicated =
+      target === "shared" && canaryId !== null && installId === canaryId;
+    if (
+      checkDedicatedWithSharedCanary &&
+      (await isCanarySharedOrMigrating(env, canaryId))
+    )
+      throw migrateToDedicatedCanaryError(canaryId);
+    if (
+      checkCanaryToSharedWithDedicated &&
+      (await hasOtherDedicatedOrInFlight(env, canaryId))
+    )
+      throw migrateCanaryToSharedError(canaryId);
     return await accept(w, {
       before: [
         guard(
@@ -92,6 +121,12 @@ export async function migrateTopology(
           confirmSlug,
           target,
         ),
+        ...(checkDedicatedWithSharedCanary
+          ? [guardCanaryNotSharedOrMigrating(env, canaryId)]
+          : []),
+        ...(checkCanaryToSharedWithDedicated
+          ? [guardNoOtherDedicatedOrInFlight(env, canaryId)]
+          : []),
       ],
       job: {
         kind: "update",
@@ -103,6 +138,16 @@ export async function migrateTopology(
         },
       },
       async onConflict() {
+        if (
+          checkDedicatedWithSharedCanary &&
+          (await isCanarySharedOrMigrating(env, canaryId))
+        )
+          throw migrateToDedicatedCanaryError(canaryId);
+        if (
+          checkCanaryToSharedWithDedicated &&
+          (await hasOtherDedicatedOrInFlight(env, canaryId))
+        )
+          throw migrateCanaryToSharedError(canaryId);
         throw new ApiError("invalid_state");
       },
     });

@@ -166,6 +166,175 @@ describe("R4 topology selection", () => {
     expect(await row("SELECT 1 FROM signups")).toBeNull();
     expect(e.provisionInstall.created).toHaveLength(0);
   });
+
+  it("#1118: refuses explicit-version dedicated non-test admission while FLEET_CANARY is shared, allows test-hook-only and dedicated-canary controls", async () => {
+    const start = vi.fn();
+    const canary = await seedInstall({ slug: "canary" });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_SIGNUPS: { start },
+      FLEET_CANARY: canary.id,
+    });
+    // Explicit-version non-test create would land as dedicated and disqualify the shared canary.
+    const refused = await call(e, ADMIN_P, "R4", {
+      body: leo({ version: "1.42.0" }),
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.code).toBe("invalid_state");
+    expect(refused.details).toMatchObject({
+      reason: "canary_topology_mismatch",
+      canaryId: canary.id,
+      canaryTopology: "shared",
+      recovery: expect.stringContaining("FLEET_CANARY"),
+    });
+    expect(await row("SELECT 1 FROM signups")).toBeNull();
+    expect(e.provisionInstall.created).toEqual([]);
+
+    // Omitting version admits on the shared runtime cleanly.
+    const sharedOk = await call(e, ADMIN_P, "R4", { body: leo() });
+    expect(sharedOk.status).toBe(202);
+    expect(start).toHaveBeenCalledTimes(1);
+
+    // Test-hook-only dedicated control on staging is allowed alongside a shared canary.
+    const stg = fakeEnv({
+      OA_ENV: "staging",
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_SIGNUPS: { start },
+      FLEET_CANARY: canary.id,
+    });
+    const testHookOk = await call(stg, ADMIN_P, "R4", {
+      body: leo({
+        slug: "t-control",
+        version: "1.42.0",
+        testHooks: true,
+        auth: { providers: ["google"], domains: ["test.open-artifacts.app"] },
+      }),
+    });
+    expect(testHookOk.status).toBe(202);
+    expect(stg.provisionInstall.created).toHaveLength(1);
+
+    // Once the configured canary is dedicated, explicit-version dedicated admission succeeds.
+    await db
+      .prepare("UPDATE installs SET topology = 'dedicated' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const dedicatedOk = await call(e, ADMIN_P, "R4", {
+      body: leo({ slug: "ded-ok", version: "1.42.0" }),
+    });
+    expect(dedicatedOk.status).toBe(202);
+    expect(e.provisionInstall.created).toHaveLength(1);
+
+    // In-flight migrate_to_shared job on a still-dedicated canary blocks new dedicated admission.
+    await db
+      .prepare(
+        "INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at) VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:me@example.com', 'me@example.com', ?, 'h', ?, 'queued', 1, 1)",
+      )
+      .bind(
+        "01JCANARYMIG00000000000001",
+        canary.id,
+        requestId(),
+        JSON.stringify({ action: "migrate_to_shared", reason: "moving" }),
+      )
+      .run();
+    const inflightRefused = await call(e, ADMIN_P, "R4", {
+      body: leo({ slug: "ded-race", version: "1.42.0" }),
+    });
+    expect(inflightRefused.status).toBe(409);
+    expect(inflightRefused.code).toBe("invalid_state");
+    expect(inflightRefused.details).toMatchObject({
+      reason: "canary_topology_mismatch",
+      canaryId: canary.id,
+    });
+  });
+
+  it("#1118: self-serve create returns generic unavailable (never leaking canaryId or env details) when dedicated admission hits a shared canary", async () => {
+    const canary = await seedInstall({ slug: "canary" });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      SHARED_NEW_SIGNUPS: "0",
+      FLEET_CANARY: canary.id,
+    });
+    const r = await call(e, { ...userP("u-ss"), hd: "acme.test" }, "R4", {
+      body: { requestId: requestId(), slug: "acme-ss", turnstile: "tok" },
+    });
+    expect(r.status).toBe(503);
+    expect(r.code).toBe("unavailable");
+    expect(r.details).toBeUndefined();
+    expect(await row("SELECT 1 FROM signups")).toBeNull();
+  });
+
+  it("#1118: R12 retry refuses a failed dedicated non-test signup while FLEET_CANARY is shared or migrating to shared", async () => {
+    const canary = await seedInstall({ slug: "canary" });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    const failed = await seedFailedCreate({ slug: "ded-retry" });
+    const e = fakeEnv({ OA_ENV: "prod", FLEET_CANARY: canary.id });
+
+    // Blocked while canary is shared.
+    const rShared = await call(e, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(rShared.status).toBe(409);
+    expect(rShared.code).toBe("invalid_state");
+    expect(rShared.details).toMatchObject({
+      reason: "canary_topology_mismatch",
+      canaryId: canary.id,
+    });
+    expect(e.provisionInstall.created).toEqual([]);
+
+    // Blocked while canary is dedicated in installs but has an in-flight migrate_to_shared job.
+    await db
+      .prepare("UPDATE installs SET topology = 'dedicated' WHERE id = ?")
+      .bind(canary.id)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at) VALUES (?, 'update', 'manage_install', ?, 'admin', 'admin:me@example.com', 'me@example.com', ?, 'h', ?, 'running', 1, 1)",
+      )
+      .bind(
+        "01JCANARYMIG00000000000002",
+        canary.id,
+        requestId(),
+        JSON.stringify({ action: "migrate_to_shared", reason: "moving" }),
+      )
+      .run();
+    const rInflight = await call(e, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(rInflight.status).toBe(409);
+    expect(rInflight.code).toBe("invalid_state");
+    expect(rInflight.details).toMatchObject({
+      reason: "canary_topology_mismatch",
+      canaryId: canary.id,
+    });
+    expect(e.provisionInstall.created).toEqual([]);
+
+    // Allowed once canary is dedicated with no in-flight migrate_to_shared job.
+    await db
+      .prepare("UPDATE jobs SET status = 'failed' WHERE id = ?")
+      .bind("01JCANARYMIG00000000000002")
+      .run();
+    const rOk = await call(e, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(rOk.status).toBe(202);
+    expect(e.provisionInstall.created).toHaveLength(1);
+  });
 });
 
 describe("R4 create by an admin session", () => {

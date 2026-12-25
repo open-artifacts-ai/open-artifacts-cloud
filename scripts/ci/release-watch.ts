@@ -157,7 +157,7 @@ export function decide(i: DecideInput): Decision {
       action: "close",
       tag,
       title,
-      body: `Green: ${i.runUrl} (attempt ${i.attempt}). Closing.`,
+      body: `Green: ${i.runUrl} (attempt ${i.attempt}). Platform deploy verified (fleet rollout coverage is tracked separately via fleet_done). Closing.`,
       log: "success: closing the issue if one is open",
     };
   if (r === "skipped") return none(`skipped: nothing to do (${raw})`);

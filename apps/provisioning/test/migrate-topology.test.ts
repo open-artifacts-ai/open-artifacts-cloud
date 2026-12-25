@@ -195,3 +195,151 @@ it("does not amplify rate-limited attempts into audit writes", async () => {
   ).rejects.toThrow();
   expect(await audit(id)).toHaveLength(0);
 });
+
+it("#1118: guards topology migrations against creating a mixed fleet with a shared canary", async () => {
+  const canary = await seedInstall({ slug: "canary" });
+  const customer = await seedInstall({ slug: "customer" });
+  const testHook = await seedInstall({ slug: "t-only", testHooks: true });
+  await db
+    .prepare("UPDATE installs SET topology = 'shared' WHERE id IN (?, ?)")
+    .bind(canary.id, customer.id)
+    .run();
+  const e = fakeEnv({ FLEET_CANARY: canary.id });
+  const surface = {
+    kind: "http" as const,
+    client: { ip: "192.0.2.1", host: "admin.test" },
+  };
+
+  // Refuses moving a non-canary install to dedicated while canary is shared.
+  await expect(
+    migrateTopology(
+      e.env,
+      ADMIN_P,
+      customer.id,
+      { ...body(customer.slug), target: "dedicated" },
+      surface,
+    ),
+  ).rejects.toMatchObject({
+    code: "invalid_state",
+    details: { reason: "canary_topology_mismatch", canaryId: canary.id },
+  });
+  expect(e.manageInstall.created).toEqual([]);
+
+  // Allows moving the canary itself to dedicated (operator preparing a dedicated canary).
+  const canaryDed = await migrateTopology(
+    e.env,
+    ADMIN_P,
+    canary.id,
+    { ...body(canary.slug), target: "dedicated" },
+    surface,
+  );
+  expect(canaryDed.status).toBe(202);
+
+  // Simulate canary & customer both dedicated now.
+  await db
+    .prepare("UPDATE jobs SET status = 'done' WHERE install_id = ?")
+    .bind(canary.id)
+    .run();
+  await db
+    .prepare("UPDATE installs SET topology = 'dedicated' WHERE id IN (?, ?)")
+    .bind(canary.id, customer.id)
+    .run();
+
+  // Refuses moving the canary to shared while another dedicated non-test install remains.
+  await expect(
+    migrateTopology(
+      e.env,
+      ADMIN_P,
+      canary.id,
+      { ...body(canary.slug), target: "shared" },
+      surface,
+    ),
+  ).rejects.toMatchObject({
+    code: "invalid_state",
+    details: { reason: "canary_topology_mismatch", canaryId: canary.id },
+  });
+
+  // Once the other dedicated non-test install is shared (test-hook-only control
+  // stays dedicated), moving the canary to shared succeeds.
+  await db
+    .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+    .bind(customer.id)
+    .run();
+  expect(testHook.id).toBeTruthy();
+
+  // In-flight dedicated non-test signup blocks moving the canary to shared.
+  await db
+    .prepare(
+      "INSERT INTO signups (signup_id, source, slug, job_id, vars, test_hooks, send_welcome, status, created_at, updated_at, topology) VALUES ('01JSIGNUPDED00000000000001', 'admin', 'inflight-ded', '01JSIGNUPDED00000000000001', '{}', 0, 0, 'queued', 1, 1, 'dedicated')",
+    )
+    .run();
+  await expect(
+    migrateTopology(
+      e.env,
+      ADMIN_P,
+      canary.id,
+      { ...body(canary.slug), target: "shared" },
+      surface,
+    ),
+  ).rejects.toMatchObject({
+    code: "invalid_state",
+    details: { reason: "canary_topology_mismatch", canaryId: canary.id },
+  });
+  await db
+    .prepare("UPDATE signups SET status = 'failed' WHERE signup_id = ?")
+    .bind("01JSIGNUPDED00000000000001")
+    .run();
+
+  // In-flight migrate_to_dedicated job on another install blocks moving the canary to shared.
+  await db
+    .prepare(
+      "INSERT INTO jobs (id, kind, workflow, install_id, actor_kind, actor_key, actor_label, request_id, body_hash, args, status, created_at, updated_at) VALUES ('01JMIGDED00000000000000001', 'update', 'manage_install', ?, 'admin', 'admin:me@example.com', 'me@example.com', ?, 'h', ?, 'running', 1, 1)",
+    )
+    .bind(
+      customer.id,
+      crypto.randomUUID(),
+      JSON.stringify({ action: "migrate_to_dedicated", reason: "moving" }),
+    )
+    .run();
+  await expect(
+    migrateTopology(
+      e.env,
+      ADMIN_P,
+      canary.id,
+      { ...body(canary.slug), target: "shared" },
+      surface,
+    ),
+  ).rejects.toMatchObject({
+    code: "invalid_state",
+    details: { reason: "canary_topology_mismatch", canaryId: canary.id },
+  });
+  await db
+    .prepare("UPDATE jobs SET status = 'failed' WHERE id = ?")
+    .bind("01JMIGDED00000000000000001")
+    .run();
+
+  // Moving the canary to shared succeeds once no other dedicated install, signup, or migration is active.
+  const canaryShared = await migrateTopology(
+    e.env,
+    ADMIN_P,
+    canary.id,
+    { ...body(canary.slug), target: "shared" },
+    surface,
+  );
+  expect(canaryShared.status).toBe(202);
+
+  // While the canary's migrate_to_shared job is queued (installs.topology is still 'dedicated'),
+  // migrating another install to dedicated is blocked.
+  await expect(
+    migrateTopology(
+      e.env,
+      ADMIN_P,
+      customer.id,
+      { ...body(customer.slug), target: "dedicated" },
+      surface,
+    ),
+  ).rejects.toMatchObject({
+    code: "invalid_state",
+    details: { reason: "canary_topology_mismatch", canaryId: canary.id },
+  });
+});

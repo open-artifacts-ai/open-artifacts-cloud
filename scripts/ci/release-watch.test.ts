@@ -55,11 +55,13 @@ describe("decide", () => {
     expect(d.body).toContain(RUN);
   });
 
-  it("closes the issue on a success, with the run link", () => {
+  it("closes the issue on a success, with the run link and fleet coverage distinction (#1118)", () => {
     const d = decide({ ...base, conclusion: "success", attempt: 2 });
     expect(d.action).toBe("close");
     expect(d.title).toBe("release failed: v0.330.0");
     expect(d.body).toContain(RUN);
+    expect(d.body).toContain("Platform deploy verified");
+    expect(d.body).toContain("fleet_done");
   });
 
   it("treats a success with no earlier failure as a harmless close", () => {

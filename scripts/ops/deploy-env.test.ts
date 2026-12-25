@@ -169,6 +169,12 @@ const open = (id) => {
     for (const [n, s] of JSON.parse(readFileSync(f, "utf8")))
       db.prepare("INSERT INTO " + t + " VALUES (?1, ?2, 1)").run(n, s);
   }
+  const inst = state + "/" + which + "-installs.json";
+  if (existsSync(inst)) {
+    db.exec("CREATE TABLE installs (id TEXT PRIMARY KEY, state TEXT NOT NULL, topology TEXT NOT NULL, test_hooks INTEGER NOT NULL DEFAULT 0)");
+    for (const r of JSON.parse(readFileSync(inst, "utf8")))
+      db.prepare("INSERT INTO installs VALUES (?1, ?2, ?3, ?4)").run(r.id, r.state, r.topology, r.test_hooks ?? 0);
+  }
   dbs.set(id, { db, which });
   return dbs.get(id);
 };
@@ -367,6 +373,12 @@ interface Opts {
   /** Env vars: a value overrides, undefined removes. */
   env_?: Record<string, string | undefined>;
   platformTracker?: string[][] | null;
+  platformInstalls?: {
+    id: string;
+    state: string;
+    topology: string;
+    test_hooks?: number;
+  }[];
   billingTracker?: string[][] | null;
   gatewayTracker?: string[][] | null;
   gatewayExists?: boolean;
@@ -416,6 +428,8 @@ const go = (o: Opts = {}) => {
       "platform-tracker.json",
       JSON.stringify(o.platformTracker ?? rows(platformPins)),
     );
+  if (o.platformInstalls)
+    put("platform-installs.json", JSON.stringify(o.platformInstalls));
   if (billing && o.billingTracker !== null)
     put(
       "billing-tracker.json",
@@ -1893,6 +1907,49 @@ describe("deploy-env.sh", () => {
       const r = pre({ env_: { DEPLOY_TAG: "nope" } });
       expect(r.code).not.toBe(0);
       expect(r.writes).toEqual([]);
+    });
+
+    it("#1118: fails read-only preflight when shared FLEET_CANARY faces a dedicated non-test install, and passes with a test-hook-only control", () => {
+      const ok = pre({
+        platformInstalls: [
+          { id: "ifhx5rpmrhwh", state: "active", topology: "shared" },
+          {
+            id: "itesthook001",
+            state: "active",
+            topology: "dedicated",
+            test_hooks: 1,
+          },
+        ],
+      });
+      expect(ok.code, ok.err).toBe(0);
+      expect(ok.out).toContain("canary ok (shared)");
+      expect(ok.writes).toEqual([]);
+
+      const mismatch = pre({
+        platformInstalls: [
+          { id: "ifhx5rpmrhwh", state: "active", topology: "shared" },
+          {
+            id: "icustded0001",
+            state: "active",
+            topology: "dedicated",
+            test_hooks: 0,
+          },
+        ],
+      });
+      expect(mismatch.code).not.toBe(0);
+      expect(mismatch.err).toContain("canary_topology_mismatch");
+      expect(mismatch.err).toContain("ifhx5rpmrhwh");
+      expect(mismatch.err).toContain("Recovery:");
+      expect(mismatch.writes).toEqual([]);
+    });
+
+    it("#1118: deploy completion reporting distinguishes platform verification from fleet_done coverage", () => {
+      const r = go({ env: "prod" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("platform verified");
+      expect(r.out).toContain(`fleet_done:${TAG.slice(1)}`);
+      expect(r.out).not.toContain("\u2014");
+      clean(r);
     });
   });
 

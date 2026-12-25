@@ -611,6 +611,113 @@ export async function preflightTracker({
   return { tracked: rows.length, pending: migrations.length - rows.length };
 }
 
+const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+
+/** Reads the committed FLEET_CANARY var for `env` from scheduler's wrangler.jsonc. */
+export function configuredFleetCanary(
+  configPath: string,
+  env: "staging" | "prod",
+): string | null {
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, "utf8");
+  } catch {
+    throw new Refused(`cannot read scheduler config at ${configPath}`);
+  }
+  const stripped = raw.replace(
+    /("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (_m, str) => str ?? "",
+  );
+  let parsed: { env?: Record<string, { vars?: Record<string, unknown> }> };
+  try {
+    parsed = JSON.parse(stripped) as typeof parsed;
+  } catch {
+    throw new Refused(`scheduler config at ${configPath} is not valid JSONC`);
+  }
+  const v = parsed.env?.[env]?.vars?.FLEET_CANARY;
+  const id = typeof v === "string" ? v.trim() : "";
+  return INSTALL_ID_RE.test(id) ? id : null;
+}
+
+export interface CanaryPreflightResult {
+  status:
+    | "disabled"
+    | "no_installs_table"
+    | "unprovisioned"
+    | "ok (shared)"
+    | "ok (dedicated)";
+  canaryId: string | null;
+  dedicatedNonTest: number;
+}
+
+/**
+ * Read-only rollout preflight (#1118): verifies the commit's configured
+ * FLEET_CANARY is eligible for the live fleet topology using SELECTs only.
+ * A shared canary cannot verify dedicated upgrades while any non-deleted
+ * dedicated non-test install exists; test-hook-only dedicated installs do not
+ * disqualify a shared canary.
+ */
+export async function preflightCanary({
+  db,
+  canaryId,
+}: {
+  db: Db;
+  canaryId: string | null;
+}): Promise<CanaryPreflightResult> {
+  if (!canaryId)
+    return { status: "disabled", canaryId: null, dedicatedNonTest: 0 };
+  const exists = await db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'installs'",
+  );
+  if (exists.length === 0)
+    return { status: "no_installs_table", canaryId, dedicatedNonTest: 0 };
+  const [canaryRows, dedicatedRows, nonTestRows] = await Promise.all([
+    db.all(
+      "SELECT id, state, topology, COALESCE(test_hooks, 0) AS test_hooks FROM installs WHERE id = ?1",
+      [canaryId],
+    ),
+    db.all(
+      "SELECT COUNT(*) AS n FROM installs WHERE topology IS NOT 'shared' AND state <> 'deleted' AND COALESCE(test_hooks, 0) = 0",
+    ),
+    db.all(
+      "SELECT COUNT(*) AS n FROM installs WHERE state <> 'deleted' AND COALESCE(test_hooks, 0) = 0",
+    ),
+  ]);
+  const dedicatedNonTest = Number(dedicatedRows[0]?.n ?? 0);
+  const totalNonTest = Number(nonTestRows[0]?.n ?? 0);
+  const canaryRow = canaryRows[0];
+  if (!canaryRow) {
+    if (totalNonTest === 0)
+      return { status: "unprovisioned", canaryId, dedicatedNonTest };
+    throw new Refused(
+      `canary_unavailable: configured FLEET_CANARY ${canaryId} does not exist in installs while ${totalNonTest} active non-test install(s) exist. Recovery: explicitly configure an eligible active non-test canary in FLEET_CANARY (never auto-select a customer install), or clear FLEET_CANARY to pause rollouts.`,
+    );
+  }
+  const state = String(canaryRow.state ?? "");
+  const topology = String(canaryRow.topology ?? "");
+  const testHooks = Number(canaryRow.test_hooks ?? 0);
+  if (state !== "active" && state !== "upgrading")
+    throw new Refused(
+      `canary_unavailable: configured FLEET_CANARY ${canaryId} is in state '${state}' (must be 'active' or 'upgrading'). Recovery: explicitly configure an eligible active non-test canary in FLEET_CANARY (never auto-select a customer install).`,
+    );
+  if (testHooks !== 0)
+    throw new Refused(
+      `canary_unavailable: configured FLEET_CANARY ${canaryId} has test_hooks=1 and cannot lead fleet rollouts. Recovery: explicitly configure an active non-test (test_hooks=0) canary in FLEET_CANARY.`,
+    );
+  if (topology === "shared") {
+    if (dedicatedNonTest > 0)
+      throw new Refused(
+        `canary_topology_mismatch: configured FLEET_CANARY ${canaryId} is shared, which cannot verify dedicated upgrades while ${dedicatedNonTest} non-deleted dedicated non-test install(s) exist (fleet upgrades will stall and never reach fleet_done). Recovery: migrate or delete the dedicated non-test install(s) to return to an all-shared fleet, or explicitly configure a dedicated canary in FLEET_CANARY (never auto-select a customer install).`,
+      );
+    return { status: "ok (shared)", canaryId, dedicatedNonTest };
+  }
+  if (topology !== "dedicated")
+    throw new Refused(
+      `canary_unavailable: configured FLEET_CANARY ${canaryId} has unknown topology '${topology}'. Recovery: explicitly configure an eligible canary in FLEET_CANARY.`,
+    );
+  return { status: "ok (dedicated)", canaryId, dedicatedNonTest };
+}
+
 const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/;
 /** D1 errors are retried: this many attempts, backing off 1 s, then 2 s. */
 export const MARK_ATTEMPTS = 3;
@@ -819,20 +926,28 @@ if (
         `oa-${env?.[0]}-platform: main pins ${n}, not in this tag yet; skipped`,
       );
     if (mode === "preflight") {
+      const db = d1({
+        token: CLOUDFLARE_API_TOKEN as string,
+        accountId: CLOUDFLARE_ACCOUNT_ID as string,
+        databaseId: PLATFORM_DB_ID as string,
+      });
       const r = await preflightTracker({
-        db: d1({
-          token: CLOUDFLARE_API_TOKEN as string,
-          accountId: CLOUDFLARE_ACCOUNT_ID as string,
-          databaseId: PLATFORM_DB_ID as string,
-        }),
+        db,
         migrations: loadMigrations(
           join(root, "apps/platform-db/migrations"),
           lockFile,
         ),
         table: "platform_migrations",
       });
+      const canary = await preflightCanary({
+        db,
+        canaryId: configuredFleetCanary(
+          join(root, "apps/scheduler/wrangler.jsonc"),
+          env as "staging" | "prod",
+        ),
+      });
       console.log(
-        `oa-${env?.[0]}-platform: preflight ok, ${r.tracked} tracked, ${r.pending} pending`,
+        `oa-${env?.[0]}-platform: preflight ok, ${r.tracked} tracked, ${r.pending} pending, canary ${canary.status}`,
       );
       process.exit(0);
     }
