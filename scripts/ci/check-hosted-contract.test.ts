@@ -311,6 +311,56 @@ describe("workspace model key route review (#1095)", () => {
   });
 });
 
+describe("reviewer sandbox login route review (#1127)", () => {
+  const publicRule: Rule = { auth: "public" };
+  const flags = { preview: disabled };
+  const base = contract({ runtimeFlags: flags });
+
+  function accepts(route: string, rule: Rule = publicRule) {
+    const next = contract({
+      runtimeFlags: flags,
+      routes: { [route]: rule },
+    });
+    return report(base, next).ok;
+  }
+
+  it.each(["GET /auth/reviewer", "POST /auth/reviewer"])(
+    "accepts only the exact reviewed public rule for %s",
+    (key) => {
+      expect(accepts(key)).toBe(true);
+      expect(accepts(`${key}/extra`)).toBe(false);
+      for (const altered of [
+        { auth: "public", interactive: true },
+        { auth: "public", readOnlyToken: true },
+        { auth: "public", team: true },
+        { auth: "public", runtimeFlags: ["preview"] },
+        { auth: "user" },
+        { auth: "signed" },
+        { auth: "oauth-provider" },
+        { auth: "org", action: "settings.manage" },
+        { auth: "artifact", action: "view" },
+      ] satisfies Rule[]) {
+        expect(accepts(key, altered), JSON.stringify(altered)).toBe(false);
+      }
+    },
+  );
+
+  it("rejects other methods and paths", () => {
+    for (const route of [
+      "PUT /auth/reviewer",
+      "DELETE /auth/reviewer",
+      "PATCH /auth/reviewer",
+      "HEAD /auth/reviewer",
+      "GET /auth/reviewer/extra",
+      "POST /auth/reviewer/extra",
+      "GET /auth/other",
+      "POST /auth/other",
+    ]) {
+      expect(accepts(route), route).toBe(false);
+    }
+  });
+});
+
 describe("authenticated rule additions", () => {
   const view = { auth: "artifact", action: "view" } as const;
   const org = { auth: "org", action: "billing.manage" } as const;
