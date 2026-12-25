@@ -33,7 +33,7 @@ export interface SharedEnv {
   };
   REDLINE_CONTROL?: Pick<
     NonNullable<SharedEnv["SHARED_CONTROL"]>,
-    "version" | "cutSessions" | "purge" | "run"
+    "version" | "cutSessions" | "purge" | "run" | "adminFetch"
   > & { compensateMint(id: string, jobId: string): Promise<boolean> };
   SHARED_CONTROL?: import("@oa/provision/shared").DoTransfer & {
     exportSnapshot?(id: string): Promise<ReadableStream<Uint8Array>>;
@@ -51,6 +51,12 @@ export interface SharedEnv {
       input: RevokeSelftestTokensInput,
     ): Promise<RevokeSelftestTokensResult>;
     hasActiveByokCredentials?(id: string): Promise<boolean>;
+    adminFetch?(
+      config: TenantConfig,
+      path: string,
+      method?: "GET" | "POST",
+      bodyJson?: string | null,
+    ): Promise<import("@oa/provision/telemetry").AdminObservabilityRpcResponse>;
   };
 }
 

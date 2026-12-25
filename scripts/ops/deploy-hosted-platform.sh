@@ -1324,9 +1324,18 @@ case "$target" in
       SHARING_DECLARED=1
       expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
+    ADMIN_OBS_DECLARED=""
+    admin_obs="$(committed provisioning admin-observability)" ||
+      { echo "can't read provisioning's committed ADMIN_OBSERVABILITY binding" >&2; exit 1; }
+    if [ -n "$admin_obs" ] && [ "$admin_obs" != null ]; then
+      [ "$(jq -r '.service' <<< "$admin_obs")" = "oa-$P-provisioner" ] ||
+        { echo "the tag's provisioning ADMIN_OBSERVABILITY binding is not oa-$P-provisioner; refusing" >&2; exit 1; }
+      ADMIN_OBS_DECLARED=1
+      expect "$S" '[.result.bindings[] | select(.name == "ADMIN_OBSERVABILITY") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner AdminObservability" "ADMIN_OBSERVABILITY"
+    fi
     shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
     redline_bound "$S" provisioning
-    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" --arg rl "$REDLINE_NAMES" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end) + ($rl | split(","))) | sort | join(",")' <<< "$want")"
+    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg ao "${ADMIN_OBS_DECLARED:+ADMIN_OBSERVABILITY}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" --arg rl "$REDLINE_NAMES" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $ao == "" then [] else [$ao] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end) + ($rl | split(","))) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }
@@ -1738,6 +1747,13 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .type' service "PROVISIONER type"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .service' oa-$P-provisioner "PROVISIONER"
     expect "$S" '.result.bindings[] | select(.name == "PROVISIONER") | .entrypoint' ProvisionerRpc "PROVISIONER entrypoint"
+    sched_admin_obs="$(committed scheduler admin-observability)" ||
+      { echo "can't read scheduler's committed ADMIN_OBSERVABILITY binding" >&2; exit 1; }
+    if [ -n "$sched_admin_obs" ] && [ "$sched_admin_obs" != null ]; then
+      [ "$(jq -r '.service' <<< "$sched_admin_obs")" = "oa-$P-provisioner" ] ||
+        { echo "the tag's scheduler ADMIN_OBSERVABILITY binding is not oa-$P-provisioner; refusing" >&2; exit 1; }
+      expect "$S" '[.result.bindings[] | select(.name == "ADMIN_OBSERVABILITY") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner AdminObservability" "ADMIN_OBSERVABILITY"
+    fi
     expect "$S" '.result.bindings[] | select(.name == "SIGNUPS") | .type' queue "SIGNUPS type"
     expect "$S" '.result.bindings[] | select(.name == "SIGNUPS") | .queue_name' oa-$P-signups "SIGNUPS"
     sched_producers="$(committed scheduler producers)" || exit 1

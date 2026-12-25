@@ -34,6 +34,11 @@ import {
   workspaceId,
 } from "@oa/provision/shared";
 import {
+  ADMIN_SUPPORT_ACCESS_REDEEM_PATH,
+  ADMIN_TELEMETRY_PATH,
+  type AdminObservabilityRpcResponse,
+} from "@oa/provision/telemetry";
+import {
   compareVersions,
   isReleaseVersion,
   REVOKE_MIN_VERSION,
@@ -126,7 +131,7 @@ export interface Env
   TENANT_CONFIG?: TenantLookup;
   REDLINE_TASKS?: Pick<
     NonNullable<Env["SHARED_TASKS"]>,
-    "version" | "cutSessions" | "purge" | "run"
+    "version" | "cutSessions" | "purge" | "run" | "adminFetch"
   >;
   SHARED_TASKS?: DoTransfer & {
     run(
@@ -148,6 +153,15 @@ export interface Env
       input: RevokeSelftestTokensInput,
     ): Promise<RevokeSelftestTokensResult>;
     hasActiveByokCredentials?(id: string): Promise<boolean>;
+    adminFetch?(
+      props: { TENANT: TenantConfig & { expiresAt?: number } } & Record<
+        string,
+        unknown
+      >,
+      path: string,
+      method?: "GET" | "POST",
+      bodyJson?: string | null,
+    ): Promise<AdminObservabilityRpcResponse>;
   };
   /** Platform D1 (installs metadata only; no customer data). */
   PLATFORM_DB: D1Database;
@@ -1065,6 +1079,70 @@ export class RedlineControl extends WorkerEntrypoint<Env> {
     }
     await closeWorkspace(this.env, id, expireFixture, target);
   }
+  async adminFetch(
+    tenant: TenantConfig,
+    path: string,
+    method: "GET" | "POST" = "GET",
+    bodyJson: string | null = null,
+  ): Promise<AdminObservabilityRpcResponse> {
+    assertAdminFetchArgs(path, method, bodyJson);
+    if (!isolatedVars(tenant.vars)) throw new Error("Invalid isolated target");
+    const target = await isolatedTarget(
+      this.env,
+      tenant.installId,
+      tenant.vars,
+      true,
+    );
+    if (typeof target.adminFetch !== "function")
+      return { status: 404, body: "" };
+    const props = withGates(
+      this.ctx.exports as unknown as GateExports,
+      tenant.installId,
+      tenant.vars.APP_HOST,
+      this.env,
+    )?.props;
+    try {
+      return await target.adminFetch(
+        {
+          ...props,
+          TENANT: {
+            ...configOf(tenant, tenant.installId),
+            expiresAt: Date.now() + 60_000,
+          },
+        },
+        path,
+        method,
+        bodyJson,
+      );
+    } catch (e) {
+      if (isRpcMethodMissing(e)) return { status: 404, body: "" };
+      throw e;
+    }
+  }
+}
+
+function assertAdminFetchArgs(
+  path: string,
+  method: string,
+  bodyJson: string | null,
+): void {
+  const isTelemetry =
+    method === "GET" && path === ADMIN_TELEMETRY_PATH && bodyJson === null;
+  const isRedeem =
+    method === "POST" &&
+    path === ADMIN_SUPPORT_ACCESS_REDEEM_PATH &&
+    typeof bodyJson === "string" &&
+    bodyJson.length > 0 &&
+    bodyJson.length <= 4096;
+  if (!isTelemetry && !isRedeem)
+    throw new Error("Invalid admin observability request");
+}
+
+function isRpcMethodMissing(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  return /not a function|does not implement|no such method|is undefined/i.test(
+    e.message,
+  );
 }
 
 function sharedRun(
@@ -1201,6 +1279,34 @@ export class SharedControl extends WorkerEntrypoint<Env> {
     if (!t.hasActiveByokCredentials)
       throw new Error("BYOK credential check unavailable");
     return t.hasActiveByokCredentials(id);
+  }
+  async adminFetch(
+    tenant: TenantConfig,
+    path: string,
+    method: "GET" | "POST" = "GET",
+    bodyJson: string | null = null,
+  ): Promise<AdminObservabilityRpcResponse> {
+    assertAdminFetchArgs(path, method, bodyJson);
+    if (isolatedVars(tenant.vars)) throw new Error("Invalid ordinary target");
+    const t = await ordinaryTarget(this.env, tenant.installId);
+    if (typeof t.adminFetch !== "function") return { status: 404, body: "" };
+    const props = withGates(
+      this.ctx.exports as unknown as GateExports,
+      tenant.installId,
+      tenant.vars.APP_HOST,
+      this.env,
+    )?.props;
+    try {
+      return await t.adminFetch(
+        { ...props, TENANT: configOf(tenant, tenant.installId) },
+        path,
+        method,
+        bodyJson,
+      );
+    } catch (e) {
+      if (isRpcMethodMissing(e)) return { status: 404, body: "" };
+      throw e;
+    }
   }
 }
 

@@ -110,6 +110,11 @@ describe("wrangler.jsonc", () => {
           service: provisioner,
           entrypoint: "ProvisionerRpc",
         },
+        {
+          binding: "ADMIN_OBSERVABILITY",
+          service: provisioner,
+          entrypoint: "AdminObservability",
+        },
       ]);
       // The provisioner's two Workflows, on its script, this env's only.
       expect(e.workflows).toEqual([

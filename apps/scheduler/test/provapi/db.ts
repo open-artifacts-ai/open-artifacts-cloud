@@ -37,6 +37,7 @@ const TABLES = [
   "install_versions",
   "hosts",
   "install_contacts",
+  "install_telemetry",
   "installs",
 ];
 

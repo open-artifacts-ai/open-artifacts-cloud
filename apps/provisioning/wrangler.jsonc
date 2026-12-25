@@ -148,6 +148,11 @@
           "entrypoint": "SharingEvidence"
         },
         {
+          "binding": "ADMIN_OBSERVABILITY",
+          "service": "oa-s-provisioner",
+          "entrypoint": "AdminObservability"
+        },
+        {
           "binding": "AUTH_BROKER",
           "service": "oa-s-auth-broker"
         },
@@ -351,6 +356,11 @@
           "binding": "SHARING_EVIDENCE",
           "service": "oa-p-provisioner",
           "entrypoint": "SharingEvidence"
+        },
+        {
+          "binding": "ADMIN_OBSERVABILITY",
+          "service": "oa-p-provisioner",
+          "entrypoint": "AdminObservability"
         },
         {
           "binding": "AUTH_BROKER",

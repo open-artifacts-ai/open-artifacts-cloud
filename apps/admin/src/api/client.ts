@@ -2,11 +2,12 @@ import {
   type Accepted,
   type AuditEntry,
   InstallDetailSchema,
-  type InstallSummary,
+  InstallSummarySchema,
   type Job,
   type JobListItem,
   type Me,
   MeSchema,
+  PageSchema,
   ProvisioningErrorSchema,
   type Releases,
   ROUTES,
@@ -23,6 +24,17 @@ export { type Me, MeSchema } from "@oa/provisioning-contract";
 /** A non-2xx answer: the contract envelope `{ error: { code, message, details } }`. */
 type Page<T> = { items: T[]; nextCursor: string | null };
 type Minted = Token & { token: string };
+// Optional hosted observability rollup columns on R2 (cloud #1132).
+const FleetTelemetrySchema = z.object({
+  lastActiveAt: z.number().nullable(),
+  creators30d: z.number().nullable(),
+  storageBytes: z.number().nullable(),
+});
+const adminInstallSummary = InstallSummarySchema.extend({
+  telemetry: FleetTelemetrySchema.optional(),
+});
+const adminInstallPage = PageSchema(adminInstallSummary);
+export type AdminInstallSummary = z.infer<typeof adminInstallSummary>;
 // The optional R3 topology is a hosted extension. Existing responses are
 // dedicated and keep the original set of per-install operations.
 const adminInstall = InstallDetailSchema.extend({
@@ -31,7 +43,7 @@ const adminInstall = InstallDetailSchema.extend({
 /** The 2xx body of each route (parsed with the route's schema). */
 export interface Results {
   R1: Me;
-  R2: Page<InstallSummary>;
+  R2: Page<AdminInstallSummary>;
   R3: z.infer<typeof adminInstall>;
   R4: Accepted;
   R5: Accepted;
@@ -160,9 +172,9 @@ export function createClient(opts: ClientOptions = {}) {
       method: r.method,
       body: args.body,
     });
-    return (id === "R3" ? adminInstall : r.response).parse(
-      out ?? null,
-    ) as Results[I];
+    const schema =
+      id === "R2" ? adminInstallPage : id === "R3" ? adminInstall : r.response;
+    return schema.parse(out ?? null) as Results[I];
   }
 
   /** GET /api/v1/me; keeps the CSRF token for later writes. */

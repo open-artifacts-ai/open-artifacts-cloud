@@ -100,6 +100,7 @@ describe("runDuties", () => {
       "fleet",
       "alerts",
       "prune",
+      "telemetry",
       "fixtures",
       "fixture_expiry",
     ]);

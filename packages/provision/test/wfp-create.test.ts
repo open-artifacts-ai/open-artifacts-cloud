@@ -3708,6 +3708,8 @@ describe("H-T4b round 1", () => {
       // by subpath. "./member-hash" (cloud #849) is pure Web Crypto: the
       // member index's key derivation and hashes. "./shared" exposes only
       // the tenant configuration contract and service-binding helpers.
+      // "./telemetry" (cloud #1132) is pure Web Crypto + metadata-only schema
+      // sanitization for install observability (no node:*, no gates).
       expect(Object.keys(pkg.exports)).toEqual([
         ".",
         "./jobs",
@@ -3715,7 +3717,9 @@ describe("H-T4b round 1", () => {
         "./names",
         "./versions",
         "./shared",
+        "./telemetry",
       ]);
+      expect(pkg.exports["./telemetry"].import).toBe("./dist/telemetry.js");
       expect(pkg.exports["./shared"].import).toBe("./dist/shared.js");
       expect(pkg.exports["./versions"].import).toBe("./dist/versions.js");
       expect(pkg.exports["./names"].import).toBe("./dist/names.js");

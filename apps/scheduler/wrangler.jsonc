@@ -109,6 +109,11 @@
           "binding": "PROVISIONER",
           "service": "oa-s-provisioner",
           "entrypoint": "ProvisionerRpc"
+        },
+        {
+          "binding": "ADMIN_OBSERVABILITY",
+          "service": "oa-s-provisioner",
+          "entrypoint": "AdminObservability"
         }
       ],
       "workflows": [
@@ -245,6 +250,11 @@
           "binding": "PROVISIONER",
           "service": "oa-p-provisioner",
           "entrypoint": "ProvisionerRpc"
+        },
+        {
+          "binding": "ADMIN_OBSERVABILITY",
+          "service": "oa-p-provisioner",
+          "entrypoint": "AdminObservability"
         }
       ],
       "workflows": [

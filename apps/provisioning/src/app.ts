@@ -44,6 +44,10 @@ import {
   MIGRATE_TOPOLOGY_PATH_RE,
   migrateTopology,
 } from "./routes/migrate-topology.js";
+import {
+  OBSERVABILITY_PATH_RE,
+  observabilityApi,
+} from "./routes/observability.js";
 import { UNSUBSCRIBE_PATH, unsubscribe } from "./routes/optouts.js";
 import { REFERRAL_PATH_RE, referralApi } from "./routes/referrals.js";
 import {
@@ -273,6 +277,14 @@ async function route(
       businessApi,
     );
 
+  const obsPath = host === "admin" ? OBSERVABILITY_PATH_RE.exec(path) : null;
+  if (obsPath) {
+    const sub = obsPath[2] ?? "";
+    const wantMethod = sub === "telemetry" ? "GET" : "POST";
+    if (req.method !== wantMethod) return methodNotAllowed(wantMethod);
+    return observabilityRoute(req, env, clientIp(req), obsPath[1] ?? "", sub);
+  }
+
   const tierPath = host === "admin" ? SET_TIER_PATH_RE.exec(path) : null;
   const topologyPath =
     host === "admin" ? MIGRATE_TOPOLOGY_PATH_RE.exec(path) : null;
@@ -466,6 +478,47 @@ async function referralRoute(
       headers: {
         "content-type": "application/json",
         "cache-control": "no-store",
+      },
+    });
+  });
+}
+
+/**
+ * Operator observability, live Refresh, broker check, and consent-based
+ * "View as user" routes on the admin host (cloud #1132).
+ */
+async function observabilityRoute(
+  req: Request,
+  env: Env,
+  ip: string,
+  installId: string,
+  sub: string,
+): Promise<Response> {
+  const p = await authenticate(req, env, "admin");
+  if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+  const c = checkCsrf(req, env, p);
+  if (c) return refuse(env, "csrf", c.code, req);
+  return guard(async () => {
+    const read = req.method === "GET";
+    const rl = await limit(env, read ? "read" : "write", p.rateKey);
+    if (rl) throw new ApiError(rl.code);
+    const r = await observabilityApi(
+      env,
+      p,
+      {
+        method: req.method,
+        installId,
+        sub,
+        body: () => readJsonBody(req),
+      },
+      ip,
+    );
+    return new Response(JSON.stringify(r.body), {
+      status: r.status,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        ...r.headers,
       },
     });
   });

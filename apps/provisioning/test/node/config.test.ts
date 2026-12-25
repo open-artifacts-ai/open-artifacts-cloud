@@ -131,6 +131,11 @@ describe("wrangler.jsonc", () => {
             service: `${p}provisioner`,
             entrypoint: "SharingEvidence",
           },
+          {
+            binding: "ADMIN_OBSERVABILITY",
+            service: `${p}provisioner`,
+            entrypoint: "AdminObservability",
+          },
           { binding: "AUTH_BROKER", service: `${p}auth-broker` },
           // Billing's operator entrypoint (#66), both envs.
           {

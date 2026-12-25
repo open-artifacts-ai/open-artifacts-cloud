@@ -31,6 +31,11 @@ import { signupsDue } from "./signups.js";
 import { soloStartMissingAlert } from "./solo-start.js";
 import { EXPIRY_TIMEOUT_MS, expiryPass } from "./staging-fixtures.js";
 import { type SweepDeps, sweep } from "./sweep.js";
+import {
+  TELEMETRY_BUDGET_MS,
+  type TelemetryProbe,
+  telemetryDue,
+} from "./telemetry.js";
 
 export { SCHEDULER_TICK_KEY } from "@oa/provisioning-contract/state";
 export type { ProvapiEnv } from "./env.js";
@@ -51,6 +56,7 @@ export const DUTY_TIMEOUT_MS = {
   fleet: 25_000,
   alerts: 25_000,
   prune: 5_000,
+  telemetry: TELEMETRY_BUDGET_MS,
   fixtures: 12_000,
   fixture_expiry: EXPIRY_TIMEOUT_MS,
 } as const satisfies Record<Duty["name"], number>;
@@ -146,6 +152,8 @@ export interface ProvapiOptions extends SweepDeps {
   timeoutMs?: Partial<Record<Duty["name"], number>>;
   /** Tests only: the /healthz request (default publicRouteProbe). */
   healthProbe?: HealthProbe;
+  /** Tests only: the telemetry rollup probe (default platformTelemetryProbe). */
+  telemetryProbe?: TelemetryProbe;
   /** Tests only: the fleet duty's probe and its timeout (smoke off). */
   fleet?: FleetOptions;
 }
@@ -213,9 +221,25 @@ export async function provapiTick(
     { name: "alerts", timeoutMs: t.alerts, run: () => alertsTick(env, now) },
     { name: "prune", timeoutMs: t.prune, run: () => prune(env, now) },
   ]);
-  if (env.OA_ENV !== "staging") return serial;
-  const [outcomes, fixtures, expiry] = await Promise.all([
+  const telemetry = runDuties([
+    {
+      name: "telemetry",
+      timeoutMs: t.telemetry,
+      run: async () => {
+        await telemetryDue(env, now, {
+          budgetMs: t.telemetry,
+          ...(o.telemetryProbe ? { probe: o.telemetryProbe } : {}),
+        });
+      },
+    },
+  ]);
+  if (env.OA_ENV !== "staging") {
+    const [outcomes, tel] = await Promise.all([serial, telemetry]);
+    return { ...outcomes, ...tel };
+  }
+  const [outcomes, tel, fixtures, expiry] = await Promise.all([
     serial,
+    telemetry,
     // Independent budgets. A slow retained-role probe cannot starve expiry.
     runDuties([
       {
@@ -236,5 +260,5 @@ export async function provapiTick(
       },
     ]),
   ]);
-  return { ...outcomes, ...fixtures, ...expiry };
+  return { ...outcomes, ...tel, ...fixtures, ...expiry };
 }

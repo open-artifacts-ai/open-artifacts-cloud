@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, vi } from "vitest";
 import { createBetaMock } from "../src/mocks/beta";
 import { createBusinessMock } from "../src/mocks/business";
 import { createMock } from "../src/mocks/handlers";
+import { createObservabilityMock } from "../src/mocks/observability";
 import { router as appRouter, rawSearch } from "../src/router";
 
 const ORIGIN = "http://localhost";
@@ -54,6 +55,7 @@ export let mock: ReturnType<typeof createMock>;
 export let betaMock: ReturnType<typeof createBetaMock>;
 /** The Business requests mock (open-artifacts#2404) of the current test. */
 export let businessMock: ReturnType<typeof createBusinessMock>;
+export let observabilityMock: ReturnType<typeof createObservabilityMock>;
 export const writes = () => seen.filter((s) => s.method !== "GET");
 
 // Captured after listen(): msw patches the global fetch there. The panel's
@@ -68,7 +70,13 @@ beforeEach(() => {
   mock = createMock();
   betaMock = createBetaMock();
   businessMock = createBusinessMock();
-  server.use(...betaMock.handlers, ...businessMock.handlers, ...mock.handlers);
+  observabilityMock = createObservabilityMock();
+  server.use(
+    ...betaMock.handlers,
+    ...businessMock.handlers,
+    ...observabilityMock.handlers,
+    ...mock.handlers,
+  );
   vi.stubGlobal("fetch", (u: RequestInfo | URL, init?: RequestInit) =>
     realFetch(new URL(u as string, ORIGIN).href, init),
   );

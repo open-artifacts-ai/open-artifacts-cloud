@@ -29,6 +29,7 @@ export const DUTY_NAMES = [
   "fleet",
   "alerts",
   "prune",
+  "telemetry",
   "fixtures",
   "fixture_expiry",
 ] as const;
