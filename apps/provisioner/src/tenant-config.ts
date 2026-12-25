@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
+import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import {
   configOf,
   isolatedVars,
@@ -78,11 +79,16 @@ function contextFor(env: OpsEnv) {
   throw unavailable();
 }
 
+function rootKeyFor(env: OpsEnv): string {
+  const root = env.OPTOUT_ROOT_KEY;
+  if (!root || root.length < 32) throw unavailable();
+  return root;
+}
+
 // Domain-separated from the opt-out and member hash keys. Neither the root
 // nor this key is bound to the edge, the App, or a customer Worker.
 async function keyFor(env: OpsEnv, ctx: string) {
-  const root = env.OPTOUT_ROOT_KEY;
-  if (!root || root.length < 32) throw unavailable();
+  const root = rootKeyFor(env);
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(root),
@@ -145,7 +151,8 @@ async function open(env: OpsEnv, ctx: string, id: string, sealed: string) {
     caches.set(env, cache);
   }
   const now = Date.now();
-  const cacheKey = `${ctx}:${id}`;
+  const memberIndex = env.MEMBER_INDEX === "1";
+  const cacheKey = `${ctx}:${id}:${memberIndex ? "1" : "0"}`;
   const prior = cache.get(cacheKey);
   if (
     prior &&
@@ -157,13 +164,23 @@ async function open(env: OpsEnv, ctx: string, id: string, sealed: string) {
   cache.delete(cacheKey);
   const [v, nonce, body, ...extra] = sealed.split(".");
   if (v !== "v1" || !nonce || !body || extra.length) throw unavailable();
+  const root = rootKeyFor(env);
   const clear = await crypto.subtle.decrypt(
     cipher(ctx, id, decode(nonce)),
     await keyFor(env, ctx),
     decode(body),
   );
   const data = JSON.parse(new TextDecoder().decode(clear)) as SealedWorkspace;
-  data.tenant = configOf(data.tenant, id);
+  const tenant = configOf(data.tenant, id);
+  // Deterministic read-time overlay: legacy shared blobs sealed before
+  // MEMBER_INDEX="1" receive MEMBER_HASH_KEY without re-sealing, and disabling
+  // MEMBER_INDEX strips it consistently with dedicated installs' dropMemberHashKey.
+  if (memberIndex) {
+    tenant.vars.MEMBER_HASH_KEY = await deriveMemberHashKey(root);
+  } else {
+    delete tenant.vars.MEMBER_HASH_KEY;
+  }
+  data.tenant = tenant;
   if (cache.size >= LIMIT) cache.delete(cache.keys().next().value as string);
   cache.set(cacheKey, { sealed, at: now, data });
   return data;

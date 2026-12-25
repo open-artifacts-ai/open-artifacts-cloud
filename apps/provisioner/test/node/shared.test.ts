@@ -7,6 +7,7 @@ import {
   parseHostsValue,
   registryKey,
 } from "@oa/provision";
+import { deriveMemberHashKey } from "@oa/provision/member-hash";
 import {
   BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
@@ -568,6 +569,87 @@ describe("shared installs", () => {
     expect(await env.HOSTS.get(host)).toBeNull();
     expect(w.install(id)?.state).toBe("deleted");
     expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  it("overlays MEMBER_HASH_KEY on unseal when MEMBER_INDEX is enabled and strips it when disabled", async () => {
+    const { env, active, edge, wake, request } = await setup();
+    const expectedKey = await deriveMemberHashKey(env.OPTOUT_ROOT_KEY);
+
+    // 1. Legacy shared workspace sealed while MEMBER_INDEX="0" (no MEMBER_HASH_KEY in sealed blob).
+    env.MEMBER_INDEX = "0";
+    const legacyId = await active("shared-legacy-mi");
+    const offServe = await workspace(env, legacyId, "serve");
+    expect(offServe.serving).toBe(true);
+    expect(offServe.data.tenant.vars.MEMBER_HASH_KEY).toBeUndefined();
+
+    // Flipping MEMBER_INDEX="1" on the same env immediately equips the legacy workspace
+    // without re-sealing and keeps row.vars === data.settings intact.
+    env.MEMBER_INDEX = "1";
+    const onEdge = await edge.fetch(request(legacyId));
+    expect(onEdge.status).toBe(200);
+    const onEdgeTenant = (await onEdge.json()) as {
+      vars: Record<string, string>;
+    };
+    expect(onEdgeTenant.vars.MEMBER_HASH_KEY).toBe(expectedKey);
+
+    const onWake = await wake.fetch(request(legacyId));
+    expect(onWake.status).toBe(200);
+    const onWakeTenant = (await onWake.json()) as {
+      serving: boolean;
+      vars: Record<string, string>;
+    };
+    expect(onWakeTenant.serving).toBe(true);
+    expect(onWakeTenant.vars.MEMBER_HASH_KEY).toBe(expectedKey);
+
+    const onServe = await workspace(env, legacyId, "serve");
+    expect(onServe.serving).toBe(true);
+    expect(onServe.data.tenant.vars.MEMBER_HASH_KEY).toBe(expectedKey);
+
+    // 2. Workspace sealed while MEMBER_INDEX="1" (sealed blob contains MEMBER_HASH_KEY)
+    // strips MEMBER_HASH_KEY when MEMBER_INDEX is "0" or unset, even after a cached "1" hit.
+    const stampedId = await active("shared-stamped-mi");
+    const warm = await edge.fetch(request(stampedId));
+    expect(warm.status).toBe(200);
+    expect(
+      ((await warm.json()) as { vars: Record<string, string> }).vars
+        .MEMBER_HASH_KEY,
+    ).toBe(expectedKey);
+
+    for (const disabled of ["0", undefined] as const) {
+      if (disabled === undefined) {
+        delete (env as { MEMBER_INDEX?: string }).MEMBER_INDEX;
+      } else {
+        env.MEMBER_INDEX = disabled;
+      }
+      const res = await edge.fetch(request(stampedId));
+      expect(res.status).toBe(200);
+      expect(
+        ((await res.json()) as { vars: Record<string, string> }).vars
+          .MEMBER_HASH_KEY,
+      ).toBeUndefined();
+
+      const wakeRes = await wake.fetch(request(stampedId));
+      expect(wakeRes.status).toBe(200);
+      const wakeBody = (await wakeRes.json()) as {
+        serving: boolean;
+        vars: Record<string, string>;
+      };
+      expect(wakeBody.serving).toBe(true);
+      expect(wakeBody.vars.MEMBER_HASH_KEY).toBeUndefined();
+
+      const ws = await workspace(env, stampedId, "serve");
+      expect(ws.serving).toBe(true);
+      expect(ws.data.tenant.vars.MEMBER_HASH_KEY).toBeUndefined();
+    }
+
+    // Re-enabling MEMBER_INDEX="1" restores the derived key.
+    env.MEMBER_INDEX = "1";
+    const restored = await edge.fetch(request(stampedId));
+    expect(restored.status).toBe(200);
+    expect(
+      ((await restored.json()) as { vars: Record<string, string> }).vars
+        .MEMBER_HASH_KEY,
+    ).toBe(expectedKey);
   });
 
   it("can close and purge a workspace with stale public settings", async () => {
