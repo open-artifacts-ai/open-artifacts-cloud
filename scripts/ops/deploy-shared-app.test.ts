@@ -162,6 +162,17 @@ describe("shared App release", () => {
     expect(c.env.prod.vectorize).toEqual([
       { binding: "RECALL_INDEX", index_name: "oa-p-shared-recall" },
     ]);
+    // LIBRARY_BENCH_INDEX (#5706) is strictly staging-only on oa-s-redline-app
+    // and must never be bound on production (env.prod) or ordinary shared Apps.
+    for (const target of [s, c.env.prod]) {
+      expect(
+        target.vectorize.some(
+          (b: { binding: string; index_name: string }) =>
+            b.binding === "LIBRARY_BENCH_INDEX" ||
+            b.index_name === "oa-s-library-bench-bge-384",
+        ),
+      ).toBe(false);
+    }
     expect(c.env.prod).toEqual(
       JSON.parse(
         JSON.stringify(s)
@@ -426,6 +437,48 @@ describe("shared App release", () => {
         configContent: JSON.stringify(wrongProdGateway),
       }).code,
     ).toBe(2);
+    // Reject staging-only LIBRARY_BENCH_INDEX on prod (and ordinary staging) wrangler.jsonc.
+    for (const [stage, envOver] of [
+      ["prod", prod],
+      ["staging", {}],
+    ] as const) {
+      const withBench = structuredClone(rawCfg);
+      withBench.env[stage].vectorize.push({
+        binding: "LIBRARY_BENCH_INDEX",
+        index_name: "oa-s-library-bench-bge-384",
+      });
+      expect(
+        run("--dry-run", envOver, stage, {
+          configContent: JSON.stringify(withBench),
+        }).code,
+      ).toBe(2);
+    }
+    // Reject unexpected live LIBRARY_BENCH_INDEX on prod post-deploy read-back.
+    const prodWithBench = JSON.parse(toProdSettings(stagingRecallSettings));
+    prodWithBench.result.bindings.push({
+      name: "LIBRARY_BENCH_INDEX",
+      type: "vectorize",
+      index_name: "oa-s-library-bench-bge-384",
+    });
+    expect(
+      run("--release", { ...prod, FX: JSON.stringify(prodWithBench) }, "prod")
+        .code,
+    ).toBe(1);
+    const prodWithBenchPlain = JSON.parse(
+      toProdSettings(stagingRecallSettings),
+    );
+    prodWithBenchPlain.result.bindings.push({
+      name: "LIBRARY_BENCH_INDEX",
+      type: "plain_text",
+      text: "oa-s-library-bench-bge-384",
+    });
+    expect(
+      run(
+        "--release",
+        { ...prod, FX: JSON.stringify(prodWithBenchPlain) },
+        "prod",
+      ).code,
+    ).toBe(1);
   });
   it("verifies AI_GATEWAY_ID on post-deploy read-back and rejects unexpected values", () => {
     const parsed = JSON.parse(stagingRecallSettings);
@@ -604,6 +657,11 @@ describe("isolated staging release readback", () => {
       name: "RECALL_INDEX",
       index_name: "oa-s-redline-recall",
     },
+    {
+      type: "vectorize",
+      name: "LIBRARY_BENCH_INDEX",
+      index_name: "oa-s-library-bench-bge-384",
+    },
     { type: "assets", name: "ASSETS" },
     { type: "images", name: "IMAGES" },
     { type: "browser", name: "BROWSER" },
@@ -779,6 +837,22 @@ describe("isolated staging release readback", () => {
           ? { ...b, index_name: "oa-s-shared-recall" }
           : b,
       ),
+      bindings.map((b) =>
+        b.name === "LIBRARY_BENCH_INDEX"
+          ? { ...b, index_name: "oa-s-shared-recall" }
+          : b,
+      ),
+      bindings.map((b) =>
+        b.name === "LIBRARY_BENCH_INDEX"
+          ? { ...b, index_name: "oa-p-shared-recall" }
+          : b,
+      ),
+      bindings.map((b) =>
+        b.name === "LIBRARY_BENCH_INDEX"
+          ? { ...b, index_name: "oa-s-redline-recall" }
+          : b,
+      ),
+      bindings.filter((b) => b.name !== "LIBRARY_BENCH_INDEX"),
       bindings.map((b) =>
         b.name === "ASSISTANT_AGENT"
           ? { ...b, script_name: "oa-s-shared-app" }

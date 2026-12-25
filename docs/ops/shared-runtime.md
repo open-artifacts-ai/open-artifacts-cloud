@@ -129,6 +129,10 @@ Both shared Apps (`oa-s-shared-app` and `oa-p-shared-app`) bind Workers AI (`AI`
 
 Rollout in production is gated per-install by the Quonfig flag `memory.semantic_recall` (default `false`); installs where the flag is off make zero AI or Vectorize calls.
 
+### Staging-only semantic Library search benchmark (open-artifacts #5706)
+
+The isolated staging Worker (`oa-s-redline-app`, `apps/provisioner/shared/wrangler.redline.jsonc`) additionally binds `LIBRARY_BENCH_INDEX` to the staging-only 384-d cosine Vectorize index `oa-s-library-bench-bge-384` (metadata indexes `s` and `installId`) for the 4-path benchmark hook (`POST /__test/library-search-bench`). `@oa/server`'s `withTenantEnv` scopes `LIBRARY_BENCH_INDEX` per workspace via `tenantIndex(base.LIBRARY_BENCH_INDEX, installId)`. Ordinary shared Apps (`oa-s-shared-app` and `oa-p-shared-app`, where `__OA_TEST_HOOKS_ALLOWED__` is `"false"`) never bind `LIBRARY_BENCH_INDEX`; `deploy-shared-app.sh` and `prodClean` reject `LIBRARY_BENCH_INDEX` on production Workers.
+
 ## AI Gateway routing (cloud #1044)
 
 Both shared Apps bind `AI_GATEWAY_ID` as a `plain_text` var in `apps/provisioner/shared/wrangler.jsonc`: `oa-staging` on `oa-s-shared-app` and `oa-prod` on `oa-p-shared-app`. Requests made through the Worker `AI` binding (`env.AI.run(..., { gateway: { id } })` and `env.AI.gateway(id).run(...)`) are pre-authenticated within the Cloudflare account, so no `cf-aig-authorization` header or `CF_AIG_TOKEN` secret is required even when gateway authentication is enabled (`authentication: true`). `deploy-shared-app.sh` rejects cross-environment `AI_GATEWAY_ID` values before build/deploy and verifies the exact `plain_text` binding on post-deploy `--release` and `--bootstrap` read-back (while keeping pre-deploy `--probe` compatible with existing Workers).

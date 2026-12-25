@@ -52,6 +52,10 @@
         {
           "binding": "RECALL_INDEX",
           "index_name": "oa-s-redline-recall"
+        },
+        {
+          "binding": "LIBRARY_BENCH_INDEX",
+          "index_name": "oa-s-library-bench-bge-384"
         }
       ],
       "assets": {

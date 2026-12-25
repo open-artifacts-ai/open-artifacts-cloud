@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 it("keeps test hooks, storage and wake access isolated from both ordinary Workers", () => {
   const config = (name: string) =>
     JSON.parse(
-      readFileSync(new URL("../../shared/" + name, import.meta.url), "utf8"),
+      readFileSync(new URL(`../../shared/${name}`, import.meta.url), "utf8"),
     ).env;
   const ordinary = config("wrangler.jsonc");
   const isolated = config("wrangler.redline.jsonc");
@@ -25,11 +25,26 @@ it("keeps test hooks, storage and wake access isolated from both ordinary Worker
     ],
   });
   expect(s.routes).toBeUndefined();
+  expect(s.vectorize).toEqual([
+    { binding: "RECALL_INDEX", index_name: "oa-s-redline-recall" },
+    {
+      binding: "LIBRARY_BENCH_INDEX",
+      index_name: "oa-s-library-bench-bge-384",
+    },
+  ]);
+  const isolatedIndexes = new Set(
+    s.vectorize.map((v: { index_name: string }) => v.index_name),
+  );
   for (const a of [ordinary.staging, ordinary.prod]) {
     expect(a.define.__OA_TEST_HOOKS_ALLOWED__).toBe("false");
     expect(s.r2_buckets[0].bucket_name).not.toBe(a.r2_buckets[0].bucket_name);
-    expect(s.vectorize[0].index_name).not.toBe(a.vectorize[0].index_name);
+    for (const v of a.vectorize as { binding: string; index_name: string }[]) {
+      expect(isolatedIndexes.has(v.index_name)).toBe(false);
+      expect(v.binding).not.toBe("LIBRARY_BENCH_INDEX");
+    }
   }
+  expect(isolated.prod).toBeUndefined();
+  expect(isolated.production).toBeUndefined();
 });
 it("never falls through to the ordinary shared Worker on a missing fixture binding", async () => {
   const installId = "i123456abcde";

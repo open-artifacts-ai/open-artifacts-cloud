@@ -43,7 +43,10 @@ jq -e --arg app "$app" --slurpfile config "$cfg" '
     and $s.route == null and ($s.routes // []) == []) and
   ($s.services == [{binding:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}]
     and $s.ai.binding == "AI"
-    and $s.vectorize == [{binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"}]
+    and $s.vectorize == [
+      {binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"},
+      {binding:"LIBRARY_BENCH_INDEX",index_name:"oa-s-library-bench-bge-384"}
+    ]
     and $s.r2_buckets == [{binding:"FILES",bucket_name:"oa-s-redline-files"}]) and
   ($s.durable_objects.bindings | any(.name == "ASSISTANT_AGENT" and .class_name == "AssistantAgent")
     and any(.name == "WORKSPACE_DB" and .class_name == "WorkspaceDbDO")) and
@@ -54,7 +57,8 @@ jq -e --arg app "$app" --slurpfile config "$cfg" '
   # The complete inventory rejects any extra type, including a secret,
   # text override, KV namespace, alternate database or dispatch namespace.
   ($b | map([.type,.name]) | sort) == ([
-    ["service","TENANT_CONFIG"], ["ai","AI"], ["vectorize","RECALL_INDEX"],
+    ["service","TENANT_CONFIG"], ["ai","AI"],
+    ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
     ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
     ["images","IMAGES"], ["send_email","EMAIL"],
     ($s.ratelimits[] | ["ratelimit",.name]),
@@ -67,8 +71,11 @@ jq -e --arg app "$app" --slurpfile config "$cfg" '
   (oftype("r2_bucket") | all(.jurisdiction == null)) and
   (oftype("service") | map({name, service, entrypoint})) ==
     [{name:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
-  (oftype("vectorize") | map({name,index_name})) ==
-    [{name:"RECALL_INDEX",index_name:"oa-s-redline-recall"}] and
+  (oftype("vectorize") | map({name,index_name}) | sort_by(.name)) ==
+    [
+      {name:"LIBRARY_BENCH_INDEX",index_name:"oa-s-library-bench-bge-384"},
+      {name:"RECALL_INDEX",index_name:"oa-s-redline-recall"}
+    ] and
   (oftype("r2_bucket") | map({name,bucket_name})) ==
     [{name:"FILES",bucket_name:"oa-s-redline-files"}] and
   (oftype("durable_object_namespace") |

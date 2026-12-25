@@ -67,8 +67,8 @@ const MAX_STAGED = 5;
 const FLOOR = "releases/floor.json";
 const FLOOR_MAX_BYTES = 16 * 1024 * 1024;
 const HOOK_NAMES = ["TEST_HOOK_KEY", "TEST_HOOKS"];
-/** Staging-only names (open-artifacts#2641: DOCS_PREVIEW opens doc creation). */
-const STAGING_ONLY_NAMES = ["DOCS_PREVIEW"];
+/** Staging-only names (open-artifacts#2641 DOCS_PREVIEW; #5706 LIBRARY_BENCH_INDEX). */
+const STAGING_ONLY_NAMES = ["DOCS_PREVIEW", "LIBRARY_BENCH_INDEX"];
 const SHARED_APP_SCRIPT = `${ENV_PREFIX.prod}shared-app`;
 const MAX_KEYS = 200_000;
 
