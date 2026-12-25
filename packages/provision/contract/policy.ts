@@ -37,6 +37,13 @@ export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
       "0132_drop_page_chat.sql",
       "1f6e14c9066cb0d848d72855f4890b983152ecc6b911bdaa1911f92e71188adf",
     ],
+    // Public v0.650.1 (#5795 / #4984). Drops retired bus_send_keys table and
+    // its unique index (unreferenced since v0.645.4 / #5787) while preserving
+    // users, bus_machines, all other tables, foreign keys, and DB integrity.
+    [
+      "0138_drop_bus_send_keys.sql",
+      "a167ca7d3a52c0e6741268e03335636067b2a1e831921b5d1bb6a5afeba687c2",
+    ],
   ]);
 
 // These defaults were already on before the first flag export.
