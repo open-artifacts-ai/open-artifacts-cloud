@@ -263,7 +263,18 @@ const BYOK_MANAGE_RULE: Rule = {
   ...BYOK_REMOVE_RULE,
   action: "settings.manage",
 };
-const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map([
+// #1127 (open-artifacts#5882 / #5661): opt-in review sandbox login routes.
+// Strictly fail-closed 404 whenever REVIEWER_LOGIN_* is unset, partial,
+// malformed, or matches OWNER_EMAIL; ordinary hosted installs never set them.
+const REVIEWER_LOGIN_RULE: Rule = {
+  auth: "public",
+};
+const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
+  string,
+  Rule
+>([
+  ["GET /auth/reviewer", REVIEWER_LOGIN_RULE],
+  ["POST /auth/reviewer", REVIEWER_LOGIN_RULE],
   ["GET /api/v1/ai/byok", BYOK_REMOVE_RULE],
   ["DELETE /api/v1/ai/byok", BYOK_REMOVE_RULE],
   ["POST /api/v1/ai/byok/challenge", BYOK_REMOVE_RULE],
