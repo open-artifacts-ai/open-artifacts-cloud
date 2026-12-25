@@ -771,6 +771,173 @@ describe("deploy-hosted-platform.sh (targets)", () => {
     });
   });
 
+  describe("auth-broker connector presets (#1080)", () => {
+    const BASE = ["BROKER_STATE_KEY", "GOOGLE_CLIENT_SECRET"];
+    const GH = {
+      GITHUB_MCP_CLIENT_ID: "gh-client-id",
+      GITHUB_MCP_CLIENT_SECRET: "gh-client-secret-MARK",
+    };
+    const SL = {
+      SLACK_MCP_CLIENT_ID: "slack-client-id",
+      SLACK_MCP_CLIENT_SECRET: "slack-client-secret-MARK",
+    };
+    const NONE = {
+      GITHUB_MCP_CLIENT_ID: "",
+      GITHUB_MCP_CLIENT_SECRET: "",
+      SLACK_MCP_CLIENT_ID: "",
+      SLACK_MCP_CLIENT_SECRET: "",
+    };
+    const GH_NAMES = ["GITHUB_MCP_CLIENT_ID", "GITHUB_MCP_CLIENT_SECRET"];
+    const SL_NAMES = ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"];
+
+    it("neither pair set: nothing extra is put and the deploy passes", () => {
+      const r = setup().run("auth-broker", NONE);
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual(["GOOGLE_CLIENT_SECRET", "BROKER_STATE_KEY"]);
+      expect(r.out).toContain("prod auth-broker: deployed and verified");
+      clean(r);
+    });
+
+    it("GitHub pair only: both are put as secrets, ids included, and read back", () => {
+      const r = setup().run("auth-broker", { ...NONE, ...GH });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual([
+        "GOOGLE_CLIENT_SECRET",
+        "BROKER_STATE_KEY",
+        ...GH_NAMES,
+      ]);
+      expect(r.out).not.toContain("MARK");
+      expect(r.err).not.toContain("MARK");
+      clean(r);
+    });
+
+    it("Slack pair only: both are put as secrets and read back", () => {
+      const r = setup().run("auth-broker", { ...NONE, ...SL });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual([
+        "GOOGLE_CLIENT_SECRET",
+        "BROKER_STATE_KEY",
+        ...SL_NAMES,
+      ]);
+      clean(r);
+    });
+
+    it("both pairs: all four are put and the read-back is the exact six", () => {
+      const r = setup().run("auth-broker", { ...GH, ...SL });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual([
+        "GOOGLE_CLIENT_SECRET",
+        "BROKER_STATE_KEY",
+        ...GH_NAMES,
+        ...SL_NAMES,
+      ]);
+      clean(r);
+    });
+
+    it("a re-run on a Worker that has the pairs puts them again (rotation) and passes", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: { "oa-p-auth-broker": [...BASE, ...GH_NAMES, ...SL_NAMES] },
+      }).run("auth-broker", { ...GH, ...SL });
+      expect(r.code, r.err).toBe(0);
+      expect(puts(r.log)).toEqual([
+        "GOOGLE_CLIENT_SECRET",
+        ...GH_NAMES,
+        ...SL_NAMES,
+      ]);
+    });
+
+    for (const [label, half] of [
+      ["GitHub id without its secret", { GITHUB_MCP_CLIENT_ID: "gh-id" }],
+      [
+        "GitHub secret without its id",
+        { GITHUB_MCP_CLIENT_SECRET: "gh-secret" },
+      ],
+      ["Slack id without its secret", { SLACK_MCP_CLIENT_ID: "sl-id" }],
+      ["Slack secret without its id", { SLACK_MCP_CLIENT_SECRET: "sl-secret" }],
+    ] as const) {
+      for (const verify of ["", "1"]) {
+        it(`refuses ${label} before any wrangler call (${verify ? "verify only" : "deploy"})`, () => {
+          const r = setup().run("auth-broker", {
+            ...NONE,
+            ...half,
+            VERIFY_ONLY: verify,
+          });
+          expect(r.code).toBe(1);
+          expect(r.err).toContain("must be set together");
+          expect(r.log.filter((l) => /^(pnpm|wrapper) /.test(l))).toEqual([]);
+          expect(puts(r.log)).toEqual([]);
+          expect(r.out + r.err).not.toMatch(/-secret|MARK/);
+        });
+      }
+    }
+
+    it("a half pair beside a whole one still refuses, and puts nothing", () => {
+      const r = setup().run("auth-broker", {
+        ...NONE,
+        ...GH,
+        SLACK_MCP_CLIENT_ID: "sl-id",
+      });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "SLACK_MCP_CLIENT_ID and SLACK_MCP_CLIENT_SECRET must be set together",
+      );
+      expect(puts(r.log)).toEqual([]);
+      expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
+    });
+
+    it("the read-back refuses an unexpected secret name", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: { "oa-p-auth-broker": [...BASE, "EXTRA_SECRET"] },
+      }).run("auth-broker", { GOOGLE_CLIENT_SECRET: "", ...NONE });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("oa-p-auth-broker secrets are");
+      expect(r.err).toContain("EXTRA_SECRET");
+    });
+
+    it("the read-back refuses a configured preset's secrets on a Worker when none is configured", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: { "oa-p-auth-broker": [...BASE, ...GH_NAMES] },
+      }).run("auth-broker", { ...NONE, GOOGLE_CLIENT_SECRET: "" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("oa-p-auth-broker secrets are");
+      expect(r.err).toContain("GITHUB_MCP_CLIENT_ID");
+    });
+
+    it("the read-back refuses an extra name beside a configured pair", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: {
+          "oa-p-auth-broker": [...BASE, ...GH_NAMES, "SLACK_MCP_CLIENT_ID"],
+        },
+      }).run("auth-broker", { ...NONE, ...GH });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("oa-p-auth-broker secrets are");
+      expect(r.err).toContain("SLACK_MCP_CLIENT_ID");
+    });
+
+    it("verify only: a given pair must already be on the Worker, and is not put", () => {
+      const ok = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: { "oa-p-auth-broker": [...BASE, ...GH_NAMES] },
+      }).run("auth-broker", { ...NONE, ...GH, VERIFY_ONLY: "1" });
+      expect(ok.code, ok.err).toBe(0);
+      expect(puts(ok.log)).toEqual([]);
+      const missing = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: { "oa-p-auth-broker": BASE },
+      }).run("auth-broker", { ...NONE, ...GH, VERIFY_ONLY: "1" });
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain("oa-p-auth-broker secrets are");
+    });
+  });
+
   it("auth-broker: the Google secret only when given or absent", () => {
     const keep = setup({
       exists: ["oa-p-auth-broker"],

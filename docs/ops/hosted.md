@@ -189,6 +189,23 @@ Public values only. The client secrets live in the user's password manager until
 | staging | `open-artifacts-staging` | Directory (P3 directory sync; on `oa-<p>-directory-broker`, not on the auth broker) | `1032390278908-keuivn889b7c1rrisf4rbbgdtpu876vm.apps.googleusercontent.com` | `https://directory.open-artifacts-staging.app/google/directory/callback` |
 | prod | not created yet | | | |
 
+### Connector presets: GitHub and Slack MCP OAuth apps (#1080)
+
+The auth broker also brokers the GitHub and Slack MCP connector presets. Each preset needs an OAuth app of its own per env, and the broker reads its credentials from four **optional** secrets of the env's deploy Environment (`hosted-staging-deploy`, `hosted-prod-deploy`): `GITHUB_MCP_CLIENT_ID`, `GITHUB_MCP_CLIENT_SECRET`, `SLACK_MCP_CLIENT_ID` and `SLACK_MCP_CLIENT_SECRET`. The public `apps/auth-broker/wrangler.jsonc` declares no var for them, so the ids are Worker secrets too (a plain var would not survive a deploy). Create each app with exactly this callback URL:
+
+| Env | Preset | Callback URL |
+|---|---|---|
+| prod | GitHub | `https://auth.open-artifacts.app/connectors/github/callback` |
+| prod | Slack | `https://auth.open-artifacts.app/connectors/slack/callback` |
+| staging | GitHub | `https://auth.open-artifacts-staging.app/connectors/github/callback` |
+| staging | Slack | `https://auth.open-artifacts-staging.app/connectors/slack/callback` |
+
+How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`, run by both `deploy-hosted-platform.yml` and the `release.yml` deploy steps through `scripts/ops/deploy-env.sh`, which get the same four secrets):
+
+- **A preset's id and secret come together or not at all.** Only one of a pair set is refused, loudly, before anything is deployed or put (`deploy-env.sh` refuses it first, before any target runs; the target refuses it again). Neither set is a clean deploy: the preset stays `not_configured`.
+- **A given pair is put on every run** (rotation is a re-run with the new values), after the Worker exists, on stdin only: never in argv, a file or the log. An unset preset is left alone.
+- **The secret-name read-back is exact.** It accepts only `BROKER_STATE_KEY` and `GOOGLE_CLIENT_SECRET`, plus the pair of each preset whose secrets this run was given, and refuses any other name, extra or missing. To un-configure a preset, delete its two secrets from the Worker (`wrangler secret delete <name> --env <env>`) and from the Environment; a run without a pair that finds its secrets on the Worker fails the read-back.
+
 ## Directory broker: one-time deploy per env (gated)
 
 `apps/directory-broker` is the hosted Google Directory consent broker on `directory.<app zone>`. It holds the Directory client secret; its registry (`DIRECTORY_REGISTRY`, public keys only) is read, never written, and it never binds the auth broker's `BROKER_REGISTRY`, so a compromised directory Worker can't plant sign-in trust anchors. Its config has no routes, custom domains or `workers.dev`, and no top-level name or `main`, so a deploy without `--env` is refused, even with `--name` (tests pin all of it). **Always deploy through the wrapper, and never pass an entry point.** Observability (Workers Logs) is off in each env and must stay off, because it records full URLs and the callback URL carries the OAuth code and state. **Deploys go through `deploy-hosted-platform.yml`** (see "Platform Workers through CI"); the steps here are the reference for what it does and checks.
@@ -530,6 +547,10 @@ Each env has its own GitHub Environment, `hosted-staging-deploy` or `hosted-prod
 | `CLOUDFLARE_API_TOKEN` | The env's one Cloudflare token. It is user-owned (My Profile > API Tokens), rolled in the dashboard and pasted here, with exactly these scopes: Account (the hosted account): Workers Scripts Edit, Workers KV Storage Edit, D1 Edit, Workers R2 Storage Edit, Turnstile Edit, Queues Edit, Workflows Edit, Secrets Store Edit. Zone (Include > Specific zone, the env's two zones only: `open-artifacts.app` and `open-artifacts.page` for prod): Zone Read, Zone Settings Edit, DNS Edit, Workers Routes Edit. Every Cloudflare call in `deploy-hosted-platform` and `hosted-ops` uses it: the deploys, the zones, the resource id and Turnstile lookups, and R2 (its S3 key is derived from it in the run) |
 | `GOOGLE_CLIENT_SECRET` | The env's sign-in client secret |
 | `GOOGLE_DIRECTORY_CLIENT_SECRET` | The env's Directory client secret |
+| `GITHUB_MCP_CLIENT_ID` | Optional, with `GITHUB_MCP_CLIENT_SECRET`: the client id of the env's GitHub OAuth App for the GitHub MCP connector preset (callback below). Put on `oa-<p>-auth-broker` as a Worker secret. |
+| `GITHUB_MCP_CLIENT_SECRET` | Optional, with `GITHUB_MCP_CLIENT_ID`: that GitHub OAuth App's client secret. |
+| `SLACK_MCP_CLIENT_ID` | Optional, with `SLACK_MCP_CLIENT_SECRET`: the client id of the env's Slack app for the Slack MCP connector preset (callback below). Put on `oa-<p>-auth-broker` as a Worker secret. |
+| `SLACK_MCP_CLIENT_SECRET` | Optional, with `SLACK_MCP_CLIENT_ID`: that Slack app's client secret. |
 | `ADMIN_IDENTITIES` | The admin allowlist, `email:sub` pairs joined by commas on one line (#1007). The provisioning deploy refuses without it, puts it on `oa-<p>-provisioning` on every run (stdin only, never printed) and checks the secret by name. Never committed. |
 
 Everything else CI derives, and fails closed:

@@ -19,6 +19,12 @@
 #   auth-broker      BROKER_REGISTRY_ID GOOGLE_CLIENT_ID [GOOGLE_CLIENT_SECRET]
 #                    BROKER_PIN_FILE (main's packages/provision/src/wfp.ts: the
 #                    client must equal its BROKER_GOOGLE_CLIENT_ID[<env>])
+#                    [GITHUB_MCP_CLIENT_ID GITHUB_MCP_CLIENT_SECRET]
+#                    [SLACK_MCP_CLIENT_ID SLACK_MCP_CLIENT_SECRET] (#1080, the
+#                    connector presets' OAuth apps: each preset's pair is given
+#                    whole or not at all, both put as Worker secrets; a half
+#                    pair is refused before anything changes; neither given
+#                    leaves the preset not_configured)
 #   directory-broker DIRECTORY_REGISTRY_ID GOOGLE_DIRECTORY_CLIENT_ID GOOGLE_DIRECTORY_CLIENT_SECRET
 #   provision-token  SECRETS_STORE_ID (reads only: the user pastes the secret)
 #   provisioner      PLATFORM_DB_ID SECRETS_STORE_ID SIGNUP_DAILY_CAP SIGNUPS_ENABLED WELCOME_FROM
@@ -1382,6 +1388,22 @@ case "$target" in
     pin="$(broker_pin)" || { echo "can't read BROKER_GOOGLE_CLIENT_ID[$env] from $BROKER_PIN_FILE; refusing" >&2; exit 1; }
     [ "$pin" != null ] || { echo "BROKER_GOOGLE_CLIENT_ID[$env] is null in provision: pin the client first; refusing" >&2; exit 1; }
     [ "$pin" = "$GOOGLE_CLIENT_ID" ] || { echo "GOOGLE_CLIENT_ID differs from provision's BROKER_GOOGLE_CLIENT_ID[$env] ($pin); refusing" >&2; exit 1; }
+    # The connector presets' OAuth apps (#1080), before anything is deployed:
+    # a preset's id and secret are set together or not at all. Both are Worker
+    # secrets (the public wrangler.jsonc declares no var for either, so a var
+    # would not survive a deploy). CONNECTOR_SECRETS is the exact set of extra
+    # secret names the read-back below expects.
+    CONNECTOR_SECRETS=""
+    for preset in GITHUB SLACK; do
+      cid="${preset}_MCP_CLIENT_ID"
+      csec="${preset}_MCP_CLIENT_SECRET"
+      if [ -n "${!cid:-}" ] && [ -n "${!csec:-}" ]; then
+        CONNECTOR_SECRETS="$CONNECTOR_SECRETS $cid $csec"
+      elif [ -n "${!cid:-}" ] || [ -n "${!csec:-}" ]; then
+        echo "$cid and $csec must be set together: only one is set; refusing" >&2
+        exit 1
+      fi
+    done
     # No secret given and none there (a new Worker has none): refuse before
     # deploying, so no broker runs without its client secret.
     if [ -z "${GOOGLE_CLIENT_SECRET:-}" ] && [ -z "$VERIFY_ONLY" ]; then
@@ -1408,6 +1430,10 @@ case "$target" in
     if ! grep -qx BROKER_STATE_KEY <<< "$have" && secret_absent oa-$P-auth-broker BROKER_STATE_KEY; then
       openssl rand -base64 32 | put_secret oa-$P-auth-broker auth-broker BROKER_STATE_KEY
     fi
+    # Given presets only: put (rotation is a re-run), ids and secrets alike.
+    for n in $CONNECTOR_SECRETS; do
+      printf '%s' "${!n}" | put_secret oa-$P-auth-broker auth-broker "$n"
+    done
     # Single tagged deploy (or final tagged deploy after bootstrap secrets).
     BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
       deploy auth-broker
@@ -1417,7 +1443,11 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "BROKER_ORIGIN") | .text' "https://auth.$ZONE" "BROKER_ORIGIN"
     expect "$S" '.result.observability.enabled // false' false "observability"
     names="$(secret_names oa-$P-auth-broker | sort | tr '\n' ' ')"
-    [ "$names" = "BROKER_STATE_KEY GOOGLE_CLIENT_SECRET " ] || { echo "oa-$P-auth-broker secrets are '$names'" >&2; exit 1; }
+    # Exactly the base two plus each given preset's pair: no other name, none
+    # missing (an unset preset's secrets on the Worker are refused too).
+    # shellcheck disable=SC2086
+    want_names="$(printf '%s\n' BROKER_STATE_KEY GOOGLE_CLIENT_SECRET $CONNECTOR_SECRETS | sort | tr '\n' ' ')"
+    [ "$names" = "$want_names" ] || { echo "oa-$P-auth-broker secrets are '${names% }'; want '${want_names% }'" >&2; exit 1; }
     ;;
   directory-broker)
     need DIRECTORY_REGISTRY_ID; need GOOGLE_DIRECTORY_CLIENT_ID
