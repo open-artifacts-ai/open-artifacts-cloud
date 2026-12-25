@@ -951,7 +951,7 @@ describe("semantic compatibility", () => {
     expect(report(bootstrap, next, new Set([file, other])).ok).toBe(false);
   });
 
-  it("limits analytics.onboarding GA retirement (open-artifacts#5083 / #5877) to the exact entry", () => {
+  it("allows only the exact analytics.onboarding flag removal (open-artifacts#5083 / #5877) without relaxing route or tool gates", () => {
     const key = "analytics.onboarding";
     const meta = { defaultEnabled: false, tier: "internal" } as const;
     const sibling = {
@@ -977,19 +977,24 @@ describe("semantic compatibility", () => {
       expect(report(wrongBase, next).ok, JSON.stringify(badMeta)).toBe(false);
     }
 
-    // Negative: mutating an unrelated route while retiring analytics.onboarding fails closed.
-    const route = "GET /api/v1/artifacts";
-    const beforeWithRoute = contract({
+    // Negative: removing analytics.onboarding never allows relaxing a route or tool gate.
+    const rule = { auth: "artifact", action: "edit" } as const;
+    const gated = { ...rule, runtimeFlags: [key] };
+    const route = "POST /api/v1/artifacts/:id";
+    const before = contract({
       ...base,
-      routes: {
-        [route]: { auth: "user", runtimeFlags: ["analytics.mcp_tracking"] },
-      },
+      routes: { [route]: gated },
+      tools: { update_artifact: gated },
     });
-    const afterWithRoute = contract({
+    const after = contract({
       ...next,
-      routes: { [route]: { auth: "user" } },
+      routes: { [route]: rule },
+      tools: { update_artifact: rule },
     });
-    expect(report(beforeWithRoute, afterWithRoute).ok).toBe(false);
+    const outcome = report(before, after);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.text).toContain(`review change routes ${route}`);
+    expect(outcome.text).toContain("review change tools update_artifact");
   });
 
   it("limits #1048 reviewed binding additions, challenge route narrowing, allocation routes, and retired flag removals to exact entries", () => {
