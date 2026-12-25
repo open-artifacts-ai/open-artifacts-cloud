@@ -1,4 +1,9 @@
-import type { TelemetryFlagValue } from "@oa/provision/telemetry";
+import type {
+  DomainCheckItem,
+  DomainHealthReport,
+  TelemetryAiFeature,
+  TelemetryFlagValue,
+} from "@oa/provision/telemetry";
 import type { AuditEntry } from "@oa/provisioning-contract";
 import {
   Button,
@@ -19,6 +24,7 @@ import {
   type ImpersonationStartResult,
   type InstallTelemetryResponse,
   runInstallBrokerCheck,
+  runInstallDomainCheck,
   type SupportAccessMember,
   startInstallImpersonation,
 } from "../api/observability";
@@ -29,6 +35,7 @@ import {
   fmtBytes,
   fmtBytesParts,
   fmtDayMonthClock,
+  fmtDayYear,
   fmtInt,
   fmtRelParts,
   fmtRelShort,
@@ -62,6 +69,38 @@ export const DETAIL_TABS = [
 ] as const;
 
 export type DetailTabId = (typeof DETAIL_TABS)[number]["id"];
+
+const AI_FEATURE_LABELS: Record<TelemetryAiFeature, string> = {
+  assistant: "Search and answers",
+  capture: "Auto filing",
+  memory: "Memory",
+  other: "Other",
+};
+
+const FORMAT_LABELS: Record<string, string> = {
+  html: "HTML",
+  image: "Images",
+  images: "Images",
+  markdown: "Markdown",
+  md: "Markdown",
+  pdf: "PDF",
+  deck: "Decks",
+  decks: "Decks",
+  slides: "Decks",
+  audio: "Audio",
+  video: "Video",
+  code: "Code",
+  text: "Text",
+  txt: "Text",
+  other: "Other",
+};
+
+function formatDisplayLabel(rawKey: string): string {
+  const key = rawKey.trim().toLowerCase();
+  const mapped = FORMAT_LABELS[key];
+  if (mapped) return mapped;
+  return key.length > 0 ? key.charAt(0).toUpperCase() + key.slice(1) : "Other";
+}
 
 function KpiTile({
   label,
@@ -226,6 +265,17 @@ export function OverviewTelemetry({
           ),
         )
       : null;
+  const dh = telemetry.domainHealth;
+  const emailUnverified =
+    dh?.emailDomain.status === "degraded" ||
+    dh?.emailDomain.status === "error" ||
+    !snap.config.emailEnabled;
+  const domainAlert =
+    dh?.dns.status === "degraded" ||
+    dh?.dns.status === "error" ||
+    dh?.tls.status === "degraded" ||
+    dh?.tls.status === "error";
+
   return (
     <>
       <section className="oa-tiles oa-kpis" aria-label="Key metrics">
@@ -245,9 +295,9 @@ export function OverviewTelemetry({
         />
         <KpiTile label="Storage" value={storage.value} sub={storage.unit} />
         <KpiTile
-          label="Active agents"
-          value={fmtInt(snap.agents.active30d)}
-          sub="30 days"
+          label="Errors, 24h"
+          value={fmtInt(snap.errors.total24h)}
+          warn={snap.errors.total24h > 0}
         />
         <KpiTile
           label="AI credits"
@@ -255,9 +305,18 @@ export function OverviewTelemetry({
           sub={aiPct != null ? "% used" : undefined}
         />
       </section>
-      {!snap.config.emailEnabled && (
+      {emailUnverified && (
         <p className="oa-banner oa-banner-warn" role="status">
-          <strong>Email sending isn't enabled.</strong> Invites won't be sent.{" "}
+          <strong>Email sending domain isn't verified.</strong> Invites may land
+          in spam.{" "}
+          <button type="button" className="oa-link" onClick={onOpenDiagnostics}>
+            See diagnostics.
+          </button>
+        </p>
+      )}
+      {domainAlert && (
+        <p className="oa-banner oa-banner-warn" role="status">
+          <strong>DNS or TLS check needs attention.</strong>{" "}
           <button type="button" className="oa-link" onClick={onOpenDiagnostics}>
             See diagnostics.
           </button>
@@ -453,7 +512,7 @@ export function FeaturesTab({
               <dd>{plan}</dd>
             </div>
             <div>
-              <dt>Active members</dt>
+              <dt>Seats</dt>
               <dd>{fmtInt(snap.members.active)}</dd>
             </div>
             <div>
@@ -549,32 +608,47 @@ export function UsageTab({
 
   const creditBars = snap.aiCredits.configured
     ? (() => {
-        const used = snap.aiCredits.used30dCents;
         const balance = Math.max(0, snap.aiCredits.balanceCents);
+        const byFeature = snap.aiCredits.byFeature;
+        if (byFeature.length > 0) {
+          const featureSum = byFeature.reduce(
+            (acc: number, item) => acc + item.used30dCents,
+            0,
+          );
+          const denom = Math.max(
+            1,
+            snap.aiCredits.monthlyLimitCents ?? featureSum + balance,
+          );
+          return [
+            ...byFeature.map((item) => ({
+              label: AI_FEATURE_LABELS[item.feature],
+              display: fmtUsdCents(item.used30dCents),
+              pct: (item.used30dCents / denom) * 100,
+            })),
+            {
+              label: "Left",
+              display: fmtUsdCents(snap.aiCredits.balanceCents),
+              pct: (balance / denom) * 100,
+            },
+          ];
+        }
+        const used = snap.aiCredits.used30dCents;
         const denom = Math.max(
           1,
           snap.aiCredits.monthlyLimitCents ?? used + balance,
         );
-        const rows = [
+        return [
           {
             label: "Used (30 days)",
             display: fmtUsdCents(used),
             pct: (used / denom) * 100,
           },
           {
-            label: "Balance",
+            label: "Left",
             display: fmtUsdCents(snap.aiCredits.balanceCents),
             pct: (balance / denom) * 100,
           },
         ];
-        if (snap.aiCredits.monthlyLimitCents !== null) {
-          rows.push({
-            label: "Monthly limit",
-            display: fmtUsdCents(snap.aiCredits.monthlyLimitCents),
-            pct: 100,
-          });
-        }
-        return rows;
       })()
     : null;
 
@@ -676,7 +750,7 @@ export function UsageTab({
           points={snap.sparklines30d.activeMembers}
         />
         <SparklineTile
-          title="Agent activity"
+          title="Agent sessions"
           total={fmtInt(agentSum)}
           points={snap.sparklines30d.agentActivity}
         />
@@ -705,7 +779,7 @@ export function UsageTab({
           <p className="oa-note">Support access is disabled on this install.</p>
         ) : telemetry.supportAccess.members.length === 0 ? (
           <p className="oa-note">
-            No active support access grants. A member must allow support access
+            No workspace members available. A member must allow support access
             in their settings first.
           </p>
         ) : (
@@ -720,20 +794,20 @@ export function UsageTab({
               </TableHeader>
               <TableBody>
                 {telemetry.supportAccess.members.map((m) => (
-                  <TableRow key={m.grantId}>
-                    <TableCell className="oa-mono">{m.label}</TableCell>
+                  <TableRow key={m.grantId ?? m.userId}>
+                    <TableCell>{m.label}</TableCell>
                     <TableCell>
                       {m.status === "live" && m.impersonationExpiresAt ? (
                         <span className="oa-st" data-tone="info">
                           Live session until{" "}
                           {fmtDayMonthClock(m.impersonationExpiresAt)}
                         </span>
-                      ) : m.allowed ? (
+                      ) : m.allowed && m.allowedUntil ? (
                         <span className="oa-st" data-tone="success">
                           Allowed until {fmtDayMonthClock(m.allowedUntil)}
                         </span>
                       ) : (
-                        <span className="oa-note">Not allowed</span>
+                        <span className="oa-note">No access grant</span>
                       )}
                     </TableCell>
                     <TableCell>
@@ -883,13 +957,25 @@ export function StorageTab({
       : { value: "–", unit: "" };
   const filesParts = fmtBytesParts(st.storedBytesTotal);
   const vecParts = fmtVectorsParts(st.vectorCount);
-  const formatEntries = Object.entries(st.byFormat).sort(
+
+  // Merge aliased format keys under human-readable labels (e.g. image/images -> Images).
+  const byLabel = new Map<string, { bytes: number; count: number }>();
+  for (const [rawKey, bucket] of Object.entries(st.byFormat)) {
+    const label = formatDisplayLabel(rawKey);
+    const prev = byLabel.get(label);
+    byLabel.set(label, {
+      bytes: (prev?.bytes ?? 0) + bucket.bytes,
+      count: (prev?.count ?? 0) + bucket.count,
+    });
+  }
+  const formatEntries = [...byLabel.entries()].sort(
     ([, a], [, b]) => b.bytes - a.bytes,
   );
   const typeTotal = Math.max(
     1,
     formatEntries.reduce((acc: number, [, b]) => acc + b.bytes, 0),
   );
+
   return (
     <>
       <section className="oa-tiles oa-kpis" aria-label="Storage summary">
@@ -940,6 +1026,10 @@ export function StorageTab({
               <dd>{fmtInt(st.vectorCount)}</dd>
             </div>
             <div>
+              <dt>Dimensions</dt>
+              <dd>{fmtInt(st.vectorDimensions)}</dd>
+            </div>
+            <div>
               <dt>Waiting to index</dt>
               <dd>{fmtInt(st.vectorPendingCount)}</dd>
             </div>
@@ -963,6 +1053,14 @@ export function StorageTab({
               <dt>Purged after</dt>
               <dd>{st.trashRetentionDays} days</dd>
             </div>
+            <div>
+              <dt>Next purge</dt>
+              <dd>
+                {st.nextPurgeAt != null
+                  ? `${fmtDayMonthClock(st.nextPurgeAt)} UTC`
+                  : "–"}
+              </dd>
+            </div>
           </dl>
         </section>
       </div>
@@ -972,9 +1070,9 @@ export function StorageTab({
           <p className="oa-note">No stored files yet.</p>
         ) : (
           <BarList
-            items={formatEntries.map(([fmt, bucket]) => ({
-              label: fmt.toUpperCase(),
-              display: `${fmtBytes(bucket.bytes)} (${fmtInt(bucket.count)})`,
+            items={formatEntries.map(([label, bucket]) => ({
+              label,
+              display: fmtBytes(bucket.bytes),
               pct: (bucket.bytes / typeTotal) * 100,
             }))}
           />
@@ -982,6 +1080,21 @@ export function StorageTab({
       </section>
     </>
   );
+}
+
+function domainTone(item: DomainCheckItem | undefined): Tone {
+  if (!item) return "muted";
+  if (item.status === "ok") return "success";
+  if (item.status === "pending" || item.status === "degraded") return "warning";
+  if (item.status === "error") return "danger";
+  return "muted";
+}
+
+function tlsLabel(item: DomainCheckItem | undefined): string {
+  if (!item) return "Unknown";
+  if (item.status === "ok" && item.validUntil)
+    return `Valid until ${fmtDayYear(item.validUntil)}`;
+  return item.detail;
 }
 
 function auditReason(e: AuditEntry): string {
@@ -994,6 +1107,7 @@ const AUDIT_SHORT_LABEL: Record<string, string> = {
   "telemetry.read": "Telemetry read",
   "telemetry.refresh": "Telemetry refreshed",
   "diagnostics.broker_check": "Broker check",
+  "diagnostics.domain_check": "Domain check",
   "impersonation.start": "View as user started",
   "impersonation.refused": "View as user refused",
 };
@@ -1014,6 +1128,7 @@ export function DiagnosticsTab({
 }) {
   const qc = useQueryClient();
   const [broker, setBroker] = useState<BrokerCheckResult | null>(null);
+  const [liveDomain, setLiveDomain] = useState<DomainHealthReport | null>(null);
   const brokerCheck = useMutation({
     mutationFn: () => runInstallBrokerCheck(install.id),
     onSuccess: (res) => {
@@ -1021,8 +1136,16 @@ export function DiagnosticsTab({
       void qc.invalidateQueries({ queryKey: ["audit"] });
     },
   });
+  const domainCheck = useMutation({
+    mutationFn: () => runInstallDomainCheck(install.id),
+    onSuccess: (res) => {
+      setLiveDomain(res);
+      void qc.invalidateQueries({ queryKey: ["audit"] });
+    },
+  });
   const auditLog = useQuery(auditQuery({ installId: install.id }));
   const snap = telemetry?.snapshot;
+  const dh = liveDomain ?? telemetry?.domainHealth ?? null;
 
   return (
     <>
@@ -1065,81 +1188,105 @@ export function DiagnosticsTab({
             </dd>
           </div>
           <div>
-            <dt>Email</dt>
+            <dt>DNS</dt>
             <dd>
-              {snap ? (
-                <span
-                  className="oa-st"
-                  data-tone={snap.config.emailEnabled ? "success" : "warning"}
-                >
-                  {snap.config.emailEnabled ? "Enabled" : "Not enabled"}
-                </span>
-              ) : (
-                <span className="oa-note">
-                  Unavailable on{" "}
-                  <span className="oa-mono">
-                    {telemetry?.availability.version ??
-                      install.version ??
-                      "unknown"}
+              <span className="oa-check-row">
+                {dh ? (
+                  <span className="oa-st" data-tone={domainTone(dh.dns)}>
+                    {dh.dns.detail}
                   </span>
+                ) : (
+                  <span className="oa-st" data-tone="muted">
+                    Unknown
+                  </span>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={domainCheck.isPending}
+                  onClick={() => domainCheck.mutate()}
+                >
+                  {domainCheck.isPending ? "Checking…" : "Check domains"}
+                </Button>
+              </span>
+              {domainCheck.isError && (
+                <span className="oa-help oa-help-bad" role="alert">
+                  {errorCopy(domainCheck.error)}
                 </span>
               )}
             </dd>
           </div>
           <div>
-            <dt>Directory sync</dt>
+            <dt>TLS</dt>
             <dd>
-              {snap ? (
-                <span
-                  className="oa-st"
-                  data-tone={
-                    snap.config.directoryMode === "sync_google"
-                      ? "success"
-                      : snap.config.directoryMode === "sync_frozen"
-                        ? "warning"
-                        : "muted"
-                  }
-                >
-                  {directoryModeLabel(
-                    snap.config.directoryMode,
-                    snap.config.directoryStatus,
-                  )}
+              {dh ? (
+                <span className="oa-st" data-tone={domainTone(dh.tls)}>
+                  {tlsLabel(dh.tls)}
                 </span>
               ) : (
-                <span className="oa-note">
-                  Unavailable on{" "}
-                  <span className="oa-mono">
-                    {telemetry?.availability.version ??
-                      install.version ??
-                      "unknown"}
-                  </span>
+                <span className="oa-st" data-tone="muted">
+                  Unknown
                 </span>
               )}
             </dd>
           </div>
           <div>
-            <dt>Active credentials</dt>
+            <dt>Email domain</dt>
             <dd>
-              {snap ? (
-                <>
-                  {fmtInt(snap.agents.oauthGrantsActive)} OAuth ·{" "}
-                  {fmtInt(snap.agents.patsActive)} PATs ·{" "}
-                  {fmtInt(snap.agents.streamKeysActive)} stream keys
-                </>
+              {dh ? (
+                <span className="oa-st" data-tone={domainTone(dh.emailDomain)}>
+                  {dh.emailDomain.detail}
+                </span>
               ) : (
-                <span className="oa-note">
-                  Unavailable on{" "}
-                  <span className="oa-mono">
-                    {telemetry?.availability.version ??
-                      install.version ??
-                      "unknown"}
-                  </span>
+                <span className="oa-st" data-tone="muted">
+                  Unknown
                 </span>
               )}
             </dd>
           </div>
         </dl>
       </section>
+
+      <h2>Errors by code</h2>
+      {!snap ? (
+        <section className="oa-card">
+          <p className="oa-note">
+            Unavailable on{" "}
+            <span className="oa-mono">
+              {telemetry?.availability.version ?? install.version ?? "unknown"}
+            </span>
+            . Upgrade the install to see this.
+          </p>
+        </section>
+      ) : snap.errors.byCode.length === 0 ? (
+        <section className="oa-card">
+          <p className="oa-note">No errors in the last 7 days.</p>
+        </section>
+      ) : (
+        <div className="oa-tablewrap nums">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Code</TableHead>
+                <TableHead>24 hours</TableHead>
+                <TableHead>7 days</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {snap.errors.byCode.map((e) => (
+                <TableRow key={e.code}>
+                  <TableCell>
+                    <code>{e.code}</code>
+                  </TableCell>
+                  <TableCell>{fmtInt(e.count24h)}</TableCell>
+                  <TableCell>{fmtInt(e.count7d)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
 
       <h2>Operator audit log</h2>
       {auditLog.data && auditLog.data.items.length === 0 ? (

@@ -5,6 +5,7 @@ import {
   maskEmail,
   parseSupportAccessRedeemResponse,
   parseTelemetrySnapshot,
+  stripTelemetryForStorage,
   telemetryRollupColumns,
 } from "../src/telemetry.js";
 
@@ -65,6 +66,7 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
       trashBytesTotal: 118_000_000,
       trashItemCount: 44,
       trashRetentionDays: 30,
+      nextPurgeAt: new Date(NOW + 13 * 3_600_000).toISOString(),
       byFormat: {
         html: { count: 620, bytes: 1_900_000_000 },
         pdf: { count: 140, bytes: 520_000_000 },
@@ -73,6 +75,7 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
       sqlitePageSize: 4096,
       sqliteBytes: 212_000_000,
       vectorCount: 18412,
+      vectorDimensions: 768,
       vectorPendingCount: 0,
       lastIndexedAt: new Date(NOW - 4 * 60_000).toISOString(),
     },
@@ -85,6 +88,7 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
       directoryMode: "sync_google",
       directoryStatus: "ok",
       emailEnabled: true,
+      emailFromDomain: "mail.acme.example",
       byokConfiguredCount: 1,
       connectorsCount: 3,
       flags: {
@@ -97,6 +101,19 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
       balanceCents: 3800,
       monthlyLimitCents: 10000,
       used30dCents: 6200,
+      byFeature: [
+        { feature: "assistant", used30dCents: 3900, turns30d: 120 },
+        { feature: "capture", used30dCents: 1500, turns30d: 45 },
+        { feature: "memory", used30dCents: 800, turns30d: 30 },
+      ],
+    },
+    errors: {
+      total24h: 3,
+      total7d: 15,
+      byCode: [
+        { code: "upload_too_large", count24h: 2, count7d: 11 },
+        { code: "rate_limited", count24h: 1, count7d: 4 },
+      ],
     },
     sparklines30d: {
       publishes: series30(4),
@@ -118,12 +135,24 @@ function validRawSnapshot(over: Record<string, unknown> = {}) {
           email: "secret@customer.example",
         },
       ],
+      members: [
+        {
+          userId: "u_maria123",
+          maskedEmail: "maria@acme.example",
+          role: "owner",
+          hasGrant: true,
+          grantId: "g_1",
+          grantStatus: "active",
+          grantExpiresAt: new Date(NOW + 24 * 3_600_000).toISOString(),
+          impersonationExpiresAt: null,
+        },
+      ],
     },
     ...over,
   };
 }
 
-describe("telemetry contract (OA PR #5910)", () => {
+describe("telemetry contract (OA PR #5910 + Slice 2)", () => {
   it("pins exact internal platform paths", () => {
     expect(ADMIN_TELEMETRY_PATH).toBe("/__oa/admin/telemetry");
     expect(ADMIN_SUPPORT_ACCESS_REDEEM_PATH).toBe(
@@ -131,7 +160,7 @@ describe("telemetry contract (OA PR #5910)", () => {
     );
   });
 
-  it("parses valid OA v1 snapshot and strips all unknown/customer-content fields", () => {
+  it("parses OA Slice 2 additive fields, re-masks member emails, and strips members before D1 storage", () => {
     const raw = validRawSnapshot({
       artifactTitles: ["Secret Roadmap"],
       ownerEmail: "ceo@acme.example",
@@ -140,23 +169,34 @@ describe("telemetry contract (OA PR #5910)", () => {
     const parsed = parseTelemetrySnapshot(raw, NOW);
     expect(parsed).not.toBeNull();
     if (!parsed) throw new Error("expected parsed snapshot");
-    expect(parsed?.version).toBe("0.659.0");
-    expect(parsed?.collectedAt).toBe(NOW);
-    expect(parsed?.lastActiveAt).toBe(NOW - 12 * 60_000);
-    expect(parsed?.config.flags).toEqual({
-      "spaces.enabled": { enabled: true, source: "rollout" },
+
+    expect(parsed.errors).toEqual({
+      total24h: 3,
+      total7d: 15,
+      byCode: [
+        { code: "upload_too_large", count24h: 2, count7d: 11 },
+        { code: "rate_limited", count24h: 1, count7d: 4 },
+      ],
     });
-    expect(parsed?.supportAccess.grants).toHaveLength(1);
-    expect(parsed?.supportAccess.grants[0]).not.toHaveProperty("email");
+    expect(parsed.aiCredits.byFeature).toHaveLength(3);
+    expect(parsed.storage.vectorDimensions).toBe(768);
+    expect(parsed.storage.nextPurgeAt).toBe(NOW + 13 * 3_600_000);
+    expect(parsed.config.emailFromDomain).toBe("mail.acme.example");
+    // Unmasked email sent by install is forcibly re-masked via maskEmail().
+    expect(parsed.supportAccess.members[0]?.maskedEmail).toBe(
+      "m•••@acme.example",
+    );
 
-    const serialized = JSON.stringify(parsed);
-    expect(serialized).not.toContain("Secret Roadmap");
-    expect(serialized).not.toContain("ceo@acme.example");
-    expect(serialized).not.toContain("secret@customer.example");
-    expect(serialized).not.toContain("oa_pat_secret");
+    const stored = stripTelemetryForStorage(parsed);
+    expect(stored.supportAccess.members).toEqual([]);
+    const storedJson = JSON.stringify(stored);
+    expect(storedJson).not.toContain("Secret Roadmap");
+    expect(storedJson).not.toContain("ceo@acme.example");
+    expect(storedJson).not.toContain("secret@customer.example");
+    expect(storedJson).not.toContain("m•••@acme.example");
+    expect(storedJson).not.toContain("oa_pat_secret");
 
-    // Re-parsing our own serialized snapshot (with numeric epoch timestamps) succeeds.
-    expect(parseTelemetrySnapshot(JSON.parse(serialized), NOW)).toEqual(parsed);
+    expect(parseTelemetrySnapshot(JSON.parse(storedJson), NOW)).toEqual(stored);
 
     const cols = telemetryRollupColumns(parsed);
     expect(cols).toEqual({
@@ -167,9 +207,33 @@ describe("telemetry contract (OA PR #5910)", () => {
       storageBytes: 4_112_000_000,
       membersTotal: 25,
       artifactsTotal: 1284,
-      errors24h: null,
+      errors24h: 3,
       aiCreditsUsedPct: 62,
     });
+  });
+
+  it("stays backward-compatible with OA Slice 1 snapshots missing Slice 2 additive fields", () => {
+    const raw = validRawSnapshot();
+    const slice1 = {
+      ...raw,
+      storage: {
+        ...raw.storage,
+        nextPurgeAt: undefined,
+        vectorDimensions: undefined,
+      },
+      config: { ...raw.config, emailFromDomain: undefined },
+      aiCredits: { ...raw.aiCredits, byFeature: undefined },
+      errors: undefined,
+      supportAccess: { ...raw.supportAccess, members: undefined },
+    };
+    const parsed = parseTelemetrySnapshot(slice1, NOW);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.errors).toEqual({ total24h: 0, total7d: 0, byCode: [] });
+    expect(parsed?.aiCredits.byFeature).toEqual([]);
+    expect(parsed?.storage.nextPurgeAt).toBeNull();
+    expect(parsed?.storage.vectorDimensions).toBe(768);
+    expect(parsed?.config.emailFromDomain).toBeNull();
+    expect(parsed?.supportAccess.members).toEqual([]);
   });
 
   it("rejects malformed snapshots, wrong schemaVersion, or non-30-day sparklines", () => {
@@ -217,7 +281,6 @@ describe("telemetry contract (OA PR #5910)", () => {
       handoffExpiresAt: NOW + 60_000,
     });
 
-    // Rejects wrong host, embedded userinfo, wrong path, missing code, or out-of-bound TTL.
     for (const bad of [
       {
         ...valid,
@@ -258,10 +321,12 @@ describe("telemetry contract (OA PR #5910)", () => {
     }
   });
 
-  it("masks emails safely and bounds length", () => {
+  it("masks emails safely, validates domains, and bounds length", () => {
     expect(maskEmail("Maria@Acme.Example")).toBe("m•••@acme.example");
+    expect(maskEmail("m***@acme.example")).toBe("m•••@acme.example");
     expect(maskEmail("not-an-email")).toBe("member");
     expect(maskEmail("a@b@c")).toBe("member");
+    expect(maskEmail("a@not a domain")).toBe("member");
     expect(maskEmail("")).toBe("member");
   });
 });

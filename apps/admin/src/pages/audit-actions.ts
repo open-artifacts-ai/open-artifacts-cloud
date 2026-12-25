@@ -42,6 +42,7 @@ const VERB: Record<string, string> = {
   "telemetry.read": "read telemetry",
   "telemetry.refresh": "refreshed telemetry",
   "diagnostics.broker_check": "ran a broker check",
+  "diagnostics.domain_check": "ran a domain health check",
   "impersonation.start": "started a View as user session",
   "impersonation.refused": "had View as user refused",
   // The provisioner's step rows (#1136); job.done and job.failed sum them up.
@@ -190,6 +191,7 @@ export const AUDIT_ACTIONS = [
   "telemetry.read",
   "telemetry.refresh",
   "diagnostics.broker_check",
+  "diagnostics.domain_check",
   "impersonation.start",
   "impersonation.refused",
   ...Object.keys(REFUSAL_REASON).map((b) => `${b}.refused`),

@@ -13,6 +13,7 @@ import {
   type AdminObservabilityRpcResponse,
   type InstallTelemetrySnapshot,
   parseTelemetrySnapshot,
+  stripTelemetryForStorage,
   TELEMETRY_GATE_KEY,
   TELEMETRY_INTERVAL_MS,
   TELEMETRY_ROUND_KEY,
@@ -197,7 +198,7 @@ export async function writeTelemetryOutcome(
   now: number,
 ): Promise<void> {
   if (outcome.kind === "ok") {
-    const s = outcome.snapshot;
+    const s = stripTelemetryForStorage(outcome.snapshot);
     const cols = telemetryRollupColumns(s);
     await db
       .prepare(UPSERT_OK)

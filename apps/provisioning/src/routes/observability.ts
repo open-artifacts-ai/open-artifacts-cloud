@@ -1,9 +1,13 @@
 import {
   type AdminObservabilityRpc,
   type AdminObservabilityRpcResponse,
+  type DomainHealthReport,
   type InstallTelemetrySnapshot,
+  maskEmail,
   parseSupportAccessRedeemResponse,
   parseTelemetrySnapshot,
+  stripTelemetryForStorage,
+  type TelemetryMemberRole,
   telemetryRollupColumns,
 } from "@oa/provision/telemetry";
 import { INSTALL_ID_RE } from "@oa/provisioning-contract";
@@ -17,21 +21,25 @@ import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import { loadInReach, type StatusRow } from "../model.js";
 import type { Principal } from "../principal.js";
+import { mayReadPii } from "../services/pii.js";
 
-// Admin-panel install observability, live Refresh, on-demand broker check, and
-// consent-based read-only "View as user" (cloud #1132).
+// Admin-panel install observability, live Refresh, on-demand broker/domain
+// checks, and consent-based read-only "View as user" (cloud #1132).
 //
 //   GET  /api/v1/installs/:id/telemetry
 //   POST /api/v1/installs/:id/telemetry/refresh
 //   POST /api/v1/installs/:id/diagnostics/broker-check
+//   POST /api/v1/installs/:id/diagnostics/domain-check
 //   POST /api/v1/installs/:id/impersonation/start
 
 export const OBSERVABILITY_PATH_RE =
-  /^\/api\/v1\/installs\/([^/%]+)\/(telemetry|telemetry\/refresh|diagnostics\/broker-check|impersonation\/start)$/;
+  /^\/api\/v1\/installs\/([^/%]+)\/(telemetry|telemetry\/refresh|diagnostics\/broker-check|diagnostics\/domain-check|impersonation\/start)$/;
 
 export const REFRESH_WINDOW_MS = 60_000;
 export const REFRESH_MAX_PER_WINDOW = 1;
 const SNAPSHOT_TIMEOUT_MS = 8_000;
+const LIVE_MEMBERS_TIMEOUT_MS = 3_000;
+const DOMAIN_CHECK_TIMEOUT_MS = 4_000;
 const BROKER_CHECK_TIMEOUT_MS = 5_000;
 const IMPERSONATION_TIMEOUT_MS = 8_000;
 
@@ -66,10 +74,11 @@ type TelemetryRow = {
 export interface SupportAccessMember {
   userId: string;
   label: string;
-  grantId: string;
-  status: "active" | "live";
+  role: TelemetryMemberRole | null;
+  grantId: string | null;
+  status: "none" | "active" | "live";
   allowed: boolean;
-  allowedUntil: number;
+  allowedUntil: number | null;
   impersonationExpiresAt: number | null;
 }
 
@@ -170,27 +179,75 @@ function parseStoredSnapshot(
   if (row?.status !== "ok") return null;
   try {
     const parsed: unknown = JSON.parse(row.snapshot_json);
-    return parseTelemetrySnapshot(parsed, row.collected_at, fallbackVersion);
+    const snap = parseTelemetrySnapshot(
+      parsed,
+      row.collected_at,
+      fallbackVersion,
+    );
+    return snap ? stripTelemetryForStorage(snap) : null;
   } catch {
     return null;
   }
 }
 
-function supportAccessFromSnapshot(
-  snapshot: InstallTelemetrySnapshot | null,
+function projectSupportAccess(
+  liveSnapshot: InstallTelemetrySnapshot | null,
+  cachedSnapshot: InstallTelemetrySnapshot | null,
   row: StatusRow,
   p: Principal,
   now: number,
 ): { available: boolean; enabled: boolean; members: SupportAccessMember[] } {
+  const source = liveSnapshot ?? cachedSnapshot;
   if (
     p.kind !== "admin" ||
-    !snapshot ||
+    !source ||
     row.state !== "active" ||
     row.serving_mode !== "serving"
   ) {
     return { available: false, enabled: false, members: [] };
   }
-  const sa = snapshot.supportAccess;
+  const sa = source.supportAccess;
+  // Masked member emails are gated strictly behind the `pii` scope and come
+  // only from a live fetch (never persisted to install_telemetry D1).
+  if (!mayReadPii(p)) {
+    return { available: true, enabled: sa.enabled, members: [] };
+  }
+
+  const liveMembers = liveSnapshot?.supportAccess.members ?? [];
+  if (liveMembers.length > 0) {
+    const members: SupportAccessMember[] = liveMembers.map((m) => {
+      const activeValid =
+        m.grantStatus === "active" &&
+        m.hasGrant &&
+        m.grantExpiresAt !== null &&
+        m.grantExpiresAt > now;
+      const liveValid =
+        m.grantStatus === "live" &&
+        (m.impersonationExpiresAt === null || m.impersonationExpiresAt > now);
+      const status: "none" | "active" | "live" = liveValid
+        ? "live"
+        : activeValid
+          ? "active"
+          : "none";
+      return {
+        userId: m.userId,
+        label: maskEmail(m.maskedEmail.slice(0, 120)),
+        role: m.role,
+        grantId: status === "none" ? null : m.grantId,
+        status,
+        allowed: status === "active",
+        allowedUntil: status === "none" ? null : m.grantExpiresAt,
+        impersonationExpiresAt:
+          status === "live" ? m.impersonationExpiresAt : null,
+      };
+    });
+    // Sort active grants first, then live sessions, then no-grant members.
+    const rank = { active: 0, live: 1, none: 2 } as const;
+    members.sort((a, b) => rank[a.status] - rank[b.status]);
+    return { available: true, enabled: sa.enabled, members };
+  }
+
+  // Fallback for OA Slice 1 installs that expose `grants` without `members`.
   const members: SupportAccessMember[] = [];
   for (const g of sa.grants) {
     const activeValid = g.status === "active" && g.expiresAt > now;
@@ -200,8 +257,8 @@ function supportAccessFromSnapshot(
     if (!activeValid && !liveValid) continue;
     members.push({
       userId: g.userId,
-      // OA support-access grants carry opaque userId only (zero emails).
       label: `Member ${g.userId.slice(0, 8)}`,
+      role: null,
       grantId: g.grantId,
       status: g.status,
       allowed: activeValid,
@@ -209,11 +266,49 @@ function supportAccessFromSnapshot(
       impersonationExpiresAt: g.impersonationExpiresAt,
     });
   }
-  return {
-    available: true,
-    enabled: sa.enabled,
-    members,
-  };
+  return { available: true, enabled: sa.enabled, members };
+}
+
+async function fetchLiveSnapshotBestEffort(
+  obs: AdminObservabilityRpc | undefined,
+  row: StatusRow,
+  now: number,
+): Promise<InstallTelemetrySnapshot | null> {
+  if (
+    !obs ||
+    row.state !== "active" ||
+    row.serving_mode !== "serving" ||
+    !row.app_host
+  ) {
+    return null;
+  }
+  try {
+    const res = await withTimeout(
+      obs.fetchTelemetry(row.install_id),
+      LIVE_MEMBERS_TIMEOUT_MS,
+    );
+    if (res.status !== 200) return null;
+    const raw: unknown = JSON.parse(res.body);
+    return parseTelemetrySnapshot(raw, now, row.version);
+  } catch {
+    return null;
+  }
+}
+
+async function probeDomainBestEffort(
+  obs: AdminObservabilityRpc | undefined,
+  installId: string,
+  emailFromDomain: string | null,
+): Promise<DomainHealthReport | null> {
+  if (!obs || typeof obs.probeDomainHealth !== "function") return null;
+  try {
+    return await withTimeout(
+      obs.probeDomainHealth(installId, emailFromDomain),
+      DOMAIN_CHECK_TIMEOUT_MS,
+    );
+  } catch {
+    return null;
+  }
 }
 
 async function buildTelemetryResponse(
@@ -222,17 +317,49 @@ async function buildTelemetryResponse(
   tel: TelemetryRow | null,
   p: Principal,
   now: number,
+  opts: {
+    obs?: AdminObservabilityRpc;
+    liveSnapshot?: InstallTelemetrySnapshot | null;
+    fetchLiveMembers?: boolean;
+  } = {},
 ) {
-  const snapshot = parseStoredSnapshot(tel, row.version);
-  const billing = (
-    await billingTiersOf(
+  const storedSnapshot = parseStoredSnapshot(tel, row.version);
+  const liveSnapshot =
+    opts.liveSnapshot !== undefined
+      ? opts.liveSnapshot
+      : opts.fetchLiveMembers && p.kind === "admin" && mayReadPii(p)
+        ? await fetchLiveSnapshotBestEffort(opts.obs, row, now)
+        : null;
+
+  // Never include supportAccess.members inside the generic snapshot object;
+  // it is surfaced exclusively via the `pii`-gated `supportAccess.members` field.
+  const snapshot = storedSnapshot
+    ? stripTelemetryForStorage(storedSnapshot)
+    : liveSnapshot
+      ? stripTelemetryForStorage(liveSnapshot)
+      : null;
+
+  const [billingMap, cooldown, domainHealth] = await Promise.all([
+    billingTiersOf(
       env,
       [row.install_id],
       new Map([[row.install_id, row.tier]]),
-    )
-  ).get(row.install_id);
-  const cooldown = await refreshCooldownSeconds(env, row.install_id, p, now);
-  const supportAccess = supportAccessFromSnapshot(snapshot, row, p, now);
+    ),
+    refreshCooldownSeconds(env, row.install_id, p, now),
+    probeDomainBestEffort(
+      opts.obs,
+      row.install_id,
+      snapshot?.config.emailFromDomain ?? null,
+    ),
+  ]);
+  const billing = billingMap.get(row.install_id);
+  const supportAccess = projectSupportAccess(
+    liveSnapshot,
+    snapshot,
+    row,
+    p,
+    now,
+  );
 
   let status: "ok" | "unavailable" | "error" | "empty";
   let reason: string | undefined;
@@ -270,6 +397,7 @@ async function buildTelemetryResponse(
       seats: snapshot ? snapshot.members.active : null,
     },
     links: deepLinksFor(env, row),
+    domainHealth,
     snapshot,
     supportAccess,
   };
@@ -320,9 +448,13 @@ export async function getInstallTelemetry(
     throw new ApiError("forbidden");
   }
   const now = (deps.now ?? Date.now)();
+  const obs = observabilityClient(env, deps);
   const row = await loadInReach(env, installId, p, "all");
   const tel = await loadTelemetryRow(env, installId);
-  const body = await buildTelemetryResponse(env, row, tel, p, now);
+  const body = await buildTelemetryResponse(env, row, tel, p, now, {
+    obs,
+    fetchLiveMembers: true,
+  });
   await audit(env, {
     action: "telemetry.read",
     actor: p,
@@ -354,6 +486,7 @@ export async function refreshInstallTelemetry(
     throw new ApiError("forbidden");
   }
   const now = (deps.now ?? Date.now)();
+  const obs = observabilityClient(env, deps);
   const row = await loadInReach(env, installId, p, "all");
   const existing = await loadTelemetryRow(env, installId);
 
@@ -392,11 +525,13 @@ export async function refreshInstallTelemetry(
       ip,
       detail: { availability: "unavailable", state: row.state },
     });
-    const body = await buildTelemetryResponse(env, row, existing, p, now);
+    const body = await buildTelemetryResponse(env, row, existing, p, now, {
+      obs,
+      liveSnapshot: null,
+    });
     return { status: 200, body };
   }
 
-  const obs = observabilityClient(env, deps);
   if (!obs) {
     await audit(env, {
       action: "telemetry.refresh",
@@ -443,7 +578,10 @@ export async function refreshInstallTelemetry(
       ip,
       detail: { availability: "unavailable", status: res.status },
     });
-    const body = await buildTelemetryResponse(env, row, updated, p, now);
+    const body = await buildTelemetryResponse(env, row, updated, p, now, {
+      obs,
+      liveSnapshot: null,
+    });
     return { status: 200, body };
   }
 
@@ -468,8 +606,8 @@ export async function refreshInstallTelemetry(
   } catch {
     raw = null;
   }
-  const snap = parseTelemetrySnapshot(raw, now, row.version);
-  if (!snap) {
+  const liveSnap = parseTelemetrySnapshot(raw, now, row.version);
+  if (!liveSnap) {
     await audit(env, {
       action: "telemetry.refresh",
       actor: p,
@@ -484,7 +622,9 @@ export async function refreshInstallTelemetry(
     });
   }
 
-  const cols = telemetryRollupColumns(snap);
+  // Strip supportAccess.members before persisting to platform-db D1.
+  const storedSnap = stripTelemetryForStorage(liveSnap);
+  const cols = telemetryRollupColumns(storedSnap);
   await env.PLATFORM_DB.prepare(UPSERT_OK)
     .bind(
       installId,
@@ -497,7 +637,7 @@ export async function refreshInstallTelemetry(
       cols.artifactsTotal,
       cols.errors24h,
       cols.aiCreditsUsedPct,
-      JSON.stringify(snap),
+      JSON.stringify(storedSnap),
       now,
     )
     .run();
@@ -511,7 +651,10 @@ export async function refreshInstallTelemetry(
     ip,
     detail: { availability: "ok" },
   });
-  const body = await buildTelemetryResponse(env, row, updated, p, now);
+  const body = await buildTelemetryResponse(env, row, updated, p, now, {
+    obs,
+    liveSnapshot: liveSnap,
+  });
   return { status: 200, body };
 }
 
@@ -575,6 +718,61 @@ export async function runBrokerCheck(
       status: reachable ? "ok" : "failing",
     },
   };
+}
+
+export async function runDomainCheck(
+  env: Env,
+  p: Principal,
+  installId: string,
+  ip: string,
+  deps: ObservabilityDeps = {},
+): Promise<JsonResult> {
+  if (p.kind !== "admin") {
+    await audit(env, {
+      action: "authz.refused",
+      actor: p,
+      outcome: "refused",
+      code: "forbidden",
+      installId,
+      ip,
+      detail: { action: "diagnostics.domain_check" },
+    }).catch(() => {});
+    throw new ApiError("forbidden");
+  }
+  const row = await loadInReach(env, installId, p, "all");
+  const tel = await loadTelemetryRow(env, installId);
+  const snap = parseStoredSnapshot(tel, row.version);
+  const obs = observabilityClient(env, deps);
+  const report = await probeDomainBestEffort(
+    obs,
+    installId,
+    snap?.config.emailFromDomain ?? null,
+  );
+  if (!report) {
+    await audit(env, {
+      action: "diagnostics.domain_check",
+      actor: p,
+      outcome: "error",
+      code: "unavailable",
+      installId,
+      ip,
+      detail: { reason: "unavailable" },
+    }).catch(() => {});
+    throw new ApiError("unavailable", "Domain health probe unavailable.");
+  }
+  await audit(env, {
+    action: "diagnostics.domain_check",
+    actor: p,
+    outcome: "ok",
+    installId,
+    ip,
+    detail: {
+      dns: report.dns.status,
+      tls: report.tls.status,
+      emailDomain: report.emailDomain.status,
+    },
+  });
+  return { status: 200, body: report };
 }
 
 export async function startImpersonation(
@@ -765,6 +963,9 @@ export async function observabilityApi(
   }
   if (req.method === "POST" && req.sub === "diagnostics/broker-check") {
     return runBrokerCheck(env, p, req.installId, ip, deps);
+  }
+  if (req.method === "POST" && req.sub === "diagnostics/domain-check") {
+    return runDomainCheck(env, p, req.installId, ip, deps);
   }
   if (req.method === "POST" && req.sub === "impersonation/start") {
     return startImpersonation(

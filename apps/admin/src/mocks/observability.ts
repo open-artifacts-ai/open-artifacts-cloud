@@ -1,4 +1,7 @@
-import type { InstallTelemetrySnapshot } from "@oa/provision/telemetry";
+import type {
+  DomainHealthReport,
+  InstallTelemetrySnapshot,
+} from "@oa/provision/telemetry";
 import { HttpResponse, http } from "msw";
 import type {
   BrokerCheckResult,
@@ -10,6 +13,33 @@ const series = (s: number) =>
   Array.from({ length: 30 }, (_, i) =>
     Math.round(8 + 6 * Math.sin(i / 3 + s) + ((i * 7 + s * 5) % 9)),
   );
+
+export function fixtureDomainHealth(
+  installId: string,
+  now: number,
+  over: Partial<DomainHealthReport> = {},
+): DomainHealthReport {
+  return {
+    checkedAt: now,
+    dns: {
+      status: "ok",
+      detail: "Correct",
+      domain: `${installId}.open-artifacts-staging.app`,
+    },
+    tls: {
+      status: "ok",
+      detail: "Active",
+      domain: `${installId}.open-artifacts-staging.app`,
+      validUntil: Date.UTC(2027, 2, 2),
+    },
+    emailDomain: {
+      status: "degraded",
+      detail: "Not verified",
+      domain: "mail.acme.example",
+    },
+    ...over,
+  };
+}
 
 export function fixtureTelemetrySnapshot(
   now: number,
@@ -68,6 +98,7 @@ export function fixtureTelemetrySnapshot(
       trashBytesTotal: 118_000_000,
       trashItemCount: 44,
       trashRetentionDays: 30,
+      nextPurgeAt: now + 13 * 3_600_000,
       byFormat: {
         html: { count: 620, bytes: 1_900_000_000 },
         image: { count: 410, bytes: 1_300_000_000 },
@@ -78,6 +109,7 @@ export function fixtureTelemetrySnapshot(
       sqlitePageSize: 4096,
       sqliteBytes: 212_000_000,
       vectorCount: 18412,
+      vectorDimensions: 768,
       vectorPendingCount: 0,
       lastIndexedAt: now - 4 * 60_000,
     },
@@ -90,6 +122,7 @@ export function fixtureTelemetrySnapshot(
       directoryMode: "sync_google",
       directoryStatus: "ok",
       emailEnabled: true,
+      emailFromDomain: "mail.acme.example",
       byokConfiguredCount: 1,
       connectorsCount: 3,
       flags: {
@@ -103,6 +136,19 @@ export function fixtureTelemetrySnapshot(
       balanceCents: 3800,
       monthlyLimitCents: 10000,
       used30dCents: 6200,
+      byFeature: [
+        { feature: "assistant", used30dCents: 3900, turns30d: 140 },
+        { feature: "capture", used30dCents: 1500, turns30d: 52 },
+        { feature: "memory", used30dCents: 800, turns30d: 28 },
+      ],
+    },
+    errors: {
+      total24h: 3,
+      total7d: 15,
+      byCode: [
+        { code: "upload_too_large", count24h: 2, count7d: 11 },
+        { code: "rate_limited", count24h: 1, count7d: 4 },
+      ],
     },
     sparklines30d: {
       publishes: series(1),
@@ -123,6 +169,7 @@ export function fixtureTelemetrySnapshot(
           impersonationExpiresAt: null,
         },
       ],
+      members: [],
     },
     ...over,
   };
@@ -149,6 +196,7 @@ export function fixtureTelemetryResponse(
       stripeUrl: `https://dashboard.stripe.com/test/search?query=${installId}`,
       settingsUrl: `https://${installId}.open-artifacts-staging.app/settings`,
     },
+    domainHealth: fixtureDomainHealth(installId, now),
     snapshot: snap,
     supportAccess: {
       available: true,
@@ -156,11 +204,22 @@ export function fixtureTelemetryResponse(
       members: [
         {
           userId: "u_maria123",
-          label: "Member u_maria1",
+          label: "m•••@acme.example",
+          role: "owner",
           grantId: "g_support_1",
           status: "active",
           allowed: true,
           allowedUntil: now + 24 * 3_600_000,
+          impersonationExpiresAt: null,
+        },
+        {
+          userId: "u_james456",
+          label: "j•••@acme.example",
+          role: "member",
+          grantId: null,
+          status: "none",
+          allowed: false,
+          allowedUntil: null,
           impersonationExpiresAt: null,
         },
       ],
@@ -191,6 +250,13 @@ export function createObservabilityMock(opts: { now?: () => number } = {}) {
       };
       return HttpResponse.json(out);
     }),
+    http.post(
+      "*/api/v1/installs/:id/diagnostics/domain-check",
+      ({ params }) => {
+        const id = String(params.id);
+        return HttpResponse.json(fixtureDomainHealth(id, nowFn()));
+      },
+    ),
     http.post(
       "*/api/v1/installs/:id/impersonation/start",
       async ({ params }) => {

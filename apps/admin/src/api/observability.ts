@@ -1,14 +1,19 @@
-import type { InstallTelemetrySnapshot } from "@oa/provision/telemetry";
+import type {
+  DomainHealthReport,
+  InstallTelemetrySnapshot,
+  TelemetryMemberRole,
+} from "@oa/provision/telemetry";
 import { queryOptions } from "@tanstack/react-query";
 import { api } from "./client";
 
 export type SupportAccessMember = {
   userId: string;
   label: string;
-  grantId: string;
-  status: "active" | "live";
+  role: TelemetryMemberRole | null;
+  grantId: string | null;
+  status: "none" | "active" | "live";
   allowed: boolean;
-  allowedUntil: number;
+  allowedUntil: number | null;
   impersonationExpiresAt: number | null;
 };
 
@@ -35,6 +40,7 @@ export type InstallTelemetryResponse = {
     stripeUrl: string | null;
     settingsUrl: string;
   };
+  domainHealth: DomainHealthReport | null;
   snapshot: InstallTelemetrySnapshot | null;
   supportAccess: {
     available: boolean;
@@ -77,6 +83,11 @@ export const refreshInstallTelemetry = (id: string) =>
 export const runInstallBrokerCheck = (id: string) =>
   api.post<BrokerCheckResult>(
     `/installs/${encodeURIComponent(id)}/diagnostics/broker-check`,
+  );
+
+export const runInstallDomainCheck = (id: string) =>
+  api.post<DomainHealthReport>(
+    `/installs/${encodeURIComponent(id)}/diagnostics/domain-check`,
   );
 
 export const startInstallImpersonation = (

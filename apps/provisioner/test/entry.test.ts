@@ -71,7 +71,12 @@ describe("entrypoint", () => {
     ).toEqual(["constructor", "hashEmail"]);
     expect(
       Object.getOwnPropertyNames(entry.AdminObservability.prototype),
-    ).toEqual(["constructor", "fetchTelemetry", "redeemSupportAccess"]);
+    ).toEqual([
+      "constructor",
+      "fetchTelemetry",
+      "redeemSupportAccess",
+      "probeDomainHealth",
+    ]);
   });
 
   it("the default handler has a queue consumer and no fetch handler", () => {

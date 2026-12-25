@@ -106,6 +106,18 @@ function rawSnap(now = NOW) {
       activeGrantCount: 0,
       liveSessionCount: 0,
       grants: [],
+      members: [
+        {
+          userId: "u_1",
+          maskedEmail: "alice@customer.example",
+          role: "owner",
+          hasGrant: false,
+          grantId: null,
+          grantStatus: "none",
+          grantExpiresAt: null,
+          impersonationExpiresAt: null,
+        },
+      ],
     },
   };
 }
@@ -143,6 +155,7 @@ describe("provapi telemetry rollup (cloud #1132)", () => {
       ADMIN_OBSERVABILITY: {
         fetchTelemetry: dedicatedSpy,
         redeemSupportAccess: vi.fn(),
+        probeDomainHealth: vi.fn(),
       },
       TENANT_CONFIG: tenantConfig,
       SHARED_TASKS: {
@@ -261,7 +274,7 @@ describe("provapi telemetry rollup (cloud #1132)", () => {
     );
     const row = await db
       .prepare(
-        "SELECT status, collected_at, storage_bytes, creators_30d FROM install_telemetry WHERE install_id = ?1",
+        "SELECT status, collected_at, storage_bytes, creators_30d, snapshot_json FROM install_telemetry WHERE install_id = ?1",
       )
       .bind("iaaaaaaaaaaa")
       .first<{
@@ -269,12 +282,17 @@ describe("provapi telemetry rollup (cloud #1132)", () => {
         collected_at: number;
         storage_bytes: number;
         creators_30d: number;
+        snapshot_json: string;
       }>();
-    expect(row).toEqual({
+    expect(row).toMatchObject({
       status: "ok",
       collected_at: NOW,
       storage_bytes: 1_409_600,
       creators_30d: 5,
     });
+    expect(row?.snapshot_json).not.toContain("customer.example");
+    expect(
+      JSON.parse(row?.snapshot_json ?? "{}").supportAccess.members,
+    ).toEqual([]);
   });
 });

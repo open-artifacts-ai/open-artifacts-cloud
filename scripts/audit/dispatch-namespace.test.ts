@@ -168,7 +168,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
       "ctx.env.DISPATCHER.get(script,{props:{MIGRATION:true}})",
     ]);
     expect(adminObsGets).toEqual([
-      "env.DISPATCHER.get(script,{props:{ADMIN_OBSERVABILITY:true}})",
+      "env.DISPATCHER.get(s,{props:{ADMIN_OBSERVABILITY:true}})",
     ]);
     // The allow-listed path passes the script name only: no props.
     expect(allowedGets).toEqual(["packages/provision/src/direct-fetch.ts:1"]);

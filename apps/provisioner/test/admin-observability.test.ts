@@ -1,14 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import { AdminObservability } from "../src/admin-observability.js";
+import {
+  AdminObservability,
+  probeInstallDomainHealth,
+} from "../src/admin-observability.js";
 import type { OpsEnv } from "../src/ops.js";
 
 const ID = "iaaaaaaaaaaa";
+const NOW = Date.UTC(2026, 11, 25, 14, 0, 0);
 
-function fakeDb(row: Record<string, unknown> | null) {
+function fakeDb(
+  row: Record<string, unknown> | null,
+  claim: Record<string, unknown> | null = null,
+) {
   return {
-    prepare: () => ({
+    prepare: (sql: string) => ({
       bind: () => ({
-        first: async () => row,
+        first: async () => (sql.includes("custom_domain_claims") ? claim : row),
       }),
     }),
   } as unknown as D1Database;
@@ -20,9 +27,7 @@ describe("AdminObservability entrypoint", () => {
       async (req: Request) =>
         new Response(
           JSON.stringify({ ok: true, path: new URL(req.url).pathname }),
-          {
-            status: 200,
-          },
+          { status: 200 },
         ),
     );
     const getSpy = vi.fn((_script: string, _opts: unknown) => ({
@@ -137,5 +142,52 @@ describe("AdminObservability entrypoint", () => {
       expect(res.status).toBe(row === null ? 404 : 503);
     }
     expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("probes DNS, TLS, and custom email domain SPF cleanly", async () => {
+    const env = {
+      OA_ENV: "staging",
+      WELCOME_FROM: "welcome@open-artifacts-staging.app",
+      PLATFORM_DB: fakeDb({
+        id: ID,
+        app_host: "acme.open-artifacts-staging.app",
+        state: "active",
+        serving_mode: "serving",
+        suspended_at: null,
+        deleted_at: null,
+      }),
+      HOSTS: {
+        get: vi.fn(async () => JSON.stringify({ installId: ID })),
+      },
+    } as unknown as OpsEnv;
+
+    const dohNoSpf = vi.fn(async () =>
+      Response.json({ Answer: [{ data: '"other=1"' }] }),
+    );
+    const report = await probeInstallDomainHealth(
+      env,
+      ID,
+      "mail.acme.example",
+      dohNoSpf as unknown as typeof fetch,
+      NOW,
+    );
+    expect(report).toEqual({
+      checkedAt: NOW,
+      dns: {
+        status: "ok",
+        detail: "Correct",
+        domain: "acme.open-artifacts-staging.app",
+      },
+      tls: {
+        status: "ok",
+        detail: "Active",
+        domain: "acme.open-artifacts-staging.app",
+      },
+      emailDomain: {
+        status: "degraded",
+        detail: "Not verified",
+        domain: "mail.acme.example",
+      },
+    });
   });
 });

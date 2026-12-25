@@ -1,4 +1,7 @@
-import type { AdminObservabilityRpc } from "@oa/provision/telemetry";
+import type {
+  AdminObservabilityRpc,
+  DomainHealthReport,
+} from "@oa/provision/telemetry";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/errors.js";
 import type { Principal } from "../src/principal.js";
@@ -6,6 +9,7 @@ import {
   getInstallTelemetry,
   refreshInstallTelemetry,
   runBrokerCheck,
+  runDomainCheck,
   startImpersonation,
 } from "../src/routes/observability.js";
 import { listInstalls } from "../src/routes/reads.js";
@@ -27,6 +31,19 @@ const admin = (over: Partial<Principal> = {}): Principal =>
     sub: "123",
     ...over,
   }) as Principal;
+
+function sampleDomainHealth(): DomainHealthReport {
+  return {
+    checkedAt: NOW,
+    dns: { status: "ok", detail: "Correct", domain: `acme.${APP}` },
+    tls: { status: "ok", detail: "Active", domain: `acme.${APP}` },
+    emailDomain: {
+      status: "degraded",
+      detail: "Not verified",
+      domain: "mail.acme.example",
+    },
+  };
+}
 
 function sampleSnapshot(now = NOW) {
   return {
@@ -82,14 +99,16 @@ function sampleSnapshot(now = NOW) {
       trashBytesTotal: 12_000_000,
       trashItemCount: 5,
       trashRetentionDays: 30,
+      nextPurgeAt: new Date(now + 12 * 3_600_000).toISOString(),
       byFormat: {
         html: { count: 120, bytes: 900_000_000 },
-        pdf: { count: 40, bytes: 600_000_000 },
+        image: { count: 40, bytes: 600_000_000 },
       },
       sqlitePageCount: 25000,
       sqlitePageSize: 4096,
       sqliteBytes: 100_000_000,
       vectorCount: 5200,
+      vectorDimensions: 768,
       vectorPendingCount: 0,
       lastIndexedAt: new Date(now - 60_000).toISOString(),
     },
@@ -102,6 +121,7 @@ function sampleSnapshot(now = NOW) {
       directoryMode: "sync_google",
       directoryStatus: "ok",
       emailEnabled: true,
+      emailFromDomain: "mail.acme.example",
       byokConfiguredCount: 1,
       connectorsCount: 2,
       flags: {
@@ -113,6 +133,19 @@ function sampleSnapshot(now = NOW) {
       balanceCents: 4000,
       monthlyLimitCents: 10000,
       used30dCents: 6000,
+      byFeature: [
+        { feature: "assistant", used30dCents: 3600, turns30d: 80 },
+        { feature: "capture", used30dCents: 1600, turns30d: 35 },
+        { feature: "memory", used30dCents: 800, turns30d: 20 },
+      ],
+    },
+    errors: {
+      total24h: 3,
+      total7d: 15,
+      byCode: [
+        { code: "upload_too_large", count24h: 2, count7d: 11 },
+        { code: "rate_limited", count24h: 1, count7d: 4 },
+      ],
     },
     sparklines30d: {
       publishes: series30(4),
@@ -133,6 +166,28 @@ function sampleSnapshot(now = NOW) {
           impersonationExpiresAt: null,
         },
       ],
+      members: [
+        {
+          userId: "u_maria123",
+          maskedEmail: "maria@acme.example",
+          role: "owner",
+          hasGrant: true,
+          grantId: "g_1",
+          grantStatus: "active",
+          grantExpiresAt: new Date(now + 24 * 3_600_000).toISOString(),
+          impersonationExpiresAt: null,
+        },
+        {
+          userId: "u_james456",
+          maskedEmail: "j***@acme.example",
+          role: "member",
+          hasGrant: false,
+          grantId: null,
+          grantStatus: "none",
+          grantExpiresAt: null,
+          impersonationExpiresAt: null,
+        },
+      ],
     },
   };
 }
@@ -140,7 +195,7 @@ function sampleSnapshot(now = NOW) {
 describe("observability routes (cloud #1132)", () => {
   beforeEach(resetDb);
 
-  it("refreshes telemetry via AdminObservability RPC, stores metadata-only rollup, projects opaque grants, and enforces rate limit", async () => {
+  it("refreshes telemetry, strips supportAccess.members from D1, returns live masked members & domainHealth, and enforces rate limit", async () => {
     const { env } = fakeEnv();
     await seedInstall({
       id: ID,
@@ -158,6 +213,7 @@ describe("observability routes (cloud #1132)", () => {
         }),
       })),
       redeemSupportAccess: vi.fn(async () => ({ status: 404, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
 
     const res = await refreshInstallTelemetry(
@@ -174,32 +230,71 @@ describe("observability routes (cloud #1132)", () => {
     expect(obs.fetchTelemetry).toHaveBeenCalledWith(ID);
     const body = res.body as {
       availability: { status: string };
-      snapshot: { content: { artifactsTotal: number } };
+      domainHealth: DomainHealthReport;
+      snapshot: {
+        content: { artifactsTotal: number };
+        errors: { total24h: number };
+        supportAccess: { members: unknown[] };
+      };
       supportAccess: {
         available: boolean;
         enabled: boolean;
         members: {
           userId: string;
           label: string;
-          grantId: string;
+          grantId: string | null;
           allowed: boolean;
         }[];
       };
     };
     expect(body.availability.status).toBe("ok");
     expect(body.snapshot.content.artifactsTotal).toBe(250);
-    expect(body.supportAccess.available).toBe(true);
-    expect(body.supportAccess.enabled).toBe(true);
+    expect(body.snapshot.errors.total24h).toBe(3);
+    expect(body.snapshot.supportAccess.members).toEqual([]);
+    expect(body.domainHealth).toEqual(sampleDomainHealth());
     expect(body.supportAccess.members).toEqual([
       expect.objectContaining({
         userId: "u_maria123",
-        label: "Member u_maria1",
+        label: "m•••@acme.example",
         grantId: "g_1",
         allowed: true,
       }),
+      expect.objectContaining({
+        userId: "u_james456",
+        label: "j•••@acme.example",
+        grantId: null,
+        allowed: false,
+      }),
     ]);
-    expect(JSON.stringify(body)).not.toContain("DO NOT STORE THIS");
-    expect(JSON.stringify(body)).not.toContain("secret@customer.example");
+
+    // CRITICAL PRIVACY CHECK: D1 install_telemetry MUST NEVER hold masked emails or supportAccess.members!
+    const dbRow = await env.PLATFORM_DB.prepare(
+      "SELECT errors_24h, snapshot_json FROM install_telemetry WHERE install_id = ?1",
+    )
+      .bind(ID)
+      .first<{ errors_24h: number; snapshot_json: string }>();
+    expect(dbRow?.errors_24h).toBe(3);
+    expect(dbRow?.snapshot_json).toContain('"members":[]');
+    expect(dbRow?.snapshot_json).not.toContain("@acme.example");
+    expect(dbRow?.snapshot_json).not.toContain("m***");
+    expect(dbRow?.snapshot_json).not.toContain("DO NOT STORE THIS");
+    expect(dbRow?.snapshot_json).not.toContain("secret@customer.example");
+    expect(
+      JSON.parse(dbRow?.snapshot_json ?? "{}").supportAccess.members,
+    ).toEqual([]);
+
+    // Non-pii token gets zero supportAccess.members on GET /telemetry.
+    const noPii = await getInstallTelemetry(
+      env,
+      tokenP(["installs:read"]),
+      ID,
+      "198.51.100.1",
+      { observability: obs, now: () => NOW },
+    );
+    expect(
+      (noPii.body as { supportAccess: { members: unknown[] } }).supportAccess
+        .members,
+    ).toEqual([]);
 
     // Fleet list R2 includes Last active, Creators, Storage from install_telemetry.
     const fleet = await listInstalls({
@@ -231,7 +326,7 @@ describe("observability routes (cloud #1132)", () => {
       }),
     ).rejects.toMatchObject({ code: "rate_limited" });
 
-    // Audit log records both ok refresh and refused rate_limited refresh.
+    // Audit log records ok refresh, read, and refused rate_limited refresh.
     const audits = await env.PLATFORM_DB.prepare(
       "SELECT action, outcome, code FROM admin_audit WHERE install_id = ?1 ORDER BY id",
     )
@@ -239,6 +334,7 @@ describe("observability routes (cloud #1132)", () => {
       .all<{ action: string; outcome: string; code: string | null }>();
     expect(audits.results).toEqual([
       { action: "telemetry.refresh", outcome: "ok", code: null },
+      { action: "telemetry.read", outcome: "ok", code: null },
       { action: "telemetry.refresh", outcome: "refused", code: "rate_limited" },
     ]);
   });
@@ -251,10 +347,10 @@ describe("observability routes (cloud #1132)", () => {
       version: "0.640.0",
     });
 
-    // First refresh on older install -> unavailable
     const obs404: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({ status: 404, body: "" })),
       redeemSupportAccess: vi.fn(async () => ({ status: 404, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     const r1 = await refreshInstallTelemetry(env, admin(), ID, "198.51.100.1", {
       observability: obs404,
@@ -265,7 +361,6 @@ describe("observability routes (cloud #1132)", () => {
         .availability,
     ).toMatchObject({ status: "unavailable", version: "0.640.0" });
 
-    // Seed an ok snapshot at NOW + 120_000, then hit a 404 later -> must preserve ok status & collected_at
     const okAt = NOW + 120_000;
     const obsOk: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({
@@ -273,6 +368,7 @@ describe("observability routes (cloud #1132)", () => {
         body: JSON.stringify(sampleSnapshot(okAt)),
       })),
       redeemSupportAccess: vi.fn(async () => ({ status: 404, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     await refreshInstallTelemetry(env, admin(), ID, "198.51.100.1", {
       observability: obsOk,
@@ -289,10 +385,10 @@ describe("observability routes (cloud #1132)", () => {
       .first<{ status: string; collected_at: number }>();
     expect(row).toEqual({ status: "ok", collected_at: okAt });
 
-    // 403 from install is an error (503 unavailable), NEVER unavailable-version.
     const obs403: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({ status: 403, body: "" })),
       redeemSupportAccess: vi.fn(async () => ({ status: 403, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     await expect(
       refreshInstallTelemetry(env, admin(), ID, "198.51.100.1", {
@@ -302,7 +398,7 @@ describe("observability routes (cloud #1132)", () => {
     ).rejects.toMatchObject({ code: "unavailable" });
   });
 
-  it("checks authorization on telemetry.read and uses deps.now in runBrokerCheck", async () => {
+  it("checks authorization, runs broker check with deps.now, and runs audit-logged domain check", async () => {
     const { env } = fakeEnv();
     await seedInstall({ id: ID, slug: "acme" });
     await expect(
@@ -327,6 +423,17 @@ describe("observability routes (cloud #1132)", () => {
       checkedAt: NOW,
       status: "ok",
     });
+
+    const obs: AdminObservabilityRpc = {
+      fetchTelemetry: vi.fn(async () => ({ status: 404, body: "" })),
+      redeemSupportAccess: vi.fn(async () => ({ status: 404, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
+    };
+    const dom = await runDomainCheck(env, admin(), ID, "198.51.100.1", {
+      observability: obs,
+    });
+    expect(dom.status).toBe(200);
+    expect(dom.body).toEqual(sampleDomainHealth());
   });
 
   it("enforces reauth, 200-char reason limit, exact OA redeem payload, consent 403, and strict handoffUrl/expiresAt validation", async () => {
@@ -338,7 +445,6 @@ describe("observability routes (cloud #1132)", () => {
     });
     const host = `acme.${APP}`;
 
-    // Stale reauth (> 10 min) -> reauth_required
     await expect(
       startImpersonation(
         env,
@@ -350,7 +456,6 @@ describe("observability routes (cloud #1132)", () => {
       ),
     ).rejects.toMatchObject({ code: "reauth_required" });
 
-    // Reason > 200 chars -> invalid_input
     await expect(
       startImpersonation(
         env,
@@ -362,10 +467,10 @@ describe("observability routes (cloud #1132)", () => {
       ),
     ).rejects.toMatchObject({ code: "invalid_input" });
 
-    // Missing customer consent (403) -> forbidden + no_support_access_grant
     const obs403: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({ status: 404, body: "" })),
       redeemSupportAccess: vi.fn(async () => ({ status: 403, body: "" })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     await expect(
       startImpersonation(
@@ -378,7 +483,6 @@ describe("observability routes (cloud #1132)", () => {
       ),
     ).rejects.toMatchObject({ code: "forbidden" });
 
-    // Cross-origin handoffUrl -> rejected
     const obsBadUrl: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({ status: 404, body: "" })),
       redeemSupportAccess: vi.fn(async () => ({
@@ -392,6 +496,7 @@ describe("observability routes (cloud #1132)", () => {
           handoffExpiresAt: new Date(NOW + 60_000).toISOString(),
         }),
       })),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     await expect(
       startImpersonation(
@@ -404,7 +509,6 @@ describe("observability routes (cloud #1132)", () => {
       ),
     ).rejects.toMatchObject({ code: "unavailable" });
 
-    // Valid OA redeem contract
     let sentBody = "";
     const obsOk: AdminObservabilityRpc = {
       fetchTelemetry: vi.fn(async () => ({ status: 404, body: "" })),
@@ -422,6 +526,7 @@ describe("observability routes (cloud #1132)", () => {
           }),
         };
       }),
+      probeDomainHealth: vi.fn(async () => sampleDomainHealth()),
     };
     const ok = await startImpersonation(
       env,

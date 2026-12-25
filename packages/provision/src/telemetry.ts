@@ -1,14 +1,15 @@
 // Metadata-only install observability contract and strict sanitizer (cloud #1132).
 // Zero external dependencies so apps/scheduler stays zod-free and under 1 MB.
 //
-// Wire contract matches OA PR #5910 (`packages/shared/src/support-access.ts`):
+// Wire contract matches OA PR #5910 + Slice 2 (`packages/shared/src/support-access.ts`):
 //   GET  /__oa/admin/telemetry
 //   POST /__oa/admin/support-access/redeem
 //
 // Privacy invariant: ONLY counts, bytes, booleans, enums, semver versions,
-// timestamps, opaque IDs, flag keys/sources, and error codes are accepted.
-// Customer content (titles, bodies, comments, Memory text, emails, names, or
-// tokens) is never accepted or stored in platform-db.
+// timestamps, opaque IDs, flag keys/sources, and error codes are persisted in
+// platform-db. `supportAccess.members` (masked emails) is NEVER persisted to
+// D1 (`stripTelemetryForStorage`) and is only returned live to sessions with
+// the `pii` scope after passing through `maskEmail`.
 
 export const ADMIN_TELEMETRY_PATH = "/__oa/admin/telemetry" as const;
 export const ADMIN_SUPPORT_ACCESS_REDEEM_PATH =
@@ -29,6 +30,9 @@ export type TelemetryFlagSource =
   | "default"
   | "workspace"
   | "off";
+export type TelemetryAiFeature = "assistant" | "memory" | "capture" | "other";
+export type TelemetryMemberRole = "owner" | "admin" | "member" | "guest";
+export type TelemetryGrantStatus = "none" | "active" | "live";
 
 export interface TelemetryFormatBucket {
   count: number;
@@ -40,12 +44,35 @@ export interface TelemetryFlagValue {
   source: TelemetryFlagSource;
 }
 
+export interface TelemetryErrorCodeBucket {
+  code: string;
+  count24h: number;
+  count7d: number;
+}
+
+export interface TelemetryAiFeatureUsage {
+  feature: TelemetryAiFeature;
+  used30dCents: number;
+  turns30d: number;
+}
+
 export interface TelemetrySupportGrant {
   grantId: string;
   userId: string;
   status: "active" | "live";
   createdAt: number;
   expiresAt: number;
+  impersonationExpiresAt: number | null;
+}
+
+export interface TelemetrySupportMember {
+  userId: string;
+  maskedEmail: string;
+  role: TelemetryMemberRole;
+  hasGrant: boolean;
+  grantId: string | null;
+  grantStatus: TelemetryGrantStatus;
+  grantExpiresAt: number | null;
   impersonationExpiresAt: number | null;
 }
 
@@ -102,11 +129,13 @@ export interface InstallTelemetrySnapshot {
     trashBytesTotal: number;
     trashItemCount: number;
     trashRetentionDays: number;
+    nextPurgeAt: number | null;
     byFormat: Record<string, TelemetryFormatBucket>;
     sqlitePageCount: number | null;
     sqlitePageSize: number | null;
     sqliteBytes: number | null;
     vectorCount: number;
+    vectorDimensions: number;
     vectorPendingCount: number;
     lastIndexedAt: number | null;
   };
@@ -119,6 +148,7 @@ export interface InstallTelemetrySnapshot {
     directoryMode: "off" | "sync_google" | "sync_frozen";
     directoryStatus: string | null;
     emailEnabled: boolean;
+    emailFromDomain: string | null;
     byokConfiguredCount: number;
     connectorsCount: number;
     flags: Record<string, TelemetryFlagValue>;
@@ -128,6 +158,12 @@ export interface InstallTelemetrySnapshot {
     balanceCents: number;
     monthlyLimitCents: number | null;
     used30dCents: number;
+    byFeature: TelemetryAiFeatureUsage[];
+  };
+  errors: {
+    total24h: number;
+    total7d: number;
+    byCode: TelemetryErrorCodeBucket[];
   };
   sparklines30d: {
     publishes: number[];
@@ -139,6 +175,7 @@ export interface InstallTelemetrySnapshot {
     activeGrantCount: number;
     liveSessionCount: number;
     grants: TelemetrySupportGrant[];
+    members: TelemetrySupportMember[];
   };
 }
 
@@ -160,6 +197,27 @@ export interface FleetTelemetrySummary {
   storageBytes: number | null;
 }
 
+export type DomainCheckState =
+  | "ok"
+  | "pending"
+  | "degraded"
+  | "error"
+  | "not_configured";
+
+export interface DomainCheckItem {
+  status: DomainCheckState;
+  detail: string;
+  domain?: string | null;
+  validUntil?: number | null;
+}
+
+export interface DomainHealthReport {
+  checkedAt: number;
+  dns: DomainCheckItem;
+  tls: DomainCheckItem;
+  emailDomain: DomainCheckItem;
+}
+
 export interface AdminObservabilityRpcResponse {
   status: number;
   body: string;
@@ -171,6 +229,10 @@ export interface AdminObservabilityRpc {
     installId: string,
     bodyJson: string,
   ): Promise<AdminObservabilityRpcResponse>;
+  probeDomainHealth(
+    installId: string,
+    emailFromDomain?: string | null,
+  ): Promise<DomainHealthReport>;
 }
 
 export interface ParsedSupportAccessRedeem {
@@ -188,6 +250,9 @@ const FLAG_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
 const FORMAT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/;
 const OPAQUE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const DIR_STATUS_RE = /^[A-Za-z0-9 .,_:-]{1,64}$/;
+const ERROR_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+const DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 const TIERS = new Set<TelemetryTier>([
   "free",
@@ -210,6 +275,23 @@ const DIR_MODES = new Set<"off" | "sync_google" | "sync_frozen">([
   "off",
   "sync_google",
   "sync_frozen",
+]);
+const AI_FEATURES = new Set<TelemetryAiFeature>([
+  "assistant",
+  "memory",
+  "capture",
+  "other",
+]);
+const MEMBER_ROLES = new Set<TelemetryMemberRole>([
+  "owner",
+  "admin",
+  "member",
+  "guest",
+]);
+const GRANT_STATUSES = new Set<TelemetryGrantStatus>([
+  "none",
+  "active",
+  "live",
 ]);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -255,6 +337,14 @@ const optTimestampMs = (v: unknown): number | null | "invalid" => {
   if (v === null || v === undefined) return null;
   const ms = parseTimestampMs(v);
   return ms === null ? "invalid" : ms;
+};
+
+const parseDomain = (v: unknown): string | null => {
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase();
+  if (!s || s.length > 253 || s.includes("@") || !DOMAIN_RE.test(s))
+    return null;
+  return s;
 };
 
 const parseSparkline30 = (v: unknown): number[] | null => {
@@ -308,6 +398,57 @@ const parseFlags = (v: unknown): Record<string, TelemetryFlagValue> | null => {
   return out;
 };
 
+const parseAiByFeature = (v: unknown): TelemetryAiFeatureUsage[] => {
+  if (!Array.isArray(v)) return [];
+  const out: TelemetryAiFeatureUsage[] = [];
+  for (const item of v.slice(0, 16)) {
+    if (!isObj(item)) continue;
+    if (
+      typeof item.feature !== "string" ||
+      !AI_FEATURES.has(item.feature as TelemetryAiFeature)
+    )
+      continue;
+    const used30dCents = strictNnInt(item.used30dCents);
+    const turns30d = strictNnInt(item.turns30d);
+    if (used30dCents === null || turns30d === null) continue;
+    out.push({
+      feature: item.feature as TelemetryAiFeature,
+      used30dCents,
+      turns30d,
+    });
+  }
+  return out;
+};
+
+const parseErrors = (
+  v: unknown,
+): {
+  total24h: number;
+  total7d: number;
+  byCode: TelemetryErrorCodeBucket[];
+} => {
+  if (!isObj(v)) return { total24h: 0, total7d: 0, byCode: [] };
+  const byCode: TelemetryErrorCodeBucket[] = [];
+  if (Array.isArray(v.byCode)) {
+    for (const item of v.byCode.slice(0, 50)) {
+      if (!isObj(item)) continue;
+      if (typeof item.code !== "string" || !ERROR_CODE_RE.test(item.code))
+        continue;
+      const count24h = strictNnInt(item.count24h);
+      const count7d = strictNnInt(item.count7d);
+      if (count24h === null || count7d === null) continue;
+      byCode.push({ code: item.code, count24h, count7d });
+    }
+  }
+  const sum24 = byCode.reduce((acc, e) => acc + e.count24h, 0);
+  const sum7 = byCode.reduce((acc, e) => acc + e.count7d, 0);
+  return {
+    total24h: strictNnInt(v.total24h) ?? sum24,
+    total7d: strictNnInt(v.total7d) ?? sum7,
+    byCode,
+  };
+};
+
 const parseGrants = (v: unknown): TelemetrySupportGrant[] | null => {
   if (!Array.isArray(v)) return null;
   const out: TelemetrySupportGrant[] = [];
@@ -338,11 +479,57 @@ const parseGrants = (v: unknown): TelemetrySupportGrant[] | null => {
   return out;
 };
 
+const parseSupportMembers = (v: unknown): TelemetrySupportMember[] => {
+  if (!Array.isArray(v)) return [];
+  const out: TelemetrySupportMember[] = [];
+  for (const item of v.slice(0, 200)) {
+    if (!isObj(item)) continue;
+    if (typeof item.userId !== "string" || !OPAQUE_ID_RE.test(item.userId))
+      continue;
+    if (
+      typeof item.role !== "string" ||
+      !MEMBER_ROLES.has(item.role as TelemetryMemberRole)
+    )
+      continue;
+    if (typeof item.hasGrant !== "boolean") continue;
+    if (
+      typeof item.grantStatus !== "string" ||
+      !GRANT_STATUSES.has(item.grantStatus as TelemetryGrantStatus)
+    )
+      continue;
+    const grantId =
+      typeof item.grantId === "string" && OPAQUE_ID_RE.test(item.grantId)
+        ? item.grantId
+        : null;
+    const grantExpiresAt = optTimestampMs(item.grantExpiresAt);
+    const impExp = optTimestampMs(item.impersonationExpiresAt);
+    if (grantExpiresAt === "invalid" || impExp === "invalid") continue;
+    // Always re-mask through maskEmail() and cap length <= 120 so an unmasked
+    // address or arbitrary text can never pass through.
+    const maskedEmail =
+      typeof item.maskedEmail === "string"
+        ? maskEmail(item.maskedEmail.slice(0, 120))
+        : "member";
+    out.push({
+      userId: item.userId,
+      maskedEmail,
+      role: item.role as TelemetryMemberRole,
+      hasGrant: item.hasGrant,
+      grantId,
+      grantStatus: item.grantStatus as TelemetryGrantStatus,
+      grantExpiresAt,
+      impersonationExpiresAt: impExp,
+    });
+  }
+  return out;
+};
+
 /**
- * Strictly validates and reconstructs OA PR #5910's metadata-only
+ * Strictly validates and reconstructs OA PR #5910 + Slice 2's metadata-only
  * `AdminTelemetrySnapshot` (schemaVersion 1). Drops every unknown field so
  * customer content, emails, names, or tokens can never enter platform-db or
- * the admin UI. Returns null on any malformed payload.
+ * the admin UI. Backward-compatible with OA Slice 1 snapshots (additive fields
+ * default cleanly when absent). Returns null on any malformed payload.
  */
 export function parseTelemetrySnapshot(
   raw: unknown,
@@ -475,11 +662,16 @@ export function parseTelemetrySnapshot(
   const sTrashBytes = strictNnInt(s.trashBytesTotal);
   const sTrashItems = strictNnInt(s.trashItemCount);
   const sRetention = strictNnInt(s.trashRetentionDays);
+  const sNextPurge = optTimestampMs(s.nextPurgeAt);
   const sByFormat = parseByFormat(s.byFormat);
   const sPageCount = optNnInt(s.sqlitePageCount);
   const sPageSize = optNnInt(s.sqlitePageSize);
   const sSqliteBytes = optNnInt(s.sqliteBytes);
   const sVectors = strictNnInt(s.vectorCount);
+  const sVectorDims =
+    s.vectorDimensions === undefined
+      ? 768
+      : (strictNnInt(s.vectorDimensions) ?? 768);
   const sPending = strictNnInt(s.vectorPendingCount);
   const sLastIndexed = optTimestampMs(s.lastIndexedAt);
   if (
@@ -487,6 +679,7 @@ export function parseTelemetrySnapshot(
     sTrashBytes === null ||
     sTrashItems === null ||
     sRetention === null ||
+    sNextPurge === "invalid" ||
     sByFormat === null ||
     sVectors === null ||
     sPending === null ||
@@ -530,6 +723,7 @@ export function parseTelemetrySnapshot(
     DIR_STATUS_RE.test(rawDirStatus)
       ? rawDirStatus
       : null;
+  const emailFromDomain = parseDomain(cfg.emailFromDomain);
 
   const ai = raw.aiCredits;
   if (typeof ai.configured !== "boolean") return null;
@@ -544,6 +738,9 @@ export function parseTelemetrySnapshot(
       aiLimit === null)
   )
     return null;
+  const aiByFeature = parseAiByFeature(ai.byFeature);
+
+  const errors = parseErrors(raw.errors);
 
   const sp = raw.sparklines30d;
   const spPub = parseSparkline30(sp.publishes);
@@ -557,6 +754,7 @@ export function parseTelemetrySnapshot(
   const saLive = strictNnInt(sa.liveSessionCount);
   const saGrants = parseGrants(sa.grants);
   if (saActive === null || saLive === null || saGrants === null) return null;
+  const saMembers = parseSupportMembers(sa.members);
 
   return {
     schemaVersion: 1,
@@ -611,11 +809,13 @@ export function parseTelemetrySnapshot(
       trashBytesTotal: sTrashBytes,
       trashItemCount: sTrashItems,
       trashRetentionDays: sRetention,
+      nextPurgeAt: sNextPurge,
       byFormat: sByFormat,
       sqlitePageCount: sPageCount,
       sqlitePageSize: sPageSize,
       sqliteBytes: sSqliteBytes,
       vectorCount: sVectors,
+      vectorDimensions: sVectorDims,
       vectorPendingCount: sPending,
       lastIndexedAt: sLastIndexed,
     },
@@ -628,6 +828,7 @@ export function parseTelemetrySnapshot(
       directoryMode: cfg.directoryMode as "off" | "sync_google" | "sync_frozen",
       directoryStatus,
       emailEnabled: cfg.emailEnabled,
+      emailFromDomain,
       byokConfiguredCount: cfgByok,
       connectorsCount: cfgConn,
       flags: cfgFlags,
@@ -637,7 +838,9 @@ export function parseTelemetrySnapshot(
       balanceCents: aiBal,
       monthlyLimitCents: aiLimit,
       used30dCents: aiUsed,
+      byFeature: aiByFeature,
     },
+    errors,
     sparklines30d: {
       publishes: spPub,
       activeMembers: spMem,
@@ -648,6 +851,24 @@ export function parseTelemetrySnapshot(
       activeGrantCount: saActive,
       liveSessionCount: saLive,
       grants: saGrants,
+      members: saMembers,
+    },
+  };
+}
+
+/**
+ * Strips `supportAccess.members` (masked emails) before writing a snapshot to
+ * `platform-db` `install_telemetry.snapshot_json`. Enforces the zero-email
+ * privacy invariant in `0027_install_telemetry.sql`.
+ */
+export function stripTelemetryForStorage(
+  snap: InstallTelemetrySnapshot,
+): InstallTelemetrySnapshot {
+  return {
+    ...snap,
+    supportAccess: {
+      ...snap.supportAccess,
+      members: [],
     },
   };
 }
@@ -684,7 +905,7 @@ export function telemetryRollupColumns(
     storageBytes,
     membersTotal: snap.members.total,
     artifactsTotal: snap.content.artifactsTotal,
-    errors24h: null,
+    errors24h: snap.errors.total24h,
     aiCreditsUsedPct,
   };
 }
@@ -751,15 +972,22 @@ export function parseSupportAccessRedeemResponse(
 }
 
 /**
- * Masks an email address: `m•••@acme.example`. Bounds input length and
- * degrades non-email values to a short anonymized label.
+ * Masks an email address: `m•••@acme.example`. Bounds input length, validates
+ * the domain portion strictly, and degrades non-email values to `"member"`.
  */
 export function maskEmail(raw: string): string {
-  const s = raw.trim().slice(0, 254).toLowerCase();
+  const s = raw.trim().slice(0, 120).toLowerCase();
   const at = s.indexOf("@");
   if (at <= 0 || at === s.length - 1) return "member";
   const local = s.slice(0, at);
   const domain = s.slice(at + 1);
-  if (!domain || domain.includes("@")) return "member";
+  if (
+    !local ||
+    !/^[a-z0-9]/.test(local) ||
+    !domain ||
+    domain.includes("@") ||
+    !DOMAIN_RE.test(domain)
+  )
+    return "member";
   return `${local[0]}•••@${domain}`;
 }

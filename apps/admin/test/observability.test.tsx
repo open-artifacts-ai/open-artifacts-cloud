@@ -2,13 +2,16 @@ import { fixtureMe } from "@oa/provisioning-contract/fixtures";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { installsByState } from "../src/mocks/fixtures";
-import { fixtureTelemetryResponse } from "../src/mocks/observability";
+import {
+  fixtureDomainHealth,
+  fixtureTelemetryResponse,
+} from "../src/mocks/observability";
 import { http, json, renderApp, use } from "./harness";
 
 const NOW = Date.UTC(2026, 11, 25, 14, 0, 0);
 
-describe("InstallDetail observability (cloud #1132)", () => {
-  it("renders all 5 tabs, live Refresh cooldown, strictly read-only Features & Config, and consent-based View as user modal", async () => {
+describe("InstallDetail observability (cloud #1132, DoR v3 = v1)", () => {
+  it("renders all 5 tabs matching DoR v3: Errors 24h + email warning, read-only Features, AI breakdown + masked View as user, human-readable Storage + 768 dims + Next purge, and Diagnostics DNS/TLS/Email + Errors by code", async () => {
     const inst = installsByState.active;
     let refreshHits = 0;
     let redeemBody: unknown = null;
@@ -38,6 +41,19 @@ describe("InstallDetail observability (cloud #1132)", () => {
         );
       }),
       http.post(
+        "*/api/v1/installs/:id/diagnostics/domain-check",
+        ({ params }) =>
+          json(
+            fixtureDomainHealth(String(params.id), NOW, {
+              emailDomain: {
+                status: "ok",
+                detail: "Verified",
+                domain: "mail.acme.example",
+              },
+            }),
+          ),
+      ),
+      http.post(
         "*/api/v1/installs/:id/impersonation/start",
         async ({ request, params }) => {
           redeemBody = await request.json();
@@ -55,6 +71,11 @@ describe("InstallDetail observability (cloud #1132)", () => {
 
     renderApp(`/installs/${inst.id}`);
     expect(await screen.findByText("1,284")).toBeInTheDocument();
+    expect(screen.getByText("Errors, 24h")).toBeInTheDocument();
+    expect(screen.queryByText("Active agents")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Email sending domain isn't verified."),
+    ).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -75,10 +96,21 @@ describe("InstallDetail observability (cloud #1132)", () => {
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     expect(screen.getAllByText("Quonfig ↗").length).toBeGreaterThan(0);
 
-    // Usage & Activity tab + View as user dialog.
+    // Usage & Activity tab: AI credits by feature + masked member list + View as user dialog.
     fireEvent.click(screen.getByRole("tab", { name: "Usage & Activity" }));
-    expect(await screen.findByText("Member u_maria1")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "View as user" }));
+    expect(await screen.findByText("Search and answers")).toBeInTheDocument();
+    expect(screen.getByText("Auto filing")).toBeInTheDocument();
+    expect(screen.getByText("Memory")).toBeInTheDocument();
+    expect(screen.getByText("m•••@acme.example")).toBeInTheDocument();
+    expect(screen.getByText("j•••@acme.example")).toBeInTheDocument();
+    expect(screen.getByText("No access grant")).toBeInTheDocument();
+
+    const viewButtons = screen.getAllByRole("button", { name: "View as user" });
+    expect(viewButtons).toHaveLength(2);
+    expect(viewButtons[0]).toBeEnabled();
+    expect(viewButtons[1]).toBeDisabled();
+
+    fireEvent.click(viewButtons[0] as HTMLElement);
     const reasonBox = await screen.findByLabelText("Reason");
     expect(reasonBox).toHaveAttribute("maxlength", "200");
     fireEvent.change(reasonBox, {
@@ -96,16 +128,30 @@ describe("InstallDetail observability (cloud #1132)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
-    // Storage & Resources tab.
+    // Storage & Resources tab: human-readable format labels, 768 dimensions, and Next purge.
     fireEvent.click(screen.getByRole("tab", { name: "Storage & Resources" }));
     expect(await screen.findByText("File storage by type")).toBeInTheDocument();
     expect(screen.getByText("HTML")).toBeInTheDocument();
+    expect(screen.getByText("Images")).toBeInTheDocument();
+    expect(screen.getByText("Markdown")).toBeInTheDocument();
+    expect(screen.getByText("PDF")).toBeInTheDocument();
+    expect(screen.queryByText("IMAGE")).not.toBeInTheDocument();
+    expect(screen.queryByText("MARKDOWN")).not.toBeInTheDocument();
+    expect(screen.getByText("Dimensions")).toBeInTheDocument();
+    expect(screen.getByText("768")).toBeInTheDocument();
+    expect(screen.getByText("Next purge")).toBeInTheDocument();
 
-    // Diagnostics & Audit tab.
+    // Diagnostics & Audit tab: Broker, DNS, TLS, Email domain, Errors by code, Operator audit log.
     fireEvent.click(screen.getByRole("tab", { name: "Diagnostics & Audit" }));
-    expect(await screen.findByText("Operator audit log")).toBeInTheDocument();
+    expect(await screen.findByText("Errors by code")).toBeInTheDocument();
+    expect(screen.getByText("upload_too_large")).toBeInTheDocument();
+    expect(screen.getByText("rate_limited")).toBeInTheDocument();
+    expect(screen.getByText("Correct")).toBeInTheDocument();
+    expect(screen.getByText("Not verified")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Run check" }));
     expect(await screen.findByText(/Reachable, \d+ ms/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check domains" }));
+    expect(await screen.findByText("Verified")).toBeInTheDocument();
   });
 
   it("replaces Overview metric tiles with an UnavailableCard on older installs while keeping Status, Facts, and Recent jobs (Design HOLD fix)", async () => {
@@ -149,7 +195,6 @@ describe("InstallDetail observability (cloud #1132)", () => {
     expect(
       screen.queryByRole("region", { name: "Key metrics" }),
     ).not.toBeInTheDocument();
-    // Status strip, Facts, and Recent jobs remain visible.
     expect(screen.getByRole("region", { name: "Status" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Facts" })).toBeInTheDocument();
     expect(screen.getByText("Recent jobs")).toBeInTheDocument();
