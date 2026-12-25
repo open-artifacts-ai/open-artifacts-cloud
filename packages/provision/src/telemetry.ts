@@ -1,143 +1,157 @@
 // Metadata-only install observability contract and strict sanitizer (cloud #1132).
 // Zero external dependencies so apps/scheduler stays zod-free and under 1 MB.
 //
+// Wire contract matches OA PR #5910 (`packages/shared/src/support-access.ts`):
+//   GET  /__oa/admin/telemetry
+//   POST /__oa/admin/support-access/redeem
+//
 // Privacy invariant: ONLY counts, bytes, booleans, enums, semver versions,
-// timestamps, flag keys/rule labels, and error codes are accepted. Customer
-// content (titles, bodies, comments, Memory text, emails, tokens) is never
-// accepted or stored in platform-db.
+// timestamps, opaque IDs, flag keys/sources, and error codes are accepted.
+// Customer content (titles, bodies, comments, Memory text, emails, names, or
+// tokens) is never accepted or stored in platform-db.
 
-export const TELEMETRY_SNAPSHOT_PATH = "/api/v1/internal/telemetry";
-export const SUPPORT_ACCESS_LIST_PATH = "/api/v1/internal/support-access";
-export const IMPERSONATION_START_PATH = "/api/v1/internal/impersonation/start";
-
-export const OPERATOR_SIG_HEADERS = {
-  installId: "x-oa-install-id",
-  timestamp: "x-oa-operator-timestamp",
-  nonce: "x-oa-operator-nonce",
-  signature: "x-oa-operator-signature",
-} as const;
+export const ADMIN_TELEMETRY_PATH = "/__oa/admin/telemetry" as const;
+export const ADMIN_SUPPORT_ACCESS_REDEEM_PATH =
+  "/__oa/admin/support-access/redeem" as const;
 
 export const TELEMETRY_GATE_KEY = "telemetry_gate";
 export const TELEMETRY_ROUND_KEY = "telemetry_round";
 export const TELEMETRY_INTERVAL_MS = 60 * 60_000;
 
 export type TelemetryStatus = "ok" | "unavailable" | "error";
-export type CheckStatus = "ok" | "warning" | "failing" | "unknown";
 
-export interface TelemetryWindowCount {
-  d7: number;
-  d30: number;
-  allTime: number;
+export type TelemetryTier = "free" | "solo" | "trial" | "team" | "business";
+export type TelemetryPlan = "free" | "paid";
+export type TelemetryFlagSource =
+  | "operator"
+  | "kill"
+  | "rollout"
+  | "default"
+  | "workspace"
+  | "off";
+
+export interface TelemetryFormatBucket {
+  count: number;
+  bytes: number;
 }
 
-export interface TelemetryFlagEntry {
-  key: string;
+export interface TelemetryFlagValue {
   enabled: boolean;
-  rule: string;
+  source: TelemetryFlagSource;
 }
 
-export interface TelemetryErrorCodeEntry {
-  code: string;
-  count24h: number;
-  count7d: number;
-  lastSeenAt: number | null;
+export interface TelemetrySupportGrant {
+  grantId: string;
+  userId: string;
+  status: "active" | "live";
+  createdAt: number;
+  expiresAt: number;
+  impersonationExpiresAt: number | null;
 }
 
 export interface InstallTelemetrySnapshot {
   schemaVersion: 1;
-  version: string | null;
   collectedAt: number;
-  overview: {
-    lastActiveAt: number | null;
-    creators30d: number;
-    membersTotal: number;
-    artifactsTotal: number;
-    storageBytes: number;
-    errors24h: number;
-    aiCreditsUsedPct: number | null;
-  };
-  features: {
-    flags: TelemetryFlagEntry[];
-    settings: {
-      publicSharing: boolean;
-      anonymousComments: boolean;
-      joinByDomain: boolean;
-      trashRetentionDays: number;
-    };
-    connections: {
-      connectorsConnected: number;
-      connectorsFailing: number;
-      byokKeysSet: number;
-      busAgents: number;
-      busNamespaces: number;
-    };
-    billing: {
-      seats: number | null;
-    };
-  };
-  usage: {
-    members: number;
+  version: string;
+  plan: TelemetryPlan;
+  hosted: boolean;
+  tier: TelemetryTier | null;
+  lastActiveAt: number | null;
+  members: {
+    total: number;
+    active: number;
+    suspended: number;
+    guests: number;
+    creatorsThisMonth: number;
     creators30d: number;
     viewersOnly30d: number;
-    counts: {
-      artifactsCreated: TelemetryWindowCount;
-      versionsPublished: TelemetryWindowCount;
-      comments: TelemetryWindowCount;
-      asksAnswered: TelemetryWindowCount;
-      activeAgents: TelemetryWindowCount;
-    };
-    sparklines: {
-      publishes30d: number[];
-      publishes30dTotal: number;
-      activeMembers30d: number[];
-      activeMembers30dTotal: number;
-      agentSessions30d: number[];
-      agentSessions30dTotal: number;
-    };
-    aiCredits: {
-      searchAndAnswers: number;
-      autoFiling: number;
-      memory: number;
-      remaining: number;
-    } | null;
+    active30d: number;
+  };
+  content: {
+    artifactsTotal: number;
+    artifactsLive: number;
+    artifactsInTrash: number;
+    artifacts7d: number;
+    artifacts30d: number;
+    versionsTotal: number;
+    versions7d: number;
+    versions30d: number;
+    commentsTotal: number;
+    comments7d: number;
+    comments30d: number;
+    asksTotal: number;
+    asksAnsweredTotal: number;
+    asksAnswered7d: number;
+    asksAnswered30d: number;
+    auditEventsTotal: number;
+    spacesShared: number;
+    foldersTotal: number;
+  };
+  agents: {
+    active7d: number;
+    active30d: number;
+    activeAllTime: number;
+    busMachinesTotal: number;
+    busMachinesActive: number;
+    oauthGrantsActive: number;
+    patsActive: number;
+    streamKeysActive: number;
   };
   storage: {
-    databaseBytes: number;
-    filesBytes: number;
-    vectorsCount: number;
-    trashItems: number;
-    trashBytes: number;
-    databaseRows: {
-      artifacts: number;
-      versions: number;
-      comments: number;
-      auditEvents: number;
-    };
-    searchIndex: {
-      vectors: number;
-      dimensions: number;
-      waitingToIndex: number;
-      lastIndexedAt: number | null;
-    };
-    trash: {
-      items: number;
-      bytes: number;
-      purgedAfterDays: number;
-      nextPurgeAt: number | null;
-    };
-    fileBytesByType: {
-      html: number;
-      images: number;
-      pdf: number;
-      other: number;
-    };
+    storedBytesTotal: number;
+    trashBytesTotal: number;
+    trashItemCount: number;
+    trashRetentionDays: number;
+    byFormat: Record<string, TelemetryFormatBucket>;
+    sqlitePageCount: number | null;
+    sqlitePageSize: number | null;
+    sqliteBytes: number | null;
+    vectorCount: number;
+    vectorPendingCount: number;
+    lastIndexedAt: number | null;
   };
-  diagnostics: {
-    dnsStatus: CheckStatus;
-    tlsValidUntil: number | null;
-    emailDomainVerified: boolean | null;
-    errorsByCode: TelemetryErrorCodeEntry[];
+  config: {
+    defaultVisibility: "private" | "team";
+    publicSharingEnabled: boolean;
+    anonymousCommentsEnabled: boolean;
+    domainJoinEnabled: boolean;
+    outsideSharingEnabled: boolean;
+    directoryMode: "off" | "sync_google" | "sync_frozen";
+    directoryStatus: string | null;
+    emailEnabled: boolean;
+    byokConfiguredCount: number;
+    connectorsCount: number;
+    flags: Record<string, TelemetryFlagValue>;
   };
+  aiCredits: {
+    configured: boolean;
+    balanceCents: number;
+    monthlyLimitCents: number | null;
+    used30dCents: number;
+  };
+  sparklines30d: {
+    publishes: number[];
+    activeMembers: number[];
+    agentActivity: number[];
+  };
+  supportAccess: {
+    enabled: boolean;
+    activeGrantCount: number;
+    liveSessionCount: number;
+    grants: TelemetrySupportGrant[];
+  };
+}
+
+export interface TelemetryRollupColumns {
+  collectedAt: number;
+  sourceVersion: string | null;
+  lastActiveAt: number | null;
+  creators30d: number;
+  storageBytes: number;
+  membersTotal: number;
+  artifactsTotal: number;
+  errors24h: number | null;
+  aiCreditsUsedPct: number | null;
 }
 
 export interface FleetTelemetrySummary {
@@ -146,103 +160,189 @@ export interface FleetTelemetrySummary {
   storageBytes: number | null;
 }
 
-const SEMVER_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+export interface AdminObservabilityRpcResponse {
+  status: number;
+  body: string;
+}
+
+export interface AdminObservabilityRpc {
+  fetchTelemetry(installId: string): Promise<AdminObservabilityRpcResponse>;
+  redeemSupportAccess(
+    installId: string,
+    bodyJson: string,
+  ): Promise<AdminObservabilityRpcResponse>;
+}
+
+export interface ParsedSupportAccessRedeem {
+  grantId: string;
+  userId: string;
+  impersonationSid: string;
+  expiresAt: number;
+  handoffUrl: string;
+  handoffExpiresAt: number;
+}
+
+const MAX_EPOCH_MS = 10_000_000_000_000;
+const VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:[+-][A-Za-z0-9._-]{1,40})?$/;
 const FLAG_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
-const RULE_RE = /^[A-Za-z0-9 .,_:-]{1,64}$/;
-const ERROR_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-const CHECK_STATUSES = new Set<CheckStatus>([
-  "ok",
-  "warning",
-  "failing",
-  "unknown",
+const FORMAT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/;
+const OPAQUE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const DIR_STATUS_RE = /^[A-Za-z0-9 .,_:-]{1,64}$/;
+
+const TIERS = new Set<TelemetryTier>([
+  "free",
+  "solo",
+  "trial",
+  "team",
+  "business",
+]);
+const PLANS = new Set<TelemetryPlan>(["free", "paid"]);
+const FLAG_SOURCES = new Set<TelemetryFlagSource>([
+  "operator",
+  "kill",
+  "rollout",
+  "default",
+  "workspace",
+  "off",
+]);
+const VISIBILITIES = new Set<"private" | "team">(["private", "team"]);
+const DIR_MODES = new Set<"off" | "sync_google" | "sync_frozen">([
+  "off",
+  "sync_google",
+  "sync_frozen",
 ]);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-const nnInt = (v: unknown, fallback = 0): number =>
-  typeof v === "number" && Number.isFinite(v) && v >= 0
-    ? Math.floor(v)
-    : fallback;
-
-const optNnInt = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
-
-const optEpochMs = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) && v > 0 && v < 10_000_000_000_000
-    ? Math.floor(v)
+const strictNnInt = (v: unknown): number | null =>
+  typeof v === "number" &&
+  Number.isInteger(v) &&
+  v >= 0 &&
+  v <= Number.MAX_SAFE_INTEGER
+    ? v
     : null;
 
-const optPct = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100
-    ? Math.round(v)
+const strictInt = (v: unknown): number | null =>
+  typeof v === "number" && Number.isInteger(v) && Number.isSafeInteger(v)
+    ? v
     : null;
 
-const bool = (v: unknown, fallback = false): boolean =>
-  typeof v === "boolean" ? v : fallback;
-
-const optBool = (v: unknown): boolean | null =>
-  typeof v === "boolean" ? v : null;
-
-const optVersion = (v: unknown): string | null =>
-  typeof v === "string" && SEMVER_RE.test(v) ? v : null;
-
-const checkStatus = (v: unknown): CheckStatus =>
-  typeof v === "string" && CHECK_STATUSES.has(v as CheckStatus)
-    ? (v as CheckStatus)
-    : "unknown";
-
-const windowCount = (v: unknown): TelemetryWindowCount => {
-  const o = isObj(v) ? v : {};
-  return {
-    d7: nnInt(o.d7),
-    d30: nnInt(o.d30),
-    allTime: nnInt(o.allTime),
-  };
+const optNnInt = (v: unknown): number | null => {
+  if (v === null || v === undefined) return null;
+  return strictNnInt(v);
 };
 
-const intSeries = (v: unknown, maxLen = 30): number[] =>
-  Array.isArray(v) ? v.slice(0, maxLen).map((x) => nnInt(x)) : [];
+const optInt = (v: unknown): number | null => {
+  if (v === null || v === undefined) return null;
+  return strictInt(v);
+};
 
-const sanitizeFlags = (v: unknown): TelemetryFlagEntry[] => {
-  if (!Array.isArray(v)) return [];
-  const out: TelemetryFlagEntry[] = [];
-  for (const item of v.slice(0, 100)) {
-    if (!isObj(item)) continue;
-    if (typeof item.key !== "string" || !FLAG_KEY_RE.test(item.key)) continue;
-    if (typeof item.enabled !== "boolean") continue;
-    const rawRule = typeof item.rule === "string" ? item.rule.trim() : "";
-    const rule =
-      rawRule && !rawRule.includes("@") && RULE_RE.test(rawRule)
-        ? rawRule
-        : "default";
-    out.push({ key: item.key, enabled: item.enabled, rule });
+const parseTimestampMs = (v: unknown): number | null => {
+  if (typeof v === "number") {
+    return Number.isFinite(v) && v > 0 && v < MAX_EPOCH_MS
+      ? Math.floor(v)
+      : null;
+  }
+  if (typeof v === "string" && v.length >= 10 && v.length <= 64) {
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && ms > 0 && ms < MAX_EPOCH_MS) return ms;
+  }
+  return null;
+};
+
+const optTimestampMs = (v: unknown): number | null | "invalid" => {
+  if (v === null || v === undefined) return null;
+  const ms = parseTimestampMs(v);
+  return ms === null ? "invalid" : ms;
+};
+
+const parseSparkline30 = (v: unknown): number[] | null => {
+  if (!Array.isArray(v) || v.length !== 30) return null;
+  const out: number[] = [];
+  for (const item of v) {
+    const n = strictNnInt(item);
+    if (n === null) return null;
+    out.push(n);
   }
   return out;
 };
 
-const sanitizeErrors = (v: unknown): TelemetryErrorCodeEntry[] => {
-  if (!Array.isArray(v)) return [];
-  const out: TelemetryErrorCodeEntry[] = [];
-  for (const item of v.slice(0, 50)) {
+const parseByFormat = (
+  v: unknown,
+): Record<string, TelemetryFormatBucket> | null => {
+  if (!isObj(v)) return null;
+  const out: Record<string, TelemetryFormatBucket> = {};
+  let entries = 0;
+  for (const [key, val] of Object.entries(v)) {
+    if (entries >= 32) break;
+    if (!FORMAT_KEY_RE.test(key) || !isObj(val)) continue;
+    const count = strictNnInt(val.count);
+    const bytes = strictNnInt(val.bytes);
+    if (count === null || bytes === null) continue;
+    out[key] = { count, bytes };
+    entries++;
+  }
+  return out;
+};
+
+const parseFlags = (v: unknown): Record<string, TelemetryFlagValue> | null => {
+  if (!isObj(v)) return null;
+  const out: Record<string, TelemetryFlagValue> = {};
+  let entries = 0;
+  for (const [key, val] of Object.entries(v)) {
+    if (entries >= 100) break;
+    if (!FLAG_KEY_RE.test(key) || !isObj(val)) continue;
+    if (typeof val.enabled !== "boolean") continue;
+    if (
+      typeof val.source !== "string" ||
+      !FLAG_SOURCES.has(val.source as TelemetryFlagSource)
+    )
+      continue;
+    out[key] = {
+      enabled: val.enabled,
+      source: val.source as TelemetryFlagSource,
+    };
+    entries++;
+  }
+  return out;
+};
+
+const parseGrants = (v: unknown): TelemetrySupportGrant[] | null => {
+  if (!Array.isArray(v)) return null;
+  const out: TelemetrySupportGrant[] = [];
+  for (const item of v.slice(0, 100)) {
     if (!isObj(item)) continue;
-    if (typeof item.code !== "string" || !ERROR_CODE_RE.test(item.code))
+    if (
+      typeof item.grantId !== "string" ||
+      !OPAQUE_ID_RE.test(item.grantId) ||
+      typeof item.userId !== "string" ||
+      !OPAQUE_ID_RE.test(item.userId)
+    )
+      continue;
+    if (item.status !== "active" && item.status !== "live") continue;
+    const createdAt = parseTimestampMs(item.createdAt);
+    const expiresAt = parseTimestampMs(item.expiresAt);
+    const impExp = optTimestampMs(item.impersonationExpiresAt);
+    if (createdAt === null || expiresAt === null || impExp === "invalid")
       continue;
     out.push({
-      code: item.code,
-      count24h: nnInt(item.count24h),
-      count7d: nnInt(item.count7d),
-      lastSeenAt: optEpochMs(item.lastSeenAt),
+      grantId: item.grantId,
+      userId: item.userId,
+      status: item.status,
+      createdAt,
+      expiresAt,
+      impersonationExpiresAt: impExp,
     });
   }
   return out;
 };
 
 /**
- * Strictly validates and reconstructs a metadata-only telemetry snapshot.
- * Drops every unknown field so customer content, emails, or tokens can never
- * enter platform-db or admin UI. Returns null if the top-level payload is not
- * a valid v1 snapshot object.
+ * Strictly validates and reconstructs OA PR #5910's metadata-only
+ * `AdminTelemetrySnapshot` (schemaVersion 1). Drops every unknown field so
+ * customer content, emails, names, or tokens can never enter platform-db or
+ * the admin UI. Returns null on any malformed payload.
  */
 export function parseTelemetrySnapshot(
   raw: unknown,
@@ -250,243 +350,416 @@ export function parseTelemetrySnapshot(
   fallbackVersion: string | null = null,
 ): InstallTelemetrySnapshot | null {
   if (!isObj(raw)) return null;
-  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) return null;
-  // Require at least one recognized section so arbitrary JSON (e.g. HTML error
-  // pages or unrelated endpoints) never parses as a valid snapshot.
+  if (raw.schemaVersion !== 1) return null;
+
+  const collectedAt = parseTimestampMs(raw.collectedAt) ?? now;
+  const rawVer =
+    typeof raw.version === "string" && VERSION_RE.test(raw.version)
+      ? raw.version
+      : typeof fallbackVersion === "string" && VERSION_RE.test(fallbackVersion)
+        ? fallbackVersion
+        : null;
+  if (!rawVer) return null;
+
+  if (typeof raw.plan !== "string" || !PLANS.has(raw.plan as TelemetryPlan))
+    return null;
+  if (typeof raw.hosted !== "boolean") return null;
+
+  let tier: TelemetryTier | null = null;
+  if (raw.tier !== null && raw.tier !== undefined) {
+    if (typeof raw.tier !== "string" || !TIERS.has(raw.tier as TelemetryTier))
+      return null;
+    tier = raw.tier as TelemetryTier;
+  }
+
+  const lastActiveAt = optTimestampMs(raw.lastActiveAt);
+  if (lastActiveAt === "invalid") return null;
+
   if (
-    !isObj(raw.overview) &&
-    !isObj(raw.usage) &&
-    !isObj(raw.storage) &&
-    !isObj(raw.features) &&
-    !isObj(raw.diagnostics)
+    !isObj(raw.members) ||
+    !isObj(raw.content) ||
+    !isObj(raw.agents) ||
+    !isObj(raw.storage) ||
+    !isObj(raw.config) ||
+    !isObj(raw.aiCredits) ||
+    !isObj(raw.sparklines30d) ||
+    !isObj(raw.supportAccess)
   )
     return null;
 
-  const ov = isObj(raw.overview) ? raw.overview : {};
-  const ft = isObj(raw.features) ? raw.features : {};
-  const ftSet = isObj(ft.settings) ? ft.settings : {};
-  const ftConn = isObj(ft.connections) ? ft.connections : {};
-  const ftBill = isObj(ft.billing) ? ft.billing : {};
-  const us = isObj(raw.usage) ? raw.usage : {};
-  const usCnt = isObj(us.counts) ? us.counts : {};
-  const usSp = isObj(us.sparklines) ? us.sparklines : {};
-  const usAi = isObj(us.aiCredits) ? us.aiCredits : null;
-  const st = isObj(raw.storage) ? raw.storage : {};
-  const stRows = isObj(st.databaseRows) ? st.databaseRows : {};
-  const stIdx = isObj(st.searchIndex) ? st.searchIndex : {};
-  const stTr = isObj(st.trash) ? st.trash : {};
-  const stTypes = isObj(st.fileBytesByType) ? st.fileBytesByType : {};
-  const dg = isObj(raw.diagnostics) ? raw.diagnostics : {};
+  const m = raw.members;
+  const mTotal = strictNnInt(m.total);
+  const mActive = strictNnInt(m.active);
+  const mSuspended = strictNnInt(m.suspended);
+  const mGuests = strictNnInt(m.guests);
+  const mCreatorsMonth = strictNnInt(m.creatorsThisMonth);
+  const mCreators30d = strictNnInt(m.creators30d);
+  const mViewers30d = strictNnInt(m.viewersOnly30d);
+  const mActive30d = strictNnInt(m.active30d);
+  if (
+    mTotal === null ||
+    mActive === null ||
+    mSuspended === null ||
+    mGuests === null ||
+    mCreatorsMonth === null ||
+    mCreators30d === null ||
+    mViewers30d === null ||
+    mActive30d === null
+  )
+    return null;
 
-  const membersTotal = nnInt(ov.membersTotal, nnInt(us.members));
-  const creators30d = nnInt(ov.creators30d, nnInt(us.creators30d));
-  const databaseBytes = nnInt(st.databaseBytes);
-  const filesBytes = nnInt(st.filesBytes);
-  const storageBytes = nnInt(ov.storageBytes, databaseBytes + filesBytes);
-  const artifactsTotal = nnInt(
-    ov.artifactsTotal,
-    nnInt(
-      stRows.artifacts,
-      nnInt(isObj(usCnt.artifactsCreated) ? usCnt.artifactsCreated.allTime : 0),
-    ),
-  );
-  const errorsByCode = sanitizeErrors(dg.errorsByCode);
-  const errors24h = nnInt(
-    ov.errors24h,
-    errorsByCode.reduce((acc, e) => acc + e.count24h, 0),
-  );
+  const c = raw.content;
+  const cArtTotal = strictNnInt(c.artifactsTotal);
+  const cArtLive = strictNnInt(c.artifactsLive);
+  const cArtTrash = strictNnInt(c.artifactsInTrash);
+  const cArt7d = strictNnInt(c.artifacts7d);
+  const cArt30d = strictNnInt(c.artifacts30d);
+  const cVerTotal = strictNnInt(c.versionsTotal);
+  const cVer7d = strictNnInt(c.versions7d);
+  const cVer30d = strictNnInt(c.versions30d);
+  const cComTotal = strictNnInt(c.commentsTotal);
+  const cCom7d = strictNnInt(c.comments7d);
+  const cCom30d = strictNnInt(c.comments30d);
+  const cAskTotal = strictNnInt(c.asksTotal);
+  const cAskAnsTotal = strictNnInt(c.asksAnsweredTotal);
+  const cAskAns7d = strictNnInt(c.asksAnswered7d);
+  const cAskAns30d = strictNnInt(c.asksAnswered30d);
+  const cAuditTotal = strictNnInt(c.auditEventsTotal);
+  const cSpacesShared = strictNnInt(c.spacesShared);
+  const cFoldersTotal = strictNnInt(c.foldersTotal);
+  if (
+    cArtTotal === null ||
+    cArtLive === null ||
+    cArtTrash === null ||
+    cArt7d === null ||
+    cArt30d === null ||
+    cVerTotal === null ||
+    cVer7d === null ||
+    cVer30d === null ||
+    cComTotal === null ||
+    cCom7d === null ||
+    cCom30d === null ||
+    cAskTotal === null ||
+    cAskAnsTotal === null ||
+    cAskAns7d === null ||
+    cAskAns30d === null ||
+    cAuditTotal === null ||
+    cSpacesShared === null ||
+    cFoldersTotal === null
+  )
+    return null;
 
-  const publishes30d = intSeries(usSp.publishes30d);
-  const activeMembers30d = intSeries(usSp.activeMembers30d);
-  const agentSessions30d = intSeries(usSp.agentSessions30d);
+  const a = raw.agents;
+  const a7d = strictNnInt(a.active7d);
+  const a30d = strictNnInt(a.active30d);
+  const aAll = strictNnInt(a.activeAllTime);
+  const aBusTotal = strictNnInt(a.busMachinesTotal);
+  const aBusActive = strictNnInt(a.busMachinesActive);
+  const aOauth = strictNnInt(a.oauthGrantsActive);
+  const aPats = strictNnInt(a.patsActive);
+  const aStream = strictNnInt(a.streamKeysActive);
+  if (
+    a7d === null ||
+    a30d === null ||
+    aAll === null ||
+    aBusTotal === null ||
+    aBusActive === null ||
+    aOauth === null ||
+    aPats === null ||
+    aStream === null
+  )
+    return null;
 
-  const aiCredits = usAi
-    ? {
-        searchAndAnswers: nnInt(usAi.searchAndAnswers),
-        autoFiling: nnInt(usAi.autoFiling),
-        memory: nnInt(usAi.memory),
-        remaining: nnInt(usAi.remaining),
-      }
-    : null;
-  let aiCreditsUsedPct = optPct(ov.aiCreditsUsedPct);
-  if (aiCreditsUsedPct === null && aiCredits) {
-    const used =
-      aiCredits.searchAndAnswers + aiCredits.autoFiling + aiCredits.memory;
-    const total = used + aiCredits.remaining;
-    if (total > 0) aiCreditsUsedPct = Math.round((used / total) * 100);
-  }
+  const s = raw.storage;
+  const sStored = strictNnInt(s.storedBytesTotal);
+  const sTrashBytes = strictNnInt(s.trashBytesTotal);
+  const sTrashItems = strictNnInt(s.trashItemCount);
+  const sRetention = strictNnInt(s.trashRetentionDays);
+  const sByFormat = parseByFormat(s.byFormat);
+  const sPageCount = optNnInt(s.sqlitePageCount);
+  const sPageSize = optNnInt(s.sqlitePageSize);
+  const sSqliteBytes = optNnInt(s.sqliteBytes);
+  const sVectors = strictNnInt(s.vectorCount);
+  const sPending = strictNnInt(s.vectorPendingCount);
+  const sLastIndexed = optTimestampMs(s.lastIndexedAt);
+  if (
+    sStored === null ||
+    sTrashBytes === null ||
+    sTrashItems === null ||
+    sRetention === null ||
+    sByFormat === null ||
+    sVectors === null ||
+    sPending === null ||
+    sLastIndexed === "invalid" ||
+    (s.sqlitePageCount !== null &&
+      s.sqlitePageCount !== undefined &&
+      sPageCount === null) ||
+    (s.sqlitePageSize !== null &&
+      s.sqlitePageSize !== undefined &&
+      sPageSize === null) ||
+    (s.sqliteBytes !== null &&
+      s.sqliteBytes !== undefined &&
+      sSqliteBytes === null)
+  )
+    return null;
+
+  const cfg = raw.config;
+  if (
+    typeof cfg.defaultVisibility !== "string" ||
+    !VISIBILITIES.has(cfg.defaultVisibility as "private" | "team") ||
+    typeof cfg.publicSharingEnabled !== "boolean" ||
+    typeof cfg.anonymousCommentsEnabled !== "boolean" ||
+    typeof cfg.domainJoinEnabled !== "boolean" ||
+    typeof cfg.outsideSharingEnabled !== "boolean" ||
+    typeof cfg.directoryMode !== "string" ||
+    !DIR_MODES.has(
+      cfg.directoryMode as "off" | "sync_google" | "sync_frozen",
+    ) ||
+    typeof cfg.emailEnabled !== "boolean"
+  )
+    return null;
+  const cfgByok = strictNnInt(cfg.byokConfiguredCount);
+  const cfgConn = strictNnInt(cfg.connectorsCount);
+  const cfgFlags = parseFlags(cfg.flags);
+  if (cfgByok === null || cfgConn === null || cfgFlags === null) return null;
+  const rawDirStatus =
+    typeof cfg.directoryStatus === "string" ? cfg.directoryStatus.trim() : "";
+  const directoryStatus =
+    rawDirStatus &&
+    !rawDirStatus.includes("@") &&
+    DIR_STATUS_RE.test(rawDirStatus)
+      ? rawDirStatus
+      : null;
+
+  const ai = raw.aiCredits;
+  if (typeof ai.configured !== "boolean") return null;
+  const aiBal = strictInt(ai.balanceCents);
+  const aiLimit = optInt(ai.monthlyLimitCents);
+  const aiUsed = strictNnInt(ai.used30dCents);
+  if (
+    aiBal === null ||
+    aiUsed === null ||
+    (ai.monthlyLimitCents !== null &&
+      ai.monthlyLimitCents !== undefined &&
+      aiLimit === null)
+  )
+    return null;
+
+  const sp = raw.sparklines30d;
+  const spPub = parseSparkline30(sp.publishes);
+  const spMem = parseSparkline30(sp.activeMembers);
+  const spAgent = parseSparkline30(sp.agentActivity);
+  if (!spPub || !spMem || !spAgent) return null;
+
+  const sa = raw.supportAccess;
+  if (typeof sa.enabled !== "boolean") return null;
+  const saActive = strictNnInt(sa.activeGrantCount);
+  const saLive = strictNnInt(sa.liveSessionCount);
+  const saGrants = parseGrants(sa.grants);
+  if (saActive === null || saLive === null || saGrants === null) return null;
 
   return {
     schemaVersion: 1,
-    version: optVersion(raw.version) ?? optVersion(fallbackVersion),
-    collectedAt: optEpochMs(raw.collectedAt) ?? now,
-    overview: {
-      lastActiveAt: optEpochMs(ov.lastActiveAt),
-      creators30d,
-      membersTotal,
-      artifactsTotal,
-      storageBytes,
-      errors24h,
-      aiCreditsUsedPct,
+    collectedAt,
+    version: rawVer,
+    plan: raw.plan as TelemetryPlan,
+    hosted: raw.hosted,
+    tier,
+    lastActiveAt,
+    members: {
+      total: mTotal,
+      active: mActive,
+      suspended: mSuspended,
+      guests: mGuests,
+      creatorsThisMonth: mCreatorsMonth,
+      creators30d: mCreators30d,
+      viewersOnly30d: mViewers30d,
+      active30d: mActive30d,
     },
-    features: {
-      flags: sanitizeFlags(ft.flags),
-      settings: {
-        publicSharing: bool(ftSet.publicSharing),
-        anonymousComments: bool(ftSet.anonymousComments),
-        joinByDomain: bool(ftSet.joinByDomain),
-        trashRetentionDays: nnInt(ftSet.trashRetentionDays, 30),
-      },
-      connections: {
-        connectorsConnected: nnInt(ftConn.connectorsConnected),
-        connectorsFailing: nnInt(ftConn.connectorsFailing),
-        byokKeysSet: nnInt(ftConn.byokKeysSet),
-        busAgents: nnInt(ftConn.busAgents),
-        busNamespaces: nnInt(ftConn.busNamespaces),
-      },
-      billing: {
-        seats: optNnInt(ftBill.seats),
-      },
+    content: {
+      artifactsTotal: cArtTotal,
+      artifactsLive: cArtLive,
+      artifactsInTrash: cArtTrash,
+      artifacts7d: cArt7d,
+      artifacts30d: cArt30d,
+      versionsTotal: cVerTotal,
+      versions7d: cVer7d,
+      versions30d: cVer30d,
+      commentsTotal: cComTotal,
+      comments7d: cCom7d,
+      comments30d: cCom30d,
+      asksTotal: cAskTotal,
+      asksAnsweredTotal: cAskAnsTotal,
+      asksAnswered7d: cAskAns7d,
+      asksAnswered30d: cAskAns30d,
+      auditEventsTotal: cAuditTotal,
+      spacesShared: cSpacesShared,
+      foldersTotal: cFoldersTotal,
     },
-    usage: {
-      members: nnInt(us.members, membersTotal),
-      creators30d,
-      viewersOnly30d: nnInt(us.viewersOnly30d),
-      counts: {
-        artifactsCreated: windowCount(usCnt.artifactsCreated),
-        versionsPublished: windowCount(usCnt.versionsPublished),
-        comments: windowCount(usCnt.comments),
-        asksAnswered: windowCount(usCnt.asksAnswered),
-        activeAgents: windowCount(usCnt.activeAgents),
-      },
-      sparklines: {
-        publishes30d,
-        publishes30dTotal: nnInt(
-          usSp.publishes30dTotal,
-          publishes30d.reduce((a, b) => a + b, 0),
-        ),
-        activeMembers30d,
-        activeMembers30dTotal: nnInt(usSp.activeMembers30dTotal, creators30d),
-        agentSessions30d,
-        agentSessions30dTotal: nnInt(
-          usSp.agentSessions30dTotal,
-          agentSessions30d.reduce((a, b) => a + b, 0),
-        ),
-      },
-      aiCredits,
+    agents: {
+      active7d: a7d,
+      active30d: a30d,
+      activeAllTime: aAll,
+      busMachinesTotal: aBusTotal,
+      busMachinesActive: aBusActive,
+      oauthGrantsActive: aOauth,
+      patsActive: aPats,
+      streamKeysActive: aStream,
     },
     storage: {
-      databaseBytes,
-      filesBytes,
-      vectorsCount: nnInt(st.vectorsCount, nnInt(stIdx.vectors)),
-      trashItems: nnInt(st.trashItems, nnInt(stTr.items)),
-      trashBytes: nnInt(st.trashBytes, nnInt(stTr.bytes)),
-      databaseRows: {
-        artifacts: nnInt(stRows.artifacts, artifactsTotal),
-        versions: nnInt(stRows.versions),
-        comments: nnInt(stRows.comments),
-        auditEvents: nnInt(stRows.auditEvents),
-      },
-      searchIndex: {
-        vectors: nnInt(stIdx.vectors, nnInt(st.vectorsCount)),
-        dimensions: nnInt(stIdx.dimensions, 1024),
-        waitingToIndex: nnInt(stIdx.waitingToIndex),
-        lastIndexedAt: optEpochMs(stIdx.lastIndexedAt),
-      },
-      trash: {
-        items: nnInt(stTr.items, nnInt(st.trashItems)),
-        bytes: nnInt(stTr.bytes, nnInt(st.trashBytes)),
-        purgedAfterDays: nnInt(
-          stTr.purgedAfterDays,
-          nnInt(ftSet.trashRetentionDays, 30),
-        ),
-        nextPurgeAt: optEpochMs(stTr.nextPurgeAt),
-      },
-      fileBytesByType: {
-        html: nnInt(stTypes.html),
-        images: nnInt(stTypes.images),
-        pdf: nnInt(stTypes.pdf),
-        other: nnInt(stTypes.other),
-      },
+      storedBytesTotal: sStored,
+      trashBytesTotal: sTrashBytes,
+      trashItemCount: sTrashItems,
+      trashRetentionDays: sRetention,
+      byFormat: sByFormat,
+      sqlitePageCount: sPageCount,
+      sqlitePageSize: sPageSize,
+      sqliteBytes: sSqliteBytes,
+      vectorCount: sVectors,
+      vectorPendingCount: sPending,
+      lastIndexedAt: sLastIndexed,
     },
-    diagnostics: {
-      dnsStatus: checkStatus(dg.dnsStatus),
-      tlsValidUntil: optEpochMs(dg.tlsValidUntil),
-      emailDomainVerified: optBool(dg.emailDomainVerified),
-      errorsByCode,
+    config: {
+      defaultVisibility: cfg.defaultVisibility as "private" | "team",
+      publicSharingEnabled: cfg.publicSharingEnabled,
+      anonymousCommentsEnabled: cfg.anonymousCommentsEnabled,
+      domainJoinEnabled: cfg.domainJoinEnabled,
+      outsideSharingEnabled: cfg.outsideSharingEnabled,
+      directoryMode: cfg.directoryMode as "off" | "sync_google" | "sync_frozen",
+      directoryStatus,
+      emailEnabled: cfg.emailEnabled,
+      byokConfiguredCount: cfgByok,
+      connectorsCount: cfgConn,
+      flags: cfgFlags,
+    },
+    aiCredits: {
+      configured: ai.configured,
+      balanceCents: aiBal,
+      monthlyLimitCents: aiLimit,
+      used30dCents: aiUsed,
+    },
+    sparklines30d: {
+      publishes: spPub,
+      activeMembers: spMem,
+      agentActivity: spAgent,
+    },
+    supportAccess: {
+      enabled: sa.enabled,
+      activeGrantCount: saActive,
+      liveSessionCount: saLive,
+      grants: saGrants,
     },
   };
 }
 
 /**
- * Masks an email address for support access displays: `m•••@acme.example`.
- * Non-email values degrade to a short anonymized label.
+ * Extracts flat D1 rollup columns for `install_telemetry` from a validated
+ * snapshot.
+ */
+export function telemetryRollupColumns(
+  snap: InstallTelemetrySnapshot,
+): TelemetryRollupColumns {
+  const storageBytes =
+    snap.storage.storedBytesTotal + (snap.storage.sqliteBytes ?? 0);
+  const aiCreditsUsedPct =
+    snap.aiCredits.configured &&
+    snap.aiCredits.monthlyLimitCents !== null &&
+    snap.aiCredits.monthlyLimitCents > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(
+              (snap.aiCredits.used30dCents / snap.aiCredits.monthlyLimitCents) *
+                100,
+            ),
+          ),
+        )
+      : null;
+  return {
+    collectedAt: snap.collectedAt,
+    sourceVersion: snap.version,
+    lastActiveAt: snap.lastActiveAt,
+    creators30d: snap.members.creators30d,
+    storageBytes,
+    membersTotal: snap.members.total,
+    artifactsTotal: snap.content.artifactsTotal,
+    errors24h: null,
+    aiCreditsUsedPct,
+  };
+}
+
+/**
+ * Strictly validates OA PR #5910's `SupportAccessRedeemResponse` before
+ * returning a handoff URL to an operator. Enforces exact origin, empty URL
+ * credentials, exact `/auth/support-access/redeem` pathname, presence of
+ * `code` query parameter, and bounded `expiresAt` within `ttlMinutes + 1m`.
+ */
+export function parseSupportAccessRedeemResponse(
+  raw: unknown,
+  expectedHost: string,
+  ttlMinutes: 15 | 30,
+  now: number,
+): ParsedSupportAccessRedeem | null {
+  if (!isObj(raw)) return null;
+  if (
+    typeof raw.grantId !== "string" ||
+    !OPAQUE_ID_RE.test(raw.grantId) ||
+    typeof raw.userId !== "string" ||
+    !OPAQUE_ID_RE.test(raw.userId) ||
+    typeof raw.impersonationSid !== "string" ||
+    !OPAQUE_ID_RE.test(raw.impersonationSid) ||
+    typeof raw.handoffUrl !== "string" ||
+    raw.handoffUrl.length > 2048
+  )
+    return null;
+
+  const expiresAt = parseTimestampMs(raw.expiresAt);
+  const handoffExpiresAt = parseTimestampMs(raw.handoffExpiresAt);
+  if (expiresAt === null || handoffExpiresAt === null) return null;
+  if (expiresAt <= now || expiresAt > now + (ttlMinutes + 1) * 60_000)
+    return null;
+  if (handoffExpiresAt <= now || handoffExpiresAt > now + 5 * 60_000)
+    return null;
+
+  let u: URL;
+  try {
+    u = new URL(raw.handoffUrl);
+  } catch {
+    return null;
+  }
+  const code = u.searchParams.get("code");
+  if (
+    u.protocol !== "https:" ||
+    u.username !== "" ||
+    u.password !== "" ||
+    u.host !== expectedHost ||
+    u.pathname !== "/auth/support-access/redeem" ||
+    !code ||
+    code.length === 0
+  )
+    return null;
+
+  return {
+    grantId: raw.grantId,
+    userId: raw.userId,
+    impersonationSid: raw.impersonationSid,
+    expiresAt,
+    handoffUrl: u.toString(),
+    handoffExpiresAt,
+  };
+}
+
+/**
+ * Masks an email address: `m•••@acme.example`. Bounds input length and
+ * degrades non-email values to a short anonymized label.
  */
 export function maskEmail(raw: string): string {
-  const s = raw.trim().toLowerCase();
+  const s = raw.trim().slice(0, 254).toLowerCase();
   const at = s.indexOf("@");
   if (at <= 0 || at === s.length - 1) return "member";
   const local = s.slice(0, at);
   const domain = s.slice(at + 1);
+  if (!domain || domain.includes("@")) return "member";
   return `${local[0]}•••@${domain}`;
-}
-
-function fromB64Url(s: string): Uint8Array<ArrayBuffer> {
-  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
-  const bin = atob(s.replaceAll("-", "+").replaceAll("_", "/") + pad);
-  const out = new Uint8Array(new ArrayBuffer(bin.length));
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function toB64Url(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-/**
- * Signs an operator-only internal request to an install using Ed25519
- * (PKCS#8 base64url key, such as ADMIN_BROKER_KEY). Returns headers to attach.
- * Never caches Promises at module scope.
- */
-export async function signOperatorRequest(args: {
-  pkcs8Base64Url: string;
-  method: string;
-  path: string;
-  installId: string;
-  body?: string;
-  now?: number;
-}): Promise<Record<string, string>> {
-  const timestamp = String(args.now ?? Date.now());
-  const nonceBytes = crypto.getRandomValues(new Uint8Array(16));
-  const nonce = toB64Url(nonceBytes);
-  const payload = [
-    args.method.toUpperCase(),
-    args.path,
-    args.installId,
-    timestamp,
-    nonce,
-    args.body ?? "",
-  ].join("\n");
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    fromB64Url(args.pkcs8Base64Url),
-    { name: "Ed25519" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: "Ed25519" },
-      key,
-      new TextEncoder().encode(payload),
-    ),
-  );
-  return {
-    [OPERATOR_SIG_HEADERS.installId]: args.installId,
-    [OPERATOR_SIG_HEADERS.timestamp]: timestamp,
-    [OPERATOR_SIG_HEADERS.nonce]: nonce,
-    [OPERATOR_SIG_HEADERS.signature]: toB64Url(sig),
-  };
 }

@@ -38,7 +38,13 @@ export default defineConfig({
         find: /^@oa\/shared\/(.*)$/,
         replacement: `${fileURLToPath(new URL("../../packages/shared/src", import.meta.url))}/$1`,
       },
-      // Release version order (no Node imports), also from source.
+      // Release version order and metadata telemetry contract (no Node imports), from source.
+      {
+        find: /^@oa\/provision\/telemetry$/,
+        replacement: fileURLToPath(
+          new URL("../../packages/provision/src/telemetry.ts", import.meta.url),
+        ),
+      },
       {
         find: /^@oa\/provision\/versions$/,
         replacement: fileURLToPath(

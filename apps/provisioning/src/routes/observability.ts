@@ -1,11 +1,10 @@
 import {
-  IMPERSONATION_START_PATH,
+  type AdminObservabilityRpc,
+  type AdminObservabilityRpcResponse,
   type InstallTelemetrySnapshot,
-  maskEmail,
+  parseSupportAccessRedeemResponse,
   parseTelemetrySnapshot,
-  SUPPORT_ACCESS_LIST_PATH,
-  signOperatorRequest,
-  TELEMETRY_SNAPSHOT_PATH,
+  telemetryRollupColumns,
 } from "@oa/provision/telemetry";
 import { INSTALL_ID_RE } from "@oa/provisioning-contract";
 import { z } from "zod";
@@ -18,7 +17,6 @@ import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import { loadInReach, type StatusRow } from "../model.js";
 import type { Principal } from "../principal.js";
-import { mayReadPii } from "../services/pii.js";
 
 // Admin-panel install observability, live Refresh, on-demand broker check, and
 // consent-based read-only "View as user" (cloud #1132).
@@ -34,12 +32,11 @@ export const OBSERVABILITY_PATH_RE =
 export const REFRESH_WINDOW_MS = 60_000;
 export const REFRESH_MAX_PER_WINDOW = 1;
 const SNAPSHOT_TIMEOUT_MS = 8_000;
-const SUPPORT_ACCESS_TIMEOUT_MS = 3_000;
 const BROKER_CHECK_TIMEOUT_MS = 5_000;
 const IMPERSONATION_TIMEOUT_MS = 8_000;
 
 export type ObservabilityDeps = {
-  fetch?: typeof fetch;
+  observability?: AdminObservabilityRpc;
   now?: () => number;
 };
 
@@ -69,16 +66,18 @@ type TelemetryRow = {
 export interface SupportAccessMember {
   userId: string;
   label: string;
-  grantId: string | null;
+  grantId: string;
+  status: "active" | "live";
   allowed: boolean;
-  allowedUntil: number | null;
+  allowedUntil: number;
+  impersonationExpiresAt: number | null;
 }
 
 const ImpersonationBodySchema = z
   .object({
     userId: z.string().trim().min(1).max(128),
     grantId: z.string().trim().min(1).max(128).optional(),
-    reason: z.string().trim().min(4).max(500),
+    reason: z.string().trim().min(4).max(200),
     ttlMinutes: z.union([z.literal(15), z.literal(30)]),
   })
   .strict();
@@ -109,8 +108,8 @@ const UPSERT_UNAVAILABLE = `INSERT INTO install_telemetry (
   snapshot_json, updated_at
 ) VALUES (?1, ?2, ?3, 'unavailable', ?4, '{}', ?5)
 ON CONFLICT (install_id) DO UPDATE SET
-  collected_at = excluded.collected_at,
-  source_version = excluded.source_version,
+  collected_at = CASE WHEN install_telemetry.status = 'ok' THEN install_telemetry.collected_at ELSE excluded.collected_at END,
+  source_version = COALESCE(excluded.source_version, install_telemetry.source_version),
   status = CASE WHEN install_telemetry.status = 'ok' THEN install_telemetry.status ELSE 'unavailable' END,
   error_code = excluded.error_code,
   updated_at = excluded.updated_at`;
@@ -177,88 +176,44 @@ function parseStoredSnapshot(
   }
 }
 
-async function fetchSupportAccess(
-  env: Env,
+function supportAccessFromSnapshot(
+  snapshot: InstallTelemetrySnapshot | null,
   row: StatusRow,
   p: Principal,
-  doFetch: typeof fetch,
   now: number,
-): Promise<{ available: boolean; members: SupportAccessMember[] }> {
+): { available: boolean; enabled: boolean; members: SupportAccessMember[] } {
   if (
     p.kind !== "admin" ||
+    !snapshot ||
     row.state !== "active" ||
-    row.serving_mode !== "serving" ||
-    !row.app_host
+    row.serving_mode !== "serving"
   ) {
-    return { available: false, members: [] };
+    return { available: false, enabled: false, members: [] };
   }
-  try {
-    const sigHeaders = await signOperatorRequest({
-      pkcs8Base64Url: env.ADMIN_BROKER_KEY,
-      method: "GET",
-      path: SUPPORT_ACCESS_LIST_PATH,
-      installId: row.install_id,
-      now,
+  const sa = snapshot.supportAccess;
+  const members: SupportAccessMember[] = [];
+  for (const g of sa.grants) {
+    const activeValid = g.status === "active" && g.expiresAt > now;
+    const liveValid =
+      g.status === "live" &&
+      (g.impersonationExpiresAt === null || g.impersonationExpiresAt > now);
+    if (!activeValid && !liveValid) continue;
+    members.push({
+      userId: g.userId,
+      // OA support-access grants carry opaque userId only (zero emails).
+      label: `Member ${g.userId.slice(0, 8)}`,
+      grantId: g.grantId,
+      status: g.status,
+      allowed: activeValid,
+      allowedUntil: g.expiresAt,
+      impersonationExpiresAt: g.impersonationExpiresAt,
     });
-    const res = await withTimeout(
-      doFetch(`https://${row.app_host}${SUPPORT_ACCESS_LIST_PATH}`, {
-        method: "GET",
-        redirect: "manual",
-        headers: {
-          accept: "application/json",
-          ...sigHeaders,
-        },
-      }),
-      SUPPORT_ACCESS_TIMEOUT_MS,
-    );
-    if (res.status !== 200) {
-      await res.body?.cancel();
-      return { available: false, members: [] };
-    }
-    const raw = (await res.json().catch(() => null)) as {
-      members?: unknown;
-    } | null;
-    if (!raw || !Array.isArray(raw.members)) {
-      return { available: false, members: [] };
-    }
-    const showMaskedEmail = mayReadPii(p);
-    const members: SupportAccessMember[] = [];
-    for (const m of raw.members.slice(0, 100)) {
-      if (!m || typeof m !== "object" || Array.isArray(m)) continue;
-      const o = m as Record<string, unknown>;
-      if (typeof o.userId !== "string" || !o.userId) continue;
-      const emailStr =
-        typeof o.maskedEmail === "string" && o.maskedEmail
-          ? o.maskedEmail
-          : typeof o.email === "string" && o.email
-            ? maskEmail(o.email)
-            : null;
-      const label =
-        showMaskedEmail && emailStr
-          ? emailStr
-          : `Member ${o.userId.slice(0, 6)}`;
-      const allowedUntil =
-        typeof o.allowedUntil === "number" &&
-        Number.isFinite(o.allowedUntil) &&
-        o.allowedUntil > now
-          ? Math.floor(o.allowedUntil)
-          : null;
-      const allowed = o.allowed === true && allowedUntil !== null;
-      members.push({
-        userId: o.userId,
-        label,
-        grantId:
-          allowed && typeof o.grantId === "string" && o.grantId
-            ? o.grantId
-            : null,
-        allowed,
-        allowedUntil,
-      });
-    }
-    return { available: true, members };
-  } catch {
-    return { available: false, members: [] };
   }
+  return {
+    available: true,
+    enabled: sa.enabled,
+    members,
+  };
 }
 
 async function buildTelemetryResponse(
@@ -266,7 +221,6 @@ async function buildTelemetryResponse(
   row: StatusRow,
   tel: TelemetryRow | null,
   p: Principal,
-  doFetch: typeof fetch,
   now: number,
 ) {
   const snapshot = parseStoredSnapshot(tel, row.version);
@@ -278,7 +232,7 @@ async function buildTelemetryResponse(
     )
   ).get(row.install_id);
   const cooldown = await refreshCooldownSeconds(env, row.install_id, p, now);
-  const supportAccess = await fetchSupportAccess(env, row, p, doFetch, now);
+  const supportAccess = supportAccessFromSnapshot(snapshot, row, p, now);
 
   let status: "ok" | "unavailable" | "error" | "empty";
   let reason: string | undefined;
@@ -311,9 +265,9 @@ async function buildTelemetryResponse(
     collectedAt: tel?.collected_at ?? null,
     refreshCooldownSeconds: cooldown,
     billing: {
-      tier: billing?.billingTier ?? row.tier ?? null,
+      tier: billing?.billingTier ?? snapshot?.tier ?? row.tier ?? null,
       status: billing?.billingStatus ?? null,
-      seats: snapshot?.features.billing.seats ?? null,
+      seats: snapshot ? snapshot.members.active : null,
     },
     links: deepLinksFor(env, row),
     snapshot,
@@ -339,6 +293,13 @@ async function loadTelemetryRow(
     .first<TelemetryRow>();
 }
 
+function observabilityClient(
+  env: Env,
+  deps: ObservabilityDeps,
+): AdminObservabilityRpc | undefined {
+  return deps.observability ?? env.ADMIN_OBSERVABILITY;
+}
+
 export async function getInstallTelemetry(
   env: Env,
   p: Principal,
@@ -359,10 +320,9 @@ export async function getInstallTelemetry(
     throw new ApiError("forbidden");
   }
   const now = (deps.now ?? Date.now)();
-  const doFetch = deps.fetch ?? fetch;
   const row = await loadInReach(env, installId, p, "all");
   const tel = await loadTelemetryRow(env, installId);
-  const body = await buildTelemetryResponse(env, row, tel, p, doFetch, now);
+  const body = await buildTelemetryResponse(env, row, tel, p, now);
   await audit(env, {
     action: "telemetry.read",
     actor: p,
@@ -394,7 +354,6 @@ export async function refreshInstallTelemetry(
     throw new ApiError("forbidden");
   }
   const now = (deps.now ?? Date.now)();
-  const doFetch = deps.fetch ?? fetch;
   const row = await loadInReach(env, installId, p, "all");
   const existing = await loadTelemetryRow(env, installId);
 
@@ -433,37 +392,29 @@ export async function refreshInstallTelemetry(
       ip,
       detail: { availability: "unavailable", state: row.state },
     });
-    const body = await buildTelemetryResponse(
-      env,
-      row,
-      existing,
-      p,
-      doFetch,
-      now,
-    );
+    const body = await buildTelemetryResponse(env, row, existing, p, now);
     return { status: 200, body };
   }
 
-  let res: Response;
-  try {
-    const sigHeaders = await signOperatorRequest({
-      pkcs8Base64Url: env.ADMIN_BROKER_KEY,
-      method: "GET",
-      path: TELEMETRY_SNAPSHOT_PATH,
+  const obs = observabilityClient(env, deps);
+  if (!obs) {
+    await audit(env, {
+      action: "telemetry.refresh",
+      actor: p,
+      outcome: "error",
+      code: "unavailable",
       installId,
-      now,
+      ip,
+      detail: { reason: "unbound" },
+    }).catch(() => {});
+    throw new ApiError("unavailable", "Couldn't refresh telemetry.", {
+      cachedAt: existing?.collected_at ?? null,
     });
-    res = await withTimeout(
-      doFetch(`https://${row.app_host}${TELEMETRY_SNAPSHOT_PATH}`, {
-        method: "GET",
-        redirect: "manual",
-        headers: {
-          accept: "application/json",
-          ...sigHeaders,
-        },
-      }),
-      SNAPSHOT_TIMEOUT_MS,
-    );
+  }
+
+  let res: AdminObservabilityRpcResponse;
+  try {
+    res = await withTimeout(obs.fetchTelemetry(installId), SNAPSHOT_TIMEOUT_MS);
   } catch {
     await audit(env, {
       action: "telemetry.refresh",
@@ -472,7 +423,7 @@ export async function refreshInstallTelemetry(
       code: "unavailable",
       installId,
       ip,
-      detail: { reason: "network_error" },
+      detail: { reason: "rpc_error" },
     }).catch(() => {});
     throw new ApiError("unavailable", "Couldn't refresh telemetry.", {
       cachedAt: existing?.collected_at ?? null,
@@ -480,7 +431,6 @@ export async function refreshInstallTelemetry(
   }
 
   if (res.status === 404 || res.status === 405 || res.status === 501) {
-    await res.body?.cancel();
     await env.PLATFORM_DB.prepare(UPSERT_UNAVAILABLE)
       .bind(installId, now, row.version, `http_${res.status}`, now)
       .run();
@@ -493,19 +443,11 @@ export async function refreshInstallTelemetry(
       ip,
       detail: { availability: "unavailable", status: res.status },
     });
-    const body = await buildTelemetryResponse(
-      env,
-      row,
-      updated,
-      p,
-      doFetch,
-      now,
-    );
+    const body = await buildTelemetryResponse(env, row, updated, p, now);
     return { status: 200, body };
   }
 
   if (res.status !== 200) {
-    await res.body?.cancel();
     await audit(env, {
       action: "telemetry.refresh",
       actor: p,
@@ -520,7 +462,12 @@ export async function refreshInstallTelemetry(
     });
   }
 
-  const raw: unknown = await res.json().catch(() => null);
+  let raw: unknown = null;
+  try {
+    raw = JSON.parse(res.body);
+  } catch {
+    raw = null;
+  }
   const snap = parseTelemetrySnapshot(raw, now, row.version);
   if (!snap) {
     await audit(env, {
@@ -537,18 +484,19 @@ export async function refreshInstallTelemetry(
     });
   }
 
+  const cols = telemetryRollupColumns(snap);
   await env.PLATFORM_DB.prepare(UPSERT_OK)
     .bind(
       installId,
-      snap.collectedAt,
-      snap.version ?? row.version,
-      snap.overview.lastActiveAt,
-      snap.overview.creators30d,
-      snap.overview.storageBytes,
-      snap.overview.membersTotal,
-      snap.overview.artifactsTotal,
-      snap.overview.errors24h,
-      snap.overview.aiCreditsUsedPct,
+      cols.collectedAt,
+      cols.sourceVersion ?? row.version,
+      cols.lastActiveAt,
+      cols.creators30d,
+      cols.storageBytes,
+      cols.membersTotal,
+      cols.artifactsTotal,
+      cols.errors24h,
+      cols.aiCreditsUsedPct,
       JSON.stringify(snap),
       now,
     )
@@ -563,7 +511,7 @@ export async function refreshInstallTelemetry(
     ip,
     detail: { availability: "ok" },
   });
-  const body = await buildTelemetryResponse(env, row, updated, p, doFetch, now);
+  const body = await buildTelemetryResponse(env, row, updated, p, now);
   return { status: 200, body };
 }
 
@@ -586,9 +534,10 @@ export async function runBrokerCheck(
     }).catch(() => {});
     throw new ApiError("forbidden");
   }
-  const now = (deps.now ?? Date.now)();
+  const clock = deps.now ?? Date.now;
+  const now = clock();
   await loadInReach(env, installId, p, "all");
-  const t0 = Date.now();
+  const t0 = clock();
   let reachable = false;
   let httpStatus: number | null = null;
   try {
@@ -607,7 +556,7 @@ export async function runBrokerCheck(
   } catch {
     reachable = false;
   }
-  const latencyMs = Math.max(1, Date.now() - t0);
+  const latencyMs = Math.max(1, clock() - t0);
   await audit(env, {
     action: "diagnostics.broker_check",
     actor: p,
@@ -637,7 +586,6 @@ export async function startImpersonation(
   deps: ObservabilityDeps = {},
 ): Promise<JsonResult> {
   const now = (deps.now ?? Date.now)();
-  const doFetch = deps.fetch ?? fetch;
 
   const refuseImpersonation = async (
     code: ConstructorParameters<typeof ApiError>[0],
@@ -674,10 +622,8 @@ export async function startImpersonation(
   if (!parsed.success) {
     return refuseImpersonation(
       "invalid_input",
-      "Reason and TTL are required.",
-      {
-        reason: "invalid_input",
-      },
+      "Reason (4 to 200 characters) and TTL are required.",
+      { reason: "invalid_input" },
     );
   }
   const { userId, grantId, reason, ttlMinutes } = parsed.data;
@@ -694,48 +640,39 @@ export async function startImpersonation(
     );
   }
 
+  const obs = observabilityClient(env, deps);
+  if (!obs) {
+    return refuseImpersonation(
+      "unavailable",
+      "Could not reach the install to start View as user.",
+      { reason: "unbound", targetUserId: userId },
+    );
+  }
+
+  // Exact strict JSON contract of OA PR #5910 (`SupportAccessRedeemInputSchema`).
   const payload = JSON.stringify({
     userId,
     ...(grantId ? { grantId } : {}),
-    operatorEmail: p.email ?? p.label,
+    operator: (p.email ?? p.label).slice(0, 160),
     reason,
     ttlMinutes,
-    readOnly: true,
   });
 
-  let res: Response;
+  let res: AdminObservabilityRpcResponse;
   try {
-    const sigHeaders = await signOperatorRequest({
-      pkcs8Base64Url: env.ADMIN_BROKER_KEY,
-      method: "POST",
-      path: IMPERSONATION_START_PATH,
-      installId,
-      body: payload,
-      now,
-    });
     res = await withTimeout(
-      doFetch(`https://${row.app_host}${IMPERSONATION_START_PATH}`, {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          ...sigHeaders,
-        },
-        body: payload,
-      }),
+      obs.redeemSupportAccess(installId, payload),
       IMPERSONATION_TIMEOUT_MS,
     );
   } catch {
     return refuseImpersonation(
       "unavailable",
       "Could not reach the install to start View as user.",
-      { reason: "network_error", targetUserId: userId },
+      { reason: "rpc_error", targetUserId: userId },
     );
   }
 
   if (res.status === 403) {
-    await res.body?.cancel();
     return refuseImpersonation(
       "forbidden",
       "This member has not allowed support access.",
@@ -743,7 +680,6 @@ export async function startImpersonation(
     );
   }
   if (res.status === 404 || res.status === 405 || res.status === 501) {
-    await res.body?.cancel();
     return refuseImpersonation(
       "unavailable",
       "This install version does not support View as user.",
@@ -751,7 +687,6 @@ export async function startImpersonation(
     );
   }
   if (res.status !== 200 && res.status !== 201) {
-    await res.body?.cancel();
     return refuseImpersonation(
       "unavailable",
       "Install refused to start View as user.",
@@ -759,31 +694,25 @@ export async function startImpersonation(
     );
   }
 
-  const out = (await res.json().catch(() => null)) as {
-    handoffUrl?: unknown;
-    expiresAt?: unknown;
-    sessionId?: unknown;
-  } | null;
-  const expectedPrefix = `https://${row.app_host}/`;
-  if (
-    !out ||
-    typeof out.handoffUrl !== "string" ||
-    !out.handoffUrl.startsWith(expectedPrefix) ||
-    typeof out.expiresAt !== "number" ||
-    !Number.isFinite(out.expiresAt) ||
-    out.expiresAt <= now
-  ) {
+  let out: unknown = null;
+  try {
+    out = JSON.parse(res.body);
+  } catch {
+    out = null;
+  }
+  const redeemed = parseSupportAccessRedeemResponse(
+    out,
+    row.app_host,
+    ttlMinutes,
+    now,
+  );
+  if (!redeemed) {
     return refuseImpersonation(
       "unavailable",
       "Install returned an invalid View as user handoff.",
       { reason: "invalid_handoff", targetUserId: userId },
     );
   }
-
-  const sessionId =
-    typeof out.sessionId === "string" && out.sessionId.length <= 128
-      ? out.sessionId
-      : null;
 
   await audit(env, {
     action: "impersonation.start",
@@ -794,26 +723,25 @@ export async function startImpersonation(
     detail: {
       reason,
       ttlMinutes,
-      targetUserId: userId,
-      ...(sessionId ? { sessionId } : {}),
+      targetUserId: redeemed.userId,
+      grantId: redeemed.grantId,
+      sessionId: redeemed.impersonationSid,
     },
   });
 
   return {
     status: 200,
     body: {
-      handoffUrl: out.handoffUrl,
-      expiresAt: Math.floor(out.expiresAt),
-      sessionId,
-      readOnly: true,
+      handoffUrl: redeemed.handoffUrl,
+      expiresAt: redeemed.expiresAt,
+      handoffExpiresAt: redeemed.handoffExpiresAt,
+      sessionId: redeemed.impersonationSid,
+      grantId: redeemed.grantId,
+      readOnly: true as const,
     },
   };
 }
 
-/**
- * Serves admin observability routes under /api/v1/installs/:id/...
- * Called from app.ts on admin host after Origin, authn, CSRF, and rate limits.
- */
 export async function observabilityApi(
   env: Env,
   p: Principal,
@@ -826,7 +754,9 @@ export async function observabilityApi(
   ip: string,
   deps: ObservabilityDeps = {},
 ): Promise<JsonResult> {
-  if (!INSTALL_ID_RE.test(req.installId)) throw new ApiError("not_found");
+  if (!INSTALL_ID_RE.test(req.installId)) {
+    throw new ApiError("not_found", "Install not found.");
+  }
   if (req.method === "GET" && req.sub === "telemetry") {
     return getInstallTelemetry(env, p, req.installId, ip, deps);
   }

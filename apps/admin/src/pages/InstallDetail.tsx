@@ -853,6 +853,7 @@ export function InstallDetail({ id }: { id: string }) {
             </span>
           </section>
           <OverviewTelemetry
+            install={i}
             telemetry={telemetry.data}
             onOpenDiagnostics={() => setTab("diagnostics")}
           />

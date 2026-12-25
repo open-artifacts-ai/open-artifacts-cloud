@@ -152,7 +152,7 @@ export interface ProvapiOptions extends SweepDeps {
   timeoutMs?: Partial<Record<Duty["name"], number>>;
   /** Tests only: the /healthz request (default publicRouteProbe). */
   healthProbe?: HealthProbe;
-  /** Tests only: the telemetry rollup probe (default publicTelemetryProbe). */
+  /** Tests only: the telemetry rollup probe (default platformTelemetryProbe). */
   telemetryProbe?: TelemetryProbe;
   /** Tests only: the fleet duty's probe and its timeout (smoke off). */
   fleet?: FleetOptions;

@@ -1,146 +1,267 @@
 import { describe, expect, it } from "vitest";
 import {
+  ADMIN_SUPPORT_ACCESS_REDEEM_PATH,
+  ADMIN_TELEMETRY_PATH,
   maskEmail,
-  OPERATOR_SIG_HEADERS,
+  parseSupportAccessRedeemResponse,
   parseTelemetrySnapshot,
-  signOperatorRequest,
+  telemetryRollupColumns,
 } from "../src/telemetry.js";
 
-const NOW = Date.UTC(2026, 11, 25, 14, 0);
+const NOW = Date.UTC(2026, 11, 25, 14, 0, 0);
+const series30 = (v: number) => Array.from({ length: 30 }, () => v);
 
-describe("parseTelemetrySnapshot", () => {
-  it("keeps metadata-only counts/bytes/booleans/enums and drops customer content", () => {
-    const raw = {
-      schemaVersion: 1,
-      version: "0.658.0",
-      collectedAt: NOW,
-      // Injected customer content that must be completely dropped:
+function validRawSnapshot(over: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 1,
+    collectedAt: new Date(NOW).toISOString(),
+    version: "0.659.0",
+    plan: "paid",
+    hosted: true,
+    tier: "business",
+    lastActiveAt: new Date(NOW - 12 * 60_000).toISOString(),
+    members: {
+      total: 25,
+      active: 23,
+      suspended: 1,
+      guests: 1,
+      creatorsThisMonth: 18,
+      creators30d: 18,
+      viewersOnly30d: 5,
+      active30d: 23,
+    },
+    content: {
+      artifactsTotal: 1284,
+      artifactsLive: 1240,
+      artifactsInTrash: 44,
+      artifacts7d: 96,
+      artifacts30d: 402,
+      versionsTotal: 4906,
+      versions7d: 311,
+      versions30d: 1377,
+      commentsTotal: 2113,
+      comments7d: 148,
+      comments30d: 590,
+      asksTotal: 280,
+      asksAnsweredTotal: 240,
+      asksAnswered7d: 22,
+      asksAnswered30d: 87,
+      auditEventsTotal: 38021,
+      spacesShared: 4,
+      foldersTotal: 36,
+    },
+    agents: {
+      active7d: 9,
+      active30d: 14,
+      activeAllTime: 31,
+      busMachinesTotal: 12,
+      busMachinesActive: 9,
+      oauthGrantsActive: 14,
+      patsActive: 5,
+      streamKeysActive: 2,
+    },
+    storage: {
+      storedBytesTotal: 3_900_000_000,
+      trashBytesTotal: 118_000_000,
+      trashItemCount: 44,
+      trashRetentionDays: 30,
+      byFormat: {
+        html: { count: 620, bytes: 1_900_000_000 },
+        pdf: { count: 140, bytes: 520_000_000 },
+      },
+      sqlitePageCount: 51758,
+      sqlitePageSize: 4096,
+      sqliteBytes: 212_000_000,
+      vectorCount: 18412,
+      vectorPendingCount: 0,
+      lastIndexedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    },
+    config: {
+      defaultVisibility: "team",
+      publicSharingEnabled: false,
+      anonymousCommentsEnabled: false,
+      domainJoinEnabled: true,
+      outsideSharingEnabled: false,
+      directoryMode: "sync_google",
+      directoryStatus: "ok",
+      emailEnabled: true,
+      byokConfiguredCount: 1,
+      connectorsCount: 3,
+      flags: {
+        "spaces.enabled": { enabled: true, source: "rollout" },
+        "INVALID KEY!": { enabled: true, source: "operator" },
+      },
+    },
+    aiCredits: {
+      configured: true,
+      balanceCents: 3800,
+      monthlyLimitCents: 10000,
+      used30dCents: 6200,
+    },
+    sparklines30d: {
+      publishes: series30(4),
+      activeMembers: series30(2),
+      agentActivity: series30(3),
+    },
+    supportAccess: {
+      enabled: true,
+      activeGrantCount: 1,
+      liveSessionCount: 0,
+      grants: [
+        {
+          grantId: "g_1",
+          userId: "u_maria123",
+          status: "active",
+          createdAt: new Date(NOW - 60_000).toISOString(),
+          expiresAt: new Date(NOW + 24 * 3_600_000).toISOString(),
+          impersonationExpiresAt: null,
+          email: "secret@customer.example",
+        },
+      ],
+    },
+    ...over,
+  };
+}
+
+describe("telemetry contract (OA PR #5910)", () => {
+  it("pins exact internal platform paths", () => {
+    expect(ADMIN_TELEMETRY_PATH).toBe("/__oa/admin/telemetry");
+    expect(ADMIN_SUPPORT_ACCESS_REDEEM_PATH).toBe(
+      "/__oa/admin/support-access/redeem",
+    );
+  });
+
+  it("parses valid OA v1 snapshot and strips all unknown/customer-content fields", () => {
+    const raw = validRawSnapshot({
       artifactTitles: ["Secret Roadmap"],
-      comments: ["Private customer comment"],
-      memoryText: "Do not store",
-      ownerEmail: "secret@acme.example",
-      token: "oat_secret_token",
-      overview: {
-        lastActiveAt: NOW - 12 * 60_000,
-        creators30d: 18,
-        membersTotal: 25,
-        artifactsTotal: 1284,
-        storageBytes: 4_200_000_000,
-        errors24h: 3,
-        aiCreditsUsedPct: 62,
-        leakedBody: "never keep this",
-      },
-      features: {
-        flags: [
-          {
-            key: "spaces.enabled",
-            enabled: true,
-            rule: "tier in Team, Business",
-          },
-          {
-            key: "leaked.email.rule",
-            enabled: true,
-            rule: "email == owner@acme.example",
-          },
-          {
-            key: "INVALID FLAG KEY!",
-            enabled: true,
-            rule: "default",
-          },
-        ],
-        settings: {
-          publicSharing: false,
-          anonymousComments: false,
-          joinByDomain: true,
-          trashRetentionDays: 30,
-        },
-        connections: {
-          connectorsConnected: 3,
-          connectorsFailing: 0,
-          byokKeysSet: 1,
-          busAgents: 12,
-          busNamespaces: 2,
-        },
-        billing: { seats: 25 },
-      },
-      diagnostics: {
-        dnsStatus: "ok",
-        tlsValidUntil: Date.UTC(2027, 2, 2),
-        emailDomainVerified: false,
-        errorsByCode: [
-          {
-            code: "upload_too_large",
-            count24h: 2,
-            count7d: 11,
-            lastSeenAt: NOW - 19 * 60_000,
-            stackTrace: "Error: secret path",
-          },
-        ],
-      },
-    };
+      ownerEmail: "ceo@acme.example",
+      secretToken: "oa_pat_secret",
+    });
     const parsed = parseTelemetrySnapshot(raw, NOW);
     expect(parsed).not.toBeNull();
-    const json = JSON.stringify(parsed);
-    expect(json).not.toContain("Secret Roadmap");
-    expect(json).not.toContain("Private customer comment");
-    expect(json).not.toContain("Do not store");
-    expect(json).not.toContain("secret@acme.example");
-    expect(json).not.toContain("oat_secret_token");
-    expect(json).not.toContain("never keep this");
-    expect(json).not.toContain("owner@acme.example");
-    expect(json).not.toContain("INVALID FLAG KEY");
-    expect(json).not.toContain("stackTrace");
+    if (!parsed) throw new Error("expected parsed snapshot");
+    expect(parsed?.version).toBe("0.659.0");
+    expect(parsed?.collectedAt).toBe(NOW);
+    expect(parsed?.lastActiveAt).toBe(NOW - 12 * 60_000);
+    expect(parsed?.config.flags).toEqual({
+      "spaces.enabled": { enabled: true, source: "rollout" },
+    });
+    expect(parsed?.supportAccess.grants).toHaveLength(1);
+    expect(parsed?.supportAccess.grants[0]).not.toHaveProperty("email");
 
-    expect(parsed?.overview).toEqual({
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain("Secret Roadmap");
+    expect(serialized).not.toContain("ceo@acme.example");
+    expect(serialized).not.toContain("secret@customer.example");
+    expect(serialized).not.toContain("oa_pat_secret");
+
+    // Re-parsing our own serialized snapshot (with numeric epoch timestamps) succeeds.
+    expect(parseTelemetrySnapshot(JSON.parse(serialized), NOW)).toEqual(parsed);
+
+    const cols = telemetryRollupColumns(parsed);
+    expect(cols).toEqual({
+      collectedAt: NOW,
+      sourceVersion: "0.659.0",
       lastActiveAt: NOW - 12 * 60_000,
       creators30d: 18,
+      storageBytes: 4_112_000_000,
       membersTotal: 25,
       artifactsTotal: 1284,
-      storageBytes: 4_200_000_000,
-      errors24h: 3,
+      errors24h: null,
       aiCreditsUsedPct: 62,
     });
-    expect(parsed?.features.flags).toEqual([
-      { key: "spaces.enabled", enabled: true, rule: "tier in Team, Business" },
-      // Rule containing an email is sanitized to "default"
-      { key: "leaked.email.rule", enabled: true, rule: "default" },
-    ]);
   });
 
-  it("rejects non-object, wrong schemaVersion, or unrecognized payloads", () => {
+  it("rejects malformed snapshots, wrong schemaVersion, or non-30-day sparklines", () => {
     expect(parseTelemetrySnapshot(null, NOW)).toBeNull();
-    expect(parseTelemetrySnapshot("html", NOW)).toBeNull();
+    expect(parseTelemetrySnapshot({}, NOW)).toBeNull();
     expect(
-      parseTelemetrySnapshot({ schemaVersion: 2, overview: {} }, NOW),
+      parseTelemetrySnapshot(validRawSnapshot({ schemaVersion: 2 }), NOW),
     ).toBeNull();
-    expect(parseTelemetrySnapshot({ ok: true }, NOW)).toBeNull();
+    expect(
+      parseTelemetrySnapshot(
+        validRawSnapshot({
+          sparklines30d: {
+            publishes: [1, 2],
+            activeMembers: series30(1),
+            agentActivity: series30(1),
+          },
+        }),
+        NOW,
+      ),
+    ).toBeNull();
   });
-});
 
-describe("maskEmail", () => {
-  it("masks local part and preserves domain", () => {
-    expect(maskEmail("maria@acme.example")).toBe("m•••@acme.example");
-    expect(maskEmail("  Admin@Example.COM ")).toBe("a•••@example.com");
-    expect(maskEmail("not-an-email")).toBe("member");
-  });
-});
-
-describe("signOperatorRequest", () => {
-  it("produces Ed25519 signature headers", async () => {
-    const pkcs8 = Buffer.concat([
-      Buffer.from("302e020100300506032b657004220420", "hex"),
-      Buffer.alloc(32, 7),
-    ]).toString("base64url");
-    const headers = await signOperatorRequest({
-      pkcs8Base64Url: pkcs8,
-      method: "GET",
-      path: "/api/v1/internal/telemetry",
-      installId: "i00000000001",
-      now: NOW,
+  it("strictly validates support-access redeem response handoffUrl and expiry bounds", () => {
+    const valid = {
+      grantId: "g_1",
+      userId: "u_1",
+      impersonationSid: "imp_1",
+      expiresAt: new Date(NOW + 15 * 60_000).toISOString(),
+      handoffUrl:
+        "https://acme.open-artifacts-staging.app/auth/support-access/redeem?code=abc123",
+      handoffExpiresAt: new Date(NOW + 60_000).toISOString(),
+    };
+    const ok = parseSupportAccessRedeemResponse(
+      valid,
+      "acme.open-artifacts-staging.app",
+      15,
+      NOW,
+    );
+    expect(ok).toEqual({
+      grantId: "g_1",
+      userId: "u_1",
+      impersonationSid: "imp_1",
+      expiresAt: NOW + 15 * 60_000,
+      handoffUrl: valid.handoffUrl,
+      handoffExpiresAt: NOW + 60_000,
     });
-    expect(headers[OPERATOR_SIG_HEADERS.installId]).toBe("i00000000001");
-    expect(headers[OPERATOR_SIG_HEADERS.timestamp]).toBe(String(NOW));
-    expect(headers[OPERATOR_SIG_HEADERS.nonce]).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(headers[OPERATOR_SIG_HEADERS.signature]).toMatch(/^[A-Za-z0-9_-]+$/);
+
+    // Rejects wrong host, embedded userinfo, wrong path, missing code, or out-of-bound TTL.
+    for (const bad of [
+      {
+        ...valid,
+        handoffUrl:
+          "https://evil.example/auth/support-access/redeem?code=abc123",
+      },
+      {
+        ...valid,
+        handoffUrl:
+          "https://user:pass@acme.open-artifacts-staging.app/auth/support-access/redeem?code=abc123",
+      },
+      {
+        ...valid,
+        handoffUrl: "https://acme.open-artifacts-staging.app/other?code=abc123",
+      },
+      {
+        ...valid,
+        handoffUrl:
+          "https://acme.open-artifacts-staging.app/auth/support-access/redeem",
+      },
+      {
+        ...valid,
+        expiresAt: new Date(NOW + 45 * 60_000).toISOString(),
+      },
+      {
+        ...valid,
+        expiresAt: new Date(NOW - 1000).toISOString(),
+      },
+    ]) {
+      expect(
+        parseSupportAccessRedeemResponse(
+          bad,
+          "acme.open-artifacts-staging.app",
+          15,
+          NOW,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it("masks emails safely and bounds length", () => {
+    expect(maskEmail("Maria@Acme.Example")).toBe("m•••@acme.example");
+    expect(maskEmail("not-an-email")).toBe("member");
+    expect(maskEmail("a@b@c")).toBe("member");
+    expect(maskEmail("")).toBe("member");
   });
 });

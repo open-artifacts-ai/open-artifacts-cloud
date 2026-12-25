@@ -5,9 +5,11 @@ import { api } from "./client";
 export type SupportAccessMember = {
   userId: string;
   label: string;
-  grantId: string | null;
+  grantId: string;
+  status: "active" | "live";
   allowed: boolean;
-  allowedUntil: number | null;
+  allowedUntil: number;
+  impersonationExpiresAt: number | null;
 };
 
 export type InstallTelemetryResponse = {
@@ -36,6 +38,7 @@ export type InstallTelemetryResponse = {
   snapshot: InstallTelemetrySnapshot | null;
   supportAccess: {
     available: boolean;
+    enabled: boolean;
     members: SupportAccessMember[];
   };
 };
@@ -50,7 +53,9 @@ export type BrokerCheckResult = {
 export type ImpersonationStartResult = {
   handoffUrl: string;
   expiresAt: number;
-  sessionId: string | null;
+  handoffExpiresAt: number;
+  sessionId: string;
+  grantId: string;
   readOnly: true;
 };
 

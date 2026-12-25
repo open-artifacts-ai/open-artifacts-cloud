@@ -34,6 +34,7 @@ const FETCH_APPS = ["apps/dispatch", "apps/mcp-gateway"];
 // The provisioner reaches an install through directFetch (design v7 5.2 f):
 // `dispatcher.get(script).fetch(req)`, no props, host-checked.
 const MIGRATION_PATH = "apps/provisioner/src/migration-objects.ts";
+const ADMIN_OBSERVABILITY_PATH = "apps/provisioner/src/admin-observability.ts";
 const FETCH_ALLOW = ["packages/provision/src/direct-fetch.ts"];
 
 const files = cloudFiles(ROOT);
@@ -89,6 +90,7 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
     const bad: string[] = [];
     const allowedGets: string[] = [];
     const migrationGets: string[] = [];
+    const adminObsGets: string[] = [];
     for (const f of sources()) {
       const allowed =
         FETCH_APPS.some((a) => f.startsWith(`${a}/src/`)) ||
@@ -128,6 +130,12 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
         }
         if (f === MIGRATION_PATH && ts.isCallExpression(n) && isStubGet(n))
           migrationGets.push(n.getText(sf).replace(/\s/g, ""));
+        if (
+          f === ADMIN_OBSERVABILITY_PATH &&
+          ts.isCallExpression(n) &&
+          isStubGet(n)
+        )
+          adminObsGets.push(n.getText(sf).replace(/\s/g, ""));
         ts.forEachChild(n, collect);
       };
       collect(sf);
@@ -141,7 +149,13 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
           const onStub =
             isStubGet(recv) ||
             (ts.isIdentifier(recv) && stubVars.has(recv.text));
-          if (onStub && !allowed && f !== MIGRATION_PATH) bad.push(f);
+          if (
+            onStub &&
+            !allowed &&
+            f !== MIGRATION_PATH &&
+            f !== ADMIN_OBSERVABILITY_PATH
+          )
+            bad.push(f);
           if (onStub && FETCH_ALLOW.includes(f) && isStubGet(recv))
             allowedGets.push(`${f}:${recv.arguments.length}`);
         }
@@ -152,6 +166,9 @@ describe("dispatch namespace access (cloud #849 invariant 1)", () => {
     expect(bad).toEqual([]);
     expect(migrationGets).toEqual([
       "ctx.env.DISPATCHER.get(script,{props:{MIGRATION:true}})",
+    ]);
+    expect(adminObsGets).toEqual([
+      "env.DISPATCHER.get(script,{props:{ADMIN_OBSERVABILITY:true}})",
     ]);
     // The allow-listed path passes the script name only: no props.
     expect(allowedGets).toEqual(["packages/provision/src/direct-fetch.ts:1"]);

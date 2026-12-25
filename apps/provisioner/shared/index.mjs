@@ -316,6 +316,40 @@ export class SharedTasks extends WorkerEntrypoint {
       check(id),
     ).hasActiveByokCredentials();
   }
+  async adminFetch(props, path, method = "GET", bodyJson = null) {
+    check(props?.TENANT?.installId);
+    const isTelemetry =
+      method === "GET" &&
+      path === "/__oa/admin/telemetry" &&
+      (bodyJson === null || bodyJson === undefined);
+    const isRedeem =
+      method === "POST" &&
+      path === "/__oa/admin/support-access/redeem" &&
+      typeof bodyJson === "string" &&
+      bodyJson.length > 0 &&
+      bodyJson.length <= 4096;
+    if (!isTelemetry && !isRedeem)
+      throw new Error("Invalid admin observability request");
+    const host = props?.TENANT?.vars?.APP_HOST;
+    if (typeof host !== "string" || !host)
+      throw new Error("Invalid workspace host");
+    const target = this.ctx.exports.SharedApp ?? this.ctx.exports.RedlineApp;
+    if (typeof target !== "function")
+      throw new Error("Workspace app unavailable");
+    const req = new Request(`https://${host}${path}`, {
+      method,
+      ...(isRedeem
+        ? {
+            headers: { "content-type": "application/json" },
+            body: bodyJson,
+          }
+        : {}),
+    });
+    const res = await target({
+      props: { ...props, ADMIN_OBSERVABILITY: true },
+    }).fetch(req);
+    return { status: res.status, body: await res.text() };
+  }
   async reconcileRecall(id, physicalIds) {
     if (typeof runtime.reconcileTenantRecall !== "function")
       throw new Error("Recall reconcile unavailable");

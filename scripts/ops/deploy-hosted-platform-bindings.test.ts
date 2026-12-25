@@ -207,7 +207,10 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       next.result.observability = { enabled: false };
       next.result.bindings = next.result.bindings.filter(
         (b: { name: string }) =>
-          b.name !== "BILLING" && b.name !== "JOB_WAIT" && b.name !== "LOGIN",
+          b.name !== "BILLING" &&
+          b.name !== "JOB_WAIT" &&
+          b.name !== "LOGIN" &&
+          b.name !== "ADMIN_OBSERVABILITY",
       );
       return JSON.stringify(next);
     };
@@ -410,7 +413,12 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       const p = env[0] as "s" | "p";
       // Historical scheduler configs predate these bindings.
       const live = JSON.parse(next);
-      for (const name of ["BILLING", "JOB_WAIT", "LOGIN"]) {
+      for (const name of [
+        "BILLING",
+        "JOB_WAIT",
+        "LOGIN",
+        "ADMIN_OBSERVABILITY",
+      ]) {
         if (!config.includes(JSON.stringify(name)))
           live.result.bindings = live.result.bindings.filter(
             (b: { name: string }) => b.name !== name,

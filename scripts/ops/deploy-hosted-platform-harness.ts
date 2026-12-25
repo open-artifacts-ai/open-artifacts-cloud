@@ -289,6 +289,12 @@ export function schedulerBindings(
       service: `oa-${p}-provisioner`,
       entrypoint: "ProvisionerRpc",
     },
+    {
+      type: "service",
+      name: "ADMIN_OBSERVABILITY",
+      service: `oa-${p}-provisioner`,
+      entrypoint: "AdminObservability",
+    },
     { type: "service", name: "BILLING", service: `oa-${p}-billing` },
     // cloud #849 Slice 3: both envs' schedulers bind LOGIN (member index sync).
     {
@@ -485,6 +491,12 @@ export const provisioningBindings = (
     name: "SHARING_EVIDENCE",
     service: `oa-${p}-provisioner`,
     entrypoint: "SharingEvidence",
+  },
+  {
+    type: "service",
+    name: "ADMIN_OBSERVABILITY",
+    service: `oa-${p}-provisioner`,
+    entrypoint: "AdminObservability",
   },
   { type: "service", name: "AUTH_BROKER", service: `oa-${p}-auth-broker` },
   // The tag declares billing's operator entrypoint (#66), staging and prod.

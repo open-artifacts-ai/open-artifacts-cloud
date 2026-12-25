@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { brokerKey } from "./broker-key.ts";
 import {
   alertPinProblems,
+  committedAdminObservability,
   committedBilling,
   committedConsumers,
   committedDispatcher,
@@ -194,6 +195,19 @@ describe("wrangler-env.ts", () => {
       entrypoint: "SharingEvidence",
     });
     expect(committedSharingEvidence(cfg("dispatch"), "prod")).toBeNull();
+  });
+  it("admin-observability: reads provisioning and scheduler ADMIN_OBSERVABILITY bindings per env", () => {
+    for (const app of ["provisioning", "scheduler"] as const) {
+      expect(committedAdminObservability(cfg(app), "staging")).toEqual({
+        service: "oa-s-provisioner",
+        entrypoint: "AdminObservability",
+      });
+      expect(committedAdminObservability(cfg(app), "prod")).toEqual({
+        service: "oa-p-provisioner",
+        entrypoint: "AdminObservability",
+      });
+    }
+    expect(committedAdminObservability(cfg("dispatch"), "prod")).toBeNull();
   });
   it("refuses a placeholder with no value, or another env's", () => {
     expect(() =>

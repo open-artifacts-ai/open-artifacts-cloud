@@ -108,6 +108,8 @@ export interface Env {
   MEMBER_STORE_KEY?: string;
   /** Staging only. Returns h1 values only while sharing.cross_instance is enabled. */
   SHARING_EVIDENCE?: { hashes(addresses: string[]): Promise<string[] | null> };
+  /** Internal platform observability & consent-based support-access RPC on oa-<p>-provisioner (cloud #1132). */
+  ADMIN_OBSERVABILITY?: import("@oa/provision/telemetry").AdminObservabilityRpc;
   /** Secret: HMAC key that signs and verifies opt-out tokens. Unset: 503. */
   OPTOUT_TOKEN_KEY?: string;
   /** Checks per install per day that log optout_check_spike (default 800; hard cap 1000). */

@@ -484,10 +484,8 @@ async function referralRoute(
 }
 
 /**
- * Operator-only: set an install's billing tier (#66). Admin host, so Origin
- * was checked; authn, CSRF and the write limit run here like apiRoute, and
- * setTier admits an admin session only on this surface (bearers never
- * authenticate on the admin host).
+ * Operator observability, live Refresh, broker check, and consent-based
+ * "View as user" routes on the admin host (cloud #1132).
  */
 async function observabilityRoute(
   req: Request,
@@ -526,6 +524,12 @@ async function observabilityRoute(
   });
 }
 
+/**
+ * Operator-only: set an install's billing tier (#66). Admin host, so Origin
+ * was checked; authn, CSRF and the write limit run here like apiRoute, and
+ * setTier admits an admin session only on this surface (bearers never
+ * authenticate on the admin host).
+ */
 async function operatorRoute(
   req: Request,
   env: Env,

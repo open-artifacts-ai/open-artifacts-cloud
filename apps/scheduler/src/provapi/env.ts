@@ -1,7 +1,25 @@
 import type { Env as OaEnv } from "@oa/provision/names";
+import type { TenantConfig, TenantLookup } from "@oa/provision/shared";
+import type {
+  AdminObservabilityRpc,
+  AdminObservabilityRpcResponse,
+} from "@oa/provision/telemetry";
 import type { ProvisionerRpc } from "@oa/provisioning-contract";
 import type { WorkflowLike } from "@oa/provisioning-contract/workflow";
 import type { JobWaitNamespace } from "./job-wait.js";
+
+export interface SharedAdminFetchBinding {
+  version(): Promise<string>;
+  adminFetch?(
+    props: { TENANT: TenantConfig & { expiresAt?: number } } & Record<
+      string,
+      unknown
+    >,
+    path: string,
+    method?: "GET" | "POST",
+    bodyJson?: string | null,
+  ): Promise<AdminObservabilityRpcResponse>;
+}
 
 /**
  * The Provisioning API duties' bindings (design v7 5.8). Optional: an
@@ -25,6 +43,14 @@ export interface ProvapiEnv {
   JOB_WAIT?: JobWaitNamespace;
   /** oa-<p>-provisioner's ProvisionerRpc entrypoint. */
   PROVISIONER?: ProvisionerRpc;
+  /** oa-<p>-provisioner's AdminObservability entrypoint (dedicated telemetry rollup). */
+  ADMIN_OBSERVABILITY?: AdminObservabilityRpc;
+  /** Shared tenant config lookup (shared telemetry rollup). */
+  TENANT_CONFIG?: TenantLookup;
+  /** Shared app adminFetch (shared telemetry rollup). */
+  SHARED_TASKS?: SharedAdminFetchBinding;
+  /** Staging redline app adminFetch (staging shared telemetry rollup). */
+  REDLINE_TASKS?: SharedAdminFetchBinding;
   /** Cloudflare Email Service; unbound means no destination. */
   ALERT_EMAIL?: SendEmail;
   /** The operator's address; empty or malformed means no destination. */

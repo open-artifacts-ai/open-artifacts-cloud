@@ -1,4 +1,4 @@
-import type { CheckStatus } from "@oa/provision/telemetry";
+import type { TelemetryFlagValue } from "@oa/provision/telemetry";
 import type { AuditEntry } from "@oa/provisioning-contract";
 import {
   Button,
@@ -29,17 +29,17 @@ import {
   fmtBytes,
   fmtBytesParts,
   fmtDayMonthClock,
-  fmtDayYear,
   fmtInt,
   fmtRelParts,
   fmtRelShort,
   fmtVectorsParts,
 } from "../components/format";
-import { fmtClock, fmtDayClock, type Tone } from "../components/labels";
+import { fmtDayClock, type Tone } from "../components/labels";
 import { actionPhrase } from "./audit-actions";
 
 type Install = Results["R3"];
 const REAUTH_MS = 10 * 60_000;
+const REASON_MAX = 200;
 
 export const DETAIL_TABS = [
   { id: "overview", label: "Overview", unavailableTitle: "Overview" },
@@ -154,7 +154,7 @@ function SparklineTile({
   const W = 240;
   const H = 40;
   const poly = safe
-    .map((v, idx) => {
+    .map((v: number, idx: number) => {
       const x = 2 + (idx * (W - 4)) / (safe.length - 1);
       const y = H - 3 - (v / peak) * (H - 8);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
@@ -182,17 +182,50 @@ function SparklineTile({
   );
 }
 
+function fmtUsdCents(cents: number): string {
+  const neg = cents < 0 ? "-" : "";
+  return `${neg}$${(Math.abs(cents) / 100).toFixed(2)}`;
+}
+
 export function OverviewTelemetry({
+  install,
   telemetry,
   onOpenDiagnostics,
 }: {
+  install: Install;
   telemetry: InstallTelemetryResponse | undefined;
   onOpenDiagnostics: () => void;
 }) {
-  const snap = telemetry?.snapshot;
-  const ov = snap?.overview;
-  const rel = ov ? fmtRelParts(ov.lastActiveAt) : null;
-  const storage = ov ? fmtBytesParts(ov.storageBytes) : null;
+  if (!telemetry) return null;
+  const snap = telemetry.snapshot;
+  if (!snap) {
+    return (
+      <UnavailableCard
+        title="Overview"
+        version={telemetry.availability.version ?? install.version}
+        reason={telemetry.availability.reason}
+      />
+    );
+  }
+  const rel = fmtRelParts(snap.lastActiveAt);
+  const totalBytes =
+    snap.storage.storedBytesTotal + (snap.storage.sqliteBytes ?? 0);
+  const storage = fmtBytesParts(totalBytes);
+  const aiPct =
+    snap.aiCredits.configured &&
+    snap.aiCredits.monthlyLimitCents !== null &&
+    snap.aiCredits.monthlyLimitCents > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(
+              (snap.aiCredits.used30dCents / snap.aiCredits.monthlyLimitCents) *
+                100,
+            ),
+          ),
+        )
+      : null;
   return (
     <>
       <section className="oa-tiles oa-kpis" aria-label="Key metrics">
@@ -203,35 +236,28 @@ export function OverviewTelemetry({
         />
         <KpiTile
           label="Creators"
-          value={ov ? fmtInt(ov.creators30d) : "–"}
-          sub={ov ? `of ${fmtInt(ov.membersTotal)} members` : undefined}
+          value={fmtInt(snap.members.creators30d)}
+          sub={`of ${fmtInt(snap.members.total)} members`}
         />
         <KpiTile
           label="Artifacts"
-          value={ov ? fmtInt(ov.artifactsTotal) : "–"}
+          value={fmtInt(snap.content.artifactsTotal)}
         />
+        <KpiTile label="Storage" value={storage.value} sub={storage.unit} />
         <KpiTile
-          label="Storage"
-          value={storage ? storage.value : "–"}
-          sub={storage?.unit}
-        />
-        <KpiTile
-          label="Errors, 24h"
-          value={ov ? fmtInt(ov.errors24h) : "–"}
-          warn={!!ov && ov.errors24h > 0}
+          label="Active agents"
+          value={fmtInt(snap.agents.active30d)}
+          sub="30 days"
         />
         <KpiTile
           label="AI credits"
-          value={
-            ov?.aiCreditsUsedPct != null ? String(ov.aiCreditsUsedPct) : "–"
-          }
-          sub={ov?.aiCreditsUsedPct != null ? "% used" : undefined}
+          value={aiPct != null ? String(aiPct) : "–"}
+          sub={aiPct != null ? "% used" : undefined}
         />
       </section>
-      {snap?.diagnostics.emailDomainVerified === false && (
+      {!snap.config.emailEnabled && (
         <p className="oa-banner oa-banner-warn" role="status">
-          <strong>Email sending domain isn't verified.</strong> Invites may land
-          in spam.{" "}
+          <strong>Email sending isn't enabled.</strong> Invites won't be sent.{" "}
           <button type="button" className="oa-link" onClick={onOpenDiagnostics}>
             See diagnostics.
           </button>
@@ -267,6 +293,19 @@ function billingPlanLabel(tier: string | null): string {
   return map[tier] ?? tier;
 }
 
+function directoryModeLabel(
+  mode: "off" | "sync_google" | "sync_frozen",
+  status: string | null,
+): string {
+  const base =
+    mode === "sync_google"
+      ? "Google Workspace"
+      : mode === "sync_frozen"
+        ? "Frozen"
+        : "Off";
+  return status ? `${base} (${status})` : base;
+}
+
 export function FeaturesTab({
   install,
   telemetry,
@@ -284,19 +323,21 @@ export function FeaturesTab({
       />
     );
   }
-  const { flags, settings, connections, billing } = snap.features;
+  const flagEntries: [string, TelemetryFlagValue][] = Object.entries(
+    snap.config.flags,
+  ).sort(([a], [b]) => a.localeCompare(b));
   const links = telemetry.links;
   const bStatus = billingStatusMeta(
     telemetry.billing.status ?? install.billingStatus ?? null,
   );
   const plan = billingPlanLabel(
-    telemetry.billing.tier ?? install.billingTier ?? install.tier,
+    telemetry.billing.tier ?? snap.tier ?? install.billingTier ?? install.tier,
   );
   return (
     <>
       <p className="oa-note">Read only. Change these where they live.</p>
       <h2>Feature flags</h2>
-      {flags.length === 0 ? (
+      {flagEntries.length === 0 ? (
         <section className="oa-card">
           <p className="oa-note">No resolved feature flags reported.</p>
         </section>
@@ -312,13 +353,13 @@ export function FeaturesTab({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {flags.map((f) => (
-                <TableRow key={f.key}>
+              {flagEntries.map(([key, f]) => (
+                <TableRow key={key}>
                   <TableCell>
-                    <code>{f.key}</code>
+                    <code>{key}</code>
                   </TableCell>
                   <TableCell>{f.enabled ? "On" : "Off"}</TableCell>
-                  <TableCell className="oa-note">{f.rule}</TableCell>
+                  <TableCell className="oa-note">{f.source}</TableCell>
                   <TableCell>
                     <a
                       href={links.quonfigUrl}
@@ -340,20 +381,30 @@ export function FeaturesTab({
           <h2>Settings</h2>
           <dl className="oa-fields oa-fields-flat">
             <div>
+              <dt>Default visibility</dt>
+              <dd>
+                {snap.config.defaultVisibility === "team" ? "Team" : "Private"}
+              </dd>
+            </div>
+            <div>
               <dt>Public sharing</dt>
-              <dd>{settings.publicSharing ? "On" : "Off"}</dd>
+              <dd>{snap.config.publicSharingEnabled ? "On" : "Off"}</dd>
             </div>
             <div>
               <dt>Anonymous comments</dt>
-              <dd>{settings.anonymousComments ? "On" : "Off"}</dd>
+              <dd>{snap.config.anonymousCommentsEnabled ? "On" : "Off"}</dd>
             </div>
             <div>
               <dt>Join by domain</dt>
-              <dd>{settings.joinByDomain ? "On" : "Off"}</dd>
+              <dd>{snap.config.domainJoinEnabled ? "On" : "Off"}</dd>
+            </div>
+            <div>
+              <dt>Outside sharing</dt>
+              <dd>{snap.config.outsideSharingEnabled ? "On" : "Off"}</dd>
             </div>
             <div>
               <dt>Trash retention</dt>
-              <dd>{settings.trashRetentionDays} days</dd>
+              <dd>{snap.storage.trashRetentionDays} days</dd>
             </div>
           </dl>
           <a
@@ -370,20 +421,26 @@ export function FeaturesTab({
           <dl className="oa-fields oa-fields-flat">
             <div>
               <dt>Connectors</dt>
-              <dd>
-                {fmtInt(connections.connectorsConnected)} connected ·{" "}
-                {fmtInt(connections.connectorsFailing)} failing
-              </dd>
+              <dd>{fmtInt(snap.config.connectorsCount)} connected</dd>
             </div>
             <div>
               <dt>Bring-your-own keys</dt>
-              <dd>{fmtInt(connections.byokKeysSet)} set</dd>
+              <dd>{fmtInt(snap.config.byokConfiguredCount)} set</dd>
             </div>
             <div>
               <dt>Bus</dt>
               <dd>
-                {fmtInt(connections.busAgents)} agents ·{" "}
-                {fmtInt(connections.busNamespaces)} namespaces
+                {fmtInt(snap.agents.busMachinesActive)} active ·{" "}
+                {fmtInt(snap.agents.busMachinesTotal)} machines
+              </dd>
+            </div>
+            <div>
+              <dt>Directory sync</dt>
+              <dd>
+                {directoryModeLabel(
+                  snap.config.directoryMode,
+                  snap.config.directoryStatus,
+                )}
               </dd>
             </div>
           </dl>
@@ -396,8 +453,8 @@ export function FeaturesTab({
               <dd>{plan}</dd>
             </div>
             <div>
-              <dt>Seats</dt>
-              <dd>{billing.seats != null ? fmtInt(billing.seats) : "–"}</dd>
+              <dt>Active members</dt>
+              <dd>{fmtInt(snap.members.active)}</dd>
             </div>
             <div>
               <dt>Status</dt>
@@ -457,6 +514,9 @@ export function UsageTab({
     onSuccess: (res) => {
       setStarted(res);
       void qc.invalidateQueries({ queryKey: ["audit"] });
+      void qc.invalidateQueries({
+        queryKey: ["install-telemetry", install.id],
+      });
     },
     onError: (err) => {
       if (err instanceof ApiError && err.code === "reauth_required") {
@@ -478,45 +538,43 @@ export function UsageTab({
     );
   }
 
-  const {
-    members,
-    creators30d,
-    viewersOnly30d,
-    counts,
-    sparklines,
-    aiCredits,
-  } = snap.usage;
-  const creditBars = aiCredits
+  const pubSum = snap.sparklines30d.publishes.reduce(
+    (acc: number, n: number) => acc + n,
+    0,
+  );
+  const agentSum = snap.sparklines30d.agentActivity.reduce(
+    (acc: number, n: number) => acc + n,
+    0,
+  );
+
+  const creditBars = snap.aiCredits.configured
     ? (() => {
-        const total = Math.max(
+        const used = snap.aiCredits.used30dCents;
+        const balance = Math.max(0, snap.aiCredits.balanceCents);
+        const denom = Math.max(
           1,
-          aiCredits.searchAndAnswers +
-            aiCredits.autoFiling +
-            aiCredits.memory +
-            aiCredits.remaining,
+          snap.aiCredits.monthlyLimitCents ?? used + balance,
         );
-        return [
+        const rows = [
           {
-            label: "Search and answers",
-            display: fmtInt(aiCredits.searchAndAnswers),
-            pct: (aiCredits.searchAndAnswers / total) * 100,
+            label: "Used (30 days)",
+            display: fmtUsdCents(used),
+            pct: (used / denom) * 100,
           },
           {
-            label: "Auto filing",
-            display: fmtInt(aiCredits.autoFiling),
-            pct: (aiCredits.autoFiling / total) * 100,
-          },
-          {
-            label: "Memory",
-            display: fmtInt(aiCredits.memory),
-            pct: (aiCredits.memory / total) * 100,
-          },
-          {
-            label: "Left",
-            display: fmtInt(aiCredits.remaining),
-            pct: (aiCredits.remaining / total) * 100,
+            label: "Balance",
+            display: fmtUsdCents(snap.aiCredits.balanceCents),
+            pct: (balance / denom) * 100,
           },
         ];
+        if (snap.aiCredits.monthlyLimitCents !== null) {
+          rows.push({
+            label: "Monthly limit",
+            display: fmtUsdCents(snap.aiCredits.monthlyLimitCents),
+            pct: 100,
+          });
+        }
+        return rows;
       })()
     : null;
 
@@ -528,12 +586,61 @@ export function UsageTab({
     impersonate.reset();
   };
 
+  const countRows: [string, { d7: number; d30: number; allTime: number }][] = [
+    [
+      "Artifacts created",
+      {
+        d7: snap.content.artifacts7d,
+        d30: snap.content.artifacts30d,
+        allTime: snap.content.artifactsTotal,
+      },
+    ],
+    [
+      "Versions published",
+      {
+        d7: snap.content.versions7d,
+        d30: snap.content.versions30d,
+        allTime: snap.content.versionsTotal,
+      },
+    ],
+    [
+      "Comments",
+      {
+        d7: snap.content.comments7d,
+        d30: snap.content.comments30d,
+        allTime: snap.content.commentsTotal,
+      },
+    ],
+    [
+      "Asks answered",
+      {
+        d7: snap.content.asksAnswered7d,
+        d30: snap.content.asksAnswered30d,
+        allTime: snap.content.asksAnsweredTotal,
+      },
+    ],
+    [
+      "Active agents",
+      {
+        d7: snap.agents.active7d,
+        d30: snap.agents.active30d,
+        allTime: snap.agents.activeAllTime,
+      },
+    ],
+  ];
+
   return (
     <>
       <section className="oa-tiles oa-kpis" aria-label="Member counts">
-        <KpiTile label="Members" value={fmtInt(members)} />
-        <KpiTile label="Creators, 30d" value={fmtInt(creators30d)} />
-        <KpiTile label="Viewers only, 30d" value={fmtInt(viewersOnly30d)} />
+        <KpiTile label="Members" value={fmtInt(snap.members.total)} />
+        <KpiTile
+          label="Creators, 30d"
+          value={fmtInt(snap.members.creators30d)}
+        />
+        <KpiTile
+          label="Viewers only, 30d"
+          value={fmtInt(snap.members.viewersOnly30d)}
+        />
       </section>
       <div className="oa-tablewrap nums">
         <Table>
@@ -546,41 +653,32 @@ export function UsageTab({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {[
-              ["Artifacts created", counts.artifactsCreated],
-              ["Versions published", counts.versionsPublished],
-              ["Comments", counts.comments],
-              ["Asks answered", counts.asksAnswered],
-              ["Active agents", counts.activeAgents],
-            ].map(([label, c]) => {
-              const row = c as { d7: number; d30: number; allTime: number };
-              return (
-                <TableRow key={label as string}>
-                  <TableCell>{label as string}</TableCell>
-                  <TableCell>{fmtInt(row.d7)}</TableCell>
-                  <TableCell>{fmtInt(row.d30)}</TableCell>
-                  <TableCell>{fmtInt(row.allTime)}</TableCell>
-                </TableRow>
-              );
-            })}
+            {countRows.map(([label, row]) => (
+              <TableRow key={label}>
+                <TableCell>{label}</TableCell>
+                <TableCell>{fmtInt(row.d7)}</TableCell>
+                <TableCell>{fmtInt(row.d30)}</TableCell>
+                <TableCell>{fmtInt(row.allTime)}</TableCell>
+              </TableRow>
+            ))}
           </TableBody>
         </Table>
       </div>
       <div className="oa-cols">
         <SparklineTile
           title="Publishes"
-          total={fmtInt(sparklines.publishes30dTotal)}
-          points={sparklines.publishes30d}
+          total={fmtInt(pubSum)}
+          points={snap.sparklines30d.publishes}
         />
         <SparklineTile
           title="Active members"
-          total={fmtInt(sparklines.activeMembers30dTotal)}
-          points={sparklines.activeMembers30d}
+          total={fmtInt(snap.members.active30d)}
+          points={snap.sparklines30d.activeMembers}
         />
         <SparklineTile
-          title="Agent sessions"
-          total={fmtInt(sparklines.agentSessions30dTotal)}
-          points={sparklines.agentSessions30d}
+          title="Agent activity"
+          total={fmtInt(agentSum)}
+          points={snap.sparklines30d.agentActivity}
         />
       </div>
       {creditBars && (
@@ -603,8 +701,13 @@ export function UsageTab({
             </span>
             . Upgrade the install to see support access grants.
           </p>
+        ) : !telemetry.supportAccess.enabled ? (
+          <p className="oa-note">Support access is disabled on this install.</p>
         ) : telemetry.supportAccess.members.length === 0 ? (
-          <p className="oa-note">No members found.</p>
+          <p className="oa-note">
+            No active support access grants. A member must allow support access
+            in their settings first.
+          </p>
         ) : (
           <div className="oa-tablewrap">
             <Table>
@@ -617,10 +720,15 @@ export function UsageTab({
               </TableHeader>
               <TableBody>
                 {telemetry.supportAccess.members.map((m) => (
-                  <TableRow key={m.userId}>
-                    <TableCell>{m.label}</TableCell>
+                  <TableRow key={m.grantId}>
+                    <TableCell className="oa-mono">{m.label}</TableCell>
                     <TableCell>
-                      {m.allowed && m.allowedUntil ? (
+                      {m.status === "live" && m.impersonationExpiresAt ? (
+                        <span className="oa-st" data-tone="info">
+                          Live session until{" "}
+                          {fmtDayMonthClock(m.impersonationExpiresAt)}
+                        </span>
+                      ) : m.allowed ? (
                         <span className="oa-st" data-tone="success">
                           Allowed until {fmtDayMonthClock(m.allowedUntil)}
                         </span>
@@ -676,7 +784,8 @@ export function UsageTab({
             started
               ? true
               : fresh
-                ? reason.trim().length >= 4 && reason.trim().length <= 500
+                ? reason.trim().length >= 4 &&
+                  reason.trim().length <= REASON_MAX
                 : true
           }
           blocker={
@@ -725,7 +834,7 @@ export function UsageTab({
                   id="imp-reason"
                   placeholder="Ticket or what you are checking"
                   value={reason}
-                  maxLength={500}
+                  maxLength={REASON_MAX}
                   onChange={(e) => setReason(e.target.value)}
                 />
               </div>
@@ -768,25 +877,38 @@ export function StorageTab({
     );
   }
   const st = snap.storage;
-  const dbParts = fmtBytesParts(st.databaseBytes);
-  const filesParts = fmtBytesParts(st.filesBytes);
-  const vecParts = fmtVectorsParts(st.vectorsCount);
-  const byType = st.fileBytesByType;
+  const dbParts =
+    st.sqliteBytes != null
+      ? fmtBytesParts(st.sqliteBytes)
+      : { value: "–", unit: "" };
+  const filesParts = fmtBytesParts(st.storedBytesTotal);
+  const vecParts = fmtVectorsParts(st.vectorCount);
+  const formatEntries = Object.entries(st.byFormat).sort(
+    ([, a], [, b]) => b.bytes - a.bytes,
+  );
   const typeTotal = Math.max(
     1,
-    byType.html + byType.images + byType.pdf + byType.other,
+    formatEntries.reduce((acc: number, [, b]) => acc + b.bytes, 0),
   );
   return (
     <>
       <section className="oa-tiles oa-kpis" aria-label="Storage summary">
-        <KpiTile label="Database" value={dbParts.value} sub={dbParts.unit} />
+        <KpiTile
+          label="Database"
+          value={dbParts.value}
+          sub={dbParts.unit || undefined}
+        />
         <KpiTile label="Files" value={filesParts.value} sub={filesParts.unit} />
         <KpiTile
           label="Search index"
           value={vecParts.value}
           sub={vecParts.unit}
         />
-        <KpiTile label="In trash" value={fmtInt(st.trashItems)} sub="items" />
+        <KpiTile
+          label="In trash"
+          value={fmtInt(st.trashItemCount)}
+          sub="items"
+        />
       </section>
       <div className="oa-cols">
         <section className="oa-card">
@@ -794,19 +916,19 @@ export function StorageTab({
           <dl className="oa-fields oa-fields-flat">
             <div>
               <dt>Artifacts</dt>
-              <dd>{fmtInt(st.databaseRows.artifacts)}</dd>
+              <dd>{fmtInt(snap.content.artifactsTotal)}</dd>
             </div>
             <div>
               <dt>Versions</dt>
-              <dd>{fmtInt(st.databaseRows.versions)}</dd>
+              <dd>{fmtInt(snap.content.versionsTotal)}</dd>
             </div>
             <div>
               <dt>Comments</dt>
-              <dd>{fmtInt(st.databaseRows.comments)}</dd>
+              <dd>{fmtInt(snap.content.commentsTotal)}</dd>
             </div>
             <div>
               <dt>Audit events</dt>
-              <dd>{fmtInt(st.databaseRows.auditEvents)}</dd>
+              <dd>{fmtInt(snap.content.auditEventsTotal)}</dd>
             </div>
           </dl>
         </section>
@@ -815,19 +937,15 @@ export function StorageTab({
           <dl className="oa-fields oa-fields-flat">
             <div>
               <dt>Vectors</dt>
-              <dd>{fmtInt(st.searchIndex.vectors)}</dd>
-            </div>
-            <div>
-              <dt>Dimensions</dt>
-              <dd>{fmtInt(st.searchIndex.dimensions)}</dd>
+              <dd>{fmtInt(st.vectorCount)}</dd>
             </div>
             <div>
               <dt>Waiting to index</dt>
-              <dd>{fmtInt(st.searchIndex.waitingToIndex)}</dd>
+              <dd>{fmtInt(st.vectorPendingCount)}</dd>
             </div>
             <div>
               <dt>Last indexed</dt>
-              <dd>{fmtRelShort(st.searchIndex.lastIndexedAt) ?? "–"}</dd>
+              <dd>{fmtRelShort(st.lastIndexedAt) ?? "–"}</dd>
             </div>
           </dl>
         </section>
@@ -837,67 +955,33 @@ export function StorageTab({
             <div>
               <dt>In trash</dt>
               <dd>
-                {fmtInt(st.trash.items)} items · {fmtBytes(st.trash.bytes)}
+                {fmtInt(st.trashItemCount)} items ·{" "}
+                {fmtBytes(st.trashBytesTotal)}
               </dd>
             </div>
             <div>
               <dt>Purged after</dt>
-              <dd>{st.trash.purgedAfterDays} days</dd>
-            </div>
-            <div>
-              <dt>Next purge</dt>
-              <dd>
-                {st.trash.nextPurgeAt != null
-                  ? `${fmtDayMonthClock(st.trash.nextPurgeAt)} UTC`
-                  : "–"}
-              </dd>
+              <dd>{st.trashRetentionDays} days</dd>
             </div>
           </dl>
         </section>
       </div>
       <section className="oa-card">
         <h2>File storage by type</h2>
-        <BarList
-          items={[
-            {
-              label: "HTML",
-              display: fmtBytes(byType.html),
-              pct: (byType.html / typeTotal) * 100,
-            },
-            {
-              label: "Images",
-              display: fmtBytes(byType.images),
-              pct: (byType.images / typeTotal) * 100,
-            },
-            {
-              label: "PDF",
-              display: fmtBytes(byType.pdf),
-              pct: (byType.pdf / typeTotal) * 100,
-            },
-            {
-              label: "Other",
-              display: fmtBytes(byType.other),
-              pct: (byType.other / typeTotal) * 100,
-            },
-          ]}
-        />
+        {formatEntries.length === 0 ? (
+          <p className="oa-note">No stored files yet.</p>
+        ) : (
+          <BarList
+            items={formatEntries.map(([fmt, bucket]) => ({
+              label: fmt.toUpperCase(),
+              display: `${fmtBytes(bucket.bytes)} (${fmtInt(bucket.count)})`,
+              pct: (bucket.bytes / typeTotal) * 100,
+            }))}
+          />
+        )}
       </section>
     </>
   );
-}
-
-function checkStatusTone(s: CheckStatus): Tone {
-  if (s === "ok") return "success";
-  if (s === "warning") return "warning";
-  if (s === "failing") return "danger";
-  return "muted";
-}
-
-function checkStatusLabel(s: CheckStatus): string {
-  if (s === "ok") return "Correct";
-  if (s === "warning") return "Needs attention";
-  if (s === "failing") return "Failing";
-  return "Unknown";
 }
 
 function auditReason(e: AuditEntry): string {
@@ -916,7 +1000,7 @@ const AUDIT_SHORT_LABEL: Record<string, string> = {
 
 function shortAuditAction(action: string): string {
   if (Object.hasOwn(AUDIT_SHORT_LABEL, action))
-    return AUDIT_SHORT_LABEL[action];
+    return AUDIT_SHORT_LABEL[action] ?? action;
   const phrase = actionPhrase(action);
   return phrase.charAt(0).toUpperCase() + phrase.slice(1);
 }
@@ -939,7 +1023,6 @@ export function DiagnosticsTab({
   });
   const auditLog = useQuery(auditQuery({ installId: install.id }));
   const snap = telemetry?.snapshot;
-  const diag = snap?.diagnostics;
 
   return (
     <>
@@ -982,14 +1065,14 @@ export function DiagnosticsTab({
             </dd>
           </div>
           <div>
-            <dt>DNS</dt>
+            <dt>Email</dt>
             <dd>
-              {diag ? (
+              {snap ? (
                 <span
                   className="oa-st"
-                  data-tone={checkStatusTone(diag.dnsStatus)}
+                  data-tone={snap.config.emailEnabled ? "success" : "warning"}
                 >
-                  {checkStatusLabel(diag.dnsStatus)}
+                  {snap.config.emailEnabled ? "Enabled" : "Not enabled"}
                 </span>
               ) : (
                 <span className="oa-note">
@@ -1004,15 +1087,23 @@ export function DiagnosticsTab({
             </dd>
           </div>
           <div>
-            <dt>TLS</dt>
+            <dt>Directory sync</dt>
             <dd>
-              {diag?.tlsValidUntil ? (
-                <span className="oa-st" data-tone="success">
-                  Valid until {fmtDayYear(diag.tlsValidUntil)}
-                </span>
-              ) : diag ? (
-                <span className="oa-st" data-tone="muted">
-                  Unknown
+              {snap ? (
+                <span
+                  className="oa-st"
+                  data-tone={
+                    snap.config.directoryMode === "sync_google"
+                      ? "success"
+                      : snap.config.directoryMode === "sync_frozen"
+                        ? "warning"
+                        : "muted"
+                  }
+                >
+                  {directoryModeLabel(
+                    snap.config.directoryMode,
+                    snap.config.directoryStatus,
+                  )}
                 </span>
               ) : (
                 <span className="oa-note">
@@ -1027,68 +1118,28 @@ export function DiagnosticsTab({
             </dd>
           </div>
           <div>
-            <dt>Email domain</dt>
+            <dt>Active credentials</dt>
             <dd>
-              {diag && diag.emailDomainVerified !== null ? (
-                <span
-                  className="oa-st"
-                  data-tone={diag.emailDomainVerified ? "success" : "warning"}
-                >
-                  {diag.emailDomainVerified ? "Verified" : "Not verified"}
-                </span>
+              {snap ? (
+                <>
+                  {fmtInt(snap.agents.oauthGrantsActive)} OAuth ·{" "}
+                  {fmtInt(snap.agents.patsActive)} PATs ·{" "}
+                  {fmtInt(snap.agents.streamKeysActive)} stream keys
+                </>
               ) : (
-                <span className="oa-st" data-tone="muted">
-                  Unknown
+                <span className="oa-note">
+                  Unavailable on{" "}
+                  <span className="oa-mono">
+                    {telemetry?.availability.version ??
+                      install.version ??
+                      "unknown"}
+                  </span>
                 </span>
               )}
             </dd>
           </div>
         </dl>
       </section>
-
-      <h2>Errors by code</h2>
-      {!diag ? (
-        <section className="oa-card">
-          <p className="oa-note">
-            Unavailable on{" "}
-            <span className="oa-mono">
-              {telemetry?.availability.version ?? install.version ?? "unknown"}
-            </span>
-            . Upgrade the install to see this.
-          </p>
-        </section>
-      ) : diag.errorsByCode.length === 0 ? (
-        <section className="oa-card">
-          <p className="oa-note">No errors in the last 7 days.</p>
-        </section>
-      ) : (
-        <div className="oa-tablewrap nums">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Code</TableHead>
-                <TableHead>24 hours</TableHead>
-                <TableHead>7 days</TableHead>
-                <TableHead>Last seen</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {diag.errorsByCode.map((e) => (
-                <TableRow key={e.code}>
-                  <TableCell>
-                    <code>{e.code}</code>
-                  </TableCell>
-                  <TableCell>{fmtInt(e.count24h)}</TableCell>
-                  <TableCell>{fmtInt(e.count7d)}</TableCell>
-                  <TableCell className="oa-mono">
-                    {e.lastSeenAt != null ? fmtClock(e.lastSeenAt) : "–"}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      )}
 
       <h2>Operator audit log</h2>
       {auditLog.data && auditLog.data.items.length === 0 ? (
