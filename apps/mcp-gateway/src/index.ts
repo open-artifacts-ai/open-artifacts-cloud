@@ -7,6 +7,7 @@
 
 import { BillingGate } from "@oa/broker-core/billing-gate";
 import { BrokerGate } from "@oa/broker-core/gate";
+import { fontResponse, isFontPath } from "@oa/provision/auth-fonts";
 import {
   AUTHORIZE_PATH,
   authorizePage,
@@ -84,7 +85,9 @@ export async function handle(
     case MCP_PATH:
       return handleMcp(req, env, deps);
     default:
-      return notFound();
+      return isFontPath(pathname)
+        ? getOrHead(() => fontResponse(pathname) as Response)
+        : notFound();
   }
 }
 

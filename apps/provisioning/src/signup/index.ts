@@ -1,3 +1,11 @@
+import { fontResponse } from "@oa/provision/auth-fonts";
+import {
+  CHECK_ICON,
+  GOOGLE_ICON,
+  INFO_ICON,
+  SCENE_SCRIPT,
+  splitScreen,
+} from "@oa/provision/auth-ui";
 import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
 import { CLIENT_JS } from "./client.js";
@@ -9,7 +17,8 @@ import {
   EMAIL_MARK_LIGHT_PNG,
 } from "./email-header.js";
 import { gateOf } from "./gate.js";
-import { CSS } from "./style.js";
+import { CSS as CONTACT_CSS } from "./style.js";
+import { APP_CSS } from "./v10.js";
 
 // The sign-up page's own responses on signup.<app>: the static document, its
 // two assets, the public config and the signed-in user's sign-up status. The
@@ -23,6 +32,7 @@ export const SIGNUP_CSP = [
   "script-src 'self' https://challenges.cloudflare.com",
   "style-src 'self'",
   "img-src 'self' data:",
+  "font-src 'self'",
   "connect-src 'self'",
   "frame-src https://challenges.cloudflare.com",
   "frame-ancestors 'none'",
@@ -30,6 +40,9 @@ export const SIGNUP_CSP = [
   "form-action 'self'",
 ].join("; ");
 
+// The split shell is in the document, so only the form in the entry tile
+// changes between steps and the picture does not restart. The templates are the
+// icons the page script clones (it never writes markup).
 const HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -41,8 +54,14 @@ const HTML = `<!doctype html>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<div id="app"></div>
-<noscript><main class="ns"><h1>Sign up or log in</h1><p>This page needs JavaScript to log you in and create your instance.</p></main></noscript>
+${splitScreen({
+  bodyId: "app",
+  body: '<noscript><div class="ns"><h1>Sign up or log in</h1><p class="lead">This page needs JavaScript to log you in and create your workspace.</p></div></noscript>',
+})}
+<template id="i-google">${GOOGLE_ICON}</template>
+<template id="i-info">${INFO_ICON}</template>
+<template id="i-check">${CHECK_ICON}</template>
+<script src="/scene.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
@@ -86,7 +105,15 @@ const binaryAsset = (
 /** The static document and assets, or null for any other path. */
 export function signupStatic(req: Request, path: string): Response | null {
   if (req.method !== "GET" && req.method !== "HEAD") return null;
-  if (path === "/app.css") return asset(CSS, "text/css", "public, max-age=300");
+  if (path === "/app.css")
+    return asset(APP_CSS, "text/css", "public, max-age=300");
+  // The contact page keeps its own sheet: it is not part of the v10 auth design.
+  if (path === "/contact.css")
+    return asset(CONTACT_CSS, "text/css", "public, max-age=300");
+  if (path === "/scene.js")
+    return asset(SCENE_SCRIPT, "text/javascript", "public, max-age=300");
+  const font = fontResponse(path);
+  if (font) return font;
   if (path === "/app.js")
     return asset(CLIENT_JS, "text/javascript", "public, max-age=300");
   if (path === "/favicon.svg")

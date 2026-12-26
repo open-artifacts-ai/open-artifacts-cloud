@@ -65,13 +65,10 @@ describe("HOSTS modes", () => {
         expect(body).toContain(`<title>${copy.title}</title>`);
         expect(body).toContain(`<h1>${copy.title}</h1>`);
         expect(body).toContain(copy.body);
-        // Design's footer: the product name, nothing clickable (no href below).
-        expect(body).toContain("<footer>Open Artifacts</footer>");
-        // Design's W11 layout A: a decorative icon tile above the title.
-        expect(body).toMatch(
-          /<div class="icon"><svg aria-hidden="true"[^>]*>.*<\/svg><\/div><h1>/,
-        );
-        expect(body).toContain("prefers-color-scheme: dark");
+        // v5 "Dead ends": the wordmark, then the big mark above the title.
+        expect(body).toContain('aria-label="Open Artifacts"');
+        expect(body).toMatch(/<svg class="big"[^>]*>.*<\/svg><h1>/);
+        expect(body).toContain("prefers-color-scheme:dark");
         expect(body).toContain('name="viewport"');
         // Self-contained: nothing for the browser to fetch.
         expect(body).not.toMatch(/src=|href=|url\(|@import/i);
@@ -179,16 +176,16 @@ describe("HOSTS modes", () => {
     }
   });
 
-  it("paused shows the pause bars, closed the padlock", async () => {
-    const icon = async (mode: "paused" | "closed") =>
-      /<div class="icon">(.*?)<\/div>/.exec(
+  it("the square in the mark shows the state: bars when paused, empty when closed", async () => {
+    const mark = async (mode: "paused" | "closed") =>
+      /<svg class="big"[^>]*>(.*?)<\/svg>/.exec(
         await (
           await call(fakes(hostsValue(A, mode)).env, "/", { headers: HTML })
         ).text(),
-      )?.[1];
-    expect(await icon("paused")).toContain('d="M6 3.5v9M10 3.5v9"');
-    expect(await icon("closed")).toContain("<rect");
-    expect(await icon("paused")).not.toBe(await icon("closed"));
+      )?.[1] ?? "";
+    expect((await mark("paused")).match(/<rect class="ac"/g)).toHaveLength(2);
+    expect(await mark("closed")).toContain('class="fr"');
+    expect(await mark("closed")).not.toContain("<rect");
   });
 
   it("paused and closed pages differ", async () => {

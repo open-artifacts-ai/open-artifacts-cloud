@@ -18,6 +18,7 @@ import {
   signBrokerTicket,
   verifyGoogleIdTokenAnyDomain,
 } from "@oa/auth-core";
+import { SCENE_SCRIPT } from "@oa/provision/auth-ui";
 import { isInstallId } from "@oa/provision/names";
 import {
   CSRF_COOKIE,
@@ -43,6 +44,7 @@ import {
   renderEmailCode,
   renderPicker,
   renderSignin,
+  sceneScriptHash,
   type UrlProblem,
 } from "./consent.js";
 import {
@@ -158,7 +160,12 @@ async function htmlPage(
   return new Response(html, {
     status: o.status ?? 200,
     headers: pageHeaders({
-      scriptHash: o.script ? await pickerScriptHash() : undefined,
+      // One script per page: the picker's, or the split pages' picture button.
+      scriptHash: o.script
+        ? await pickerScriptHash()
+        : html.includes(SCENE_SCRIPT)
+          ? await sceneScriptHash()
+          : undefined,
       formAction: formAction(r),
       setCookie: o.setCookie,
     }),

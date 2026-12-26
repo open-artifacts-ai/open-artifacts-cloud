@@ -11,10 +11,15 @@ import {
   publicFromPkcs8,
   verifyBrokerTicket,
 } from "@oa/auth-core";
+import { SCENE_SCRIPT } from "@oa/provision/auth-ui";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { CSRF_COOKIE } from "../src/authorize.js";
 import { FLOW_COOKIE, SIGNIN_COOKIE } from "../src/authz-common.js";
-import { PICKER_SCRIPT, pickerScriptHash } from "../src/consent.js";
+import {
+  PICKER_SCRIPT,
+  pickerScriptHash,
+  sceneScriptHash,
+} from "../src/consent.js";
 import { base64url } from "../src/crypto.js";
 import type { Env, MemberHit } from "../src/env.js";
 import { memberHash1 } from "../src/member-hash.js";
@@ -357,6 +362,14 @@ describe("GET /oauth/authorize with hosted sign-in on", () => {
     expect(o.html).toContain('name="workspace_url"');
     expect(inputs(o.html).client_id).toBe(o.clientId);
     expect(o.b.jar.has(CSRF_COOKIE)).toBe(true);
+  });
+
+  it("allows its own fonts and, by hash, only the picture script", async () => {
+    const o = await open(w);
+    const csp = o.res.headers.get("content-security-policy");
+    expect(csp).toContain("font-src 'self'");
+    expect(csp).toContain(`script-src ${await sceneScriptHash()}`);
+    expect(o.html).toContain(`<script>${SCENE_SCRIPT}</script>`);
   });
 
   it("offers only the methods that are configured", async () => {
@@ -716,6 +729,10 @@ describe("email code sign-in", () => {
       expect(res.status).toBe(400);
       page = await res.text();
       expect(page).toContain("did not match");
+      // As the design draws a wrong code: icon and line, the button apart.
+      expect(page).toMatch(
+        /<div id="signin-code-msg" class="hp bad" role="alert"><svg[\s\S]*?<\/svg><span>[^<]*did not match[^<]*<\/span><\/div><div class="stack"><button/,
+      );
     }
     const late = await o.b.post(
       entries(page, [
@@ -830,7 +847,7 @@ describe("email code sign-in", () => {
 // --- The picker ------------------------------------------------------------------------
 
 describe("the picker", () => {
-  it("zero workspaces: Create a workspace, the custom box open, and no grant", async () => {
+  it("zero workspaces: Create a workspace, the custom box closed, and no grant", async () => {
     const o = await open(w);
     const { html } = await emailSignIn(w, o, "new@example.com");
     expect(html).toContain("No workspaces found");
@@ -838,7 +855,7 @@ describe("the picker", () => {
     expect(html).toContain("Create a workspace");
     expect(html).toContain("Switch account");
     expect(html).toContain('name="workspace_url"');
-    expect(html).not.toContain("<details");
+    expect(html).toContain('<details class="custom-disclosure">');
     // Nothing to approve: a hand-made approve creates no grant either.
     const res = await o.b.post(
       entries(html, [
@@ -858,16 +875,13 @@ describe("the picker", () => {
     expect(html).toContain("Allow Claude to access acme?");
     for (const t of [
       "Publish and read artifacts as you",
-      "Create new versions and open anything you can open.",
-      "Manage live data",
-      "Read and change the data stored by your live pages.",
-      "Delete and share as you",
-      "Delete artifacts and share them, including with anyone with the link.",
+      "Read and change live data in your pages",
+      "Delete and share artifacts as you, including public links",
     ])
       expect(html).toContain(t);
     expect(html).toContain("<details");
     expect(html).not.toContain("<details open");
-    expect(html).toContain('<div class="ws-row is-default">');
+    expect(html).toContain('<div class="ws-row is-default single">');
     expect(html).toContain(`acme.${APP}`);
     expect(html).toContain(
       "Only approve if you just started this from Claude.",
@@ -878,7 +892,7 @@ describe("the picker", () => {
     await w.list(ADA, [hit("cyan"), hit("acme"), hit("beta")]);
     const o = await open(w);
     const { html, verify } = await emailSignIn(w, o);
-    expect(html).toContain("Choose which workspaces Claude can access");
+    expect(html).toContain("Choose which workspaces Claude can use");
     const checked = [
       ...html.matchAll(/class="ws-check" name="ws" value="([^"]+)" checked/g),
     ].map((m) => m[1]);
@@ -894,7 +908,7 @@ describe("the picker", () => {
     // drives the active default highlight in both JS and no-JS modes; #1110).
     expect(html).not.toContain('class="ws-row checked is-default"');
     expect(html.match(/<div class="ws-row checked" data-ws>/g)).toHaveLength(3);
-    expect(html).toContain("Approve (3 workspaces)");
+    expect(html).toContain("Approve 3 workspaces");
     expect(html).toContain(`<script>${PICKER_SCRIPT}</script>`);
     expect(verify.headers.get("content-security-policy")).toContain(
       `script-src ${await pickerScriptHash()}`,

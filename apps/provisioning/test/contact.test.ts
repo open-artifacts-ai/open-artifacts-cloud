@@ -95,7 +95,7 @@ describe("the page", () => {
     expect(page.headers.get("content-type")).toContain("text/html");
     const html = await page.text();
     expect(html).toContain("<title>Let's talk Business</title>");
-    expect(html).toContain('href="/app.css"');
+    expect(html).toContain('href="/contact.css"');
     expect(html).toContain('src="/contact.js"');
     expect(page.headers.get("content-security-policy")).toContain(
       "challenges.cloudflare.com",

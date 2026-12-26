@@ -1,4 +1,4 @@
-// The sign-up page's stylesheet (served as /app.css; CSP style-src 'self').
+// The contact page's stylesheet (served as /contact.css; CSP style-src 'self').
 // Tokens are the Open Artifacts tokens from the approved design, light and
 // dark. Nothing here is shared with the admin SPA.
 export const CSS = `

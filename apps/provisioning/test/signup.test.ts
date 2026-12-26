@@ -853,12 +853,26 @@ describe("GET /api/v1/slugs/:slug and /api/v1/signup", () => {
 describe("signup_limit refusal copy", () => {
   it("points to the published contact as a mailto link", () => {
     expect(CLIENT_JS).toContain(
-      "You already have an Open Artifacts instance with this Google account. Need help? Email ",
+      "You already have an Open Artifacts workspace with this Google account. Need help? Email ",
     );
     expect(CLIENT_JS).toContain('var HELP_EMAIL = "hello@open-artifacts.com"');
     expect(CLIENT_JS).toContain('href: "mailto:" + HELP_EMAIL');
     expect(CLIENT_JS).toMatch(/r\.code === "signup_limit"[\s\S]*LIMIT_ERR/);
   });
+});
+
+describe("same-origin fonts", () => {
+  it.each(["geist-400", "geist-500", "geist-mono-400"])(
+    "serves %s.woff2",
+    async (name) => {
+      const res = await call(fakeEnv(), `${SIGNUP}/${name}.woff2`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("font/woff2");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(new TextDecoder().decode(bytes.slice(0, 4))).toBe("wOF2");
+    },
+  );
 });
 
 describe("CSP: no inline styles on the sign-up page", () => {
@@ -874,17 +888,17 @@ describe("CSP: no inline styles on the sign-up page", () => {
 
   it("the waiting copy promises the open, not a tab to keep (open-artifacts#2350)", () => {
     expect(CLIENT_JS).toContain(
-      "This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically.",
+      "This usually takes about 5 minutes. You can close this tab. We'll email you when it's ready.",
     );
     expect(CLIENT_JS).not.toContain("Keep this tab open");
   });
 
   it("every stage keeps a heading: no empty header branch", () => {
     for (const t of [
-      '"Setting up ", nw(hostName)',
-      '"Ready. Opening ", nw(hostName)',
+      '"Setting up ", g.slug',
+      '"Ready. Opening ", g.slug',
       '"You have ", nw(hostName)',
-      '"We couldn\'t set up ", nw(hostName)',
+      '"We couldn\'t set up ", g.slug',
     ])
       expect(CLIENT_JS).toContain(t);
     expect(CLIENT_JS).not.toContain("? [] :");

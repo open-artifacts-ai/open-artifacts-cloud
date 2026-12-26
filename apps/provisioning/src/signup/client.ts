@@ -61,48 +61,27 @@ export const CLIENT_JS = String.raw`(function () {
     }).join("");
   }
 
-  // The Open Artifacts mark (open-artifacts packages/ui brand/mark.svg), inline:
-  // the frame follows the text colour, the corners and artifact the accent, so
-  // one SVG serves light and dark (classes, not style="", for the CSP).
-  function brandMark() {
-    var ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"), p;
-    s.setAttribute("class", "mark");
-    s.setAttribute("viewBox", "0 0 32 32");
-    s.setAttribute("aria-hidden", "true");
-    [["f", "M22 2H5a3 3 0 0 0-3 3v17l4 4V6h20zM10 30h17a3 3 0 0 0 3-3V10l-4-4v20H6z"],
-     ["a", "M22 2h5a3 3 0 0 1 3 3v5zM2 22v5a3 3 0 0 0 3 3h5zM11 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z"]
-    ].forEach(function (d) {
-      p = document.createElementNS(ns, "path");
-      p.setAttribute("class", d[0]);
-      p.setAttribute("d", d[1]);
-      s.appendChild(p);
-    });
-    return s;
-  }
-
+  // The split shell (both tiles, the wordmark, the picture and the footer) is
+  // in the document; only the form in the entry tile changes between steps, so
+  // the picture never restarts.
   function shell(panel) {
-    var links = h("span", { class: "links" }, [
-      h("a", { href: S.cfg.docsUrl, rel: "noopener" }, ["Docs"]), " · ",
-      h("a", { href: HOSTED_URL, rel: "noopener" }, ["Hosted"]), " · ",
-      h("a", { href: S.cfg.githubUrl, rel: "noopener" }, ["GitHub"])
+    root.replaceChildren(panel);
+  }
+  // The static icons the document carries as templates.
+  function icon(name) {
+    return document.getElementById("i-" + name).content.firstElementChild.cloneNode(true);
+  }
+  function note(kind, text) {
+    return h("div", { class: "nt " + kind, role: kind === "bad" || kind === "warn" ? "alert" : "status" }, [
+      icon("info"), h("span", {}, typeof text === "string" ? [text] : text)
     ]);
-    var foot = links.cloneNode(true); foot.setAttribute("class", "foot");
-    var ghost = brandMark(); ghost.setAttribute("class", "mark ghost");
-    var big = brandMark(); big.setAttribute("class", "mark lg");
-    root.replaceChildren(h("div", { class: "login" }, [
-      h("section", { class: "pitch" }, [
-        h("header", { class: "top" }, [
-          h("div", { class: "brand" }, [brandMark(), "Open Artifacts"]),
-          h("div", { class: "pitchtext" }, [
-            h("p", { class: "pt" }, ["Where humans and agents get their best work done."]),
-            h("p", { class: "ps" }, ["Pages, docs, code and PDFs, private by default and shared when you choose."])
-          ]),
-          links
-        ]),
-        ghost
-      ]),
-      h("main", { class: "side" }, [h("div", { class: "col" }, [big, panel]), foot])
-    ]));
+  }
+  // "Logged in as x. Not you?", under the form.
+  function whoRow() {
+    return h("div", { class: "who" }, [
+      h("span", {}, ["Logged in as ", h("b", {}, [S.me.email])]),
+      h("button", { class: "lk", type: "button", onclick: signOut }, ["Not you?"])
+    ]);
   }
 
   var NOTICES = {
@@ -117,11 +96,13 @@ export const CLIENT_JS = String.raw`(function () {
       type: "text", id: "go", autocomplete: "off", autocapitalize: "none",
       spellcheck: "false", placeholder: "acme", "aria-describedby": "go-help"
     });
-    var help = h("p", { class: "help tight", id: "go-help", "aria-live": "polite" });
+    var box = h("div", { class: "in" }, [inp, h("span", { class: "suf" }, ["." + S.cfg.appDomain])]);
+    var help = h("p", { class: "hp help tight", id: "go-help", "aria-live": "polite" });
     function go() {
       var v = inp.value.trim().toLowerCase();
       if (!SLUG_RE.test(v)) {
-        help.className = "help tight err";
+        box.className = "in err";
+        help.className = "hp bad help tight err";
         help.textContent = "Use letters, numbers and hyphens.";
         return;
       }
@@ -130,16 +111,16 @@ export const CLIENT_JS = String.raw`(function () {
     inp.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); });
     shell(h("div", { class: "panel" }, [
       h("h1", {}, ["Sign-ups are closed for now"]),
-      h("p", {}, ["We're not opening new instances yet. You can run Open Artifacts yourself today, free and open source."]),
-      h("a", { class: "btn pri", href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself"]),
-      h("p", { class: "muted small mt" }, ["It runs on your own Cloudflare account."]),
+      h("p", { class: "lead" }, ["We're not opening new workspaces yet. You can run Open Artifacts yourself today."]),
+      h("div", { class: "stack" }, [h("a", { class: "b btn pri", href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself"])]),
+      h("p", { class: "fine muted small" }, ["It's open source and runs on your own account."]),
       h("div", { class: "or" }, ["or"]),
-      h("div", { class: "field tight" }, [
-        h("label", { for: "go" }, ["Already have an instance?"]),
-        h("div", { class: "inp" }, [inp, h("span", { class: "suf" }, ["." + S.cfg.appDomain])]),
+      h("div", { class: "f field tight flush" }, [
+        h("label", { for: "go" }, ["Already have a workspace?"]),
+        box,
         help
       ]),
-      h("button", { class: "btn", type: "button", onclick: go }, ["Go to it"])
+      h("div", { class: "stack close" }, [h("button", { class: "b btn sec", type: "button", onclick: go }, ["Go to it"])])
     ]));
   }
 
@@ -149,55 +130,25 @@ export const CLIENT_JS = String.raw`(function () {
   var PRICE_BETA = "Free during the private beta. No card needed.";
   function price() { return S.cfg && S.cfg.billing ? PRICE_TRIAL : PRICE_BETA; }
 
-  function initials(email) {
-    var l = String(email).split("@")[0].replace(/[^a-z0-9]+/gi, " ").trim().split(" ");
-    var t = (l[0] || "?").charAt(0) + (l.length > 1 ? l[l.length - 1].charAt(0) : (l[0] || "").charAt(1));
-    return t.toUpperCase();
-  }
-
   // First screen: only Google. Back from the address step lands here still
   // signed in, with Continue in place of the Google button.
   function viewSignin() {
     var action;
     if (S.me) {
       action = h("div", {}, [
-        h("div", { class: "who" }, [
-          h("span", {}, ["Logged in as ", h("b", {}, [S.me.email])]),
-          h("button", { class: "btn link", type: "button", onclick: signOut }, ["Not you?"])
-        ]),
-        h("button", { class: "btn pri", type: "button", onclick: function () { S.step = "address"; route(); } }, ["Continue"])
+        h("div", { class: "stack" }, [h("button", { class: "b btn pri", type: "button", onclick: function () { S.step = "address"; route(); } }, ["Continue"])]),
+        whoRow()
       ]);
     } else {
-      action = h("a", { class: "btn pri gsign", href: "/auth/start", onclick: rememberDesktop }, [googleMark(), "Continue with Google"]);
+      action = h("div", { class: "stack" }, [h("a", { class: "b btn pri", href: "/auth/start", onclick: rememberDesktop }, [icon("google"), h("span", {}, ["Continue with Google"])])]);
     }
     shell(h("div", { class: "panel" }, [
       h("h1", {}, [S.me ? "Continue to Open Artifacts" : "Sign up or log in"]),
-      S.me ? null : h("p", { class: "lead signin-lead" }, ["Use your Google account. If you already have an instance, we'll take you to it."]),
-      S.notice ? h("div", { class: "note warn", role: "alert" }, [S.notice]) : null,
+      S.me ? null : h("p", { class: "lead" }, ["Use your Google account. If you already have a workspace, we'll take you to it."]),
+      S.notice ? note("bad", S.notice) : null,
       action,
-      h("p", { class: "muted small mt" }, [price()])
+      h("p", { class: "fine muted small" }, [price()])
     ]));
-  }
-
-  function checkIcon() {
-    var ns = "http://www.w3.org/2000/svg";
-    var s = document.createElementNS(ns, "svg");
-    s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("fill", "none");
-    s.setAttribute("stroke", "currentColor"); s.setAttribute("stroke-width", "2.6");
-    s.setAttribute("stroke-linecap", "round"); s.setAttribute("stroke-linejoin", "round");
-    s.setAttribute("aria-hidden", "true");
-    var p = document.createElementNS(ns, "path");
-    p.setAttribute("d", "M5 12l5 5 9-10");
-    s.appendChild(p);
-    return s;
-  }
-
-  function whoRow() {
-    return h("div", { class: "who" }, [
-      h("span", { class: "av", "aria-hidden": "true" }, [initials(S.me.email)]),
-      h("span", { class: "wt" }, ["Logged in as ", h("b", {}, [S.me.email])]),
-      h("button", { class: "btn link", type: "button", onclick: signOut }, ["Not you?"])
-    ]);
   }
 
   // ---------- private beta (design: waitlist screens, #2096) ----------
@@ -208,22 +159,22 @@ export const CLIENT_JS = String.raw`(function () {
       disabled: S.joining
     });
     ta.value = S.note;
-    var cnt = h("p", { class: "help count", id: "use-count", "aria-live": "polite" });
+    var cnt = h("p", { class: "hp help count", id: "use-count", "aria-live": "polite" });
     function paintCount() {
       var left = NOTE_MAX - ta.value.length;
       cnt.textContent = left <= NOTE_NEAR ? left + " left" : "";
-      cnt.className = "help count" + (left <= 0 ? " near" : "");
+      cnt.className = "hp help count" + (left <= 0 ? " near" : "");
     }
     ta.addEventListener("input", function () { S.note = ta.value; paintCount(); });
     paintCount();
     shell(h("div", { class: "panel" }, [
       h("h1", {}, ["Open Artifacts is in private beta"]),
-      whoRow(),
-      h("p", { class: "lead" }, ["We're letting people in a few at a time. Join the waitlist and we'll email you when it's your turn."]),
-      h("div", { class: "field roomy" }, [h("label", { for: "use" }, ["What would you use it for? (optional)"]), ta, cnt]),
-      S.joinErr ? h("div", { class: "note bad", role: "alert" }, [S.joinErr]) : null,
-      h("button", { class: "btn pri cta", type: "button", disabled: S.joining, "aria-busy": S.joining ? "true" : null, onclick: joinWaitlist },
-        S.joining ? [h("span", { class: "spin", "aria-hidden": "true" }), "Joining\u2026"] : ["Join the waitlist"])
+      h("p", { class: "lead" }, ["We're letting people in a few at a time. We'll email you when it's your turn."]),
+      h("div", { class: "f field" }, [h("label", { for: "use" }, ["What would you use it for? (optional)"]), h("div", { class: "in" }, [ta]), cnt]),
+      S.joinErr ? note("bad", S.joinErr) : null,
+      h("div", { class: "stack" }, [h("button", { class: "b btn pri cta" + (S.joining ? " busy" : ""), type: "button", disabled: S.joining, "aria-busy": S.joining ? "true" : null, onclick: joinWaitlist },
+        S.joining ? [h("span", { class: "spin", "aria-hidden": "true" }), "Joining\u2026"] : ["Join the waitlist"])]),
+      whoRow()
     ]));
   }
   function joinWaitlist() {
@@ -243,9 +194,9 @@ export const CLIENT_JS = String.raw`(function () {
   function viewListed() {
     shell(h("div", { class: "panel" }, [
       h("h1", {}, ["You're on the list"]),
-      whoRow(),
-      h("p", { class: "lead" }, ["We'll email " + S.me.email + " when you're in. Nothing else to do for now."]),
-      h("p", { class: "muted small mt" }, ["Don't want to wait? ", h("a", { href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself, free."])])
+      h("p", { class: "lead" }, ["We'll email ", h("b", {}, [S.me.email]), " when you're in. Nothing else to do for now."]),
+      h("p", { class: "fine muted small" }, ["Don't want to wait? ", h("a", { class: "lk", href: "https://docs.open-artifacts.com/technical-details/self-hosting-set-up", rel: "noopener" }, ["Run it yourself, free"]), "."]),
+      whoRow()
     ]));
   }
 
@@ -263,23 +214,24 @@ export const CLIENT_JS = String.raw`(function () {
     });
     inp.addEventListener("keydown", function (e) { if (e.key === "Enter") create(); });
     refs.inp = inp;
-    refs.box = h("div", { class: "inp" }, [inp, h("span", { class: "suf" }, ["." + S.cfg.appDomain])]);
-    refs.help = h("p", { class: "help", id: "slug-help", "aria-live": "polite" });
+    refs.box = h("div", { class: "in" }, [inp, h("span", { class: "suf" }, ["." + S.cfg.appDomain])]);
+    refs.help = h("p", { class: "hp help", id: "slug-help", "aria-live": "polite" });
     refs.sugg = h("div", { class: "sugg" });
     refs.chips = h("div", { class: "chips" });
     refs.err = h("div", { "aria-live": "polite" });
-    refs.btn = h("button", { class: "btn pri cta", type: "button", onclick: create }, ["Create my instance"]);
+    refs.btn = h("button", { class: "b btn pri cta", type: "button", onclick: create }, ["Create my workspace"]);
     refs.ts = h("div", { class: "ts" });
 
     shell(h("div", { class: "panel" }, [
       h("h1", {}, ["Choose your address"]),
+      h("p", { class: "lead" }, ["It's where you, your team and your agents will meet. You can't change it later."]),
+      S.notice ? note("warn", S.notice) : null,
+      h("div", { class: "f field" }, [h("label", { for: "slug" }, ["Address"]), refs.box, refs.help, refs.sugg, refs.chips]),
+      refs.err, refs.ts,
+      h("div", { class: "stack" }, [refs.btn]),
       whoRow(),
-      h("p", { class: "lead" }, ["It's where you and your team open your artifacts. You can't change it later."]),
-      S.notice ? h("div", { class: "note warn", role: "alert" }, [S.notice]) : null,
-      h("div", { class: "field" }, [h("label", { for: "slug" }, ["Address"]), refs.box, refs.help, refs.sugg, refs.chips]),
-      refs.err, refs.ts, refs.btn,
-      h("button", { class: "btn link back", type: "button", onclick: function () { S.step = "signin"; route(); } }, ["Back"]),
-      h("p", { class: "muted small mt" }, [price()])
+      h("button", { class: "lk back", type: "button", onclick: function () { S.step = "signin"; route(); } }, ["Back"]),
+      h("p", { class: "fine muted small" }, [price()])
     ]));
     paintAvail();
     paintChips();
@@ -345,24 +297,6 @@ export const CLIENT_JS = String.raw`(function () {
     });
   }
 
-  function googleMark() {
-    var ns = "http://www.w3.org/2000/svg";
-    var s = document.createElementNS(ns, "svg");
-    s.setAttribute("width", "16"); s.setAttribute("height", "16");
-    s.setAttribute("viewBox", "0 0 48 48"); s.setAttribute("aria-hidden", "true");
-    [
-      ["#EA4335", "M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"],
-      ["#4285F4", "M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"],
-      ["#FBBC05", "M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"],
-      ["#34A853", "M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"]
-    ].forEach(function (d) {
-      var p = document.createElementNS(ns, "path");
-      p.setAttribute("fill", d[0]); p.setAttribute("d", d[1]);
-      s.appendChild(p);
-    });
-    return s;
-  }
-
   var AVAIL_MSG = {
     invalid: "Use 1 to 32 letters, numbers and hyphens, not starting or ending with a hyphen.",
     reserved: "That address is reserved. Pick another."
@@ -371,13 +305,13 @@ export const CLIENT_JS = String.raw`(function () {
   function paintAvail() {
     if (!refs.help) return;
     var s = S.slug, a = S.avail;
-    var cls = "help", text = "", box = "inp", good = false;
+    var cls = "hp help", text = "", box = "in", good = false;
     refs.sugg.replaceChildren();
     if (!s) text = "Pick the address your team will use.";
     else if (a === null || S.availSlug !== s) text = "Checking...";
-    else if (a === "ok") { cls += " ok"; box += " ok"; good = true; text = host(s) + " is available"; }
+    else if (a === "ok") { cls += " ok"; good = true; text = s + " is available"; }
     else if (a === "taken" || a === "cooling") {
-      cls += " err"; box += " err";
+      cls += " bad err"; box += " err";
       var base = s.slice(0, 26);
       var opts = [base + "-team", base + "-labs"];
       text = a === "cooling"
@@ -388,11 +322,11 @@ export const CLIENT_JS = String.raw`(function () {
           S.slug = o; refs.inp.value = o; checkSlug(); refs.inp.focus();
         } }, [o]));
       });
-    } else if (a === "rate_limited") { cls += " err"; text = "Too many checks. Wait a moment."; }
-    else if (a === "error") { cls += " err"; text = "Couldn't check that address. Try again."; }
-    else { cls += " err"; box += " err"; text = AVAIL_MSG[a] || AVAIL_MSG.invalid; }
+    } else if (a === "rate_limited") { cls += " bad err"; text = "Too many checks. Wait a moment."; }
+    else if (a === "error") { cls += " bad err"; text = "Couldn't check that address. Try again."; }
+    else { cls += " bad err"; box += " err"; text = AVAIL_MSG[a] || AVAIL_MSG.invalid; }
     refs.help.className = cls;
-    refs.help.replaceChildren.apply(refs.help, good ? [checkIcon(), text] : [text]);
+    refs.help.replaceChildren.apply(refs.help, good ? [icon("check"), text] : /\bbad\b/.test(cls) ? [icon("info"), text] : [text]);
     refs.box.className = box;
     paintChips();
     paintCreate();
@@ -432,12 +366,12 @@ export const CLIENT_JS = String.raw`(function () {
   function paintCreate() {
     if (!refs.btn) return;
     refs.btn.disabled = !canCreate();
-    refs.btn.textContent = S.busy ? "Creating..." : "Create my instance";
+    refs.btn.textContent = S.busy ? "Creating..." : "Create my workspace";
     refs.err.replaceChildren();
     var msg = S.err;
     if (S.me && !S.cfg.turnstileSiteKey) msg = "Sign-ups are temporarily unavailable. Try again later.";
     if (msg) {
-      refs.err.appendChild(h("div", { class: "note bad", role: "alert" }, typeof msg === "string" ? [msg] : msg));
+      refs.err.appendChild(note("bad", msg));
     }
   }
 
@@ -472,7 +406,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   var HELP_EMAIL = "hello@open-artifacts.com";
   var LIMIT_ERR = [
-    "You already have an Open Artifacts instance with this Google account. Need help? Email ",
+    "You already have an Open Artifacts workspace with this Google account. Need help? Email ",
     h("a", { href: "mailto:" + HELP_EMAIL }, [HELP_EMAIL]), "."
   ];
 
@@ -517,7 +451,7 @@ export const CLIENT_JS = String.raw`(function () {
       }
       if (r.code === "slug_taken") { S.avail = r.message === "slug_cooling" ? "cooling" : "taken"; S.availSlug = slug; S.err = ""; paintAvail(); return; }
       if (r.status === 401) { S.me = null; S.notice = NOTICES.expired; route(); return; }
-      S.err = CREATE_ERR[r.code] || (r.code === "forbidden" && r.message && r.message !== "forbidden" ? r.message : null) || "We couldn't create your instance. Try again in a few minutes.";
+      S.err = CREATE_ERR[r.code] || (r.code === "forbidden" && r.message && r.message !== "forbidden" ? r.message : null) || "We couldn't create your workspace. Try again in a few minutes.";
       paintCreate();
     }, function () {
       S.busy = false; resetTurnstile();
@@ -543,109 +477,47 @@ export const CLIENT_JS = String.raw`(function () {
 
   // ---------- provisioning (design: provisioning screen) ----------
   function step(state, title, sub) {
-    var mark = state === "done" ? "✓" : state === "fail" ? "!" : "";
+    var cls = { done: "done", now: "on", fail: "fail", wait: "", todo: "" }[state];
     var label = { done: "Done", now: "In progress", wait: "Waiting", fail: "Failed", todo: "Not started" }[state];
-    return h("li", {}, [
-      h("span", { class: "dot " + (state === "todo" ? "" : state), "aria-hidden": "true" }, [mark]),
+    var mark = state === "done" ? icon("check") : state === "now" ? h("span", { class: "spin" }) : state === "fail" ? "!" : null;
+    return h("li", { class: cls }, [
+      h("span", { class: "d", "aria-hidden": "true" }, [mark]),
       h("span", {}, [
         h("span", { class: "sr" }, [label + ": "]),
-        h("span", state === "todo" ? { class: "muted" } : {}, [title]),
+        title,
         sub ? h("br") : null,
         sub ? h("span", { class: "muted" }, [sub]) : null
       ])
     ]);
   }
 
-  // ---------- loading page (design: round 2, loading option D) ----------
-  var VERBS = ["Bookbinding", "Annotating", "Margin-noting", "Inking", "Drafting", "Collating",
-    "Proofreading", "Indexing", "Unfolding", "Pinning", "Typesetting", "Shelving"];
-  var SVGNS = "http://www.w3.org/2000/svg";
-  function reduced() { return window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches; }
-  function svgEl(tag, attrs) {
-    var e = document.createElementNS(SVGNS, tag), k;
-    for (k in attrs) e.setAttribute(k, attrs[k]);
-    return e;
-  }
-  function animMark() {
-    var s = svgEl("svg", { class: "anim a1", viewBox: "0 0 32 32", "aria-hidden": "true" });
-    s.appendChild(svgEl("path", { class: "fr", pathLength: "1", d: "M22 2H5a3 3 0 0 0-3 3v17l4 4V6h20zM10 30h17a3 3 0 0 0 3-3V10l-4-4v20H6z" }));
-    s.appendChild(svgEl("path", { class: "cn", d: "M22 2h5a3 3 0 0 1 3 3v5zM2 22v5a3 3 0 0 0 3 3h5z" }));
-    s.appendChild(svgEl("path", { class: "sq", d: "M12 10h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z" }));
-    return s;
-  }
-  function animStack() {
-    return h("div", { class: "anim a2", "aria-hidden": "true" }, [h("i"), h("i"), h("i"), h("i")]);
-  }
-  function animPage() {
-    return h("div", { class: "anim a3", "aria-hidden": "true" }, [
-      h("div", { class: "pg3" }, [h("i"), h("i"), h("i", { class: "s" }), h("i"),
-        h("span", { class: "pin" }), h("span", { class: "bub" }), h("span", { class: "bub r" })])
-    ]);
-  }
-  var SEQ = [[animMark, 2800], [animStack, 3600], [animPage, 3400]];
-
-  function stopAnim() {
-    clearTimeout(S.seqT); clearInterval(S.verbT);
-    S.seqT = null; S.verbT = null;
-  }
-  // Each animation plays once, in turn: fade out, a short blank, fade in.
-  function startAnim(slot, word) {
-    if (reduced()) {
-      slot.classList.add("in");
-      slot.replaceChildren(animMark());
-      return;
-    }
-    var si = 0, vi = 0;
-    function step() {
-      var e = SEQ[si];
-      slot.replaceChildren(e[0]());
-      slot.classList.remove("in"); void slot.offsetWidth; slot.classList.add("in");
-      si = (si + 1) % SEQ.length;
-      S.seqT = setTimeout(function () {
-        slot.classList.remove("in");
-        S.seqT = setTimeout(step, 900);
-      }, e[1]);
-    }
-    step();
-    S.verbT = setInterval(function () {
-      vi = (vi + 1) % VERBS.length;
-      var n = word.cloneNode(false);
-      n.textContent = VERBS[vi];
-      word.replaceWith(n);
-      word = n;
-    }, 2200);
-  }
-
   function pendingLabel(g) {
     if (g.stage === "waiting_cap") return "Lots of people are signing up right now. You're in line, and it starts on its own.";
-    return "Creating " + g.slug + "." + S.cfg.appDomain + "…";
+    return "Creating " + g.slug + "." + S.cfg.appDomain + "\u2026";
   }
+  var SETUP_LEAD = "This usually takes about 5 minutes. You can close this tab. We'll email you when it's ready.";
 
-  // The animation and verbs are built once and survive status updates: only
-  // the status line (and the lost-connection notice) change in place.
+  // Built once and survives status updates: only the lead line (and the
+  // lost-connection notice) change in place.
   function viewLoading() {
-    var g = S.signup, hostName = g.host;
+    var g = S.signup;
     if (!refs.ld || !document.body.contains(refs.ld)) {
-      stopAnim();
-      var slot = h("div", { class: "slot", id: "slot" });
-      var word = h("span", { class: "w" }, [VERBS[0]]);
-      refs.lab = h("p", { class: "addr", "aria-live": "polite" });
+      refs.lab = h("p", { class: "lead", "aria-live": "polite" });
       refs.live = h("div", { role: "status" });
       refs.ld = h("div", { class: "panel ld" }, [
-        h("h1", { class: "sr" }, ["Setting up ", nw(hostName)]),
+        h("h1", {}, ["Setting up ", g.slug]),
+        refs.lab,
         refs.live,
-        h("div", { class: "seq" }, [slot]),
-        h("p", { class: "verb", "aria-hidden": "true" }, [word, "…"]),
-        refs.lab
+        h("ul", { class: "steps" }, [
+          step("done", "Address reserved"),
+          step("now", "Creating your workspace"),
+          step("todo", "Sending your welcome email")
+        ])
       ]);
-      refs.hint = h("p", { class: "hint" }, ["This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically."]);
       shell(refs.ld);
-      startAnim(slot, word);
     }
-    refs.lab.textContent = pendingLabel(g);
     // No wait-time line while in line for the daily cap: it starts on its own.
-    if (g.stage === "waiting_cap") refs.hint.remove();
-    else if (!refs.hint.parentNode) refs.ld.appendChild(refs.hint);
+    refs.lab.textContent = g.stage === "waiting_cap" ? pendingLabel(g) : SETUP_LEAD;
     paintLive();
   }
 
@@ -731,27 +603,26 @@ export const CLIENT_JS = String.raw`(function () {
       expired ? "Return to Desktop and sign in again." :
       help ? "Choose Open when your browser asks. If the app is missing, install it first." :
       "Open " + g.slug + " on this computer to connect your AI apps.";
-    var body = [h("h1", {}, [title]), h("p", {}, [desc])];
+    var body = [h("h1", {}, [title]), h("p", { class: "lead" }, [desc])];
     if (busy) {
       refs.live = h("div", { role: "status" });
       body.push(h("ol", { class: "steps" }, [step("done", "Workspace name reserved"), step("now", "Setting up " + g.slug)]), refs.live);
       paintLive();
     } else if (failed) {
-      body.push(h("button", { class: "btn pri", onclick: startOver }, ["Try again"]));
+      body.push(h("div", { class: "stack" }, [h("button", { class: "b btn pri", onclick: startOver }, ["Try again"])]));
     } else {
       clearTimeout(desktopTimer);
       body.push(h("div", { class: "who" }, [h("b", {}, [g.slug]), h("span", { class: "muted small" }, [g.host])]));
+      var acts = h("div", { class: "stack" });
+      body.push(acts);
       if (!expired) {
         desktopTimer = setTimeout(function () { viewDesktop(help); }, remaining);
-        body.push(h("button", { class: "btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]));
+        acts.appendChild(h("button", { class: "b btn pri", onclick: openDesktop }, ["Open in Open Artifacts Desktop"]));
       }
-      body.push(h("a", { class: expired ? "btn pri" : "btn secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]));
-      if (!expired && !help) body.push(h("button", { class: "btn link small", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
+      acts.appendChild(h("a", { class: expired ? "b btn pri" : "b btn sec secondary", href: "https://" + g.host + "/", onclick: openInstance }, ["Continue in browser"]));
+      if (!expired && !help) body.push(h("button", { class: "lk small aside", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
     }
-    root.replaceChildren(h("div", { class: "webcase" }, [h("main", {}, [
-      h("div", { class: "brand" }, [brandMark(), "Open Artifacts"]),
-      h("div", { class: "panel", "aria-live": "polite" }, body)
-    ])]));
+    shell(h("div", { class: "webcase" }, [h("div", { class: "panel", "aria-live": "polite" }, body)]));
   }
 
   function viewSetup() {
@@ -763,10 +634,10 @@ export const CLIENT_JS = String.raw`(function () {
     if (st !== "ready" && st !== "failed") { viewLoading(); return; }
     var steps, label, head, body = [];
     var reserve = step("done", "Reserve your address");
-    var create = "Create your instance", email = "Send your welcome email";
+    var create = "Create your workspace", email = "Send your welcome email";
     if (st === "ready") {
       label = "Ready";
-      var btn = h("a", { class: "btn pri", href: "https://" + hostName + "/", onclick: openInstance }, S.opening ? ["Open your instance"] : ["Open " + hostName]);
+      var btn = h("a", { class: "b btn pri cta", href: "https://" + hostName + "/", onclick: openInstance }, S.opening ? ["Open your workspace"] : ["Open " + hostName]);
       // Seen going from in progress to ready in this page view: "fresh", with
       // the checklist. Otherwise a returning owner whose instance is ready.
       // Either way we go in once per tab session (sessionStorage guard, so a
@@ -775,15 +646,12 @@ export const CLIENT_JS = String.raw`(function () {
       try { seen = !!window.sessionStorage.getItem(key); } catch (e) { seen = false; }
       var auto = S.opening || !seen;
       if (S.opening) {
-        head = [h("h1", {}, ["Ready. Opening ", nw(hostName), "\u2026"])];
+        head = [h("h1", {}, ["Ready. Opening ", g.slug, "\u2026"])];
         steps = [reserve, step("done", create), step("done", email)];
       } else {
         head = [h("h1", {}, ["Log in"]),
-          h("div", { class: "who" }, [
-            h("span", {}, ["Logged in as ", h("b", {}, [S.me.email])]),
-            h("button", { class: "btn link", type: "button", onclick: signOut }, ["Not you?"])
-          ]),
-          h("p", {}, ["You have ", nw(hostName), "."])];
+          whoRow(),
+          h("p", { class: "lead" }, ["You have ", nw(hostName), "."])];
         steps = null;
       }
       body = [];
@@ -802,20 +670,18 @@ export const CLIENT_JS = String.raw`(function () {
       if (!auto) body = [btn];
     } else {
       label = "Something went wrong while we were building it.";
-      head = [h("h1", {}, ["We couldn't set up ", nw(hostName)])];
+      head = [h("h1", {}, ["We couldn't set up ", g.slug])];
       steps = [reserve, step("fail", create, "This didn't finish."), step("todo", email)];
       body = [
-        h("div", { class: "note bad" }, [
-          "We've been alerted and will look into it. Your address isn't reserved anymore. If you have questions, email support."
-        ]),
+        note("bad", "We've been alerted and will look into it. Your address isn't reserved anymore. If you have questions, email support."),
         h("div", { class: "stack" }, [
-          h("a", { class: "btn", href: "mailto:" + HELP_EMAIL }, ["Email support"]),
-          h("button", { class: "btn", type: "button", onclick: startOver }, ["Try again"])
+          h("a", { class: "b btn sec", href: "mailto:" + HELP_EMAIL }, ["Email support"]),
+          h("button", { class: "b btn sec", type: "button", onclick: startOver }, ["Try again"])
         ])
       ];
     }
     shell(h("div", { class: "panel", "aria-live": "polite" }, head.concat(steps ? [
-      h("div", { class: "state" }, [h("div", { class: "lab" }, [label]), h("ul", { class: "steps" }, steps)])
+      h("div", { class: "state" }, [h("p", { class: "lab" }, [label]), h("ul", { class: "steps" }, steps)])
     ] : [], body)));
   }
 
@@ -846,7 +712,7 @@ export const CLIENT_JS = String.raw`(function () {
   }
   function paintLive() {
     if (!refs.live) return;
-    refs.live.className = S.offline ? "note warn" : "";
+    refs.live.className = S.offline ? "nt warn" : "";
     refs.live.textContent = S.offline ? "Can't reach the server. Retrying\u2026" : "";
   }
   function stopPoll() { clearInterval(S.poll); S.polling = false; }
@@ -887,8 +753,6 @@ export const CLIENT_JS = String.raw`(function () {
 
   // ---------- routing ----------
   function render() {
-    var pend = S.view === "setup" && S.signup && S.signup.stage !== "ready" && S.signup.stage !== "failed";
-    if (!pend || !refs.ld || !document.body.contains(refs.ld)) stopAnim();
     if (S.view === "closed") viewClosed();
     else if (S.view === "setup") viewSetup();
     else if (S.view === "join") viewJoin();
@@ -897,7 +761,7 @@ export const CLIENT_JS = String.raw`(function () {
     else viewSignin();
   }
   function route() {
-    stopPoll(); stopAnim();
+    stopPoll();
     clearTimeout(S.fbT); S.fbT = null; S.opening = false; S.openStarted = false; S.auto = false;
     refs = {};
     if (S.me && S.signup) {
@@ -925,10 +789,10 @@ export const CLIENT_JS = String.raw`(function () {
       if (r.status === 200 && r.body && r.body.principal === "user") S.me = { email: r.body.email, csrf: r.body.csrf };
       return S.me ? loadSignup() : null;
     }).then(route, function () {
-      root.replaceChildren(h("main", {}, [h("div", { class: "panel" }, [
+      root.replaceChildren(h("div", { class: "panel" }, [
         h("h1", {}, ["Open Artifacts"]),
-        h("p", {}, ["We couldn't load this page. Reload to try again."])
-      ])]));
+        h("p", { class: "lead" }, ["We couldn't load this page. Reload to try again."])
+      ]));
     });
   }
   boot();
