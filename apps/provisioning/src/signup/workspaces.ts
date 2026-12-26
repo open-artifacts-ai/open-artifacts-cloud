@@ -1,6 +1,7 @@
 import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
 import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
+import { liveClaim } from "../routes/create.js";
 import { stores } from "../routes/sharing-home.js";
 
 // Multi-workspace chooser lookup for signup.<app> (open-artifacts#5958,
@@ -21,7 +22,6 @@ type DbRow = {
   slug: string;
   app_host: string;
   serving_mode: string;
-  suspended_at: number | null;
 };
 
 /** Clean human display name from a workspace slug when no display name is stored in platform DB. */
@@ -33,38 +33,43 @@ export function workspaceDisplayName(slug: string): string {
     .join(" ");
 }
 
-const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.suspended_at
+// Ownership precedence matches routes/reads.ts: lifecycle owner_sub wins when
+// present; historical self-serve signup owner_sub applies only when lifecycle
+// owner_sub is absent. Suspended installs are never shown as paused.
+const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
 FROM installs i
 JOIN install_lifecycle l ON l.install_id = i.id
-WHERE (
-    l.owner_sub = ?1
-    OR EXISTS (
-      SELECT 1 FROM signups s
-      WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.owner_sub = ?1 AND s.status = 'ready'
-    )
-  )
+WHERE COALESCE(
+    l.owner_sub,
+    (SELECT s.owner_sub FROM signups s
+     WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.status = 'ready'
+     ORDER BY s.created_at DESC, s.signup_id DESC LIMIT 1)
+  ) = ?1
   AND l.deleted_at IS NULL
+  AND l.suspended_at IS NULL
   AND i.state IN ('active', 'upgrading')
   AND l.serving_mode IN ('serving', 'paused')
 ORDER BY i.slug LIMIT 50`;
 
-const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.suspended_at
+const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
 FROM member_index m
 JOIN installs i ON i.id = m.install_id
 JOIN install_lifecycle l ON l.install_id = i.id
 WHERE m.store_hash = ?1
   AND m.status = 'active'
   AND l.deleted_at IS NULL
+  AND l.suspended_at IS NULL
   AND i.state IN ('active', 'upgrading')
   AND l.serving_mode IN ('serving', 'paused')
 ORDER BY i.slug LIMIT 50`;
 
 const statusOf = (r: DbRow): "active" | "paused" =>
-  r.serving_mode === "paused" || r.suspended_at !== null ? "paused" : "active";
+  r.serving_mode === "paused" ? "paused" : "active";
 
 /**
- * Lists every non-deleted active or paused workspace the signed-in signup user
- * owns or actively belongs to (via member_index when enabled).
+ * Lists every non-deleted, non-suspended active or paused workspace the
+ * signed-in signup user owns or (for Google sessions with strong mailbox
+ * evidence) actively belongs to via member_index.
  */
 export async function listSignupWorkspaces(
   env: Env,
@@ -88,8 +93,15 @@ export async function listSignupWorkspaces(
     }
   }
 
+  // Only Google sessions carry Google mailbox evidence (hd / Gmail); never pass
+  // non-Google identities through googleEvidenceStrong for email-based lookups.
   const email = p.email ? normalizeEmail(p.email) : null;
-  if (email && googleEvidenceStrong(email, true, p.hd)) {
+  if (
+    p.authProvider === "google" &&
+    p.emailVerified !== false &&
+    email &&
+    googleEvidenceStrong(email, true, p.hd)
+  ) {
     const hashes = await stores(env, [email]).catch(() => null);
     if (hashes?.[0]) {
       const member = await env.PLATFORM_DB.prepare(MEMBER_SQL)
@@ -122,9 +134,13 @@ export async function signupWorkspacesResponse(
   env: Env,
   p: Principal,
 ): Promise<Response> {
-  const workspaces = await listSignupWorkspaces(env, p);
+  const [workspaces, hasClaim] = await Promise.all([
+    listSignupWorkspaces(env, p),
+    p.sub ? liveClaim(env, p.sub) : Promise.resolve(false),
+  ]);
+  const canCreate = env.SIGNUPS_ENABLED !== "false" && !hasClaim;
   return Response.json(
-    { workspaces },
+    { workspaces, canCreate },
     { headers: { "cache-control": "no-store" } },
   );
 }

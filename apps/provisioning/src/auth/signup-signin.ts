@@ -24,6 +24,7 @@ import {
   callbackExtraProvider,
   type ExtraProviderDeps,
   isExtraSignupProvider,
+  isGoogleSignupEnabled,
   startExtraProvider,
 } from "./signup-providers.js";
 import {
@@ -54,6 +55,8 @@ export type SignupSigninDeps = {
   now: () => number;
   jwks?: Parameters<typeof verifyGoogleIdTokenAnyDomain>[0]["jwks"];
   exchange?: ExtraProviderDeps["exchange"];
+  microsoftJwks?: ExtraProviderDeps["microsoftJwks"];
+  appleJwks?: ExtraProviderDeps["appleJwks"];
   fetch?: typeof fetch;
 };
 const DEFAULTS: SignupSigninDeps = { now: () => Date.now() };
@@ -95,6 +98,7 @@ async function start(
   env: Env,
   d: SignupSigninDeps,
 ): Promise<Response> {
+  if (!isGoogleSignupEnabled(env)) return errorResponse("not_found");
   const key = env.SIGNUP_BROKER_KEY;
   if (!key) return errorResponse("unavailable");
   const lim = await limited(req, env);
@@ -169,6 +173,7 @@ async function callback(
   env: Env,
   d: SignupSigninDeps,
 ): Promise<Response> {
+  if (!isGoogleSignupEnabled(env)) return errorResponse("not_found");
   if (!env.SIGNUP_BROKER_KEY) return errorResponse("unavailable");
   const lim = await limited(req, env);
   if (lim) return lim;

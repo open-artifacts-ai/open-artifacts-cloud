@@ -195,9 +195,15 @@ async function selfServePolicy(
   if (!(await chargeSelfServeCreate(env, surface.client.ip)))
     throw new ApiError("rate_limited");
   if (!p.email || !p.sub) throw new ApiError("forbidden");
-  // Mirrors the public rule: with no hd (no Workspace domain) only a Gmail
-  // address may sign up; any other email without hd is refused.
-  if (!p.hd && !isGmailAddress(p.email))
+  // Mirrors the public rule for Google: with no hd (no Workspace domain) only a
+  // Gmail address may sign up; any other Google email without hd is refused.
+  // Verified non-Google signup providers (Microsoft, GitHub, Apple) have no
+  // Google hd and are mailbox-verified at callback time (#5958).
+  const verifiedNonGoogle =
+    p.authProvider !== undefined &&
+    p.authProvider !== "google" &&
+    p.emailVerified === true;
+  if (!verifiedNonGoogle && !p.hd && !isGmailAddress(p.email))
     throw new ApiError(
       "forbidden",
       "Sign up with a Gmail address or a Google Workspace account.",

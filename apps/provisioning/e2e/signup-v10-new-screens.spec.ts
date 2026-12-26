@@ -1,16 +1,36 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  callbackExtraProvider,
+  startExtraProvider,
+} from "../src/auth/signup-providers.js";
+import {
+  SIGNUP_APPLE_FLOW_COOKIE,
+  SIGNUP_COOKIE,
+  SIGNUP_FLOW_COOKIE,
+  signupFlowCookie,
+} from "../src/auth/signup-session.js";
+import type { Env } from "../src/env.js";
 import { SIGNUP_CSP, signupStatic } from "../src/signup/index.js";
 
-// open-artifacts#5958: Playwright E2E for `signup-multi` (several providers)
-// and `choose` (multi-workspace chooser) in desktop (1280px) and phone (390px),
-// light and dark, with strict CSP verification.
+// open-artifacts#5958: Playwright E2E for `signup-multi` (several providers),
+// Apple cross-site form_post cookie round trip, and `choose` (multi-workspace
+// chooser) in desktop (1280px) and phone (390px), light and dark, with strict
+// CSP verification.
 
 const ORIGIN = "https://signup.test";
 
 type Scenario = {
   providers?: string[];
   workspaceChooser?: boolean;
+  canCreate?: boolean;
   me?: boolean;
+  urlQuery?: string;
   workspaces?: Array<{
     installId: string;
     name: string;
@@ -68,13 +88,16 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
     if (url.pathname === "/api/v1/signup") return json({ stage: "none" });
     if (url.pathname === "/api/v1/signup/workspaces")
       return sc.workspaceChooser
-        ? json({ workspaces: sc.workspaces ?? [] })
+        ? json({
+            workspaces: sc.workspaces ?? [],
+            canCreate: sc.canCreate ?? true,
+          })
         : json({ error: { code: "not_found" } }, 404);
     if (url.pathname.startsWith("/api/v1/slugs/"))
       return json({ status: "ok" });
     return route.abort();
   });
-  await page.goto(`${ORIGIN}/`);
+  await page.goto(`${ORIGIN}/${sc.urlQuery ? `?${sc.urlQuery}` : ""}`);
   return violations;
 }
 
@@ -213,3 +236,244 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
   }
 }
+
+test("GitHub-only and empty provider configs render neutral copy with zero Google mentions", async ({
+  page,
+}) => {
+  await mount(page, { providers: ["github"], urlQuery: "error=denied" });
+  await expect(
+    page.getByRole("link", { name: "Continue with GitHub" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Continue with Google" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByText("If you already have a workspace, we'll take you to it."),
+  ).toBeVisible();
+  await expect(page.getByText(/Google/)).toHaveCount(0);
+  await expect(
+    page.getByText("Sign-in did not finish. Try again."),
+  ).toBeVisible();
+
+  await mount(page, { providers: [] });
+  await expect(
+    page.getByText("Sign-in is not available right now."),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: /Continue with/ })).toHaveCount(
+    0,
+  );
+});
+
+test("workspace chooser hides Create a workspace when caller has a live claim (canCreate: false)", async ({
+  page,
+}) => {
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    canCreate: false,
+    workspaces: SAMPLE_WORKSPACES,
+  });
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Create a workspace" }),
+  ).toHaveCount(0);
+});
+
+test("Apple cross-site form_post browser round trip attaches SameSite=None __Host- flow cookie and completes sign-in", async ({
+  browser,
+}) => {
+  // Generate an ephemeral self-signed TLS cert for localhost + 127.0.0.1 so
+  // real Chromium enforces HTTPS, __Host- cookie prefix rules, and cross-site
+  // SameSite=None vs SameSite=Lax cookie rules across two distinct sites.
+  const certDir = mkdtempSync(join(tmpdir(), "oa-apple-e2e-"));
+  const keyPath = join(certDir, "key.pem");
+  const certPath = join(certDir, "cert.pem");
+  execFileSync("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    keyPath,
+    "-out",
+    certPath,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ]);
+  const tls = {
+    key: readFileSync(keyPath),
+    cert: readFileSync(certPath),
+  };
+
+  const stubDb = {
+    prepare: () => ({
+      bind: () => ({
+        first: async () => null,
+        all: async () => ({ results: [] }),
+        run: async () => ({ success: true }),
+      }),
+    }),
+  };
+  const fakeSignupEnv = {
+    APP_DOMAIN: "signup-e2e.test",
+    ADMIN_SESSION_KEY: "0123456789abcdef0123456789abcdef",
+    SIGNUP_PROVIDERS: "apple",
+    SIGNUP_APPLE_CLIENT_ID: "apple-client",
+    SIGNUP_APPLE_CLIENT_SECRET: "apple-secret",
+    RL_PV_SIGNIN_IP: { limit: async () => ({ success: true }) },
+    PLATFORM_DB: stubDb,
+  } as unknown as Env;
+  const VIRTUAL_SIGNUP_ORIGIN = "https://signup.signup-e2e.test";
+  const NOW = 1_800_000_000_000;
+  let callbackCookiesSeen = "";
+  let landingCookiesSeen = "";
+  let sessionSet = false;
+  let signupOrigin = "";
+  let appleOrigin = "";
+
+  // Cross-site Apple IdP server on 127.0.0.1
+  const appleServer = https.createServer(tls, (req, res) => {
+    const url = new URL(req.url ?? "/", appleOrigin);
+    const state = url.searchParams.get("state") ?? "";
+    const redirectUri = (url.searchParams.get("redirect_uri") ?? "").replace(
+      VIRTUAL_SIGNUP_ORIGIN,
+      signupOrigin,
+    );
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body>
+      <form id="f" method="POST" action="${redirectUri}">
+        <input type="hidden" name="code" value="apple-auth-code" />
+        <input type="hidden" name="state" value="${state}" />
+      </form>
+      <script>document.getElementById("f").submit();</script>
+    </body></html>`);
+  });
+
+  // Signup server on localhost — delegates verbatim to startExtraProvider & callbackExtraProvider
+  const signupServer = https.createServer(tls, async (req, res) => {
+    const url = new URL(req.url ?? "/", signupOrigin);
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks).toString("utf8");
+    const fwdHeaders = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") fwdHeaders.set(k, v);
+      else if (Array.isArray(v)) fwdHeaders.set(k, v.join("; "));
+    }
+    fwdHeaders.set("cf-connecting-ip", "192.0.2.99");
+
+    if (url.pathname === "/auth/start/apple") {
+      const out = await startExtraProvider(
+        "apple",
+        new Request(`${VIRTUAL_SIGNUP_ORIGIN}${url.pathname}${url.search}`, {
+          method: "GET",
+          headers: fwdHeaders,
+        }),
+        fakeSignupEnv,
+        { now: () => NOW },
+      );
+      const loc = (out.headers.get("location") ?? "").replace(
+        "https://appleid.apple.com",
+        appleOrigin,
+      );
+      res.writeHead(out.status, {
+        location: loc,
+        // Emit the exact Apple SameSite=None __Host- cookie from startExtraProvider,
+        // plus a SameSite=Lax probe cookie to prove Chromium drops Lax on cross-site POST.
+        "set-cookie": [
+          ...out.headers.getSetCookie(),
+          signupFlowCookie("lax-probe"),
+        ],
+      });
+      res.end();
+      return;
+    }
+
+    if (url.pathname === "/auth/callback/apple" && req.method === "POST") {
+      callbackCookiesSeen = req.headers.cookie ?? "";
+      const out = await callbackExtraProvider(
+        "apple",
+        new Request(`${VIRTUAL_SIGNUP_ORIGIN}${url.pathname}`, {
+          method: "POST",
+          headers: fwdHeaders,
+          body,
+        }),
+        fakeSignupEnv,
+        {
+          now: () => NOW,
+          exchange: async () => ({
+            sub: "apple:e2e-user-1",
+            email: "maya@privaterelay.appleid.com",
+            hd: null,
+            authAt: Math.floor(NOW / 1000),
+            provider: "apple",
+            emailVerified: true,
+          }),
+        },
+      );
+      const setCookies = out.headers.getSetCookie();
+      sessionSet = setCookies.some((c) => c.startsWith(`${SIGNUP_COOKIE}=`));
+      const loc = (out.headers.get("location") ?? "").replace(
+        VIRTUAL_SIGNUP_ORIGIN,
+        signupOrigin,
+      );
+      res.writeHead(out.status, {
+        location: loc,
+        "set-cookie": setCookies,
+      });
+      res.end();
+      return;
+    }
+
+    if (url.pathname === "/") {
+      landingCookiesSeen = req.headers.cookie ?? "";
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!doctype html><html><body><h1>Signed in via Apple</h1></body></html>",
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => signupServer.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => appleServer.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const signupPort = (signupServer.address() as AddressInfo).port;
+  const applePort = (appleServer.address() as AddressInfo).port;
+  signupOrigin = `https://localhost:${signupPort}`;
+  appleOrigin = `https://127.0.0.1:${applePort}`;
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  try {
+    await page.goto(`${signupOrigin}/auth/start/apple`);
+    await expect(
+      page.getByRole("heading", { name: "Signed in via Apple" }),
+    ).toBeVisible();
+    expect(page.url()).toBe(`${signupOrigin}/`);
+    // Real Chromium attached the SameSite=None __Host- Apple flow cookie on
+    // the cross-site POST from 127.0.0.1 -> localhost, and dropped SameSite=Lax!
+    expect(callbackCookiesSeen).toContain(`${SIGNUP_APPLE_FLOW_COOKIE}=`);
+    expect(callbackCookiesSeen).not.toContain(`${SIGNUP_FLOW_COOKIE}=`);
+    expect(sessionSet).toBe(true);
+    // After the 303 redirect to /, the cleared Apple flow cookie is gone.
+    expect(landingCookiesSeen).not.toContain(`${SIGNUP_APPLE_FLOW_COOKIE}=`);
+  } finally {
+    await context.close();
+    await Promise.all([
+      new Promise<void>((r) => signupServer.close(() => r())),
+      new Promise<void>((r) => appleServer.close(() => r())),
+    ]);
+    rmSync(certDir, { recursive: true, force: true });
+  }
+});

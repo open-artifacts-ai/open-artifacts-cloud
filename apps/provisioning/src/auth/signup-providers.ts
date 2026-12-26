@@ -1,5 +1,5 @@
 import { ipKey, normalizeEmail, pkceChallenge } from "@oa/auth-core";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
 import { audit } from "../audit.js";
 import type { Env } from "../env.js";
 import { errorResponse } from "../errors.js";
@@ -10,10 +10,13 @@ import { hmac16, randomToken } from "./crypto.js";
 import { FLOW_TTL_MS, readFlow, writeFlow } from "./flow.js";
 import { readCookie } from "./session.js";
 import {
+  clearSignupAppleFlowCookie,
   clearSignupFlowCookie,
   createSignupSession,
   revokeSignupSession,
+  SIGNUP_APPLE_FLOW_COOKIE,
   SIGNUP_FLOW_COOKIE,
+  signupAppleFlowCookie,
   signupFlowCookie,
   signupOrigin,
   signupSessionCookie,
@@ -22,8 +25,10 @@ import {
 
 // Multi-provider signup support (open-artifacts#5958, DoR dq3Yp4PywsnN2wrB v8).
 // Providers render in canonical order: google, microsoft, github, apple.
-// Every extra provider fails closed (404) unless explicitly enabled in
-// SIGNUP_PROVIDERS AND backed by its client ID + secret on env.
+// Unset SIGNUP_PROVIDERS preserves the legacy default (["google"]).
+// Explicitly set SIGNUP_PROVIDERS is enforced strictly on both config and
+// routes: excluded providers return 404 and an unusable list returns [] (fail
+// closed, never falling back to Google).
 
 export const SIGNUP_PROVIDER_ORDER = [
   "google",
@@ -71,16 +76,17 @@ function providerCreds(
 
 /**
  * The configured signup providers in canonical DoR order.
- * Unset SIGNUP_PROVIDERS keeps today's single Google provider; extra providers
- * are included only when explicitly listed AND configured with credentials.
+ * - `SIGNUP_PROVIDERS === undefined`: legacy default (`["google"]`).
+ * - `SIGNUP_PROVIDERS !== undefined`: strict explicit list; each named provider
+ *   is included only when configured with its credentials (empty = fail closed).
  */
 export function configuredSignupProviders(env: Env): SignupProvider[] {
-  const raw = (env.SIGNUP_PROVIDERS ?? "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (raw.length === 0) return ["google"];
-  const requested = new Set(raw);
+  if (env.SIGNUP_PROVIDERS === undefined) return ["google"];
+  const requested = new Set(
+    env.SIGNUP_PROVIDERS.split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
   const out: SignupProvider[] = [];
   for (const p of SIGNUP_PROVIDER_ORDER) {
     if (!requested.has(p)) continue;
@@ -90,7 +96,11 @@ export function configuredSignupProviders(env: Env): SignupProvider[] {
       out.push(p);
     }
   }
-  return out.length > 0 ? out : ["google"];
+  return out;
+}
+
+export function isGoogleSignupEnabled(env: Env): boolean {
+  return configuredSignupProviders(env).includes("google");
 }
 
 export function isExtraProviderEnabled(
@@ -105,6 +115,8 @@ export interface VerifiedProviderIdentity {
   email: string;
   hd: string | null;
   authAt: number;
+  provider: ExtraSignupProvider;
+  emailVerified: true;
 }
 
 export type ExtraProviderDeps = {
@@ -121,6 +133,9 @@ export type ExtraProviderDeps = {
       clientSecret: string;
     },
   ) => Promise<VerifiedProviderIdentity | null>;
+  /** Optional JWKS overrides so tests exercise the real ID-token verifier. */
+  microsoftJwks?: JWTVerifyGetKey;
+  appleJwks?: JWTVerifyGetKey;
   fetch?: typeof fetch;
 };
 
@@ -131,6 +146,11 @@ const MICROSOFT_TOKEN =
 const MICROSOFT_JWKS = new URL(
   "https://login.microsoftonline.com/common/discovery/v2.0/keys",
 );
+/** Microsoft consumer (MSA) tenant ID; its `email` claim is MSA-verified. */
+export const MSA_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const GITHUB_AUTH = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN = "https://github.com/login/oauth/access_token";
 const GITHUB_USER = "https://api.github.com/user";
@@ -149,19 +169,30 @@ function redirect(
   return new Response(null, { status, headers: h });
 }
 
-const failed = (env: Env, why: "expired" | "denied" | "rate_limited") =>
+const clearFlowFor = (provider: ExtraSignupProvider) =>
+  provider === "apple" ? clearSignupAppleFlowCookie() : clearSignupFlowCookie();
+
+const failed = (
+  env: Env,
+  provider: ExtraSignupProvider,
+  why: "expired" | "denied" | "rate_limited",
+) =>
   redirect(
     `${signupOrigin(env)}/?${new URLSearchParams({ error: why })}`,
     303,
-    [clearSignupFlowCookie()],
+    [clearFlowFor(provider)],
   );
 
-async function limited(req: Request, env: Env): Promise<Response | null> {
+async function limited(
+  req: Request,
+  env: Env,
+  provider: ExtraSignupProvider,
+): Promise<Response | null> {
   const r = await limit(env, "signin_ip", ipKey(req));
   if (!r) return null;
   if (r.code !== "rate_limited") return errorResponse(r.code);
   await refuse(env, "signin", r.code, req);
-  return failed(env, "rate_limited");
+  return failed(env, provider, "rate_limited");
 }
 
 function callbackUrl(env: Env, provider: ExtraSignupProvider): string {
@@ -178,7 +209,7 @@ export async function startExtraProvider(
     ? providerCreds(env, provider)
     : null;
   if (!creds) return errorResponse("not_found");
-  const lim = await limited(req, env);
+  const lim = await limited(req, env, provider);
   if (lim) return lim;
 
   const now = d.now();
@@ -234,7 +265,99 @@ export async function startExtraProvider(
       nonce,
     }).toString();
   }
-  return redirect(target.toString(), 302, [signupFlowCookie(flow)]);
+  const flowCookieHeader =
+    provider === "apple" ? signupAppleFlowCookie(flow) : signupFlowCookie(flow);
+  return redirect(target.toString(), 302, [flowCookieHeader]);
+}
+
+/**
+ * Verifies a Microsoft Entra v2 ID token strictly:
+ * - signature + `aud === clientId` + `nonce === flow.nonce`
+ * - valid UUID `tid` AND exact `iss === https://login.microsoftonline.com/<tid>/v2.0`
+ * - verified mailbox proof only: never falls back to mutable `preferred_username`;
+ *   requires `email` AND (`xms_edov === true || xms_edov === 1 || tid === MSA_TENANT_ID`).
+ */
+export async function verifyMicrosoftSignupIdToken(
+  idToken: string,
+  opts: {
+    clientId: string;
+    nonce: string;
+    jwks?: JWTVerifyGetKey;
+    now?: number;
+  },
+): Promise<VerifiedProviderIdentity | null> {
+  const { payload } = await jwtVerify(
+    idToken,
+    opts.jwks ?? createRemoteJWKSet(MICROSOFT_JWKS),
+    {
+      audience: opts.clientId,
+      ...(opts.now !== undefined ? { currentDate: new Date(opts.now) } : {}),
+    },
+  );
+  if (payload.nonce !== opts.nonce) return null;
+  if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
+  if (typeof payload.tid !== "string" || !UUID_RE.test(payload.tid))
+    return null;
+  const tid = payload.tid.toLowerCase();
+  const expectedIssuer = `https://login.microsoftonline.com/${tid}/v2.0`;
+  if (
+    typeof payload.iss !== "string" ||
+    payload.iss.toLowerCase() !== expectedIssuer
+  )
+    return null;
+  // Per Entra ID token claims guidance, preferred_username is mutable and not
+  // verified mailbox proof; accept only an explicit verified `email` claim.
+  if (typeof payload.email !== "string") return null;
+  const edov = payload.xms_edov;
+  const emailVerified = edov === true || edov === 1 || tid === MSA_TENANT_ID;
+  if (!emailVerified) return null;
+  const email = normalizeEmail(payload.email);
+  if (!email) return null;
+  return {
+    sub: `ms:${tid}:${payload.sub}`,
+    email,
+    hd: null,
+    authAt: typeof payload.iat === "number" ? payload.iat : 0,
+    provider: "microsoft",
+    emailVerified: true,
+  };
+}
+
+export async function verifyAppleSignupIdToken(
+  idToken: string,
+  opts: {
+    clientId: string;
+    nonce: string;
+    jwks?: JWTVerifyGetKey;
+    now?: number;
+  },
+): Promise<VerifiedProviderIdentity | null> {
+  const { payload } = await jwtVerify(
+    idToken,
+    opts.jwks ?? createRemoteJWKSet(APPLE_JWKS),
+    {
+      issuer: "https://appleid.apple.com",
+      audience: opts.clientId,
+      ...(opts.now !== undefined ? { currentDate: new Date(opts.now) } : {}),
+    },
+  );
+  if (payload.nonce !== opts.nonce) return null;
+  if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
+  const verified =
+    payload.email_verified === true || payload.email_verified === "true";
+  const email =
+    verified && typeof payload.email === "string"
+      ? normalizeEmail(payload.email)
+      : null;
+  if (!email) return null;
+  return {
+    sub: `apple:${payload.sub}`,
+    email,
+    hd: null,
+    authAt: typeof payload.iat === "number" ? payload.iat : 0,
+    provider: "apple",
+    emailVerified: true,
+  };
 }
 
 async function exchangeProvider(
@@ -247,8 +370,9 @@ async function exchangeProvider(
     clientId: string;
     clientSecret: string;
   },
-  doFetch: typeof fetch,
+  d: ExtraProviderDeps,
 ): Promise<VerifiedProviderIdentity | null> {
+  const doFetch = d.fetch ?? globalThis.fetch;
   if (provider === "microsoft") {
     const res = await doFetch(MICROSOFT_TOKEN, {
       method: "POST",
@@ -267,27 +391,12 @@ async function exchangeProvider(
       id_token?: unknown;
     } | null;
     if (typeof data?.id_token !== "string") return null;
-    const { payload } = await jwtVerify(
-      data.id_token,
-      createRemoteJWKSet(MICROSOFT_JWKS),
-      { audience: args.clientId },
-    );
-    if (payload.nonce !== args.nonce || typeof payload.sub !== "string")
-      return null;
-    const rawEmail =
-      typeof payload.email === "string"
-        ? payload.email
-        : typeof payload.preferred_username === "string"
-          ? payload.preferred_username
-          : null;
-    const email = rawEmail ? normalizeEmail(rawEmail) : null;
-    if (!email) return null;
-    return {
-      sub: `ms:${payload.sub}`,
-      email,
-      hd: null,
-      authAt: typeof payload.iat === "number" ? payload.iat : 0,
-    };
+    return verifyMicrosoftSignupIdToken(data.id_token, {
+      clientId: args.clientId,
+      nonce: args.nonce,
+      jwks: d.microsoftJwks,
+      now: d.now(),
+    });
   }
 
   if (provider === "github") {
@@ -333,7 +442,14 @@ async function exchangeProvider(
     const email =
       typeof picked?.email === "string" ? normalizeEmail(picked.email) : null;
     if (!email) return null;
-    return { sub: `gh:${u.id}`, email, hd: null, authAt: 0 };
+    return {
+      sub: `gh:${u.id}`,
+      email,
+      hd: null,
+      authAt: 0,
+      provider: "github",
+      emailVerified: true,
+    };
   }
 
   const res = await doFetch(APPLE_TOKEN, {
@@ -352,26 +468,12 @@ async function exchangeProvider(
     id_token?: unknown;
   } | null;
   if (typeof data?.id_token !== "string") return null;
-  const { payload } = await jwtVerify(
-    data.id_token,
-    createRemoteJWKSet(APPLE_JWKS),
-    { issuer: "https://appleid.apple.com", audience: args.clientId },
-  );
-  if (payload.nonce !== args.nonce || typeof payload.sub !== "string")
-    return null;
-  const verified =
-    payload.email_verified === true || payload.email_verified === "true";
-  const email =
-    verified && typeof payload.email === "string"
-      ? normalizeEmail(payload.email)
-      : null;
-  if (!email) return null;
-  return {
-    sub: `apple:${payload.sub}`,
-    email,
-    hd: null,
-    authAt: typeof payload.iat === "number" ? payload.iat : 0,
-  };
+  return verifyAppleSignupIdToken(data.id_token, {
+    clientId: args.clientId,
+    nonce: args.nonce,
+    jwks: d.appleJwks,
+    now: d.now(),
+  });
 }
 
 export async function callbackExtraProvider(
@@ -384,7 +486,7 @@ export async function callbackExtraProvider(
     ? providerCreds(env, provider)
     : null;
   if (!creds) return errorResponse("not_found");
-  const lim = await limited(req, env);
+  const lim = await limited(req, env, provider);
   if (lim) return lim;
 
   const now = d.now();
@@ -392,25 +494,31 @@ export async function callbackExtraProvider(
   if (provider === "apple" && req.method === "POST") {
     const ct = req.headers.get("content-type") ?? "";
     if (!/^application\/x-www-form-urlencoded(\s*;|$)/i.test(ct))
-      return failed(env, "expired");
+      return failed(env, provider, "expired");
     params = new URLSearchParams(await req.text());
   } else {
     params = new URL(req.url).searchParams;
   }
 
-  const flow = await readFlow(env, readCookie(req, SIGNUP_FLOW_COOKIE), now);
+  const cookieName =
+    provider === "apple" ? SIGNUP_APPLE_FLOW_COOKIE : SIGNUP_FLOW_COOKIE;
+  const flow = await readFlow(env, readCookie(req, cookieName), now);
   if (
     !flow ||
     flow.provider !== provider ||
     params.get("state") !== flow.state
   ) {
     await refuse(env, "signin", "unauthenticated", req);
-    return failed(env, "expired");
+    return failed(env, provider, "expired");
   }
   const code = params.get("code");
   const err = params.get("error");
   if (err || !code)
-    return failed(env, err === "access_denied" ? "denied" : "expired");
+    return failed(
+      env,
+      provider,
+      err === "access_denied" ? "denied" : "expired",
+    );
 
   const ip = ipKey(req);
   const db = env.PLATFORM_DB;
@@ -418,14 +526,12 @@ export async function callbackExtraProvider(
   const byIp = SIGNIN_REFUSALS.ip;
   if ((await peek(db, ipCounter, byIp.windowMs, now)) >= byIp.limit) {
     await refuse(env, "signin", "rate_limited", req);
-    return failed(env, "rate_limited");
+    return failed(env, provider, "rate_limited");
   }
 
   let identity: VerifiedProviderIdentity | null = null;
   try {
-    const fn =
-      d.exchange ??
-      ((p, a) => exchangeProvider(p, a, d.fetch ?? globalThis.fetch));
+    const fn = d.exchange ?? ((p, a) => exchangeProvider(p, a, d));
     identity = await fn(provider, {
       code,
       verifier: flow.verifier,
@@ -448,7 +554,7 @@ export async function callbackExtraProvider(
       ip,
       detail: { provider, host: "signup" },
     });
-    return failed(env, "denied");
+    return failed(env, provider, "denied");
   }
 
   const prior = await signupSessionOf(req, env, now);
@@ -464,6 +570,6 @@ export async function callbackExtraProvider(
   const sid = await createSignupSession(env, identity, now);
   return redirect(`${signupOrigin(env)}/`, 303, [
     signupSessionCookie(sid),
-    clearSignupFlowCookie(),
+    clearFlowFor(provider),
   ]);
 }

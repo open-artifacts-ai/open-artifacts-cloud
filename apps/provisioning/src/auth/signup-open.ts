@@ -40,20 +40,31 @@ export function versionAtLeast(version: string | null, min: string): boolean {
 
 type Row = { id: string; app_host: string; version: string | null };
 
-/** The caller's own newest self-serve sign-up, when it is ready and live. */
+/** The caller's own newest self-serve sign-up, when it is ready, serving, and still owned by them. */
 const readyInstall = (env: Env, sub: string) =>
   env.PLATFORM_DB.prepare(
     `SELECT i.id AS id, i.app_host AS app_host, i.version AS version
-     FROM signups s JOIN installs i ON i.id = s.install_id
+     FROM signups s
+     JOIN installs i ON i.id = s.install_id
+     LEFT JOIN install_lifecycle l ON l.install_id = i.id
      WHERE s.signup_id = (SELECT signup_id FROM signups
          WHERE source = 'self-serve' AND owner_sub = ?1
          ORDER BY created_at DESC, signup_id DESC LIMIT 1)
-       AND s.status = 'ready' AND i.state = 'active'`,
+       AND s.status = 'ready'
+       AND i.state IN ('active', 'upgrading')
+       AND COALESCE(l.owner_sub, s.owner_sub) = ?1
+       AND COALESCE(l.serving_mode, 'serving') = 'serving'
+       AND l.suspended_at IS NULL
+       AND l.deleted_at IS NULL`,
   )
     .bind(sub)
     .first<Row>();
 
-/** A specific active workspace owned by the caller (for the multi-workspace chooser, #5958). */
+/**
+ * A specific serving, non-suspended workspace owned by the caller (for the
+ * multi-workspace chooser, #5958). Lifecycle owner_sub takes precedence over
+ * historical self-serve signup ownership (matching routes/reads.ts).
+ */
 const ownedInstallById = (env: Env, sub: string, installId: string) =>
   env.PLATFORM_DB.prepare(
     `SELECT i.id AS id, i.app_host AS app_host, i.version AS version
@@ -64,13 +75,12 @@ const ownedInstallById = (env: Env, sub: string, installId: string) =>
        AND l.serving_mode = 'serving'
        AND l.suspended_at IS NULL
        AND l.deleted_at IS NULL
-       AND (
-         l.owner_sub = ?2
-         OR EXISTS (
-           SELECT 1 FROM signups s
-           WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.owner_sub = ?2 AND s.status = 'ready'
-         )
-       )`,
+       AND COALESCE(
+         l.owner_sub,
+         (SELECT s.owner_sub FROM signups s
+          WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.status = 'ready'
+          ORDER BY s.created_at DESC, s.signup_id DESC LIMIT 1)
+       ) = ?2`,
   )
     .bind(installId, sub)
     .first<Row>();
@@ -99,18 +109,25 @@ export async function openInstance(
   if (lim) return refuse(env, "auth", lim.code, req);
 
   let requestedInstallId: string | null = null;
-  if (
-    env.SIGNUP_WORKSPACE_CHOOSER === "1" &&
-    /^application\/json(\s*;|$)/i.test(req.headers.get("content-type") ?? "")
-  ) {
-    const body = (await req.json().catch(() => null)) as {
-      installId?: unknown;
-    } | null;
-    if (
-      typeof body?.installId === "string" &&
-      INSTALL_ID_RE.test(body.installId)
-    ) {
-      requestedInstallId = body.installId;
+  if (env.SIGNUP_WORKSPACE_CHOOSER === "1") {
+    const raw = (await req.text()).trim();
+    if (raw.length > 0) {
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return json({ error: "bad_request" }, 400);
+      }
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        typeof (body as { installId?: unknown }).installId !== "string" ||
+        !INSTALL_ID_RE.test((body as { installId: string }).installId)
+      ) {
+        return json({ error: "bad_request" }, 400);
+      }
+      requestedInstallId = (body as { installId: string }).installId;
     }
   }
   const row = requestedInstallId
@@ -119,10 +136,14 @@ export async function openInstance(
   if (!row) return json({ error: "not_ready" }, 404);
   const origin = `https://${row.app_host}`;
   const plain = { url: `${origin}/`, silent: false };
-  // Until the instance runs a release that passes `silent` on, or without the
-  // signing key, the plain link: never a broken link.
+  // Silent handoff is Google-broker-only. Until the instance runs a release
+  // that passes `silent` on, or without the signing key, return the plain link.
   const key = env.SIGNUP_BROKER_KEY;
-  if (!key || !versionAtLeast(row.version, SILENT_MIN_VERSION))
+  if (
+    (p.authProvider !== undefined && p.authProvider !== "google") ||
+    !key ||
+    !versionAtLeast(row.version, SILENT_MIN_VERSION)
+  )
     return json(plain);
   let ticket: string;
   try {

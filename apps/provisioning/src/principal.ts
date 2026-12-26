@@ -41,6 +41,10 @@ export type Principal = {
   scopes: readonly TokenScope[];
   email?: string;
   hd?: string;
+  /** Sign-up session identity provider (open-artifacts#5958). */
+  authProvider?: "google" | "microsoft" | "github" | "apple";
+  /** True only when the signup callback verified mailbox ownership with the provider. */
+  emailVerified?: boolean;
   tokenKind?: TokenKind;
   client?: string | null;
   tokenExpiresAt?: number;
