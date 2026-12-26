@@ -444,6 +444,86 @@ describe("support-access & admin telemetry route review (#1132 / #1137)", () => 
   });
 });
 
+describe("v10 auth screens route review (#1144)", () => {
+  const internalOff = { defaultEnabled: false, tier: "internal" } as const;
+  const flags = { "auth.v10_screens": internalOff };
+  const baseWithFlag = contract({ runtimeFlags: flags });
+  const baseWithoutFlag = contract({ runtimeFlags: {} });
+
+  function accepts(
+    route: string,
+    rule: Rule = { auth: "public" },
+    runtimeFlags: HostedContract["runtimeFlags"] = flags,
+    base: HostedContract = baseWithFlag,
+  ) {
+    const next = contract({
+      runtimeFlags,
+      routes: { [route]: rule },
+    });
+    return report(base, next).ok;
+  }
+
+  it.each(["GET /auth/invite", "GET /auth/refused"])(
+    "accepts only the exact reviewed public rule for %s while auth.v10_screens is default-off",
+    (key) => {
+      // Compatible when auth.v10_screens is already declared default-off or added default-off alongside the route.
+      expect(accepts(key)).toBe(true);
+      expect(accepts(key, { auth: "public" }, flags, baseWithoutFlag)).toBe(
+        true,
+      );
+
+      // Rejects when auth.v10_screens is missing or default-on.
+      expect(accepts(key, { auth: "public" }, {}, baseWithoutFlag)).toBe(false);
+      expect(
+        accepts(
+          key,
+          { auth: "public" },
+          { "auth.v10_screens": enabled },
+          contract({ runtimeFlags: { "auth.v10_screens": enabled } }),
+        ),
+      ).toBe(false);
+
+      // Rejects any altered rule shape.
+      const allFlags = {
+        "auth.v10_screens": internalOff,
+        "other.flag": disabled,
+      };
+      for (const altered of [
+        { auth: "public", interactive: true },
+        { auth: "public", readOnlyToken: true },
+        { auth: "public", team: true },
+        { auth: "public", runtimeFlags: ["auth.v10_screens"] },
+        { auth: "public", runtimeFlags: ["other.flag"] },
+        { auth: "user" },
+        { auth: "signed" },
+        { auth: "oauth-provider" },
+        { auth: "org", action: "settings.manage" },
+        { auth: "artifact", action: "view" },
+      ] satisfies Rule[]) {
+        expect(accepts(key, altered, allFlags), JSON.stringify(altered)).toBe(
+          false,
+        );
+      }
+    },
+  );
+
+  it("rejects other methods and sibling paths", () => {
+    for (const route of [
+      "POST /auth/invite",
+      "PUT /auth/invite",
+      "DELETE /auth/invite",
+      "GET /auth/invite/extra",
+      "POST /auth/refused",
+      "PUT /auth/refused",
+      "DELETE /auth/refused",
+      "GET /auth/refused/extra",
+      "GET /auth/other",
+    ]) {
+      expect(accepts(route), route).toBe(false);
+    }
+  });
+});
+
 describe("v0.677.0 flag retirements and removals (#1137)", () => {
   it("accepts retiring memory.enabled (beta, default-off) and stripping only it from memory routes and tools", () => {
     const proposalRoutes: Record<string, Rule> = {

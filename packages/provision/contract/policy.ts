@@ -298,6 +298,14 @@ const SUPPORT_ACCESS_REDEEM_RULE: Rule = {
   auth: "public",
   runtimeFlags: ["admin.support_access"],
 };
+// #1144 (open-artifacts#5958 / #5992, v0.678.0): named invite and refused-account
+// auth screens. Both routes check default-off `auth.v10_screens` in their
+// handlers (not via ROUTE_POLICY runtimeFlag), fail closed with 404 when off,
+// set Cache-Control: no-store, and expose only an HKDF-HMAC issuance-bound
+// invite token lookup or this browser's AES-GCM sealed __Host-oa_refused cookie.
+const AUTH_V10_SCREENS_RULE: Rule = {
+  auth: "public",
+};
 const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
   string,
   Rule
@@ -305,6 +313,8 @@ const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
   ["GET /__oa/admin/telemetry", ADMIN_OBSERVABILITY_RULE],
   ["POST /__oa/admin/support-access/redeem", ADMIN_OBSERVABILITY_RULE],
   ["GET /auth/support-access/redeem", SUPPORT_ACCESS_REDEEM_RULE],
+  ["GET /auth/invite", AUTH_V10_SCREENS_RULE],
+  ["GET /auth/refused", AUTH_V10_SCREENS_RULE],
   ["GET /auth/reviewer", REVIEWER_LOGIN_RULE],
   ["POST /auth/reviewer", REVIEWER_LOGIN_RULE],
   ["GET /api/v1/ai/byok", BYOK_REMOVE_RULE],
@@ -314,6 +324,15 @@ const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
   ["POST /api/v1/ai/byok/test", BYOK_MANAGE_RULE],
   ["GET /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
   ["POST /api/v1/billing/ai-credits/allocations", BILLING_ALLOCATE_RULE],
+]);
+// Handler-checked runtime flags that must remain declared default-off when the
+// corresponding reviewed public route is added (even when not on the route rule).
+const REVIEWED_ROUTE_REQUIRED_DISABLED_FLAGS: ReadonlyMap<
+  string,
+  readonly string[]
+> = new Map([
+  ["GET /auth/invite", ["auth.v10_screens"]],
+  ["GET /auth/refused", ["auth.v10_screens"]],
 ]);
 
 // Only cloud can waive the conservative per-install ledger. A stable ID
@@ -668,9 +687,13 @@ function compatibleAddition(
     case "routes": {
       const reviewedRoute = REVIEWED_ROUTE_ADDITIONS.get(key);
       if (reviewedRoute) {
+        const requiredDisabledFlags = [
+          ...(reviewedRoute.runtimeFlags ?? []),
+          ...(REVIEWED_ROUTE_REQUIRED_DISABLED_FLAGS.get(key) ?? []),
+        ];
         return (
           isDeepStrictEqual(next.routes[key], reviewedRoute) &&
-          (reviewedRoute.runtimeFlags ?? []).every(
+          requiredDisabledFlags.every(
             (flag) => next.runtimeFlags?.[flag]?.defaultEnabled === false,
           )
         );
