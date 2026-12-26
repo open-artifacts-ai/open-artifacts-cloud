@@ -646,7 +646,7 @@ export const CLIENT_JS = String.raw`(function () {
       try { seen = !!window.sessionStorage.getItem(key); } catch (e) { seen = false; }
       var auto = S.opening || !seen;
       if (S.opening) {
-        head = [h("h1", {}, ["Ready. Opening ", nw(hostName), "\u2026"])];
+        head = [h("h1", {}, ["Ready. Opening ", g.slug, "\u2026"])];
         steps = [reserve, step("done", create), step("done", email)];
       } else {
         head = [h("h1", {}, ["Log in"]),
@@ -670,7 +670,7 @@ export const CLIENT_JS = String.raw`(function () {
       if (!auto) body = [btn];
     } else {
       label = "Something went wrong while we were building it.";
-      head = [h("h1", {}, ["We couldn't set up ", nw(hostName)])];
+      head = [h("h1", {}, ["We couldn't set up ", g.slug])];
       steps = [reserve, step("fail", create, "This didn't finish."), step("todo", email)];
       body = [
         note("bad", "We've been alerted and will look into it. Your address isn't reserved anymore. If you have questions, email support."),

@@ -20,7 +20,8 @@ ${BASE_CSS}${SPLIT_CSS}
 .ts{margin-top:12px}
 .ts:empty{margin:0}
 .lk.back{margin-top:12px;font-size:14px}
-.lk.aside{display:block;margin-top:16px}
+.lk.aside{display:block;margin-top:16px;font-size:14px}
+.panel h1{overflow-wrap:anywhere}
 .nw{white-space:nowrap}
 .lab{margin-top:22px;font-size:14px;color:var(--t2)}
 .lab+.steps{margin-top:12px;border:0}

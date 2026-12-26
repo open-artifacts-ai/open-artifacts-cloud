@@ -729,6 +729,10 @@ describe("email code sign-in", () => {
       expect(res.status).toBe(400);
       page = await res.text();
       expect(page).toContain("did not match");
+      // As the design draws a wrong code: icon and line, the button apart.
+      expect(page).toMatch(
+        /<div id="signin-code-msg" class="hp bad" role="alert"><svg[\s\S]*?<\/svg><span>[^<]*did not match[^<]*<\/span><\/div><div class="stack"><button/,
+      );
     }
     const late = await o.b.post(
       entries(page, [

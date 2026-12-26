@@ -191,7 +191,7 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
     expect(h).toContain("Custom or self-hosted domain");
     expect(h).toContain('name="decision" value="approve"');
     expect(h).toContain('name="decision" value="deny"');
-    expect(h).toContain("Must be a public HTTPS Open Artifacts instance");
+    expect(h).toContain("Must be a public HTTPS Open Artifacts workspace");
     expect(h).not.toContain('role="alert"');
     // Light and dark tokens, both.
     expect(h).toContain("--matte:#eef0f3");

@@ -17,6 +17,7 @@ import {
   CHECK_ICON,
   CLAUDE_ICON,
   GOOGLE_ICON,
+  INFO_ICON,
   MARK_FRAME,
   quietScreen,
   SCENE_SCRIPT,
@@ -79,6 +80,8 @@ const GATEWAY_CSS = `
 .inp.code::placeholder{opacity:.45}
 .field-form{display:grid;gap:8px;margin-top:24px}
 .entry .stack+.field-form{margin-top:0}
+.field-form>.stack{margin-top:20px}
+.field-form>.hp{margin-top:0}
 .actions{margin-top:22px;display:grid;gap:8px;grid-auto-flow:column;grid-auto-columns:1fr}
 .actions.two{grid-template-columns:1fr 2fr;grid-auto-flow:row}
 .row-actions{margin-top:20px;display:flex;flex-wrap:wrap;gap:8px 20px;font-size:14px}
@@ -325,7 +328,7 @@ export function renderConsent(v: ConsentView): string {
     "</div>" +
     (err
       ? `<div id="custom-domain-msg" class="ws-err" role="alert">${esc(err)}</div>`
-      : '<div id="custom-domain-msg" class="ws-hint">Must be a public HTTPS Open Artifacts instance (e.g. <code>artifacts.leourbina.com</code>).</div>') +
+      : '<div id="custom-domain-msg" class="ws-hint">Must be a public HTTPS Open Artifacts workspace (e.g. <code>artifacts.leourbina.com</code>).</div>') +
     "</div>" +
     "</div>";
   const body =
@@ -401,6 +404,10 @@ const hiddenInputs = (v: HostedView) =>
 const postForm = (v: HostedView, inner: string, cls = "stack") =>
   `<form method="post" action="/oauth/authorize" class="${cls}" novalidate>${hiddenInputs(v)}${inner}</form>`;
 
+/** A field's error, as the design draws a wrong code. */
+const fieldError = (id: string, message: string) =>
+  `<div id="${id}" class="hp bad" role="alert">${INFO_ICON}<span>${esc(message)}</span></div>`;
+
 const SEC_NOTE = (label: string) =>
   `<p class="sec-note" role="note">Only approve if you just started this from ${esc(label)}. You can disconnect it in Settings.</p>`;
 
@@ -426,7 +433,7 @@ function customBox(
     "</div>" +
     (err
       ? `<div id="custom-domain-msg" class="ws-err" role="alert">${esc(err)}</div>`
-      : '<div id="custom-domain-msg" class="ws-hint">Must be a public HTTPS Open Artifacts instance (e.g. <code>artifacts.leourbina.com</code>).</div>') +
+      : '<div id="custom-domain-msg" class="ws-hint">Must be a public HTTPS Open Artifacts workspace (e.g. <code>artifacts.leourbina.com</code>).</div>') +
     "</div>";
   return (
     `<details class="custom-disclosure"${opts.open || err ? " open" : ""}>` +
@@ -463,9 +470,9 @@ export function renderSignin(v: SigninView): string {
         '<label for="signin-email" class="field-label">Email</label>' +
           `<input id="signin-email" name="email" class="inp${v.emailProblem ? " err" : ""}" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false" maxlength="320" placeholder="you@example.com" value="${esc(v.emailValue ?? "")}" aria-invalid="${v.emailProblem ? "true" : "false"}"${v.emailProblem ? ` aria-describedby="signin-email-msg" autofocus` : ""}>` +
           (v.emailProblem
-            ? `<div id="signin-email-msg" class="ws-err" role="alert">${esc(v.emailProblem)}</div>`
+            ? fieldError("signin-email-msg", v.emailProblem)
             : "") +
-          `<button type="submit" name="action" value="email_start" class="b sec btn">Email me a code</button>`,
+          `<div class="stack"><button type="submit" name="action" value="email_start" class="b sec btn">Email me a code</button></div>`,
         "field-form",
       )
     : "";
@@ -514,10 +521,8 @@ export function renderEmailCode(v: EmailCodeView): string {
       v,
       '<label for="signin-code" class="field-label">Code</label>' +
         `<input id="signin-code" name="code" class="inp code${v.problem ? " err" : ""}" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="16" placeholder="0000 0000" aria-invalid="${v.problem ? "true" : "false"}"${v.problem ? ' aria-describedby="signin-code-msg"' : ""} autofocus>` +
-        (v.problem
-          ? `<div id="signin-code-msg" class="ws-err" role="alert">${esc(v.problem)}</div>`
-          : "") +
-        '<button type="submit" name="action" value="email_verify" class="b pri btn primary">Log in</button>',
+        (v.problem ? fieldError("signin-code-msg", v.problem) : "") +
+        '<div class="stack"><button type="submit" name="action" value="email_verify" class="b pri btn primary">Log in</button></div>',
       "field-form",
     ) +
     '<div class="row-actions">' +

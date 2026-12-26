@@ -145,7 +145,7 @@ const STAGE_HEADING: Record<string, RegExp> = {
   waiting_cap: /^Setting up acme$/,
   creating: /^Setting up acme$/,
   ready: /^Log in$/,
-  failed: /^We couldn't set up acme\.open-artifacts\.app$/,
+  failed: /^We couldn't set up acme$/,
 };
 
 for (const [stage, heading] of Object.entries(STAGE_HEADING)) {
@@ -775,7 +775,7 @@ test("ready: the Open your workspace fallback shows only after 3 s on the page",
       nav: (window as unknown as { __nav: string[] }).__nav,
     }));
   await expect.poll(dom).toEqual({
-    h1: "Ready. Opening acme.open-artifacts.app\u2026",
+    h1: "Ready. Opening acme\u2026",
     btn: [],
     nav: [HANDOFF],
   });
@@ -943,6 +943,31 @@ for (const width of [320, 375]) {
         art?.x ?? 0,
       );
     }
+  });
+}
+
+for (const stage of ["ready", "failed"]) {
+  test(`${stage}: the longest address wraps inside the column at 390px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const slug = "northwindresearchandanalysisgrp1";
+    // Already opened this session, so "ready" stays on the page.
+    await page.addInitScript((s) => {
+      sessionStorage.setItem(`oa-signup-opened:${s}.open-artifacts.app`, "1");
+    }, slug);
+    await mount(page, {
+      me: true,
+      stage,
+      signup: () => ({
+        status: 200,
+        body: { stage, slug, host: `${slug}.open-artifacts.app` },
+      }),
+    });
+    await expect(page.locator("h1")).toBeVisible();
+    expect(
+      await page.locator("h1").evaluate((e) => e.scrollWidth <= e.clientWidth),
+    ).toBe(true);
   });
 }
 

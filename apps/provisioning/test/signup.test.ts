@@ -896,9 +896,9 @@ describe("CSP: no inline styles on the sign-up page", () => {
   it("every stage keeps a heading: no empty header branch", () => {
     for (const t of [
       '"Setting up ", g.slug',
-      '"Ready. Opening ", nw(hostName)',
+      '"Ready. Opening ", g.slug',
       '"You have ", nw(hostName)',
-      '"We couldn\'t set up ", nw(hostName)',
+      '"We couldn\'t set up ", g.slug',
     ])
       expect(CLIENT_JS).toContain(t);
     expect(CLIENT_JS).not.toContain("? [] :");

@@ -190,6 +190,7 @@ export const SPLIT_CSS = String.raw`/* The sky tile, straight from the landing h
 @keyframes l-pill{0%,20%,100%{fill:#14205c}3%,14%{fill:#fff}}
 @keyframes l-word{0%,20%,100%{fill:#fff}3%,14%{fill:#14205c}}
 
+@container screen (max-width:1000px){.hold0.txt{width:44px;padding:0;display:grid}.hold0.txt span{display:none}}
 @container screen (max-width:900px){
  .sky{order:-1;height:148px;background:radial-gradient(ellipse 60% 130% at 108% 128%,#ff7340,#ffaca4 46%,transparent 78%),linear-gradient(145deg,#10278f,#2350d0 58%,#4068f0)}
  .sky::before,.sky::after,.bend,.scene .lbl,.scene .pop,.hold0 span,.hold0.txt span{display:none}
