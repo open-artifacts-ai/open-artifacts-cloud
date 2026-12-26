@@ -53,11 +53,15 @@ export async function admission(env: Env, p: Principal): Promise<Admission> {
       return "admitted";
     case "test-users":
       return isTestUser(p, env) ? "admitted" : "closed";
-    case "invite":
+    case "invite": {
       if (isTestUser(p, env)) return "admitted";
-      return (await isAllowed(env.PLATFORM_DB, p.email, true, p.hd))
+      const emailVerified =
+        p.emailVerified ??
+        (p.authProvider === undefined || p.authProvider === "google");
+      return (await isAllowed(env.PLATFORM_DB, p.email, emailVerified, p.hd))
         ? "admitted"
         : "not_invited";
+    }
     default:
       return "closed";
   }

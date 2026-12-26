@@ -798,7 +798,8 @@ export const CLIENT_JS = String.raw`(function () {
 
   function loadWorkspaces() {
     if (!S.cfg || !S.cfg.workspaceChooser) { S.workspaces = []; S.canCreate = true; return Promise.resolve(); }
-    return api("GET", "/api/v1/signup/workspaces").then(function (r) {
+    var activeInvite = S.cfg && S.cfg.referralInvites && S.inviteCode ? S.inviteCode : null;
+    return api("GET", "/api/v1/signup/workspaces", null, activeInvite ? { "x-oa-invite-code": activeInvite } : null).then(function (r) {
       S.workspaces = r.status === 200 && r.body && Array.isArray(r.body.workspaces) ? r.body.workspaces : [];
       S.canCreate = r.status === 200 && r.body && typeof r.body.canCreate === "boolean" ? r.body.canCreate : true;
     }, function () { S.workspaces = []; S.canCreate = true; });

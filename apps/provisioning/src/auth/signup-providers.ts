@@ -116,7 +116,7 @@ export interface VerifiedProviderIdentity {
   hd: string | null;
   authAt: number;
   provider: ExtraSignupProvider;
-  emailVerified: true;
+  emailVerified: boolean;
 }
 
 export type ExtraProviderDeps = {
@@ -298,19 +298,18 @@ export async function verifyMicrosoftSignupIdToken(
   if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
   if (typeof payload.tid !== "string" || !UUID_RE.test(payload.tid))
     return null;
+  // Exact issuer comparison against the token's tenant ID (never lowercase path).
+  const expectedIssuer = `https://login.microsoftonline.com/${payload.tid}/v2.0`;
+  if (payload.iss !== expectedIssuer) return null;
   const tid = payload.tid.toLowerCase();
-  const expectedIssuer = `https://login.microsoftonline.com/${tid}/v2.0`;
-  if (
-    typeof payload.iss !== "string" ||
-    payload.iss.toLowerCase() !== expectedIssuer
-  )
-    return null;
-  // Per Entra ID token claims guidance, preferred_username is mutable and not
-  // verified mailbox proof; accept only an explicit verified `email` claim.
+  // Per Entra ID token claims guidance, preferred_username is mutable; accept
+  // only an explicit `email` claim. Note: xms_edov is domain-owner verification
+  // (not individual mailbox verification) and MSA accounts are not mailbox
+  // proof, so Microsoft identities always carry emailVerified: false and never
+  // drive email-based allowlist admission or workspace membership lookups.
   if (typeof payload.email !== "string") return null;
   const edov = payload.xms_edov;
-  const emailVerified = edov === true || edov === 1 || tid === MSA_TENANT_ID;
-  if (!emailVerified) return null;
+  if (edov !== true && edov !== 1 && tid !== MSA_TENANT_ID) return null;
   const email = normalizeEmail(payload.email);
   if (!email) return null;
   return {
@@ -319,7 +318,7 @@ export async function verifyMicrosoftSignupIdToken(
     hd: null,
     authAt: typeof payload.iat === "number" ? payload.iat : 0,
     provider: "microsoft",
-    emailVerified: true,
+    emailVerified: false,
   };
 }
 

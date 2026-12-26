@@ -50,6 +50,17 @@ export function authProviderOfSub(sub: string): SignupAuthProvider {
   return "google";
 }
 
+/**
+ * Whether this signup provider's callback proves verified mailbox ownership:
+ * Google (`email_verified: true`), GitHub (`/user/emails` `verified: true`),
+ * and Apple (`email_verified: true`) do; Microsoft (`xms_edov`/MSA) does not.
+ */
+export function isMailboxVerifiedProvider(
+  provider: SignupAuthProvider,
+): boolean {
+  return provider === "google" || provider === "github" || provider === "apple";
+}
+
 /** Inserts a sign-up session; the sid goes only into the cookie. */
 export async function createSignupSession(
   env: Env,
@@ -129,6 +140,7 @@ export async function signupPrincipal(
   if (!s) return refusal("unauthenticated");
   const { row, sid } = s;
   const key = `user:${row.sub}`;
+  const authProvider = authProviderOfSub(row.sub);
   return {
     kind: "user",
     actorKey: key,
@@ -137,8 +149,8 @@ export async function signupPrincipal(
     scopes: [],
     email: row.email,
     sub: row.sub,
-    authProvider: authProviderOfSub(row.sub),
-    emailVerified: true,
+    authProvider,
+    emailVerified: isMailboxVerifiedProvider(authProvider),
     ...(row.hd ? { hd: row.hd } : {}),
     authAt: row.auth_at,
     session: {

@@ -269,7 +269,9 @@ async function route(
       if (isRefusal(p)) return refuse(env, "auth", p.code, req);
       const r = await limitRoute(env, "read", p, "signup_workspaces");
       if (r) return refuse(env, "auth", r.code, req);
-      return guard(() => signupWorkspacesResponse(env, p));
+      return guard(() =>
+        signupWorkspacesResponse(env, p, req.headers.get("x-oa-invite-code")),
+      );
     }
     if (path === "/api/v1/contact") {
       if (req.method !== "POST") return methodNotAllowed("POST");

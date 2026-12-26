@@ -197,13 +197,11 @@ async function selfServePolicy(
   if (!p.email || !p.sub) throw new ApiError("forbidden");
   // Mirrors the public rule for Google: with no hd (no Workspace domain) only a
   // Gmail address may sign up; any other Google email without hd is refused.
-  // Verified non-Google signup providers (Microsoft, GitHub, Apple) have no
-  // Google hd and are mailbox-verified at callback time (#5958).
-  const verifiedNonGoogle =
-    p.authProvider !== undefined &&
-    p.authProvider !== "google" &&
-    p.emailVerified === true;
-  if (!verifiedNonGoogle && !p.hd && !isGmailAddress(p.email))
+  // Non-Google signup providers (Microsoft, GitHub, Apple) have no Google hd;
+  // allowlist/beta admission has already checked `emailVerified` above (#5958).
+  const nonGoogleSignup =
+    p.authProvider !== undefined && p.authProvider !== "google";
+  if (!nonGoogleSignup && !p.hd && !isGmailAddress(p.email))
     throw new ApiError(
       "forbidden",
       "Sign up with a Gmail address or a Google Workspace account.",

@@ -233,9 +233,10 @@ describe("multi-provider signup (#5958)", () => {
       };
     }
 
-    // Wrong issuer (e.g. /common/ or mismatched tenant) -> refused.
+    // Wrong issuer (e.g. /common/, wrong case path /V2.0, or mismatched tenant) -> refused.
     for (const bad of [
       { iss: "https://login.microsoftonline.com/common/v2.0" },
+      { iss: `https://login.microsoftonline.com/${ORG_TID}/V2.0` },
       {
         iss: "https://login.microsoftonline.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/v2.0",
       },
@@ -266,7 +267,7 @@ describe("multi-provider signup (#5958)", () => {
     expect(replayGh.headers.get("location")).toContain("error=expired");
     expect(cookieOf(replayGh, SIGNUP_COOKIE)).toBeNull();
 
-    // Valid Entra org token succeeds and sets authProvider: "microsoft", emailVerified: true.
+    // Valid Entra org token succeeds and records authProvider: "microsoft", emailVerified: false.
     const okOrg = await runMsCallback({});
     expect(okOrg.res.status).toBe(303);
     expect(okOrg.res.headers.get("location")).toBe(`${SIGNUP}/`);
@@ -284,9 +285,54 @@ describe("multi-provider signup (#5958)", () => {
       sub: `ms:${ORG_TID}:ms-user-1`,
       email: "maya@acme.com",
       authProvider: "microsoft",
-      emailVerified: true,
+      emailVerified: false,
     });
     expect("hd" in principal ? principal.hd : undefined).toBeUndefined();
+
+    // In invite mode, a Microsoft session without independent mailbox proof is
+    // NOT admitted by exact-email allowlist (nor shown canCreate: true).
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist (entry, added_at, added_by) VALUES (?, ?, ?)",
+      )
+      .bind("maya@acme.com", NOW, "admin")
+      .run();
+    const inviteEnv = fakeEnv({
+      ...ALL_PROVIDER_CREDS,
+      SIGNUPS_ENABLED: "invite",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const msSignupStatus = await call(inviteEnv, `${SIGNUP}/api/v1/signup`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${orgSid}` },
+    });
+    expect(msSignupStatus.status).toBe(200);
+    expect(await msSignupStatus.json()).toMatchObject({
+      stage: "none",
+      gate: "waitlist",
+    });
+    const msInviteWs = await call(
+      inviteEnv,
+      `${SIGNUP}/api/v1/signup/workspaces`,
+      { headers: { cookie: `${SIGNUP_COOKIE}=${orgSid}` } },
+    );
+    expect(msInviteWs.status).toBe(200);
+    expect(await msInviteWs.json()).toMatchObject({ canCreate: false });
+    const msInviteCsrf = await csrfToken(inviteEnv.env, `signup\n${orgSid}`);
+    const msInviteCreate = await call(inviteEnv, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        cookie: `${SIGNUP_COOKIE}=${orgSid}`,
+        origin: SIGNUP,
+        "content-type": "application/json",
+        "x-csrf-token": msInviteCsrf,
+      },
+      body: JSON.stringify({
+        requestId: "su-0123456789abcdef9999",
+        slug: "acme-ms-blocked",
+        turnstile: "tok",
+      }),
+    });
+    expect(msInviteCreate.status).toBe(403);
 
     // Valid MSA consumer token with a gmail.com address succeeds at callback,
     // but MUST NOT trigger googleEvidenceStrong -> member_index lookup or sharing-home!
@@ -721,5 +767,73 @@ describe("multi-workspace chooser (#5958)", () => {
       expect(r.status, badPayload).toBe(400);
       expect(await r.json()).toEqual({ error: "bad_request" });
     }
+  });
+
+  it("computes canCreate from real admission in invite and test-users modes (including referrals)", async () => {
+    // 1. invite mode: ineligible user -> canCreate: false; valid referral -> true; allowlisted -> true.
+    const inviteEnv = fakeEnv({
+      SIGNUPS_ENABLED: "invite",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+      REFERRAL_INVITES: "1",
+    });
+    const { cookie } = await signInGoogle(inviteEnv);
+    const uninvited = (await (
+      await call(inviteEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+        headers: { cookie },
+      })
+    ).json()) as { canCreate: boolean };
+    expect(uninvited.canCreate).toBe(false);
+
+    // Valid pending referral code from another user flips canCreate to true.
+    await db
+      .prepare(
+        `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
+         VALUES ('ref-valid-1', 'g-other', 'other@beta.test', NULL, 'pending', ?, ?)`,
+      )
+      .bind(NOW, NOW)
+      .run();
+    const withRef = (await (
+      await call(inviteEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+        headers: { cookie, "x-oa-invite-code": "ref-valid-1" },
+      })
+    ).json()) as { canCreate: boolean };
+    expect(withRef.canCreate).toBe(true);
+
+    // Allowlisting the Google user flips canCreate to true even without a referral.
+    await db
+      .prepare(
+        "INSERT INTO signup_allowlist (entry, added_at, added_by) VALUES (?, ?, ?)",
+      )
+      .bind("maya@acme.com", NOW, "admin")
+      .run();
+    const allowlisted = (await (
+      await call(inviteEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+        headers: { cookie },
+      })
+    ).json()) as { canCreate: boolean };
+    expect(allowlisted.canCreate).toBe(true);
+
+    // 2. test-users mode: ordinary user -> canCreate: false; staging rl-test-* user -> true.
+    const testUsersEnv = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "test-users",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const nonTest = (await (
+      await call(testUsersEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+        headers: { cookie },
+      })
+    ).json()) as { canCreate: boolean };
+    expect(nonTest.canCreate).toBe(false);
+
+    const { cookie: testCookie } = await signInGoogle(testUsersEnv, {
+      sub: "rl-test-user-1",
+    });
+    const matchingTest = (await (
+      await call(testUsersEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+        headers: { cookie: testCookie },
+      })
+    ).json()) as { canCreate: boolean };
+    expect(matchingTest.canCreate).toBe(true);
   });
 });

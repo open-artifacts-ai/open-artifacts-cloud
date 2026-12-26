@@ -2,7 +2,9 @@ import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
 import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
 import { liveClaim } from "../routes/create.js";
+import { checkInviteClaimable } from "../routes/referrals.js";
 import { stores } from "../routes/sharing-home.js";
+import { admission } from "./gate.js";
 
 // Multi-workspace chooser lookup for signup.<app> (open-artifacts#5958,
 // DoR dq3Yp4PywsnN2wrB v8 `choose`). Only authenticated signup users reach
@@ -133,12 +135,31 @@ export async function listSignupWorkspaces(
 export async function signupWorkspacesResponse(
   env: Env,
   p: Principal,
+  inviteCode?: string | null,
 ): Promise<Response> {
-  const [workspaces, hasClaim] = await Promise.all([
+  const [workspaces, hasClaim, adm] = await Promise.all([
     listSignupWorkspaces(env, p),
     p.sub ? liveClaim(env, p.sub) : Promise.resolve(false),
+    admission(env, p),
   ]);
-  const canCreate = env.SIGNUPS_ENABLED !== "false" && !hasClaim;
+  let admitted = adm === "admitted";
+  const code = (inviteCode ?? "").trim();
+  if (
+    !admitted &&
+    adm === "not_invited" &&
+    env.REFERRAL_INVITES === "1" &&
+    code &&
+    p.sub &&
+    p.email
+  ) {
+    const check = await checkInviteClaimable(env.PLATFORM_DB, {
+      code,
+      inviteeSub: p.sub,
+      inviteeEmail: p.email,
+    });
+    admitted = check.ok;
+  }
+  const canCreate = admitted && !hasClaim;
   return Response.json(
     { workspaces, canCreate },
     { headers: { "cache-control": "no-store" } },
