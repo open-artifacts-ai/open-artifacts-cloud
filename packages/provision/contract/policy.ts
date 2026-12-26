@@ -334,6 +334,13 @@ const REVIEWED_ROUTE_REQUIRED_DISABLED_FLAGS: ReadonlyMap<
   ["GET /auth/invite", ["auth.v10_screens"]],
   ["GET /auth/refused", ["auth.v10_screens"]],
 ]);
+// Auth paths reserved to their exact reviewed methods in REVIEWED_ROUTE_ADDITIONS:
+// any unreviewed method on these paths (even with an authenticated rule that would
+// otherwise pass compatibleRule) requires cloud review.
+const RESERVED_REVIEWED_ROUTE_PATHS: ReadonlySet<string> = new Set([
+  "/auth/invite",
+  "/auth/refused",
+]);
 
 // Only cloud can waive the conservative per-install ledger. A stable ID
 // alone is insufficient: moving an exemption to a new route, binding,
@@ -697,6 +704,13 @@ function compatibleAddition(
             (flag) => next.runtimeFlags?.[flag]?.defaultEnabled === false,
           )
         );
+      }
+      const space = key.indexOf(" ");
+      if (
+        space !== -1 &&
+        RESERVED_REVIEWED_ROUTE_PATHS.has(key.slice(space + 1))
+      ) {
+        return false;
       }
       return compatibleRule(table, key, base, next);
     }

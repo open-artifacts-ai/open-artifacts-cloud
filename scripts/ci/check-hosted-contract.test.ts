@@ -522,6 +522,43 @@ describe("v10 auth screens route review (#1144)", () => {
       expect(accepts(route), route).toBe(false);
     }
   });
+
+  it("rejects unreviewed methods on /auth/invite and /auth/refused even with an authenticated user rule", () => {
+    const userRule: Rule = { auth: "user" };
+    const gatedUserRule: Rule = {
+      auth: "user",
+      runtimeFlags: ["auth.v10_screens"],
+    };
+    const baseWithUserPrecedent = contract({
+      runtimeFlags: flags,
+      routes: { "GET /api/v1/prior": userRule },
+    });
+    // Control: a non-reserved path passes via the compatibleRule user precedent.
+    expect(
+      report(
+        baseWithUserPrecedent,
+        contract({
+          ...baseWithUserPrecedent,
+          routes: {
+            ...baseWithUserPrecedent.routes,
+            "POST /api/v1/other": userRule,
+          },
+        }),
+      ).ok,
+    ).toBe(true);
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "HEAD", "ALL"]) {
+      for (const path of ["/auth/invite", "/auth/refused"]) {
+        const route = `${method} ${path}`;
+        for (const rule of [userRule, gatedUserRule]) {
+          const next = contract({
+            ...baseWithUserPrecedent,
+            routes: { ...baseWithUserPrecedent.routes, [route]: rule },
+          });
+          expect(report(baseWithUserPrecedent, next).ok, route).toBe(false);
+        }
+      }
+    }
+  });
 });
 
 describe("v0.677.0 flag retirements and removals (#1137)", () => {
