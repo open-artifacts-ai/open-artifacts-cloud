@@ -255,8 +255,15 @@ it("signs in 2 real members through separate browser contexts and writes two dis
               return { status: () => 200, ok: () => true };
             },
           ),
-          getByRole: () => ({
-            click: vi.fn(async () => {}),
+          getByRole: (role: string, { name }: { name: RegExp }) => ({
+            click: vi.fn(async () => {
+              if (!typedCode) return;
+              expect(role).toBe("button");
+              // The helper runs against both pinned and current releases.
+              expect(idx === 1 ? "Verify" : "Log in").toMatch(name);
+              expect("Log in with Google").not.toMatch(name);
+              expect("Log in with GitHub").not.toMatch(name);
+            }),
           }),
         })),
       };

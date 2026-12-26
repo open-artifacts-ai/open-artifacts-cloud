@@ -382,7 +382,7 @@ async function signInWithEmailCode(
         r.url() === `${origin}/auth/code/verify` &&
         r.request().method() === "POST",
     ),
-    page.getByRole("button", { name: "Verify", exact: true }).click(),
+    page.getByRole("button", { name: /^(Verify|Log in)$/ }).click(),
   ]);
   if (!verified.ok())
     throw new Error(`fixture verification: HTTP ${verified.status()}`);
