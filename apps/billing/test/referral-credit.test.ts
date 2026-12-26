@@ -2,6 +2,11 @@ import { applyD1Migrations, createExecutionContext } from "cloudflare:test";
 import { env as testEnv } from "cloudflare:workers";
 import type { D1Migration } from "@cloudflare/vitest-plugin";
 import {
+  creditReferralBalance,
+  SOLO_MONTHLY_CENTS,
+  TEAM_MONTHLY_CENTS,
+} from "@oa/billing-core";
+import {
   afterEach,
   beforeAll,
   beforeEach,
@@ -97,5 +102,29 @@ describe("creditReferral", () => {
       Response.json({ error: {} }, { status: 500 }),
     );
     expect(await credit()).toEqual({ ok: false, error: "unavailable" });
+  });
+
+  it("takes the catalog's month prices, which provisioning mirrors", async () => {
+    // apps/provisioning/src/routes/referrals.ts hardcodes these two.
+    expect([SOLO_MONTHLY_CENTS, TEAM_MONTHLY_CENTS]).toEqual([500, 1000]);
+    await seed("team", "active", "sub_x");
+    stripe();
+    expect(await credit(TEAM_MONTHLY_CENTS)).toMatchObject({ ok: true });
+  });
+
+  it("creditReferralBalance never debits", async () => {
+    const f = stripe();
+    for (const [amountCents, ledgerKey] of [
+      [-500, "earned-1"],
+      [0, "earned-1"],
+      [1.5, "earned-1"],
+      [500, ""],
+    ] as const)
+      await expect(
+        creditReferralBalance({ customerId: "cus_x", amountCents, ledgerKey }, {
+          secretKey: env.STRIPE_SECRET_KEY as string,
+        } as never),
+      ).rejects.toThrow(/amountCents|ledgerKey/);
+    expect(f).not.toHaveBeenCalled();
   });
 });

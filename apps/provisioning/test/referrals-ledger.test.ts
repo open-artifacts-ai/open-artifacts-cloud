@@ -202,3 +202,123 @@ describe("Stripe credit", () => {
     expect(b.creditReferral).not.toHaveBeenCalled();
   });
 });
+
+describe("live tier", () => {
+  const seed = async (env: Env) => {
+    await claim(env);
+    await install("iown00000002", ADMIN_P.sub as string, null);
+    await install("iown00000001", ADMIN_P.sub as string, null);
+  };
+  /** Billing says `team` for the listed installs, solo for the rest. */
+  const tiers = (team: string[], answer: unknown) => {
+    const b = billing(answer);
+    const tiersOf = async (ids: string[]) => ({
+      ok: true,
+      tiers: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          { tier: team.includes(id) ? "team" : "solo", status: "active" },
+        ]),
+      ),
+    });
+    return {
+      ...b,
+      rpc: {
+        creditReferral: b.creditReferral,
+        tiersOf,
+      } as unknown as NonNullable<Env["BILLING"]>,
+    };
+  };
+  const qualify = (env: Env) =>
+    qualifyReferral(env, "sub-new", "published_artifact", NOW, by);
+  const ok = { ok: true, transactionId: "cbtxn_1" };
+  const banked = { ok: false, error: "not_subscribed" };
+
+  it("credits an upgraded Team owner 1000 cents", async () => {
+    await seed(on());
+    const b = tiers(["iown00000002"], banked);
+    await qualify(on({ BILLING: b.rpc }));
+    expect(await rows("referral_credits")).toMatchObject([
+      { amount_cents: 1000, status: "banked" },
+    ]);
+  });
+
+  it("applies a month banked on Solo at the Team price after an upgrade", async () => {
+    await seed(on());
+    await qualify(on());
+    const b = tiers(["iown00000002"], ok);
+    await flushReferralCredits(
+      on({ BILLING: b.rpc }),
+      NOW,
+      ADMIN_P.sub as string,
+    );
+    expect(b.creditReferral).toHaveBeenCalledWith(
+      "iown00000002",
+      1000,
+      expect.stringMatching(/^earned-/),
+    );
+    expect(await rows("referral_credits")).toMatchObject([
+      { amount_cents: 1000, status: "applied" },
+    ]);
+  });
+
+  it("tries installs in a fixed order", async () => {
+    await seed(on());
+    await qualify(on());
+    const b = billing(banked);
+    await flushReferralCredits(
+      on({ BILLING: b.rpc }),
+      NOW,
+      ADMIN_P.sub as string,
+    );
+    const called = b.creditReferral.mock.calls.map((c) => (c as unknown[])[0]);
+    expect(called).toEqual(["iown00000001", "iown00000002"]);
+  });
+});
+
+describe("fail closed", () => {
+  it("qualifyReferral writes nothing when off", async () => {
+    await claim(on());
+    const r = await qualifyReferral(
+      fakeEnv().env,
+      "sub-new",
+      "published_artifact",
+      NOW,
+      by,
+    );
+    expect(r).toEqual({ result: "not_referred" });
+    expect(await rows("referral_claims")).toMatchObject([{ status: "joined" }]);
+    expect(await rows("referral_credits")).toHaveLength(0);
+  });
+});
+
+describe("self-referral by email", () => {
+  it("refuses the inviter's own address under another sub", async () => {
+    const env = on();
+    const { code } = await create(env);
+    expect(
+      await claimInvite(
+        db,
+        {
+          code,
+          inviteeSub: "sub-second",
+          inviteeEmail: ` ${(ADMIN_P.email as string).toUpperCase()} `,
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: "self_referral" });
+  });
+});
+
+describe("ledger dates", () => {
+  it("lists applied_at", async () => {
+    const env = on();
+    await claim(env);
+    await qualifyReferral(env, "sub-new", "published_artifact", NOW, by);
+    const r = await call(env, ADMIN_P, "GET", "/");
+    expect((r.body as { credits: object[] }).credits[0]).toHaveProperty(
+      "applied_at",
+      null,
+    );
+  });
+});

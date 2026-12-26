@@ -1117,6 +1117,10 @@ export async function creditReferralBalance(
   cfg: StripeConfig,
 ): Promise<{ id: string }> {
   const id = check(CUSTOMER, "customerId", input.customerId);
+  // A negative or zero amount here would debit the customer.
+  if (!Number.isSafeInteger(input.amountCents) || input.amountCents <= 0)
+    throw new StripeConfigError("amountCents");
+  if (!input.ledgerKey) throw new StripeConfigError("ledgerKey");
   const { status, out } = await post(
     cfg,
     `/v1/customers/${id}/balance_transactions`,

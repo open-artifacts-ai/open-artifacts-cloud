@@ -2027,7 +2027,10 @@ export type CreditReferralResult =
   | { ok: false; error: "bad_request" | "not_subscribed" | "unavailable" };
 
 /** One Solo month or one Team creator's month (#862); nothing else. */
-const REFERRAL_CENTS: readonly number[] = [500, 1000];
+const REFERRAL_CENTS: readonly number[] = [
+  SOLO_MONTHLY_CENTS,
+  TEAM_MONTHLY_CENTS,
+];
 const REFERRAL_KEY = /^(earned|welcome)-\d{1,15}$/;
 
 async function operatorCreditReferral(

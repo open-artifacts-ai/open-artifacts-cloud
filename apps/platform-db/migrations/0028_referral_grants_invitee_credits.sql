@@ -22,4 +22,7 @@ CREATE TABLE IF NOT EXISTS referral_invitee_credits (
   applied_at INTEGER
 );
 
+CREATE INDEX IF NOT EXISTS idx_referral_invitee_credits_status
+  ON referral_invitee_credits (status, owner_sub);
+
 ALTER TABLE referral_credits ADD COLUMN applied_at INTEGER;

@@ -1,5 +1,6 @@
 import { API_ERROR_STATUS } from "@oa/provisioning-contract/error-codes";
 import { type AuditEntry, audit } from "../audit.js";
+import { billingTiersOf } from "../billing-tiers.js";
 import type { BillingReferralRpc, Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import type { Principal } from "../principal.js";
@@ -141,7 +142,7 @@ export async function listReferrals(env: Env, ownerSub: string) {
     .all();
 
   const credits = await env.PLATFORM_DB.prepare(
-    `SELECT rc.amount_cents, rc.status, rc.created_at, rc.claim_id
+    `SELECT rc.amount_cents, rc.status, rc.created_at, rc.claim_id, rc.applied_at
      FROM referral_credits rc
      WHERE rc.owner_sub = ?1
      ORDER BY rc.created_at DESC`,
@@ -359,6 +360,8 @@ export async function checkInviteClaimable(
 
   const normalizedEmail = normEmail(input.inviteeEmail);
   const ownerNormalized = normEmail(invite.inviter_email);
+  if (ownerNormalized && normalizedEmail === ownerNormalized)
+    return { ok: false, error: "self_referral" };
   const inviteeDomain = normalizedEmail.split("@")[1];
   const ownerDomain = ownerNormalized.split("@")[1];
   if (inviteeDomain && ownerDomain && inviteeDomain === ownerDomain) {
@@ -610,6 +613,7 @@ export async function qualifyReferral(
   now: number,
   by: { actor: AuditEntry["actor"]; installId?: string },
 ): Promise<{ result: QualifyResult }> {
+  if (env.REFERRAL_INVITES !== "1") return { result: "not_referred" };
   const db = env.PLATFORM_DB;
   const q = await qualifyClaim(db, inviteeSub, event, now);
   if (!q.ok && q.error === "no_claim") return { result: "not_referred" };
@@ -641,16 +645,8 @@ export async function qualifyReferral(
       detail: { claimId: claim.id, event },
     });
 
-  const team = await db
-    .prepare(
-      `SELECT 1 AS x FROM install_lifecycle l
-LEFT JOIN signups s ON s.install_id = l.install_id
-WHERE COALESCE(l.owner_sub, s.owner_sub) = ?1 AND l.tier IN ('team', 'business')
-  AND l.deleted_at IS NULL LIMIT 1`,
-    )
-    .bind(claim.inviter_sub)
-    .first();
-  const tier = team ? "team" : "solo";
+  const installs = await ownerInstalls(env, claim.inviter_sub);
+  const tier = installs.some((i) => i.team) ? "team" : "solo";
   const credit = await issueCredit(db, claim.inviter_sub, claim.id, tier, now);
   if (!credit.ok) return { result };
   await audit(env, {
@@ -692,6 +688,40 @@ WHERE COALESCE(l.owner_sub, s.owner_sub) = ?1 AND l.tier IN ('team', 'business')
   return { result };
 }
 
+/**
+ * The owner's live installs in a fixed order (Team or Business first, then the
+ * oldest), so concurrent flushes try the same customer for the same key.
+ * `team` is billing's live tier, else the provisioned one: a self-serve
+ * install stays "trial" in install_lifecycle after it upgrades. `known` is
+ * false when billing gave no answer for that install.
+ */
+async function ownerInstalls(env: Env, ownerSub: string) {
+  const { results } = await env.PLATFORM_DB.prepare(
+    `SELECT l.install_id, l.tier FROM install_lifecycle l
+     LEFT JOIN signups s ON s.install_id = l.install_id
+     WHERE COALESCE(l.owner_sub, s.owner_sub) = ?1 AND l.deleted_at IS NULL
+     ORDER BY l.created_at ASC, l.install_id ASC`,
+  )
+    .bind(ownerSub)
+    .all<{ install_id: string; tier: string | null }>();
+  const live = await billingTiersOf(
+    env,
+    results.map((r) => r.install_id),
+    new Map(results.map((r) => [r.install_id, r.tier])),
+  );
+  return results
+    .map((r) => {
+      const view = live.get(r.install_id);
+      const tier = view?.billingTier ?? r.tier;
+      return {
+        id: r.install_id,
+        team: tier === "team" || tier === "business",
+        known: view !== undefined,
+      };
+    })
+    .sort((a, b) => Number(b.team) - Number(a.team));
+}
+
 const LEDGERS = [
   { table: "referral_credits", id: "id", key: "earned" },
   { table: "referral_invitee_credits", id: "claim_id", key: "welcome" },
@@ -723,20 +753,18 @@ export async function flushReferralCredits(
       .bind(ownerSub, FLUSH_BATCH)
       .all<{ id: number; owner_sub: string; amount_cents: number }>();
     for (const row of banked.results) {
-      const installs = await db
-        .prepare(
-          `SELECT l.install_id FROM install_lifecycle l
-           LEFT JOIN signups s ON s.install_id = l.install_id
-           WHERE COALESCE(l.owner_sub, s.owner_sub) = ?1 AND l.deleted_at IS NULL`,
-        )
-        .bind(row.owner_sub)
-        .all<{ install_id: string }>();
-      for (const { install_id } of installs.results) {
+      for (const install of await ownerInstalls(env, row.owner_sub)) {
+        // A month is worth the plan it is applied to.
+        const cents = install.team
+          ? TEAM_CREDIT_CENTS
+          : install.known
+            ? SOLO_MONTH_CENTS
+            : row.amount_cents;
         let answer: Awaited<ReturnType<BillingReferralRpc["creditReferral"]>>;
         try {
           answer = await billing.creditReferral(
-            install_id,
-            row.amount_cents,
+            install.id,
+            cents,
             `${ledger.key}-${row.id}`,
           );
         } catch {
@@ -746,16 +774,16 @@ export async function flushReferralCredits(
         if (!answer.ok) continue;
         const res = await db
           .prepare(
-            `UPDATE ${ledger.table} SET status = 'applied', stripe_credit_id = ?2, applied_at = ?3
+            `UPDATE ${ledger.table} SET status = 'applied', stripe_credit_id = ?2, applied_at = ?3, amount_cents = ?4
              WHERE ${ledger.id} = ?1 AND status = 'banked'`,
           )
-          .bind(row.id, answer.transactionId, now)
+          .bind(row.id, answer.transactionId, now, cents)
           .run();
         if (res.meta?.changes) {
           applied++;
           await audit(env, {
             actor: "system:referral-gate",
-            installId: install_id,
+            installId: install.id,
             action: REFERRAL_ACTIONS.applied,
             outcome: "ok",
             detail: { ledger: ledger.key, id: row.id },
