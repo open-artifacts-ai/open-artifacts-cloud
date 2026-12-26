@@ -39,7 +39,7 @@ const STYLE =
   ".big{width:64px;height:64px;margin-bottom:30px}.big .fr{fill:var(--mk-ink)}.big .ac{fill:var(--mk-acc)}.big .st{fill:none;stroke:var(--mk-acc);stroke-width:2}" +
   "h1{font-size:38px;line-height:1.04;font-weight:500;letter-spacing:-.042em;text-wrap:balance}" +
   "p{margin-top:14px;line-height:1.45;letter-spacing:-.008em;color:var(--t2);text-wrap:pretty}" +
-  "@media (max-width:720px){.q{padding:20px;border-radius:18px}.wm{height:25px}main{padding-top:120px}h1{font-size:33px}}";
+  "@media (max-width:900px){.q{padding:20px;border-radius:18px}.wm{height:25px}main{padding-top:120px}h1{font-size:33px}}";
 
 const page = (c: UnavailableCopy, mode: "paused" | "closed") =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +

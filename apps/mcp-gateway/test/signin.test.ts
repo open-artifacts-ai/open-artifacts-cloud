@@ -11,10 +11,15 @@ import {
   publicFromPkcs8,
   verifyBrokerTicket,
 } from "@oa/auth-core";
+import { SCENE_SCRIPT } from "@oa/provision/auth-ui";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { CSRF_COOKIE } from "../src/authorize.js";
 import { FLOW_COOKIE, SIGNIN_COOKIE } from "../src/authz-common.js";
-import { PICKER_SCRIPT, pickerScriptHash } from "../src/consent.js";
+import {
+  PICKER_SCRIPT,
+  pickerScriptHash,
+  sceneScriptHash,
+} from "../src/consent.js";
 import { base64url } from "../src/crypto.js";
 import type { Env, MemberHit } from "../src/env.js";
 import { memberHash1 } from "../src/member-hash.js";
@@ -357,6 +362,14 @@ describe("GET /oauth/authorize with hosted sign-in on", () => {
     expect(o.html).toContain('name="workspace_url"');
     expect(inputs(o.html).client_id).toBe(o.clientId);
     expect(o.b.jar.has(CSRF_COOKIE)).toBe(true);
+  });
+
+  it("allows its own fonts and, by hash, only the picture script", async () => {
+    const o = await open(w);
+    const csp = o.res.headers.get("content-security-policy");
+    expect(csp).toContain("font-src 'self'");
+    expect(csp).toContain(`script-src ${await sceneScriptHash()}`);
+    expect(o.html).toContain(`<script>${SCENE_SCRIPT}</script>`);
   });
 
   it("offers only the methods that are configured", async () => {

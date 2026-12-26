@@ -8,16 +8,18 @@ export const APP_CSS = `${FONT_CSS}
 ${BASE_CSS}${SPLIT_CSS}
 .entry .lead+.nt{margin-top:22px}
 .stack.invite{margin-top:22px}
-.field.flush{margin-top:0}
+.panel>.b.cta{margin-top:28px}
+.field.flush{margin-top:-6px}
 .stack.close{margin-top:8px}
 .hp.help{min-height:21px}
 .hp.help.tight{min-height:0}
 .hp.help.tight:empty{margin:0}
 .help.count{justify-content:flex-end}
+.hp.help.count:empty{min-height:0;margin:0}
 .help.count.near{color:var(--warn)}
 .ts{margin-top:12px}
 .ts:empty{margin:0}
-.lk.back{margin-top:12px}
+.lk.back{margin-top:12px;font-size:14px}
 .lk.aside{display:block;margin-top:16px}
 .nw{white-space:nowrap}
 .lab{margin-top:22px;font-size:14px;color:var(--t2)}

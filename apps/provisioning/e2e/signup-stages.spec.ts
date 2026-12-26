@@ -65,7 +65,7 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
         status: s.status,
         contentType: s.headers.get("content-type") ?? "text/plain",
         headers: { "content-security-policy": SIGNUP_CSP },
-        body: await s.text(),
+        body: Buffer.from(await s.arrayBuffer()),
       });
     if (url.pathname === "/api/v1/config")
       return json({
@@ -402,6 +402,11 @@ test("footer links: Docs, Privacy and Terms; no support@ anywhere", async ({
     "href",
     "https://open-artifacts.com/privacy/",
   );
+  // A half-filled form survives reading them.
+  for (const link of await links.all()) {
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  }
   await expect(
     page.getByRole("link", { name: "Email support" }),
   ).toHaveAttribute("href", "mailto:hello@open-artifacts.com");
@@ -497,7 +502,7 @@ test("beta: waitlisted goes straight to on the list", async ({ page }) => {
   await expect(page.locator("h1")).toHaveText("You're on the list");
   await expect(page.locator("textarea")).toHaveCount(0);
   await expect(
-    page.getByRole("link", { name: "Run it yourself, free." }),
+    page.getByRole("link", { name: "Run it yourself, free" }),
   ).toHaveAttribute(
     "href",
     "https://docs.open-artifacts.com/technical-details/self-hosting-set-up",
@@ -894,6 +899,52 @@ test("phone: the sky is a 148px band above the form, without people or labels", 
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
 });
+
+test("tablet 768px: the phone layout, form centred at 480px, nothing clipped", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 768, height: 900 });
+  await mount(page, { me: true, free: ["acme"] });
+  expect((await page.locator(".sky").boundingBox())?.height).toBe(148);
+  const body = await page.locator(".entry .body").boundingBox();
+  expect(body?.width).toBe(480);
+  // centred in the 8px-guttered tile
+  expect(Math.abs((body?.x ?? 0) - (768 - 480) / 2)).toBeLessThanOrEqual(1);
+  expect(
+    await page
+      .locator("#slug")
+      .evaluate((e: HTMLInputElement) => e.scrollWidth <= e.clientWidth),
+  ).toBe(true);
+});
+
+test("waitlist: an empty counter takes no height", async ({ page }) => {
+  await mount(page, { me: true, gate: "waitlist" });
+  const field = await page.locator(".field .in").boundingBox();
+  const button = await page
+    .getByRole("button", { name: "Join the waitlist" })
+    .boundingBox();
+  expect((button?.y ?? 0) - (field?.y ?? 0) - (field?.height ?? 0)).toBe(28);
+});
+
+for (const width of [320, 375]) {
+  test(`phone ${width}px: the pitch never runs into the picture`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 700 });
+    await mount(page, { me: false });
+    const scene = page.locator(".scene");
+    if (width < 360) {
+      await expect(scene).toBeHidden();
+      await expect(page.locator(".hold0")).toBeHidden();
+    } else {
+      const tag = await page.locator(".tag").boundingBox();
+      const art = await page.locator(".scene > svg").boundingBox();
+      expect((tag?.x ?? 0) + (tag?.width ?? 0)).toBeLessThanOrEqual(
+        art?.x ?? 0,
+      );
+    }
+  });
+}
 
 const SHOTS = process.env.SHOTS_DIR;
 const STATES: Record<string, Sc & { act?: (p: Page) => Promise<void> }> = {

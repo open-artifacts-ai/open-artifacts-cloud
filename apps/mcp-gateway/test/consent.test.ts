@@ -1004,3 +1004,20 @@ describe("GET /oauth/callback", () => {
     expect(res.status).toBe(405);
   });
 });
+
+describe("same-origin fonts", () => {
+  it.each(["geist-400", "geist-500", "geist-mono-400"])(
+    "serves %s.woff2 to GET, and refuses POST",
+    async (name) => {
+      const url = `${ORIGIN}/${name}.woff2`;
+      const res = await call(env, new Request(url));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("font/woff2");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(new TextDecoder().decode(bytes.slice(0, 4))).toBe("wOF2");
+      const post = await call(env, new Request(url, { method: "POST" }));
+      expect(post.status).toBe(405);
+    },
+  );
+});

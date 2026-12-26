@@ -115,12 +115,12 @@ button.w:hover{box-shadow:inset 0 0 0 1px var(--accent)}
 
 @media (prefers-reduced-motion:reduce){.spin,.sk{animation-duration:0s;animation:none}.b{transition:none}}
 
-@container screen (max-width:720px){
+@container screen (max-width:900px){
  .tiles{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr;--r:18px}
  .quiet{grid-template-rows:1fr}
  .entry{padding:0 20px 20px}
  .entry>.wm{display:none}
- .entry .body,.entry.tall .body{padding-top:32px;max-width:none}
+ .entry .body,.entry.tall .body{padding-top:32px;max-width:480px;margin:0 auto}
  .screen h1{font-size:33px}
  .quiet .q{padding:20px 20px 20px}
  .quiet .wm{height:25px}
@@ -150,7 +150,7 @@ export const SPLIT_CSS = String.raw`/* The sky tile, straight from the landing h
 .sky .wm{display:none;--mk-ink:#fff;--mk-acc:#a9bcff}
 .tag{position:absolute;z-index:3;left:44px;bottom:38px;max-width:15.5em;font-size:29px;line-height:1.12;font-weight:500;letter-spacing:-.036em;text-wrap:balance}
 .scene{position:absolute;z-index:2;left:0;right:0;top:0;height:640px}
-.scene>svg{display:block;position:absolute;left:50%;top:0;margin-left:-376px;width:752px;height:640px;overflow:visible}
+.scene>svg{display:block;position:absolute;left:50%;top:0;width:min(752px,100%);height:auto;transform:translateX(-50%);overflow:visible}
 .scene text{font-family:var(--sans);font-weight:500;font-size:15.5px;fill:#fff;letter-spacing:-.01em}
 .scene text.ini{font-weight:600;fill:#14205c}
 .dot,.rg{opacity:0}
@@ -190,11 +190,11 @@ export const SPLIT_CSS = String.raw`/* The sky tile, straight from the landing h
 @keyframes l-pill{0%,20%,100%{fill:#14205c}3%,14%{fill:#fff}}
 @keyframes l-word{0%,20%,100%{fill:#fff}3%,14%{fill:#14205c}}
 
-@container screen (max-width:720px){
+@container screen (max-width:900px){
  .sky{order:-1;height:148px;background:radial-gradient(ellipse 60% 130% at 108% 128%,#ff7340,#ffaca4 46%,transparent 78%),linear-gradient(145deg,#10278f,#2350d0 58%,#4068f0)}
  .sky::before,.sky::after,.bend,.scene .lbl,.scene .pop,.hold0 span,.hold0.txt span{display:none}
  .scene{left:auto;right:0;width:150px;height:148px}
- .scene>svg{left:-6px;top:3px;margin:0;width:167px;height:142px}
+ .scene>svg{left:-6px;top:3px;margin:0;width:167px;height:142px;transform:none}
  .scene .dot circle:first-child{r:40px}.scene .dot circle:last-child{r:20px}
  .hold0,.hold0.txt{right:0;bottom:0;width:44px;padding:0;background:none}.hold0:hover{background:none}
  .hold0 svg{width:24px;height:24px;padding:6px;border-radius:50%;background:#14205c}
@@ -202,6 +202,8 @@ export const SPLIT_CSS = String.raw`/* The sky tile, straight from the landing h
  .tag{left:20px;bottom:17px;font-size:18px;line-height:1.18;letter-spacing:-.024em;max-width:15em}
  .sky .wm{display:block}
 }
+@media (max-width:389px){.tag{font-size:15px;max-width:176px}}
+@media (max-width:359px){.scene,.hold0,.hold0.txt{display:none}.tag{font-size:18px;max-width:15em}}
 `;
 
 export const F1 = String.raw`M22 2H5a3 3 0 0 0-3 3v17l4 4V6h20zM10 30h17a3 3 0 0 0 3-3V10l-4-4v20H6z`;
@@ -227,7 +229,7 @@ export const INFO_ICON = line(
 export const CHECK_ICON = line('<path d="m5 12.5 4.5 4.5L19 7.5"/>');
 
 export const FOOT =
-  '<nav class="foot" aria-label="Open Artifacts"><a href="https://docs.open-artifacts.com" rel="noopener">Docs</a><a href="https://open-artifacts.com/privacy/" rel="noopener">Privacy</a><a href="https://open-artifacts.com/terms/" rel="noopener">Terms</a></nav>';
+  '<nav class="foot" aria-label="Open Artifacts"><a href="https://docs.open-artifacts.com" target="_blank" rel="noopener noreferrer">Docs</a><a href="https://open-artifacts.com/privacy/" target="_blank" rel="noopener noreferrer">Privacy</a><a href="https://open-artifacts.com/terms/" target="_blank" rel="noopener noreferrer">Terms</a></nav>';
 
 /** The one line the sky tile says, on every split screen. */
 export const PITCH =

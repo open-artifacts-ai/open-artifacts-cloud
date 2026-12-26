@@ -17,7 +17,6 @@ import {
   CHECK_ICON,
   CLAUDE_ICON,
   GOOGLE_ICON,
-  INFO_ICON,
   MARK_FRAME,
   quietScreen,
   SCENE_SCRIPT,
@@ -91,7 +90,8 @@ const GATEWAY_CSS = `
 .consent-card[data-busy="approve"] [data-idle-lbl]{display:none}
 .consent-card[data-busy="approve"] .busy-lbl{display:inline}
 #restart-form{display:none}
-@media (max-width:720px){.ws-row{padding-right:14px;gap:12px}.ws-row:has(.def-btn){grid-template-columns:auto 1fr}.def-btn{grid-column:2;min-height:32px}.quiet .gw{display:none}}
+@media (max-width:900px){.ws-row{padding-right:14px;gap:12px}.ws-row:has(.def-btn){grid-template-columns:auto 1fr}.def-btn{grid-column:2;min-height:32px}}
+@media (max-width:720px){.quiet .gw{display:none}}
 `;
 
 const check = CHECK_ICON;
@@ -474,7 +474,7 @@ export function renderSignin(v: SigninView): string {
     `<h1 class="card-h1">Sign in to connect ${esc(label)}</h1>` +
     redirectLine(v.client) +
     '<p class="lead">Sign in with the email you use for Open Artifacts. We will find your workspaces.</p>' +
-    (google ? `<div class="stack">${google}</div>` : "") +
+    google +
     (v.google && v.email ? '<p class="or">or</p>' : "") +
     email +
     postForm(
