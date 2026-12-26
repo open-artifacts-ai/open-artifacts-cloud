@@ -14,8 +14,12 @@ import {
 } from "./auth/oauth/index.js";
 import { STAGING_API_HOST } from "./auth/oidc.js";
 import { browserRoute, type SigninDeps } from "./auth/signin.js";
+import { isExtraProviderEnabled } from "./auth/signup-providers.js";
 import { signupPrincipal } from "./auth/signup-session.js";
-import { signupAuthRoute } from "./auth/signup-signin.js";
+import {
+  type SignupSigninDeps,
+  signupAuthRoute,
+} from "./auth/signup-signin.js";
 import { LazyBody, readJsonBody } from "./body.js";
 import type { Env } from "./env.js";
 import {
@@ -74,6 +78,7 @@ import {
 } from "./signup/invite-landing.js";
 import { sharingAsset } from "./signup/sharing.js";
 import { joinWaitlist } from "./signup/waitlist.js";
+import { signupWorkspacesResponse } from "./signup/workspaces.js";
 
 // The HTTP adapter (design v7 4.2 check order): host policy -> pre-authn IP
 // limit -> Origin (browser writes) -> authn -> CSRF -> invokeRoute.
@@ -102,7 +107,7 @@ export async function handle(
   req: Request,
   env: Env,
   ctx: ExecutionContext,
-  signin: Partial<SigninDeps> = {},
+  signin: Partial<SigninDeps & SignupSigninDeps> = {},
 ): Promise<Response> {
   const url = new URL(req.url);
   const host = hostKind(url.hostname, env);
@@ -129,7 +134,7 @@ async function route(
   ctx: ExecutionContext,
   host: HostKind,
   url: URL,
-  signin: Partial<SigninDeps>,
+  signin: Partial<SigninDeps & SignupSigninDeps>,
 ): Promise<Response> {
   // Host policy first: browser hosts refuse Authorization; api.<app> ignores
   // Cookie (4.5).
@@ -202,6 +207,19 @@ async function route(
   if (host === "signup" && path === "/sharing/home")
     return guard(() => sharingHome(req, env, Date.now()));
 
+  // Apple form_post OAuth callback arrives cross-site from appleid.apple.com;
+  // it is protected by the signed SameSite flow cookie + state check and fails
+  // closed (404) unless Apple signup is explicitly enabled and configured.
+  if (
+    host === "signup" &&
+    req.method === "POST" &&
+    path === "/auth/callback/apple"
+  ) {
+    if (!isExtraProviderEnabled(env, "apple")) return notFound();
+    const auth = signupAuthRoute(req, env, path, signin);
+    return auth ? guard(() => auth) : notFound();
+  }
+
   // Browser writes: Origin before authn (4.2).
   if (host === "admin" || host === "signup") {
     const o = checkOrigin(req, env, host);
@@ -244,6 +262,14 @@ async function route(
       const r = await limitRoute(env, "read", p, "signup");
       if (r) return refuse(env, "auth", r.code, req);
       return guard(() => signupStatus(env, p));
+    }
+    if (req.method === "GET" && path === "/api/v1/signup/workspaces") {
+      if (env.SIGNUP_WORKSPACE_CHOOSER !== "1") return notFound();
+      const p = await signupPrincipal(req, env, Date.now());
+      if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+      const r = await limitRoute(env, "read", p, "signup_workspaces");
+      if (r) return refuse(env, "auth", r.code, req);
+      return guard(() => signupWorkspacesResponse(env, p));
     }
     if (path === "/api/v1/contact") {
       if (req.method !== "POST") return methodNotAllowed("POST");

@@ -6,10 +6,13 @@
 export const CLIENT_JS = String.raw`(function () {
   "use strict";
   var root = document.getElementById("app");
+  var splitShell = document.getElementById("split-shell");
+  var quietShell = null;
+  var quietRoot = null;
   var S = {
-    cfg: null, me: null, signup: null, view: "loading",
+    cfg: null, me: null, signup: null, workspaces: [], view: "loading",
     slug: "", avail: null, availSlug: "", seq: 0,
-    gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "address", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
+    gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "auto", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
   };
   // How long the ready view waits before it shows "Open your instance" as a
   // fallback, when the automatic hand-off has not left the page.
@@ -63,9 +66,25 @@ export const CLIENT_JS = String.raw`(function () {
 
   // The split shell (both tiles, the wordmark, the picture and the footer) is
   // in the document; only the form in the entry tile changes between steps, so
-  // the picture never restarts.
+  // the picture never restarts. The quiet shell is mounted from #t-quiet only
+  // while the multi-workspace chooser (#5958) is shown.
   function shell(panel) {
+    if (quietShell && quietShell.parentNode) quietShell.parentNode.removeChild(quietShell);
+    quietShell = null;
+    quietRoot = null;
+    if (splitShell) splitShell.hidden = false;
     root.replaceChildren(panel);
+  }
+  function quiet(panel) {
+    var tpl = document.getElementById("t-quiet");
+    if (!tpl || !splitShell || !splitShell.parentNode) { shell(panel); return; }
+    if (!quietShell) {
+      quietShell = tpl.content.firstElementChild.cloneNode(true);
+      quietRoot = quietShell.querySelector("#quiet-app");
+      splitShell.parentNode.appendChild(quietShell);
+    }
+    splitShell.hidden = true;
+    quietRoot.replaceChildren(panel);
   }
   // The static icons the document carries as templates.
   function icon(name) {
@@ -130,9 +149,23 @@ export const CLIENT_JS = String.raw`(function () {
   var PRICE_BETA = "Free during the private beta. No card needed.";
   function price() { return S.cfg && S.cfg.billing ? PRICE_TRIAL : PRICE_BETA; }
 
-  // First screen: only Google. Back from the address step lands here still
-  // signed in, with Continue in place of the Google button.
+  var PROVIDERS = {
+    google: { label: "Continue with Google", href: "/auth/start", icon: "google" },
+    microsoft: { label: "Continue with Microsoft", href: "/auth/start/microsoft", icon: "microsoft" },
+    github: { label: "Continue with GitHub", href: "/auth/start/github", icon: "github" },
+    apple: { label: "Continue with Apple", href: "/auth/start/apple", icon: "apple" }
+  };
+  function activeProviders() {
+    var list = S.cfg && Array.isArray(S.cfg.providers) ? S.cfg.providers : ["google"];
+    var out = list.filter(function (p) { return Object.prototype.hasOwnProperty.call(PROVIDERS, p); });
+    return out.length ? out : ["google"];
+  }
+
+  // First screen: configured providers in canonical order (first is dark, rest light).
+  // Back from the address step lands here still signed in, with Continue in place of the buttons.
   function viewSignin() {
+    var list = activeProviders();
+    var multi = list.length > 1;
     var action;
     if (S.me) {
       action = h("div", {}, [
@@ -140,14 +173,74 @@ export const CLIENT_JS = String.raw`(function () {
         whoRow()
       ]);
     } else {
-      action = h("div", { class: "stack" }, [h("a", { class: "b btn pri", href: "/auth/start", onclick: rememberDesktop }, [icon("google"), h("span", {}, ["Continue with Google"])])]);
+      action = h("div", { class: "stack" }, list.map(function (id, idx) {
+        var p = PROVIDERS[id];
+        return h("a", {
+          class: idx === 0 ? "b btn pri" : "b btn sec",
+          href: p.href,
+          onclick: rememberDesktop
+        }, [icon(p.icon), h("span", {}, [p.label])]);
+      }));
     }
+    var lead = multi
+      ? "If you already have a workspace, we'll take you to it."
+      : "Use your Google account. If you already have a workspace, we'll take you to it.";
+    var noticeText = S.notice === NOTICES.denied && multi
+      ? "Sign-in did not finish. Try again."
+      : S.notice;
     shell(h("div", { class: "panel" }, [
       h("h1", {}, [S.me ? "Continue to Open Artifacts" : "Sign up or log in"]),
-      S.me ? null : h("p", { class: "lead" }, ["Use your Google account. If you already have a workspace, we'll take you to it."]),
-      S.notice ? note("bad", S.notice) : null,
+      S.me ? null : h("p", { class: "lead" }, [lead]),
+      noticeText ? note("bad", noticeText) : null,
       action,
       h("p", { class: "fine muted small" }, [price()])
+    ]));
+  }
+
+  // ---------- multi-workspace chooser (#5958, DoR dq3Yp4PywsnN2wrB v8 choose) ----------
+  function openWorkspace(w) {
+    var plain = "https://" + w.host + "/";
+    if (w.status === "paused" || !w.owned) {
+      window.location.assign(plain);
+      return;
+    }
+    api("POST", "/auth/open", { installId: w.installId }).then(function (r) {
+      var u = r.status === 200 && r.body && typeof r.body.url === "string" ? r.body.url : plain;
+      window.location.assign(u);
+    }, function () { window.location.assign(plain); });
+  }
+  function viewChoose() {
+    var rows = (S.workspaces || []).map(function (w) {
+      var paused = w.status === "paused";
+      var label = w.name || w.slug;
+      var initial = String(label || "?").slice(0, 1).toUpperCase();
+      return h("button", {
+        type: "button",
+        class: paused ? "w off" : "w",
+        onclick: function () { openWorkspace(w); }
+      }, [
+        h("span", { class: "ic", "aria-hidden": "true" }, [initial]),
+        h("span", {}, [
+          h("span", { class: "n" }, [label]),
+          h("br"),
+          h("span", { class: "h" }, [w.host])
+        ]),
+        paused
+          ? h("span", { class: "pl" }, ["Paused"])
+          : h("span", { class: "go" }, [icon("go")])
+      ]);
+    });
+    quiet(h("div", { class: "panel" }, [
+      h("h1", {}, ["Choose a workspace"]),
+      h("div", { class: "ws" }, rows),
+      h("div", { class: "stack close" }, [
+        h("button", {
+          type: "button",
+          class: "b btn sec",
+          onclick: function () { S.step = "address"; route(); }
+        }, ["Create a workspace"])
+      ]),
+      whoRow()
     ]));
   }
 
@@ -230,7 +323,7 @@ export const CLIENT_JS = String.raw`(function () {
       refs.err, refs.ts,
       h("div", { class: "stack" }, [refs.btn]),
       whoRow(),
-      h("button", { class: "lk back", type: "button", onclick: function () { S.step = "signin"; route(); } }, ["Back"]),
+      h("button", { class: "lk back", type: "button", onclick: function () { S.step = S.workspaces.length > 1 ? "auto" : "signin"; route(); } }, ["Back"]),
       h("p", { class: "fine muted small" }, [price()])
     ]));
     paintAvail();
@@ -467,7 +560,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   function signOut() {
     return api("POST", "/auth/logout").then(function () {
-      S.me = null; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "address"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
+      S.me = null; S.signup = null; S.workspaces = []; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
     });
   }
   function startOver() {
@@ -698,6 +791,12 @@ export const CLIENT_JS = String.raw`(function () {
     }, function () { window.location.assign(plain); });
   }
 
+  function loadWorkspaces() {
+    if (!S.cfg || !S.cfg.workspaceChooser) { S.workspaces = []; return Promise.resolve(); }
+    return api("GET", "/api/v1/signup/workspaces").then(function (r) {
+      S.workspaces = r.status === 200 && r.body && Array.isArray(r.body.workspaces) ? r.body.workspaces : [];
+    }, function () { S.workspaces = []; });
+  }
   function loadSignup() {
     return api("GET", "/api/v1/signup").then(function (r) {
       if (r.status === 401) return "unauth";
@@ -754,6 +853,7 @@ export const CLIENT_JS = String.raw`(function () {
   // ---------- routing ----------
   function render() {
     if (S.view === "closed") viewClosed();
+    else if (S.view === "choose") viewChoose();
     else if (S.view === "setup") viewSetup();
     else if (S.view === "join") viewJoin();
     else if (S.view === "listed") viewListed();
@@ -764,7 +864,10 @@ export const CLIENT_JS = String.raw`(function () {
     stopPoll();
     clearTimeout(S.fbT); S.fbT = null; S.opening = false; S.openStarted = false; S.auto = false;
     refs = {};
-    if (S.me && S.signup) {
+    var inFlight = S.signup && S.signup.stage !== "ready" && S.signup.stage !== "failed";
+    if (S.me && !desktop && !inFlight && S.workspaces.length > 1 && S.step !== "address" && S.step !== "signin") {
+      S.view = "choose";
+    } else if (S.me && S.signup && S.step !== "address") {
       S.view = "setup";
       if (S.signup.stage !== "ready" && S.signup.stage !== "failed") startPoll();
     } else if (!S.cfg.open) S.view = "closed";
@@ -787,7 +890,7 @@ export const CLIENT_JS = String.raw`(function () {
       return api("GET", "/api/v1/me");
     }).then(function (r) {
       if (r.status === 200 && r.body && r.body.principal === "user") S.me = { email: r.body.email, csrf: r.body.csrf };
-      return S.me ? loadSignup() : null;
+      return S.me ? Promise.all([loadSignup(), loadWorkspaces()]) : null;
     }).then(route, function () {
       root.replaceChildren(h("div", { class: "panel" }, [
         h("h1", {}, ["Open Artifacts"]),

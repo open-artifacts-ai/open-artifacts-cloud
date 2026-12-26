@@ -53,6 +53,30 @@ const readyInstall = (env: Env, sub: string) =>
     .bind(sub)
     .first<Row>();
 
+/** A specific active workspace owned by the caller (for the multi-workspace chooser, #5958). */
+const ownedInstallById = (env: Env, sub: string, installId: string) =>
+  env.PLATFORM_DB.prepare(
+    `SELECT i.id AS id, i.app_host AS app_host, i.version AS version
+     FROM installs i
+     JOIN install_lifecycle l ON l.install_id = i.id
+     WHERE i.id = ?1
+       AND i.state IN ('active', 'upgrading')
+       AND l.serving_mode = 'serving'
+       AND l.suspended_at IS NULL
+       AND l.deleted_at IS NULL
+       AND (
+         l.owner_sub = ?2
+         OR EXISTS (
+           SELECT 1 FROM signups s
+           WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.owner_sub = ?2 AND s.status = 'ready'
+         )
+       )`,
+  )
+    .bind(installId, sub)
+    .first<Row>();
+
+const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -74,7 +98,24 @@ export async function openInstance(
   const lim = await limitRoute(env, "write", p, "signup_open");
   if (lim) return refuse(env, "auth", lim.code, req);
 
-  const row = await readyInstall(env, p.sub as string);
+  let requestedInstallId: string | null = null;
+  if (
+    env.SIGNUP_WORKSPACE_CHOOSER === "1" &&
+    /^application\/json(\s*;|$)/i.test(req.headers.get("content-type") ?? "")
+  ) {
+    const body = (await req.json().catch(() => null)) as {
+      installId?: unknown;
+    } | null;
+    if (
+      typeof body?.installId === "string" &&
+      INSTALL_ID_RE.test(body.installId)
+    ) {
+      requestedInstallId = body.installId;
+    }
+  }
+  const row = requestedInstallId
+    ? await ownedInstallById(env, p.sub as string, requestedInstallId)
+    : await readyInstall(env, p.sub as string);
   if (!row) return json({ error: "not_ready" }, 404);
   const origin = `https://${row.app_host}`;
   const plain = { url: `${origin}/`, silent: false };

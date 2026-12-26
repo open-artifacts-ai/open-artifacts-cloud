@@ -9,6 +9,8 @@ import { b64url, hmacB64, sameString } from "./crypto.js";
 export const FLOW_COOKIE = "__Host-oa-admin-flow";
 export const FLOW_TTL_MS = 10 * 60_000;
 
+export type FlowProvider = "google" | "microsoft" | "github" | "apple";
+
 export type Flow = {
   state: string;
   nonce: string;
@@ -16,6 +18,7 @@ export type Flow = {
   return: string;
   reauth: boolean;
   exp: number;
+  provider?: FlowProvider;
 };
 
 const enc = new TextEncoder();
@@ -61,6 +64,11 @@ export async function readFlow(
     typeof f.return !== "string" ||
     typeof f.reauth !== "boolean" ||
     typeof f.exp !== "number" ||
+    (f.provider !== undefined &&
+      f.provider !== "google" &&
+      f.provider !== "microsoft" &&
+      f.provider !== "github" &&
+      f.provider !== "apple") ||
     f.exp < now
   )
     return null;
