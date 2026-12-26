@@ -361,6 +361,237 @@ describe("reviewer sandbox login route review (#1127)", () => {
   });
 });
 
+describe("support-access & admin telemetry route review (#1132 / #1137)", () => {
+  const flags = { "admin.support_access": disabled };
+  const base = contract({ runtimeFlags: flags });
+
+  function accepts(
+    route: string,
+    rule: Rule,
+    runtimeFlags: HostedContract["runtimeFlags"] = flags,
+  ) {
+    const next = contract({
+      runtimeFlags,
+      routes: { [route]: rule },
+    });
+    return report(base, next).ok;
+  }
+
+  it.each([
+    "GET /__oa/admin/telemetry",
+    "POST /__oa/admin/support-access/redeem",
+  ])("accepts only the exact reviewed public rule for %s", (key) => {
+    expect(accepts(key, { auth: "public" })).toBe(true);
+    expect(accepts(`${key}/extra`, { auth: "public" })).toBe(false);
+    for (const altered of [
+      { auth: "public", interactive: true },
+      { auth: "public", readOnlyToken: true },
+      { auth: "public", team: true },
+      { auth: "public", runtimeFlags: ["admin.support_access"] },
+      { auth: "user" },
+      { auth: "signed" },
+      { auth: "oauth-provider" },
+      { auth: "org", action: "settings.manage" },
+    ] satisfies Rule[]) {
+      expect(accepts(key, altered), JSON.stringify(altered)).toBe(false);
+    }
+  });
+
+  it("accepts only the exact reviewed default-off flagged public rule for GET /auth/support-access/redeem", () => {
+    const key = "GET /auth/support-access/redeem";
+    const exact: Rule = {
+      auth: "public",
+      runtimeFlags: ["admin.support_access"],
+    };
+    const allFlags = {
+      "admin.support_access": disabled,
+      "other.flag": disabled,
+    };
+    expect(accepts(key, exact, allFlags)).toBe(true);
+    // Rejects when admin.support_access is default-on or undeclared.
+    expect(accepts(key, exact, { "admin.support_access": enabled })).toBe(
+      false,
+    );
+    expect(() => accepts(key, exact, {})).toThrow(/Unknown runtime flag/);
+    for (const altered of [
+      { auth: "public" },
+      { auth: "public", runtimeFlags: ["other.flag"] },
+      {
+        auth: "public",
+        interactive: true,
+        runtimeFlags: ["admin.support_access"],
+      },
+      { auth: "user", runtimeFlags: ["admin.support_access"] },
+      { auth: "signed", runtimeFlags: ["admin.support_access"] },
+    ] satisfies Rule[]) {
+      expect(accepts(key, altered, allFlags), JSON.stringify(altered)).toBe(
+        false,
+      );
+    }
+  });
+
+  it("rejects other methods and sibling paths", () => {
+    for (const route of [
+      "POST /__oa/admin/telemetry",
+      "DELETE /__oa/admin/telemetry",
+      "GET /__oa/admin/support-access/redeem",
+      "POST /auth/support-access/redeem",
+      "GET /__oa/admin/other",
+      "POST /__oa/admin/other",
+    ]) {
+      expect(accepts(route, { auth: "public" }), route).toBe(false);
+    }
+  });
+});
+
+describe("v0.677.0 flag retirements and removals (#1137)", () => {
+  it("accepts retiring memory.enabled (beta, default-off) and stripping only it from memory routes and tools", () => {
+    const proposalRoutes: Record<string, Rule> = {
+      "GET /api/v1/memory/proposals": {
+        auth: "org",
+        action: "mcp.connect",
+        interactive: true,
+        runtimeFlags: ["memory.enabled", "onboarding.context_bootstrap"],
+      },
+      "GET /api/v1/memory/proposals/distill/:receiptId": {
+        auth: "org",
+        action: "mcp.connect",
+        runtimeFlags: [
+          "agents.hosted_ai",
+          "memory.enabled",
+          "onboarding.context_bootstrap",
+        ],
+      },
+      "PATCH /api/v1/memory/proposals/:id": {
+        auth: "org",
+        action: "mcp.connect",
+        interactive: true,
+        runtimeFlags: ["memory.enabled", "onboarding.context_bootstrap"],
+      },
+      "POST /api/v1/memory/proposals": {
+        auth: "org",
+        action: "mcp.connect",
+        runtimeFlags: ["memory.enabled", "onboarding.context_bootstrap"],
+      },
+      "POST /api/v1/memory/proposals/distill": {
+        auth: "org",
+        action: "mcp.connect",
+        runtimeFlags: [
+          "agents.hosted_ai",
+          "memory.enabled",
+          "onboarding.context_bootstrap",
+        ],
+      },
+      "POST /api/v1/memory/proposals/review": {
+        auth: "org",
+        action: "mcp.connect",
+        interactive: true,
+        runtimeFlags: ["memory.enabled", "onboarding.context_bootstrap"],
+      },
+    };
+    const nextProposalRoutes = Object.fromEntries(
+      Object.entries(proposalRoutes).map(([k, r]) => [
+        k,
+        {
+          ...r,
+          runtimeFlags: r.runtimeFlags?.filter((f) => f !== "memory.enabled"),
+        },
+      ]),
+    );
+    const baseFlags = {
+      "agents.hosted_ai": disabled,
+      "memory.enabled": { defaultEnabled: false, tier: "beta" as const },
+      "onboarding.context_bootstrap": disabled,
+    };
+    const nextFlags = {
+      "agents.hosted_ai": disabled,
+      "onboarding.context_bootstrap": disabled,
+    };
+    const base = contract({
+      runtimeFlags: baseFlags,
+      routes: proposalRoutes,
+      tools: {
+        memory_read: { auth: "user", runtimeFlags: ["memory.enabled"] },
+        memory_search: { auth: "user", runtimeFlags: ["memory.enabled"] },
+      },
+    });
+    const next = contract({
+      runtimeFlags: nextFlags,
+      routes: nextProposalRoutes,
+      tools: {
+        memory_read: { auth: "user" },
+        memory_search: { auth: "user" },
+      },
+    });
+    expect(report(base, next).ok).toBe(true);
+
+    // Negative: wrong tier or defaultEnabled fails closed.
+    for (const badMeta of [
+      { defaultEnabled: true, tier: "beta" as const },
+      { defaultEnabled: false, tier: "internal" as const },
+      { defaultEnabled: false, tier: "ga" as const },
+    ]) {
+      const badBase = contract({
+        ...base,
+        runtimeFlags: { ...baseFlags, "memory.enabled": badMeta },
+      });
+      expect(report(badBase, next).ok, JSON.stringify(badMeta)).toBe(false);
+    }
+
+    // Negative: stripping another flag alongside memory.enabled fails closed.
+    const alsoStripped = structuredClone(next);
+    delete alsoStripped.routes["POST /api/v1/memory/proposals"].runtimeFlags;
+    expect(report(base, alsoStripped).ok).toBe(false);
+  });
+
+  it.each(["asks.human_create", "comments.reaction_cards"])(
+    "accepts exact flag-only removal of %s and rejects route/tool relaxation",
+    (key) => {
+      const meta = { defaultEnabled: false, tier: "internal" } as const;
+      const sibling = {
+        "comments.other": { defaultEnabled: false, tier: "internal" },
+      } as const;
+      const base = contract({ runtimeFlags: { ...sibling, [key]: meta } });
+      const next = contract({ runtimeFlags: { ...sibling } });
+      expect(report(base, next).ok).toBe(true);
+
+      // Negative: removing sibling fails closed.
+      expect(report(base, contract({ runtimeFlags: {} })).ok).toBe(false);
+
+      // Negative: mismatched defaultEnabled or tier fails closed.
+      for (const badMeta of [
+        { defaultEnabled: true, tier: "internal" },
+        { defaultEnabled: false, tier: "beta" },
+        { defaultEnabled: false, tier: "ga" },
+      ] as const) {
+        const wrongBase = contract({
+          runtimeFlags: { ...sibling, [key]: badMeta },
+        });
+        expect(report(wrongBase, next).ok, JSON.stringify(badMeta)).toBe(false);
+      }
+
+      // Negative: never allows stripping the flag from a route or tool.
+      const rule = { auth: "artifact", action: "edit" } as const;
+      const gated = { ...rule, runtimeFlags: [key] };
+      const route = "POST /api/v1/artifacts/:id";
+      const before = contract({
+        ...base,
+        routes: { [route]: gated },
+        tools: { update_artifact: gated },
+      });
+      const after = contract({
+        ...next,
+        routes: { [route]: rule },
+        tools: { update_artifact: rule },
+      });
+      const outcome = report(before, after);
+      expect(outcome.ok).toBe(false);
+      expect(outcome.text).toContain(`review change routes ${route}`);
+      expect(outcome.text).toContain("review change tools update_artifact");
+    },
+  );
+});
+
 describe("authenticated rule additions", () => {
   const view = { auth: "artifact", action: "view" } as const;
   const org = { auth: "org", action: "billing.manage" } as const;
@@ -2260,6 +2491,50 @@ describe("reconciliation", () => {
       "ALTER TABLE artifacts DROP COLUMN chat_agent;",
       "--> statement-breakpoint",
       "ALTER TABLE artifacts DROP COLUMN chat_agent_name;",
+      "",
+    ].join("\n");
+    mkdirSync(join(dir, "contracts"), { recursive: true });
+    mkdirSync(join(dir, "apps/server/migrations"), { recursive: true });
+    writeFileSync(join(root, "PUBLIC_PIN"), `sha=${sha}\n`);
+    const changed = fresh();
+    changed.migrations[file] = "non-additive";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    vi.stubEnv("BASE_PIN", sha);
+    const get = vi.fn<typeof fetch>();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, "-- oa:non-additive\n-- oa:verify altered\nSELECT 1;");
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(sql, exactSql);
+    expect(await check("--pin", get, root)).toBe(true);
+    vi.stubEnv("BASE_PIN", LEGACY_SHA);
+    expect(await check("--pin", get, root)).toBe(true);
+    changed.migrations[file] = "additive-verified";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    changed.migrations[file] = "unmarked";
+    writeFileSync(join(dir, CONTRACT_PATH), JSON.stringify(changed));
+    expect(await check("--pin", get, root)).toBe(false);
+    writeFileSync(join(dir, CONTRACT_PATH), raw);
+    expect(await check("--pin", get, root)).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("requires the reviewed 0144 SQL on every pin, even after the initial addition", async () => {
+    const root = fixture();
+    const dir = join(root, "../public");
+    const file = "0144_backfill_notification_interrupt.sql";
+    const sql = join(dir, "apps/server/migrations", file);
+    const exactSql = [
+      "-- oa:non-additive",
+      "-- oa:verify Fills only notification_prefs.interrupt where it is null, with the value every release since 0065 already reads for that row, so the previous release behaves the same. No schema change; no other column or row changes.",
+      "-- #3687 step 1: give every row a level, so no code needs the old browser switch.",
+      "-- Rows from before 0065 keep their choice: off is 'none', else 'mentions'.",
+      "-- needs_you_browser stays until a later release drops it.",
+      "UPDATE notification_prefs",
+      "SET interrupt = CASE WHEN needs_you_browser = 0 THEN 'none' ELSE 'mentions' END",
+      "WHERE interrupt IS NULL;",
       "",
     ].join("\n");
     mkdirSync(join(dir, "contracts"), { recursive: true });

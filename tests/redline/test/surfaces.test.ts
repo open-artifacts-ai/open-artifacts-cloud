@@ -266,19 +266,21 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
 
   it("reports a route, MCP tool or content route added to public's policy tables without a probe", () => {
     const base = coverageReport(d);
+    const { data } = pinnedContract();
     const cov = coverageReport(d, {
+      runtimeFlags: data.runtimeFlags,
       routes: {
-        ...ROUTE_POLICY,
+        ...data.routes,
         "POST /api/v1/unprobed-route": { org: "mcp.connect" },
         "GET /public-only-route": { public: "health" },
         "GET /signed-only-route": { signed: "token" },
       },
       tools: {
-        ...TOOL_POLICY,
+        ...data.tools,
         unprobed_tool: { user: "test" },
       },
       content: {
-        ...CONTENT_POLICY,
+        ...data.contentRoutes,
         "POST /unprobed-content": { signed: "token" },
         "GET /_oa/new-public": { public: "bundle" },
       },
@@ -295,14 +297,16 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
 
   it("trusts the pinned policy tables over legacy public-route lists when a route becomes scoped", () => {
     const base = coverageReport(d);
+    const { data } = pinnedContract();
     const cov = coverageReport(d, {
+      runtimeFlags: data.runtimeFlags,
       routes: {
-        ...ROUTE_POLICY,
+        ...data.routes,
         "GET /skill.md": { user: "the caller" },
       },
-      tools: TOOL_POLICY,
+      tools: data.tools,
       content: {
-        ...CONTENT_POLICY,
+        ...data.contentRoutes,
         "GET /robots.txt": { signed: "token" },
       },
     });
@@ -310,6 +314,26 @@ describe("probe cases (derived from public's route policy table and surfaces)", 
     expect(cov.uncovered).toEqual(
       [...base.uncovered, "GET /skill.md", "content:GET /robots.txt"].sort(),
     );
+  });
+
+  it("classifies default-off flagged unprobed routes as feature-off rather than uncovered", () => {
+    const base = coverageReport(d);
+    const { data } = pinnedContract();
+    const route = "POST /api/v1/support-access/exit";
+    const cov = coverageReport(d, {
+      runtimeFlags: {
+        ...data.runtimeFlags,
+        "admin.support_access": { defaultEnabled: false },
+      },
+      routes: {
+        ...data.routes,
+        [route]: { auth: "user", runtimeFlags: ["admin.support_access"] },
+      },
+      tools: data.tools,
+      content: data.contentRoutes,
+    });
+    expect(cov.uncovered).toEqual(base.uncovered);
+    expect(cov.byDropWhy["feature-off"]).toContain(route);
   });
 
   it("reports an uncovered route when its probe case is missing (never counts a drop as probed)", () => {

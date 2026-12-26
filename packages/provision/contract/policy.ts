@@ -52,6 +52,14 @@ export const reviewedNonAdditiveMigrations: ReadonlyMap<string, string> =
       "0140_drop_artifacts_chat_columns.sql",
       "0f61efd7283aa145328ce29096021ebaa7d6911bbdecc0bc4a47f3301795ad17",
     ],
+    // Public v0.664.1 (#3687 step 1 / #5930). Backfills null
+    // notification_prefs.interrupt rows from needs_you_browser without
+    // changing schema or dropping columns, matching the fallback every release
+    // since 0065 already reads.
+    [
+      "0144_backfill_notification_interrupt.sql",
+      "af60b115ed98eb115a8356d12a9398fe86ffe2ebf954acc7a268e5093da00090",
+    ],
   ]);
 
 // These defaults were already on before the first flag export.
@@ -98,11 +106,18 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   // #1102 Batch 2 (open-artifacts#5755)
   ["viewer.top_nav_v2", { defaultEnabled: false, tier: "internal" }],
   ["share.panel_v2", { defaultEnabled: false, tier: "internal" }],
+  // #1137 (open-artifacts#5103 / #5896, v0.661.1): 7d-soaked GA retirement of
+  // memory.enabled; strips memory.enabled only from memory/proposals routes
+  // and memory_read/memory_search tools while keeping remaining flags intact.
+  ["memory.enabled", { defaultEnabled: false, tier: "beta" }],
 ]);
 
 // #1048: @Assistant background watches (public #5620 / #5622).
 // #1116: the superseded stale-tab banner (public #5834), flag removal only.
 // #1123: Public v0.654.1 (#5083 / #5877), flag removal only.
+// #1137: Public v0.661.1 (#5109 / #5908, comments.reaction_cards 7d-soaked GA
+// retirement) and v0.662.1 (#2666 / #5925, asks.human_create revert), flag
+// removal only.
 // Exact flag and route matches only; never allows removing other default-off flags or routes.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
@@ -111,6 +126,8 @@ const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   ["ai.assistant_watches", { defaultEnabled: false, tier: "internal" }],
   ["app.stale_tab_reload", { defaultEnabled: false, tier: "internal" }],
   ["analytics.onboarding", { defaultEnabled: false, tier: "internal" }],
+  ["asks.human_create", { defaultEnabled: false, tier: "internal" }],
+  ["comments.reaction_cards", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {
@@ -269,10 +286,25 @@ const BYOK_MANAGE_RULE: Rule = {
 const REVIEWER_LOGIN_RULE: Rule = {
   auth: "public",
 };
+// #1132 / #1137 (open-artifacts#5910, v0.662.0): internal platform metadata
+// telemetry and support-access redeem routes. /__oa/admin/* are mounted before
+// session() and fail closed 404 unless HOSTED=1 and ctx.props.ADMIN_OBSERVABILITY
+// or rate-limited constant-time ADMIN_TELEMETRY_KEY authenticates the caller;
+// support-access redeem routes additionally require default-off admin.support_access.
+const ADMIN_OBSERVABILITY_RULE: Rule = {
+  auth: "public",
+};
+const SUPPORT_ACCESS_REDEEM_RULE: Rule = {
+  auth: "public",
+  runtimeFlags: ["admin.support_access"],
+};
 const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
   string,
   Rule
 >([
+  ["GET /__oa/admin/telemetry", ADMIN_OBSERVABILITY_RULE],
+  ["POST /__oa/admin/support-access/redeem", ADMIN_OBSERVABILITY_RULE],
+  ["GET /auth/support-access/redeem", SUPPORT_ACCESS_REDEEM_RULE],
   ["GET /auth/reviewer", REVIEWER_LOGIN_RULE],
   ["POST /auth/reviewer", REVIEWER_LOGIN_RULE],
   ["GET /api/v1/ai/byok", BYOK_REMOVE_RULE],
