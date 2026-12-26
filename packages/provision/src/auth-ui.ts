@@ -24,6 +24,7 @@ a{color:var(--accent)}svg{display:block;flex:none}
 /* ===== The auth screens ===== */
 .screen{container:screen/inline-size;position:relative;min-height:100vh;background:var(--page);overflow:hidden;font-size:16px;text-align:left}
 .screen>[hidden]{display:none}
+.screen>#split-shell[hidden]{display:grid;visibility:hidden;position:absolute;inset:0;pointer-events:none}
 .tiles{display:grid;gap:8px;padding:8px;min-height:100vh;grid-template-columns:40% minmax(0,1fr)}
 .tile{position:relative;border-radius:var(--r);overflow:hidden;min-width:0}
 .wm{height:30px;width:auto;align-self:flex-start}

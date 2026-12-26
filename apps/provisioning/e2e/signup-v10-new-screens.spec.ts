@@ -281,6 +281,97 @@ test("workspace chooser hides Create a workspace when caller has a live claim (c
   ).toHaveCount(0);
 });
 
+test("toggling between workspace chooser and Create a workspace preserves Layers animation state (paused and running)", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 1280, height: 820 });
+  const violations = await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    workspaces: SAMPLE_WORKSPACES,
+  });
+
+  const sceneState = () =>
+    page.evaluate(() => {
+      const anims = (document.querySelector(".scene") as Element).getAnimations(
+        { subtree: true },
+      );
+      const times = anims.map((a) => Number(a.currentTime ?? 0));
+      return {
+        states: anims.map((a) => a.playState),
+        maxTime: times.length ? Math.max(...times) : 0,
+      };
+    });
+
+  // While on the quiet chooser, #split-shell stays in layout (visibility:hidden)
+  // so its CSS animations keep running without resetting, and its controls are hidden.
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await expect(page.locator("#split-shell")).toBeHidden();
+  await expect(
+    page.locator("#split-shell").evaluate((el) => ({
+      display: getComputedStyle(el).display,
+      visibility: getComputedStyle(el).visibility,
+    })),
+  ).resolves.toEqual({ display: "grid", visibility: "hidden" });
+
+  // Open Create a workspace and wait until animation progress is well past 0.
+  await page.getByRole("button", { name: "Create a workspace" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  await expect
+    .poll(async () => (await sceneState()).maxTime)
+    .toBeGreaterThan(200);
+
+  // 1. Pause the Layers picture, go Back to chooser, then return to Create a workspace:
+  // animation must remain paused at its saved frame (not reset to 0 / collapsed).
+  await page.getByRole("button", { name: "Pause animation" }).click();
+  await expect
+    .poll(async () => (await sceneState()).states)
+    .not.toContain("running");
+  const pausedBefore = (await sceneState()).maxTime;
+  expect(pausedBefore).toBeGreaterThan(200);
+
+  await page.getByRole("button", { name: "Back" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await expect(page.locator("#split-shell")).toBeHidden();
+
+  await page.getByRole("button", { name: "Create a workspace" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  const pausedAfter = await sceneState();
+  expect(pausedAfter.states).not.toContain("running");
+  expect(pausedAfter.maxTime).toBeGreaterThanOrEqual(pausedBefore - 1);
+
+  // 2. Resume the Layers picture, go Back to chooser, then return to Create a workspace:
+  // animation must stay running and continue advancing (never restart from 0).
+  await page.getByRole("button", { name: "Play animation" }).click();
+  await expect
+    .poll(async () => (await sceneState()).states)
+    .toContain("running");
+  const runningBefore = (await sceneState()).maxTime;
+  expect(runningBefore).toBeGreaterThanOrEqual(pausedBefore - 1);
+
+  await page.getByRole("button", { name: "Back" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Create a workspace" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  const runningAfter = await sceneState();
+  expect(runningAfter.states).toContain("running");
+  expect(runningAfter.maxTime).toBeGreaterThanOrEqual(runningBefore);
+  expect(violations).toEqual([]);
+});
+
 test("Apple cross-site form_post browser round trip attaches SameSite=None __Host- flow cookie and completes sign-in", async ({
   browser,
 }) => {
