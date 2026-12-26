@@ -8,7 +8,7 @@ import { normEmail } from "../signup/gate.js";
 
 const MAX_INVITES = 6;
 const CODE_BYTES = 16;
-/** One Solo month: billing-core's SOLO_MONTHLY_CENTS (a test pins it). */
+/** One Solo month: keep equal to billing-core's SOLO_MONTHLY_CENTS. */
 const SOLO_MONTH_CENTS = 500;
 const TEAM_CREDIT_CENTS = 1000;
 const MAX_GRANT = 100;

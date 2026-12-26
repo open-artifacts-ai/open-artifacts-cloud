@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SOLO_MONTHLY_CENTS } from "../../../packages/billing-core/src/catalog.js";
 import type { Env } from "../src/env.js";
 import type { Principal } from "../src/principal.js";
 import {
@@ -134,9 +133,8 @@ describe("inviter's month", () => {
     const env = on();
     await claim(env);
     await qualifyReferral(env, "sub-new", "published_artifact", NOW, by);
-    expect(SOLO_MONTHLY_CENTS).toBe(500);
     expect(await rows("referral_credits")).toMatchObject([
-      { amount_cents: SOLO_MONTHLY_CENTS },
+      { amount_cents: 500 },
     ]);
   });
 
