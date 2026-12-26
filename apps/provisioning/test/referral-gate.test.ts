@@ -141,6 +141,25 @@ const create = (w: W, b: Record<string, unknown> = {}) =>
   send(w, CREATE, { inviterName: "Ana Lima", ...b });
 const body = async <T = Record<string, unknown>>(r: Response) =>
   (await r.json()) as T;
+/** A claim precedes the invitee's install, so hide the seeded one for it. */
+async function claimAsNew(input: Parameters<typeof claimInvite>[1]) {
+  const owner = (sub: string | null) =>
+    db.batch(
+      ["install_lifecycle", "signups"].map((t) =>
+        db
+          .prepare(`UPDATE ${t} SET owner_sub = ?2 WHERE install_id = ?1`)
+          .bind(id, sub),
+      ),
+    );
+  const before = await db
+    .prepare("SELECT owner_sub FROM install_lifecycle WHERE install_id = ?1")
+    .bind(id)
+    .first<string | null>("owner_sub");
+  await owner(null);
+  const c = await claimInvite(db, input, NOW);
+  await owner(before);
+  return c;
+}
 const invites = () =>
   db
     .prepare("SELECT * FROM referral_invites ORDER BY created_at, code")
@@ -370,11 +389,11 @@ describe("referral gate: /referrals/list", () => {
       await create(w, { email: "sam@x.io" }),
     );
     await create(w);
-    const claim = await claimInvite(
-      db,
-      { code: c.code, inviteeSub: "g-sam", inviteeEmail: "sam@x.io" },
-      NOW,
-    );
+    const claim = await claimAsNew({
+      code: c.code,
+      inviteeSub: "g-sam",
+      inviteeEmail: "sam@x.io",
+    });
     if (!claim.ok) throw new Error(claim.error);
     await issueCredit(db, OWNER_SUB, claim.claimId, "solo", NOW);
 
@@ -394,7 +413,7 @@ describe("referral gate: /referrals/list", () => {
     expect(b.claims[0]?.code).toBe(c.code);
     expect(b.credits[0]).toMatchObject({
       claim_id: claim.claimId,
-      amount_cents: 100,
+      amount_cents: 500,
       status: "banked",
     });
     expect(b.quota).toEqual({ max: 6, used: 2, left: 4 });
@@ -511,11 +530,11 @@ describe("referral gate: /referrals/revoke", () => {
     );
 
     const claimed = await body<{ code: string }>(await create(w));
-    await claimInvite(
-      db,
-      { code: claimed.code, inviteeSub: "g-sam", inviteeEmail: "sam@x.io" },
-      NOW,
-    );
+    await claimAsNew({
+      code: claimed.code,
+      inviteeSub: "g-sam",
+      inviteeEmail: "sam@x.io",
+    });
     await refused(claimed.code, 409, "not_pending");
 
     const revoked = await body<{ code: string }>(await create(w));
@@ -552,11 +571,11 @@ describe("referral gate: /referrals/qualify (cloud #883)", () => {
       ),
     );
     w.sent.length = 0;
-    const c = await claimInvite(
-      db,
-      { code: inv.code, inviteeSub: OWNER_SUB, inviteeEmail: "ana@studio.io" },
-      NOW,
-    );
+    const c = await claimAsNew({
+      code: inv.code,
+      inviteeSub: OWNER_SUB,
+      inviteeEmail: "ana@studio.io",
+    });
     if (!c.ok) throw new Error(c.error);
     return c.claimId;
   }
@@ -626,7 +645,7 @@ describe("referral gate: /referrals/qualify (cloud #883)", () => {
     const w = await world();
     await referred(w, { tier: "trial" });
     expect(await qualify(w)).toBe("qualified");
-    expect((await credits())[0]?.amount_cents).toBe(100);
+    expect((await credits())[0]?.amount_cents).toBe(500);
   });
 
   it("issues the missing credit for a claim qualified before a crash", async () => {

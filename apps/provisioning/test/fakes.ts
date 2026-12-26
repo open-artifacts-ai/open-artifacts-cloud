@@ -87,6 +87,8 @@ const TABLES = [
   "email_optouts_install",
   "member_index",
   "member_index_installs",
+  "referral_invitee_credits",
+  "referral_quota_grants",
   "referral_credits",
   "referral_claims",
   "referral_invites",

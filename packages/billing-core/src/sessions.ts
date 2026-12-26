@@ -1108,6 +1108,32 @@ export async function clearCustomerCredit(
   return { outcome: "cleared", amount: -balance };
 }
 
+/**
+ * An earned free month (cloud #862): a credit on the customer's balance,
+ * which Stripe takes off later invoices. The key is per ledger row.
+ */
+export async function creditReferralBalance(
+  input: { customerId: string; amountCents: number; ledgerKey: string },
+  cfg: StripeConfig,
+): Promise<{ id: string }> {
+  const id = check(CUSTOMER, "customerId", input.customerId);
+  const { status, out } = await post(
+    cfg,
+    `/v1/customers/${id}/balance_transactions`,
+    {
+      amount: String(-input.amountCents),
+      currency: "usd",
+      description: "Free month earned with an invite",
+      "metadata[oa_reason]": "referral",
+      "metadata[oa_ledger]": input.ledgerKey,
+    },
+    `referral-credit:${input.ledgerKey}`,
+  );
+  if (typeof out?.id !== "string")
+    throw new StripeApiError(status, "bad_answer");
+  return { id: out.id };
+}
+
 // ------------------------------------------------- yearly overage (#2235)
 
 const INVOICE_ITEM = /^ii_[A-Za-z0-9_]{1,255}$/;

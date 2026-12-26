@@ -84,6 +84,7 @@ export {
   createPortalSession,
   createSoloTrialSubscription,
   createTestClock,
+  creditReferralBalance,
   deletePendingOverageItems,
   ensureMonthlyPendingInvoices,
   expireCheckoutSession,

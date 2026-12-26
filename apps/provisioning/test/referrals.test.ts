@@ -447,7 +447,7 @@ describe("issueCredit", () => {
       .bind(claim.claimId)
       .first();
     expect(row).not.toBeNull();
-    expect((row as Record<string, unknown>).amount_cents).toBe(100);
+    expect((row as Record<string, unknown>).amount_cents).toBe(500);
     expect((row as Record<string, unknown>).status).toBe("banked");
   });
 
@@ -588,6 +588,7 @@ describe("email templates", () => {
       inviteeName: "Sam Rivera",
       monthsBanked: 2,
       invitesLeft: 4,
+      event: "published_artifact",
     });
     expect(email.subject).toBe(
       "Sam Rivera joined Open Artifacts. You earned a free month.",

@@ -1,6 +1,7 @@
 // Provisioning API and admin panel (design v7 2.1): admin.<app> (session
 // cookie, SPA, sign-in, MCP consent) and api.<app> (bearer: /v1, /mcp,
 // OAuth). It holds no Cloudflare token; the provisioner does (2.5).
+
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { isInstallId, isPlatformPrincipalId } from "@oa/provision/names";
 import {
@@ -15,6 +16,7 @@ import { loginChange } from "./routes/login-change.js";
 import { lookupMembers, MEMBER_PATHS, memberSync } from "./routes/members.js";
 import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
+import { flushReferralCredits } from "./routes/referrals.js";
 import { authorizeSharing, sweepSharing } from "./routes/sharing.js";
 
 export type { Env } from "./env.js";
@@ -82,6 +84,7 @@ export default {
   // Hourly (wrangler.jsonc triggers): the MCP client sweep (8.3, 9A.7).
   scheduled: (ctl, env, ctx) => {
     ctx.waitUntil(sweepSharing(env, ctl.scheduledTime));
+    ctx.waitUntil(flushReferralCredits(env, ctl.scheduledTime).then(() => {}));
     ctx.waitUntil(sweepOAuthClientsAll(env, ctl.scheduledTime).then(() => {}));
   },
 } satisfies ExportedHandler<Env>;
