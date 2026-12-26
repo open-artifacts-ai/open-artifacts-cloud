@@ -265,10 +265,10 @@ describe("setTier", () => {
     });
   });
 
-  it("is a named export with exactly constructor, setTier and tiersOf (every public method is callable over RPC)", () => {
+  it("is a named export with exactly constructor, creditReferral, setTier and tiersOf (every public method is callable over RPC)", () => {
     expect(
       Object.getOwnPropertyNames(BillingOperatorRpc.prototype).sort(),
-    ).toEqual(["constructor", "setTier", "tiersOf"]);
+    ).toEqual(["constructor", "creditReferral", "setTier", "tiersOf"]);
   });
 });
 

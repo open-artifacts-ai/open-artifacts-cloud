@@ -62,6 +62,7 @@ import {
   createPortalSession,
   createSoloTrialSubscription,
   createTestClock,
+  creditReferralBalance,
   deletePendingOverageItems,
   ensureMonthlyPendingInvoices,
   expireCheckoutSession,
@@ -2010,6 +2011,68 @@ export class BillingOperatorRpc extends WorkerEntrypoint<Env> {
 
   tiersOf(installs: string[]): Promise<TiersOfResult> {
     return operatorTiersOf(this.env, installs);
+  }
+
+  creditReferral(
+    install: string,
+    cents: number,
+    key: string,
+  ): Promise<CreditReferralResult> {
+    return operatorCreditReferral(this.env, install, cents, key);
+  }
+}
+
+export type CreditReferralResult =
+  | { ok: true; transactionId: string }
+  | { ok: false; error: "bad_request" | "not_subscribed" | "unavailable" };
+
+/** One Solo month or one Team creator's month (#862); nothing else. */
+const REFERRAL_CENTS: readonly number[] = [
+  SOLO_MONTHLY_CENTS,
+  TEAM_MONTHLY_CENTS,
+];
+const REFERRAL_KEY = /^(earned|welcome)-\d{1,15}$/;
+
+async function operatorCreditReferral(
+  env: Env,
+  install: string,
+  cents: number,
+  key: string,
+): Promise<CreditReferralResult> {
+  if (
+    !INSTALL_ID.test(install) ||
+    !REFERRAL_CENTS.includes(cents) ||
+    !REFERRAL_KEY.test(key)
+  )
+    return { ok: false, error: "bad_request" };
+  try {
+    const row = await env.BILLING_DB.prepare(USAGE_TIER_SQL)
+      .bind(install)
+      .first<{
+        tier: string | null;
+        status: string | null;
+        stripe_subscription_id: string | null;
+        stripe_customer_id: string | null;
+      }>();
+    if (
+      !row?.stripe_customer_id ||
+      !row.stripe_subscription_id ||
+      row.status !== "active" ||
+      !["solo", "team", "business"].includes(row.tier ?? "")
+    )
+      return { ok: false, error: "not_subscribed" };
+    const { id } = await creditReferralBalance(
+      {
+        customerId: row.stripe_customer_id,
+        amountCents: cents,
+        ledgerKey: key,
+      },
+      stripeConfig(env),
+    );
+    return { ok: true, transactionId: id };
+  } catch {
+    console.error("billing referral_credit failed", install);
+    return { ok: false, error: "unavailable" };
   }
 }
 

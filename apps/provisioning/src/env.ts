@@ -6,6 +6,18 @@ import type {
 } from "@oa/provisioning-contract";
 import type { JobWaitNamespace } from "./services/job-wait.js";
 
+export interface BillingReferralRpc {
+  /** An earned free month as Stripe customer balance (#862). */
+  creditReferral(
+    install: string,
+    cents: number,
+    key: string,
+  ): Promise<
+    | { ok: true; transactionId: string }
+    | { ok: false; error: "bad_request" | "not_subscribed" | "unavailable" }
+  >;
+}
+
 /**
  * Billing's operator entrypoint (BillingOperatorRpc, #66), as this Worker
  * sees it: a structural copy of @oa/billing-core's SetTierResult, which this
@@ -70,7 +82,7 @@ export interface Env {
    * Billing's operator entrypoint (#66). Staging only for now (prod has no
    * billing Worker bound anywhere); unbound, set-tier answers `unavailable`.
    */
-  BILLING?: BillingOperatorRpc;
+  BILLING?: BillingOperatorRpc & Partial<BillingReferralRpc>;
   /**
    * The approval email's sender (#2096): the provisioner's WELCOME_EMAIL
    * send_email binding (no fixed destination) and WELCOME_FROM. Unbound or

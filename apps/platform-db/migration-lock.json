@@ -28,6 +28,7 @@
     "0024_staging_fixtures.sql": "cc01b53d9314342f07fdb61792486fd20e74f1011f0ecd80866cdf663449f57d",
     "0025_staging_fixture_expiry.sql": "c8385895f2d6e66e718f624c67089af8e5c2d9cc907ece6dffbc7415d427f658",
     "0026_platform_locks.sql": "aa193a5ee4d2d8510bc8b94cda70614ee0872bfe44726be4710d9f0fd1606602",
-    "0027_install_telemetry.sql": "6a01b658e64d1abff5f7ec9a45362f70f7ad273f6be644f80227004dbc22460c"
+    "0027_install_telemetry.sql": "6a01b658e64d1abff5f7ec9a45362f70f7ad273f6be644f80227004dbc22460c",
+    "0028_referral_grants_invitee_credits.sql": "ce3018ac8b9f0aeb9f9cdd0b17b1d4a12cb7fff91d6900a6a372577dbdc3c2ea"
   }
 }
