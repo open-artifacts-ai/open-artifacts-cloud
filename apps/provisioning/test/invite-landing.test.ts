@@ -87,8 +87,8 @@ describe("inviteLanding", () => {
     const r = await inviteLanding(env, code);
     expect(r.status).toBe(200);
     const html = await r.text();
-    expect(html).toContain("Skip the waitlist");
-    expect(html).toContain("2 free months");
+    expect(html).toContain("sent you 2 free months");
+    expect(html).toContain("This invite skips the waitlist.");
     expect(html).toContain(code);
     expect(html).toContain("Continue with Google");
     expect(r.headers.get("content-security-policy")).toBeTruthy();
@@ -154,6 +154,8 @@ describe("inviteLanding", () => {
     const html = await r.text();
     expect(html).toContain("color-scheme:light");
     expect(html).toContain("prefers-color-scheme:dark");
+    expect(html).not.toMatch(/[–—]|&mdash;/);
+    expect(html).not.toMatch(/\sstyle="/);
   });
 });
 
@@ -199,8 +201,10 @@ describe("signup host /i/:code route", () => {
     const csp = r.headers.get("content-security-policy") ?? "";
     expect(csp).toContain("style-src 'unsafe-inline'");
     expect(csp).not.toContain("style-src 'self'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("font-src 'self'");
     const html = await r.text();
-    expect(html).toContain("Skip the waitlist");
+    expect(html).toContain("sent you 2 free months");
     expect(html).toContain(code);
   });
 

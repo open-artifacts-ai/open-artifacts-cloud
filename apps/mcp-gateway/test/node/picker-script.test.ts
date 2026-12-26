@@ -150,7 +150,7 @@ describe("renderPicker SSR markup (#1110)", () => {
       ...base,
       workspaces: [{ id: "hosted:1", name: "canary", host: "canary.test" }],
     });
-    expect(single).toContain('<div class="ws-row is-default">');
+    expect(single).toContain('<div class="ws-row is-default single">');
 
     const multi = renderPicker({
       ...base,
@@ -202,7 +202,7 @@ describe("PICKER_SCRIPT interactions (#1110)", () => {
 
   it("promotes the next checked row when the default is unchecked and disables Approve at zero", () => {
     const { form, ok, lbl, none, hint, rows, selectRadio } = mountPicker(3);
-    expect(lbl.textContent).toBe("Approve (3 workspaces)");
+    expect(lbl.textContent).toBe("Approve 3 workspaces");
     expect(ok.disabled).toBe(false);
 
     // Make row 1 default, then uncheck it -> row 0 is promoted.
@@ -213,7 +213,7 @@ describe("PICKER_SCRIPT interactions (#1110)", () => {
     expect(rows[1].radio.disabled).toBe(true);
     expect(rows[1].radio.checked).toBe(false);
     expect(rows[0].radio.checked).toBe(true);
-    expect(lbl.textContent).toBe("Approve (2 workspaces)");
+    expect(lbl.textContent).toBe("Approve 2 workspaces");
 
     // Uncheck remaining rows -> zero default, Approve disabled, alert shown.
     rows[0].check.checked = false;

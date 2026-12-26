@@ -3710,6 +3710,8 @@ describe("H-T4b round 1", () => {
       // the tenant configuration contract and service-binding helpers.
       // "./telemetry" (cloud #1132) is pure Web Crypto + metadata-only schema
       // sanitization for install observability (no node:*, no gates).
+      // "./auth-ui", "./auth-marks" and "./auth-fonts" (open-artifacts#5959)
+      // are static markup, styles and font bytes for the public pages.
       expect(Object.keys(pkg.exports)).toEqual([
         ".",
         "./jobs",
@@ -3718,6 +3720,9 @@ describe("H-T4b round 1", () => {
         "./versions",
         "./shared",
         "./telemetry",
+        "./auth-fonts",
+        "./auth-ui",
+        "./auth-marks",
       ]);
       expect(pkg.exports["./telemetry"].import).toBe("./dist/telemetry.js");
       expect(pkg.exports["./shared"].import).toBe("./dist/shared.js");

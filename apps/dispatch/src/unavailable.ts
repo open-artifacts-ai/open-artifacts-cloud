@@ -1,3 +1,5 @@
+import { bigMark, WORDMARK } from "@oa/provision/auth-marks";
+
 /**
  * The 503 a paused or closing install answers from dispatch itself (design
  * v7 5.5); the install's script is never called. Design's W11 copy, one
@@ -19,37 +21,33 @@ export const CLOSED_COPY: UnavailableCopy = Object.freeze({
   body: "If you use this workspace, ask its admin about it.",
 });
 
-// Design's W11 layout A. Inline styles and SVG only, nothing fetched; the
-// colors are the design tokens (packages/ui tokens.css), light and dark.
+// The v10 design of record (dq3Yp4PywsnN2wrB v5), "Dead ends": the quiet shell
+// with the big mark, whose square shows the state. Inline styles and SVG only,
+// nothing fetched (so the system font), light and dark. It never names the
+// workspace and offers no links. The rules are the mock's, only those this page
+// uses: dispatch's bundle has a size budget.
+const DARK =
+  "color-scheme:dark;--page:#0b0d0f;--matte:#181b1f;--t1:#e9ebee;--t2:#b7bdc6;--mk-ink:#e9ebee;--mk-acc:#7f9cff";
 const STYLE =
-  ":root{color-scheme:light dark;--bg:#ffffff;--fg:#15181c;--muted:#5f6670;--sunken:#eceef1}" +
-  "@media (prefers-color-scheme: dark){:root{--bg:#1c1f23;--fg:#e9ebee;--muted:#9097a1;--sunken:#181a1e}}" +
-  "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;" +
-  "background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,sans-serif}" +
-  "main{max-width:32rem;padding:24px 16px;text-align:center;display:flex;flex-direction:column;align-items:center}" +
-  ".icon{width:40px;height:40px;border-radius:12px;background:var(--sunken);color:var(--muted);" +
-  "display:flex;align-items:center;justify-content:center;margin:0 0 14px}" +
-  "h1{font-size:17px;font-weight:600;line-height:1.3;margin:0 0 6px}" +
-  "p{margin:0;max-width:300px;color:var(--muted)}" +
-  "footer{margin-top:22px;font-size:11.5px;color:var(--muted)}";
-
-// 16px stroke icons, decorative.
-const svg = (d: string) =>
-  `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
-const ICONS = {
-  paused: svg('<path d="M6 3.5v9M10 3.5v9"/>'),
-  closed: svg(
-    '<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>',
-  ),
-} as const;
+  ":root{color-scheme:light dark;--page:#fff;--matte:#eef0f3;--t1:#15181c;--t2:#454c56;--mk-ink:#15181c;--mk-acc:#2350d0}" +
+  `@media (prefers-color-scheme:dark){:root{${DARK}}}` +
+  "*{box-sizing:border-box}h1,p{margin:0}svg{display:block;flex:none}" +
+  "body{margin:0;background:var(--page);color:var(--t1);font:400 16px/1.5 ui-sans-serif,system-ui,sans-serif;-webkit-font-smoothing:antialiased}" +
+  ".q{display:flex;flex-direction:column;min-height:calc(100vh - 16px);margin:8px;padding:25px 52px 24px;border-radius:22px;background:var(--matte)}" +
+  ".wm{height:30px;width:auto;align-self:flex-start}" +
+  "main{width:100%;max-width:440px;margin:0 auto;padding:150px 0 28px}" +
+  ".big{width:64px;height:64px;margin-bottom:30px}.big .fr{fill:var(--mk-ink)}.big .ac{fill:var(--mk-acc)}.big .st{fill:none;stroke:var(--mk-acc);stroke-width:2}" +
+  "h1{font-size:38px;line-height:1.04;font-weight:500;letter-spacing:-.042em;text-wrap:balance}" +
+  "p{margin-top:14px;line-height:1.45;letter-spacing:-.008em;color:var(--t2);text-wrap:pretty}" +
+  "@media (max-width:720px){.q{padding:20px;border-radius:18px}.wm{height:25px}main{padding-top:120px}h1{font-size:33px}}";
 
 const page = (c: UnavailableCopy, mode: "paused" | "closed") =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
   `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+  `<meta name="color-scheme" content="light dark">` +
   `<meta name="robots" content="noindex"><title>${c.title}</title>` +
-  `<style>${STYLE}</style></head><body><main>` +
-  `<div class="icon">${ICONS[mode]}</div><h1>${c.title}</h1>` +
-  `<p>${c.body}</p><footer>Open Artifacts</footer></main></body></html>`;
+  `<style>${STYLE}</style></head><body><div class="q">${WORDMARK}` +
+  `<main>${bigMark(mode)}<h1>${c.title}</h1><p>${c.body}</p></main></div></body></html>`;
 
 const HEADERS = {
   "cache-control": "no-store",

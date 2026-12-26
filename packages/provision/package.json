@@ -49,6 +49,24 @@
       "workerd": "./src/telemetry.ts",
       "import": "./dist/telemetry.js",
       "default": "./dist/telemetry.js"
+    },
+    "./auth-fonts": {
+      "types": "./dist/auth-fonts.d.ts",
+      "workerd": "./src/auth-fonts.ts",
+      "import": "./dist/auth-fonts.js",
+      "default": "./dist/auth-fonts.js"
+    },
+    "./auth-ui": {
+      "types": "./dist/auth-ui.d.ts",
+      "workerd": "./src/auth-ui.ts",
+      "import": "./dist/auth-ui.js",
+      "default": "./dist/auth-ui.js"
+    },
+    "./auth-marks": {
+      "types": "./dist/auth-marks.d.ts",
+      "workerd": "./src/auth-marks.ts",
+      "import": "./dist/auth-marks.js",
+      "default": "./dist/auth-marks.js"
     }
   },
   "files": [

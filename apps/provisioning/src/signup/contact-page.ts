@@ -1,5 +1,5 @@
 // The Business contact page (open-artifacts#2404), served at GET /contact on the
-// sign-up host. It reuses the sign-up page's stylesheet (/app.css, plus the
+// sign-up host. It reuses the sign-up host's contact stylesheet (/contact.css, plus the
 // contact rules in style.ts) and brand shell. Its script is /contact.js (CSP
 // script-src 'self' plus Turnstile) and, like the sign-up page's, writes text
 // only through textContent: no innerHTML. Keep backticks and dollar-brace out
@@ -17,7 +17,7 @@ export const CONTACT_HTML = `<!doctype html>
 <meta name="color-scheme" content="light dark">
 <title>${CONTACT_TITLE}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/contact.css">
 </head>
 <body>
 <div id="app"></div>

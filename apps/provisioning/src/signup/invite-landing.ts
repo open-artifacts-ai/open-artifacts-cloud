@@ -1,6 +1,7 @@
+import { GOOGLE_ICON, splitScreen } from "@oa/provision/auth-ui";
 import type { Env } from "../env.js";
 import { validateInviteCode } from "../routes/referrals.js";
-import { CSS } from "./style.js";
+import { APP_CSS } from "./v10.js";
 
 const esc = (s: string): string =>
   s
@@ -10,92 +11,44 @@ const esc = (s: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-function validPage(
-  inviterName: string,
-  code: string,
-  signupUrl: string,
-): string {
+function page(title: string, body: string, tall = false): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>You're invited to Open Artifacts</title>
+<title>${title}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<style>${CSS}
-.invite-stage{flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;min-height:100vh}
-.invite-card{width:100%;max-width:460px;border-radius:12px;border:1px solid var(--border);background:var(--surface);padding:24px;box-shadow:var(--shadow);display:grid;gap:14px}
-.invite-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font:600 11.5px/1.2 Geist,ui-sans-serif,system-ui,sans-serif;border:1px solid color-mix(in srgb,var(--accent) 45%,var(--border));background:var(--accent-soft);color:var(--accent-fg);white-space:nowrap}
-.invite-heading{margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
-.invite-desc{margin:0;font-size:13px;color:var(--text2)}
-.perk-list{display:grid;gap:8px;padding:11px 12px;border-radius:8px;background:var(--sunken);border:1px solid var(--divider);font-size:12.5px;color:var(--text2)}
-.perk-list strong{color:var(--text)}
-.perk-list code{white-space:nowrap}
-.google-btn{width:100%;height:38px;border-radius:8px;border:1px solid var(--border);background:var(--btn);color:var(--btn-text);font:600 13px/1 Geist,ui-sans-serif,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;text-decoration:none}
-.invite-fine{font-size:11.5px;color:var(--muted);text-align:center}
-.invite-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-.invite-brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
-.invite-mark{width:18px;height:18px;border-radius:5px;background:var(--accent);color:var(--accent-text);font:700 10px/18px Geist,ui-monospace,monospace;text-align:center;display:grid;place-items:center}
-@media(max-width:520px){.invite-card{padding:18px}.invite-heading{font-size:17px}}
-</style>
+<style>${APP_CSS}</style>
 </head>
 <body>
-<div class="invite-stage">
-<div class="invite-card">
-  <div class="invite-top">
-    <span class="invite-brand"><span class="invite-mark">OA</span> Open Artifacts</span>
-    <span class="invite-pill">Invited by ${esc(inviterName)}</span>
-  </div>
-  <div>
-    <h1 class="invite-heading">Skip the waitlist and start with 2 free months</h1>
-    <p class="invite-desc">${esc(inviterName)} shared an invite to create your own Open Artifacts workspace. Publish pages, docs, slides, and designs directly from your AI agents.</p>
-  </div>
-  <div class="perk-list">
-    <div><strong>1. Instant access:</strong> Bypass the beta waitlist with code <code>${esc(code)}</code>.</div>
-    <div><strong>2. 2 months free to start:</strong> Your standard free month plus 1 extra month from ${esc(inviterName)}.</div>
-    <div><strong>3. Your own instance:</strong> Private by default at your own workspace URL.</div>
-  </div>
-  <a href="${esc(signupUrl)}" class="google-btn">Continue with Google</a>
-  <div class="invite-fine">Invite code is claimed when you finish sign-up &middot; One welcome bonus per Google account</div>
-</div>
-</div>
+${splitScreen({ body, tall })}
+<script src="/scene.js"></script>
 </body>
 </html>`;
 }
 
+function validPage(inviterName: string, signupUrl: string): string {
+  const name = esc(inviterName);
+  return page(
+    "You're invited to Open Artifacts",
+    `<h1>${name} sent you 2 free months</h1>
+<p class="lead">Open Artifacts is a place for you and your agents to share context, remember decisions and talk.</p>
+<ul class="perks"><li><b>Start now.</b> This invite skips the waitlist.</li><li><b>2 months free.</b> The usual month, plus one from ${name}.</li><li><b>Your own workspace.</b> Private until you share something.</li></ul>
+<div class="stack invite"><a class="b pri" href="${esc(signupUrl)}">${GOOGLE_ICON}<span>Continue with Google</span></a></div>
+<p class="fine">The invite is used when you finish signing up. One welcome bonus per Google account.</p>`,
+    true,
+  );
+}
+
 function invalidPage(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Open Artifacts</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<style>${CSS}
-.invite-stage{flex:1;display:flex;align-items:center;justify-content:center;padding:24px 16px;min-height:100vh}
-.invite-card{width:100%;max-width:460px;border-radius:12px;border:1px solid var(--border);background:var(--surface);padding:24px;box-shadow:var(--shadow);display:grid;gap:14px}
-.invite-heading{margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.25}
-.invite-desc{margin:0;font-size:13px;color:var(--text2);line-height:1.55}
-.invite-brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
-.invite-mark{width:18px;height:18px;border-radius:5px;background:var(--accent);color:var(--accent-text);font:700 10px/18px Geist,ui-monospace,monospace;text-align:center;display:grid;place-items:center}
-@media(max-width:520px){.invite-card{padding:18px}.invite-heading{font-size:17px}}
-</style>
-</head>
-<body>
-<div class="invite-stage">
-<div class="invite-card">
-  <span class="invite-brand"><span class="invite-mark">OA</span> Open Artifacts</span>
-  <div>
-    <h1 class="invite-heading">This invite link isn't active</h1>
-    <p class="invite-desc">The invite code may have already been used, revoked, or isn't valid. You can still join the regular waitlist to get your own Open Artifacts workspace.</p>
-  </div>
-  <a href="/" class="btn pri" style="width:100%;min-height:38px;text-decoration:none;display:flex;align-items:center;justify-content:center">Join the waitlist</a>
-</div>
-</div>
-</body>
-</html>`;
+  return page(
+    "Open Artifacts",
+    `<h1>This invite isn't active</h1>
+<p class="lead">It may have been used, withdrawn or mistyped. You can still join the waitlist for your own workspace.</p>
+<div class="stack"><a class="b pri" href="/">Join the waitlist</a></div>`,
+  );
 }
 
 const html = (body: string, status = 200) =>
@@ -110,6 +63,8 @@ const html = (body: string, status = 200) =>
 const INVITE_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
+  "script-src 'self'",
+  "font-src 'self'",
   "img-src 'self' data:",
   "frame-ancestors 'none'",
   "base-uri 'none'",
@@ -131,7 +86,7 @@ export async function inviteLanding(env: Env, code: string): Promise<Response> {
 
   const signupOrigin = `https://signup.${env.APP_DOMAIN}`;
   const signupUrl = `${signupOrigin}/?invite=${encodeURIComponent(code)}`;
-  const r = html(validPage(result.inviterName, code, signupUrl));
+  const r = html(validPage(result.inviterName, signupUrl));
   r.headers.set("content-security-policy", INVITE_CSP);
   return r;
 }

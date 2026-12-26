@@ -141,9 +141,9 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
 }
 
 const STAGE_HEADING: Record<string, RegExp> = {
-  queued: /^Setting up acme\.open-artifacts\.app$/,
-  waiting_cap: /^Setting up acme\.open-artifacts\.app$/,
-  creating: /^Setting up acme\.open-artifacts\.app$/,
+  queued: /^Setting up acme$/,
+  waiting_cap: /^Setting up acme$/,
+  creating: /^Setting up acme$/,
   ready: /^Log in$/,
   failed: /^We couldn't set up acme\.open-artifacts\.app$/,
 };
@@ -160,7 +160,7 @@ for (const [stage, heading] of Object.entries(STAGE_HEADING)) {
     expect(await panel.evaluate((p) => p.firstElementChild?.tagName)).toBe(
       "H1",
     );
-    if (stage === "failed")
+    if (stage !== "ready")
       await expect(panel.locator(".steps li")).toHaveCount(3);
     else await expect(panel.locator(".steps")).toHaveCount(0);
     if (stage === "failed") {
@@ -178,6 +178,9 @@ test("failed: Try again returns to the form", async ({ page }) => {
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.locator("h1")).toHaveText("Choose your address");
 });
+
+const SETUP_LEAD =
+  "This usually takes about 5 minutes. You can close this tab. We'll email you when it's ready.";
 
 const creating = (stage: string) => ({
   status: 200,
@@ -213,16 +216,14 @@ test("poll: skips while hidden, polls at once when the tab returns", async ({
       return creating(stage);
     },
   });
-  await expect(page.locator(".panel .addr")).toHaveText(
-    "Creating acme.open-artifacts.app\u2026",
-  );
+  await expect(page.locator(".panel .lead")).toHaveText(SETUP_LEAD);
   await setHidden(page, true);
   const hiddenAt = calls;
   await page.clock.runFor(15000);
   expect(calls).toBe(hiddenAt);
   stage = "waiting_cap";
   await setHidden(page, false);
-  await expect(page.locator(".panel .addr")).toHaveText(
+  await expect(page.locator(".panel .lead")).toHaveText(
     "Lots of people are signing up right now. You're in line, and it starts on its own.",
   );
 });
@@ -237,9 +238,7 @@ test("poll: notice after 3 failures, cleared on the next success", async ({
     stage: "queued",
     signup: () => (fail ? { status: 503 } : creating("queued")),
   });
-  await expect(page.locator(".panel .addr")).toHaveText(
-    "Creating acme.open-artifacts.app\u2026",
-  );
+  await expect(page.locator(".panel .lead")).toHaveText(SETUP_LEAD);
   fail = true;
   await tick(page);
   await tick(page);
@@ -263,9 +262,7 @@ test("poll: a 429 counts as a failure and keeps the stage", async ({
     stage: "queued",
     signup: () => (bad ? { status: 429 } : creating("queued")),
   });
-  await expect(page.locator("h1")).toHaveText(
-    "Setting up acme.open-artifacts.app",
-  );
+  await expect(page.locator("h1")).toHaveText("Setting up acme");
   bad = true;
   await tick(page);
   await tick(page);
@@ -273,9 +270,7 @@ test("poll: a 429 counts as a failure and keeps the stage", async ({
   await expect(page.getByRole("status")).toHaveText(
     "Can't reach the server. Retrying\u2026",
   );
-  await expect(page.locator("h1")).toHaveText(
-    "Setting up acme.open-artifacts.app",
-  );
+  await expect(page.locator("h1")).toHaveText("Setting up acme");
 });
 
 for (const [name, gonesResp] of [
@@ -290,9 +285,7 @@ for (const [name, gonesResp] of [
       stage: "queued",
       signup: () => (gone ? gonesResp : creating("queued")),
     });
-    await expect(page.locator("h1")).toHaveText(
-      "Setting up acme.open-artifacts.app",
-    );
+    await expect(page.locator("h1")).toHaveText("Setting up acme");
     gone = true;
     await tick(page);
     await expect(page.locator("h1")).toHaveText("Choose your address");
@@ -306,9 +299,7 @@ test("poll: a 401 goes to sign-in", async ({ page }) => {
     stage: "queued",
     signup: () => (expired ? { status: 401 } : creating("queued")),
   });
-  await expect(page.locator(".panel .addr")).toHaveText(
-    "Creating acme.open-artifacts.app\u2026",
-  );
+  await expect(page.locator(".panel .lead")).toHaveText(SETUP_LEAD);
   expired = true;
   await tick(page);
   await expect(page.locator("h1")).toHaveText("Sign up or log in");
@@ -352,7 +343,7 @@ test("closed view reads exactly, newcomer first", async ({ page }) => {
   await mount(page, { open: false });
   await expect(page.locator("h1")).toHaveText("Sign-ups are closed for now");
   await expect(page.locator(".panel > p").first()).toHaveText(
-    "We're not opening new instances yet. You can run Open Artifacts yourself today, free and open source.",
+    "We're not opening new workspaces yet. You can run Open Artifacts yourself today.",
   );
   const run = page.getByRole("link", { name: "Run it yourself" });
   await expect(run).toHaveAttribute(
@@ -361,15 +352,15 @@ test("closed view reads exactly, newcomer first", async ({ page }) => {
   );
   await expect(run).toHaveClass(/pri/);
   await expect(page.locator(".or")).toHaveText("or");
-  await expect(page.getByLabel("Already have an instance?")).toBeVisible();
+  await expect(page.getByLabel("Already have a workspace?")).toBeVisible();
   const go = page.getByRole("button", { name: "Go to it" });
   await expect(go).not.toHaveClass(/pri/);
   await expect(page.locator(".panel .muted.small")).toHaveText(
-    "It runs on your own Cloudflare account.",
+    "It's open source and runs on your own account.",
   );
-  // The Cloudflare line sits right under "Run it yourself", before "or".
-  await expect(run.locator("xpath=following-sibling::*[1]")).toHaveText(
-    "It runs on your own Cloudflare account.",
+  // The account line sits right under "Run it yourself", before "or".
+  await expect(run.locator("xpath=../following-sibling::*[1]")).toHaveText(
+    "It's open source and runs on your own account.",
   );
   // Focus order follows the visual order: link, field, button.
   await page.keyboard.press("Tab");
@@ -391,7 +382,7 @@ test("closed view reads exactly, newcomer first", async ({ page }) => {
   );
 });
 
-test("closed view: the Cloudflare line is left-aligned under the button, like the column", async ({
+test("closed view: the account line is left-aligned under the button, like the column", async ({
   page,
 }) => {
   await mount(page, { open: false });
@@ -401,15 +392,15 @@ test("closed view: the Cloudflare line is left-aligned under the button, like th
   );
 });
 
-test("footer links: Docs, Hosted and GitHub; no support@ anywhere", async ({
+test("footer links: Docs, Privacy and Terms; no support@ anywhere", async ({
   page,
 }) => {
   await mount(page, { me: true, stage: "failed" });
-  const links = page.locator(".top .links a");
-  await expect(links).toHaveText(["Docs", "Hosted", "GitHub"]);
+  const links = page.locator(".foot a");
+  await expect(links).toHaveText(["Docs", "Privacy", "Terms"]);
   await expect(links.nth(1)).toHaveAttribute(
     "href",
-    "https://docs.open-artifacts.com/technical-details/hosted",
+    "https://open-artifacts.com/privacy/",
   );
   await expect(
     page.getByRole("link", { name: "Email support" }),
@@ -417,7 +408,7 @@ test("footer links: Docs, Hosted and GitHub; no support@ anywhere", async ({
 });
 
 const JOIN_LEAD =
-  "We're letting people in a few at a time. Join the waitlist and we'll email you when it's your turn.";
+  "We're letting people in a few at a time. We'll email you when it's your turn.";
 
 test("beta: waitlist shows the join screen, a note is sent, then on the list", async ({
   page,
@@ -527,13 +518,13 @@ test("beta: create answering 403 not_invited (a race) shows the join screen", as
     free: ["acme"],
     createReason: "not_invited",
   });
-  await page.getByRole("button", { name: "Create my instance" }).click();
+  await page.getByRole("button", { name: "Create my workspace" }).click();
   await expect(page.locator("h1")).toHaveText(
     "Open Artifacts is in private beta",
   );
 });
 
-test("closed view: field and Go to it read as one group (10px)", async ({
+test("closed view: field and Go to it read as one group (8px)", async ({
   page,
 }) => {
   for (const size of [
@@ -542,12 +533,12 @@ test("closed view: field and Go to it read as one group (10px)", async ({
   ]) {
     await page.setViewportSize(size);
     await mount(page, { open: false });
-    const f = await page.locator(".field .inp").boundingBox();
+    const f = await page.locator(".field .in").boundingBox();
     const b = await page
       .getByRole("button", { name: "Go to it" })
       .boundingBox();
     if (!f || !b) throw new Error("no boxes");
-    expect(Math.round(b.y - (f.y + f.height))).toBe(10);
+    expect(Math.round(b.y - (f.y + f.height))).toBe(8);
   }
 });
 
@@ -573,23 +564,20 @@ for (const scheme of ["light", "dark"] as const)
   }) => {
     await page.emulateMedia({ colorScheme: scheme });
     await mount(page, { me: false });
-    const mark = page.locator("header.top svg.mark");
-    await expect(mark).toHaveCount(1);
-    await expect(mark).toHaveAttribute("viewBox", "0 0 32 32");
-    await expect(mark).toHaveAttribute("aria-hidden", "true");
-    await expect(page.locator("header.top .logo")).toHaveCount(0);
-    await expect(page.locator("header.top")).toContainText("Open Artifacts");
-    const box = await mark.boundingBox();
-    expect(box?.width).toBe(20);
-    // frame follows the text colour, corners and artifact the accent
-    const fills = await mark.evaluate((m) => ({
-      f: getComputedStyle(m.querySelector(".f") as Element).fill,
-      a: getComputedStyle(m.querySelector(".a") as Element).fill,
-    }));
+    const mark = page.locator(".entry svg.wm");
+    await expect(mark).toBeVisible();
+    await expect(mark).toHaveAttribute("aria-label", "Open Artifacts");
+    expect((await mark.boundingBox())?.height).toBe(30);
+    // letters and frame follow the text colour, corners and square the accent
+    const fills = await mark.evaluate((m) =>
+      [...m.querySelectorAll("path")]
+        .slice(0, 2)
+        .map((p) => getComputedStyle(p).fill),
+    );
     expect(fills).toEqual(
       scheme === "light"
-        ? { f: "rgb(21, 24, 28)", a: "rgb(35, 80, 208)" }
-        : { f: "rgb(233, 235, 238)", a: "rgb(127, 156, 255)" },
+        ? ["rgb(21, 24, 28)", "rgb(35, 80, 208)"]
+        : ["rgb(233, 235, 238)", "rgb(127, 156, 255)"],
     );
     const icon = signupStatic(
       new Request(`${ORIGIN}/favicon.svg`),
@@ -611,7 +599,7 @@ test("first screen: only Google, no address field", async ({ page }) => {
   ).toBeVisible();
   await expect(page.locator("input")).toHaveCount(0);
   await expect(page.locator(".panel p.lead").first()).toHaveText(
-    "Use your Google account. If you already have an instance, we'll take you to it.",
+    "Use your Google account. If you already have a workspace, we'll take you to it.",
   );
 });
 
@@ -622,9 +610,7 @@ test("address step: only free suggestions show, the first is prefilled", async (
   await expect(page.locator("h1")).toHaveText("Choose your address");
   await expect(page.locator(".chips .chip")).toHaveText(["ada", "acme-team"]);
   await expect(page.locator("#slug")).toHaveValue("ada");
-  await expect(page.locator(".help")).toHaveText(
-    "ada.open-artifacts.app is available",
-  );
+  await expect(page.locator(".help")).toHaveText("ada is available");
   await expect(page.locator(".chip.sel")).toHaveText("ada");
   await page.getByRole("button", { name: "acme-team" }).click();
   await expect(page.locator("#slug")).toHaveValue("acme-team");
@@ -666,16 +652,14 @@ test("address step: create starts from here", async ({ page }) => {
       body: "{}",
     });
   });
-  const btn = page.getByRole("button", { name: "Create my instance" });
+  const btn = page.getByRole("button", { name: "Create my workspace" });
   await expect(btn).toBeEnabled();
   await btn.click();
-  await expect(page.locator("h1")).toHaveText(
-    /^Setting up acme\.open-artifacts\.app$/,
-  );
+  await expect(page.locator("h1")).toHaveText("Setting up acme");
   expect(posted).toMatchObject({ slug: "acme", turnstile: "tok" });
 });
 
-test("loading: status line follows the stage, no step list", async ({
+test("loading: the lead follows the stage, the steps stay", async ({
   page,
 }) => {
   await page.clock.install();
@@ -685,29 +669,21 @@ test("loading: status line follows the stage, no step list", async ({
     stage: "queued",
     signup: () => creating(stage),
   });
-  await expect(page.locator(".panel .addr")).toHaveText(
-    "Creating acme.open-artifacts.app\u2026",
-  );
-  await expect(page.locator(".panel .hint")).toHaveText(
-    "This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically.",
-  );
-  await expect(page.locator(".steps")).toHaveCount(0);
-  await expect(page.locator(".anim")).toHaveCount(1);
+  await expect(page.locator(".panel .lead")).toHaveText(SETUP_LEAD);
+  await expect(page.locator(".steps li")).toHaveText([
+    "Done: Address reserved",
+    "In progress: Creating your workspace",
+    "Not started: Sending your welcome email",
+  ]);
   stage = "waiting_cap";
   await tick(page);
-  await expect(page.locator(".panel .addr")).toHaveText(
+  await expect(page.locator(".panel .lead")).toHaveText(
     "Lots of people are signing up right now. You're in line, and it starts on its own.",
   );
-  await expect(page.locator(".panel .hint")).toHaveCount(0);
-  // the animation survives a status update (not rebuilt)
-  await expect(page.locator(".anim")).toHaveCount(1);
-  await expect(page.locator(".verb")).toContainText("Margin-noting");
-  await page.clock.runFor(2300);
-  await expect(page.locator(".verb")).toContainText("Inking");
-  // the wait-time line returns once the signup leaves the line
+  await expect(page.locator(".steps li")).toHaveCount(3);
   stage = "queued";
   await tick(page);
-  await expect(page.locator(".panel .hint")).toHaveCount(1);
+  await expect(page.locator(".panel .lead")).toHaveText(SETUP_LEAD);
 });
 
 // open-artifacts#2350: go straight in when creation finishes.
@@ -749,7 +725,7 @@ test("a completed create opens the workspace directly without a status poll", as
       return { status: 200, body: { stage: "none", gate: "allowed" } };
     },
   });
-  await page.getByRole("button", { name: "Create my instance" }).click();
+  await page.getByRole("button", { name: "Create my workspace" }).click();
   await page.waitForURL(HANDOFF);
   expect(hits).toEqual([HANDOFF]);
   expect(reads).toBe(1);
@@ -766,16 +742,14 @@ test("ready: the transition from in progress opens the instance by hand-off", as
     stage: "creating",
     signup: () => creating(stage),
   });
-  await expect(page.locator("h1")).toHaveText(
-    "Setting up acme.open-artifacts.app",
-  );
+  await expect(page.locator("h1")).toHaveText("Setting up acme");
   stage = "ready";
   await tick(page);
   await page.waitForURL(HANDOFF);
   expect(hits).toEqual([HANDOFF]);
 });
 
-test("ready: the Open your instance fallback shows only after 3 s on the page", async ({
+test("ready: the Open your workspace fallback shows only after 3 s on the page", async ({
   page,
 }) => {
   await page.clock.install();
@@ -786,9 +760,7 @@ test("ready: the Open your instance fallback shows only after 3 s on the page", 
     stage: "creating",
     signup: () => creating(stage),
   });
-  await expect(page.locator("h1")).toHaveText(
-    "Setting up acme.open-artifacts.app",
-  );
+  await expect(page.locator("h1")).toHaveText("Setting up acme");
   stage = "ready";
   await tick(page);
   const dom = () =>
@@ -805,7 +777,7 @@ test("ready: the Open your instance fallback shows only after 3 s on the page", 
   await page.clock.runFor(2000);
   expect((await dom()).btn).toEqual([]);
   await page.clock.runFor(1000);
-  expect((await dom()).btn).toEqual(["Open your instance"]);
+  expect((await dom()).btn).toEqual(["Open your workspace"]);
   expect(page.url()).toBe(`${ORIGIN}/`);
 });
 
@@ -818,7 +790,7 @@ test("returning owner: goes straight in, no checklist, button after 3 s, once pe
   const dom = () =>
     page.evaluate(() => ({
       h1: document.querySelector("h1")?.textContent,
-      line: document.querySelector(".panel p")?.textContent,
+      line: document.querySelector(".panel .lead")?.textContent,
       who: document.querySelector(".panel .who")?.textContent,
       steps: document.querySelectorAll(".steps").length,
       btn: [...document.querySelectorAll("a.btn")].map((a) => a.textContent),
@@ -856,21 +828,71 @@ test("returning owner: the hand-off navigates to the instance", async ({
   expect(hits).toEqual([HANDOFF]);
 });
 
-test("loading: reduced motion shows the static mark, no rotation", async ({
+// The v10 Layers picture (dq3Yp4PywsnN2wrB v5, "Motion" and "Phone").
+const animations = (page: Page) =>
+  page.evaluate(() =>
+    (document.querySelector(".scene") as Element)
+      .getAnimations({ subtree: true })
+      .map((a) => a.playState),
+  );
+
+for (const size of [
+  { width: 1280, height: 820 },
+  { width: 390, height: 844 },
+]) {
+  test(`picture ${size.width}px: moves, pauses, and does not restart between steps`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(size);
+    const v = await mount(page, { me: true, free: ["acme"] });
+    await expect(page.locator(".scene")).toHaveClass(/\ban\b/);
+    expect(await animations(page)).toContain("running");
+    const scene = await page.locator(".scene svg").elementHandle();
+    await page.getByRole("button", { name: "Back" }).click();
+    await expect(page.locator("h1")).toHaveText("Continue to Open Artifacts");
+    expect(await scene?.evaluate((e) => e.isConnected)).toBe(true);
+    await page.getByRole("button", { name: "Pause animation" }).click();
+    await expect.poll(() => animations(page)).not.toContain("running");
+    await page.getByRole("button", { name: "Play animation" }).click();
+    await expect.poll(() => animations(page)).toContain("running");
+    expect(v).toEqual([]);
+  });
+
+  test(`picture ${size.width}px: reduced motion starts still, the button plays it`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(size);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await mount(page, { me: false });
+    const play = page.getByRole("button", { name: "Play animation" });
+    await expect(play).toBeVisible();
+    // Labelled on the desktop tile; a round icon button on the phone band.
+    await expect(play.locator("span")).toBeVisible({
+      visible: size.width > 720,
+    });
+    expect(await animations(page)).toEqual([]);
+    await play.click();
+    await expect.poll(() => animations(page)).toContain("running");
+    await expect(
+      page.getByRole("button", { name: "Pause animation" }),
+    ).toBeVisible();
+  });
+}
+
+test("phone: the sky is a 148px band above the form, without people or labels", async ({
   page,
 }) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.clock.install();
-  await mount(page, { me: true, stage: "creating" });
-  await expect(page.locator(".slot .a1")).toHaveCount(1);
-  await expect(page.locator(".slot")).toHaveClass(/\bin\b/);
-  await page.clock.runFor(10000);
-  await expect(page.locator(".slot .a1")).toHaveCount(1);
-  await expect(page.locator(".verb")).toContainText("Bookbinding");
-  const anim = await page
-    .locator(".a1 .fr, .a1 .sq, .a1 .cn, .verb .w")
-    .evaluateAll((els) => els.map((e) => getComputedStyle(e).animationName));
-  expect(anim.every((a) => a === "none")).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mount(page, { me: false });
+  const sky = await page.locator(".sky").boundingBox();
+  const h1 = await page.locator("h1").boundingBox();
+  expect(sky?.height).toBe(148);
+  expect(h1?.y).toBeGreaterThan(148);
+  await expect(page.locator(".scene .lbl").first()).toBeHidden();
+  await expect(page.locator(".scene .pop").first()).toBeHidden();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
 });
 
 const SHOTS = process.env.SHOTS_DIR;
@@ -935,7 +957,7 @@ const STATES: Record<string, Sc & { act?: (p: Page) => Promise<void> }> = {
     createReady: true,
     signup: () => ({ status: 200, body: { stage: "none", gate: "allowed" } }),
     act: async (p) => {
-      await p.getByRole("button", { name: "Create my instance" }).click();
+      await p.getByRole("button", { name: "Create my workspace" }).click();
       await p.locator("h1").filter({ hasText: "Ready. Opening" }).waitFor();
     },
   },
@@ -944,7 +966,7 @@ const STATES: Record<string, Sc & { act?: (p: Page) => Promise<void> }> = {
     signup: (n) => creating(n === 1 ? "creating" : "ready"),
     act: async (p) => {
       await p
-        .getByRole("link", { name: "Open your instance" })
+        .getByRole("link", { name: "Open your workspace" })
         .waitFor({ timeout: 15000 });
     },
   },

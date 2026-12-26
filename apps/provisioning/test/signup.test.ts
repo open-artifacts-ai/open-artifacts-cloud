@@ -853,7 +853,7 @@ describe("GET /api/v1/slugs/:slug and /api/v1/signup", () => {
 describe("signup_limit refusal copy", () => {
   it("points to the published contact as a mailto link", () => {
     expect(CLIENT_JS).toContain(
-      "You already have an Open Artifacts instance with this Google account. Need help? Email ",
+      "You already have an Open Artifacts workspace with this Google account. Need help? Email ",
     );
     expect(CLIENT_JS).toContain('var HELP_EMAIL = "hello@open-artifacts.com"');
     expect(CLIENT_JS).toContain('href: "mailto:" + HELP_EMAIL');
@@ -874,14 +874,14 @@ describe("CSP: no inline styles on the sign-up page", () => {
 
   it("the waiting copy promises the open, not a tab to keep (open-artifacts#2350)", () => {
     expect(CLIENT_JS).toContain(
-      "This usually takes about 5 minutes. Feel free to grab a coffee or close this tab: we'll email you as soon as it's ready, or leave this tab open and it will load automatically.",
+      "This usually takes about 5 minutes. You can close this tab. We'll email you when it's ready.",
     );
     expect(CLIENT_JS).not.toContain("Keep this tab open");
   });
 
   it("every stage keeps a heading: no empty header branch", () => {
     for (const t of [
-      '"Setting up ", nw(hostName)',
+      '"Setting up ", g.slug',
       '"Ready. Opening ", nw(hostName)',
       '"You have ", nw(hostName)',
       '"We couldn\'t set up ", nw(hostName)',

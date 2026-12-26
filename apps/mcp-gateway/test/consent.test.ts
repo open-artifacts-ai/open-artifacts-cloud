@@ -168,8 +168,8 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
     const h = c.html;
     expect(h).toMatch(/^<!doctype html>/);
     for (const cls of [
-      'class="oauth-viewport"',
-      'class="oauth-header"',
+      'class="tiles quiet"',
+      'class="qh"',
       'class="consent-card"',
       'class="client-row"',
       'class="card-h1"',
@@ -177,15 +177,16 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
       'class="perm-list"',
       'class="sec-note"',
       'class="actions"',
-      'class="foot-line"',
     ])
       expect(h).toContain(cls);
     expect(h).toContain("Connect Claude to Open Artifacts");
     expect(h).toContain('Redirects to <span class="mono">claude.ai</span>');
-    expect(h).toContain('<use href="#logo-claude"/>');
+    expect(h).toContain('fill="#D97757"');
     expect(h).toContain("Publish and read artifacts as you");
-    expect(h).toContain("Manage live data");
-    expect(h).toContain("Delete and share as you");
+    expect(h).toContain("Read and change live data in your pages");
+    expect(h).toContain(
+      "Delete and share artifacts as you, including public links",
+    );
     expect(h).toContain("Only approve if you just started this from Claude.");
     expect(h).toContain("Custom or self-hosted domain");
     expect(h).toContain('name="decision" value="approve"');
@@ -193,9 +194,9 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
     expect(h).toContain("Must be a public HTTPS Open Artifacts instance");
     expect(h).not.toContain('role="alert"');
     // Light and dark tokens, both.
-    expect(h).toContain("--oa-bg: #eef0f3;");
-    expect(h).toContain("@media (prefers-color-scheme: dark)");
-    expect(h).toContain("--oa-bg: #131518;");
+    expect(h).toContain("--matte:#eef0f3");
+    expect(h).toContain("@media (prefers-color-scheme:dark)");
+    expect(h).toContain("--matte:#181b1f");
     expect(h).toContain("mcp.example-gateway.test");
   });
 
@@ -284,7 +285,7 @@ describe("GET /oauth/authorize: the DoR consent page", () => {
     // No client_name: the redirect host names the client, without Claude's mark.
     const h = await res.text();
     expect(h).toContain("Connect 127.0.0.1:33418 to Open Artifacts");
-    expect(h).not.toContain('<use href="#logo-claude"/>');
+    expect(h).not.toContain('fill="#D97757"');
   });
 
   it("escapes every client-controlled value (client_name, state, scope)", async () => {
