@@ -21,6 +21,13 @@ import { BROKER_GOOGLE_CLIENT_ID } from "./google.js";
 import { readCookie } from "./session.js";
 import { openInstance } from "./signup-open.js";
 import {
+  callbackExtraProvider,
+  type ExtraProviderDeps,
+  isExtraSignupProvider,
+  isGoogleSignupEnabled,
+  startExtraProvider,
+} from "./signup-providers.js";
+import {
   clearSignupFlowCookie,
   clearSignupSessionCookie,
   createSignupSession,
@@ -47,6 +54,10 @@ const TICKET_LIFETIME_MS = 5 * 60_000;
 export type SignupSigninDeps = {
   now: () => number;
   jwks?: Parameters<typeof verifyGoogleIdTokenAnyDomain>[0]["jwks"];
+  exchange?: ExtraProviderDeps["exchange"];
+  microsoftJwks?: ExtraProviderDeps["microsoftJwks"];
+  appleJwks?: ExtraProviderDeps["appleJwks"];
+  fetch?: typeof fetch;
 };
 const DEFAULTS: SignupSigninDeps = { now: () => Date.now() };
 
@@ -87,6 +98,7 @@ async function start(
   env: Env,
   d: SignupSigninDeps,
 ): Promise<Response> {
+  if (!isGoogleSignupEnabled(env)) return errorResponse("not_found");
   const key = env.SIGNUP_BROKER_KEY;
   if (!key) return errorResponse("unavailable");
   const lim = await limited(req, env);
@@ -107,6 +119,7 @@ async function start(
         : "/",
     reauth: false,
     exp: now + FLOW_TTL_MS,
+    provider: "google",
   });
   const ticket = await signBrokerTicket(key, {
     install: SIGNUP_PRINCIPAL_ID,
@@ -160,6 +173,7 @@ async function callback(
   env: Env,
   d: SignupSigninDeps,
 ): Promise<Response> {
+  if (!isGoogleSignupEnabled(env)) return errorResponse("not_found");
   if (!env.SIGNUP_BROKER_KEY) return errorResponse("unavailable");
   const lim = await limited(req, env);
   if (lim) return lim;
@@ -167,7 +181,11 @@ async function callback(
   const q = new URL(req.url).searchParams;
   const flow = await readFlow(env, readCookie(req, SIGNUP_FLOW_COOKIE), now);
   const target = flow?.return === "/sharing" ? "/sharing" : "/";
-  if (!flow || q.get("state") !== flow.state) {
+  if (
+    !flow ||
+    (flow.provider !== undefined && flow.provider !== "google") ||
+    q.get("state") !== flow.state
+  ) {
     await refuse(env, "signin", "unauthenticated", req);
     return failed(env, "expired", target);
   }
@@ -271,8 +289,26 @@ export function signupAuthRoute(
 ): Promise<Response> | null {
   const d = { ...DEFAULTS, ...deps };
   if (req.method === "GET" && path === "/auth/start") return start(req, env, d);
+  if (req.method === "GET" && path.startsWith("/auth/start/")) {
+    const provider = path.slice("/auth/start/".length);
+    if (provider === "google") return start(req, env, d);
+    if (isExtraSignupProvider(provider))
+      return startExtraProvider(provider, req, env, d);
+    return null;
+  }
   if (req.method === "GET" && path === "/auth/callback/google")
     return callback(req, env, d);
+  if (
+    (req.method === "GET" || req.method === "POST") &&
+    path.startsWith("/auth/callback/")
+  ) {
+    const provider = path.slice("/auth/callback/".length);
+    if (isExtraSignupProvider(provider)) {
+      if (provider !== "apple" && req.method !== "GET") return null;
+      return callbackExtraProvider(provider, req, env, d);
+    }
+    return null;
+  }
   if (req.method === "POST" && path === "/auth/open")
     return openInstance(req, env, d.now());
   if (req.method === "POST" && path === "/auth/logout")

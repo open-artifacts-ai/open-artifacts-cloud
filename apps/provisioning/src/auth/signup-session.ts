@@ -13,6 +13,13 @@ import { readCookie, SESSION_TTL_MS, sessionHash } from "./session.js";
 
 export const SIGNUP_COOKIE = "__Host-oa-signup";
 export const SIGNUP_FLOW_COOKIE = "__Host-oa-signup-flow";
+/**
+ * Dedicated Apple form_post flow cookie (open-artifacts#5958): SameSite=None
+ * is required so browsers attach it on Apple's cross-site POST to
+ * `/auth/callback/apple`, while the `__Host-` prefix (Path=/, Secure, no
+ * Domain) prevents cookie-tossing from sibling tenant subdomains.
+ */
+export const SIGNUP_APPLE_FLOW_COOKIE = "__Host-oa-signup-apple-flow";
 const SID_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export const signupHost = (env: Env) => `signup.${env.APP_DOMAIN}`;
@@ -27,6 +34,32 @@ export const signupFlowCookie = (value: string) =>
   `${SIGNUP_FLOW_COOKIE}=${value}; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=Lax`;
 export const clearSignupFlowCookie = () =>
   `${SIGNUP_FLOW_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`;
+// None + __Host- (Path=/, Secure, no Domain): sent on Apple's cross-site
+// form_post and immune to cookie-tossing from tenant subdomains.
+export const signupAppleFlowCookie = (value: string) =>
+  `${SIGNUP_APPLE_FLOW_COOKIE}=${value}; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=None`;
+export const clearSignupAppleFlowCookie = () =>
+  `${SIGNUP_APPLE_FLOW_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=None`;
+
+export type SignupAuthProvider = "google" | "microsoft" | "github" | "apple";
+
+export function authProviderOfSub(sub: string): SignupAuthProvider {
+  if (sub.startsWith("ms:")) return "microsoft";
+  if (sub.startsWith("gh:")) return "github";
+  if (sub.startsWith("apple:")) return "apple";
+  return "google";
+}
+
+/**
+ * Whether this signup provider's callback proves verified mailbox ownership:
+ * Google (`email_verified: true`), GitHub (`/user/emails` `verified: true`),
+ * and Apple (`email_verified: true`) do; Microsoft (`xms_edov`/MSA) does not.
+ */
+export function isMailboxVerifiedProvider(
+  provider: SignupAuthProvider,
+): boolean {
+  return provider === "google" || provider === "github" || provider === "apple";
+}
 
 /** Inserts a sign-up session; the sid goes only into the cookie. */
 export async function createSignupSession(
@@ -107,6 +140,7 @@ export async function signupPrincipal(
   if (!s) return refusal("unauthenticated");
   const { row, sid } = s;
   const key = `user:${row.sub}`;
+  const authProvider = authProviderOfSub(row.sub);
   return {
     kind: "user",
     actorKey: key,
@@ -115,6 +149,8 @@ export async function signupPrincipal(
     scopes: [],
     email: row.email,
     sub: row.sub,
+    authProvider,
+    emailVerified: isMailboxVerifiedProvider(authProvider),
     ...(row.hd ? { hd: row.hd } : {}),
     authAt: row.auth_at,
     session: {

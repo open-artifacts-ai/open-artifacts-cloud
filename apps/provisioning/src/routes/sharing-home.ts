@@ -166,6 +166,7 @@ export async function sharingHome(req: Request, env: Env, nowMs: number) {
     isRefusal(p) ||
     !p.email ||
     !p.sub ||
+    p.authProvider !== "google" ||
     !googleEvidenceStrong(p.email, true, p.hd)
   )
     return empty(401);

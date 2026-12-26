@@ -1,0 +1,167 @@
+import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
+import type { Env } from "../env.js";
+import type { Principal } from "../principal.js";
+import { liveClaim } from "../routes/create.js";
+import { checkInviteClaimable } from "../routes/referrals.js";
+import { stores } from "../routes/sharing-home.js";
+import { admission } from "./gate.js";
+
+// Multi-workspace chooser lookup for signup.<app> (open-artifacts#5958,
+// DoR dq3Yp4PywsnN2wrB v8 `choose`). Only authenticated signup users reach
+// this endpoint; fail closed (404) unless SIGNUP_WORKSPACE_CHOOSER === "1".
+
+export interface SignupWorkspace {
+  installId: string;
+  name: string;
+  slug: string;
+  host: string;
+  status: "active" | "paused";
+  owned: boolean;
+}
+
+type DbRow = {
+  id: string;
+  slug: string;
+  app_host: string;
+  serving_mode: string;
+};
+
+/** Clean human display name from a workspace slug when no display name is stored in platform DB. */
+export function workspaceDisplayName(slug: string): string {
+  return slug
+    .split("-")
+    .filter(Boolean)
+    .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+// Ownership precedence matches routes/reads.ts: lifecycle owner_sub wins when
+// present; historical self-serve signup owner_sub applies only when lifecycle
+// owner_sub is absent. Suspended installs are never shown as paused.
+const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
+FROM installs i
+JOIN install_lifecycle l ON l.install_id = i.id
+WHERE COALESCE(
+    l.owner_sub,
+    (SELECT s.owner_sub FROM signups s
+     WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.status = 'ready'
+     ORDER BY s.created_at DESC, s.signup_id DESC LIMIT 1)
+  ) = ?1
+  AND l.deleted_at IS NULL
+  AND l.suspended_at IS NULL
+  AND i.state IN ('active', 'upgrading')
+  AND l.serving_mode IN ('serving', 'paused')
+ORDER BY i.slug LIMIT 50`;
+
+const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
+FROM member_index m
+JOIN installs i ON i.id = m.install_id
+JOIN install_lifecycle l ON l.install_id = i.id
+WHERE m.store_hash = ?1
+  AND m.status = 'active'
+  AND l.deleted_at IS NULL
+  AND l.suspended_at IS NULL
+  AND i.state IN ('active', 'upgrading')
+  AND l.serving_mode IN ('serving', 'paused')
+ORDER BY i.slug LIMIT 50`;
+
+const statusOf = (r: DbRow): "active" | "paused" =>
+  r.serving_mode === "paused" ? "paused" : "active";
+
+/**
+ * Lists every non-deleted, non-suspended active or paused workspace the
+ * signed-in signup user owns or (for Google sessions with strong mailbox
+ * evidence) actively belongs to via member_index.
+ */
+export async function listSignupWorkspaces(
+  env: Env,
+  p: Principal,
+): Promise<SignupWorkspace[]> {
+  const byId = new Map<string, SignupWorkspace>();
+
+  if (p.sub) {
+    const owned = await env.PLATFORM_DB.prepare(OWNED_SQL)
+      .bind(p.sub)
+      .all<DbRow>();
+    for (const r of owned.results) {
+      byId.set(r.id, {
+        installId: r.id,
+        name: workspaceDisplayName(r.slug),
+        slug: r.slug,
+        host: r.app_host,
+        status: statusOf(r),
+        owned: true,
+      });
+    }
+  }
+
+  // Only Google sessions carry Google mailbox evidence (hd / Gmail); never pass
+  // non-Google identities through googleEvidenceStrong for email-based lookups.
+  const email = p.email ? normalizeEmail(p.email) : null;
+  if (
+    p.authProvider === "google" &&
+    p.emailVerified !== false &&
+    email &&
+    googleEvidenceStrong(email, true, p.hd)
+  ) {
+    const hashes = await stores(env, [email]).catch(() => null);
+    if (hashes?.[0]) {
+      const member = await env.PLATFORM_DB.prepare(MEMBER_SQL)
+        .bind(hashes[0])
+        .all<DbRow>();
+      for (const r of member.results) {
+        if (byId.has(r.id)) continue;
+        byId.set(r.id, {
+          installId: r.id,
+          name: workspaceDisplayName(r.slug),
+          slug: r.slug,
+          host: r.app_host,
+          status: statusOf(r),
+          owned: false,
+        });
+      }
+    }
+  }
+
+  return [...byId.values()]
+    .sort((a, b) => {
+      if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+      if (a.owned !== b.owned) return a.owned ? -1 : 1;
+      return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+    })
+    .slice(0, 50);
+}
+
+export async function signupWorkspacesResponse(
+  env: Env,
+  p: Principal,
+  inviteCode?: string | null,
+): Promise<Response> {
+  const [workspaces, hasClaim, adm] = await Promise.all([
+    listSignupWorkspaces(env, p),
+    p.sub ? liveClaim(env, p.sub) : Promise.resolve(false),
+    admission(env, p),
+  ]);
+  let admitted = adm === "admitted";
+  const code = (inviteCode ?? "").trim();
+  if (
+    !admitted &&
+    adm === "not_invited" &&
+    env.REFERRAL_INVITES === "1" &&
+    code &&
+    p.sub &&
+    p.email
+  ) {
+    const check = await checkInviteClaimable(env.PLATFORM_DB, {
+      code,
+      inviteeSub: p.sub,
+      inviteeEmail: p.email,
+    });
+    admitted = check.ok;
+  }
+  const canCreate = p.emailVerified !== false && admitted && !hasClaim;
+  return Response.json(
+    { workspaces, canCreate },
+    { headers: { "cache-control": "no-store" } },
+  );
+}

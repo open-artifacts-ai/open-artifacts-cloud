@@ -211,4 +211,18 @@ export interface Env {
   REFERRAL_INVITES?: string;
   /** "on" enables hosted custom subdomains (cloud #1090); anything else fails closed. */
   CUSTOM_DOMAINS_DEPLOY?: string;
+  /** "1" enables GET /api/v1/signup/workspaces and the multi-workspace chooser (open-artifacts#5958); unset/other fails closed (404). */
+  SIGNUP_WORKSPACE_CHOOSER?: string;
+  /**
+   * Comma-separated signup providers to enable from `google,microsoft,github,apple`
+   * (open-artifacts#5958). Unset defaults to Google only. Extra providers only
+   * activate when both listed here and configured with client credentials below.
+   */
+  SIGNUP_PROVIDERS?: string;
+  SIGNUP_MICROSOFT_CLIENT_ID?: string;
+  SIGNUP_MICROSOFT_CLIENT_SECRET?: string;
+  SIGNUP_GITHUB_CLIENT_ID?: string;
+  SIGNUP_GITHUB_CLIENT_SECRET?: string;
+  SIGNUP_APPLE_CLIENT_ID?: string;
+  SIGNUP_APPLE_CLIENT_SECRET?: string;
 }

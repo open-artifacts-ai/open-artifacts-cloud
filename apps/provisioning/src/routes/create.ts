@@ -195,9 +195,22 @@ async function selfServePolicy(
   if (!(await chargeSelfServeCreate(env, surface.client.ip)))
     throw new ApiError("rate_limited");
   if (!p.email || !p.sub) throw new ApiError("forbidden");
-  // Mirrors the public rule: with no hd (no Workspace domain) only a Gmail
-  // address may sign up; any other email without hd is refused.
-  if (!p.hd && !isGmailAddress(p.email))
+  // Require verified mailbox proof before creating a workspace or assigning
+  // owner_email in every signup mode (open, invite, and referrals). Google,
+  // GitHub, and Apple prove mailbox ownership at callback time; Microsoft
+  // (xms_edov / MSA) carries emailVerified: false (#5958).
+  if (p.emailVerified === false)
+    throw new ApiError(
+      "forbidden",
+      "Verify your email address before creating a workspace.",
+    );
+  // Mirrors the public rule for Google: with no hd (no Workspace domain) only a
+  // Gmail address may sign up; any other Google email without hd is refused.
+  const verifiedNonGoogle =
+    p.authProvider !== undefined &&
+    p.authProvider !== "google" &&
+    p.emailVerified === true;
+  if (!verifiedNonGoogle && !p.hd && !isGmailAddress(p.email))
     throw new ApiError(
       "forbidden",
       "Sign up with a Gmail address or a Google Workspace account.",

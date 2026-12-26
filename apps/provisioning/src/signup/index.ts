@@ -1,11 +1,18 @@
 import { fontResponse } from "@oa/provision/auth-fonts";
 import {
+  APPLE_ICON,
   CHECK_ICON,
+  FOOT,
+  GITHUB_ICON,
+  GO_ICON,
   GOOGLE_ICON,
   INFO_ICON,
+  MICROSOFT_ICON,
   SCENE_SCRIPT,
   splitScreen,
+  WORDMARK,
 } from "@oa/provision/auth-ui";
+import { configuredSignupProviders } from "../auth/signup-providers.js";
 import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
 import { CLIENT_JS } from "./client.js";
@@ -41,8 +48,16 @@ export const SIGNUP_CSP = [
 ].join("; ");
 
 // The split shell is in the document, so only the form in the entry tile
-// changes between steps and the picture does not restart. The templates are the
-// icons the page script clones (it never writes markup).
+// changes between steps and the picture does not restart. A template holds the
+// quiet shell for the multi-workspace chooser (#5958) so only one <main> and
+// one footer exist in the live DOM at a time without disturbing the split
+// shell's animation clock. The templates are the icons the page script clones
+// (it never writes markup).
+const SPLIT_HTML = splitScreen({
+  bodyId: "app",
+  body: '<noscript><div class="ns"><h1>Sign up or log in</h1><p class="lead">This page needs JavaScript to log you in and create your workspace.</p></div></noscript>',
+});
+const QUIET_HTML = `<div class="tiles quiet" id="quiet-shell"><div class="tile q"><header class="qh">${WORDMARK}</header><main class="body" id="quiet-app"></main>${FOOT}</div></div>`;
 const HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -54,11 +69,13 @@ const HTML = `<!doctype html>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-${splitScreen({
-  bodyId: "app",
-  body: '<noscript><div class="ns"><h1>Sign up or log in</h1><p class="lead">This page needs JavaScript to log you in and create your workspace.</p></div></noscript>',
-})}
+${SPLIT_HTML.replace('<div class="tiles">', '<div class="tiles" id="split-shell">')}
+<template id="t-quiet">${QUIET_HTML}</template>
 <template id="i-google">${GOOGLE_ICON}</template>
+<template id="i-microsoft">${MICROSOFT_ICON}</template>
+<template id="i-github">${GITHUB_ICON}</template>
+<template id="i-apple">${APPLE_ICON}</template>
+<template id="i-go">${GO_ICON}</template>
 <template id="i-info">${INFO_ICON}</template>
 <template id="i-check">${CHECK_ICON}</template>
 <script src="/scene.js"></script>
@@ -149,6 +166,8 @@ export function signupConfig(env: Env): Response {
       docsUrl: "https://docs.open-artifacts.com",
       githubUrl: "https://github.com/open-artifacts-ai/open-artifacts",
       referralInvites: env.REFERRAL_INVITES === "1",
+      providers: configuredSignupProviders(env),
+      workspaceChooser: env.SIGNUP_WORKSPACE_CHOOSER === "1",
     },
     200,
     { "cache-control": "no-store" },
