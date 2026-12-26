@@ -351,7 +351,7 @@ describe("multi-provider signup (#5958)", () => {
     expect(wsRes.status).toBe(200);
     expect((await wsRes.json()) as { workspaces: unknown[] }).toMatchObject({
       workspaces: [],
-      canCreate: true,
+      canCreate: false,
     });
     const sharingRes = await call(e, `${SIGNUP}/sharing/home`, {
       headers: { cookie: msaCookie },
@@ -359,45 +359,53 @@ describe("multi-provider signup (#5958)", () => {
     expect(sharingRes.status).toBe(401);
   });
 
-  it("allows verified non-Google signup identities through self-serve workspace creation without the Gmail-only gate", async () => {
+  it("refuses unverified Microsoft workspace creation in open and referral modes while allowing mailbox-verified Apple/GitHub creation", async () => {
     const e = fakeEnv({
       ...ALL_PROVIDER_CREDS,
       SIGNUPS_ENABLED: "true",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
     });
-    const start = await call(e, `${SIGNUP}/auth/start/microsoft`);
-    const loc = new URL(start.headers.get("location") ?? "");
-    const state = loc.searchParams.get("state") ?? "";
-    const nonce = loc.searchParams.get("nonce") ?? "";
-    const flowCookie = `${SIGNUP_FLOW_COOKIE}=${val(cookieOf(start, SIGNUP_FLOW_COOKIE))}`;
-    const idToken = await signJwt({
+    // 1. Unverified Microsoft session -> canCreate: false and 403 on POST /api/v1/installs in open signup!
+    const msStart = await call(e, `${SIGNUP}/auth/start/microsoft`);
+    const msLoc = new URL(msStart.headers.get("location") ?? "");
+    const msState = msLoc.searchParams.get("state") ?? "";
+    const msNonce = msLoc.searchParams.get("nonce") ?? "";
+    const msFlowCookie = `${SIGNUP_FLOW_COOKIE}=${val(cookieOf(msStart, SIGNUP_FLOW_COOKIE))}`;
+    const msIdToken = await signJwt({
       aud: "ms-client",
-      nonce,
+      nonce: msNonce,
       sub: "ms-builder-1",
       tid: ORG_TID,
       iss: `https://login.microsoftonline.com/${ORG_TID}/v2.0`,
       email: "maya@acme.com",
       xms_edov: true,
     });
-    const cb = await call(
+    const msCb = await call(
       e,
-      `${SIGNUP}/auth/callback/microsoft?code=ms-code&state=${state}`,
-      { headers: { cookie: flowCookie } },
+      `${SIGNUP}/auth/callback/microsoft?code=ms-code&state=${msState}`,
+      { headers: { cookie: msFlowCookie } },
       {
         fetch: (async () =>
-          Response.json({ id_token: idToken })) as typeof fetch,
+          Response.json({ id_token: msIdToken })) as typeof fetch,
       },
     );
-    expect(cb.status).toBe(303);
-    const sid = val(cookieOf(cb, SIGNUP_COOKIE));
-    const csrf = await csrfToken(e.env, `signup\n${sid}`);
+    expect(msCb.status).toBe(303);
+    const msSid = val(cookieOf(msCb, SIGNUP_COOKIE));
+    const msCsrf = await csrfToken(e.env, `signup\n${msSid}`);
 
-    const created = await call(e, `${SIGNUP}/api/v1/installs`, {
+    const msOpenWs = await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${msSid}` },
+    });
+    expect(msOpenWs.status).toBe(200);
+    expect(await msOpenWs.json()).toMatchObject({ canCreate: false });
+
+    const msOpenCreate = await call(e, `${SIGNUP}/api/v1/installs`, {
       method: "POST",
       headers: {
-        cookie: `${SIGNUP_COOKIE}=${sid}`,
+        cookie: `${SIGNUP_COOKIE}=${msSid}`,
         origin: SIGNUP,
         "content-type": "application/json",
-        "x-csrf-token": csrf,
+        "x-csrf-token": msCsrf,
       },
       body: JSON.stringify({
         requestId: "su-0123456789abcdef0123",
@@ -405,15 +413,118 @@ describe("multi-provider signup (#5958)", () => {
         turnstile: "tok",
       }),
     });
+    expect(msOpenCreate.status).toBe(403);
+    expect(e.queued).toHaveLength(0);
+
+    // Also refused in invite mode even WITH a valid pending referral invite code!
+    await db
+      .prepare(
+        `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
+         VALUES ('ref-ms-1', 'g-other', 'other@beta.test', NULL, 'pending', ?, ?)`,
+      )
+      .bind(NOW, NOW)
+      .run();
+    const refEnv = fakeEnv({
+      ...ALL_PROVIDER_CREDS,
+      SIGNUPS_ENABLED: "invite",
+      REFERRAL_INVITES: "1",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const msRefWs = await call(refEnv, `${SIGNUP}/api/v1/signup/workspaces`, {
+      headers: {
+        cookie: `${SIGNUP_COOKIE}=${msSid}`,
+        "x-oa-invite-code": "ref-ms-1",
+      },
+    });
+    expect(msRefWs.status).toBe(200);
+    expect(await msRefWs.json()).toMatchObject({ canCreate: false });
+
+    const msRefCsrf = await csrfToken(refEnv.env, `signup\n${msSid}`);
+    const msRefCreate = await call(refEnv, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        cookie: `${SIGNUP_COOKIE}=${msSid}`,
+        origin: SIGNUP,
+        "content-type": "application/json",
+        "x-csrf-token": msRefCsrf,
+        "x-oa-invite-code": "ref-ms-1",
+      },
+      body: JSON.stringify({
+        requestId: "su-0123456789abcdef0124",
+        slug: "acme-ms-ref",
+        turnstile: "tok",
+      }),
+    });
+    expect(msRefCreate.status).toBe(403);
+    expect(refEnv.queued).toHaveLength(0);
+
+    // 2. Mailbox-verified Apple session -> canCreate: true and 202 on POST /api/v1/installs!
+    const appleStart = await call(e, `${SIGNUP}/auth/start/apple`);
+    const appleLoc = new URL(appleStart.headers.get("location") ?? "");
+    const appleState = appleLoc.searchParams.get("state") ?? "";
+    const appleNonce = appleLoc.searchParams.get("nonce") ?? "";
+    const appleFlowCookie = `${SIGNUP_APPLE_FLOW_COOKIE}=${val(cookieOf(appleStart, SIGNUP_APPLE_FLOW_COOKIE))}`;
+    const appleIdToken = await signJwt({
+      iss: "https://appleid.apple.com",
+      aud: "apple-client",
+      sub: "apple-builder-1",
+      nonce: appleNonce,
+      email: "maya@privaterelay.appleid.com",
+      email_verified: "true",
+    });
+    const appleCb = await call(
+      e,
+      `${SIGNUP}/auth/callback/apple`,
+      {
+        method: "POST",
+        headers: {
+          cookie: appleFlowCookie,
+          origin: "https://appleid.apple.com",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          code: "apple-code",
+          state: appleState,
+        }).toString(),
+      },
+      {
+        fetch: (async () =>
+          Response.json({ id_token: appleIdToken })) as typeof fetch,
+      },
+    );
+    expect(appleCb.status).toBe(303);
+    const appleSid = val(cookieOf(appleCb, SIGNUP_COOKIE));
+    const appleCsrf = await csrfToken(e.env, `signup\n${appleSid}`);
+
+    const appleWs = await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${appleSid}` },
+    });
+    expect(appleWs.status).toBe(200);
+    expect(await appleWs.json()).toMatchObject({ canCreate: true });
+
+    const created = await call(e, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        cookie: `${SIGNUP_COOKIE}=${appleSid}`,
+        origin: SIGNUP,
+        "content-type": "application/json",
+        "x-csrf-token": appleCsrf,
+      },
+      body: JSON.stringify({
+        requestId: "su-0123456789abcdef0125",
+        slug: "acme-apple",
+        turnstile: "tok",
+      }),
+    });
     expect(created.status).toBe(202);
     expect(e.queued).toHaveLength(1);
     const s = await db
       .prepare("SELECT owner_sub, slug, status FROM signups WHERE slug = ?")
-      .bind("acme-ms")
+      .bind("acme-apple")
       .first<{ owner_sub: string; slug: string; status: string }>();
     expect(s).toEqual({
-      owner_sub: `ms:${ORG_TID}:ms-builder-1`,
-      slug: "acme-ms",
+      owner_sub: "apple:apple-builder-1",
+      slug: "acme-apple",
       status: "pending",
     });
   });

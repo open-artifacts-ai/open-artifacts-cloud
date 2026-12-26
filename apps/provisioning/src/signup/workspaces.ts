@@ -159,7 +159,7 @@ export async function signupWorkspacesResponse(
     });
     admitted = check.ok;
   }
-  const canCreate = admitted && !hasClaim;
+  const canCreate = p.emailVerified !== false && admitted && !hasClaim;
   return Response.json(
     { workspaces, canCreate },
     { headers: { "cache-control": "no-store" } },
