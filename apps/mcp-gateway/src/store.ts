@@ -58,6 +58,8 @@ export interface WorkspaceInput extends Workspace {
 export interface Grant {
   id: string;
   clientId: string;
+  /** Registered OAuth client_name (from oauth_clients), if any. */
+  clientName?: string | null;
   userId: string;
   defaultWorkspaceId: string;
   workspaces: Workspace[];
@@ -243,7 +245,7 @@ async function loadGrant(
 ): Promise<Grant | null> {
   const g = await db
     .prepare(
-      "SELECT id, client_id, user_id, default_workspace_id, created_at FROM grants WHERE id = ? AND revoked_at IS NULL",
+      "SELECT g.id, g.client_id, g.user_id, g.default_workspace_id, g.created_at, c.client_name FROM grants g LEFT JOIN oauth_clients c ON c.client_id = g.client_id WHERE g.id = ? AND g.revoked_at IS NULL",
     )
     .bind(grantId)
     .first<{
@@ -252,6 +254,7 @@ async function loadGrant(
       user_id: string;
       default_workspace_id: string;
       created_at: number;
+      client_name: string | null;
     }>();
   if (!g) return null;
   const ws = await db
@@ -269,6 +272,7 @@ async function loadGrant(
   return {
     id: g.id,
     clientId: g.client_id,
+    clientName: g.client_name ?? null,
     userId: g.user_id,
     defaultWorkspaceId: g.default_workspace_id,
     createdAt: g.created_at,

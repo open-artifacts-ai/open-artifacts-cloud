@@ -13,6 +13,7 @@ import {
 import { type BrokerGateProps, brokerProps } from "@oa/broker-core/gate";
 import { isInstallId, names } from "@oa/provision/names";
 import { checkDedicated, sharedWorker } from "@oa/provision/shared";
+import { stripNameControls } from "@oa/shared";
 import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { importTokenKey } from "./crypto.js";
 import type { Env } from "./env.js";
@@ -50,6 +51,30 @@ export type Deps = GuardOptions & {
   jwks?: Parameters<typeof verifyGoogleIdTokenAnyDomain>[0]["jwks"];
 };
 
+/** Max Unicode code points for ctx.props.mcpGateway.clientName (matches server GATEWAY_CLIENT_NAME_MAX). */
+export const GATEWAY_CLIENT_NAME_MAX = 120;
+
+/**
+ * Normalizes an OAuth client's registered client_name for ctx.props.mcpGateway.clientName:
+ * strips bidi/invisible and all Unicode Cc controls (including C1), trims, caps at
+ * GATEWAY_CLIENT_NAME_MAX Unicode code points without splitting surrogate pairs,
+ * and returns undefined when absent or empty after stripping.
+ */
+export function normalizeGatewayClientName(
+  raw: string | null | undefined,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = stripNameControls(raw)
+    .replace(/\p{Cc}/gu, "")
+    .trim();
+  if (!cleaned) return undefined;
+  const bounded = [...cleaned]
+    .slice(0, GATEWAY_CLIENT_NAME_MAX)
+    .join("")
+    .trim();
+  return bounded || undefined;
+}
+
 /**
  * What a hosted install receives in ctx.props for a gateway call (contract
  * 1.1, version 1), next to the broker, billing, opt-out, and sharing gates.
@@ -71,6 +96,8 @@ export interface GatewayProps {
     sub: string | null;
     /** Google hd claim, or null (always null for the email method). */
     hd: string | null;
+    /** Optional sanitized OAuth client_name (cloud #869); omitted when absent/empty. */
+    clientName?: string;
   };
   AUTH_BROKER?: Fetcher;
   DIRECTORY_BROKER?: Fetcher;
@@ -198,6 +225,7 @@ export async function forward(
       );
     const installId = ws.installId as string;
     const gates = deps.gates;
+    const clientName = normalizeGatewayClientName(grant.clientName);
     const props: GatewayProps = {
       mcpGateway: {
         v: 1,
@@ -209,6 +237,7 @@ export async function forward(
         method: who.method,
         sub: who.sub,
         hd: who.hd,
+        ...(clientName ? { clientName } : {}),
       },
       // The same plan limits, billing, opt-out check/mint, and cross-instance
       // sharing relay as on the dispatch path — never LOGIN or LOGIN_EDITABLE.

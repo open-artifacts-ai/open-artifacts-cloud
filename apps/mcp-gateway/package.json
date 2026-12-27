@@ -14,7 +14,8 @@
     "@oa/auth-core": "workspace:*",
     "@oa/broker-core": "workspace:*",
     "@oa/dispatch": "workspace:*",
-    "@oa/provision": "workspace:*"
+    "@oa/provision": "workspace:*",
+    "@oa/shared": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.4",

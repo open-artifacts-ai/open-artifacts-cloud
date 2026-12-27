@@ -280,13 +280,14 @@ export async function tokensFor(
   workspaces: WorkspaceInput[],
   defaultWorkspaceId?: string,
   identity?: TestIdentity,
+  clientMeta?: Record<string, unknown>,
 ) {
   const a = await authorizeCode(
     env,
     workspaces,
     defaultWorkspaceId,
     undefined,
-    undefined,
+    clientMeta,
     identity,
   );
   const res = await call(
