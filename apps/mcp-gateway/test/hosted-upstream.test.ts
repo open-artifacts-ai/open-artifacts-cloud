@@ -4,17 +4,24 @@
 
 import { env as testEnv } from "cloudflare:workers";
 import { formatHostsValue } from "@oa/provision/names";
+import { stripNameControls } from "@oa/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { passSharingGate } from "../../dispatch/src/sharing-gate.js";
 import { resolveWorkspace } from "../src/mcp.js";
 import { passOptoutGate } from "../src/optout-gate.js";
-import type { GateExports } from "../src/upstream.js";
+import { authenticate } from "../src/store.js";
+import {
+  GATEWAY_CLIENT_NAME_MAX,
+  type GateExports,
+  normalizeGatewayClientName,
+} from "../src/upstream.js";
 import {
   call,
   fakeDispatcher,
   hosted,
   makeEnv,
   mcpPost,
+  REDIRECT,
   resetDbs,
   seedInstall,
   tokensFor,
@@ -152,8 +159,8 @@ describe("props v1 for a hosted install", () => {
         "mcpGateway",
       ].sort(),
     );
-    // Backward compatibility with v0.684.2 installs (z.strictObject on mcpGateway):
-    // no extra keys such as clientName inside mcpGateway.
+    // When the OAuth client registered without client_name, clientName is omitted
+    // entirely (exact 9 keys in mcpGateway, never empty/null/undefined).
     expect(Object.keys(d.calls[0]?.props.mcpGateway ?? {}).sort()).toEqual(
       [
         "email",
@@ -686,5 +693,250 @@ describe("what stops a hosted call at the gateway", () => {
     expect(resolveWorkspace(fakeGrant, `https://${customHost}`)?.id).toBe(
       ws.id,
     );
+  });
+});
+
+describe("clientName propagation in props v1 (cloud #869)", () => {
+  const BASE_PROPS_KEYS = [
+    "email",
+    "grantId",
+    "hd",
+    "issuedAt",
+    "method",
+    "sub",
+    "userId",
+    "v",
+    "workspaceId",
+  ].sort();
+
+  /** Mirrors v0.686.0 apps/server/src/mcp/gateway-entry.ts GatewayPropsSchema.clientName checks. */
+  const assertValidServerClientName = (clientName: string | undefined) => {
+    expect(typeof clientName).toBe("string");
+    const s = clientName as string;
+    // Raw UTF-16 length <= GATEWAY_CLIENT_NAME_MAX * 2 (Zod .max(240) pre-transform).
+    expect(s.length).toBeLessThanOrEqual(GATEWAY_CLIENT_NAME_MAX * 2);
+    // Idempotent under server stripGatewayClientName (no bidi/invisible/Cc/leading/trailing spaces).
+    const stripped = stripNameControls(s)
+      .replace(/\p{Cc}/gu, "")
+      .trim();
+    expect(stripped).toBe(s);
+    expect(s.length).toBeGreaterThanOrEqual(1);
+    expect([...s].length).toBeLessThanOrEqual(GATEWAY_CLIENT_NAME_MAX);
+    // No lone surrogate halves from naive UTF-16 slicing.
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+        s,
+      ),
+    ).toBe(false);
+  };
+
+  const clientMetaWithName = (client_name: string) => ({
+    redirect_uris: [REDIRECT],
+    token_endpoint_auth_method: "none",
+    client_name,
+  });
+
+  it("propagates registered client_name on both dedicated and shared hosted installs", async () => {
+    const dedicated = fakeDispatcher(ok);
+    const dedEnv = makeEnv({ DISPATCHER: dedicated.ns });
+    const dedTokens = await tokensFor(
+      dedEnv,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName("Claude Desktop"),
+    );
+    const grant = await authenticate(gateway, dedTokens.access_token);
+    expect(grant?.clientName).toBe("Claude Desktop");
+
+    const dedRes = await call(dedEnv, mcpPost(dedTokens.access_token, LIST), {
+      gates,
+    });
+    expect(dedRes.status).toBe(200);
+    const dedProps = dedicated.calls[0]?.props.mcpGateway;
+    expect(dedProps?.clientName).toBe("Claude Desktop");
+    assertValidServerClientName(dedProps?.clientName);
+    expect(Object.keys(dedProps ?? {}).sort()).toEqual(
+      [...BASE_PROPS_KEYS, "clientName"].sort(),
+    );
+
+    await platform
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?")
+      .bind(ID)
+      .run();
+    const shared = fakeDispatcher(ok);
+    const sharedEnv = makeEnv({
+      DISPATCHER: undefined,
+      TENANT_CONFIG: {
+        fetch: async () =>
+          Response.json({
+            installId: ID,
+            vars: {
+              APP_HOST: "acme.open-artifacts-staging.app",
+              CONTENT_HOST: "acme.open-artifacts-staging.page",
+              SESSION_SECRET: "s",
+              CONTENT_SIGNING_KEY: "c",
+              OWNER_EMAIL: "owner@example.test",
+            },
+          }),
+      },
+      SHARED_APP: {
+        forTenant: async (props) => shared.ns.get("shared", { props }),
+      },
+    });
+    const sharedTokens = await tokensFor(
+      sharedEnv,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName("ChatGPT"),
+    );
+    const sharedRes = await call(
+      sharedEnv,
+      mcpPost(sharedTokens.access_token, LIST),
+      { gates },
+    );
+    expect(sharedRes.status).toBe(200);
+    const sharedProps = shared.calls[0]?.props.mcpGateway;
+    expect(sharedProps?.clientName).toBe("ChatGPT");
+    assertValidServerClientName(sharedProps?.clientName);
+    expect(Object.keys(sharedProps ?? {}).sort()).toEqual(
+      [...BASE_PROPS_KEYS, "clientName"].sort(),
+    );
+  });
+
+  it("omits clientName entirely when missing, empty, whitespace-only, or control-only", async () => {
+    const cases: Array<[string, Record<string, unknown> | undefined]> = [
+      ["missing client_name", undefined],
+      ["empty string", clientMetaWithName("")],
+      ["whitespace-only", clientMetaWithName("   \t\n  ")],
+      [
+        "control-and-bidi-only",
+        clientMetaWithName("\u202e\u0007\u0085  \u200b\ufeff"),
+      ],
+    ];
+    for (const [label, meta] of cases) {
+      await resetDbs();
+      await seedInstall(ID, "acme");
+      const d = fakeDispatcher(ok);
+      const env = makeEnv({ DISPATCHER: d.ns });
+      const t = await tokensFor(
+        env,
+        [hosted(ID, "acme")],
+        undefined,
+        undefined,
+        meta,
+      );
+      const res = await call(env, mcpPost(t.access_token, LIST), { gates });
+      expect(res.status, label).toBe(200);
+      const gw = d.calls[0]?.props.mcpGateway;
+      expect(gw, label).toBeDefined();
+      expect("clientName" in (gw ?? {}), label).toBe(false);
+      expect(Object.keys(gw ?? {}).sort(), label).toEqual(BASE_PROPS_KEYS);
+    }
+  });
+
+  it("strips embedded bidi, invisible, C0, DEL, and C1 control characters before sending", async () => {
+    const d = fakeDispatcher(ok);
+    const env = makeEnv({ DISPATCHER: d.ns });
+    const t = await tokensFor(
+      env,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName(
+        "  \u202eClaude\u0007\u0085 \u200bDesktop\u007f\u2066  ",
+      ),
+    );
+    const res = await call(env, mcpPost(t.access_token, LIST), { gates });
+    expect(res.status).toBe(200);
+    const clientName = d.calls[0]?.props.mcpGateway.clientName;
+    expect(clientName).toBe("Claude Desktop");
+    assertValidServerClientName(clientName);
+  });
+
+  it("truncates long client_name (>120 code points, including astral emoji) safely for v0.686.0 GatewayPropsSchema", async () => {
+    // 1. DCR max 200 ASCII characters -> truncated to 120.
+    const d1 = fakeDispatcher(ok);
+    const env1 = makeEnv({ DISPATCHER: d1.ns });
+    const t1 = await tokensFor(
+      env1,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName("A".repeat(200)),
+    );
+    expect((await call(env1, mcpPost(t1.access_token, LIST))).status).toBe(200);
+    const n1 = d1.calls[0]?.props.mcpGateway.clientName;
+    expect(n1).toBe("A".repeat(GATEWAY_CLIENT_NAME_MAX));
+    assertValidServerClientName(n1);
+
+    // 2. Boundary with surrogate pair at code point 120 (119 ASCII + rocket emoji + extra).
+    const d2 = fakeDispatcher(ok);
+    const env2 = makeEnv({ DISPATCHER: d2.ns });
+    const t2 = await tokensFor(
+      env2,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName(`${"a".repeat(119)}🚀Z`),
+    );
+    expect((await call(env2, mcpPost(t2.access_token, LIST))).status).toBe(200);
+    const n2 = d2.calls[0]?.props.mcpGateway.clientName;
+    expect(n2).toBe(`${"a".repeat(119)}🚀`);
+    expect([...(n2 ?? "")].length).toBe(GATEWAY_CLIENT_NAME_MAX);
+    assertValidServerClientName(n2);
+
+    // 3. 150 astral emoji (300 UTF-16 code units) directly in oauth_clients -> 120 emoji (240 UTF-16 units).
+    const d3 = fakeDispatcher(ok);
+    const env3 = makeEnv({ DISPATCHER: d3.ns });
+    const t3 = await tokensFor(
+      env3,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName("placeholder"),
+    );
+    await gateway
+      .prepare("UPDATE oauth_clients SET client_name = ? WHERE client_id = ?")
+      .bind("🚀".repeat(150), t3.clientId)
+      .run();
+    expect((await call(env3, mcpPost(t3.access_token, LIST))).status).toBe(200);
+    const n3 = d3.calls[0]?.props.mcpGateway.clientName;
+    expect(n3).toBe("🚀".repeat(GATEWAY_CLIENT_NAME_MAX));
+    expect([...(n3 ?? "")].length).toBe(GATEWAY_CLIENT_NAME_MAX);
+    expect(n3?.length).toBe(GATEWAY_CLIENT_NAME_MAX * 2);
+    assertValidServerClientName(n3);
+
+    // 4. Trailing whitespace at the 120-code-point cut boundary is trimmed cleanly.
+    const d4 = fakeDispatcher(ok);
+    const env4 = makeEnv({ DISPATCHER: d4.ns });
+    const t4 = await tokensFor(
+      env4,
+      [hosted(ID, "acme")],
+      undefined,
+      undefined,
+      clientMetaWithName(`${"a".repeat(119)}   tail`),
+    );
+    expect((await call(env4, mcpPost(t4.access_token, LIST))).status).toBe(200);
+    const n4 = d4.calls[0]?.props.mcpGateway.clientName;
+    expect(n4).toBe("a".repeat(119));
+    assertValidServerClientName(n4);
+  });
+
+  it("normalizeGatewayClientName handles edge inputs directly", () => {
+    expect(normalizeGatewayClientName(undefined)).toBeUndefined();
+    expect(normalizeGatewayClientName(null)).toBeUndefined();
+    expect(normalizeGatewayClientName("")).toBeUndefined();
+    expect(normalizeGatewayClientName("   \r\n\t  ")).toBeUndefined();
+    expect(
+      normalizeGatewayClientName("\u202e\u0007\u0085\u009f\u200b\ufeff"),
+    ).toBeUndefined();
+    expect(normalizeGatewayClientName("  Cursor  ")).toBe("Cursor");
+    expect(normalizeGatewayClientName("x".repeat(120))).toBe("x".repeat(120));
+    expect(normalizeGatewayClientName("x".repeat(121))).toBe("x".repeat(120));
+    const emojis = normalizeGatewayClientName("🎉".repeat(130));
+    expect(emojis).toBe("🎉".repeat(120));
+    assertValidServerClientName(emojis);
   });
 });
