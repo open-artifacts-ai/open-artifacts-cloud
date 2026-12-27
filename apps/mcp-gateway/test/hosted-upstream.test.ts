@@ -4,6 +4,7 @@
 
 import { env as testEnv } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { passSharingGate } from "../../dispatch/src/sharing-gate.js";
 import { resolveWorkspace } from "../src/mcp.js";
 import type { GateExports } from "../src/upstream.js";
 import {
@@ -38,6 +39,10 @@ const gates: GateExports = {
     ({ gate: "broker", ...props }) as unknown as Fetcher,
   BillingGate: ({ props }) =>
     ({ gate: "billing", ...props }) as unknown as Fetcher,
+  OptoutGate: ({ props }) =>
+    ({ gate: "optout", ...props }) as unknown as Fetcher,
+  SharingGate: ({ props }) =>
+    ({ gate: "sharing", ...props }) as unknown as Fetcher,
 };
 
 const ok = () =>
@@ -100,9 +105,13 @@ describe("props v1 for a hosted install", () => {
     expect(d.calls[1]?.props.mcpGateway.issuedAt).toBe(T);
   });
 
-  it("hands the install its broker and billing gates, and never LOGIN", async () => {
+  it("hands the install its broker, billing, optout, and sharing gates, and never LOGIN or LOGIN_EDITABLE", async () => {
     const d = fakeDispatcher(ok);
-    const env = makeEnv({ DISPATCHER: d.ns, BILLING: {} as Fetcher });
+    const env = makeEnv({
+      DISPATCHER: d.ns,
+      BILLING: {} as Fetcher,
+      LOGIN: {} as Fetcher,
+    });
     const t = await tokensFor(env, [hosted(ID, "acme")]);
     await call(env, mcpPost(t.access_token, LIST), { gates });
     const p = d.calls[0]?.props as unknown as Record<string, unknown>;
@@ -121,17 +130,111 @@ describe("props v1 for a hosted install", () => {
       installId: ID,
       appHost: "acme.open-artifacts-staging.app",
     });
+    expect(p.OPTOUT).toEqual({
+      gate: "optout",
+      installId: ID,
+    });
+    expect(p.SHARING).toEqual({
+      gate: "sharing",
+      installId: ID,
+    });
+    expect(p).not.toHaveProperty("LOGIN");
+    expect(p).not.toHaveProperty("LOGIN_EDITABLE");
     expect(Object.keys(p).sort()).toEqual(
-      ["AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "mcpGateway"].sort(),
+      [
+        "AUTH_BROKER",
+        "BILLING",
+        "DIRECTORY_BROKER",
+        "OPTOUT",
+        "SHARING",
+        "mcpGateway",
+      ].sort(),
+    );
+    // Backward compatibility with v0.684.2 installs (z.strictObject on mcpGateway):
+    // no extra keys such as clientName inside mcpGateway.
+    expect(Object.keys(d.calls[0]?.props.mcpGateway ?? {}).sort()).toEqual(
+      [
+        "email",
+        "grantId",
+        "hd",
+        "issuedAt",
+        "method",
+        "sub",
+        "userId",
+        "v",
+        "workspaceId",
+      ].sort(),
     );
   });
 
-  it("sends no BILLING when the gateway has none bound (the install then refuses)", async () => {
+  it("sends no BILLING, OPTOUT, or SHARING when those bindings are absent on the gateway", async () => {
     const d = fakeDispatcher(ok);
     const env = makeEnv({ DISPATCHER: d.ns });
     const t = await tokensFor(env, [hosted(ID, "acme")]);
     await call(env, mcpPost(t.access_token, LIST), { gates });
-    expect(d.calls[0]?.props).not.toHaveProperty("BILLING");
+    const p = d.calls[0]?.props as unknown as Record<string, unknown>;
+    expect(p).not.toHaveProperty("BILLING");
+    expect(p).not.toHaveProperty("OPTOUT");
+    expect(p).not.toHaveProperty("SHARING");
+    expect(p).not.toHaveProperty("LOGIN");
+    expect(p).not.toHaveProperty("LOGIN_EDITABLE");
+    expect(Object.keys(p).sort()).toEqual(
+      ["AUTH_BROKER", "DIRECTORY_BROKER", "mcpGateway"].sort(),
+    );
+  });
+
+  it("SharingGate forwards signed /xshare/v1/notes with x-oa-gate-install and schedules background delivery", async () => {
+    const seen: {
+      url: string;
+      install: string | null;
+      delivery: string | null;
+    }[] = [];
+    const waited: Promise<unknown>[] = [];
+    const env = makeEnv({
+      BILLING: {} as Fetcher,
+      LOGIN: {
+        fetch: async (req: Request) => {
+          seen.push({
+            url: req.url,
+            install: req.headers.get("x-oa-gate-install"),
+            delivery: req.headers.get("x-oa-delivery"),
+          });
+          if (!req.headers.get("x-oa-delivery")) {
+            return new Response(null, { status: 202 });
+          }
+          // Delivery probe returning 404 (no home) still keeps initial 202 private.
+          return new Response(null, { status: 404 });
+        },
+      } as unknown as Fetcher,
+    });
+    const res = await passSharingGate(
+      new Request("https://sharing.oa.internal/xshare/v1/notes", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-oa-gate-install": "izzz999yyy88",
+        },
+        body: JSON.stringify({ note: "signed" }),
+      }),
+      env,
+      { installId: ID },
+      gates,
+      { waitUntil: (p) => waited.push(p) },
+    );
+    expect(res.status).toBe(202);
+    await Promise.all(waited);
+    expect(seen).toEqual([
+      {
+        url: "https://sharing.oa.internal/xshare/v1/notes",
+        install: ID,
+        delivery: null,
+      },
+      {
+        url: "https://sharing.oa.internal/xshare/v1/notes",
+        install: ID,
+        delivery: "1",
+      },
+    ]);
   });
 });
 

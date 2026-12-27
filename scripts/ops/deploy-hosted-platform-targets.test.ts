@@ -1854,6 +1854,11 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
         entrypoint: "MemberLookup",
       },
       {
+        name: "LOGIN",
+        service: "oa-s-provisioning",
+        entrypoint: "LoginChangeGate",
+      },
+      {
         name: "AUTH_BROKER",
         service: "oa-s-auth-broker",
         entrypoint: null,

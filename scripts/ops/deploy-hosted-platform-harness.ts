@@ -633,6 +633,12 @@ for (const [p, env] of [
     { type: "service", name: "BILLING", service: `oa-${p}-billing` },
     {
       type: "service",
+      name: "LOGIN",
+      service: `oa-${p}-provisioning`,
+      entrypoint: "LoginChangeGate",
+    },
+    {
+      type: "service",
       name: "MEMBERS",
       service: `oa-${p}-provisioning`,
       entrypoint: "MemberLookup",

@@ -63,6 +63,13 @@ export interface Env extends SharedBindings<Fetcher> {
   DIRECTORY_BROKER_ORIGIN?: string;
   /** Only so BillingGate can hand it to an install. */
   BILLING?: Fetcher;
+  /**
+   * Provisioning's LoginChangeGate entrypoint: ONLY for this Worker's narrow
+   * OptoutGate (POST /optouts/check, /optouts/mint) and SharingGate (signed
+   * cross-instance relay). Never forwarded to an install as ctx.props.LOGIN
+   * or LOGIN_EDITABLE (cloud #869).
+   */
+  LOGIN?: Fetcher;
   /** send_email binding (no fixed destination) for sign-in codes. */
   WELCOME_EMAIL?: SendEmail;
   /** Per-IP limit on starting a hosted sign-in. */

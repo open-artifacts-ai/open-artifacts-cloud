@@ -13,9 +13,11 @@ import {
 import { type BrokerGateProps, brokerProps } from "@oa/broker-core/gate";
 import { isInstallId, names } from "@oa/provision/names";
 import { checkDedicated, sharedWorker } from "@oa/provision/shared";
+import { sharingProps } from "../../dispatch/src/sharing-gate.js";
 import { importTokenKey } from "./crypto.js";
 import type { Env } from "./env.js";
 import { readBody } from "./http.js";
+import { type OptoutGateProps, optoutProps } from "./optout-gate.js";
 import { type GuardOptions, guardedFetch, SsrfError } from "./ssrf.js";
 import {
   type Grant,
@@ -24,10 +26,12 @@ import {
   type Workspace,
 } from "./store.js";
 
-/** What ctx.exports holds for this Worker's own gate exports (dispatch's GateExports). */
+/** What ctx.exports holds for this Worker's own gate exports (never LoginGate). */
 export interface GateExports {
   BrokerGate: (o: { props: BrokerGateProps }) => Fetcher;
   BillingGate: (o: { props: BillingGateProps }) => Fetcher;
+  OptoutGate?: (o: { props: OptoutGateProps }) => Fetcher;
+  SharingGate?: (o: { props: { installId: string } }) => Fetcher;
 }
 
 /**
@@ -48,7 +52,8 @@ export type Deps = GuardOptions & {
 
 /**
  * What a hosted install receives in ctx.props for a gateway call (contract
- * 1.1, version 1), next to the broker and billing props. Never LOGIN.
+ * 1.1, version 1), next to the broker, billing, opt-out, and sharing gates.
+ * Never LOGIN or LOGIN_EDITABLE.
  */
 export interface GatewayProps {
   mcpGateway: {
@@ -70,6 +75,8 @@ export interface GatewayProps {
   AUTH_BROKER?: Fetcher;
   DIRECTORY_BROKER?: Fetcher;
   BILLING?: Fetcher;
+  OPTOUT?: Fetcher;
+  SHARING?: Fetcher;
 }
 
 export class GatewayError extends Error {
@@ -203,9 +210,12 @@ export async function forward(
         sub: who.sub,
         hd: who.hd,
       },
-      // The same plan limits and billing as on the dispatch path (D9).
+      // The same plan limits, billing, opt-out check/mint, and cross-instance
+      // sharing relay as on the dispatch path — never LOGIN or LOGIN_EDITABLE.
       ...(gates ? brokerProps(gates, installId) : {}),
       ...(gates ? billingProps(gates, installId, t.appHost, env) : {}),
+      ...(gates ? optoutProps(gates, installId, env) : {}),
+      ...(gates ? sharingProps(gates, installId, env) : {}),
     };
     try {
       if (!t.shared) await checkDedicated(env.TENANT_CONFIG, installId);

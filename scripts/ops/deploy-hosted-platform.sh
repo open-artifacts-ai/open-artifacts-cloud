@@ -1915,12 +1915,13 @@ case "$target" in
     service_bound "$S" AUTH_BROKER "oa-$P-auth-broker"
     service_bound "$S" DIRECTORY_BROKER "oa-$P-directory-broker"
     service_bound "$S" BILLING "oa-$P-billing"
+    service_bound "$S" LOGIN "oa-$P-provisioning" LoginChangeGate
     service_bound "$S" MEMBERS "oa-$P-provisioning" MemberLookup
     want="$(committed mcp-gateway ratelimits | jq -c .)" || want=""
     [ -n "$want" ] || { echo "can't read mcp-gateway's committed rate limits" >&2; exit 1; }
     got="$(jq -c '[.result.bindings[] | select(.type == "ratelimit") | {name, namespace_id: (.namespace_id | tostring), limit: .simple.limit, period: .simple.period}] | sort_by(.name)' <<< "$S")"
     [ "$got" = "$want" ] || { echo "rate limits: got $got, want $want" >&2; exit 1; }
-    names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
+    names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "LOGIN", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
     vars_are "$S" mcp-gateway
     observability_is "$S" mcp-gateway
     raw="$(secret_names "$W")"

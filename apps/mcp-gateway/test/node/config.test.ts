@@ -114,12 +114,17 @@ describe("wrangler.jsonc", () => {
         { binding: "DIRECTORY_BROKER", service: `${p2}directory-broker` },
         { binding: "BILLING", service: `${p2}billing` },
         {
+          binding: "LOGIN",
+          service: `${p2}provisioning`,
+          entrypoint: "LoginChangeGate",
+        },
+        {
           binding: "MEMBERS",
           service: `${p2}provisioning`,
           entrypoint: "MemberLookup",
         },
       ]);
-      for (const b of ["AUTH_BROKER", "DIRECTORY_BROKER", "BILLING"])
+      for (const b of ["AUTH_BROKER", "DIRECTORY_BROKER", "BILLING", "LOGIN"])
         expect(
           e.services.find((x: { binding: string }) => x.binding === b),
         ).toEqual(
@@ -158,6 +163,15 @@ describe("wrangler.jsonc", () => {
       for (const k of ROUTING) expect(c).not.toHaveProperty(k);
       expect(c.workers_dev).toBe(false);
       expect(c.preview_urls).toBe(false);
+    }
+  });
+
+  it("never imports or exports LoginGate / loginProps or sets LOGIN_EDITABLE (cloud #869)", () => {
+    for (const f of readdirSync(join(app, "src"))) {
+      const codeOnly = strip(readFileSync(join(app, "src", f), "utf8"));
+      expect(codeOnly, f).not.toMatch(
+        /\bLoginGate\b|\bloginProps\b|login-gate|\bLOGIN_EDITABLE\b/,
+      );
     }
   });
 
