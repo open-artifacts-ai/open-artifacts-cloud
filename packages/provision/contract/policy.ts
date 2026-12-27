@@ -110,6 +110,10 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
   // memory.enabled; strips memory.enabled only from memory/proposals routes
   // and memory_read/memory_search tools while keeping remaining flags intact.
   ["memory.enabled", { defaultEnabled: false, tier: "beta" }],
+  // #1152 (open-artifacts#5334 / #6036, v0.684.1 / v0.684.2): 7d-soaked GA
+  // retirement of slides.live_present; strips slides.live_present only from
+  // POST /api/v1/artifacts/:id/presentation while keeping auth/action/signedIn intact.
+  ["slides.live_present", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 // #1048: @Assistant background watches (public #5620 / #5622).
@@ -118,6 +122,8 @@ const REVIEWED_RETIRED_RUNTIME_FLAGS: ReadonlyMap<
 // #1137: Public v0.661.1 (#5109 / #5908, comments.reaction_cards 7d-soaked GA
 // retirement) and v0.662.1 (#2666 / #5925, asks.human_create revert), flag
 // removal only.
+// #1152: Public v0.684.1 / v0.684.2 (open-artifacts#5307 / #6036,
+// mobile.native_actions 7d-soaked GA retirement), flag removal only.
 // Exact flag and route matches only; never allows removing other default-off flags or routes.
 const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   string,
@@ -128,6 +134,7 @@ const REVIEWED_REMOVED_RUNTIME_FLAGS: ReadonlyMap<
   ["analytics.onboarding", { defaultEnabled: false, tier: "internal" }],
   ["asks.human_create", { defaultEnabled: false, tier: "internal" }],
   ["comments.reaction_cards", { defaultEnabled: false, tier: "internal" }],
+  ["mobile.native_actions", { defaultEnabled: false, tier: "internal" }],
 ]);
 
 const AI_WATCH_ROUTE_RULE: Rule = {
