@@ -604,6 +604,7 @@ for (const [p, env] of [
   NEXT[`oa-${p}-mcp-gateway`] = settingsOff([
     { type: "d1", name: "GATEWAY_DB", id: GDB },
     { type: "d1", name: "PLATFORM_DB", id: DB },
+    { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
     { type: "dispatch_namespace", name: "DISPATCHER", namespace: `oa-${env}` },
     { type: "send_email", name: "WELCOME_EMAIL" },
     {

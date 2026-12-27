@@ -57,6 +57,12 @@ describe("wrangler.jsonc", () => {
       expect(e.dispatch_namespaces).toEqual([
         { binding: "DISPATCHER", namespace: NS[env] },
       ]);
+      // Same HOSTS KV placeholder dispatch binds, so SharingGate can verify
+      // custom-subdomain targets (cloud #1090 / #869).
+      expect(e.kv_namespaces).toEqual([
+        { binding: "HOSTS", id: `{{HOSTS_KV_ID_${up}}}` },
+      ]);
+      expect(e.kv_namespaces).toEqual(dispatch.env[env].kv_namespaces);
       expect(e.d1_databases).toEqual([
         {
           binding: "GATEWAY_DB",
@@ -135,13 +141,7 @@ describe("wrangler.jsonc", () => {
       expect(e.send_email).toEqual([{ name: "WELCOME_EMAIL" }]);
       // The sender is provisioning's value.
       expect(e.vars.WELCOME_FROM).toBe(provisioning.env[env].vars.WELCOME_FROM);
-      for (const k of [
-        "r2_buckets",
-        "durable_objects",
-        "queues",
-        "kv_namespaces",
-        "triggers",
-      ])
+      for (const k of ["r2_buckets", "durable_objects", "queues", "triggers"])
         expect(e).not.toHaveProperty(k);
     }
   });
@@ -181,6 +181,7 @@ describe("wrangler.jsonc", () => {
       "main",
       "vars",
       "d1_databases",
+      "kv_namespaces",
       "dispatch_namespaces",
       "ratelimits",
     ])

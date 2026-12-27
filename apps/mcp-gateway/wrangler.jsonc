@@ -20,7 +20,8 @@
 // provisioning for the membership index, BILLING and the directory broker so
 // BrokerGate and BillingGate can hand them to an install, LOGIN (provisioning's
 // LoginChangeGate entrypoint) ONLY for OptoutGate and SharingGate (never passed
-// to an install as ctx.props.LOGIN or LOGIN_EDITABLE, cloud #869), and
+// to an install as ctx.props.LOGIN or LOGIN_EDITABLE, cloud #869), HOSTS KV
+// ONLY so SharingGate can verify custom-subdomain recipients (cloud #1090), and
 // WELCOME_EMAIL (no fixed destination) for sign-in codes.
 // Each env's GATEWAY_DB and PLATFORM_DB ids have their own placeholders,
 // filled at deploy. Observability stays off: Workers Logs would record full
@@ -81,6 +82,7 @@
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-staging" }
       ],
+      "kv_namespaces": [{ "binding": "HOSTS", "id": "{{HOSTS_KV_ID_STAGING}}" }],
       "d1_databases": [
         {
           "binding": "GATEWAY_DB",
@@ -169,6 +171,7 @@
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-prod" }
       ],
+      "kv_namespaces": [{ "binding": "HOSTS", "id": "{{HOSTS_KV_ID_PROD}}" }],
       "d1_databases": [
         {
           "binding": "GATEWAY_DB",

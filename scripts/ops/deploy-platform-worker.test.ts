@@ -1567,16 +1567,20 @@ describe("deploy-platform-worker.sh", () => {
     const GW_ENV = {
       GATEWAY_DB_ID: "8e8e8e8e-8e8e-4e8e-8e8e-8e8e8e8e8e8e",
       PLATFORM_DB_ID: "6ca9103e-507e-4541-b3bb-2485e699512b",
+      HOSTS_KV_ID: "32737a5cd6224418bf14e15fa2732bab",
       WELCOME_FROM: "welcome@mail.open-artifacts-staging.app",
       SHARED_RUNTIME_STAGE: "1",
     };
 
-    it("fills GATEWAY_DB_ID, PLATFORM_DB_ID and WELCOME_FROM, validates migration lock, and keeps MEMBER_HASH + SHARED_APP", () => {
+    it("fills GATEWAY_DB_ID, PLATFORM_DB_ID, HOSTS_KV_ID and WELCOME_FROM, validates migration lock, and keeps MEMBER_HASH + SHARED_APP", () => {
       const r = run(["mcp-gateway", "staging"], GW_ENV);
       expectCode(r, 0);
       const snap = readFileSync(r.snap, "utf8");
       const parsed = JSON.parse(stripJsonc(snap));
       expect(parsed.env.staging.vars.WELCOME_FROM).toBe(GW_ENV.WELCOME_FROM);
+      expect(parsed.env.staging.kv_namespaces).toEqual([
+        { binding: "HOSTS", id: GW_ENV.HOSTS_KV_ID },
+      ]);
       expect(parsed.env.staging.d1_databases).toEqual([
         {
           binding: "GATEWAY_DB",
@@ -1609,6 +1613,8 @@ describe("deploy-platform-worker.sh", () => {
         ["missing gateway db", { GATEWAY_DB_ID: "" }],
         ["bad gateway db", { GATEWAY_DB_ID: "not-a-uuid" }],
         ["missing platform db", { PLATFORM_DB_ID: "" }],
+        ["missing hosts kv", { HOSTS_KV_ID: "" }],
+        ["bad hosts kv", { HOSTS_KV_ID: "not-hex32" }],
         ["bad welcome_from", { WELCOME_FROM: "bad" }],
         ["unfrozen lock", { MIGRATION_LOCK: unfrozen }],
       ] as [string, Record<string, string>][]) {

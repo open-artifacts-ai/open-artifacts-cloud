@@ -41,7 +41,7 @@
 #                    fails before anything changes)
 #   dispatch         HOSTS_KV_ID (both brokers must exist; on staging, when the
 #                    tag declares a BILLING binding, oa-<p>-billing too, #1568)
-#   mcp-gateway      GATEWAY_DB_ID PLATFORM_DB_ID BROKER_REGISTRY_ID WELCOME_FROM
+#   mcp-gateway      GATEWAY_DB_ID PLATFORM_DB_ID HOSTS_KV_ID BROKER_REGISTRY_ID WELCOME_FROM
 #                    MAIN_GATEWAY_MIGRATION_LOCK (main's
 #                    apps/mcp-gateway/migration-lock.json; migrations,
 #                    scripts/ops/mcp-gateway-db.ts; provisioner, provisioning,
@@ -905,7 +905,8 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
         fi
       fi
       if [ -n "$broker_key_put" ]; then
-        GATEWAY_DB_ID="${GATEWAY_DB_ID:-}" PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy mcp-gateway
+        need HOSTS_KV_ID
+        GATEWAY_DB_ID="${GATEWAY_DB_ID:-}" PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" HOSTS_KV_ID="${HOSTS_KV_ID:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy mcp-gateway
       fi
       S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
       observability_is "$S" mcp-gateway
@@ -1862,7 +1863,7 @@ case "$target" in
     [ -z "${names// /}" ] || { echo "oa-$P-inventory has secrets '$names'; want none" >&2; exit 1; }
     ;;
   mcp-gateway)
-    need GATEWAY_DB_ID; need PLATFORM_DB_ID; need BROKER_REGISTRY_ID; need WELCOME_FROM; need MAIN_GATEWAY_MIGRATION_LOCK
+    need GATEWAY_DB_ID; need PLATFORM_DB_ID; need HOSTS_KV_ID; need BROKER_REGISTRY_ID; need WELCOME_FROM; need MAIN_GATEWAY_MIGRATION_LOCK
     dispatcher_pre mcp-gateway
     need_workers oa-$P-provisioner oa-$P-provisioning oa-$P-auth-broker oa-$P-directory-broker oa-$P-billing oa-$P-shared-app
     # The schema first: the gateway never runs on a stale one. mcp-gateway-db.ts
@@ -1871,7 +1872,7 @@ case "$target" in
     GATEWAY_DB_ID="$GATEWAY_DB_ID" MAIN_GATEWAY_MIGRATION_LOCK="$MAIN_GATEWAY_MIGRATION_LOCK" \
       node --experimental-strip-types --no-warnings "$root/scripts/ops/mcp-gateway-db.ts" "$env"
     gateway_deploy() {
-      GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" WELCOME_FROM="$WELCOME_FROM" \
+      GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" HOSTS_KV_ID="$HOSTS_KV_ID" WELCOME_FROM="$WELCOME_FROM" \
         deploy mcp-gateway
     }
     W="oa-$P-mcp-gateway"
@@ -1907,6 +1908,7 @@ case "$target" in
     S="$(settings "$W")"
     expect "$S" '.result.bindings[] | select(.name == "GATEWAY_DB") | .id' "$GATEWAY_DB_ID" "GATEWAY_DB"
     expect "$S" '.result.bindings[] | select(.name == "PLATFORM_DB") | .id' "$PLATFORM_DB_ID" "PLATFORM_DB"
+    expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
     dispatcher_bound "$S"
     expect "$S" '.result.bindings[] | select(.name == "WELCOME_EMAIL") | .type' send_email "WELCOME_EMAIL"
     shared_service "$S" SHARED_APP shared-app SharedGateway
@@ -1921,7 +1923,7 @@ case "$target" in
     [ -n "$want" ] || { echo "can't read mcp-gateway's committed rate limits" >&2; exit 1; }
     got="$(jq -c '[.result.bindings[] | select(.type == "ratelimit") | {name, namespace_id: (.namespace_id | tostring), limit: .simple.limit, period: .simple.period}] | sort_by(.name)' <<< "$S")"
     [ "$got" = "$want" ] || { echo "rate limits: got $got, want $want" >&2; exit 1; }
-    names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "LOGIN", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
+    names_are "$S" "$(jq -r --arg d "${DISPATCH_BINDING:+DISPATCHER}" --arg sh "${SHARED:+SHARED_APP}" '([.[].name, "AUTH_BROKER", "BILLING", "DIRECTORY_BROKER", "GATEWAY_DB", "HOSTS", "LOGIN", "MEMBERS", "MEMBER_HASH", "PLATFORM_DB", "TENANT_CONFIG", "WELCOME_EMAIL"] + (if $d == "" then [] else [$d] end) + (if $sh == "" then [] else [$sh] end)) | sort | join(",")' <<< "$want")"
     vars_are "$S" mcp-gateway
     observability_is "$S" mcp-gateway
     raw="$(secret_names "$W")"

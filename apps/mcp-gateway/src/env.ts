@@ -70,6 +70,11 @@ export interface Env extends SharedBindings<Fetcher> {
    * or LOGIN_EDITABLE (cloud #869).
    */
   LOGIN?: Fetcher;
+  /**
+   * Read-only host -> install map (oa-<p>-hosts): ONLY so SharingGate can
+   * verify custom-subdomain recipients (cloud #1090 / #869).
+   */
+  HOSTS?: KVNamespace;
   /** send_email binding (no fixed destination) for sign-in codes. */
   WELCOME_EMAIL?: SendEmail;
   /** Per-IP limit on starting a hosted sign-in. */

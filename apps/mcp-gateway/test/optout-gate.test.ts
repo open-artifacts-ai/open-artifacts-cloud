@@ -127,6 +127,8 @@ describe("OptoutGate", () => {
       ["query string on check", () => post("/optouts/check?foo=1", {})],
       ["empty query on mint", () => post("/optouts/mint?", {})],
       ["fragment on check", () => post("/optouts/check#frag", {})],
+      ["bare trailing # on check", () => post("/optouts/check#", {})],
+      ["bare trailing # on mint", () => post("/optouts/mint#", {})],
       ["trailing slash on check", () => post("/optouts/check/", {})],
       ["trailing slash on mint", () => post("/optouts/mint/", {})],
       ["/optouts", () => post("/optouts", {})],
@@ -186,7 +188,7 @@ describe("OptoutGate", () => {
     expect(got).toHaveLength(0);
   });
 
-  it("returns 500 gate_misconfigured for missing/malformed props, platform principal id, or unbound LOGIN", async () => {
+  it("returns 500 gate_misconfigured for missing/malformed props, platform principal ids (including i0000gateway), or unbound LOGIN", async () => {
     const { env, got } = world();
     for (const badProps of [
       undefined,
@@ -194,6 +196,7 @@ describe("OptoutGate", () => {
       { installId: 7 },
       { installId: "i000000admin" },
       { installId: "i00000signup" },
+      { installId: "i0000gateway" },
     ]) {
       expect(
         await err(
@@ -217,6 +220,87 @@ describe("OptoutGate", () => {
     expect(got).toHaveLength(0);
   });
 
+  it("rejects upstream 3xx redirects with 502 bad_upstream and scrubs arbitrary upstream headers on JSON responses", async () => {
+    const redirectEnv: OptoutGateEnv = {
+      LOGIN: {
+        fetch: async () =>
+          new Response("redirect", {
+            status: 302,
+            headers: {
+              location: "https://evil.example/steal",
+              "x-debug-secret": "leak",
+            },
+          }),
+      } as unknown as Fetcher,
+    };
+    const redirRes = await passOptoutGate(
+      post("/optouts/check", { h1: "a".repeat(64) }),
+      props,
+      redirectEnv,
+    );
+    expect(await err(redirRes)).toEqual({
+      status: 502,
+      error: "bad_upstream",
+    });
+    expect(redirRes.headers.get("location")).toBeNull();
+    expect(redirRes.headers.get("x-debug-secret")).toBeNull();
+
+    const noisyEnv: OptoutGateEnv = {
+      LOGIN: {
+        fetch: async () =>
+          new Response(JSON.stringify({ optedOut: true }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "set-cookie": "sid=leak",
+              "x-debug-info": "internal",
+              "x-oa-gate": "1",
+              location: "https://ignored.example",
+            },
+          }),
+      } as unknown as Fetcher,
+    };
+    const okRes = await passOptoutGate(
+      post("/optouts/check", { h1: "a".repeat(64) }),
+      props,
+      noisyEnv,
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("content-type")).toBe(
+      "application/json; charset=utf-8",
+    );
+    expect(okRes.headers.get("cache-control")).toBe("no-store");
+    expect(okRes.headers.get("set-cookie")).toBeNull();
+    expect(okRes.headers.get("x-debug-info")).toBeNull();
+    expect(okRes.headers.get("x-oa-gate")).toBeNull();
+    expect(okRes.headers.get("location")).toBeNull();
+    expect(await okRes.json()).toEqual({ optedOut: true });
+
+    const cappedEnv: OptoutGateEnv = {
+      LOGIN: {
+        fetch: async () =>
+          new Response(JSON.stringify({ error: "rate_limited" }), {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "60",
+              "x-internal": "drop",
+            },
+          }),
+      } as unknown as Fetcher,
+    };
+    const capRes = await passOptoutGate(
+      post("/optouts/mint", { h1: "a".repeat(64) }),
+      props,
+      cappedEnv,
+    );
+    expect(capRes.status).toBe(429);
+    expect(capRes.headers.get("x-oa-gate")).toBeNull();
+    expect(capRes.headers.get("retry-after")).toBe("60");
+    expect(capRes.headers.get("x-internal")).toBeNull();
+    expect(await capRes.json()).toEqual({ error: "rate_limited" });
+  });
+
   it("optoutProps returns OPTOUT scoped to installId only when LOGIN and OptoutGate are present and installId is valid", () => {
     const made: OptoutGateProps[] = [];
     const exports = {
@@ -231,6 +315,8 @@ describe("OptoutGate", () => {
     expect(optoutProps({}, A, envWithLogin)).toEqual({});
     expect(optoutProps(exports, "not-an-id", envWithLogin)).toEqual({});
     expect(optoutProps(exports, "i000000admin", envWithLogin)).toEqual({});
+    expect(optoutProps(exports, "i00000signup", envWithLogin)).toEqual({});
+    expect(optoutProps(exports, "i0000gateway", envWithLogin)).toEqual({});
     expect(made).toHaveLength(0);
 
     const out = optoutProps(exports, A, envWithLogin);

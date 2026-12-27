@@ -3,6 +3,7 @@
 // and billing gates; and what the gateway does with the install's refusals.
 
 import { env as testEnv } from "cloudflare:workers";
+import { formatHostsValue } from "@oa/provision/names";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { passSharingGate } from "../../dispatch/src/sharing-gate.js";
 import { resolveWorkspace } from "../src/mcp.js";
@@ -235,6 +236,114 @@ describe("props v1 for a hosted install", () => {
         delivery: "1",
       },
     ]);
+  });
+
+  it("SharingGate delivers to a verified custom subdomain via gateway HOSTS KV and rejects unmapped/mismatched hosts", async () => {
+    const TARGET_ID = "ibbbbbbbbbb2";
+    const customHost = "artifacts.finqore.com";
+    const contentHost = "finqore.open-artifacts-staging.page";
+    const servingVal = formatHostsValue({
+      id: TARGET_ID,
+      topology: "shared",
+      mode: "serving",
+      appHost: customHost,
+      slug: "finqore",
+    });
+    let deliveredTo: string | null = null;
+    const makeSharingEnv = (hostsMap: Record<string, string>) =>
+      makeEnv({
+        BILLING: {} as Fetcher,
+        HOSTS: {
+          get: async (k: string) => hostsMap[k] ?? null,
+        } as unknown as KVNamespace,
+        LOGIN: {
+          fetch: async () =>
+            Response.json({
+              installId: TARGET_ID,
+              topology: "shared",
+              op: "accept",
+              proof: {
+                source: "https://acme.open-artifacts-staging.app",
+                destination: `https://${customHost}`,
+                x: "pub",
+                digest: "dig",
+                expires: Math.floor(Date.now() / 1000) + 60,
+                home: true,
+              },
+            }),
+        } as unknown as Fetcher,
+        TENANT_CONFIG: {
+          fetch: async () =>
+            Response.json({
+              installId: TARGET_ID,
+              vars: {
+                APP_HOST: customHost,
+                CONTENT_HOST: contentHost,
+                SESSION_SECRET: "s",
+                CONTENT_SIGNING_KEY: "c",
+                OWNER_EMAIL: "owner@finqore.com",
+              },
+            }),
+        },
+        SHARED_APP: {
+          forTenant: async () => ({
+            fetch: async (req: Request) => {
+              deliveredTo = req.url;
+              return new Response(null, { status: 204 });
+            },
+          }),
+        } as unknown as NonNullable<ReturnType<typeof makeEnv>["SHARED_APP"]>,
+      });
+
+    const gateReq = () =>
+      new Request("https://sharing.oa.internal/xshare/v1/requests", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+    const wait = { waitUntil: () => {} };
+
+    // Verified custom host serving TARGET_ID -> 204 delivered.
+    const delivered = await passSharingGate(
+      gateReq(),
+      makeSharingEnv({ [customHost]: servingVal }),
+      { installId: ID },
+      gates,
+      wait,
+    );
+    expect(delivered.status).toBe(204);
+    expect(deliveredTo).toBe(`https://${customHost}/xshare/v1/requests`);
+
+    // Missing in HOSTS KV -> 404.
+    deliveredTo = null;
+    const missing = await passSharingGate(
+      gateReq(),
+      makeSharingEnv({}),
+      { installId: ID },
+      gates,
+      wait,
+    );
+    expect(missing.status).toBe(404);
+    expect(deliveredTo).toBeNull();
+
+    // Mapped to a different install -> 404.
+    const wrongOwner = await passSharingGate(
+      gateReq(),
+      makeSharingEnv({
+        [customHost]: formatHostsValue({
+          id: ID,
+          topology: "shared",
+          mode: "serving",
+          appHost: customHost,
+          slug: "acme",
+        }),
+      }),
+      { installId: ID },
+      gates,
+      wait,
+    );
+    expect(wrongOwner.status).toBe(404);
+    expect(deliveredTo).toBeNull();
   });
 });
 

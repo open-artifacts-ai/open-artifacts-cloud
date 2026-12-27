@@ -7,10 +7,11 @@
 // receives a stub of this class in ctx.props.OPTOUT, valid for that one call.
 //
 // Allowed routes ONLY: POST /optouts/check and POST /optouts/mint (exact
-// pathname, no query string). Every other path or method (including
-// /login-domains, /members/sync, /referrals/*, /email-events/*, /xshare/*)
-// fails closed immediately with 404 + x-oa-gate: 1.
+// pathname, no query string or fragment). Every other path or method
+// (including /login-domains, /members/sync, /referrals/*, /email-events/*,
+// /xshare/*) fails closed immediately with 404 + x-oa-gate: 1.
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { isPlatformPrincipalId as isAuthPlatformPrincipalId } from "@oa/auth-core";
 import {
   boundedText,
   GATE_HEADER,
@@ -18,7 +19,10 @@ import {
   type GateRefusal,
 } from "@oa/broker-core/gate";
 import { GATE_INSTALL_HEADER } from "@oa/broker-core/gate-header";
-import { isInstallId, isPlatformPrincipalId } from "@oa/provision/names";
+import {
+  isInstallId,
+  isPlatformPrincipalId as isProvisionPlatformPrincipalId,
+} from "@oa/provision/names";
 
 export interface OptoutGateProps {
   installId: string;
@@ -37,8 +41,14 @@ const ALLOWED_PATHS: ReadonlySet<string> = new Set(OPTOUT_GATE_PATHS);
 
 const FORWARD = ["content-type", "x-oa-kid", "x-oa-sig"] as const;
 
-const refuse = (status: number, error: GateRefusal) =>
+type OptoutGateRefusal = GateRefusal | "bad_upstream";
+
+const refuse = (status: number, error: OptoutGateRefusal) =>
   Response.json({ error }, { status, headers: { [GATE_HEADER]: "1" } });
+
+/** Reject every platform principal across auth-core (incl. i0000gateway) and provision. */
+const isBlockedPrincipalId = (id: string): boolean =>
+  isAuthPlatformPrincipalId(id) || isProvisionPlatformPrincipalId(id);
 
 /**
  * One request through the narrow opt-out gate:
@@ -48,7 +58,9 @@ const refuse = (status: number, error: GateRefusal) =>
  * - 415 for non-JSON content-type
  * - 413 over GATE_MAX_BODY
  * - 400 for unreadable body or non-object JSON
- * Every refusal carries `x-oa-gate: 1`.
+ * - 502 if upstream returns a 3xx redirect
+ * Every gate refusal carries `x-oa-gate: 1`; upstream responses have arbitrary
+ * headers scrubbed.
  */
 export async function passOptoutGate(
   req: Request,
@@ -60,7 +72,7 @@ export async function passOptoutGate(
     !props ||
     typeof props.installId !== "string" ||
     !isInstallId(props.installId) ||
-    isPlatformPrincipalId(props.installId)
+    isBlockedPrincipalId(props.installId)
   ) {
     await req.body?.cancel();
     return refuse(500, "gate_misconfigured");
@@ -77,6 +89,7 @@ export async function passOptoutGate(
     url.search !== "" ||
     url.hash !== "" ||
     req.url.includes("?") ||
+    req.url.includes("#") ||
     !ALLOWED_PATHS.has(url.pathname)
   ) {
     await req.body?.cancel();
@@ -110,7 +123,7 @@ export async function passOptoutGate(
   }
   // The platform's only source of the install id: this gate's, never a caller's.
   headers.set(GATE_INSTALL_HEADER, props.installId);
-  return env.LOGIN.fetch(
+  const res = await env.LOGIN.fetch(
     new Request(`${LOGIN_ORIGIN}${url.pathname}`, {
       method: "POST",
       headers,
@@ -118,6 +131,21 @@ export async function passOptoutGate(
       redirect: "manual",
     }),
   );
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    return refuse(502, "bad_upstream");
+  }
+  const outHeaders = new Headers({ "cache-control": "no-store" });
+  const resType = res.headers.get("content-type");
+  if (resType !== null && /^application\/json(\s*;|$)/i.test(resType)) {
+    outHeaders.set("content-type", resType);
+  }
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter !== null) outHeaders.set("retry-after", retryAfter);
+  return new Response(res.body, {
+    status: res.status,
+    headers: outHeaders,
+  });
 }
 
 export class OptoutGate extends WorkerEntrypoint<
@@ -143,7 +171,7 @@ export function optoutProps(
     !env.LOGIN ||
     !exports.OptoutGate ||
     !isInstallId(installId) ||
-    isPlatformPrincipalId(installId)
+    isBlockedPrincipalId(installId)
   )
     return {};
   return { OPTOUT: exports.OptoutGate({ props: { installId } }) };
