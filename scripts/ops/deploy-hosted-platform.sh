@@ -466,14 +466,15 @@ kv_get() {
     *) echo "read $2 from KV $1 failed (HTTP $code)" >&2; return 1 ;;
   esac
 }
-# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin> [<app dir>]:
+# write_broker_key_pair <worker> <rkey> <skey> <installId> <origin> [<app dir>] [<public entry out file>]:
 # Creates or repairs a matched Ed25519 broker key pair (private secret + public
 # KV registry entry). Deletes any stale registry entry first, then puts the
 # private secret BEFORE writing the public entry, so an interrupted repair
 # always leaves the registry entry absent and retry never skips repair with a
-# mismatched pair.
+# mismatched pair. When <public entry out file> is given, atomically persists
+# ONLY the public registry entry JSON (never pkcs8) right after the KV PUT.
 write_broker_key_pair() {
-  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5" app="${6:-provisioning}"
+  local w="$1" rkey="$2" skey="$3" rid="$4" rorig="$5" app="${6:-provisioning}" out_file="${7:-}"
   local rc=0 key entry
   kv_get "$BROKER_REGISTRY_ID" "$rkey" > /dev/null || rc=$?
   [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
@@ -489,6 +490,10 @@ write_broker_key_pair() {
   fi
   key=""
   cf_send PUT "/storage/kv/namespaces/$BROKER_REGISTRY_ID/values/$rkey" "$entry" | must "write $rkey" > /dev/null
+  if [ -n "$out_file" ]; then
+    printf '%s\n' "$entry" > "${out_file}.tmp"
+    mv "${out_file}.tmp" "$out_file"
+  fi
   echo "$w: registry entry $rkey written"
 }
 # bundle_get <worker>: the deployed script content on stdout; exit 1 on any
@@ -888,41 +893,44 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       ;;
     mcp-gateway)
       W="oa-$P-mcp-gateway"
-      redeploy_pending=""
-      if [ -n "${VERSIONS_DIR:-}" ]; then
-        pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.pending"
-        redeploy_pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.redeploy"
-        if [ -f "$pending" ]; then
-          need BROKER_REGISTRY_ID
-          need HOSTS_KV_ID
-          need GATEWAY_DB_ID
-          need PLATFORM_DB_ID
-          need WELCOME_FROM
-          write_broker_key_pair "$W" "install:i0000gateway" GATEWAY_BROKER_KEY i0000gateway "https://mcp.$ZONE" mcp-gateway
-          rc=0
-          entry="$(kv_get "$BROKER_REGISTRY_ID" "install:i0000gateway")" || rc=$?
-          [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "install:i0000gateway is not in oa-$P-broker-registry" >&2; exit 1; }
-          ok="$(jq -r --arg o "https://mcp.$ZONE" '.installId == "i0000gateway" and .origin == $o and .domains == [] and (.keys | length) >= 1
-            and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
-          [ "$ok" = true ] || { echo "install:i0000gateway in oa-$P-broker-registry is not the gateway entry" >&2; exit 1; }
-          : > "$redeploy_pending"
-          command rm -f "$pending"
-        fi
-        if [ -f "$redeploy_pending" ]; then
-          need HOSTS_KV_ID
-          need GATEWAY_DB_ID
-          need PLATFORM_DB_ID
-          need WELCOME_FROM
-          GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" HOSTS_KV_ID="$HOSTS_KV_ID" WELCOME_FROM="$WELCOME_FROM" deploy mcp-gateway
-        fi
+      need VERSIONS_DIR
+      [ -d "$VERSIONS_DIR" ] || { echo "VERSIONS_DIR '$VERSIONS_DIR' is not a directory" >&2; exit 2; }
+      pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.pending"
+      redeploy_pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.redeploy"
+      if [ ! -f "$redeploy_pending" ] && [ -f "$pending" ]; then
+        need BROKER_REGISTRY_ID
+        need HOSTS_KV_ID
+        need GATEWAY_DB_ID
+        need PLATFORM_DB_ID
+        need WELCOME_FROM
+        write_broker_key_pair "$W" "install:i0000gateway" GATEWAY_BROKER_KEY i0000gateway "https://mcp.$ZONE" mcp-gateway "$redeploy_pending"
+        command rm -f "$pending"
       fi
-      S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
-      if [ -n "$redeploy_pending" ] && [ -f "$redeploy_pending" ]; then
+      if [ -f "$redeploy_pending" ]; then
+        need BROKER_REGISTRY_ID
+        need HOSTS_KV_ID
+        need GATEWAY_DB_ID
+        need PLATFORM_DB_ID
+        need WELCOME_FROM
+        want_entry="$(cat "$redeploy_pending")"
+        want_kid="$(jq -r 'if (.installId == "i0000gateway" and (.keys | length) == 1 and (.keys[0].kid | type) == "string" and (.keys[0].kid | length) > 0) then .keys[0].kid else "" end' <<< "$want_entry" 2> /dev/null)" || want_kid=""
+        want_x="$(jq -r 'if (.installId == "i0000gateway" and (.keys | length) == 1 and (.keys[0].x | type) == "string" and (.keys[0].x | length) > 0) then .keys[0].x else "" end' <<< "$want_entry" 2> /dev/null)" || want_x=""
+        [ -n "$want_kid" ] && [ -n "$want_x" ] || { echo "malformed redeploy marker $redeploy_pending" >&2; exit 1; }
+        rc=0
+        entry="$(kv_get "$BROKER_REGISTRY_ID" "install:i0000gateway")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "install:i0000gateway is not in oa-$P-broker-registry" >&2; exit 1; }
+        ok="$(jq -r --arg o "https://mcp.$ZONE" --arg kid "$want_kid" --arg x "$want_x" \
+          '.installId == "i0000gateway" and .origin == $o and .domains == [] and (.keys | length) == 1
+            and .keys[0].kid == $kid and .keys[0].x == $x and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
+        [ "$ok" = true ] || { echo "install:i0000gateway in oa-$P-broker-registry does not match expected gateway key" >&2; exit 1; }
+        GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" HOSTS_KV_ID="$HOSTS_KV_ID" WELCOME_FROM="$WELCOME_FROM" deploy mcp-gateway
+        S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
         expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
         service_bound "$S" LOGIN "oa-$P-provisioning" LoginChangeGate
         observability_is "$S" mcp-gateway
-        command rm -f "$redeploy_pending"
+        command rm -f "$redeploy_pending" "$pending"
       else
+        S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
         observability_is "$S" mcp-gateway
       fi
       ;;

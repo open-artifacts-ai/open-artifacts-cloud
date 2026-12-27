@@ -135,6 +135,7 @@ case "$path" in
     ns="\${path#storage/kv/namespaces/}"; ns="\${ns%%/*}"; key="\${path##*/values/}"; f="$STATE/kv-$ns-$key"
     if [ "$m" = PUT ]; then printf %s "$body" > "$f"; ok '{}'
     elif [ "$m" = DELETE ]; then rm -f "$f"; ok '{}'
+    elif [ -f "$f" ] && [ -f "$STATE/fail-kv-get-once" ]; then rm -f "$STATE/fail-kv-get-once"; echo '{"success":false,"errors":[{"code":10000}]}'; [ -z "$wcode" ] || printf '\\n503'
     elif [ -f "$f" ]; then cat "$f"; [ -z "$wcode" ] || printf '\\n200'
     else echo '{"success":false,"errors":[{"code":10009}]}'; [ -z "$wcode" ] || printf '\\n404'; fi
     exit 0 ;;
