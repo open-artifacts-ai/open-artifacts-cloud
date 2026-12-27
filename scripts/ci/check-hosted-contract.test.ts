@@ -709,6 +709,128 @@ describe("v0.677.0 flag retirements and removals (#1137)", () => {
   );
 });
 
+describe("v0.684.2 flag retirements and removals (#1152)", () => {
+  it("accepts retiring slides.live_present (internal, default-off) and stripping only it from POST /api/v1/artifacts/:id/presentation", () => {
+    const route = "POST /api/v1/artifacts/:id/presentation";
+    const baseFlags = {
+      "slides.live_present": {
+        defaultEnabled: false,
+        tier: "internal" as const,
+      },
+      "slides.manual_edit": { defaultEnabled: false, tier: "beta" as const },
+    };
+    const nextFlags = {
+      "slides.manual_edit": { defaultEnabled: false, tier: "beta" as const },
+    };
+    const base = contract({
+      runtimeFlags: baseFlags,
+      routes: {
+        [route]: {
+          auth: "artifact",
+          action: "view",
+          signedIn: true,
+          runtimeFlags: ["slides.live_present"],
+        },
+      },
+    });
+    const next = contract({
+      runtimeFlags: nextFlags,
+      routes: {
+        [route]: {
+          auth: "artifact",
+          action: "view",
+          signedIn: true,
+        },
+      },
+    });
+    expect(report(base, next).ok).toBe(true);
+
+    // Negative: wrong defaultEnabled or tier fails closed.
+    for (const badMeta of [
+      { defaultEnabled: true, tier: "internal" as const },
+      { defaultEnabled: false, tier: "beta" as const },
+      { defaultEnabled: false, tier: "ga" as const },
+    ]) {
+      const badBase = contract({
+        ...base,
+        runtimeFlags: { ...baseFlags, "slides.live_present": badMeta },
+      });
+      expect(report(badBase, next).ok, JSON.stringify(badMeta)).toBe(false);
+    }
+
+    // Negative: weakening signedIn or stripping another flag fails closed.
+    const weakened = contract({
+      runtimeFlags: nextFlags,
+      routes: {
+        [route]: {
+          auth: "artifact",
+          action: "view",
+        },
+      },
+    });
+    expect(report(base, weakened).ok).toBe(false);
+
+    const multiFlagBase = contract({
+      runtimeFlags: baseFlags,
+      routes: {
+        [route]: {
+          auth: "artifact",
+          action: "view",
+          signedIn: true,
+          runtimeFlags: ["slides.live_present", "slides.manual_edit"],
+        },
+      },
+    });
+    expect(report(multiFlagBase, next).ok).toBe(false);
+  });
+
+  it("accepts exact flag-only removal of mobile.native_actions and rejects route/tool relaxation", () => {
+    const key = "mobile.native_actions";
+    const meta = { defaultEnabled: false, tier: "internal" } as const;
+    const sibling = {
+      "mobile.native_comments": { defaultEnabled: false, tier: "internal" },
+    } as const;
+    const base = contract({ runtimeFlags: { ...sibling, [key]: meta } });
+    const next = contract({ runtimeFlags: { ...sibling } });
+    expect(report(base, next).ok).toBe(true);
+
+    // Negative: removing sibling fails closed.
+    expect(report(base, contract({ runtimeFlags: {} })).ok).toBe(false);
+
+    // Negative: mismatched defaultEnabled or tier fails closed.
+    for (const badMeta of [
+      { defaultEnabled: true, tier: "internal" },
+      { defaultEnabled: false, tier: "beta" },
+      { defaultEnabled: false, tier: "ga" },
+    ] as const) {
+      const wrongBase = contract({
+        ...base,
+        runtimeFlags: { ...sibling, [key]: badMeta },
+      });
+      expect(report(wrongBase, next).ok, JSON.stringify(badMeta)).toBe(false);
+    }
+
+    // Negative: never allows stripping mobile.native_actions from a route or tool.
+    const rule = { auth: "artifact", action: "edit" } as const;
+    const gated = { ...rule, runtimeFlags: [key] };
+    const route = "POST /api/v1/artifacts/:id";
+    const before = contract({
+      ...base,
+      routes: { [route]: gated },
+      tools: { update_artifact: gated },
+    });
+    const after = contract({
+      ...next,
+      routes: { [route]: rule },
+      tools: { update_artifact: rule },
+    });
+    const outcome = report(before, after);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.text).toContain(`review change routes ${route}`);
+    expect(outcome.text).toContain("review change tools update_artifact");
+  });
+});
+
 describe("authenticated rule additions", () => {
   const view = { auth: "artifact", action: "view" } as const;
   const org = { auth: "org", action: "billing.manage" } as const;
