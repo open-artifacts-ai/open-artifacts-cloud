@@ -57,6 +57,12 @@ describe("wrangler.jsonc", () => {
       expect(e.dispatch_namespaces).toEqual([
         { binding: "DISPATCHER", namespace: NS[env] },
       ]);
+      // Same HOSTS KV placeholder dispatch binds, so SharingGate can verify
+      // custom-subdomain targets (cloud #1090 / #869).
+      expect(e.kv_namespaces).toEqual([
+        { binding: "HOSTS", id: `{{HOSTS_KV_ID_${up}}}` },
+      ]);
+      expect(e.kv_namespaces).toEqual(dispatch.env[env].kv_namespaces);
       expect(e.d1_databases).toEqual([
         {
           binding: "GATEWAY_DB",
@@ -114,12 +120,17 @@ describe("wrangler.jsonc", () => {
         { binding: "DIRECTORY_BROKER", service: `${p2}directory-broker` },
         { binding: "BILLING", service: `${p2}billing` },
         {
+          binding: "LOGIN",
+          service: `${p2}provisioning`,
+          entrypoint: "LoginChangeGate",
+        },
+        {
           binding: "MEMBERS",
           service: `${p2}provisioning`,
           entrypoint: "MemberLookup",
         },
       ]);
-      for (const b of ["AUTH_BROKER", "DIRECTORY_BROKER", "BILLING"])
+      for (const b of ["AUTH_BROKER", "DIRECTORY_BROKER", "BILLING", "LOGIN"])
         expect(
           e.services.find((x: { binding: string }) => x.binding === b),
         ).toEqual(
@@ -130,13 +141,7 @@ describe("wrangler.jsonc", () => {
       expect(e.send_email).toEqual([{ name: "WELCOME_EMAIL" }]);
       // The sender is provisioning's value.
       expect(e.vars.WELCOME_FROM).toBe(provisioning.env[env].vars.WELCOME_FROM);
-      for (const k of [
-        "r2_buckets",
-        "durable_objects",
-        "queues",
-        "kv_namespaces",
-        "triggers",
-      ])
+      for (const k of ["r2_buckets", "durable_objects", "queues", "triggers"])
         expect(e).not.toHaveProperty(k);
     }
   });
@@ -161,12 +166,22 @@ describe("wrangler.jsonc", () => {
     }
   });
 
+  it("never imports or exports LoginGate / loginProps or sets LOGIN_EDITABLE (cloud #869)", () => {
+    for (const f of readdirSync(join(app, "src"))) {
+      const codeOnly = strip(readFileSync(join(app, "src", f), "utf8"));
+      expect(codeOnly, f).not.toMatch(
+        /\bLoginGate\b|\bloginProps\b|login-gate|\bLOGIN_EDITABLE\b/,
+      );
+    }
+  });
+
   it("has no top-level name, main or bindings (a deploy without --env can't run)", () => {
     for (const k of [
       "name",
       "main",
       "vars",
       "d1_databases",
+      "kv_namespaces",
       "dispatch_namespaces",
       "ratelimits",
     ])

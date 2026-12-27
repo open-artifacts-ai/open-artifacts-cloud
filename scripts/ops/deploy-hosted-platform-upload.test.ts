@@ -890,6 +890,265 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=post-promote", () => {
     expect(
       p.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
     ).toHaveLength(1);
+    expect(
+      existsSync(
+        join(s.sb.dir, "versions/mcp-gateway.broker-key.gateway.pending"),
+      ),
+    ).toBe(false);
+    expect(
+      existsSync(
+        join(s.sb.dir, "versions/mcp-gateway.broker-key.gateway.redeploy"),
+      ),
+    ).toBe(false);
+  });
+
+  it("mcp-gateway post-promote validates HOSTS_KV_ID before rotating the broker key and retries a failed redeploy without re-rotating", () => {
+    const deps = [
+      "oa-s-provisioner",
+      "oa-s-provisioning",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-billing",
+      "oa-s-shared-app",
+      "oa-s-mcp-gateway",
+    ];
+    const s = setup({
+      exists: deps,
+      node: "billing",
+      files: { "fail-wrapper-at": "1" },
+    });
+    const versions = join(s.sb.dir, "versions");
+    const pending = join(versions, "mcp-gateway.broker-key.gateway.pending");
+    const redeploy = join(versions, "mcp-gateway.broker-key.gateway.redeploy");
+    write(pending, "");
+
+    // (a) Missing HOSTS_KV_ID fails BEFORE writing broker key or deleting $pending.
+    const noHosts = s.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: versions,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+        HOSTS_KV_ID: "",
+      },
+      "staging",
+    );
+    expect(noHosts.code).toBe(2);
+    expect(noHosts.err).toContain("HOSTS_KV_ID");
+    expect(noHosts.writes).toEqual([]);
+    expect(noHosts.log.filter((l) => l.startsWith("stdin-len "))).toEqual([]);
+    expect(noHosts.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+    expect(existsSync(pending)).toBe(true);
+    expect(existsSync(redeploy)).toBe(false);
+
+    // (b) With HOSTS_KV_ID present, key writes once, $pending moves to $redeploy,
+    // and the first deploy fails (fail-wrapper-at=1) leaving $redeploy on disk.
+    const failDeploy = s.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: versions,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(failDeploy.code).toBe(1);
+    expect(
+      failDeploy.writes.filter((w) =>
+        w.includes(`/storage/kv/namespaces/${REG}/values/install:i0000gateway`),
+      ),
+    ).toHaveLength(1);
+    expect(
+      failDeploy.log
+        .filter((l) => l.startsWith("stdin-len "))
+        .map((l) => l.split(" ")[1]),
+    ).toEqual(["GATEWAY_BROKER_KEY"]);
+    expect(existsSync(pending)).toBe(false);
+    expect(existsSync(redeploy)).toBe(true);
+
+    // (c) Retry redeploys WITHOUT rotating the broker key again, verifies live
+    // HOSTS + LOGIN + observability, and removes $redeploy.
+    const retry = s.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: versions,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(retry.err).toBe("");
+    expect(retry.code).toBe(0);
+    // Still only the 1 KV write and 1 secret put from step (b) (cumulative stub log).
+    expect(
+      retry.writes.filter((w) =>
+        w.includes(`/storage/kv/namespaces/${REG}/values/install:i0000gateway`),
+      ),
+    ).toHaveLength(1);
+    expect(
+      retry.log
+        .filter((l) => l.startsWith("stdin-len "))
+        .map((l) => l.split(" ")[1]),
+    ).toEqual(["GATEWAY_BROKER_KEY"]);
+    expect(
+      retry.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
+    ).toHaveLength(2);
+    expect(existsSync(pending)).toBe(false);
+    expect(existsSync(redeploy)).toBe(false);
+  });
+
+  it("mcp-gateway post-promote survives transient 503 on post-write kv_get and interrupted dual-marker state without rotating the broker key twice", () => {
+    const deps = [
+      "oa-s-provisioner",
+      "oa-s-provisioning",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-billing",
+      "oa-s-shared-app",
+      "oa-s-mcp-gateway",
+    ];
+    // (a) Post-write kv_get returns transient HTTP 503: key is written once,
+    // .redeploy holds ONLY public fields (no pkcs8), .pending is removed, and
+    // retry verifies exact kid/x, deploys, checks live HOSTS+LOGIN, and clears .redeploy.
+    const s1 = setup({
+      exists: deps,
+      node: "billing",
+      files: { "fail-kv-get-once": "1" },
+    });
+    const v1 = join(s1.sb.dir, "versions");
+    const pending1 = join(v1, "mcp-gateway.broker-key.gateway.pending");
+    const redeploy1 = join(v1, "mcp-gateway.broker-key.gateway.redeploy");
+    write(pending1, "");
+
+    const first = s1.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v1,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(first.code).toBe(1);
+    expect(first.err).toContain("HTTP 503");
+    expect(
+      first.log
+        .filter((l) => l.startsWith("stdin-len "))
+        .map((l) => l.split(" ")[1]),
+    ).toEqual(["GATEWAY_BROKER_KEY"]);
+    expect(existsSync(pending1)).toBe(false);
+    expect(existsSync(redeploy1)).toBe(true);
+    const markerText = readFileSync(redeploy1, "utf8");
+    expect(markerText).not.toContain("pkcs8");
+    const markerJson = JSON.parse(markerText) as {
+      installId: string;
+      origin: string;
+      keys: { kid: string; x: string }[];
+      domains: string[];
+    };
+    expect(markerJson.installId).toBe("i0000gateway");
+    expect(markerJson.keys).toHaveLength(1);
+    expect(first.log.filter((l) => l.startsWith("wrapper"))).toEqual([]);
+
+    const retry1 = s1.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v1,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(retry1.err).toBe("");
+    expect(retry1.code).toBe(0);
+    // Still exactly 1 secret put and 1 KV write total (0 additional rotations!).
+    expect(
+      retry1.log
+        .filter((l) => l.startsWith("stdin-len "))
+        .map((l) => l.split(" ")[1]),
+    ).toEqual(["GATEWAY_BROKER_KEY"]);
+    expect(
+      retry1.writes.filter((w) =>
+        w.includes(`/storage/kv/namespaces/${REG}/values/install:i0000gateway`),
+      ),
+    ).toHaveLength(1);
+    expect(
+      retry1.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
+    ).toHaveLength(1);
+    expect(existsSync(redeploy1)).toBe(false);
+
+    // (b) Interrupted state where BOTH .pending and .redeploy exist:
+    // retry takes .redeploy (0 secret puts!), verifies KV, deploys, and removes both.
+    const s2 = setup({ exists: deps, node: "billing" });
+    const v2 = join(s2.sb.dir, "versions");
+    const pending2 = join(v2, "mcp-gateway.broker-key.gateway.pending");
+    const redeploy2 = join(v2, "mcp-gateway.broker-key.gateway.redeploy");
+    const pubEntry = JSON.stringify({
+      installId: "i0000gateway",
+      origin: "https://mcp.open-artifacts-staging.app",
+      keys: [{ kid: "kid-existing-01", x: "x".repeat(43) }],
+      domains: [],
+    });
+    write(join(s2.sb.dir, `state/kv-${REG}-install:i0000gateway`), pubEntry);
+    write(pending2, "");
+    write(redeploy2, `${pubEntry}\n`);
+
+    const dual = s2.run(
+      "mcp-gateway",
+      {
+        DEPLOY_MODE: "post-promote",
+        VERSIONS_DIR: v2,
+        DEPLOY_TAG: UPLOAD_TAG,
+        SHARED_RUNTIME_STAGE: "1",
+      },
+      "staging",
+    );
+    expect(dual.err).toBe("");
+    expect(dual.code).toBe(0);
+    expect(dual.log.filter((l) => l.startsWith("stdin-len "))).toEqual([]);
+    expect(dual.writes).toEqual([]);
+    expect(
+      dual.log.filter((l) => l.startsWith("wrapper mcp-gateway staging")),
+    ).toHaveLength(1);
+    expect(existsSync(pending2)).toBe(false);
+    expect(existsSync(redeploy2)).toBe(false);
+  });
+
+  it("mcp-gateway post-promote fails closed when VERSIONS_DIR is missing or not a directory, leaving .redeploy untouched", () => {
+    const deps = [
+      "oa-s-provisioner",
+      "oa-s-provisioning",
+      "oa-s-auth-broker",
+      "oa-s-directory-broker",
+      "oa-s-billing",
+      "oa-s-shared-app",
+      "oa-s-mcp-gateway",
+    ];
+    const s = setup({ exists: deps, node: "billing" });
+    const versions = join(s.sb.dir, "versions");
+    const redeploy = join(versions, "mcp-gateway.broker-key.gateway.redeploy");
+    write(redeploy, '{"installId":"i0000gateway"}\n');
+
+    for (const badDir of ["", join(s.sb.dir, "does-not-exist")]) {
+      const r = s.run(
+        "mcp-gateway",
+        {
+          DEPLOY_MODE: "post-promote",
+          VERSIONS_DIR: badDir,
+          DEPLOY_TAG: UPLOAD_TAG,
+          SHARED_RUNTIME_STAGE: "1",
+        },
+        "staging",
+      );
+      expect(r.code).toBe(2);
+      expect(r.err).toContain("VERSIONS_DIR");
+      expect(existsSync(redeploy)).toBe(true);
+    }
   });
 
   it("mcp-gateway prod post-promote, upload and verify-only fail closed while PROD_MCP_GATEWAY_DEPLOY is off: zero writes, zero deploys, pending marker preserved", () => {

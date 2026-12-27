@@ -13,6 +13,7 @@
   "dependencies": {
     "@oa/auth-core": "workspace:*",
     "@oa/broker-core": "workspace:*",
+    "@oa/dispatch": "workspace:*",
     "@oa/provision": "workspace:*"
   },
   "devDependencies": {

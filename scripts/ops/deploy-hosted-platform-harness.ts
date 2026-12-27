@@ -135,6 +135,7 @@ case "$path" in
     ns="\${path#storage/kv/namespaces/}"; ns="\${ns%%/*}"; key="\${path##*/values/}"; f="$STATE/kv-$ns-$key"
     if [ "$m" = PUT ]; then printf %s "$body" > "$f"; ok '{}'
     elif [ "$m" = DELETE ]; then rm -f "$f"; ok '{}'
+    elif [ -f "$f" ] && [ -f "$STATE/fail-kv-get-once" ]; then rm -f "$STATE/fail-kv-get-once"; echo '{"success":false,"errors":[{"code":10000}]}'; [ -z "$wcode" ] || printf '\\n503'
     elif [ -f "$f" ]; then cat "$f"; [ -z "$wcode" ] || printf '\\n200'
     else echo '{"success":false,"errors":[{"code":10009}]}'; [ -z "$wcode" ] || printf '\\n404'; fi
     exit 0 ;;
@@ -604,6 +605,7 @@ for (const [p, env] of [
   NEXT[`oa-${p}-mcp-gateway`] = settingsOff([
     { type: "d1", name: "GATEWAY_DB", id: GDB },
     { type: "d1", name: "PLATFORM_DB", id: DB },
+    { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
     { type: "dispatch_namespace", name: "DISPATCHER", namespace: `oa-${env}` },
     { type: "send_email", name: "WELCOME_EMAIL" },
     {
@@ -631,6 +633,12 @@ for (const [p, env] of [
       service: `oa-${p}-directory-broker`,
     },
     { type: "service", name: "BILLING", service: `oa-${p}-billing` },
+    {
+      type: "service",
+      name: "LOGIN",
+      service: `oa-${p}-provisioning`,
+      entrypoint: "LoginChangeGate",
+    },
     {
       type: "service",
       name: "MEMBERS",

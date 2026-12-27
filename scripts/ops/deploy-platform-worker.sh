@@ -15,7 +15,7 @@
 #            STRIPE_PRICE_SOLO_MONTHLY=<price_...> STRIPE_PRICE_SOLO_YEARLY=<price_...>
 #            [STRIPE_PRICE_TEAM_YEARLY=<price_...> STRIPE_PRICE_BUSINESS_YEARLY=<price_...>]
 #   dispatch: HOSTS_KV_ID=<32 hex>
-#   mcp-gateway: GATEWAY_DB_ID=<D1 uuid> PLATFORM_DB_ID=<D1 uuid> WELCOME_FROM=<address>
+#   mcp-gateway: GATEWAY_DB_ID=<D1 uuid> PLATFORM_DB_ID=<D1 uuid> HOSTS_KV_ID=<32 hex> WELCOME_FROM=<address>
 #   scheduler: PLATFORM_DB_ID=<uuid> EMAIL_ZONE_TAGS=<32 hex>[,...] (at most 10) EMAIL_DAILY_LIMIT=<1-9 digits>
 #              ALERT_TO=<address> ALERT_FROM=<address> SIGNUP_DAILY_CAP=<1-9999>
 #              SIGNUPS_ENABLED (as the provisioner's): filled where the config holds
@@ -280,6 +280,7 @@ case "$app" in
   mcp-gateway)
     fill "GATEWAY_DB_ID_${up}" "${GATEWAY_DB_ID:-}" "$uuid"
     fill "PLATFORM_DB_ID_${up}" "${PLATFORM_DB_ID:-}" "$uuid"
+    fill "HOSTS_KV_ID_${up}" "${HOSTS_KV_ID:-}" "$hex32"
     fill "WELCOME_FROM_${up}" "${WELCOME_FROM:-}" "$email"
     # Its D1 migrations are pinned once deployed: the lock must be frozen and
     # match every file (MIGRATION_LOCK overrides the lock path, tests only).

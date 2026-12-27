@@ -8,6 +8,7 @@
 import { BillingGate } from "@oa/broker-core/billing-gate";
 import { BrokerGate } from "@oa/broker-core/gate";
 import { fontResponse, isFontPath } from "@oa/provision/auth-fonts";
+import { SharingGate } from "../../dispatch/src/sharing-gate.js";
 import {
   AUTHORIZE_PATH,
   authorizePage,
@@ -28,6 +29,7 @@ import {
   revoke,
   token,
 } from "./oauth.js";
+import { OptoutGate } from "./optout-gate.js";
 import { GOOGLE_CALLBACK_PATH, googleCallback } from "./signin.js";
 import type { Deps, GateExports } from "./upstream.js";
 import {
@@ -38,9 +40,10 @@ import {
 } from "./well-known.js";
 
 export type { Env } from "./env.js";
-// A hosted install's only path to the brokers and to billing: this Worker hands
-// it stubs of these classes in ctx.props, as dispatch and the scheduler do.
-export { BillingGate, BrokerGate };
+// A hosted install's only path to the brokers, billing, opt-out check/mint,
+// and cross-instance sharing relay: this Worker hands it scoped stubs in
+// ctx.props. Never LoginGate / LOGIN / LOGIN_EDITABLE (cloud #869).
+export { BillingGate, BrokerGate, OptoutGate, SharingGate };
 
 const notFound = () => json({ error: "not_found" }, 404);
 const methodNotAllowed = (allow: string) =>

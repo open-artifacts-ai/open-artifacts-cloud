@@ -1854,6 +1854,11 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
         entrypoint: "MemberLookup",
       },
       {
+        name: "LOGIN",
+        service: "oa-s-provisioning",
+        entrypoint: "LoginChangeGate",
+      },
+      {
         name: "AUTH_BROKER",
         service: "oa-s-auth-broker",
         entrypoint: null,
@@ -1993,6 +1998,24 @@ describe("deploy-hosted-platform.sh mcp-gateway target (#867)", () => {
       expect(missingRequired.err).toContain(
         "want 'GATEWAY_BROKER_KEY GATEWAY_TOKEN_KEY'",
       );
+    });
+
+    it("rejects missing or mismatched HOSTS KV binding on mcp-gateway", () => {
+      const missingHosts = runWithBindings((bindings) => {
+        const idx = bindings.findIndex((x) => x.name === "HOSTS");
+        expect(idx).toBeGreaterThanOrEqual(0);
+        bindings.splice(idx, 1);
+      });
+      expect(missingHosts.code).toBe(1);
+      expect(missingHosts.err).toContain("HOSTS");
+
+      const wrongHosts = runWithBindings((bindings) => {
+        const b = bindings.find((x) => x.name === "HOSTS");
+        expect(b).toBeDefined();
+        if (b) b.namespace_id = "f".repeat(32);
+      });
+      expect(wrongHosts.code).toBe(1);
+      expect(wrongHosts.err).toContain("HOSTS");
     });
   });
 });
