@@ -888,28 +888,43 @@ if [ "$DEPLOY_MODE" = post-promote ]; then
       ;;
     mcp-gateway)
       W="oa-$P-mcp-gateway"
-      broker_key_put=""
+      redeploy_pending=""
       if [ -n "${VERSIONS_DIR:-}" ]; then
         pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.pending"
+        redeploy_pending="$VERSIONS_DIR/mcp-gateway.broker-key.gateway.redeploy"
         if [ -f "$pending" ]; then
           need BROKER_REGISTRY_ID
+          need HOSTS_KV_ID
+          need GATEWAY_DB_ID
+          need PLATFORM_DB_ID
+          need WELCOME_FROM
           write_broker_key_pair "$W" "install:i0000gateway" GATEWAY_BROKER_KEY i0000gateway "https://mcp.$ZONE" mcp-gateway
-          broker_key_put=1
           rc=0
           entry="$(kv_get "$BROKER_REGISTRY_ID" "install:i0000gateway")" || rc=$?
           [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && echo "install:i0000gateway is not in oa-$P-broker-registry" >&2; exit 1; }
           ok="$(jq -r --arg o "https://mcp.$ZONE" '.installId == "i0000gateway" and .origin == $o and .domains == [] and (.keys | length) >= 1
             and all(.keys[]; (.kid | type) == "string" and (.x | type) == "string") and (.disabled // false) == false' <<< "$entry" 2> /dev/null)" || ok=""
           [ "$ok" = true ] || { echo "install:i0000gateway in oa-$P-broker-registry is not the gateway entry" >&2; exit 1; }
+          : > "$redeploy_pending"
           command rm -f "$pending"
         fi
-      fi
-      if [ -n "$broker_key_put" ]; then
-        need HOSTS_KV_ID
-        GATEWAY_DB_ID="${GATEWAY_DB_ID:-}" PLATFORM_DB_ID="${PLATFORM_DB_ID:-}" HOSTS_KV_ID="${HOSTS_KV_ID:-}" WELCOME_FROM="${WELCOME_FROM:-}" deploy mcp-gateway
+        if [ -f "$redeploy_pending" ]; then
+          need HOSTS_KV_ID
+          need GATEWAY_DB_ID
+          need PLATFORM_DB_ID
+          need WELCOME_FROM
+          GATEWAY_DB_ID="$GATEWAY_DB_ID" PLATFORM_DB_ID="$PLATFORM_DB_ID" HOSTS_KV_ID="$HOSTS_KV_ID" WELCOME_FROM="$WELCOME_FROM" deploy mcp-gateway
+        fi
       fi
       S="$(cf_get "/workers/scripts/$W/settings" | must "read $W settings")" || exit 1
-      observability_is "$S" mcp-gateway
+      if [ -n "$redeploy_pending" ] && [ -f "$redeploy_pending" ]; then
+        expect "$S" '.result.bindings[] | select(.name == "HOSTS") | .namespace_id' "$HOSTS_KV_ID" "HOSTS"
+        service_bound "$S" LOGIN "oa-$P-provisioning" LoginChangeGate
+        observability_is "$S" mcp-gateway
+        command rm -f "$redeploy_pending"
+      else
+        observability_is "$S" mcp-gateway
+      fi
       ;;
     billing | scheduler)
       want_crons="17 3 * * *"

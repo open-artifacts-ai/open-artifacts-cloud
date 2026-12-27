@@ -82,7 +82,9 @@
       "dispatch_namespaces": [
         { "binding": "DISPATCHER", "namespace": "oa-staging" }
       ],
-      "kv_namespaces": [{ "binding": "HOSTS", "id": "{{HOSTS_KV_ID_STAGING}}" }],
+      "kv_namespaces": [
+        { "binding": "HOSTS", "id": "{{HOSTS_KV_ID_STAGING}}" }
+      ],
       "d1_databases": [
         {
           "binding": "GATEWAY_DB",

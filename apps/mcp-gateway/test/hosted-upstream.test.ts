@@ -7,6 +7,7 @@ import { formatHostsValue } from "@oa/provision/names";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { passSharingGate } from "../../dispatch/src/sharing-gate.js";
 import { resolveWorkspace } from "../src/mcp.js";
+import { passOptoutGate } from "../src/optout-gate.js";
 import type { GateExports } from "../src/upstream.js";
 import {
   call,
@@ -344,6 +345,156 @@ describe("props v1 for a hosted install", () => {
     );
     expect(wrongOwner.status).toBe(404);
     expect(deliveredTo).toBeNull();
+  });
+
+  it("forward() hands out wired SHARING and OPTOUT stubs that execute custom-domain delivery via HOSTS and narrow opt-out checks", async () => {
+    const TARGET_ID = "ibbbbbbbbbb2";
+    const customHost = "artifacts.finqore.com";
+    const contentHost = "finqore.open-artifacts-staging.page";
+    const servingVal = formatHostsValue({
+      id: TARGET_ID,
+      topology: "shared",
+      mode: "serving",
+      appHost: customHost,
+      slug: "finqore",
+    });
+    let deliveredTo: string | null = null;
+    const optoutCalls: { url: string; install: string | null }[] = [];
+
+    let envRef!: ReturnType<typeof makeEnv>;
+    const wiredGates: GateExports = {
+      BrokerGate: ({ props }) =>
+        ({ gate: "broker", ...props }) as unknown as Fetcher,
+      BillingGate: ({ props }) =>
+        ({ gate: "billing", ...props }) as unknown as Fetcher,
+      OptoutGate: ({ props }) =>
+        ({
+          fetch: (req: Request) => passOptoutGate(req, props, envRef),
+        }) as unknown as Fetcher,
+      SharingGate: ({ props }) =>
+        ({
+          fetch: (req: Request) =>
+            passSharingGate(req, envRef, props, wiredGates, {
+              waitUntil: () => {},
+            }),
+        }) as unknown as Fetcher,
+    };
+
+    const d = fakeDispatcher(async (c) => {
+      const shareRes = await c.props.SHARING?.fetch(
+        new Request("https://sharing.oa.internal/xshare/v1/requests", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      );
+      const optoutOk = await c.props.OPTOUT?.fetch(
+        new Request("https://login.oa.internal/optouts/check", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-oa-kid": "kid1",
+            "x-oa-sig": "sig1",
+          },
+          body: JSON.stringify({
+            ts: 1,
+            nonce: "n".repeat(16),
+            h1: "a".repeat(64),
+          }),
+        }),
+      );
+      const optoutBlocked = await c.props.OPTOUT?.fetch(
+        new Request("https://login.oa.internal/login-domains", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      );
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          shareStatus: shareRes?.status,
+          optoutStatus: optoutOk?.status,
+          blockedStatus: optoutBlocked?.status,
+          blockedGate: optoutBlocked?.headers.get("x-oa-gate"),
+        },
+      });
+    });
+
+    envRef = makeEnv({
+      DISPATCHER: d.ns,
+      BILLING: {} as Fetcher,
+      HOSTS: {
+        get: async (k: string) => (k === customHost ? servingVal : null),
+      } as unknown as KVNamespace,
+      LOGIN: {
+        fetch: async (req: Request) => {
+          const path = new URL(req.url).pathname;
+          if (path === "/optouts/check") {
+            optoutCalls.push({
+              url: req.url,
+              install: req.headers.get("x-oa-gate-install"),
+            });
+            return Response.json({ optedOut: false });
+          }
+          return Response.json({
+            installId: TARGET_ID,
+            topology: "shared",
+            op: "accept",
+            proof: {
+              source: "https://acme.open-artifacts-staging.app",
+              destination: `https://${customHost}`,
+              x: "pub",
+              digest: "dig",
+              expires: Math.floor(Date.now() / 1000) + 60,
+              home: true,
+            },
+          });
+        },
+      } as unknown as Fetcher,
+      TENANT_CONFIG: {
+        fetch: async () =>
+          Response.json({
+            installId: TARGET_ID,
+            vars: {
+              APP_HOST: customHost,
+              CONTENT_HOST: contentHost,
+              SESSION_SECRET: "s",
+              CONTENT_SIGNING_KEY: "c",
+              OWNER_EMAIL: "owner@finqore.com",
+            },
+          }),
+      },
+      SHARED_APP: {
+        forTenant: async () => ({
+          fetch: async (req: Request) => {
+            deliveredTo = req.url;
+            return new Response(null, { status: 204 });
+          },
+        }),
+      } as unknown as NonNullable<ReturnType<typeof makeEnv>["SHARED_APP"]>,
+    });
+
+    const t = await tokensFor(envRef, [hosted(ID, "acme")]);
+    const res = await call(envRef, mcpPost(t.access_token, LIST), {
+      gates: wiredGates,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        shareStatus: 204,
+        optoutStatus: 200,
+        blockedStatus: 404,
+        blockedGate: "1",
+      },
+    });
+    expect(deliveredTo).toBe(`https://${customHost}/xshare/v1/requests`);
+    expect(optoutCalls).toEqual([
+      { url: "https://login.oa.internal/optouts/check", install: ID },
+    ]);
   });
 });
 
