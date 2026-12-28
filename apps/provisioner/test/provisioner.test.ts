@@ -166,6 +166,22 @@ describe("provisionerOptions", () => {
     }
   });
 
+  it("BROKER_AUTH_PROVIDERS defaults empty (fail-closed) and parses only exact github/microsoft/apple tokens (open-artifacts#3087)", async () => {
+    const o = (e: Record<string, string>) =>
+      provisionerOptions(mkEnv(e), LABEL, io(), JOB);
+    for (const env of ["staging", "prod"]) {
+      expect((await o({ OA_ENV: env })).brokerAuthProviders).toEqual([]);
+      expect(
+        (
+          await o({
+            OA_ENV: env,
+            BROKER_AUTH_PROVIDERS: "microsoft,github,GITHUB, apple ,bogus",
+          })
+        ).brokerAuthProviders,
+      ).toEqual(["microsoft", "github"]);
+    }
+  });
+
   it("reads PROVISION_TOKEN once and calls Cloudflare with it on ACCOUNT_ID", async () => {
     const gets: string[] = [];
     const calls: { url: string; auth: string | null }[] = [];

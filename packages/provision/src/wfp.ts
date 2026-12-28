@@ -76,9 +76,12 @@ import {
   provisionErrorCode,
 } from "./jobs.js";
 import {
+  applyBrokerAuthProviders,
   assertNoHookBindings,
   assertSafeMigrations,
   assertUniqueBindings,
+  BROKER_SIGNIN_PROVIDERS,
+  type BrokerSignInProvider,
   epochBumpSql,
   googleNewlyEnabled,
   isHookBinding,
@@ -203,6 +206,89 @@ export const BROKER_GOOGLE_CLIENT_ID: Readonly<Record<Env, string | null>> =
     prod: "206295999771-ntbp6nlf5ospa45ovc73aur4f05fpp5s.apps.googleusercontent.com",
   });
 
+/**
+ * The env's broker Microsoft Entra ID sign-in client (public Application GUID,
+ * open-artifacts#3087). Its secret lives strictly on oa-<p>-auth-broker.
+ */
+export const BROKER_MICROSOFT_CLIENT_ID: Readonly<Record<Env, string | null>> =
+  Object.freeze({
+    staging: "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+    prod: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+  });
+
+/** Public GitHub OAuth App client id per env (null until created, #3087). */
+export const BROKER_GITHUB_CLIENT_ID: Readonly<Record<Env, string | null>> =
+  Object.freeze({
+    staging: null,
+    prod: null,
+  });
+
+/** Public Apple Services ID per env (null until created, #3087). */
+export const BROKER_APPLE_CLIENT_ID: Readonly<Record<Env, string | null>> =
+  Object.freeze({
+    staging: null,
+    prod: null,
+  });
+
+export type BrokerSignInClientIdPins = Readonly<{
+  microsoft: Readonly<Record<Env, string | null>>;
+  github: Readonly<Record<Env, string | null>>;
+  apple: Readonly<Record<Env, string | null>>;
+}>;
+
+const DEFAULT_BROKER_SIGNIN_PINS: BrokerSignInClientIdPins = Object.freeze({
+  microsoft: BROKER_MICROSOFT_CLIENT_ID,
+  github: BROKER_GITHUB_CLIENT_ID,
+  apple: BROKER_APPLE_CLIENT_ID,
+});
+
+/**
+ * Resolves the effective brokered link-only providers and their public tenant
+ * client IDs for `env` (open-artifacts#3087). Fails closed per-provider:
+ * every provider (Microsoft, GitHub, Apple) requires a non-null pinned public
+ * client ID in `pins` before it is enabled on rendered tenants.
+ */
+export function resolveBrokerSignInProviders(
+  env: Env,
+  requested: readonly BrokerSignInProvider[],
+  pins: BrokerSignInClientIdPins = DEFAULT_BROKER_SIGNIN_PINS,
+): {
+  enabled: BrokerSignInProvider[];
+  clientIds: Partial<
+    Record<
+      "MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID",
+      string
+    >
+  >;
+} {
+  const enabled: BrokerSignInProvider[] = [];
+  const clientIds: Partial<
+    Record<
+      "MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID",
+      string
+    >
+  > = {};
+  for (const provider of requested) {
+    if (provider === "microsoft") {
+      const id = pins.microsoft[env];
+      if (!id) continue;
+      enabled.push(provider);
+      clientIds.MICROSOFT_CLIENT_ID = id;
+    } else if (provider === "apple") {
+      const id = pins.apple[env];
+      if (!id) continue;
+      enabled.push(provider);
+      clientIds.APPLE_CLIENT_ID = id;
+    } else if (provider === "github") {
+      const id = pins.github[env];
+      if (!id) continue;
+      enabled.push(provider);
+      clientIds.GITHUB_CLIENT_ID = id;
+    }
+  }
+  return { enabled, clientIds };
+}
+
 /** The platform HOSTS KV namespace title (host -> install id). */
 export const hostsKvTitle = (env: Env): string => platformNames(env).hosts;
 
@@ -244,6 +330,13 @@ export interface WfpOptions {
    * busAllProd). Staging ignores it, in provision's code.
    */
   prodBusAll?: boolean;
+  /**
+   * open-artifacts#3087: link-only sign-in providers (github, microsoft, apple)
+   * whose credentials are configured on this env's auth-broker. Unset/empty:
+   * fail closed (none enabled on rendered tenants; any unconfigured link-only
+   * provider in AUTH_PROVIDERS is stripped).
+   */
+  brokerAuthProviders?: readonly BrokerSignInProvider[];
   /**
    * open-artifacts#1008, per environment (the provisioner's OAUTH_BORN_D1,
    * "1" is on): a new install is born on d1 (OAUTH_STORE=d1 in its stored
@@ -2305,14 +2398,30 @@ export class WfpProvisioner {
     const hasDomains = parseDomains(vars.AUTH_DOMAINS ?? "").domains.length > 0;
     const {
       GOOGLE_CLIENT_ID: _old,
+      MICROSOFT_CLIENT_ID: _oldMs,
+      GITHUB_CLIENT_ID: _oldGh,
+      APPLE_CLIENT_ID: _oldApple,
       DIRECTORY_BROKER_URL: _oldDir,
       ...rest
     } = vars;
+    const brokerSignIn =
+      mode === "render"
+        ? resolveBrokerSignInProviders(
+            this.env,
+            this.o.brokerAuthProviders ?? [],
+          )
+        : null;
+    const authProviders =
+      brokerSignIn && rest.AUTH_PROVIDERS !== undefined
+        ? applyBrokerAuthProviders(rest.AUTH_PROVIDERS, brokerSignIn.enabled)
+        : rest.AUTH_PROVIDERS;
     return {
       ...rest,
+      ...(authProviders !== undefined ? { AUTH_PROVIDERS: authProviders } : {}),
       AUTH_BROKER_URL: want,
       ...(hasDomains ? { DIRECTORY_BROKER_URL: wantDir } : {}),
       ...(client ? { GOOGLE_CLIENT_ID: client } : {}),
+      ...(brokerSignIn ? brokerSignIn.clientIds : {}),
     };
   }
 
@@ -2329,12 +2438,21 @@ export class WfpProvisioner {
     noDomainsOk = false,
   ): void {
     const google = googleNewlyEnabled({}, vars);
+    const hasBrokerSignIn = (vars.AUTH_PROVIDERS ?? "")
+      .split(",")
+      .map((p) => p.trim())
+      .some((p) => (BROKER_SIGNIN_PROVIDERS as readonly string[]).includes(p));
     if (
       !this.o.brokerEnabled &&
       (google || vars.GOOGLE_CLIENT_ID !== undefined)
     )
       throw new ProvisionRefused(
         "google sign-in on a hosted install needs the sign-in broker (brokerEnabled)",
+        "invalid_state",
+      );
+    if (!this.o.brokerEnabled && hasBrokerSignIn)
+      throw new ProvisionRefused(
+        "broker sign-in providers (github, microsoft, apple) on a hosted install need the sign-in broker (brokerEnabled)",
         "invalid_state",
       );
     if (google && !noDomainsOk && this.registryDomainsOf(vars).length === 0)

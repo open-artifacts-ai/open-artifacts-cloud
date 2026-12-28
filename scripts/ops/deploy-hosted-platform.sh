@@ -26,6 +26,15 @@
 #                    each preset's pair is given whole or not at all, both put
 #                    as Worker secrets; a half pair is refused before anything
 #                    changes; neither given leaves the preset not_configured)
+#                    [GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET]
+#                    [MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET]
+#                    [APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY]
+#                    (open-artifacts#3087, optional brokered sign-in providers:
+#                    each group is given whole or not at all unless the missing
+#                    secret already lives on oa-<p>-auth-broker; existing Worker
+#                    secrets are preserved untouched; BROKER_MICROSOFT_CLIENT_ID
+#                    auto-supplies MICROSOFT_CLIENT_ID when MICROSOFT_CLIENT_SECRET
+#                    is present or given; APPLE_PRIVATE_KEY preserves multi-line PEM)
 #   directory-broker DIRECTORY_REGISTRY_ID GOOGLE_DIRECTORY_CLIENT_ID GOOGLE_DIRECTORY_CLIENT_SECRET
 #   provision-token  SECRETS_STORE_ID (reads only: the user pastes the secret)
 #   provisioner      PLATFORM_DB_ID SECRETS_STORE_ID SIGNUP_DAILY_CAP SIGNUPS_ENABLED WELCOME_FROM
@@ -191,7 +200,29 @@ must() {
   fi
   printf '%s' "$body"
 }
-worker_exists() { [ "$(cf_get "/workers/scripts/$1/settings" | jq -r '.success' 2> /dev/null)" = true ]; }
+# worker_exists <name>: returns 0 when Cloudflare confirms the Worker exists
+# (HTTP 200 and .success == true), returns 1 ONLY on confirmed absence (HTTP
+# 404 with Cloudflare error code 10007, script not found), and exits 1 on any
+# transport, parse, auth, or other API error so callers fail closed instead of
+# mistaking an outage or auth failure for a brand-new Worker.
+worker_exists() {
+  local out code body
+  out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS -K - -w '\n%{http_code}' "$ACCT/workers/scripts/$1/settings")" || {
+    echo "read $1 settings failed: network error" >&2
+    exit 1
+  }
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  if [ "$code" = 200 ] && jq -se 'length == 1 and (.[0] | type == "object" and .success == true)' <<< "$body" > /dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$code" = 404 ] && jq -se 'length == 1 and (.[0] | type == "object" and .success == false and ((.errors // []) | type == "array" and any(type == "object" and .code == 10007)))' <<< "$body" > /dev/null 2>&1; then
+    return 1
+  fi
+  echo "read $1 settings failed (HTTP $code): $(jq -sce 'if length == 1 and (.[0] | type == "object") and (.[0].errors != null) then .[0].errors else error end' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
+  exit 1
+}
 need_workers() {
   for w in "$@"; do worker_exists "$w" || { echo "$w does not exist: deploy it first" >&2; exit 1; }; done
 }
@@ -290,7 +321,16 @@ put_secret() {
   v="${v%x}"
   for ((a = 1; a <= PUT_ATTEMPTS; a++)); do
     # A failure returns 1 (an `if` caller turns set -e off).
-    if printf '%s' "$v" | (cd "$root/apps/$2" && env -u QUONFIG_SDK_KEY pnpm exec wrangler secret put "$3" --env "$env" > /dev/null); then
+    # Multi-line values (such as APPLE_PRIVATE_KEY PKCS#8 PEM): `wrangler secret
+    # put` trims trailing whitespace on stdin, so use `wrangler secret bulk`
+    # with a single-line JSON object on stdin to preserve every byte verbatim.
+    if [[ "${v%$'\n'}" == *$'\n'* ]] || [ "$3" = APPLE_PRIVATE_KEY ]; then
+      if printf '%s' "$v" | jq -Rsc --arg n "$3" '{($n): .}' | (cd "$root/apps/$2" && env -u QUONFIG_SDK_KEY pnpm exec wrangler secret bulk --env "$env" > /dev/null); then
+        v=""
+        echo "$1: $3 set"
+        return 0
+      fi
+    elif printf '%s' "$v" | (cd "$root/apps/$2" && env -u QUONFIG_SDK_KEY pnpm exec wrangler secret put "$3" --env "$env" > /dev/null); then
       v=""
       echo "$1: $3 set"
       return 0
@@ -1438,23 +1478,65 @@ case "$target" in
         exit 1
       fi
     done
+    # Read existing secrets once before any write so we can validate both
+    # GOOGLE_CLIENT_SECRET and the full union of optional sign-in provider
+    # credentials before bootstrapping, putting secrets, or uploading.
+    auth_bootstrap=""
+    have=""
+    if [ -n "$VERIFY_ONLY" ] || [ -n "$UPLOAD" ]; then
+      have="$(secret_names oa-$P-auth-broker)"
+    elif worker_exists oa-$P-auth-broker; then
+      have="$(secret_names oa-$P-auth-broker)"
+    else
+      auth_bootstrap=1
+    fi
+    # Optional brokered sign-in providers (open-artifacts#3087), checked before
+    # anything is deployed: validate the UNION of (supplied env + derived
+    # BROKER_MICROSOFT_CLIENT_ID + live Worker secrets $have) for every group.
+    # A complete live-only group is preserved untouched; any non-empty
+    # incomplete group (env-only, live-only, or combined) is refused before any
+    # deploy, upload, or secret put.
+    SIGNIN_KNOWN="GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"
+    MS_EFFECTIVE_ID="${MICROSOFT_CLIENT_ID:-}"
+    if [ -z "$MS_EFFECTIVE_ID" ] && ! grep -qx MICROSOFT_CLIENT_ID <<< "$have" &&
+      [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
+      { [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] || grep -qx MICROSOFT_CLIENT_SECRET <<< "$have"; }; then
+      MS_EFFECTIVE_ID="$BROKER_MICROSOFT_CLIENT_ID"
+    fi
+    for group in \
+      "GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET" \
+      "MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET" \
+      "APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"; do
+      g_any=0
+      g_miss=""
+      for n in $group; do
+        val="${!n:-}"
+        if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$MS_EFFECTIVE_ID"; fi
+        if [ -n "$val" ] || grep -qx "$n" <<< "$have"; then
+          g_any=1
+        else
+          g_miss="$g_miss $n"
+        fi
+      done
+      if [ "$g_any" -eq 1 ] && [ -n "$g_miss" ]; then
+        echo "incomplete sign-in provider credentials on oa-$P-auth-broker (missing:${g_miss}): sign-in provider credentials must be set together; refusing" >&2
+        exit 1
+      fi
+    done
     # No secret given and none there (a new Worker has none): refuse before
     # deploying, so no broker runs without its client secret.
     if [ -z "${GOOGLE_CLIENT_SECRET:-}" ] && [ -z "$VERIFY_ONLY" ]; then
-      if ! { worker_exists oa-$P-auth-broker && grep -qx GOOGLE_CLIENT_SECRET <<< "$(secret_names oa-$P-auth-broker)"; }; then
+      if [ -n "$auth_bootstrap" ] || ! grep -qx GOOGLE_CLIENT_SECRET <<< "$have"; then
         echo "oa-$P-auth-broker has no GOOGLE_CLIENT_SECRET: set it in the Environment and rerun" >&2; exit 1
       fi
     fi
     # First-time bootstrap only: create the Worker before secret puts; when it
     # already exists, put secrets first and deploy once with the release tag (#644).
-    if [ -z "$VERIFY_ONLY" ] && ! worker_exists oa-$P-auth-broker; then
+    if [ -n "$auth_bootstrap" ]; then
       BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
         deploy auth-broker
+      have="$(secret_names oa-$P-auth-broker)"
     fi
-    # Read first: a failed listing stops here, never reads as "absent" (which
-    # would replace a live key). Secrets survive `wrangler deploy`, so the
-    # Google secret is put only when given (rotation) or absent.
-    have="$(secret_names oa-$P-auth-broker)"
     if [ -n "${GOOGLE_CLIENT_SECRET:-}" ]; then
       printf '%s' "$GOOGLE_CLIENT_SECRET" | put_secret oa-$P-auth-broker auth-broker GOOGLE_CLIENT_SECRET
     elif ! grep -qx GOOGLE_CLIENT_SECRET <<< "$have" && [ -z "$VERIFY_ONLY" ]; then
@@ -1468,6 +1550,21 @@ case "$target" in
     for n in $CONNECTOR_SECRETS; do
       printf '%s' "${!n}" | put_secret oa-$P-auth-broker auth-broker "$n"
     done
+    # Given sign-in provider credentials only: put via stdin (JSON bulk for
+    # multi-line PEM APPLE_PRIVATE_KEY so trailing newlines are preserved;
+    # never in argv or logs). Unset secrets from complete live groups are
+    # preserved untouched and kept in SIGNIN_WANT.
+    SIGNIN_WANT=""
+    for n in $SIGNIN_KNOWN; do
+      val="${!n:-}"
+      if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$MS_EFFECTIVE_ID"; fi
+      if [ -n "$val" ]; then
+        printf '%s' "$val" | put_secret oa-$P-auth-broker auth-broker "$n"
+        SIGNIN_WANT="$SIGNIN_WANT $n"
+      elif grep -qx "$n" <<< "$have"; then
+        SIGNIN_WANT="$SIGNIN_WANT $n"
+      fi
+    done
     # Single tagged deploy (or final tagged deploy after bootstrap secrets).
     BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
       deploy auth-broker
@@ -1477,10 +1574,11 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "BROKER_ORIGIN") | .text' "https://auth.$ZONE" "BROKER_ORIGIN"
     expect "$S" '.result.observability.enabled // false' false "observability"
     names="$(secret_names oa-$P-auth-broker | sort | tr '\n' ' ')"
-    # Exactly the base two plus each given preset's pair: no other name, none
-    # missing (an unset preset's secrets on the Worker are refused too).
+    # Exactly the base two plus each given preset's pair and any configured or
+    # already-present known sign-in provider secrets: no unexpected name, none
+    # missing (an unset preset's secrets on the Worker are still refused).
     # shellcheck disable=SC2086
-    want_names="$(printf '%s\n' BROKER_STATE_KEY GOOGLE_CLIENT_SECRET $CONNECTOR_SECRETS | sort | tr '\n' ' ')"
+    want_names="$(printf '%s\n' BROKER_STATE_KEY GOOGLE_CLIENT_SECRET $CONNECTOR_SECRETS $SIGNIN_WANT | sort -u | tr '\n' ' ')"
     [ "$names" = "$want_names" ] || { echo "oa-$P-auth-broker secrets are '${names% }'; want '${want_names% }'" >&2; exit 1; }
     ;;
   directory-broker)

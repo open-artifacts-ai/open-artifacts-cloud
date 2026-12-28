@@ -1400,6 +1400,26 @@ describe("fix round 4 (T8): every server precondition for hosted google", () => 
     expect(JSON.parse(regEntry(s, inst.id) as string).domains).toEqual([]);
   });
 
+  it("dedicated renderer enables only pinned brokerAuthProviders (microsoft enabled, github/apple fail closed while pinned null) (open-artifacts#3087)", async () => {
+    const s = setup();
+    const p = s.mk({
+      brokerAuthProviders: ["microsoft", "github", "apple"],
+    });
+    const inst = keep(
+      await p.create({
+        ...input("brokersignin", { vars: { AUTH_PROVIDERS: "google" } }),
+        googleWithoutDomains: true,
+      }),
+    );
+    const env = renderedEnv(s, inst.id);
+    expect(env.AUTH_PROVIDERS).toBe("google,microsoft");
+    expect(env.MICROSOFT_CLIENT_ID).toBe(
+      "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+    );
+    expect(env.GITHUB_CLIENT_ID).toBeUndefined();
+    expect(env.APPLE_CLIENT_ID).toBeUndefined();
+  });
+
   it("a google install with no AUTH_DOMAINS (mit-ai's shape) can change vars: email on, then off, no session cut", async () => {
     const s = setup();
     const inst = keep(

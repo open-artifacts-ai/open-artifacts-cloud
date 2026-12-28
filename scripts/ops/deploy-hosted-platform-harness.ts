@@ -69,12 +69,27 @@ case "$*" in
     [ -f "$STATE/$w.next.json" ] && cp "$STATE/$w.next.json" "$STATE/$w.settings.json"
     ;;
   "exec wrangler secret put"*)
-    v="$(cat)"
+    v="$(cat; printf x)"
+    v="\${v%x}"
     echo "stdin-len $5 \${#v}" >> "$STUB_LOG"
     [ -f "$STATE/fail-put-$5" ] && exit 1
     [ -f "$STATE/fail-put-once-$5" ] && { rm "$STATE/fail-put-once-$5"; exit 1; }
     printf %s "$v" > "$STATE/$w.secret-val-$5"
     touch "$STATE/$w.secrets"; grep -qx "$5" "$STATE/$w.secrets" || echo "$5" >> "$STATE/$w.secrets"
+    ;;
+  "exec wrangler secret bulk"*)
+    raw="$(cat)"
+    jq -e 'type == "object"' <<< "$raw" > /dev/null || exit 1
+    for k in $(jq -r 'keys[]' <<< "$raw"); do
+      len="$(jq -r --arg k "$k" '.[$k] | length' <<< "$raw")"
+      echo "stdin-len $k $len" >> "$STUB_LOG"
+      echo "secret-bulk $k" >> "$STUB_LOG"
+      [ -f "$STATE/fail-put-$k" ] && exit 1
+      [ -f "$STATE/fail-put-once-$k" ] && { rm "$STATE/fail-put-once-$k"; exit 1; }
+      printf %s "$raw" > "$STATE/$w.secret-bulk-json-$k"
+      jq -j --arg k "$k" '.[$k]' <<< "$raw" > "$STATE/$w.secret-val-$k"
+      touch "$STATE/$w.secrets"; grep -qx "$k" "$STATE/$w.secrets" || echo "$k" >> "$STATE/$w.secrets"
+    done
     ;;
   "exec wrangler secret delete"*)
     case "$*" in *--force*) echo "wrangler secret delete does not support --force" >&2; exit 1 ;; esac
@@ -170,11 +185,13 @@ kind="\${url##*/}"
 case "$kind" in
   settings)
     echo "$w" >> "$STATE/settings-reads"
-    if [ -f "$STATE/empty-settings-reads" ] && [ "$(cat "$STATE/empty-settings-reads")" -gt 0 ] && [ -f "$STATE/$w.exists" ]; then
-      echo $(( $(cat "$STATE/empty-settings-reads") - 1 )) > "$STATE/empty-settings-reads"; echo '{"success":true,"result":{"bindings":[]}}'
-    elif [ -f "$STATE/$w.exists" ] && [ -f "$STATE/$w.settings.json" ]; then cat "$STATE/$w.settings.json"
-    elif [ -f "$STATE/$w.exists" ]; then echo '{"success":true,"result":{"bindings":[]}}'
-    else echo '{"success":false,"errors":[{"code":10007,"message":"not found"}]}'; fi ;;
+    if [ -f "$STATE/settings-raw" ]; then cat "$STATE/settings-raw"; [ -z "$wcode" ] || printf '\\n%s' "$(cat "$STATE/settings-code")"
+    elif [ -f "$STATE/fail-settings" ]; then echo '{"success":false,"errors":[{"code":10000,"message":"auth error"}]}'; [ -z "$wcode" ] || printf '\\n403'
+    elif [ -f "$STATE/empty-settings-reads" ] && [ "$(cat "$STATE/empty-settings-reads")" -gt 0 ] && [ -f "$STATE/$w.exists" ]; then
+      echo $(( $(cat "$STATE/empty-settings-reads") - 1 )) > "$STATE/empty-settings-reads"; echo '{"success":true,"result":{"bindings":[]}}'; [ -z "$wcode" ] || printf '\\n200'
+    elif [ -f "$STATE/$w.exists" ] && [ -f "$STATE/$w.settings.json" ]; then cat "$STATE/$w.settings.json"; [ -z "$wcode" ] || printf '\\n200'
+    elif [ -f "$STATE/$w.exists" ]; then echo '{"success":true,"result":{"bindings":[]}}'; [ -z "$wcode" ] || printf '\\n200'
+    else echo '{"success":false,"errors":[{"code":10007,"message":"not found"}]}'; [ -z "$wcode" ] || printf '\\n404'; fi ;;
   secrets)
     echo "$w" >> "$STATE/secret-reads"
     if [ -f "$STATE/fail-secrets" ]; then echo '{"success":false,"errors":[{"code":1}]}'

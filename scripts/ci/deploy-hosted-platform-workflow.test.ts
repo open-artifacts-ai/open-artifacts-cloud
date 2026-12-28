@@ -180,15 +180,23 @@ describe("deploy-hosted-platform.yml", () => {
       .sort();
     expect(names).toEqual([
       "ADMIN_IDENTITIES",
+      "APPLE_CLIENT_ID",
+      "APPLE_KEY_ID",
+      "APPLE_PRIVATE_KEY",
+      "APPLE_TEAM_ID",
       "CLOUDFLARE_API_TOKEN",
       "FLEET_SMOKE_SHARE_TO",
       "FLEET_SMOKE_TOKEN",
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
       "GITHUB_MCP_CLIENT_ID",
       "GITHUB_MCP_CLIENT_SECRET",
       "GOOGLE_CLIENT_SECRET",
       "GOOGLE_DIRECTORY_CLIENT_SECRET",
       "GOOGLE_MCP_CLIENT_ID",
       "GOOGLE_MCP_CLIENT_SECRET",
+      "MICROSOFT_CLIENT_ID",
+      "MICROSOFT_CLIENT_SECRET",
       "OA_OWNER_EMAIL",
       "QUONFIG_SDK_KEY",
       "SLACK_MCP_CLIENT_ID",
@@ -208,6 +216,21 @@ describe("deploy-hosted-platform.yml", () => {
       "GOOGLE_MCP_CLIENT_SECRET",
     ])
       expect(env[k]).toBe(`\${{ secrets.${k} }}`);
+    // Optional brokered sign-in providers (open-artifacts#3087): passed as
+    // they are so unset groups fail closed or preserve complete live Worker
+    // secrets. GitHub Actions forbids the reserved GITHUB_ secret prefix, so
+    // GitHub sign-in maps SIGNIN_GITHUB_CLIENT_{ID,SECRET} -> GITHUB_CLIENT_*.
+    for (const [envName, secretName] of [
+      ["GITHUB_CLIENT_ID", "SIGNIN_GITHUB_CLIENT_ID"],
+      ["GITHUB_CLIENT_SECRET", "SIGNIN_GITHUB_CLIENT_SECRET"],
+      ["MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_ID"],
+      ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_CLIENT_SECRET"],
+      ["APPLE_CLIENT_ID", "APPLE_CLIENT_ID"],
+      ["APPLE_TEAM_ID", "APPLE_TEAM_ID"],
+      ["APPLE_KEY_ID", "APPLE_KEY_ID"],
+      ["APPLE_PRIVATE_KEY", "APPLE_PRIVATE_KEY"],
+    ])
+      expect(env[envName]).toBe(`\${{ secrets.${secretName} }}`);
     // Billing's Stripe secrets only on a run that includes the billing target.
     for (const k of ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"])
       expect(String(env[k])).toMatch(

@@ -124,6 +124,13 @@ if [ "$(jq -r 'has("custom_domains_deploy")' "$file")" = true ]; then
   [ "$cdd" = on ] || [ "$cdd" = off ] || { echo "$file: custom_domains_deploy must be exactly \"on\" or \"off\"" >&2; exit 1; }
   lines+="CUSTOM_DOMAINS_DEPLOY=$cdd"$'\n'
 fi
+# Optional brokered Microsoft Entra ID client id (open-artifacts#3087): public
+# GUID pinned to packages/provision/src/wfp.ts BROKER_MICROSOFT_CLIENT_ID.
+if [ "$(jq -r 'has("microsoft_client_id")' "$file")" = true ]; then
+  ms_id="$(jq -r '.microsoft_client_id | if type == "string" then . else "" end' "$file")" || exit 1
+  [[ "$ms_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "$file: microsoft_client_id is not a valid GUID: $ms_id" >&2; exit 1; }
+  lines+="BROKER_MICROSOFT_CLIENT_ID=$ms_id"$'\n'
+fi
 owner=""
 if [ -n "${OA_OWNER_EMAIL:-}" ]; then
   [[ "$OA_OWNER_EMAIL" != *$'\n'* && "$OA_OWNER_EMAIL" =~ $email ]] || { echo "OA_OWNER_EMAIL is not a valid address" >&2; exit 1; }

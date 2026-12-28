@@ -80,6 +80,7 @@ describe(".github/hosted/<env>.json", () => {
     expect(Object.keys(read("prod")).sort()).toEqual(
       [
         ...keysFor("prod"),
+        "microsoft_client_id",
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
         ...STRIPE_OFFER_V2_KEYS,
@@ -91,12 +92,32 @@ describe(".github/hosted/<env>.json", () => {
     expect(Object.keys(read("staging")).sort()).toEqual(
       [
         ...keysFor("staging"),
+        "microsoft_client_id",
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
         ...STRIPE_OFFER_V2_KEYS,
         "stripe_portal_config",
       ].sort(),
     );
+  });
+
+  it("microsoft_client_id matches provision's BROKER_MICROSOFT_CLIENT_ID pin per env (open-artifacts#3087)", () => {
+    const wfp = readFileSync(
+      join(root, "packages/provision/src/wfp.ts"),
+      "utf8",
+    );
+    const block =
+      /export const BROKER_MICROSOFT_CLIENT_ID\b[^=]*=\s*Object\.freeze\(\{([^}]*)\}\)/.exec(
+        wfp,
+      );
+    expect(block).not.toBeNull();
+    for (const env of ["staging", "prod"] as const) {
+      const m = new RegExp(`${env}:\\s*"([^"]+)"`).exec(block?.[1] ?? "");
+      expect(m?.[1], env).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      );
+      expect(read(env).microsoft_client_id, env).toBe(m?.[1]);
+    }
   });
 
   // #2208: the staging sandbox's portal configuration (plan changes and
@@ -341,6 +362,7 @@ describe("hosted-constants.sh", () => {
         `STRIPE_PORTAL_CONFIG=${String(read("prod").stripe_portal_config)}`,
         "PROD_SIGNUP_DEPLOY=on",
         "PROD_MCP_GATEWAY_DEPLOY=on",
+        `BROKER_MICROSOFT_CLIENT_ID=${String(read("prod").microsoft_client_id)}`,
         "ALERT_TO=me@test.invalid",
         "",
       ].join("\n"),
@@ -371,7 +393,8 @@ describe("hosted-constants.sh", () => {
           STRIPE_YEARLY_KEYS.length +
           STRIPE_OFFER_V2_KEYS.length +
           // both staging and prod pin their portal configuration (#2208, #1014)
-          1 +
+          // and broker Microsoft Entra ID client id (open-artifacts#3087)
+          2 +
           (env === "prod" ? 2 : 0) +
           1,
       );

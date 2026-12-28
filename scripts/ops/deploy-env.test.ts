@@ -707,7 +707,8 @@ describe("deploy-env.sh", () => {
     expect(p.before).toEqual(s.before);
     expect(p.wave).toEqual(s.wave);
     expect(p.after).toEqual(s.after);
-    // And it is the whole release, in order: the read-only checks, then the
+    // And it is the whole release, in order: the read-only checks (including
+    // the 8 optional auth-broker sign-in secret presence lookups), then the
     // Durable Object class check, before anything is prepared.
     expect(s.before.map((l) => l.split(" ")[0])).toEqual([
       "pnpm",
@@ -715,10 +716,16 @@ describe("deploy-env.sh", () => {
       "deploy-token-identity",
       "hosted-resource-ids",
       "provapi-token-verify",
+      ...Array(8).fill("curl"),
       "shared",
       "do-class-check",
       "shared",
     ]);
+    expect(
+      s.before
+        .slice(5, 13)
+        .every((l) => l.includes("/workers/scripts/oa-X-auth-broker/secrets/")),
+    ).toBe(true);
     // Then the rollback targets, read once per Worker (prepare, read-only),
     // before the first promote.
     expect(
@@ -1678,6 +1685,80 @@ describe("deploy-env.sh", () => {
       },
     });
     expect(emptyGoogle.err).not.toContain("must be set together");
+  });
+
+  it("refuses a partial sign-in provider group when missing secrets are not on oa-<p>-auth-broker, and allows complete or live-backed groups (open-artifacts#3087)", () => {
+    for (const partial of [
+      { GITHUB_CLIENT_ID: "gh-signin-id" },
+      { GITHUB_CLIENT_SECRET: "gh-signin-secret" },
+      { MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da" },
+      { APPLE_CLIENT_ID: "com.openartifacts.signin" },
+      {
+        APPLE_CLIENT_ID: "com.openartifacts.signin",
+        APPLE_TEAM_ID: "TEAM123456",
+        APPLE_KEY_ID: "KEY1234567",
+      },
+    ]) {
+      const r = go({ env_: partial });
+      const label = Object.keys(partial).join("+");
+      expect(r.code, label).not.toBe(0);
+      expect(r.err, label).toContain(
+        "provider credentials must be set together",
+      );
+      expect(r.writes, label).toEqual([]);
+      expect(targetsRun(r.log), label).toEqual([]);
+    }
+    const partialLiveOnly = go({
+      workerSecrets: { "oa-p-auth-broker": ["APPLE_KEY_ID"] },
+    });
+    expect(partialLiveOnly.code).not.toBe(0);
+    expect(partialLiveOnly.err).toContain(
+      "incomplete sign-in provider credentials",
+    );
+    expect(partialLiveOnly.err).toContain("APPLE_CLIENT_ID");
+    expect(partialLiveOnly.err).toContain("APPLE_TEAM_ID");
+    expect(partialLiveOnly.err).toContain("APPLE_PRIVATE_KEY");
+    expect(partialLiveOnly.writes).toEqual([]);
+    expect(targetsRun(partialLiveOnly.log)).toEqual([]);
+
+    const completeLiveOnly = go({
+      workerSecrets: {
+        "oa-p-auth-broker": ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"],
+      },
+    });
+    expect(completeLiveOnly.code).toBe(0);
+    expect(completeLiveOnly.err).not.toContain(
+      "provider credentials must be set together",
+    );
+
+    const liveMicrosoftWithCommittedId = go({
+      workerSecrets: { "oa-p-auth-broker": ["MICROSOFT_CLIENT_SECRET"] },
+      env_: {
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      },
+    });
+    expect(liveMicrosoftWithCommittedId.code).toBe(0);
+    expect(liveMicrosoftWithCommittedId.err).not.toContain(
+      "provider credentials must be set together",
+    );
+
+    const whole = go({
+      env_: {
+        GITHUB_CLIENT_ID: "gh-signin-id",
+        GITHUB_CLIENT_SECRET: "gh-signin-secret",
+        MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+        MICROSOFT_CLIENT_SECRET: "ms-signin-secret",
+        APPLE_CLIENT_ID: "com.openartifacts.signin",
+        APPLE_TEAM_ID: "TEAM123456",
+        APPLE_KEY_ID: "KEY1234567",
+        APPLE_PRIVATE_KEY:
+          "-----BEGIN PRIVATE KEY-----\nLINE1\nLINE2\n-----END PRIVATE KEY-----\n",
+      },
+    });
+    expect(whole.code).toBe(0);
+    expect(whole.err).not.toContain(
+      "provider credentials must be set together",
+    );
   });
 
   it("refuses a bad tag and a bad env", () => {

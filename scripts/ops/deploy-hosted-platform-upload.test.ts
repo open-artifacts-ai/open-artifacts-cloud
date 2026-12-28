@@ -256,6 +256,172 @@ exec bash "${realWrapper}" "$@"
         }
       }
     });
+
+    it("stages optional GitHub, Microsoft, and Apple secrets (preserving multi-line PEM intact) in a 0600 temp file without leaks, and removes it on success and failure (open-artifacts#3087)", () => {
+      const ghId = `gh-id-${MARK}`;
+      const ghSecret = `gh-secret-${MARK}`;
+      const msId = "4bfc38c5-8a0c-468f-b312-eff7ed71d5da";
+      const msSecret = `ms-secret-${MARK}`;
+      const appleId = "com.openartifacts.signin";
+      const appleTeam = "TEAM123456";
+      const appleKey = "KEY1234567";
+      const applePem = `-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg${MARK}\nSECONDLINE_PEM_PAYLOAD\n-----END PRIVATE KEY-----\n`;
+
+      for (const mode of ["success", "failure"] as const) {
+        const s = setup({
+          exists,
+          files:
+            mode === "failure" ? { "fail-upload-auth-broker": "" } : undefined,
+        });
+        const secretsTmp = mkdtempSync(join(s.sb.dir, "secrets-tmp-"));
+        const realWrapper = wrapperStub(s.sb.dir);
+        const spyWrapper = join(s.sb.dir, `spy-wrapper-3087-${mode}.sh`);
+        write(
+          spyWrapper,
+          `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "$STATE/captured-argv"
+printf '%s' "\${SECRETS_FILE:-}" > "$STATE/captured-secrets-path"
+if [ -n "\${SECRETS_FILE:-}" ] && [ -f "$SECRETS_FILE" ]; then
+  (stat -c '%a' "$SECRETS_FILE" 2>/dev/null || stat -f '%Lp' "$SECRETS_FILE") > "$STATE/captured-secrets-mode"
+  cp "$SECRETS_FILE" "$STATE/captured-secrets.json"
+fi
+exec bash "${realWrapper}" "$@"
+`,
+        );
+
+        const r = s.upload("auth-broker", {
+          DEPLOY_WRAPPER: spyWrapper,
+          TMPDIR: secretsTmp,
+          GITHUB_CLIENT_ID: ghId,
+          GITHUB_CLIENT_SECRET: ghSecret,
+          MICROSOFT_CLIENT_ID: msId,
+          MICROSOFT_CLIENT_SECRET: msSecret,
+          APPLE_CLIENT_ID: appleId,
+          APPLE_TEAM_ID: appleTeam,
+          APPLE_KEY_ID: appleKey,
+          APPLE_PRIVATE_KEY: applePem,
+        });
+
+        const capturedPath = readFileSync(
+          join(s.state, "captured-secrets-path"),
+          "utf8",
+        );
+        const capturedMode = readFileSync(
+          join(s.state, "captured-secrets-mode"),
+          "utf8",
+        ).trim();
+        const capturedPayload = JSON.parse(
+          readFileSync(join(s.state, "captured-secrets.json"), "utf8"),
+        ) as Record<string, string>;
+        const capturedArgv = readFileSync(
+          join(s.state, "captured-argv"),
+          "utf8",
+        );
+
+        expect(capturedPath, mode).toBeTruthy();
+        expect(capturedMode, mode).toBe("600");
+        expect(capturedPayload.GITHUB_CLIENT_ID, mode).toBe(ghId);
+        expect(capturedPayload.GITHUB_CLIENT_SECRET, mode).toBe(ghSecret);
+        expect(capturedPayload.MICROSOFT_CLIENT_ID, mode).toBe(msId);
+        expect(capturedPayload.MICROSOFT_CLIENT_SECRET, mode).toBe(msSecret);
+        expect(capturedPayload.APPLE_CLIENT_ID, mode).toBe(appleId);
+        expect(capturedPayload.APPLE_TEAM_ID, mode).toBe(appleTeam);
+        expect(capturedPayload.APPLE_KEY_ID, mode).toBe(appleKey);
+        expect(capturedPayload.APPLE_PRIVATE_KEY, mode).toBe(applePem);
+        expect(r.uploads, mode).toHaveLength(1);
+        expect(r.uploads[0], mode).toContain(
+          "secrets=APPLE_CLIENT_ID,APPLE_KEY_ID,APPLE_PRIVATE_KEY,APPLE_TEAM_ID,BROKER_STATE_KEY,GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,GOOGLE_CLIENT_SECRET,MICROSOFT_CLIENT_ID,MICROSOFT_CLIENT_SECRET",
+        );
+        expect(r.uploads[0], mode).toContain("file=yes");
+
+        const leakedSurface = [r.out, r.err, capturedArgv, ...r.log].join("\n");
+        expect(leakedSurface, mode).not.toContain(ghId);
+        expect(leakedSurface, mode).not.toContain(ghSecret);
+        expect(leakedSurface, mode).not.toContain(msSecret);
+        expect(leakedSurface, mode).not.toContain("BEGIN PRIVATE KEY");
+        expect(leakedSurface, mode).not.toContain(MARK);
+        expect(existsSync(capturedPath), `${mode} temp file removed`).toBe(
+          false,
+        );
+        expect(readdirSync(secretsTmp), `${mode} TMPDIR clean`).toEqual([]);
+
+        if (mode === "success") {
+          expect(r.code, r.err).toBe(0);
+          expect(r.err).toBe("");
+          expect(r.writes).toEqual([]);
+          expect(r.id).toMatch(/^ffffffff-ffff-4fff-8fff-0{11}1$/);
+          clean(r);
+        } else {
+          expect(r.code).not.toBe(0);
+          expect(r.id).toBeNull();
+        }
+      }
+    });
+
+    it("leaves a complete live-only Microsoft group untouched in upload mode with zero Microsoft keys in --secrets-file even when BROKER_MICROSOFT_CLIENT_ID is set (open-artifacts#3087)", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": [
+            "BROKER_STATE_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "MICROSOFT_CLIENT_ID",
+            "MICROSOFT_CLIENT_SECRET",
+          ],
+        },
+      }).upload("auth-broker", {
+        GOOGLE_CLIENT_SECRET: "",
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain("secrets= ");
+      expect(r.uploads[0]).not.toContain("MICROSOFT_CLIENT_ID");
+      expect(r.uploads[0]).not.toContain("MICROSOFT_CLIENT_SECRET");
+      expect(r.writes).toEqual([]);
+      clean(r);
+    });
+
+    it("preserves a directly-stored live MICROSOFT_CLIENT_SECRET in upload mode without putting it in --secrets-file and auto-wires BROKER_MICROSOFT_CLIENT_ID (open-artifacts#3087)", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": [
+            "BROKER_STATE_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "MICROSOFT_CLIENT_SECRET",
+          ],
+        },
+      }).upload("auth-broker", {
+        GOOGLE_CLIENT_SECRET: "",
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain("secrets=MICROSOFT_CLIENT_ID ");
+      expect(r.uploads[0]).not.toContain("MICROSOFT_CLIENT_SECRET");
+      expect(r.writes).toEqual([]);
+      clean(r);
+    });
+
+    it("refuses a partial live-only sign-in credential group (e.g. only APPLE_KEY_ID live, zero Apple env vars) before any upload (open-artifacts#3087)", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": [
+            "BROKER_STATE_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "APPLE_KEY_ID",
+          ],
+        },
+      }).upload("auth-broker", { GOOGLE_CLIENT_SECRET: "" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("incomplete sign-in provider credentials");
+      expect(r.err).toContain("APPLE_CLIENT_ID");
+      expect(r.err).toContain("APPLE_PRIVATE_KEY");
+      expect(r.uploads).toEqual([]);
+      expect(r.writes).toEqual([]);
+    });
   });
 
   describe("directory-broker", () => {
