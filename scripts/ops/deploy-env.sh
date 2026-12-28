@@ -58,6 +58,8 @@
 #   GITHUB_MCP_CLIENT_ID, GITHUB_MCP_CLIENT_SECRET   secrets, optional, as a pair (auth-broker's GitHub
 #                                   connector preset; one without the other is refused)
 #   SLACK_MCP_CLIENT_ID, SLACK_MCP_CLIENT_SECRET     secrets, optional, as a pair (the Slack preset)
+#   GOOGLE_MCP_CLIENT_ID, GOOGLE_MCP_CLIENT_SECRET   secrets, optional, as a pair (the Google Workspace
+#                                   presets: Google Drive, Gmail, Google Calendar)
 #   ADMIN_IDENTITIES                secret (provisioning)
 #   STRIPE_SECRET_KEY               secret, when billing is a target: prod a
 #                                   restricted live key (rk_live_), staging a
@@ -328,11 +330,11 @@ check_inputs() {
     case ",$TARGETS," in *",${t%%:*},"*) found=1 ;; esac
     [ -z "$found" ] || [ -n "${!n:-}" ] || { echo "$n is not set; the ${t%%:*} target needs it" >&2; bad=1; }
   done
-  # The auth broker's connector presets (#1080): a preset's OAuth app id and
-  # secret come together or not at all (neither: the preset stays
-  # not_configured). The target refuses a half pair too; refuse here first,
-  # before any target runs.
-  for t in GITHUB SLACK; do
+  # The auth broker's connector presets (#1080, open-artifacts#6066): a preset's
+  # OAuth app id and secret come together or not at all (neither: the preset
+  # stays not_configured). The target refuses a half pair too; refuse here
+  # first, before any target runs.
+  for t in GITHUB SLACK GOOGLE; do
     id="${t}_MCP_CLIENT_ID"
     sec="${t}_MCP_CLIENT_SECRET"
     if { [ -n "${!id:-}" ] && [ -z "${!sec:-}" ]; } || { [ -z "${!id:-}" ] && [ -n "${!sec:-}" ]; }; then

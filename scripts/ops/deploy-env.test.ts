@@ -1640,12 +1640,14 @@ describe("deploy-env.sh", () => {
     }
   });
 
-  it("refuses a half connector pair before any target runs, and takes whole or absent pairs (#1080)", () => {
+  it("refuses a half connector pair before any target runs, and takes whole or absent pairs (#1080, open-artifacts#6066)", () => {
     for (const half of [
       { GITHUB_MCP_CLIENT_ID: "gh-id" },
       { GITHUB_MCP_CLIENT_SECRET: "gh-secret" },
       { SLACK_MCP_CLIENT_ID: "sl-id" },
       { SLACK_MCP_CLIENT_SECRET: "sl-secret" },
+      { GOOGLE_MCP_CLIENT_ID: "g-id" },
+      { GOOGLE_MCP_CLIENT_SECRET: "g-secret" },
     ]) {
       const r = go({ env_: half });
       const name = Object.keys(half)[0] as string;
@@ -1660,9 +1662,22 @@ describe("deploy-env.sh", () => {
         GITHUB_MCP_CLIENT_SECRET: "gh-secret",
         SLACK_MCP_CLIENT_ID: "",
         SLACK_MCP_CLIENT_SECRET: "",
+        GOOGLE_MCP_CLIENT_ID: "g-id",
+        GOOGLE_MCP_CLIENT_SECRET: "g-secret",
       },
     });
     expect(ok.err).not.toContain("must be set together");
+    const emptyGoogle = go({
+      env_: {
+        GITHUB_MCP_CLIENT_ID: "",
+        GITHUB_MCP_CLIENT_SECRET: "",
+        SLACK_MCP_CLIENT_ID: "",
+        SLACK_MCP_CLIENT_SECRET: "",
+        GOOGLE_MCP_CLIENT_ID: "",
+        GOOGLE_MCP_CLIENT_SECRET: "",
+      },
+    });
+    expect(emptyGoogle.err).not.toContain("must be set together");
   });
 
   it("refuses a bad tag and a bad env", () => {

@@ -20,11 +20,12 @@
 #                    BROKER_PIN_FILE (main's packages/provision/src/wfp.ts: the
 #                    client must equal its BROKER_GOOGLE_CLIENT_ID[<env>])
 #                    [GITHUB_MCP_CLIENT_ID GITHUB_MCP_CLIENT_SECRET]
-#                    [SLACK_MCP_CLIENT_ID SLACK_MCP_CLIENT_SECRET] (#1080, the
-#                    connector presets' OAuth apps: each preset's pair is given
-#                    whole or not at all, both put as Worker secrets; a half
-#                    pair is refused before anything changes; neither given
-#                    leaves the preset not_configured)
+#                    [SLACK_MCP_CLIENT_ID SLACK_MCP_CLIENT_SECRET]
+#                    [GOOGLE_MCP_CLIENT_ID GOOGLE_MCP_CLIENT_SECRET] (#1080,
+#                    open-artifacts#6066, the connector presets' OAuth apps:
+#                    each preset's pair is given whole or not at all, both put
+#                    as Worker secrets; a half pair is refused before anything
+#                    changes; neither given leaves the preset not_configured)
 #   directory-broker DIRECTORY_REGISTRY_ID GOOGLE_DIRECTORY_CLIENT_ID GOOGLE_DIRECTORY_CLIENT_SECRET
 #   provision-token  SECRETS_STORE_ID (reads only: the user pastes the secret)
 #   provisioner      PLATFORM_DB_ID SECRETS_STORE_ID SIGNUP_DAILY_CAP SIGNUPS_ENABLED WELCOME_FROM
@@ -1421,13 +1422,13 @@ case "$target" in
     pin="$(broker_pin)" || { echo "can't read BROKER_GOOGLE_CLIENT_ID[$env] from $BROKER_PIN_FILE; refusing" >&2; exit 1; }
     [ "$pin" != null ] || { echo "BROKER_GOOGLE_CLIENT_ID[$env] is null in provision: pin the client first; refusing" >&2; exit 1; }
     [ "$pin" = "$GOOGLE_CLIENT_ID" ] || { echo "GOOGLE_CLIENT_ID differs from provision's BROKER_GOOGLE_CLIENT_ID[$env] ($pin); refusing" >&2; exit 1; }
-    # The connector presets' OAuth apps (#1080), before anything is deployed:
-    # a preset's id and secret are set together or not at all. Both are Worker
-    # secrets (the public wrangler.jsonc declares no var for either, so a var
-    # would not survive a deploy). CONNECTOR_SECRETS is the exact set of extra
-    # secret names the read-back below expects.
+    # The connector presets' OAuth apps (#1080, open-artifacts#6066), before
+    # anything is deployed: a preset's id and secret are set together or not at
+    # all. Both are Worker secrets (the public wrangler.jsonc declares no var
+    # for either, so a var would not survive a deploy). CONNECTOR_SECRETS is the
+    # exact set of extra secret names the read-back below expects.
     CONNECTOR_SECRETS=""
-    for preset in GITHUB SLACK; do
+    for preset in GITHUB SLACK GOOGLE; do
       cid="${preset}_MCP_CLIENT_ID"
       csec="${preset}_MCP_CLIENT_SECRET"
       if [ -n "${!cid:-}" ] && [ -n "${!csec:-}" ]; then
