@@ -271,6 +271,7 @@ describe("staging fixture expiry", () => {
     await seed("rl-n-a-123-2", run);
     await seed("rl-n-b-7-1", { ...run, run: "7-1", expires: NOW + 1 });
     const { id } = await seed("rl-n-a-123-1", run);
+    const fresh = await seed("rl-n-123-1", run);
     await rows(
       "DELETE FROM platform_state WHERE key<>'platform_verified:1.2.3'",
     );
@@ -279,15 +280,23 @@ describe("staging fixture expiry", () => {
     expect(await fixtureMode(db, "1.2.3", "runs")).toBe("active");
     expect(await fixtureMode(db, "1.2.3", "interactive")).toBe("active");
     expect(await tick()).toBe("observe");
-    expect(await jobs()).toMatchObject([{ install_id: id, kind: "delete" }]);
-    expect(env.MANAGE_INSTALL.created).toHaveLength(1);
+    expect(
+      (await jobs()).map((j) => ({ install_id: j.install_id, kind: j.kind })),
+    ).toEqual(
+      expect.arrayContaining([
+        { install_id: id, kind: "delete" },
+        { install_id: fresh.id, kind: "delete" },
+      ]),
+    );
+    expect(await jobs()).toHaveLength(2);
+    expect(env.MANAGE_INSTALL.created).toHaveLength(2);
     const page = await due();
     expect(page.length).toBe(20);
     for (const f of page) {
-      if (f.install_id !== id)
+      if (f.install_id !== id && f.install_id !== fresh.id)
         expect(await insertFixtureExpiry(env, f, NOW)).toBeNull();
     }
-    expect(await jobs()).toHaveLength(1);
+    expect(await jobs()).toHaveLength(2);
   });
   it.each([
     ["staging_fixtures", "operator_hold=1"],

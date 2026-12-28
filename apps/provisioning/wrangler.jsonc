@@ -56,6 +56,9 @@
         // Each release gate creates its own isolated workspace instead of
         // upgrading the retained rl-a. STAGING ONLY; keep equal to the scheduler's.
         "REDLINE_SHARED_RUNS": "1",
+        // Signed nightly maintenance reserves isolated successors on
+        // oa-s-redline-app for retained bus and member roles (cloud #990). STAGING ONLY.
+        "REDLINE_SHARED_ROLES": "1",
         // Each signed interactive t-* test-install creates its own isolated
         // workspace on oa-s-redline-app. STAGING ONLY.
         "REDLINE_SHARED_INTERACTIVE": "1",

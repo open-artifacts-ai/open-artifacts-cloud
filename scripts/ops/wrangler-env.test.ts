@@ -54,16 +54,17 @@ describe("wrangler-env.ts", () => {
       "REDLINE_CONTROL oa-s-scheduler RedlineControl",
       "REDLINE_TASKS oa-s-redline-app SharedTasks",
     ] as const;
-    for (const [name, want, runs, interactive] of [
-      ["dispatch", [app], undefined, undefined],
-      ["provisioner", [app, control], undefined, undefined],
-      ["scheduler", [tasks], "1", undefined],
-      ["provisioning", [tasks], "1", "1"],
+    for (const [name, want, runs, roles, interactive] of [
+      ["dispatch", [app], undefined, undefined, undefined],
+      ["provisioner", [app, control], undefined, undefined, undefined],
+      ["scheduler", [tasks], "1", undefined, undefined],
+      ["provisioning", [tasks], "1", "1", "1"],
     ] as const) {
       expect(committedRedline(cfg(name), "staging"), name).toEqual(want);
       expect(committedRedline(cfg(name), "prod"), name).toEqual([]);
       const vars = JSON.parse(stripJsonc(cfg(name))).env.staging.vars ?? {};
       expect(vars.REDLINE_SHARED_RUNS, name).toBe(runs);
+      expect(vars.REDLINE_SHARED_ROLES, name).toBe(roles);
       expect(vars.REDLINE_SHARED_INTERACTIVE, name).toBe(interactive);
     }
   });
@@ -78,6 +79,8 @@ describe("wrangler-env.ts", () => {
       { env: { prod: { services: [service] } } },
       { env: { prod: { vars: { REDLINE_SHARED_RUNS: "0" } } } },
       { vars: { REDLINE_SHARED_RUNS: "1" }, env: { prod: {} } },
+      { env: { prod: { vars: { REDLINE_SHARED_ROLES: "0" } } } },
+      { vars: { REDLINE_SHARED_ROLES: "1" }, env: { prod: {} } },
       { env: { prod: { vars: { REDLINE_SHARED_INTERACTIVE: "0" } } } },
       { vars: { REDLINE_SHARED_INTERACTIVE: "1" }, env: { prod: {} } },
     ])

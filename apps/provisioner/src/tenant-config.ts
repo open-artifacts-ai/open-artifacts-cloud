@@ -10,10 +10,10 @@ import {
   workspaceId,
 } from "@oa/provision/shared";
 import {
-  type RunRole,
+  type RunWorkspaceRole,
   registeredSlug,
-  runSlug,
-  spec,
+  runWorkspaceSlug,
+  runWorkspaceSpec,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   REDLINE_ACTOR,
@@ -277,12 +277,13 @@ async function lookup(
         throw unavailable();
       let expiresAt: number | undefined;
       if (isRun) {
-        const role = v.REDLINE_ROLE as RunRole;
-        const slug = runSlug(role, v.REDLINE_ATTEMPT);
+        const role = v.REDLINE_ROLE as RunWorkspaceRole;
+        const slug = runWorkspaceSlug(role, v.REDLINE_ATTEMPT);
+        const policy = runWorkspaceSpec(role);
         if (
           env.OA_ENV !== "staging" ||
-          v.TEST_DOMAIN !== spec(role).testDomain ||
-          v.TIER !== spec(role).tier ||
+          v.TEST_DOMAIN !== policy.testDomain ||
+          v.TIER !== policy.tier ||
           v.TEST_HOOKS !== "1" ||
           !v.TEST_HOOK_KEY ||
           v.APP_HOST !== slug + ".open-artifacts-staging.app" ||

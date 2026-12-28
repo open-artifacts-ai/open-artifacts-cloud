@@ -341,7 +341,7 @@ export async function getJob(a: HandlerArgs): Promise<RouteResult> {
           ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
           WHERE f.install_id=jobs.install_id AND f.signup_id=jobs.signup_id
           AND jobs.kind='redline_creds' AND jobs.actor_kind='oidc' AND f.created_by=jobs.actor_key
-          AND f.run_id=?3 AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
+          AND f.run_id=?3 AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id,'rl-n-'||f.run_id)
           AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
           AND f.purpose='run' AND f.provenance='create' AND f.topology='shared'
           AND i.topology='shared' AND i.test_hooks=1 AND i.state='active'

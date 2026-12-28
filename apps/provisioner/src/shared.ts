@@ -44,7 +44,7 @@ import {
 import { parseTier, TIER_FEATURES } from "@oa/shared";
 import {
   registeredSlug,
-  spec,
+  runWorkspaceSpec,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   FIXTURE_OWNER,
@@ -397,12 +397,13 @@ export async function createShared(ctx: OpsCtx, job: CreateJob, owner: string) {
     if (registeredSlug(vars) !== job.slug) throw unavailable();
   }
   if (run) {
+    const policy = runWorkspaceSpec(run.role);
     Object.assign(vars, {
-      TIER: spec(run.role).tier,
+      TIER: policy.tier,
       REDLINE_ROLE: run.role,
       REDLINE_ATTEMPT: run.attempt,
       REDLINE_VERSION: version,
-      TEST_DOMAIN: spec(run.role).testDomain,
+      TEST_DOMAIN: policy.testDomain,
     });
   }
   const raw = canonicalJson(settings);

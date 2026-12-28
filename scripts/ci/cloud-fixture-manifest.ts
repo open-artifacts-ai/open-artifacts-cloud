@@ -59,16 +59,45 @@ export function requiredRoles(scan: unknown = manifest): Set<Role> {
 // Physical identities of ephemeral shared workspaces. Keep the logical
 // names for secret files, billing expectations and the T19 handoff only.
 export type RunRole = "rl-a" | "rl-b";
+export const FRESH_RUN_ROLE = "rl-n" as const;
+export type RunWorkspaceRole = RunRole | typeof FRESH_RUN_ROLE;
+const ATTEMPT_RE = /^[1-9]\d{0,31}-[1-9]\d{0,7}$/;
 export function runSlug(role: RunRole, attempt: string) {
   if (
     (role !== "rl-a" && role !== "rl-b") ||
     typeof attempt !== "string" ||
-    !/^[1-9]\d{0,31}-[1-9]\d{0,7}$/.test(attempt)
+    !ATTEMPT_RE.test(attempt)
   )
     throw new Error("invalid signed red-line attempt");
   const slug = `rl-n-${role.slice(-1)}-${attempt}`;
   if (slug.length > 32) throw new Error("red-line attempt exceeds slug limit");
   return slug;
+}
+export function freshRunSlug(attempt: string) {
+  if (typeof attempt !== "string" || !ATTEMPT_RE.test(attempt))
+    throw new Error("invalid signed red-line attempt");
+  const slug = `rl-n-${attempt}`;
+  if (slug.length > 32) throw new Error("red-line attempt exceeds slug limit");
+  return slug;
+}
+export function runWorkspaceSlug(role: RunWorkspaceRole, attempt: string) {
+  return role === FRESH_RUN_ROLE
+    ? freshRunSlug(attempt)
+    : runSlug(role, attempt);
+}
+export function runWorkspaceSpec(role: RunWorkspaceRole): {
+  tier: string;
+  testDomain: string;
+  tenant: string;
+} {
+  if (role === FRESH_RUN_ROLE) {
+    return {
+      tier: "team",
+      testDomain: spec("rl-busa").testDomain,
+      tenant: "",
+    };
+  }
+  return spec(role);
 }
 
 // Retained roles follow the staging Worker. Interactive installs are

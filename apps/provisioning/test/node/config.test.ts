@@ -227,14 +227,15 @@ describe("wrangler.jsonc", () => {
         expect(e.vars.FLEET_CANARY).toBe(
           schedulerCfg.env[env].vars.FLEET_CANARY,
         );
-        // Release gates and interactive t-* fixtures use the isolated Worker:
-        // staging only, and the retained-role switch stays off.
+        // Release gates, retained roles, and interactive t-* fixtures use the
+        // isolated Worker: staging only.
         expect(
           Object.entries(e.vars).filter(([k]) => k.startsWith("REDLINE_")),
         ).toEqual(
           env === "staging"
             ? [
                 ["REDLINE_SHARED_RUNS", "1"],
+                ["REDLINE_SHARED_ROLES", "1"],
                 ["REDLINE_SHARED_INTERACTIVE", "1"],
               ]
             : [],
