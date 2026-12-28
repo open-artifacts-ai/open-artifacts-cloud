@@ -1665,6 +1665,41 @@ describe("deploy-env.sh", () => {
     expect(ok.err).not.toContain("must be set together");
   });
 
+  it("refuses a partial sign-in provider group when missing secrets are not on oa-<p>-auth-broker, and allows complete or live-backed groups (open-artifacts#3087)", () => {
+    for (const partial of [
+      { GITHUB_CLIENT_ID: "gh-signin-id" },
+      { GITHUB_CLIENT_SECRET: "gh-signin-secret" },
+      { MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da" },
+      { APPLE_CLIENT_ID: "com.openartifacts.signin" },
+      {
+        APPLE_CLIENT_ID: "com.openartifacts.signin",
+        APPLE_TEAM_ID: "TEAM123456",
+        APPLE_KEY_ID: "KEY1234567",
+      },
+    ]) {
+      const r = go({ env_: partial });
+      const label = Object.keys(partial).join("+");
+      expect(r.code, label).not.toBe(0);
+      expect(r.err, label).toContain("provider credentials must be set together");
+      expect(r.writes, label).toEqual([]);
+      expect(targetsRun(r.log), label).toEqual([]);
+    }
+    const whole = go({
+      env_: {
+        GITHUB_CLIENT_ID: "gh-signin-id",
+        GITHUB_CLIENT_SECRET: "gh-signin-secret",
+        MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+        MICROSOFT_CLIENT_SECRET: "ms-signin-secret",
+        APPLE_CLIENT_ID: "com.openartifacts.signin",
+        APPLE_TEAM_ID: "TEAM123456",
+        APPLE_KEY_ID: "KEY1234567",
+        APPLE_PRIVATE_KEY:
+          "-----BEGIN PRIVATE KEY-----\nLINE1\nLINE2\n-----END PRIVATE KEY-----\n",
+      },
+    });
+    expect(whole.err).not.toContain("provider credentials must be set together");
+  });
+
   it("refuses a bad tag and a bad env", () => {
     const r = go({ env_: { DEPLOY_TAG: "v1.2" } });
     expect(r.code).not.toBe(0);

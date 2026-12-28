@@ -174,6 +174,16 @@ jobs:
           # The admin allowlist, `email:sub,...` (#1007): only the provisioning
           # target reads it, and refuses without it.
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
+          # Optional brokered sign-in providers (open-artifacts#3087): unset
+          # groups fail closed (or preserve secrets already on oa-<p>-auth-broker).
+          GITHUB_CLIENT_ID: ${{ secrets.GITHUB_CLIENT_ID }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.GITHUB_CLIENT_SECRET }}
+          MICROSOFT_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
+          MICROSOFT_CLIENT_SECRET: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
+          APPLE_CLIENT_ID: ${{ secrets.APPLE_CLIENT_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY: ${{ secrets.APPLE_PRIVATE_KEY }}
           FLEET_SMOKE_TOKEN: ${{ secrets.FLEET_SMOKE_TOKEN }}
           FLEET_SMOKE_SHARE_TO: ${{ secrets.FLEET_SMOKE_SHARE_TO }}
           # The OIDC principal's repository (inventory, staging's provisioning);

@@ -189,6 +189,36 @@ Public values only. The client secrets live in the user's password manager until
 | staging | `open-artifacts-staging` | Directory (P3 directory sync; on `oa-<p>-directory-broker`, not on the auth broker) | `1032390278908-keuivn889b7c1rrisf4rbbgdtpu876vm.apps.googleusercontent.com` | `https://directory.open-artifacts-staging.app/google/directory/callback` |
 | prod | not created yet | | | |
 
+### Sign-in providers: GitHub, Microsoft, and Apple OAuth apps (open-artifacts#3087)
+
+The auth broker also brokers link-only sign-in for **GitHub**, **Microsoft** (multi-tenant Entra ID), and **Apple** (Sign in with Apple `form_post`). All provider secrets live strictly on `oa-<p>-auth-broker` as **optional** Worker secrets (never on tenant Workers; the public `apps/auth-broker/wrangler.jsonc` declares no vars for them).
+
+Register each env's app with these exact callback URLs:
+
+| Env | Provider | Public client / Services ID | Callback URL |
+|---|---|---|---|
+| prod | Microsoft (Entra ID, multi-tenant Web) | `4bfc38c5-8a0c-468f-b312-eff7ed71d5da` | `https://auth.open-artifacts.app/microsoft/callback` |
+| staging | Microsoft (Entra ID, multi-tenant Web) | `78b66828-72ef-4d3d-ba00-49a7c33f1bac` | `https://auth.open-artifacts-staging.app/microsoft/callback` |
+| prod | GitHub (OAuth App) | *(pending creation)* | `https://auth.open-artifacts.app/github/callback` |
+| staging | GitHub (OAuth App) | *(pending creation)* | `https://auth.open-artifacts-staging.app/github/callback` |
+| prod | Apple (Services ID, Sign in with Apple `form_post`) | `com.openartifacts.signin` | `https://auth.open-artifacts.app/apple/callback` |
+| staging | Apple (Services ID, Sign in with Apple `form_post`) | `com.openartifacts.signin.staging` | `https://auth.open-artifacts-staging.app/apple/callback` |
+
+For **Sign in with Apple**, under Apple Developer → Identifiers → Services IDs, enable **Sign in with Apple**, register Domain `auth.open-artifacts.app` (prod) / `auth.open-artifacts-staging.app` (staging), and register the exact Return URL above (Apple delivers the authorization code via cross-site `POST` with `response_mode=form_post`, which the broker validates and redirects back to the tenant install).
+
+Optional Environment secrets (`hosted-staging-deploy`, `hosted-prod-deploy`) on `oa-<p>-auth-broker`:
+
+- **GitHub (pair):** `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`
+- **Microsoft (pair):** `MICROSOFT_CLIENT_ID` (also committed as `microsoft_client_id` in `.github/hosted/<env>.json`, pinned to `BROKER_MICROSOFT_CLIENT_ID` in `packages/provision/src/wfp.ts`), `MICROSOFT_CLIENT_SECRET`
+- **Apple (4-tuple):** `APPLE_CLIENT_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` (multi-line PKCS#8 `.p8` PEM private key; paste verbatim with newlines)
+
+How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`, run through `scripts/ops/deploy-env.sh` from both `deploy-hosted-platform.yml` and `release.yml`):
+
+- **Optional and fail-closed per provider.** Leaving a provider's secrets unset is a clean deploy; that provider stays disabled on `oa-<p>-auth-broker` at runtime.
+- **Complete groups and preservation of live Worker secrets.** Each provider group is given whole or not at all, unless any omitted member already lives on `oa-<p>-auth-broker` (for example, `MICROSOFT_CLIENT_SECRET` stored directly via `wrangler secret put` — both `wrangler deploy` and `wrangler versions upload --secrets-file` inherit existing Worker secrets without overwriting or clearing them, and `deploy-hosted-platform.sh` automatically wires `MICROSOFT_CLIENT_ID` from `.github/hosted/<env>.json` when `MICROSOFT_CLIENT_SECRET` is already on the Worker). A partial group whose missing member is not on `oa-<p>-auth-broker` is refused loudly before any deploy or upload.
+- **Secret hygiene and multi-line PEM preservation.** Direct deploy pipes each value to `wrangler secret put` on stdin only; release candidate upload mode (`DEPLOY_MODE=upload`) writes values via `jq -Rs` stdin into an ephemeral `umask 077` (`0600`) JSON `--secrets-file` removed unconditionally on exit. Multi-line PEM newlines in `APPLE_PRIVATE_KEY` are preserved intact and never placed in argv or logs.
+- **Tenant rollout (`apps/provisioner`).** Tenant installs only receive brokered `github`, `microsoft`, or `apple` in `AUTH_PROVIDERS` (plus pinned public client IDs `MICROSOFT_CLIENT_ID` / `GITHUB_CLIENT_ID` / `APPLE_CLIENT_ID`) when the provider is explicitly listed in the provisioner's optional `BROKER_AUTH_PROVIDERS` var (and for Microsoft/Apple, its public client ID is pinned in `packages/provision/src/wfp.ts`). Leaving `BROKER_AUTH_PROVIDERS` unset fails closed so tenant sign-in pages never show buttons for unconfigured providers.
+
 ### Connector presets: GitHub and Slack MCP OAuth apps (#1080)
 
 The auth broker also brokers the GitHub and Slack MCP connector presets. Each preset needs an OAuth app of its own per env, and the broker reads its credentials from four **optional** secrets of the env's deploy Environment (`hosted-staging-deploy`, `hosted-prod-deploy`): `GITHUB_MCP_CLIENT_ID`, `GITHUB_MCP_CLIENT_SECRET`, `SLACK_MCP_CLIENT_ID` and `SLACK_MCP_CLIENT_SECRET`. The public `apps/auth-broker/wrangler.jsonc` declares no var for them, so the ids are Worker secrets too (a plain var would not survive a deploy). Create each app with exactly this callback URL:
@@ -553,6 +583,14 @@ Each env has its own GitHub Environment, `hosted-staging-deploy` or `hosted-prod
 | `SLACK_MCP_CLIENT_ID` | Optional, with `SLACK_MCP_CLIENT_SECRET`: the client id of the env's Slack app for the Slack MCP connector preset (callback below). Put on `oa-<p>-auth-broker` as a Worker secret. |
 | `SLACK_MCP_CLIENT_SECRET` | Optional, with `SLACK_MCP_CLIENT_ID`: that Slack app's client secret. |
 | `ADMIN_IDENTITIES` | The admin allowlist, `email:sub` pairs joined by commas on one line (#1007). The provisioning deploy refuses without it, puts it on `oa-<p>-provisioning` on every run (stdin only, never printed) and checks the secret by name. Never committed. |
+| `GITHUB_CLIENT_ID` | Optional, with `GITHUB_CLIENT_SECRET` (open-artifacts#3087): client id of the env's GitHub OAuth App for brokered GitHub sign-in (`https://auth.<app>/github/callback`). Put on `oa-<p>-auth-broker` as a Worker secret. |
+| `GITHUB_CLIENT_SECRET` | Optional, with `GITHUB_CLIENT_ID`: that GitHub OAuth App's client secret. |
+| `MICROSOFT_CLIENT_ID` | Optional, with `MICROSOFT_CLIENT_SECRET` (open-artifacts#3087): Entra ID Application (client) ID for brokered Microsoft sign-in (`https://auth.<app>/microsoft/callback`). Auto-filled from `.github/hosted/<env>.json` (`microsoft_client_id`) when `MICROSOFT_CLIENT_SECRET` is given or already present on `oa-<p>-auth-broker`. |
+| `MICROSOFT_CLIENT_SECRET` | Optional, with `MICROSOFT_CLIENT_ID`: that Microsoft Entra ID app's client secret. May live directly on `oa-<p>-auth-broker` as a Worker secret without being duplicated here (preserved across deploys/uploads). |
+| `APPLE_CLIENT_ID` | Optional, with `APPLE_TEAM_ID`, `APPLE_KEY_ID`, and `APPLE_PRIVATE_KEY` (open-artifacts#3087): Apple Services ID (`com.openartifacts.signin` / `com.openartifacts.signin.staging`) for Sign in with Apple (`https://auth.<app>/apple/callback`, `form_post`). |
+| `APPLE_TEAM_ID` | Optional, with the other Apple secrets: 10-character Apple Developer Team ID (`iss` for ES256 client secret JWT). |
+| `APPLE_KEY_ID` | Optional, with the other Apple secrets: 10-character Sign in with Apple Key ID (`kid` for ES256 client secret JWT). |
+| `APPLE_PRIVATE_KEY` | Optional, with the other Apple secrets: multi-line PKCS#8 `.p8` PEM private key for Sign in with Apple; pasted verbatim with newlines (preserved intact via stdin/`jq -Rs`, never in argv or logs). |
 
 Everything else CI derives, and fails closed:
 

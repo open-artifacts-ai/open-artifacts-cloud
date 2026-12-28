@@ -58,6 +58,9 @@
 #   GITHUB_MCP_CLIENT_ID, GITHUB_MCP_CLIENT_SECRET   secrets, optional, as a pair (auth-broker's GitHub
 #                                   connector preset; one without the other is refused)
 #   SLACK_MCP_CLIENT_ID, SLACK_MCP_CLIENT_SECRET     secrets, optional, as a pair (the Slack preset)
+#   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET           secrets, optional, as a pair (auth-broker GitHub sign-in, open-artifacts#3087)
+#   MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET     secrets, optional, as a pair (auth-broker Microsoft sign-in; MICROSOFT_CLIENT_ID may also come from .github/hosted/<env>.json BROKER_MICROSOFT_CLIENT_ID, and an existing Cloudflare Worker secret is preserved)
+#   APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_PRIVATE_KEY  secrets, optional, as a 4-tuple (auth-broker Sign in with Apple; APPLE_PRIVATE_KEY is a multi-line PEM)
 #   ADMIN_IDENTITIES                secret (provisioning)
 #   STRIPE_SECRET_KEY               secret, when billing is a target: prod a
 #                                   restricted live key (rk_live_), staging a
@@ -381,6 +384,48 @@ check_broker_secrets() {
       bad=1
     fi
   done
+  # Optional brokered sign-in providers (open-artifacts#3087): each provider's
+  # credential group comes whole or not at all, except any member that already
+  # exists on oa-$P-auth-broker (e.g. MICROSOFT_CLIENT_SECRET stored directly
+  # as a Worker secret) satisfies its slot without overwriting it.
+  if [[ ",$TARGETS," == *",auth-broker,"* ]]; then
+    local group group_any n val ms_id="${MICROSOFT_CLIENT_ID:-}"
+    local -a missing_names=()
+    if [ -z "$ms_id" ] && [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ]; then
+      ms_id="$BROKER_MICROSOFT_CLIENT_ID"
+    fi
+    for group in \
+      "GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET" \
+      "MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET" \
+      "APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"; do
+      group_any=0
+      missing_names=()
+      for n in $group; do
+        val="${!n:-}"
+        if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$ms_id"; fi
+        if [ -n "$val" ]; then
+          group_any=1
+        else
+          missing_names+=("$n")
+        fi
+      done
+      if [ "$group_any" -eq 1 ] && [ "${#missing_names[@]}" -gt 0 ]; then
+        for n in "${missing_names[@]}"; do
+          out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+            curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-auth-broker/secrets/$n")" || {
+            echo "read secret $n of oa-$P-auth-broker failed: network error" >&2
+            bad=1
+            continue
+          }
+          code="${out##*$'\n'}"
+          if [ "$code" != 200 ]; then
+            echo "$n is not set and oa-$P-auth-broker does not have it (HTTP $code): provider credentials must be set together" >&2
+            bad=1
+          fi
+        done
+      fi
+    done
+  fi
   [ -z "$bad" ] || { echo "refusing: the broker secrets above are missing" >&2; exit 1; }
 }
 

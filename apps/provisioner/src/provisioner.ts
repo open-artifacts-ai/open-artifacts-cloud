@@ -11,6 +11,7 @@ import {
   HOSTED_DOMAINS,
   NAMESPACES,
   PROVISIONER_MAX_TOKEN_DAYS,
+  parseBrokerAuthProviders,
   parseBusSlugs,
   type R2CatalogBucket,
   r2BindingReleaseReader,
@@ -73,6 +74,12 @@ export interface ProvisionerEnv {
   QUONFIG_SDK_KEY?: string;
   /** "on" enables hosted custom subdomains (cloud #1090); anything else fails closed. */
   CUSTOM_DOMAINS_DEPLOY?: string;
+  /**
+   * Optional comma list of brokered sign-in providers (github, microsoft, apple)
+   * whose credentials are configured on oa-<p>-auth-broker (open-artifacts#3087).
+   * Unset/empty: fail closed (none enabled on rendered tenants).
+   */
+  BROKER_AUTH_PROVIDERS?: string;
 }
 
 /** The runtime's network and clock; the tests' run on fakes. */
@@ -145,6 +152,7 @@ export async function provisionerOptions(
       e === "staging" ? parseBusSlugs(env.STAGING_BUS_SLUGS) : [],
     stagingBusAll: e === "staging" && env.STAGING_BUS_ALL === "1",
     prodBusAll: e === "prod" && env.PROD_BUS_ALL === "1",
+    brokerAuthProviders: parseBrokerAuthProviders(env.BROKER_AUTH_PROVIDERS),
     oauthBornD1: env.OAUTH_BORN_D1 === "1",
     ...(optoutHashKey !== undefined ? { optoutHashKey } : {}),
     ...(memberHashKey !== undefined ? { memberHashKey } : {}),

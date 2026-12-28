@@ -544,6 +544,36 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       }
   });
 
+  it("every deploy-env.sh step passes the optional sign-in provider Environment secrets, as deploy-hosted-platform.yml does (open-artifacts#3087)", () => {
+    const NAMES = [
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
+      "MICROSOFT_CLIENT_ID",
+      "MICROSOFT_CLIENT_SECRET",
+      "APPLE_CLIENT_ID",
+      "APPLE_TEAM_ID",
+      "APPLE_KEY_ID",
+      "APPLE_PRIVATE_KEY",
+    ];
+    const manual = parse(
+      readFileSync(join(DIR, "deploy-hosted-platform.yml"), "utf8"),
+    );
+    const deploys: [string, Any][] = [];
+    for (const [n, j] of jobsOf(wf()))
+      for (const s of stepsOf(j))
+        if (/scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""))
+          deploys.push([`${n}/${s.name}`, s]);
+    expect(deploys).toHaveLength(3);
+    const manualEnv = stepsOf(manual.jobs.deploy).find((s) =>
+      /scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""),
+    ).env;
+    for (const [n, s] of deploys)
+      for (const k of NAMES) {
+        expect(s.env[k], `${n} ${k}`).toBe(`\${{ secrets.${k} }}`);
+        expect(s.env[k], `${n} ${k}`).toBe(manualEnv[k]);
+      }
+  });
+
   it("the preflight is read-only: deploy-env.sh --preflight, nothing else", () => {
     const steps = stepsOf(wf().jobs["prod-preflight"]).filter((s) =>
       /deploy-env\.sh/.test(s.run ?? ""),

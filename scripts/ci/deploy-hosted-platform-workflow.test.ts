@@ -180,13 +180,21 @@ describe("deploy-hosted-platform.yml", () => {
       .sort();
     expect(names).toEqual([
       "ADMIN_IDENTITIES",
+      "APPLE_CLIENT_ID",
+      "APPLE_KEY_ID",
+      "APPLE_PRIVATE_KEY",
+      "APPLE_TEAM_ID",
       "CLOUDFLARE_API_TOKEN",
       "FLEET_SMOKE_SHARE_TO",
       "FLEET_SMOKE_TOKEN",
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
       "GITHUB_MCP_CLIENT_ID",
       "GITHUB_MCP_CLIENT_SECRET",
       "GOOGLE_CLIENT_SECRET",
       "GOOGLE_DIRECTORY_CLIENT_SECRET",
+      "MICROSOFT_CLIENT_ID",
+      "MICROSOFT_CLIENT_SECRET",
       "OA_OWNER_EMAIL",
       "QUONFIG_SDK_KEY",
       "SLACK_MCP_CLIENT_ID",
@@ -202,6 +210,19 @@ describe("deploy-hosted-platform.yml", () => {
       "GITHUB_MCP_CLIENT_SECRET",
       "SLACK_MCP_CLIENT_ID",
       "SLACK_MCP_CLIENT_SECRET",
+    ])
+      expect(env[k]).toBe(`\${{ secrets.${k} }}`);
+    // Optional brokered sign-in providers (open-artifacts#3087): passed as
+    // they are so unset groups fail closed or preserve live Worker secrets.
+    for (const k of [
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
+      "MICROSOFT_CLIENT_ID",
+      "MICROSOFT_CLIENT_SECRET",
+      "APPLE_CLIENT_ID",
+      "APPLE_TEAM_ID",
+      "APPLE_KEY_ID",
+      "APPLE_PRIVATE_KEY",
     ])
       expect(env[k]).toBe(`\${{ secrets.${k} }}`);
     // Billing's Stripe secrets only on a run that includes the billing target.

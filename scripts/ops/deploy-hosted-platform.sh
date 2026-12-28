@@ -25,6 +25,15 @@
 #                    whole or not at all, both put as Worker secrets; a half
 #                    pair is refused before anything changes; neither given
 #                    leaves the preset not_configured)
+#                    [GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET]
+#                    [MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET]
+#                    [APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY]
+#                    (open-artifacts#3087, optional brokered sign-in providers:
+#                    each group is given whole or not at all unless the missing
+#                    secret already lives on oa-<p>-auth-broker; existing Worker
+#                    secrets are preserved untouched; BROKER_MICROSOFT_CLIENT_ID
+#                    auto-supplies MICROSOFT_CLIENT_ID when MICROSOFT_CLIENT_SECRET
+#                    is present or given; APPLE_PRIVATE_KEY preserves multi-line PEM)
 #   directory-broker DIRECTORY_REGISTRY_ID GOOGLE_DIRECTORY_CLIENT_ID GOOGLE_DIRECTORY_CLIENT_SECRET
 #   provision-token  SECRETS_STORE_ID (reads only: the user pastes the secret)
 #   provisioner      PLATFORM_DB_ID SECRETS_STORE_ID SIGNUP_DAILY_CAP SIGNUPS_ENABLED WELCOME_FROM
@@ -1437,6 +1446,51 @@ case "$target" in
         exit 1
       fi
     done
+    # Optional brokered sign-in providers (open-artifacts#3087), checked before
+    # anything is deployed: each provider group (GitHub pair, Microsoft pair,
+    # Apple 4-tuple) is given whole or not at all, unless every missing member
+    # of a partial group already lives on oa-<p>-auth-broker (e.g.
+    # MICROSOFT_CLIENT_SECRET stored directly via wrangler). Secrets already on
+    # the live Worker are preserved untouched when unset in the environment.
+    SIGNIN_KNOWN="GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"
+    MS_EFFECTIVE_ID="${MICROSOFT_CLIENT_ID:-}"
+    if [ -z "$MS_EFFECTIVE_ID" ] && [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ]; then
+      MS_EFFECTIVE_ID="$BROKER_MICROSOFT_CLIENT_ID"
+    fi
+    signin_partial=""
+    signin_missing=""
+    for group in \
+      "GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET" \
+      "MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET" \
+      "APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"; do
+      g_any=0
+      g_miss=""
+      for n in $group; do
+        val="${!n:-}"
+        if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$MS_EFFECTIVE_ID"; fi
+        if [ -n "$val" ]; then
+          g_any=1
+        else
+          g_miss="$g_miss $n"
+        fi
+      done
+      if [ "$g_any" -eq 1 ] && [ -n "$g_miss" ]; then
+        signin_partial=1
+        signin_missing="$signin_missing$g_miss"
+      fi
+    done
+    if [ -n "$signin_partial" ]; then
+      pre_have=""
+      if worker_exists oa-$P-auth-broker; then
+        pre_have="$(secret_names oa-$P-auth-broker)"
+      fi
+      for n in $signin_missing; do
+        if ! grep -qx "$n" <<< "$pre_have"; then
+          echo "$n is missing: sign-in provider credentials must be set together (or already present on oa-$P-auth-broker); refusing" >&2
+          exit 1
+        fi
+      done
+    fi
     # No secret given and none there (a new Worker has none): refuse before
     # deploying, so no broker runs without its client secret.
     if [ -z "${GOOGLE_CLIENT_SECRET:-}" ] && [ -z "$VERIFY_ONLY" ]; then
@@ -1467,6 +1521,25 @@ case "$target" in
     for n in $CONNECTOR_SECRETS; do
       printf '%s' "${!n}" | put_secret oa-$P-auth-broker auth-broker "$n"
     done
+    # Auto-wire committed BROKER_MICROSOFT_CLIENT_ID when MICROSOFT_CLIENT_SECRET
+    # already lives on oa-<p>-auth-broker (preserving the live secret untouched).
+    if [ -z "$MS_EFFECTIVE_ID" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] && grep -qx MICROSOFT_CLIENT_SECRET <<< "$have"; then
+      MS_EFFECTIVE_ID="$BROKER_MICROSOFT_CLIENT_ID"
+    fi
+    # Given sign-in provider credentials only: put via stdin (preserves
+    # multi-line PEM for APPLE_PRIVATE_KEY; never in argv or logs). Unset
+    # secrets already on the live Worker are preserved and kept in SIGNIN_WANT.
+    SIGNIN_WANT=""
+    for n in $SIGNIN_KNOWN; do
+      val="${!n:-}"
+      if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$MS_EFFECTIVE_ID"; fi
+      if [ -n "$val" ]; then
+        printf '%s' "$val" | put_secret oa-$P-auth-broker auth-broker "$n"
+        SIGNIN_WANT="$SIGNIN_WANT $n"
+      elif grep -qx "$n" <<< "$have"; then
+        SIGNIN_WANT="$SIGNIN_WANT $n"
+      fi
+    done
     # Single tagged deploy (or final tagged deploy after bootstrap secrets).
     BROKER_REGISTRY_ID="$BROKER_REGISTRY_ID" GOOGLE_CLIENT_ID_PROD="$GOOGLE_CLIENT_ID" \
       deploy auth-broker
@@ -1476,10 +1549,11 @@ case "$target" in
     expect "$S" '.result.bindings[] | select(.name == "BROKER_ORIGIN") | .text' "https://auth.$ZONE" "BROKER_ORIGIN"
     expect "$S" '.result.observability.enabled // false' false "observability"
     names="$(secret_names oa-$P-auth-broker | sort | tr '\n' ' ')"
-    # Exactly the base two plus each given preset's pair: no other name, none
-    # missing (an unset preset's secrets on the Worker are refused too).
+    # Exactly the base two plus each given preset's pair and any configured or
+    # already-present known sign-in provider secrets: no unexpected name, none
+    # missing (an unset preset's secrets on the Worker are still refused).
     # shellcheck disable=SC2086
-    want_names="$(printf '%s\n' BROKER_STATE_KEY GOOGLE_CLIENT_SECRET $CONNECTOR_SECRETS | sort | tr '\n' ' ')"
+    want_names="$(printf '%s\n' BROKER_STATE_KEY GOOGLE_CLIENT_SECRET $CONNECTOR_SECRETS $SIGNIN_WANT | sort -u | tr '\n' ' ')"
     [ "$names" = "$want_names" ] || { echo "oa-$P-auth-broker secrets are '${names% }'; want '${want_names% }'" >&2; exit 1; }
     ;;
   directory-broker)

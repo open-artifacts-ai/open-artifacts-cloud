@@ -336,6 +336,40 @@ describe("shared installs", () => {
     },
   );
 
+  it("wires BROKER_AUTH_PROVIDERS and pinned client IDs fail-closed per provider on shared tenants (open-artifacts#3087)", async () => {
+    const { env, active, config } = await setup();
+    // Default (BROKER_AUTH_PROVIDERS unset): fail closed — no link-only providers or client IDs.
+    const defaultId = await active("broker-signin-default");
+    const defaultVars = await config(defaultId);
+    expect(defaultVars.AUTH_PROVIDERS).toBe("google");
+    expect(defaultVars.MICROSOFT_CLIENT_ID).toBeUndefined();
+    expect(defaultVars.GITHUB_CLIENT_ID).toBeUndefined();
+    expect(defaultVars.APPLE_CLIENT_ID).toBeUndefined();
+
+    // Enable microsoft + github + apple on staging: microsoft gets its pinned
+    // staging GUID, github is enabled, and apple fails closed while its pinned
+    // client ID is null so tenant sign-in never emits unconfigured warnings.
+    env.OA_ENV = "staging";
+    env.BROKER_AUTH_PROVIDERS = "microsoft,github,apple";
+    const stagingId = await active("broker-signin-staging");
+    const stagingVars = await config(stagingId);
+    expect(stagingVars.AUTH_PROVIDERS).toBe("google,microsoft,github");
+    expect(stagingVars.MICROSOFT_CLIENT_ID).toBe(
+      "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+    );
+    expect(stagingVars.APPLE_CLIENT_ID).toBeUndefined();
+
+    // Prod uses prod's pinned Microsoft Entra ID application GUID.
+    env.OA_ENV = "prod";
+    env.BROKER_AUTH_PROVIDERS = "microsoft";
+    const prodId = await active("broker-signin-prod");
+    const prodVars = await config(prodId);
+    expect(prodVars.AUTH_PROVIDERS).toBe("google,microsoft");
+    expect(prodVars.MICROSOFT_CLIENT_ID).toBe(
+      "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+    );
+  });
+
   it("refuses a queued dedicated signup without allocating resources when dispatch is disabled", async () => {
     const { w, env } = await setup();
     delete env.DISPATCHER;

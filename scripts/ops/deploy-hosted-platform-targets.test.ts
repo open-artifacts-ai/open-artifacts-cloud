@@ -938,6 +938,131 @@ describe("deploy-hosted-platform.sh (targets)", () => {
     });
   });
 
+  describe("auth-broker optional sign-in providers (open-artifacts#3087)", () => {
+    const BASE = ["BROKER_STATE_KEY", "GOOGLE_CLIENT_SECRET"];
+    const APPLE_PEM =
+      "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgMARK1\nSECONDLINEofPEMpayloadMARK2\n-----END PRIVATE KEY-----\n";
+    const GH = {
+      GITHUB_CLIENT_ID: "gh-signin-id",
+      GITHUB_CLIENT_SECRET: "gh-signin-secret-MARK",
+    };
+    const MS = {
+      MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      MICROSOFT_CLIENT_SECRET: "ms-signin-secret-MARK",
+    };
+    const APPLE = {
+      APPLE_CLIENT_ID: "com.openartifacts.signin",
+      APPLE_TEAM_ID: "TEAM123456",
+      APPLE_KEY_ID: "KEY1234567",
+      APPLE_PRIVATE_KEY: APPLE_PEM,
+    };
+    const NONE = {
+      GITHUB_CLIENT_ID: "",
+      GITHUB_CLIENT_SECRET: "",
+      MICROSOFT_CLIENT_ID: "",
+      MICROSOFT_CLIENT_SECRET: "",
+      BROKER_MICROSOFT_CLIENT_ID: "",
+      APPLE_CLIENT_ID: "",
+      APPLE_TEAM_ID: "",
+      APPLE_KEY_ID: "",
+      APPLE_PRIVATE_KEY: "",
+    };
+
+    it("puts complete GitHub, Microsoft, and Apple groups via stdin, preserving multi-line PEM intact and redacting values", () => {
+      const s = setup();
+      const r = s.run("auth-broker", { ...NONE, ...GH, ...MS, ...APPLE });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual([
+        "GOOGLE_CLIENT_SECRET",
+        "BROKER_STATE_KEY",
+        "GITHUB_CLIENT_ID",
+        "GITHUB_CLIENT_SECRET",
+        "MICROSOFT_CLIENT_ID",
+        "MICROSOFT_CLIENT_SECRET",
+        "APPLE_CLIENT_ID",
+        "APPLE_TEAM_ID",
+        "APPLE_KEY_ID",
+        "APPLE_PRIVATE_KEY",
+      ]);
+      expect(
+        readFileSync(
+          join(s.state, "oa-p-auth-broker.secret-val-APPLE_PRIVATE_KEY"),
+          "utf8",
+        ),
+      ).toBe(APPLE_PEM);
+      expect(r.out + r.err).not.toContain("MARK");
+      expect(r.out + r.err).not.toContain("BEGIN PRIVATE KEY");
+      clean(r);
+    });
+
+    it("preserves an existing live MICROSOFT_CLIENT_SECRET untouched and auto-wires BROKER_MICROSOFT_CLIENT_ID", () => {
+      const s = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: {
+          "oa-p-auth-broker": [...BASE, "MICROSOFT_CLIENT_SECRET"],
+        },
+      });
+      const r = s.run("auth-broker", {
+        ...NONE,
+        GOOGLE_CLIENT_SECRET: "",
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual(["MICROSOFT_CLIENT_ID"]);
+      expect(
+        readFileSync(
+          join(s.state, "oa-p-auth-broker.secret-val-MICROSOFT_CLIENT_ID"),
+          "utf8",
+        ),
+      ).toBe("4bfc38c5-8a0c-468f-b312-eff7ed71d5da");
+      clean(r);
+    });
+
+    it("omits BROKER_MICROSOFT_CLIENT_ID cleanly when MICROSOFT_CLIENT_SECRET is absent from both env and live Worker", () => {
+      const r = setup().run("auth-broker", {
+        ...NONE,
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual(["GOOGLE_CLIENT_SECRET", "BROKER_STATE_KEY"]);
+      clean(r);
+    });
+
+    for (const [label, partial] of [
+      ["GitHub id without secret", { GITHUB_CLIENT_ID: "gh-id" }],
+      [
+        "GitHub secret without id",
+        { GITHUB_CLIENT_SECRET: "gh-secret-MARK" },
+      ],
+      ["Microsoft id without secret", { MICROSOFT_CLIENT_ID: "ms-id" }],
+      [
+        "Microsoft secret without id",
+        { MICROSOFT_CLIENT_SECRET: "ms-secret-MARK" },
+      ],
+      ["Apple client id only", { APPLE_CLIENT_ID: "com.openartifacts.signin" }],
+      [
+        "Apple 3 of 4 missing private key",
+        {
+          APPLE_CLIENT_ID: "com.openartifacts.signin",
+          APPLE_TEAM_ID: "TEAM123456",
+          APPLE_KEY_ID: "KEY1234567",
+        },
+      ],
+    ] as const) {
+      it(`refuses ${label} before any wrangler call when live Worker lacks the missing secret`, () => {
+        const r = setup().run("auth-broker", { ...NONE, ...partial });
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("must be set together");
+        expect(puts(r.log)).toEqual([]);
+        expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
+        expect(r.out + r.err).not.toContain("MARK");
+      });
+    }
+  });
+
   it("auth-broker: the Google secret only when given or absent", () => {
     const keep = setup({
       exists: ["oa-p-auth-broker"],

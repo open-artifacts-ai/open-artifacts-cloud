@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { pinnedContract } from "../contract/read.ts";
 import {
+  applyBrokerAuthProviders,
   assertNoHookBindings,
   type Binding,
+  BROKER_SIGNIN_PROVIDERS,
   buildBundle,
   epochBumpSql,
   googleNewlyEnabled,
@@ -13,6 +15,7 @@ import {
   type InstallMetaInput,
   KNOWN_SECRETS,
   names,
+  parseBrokerAuthProviders,
   parseTemplate,
   type ResourceMetaInput,
   scriptSubdomainSettings,
@@ -1538,6 +1541,39 @@ describe("googleNewlyEnabled and epochBumpSql (H-ECD)", () => {
     expect(epochBumpSql()).toBe(
       "UPDATE users SET session_epoch = session_epoch + 1",
     );
+  });
+});
+
+describe("BROKER_AUTH_PROVIDERS parsing and fail-closed merging (open-artifacts#3087)", () => {
+  it("parseBrokerAuthProviders fails closed on unset, empty, unknown, uppercase, or padded tokens", () => {
+    expect(BROKER_SIGNIN_PROVIDERS).toEqual(["github", "microsoft", "apple"]);
+    expect(parseBrokerAuthProviders(undefined)).toEqual([]);
+    expect(parseBrokerAuthProviders("")).toEqual([]);
+    expect(
+      parseBrokerAuthProviders(
+        "github,GITHUB, microsoft ,apple,google,email,access,unknown,github",
+      ),
+    ).toEqual(["github", "apple"]);
+    expect(parseBrokerAuthProviders("github,microsoft,apple")).toEqual([
+      "github",
+      "microsoft",
+      "apple",
+    ]);
+  });
+
+  it("applyBrokerAuthProviders strips unconfigured link-only providers and appends only enabled ones", () => {
+    expect(applyBrokerAuthProviders("google,email", [])).toBe("google,email");
+    expect(
+      applyBrokerAuthProviders("google,email,github,microsoft,apple", []),
+    ).toBe("google,email");
+    expect(
+      applyBrokerAuthProviders("google,email,apple", ["github", "microsoft"]),
+    ).toBe("google,email,github,microsoft");
+    expect(
+      applyBrokerAuthProviders("google", ["github", "microsoft", "apple"]),
+    ).toBe("google,github,microsoft,apple");
+    expect(applyBrokerAuthProviders(undefined, ["github"])).toBeUndefined();
+    expect(applyBrokerAuthProviders("", ["github"])).toBe("");
   });
 });
 

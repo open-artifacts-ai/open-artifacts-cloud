@@ -64,6 +64,9 @@ export const HOSTED_ADDED = [
   "AUTH_BROKER_URL",
   "DIRECTORY_BROKER_URL",
   "GOOGLE_CLIENT_ID",
+  "MICROSOFT_CLIENT_ID",
+  "GITHUB_CLIENT_ID",
+  "APPLE_CLIENT_ID",
   "NIGHTLY_PUBKEY",
   "TEST_HOOKS",
   "TEST_HOOK_KEY",
@@ -120,6 +123,20 @@ export const HOSTED_VARS: Record<string, (v: string) => string | undefined> = {
     /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(v)
       ? undefined
       : "expected a Google OAuth client id",
+  // Public brokered sign-in client ids (open-artifacts#3087); secrets live
+  // strictly on oa-<p>-auth-broker.
+  MICROSOFT_CLIENT_ID: (v) =>
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+      ? undefined
+      : "expected a Microsoft Entra ID application GUID",
+  GITHUB_CLIENT_ID: (v) =>
+    /^[A-Za-z0-9._-]{1,128}$/.test(v)
+      ? undefined
+      : "expected a GitHub OAuth client id",
+  APPLE_CLIENT_ID: (v) =>
+    /^[a-z0-9][a-z0-9.-]{1,127}$/i.test(v)
+      ? undefined
+      : "expected an Apple Services ID",
   AUTH_BROKER_URL: (v) =>
     /^https:\/\/[a-z0-9.-]+(?::\d{1,5})?(?:\/\S*)?$/i.test(v)
       ? undefined
@@ -194,6 +211,9 @@ export function validateHostedVars(
 const PASSTHROUGH = [
   "TIER",
   "GOOGLE_CLIENT_ID",
+  "MICROSOFT_CLIENT_ID",
+  "GITHUB_CLIENT_ID",
+  "APPLE_CLIENT_ID",
   "EMAIL_DAILY_CAP",
   "CODE_EMAILS_PER_DAY",
   "AUTH_PROVIDERS",
@@ -327,6 +347,83 @@ const busSlugOk = (s: string) => BUS_SLUG_RE.test(s) && !s.includes("--");
  */
 export function parseBusSlugs(raw: string | undefined): string[] {
   return (raw ?? "").split(",").filter(busSlugOk);
+}
+
+/**
+ * Link-only OAuth/OIDC sign-in providers routed through the hosted auth broker
+ * (open-artifacts#3087). Kept in exact alignment with apps/server/src/auth/config.ts
+ * and apps/server/src/auth/provider-sessions.ts.
+ */
+export const BROKER_SIGNIN_PROVIDERS = [
+  "github",
+  "microsoft",
+  "apple",
+] as const;
+export type BrokerSignInProvider = (typeof BROKER_SIGNIN_PROVIDERS)[number];
+const BROKER_SIGNIN_PROVIDER_SET: ReadonlySet<string> = new Set(
+  BROKER_SIGNIN_PROVIDERS,
+);
+
+/**
+ * BROKER_AUTH_PROVIDERS: a comma list of brokered link-only sign-in providers
+ * whose credentials are configured on oa-<p>-auth-broker for this env. Strict,
+ * fail-closed, no trimming or case folding: unset, empty, or malformed entries
+ * are dropped so tenant sign-in pages never show buttons for unconfigured
+ * providers.
+ */
+export function parseBrokerAuthProviders(
+  raw: string | undefined,
+): BrokerSignInProvider[] {
+  const seen = new Set<BrokerSignInProvider>();
+  for (const entry of (raw ?? "").split(",")) {
+    if (BROKER_SIGNIN_PROVIDER_SET.has(entry)) {
+      seen.add(entry as BrokerSignInProvider);
+    }
+  }
+  return [...seen];
+}
+
+/**
+ * Merges the env's broker-configured link-only providers into a tenant's
+ * rendered AUTH_PROVIDERS, failing closed per-provider:
+ * - any link-only provider (github, microsoft, apple) NOT in `enabled` is
+ *   stripped, so unconfigured broker providers never surface on tenant sign-in
+ *   pages or emit auth_config_problems warnings;
+ * - when `enabled` is non-empty and the install already has a primary provider
+ *   (google or email), each enabled provider is appended in order without
+ *   duplicates.
+ */
+export function applyBrokerAuthProviders(
+  authProviders: string | undefined,
+  enabled: readonly BrokerSignInProvider[],
+): string | undefined {
+  if (authProviders === undefined) return undefined;
+  const enabledSet: ReadonlySet<string> = new Set(enabled);
+  const tokens = authProviders
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (BROKER_SIGNIN_PROVIDER_SET.has(token) && !enabledSet.has(token)) {
+      continue;
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      kept.push(token);
+    }
+  }
+  const hasPrimary = seen.has("google") || seen.has("email");
+  if (hasPrimary) {
+    for (const provider of enabled) {
+      if (!seen.has(provider)) {
+        seen.add(provider);
+        kept.push(provider);
+      }
+    }
+  }
+  return kept.join(",");
 }
 
 const ASSET_CONFIG_KEYS = [

@@ -463,4 +463,36 @@ describe("contract policy parity with hosted runtime", () => {
       expect(isReservedHostedBindingName(bindingName), bindingName).toBe(false);
     }
   });
+
+  it("reserves auth-broker sign-in provider credential names so tenant Workers cannot bind them without review (open-artifacts#3087)", () => {
+    const pinned = pinnedContract().data;
+    const brokerSignInSecrets = [
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
+      "MICROSOFT_CLIENT_ID",
+      "MICROSOFT_CLIENT_SECRET",
+      "APPLE_CLIENT_ID",
+      "APPLE_TEAM_ID",
+      "APPLE_KEY_ID",
+      "APPLE_PRIVATE_KEY",
+    ] as const;
+
+    for (const name of brokerSignInSecrets) {
+      expect(RESERVED_HOSTED_BINDING_NAMES.has(name), name).toBe(true);
+      expect(isReservedHostedBindingName(name), name).toBe(true);
+      const next = parseHostedContract(
+        JSON.stringify({
+          ...pinned,
+          bindings: {
+            ...pinned.bindings,
+            [name]: { type: "plain_text" },
+          },
+        }),
+      );
+      expect(
+        compareContracts(pinned, next).filter((c) => c.review),
+        name,
+      ).toEqual([{ table: "bindings", key: name, kind: "add", review: true }]);
+    }
+  });
 });

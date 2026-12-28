@@ -505,6 +505,16 @@ export const RESERVED_HOSTED_BINDING_NAMES: ReadonlySet<string> = new Set([
   "REDLINE_SIGNUP",
   "REDLINE_GENERATION",
   "REDLINE_VERSION",
+  // Hosted auth-broker sign-in provider credentials (open-artifacts#3087):
+  // live only on oa-<p>-auth-broker as Worker secrets, never on tenant Workers.
+  "GITHUB_CLIENT_ID",
+  "GITHUB_CLIENT_SECRET",
+  "MICROSOFT_CLIENT_ID",
+  "MICROSOFT_CLIENT_SECRET",
+  "APPLE_CLIENT_ID",
+  "APPLE_TEAM_ID",
+  "APPLE_KEY_ID",
+  "APPLE_PRIVATE_KEY",
 ]);
 
 export function isReservedHostedBindingName(name: string): boolean {

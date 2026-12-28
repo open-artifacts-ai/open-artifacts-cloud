@@ -1,4 +1,5 @@
 import {
+  applyBrokerAuthProviders,
   BROKER_GOOGLE_CLIENT_ID,
   brokerOrigin,
   canonicalJson,
@@ -20,6 +21,7 @@ import {
   newBrokerKey,
   newSecret,
   PURGED_EMAIL,
+  parseBrokerAuthProviders,
   parseBusSlugs,
   parseHostsValue,
   platformNames,
@@ -27,6 +29,7 @@ import {
   registryDomains,
   registryEntry,
   registryKey,
+  resolveBrokerSignInProviders,
   snapshotHasActiveByokCredentials,
   TURNSTILE_TEST_KEYS,
   validateHostedVars,
@@ -144,6 +147,18 @@ export async function render(
     ...Object.keys(HOSTED_DEFAULT_VARS[target]),
   ]) {
     if (settings[k] !== undefined) vars[k] = settings[k];
+  }
+  if (vars.AUTH_PROVIDERS !== undefined) {
+    const brokerSignIn = resolveBrokerSignInProviders(
+      target,
+      parseBrokerAuthProviders(env.BROKER_AUTH_PROVIDERS),
+    );
+    const mergedProviders = applyBrokerAuthProviders(
+      vars.AUTH_PROVIDERS,
+      brokerSignIn.enabled,
+    );
+    if (mergedProviders !== undefined) vars.AUTH_PROVIDERS = mergedProviders;
+    Object.assign(vars, brokerSignIn.clientIds);
   }
   if (settings.EMAIL_CODE_DOMAIN === "on") vars.EMAIL_CODE_DOMAIN = "on";
   if (registryDomains(vars.AUTH_DOMAINS).length) {

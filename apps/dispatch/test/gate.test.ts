@@ -120,10 +120,10 @@ describe("BrokerGate: allowed calls", () => {
   });
 
   it("the allowlist is exactly the server's POST routes", () => {
-    // Public #5852 adds both signed status calls together. During the pin
-    // transition require one of the two complete lists, including order.
-    const withStatus = [
-      "/google/redeem",
+    // Pin-transition compatibility: accept the current v0.688.0 base list,
+    // with open-artifacts#3087 (GitHub/Microsoft/Apple sign-in redeems), with
+    // open-artifacts#6066 (Google Workspace MCP connectors), or with both.
+    const connectorsBase = [
       "/connectors/github/redeem",
       "/connectors/github/refresh",
       "/connectors/github/status",
@@ -131,13 +131,73 @@ describe("BrokerGate: allowed calls", () => {
       "/connectors/slack/refresh",
       "/connectors/slack/status",
     ];
-    const beforeStatus = withStatus.filter((path) => !path.endsWith("/status"));
-    expect([beforeStatus, withStatus]).toContainEqual(GATE_ROUTES.auth);
+    const signIn3087 = [
+      "/github/redeem",
+      "/microsoft/redeem",
+      "/apple/redeem",
+    ];
+    const googleWorkspace = [
+      "/connectors/google-drive/redeem",
+      "/connectors/google-drive/refresh",
+      "/connectors/google-drive/status",
+      "/connectors/gmail/redeem",
+      "/connectors/gmail/refresh",
+      "/connectors/gmail/status",
+      "/connectors/google-calendar/redeem",
+      "/connectors/google-calendar/refresh",
+      "/connectors/google-calendar/status",
+    ];
+    const base = ["/google/redeem", ...connectorsBase];
+    const withSignIn = ["/google/redeem", ...signIn3087, ...connectorsBase];
+    const withGoogleWorkspace = [...base, ...googleWorkspace];
+    const withBoth = [...withSignIn, ...googleWorkspace];
+    expect(new Set(GATE_ROUTES.auth).size).toBe(GATE_ROUTES.auth.length);
+    expect([base, withSignIn, withGoogleWorkspace, withBoth]).toContainEqual(
+      GATE_ROUTES.auth,
+    );
     expect(GATE_ROUTES.directory).toEqual([
       "/google/directory/token",
       "/google/directory/revoke",
     ]);
     expect(Object.keys(GATE_ROUTES).sort()).toEqual(["auth", "directory"]);
+  });
+
+  it("handles /github/redeem, /microsoft/redeem, and /apple/redeem consistently with GATE_ROUTES.auth (open-artifacts#3087)", async () => {
+    for (const path of [
+      "/github/redeem",
+      "/microsoft/redeem",
+      "/apple/redeem",
+    ]) {
+      const w = world();
+      const body = JSON.stringify({ install: A, code: "c", ts: 1 });
+      const r = await passGate(
+        post(`https://anything.example${path}`, body, {
+          "x-oa-kid": "k1",
+          "x-oa-sig": "s1",
+          host: "evil.example",
+          cookie: "a=b",
+          "x-oa-gate-install": B,
+        }),
+        auth,
+        w.env,
+      );
+      if (GATE_ROUTES.auth.includes(path)) {
+        expect(r.status, path).toBe(200);
+        expect(w.dir, path).toEqual([]);
+        expect(w.auth, path).toHaveLength(1);
+        expect(w.auth[0]?.url, path).toBe(`${AUTH}${path}`);
+        expect(w.auth[0]?.body, path).toBe(body);
+        expect(Object.fromEntries(w.auth[0]?.headers ?? []), path).toEqual({
+          "content-type": "application/json",
+          "x-oa-kid": "k1",
+          "x-oa-sig": "s1",
+          "x-oa-gate-install": A,
+        });
+      } else {
+        expect(await err(r), path).toEqual({ status: 404, error: "not_found" });
+        expect([...w.auth, ...w.dir], path).toEqual([]);
+      }
+    }
   });
 
   it("forwards every allowlisted auth route to the auth broker only, with install stamped", async () => {
@@ -165,6 +225,21 @@ describe("BrokerGate: refusals (nothing reaches a broker)", () => {
       [post(`${DIR}/google/redeem`, { install: A }), dir],
       [post(`${AUTH}/google/redeem/`, { install: A }), auth],
       [post(`${AUTH}/google/authorize`, { install: A }), auth],
+      [post(`${AUTH}/github/authorize`, { install: A }), auth],
+      [post(`${AUTH}/github/callback`, { install: A }), auth],
+      [post(`${AUTH}/microsoft/authorize`, { install: A }), auth],
+      [post(`${AUTH}/microsoft/callback`, { install: A }), auth],
+      [post(`${AUTH}/apple/authorize`, { install: A }), auth],
+      [post(`${AUTH}/apple/callback`, { install: A }), auth],
+      [post(`${DIR}/github/redeem`, { install: A }), dir],
+      [post(`${DIR}/microsoft/redeem`, { install: A }), dir],
+      [post(`${DIR}/apple/redeem`, { install: A }), dir],
+      [post(`${AUTH}/github/redeem?x=1`, { install: A }), auth],
+      [new Request(`${AUTH}/github/redeem`), auth],
+      [post(`${AUTH}/microsoft/redeem?x=1`, { install: A }), auth],
+      [new Request(`${AUTH}/microsoft/redeem`), auth],
+      [post(`${AUTH}/apple/redeem?x=1`, { install: A }), auth],
+      [new Request(`${AUTH}/apple/redeem`), auth],
       [post(`${AUTH}/connectors/github/authorize`, { install: A }), auth],
       [post(`${AUTH}/connectors/github/callback`, { install: A }), auth],
       [post(`${AUTH}/connectors/slack/authorize`, { install: A }), auth],
