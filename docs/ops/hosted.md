@@ -193,7 +193,16 @@ Public values only. The client secrets live in the user's password manager until
 
 The auth broker also brokers the GitHub, Slack, and Google Workspace (Google Drive, Gmail, Google Calendar) MCP connector presets. GitHub and Slack each need an OAuth app of their own per env; the three Google Workspace presets share one Google OAuth Web client per env (kept separate from the sign-in `GOOGLE_CLIENT_ID` and directory `GOOGLE_DIRECTORY_CLIENT_ID` clients). The broker reads their credentials from six **optional** secrets of the env's deploy Environment (`hosted-staging-deploy`, `hosted-prod-deploy`): `GITHUB_MCP_CLIENT_ID`, `GITHUB_MCP_CLIENT_SECRET`, `SLACK_MCP_CLIENT_ID`, `SLACK_MCP_CLIENT_SECRET`, `GOOGLE_MCP_CLIENT_ID`, and `GOOGLE_MCP_CLIENT_SECRET`. The public `apps/auth-broker/wrangler.jsonc` declares no var for them, so the ids are Worker secrets too (a plain var would not survive a deploy).
 
-For Google Workspace MCP, in the env's Google Cloud project enable the official Google Workspace MCP services (`drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`) alongside the Drive, Gmail, and Calendar APIs, configure the OAuth consent screen with the Drive/Gmail/Calendar read and write scopes, and register all three Google Workspace callback URLs on the single Google MCP OAuth client. Create each app with exactly these callback URLs:
+For Google Workspace MCP, in the env's Google Cloud project:
+
+1. Enable the official Google Workspace MCP services (`drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`) alongside the Drive, Gmail, and Calendar APIs.
+2. Configure the OAuth consent screen with the least-privilege Drive, Gmail, and Calendar scopes requested by the three presets:
+   - Google Drive: `https://www.googleapis.com/auth/drive.readonly`, `https://www.googleapis.com/auth/drive.file`
+   - Gmail: `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.compose`
+   - Google Calendar: `https://www.googleapis.com/auth/calendar.calendarlist.readonly`, `https://www.googleapis.com/auth/calendar.events`
+3. Under **Google Auth Platform → Clients**, create a new Web application OAuth client for this env, select **"Use this client for an AI-powered agent"** (Google's Workspace MCP servers reject unmarked clients, and older unmarked clients must be replaced rather than reused), and register all three Google Workspace callback URLs on that single client.
+
+Create each app with exactly these callback URLs:
 
 | Env | Preset | Callback URL |
 |---|---|---|
@@ -211,7 +220,7 @@ For Google Workspace MCP, in the env's Google Cloud project enable the official 
 How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`, run by both `deploy-hosted-platform.yml` and the `release.yml` deploy steps through `scripts/ops/deploy-env.sh`, which get the same six secrets):
 
 - **A preset's id and secret come together or not at all.** Only one of a pair set is refused, loudly, before anything is deployed or put (`deploy-env.sh` refuses it first, before any target runs; the target refuses it again). Neither set is a clean deploy: the preset stays `not_configured`.
-- **A given pair is put on every run** (rotation is a re-run with the new values), after the Worker exists, on stdin only: never in argv, a file or the log. An unset preset is left alone.
+- **A given pair is put on every run** (rotation is a re-run with the new values), after the Worker exists, and secret values are never placed in argv or printed to logs. Direct deploy mode pipes each value to `wrangler secret put` on stdin only; release candidate upload mode (`DEPLOY_MODE=upload`, used by `deploy-env.sh`) stages the candidate version's secrets in an ephemeral `umask 077` (`0600`) `--secrets-file` JSON file fed via stdin to `jq` and removed unconditionally on exit (success or failure). An unset preset is left alone.
 - **The secret-name read-back is exact.** It accepts only `BROKER_STATE_KEY` and `GOOGLE_CLIENT_SECRET`, plus the pair of each preset whose secrets this run was given, and refuses any other name, extra or missing. To un-configure a preset, delete its two secrets from the Worker (`wrangler secret delete <name> --env <env>`) and from the Environment; a run without a pair that finds its secrets on the Worker fails the read-back.
 
 ## Directory broker: one-time deploy per env (gated)
@@ -560,7 +569,7 @@ Each env has its own GitHub Environment, `hosted-staging-deploy` or `hosted-prod
 | `GITHUB_MCP_CLIENT_SECRET` | Optional, with `GITHUB_MCP_CLIENT_ID`: that GitHub OAuth App's client secret. |
 | `SLACK_MCP_CLIENT_ID` | Optional, with `SLACK_MCP_CLIENT_SECRET`: the client id of the env's Slack app for the Slack MCP connector preset (callback below). Put on `oa-<p>-auth-broker` as a Worker secret. |
 | `SLACK_MCP_CLIENT_SECRET` | Optional, with `SLACK_MCP_CLIENT_ID`: that Slack app's client secret. |
-| `GOOGLE_MCP_CLIENT_ID` | Optional, with `GOOGLE_MCP_CLIENT_SECRET`: the client id of the env's shared Google OAuth Web client for the Google Workspace MCP connector presets (Google Drive, Gmail, Google Calendar; enable `drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com` and register the three callbacks above). Put on `oa-<p>-auth-broker` as a Worker secret. |
+| `GOOGLE_MCP_CLIENT_ID` | Optional, with `GOOGLE_MCP_CLIENT_SECRET`: the client id of the env's shared Google OAuth Web client for the Google Workspace MCP connector presets (Google Drive, Gmail, Google Calendar; enable `drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`, select **"Use this client for an AI-powered agent"** under Google Auth Platform → Clients, and register the three callbacks above). Put on `oa-<p>-auth-broker` as a Worker secret. |
 | `GOOGLE_MCP_CLIENT_SECRET` | Optional, with `GOOGLE_MCP_CLIENT_ID`: that Google Workspace MCP OAuth client's secret. |
 | `ADMIN_IDENTITIES` | The admin allowlist, `email:sub` pairs joined by commas on one line (#1007). The provisioning deploy refuses without it, puts it on `oa-<p>-provisioning` on every run (stdin only, never printed) and checks the secret by name. Never committed. |
 
