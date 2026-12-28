@@ -120,9 +120,10 @@ describe("BrokerGate: allowed calls", () => {
   });
 
   it("the allowlist is exactly the server's POST routes", () => {
-    // Public #5852 adds both signed status calls together. During the pin
-    // transition require one of the two complete lists, including order.
-    const withStatus = [
+    // Public #6069 (open-artifacts#6066) adds Google Drive, Gmail, and Google
+    // Calendar signed connector calls together. During the pin transition
+    // require one of the two complete lists, including order.
+    const beforeGoogleWorkspace = [
       "/google/redeem",
       "/connectors/github/redeem",
       "/connectors/github/refresh",
@@ -131,8 +132,21 @@ describe("BrokerGate: allowed calls", () => {
       "/connectors/slack/refresh",
       "/connectors/slack/status",
     ];
-    const beforeStatus = withStatus.filter((path) => !path.endsWith("/status"));
-    expect([beforeStatus, withStatus]).toContainEqual(GATE_ROUTES.auth);
+    const withGoogleWorkspace = [
+      ...beforeGoogleWorkspace,
+      "/connectors/google-drive/redeem",
+      "/connectors/google-drive/refresh",
+      "/connectors/google-drive/status",
+      "/connectors/gmail/redeem",
+      "/connectors/gmail/refresh",
+      "/connectors/gmail/status",
+      "/connectors/google-calendar/redeem",
+      "/connectors/google-calendar/refresh",
+      "/connectors/google-calendar/status",
+    ];
+    expect([beforeGoogleWorkspace, withGoogleWorkspace]).toContainEqual(
+      GATE_ROUTES.auth,
+    );
     expect(GATE_ROUTES.directory).toEqual([
       "/google/directory/token",
       "/google/directory/revoke",
@@ -169,13 +183,34 @@ describe("BrokerGate: refusals (nothing reaches a broker)", () => {
       [post(`${AUTH}/connectors/github/callback`, { install: A }), auth],
       [post(`${AUTH}/connectors/slack/authorize`, { install: A }), auth],
       [post(`${AUTH}/connectors/slack/callback`, { install: A }), auth],
+      [post(`${AUTH}/connectors/google-drive/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/google-drive/callback`, { install: A }), auth],
+      [post(`${AUTH}/connectors/gmail/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/gmail/callback`, { install: A }), auth],
+      [
+        post(`${AUTH}/connectors/google-calendar/authorize`, { install: A }),
+        auth,
+      ],
+      [
+        post(`${AUTH}/connectors/google-calendar/callback`, { install: A }),
+        auth,
+      ],
       [post(`${DIR}/connectors/github/redeem`, { install: A }), dir],
       [post(`${DIR}/connectors/slack/refresh`, { install: A }), dir],
       [post(`${DIR}/connectors/github/status`, { install: A }), dir],
       [post(`${DIR}/connectors/slack/status`, { install: A }), dir],
+      [post(`${DIR}/connectors/google-drive/redeem`, { install: A }), dir],
+      [post(`${DIR}/connectors/gmail/refresh`, { install: A }), dir],
+      [post(`${DIR}/connectors/google-calendar/status`, { install: A }), dir],
       [post(`${AUTH}/connectors/unknown/status`, { install: A }), auth],
       [post(`${AUTH}/connectors/github/status?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/connectors/slack/status`), auth],
+      [
+        post(`${AUTH}/connectors/google-drive/status?x=1`, { install: A }),
+        auth,
+      ],
+      [new Request(`${AUTH}/connectors/gmail/status`), auth],
+      [new Request(`${AUTH}/connectors/google-calendar/redeem`), auth],
       [post(`${AUTH}/google/redeem?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/google/redeem`), auth],
       [
