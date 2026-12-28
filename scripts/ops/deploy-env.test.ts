@@ -707,7 +707,8 @@ describe("deploy-env.sh", () => {
     expect(p.before).toEqual(s.before);
     expect(p.wave).toEqual(s.wave);
     expect(p.after).toEqual(s.after);
-    // And it is the whole release, in order: the read-only checks, then the
+    // And it is the whole release, in order: the read-only checks (including
+    // the 8 optional auth-broker sign-in secret presence lookups), then the
     // Durable Object class check, before anything is prepared.
     expect(s.before.map((l) => l.split(" ")[0])).toEqual([
       "pnpm",
@@ -715,10 +716,16 @@ describe("deploy-env.sh", () => {
       "deploy-token-identity",
       "hosted-resource-ids",
       "provapi-token-verify",
+      ...Array(8).fill("curl"),
       "shared",
       "do-class-check",
       "shared",
     ]);
+    expect(
+      s.before
+        .slice(5, 13)
+        .every((l) => l.includes("/workers/scripts/oa-X-auth-broker/secrets/")),
+    ).toBe(true);
     // Then the rollback targets, read once per Worker (prepare, read-only),
     // before the first promote.
     expect(
