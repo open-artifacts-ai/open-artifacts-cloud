@@ -185,11 +185,12 @@ kind="\${url##*/}"
 case "$kind" in
   settings)
     echo "$w" >> "$STATE/settings-reads"
-    if [ -f "$STATE/empty-settings-reads" ] && [ "$(cat "$STATE/empty-settings-reads")" -gt 0 ] && [ -f "$STATE/$w.exists" ]; then
-      echo $(( $(cat "$STATE/empty-settings-reads") - 1 )) > "$STATE/empty-settings-reads"; echo '{"success":true,"result":{"bindings":[]}}'
-    elif [ -f "$STATE/$w.exists" ] && [ -f "$STATE/$w.settings.json" ]; then cat "$STATE/$w.settings.json"
-    elif [ -f "$STATE/$w.exists" ]; then echo '{"success":true,"result":{"bindings":[]}}'
-    else echo '{"success":false,"errors":[{"code":10007,"message":"not found"}]}'; fi ;;
+    if [ -f "$STATE/fail-settings" ]; then echo '{"success":false,"errors":[{"code":10000,"message":"auth error"}]}'; [ -z "$wcode" ] || printf '\\n403'
+    elif [ -f "$STATE/empty-settings-reads" ] && [ "$(cat "$STATE/empty-settings-reads")" -gt 0 ] && [ -f "$STATE/$w.exists" ]; then
+      echo $(( $(cat "$STATE/empty-settings-reads") - 1 )) > "$STATE/empty-settings-reads"; echo '{"success":true,"result":{"bindings":[]}}'; [ -z "$wcode" ] || printf '\\n200'
+    elif [ -f "$STATE/$w.exists" ] && [ -f "$STATE/$w.settings.json" ]; then cat "$STATE/$w.settings.json"; [ -z "$wcode" ] || printf '\\n200'
+    elif [ -f "$STATE/$w.exists" ]; then echo '{"success":true,"result":{"bindings":[]}}'; [ -z "$wcode" ] || printf '\\n200'
+    else echo '{"success":false,"errors":[{"code":10007,"message":"not found"}]}'; [ -z "$wcode" ] || printf '\\n404'; fi ;;
   secrets)
     echo "$w" >> "$STATE/secret-reads"
     if [ -f "$STATE/fail-secrets" ]; then echo '{"success":false,"errors":[{"code":1}]}'

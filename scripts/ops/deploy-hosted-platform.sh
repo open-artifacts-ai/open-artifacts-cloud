@@ -200,7 +200,29 @@ must() {
   fi
   printf '%s' "$body"
 }
-worker_exists() { [ "$(cf_get "/workers/scripts/$1/settings" | jq -r '.success' 2> /dev/null)" = true ]; }
+# worker_exists <name>: returns 0 when Cloudflare confirms the Worker exists
+# (HTTP 200 and .success == true), returns 1 ONLY on confirmed absence (HTTP
+# 404 with Cloudflare error code 10007, script not found), and exits 1 on any
+# transport, parse, auth, or other API error so callers fail closed instead of
+# mistaking an outage or auth failure for a brand-new Worker.
+worker_exists() {
+  local out code body
+  out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS -K - -w '\n%{http_code}' "$ACCT/workers/scripts/$1/settings")" || {
+    echo "read $1 settings failed: network error" >&2
+    exit 1
+  }
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  if [ "$code" = 200 ] && [ "$(jq -r '.success' <<< "$body" 2> /dev/null)" = true ]; then
+    return 0
+  fi
+  if [ "$code" = 404 ] && jq -e '(.success == false) and ((.errors // []) | any(.code == 10007))' <<< "$body" > /dev/null 2>&1; then
+    return 1
+  fi
+  echo "read $1 settings failed (HTTP $code): $(jq -ce '.errors // empty' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
+  exit 1
+}
 need_workers() {
   for w in "$@"; do worker_exists "$w" || { echo "$w does not exist: deploy it first" >&2; exit 1; }; done
 }
@@ -1476,7 +1498,8 @@ case "$target" in
     # deploy, upload, or secret put.
     SIGNIN_KNOWN="GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY"
     MS_EFFECTIVE_ID="${MICROSOFT_CLIENT_ID:-}"
-    if [ -z "$MS_EFFECTIVE_ID" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
+    if [ -z "$MS_EFFECTIVE_ID" ] && ! grep -qx MICROSOFT_CLIENT_ID <<< "$have" &&
+      [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
       { [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] || grep -qx MICROSOFT_CLIENT_SECRET <<< "$have"; }; then
       MS_EFFECTIVE_ID="$BROKER_MICROSOFT_CLIENT_ID"
     fi

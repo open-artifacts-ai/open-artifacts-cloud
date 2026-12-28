@@ -1090,6 +1090,42 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       }
     });
 
+    it("fails closed on non-404 Worker settings lookup errors instead of treating the broker as absent and bootstrapping", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: {
+          "oa-p-auth-broker": [...BASE, "APPLE_KEY_ID"],
+        },
+        files: { "fail-settings": "" },
+      }).run("auth-broker", { ...NONE });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("read oa-p-auth-broker settings failed");
+      expect(r.err).toContain("HTTP 403");
+      expect(puts(r.log)).toEqual([]);
+      expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
+    });
+
+    it("leaves a complete live-only Microsoft group untouched with zero Microsoft secret writes even when BROKER_MICROSOFT_CLIENT_ID is set", () => {
+      const r = setup({
+        exists: ["oa-p-auth-broker"],
+        secrets: {
+          "oa-p-auth-broker": [
+            ...BASE,
+            "MICROSOFT_CLIENT_ID",
+            "MICROSOFT_CLIENT_SECRET",
+          ],
+        },
+      }).run("auth-broker", {
+        ...NONE,
+        GOOGLE_CLIENT_SECRET: "",
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      expect(puts(r.log)).toEqual([]);
+      clean(r);
+    });
+
     it("preserves an existing live MICROSOFT_CLIENT_SECRET untouched and auto-wires BROKER_MICROSOFT_CLIENT_ID", () => {
       const s = setup({
         exists: ["oa-p-auth-broker"],

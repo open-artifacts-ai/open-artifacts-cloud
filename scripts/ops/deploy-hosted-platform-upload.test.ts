@@ -358,6 +358,30 @@ exec bash "${realWrapper}" "$@"
       }
     });
 
+    it("leaves a complete live-only Microsoft group untouched in upload mode with zero Microsoft keys in --secrets-file even when BROKER_MICROSOFT_CLIENT_ID is set (open-artifacts#3087)", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": [
+            "BROKER_STATE_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "MICROSOFT_CLIENT_ID",
+            "MICROSOFT_CLIENT_SECRET",
+          ],
+        },
+      }).upload("auth-broker", {
+        GOOGLE_CLIENT_SECRET: "",
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      });
+      expect(r.code, r.err).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0]).toContain("secrets= ");
+      expect(r.uploads[0]).not.toContain("MICROSOFT_CLIENT_ID");
+      expect(r.uploads[0]).not.toContain("MICROSOFT_CLIENT_SECRET");
+      expect(r.writes).toEqual([]);
+      clean(r);
+    });
+
     it("preserves a directly-stored live MICROSOFT_CLIENT_SECRET in upload mode without putting it in --secrets-file and auto-wires BROKER_MICROSOFT_CLIENT_ID (open-artifacts#3087)", () => {
       const r = setup({
         exists,

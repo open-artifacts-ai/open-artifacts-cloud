@@ -412,7 +412,8 @@ check_broker_secrets() {
           ;;
       esac
     done
-    if [ -z "$ms_id" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
+    if [ -z "$ms_id" ] && ! grep -qx MICROSOFT_CLIENT_ID <<< "$live_signin" &&
+      [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
       { [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] || grep -qx MICROSOFT_CLIENT_SECRET <<< "$live_signin"; }; then
       ms_id="$BROKER_MICROSOFT_CLIENT_ID"
     fi
