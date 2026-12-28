@@ -200,7 +200,7 @@ For Google Workspace MCP, in the env's Google Cloud project:
    - Google Drive: `https://www.googleapis.com/auth/drive.readonly`, `https://www.googleapis.com/auth/drive.file`
    - Gmail: `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.compose`
    - Google Calendar: `https://www.googleapis.com/auth/calendar.calendarlist.readonly`, `https://www.googleapis.com/auth/calendar.events`
-3. Under **Google Auth Platform → Clients**, create a new Web application OAuth client for this env, select **"Use this client for an AI-powered agent"** (Google's Workspace MCP servers reject unmarked clients, and older unmarked clients must be replaced rather than reused), and register all three Google Workspace callback URLs on that single client.
+3. Under **Google Auth Platform → Clients**, use a dedicated Web application OAuth client for this env, enable **"Use this client for an AI-powered agent"** on it if supported (Google's Workspace MCP servers reject unmarked clients; create a new client only if the setting is unavailable or the existing client also serves non-agent features), and register all three Google Workspace callback URLs on that single client.
 
 Create each app with exactly these callback URLs:
 
