@@ -214,13 +214,13 @@ worker_exists() {
   }
   code="${out##*$'\n'}"
   body="${out%$'\n'*}"
-  if [ "$code" = 200 ] && [ "$(jq -r '.success' <<< "$body" 2> /dev/null)" = true ]; then
+  if [ "$code" = 200 ] && jq -se 'length == 1 and (.[0] | type == "object" and .success == true)' <<< "$body" > /dev/null 2>&1; then
     return 0
   fi
-  if [ "$code" = 404 ] && jq -e '(.success == false) and ((.errors // []) | any(.code == 10007))' <<< "$body" > /dev/null 2>&1; then
+  if [ "$code" = 404 ] && jq -se 'length == 1 and (.[0] | type == "object" and .success == false and ((.errors // []) | type == "array" and any(type == "object" and .code == 10007)))' <<< "$body" > /dev/null 2>&1; then
     return 1
   fi
-  echo "read $1 settings failed (HTTP $code): $(jq -ce '.errors // empty' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
+  echo "read $1 settings failed (HTTP $code): $(jq -sce 'if length == 1 and (.[0] | type == "object") and (.[0].errors != null) then .[0].errors else error end' <<< "$body" 2> /dev/null || echo 'unparsable response')" >&2
   exit 1
 }
 need_workers() {

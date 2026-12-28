@@ -185,7 +185,8 @@ kind="\${url##*/}"
 case "$kind" in
   settings)
     echo "$w" >> "$STATE/settings-reads"
-    if [ -f "$STATE/fail-settings" ]; then echo '{"success":false,"errors":[{"code":10000,"message":"auth error"}]}'; [ -z "$wcode" ] || printf '\\n403'
+    if [ -f "$STATE/settings-raw" ]; then cat "$STATE/settings-raw"; [ -z "$wcode" ] || printf '\\n%s' "$(cat "$STATE/settings-code")"
+    elif [ -f "$STATE/fail-settings" ]; then echo '{"success":false,"errors":[{"code":10000,"message":"auth error"}]}'; [ -z "$wcode" ] || printf '\\n403'
     elif [ -f "$STATE/empty-settings-reads" ] && [ "$(cat "$STATE/empty-settings-reads")" -gt 0 ] && [ -f "$STATE/$w.exists" ]; then
       echo $(( $(cat "$STATE/empty-settings-reads") - 1 )) > "$STATE/empty-settings-reads"; echo '{"success":true,"result":{"bindings":[]}}'; [ -z "$wcode" ] || printf '\\n200'
     elif [ -f "$STATE/$w.exists" ] && [ -f "$STATE/$w.settings.json" ]; then cat "$STATE/$w.settings.json"; [ -z "$wcode" ] || printf '\\n200'

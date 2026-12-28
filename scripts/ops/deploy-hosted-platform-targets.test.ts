@@ -1105,6 +1105,30 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.log.some((l) => l.startsWith("wrapper"))).toBe(false);
     });
 
+    it("fails closed on empty HTTP 404 settings body and malformed or string-true HTTP 200 settings responses", () => {
+      for (const [label, code, body] of [
+        ["empty 404", "404", ""],
+        ["200 string true", "200", '{"success":"true"}'],
+        ["200 trailing garbage", "200", '{"success":true} trailing'],
+      ] as const) {
+        const r = setup({
+          exists: ["oa-p-auth-broker"],
+          secrets: {
+            "oa-p-auth-broker": [...BASE, "APPLE_KEY_ID"],
+          },
+          files: { "settings-raw": body, "settings-code": code },
+        }).run("auth-broker", { ...NONE });
+        expect(r.code, label).toBe(1);
+        expect(r.err, label).toContain("read oa-p-auth-broker settings failed");
+        expect(r.err, label).toContain(`HTTP ${code}`);
+        expect(puts(r.log), label).toEqual([]);
+        expect(
+          r.log.some((l) => l.startsWith("wrapper")),
+          label,
+        ).toBe(false);
+      }
+    });
+
     it("leaves a complete live-only Microsoft group untouched with zero Microsoft secret writes even when BROKER_MICROSOFT_CLIENT_ID is set", () => {
       const r = setup({
         exists: ["oa-p-auth-broker"],
