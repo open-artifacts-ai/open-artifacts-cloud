@@ -547,15 +547,15 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
   });
 
   it("every deploy-env.sh step passes the optional sign-in provider Environment secrets, as deploy-hosted-platform.yml does (open-artifacts#3087)", () => {
-    const NAMES = [
-      "GITHUB_CLIENT_ID",
-      "GITHUB_CLIENT_SECRET",
-      "MICROSOFT_CLIENT_ID",
-      "MICROSOFT_CLIENT_SECRET",
-      "APPLE_CLIENT_ID",
-      "APPLE_TEAM_ID",
-      "APPLE_KEY_ID",
-      "APPLE_PRIVATE_KEY",
+    const PAIRS: [string, string][] = [
+      ["GITHUB_CLIENT_ID", "SIGNIN_GITHUB_CLIENT_ID"],
+      ["GITHUB_CLIENT_SECRET", "SIGNIN_GITHUB_CLIENT_SECRET"],
+      ["MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_ID"],
+      ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_CLIENT_SECRET"],
+      ["APPLE_CLIENT_ID", "APPLE_CLIENT_ID"],
+      ["APPLE_TEAM_ID", "APPLE_TEAM_ID"],
+      ["APPLE_KEY_ID", "APPLE_KEY_ID"],
+      ["APPLE_PRIVATE_KEY", "APPLE_PRIVATE_KEY"],
     ];
     const manual = parse(
       readFileSync(join(DIR, "deploy-hosted-platform.yml"), "utf8"),
@@ -570,9 +570,11 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       /scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""),
     ).env;
     for (const [n, s] of deploys)
-      for (const k of NAMES) {
-        expect(s.env[k], `${n} ${k}`).toBe(`\${{ secrets.${k} }}`);
-        expect(s.env[k], `${n} ${k}`).toBe(manualEnv[k]);
+      for (const [envName, secretName] of PAIRS) {
+        expect(s.env[envName], `${n} ${envName}`).toBe(
+          `\${{ secrets.${secretName} }}`,
+        );
+        expect(s.env[envName], `${n} ${envName}`).toBe(manualEnv[envName]);
       }
   });
 

@@ -230,19 +230,28 @@ export const BROKER_APPLE_CLIENT_ID: Readonly<Record<Env, string | null>> =
     prod: null,
   });
 
+export type BrokerSignInClientIdPins = Readonly<{
+  microsoft: Readonly<Record<Env, string | null>>;
+  github: Readonly<Record<Env, string | null>>;
+  apple: Readonly<Record<Env, string | null>>;
+}>;
+
+const DEFAULT_BROKER_SIGNIN_PINS: BrokerSignInClientIdPins = Object.freeze({
+  microsoft: BROKER_MICROSOFT_CLIENT_ID,
+  github: BROKER_GITHUB_CLIENT_ID,
+  apple: BROKER_APPLE_CLIENT_ID,
+});
+
 /**
  * Resolves the effective brokered link-only providers and their public tenant
  * client IDs for `env` (open-artifacts#3087). Fails closed per-provider:
- * - Microsoft and Apple require a pinned public client ID (for tenant OIDC
- *   `aud` verification in apps/server/src/auth/config.ts); if null, the
- *   provider stays disabled even if listed in `requested`.
- * - GitHub is OAuth2 (broker fetches profile/email); if a public client ID is
- *   pinned it is passed too, otherwise AUTH_PROVIDERS alone activates it when
- *   requested.
+ * every provider (Microsoft, GitHub, Apple) requires a non-null pinned public
+ * client ID in `pins` before it is enabled on rendered tenants.
  */
 export function resolveBrokerSignInProviders(
   env: Env,
   requested: readonly BrokerSignInProvider[],
+  pins: BrokerSignInClientIdPins = DEFAULT_BROKER_SIGNIN_PINS,
 ): {
   enabled: BrokerSignInProvider[];
   clientIds: Partial<
@@ -261,19 +270,20 @@ export function resolveBrokerSignInProviders(
   > = {};
   for (const provider of requested) {
     if (provider === "microsoft") {
-      const id = BROKER_MICROSOFT_CLIENT_ID[env];
+      const id = pins.microsoft[env];
       if (!id) continue;
       enabled.push(provider);
       clientIds.MICROSOFT_CLIENT_ID = id;
     } else if (provider === "apple") {
-      const id = BROKER_APPLE_CLIENT_ID[env];
+      const id = pins.apple[env];
       if (!id) continue;
       enabled.push(provider);
       clientIds.APPLE_CLIENT_ID = id;
     } else if (provider === "github") {
+      const id = pins.github[env];
+      if (!id) continue;
       enabled.push(provider);
-      const id = BROKER_GITHUB_CLIENT_ID[env];
-      if (id) clientIds.GITHUB_CLIENT_ID = id;
+      clientIds.GITHUB_CLIENT_ID = id;
     }
   }
   return { enabled, clientIds };

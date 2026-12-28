@@ -1045,6 +1045,18 @@ describe("deploy-hosted-platform.sh (targets)", () => {
         "APPLE_KEY_ID",
         "APPLE_PRIVATE_KEY",
       ]);
+      expect(r.log).toContain("secret-bulk APPLE_PRIVATE_KEY");
+      expect(
+        JSON.parse(
+          readFileSync(
+            join(
+              s.state,
+              "oa-p-auth-broker.secret-bulk-json-APPLE_PRIVATE_KEY",
+            ),
+            "utf8",
+          ),
+        ),
+      ).toEqual({ APPLE_PRIVATE_KEY: APPLE_PEM });
       expect(
         readFileSync(
           join(s.state, "oa-p-auth-broker.secret-val-APPLE_PRIVATE_KEY"),
@@ -1054,6 +1066,28 @@ describe("deploy-hosted-platform.sh (targets)", () => {
       expect(r.out + r.err).not.toContain("MARK");
       expect(r.out + r.err).not.toContain("BEGIN PRIVATE KEY");
       clean(r);
+    });
+
+    it("refuses a partial live-only sign-in credential group (e.g. only APPLE_KEY_ID live) before any wrangler call in deploy and verify-only modes", () => {
+      for (const verify of ["", "1"]) {
+        const r = setup({
+          exists: ["oa-p-auth-broker"],
+          secrets: {
+            "oa-p-auth-broker": [...BASE, "APPLE_KEY_ID"],
+          },
+        }).run("auth-broker", { ...NONE, VERIFY_ONLY: verify });
+        expect(r.code, verify).toBe(1);
+        expect(r.err, verify).toContain(
+          "incomplete sign-in provider credentials",
+        );
+        expect(r.err, verify).toContain("APPLE_CLIENT_ID");
+        expect(r.err, verify).toContain("APPLE_PRIVATE_KEY");
+        expect(puts(r.log), verify).toEqual([]);
+        expect(
+          r.log.some((l) => l.startsWith("wrapper")),
+          verify,
+        ).toBe(false);
+      }
     });
 
     it("preserves an existing live MICROSOFT_CLIENT_SECRET untouched and auto-wires BROKER_MICROSOFT_CLIENT_ID", () => {

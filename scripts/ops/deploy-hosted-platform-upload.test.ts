@@ -379,6 +379,25 @@ exec bash "${realWrapper}" "$@"
       expect(r.writes).toEqual([]);
       clean(r);
     });
+
+    it("refuses a partial live-only sign-in credential group (e.g. only APPLE_KEY_ID live, zero Apple env vars) before any upload (open-artifacts#3087)", () => {
+      const r = setup({
+        exists,
+        secrets: {
+          "oa-p-auth-broker": [
+            "BROKER_STATE_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "APPLE_KEY_ID",
+          ],
+        },
+      }).upload("auth-broker", { GOOGLE_CLIENT_SECRET: "" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("incomplete sign-in provider credentials");
+      expect(r.err).toContain("APPLE_CLIENT_ID");
+      expect(r.err).toContain("APPLE_PRIVATE_KEY");
+      expect(r.uploads).toEqual([]);
+      expect(r.writes).toEqual([]);
+    });
   });
 
   describe("directory-broker", () => {

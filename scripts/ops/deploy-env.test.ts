@@ -1701,6 +1701,40 @@ describe("deploy-env.sh", () => {
       expect(r.writes, label).toEqual([]);
       expect(targetsRun(r.log), label).toEqual([]);
     }
+    const partialLiveOnly = go({
+      workerSecrets: { "oa-p-auth-broker": ["APPLE_KEY_ID"] },
+    });
+    expect(partialLiveOnly.code).not.toBe(0);
+    expect(partialLiveOnly.err).toContain(
+      "incomplete sign-in provider credentials",
+    );
+    expect(partialLiveOnly.err).toContain("APPLE_CLIENT_ID");
+    expect(partialLiveOnly.err).toContain("APPLE_TEAM_ID");
+    expect(partialLiveOnly.err).toContain("APPLE_PRIVATE_KEY");
+    expect(partialLiveOnly.writes).toEqual([]);
+    expect(targetsRun(partialLiveOnly.log)).toEqual([]);
+
+    const completeLiveOnly = go({
+      workerSecrets: {
+        "oa-p-auth-broker": ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"],
+      },
+    });
+    expect(completeLiveOnly.code).toBe(0);
+    expect(completeLiveOnly.err).not.toContain(
+      "provider credentials must be set together",
+    );
+
+    const liveMicrosoftWithCommittedId = go({
+      workerSecrets: { "oa-p-auth-broker": ["MICROSOFT_CLIENT_SECRET"] },
+      env_: {
+        BROKER_MICROSOFT_CLIENT_ID: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+      },
+    });
+    expect(liveMicrosoftWithCommittedId.code).toBe(0);
+    expect(liveMicrosoftWithCommittedId.err).not.toContain(
+      "provider credentials must be set together",
+    );
+
     const whole = go({
       env_: {
         GITHUB_CLIENT_ID: "gh-signin-id",
@@ -1714,6 +1748,7 @@ describe("deploy-env.sh", () => {
           "-----BEGIN PRIVATE KEY-----\nLINE1\nLINE2\n-----END PRIVATE KEY-----\n",
       },
     });
+    expect(whole.code).toBe(0);
     expect(whole.err).not.toContain(
       "provider credentials must be set together",
     );

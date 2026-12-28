@@ -177,9 +177,12 @@ jobs:
           # target reads it, and refuses without it.
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}
           # Optional brokered sign-in providers (open-artifacts#3087): unset
-          # groups fail closed (or preserve secrets already on oa-<p>-auth-broker).
-          GITHUB_CLIENT_ID: ${{ secrets.GITHUB_CLIENT_ID }}
-          GITHUB_CLIENT_SECRET: ${{ secrets.GITHUB_CLIENT_SECRET }}
+          # groups fail closed (or preserve complete live Worker secrets).
+          # GitHub Actions reserves the GITHUB_ secret prefix, so the GitHub
+          # Environment secrets are named SIGNIN_GITHUB_CLIENT_{ID,SECRET} and
+          # mapped to GITHUB_CLIENT_{ID,SECRET} for oa-<p>-auth-broker.
+          GITHUB_CLIENT_ID: ${{ secrets.SIGNIN_GITHUB_CLIENT_ID }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.SIGNIN_GITHUB_CLIENT_SECRET }}
           MICROSOFT_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
           MICROSOFT_CLIENT_SECRET: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
           APPLE_CLIENT_ID: ${{ secrets.APPLE_CLIENT_ID }}

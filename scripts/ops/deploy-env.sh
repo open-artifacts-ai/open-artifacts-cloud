@@ -386,14 +386,34 @@ check_broker_secrets() {
       bad=1
     fi
   done
-  # Optional brokered sign-in providers (open-artifacts#3087): each provider's
-  # credential group comes whole or not at all, except any member that already
-  # exists on oa-$P-auth-broker (e.g. MICROSOFT_CLIENT_SECRET stored directly
-  # as a Worker secret) satisfies its slot without overwriting it.
+  # Optional brokered sign-in providers (open-artifacts#3087): always validate
+  # the union of (supplied env + derived BROKER_MICROSOFT_CLIENT_ID + live
+  # Worker secrets) for each provider group. A complete live-only group is
+  # preserved untouched; any non-empty incomplete group (whether partial in env
+  # or partial on the live Worker) is refused before any target runs.
   if [[ ",$TARGETS," == *",auth-broker,"* ]]; then
-    local group group_any n val ms_id="${MICROSOFT_CLIENT_ID:-}"
+    local group group_any n val ms_id="${MICROSOFT_CLIENT_ID:-}" live_signin=""
     local -a missing_names=()
-    if [ -z "$ms_id" ] && [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ]; then
+    for n in GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET APPLE_CLIENT_ID APPLE_TEAM_ID APPLE_KEY_ID APPLE_PRIVATE_KEY; do
+      [ -z "${!n:-}" ] || continue
+      out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+        curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-auth-broker/secrets/$n")" || {
+        echo "read secret $n of oa-$P-auth-broker failed: network error" >&2
+        bad=1
+        continue
+      }
+      code="${out##*$'\n'}"
+      case "$code" in
+        200) live_signin+="$n"$'\n' ;;
+        404) ;;
+        *)
+          echo "read secret $n of oa-$P-auth-broker failed (HTTP $code)" >&2
+          bad=1
+          ;;
+      esac
+    done
+    if [ -z "$ms_id" ] && [ -n "${BROKER_MICROSOFT_CLIENT_ID:-}" ] &&
+      { [ -n "${MICROSOFT_CLIENT_SECRET:-}" ] || grep -qx MICROSOFT_CLIENT_SECRET <<< "$live_signin"; }; then
       ms_id="$BROKER_MICROSOFT_CLIENT_ID"
     fi
     for group in \
@@ -405,26 +425,15 @@ check_broker_secrets() {
       for n in $group; do
         val="${!n:-}"
         if [ "$n" = MICROSOFT_CLIENT_ID ] && [ -z "$val" ]; then val="$ms_id"; fi
-        if [ -n "$val" ]; then
+        if [ -n "$val" ] || grep -qx "$n" <<< "$live_signin"; then
           group_any=1
         else
           missing_names+=("$n")
         fi
       done
       if [ "$group_any" -eq 1 ] && [ "${#missing_names[@]}" -gt 0 ]; then
-        for n in "${missing_names[@]}"; do
-          out="$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
-            curl -sS -K - -w '\n%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/oa-$P-auth-broker/secrets/$n")" || {
-            echo "read secret $n of oa-$P-auth-broker failed: network error" >&2
-            bad=1
-            continue
-          }
-          code="${out##*$'\n'}"
-          if [ "$code" != 200 ]; then
-            echo "$n is not set and oa-$P-auth-broker does not have it (HTTP $code): provider credentials must be set together" >&2
-            bad=1
-          fi
-        done
+        echo "incomplete sign-in provider credentials on oa-$P-auth-broker (missing: ${missing_names[*]}): provider credentials must be set together" >&2
+        bad=1
       fi
     done
   fi

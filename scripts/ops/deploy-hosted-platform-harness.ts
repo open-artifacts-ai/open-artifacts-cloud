@@ -77,6 +77,20 @@ case "$*" in
     printf %s "$v" > "$STATE/$w.secret-val-$5"
     touch "$STATE/$w.secrets"; grep -qx "$5" "$STATE/$w.secrets" || echo "$5" >> "$STATE/$w.secrets"
     ;;
+  "exec wrangler secret bulk"*)
+    raw="$(cat)"
+    jq -e 'type == "object"' <<< "$raw" > /dev/null || exit 1
+    for k in $(jq -r 'keys[]' <<< "$raw"); do
+      len="$(jq -r --arg k "$k" '.[$k] | length' <<< "$raw")"
+      echo "stdin-len $k $len" >> "$STUB_LOG"
+      echo "secret-bulk $k" >> "$STUB_LOG"
+      [ -f "$STATE/fail-put-$k" ] && exit 1
+      [ -f "$STATE/fail-put-once-$k" ] && { rm "$STATE/fail-put-once-$k"; exit 1; }
+      printf %s "$raw" > "$STATE/$w.secret-bulk-json-$k"
+      jq -j --arg k "$k" '.[$k]' <<< "$raw" > "$STATE/$w.secret-val-$k"
+      touch "$STATE/$w.secrets"; grep -qx "$k" "$STATE/$w.secrets" || echo "$k" >> "$STATE/$w.secrets"
+    done
+    ;;
   "exec wrangler secret delete"*)
     case "$*" in *--force*) echo "wrangler secret delete does not support --force" >&2; exit 1 ;; esac
     echo "secret-delete $5" >> "$STUB_LOG"

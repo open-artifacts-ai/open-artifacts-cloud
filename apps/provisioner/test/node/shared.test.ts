@@ -347,16 +347,17 @@ describe("shared installs", () => {
     expect(defaultVars.APPLE_CLIENT_ID).toBeUndefined();
 
     // Enable microsoft + github + apple on staging: microsoft gets its pinned
-    // staging GUID, github is enabled, and apple fails closed while its pinned
-    // client ID is null so tenant sign-in never emits unconfigured warnings.
+    // staging GUID, while github and apple BOTH fail closed while their pinned
+    // client IDs are null so tenant sign-in never advertises unconfigured apps.
     env.OA_ENV = "staging";
     env.BROKER_AUTH_PROVIDERS = "microsoft,github,apple";
     const stagingId = await active("broker-signin-staging");
     const stagingVars = await config(stagingId);
-    expect(stagingVars.AUTH_PROVIDERS).toBe("google,microsoft,github");
+    expect(stagingVars.AUTH_PROVIDERS).toBe("google,microsoft");
     expect(stagingVars.MICROSOFT_CLIENT_ID).toBe(
       "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
     );
+    expect(stagingVars.GITHUB_CLIENT_ID).toBeUndefined();
     expect(stagingVars.APPLE_CLIENT_ID).toBeUndefined();
 
     // Prod uses prod's pinned Microsoft Entra ID application GUID.

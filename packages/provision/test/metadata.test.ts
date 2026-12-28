@@ -7,6 +7,9 @@ import {
   applyBrokerAuthProviders,
   assertNoHookBindings,
   type Binding,
+  BROKER_APPLE_CLIENT_ID,
+  BROKER_GITHUB_CLIENT_ID,
+  BROKER_MICROSOFT_CLIENT_ID,
   BROKER_SIGNIN_PROVIDERS,
   buildBundle,
   epochBumpSql,
@@ -18,6 +21,7 @@ import {
   parseBrokerAuthProviders,
   parseTemplate,
   type ResourceMetaInput,
+  resolveBrokerSignInProviders,
   scriptSubdomainSettings,
   TEMPLATE_BINDINGS_EXCLUDED,
   type Template,
@@ -1574,6 +1578,41 @@ describe("BROKER_AUTH_PROVIDERS parsing and fail-closed merging (open-artifacts#
     ).toBe("google,github,microsoft,apple");
     expect(applyBrokerAuthProviders(undefined, ["github"])).toBeUndefined();
     expect(applyBrokerAuthProviders("", ["github"])).toBe("");
+  });
+
+  it("resolveBrokerSignInProviders fails closed for github and apple while their pins are null, and enables github when given a non-null pin", () => {
+    expect(BROKER_MICROSOFT_CLIENT_ID).toEqual({
+      staging: "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+      prod: "4bfc38c5-8a0c-468f-b312-eff7ed71d5da",
+    });
+    expect(BROKER_GITHUB_CLIENT_ID).toEqual({ staging: null, prod: null });
+    expect(BROKER_APPLE_CLIENT_ID).toEqual({ staging: null, prod: null });
+    expect(
+      resolveBrokerSignInProviders("staging", ["microsoft", "github", "apple"]),
+    ).toEqual({
+      enabled: ["microsoft"],
+      clientIds: {
+        MICROSOFT_CLIENT_ID: "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+      },
+    });
+    expect(
+      resolveBrokerSignInProviders(
+        "staging",
+        ["microsoft", "github", "apple"],
+        {
+          microsoft: BROKER_MICROSOFT_CLIENT_ID,
+          github: { staging: "Ov23liTestGithubStaging", prod: null },
+          apple: { staging: "com.openartifacts.signin.staging", prod: null },
+        },
+      ),
+    ).toEqual({
+      enabled: ["microsoft", "github", "apple"],
+      clientIds: {
+        MICROSOFT_CLIENT_ID: "78b66828-72ef-4d3d-ba00-49a7c33f1bac",
+        GITHUB_CLIENT_ID: "Ov23liTestGithubStaging",
+        APPLE_CLIENT_ID: "com.openartifacts.signin.staging",
+      },
+    });
   });
 });
 

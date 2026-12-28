@@ -217,18 +217,20 @@ describe("deploy-hosted-platform.yml", () => {
     ])
       expect(env[k]).toBe(`\${{ secrets.${k} }}`);
     // Optional brokered sign-in providers (open-artifacts#3087): passed as
-    // they are so unset groups fail closed or preserve live Worker secrets.
-    for (const k of [
-      "GITHUB_CLIENT_ID",
-      "GITHUB_CLIENT_SECRET",
-      "MICROSOFT_CLIENT_ID",
-      "MICROSOFT_CLIENT_SECRET",
-      "APPLE_CLIENT_ID",
-      "APPLE_TEAM_ID",
-      "APPLE_KEY_ID",
-      "APPLE_PRIVATE_KEY",
+    // they are so unset groups fail closed or preserve complete live Worker
+    // secrets. GitHub Actions forbids the reserved GITHUB_ secret prefix, so
+    // GitHub sign-in maps SIGNIN_GITHUB_CLIENT_{ID,SECRET} -> GITHUB_CLIENT_*.
+    for (const [envName, secretName] of [
+      ["GITHUB_CLIENT_ID", "SIGNIN_GITHUB_CLIENT_ID"],
+      ["GITHUB_CLIENT_SECRET", "SIGNIN_GITHUB_CLIENT_SECRET"],
+      ["MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_ID"],
+      ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_CLIENT_SECRET"],
+      ["APPLE_CLIENT_ID", "APPLE_CLIENT_ID"],
+      ["APPLE_TEAM_ID", "APPLE_TEAM_ID"],
+      ["APPLE_KEY_ID", "APPLE_KEY_ID"],
+      ["APPLE_PRIVATE_KEY", "APPLE_PRIVATE_KEY"],
     ])
-      expect(env[k]).toBe(`\${{ secrets.${k} }}`);
+      expect(env[envName]).toBe(`\${{ secrets.${secretName} }}`);
     // Billing's Stripe secrets only on a run that includes the billing target.
     for (const k of ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"])
       expect(String(env[k])).toMatch(
