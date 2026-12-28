@@ -1210,4 +1210,46 @@ describe("isolated staging fresh smoke (rl-n-<attempt>) admission (cloud #990)",
     expect(starts).toEqual([]);
     expect(e.provisionInstall.created).toEqual([]);
   });
+
+  it("refuses mismatched signed attempts and unsigned/non-redline callers in the rl-n-<digits>-<digits> namespace without dedicated fallback, while keeping lettered nightly slugs working when SHARED_ONLY is unset", async () => {
+    const { e, starts } = await isolatedStaging();
+    e.env.REDLINE_SHARED_RUNS = "1";
+    expect(e.env.SHARED_ONLY).toBeUndefined();
+    const principal = freshPrincipal("902-1");
+
+    // Signed attempt 902-1 requesting a different numeric fresh slug 903-1 -> 403, zero workflows.
+    const mismatched = await call(
+      e,
+      principal,
+      "R4",
+      { body: freshBody("rl-n-903-1", { version: "1.42.0" }) },
+      surface,
+    );
+    expect(mismatched.status).toBe(403);
+
+    // Unsigned redline OIDC caller requesting a numeric fresh slug -> 403, zero workflows.
+    const unsigned = await call(
+      e,
+      { ...RL, actorKey: REDLINE_ACTOR, label: "redline" },
+      "R4",
+      { body: freshBody("rl-n-903-1", { version: "1.42.0" }) },
+      surface,
+    );
+    expect(unsigned.status).toBe(403);
+
+    expect(starts).toEqual([]);
+    expect(e.provisionInstall.created).toEqual([]);
+
+    // Non-numeric lettered nightly slugs (e.g. rl-n-p-902-1) remain unaffected when SHARED_ONLY is unset.
+    const nightlyProbe = await call(
+      e,
+      principal,
+      "R4",
+      { body: freshBody("rl-n-p-902-1", { version: "1.42.0" }) },
+      surface,
+    );
+    expect(nightlyProbe.status).toBe(202);
+    expect(e.provisionInstall.created).toHaveLength(1);
+    expect(starts).toEqual([]);
+  });
 });

@@ -362,27 +362,31 @@ async function admitInstall(
         { reason: "current_release_only", currentVersion },
       );
   }
-  const attempt = signedAttempt(a.principal);
-  let freshSlug: string | null = null;
-  if (attempt !== null) {
-    try {
-      freshSlug = freshRunSlug(attempt);
-    } catch {
-      freshSlug = null;
-    }
-  }
+  // Recognize the numeric fresh-smoke namespace before topology selection so a
+  // mismatched or unsigned attempt can never fall through to dedicated hosting.
+  const freshNamespace = /^rl-n-[0-9]+-[0-9]+$/.test(body.slug);
   const freshRun =
     !runTarget &&
     !replacement &&
     env.REDLINE_SHARED_RUNS === "1" &&
     env.OA_ENV === "staging" &&
-    p.kind === "oidc" &&
-    p.oidcWorkflow === "redline" &&
-    testHooks &&
-    freshSlug !== null &&
-    body.slug === freshSlug;
+    freshNamespace;
   if (freshRun) {
+    const attempt = signedAttempt(a.principal);
+    let expectedSlug: string | null = null;
+    if (attempt !== null) {
+      try {
+        expectedSlug = freshRunSlug(attempt);
+      } catch {
+        expectedSlug = null;
+      }
+    }
     if (
+      p.kind !== "oidc" ||
+      p.oidcWorkflow !== "redline" ||
+      !testHooks ||
+      expectedSlug === null ||
+      body.slug !== expectedSlug ||
       !stagingRequest(w) ||
       body.ownerEmail !== REDLINE_OWNER ||
       body.sendWelcome === true ||
