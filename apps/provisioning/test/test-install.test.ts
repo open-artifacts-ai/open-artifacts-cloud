@@ -1040,3 +1040,174 @@ it("still admits signed delete and purge of an active interactive shared fixture
       .first(),
   ).toEqual({ signup_id: signup });
 });
+
+describe("isolated staging fresh smoke (rl-n-<attempt>) admission (cloud #990)", () => {
+  const freshPrincipal = (attempt = "901-2"): Principal => {
+    const [fixtureRun, fixtureAttempt] = attempt.split("-");
+    return {
+      ...RL,
+      actorKey: REDLINE_ACTOR,
+      fixtureRun,
+      fixtureAttempt,
+      label: "redline",
+    };
+  };
+  const freshBody = (slug: string, extra: Record<string, unknown> = {}) => ({
+    requestId: requestId(),
+    slug,
+    ownerEmail: `redline-owner@${STAGING_TEST_DOMAIN}`,
+    tier: "team",
+    auth: { providers: ["email"], domains: [] },
+    testHooks: true,
+    ...extra,
+  });
+
+  it("admits rl-n-<attempt> as shared on oa-s-redline-app under SHARED_ONLY=1, supports R26/R15 sealed creds, and releases on finish", async () => {
+    const { e, starts } = await isolatedStaging();
+    e.env.REDLINE_SHARED_RUNS = "1";
+    e.env.SHARED_ONLY = "1";
+    const principal = freshPrincipal("901-2");
+    const slug = "rl-n-901-2";
+    const body = freshBody(slug, { version: "1.42.0" });
+    const created = await call(e, principal, "R4", { body }, surface);
+    expect(created.status).toBe(202);
+    const { id: signup, installId: id } = created.body.job;
+    expect(starts).toEqual([signup]);
+    expect(e.provisionInstall.created).toEqual([]);
+    expect(
+      await db
+        .prepare(
+          `SELECT s.version, s.topology, f.purpose, f.role, f.role_state, f.created_by, f.run_id
+           FROM signups s JOIN staging_fixtures f ON f.signup_id=s.signup_id AND f.topology=s.topology
+           WHERE s.signup_id=?`,
+        )
+        .bind(signup)
+        .first(),
+    ).toEqual({
+      version: "1.42.0",
+      topology: "shared",
+      purpose: "run",
+      role: null,
+      role_state: "disposable",
+      created_by: REDLINE_ACTOR,
+      run_id: "901-2",
+    });
+
+    // Idempotent replay returns the same 202 without starting a second job.
+    const replayRes = await call(e, principal, "R4", { body }, surface);
+    expect(replayRes.status).toBe(202);
+    expect(replayRes.body.job.id).toBe(signup);
+    expect(starts).toEqual([signup]);
+
+    // Activate the shared fresh workspace and verify R26 + one-time R15 sealed read.
+    await db
+      .prepare(
+        `INSERT INTO installs (id,slug,app_host,content_host,owner_email,version,rl_ns,inputs_hash,broker_kid,state,created_at,updated_at,vars,topology,test_hooks)
+         VALUES (?1,?2,?2||'.open-artifacts-staging.app',?2||'.open-artifacts-staging.page',?3,'1.42.0',-8,?4,'kid','active',1,1,'{}','shared',1)`,
+      )
+      .bind(id, slug, `redline-owner@${STAGING_TEST_DOMAIN}`, signup)
+      .run();
+    await db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='serving' WHERE install_id=?",
+      )
+      .bind(id)
+      .run();
+    await db
+      .prepare(
+        "UPDATE signups SET status='ready',install_id=?1 WHERE signup_id=?2",
+      )
+      .bind(id, signup)
+      .run();
+    await db
+      .prepare("UPDATE jobs SET status='done',finished_at=2 WHERE id=?")
+      .bind(signup)
+      .run();
+
+    const r26 = await call(
+      e,
+      principal,
+      "R26",
+      {
+        params: { id },
+        body: {
+          requestId: requestId(),
+          recipientKey: "A".repeat(43),
+        },
+      },
+      surface,
+    );
+    expect(r26.status).toBe(202);
+    const credJobId = r26.body.job.id as string;
+    await db
+      .prepare("UPDATE jobs SET sealed='sealed-fresh-creds' WHERE id=?")
+      .bind(credJobId)
+      .run();
+    // Another attempt cannot read the sealed credentials.
+    const foreignRead = await call(
+      e,
+      freshPrincipal("901-3"),
+      "R15",
+      { params: { jobId: credJobId } },
+      surface,
+    );
+    expect(foreignRead.status).toBe(200);
+    expect(foreignRead.body.sealed).toBeNull();
+    // Owning attempt reads sealed credentials once.
+    const ownRead = await call(
+      e,
+      principal,
+      "R15",
+      { params: { jobId: credJobId } },
+      surface,
+    );
+    expect(ownRead.status).toBe(200);
+    expect(ownRead.body.sealed).toBe("sealed-fresh-creds");
+
+    // Releasing the run closes the fresh smoke lease so RUN_OWNED expiry can purge it.
+    const releaseAt = Date.now() + 10;
+    await releaseRun({ env: e.env, principal, surface }, releaseAt);
+    expect(
+      await db
+        .prepare(
+          "SELECT lease_id, expires_at FROM staging_fixtures WHERE install_id=?",
+        )
+        .bind(id)
+        .first(),
+    ).toEqual({
+      lease_id: "released-" + signup,
+      expires_at: releaseAt,
+    });
+  });
+
+  it("refuses wrong version or non-matching fresh smoke policy without falling back to dedicated", async () => {
+    const { e, starts } = await isolatedStaging();
+    e.env.REDLINE_SHARED_RUNS = "1";
+    const principal = freshPrincipal("902-1");
+    const wrongVersion = await call(
+      e,
+      principal,
+      "R4",
+      { body: freshBody("rl-n-902-1", { version: "1.41.0" }) },
+      surface,
+    );
+    expect(wrongVersion.status).toBe(409);
+    expect(wrongVersion.code).toBe("invalid_state");
+
+    const wrongAuth = await call(
+      e,
+      principal,
+      "R4",
+      {
+        body: freshBody("rl-n-902-1", {
+          version: "1.42.0",
+          auth: { providers: ["google", "email"], domains: [] },
+        }),
+      },
+      surface,
+    );
+    expect(wrongAuth.status).toBe(403);
+    expect(starts).toEqual([]);
+    expect(e.provisionInstall.created).toEqual([]);
+  });
+});

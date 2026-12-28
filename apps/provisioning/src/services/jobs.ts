@@ -660,7 +660,9 @@ export async function sharedRunWrite(
     !attempt ||
     !stagingRequest(a) ||
     route !== "R26" ||
-    !["rl-n-a-" + attempt, "rl-n-b-" + attempt].includes(slug)
+    !["rl-n-a-" + attempt, "rl-n-b-" + attempt, "rl-n-" + attempt].includes(
+      slug,
+    )
   )
     throw new ApiError("forbidden");
   const sql = `SELECT f.signup_id FROM staging_fixtures f JOIN installs i

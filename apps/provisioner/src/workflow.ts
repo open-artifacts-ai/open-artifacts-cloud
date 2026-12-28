@@ -51,10 +51,12 @@ import type {
   SoloStartResult,
 } from "../../../packages/billing-core/src/solo-start.js";
 import {
+  FRESH_RUN_ROLE,
   isRetainedRole,
   type RetainedRole,
-  type RunRole,
-  runSlug,
+  type RunWorkspaceRole,
+  runWorkspaceSlug,
+  runWorkspaceSpec,
   slugFor,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import { REDLINE_ACTOR } from "../../scheduler/src/provapi/fixture-expiry.js";
@@ -153,7 +155,7 @@ export interface WorkflowEnv extends OpsEnv {
 export type CreateJob = {
   shared?: true;
   registeredFixture?: { role: RetainedRole | null; generation: number };
-  runFixture?: { role: RunRole; attempt: string };
+  runFixture?: { role: RunWorkspaceRole; attempt: string };
   jobId: string;
   kind: "create" | "retry";
   signupId: string;
@@ -636,19 +638,26 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
       AND lease_id='create-'||signup_id AND expiry_started_at IS NULL AND expires_at>?5`)
           .bind(jobId, job.install_id, slug, REDLINE_ACTOR, ctx.io.now())
           .first<{ run_id: string }>();
-      const role = slug.startsWith("rl-n-a-") ? "rl-a" : "rl-b";
+      const role: RunWorkspaceRole = slug.startsWith("rl-n-a-")
+        ? "rl-a"
+        : slug.startsWith("rl-n-b-")
+          ? "rl-b"
+          : FRESH_RUN_ROLE;
       if (!lease) throw refused("invalid shared run");
       let expected: string;
       try {
-        expected = runSlug(role, lease.run_id);
+        expected = runWorkspaceSlug(role, lease.run_id);
       } catch {
         throw refused("invalid shared run");
       }
+      const policy = runWorkspaceSpec(role);
+      const wantProviders = role === FRESH_RUN_ROLE ? "email" : "google,email";
       if (
         slug !== expected ||
-        vars.TIER !== spec(role).tier ||
-        vars.AUTH_DOMAINS !== spec(role).tenant ||
-        vars.AUTH_PROVIDERS !== "google,email"
+        vars.TIER !== policy.tier ||
+        (vars.AUTH_DOMAINS ?? "") !== policy.tenant ||
+        vars.AUTH_PROVIDERS !== wantProviders ||
+        vars.EMAIL_CODE_DOMAIN !== undefined
       )
         throw refused("invalid shared run");
       runFixture = { role, attempt: lease.run_id };

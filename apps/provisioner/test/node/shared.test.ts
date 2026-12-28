@@ -1593,6 +1593,142 @@ it.each([true, false])(
   },
 );
 
+it.each([true, false])(
+  "creates, serves, and retires a Track 1 fresh smoke workspace (rl-n-<attempt>) on oa-s-redline-app without WfP (rehearsed %s)",
+  async (rehearsed) => {
+    const { w, env, seed, config, fast, control, redline, edge, request } =
+      await isolated();
+    w.clock.t = Date.now();
+    const { RedlineWakeConfig } = await import("../../src/tenant-config.js");
+    const fixture = new RedlineWakeConfig({} as ExecutionContext, env);
+    delete env.DISPATCHER;
+    const p = policy(w, rehearsed);
+    const attempt = "715-1";
+    const slug = "rl-n-" + attempt;
+    const s = seed({
+      actor: "oidc",
+      actorKey: REDLINE_ACTOR,
+      email: REDLINE_OWNER,
+      slug,
+      version: "0.504.0",
+      testHooks: true,
+      vars: {
+        AUTH_PROVIDERS: "email",
+        AUTH_DOMAINS: "",
+        TIER: "team",
+        TEST_DOMAIN: "oa-redline-a.fyi",
+      },
+    });
+    w.db
+      .prepare(`INSERT INTO staging_fixtures
+      (environment,install_id,signup_id,slug,created_by,provenance,purpose,topology,role_state,run_id,generation,lease_id,expires_at,last_activity_at,created_at,updated_at)
+      VALUES ('staging',?,?,?,?,'create','run','shared','disposable',?,1,?,?,?,?,?)`)
+      .run(
+        s.installId,
+        s.signupId,
+        slug,
+        REDLINE_ACTOR,
+        attempt,
+        "create-" + s.signupId,
+        w.clock.t + RUN_MS,
+        w.clock.t,
+        w.clock.t,
+        w.clock.t,
+      );
+    await fast(s.jobId);
+    const vars = await config(s.installId);
+    expect(vars).toMatchObject({
+      REDLINE_ATTEMPT: attempt,
+      REDLINE_ROLE: "rl-n",
+      REDLINE_VERSION: "0.504.0",
+      TEST_HOOKS: "1",
+      TEST_DOMAIN: "oa-redline-a.fyi",
+      TIER: "team",
+      APP_HOST: `${slug}.open-artifacts-staging.app`,
+      CONTENT_HOST: `${slug}.open-artifacts-staging.page`,
+    });
+    expect(vars.TEST_HOOK_KEY?.length).toBeGreaterThanOrEqual(32);
+    expect((await edge.fetch(request(s.installId))).status).toBe(200);
+    expect(
+      await (await fixture.fetch(request(s.installId))).json(),
+    ).toMatchObject({
+      serving: true,
+      installId: s.installId,
+    });
+    expect(control.version).not.toHaveBeenCalled();
+
+    // Verify R26 redline_creds rotates TEST_HOOK_KEY, opens an admin session
+    // on oa-redline-a.fyi via REDLINE_APP, and seals { pat, hookKey }.
+    const { openSealed } = await import("../../src/seal.js");
+    env.REDLINE_APP = {
+      forTenant: async ({ TENANT }) => ({
+        fetch: async (req: Request) => {
+          const path = new URL(req.url).pathname;
+          if (path === "/__test/session") {
+            expect(req.headers.get("authorization")).toBe(
+              "Bearer " + TENANT.vars.TEST_HOOK_KEY,
+            );
+            const body = (await req.json()) as { email?: string };
+            if (!body.email)
+              return Response.json(
+                { error: { details: { reason: "bad_input" } } },
+                { status: 404 },
+              );
+            expect(body.email).toBe("redline-admin@oa-redline-a.fyi");
+            return Response.json({ cookie: "fresh-session" });
+          }
+          if (req.method === "POST" && path === "/api/v1/tokens")
+            return Response.json(
+              { id: "t-fresh", token: "oa_pat_fresh_smoke" },
+              { status: 201 },
+            );
+          if (path === "/api/v1/me") return Response.json({});
+          if (path === "/api/v1/tokens")
+            return Response.json([{ id: "t-fresh", label: "redline-minted" }]);
+          throw new Error(`unexpected ${req.method} ${path}`);
+        },
+      }),
+    };
+    const pair = (await crypto.subtle.generateKey({ name: "X25519" }, true, [
+      "deriveBits",
+    ])) as CryptoKeyPair;
+    const recipientKey = Buffer.from(
+      await crypto.subtle.exportKey("raw", pair.publicKey),
+    ).toString("base64url");
+    const credJobId = seedJob(w, {
+      kind: "redline_creds",
+      installId: s.installId,
+      signupId: s.signupId,
+      actor: "oidc",
+      actorKey: REDLINE_ACTOR,
+      args: { recipientKey },
+    });
+    const runner = stepRunner(w.clock);
+    await runManage(w.ctx, event(credJobId), runner.step);
+    expect(w.job(credJobId)?.status).toBe("done");
+    const rotatedKey = (await config(s.installId)).TEST_HOOK_KEY;
+    expect(rotatedKey).not.toBe(vars.TEST_HOOK_KEY);
+    expect(
+      JSON.parse(await openSealed(pair, w.job(credJobId)?.sealed as string)),
+    ).toEqual({
+      pat: "oa_pat_fresh_smoke",
+      hookKey: rotatedKey,
+    });
+
+    w.db
+      .prepare(
+        "UPDATE staging_fixtures SET lease_id='released-'||signup_id,expires_at=? WHERE install_id=?",
+      )
+      .run(w.clock.t, s.installId);
+    expect((await edge.fetch(request(s.installId))).status).toBe(404);
+    await p.execute(await p.phase(0, s.installId, "delete"));
+    await p.execute(await p.phase(DISPOSABLE_GRACE_MS, s.installId, "purge"));
+    p.deleted(s.installId);
+    expect(redline.cutSessions).toHaveBeenCalledWith(s.installId, true);
+    expect(redline.purge).toHaveBeenCalledWith(s.installId);
+  },
+);
+
 it("discards a run that failed before allocation without the expiry switch", async () => {
   const { w, create, redline, control } = await isolated();
   const p = policy(w, false);

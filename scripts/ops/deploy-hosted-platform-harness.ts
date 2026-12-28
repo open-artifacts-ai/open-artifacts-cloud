@@ -564,6 +564,7 @@ export const provisioningBindings = (
       ![
         "SHARED_NEW_SIGNUPS",
         "REDLINE_SHARED_RUNS",
+        "REDLINE_SHARED_ROLES",
         "REDLINE_SHARED_INTERACTIVE",
       ].includes(v.name),
   ),

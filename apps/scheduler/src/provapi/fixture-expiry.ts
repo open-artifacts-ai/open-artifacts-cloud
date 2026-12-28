@@ -158,7 +158,7 @@ export function validExpiry(f: ExpiryRow): boolean {
 // the owner, holds, leases and signup at every step.
 export const RUN_OWNED = `(f.environment='staging' AND f.provenance='create' AND f.purpose='run'
   AND f.topology='shared' AND f.role_state='disposable' AND f.role IS NULL
-  AND f.created_by='${REDLINE_ACTOR}' AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id))`;
+  AND f.created_by='${REDLINE_ACTOR}' AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id,'rl-n-'||f.run_id))`;
 export const EXPIRY_ALLOWED = `((${EXPIRY_ENABLED}) OR (${STAGING_DB} AND ${RUN_OWNED}))`;
 
 // c is always the first create. A retry can only supply the outcome of that
@@ -200,7 +200,7 @@ const SHARED_RUN = `s.topology='shared' AND c.actor_kind='oidc' AND c.actor_key=
     ((r.install_id=st.install_id AND r.signup_id=s.signup_id AND r.environment='staging')
     AND (r.topology='shared' AND r.role_state='disposable' AND r.role IS NULL))
     AND (r.provenance='create' AND r.purpose='run' AND r.created_by=c.actor_key AND r.slug=st.slug)
-    AND (r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id)
+    AND (r.slug IN ('rl-n-a-'||r.run_id,'rl-n-b-'||r.run_id,'rl-n-'||r.run_id)
     AND r.run_id NOT GLOB '*[^0-9-]*' AND r.run_id GLOB '[1-9]*-[1-9]*')
     AND (r.run_id NOT GLOB '*-*-*' AND length(r.run_id)-instr(r.run_id,'-')<=8))`;
 const ADMIN_CREATE = `((c.actor_kind='admin' AND c.actor_key GLOB 'admin:?*@?*.?*')

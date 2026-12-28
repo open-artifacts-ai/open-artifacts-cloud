@@ -992,7 +992,7 @@ async function isolatedTarget(
     ON i.id=f.install_id AND i.inputs_hash=f.signup_id AND i.slug=f.slug
     WHERE i.id=?1 AND f.environment='staging' AND f.role_state='disposable' AND f.role IS NULL
     AND f.provenance='create' AND f.purpose='run' AND f.created_by=?2
-    AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id)
+    AND f.slug IN ('rl-n-a-'||f.run_id,'rl-n-b-'||f.run_id,'rl-n-'||f.run_id)
     AND i.topology='shared' AND f.topology='shared' AND i.test_hooks=1
     UNION ALL SELECT NULL, f.signup_id, f.generation, f.slug FROM ${resume ? REGISTERED_SHARED : REGISTERED_TEARDOWN} AND i.id=?1`)
       .bind(id, REDLINE_ACTOR)

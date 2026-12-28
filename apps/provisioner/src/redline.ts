@@ -39,9 +39,10 @@ import {
 } from "@oa/provisioning-contract";
 import { TEST_HOOK_REFUSALS, type TestHookRefusal } from "@oa/shared";
 import {
-  type RunRole,
+  type RunWorkspaceRole,
   registeredSlug,
-  runSlug,
+  runWorkspaceSlug,
+  runWorkspaceSpec,
 } from "../../../scripts/ci/cloud-fixture-manifest.js";
 import {
   ADVANCE_RETAINED_VERSION,
@@ -245,7 +246,7 @@ async function rotateShared(
   const gateway = ctx.env.REDLINE_APP;
   const { data, row } = await workspace(ctx.env, id, "serve");
   const v = data.tenant.vars;
-  const role = v.REDLINE_ROLE as RunRole;
+  const role = v.REDLINE_ROLE as RunWorkspaceRole;
   const attempt = v.REDLINE_ATTEMPT;
   const registered = v.REDLINE_SIGNUP !== undefined;
   const mode = !registered
@@ -257,10 +258,13 @@ async function rotateShared(
         : "retained";
   let slug: string;
   try {
-    slug = registered ? registeredSlug(v) : runSlug(role, attempt ?? "");
+    slug = registered
+      ? registeredSlug(v)
+      : runWorkspaceSlug(role, attempt ?? "");
   } catch {
     throw refused("wrong shared fixture identity");
   }
+  const policy = registered ? null : runWorkspaceSpec(role);
   if (
     !gateway ||
     !ctx.env.REDLINE_CONTROL ||
@@ -268,12 +272,12 @@ async function rotateShared(
     install.slug !== slug ||
     v.APP_HOST !== install.app_host ||
     v.APP_HOST !== install.slug + "." + STAGING_APP ||
-    (!registered && v.TEST_DOMAIN !== spec(role).testDomain) ||
+    (policy && v.TEST_DOMAIN !== policy.testDomain) ||
     v.TEST_HOOKS !== "1" ||
     (mode !== "replacement" &&
       mode !== "retained" &&
       v.REDLINE_VERSION !== install.version) ||
-    (!registered && v.TIER !== spec(role).tier)
+    (policy && v.TIER !== policy.tier)
   )
     throw refused("wrong shared fixture identity");
   const hookKey = newSecret();

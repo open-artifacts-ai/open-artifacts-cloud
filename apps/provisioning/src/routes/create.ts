@@ -13,6 +13,7 @@ import {
 } from "@oa/provisioning-contract";
 import type { z } from "zod";
 import {
+  freshRunSlug,
   isRetainedRole,
   type RunRole,
   runSlug,
@@ -361,10 +362,50 @@ async function admitInstall(
         { reason: "current_release_only", currentVersion },
       );
   }
+  const attempt = signedAttempt(a.principal);
+  let freshSlug: string | null = null;
+  if (attempt !== null) {
+    try {
+      freshSlug = freshRunSlug(attempt);
+    } catch {
+      freshSlug = null;
+    }
+  }
+  const freshRun =
+    !runTarget &&
+    !replacement &&
+    env.REDLINE_SHARED_RUNS === "1" &&
+    env.OA_ENV === "staging" &&
+    p.kind === "oidc" &&
+    p.oidcWorkflow === "redline" &&
+    testHooks &&
+    freshSlug !== null &&
+    body.slug === freshSlug;
+  if (freshRun) {
+    if (
+      !stagingRequest(w) ||
+      body.ownerEmail !== REDLINE_OWNER ||
+      body.sendWelcome === true ||
+      body.tier !== "team" ||
+      body.auth?.providers.join(",") !== "email" ||
+      (body.auth?.domains.length ?? 0) !== 0 ||
+      body.auth?.domainCodes === true
+    )
+      throw new ApiError("forbidden");
+    const currentVersion = platformRelease(env);
+    if (!currentVersion) throw new ApiError("release_not_published");
+    if (body.version !== undefined && body.version !== currentVersion)
+      throw new ApiError(
+        "invalid_state",
+        `Staging fresh smoke installs require the current release ${currentVersion}`,
+        { reason: "current_release_only", currentVersion },
+      );
+  }
   // Pin the topology alongside the admission. A retry or a flag change
   // must never turn an existing signup into a different kind of install.
   const shared =
     interactive ||
+    freshRun ||
     !!runTarget ||
     replacement?.shared === true ||
     ((env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
@@ -389,16 +430,16 @@ async function admitInstall(
   if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
     throw canaryMismatchError();
   if (shared && !env.SHARED_SIGNUPS)
-    throw new ApiError(interactive ? "unavailable" : "internal");
+    throw new ApiError(interactive || freshRun ? "unavailable" : "internal");
   const version =
-    shared && !interactive && !runTarget && !replacement
+    shared && !interactive && !freshRun && !runTarget && !replacement
       ? null
       : await resolveRelease(
           env,
           body.version,
           testHooks ? "redline" : "release",
         );
-  if (interactive) {
+  if (interactive || freshRun) {
     const live = await env.REDLINE_TASKS?.version().catch(() => null);
     if (!version || live !== version) throw new ApiError("unavailable");
   }
@@ -502,7 +543,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
   const before = [];
   if (checkCanaryGuard)
     before.push(guardCanaryNotSharedOrMigrating(env, canaryId));
-  if (interactive)
+  if (interactive || freshRun)
     before.push(
       guard(
         env,
@@ -530,9 +571,13 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
     after,
     onConflict: async () => {
       if (
-        interactive &&
+        (interactive || freshRun) &&
         version &&
-        (await fixtureMode(db, version, "interactive")) !== "active"
+        (await fixtureMode(
+          db,
+          version,
+          interactive ? "interactive" : "runs",
+        )) !== "active"
       )
         throw new ApiError("unavailable");
       if (claimedCode && ownerSub)

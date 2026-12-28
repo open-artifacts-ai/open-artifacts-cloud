@@ -4,8 +4,8 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { VERSION } from "@oa/server/src/version.gen.ts";
 import {
   registeredSlug,
-  runSlug,
-  spec,
+  runWorkspaceSlug,
+  runWorkspaceSpec,
 } from "../../../scripts/ci/cloud-fixture-manifest.ts";
 import { SharedApp } from "./index.mjs";
 
@@ -38,7 +38,8 @@ export class RedlineGateway extends WorkerEntrypoint {
     const run = v?.REDLINE_ATTEMPT;
     const role = v?.REDLINE_ROLE;
     const registered = v?.REDLINE_SIGNUP !== undefined;
-    const slug = registered ? registeredSlug(v) : runSlug(role, run);
+    const slug = registered ? registeredSlug(v) : runWorkspaceSlug(role, run);
+    const policy = registered ? null : runWorkspaceSpec(role);
     if (
       tenant.installId !== id ||
       tenant.serving !== true ||
@@ -51,9 +52,8 @@ export class RedlineGateway extends WorkerEntrypoint {
       v.TEST_HOOKS !== "1" ||
       !v.TEST_HOOK_KEY ||
       v.TEST_HOOK_KEY.length < 32 ||
-      (!registered &&
-        (v.TEST_DOMAIN !== spec(role).testDomain ||
-          v.TIER !== spec(role).tier)) ||
+      (policy &&
+        (v.TEST_DOMAIN !== policy.testDomain || v.TIER !== policy.tier)) ||
       props.TENANT.vars?.REDLINE_ATTEMPT !== run ||
       props.TENANT.vars?.REDLINE_ROLE !== role
     )
