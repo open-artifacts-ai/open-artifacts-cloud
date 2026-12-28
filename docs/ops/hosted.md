@@ -219,21 +219,38 @@ How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`,
 - **Secret hygiene and multi-line PEM preservation.** Direct deploy pipes each value to `wrangler secret put` on stdin only; release candidate upload mode (`DEPLOY_MODE=upload`) writes values via `jq -Rs` stdin into an ephemeral `umask 077` (`0600`) JSON `--secrets-file` removed unconditionally on exit. Multi-line PEM newlines in `APPLE_PRIVATE_KEY` are preserved intact and never placed in argv or logs.
 - **Tenant rollout (`apps/provisioner`).** Tenant installs only receive brokered `github`, `microsoft`, or `apple` in `AUTH_PROVIDERS` (plus pinned public client IDs `MICROSOFT_CLIENT_ID` / `GITHUB_CLIENT_ID` / `APPLE_CLIENT_ID`) when the provider is explicitly listed in the provisioner's optional `BROKER_AUTH_PROVIDERS` var (and for Microsoft/Apple, its public client ID is pinned in `packages/provision/src/wfp.ts`). Leaving `BROKER_AUTH_PROVIDERS` unset fails closed so tenant sign-in pages never show buttons for unconfigured providers.
 
-### Connector presets: GitHub and Slack MCP OAuth apps (#1080)
+### Connector presets: GitHub, Slack, and Google Workspace MCP OAuth apps (#1080, open-artifacts#6066)
 
-The auth broker also brokers the GitHub and Slack MCP connector presets. Each preset needs an OAuth app of its own per env, and the broker reads its credentials from four **optional** secrets of the env's deploy Environment (`hosted-staging-deploy`, `hosted-prod-deploy`): `GITHUB_MCP_CLIENT_ID`, `GITHUB_MCP_CLIENT_SECRET`, `SLACK_MCP_CLIENT_ID` and `SLACK_MCP_CLIENT_SECRET`. The public `apps/auth-broker/wrangler.jsonc` declares no var for them, so the ids are Worker secrets too (a plain var would not survive a deploy). Create each app with exactly this callback URL:
+The auth broker also brokers the GitHub, Slack, and Google Workspace (Google Drive, Gmail, Google Calendar) MCP connector presets. GitHub and Slack each need an OAuth app of their own per env; the three Google Workspace presets share one Google OAuth Web client per env (kept separate from the sign-in `GOOGLE_CLIENT_ID` and directory `GOOGLE_DIRECTORY_CLIENT_ID` clients). The broker reads their credentials from six **optional** secrets of the env's deploy Environment (`hosted-staging-deploy`, `hosted-prod-deploy`): `GITHUB_MCP_CLIENT_ID`, `GITHUB_MCP_CLIENT_SECRET`, `SLACK_MCP_CLIENT_ID`, `SLACK_MCP_CLIENT_SECRET`, `GOOGLE_MCP_CLIENT_ID`, and `GOOGLE_MCP_CLIENT_SECRET`. The public `apps/auth-broker/wrangler.jsonc` declares no var for them, so the ids are Worker secrets too (a plain var would not survive a deploy).
+
+For Google Workspace MCP, in the env's Google Cloud project:
+
+1. Enable the official Google Workspace MCP services (`drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`) alongside the Drive, Gmail, and Calendar APIs.
+2. Configure the OAuth consent screen with the least-privilege Drive, Gmail, and Calendar scopes requested by the three presets:
+   - Google Drive: `https://www.googleapis.com/auth/drive.readonly`, `https://www.googleapis.com/auth/drive.file`
+   - Gmail: `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.compose`
+   - Google Calendar: `https://www.googleapis.com/auth/calendar.calendarlist.readonly`, `https://www.googleapis.com/auth/calendar.events`
+3. Under **Google Auth Platform → Clients**, use a dedicated Web application OAuth client for this env, enable **"Use this client for an AI-powered agent"** on it if supported (Google's Workspace MCP servers reject unmarked clients; create a new client only if the setting is unavailable or the existing client also serves non-agent features), and register all three Google Workspace callback URLs on that single client.
+
+Create each app with exactly these callback URLs:
 
 | Env | Preset | Callback URL |
 |---|---|---|
 | prod | GitHub | `https://auth.open-artifacts.app/connectors/github/callback` |
 | prod | Slack | `https://auth.open-artifacts.app/connectors/slack/callback` |
+| prod | Google Drive | `https://auth.open-artifacts.app/connectors/google-drive/callback` |
+| prod | Gmail | `https://auth.open-artifacts.app/connectors/gmail/callback` |
+| prod | Google Calendar | `https://auth.open-artifacts.app/connectors/google-calendar/callback` |
 | staging | GitHub | `https://auth.open-artifacts-staging.app/connectors/github/callback` |
 | staging | Slack | `https://auth.open-artifacts-staging.app/connectors/slack/callback` |
+| staging | Google Drive | `https://auth.open-artifacts-staging.app/connectors/google-drive/callback` |
+| staging | Gmail | `https://auth.open-artifacts-staging.app/connectors/gmail/callback` |
+| staging | Google Calendar | `https://auth.open-artifacts-staging.app/connectors/google-calendar/callback` |
 
-How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`, run by both `deploy-hosted-platform.yml` and the `release.yml` deploy steps through `scripts/ops/deploy-env.sh`, which get the same four secrets):
+How the deploy treats them (`scripts/ops/deploy-hosted-platform.sh auth-broker`, run by both `deploy-hosted-platform.yml` and the `release.yml` deploy steps through `scripts/ops/deploy-env.sh`, which get the same six secrets):
 
 - **A preset's id and secret come together or not at all.** Only one of a pair set is refused, loudly, before anything is deployed or put (`deploy-env.sh` refuses it first, before any target runs; the target refuses it again). Neither set is a clean deploy: the preset stays `not_configured`.
-- **A given pair is put on every run** (rotation is a re-run with the new values), after the Worker exists, on stdin only: never in argv, a file or the log. An unset preset is left alone.
+- **A given pair is put on every run** (rotation is a re-run with the new values), after the Worker exists, and secret values are never placed in argv or printed to logs. Direct deploy mode pipes each value to `wrangler secret put` on stdin only; release candidate upload mode (`DEPLOY_MODE=upload`, used by `deploy-env.sh`) stages the candidate version's secrets in an ephemeral `umask 077` (`0600`) `--secrets-file` JSON file fed via stdin to `jq` and removed unconditionally on exit (success or failure). An unset preset is left alone.
 - **The secret-name read-back is exact.** It accepts only `BROKER_STATE_KEY` and `GOOGLE_CLIENT_SECRET`, plus the pair of each preset whose secrets this run was given, and refuses any other name, extra or missing. To un-configure a preset, delete its two secrets from the Worker (`wrangler secret delete <name> --env <env>`) and from the Environment; a run without a pair that finds its secrets on the Worker fails the read-back.
 
 ## Directory broker: one-time deploy per env (gated)
@@ -582,6 +599,8 @@ Each env has its own GitHub Environment, `hosted-staging-deploy` or `hosted-prod
 | `GITHUB_MCP_CLIENT_SECRET` | Optional, with `GITHUB_MCP_CLIENT_ID`: that GitHub OAuth App's client secret. |
 | `SLACK_MCP_CLIENT_ID` | Optional, with `SLACK_MCP_CLIENT_SECRET`: the client id of the env's Slack app for the Slack MCP connector preset (callback below). Put on `oa-<p>-auth-broker` as a Worker secret. |
 | `SLACK_MCP_CLIENT_SECRET` | Optional, with `SLACK_MCP_CLIENT_ID`: that Slack app's client secret. |
+| `GOOGLE_MCP_CLIENT_ID` | Optional, with `GOOGLE_MCP_CLIENT_SECRET`: the client id of the env's shared Google OAuth Web client for the Google Workspace MCP connector presets (Google Drive, Gmail, Google Calendar; enable `drivemcp.googleapis.com`, `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`, select **"Use this client for an AI-powered agent"** under Google Auth Platform → Clients, and register the three callbacks above). Put on `oa-<p>-auth-broker` as a Worker secret. |
+| `GOOGLE_MCP_CLIENT_SECRET` | Optional, with `GOOGLE_MCP_CLIENT_ID`: that Google Workspace MCP OAuth client's secret. |
 | `ADMIN_IDENTITIES` | The admin allowlist, `email:sub` pairs joined by commas on one line (#1007). The provisioning deploy refuses without it, puts it on `oa-<p>-provisioning` on every run (stdin only, never printed) and checks the secret by name. Never committed. |
 | `GITHUB_CLIENT_ID` | Optional, with `GITHUB_CLIENT_SECRET` (open-artifacts#3087): client id of the env's GitHub OAuth App for brokered GitHub sign-in (`https://auth.<app>/github/callback`). Put on `oa-<p>-auth-broker` as a Worker secret. |
 | `GITHUB_CLIENT_SECRET` | Optional, with `GITHUB_CLIENT_ID`: that GitHub OAuth App's client secret. |

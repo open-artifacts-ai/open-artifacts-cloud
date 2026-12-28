@@ -464,6 +464,36 @@ describe("contract policy parity with hosted runtime", () => {
     }
   });
 
+  it("reserves auth-broker MCP OAuth secret names so tenant Workers cannot bind them (#6066)", () => {
+    const pinned = pinnedContract().data;
+    const brokerOnlySecrets = [
+      "GITHUB_MCP_CLIENT_ID",
+      "GITHUB_MCP_CLIENT_SECRET",
+      "SLACK_MCP_CLIENT_ID",
+      "SLACK_MCP_CLIENT_SECRET",
+      "GOOGLE_MCP_CLIENT_ID",
+      "GOOGLE_MCP_CLIENT_SECRET",
+    ] as const;
+
+    for (const name of brokerOnlySecrets) {
+      expect(RESERVED_HOSTED_BINDING_NAMES.has(name), name).toBe(true);
+      expect(isReservedHostedBindingName(name), name).toBe(true);
+      const next = parseHostedContract(
+        JSON.stringify({
+          ...pinned,
+          bindings: {
+            ...pinned.bindings,
+            [name]: { type: "plain_text" },
+          },
+        }),
+      );
+      expect(
+        compareContracts(pinned, next).filter((c) => c.review),
+        name,
+      ).toEqual([{ table: "bindings", key: name, kind: "add", review: true }]);
+    }
+  });
+
   it("reserves auth-broker sign-in provider credential names so tenant Workers cannot bind them without review (open-artifacts#3087)", () => {
     const pinned = pinnedContract().data;
     const brokerSignInSecrets = [
@@ -475,6 +505,7 @@ describe("contract policy parity with hosted runtime", () => {
       "APPLE_TEAM_ID",
       "APPLE_KEY_ID",
       "APPLE_PRIVATE_KEY",
+      "APPLE_CLIENT_SECRET",
     ] as const;
 
     for (const name of brokerSignInSecrets) {

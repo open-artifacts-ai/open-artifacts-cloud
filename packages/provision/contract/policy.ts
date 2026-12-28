@@ -500,6 +500,8 @@ export const RESERVED_HOSTED_BINDING_NAMES: ReadonlySet<string> = new Set([
   "GITHUB_MCP_CLIENT_SECRET",
   "SLACK_MCP_CLIENT_ID",
   "SLACK_MCP_CLIENT_SECRET",
+  "GOOGLE_MCP_CLIENT_ID",
+  "GOOGLE_MCP_CLIENT_SECRET",
   "REDLINE_ATTEMPT",
   "REDLINE_ROLE",
   "REDLINE_SIGNUP",
@@ -515,6 +517,7 @@ export const RESERVED_HOSTED_BINDING_NAMES: ReadonlySet<string> = new Set([
   "APPLE_TEAM_ID",
   "APPLE_KEY_ID",
   "APPLE_PRIVATE_KEY",
+  "APPLE_CLIENT_SECRET",
 ]);
 
 export function isReservedHostedBindingName(name: string): boolean {

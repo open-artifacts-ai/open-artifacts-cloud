@@ -131,11 +131,7 @@ describe("BrokerGate: allowed calls", () => {
       "/connectors/slack/refresh",
       "/connectors/slack/status",
     ];
-    const signIn3087 = [
-      "/github/redeem",
-      "/microsoft/redeem",
-      "/apple/redeem",
-    ];
+    const signIn3087 = ["/github/redeem", "/microsoft/redeem", "/apple/redeem"];
     const googleWorkspace = [
       "/connectors/google-drive/redeem",
       "/connectors/google-drive/refresh",
@@ -244,13 +240,34 @@ describe("BrokerGate: refusals (nothing reaches a broker)", () => {
       [post(`${AUTH}/connectors/github/callback`, { install: A }), auth],
       [post(`${AUTH}/connectors/slack/authorize`, { install: A }), auth],
       [post(`${AUTH}/connectors/slack/callback`, { install: A }), auth],
+      [post(`${AUTH}/connectors/google-drive/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/google-drive/callback`, { install: A }), auth],
+      [post(`${AUTH}/connectors/gmail/authorize`, { install: A }), auth],
+      [post(`${AUTH}/connectors/gmail/callback`, { install: A }), auth],
+      [
+        post(`${AUTH}/connectors/google-calendar/authorize`, { install: A }),
+        auth,
+      ],
+      [
+        post(`${AUTH}/connectors/google-calendar/callback`, { install: A }),
+        auth,
+      ],
       [post(`${DIR}/connectors/github/redeem`, { install: A }), dir],
       [post(`${DIR}/connectors/slack/refresh`, { install: A }), dir],
       [post(`${DIR}/connectors/github/status`, { install: A }), dir],
       [post(`${DIR}/connectors/slack/status`, { install: A }), dir],
+      [post(`${DIR}/connectors/google-drive/redeem`, { install: A }), dir],
+      [post(`${DIR}/connectors/gmail/refresh`, { install: A }), dir],
+      [post(`${DIR}/connectors/google-calendar/status`, { install: A }), dir],
       [post(`${AUTH}/connectors/unknown/status`, { install: A }), auth],
       [post(`${AUTH}/connectors/github/status?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/connectors/slack/status`), auth],
+      [
+        post(`${AUTH}/connectors/google-drive/status?x=1`, { install: A }),
+        auth,
+      ],
+      [new Request(`${AUTH}/connectors/gmail/status`), auth],
+      [new Request(`${AUTH}/connectors/google-calendar/redeem`), auth],
       [post(`${AUTH}/google/redeem?x=1`, { install: A }), auth],
       [new Request(`${AUTH}/google/redeem`), auth],
       [

@@ -58,6 +58,8 @@
 #   GITHUB_MCP_CLIENT_ID, GITHUB_MCP_CLIENT_SECRET   secrets, optional, as a pair (auth-broker's GitHub
 #                                   connector preset; one without the other is refused)
 #   SLACK_MCP_CLIENT_ID, SLACK_MCP_CLIENT_SECRET     secrets, optional, as a pair (the Slack preset)
+#   GOOGLE_MCP_CLIENT_ID, GOOGLE_MCP_CLIENT_SECRET   secrets, optional, as a pair (the Google Workspace
+#                                   presets: Google Drive, Gmail, Google Calendar)
 #   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET           secrets, optional, as a pair (auth-broker GitHub sign-in, open-artifacts#3087)
 #   MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET     secrets, optional, as a pair (auth-broker Microsoft sign-in; MICROSOFT_CLIENT_ID may also come from .github/hosted/<env>.json BROKER_MICROSOFT_CLIENT_ID, and an existing Cloudflare Worker secret is preserved)
 #   APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_PRIVATE_KEY  secrets, optional, as a 4-tuple (auth-broker Sign in with Apple; APPLE_PRIVATE_KEY is a multi-line PEM)
@@ -331,11 +333,11 @@ check_inputs() {
     case ",$TARGETS," in *",${t%%:*},"*) found=1 ;; esac
     [ -z "$found" ] || [ -n "${!n:-}" ] || { echo "$n is not set; the ${t%%:*} target needs it" >&2; bad=1; }
   done
-  # The auth broker's connector presets (#1080): a preset's OAuth app id and
-  # secret come together or not at all (neither: the preset stays
-  # not_configured). The target refuses a half pair too; refuse here first,
-  # before any target runs.
-  for t in GITHUB SLACK; do
+  # The auth broker's connector presets (#1080, open-artifacts#6066): a preset's
+  # OAuth app id and secret come together or not at all (neither: the preset
+  # stays not_configured). The target refuses a half pair too; refuse here
+  # first, before any target runs.
+  for t in GITHUB SLACK GOOGLE; do
     id="${t}_MCP_CLIENT_ID"
     sec="${t}_MCP_CLIENT_SECRET"
     if { [ -n "${!id:-}" ] && [ -z "${!sec:-}" ]; } || { [ -z "${!id:-}" ] && [ -n "${!sec:-}" ]; }; then

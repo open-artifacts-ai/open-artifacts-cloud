@@ -246,12 +246,18 @@ export function resolveBrokerSignInProviders(
 ): {
   enabled: BrokerSignInProvider[];
   clientIds: Partial<
-    Record<"MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID", string>
+    Record<
+      "MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID",
+      string
+    >
   >;
 } {
   const enabled: BrokerSignInProvider[] = [];
   const clientIds: Partial<
-    Record<"MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID", string>
+    Record<
+      "MICROSOFT_CLIENT_ID" | "GITHUB_CLIENT_ID" | "APPLE_CLIENT_ID",
+      string
+    >
   > = {};
   for (const provider of requested) {
     if (provider === "microsoft") {
@@ -2425,9 +2431,7 @@ export class WfpProvisioner {
     const hasBrokerSignIn = (vars.AUTH_PROVIDERS ?? "")
       .split(",")
       .map((p) => p.trim())
-      .some((p) =>
-        (BROKER_SIGNIN_PROVIDERS as readonly string[]).includes(p),
-      );
+      .some((p) => (BROKER_SIGNIN_PROVIDERS as readonly string[]).includes(p));
     if (
       !this.o.brokerEnabled &&
       (google || vars.GOOGLE_CLIENT_ID !== undefined)

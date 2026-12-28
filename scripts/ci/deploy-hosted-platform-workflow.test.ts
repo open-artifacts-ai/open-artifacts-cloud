@@ -193,6 +193,8 @@ describe("deploy-hosted-platform.yml", () => {
       "GITHUB_MCP_CLIENT_SECRET",
       "GOOGLE_CLIENT_SECRET",
       "GOOGLE_DIRECTORY_CLIENT_SECRET",
+      "GOOGLE_MCP_CLIENT_ID",
+      "GOOGLE_MCP_CLIENT_SECRET",
       "MICROSOFT_CLIENT_ID",
       "MICROSOFT_CLIENT_SECRET",
       "OA_OWNER_EMAIL",
@@ -202,14 +204,16 @@ describe("deploy-hosted-platform.yml", () => {
       "STRIPE_SECRET_KEY",
       "STRIPE_WEBHOOK_SECRET",
     ]);
-    // The connector presets' optional OAuth apps (#1080): the Environment's
-    // own secrets, passed as they are (an unset one is empty, so the preset
-    // stays not_configured).
+    // The connector presets' optional OAuth apps (#1080, open-artifacts#6066):
+    // the Environment's own secrets, passed as they are (an unset one is empty,
+    // so the preset stays not_configured).
     for (const k of [
       "GITHUB_MCP_CLIENT_ID",
       "GITHUB_MCP_CLIENT_SECRET",
       "SLACK_MCP_CLIENT_ID",
       "SLACK_MCP_CLIENT_SECRET",
+      "GOOGLE_MCP_CLIENT_ID",
+      "GOOGLE_MCP_CLIENT_SECRET",
     ])
       expect(env[k]).toBe(`\${{ secrets.${k} }}`);
     // Optional brokered sign-in providers (open-artifacts#3087): passed as

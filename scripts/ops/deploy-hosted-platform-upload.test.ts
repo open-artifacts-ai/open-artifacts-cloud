@@ -174,6 +174,89 @@ describe("deploy-hosted-platform.sh DEPLOY_MODE=upload", () => {
       }
     });
 
+    it("stages GOOGLE_MCP_CLIENT_ID and GOOGLE_MCP_CLIENT_SECRET in a 0600 temp secrets file without leaking to stdout/stderr/argv, and removes it on success and failure (open-artifacts#6066)", () => {
+      const idSentinel = `google-client-id-${MARK}`;
+      const secretSentinel = `google-client-secret-${MARK}`;
+
+      for (const mode of ["success", "failure"] as const) {
+        const s = setup({
+          exists,
+          files:
+            mode === "failure" ? { "fail-upload-auth-broker": "" } : undefined,
+        });
+        const secretsTmp = mkdtempSync(join(s.sb.dir, "secrets-tmp-"));
+        const realWrapper = wrapperStub(s.sb.dir);
+        const spyWrapper = join(s.sb.dir, `spy-wrapper-${mode}.sh`);
+        write(
+          spyWrapper,
+          `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "$STATE/captured-argv"
+printf '%s' "\${SECRETS_FILE:-}" > "$STATE/captured-secrets-path"
+if [ -n "\${SECRETS_FILE:-}" ] && [ -f "$SECRETS_FILE" ]; then
+  (stat -c '%a' "$SECRETS_FILE" 2>/dev/null || stat -f '%Lp' "$SECRETS_FILE") > "$STATE/captured-secrets-mode"
+  cp "$SECRETS_FILE" "$STATE/captured-secrets.json"
+fi
+exec bash "${realWrapper}" "$@"
+`,
+        );
+
+        const r = s.upload("auth-broker", {
+          DEPLOY_WRAPPER: spyWrapper,
+          TMPDIR: secretsTmp,
+          GOOGLE_MCP_CLIENT_ID: idSentinel,
+          GOOGLE_MCP_CLIENT_SECRET: secretSentinel,
+        });
+
+        const capturedPath = readFileSync(
+          join(s.state, "captured-secrets-path"),
+          "utf8",
+        );
+        const capturedMode = readFileSync(
+          join(s.state, "captured-secrets-mode"),
+          "utf8",
+        ).trim();
+        const capturedPayload = JSON.parse(
+          readFileSync(join(s.state, "captured-secrets.json"), "utf8"),
+        ) as Record<string, string>;
+        const capturedArgv = readFileSync(
+          join(s.state, "captured-argv"),
+          "utf8",
+        );
+
+        expect(capturedPath, mode).toBeTruthy();
+        expect(capturedMode, mode).toBe("600");
+        expect(capturedPayload.GOOGLE_MCP_CLIENT_ID, mode).toBe(idSentinel);
+        expect(capturedPayload.GOOGLE_MCP_CLIENT_SECRET, mode).toBe(
+          secretSentinel,
+        );
+        expect(r.uploads, mode).toHaveLength(1);
+        expect(r.uploads[0], mode).toContain(
+          "secrets=BROKER_STATE_KEY,GOOGLE_CLIENT_SECRET,GOOGLE_MCP_CLIENT_ID,GOOGLE_MCP_CLIENT_SECRET",
+        );
+        expect(r.uploads[0], mode).toContain("file=yes");
+
+        const leakedSurface = [r.out, r.err, capturedArgv, ...r.log].join("\n");
+        expect(leakedSurface, mode).not.toContain(idSentinel);
+        expect(leakedSurface, mode).not.toContain(secretSentinel);
+        expect(leakedSurface, mode).not.toContain(MARK);
+        expect(existsSync(capturedPath), `${mode} temp file removed`).toBe(
+          false,
+        );
+        expect(readdirSync(secretsTmp), `${mode} TMPDIR clean`).toEqual([]);
+
+        if (mode === "success") {
+          expect(r.code, r.err).toBe(0);
+          expect(r.err).toBe("");
+          expect(r.writes).toEqual([]);
+          expect(r.id).toMatch(/^ffffffff-ffff-4fff-8fff-0{11}1$/);
+          clean(r);
+        } else {
+          expect(r.code).not.toBe(0);
+          expect(r.id).toBeNull();
+        }
+      }
+    });
+
     it("stages optional GitHub, Microsoft, and Apple secrets (preserving multi-line PEM intact) in a 0600 temp file without leaks, and removes it on success and failure (open-artifacts#3087)", () => {
       const ghId = `gh-id-${MARK}`;
       const ghSecret = `gh-secret-${MARK}`;
