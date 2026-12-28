@@ -171,6 +171,8 @@ jobs:
           GITHUB_MCP_CLIENT_SECRET: ${{ secrets.GITHUB_MCP_CLIENT_SECRET }}
           SLACK_MCP_CLIENT_ID: ${{ secrets.SLACK_MCP_CLIENT_ID }}
           SLACK_MCP_CLIENT_SECRET: ${{ secrets.SLACK_MCP_CLIENT_SECRET }}
+          GOOGLE_MCP_CLIENT_ID: ${{ secrets.GOOGLE_MCP_CLIENT_ID }}
+          GOOGLE_MCP_CLIENT_SECRET: ${{ secrets.GOOGLE_MCP_CLIENT_SECRET }}
           # The admin allowlist, `email:sub,...` (#1007): only the provisioning
           # target reads it, and refuses without it.
           ADMIN_IDENTITIES: ${{ secrets.ADMIN_IDENTITIES }}

@@ -517,12 +517,14 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
     expect(w.jobs.prod["continue-on-error"]).toBeUndefined();
   });
 
-  it("every deploy-env.sh step passes the connector presets' four optional Environment secrets, as deploy-hosted-platform.yml does (#1080)", () => {
+  it("every deploy-env.sh step passes the connector presets' six optional Environment secrets, as deploy-hosted-platform.yml does (#1080, open-artifacts#6066)", () => {
     const NAMES = [
       "GITHUB_MCP_CLIENT_ID",
       "GITHUB_MCP_CLIENT_SECRET",
       "SLACK_MCP_CLIENT_ID",
       "SLACK_MCP_CLIENT_SECRET",
+      "GOOGLE_MCP_CLIENT_ID",
+      "GOOGLE_MCP_CLIENT_SECRET",
     ];
     const manual = parse(
       readFileSync(join(DIR, "deploy-hosted-platform.yml"), "utf8"),
