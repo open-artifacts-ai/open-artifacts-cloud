@@ -15,7 +15,10 @@ import {
 import { INSTALL_ID_RE } from "@oa/provisioning-contract";
 import { configuredSignupProviders } from "../auth/signup-providers.js";
 import type { Env } from "../env.js";
-import { stagingMultiWorkspaceEnabled } from "../facts.js";
+import {
+  paidMultiWorkspaceEnabled,
+  stagingMultiWorkspaceEnabled,
+} from "../facts.js";
 import type { Principal } from "../principal.js";
 import { CLIENT_JS } from "./client.js";
 import { CONTACT_HTML, CONTACT_JS } from "./contact-page.js";
@@ -68,6 +71,15 @@ const SPLIT_HTML = splitScreen({
   body: '<noscript><div class="ns"><h1>Sign up or log in</h1><p class="lead">This page needs JavaScript to log you in and create your workspace.</p></div></noscript>',
 });
 const QUIET_HTML = `<div class="tiles quiet" id="quiet-shell"><div class="tile q"><header class="qh">${WORDMARK}</header><main class="body" id="quiet-app"></main>${FOOT}</div></div>`;
+const PLUS_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
+const CHEV_R_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
+const CHEV_L_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>';
+const ARROW_R_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>';
+
 const HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -88,6 +100,10 @@ ${SPLIT_HTML.replace('<div class="tiles">', '<div class="tiles" id="split-shell"
 <template id="i-go">${GO_ICON}</template>
 <template id="i-info">${INFO_ICON}</template>
 <template id="i-check">${CHECK_ICON}</template>
+<template id="i-plus">${PLUS_ICON}</template>
+<template id="i-chev-r">${CHEV_R_ICON}</template>
+<template id="i-chev-l">${CHEV_L_ICON}</template>
+<template id="i-arrow-r">${ARROW_R_ICON}</template>
 <script src="/scene.js"></script>
 <script src="/app.js"></script>
 </body>
@@ -170,8 +186,16 @@ function isPinnedSignupEnabled(env: Env): boolean {
   );
 }
 
+async function isPaidMultiWorkspaceConfigEnabled(env: Env): Promise<boolean> {
+  return (
+    env.SIGNUP_WORKSPACE_CHOOSER === "1" &&
+    (await paidMultiWorkspaceEnabled(env))
+  );
+}
+
 /** `open` is false while SIGNUPS_ENABLED is "false"; "test-users" and "invite" show the form. */
-export function signupConfig(env: Env): Response {
+export async function signupConfig(env: Env): Promise<Response> {
+  const paidMultiWorkspace = await isPaidMultiWorkspaceConfigEnabled(env);
   return json(
     {
       open: env.SIGNUPS_ENABLED !== "false",
@@ -185,6 +209,7 @@ export function signupConfig(env: Env): Response {
       providers: configuredSignupProviders(env),
       workspaceChooser: env.SIGNUP_WORKSPACE_CHOOSER === "1",
       ...(isPinnedSignupEnabled(env) ? { pinnedSignup: true } : {}),
+      ...(paidMultiWorkspace ? { paidMultiWorkspace: true } : {}),
     },
     200,
     { "cache-control": "no-store" },

@@ -283,7 +283,7 @@ async function route(
     const page = signupStatic(req, path);
     if (page) return page;
     if (req.method === "GET" && path === "/api/v1/config")
-      return signupConfig(env);
+      return guard(() => signupConfig(env));
     const auth = signupAuthRoute(req, env, path, signin);
     if (auth) return guard(() => auth);
     if (req.method === "GET" && path === "/api/v1/signup") {

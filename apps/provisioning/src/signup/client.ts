@@ -10,7 +10,11 @@ export const CLIENT_JS = String.raw`(function () {
   var quietShell = null;
   var quietRoot = null;
   var S = {
-    cfg: null, me: null, signup: null, pinnedInstallId: null, workspaces: [], canCreate: true, view: "loading",
+    cfg: null, me: null, signup: null, pinnedInstallId: null, workspaces: [], canCreate: true,
+    trialEligible: true, ownedCount: 0,
+    paidIntentId: null, paidCancelled: false, paidIntent: null,
+    paidPlan: "solo", paidInterval: "month", paidSeats: 1, paidErr: "", paidNotice: "",
+    view: "loading",
     slug: "", avail: null, availSlug: "", seq: 0,
     gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "auto", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
   };
@@ -18,6 +22,12 @@ export const CLIENT_JS = String.raw`(function () {
   // fallback, when the automatic hand-off has not left the page.
   var FALLBACK_MS = 3000;
   var SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+  var PAID_INTENT_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+  var MAX_TEAM_SEATS = 500;
+  var PAID_PRICES = {
+    solo: { month: 5, year: 50 },
+    team: { month: 10, year: 100 }
+  };
 
   function h(tag, props, kids) {
     var el = document.createElement(tag);
@@ -58,6 +68,23 @@ export const CLIENT_JS = String.raw`(function () {
   function host(slug) { return slug + "." + S.cfg.appDomain; }
   function chooserEnabled() { return !!(S.cfg && S.cfg.workspaceChooser); }
   function pinnedSignupEnabled() { return !!(S.cfg && S.cfg.pinnedSignup === true); }
+  function paidMultiWorkspaceEnabled() { return !!(S.cfg && S.cfg.paidMultiWorkspace === true); }
+  function clearPaidIntentUrl() {
+    try {
+      var q = new URLSearchParams(window.location.search);
+      if (!q.has("paid_intent") && !q.has("cancelled")) return;
+      q.delete("paid_intent");
+      q.delete("cancelled");
+      var qs = q.toString();
+      window.history.replaceState(window.history.state, "", qs ? "/?" + qs : "/");
+    } catch (e) {}
+  }
+  function isSafeCheckoutUrl(raw) {
+    try {
+      var u = new URL(raw);
+      return u.protocol === "https:" && !u.username && !u.password;
+    } catch (e) { return false; }
+  }
   function rid() {
     var a = new Uint8Array(18);
     crypto.getRandomValues(a);
@@ -77,13 +104,27 @@ export const CLIENT_JS = String.raw`(function () {
     if (splitShell) splitShell.hidden = false;
     root.replaceChildren(panel);
   }
-  function quiet(panel) {
+  function quiet(panel, opts) {
     var tpl = document.getElementById("t-quiet");
     if (!tpl || !splitShell || !splitShell.parentNode) { shell(panel); return; }
     if (!quietShell) {
       quietShell = tpl.content.firstElementChild.cloneNode(true);
       quietRoot = quietShell.querySelector("#quiet-app");
       splitShell.parentNode.appendChild(quietShell);
+    }
+    var isPmw = !!(opts && opts.pmw);
+    quietShell.className = isPmw ? "tiles quiet pmw" : "tiles quiet";
+    quietRoot.className = isPmw && opts.wide ? "body pmw-wide" : "body";
+    var qh = quietShell.querySelector(".qh");
+    if (qh) {
+      var existingAside = qh.querySelector(".pmw-aside");
+      if (existingAside) existingAside.parentNode.removeChild(existingAside);
+      if (isPmw && S.me) {
+        qh.appendChild(h("div", { class: "pmw-aside" }, [
+          h("span", { class: "pmw-email", title: S.me.email }, [S.me.email]),
+          h("button", { type: "button", class: "pmw-signout", onclick: signOut }, ["Sign out"])
+        ]));
+      }
     }
     splitShell.hidden = true;
     quietRoot.replaceChildren(panel);
@@ -250,6 +291,527 @@ export const CLIENT_JS = String.raw`(function () {
     ]));
   }
 
+  // ---------- Phase 2 paid multi-workspace screens (cloud#1175, DoR HT1D41UweK1f8uqv v4) ----------
+  function workspaceInitials(label) {
+    var parts = String(label || "?").trim().split(/[\s-]+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0].slice(0, 1) + parts[1].slice(0, 1)).toUpperCase();
+    return String(label || "?").slice(0, 1).toUpperCase();
+  }
+  function workspaceIconClass(w) {
+    if (!w.owned) return "ic pmw-mem";
+    if (w.tier === "team" || w.tier === "business") return "ic pmw-accent";
+    return "ic";
+  }
+  function workspaceTierLabel(tier) {
+    if (tier === "solo") return "Solo";
+    if (tier === "team") return "Team";
+    if (tier === "business") return "Business";
+    return "";
+  }
+  function workspaceBadge(w) {
+    if (w.status === "paused") return h("span", { class: "pmw-badge pmw-paused" }, ["Paused"]);
+    var role = w.owned ? "Owner" : "Member";
+    var tier = workspaceTierLabel(w.tier);
+    return h("span", { class: "pmw-badge" }, [tier ? tier + " \u00b7 " + role : role]);
+  }
+  function startCreateAnother() {
+    clearPaidIntentUrl();
+    S.pinnedInstallId = null;
+    S.paidIntentId = null;
+    S.paidCancelled = false;
+    S.paidIntent = null;
+    S.slug = "";
+    S.avail = null;
+    S.availSlug = "";
+    S.err = "";
+    S.paidErr = "";
+    S.paidNotice = "";
+    S.edited = false;
+    if (S.trialEligible === false) {
+      S.paidPlan = "solo";
+      S.paidInterval = "month";
+      S.paidSeats = 1;
+      S.step = "paid-create";
+    } else {
+      S.step = "address";
+    }
+    route();
+  }
+
+  function viewReturning() {
+    var w = S.workspaces[0];
+    var paused = w.status === "paused";
+    var label = w.name || w.slug;
+    quiet(h("div", { class: "panel" }, [
+      h("h1", {}, ["Welcome back"]),
+      h("p", { class: "lead" }, [
+        "You are signed in as ", h("b", {}, [S.me.email]),
+        ". Open your workspace to pick up where you left off."
+      ]),
+      h("div", { class: "ws", "aria-label": "Your workspace" }, [
+        h("div", { class: paused ? "w off" : "w" }, [
+          h("div", { class: workspaceIconClass(w), "aria-hidden": "true" }, [workspaceInitials(label)]),
+          h("div", { class: "pmw-meta" }, [
+            h("div", { class: "n" }, [label]),
+            h("div", { class: "h" }, [w.host])
+          ]),
+          h("div", { class: "pmw-right" }, [workspaceBadge(w)])
+        ])
+      ]),
+      h("div", { class: "stack" }, [
+        h("button", {
+          type: "button",
+          class: "b pri",
+          onclick: function () { openWorkspace(w); }
+        }, [h("span", {}, ["Continue to " + w.host]), icon("arrow-r")])
+      ]),
+      S.canCreate
+        ? h("div", { class: "pmw-sec-row" }, [
+            h("button", {
+              type: "button",
+              class: "pmw-lk-btn",
+              onclick: startCreateAnother
+            }, [icon("plus"), h("span", {}, ["Create another workspace"])])
+          ])
+        : null
+    ]), { pmw: true });
+  }
+
+  function viewPaidChoose() {
+    var list = S.workspaces || [];
+    var rows = list.map(function (w) {
+      var paused = w.status === "paused";
+      var label = w.name || w.slug;
+      return h("button", {
+        type: "button",
+        class: paused ? "w off" : "w",
+        role: "listitem",
+        onclick: function () { openWorkspace(w); }
+      }, [
+        h("div", { class: workspaceIconClass(w), "aria-hidden": "true" }, [workspaceInitials(label)]),
+        h("div", { class: "pmw-meta" }, [
+          h("div", { class: "n" }, [label]),
+          h("div", { class: "h" }, [w.host])
+        ]),
+        h("div", { class: "pmw-right" }, [
+          workspaceBadge(w),
+          h("span", { class: "go", "aria-hidden": "true" }, [icon("chev-r")])
+        ])
+      ]);
+    });
+    quiet(h("div", { class: "panel" }, [
+      h("h1", {}, ["Choose a workspace"]),
+      h("p", { class: "lead" }, [
+        "You belong to ", h("b", {}, [list.length + " workspaces"]),
+        " as ", h("b", {}, [S.me.email]), "."
+      ]),
+      h("div", { class: "ws", role: "list", "aria-label": "Your workspaces" }, rows),
+      S.canCreate ? h("div", { class: "pmw-divider" }) : null,
+      S.canCreate
+        ? h("button", {
+            type: "button",
+            class: "pmw-create",
+            onclick: startCreateAnother
+          }, [icon("plus"), h("span", {}, ["Create another workspace"])])
+        : null
+    ]), { pmw: true });
+  }
+
+  function canPaidCheckout() {
+    return !!S.me && S.avail === "ok" && S.availSlug === S.slug && !S.busy &&
+      (!S.cfg.turnstileSiteKey || !!S.token) && !!S.cfg.turnstileSiteKey;
+  }
+
+  function paintPaidAvail() {
+    if (!refs.paidHelp || !refs.paidBox) return;
+    var s = S.slug, a = S.avail;
+    var cls = "hp", box = "in";
+    var kids = [];
+    if (!s) {
+      kids = [h("span", {}, ["Use lowercase letters, numbers, and hyphens."])];
+    } else if (a === null || S.availSlug !== s) {
+      kids = [h("span", {}, ["Checking..."])];
+    } else if (a === "ok") {
+      cls += " ok";
+      kids = [icon("check"), h("span", {}, [host(s) + " is available"])];
+    } else if (a === "taken") {
+      cls += " bad"; box += " err";
+      kids = [icon("info"), h("span", {}, [host(s) + " is already taken."])];
+    } else if (a === "cooling") {
+      cls += " bad"; box += " err";
+      kids = [icon("info"), h("span", {}, [host(s) + " was used recently and isn't available yet. Try another name."])];
+    } else if (a === "reserved") {
+      cls += " bad"; box += " err";
+      kids = [icon("info"), h("span", {}, [host(s) + " is reserved. Try another name."])];
+    } else if (a === "rate_limited") {
+      cls += " bad";
+      kids = [icon("info"), h("span", {}, ["Too many checks. Wait a moment."])];
+    } else if (a === "error") {
+      cls += " bad";
+      kids = [icon("info"), h("span", {}, ["Couldn't check that address. Try again."])];
+    } else {
+      cls += " bad"; box += " err";
+      kids = [icon("info"), h("span", {}, ["Use 1 to 32 lowercase letters, numbers, or hyphens."])];
+    }
+    refs.paidHelp.className = cls;
+    refs.paidHelp.replaceChildren.apply(refs.paidHelp, kids);
+    refs.paidBox.className = box;
+    paintPaidSubmit();
+  }
+
+  function checkPaidSlug(immediate) {
+    var s = S.slug;
+    S.avail = null;
+    clearTimeout(timer);
+    if (!s) { paintPaidAvail(); return; }
+    if (!SLUG_RE.test(s) || s.slice(2, 4) === "--") {
+      S.avail = "invalid"; S.availSlug = s; paintPaidAvail(); return;
+    }
+    paintPaidAvail();
+    var n = ++S.seq;
+    function run() {
+      api("GET", "/api/v1/slugs/" + encodeURIComponent(s)).then(function (r) {
+        if (n !== S.seq || S.view !== "paid-create") return;
+        S.availSlug = s;
+        if (r.status === 200 && r.body) S.avail = r.body.status;
+        else if (r.code === "rate_limited") S.avail = "rate_limited";
+        else if (r.status === 401) { S.me = null; S.notice = NOTICES.expired; route(); return; }
+        else S.avail = "error";
+        paintPaidAvail();
+      }, function () {
+        if (n !== S.seq || S.view !== "paid-create") return;
+        S.availSlug = s; S.avail = "error"; paintPaidAvail();
+      });
+    }
+    if (immediate) run();
+    else timer = setTimeout(run, 300);
+  }
+
+  function paintPaidPricing() {
+    if (!refs.soloCard) return;
+    var isYear = S.paidInterval === "year";
+    refs.btnMonth.setAttribute("aria-pressed", isYear ? "false" : "true");
+    refs.btnYear.setAttribute("aria-pressed", isYear ? "true" : "false");
+
+    refs.priceSolo.textContent = isYear ? "$" + PAID_PRICES.solo.year : "$" + PAID_PRICES.solo.month;
+    refs.unitSolo.textContent = isYear ? "/yr" : "/mo";
+    refs.billSolo.textContent = isYear ? "Billed yearly" : "Billed monthly";
+    refs.priceTeam.textContent = isYear ? "$" + PAID_PRICES.team.year : "$" + PAID_PRICES.team.month;
+    refs.unitTeam.textContent = isYear ? "/creator/yr" : "/creator/mo";
+    refs.billTeam.textContent = isYear ? "Billed yearly" : "Billed monthly";
+
+    var isTeam = S.paidPlan === "team";
+    refs.soloCard.className = "pmw-plan-card" + (isTeam ? "" : " selected");
+    refs.soloCard.setAttribute("aria-checked", isTeam ? "false" : "true");
+    refs.teamCard.className = "pmw-plan-card" + (isTeam ? " selected" : "");
+    refs.teamCard.setAttribute("aria-checked", isTeam ? "true" : "false");
+
+    refs.seatRow.hidden = !isTeam;
+    refs.seatCount.textContent = String(S.paidSeats);
+    refs.seatDec.disabled = S.paidSeats <= 1;
+    refs.seatInc.disabled = S.paidSeats >= MAX_TEAM_SEATS;
+
+    var p = PAID_PRICES[isTeam ? "team" : "solo"];
+    var unitName = isTeam ? "Team" : "Solo";
+    var intervalName = isYear ? "Yearly" : "Monthly";
+    var qty = isTeam ? S.paidSeats : 1;
+    var total = (isYear ? p.year : p.month) * qty;
+    var creatorWord = isTeam ? (" \u00b7 " + S.paidSeats + (S.paidSeats === 1 ? " creator" : " creators")) : "";
+    refs.summaryLabel.textContent = unitName + " \u00b7 " + intervalName + creatorWord;
+    refs.summaryTotal.textContent = "$" + total + (isYear ? "/yr billed today" : "/mo billed today");
+  }
+
+  function paintPaidSubmit() {
+    if (!refs.paidBtn) return;
+    refs.paidBtn.disabled = !canPaidCheckout();
+    if (S.busy) {
+      refs.paidBtn.className = "b pri busy";
+      refs.paidBtn.setAttribute("aria-busy", "true");
+      refs.paidBtn.replaceChildren(h("span", { class: "spin", "aria-hidden": "true" }), h("span", {}, ["Opening checkout..."]));
+    } else {
+      refs.paidBtn.className = "b pri";
+      refs.paidBtn.removeAttribute("aria-busy");
+      refs.paidBtn.replaceChildren(h("span", {}, ["Continue to checkout"]), icon("arrow-r"));
+    }
+    refs.paidErr.replaceChildren();
+    var msg = S.paidErr;
+    if (S.me && !S.cfg.turnstileSiteKey) msg = "Checkout is temporarily unavailable. Please try again in a moment.";
+    if (msg) refs.paidErr.appendChild(note("bad", msg));
+  }
+
+  function submitPaidCheckout() {
+    if (!canPaidCheckout()) return;
+    S.busy = true;
+    S.paidErr = "";
+    paintPaidSubmit();
+    var slug = S.slug;
+    var seatCount = S.paidPlan === "team" ? S.paidSeats : 1;
+    api("POST", "/api/v1/signup/paid-checkout", {
+      slug: slug,
+      tier: S.paidPlan,
+      interval: S.paidInterval,
+      seatCount: seatCount,
+      turnstile: S.token
+    }).then(function (r) {
+      S.busy = false;
+      if (r.status === 201 && r.body && typeof r.body.checkoutUrl === "string" && isSafeCheckoutUrl(r.body.checkoutUrl)) {
+        window.location.assign(r.body.checkoutUrl);
+        return;
+      }
+      resetTurnstile();
+      if (r.status === 401) { S.me = null; S.notice = NOTICES.expired; route(); return; }
+      if (r.code === "signups_closed") { S.view = "closed"; render(); return; }
+      if (r.status === 409 || r.code === "slug_taken") {
+        S.avail = r.message === "slug_cooling" ? "cooling" : "taken";
+        S.availSlug = slug;
+        S.paidErr = "That address is already taken. Try a different one.";
+        paintPaidAvail();
+        return;
+      }
+      if (r.code && CREATE_ERR[r.code]) {
+        S.paidErr = CREATE_ERR[r.code];
+        paintPaidSubmit();
+        return;
+      }
+      S.paidErr = "Checkout is temporarily unavailable. Please try again in a moment.";
+      paintPaidSubmit();
+    }, function () {
+      S.busy = false;
+      resetTurnstile();
+      S.paidErr = "Checkout is temporarily unavailable. Please try again in a moment.";
+      paintPaidSubmit();
+    });
+  }
+
+  function viewPaidCreate() {
+    var inp = h("input", {
+      type: "text", id: "paid-slug", autocomplete: "off", autocapitalize: "none",
+      spellcheck: "false", placeholder: "your-team", maxlength: "32",
+      "aria-describedby": "paid-slug-hp", value: S.slug
+    });
+    inp.addEventListener("input", function () {
+      S.slug = inp.value.trim().toLowerCase();
+      S.paidErr = "";
+      checkPaidSlug(false);
+    });
+    inp.addEventListener("keydown", function (e) { if (e.key === "Enter") submitPaidCheckout(); });
+    refs.paidInp = inp;
+    refs.paidBox = h("div", { class: "in" }, [inp, h("span", { class: "suf" }, ["." + S.cfg.appDomain])]);
+    refs.paidHelp = h("p", { class: "hp", id: "paid-slug-hp", "aria-live": "polite" });
+
+    refs.btnMonth = h("button", {
+      type: "button", "aria-pressed": "true",
+      onclick: function () { S.paidInterval = "month"; paintPaidPricing(); }
+    }, ["Monthly"]);
+    refs.btnYear = h("button", {
+      type: "button", "aria-pressed": "false",
+      onclick: function () { S.paidInterval = "year"; paintPaidPricing(); }
+    }, [h("span", {}, ["Yearly"]), h("span", { class: "pmw-seg-save" }, ["2 months free"])]);
+
+    refs.priceSolo = h("span", { class: "pmw-plan-price" }, ["$5"]);
+    refs.unitSolo = h("span", { class: "pmw-plan-unit" }, ["/mo"]);
+    refs.billSolo = h("span", { class: "pmw-plan-bill" }, ["Billed monthly"]);
+    refs.soloCard = h("button", {
+      type: "button", class: "pmw-plan-card selected", role: "radio", "aria-checked": "true",
+      onclick: function () { S.paidPlan = "solo"; paintPaidPricing(); }
+    }, [
+      h("div", { class: "pmw-plan-top" }, [
+        h("span", { class: "pmw-plan-name" }, ["Solo"]),
+        h("span", { class: "pmw-plan-radio", "aria-hidden": "true" })
+      ]),
+      h("div", { class: "pmw-plan-price-row" }, [refs.priceSolo, refs.unitSolo]),
+      refs.billSolo,
+      h("div", { class: "pmw-plan-meta" }, ["Per account. 200 AI credits/mo. Viewers free."])
+    ]);
+
+    refs.priceTeam = h("span", { class: "pmw-plan-price" }, ["$10"]);
+    refs.unitTeam = h("span", { class: "pmw-plan-unit" }, ["/creator/mo"]);
+    refs.billTeam = h("span", { class: "pmw-plan-bill" }, ["Billed monthly"]);
+    refs.teamCard = h("button", {
+      type: "button", class: "pmw-plan-card", role: "radio", "aria-checked": "false",
+      onclick: function () { S.paidPlan = "team"; paintPaidPricing(); }
+    }, [
+      h("div", { class: "pmw-plan-top" }, [
+        h("span", { class: "pmw-plan-name" }, ["Team"]),
+        h("span", { class: "pmw-plan-radio", "aria-hidden": "true" })
+      ]),
+      h("div", { class: "pmw-plan-price-row" }, [refs.priceTeam, refs.unitTeam]),
+      refs.billTeam,
+      h("div", { class: "pmw-plan-meta" }, ["Per creator. 400 AI credits/creator/mo. Invite members and share folders."])
+    ]);
+
+    refs.seatDec = h("button", {
+      type: "button", "aria-label": "Decrease creators",
+      onclick: function () { if (S.paidSeats > 1) { S.paidSeats -= 1; paintPaidPricing(); } }
+    }, ["-"]);
+    refs.seatCount = h("span", {}, [String(S.paidSeats)]);
+    refs.seatInc = h("button", {
+      type: "button", "aria-label": "Increase creators",
+      onclick: function () { if (S.paidSeats < MAX_TEAM_SEATS) { S.paidSeats += 1; paintPaidPricing(); } }
+    }, ["+"]);
+    refs.seatRow = h("div", { class: "pmw-seat-row", hidden: true }, [
+      h("div", {}, [
+        h("div", { class: "pmw-seat-label" }, ["Creators"]),
+        h("div", { class: "pmw-seat-sub" }, ["Viewers and commenters are always free"])
+      ]),
+      h("div", { class: "pmw-stepper", role: "group", "aria-label": "Creator count" }, [
+        refs.seatDec, refs.seatCount, refs.seatInc
+      ])
+    ]);
+
+    refs.summaryLabel = h("span", {}, ["Solo \u00b7 Monthly"]);
+    refs.summaryTotal = h("strong", {}, ["$5/mo billed today"]);
+    refs.ts = h("div", { class: "ts" });
+    refs.paidErr = h("div", { "aria-live": "polite" });
+    refs.paidBtn = h("button", {
+      type: "button", class: "b pri", onclick: submitPaidCheckout
+    }, [h("span", {}, ["Continue to checkout"]), icon("arrow-r")]);
+
+    quiet(h("div", { class: "panel" }, [
+      S.workspaces.length > 0
+        ? h("button", {
+            type: "button",
+            class: "pmw-back",
+            onclick: function () {
+              clearPaidIntentUrl();
+              S.step = "auto";
+              S.paidErr = "";
+              S.paidNotice = "";
+              route();
+            }
+          }, [icon("chev-l"), h("span", {}, ["Back to workspaces"])])
+        : null,
+      h("h1", {}, ["Create a new workspace"]),
+      h("p", { class: "lead" }, ["Choose an address and plan for your additional workspace."]),
+      note("info", "Your free trial has already been used on this account. Additional workspaces start billed immediately."),
+      S.paidNotice ? note("bad", S.paidNotice) : null,
+      h("div", { class: "f" }, [
+        h("label", { for: "paid-slug" }, ["Workspace address"]),
+        refs.paidBox,
+        refs.paidHelp
+      ]),
+      h("div", { class: "pmw-plan-section" }, [
+        h("div", { class: "pmw-plan-head" }, [
+          h("span", { class: "pmw-plan-head-lbl" }, ["Plan"]),
+          h("div", { class: "pmw-seg", role: "group", "aria-label": "Billing interval" }, [
+            refs.btnMonth, refs.btnYear
+          ])
+        ]),
+        h("div", { class: "pmw-plan-grid", role: "radiogroup", "aria-label": "Select a plan" }, [
+          refs.soloCard, refs.teamCard
+        ]),
+        refs.seatRow
+      ]),
+      h("div", { class: "pmw-summary" }, [refs.summaryLabel, refs.summaryTotal]),
+      refs.paidErr,
+      refs.ts,
+      h("div", { class: "stack" }, [refs.paidBtn]),
+      h("p", { class: "fine" }, [
+        "Your address is held for 30 minutes while you complete checkout. Each workspace is billed separately so canceling one never affects another."
+      ])
+    ]), { pmw: true, wide: true });
+
+    paintPaidPricing();
+    paintPaidSubmit();
+    mountTurnstile(paintPaidSubmit);
+    if (S.slug) checkPaidSlug(true);
+    else paintPaidAvail();
+    inp.focus();
+  }
+
+  function openPaidWorkspace(hostName, installId) {
+    var plain = "https://" + hostName + "/";
+    api("POST", "/auth/open", installId ? { installId: installId } : null).then(function (r) {
+      var u = r.status === 200 && r.body && typeof r.body.url === "string" ? r.body.url : plain;
+      window.location.assign(u);
+    }, function () { window.location.assign(plain); });
+  }
+
+  function viewPaidSetup() {
+    var intent = S.paidIntent;
+    if (!intent) { route(); return; }
+    var st = intent.status;
+    var slug = intent.slug || "";
+    var hostName = intent.host || (slug ? host(slug) : "");
+    if (st === "ready") {
+      clearPaidIntentUrl();
+      var btn = h("a", {
+        class: "b btn pri cta",
+        href: "https://" + hostName + "/",
+        onclick: function (ev) {
+          ev.preventDefault();
+          openPaidWorkspace(hostName, intent.installId || null);
+        }
+      }, ["Open your workspace"]);
+      var panel = h("div", { class: "panel", "aria-live": "polite" }, [
+        h("h1", {}, ["Ready. Opening ", slug, "\u2026"]),
+        h("div", { class: "state" }, [
+          h("p", { class: "lab" }, ["Ready"]),
+          h("ul", { class: "steps" }, [
+            step("done", "Payment confirmed"),
+            step("done", "Create your workspace"),
+            step("done", "Send your welcome email")
+          ])
+        ])
+      ]);
+      shell(panel);
+      if (!S.openStarted) {
+        S.openStarted = true;
+        openPaidWorkspace(hostName, intent.installId || null);
+        S.auto = true;
+        S.fbT = setTimeout(function () {
+          S.fbT = null;
+          if (S.view === "paid-setup" && S.auto && document.body.contains(panel)) panel.appendChild(btn);
+        }, FALLBACK_MS);
+      }
+      return;
+    }
+    if (st === "failed") {
+      clearPaidIntentUrl();
+      shell(h("div", { class: "panel", "aria-live": "polite" }, [
+        h("h1", {}, ["We couldn't set up ", slug || "your workspace"]),
+        note("bad", "We couldn't finish setting up your workspace. Please contact support."),
+        h("div", { class: "stack" }, [
+          h("a", { class: "b btn sec", href: "mailto:" + HELP_EMAIL }, ["Email support"]),
+          S.workspaces.length > 0
+            ? h("button", {
+                class: "b btn sec",
+                type: "button",
+                onclick: function () {
+                  S.paidIntentId = null; S.paidIntent = null; S.step = "auto"; route();
+                }
+              }, ["Back to workspaces"])
+            : null
+        ])
+      ]));
+      return;
+    }
+    var pendingPayment = st === "payment_pending" || st === "pending_checkout" || st === "checkout_open";
+    refs.live = h("div", { role: "status" });
+    var heading = pendingPayment ? "Confirming your payment" : "Setting up " + slug;
+    var leadText = pendingPayment
+      ? "Your workspace will open automatically as soon as payment clears. You can safely close this tab and check back later."
+      : SETUP_LEAD;
+    var stepsList = pendingPayment
+      ? [
+          step("done", "Address held"),
+          step("now", "Confirming payment"),
+          step("todo", "Creating your workspace")
+        ]
+      : [
+          step("done", "Payment confirmed"),
+          step("now", "Creating your workspace"),
+          step("todo", "Sending your welcome email")
+        ];
+    shell(h("div", { class: "panel ld", "aria-live": "polite" }, [
+      h("h1", {}, [heading]),
+      h("p", { class: "lead" }, [leadText]),
+      refs.live,
+      h("ul", { class: "steps" }, stepsList)
+    ]));
+    paintLive();
+  }
+
   // ---------- private beta (design: waitlist screens, #2096) ----------
   var NOTE_MAX = 280, NOTE_NEAR = 40;
   function viewJoin() {
@@ -335,7 +897,7 @@ export const CLIENT_JS = String.raw`(function () {
     paintAvail();
     paintChips();
     paintCreate();
-    mountTurnstile();
+    mountTurnstile(paintCreate);
     inp.focus();
     loadChips();
   }
@@ -474,16 +1036,17 @@ export const CLIENT_JS = String.raw`(function () {
     }
   }
 
-  function mountTurnstile() {
+  function mountTurnstile(onToken) {
     S.widget = null;
-    if (S.view !== "address" || !S.me || !S.cfg.turnstileSiteKey || !refs.ts) return;
+    var cb = onToken || paintCreate;
+    if ((S.view !== "address" && S.view !== "paid-create") || !S.me || !S.cfg.turnstileSiteKey || !refs.ts) return;
     function render() {
       if (!window.turnstile || !document.body.contains(refs.ts)) return;
       S.widget = window.turnstile.render(refs.ts, {
         sitekey: S.cfg.turnstileSiteKey, action: "signup",
-        callback: function (t) { S.token = t; paintCreate(); },
-        "expired-callback": function () { S.token = null; paintCreate(); },
-        "error-callback": function () { S.token = null; paintCreate(); }
+        callback: function (t) { S.token = t; cb(); },
+        "expired-callback": function () { S.token = null; cb(); },
+        "error-callback": function () { S.token = null; cb(); }
       });
     }
     if (window.turnstile) { render(); return; }
@@ -573,7 +1136,11 @@ export const CLIENT_JS = String.raw`(function () {
 
   function signOut() {
     return api("POST", "/auth/logout").then(function () {
-      S.me = null; S.signup = null; S.pinnedInstallId = null; S.workspaces = []; S.canCreate = true; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
+      clearPaidIntentUrl();
+      S.me = null; S.signup = null; S.pinnedInstallId = null; S.workspaces = []; S.canCreate = true;
+      S.trialEligible = true; S.ownedCount = 0; S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
+      S.paidPlan = "solo"; S.paidInterval = "month"; S.paidSeats = 1; S.paidErr = ""; S.paidNotice = "";
+      S.slug = ""; S.avail = null; S.availSlug = ""; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
     });
   }
   function startOver() {
@@ -807,12 +1374,87 @@ export const CLIENT_JS = String.raw`(function () {
   }
 
   function loadWorkspaces() {
-    if (!chooserEnabled()) { S.workspaces = []; S.canCreate = true; return Promise.resolve(); }
+    if (!chooserEnabled()) { S.workspaces = []; S.canCreate = true; S.trialEligible = true; S.ownedCount = 0; return Promise.resolve(); }
     var activeInvite = S.cfg && S.cfg.referralInvites && S.inviteCode ? S.inviteCode : null;
     return api("GET", "/api/v1/signup/workspaces", null, activeInvite ? { "x-oa-invite-code": activeInvite } : null).then(function (r) {
       S.workspaces = r.status === 200 && r.body && Array.isArray(r.body.workspaces) ? r.body.workspaces : [];
       S.canCreate = r.status === 200 && r.body && typeof r.body.canCreate === "boolean" ? r.body.canCreate : true;
-    }, function () { S.workspaces = []; S.canCreate = true; });
+      S.trialEligible = r.status === 200 && r.body && typeof r.body.trialEligible === "boolean" ? r.body.trialEligible : true;
+      S.ownedCount = r.status === 200 && r.body && typeof r.body.ownedCount === "number"
+        ? r.body.ownedCount
+        : S.workspaces.filter(function (w) { return !!w.owned; }).length;
+    }, function () { S.workspaces = []; S.canCreate = true; S.trialEligible = true; S.ownedCount = 0; });
+  }
+  function loadPaidIntent(intentId) {
+    if (!intentId) { S.paidIntent = null; return Promise.resolve("none"); }
+    return api("GET", "/api/v1/signup/paid-intent/" + encodeURIComponent(intentId)).then(function (r) {
+      if (r.status === 401) return "unauth";
+      if (r.status === 404) { S.paidIntent = null; return "gone"; }
+      if (r.status !== 200 || !r.body || typeof r.body.status !== "string") return "error";
+      S.paidIntent = r.body;
+      return "ok";
+    }, function () { return "error"; });
+  }
+  function prefillFromPaidIntent(intent, noticeText) {
+    if (intent && typeof intent.slug === "string") S.slug = intent.slug;
+    S.paidPlan = intent && intent.tier === "team" ? "team" : "solo";
+    S.paidInterval = intent && intent.interval === "year" ? "year" : "month";
+    S.paidSeats = intent && typeof intent.seatCount === "number" && intent.seatCount >= 1 && intent.seatCount <= MAX_TEAM_SEATS ? intent.seatCount : 1;
+    S.avail = null;
+    S.availSlug = "";
+    S.paidErr = "";
+    S.paidNotice = noticeText;
+  }
+  function pollPaidOnce() {
+    if (document.hidden || S.inflight || S.view !== "paid-setup" || !S.paidIntentId) return;
+    S.inflight = true;
+    var id = S.paidIntentId;
+    var before = S.paidIntent && S.paidIntent.status;
+    var wasOffline = S.offline;
+    loadPaidIntent(id).then(function (res) {
+      S.inflight = false;
+      if (S.view !== "paid-setup" || S.paidIntentId !== id) return;
+      if (res === "unauth") {
+        stopPoll(); S.me = null; S.paidIntentId = null; S.paidIntent = null; S.offline = false;
+        S.notice = NOTICES.expired; route(); return;
+      }
+      if (res === "gone") {
+        stopPoll(); clearPaidIntentUrl(); S.paidIntentId = null; S.paidIntent = null; S.offline = false;
+        route(); return;
+      }
+      if (res === "error") {
+        S.fails = (S.fails || 0) + 1;
+        if (S.fails >= 3 && !S.offline) { S.offline = true; paintLive(); }
+        return;
+      }
+      S.fails = 0;
+      if (wasOffline) { S.offline = false; paintLive(); }
+      var st = S.paidIntent && S.paidIntent.status;
+      if (st === "cancelled" || st === "expired") {
+        stopPoll();
+        var intent = S.paidIntent;
+        clearPaidIntentUrl();
+        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
+        var msg = st === "expired"
+          ? "Your checkout session expired. Your address isn't charged; pick a plan to try again."
+          : "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+        if (paidMultiWorkspaceEnabled()) {
+          prefillFromPaidIntent(intent, msg);
+          S.step = "paid-create";
+        } else {
+          S.notice = msg;
+        }
+        route();
+        return;
+      }
+      if (st !== before) render();
+      if (st === "ready" || st === "failed") stopPoll();
+    });
+  }
+  function startPaidPoll() {
+    clearInterval(S.poll);
+    S.polling = true; S.fails = 0; S.offline = false;
+    S.poll = setInterval(pollPaidOnce, 5000);
   }
   function loadSignup(pinnedId) {
     var pin = pinnedSignupEnabled() && typeof pinnedId === "string" && pinnedId ? pinnedId : null;
@@ -875,13 +1517,19 @@ export const CLIENT_JS = String.raw`(function () {
   }
   window.addEventListener("pagehide", function () { clearTimeout(S.fbT); S.fbT = null; });
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && S.polling) pollOnce();
+    if (!document.hidden && S.polling) {
+      if (S.view === "paid-setup") pollPaidOnce();
+      else pollOnce();
+    }
   });
 
   // ---------- routing ----------
   function render() {
     if (S.view === "closed") viewClosed();
-    else if (S.view === "choose") viewChoose();
+    else if (S.view === "returning") viewReturning();
+    else if (S.view === "choose") { if (paidMultiWorkspaceEnabled()) viewPaidChoose(); else viewChoose(); }
+    else if (S.view === "paid-create") viewPaidCreate();
+    else if (S.view === "paid-setup") viewPaidSetup();
     else if (S.view === "setup") viewSetup();
     else if (S.view === "join") viewJoin();
     else if (S.view === "listed") viewListed();
@@ -889,17 +1537,56 @@ export const CLIENT_JS = String.raw`(function () {
     else viewSignin();
   }
   function showChooser() {
+    if (paidMultiWorkspaceEnabled()) return S.workspaces.length >= 1;
     return S.workspaces.length > 1 || (S.workspaces.length === 1 && S.canCreate && pinnedSignupEnabled());
   }
   function route() {
     stopPoll();
     clearTimeout(S.fbT); S.fbT = null; S.opening = false; S.openStarted = false; S.auto = false;
     refs = {};
+    // Checkout return reconciliation (?paid_intent=...) ALWAYS runs even if
+    // paidMultiWorkspace is currently off so a customer returning from checkout
+    // during a flag toggle or outage still lands in their workspace.
+    if (S.me && S.paidIntentId && S.paidIntent) {
+      var pi = S.paidIntent;
+      var st = pi.status;
+      if (S.paidCancelled && (st === "pending_checkout" || st === "checkout_open" || st === "cancelled" || st === "expired")) {
+        clearPaidIntentUrl();
+        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
+        var cancelMsg = "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+        if (paidMultiWorkspaceEnabled()) {
+          prefillFromPaidIntent(pi, cancelMsg);
+          S.step = "paid-create";
+        } else {
+          S.notice = cancelMsg;
+        }
+      } else if (st === "cancelled" || st === "expired") {
+        clearPaidIntentUrl();
+        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
+        var expiredMsg = st === "expired"
+          ? "Your checkout session expired. Your address isn't charged; pick a plan to try again."
+          : "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+        if (paidMultiWorkspaceEnabled()) {
+          prefillFromPaidIntent(pi, expiredMsg);
+          S.step = "paid-create";
+        } else {
+          S.notice = expiredMsg;
+        }
+      } else {
+        S.view = "paid-setup";
+        if (st !== "ready" && st !== "failed") startPaidPoll();
+        render();
+        return;
+      }
+    }
     var inFlight = S.signup && S.signup.stage !== "ready" && S.signup.stage !== "failed";
-    if (S.me && !desktop && !inFlight && showChooser() && S.step !== "address" && S.step !== "signin") {
+    if (S.me && !desktop && !inFlight && paidMultiWorkspaceEnabled() && S.step === "paid-create") {
       S.pinnedInstallId = null;
-      S.view = "choose";
-    } else if (S.me && S.signup && S.step !== "address") {
+      S.view = "paid-create";
+    } else if (S.me && !desktop && !inFlight && showChooser() && S.step !== "address" && S.step !== "paid-create" && S.step !== "signin") {
+      S.pinnedInstallId = null;
+      S.view = paidMultiWorkspaceEnabled() && S.workspaces.length === 1 ? "returning" : "choose";
+    } else if (S.me && S.signup && S.step !== "address" && S.step !== "paid-create") {
       S.view = "setup";
       if (S.signup.stage !== "ready" && S.signup.stage !== "failed") {
         if (pinnedSignupEnabled() && !S.pinnedInstallId && S.signup.installId) S.pinnedInstallId = S.signup.installId;
@@ -910,6 +1597,7 @@ export const CLIENT_JS = String.raw`(function () {
       if (!S.cfg.open) S.view = "closed";
       else if (S.me && S.gate === "waitlist" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "join";
       else if (S.me && S.gate === "waitlisted" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "listed";
+      else if (S.me && S.step !== "signin" && paidMultiWorkspaceEnabled() && S.trialEligible === false && S.canCreate) S.view = "paid-create";
       else S.view = S.me && S.step !== "signin" ? "address" : "signin";
     }
     render();
@@ -920,15 +1608,53 @@ export const CLIENT_JS = String.raw`(function () {
     var inv = q.get("invite");
     if (inv) { S.inviteCode = inv; try { sessionStorage.setItem("oa_invite", inv); } catch (e) {} }
     else { try { var stored = sessionStorage.getItem("oa_invite"); if (stored) S.inviteCode = stored; } catch (e) {} }
+    var pi = q.get("paid_intent");
+    if (pi && PAID_INTENT_ID_RE.test(pi)) {
+      S.paidIntentId = pi;
+      S.paidCancelled = q.get("cancelled") === "1";
+    }
     var e = q.get("error");
     if (e && NOTICES[e]) S.notice = NOTICES[e];
-    if (e) window.history.replaceState(window.history.state, "", S.inviteCode ? "/?invite=" + encodeURIComponent(S.inviteCode) : "/");
+    if (e) {
+      q.delete("error");
+      var qs = q.toString();
+      window.history.replaceState(window.history.state, "", qs ? "/?" + qs : "/");
+    }
     fetch("/api/v1/config", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (cfg) {
       S.cfg = cfg;
       return api("GET", "/api/v1/me");
     }).then(function (r) {
       if (r.status === 200 && r.body && r.body.principal === "user") S.me = { email: r.body.email, csrf: r.body.csrf };
-      return S.me ? Promise.all([loadSignup(), loadWorkspaces()]) : null;
+      if (!S.me) return null;
+      var tasks = [loadSignup(), loadWorkspaces()];
+      if (S.paidIntentId) {
+        tasks.push(loadPaidIntent(S.paidIntentId).then(function (res) {
+          if (res === "gone") {
+            clearPaidIntentUrl();
+            S.paidIntentId = null;
+            S.paidIntent = null;
+            if (S.paidCancelled && paidMultiWorkspaceEnabled()) {
+              S.paidCancelled = false;
+              S.paidNotice = "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+              S.step = "paid-create";
+            } else {
+              S.paidCancelled = false;
+            }
+          } else if (res === "error") {
+            if (S.paidCancelled && paidMultiWorkspaceEnabled()) {
+              clearPaidIntentUrl();
+              S.paidIntentId = null;
+              S.paidCancelled = false;
+              S.paidIntent = null;
+              S.paidNotice = "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+              S.step = "paid-create";
+            } else if (!S.paidCancelled) {
+              S.paidIntent = { intentId: S.paidIntentId, status: "payment_pending", slug: "" };
+            }
+          }
+        }));
+      }
+      return Promise.all(tasks);
     }).then(route, function () {
       root.replaceChildren(h("div", { class: "panel" }, [
         h("h1", {}, ["Open Artifacts"]),

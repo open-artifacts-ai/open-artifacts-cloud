@@ -2808,3 +2808,64 @@ describe("Audit round 2 fixes: #1118 topology, Admin R12 recovery, referral remo
     }
   });
 });
+
+describe("GET /api/v1/config paidMultiWorkspace capability (#1175 Slice 4)", () => {
+  const fetchConfig = async (overrides: Partial<Env>) => {
+    const e = fakeEnv(overrides);
+    const res = await appHandle(
+      new Request(`${SIGNUP}/api/v1/config`, {
+        headers: { "cf-connecting-ip": defaultIp },
+      }),
+      e.env,
+      ctx(),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    return (await res.json()) as Record<string, unknown>;
+  };
+
+  it("emits paidMultiWorkspace: true ONLY when SIGNUP_WORKSPACE_CHOOSER=1 AND paidMultiWorkspace flag is ON", async () => {
+    for (const oaEnv of ["staging", "prod"] as const) {
+      const body = await fetchConfig({
+        OA_ENV: oaEnv,
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        PLATFORM_FLAGS: flagOn(),
+      });
+      expect(body.workspaceChooser, oaEnv).toBe(true);
+      expect(body.paidMultiWorkspace, oaEnv).toBe(true);
+    }
+  });
+
+  it("omits paidMultiWorkspace whenever chooser is off, flag is off/unset, or Quonfig throws", async () => {
+    const offCases: Array<[string, Partial<Env>]> = [
+      ["both unset", {}],
+      ["chooser on, PLATFORM_FLAGS unset", { SIGNUP_WORKSPACE_CHOOSER: "1" }],
+      [
+        "chooser on, flag off",
+        { SIGNUP_WORKSPACE_CHOOSER: "1", PLATFORM_FLAGS: flagOff() },
+      ],
+      [
+        "chooser on, flag throws (fails closed)",
+        { SIGNUP_WORKSPACE_CHOOSER: "1", PLATFORM_FLAGS: flagThrows() },
+      ],
+      ["chooser unset, flag on", { PLATFORM_FLAGS: flagOn() }],
+      [
+        "chooser 0, flag on",
+        { SIGNUP_WORKSPACE_CHOOSER: "0", PLATFORM_FLAGS: flagOn() },
+      ],
+      [
+        "prod chooser 0, flag on",
+        {
+          OA_ENV: "prod",
+          SIGNUP_WORKSPACE_CHOOSER: "0",
+          PLATFORM_FLAGS: flagOn(),
+        },
+      ],
+    ];
+
+    for (const [label, overrides] of offCases) {
+      const body = await fetchConfig(overrides);
+      expect("paidMultiWorkspace" in body, label).toBe(false);
+    }
+  });
+});
