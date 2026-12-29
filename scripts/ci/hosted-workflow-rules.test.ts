@@ -86,4 +86,20 @@ describe("W9b: the retired hosted writes stay retired", () => {
       }
     }
   });
+
+  // GitHub Actions reserves the GITHUB_ prefix for built-in secrets and rejects
+  // creating any repository or Environment secret whose name starts with it.
+  it("no workflow references a reserved secrets.GITHUB_* name other than secrets.GITHUB_TOKEN", () => {
+    const secretRef =
+      /\bsecrets(?:\.(GITHUB_[A-Z0-9_]*)|\[['"](GITHUB_[^'"]*)['"]\])/gi;
+    for (const f of workflows) {
+      const text = read(`.github/workflows/${f}`);
+      const forbidden: string[] = [];
+      for (const m of text.matchAll(secretRef)) {
+        const name = (m[1] ?? m[2] ?? "").toUpperCase();
+        if (name !== "GITHUB_TOKEN") forbidden.push(m[0]);
+      }
+      expect(forbidden, f).toEqual([]);
+    }
+  });
 });
