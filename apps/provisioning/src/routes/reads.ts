@@ -62,6 +62,7 @@ import {
   stagingRequest,
 } from "../services/jobs.js";
 import { redactAuditEntry } from "../services/pii.js";
+import { hasActivePaidSlugHold } from "../signup/paid-intents.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
 
@@ -429,6 +430,9 @@ export async function checkSlug(a: HandlerArgs): Promise<RouteResult> {
       a.principal.kind === "user" ? (a.principal.sub ?? null) : null,
     );
     if (held !== "free") status = held;
+    else if (await hasActivePaidSlugHold(a.env, slug, Date.now())) {
+      status = "taken";
+    }
   }
   return ok({ slug, status } satisfies { slug: string; status: string });
 }

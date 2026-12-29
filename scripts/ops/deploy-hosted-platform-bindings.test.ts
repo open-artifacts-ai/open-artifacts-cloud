@@ -232,6 +232,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
               b.name !== "MEMBER_STORE_KEY" &&
               b.name !== "BROKER_REGISTRY" &&
               b.name !== "SHARING_EVIDENCE" &&
+              b.name !== "PLATFORM_FLAGS" &&
               b.name !== "POSTHOG_HOST" &&
               b.name !== "CUSTOM_DOMAINS_DEPLOY" &&
               b.name !== "FLEET_CANARY",

@@ -512,6 +512,12 @@ export const provisioningBindings = (
   },
   {
     type: "service",
+    name: "PLATFORM_FLAGS",
+    service: `oa-${p}-provisioner`,
+    entrypoint: "PlatformFlags",
+  },
+  {
+    type: "service",
     name: "ADMIN_OBSERVABILITY",
     service: `oa-${p}-provisioner`,
     entrypoint: "AdminObservability",

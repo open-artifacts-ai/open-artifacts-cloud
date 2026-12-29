@@ -35,6 +35,7 @@ import {
   isTestUser,
   isTokenTestHooksSlug,
   type PrincipalFacts,
+  paidMultiWorkspaceEnabled,
   stagingMultiWorkspaceEnabled,
   tokenTestHooksAllowlist,
 } from "../facts.js";
@@ -55,6 +56,12 @@ import {
   writeOf,
 } from "../services/jobs.js";
 import { admission } from "../signup/gate.js";
+import {
+  everClaimedTrial,
+  guardNoActivePaidSlugHold,
+  guardNoConsumedTrial,
+  hasActivePaidSlugHold,
+} from "../signup/paid-intents.js";
 import { checkTurnstile } from "../signup/turnstile.js";
 import {
   configuredCanaryId,
@@ -132,6 +139,7 @@ async function selfServePolicy(
   a: HandlerArgs,
   p: Principal & PrincipalFacts,
   body: Body,
+  paidMultiWorkspace: boolean,
 ): Promise<{
   hd: string | null;
   email: string;
@@ -218,7 +226,10 @@ async function selfServePolicy(
       "Sign up with a Gmail address or a Google Workspace account.",
     );
   const multiWorkspace = stagingMultiWorkspaceEnabled(env) && !testUser;
-  if (!multiWorkspace && (await liveClaim(env, p.sub)))
+  if (paidMultiWorkspace && !testUser && !multiWorkspace) {
+    if (await everClaimedTrial(env, p.sub))
+      throw new ApiError("payment_required", "free_trial_used");
+  } else if (!multiWorkspace && (await liveClaim(env, p.sub)))
     throw new ApiError("signup_limit");
   return { hd: p.hd ?? null, email: p.email, inviteCode, admittedByInvite };
 }
@@ -342,7 +353,10 @@ async function admitInstall(
   if (prior) return prior;
 
   const user = p.kind === "user";
-  const ss = user ? await selfServePolicy(a, p, body) : null;
+  const paidMultiWorkspace = await paidMultiWorkspaceEnabled(env);
+  const ss = user
+    ? await selfServePolicy(a, p, body, paidMultiWorkspace)
+    : null;
   slugRule(body.slug, p, env, ss !== null);
   const testHooks = body.testHooks === true;
   // Choose the hosting path before inspecting the requested release. A
@@ -450,11 +464,20 @@ async function admitInstall(
     const live = await env.REDLINE_TASKS?.version().catch(() => null);
     if (!version || live !== version) throw new ApiError("unavailable");
   }
-  const held = await slugState(env, body.slug, ss ? (p.sub as string) : null);
+  const now = Date.now();
+  const held = await slugState(
+    env,
+    body.slug,
+    ss ? (p.sub as string) : null,
+    null,
+    now,
+  );
   // "cooling" is a purged address inside its 30 days (cloud #108); the
   // code stays slug_taken (the contract is public) and the message says why.
   if (held === "cooling") throw new ApiError("slug_taken", "slug_cooling");
   if (held === "taken") throw new ApiError("slug_taken");
+  if (await hasActivePaidSlugHold(env, body.slug, now))
+    throw new ApiError("slug_taken");
 
   // checkCreateFields required these for every principal but U.
   const tier: Tier = ss ? env.SELF_SERVE_TIER : (body.tier as Tier);
@@ -464,10 +487,12 @@ async function admitInstall(
   const ownerEmail = ss ? ss.email : (body.ownerEmail as string);
   const sendWelcome = ss ? true : body.sendWelcome === true;
   const ownerSub = ss ? (p.sub as string) : null;
+  const testUser = isTestUser(p, env);
   const multiWorkspace =
-    ss !== null && stagingMultiWorkspaceEnabled(env) && !isTestUser(p, env);
+    ss !== null && stagingMultiWorkspaceEnabled(env) && !testUser;
+  const enforceOneTrialLifetime =
+    ss !== null && paidMultiWorkspace && !testUser && !multiWorkspace;
 
-  const now = Date.now();
   const installId = newInstallId();
   const db = env.PLATFORM_DB;
 
@@ -558,6 +583,9 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
   const before = [];
   if (checkCanaryGuard)
     before.push(guardCanaryNotSharedOrMigrating(env, canaryId));
+  before.push(guardNoActivePaidSlugHold(env, body.slug, now));
+  if (enforceOneTrialLifetime && ownerSub)
+    before.push(guardNoConsumedTrial(env, ownerSub));
   if (interactive || freshRun)
     before.push(
       guard(
@@ -599,6 +627,12 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         await releaseInviteClaim(db, claimedCode, ownerSub, now);
       if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
         throw canaryMismatchError();
+      if (
+        enforceOneTrialLifetime &&
+        ownerSub &&
+        (await everClaimedTrial(env, ownerSub))
+      )
+        throw new ApiError("payment_required", "free_trial_used");
       if (ownerSub && !multiWorkspace && (await liveClaim(env, ownerSub)))
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");

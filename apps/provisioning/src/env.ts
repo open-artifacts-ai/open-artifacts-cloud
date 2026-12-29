@@ -54,9 +54,39 @@ export type BillingTiersOfResult =
       >;
     }
   | { ok: false; error: "bad_installs" | "unavailable" };
+
+export type BillingPaidSignupStatus =
+  | "pending_checkout"
+  | "checkout_open"
+  | "payment_pending"
+  | "paid"
+  | "bound"
+  | "expired"
+  | "cancelled"
+  | "failed";
+
+export type BillingPaidSignupStatusResult =
+  | {
+      ok: true;
+      status: BillingPaidSignupStatus;
+      terminal?: boolean;
+      tier?: "solo" | "team";
+      interval?: "month" | "year";
+      seatCount?: number;
+      installId?: string | null;
+      cardFingerprintHash?: string | null;
+      paidAt?: number | null;
+    }
+  | { ok: false; error: string };
+
 export interface BillingOperatorRpc {
   /** Optional: billing may deploy after provisioning (release-before-use). */
   tiersOf?(installs: string[]): Promise<BillingTiersOfResult>;
+  /** Optional: paid signup checkout status and Stripe reconciliation (#1175). */
+  getPaidSignupStatus?(
+    intentId: string,
+    opts?: { reconcile?: boolean },
+  ): Promise<BillingPaidSignupStatusResult>;
   setTier(
     install: string,
     tier: "team" | "business",
@@ -120,6 +150,8 @@ export interface Env {
   MEMBER_STORE_KEY?: string;
   /** Staging only. Returns h1 values only while sharing.cross_instance is enabled. */
   SHARING_EVIDENCE?: { hashes(addresses: string[]): Promise<string[] | null> };
+  /** Read-only Quonfig platform flags RPC on oa-<p>-provisioner (cloud #1175). */
+  PLATFORM_FLAGS?: { paidMultiWorkspace(): Promise<boolean> };
   /** Internal platform observability & consent-based support-access RPC on oa-<p>-provisioner (cloud #1132). */
   ADMIN_OBSERVABILITY?: import("@oa/provision/telemetry").AdminObservabilityRpc;
   /** Secret: HMAC key that signs and verifies opt-out tokens. Unset: 503. */

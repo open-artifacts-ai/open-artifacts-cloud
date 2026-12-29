@@ -73,6 +73,7 @@ const TABLES = [
   "jobs",
   "signups",
   "signup_secret",
+  "paid_signup_intents",
   "install_lifecycle",
   "signup_accounts",
   "prodclean_reports",

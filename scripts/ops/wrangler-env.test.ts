@@ -10,6 +10,7 @@ import {
   committedConsumers,
   committedDispatcher,
   committedMigrationTag,
+  committedPlatformFlags,
   committedRateLimits,
   committedRedline,
   committedSharingEvidence,
@@ -198,6 +199,17 @@ describe("wrangler-env.ts", () => {
       entrypoint: "SharingEvidence",
     });
     expect(committedSharingEvidence(cfg("dispatch"), "prod")).toBeNull();
+  });
+  it("platform-flags: reads provisioning's PLATFORM_FLAGS binding per env", () => {
+    expect(committedPlatformFlags(cfg("provisioning"), "staging")).toEqual({
+      service: "oa-s-provisioner",
+      entrypoint: "PlatformFlags",
+    });
+    expect(committedPlatformFlags(cfg("provisioning"), "prod")).toEqual({
+      service: "oa-p-provisioner",
+      entrypoint: "PlatformFlags",
+    });
+    expect(committedPlatformFlags(cfg("dispatch"), "prod")).toBeNull();
   });
   it("admin-observability: reads provisioning and scheduler ADMIN_OBSERVABILITY bindings per env", () => {
     for (const app of ["provisioning", "scheduler"] as const) {

@@ -37,6 +37,22 @@ export const stagingMultiWorkspaceEnabled = (
 ): boolean => env.OA_ENV === "staging" && env.STAGING_MULTI_WORKSPACE === "1";
 
 /**
+ * Quonfig platform flag `signup.multi_workspace_paid` (cloud #1175):
+ * evaluates through oa-<p>-provisioner's PlatformFlags RPC and fails closed
+ * (false) whenever unbound, non-true, or errored.
+ */
+export async function paidMultiWorkspaceEnabled(
+  env: Pick<Env, "PLATFORM_FLAGS">,
+): Promise<boolean> {
+  if (!env.PLATFORM_FLAGS) return false;
+  try {
+    return (await env.PLATFORM_FLAGS.paidMultiWorkspace()) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The red-line gate's fixture installs are `rl-*` (cloud #297); hosted code
  * treats them as "not a real install" (no bus, no operator alerts). So a
  * person (admin session, token, self-serve user) may not take one. The gate's
