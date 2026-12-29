@@ -59,6 +59,7 @@ import {
   writeOf,
 } from "../services/jobs.js";
 import {
+  findPaidProvisioningIntentForSignup,
   guardNoActivePaidSlugHold,
   hasActivePaidSlugHold,
 } from "../signup/paid-intents.js";
@@ -290,6 +291,22 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
       stagingMultiWorkspaceEnabled(env) &&
       !sub.startsWith(TEST_USER_SUB_PREFIX);
     const except = { installId: row.install_id, signupId: sid };
+    // Paid multi-workspace signup recovery: if this failed signup is backed by
+    // an active 'provisioning' paid_signup_intents row (matched by stable
+    // signup_id), exclude its own exclusive hold while still blocking any OTHER
+    // intent's hold, and never touch signup_accounts free-trial claims.
+    const foundPaidIntent =
+      sub !== null
+        ? await findPaidProvisioningIntentForSignup(env, {
+            signupId: sid,
+            installId: row.install_id,
+            slug: row.slug,
+          })
+        : null;
+    const ownPaidIntent =
+      foundPaidIntent && foundPaidIntent.ownerSub === sub
+        ? foundPaidIntent
+        : null;
     // #1118: Retrying a failed dedicated non-test signup must enforce the same
     // shared-canary topology guard (including in-flight migrate_to_shared) as
     // initial admission so it cannot introduce a dedicated install under a
@@ -311,7 +328,10 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const conflict = async () => {
       if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
         return canaryError();
-      return sub && !multiWorkspace && (await claimedByOther(env, sub, sid))
+      return !ownPaidIntent &&
+        sub &&
+        !multiWorkspace &&
+        (await claimedByOther(env, sub, sid))
         ? new ApiError("signup_limit")
         : new ApiError("slug_taken");
     };
@@ -321,9 +341,16 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const held = await slugState(env, row.slug, sub, except, now);
     if (held === "cooling") throw new ApiError("slug_taken", "slug_cooling");
     if (held === "taken") throw new ApiError("slug_taken");
-    if (await hasActivePaidSlugHold(env, row.slug, now))
+    if (
+      await hasActivePaidSlugHold(env, row.slug, now, ownPaidIntent?.intentId)
+    )
       throw new ApiError("slug_taken");
-    if (sub && !multiWorkspace && (await claimedByOther(env, sub, sid)))
+    if (
+      !ownPaidIntent &&
+      sub &&
+      !multiWorkspace &&
+      (await claimedByOther(env, sub, sid))
+    )
       throw new ApiError("signup_limit");
     return {
       kind: "retry",
@@ -333,7 +360,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
         ...(checkCanaryGuard
           ? [guardCanaryNotSharedOrMigrating(env, canaryId)]
           : []),
-        guardNoActivePaidSlugHold(env, row.slug, now),
+        guardNoActivePaidSlugHold(env, row.slug, now, ownPaidIntent?.intentId),
       ],
       conflict,
       // signups.job_id is the current create or retry job (8.2); a live
@@ -357,11 +384,28 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
           row.slug,
           row.install_id,
         ),
-        ...(sub
-          ? claimAccount(env, sub, sid, Date.now(), {
-              allowExisting: multiWorkspace,
-            })
-          : []),
+        ...(ownPaidIntent
+          ? [
+              guard(
+                env,
+                `SELECT 1 FROM paid_signup_intents
+                 WHERE intent_id = ?1
+                   AND status = 'provisioning'
+                   AND install_id = ?2
+                   AND job_id = ?3
+                   AND slug = ?4
+                   AND billing_ref IS NOT NULL`,
+                ownPaidIntent.intentId,
+                row.install_id,
+                sid,
+                row.slug,
+              ),
+            ]
+          : sub
+            ? claimAccount(env, sub, sid, Date.now(), {
+                allowExisting: multiWorkspace,
+              })
+            : []),
       ],
     };
   },

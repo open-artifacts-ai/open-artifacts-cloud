@@ -18,6 +18,7 @@ import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
 import { flushReferralCredits } from "./routes/referrals.js";
 import { authorizeSharing, sweepSharing } from "./routes/sharing.js";
+import { reconcilePaidSignups } from "./signup/paid-fulfill.js";
 import { expireStalePaidIntents } from "./signup/paid-intents.js";
 
 export type { Env } from "./env.js";
@@ -91,6 +92,12 @@ export default {
       expireStalePaidIntents(env, ctl.scheduledTime)
         .then((expired) => {
           if (expired > 0) console.log("paid_intents_expired", { expired });
+          return reconcilePaidSignups(env, ctl.scheduledTime);
+        })
+        .then(({ fulfilled, ready }) => {
+          if (fulfilled > 0 || ready > 0) {
+            console.log("paid_intents_reconciled", { fulfilled, ready });
+          }
         })
         .catch((e) => {
           console.error(

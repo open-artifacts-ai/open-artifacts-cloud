@@ -87,6 +87,19 @@ import { claimAccount, resolveRelease } from "./writes.js";
 
 type Body = z.infer<typeof CreateInstallSchema>;
 
+/** Writes a signup's ephemeral owner email secret row (erased once ready). */
+export function insertSignupSecret(
+  db: D1Database,
+  signupId: string,
+  ownerEmail: string,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      "INSERT INTO signup_secret (signup_id, owner_email) VALUES (?1, ?2)",
+    )
+    .bind(signupId, ownerEmail);
+}
+
 /** The canonical signups.vars (0007): never an email. */
 export function signupVars(
   auth: {
@@ -552,11 +565,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         now,
         shared ? "shared" : "dedicated",
       ),
-    db
-      .prepare(
-        "INSERT INTO signup_secret (signup_id, owner_email) VALUES (?1, ?2)",
-      )
-      .bind(jobId, ownerEmail),
+    insertSignupSecret(db, jobId, ownerEmail),
     db
       .prepare(
         "INSERT INTO install_lifecycle (install_id, source, owner_sub, tier, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",

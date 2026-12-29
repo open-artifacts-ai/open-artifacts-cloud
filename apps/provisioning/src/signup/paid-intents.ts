@@ -211,6 +211,16 @@ export const ACTIVE_PAID_HOLD_EXISTS_SQL = `EXISTS (
     )
 )`;
 
+const ACTIVE_PAID_HOLD_EXCLUDING_INTENT_EXISTS_SQL = `EXISTS (
+  SELECT 1 FROM paid_signup_intents
+  WHERE slug = ?1
+    AND intent_id <> ?3
+    AND (
+      status IN ('checkout_open', 'paid', 'provisioning')
+      OR (status = 'pending_checkout' AND expires_at > ?2)
+    )
+)`;
+
 /**
  * One free 30-day Solo trial per account lifetime (`one_trial_lifetime`).
  * Deleting or purging a prior trial workspace does NOT reset free-trial
@@ -247,13 +257,25 @@ export function guardNoConsumedTrial(
 
 /**
  * Atomic D1 batch guard asserting `slug` has NO active paid-signup hold at
- * `now` (mirrors `hasActivePaidSlugHold` at write time).
+ * `now` (mirrors `hasActivePaidSlugHold` at write time). When `excludeIntentId`
+ * is provided, that intent's own hold is excluded (e.g. Admin R12 recovery of
+ * a failed paid signup).
  */
 export function guardNoActivePaidSlugHold(
   env: Env,
   slug: string,
   now: number,
+  excludeIntentId?: string,
 ): D1PreparedStatement {
+  if (excludeIntentId) {
+    return guard(
+      env,
+      `SELECT 1 WHERE NOT ${ACTIVE_PAID_HOLD_EXCLUDING_INTENT_EXISTS_SQL}`,
+      slug,
+      now,
+      excludeIntentId,
+    );
+  }
   return guard(
     env,
     `SELECT 1 WHERE NOT ${ACTIVE_PAID_HOLD_EXISTS_SQL}`,
@@ -340,20 +362,99 @@ export async function expireStalePaidIntents(
 
 /**
  * Whether `slug` currently has an active paid-signup hold (either already paid
- * / provisioning, or an unexpired checkout reservation).
+ * / provisioning, or an unexpired checkout reservation). When `excludeIntentId`
+ * is provided, that intent's own hold is excluded.
  */
 export async function hasActivePaidSlugHold(
   env: Pick<Env, "PLATFORM_DB">,
   slug: string,
   now: number = Date.now(),
+  excludeIntentId?: string,
 ): Promise<boolean> {
   if (!slug) return false;
-  const row = await env.PLATFORM_DB.prepare(
-    `SELECT 1 AS x WHERE ${ACTIVE_PAID_HOLD_EXISTS_SQL}`,
-  )
-    .bind(slug, now)
-    .first<{ x: number }>();
+  const row = excludeIntentId
+    ? await env.PLATFORM_DB.prepare(
+        `SELECT 1 AS x WHERE ${ACTIVE_PAID_HOLD_EXCLUDING_INTENT_EXISTS_SQL}`,
+      )
+        .bind(slug, now, excludeIntentId)
+        .first<{ x: number }>()
+    : await env.PLATFORM_DB.prepare(
+        `SELECT 1 AS x WHERE ${ACTIVE_PAID_HOLD_EXISTS_SQL}`,
+      )
+        .bind(slug, now)
+        .first<{ x: number }>();
   return row !== null;
+}
+
+/**
+ * Finds the active `'provisioning'` paid signup intent backing a signup
+ * (matched by stable `signup_id` stored in `paid_signup_intents.job_id`).
+ */
+export async function findPaidProvisioningIntentForSignup(
+  env: Pick<Env, "PLATFORM_DB">,
+  input: { signupId: string; installId: string; slug: string },
+): Promise<PaidSignupIntent | null> {
+  if (!input.signupId || !input.installId || !input.slug) return null;
+  const row = await env.PLATFORM_DB.prepare(
+    `SELECT ${INTENT_COLUMNS}
+     FROM paid_signup_intents
+     WHERE job_id = ?1
+       AND install_id = ?2
+       AND slug = ?3
+       AND status = 'provisioning'
+       AND billing_ref IS NOT NULL
+     LIMIT 1`,
+  )
+    .bind(input.signupId, input.installId, input.slug)
+    .first<PaidIntentRow>();
+  return row ? rowToIntent(row) : null;
+}
+
+/**
+ * Looks up an active `'pending_checkout'` (unexpired) or `'checkout_open'`
+ * intent owned by `ownerSub` matching the exact checkout parameters so a
+ * same-owner retry after a lost `createPaidSignupCheckout` RPC reply can
+ * safely resume the existing `intentId` via Billing's idempotent RPC.
+ */
+export async function findResumablePaidIntent(
+  env: Pick<Env, "PLATFORM_DB">,
+  input: {
+    ownerSub: string;
+    checkoutEmail: string;
+    slug: string;
+    tier: PaidSignupTier;
+    billingInterval: PaidSignupBillingInterval;
+    seatCount: number;
+  },
+  now: number = Date.now(),
+): Promise<PaidSignupIntent | null> {
+  if (!input.ownerSub || !input.checkoutEmail || !input.slug) return null;
+  const row = await env.PLATFORM_DB.prepare(
+    `SELECT ${INTENT_COLUMNS}
+     FROM paid_signup_intents
+     WHERE slug = ?1
+       AND owner_sub = ?2
+       AND checkout_email = ?3
+       AND tier = ?4
+       AND billing_interval = ?5
+       AND seat_count = ?6
+       AND (
+         status = 'checkout_open'
+         OR (status = 'pending_checkout' AND expires_at > ?7)
+       )
+     LIMIT 1`,
+  )
+    .bind(
+      input.slug,
+      input.ownerSub,
+      input.checkoutEmail,
+      input.tier,
+      input.billingInterval,
+      input.seatCount,
+      now,
+    )
+    .first<PaidIntentRow>();
+  return row ? rowToIntent(row) : null;
 }
 
 /**

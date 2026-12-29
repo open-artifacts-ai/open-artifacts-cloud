@@ -55,6 +55,34 @@ export type BillingTiersOfResult =
     }
   | { ok: false; error: "bad_installs" | "unavailable" };
 
+export type BillingPaidSignupTier = "solo" | "team";
+export type BillingPaidSignupInterval = "month" | "year";
+
+export interface BillingCreatePaidSignupCheckoutInput {
+  intentId: string;
+  ownerSub: string;
+  ownerEmail: string;
+  slug: string;
+  tier: BillingPaidSignupTier;
+  interval: BillingPaidSignupInterval;
+  seatCount: number;
+  successUrl: string;
+  cancelUrl: string;
+}
+
+export type BillingCreatePaidSignupCheckoutError =
+  | "bad_request"
+  | "conflict"
+  | "invalid_state"
+  | "expired"
+  | "already_paid"
+  | "payment_pending"
+  | "unavailable";
+
+export type BillingCreatePaidSignupCheckoutResult =
+  | { ok: true; billingRef: string; checkoutUrl: string; expiresAt: number }
+  | { ok: false; error: BillingCreatePaidSignupCheckoutError };
+
 export type BillingPaidSignupStatus =
   | "pending_checkout"
   | "checkout_open"
@@ -70,8 +98,8 @@ export type BillingPaidSignupStatusResult =
       ok: true;
       status: BillingPaidSignupStatus;
       terminal?: boolean;
-      tier?: "solo" | "team";
-      interval?: "month" | "year";
+      tier?: BillingPaidSignupTier;
+      interval?: BillingPaidSignupInterval;
       seatCount?: number;
       installId?: string | null;
       cardFingerprintHash?: string | null;
@@ -79,14 +107,44 @@ export type BillingPaidSignupStatusResult =
     }
   | { ok: false; error: string };
 
+export interface BillingBindPaidSignupInstallAssignment {
+  slug: string;
+  ownerSub: string;
+  billingRef: string;
+}
+
+export type BillingBindPaidSignupInstallError =
+  | "bad_request"
+  | "not_found"
+  | "assignment_mismatch"
+  | "not_paid"
+  | "already_bound"
+  | "subscription_inactive"
+  | "install_has_entitlement"
+  | "unavailable";
+
+export type BillingBindPaidSignupInstallResult =
+  | { ok: true; tier: BillingPaidSignupTier; status: "active" }
+  | { ok: false; error: BillingBindPaidSignupInstallError };
+
 export interface BillingOperatorRpc {
   /** Optional: billing may deploy after provisioning (release-before-use). */
   tiersOf?(installs: string[]): Promise<BillingTiersOfResult>;
+  /** Optional: create Stripe Checkout for paid multi-workspace signup (#1175). */
+  createPaidSignupCheckout?(
+    input: BillingCreatePaidSignupCheckoutInput,
+  ): Promise<BillingCreatePaidSignupCheckoutResult>;
   /** Optional: paid signup checkout status and Stripe reconciliation (#1175). */
   getPaidSignupStatus?(
     intentId: string,
     opts?: { reconcile?: boolean },
   ): Promise<BillingPaidSignupStatusResult>;
+  /** Optional: atomically bind a paid signup subscription to an install (#1175). */
+  bindPaidSignupInstall?(
+    intentId: string,
+    installId: string,
+    assignment: BillingBindPaidSignupInstallAssignment,
+  ): Promise<BillingBindPaidSignupInstallResult>;
   setTier(
     install: string,
     tier: "team" | "business",

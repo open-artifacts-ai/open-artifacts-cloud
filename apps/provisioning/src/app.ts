@@ -29,6 +29,7 @@ import {
   NotImplemented,
   notImplemented,
 } from "./errors.js";
+import { paidMultiWorkspaceEnabled } from "./facts.js";
 import { browserHeaders } from "./headers.js";
 import { type HostKind, hostKind } from "./hosts.js";
 import { limit, limitRoute } from "./limits.js";
@@ -72,6 +73,10 @@ import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
 import {
+  PAID_CHECKOUT_PATH,
+  PAID_INTENT_PATH_RE,
+  paidCheckoutRoute,
+  paidIntentStatusRoute,
   SIGNUP_CSP,
   signupConfig,
   signupStatic,
@@ -298,6 +303,29 @@ async function route(
       if (r) return refuse(env, "auth", r.code, req);
       return guard(() =>
         signupWorkspacesResponse(env, p, req.headers.get("x-oa-invite-code")),
+      );
+    }
+    if (path === PAID_CHECKOUT_PATH) {
+      if (
+        env.SIGNUP_WORKSPACE_CHOOSER !== "1" ||
+        !(await paidMultiWorkspaceEnabled(env))
+      )
+        return notFound();
+      if (req.method !== "POST") return methodNotAllowed("POST");
+      return guard(() =>
+        paidCheckoutRoute(req, env, clientIp(req), url.hostname, Date.now()),
+      );
+    }
+    const paidIntentMatch = PAID_INTENT_PATH_RE.exec(path);
+    if (paidIntentMatch) {
+      if (req.method !== "GET") return methodNotAllowed("GET");
+      return guard(() =>
+        paidIntentStatusRoute(
+          req,
+          env,
+          paidIntentMatch[1] as string,
+          Date.now(),
+        ),
       );
     }
     if (path === "/api/v1/contact") {
