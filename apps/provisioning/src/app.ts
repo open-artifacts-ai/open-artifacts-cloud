@@ -286,7 +286,9 @@ async function route(
       if (isRefusal(p)) return refuse(env, "auth", p.code, req);
       const r = await limitRoute(env, "read", p, "signup");
       if (r) return refuse(env, "auth", r.code, req);
-      return guard(() => signupStatus(env, p));
+      return guard(() =>
+        signupStatus(env, p, url.searchParams.get("installId")),
+      );
     }
     if (req.method === "GET" && path === "/api/v1/signup/workspaces") {
       if (env.SIGNUP_WORKSPACE_CHOOSER !== "1") return notFound();

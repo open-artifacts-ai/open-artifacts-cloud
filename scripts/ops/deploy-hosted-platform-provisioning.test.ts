@@ -420,6 +420,20 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
           "SIGNUPS_ENABLED (test-users is staging only)",
         ],
         [
+          "prod staging-multi-workspace",
+          {
+            next: settings([
+              ...b,
+              {
+                type: "plain_text",
+                name: "STAGING_MULTI_WORKSPACE",
+                text: "1",
+              },
+            ]),
+          },
+          "STAGING_MULTI_WORKSPACE (staging only)",
+        ],
+        [
           "bundle",
           { content: "x; fetch('/auth/test-signin')" },
           "bundle contains test-signin",
@@ -495,6 +509,11 @@ describe("deploy-hosted-platform.sh (provisioning)", () => {
           "test-users",
           prodVar('"SIGNUPS_ENABLED": "test-users",'),
           "commits SIGNUPS_ENABLED=test-users",
+        ],
+        [
+          "staging-multi-workspace",
+          prodVar(`${PROD_GATE} "STAGING_MULTI_WORKSPACE": "1",`),
+          "prod provisioning commits STAGING_MULTI_WORKSPACE (staging only)",
         ],
       ] as const) {
         const t = mkdtempSync(join(tmpdir(), "oa-hosted-tree-"));

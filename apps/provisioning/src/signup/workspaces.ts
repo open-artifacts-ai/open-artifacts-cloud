@@ -1,5 +1,6 @@
 import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
 import type { Env } from "../env.js";
+import { isTestUser, stagingMultiWorkspaceEnabled } from "../facts.js";
 import type { Principal } from "../principal.js";
 import { liveClaim } from "../routes/create.js";
 import { checkInviteClaimable } from "../routes/referrals.js";
@@ -137,9 +138,11 @@ export async function signupWorkspacesResponse(
   p: Principal,
   inviteCode?: string | null,
 ): Promise<Response> {
+  const skipClaimLimit =
+    stagingMultiWorkspaceEnabled(env) && !isTestUser(p, env);
   const [workspaces, hasClaim, adm] = await Promise.all([
     listSignupWorkspaces(env, p),
-    p.sub ? liveClaim(env, p.sub) : Promise.resolve(false),
+    p.sub && !skipClaimLimit ? liveClaim(env, p.sub) : Promise.resolve(false),
     admission(env, p),
   ]);
   let admitted = adm === "admitted";

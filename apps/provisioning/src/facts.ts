@@ -1,5 +1,6 @@
 import { parseBusSlugs } from "@oa/provision";
 import type { TokenKind } from "@oa/provisioning-contract";
+import type { Env } from "./env.js";
 import type { Principal } from "./principal.js";
 
 /**
@@ -24,6 +25,16 @@ export const isTestUser = (p: Principal, env: { OA_ENV: string }) =>
   env.OA_ENV === "staging" &&
   p.kind === "user" &&
   (p.sub ?? "").startsWith(TEST_USER_SUB_PREFIX);
+
+/**
+ * Staging-only multi-workspace creation switch (cloud #1176). Double-guarded:
+ * always false outside `OA_ENV === "staging"`, even if `STAGING_MULTI_WORKSPACE`
+ * is set. Callers must also exclude `isTestUser` so redline P29 keeps its
+ * exact `signup_limit` behavior.
+ */
+export const stagingMultiWorkspaceEnabled = (
+  env: Pick<Env, "OA_ENV" | "STAGING_MULTI_WORKSPACE">,
+): boolean => env.OA_ENV === "staging" && env.STAGING_MULTI_WORKSPACE === "1";
 
 /**
  * The red-line gate's fixture installs are `rl-*` (cloud #297); hosted code

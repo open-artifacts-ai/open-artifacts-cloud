@@ -214,6 +214,12 @@ export interface Env {
   /** "1" enables GET /api/v1/signup/workspaces and the multi-workspace chooser (open-artifacts#5958); unset/other fails closed (404). */
   SIGNUP_WORKSPACE_CHOOSER?: string;
   /**
+   * Staging only (open-artifacts-cloud#1176): "1" lets non-test signed-in
+   * users create multiple workspaces on staging without hitting signup_limit.
+   * Ignored whenever OA_ENV !== "staging" and refused on prod deploys.
+   */
+  STAGING_MULTI_WORKSPACE?: string;
+  /**
    * Comma-separated signup providers to enable from `google,microsoft,github,apple`
    * (open-artifacts#5958). Unset defaults to Google only. Extra providers only
    * activate when both listed here and configured with client credentials below.

@@ -85,7 +85,11 @@
         "OIDC_JOB_WORKFLOW_REFS": "open-artifacts-ai/open-artifacts-cloud/.github/workflows/redline-staging.yml@refs/heads/main,open-artifacts-ai/open-artifacts-cloud/.github/workflows/staging-test-admin.yml@refs/heads/main,open-artifacts-ai/open-artifacts-cloud/.github/workflows/staging-test-member.yml@refs/heads/main,open-artifacts-ai/open-artifacts-cloud/.github/workflows/staging-test-install.yml@refs/heads/main",
         "OIDC_ENVIRONMENT": "redline-staging",
         // Cloud #84: staging exact-slug allowlist for token test hooks, matching provisioner. Staging only.
-        "STAGING_BUS_SLUGS": "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb"
+        "STAGING_BUS_SLUGS": "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb",
+        // Multi-workspace chooser on signup.<app> (open-artifacts#5958, cloud#1176). Staging only for now.
+        "SIGNUP_WORKSPACE_CHOOSER": "1",
+        // Cloud #1176: let non-test signed-in users create multiple workspaces on staging. STAGING ONLY; prod deploy refuses it.
+        "STAGING_MULTI_WORKSPACE": "1"
       },
       "d1_databases": [
         {

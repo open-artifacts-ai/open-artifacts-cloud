@@ -20,6 +20,8 @@ import {
 } from "../src/auth/signup-session.js";
 import type { SignupSigninDeps } from "../src/auth/signup-signin.js";
 import type { Env } from "../src/env.js";
+import { stagingMultiWorkspaceEnabled } from "../src/facts.js";
+import { claimAccount } from "../src/routes/writes.js";
 import { platformDb } from "./db.js";
 import {
   APP,
@@ -101,6 +103,7 @@ describe("multi-provider signup (#5958)", () => {
     ).json()) as Record<string, unknown>;
     expect(cfg.providers).toEqual(["google"]);
     expect(cfg.workspaceChooser).toBe(false);
+    expect("pinnedSignup" in cfg).toBe(false);
 
     for (const p of ["microsoft", "github", "apple"]) {
       expect((await call(e, `${SIGNUP}/auth/start/${p}`)).status).toBe(404);
@@ -946,5 +949,776 @@ describe("multi-workspace chooser (#5958)", () => {
       })
     ).json()) as { canCreate: boolean };
     expect(matchingTest.canCreate).toBe(true);
+  });
+
+  describe("staging multi-workspace creation (#1176)", () => {
+    async function createWorkspace(
+      e: ReturnType<typeof fakeEnv>,
+      sid: string,
+      slug: string,
+      requestId: string,
+    ) {
+      const csrf = await csrfToken(e.env, `signup\n${sid}`);
+      return call(e, `${SIGNUP}/api/v1/installs`, {
+        method: "POST",
+        headers: {
+          cookie: `${SIGNUP_COOKIE}=${sid}`,
+          origin: SIGNUP,
+          "content-type": "application/json",
+          "x-csrf-token": csrf,
+        },
+        body: JSON.stringify({ requestId, slug, turnstile: "tok" }),
+      });
+    }
+
+    let rlNs = 8000;
+    async function markReady(
+      signupId: string,
+      installId: string,
+      slug: string,
+      ownerSub: string,
+    ) {
+      rlNs += 8;
+      await insert("installs", {
+        id: installId,
+        slug,
+        app_host: `${slug}.${APP}`,
+        content_host: `${slug}.content.${APP}`,
+        owner_email: "me@leourbina.com",
+        rl_ns: rlNs,
+        inputs_hash: "h",
+        version: "0.661.0",
+        state: "active",
+        vars: "{}",
+        created_at: NOW,
+        updated_at: NOW,
+      });
+      await db
+        .prepare(
+          `UPDATE install_lifecycle SET owner_sub = ?2, serving_mode = 'serving', updated_at = ?3 WHERE install_id = ?1`,
+        )
+        .bind(installId, ownerSub, NOW)
+        .run();
+      await db
+        .prepare(
+          `UPDATE signups SET status = 'ready', install_id = ?2, updated_at = ?3 WHERE signup_id = ?1`,
+        )
+        .bind(signupId, installId, NOW)
+        .run();
+    }
+
+    it("staging with SIGNUP_WORKSPACE_CHOOSER=1 and STAGING_MULTI_WORKSPACE=1 lets non-test users create 2nd and 3rd workspaces, lists all, polls newest, and opens each by installId", async () => {
+      const e = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      expect(stagingMultiWorkspaceEnabled(e.env)).toBe(true);
+      const { sid, cookie } = await signInGoogle(e, {
+        sub: "g-leo",
+        email: "me@leourbina.com",
+        hd: "leourbina.com",
+      });
+
+      // Seed workspace 1 already owned with a live signup_accounts claim
+      // (strictly older than Date.now() used by POST /api/v1/installs).
+      const past = Date.now() - 60_000;
+      const ws1 = await seedInstall({
+        id: "i00000000101",
+        slug: "m2-walk",
+        state: "active",
+        ownerSub: "g-leo",
+        version: "0.661.0",
+      });
+      await insert("signups", {
+        signup_id: "su-ws1",
+        source: "self-serve",
+        owner_sub: "g-leo",
+        slug: "m2-walk",
+        job_id: "su-ws1",
+        vars: "{}",
+        status: "ready",
+        install_id: ws1.id,
+        created_at: past,
+        updated_at: past,
+      });
+      await insert("signup_accounts", {
+        owner_sub: "g-leo",
+        signup_id: "su-ws1",
+        created_at: past,
+      });
+
+      // Even with a live claim on workspace 1, canCreate is true on staging.
+      const beforeWs = (await (
+        await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+          headers: { cookie },
+        })
+      ).json()) as {
+        workspaces: Array<{ installId: string; slug: string }>;
+        canCreate: boolean;
+      };
+      expect(beforeWs.canCreate).toBe(true);
+      expect(beforeWs.workspaces.map((w) => w.slug)).toEqual(["m2-walk"]);
+
+      // Create workspace 2 -> 202 (no 409 signup_limit or UNIQUE error).
+      const r2 = await createWorkspace(
+        e,
+        sid,
+        "qa-two",
+        "su-req-multi-ws-00000002",
+      );
+      expect(r2.status).toBe(202);
+      const b2 = (await r2.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      expect(b2.install.slug).toBe("qa-two");
+
+      // signup_accounts preserves workspace 1's live claim intact.
+      const claimAfter2 = await db
+        .prepare(
+          "SELECT owner_sub, signup_id, freed_at FROM signup_accounts WHERE owner_sub = ?",
+        )
+        .bind("g-leo")
+        .first<{
+          owner_sub: string;
+          signup_id: string;
+          freed_at: number | null;
+        }>();
+      expect(claimAfter2).toEqual({
+        owner_sub: "g-leo",
+        signup_id: "su-ws1",
+        freed_at: null,
+      });
+
+      // GET /api/v1/signup returns the newest signup (qa-two), not m2-walk.
+      const st2 = (await (
+        await call(e, `${SIGNUP}/api/v1/signup`, { headers: { cookie } })
+      ).json()) as { stage: string; slug: string; host: string };
+      expect(st2).toMatchObject({
+        stage: "queued",
+        slug: "qa-two",
+        host: `qa-two.${APP}`,
+      });
+
+      await markReady(b2.job.id, b2.install.id, "qa-two", "g-leo");
+      // Make ws2 strictly older than ws3 even if Date.now() is within the same ms.
+      await db
+        .prepare("UPDATE signups SET created_at = ? WHERE signup_id = ?")
+        .bind(past + 10_000, b2.job.id)
+        .run();
+
+      const st2Ready = (await (
+        await call(e, `${SIGNUP}/api/v1/signup`, { headers: { cookie } })
+      ).json()) as {
+        stage: string;
+        slug: string;
+        host: string;
+        installId?: string;
+      };
+      expect(st2Ready).toMatchObject({
+        stage: "ready",
+        slug: "qa-two",
+        host: `qa-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Create workspace 3 -> 202 as well.
+      const r3 = await createWorkspace(
+        e,
+        sid,
+        "qa-three",
+        "su-req-multi-ws-00000003",
+      );
+      expect(r3.status).toBe(202);
+      const b3 = (await r3.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      await markReady(b3.job.id, b3.install.id, "qa-three", "g-leo");
+
+      // GET /api/v1/signup/workspaces lists all 3 active owned workspaces and canCreate stays true.
+      const allWs = (await (
+        await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+          headers: { cookie },
+        })
+      ).json()) as {
+        workspaces: Array<{ installId: string; slug: string }>;
+        canCreate: boolean;
+      };
+      expect(allWs.canCreate).toBe(true);
+      expect(allWs.workspaces.map((w) => w.slug)).toEqual([
+        "m2-walk",
+        "qa-three",
+        "qa-two",
+      ]);
+
+      // POST /auth/open with { installId } opens each requested workspace; empty body opens newest (qa-three).
+      const csrf = await csrfToken(e.env, `signup\n${sid}`);
+      const openWs = (installId?: string) =>
+        call(e, `${SIGNUP}/auth/open`, {
+          method: "POST",
+          headers: {
+            cookie,
+            origin: SIGNUP,
+            "x-csrf-token": csrf,
+            ...(installId ? { "content-type": "application/json" } : {}),
+          },
+          ...(installId ? { body: JSON.stringify({ installId }) } : {}),
+        });
+
+      for (const [id, slug] of [
+        [ws1.id, "m2-walk"],
+        [b2.install.id, "qa-two"],
+        [b3.install.id, "qa-three"],
+      ] as const) {
+        const res = await openWs(id);
+        expect(res.status, slug).toBe(200);
+        const body = (await res.json()) as { url: string; silent: boolean };
+        expect(body.silent).toBe(true);
+        expect(body.url).toContain(`https://${slug}.${APP}/auth/login/google`);
+      }
+      const newestOpen = await openWs();
+      expect(newestOpen.status).toBe(200);
+      expect(((await newestOpen.json()) as { url: string }).url).toContain(
+        `https://qa-three.${APP}/auth/login/google`,
+      );
+    });
+
+    it("reclaims a previously freed signup_accounts row cleanly under STAGING_MULTI_WORKSPACE=1", async () => {
+      const e = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const { sid } = await signInGoogle(e, {
+        sub: "g-reclaim",
+        email: "reclaim@acme.com",
+      });
+      await insert("signup_accounts", {
+        owner_sub: "g-reclaim",
+        signup_id: "su-old-freed",
+        created_at: NOW - 20_000,
+        freed_at: NOW - 10_000,
+      });
+      const r = await createWorkspace(
+        e,
+        sid,
+        "fresh-after-free",
+        "su-req-reclaim-00000001",
+      );
+      expect(r.status).toBe(202);
+      const b = (await r.json()) as { job: { id: string } };
+      const claim = await db
+        .prepare(
+          "SELECT signup_id, freed_at FROM signup_accounts WHERE owner_sub = ?",
+        )
+        .bind("g-reclaim")
+        .first<{ signup_id: string; freed_at: number | null }>();
+      expect(claim).toEqual({ signup_id: b.job.id, freed_at: null });
+    });
+
+    it("preserves redline P29: rl-test-* test users STILL get canCreate: false and 409 signup_limit on 2nd create even with STAGING_MULTI_WORKSPACE=1", async () => {
+      const e = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const { sid, cookie } = await signInGoogle(e, {
+        sub: "rl-test-b",
+        email: "b@test.open-artifacts-staging.app",
+        hd: "test.open-artifacts-staging.app",
+      });
+
+      const first = await createWorkspace(
+        e,
+        sid,
+        "rl-p29-one",
+        "su-req-p29-000000000001",
+      );
+      expect(first.status).toBe(202);
+
+      const wsRes = (await (
+        await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+          headers: { cookie },
+        })
+      ).json()) as { canCreate: boolean };
+      expect(wsRes.canCreate).toBe(false);
+
+      const second = await createWorkspace(
+        e,
+        sid,
+        "rl-p29-two",
+        "su-req-p29-000000000002",
+      );
+      expect(second.status).toBe(409);
+      expect(
+        ((await second.json()) as { error: { code: string } }).error.code,
+      ).toBe("signup_limit");
+    });
+
+    it("fails closed in prod even if SIGNUP_WORKSPACE_CHOOSER=1 and STAGING_MULTI_WORKSPACE=1 are both set", async () => {
+      const e = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      expect(stagingMultiWorkspaceEnabled(e.env)).toBe(false);
+
+      const { sid, cookie } = await signInGoogle(e, {
+        sub: "g-prod-user",
+        email: "prod@acme.com",
+        aud: BROKER_GOOGLE_CLIENT_ID.prod,
+      });
+
+      // Seed existing live claim for workspace 1.
+      await insert("signup_accounts", {
+        owner_sub: "g-prod-user",
+        signup_id: "su-prod-1",
+        created_at: NOW - 5_000,
+      });
+
+      // canCreate MUST be false in prod.
+      const wsRes = (await (
+        await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+          headers: { cookie },
+        })
+      ).json()) as { canCreate: boolean };
+      expect(wsRes.canCreate).toBe(false);
+
+      // 2nd workspace MUST fail with 409 signup_limit in prod.
+      const second = await createWorkspace(
+        e,
+        sid,
+        "prod-ws-two",
+        "su-req-prod-00000000002",
+      );
+      expect(second.status).toBe(409);
+      expect(
+        ((await second.json()) as { error: { code: string } }).error.code,
+      ).toBe("signup_limit");
+
+      // claimAccount itself enforces the single-claim guard in prod even when allowExisting: true is passed.
+      const stmts = claimAccount(e.env, "g-prod-user", "su-prod-2", NOW, {
+        allowExisting: true,
+      });
+      expect(stmts).toHaveLength(2);
+      await expect(e.env.PLATFORM_DB.batch(stmts)).rejects.toThrow();
+    });
+
+    it("enforces 1-workspace cap on staging when STAGING_MULTI_WORKSPACE is unset or 0", async () => {
+      for (const flag of [undefined, "0"] as const) {
+        await resetDb();
+        const e = fakeEnv({
+          OA_ENV: "staging",
+          SIGNUPS_ENABLED: "true",
+          SIGNUP_WORKSPACE_CHOOSER: "1",
+          ...(flag !== undefined ? { STAGING_MULTI_WORKSPACE: flag } : {}),
+        });
+        expect(stagingMultiWorkspaceEnabled(e.env)).toBe(false);
+        const { sid, cookie } = await signInGoogle(e, {
+          sub: "g-staging-off",
+          email: "off@acme.com",
+        });
+        await insert("signup_accounts", {
+          owner_sub: "g-staging-off",
+          signup_id: "su-off-1",
+          created_at: NOW - 5_000,
+        });
+        const wsRes = (await (
+          await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+            headers: { cookie },
+          })
+        ).json()) as { canCreate: boolean };
+        expect(wsRes.canCreate).toBe(false);
+
+        const second = await createWorkspace(
+          e,
+          sid,
+          "staging-off-two",
+          "su-req-off-000000000002",
+        );
+        expect(second.status).toBe(409);
+        expect(
+          ((await second.json()) as { error: { code: string } }).error.code,
+        ).toBe("signup_limit");
+      }
+    });
+
+    it("scopes GET /api/v1/signup?installId=<id> strictly to that caller-owned signup and rejects invalid IDs with 400", async () => {
+      const e = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const { sid, cookie } = await signInGoogle(e, {
+        sub: "g-pin-owner",
+        email: "pin@acme.com",
+        hd: "acme.com",
+      });
+      const { sid: otherSid } = await signInGoogle(e, {
+        sub: "g-pin-other",
+        email: "other@acme.com",
+        hd: "acme.com",
+      });
+
+      // Create ws2 (in-flight: pending with signups.install_id IS NULL, linked via jobs.install_id).
+      const r2 = await createWorkspace(
+        e,
+        sid,
+        "ws-two",
+        "su-req-pin-ws2-000000002",
+      );
+      expect(r2.status).toBe(202);
+      const b2 = (await r2.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      // Make ws2 strictly older than ws3.
+      await db
+        .prepare("UPDATE signups SET created_at = ? WHERE signup_id = ?")
+        .bind(NOW - 10_000, b2.job.id)
+        .run();
+
+      // Create a newer ws3 for the same caller and mark ws3 ready immediately.
+      const r3 = await createWorkspace(
+        e,
+        sid,
+        "ws-three",
+        "su-req-pin-ws3-000000003",
+      );
+      expect(r3.status).toBe(202);
+      const b3 = (await r3.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      await markReady(b3.job.id, b3.install.id, "ws-three", "g-pin-owner");
+      await db
+        .prepare("UPDATE signups SET created_at = ? WHERE signup_id = ?")
+        .bind(NOW - 1_000, b3.job.id)
+        .run();
+
+      // Create another user's workspace (wsOther) to verify strict owner_sub isolation.
+      const rOther = await createWorkspace(
+        e,
+        otherSid,
+        "ws-other",
+        "su-req-pin-oth-000000004",
+      );
+      expect(rOther.status).toBe(202);
+      const bOther = (await rOther.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      await markReady(
+        bOther.job.id,
+        bOther.install.id,
+        "ws-other",
+        "g-pin-other",
+      );
+
+      // Unpinned GET /api/v1/signup still returns caller's newest signup (ws-three).
+      const unpinned = await call(e, `${SIGNUP}/api/v1/signup`, {
+        headers: { cookie },
+      });
+      expect(unpinned.status).toBe(200);
+      expect(await unpinned.json()).toEqual({
+        gate: "allowed",
+        stage: "ready",
+        slug: "ws-three",
+        host: `ws-three.${APP}`,
+        installId: b3.install.id,
+      });
+
+      // Pinned GET /api/v1/signup?installId=<ws2> returns ws2 (queued via jobs.install_id), NOT ws3!
+      const pinnedQueued = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedQueued.status).toBe(200);
+      expect(await pinnedQueued.json()).toEqual({
+        gate: "allowed",
+        stage: "queued",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Once ws2 moves to creating (with signups.install_id set), pinned poll still returns ws2 (creating), NOT ws3!
+      await db
+        .prepare(
+          "UPDATE signups SET status = 'creating', install_id = ?2 WHERE signup_id = ?1",
+        )
+        .bind(b2.job.id, b2.install.id)
+        .run();
+      const pinnedCreating = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedCreating.status).toBe(200);
+      expect(await pinnedCreating.json()).toEqual({
+        gate: "allowed",
+        stage: "creating",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // When SIGNUP_WORKSPACE_CHOOSER is off OR STAGING_MULTI_WORKSPACE is off on staging,
+      // GET /api/v1/signup ignores ?installId= (including invalid) and omits installId.
+      for (const disabledEnv of [
+        fakeEnv({
+          OA_ENV: "staging",
+          SIGNUPS_ENABLED: "true",
+          SIGNUP_WORKSPACE_CHOOSER: "0",
+          STAGING_MULTI_WORKSPACE: "1",
+        }),
+        fakeEnv({
+          OA_ENV: "staging",
+          SIGNUPS_ENABLED: "true",
+          SIGNUP_WORKSPACE_CHOOSER: "1",
+          STAGING_MULTI_WORKSPACE: "0",
+        }),
+      ]) {
+        const latestOff = await call(
+          disabledEnv,
+          `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+          { headers: { cookie } },
+        );
+        expect(latestOff.status).toBe(200);
+        const latestBody = (await latestOff.json()) as Record<string, unknown>;
+        expect(latestBody).toEqual({
+          gate: "allowed",
+          stage: "ready",
+          slug: "ws-three",
+          host: `ws-three.${APP}`,
+        });
+        expect("installId" in latestBody).toBe(false);
+
+        const invalidOff = await call(
+          disabledEnv,
+          `${SIGNUP}/api/v1/signup?installId=invalid`,
+          { headers: { cookie } },
+        );
+        expect(invalidOff.status).toBe(200);
+        expect(await invalidOff.json()).toEqual({
+          gate: "allowed",
+          stage: "ready",
+          slug: "ws-three",
+          host: `ws-three.${APP}`,
+        });
+      }
+
+      // Once ws2 becomes ready, pinned poll returns ws2 (ready) with ws2's installId.
+      await markReady(b2.job.id, b2.install.id, "ws-two", "g-pin-owner");
+      const pinnedReady = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedReady.status).toBe(200);
+      expect(await pinnedReady.json()).toEqual({
+        gate: "allowed",
+        stage: "ready",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Strict owner_sub isolation: another user's installId returns { stage: "none" } (never falls back to ws3!).
+      const otherLookup = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${bOther.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(otherLookup.status).toBe(200);
+      expect(await otherLookup.json()).toEqual({
+        gate: "allowed",
+        stage: "none",
+      });
+
+      // Unknown valid installId also returns { stage: "none" } (never falls back to ws3!).
+      const unknownLookup = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=i99999999999`,
+        { headers: { cookie } },
+      );
+      expect(unknownLookup.status).toBe(200);
+      expect(await unknownLookup.json()).toEqual({
+        gate: "allowed",
+        stage: "none",
+      });
+
+      // Malformed or empty installId returns 400 bad_request.
+      for (const bad of ["bad!", "", "i123", "iZZZZZZZZZZZ"]) {
+        const r = await call(
+          e,
+          `${SIGNUP}/api/v1/signup?installId=${encodeURIComponent(bad)}`,
+          { headers: { cookie } },
+        );
+        expect(r.status, bad).toBe(400);
+        expect(await r.json()).toEqual({ error: "bad_request" });
+      }
+    });
+
+    it("keeps production GET /api/v1/signup unchanged after a 202 create: omits installId and ignores ?installId= with 200", async () => {
+      for (const flags of [
+        {},
+        { SIGNUP_WORKSPACE_CHOOSER: "1", STAGING_MULTI_WORKSPACE: "1" },
+      ] as const) {
+        await resetDb();
+        const e = fakeEnv({
+          OA_ENV: "prod",
+          SIGNUPS_ENABLED: "true",
+          ...flags,
+        });
+        const { sid, cookie } = await signInGoogle(e, {
+          sub: "g-prod-parity",
+          email: "parity@acme.com",
+          aud: BROKER_GOOGLE_CLIENT_ID.prod,
+        });
+
+        const created = await createWorkspace(
+          e,
+          sid,
+          "prod-one",
+          "su-req-prod-parity-00001",
+        );
+        expect(created.status).toBe(202);
+        const createdBody = (await created.json()) as {
+          job: { id: string };
+          install: { id: string; slug: string };
+        };
+
+        const expectedQueued = {
+          gate: "allowed",
+          stage: "queued",
+          slug: "prod-one",
+          host: `prod-one.${APP}`,
+        };
+        for (const query of [
+          "",
+          "?installId=invalid",
+          "?installId=",
+          "?installId=i00000000000",
+          `?installId=${createdBody.install.id}`,
+        ]) {
+          const res = await call(e, `${SIGNUP}/api/v1/signup${query}`, {
+            headers: { cookie },
+          });
+          expect(res.status, query || "plain").toBe(200);
+          const body = (await res.json()) as Record<string, unknown>;
+          expect(body, query || "plain").toEqual(expectedQueued);
+          expect("installId" in body, query || "plain").toBe(false);
+        }
+
+        await markReady(
+          createdBody.job.id,
+          createdBody.install.id,
+          "prod-one",
+          "g-prod-parity",
+        );
+        const expectedReady = {
+          gate: "allowed",
+          stage: "ready",
+          slug: "prod-one",
+          host: `prod-one.${APP}`,
+        };
+        for (const query of [
+          "",
+          "?installId=invalid",
+          "?installId=i00000000000",
+        ]) {
+          const res = await call(e, `${SIGNUP}/api/v1/signup${query}`, {
+            headers: { cookie },
+          });
+          expect(res.status, `ready:${query || "plain"}`).toBe(200);
+          const body = (await res.json()) as Record<string, unknown>;
+          expect(body, `ready:${query || "plain"}`).toEqual(expectedReady);
+          expect("installId" in body, `ready:${query || "plain"}`).toBe(false);
+        }
+      }
+    });
+
+    it("exposes pinnedSignup: true on GET /api/v1/config only in staging when both SIGNUP_WORKSPACE_CHOOSER=1 and STAGING_MULTI_WORKSPACE=1, omitting it everywhere else (#1178)", async () => {
+      const enabled = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const enabledRes = await call(enabled, `${SIGNUP}/api/v1/config`);
+      expect(enabledRes.status).toBe(200);
+      const enabledBody = (await enabledRes.json()) as Record<string, unknown>;
+      expect(enabledBody.workspaceChooser).toBe(true);
+      expect(enabledBody.pinnedSignup).toBe(true);
+
+      const disabledCases: Array<[string, Partial<Env>, boolean]> = [
+        ["prod flags off", { OA_ENV: "prod" }, false],
+        [
+          "prod chooser on only",
+          { OA_ENV: "prod", SIGNUP_WORKSPACE_CHOOSER: "1" },
+          true,
+        ],
+        [
+          "prod both flags on",
+          {
+            OA_ENV: "prod",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+            STAGING_MULTI_WORKSPACE: "1",
+          },
+          true,
+        ],
+        [
+          "staging both off",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "0",
+            STAGING_MULTI_WORKSPACE: "0",
+          },
+          false,
+        ],
+        [
+          "staging chooser off, multi on",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "0",
+            STAGING_MULTI_WORKSPACE: "1",
+          },
+          false,
+        ],
+        [
+          "staging chooser on, multi off",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+            STAGING_MULTI_WORKSPACE: "0",
+          },
+          true,
+        ],
+        [
+          "staging chooser on, multi unset",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+          },
+          true,
+        ],
+      ];
+
+      for (const [label, overrides, expectedChooser] of disabledCases) {
+        const res = await call(fakeEnv(overrides), `${SIGNUP}/api/v1/config`);
+        expect(res.status, label).toBe(200);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body.workspaceChooser, label).toBe(expectedChooser);
+        expect("pinnedSignup" in body, label).toBe(false);
+      }
+    });
   });
 });

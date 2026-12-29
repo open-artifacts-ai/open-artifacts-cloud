@@ -1212,6 +1212,8 @@ case "$target" in
       [ -z "$oidc" ] || { echo "prod provisioning commits $oidc; prod has no OIDC principal; refusing" >&2; exit 1; }
       [ "$(jq -r '.SIGNUPS_ENABLED // ""' <<< "$pre")" != test-users ] ||
         { echo "prod provisioning commits SIGNUPS_ENABLED=test-users (staging only); refusing" >&2; exit 1; }
+      [ "$(jq -r 'has("STAGING_MULTI_WORKSPACE")' <<< "$pre")" = false ] ||
+        { echo "prod provisioning commits STAGING_MULTI_WORKSPACE (staging only); refusing" >&2; exit 1; }
     fi
     signups_committed provisioning
     # The monitor only wakes the staging scheduler. Old tags declare no wake.
@@ -1405,6 +1407,7 @@ case "$target" in
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }
       expect "$S" '.result.bindings[] | select(.name == "SIGNUPS_ENABLED") | .text | . == "test-users"' false "SIGNUPS_ENABLED (test-users is staging only)"
+      expect "$S" '[.result.bindings[] | select(.name == "STAGING_MULTI_WORKSPACE") | .name] | join(",")' "" "STAGING_MULTI_WORKSPACE (staging only)"
     fi
     signups_deployed "$S" "$W"
     # The env's committed value (prod.json, staging.json), as the provisioner and

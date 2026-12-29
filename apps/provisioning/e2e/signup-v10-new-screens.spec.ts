@@ -28,9 +28,24 @@ const ORIGIN = "https://signup.test";
 type Scenario = {
   providers?: string[];
   workspaceChooser?: boolean;
+  pinnedSignup?: boolean;
   canCreate?: boolean;
   me?: boolean;
   urlQuery?: string;
+  signupStage?: {
+    stage: string;
+    slug?: string;
+    host?: string;
+    installId?: string;
+  };
+  signupHandler?: (
+    url: URL,
+    callIndex: number,
+  ) => { status?: number; body: unknown };
+  createReady?: { id: string; slug: string };
+  createQueued?: { id: string; slug: string };
+  openBodies?: unknown[];
+  holdOpen?: Promise<void>;
   workspaces?: Array<{
     installId: string;
     name: string;
@@ -43,6 +58,7 @@ type Scenario = {
 
 async function mount(page: Page, sc: Scenario): Promise<string[]> {
   const violations: string[] = [];
+  let signupCalls = 0;
   page.on("console", (m) => {
     if (/Content Security Policy|Refused to/i.test(m.text()))
       violations.push(m.text());
@@ -80,12 +96,19 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
         githubUrl: "https://github.com/open-artifacts-ai/open-artifacts",
         providers: sc.providers ?? ["google"],
         workspaceChooser: sc.workspaceChooser ?? false,
+        ...(sc.pinnedSignup ? { pinnedSignup: true } : {}),
       });
     if (url.pathname === "/api/v1/me")
       return sc.me
         ? json({ principal: "user", email: "maya@acme.com", csrf: "c" })
         : json({ error: { code: "unauthorized" } }, 401);
-    if (url.pathname === "/api/v1/signup") return json({ stage: "none" });
+    if (url.pathname === "/api/v1/signup") {
+      if (sc.signupHandler) {
+        const out = sc.signupHandler(url, ++signupCalls);
+        return json(out.body, out.status ?? 200);
+      }
+      return json(sc.signupStage ?? { stage: "none" });
+    }
     if (url.pathname === "/api/v1/signup/workspaces")
       return sc.workspaceChooser
         ? json({
@@ -95,6 +118,44 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
         : json({ error: { code: "not_found" } }, 404);
     if (url.pathname.startsWith("/api/v1/slugs/"))
       return json({ status: "ok" });
+    if (
+      url.pathname === "/api/v1/installs" &&
+      req.method() === "POST" &&
+      sc.createReady
+    )
+      return json(
+        {
+          job: { status: "done" },
+          install: {
+            id: sc.createReady.id,
+            state: "active",
+            slug: sc.createReady.slug,
+          },
+        },
+        202,
+      );
+    if (
+      url.pathname === "/api/v1/installs" &&
+      req.method() === "POST" &&
+      sc.createQueued
+    )
+      return json(
+        {
+          job: { status: "queued" },
+          install: {
+            id: sc.createQueued.id,
+            state: "provisioning",
+            slug: sc.createQueued.slug,
+          },
+        },
+        202,
+      );
+    if (url.pathname === "/auth/open" && req.method() === "POST") {
+      const text = req.postData() ?? "";
+      sc.openBodies?.push(text ? JSON.parse(text) : null);
+      if (sc.holdOpen) await sc.holdOpen;
+      return json({ url: "https://opened.open-artifacts.app/", silent: true });
+    }
     return route.abort();
   });
   await page.goto(`${ORIGIN}/${sc.urlQuery ? `?${sc.urlQuery}` : ""}`);
@@ -236,6 +297,132 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.locator("#quiet-shell")).toHaveCount(0);
       expect(violations).toEqual([]);
     });
+
+    test(`queued create for workspace two stays pinned when a newer signup three is ready at ${width}px ${colorScheme} (#1178)`, async ({
+      page,
+    }) => {
+      await page.clock.install();
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await page.setViewportSize({ width, height });
+      const openBodies: unknown[] = [];
+      const pollUrls: string[] = [];
+      let pollCount = 0;
+
+      await page.route("https://opened.open-artifacts.app/**", (r) =>
+        r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+      );
+      const violations = await mount(page, {
+        me: true,
+        workspaceChooser: true,
+        pinnedSignup: true,
+        canCreate: true,
+        workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+        createQueued: { id: "i22222222222", slug: "ws-two" },
+        openBodies,
+        signupHandler: (url, n) => {
+          // Call 1 is boot(): user already has workspace 1 ready.
+          if (n === 1) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "acme",
+                host: "acme.open-artifacts.app",
+                installId: "i00000000001",
+              },
+            };
+          }
+          pollUrls.push(`${url.pathname}${url.search}`);
+          pollCount++;
+          // Poll 1: simulate a newer signup three ready (even if a server ignores ?installId).
+          if (pollCount === 1) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "ws-three",
+                host: "ws-three.open-artifacts.app",
+                installId: "i33333333333",
+              },
+            };
+          }
+          // Poll 2: simulate a mismatched response with installId omitted altogether.
+          if (pollCount === 2) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "ws-three",
+                host: "ws-three.open-artifacts.app",
+              },
+            };
+          }
+          // Poll 3: pinned workspace two is still creating.
+          if (pollCount === 3) {
+            return {
+              body: {
+                stage: "creating",
+                slug: "ws-two",
+                host: "ws-two.open-artifacts.app",
+                installId: "i22222222222",
+              },
+            };
+          }
+          // Poll 4: pinned workspace two finishes and becomes ready.
+          return {
+            body: {
+              stage: "ready",
+              slug: "ws-two",
+              host: "ws-two.open-artifacts.app",
+              installId: "i22222222222",
+            },
+          };
+        },
+      });
+
+      const tickPoll = async () => {
+        const res = page.waitForResponse(
+          (r) => new URL(r.url()).pathname === "/api/v1/signup",
+        );
+        await page.clock.runFor(5000);
+        await (await res).finished();
+      };
+
+      await expect(
+        page.getByRole("heading", { name: "Choose a workspace" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Create a workspace" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Choose your address" }),
+      ).toBeVisible();
+      await expect(page.locator("#slug")).toHaveValue("acme");
+
+      await page.locator("#slug").fill("ws-two");
+      await page.clock.runFor(350);
+      const submit = page.getByRole("button", { name: "Create my workspace" });
+      await expect(submit).toBeEnabled();
+      await submit.click();
+
+      await expect(
+        page.getByRole("heading", { name: "Setting up ws-two" }),
+      ).toBeVisible();
+
+      // Polls 1-3: mismatched newer signup three (with or without installId) and creating ws-two
+      // must NEVER switch UI to ws-three or trigger /auth/open with i33333333333.
+      for (let i = 1; i <= 3; i++) {
+        await tickPoll();
+        expect(pollUrls[i - 1]).toBe("/api/v1/signup?installId=i22222222222");
+        await expect(
+          page.getByRole("heading", { name: "Setting up ws-two" }),
+        ).toBeVisible();
+        expect(openBodies).toEqual([]);
+      }
+
+      // Poll 4: ws-two becomes ready -> POST /auth/open receives i22222222222.
+      await tickPoll();
+      expect(pollUrls[3]).toBe("/api/v1/signup?installId=i22222222222");
+      await expect
+        .poll(() => openBodies)
+        .toEqual([{ installId: "i22222222222" }]);
+      expect(violations).toEqual([]);
+    });
   }
 }
 
@@ -281,6 +468,291 @@ test("workspace chooser hides Create a workspace when caller has a live claim (c
   await expect(
     page.getByRole("button", { name: "Create a workspace" }),
   ).toHaveCount(0);
+});
+
+test("1-workspace user with canCreate: true lands on Choose a workspace, can move to address and Back, and opens newly created workspace by installId (#1176)", async ({
+  page,
+}) => {
+  const openBodies: unknown[] = [];
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    pinnedSignup: true,
+    canCreate: true,
+    signupStage: {
+      stage: "ready",
+      slug: "acme",
+      host: "acme.open-artifacts.app",
+      installId: "i00000000001",
+    },
+    workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+    createReady: { id: "i00000000099", slug: "qa-two" },
+    openBodies,
+  });
+
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await expect(page.getByText("Acme", { exact: true })).toBeVisible();
+  const createBtn = page.getByRole("button", { name: "Create a workspace" });
+  await expect(createBtn).toBeVisible();
+
+  await createBtn.click();
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+
+  // Clicking Back returns to Choose a workspace (not signin).
+  await page.getByRole("button", { name: "Back" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+
+  // Create a 2nd workspace and confirm POST /auth/open receives its new installId.
+  await createBtn.click();
+  const input = page.locator("#slug");
+  await expect(input).toHaveValue("acme");
+  await input.fill("qa-two");
+  const submit = page.getByRole("button", { name: "Create my workspace" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect.poll(() => openBodies).toEqual([{ installId: "i00000000099" }]);
+});
+
+test("1-workspace user with canCreate: false keeps production single-workspace setup flow (no chooser)", async ({
+  page,
+}) => {
+  let releaseOpen!: () => void;
+  const holdOpen = new Promise<void>((resolve) => {
+    releaseOpen = resolve;
+  });
+  const openBodies: unknown[] = [];
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    pinnedSignup: true,
+    canCreate: false,
+    signupStage: {
+      stage: "ready",
+      slug: "acme",
+      host: "acme.open-artifacts.app",
+      installId: "i00000000001",
+    },
+    workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+    openBodies,
+    holdOpen,
+  });
+  // While /auth/open is held in flight, the returning-owner view stays
+  // mounted on signup.test so the heading assertion cannot race navigation.
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
+  await expect.poll(() => openBodies).toHaveLength(1);
+  releaseOpen();
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
+});
+
+test("prod mode (workspaceChooser: false) after a 202 create polls plain /api/v1/signup without ?installId and opens with no installId body (#1178)", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const openBodies: unknown[] = [];
+  const pollUrls: string[] = [];
+  let pollCount = 0;
+
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  const violations = await mount(page, {
+    me: true,
+    workspaceChooser: false,
+    createQueued: { id: "i22222222222", slug: "prod-one" },
+    openBodies,
+    signupHandler: (url, n) => {
+      if (n === 1) return { body: { stage: "none" } };
+      pollUrls.push(`${url.pathname}${url.search}`);
+      pollCount++;
+      if (pollCount === 1) {
+        return {
+          body: {
+            stage: "creating",
+            slug: "prod-one",
+            host: "prod-one.open-artifacts.app",
+          },
+        };
+      }
+      return {
+        body: {
+          stage: "ready",
+          slug: "prod-one",
+          host: "prod-one.open-artifacts.app",
+        },
+      };
+    },
+  });
+
+  const tickPoll = async () => {
+    const res = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/api/v1/signup",
+    );
+    await page.clock.runFor(5000);
+    await (await res).finished();
+  };
+
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  await expect(page.locator("#slug")).toHaveValue("acme");
+  await page.locator("#slug").fill("prod-one");
+  await page.clock.runFor(350);
+  const submit = page.getByRole("button", { name: "Create my workspace" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+
+  await tickPoll();
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+  expect(openBodies).toEqual([]);
+
+  await tickPoll();
+  expect(pollUrls).toEqual(["/api/v1/signup", "/api/v1/signup"]);
+  await expect.poll(() => openBodies).toEqual([null]);
+  expect(violations).toEqual([]);
+});
+
+test("chooser enabled WITHOUT pinnedSignup (prod or staging multi off) after a 202 create polls plain /api/v1/signup without hanging and opens with no body (#1178)", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const openBodies: unknown[] = [];
+  const pollUrls: string[] = [];
+  let pollCount = 0;
+
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  const violations = await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    createQueued: { id: "i22222222222", slug: "prod-one" },
+    openBodies,
+    signupHandler: (url, n) => {
+      if (n === 1) return { body: { stage: "none" } };
+      pollUrls.push(`${url.pathname}${url.search}`);
+      pollCount++;
+      if (pollCount === 1) {
+        return {
+          body: {
+            stage: "creating",
+            slug: "prod-one",
+            host: "prod-one.open-artifacts.app",
+          },
+        };
+      }
+      return {
+        body: {
+          stage: "ready",
+          slug: "prod-one",
+          host: "prod-one.open-artifacts.app",
+        },
+      };
+    },
+  });
+
+  const tickPoll = async () => {
+    const res = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/api/v1/signup",
+    );
+    await page.clock.runFor(5000);
+    await (await res).finished();
+  };
+
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  await expect(page.locator("#slug")).toHaveValue("acme");
+  await page.locator("#slug").fill("prod-one");
+  await page.clock.runFor(350);
+  const submit = page.getByRole("button", { name: "Create my workspace" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+
+  await tickPoll();
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+  expect(openBodies).toEqual([]);
+
+  await tickPoll();
+  expect(pollUrls).toEqual(["/api/v1/signup", "/api/v1/signup"]);
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toHaveCount(0);
+  await expect.poll(() => openBodies).toEqual([null]);
+  expect(violations).toEqual([]);
+});
+
+test("chooser enabled WITHOUT pinnedSignup keeps single-workspace flow even with canCreate: true, while multi-workspace explicit click still sends { installId } (#1178)", async ({
+  page,
+}) => {
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+
+  // 1. Single workspace with canCreate: true and no pinnedSignup keeps existing setup flow (no chooser, no open body).
+  const singleOpenBodies: unknown[] = [];
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    canCreate: true,
+    signupStage: {
+      stage: "ready",
+      slug: "acme",
+      host: "acme.open-artifacts.app",
+    },
+    workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+    openBodies: singleOpenBodies,
+  });
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toHaveCount(0);
+  await expect.poll(() => singleOpenBodies).toEqual([null]);
+  // Wait for the first location.assign to settle before mounting the next scenario.
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
+
+  // 2. Multi-workspace chooser without pinnedSignup STILL opens clicked owned workspace with explicit { installId }.
+  const multiOpenBodies: unknown[] = [];
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    canCreate: false,
+    workspaces: SAMPLE_WORKSPACES,
+    openBodies: multiOpenBodies,
+  });
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: /Acme/ }).click();
+  await expect
+    .poll(() => multiOpenBodies)
+    .toEqual([{ installId: "i00000000001" }]);
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
 });
 
 test("toggling between workspace chooser and Create a workspace preserves Layers animation state (paused and running)", async ({
