@@ -733,6 +733,8 @@ test("chooser enabled WITHOUT pinnedSignup keeps single-workspace flow even with
     page.getByRole("heading", { name: "Choose a workspace" }),
   ).toHaveCount(0);
   await expect.poll(() => singleOpenBodies).toEqual([null]);
+  // Wait for the first location.assign to settle before mounting the next scenario.
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
 
   // 2. Multi-workspace chooser without pinnedSignup STILL opens clicked owned workspace with explicit { installId }.
   const multiOpenBodies: unknown[] = [];
@@ -750,6 +752,7 @@ test("chooser enabled WITHOUT pinnedSignup keeps single-workspace flow even with
   await expect
     .poll(() => multiOpenBodies)
     .toEqual([{ installId: "i00000000001" }]);
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
 });
 
 test("toggling between workspace chooser and Create a workspace preserves Layers animation state (paused and running)", async ({
