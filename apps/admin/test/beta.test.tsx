@@ -1082,3 +1082,178 @@ it("Staging QA card refuses Copy link and transitions to expired state if expire
     openSpy.mockRestore();
   }
 });
+
+it("Staging QA card clears stale link immediately on remint and ignores late clipboard resolution from previous link", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  let resolveCopyA!: () => void;
+  const copyAPromise = new Promise<void>((r) => {
+    resolveCopyA = r;
+  });
+  const writeText = vi.fn().mockReturnValueOnce(copyAPromise);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  let resolveMintB!: () => void;
+  const mintBGate = new Promise<void>((r) => {
+    resolveMintB = r;
+  });
+  let mintCount = 0;
+  use(
+    http.post("*/api/v1/staging/test-signup-session", async ({ request }) => {
+      const { email } = (await request.json()) as { email: string };
+      mintCount += 1;
+      if (mintCount === 1) {
+        return json(
+          {
+            url: "https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=tok-a",
+            email,
+            expiresAt: Date.now() + 60_000,
+          },
+          201,
+        );
+      }
+      await mintBGate;
+      return json(
+        {
+          url: "https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=tok-b",
+          email,
+          expiresAt: Date.now() + 60_000,
+        },
+        201,
+      );
+    }),
+  );
+
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    renderApp("/beta");
+    const card = await screen.findByTestId("staging-qa-card");
+    const openBtn = within(card).getByRole("button", {
+      name: "Open signup as test user",
+    });
+
+    // 1) Mint A succeeds (expiresAt = T0 + 60s).
+    fireEvent.click(openBtn);
+    const mintedA = await screen.findByTestId("staging-qa-minted");
+    expect(mintedA).toHaveTextContent("tok-a");
+    const copyBtnA = within(card).getByRole("button", { name: "Copy link" });
+
+    // 2) Start deferred Copy A, then start deferred remint B.
+    fireEvent.click(copyBtnA);
+    expect(writeText).toHaveBeenCalledWith(
+      "https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=tok-a",
+    );
+    fireEvent.click(openBtn);
+
+    // 3) A's minted panel and Copy link button disappear immediately while B is pending.
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+
+    // 4) Advance clock +30s and resolve remint B (expiresAt = T0 + 90s).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    resolveMintB();
+    const mintedB = await screen.findByTestId("staging-qa-minted");
+    expect(mintedB).toHaveTextContent("tok-b");
+    expect(
+      within(card).getByRole("button", { name: "Copy link" }),
+    ).toBeInTheDocument();
+
+    // 5) Advance clock +35s (T0 + 65s: past A's expiry, 25s left on B) and resolve Copy A.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(35_000);
+    });
+    await act(async () => {
+      resolveCopyA();
+      await copyAPromise;
+    });
+
+    // 6) B is still visible with Copy link enabled and NOT overwritten by A's stale copy or expiry.
+    expect(screen.getByTestId("staging-qa-minted")).toHaveTextContent("tok-b");
+    const copyBtnB = within(card).getByRole("button", { name: "Copy link" });
+    expect(copyBtnB).toBeEnabled();
+    expect(within(card).queryByRole("button", { name: "Copied" })).toBeNull();
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+
+    // 7) Advance remaining +25s (T0 + 90s): B expires cleanly at its own expiresAt.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25_000);
+    });
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    const expiredNote = screen.getByTestId("staging-qa-expired");
+    expect(expiredNote).toHaveAttribute("role", "status");
+    expect(expiredNote).toHaveTextContent(
+      "That link expired. Open a new one to try again.",
+    );
+  } finally {
+    vi.useRealTimers();
+    openSpy.mockRestore();
+  }
+});
+
+it("Staging QA card does not open or render an already-expired mint response", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  let markMintStarted!: () => void;
+  const mintStarted = new Promise<void>((r) => {
+    markMintStarted = r;
+  });
+  let resolveMint!: () => void;
+  const mintGate = new Promise<void>((r) => {
+    resolveMint = r;
+  });
+  use(
+    http.post("*/api/v1/staging/test-signup-session", async ({ request }) => {
+      const { email } = (await request.json()) as { email: string };
+      const expiresAt = Date.now() + 60_000;
+      markMintStarted();
+      await mintGate;
+      return json(
+        {
+          url: "https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=tok-expired",
+          email,
+          expiresAt,
+        },
+        201,
+      );
+    }),
+  );
+
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    renderApp("/beta");
+    const card = await screen.findByTestId("staging-qa-card");
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Open signup as test user" }),
+    );
+    await mintStarted;
+
+    // Advance past expiresAt before the 201 response arrives.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    resolveMint();
+
+    const expiredNote = await screen.findByTestId("staging-qa-expired");
+    expect(expiredNote).toHaveAttribute("role", "status");
+    expect(expiredNote).toHaveTextContent(
+      "That link expired. Open a new one to try again.",
+    );
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+  } finally {
+    vi.useRealTimers();
+    openSpy.mockRestore();
+  }
+});

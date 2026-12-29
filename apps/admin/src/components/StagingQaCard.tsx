@@ -52,7 +52,8 @@ export function StagingQaCard() {
     }
   };
 
-  const markExpired = () => {
+  const markExpired = (seq: number) => {
+    if (seq !== mintSeq.current) return;
     clearCopyTimer();
     clearExpiryTimer();
     setMinted(null);
@@ -63,6 +64,7 @@ export function StagingQaCard() {
 
   useEffect(
     () => () => {
+      mintSeq.current += 1;
       if (copyTimer.current !== null) {
         clearTimeout(copyTimer.current);
         copyTimer.current = null;
@@ -106,25 +108,33 @@ export function StagingQaCard() {
     if (mint.isPending) return;
     const nextEmail = email.trim() || randomStagingTestEmail();
     if (nextEmail !== email) setEmail(nextEmail);
-    const seq = ++mintSeq.current;
+    mintSeq.current += 1;
+    const seq = mintSeq.current;
     clearCopyTimer();
     clearExpiryTimer();
+    setMinted(null);
+    setTtlLabel("");
     setCopyState("idle");
     setExpired(false);
     setErrorText(null);
     mint.mutate(nextEmail, {
       onSuccess: (res) => {
         if (seq !== mintSeq.current) return;
+        const remainingMs = res.expiresAt - Date.now();
+        if (remainingMs <= 0) {
+          markExpired(seq);
+          return;
+        }
         clearCopyTimer();
         clearExpiryTimer();
         setMinted(res);
         setTtlLabel(formatStagingLinkTtl(res.expiresAt));
         setExpired(false);
         setErrorText(null);
-        const remainingMs = Math.max(0, res.expiresAt - Date.now());
         expiryTimer.current = setTimeout(() => {
+          if (seq !== mintSeq.current) return;
           expiryTimer.current = null;
-          markExpired();
+          markExpired(seq);
         }, remainingMs);
         if (isSafeHttpUrl(res.url)) {
           window.open(res.url, "_blank", "noopener,noreferrer");
@@ -144,29 +154,31 @@ export function StagingQaCard() {
   };
 
   const handleCopy = async () => {
-    if (!minted) return;
-    if (Date.now() >= minted.expiresAt) {
-      markExpired();
+    const seq = mintSeq.current;
+    const target = minted;
+    if (!target) return;
+    if (Date.now() >= target.expiresAt) {
+      markExpired(seq);
       return;
     }
-    const seq = mintSeq.current;
     clearCopyTimer();
     let ok = false;
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(minted.url);
+        await navigator.clipboard.writeText(target.url);
         ok = true;
       }
     } catch {
       ok = false;
     }
     if (seq !== mintSeq.current) return;
-    if (Date.now() >= minted.expiresAt) {
-      markExpired();
+    if (Date.now() >= target.expiresAt) {
+      markExpired(seq);
       return;
     }
     setCopyState(ok ? "copied" : "failed");
     copyTimer.current = setTimeout(() => {
+      if (seq !== mintSeq.current) return;
       copyTimer.current = null;
       setCopyState("idle");
     }, COPY_RESET_MS);
