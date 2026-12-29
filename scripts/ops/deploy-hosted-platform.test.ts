@@ -165,32 +165,42 @@ describe("deploy-hosted-platform.sh", () => {
           expect(index).toBeGreaterThanOrEqual(0);
           const [old] = bindings.splice(index, 1);
 
-          // Live provisioning missing SHARED_ONLY=1 refuses BEFORE deploying (prevents
-          // deploy-env.sh promoting provisioner without DISPATCHER while provisioning
-          // still allows dedicated admissions).
-          const provWithoutSharedOnly = JSON.parse(
-            NEXT[`oa-${p}-provisioning`] as string,
-          );
-          provWithoutSharedOnly.result.bindings =
-            provWithoutSharedOnly.result.bindings.filter(
-              (b: { name: string }) => b.name !== "SHARED_ONLY",
+          // Live provisioning missing SHARED_ONLY=1 or holding a non-exact value
+          // (such as "1\n", which Bash command substitution would strip) refuses
+          // BEFORE deploying so deploy-env.sh can never promote provisioner without
+          // DISPATCHER while provisioning still allows dedicated admissions.
+          for (const [label, mutate] of [
+            [
+              "missing",
+              (bs: { name: string }[]) =>
+                bs.filter((b) => b.name !== "SHARED_ONLY"),
+            ],
+            [
+              "trailing newline",
+              (bs: { name: string; text?: string }[]) =>
+                bs.map((b) =>
+                  b.name === "SHARED_ONLY" ? { ...b, text: "1\n" } : b,
+                ),
+            ],
+          ] as const) {
+            const provBad = JSON.parse(NEXT[`oa-${p}-provisioning`] as string);
+            provBad.result.bindings = mutate(provBad.result.bindings);
+            const notLiveYet = deploy(configs, stage, {
+              exists: [...exists, `oa-${p}-provisioning`],
+              files: {
+                [`oa-${p}-provisioning.settings.json`]: JSON.stringify(provBad),
+              },
+            });
+            expect(notLiveYet.code, label).not.toBe(0);
+            expect(notLiveYet.err, label).toContain(
+              `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
             );
-          const notLiveYet = deploy(configs, stage, {
-            exists: [...exists, `oa-${p}-provisioning`],
-            files: {
-              [`oa-${p}-provisioning.settings.json`]: JSON.stringify(
-                provWithoutSharedOnly,
-              ),
-            },
-          });
-          expect(notLiveYet.code).not.toBe(0);
-          expect(notLiveYet.err).toContain(
-            `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
-          );
-          expect(notLiveYet.writes).toEqual([]);
-          expect(
-            notLiveYet.log.some((line) => line.startsWith("wrapper ")),
-          ).toBe(false);
+            expect(notLiveYet.writes, label).toEqual([]);
+            expect(
+              notLiveYet.log.some((line) => line.startsWith("wrapper ")),
+              label,
+            ).toBe(false);
+          }
 
           // Missing live provisioning Worker also refuses before deploying.
           const missingProv = deploy(configs, stage, {

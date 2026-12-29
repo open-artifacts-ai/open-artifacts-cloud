@@ -571,9 +571,12 @@ dispatcher_pre() {
       worker_exists "oa-$P-provisioning" ||
         { echo "$1 without DISPATCHER requires live oa-$P-provisioning with SHARED_ONLY=1" >&2; exit 1; }
       prov_settings="$(settings "oa-$P-provisioning")" || exit 1
-      live_shared_only="$(jq -r '[.result.bindings[] | select(.type == "plain_text" and .name == "SHARED_ONLY") | .text] | join(",")' <<< "$prov_settings")"
-      [ "$live_shared_only" = "1" ] ||
-        { echo "$1 without DISPATCHER requires live oa-$P-provisioning with SHARED_ONLY=1 (got '$live_shared_only')" >&2; exit 1; }
+      jq -se 'length == 1 and (.[0].result.bindings | type == "array") and ([.[0].result.bindings[] | select(.name == "SHARED_ONLY")] | length == 1 and (.[0].type == "plain_text" and .[0].text == "1"))' <<< "$prov_settings" > /dev/null 2>&1 ||
+        {
+          live_shared_only="$(jq -c '[.result.bindings[] | select(.name == "SHARED_ONLY") | {type, text}]' <<< "$prov_settings" 2> /dev/null || echo 'unreadable')"
+          echo "$1 without DISPATCHER requires live oa-$P-provisioning with SHARED_ONLY=1 (got $live_shared_only)" >&2
+          exit 1
+        }
       ;;
     *) echo "can't read $1 DISPATCHER declaration" >&2; exit 1 ;;
   esac
