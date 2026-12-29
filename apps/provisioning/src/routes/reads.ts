@@ -27,11 +27,7 @@ import {
 import { billingTiersOf } from "../billing-tiers.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
-import {
-  factsOf,
-  isFixtureSlugRefused,
-  paidMultiWorkspaceEnabled,
-} from "../facts.js";
+import { factsOf, isFixtureSlugRefused } from "../facts.js";
 import { limit as rateLimit } from "../limits.js";
 import {
   CreatedCursor,
@@ -434,10 +430,7 @@ export async function checkSlug(a: HandlerArgs): Promise<RouteResult> {
       a.principal.kind === "user" ? (a.principal.sub ?? null) : null,
     );
     if (held !== "free") status = held;
-    else if (
-      (await paidMultiWorkspaceEnabled(a.env)) &&
-      (await hasActivePaidSlugHold(a.env, slug, Date.now()))
-    ) {
+    else if (await hasActivePaidSlugHold(a.env, slug, Date.now())) {
       status = "taken";
     }
   }

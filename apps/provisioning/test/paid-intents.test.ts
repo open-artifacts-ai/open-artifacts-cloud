@@ -1,7 +1,11 @@
 import { memberStoreHash } from "@oa/provision/member-hash";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { handle as appHandle } from "../src/app.js";
-import type { BillingTiersOfResult, Env } from "../src/env.js";
+import type {
+  BillingPaidSignupStatusResult,
+  BillingTiersOfResult,
+  Env,
+} from "../src/env.js";
 import { errorResponse } from "../src/errors.js";
 import { paidMultiWorkspaceEnabled } from "../src/facts.js";
 import worker from "../src/index.js";
@@ -46,6 +50,20 @@ const flagOn = (): NonNullable<Env["PLATFORM_FLAGS"]> => ({
 });
 const flagOff = (): NonNullable<Env["PLATFORM_FLAGS"]> => ({
   paidMultiWorkspace: async () => false,
+});
+const flagThrows = (): NonNullable<Env["PLATFORM_FLAGS"]> => ({
+  paidMultiWorkspace: async () => {
+    throw new Error("quonfig rpc outage");
+  },
+});
+
+const billingWithStatus = (
+  getPaidSignupStatus: NonNullable<
+    NonNullable<Env["BILLING"]>["getPaidSignupStatus"]
+  >,
+): NonNullable<Env["BILLING"]> => ({
+  setTier: async () => ({ ok: false, error: "unavailable" }),
+  getPaidSignupStatus,
 });
 
 beforeEach(async () => {
@@ -387,7 +405,44 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       expect(extended.intent.expiresAt).toBe(extendedExpiry40m);
     }
 
-    // Wrong owner cannot release; owner can release and free the slug.
+    // Wrong owner cannot release; unattached pending_checkout can release directly without Billing.
+    const rPending = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-pending",
+        checkoutEmail: "pending@acme.test",
+        slug: "pending-release",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      NOW,
+    );
+    expect(rPending.ok).toBe(true);
+    if (!rPending.ok) return;
+    expect(
+      await releasePaidSlugHold(
+        e.env,
+        rPending.intent.intentId,
+        "u-other",
+        "cancelled",
+        NOW + 250,
+      ),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(
+      await releasePaidSlugHold(
+        e.env,
+        rPending.intent.intentId,
+        "u-pending",
+        "cancelled",
+        NOW + 250,
+      ),
+    ).toEqual({ ok: true, status: "cancelled" });
+    expect(
+      await hasActivePaidSlugHold(e.env, "pending-release", NOW + 250),
+    ).toBe(false);
+
+    // Linked checkout_open refuses release when Billing is unbound, non-terminal, or wrong owner.
     expect(
       await releasePaidSlugHold(
         e.env,
@@ -396,7 +451,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         "cancelled",
         NOW + 300,
       ),
-    ).toBe(false);
+    ).toEqual({ ok: false, reason: "not_found" });
     expect(
       await releasePaidSlugHold(
         e.env,
@@ -405,7 +460,34 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         "cancelled",
         NOW + 300,
       ),
-    ).toBe(true);
+    ).toEqual({ ok: false, reason: "checkout_still_active" });
+    expect(await hasActivePaidSlugHold(e.env, "checkout-one", NOW + 300)).toBe(
+      true,
+    );
+
+    // Once Billing positively confirms terminal cancellation via reconcile, release succeeds.
+    const getStatusCancel = vi.fn(
+      async (): Promise<BillingPaidSignupStatusResult> => ({
+        ok: true,
+        status: "cancelled",
+        terminal: true,
+      }),
+    );
+    const billingCancelEnv = fakeEnv({
+      BILLING: billingWithStatus(getStatusCancel),
+    });
+    expect(
+      await releasePaidSlugHold(
+        billingCancelEnv.env,
+        r1.intent.intentId,
+        "u1",
+        "cancelled",
+        NOW + 300,
+      ),
+    ).toEqual({ ok: true, status: "cancelled" });
+    expect(getStatusCancel).toHaveBeenCalledWith(r1.intent.intentId, {
+      reconcile: true,
+    });
     expect(await hasActivePaidSlugHold(e.env, "checkout-one", NOW + 300)).toBe(
       false,
     );
@@ -419,13 +501,13 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       .run();
     expect(
       await releasePaidSlugHold(
-        e.env,
+        billingCancelEnv.env,
         r2.intent.intentId,
         "u2",
         "cancelled",
         NOW + 400,
       ),
-    ).toBe(false);
+    ).toEqual({ ok: false, reason: "not_found" });
     expect(
       await hasActivePaidSlugHold(
         e.env,
@@ -435,9 +517,269 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
     ).toBe(true);
   });
 
-  it("expireStalePaidIntents and hourly scheduled handler sweep only expired unpaid holds without logging PII", async () => {
-    const e = fakeEnv();
-    const expired1 = await reservePaidSlugHold(
+  it("keeps linked checkout_open holds exclusive past expires_at until Billing positively confirms a terminal outcome", async () => {
+    const start = Date.now() - (PAID_SIGNUP_HOLD_MS + 60_000); // now is start + 36m
+    const at35mPlus1ms = start + PAID_SIGNUP_HOLD_MS + 1;
+    const at36m = start + PAID_SIGNUP_HOLD_MS + 60_000;
+    const base = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+
+    const reserved = await reservePaidSlugHold(
+      base.env,
+      {
+        ownerSub: "u-linked",
+        checkoutEmail: "linked@acme.test",
+        slug: "linked-exclusive",
+        tier: "team",
+        billingInterval: "month",
+        seatCount: 4,
+      },
+      start,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+
+    // Attach 31m Stripe Checkout ref; hold expires_at remains start + 35m.
+    const attached = await attachCheckoutRef(
+      base.env,
+      reserved.intent.intentId,
+      "u-linked",
+      "bref_linked_exclusive",
+      start + 31 * 60_000,
+      start + 1_000,
+    );
+    expect(attached.ok).toBe(true);
+    if (!attached.ok) return;
+    expect(attached.intent.expiresAt).toBe(start + PAID_SIGNUP_HOLD_MS);
+
+    const failedOnSlug = await seedFailedCreate({
+      slug: "linked-exclusive",
+      ownerSub: "u-r12-linked",
+    });
+
+    // At +35m+1ms and +36m: unbound, payment_pending, checkout_open, paid, ok:false, throwing
+    // MUST all keep checkout_open exclusive across every surface.
+    const nonTerminalBillings: Array<Env["BILLING"]> = [
+      undefined,
+      billingWithStatus(async () => ({ ok: true, status: "payment_pending" })),
+      billingWithStatus(async () => ({ ok: true, status: "checkout_open" })),
+      billingWithStatus(async () => ({ ok: true, status: "paid" })),
+      billingWithStatus(async () => ({ ok: true, status: "bound" })),
+      billingWithStatus(async () => ({
+        ok: true,
+        status: "expired",
+        terminal: false,
+      })),
+      billingWithStatus(async () => ({ ok: false, error: "unavailable" })),
+      billingWithStatus(async () => {
+        throw new Error("billing rpc down");
+      }),
+    ];
+
+    for (const [idx, billing] of nonTerminalBillings.entries()) {
+      const envCase = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        PLATFORM_FLAGS: flagOn(),
+        BILLING: billing,
+      });
+
+      expect(
+        await hasActivePaidSlugHold(
+          envCase.env,
+          "linked-exclusive",
+          at35mPlus1ms,
+        ),
+      ).toBe(true);
+      expect(
+        await hasActivePaidSlugHold(envCase.env, "linked-exclusive", at36m),
+      ).toBe(true);
+
+      expect(await expireStalePaidIntents(envCase.env, at35mPlus1ms)).toBe(0);
+      expect(await expireStalePaidIntents(envCase.env, at36m)).toBe(0);
+
+      expect(
+        await reservePaidSlugHold(
+          envCase.env,
+          {
+            ownerSub: "u-other",
+            checkoutEmail: "other@acme.test",
+            slug: "linked-exclusive",
+            tier: "solo",
+            billingInterval: "month",
+            seatCount: 1,
+          },
+          at36m,
+        ),
+      ).toEqual({ ok: false, reason: "slug_taken" });
+
+      expect(
+        await releasePaidSlugHold(
+          envCase.env,
+          reserved.intent.intentId,
+          "u-linked",
+          "cancelled",
+          at36m,
+        ),
+      ).toEqual({ ok: false, reason: "checkout_still_active" });
+
+      const r18 = await routeCall(
+        envCase,
+        userP("u-other", "other@acme.test"),
+        "R18",
+        { params: { slug: "linked-exclusive" } },
+      );
+      expect(r18.body).toEqual({ slug: "linked-exclusive", status: "taken" });
+
+      const r4 = await routeCall(
+        envCase,
+        selfServeUser(`u-r4-other-${idx}`),
+        "R4",
+        { body: r4SelfServeBody("linked-exclusive") },
+        r4Surface(`192.0.2.${200 + idx}`),
+      );
+      expect(r4.status).toBe(409);
+      expect(r4.code).toBe("slug_taken");
+
+      const r12 = await routeCall(envCase, ADMIN_P, "R12", {
+        params: { id: failedOnSlug.id },
+        body: { requestId: requestId() },
+      });
+      expect(r12.status).toBe(409);
+      expect(r12.code).toBe("slug_taken");
+
+      expect(
+        (
+          await getPaidIntentForOwner(
+            envCase.env,
+            reserved.intent.intentId,
+            "u-linked",
+          )
+        )?.status,
+      ).toBe("checkout_open");
+    }
+
+    // When Billing positively confirms "expired" via reconcile, expireStalePaidIntents
+    // transitions the row to 'expired' and another owner can reserve the slug.
+    const getStatusExpired = vi.fn(
+      async (): Promise<BillingPaidSignupStatusResult> => ({
+        ok: true,
+        status: "expired",
+        terminal: true,
+      }),
+    );
+    const expiredEnv = fakeEnv({
+      BILLING: billingWithStatus(getStatusExpired),
+    });
+    expect(await expireStalePaidIntents(expiredEnv.env, at36m)).toBe(1);
+    expect(getStatusExpired).toHaveBeenCalledWith(reserved.intent.intentId, {
+      reconcile: true,
+    });
+    expect(
+      (
+        await getPaidIntentForOwner(
+          expiredEnv.env,
+          reserved.intent.intentId,
+          "u-linked",
+        )
+      )?.status,
+    ).toBe("expired");
+    expect(
+      await hasActivePaidSlugHold(expiredEnv.env, "linked-exclusive", at36m),
+    ).toBe(false);
+
+    // Another owner can now reserve the slug and later release on delayed async payment failure ("failed").
+    const nextOwner = await reservePaidSlugHold(
+      expiredEnv.env,
+      {
+        ownerSub: "u-next-owner",
+        checkoutEmail: "next@acme.test",
+        slug: "linked-exclusive",
+        tier: "solo",
+        billingInterval: "year",
+        seatCount: 1,
+      },
+      at36m,
+    );
+    expect(nextOwner.ok).toBe(true);
+    if (!nextOwner.ok) return;
+    const attachedNext = await attachCheckoutRef(
+      expiredEnv.env,
+      nextOwner.intent.intentId,
+      "u-next-owner",
+      "bref_async_fail",
+      at36m + 31 * 60_000,
+      at36m + 1_000,
+    );
+    expect(attachedNext.ok).toBe(true);
+
+    const getStatusFailed = vi.fn(
+      async (): Promise<BillingPaidSignupStatusResult> => ({
+        ok: true,
+        status: "failed",
+        terminal: true,
+      }),
+    );
+    const failedBillingEnv = fakeEnv({
+      BILLING: billingWithStatus(getStatusFailed),
+    });
+    expect(
+      await releasePaidSlugHold(
+        failedBillingEnv.env,
+        nextOwner.intent.intentId,
+        "u-next-owner",
+        "cancelled",
+        at36m + 2_000,
+      ),
+    ).toEqual({ ok: true, status: "failed" });
+    expect(getStatusFailed).toHaveBeenCalledWith(nextOwner.intent.intentId, {
+      reconcile: true,
+    });
+    expect(
+      (
+        await getPaidIntentForOwner(
+          failedBillingEnv.env,
+          nextOwner.intent.intentId,
+          "u-next-owner",
+        )
+      )?.status,
+    ).toBe("failed");
+
+    // Re-reserving after confirmed "failed" succeeds cleanly.
+    const thirdOwner = await reservePaidSlugHold(
+      failedBillingEnv.env,
+      {
+        ownerSub: "u-third",
+        checkoutEmail: "third@acme.test",
+        slug: "linked-exclusive",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      at36m + 3_000,
+    );
+    expect(thirdOwner.ok).toBe(true);
+  });
+
+  it("expireStalePaidIntents and hourly scheduled handler expire unattached holds by wall clock and reconcile linked holds via Billing without logging PII", async () => {
+    let openExpiredId = "";
+    let openFailedId = "";
+    const getStatus = vi.fn(
+      async (intentId: string): Promise<BillingPaidSignupStatusResult> => {
+        if (intentId === openExpiredId) {
+          return { ok: true, status: "expired", terminal: true };
+        }
+        if (intentId === openFailedId) {
+          return { ok: true, status: "failed", terminal: true };
+        }
+        return { ok: true, status: "payment_pending" };
+      },
+    );
+    const e = fakeEnv({ BILLING: billingWithStatus(getStatus) });
+    const unattachedExpired = await reservePaidSlugHold(
       e.env,
       {
         ownerSub: "u-exp1",
@@ -449,7 +791,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       },
       NOW,
     );
-    const expired2 = await reservePaidSlugHold(
+    const openExpired = await reservePaidSlugHold(
       e.env,
       {
         ownerSub: "u-exp2",
@@ -458,6 +800,30 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         tier: "team",
         billingInterval: "month",
         seatCount: 2,
+      },
+      NOW,
+    );
+    const openFailed = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-exp3",
+        checkoutEmail: "secret-user-3@acme.test",
+        slug: "exp-three",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      NOW,
+    );
+    const openPendingPayment = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-pend",
+        checkoutEmail: "secret-pend@acme.test",
+        slug: "still-pending-payment",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
       },
       NOW,
     );
@@ -485,14 +851,48 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       },
       NOW,
     );
-    expect(expired1.ok && expired2.ok && active.ok && paid.ok).toBe(true);
-    if (!expired1.ok || !expired2.ok || !active.ok || !paid.ok) return;
+    expect(
+      unattachedExpired.ok &&
+        openExpired.ok &&
+        openFailed.ok &&
+        openPendingPayment.ok &&
+        active.ok &&
+        paid.ok,
+    ).toBe(true);
+    if (
+      !unattachedExpired.ok ||
+      !openExpired.ok ||
+      !openFailed.ok ||
+      !openPendingPayment.ok ||
+      !active.ok ||
+      !paid.ok
+    )
+      return;
+
+    openExpiredId = openExpired.intent.intentId;
+    openFailedId = openFailed.intent.intentId;
 
     await attachCheckoutRef(
       e.env,
-      expired2.intent.intentId,
+      openExpired.intent.intentId,
       "u-exp2",
       "bref_exp_2",
+      NOW + 31 * 60_000,
+      NOW + 1_000,
+    );
+    await attachCheckoutRef(
+      e.env,
+      openFailed.intent.intentId,
+      "u-exp3",
+      "bref_exp_3",
+      NOW + 31 * 60_000,
+      NOW + 1_000,
+    );
+    await attachCheckoutRef(
+      e.env,
+      openPendingPayment.intent.intentId,
+      "u-pend",
+      "bref_pend_4",
       NOW + 31 * 60_000,
       NOW + 1_000,
     );
@@ -503,17 +903,41 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       .bind(paid.intent.intentId)
       .run();
 
-    // Direct call expires 2 rows (pending_checkout + checkout_open), leaves live + paid.
+    // Direct call expires 1 unattached + reconciles 2 terminal linked holds (expired + failed),
+    // while leaving payment_pending checkout_open, unexpired active, and paid rows intact.
     const sweepTime = NOW + PAID_SIGNUP_HOLD_MS + 1_000;
-    expect(await expireStalePaidIntents(e.env, sweepTime)).toBe(2);
+    expect(await expireStalePaidIntents(e.env, sweepTime)).toBe(3);
     expect(
-      (await getPaidIntentForOwner(e.env, expired1.intent.intentId, "u-exp1"))
-        ?.status,
+      (
+        await getPaidIntentForOwner(
+          e.env,
+          unattachedExpired.intent.intentId,
+          "u-exp1",
+        )
+      )?.status,
     ).toBe("expired");
     expect(
-      (await getPaidIntentForOwner(e.env, expired2.intent.intentId, "u-exp2"))
-        ?.status,
+      (
+        await getPaidIntentForOwner(
+          e.env,
+          openExpired.intent.intentId,
+          "u-exp2",
+        )
+      )?.status,
     ).toBe("expired");
+    expect(
+      (await getPaidIntentForOwner(e.env, openFailed.intent.intentId, "u-exp3"))
+        ?.status,
+    ).toBe("failed");
+    expect(
+      (
+        await getPaidIntentForOwner(
+          e.env,
+          openPendingPayment.intent.intentId,
+          "u-pend",
+        )
+      )?.status,
+    ).toBe("checkout_open");
     expect(
       (await getPaidIntentForOwner(e.env, active.intent.intentId, "u-live"))
         ?.status,
@@ -523,7 +947,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         ?.status,
     ).toBe("paid");
 
-    // Re-seed one more stale intent and invoke the Worker's scheduled handler.
+    // Re-seed one more stale unattached intent and invoke the Worker's scheduled handler.
     const cronExpired = await reservePaidSlugHold(
       e.env,
       {
@@ -580,12 +1004,12 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
   });
 });
 
-describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibility", () => {
-  it("ignores paid_signup_intents when signup.multi_workspace_paid is OFF", async () => {
-    const e = fakeEnv({ PLATFORM_FLAGS: flagOff() });
+describe("R18 slug check (GET /api/v1/slugs/:slug) paid hold visibility across flag states", () => {
+  it("keeps existing paid holds exclusive when flag is OFF, unbound, or throwing while leaving unreserved slugs ok", async () => {
     const now = Date.now();
-    await reservePaidSlugHold(
-      e.env,
+    const seedEnv = fakeEnv({ PLATFORM_FLAGS: flagOn() });
+    const pendingHold = await reservePaidSlugHold(
+      seedEnv.env,
       {
         ownerSub: "u-holder",
         checkoutEmail: "holder@acme.test",
@@ -596,22 +1020,29 @@ describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibili
       },
       now,
     );
+    expect(pendingHold.ok).toBe(true);
 
-    const res = await routeCall(e, userP("u-other", "other@acme.test"), "R18", {
-      params: { slug: "held-off" },
-    });
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ slug: "held-off", status: "ok" });
+    for (const flags of [flagOff(), undefined, flagThrows()]) {
+      const e = fakeEnv({ PLATFORM_FLAGS: flags });
+      const resHeld = await routeCall(
+        e,
+        userP("u-other", "other@acme.test"),
+        "R18",
+        { params: { slug: "held-off" } },
+      );
+      expect(resHeld.status).toBe(200);
+      expect(resHeld.body).toEqual({ slug: "held-off", status: "taken" });
 
-    // Also unbound PLATFORM_FLAGS fails closed.
-    const unbound = fakeEnv();
-    const res2 = await routeCall(
-      unbound,
-      userP("u-other", "other@acme.test"),
-      "R18",
-      { params: { slug: "held-off" } },
-    );
-    expect(res2.body).toEqual({ slug: "held-off", status: "ok" });
+      // Ordinary flag-off state with zero matching active holds returns ok identically.
+      const resFree = await routeCall(
+        e,
+        userP("u-other", "other@acme.test"),
+        "R18",
+        { params: { slug: "totally-free-slug" } },
+      );
+      expect(resFree.status).toBe(200);
+      expect(resFree.body).toEqual({ slug: "totally-free-slug", status: "ok" });
+    }
   });
 
   it("returns exact taken status without leaking holder PII when signup.multi_workspace_paid is ON", async () => {
@@ -1469,7 +1900,7 @@ describe("atomic write-time fencing between paid_signup_intents, R4, and R12", (
     });
     expect(r4Exp.status).toBe(202);
 
-    // Expired unpaid hold -> R12 succeeds.
+    // Expired unattached pending_checkout hold -> R12 succeeds.
     const failed = await seedFailedCreate({
       slug: "exp-r12-ok",
       ownerSub: "u-exp-r12",
@@ -1483,8 +1914,8 @@ describe("atomic write-time fencing between paid_signup_intents, R4, and R12", (
       tier: "solo",
       billing_interval: "month",
       seat_count: 1,
-      billing_ref: "bref_exp_r12",
-      status: "checkout_open",
+      billing_ref: null,
+      status: "pending_checkout",
       expires_at: now - 1_000,
       install_id: null,
       job_id: null,
@@ -1498,11 +1929,13 @@ describe("atomic write-time fencing between paid_signup_intents, R4, and R12", (
     });
     expect(r12Exp.status).toBe(202);
 
-    // Paid and provisioning holds block R4, R12, and new paid holds even when expires_at <= now.
-    for (const status of ["paid", "provisioning"] as const) {
-      const slug = `sticky-${status}`;
+    // Linked checkout_open, paid, and provisioning holds ALL block R4, R12, and new paid holds even when expires_at <= now.
+    for (const [idx, status] of (
+      ["checkout_open", "paid", "provisioning"] as const
+    ).entries()) {
+      const slug = `sticky-${status.replace("_", "-")}`;
       await insert("paid_signup_intents", {
-        intent_id: `01JSTICKY${status.toUpperCase().padEnd(17, "0")}`,
+        intent_id: `01JSTICKY${status.replace("_", "").toUpperCase().padEnd(17, "0")}`,
         owner_sub: "u-sticky",
         checkout_email: "sticky@acme.test",
         owner_hd: null,
@@ -1527,6 +1960,7 @@ describe("atomic write-time fencing between paid_signup_intents, R4, and R12", (
         {
           body: r4SelfServeBody(slug),
         },
+        r4Surface(`192.0.2.${150 + idx}`),
       );
       expect(r4Blocked.status).toBe(409);
       expect(r4Blocked.code).toBe("slug_taken");
@@ -1688,51 +2122,211 @@ describe("atomic write-time fencing between paid_signup_intents, R4, and R12", (
       )?.n,
     ).toBe(0);
 
-    // Flag OFF: R4 and R12 ignore paid_signup_intents completely.
+    // Flag OFF and flag outage: already-acquired holds stay exclusive across R18, R4, and R12
+    // (including at commit time), while unreserved slugs still succeed normally!
     const offEnv = fakeEnv({
       OA_ENV: "prod",
       SIGNUPS_ENABLED: "true",
       PLATFORM_FLAGS: flagOff(),
     });
-    const now = Date.now();
-    await reservePaidSlugHold(
-      offEnv.env,
-      {
-        ownerSub: "u-off-hold",
-        checkoutEmail: "hold@acme.test",
-        slug: "off-r4-slug",
-        tier: "solo",
-        billingInterval: "month",
-        seatCount: 1,
-      },
-      now,
+    const unreservedR4Off = await routeCall(
+      offEnv,
+      selfServeUser("u-off-free-r4"),
+      "R4",
+      { body: r4SelfServeBody("off-unreserved-r4") },
+      r4Surface("192.0.2.211"),
     );
-    const r4Off = await routeCall(offEnv, selfServeUser("u-off-r4"), "R4", {
-      body: r4SelfServeBody("off-r4-slug"),
-    });
-    expect(r4Off.status).toBe(202);
+    expect(unreservedR4Off.status).toBe(202);
 
-    const failedOff = await seedFailedCreate({
-      slug: "off-r12-slug",
-      ownerSub: "u-off-r12",
+    const failedFreeOff = await seedFailedCreate({
+      slug: "off-unreserved-r12",
+      ownerSub: "u-off-free-r12",
     });
-    await reservePaidSlugHold(
-      offEnv.env,
-      {
-        ownerSub: "u-off-hold-2",
-        checkoutEmail: "hold2@acme.test",
-        slug: "off-r12-slug",
-        tier: "solo",
-        billingInterval: "month",
-        seatCount: 1,
-      },
-      now,
-    );
-    const r12Off = await routeCall(offEnv, ADMIN_P, "R12", {
-      params: { id: failedOff.id },
+    const unreservedR12Off = await routeCall(offEnv, ADMIN_P, "R12", {
+      params: { id: failedFreeOff.id },
       body: { requestId: requestId() },
     });
-    expect(r12Off.status).toBe(202);
+    expect(unreservedR12Off.status).toBe(202);
+  });
+
+  it("keeps paid and checkout_open holds exclusive through flag toggles (false) and flag outages (throws), including at commit time", async () => {
+    const now = Date.now();
+    const cases: Array<{
+      name: string;
+      flags: Env["PLATFORM_FLAGS"];
+      ipBase: number;
+    }> = [
+      { name: "flag_false", flags: flagOff(), ipBase: 220 },
+      { name: "flag_throws", flags: flagThrows(), ipBase: 230 },
+    ];
+
+    for (const { name, flags, ipBase } of cases) {
+      const envCase = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        PLATFORM_FLAGS: flags,
+      });
+
+      // Seed both a paid hold and a linked checkout_open hold (past expires_at).
+      for (const [idx, status] of (
+        ["paid", "checkout_open"] as const
+      ).entries()) {
+        const slug = `${name.replace("_", "-")}-${status.replace("_", "-")}`;
+        await insert("paid_signup_intents", {
+          intent_id: `01J${name.slice(5, 8).toUpperCase()}${status.slice(0, 4).toUpperCase()}00000000000000${idx}`,
+          owner_sub: `u-hold-${name}-${status}`,
+          checkout_email: "payer@acme.test",
+          owner_hd: null,
+          slug,
+          tier: "team",
+          billing_interval: "year",
+          seat_count: 3,
+          billing_ref: `bref_${name}_${status}`,
+          status,
+          expires_at: now - 60_000,
+          install_id: null,
+          job_id: null,
+          card_fingerprint_hash: null,
+          created_at: now - PAID_SIGNUP_HOLD_MS - 60_000,
+          updated_at: now - 60_000,
+        });
+
+        // R18 returns taken even during flag outage / flag off.
+        const r18 = await routeCall(
+          envCase,
+          userP("u-checker", "checker@acme.test"),
+          "R18",
+          { params: { slug } },
+        );
+        expect(r18.status).toBe(200);
+        expect(r18.body).toEqual({ slug, status: "taken" });
+
+        // R4 pre-check returns 409 slug_taken.
+        const r4 = await routeCall(
+          envCase,
+          selfServeUser(`u-r4-${name}-${status}`),
+          "R4",
+          { body: r4SelfServeBody(slug) },
+          r4Surface(`192.0.2.${ipBase + idx}`),
+        );
+        expect(r4.status).toBe(409);
+        expect(r4.code).toBe("slug_taken");
+
+        // R12 pre-check returns 409 slug_taken.
+        const failed = await seedFailedCreate({
+          slug,
+          ownerSub: `u-r12-${name}-${status}`,
+        });
+        const r12 = await routeCall(envCase, ADMIN_P, "R12", {
+          params: { id: failed.id },
+          body: { requestId: requestId() },
+        });
+        expect(r12.status).toBe(409);
+        expect(r12.code).toBe("slug_taken");
+      }
+
+      // Atomic commit-time batch guard on R4 still blocks under flag off / flag outage!
+      const raceR4Slug = `${name.replace("_", "-")}-race-r4`;
+      const racingR4Env = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        PLATFORM_FLAGS: flags,
+        PLATFORM_DB: interceptNextBatch(db, async () => {
+          await insert("paid_signup_intents", {
+            intent_id: `01JR4RACE${name.slice(5, 9).toUpperCase().padEnd(13, "0")}`,
+            owner_sub: `u-race-payer-${name}`,
+            checkout_email: "race@acme.test",
+            owner_hd: null,
+            slug: raceR4Slug,
+            tier: "solo",
+            billing_interval: "month",
+            seat_count: 1,
+            billing_ref: `bref_race_r4_${name}`,
+            status: "paid",
+            expires_at: now - 1_000,
+            install_id: null,
+            job_id: null,
+            card_fingerprint_hash: null,
+            created_at: now - 2_000,
+            updated_at: now - 1_000,
+          });
+        }),
+      });
+      const r4Race = await routeCall(
+        racingR4Env,
+        selfServeUser(`u-r4-race-${name}`),
+        "R4",
+        { body: r4SelfServeBody(raceR4Slug) },
+        r4Surface(`192.0.2.${ipBase + 5}`),
+      );
+      expect(r4Race.status).toBe(409);
+      expect(r4Race.code).toBe("slug_taken");
+      expect(
+        (
+          await db
+            .prepare("SELECT COUNT(*) AS n FROM signups WHERE slug = ?1")
+            .bind(raceR4Slug)
+            .first<{ n: number }>()
+        )?.n,
+      ).toBe(0);
+
+      // Atomic commit-time batch guard on R12 still blocks under flag off / flag outage!
+      const raceR12Slug = `${name.replace("_", "-")}-race-r12`;
+      const failedRace = await seedFailedCreate({
+        slug: raceR12Slug,
+        ownerSub: `u-r12-race-${name}`,
+      });
+      const racingR12Env = fakeEnv({
+        OA_ENV: "prod",
+        SIGNUPS_ENABLED: "true",
+        PLATFORM_FLAGS: flags,
+        PLATFORM_DB: interceptNextBatch(db, async () => {
+          await insert("paid_signup_intents", {
+            intent_id: `01JR12RAC${name.slice(5, 9).toUpperCase().padEnd(13, "0")}`,
+            owner_sub: `u-race-r12-payer-${name}`,
+            checkout_email: "race12@acme.test",
+            owner_hd: null,
+            slug: raceR12Slug,
+            tier: "solo",
+            billing_interval: "month",
+            seat_count: 1,
+            billing_ref: `bref_race_r12_${name}`,
+            status: "checkout_open",
+            expires_at: now - 1_000,
+            install_id: null,
+            job_id: null,
+            card_fingerprint_hash: null,
+            created_at: now - 2_000,
+            updated_at: now - 1_000,
+          });
+        }),
+      });
+      const r12Race = await routeCall(racingR12Env, ADMIN_P, "R12", {
+        params: { id: failedRace.id },
+        body: { requestId: requestId() },
+      });
+      expect(r12Race.status).toBe(409);
+      expect(r12Race.code).toBe("slug_taken");
+      expect(
+        (
+          await db
+            .prepare("SELECT status FROM signups WHERE signup_id = ?1")
+            .bind(failedRace.jobId)
+            .first<{ status: string }>()
+        )?.status,
+      ).toBe("failed");
+
+      // Unreserved slug STILL succeeds 202 normally under flag off / flag outage!
+      const freeSlug = `${name.replace("_", "-")}-free-ok`;
+      const freeR4 = await routeCall(
+        envCase,
+        selfServeUser(`u-free-${name}`),
+        "R4",
+        { body: r4SelfServeBody(freeSlug) },
+        r4Surface(`192.0.2.${ipBase + 8}`),
+      );
+      expect(freeR4.status).toBe(202);
+    }
   });
 });
 

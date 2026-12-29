@@ -476,7 +476,7 @@ async function admitInstall(
   // code stays slug_taken (the contract is public) and the message says why.
   if (held === "cooling") throw new ApiError("slug_taken", "slug_cooling");
   if (held === "taken") throw new ApiError("slug_taken");
-  if (paidMultiWorkspace && (await hasActivePaidSlugHold(env, body.slug, now)))
+  if (await hasActivePaidSlugHold(env, body.slug, now))
     throw new ApiError("slug_taken");
 
   // checkCreateFields required these for every principal but U.
@@ -583,8 +583,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
   const before = [];
   if (checkCanaryGuard)
     before.push(guardCanaryNotSharedOrMigrating(env, canaryId));
-  if (paidMultiWorkspace)
-    before.push(guardNoActivePaidSlugHold(env, body.slug, now));
+  before.push(guardNoActivePaidSlugHold(env, body.slug, now));
   if (enforceOneTrialLifetime && ownerSub)
     before.push(guardNoConsumedTrial(env, ownerSub));
   if (interactive || freshRun)

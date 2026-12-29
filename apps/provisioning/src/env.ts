@@ -54,9 +54,39 @@ export type BillingTiersOfResult =
       >;
     }
   | { ok: false; error: "bad_installs" | "unavailable" };
+
+export type BillingPaidSignupStatus =
+  | "pending_checkout"
+  | "checkout_open"
+  | "payment_pending"
+  | "paid"
+  | "bound"
+  | "expired"
+  | "cancelled"
+  | "failed";
+
+export type BillingPaidSignupStatusResult =
+  | {
+      ok: true;
+      status: BillingPaidSignupStatus;
+      terminal?: boolean;
+      tier?: "solo" | "team";
+      interval?: "month" | "year";
+      seatCount?: number;
+      installId?: string | null;
+      cardFingerprintHash?: string | null;
+      paidAt?: number | null;
+    }
+  | { ok: false; error: string };
+
 export interface BillingOperatorRpc {
   /** Optional: billing may deploy after provisioning (release-before-use). */
   tiersOf?(installs: string[]): Promise<BillingTiersOfResult>;
+  /** Optional: paid signup checkout status and Stripe reconciliation (#1175). */
+  getPaidSignupStatus?(
+    intentId: string,
+    opts?: { reconcile?: boolean },
+  ): Promise<BillingPaidSignupStatusResult>;
   setTier(
     install: string,
     tier: "team" | "business",

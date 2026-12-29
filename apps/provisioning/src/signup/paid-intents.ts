@@ -71,6 +71,51 @@ export type AttachCheckoutRefResult =
   | { ok: true; intent: PaidSignupIntent }
   | { ok: false; reason: "invalid_input" | "not_found" | "ref_conflict" };
 
+export type TerminalUnpaidIntentStatus = "cancelled" | "expired" | "failed";
+
+export type ReleasePaidSlugHoldResult =
+  | { ok: true; status: TerminalUnpaidIntentStatus }
+  | {
+      ok: false;
+      reason: "invalid_input" | "not_found" | "checkout_still_active";
+    };
+
+const isTerminalUnpaidStatus = (
+  status: unknown,
+): status is TerminalUnpaidIntentStatus =>
+  status === "cancelled" || status === "expired" || status === "failed";
+
+/**
+ * Asks Billing (with `{ reconcile: true }`) whether a linked `checkout_open`
+ * intent has reached a terminal unpaid outcome (`expired`, `cancelled`, or
+ * `failed`). Any non-terminal status (`checkout_open`, `payment_pending`,
+ * `paid`, `bound`), `{ ok: false }`, unbound RPC, or thrown error fails closed
+ * and returns `null` so the slug hold stays exclusive.
+ */
+async function confirmBillingTerminalUnpaidStatus(
+  env: Pick<Env, "BILLING">,
+  intentId: string,
+): Promise<TerminalUnpaidIntentStatus | null> {
+  const getStatus = env.BILLING?.getPaidSignupStatus;
+  if (!getStatus) return null;
+  try {
+    const res = await getStatus.call(env.BILLING, intentId, {
+      reconcile: true,
+    });
+    if (
+      res &&
+      res.ok === true &&
+      res.terminal !== false &&
+      isTerminalUnpaidStatus(res.status)
+    ) {
+      return res.status;
+    }
+  } catch {
+    // Fail closed: keep checkout_open exclusive when Billing is unavailable.
+  }
+  return null;
+}
+
 type PaidIntentRow = {
   intent_id: string;
   owner_sub: string;
@@ -151,14 +196,16 @@ export const CONSUMED_TRIAL_EXISTS_SQL = `EXISTS (
 
 /**
  * Shared predicate for an active paid-signup slug hold on `?1` (`slug`) at `?2`
- * (`now`): either already `paid`/`provisioning`, or an unexpired checkout hold.
+ * (`now`): any linked checkout (`checkout_open`) or paid/provisioning intent
+ * stays exclusive regardless of `expires_at` until Billing confirms a terminal
+ * outcome; only unattached `pending_checkout` holds expire by wall clock.
  */
 export const ACTIVE_PAID_HOLD_EXISTS_SQL = `EXISTS (
   SELECT 1 FROM paid_signup_intents
   WHERE slug = ?1
     AND (
-      status IN ('paid', 'provisioning')
-      OR (status IN ('pending_checkout', 'checkout_open') AND expires_at > ?2)
+      status IN ('checkout_open', 'paid', 'provisioning')
+      OR (status = 'pending_checkout' AND expires_at > ?2)
     )
 )`;
 
@@ -214,22 +261,67 @@ export function guardNoActivePaidSlugHold(
 }
 
 /**
- * Transitions stale unpaid holds (`pending_checkout`, `checkout_open`) whose
- * `expires_at <= now` to `expired`, returning the number of rows updated.
+ * Sweeps stale unpaid holds:
+ * 1. Unattached `pending_checkout` rows with `expires_at <= now` expire by
+ *    wall clock.
+ * 2. Linked `checkout_open` rows with `expires_at <= now` (bounded batch of 50)
+ *    are reconciled against `env.BILLING.getPaidSignupStatus(id, { reconcile:
+ *    true })` and transitioned ONLY when Billing positively confirms a terminal
+ *    unpaid outcome (`expired`, `cancelled`, or `failed`). Any non-terminal
+ *    status, `{ ok: false }`, unbound BILLING, or RPC error leaves
+ *    `checkout_open` intact.
  */
 export async function expireStalePaidIntents(
-  env: Pick<Env, "PLATFORM_DB">,
+  env: Pick<Env, "PLATFORM_DB" | "BILLING">,
   now: number = Date.now(),
 ): Promise<number> {
-  const res = await env.PLATFORM_DB.prepare(
+  const unattached = await env.PLATFORM_DB.prepare(
     `UPDATE paid_signup_intents
      SET status = 'expired', updated_at = ?1
-     WHERE status IN ('pending_checkout', 'checkout_open')
+     WHERE status = 'pending_checkout'
        AND expires_at <= ?1`,
   )
     .bind(now)
     .run();
-  return res.meta.changes ?? 0;
+  let released = unattached.meta.changes ?? 0;
+
+  if (env.BILLING?.getPaidSignupStatus) {
+    const staleOpen = (
+      await env.PLATFORM_DB.prepare(
+        `SELECT intent_id, owner_sub, billing_ref
+         FROM paid_signup_intents
+         WHERE status = 'checkout_open'
+           AND expires_at <= ?1
+         ORDER BY expires_at ASC
+         LIMIT 50`,
+      )
+        .bind(now)
+        .all<{
+          intent_id: string;
+          owner_sub: string;
+          billing_ref: string | null;
+        }>()
+    ).results;
+
+    for (const row of staleOpen) {
+      const terminal = await confirmBillingTerminalUnpaidStatus(
+        env,
+        row.intent_id,
+      );
+      if (!terminal) continue;
+      const upd = await env.PLATFORM_DB.prepare(
+        `UPDATE paid_signup_intents
+         SET status = ?2, updated_at = ?3
+         WHERE intent_id = ?1
+           AND status = 'checkout_open'`,
+      )
+        .bind(row.intent_id, terminal, now)
+        .run();
+      released += upd.meta.changes ?? 0;
+    }
+  }
+
+  return released;
 }
 
 /**
@@ -307,13 +399,14 @@ export async function reservePaidSlugHold(
 
   try {
     await env.PLATFORM_DB.batch([
-      // Release any expired hold on this slug so the partial unique index
-      // admits the new reservation without waiting for the hourly cron sweep.
+      // Release any expired unattached hold on this slug so the partial unique
+      // index admits the new reservation without waiting for the hourly cron.
+      // Never expire a linked `checkout_open` hold by wall clock.
       env.PLATFORM_DB.prepare(
         `UPDATE paid_signup_intents
          SET status = 'expired', updated_at = ?2
          WHERE slug = ?1
-           AND status IN ('pending_checkout', 'checkout_open')
+           AND status = 'pending_checkout'
            AND expires_at <= ?2`,
       ).bind(slug, now),
       env.PLATFORM_DB.prepare(
@@ -488,37 +581,67 @@ export async function attachCheckoutRef(
 }
 
 /**
- * Releases an unpaid slug hold (`pending_checkout` or `checkout_open`) owned
- * by `ownerSub` to `'cancelled' | 'expired' | 'failed'`. Never overwrites a
- * paid, provisioning, or ready intent.
+ * Releases an unpaid slug hold owned by `ownerSub`.
+ * - Unattached `pending_checkout` holds release directly to `nextStatus`.
+ * - Linked `checkout_open` holds require positive terminal unpaid confirmation
+ *   from `env.BILLING.getPaidSignupStatus(intentId, { reconcile: true })`;
+ *   otherwise fails closed with `{ ok: false, reason: "checkout_still_active" }`.
+ * - Never overwrites a `paid`, `provisioning`, or `ready` intent.
  */
 export async function releasePaidSlugHold(
-  env: Pick<Env, "PLATFORM_DB">,
+  env: Pick<Env, "PLATFORM_DB" | "BILLING">,
   intentId: string,
   ownerSub: string,
-  nextStatus: "cancelled" | "expired" | "failed",
+  nextStatus: TerminalUnpaidIntentStatus,
   now: number = Date.now(),
-): Promise<boolean> {
+): Promise<ReleasePaidSlugHoldResult> {
   if (
     !intentId ||
     !ownerSub ||
-    (nextStatus !== "cancelled" &&
-      nextStatus !== "expired" &&
-      nextStatus !== "failed") ||
+    !isTerminalUnpaidStatus(nextStatus) ||
     !Number.isFinite(now)
   ) {
-    return false;
+    return { ok: false, reason: "invalid_input" };
   }
+
+  // Unattached holds can be released directly (e.g., checkout creation failed
+  // before a Billing ref was ever linked).
+  const direct = await env.PLATFORM_DB.prepare(
+    `UPDATE paid_signup_intents
+     SET status = ?3, updated_at = ?4
+     WHERE intent_id = ?1
+       AND owner_sub = ?2
+       AND status = 'pending_checkout'`,
+  )
+    .bind(intentId, ownerSub, nextStatus, now)
+    .run();
+  if ((direct.meta.changes ?? 0) > 0) {
+    return { ok: true, status: nextStatus };
+  }
+
+  const intent = await getPaidIntentForOwner(env, intentId, ownerSub);
+  if (intent?.status !== "checkout_open") {
+    return { ok: false, reason: "not_found" };
+  }
+
+  const terminal = await confirmBillingTerminalUnpaidStatus(env, intentId);
+  if (!terminal) {
+    return { ok: false, reason: "checkout_still_active" };
+  }
+
   const res = await env.PLATFORM_DB.prepare(
     `UPDATE paid_signup_intents
      SET status = ?3, updated_at = ?4
      WHERE intent_id = ?1
        AND owner_sub = ?2
-       AND status IN ('pending_checkout', 'checkout_open')`,
+       AND status = 'checkout_open'`,
   )
-    .bind(intentId, ownerSub, nextStatus, now)
+    .bind(intentId, ownerSub, terminal, now)
     .run();
-  return (res.meta.changes ?? 0) > 0;
+  if ((res.meta.changes ?? 0) === 0) {
+    return { ok: false, reason: "not_found" };
+  }
+  return { ok: true, status: terminal };
 }
 
 /** Reads a single paid signup intent strictly scoped to `ownerSub`. */

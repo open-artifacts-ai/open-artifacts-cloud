@@ -32,7 +32,6 @@ import type { z } from "zod";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import {
-  paidMultiWorkspaceEnabled,
   stagingMultiWorkspaceEnabled,
   TEST_USER_SUB_PREFIX,
 } from "../facts.js";
@@ -318,12 +317,11 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     };
     // The create's rule (slugState, owner included): a purged install's
     // address is the same account's at once and others' after 30 days.
-    const paidMultiWorkspace = await paidMultiWorkspaceEnabled(env);
     const now = Date.now();
     const held = await slugState(env, row.slug, sub, except, now);
     if (held === "cooling") throw new ApiError("slug_taken", "slug_cooling");
     if (held === "taken") throw new ApiError("slug_taken");
-    if (paidMultiWorkspace && (await hasActivePaidSlugHold(env, row.slug, now)))
+    if (await hasActivePaidSlugHold(env, row.slug, now))
       throw new ApiError("slug_taken");
     if (sub && !multiWorkspace && (await claimedByOther(env, sub, sid)))
       throw new ApiError("signup_limit");
@@ -335,9 +333,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
         ...(checkCanaryGuard
           ? [guardCanaryNotSharedOrMigrating(env, canaryId)]
           : []),
-        ...(paidMultiWorkspace
-          ? [guardNoActivePaidSlugHold(env, row.slug, now)]
-          : []),
+        guardNoActivePaidSlugHold(env, row.slug, now),
       ],
       conflict,
       // signups.job_id is the current create or retry job (8.2); a live
