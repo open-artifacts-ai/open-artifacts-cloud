@@ -1,9 +1,18 @@
 import { API_ERROR_STATUS, type ApiErrorCode } from "@oa/provisioning-contract";
 
+/** Cloud-local extension codes not yet in the pinned public contract. */
+export type CloudApiErrorCode = ApiErrorCode | "payment_required";
+
+/** HTTP status for every contract error code plus cloud-local extensions. */
+export const CLOUD_ERROR_STATUS: Record<CloudApiErrorCode, number> = {
+  ...API_ERROR_STATUS,
+  payment_required: 402,
+};
+
 /** A refusal thrown inside invokeRoute (3.5 code); the adapters render it. */
 export class ApiError extends Error {
   constructor(
-    readonly code: ApiErrorCode,
+    readonly code: CloudApiErrorCode,
     message: string = code,
     readonly details?: unknown,
   ) {
@@ -32,14 +41,14 @@ const json = (body: unknown, status: number, headers: HeadersInit = {}) =>
 
 /** The 3.5 envelope with the code's one status. */
 export const errorResponse = (
-  code: ApiErrorCode,
+  code: CloudApiErrorCode,
   message: string = code,
   details?: unknown,
   headers?: HeadersInit,
 ) =>
   json(
     { error: { code, message, ...(details === undefined ? {} : { details }) } },
-    API_ERROR_STATUS[code],
+    CLOUD_ERROR_STATUS[code],
     headers,
   );
 

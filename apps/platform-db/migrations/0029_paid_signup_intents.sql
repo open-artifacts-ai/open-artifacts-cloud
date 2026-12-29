@@ -7,13 +7,13 @@
 CREATE TABLE IF NOT EXISTS paid_signup_intents (
   intent_id TEXT PRIMARY KEY,
   owner_sub TEXT NOT NULL,
-  owner_email TEXT NOT NULL,
+  checkout_email TEXT NOT NULL,
   owner_hd TEXT,
   slug TEXT NOT NULL,
   tier TEXT NOT NULL CHECK (tier IN ('solo', 'team')),
   billing_interval TEXT NOT NULL CHECK (billing_interval IN ('month', 'year')),
   seat_count INTEGER NOT NULL CHECK (seat_count >= 1),
-  stripe_checkout_session_id TEXT,
+  billing_ref TEXT,
   status TEXT NOT NULL CHECK (
     status IN (
       'pending_checkout',
@@ -38,9 +38,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_paid_signup_intents_active_slug
   ON paid_signup_intents(slug)
   WHERE status IN ('pending_checkout', 'checkout_open', 'paid', 'provisioning');
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_paid_signup_intents_checkout_session
-  ON paid_signup_intents(stripe_checkout_session_id)
-  WHERE stripe_checkout_session_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_paid_signup_intents_billing_ref
+  ON paid_signup_intents(billing_ref)
+  WHERE billing_ref IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_paid_signup_intents_owner
   ON paid_signup_intents(owner_sub, created_at DESC);

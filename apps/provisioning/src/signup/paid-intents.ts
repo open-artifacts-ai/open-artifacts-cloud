@@ -1,14 +1,23 @@
 import { signupSlugRule } from "@oa/provisioning-contract";
 import type { Env } from "../env.js";
 import { FIXTURE_SLUG_PREFIX } from "../facts.js";
-import { slugState } from "../routes/reads.js";
+import {
+  SLUG_REUSE_COOLDOWN_MS,
+  SLUG_UNMAP_SETTLE_MS,
+  slugState,
+} from "../routes/reads.js";
+import { guard } from "../services/jobs.js";
 import { ulid } from "../ulid.js";
 
 // Production paid multi-workspace signup intents & lifetime trial eligibility
 // (open-artifacts-cloud#1175, spec d8Qtr32gPstewH5R v3).
 
-/** How long an unpaid Stripe Checkout slug reservation holds a slug. */
-export const PAID_SIGNUP_HOLD_MS = 15 * 60_000;
+/**
+ * How long an unpaid Stripe Checkout slug reservation holds a slug.
+ * Stripe Checkout enforces a 30-minute minimum expires_at (Billing uses 31m),
+ * so the platform hold defaults to 35m and never expires while payment is open.
+ */
+export const PAID_SIGNUP_HOLD_MS = 35 * 60_000;
 /** Maximum seat count accepted for a self-serve Team checkout intent. */
 export const MAX_TEAM_SEATS = 500;
 
@@ -27,13 +36,13 @@ export type PaidSignupIntentStatus =
 export interface PaidSignupIntent {
   intentId: string;
   ownerSub: string;
-  ownerEmail: string;
+  checkoutEmail: string;
   ownerHd: string | null;
   slug: string;
   tier: PaidSignupTier;
   billingInterval: PaidSignupBillingInterval;
   seatCount: number;
-  stripeCheckoutSessionId: string | null;
+  billingRef: string | null;
   status: PaidSignupIntentStatus;
   expiresAt: number;
   installId: string | null;
@@ -45,7 +54,7 @@ export interface PaidSignupIntent {
 
 export interface ReservePaidSlugHoldInput {
   ownerSub: string;
-  ownerEmail: string;
+  checkoutEmail: string;
   ownerHd?: string | null;
   slug: string;
   tier: PaidSignupTier | string;
@@ -56,22 +65,22 @@ export interface ReservePaidSlugHoldInput {
 
 export type ReservePaidSlugHoldResult =
   | { ok: true; intent: PaidSignupIntent }
-  | { ok: false; reason: "slug_taken" | "invalid_input" };
+  | { ok: false; reason: "slug_taken" | "slug_cooling" | "invalid_input" };
 
-export type AttachCheckoutSessionResult =
+export type AttachCheckoutRefResult =
   | { ok: true; intent: PaidSignupIntent }
-  | { ok: false; reason: "invalid_input" | "not_found" | "session_conflict" };
+  | { ok: false; reason: "invalid_input" | "not_found" | "ref_conflict" };
 
 type PaidIntentRow = {
   intent_id: string;
   owner_sub: string;
-  owner_email: string;
+  checkout_email: string;
   owner_hd: string | null;
   slug: string;
   tier: PaidSignupTier;
   billing_interval: PaidSignupBillingInterval;
   seat_count: number;
-  stripe_checkout_session_id: string | null;
+  billing_ref: string | null;
   status: PaidSignupIntentStatus;
   expires_at: number;
   install_id: string | null;
@@ -81,20 +90,20 @@ type PaidIntentRow = {
   updated_at: number;
 };
 
-const INTENT_COLUMNS = `intent_id, owner_sub, owner_email, owner_hd, slug, tier,
-  billing_interval, seat_count, stripe_checkout_session_id, status, expires_at,
+const INTENT_COLUMNS = `intent_id, owner_sub, checkout_email, owner_hd, slug, tier,
+  billing_interval, seat_count, billing_ref, status, expires_at,
   install_id, job_id, card_fingerprint_hash, created_at, updated_at`;
 
 const rowToIntent = (r: PaidIntentRow): PaidSignupIntent => ({
   intentId: r.intent_id,
   ownerSub: r.owner_sub,
-  ownerEmail: r.owner_email,
+  checkoutEmail: r.checkout_email,
   ownerHd: r.owner_hd,
   slug: r.slug,
   tier: r.tier,
   billingInterval: r.billing_interval,
   seatCount: r.seat_count,
-  stripeCheckoutSessionId: r.stripe_checkout_session_id,
+  billingRef: r.billing_ref,
   status: r.status,
   expiresAt: r.expires_at,
   installId: r.install_id,
@@ -109,10 +118,55 @@ const isUniqueConstraintError = (err: unknown): boolean => {
   return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(msg);
 };
 
+const isConstraintError = (err: unknown): boolean => {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /constraint/i.test(msg);
+};
+
+/**
+ * Shared predicate for `one_trial_lifetime`: true iff `?1` (`owner_sub`) has
+ * any `signup_accounts` row that is NOT a never-created failed attempt
+ * (`freed_at IS NOT NULL`, `signups.status = 'failed'`, `signups.install_id IS
+ * NULL`, and no `installs` row for `jobs.install_id` where `jobs.id =
+ * signups.job_id`).
+ */
+export const CONSUMED_TRIAL_EXISTS_SQL = `EXISTS (
+  SELECT 1 FROM signup_accounts a
+  LEFT JOIN signups s ON s.signup_id = a.signup_id
+  WHERE a.owner_sub = ?1
+    AND (
+      a.freed_at IS NULL
+      OR NOT (
+        s.signup_id IS NOT NULL
+        AND s.status = 'failed'
+        AND s.install_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM jobs j
+          JOIN installs i ON i.id = j.install_id
+          WHERE j.id = s.job_id
+        )
+      )
+    )
+)`;
+
+/**
+ * Shared predicate for an active paid-signup slug hold on `?1` (`slug`) at `?2`
+ * (`now`): either already `paid`/`provisioning`, or an unexpired checkout hold.
+ */
+export const ACTIVE_PAID_HOLD_EXISTS_SQL = `EXISTS (
+  SELECT 1 FROM paid_signup_intents
+  WHERE slug = ?1
+    AND (
+      status IN ('paid', 'provisioning')
+      OR (status IN ('pending_checkout', 'checkout_open') AND expires_at > ?2)
+    )
+)`;
+
 /**
  * One free 30-day Solo trial per account lifetime (`one_trial_lifetime`).
- * Checks `signup_accounts` regardless of `freed_at`: deleting or purging a
- * prior trial workspace does NOT reset free-trial eligibility.
+ * Deleting or purging a prior trial workspace does NOT reset free-trial
+ * eligibility, while a failed first-signup attempt that was freed before any
+ * install row was created stays eligible to retry.
  */
 export async function everClaimedTrial(
   env: Pick<Env, "PLATFORM_DB">,
@@ -120,11 +174,43 @@ export async function everClaimedTrial(
 ): Promise<boolean> {
   if (!sub) return false;
   const row = await env.PLATFORM_DB.prepare(
-    "SELECT 1 AS x FROM signup_accounts WHERE owner_sub = ?1 LIMIT 1",
+    `SELECT 1 AS x WHERE ${CONSUMED_TRIAL_EXISTS_SQL}`,
   )
     .bind(sub)
     .first<{ x: number }>();
   return row !== null;
+}
+
+/**
+ * Atomic D1 batch guard asserting `ownerSub` has NOT consumed their lifetime
+ * free trial (mirrors `everClaimedTrial` at write time).
+ */
+export function guardNoConsumedTrial(
+  env: Env,
+  ownerSub: string,
+): D1PreparedStatement {
+  return guard(
+    env,
+    `SELECT 1 WHERE NOT ${CONSUMED_TRIAL_EXISTS_SQL}`,
+    ownerSub,
+  );
+}
+
+/**
+ * Atomic D1 batch guard asserting `slug` has NO active paid-signup hold at
+ * `now` (mirrors `hasActivePaidSlugHold` at write time).
+ */
+export function guardNoActivePaidSlugHold(
+  env: Env,
+  slug: string,
+  now: number,
+): D1PreparedStatement {
+  return guard(
+    env,
+    `SELECT 1 WHERE NOT ${ACTIVE_PAID_HOLD_EXISTS_SQL}`,
+    slug,
+    now,
+  );
 }
 
 /**
@@ -157,13 +243,7 @@ export async function hasActivePaidSlugHold(
 ): Promise<boolean> {
   if (!slug) return false;
   const row = await env.PLATFORM_DB.prepare(
-    `SELECT 1 AS x FROM paid_signup_intents
-     WHERE slug = ?1
-       AND (
-         status IN ('paid', 'provisioning')
-         OR (status IN ('pending_checkout', 'checkout_open') AND expires_at > ?2)
-       )
-     LIMIT 1`,
+    `SELECT 1 AS x WHERE ${ACTIVE_PAID_HOLD_EXISTS_SQL}`,
   )
     .bind(slug, now)
     .first<{ x: number }>();
@@ -172,9 +252,10 @@ export async function hasActivePaidSlugHold(
 
 /**
  * Reserves a short-lived slug hold (`PAID_SIGNUP_HOLD_MS`) for a paid signup
- * checkout intent. Validates plan inputs, clears any expired hold on `slug`,
- * verifies no active/cooling install or signup owns `slug`, and inserts a
- * `pending_checkout` row protected by `idx_paid_signup_intents_active_slug`.
+ * checkout intent. Validates plan inputs, fast-checks `slugState`, and executes
+ * stale-hold expiry, `INSERT INTO paid_signup_intents`, and atomic write-time
+ * guards against live installs, live/non-failed signups, unmap settle windows,
+ * and other-owner cooldown tombstones inside a single D1 batch.
  */
 export async function reservePaidSlugHold(
   env: Env,
@@ -183,8 +264,8 @@ export async function reservePaidSlugHold(
 ): Promise<ReservePaidSlugHoldResult> {
   const ownerSub =
     typeof input.ownerSub === "string" ? input.ownerSub.trim() : "";
-  const ownerEmail =
-    typeof input.ownerEmail === "string" ? input.ownerEmail.trim() : "";
+  const checkoutEmail =
+    typeof input.checkoutEmail === "string" ? input.checkoutEmail.trim() : "";
   const ownerHd =
     typeof input.ownerHd === "string" && input.ownerHd.trim()
       ? input.ownerHd.trim()
@@ -196,7 +277,7 @@ export async function reservePaidSlugHold(
 
   if (
     !ownerSub ||
-    !ownerEmail ||
+    !checkoutEmail ||
     !slug ||
     signupSlugRule(slug) !== "ok" ||
     slug.startsWith(FIXTURE_SLUG_PREFIX) ||
@@ -210,42 +291,42 @@ export async function reservePaidSlugHold(
     return { ok: false, reason: "invalid_input" };
   }
 
+  const state = await slugState(env, slug, ownerSub, null, now);
+  if (state === "cooling") {
+    return { ok: false, reason: "slug_cooling" };
+  }
+  if (state === "taken") {
+    return { ok: false, reason: "slug_taken" };
+  }
+
   const intentId =
     typeof input.intentId === "string" && input.intentId.trim()
       ? input.intentId.trim()
       : ulid(now);
   const expiresAt = now + PAID_SIGNUP_HOLD_MS;
 
-  // Release any expired hold on this slug so the partial unique index admits
-  // the new reservation without waiting for the hourly cron sweep.
-  await env.PLATFORM_DB.prepare(
-    `UPDATE paid_signup_intents
-     SET status = 'expired', updated_at = ?2
-     WHERE slug = ?1
-       AND status IN ('pending_checkout', 'checkout_open')
-       AND expires_at <= ?2`,
-  )
-    .bind(slug, now)
-    .run();
-
-  const state = await slugState(env, slug, ownerSub, null, now);
-  if (state !== "free") {
-    return { ok: false, reason: "slug_taken" };
-  }
-
   try {
-    await env.PLATFORM_DB.prepare(
-      `INSERT INTO paid_signup_intents (
-        intent_id, owner_sub, owner_email, owner_hd, slug, tier,
-        billing_interval, seat_count, stripe_checkout_session_id, status,
-        expires_at, install_id, job_id, card_fingerprint_hash,
-        created_at, updated_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'pending_checkout', ?9, NULL, NULL, NULL, ?10, ?10)`,
-    )
-      .bind(
+    await env.PLATFORM_DB.batch([
+      // Release any expired hold on this slug so the partial unique index
+      // admits the new reservation without waiting for the hourly cron sweep.
+      env.PLATFORM_DB.prepare(
+        `UPDATE paid_signup_intents
+         SET status = 'expired', updated_at = ?2
+         WHERE slug = ?1
+           AND status IN ('pending_checkout', 'checkout_open')
+           AND expires_at <= ?2`,
+      ).bind(slug, now),
+      env.PLATFORM_DB.prepare(
+        `INSERT INTO paid_signup_intents (
+          intent_id, owner_sub, checkout_email, owner_hd, slug, tier,
+          billing_interval, seat_count, billing_ref, status,
+          expires_at, install_id, job_id, card_fingerprint_hash,
+          created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'pending_checkout', ?9, NULL, NULL, NULL, ?10, ?10)`,
+      ).bind(
         intentId,
         ownerSub,
-        ownerEmail,
+        checkoutEmail,
         ownerHd,
         slug,
         tier,
@@ -253,13 +334,78 @@ export async function reservePaidSlugHold(
         seatCount,
         expiresAt,
         now,
-      )
-      .run();
+      ),
+      // Atomic write-time fence against live installs on slug (or tombstone).
+      guard(
+        env,
+        `SELECT 1 WHERE NOT EXISTS (
+          SELECT 1 FROM installs i
+          WHERE (i.slug = ?1 OR substr(i.slug, 1, length(?1) + 1) = ?1 || '~')
+            AND i.state <> 'deleted'
+        )`,
+        slug,
+      ),
+      // Atomic write-time fence against live/pending/queued/creating/ready R4/R12
+      // signups not backed by a deleted install.
+      guard(
+        env,
+        `SELECT 1 WHERE NOT EXISTS (
+          SELECT 1 FROM signups s
+          LEFT JOIN installs i ON i.id = s.install_id
+          WHERE (s.slug = ?1 OR substr(s.slug, 1, length(?1) + 1) = ?1 || '~')
+            AND s.status <> 'failed'
+            AND (i.state IS NULL OR i.state <> 'deleted')
+        )`,
+        slug,
+      ),
+      // Atomic write-time fence mirroring slugState()'s newest-purge settle &
+      // other-owner cooldown rules on deleted installs / tombstones.
+      guard(
+        env,
+        `SELECT 1 WHERE NOT EXISTS (
+          SELECT 1 FROM (
+            SELECT COALESCE(i.updated_at, ?2) AS at,
+                   'install:' || i.id AS k,
+                   COALESCE(
+                     (SELECT l.owner_sub FROM install_lifecycle l WHERE l.install_id = i.id),
+                     (SELECT s.owner_sub FROM signups s WHERE s.install_id = i.id)
+                   ) AS owner
+            FROM installs i
+            WHERE (i.slug = ?1 OR substr(i.slug, 1, length(?1) + 1) = ?1 || '~')
+              AND i.state = 'deleted'
+            UNION ALL
+            SELECT COALESCE(i.updated_at, ?2) AS at,
+                   'signup:' || s.signup_id AS k,
+                   s.owner_sub AS owner
+            FROM signups s
+            JOIN installs i ON i.id = s.install_id
+            WHERE (s.slug = ?1 OR substr(s.slug, 1, length(?1) + 1) = ?1 || '~')
+              AND s.status <> 'failed'
+              AND i.state = 'deleted'
+            ORDER BY at DESC, k DESC
+            LIMIT 1
+          ) latest
+          WHERE (?2 - latest.at) < ?3
+             OR ((?2 - latest.at) < ?4 AND (latest.owner IS NULL OR latest.owner <> ?5))
+        )`,
+        slug,
+        now,
+        SLUG_UNMAP_SETTLE_MS,
+        SLUG_REUSE_COOLDOWN_MS,
+        ownerSub,
+      ),
+    ]);
   } catch (err) {
-    if (isUniqueConstraintError(err)) {
+    if (isConstraintError(err)) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("intent_id")) {
         return { ok: false, reason: "invalid_input" };
+      }
+      if (!isUniqueConstraintError(err)) {
+        const afterState = await slugState(env, slug, ownerSub, null, now);
+        if (afterState === "cooling") {
+          return { ok: false, reason: "slug_cooling" };
+        }
       }
       return { ok: false, reason: "slug_taken" };
     }
@@ -271,13 +417,13 @@ export async function reservePaidSlugHold(
     intent: {
       intentId,
       ownerSub,
-      ownerEmail,
+      checkoutEmail,
       ownerHd,
       slug,
       tier,
       billingInterval,
       seatCount,
-      stripeCheckoutSessionId: null,
+      billingRef: null,
       status: "pending_checkout",
       expiresAt,
       installId: null,
@@ -291,37 +437,48 @@ export async function reservePaidSlugHold(
 
 /**
  * Transitions an unexpired `pending_checkout` intent owned by `ownerSub` to
- * `checkout_open` and binds `stripe_checkout_session_id`.
+ * `checkout_open`, binds the opaque `billing_ref` returned by Billing, and
+ * ensures `expires_at` covers at least `billingExpiresAt` (`MAX(expires_at,
+ * billingExpiresAt)`).
  */
-export async function attachCheckoutSession(
+export async function attachCheckoutRef(
   env: Pick<Env, "PLATFORM_DB">,
   intentId: string,
   ownerSub: string,
-  sessionId: string,
+  billingRef: string,
+  billingExpiresAt: number,
   now: number = Date.now(),
-): Promise<AttachCheckoutSessionResult> {
-  if (!intentId || !ownerSub || !sessionId?.trim() || !Number.isFinite(now)) {
+): Promise<AttachCheckoutRefResult> {
+  if (
+    !intentId ||
+    !ownerSub ||
+    !billingRef?.trim() ||
+    !Number.isFinite(billingExpiresAt) ||
+    !Number.isFinite(now) ||
+    billingExpiresAt <= now
+  ) {
     return { ok: false, reason: "invalid_input" };
   }
   try {
     const res = await env.PLATFORM_DB.prepare(
       `UPDATE paid_signup_intents
        SET status = 'checkout_open',
-           stripe_checkout_session_id = ?3,
-           updated_at = ?4
+           billing_ref = ?3,
+           expires_at = MAX(expires_at, ?4),
+           updated_at = ?5
        WHERE intent_id = ?1
          AND owner_sub = ?2
          AND status = 'pending_checkout'
-         AND expires_at > ?4`,
+         AND expires_at > ?5`,
     )
-      .bind(intentId, ownerSub, sessionId.trim(), now)
+      .bind(intentId, ownerSub, billingRef.trim(), billingExpiresAt, now)
       .run();
     if ((res.meta.changes ?? 0) === 0) {
       return { ok: false, reason: "not_found" };
     }
   } catch (err) {
     if (isUniqueConstraintError(err)) {
-      return { ok: false, reason: "session_conflict" };
+      return { ok: false, reason: "ref_conflict" };
     }
     throw err;
   }

@@ -110,6 +110,23 @@ async function fetchPlatformSnapshot(env, ctx) {
   return undefined;
 }
 
+function hasUnsupportedOrWeightedRule(config) {
+  if (!config) return false;
+  for (const rules of [config.default?.rules, config.environment?.rules]) {
+    if (!Array.isArray(rules)) continue;
+    for (const rule of rules) {
+      const type = rule?.value?.type;
+      if (
+        type === "weighted_values" ||
+        (type !== undefined && type !== "bool")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function projectSnapshotForKey(snapshot, flagKey) {
   const killKey = `kill.${flagKey}`;
   const configs = [];
@@ -117,8 +134,10 @@ function projectSnapshotForKey(snapshot, flagKey) {
     if (c.type === "segment") {
       configs.push(c);
     } else if (c.key === flagKey) {
+      if (hasUnsupportedOrWeightedRule(c)) return null;
       configs.push({ ...c, key: ALIAS_KEY });
     } else if (c.key === killKey) {
+      if (hasUnsupportedOrWeightedRule(c)) return null;
       configs.push({ ...c, key: `kill.${ALIAS_KEY}` });
     }
   }
@@ -151,8 +170,10 @@ export async function platformFlag(sdkKey, envName, ctx, flagKey) {
   }
   const snapshot = await fetchPlatformSnapshot(env, ctx);
   if (!snapshot) return false;
+  const projected = projectSnapshotForKey(snapshot, flagKey);
+  if (!projected) return false;
   const evaluated = evaluateSnapshotDetailed(
-    projectSnapshotForKey(snapshot, flagKey),
+    projected,
     env.QUONFIG_ENV ?? snapshot.environment,
     buildFlagContexts(env, GUEST_USER),
   );

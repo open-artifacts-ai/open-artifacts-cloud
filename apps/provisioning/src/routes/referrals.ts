@@ -2,7 +2,7 @@ import { API_ERROR_STATUS } from "@oa/provisioning-contract/error-codes";
 import { type AuditEntry, audit } from "../audit.js";
 import { billingTiersOf } from "../billing-tiers.js";
 import type { BillingReferralRpc, Env } from "../env.js";
-import { ApiError } from "../errors.js";
+import { ApiError, CLOUD_ERROR_STATUS } from "../errors.js";
 import type { Principal } from "../principal.js";
 import { ADDRESS_RE, REPLY_TO, SENDER_NAME } from "../signup/approval-email.js";
 import { normEmail } from "../signup/gate.js";
@@ -985,7 +985,7 @@ export async function referralApi(
       };
     }
     if (e instanceof ApiError) {
-      const status = API_ERROR_STATUS[e.code] ?? 400;
+      const status = CLOUD_ERROR_STATUS[e.code] ?? 400;
       return { status, body: { error: e.code, message: e.message } };
     }
     throw e;

@@ -8,7 +8,7 @@ import {
   TokenScopeSchema,
 } from "@oa/provisioning-contract";
 import { beforeAll, describe, expect, it } from "vitest";
-import { ApiError } from "../src/errors.js";
+import { ApiError, CLOUD_ERROR_STATUS } from "../src/errors.js";
 import type { Principal } from "../src/principal.js";
 import { HANDLERS, stub } from "../src/routes/handlers.js";
 import { invokeRoute, type Surface } from "../src/routes/invoke.js";
@@ -56,7 +56,7 @@ async function run(
   } catch (e) {
     // A built handler on fake bindings (no D1) fails past authz.
     if (!(e instanceof ApiError)) return { status: 500, code: "internal" };
-    return { status: API_ERROR_STATUS[e.code], code: e.code };
+    return { status: CLOUD_ERROR_STATUS[e.code], code: e.code };
   }
 }
 
@@ -82,7 +82,10 @@ describe("invokeRoute (9A.4): the authz.ts row decides", () => {
               } catch (err) {
                 // A built handler on fake bindings (no D1) fails past authz.
                 if (err instanceof ApiError)
-                  got = { status: API_ERROR_STATUS[err.code], code: err.code };
+                  got = {
+                    status: CLOUD_ERROR_STATUS[err.code],
+                    code: err.code,
+                  };
                 else if (HANDLERS[route] !== stub)
                   got = { status: 500, code: "internal" };
                 else throw err;

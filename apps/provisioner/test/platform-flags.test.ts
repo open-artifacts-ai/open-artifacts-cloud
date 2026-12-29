@@ -119,4 +119,154 @@ describe("PlatformFlags RPC (signup.multi_workspace_paid)", () => {
     });
     expect(await paidMultiWorkspace("pmw-throws")).toBe(false);
   });
+
+  it("fails closed on weighted rules in either base flag or kill switch (no key-alias Murmur3 drift)", async () => {
+    const fiftyFiftyTrueFirst = {
+      type: "weighted_values",
+      value: {
+        weightedValues: [
+          { weight: 50, value: { type: "bool", value: true } },
+          { weight: 50, value: { type: "bool", value: false } },
+        ],
+      },
+    };
+
+    // 50/50 true-first weighted rule on base flag (no hash property) -> false.
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [
+          {
+            key: FLAG,
+            default: {
+              rules: [{ criteria: [], value: fiftyFiftyTrueFirst }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(await paidMultiWorkspace("pmw-weighted-base-staging")).toBe(false);
+    expect(
+      await paidMultiWorkspace("pmw-weighted-base-prod", { OA_ENV: "prod" }),
+    ).toBe(false);
+
+    // Always-on base flag + 50/50 true-first weighted rule on kill switch -> false.
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [
+          config(FLAG, true),
+          {
+            key: `kill.${FLAG}`,
+            default: {
+              rules: [{ criteria: [], value: fiftyFiftyTrueFirst }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(await paidMultiWorkspace("pmw-weighted-kill-staging")).toBe(false);
+    expect(
+      await paidMultiWorkspace("pmw-weighted-kill-prod", { OA_ENV: "prod" }),
+    ).toBe(false);
+
+    // Environment-scoped weighted rules on either base flag or kill switch -> false.
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [
+          {
+            key: FLAG,
+            environment: {
+              id: "staging",
+              rules: [{ criteria: [], value: fiftyFiftyTrueFirst }],
+            },
+            default: {
+              rules: [{ criteria: [], value: { type: "bool", value: true } }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(await paidMultiWorkspace("pmw-env-weighted-base")).toBe(false);
+
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [
+          config(FLAG, true),
+          {
+            key: `kill.${FLAG}`,
+            environment: {
+              id: "production",
+              rules: [{ criteria: [], value: fiftyFiftyTrueFirst }],
+            },
+            default: {
+              rules: [{ criteria: [], value: { type: "bool", value: false } }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(
+      await paidMultiWorkspace("pmw-env-weighted-kill", { OA_ENV: "prod" }),
+    ).toBe(false);
+  });
+
+  it("evaluates normal boolean rules with segments, criteria, and boolean kill switch accurately", async () => {
+    const prodSegment = {
+      key: "platform-prod-host",
+      type: "segment",
+      default: {
+        rules: [
+          {
+            criteria: [
+              {
+                propertyName: "install.host",
+                operator: "PROP_IS_ONE_OF",
+                valueToMatch: {
+                  type: "stringList",
+                  value: ["signup.open-artifacts.app"],
+                },
+              },
+            ],
+            value: { type: "bool", value: true },
+          },
+        ],
+      },
+    };
+    const flagWithSegment = {
+      key: FLAG,
+      default: {
+        rules: [
+          {
+            criteria: [
+              {
+                operator: "IN_SEG",
+                valueToMatch: { type: "string", value: "platform-prod-host" },
+              },
+            ],
+            value: { type: "bool", value: true },
+          },
+        ],
+      },
+    };
+
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [prodSegment, flagWithSegment, config(`kill.${FLAG}`, false)],
+      }),
+    );
+    expect(await paidMultiWorkspace("pmw-seg-prod", { OA_ENV: "prod" })).toBe(
+      true,
+    );
+    expect(
+      await paidMultiWorkspace("pmw-seg-staging", { OA_ENV: "staging" }),
+    ).toBe(false);
+
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        configs: [prodSegment, flagWithSegment, config(`kill.${FLAG}`, true)],
+      }),
+    );
+    expect(
+      await paidMultiWorkspace("pmw-seg-killed-prod", { OA_ENV: "prod" }),
+    ).toBe(false);
+  });
 });

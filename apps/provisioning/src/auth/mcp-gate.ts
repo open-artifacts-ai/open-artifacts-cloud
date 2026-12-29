@@ -1,7 +1,6 @@
 import { ipKey } from "@oa/auth-core";
-import type { ApiErrorCode } from "@oa/provisioning-contract";
 import type { Env } from "../env.js";
-import { ApiError } from "../errors.js";
+import { ApiError, type CloudApiErrorCode } from "../errors.js";
 import { limit } from "../limits.js";
 import type { Principal } from "../principal.js";
 import { countRateLimited, countRefusal } from "../refuse.js";
@@ -44,7 +43,7 @@ export async function countUnauthenticated(
 /** A refusal invokeRoute threw, as the 3.1 envelope's fields; null for any other error. */
 export const refusalOf = (
   e: unknown,
-): { code: ApiErrorCode; message: string; details?: unknown } | null =>
+): { code: CloudApiErrorCode; message: string; details?: unknown } | null =>
   e instanceof ApiError
     ? {
         code: e.code,

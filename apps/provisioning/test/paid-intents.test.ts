@@ -1,10 +1,16 @@
+import { memberStoreHash } from "@oa/provision/member-hash";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { handle as appHandle } from "../src/app.js";
 import type { BillingTiersOfResult, Env } from "../src/env.js";
+import { errorResponse } from "../src/errors.js";
 import { paidMultiWorkspaceEnabled } from "../src/facts.js";
 import worker from "../src/index.js";
 import {
-  attachCheckoutSession,
+  SLUG_REUSE_COOLDOWN_MS,
+  SLUG_UNMAP_SETTLE_MS,
+} from "../src/routes/reads.js";
+import {
+  attachCheckoutRef,
   everClaimedTrial,
   expireStalePaidIntents,
   getPaidIntentForOwner,
@@ -23,9 +29,13 @@ import {
   db,
   fakeEnv,
   insert,
+  jobId,
+  requestId,
   resetDb,
   SIGNUP,
+  seedFailedCreate,
   seedInstall,
+  seedJob,
   userP,
 } from "./fakes.js";
 
@@ -90,14 +100,15 @@ describe("everClaimedTrial (one_trial_lifetime)", () => {
 });
 
 describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
-  it("reserves valid solo and team intents with 15-minute expiry and validates inputs strictly", async () => {
+  it("reserves valid solo and team intents with 35-minute expiry and validates inputs strictly", async () => {
+    expect(PAID_SIGNUP_HOLD_MS).toBe(35 * 60_000);
     const e = fakeEnv();
 
     const solo = await reservePaidSlugHold(
       e.env,
       {
         ownerSub: "u-solo",
-        ownerEmail: "solo@acme.test",
+        checkoutEmail: "solo@acme.test",
         ownerHd: "acme.test",
         slug: "acme-solo",
         tier: "solo",
@@ -110,14 +121,14 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
     if (solo.ok) {
       expect(solo.intent).toMatchObject({
         ownerSub: "u-solo",
-        ownerEmail: "solo@acme.test",
+        checkoutEmail: "solo@acme.test",
         ownerHd: "acme.test",
         slug: "acme-solo",
         tier: "solo",
         billingInterval: "month",
         seatCount: 1,
         status: "pending_checkout",
-        stripeCheckoutSessionId: null,
+        billingRef: null,
         expiresAt: NOW + PAID_SIGNUP_HOLD_MS,
         createdAt: NOW,
         updatedAt: NOW,
@@ -134,7 +145,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-team",
-        ownerEmail: "team@acme.test",
+        checkoutEmail: "team@acme.test",
         slug: "acme-team",
         tier: "team",
         billingInterval: "year",
@@ -162,14 +173,19 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       { slug: "admin", tier: "solo", billingInterval: "month", seatCount: 1 },
       { slug: "rl-test", tier: "solo", billingInterval: "month", seatCount: 1 },
       { ownerSub: "", tier: "solo", billingInterval: "month", seatCount: 1 },
-      { ownerEmail: "", tier: "solo", billingInterval: "month", seatCount: 1 },
+      {
+        checkoutEmail: "",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
     ];
     for (const bad of badInputs) {
       const r = await reservePaidSlugHold(
         e.env,
         {
           ownerSub: "u-bad",
-          ownerEmail: "bad@acme.test",
+          checkoutEmail: "bad@acme.test",
           slug: "valid-slug",
           ...bad,
         },
@@ -190,7 +206,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         e.env,
         {
           ownerSub: "u1",
-          ownerEmail: "u1@acme.test",
+          checkoutEmail: "u1@acme.test",
           slug: "already-live",
           tier: "solo",
           billingInterval: "month",
@@ -204,7 +220,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u1",
-        ownerEmail: "u1@acme.test",
+        checkoutEmail: "u1@acme.test",
         slug: "hot-slug",
         tier: "solo",
         billingInterval: "month",
@@ -223,7 +239,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
         e.env,
         {
           ownerSub: "u2",
-          ownerEmail: "u2@acme.test",
+          checkoutEmail: "u2@acme.test",
           slug: "hot-slug",
           tier: "team",
           billingInterval: "year",
@@ -243,7 +259,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u2",
-        ownerEmail: "u2@acme.test",
+        checkoutEmail: "u2@acme.test",
         slug: "hot-slug",
         tier: "team",
         billingInterval: "year",
@@ -266,7 +282,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u1",
-        ownerEmail: "u1@acme.test",
+        checkoutEmail: "u1@acme.test",
         slug: "checkout-one",
         tier: "solo",
         billingInterval: "month",
@@ -278,7 +294,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u2",
-        ownerEmail: "u2@acme.test",
+        checkoutEmail: "u2@acme.test",
         slug: "checkout-two",
         tier: "team",
         billingInterval: "month",
@@ -289,52 +305,87 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
     expect(r1.ok && r2.ok).toBe(true);
     if (!r1.ok || !r2.ok) return;
 
-    // Wrong owner cannot attach session.
+    // Wrong owner cannot attach billing ref.
+    const stripeExpiry31m = NOW + 31 * 60_000;
+    const extendedExpiry40m = NOW + 40 * 60_000;
     expect(
-      await attachCheckoutSession(
+      await attachCheckoutRef(
         e.env,
         r1.intent.intentId,
         "u2",
-        "cs_test_1",
+        "bref_test_1",
+        stripeExpiry31m,
         NOW + 100,
       ),
     ).toEqual({ ok: false, reason: "not_found" });
 
-    // Owner attaches checkout session cleanly.
-    const attached = await attachCheckoutSession(
+    // Invalid billingExpiresAt (<= now) is refused with invalid_input.
+    expect(
+      await attachCheckoutRef(
+        e.env,
+        r1.intent.intentId,
+        "u1",
+        "bref_test_1",
+        NOW + 100,
+        NOW + 100,
+      ),
+    ).toEqual({ ok: false, reason: "invalid_input" });
+
+    // Owner attaches opaque billingRef; expires_at keeps MAX(expires_at, billingExpiresAt)
+    // (35m hold does not shrink to 31m Stripe expiry).
+    const attached = await attachCheckoutRef(
       e.env,
       r1.intent.intentId,
       "u1",
-      "cs_test_1",
+      "bref_test_1",
+      stripeExpiry31m,
       NOW + 100,
     );
     expect(attached.ok).toBe(true);
     if (attached.ok) {
       expect(attached.intent.status).toBe("checkout_open");
-      expect(attached.intent.stripeCheckoutSessionId).toBe("cs_test_1");
+      expect(attached.intent.billingRef).toBe("bref_test_1");
+      expect(attached.intent.expiresAt).toBe(NOW + PAID_SIGNUP_HOLD_MS);
     }
 
     // Re-attaching the same intent fails (already checkout_open).
     expect(
-      await attachCheckoutSession(
+      await attachCheckoutRef(
         e.env,
         r1.intent.intentId,
         "u1",
-        "cs_test_other",
+        "bref_test_other",
+        stripeExpiry31m,
         NOW + 200,
       ),
     ).toEqual({ ok: false, reason: "not_found" });
 
-    // Re-using the same Stripe checkout session ID on another intent conflicts.
+    // Re-using the same opaque billingRef on another intent conflicts.
     expect(
-      await attachCheckoutSession(
+      await attachCheckoutRef(
         e.env,
         r2.intent.intentId,
         "u2",
-        "cs_test_1",
+        "bref_test_1",
+        extendedExpiry40m,
         NOW + 200,
       ),
-    ).toEqual({ ok: false, reason: "session_conflict" });
+    ).toEqual({ ok: false, reason: "ref_conflict" });
+
+    // When billingExpiresAt > existing expires_at, MAX extends expires_at to cover Billing.
+    const extended = await attachCheckoutRef(
+      e.env,
+      r2.intent.intentId,
+      "u2",
+      "bref_test_2",
+      extendedExpiry40m,
+      NOW + 200,
+    );
+    expect(extended.ok).toBe(true);
+    if (extended.ok) {
+      expect(extended.intent.billingRef).toBe("bref_test_2");
+      expect(extended.intent.expiresAt).toBe(extendedExpiry40m);
+    }
 
     // Wrong owner cannot release; owner can release and free the slug.
     expect(
@@ -379,7 +430,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       await hasActivePaidSlugHold(
         e.env,
         "checkout-two",
-        NOW + PAID_SIGNUP_HOLD_MS + 60_000,
+        extendedExpiry40m + 60_000,
       ),
     ).toBe(true);
   });
@@ -390,7 +441,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-exp1",
-        ownerEmail: "secret-user-1@acme.test",
+        checkoutEmail: "secret-user-1@acme.test",
         slug: "exp-one",
         tier: "solo",
         billingInterval: "month",
@@ -402,7 +453,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-exp2",
-        ownerEmail: "secret-user-2@acme.test",
+        checkoutEmail: "secret-user-2@acme.test",
         slug: "exp-two",
         tier: "team",
         billingInterval: "month",
@@ -414,7 +465,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-live",
-        ownerEmail: "secret-live@acme.test",
+        checkoutEmail: "secret-live@acme.test",
         slug: "still-live",
         tier: "solo",
         billingInterval: "year",
@@ -426,7 +477,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-paid",
-        ownerEmail: "secret-paid@acme.test",
+        checkoutEmail: "secret-paid@acme.test",
         slug: "already-paid",
         tier: "solo",
         billingInterval: "month",
@@ -437,11 +488,12 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
     expect(expired1.ok && expired2.ok && active.ok && paid.ok).toBe(true);
     if (!expired1.ok || !expired2.ok || !active.ok || !paid.ok) return;
 
-    await attachCheckoutSession(
+    await attachCheckoutRef(
       e.env,
       expired2.intent.intentId,
       "u-exp2",
-      "cs_exp_2",
+      "bref_exp_2",
+      NOW + 31 * 60_000,
       NOW + 1_000,
     );
     await db
@@ -476,7 +528,7 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
       e.env,
       {
         ownerSub: "u-cron",
-        ownerEmail: "cron-pii@acme.test",
+        checkoutEmail: "cron-pii@acme.test",
         slug: "cron-exp",
         tier: "solo",
         billingInterval: "month",
@@ -536,7 +588,7 @@ describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibili
       e.env,
       {
         ownerSub: "u-holder",
-        ownerEmail: "holder@acme.test",
+        checkoutEmail: "holder@acme.test",
         slug: "held-off",
         tier: "solo",
         billingInterval: "month",
@@ -569,7 +621,7 @@ describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibili
       e.env,
       {
         ownerSub: "u-secret-holder",
-        ownerEmail: "secret-holder@acme.test",
+        checkoutEmail: "secret-holder@acme.test",
         slug: "held-on",
         tier: "team",
         billingInterval: "year",
@@ -615,13 +667,13 @@ describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibili
     await insert("paid_signup_intents", {
       intent_id: "01JEXPIRED0000000000000001",
       owner_sub: "u-old",
-      owner_email: "old@acme.test",
+      checkout_email: "old@acme.test",
       owner_hd: null,
       slug: "expired-hold",
       tier: "solo",
       billing_interval: "month",
       seat_count: 1,
-      stripe_checkout_session_id: null,
+      billing_ref: null,
       status: "pending_checkout",
       expires_at: now - 1_000,
       install_id: null,
@@ -642,13 +694,13 @@ describe("R18 slug check (GET /api/v1/slugs/:slug) flag-gated paid hold visibili
     await insert("paid_signup_intents", {
       intent_id: "01JPAID0000000000000000001",
       owner_sub: "u-paid",
-      owner_email: "paid@acme.test",
+      checkout_email: "paid@acme.test",
       owner_hd: null,
       slug: "paid-hold",
       tier: "solo",
       billing_interval: "month",
       seat_count: 1,
-      stripe_checkout_session_id: "cs_paid_1",
+      billing_ref: "bref_paid_1",
       status: "paid",
       expires_at: now - 60_000,
       install_id: null,
@@ -919,5 +971,1047 @@ describe("GET /api/v1/signup/workspaces flag-gated response", () => {
     expect(uninvitedBody.canCreate).toBe(false);
     expect(uninvitedBody.trialEligible).toBe(true);
     expect(uninvitedBody.ownedCount).toBe(0);
+  });
+
+  it("computes exact ownedCount past 50 without truncating, while bounding workspaces and BILLING.tiersOf to <= 50", async () => {
+    for (let i = 0; i < 51; i++) {
+      await seedInstall({
+        slug: `owned-${String(i).padStart(2, "0")}`,
+        ownerSub: "u-fifty-one",
+        lifecycle: { tier: "team", serving_mode: "serving" },
+      });
+    }
+    const tiersOf = vi.fn(
+      async (ids: string[]): Promise<BillingTiersOfResult> => ({
+        ok: true,
+        tiers: Object.fromEntries(
+          ids.map((id) => [id, { tier: "team", status: "active" }]),
+        ),
+      }),
+    );
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+      PLATFORM_FLAGS: flagOn(),
+      BILLING: {
+        tiersOf,
+        setTier: async () => ({ ok: false, error: "unavailable" }),
+      },
+    });
+
+    const res = await signupWorkspacesResponse(e.env, userP("u-fifty-one"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      workspaces: Array<{ installId: string; owned: boolean }>;
+      ownedCount: number;
+      canCreate: boolean;
+      trialEligible: boolean;
+    };
+    expect(body.ownedCount).toBe(51);
+    expect(body.workspaces).toHaveLength(50);
+    expect(tiersOf).toHaveBeenCalledTimes(1);
+    expect(tiersOf.mock.calls[0]?.[0].length).toBeLessThanOrEqual(50);
+    expect(tiersOf.mock.calls[0]?.[0].length).toBe(50);
+  });
+
+  it("counts a paused owned workspace in ownedCount even when 50 active member workspaces fill the top-50 list", async () => {
+    const storeKey = "k".repeat(64);
+    const innerHash = "a".repeat(64);
+    const storeHash = await memberStoreHash(storeKey, innerHash);
+
+    for (let i = 0; i < 50; i++) {
+      const ws = await seedInstall({
+        slug: `member-${String(i).padStart(2, "0")}`,
+        ownerSub: `other-owner-${i}`,
+        lifecycle: { tier: "team", serving_mode: "serving" },
+      });
+      await insert("member_index", {
+        store_hash: storeHash,
+        install_id: ws.id,
+        role: "member",
+        status: "active",
+        updated_at: NOW,
+      });
+    }
+    await seedInstall({
+      slug: "my-paused-ws",
+      ownerSub: "u-paused-owner",
+      lifecycle: { tier: "trial", serving_mode: "paused" },
+    });
+
+    const tiersOf = vi.fn(
+      async (ids: string[]): Promise<BillingTiersOfResult> => ({
+        ok: true,
+        tiers: Object.fromEntries(
+          ids.map((id) => [id, { tier: "team", status: "active" }]),
+        ),
+      }),
+    );
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+      MEMBER_INDEX: "1",
+      MEMBER_STORE_KEY: storeKey,
+      BROKER_REGISTRY: {} as KVNamespace,
+      SHARING_EVIDENCE: {
+        hashes: async () => [innerHash],
+      } as unknown as Env["SHARING_EVIDENCE"],
+      PLATFORM_FLAGS: flagOn(),
+      BILLING: {
+        tiersOf,
+        setTier: async () => ({ ok: false, error: "unavailable" }),
+      },
+    });
+    const googleUser = {
+      ...userP("u-paused-owner", "owner@gmail.com"),
+      authProvider: "google" as const,
+      emailVerified: true,
+    };
+
+    const res = await signupWorkspacesResponse(e.env, googleUser);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      workspaces: Array<{ slug: string; owned: boolean; status: string }>;
+      ownedCount: number;
+    };
+    expect(body.workspaces).toHaveLength(50);
+    expect(
+      body.workspaces.every((w) => !w.owned && w.status === "active"),
+    ).toBe(true);
+    expect(body.ownedCount).toBe(1);
+    expect(tiersOf).toHaveBeenCalledTimes(1);
+    expect(tiersOf.mock.calls[0]?.[0]).toHaveLength(50);
+  });
+});
+
+/** Wraps D1Database.batch to inject a competing commit right before batch execution. */
+function interceptNextBatch(
+  baseDb: D1Database,
+  beforeBatch: () => Promise<void>,
+): D1Database {
+  let fired = false;
+  return new Proxy(baseDb, {
+    get(target, prop, receiver) {
+      if (prop === "batch") {
+        return async (stmts: D1PreparedStatement[]) => {
+          if (!fired) {
+            fired = true;
+            await beforeBatch();
+          }
+          return target.batch(stmts);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+const selfServeUser = (sub: string, email = `${sub}@gmail.com`) => ({
+  ...userP(sub, email),
+  authProvider: "google" as const,
+  emailVerified: true,
+});
+
+const r4Surface = (ip: string) => ({
+  kind: "http" as const,
+  client: { ip, host: "api.hosted.test" },
+});
+
+const r4SelfServeBody = (slug: string) => ({
+  requestId: requestId(),
+  slug,
+  turnstile: "tok-valid",
+});
+
+const r4AdminBody = (slug: string) => ({
+  requestId: requestId(),
+  slug,
+  ownerEmail: "admin-owner@acme.test",
+  tier: "team" as const,
+  auth: { providers: ["google", "email"] as const, domains: ["acme.test"] },
+});
+
+describe("atomic write-time fencing between paid_signup_intents, R4, and R12", () => {
+  it("paid hold blocks R4 and R12 with 409 slug_taken and leaves zero partial writes", async () => {
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    const now = Date.now();
+    const held = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-payer",
+        checkoutEmail: "payer@acme.test",
+        slug: "held-fenced",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      now,
+    );
+    expect(held.ok).toBe(true);
+
+    // Self-serve R4 from another owner is rejected 409 slug_taken.
+    const r4User = await routeCall(e, selfServeUser("u-other"), "R4", {
+      body: r4SelfServeBody("held-fenced"),
+    });
+    expect(r4User.status).toBe(409);
+    expect(r4User.code).toBe("slug_taken");
+
+    // Admin R4 is also rejected 409 slug_taken.
+    const r4Admin = await routeCall(e, ADMIN_P, "R4", {
+      body: r4AdminBody("held-fenced"),
+    });
+    expect(r4Admin.status).toBe(409);
+    expect(r4Admin.code).toBe("slug_taken");
+
+    // Zero rows written by the rejected R4 calls.
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signups WHERE slug = ?1")
+          .bind("held-fenced")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM jobs")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM install_lifecycle")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signup_accounts")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signup_secret")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+
+    // Pre-seeded failed signup on the same slug cannot R12 retry while held.
+    const failed = await seedFailedCreate({
+      slug: "held-fenced",
+      ownerSub: "u-failed",
+    });
+    const r12 = await routeCall(e, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(r12.status).toBe(409);
+    expect(r12.code).toBe("slug_taken");
+    expect(
+      (
+        await db
+          .prepare("SELECT status FROM signups WHERE signup_id = ?1")
+          .bind(failed.jobId)
+          .first<{ status: string }>()
+      )?.status,
+    ).toBe("failed");
+
+    // Original paid hold stays intact.
+    if (held.ok) {
+      expect(
+        (await getPaidIntentForOwner(e.env, held.intent.intentId, "u-payer"))
+          ?.status,
+      ).toBe("pending_checkout");
+    }
+  });
+
+  it("fences write-time race: paid hold inserted between R4 pre-check and R4 batch rolls back R4 completely", async () => {
+    const base = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    let holdIntentId = "";
+    const racingEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        const res = await reservePaidSlugHold(
+          base.env,
+          {
+            ownerSub: "u-payer-race",
+            checkoutEmail: "payer@acme.test",
+            slug: "race-r4-vs-hold",
+            tier: "solo",
+            billingInterval: "month",
+            seatCount: 1,
+          },
+          Date.now(),
+        );
+        expect(res.ok).toBe(true);
+        if (res.ok) holdIntentId = res.intent.intentId;
+      }),
+    });
+
+    const r4 = await routeCall(racingEnv, selfServeUser("u-r4-racer"), "R4", {
+      body: r4SelfServeBody("race-r4-vs-hold"),
+    });
+    expect(r4.status).toBe(409);
+    expect(r4.code).toBe("slug_taken");
+
+    // Entire R4 batch rolled back: zero rows in signups, jobs, lifecycle, accounts, secret.
+    for (const table of [
+      "signups",
+      "jobs",
+      "install_lifecycle",
+      "signup_accounts",
+      "signup_secret",
+    ]) {
+      expect(
+        (
+          await db
+            .prepare(`SELECT COUNT(*) AS n FROM ${table}`)
+            .first<{ n: number }>()
+        )?.n,
+        table,
+      ).toBe(0);
+    }
+    expect(
+      (await getPaidIntentForOwner(base.env, holdIntentId, "u-payer-race"))
+        ?.status,
+    ).toBe("pending_checkout");
+  });
+
+  it("fences write-time race: paid hold inserted between R12 pre-check and R12 batch rolls back R12 completely", async () => {
+    const failed = await seedFailedCreate({
+      slug: "race-r12-vs-hold",
+      ownerSub: "u-r12-owner",
+    });
+    const base = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    const racingEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        const res = await reservePaidSlugHold(
+          base.env,
+          {
+            ownerSub: "u-payer-r12",
+            checkoutEmail: "payer@acme.test",
+            slug: "race-r12-vs-hold",
+            tier: "team",
+            billingInterval: "year",
+            seatCount: 3,
+          },
+          Date.now(),
+        );
+        expect(res.ok).toBe(true);
+      }),
+    });
+
+    const r12 = await routeCall(racingEnv, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(r12.status).toBe(409);
+    expect(r12.code).toBe("slug_taken");
+
+    // Failed signup stays failed, and no retry job was committed.
+    expect(
+      await db
+        .prepare("SELECT status, job_id FROM signups WHERE signup_id = ?1")
+        .bind(failed.jobId)
+        .first<{ status: string; job_id: string }>(),
+    ).toEqual({ status: "failed", job_id: failed.jobId });
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'retry'")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(await hasActivePaidSlugHold(base.env, "race-r12-vs-hold")).toBe(
+      true,
+    );
+  });
+
+  it("fences reverse write-time race: R4 or R12 committed between slugState and reservePaidSlugHold batch aborts the paid hold", async () => {
+    const base = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+
+    // Reverse race 1: R4 commits after reservePaidSlugHold's slugState() read.
+    const racingHoldVsR4 = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        const r4 = await routeCall(base, selfServeUser("u-r4-first"), "R4", {
+          body: r4SelfServeBody("race-hold-vs-r4"),
+        });
+        expect(r4.status).toBe(202);
+      }),
+    });
+    const res1 = await reservePaidSlugHold(
+      racingHoldVsR4.env,
+      {
+        ownerSub: "u-hold-second",
+        checkoutEmail: "hold@acme.test",
+        slug: "race-hold-vs-r4",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      Date.now(),
+    );
+    expect(res1).toEqual({ ok: false, reason: "slug_taken" });
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM paid_signup_intents WHERE slug = ?1",
+          )
+          .bind("race-hold-vs-r4")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+
+    // Reverse race 2: R12 commits after reservePaidSlugHold's slugState() read.
+    const failed = await seedFailedCreate({
+      slug: "race-hold-vs-r12",
+      ownerSub: "u-r12-first",
+    });
+    const racingHoldVsR12 = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        const r12 = await routeCall(base, ADMIN_P, "R12", {
+          params: { id: failed.id },
+          body: { requestId: requestId() },
+        });
+        expect(r12.status).toBe(202);
+      }),
+    });
+    const res2 = await reservePaidSlugHold(
+      racingHoldVsR12.env,
+      {
+        ownerSub: "u-hold-r12-second",
+        checkoutEmail: "hold2@acme.test",
+        slug: "race-hold-vs-r12",
+        tier: "team",
+        billingInterval: "month",
+        seatCount: 2,
+      },
+      Date.now(),
+    );
+    expect(res2).toEqual({ ok: false, reason: "slug_taken" });
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM paid_signup_intents WHERE slug = ?1",
+          )
+          .bind("race-hold-vs-r12")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+  });
+
+  it("allows expired unpaid holds to be reclaimed by R4, R12, or new paid holds, while paid/provisioning holds stay blocked past expires_at", async () => {
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    const now = Date.now();
+
+    // Expired unpaid hold -> R4 succeeds.
+    await insert("paid_signup_intents", {
+      intent_id: "01JEXPR4000000000000000001",
+      owner_sub: "u-old",
+      checkout_email: "old@acme.test",
+      owner_hd: null,
+      slug: "exp-r4-ok",
+      tier: "solo",
+      billing_interval: "month",
+      seat_count: 1,
+      billing_ref: null,
+      status: "pending_checkout",
+      expires_at: now - 1_000,
+      install_id: null,
+      job_id: null,
+      card_fingerprint_hash: null,
+      created_at: now - PAID_SIGNUP_HOLD_MS - 1_000,
+      updated_at: now - PAID_SIGNUP_HOLD_MS - 1_000,
+    });
+    const r4Exp = await routeCall(e, selfServeUser("u-exp-r4"), "R4", {
+      body: r4SelfServeBody("exp-r4-ok"),
+    });
+    expect(r4Exp.status).toBe(202);
+
+    // Expired unpaid hold -> R12 succeeds.
+    const failed = await seedFailedCreate({
+      slug: "exp-r12-ok",
+      ownerSub: "u-exp-r12",
+    });
+    await insert("paid_signup_intents", {
+      intent_id: "01JEXPR1200000000000000001",
+      owner_sub: "u-old-2",
+      checkout_email: "old2@acme.test",
+      owner_hd: null,
+      slug: "exp-r12-ok",
+      tier: "solo",
+      billing_interval: "month",
+      seat_count: 1,
+      billing_ref: "bref_exp_r12",
+      status: "checkout_open",
+      expires_at: now - 1_000,
+      install_id: null,
+      job_id: null,
+      card_fingerprint_hash: null,
+      created_at: now - PAID_SIGNUP_HOLD_MS - 1_000,
+      updated_at: now - PAID_SIGNUP_HOLD_MS - 1_000,
+    });
+    const r12Exp = await routeCall(e, ADMIN_P, "R12", {
+      params: { id: failed.id },
+      body: { requestId: requestId() },
+    });
+    expect(r12Exp.status).toBe(202);
+
+    // Paid and provisioning holds block R4, R12, and new paid holds even when expires_at <= now.
+    for (const status of ["paid", "provisioning"] as const) {
+      const slug = `sticky-${status}`;
+      await insert("paid_signup_intents", {
+        intent_id: `01JSTICKY${status.toUpperCase().padEnd(17, "0")}`,
+        owner_sub: "u-sticky",
+        checkout_email: "sticky@acme.test",
+        owner_hd: null,
+        slug,
+        tier: "solo",
+        billing_interval: "month",
+        seat_count: 1,
+        billing_ref: `bref_${status}`,
+        status,
+        expires_at: now - 60_000,
+        install_id: null,
+        job_id: null,
+        card_fingerprint_hash: null,
+        created_at: now - 120_000,
+        updated_at: now - 60_000,
+      });
+
+      const r4Blocked = await routeCall(
+        e,
+        selfServeUser(`u-r4-${status}`),
+        "R4",
+        {
+          body: r4SelfServeBody(slug),
+        },
+      );
+      expect(r4Blocked.status).toBe(409);
+      expect(r4Blocked.code).toBe("slug_taken");
+
+      const failedSticky = await seedFailedCreate({
+        slug,
+        ownerSub: `u-r12-${status}`,
+      });
+      const r12Blocked = await routeCall(e, ADMIN_P, "R12", {
+        params: { id: failedSticky.id },
+        body: { requestId: requestId() },
+      });
+      expect(r12Blocked.status).toBe(409);
+      expect(r12Blocked.code).toBe("slug_taken");
+
+      const holdBlocked = await reservePaidSlugHold(
+        e.env,
+        {
+          ownerSub: `u-hold-${status}`,
+          checkoutEmail: "other@acme.test",
+          slug,
+          tier: "solo",
+          billingInterval: "month",
+          seatCount: 1,
+        },
+        now,
+      );
+      expect(holdBlocked).toEqual({ ok: false, reason: "slug_taken" });
+    }
+  });
+
+  it("preserves owner/settle/cooldown rules in reservePaidSlugHold (including at write time) and keeps flag-OFF R4/R12 untouched", async () => {
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    const deletedAt = NOW - 10 * 60_000; // past 2m settle, inside 30d cooldown
+    const del = await seedInstall({
+      slug: "cool-slug",
+      state: "deleted",
+      ownerSub: "u-orig-owner",
+    });
+    await db
+      .prepare("UPDATE installs SET updated_at = ?1 WHERE id = ?2")
+      .bind(deletedAt, del.id)
+      .run();
+
+    // Another user inside 30d cooldown gets slug_cooling.
+    expect(
+      await reservePaidSlugHold(
+        e.env,
+        {
+          ownerSub: "u-stranger",
+          checkoutEmail: "stranger@acme.test",
+          slug: "cool-slug",
+          tier: "solo",
+          billingInterval: "month",
+          seatCount: 1,
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: "slug_cooling" });
+
+    // Same owner inside 2m unmap settle gets slug_taken.
+    expect(
+      await reservePaidSlugHold(
+        e.env,
+        {
+          ownerSub: "u-orig-owner",
+          checkoutEmail: "orig@acme.test",
+          slug: "cool-slug",
+          tier: "solo",
+          billingInterval: "month",
+          seatCount: 1,
+        },
+        deletedAt + SLUG_UNMAP_SETTLE_MS - 1_000,
+      ),
+    ).toEqual({ ok: false, reason: "slug_taken" });
+
+    // Same owner past 2m settle succeeds!
+    const reclaimedByOwner = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-orig-owner",
+        checkoutEmail: "orig@acme.test",
+        slug: "cool-slug",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      NOW,
+    );
+    expect(reclaimedByOwner.ok).toBe(true);
+    if (reclaimedByOwner.ok) {
+      await releasePaidSlugHold(
+        e.env,
+        reclaimedByOwner.intent.intentId,
+        "u-orig-owner",
+        "cancelled",
+        NOW + 1_000,
+      );
+    }
+
+    // Another user after 30d cooldown succeeds!
+    const reclaimedAfterCooldown = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-stranger",
+        checkoutEmail: "stranger@acme.test",
+        slug: "cool-slug",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      deletedAt + SLUG_REUSE_COOLDOWN_MS,
+    );
+    expect(reclaimedAfterCooldown.ok).toBe(true);
+
+    // Write-time race: deleted install enters cooldown between slugState and batch -> slug_cooling, 0 rows inserted.
+    const racingCooldownEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        const raced = await seedInstall({
+          slug: "race-cool",
+          state: "deleted",
+          ownerSub: "u-other-purge",
+        });
+        await db
+          .prepare("UPDATE installs SET updated_at = ?1 WHERE id = ?2")
+          .bind(NOW - 10 * 60_000, raced.id)
+          .run();
+      }),
+    });
+    expect(
+      await reservePaidSlugHold(
+        racingCooldownEnv.env,
+        {
+          ownerSub: "u-stranger-race",
+          checkoutEmail: "stranger@acme.test",
+          slug: "race-cool",
+          tier: "solo",
+          billingInterval: "month",
+          seatCount: 1,
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, reason: "slug_cooling" });
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM paid_signup_intents WHERE slug = ?1",
+          )
+          .bind("race-cool")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+
+    // Flag OFF: R4 and R12 ignore paid_signup_intents completely.
+    const offEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOff(),
+    });
+    const now = Date.now();
+    await reservePaidSlugHold(
+      offEnv.env,
+      {
+        ownerSub: "u-off-hold",
+        checkoutEmail: "hold@acme.test",
+        slug: "off-r4-slug",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      now,
+    );
+    const r4Off = await routeCall(offEnv, selfServeUser("u-off-r4"), "R4", {
+      body: r4SelfServeBody("off-r4-slug"),
+    });
+    expect(r4Off.status).toBe(202);
+
+    const failedOff = await seedFailedCreate({
+      slug: "off-r12-slug",
+      ownerSub: "u-off-r12",
+    });
+    await reservePaidSlugHold(
+      offEnv.env,
+      {
+        ownerSub: "u-off-hold-2",
+        checkoutEmail: "hold2@acme.test",
+        slug: "off-r12-slug",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      now,
+    );
+    const r12Off = await routeCall(offEnv, ADMIN_P, "R12", {
+      params: { id: failedOff.id },
+      body: { requestId: requestId() },
+    });
+    expect(r12Off.status).toBe(202);
+  });
+});
+
+describe("failed first signup vs consumed trial (everClaimedTrial + R4 402 payment_required)", () => {
+  it("distinguishes a failed never-created signup from active and purged trials in everClaimedTrial and /workspaces", async () => {
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+      PLATFORM_FLAGS: flagOn(),
+    });
+
+    // 1. Brand-new user (0 rows) -> false (trialEligible: true).
+    expect(await everClaimedTrial(e.env, "u-case-1")).toBe(false);
+
+    // 2. Failed create before install row was created, with freed claim -> false (retry preserved!).
+    const failed = await seedFailedCreate({
+      slug: "failed-first",
+      ownerSub: "u-case-2",
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-case-2",
+      signup_id: failed.jobId,
+      created_at: NOW - 10_000,
+      freed_at: NOW - 5_000,
+    });
+    expect(await everClaimedTrial(e.env, "u-case-2")).toBe(false);
+    const failedWsBody = (await (
+      await signupWorkspacesResponse(e.env, selfServeUser("u-case-2"))
+    ).json()) as { trialEligible: boolean; canCreate: boolean };
+    expect(failedWsBody.trialEligible).toBe(true);
+    expect(failedWsBody.canCreate).toBe(true);
+
+    // 3. Active / in-flight trial (freed_at IS NULL) -> true (trialEligible: false).
+    await insert("signup_accounts", {
+      owner_sub: "u-case-3",
+      signup_id: jobId(),
+      created_at: NOW - 10_000,
+      freed_at: null,
+    });
+    expect(await everClaimedTrial(e.env, "u-case-3")).toBe(true);
+
+    // 4a. Purged real trial (freed_at IS NOT NULL + signups.status = 'ready') -> true.
+    const purgedReady = await seedInstall({
+      slug: "purged-ready",
+      state: "deleted",
+      ownerSub: "u-case-4a",
+      source: "self-serve",
+    });
+    const sid4a = jobId();
+    await insert("signups", {
+      signup_id: sid4a,
+      source: "self-serve",
+      owner_sub: "u-case-4a",
+      slug: "purged-ready",
+      install_id: purgedReady.id,
+      job_id: sid4a,
+      vars: JSON.stringify({
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "",
+      }),
+      status: "ready",
+      created_at: NOW - 20_000,
+      updated_at: NOW - 10_000,
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-case-4a",
+      signup_id: sid4a,
+      created_at: NOW - 20_000,
+      freed_at: NOW - 5_000,
+    });
+    expect(await everClaimedTrial(e.env, "u-case-4a")).toBe(true);
+
+    // 4b. Failed signup AFTER an install row was created (install state = 'deleted', signups.install_id IS NULL) -> true.
+    const purgedPostReserve = await seedInstall({
+      slug: "purged-post-reserve",
+      state: "deleted",
+      ownerSub: "u-case-4b",
+      source: "self-serve",
+    });
+    const sid4b = jobId();
+    await insert("signups", {
+      signup_id: sid4b,
+      source: "self-serve",
+      owner_sub: "u-case-4b",
+      slug: "purged-post-reserve",
+      install_id: null,
+      job_id: sid4b,
+      vars: JSON.stringify({
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "",
+      }),
+      status: "failed",
+      created_at: NOW - 20_000,
+      updated_at: NOW - 10_000,
+    });
+    await seedJob(purgedPostReserve.id, {
+      id: sid4b,
+      signup_id: sid4b,
+      status: "failed",
+      error_code: "cf_error",
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-case-4b",
+      signup_id: sid4b,
+      created_at: NOW - 20_000,
+      freed_at: NOW - 5_000,
+    });
+    expect(await everClaimedTrial(e.env, "u-case-4b")).toBe(true);
+
+    // 4c. Standalone freed signup_accounts row with no matching failed signup -> true.
+    await insert("signup_accounts", {
+      owner_sub: "u-case-4c",
+      signup_id: jobId(),
+      created_at: NOW - 20_000,
+      freed_at: NOW - 5_000,
+    });
+    expect(await everClaimedTrial(e.env, "u-case-4c")).toBe(true);
+  });
+
+  it("enforces one_trial_lifetime on R4 with 402 payment_required while preserving failed retries, flag-OFF, staging QA (#1176), and redline P29", async () => {
+    // Verify HTTP 402 errorResponse envelope shape.
+    const errRes = errorResponse("payment_required", "free_trial_used");
+    expect(errRes.status).toBe(402);
+    expect(await errRes.json()).toEqual({
+      error: { code: "payment_required", message: "free_trial_used" },
+    });
+
+    const onEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+    });
+
+    // 1. User with failed first create (freed claim, no install) STILL gets 202 on R4 retry!
+    const failed = await seedFailedCreate({
+      slug: "failed-first-r4",
+      ownerSub: "u-retry-ok",
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-retry-ok",
+      signup_id: failed.jobId,
+      created_at: NOW - 10_000,
+      freed_at: NOW - 5_000,
+    });
+    const retryRes = await routeCall(
+      onEnv,
+      selfServeUser("u-retry-ok"),
+      "R4",
+      {
+        body: r4SelfServeBody("retry-new-slug"),
+      },
+      r4Surface("192.0.2.101"),
+    );
+    expect(retryRes.status).toBe(202);
+
+    // 2. User with a purged trial (freed_at IS NOT NULL, ready signup) gets 402 payment_required when flag is ON.
+    const purged = await seedInstall({
+      slug: "purged-trial-r4",
+      state: "deleted",
+      ownerSub: "u-purged-r4",
+      source: "self-serve",
+    });
+    const purgedSid = jobId();
+    await insert("signups", {
+      signup_id: purgedSid,
+      source: "self-serve",
+      owner_sub: "u-purged-r4",
+      slug: "purged-trial-r4",
+      install_id: purged.id,
+      job_id: purgedSid,
+      vars: JSON.stringify({
+        AUTH_PROVIDERS: "google,email",
+        AUTH_DOMAINS: "",
+      }),
+      status: "ready",
+      created_at: NOW - 20_000,
+      updated_at: NOW - 10_000,
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-purged-r4",
+      signup_id: purgedSid,
+      created_at: NOW - 20_000,
+      freed_at: NOW - 5_000,
+    });
+    const purgedOnRes = await routeCall(
+      onEnv,
+      selfServeUser("u-purged-r4"),
+      "R4",
+      { body: r4SelfServeBody("second-free-try") },
+      r4Surface("192.0.2.102"),
+    );
+    expect(purgedOnRes.status).toBe(402);
+    expect(purgedOnRes.code).toBe("payment_required");
+
+    // 3. Same purged user STILL works as before (202) when flag is OFF!
+    const offEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOff(),
+    });
+    const purgedOffRes = await routeCall(
+      offEnv,
+      selfServeUser("u-purged-r4"),
+      "R4",
+      { body: r4SelfServeBody("second-free-off") },
+      r4Surface("192.0.2.103"),
+    );
+    expect(purgedOffRes.status).toBe(202);
+
+    // 4. Write-time race on R4 one_trial_lifetime: consumed trial committed between pre-check and batch -> 402 payment_required, 0 rows written!
+    const racingTrialEnv = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "true",
+      PLATFORM_FLAGS: flagOn(),
+      PLATFORM_DB: interceptNextBatch(db, async () => {
+        await insert("signup_accounts", {
+          owner_sub: "u-trial-racer",
+          signup_id: jobId(),
+          created_at: NOW - 1_000,
+          freed_at: NOW - 500,
+        });
+      }),
+    });
+    const raceTrialRes = await routeCall(
+      racingTrialEnv,
+      selfServeUser("u-trial-racer"),
+      "R4",
+      { body: r4SelfServeBody("raced-trial-slug") },
+      r4Surface("192.0.2.104"),
+    );
+    expect(raceTrialRes.status).toBe(402);
+    expect(raceTrialRes.code).toBe("payment_required");
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signups WHERE slug = ?1")
+          .bind("raced-trial-slug")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+
+    // 5. Staging QA (#1176: OA_ENV === 'staging' + STAGING_MULTI_WORKSPACE === '1', non-test user) STILL succeeds with flag ON!
+    const stagingQaEnv = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "true",
+      STAGING_MULTI_WORKSPACE: "1",
+      PLATFORM_FLAGS: flagOn(),
+    });
+    await insert("signup_accounts", {
+      owner_sub: "u-staging-qa",
+      signup_id: jobId(),
+      created_at: NOW - 10_000,
+      freed_at: null,
+    });
+    const stagingQaRes = await routeCall(
+      stagingQaEnv,
+      selfServeUser("u-staging-qa"),
+      "R4",
+      { body: r4SelfServeBody("staging-qa-second") },
+      r4Surface("192.0.2.105"),
+    );
+    expect(stagingQaRes.status).toBe(202);
+
+    // 6. Redline P29 (isTestUser on staging) keeps exact 409 signup_limit behavior even when flag is ON!
+    await insert("signup_accounts", {
+      owner_sub: "rl-test-p29-r4",
+      signup_id: jobId(),
+      created_at: NOW - 10_000,
+      freed_at: null,
+    });
+    const p29Res = await routeCall(
+      stagingQaEnv,
+      selfServeUser("rl-test-p29-r4", "p29-r4@gmail.com"),
+      "R4",
+      { body: r4SelfServeBody("rl-p29-second") },
+      r4Surface("192.0.2.106"),
+    );
+    expect(p29Res.status).toBe(409);
+    expect(p29Res.code).toBe("signup_limit");
   });
 });

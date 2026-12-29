@@ -1,5 +1,5 @@
-import { API_ERROR_STATUS, type ApiRouteId } from "@oa/provisioning-contract";
-import { ApiError } from "../src/errors.js";
+import type { ApiRouteId } from "@oa/provisioning-contract";
+import { ApiError, CLOUD_ERROR_STATUS } from "../src/errors.js";
 import type { Principal } from "../src/principal.js";
 import {
   invokeRoute,
@@ -36,7 +36,7 @@ export async function call(
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
     return {
-      status: API_ERROR_STATUS[err.code],
+      status: CLOUD_ERROR_STATUS[err.code],
       body: null,
       headers: {},
       code: err.code,

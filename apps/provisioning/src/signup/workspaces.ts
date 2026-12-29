@@ -49,10 +49,7 @@ export function workspaceDisplayName(slug: string): string {
 // Ownership precedence matches routes/reads.ts: lifecycle owner_sub wins when
 // present; historical self-serve signup owner_sub applies only when lifecycle
 // owner_sub is absent. Suspended installs are never shown as paused.
-const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.tier
-FROM installs i
-JOIN install_lifecycle l ON l.install_id = i.id
-WHERE COALESCE(
+const OWNED_WHERE_SQL = `WHERE COALESCE(
     l.owner_sub,
     (SELECT s.owner_sub FROM signups s
      WHERE s.install_id = i.id AND s.source = 'self-serve' AND s.status = 'ready'
@@ -61,8 +58,18 @@ WHERE COALESCE(
   AND l.deleted_at IS NULL
   AND l.suspended_at IS NULL
   AND i.state IN ('active', 'upgrading')
-  AND l.serving_mode IN ('serving', 'paused')
+  AND l.serving_mode IN ('serving', 'paused')`;
+
+const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.tier
+FROM installs i
+JOIN install_lifecycle l ON l.install_id = i.id
+${OWNED_WHERE_SQL}
 ORDER BY i.slug LIMIT 50`;
+
+const OWNED_COUNT_SQL = `SELECT COUNT(*) AS n
+FROM installs i
+JOIN install_lifecycle l ON l.install_id = i.id
+${OWNED_WHERE_SQL}`;
 
 const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.tier
 FROM member_index m
@@ -163,6 +170,16 @@ export async function listSignupWorkspaces(
   return (await listSignupWorkspacesWithProvisionedTier(env, p)).workspaces;
 }
 
+async function countOwnedSignupWorkspaces(
+  env: Env,
+  sub: string,
+): Promise<number> {
+  const row = await env.PLATFORM_DB.prepare(OWNED_COUNT_SQL)
+    .bind(sub)
+    .first<{ n: number }>();
+  return Number(row?.n ?? 0);
+}
+
 export async function signupWorkspacesResponse(
   env: Env,
   p: Principal,
@@ -172,7 +189,7 @@ export async function signupWorkspacesResponse(
   const testUser = isTestUser(p, env);
   const skipClaimLimit =
     (stagingMultiWorkspaceEnabled(env) || paidMultiWorkspace) && !testUser;
-  const [{ workspaces, provisioned }, hasClaim, adm, claimedTrial] =
+  const [{ workspaces, provisioned }, hasClaim, adm, claimedTrial, ownedCount] =
     await Promise.all([
       listSignupWorkspacesWithProvisionedTier(env, p),
       p.sub && !skipClaimLimit ? liveClaim(env, p.sub) : Promise.resolve(false),
@@ -180,6 +197,9 @@ export async function signupWorkspacesResponse(
       paidMultiWorkspace && p.sub
         ? everClaimedTrial(env, p.sub)
         : Promise.resolve(false),
+      paidMultiWorkspace && p.sub
+        ? countOwnedSignupWorkspaces(env, p.sub)
+        : Promise.resolve(0),
     ]);
   let admitted = adm === "admitted";
   const code = (inviteCode ?? "").trim();
@@ -216,7 +236,6 @@ export async function signupWorkspacesResponse(
     ...w,
     tier: normalizeWorkspaceTier(tiers.get(w.installId)?.billingTier),
   }));
-  const ownedCount = workspaces.filter((w) => w.owned).length;
   const trialEligible = Boolean(p.sub) && !claimedTrial;
   return Response.json(
     { workspaces: enriched, canCreate, trialEligible, ownedCount },
