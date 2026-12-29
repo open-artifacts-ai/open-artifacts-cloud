@@ -2257,6 +2257,7 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
     await expect.poll(() => openBodies.length).toBe(1);
     expect(openBodies[0]).toEqual({ installId: "i00000000033" });
     releaseOpen();
+    await expect(page.locator("#ws-stub")).toBeVisible();
     expect(v1).toEqual([]);
 
     // 2. Back to workspaces during in-flight 503 POST keeps polling stopped after 503 resolves
