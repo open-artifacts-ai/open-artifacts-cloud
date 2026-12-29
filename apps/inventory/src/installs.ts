@@ -2,10 +2,36 @@ import { parseHostsValue } from "@oa/provision/names";
 import { isReleaseVersion } from "@oa/provision/versions";
 import { InventoryInstallsSchema } from "@oa/provisioning-contract";
 import { getMany } from "./hosts.ts";
-import { type D1Like, internal, json, type KvReadLike } from "./http.ts";
+import {
+  type D1Like,
+  internal,
+  json,
+  type KvReadLike,
+  modeLag,
+} from "./http.ts";
 
 // GET /installs: every install, its API state from the install_status view
 // (0008) and its live HOSTS mode.
+
+/** Fixed closed-set cause categories for redacted console error telemetry. */
+type InstallsFailureCause =
+  | "d1_error"
+  | "kv_error"
+  | "untracked"
+  | "missing_topology"
+  | "unknown_route"
+  | "missing_route"
+  | "id_mismatch"
+  | "redirect_route"
+  | "topology_mismatch"
+  | "deleted_serving"
+  | "missing_version"
+  | "schema_invalid";
+
+const failInstalls = (cause: InstallsFailureCause): Response => {
+  console.error(`inventory installs ${cause}`);
+  return internal();
+};
 
 interface Row {
   install_id: string;
@@ -44,64 +70,90 @@ export async function listInstalls(
   db: D1Like,
   kv: KvReadLike,
 ): Promise<Response> {
-  const untracked = await db.prepare(UNTRACKED_SQL).all();
-  if (untracked.results?.length) {
-    console.error("inventory installs untracked");
-    return internal();
+  let untracked: { results?: unknown[] };
+  let results: unknown[] | undefined;
+  try {
+    untracked = await db.prepare(UNTRACKED_SQL).all();
+    if (untracked.results?.length) return failInstalls("untracked");
+    ({ results } = await db.prepare(INSTALLS_SQL).all());
+  } catch {
+    return failInstalls("d1_error");
   }
-  const { results } = await db.prepare(INSTALLS_SQL).all();
   const rows = (results ?? []) as Row[];
   const hosts = rows.flatMap((r) =>
     [r.app_host, r.content_host].filter((h): h is string => h !== null),
   );
-  const values = await getMany(kv, [...new Set(hosts)]);
-  const installs = rows.map((r) => {
+  let values: Map<string, string | null>;
+  try {
+    values = await getMany(kv, [...new Set(hosts)]);
+  } catch {
+    return failInstalls("kv_error");
+  }
+  let hasModeLag = false;
+  const installs: Record<string, unknown>[] = [];
+  for (const r of rows) {
     const topology = r.topology ?? undefined;
     if (
       topology !== "dedicated" &&
       topology !== "shared" &&
       !(r.app_host === null && topology === undefined)
     )
-      throw new Error("Missing install topology");
+      return failInstalls("missing_topology");
 
     // Dispatch reads both host keys independently. Never hide a bad route
     // behind mode:null or treat a stale dedicated route as shared.
-    const route = (host: string | null) => {
-      if (host === null) return null;
+    const parseRoute = (host: string | null) => {
+      if (host === null) return { ok: true as const, route: null };
       const value = values.get(host);
       const parsed = parseHostsValue(value);
-      if (value != null && !parsed) throw new Error("Unknown install route");
-      return parsed;
+      if (value != null && !parsed) return { ok: false as const, route: null };
+      return { ok: true as const, route: parsed };
     };
-    const app = route(r.app_host);
-    const content = route(r.content_host);
+    const appRes = parseRoute(r.app_host);
+    if (!appRes.ok) return failInstalls("unknown_route");
+    const contentRes = parseRoute(r.content_host);
+    if (!contentRes.ok) return failInstalls("unknown_route");
+    const app = appRes.route;
+    const content = contentRes.route;
+
     const mapped =
       app?.installId === r.install_id || content?.installId === r.install_id;
     const mustRoute =
       r.state === "active" ||
       r.state === "suspended" ||
       (r.state !== "deleted" && (app !== null || content !== null));
-    if (
-      (mapped || mustRoute) &&
-      (app?.installId !== r.install_id ||
-        content?.installId !== r.install_id ||
-        app.mode === "redirect" ||
-        content.mode === "redirect" ||
-        app.topology !== topology ||
-        content.topology !== topology ||
+    if (mapped || mustRoute) {
+      if (app === null || content === null)
+        return failInstalls("missing_route");
+      if (app.installId !== r.install_id || content.installId !== r.install_id)
+        return failInstalls("id_mismatch");
+      if (app.mode === "redirect" || content.mode === "redirect")
+        return failInstalls("redirect_route");
+      if (app.topology !== topology || content.topology !== topology)
+        return failInstalls("topology_mismatch");
+      if (
+        r.state === "deleted" &&
+        (app.mode === "serving" || content.mode === "serving")
+      )
+        return failInstalls("deleted_serving");
+      // Proven transient mode lag only: both keys exist, belong to this
+      // install, match topology, neither is redirect, and not deleted+serving.
+      // Keep scanning all rows so any hard integrity error on another row
+      // still outranks mode_lag and fails closed with 500 internal.
+      if (
         app.mode !== content.mode ||
         (r.serving_mode !== null && r.serving_mode !== app.mode) ||
-        (r.state === "suspended" && app.mode !== "paused") ||
-        (r.state === "deleted" && app.mode === "serving"))
-    )
-      throw new Error("Inconsistent install routes");
+        (r.state === "suspended" && app.mode !== "paused")
+      )
+        hasModeLag = true;
+    }
     const mode = mapped && app && app.mode !== "redirect" ? app.mode : null;
     // Shared versions in installs are maintenance snapshots. The reader
     // takes the live App deployment as the version for every shared tenant.
     const dedicated = topology === "dedicated" && mode === "serving";
     if (dedicated && !isReleaseVersion(r.version))
-      throw new Error("Missing install version");
-    return {
+      return failInstalls("missing_version");
+    installs.push({
       id: r.install_id,
       appHost: r.app_host,
       contentHost: r.content_host,
@@ -111,11 +163,16 @@ export async function listInstalls(
       ...(topology ? { topology } : {}),
       ...(dedicated ? { version: r.version } : {}),
       mode,
-    };
-  });
+    });
+  }
   // Validate the legacy wire shape, but don't serialize its stripped copy.
   // Older readers ignore the additive fields. The marker makes a missing
   // topology unambiguously invalid even on a single-install inventory.
-  InventoryInstallsSchema.parse({ installs });
+  if (!InventoryInstallsSchema.safeParse({ installs }).success)
+    return failInstalls("schema_invalid");
+  if (hasModeLag) {
+    console.error("inventory installs mode_lag");
+    return modeLag();
+  }
   return json({ topologyVersion: 1, installs });
 }

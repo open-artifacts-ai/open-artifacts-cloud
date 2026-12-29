@@ -887,6 +887,111 @@ describe("prodClean (spec 2026-10-26)", () => {
       expect(r).toEqual(pass);
       expect(seen).toEqual([p]);
     });
+
+    describe("inventory 503 mode_lag retry", () => {
+      it("retries exact 503 mode_lag on /installs until 200 within deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        const sleeps: number[] = [];
+        let installsCalls = 0;
+        const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.endsWith("/installs") && ++installsCalls <= 2)
+            return new Response(JSON.stringify({ error: "mode_lag" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          return baseFetch(input, init);
+        }) as typeof fetch;
+        const r = await prodClean(probe(), {
+          fetch: f,
+          pubkey: PUB,
+          inventoryBearer: JWT,
+          now: () => clock,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+        });
+        expect(r).toEqual({ level: "pass", releases: 0, installs: 1 });
+        expect(installsCalls).toBe(3);
+        expect(sleeps).toHaveLength(2);
+      });
+
+      it("fails inventory_bad if 503 mode_lag persists past the deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        let installsCalls = 0;
+        const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.endsWith("/installs")) {
+            installsCalls++;
+            return new Response(JSON.stringify({ error: "mode_lag" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return baseFetch(input, init);
+        }) as typeof fetch;
+        expect(
+          await failCode(
+            prodClean(probe(), {
+              fetch: f,
+              pubkey: PUB,
+              inventoryBearer: JWT,
+              now: () => clock,
+              sleep: async (ms) => {
+                clock += ms;
+              },
+            }),
+          ),
+        ).toBe("inventory_bad");
+        expect(installsCalls).toBeGreaterThan(1);
+      });
+
+      it("never retries 503 schema_missing, 500 internal, or 503 unavailable", async () => {
+        const cases = [
+          { status: 503, body: JSON.stringify({ error: "schema_missing" }) },
+          { status: 500, body: JSON.stringify({ error: "internal" }) },
+          { status: 503, body: JSON.stringify({ error: "unavailable" }) },
+        ];
+        for (const c of cases) {
+          const w = cleanWorld();
+          const { fetch: baseFetch } = await serve(w);
+          let installsCalls = 0;
+          const sleeps: number[] = [];
+          const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              return new Response(c.body, {
+                status: c.status,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return baseFetch(input, init);
+          }) as typeof fetch;
+          expect(
+            await failCode(
+              prodClean(probe(), {
+                fetch: f,
+                pubkey: PUB,
+                inventoryBearer: JWT,
+                now: () => 0,
+                sleep: async (ms) => {
+                  sleeps.push(ms);
+                },
+              }),
+            ),
+            c.body,
+          ).toBe("inventory_bad");
+          expect(installsCalls, c.body).toBe(1);
+          expect(sleeps, c.body).toEqual([]);
+        }
+      });
+    });
   });
 
   it("a redline (or any non-release) variant in prod fails", async () => {

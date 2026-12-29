@@ -27,6 +27,7 @@ import {
   BROKER_IP_WAIT_MS,
   bringUpgrade,
   CHAINS,
+  checkStagingInventory,
   classifyServing,
   cleanupInstalls,
   failText,
@@ -2992,5 +2993,52 @@ describe("the chains run at once (startChains)", () => {
     await cleanupInstalls(run);
     expect(run.s.cleanup).toEqual([]);
     expect(live(f)).toEqual([]);
+  });
+});
+
+describe("P27 staging inventory 503 mode_lag retry", () => {
+  it("retries exact 503 mode_lag on the authenticated /installs read until 200", async () => {
+    const f = fakeApi();
+    let authedCalls = 0;
+    const run = new Run(CONFIG, {
+      ...f.io,
+      fetch: (async (u: string, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get("authorization");
+        if (
+          String(u) === `${CONFIG.inventory}/installs` &&
+          auth?.startsWith("Bearer ") &&
+          auth !== `Bearer ${await f.io.jwt()}` &&
+          ++authedCalls <= 2
+        )
+          return Response.json({ error: "mode_lag" }, { status: 503 });
+        return f.io.fetch(u, init);
+      }) as unknown as typeof fetch,
+    });
+    await expect(checkStagingInventory(run)).resolves.toBeUndefined();
+    expect(authedCalls).toBe(3);
+  });
+
+  it("never retries 500 internal on P27", async () => {
+    const f = fakeApi();
+    let authedCalls = 0;
+    const run = new Run(CONFIG, {
+      ...f.io,
+      fetch: (async (u: string, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get("authorization");
+        if (
+          String(u) === `${CONFIG.inventory}/installs` &&
+          auth?.startsWith("Bearer ") &&
+          auth !== `Bearer ${await f.io.jwt()}`
+        ) {
+          authedCalls++;
+          return Response.json({ error: "internal" }, { status: 500 });
+        }
+        return f.io.fetch(u, init);
+      }) as unknown as typeof fetch,
+    });
+    await expect(checkStagingInventory(run)).rejects.toThrow(
+      /P27 correct: want 200, got status 500/,
+    );
+    expect(authedCalls).toBe(1);
   });
 });

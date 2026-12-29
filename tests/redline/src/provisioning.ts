@@ -24,6 +24,7 @@ import {
   notResolved,
 } from "./fetch-timeout.ts";
 import { RETRY_BACKOFF_MS, safeCode } from "./http.ts";
+import { retryModeLag } from "./inventory-retry.ts";
 import { note } from "./notes.ts";
 import { PROD_ADMIN_ORIGIN } from "./prod.ts";
 import { NIGHTLY_NA_REASON, PRE_PROD_REASON } from "./report.ts";
@@ -527,10 +528,16 @@ export class Run {
   async inventory(path: string): Promise<unknown> {
     if (!this.c.inventory || !this.io.stgInventoryJwt)
       throw new ProbeFail("no staging inventory configured");
-    const r = await this.raw(`${this.c.inventory}${path}`, {
-      auth: { bearer: await this.io.stgInventoryJwt() },
-      read: true,
-    });
+    const stgJwt = this.io.stgInventoryJwt;
+    const get = async () =>
+      this.raw(`${this.c.inventory}${path}`, {
+        auth: { bearer: await stgJwt() },
+        read: true,
+      });
+    const r =
+      path === "/installs"
+        ? await retryModeLag(get, { now: this.io.now, wait: this.io.wait })
+        : await get();
     if (r.status !== 200)
       throw new ProbeFail(`inventory ${path.split("?")[0]}: ${desc(r)}`);
     return r.json;
@@ -632,6 +639,7 @@ export function errCode(r: Pick<Res, "json">): string | undefined {
 export async function checkStagingInventory(run: Run): Promise<void> {
   if (!run.c.inventory || !run.io.stgInventoryJwt)
     throw new ProbeFail("P27: no staging inventory configured");
+  const stgJwt = run.io.stgInventoryJwt;
   const u = `${run.c.inventory}/installs`;
   expect(await run.raw(u, { auth: "none" }), 404, "P27 no token");
   expect(
@@ -639,11 +647,11 @@ export async function checkStagingInventory(run: Run): Promise<void> {
     404,
     "P27 wrong audience",
   );
-  expect(
-    await run.raw(u, { auth: { bearer: await run.io.stgInventoryJwt() } }),
-    200,
-    "P27 correct",
+  const res = await retryModeLag(
+    async () => run.raw(u, { auth: { bearer: await stgJwt() } }),
+    { now: run.io.now, wait: run.io.wait },
   );
+  expect(res, 200, "P27 correct");
 }
 
 function expect(r: Res, status: number, what: string, code?: string): void {
