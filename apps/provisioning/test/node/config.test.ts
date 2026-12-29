@@ -263,6 +263,8 @@ describe("wrangler.jsonc", () => {
           expect(e.vars.STAGING_BUS_SLUGS).toBe(
             "rl-agents,bus1299-b,m2-walk,rl-busa,rl-busb",
           );
+          expect(e.vars.SIGNUP_WORKSPACE_CHOOSER).toBe("1");
+          expect(e.vars.STAGING_MULTI_WORKSPACE).toBe("1");
           // Red-line's, the test admin's (#1053) and the test member's
           // workflows, on main only.
           expect(e.vars.OIDC_JOB_WORKFLOW_REFS.split(",")).toEqual(
@@ -278,6 +280,8 @@ describe("wrangler.jsonc", () => {
           );
         } else {
           expect(e.vars).not.toHaveProperty("STAGING_BUS_SLUGS");
+          expect(e.vars).not.toHaveProperty("SIGNUP_WORKSPACE_CHOOSER");
+          expect(e.vars).not.toHaveProperty("STAGING_MULTI_WORKSPACE");
         }
       });
 

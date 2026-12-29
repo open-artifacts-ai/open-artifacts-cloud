@@ -35,6 +35,7 @@ import {
   isTestUser,
   isTokenTestHooksSlug,
   type PrincipalFacts,
+  stagingMultiWorkspaceEnabled,
   tokenTestHooksAllowlist,
 } from "../facts.js";
 import { newInstallId } from "../ids.js";
@@ -216,7 +217,9 @@ async function selfServePolicy(
       "forbidden",
       "Sign up with a Gmail address or a Google Workspace account.",
     );
-  if (await liveClaim(env, p.sub)) throw new ApiError("signup_limit");
+  const multiWorkspace = stagingMultiWorkspaceEnabled(env) && !testUser;
+  if (!multiWorkspace && (await liveClaim(env, p.sub)))
+    throw new ApiError("signup_limit");
   return { hd: p.hd ?? null, email: p.email, inviteCode, admittedByInvite };
 }
 
@@ -461,6 +464,8 @@ async function admitInstall(
   const ownerEmail = ss ? ss.email : (body.ownerEmail as string);
   const sendWelcome = ss ? true : body.sendWelcome === true;
   const ownerSub = ss ? (p.sub as string) : null;
+  const multiWorkspace =
+    ss !== null && stagingMultiWorkspaceEnabled(env) && !isTestUser(p, env);
 
   const now = Date.now();
   const installId = newInstallId();
@@ -542,7 +547,13 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         )
       : []),
     // One live install per account (7): claim, or reclaim a freed row.
-    ...(ownerSub ? claimAccount(env, ownerSub, jobId, now) : []),
+    // On staging with STAGING_MULTI_WORKSPACE=1 (non-test users only), keep an
+    // existing live claim without aborting so 2nd+ workspaces succeed (#1176).
+    ...(ownerSub
+      ? claimAccount(env, ownerSub, jobId, now, {
+          allowExisting: multiWorkspace,
+        })
+      : []),
   ];
   const before = [];
   if (checkCanaryGuard)
@@ -588,7 +599,7 @@ VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)`,
         await releaseInviteClaim(db, claimedCode, ownerSub, now);
       if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
         throw canaryMismatchError();
-      if (ownerSub && (await liveClaim(env, ownerSub)))
+      if (ownerSub && !multiWorkspace && (await liveClaim(env, ownerSub)))
         throw new ApiError("signup_limit");
       throw new ApiError("slug_taken");
     },

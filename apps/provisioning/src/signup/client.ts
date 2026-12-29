@@ -328,7 +328,7 @@ export const CLIENT_JS = String.raw`(function () {
       refs.err, refs.ts,
       h("div", { class: "stack" }, [refs.btn]),
       whoRow(),
-      h("button", { class: "lk back", type: "button", onclick: function () { S.step = S.workspaces.length > 1 ? "auto" : "signin"; route(); } }, ["Back"]),
+      h("button", { class: "lk back", type: "button", onclick: function () { S.step = !desktop && showChooser() ? "auto" : "signin"; route(); } }, ["Back"]),
       h("p", { class: "fine muted small" }, [price()])
     ]));
     paintAvail();
@@ -521,7 +521,8 @@ export const CLIENT_JS = String.raw`(function () {
         // committed result for this slug, and derive its host locally.
         var done = r.body && r.body.job && r.body.job.status === "done" &&
           r.body.install && r.body.install.state === "active" && r.body.install.slug === slug;
-        S.signup = { stage: done ? "ready" : "queued", slug: slug, host: host(slug) };
+        var installId = r.body && r.body.install && typeof r.body.install.id === "string" ? r.body.install.id : null;
+        S.signup = { stage: done ? "ready" : "queued", slug: slug, host: host(slug), installId: installId };
         S.view = "setup";
         if (done) S.opening = true;
         else startPoll();
@@ -790,7 +791,8 @@ export const CLIENT_JS = String.raw`(function () {
     goToInstance(ev.currentTarget.href);
   }
   function goToInstance(plain) {
-    api("POST", "/auth/open").then(function (r) {
+    var id = S.cfg && S.cfg.workspaceChooser && S.signup && S.signup.installId ? S.signup.installId : null;
+    api("POST", "/auth/open", id ? { installId: id } : null).then(function (r) {
       var u = r.status === 200 && r.body && typeof r.body.url === "string" ? r.body.url : plain;
       window.location.assign(u);
     }, function () { window.location.assign(plain); });
@@ -812,7 +814,9 @@ export const CLIENT_JS = String.raw`(function () {
         S.signup = null; return "gone";
       }
       if (r.status !== 200 || !r.body) return "error";
-      S.signup = { stage: r.body.stage, slug: r.body.slug, host: r.body.host };
+      var id = typeof r.body.installId === "string" ? r.body.installId
+        : (S.signup && S.signup.slug === r.body.slug ? S.signup.installId : null);
+      S.signup = { stage: r.body.stage, slug: r.body.slug, host: r.body.host, installId: id };
       return "ok";
     }, function () { return "error"; });
   }
@@ -867,12 +871,15 @@ export const CLIENT_JS = String.raw`(function () {
     else if (S.view === "address") viewAddress();
     else viewSignin();
   }
+  function showChooser() {
+    return S.workspaces.length > 1 || (S.workspaces.length === 1 && S.canCreate);
+  }
   function route() {
     stopPoll();
     clearTimeout(S.fbT); S.fbT = null; S.opening = false; S.openStarted = false; S.auto = false;
     refs = {};
     var inFlight = S.signup && S.signup.stage !== "ready" && S.signup.stage !== "failed";
-    if (S.me && !desktop && !inFlight && S.workspaces.length > 1 && S.step !== "address" && S.step !== "signin") {
+    if (S.me && !desktop && !inFlight && showChooser() && S.step !== "address" && S.step !== "signin") {
       S.view = "choose";
     } else if (S.me && S.signup && S.step !== "address") {
       S.view = "setup";

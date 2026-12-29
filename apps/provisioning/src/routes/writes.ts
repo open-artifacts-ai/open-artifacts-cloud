@@ -32,13 +32,17 @@ import type { z } from "zod";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
 import {
+  stagingMultiWorkspaceEnabled,
+  TEST_USER_SUB_PREFIX,
+} from "../facts.js";
+import {
   loadInReach,
   loadJob,
   ownerEmailFor,
   type StatusRow,
 } from "../model.js";
 import type { Principal } from "../principal.js";
-import { platformRelease, releaseOf, releases } from "../services/cache.js";
+import { platformRelease, releaseOf } from "../services/cache.js";
 import { endJob } from "../services/job-wait.js";
 import {
   accept,
@@ -133,7 +137,7 @@ export async function resolveRelease(
       "the platform has no release tag",
     );
   const r = await releaseOf(env, own);
-  if (!r || !r.installable || !r.variants.includes(variant))
+  if (!r?.installable || !r.variants.includes(variant))
     throw new ApiError("release_not_published");
   return own;
 }
@@ -277,6 +281,10 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const { env } = a;
     const db = env.PLATFORM_DB;
     const sub = row.source === "self-serve" ? row.owner_sub : null;
+    const multiWorkspace =
+      sub !== null &&
+      stagingMultiWorkspaceEnabled(env) &&
+      !sub.startsWith(TEST_USER_SUB_PREFIX);
     const except = { installId: row.install_id, signupId: sid };
     // #1118: Retrying a failed dedicated non-test signup must enforce the same
     // shared-canary topology guard (including in-flight migrate_to_shared) as
@@ -299,7 +307,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const conflict = async () => {
       if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId)))
         return canaryError();
-      return sub && (await claimedByOther(env, sub, sid))
+      return sub && !multiWorkspace && (await claimedByOther(env, sub, sid))
         ? new ApiError("signup_limit")
         : new ApiError("slug_taken");
     };
@@ -308,7 +316,7 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
     const held = await slugState(env, row.slug, sub, except);
     if (held === "cooling") throw new ApiError("slug_taken", "slug_cooling");
     if (held === "taken") throw new ApiError("slug_taken");
-    if (sub && (await claimedByOther(env, sub, sid)))
+    if (sub && !multiWorkspace && (await claimedByOther(env, sub, sid)))
       throw new ApiError("signup_limit");
     return {
       kind: "retry",
@@ -339,7 +347,11 @@ const PLANS: Partial<Record<ApiRouteId, Planner>> = {
           row.slug,
           row.install_id,
         ),
-        ...(sub ? claimAccount(env, sub, sid, Date.now()) : []),
+        ...(sub
+          ? claimAccount(env, sub, sid, Date.now(), {
+              allowExisting: multiWorkspace,
+            })
+          : []),
       ],
     };
   },
@@ -467,19 +479,32 @@ export async function claimedByOther(
 /**
  * Claims the account for `signupId` (7): a new row, a freed one, or the
  * signup's own; the guard aborts the batch when another signup holds it.
+ *
+ * When `opts.allowExisting` is true AND `stagingMultiWorkspaceEnabled(env)`
+ * holds for a non-test user (`!sub.startsWith(TEST_USER_SUB_PREFIX)`), the
+ * upsert still records a 1st claim or reclaims a freed row, but omits the
+ * single-claim guard so an existing live claim does not abort 2nd+ workspaces
+ * on staging (cloud #1176). Production and test users always enforce the guard.
  */
 export function claimAccount(
   env: Env,
   sub: string,
   signupId: string,
   now: number,
+  opts?: { allowExisting?: boolean },
 ): D1PreparedStatement[] {
-  return [
-    env.PLATFORM_DB.prepare(
-      `INSERT INTO signup_accounts (owner_sub, signup_id, created_at) VALUES (?1, ?2, ?3)
+  const multi =
+    opts?.allowExisting === true &&
+    stagingMultiWorkspaceEnabled(env) &&
+    !sub.startsWith(TEST_USER_SUB_PREFIX);
+  const upsert = env.PLATFORM_DB.prepare(
+    `INSERT INTO signup_accounts (owner_sub, signup_id, created_at) VALUES (?1, ?2, ?3)
 ON CONFLICT (owner_sub) DO UPDATE SET signup_id = excluded.signup_id, created_at = excluded.created_at, freed_at = NULL
 WHERE signup_accounts.freed_at IS NOT NULL`,
-    ).bind(sub, signupId, now),
+  ).bind(sub, signupId, now);
+  if (multi) return [upsert];
+  return [
+    upsert,
     guard(
       env,
       "SELECT 1 FROM signup_accounts WHERE owner_sub = ? AND signup_id = ? AND freed_at IS NULL",

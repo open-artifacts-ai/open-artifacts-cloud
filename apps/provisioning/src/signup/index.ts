@@ -174,7 +174,7 @@ export function signupConfig(env: Env): Response {
   );
 }
 
-type Row = { status: string; slug: string };
+type Row = { status: string; slug: string; install_id: string | null };
 const STAGES = new Set([
   "pending",
   "queued",
@@ -193,7 +193,7 @@ const STAGES = new Set([
  */
 export async function signupStatus(env: Env, p: Principal): Promise<Response> {
   const row = await env.PLATFORM_DB.prepare(
-    `SELECT s.status AS status, s.slug AS slug FROM signups s
+    `SELECT s.status AS status, s.slug AS slug, s.install_id AS install_id FROM signups s
      LEFT JOIN signup_accounts a ON a.signup_id = s.signup_id
      LEFT JOIN installs i ON i.id = s.install_id
      WHERE s.signup_id = (SELECT signup_id FROM signups
@@ -218,6 +218,9 @@ export async function signupStatus(env: Env, p: Principal): Promise<Response> {
       stage: row.status === "pending" ? "queued" : row.status,
       slug: row.slug,
       host: `${row.slug}.${env.APP_DOMAIN}`,
+      ...(env.SIGNUP_WORKSPACE_CHOOSER === "1" && row.install_id
+        ? { installId: row.install_id }
+        : {}),
     },
     200,
     h,

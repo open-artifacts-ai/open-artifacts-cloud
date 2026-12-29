@@ -31,6 +31,14 @@ type Scenario = {
   canCreate?: boolean;
   me?: boolean;
   urlQuery?: string;
+  signupStage?: {
+    stage: string;
+    slug?: string;
+    host?: string;
+    installId?: string;
+  };
+  createReady?: { id: string; slug: string };
+  openBodies?: unknown[];
   workspaces?: Array<{
     installId: string;
     name: string;
@@ -85,7 +93,8 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
       return sc.me
         ? json({ principal: "user", email: "maya@acme.com", csrf: "c" })
         : json({ error: { code: "unauthorized" } }, 401);
-    if (url.pathname === "/api/v1/signup") return json({ stage: "none" });
+    if (url.pathname === "/api/v1/signup")
+      return json(sc.signupStage ?? { stage: "none" });
     if (url.pathname === "/api/v1/signup/workspaces")
       return sc.workspaceChooser
         ? json({
@@ -95,6 +104,27 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
         : json({ error: { code: "not_found" } }, 404);
     if (url.pathname.startsWith("/api/v1/slugs/"))
       return json({ status: "ok" });
+    if (
+      url.pathname === "/api/v1/installs" &&
+      req.method() === "POST" &&
+      sc.createReady
+    )
+      return json(
+        {
+          job: { status: "done" },
+          install: {
+            id: sc.createReady.id,
+            state: "active",
+            slug: sc.createReady.slug,
+          },
+        },
+        202,
+      );
+    if (url.pathname === "/auth/open" && req.method() === "POST") {
+      const text = req.postData() ?? "";
+      sc.openBodies?.push(text ? JSON.parse(text) : null);
+      return json({ url: "https://opened.open-artifacts.app/", silent: true });
+    }
     return route.abort();
   });
   await page.goto(`${ORIGIN}/${sc.urlQuery ? `?${sc.urlQuery}` : ""}`);
@@ -279,6 +309,78 @@ test("workspace chooser hides Create a workspace when caller has a live claim (c
   await expect(
     page.getByRole("button", { name: "Create a workspace" }),
   ).toHaveCount(0);
+});
+
+test("1-workspace user with canCreate: true lands on Choose a workspace, can move to address and Back, and opens newly created workspace by installId (#1176)", async ({
+  page,
+}) => {
+  const openBodies: unknown[] = [];
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    canCreate: true,
+    signupStage: {
+      stage: "ready",
+      slug: "acme",
+      host: "acme.open-artifacts.app",
+      installId: "i00000000001",
+    },
+    workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+    createReady: { id: "i00000000099", slug: "qa-two" },
+    openBodies,
+  });
+
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+  await expect(page.getByText("Acme", { exact: true })).toBeVisible();
+  const createBtn = page.getByRole("button", { name: "Create a workspace" });
+  await expect(createBtn).toBeVisible();
+
+  await createBtn.click();
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+
+  // Clicking Back returns to Choose a workspace (not signin).
+  await page.getByRole("button", { name: "Back" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toBeVisible();
+
+  // Create a 2nd workspace and confirm POST /auth/open receives its new installId.
+  await createBtn.click();
+  const input = page.locator("#slug");
+  await input.fill("qa-two");
+  const submit = page.getByRole("button", { name: "Create my workspace" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect.poll(() => openBodies).toEqual([{ installId: "i00000000099" }]);
+});
+
+test("1-workspace user with canCreate: false keeps production single-workspace setup flow (no chooser)", async ({
+  page,
+}) => {
+  await page.route("https://opened.open-artifacts.app/**", (r) => r.abort());
+  await mount(page, {
+    me: true,
+    workspaceChooser: true,
+    canCreate: false,
+    signupStage: {
+      stage: "ready",
+      slug: "acme",
+      host: "acme.open-artifacts.app",
+      installId: "i00000000001",
+    },
+    workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+  });
+  await expect(
+    page.getByRole("heading", { name: "Choose a workspace" }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
 });
 
 test("toggling between workspace chooser and Create a workspace preserves Layers animation state (paused and running)", async ({
