@@ -1002,6 +1002,353 @@ describe("paid signup slug-hold lifecycle (paid_signup_intents)", () => {
     expect(JSON.stringify(logs)).not.toContain("u-cron");
     expect(JSON.stringify(logs)).not.toContain("cron-exp");
   });
+
+  it("invokes env.BILLING.getPaidSignupStatus directly on a Workers RPC Proxy stub without .call/.apply/.bind", async () => {
+    const calls: Array<{ intentId: string; opts?: { reconcile?: boolean } }> =
+      [];
+    const getPaidSignupStatusProxy = new Proxy(
+      async (
+        intentId: string,
+        opts?: { reconcile?: boolean },
+      ): Promise<BillingPaidSignupStatusResult> => {
+        calls.push({ intentId, opts });
+        return { ok: true, status: "expired", terminal: true };
+      },
+      {
+        get(_target, prop) {
+          if (prop === "call" || prop === "apply" || prop === "bind") {
+            throw new Error(
+              `The RPC receiver does not implement the method "${String(prop)}".`,
+            );
+          }
+          return undefined;
+        },
+      },
+    );
+    const billingProxy = new Proxy(
+      {
+        setTier: async () => ({
+          ok: false as const,
+          error: "unavailable" as const,
+        }),
+        getPaidSignupStatus: getPaidSignupStatusProxy,
+      },
+      {
+        get(target, prop) {
+          if (prop === "getPaidSignupStatus") return target.getPaidSignupStatus;
+          if (prop === "setTier") return target.setTier;
+          return undefined;
+        },
+      },
+    ) as NonNullable<Env["BILLING"]>;
+
+    // Prove the stub rejects detached .call/.apply/.bind like real Workers RPC.
+    expect(() => billingProxy.getPaidSignupStatus?.call).toThrow(
+      'The RPC receiver does not implement the method "call".',
+    );
+    expect(() => billingProxy.getPaidSignupStatus?.apply).toThrow(
+      'The RPC receiver does not implement the method "apply".',
+    );
+    expect(() => billingProxy.getPaidSignupStatus?.bind).toThrow(
+      'The RPC receiver does not implement the method "bind".',
+    );
+
+    const e = fakeEnv({ BILLING: billingProxy });
+    const sweepIntent = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-rpc-sweep",
+        checkoutEmail: "rpc-sweep@acme.test",
+        slug: "rpc-proxy-sweep",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      NOW,
+    );
+    const releaseIntent = await reservePaidSlugHold(
+      e.env,
+      {
+        ownerSub: "u-rpc-release",
+        checkoutEmail: "rpc-release@acme.test",
+        slug: "rpc-proxy-release",
+        tier: "team",
+        billingInterval: "year",
+        seatCount: 3,
+      },
+      NOW + 10 * 60_000,
+    );
+    expect(sweepIntent.ok && releaseIntent.ok).toBe(true);
+    if (!sweepIntent.ok || !releaseIntent.ok) return;
+
+    await attachCheckoutRef(
+      e.env,
+      sweepIntent.intent.intentId,
+      "u-rpc-sweep",
+      "bref_rpc_sweep",
+      NOW + 31 * 60_000,
+      NOW + 1_000,
+    );
+    await attachCheckoutRef(
+      e.env,
+      releaseIntent.intent.intentId,
+      "u-rpc-release",
+      "bref_rpc_release",
+      NOW + 41 * 60_000,
+      NOW + 10 * 60_000 + 1_000,
+    );
+
+    const sweepTime = NOW + PAID_SIGNUP_HOLD_MS + 1_000;
+    expect(await expireStalePaidIntents(e.env, sweepTime)).toBe(1);
+    expect(
+      (
+        await getPaidIntentForOwner(
+          e.env,
+          sweepIntent.intent.intentId,
+          "u-rpc-sweep",
+        )
+      )?.status,
+    ).toBe("expired");
+    expect(
+      await hasActivePaidSlugHold(e.env, "rpc-proxy-sweep", sweepTime),
+    ).toBe(false);
+
+    expect(
+      await releasePaidSlugHold(
+        e.env,
+        releaseIntent.intent.intentId,
+        "u-rpc-release",
+        "cancelled",
+        sweepTime,
+      ),
+    ).toEqual({ ok: true, status: "expired" });
+    expect(
+      (
+        await getPaidIntentForOwner(
+          e.env,
+          releaseIntent.intent.intentId,
+          "u-rpc-release",
+        )
+      )?.status,
+    ).toBe("expired");
+    expect(
+      await hasActivePaidSlugHold(e.env, "rpc-proxy-release", sweepTime),
+    ).toBe(false);
+
+    expect(calls).toEqual([
+      { intentId: sweepIntent.intent.intentId, opts: { reconcile: true } },
+      { intentId: releaseIntent.intent.intentId, opts: { reconcile: true } },
+    ]);
+  });
+
+  it("requires strict res.terminal === true on both expireStalePaidIntents and releasePaidSlugHold", async () => {
+    const base = fakeEnv();
+    const reserved = await reservePaidSlugHold(
+      base.env,
+      {
+        ownerSub: "u-term-strict",
+        checkoutEmail: "term-strict@acme.test",
+        slug: "strict-terminal-hold",
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      NOW,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+
+    const attached = await attachCheckoutRef(
+      base.env,
+      reserved.intent.intentId,
+      "u-term-strict",
+      "bref_term_strict",
+      NOW + 31 * 60_000,
+      NOW + 1_000,
+    );
+    expect(attached.ok).toBe(true);
+
+    const sweepTime = NOW + PAID_SIGNUP_HOLD_MS + 60_000;
+    const nonStrictResponses: Array<{
+      label: string;
+      response: BillingPaidSignupStatusResult;
+    }> = [
+      {
+        label: "missing terminal (undefined)",
+        response: { ok: true, status: "expired" },
+      },
+      {
+        label: "terminal: null",
+        response: {
+          ok: true,
+          status: "expired",
+          terminal: null,
+        } as unknown as BillingPaidSignupStatusResult,
+      },
+      {
+        label: 'terminal: "false"',
+        response: {
+          ok: true,
+          status: "expired",
+          terminal: "false",
+        } as unknown as BillingPaidSignupStatusResult,
+      },
+      {
+        label: "terminal: false",
+        response: { ok: true, status: "expired", terminal: false },
+      },
+    ];
+
+    for (const [idx, c] of nonStrictResponses.entries()) {
+      const envCase = fakeEnv({
+        BILLING: billingWithStatus(async () => c.response),
+      });
+      const at = sweepTime + idx * 1_000;
+      expect(await expireStalePaidIntents(envCase.env, at), c.label).toBe(0);
+      expect(
+        await releasePaidSlugHold(
+          envCase.env,
+          reserved.intent.intentId,
+          "u-term-strict",
+          "cancelled",
+          at,
+        ),
+        c.label,
+      ).toEqual({ ok: false, reason: "checkout_still_active" });
+      expect(
+        (
+          await getPaidIntentForOwner(
+            envCase.env,
+            reserved.intent.intentId,
+            "u-term-strict",
+          )
+        )?.status,
+        c.label,
+      ).toBe("checkout_open");
+      expect(
+        await hasActivePaidSlugHold(envCase.env, "strict-terminal-hold", at),
+        c.label,
+      ).toBe(true);
+    }
+  });
+
+  it("rotates past 50 non-terminal checkout_open rows without starving the 51st stale row", async () => {
+    const base = fakeEnv();
+    const pendingIntents: Array<{
+      intentId: string;
+      ownerSub: string;
+      expiresAt: number;
+    }> = [];
+    let row51Id = "";
+    const row51Owner = "u-starve-51";
+    const row51Slug = "starve-slug-51";
+
+    for (let i = 1; i <= 51; i++) {
+      const createdAt = NOW + i * 1_000;
+      const ownerSub = `u-starve-${i}`;
+      const slug = `starve-slug-${i}`;
+      const res = await reservePaidSlugHold(
+        base.env,
+        {
+          ownerSub,
+          checkoutEmail: `starve-${i}@acme.test`,
+          slug,
+          tier: "solo",
+          billingInterval: "month",
+          seatCount: 1,
+        },
+        createdAt,
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      const attached = await attachCheckoutRef(
+        base.env,
+        res.intent.intentId,
+        ownerSub,
+        `bref_starve_${i}`,
+        createdAt + 31 * 60_000,
+        createdAt + 100,
+      );
+      expect(attached.ok).toBe(true);
+      if (!attached.ok) return;
+      if (i <= 50) {
+        pendingIntents.push({
+          intentId: attached.intent.intentId,
+          ownerSub,
+          expiresAt: attached.intent.expiresAt,
+        });
+      } else {
+        row51Id = attached.intent.intentId;
+      }
+    }
+
+    const visited: string[] = [];
+    const billingEnv = fakeEnv({
+      BILLING: billingWithStatus(async (intentId) => {
+        visited.push(intentId);
+        if (intentId === row51Id) {
+          return { ok: true, status: "expired", terminal: true };
+        }
+        return { ok: true, status: "payment_pending", terminal: false };
+      }),
+    });
+
+    // Sweep 1 visits rows 1..50 (all payment_pending), bumps their updated_at, releases 0.
+    const now1 = NOW + PAID_SIGNUP_HOLD_MS + 100_000;
+    expect(await expireStalePaidIntents(billingEnv.env, now1)).toBe(0);
+    expect(visited).toHaveLength(50);
+    expect(visited).not.toContain(row51Id);
+    for (const p of pendingIntents) {
+      const row = await getPaidIntentForOwner(
+        billingEnv.env,
+        p.intentId,
+        p.ownerSub,
+      );
+      expect(row?.status).toBe("checkout_open");
+      expect(row?.expiresAt).toBe(p.expiresAt);
+      expect(row?.updatedAt).toBe(now1);
+    }
+    expect(
+      (await getPaidIntentForOwner(billingEnv.env, row51Id, row51Owner))
+        ?.status,
+    ).toBe("checkout_open");
+
+    // Sweep 2 rotates past rows 1..50, visits row 51 first, expires it, and frees its slug.
+    const now2 = now1 + 3_600_000;
+    expect(await expireStalePaidIntents(billingEnv.env, now2)).toBe(1);
+    expect(visited[50]).toBe(row51Id);
+    expect(
+      (await getPaidIntentForOwner(billingEnv.env, row51Id, row51Owner))
+        ?.status,
+    ).toBe("expired");
+    expect(await hasActivePaidSlugHold(billingEnv.env, row51Slug, now2)).toBe(
+      false,
+    );
+    const reReserved = await reservePaidSlugHold(
+      billingEnv.env,
+      {
+        ownerSub: "u-reclaim-51",
+        checkoutEmail: "reclaim-51@acme.test",
+        slug: row51Slug,
+        tier: "solo",
+        billingInterval: "month",
+        seatCount: 1,
+      },
+      now2,
+    );
+    expect(reReserved.ok).toBe(true);
+
+    // All 50 pending rows remain checkout_open with unchanged expires_at.
+    for (const p of pendingIntents) {
+      const row = await getPaidIntentForOwner(
+        billingEnv.env,
+        p.intentId,
+        p.ownerSub,
+      );
+      expect(row?.status).toBe("checkout_open");
+      expect(row?.expiresAt).toBe(p.expiresAt);
+    }
+  });
 });
 
 describe("R18 slug check (GET /api/v1/slugs/:slug) paid hold visibility across flag states", () => {

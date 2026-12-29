@@ -88,24 +88,26 @@ const isTerminalUnpaidStatus = (
 /**
  * Asks Billing (with `{ reconcile: true }`) whether a linked `checkout_open`
  * intent has reached a terminal unpaid outcome (`expired`, `cancelled`, or
- * `failed`). Any non-terminal status (`checkout_open`, `payment_pending`,
- * `paid`, `bound`), `{ ok: false }`, unbound RPC, or thrown error fails closed
- * and returns `null` so the slug hold stays exclusive.
+ * `failed`). Requires positive `res.ok === true` and `res.terminal === true`;
+ * any non-terminal status (`checkout_open`, `payment_pending`, `paid`,
+ * `bound`), missing/non-true `terminal`, `{ ok: false }`, unbound RPC, or
+ * thrown error fails closed and returns `null` so the slug hold stays
+ * exclusive.
  */
 async function confirmBillingTerminalUnpaidStatus(
   env: Pick<Env, "BILLING">,
   intentId: string,
 ): Promise<TerminalUnpaidIntentStatus | null> {
-  const getStatus = env.BILLING?.getPaidSignupStatus;
-  if (!getStatus) return null;
+  if (!env.BILLING || typeof env.BILLING.getPaidSignupStatus !== "function") {
+    return null;
+  }
   try {
-    const res = await getStatus.call(env.BILLING, intentId, {
+    const res = await env.BILLING.getPaidSignupStatus(intentId, {
       reconcile: true,
     });
     if (
-      res &&
-      res.ok === true &&
-      res.terminal !== false &&
+      res?.ok === true &&
+      res.terminal === true &&
       isTerminalUnpaidStatus(res.status)
     ) {
       return res.status;
@@ -264,12 +266,14 @@ export function guardNoActivePaidSlugHold(
  * Sweeps stale unpaid holds:
  * 1. Unattached `pending_checkout` rows with `expires_at <= now` expire by
  *    wall clock.
- * 2. Linked `checkout_open` rows with `expires_at <= now` (bounded batch of 50)
- *    are reconciled against `env.BILLING.getPaidSignupStatus(id, { reconcile:
- *    true })` and transitioned ONLY when Billing positively confirms a terminal
- *    unpaid outcome (`expired`, `cancelled`, or `failed`). Any non-terminal
- *    status, `{ ok: false }`, unbound BILLING, or RPC error leaves
- *    `checkout_open` intact.
+ * 2. Linked `checkout_open` rows with `expires_at <= now` (bounded batch of 50,
+ *    ordered by `updated_at ASC, expires_at ASC, intent_id ASC`) are reconciled
+ *    against `env.BILLING.getPaidSignupStatus(id, { reconcile: true })` and
+ *    transitioned ONLY when Billing positively confirms `ok: true`,
+ *    `terminal: true`, and a terminal unpaid outcome (`expired`, `cancelled`,
+ *    or `failed`). Non-terminal or unconfirmed rows keep `checkout_open` and
+ *    `expires_at` intact while advancing `updated_at = MAX(now, updated_at + 1)`
+ *    so subsequent sweeps rotate past >50 pending rows without starvation.
  */
 export async function expireStalePaidIntents(
   env: Pick<Env, "PLATFORM_DB" | "BILLING">,
@@ -285,21 +289,20 @@ export async function expireStalePaidIntents(
     .run();
   let released = unattached.meta.changes ?? 0;
 
-  if (env.BILLING?.getPaidSignupStatus) {
+  if (env.BILLING && typeof env.BILLING.getPaidSignupStatus === "function") {
     const staleOpen = (
       await env.PLATFORM_DB.prepare(
-        `SELECT intent_id, owner_sub, billing_ref
+        `SELECT intent_id, updated_at
          FROM paid_signup_intents
          WHERE status = 'checkout_open'
            AND expires_at <= ?1
-         ORDER BY expires_at ASC
+         ORDER BY updated_at ASC, expires_at ASC, intent_id ASC
          LIMIT 50`,
       )
         .bind(now)
         .all<{
           intent_id: string;
-          owner_sub: string;
-          billing_ref: string | null;
+          updated_at: number;
         }>()
     ).results;
 
@@ -308,7 +311,18 @@ export async function expireStalePaidIntents(
         env,
         row.intent_id,
       );
-      if (!terminal) continue;
+      if (!terminal) {
+        const nextUpdatedAt = Math.max(now, row.updated_at + 1);
+        await env.PLATFORM_DB.prepare(
+          `UPDATE paid_signup_intents
+           SET updated_at = ?1
+           WHERE intent_id = ?2
+             AND status = 'checkout_open'`,
+        )
+          .bind(nextUpdatedAt, row.intent_id)
+          .run();
+        continue;
+      }
       const upd = await env.PLATFORM_DB.prepare(
         `UPDATE paid_signup_intents
          SET status = ?2, updated_at = ?3
