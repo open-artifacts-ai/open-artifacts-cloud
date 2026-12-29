@@ -197,8 +197,7 @@ export const CLIENT_JS = String.raw`(function () {
       h("h1", {}, [S.me ? "Continue to Open Artifacts" : "Sign up or log in"]),
       S.me || list.length === 0 ? null : h("p", { class: "lead" }, [lead]),
       noticeText ? note("bad", noticeText) : null,
-      action,
-      h("p", { class: "fine muted small" }, [price()])
+      action
     ]));
   }
 
