@@ -37,7 +37,12 @@ type Scenario = {
     host?: string;
     installId?: string;
   };
+  signupHandler?: (
+    url: URL,
+    callIndex: number,
+  ) => { status?: number; body: unknown };
   createReady?: { id: string; slug: string };
+  createQueued?: { id: string; slug: string };
   openBodies?: unknown[];
   workspaces?: Array<{
     installId: string;
@@ -51,6 +56,7 @@ type Scenario = {
 
 async function mount(page: Page, sc: Scenario): Promise<string[]> {
   const violations: string[] = [];
+  let signupCalls = 0;
   page.on("console", (m) => {
     if (/Content Security Policy|Refused to/i.test(m.text()))
       violations.push(m.text());
@@ -93,8 +99,13 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
       return sc.me
         ? json({ principal: "user", email: "maya@acme.com", csrf: "c" })
         : json({ error: { code: "unauthorized" } }, 401);
-    if (url.pathname === "/api/v1/signup")
+    if (url.pathname === "/api/v1/signup") {
+      if (sc.signupHandler) {
+        const out = sc.signupHandler(url, ++signupCalls);
+        return json(out.body, out.status ?? 200);
+      }
       return json(sc.signupStage ?? { stage: "none" });
+    }
     if (url.pathname === "/api/v1/signup/workspaces")
       return sc.workspaceChooser
         ? json({
@@ -116,6 +127,22 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
             id: sc.createReady.id,
             state: "active",
             slug: sc.createReady.slug,
+          },
+        },
+        202,
+      );
+    if (
+      url.pathname === "/api/v1/installs" &&
+      req.method() === "POST" &&
+      sc.createQueued
+    )
+      return json(
+        {
+          job: { status: "queued" },
+          install: {
+            id: sc.createQueued.id,
+            state: "provisioning",
+            slug: sc.createQueued.slug,
           },
         },
         202,
@@ -262,6 +289,130 @@ for (const colorScheme of ["light", "dark"] as const) {
       ).toBeVisible();
       await expect(page.locator("#split-shell")).toBeVisible();
       await expect(page.locator("#quiet-shell")).toHaveCount(0);
+      expect(violations).toEqual([]);
+    });
+
+    test(`queued create for workspace two stays pinned when a newer signup three is ready at ${width}px ${colorScheme} (#1178)`, async ({
+      page,
+    }) => {
+      await page.clock.install();
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await page.setViewportSize({ width, height });
+      const openBodies: unknown[] = [];
+      const pollUrls: string[] = [];
+      let pollCount = 0;
+
+      await page.route("https://opened.open-artifacts.app/**", (r) =>
+        r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+      );
+      const violations = await mount(page, {
+        me: true,
+        workspaceChooser: true,
+        canCreate: true,
+        workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+        createQueued: { id: "i22222222222", slug: "ws-two" },
+        openBodies,
+        signupHandler: (url, n) => {
+          // Call 1 is boot(): user already has workspace 1 ready.
+          if (n === 1) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "acme",
+                host: "acme.open-artifacts.app",
+                installId: "i00000000001",
+              },
+            };
+          }
+          pollUrls.push(`${url.pathname}${url.search}`);
+          pollCount++;
+          // Poll 1: simulate a newer signup three ready (even if a server ignores ?installId).
+          if (pollCount === 1) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "ws-three",
+                host: "ws-three.open-artifacts.app",
+                installId: "i33333333333",
+              },
+            };
+          }
+          // Poll 2: simulate a mismatched response with installId omitted altogether.
+          if (pollCount === 2) {
+            return {
+              body: {
+                stage: "ready",
+                slug: "ws-three",
+                host: "ws-three.open-artifacts.app",
+              },
+            };
+          }
+          // Poll 3: pinned workspace two is still creating.
+          if (pollCount === 3) {
+            return {
+              body: {
+                stage: "creating",
+                slug: "ws-two",
+                host: "ws-two.open-artifacts.app",
+                installId: "i22222222222",
+              },
+            };
+          }
+          // Poll 4: pinned workspace two finishes and becomes ready.
+          return {
+            body: {
+              stage: "ready",
+              slug: "ws-two",
+              host: "ws-two.open-artifacts.app",
+              installId: "i22222222222",
+            },
+          };
+        },
+      });
+
+      const tickPoll = async () => {
+        const res = page.waitForResponse(
+          (r) => new URL(r.url()).pathname === "/api/v1/signup",
+        );
+        await page.clock.runFor(5000);
+        await (await res).finished();
+      };
+
+      await expect(
+        page.getByRole("heading", { name: "Choose a workspace" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Create a workspace" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Choose your address" }),
+      ).toBeVisible();
+
+      await page.locator("#slug").fill("ws-two");
+      await page.clock.runFor(350);
+      const submit = page.getByRole("button", { name: "Create my workspace" });
+      await expect(submit).toBeEnabled();
+      await submit.click();
+
+      await expect(
+        page.getByRole("heading", { name: "Setting up ws-two" }),
+      ).toBeVisible();
+
+      // Polls 1-3: mismatched newer signup three (with or without installId) and creating ws-two
+      // must NEVER switch UI to ws-three or trigger /auth/open with i33333333333.
+      for (let i = 1; i <= 3; i++) {
+        await tickPoll();
+        expect(pollUrls[i - 1]).toBe("/api/v1/signup?installId=i22222222222");
+        await expect(
+          page.getByRole("heading", { name: "Setting up ws-two" }),
+        ).toBeVisible();
+        expect(openBodies).toEqual([]);
+      }
+
+      // Poll 4: ws-two becomes ready -> POST /auth/open receives i22222222222.
+      await tickPoll();
+      expect(pollUrls[3]).toBe("/api/v1/signup?installId=i22222222222");
+      await expect
+        .poll(() => openBodies)
+        .toEqual([{ installId: "i22222222222" }]);
       expect(violations).toEqual([]);
     });
   }

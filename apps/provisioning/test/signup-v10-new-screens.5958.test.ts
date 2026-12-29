@@ -1347,5 +1347,199 @@ describe("multi-workspace chooser (#5958)", () => {
         ).toBe("signup_limit");
       }
     });
+
+    it("scopes GET /api/v1/signup?installId=<id> strictly to that caller-owned signup and rejects invalid IDs with 400", async () => {
+      const e = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const { sid, cookie } = await signInGoogle(e, {
+        sub: "g-pin-owner",
+        email: "pin@acme.com",
+        hd: "acme.com",
+      });
+      const { sid: otherSid } = await signInGoogle(e, {
+        sub: "g-pin-other",
+        email: "other@acme.com",
+        hd: "acme.com",
+      });
+
+      // Create ws2 (in-flight: pending with signups.install_id IS NULL, linked via jobs.install_id).
+      const r2 = await createWorkspace(
+        e,
+        sid,
+        "ws-two",
+        "su-req-pin-ws2-000000002",
+      );
+      expect(r2.status).toBe(202);
+      const b2 = (await r2.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      // Make ws2 strictly older than ws3.
+      await db
+        .prepare("UPDATE signups SET created_at = ? WHERE signup_id = ?")
+        .bind(NOW - 10_000, b2.job.id)
+        .run();
+
+      // Create a newer ws3 for the same caller and mark ws3 ready immediately.
+      const r3 = await createWorkspace(
+        e,
+        sid,
+        "ws-three",
+        "su-req-pin-ws3-000000003",
+      );
+      expect(r3.status).toBe(202);
+      const b3 = (await r3.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      await markReady(b3.job.id, b3.install.id, "ws-three", "g-pin-owner");
+      await db
+        .prepare("UPDATE signups SET created_at = ? WHERE signup_id = ?")
+        .bind(NOW - 1_000, b3.job.id)
+        .run();
+
+      // Create another user's workspace (wsOther) to verify strict owner_sub isolation.
+      const rOther = await createWorkspace(
+        e,
+        otherSid,
+        "ws-other",
+        "su-req-pin-oth-000000004",
+      );
+      expect(rOther.status).toBe(202);
+      const bOther = (await rOther.json()) as {
+        job: { id: string };
+        install: { id: string; slug: string };
+      };
+      await markReady(
+        bOther.job.id,
+        bOther.install.id,
+        "ws-other",
+        "g-pin-other",
+      );
+
+      // Unpinned GET /api/v1/signup still returns caller's newest signup (ws-three).
+      const unpinned = await call(e, `${SIGNUP}/api/v1/signup`, {
+        headers: { cookie },
+      });
+      expect(unpinned.status).toBe(200);
+      expect(await unpinned.json()).toEqual({
+        gate: "allowed",
+        stage: "ready",
+        slug: "ws-three",
+        host: `ws-three.${APP}`,
+        installId: b3.install.id,
+      });
+
+      // Pinned GET /api/v1/signup?installId=<ws2> returns ws2 (queued via jobs.install_id), NOT ws3!
+      const pinnedQueued = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedQueued.status).toBe(200);
+      expect(await pinnedQueued.json()).toEqual({
+        gate: "allowed",
+        stage: "queued",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Once ws2 moves to creating (with signups.install_id set), pinned poll still returns ws2 (creating), NOT ws3!
+      await db
+        .prepare(
+          "UPDATE signups SET status = 'creating', install_id = ?2 WHERE signup_id = ?1",
+        )
+        .bind(b2.job.id, b2.install.id)
+        .run();
+      const pinnedCreating = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedCreating.status).toBe(200);
+      expect(await pinnedCreating.json()).toEqual({
+        gate: "allowed",
+        stage: "creating",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Even when SIGNUP_WORKSPACE_CHOOSER is off, installId is returned and ?installId scoping works.
+      const chooserOff = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUPS_ENABLED: "true",
+        SIGNUP_WORKSPACE_CHOOSER: "0",
+      });
+      const pinnedOff = await call(
+        chooserOff,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedOff.status).toBe(200);
+      expect(await pinnedOff.json()).toEqual({
+        gate: "allowed",
+        stage: "creating",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Once ws2 becomes ready, pinned poll returns ws2 (ready) with ws2's installId.
+      await markReady(b2.job.id, b2.install.id, "ws-two", "g-pin-owner");
+      const pinnedReady = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(pinnedReady.status).toBe(200);
+      expect(await pinnedReady.json()).toEqual({
+        gate: "allowed",
+        stage: "ready",
+        slug: "ws-two",
+        host: `ws-two.${APP}`,
+        installId: b2.install.id,
+      });
+
+      // Strict owner_sub isolation: another user's installId returns { stage: "none" } (never falls back to ws3!).
+      const otherLookup = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=${bOther.install.id}`,
+        { headers: { cookie } },
+      );
+      expect(otherLookup.status).toBe(200);
+      expect(await otherLookup.json()).toEqual({
+        gate: "allowed",
+        stage: "none",
+      });
+
+      // Unknown valid installId also returns { stage: "none" } (never falls back to ws3!).
+      const unknownLookup = await call(
+        e,
+        `${SIGNUP}/api/v1/signup?installId=i99999999999`,
+        { headers: { cookie } },
+      );
+      expect(unknownLookup.status).toBe(200);
+      expect(await unknownLookup.json()).toEqual({
+        gate: "allowed",
+        stage: "none",
+      });
+
+      // Malformed or empty installId returns 400 bad_request.
+      for (const bad of ["bad!", "", "i123", "iZZZZZZZZZZZ"]) {
+        const r = await call(
+          e,
+          `${SIGNUP}/api/v1/signup?installId=${encodeURIComponent(bad)}`,
+          { headers: { cookie } },
+        );
+        expect(r.status, bad).toBe(400);
+        expect(await r.json()).toEqual({ error: "bad_request" });
+      }
+    });
   });
 });

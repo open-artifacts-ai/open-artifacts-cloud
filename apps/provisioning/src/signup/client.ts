@@ -10,7 +10,7 @@ export const CLIENT_JS = String.raw`(function () {
   var quietShell = null;
   var quietRoot = null;
   var S = {
-    cfg: null, me: null, signup: null, workspaces: [], canCreate: true, view: "loading",
+    cfg: null, me: null, signup: null, pinnedInstallId: null, workspaces: [], canCreate: true, view: "loading",
     slug: "", avail: null, availSlug: "", seq: 0,
     gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "auto", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
   };
@@ -170,7 +170,7 @@ export const CLIENT_JS = String.raw`(function () {
     var action;
     if (S.me) {
       action = h("div", {}, [
-        h("div", { class: "stack" }, [h("button", { class: "b btn pri", type: "button", onclick: function () { S.step = "address"; route(); } }, ["Continue"])]),
+        h("div", { class: "stack" }, [h("button", { class: "b btn pri", type: "button", onclick: function () { S.pinnedInstallId = null; S.step = "address"; route(); } }, ["Continue"])]),
         whoRow()
       ]);
     } else if (list.length === 0) {
@@ -241,7 +241,7 @@ export const CLIENT_JS = String.raw`(function () {
             h("button", {
               type: "button",
               class: "b btn sec",
-              onclick: function () { S.step = "address"; route(); }
+              onclick: function () { S.pinnedInstallId = null; S.step = "address"; route(); }
             }, ["Create a workspace"])
           ])
         : null,
@@ -328,7 +328,7 @@ export const CLIENT_JS = String.raw`(function () {
       refs.err, refs.ts,
       h("div", { class: "stack" }, [refs.btn]),
       whoRow(),
-      h("button", { class: "lk back", type: "button", onclick: function () { S.step = !desktop && showChooser() ? "auto" : "signin"; route(); } }, ["Back"]),
+      h("button", { class: "lk back", type: "button", onclick: function () { S.pinnedInstallId = null; S.step = !desktop && showChooser() ? "auto" : "signin"; route(); } }, ["Back"]),
       h("p", { class: "fine muted small" }, [price()])
     ]));
     paintAvail();
@@ -522,10 +522,13 @@ export const CLIENT_JS = String.raw`(function () {
         var done = r.body && r.body.job && r.body.job.status === "done" &&
           r.body.install && r.body.install.state === "active" && r.body.install.slug === slug;
         var installId = r.body && r.body.install && typeof r.body.install.id === "string" ? r.body.install.id : null;
+        S.pinnedInstallId = installId;
         S.signup = { stage: done ? "ready" : "queued", slug: slug, host: host(slug), installId: installId };
         S.view = "setup";
+        S.openStarted = false; S.auto = false; clearTimeout(S.fbT); S.fbT = null;
+        refs = {};
         if (done) S.opening = true;
-        else startPoll();
+        else { S.opening = false; startPoll(); }
         render();
         return;
       }
@@ -542,6 +545,7 @@ export const CLIENT_JS = String.raw`(function () {
       }
       if (r.code === "signups_closed") { S.view = "closed"; render(); return; }
       if (r.code === "signup_limit") {
+        S.pinnedInstallId = null;
         loadSignup().then(function () {
           route();
           if (S.view === "address") { S.err = LIMIT_ERR; paintCreate(); }
@@ -566,11 +570,11 @@ export const CLIENT_JS = String.raw`(function () {
 
   function signOut() {
     return api("POST", "/auth/logout").then(function () {
-      S.me = null; S.signup = null; S.workspaces = []; S.canCreate = true; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
+      S.me = null; S.signup = null; S.pinnedInstallId = null; S.workspaces = []; S.canCreate = true; S.slug = ""; S.avail = null; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
     });
   }
   function startOver() {
-    S.signup = null; S.slug = ""; S.avail = null; S.err = ""; S.token = null; S.step = "address"; S.edited = false;
+    S.signup = null; S.pinnedInstallId = null; S.slug = ""; S.avail = null; S.err = ""; S.token = null; S.step = "address"; S.edited = false;
     route();
   }
 
@@ -676,7 +680,8 @@ export const CLIENT_JS = String.raw`(function () {
       var origin = "https://" + host(slug);
       var state = await desktopState(slug);
       if (desktopTimeLeft() <= 0) throw new Error();
-      var r = await api("POST", "/auth/open");
+      var desktopInstallId = S.pinnedInstallId || (S.signup && S.signup.installId) || null;
+      var r = await api("POST", "/auth/open", desktopInstallId ? { installId: desktopInstallId } : null);
       if (desktopTimeLeft() <= 0 || r.status !== 200 || !r.body || !r.body.silent) throw new Error();
       var u = new URL(r.body.url);
       if (u.origin !== origin || u.pathname !== "/auth/login/google" || u.username || u.password || u.hash || !u.searchParams.get("silent")) throw new Error();
@@ -758,7 +763,7 @@ export const CLIENT_JS = String.raw`(function () {
         S.openStarted = true;
         if (auto) {
           try { window.sessionStorage.setItem(key, "1"); } catch (e) { /* no storage: still once per page view */ }
-          goToInstance(btn.href);
+          goToInstance(btn.href, S.pinnedInstallId || g.installId);
           S.auto = true;
           S.fbT = setTimeout(function () {
             S.fbT = null;
@@ -788,10 +793,10 @@ export const CLIENT_JS = String.raw`(function () {
   // owner in without a second prompt; any failure is the plain link.
   function openInstance(ev) {
     ev.preventDefault();
-    goToInstance(ev.currentTarget.href);
+    goToInstance(ev.currentTarget.href, S.pinnedInstallId || (S.signup && S.signup.installId));
   }
-  function goToInstance(plain) {
-    var id = S.cfg && S.cfg.workspaceChooser && S.signup && S.signup.installId ? S.signup.installId : null;
+  function goToInstance(plain, explicitInstallId) {
+    var id = explicitInstallId || S.pinnedInstallId || (S.signup && S.signup.installId) || null;
     api("POST", "/auth/open", id ? { installId: id } : null).then(function (r) {
       var u = r.status === 200 && r.body && typeof r.body.url === "string" ? r.body.url : plain;
       window.location.assign(u);
@@ -806,16 +811,20 @@ export const CLIENT_JS = String.raw`(function () {
       S.canCreate = r.status === 200 && r.body && typeof r.body.canCreate === "boolean" ? r.body.canCreate : true;
     }, function () { S.workspaces = []; S.canCreate = true; });
   }
-  function loadSignup() {
-    return api("GET", "/api/v1/signup").then(function (r) {
+  function loadSignup(pinnedId) {
+    var pin = typeof pinnedId === "string" && pinnedId ? pinnedId : null;
+    var path = pin ? "/api/v1/signup?installId=" + encodeURIComponent(pin) : "/api/v1/signup";
+    return api("GET", path).then(function (r) {
       if (r.status === 401) return "unauth";
       if (r.status === 200 && r.body) S.gate = r.body.gate || null;
       if (r.status === 404 || (r.status === 200 && r.body && r.body.stage === "none")) {
-        S.signup = null; return "gone";
+        if (!pin) S.signup = null;
+        return "gone";
       }
       if (r.status !== 200 || !r.body) return "error";
-      var id = typeof r.body.installId === "string" ? r.body.installId
-        : (S.signup && S.signup.slug === r.body.slug ? S.signup.installId : null);
+      var bodyId = typeof r.body.installId === "string" && r.body.installId ? r.body.installId : null;
+      if (pin && bodyId !== pin) return "mismatch";
+      var id = bodyId || (S.signup && S.signup.slug === r.body.slug ? S.signup.installId : null);
       S.signup = { stage: r.body.stage, slug: r.body.slug, host: r.body.host, installId: id };
       return "ok";
     }, function () { return "error"; });
@@ -829,16 +838,19 @@ export const CLIENT_JS = String.raw`(function () {
   function pollOnce() {
     if (document.hidden || S.inflight || S.view !== "setup") return;
     S.inflight = true;
+    var pin = S.pinnedInstallId || null;
     var before = S.signup && S.signup.stage;
     var wasOffline = S.offline;
-    loadSignup().then(function (res) {
+    loadSignup(pin).then(function (res) {
       S.inflight = false;
       if (S.view !== "setup") return;
+      if ((S.pinnedInstallId || null) !== pin) return;
       if (res === "unauth") {
-        stopPoll(); S.me = null; S.signup = null; S.offline = false;
+        stopPoll(); S.me = null; S.signup = null; S.pinnedInstallId = null; S.offline = false;
         S.notice = NOTICES.expired; route(); return;
       }
-      if (res === "gone") { stopPoll(); S.offline = false; route(); return; }
+      if (res === "gone") { stopPoll(); S.signup = null; S.pinnedInstallId = null; S.offline = false; route(); return; }
+      if (res === "mismatch") return;
       if (res === "error") {
         S.fails = (S.fails || 0) + 1;
         if (S.fails >= 3 && !S.offline) { S.offline = true; paintLive(); }
@@ -880,14 +892,21 @@ export const CLIENT_JS = String.raw`(function () {
     refs = {};
     var inFlight = S.signup && S.signup.stage !== "ready" && S.signup.stage !== "failed";
     if (S.me && !desktop && !inFlight && showChooser() && S.step !== "address" && S.step !== "signin") {
+      S.pinnedInstallId = null;
       S.view = "choose";
     } else if (S.me && S.signup && S.step !== "address") {
       S.view = "setup";
-      if (S.signup.stage !== "ready" && S.signup.stage !== "failed") startPoll();
-    } else if (!S.cfg.open) S.view = "closed";
-    else if (S.me && S.gate === "waitlist" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "join";
-    else if (S.me && S.gate === "waitlisted" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "listed";
-    else S.view = S.me && S.step !== "signin" ? "address" : "signin";
+      if (S.signup.stage !== "ready" && S.signup.stage !== "failed") {
+        if (!S.pinnedInstallId && S.signup.installId) S.pinnedInstallId = S.signup.installId;
+        startPoll();
+      }
+    } else {
+      S.pinnedInstallId = null;
+      if (!S.cfg.open) S.view = "closed";
+      else if (S.me && S.gate === "waitlist" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "join";
+      else if (S.me && S.gate === "waitlisted" && !(S.cfg.referralInvites && S.inviteCode)) S.view = "listed";
+      else S.view = S.me && S.step !== "signin" ? "address" : "signin";
+    }
     render();
   }
 

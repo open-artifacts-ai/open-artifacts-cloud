@@ -12,6 +12,7 @@ import {
   splitScreen,
   WORDMARK,
 } from "@oa/provision/auth-ui";
+import { INSTALL_ID_RE } from "@oa/provisioning-contract";
 import { configuredSignupProviders } from "../auth/signup-providers.js";
 import type { Env } from "../env.js";
 import type { Principal } from "../principal.js";
@@ -185,28 +186,71 @@ const STAGES = new Set([
 ]);
 
 /**
- * The caller's newest self-serve sign-up: `stage` is the signups.status
- * (`pending` shows as queued). A failed one frees the address; the page shows
- * it so the person is told, and a new sign-up replaces it. A sign-up whose claim
- * is freed, or whose ready/creating install is deleting or deleted (a purge
+ * The caller's self-serve sign-up status: newest by default, or scoped to
+ * `requestedInstallId` when polling an accepted create so a newer signup never
+ * substitutes another workspace. `stage` is the signups.status (`pending`
+ * shows as queued). A failed one frees the address; the page shows it so the
+ * person is told, and a new sign-up replaces it. A sign-up whose claim is
+ * freed, or whose ready/creating install is deleting or deleted (a purge
  * leaves the row as it was), is not live: the page gets `none` and shows the form.
  */
-export async function signupStatus(env: Env, p: Principal): Promise<Response> {
-  const row = await env.PLATFORM_DB.prepare(
-    `SELECT s.status AS status, s.slug AS slug, s.install_id AS install_id FROM signups s
-     LEFT JOIN signup_accounts a ON a.signup_id = s.signup_id
-     LEFT JOIN installs i ON i.id = s.install_id
-     WHERE s.signup_id = (SELECT signup_id FROM signups
-       WHERE source = 'self-serve' AND owner_sub = ?1
-       ORDER BY created_at DESC, signup_id DESC LIMIT 1)
-     AND (s.status = 'failed' OR (
-       (a.signup_id IS NULL OR a.freed_at IS NULL)
-       AND (s.status NOT IN ('ready', 'creating')
-         OR i.id IS NULL OR i.state NOT IN ('deleting', 'deleted'))))`,
-  )
-    .bind(p.sub ?? "")
-    .first<Row>();
+export async function signupStatus(
+  env: Env,
+  p: Principal,
+  requestedInstallId?: string | null,
+): Promise<Response> {
   const h = { "cache-control": "no-store" };
+  if (
+    requestedInstallId !== undefined &&
+    requestedInstallId !== null &&
+    !INSTALL_ID_RE.test(requestedInstallId)
+  ) {
+    return json({ error: "bad_request" }, 400, h);
+  }
+  const row = requestedInstallId
+    ? await env.PLATFORM_DB.prepare(
+        `SELECT s.status AS status, s.slug AS slug,
+                COALESCE(s.install_id, j.install_id) AS install_id
+         FROM signups s
+         LEFT JOIN jobs j ON j.id = s.job_id
+         LEFT JOIN signup_accounts a ON a.signup_id = s.signup_id
+         LEFT JOIN installs i ON i.id = COALESCE(s.install_id, j.install_id)
+         WHERE s.signup_id = (
+           SELECT s2.signup_id FROM signups s2
+           LEFT JOIN jobs j2 ON j2.id = s2.job_id
+           WHERE s2.source = 'self-serve'
+             AND s2.owner_sub = ?1
+             AND COALESCE(s2.install_id, j2.install_id) = ?2
+           ORDER BY s2.created_at DESC, s2.signup_id DESC
+           LIMIT 1
+         )
+         AND (s.status = 'failed' OR (
+           (a.signup_id IS NULL OR a.freed_at IS NULL)
+           AND (s.status NOT IN ('ready', 'creating')
+             OR i.id IS NULL OR i.state NOT IN ('deleting', 'deleted'))))`,
+      )
+        .bind(p.sub ?? "", requestedInstallId)
+        .first<Row>()
+    : await env.PLATFORM_DB.prepare(
+        `SELECT s.status AS status, s.slug AS slug,
+                COALESCE(s.install_id, j.install_id) AS install_id
+         FROM signups s
+         LEFT JOIN jobs j ON j.id = s.job_id
+         LEFT JOIN signup_accounts a ON a.signup_id = s.signup_id
+         LEFT JOIN installs i ON i.id = COALESCE(s.install_id, j.install_id)
+         WHERE s.signup_id = (
+           SELECT signup_id FROM signups
+           WHERE source = 'self-serve' AND owner_sub = ?1
+           ORDER BY created_at DESC, signup_id DESC
+           LIMIT 1
+         )
+         AND (s.status = 'failed' OR (
+           (a.signup_id IS NULL OR a.freed_at IS NULL)
+           AND (s.status NOT IN ('ready', 'creating')
+             OR i.id IS NULL OR i.state NOT IN ('deleting', 'deleted'))))`,
+      )
+        .bind(p.sub ?? "")
+        .first<Row>();
   // `gate` (#2096): allowed | waitlist | waitlisted, absent while closed.
   const gate = await gateOf(env, p);
   const g = gate === undefined ? {} : { gate };
@@ -218,9 +262,7 @@ export async function signupStatus(env: Env, p: Principal): Promise<Response> {
       stage: row.status === "pending" ? "queued" : row.status,
       slug: row.slug,
       host: `${row.slug}.${env.APP_DOMAIN}`,
-      ...(env.SIGNUP_WORKSPACE_CHOOSER === "1" && row.install_id
-        ? { installId: row.install_id }
-        : {}),
+      ...(row.install_id ? { installId: row.install_id } : {}),
     },
     200,
     h,
