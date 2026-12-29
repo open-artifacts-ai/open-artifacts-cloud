@@ -4,6 +4,37 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+
+const RESERVED_GITHUB_SECRET_REF =
+  /\bsecrets\s*(?:\.\s*(GITHUB_[A-Z0-9_]*)|\[\s*['"](GITHUB_[^'"]*)['"]\s*\])/gi;
+
+function collectStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out);
+  } else if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      out.push(k);
+      collectStrings(v, out);
+    }
+  }
+}
+
+function findReservedGithubSecretRefs(yamlText: string): string[] {
+  const texts = [yamlText];
+  const parsed = parse(yamlText);
+  collectStrings(parsed, texts);
+  const forbidden = new Set<string>();
+  for (const text of texts) {
+    for (const m of text.matchAll(RESERVED_GITHUB_SECRET_REF)) {
+      const name = (m[1] ?? m[2] ?? "").toUpperCase();
+      if (name !== "GITHUB_TOKEN") forbidden.add(m[0]);
+    }
+  }
+  return [...forbidden];
+}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -90,16 +121,28 @@ describe("W9b: the retired hosted writes stay retired", () => {
   // GitHub Actions reserves the GITHUB_ prefix for built-in secrets and rejects
   // creating any repository or Environment secret whose name starts with it.
   it("no workflow references a reserved secrets.GITHUB_* name other than secrets.GITHUB_TOKEN", () => {
-    const secretRef =
-      /\bsecrets(?:\.(GITHUB_[A-Z0-9_]*)|\[['"](GITHUB_[^'"]*)['"]\])/gi;
     for (const f of workflows) {
-      const text = read(`.github/workflows/${f}`);
-      const forbidden: string[] = [];
-      for (const m of text.matchAll(secretRef)) {
-        const name = (m[1] ?? m[2] ?? "").toUpperCase();
-        if (name !== "GITHUB_TOKEN") forbidden.push(m[0]);
-      }
-      expect(forbidden, f).toEqual([]);
+      expect(
+        findReservedGithubSecretRefs(read(`.github/workflows/${f}`)),
+        f,
+      ).toEqual([]);
     }
+  });
+
+  it("reserved GITHUB_ secret guard catches dot, spaced-bracket, mixed-case, and YAML-escaped references while allowing GITHUB_TOKEN", () => {
+    const sample = [
+      "env:",
+      `  OK_TOKEN: \${{ secrets.GITHUB_TOKEN }}`,
+      `  OK_BRACKET_TOKEN: \${{ secrets[ 'GITHUB_TOKEN' ] }}`,
+      `  OK_CONNECTOR: \${{ secrets.CONNECTOR_GITHUB_CLIENT_ID }}`,
+      `  BAD_DOT: \${{ secrets.GITHUB_BAD }}`,
+      `  BAD_BRACKET: \${{ secrets[ 'GiThUb_BAD' ] }}`,
+      `  BAD_ESCAPED: '\${{ secrets[''GITHUB_BAD''] }}'`,
+    ].join("\n");
+    expect(findReservedGithubSecretRefs(sample)).toEqual([
+      "secrets.GITHUB_BAD",
+      "secrets[ 'GiThUb_BAD' ]",
+      "secrets['GITHUB_BAD']",
+    ]);
   });
 });
