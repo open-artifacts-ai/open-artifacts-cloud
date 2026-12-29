@@ -5,11 +5,13 @@ import { REDLINE_OWNER } from "../../scheduler/src/provapi/fixture-expiry.js";
 import {
   BUS_TEST_SUSPENSION,
   generatedRole,
+  pendingId,
   REHEARSED,
   STAGING_APP,
   STAGING_CONTENT,
   spec,
 } from "../../scheduler/src/provapi/fixture-registry.js";
+import { reconcileFixtures } from "../../scheduler/src/provapi/fixture-roles.js";
 import { fixtureRoute } from "../src/routes/staging-fixtures.js";
 import { call, HTTP } from "./call.js";
 import {
@@ -1996,36 +1998,18 @@ it.each(["prepare", "recovery"] as const)(
         sealed: "test",
       });
     }
-    const byUrl = new Map(
-      Object.values(bindings).map((b) => [
-        `https://${b.slug}.${STAGING_APP}/healthz`,
-        b.installId,
-      ]),
-    );
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string | URL) => {
-        const installId = byUrl.get(String(url));
-        return installId
-          ? Response.json({
-              ok: true,
-              testHooks: true,
-              installId,
-              version: target,
-            })
-          : new Response(null, { status: 503 });
-      }),
-    );
+    const now = Date.now();
     await db
       .prepare(
-        "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+        "UPDATE staging_fixtures SET verified_at=?, verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
       )
+      .bind(now)
       .run();
     await db
       .prepare(
-        "UPDATE staging_fixture_sets SET bindings=?,published_target=target",
+        "UPDATE staging_fixture_sets SET bindings=?, prepared=?, prepared_at=?, published_target=target",
       )
-      .bind(JSON.stringify(bindings))
+      .bind(JSON.stringify(bindings), JSON.stringify(bindings), now)
       .run();
     if (action === "recovery") {
       await insert("staging_fixture_coverage", {
@@ -2045,7 +2029,7 @@ it.each(["prepare", "recovery"] as const)(
         { action: act, target, suite: "nightly", wait },
       );
 
-    // First call queues rl-n-a-123-1 and holds on JOB_WAIT.
+    // First call queues rl-n-a-123-1 and holds on JOB_WAIT (with fetch still 503).
     expect(await req(action, true)).toEqual({ status: "waiting" });
     expect(hold).toHaveBeenCalledTimes(1);
     expect(pendingJobs).toHaveLength(1);
@@ -2072,12 +2056,516 @@ it.each(["prepare", "recovery"] as const)(
     expect(hold).toHaveBeenCalledTimes(3);
     expect(pendingJobs).toHaveLength(2);
 
-    // Finish rl-b; next call reaches selectSet and returns ready.
+    // Finish rl-b; next call reaches selectSet and returns ready without probing.
     await activate(pendingJobs[1]);
     expect(await req(action, true)).toMatchObject({
       status: "ready",
       revision: 7,
     });
     expect(hold).toHaveBeenCalledTimes(3);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT verified_at FROM staging_fixtures WHERE role IN ('rl-busa','rl-busb','rl-agents')",
+          )
+          .all<{ verified_at: number | null }>()
+      ).results.every((r) => r.verified_at === now),
+    ).toBe(true);
+    expect(
+      await db
+        .prepare("SELECT prepared FROM staging_fixture_sets")
+        .first("prepared"),
+    ).toBe(JSON.stringify(bindings));
   },
 );
+
+it.each(["prepare", "recovery"] as const)(
+  "preserves scheduler-verified g2 replacements at rev 0 on %s with zero public probes and publishes rev 1 on acquire",
+  async (action) => {
+    const { caller } = await runEnvironment();
+    const now = Date.now();
+    const retainedRoles = ["rl-busa", "rl-busb", "rl-agents"] as const;
+    const oldBindings: Record<
+      string,
+      Awaited<ReturnType<typeof verifiedRole>>
+    > = {};
+    const nextBindings: Record<
+      string,
+      Awaited<ReturnType<typeof verifiedRole>>
+    > = {};
+    let ns = -8;
+    for (const role of retainedRoles) {
+      const old = await verifiedRole(role);
+      oldBindings[role] = old;
+      await db
+        .prepare(
+          "UPDATE staging_fixtures SET repair='replace' WHERE install_id=?",
+        )
+        .bind(old.installId)
+        .run();
+      const fresh = await verifiedRole(role, old.installId, true);
+      nextBindings[role] = fresh;
+      ns -= 8;
+      await db
+        .prepare(
+          "UPDATE installs SET topology='shared',owner_email=?,rl_ns=?,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+        )
+        .bind(REDLINE_OWNER, ns, fresh.installId, fresh.installId)
+        .run();
+      await insert("shared_workspaces", {
+        install_id: fresh.installId,
+        sealed: "test",
+      });
+      const signupId = await db
+        .prepare("SELECT signup_id FROM staging_fixtures WHERE install_id=?")
+        .bind(fresh.installId)
+        .first<string>("signup_id");
+      await db
+        .prepare("UPDATE signups SET send_welcome=0 WHERE signup_id=?")
+        .bind(signupId)
+        .run();
+      await db
+        .prepare("UPDATE jobs SET workflow='provision_install' WHERE id=?")
+        .bind(signupId)
+        .run();
+      await seedJob(fresh.installId, {
+        signup_id: signupId,
+        kind: "redline_creds",
+        workflow: "manage_install",
+        status: "done",
+        actor_kind: "oidc",
+        actor_key: caller.principal.actorKey,
+        request_id: pendingId(fresh.installId, 2, target),
+        args: JSON.stringify({ revoke: true }),
+      });
+    }
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_at=?, verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+      )
+      .bind(now)
+      .run();
+    await db
+      .prepare(
+        "UPDATE staging_fixture_sets SET revision=0, bindings='{}', prepared=?, prepared_at=?",
+      )
+      .bind(JSON.stringify(nextBindings), now)
+      .run();
+    if (action === "recovery") {
+      await insert("staging_fixture_coverage", {
+        tag: target,
+        suite: "nightly",
+        state: "pending",
+        revision: 0,
+        run_id: "123-0",
+        pending_since: 1,
+        updated_at: 1,
+      });
+    }
+
+    // fetch remains stubbed to 503: fixtureRoute must never probe or wipe proof.
+    const prepared = await fixtureRoute(caller, {
+      action,
+      target,
+      suite: "nightly",
+    });
+    expect(prepared).toMatchObject({ status: "ready", revision: 0 });
+    expect(fetch).not.toHaveBeenCalled();
+
+    const acquired = await fixtureRoute(caller, {
+      action: "acquire",
+      target,
+      suite: "nightly",
+      revision: 0,
+    });
+    expect(acquired).toMatchObject({
+      status: "ready",
+      revision: 1,
+      attempt: "123-1",
+      bindings: {
+        "rl-a": { slug: "rl-n-a-123-1" },
+        "rl-b": { slug: "rl-n-b-123-1" },
+        "rl-busa": nextBindings["rl-busa"],
+        "rl-busb": nextBindings["rl-busb"],
+      },
+    });
+    expect(
+      await db
+        .prepare("SELECT bindings FROM staging_fixture_sets")
+        .first("bindings"),
+    ).toBe(JSON.stringify(nextBindings));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT role, role_state FROM staging_fixtures WHERE install_id IN (?,?,?) ORDER BY role",
+          )
+          .bind(
+            oldBindings["rl-busa"].installId,
+            oldBindings["rl-busb"].installId,
+            oldBindings["rl-agents"].installId,
+          )
+          .all()
+      ).results,
+    ).toEqual([
+      { role: "rl-agents", role_state: "retiring" },
+      { role: "rl-busa", role_state: "retiring" },
+      { role: "rl-busb", role_state: "retiring" },
+    ]);
+  },
+);
+
+it("fails closed when scheduler proof is stale or cleared until scheduler reconcileFixtures refreshes it", async () => {
+  const { caller } = await runEnvironment();
+  const now = Date.now();
+  const staleAt = now - 6 * 60_000;
+  const bindings = {
+    "rl-busa": await verifiedRole("rl-busa", undefined, true),
+    "rl-busb": await verifiedRole("rl-busb", undefined, true),
+    "rl-agents": await verifiedRole("rl-agents", undefined, true),
+  };
+  let ns = -8;
+  for (const b of Object.values(bindings)) {
+    ns -= 8;
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',owner_email=?,rl_ns=?,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+      )
+      .bind(REDLINE_OWNER, ns, b.installId, b.installId)
+      .run();
+    await insert("shared_workspaces", {
+      install_id: b.installId,
+      sealed: "test",
+    });
+    const signupId = await db
+      .prepare("SELECT signup_id FROM staging_fixtures WHERE install_id=?")
+      .bind(b.installId)
+      .first<string>("signup_id");
+    await db
+      .prepare("UPDATE signups SET send_welcome=0 WHERE signup_id=?")
+      .bind(signupId)
+      .run();
+    await db
+      .prepare("UPDATE jobs SET workflow='provision_install' WHERE id=?")
+      .bind(signupId)
+      .run();
+  }
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_at=?, verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+    )
+    .bind(staleAt)
+    .run();
+  await db
+    .prepare(
+      "UPDATE staging_fixture_sets SET revision=0, bindings='{}', prepared=?, prepared_at=?",
+    )
+    .bind(JSON.stringify(bindings), staleAt)
+    .run();
+
+  // Stale (> FRESH_MS) proof fails closed on prepare and acquire.
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "nightly",
+    }),
+  ).toMatchObject({ status: "pending" });
+  expect(
+    await fixtureRoute(caller, {
+      action: "acquire",
+      target,
+      suite: "nightly",
+      revision: 0,
+    }),
+  ).toMatchObject({ status: "pending" });
+  expect(fetch).not.toHaveBeenCalled();
+
+  // Cleared (NULL) proof also fails closed.
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_at=NULL WHERE role IN ('rl-busa','rl-busb','rl-agents')",
+    )
+    .run();
+  await db
+    .prepare("UPDATE staging_fixture_sets SET prepared=NULL, prepared_at=NULL")
+    .run();
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "nightly",
+    }),
+  ).toMatchObject({ status: "pending" });
+  expect(fetch).not.toHaveBeenCalled();
+
+  // Routeless scheduler reconcileFixtures refreshes proof via its own public probe.
+  const byApp = new Map(
+    Object.values(bindings).map((b) => [
+      `https://${b.slug}.${STAGING_APP}`,
+      b.installId,
+    ]),
+  );
+  const schedulerProbe = vi.fn(async (app: string) => {
+    const installId = byApp.get(app);
+    return installId
+      ? Response.json({
+          ok: true,
+          testHooks: true,
+          installId,
+          version: target,
+        })
+      : new Response(null, { status: 503 });
+  });
+  expect(
+    await reconcileFixtures(caller.env, Date.now(), { probe: schedulerProbe }),
+  ).toBe("ready");
+  expect(schedulerProbe).toHaveBeenCalledTimes(3);
+
+  // Now fixtureRoute succeeds without making any fetch() call of its own.
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "nightly",
+    }),
+  ).toMatchObject({ status: "ready", revision: 0 });
+  expect(
+    await fixtureRoute(caller, {
+      action: "acquire",
+      target,
+      suite: "nightly",
+      revision: 0,
+    }),
+  ).toMatchObject({ status: "ready", revision: 1 });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("legacy candidate path preserves observe without mutations and only waits on JOB_WAIT when a job is active", async () => {
+  const { a } = await seed();
+  const hold = vi.fn(async () => true);
+  const JOB_WAIT = {
+    idFromName: (name: string) => name as unknown as DurableObjectId,
+    get: () => ({ hold, changed: async () => 0 }),
+  };
+  const caller = { ...a, env: { ...a.env, JOB_WAIT } };
+
+  // Unrehearsed => observe, zero mutations, zero fetches, zero holds.
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "candidate",
+      wait: true,
+    }),
+  ).toEqual({ status: "observe" });
+  expect(
+    await db
+      .prepare("SELECT count(*) AS n FROM staging_fixture_sets")
+      .first("n"),
+  ).toBe(0);
+  expect(hold).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+
+  // Rehearsed + ready rl-a with no active job => ready without holding.
+  await mark(REHEARSED);
+  const rla = await verifiedRole("rl-a");
+  const now = Date.now();
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_at=?, verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+    )
+    .bind(now)
+    .run();
+  const setBindings = JSON.stringify({ "rl-a": rla });
+  await insert("staging_fixture_sets", {
+    environment: "staging",
+    target,
+    revision: 1,
+    bindings: setBindings,
+    prepared: setBindings,
+    prepared_at: now,
+    published_target: target,
+    updated_at: now,
+  });
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "candidate",
+      wait: true,
+    }),
+  ).toMatchObject({ status: "ready", revision: 1 });
+  expect(hold).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+
+  // Active queued job on rl-a => holds on JOB_WAIT and returns waiting.
+  await seedJob(rla.installId, { kind: "upgrade", status: "queued" });
+  expect(
+    await fixtureRoute(caller, {
+      action: "prepare",
+      target,
+      suite: "candidate",
+      wait: true,
+    }),
+  ).toEqual({ status: "waiting" });
+  expect(hold).toHaveBeenCalledTimes(1);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("blocks isolated nightly prepare, recovery, acquire, and cutover at rev 0 when REDLINE_TASKS.version() mismatches, throws, or is missing, while keeping finish available", async () => {
+  const { caller, start } = await runEnvironment();
+  const now = Date.now();
+  const retainedRoles = ["rl-busa", "rl-busb", "rl-agents"] as const;
+  const nextBindings: Record<
+    string,
+    Awaited<ReturnType<typeof verifiedRole>>
+  > = {};
+  let ns = -8;
+  for (const role of retainedRoles) {
+    const old = await verifiedRole(role);
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET repair='replace' WHERE install_id=?",
+      )
+      .bind(old.installId)
+      .run();
+    const fresh = await verifiedRole(role, old.installId, true);
+    nextBindings[role] = fresh;
+    ns -= 8;
+    await db
+      .prepare(
+        "UPDATE installs SET topology='shared',owner_email=?,rl_ns=?,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+      )
+      .bind(REDLINE_OWNER, ns, fresh.installId, fresh.installId)
+      .run();
+    await insert("shared_workspaces", {
+      install_id: fresh.installId,
+      sealed: "test",
+    });
+    const signupId = await db
+      .prepare("SELECT signup_id FROM staging_fixtures WHERE install_id=?")
+      .bind(fresh.installId)
+      .first<string>("signup_id");
+    await db
+      .prepare("UPDATE signups SET send_welcome=0 WHERE signup_id=?")
+      .bind(signupId)
+      .run();
+    await db
+      .prepare("UPDATE jobs SET workflow='provision_install' WHERE id=?")
+      .bind(signupId)
+      .run();
+    await seedJob(fresh.installId, {
+      signup_id: signupId,
+      kind: "redline_creds",
+      workflow: "manage_install",
+      status: "done",
+      actor_kind: "oidc",
+      actor_key: caller.principal.actorKey,
+      request_id: pendingId(fresh.installId, 2, target),
+      args: JSON.stringify({ revoke: true }),
+    });
+  }
+  await db
+    .prepare(
+      "UPDATE staging_fixtures SET verified_at=?, verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+    )
+    .bind(now)
+    .run();
+  await db
+    .prepare(
+      "UPDATE staging_fixture_sets SET revision=0, bindings='{}', prepared=?, prepared_at=?",
+    )
+    .bind(JSON.stringify(nextBindings), now)
+    .run();
+  await insert("staging_fixture_coverage", {
+    tag: target,
+    suite: "nightly",
+    state: "pending",
+    revision: 0,
+    run_id: "123-0",
+    pending_since: 1,
+    updated_at: 1,
+  });
+
+  for (const version of [
+    async () => "1.41.0",
+    async () => {
+      throw new Error("no Worker");
+    },
+    undefined,
+  ]) {
+    const env = {
+      ...caller.env,
+      REDLINE_SHARED_ROLES: "1",
+      REDLINE_TASKS: version ? { version } : undefined,
+    };
+    for (const action of [
+      "prepare",
+      "recovery",
+      "acquire",
+      "cutover",
+    ] as const) {
+      expect(
+        await fixtureRoute(
+          { ...caller, env },
+          {
+            action,
+            target,
+            suite: "nightly",
+            ...(action === "acquire" || action === "cutover"
+              ? { revision: 0 }
+              : {}),
+          },
+        ),
+      ).toEqual({ status: "blocked" });
+    }
+  }
+  expect(start).not.toHaveBeenCalled();
+  expect(
+    await db
+      .prepare("SELECT count(*) AS n FROM signups WHERE slug LIKE 'rl-n-%'")
+      .first("n"),
+  ).toBe(0);
+  expect(
+    await db
+      .prepare("SELECT revision FROM staging_fixture_sets")
+      .first("revision"),
+  ).toBe(0);
+  expect(fetch).not.toHaveBeenCalled();
+
+  // Once REDLINE_TASKS matches, acquire publishes rev 1 and leases the run;
+  // finish still works afterwards even if REDLINE_TASKS is missing/unavailable.
+  const acquired = await fixtureRoute(
+    {
+      ...caller,
+      env: { ...caller.env, REDLINE_SHARED_ROLES: "1" },
+    },
+    { action: "acquire", target, suite: "nightly", revision: 0 },
+  );
+  expect(acquired).toMatchObject({ status: "ready", revision: 1 });
+
+  const finished = await fixtureRoute(
+    {
+      ...caller,
+      env: {
+        ...caller.env,
+        REDLINE_SHARED_ROLES: "1",
+        REDLINE_TASKS: undefined,
+      },
+    },
+    { action: "finish", target, suite: "nightly", passed: false },
+  );
+  expect(finished).toMatchObject({ status: "failed" });
+  expect(
+    await db
+      .prepare(
+        "SELECT count(*) AS n FROM staging_fixture_leases WHERE released_at IS NULL",
+      )
+      .first("n"),
+  ).toBe(0);
+  expect(fetch).not.toHaveBeenCalled();
+});
