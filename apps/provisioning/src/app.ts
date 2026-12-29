@@ -62,6 +62,12 @@ import { SET_TIER_PATH_RE, setTier } from "./routes/set-tier.js";
 import { sharingHome, stores } from "./routes/sharing-home.js";
 import { fixtureRoute } from "./routes/staging-fixtures.js";
 import { monitorExpiry } from "./routes/staging-install-ttl.js";
+import {
+  mintStagingTestSignup,
+  redeemStagingTestHandoff,
+  STAGING_TEST_HANDOFF_PATH,
+  STAGING_TEST_SIGNUP_PATH,
+} from "./routes/staging-test-signup.js";
 import { matchRoute } from "./routes/table.js";
 import { ipKeyOf } from "./services/counters.js";
 import { submitContact } from "./signup/contact.js";
@@ -220,6 +226,16 @@ async function route(
     return auth ? guard(() => auth) : notFound();
   }
 
+  // Staging-only single-use signup handoff (#1176): strictly staging + signup
+  // host; hard fail-closed (404) in prod and on any other host.
+  if (path === STAGING_TEST_HANDOFF_PATH) {
+    if (env.OA_ENV !== "staging" || host !== "signup") return notFound();
+    if (req.method !== "GET") return methodNotAllowed("GET");
+    return guard(() =>
+      redeemStagingTestHandoff(req, env, clientIp(req), signin.now?.()),
+    );
+  }
+
   // Browser writes: Origin before authn (4.2).
   if (host === "admin" || host === "signup") {
     const o = checkOrigin(req, env, host);
@@ -286,6 +302,12 @@ async function route(
   if (host === "admin" && path === CLAIM_FREE_PATH) {
     if (req.method !== "POST") return methodNotAllowed("POST");
     return claimFreeRoute(req, env, clientIp(req));
+  }
+
+  if (path === STAGING_TEST_SIGNUP_PATH) {
+    if (env.OA_ENV !== "staging" || host !== "admin") return notFound();
+    if (req.method !== "POST") return methodNotAllowed("POST");
+    return stagingTestSignupRoute(req, env, clientIp(req), signin.now?.());
   }
 
   const refPath = host === "admin" ? REFERRAL_PATH_RE.exec(path) : null;
@@ -430,6 +452,42 @@ async function claimFreeRoute(
     const rl = await limit(env, "write", p.rateKey);
     if (rl) throw new ApiError(rl.code);
     const r = await freeClaim(env, p, await readJsonBody(req), ip);
+    return new Response(JSON.stringify(r.body), {
+      status: r.status,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      },
+    });
+  });
+}
+
+/**
+ * Staging-only QA helper (#1176): mint a single-use signup handoff URL on
+ * admin.open-artifacts-staging.app. Admin host, so Origin was checked; authn,
+ * CSRF and the write limit run here like claimFreeRoute, and
+ * mintStagingTestSignup admits an admin session on staging only.
+ */
+async function stagingTestSignupRoute(
+  req: Request,
+  env: Env,
+  ip: string,
+  now?: number,
+): Promise<Response> {
+  const p = await authenticate(req, env, "admin", now);
+  if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+  const c = checkCsrf(req, env, p);
+  if (c) return refuse(env, "csrf", c.code, req);
+  return guard(async () => {
+    const rl = await limit(env, "write", p.rateKey);
+    if (rl) throw new ApiError(rl.code);
+    const r = await mintStagingTestSignup(
+      env,
+      p,
+      await readJsonBody(req),
+      ip,
+      now,
+    );
     return new Response(JSON.stringify(r.body), {
       status: r.status,
       headers: {
