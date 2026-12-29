@@ -160,7 +160,10 @@ describe("retryModeLag", () => {
           return MODE_LAG;
         }
         clock += remainingMs ?? 0;
-        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+        throw new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        );
       },
       {
         now: () => clock,
