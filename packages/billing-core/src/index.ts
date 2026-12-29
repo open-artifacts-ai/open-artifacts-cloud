@@ -93,6 +93,7 @@ export {
   finalizeInvoice,
   findOverageInvoice,
   findOverageItem,
+  listCheckoutSessionsForCustomer,
   type OverageItemInput,
   type PaidSignupCheckoutSessionInput,
   type PaidSignupCustomerInput,

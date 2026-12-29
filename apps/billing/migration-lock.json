@@ -16,6 +16,6 @@
     "0012_ai_credits.sql": "ab14379d83c19c1cd50754f9edbd5244675030def04856683af85c75815acbf2",
     "0013_ai_credits_offer_v2.sql": "bbe51565b877a99584aae6b06d1c0ff7d68fe00224d0b0664c38f683f9198802",
     "0014_subscription_pricing.sql": "bcd3ecb944b9829f2ebd6da99b84639afd7ae436a4597282460d43740507748d",
-    "0015_paid_signups.sql": "9ddce09671e606ada7515b78d1510acaf50362cc27aa24bd6c4ec1697ab24720"
+    "0015_paid_signups.sql": "73c0b8245073f5fcd034d1e9d3c0116aa514d45f347fa00f6ceab644fd7c9106"
   }
 }

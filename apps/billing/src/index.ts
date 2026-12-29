@@ -125,6 +125,7 @@ import {
   TRIAL_MS,
 } from "@oa/provision/names";
 import {
+  type BindPaidSignupInstallAssignment,
   type BindPaidSignupInstallError,
   type BindPaidSignupInstallResult,
   type CreatePaidSignupCheckoutError,
@@ -141,6 +142,7 @@ import {
 import { isClockInstall } from "./test-clock.js";
 
 export type {
+  BindPaidSignupInstallAssignment,
   BindPaidSignupInstallError,
   BindPaidSignupInstallResult,
   CreatePaidSignupCheckoutError,
@@ -2062,8 +2064,14 @@ export class BillingOperatorRpc extends WorkerEntrypoint<Env> {
   bindPaidSignupInstall(
     intentId: string,
     installId: string,
+    assignment: BindPaidSignupInstallAssignment,
   ): Promise<BindPaidSignupInstallResult> {
-    return operatorBindPaidSignupInstall(this.env, intentId, installId);
+    return operatorBindPaidSignupInstall(
+      this.env,
+      intentId,
+      installId,
+      assignment,
+    );
   }
 }
 

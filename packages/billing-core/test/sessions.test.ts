@@ -7,6 +7,7 @@ import {
   createPortalSession,
   createSoloTrialSubscription,
   expireCheckoutSession,
+  listCheckoutSessionsForCustomer,
   retrieveSubscription,
   SOLO_TRIAL_DAYS,
   StripeApiError,
@@ -1147,5 +1148,42 @@ describe("Checkout line-item verification (#1089)", () => {
     }).catch((x) => x);
     expect(err).toBeInstanceOf(StripeApiError);
     expect((err as StripeApiError).type).toBe("bad_answer");
+  });
+});
+
+describe("listCheckoutSessionsForCustomer", () => {
+  it("lists sessions for a customer and rejects invalid customerId, limit, or non-array data", async () => {
+    const { seen, f } = fake({
+      data: [{ id: "cs_test_1", status: "open" }],
+    });
+    const list = await listCheckoutSessionsForCustomer(
+      { customerId: "cus_List1", limit: 10 },
+      { secretKey: KEY, fetch: f },
+    );
+    expect(list).toEqual([{ id: "cs_test_1", status: "open" }]);
+    expect(seen[0]?.url).toBe(
+      "https://api.stripe.com/v1/checkout/sessions?customer=cus_List1&limit=10",
+    );
+    expect(seen[0]?.init.method).toBe("GET");
+
+    for (const bad of [
+      { customerId: "not_a_cus" },
+      { customerId: "cus_List1", limit: 0 },
+      { customerId: "cus_List1", limit: 101 },
+    ]) {
+      const e = await listCheckoutSessionsForCustomer(bad, {
+        secretKey: KEY,
+        fetch: f,
+      }).catch((x) => x);
+      expect(e).toBeInstanceOf(StripeConfigError);
+    }
+
+    const badBody = fake({ data: "not_an_array" });
+    const apiErr = await listCheckoutSessionsForCustomer(
+      { customerId: "cus_List1" },
+      { secretKey: KEY, fetch: badBody.f },
+    ).catch((x) => x);
+    expect(apiErr).toBeInstanceOf(StripeApiError);
+    expect((apiErr as StripeApiError).type).toBe("bad_answer");
   });
 });

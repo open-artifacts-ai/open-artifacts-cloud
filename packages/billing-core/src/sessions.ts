@@ -823,6 +823,33 @@ export async function retrieveCheckoutSession(
   }
 }
 
+/**
+ * Lists Checkout Sessions for a Stripe Customer (newest first) so paid-signup
+ * retries can recover a session created before a lost reply.
+ */
+export async function listCheckoutSessionsForCustomer(
+  input: { customerId: string; limit?: number },
+  cfg: StripeConfig,
+): Promise<Record<string, unknown>[]> {
+  const customerId = check(CUSTOMER, "customerId", input.customerId);
+  const limit = input.limit ?? 10;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+    throw new StripeConfigError("limit");
+  const { status, out } = await send(
+    cfg,
+    "GET",
+    `/v1/checkout/sessions?customer=${customerId}&limit=${limit}`,
+    null,
+    null,
+  );
+  const data = out?.data;
+  if (!Array.isArray(data)) throw new StripeApiError(status, "bad_answer");
+  return data.filter(
+    (item): item is Record<string, unknown> =>
+      typeof item === "object" && item !== null && !Array.isArray(item),
+  );
+}
+
 /** Best-effort metadata update attaching `install_id` to a bound Stripe Customer. */
 export async function setCustomerInstallMetadata(
   input: { customerId: string; installId: string; idempotencyKey: string },

@@ -418,6 +418,11 @@ describe("bundle", () => {
     expect(sql).toMatch(
       /CREATE TABLE paid_signups \(\n {2}intent_id TEXT PRIMARY KEY,/,
     );
+    expect(sql).toContain("billing_ref TEXT UNIQUE NOT NULL,");
+    expect(sql).toContain("stripe_customer_id TEXT UNIQUE,");
+    expect(sql).toContain("stripe_checkout_session_id TEXT UNIQUE,");
+    expect(sql).toContain("checkout_url TEXT,");
+    expect(sql).toContain("'pending_checkout'");
     expect(sql).toContain(
       "CREATE INDEX idx_paid_signups_status ON paid_signups(status, updated_at);",
     );
