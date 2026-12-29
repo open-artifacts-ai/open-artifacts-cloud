@@ -678,6 +678,24 @@ function isStorageUnavailableBody(text: string): boolean {
   }
 }
 
+/**
+ * Strict Retry-After parser for GET /api/v1/bus/ping: accepts delta-seconds
+ * (`^\d{1,9}$`) or an IMF-fixdate that round-trips identically through
+ * `Date.prototype.toUTCString()`, rejecting impossible calendar dates and
+ * mismatched weekdays that `Date.parse` would otherwise normalize.
+ */
+function busRetryAfterMs(v: string | null, now: number): number | undefined {
+  if (v === null) return undefined;
+  const t = v.trim();
+  if (/^\d{1,9}$/.test(t)) return retryAfterMs(t, now);
+  const ms = retryAfterMs(t, now);
+  if (ms === undefined) return undefined;
+  const at = Date.parse(t);
+  if (!Number.isFinite(at) || new Date(at).toUTCString() !== t)
+    return undefined;
+  return ms;
+}
+
 /** Reads `res.text()`, aborting and cancelling the body stream if `signal` fires. */
 async function readTextBounded(
   res: Response,
@@ -772,7 +790,7 @@ export async function requireBusOn(
     }
     const retryMs =
       r.status === 503 && isStorageUnavailableBody(body)
-        ? retryAfterMs(r.headers.get("retry-after"), now())
+        ? busRetryAfterMs(r.headers.get("retry-after"), now())
         : undefined;
     if (retryMs === undefined)
       throw new ProbeFail(`${s.side.name} bus ping answered ${r.status}`);

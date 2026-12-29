@@ -1174,9 +1174,27 @@ describe("requireBusOn", () => {
       () => storage503("not-a-date"),
       /^rl-busa bus ping answered 503$/,
     ],
+    [
+      "503 storage_unavailable impossible calendar date Retry-After (Sat 31 Feb)",
+      () => storage503("Sat, 31 Feb 2026 15:00:05 GMT"),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable impossible calendar date Retry-After (Tue 31 Feb)",
+      () => storage503("Tue, 31 Feb 2026 15:00:05 GMT"),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable wrong weekday Retry-After (Mon 29 Dec 2026 is Tue)",
+      () => storage503("Mon, 29 Dec 2026 15:00:05 GMT"),
+      /^rl-busa bus ping answered 503$/,
+    ],
   ])("performs zero retries on %s", async (_, makeRes, re) => {
-    const clock = makeClock();
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(makeRes());
+    const clock = makeClock(Date.UTC(2026, 11, 29, 15, 0, 0));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeRes())
+      .mockResolvedValueOnce(okRes());
     const err = await requireBusOn(SIGNED_A, {
       fetch: fetchMock,
       now: clock.now,
