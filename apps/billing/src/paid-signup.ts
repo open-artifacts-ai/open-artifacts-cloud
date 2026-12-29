@@ -134,6 +134,7 @@ const INSTALL_ID = /^i[a-z0-9]{11}$/;
 const PRICE_ID = /^price_[A-Za-z0-9]{1,255}$/;
 const CUSTOMER_ID = /^cus_[A-Za-z0-9]{1,255}$/;
 const SUB_ID = /^sub_[A-Za-z0-9]{1,255}$/;
+const PAYMENT_INTENT_ID = /^pi_[A-Za-z0-9_]{1,255}$/;
 const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,255}$/;
 const CHECKOUT_URL = /^https:\/\/checkout\.stripe\.com\//;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
@@ -500,7 +501,7 @@ const SET_CHECKOUT_OPEN_SQL =
   "UPDATE paid_signups SET stripe_checkout_session_id = ?1, checkout_url = ?2, status = 'checkout_open', updated_at = ?3 WHERE intent_id = ?4 AND status = 'pending_checkout'";
 
 const MARK_PENDING_EXPIRED_SQL =
-  "UPDATE paid_signups SET stripe_checkout_session_id = coalesce(?1, stripe_checkout_session_id), checkout_url = coalesce(?2, checkout_url), status = 'expired', updated_at = ?3 WHERE intent_id = ?4 AND status = 'pending_checkout'";
+  "UPDATE paid_signups SET stripe_checkout_session_id = coalesce(?1, stripe_checkout_session_id), checkout_url = coalesce(?2, checkout_url), status = 'expired', updated_at = ?3 WHERE intent_id = ?4 AND status = 'pending_checkout' AND stripe_customer_id = ?5";
 
 const MARK_PAYMENT_PENDING_SQL =
   "UPDATE paid_signups SET status = 'payment_pending', updated_at = ?1 WHERE intent_id = ?2 AND status IN ('pending_checkout', 'checkout_open') AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
@@ -514,11 +515,8 @@ const MARK_EXPIRED_SQL =
 const MARK_FAILED_SQL =
   "UPDATE paid_signups SET status = 'failed', updated_at = ?1 WHERE intent_id = ?2 AND status IN ('checkout_open', 'payment_pending') AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
 
-const MARK_EXPIRED_BY_INTENT_SQL =
-  "UPDATE paid_signups SET status = 'expired', updated_at = ?1 WHERE intent_id = ?2 AND status = 'checkout_open'";
-
 const MARK_CANCELLED_SQL =
-  "UPDATE paid_signups SET status = 'cancelled', updated_at = ?1 WHERE intent_id = ?2 AND status = 'paid'";
+  "UPDATE paid_signups SET status = 'cancelled', updated_at = ?1 WHERE intent_id = ?2 AND status = 'paid' AND stripe_customer_id = ?3 AND stripe_subscription_id = ?4";
 
 const BIND_SIGNUP_SQL =
   "UPDATE paid_signups SET status = 'bound', install_id = ?1, bound_at = ?2, updated_at = ?2 WHERE intent_id = ?3 AND status = 'paid' AND install_id IS NULL AND slug = ?4 AND owner_sub = ?5 AND billing_ref = ?6";
@@ -570,55 +568,148 @@ const matchesRequest = (
   row.billing_interval === interval &&
   row.seat_count === seatCount;
 
+/**
+ * Centralized positive identity check matching a Stripe Checkout Session
+ * strictly against a `paid_signups` row. Never trusts a session missing `id` or
+ * `customer`, or belonging to another customer, even if `metadata.intent_id`
+ * matches.
+ */
+function sessionMatchesRow(
+  row: Pick<
+    PaidSignupRow,
+    "intent_id" | "stripe_customer_id" | "stripe_checkout_session_id"
+  >,
+  session: unknown,
+  opts: { requireStoredSessionId: boolean },
+): session is Record<string, unknown> {
+  if (!isObj(session)) return false;
+  if (
+    typeof session.id !== "string" ||
+    session.id.length === 0 ||
+    !CHECKOUT_SESSION_ID.test(session.id)
+  ) {
+    return false;
+  }
+  if (
+    !row.stripe_customer_id ||
+    typeof session.customer !== "string" ||
+    session.customer !== row.stripe_customer_id
+  ) {
+    return false;
+  }
+  if (opts.requireStoredSessionId || row.stripe_checkout_session_id !== null) {
+    return (
+      row.stripe_checkout_session_id !== null &&
+      session.id === row.stripe_checkout_session_id
+    );
+  }
+  const meta = isObj(session.metadata) ? session.metadata : null;
+  return meta?.kind === "paid_signup" && meta.intent_id === row.intent_id;
+}
+
+/**
+ * Positive identity and terminal-failure check for a Stripe Subscription
+ * referenced by an unpaid completed Checkout Session. Incomplete objects
+ * (missing `id` or `customer`) or mismatched `id`/`customer` return `false`.
+ */
+function subscriptionMatchesTerminalFailure(
+  row: Pick<PaidSignupRow, "stripe_customer_id">,
+  expectedSubId: string | null,
+  sub: unknown,
+): boolean {
+  if (!expectedSubId || !SUB_ID.test(expectedSubId)) return false;
+  if (!row.stripe_customer_id || !isObj(sub)) return false;
+  if (typeof sub.id !== "string" || sub.id !== expectedSubId) return false;
+  if (
+    typeof sub.customer !== "string" ||
+    sub.customer !== row.stripe_customer_id
+  ) {
+    return false;
+  }
+  return sub.status === "canceled" || sub.status === "incomplete_expired";
+}
+
+/**
+ * Positive identity and terminal-failure check for a Stripe PaymentIntent
+ * referenced by an unpaid completed Checkout Session. Incomplete objects
+ * (missing `id` or `customer`) or mismatched `id`/`customer` return `false`.
+ */
+function paymentIntentMatchesTerminalFailure(
+  row: Pick<PaidSignupRow, "stripe_customer_id">,
+  expectedPiId: string | null,
+  pi: unknown,
+): boolean {
+  if (!expectedPiId || !PAYMENT_INTENT_ID.test(expectedPiId)) return false;
+  if (!row.stripe_customer_id || !isObj(pi)) return false;
+  if (typeof pi.id !== "string" || pi.id !== expectedPiId) return false;
+  if (typeof pi.customer !== "string" || pi.customer !== row.stripe_customer_id)
+    return false;
+  return pi.status === "canceled";
+}
+
 async function isUnpaidCheckoutFailed(
   env: PaidSignupEnv,
-  customerId: string,
+  row: Pick<PaidSignupRow, "stripe_customer_id">,
   session: Record<string, unknown>,
 ): Promise<boolean> {
   const rawSub = session.subscription;
   if (isObj(rawSub)) {
-    const subCustomer = idString(rawSub.customer, CUSTOMER_ID);
-    if (subCustomer !== null && subCustomer !== customerId) return false;
-    if (rawSub.status === "canceled" || rawSub.status === "incomplete_expired")
+    const expectedSubId =
+      typeof rawSub.id === "string" && SUB_ID.test(rawSub.id)
+        ? rawSub.id
+        : null;
+    if (subscriptionMatchesTerminalFailure(row, expectedSubId, rawSub))
       return true;
   } else if (typeof rawSub === "string" && SUB_ID.test(rawSub)) {
     const got = await retrieveSubscription(
       { subscriptionId: rawSub },
       stripeConfig(env),
     );
-    const subCustomer = got.subscription
-      ? idString(got.subscription.customer, CUSTOMER_ID)
-      : null;
-    if (subCustomer !== null && subCustomer !== customerId) return false;
-    if (got.status === "canceled" || got.status === "incomplete_expired")
+    if (subscriptionMatchesTerminalFailure(row, rawSub, got.subscription))
       return true;
   }
   const rawPi = session.payment_intent;
-  if (isObj(rawPi) && rawPi.status === "canceled") return true;
+  if (isObj(rawPi)) {
+    const expectedPiId =
+      typeof rawPi.id === "string" && PAYMENT_INTENT_ID.test(rawPi.id)
+        ? rawPi.id
+        : null;
+    if (paymentIntentMatchesTerminalFailure(row, expectedPiId, rawPi))
+      return true;
+  }
   return false;
 }
 
 async function recordUnpaidCompletedCheckout(
   env: PaidSignupEnv,
-  intentId: string,
-  customerId: string,
-  sessionId: string,
+  row: Pick<
+    PaidSignupRow,
+    "intent_id" | "stripe_customer_id" | "stripe_checkout_session_id"
+  >,
   session: Record<string, unknown>,
   now: number,
 ): Promise<"failed" | "payment_pending" | "mismatch"> {
-  const gotSessionId = idString(session.id, CHECKOUT_SESSION_ID);
-  const gotCustomerId = idString(session.customer, CUSTOMER_ID);
-  if (gotSessionId !== sessionId || gotCustomerId !== customerId)
+  if (!sessionMatchesRow(row, session, { requireStoredSessionId: true }))
     return "mismatch";
-  const failed = await isUnpaidCheckoutFailed(env, customerId, session);
+  const failed = await isUnpaidCheckoutFailed(env, row, session);
   if (failed) {
     await env.BILLING_DB.prepare(MARK_FAILED_SQL)
-      .bind(now, intentId, customerId, sessionId)
+      .bind(
+        now,
+        row.intent_id,
+        row.stripe_customer_id,
+        row.stripe_checkout_session_id,
+      )
       .run();
     return "failed";
   }
   await env.BILLING_DB.prepare(MARK_PAYMENT_PENDING_SQL)
-    .bind(now, intentId, customerId, sessionId)
+    .bind(
+      now,
+      row.intent_id,
+      row.stripe_customer_id,
+      row.stripe_checkout_session_id,
+    )
     .run();
   return "payment_pending";
 }
@@ -644,12 +735,22 @@ async function handleOpenCheckoutReplay(
     },
     cfg,
   );
-  if (got.status === "open") {
-    if (row.expires_at <= now) {
-      await env.BILLING_DB.prepare(MARK_EXPIRED_BY_INTENT_SQL)
-        .bind(now, row.intent_id)
-        .run();
-      return { ok: false, error: "expired" };
+  // Never transition to a terminal state on 404 ("missing"), incomplete
+  // response, or mismatched session/customer identity: keep DB non-terminal
+  // ('checkout_open') and refuse URL reissue.
+  if (
+    got.status === "missing" ||
+    !got.session ||
+    !sessionMatchesRow(row, got.session, { requireStoredSessionId: true })
+  ) {
+    return { ok: false, error: "unavailable" };
+  }
+  if (got.session.status === "open") {
+    if (now >= row.expires_at) {
+      // Never mark DB 'expired' while Stripe still reports the session 'open':
+      // keep DB 'checkout_open' (terminal: false) and refuse URL reissue so a
+      // valid signed async_payment_succeeded or later reconciliation can settle.
+      return { ok: false, error: "unavailable" };
     }
     return {
       ok: true,
@@ -658,13 +759,18 @@ async function handleOpenCheckoutReplay(
       expiresAt: row.expires_at,
     };
   }
-  if (got.status === "expired" || got.status === "missing") {
-    await env.BILLING_DB.prepare(MARK_EXPIRED_BY_INTENT_SQL)
-      .bind(now, row.intent_id)
+  if (got.session.status === "expired") {
+    await env.BILLING_DB.prepare(MARK_EXPIRED_SQL)
+      .bind(
+        now,
+        row.intent_id,
+        row.stripe_customer_id,
+        row.stripe_checkout_session_id,
+      )
       .run();
     return { ok: false, error: "expired" };
   }
-  if (got.status === "complete" && got.session) {
+  if (got.session.status === "complete") {
     if (got.session.payment_status === "paid") {
       const outcome = await recordPaidSignupCompleted(
         env,
@@ -683,9 +789,7 @@ async function handleOpenCheckoutReplay(
     if (got.session.payment_status === "unpaid") {
       const unpaidState = await recordUnpaidCompletedCheckout(
         env,
-        row.intent_id,
-        row.stripe_customer_id,
-        row.stripe_checkout_session_id,
+        row,
         got.session,
         now,
       );
@@ -701,89 +805,122 @@ async function handleOpenCheckoutReplay(
   return { ok: false, error: "invalid_state" };
 }
 
+type PendingSessionRecovery =
+  | { kind: "handled"; result: CreatePaidSignupCheckoutResult }
+  | { kind: "not_found"; listComplete: boolean };
+
 async function tryRecoverPendingSession(
   env: PaidSignupEnv,
   row: PaidSignupRow,
   customerId: string,
   cfg: StripeConfig,
-): Promise<CreatePaidSignupCheckoutResult | null> {
-  const sessions = await listCheckoutSessionsForCustomer(
+): Promise<PendingSessionRecovery> {
+  const rowWithCustomer: PaidSignupRow = {
+    ...row,
+    stripe_customer_id: customerId,
+  };
+  const list = await listCheckoutSessionsForCustomer(
     { customerId, limit: 10 },
     cfg,
   );
-  const found = sessions.find((s) => {
-    const meta = isObj(s.metadata) ? s.metadata : null;
-    return meta?.kind === "paid_signup" && meta.intent_id === row.intent_id;
-  });
-  if (!found) return null;
+  const found = list.data.find((s) =>
+    sessionMatchesRow(rowWithCustomer, s, { requireStoredSessionId: false }),
+  );
+  if (!found) {
+    const allOwnedByCustomer = list.data.every(
+      (s) => typeof s.customer === "string" && s.customer === customerId,
+    );
+    return {
+      kind: "not_found",
+      listComplete: list.has_more === false && allOwnedByCustomer,
+    };
+  }
 
   const now = Date.now();
   const foundId = idString(found.id, CHECKOUT_SESSION_ID);
+  if (!foundId) {
+    return { kind: "handled", result: { ok: false, error: "unavailable" } };
+  }
   const foundUrl =
     typeof found.url === "string" && CHECKOUT_URL.test(found.url)
       ? found.url
       : null;
 
   if (found.status === "open") {
-    if (!foundId || !foundUrl) return { ok: false, error: "unavailable" };
-    if (row.expires_at <= now) {
-      await env.BILLING_DB.prepare(MARK_PENDING_EXPIRED_SQL)
+    // Always link a still-open matching session as 'checkout_open'
+    // (terminal: false) — NEVER mark a still-open session 'expired' even if
+    // now >= row.expires_at.
+    if (now >= row.expires_at) {
+      await env.BILLING_DB.prepare(SET_CHECKOUT_OPEN_SQL)
         .bind(foundId, foundUrl, now, row.intent_id)
         .run();
-      return { ok: false, error: "expired" };
+      return { kind: "handled", result: { ok: false, error: "unavailable" } };
+    }
+    if (!foundUrl) {
+      return { kind: "handled", result: { ok: false, error: "unavailable" } };
     }
     await env.BILLING_DB.prepare(SET_CHECKOUT_OPEN_SQL)
       .bind(foundId, foundUrl, now, row.intent_id)
       .run();
     return {
-      ok: true,
-      billingRef: row.billing_ref,
-      checkoutUrl: foundUrl,
-      expiresAt: row.expires_at,
+      kind: "handled",
+      result: {
+        ok: true,
+        billingRef: row.billing_ref,
+        checkoutUrl: foundUrl,
+        expiresAt: row.expires_at,
+      },
     };
   }
 
   if (found.status === "expired") {
     await env.BILLING_DB.prepare(MARK_PENDING_EXPIRED_SQL)
-      .bind(foundId, foundUrl, now, row.intent_id)
+      .bind(foundId, foundUrl, now, row.intent_id, customerId)
       .run();
-    return { ok: false, error: "expired" };
+    return { kind: "handled", result: { ok: false, error: "expired" } };
   }
 
   if (found.status === "complete") {
-    if (!foundId) return { ok: false, error: "invalid_state" };
     await env.BILLING_DB.prepare(SET_CHECKOUT_OPEN_SQL)
       .bind(foundId, foundUrl, now, row.intent_id)
       .run();
+    const linkedRow: PaidSignupRow = {
+      ...rowWithCustomer,
+      stripe_checkout_session_id: foundId,
+    };
     if (found.payment_status === "paid") {
       const outcome = await recordPaidSignupCompleted(env, found, now, now);
       return {
-        ok: false,
-        error:
-          outcome === "paid" || outcome === "already_bound"
-            ? "already_paid"
-            : "invalid_state",
+        kind: "handled",
+        result: {
+          ok: false,
+          error:
+            outcome === "paid" || outcome === "already_bound"
+              ? "already_paid"
+              : "invalid_state",
+        },
       };
     }
     if (found.payment_status === "unpaid") {
       const unpaidState = await recordUnpaidCompletedCheckout(
         env,
-        row.intent_id,
-        customerId,
-        foundId,
+        linkedRow,
         found,
         now,
       );
       return {
-        ok: false,
-        error:
-          unpaidState === "payment_pending"
-            ? "payment_pending"
-            : "invalid_state",
+        kind: "handled",
+        result: {
+          ok: false,
+          error:
+            unpaidState === "payment_pending"
+              ? "payment_pending"
+              : "invalid_state",
+        },
       };
     }
   }
-  return { ok: false, error: "invalid_state" };
+  return { kind: "handled", result: { ok: false, error: "invalid_state" } };
 }
 
 /**
@@ -948,13 +1085,23 @@ export async function operatorCreatePaidSignupCheckout(
     //    and lost-reply recovery via list-by-customer).
     const persistedExpiresAtSec = Math.floor(row.expires_at / 1000);
     const remainingSec = persistedExpiresAtSec - Math.floor(Date.now() / 1000);
+    let checkedList = false;
+    let listComplete = false;
+    const runRecovery =
+      async (): Promise<CreatePaidSignupCheckoutResult | null> => {
+        checkedList = true;
+        const recovery = await tryRecoverPendingSession(
+          env,
+          row,
+          customerId,
+          cfg,
+        );
+        if (recovery.kind === "handled") return recovery.result;
+        listComplete = recovery.listComplete;
+        return null;
+      };
     if (hadCustomerBefore || remainingSec < STRIPE_MIN_CHECKOUT_TTL_SEC) {
-      const recovered = await tryRecoverPendingSession(
-        env,
-        row,
-        customerId,
-        cfg,
-      );
+      const recovered = await runRecovery();
       if (recovered) return recovered;
     }
 
@@ -962,8 +1109,15 @@ export async function operatorCreatePaidSignupCheckout(
       persistedExpiresAtSec - Math.floor(Date.now() / 1000) <
       STRIPE_MIN_CHECKOUT_TTL_SEC
     ) {
+      if (!checkedList) {
+        const recovered = await runRecovery();
+        if (recovered) return recovered;
+      }
+      if (!listComplete) {
+        return { ok: false, error: "unavailable" };
+      }
       await env.BILLING_DB.prepare(MARK_PENDING_EXPIRED_SQL)
-        .bind(null, null, Date.now(), intentId)
+        .bind(null, null, Date.now(), intentId, customerId)
         .run();
       return { ok: false, error: "expired" };
     }
@@ -991,13 +1145,13 @@ export async function operatorCreatePaidSignupCheckout(
         err instanceof StripeApiError &&
         (err.status === 400 || err.status === 409)
       ) {
-        const recovered = await tryRecoverPendingSession(
+        const recovery = await tryRecoverPendingSession(
           env,
           row,
           customerId,
           cfg,
         );
-        if (recovered) return recovered;
+        if (recovery.kind === "handled") return recovery.result;
       }
       throw err;
     }
@@ -1087,14 +1241,7 @@ export async function recordPaidSignupCompleted(
     .first<PaidSignupRow>();
   if (!row) return "not_found";
 
-  const sessionId = idString(session.id, CHECKOUT_SESSION_ID);
-  const customerId = idString(session.customer, CUSTOMER_ID);
-  if (
-    !row.stripe_checkout_session_id ||
-    !row.stripe_customer_id ||
-    sessionId !== row.stripe_checkout_session_id ||
-    customerId !== row.stripe_customer_id
-  )
+  if (!sessionMatchesRow(row, session, { requireStoredSessionId: true }))
     return "mismatch";
 
   if (row.status === "bound") return "already_bound";
@@ -1206,33 +1353,35 @@ export async function operatorGetPaidSignupStatus(
         },
         stripeConfig(env),
       );
-      if (got.status === "complete" && got.session) {
-        if (got.session.payment_status === "paid" && got.session.subscription) {
-          await recordPaidSignupCompleted(env, got.session, now, now);
-        } else if (got.session.payment_status === "unpaid") {
-          await recordUnpaidCompletedCheckout(
-            env,
-            intentId,
-            row.stripe_customer_id,
-            row.stripe_checkout_session_id,
-            got.session,
-            now,
-          );
+      if (
+        got.status !== "missing" &&
+        got.session &&
+        sessionMatchesRow(row, got.session, { requireStoredSessionId: true })
+      ) {
+        if (got.session.status === "complete") {
+          if (
+            got.session.payment_status === "paid" &&
+            got.session.subscription
+          ) {
+            await recordPaidSignupCompleted(env, got.session, now, now);
+          } else if (got.session.payment_status === "unpaid") {
+            await recordUnpaidCompletedCheckout(env, row, got.session, now);
+          }
+        } else if (got.session.status === "expired") {
+          await env.BILLING_DB.prepare(MARK_EXPIRED_SQL)
+            .bind(
+              now,
+              intentId,
+              row.stripe_customer_id,
+              row.stripe_checkout_session_id,
+            )
+            .run();
         }
-      } else if (got.status === "expired") {
-        await env.BILLING_DB.prepare(MARK_EXPIRED_SQL)
-          .bind(
-            now,
-            intentId,
-            row.stripe_customer_id,
-            row.stripe_checkout_session_id,
-          )
-          .run();
+        row = await env.BILLING_DB.prepare(SELECT_PAID_SIGNUP_SQL)
+          .bind(intentId)
+          .first<PaidSignupRow>();
+        if (!row) return { ok: false, error: "not_found" };
       }
-      row = await env.BILLING_DB.prepare(SELECT_PAID_SIGNUP_SQL)
-        .bind(intentId)
-        .first<PaidSignupRow>();
-      if (!row) return { ok: false, error: "not_found" };
     }
     return statusView(row);
   } catch {
@@ -1319,7 +1468,12 @@ export async function operatorBindPaidSignupInstall(
     if (!verified.ok) {
       if (verified.reason === "canceled") {
         await env.BILLING_DB.prepare(MARK_CANCELLED_SQL)
-          .bind(now, intentId)
+          .bind(
+            now,
+            intentId,
+            row.stripe_customer_id,
+            row.stripe_subscription_id,
+          )
           .run();
       } else {
         console.error("billing paid_signup_mismatch");
@@ -1518,16 +1672,22 @@ export async function maybeHandlePaidSignupWebhook(
   if (isAsyncPaymentFailed) {
     await req.body?.cancel();
     try {
-      const sessionId = idString(ev.object.id, CHECKOUT_SESSION_ID);
-      const customerId = idString(ev.object.customer, CUSTOMER_ID);
-      if (intentId && sessionId && customerId) {
+      const row = intentId
+        ? await env.BILLING_DB.prepare(SELECT_PAID_SIGNUP_SQL)
+            .bind(intentId)
+            .first<PaidSignupRow>()
+        : null;
+      if (
+        row &&
+        sessionMatchesRow(row, ev.object, { requireStoredSessionId: true })
+      ) {
         await env.BILLING_DB.batch([
           env.BILLING_DB.prepare(INSERT_STRIPE_EVENT_SQL).bind(ev.id, now),
           env.BILLING_DB.prepare(MARK_FAILED_SQL).bind(
             now,
-            intentId,
-            customerId,
-            sessionId,
+            row.intent_id,
+            row.stripe_customer_id,
+            row.stripe_checkout_session_id,
           ),
         ]);
         console.log("billing paid_signup webhook_async_payment_failed");
@@ -1546,16 +1706,22 @@ export async function maybeHandlePaidSignupWebhook(
   if (isExpired) {
     await req.body?.cancel();
     try {
-      const sessionId = idString(ev.object.id, CHECKOUT_SESSION_ID);
-      const customerId = idString(ev.object.customer, CUSTOMER_ID);
-      if (intentId && sessionId && customerId) {
+      const row = intentId
+        ? await env.BILLING_DB.prepare(SELECT_PAID_SIGNUP_SQL)
+            .bind(intentId)
+            .first<PaidSignupRow>()
+        : null;
+      if (
+        row &&
+        sessionMatchesRow(row, ev.object, { requireStoredSessionId: true })
+      ) {
         await env.BILLING_DB.batch([
           env.BILLING_DB.prepare(INSERT_STRIPE_EVENT_SQL).bind(ev.id, now),
           env.BILLING_DB.prepare(MARK_EXPIRED_SQL).bind(
             now,
-            intentId,
-            customerId,
-            sessionId,
+            row.intent_id,
+            row.stripe_customer_id,
+            row.stripe_checkout_session_id,
           ),
         ]);
         console.log("billing paid_signup webhook_expired");

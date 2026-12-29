@@ -1152,19 +1152,39 @@ describe("Checkout line-item verification (#1089)", () => {
 });
 
 describe("listCheckoutSessionsForCustomer", () => {
-  it("lists sessions for a customer and rejects invalid customerId, limit, or non-array data", async () => {
+  it("lists sessions with has_more for a customer and rejects invalid customerId, limit, or non-array data", async () => {
     const { seen, f } = fake({
       data: [{ id: "cs_test_1", status: "open" }],
+      has_more: false,
     });
     const list = await listCheckoutSessionsForCustomer(
       { customerId: "cus_List1", limit: 10 },
       { secretKey: KEY, fetch: f },
     );
-    expect(list).toEqual([{ id: "cs_test_1", status: "open" }]);
+    expect(list).toEqual({
+      data: [{ id: "cs_test_1", status: "open" }],
+      has_more: false,
+    });
     expect(seen[0]?.url).toBe(
       "https://api.stripe.com/v1/checkout/sessions?customer=cus_List1&limit=10",
     );
     expect(seen[0]?.init.method).toBe("GET");
+
+    const more = fake({ data: [], has_more: true });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: more.f },
+      ),
+    ).toEqual({ data: [], has_more: true });
+
+    const missingHasMore = fake({ data: [] });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: missingHasMore.f },
+      ),
+    ).toEqual({ data: [], has_more: null });
 
     for (const bad of [
       { customerId: "not_a_cus" },

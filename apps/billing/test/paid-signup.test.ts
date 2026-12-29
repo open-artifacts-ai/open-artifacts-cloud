@@ -268,6 +268,7 @@ function mockCheckoutCreation(opts: {
       ) {
         return Response.json({
           id: sessionId,
+          customer: customerId,
           url: sessionUrl,
           status: "open",
         });
@@ -582,6 +583,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
         // Stripe created the session, then network dropped the reply!
         createdSessions.push({
           id: "cs_test_LostList1",
+          customer: "cus_LostList1",
           url: "https://checkout.stripe.com/c/pay/cs_test_LostList1",
           status: "open",
           metadata: { kind: "paid_signup", intent_id: req.intentId },
@@ -593,7 +595,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
         url.pathname === "/v1/checkout/sessions" &&
         url.searchParams.get("customer") === "cus_LostList1"
       ) {
-        return Response.json({ data: createdSessions });
+        return Response.json({ data: createdSessions, has_more: false });
       }
       return new Response("unexpected", { status: 500 });
     });
@@ -655,7 +657,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
         url.searchParams.get("customer") === "cus_LostIdem1"
       ) {
         // Simulate session not yet visible in list (or first POST dropped before commit)
-        return Response.json({ data: [] });
+        return Response.json({ data: [], has_more: false });
       }
       if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
         sessionPosts += 1;
@@ -704,7 +706,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
         throw new Error("network down");
       }
       if (method === "GET" && url.pathname === "/v1/checkout/sessions") {
-        return Response.json({ data: [] });
+        return Response.json({ data: [], has_more: false });
       }
       return new Response("unexpected", { status: 500 });
     });
@@ -803,6 +805,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({
         id: "cs_test_ExpReuse1",
+        customer: "cus_ExpReuse1",
         status: "expired",
       }),
     );
@@ -1700,7 +1703,11 @@ describe("BillingOperatorRpc.getPaidSignupStatus", () => {
     vi.restoreAllMocks();
 
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json({ id: "cs_test_RecExp1", status: "expired" }),
+      Response.json({
+        id: "cs_test_RecExp1",
+        customer: "cus_RecExp1",
+        status: "expired",
+      }),
     );
     expect(
       await rpc().getPaidSignupStatus("intent_rec_exp1", { reconcile: true }),
@@ -2942,6 +2949,588 @@ describe("Audit R2/R3 findings: strict subscription evidence & async payment lif
     ).toMatchObject({
       ok: true,
       status: "expired",
+      terminal: true,
+    });
+  });
+
+  it("Audit R3 #1: replay 404 on valid linked checkout_open Team order refuses reissue, stays checkout_open (terminal: false), and later signed async_payment_succeeded still marks paid", async () => {
+    const intentId = "intent_r3_replay404";
+    const customerId = "cus_R3Replay404";
+    const sessionId = "cs_test_R3Replay404";
+    const subId = "sub_R3Replay404";
+    await openIntent({
+      intentId,
+      customerId,
+      sessionId,
+      tier: "team",
+      interval: "month",
+      seatCount: 4,
+    });
+
+    // Stripe returns 404 when retrieving the session during checkout replay
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(
+        {
+          error: { type: "invalid_request_error", message: "No such session" },
+        },
+        { status: 404 },
+      ),
+    );
+    expect(
+      await rpc().createPaidSignupCheckout(
+        validReq({ intentId, tier: "team", interval: "month", seatCount: 4 }),
+      ),
+    ).toEqual({ ok: false, error: "unavailable" });
+    expect((await paidSignupRow(intentId))?.status).toBe("checkout_open");
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "checkout_open",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // Subsequent valid signed async_payment_succeeded STILL settles the order to 'paid'
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(
+        validSubscriptionObj({
+          id: subId,
+          customer: customerId,
+          tier: "team",
+          interval: "month",
+          seatCount: 4,
+        }),
+      ),
+    );
+    const wh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_R3Replay404Paid",
+          type: "checkout.session.async_payment_succeeded",
+          intentId,
+          customer: customerId,
+          sessionId,
+          subscription: subId,
+          paymentStatus: "paid",
+        }),
+      ),
+    );
+    expect(wh.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "paid",
+      terminal: false,
+      tier: "team",
+      seatCount: 4,
+    });
+  });
+
+  it("Audit R3 #2: replay with session.status='open' at/past local deadline refuses reissue, keeps checkout_open (terminal: false), and later signed async_payment_succeeded still marks paid", async () => {
+    const intentId = "intent_r3_open_late";
+    const customerId = "cus_R3OpenLate1";
+    const sessionId = "cs_test_R3OpenLate1";
+    const subId = "sub_R3OpenLate1";
+    await openIntent({ intentId, customerId, sessionId });
+
+    // Advance past the local 31-minute deadline while Stripe still says 'open'
+    vi.advanceTimersByTime(32 * 60_000);
+    const t32Sec = Math.floor(Date.now() / 1000);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        id: sessionId,
+        customer: customerId,
+        status: "open",
+        url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+      }),
+    );
+    expect(
+      await rpc().createPaidSignupCheckout(validReq({ intentId })),
+    ).toEqual({ ok: false, error: "unavailable" });
+    expect((await paidSignupRow(intentId))?.status).toBe("checkout_open");
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "checkout_open",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // Subsequent signed async_payment_succeeded STILL marks the order 'paid'
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(
+        validSubscriptionObj({
+          id: subId,
+          customer: customerId,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        }),
+      ),
+    );
+    const wh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_R3OpenLatePaid",
+          type: "checkout.session.async_payment_succeeded",
+          intentId,
+          customer: customerId,
+          sessionId,
+          subscription: subId,
+          paymentStatus: "paid",
+          createdSec: t32Sec,
+        }),
+        { ts: t32Sec },
+      ),
+    );
+    expect(wh.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "paid",
+      terminal: false,
+      paidAt: t32Sec * 1000,
+    });
+  });
+
+  it("Audit R3 #3: list recovery finding a still-open matching session at/past local deadline links it as checkout_open (terminal: false), refuses reissue, and later signed async_payment_succeeded marks paid", async () => {
+    const intentId = "intent_r3_list_open";
+    const customerId = "cus_R3ListOpen1";
+    const sessionId = "cs_test_R3ListOpen1";
+    const subId = "sub_R3ListOpen1";
+    const req = validReq({ intentId });
+
+    // Seed pending_checkout with customer already created (lost session POST reply)
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.pathname === "/v1/customers") {
+        return Response.json({ id: customerId });
+      }
+      if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        throw new Error("lost reply after Stripe created session");
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    vi.restoreAllMocks();
+
+    // Advance past the local deadline; list recovery finds the still-open session
+    vi.advanceTimersByTime(32 * 60_000);
+    const t32Sec = Math.floor(Date.now() / 1000);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            id: sessionId,
+            customer: customerId,
+            status: "open",
+            url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "checkout_open",
+      stripe_checkout_session_id: sessionId,
+      checkout_url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+    });
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "checkout_open",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // Subsequent signed async_payment_succeeded settles to 'paid'
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(
+        validSubscriptionObj({
+          id: subId,
+          customer: customerId,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        }),
+      ),
+    );
+    const wh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_R3ListOpenPaid",
+          type: "checkout.session.async_payment_succeeded",
+          intentId,
+          customer: customerId,
+          sessionId,
+          subscription: subId,
+          paymentStatus: "paid",
+          createdSec: t32Sec,
+        }),
+        { ts: t32Sec },
+      ),
+    );
+    expect(wh.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "paid",
+      terminal: false,
+    });
+  });
+
+  it("Audit R3 #4: list recovery ignores another customer's expired session with matching intent_id and refuses expiry on incomplete lists", async () => {
+    // 4a: Another customer's expired session with matching metadata.intent_id is ignored
+    const intentId = "intent_r3_foreign_exp";
+    const customerId = "cus_R3OwnCust1";
+    const req = validReq({ intentId });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.pathname === "/v1/customers") {
+        return Response.json({ id: customerId });
+      }
+      if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        throw new Error("transient failure");
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    vi.restoreAllMocks();
+
+    // Advance past <1,800s remaining; list returns a foreign customer's expired session
+    vi.advanceTimersByTime(90_000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            id: "cs_test_ForeignExp1",
+            customer: "cus_ForeignOther999",
+            status: "expired",
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "pending_checkout",
+      stripe_checkout_session_id: null,
+    });
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "pending_checkout",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // 4b: Incomplete list (has_more: true or omitted has_more) with <1,800s left MUST NOT expire
+    for (const [idx, listBody] of [
+      [1, { data: [], has_more: true }],
+      [2, { data: [] }],
+    ] as const) {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(listBody));
+      expect(
+        await rpc().createPaidSignupCheckout(req),
+        `incomplete_list_${idx}`,
+      ).toEqual({ ok: false, error: "unavailable" });
+      expect(
+        (await paidSignupRow(intentId))?.status,
+        `incomplete_list_status_${idx}`,
+      ).toBe("pending_checkout");
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Audit R3 #5: direct reconcile=true and replay receiving status='expired' with wrong session ID or wrong customer keep checkout_open (terminal: false)", async () => {
+    const intentId = "intent_r3_wrong_exp";
+    const customerId = "cus_R3WrongExp1";
+    const sessionId = "cs_test_R3WrongExp1";
+    await openIntent({ intentId, customerId, sessionId });
+
+    const mismatchedSessions: {
+      name: string;
+      body: Record<string, unknown>;
+    }[] = [
+      {
+        name: "wrong_session_id",
+        body: {
+          id: "cs_test_OtherSession999",
+          customer: customerId,
+          status: "expired",
+        },
+      },
+      {
+        name: "wrong_customer",
+        body: {
+          id: sessionId,
+          customer: "cus_OtherCustomer999",
+          status: "expired",
+        },
+      },
+      {
+        name: "missing_customer",
+        body: {
+          id: sessionId,
+          status: "expired",
+        },
+      },
+    ];
+
+    for (const c of mismatchedSessions) {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(c.body));
+      expect(
+        await rpc().getPaidSignupStatus(intentId, { reconcile: true }),
+        `reconcile:${c.name}`,
+      ).toMatchObject({
+        ok: true,
+        status: "checkout_open",
+        terminal: false,
+      });
+      expect(
+        (await paidSignupRow(intentId))?.status,
+        `reconcile_db:${c.name}`,
+      ).toBe("checkout_open");
+
+      expect(
+        await rpc().createPaidSignupCheckout(validReq({ intentId })),
+        `replay:${c.name}`,
+      ).toEqual({ ok: false, error: "unavailable" });
+      expect(
+        (await paidSignupRow(intentId))?.status,
+        `replay_db:${c.name}`,
+      ).toBe("checkout_open");
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Audit R3 #6: unpaid completed checkout with expanded canceled subscription missing id or customer stays payment_pending (terminal: false, NOT failed)", async () => {
+    const incompleteSubs: { name: string; sub: Record<string, unknown> }[] = [
+      { name: "missing_id_and_customer", sub: { status: "canceled" } },
+      {
+        name: "missing_customer",
+        sub: { id: "sub_R3NoCust1", status: "canceled" },
+      },
+      {
+        name: "missing_id",
+        sub: { customer: "cus_R3ExpSub", status: "incomplete_expired" },
+      },
+      {
+        name: "wrong_customer",
+        sub: {
+          id: "sub_R3WrongCust1",
+          customer: "cus_Other999",
+          status: "canceled",
+        },
+      },
+    ];
+
+    for (const [idx, c] of incompleteSubs.entries()) {
+      const intentId = `intent_r3_expsub_${idx}`;
+      const customerId = `cus_R3ExpSub${idx}`;
+      const sessionId = `cs_test_R3ExpSub${idx}`;
+      await openIntent({ intentId, customerId, sessionId });
+
+      const subPayload =
+        c.name === "missing_id"
+          ? { customer: customerId, status: "incomplete_expired" }
+          : c.sub;
+
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json({
+          id: sessionId,
+          customer: customerId,
+          status: "complete",
+          payment_status: "unpaid",
+          subscription: subPayload,
+          metadata: { kind: "paid_signup", intent_id: intentId },
+        }),
+      );
+      expect(
+        await rpc().getPaidSignupStatus(intentId, { reconcile: true }),
+        c.name,
+      ).toMatchObject({
+        ok: true,
+        status: "payment_pending",
+        terminal: false,
+      });
+      expect((await paidSignupRow(intentId))?.status, c.name).toBe(
+        "payment_pending",
+      );
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Audit R3 #7: unpaid completed checkout where fetched canceled subscription has wrong id or wrong customer stays payment_pending (terminal: false, NOT failed)", async () => {
+    const cases = [
+      {
+        name: "wrong_sub_id",
+        fetched: (customerId: string) => ({
+          id: "sub_WrongSub999",
+          customer: customerId,
+          status: "canceled",
+        }),
+      },
+      {
+        name: "wrong_customer",
+        fetched: () => ({
+          id: "sub_Expected7",
+          customer: "cus_WrongCust999",
+          status: "canceled",
+        }),
+      },
+      {
+        name: "missing_customer",
+        fetched: () => ({
+          id: "sub_Expected7",
+          status: "canceled",
+        }),
+      },
+      {
+        name: "missing_id",
+        fetched: (customerId: string) => ({
+          customer: customerId,
+          status: "incomplete_expired",
+        }),
+      },
+    ] as const;
+
+    for (const [idx, c] of cases.entries()) {
+      const intentId = `intent_r3_fetchsub_${idx}`;
+      const customerId = `cus_R3FetchSub${idx}`;
+      const sessionId = `cs_test_R3FetchSub${idx}`;
+      const expectedSubId = "sub_Expected7";
+      await openIntent({ intentId, customerId, sessionId });
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname === `/v1/checkout/sessions/${sessionId}`) {
+          return Response.json({
+            id: sessionId,
+            customer: customerId,
+            status: "complete",
+            payment_status: "unpaid",
+            subscription: expectedSubId,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          });
+        }
+        if (u.pathname === `/v1/subscriptions/${expectedSubId}`) {
+          return Response.json(c.fetched(customerId));
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+
+      expect(
+        await rpc().getPaidSignupStatus(intentId, { reconcile: true }),
+        c.name,
+      ).toMatchObject({
+        ok: true,
+        status: "payment_pending",
+        terminal: false,
+      });
+      expect((await paidSignupRow(intentId))?.status, c.name).toBe(
+        "payment_pending",
+      );
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Audit R3 #8: unpaid completed checkout with canceled payment_intent for another customer (or missing id/customer) stays payment_pending, while matching canceled payment_intent marks failed", async () => {
+    const badPis: { name: string; pi: Record<string, unknown> }[] = [
+      {
+        name: "wrong_customer",
+        pi: {
+          id: "pi_OtherCust999",
+          customer: "cus_OtherCust999",
+          status: "canceled",
+        },
+      },
+      {
+        name: "missing_customer",
+        pi: { id: "pi_MissingCust1", status: "canceled" },
+      },
+      {
+        name: "missing_id",
+        pi: { customer: "cus_R3Pi", status: "canceled" },
+      },
+    ];
+
+    for (const [idx, c] of badPis.entries()) {
+      const intentId = `intent_r3_badpi_${idx}`;
+      const customerId = `cus_R3Pi${idx}`;
+      const sessionId = `cs_test_R3Pi${idx}`;
+      await openIntent({ intentId, customerId, sessionId });
+
+      const piPayload =
+        c.name === "missing_id"
+          ? { customer: customerId, status: "canceled" }
+          : c.pi;
+
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json({
+          id: sessionId,
+          customer: customerId,
+          status: "complete",
+          payment_status: "unpaid",
+          payment_intent: piPayload,
+          metadata: { kind: "paid_signup", intent_id: intentId },
+        }),
+      );
+      expect(
+        await rpc().getPaidSignupStatus(intentId, { reconcile: true }),
+        c.name,
+      ).toMatchObject({
+        ok: true,
+        status: "payment_pending",
+        terminal: false,
+      });
+      expect((await paidSignupRow(intentId))?.status, c.name).toBe(
+        "payment_pending",
+      );
+      vi.restoreAllMocks();
+    }
+
+    // Positive control: matching id + customer + status='canceled' marks 'failed' (terminal: true)
+    const intentGoodPi = "intent_r3_goodpi_1";
+    const customerGoodPi = "cus_R3GoodPi1";
+    const sessionGoodPi = "cs_test_R3GoodPi1";
+    await openIntent({
+      intentId: intentGoodPi,
+      customerId: customerGoodPi,
+      sessionId: sessionGoodPi,
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        id: sessionGoodPi,
+        customer: customerGoodPi,
+        status: "complete",
+        payment_status: "unpaid",
+        payment_intent: {
+          id: "pi_R3GoodPi1",
+          customer: customerGoodPi,
+          status: "canceled",
+        },
+        metadata: { kind: "paid_signup", intent_id: intentGoodPi },
+      }),
+    );
+    expect(
+      await rpc().getPaidSignupStatus(intentGoodPi, { reconcile: true }),
+    ).toMatchObject({
+      ok: true,
+      status: "failed",
       terminal: true,
     });
   });

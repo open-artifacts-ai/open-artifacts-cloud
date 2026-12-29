@@ -825,12 +825,17 @@ export async function retrieveCheckoutSession(
 
 /**
  * Lists Checkout Sessions for a Stripe Customer (newest first) so paid-signup
- * retries can recover a session created before a lost reply.
+ * retries can recover a session created before a lost reply. Preserves
+ * Stripe's explicit `has_more` boolean (`null` when absent/non-boolean) so
+ * callers can positively verify list completeness before inferring absence.
  */
 export async function listCheckoutSessionsForCustomer(
   input: { customerId: string; limit?: number },
   cfg: StripeConfig,
-): Promise<Record<string, unknown>[]> {
+): Promise<{
+  data: Record<string, unknown>[];
+  has_more: boolean | null;
+}> {
   const customerId = check(CUSTOMER, "customerId", input.customerId);
   const limit = input.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100)
@@ -844,10 +849,13 @@ export async function listCheckoutSessionsForCustomer(
   );
   const data = out?.data;
   if (!Array.isArray(data)) throw new StripeApiError(status, "bad_answer");
-  return data.filter(
-    (item): item is Record<string, unknown> =>
-      typeof item === "object" && item !== null && !Array.isArray(item),
-  );
+  return {
+    data: data.filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null && !Array.isArray(item),
+    ),
+    has_more: typeof out?.has_more === "boolean" ? out.has_more : null,
+  };
 }
 
 /** Best-effort metadata update attaching `install_id` to a bound Stripe Customer. */
