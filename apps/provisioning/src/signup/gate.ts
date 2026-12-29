@@ -1,6 +1,7 @@
 import type { Env } from "../env.js";
 import { isTestUser } from "../facts.js";
 import type { Principal } from "../principal.js";
+import { isStagingTestSignupPrincipal } from "../routes/staging-test-signup.js";
 
 // The private-beta gate (SIGNUPS_ENABLED=invite, #2096). The API is the gate:
 // create refuses here, and the provisioner consumer and scheduler only see
@@ -44,17 +45,22 @@ export type Admission = "admitted" | "closed" | "not_invited";
 /**
  * Whether the self-serve caller may create, by SIGNUPS_ENABLED. `test-users`
  * and `invite` admit the staging OIDC test users (isTestUser is staging only,
- * so prod never widens). `invite` also admits the allow list. The session's
- * email is Google-verified: sign-in refuses an unverified token.
+ * so prod never widens) and real-admin-minted staging QA throwaway sessions
+ * (isStagingTestSignupPrincipal is staging only and requires the deterministic
+ * `rl-test:<24-hex>` subject). `invite` also admits the allow list. The
+ * session's email is Google-verified: sign-in refuses an unverified token.
  */
 export async function admission(env: Env, p: Principal): Promise<Admission> {
   switch (env.SIGNUPS_ENABLED) {
     case "true":
       return "admitted";
     case "test-users":
-      return isTestUser(p, env) ? "admitted" : "closed";
+      if (isTestUser(p, env) || (await isStagingTestSignupPrincipal(env, p)))
+        return "admitted";
+      return "closed";
     case "invite": {
-      if (isTestUser(p, env)) return "admitted";
+      if (isTestUser(p, env) || (await isStagingTestSignupPrincipal(env, p)))
+        return "admitted";
       const emailVerified =
         p.emailVerified ??
         (p.authProvider === undefined || p.authProvider === "google");
