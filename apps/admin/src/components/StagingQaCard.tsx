@@ -29,11 +29,14 @@ export function StagingQaCard() {
   const [email, setEmail] = useState(() => randomStagingTestEmail());
   const [minted, setMinted] = useState<StagingTestSignupResult | null>(null);
   const [ttlLabel, setTtlLabel] = useState("");
+  const [expired, setExpired] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const expiryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mintSeq = useRef(0);
 
   const clearCopyTimer = () => {
     if (copyTimer.current !== null) {
@@ -42,11 +45,31 @@ export function StagingQaCard() {
     }
   };
 
+  const clearExpiryTimer = () => {
+    if (expiryTimer.current !== null) {
+      clearTimeout(expiryTimer.current);
+      expiryTimer.current = null;
+    }
+  };
+
+  const markExpired = () => {
+    clearCopyTimer();
+    clearExpiryTimer();
+    setMinted(null);
+    setTtlLabel("");
+    setCopyState("idle");
+    setExpired(true);
+  };
+
   useEffect(
     () => () => {
       if (copyTimer.current !== null) {
         clearTimeout(copyTimer.current);
         copyTimer.current = null;
+      }
+      if (expiryTimer.current !== null) {
+        clearTimeout(expiryTimer.current);
+        expiryTimer.current = null;
       }
     },
     [],
@@ -56,11 +79,25 @@ export function StagingQaCard() {
     mintStagingTestSignup(targetEmail),
   );
 
-  const handleRegen = () => {
+  const handleEmailChange = (nextEmail: string) => {
+    mintSeq.current += 1;
     clearCopyTimer();
+    clearExpiryTimer();
+    setEmail(nextEmail);
+    setMinted(null);
+    setTtlLabel("");
+    setExpired(false);
+    setCopyState("idle");
+  };
+
+  const handleRegen = () => {
+    mintSeq.current += 1;
+    clearCopyTimer();
+    clearExpiryTimer();
     setEmail(randomStagingTestEmail());
     setMinted(null);
     setTtlLabel("");
+    setExpired(false);
     setErrorText(null);
     setCopyState("idle");
   };
@@ -69,21 +106,38 @@ export function StagingQaCard() {
     if (mint.isPending) return;
     const nextEmail = email.trim() || randomStagingTestEmail();
     if (nextEmail !== email) setEmail(nextEmail);
+    const seq = ++mintSeq.current;
     clearCopyTimer();
+    clearExpiryTimer();
     setCopyState("idle");
+    setExpired(false);
     setErrorText(null);
     mint.mutate(nextEmail, {
       onSuccess: (res) => {
+        if (seq !== mintSeq.current) return;
+        clearCopyTimer();
+        clearExpiryTimer();
         setMinted(res);
         setTtlLabel(formatStagingLinkTtl(res.expiresAt));
+        setExpired(false);
         setErrorText(null);
+        const remainingMs = Math.max(0, res.expiresAt - Date.now());
+        expiryTimer.current = setTimeout(() => {
+          expiryTimer.current = null;
+          markExpired();
+        }, remainingMs);
         if (isSafeHttpUrl(res.url)) {
           window.open(res.url, "_blank", "noopener,noreferrer");
         }
       },
       onError: (err) => {
+        if (seq !== mintSeq.current) return;
+        clearCopyTimer();
+        clearExpiryTimer();
         setMinted(null);
         setTtlLabel("");
+        setExpired(false);
+        setCopyState("idle");
         setErrorText(stagingTestSignupErrorText(err));
       },
     });
@@ -91,6 +145,11 @@ export function StagingQaCard() {
 
   const handleCopy = async () => {
     if (!minted) return;
+    if (Date.now() >= minted.expiresAt) {
+      markExpired();
+      return;
+    }
+    const seq = mintSeq.current;
     clearCopyTimer();
     let ok = false;
     try {
@@ -100,6 +159,11 @@ export function StagingQaCard() {
       }
     } catch {
       ok = false;
+    }
+    if (seq !== mintSeq.current) return;
+    if (Date.now() >= minted.expiresAt) {
+      markExpired();
+      return;
     }
     setCopyState(ok ? "copied" : "failed");
     copyTimer.current = setTimeout(() => {
@@ -140,7 +204,7 @@ export function StagingQaCard() {
             type="email"
             className="oa-inp oa-inp-mono"
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(e) => handleEmailChange(e.target.value)}
             spellCheck={false}
             autoComplete="off"
           />
@@ -204,6 +268,16 @@ export function StagingQaCard() {
               {ttlLabel}
             </p>
           </div>
+        )}
+
+        {expired && !minted && (
+          <p
+            className="qa-expired-note"
+            role="status"
+            data-testid="staging-qa-expired"
+          >
+            That link expired. Open a new one to try again.
+          </p>
         )}
 
         {errorText && (

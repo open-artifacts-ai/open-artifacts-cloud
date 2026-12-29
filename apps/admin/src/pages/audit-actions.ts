@@ -202,6 +202,12 @@ export const AUDIT_ACTIONS = [
   "rate_limited",
 ];
 
+/** Actions that only exist in staging and stay out of the Action filter elsewhere. */
+export const STAGING_ONLY_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
+  "staging_test_signup.mint",
+  "staging_test_signup.redeem",
+]);
+
 /** Design's sentence verb for a known action; the raw action name otherwise. */
 export const actionPhrase = (action: string) =>
   Object.hasOwn(VERB, action) ? VERB[action] : action;

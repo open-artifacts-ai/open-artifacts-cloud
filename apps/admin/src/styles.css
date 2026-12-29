@@ -2708,6 +2708,11 @@ code.oa-code,
   font-size: 12.5px;
   color: var(--oa-text-2);
 }
+.oa-page .oa-qa-card p.qa-expired-note {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  color: var(--oa-text-muted);
+}
 .qa-minted-note strong {
   font-weight: 600;
   color: var(--oa-text);

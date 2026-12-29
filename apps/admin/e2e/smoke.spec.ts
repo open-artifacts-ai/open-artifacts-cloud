@@ -494,9 +494,10 @@ for (const { w, theme } of [
   });
 }
 
-test("Beta: Staging QA card mints link, copies, handles error, and regenerates email", async ({
+test("Beta: Staging QA card mints link, clears on email edit, expires after 60s, handles error, and regenerates email", async ({
   page,
 }) => {
+  await page.clock.install();
   await page.goto("/beta");
   const card = page.getByTestId("staging-qa-card");
   await expect(card).toBeVisible();
@@ -526,11 +527,12 @@ test("Beta: Staging QA card mints link, copies, handles error, and regenerates e
   await card.getByRole("button", { name: "Open signup as test user" }).click();
 
   const minted = page.getByTestId("staging-qa-minted");
+  const copyBtn = card.getByRole("button", { name: "Copy link" });
   await expect(minted).toBeVisible();
   await expect(minted).toContainText(
     "Link ready for qa-k8f2m@test.open-artifacts-staging.app.",
   );
-  await expect(card.getByRole("button", { name: "Copy link" })).toBeVisible();
+  await expect(copyBtn).toBeVisible();
 
   const openCalls = await page.evaluate(
     () =>
@@ -544,8 +546,27 @@ test("Beta: Staging QA card mints link, copies, handles error, and regenerates e
   expect(openCalls[0]?.[1]).toBe("_blank");
   expect(openCalls[0]?.[2]).toBe("noopener,noreferrer");
 
-  // Invalid email shows error banner cleanly.
+  // Editing the email immediately clears the minted state and hides Copy link.
+  await emailInput.fill("qa-fresh@test.open-artifacts-staging.app");
+  await expect(minted).toHaveCount(0);
+  await expect(copyBtn).toHaveCount(0);
+
+  // Mint again and fast-forward 65s: dead link and Copy link disappear, expired note appears.
+  await card.getByRole("button", { name: "Open signup as test user" }).click();
+  await expect(minted).toBeVisible();
+  await expect(copyBtn).toBeVisible();
+  await page.clock.fastForward(65_000);
+  await expect(minted).toHaveCount(0);
+  await expect(copyBtn).toHaveCount(0);
+  const expired = page.getByTestId("staging-qa-expired");
+  await expect(expired).toBeVisible();
+  await expect(expired).toHaveText(
+    "That link expired. Open a new one to try again.",
+  );
+
+  // Invalid email shows error banner cleanly and clears expired note.
   await emailInput.fill("not-staging@gmail.com");
+  await expect(expired).toHaveCount(0);
   await card.getByRole("button", { name: "Open signup as test user" }).click();
   const err = page.getByTestId("staging-qa-error");
   await expect(err).toBeVisible();
@@ -555,6 +576,7 @@ test("Beta: Staging QA card mints link, copies, handles error, and regenerates e
   await card.getByRole("button", { name: "New email" }).click();
   await expect(err).toHaveCount(0);
   await expect(minted).toHaveCount(0);
+  await expect(expired).toHaveCount(0);
   await expect(emailInput).toHaveValue(
     /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
   );

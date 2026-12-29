@@ -51,7 +51,7 @@ export function createBetaMock(
     now?: () => number;
   } = {},
 ) {
-  const now = o.now ?? Date.now;
+  const now = o.now ?? (() => Date.now());
   let wait = (o.waitlist ?? BETA_WAITLIST(now())).map((w) => ({ ...w }));
   let allowed = (o.allowed ?? BETA_ALLOWED(now())).map((a) => ({ ...a }));
   const mode = o.mode ?? "invite";

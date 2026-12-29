@@ -1,5 +1,11 @@
 import { fixtureMe } from "@oa/provisioning-contract/fixtures";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import {
   cleanNote,
@@ -939,4 +945,140 @@ it("Staging QA card shows inline error banner on 400, 403, 404, 429, 502 and net
   expect(stagingTestSignupErrorText(new TypeError("Failed to fetch"))).toBe(
     "The staging sign-in service couldn't be reached. Try again in a moment.",
   );
+});
+
+it("Staging QA card clears minted link and Copy link immediately when email is edited", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  try {
+    renderApp("/beta");
+    const card = await screen.findByTestId("staging-qa-card");
+    const emailInput = within(card).getByLabelText(
+      "Test user email",
+    ) as HTMLInputElement;
+    fireEvent.change(emailInput, {
+      target: { value: "qa-edit1@test.open-artifacts-staging.app" },
+    });
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Open signup as test user" }),
+    );
+    await screen.findByTestId("staging-qa-minted");
+    expect(
+      within(card).getByRole("button", { name: "Copy link" }),
+    ).toBeInTheDocument();
+
+    // Editing the email immediately clears the stale minted link and Copy link button.
+    fireEvent.change(emailInput, {
+      target: { value: "qa-edit2@test.open-artifacts-staging.app" },
+    });
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+  } finally {
+    openSpy.mockRestore();
+  }
+});
+
+it("Staging QA card expires minted link after expiresAt and clears expired note on edit, New email, or re-mint", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    renderApp("/beta");
+    const card = await screen.findByTestId("staging-qa-card");
+    const emailInput = within(card).getByLabelText("Test user email");
+    const openBtn = within(card).getByRole("button", {
+      name: "Open signup as test user",
+    });
+
+    // 1) Mint, then advance past the 60s expiry: dead link and Copy link disappear, status note renders.
+    fireEvent.click(openBtn);
+    await screen.findByTestId("staging-qa-minted");
+    expect(
+      within(card).getByRole("button", { name: "Copy link" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    const expiredNote = screen.getByTestId("staging-qa-expired");
+    expect(expiredNote).toHaveAttribute("role", "status");
+    expect(expiredNote).toHaveTextContent(
+      "That link expired. Open a new one to try again.",
+    );
+
+    // Editing email clears the expired note.
+    fireEvent.change(emailInput, {
+      target: { value: "qa-after@test.open-artifacts-staging.app" },
+    });
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+
+    // 2) Re-mint and expire again, then verify New email clears the expired note.
+    fireEvent.click(openBtn);
+    await screen.findByTestId("staging-qa-minted");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByTestId("staging-qa-expired")).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole("button", { name: "New email" }));
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+
+    // 3) Re-mint and expire again, then verify re-minting clears the expired note.
+    fireEvent.click(openBtn);
+    await screen.findByTestId("staging-qa-minted");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByTestId("staging-qa-expired")).toBeInTheDocument();
+
+    fireEvent.click(openBtn);
+    await screen.findByTestId("staging-qa-minted");
+    expect(screen.queryByTestId("staging-qa-expired")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+    openSpy.mockRestore();
+  }
+});
+
+it("Staging QA card refuses Copy link and transitions to expired state if expiresAt passed before timer fired", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  let now = 1_790_000_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    renderApp("/beta");
+    const card = await screen.findByTestId("staging-qa-card");
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Open signup as test user" }),
+    );
+    await screen.findByTestId("staging-qa-minted");
+    const copyBtn = within(card).getByRole("button", { name: "Copy link" });
+
+    // Simulate a throttled background tab where wall-clock time passed expiresAt before setTimeout ran.
+    now += 60_000;
+    fireEvent.click(copyBtn);
+
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+    expect(
+      within(card).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    const expiredNote = screen.getByTestId("staging-qa-expired");
+    expect(expiredNote).toHaveAttribute("role", "status");
+    expect(expiredNote).toHaveTextContent(
+      "That link expired. Open a new one to try again.",
+    );
+  } finally {
+    nowSpy.mockRestore();
+    openSpy.mockRestore();
+  }
 });
