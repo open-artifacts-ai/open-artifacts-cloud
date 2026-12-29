@@ -1408,6 +1408,11 @@ it("Declined and Approved-not-emailed tables include Their note column with head
   );
   const declined = await screen.findByTestId("beta-declined");
   expect(
+    within(declined).getByText(
+      "Declined applicants stay hidden from the main Waitlist unless toggled on.",
+    ),
+  ).toBeInTheDocument();
+  expect(
     within(declined)
       .getAllByRole("columnheader")
       .map((h) => h.textContent),

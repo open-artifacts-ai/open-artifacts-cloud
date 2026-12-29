@@ -505,9 +505,14 @@ for (const { w, theme } of [
     ).toBeVisible();
     await expect(graceRow.getByText("Not from waitlist")).toBeVisible();
 
-    // Declined table shows Their note.
+    // Declined table shows subhead and Their note.
     await page.getByRole("button", { name: /Show declined/ }).click();
     const declined = page.getByTestId("beta-declined");
+    await expect(
+      declined.getByText(
+        "Declined applicants stay hidden from the main Waitlist unless toggled on.",
+      ),
+    ).toBeVisible();
     await expect(
       declined.getByText("Testing solo note taking for personal bookmarks."),
     ).toBeVisible();
@@ -624,4 +629,72 @@ test("Beta: Staging QA card mints link, clears on email edit, expires after 60s,
   await expect(emailInput).toHaveValue(
     /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
   );
+});
+
+test("Business requests keeps shared .oa-beta styles untouched by Beta (#1168 CSS isolation)", async ({
+  page,
+}) => {
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/business-requests");
+    await expect(
+      page.getByRole("heading", { name: "Business requests" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("business-row").first()).toBeVisible();
+
+    // /business-requests must never carry .oa-beta-page.
+    await expect(page.locator(".oa-beta-page")).toHaveCount(0);
+    await expect(page.getByTestId("business")).not.toHaveClass(
+      /\boa-beta-page\b/,
+    );
+
+    // .oa-beta-nt keeps its exact unmodified table typography (14px / 1.55 = 21.7px).
+    const ntStyles = await page
+      .locator("[data-testid='business'] .oa-beta-nt")
+      .first()
+      .evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fontSize: cs.fontSize, lineHeight: cs.lineHeight };
+      });
+    expect(ntStyles.fontSize).toBe("14px");
+    expect(
+      Math.abs(Number.parseFloat(ntStyles.lineHeight) - 21.7),
+    ).toBeLessThan(0.2);
+
+    if (viewport.width === 390) {
+      // At 390px, /business-requests td.dt keeps 0px top margin (untouched by Beta's 2px)
+      // and .oa-tablewrap keeps overflow-x: auto (untouched by Beta's hidden).
+      const mobileStyles = await page.evaluate(() => {
+        const root = document.querySelector("[data-testid='business']");
+        const dt = root?.querySelector("td.dt");
+        const nt = root?.querySelector("td.nt");
+        const wrap = root?.querySelector(".oa-tablewrap");
+        // Also verify shared .oa-beta-table td.nt-td (outside .oa-beta-page) keeps margin-top: 4px.
+        const tbody = root?.querySelector(".oa-beta-table tbody");
+        let sharedNtTdMarginTop = "";
+        if (tbody) {
+          const probeTr = document.createElement("tr");
+          const probeTd = document.createElement("td");
+          probeTd.className = "nt-td";
+          probeTr.appendChild(probeTd);
+          tbody.appendChild(probeTr);
+          sharedNtTdMarginTop = getComputedStyle(probeTd).marginTop;
+          probeTr.remove();
+        }
+        return {
+          dtMarginTop: dt ? getComputedStyle(dt).marginTop : "",
+          ntMarginTop: nt ? getComputedStyle(nt).marginTop : "",
+          wrapOverflowX: wrap ? getComputedStyle(wrap).overflowX : "",
+          sharedNtTdMarginTop,
+        };
+      });
+      expect(mobileStyles.dtMarginTop).toBe("0px");
+      expect(mobileStyles.ntMarginTop).toBe("0px");
+      expect(mobileStyles.wrapOverflowX).toBe("auto");
+      expect(mobileStyles.sharedNtTdMarginTop).toBe("4px");
+    }
+  }
 });

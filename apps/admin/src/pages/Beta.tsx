@@ -331,7 +331,7 @@ export function Beta() {
   );
 
   return (
-    <div className="oa-beta" data-testid="beta">
+    <div className="oa-beta oa-beta-page" data-testid="beta">
       <div className="oa-head">
         <div>
           <h1>Beta</h1>
@@ -493,6 +493,10 @@ export function Beta() {
       </div>
       {showDeclined && (declined.data?.items.length ?? 0) > 0 && (
         <div className="oa-tablewrap oa-beta-card" data-testid="beta-declined">
+          <p className="oa-beta-subhead">
+            Declined applicants stay hidden from the main Waitlist unless
+            toggled on.
+          </p>
           <table className="oa-beta-table" aria-label="Declined">
             <thead>
               <tr>
