@@ -36,6 +36,8 @@ const PUBLIC: Record<string, string> = {
 };
 const DOMAIN_RE = /^@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
 const EMAIL_RE = /^[!#-+\-.-:=?A-~]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const STAGING_TEST_EMAIL_RE =
+  /^[a-z0-9][a-z0-9._-]{0,40}@test\.open-artifacts-staging\.app$/;
 
 export function createBetaMock(
   o: {
@@ -270,6 +272,34 @@ export function createBetaMock(
           w.emailedAt = null;
         }
       return HttpResponse.json({ removed: entry });
+    }),
+    http.post("*/api/v1/staging/test-signup-session", async ({ request }) => {
+      const { email: raw } = (await request.json()) as { email?: unknown };
+      const email = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      const local = email.includes("@")
+        ? email.slice(0, email.indexOf("@"))
+        : "";
+      if (
+        !STAGING_TEST_EMAIL_RE.test(email) ||
+        local.includes("..") ||
+        local.endsWith(".")
+      ) {
+        return err(
+          "invalid_input",
+          400,
+          "email must be a valid @test.open-artifacts-staging.app address",
+          { fields: ["email"] },
+        );
+      }
+      const token = "stg_9f4b2c8e1a7d3f6b0c5e2a4d8f1b0a1c2d3e4f5a6b7";
+      return HttpResponse.json(
+        {
+          url: `https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=${token}`,
+          email,
+          expiresAt: now() + 60_000,
+        },
+        { status: 201 },
+      );
     }),
   ];
   return {

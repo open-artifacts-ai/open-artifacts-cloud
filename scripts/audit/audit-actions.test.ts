@@ -140,6 +140,8 @@ it("every option is written", () => {
 it("every action the API writes is an option", () => {
   const api = apiWritten();
   expect(api).toContain("job.failed");
+  expect(api).toContain("staging_test_signup.mint");
+  expect(api).toContain("staging_test_signup.redeem");
   expect([...api].filter((a) => !AUDIT_ACTIONS.includes(a))).toEqual([]);
 });
 

@@ -1,10 +1,18 @@
+import { fixtureMe } from "@oa/provisioning-contract/fixtures";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expect, it } from "vitest";
-import { cleanNote, resendErrorText, splitEntries } from "../src/api/beta";
+import { expect, it, vi } from "vitest";
+import {
+  cleanNote,
+  formatStagingLinkTtl,
+  randomStagingTestEmail,
+  resendErrorText,
+  splitEntries,
+  stagingTestSignupErrorText,
+} from "../src/api/beta";
 import { ApiError } from "../src/api/client";
 import { createBetaMock } from "../src/mocks/beta";
 import { fmtJoined } from "../src/pages/Beta";
-import { http, json, renderApp, use, writes } from "./harness";
+import { apiErr, http, json, renderApp, use, writes } from "./harness";
 
 // #2096: the Beta tab. The API is the stateful createBetaMock (the real
 // refusal strings); the design is jL29NAp7gLQFqT9U.
@@ -734,4 +742,201 @@ it("the API's refusal for a non-admin shows the load error, not a crash", async 
   expect(
     await screen.findByText("Couldn't load the beta list"),
   ).toBeInTheDocument();
+});
+
+it("Staging QA card renders on staging, mints with CSRF, opens tab with noopener/noreferrer, copies link, and regenerates email", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  renderApp("/beta");
+  const card = await screen.findByTestId("staging-qa-card");
+  expect(within(card).getByText("STAGING ONLY")).toBeInTheDocument();
+  expect(
+    within(card).getByRole("heading", {
+      name: "Staging QA: Sign in as test user",
+    }),
+  ).toBeInTheDocument();
+
+  const emailInput = within(card).getByLabelText(
+    "Test user email",
+  ) as HTMLInputElement;
+  expect(emailInput.value).toMatch(
+    /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
+  );
+  expect(within(card).queryByRole("button", { name: "Copy link" })).toBeNull();
+  expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+  expect(screen.queryByTestId("staging-qa-error")).toBeNull();
+
+  // Set deterministic test email and click Open signup as test user
+  fireEvent.change(emailInput, {
+    target: { value: "qa-k8f2m@test.open-artifacts-staging.app" },
+  });
+  fireEvent.click(
+    within(card).getByRole("button", { name: "Open signup as test user" }),
+  );
+
+  const minted = await screen.findByTestId("staging-qa-minted");
+  expect(minted).toHaveTextContent(
+    "Link ready for qa-k8f2m@test.open-artifacts-staging.app.",
+  );
+  expect(minted).toHaveTextContent(
+    "If a new tab did not open, copy this link and paste it into an incognito window.",
+  );
+  expect(minted).toHaveTextContent(
+    "https://signup.open-artifacts-staging.app/auth/staging-test-handoff?t=",
+  );
+  expect(minted).toHaveTextContent("Single-use link · expires in 1 minute");
+
+  const mintedUrl = minted.querySelector("#qa-url")?.textContent ?? "";
+  expect(openSpy).toHaveBeenCalledWith(
+    mintedUrl,
+    "_blank",
+    "noopener,noreferrer",
+  );
+
+  const req = writes().find(
+    (w) => w.path === "/api/v1/staging/test-signup-session",
+  );
+  expect(req).toBeDefined();
+  expect(req?.method).toBe("POST");
+  expect(req?.body).toEqual({
+    email: "qa-k8f2m@test.open-artifacts-staging.app",
+  });
+  expect(req?.csrf).toBeTruthy();
+
+  // Copy link copies the exact URL and switches label to Copied
+  fireEvent.click(within(card).getByRole("button", { name: "Copy link" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(mintedUrl));
+  expect(
+    await within(card).findByRole("button", { name: "Copied" }),
+  ).toBeInTheDocument();
+
+  // New email generates a fresh address and resets back to ready state
+  fireEvent.click(within(card).getByRole("button", { name: "New email" }));
+  expect(emailInput.value).toMatch(
+    /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
+  );
+  expect(screen.queryByTestId("staging-qa-minted")).toBeNull();
+  expect(within(card).queryByRole("button", { name: "Copy link" })).toBeNull();
+
+  openSpy.mockRestore();
+});
+
+it("Staging QA card does NOT render at all in production", async () => {
+  use(
+    http.get("*/api/v1/me", () =>
+      json(
+        fixtureMe({
+          env: "prod",
+          principal: "admin",
+          role: "admin",
+          email: "admin@open-artifacts.app",
+          tokenId: null,
+          tokenKind: null,
+          tokenExpiresAt: null,
+        }),
+      ),
+    ),
+  );
+  renderApp("/beta");
+  await screen.findByText("maya@acme.com");
+  expect(screen.queryByTestId("staging-qa-card")).toBeNull();
+  expect(screen.queryByText("STAGING ONLY")).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "Open signup as test user" }),
+  ).toBeNull();
+});
+
+it("Staging QA card shows inline error banner on 400, 403, 404, 429, 502 and network failures", async () => {
+  renderApp("/beta");
+  const card = await screen.findByTestId("staging-qa-card");
+  const emailInput = within(card).getByLabelText("Test user email");
+  const openBtn = within(card).getByRole("button", {
+    name: "Open signup as test user",
+  });
+
+  // 400 invalid_input (non-staging domain)
+  fireEvent.change(emailInput, { target: { value: "user@gmail.com" } });
+  fireEvent.click(openBtn);
+  const err400 = await screen.findByTestId("staging-qa-error");
+  expect(err400).toHaveAttribute("role", "alert");
+  expect(err400).toHaveTextContent(
+    "Couldn't create a test signup link. Enter a valid @test.open-artifacts-staging.app email address.",
+  );
+
+  // 502 server error matches DoR copy verbatim
+  use(
+    http.post("*/api/v1/staging/test-signup-session", () =>
+      apiErr("internal", 502),
+    ),
+  );
+  fireEvent.change(emailInput, {
+    target: { value: "qa-k8f2m@test.open-artifacts-staging.app" },
+  });
+  fireEvent.click(openBtn);
+  await waitFor(() =>
+    expect(screen.getByTestId("staging-qa-error")).toHaveTextContent(
+      "Couldn't create a test signup link. The staging sign-in service returned HTTP 502. Try again in a moment.",
+    ),
+  );
+
+  // 429 rate limited
+  use(
+    http.post("*/api/v1/staging/test-signup-session", () =>
+      apiErr("rate_limited", 429),
+    ),
+  );
+  fireEvent.click(openBtn);
+  await waitFor(() =>
+    expect(screen.getByTestId("staging-qa-error")).toHaveTextContent(
+      "Couldn't create a test signup link. Too many requests. Try again in a moment.",
+    ),
+  );
+
+  // 403 forbidden
+  use(
+    http.post("*/api/v1/staging/test-signup-session", () =>
+      apiErr("forbidden", 403),
+    ),
+  );
+  fireEvent.click(openBtn);
+  await waitFor(() =>
+    expect(screen.getByTestId("staging-qa-error")).toHaveTextContent(
+      "Couldn't create a test signup link. You don't have permission to create test signup links.",
+    ),
+  );
+
+  // 404 not_found
+  use(
+    http.post("*/api/v1/staging/test-signup-session", () =>
+      apiErr("not_found", 404),
+    ),
+  );
+  fireEvent.click(openBtn);
+  await waitFor(() =>
+    expect(screen.getByTestId("staging-qa-error")).toHaveTextContent(
+      "Couldn't create a test signup link. This staging helper isn't available here.",
+    ),
+  );
+
+  // Helper unit checks
+  expect(randomStagingTestEmail()).toMatch(
+    /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
+  );
+  expect(formatStagingLinkTtl(1_060_000, 1_000_000)).toBe(
+    "Single-use link · expires in 1 minute",
+  );
+  expect(formatStagingLinkTtl(1_300_000, 1_000_000)).toBe(
+    "Single-use link · expires in 5 minutes",
+  );
+  expect(formatStagingLinkTtl(1_045_000, 1_000_000)).toBe(
+    "Single-use link · expires in 45 seconds",
+  );
+  expect(stagingTestSignupErrorText(new TypeError("Failed to fetch"))).toBe(
+    "The staging sign-in service couldn't be reached. Try again in a moment.",
+  );
 });
