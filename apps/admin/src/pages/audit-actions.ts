@@ -45,6 +45,8 @@ const VERB: Record<string, string> = {
   "diagnostics.domain_check": "ran a domain health check",
   "impersonation.start": "started a View as user session",
   "impersonation.refused": "had View as user refused",
+  "staging_test_signup.mint": "minted a staging test signup link",
+  "staging_test_signup.redeem": "redeemed a staging test signup link",
   // The provisioner's step rows (#1136); job.done and job.failed sum them up.
   "create.start": "started creating the install",
   "create.resume": "resumed creating the install",
@@ -194,9 +196,17 @@ export const AUDIT_ACTIONS = [
   "diagnostics.domain_check",
   "impersonation.start",
   "impersonation.refused",
+  "staging_test_signup.mint",
+  "staging_test_signup.redeem",
   ...Object.keys(REFUSAL_REASON).map((b) => `${b}.refused`),
   "rate_limited",
 ];
+
+/** Actions that only exist in staging and stay out of the Action filter elsewhere. */
+export const STAGING_ONLY_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
+  "staging_test_signup.mint",
+  "staging_test_signup.redeem",
+]);
 
 /** Design's sentence verb for a known action; the raw action name otherwise. */
 export const actionPhrase = (action: string) =>

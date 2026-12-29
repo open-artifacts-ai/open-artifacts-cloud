@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fixtureAudit } from "@oa/provisioning-contract/fixtures";
+import { fixtureAudit, fixtureMe } from "@oa/provisioning-contract/fixtures";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { auditEntries, FIXTURE_IDS, tokens } from "../src/mocks/fixtures";
@@ -570,4 +570,114 @@ it("labels are past tense, and every lock op reads the same", () => {
   expect(actionPhrase("oauth_store.mode_live")).toBe(
     "switched where agent sign-ins are stored",
   );
+  expect(actionPhrase("staging_test_signup.mint")).toBe(
+    "minted a staging test signup link",
+  );
+  expect(actionPhrase("staging_test_signup.redeem")).toBe(
+    "redeemed a staging test signup link",
+  );
+});
+
+it("staging test signup actions render as readable sentences and appear in the Action filter on staging", async () => {
+  use(
+    http.get("*/api/v1/audit", () =>
+      json({
+        items: [
+          fixtureAudit({
+            id: "adm:101",
+            action: "staging_test_signup.mint",
+            outcome: "ok",
+            installId: null,
+            jobId: null,
+            detail: { emailHmac: "abc123", expiresAt: 1_790_000_060_000 },
+          }),
+          fixtureAudit({
+            id: "adm:102",
+            actor: { kind: "system", label: "staging-test-signup" },
+            action: "staging_test_signup.redeem",
+            outcome: "ok",
+            installId: null,
+            jobId: null,
+            detail: { emailHmac: "abc123" },
+          }),
+        ],
+        nextCursor: null,
+      }),
+    ),
+  );
+  renderApp("/audit");
+  const cells = await actionCells();
+  expect(cells.map((c) => c[1])).toEqual([
+    "minted a staging test signup link",
+    "redeemed a staging test signup link",
+  ]);
+  expect(screen.getByRole("table")).not.toHaveTextContent(
+    "staging_test_signup.",
+  );
+
+  fireEvent.click(screen.getByRole("combobox", { name: "Action" }));
+  const options = (await screen.findAllByRole("option")).map(
+    (o) => o.textContent,
+  );
+  expect(options).toContain("minted a staging test signup link");
+  expect(options).toContain("redeemed a staging test signup link");
+});
+
+it("hides staging test signup options from the Action filter in production while still formatting log rows", async () => {
+  use(
+    http.get("*/api/v1/me", () =>
+      json(
+        fixtureMe({
+          env: "prod",
+          principal: "admin",
+          role: "admin",
+          email: "admin@open-artifacts.app",
+          tokenId: null,
+          tokenKind: null,
+          tokenExpiresAt: null,
+        }),
+      ),
+    ),
+    http.get("*/api/v1/audit", () =>
+      json({
+        items: [
+          fixtureAudit({
+            id: "adm:201",
+            action: "staging_test_signup.mint",
+            outcome: "ok",
+            installId: null,
+            jobId: null,
+            detail: { emailHmac: "abc123", expiresAt: 1_790_000_060_000 },
+          }),
+          fixtureAudit({
+            id: "adm:202",
+            actor: { kind: "system", label: "staging-test-signup" },
+            action: "staging_test_signup.redeem",
+            outcome: "ok",
+            installId: null,
+            jobId: null,
+            detail: { emailHmac: "abc123" },
+          }),
+        ],
+        nextCursor: null,
+      }),
+    ),
+  );
+  renderApp("/audit");
+  const cells = await actionCells();
+  expect(cells.map((c) => c[1])).toEqual([
+    "minted a staging test signup link",
+    "redeemed a staging test signup link",
+  ]);
+  expect(screen.getByRole("table")).not.toHaveTextContent(
+    "staging_test_signup.",
+  );
+
+  fireEvent.click(screen.getByRole("combobox", { name: "Action" }));
+  const options = (await screen.findAllByRole("option")).map(
+    (o) => o.textContent,
+  );
+  expect(options).not.toContain("minted a staging test signup link");
+  expect(options).not.toContain("redeemed a staging test signup link");
+  expect(options).toContain("started a job");
 });

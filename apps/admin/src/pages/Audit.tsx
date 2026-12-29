@@ -29,6 +29,7 @@ import {
   HOSTS_CHANGED,
   REFUSAL_REASON,
   REFUSED,
+  STAGING_ONLY_AUDIT_ACTIONS,
 } from "./audit-actions";
 
 // Re-exported: admin's own tests read these from this page; the root
@@ -159,8 +160,13 @@ export function Audit({
   const me = useMe();
   // Every row is this principal's, so an actor filter could only hide them.
   const ownReach = me.data?.principal === "test-admin";
+  const isStaging = me.data?.env === "staging";
   const actor = ownReach ? undefined : actorParam;
-  const actions = ownReach ? OWN_ACTIONS : AUDIT_ACTIONS;
+  const actions = ownReach
+    ? OWN_ACTIONS
+    : isStaging
+      ? AUDIT_ACTIONS
+      : AUDIT_ACTIONS.filter((a) => !STAGING_ONLY_AUDIT_ACTIONS.has(a));
   // A refused call writes an audit row, so don't ask without the capability.
   const tokens = useQuery({
     ...tokensQuery(),

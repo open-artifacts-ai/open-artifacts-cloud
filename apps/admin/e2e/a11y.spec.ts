@@ -81,6 +81,7 @@ for (const path of ROUTES)
 for (const theme of ["light", "dark"])
   for (const w of [1280, 390])
     test(`axe /beta DoR states ${theme} ${w}`, async ({ page }) => {
+      await page.clock.install();
       await open(page, "/beta", theme, w);
       await page.evaluate(() => {
         const orig = window.fetch.bind(window);
@@ -136,7 +137,24 @@ for (const theme of ["light", "dark"])
         "Couldn't send invite email (rate limited). Try again.",
       );
 
+      // Staging QA card minted state also passes axe in light & dark at 1280 & 390.
+      await page.evaluate(() => {
+        window.open = () => null;
+      });
+      const qaCard = page.getByTestId("staging-qa-card");
+      await qaCard
+        .getByRole("button", { name: "Open signup as test user" })
+        .click();
+      await expect(page.getByTestId("staging-qa-minted")).toBeVisible();
+
       await settled(page);
-      const v = await axeViolations(page);
-      expect(v, v.join("\n")).toEqual([]);
+      const vMinted = await axeViolations(page);
+      expect(vMinted, vMinted.join("\n")).toEqual([]);
+
+      // Staging QA card expired state also passes axe in light & dark at 1280 & 390.
+      await page.clock.fastForward(65_000);
+      await expect(page.getByTestId("staging-qa-expired")).toBeVisible();
+      await settled(page);
+      const vExpired = await axeViolations(page);
+      expect(vExpired, vExpired.join("\n")).toEqual([]);
     });

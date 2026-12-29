@@ -24,7 +24,9 @@ import {
 import { ApiError } from "../api/client";
 import { ActionDialog } from "../components/ActionDialog";
 import { fmtDay } from "../components/labels";
+import { StagingQaCard } from "../components/StagingQaCard";
 import { useAction } from "../hooks/useAction";
+import { useMe } from "../hooks/useEnv";
 import { LoadError } from "../layout/LoadError";
 
 export const SEARCH_DELAY_MS = 300;
@@ -103,6 +105,9 @@ type ResendState =
   | { k: "error"; text: string };
 
 export function Beta() {
+  const me = useMe();
+  const isStagingAdmin =
+    me.data?.env === "staging" && me.data?.principal === "admin";
   const stats = useQuery(betaStatsQuery());
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
@@ -323,6 +328,7 @@ export function Beta() {
           </p>
         </div>
       </div>
+      {isStagingAdmin && <StagingQaCard />}
       {s && s.mode !== "invite" && (
         <p
           className="oa-banner oa-banner-warn"

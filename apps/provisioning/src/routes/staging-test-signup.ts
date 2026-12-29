@@ -151,7 +151,7 @@ export async function mintStagingTestSignup(
       STAGING_TEST_SIGNUP_DOMAIN,
     ),
     await auditStatement(env, {
-      action: STAGING_TEST_SIGNUP_MINT_ACTION,
+      action: "staging_test_signup.mint",
       actor: p,
       outcome: "ok",
       ip,
@@ -257,7 +257,7 @@ export async function redeemStagingTestHandoff(
   );
   const emailHmac = await hmac16(env, email);
   await audit(env, {
-    action: STAGING_TEST_SIGNUP_REDEEM_ACTION,
+    action: "staging_test_signup.redeem",
     actor: "system:staging-test-signup",
     outcome: "ok",
     ip,

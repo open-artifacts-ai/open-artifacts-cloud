@@ -62,6 +62,14 @@ export type ResendResult = {
   emailError?: string;
 };
 
+export const STAGING_TEST_SIGNUP_DOMAIN = "test.open-artifacts-staging.app";
+
+export type StagingTestSignupResult = {
+  url: string;
+  email: string;
+  expiresAt: number;
+};
+
 export const BETA_KEY = ["beta"] as const;
 
 export const betaStatsQuery = () =>
@@ -100,6 +108,53 @@ export const removeAllowed = (entry: string) =>
   );
 export const resendBetaEmail = (email: string) =>
   api.post<ResendResult>("/beta/resend", { email });
+export const mintStagingTestSignup = (email: string) =>
+  api.post<StagingTestSignupResult>("/staging/test-signup-session", { email });
+
+const QA_SLUG_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/** Generates a fresh throwaway staging QA address (`qa-<5-alnum>@test.open-artifacts-staging.app`). */
+export function randomStagingTestEmail(): string {
+  const bytes = new Uint8Array(5);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1)
+      bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let slug = "";
+  for (let i = 0; i < bytes.length; i += 1)
+    slug += QA_SLUG_CHARS[(bytes[i] ?? 0) % QA_SLUG_CHARS.length];
+  return `qa-${slug}@${STAGING_TEST_SIGNUP_DOMAIN}`;
+}
+
+/** Human-readable expiry line derived from the handoff's `expiresAt` timestamp. */
+export function formatStagingLinkTtl(
+  expiresAt: number,
+  now: number = Date.now(),
+): string {
+  const secs = Math.max(1, Math.round((expiresAt - now) / 1000));
+  if (secs < 60)
+    return `Single-use link · expires in ${secs} ${secs === 1 ? "second" : "seconds"}`;
+  const mins = Math.round(secs / 60);
+  return `Single-use link · expires in ${mins} ${mins === 1 ? "minute" : "minutes"}`;
+}
+
+/** Detail sentence shown after "Couldn't create a test signup link." in the error banner. */
+export function stagingTestSignupErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === "invalid_input")
+      return `Enter a valid @${STAGING_TEST_SIGNUP_DOMAIN} email address.`;
+    if (err.status === 429 || err.code === "rate_limited")
+      return "Too many requests. Try again in a moment.";
+    if (err.status === 403 || err.code === "forbidden")
+      return "You don't have permission to create test signup links.";
+    if (err.status === 404 || err.code === "not_found")
+      return "This staging helper isn't available here.";
+    return `The staging sign-in service returned HTTP ${err.status}. Try again in a moment.`;
+  }
+  return "The staging sign-in service couldn't be reached. Try again in a moment.";
+}
 
 /** The Add box's text as entries: split on commas, spaces and new lines. */
 export const splitEntries = (text: string): string[] =>
