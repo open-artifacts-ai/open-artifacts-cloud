@@ -2,7 +2,11 @@ import { signupSlugError } from "@oa/provisioning-contract";
 import { checkCsrf, checkOrigin } from "../auth/csrf.js";
 import { signupPrincipal } from "../auth/signup-session.js";
 import { readJsonBody } from "../body.js";
-import type { BillingCreatePaidSignupCheckoutResult, Env } from "../env.js";
+import type {
+  BillingCreatePaidSignupCheckoutResult,
+  BillingPaidSignupStatusResult,
+  Env,
+} from "../env.js";
 import { ApiError, errorResponse } from "../errors.js";
 import {
   isFixtureSlugRefused,
@@ -436,53 +440,59 @@ export async function paidIntentStatusRoute(
     intent.status === "pending_checkout" ||
     intent.status === "checkout_open"
   ) {
-    if (env.BILLING && typeof env.BILLING.getPaidSignupStatus === "function") {
-      try {
-        const st = await env.BILLING.getPaidSignupStatus(intent.intentId, {
-          reconcile: true,
-        });
-        if (st?.ok === true) {
-          if (st.terminal === true && isTerminalUnpaidStatus(st.status)) {
-            await env.PLATFORM_DB.prepare(
-              `UPDATE paid_signup_intents
-               SET status = ?1, updated_at = ?2
-               WHERE intent_id = ?3
-                 AND status IN ('pending_checkout', 'checkout_open')`,
-            )
-              .bind(st.status, now, intent.intentId)
-              .run();
-            return respond({
-              intentId: intent.intentId,
-              status: st.status,
-              slug: intent.slug,
-              tier: intent.tier,
-              interval: intent.billingInterval,
-              seatCount: intent.seatCount,
-            });
-          }
-          if (st.status === "payment_pending" && st.terminal !== true) {
-            return respond({
-              intentId: intent.intentId,
-              status: "payment_pending",
-              slug: intent.slug,
-              tier: intent.tier,
-              interval: intent.billingInterval,
-              seatCount: intent.seatCount,
-            });
-          }
-          if (st.status === "paid" || st.status === "bound") {
-            const view = await fulfillPaidSignupIntent(
-              env,
-              intent,
-              st.cardFingerprintHash ?? null,
-              now,
-            );
-            return respond(view);
-          }
-        }
-      } catch {
-        // Billing temporarily unavailable: return current intent state without releasing hold.
-      }
+    if (!env.BILLING || typeof env.BILLING.getPaidSignupStatus !== "function") {
+      return errorResponse("unavailable", "billing_unavailable");
+    }
+    let st: BillingPaidSignupStatusResult;
+    try {
+      st = await env.BILLING.getPaidSignupStatus(intent.intentId, {
+        reconcile: true,
+      });
+    } catch {
+      // Billing temporarily unavailable: fail with 503 without releasing the
+      // hold so clients never mistake an unverified outage for an unpaid
+      // checkout.
+      return errorResponse("unavailable", "billing_unavailable");
+    }
+    if (st?.ok !== true) {
+      return errorResponse("unavailable", "billing_unavailable");
+    }
+    if (st.terminal === true && isTerminalUnpaidStatus(st.status)) {
+      await env.PLATFORM_DB.prepare(
+        `UPDATE paid_signup_intents
+         SET status = ?1, updated_at = ?2
+         WHERE intent_id = ?3
+           AND status IN ('pending_checkout', 'checkout_open')`,
+      )
+        .bind(st.status, now, intent.intentId)
+        .run();
+      return respond({
+        intentId: intent.intentId,
+        status: st.status,
+        slug: intent.slug,
+        tier: intent.tier,
+        interval: intent.billingInterval,
+        seatCount: intent.seatCount,
+      });
+    }
+    if (st.status === "payment_pending" && st.terminal !== true) {
+      return respond({
+        intentId: intent.intentId,
+        status: "payment_pending",
+        slug: intent.slug,
+        tier: intent.tier,
+        interval: intent.billingInterval,
+        seatCount: intent.seatCount,
+      });
+    }
+    if (st.status === "paid" || st.status === "bound") {
+      const view = await fulfillPaidSignupIntent(
+        env,
+        intent,
+        st.cardFingerprintHash ?? null,
+        now,
+      );
+      return respond(view);
     }
     return respond({
       intentId: intent.intentId,
