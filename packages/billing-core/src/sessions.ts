@@ -133,6 +133,16 @@ const CHECKOUT_URL = /^https:\/\/checkout\.stripe\.com\//;
 const PORTAL_URL = /^https:\/\/billing\.stripe\.com\//;
 const SAFE_SCOPE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const SAFE_USER = /^[A-Za-z0-9_.:-]{1,128}$/;
+const PAID_SIGNUP_INTENT = /^[a-zA-Z0-9_-]{8,80}$/;
+const PAID_SIGNUP_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const EXPAND_FIELD = /^[a-z0-9_.]{1,64}$/;
+
+function expandQuery(expand?: readonly string[]): string {
+  if (!expand || expand.length === 0) return "";
+  return `?${expand
+    .map((f) => `expand[]=${check(EXPAND_FIELD, "expand", f)}`)
+    .join("&")}`;
+}
 
 function https(field: string, v: string): string {
   let u: URL;
@@ -644,7 +654,7 @@ export async function expireCheckoutSession(
  * only).
  */
 export async function retrieveSubscription(
-  input: { subscriptionId: string },
+  input: { subscriptionId: string; expand?: readonly string[] },
   cfg: StripeConfig,
 ): Promise<{
   id: string;
@@ -653,11 +663,12 @@ export async function retrieveSubscription(
   subscription?: Record<string, unknown>;
 }> {
   const id = check(SUBSCRIPTION, "subscriptionId", input.subscriptionId);
+  const qs = expandQuery(input.expand);
   try {
     const { status, out } = await send(
       cfg,
       "GET",
-      `/v1/subscriptions/${id}`,
+      `/v1/subscriptions/${id}${qs}`,
       null,
       null,
     );
@@ -669,6 +680,228 @@ export async function retrieveSubscription(
       return { id, status: "missing" };
     throw e;
   }
+}
+
+export interface PaidSignupCustomerInput {
+  intentId: string;
+  slug: string;
+  email: string;
+  idempotencyKey: string;
+}
+
+/**
+ * Dedicated Stripe Customer for a paid multi-workspace signup checkout
+ * (open-artifacts-cloud#1175). Each owned workspace gets its own customer and
+ * subscription so billing changes never affect another workspace.
+ */
+export async function createPaidSignupCustomer(
+  input: PaidSignupCustomerInput,
+  cfg: StripeConfig,
+): Promise<{ id: string }> {
+  const intentId = check(PAID_SIGNUP_INTENT, "intentId", input.intentId);
+  const slug = check(PAID_SIGNUP_SLUG, "slug", input.slug);
+  const email = input.email.trim();
+  if (!email || email.length > 254) throw new StripeConfigError("email");
+  const { status, out } = await post(
+    cfg,
+    "/v1/customers",
+    {
+      email,
+      "metadata[kind]": "paid_signup",
+      "metadata[intent_id]": intentId,
+      "metadata[slug]": slug,
+    },
+    input.idempotencyKey,
+  );
+  const id = out?.id;
+  if (typeof id !== "string" || !CUSTOMER.test(id))
+    throw new StripeApiError(status, "bad_answer");
+  return { id };
+}
+
+export interface PaidSignupCheckoutSessionInput {
+  customerId: string;
+  priceId: string;
+  intentId: string;
+  slug: string;
+  tier: "solo" | "team";
+  interval: "month" | "year";
+  seatCount: number;
+  /** Epoch seconds when the Checkout session expires (Stripe minimum: 30m). */
+  expiresAtSec: number;
+  successUrl: string;
+  cancelUrl: string;
+  idempotencyKey: string;
+}
+
+/**
+ * Paid multi-workspace subscription Checkout session (no free trial;
+ * open-artifacts-cloud#1175).
+ */
+export async function createPaidSignupCheckoutSession(
+  input: PaidSignupCheckoutSessionInput,
+  cfg: StripeConfig,
+): Promise<StripeSession> {
+  const customerId = check(CUSTOMER, "customerId", input.customerId);
+  const priceId = check(PRICE, "priceId", input.priceId);
+  const intentId = check(PAID_SIGNUP_INTENT, "intentId", input.intentId);
+  const slug = check(PAID_SIGNUP_SLUG, "slug", input.slug);
+  if (input.tier !== "solo" && input.tier !== "team")
+    throw new StripeConfigError("tier");
+  if (input.interval !== "month" && input.interval !== "year")
+    throw new StripeConfigError("interval");
+  if (
+    !Number.isInteger(input.seatCount) ||
+    (input.tier === "solo"
+      ? input.seatCount !== 1
+      : input.seatCount < 1 || input.seatCount > 500)
+  )
+    throw new StripeConfigError("seatCount");
+  if (!Number.isSafeInteger(input.expiresAtSec) || input.expiresAtSec <= 0)
+    throw new StripeConfigError("expiresAtSec");
+  const s = await session(
+    post(
+      cfg,
+      "/v1/checkout/sessions",
+      {
+        mode: "subscription",
+        customer: customerId,
+        "line_items[0][price]": priceId,
+        "line_items[0][quantity]": String(input.seatCount),
+        expires_at: String(input.expiresAtSec),
+        success_url: https("successUrl", input.successUrl),
+        cancel_url: https("cancelUrl", input.cancelUrl),
+        "metadata[kind]": "paid_signup",
+        "metadata[intent_id]": intentId,
+        "metadata[slug]": slug,
+        "metadata[tier]": input.tier,
+        "metadata[interval]": input.interval,
+        "metadata[seat_count]": String(input.seatCount),
+        "subscription_data[metadata][kind]": "paid_signup",
+        "subscription_data[metadata][intent_id]": intentId,
+        "subscription_data[metadata][slug]": slug,
+        "subscription_data[metadata][tier]": input.tier,
+        "subscription_data[metadata][interval]": input.interval,
+      },
+      input.idempotencyKey,
+    ),
+    CHECKOUT_URL,
+  );
+  if (!CHECKOUT_SESSION.test(s.id)) throw new StripeApiError(200, "bad_answer");
+  return s;
+}
+
+/**
+ * Retrieves a Stripe Checkout Session (with optional `expand[]` paths) for
+ * paid-signup idempotency and webhook-lag reconciliation.
+ */
+export async function retrieveCheckoutSession(
+  input: { sessionId: string; expand?: readonly string[] },
+  cfg: StripeConfig,
+): Promise<{
+  id: string;
+  status: string;
+  session?: Record<string, unknown>;
+}> {
+  const id = check(CHECKOUT_SESSION, "sessionId", input.sessionId);
+  const qs = expandQuery(input.expand);
+  try {
+    const { status, out } = await send(
+      cfg,
+      "GET",
+      `/v1/checkout/sessions/${id}${qs}`,
+      null,
+      null,
+    );
+    if (typeof out?.status !== "string")
+      throw new StripeApiError(status, "bad_answer");
+    return { id, status: out.status, session: out };
+  } catch (e) {
+    if (e instanceof StripeApiError && e.status === 404)
+      return { id, status: "missing" };
+    throw e;
+  }
+}
+
+/**
+ * Lists Checkout Sessions for a Stripe Customer (newest first) so paid-signup
+ * retries can recover a session created before a lost reply. Preserves
+ * Stripe's explicit `has_more` boolean (`null` when absent/non-boolean),
+ * `rawCount` (`raw.data.length` BEFORE skipping malformed entries or entries
+ * missing a valid non-empty string `id`), and `empty` (`true` iff
+ * `rawCount === 0 && has_more === false`) so callers can positively verify
+ * list absence before inferring that no session exists.
+ */
+export async function listCheckoutSessionsForCustomer(
+  input: { customerId: string; limit?: number },
+  cfg: StripeConfig,
+): Promise<{
+  data: Record<string, unknown>[];
+  has_more: boolean | null;
+  rawCount: number;
+  empty: boolean;
+}> {
+  const customerId = check(CUSTOMER, "customerId", input.customerId);
+  const limit = input.limit ?? 10;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+    throw new StripeConfigError("limit");
+  const { status, out } = await send(
+    cfg,
+    "GET",
+    `/v1/checkout/sessions?customer=${customerId}&limit=${limit}`,
+    null,
+    null,
+  );
+  const raw = out?.data;
+  if (!Array.isArray(raw)) throw new StripeApiError(status, "bad_answer");
+  const rawCount = raw.length;
+  const hasMore = typeof out?.has_more === "boolean" ? out.has_more : null;
+  const data = raw.filter(
+    (item): item is Record<string, unknown> =>
+      typeof item === "object" &&
+      item !== null &&
+      !Array.isArray(item) &&
+      typeof (item as { id?: unknown }).id === "string" &&
+      (item as { id: string }).id.trim().length > 0,
+  );
+  return {
+    data,
+    has_more: hasMore,
+    rawCount,
+    empty: rawCount === 0 && hasMore === false,
+  };
+}
+
+/** Best-effort metadata update attaching `install_id` to a bound Stripe Customer. */
+export async function setCustomerInstallMetadata(
+  input: { customerId: string; installId: string; idempotencyKey: string },
+  cfg: StripeConfig,
+): Promise<void> {
+  const id = check(CUSTOMER, "customerId", input.customerId);
+  const installId = check(INSTALL, "installId", input.installId);
+  const { status, out } = await post(
+    cfg,
+    `/v1/customers/${id}`,
+    { "metadata[install_id]": installId },
+    input.idempotencyKey,
+  );
+  if (out?.id !== id) throw new StripeApiError(status, "bad_answer");
+}
+
+/** Best-effort metadata update attaching `install_id` to a bound Stripe Subscription. */
+export async function setSubscriptionInstallMetadata(
+  input: { subscriptionId: string; installId: string; idempotencyKey: string },
+  cfg: StripeConfig,
+): Promise<void> {
+  const id = check(SUBSCRIPTION, "subscriptionId", input.subscriptionId);
+  const installId = check(INSTALL, "installId", input.installId);
+  const { status, out } = await post(
+    cfg,
+    `/v1/subscriptions/${id}`,
+    { "metadata[install_id]": installId },
+    input.idempotencyKey,
+  );
+  if (out?.id !== id) throw new StripeApiError(status, "bad_answer");
 }
 
 /** What setSubscriptionQuantity did. */

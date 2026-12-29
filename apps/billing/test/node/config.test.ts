@@ -123,7 +123,7 @@ describe("wrangler.jsonc", () => {
 });
 
 describe("migrations", () => {
-  it("0001_init through 0014_subscription_pricing are the migrations; 0001 creates the three tables", () => {
+  it("0001_init through 0015_paid_signups are the migrations; 0001 creates the three tables", () => {
     const dir = join(app, "migrations");
     expect(readdirSync(dir).sort()).toEqual([
       "0001_init.sql",
@@ -140,6 +140,7 @@ describe("migrations", () => {
       "0012_ai_credits.sql",
       "0013_ai_credits_offer_v2.sql",
       "0014_subscription_pricing.sql",
+      "0015_paid_signups.sql",
     ]);
     const sql = readFileSync(join(dir, "0001_init.sql"), "utf8");
     for (const t of ["tiers", "stripe_events", "usage"])
@@ -409,7 +410,31 @@ describe("bundle", () => {
     expect(sql).not.toMatch(/DROP|DELETE|UPDATE|CREATE TABLE/);
   });
 
-  it("wrangler deploy --dry-run is under 192 KB per env", () => {
+  it("0015 creates paid_signups and its indexes (cloud #1175)", () => {
+    const sql = readFileSync(
+      join(app, "migrations/0015_paid_signups.sql"),
+      "utf8",
+    );
+    expect(sql).toMatch(
+      /CREATE TABLE paid_signups \(\n {2}intent_id TEXT PRIMARY KEY,/,
+    );
+    expect(sql).toContain("billing_ref TEXT UNIQUE NOT NULL,");
+    expect(sql).toContain("stripe_customer_id TEXT UNIQUE,");
+    expect(sql).toContain("stripe_checkout_session_id TEXT UNIQUE,");
+    expect(sql).toContain("checkout_url TEXT,");
+    expect(sql).toContain("'pending_checkout'");
+    expect(sql).toContain("'payment_pending'");
+    expect(sql).toContain("'failed'");
+    expect(sql).toContain(
+      "CREATE INDEX idx_paid_signups_status ON paid_signups(status, updated_at);",
+    );
+    expect(sql).toContain(
+      "CREATE INDEX idx_paid_signups_customer ON paid_signups(stripe_customer_id);",
+    );
+    expect(sql).not.toMatch(/ALTER|DROP|DELETE|UPDATE/);
+  });
+
+  it("wrangler deploy --dry-run is under 256 KB per env", () => {
     for (const env of ENVS) {
       const out = mkdtempSync(join(tmpdir(), "oa-billing-"));
       wrangler(["--env", env, "--outdir", out]);
@@ -425,8 +450,9 @@ describe("bundle", () => {
       // 144 KB with the contact handover and its Stripe settle (#721);
       // 160 KB with hosted AI top-ups (#974) and Offer v2 pack/legacy Solo support (#1014);
       // 192 KB with subscription pricing snapshots, offer catalog, and bound Checkout quotes (#1089);
+      // 256 KB with paid multi-workspace signup checkout, reconciliation & install binding (#1175);
       // 96 KB until the cron retry and overage payment state (#2210, #2246).
-      expect(bytes).toBeLessThan(192 * 1024);
+      expect(bytes).toBeLessThan(256 * 1024);
     }
   });
 });
