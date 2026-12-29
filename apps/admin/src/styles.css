@@ -2554,6 +2554,68 @@ code.oa-code,
   }
 }
 
+/* ---------- Beta waitlist notes (cloud #1168, DoR bHXr6aYUpfAuBMno v1; scoped to .oa-beta-page so /business-requests stays untouched) ---------- */
+.oa-beta-page .oa-beta-table td.em {
+  min-width: 180px;
+}
+.oa-beta-page .oa-beta-table td.nt-td {
+  min-width: 220px;
+}
+.oa-beta-page .oa-beta-addedby {
+  white-space: normal;
+  min-width: 140px;
+}
+.oa-beta-page .oa-beta-nt {
+  font-size: 13.5px;
+  line-height: 1.48;
+  font-weight: 400;
+}
+.oa-beta-page .oa-beta-none {
+  font-style: normal;
+}
+.oa-beta-page .oa-beta-table td.oa-beta-empty {
+  margin: 0;
+  padding: 26px 16px;
+  text-align: center;
+  color: var(--oa-text-muted);
+}
+.oa-beta-page .oa-beta-unsent-head {
+  border-bottom: 1px solid var(--oa-divider);
+}
+.oa-page .oa-beta-page p.oa-beta-subhead {
+  padding: 8px 12px;
+  margin: 0;
+  color: var(--oa-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--oa-divider);
+  background: var(--oa-surface-2);
+}
+@media (max-width: 700px) {
+  .oa-beta-page .oa-beta-table td,
+  .oa-beta-page .oa-beta-table td.em {
+    min-width: 0;
+  }
+  .oa-beta-page .oa-beta-table td.oa-beta-empty {
+    padding: 26px 16px;
+  }
+  .oa-beta-page .oa-beta-table td.dt {
+    margin-top: 2px;
+  }
+  .oa-beta-page .oa-beta-table td.nt-td {
+    min-width: 0;
+    margin-top: 6px;
+  }
+  .oa-beta-page .oa-beta-table td.oa-beta-addedby {
+    font-size: 12px;
+    margin-top: 2px;
+    color: var(--oa-text-2);
+  }
+  .oa-beta-page .oa-tablewrap {
+    overflow-x: hidden;
+  }
+}
+
 /* ---------- Install observability (cloud #1132, DoR J9yzBFEWY1qt38YW v1) ---------- */
 .oa-kpis {
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)) !important;

@@ -79,7 +79,9 @@ function Note({ note }: { note: string | null }) {
   return (
     <>
       {/* Text only: React escapes it, and cleanNote dropped the invisible controls. */}
-      <div className={`oa-beta-nt ${long && !more ? "clamp" : ""}`}>{text}</div>
+      <div className={long && !more ? "oa-beta-nt clamp" : "oa-beta-nt"}>
+        {text}
+      </div>
       {long && (
         <button
           type="button"
@@ -111,6 +113,7 @@ export function Beta() {
   const stats = useQuery(betaStatsQuery());
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
+  const [allowedSearch, setAllowedSearch] = useState("");
   const [showDeclined, setShowDeclined] = useState(false);
   const waiting = useQuery(waitlistQuery({ status: "waiting", q }));
   const declined = useQuery({
@@ -275,6 +278,15 @@ export function Beta() {
     );
   const s = stats.data;
   const rows = waiting.data?.items ?? [];
+  const allowedItems = allowed.data?.items ?? [];
+  const allowedQ = allowedSearch.trim().toLowerCase();
+  const filteredAllowed = allowedQ
+    ? allowedItems.filter((a) => {
+        const hay =
+          `${a.entry} ${cleanNote(a.note)} ${a.addedBy}`.toLowerCase();
+        return hay.includes(allowedQ);
+      })
+    : allowedItems;
   const now = Date.now();
   const allSelected = rows.length > 0 && rows.every((r) => sel.has(r.sub));
   const toggle = (sub: string, on: boolean) =>
@@ -319,7 +331,7 @@ export function Beta() {
   );
 
   return (
-    <div className="oa-beta" data-testid="beta">
+    <div className="oa-beta oa-beta-page" data-testid="beta">
       <div className="oa-head">
         <div>
           <h1>Beta</h1>
@@ -481,7 +493,19 @@ export function Beta() {
       </div>
       {showDeclined && (declined.data?.items.length ?? 0) > 0 && (
         <div className="oa-tablewrap oa-beta-card" data-testid="beta-declined">
+          <p className="oa-beta-subhead">
+            Declined applicants stay hidden from the main Waitlist unless
+            toggled on.
+          </p>
           <table className="oa-beta-table" aria-label="Declined">
+            <thead>
+              <tr>
+                <th>Email</th>
+                <th>Joined</th>
+                <th>Their note</th>
+                <th />
+              </tr>
+            </thead>
             <tbody>
               {declined.data?.items.map((r) => (
                 <tr key={r.sub}>
@@ -491,6 +515,9 @@ export function Beta() {
                   </td>
                   <td className="dt" title={fullDate(r.joinedAt)}>
                     {fmtJoined(r.joinedAt, now)}
+                  </td>
+                  <td className="nt-td">
+                    <Note note={r.note} />
                   </td>
                   <td className="act">
                     <button
@@ -516,6 +543,14 @@ export function Beta() {
               Approved, but the email didn't send.
             </p>
             <table className="oa-beta-table" aria-label="Approved, not emailed">
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Joined</th>
+                  <th>Their note</th>
+                  <th />
+                </tr>
+              </thead>
               <tbody>
                 {unsent.data?.items.map((r) => (
                   <tr key={r.sub}>
@@ -525,6 +560,9 @@ export function Beta() {
                     </td>
                     <td className="dt" title={fullDate(r.joinedAt)}>
                       {fmtJoined(r.joinedAt, now)}
+                    </td>
+                    <td className="nt-td">
+                      <Note note={r.note} />
                     </td>
                     <td className="act">
                       <button
@@ -545,6 +583,15 @@ export function Beta() {
 
       <div className="oa-beta-sec">
         <h2>Allowed</h2>
+        <span className="oa-spacer" />
+        <input
+          type="search"
+          className="oa-beta-search"
+          placeholder="Search email, domain, or note"
+          aria-label="Search allowed entries and notes"
+          value={allowedSearch}
+          onChange={(e) => setAllowedSearch(e.target.value)}
+        />
       </div>
       <div className="oa-tablewrap oa-beta-card">
         <div className="oa-beta-add-box">
@@ -613,7 +660,7 @@ export function Beta() {
             </p>
           )}
         </div>
-        {(allowed.data?.items.length ?? 0) === 0 && !allowed.isLoading ? (
+        {allowedItems.length === 0 && !allowed.isLoading ? (
           <p className="oa-beta-empty">
             Nobody is allowed yet. Add an email or a domain.
           </p>
@@ -622,100 +669,118 @@ export function Beta() {
             <thead>
               <tr>
                 <th>Email or domain</th>
+                <th>Their note</th>
                 <th>Added by</th>
                 <th>Added</th>
                 <th />
               </tr>
             </thead>
             <tbody>
-              {allowed.data?.items.map((a) => {
-                const rs = resendState[a.entry];
-                const isSending = rs?.k === "sending";
-                const isSent = rs?.k === "sent";
-                const isError = rs?.k === "error";
-                return (
-                  <tr key={a.entry}>
-                    <td className="em">
-                      <div className="oa-beta-entry-main">
-                        <span>{a.entry}</span>
-                        {a.kind === "domain" && (
-                          <span
-                            className="oa-beta-tag"
-                            title="Google Workspace accounts on this domain"
-                          >
-                            whole domain
-                          </span>
-                        )}
-                        {a.kind === "email" && (
-                          <span
-                            className={
-                              isSent
-                                ? "oa-beta-tag oa-beta-tag-sent"
-                                : "oa-beta-live-empty"
-                            }
-                            role="status"
-                          >
-                            {isSent ? "Sent" : null}
-                          </span>
-                        )}
-                      </div>
-                      {a.kind === "email" && (
-                        <div
-                          className={
-                            isError ? "oa-beta-row-err" : "oa-beta-live-empty"
-                          }
-                          role="alert"
-                        >
-                          {isError ? rs.text : null}
+              {filteredAllowed.length === 0 && !allowed.isLoading ? (
+                <tr>
+                  <td colSpan={5} className="oa-beta-empty">
+                    No allowed entries match that search.
+                  </td>
+                </tr>
+              ) : (
+                filteredAllowed.map((a) => {
+                  const rs = resendState[a.entry];
+                  const isSending = rs?.k === "sending";
+                  const isSent = rs?.k === "sent";
+                  const isError = rs?.k === "error";
+                  return (
+                    <tr key={a.entry}>
+                      <td className="em">
+                        <div className="oa-beta-entry-main">
+                          <span>{a.entry}</span>
+                          {a.kind === "domain" && (
+                            <span
+                              className="oa-beta-tag"
+                              title="Google Workspace accounts on this domain"
+                            >
+                              whole domain
+                            </span>
+                          )}
+                          {a.kind === "email" && (
+                            <span
+                              className={
+                                isSent
+                                  ? "oa-beta-tag oa-beta-tag-sent"
+                                  : "oa-beta-live-empty"
+                              }
+                              role="status"
+                            >
+                              {isSent ? "Sent" : null}
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </td>
-                    <td>
-                      {a.addedBy}
-                      {a.fromWaitlist && (
-                        <span className="dt"> · from the waitlist</span>
-                      )}
-                    </td>
-                    <td className="dt" title={fullDate(a.addedAt)}>
-                      {fmtDay(a.addedAt)}
-                    </td>
-                    <td className="act">
-                      <div className="oa-beta-act-wrap">
                         {a.kind === "email" && (
+                          <div
+                            className={
+                              isError ? "oa-beta-row-err" : "oa-beta-live-empty"
+                            }
+                            role="alert"
+                          >
+                            {isError ? rs.text : null}
+                          </div>
+                        )}
+                      </td>
+                      <td className="nt-td">
+                        {a.fromWaitlist ? (
+                          <Note note={a.note} />
+                        ) : (
+                          <span className="oa-beta-nt oa-beta-none">
+                            Not from waitlist
+                          </span>
+                        )}
+                      </td>
+                      <td className="oa-beta-addedby">
+                        {a.addedBy}
+                        {a.fromWaitlist && (
+                          <span className="dt"> · from the waitlist</span>
+                        )}
+                      </td>
+                      <td className="dt" title={fullDate(a.addedAt)}>
+                        {fmtDay(a.addedAt)}
+                      </td>
+                      <td className="act">
+                        <div className="oa-beta-act-wrap">
+                          {a.kind === "email" && (
+                            <button
+                              type="button"
+                              className="oa-btn oa-btn-sm"
+                              disabled={resend.isPending || isSent}
+                              aria-busy={isSending ? true : undefined}
+                              onClick={() => submitResend(a.entry)}
+                            >
+                              {isSending ? (
+                                <>
+                                  <span
+                                    className="oa-beta-spin"
+                                    aria-hidden="true"
+                                  />
+                                  Sending…
+                                </>
+                              ) : isSent ? (
+                                "Sent"
+                              ) : (
+                                "Resend email"
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="oa-btn oa-btn-sm"
-                            disabled={resend.isPending || isSent}
-                            aria-busy={isSending ? true : undefined}
-                            onClick={() => submitResend(a.entry)}
+                            onClick={() => setConfirm({ k: "remove", a })}
                           >
-                            {isSending ? (
-                              <>
-                                <span
-                                  className="oa-beta-spin"
-                                  aria-hidden="true"
-                                />
-                                Sending…
-                              </>
-                            ) : isSent ? (
-                              "Sent"
-                            ) : (
-                              "Resend email"
-                            )}
+                            Remove
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="oa-btn oa-btn-sm"
-                          onClick={() => setConfirm({ k: "remove", a })}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         )}

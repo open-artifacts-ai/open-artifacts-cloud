@@ -433,7 +433,20 @@ export async function decline(
 export async function listAllowed(env: Env): Promise<Json> {
   const rows = await env.PLATFORM_DB.prepare(
     `SELECT a.entry, a.added_by, a.added_at,
-  EXISTS (SELECT 1 FROM signup_waitlist w WHERE w.email = a.entry AND w.status = 'approved') AS from_waitlist
+  EXISTS (
+    SELECT 1 FROM signup_waitlist w
+    WHERE lower(w.email) = a.entry AND w.status = 'approved'
+  ) AS from_waitlist,
+  (
+    SELECT w.note FROM signup_waitlist w
+    WHERE lower(w.email) = a.entry AND w.status = 'approved'
+    ORDER BY
+      CASE WHEN w.note IS NOT NULL AND trim(w.note) <> '' THEN 0 ELSE 1 END ASC,
+      coalesce(w.decided_at, 0) DESC,
+      w.joined_at DESC,
+      w.sub DESC
+    LIMIT 1
+  ) AS note
 FROM signup_allowlist a ORDER BY a.added_at DESC, a.entry ASC LIMIT ?1`,
   )
     .bind(LIST_LIMIT)
@@ -442,15 +455,24 @@ FROM signup_allowlist a ORDER BY a.added_at DESC, a.entry ASC LIMIT ?1`,
       added_by: string;
       added_at: number;
       from_waitlist: number;
+      note: string | null;
     }>();
   return ok({
-    items: rows.results.map((r) => ({
-      entry: r.entry,
-      kind: r.entry.startsWith("@") ? "domain" : "email",
-      addedBy: r.added_by,
-      addedAt: r.added_at,
-      fromWaitlist: r.from_waitlist === 1,
-    })),
+    items: rows.results.map((r) => {
+      const fromWaitlist = r.from_waitlist === 1;
+      const note =
+        fromWaitlist && typeof r.note === "string" && r.note.trim() !== ""
+          ? r.note
+          : null;
+      return {
+        entry: r.entry,
+        kind: r.entry.startsWith("@") ? "domain" : "email",
+        addedBy: r.added_by,
+        addedAt: r.added_at,
+        fromWaitlist,
+        note,
+      };
+    }),
   });
 }
 

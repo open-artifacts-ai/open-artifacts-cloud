@@ -486,6 +486,55 @@ for (const { w, theme } of [
       adaRow.getByRole("button", { name: "Resend email" }),
     ).toBeEnabled();
 
+    // (5) cloud#1168: Waitlist notes in Allowed, Declined, and Unsent + Allowed search filter.
+    await expect(
+      adaRow.getByText(
+        "Design partner team evaluating shared plan reviews for six engineers.",
+      ),
+    ).toBeVisible();
+    const priyaRow = allowed.getByRole("row", { name: /priya@foundry\.co/ });
+    await expect(priyaRow.locator(".oa-beta-nt")).toHaveClass(/\bclamp\b/);
+    await priyaRow.getByRole("button", { name: "more" }).click();
+    await expect(priyaRow.locator(".oa-beta-nt")).not.toHaveClass(/\bclamp\b/);
+    await priyaRow.getByRole("button", { name: "less" }).click();
+    await expect(priyaRow.locator(".oa-beta-nt")).toHaveClass(/\bclamp\b/);
+    await expect(
+      allowed
+        .getByRole("row", { name: /devon@brightloop\.co/ })
+        .getByText("No note"),
+    ).toBeVisible();
+    await expect(graceRow.getByText("Not from waitlist")).toBeVisible();
+
+    // Declined table shows subhead and Their note.
+    await page.getByRole("button", { name: /Show declined/ }).click();
+    const declined = page.getByTestId("beta-declined");
+    await expect(
+      declined.getByText(
+        "Declined applicants stay hidden from the main Waitlist unless toggled on.",
+      ),
+    ).toBeVisible();
+    await expect(
+      declined.getByText("Testing solo note taking for personal bookmarks."),
+    ).toBeVisible();
+
+    // Allowed search filter matches note text and handles zero matches cleanly.
+    const allowedSearch = page.getByLabel("Search allowed entries and notes");
+    await allowedSearch.fill("synthesis sessions");
+    await expect(
+      allowed.getByRole("row", { name: /priya@foundry\.co/ }),
+    ).toBeVisible();
+    await expect(
+      allowed.getByRole("row", { name: /ada@lovelace\.dev/ }),
+    ).toHaveCount(0);
+    await allowedSearch.fill("no-match-anywhere");
+    await expect(
+      allowed.getByText("No allowed entries match that search."),
+    ).toBeVisible();
+    await allowedSearch.fill("");
+    await expect(
+      allowed.getByRole("row", { name: /ada@lovelace\.dev/ }),
+    ).toBeVisible();
+
     // No horizontal overflow at desktop or 390px mobile.
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
@@ -580,4 +629,72 @@ test("Beta: Staging QA card mints link, clears on email edit, expires after 60s,
   await expect(emailInput).toHaveValue(
     /^qa-[a-z0-9]{5}@test\.open-artifacts-staging\.app$/,
   );
+});
+
+test("Business requests keeps shared .oa-beta styles untouched by Beta (#1168 CSS isolation)", async ({
+  page,
+}) => {
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/business-requests");
+    await expect(
+      page.getByRole("heading", { name: "Business requests" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("business-row").first()).toBeVisible();
+
+    // /business-requests must never carry .oa-beta-page.
+    await expect(page.locator(".oa-beta-page")).toHaveCount(0);
+    await expect(page.getByTestId("business")).not.toHaveClass(
+      /\boa-beta-page\b/,
+    );
+
+    // .oa-beta-nt keeps its exact unmodified table typography (14px / 1.55 = 21.7px).
+    const ntStyles = await page
+      .locator("[data-testid='business'] .oa-beta-nt")
+      .first()
+      .evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fontSize: cs.fontSize, lineHeight: cs.lineHeight };
+      });
+    expect(ntStyles.fontSize).toBe("14px");
+    expect(
+      Math.abs(Number.parseFloat(ntStyles.lineHeight) - 21.7),
+    ).toBeLessThan(0.2);
+
+    if (viewport.width === 390) {
+      // At 390px, /business-requests td.dt keeps 0px top margin (untouched by Beta's 2px)
+      // and .oa-tablewrap keeps overflow-x: auto (untouched by Beta's hidden).
+      const mobileStyles = await page.evaluate(() => {
+        const root = document.querySelector("[data-testid='business']");
+        const dt = root?.querySelector("td.dt");
+        const nt = root?.querySelector("td.nt");
+        const wrap = root?.querySelector(".oa-tablewrap");
+        // Also verify shared .oa-beta-table td.nt-td (outside .oa-beta-page) keeps margin-top: 4px.
+        const tbody = root?.querySelector(".oa-beta-table tbody");
+        let sharedNtTdMarginTop = "";
+        if (tbody) {
+          const probeTr = document.createElement("tr");
+          const probeTd = document.createElement("td");
+          probeTd.className = "nt-td";
+          probeTr.appendChild(probeTd);
+          tbody.appendChild(probeTr);
+          sharedNtTdMarginTop = getComputedStyle(probeTd).marginTop;
+          probeTr.remove();
+        }
+        return {
+          dtMarginTop: dt ? getComputedStyle(dt).marginTop : "",
+          ntMarginTop: nt ? getComputedStyle(nt).marginTop : "",
+          wrapOverflowX: wrap ? getComputedStyle(wrap).overflowX : "",
+          sharedNtTdMarginTop,
+        };
+      });
+      expect(mobileStyles.dtMarginTop).toBe("0px");
+      expect(mobileStyles.ntMarginTop).toBe("0px");
+      expect(mobileStyles.wrapOverflowX).toBe("auto");
+      expect(mobileStyles.sharedNtTdMarginTop).toBe("4px");
+    }
+  }
 });
