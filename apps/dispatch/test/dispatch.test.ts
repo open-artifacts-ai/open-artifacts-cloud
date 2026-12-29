@@ -1,7 +1,13 @@
 import { formatHostsRedirect, formatHostsValue } from "@oa/provision/names";
+import { WORKSPACE_MODE_HEADER } from "@oa/provision/shared";
 import { normalizeHost } from "@oa/shared";
 import { describe, expect, it, vi } from "vitest";
-import dispatch, { type Env, hostOf } from "../src/index.js";
+import dispatch, {
+  CLOSED_COPY,
+  type Env,
+  hostOf,
+  PAUSED_COPY,
+} from "../src/index.js";
 import { passSharingGate } from "../src/sharing-gate.js";
 
 // P1 Task 6: a hostname that isn't mapped must get the generic 404 and never
@@ -1062,6 +1068,68 @@ describe("shared and dedicated routing", () => {
     expect(await observe(mismatch)).toEqual(UNAVAILABLE);
     expect(ordinary).not.toHaveBeenCalled();
     expect(f.scripts).toEqual([]);
+  });
+
+  it.each([
+    ["paused", PAUSED_COPY],
+    ["closed", CLOSED_COPY],
+  ] as const)(
+    "returns %s 503 copy when HOSTS is stale serving and TENANT_CONFIG returns 404 with matching x-oa-workspace-mode",
+    async (mode, copy) => {
+      const f = fakes({ [host]: "shared:" + A });
+      const sharedApp = vi.fn();
+      const redlineApp = vi.fn();
+      f.env.SHARED_APP = { forTenant: sharedApp };
+      f.env.REDLINE_APP = { forTenant: redlineApp };
+      f.env.TENANT_CONFIG = {
+        fetch: vi.fn(
+          async () =>
+            new Response(null, {
+              status: 404,
+              headers: {
+                "cache-control": "private, no-store",
+                [WORKSPACE_MODE_HEADER]: mode,
+              },
+            }),
+        ),
+      };
+
+      const plain = await call(f.env, "https://" + host + "/api/v1/health");
+      expect(plain.status).toBe(503);
+      expect(plain.headers.get("content-type")).toBe(
+        "text/plain; charset=utf-8",
+      );
+      expect(plain.headers.get("cache-control")).toBe("no-store");
+      expect(plain.headers.get("retry-after")).toBeNull();
+      expect(await plain.text()).toBe(`${copy.title}. ${copy.body}\n`);
+
+      const html = await call(f.env, "https://" + host + "/", {
+        headers: { accept: "text/html,application/xhtml+xml" },
+      });
+      expect(html.status).toBe(503);
+      expect(html.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(html.headers.get("cache-control")).toBe("no-store");
+      expect(html.headers.get("retry-after")).toBeNull();
+      const htmlBody = await html.text();
+      expect(htmlBody).toContain(`<h1>${copy.title}</h1>`);
+      expect(htmlBody).toContain(`<p>${copy.body}</p>`);
+
+      expect(sharedApp).not.toHaveBeenCalled();
+      expect(redlineApp).not.toHaveBeenCalled();
+      expect(f.scripts).toEqual([]);
+    },
+  );
+
+  it("still returns generic 503 Service unavailable when TENANT_CONFIG returns plain 404 without x-oa-workspace-mode", async () => {
+    const f = fakes({ [host]: "shared:" + A });
+    const sharedApp = vi.fn();
+    f.env.SHARED_APP = { forTenant: sharedApp };
+    f.env.TENANT_CONFIG = {
+      fetch: vi.fn(async () => new Response(null, { status: 404 })),
+    };
+    const r = await call(f.env, "https://" + host + "/");
+    expect(await observe(r)).toEqual(UNAVAILABLE);
+    expect(sharedApp).not.toHaveBeenCalled();
   });
 });
 
