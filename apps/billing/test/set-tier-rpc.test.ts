@@ -265,10 +265,18 @@ describe("setTier", () => {
     });
   });
 
-  it("is a named export with exactly constructor, creditReferral, setTier and tiersOf (every public method is callable over RPC)", () => {
+  it("is a named export with the exact pinned RPC methods (every public method is callable over RPC)", () => {
     expect(
       Object.getOwnPropertyNames(BillingOperatorRpc.prototype).sort(),
-    ).toEqual(["constructor", "creditReferral", "setTier", "tiersOf"]);
+    ).toEqual([
+      "bindPaidSignupInstall",
+      "constructor",
+      "createPaidSignupCheckout",
+      "creditReferral",
+      "getPaidSignupStatus",
+      "setTier",
+      "tiersOf",
+    ]);
   });
 });
 

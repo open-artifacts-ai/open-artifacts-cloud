@@ -7,6 +7,7 @@ import {
   createPortalSession,
   createSoloTrialSubscription,
   expireCheckoutSession,
+  listCheckoutSessionsForCustomer,
   retrieveSubscription,
   SOLO_TRIAL_DAYS,
   StripeApiError,
@@ -1147,5 +1148,102 @@ describe("Checkout line-item verification (#1089)", () => {
     }).catch((x) => x);
     expect(err).toBeInstanceOf(StripeApiError);
     expect((err as StripeApiError).type).toBe("bad_answer");
+  });
+});
+
+describe("listCheckoutSessionsForCustomer", () => {
+  it("lists sessions with has_more, rawCount, and empty for a customer and rejects invalid customerId, limit, or non-array data", async () => {
+    const { seen, f } = fake({
+      data: [{ id: "cs_test_1", status: "open" }],
+      has_more: false,
+    });
+    const list = await listCheckoutSessionsForCustomer(
+      { customerId: "cus_List1", limit: 10 },
+      { secretKey: KEY, fetch: f },
+    );
+    expect(list).toEqual({
+      data: [{ id: "cs_test_1", status: "open" }],
+      has_more: false,
+      rawCount: 1,
+      empty: false,
+    });
+    expect(seen[0]?.url).toBe(
+      "https://api.stripe.com/v1/checkout/sessions?customer=cus_List1&limit=10",
+    );
+    expect(seen[0]?.init.method).toBe("GET");
+
+    const genuineEmpty = fake({ data: [], has_more: false });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: genuineEmpty.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 0, empty: true });
+
+    const more = fake({ data: [], has_more: true });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: more.f },
+      ),
+    ).toEqual({ data: [], has_more: true, rawCount: 0, empty: false });
+
+    const missingHasMore = fake({ data: [] });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: missingHasMore.f },
+      ),
+    ).toEqual({ data: [], has_more: null, rawCount: 0, empty: false });
+
+    const nullEntry = fake({ data: [null], has_more: false });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: nullEntry.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
+
+    const missingId = fake({
+      data: [{ customer: "cus_List1", status: "open" }],
+      has_more: false,
+    });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: missingId.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
+
+    const emptyId = fake({
+      data: [{ id: "   ", customer: "cus_List1", status: "open" }],
+      has_more: false,
+    });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: emptyId.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
+
+    for (const bad of [
+      { customerId: "not_a_cus" },
+      { customerId: "cus_List1", limit: 0 },
+      { customerId: "cus_List1", limit: 101 },
+    ]) {
+      const e = await listCheckoutSessionsForCustomer(bad, {
+        secretKey: KEY,
+        fetch: f,
+      }).catch((x) => x);
+      expect(e).toBeInstanceOf(StripeConfigError);
+    }
+
+    const badBody = fake({ data: "not_an_array" });
+    const apiErr = await listCheckoutSessionsForCustomer(
+      { customerId: "cus_List1" },
+      { secretKey: KEY, fetch: badBody.f },
+    ).catch((x) => x);
+    expect(apiErr).toBeInstanceOf(StripeApiError);
+    expect((apiErr as StripeApiError).type).toBe("bad_answer");
   });
 });

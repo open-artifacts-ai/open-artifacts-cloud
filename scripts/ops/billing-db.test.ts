@@ -77,6 +77,7 @@ describe("billing-db.ts", () => {
       "0012_ai_credits.sql",
       "0013_ai_credits_offer_v2.sql",
       "0014_subscription_pricing.sql",
+      "0015_paid_signups.sql",
     ]);
   });
 
@@ -99,13 +100,14 @@ describe("billing-db.ts", () => {
       "0012_ai_credits.sql applied",
       "0013_ai_credits_offer_v2.sql applied",
       "0014_subscription_pricing.sql applied",
-      "14 migrations tracked, tables present",
+      "0015_paid_signups.sql applied",
+      "15 migrations tracked, tables present",
     ]);
     expect(tracked(f)).toEqual(
       migrations.map((m) => ({ name: m.name, sha256: m.sha256 })),
     );
     // Tracker creation, then one request per file carrying its own record.
-    expect(f.execs).toHaveLength(15);
+    expect(f.execs).toHaveLength(16);
     for (const [i, m] of migrations.entries()) {
       const e = f.execs[i + 1] as string;
       expect(e).toContain(m.sql.trimEnd());
@@ -148,7 +150,7 @@ describe("billing-db.ts", () => {
     f.execs.length = 0;
     const r = await go(f);
     expect(r.ok, r.err).toBe(true);
-    expect(r.log).toEqual(["14 migrations tracked, tables present"]);
+    expect(r.log).toEqual(["15 migrations tracked, tables present"]);
     expect(f.execs).toEqual([
       expect.stringContaining("CREATE TABLE IF NOT EXISTS billing_migrations"),
     ]);
@@ -172,7 +174,8 @@ describe("billing-db.ts", () => {
       "0012_ai_credits.sql applied",
       "0013_ai_credits_offer_v2.sql applied",
       "0014_subscription_pricing.sql applied",
-      "14 migrations tracked, tables present",
+      "0015_paid_signups.sql applied",
+      "15 migrations tracked, tables present",
     ]);
   });
 
@@ -196,8 +199,8 @@ describe("billing-db.ts", () => {
         pins: Object.fromEntries(ten.map((n) => [n, lock.pins[n]])),
       }),
     );
-    expect(Object.keys(lock.pins)).toHaveLength(14);
-    // The guard on main's lock: nothing edited or dropped, 0011..0014 only ahead.
+    expect(Object.keys(lock.pins)).toHaveLength(15);
+    // The guard on main's lock: nothing edited or dropped, 0011..0015 only ahead.
     expect(pinDrift(LOCK, tagLock)).toEqual({
       problems: [],
       aheadOnMain: [
@@ -205,6 +208,7 @@ describe("billing-db.ts", () => {
         "0012_ai_credits.sql",
         "0013_ai_credits_offer_v2.sql",
         "0014_subscription_pricing.sql",
+        "0015_paid_signups.sql",
       ],
     });
     const tagFiles = loadMigrations(join(tagDir, "migrations"), tagLock);
@@ -293,7 +297,7 @@ describe("billing-db.ts", () => {
     const pend = await go(f, { verifyOnly: true });
     expect(pend.ok).toBe(false);
     expect(pend.err).toContain(
-      "0002_solo_tier.sql, 0003_solo_checked_out.sql, 0004_test_clock.sql, 0005_usage_applied.sql, 0006_overage.sql, 0007_retry.sql, 0008_cancels_at.sql, 0009_seats.sql, 0010_seat_jump.sql, 0011_contacts.sql, 0012_ai_credits.sql, 0013_ai_credits_offer_v2.sql, 0014_subscription_pricing.sql pending (verify only)",
+      "0002_solo_tier.sql, 0003_solo_checked_out.sql, 0004_test_clock.sql, 0005_usage_applied.sql, 0006_overage.sql, 0007_retry.sql, 0008_cancels_at.sql, 0009_seats.sql, 0010_seat_jump.sql, 0011_contacts.sql, 0012_ai_credits.sql, 0013_ai_credits_offer_v2.sql, 0014_subscription_pricing.sql, 0015_paid_signups.sql pending (verify only)",
     );
     expect(f.execs).toEqual([]);
     await go(f);
