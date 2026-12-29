@@ -313,12 +313,22 @@ const SUPPORT_ACCESS_REDEEM_RULE: Rule = {
 const AUTH_V10_SCREENS_RULE: Rule = {
   auth: "public",
 };
+// #1165 (open-artifacts#3087 / #6072, v0.692.0): Apple hosted auth-broker
+// callback relay route. Active only in hosted broker mode (SameSite=Lax, 404 on
+// POST); direct self-hosted mode keeps POST /auth/callback/apple (SameSite=None,
+// 404 on GET). Fails closed when Apple broker credentials are unset; broker
+// enforces domain-separated HMAC bstate (oa-signin-apple-v1) and Ed25519
+// path-bound redeem.
+const APPLE_BROKER_CALLBACK_RULE: Rule = {
+  auth: "public",
+};
 const REVIEWED_ROUTE_ADDITIONS: ReadonlyMap<string, Rule> = new Map<
   string,
   Rule
 >([
   ["GET /__oa/admin/telemetry", ADMIN_OBSERVABILITY_RULE],
   ["POST /__oa/admin/support-access/redeem", ADMIN_OBSERVABILITY_RULE],
+  ["GET /auth/callback/apple", APPLE_BROKER_CALLBACK_RULE],
   ["GET /auth/support-access/redeem", SUPPORT_ACCESS_REDEEM_RULE],
   ["GET /auth/invite", AUTH_V10_SCREENS_RULE],
   ["GET /auth/refused", AUTH_V10_SCREENS_RULE],
@@ -345,6 +355,7 @@ const REVIEWED_ROUTE_REQUIRED_DISABLED_FLAGS: ReadonlyMap<
 // any unreviewed method on these paths (even with an authenticated rule that would
 // otherwise pass compatibleRule) requires cloud review.
 const RESERVED_REVIEWED_ROUTE_PATHS: ReadonlySet<string> = new Set([
+  "/auth/callback/apple",
   "/auth/invite",
   "/auth/refused",
 ]);
