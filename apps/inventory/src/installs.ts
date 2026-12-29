@@ -150,7 +150,7 @@ export async function listInstalls(
         // Mid-purge transient lag: purge deletes app_host and content_host
         // independently in HOSTS KV. Only treat a single missing key as
         // transient mode_lag when the install is deleting/deleted with both
-        // DB hostnames present, lifecycle serving_mode closed or null, and
+        // DB hostnames present, lifecycle serving_mode closed or unmapped, and
         // the remaining KV route is a valid closed route for this install
         // and topology. Keep scanning all rows so any hard integrity error
         // still outranks mode_lag.
@@ -169,7 +169,7 @@ export async function listInstalls(
           if (
             r.app_host !== null &&
             r.content_host !== null &&
-            (r.serving_mode === "closed" || r.serving_mode === null) &&
+            (r.serving_mode === "closed" || r.serving_mode === "unmapped") &&
             present.mode === "closed"
           ) {
             hasModeLag = true;

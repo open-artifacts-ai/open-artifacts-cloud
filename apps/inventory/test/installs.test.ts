@@ -1020,9 +1020,9 @@ describe("GET /installs", () => {
       expect(await ok.json()).toEqual({ topologyVersion: 1, installs: [] });
     });
 
-    it("returns 503 mode_lag for mid-purge split KV key on deleting/deleted installs with closed/null serving_mode", async () => {
+    it("returns 503 mode_lag for mid-purge split KV key on deleting/deleted installs with closed/unmapped serving_mode", async () => {
       for (const state of ["deleting", "deleted"] as const) {
-        for (const serving_mode of ["closed", null] as const) {
+        for (const serving_mode of ["closed", "unmapped"] as const) {
           for (const dir of ["app_missing", "content_missing"] as const) {
             for (const topology of ["dedicated", "shared"] as const) {
               const label = `${state} serving_mode=${String(serving_mode)} ${dir} ${topology}`;
@@ -1064,7 +1064,7 @@ describe("GET /installs", () => {
       }
     });
 
-    it("preserves hard 500 missing_route for split KV keys on non-purge states, active serving_mode, or non-closed remaining route", async () => {
+    it("preserves hard 500 missing_route for split KV keys on non-purge states, active/null serving_mode, or non-closed remaining route", async () => {
       const cases: {
         name: string;
         db: ReturnType<typeof makeDb>["db"] | ReturnType<typeof sqliteD1>;
@@ -1130,9 +1130,9 @@ describe("GET /installs", () => {
         bothDirs("suspended closed", sqliteD1(sq), `closed:${id("a")}`);
       }
 
-      // deleting / deleted with serving_mode = "serving" or "paused"
+      // deleting / deleted with serving_mode = "serving", "paused", or null
       for (const state of ["deleting", "deleted"] as const) {
-        for (const serving_mode of ["serving", "paused"] as const) {
+        for (const serving_mode of ["serving", "paused", null] as const) {
           const sq = platformDb();
           install(sq, id("a"), {
             app_host: "a.test",
@@ -1146,7 +1146,7 @@ describe("GET /installs", () => {
             serving_mode,
           });
           bothDirs(
-            `${state} serving_mode=${serving_mode}`,
+            `${state} serving_mode=${String(serving_mode)}`,
             sqliteD1(sq),
             `closed:${id("a")}`,
           );
@@ -1429,7 +1429,10 @@ describe("GET /installs", () => {
               content_host: "a-c.test",
               state: "deleted",
             });
-            lifecycle(sq, id("a"), { discarded_at: 5, serving_mode: null });
+            lifecycle(sq, id("a"), {
+              discarded_at: 5,
+              serving_mode: "unmapped",
+            });
             install(sq, id("b"), {
               app_host: "b.test",
               content_host: "b-c.test",
