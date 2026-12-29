@@ -156,6 +156,12 @@ export function signupStatic(req: Request, path: string): Response | null {
   return null;
 }
 
+function isPinnedSignupEnabled(env: Env): boolean {
+  return (
+    stagingMultiWorkspaceEnabled(env) && env.SIGNUP_WORKSPACE_CHOOSER === "1"
+  );
+}
+
 /** `open` is false while SIGNUPS_ENABLED is "false"; "test-users" and "invite" show the form. */
 export function signupConfig(env: Env): Response {
   return json(
@@ -170,6 +176,7 @@ export function signupConfig(env: Env): Response {
       referralInvites: env.REFERRAL_INVITES === "1",
       providers: configuredSignupProviders(env),
       workspaceChooser: env.SIGNUP_WORKSPACE_CHOOSER === "1",
+      ...(isPinnedSignupEnabled(env) ? { pinnedSignup: true } : {}),
     },
     200,
     { "cache-control": "no-store" },
@@ -204,8 +211,7 @@ export async function signupStatus(
   requestedInstallId?: string | null,
 ): Promise<Response> {
   const h = { "cache-control": "no-store" };
-  const pinnedSignupEnabled =
-    stagingMultiWorkspaceEnabled(env) && env.SIGNUP_WORKSPACE_CHOOSER === "1";
+  const pinnedSignupEnabled = isPinnedSignupEnabled(env);
   let row: Row | null;
   if (!pinnedSignupEnabled) {
     row = await env.PLATFORM_DB.prepare(

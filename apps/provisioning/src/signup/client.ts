@@ -57,6 +57,7 @@ export const CLIENT_JS = String.raw`(function () {
   function nw(t) { return h("span", { class: "nw" }, [t]); }
   function host(slug) { return slug + "." + S.cfg.appDomain; }
   function chooserEnabled() { return !!(S.cfg && S.cfg.workspaceChooser); }
+  function pinnedSignupEnabled() { return !!(S.cfg && S.cfg.pinnedSignup === true); }
   function rid() {
     var a = new Uint8Array(18);
     crypto.getRandomValues(a);
@@ -522,7 +523,7 @@ export const CLIENT_JS = String.raw`(function () {
         // committed result for this slug, and derive its host locally.
         var done = r.body && r.body.job && r.body.job.status === "done" &&
           r.body.install && r.body.install.state === "active" && r.body.install.slug === slug;
-        var installId = chooserEnabled() && r.body && r.body.install && typeof r.body.install.id === "string" ? r.body.install.id : null;
+        var installId = pinnedSignupEnabled() && r.body && r.body.install && typeof r.body.install.id === "string" ? r.body.install.id : null;
         S.pinnedInstallId = installId;
         S.signup = installId
           ? { stage: done ? "ready" : "queued", slug: slug, host: host(slug), installId: installId }
@@ -683,7 +684,7 @@ export const CLIENT_JS = String.raw`(function () {
       var origin = "https://" + host(slug);
       var state = await desktopState(slug);
       if (desktopTimeLeft() <= 0) throw new Error();
-      var desktopInstallId = chooserEnabled() ? (S.pinnedInstallId || (S.signup && S.signup.installId) || null) : null;
+      var desktopInstallId = pinnedSignupEnabled() ? (S.pinnedInstallId || (S.signup && S.signup.installId) || null) : null;
       var r = await api("POST", "/auth/open", desktopInstallId ? { installId: desktopInstallId } : null);
       if (desktopTimeLeft() <= 0 || r.status !== 200 || !r.body || !r.body.silent) throw new Error();
       var u = new URL(r.body.url);
@@ -766,7 +767,7 @@ export const CLIENT_JS = String.raw`(function () {
         S.openStarted = true;
         if (auto) {
           try { window.sessionStorage.setItem(key, "1"); } catch (e) { /* no storage: still once per page view */ }
-          goToInstance(btn.href, S.pinnedInstallId || g.installId);
+          goToInstance(btn.href, pinnedSignupEnabled() ? (S.pinnedInstallId || g.installId) : undefined);
           S.auto = true;
           S.fbT = setTimeout(function () {
             S.fbT = null;
@@ -796,10 +797,10 @@ export const CLIENT_JS = String.raw`(function () {
   // owner in without a second prompt; any failure is the plain link.
   function openInstance(ev) {
     ev.preventDefault();
-    goToInstance(ev.currentTarget.href, S.pinnedInstallId || (S.signup && S.signup.installId));
+    goToInstance(ev.currentTarget.href, pinnedSignupEnabled() ? (S.pinnedInstallId || (S.signup && S.signup.installId)) : undefined);
   }
   function goToInstance(plain, explicitInstallId) {
-    var id = chooserEnabled() ? (explicitInstallId || S.pinnedInstallId || (S.signup && S.signup.installId) || null) : null;
+    var id = pinnedSignupEnabled() ? (explicitInstallId || S.pinnedInstallId || (S.signup && S.signup.installId) || null) : null;
     api("POST", "/auth/open", id ? { installId: id } : null).then(function (r) {
       var u = r.status === 200 && r.body && typeof r.body.url === "string" ? r.body.url : plain;
       window.location.assign(u);
@@ -807,7 +808,7 @@ export const CLIENT_JS = String.raw`(function () {
   }
 
   function loadWorkspaces() {
-    if (!S.cfg || !S.cfg.workspaceChooser) { S.workspaces = []; S.canCreate = true; return Promise.resolve(); }
+    if (!chooserEnabled()) { S.workspaces = []; S.canCreate = true; return Promise.resolve(); }
     var activeInvite = S.cfg && S.cfg.referralInvites && S.inviteCode ? S.inviteCode : null;
     return api("GET", "/api/v1/signup/workspaces", null, activeInvite ? { "x-oa-invite-code": activeInvite } : null).then(function (r) {
       S.workspaces = r.status === 200 && r.body && Array.isArray(r.body.workspaces) ? r.body.workspaces : [];
@@ -815,7 +816,7 @@ export const CLIENT_JS = String.raw`(function () {
     }, function () { S.workspaces = []; S.canCreate = true; });
   }
   function loadSignup(pinnedId) {
-    var pin = chooserEnabled() && typeof pinnedId === "string" && pinnedId ? pinnedId : null;
+    var pin = pinnedSignupEnabled() && typeof pinnedId === "string" && pinnedId ? pinnedId : null;
     var path = pin ? "/api/v1/signup?installId=" + encodeURIComponent(pin) : "/api/v1/signup";
     return api("GET", path).then(function (r) {
       if (r.status === 401) return "unauth";
@@ -825,9 +826,9 @@ export const CLIENT_JS = String.raw`(function () {
         return "gone";
       }
       if (r.status !== 200 || !r.body) return "error";
-      var bodyId = chooserEnabled() && typeof r.body.installId === "string" && r.body.installId ? r.body.installId : null;
+      var bodyId = pinnedSignupEnabled() && typeof r.body.installId === "string" && r.body.installId ? r.body.installId : null;
       if (pin && bodyId !== pin) return "mismatch";
-      var id = chooserEnabled() ? (bodyId || (S.signup && S.signup.slug === r.body.slug ? S.signup.installId : null)) : null;
+      var id = pinnedSignupEnabled() ? (bodyId || (S.signup && S.signup.slug === r.body.slug ? S.signup.installId : null)) : null;
       S.signup = id
         ? { stage: r.body.stage, slug: r.body.slug, host: r.body.host, installId: id }
         : { stage: r.body.stage, slug: r.body.slug, host: r.body.host };
@@ -843,13 +844,13 @@ export const CLIENT_JS = String.raw`(function () {
   function pollOnce() {
     if (document.hidden || S.inflight || S.view !== "setup") return;
     S.inflight = true;
-    var pin = chooserEnabled() ? (S.pinnedInstallId || null) : null;
+    var pin = pinnedSignupEnabled() ? (S.pinnedInstallId || null) : null;
     var before = S.signup && S.signup.stage;
     var wasOffline = S.offline;
     loadSignup(pin).then(function (res) {
       S.inflight = false;
       if (S.view !== "setup") return;
-      if ((chooserEnabled() ? (S.pinnedInstallId || null) : null) !== pin) return;
+      if ((pinnedSignupEnabled() ? (S.pinnedInstallId || null) : null) !== pin) return;
       if (res === "unauth") {
         stopPoll(); S.me = null; S.signup = null; S.pinnedInstallId = null; S.offline = false;
         S.notice = NOTICES.expired; route(); return;
@@ -889,7 +890,7 @@ export const CLIENT_JS = String.raw`(function () {
     else viewSignin();
   }
   function showChooser() {
-    return S.workspaces.length > 1 || (S.workspaces.length === 1 && S.canCreate);
+    return S.workspaces.length > 1 || (S.workspaces.length === 1 && S.canCreate && pinnedSignupEnabled());
   }
   function route() {
     stopPoll();
@@ -902,7 +903,7 @@ export const CLIENT_JS = String.raw`(function () {
     } else if (S.me && S.signup && S.step !== "address") {
       S.view = "setup";
       if (S.signup.stage !== "ready" && S.signup.stage !== "failed") {
-        if (chooserEnabled() && !S.pinnedInstallId && S.signup.installId) S.pinnedInstallId = S.signup.installId;
+        if (pinnedSignupEnabled() && !S.pinnedInstallId && S.signup.installId) S.pinnedInstallId = S.signup.installId;
         startPoll();
       }
     } else {

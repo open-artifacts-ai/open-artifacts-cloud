@@ -103,6 +103,7 @@ describe("multi-provider signup (#5958)", () => {
     ).json()) as Record<string, unknown>;
     expect(cfg.providers).toEqual(["google"]);
     expect(cfg.workspaceChooser).toBe(false);
+    expect("pinnedSignup" in cfg).toBe(false);
 
     for (const p of ["microsoft", "github", "apple"]) {
       expect((await call(e, `${SIGNUP}/auth/start/${p}`)).status).toBe(404);
@@ -1643,6 +1644,80 @@ describe("multi-workspace chooser (#5958)", () => {
           expect(body, `ready:${query || "plain"}`).toEqual(expectedReady);
           expect("installId" in body, `ready:${query || "plain"}`).toBe(false);
         }
+      }
+    });
+
+    it("exposes pinnedSignup: true on GET /api/v1/config only in staging when both SIGNUP_WORKSPACE_CHOOSER=1 and STAGING_MULTI_WORKSPACE=1, omitting it everywhere else (#1178)", async () => {
+      const enabled = fakeEnv({
+        OA_ENV: "staging",
+        SIGNUP_WORKSPACE_CHOOSER: "1",
+        STAGING_MULTI_WORKSPACE: "1",
+      });
+      const enabledRes = await call(enabled, `${SIGNUP}/api/v1/config`);
+      expect(enabledRes.status).toBe(200);
+      const enabledBody = (await enabledRes.json()) as Record<string, unknown>;
+      expect(enabledBody.workspaceChooser).toBe(true);
+      expect(enabledBody.pinnedSignup).toBe(true);
+
+      const disabledCases: Array<[string, Partial<Env>, boolean]> = [
+        ["prod flags off", { OA_ENV: "prod" }, false],
+        [
+          "prod chooser on only",
+          { OA_ENV: "prod", SIGNUP_WORKSPACE_CHOOSER: "1" },
+          true,
+        ],
+        [
+          "prod both flags on",
+          {
+            OA_ENV: "prod",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+            STAGING_MULTI_WORKSPACE: "1",
+          },
+          true,
+        ],
+        [
+          "staging both off",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "0",
+            STAGING_MULTI_WORKSPACE: "0",
+          },
+          false,
+        ],
+        [
+          "staging chooser off, multi on",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "0",
+            STAGING_MULTI_WORKSPACE: "1",
+          },
+          false,
+        ],
+        [
+          "staging chooser on, multi off",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+            STAGING_MULTI_WORKSPACE: "0",
+          },
+          true,
+        ],
+        [
+          "staging chooser on, multi unset",
+          {
+            OA_ENV: "staging",
+            SIGNUP_WORKSPACE_CHOOSER: "1",
+          },
+          true,
+        ],
+      ];
+
+      for (const [label, overrides, expectedChooser] of disabledCases) {
+        const res = await call(fakeEnv(overrides), `${SIGNUP}/api/v1/config`);
+        expect(res.status, label).toBe(200);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body.workspaceChooser, label).toBe(expectedChooser);
+        expect("pinnedSignup" in body, label).toBe(false);
       }
     });
   });
