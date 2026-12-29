@@ -24,6 +24,7 @@
   "devDependencies": {
     "@oa/auth-core": "workspace:*",
     "@oa/dashboard": "workspace:*",
+    "@oa/dispatch": "workspace:*",
     "@oa/provisioner": "workspace:*",
     "@oa/provisioning": "workspace:*",
     "@oa/provisioning-contract": "workspace:*",

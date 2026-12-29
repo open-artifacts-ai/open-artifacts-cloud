@@ -1041,6 +1041,8 @@ describe("deploy-platform-worker.sh", () => {
       SIGNUPS_ENABLED: "false",
       // The approval email's sender (#2096), the provisioner's value.
       WELCOME_FROM: "welcome@mail.open-artifacts.app",
+      // Provisioning commits SHARED_ONLY="1" (#990), which requires the shared runtime.
+      SHARED_RUNTIME_STAGE: "1",
     };
     /** A tree with this config and, unless `assets` is false, the admin build's index.html. */
     const tree = (config: string, assets = true) => {
@@ -1084,6 +1086,7 @@ describe("deploy-platform-worker.sh", () => {
         expect(snap).toContain(
           '"WELCOME_FROM": "welcome@mail.open-artifacts.app"',
         );
+        expect(snap).toContain('"SHARED_ONLY": "1"');
         expect(snap).not.toMatch(new RegExp(`\\{\\{[A-Z0-9_]*_${up}\\}\\}`));
         // The registry binding is filled where declared (#2520 / cross-instance sharing).
         expect(snap).toContain(`"id": "${REG}"`);
@@ -1243,6 +1246,16 @@ describe("deploy-platform-worker.sh", () => {
       expectCode(r, 1);
       expect(r.err).toMatch(/provision token/);
       expect(r.log).toEqual([]);
+    });
+
+    it("refuses to deploy SHARED_ONLY=1 without SHARED_RUNTIME_STAGE=1", () => {
+      const { SHARED_RUNTIME_STAGE: _, ...dedicated } = OK;
+      for (const env of ["staging", "prod"] as const) {
+        const r = run(["provisioning", env], dedicated, tree(CONFIG));
+        expectCode(r, 1, env);
+        expect(r.err).toContain("SHARED_ONLY requires the shared runtime");
+        expect(r.log).toEqual([]);
+      }
     });
   });
 
