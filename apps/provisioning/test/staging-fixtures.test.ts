@@ -1960,3 +1960,124 @@ it("only internal signed repairs can request a revoke-only proof for a shared su
   expect((await direct()).code).toBe("forbidden");
   expect(await proof()).toHaveLength(1);
 });
+
+it.each(["prepare", "recovery"] as const)(
+  "waits for queued/running nightly shared run workspaces on %s, respects wait=false, and never waits on acquire",
+  async (action) => {
+    const { caller, start } = await runEnvironment();
+    const activate = start.getMockImplementation();
+    if (!activate) throw new Error("missing start implementation");
+    const pendingJobs: string[] = [];
+    start.mockImplementation(async (id: string) => {
+      pendingJobs.push(id);
+    });
+    const hold = vi.fn(async () => true);
+    const JOB_WAIT = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => ({ hold, changed: async () => 0 }),
+    };
+    const env = { ...caller.env, JOB_WAIT };
+    const bindings = {
+      "rl-busa": await verifiedRole("rl-busa", undefined, true),
+      "rl-busb": await verifiedRole("rl-busb", undefined, true),
+      "rl-agents": await verifiedRole("rl-agents", undefined, true),
+    };
+    let ns = -8;
+    for (const b of Object.values(bindings)) {
+      ns -= 8;
+      await db
+        .prepare(
+          "UPDATE installs SET topology='shared',owner_email=?,rl_ns=?,inputs_hash=(SELECT signup_id FROM signups WHERE install_id=?) WHERE id=?",
+        )
+        .bind(REDLINE_OWNER, ns, b.installId, b.installId)
+        .run();
+      await insert("shared_workspaces", {
+        install_id: b.installId,
+        sealed: "test",
+      });
+    }
+    const byUrl = new Map(
+      Object.values(bindings).map((b) => [
+        `https://${b.slug}.${STAGING_APP}/healthz`,
+        b.installId,
+      ]),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL) => {
+        const installId = byUrl.get(String(url));
+        return installId
+          ? Response.json({
+              ok: true,
+              testHooks: true,
+              installId,
+              version: target,
+            })
+          : new Response(null, { status: 503 });
+      }),
+    );
+    await db
+      .prepare(
+        "UPDATE staging_fixtures SET verified_row_version=(SELECT row_version FROM installs WHERE id=install_id)",
+      )
+      .run();
+    await db
+      .prepare(
+        "UPDATE staging_fixture_sets SET bindings=?,published_target=target",
+      )
+      .bind(JSON.stringify(bindings))
+      .run();
+    if (action === "recovery") {
+      await insert("staging_fixture_coverage", {
+        tag: target,
+        suite: "nightly",
+        state: "pending",
+        revision: 7,
+        run_id: "123-0",
+        pending_since: 1,
+        updated_at: 1,
+      });
+    }
+
+    const req = (act: string, wait: boolean) =>
+      fixtureRoute(
+        { ...caller, env },
+        { action: act, target, suite: "nightly", wait },
+      );
+
+    // First call queues rl-n-a-123-1 and holds on JOB_WAIT.
+    expect(await req(action, true)).toEqual({ status: "waiting" });
+    expect(hold).toHaveBeenCalledTimes(1);
+    expect(pendingJobs).toHaveLength(1);
+
+    // Exhausted cap (wait: false) returns pending without holding.
+    expect(await req(action, false)).toMatchObject({ status: "pending" });
+    expect(hold).toHaveBeenCalledTimes(1);
+
+    // Acquire NEVER waits even when wait=true is passed and the job is running.
+    await db
+      .prepare("UPDATE jobs SET status='running' WHERE id=?")
+      .bind(pendingJobs[0])
+      .run();
+    expect(await req("acquire", true)).toMatchObject({ status: "pending" });
+    expect(hold).toHaveBeenCalledTimes(1);
+
+    // Running job still waits on prepare/recovery.
+    expect(await req(action, true)).toEqual({ status: "waiting" });
+    expect(hold).toHaveBeenCalledTimes(2);
+
+    // Finish rl-a; next call queues rl-n-b-123-1 and waits.
+    await activate(pendingJobs[0]);
+    expect(await req(action, true)).toEqual({ status: "waiting" });
+    expect(hold).toHaveBeenCalledTimes(3);
+    expect(pendingJobs).toHaveLength(2);
+
+    // Finish rl-b; next call reaches selectSet and returns ready.
+    await activate(pendingJobs[1]);
+    expect(await req(action, true)).toMatchObject({
+      status: "ready",
+      revision: 7,
+    });
+    expect(hold).toHaveBeenCalledTimes(3);
+  },
+);

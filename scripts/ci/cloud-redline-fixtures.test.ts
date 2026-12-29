@@ -35,17 +35,27 @@ it("holds only on job progress outside the gate and makes one admission call", a
   ).rejects.toThrow("missing leased");
 });
 it("bounds preparation and refuses conflicting verdicts, unrecognized actions and injected tags", async () => {
-  const call = vi.fn(async () => ({ status: "waiting" }));
-  await expect(
-    exchange({ tag, action: "prepare", full: false }, call, () => 0),
-  ).rejects.toThrow();
-  expect(call).toHaveBeenCalledTimes(49);
-  for (const action of ["acquire", "recovery", "cutover", "other"] as const) {
-    const once = vi.fn(async () => ({ status: "waiting" }));
+  for (const [action, full] of [
+    ["prepare", false],
+    ["prepare", true],
+    ["recovery", true],
+  ] as const) {
+    const call = vi.fn(async (_body: unknown) => ({ status: "waiting" }));
+    await expect(
+      exchange({ tag, action, full }, call, () => 0),
+    ).rejects.toThrow();
+    expect(call).toHaveBeenCalledTimes(49);
+    expect(call.mock.calls[0][0]).toMatchObject({ action, wait: true });
+    expect(call.mock.calls[48][0]).toMatchObject({ action, wait: false });
+  }
+  for (const action of ["acquire", "cutover", "finish", "other"] as const) {
+    const once = vi.fn(async (_body: unknown) => ({ status: "waiting" }));
     await expect(
       exchange({ tag, action: action as "acquire", full: true }, once),
     ).rejects.toThrow();
     expect(once.mock.calls.length).toBeLessThanOrEqual(1);
+    if (once.mock.calls.length === 1)
+      expect(once.mock.calls[0][0]).toMatchObject({ wait: false });
   }
   await expect(
     exchange(
@@ -54,8 +64,41 @@ it("bounds preparation and refuses conflicting verdicts, unrecognized actions an
     ),
   ).rejects.toThrow("finalized");
   await expect(
-    exchange({ tag: tag + "\nTAG=bad", action: "acquire", full: false }, call),
+    exchange(
+      { tag: tag + "\nTAG=bad", action: "acquire", full: false },
+      vi.fn(),
+    ),
   ).rejects.toThrow("invalid fixture");
+});
+
+it("waits on nightly prepare and recovery until ready and falls back to pending when exhausted", async () => {
+  for (const action of ["prepare", "recovery"] as const) {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "waiting" })
+      .mockResolvedValueOnce({ status: "waiting" })
+      .mockResolvedValueOnce({ status: "ready", revision: 7 });
+    await expect(
+      exchange({ tag, action, full: true }, call, () => 1),
+    ).resolves.toEqual({ status: "ready", revision: 7 });
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(call.mock.calls.map(([b]) => [b.action, b.suite, b.wait])).toEqual([
+      [action, "nightly", true],
+      [action, "nightly", true],
+      [action, "nightly", true],
+    ]);
+
+    const exhausted = vi.fn(async (b: unknown) =>
+      (b as { wait?: boolean }).wait
+        ? { status: "waiting" }
+        : { status: "pending" },
+    );
+    await expect(
+      exchange({ tag, action, full: true }, exhausted, () => 0),
+    ).resolves.toEqual({ status: "pending" });
+    expect(exhausted).toHaveBeenCalledTimes(49);
+    expect(exhausted.mock.calls[48][0]).toMatchObject({ wait: false });
+  }
 });
 
 it("ties the versioned consumers to the gate, full suite, paired bus and agent workflow", () => {
