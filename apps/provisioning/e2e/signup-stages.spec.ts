@@ -33,6 +33,8 @@ type Sc = {
   path?: string;
   // GET /api/v1/config billing flag (absent: true, as on staging)
   billing?: boolean;
+  // GET /api/v1/config providers list (absent: default Google only)
+  providers?: string[];
   // per-request override of GET /api/v1/signup (n counts calls, from 1)
   signup?: (n: number) => { status: number; body?: unknown };
 };
@@ -73,6 +75,7 @@ async function mount(page: Page, sc: Sc): Promise<string[]> {
         appDomain: "open-artifacts.app",
         turnstileSiteKey: "1x00000000000000000000AA",
         billing: sc.billing !== false,
+        ...(sc.providers ? { providers: sc.providers } : {}),
         docsUrl: "https://open-artifacts.com",
         githubUrl: "https://github.com/open-artifacts-ai/open-artifacts",
       });
@@ -547,17 +550,43 @@ test("closed view: field and Go to it read as one group (8px)", async ({
   }
 });
 
-test("form price line reads exactly", async ({ page }) => {
-  await mount(page, { me: false });
+test("sign-in screen shows no pricing fine print (billing on/off, multi-provider, error notice)", async ({
+  page,
+}) => {
+  for (const sc of [
+    { me: false, billing: true },
+    { me: false, billing: false },
+    {
+      me: false,
+      billing: true,
+      providers: ["google", "microsoft", "github", "apple"],
+    },
+    { me: false, billing: true, path: "/?error=denied" },
+  ] as Sc[]) {
+    await mount(page, sc);
+    await expect(page.locator("h1")).toHaveText("Sign up or log in");
+    await expect(page.locator(".panel .fine")).toHaveCount(0);
+    await expect(page.locator(".panel")).not.toContainText("Solo:");
+    await expect(page.locator(".panel")).not.toContainText(
+      "Free during the private beta.",
+    );
+    await expect(page.locator(".panel")).not.toContainText("No card needed.");
+  }
+});
+
+test("address step price line reads exactly", async ({ page }) => {
+  await mount(page, { me: true, billing: true, free: ["acme"] });
+  await expect(page.locator("h1")).toHaveText("Choose your address");
   await expect(page.locator(".panel .muted.small")).toHaveText(
     "Solo: free for 30 days, then $50 a year ($4.16 a month) or $5 a month. No card needed.",
   );
 });
 
-test("form price line reads the beta wording when billing is off", async ({
+test("address step price line reads the beta wording when billing is off", async ({
   page,
 }) => {
-  await mount(page, { me: false, billing: false });
+  await mount(page, { me: true, billing: false, free: ["acme"] });
+  await expect(page.locator("h1")).toHaveText("Choose your address");
   await expect(page.locator(".panel .muted.small")).toHaveText(
     "Free during the private beta. No card needed.",
   );
@@ -642,6 +671,7 @@ test("address step: back keeps you signed in", async ({ page }) => {
   await page.getByRole("button", { name: "Back" }).click();
   await expect(page.locator("h1")).toHaveText("Continue to Open Artifacts");
   await expect(page.locator(".who")).toContainText("Logged in as ada@acme.com");
+  await expect(page.locator(".panel .fine")).toHaveCount(0);
   await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.locator("h1")).toHaveText("Choose your address");
 });
