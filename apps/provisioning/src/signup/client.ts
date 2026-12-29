@@ -12,9 +12,9 @@ export const CLIENT_JS = String.raw`(function () {
   var S = {
     cfg: null, me: null, signup: null, pinnedInstallId: null, workspaces: [], canCreate: true,
     trialEligible: true, ownedCount: 0,
-    paidIntentId: null, paidCancelled: false, paidIntent: null, paidResume: null, paidNotFound: false,
+    paidIntentId: null, paidIntent: null, paidResume: null, paidNotFound: false,
     paidCheckoutSeq: 0, paidSubmitting: false, paidPollSeq: 0,
-    paidPlan: "solo", paidInterval: "month", paidSeats: 1, paidErr: "", paidNotice: "",
+    paidPlan: "solo", paidInterval: "month", paidSeats: 1, paidErr: "", paidNotice: "", paidNoticeKind: "",
     view: "loading",
     slug: "", avail: null, availSlug: "", seq: 0,
     gate: null, token: null, busy: false, joining: false, joinErr: "", note: "", step: "auto", chips: [], chipsFor: "", err: "", notice: "", widget: null, poll: null, inviteCode: null
@@ -29,6 +29,9 @@ export const CLIENT_JS = String.raw`(function () {
     solo: { month: 5, year: 50 },
     team: { month: 10, year: 100 }
   };
+  var PAID_OPEN_MSG = "Your checkout is still open. Resume it below, or stay here if you already completed payment.";
+  var PAID_CANCELLED_MSG = "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+  var PAID_NOT_FOUND_MSG = "We couldn't find that checkout. Return to your workspaces or start a new checkout.";
 
   function h(tag, props, kids) {
     var el = document.createElement(tag);
@@ -318,11 +321,12 @@ export const CLIENT_JS = String.raw`(function () {
     return h("span", { class: "pmw-badge" }, [tier ? tier + " \u00b7 " + role : role]);
   }
   function startCreateAnother() {
+    stopPoll();
     clearPaidIntentUrl();
     S.pinnedInstallId = null;
     S.paidIntentId = null;
-    S.paidCancelled = false;
     S.paidIntent = null;
+    S.paidResume = null;
     S.paidNotFound = false;
     S.paidSubmitting = false;
     S.slug = "";
@@ -331,6 +335,7 @@ export const CLIENT_JS = String.raw`(function () {
     S.err = "";
     S.paidErr = "";
     S.paidNotice = "";
+    S.paidNoticeKind = "";
     S.edited = false;
     if (S.trialEligible === false) {
       S.paidPlan = "solo";
@@ -497,7 +502,7 @@ export const CLIENT_JS = String.raw`(function () {
         S.availSlug = s;
         if (r.status === 200 && r.body) S.avail = r.body.status;
         else if (r.code === "rate_limited") S.avail = "rate_limited";
-        else if (r.status === 401) { S.me = null; S.paidResume = null; S.notice = NOTICES.expired; route(); return; }
+        else if (r.status === 401) { S.me = null; S.paidIntentId = null; S.paidIntent = null; S.paidResume = null; S.notice = NOTICES.expired; route(); return; }
         else S.avail = "error";
         paintPaidAvail();
       }, function () {
@@ -559,6 +564,14 @@ export const CLIENT_JS = String.raw`(function () {
     paintPaidAvail();
   }
 
+  function paintPaidNotice() {
+    if (!refs.paidNotice) return;
+    refs.paidNotice.replaceChildren();
+    if (S.paidNotice) {
+      refs.paidNotice.appendChild(note(S.paidNoticeKind || "bad", S.paidNotice));
+    }
+  }
+
   function paintPaidSubmit() {
     paintPaidControls();
     if (!refs.paidBtn) return;
@@ -581,6 +594,7 @@ export const CLIENT_JS = String.raw`(function () {
 
   function submitPaidCheckout() {
     if (S.paidSubmitting || !canPaidCheckout()) return;
+    stopPoll();
     S.paidSubmitting = true;
     S.busy = true;
     var seq = ++S.paidCheckoutSeq;
@@ -606,7 +620,7 @@ export const CLIENT_JS = String.raw`(function () {
         return;
       }
       resetTurnstile();
-      if (r.status === 401) { S.me = null; S.paidResume = null; S.notice = NOTICES.expired; route(); return; }
+      if (r.status === 401) { S.me = null; S.paidIntentId = null; S.paidIntent = null; S.paidResume = null; S.notice = NOTICES.expired; route(); return; }
       if (r.code === "signups_closed") { S.view = "closed"; render(); return; }
       if (r.status === 409 || r.code === "slug_taken") {
         S.paidResume = null;
@@ -712,6 +726,7 @@ export const CLIENT_JS = String.raw`(function () {
 
     refs.summaryLabel = h("span", {}, ["Solo \u00b7 Monthly"]);
     refs.summaryTotal = h("strong", {}, ["$5/mo billed today"]);
+    refs.paidNotice = h("div", { "aria-live": "polite" });
     refs.ts = h("div", { class: "ts" });
     refs.paidErr = h("div", { "aria-live": "polite" });
     refs.paidBtn = h("button", {
@@ -724,13 +739,18 @@ export const CLIENT_JS = String.raw`(function () {
             type: "button",
             class: "pmw-back",
             onclick: function () {
+              stopPoll();
               clearPaidIntentUrl();
+              S.paidIntentId = null;
+              S.paidIntent = null;
+              S.paidResume = null;
               S.paidCheckoutSeq += 1;
               S.paidSubmitting = false;
               S.busy = false;
               S.step = "auto";
               S.paidErr = "";
               S.paidNotice = "";
+              S.paidNoticeKind = "";
               route();
             }
           }, [icon("chev-l"), h("span", {}, ["Back to workspaces"])])
@@ -738,7 +758,7 @@ export const CLIENT_JS = String.raw`(function () {
       h("h1", {}, ["Create a new workspace"]),
       h("p", { class: "lead" }, ["Choose an address and plan for your additional workspace."]),
       note("info", "Your free trial has already been used on this account. Additional workspaces start billed immediately."),
-      S.paidNotice ? note("bad", S.paidNotice) : null,
+      refs.paidNotice,
       h("div", { class: "f" }, [
         h("label", { for: "paid-slug" }, ["Workspace address"]),
         refs.paidBox,
@@ -765,6 +785,7 @@ export const CLIENT_JS = String.raw`(function () {
       ])
     ]), { pmw: true, wide: true });
 
+    paintPaidNotice();
     paintPaidPricing();
     paintPaidSubmit();
     mountTurnstile(paintPaidSubmit);
@@ -1234,8 +1255,8 @@ export const CLIENT_JS = String.raw`(function () {
     return api("POST", "/auth/logout").then(function () {
       clearPaidIntentUrl();
       S.me = null; S.signup = null; S.pinnedInstallId = null; S.workspaces = []; S.canCreate = true;
-      S.trialEligible = true; S.ownedCount = 0; S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null; S.paidResume = null; S.paidNotFound = false;
-      S.paidPlan = "solo"; S.paidInterval = "month"; S.paidSeats = 1; S.paidErr = ""; S.paidNotice = "";
+      S.trialEligible = true; S.ownedCount = 0; S.paidIntentId = null; S.paidIntent = null; S.paidResume = null; S.paidNotFound = false;
+      S.paidPlan = "solo"; S.paidInterval = "month"; S.paidSeats = 1; S.paidErr = ""; S.paidNotice = ""; S.paidNoticeKind = "";
       S.slug = ""; S.avail = null; S.availSlug = ""; S.token = null; S.err = ""; S.chips = []; S.chipsFor = ""; S.edited = false; S.step = "auto"; S.gate = null; S.note = ""; S.joinErr = ""; S.inviteCode = null; try { sessionStorage.removeItem("oa_invite"); } catch (e) {} route();
     });
   }
@@ -1493,31 +1514,26 @@ export const CLIENT_JS = String.raw`(function () {
   function handlePaidIntentGone() {
     clearPaidIntentUrl();
     S.paidIntentId = null;
-    S.paidCancelled = false;
     S.paidIntent = null;
     S.paidResume = null;
-    var msg = "We couldn't find that checkout. Return to your workspaces or start a new checkout.";
     if (paidMultiWorkspaceEnabled() && S.canCreate && S.trialEligible === false) {
       S.paidNotFound = false;
       S.slug = "";
       S.avail = null;
       S.availSlug = "";
       S.paidErr = "";
-      S.paidNotice = msg;
+      S.paidNotice = PAID_NOT_FOUND_MSG;
+      S.paidNoticeKind = "bad";
       S.step = "paid-create";
     } else {
       S.paidNotFound = true;
     }
   }
-  function prefillFromPaidIntent(intent, noticeText) {
-    if (intent && typeof intent.slug === "string") S.slug = intent.slug;
-    S.paidPlan = intent && intent.tier === "team" ? "team" : "solo";
-    S.paidInterval = intent && intent.interval === "year" ? "year" : "month";
-    S.paidSeats = intent && typeof intent.seatCount === "number" && intent.seatCount >= 1 && intent.seatCount <= MAX_TEAM_SEATS ? intent.seatCount : 1;
+  function buildPaidResume(intent) {
     var validResumeTier = intent && (intent.tier === "solo" || intent.tier === "team");
     var validResumeInterval = intent && (intent.interval === "month" || intent.interval === "year");
     var validResumeSeats = intent && (intent.tier === "solo" ? true : (typeof intent.seatCount === "number" && intent.seatCount >= 1 && intent.seatCount <= MAX_TEAM_SEATS));
-    S.paidResume = intent && intent.status === "checkout_open" && typeof intent.slug === "string" && intent.slug && validResumeTier && validResumeInterval && validResumeSeats
+    return intent && intent.status === "checkout_open" && typeof intent.slug === "string" && intent.slug && validResumeTier && validResumeInterval && validResumeSeats
       ? {
           intentId: typeof intent.intentId === "string" ? intent.intentId : "",
           slug: intent.slug,
@@ -1526,13 +1542,22 @@ export const CLIENT_JS = String.raw`(function () {
           seatCount: intent.tier === "team" ? intent.seatCount : 1
         }
       : null;
+  }
+  function prefillFromPaidIntent(intent, noticeText, noticeKind) {
+    if (intent && typeof intent.slug === "string") S.slug = intent.slug;
+    S.paidPlan = intent && intent.tier === "team" ? "team" : "solo";
+    S.paidInterval = intent && intent.interval === "year" ? "year" : "month";
+    S.paidSeats = intent && typeof intent.seatCount === "number" && intent.seatCount >= 1 && intent.seatCount <= MAX_TEAM_SEATS ? intent.seatCount : 1;
+    S.paidResume = buildPaidResume(intent);
     S.avail = null;
     S.availSlug = "";
     S.paidErr = "";
-    S.paidNotice = noticeText;
+    S.paidNotice = noticeText || "";
+    S.paidNoticeKind = noticeText ? (noticeKind || "bad") : "";
   }
   function pollPaidOnce() {
-    if (document.hidden || S.inflight || S.view !== "paid-setup" || !S.paidIntentId) return;
+    if (document.hidden || S.inflight || (S.view !== "paid-setup" && S.view !== "paid-create") || !S.paidIntentId) return;
+    if (S.view === "paid-create" && S.paidSubmitting) return;
     S.inflight = true;
     var id = S.paidIntentId;
     var pollSeq = S.paidPollSeq;
@@ -1541,45 +1566,86 @@ export const CLIENT_JS = String.raw`(function () {
     loadPaidIntent(id).then(function (res) {
       if (pollSeq !== S.paidPollSeq) return;
       S.inflight = false;
-      if (S.view !== "paid-setup" || S.paidIntentId !== id) return;
+      if ((S.view !== "paid-setup" && S.view !== "paid-create") || S.paidIntentId !== id) return;
+      if (S.view === "paid-create" && S.paidSubmitting) return;
       if (res.kind === "unauth") {
-        stopPoll(); S.me = null; S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null; S.paidResume = null; S.offline = false;
+        stopPoll(); S.me = null; S.paidIntentId = null; S.paidIntent = null; S.paidResume = null; S.offline = false;
         S.notice = NOTICES.expired; route(); return;
       }
       if (res.kind === "gone") {
         stopPoll(); S.offline = false;
+        if (S.view === "paid-create") {
+          clearPaidIntentUrl();
+          S.paidIntentId = null; S.paidIntent = null;
+          var goneResumeSlug = S.paidResume ? S.paidResume.slug : null;
+          S.paidResume = null;
+          S.paidNotice = PAID_NOT_FOUND_MSG;
+          S.paidNoticeKind = "bad";
+          paintPaidNotice();
+          paintPaidAvail();
+          if (goneResumeSlug && S.slug === goneResumeSlug && S.avail === "taken") checkPaidSlug(true);
+          return;
+        }
         handlePaidIntentGone();
         route(); return;
       }
       if (res.kind === "error") {
         S.fails = (S.fails || 0) + 1;
-        if (S.fails >= 3 && !S.offline) { S.offline = true; paintLive(); }
+        if (S.view === "paid-setup" && S.fails >= 3 && !S.offline) { S.offline = true; paintLive(); }
         return;
       }
       S.paidIntent = res.intent;
       S.fails = 0;
       if (wasOffline) { S.offline = false; paintLive(); }
       var st = S.paidIntent && S.paidIntent.status;
-      if (
-        st === "cancelled" ||
-        st === "expired" ||
-        (S.paidCancelled && (st === "checkout_open" || st === "pending_checkout"))
-      ) {
+      if (st === "cancelled" || st === "expired") {
         stopPoll();
-        var intent = S.paidIntent;
+        var terminalIntent = S.paidIntent;
         clearPaidIntentUrl();
-        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
-        var msg = st === "expired"
-          ? "Your checkout session expired. Your address isn't charged; pick a plan to try again."
-          : "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+        S.paidIntentId = null; S.paidIntent = null;
+        var prevResumeSlug = S.paidResume ? S.paidResume.slug : null;
+        S.paidResume = null;
+        if (S.view === "paid-create") {
+          S.paidNotice = PAID_CANCELLED_MSG;
+          S.paidNoticeKind = "bad";
+          paintPaidNotice();
+          paintPaidAvail();
+          if (prevResumeSlug && S.slug === prevResumeSlug && S.avail === "taken") checkPaidSlug(true);
+          return;
+        }
         if (paidMultiWorkspaceEnabled()) {
-          prefillFromPaidIntent(intent, msg);
+          prefillFromPaidIntent(terminalIntent, PAID_CANCELLED_MSG, "bad");
           S.step = "paid-create";
         } else {
-          S.paidResume = null;
-          S.notice = msg;
+          S.notice = PAID_CANCELLED_MSG;
         }
         route();
+        return;
+      }
+      if (st === "checkout_open" || st === "pending_checkout") {
+        if (S.view === "paid-create") {
+          if (st === "checkout_open" && !S.paidResume) {
+            S.paidResume = buildPaidResume(S.paidIntent);
+            if (S.paidResume) paintPaidAvail();
+          }
+          return;
+        }
+        if (paidMultiWorkspaceEnabled()) {
+          route();
+          return;
+        }
+        if (st !== before) render();
+        return;
+      }
+      if (S.view === "paid-create") {
+        S.paidResume = null;
+        S.paidNotice = "";
+        S.paidNoticeKind = "";
+        S.view = "paid-setup";
+        S.openStarted = false; S.auto = false; clearTimeout(S.fbT); S.fbT = null;
+        refs = {};
+        render();
+        if (st === "ready" || st === "failed") stopPoll();
         return;
       }
       if (st !== before) render();
@@ -1658,7 +1724,7 @@ export const CLIENT_JS = String.raw`(function () {
   window.addEventListener("pagehide", function () { clearTimeout(S.fbT); S.fbT = null; });
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden && S.polling) {
-      if (S.view === "paid-setup") pollPaidOnce();
+      if (S.view === "paid-setup" || S.view === "paid-create") pollPaidOnce();
       else pollOnce();
     }
   });
@@ -1694,32 +1760,27 @@ export const CLIENT_JS = String.raw`(function () {
     if (S.me && S.paidIntentId && S.paidIntent) {
       var pi = S.paidIntent;
       var st = pi.status;
-      if (S.paidCancelled && (st === "pending_checkout" || st === "checkout_open" || st === "cancelled" || st === "expired")) {
+      if (st === "cancelled" || st === "expired") {
         clearPaidIntentUrl();
-        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
-        var cancelMsg = st === "expired"
-          ? "Your checkout session expired. Your address isn't charged; pick a plan to try again."
-          : "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
+        S.paidIntentId = null; S.paidIntent = null;
         if (paidMultiWorkspaceEnabled()) {
-          prefillFromPaidIntent(pi, cancelMsg);
+          prefillFromPaidIntent(pi, PAID_CANCELLED_MSG, "bad");
           S.step = "paid-create";
         } else {
           S.paidResume = null;
-          S.notice = cancelMsg;
+          S.notice = PAID_CANCELLED_MSG;
         }
-      } else if (st === "cancelled" || st === "expired") {
-        clearPaidIntentUrl();
-        S.paidIntentId = null; S.paidCancelled = false; S.paidIntent = null;
-        var expiredMsg = st === "expired"
-          ? "Your checkout session expired. Your address isn't charged; pick a plan to try again."
-          : "Checkout was cancelled. Your address isn't charged; pick a plan to try again.";
-        if (paidMultiWorkspaceEnabled()) {
-          prefillFromPaidIntent(pi, expiredMsg);
-          S.step = "paid-create";
-        } else {
-          S.paidResume = null;
-          S.notice = expiredMsg;
-        }
+      } else if (
+        (st === "pending_checkout" || st === "checkout_open") &&
+        paidMultiWorkspaceEnabled()
+      ) {
+        prefillFromPaidIntent(pi, PAID_OPEN_MSG, "info");
+        S.pinnedInstallId = null;
+        S.step = "paid-create";
+        S.view = "paid-create";
+        startPaidPoll();
+        render();
+        return;
       } else {
         S.view = "paid-setup";
         if (st !== "ready" && st !== "failed") startPaidPoll();
@@ -1764,7 +1825,6 @@ export const CLIENT_JS = String.raw`(function () {
     var pi = q.get("paid_intent");
     if (pi && PAID_INTENT_ID_RE.test(pi)) {
       S.paidIntentId = pi;
-      S.paidCancelled = q.get("cancelled") === "1";
     }
     var e = q.get("error");
     if (e && NOTICES[e]) S.notice = NOTICES[e];
@@ -1791,7 +1851,6 @@ export const CLIENT_JS = String.raw`(function () {
         } else if (paidRes.kind === "unauth") {
           S.me = null;
           S.paidIntentId = null;
-          S.paidCancelled = false;
           S.paidIntent = null;
           S.paidResume = null;
           S.notice = NOTICES.expired;

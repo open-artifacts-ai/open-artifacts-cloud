@@ -656,54 +656,67 @@ test("Paid create 503 unavailable banner & successful 201 checkout redirect + mo
   }
 });
 
-test("Checkout return ?paid_intent=...&cancelled=1 prefills slug & plan, shows exact cancelled banner, and cleans URL", async ({
+test("Checkout return ?paid_intent=...&cancelled=1 with verified terminal cancelled/expired prefills slug & plan, shows cancelled alert, clears URL, and stops polling", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1280, height: 800 });
-  const violations = await mount(page, {
-    paidMultiWorkspace: true,
-    workspaceChooser: true,
-    trialEligible: false,
-    workspaces: ONE_WORKSPACE,
-    urlQuery: "paid_intent=pi_cancel1234567890abcd&cancelled=1",
-    paidIntentHandler: () => ({
-      status: 200,
-      body: {
-        intentId: "pi_cancel1234567890abcd",
-        status: "checkout_open",
-        slug: "acme-labs",
-        tier: "team",
-        interval: "year",
-        seatCount: 4,
+  for (const terminalStatus of ["cancelled", "expired"] as const) {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let pollCalls = 0;
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: `paid_intent=pi_term_${terminalStatus}12345&cancelled=1`,
+      paidIntentHandler: () => {
+        pollCalls += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: `pi_term_${terminalStatus}12345`,
+            status: terminalStatus,
+            slug: "acme-labs",
+            tier: "team",
+            interval: "year",
+            seatCount: 4,
+          },
+        };
       },
-    }),
-  });
+    });
 
-  await expect(
-    page.getByRole("heading", { name: "Create a new workspace" }),
-  ).toBeVisible();
-  await expect(
-    page.getByText(
+    await expect(
+      page.getByRole("heading", { name: "Create a new workspace" }),
+    ).toBeVisible();
+    const alertBanner = page.locator(".nt.bad");
+    await expect(alertBanner).toBeVisible();
+    await expect(alertBanner).toHaveAttribute("role", "alert");
+    await expect(alertBanner).toContainText(
       "Checkout was cancelled. Your address isn't charged; pick a plan to try again.",
-    ),
-  ).toBeVisible();
-  await expect(page.getByLabel("Workspace address")).toHaveValue("acme-labs");
-  await expect(
-    page.getByText("acme-labs.open-artifacts.app is available"),
-  ).toBeVisible();
-  await expect(page.getByRole("radio", { name: /Team/ })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
-  await expect(page.locator(".pmw-summary")).toContainText(
-    "Team · Yearly · 4 creators",
-  );
-  await expect(page.locator(".pmw-summary")).toContainText(
-    "$400/yr billed today",
-  );
-  expect(new URL(page.url()).search).toBe("");
-  await assertCleanCopyAndLayout(page, 1280);
-  expect(violations).toEqual([]);
+    );
+    await expect(page.getByLabel("Workspace address")).toHaveValue("acme-labs");
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is available"),
+    ).toBeVisible();
+    await expect(page.getByRole("radio", { name: /Team/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page.locator(".pmw-summary")).toContainText(
+      "Team · Yearly · 4 creators",
+    );
+    await expect(page.locator(".pmw-summary")).toContainText(
+      "$400/yr billed today",
+    );
+    expect(new URL(page.url()).search).toBe("");
+    await assertCleanCopyAndLayout(page, 1280);
+
+    // Must not keep polling after verified terminal outcome
+    expect(pollCalls).toBe(1);
+    await page.clock.runFor(15000);
+    expect(pollCalls).toBe(1);
+    expect(violations).toEqual([]);
+  }
 });
 
 test("Checkout return ?paid_intent=... transitions payment_pending -> provisioning -> ready and calls POST /auth/open { installId }", async ({
@@ -1147,11 +1160,16 @@ test.describe("Audit R2 client-state fixes", () => {
     expect(violations).toEqual([]);
   });
 
-  test("503 on ?paid_intent=...&cancelled=1 that later confirms checkout_open prefills paid-create with owner-resume hold", async ({
+  test("503 on ?paid_intent=...&cancelled=1 -> poll checkout_open shows non-terminal info banner (never claims no charge), keeps URL & resume, and polls to paid -> ready", async ({
     page,
   }) => {
     await page.clock.install();
     await page.setViewportSize({ width: 1280, height: 800 });
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
     const violations = await mount(page, {
       paidMultiWorkspace: true,
       workspaceChooser: true,
@@ -1159,20 +1177,52 @@ test.describe("Audit R2 client-state fixes", () => {
       workspaces: ONE_WORKSPACE,
       urlQuery: "paid_intent=pi_retry_cancel123456&cancelled=1",
       slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
-      paidIntentHandler: (_id, callIndex) =>
-        callIndex === 1
-          ? { status: 503, body: { error: { code: "unavailable" } } }
-          : {
-              status: 200,
-              body: {
-                intentId: "pi_retry_cancel123456",
-                status: "checkout_open",
-                slug: "acme-labs",
-                tier: "team",
-                interval: "year",
-                seatCount: 2,
-              },
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        if (callIndex === 1) {
+          return { status: 503, body: { error: { code: "unavailable" } } };
+        }
+        if (callIndex === 2) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_retry_cancel123456",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
             },
+          };
+        }
+        if (callIndex === 3) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_retry_cancel123456",
+              status: "paid",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_retry_cancel123456",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "team",
+            interval: "year",
+            seatCount: 2,
+            installId: "i00000000066",
+          },
+        };
+      },
     });
 
     await expect(
@@ -1184,16 +1234,36 @@ test.describe("Audit R2 client-state fixes", () => {
     ).toBeVisible();
     await expect(
       page.getByText(
-        "Checkout was cancelled. Your address isn't charged; pick a plan to try again.",
+        "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
       ),
     ).toBeVisible();
+    const openBody = await page.locator("body").innerText();
+    expect(openBody).not.toContain("Checkout was cancelled");
+    expect(openBody).not.toContain("isn't charged");
+    expect(new URL(page.url()).searchParams.get("paid_intent")).toBe(
+      "pi_retry_cancel123456",
+    );
     await expect(
       page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Continue to checkout" }),
     ).toBeEnabled();
+
+    // Background poll continues on viewPaidCreate -> transitions to paid -> ready
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000066" });
     expect(new URL(page.url()).search).toBe("");
+    releaseOpen();
     expect(violations).toEqual([]);
   });
 
@@ -1468,5 +1538,439 @@ test.describe("Audit R2 client-state fixes", () => {
     ).toBeVisible();
     await expect(page.locator("#checkout-stub")).toHaveCount(0);
     expect(violations).toEqual([]);
+  });
+});
+
+test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid", () => {
+  test("Bootstrap checkout_open (with &cancelled=1) shows info banner in light/dark at 1280px & 390px, keeps URL & resume, preserves edits across open/503 polls, and opens workspace on paid -> provisioning -> ready", async ({
+    page,
+  }) => {
+    // Visual & style check across light/dark at 1280px and 390px
+    for (const colorScheme of ["light", "dark"] as const) {
+      for (const [width, height] of [
+        [1280, 800],
+        [390, 844],
+      ] as const) {
+        await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+        await page.setViewportSize({ width, height });
+        const violations = await mount(page, {
+          paidMultiWorkspace: true,
+          workspaceChooser: true,
+          trialEligible: false,
+          workspaces: ONE_WORKSPACE,
+          urlQuery: "paid_intent=pi_open_style1234567&cancelled=1",
+          slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+          paidIntentHandler: () => ({
+            status: 200,
+            body: {
+              intentId: "pi_open_style1234567",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          }),
+        });
+        const infoBanner = page.locator(".nt.info", {
+          hasText:
+            "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+        });
+        await expect(infoBanner).toBeVisible();
+        await expect(infoBanner).toHaveAttribute("role", "status");
+        const bg = await infoBanner.evaluate(
+          (el) => getComputedStyle(el).backgroundColor,
+        );
+        expect(bg).not.toBe("rgba(0, 0, 0, 0)");
+        expect(bg).not.toBe("transparent");
+        const bodyText = await page.locator("body").innerText();
+        expect(bodyText).not.toContain("Checkout was cancelled");
+        expect(bodyText).not.toContain("isn't charged");
+        expect(new URL(page.url()).searchParams.get("paid_intent")).toBe(
+          "pi_open_style1234567",
+        );
+        await expect(
+          page.getByText(
+            "acme-labs.open-artifacts.app is held for your checkout",
+          ),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "Continue to checkout" }),
+        ).toBeEnabled();
+        await assertCleanCopyAndLayout(page, width);
+        expect(violations).toEqual([]);
+      }
+    }
+
+    // Background polling lifecycle from bootstrap checkout_open -> checkout_open -> 503 -> payment_pending -> paid -> provisioning -> ready
+    await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_open_poll12345678&cancelled=1",
+      slugStatus: (slug) =>
+        slug === "acme-labs"
+          ? { slug: "acme-labs", status: "taken" }
+          : { slug, status: "ok" },
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        if (callIndex <= 2) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_open_poll12345678",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        }
+        if (callIndex === 3) {
+          return { status: 503, body: { error: { code: "unavailable" } } };
+        }
+        if (callIndex === 4) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_open_poll12345678",
+              status: "payment_pending",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        }
+        if (callIndex === 5) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_open_poll12345678",
+              status: "paid",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        }
+        if (callIndex === 6) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_open_poll12345678",
+              status: "provisioning",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+              installId: "i00000000044",
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_open_poll12345678",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "team",
+            interval: "year",
+            seatCount: 2,
+            installId: "i00000000044",
+          },
+        };
+      },
+    });
+
+    await expect(
+      page.getByText(
+        "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+      ),
+    ).toBeVisible();
+    // User edits slug while checkout_open is polling in the background
+    await page.getByLabel("Workspace address").fill("my-draft-slug");
+
+    // Poll 2 (checkout_open) and Poll 3 (503) MUST NOT wipe out user's in-progress edits
+    await page.clock.runFor(5000);
+    await expect(page.getByLabel("Workspace address")).toHaveValue(
+      "my-draft-slug",
+    );
+    await page.clock.runFor(5000);
+    await expect(page.getByLabel("Workspace address")).toHaveValue(
+      "my-draft-slug",
+    );
+
+    // Poll 4 (payment_pending) -> Confirming your payment
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Confirming your payment" }),
+    ).toBeVisible();
+
+    // Poll 5 (paid) -> Setting up acme-labs
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+
+    // Poll 6 (provisioning) -> stays on Setting up acme-labs
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+
+    // Poll 7 (ready) -> automatically opens workspace via POST /auth/open { installId }
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000044" });
+    expect(new URL(page.url()).search).toBe("");
+    releaseOpen();
+    expect(violations).toEqual([]);
+  });
+
+  test("Bootstrap checkout_open without &cancelled=1 also shows non-terminal info banner, keeps URL, and polls to verified terminal cancelled/expired", async ({
+    page,
+  }) => {
+    for (const terminalStatus of ["cancelled", "expired"] as const) {
+      await page.clock.install();
+      await page.setViewportSize({ width: 1280, height: 800 });
+      let pollCalls = 0;
+      const violations = await mount(page, {
+        paidMultiWorkspace: true,
+        workspaceChooser: true,
+        trialEligible: false,
+        workspaces: ONE_WORKSPACE,
+        urlQuery: `paid_intent=pi_open2${terminalStatus}1234`,
+        slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+        paidIntentHandler: (_id, callIndex) => {
+          pollCalls = callIndex;
+          if (callIndex === 1) {
+            return {
+              status: 200,
+              body: {
+                intentId: `pi_open2${terminalStatus}1234`,
+                status: "checkout_open",
+                slug: "acme-labs",
+                tier: "team",
+                interval: "year",
+                seatCount: 2,
+              },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              intentId: `pi_open2${terminalStatus}1234`,
+              status: terminalStatus,
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        },
+      });
+
+      await expect(
+        page.getByText(
+          "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(
+          "acme-labs.open-artifacts.app is held for your checkout",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Continue to checkout" }),
+      ).toBeEnabled();
+      expect(new URL(page.url()).searchParams.get("paid_intent")).toBe(
+        `pi_open2${terminalStatus}1234`,
+      );
+
+      // Next poll delivers verified terminal outcome -> swaps banner to bad alert, clears URL, clears resume, stops polling
+      await page.clock.runFor(5000);
+      const alertBanner = page.locator(".nt.bad");
+      await expect(alertBanner).toBeVisible();
+      await expect(alertBanner).toContainText(
+        "Checkout was cancelled. Your address isn't charged; pick a plan to try again.",
+      );
+      await expect(
+        page.getByText(
+          "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+        ),
+      ).toHaveCount(0);
+      expect(new URL(page.url()).search).toBe("");
+      await expect(
+        page.getByText("acme-labs.open-artifacts.app is already taken."),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Continue to checkout" }),
+      ).toBeDisabled();
+
+      expect(pollCalls).toBe(2);
+      await page.clock.runFor(15000);
+      expect(pollCalls).toBe(2);
+      expect(violations).toEqual([]);
+    }
+  });
+
+  test("Background polling on checkout_open stops cleanly on Back to workspaces, Sign out, and Continue to checkout", async ({
+    page,
+  }) => {
+    // 1. Back to workspaces stops polling and clears URL
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let callsBack = 0;
+    const v1 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_stop_back12345678&cancelled=1",
+      paidIntentHandler: () => {
+        callsBack += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_stop_back12345678",
+            status: "checkout_open",
+            slug: "acme-labs",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          },
+        };
+      },
+    });
+    await expect(
+      page.getByText(
+        "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+      ),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Back to workspaces" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Welcome back" }),
+    ).toBeVisible();
+    expect(new URL(page.url()).search).toBe("");
+    expect(callsBack).toBe(1);
+    await page.clock.runFor(15000);
+    expect(callsBack).toBe(1);
+    expect(v1).toEqual([]);
+
+    // 2. Sign out stops polling and clears URL
+    let callsSignOut = 0;
+    const v2 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_stop_out123456789&cancelled=1",
+      paidIntentHandler: () => {
+        callsSignOut += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_stop_out123456789",
+            status: "checkout_open",
+            slug: "acme-labs",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          },
+        };
+      },
+    });
+    await expect(
+      page.getByText(
+        "Your checkout is still open. Resume it below, or stay here if you already completed payment.",
+      ),
+    ).toBeVisible();
+    await page.locator(".pmw-signout").click();
+    await expect(
+      page.getByRole("heading", { name: "Sign up or log in" }),
+    ).toBeVisible();
+    expect(new URL(page.url()).search).toBe("");
+    expect(callsSignOut).toBe(1);
+    await page.clock.runFor(15000);
+    expect(callsSignOut).toBe(1);
+    expect(v2).toEqual([]);
+
+    // 3. Submitting Continue to checkout stops background polling immediately
+    let callsSubmit = 0;
+    let notifySent!: () => void;
+    const sent = new Promise<void>((r) => {
+      notifySent = r;
+    });
+    let resolveCheckout!: (res: {
+      status: number;
+      body: Record<string, unknown>;
+    }) => void;
+    const deferred = new Promise<{
+      status: number;
+      body: Record<string, unknown>;
+    }>((r) => {
+      resolveCheckout = r;
+    });
+    const v3 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_stop_sub123456789&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      paidIntentHandler: () => {
+        callsSubmit += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_stop_sub123456789",
+            status: "checkout_open",
+            slug: "acme-labs",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          },
+        };
+      },
+      checkoutHandler: () => {
+        notifySent();
+        return deferred;
+      },
+    });
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await sent;
+    expect(callsSubmit).toBe(1);
+    await page.clock.runFor(15000);
+    expect(callsSubmit).toBe(1);
+    resolveCheckout({
+      status: 201,
+      body: {
+        intentId: "pi_stop_sub123456789",
+        checkoutUrl: "https://checkout.stripe.com/c/pay/cs_stop_sub",
+        expiresAt: Date.now() + 30 * 60_000,
+      },
+    });
+    await expect(page.locator("#checkout-stub")).toBeVisible();
+    expect(v3).toEqual([]);
   });
 });

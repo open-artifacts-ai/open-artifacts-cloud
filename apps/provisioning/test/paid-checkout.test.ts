@@ -2807,6 +2807,103 @@ describe("Audit round 2 fixes: #1118 topology, Admin R12 recovery, referral remo
       expect(e.provisionInstall.created).toHaveLength(0);
     }
   });
+
+  it("Audit R3: GET /api/v1/signup/paid-intent/:id returns 503 unavailable when Billing throws, returns ok:false, or lacks getPaidSignupStatus, then fulfills 200 provisioning when Billing returns paid", async () => {
+    let mode: "throw" | "unavailable" | "paid" = "throw";
+    const e = makePaidEnv({
+      BILLING: makeBilling({
+        getPaidSignupStatus: async () => {
+          if (mode === "throw") {
+            throw new Error("billing RPC connection reset");
+          }
+          if (mode === "unavailable") {
+            return { ok: false, error: "unavailable" };
+          }
+          return {
+            ok: true,
+            status: "paid",
+            terminal: false,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: null,
+            cardFingerprintHash: "fp_r3_recovered",
+            paidAt: Date.now(),
+          };
+        },
+      }),
+    });
+    const auth = await mintSignupAuth(e.env, {
+      sub: "u-r3-billing-outage",
+      email: "r3-outage@acme.test",
+    });
+
+    const created = await postCheckout(
+      e.env,
+      {
+        slug: "r3-outage-ws",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth,
+      { ip: "192.0.2.170" },
+    );
+    expect(created.status).toBe(201);
+    const { intentId } = (await created.json()) as { intentId: string };
+
+    // 1. Billing throws -> 503 unavailable (never 200 checkout_open!) and hold preserved
+    mode = "throw";
+    const throwRes = await getIntent(e.env, intentId, auth);
+    expect(throwRes.status).toBe(503);
+    expect(throwRes.headers.get("cache-control")).toBe("no-store");
+    expect((await throwRes.json()) as unknown).toEqual({
+      error: { code: "unavailable", message: "billing_unavailable" },
+    });
+    expect(await hasActivePaidSlugHold(e.env, "r3-outage-ws")).toBe(true);
+
+    // 2. Billing returns { ok: false, error: "unavailable" } -> 503 unavailable and hold preserved
+    mode = "unavailable";
+    const unavailRes = await getIntent(e.env, intentId, auth);
+    expect(unavailRes.status).toBe(503);
+    expect(unavailRes.headers.get("cache-control")).toBe("no-store");
+    expect((await unavailRes.json()) as unknown).toEqual({
+      error: { code: "unavailable", message: "billing_unavailable" },
+    });
+    expect(await hasActivePaidSlugHold(e.env, "r3-outage-ws")).toBe(true);
+
+    // 3. Missing getPaidSignupStatus method on BILLING -> 503 unavailable and hold preserved
+    const savedBilling = e.env.BILLING;
+    e.env.BILLING = {
+      setTier: async () => ({ ok: false, error: "unavailable" }),
+    };
+    const missingRpcRes = await getIntent(e.env, intentId, auth);
+    expect(missingRpcRes.status).toBe(503);
+    expect((await missingRpcRes.json()) as unknown).toEqual({
+      error: { code: "unavailable", message: "billing_unavailable" },
+    });
+    expect(await hasActivePaidSlugHold(e.env, "r3-outage-ws")).toBe(true);
+    e.env.BILLING = savedBilling;
+
+    // 4. Next read when Billing recovers with status: "paid" -> fulfills and returns 200 provisioning
+    mode = "paid";
+    const paidRes = await getIntent(e.env, intentId, auth);
+    expect(paidRes.status).toBe(200);
+    const paidBody = (await paidRes.json()) as {
+      intentId: string;
+      status: string;
+      slug: string;
+      installId: string;
+    };
+    expect(paidBody).toMatchObject({
+      intentId,
+      status: "provisioning",
+      slug: "r3-outage-ws",
+    });
+    expect(paidBody.installId).toMatch(/^i[a-z0-9]{11}$/);
+    expect(e.provisionInstall.created).toHaveLength(1);
+  });
 });
 
 describe("GET /api/v1/config paidMultiWorkspace capability (#1175 Slice 4)", () => {
