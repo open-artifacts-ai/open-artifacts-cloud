@@ -486,6 +486,50 @@ for (const { w, theme } of [
       adaRow.getByRole("button", { name: "Resend email" }),
     ).toBeEnabled();
 
+    // (5) cloud#1168: Waitlist notes in Allowed, Declined, and Unsent + Allowed search filter.
+    await expect(
+      adaRow.getByText(
+        "Design partner team evaluating shared plan reviews for six engineers.",
+      ),
+    ).toBeVisible();
+    const priyaRow = allowed.getByRole("row", { name: /priya@foundry\.co/ });
+    await expect(priyaRow.locator(".oa-beta-nt")).toHaveClass(/\bclamp\b/);
+    await priyaRow.getByRole("button", { name: "more" }).click();
+    await expect(priyaRow.locator(".oa-beta-nt")).not.toHaveClass(/\bclamp\b/);
+    await priyaRow.getByRole("button", { name: "less" }).click();
+    await expect(priyaRow.locator(".oa-beta-nt")).toHaveClass(/\bclamp\b/);
+    await expect(
+      allowed
+        .getByRole("row", { name: /devon@brightloop\.co/ })
+        .getByText("No note"),
+    ).toBeVisible();
+    await expect(graceRow.getByText("Not from waitlist")).toBeVisible();
+
+    // Declined table shows Their note.
+    await page.getByRole("button", { name: /Show declined/ }).click();
+    const declined = page.getByTestId("beta-declined");
+    await expect(
+      declined.getByText("Testing solo note taking for personal bookmarks."),
+    ).toBeVisible();
+
+    // Allowed search filter matches note text and handles zero matches cleanly.
+    const allowedSearch = page.getByLabel("Search allowed entries and notes");
+    await allowedSearch.fill("synthesis sessions");
+    await expect(
+      allowed.getByRole("row", { name: /priya@foundry\.co/ }),
+    ).toBeVisible();
+    await expect(
+      allowed.getByRole("row", { name: /ada@lovelace\.dev/ }),
+    ).toHaveCount(0);
+    await allowedSearch.fill("no-match-anywhere");
+    await expect(
+      allowed.getByText("No allowed entries match that search."),
+    ).toBeVisible();
+    await allowedSearch.fill("");
+    await expect(
+      allowed.getByRole("row", { name: /ada@lovelace\.dev/ }),
+    ).toBeVisible();
+
     // No horizontal overflow at desktop or 390px mobile.
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,

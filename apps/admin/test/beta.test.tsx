@@ -47,7 +47,7 @@ it("shows the waitlist oldest first, the tiles and the intro; nav badge counts t
   ]);
   expect(screen.getByTestId("beta-tile-waiting")).toHaveTextContent("4");
   expect(screen.getByTestId("beta-tile-allowed")).toHaveTextContent(
-    "2 emails · 1 domain",
+    "4 emails · 1 domain",
   );
   expect(screen.getByTestId("beta-tile-today")).toHaveTextContent("7 of 20");
   expect(screen.getByTestId("beta-tile-mode")).toHaveTextContent("Invite");
@@ -87,9 +87,9 @@ it("a single Approve needs no confirm; it posts one sub and says we emailed them
     ).not.toContain("sam.rivera"),
   );
   // now in Allowed, from the waitlist
-  // ada (fixture) and now sam
+  // ada, priya, devon (fixtures) and now sam
   await waitFor(() =>
-    expect(screen.getAllByText(/from the waitlist/)).toHaveLength(2),
+    expect(screen.getAllByText(/from the waitlist/)).toHaveLength(4),
   );
 });
 
@@ -1256,4 +1256,192 @@ it("Staging QA card does not open or render an already-expired mint response", a
     vi.useRealTimers();
     openSpy.mockRestore();
   }
+});
+
+it("Allowed table shows Their note column with short note, clamped long note more/less, No note, and Not from waitlist", async () => {
+  renderApp("/beta");
+  const allowedTable = await screen.findByRole("table", { name: "Allowed" });
+  const headers = within(allowedTable)
+    .getAllByRole("columnheader")
+    .map((h) => h.textContent);
+  expect(headers).toEqual([
+    "Email or domain",
+    "Their note",
+    "Added by",
+    "Added",
+    "",
+  ]);
+
+  const adaRow = (
+    await within(allowedTable).findByText("ada@lovelace.dev")
+  ).closest("tr") as HTMLElement;
+  expect(
+    within(adaRow).getByText(
+      "Design partner team evaluating shared plan reviews for six engineers.",
+    ),
+  ).toBeInTheDocument();
+  expect(within(adaRow).queryByRole("button", { name: "more" })).toBeNull();
+
+  const priyaRow = within(allowedTable)
+    .getByText("priya@foundry.co")
+    .closest("tr") as HTMLElement;
+  expect(priyaRow.querySelector(".oa-beta-nt")?.className).toContain("clamp");
+  const moreBtn = within(priyaRow).getByRole("button", { name: "more" });
+  expect(moreBtn).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(moreBtn);
+  expect(priyaRow.querySelector(".oa-beta-nt")?.className).not.toContain(
+    "clamp",
+  );
+  const lessBtn = within(priyaRow).getByRole("button", { name: "less" });
+  expect(lessBtn).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(lessBtn);
+  expect(priyaRow.querySelector(".oa-beta-nt")?.className).toContain("clamp");
+
+  const devonRow = within(allowedTable)
+    .getByText("devon@brightloop.co")
+    .closest("tr") as HTMLElement;
+  expect(within(devonRow).getByText("No note")).toHaveClass("oa-beta-none");
+
+  const graceRow = within(allowedTable)
+    .getByText("grace@hopper.org")
+    .closest("tr") as HTMLElement;
+  expect(within(graceRow).getByText("Not from waitlist")).toHaveClass(
+    "oa-beta-none",
+  );
+
+  const domainRow = within(allowedTable)
+    .getByText("@northwind.io")
+    .closest("tr") as HTMLElement;
+  expect(within(domainRow).getByText("Not from waitlist")).toHaveClass(
+    "oa-beta-none",
+  );
+
+  // Approving a waiting person carries their note into the Allowed table.
+  const samWaitRow = (
+    await screen.findByText("sam.rivera@northwind.io")
+  ).closest("tr") as HTMLElement;
+  fireEvent.click(within(samWaitRow).getByRole("button", { name: "Approve" }));
+  await waitFor(() => {
+    const samAllowedRow = within(allowedTable)
+      .getByText("sam.rivera@northwind.io")
+      .closest("tr") as HTMLElement;
+    expect(
+      within(samAllowedRow).getByText(
+        "Status pages for our platform team, written by our agents.",
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+it("Allowed search filters by email, domain, note, and addedBy, and renders empty search message", async () => {
+  renderApp("/beta");
+  const allowedTable = await screen.findByRole("table", { name: "Allowed" });
+  await within(allowedTable).findByText("ada@lovelace.dev");
+  const search = screen.getByLabelText("Search allowed entries and notes");
+  expect(search).toHaveAttribute(
+    "placeholder",
+    "Search email, domain, or note",
+  );
+
+  // Match inside note text (case-insensitive, trimmed)
+  fireEvent.change(search, { target: { value: "  SYNTHESIS sessions  " } });
+  expect(
+    within(allowedTable).getByText("priya@foundry.co"),
+  ).toBeInTheDocument();
+  expect(within(allowedTable).queryByText("ada@lovelace.dev")).toBeNull();
+  expect(within(allowedTable).queryByText("grace@hopper.org")).toBeNull();
+
+  // Match by domain
+  fireEvent.change(search, { target: { value: "@northwind" } });
+  expect(within(allowedTable).getByText("@northwind.io")).toBeInTheDocument();
+  expect(within(allowedTable).queryByText("priya@foundry.co")).toBeNull();
+
+  // Match by email
+  fireEvent.change(search, { target: { value: "hopper.org" } });
+  expect(
+    within(allowedTable).getByText("grace@hopper.org"),
+  ).toBeInTheDocument();
+  expect(within(allowedTable).queryByText("@northwind.io")).toBeNull();
+
+  // Match by addedBy
+  fireEvent.change(search, { target: { value: "Leo Urbina" } });
+  expect(
+    within(allowedTable).getByText("ada@lovelace.dev"),
+  ).toBeInTheDocument();
+  expect(
+    within(allowedTable).getByText("grace@hopper.org"),
+  ).toBeInTheDocument();
+
+  // Zero-match state inside Allowed table
+  fireEvent.change(search, { target: { value: "no-such-entry-xyz" } });
+  const emptyCell = within(allowedTable).getByText(
+    "No allowed entries match that search.",
+  );
+  expect(emptyCell.tagName).toBe("TD");
+  expect(emptyCell).toHaveAttribute("colspan", "5");
+
+  // Clearing restores all rows
+  fireEvent.change(search, { target: { value: "" } });
+  expect(
+    within(allowedTable).getByText("ada@lovelace.dev"),
+  ).toBeInTheDocument();
+  expect(within(allowedTable).getByText("@northwind.io")).toBeInTheDocument();
+});
+
+it("Declined and Approved-not-emailed tables include Their note column with headers and Note toggle", async () => {
+  const failEmailFor = ["sub-sam"];
+  swap(createBetaMock({ failEmailFor }));
+  renderApp("/beta");
+
+  // Decline Maya (long note) and inspect Declined table headers and notes
+  const mayaRow = (await screen.findByText("maya@acme.com")).closest(
+    "tr",
+  ) as HTMLElement;
+  fireEvent.click(within(mayaRow).getByRole("button", { name: "Decline" }));
+  fireEvent.click(
+    within(await screen.findByRole("dialog")).getByRole("button", {
+      name: "Decline",
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Show declined (2)" }),
+  );
+  const declined = await screen.findByTestId("beta-declined");
+  expect(
+    within(declined)
+      .getAllByRole("columnheader")
+      .map((h) => h.textContent),
+  ).toEqual(["Email", "Joined", "Their note", ""]);
+  expect(
+    within(declined).getByText(
+      "Testing solo note taking for personal bookmarks.",
+    ),
+  ).toBeInTheDocument();
+  const declinedMaya = within(declined)
+    .getByText("maya@acme.com")
+    .closest("tr") as HTMLElement;
+  expect(declinedMaya.querySelector(".oa-beta-nt")?.className).toContain(
+    "clamp",
+  );
+  fireEvent.click(within(declinedMaya).getByRole("button", { name: "more" }));
+  expect(declinedMaya.querySelector(".oa-beta-nt")?.className).not.toContain(
+    "clamp",
+  );
+
+  // Approve Sam with failed email -> appears in Approved, not emailed with Their note
+  const samRow = (await screen.findByText("sam.rivera@northwind.io")).closest(
+    "tr",
+  ) as HTMLElement;
+  fireEvent.click(within(samRow).getByRole("button", { name: "Approve" }));
+  const unsent = await screen.findByTestId("beta-unsent");
+  expect(
+    within(unsent)
+      .getAllByRole("columnheader")
+      .map((h) => h.textContent),
+  ).toEqual(["Email", "Joined", "Their note", ""]);
+  expect(
+    within(unsent).getByText(
+      "Status pages for our platform team, written by our agents.",
+    ),
+  ).toBeInTheDocument();
 });

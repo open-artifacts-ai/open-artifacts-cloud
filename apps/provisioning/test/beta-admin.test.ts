@@ -481,6 +481,140 @@ describe("the allow list", () => {
     expect(items[0]).toMatchObject({ kind: "domain", addedBy: "y" });
   });
 
+  it("joins waitlist notes on approved allowlist rows with deterministic tie-breaking and null for direct/domain/empty", async () => {
+    const env = envWith();
+    await db.batch([
+      // 1. Approved waitlist person with note
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-noted', 'noted@acme.com', 'Building shared review pages.', 100, 'approved', 'admin@example.com', 500)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('noted@acme.com', 'admin@example.com', 500)",
+      ),
+      // 2. Approved waitlist person with null note
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-null', 'nonote@acme.com', NULL, 100, 'approved', 'admin@example.com', 490)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('nonote@acme.com', 'admin@example.com', 490)",
+      ),
+      // 3. Approved waitlist person with whitespace-only note -> null
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-blank', 'blank@acme.com', '   \t\n  ', 100, 'approved', 'admin@example.com', 480)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('blank@acme.com', 'admin@example.com', 480)",
+      ),
+      // 4. Direct allowlist email (no approved waitlist row, even with a declined row present)
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-declined-only', 'direct@acme.com', 'Should not leak from declined row.', 100, 'declined', 'admin@example.com', 470)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('direct@acme.com', 'admin@example.com', 470)",
+      ),
+      // 5. Domain entry -> fromWaitlist: false, note: null
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('@acme.com', 'admin@example.com', 460)",
+      ),
+      // 6. Multiple rows: older declined + newer approved -> picks approved note
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-mix-dec', 'mixed@acme.com', 'Declined note must be ignored.', 100, 'declined', 'admin@example.com', 900)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-mix-app', 'mixed@acme.com', 'Approved row note.', 200, 'approved', 'admin@example.com', 450)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('mixed@acme.com', 'admin@example.com', 450)",
+      ),
+      // 7. Multiple approved rows with different decided_at -> picks latest decided_at
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-dup-1', 'multi@acme.com', 'Older approved note.', 100, 'approved', 'admin@example.com', 400)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-dup-2', 'multi@acme.com', 'Latest approved note.', 200, 'approved', 'admin@example.com', 440)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('multi@acme.com', 'admin@example.com', 440)",
+      ),
+      // 8. Multiple approved rows where newer has NULL note and older has note -> prefers non-empty note
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-pref-1', 'prefer@acme.com', 'Preserved note from earlier approval.', 100, 'approved', 'admin@example.com', 300)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-pref-2', 'prefer@acme.com', NULL, 200, 'approved', 'admin@example.com', 430)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('prefer@acme.com', 'admin@example.com', 430)",
+      ),
+      // 9. Exact timestamp tie -> deterministic sub DESC tie-breaker
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-tie-a', 'tie@acme.com', 'Note A', 200, 'approved', 'admin@example.com', 420)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_waitlist (sub, email, note, joined_at, status, decided_by, decided_at) VALUES ('sub-tie-b', 'tie@acme.com', 'Note B', 200, 'approved', 'admin@example.com', 420)",
+      ),
+      db.prepare(
+        "INSERT INTO signup_allowlist VALUES ('tie@acme.com', 'admin@example.com', 420)",
+      ),
+    ]);
+
+    const { items } = (await call(env, ADMIN_P, "GET", "/allowlist")).body as {
+      items: {
+        entry: string;
+        kind: string;
+        fromWaitlist: boolean;
+        note: string | null;
+      }[];
+    };
+    const byEntry = new Map(items.map((i) => [i.entry, i]));
+
+    expect(byEntry.get("noted@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: "Building shared review pages.",
+    });
+    expect(byEntry.get("nonote@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: null,
+    });
+    expect(byEntry.get("blank@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: null,
+    });
+    expect(byEntry.get("direct@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: false,
+      note: null,
+    });
+    expect(byEntry.get("@acme.com")).toMatchObject({
+      kind: "domain",
+      fromWaitlist: false,
+      note: null,
+    });
+    expect(byEntry.get("mixed@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: "Approved row note.",
+    });
+    expect(byEntry.get("multi@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: "Latest approved note.",
+    });
+    expect(byEntry.get("prefer@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: "Preserved note from earlier approval.",
+    });
+    expect(byEntry.get("tie@acme.com")).toMatchObject({
+      kind: "email",
+      fromWaitlist: true,
+      note: "Note B",
+    });
+  });
+
   it("normalizes to lower(trim()) before validating and inserting", async () => {
     const env = envWith();
     const r = await call(env, ADMIN_P, "POST", "/allowlist", {

@@ -95,11 +95,36 @@ export function createBetaMock(
         .sort((a, b) => a.joinedAt - b.joinedAt);
       return HttpResponse.json({ items });
     }),
-    http.get("*/api/v1/beta/allowlist", () =>
-      HttpResponse.json({
-        items: [...allowed].sort((a, b) => b.addedAt - a.addedAt),
-      }),
-    ),
+    http.get("*/api/v1/beta/allowlist", () => {
+      const items = [...allowed]
+        .sort((a, b) => b.addedAt - a.addedAt || a.entry.localeCompare(b.entry))
+        .map((a) => {
+          const approved = wait
+            .filter(
+              (w) =>
+                w.email.toLowerCase() === a.entry && w.status === "approved",
+            )
+            .sort((x, y) => {
+              const xHas = (x.note?.trim() ?? "") !== "" ? 0 : 1;
+              const yHas = (y.note?.trim() ?? "") !== "" ? 0 : 1;
+              if (xHas !== yHas) return xHas - yHas;
+              const d = (y.decidedAt ?? 0) - (x.decidedAt ?? 0);
+              if (d !== 0) return d;
+              const j = y.joinedAt - x.joinedAt;
+              if (j !== 0) return j;
+              return x.sub < y.sub ? 1 : x.sub > y.sub ? -1 : 0;
+            });
+          if (approved.length > 0) {
+            const top = approved[0];
+            const note = top?.note && top.note.trim() !== "" ? top.note : null;
+            return { ...a, fromWaitlist: true, note };
+          }
+          const note =
+            a.fromWaitlist && a.note && a.note.trim() !== "" ? a.note : null;
+          return { ...a, note };
+        });
+      return HttpResponse.json({ items });
+    }),
     http.post("*/api/v1/beta/waitlist/approve", async ({ request }) => {
       const { subs } = (await request.json()) as { subs: string[] };
       const results: ApproveResult["results"] = [];
@@ -117,6 +142,8 @@ export function createBetaMock(
         w.status = "approved";
         w.decidedBy = "admin@example.com";
         w.decidedAt = now();
+        w.decidedBy = "admin@example.com";
+        w.decidedAt = now();
         if (!allowed.some((a) => a.entry === w.email))
           allowed.unshift({
             entry: w.email,
@@ -124,6 +151,7 @@ export function createBetaMock(
             addedBy: "admin@example.com",
             addedAt: now(),
             fromWaitlist: true,
+            note: w.note && w.note.trim() !== "" ? w.note : null,
           });
         const fail = o.failEmailFor?.includes(sub);
         w.emailedAt = fail ? null : now();
@@ -190,6 +218,7 @@ export function createBetaMock(
           addedBy: "admin@example.com",
           addedAt: now(),
           fromWaitlist: false,
+          note: null,
         });
         if (e.startsWith("@")) {
           results.push({
@@ -223,6 +252,8 @@ export function createBetaMock(
           continue;
         }
         w.status = "approved";
+        w.decidedBy = "admin@example.com";
+        w.decidedAt = now();
         if (!sendEmail) {
           results.push({ entry: e, approved: true });
           continue;

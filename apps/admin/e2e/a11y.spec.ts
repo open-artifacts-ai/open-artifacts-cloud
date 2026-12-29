@@ -137,6 +137,15 @@ for (const theme of ["light", "dark"])
         "Couldn't send invite email (rate limited). Try again.",
       );
 
+      // Expand Declined table and long note on Allowed so cloud#1168 surfaces are audited by axe.
+      await page.getByRole("button", { name: /Show declined/ }).click();
+      await expect(page.getByTestId("beta-declined")).toBeVisible();
+      const priyaRow = allowed.getByRole("row", { name: /priya@foundry\.co/ });
+      await priyaRow.getByRole("button", { name: "more" }).click();
+      await expect(
+        priyaRow.getByRole("button", { name: "less" }),
+      ).toBeVisible();
+
       // Staging QA card minted state also passes axe in light & dark at 1280 & 390.
       await page.evaluate(() => {
         window.open = () => null;
@@ -150,6 +159,14 @@ for (const theme of ["light", "dark"])
       await settled(page);
       const vMinted = await axeViolations(page);
       expect(vMinted, vMinted.join("\n")).toEqual([]);
+
+      // Allowed search zero-match state also passes axe.
+      await page
+        .getByLabel("Search allowed entries and notes")
+        .fill("no-match-anywhere");
+      await expect(
+        allowed.getByText("No allowed entries match that search."),
+      ).toBeVisible();
 
       // Staging QA card expired state also passes axe in light & dark at 1280 & 390.
       await page.clock.fastForward(65_000);

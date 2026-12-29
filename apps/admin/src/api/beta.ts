@@ -34,6 +34,7 @@ export type Allowed = {
   addedBy: string;
   addedAt: number;
   fromWaitlist: boolean;
+  note: string | null;
 };
 export type ApproveResult = {
   results: {
