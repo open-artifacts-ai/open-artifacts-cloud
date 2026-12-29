@@ -51,7 +51,10 @@ type Scenario = {
     req: CheckoutRequest,
   ) =>
     | { status: number; body: Record<string, unknown> }
-    | Promise<{ status: number; body: Record<string, unknown> }>;
+    | { abort: true }
+    | Promise<
+        { status: number; body: Record<string, unknown> } | { abort: true }
+      >;
   checkoutRequests?: CheckoutRequest[];
   paidIntentHandler?: (
     intentId: string,
@@ -163,6 +166,7 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
       sc.checkoutRequests?.push(captured);
       if (sc.checkoutHandler) {
         const res = await sc.checkoutHandler(captured);
+        if ("abort" in res) return route.abort("failed");
         return json(res.body, res.status);
       }
       return json(
@@ -1971,6 +1975,410 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
       },
     });
     await expect(page.locator("#checkout-stub")).toBeVisible();
+    expect(v3).toEqual([]);
+  });
+});
+
+test.describe("Audit R4 resume-race poll restart on non-navigating POST failure", () => {
+  test("503 resume race (already_paid): restarts polling after 503 unavailable -> provisioning -> ready -> opens workspace", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    let pollCalls = 0;
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_race_503_1234&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        pollCalls = callIndex;
+        if (callIndex === 1) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_race_503_1234",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+            },
+          };
+        }
+        if (callIndex === 2) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_race_503_1234",
+              status: "provisioning",
+              slug: "acme-labs",
+              tier: "team",
+              interval: "year",
+              seatCount: 2,
+              installId: "i00000000031",
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_race_503_1234",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "team",
+            interval: "year",
+            seatCount: 2,
+            installId: "i00000000031",
+          },
+        };
+      },
+      checkoutHandler: () => ({
+        status: 503,
+        body: { error: { code: "unavailable" } },
+      }),
+    });
+
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    const submitBtn = page.getByRole("button", {
+      name: "Continue to checkout",
+    });
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+
+    await expect(
+      page.getByText(
+        "Checkout is temporarily unavailable. Please try again in a moment.",
+      ),
+    ).toBeVisible();
+    expect(pollCalls).toBe(1);
+
+    // Polling restarted cleanly -> next tick sees provisioning
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+    expect(pollCalls).toBe(2);
+
+    // Subsequent tick sees ready -> opens workspace via POST /auth/open { installId }
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000031" });
+    expect(new URL(page.url()).search).toBe("");
+    releaseOpen();
+    expect(violations).toEqual([]);
+  });
+
+  test("Rejected POST (network error) resume race: restarts polling -> provisioning -> ready -> opens workspace", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    let pollCalls = 0;
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_race_net_1234&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        pollCalls = callIndex;
+        if (callIndex === 1) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_race_net_1234",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+            },
+          };
+        }
+        if (callIndex === 2) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_race_net_1234",
+              status: "provisioning",
+              slug: "acme-labs",
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+              installId: "i00000000032",
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_race_net_1234",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: "i00000000032",
+          },
+        };
+      },
+      checkoutHandler: () => ({ abort: true }),
+    });
+
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+
+    await expect(
+      page.getByText(
+        "Checkout is temporarily unavailable. Please try again in a moment.",
+      ),
+    ).toBeVisible();
+    expect(pollCalls).toBe(1);
+
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+    expect(pollCalls).toBe(2);
+
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000032" });
+    expect(new URL(page.url()).search).toBe("");
+    releaseOpen();
+    expect(violations).toEqual([]);
+  });
+
+  test("Invalid checkoutUrl restarts polling, while Back to workspaces and Sign out during in-flight failing POST keep polling stopped", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // 1. 201 with unsafe checkoutUrl is a non-navigating failure -> restarts polling
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    let callsUnsafe = 0;
+    const v1 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_race_url_1234&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        callsUnsafe = callIndex;
+        if (callIndex === 1) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_race_url_1234",
+              status: "checkout_open",
+              slug: "acme-labs",
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_race_url_1234",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: "i00000000033",
+          },
+        };
+      },
+      checkoutHandler: () => ({
+        status: 201,
+        body: {
+          intentId: "pi_race_url_1234",
+          checkoutUrl: "http://insecure.example/pay",
+          expiresAt: Date.now() + 30 * 60_000,
+        },
+      }),
+    });
+
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await expect(
+      page.getByText(
+        "Checkout is temporarily unavailable. Please try again in a moment.",
+      ),
+    ).toBeVisible();
+    expect(callsUnsafe).toBe(1);
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000033" });
+    releaseOpen();
+    expect(v1).toEqual([]);
+
+    // 2. Back to workspaces during in-flight 503 POST keeps polling stopped after 503 resolves
+    let callsBack = 0;
+    let notifyBackSent!: () => void;
+    const backSent = new Promise<void>((r) => {
+      notifyBackSent = r;
+    });
+    let resolveBack!: (res: {
+      status: number;
+      body: Record<string, unknown>;
+    }) => void;
+    const deferredBack = new Promise<{
+      status: number;
+      body: Record<string, unknown>;
+    }>((r) => {
+      resolveBack = r;
+    });
+    const v2 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_stale_503_bk1&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      paidIntentHandler: () => {
+        callsBack += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_stale_503_bk1",
+            status: "checkout_open",
+            slug: "acme-labs",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          },
+        };
+      },
+      checkoutHandler: () => {
+        notifyBackSent();
+        return deferredBack;
+      },
+    });
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    const backResp = page.waitForResponse((r) =>
+      r.url().includes("/api/v1/signup/paid-checkout"),
+    );
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await backSent;
+    await page.getByRole("button", { name: "Back to workspaces" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Welcome back" }),
+    ).toBeVisible();
+    resolveBack({ status: 503, body: { error: { code: "unavailable" } } });
+    await backResp;
+    expect(callsBack).toBe(1);
+    await page.clock.runFor(15000);
+    expect(callsBack).toBe(1);
+    expect(v2).toEqual([]);
+
+    // 3. Sign out during in-flight 503 POST keeps polling stopped after 503 resolves
+    let callsOut = 0;
+    let notifyOutSent!: () => void;
+    const outSent = new Promise<void>((r) => {
+      notifyOutSent = r;
+    });
+    let resolveOut!: (res: {
+      status: number;
+      body: Record<string, unknown>;
+    }) => void;
+    const deferredOut = new Promise<{
+      status: number;
+      body: Record<string, unknown>;
+    }>((r) => {
+      resolveOut = r;
+    });
+    const v3 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_stale_503_so1&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      paidIntentHandler: () => {
+        callsOut += 1;
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_stale_503_so1",
+            status: "checkout_open",
+            slug: "acme-labs",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          },
+        };
+      },
+      checkoutHandler: () => {
+        notifyOutSent();
+        return deferredOut;
+      },
+    });
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    const outResp = page.waitForResponse((r) =>
+      r.url().includes("/api/v1/signup/paid-checkout"),
+    );
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await outSent;
+    await page.locator(".pmw-signout").click();
+    await expect(
+      page.getByRole("heading", { name: "Sign up or log in" }),
+    ).toBeVisible();
+    resolveOut({ status: 503, body: { error: { code: "unavailable" } } });
+    await outResp;
+    expect(callsOut).toBe(1);
+    await page.clock.runFor(15000);
+    expect(callsOut).toBe(1);
     expect(v3).toEqual([]);
   });
 });

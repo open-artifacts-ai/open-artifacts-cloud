@@ -592,6 +592,12 @@ export const CLIENT_JS = String.raw`(function () {
     if (msg) refs.paidErr.appendChild(note("bad", msg));
   }
 
+  function resumePaidPollIfActive() {
+    if (S.view !== "paid-create" || S.paidSubmitting || !S.paidIntentId || !S.paidIntent || !S.paidIntent.intentId) return;
+    var st = S.paidIntent.status;
+    if (st === "checkout_open" || st === "pending_checkout") startPaidPoll();
+  }
+
   function submitPaidCheckout() {
     if (S.paidSubmitting || !canPaidCheckout()) return;
     stopPoll();
@@ -628,15 +634,18 @@ export const CLIENT_JS = String.raw`(function () {
         S.availSlug = slug;
         S.paidErr = "That address is already taken. Try a different one.";
         paintPaidAvail();
+        resumePaidPollIfActive();
         return;
       }
       if (r.code && CREATE_ERR[r.code]) {
         S.paidErr = CREATE_ERR[r.code];
         paintPaidSubmit();
+        resumePaidPollIfActive();
         return;
       }
       S.paidErr = "Checkout is temporarily unavailable. Please try again in a moment.";
       paintPaidSubmit();
+      resumePaidPollIfActive();
     }, function () {
       if (seq !== S.paidCheckoutSeq || !S.paidSubmitting) return;
       S.paidSubmitting = false;
@@ -644,6 +653,7 @@ export const CLIENT_JS = String.raw`(function () {
       resetTurnstile();
       S.paidErr = "Checkout is temporarily unavailable. Please try again in a moment.";
       paintPaidSubmit();
+      resumePaidPollIfActive();
     });
   }
 
