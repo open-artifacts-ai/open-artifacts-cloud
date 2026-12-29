@@ -385,6 +385,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(
         page.getByRole("heading", { name: "Choose your address" }),
       ).toBeVisible();
+      await expect(page.locator("#slug")).toHaveValue("acme");
 
       await page.locator("#slug").fill("ws-two");
       await page.clock.runFor(350);
@@ -505,6 +506,7 @@ test("1-workspace user with canCreate: true lands on Choose a workspace, can mov
   // Create a 2nd workspace and confirm POST /auth/open receives its new installId.
   await createBtn.click();
   const input = page.locator("#slug");
+  await expect(input).toHaveValue("acme");
   await input.fill("qa-two");
   const submit = page.getByRole("button", { name: "Create my workspace" });
   await expect(submit).toBeEnabled();
@@ -584,6 +586,7 @@ test("prod mode (workspaceChooser: false) after a 202 create polls plain /api/v1
   await expect(
     page.getByRole("heading", { name: "Choose your address" }),
   ).toBeVisible();
+  await expect(page.locator("#slug")).toHaveValue("acme");
   await page.locator("#slug").fill("prod-one");
   await page.clock.runFor(350);
   const submit = page.getByRole("button", { name: "Create my workspace" });
