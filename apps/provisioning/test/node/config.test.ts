@@ -220,6 +220,7 @@ describe("wrangler.jsonc", () => {
             : "{{SIGNUPS_ENABLED_STAGING}}",
         );
         expect(e.vars.SHARED_NEW_SIGNUPS).toBe("1");
+        expect(e.vars.SHARED_ONLY).toBe("1");
         // #1118: FLEET_CANARY matches scheduler's per-env canary for admission checks.
         const schedulerCfg = JSON.parse(
           strip(readFileSync(join(app, "../scheduler/wrangler.jsonc"), "utf8")),

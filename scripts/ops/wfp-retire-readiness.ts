@@ -3,9 +3,11 @@
 //
 // Proves every prerequisite before removing dispatch_namespaces bindings or
 // deleting an empty dispatch namespace:
-//   0. Account ID and dispatch namespace match .github/hosted/<env>.json, and
-//      read-only D1 metadata confirms PLATFORM_DB_ID matches the exact target
-//      database name (`oa-s-platform` or `oa-p-platform`) and UUID.
+//   0. Account ID matches .github/hosted/<env>.json (and dispatch_namespace,
+//      when still present, matches the target namespace; once retired/omitted
+//      it defaults to DISPATCH_NAMESPACES[env]), and read-only D1 metadata
+//      confirms PLATFORM_DB_ID matches the exact target database name
+//      (`oa-s-platform` or `oa-p-platform`) and UUID.
 //   1. Zero non-deleted `dedicated` installs (ordinary, retained/untracked
 //      fixtures, and disposable fixtures).
 //   2. Zero open platform jobs (status not in done/failed/cancelled/canceled).
@@ -259,7 +261,13 @@ export function loadHostedConfig(
   }
   const obj = raw as Record<string, unknown> | null;
   const accountId = obj?.account_id;
-  const dispatchNamespace = obj?.dispatch_namespace;
+  const hasDispatchNamespace =
+    obj !== null &&
+    typeof obj === "object" &&
+    Object.hasOwn(obj, "dispatch_namespace");
+  const dispatchNamespace = hasDispatchNamespace
+    ? obj.dispatch_namespace
+    : DISPATCH_NAMESPACES[env];
   const appZone = obj?.app_zone;
   const contentZone = obj?.content_zone;
   if (typeof accountId !== "string" || !HEX32_RE.test(accountId))

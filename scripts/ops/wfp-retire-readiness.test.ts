@@ -1,4 +1,11 @@
-import { readdirSync, readFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -1752,6 +1759,44 @@ describe("verifyPlatformDatabase, readOnlyDispatchNamespace & CLI run()", () => 
       queryCalls: 0,
       nsCalls: 0,
     });
+  });
+
+  it("loadHostedConfig supports retired configs without dispatch_namespace and rejects wrong present values", () => {
+    for (const env of ["staging", "prod"] as const) {
+      const real = loadHostedConfig(env);
+      expect(real.dispatchNamespace).toBe(DISPATCH_NAMESPACES[env]);
+      expect(real.appZone).toBe(ENV_ZONES[env].app);
+      expect(real.contentZone).toBe(ENV_ZONES[env].content);
+    }
+    const dir = mkdtempSync(join(tmpdir(), "oa-wfp-cfg-"));
+    try {
+      const base = {
+        account_id: HOSTED_ACCOUNT_ID,
+        app_zone: ENV_ZONES.prod.app,
+        content_zone: ENV_ZONES.prod.content,
+      };
+      // Absent dispatch_namespace (retired config) -> defaults to DISPATCH_NAMESPACES[env].
+      writeFileSync(join(dir, "prod.json"), JSON.stringify(base));
+      expect(loadHostedConfig("prod", dir).dispatchNamespace).toBe("oa-prod");
+      // Explicit matching dispatch_namespace -> accepted.
+      writeFileSync(
+        join(dir, "prod.json"),
+        JSON.stringify({ ...base, dispatch_namespace: "oa-prod" }),
+      );
+      expect(loadHostedConfig("prod", dir).dispatchNamespace).toBe("oa-prod");
+      // Present but wrong values -> fail closed.
+      for (const bad of [null, "", "oa-staging", 123]) {
+        writeFileSync(
+          join(dir, "prod.json"),
+          JSON.stringify({ ...base, dispatch_namespace: bad }),
+        );
+        expect(() => loadHostedConfig("prod", dir), String(bad)).toThrow(
+          ReadinessError,
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("run() returns exitCode 0 when ready, 1 when blocked or D1 reply is malformed, asserts zero non-SELECT SQL and zero non-GET metadata/namespace HTTP", async () => {

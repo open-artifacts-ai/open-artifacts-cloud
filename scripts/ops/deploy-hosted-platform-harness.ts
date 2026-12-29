@@ -290,9 +290,27 @@ export function schedulerBindings(
     ...wiring,
     { type: "d1", name: "PLATFORM_DB", id: DB },
     {
-      type: "dispatch_namespace",
-      name: "DISPATCHER",
-      namespace: p === "s" ? "oa-staging" : "oa-prod",
+      type: "service",
+      name: "SHARED_TASKS",
+      service: `oa-${p}-shared-app`,
+      entrypoint: "SharedTasks",
+    },
+    ...(p === "s"
+      ? [
+          {
+            type: "service",
+            name: "REDLINE_TASKS",
+            service: "oa-s-redline-app",
+            entrypoint: "SharedTasks",
+          },
+          { type: "plain_text", name: "REDLINE_SHARED_RUNS", text: "1" },
+        ]
+      : []),
+    {
+      type: "service",
+      name: "TENANT_CONFIG",
+      service: `oa-${p}-provisioner`,
+      entrypoint: "TenantConfigService",
     },
     {
       type: "plain_text",
@@ -375,7 +393,18 @@ export const NEXT: Record<string, string> = {
   ]),
   "oa-p-dispatch": settings([
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
-    { type: "dispatch_namespace", name: "DISPATCHER", namespace: "oa-prod" },
+    {
+      type: "service",
+      name: "SHARED_APP",
+      service: "oa-p-shared-app",
+      entrypoint: "SharedGateway",
+    },
+    {
+      type: "service",
+      name: "TENANT_CONFIG",
+      service: "oa-p-provisioner",
+      entrypoint: "TenantConfigService",
+    },
     { type: "service", name: "AUTH_BROKER", service: "oa-p-auth-broker" },
     {
       type: "service",
@@ -393,7 +422,24 @@ export const NEXT: Record<string, string> = {
   ]),
   "oa-s-dispatch": settings([
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
-    { type: "dispatch_namespace", name: "DISPATCHER", namespace: "oa-staging" },
+    {
+      type: "service",
+      name: "SHARED_APP",
+      service: "oa-s-shared-app",
+      entrypoint: "SharedGateway",
+    },
+    {
+      type: "service",
+      name: "REDLINE_APP",
+      service: "oa-s-redline-app",
+      entrypoint: "RedlineGateway",
+    },
+    {
+      type: "service",
+      name: "TENANT_CONFIG",
+      service: "oa-s-provisioner",
+      entrypoint: "TenantConfigService",
+    },
     { type: "service", name: "AUTH_BROKER", service: "oa-s-auth-broker" },
     {
       type: "service",
@@ -453,11 +499,31 @@ export const provisionerSettings = (
 ) =>
   settings([
     { type: "d1", name: "PLATFORM_DB", id: DB },
+    { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
+    { type: "kv_namespace", name: "BROKER_REGISTRY", namespace_id: REG },
+    { type: "kv_namespace", name: "DIRECTORY_REGISTRY", namespace_id: DIRREG },
     {
-      type: "dispatch_namespace",
-      name: "DISPATCHER",
-      namespace: `oa-${env}`,
+      type: "service",
+      name: "SHARED_CONTROL",
+      service: `oa-${p}-scheduler`,
+      entrypoint: "SharedControl",
     },
+    ...(env === "staging"
+      ? [
+          {
+            type: "service",
+            name: "REDLINE_APP",
+            service: "oa-s-redline-app",
+            entrypoint: "RedlineGateway",
+          },
+          {
+            type: "service",
+            name: "REDLINE_CONTROL",
+            service: "oa-s-scheduler",
+            entrypoint: "RedlineControl",
+          },
+        ]
+      : []),
     { type: "r2_bucket", name: "RELEASES", bucket_name: `oa-${p}-releases` },
     { type: "send_email", name: "WELCOME_EMAIL" },
     {
@@ -498,6 +564,22 @@ export const provisioningBindings = (
   { type: "kv_namespace", name: "OAUTH_KV", namespace_id: OAUTH },
   // The install registry, read-only (#2520 / cross-instance sharing): both envs.
   { type: "kv_namespace", name: "BROKER_REGISTRY", namespace_id: REG },
+  {
+    type: "service",
+    name: "SHARED_SIGNUPS",
+    service: `oa-${p}-provisioner`,
+    entrypoint: "SharedSignups",
+  },
+  ...(env === "staging"
+    ? [
+        {
+          type: "service",
+          name: "REDLINE_TASKS",
+          service: "oa-s-redline-app",
+          entrypoint: "SharedTasks",
+        },
+      ]
+    : []),
   {
     type: "service",
     name: "PROVISIONER",
@@ -558,16 +640,7 @@ export const provisioningBindings = (
     };
   }),
   ...ratelimits(env),
-  // This fixture represents a platform before the App bootstrap.
-  ...varsOf("provisioning", env).filter(
-    (v) =>
-      ![
-        "SHARED_NEW_SIGNUPS",
-        "REDLINE_SHARED_RUNS",
-        "REDLINE_SHARED_ROLES",
-        "REDLINE_SHARED_INTERACTIVE",
-      ].includes(v.name),
-  ),
+  ...varsOf("provisioning", env),
   { type: "secret_text", name: "ADMIN_SESSION_KEY" },
   { type: "secret_text", name: "ADMIN_BROKER_KEY" },
   { type: "secret_text", name: "ADMIN_IDENTITIES" },
@@ -624,7 +697,6 @@ for (const [p, env] of [
     { type: "d1", name: "GATEWAY_DB", id: GDB },
     { type: "d1", name: "PLATFORM_DB", id: DB },
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
-    { type: "dispatch_namespace", name: "DISPATCHER", namespace: `oa-${env}` },
     { type: "send_email", name: "WELCOME_EMAIL" },
     {
       type: "service",
@@ -686,6 +758,8 @@ NEXT["oa-p-provisioning"] = settings(provisioningBindings());
 NEXT["oa-s-provisioning"] = settings(provisioningBindings("s", "staging"));
 
 export const ENV = {
+  // Both hosted environments run the bootstrapped shared-only runtime (cloud #990).
+  SHARED_RUNTIME_STAGE: "1",
   // The put's retry waits (#55) cost nothing here.
   PUT_RETRY_SLEEP: "0",
   // Not in CI by default (CI sets these, and prod there needs main).
@@ -766,6 +840,12 @@ export const tree = (configs: Record<string, string>) => {
   write(
     join(t, "packages/bundle/src/template.ts"),
     readFileSync(join(root, "packages/bundle/src/template.ts"), "utf8"),
+  );
+  // Provide the repo's provisioning wrangler by default so dispatcher_pre can
+  // read SHARED_ONLY even when a test overrides only another app's config.
+  write(
+    join(t, "apps/provisioning/wrangler.jsonc"),
+    readFileSync(join(root, "apps/provisioning/wrangler.jsonc"), "utf8"),
   );
   for (const [app, config] of Object.entries(configs))
     write(join(t, "apps", app, "wrangler.jsonc"), config);

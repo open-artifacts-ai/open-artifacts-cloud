@@ -158,3 +158,12 @@ Run by hand from `main` via **Actions > `hosted-backfill` > Run workflow** (`op:
 2. **Staging apply:** dispatch `hosted-backfill` with `op: byok-key`, `env: staging`, `dry_run: false`. Re-run staging dry-run and confirm `would_backfill == 0`, `pending_check == 0`, and `failed_total == 0`.
 3. **Production dry-run:** dispatch `hosted-backfill` with `op: byok-key`, `env: prod`, `dry_run: true`. Confirm `failed_total == 0` and attach the aggregate counts to an Open Artifacts Ask card for owner approval.
 4. **Production apply (after Ask card approval):** dispatch `hosted-backfill` with `op: byok-key`, `env: prod`, `dry_run: false`, `confirm: "write prod"`. Re-run prod dry-run to confirm `would_backfill == 0`, `pending_check == 0`, and `failed_total == 0` before enabling `ai.byok` on production.
+
+## Workers for Platforms retirement (cloud #990)
+
+Both hosted environments (`staging` and `prod`) run in shared-only mode with Workers for Platforms (`dispatch_namespaces`) bindings removed from `apps/dispatch/wrangler.jsonc`, `apps/mcp-gateway/wrangler.jsonc`, `apps/provisioner/wrangler.jsonc`, and `apps/scheduler/wrangler.jsonc`, and `dispatch_namespace` omitted from `.github/hosted/{staging,prod}.json`:
+
+- `apps/provisioning/wrangler.jsonc` sets `SHARED_ONLY: "1"` in both `staging` and `prod`, refusing dedicated creates, dedicated lifecycle writes, and topology migrations to `dedicated` before admission (`409 invalid_state`, `"Dedicated hosting is disabled"`).
+- `apps/provisioner/wrangler.jsonc` sets `DISPATCH_NAMESPACE_RETIRED: "1"` in both `staging` and `prod`, so `purgeRetained` skips WfP script deletion cleanly while still deleting retained D1 databases, OAuth KV namespaces, and R2 buckets.
+- `scripts/ops/deploy-hosted-platform.sh` enforces that removing `dispatch_namespaces` is only accepted when `SHARED_RUNTIME_STAGE=1` and `provisioning` commits `SHARED_ONLY="1"`, and verifies zero `DISPATCHER` / `dispatch_namespace` bindings on read-back.
+- All `topology` D1/KV columns and optional `Env.DISPATCHER?: DispatchNamespace` fail-closed code paths remain intact and additive so re-enabling dedicated WfP in the future is a pure configuration change (re-adding `dispatch_namespaces`, removing `SHARED_ONLY` / `DISPATCH_NAMESPACE_RETIRED`, and restoring `dispatch_namespace` in `.github/hosted/<env>.json`).

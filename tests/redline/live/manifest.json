@@ -86,46 +86,6 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P13: create rl-p-<run> twice with one requestId: one job, one install, done (redline variant)"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P15: during the create: inventory mode null and public /healthz 404 until route"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P45: OIDC on /mcp: tools/list, get_world, get_install, delete_install refusal, upgrade_install"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P31: rollback of the rl-p install after an upgrade: the previous version"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P52: a failed upgrade stays forward (#1106): rl-f's health check is failed after the upload, and it stays on the new version"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P20: suspend: 503 paused page on both hosts within 120 s; inventory paused"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P21: resume: 200 within 120 s"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P22: delete, then restore: 503 closed page on both hosts, then serving"
-    },
-    {
-      "file": "live/provisioning.test.ts",
-      "name": "provisioning > P23: delete, then purge: 404; inventory deleted; no HOSTS key; the slug stays taken"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P24: rl-a and rl-b run the release under test (upgraded by the workflow, R5)"
     },
     {
@@ -142,10 +102,6 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P32: create rl-q-<run> below the floor: failed release_unverified, retry the same, R11 discards; slug free"
-    },
-    {
-      "file": "live/provisioning.test.ts",
       "name": "provisioning > P34: 400 unsigned broker authorize for i000000admin: 404s (429 past the IP limit); /auth/start still reaches Google"
     },
     {
@@ -155,6 +111,10 @@
     {
       "file": "live/provisioning.test.ts",
       "name": "provisioning > P38: both metadata documents: resource, authorization_endpoint, five scopes, S256"
+    },
+    {
+      "file": "live/provisioning.test.ts",
+      "name": "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, delete_install refusal, shared upgrade_install refusal)"
     },
     {
       "file": "live/provisioning.test.ts",

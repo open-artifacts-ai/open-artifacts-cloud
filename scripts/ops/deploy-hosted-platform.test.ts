@@ -4,8 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   CLIENT,
   clean,
-  DIRREG,
-  HOSTS,
   NEXT,
   noDeploy,
   OAUTH,
@@ -35,13 +33,6 @@ describe("deploy-hosted-platform.sh", () => {
     "bootstrapped %s runtime",
     (env) => {
       const p = env === "prod" ? "p" : "s";
-      const config = {
-        SHARED_APP: ["shared-app", "SharedGateway"],
-        TENANT_CONFIG: ["provisioner", "TenantConfigService"],
-        SHARED_SIGNUPS: ["provisioner", "SharedSignups"],
-        SHARED_CONTROL: ["scheduler", "SharedControl"],
-        SHARED_TASKS: ["shared-app", "SharedTasks"],
-      } as const;
       const exists = [
         ...SCHED_DEPS(p),
         `oa-${p}-shared-app`,
@@ -59,52 +50,6 @@ describe("deploy-hosted-platform.sh", () => {
           const key = `oa-${p}-${app}`;
           const settings = JSON.parse(NEXT[key] as string);
           const bindings = settings.result.bindings;
-          if (app === "provisioning")
-            bindings.push({
-              name: "SHARED_NEW_SIGNUPS",
-              type: "plain_text",
-              text: "1",
-            });
-          if (app === "provisioner") {
-            for (const [name, namespace_id] of Object.entries({
-              HOSTS,
-              BROKER_REGISTRY: REG,
-              DIRECTORY_REGISTRY: DIRREG,
-            })) {
-              bindings.push({ name, type: "kv_namespace", namespace_id });
-            }
-          }
-          if (env === "staging") {
-            for (const [name, service, entrypoint] of REDLINE[app])
-              bindings.push({ name, type: "service", service, entrypoint });
-            if (app === "scheduler" || app === "provisioning")
-              bindings.push({
-                name: "REDLINE_SHARED_RUNS",
-                type: "plain_text",
-                text: "1",
-              });
-            if (app === "provisioning") {
-              bindings.push({
-                name: "REDLINE_SHARED_ROLES",
-                type: "plain_text",
-                text: "1",
-              });
-              bindings.push({
-                name: "REDLINE_SHARED_INTERACTIVE",
-                type: "plain_text",
-                text: "1",
-              });
-            }
-          }
-          for (const name of names) {
-            const [worker, entrypoint] = config[name];
-            bindings.push({
-              name,
-              type: "service",
-              service: `oa-${p}-${worker}`,
-              entrypoint,
-            });
-          }
           const deploy = (configs?: Record<string, string>, runtime = stage) =>
             setup({
               configs,
@@ -118,10 +63,15 @@ describe("deploy-hosted-platform.sh", () => {
           const { bindings, deploy } = readback();
           const ok = deploy();
           expect(ok.code, ok.err).toBe(0);
-          bindings.at(-1).entrypoint = "WrongEntrypoint";
+          const targetName = names.at(-1);
+          const target = bindings.find(
+            (b: { name: string }) => b.name === targetName,
+          );
+          expect(target, targetName).toBeDefined();
+          target.entrypoint = "WrongEntrypoint";
           const bad = deploy();
           expect(bad.code).not.toBe(0);
-          expect(bad.err).toContain(`wrong ${env} ${names.at(-1)} binding`);
+          expect(bad.err).toContain(`wrong ${env} ${targetName} binding`);
         });
 
         it(`reads back ${app}'s red-line bindings, none on prod`, () => {
@@ -192,27 +142,14 @@ describe("deploy-hosted-platform.sh", () => {
         if (app === "provisioning") continue;
         it(`verifies ${app} without a namespace only on a shared-only tag`, () => {
           const { bindings, deploy } = readback();
-          const source = readFileSync(
-            join(root, "apps", app, "wrangler.jsonc"),
-            "utf8",
-          );
-          const tag = JSON.parse(stripJsonc(source));
-          delete tag.env[env].dispatch_namespaces;
-          const configs = {
-            [app]: JSON.stringify(tag),
-            provisioning: JSON.stringify({
-              env: { [env]: { vars: { SHARED_ONLY: "1" } } },
-            }),
-          };
-          const index = bindings.findIndex(
-            (b: { name: string }) => b.name === "DISPATCHER",
-          );
-          expect(index).toBeGreaterThanOrEqual(0);
-          const [old] = bindings.splice(index, 1);
-          const ok = deploy(configs);
+          const ok = deploy();
           expect(ok.code, ok.err).toBe(0);
-          bindings.push({ ...old, name: "STALE" });
-          const drift = deploy(configs);
+          bindings.push({
+            type: "dispatch_namespace",
+            name: "STALE",
+            namespace: `oa-${env}`,
+          });
+          const drift = deploy();
           expect(drift.code).not.toBe(0);
           expect(drift.err).toContain("DISPATCHER");
         });
@@ -227,7 +164,6 @@ describe("deploy-hosted-platform.sh", () => {
                 ),
               ),
             );
-            delete tag.env[env].dispatch_namespaces;
             for (const enabled of ["0", "1"]) {
               const refusal = deploy(
                 {
@@ -245,13 +181,14 @@ describe("deploy-hosted-platform.sh", () => {
                 refusal.log.some((line) => line.startsWith("wrapper ")),
               ).toBe(false);
             }
-            bindings.splice(
-              bindings.findIndex(
-                (b: { name: string }) => b.name === "DISPATCHER",
-              ),
-              1,
-            );
-            const missing = deploy();
+            // A tag that still declares DISPATCHER fails read-back when absent live.
+            tag.env[env].dispatch_namespaces = [
+              { binding: "DISPATCHER", namespace: `oa-${env}` },
+            ];
+            expect(
+              bindings.some((b: { name: string }) => b.name === "DISPATCHER"),
+            ).toBe(false);
+            const missing = deploy({ dispatch: JSON.stringify(tag) });
             expect(missing.code).not.toBe(0);
             expect(missing.err).toContain("DISPATCHER");
           });

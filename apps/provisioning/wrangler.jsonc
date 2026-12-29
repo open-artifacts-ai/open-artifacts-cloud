@@ -50,6 +50,8 @@
       },
       "vars": {
         "SHARED_NEW_SIGNUPS": "1",
+        // Workers for Platforms retired (cloud #990): refuse dedicated admissions and writes.
+        "SHARED_ONLY": "1",
         // Matches scheduler FLEET_CANARY so admission detects a shared-canary topology mismatch (#1118).
         "FLEET_CANARY": "i33m6mbc3zuz",
         "OA_ENV": "staging",
@@ -284,6 +286,8 @@
       "vars": {
         "OA_ENV": "prod",
         "SHARED_NEW_SIGNUPS": "1",
+        // Workers for Platforms retired (cloud #990): refuse dedicated admissions and writes.
+        "SHARED_ONLY": "1",
         // Matches scheduler FLEET_CANARY so admission detects a shared-canary topology mismatch (#1118).
         "FLEET_CANARY": "ifhx5rpmrhwh",
         // Prod PostHog project is on EU cloud (open-artifacts#2879); inert without POSTHOG_KEY.

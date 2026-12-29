@@ -19,7 +19,7 @@
 // bound here and in no other Worker (scripts/ops/deploy-platform-worker.sh
 // refuses any other app that names it). Messages are { signupId } only, so
 // the runtime dead-letter queue never holds an email, slug or sub.
-// DISPATCHER reaches an install's script before any HOSTS mapping (5.2 f).
+// DISPATCHER is retired (cloud #990): DISPATCH_NAMESPACE_RETIRED="1" skips WfP script deletion during retained-resource cleanup.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "compatibility_date": "2026-10-01",
@@ -67,7 +67,9 @@
         // The member index (#849 Slice 3): "1" gives installs MEMBER_HASH_KEY. Matches provisioning.
         "MEMBER_INDEX": "1",
         // The tier a self-serve row must carry (2.5 recheck); the API's value.
-        "SELF_SERVE_TIER": "trial"
+        "SELF_SERVE_TIER": "trial",
+        // Workers for Platforms retired (cloud #990): skip WfP script deletion in purgeRetained.
+        "DISPATCH_NAMESPACE_RETIRED": "1"
       },
       // FLEET_WAKE (cloud #264, src/manage.ts fleet_wake): every
       // ManageInstall job's end posts { jobId } to the scheduler's
@@ -143,9 +145,6 @@
           "id": "{{DIRECTORY_REGISTRY_ID_STAGING}}"
         }
       ],
-      "dispatch_namespaces": [
-        { "binding": "DISPATCHER", "namespace": "oa-staging" }
-      ],
       "d1_databases": [
         {
           "binding": "PLATFORM_DB",
@@ -205,7 +204,9 @@
         // The member index (#849 Slice 3): "1" gives installs MEMBER_HASH_KEY. Matches provisioning.
         "MEMBER_INDEX": "1",
         // The tier a self-serve row must carry (2.5 recheck); the API's value.
-        "SELF_SERVE_TIER": "trial"
+        "SELF_SERVE_TIER": "trial",
+        // Workers for Platforms retired (cloud #990): skip WfP script deletion in purgeRetained.
+        "DISPATCH_NAMESPACE_RETIRED": "1"
       },
       // billing's BillingProvisionerRpc entrypoint (#1568), how the provisioner
       // starts an install's 30-day no-card Solo trial. oa-p-billing must be
@@ -265,9 +266,6 @@
         "bindings": [{ "name": "JOB_WAIT", "class_name": "JobWait" }]
       },
       "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobWait"] }],
-      "dispatch_namespaces": [
-        { "binding": "DISPATCHER", "namespace": "oa-prod" }
-      ],
       "d1_databases": [
         {
           "binding": "PLATFORM_DB",
