@@ -3181,3 +3181,110 @@ describe("P27 staging inventory 503 mode_lag retry", () => {
     }
   });
 });
+
+describe("P23 purge inventory 503 mode_lag retry", () => {
+  const probe = (id: ProbeId) => {
+    const p = PROBES.find((x) => x.id === id);
+    if (!p) throw new Error(`missing probe ${id}`);
+    return p;
+  };
+
+  it("recovers from transient 503 mode_lag on /installs after purge and confirms both HOSTS keys gone", async () => {
+    const f = fakeApi();
+    let clock = 0;
+    let installsCalls = 0;
+    let inP23 = false;
+    const hostChecks = new Map<
+      string,
+      { installId: string | null; mode: string | null }
+    >();
+    const run = new Run(CONFIG, {
+      ...f.io,
+      now: () => clock,
+      wait: async (ms) => {
+        clock += ms;
+      },
+      fetch: (async (u: string, init?: RequestInit) => {
+        const url = String(u);
+        if (inP23 && url === `${CONFIG.inventory}/installs`) {
+          installsCalls++;
+          if (installsCalls <= 2)
+            return Response.json({ error: "mode_lag" }, { status: 503 });
+          const res = await f.io.fetch(u, init);
+          const body = (await res.clone().json()) as {
+            installs: { id: string; state: string; mode: string | null }[];
+          };
+          const row = body.installs.find((i) => i.id === run.s.rlp?.id);
+          expect(row).toMatchObject({ state: "deleted", mode: null });
+          return res;
+        }
+        if (inP23 && url.startsWith(`${CONFIG.inventory}/hosts?host=`)) {
+          const res = await f.io.fetch(u, init);
+          const host = new URL(url).searchParams.get("host") ?? "";
+          hostChecks.set(
+            host,
+            (await res.clone().json()) as {
+              installId: string | null;
+              mode: string | null;
+            },
+          );
+          return res;
+        }
+        return f.io.fetch(u, init);
+      }) as unknown as typeof fetch,
+    });
+
+    const failed = new Set<ProbeId>();
+    expect((await runProbe(probe("P13"), run, failed)).level).toBe("pass");
+    inP23 = true;
+    expect(await runProbe(probe("P23"), run, failed)).toEqual({
+      level: "pass",
+    });
+    expect(installsCalls).toBe(3);
+    const rlp = run.s.rlp;
+    expect(rlp).toBeDefined();
+    expect(hostChecks.get(rlp?.appHost ?? "")).toMatchObject({
+      installId: null,
+      mode: null,
+    });
+    expect(hostChecks.get(rlp?.contentHost ?? "")).toMatchObject({
+      installId: null,
+      mode: null,
+    });
+  });
+
+  it("fails cleanly when 503 mode_lag on /installs persists past the 75s deadline", async () => {
+    const f = fakeApi();
+    let clock = 0;
+    let installsCalls = 0;
+    let firstInstallsAt: number | undefined;
+    let inP23 = false;
+    const run = new Run(CONFIG, {
+      ...f.io,
+      now: () => clock,
+      wait: async (ms) => {
+        clock += ms;
+      },
+      fetch: (async (u: string, init?: RequestInit) => {
+        if (inP23 && String(u) === `${CONFIG.inventory}/installs`) {
+          if (firstInstallsAt === undefined) firstInstallsAt = clock;
+          installsCalls++;
+          return Response.json({ error: "mode_lag" }, { status: 503 });
+        }
+        return f.io.fetch(u, init);
+      }) as unknown as typeof fetch,
+    });
+
+    const failed = new Set<ProbeId>();
+    expect((await runProbe(probe("P13"), run, failed)).level).toBe("pass");
+    inP23 = true;
+    await expect(runProbe(probe("P23"), run, failed)).rejects.toThrow(
+      /inventory \/installs: status 503/,
+    );
+    expect(firstInstallsAt).toBeDefined();
+    const elapsed = clock - (firstInstallsAt ?? 0);
+    expect(installsCalls).toBeGreaterThan(1);
+    expect(elapsed).toBeGreaterThanOrEqual(72_000);
+    expect(elapsed).toBeLessThanOrEqual(75_000);
+  });
+});

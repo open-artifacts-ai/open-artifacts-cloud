@@ -145,29 +145,66 @@ export async function listInstalls(
       r.state === "suspended" ||
       (r.state !== "deleted" && (app !== null || content !== null));
     if (mapped || mustRoute) {
-      if (app === null || content === null)
-        return failInstalls("missing_route");
-      if (app.installId !== r.install_id || content.installId !== r.install_id)
-        return failInstalls("id_mismatch");
-      if (app.mode === "redirect" || content.mode === "redirect")
-        return failInstalls("redirect_route");
-      if (app.topology !== topology || content.topology !== topology)
-        return failInstalls("topology_mismatch");
-      if (
-        r.state === "deleted" &&
-        (app.mode === "serving" || content.mode === "serving")
-      )
-        return failInstalls("deleted_serving");
-      // Proven transient mode lag only: both keys exist, belong to this
-      // install, match topology, neither is redirect, and not deleted+serving.
-      // Keep scanning all rows so any hard integrity error on another row
-      // still outranks mode_lag and fails closed with 500 internal.
-      if (
-        app.mode !== content.mode ||
-        (r.serving_mode !== null && r.serving_mode !== app.mode) ||
-        (r.state === "suspended" && app.mode !== "paused")
-      )
-        hasModeLag = true;
+      if (app === null || content === null) {
+        const present = app ?? content;
+        // Mid-purge transient lag: purge deletes app_host and content_host
+        // independently in HOSTS KV. Only treat a single missing key as
+        // transient mode_lag when the install is deleting/deleted with both
+        // DB hostnames present, lifecycle serving_mode closed or null, and
+        // the remaining KV route is a valid closed route for this install
+        // and topology. Keep scanning all rows so any hard integrity error
+        // still outranks mode_lag.
+        if (
+          present !== null &&
+          (r.state === "deleting" || r.state === "deleted")
+        ) {
+          if (present.installId !== r.install_id)
+            return failInstalls("id_mismatch");
+          if (present.mode === "redirect")
+            return failInstalls("redirect_route");
+          if (present.topology !== topology)
+            return failInstalls("topology_mismatch");
+          if (r.state === "deleted" && present.mode === "serving")
+            return failInstalls("deleted_serving");
+          if (
+            r.app_host !== null &&
+            r.content_host !== null &&
+            (r.serving_mode === "closed" || r.serving_mode === null) &&
+            present.mode === "closed"
+          ) {
+            hasModeLag = true;
+          } else {
+            return failInstalls("missing_route");
+          }
+        } else {
+          return failInstalls("missing_route");
+        }
+      } else {
+        if (
+          app.installId !== r.install_id ||
+          content.installId !== r.install_id
+        )
+          return failInstalls("id_mismatch");
+        if (app.mode === "redirect" || content.mode === "redirect")
+          return failInstalls("redirect_route");
+        if (app.topology !== topology || content.topology !== topology)
+          return failInstalls("topology_mismatch");
+        if (
+          r.state === "deleted" &&
+          (app.mode === "serving" || content.mode === "serving")
+        )
+          return failInstalls("deleted_serving");
+        // Proven transient mode lag only: both keys exist, belong to this
+        // install, match topology, neither is redirect, and not deleted+serving.
+        // Keep scanning all rows so any hard integrity error on another row
+        // still outranks mode_lag and fails closed with 500 internal.
+        if (
+          app.mode !== content.mode ||
+          (r.serving_mode !== null && r.serving_mode !== app.mode) ||
+          (r.state === "suspended" && app.mode !== "paused")
+        )
+          hasModeLag = true;
+      }
     }
     const mode = mapped && app && app.mode !== "redirect" ? app.mode : null;
     // Shared versions in installs are maintenance snapshots. The reader
