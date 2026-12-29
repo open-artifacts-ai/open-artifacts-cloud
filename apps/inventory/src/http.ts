@@ -2,10 +2,10 @@
 export interface D1Like {
   prepare(sql: string): {
     bind(...values: unknown[]): {
-      all(): Promise<{ results?: unknown[] }>;
+      all(): Promise<{ success?: boolean; results?: unknown[] }>;
       run(): Promise<unknown>;
     };
-    all(): Promise<{ results?: unknown[] }>;
+    all(): Promise<{ success?: boolean; results?: unknown[] }>;
   };
 }
 

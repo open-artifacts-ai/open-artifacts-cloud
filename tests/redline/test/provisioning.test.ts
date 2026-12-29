@@ -3041,4 +3041,55 @@ describe("P27 staging inventory 503 mode_lag retry", () => {
     );
     expect(authedCalls).toBe(1);
   });
+
+  it("clamps P27 and Run.inventory('/installs') retry timeouts to remainingMs and refuses late 200 past 75s", async () => {
+    const f = fakeApi();
+    let clock = 0;
+    let authedCalls = 0;
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const run = new Run(CONFIG, {
+        ...f.io,
+        now: () => clock,
+        wait: async (ms) => {
+          clock += ms;
+        },
+        fetch: (async (u: string, init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (
+            String(u) === `${CONFIG.inventory}/installs` &&
+            auth?.startsWith("Bearer ") &&
+            auth !== `Bearer ${await f.io.jwt()}`
+          ) {
+            authedCalls++;
+            if (authedCalls === 1) {
+              clock = 70_000;
+              return Response.json({ error: "mode_lag" }, { status: 503 });
+            }
+            // Retry starts at 73,000 ms (remaining = 2,000 ms) and resolves late at 89,000 ms.
+            clock = 89_000;
+            return f.io.fetch(u, init);
+          }
+          return f.io.fetch(u, init);
+        }) as unknown as typeof fetch,
+      });
+      await expect(checkStagingInventory(run)).rejects.toThrow(
+        /P27 correct: want 200, got status 503/,
+      );
+      expect(authedCalls).toBe(2);
+      expect(timeoutSpy.mock.calls.map((c) => c[0])).toEqual([2_000]);
+
+      // Reset for Run.inventory("/installs")
+      clock = 0;
+      authedCalls = 0;
+      timeoutSpy.mockClear();
+      await expect(run.inventory("/installs")).rejects.toThrow(
+        /inventory \/installs: status 503/,
+      );
+      expect(authedCalls).toBe(2);
+      expect(timeoutSpy.mock.calls.map((c) => c[0])).toEqual([2_000]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
 });

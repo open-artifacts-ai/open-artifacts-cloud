@@ -49,13 +49,15 @@ describe("retryModeLag", () => {
     expect(sleeps).toEqual([3_000, 3_000]);
   });
 
-  it("stops at the deadline and returns the last 503 mode_lag if it persists", async () => {
+  it("stops before sleeping past the deadline and passes remainingMs to each retry", async () => {
     let clock = 0;
     const sleeps: number[] = [];
+    const seenRemaining: (number | undefined)[] = [];
     let calls = 0;
     const res = await retryModeLag(
-      async () => {
+      async (remainingMs) => {
         calls++;
+        seenRemaining.push(remainingMs);
         return MODE_LAG;
       },
       {
@@ -69,8 +71,154 @@ describe("retryModeLag", () => {
       },
     );
     expect(res).toEqual(MODE_LAG);
-    expect(calls).toBe(4);
-    expect(sleeps).toEqual([3_000, 3_000, 1_000]);
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([3_000, 3_000]);
+    expect(seenRemaining).toEqual([undefined, 4_000, 1_000]);
+  });
+
+  it("starts zero retries when the clock is already at or past the 75s deadline (75,000 ms / 75,100 ms)", async () => {
+    for (const elapsed of [75_000, 75_100]) {
+      let clock = 0;
+      const sleeps: number[] = [];
+      let calls = 0;
+      const res = await retryModeLag(
+        async () => {
+          calls++;
+          clock += elapsed;
+          return MODE_LAG;
+        },
+        {
+          now: () => clock,
+          wait: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+        },
+      );
+      expect(res, `elapsed=${elapsed}`).toEqual(MODE_LAG);
+      expect(calls, `elapsed=${elapsed}`).toBe(1);
+      expect(sleeps, `elapsed=${elapsed}`).toEqual([]);
+    }
+
+    // Also if wait itself oversleeps to 75,000 ms or 75,100 ms, zero retry starts.
+    for (const afterWait of [75_000, 75_100]) {
+      let clock = 0;
+      let calls = 0;
+      const res = await retryModeLag(
+        async () => {
+          calls++;
+          return calls === 1 ? MODE_LAG : OK;
+        },
+        {
+          now: () => clock,
+          wait: async () => {
+            clock = afterWait;
+          },
+        },
+      );
+      expect(res, `afterWait=${afterWait}`).toEqual(MODE_LAG);
+      expect(calls, `afterWait=${afterWait}`).toBe(1);
+    }
+  });
+
+  it("refuses a late 200 from an in-flight retry that finishes past the 75s deadline (e.g. 60s retry finishing at 89s)", async () => {
+    let clock = 0;
+    const seenRemaining: (number | undefined)[] = [];
+    let calls = 0;
+    const res = await retryModeLag(
+      async (remainingMs) => {
+        calls++;
+        seenRemaining.push(remainingMs);
+        if (calls === 1) {
+          clock = 26_000;
+          return MODE_LAG;
+        }
+        // Retry starts at 29,000 ms (remainingMs = 46,000), takes 60,000 ms -> finishes at 89,000 ms.
+        clock += 60_000;
+        return OK;
+      },
+      {
+        now: () => clock,
+        wait: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+    expect(res).toEqual(MODE_LAG);
+    expect(calls).toBe(2);
+    expect(seenRemaining).toEqual([undefined, 46_000]);
+  });
+
+  it("returns the last 503 mode_lag cleanly if a bounded retry aborts at or past the deadline, but rethrows earlier errors", async () => {
+    let clock = 0;
+    let calls = 0;
+    const timedOut = await retryModeLag(
+      async (remainingMs) => {
+        calls++;
+        if (calls === 1) {
+          clock = 70_000;
+          return MODE_LAG;
+        }
+        clock += remainingMs ?? 0;
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+      {
+        now: () => clock,
+        wait: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+    expect(timedOut).toEqual(MODE_LAG);
+    expect(calls).toBe(2);
+
+    let earlyClock = 0;
+    let earlyCalls = 0;
+    await expect(
+      retryModeLag(
+        async () => {
+          earlyCalls++;
+          if (earlyCalls === 1) return MODE_LAG;
+          earlyClock += 500;
+          throw new Error("boom before deadline");
+        },
+        {
+          now: () => earlyClock,
+          wait: async (ms) => {
+            earlyClock += ms;
+          },
+        },
+      ),
+    ).rejects.toThrow("boom before deadline");
+  });
+
+  it("accepts a retry 200 that finishes at or before the 75,000 ms deadline (74,900 ms and 75,000 ms)", async () => {
+    for (const finishAt of [74_900, 75_000]) {
+      let clock = 0;
+      const seenRemaining: (number | undefined)[] = [];
+      let calls = 0;
+      const res = await retryModeLag(
+        async (remainingMs) => {
+          calls++;
+          seenRemaining.push(remainingMs);
+          if (calls === 1) {
+            clock = 70_000;
+            return MODE_LAG;
+          }
+          clock = finishAt;
+          return OK;
+        },
+        {
+          now: () => clock,
+          wait: async (ms) => {
+            clock += ms;
+          },
+        },
+      );
+      expect(res, `finishAt=${finishAt}`).toEqual(OK);
+      expect(calls, `finishAt=${finishAt}`).toBe(2);
+      expect(seenRemaining, `finishAt=${finishAt}`).toEqual([undefined, 2_000]);
+    }
   });
 
   it("never retries 500 internal, 503 schema_missing, 503 unavailable, non-JSON, or 404", async () => {

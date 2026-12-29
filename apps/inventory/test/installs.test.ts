@@ -936,5 +936,88 @@ describe("GET /installs", () => {
       expect(delSrv.logs).toEqual(["inventory installs deleted_serving"]);
       assertNoSecrets(delSrv.logs);
     });
+
+    it("rejects malformed/non-array or explicitly failed D1 reads as 500 d1_error while preserving empty 200", async () => {
+      const schemaOk = {
+        results: [
+          { name: "installs" },
+          { name: "install_lifecycle" },
+          { name: "platform_state" },
+        ],
+      };
+      const dbWith = (untrackedRes: unknown, installsRes: unknown) => ({
+        prepare(sql: string) {
+          const stmt = () => ({
+            async all() {
+              if (sql === SCHEMA_SQL) return schemaOk;
+              if (sql === UNTRACKED_SQL) return untrackedRes;
+              if (sql === INSTALLS_SQL) return installsRes;
+              return { results: [] };
+            },
+            async run() {
+              return {};
+            },
+          });
+          return { bind: () => stmt(), ...stmt() };
+        },
+      });
+
+      const badCases: {
+        name: string;
+        untrackedRes: unknown;
+        installsRes: unknown;
+      }[] = [
+        {
+          name: "UNTRACKED_SQL returns {}",
+          untrackedRes: {},
+          installsRes: { success: true, results: [] },
+        },
+        {
+          name: "UNTRACKED_SQL returns { success: false, results: [] }",
+          untrackedRes: { success: false, results: [] },
+          installsRes: { success: true, results: [] },
+        },
+        {
+          name: "INSTALLS_SQL returns {}",
+          untrackedRes: { success: true, results: [] },
+          installsRes: {},
+        },
+        {
+          name: "INSTALLS_SQL returns { success: false, results: [] }",
+          untrackedRes: { success: true, results: [] },
+          installsRes: { success: false, results: [] },
+        },
+      ];
+
+      for (const tc of badCases) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({
+              PLATFORM_DB: dbWith(tc.untrackedRes, tc.installsRes) as never,
+              HOSTS: makeKv({}).kv,
+            }),
+          ),
+        );
+        expect(res.status, tc.name).toBe(500);
+        expect(await res.json(), tc.name).toEqual({ error: "internal" });
+        expect(logs, tc.name).toEqual(["inventory installs d1_error"]);
+        assertNoSecrets(logs);
+      }
+
+      // Real empty DB ({ success: true, results: [] }) remains valid 200 empty list.
+      const ok = await worker().w.fetch(
+        req("/installs", {}, BEARER),
+        makeEnv({
+          PLATFORM_DB: dbWith(
+            { success: true, results: [] },
+            { success: true, results: [] },
+          ) as never,
+          HOSTS: makeKv({}).kv,
+        }),
+      );
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ topologyVersion: 1, installs: [] });
+    });
   });
 });

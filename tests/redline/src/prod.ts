@@ -551,11 +551,12 @@ async function read(
   init: RequestInit,
   what: string,
   ms: number,
+  maxTries = 2,
 ): Promise<{ res: Response; text: string }> {
   const u = new URL(url);
   const where = `GET ${routeOf(u.pathname)} host ${hostOf(u.origin)} (prodClean ${what})`;
   let first = "";
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < maxTries; i++) {
     const timeout = AbortSignal.timeout(ms);
     const agent = i > 0 ? freshAgent() : undefined;
     try {
@@ -579,10 +580,14 @@ async function read(
           ? "timeout"
           : noResponseCode(e);
       if (!why) throw e;
-      if (i === 0) {
+      if (i < maxTries - 1) {
         first = why;
         continue;
       }
+      if (maxTries === 1)
+        throw new InfraError(`prodClean ${what} got no response (${why})`, {
+          cause: e,
+        });
       note(`${RETRIED_REQUEST_PREFIX}${first} ${where}; failed again (${why})`);
       throw new InfraError(
         `prodClean ${what} got no response twice (${first}, then ${why})`,
@@ -604,8 +609,10 @@ async function getJson(
   ms: number = FETCH_TIMEOUT_MS,
   modeLagRetry?: RetryModeLagOpts,
 ): Promise<Record<string, unknown>> {
-  const attempt = async () => {
+  const attempt = async (remainingMs?: number) => {
     const bearer = typeof token === "function" ? await token() : token;
+    const timeoutMs =
+      remainingMs === undefined ? ms : Math.min(ms, remainingMs);
     const { res, text } = await read(
       f,
       url,
@@ -614,7 +621,8 @@ async function getJson(
         ...(bearer ? { headers: { authorization: `Bearer ${bearer}` } } : {}),
       },
       what,
-      ms,
+      timeoutMs,
+      remainingMs === undefined ? 2 : 1,
     );
     return { res, status: res.status, text };
   };

@@ -154,10 +154,15 @@ describe("mapping integrity", () => {
 async function inventory(path: string): Promise<unknown> {
   const inv = T.inventory;
   if (!inv) throw new Error("no inventory configured");
-  const get = async () => {
-    const res = await fetchT(`${inv.url}${path}`, {
+  const get = async (remainingMs?: number) => {
+    const timeoutMs =
+      remainingMs === undefined
+        ? TIMEOUT_MS
+        : Math.min(TIMEOUT_MS, remainingMs);
+    const res = await fetch(`${inv.url}${path}`, {
       redirect: "manual",
       headers: { authorization: `Bearer ${await inventoryBearer(inv)}` },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await readBody(res);
     return { res, status: res.status, text };

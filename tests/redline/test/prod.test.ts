@@ -991,6 +991,53 @@ describe("prodClean (spec 2026-10-26)", () => {
           expect(sleeps, c.body).toEqual([]);
         }
       });
+
+      it("clamps mode_lag retry fetch timeouts to remainingMs and refuses late 200 past the 75s deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        let installsCalls = 0;
+        const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+        try {
+          const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              if (installsCalls === 1) {
+                clock = 70_000;
+                return new Response(JSON.stringify({ error: "mode_lag" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              // Retry starts at 73,000 ms (remaining = 2,000 ms < readMs = 10,000 ms)
+              // and finishes late at 89,000 ms (> 75,000 ms deadline).
+              clock = 89_000;
+              return baseFetch(input, init);
+            }
+            return baseFetch(input, init);
+          }) as typeof fetch;
+          expect(
+            await failCode(
+              prodClean(probe(), {
+                fetch: f,
+                pubkey: PUB,
+                inventoryBearer: JWT,
+                readMs: 10_000,
+                now: () => clock,
+                sleep: async (ms) => {
+                  clock += ms;
+                },
+              }),
+            ),
+          ).toBe("inventory_bad");
+          expect(installsCalls).toBe(2);
+          const timeouts = timeoutSpy.mock.calls.map((c) => c[0]);
+          expect(timeouts).toEqual([10_000, 2_000]);
+        } finally {
+          timeoutSpy.mockRestore();
+        }
+      });
     });
   });
 

@@ -43,21 +43,42 @@ export interface RetryModeLagOpts {
 /**
  * Runs `attempt` and retries ONLY when `isModeLag(res.status, res.text)` is true,
  * stopping as soon as any other response arrives or `deadlineMs` elapses.
+ *
+ * Attempt 0 receives `remainingMs = undefined` so the caller uses its normal
+ * per-request timeout. Every retry attempt (attempt >= 1) receives the exact
+ * positive `remainingMs = deadline - now()` so the caller bounds that fetch to
+ * `Math.min(defaultTimeoutMs, remainingMs)`. No retry sleeps past or starts at
+ * or after `deadline`, and any retry response arriving after `deadline` is
+ * refused in favour of the last `503 mode_lag` response.
  */
 export async function retryModeLag<T extends { status: number; text: string }>(
-  attempt: () => Promise<T>,
+  attempt: (remainingMs?: number) => Promise<T>,
   opts: RetryModeLagOpts = {},
 ): Promise<T> {
   const deadlineMs = opts.deadlineMs ?? MODE_LAG_DEADLINE_MS;
   const pollMs = opts.pollMs ?? MODE_LAG_POLL_MS;
   const now = opts.now ?? Date.now;
   const wait = opts.wait ?? retryBackoff;
-  const end = now() + deadlineMs;
+  const deadline = now() + deadlineMs;
+
+  let last = await attempt(undefined);
+  if (!isModeLag(last.status, last.text)) return last;
+
   for (;;) {
-    const res = await attempt();
+    const beforeWait = deadline - now();
+    if (beforeWait <= 0 || pollMs >= beforeWait) return last;
+    await wait(pollMs);
+    const remaining = deadline - now();
+    if (remaining <= 0) return last;
+    let res: T;
+    try {
+      res = await attempt(remaining);
+    } catch (e) {
+      if (now() >= deadline) return last;
+      throw e;
+    }
+    if (now() > deadline) return last;
     if (!isModeLag(res.status, res.text)) return res;
-    const remaining = end - now();
-    if (remaining <= 0) return res;
-    await wait(Math.min(pollMs, remaining));
+    last = res;
   }
 }

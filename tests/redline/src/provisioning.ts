@@ -18,6 +18,7 @@ import { waitFor } from "./barrier.ts";
 import { HOSTED_BUS_LIFTED } from "./bus-gate.ts";
 import { withinDeadline } from "./coordination.ts";
 import {
+  FETCH_TIMEOUT_MS,
   InfraError,
   isNetworkError,
   networkCode,
@@ -255,6 +256,8 @@ export interface CallOpts {
    * set it on a request whose expected answer is a refusal.
    */
   read?: boolean;
+  /** Optional per-request timeout bound (joined with io.fetch's bound). */
+  timeoutMs?: number;
 }
 
 export class Run {
@@ -307,6 +310,9 @@ export class Run {
           headers,
           body,
           redirect: "manual",
+          ...(o.timeoutMs !== undefined
+            ? { signal: AbortSignal.timeout(o.timeoutMs) }
+            : {}),
         });
         break;
       } catch (e) {
@@ -529,10 +535,13 @@ export class Run {
     if (!this.c.inventory || !this.io.stgInventoryJwt)
       throw new ProbeFail("no staging inventory configured");
     const stgJwt = this.io.stgInventoryJwt;
-    const get = async () =>
+    const get = async (remainingMs?: number) =>
       this.raw(`${this.c.inventory}${path}`, {
         auth: { bearer: await stgJwt() },
-        read: true,
+        read: remainingMs === undefined,
+        ...(remainingMs !== undefined
+          ? { timeoutMs: Math.min(FETCH_TIMEOUT_MS, remainingMs) }
+          : {}),
       });
     const r =
       path === "/installs"
@@ -648,7 +657,13 @@ export async function checkStagingInventory(run: Run): Promise<void> {
     "P27 wrong audience",
   );
   const res = await retryModeLag(
-    async () => run.raw(u, { auth: { bearer: await stgJwt() } }),
+    async (remainingMs) =>
+      run.raw(u, {
+        auth: { bearer: await stgJwt() },
+        ...(remainingMs !== undefined
+          ? { timeoutMs: Math.min(FETCH_TIMEOUT_MS, remainingMs) }
+          : {}),
+      }),
     { now: run.io.now, wait: run.io.wait },
   );
   expect(res, 200, "P27 correct");

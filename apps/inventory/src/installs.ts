@@ -66,20 +66,42 @@ export const INSTALLS_SQL = `SELECT s.install_id, s.app_host, s.content_host,
 export const UNTRACKED_SQL =
   "SELECT 1 AS untracked FROM installs i WHERE NOT EXISTS (SELECT 1 FROM install_lifecycle l WHERE l.install_id = i.id) LIMIT 1";
 
+/**
+ * Validates a D1 `.all()` response: rejects non-objects, explicit failures
+ * (`success !== undefined && success !== true`), and non-array `results`.
+ * Accepts `{ results: [...] }` and `{ success: true, results: [...] }`.
+ */
+function readD1Rows(res: unknown): unknown[] | null {
+  if (res === null || typeof res !== "object") return null;
+  const r = res as { success?: unknown; results?: unknown };
+  if (r.success !== undefined && r.success !== true) return null;
+  if (!Array.isArray(r.results)) return null;
+  return r.results;
+}
+
 export async function listInstalls(
   db: D1Like,
   kv: KvReadLike,
 ): Promise<Response> {
-  let untracked: { results?: unknown[] };
-  let results: unknown[] | undefined;
+  let untrackedRaw: unknown;
+  let installsRaw: unknown;
   try {
-    untracked = await db.prepare(UNTRACKED_SQL).all();
-    if (untracked.results?.length) return failInstalls("untracked");
-    ({ results } = await db.prepare(INSTALLS_SQL).all());
+    untrackedRaw = await db.prepare(UNTRACKED_SQL).all();
   } catch {
     return failInstalls("d1_error");
   }
-  const rows = (results ?? []) as Row[];
+  const untrackedRows = readD1Rows(untrackedRaw);
+  if (untrackedRows === null) return failInstalls("d1_error");
+  if (untrackedRows.length) return failInstalls("untracked");
+
+  try {
+    installsRaw = await db.prepare(INSTALLS_SQL).all();
+  } catch {
+    return failInstalls("d1_error");
+  }
+  const rawRows = readD1Rows(installsRaw);
+  if (rawRows === null) return failInstalls("d1_error");
+  const rows = rawRows as Row[];
   const hosts = rows.flatMap((r) =>
     [r.app_host, r.content_host].filter((h): h is string => h !== null),
   );
