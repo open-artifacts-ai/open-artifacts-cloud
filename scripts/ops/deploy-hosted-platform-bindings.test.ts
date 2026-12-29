@@ -201,7 +201,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       "oa-p-provisioning",
     ];
     // v0.154.0 predates prod's BILLING, JOB_WAIT (cloud #264), LOGIN and shared runtime
-    // bindings, and still bound DISPATCHER on dispatch/provisioner/scheduler.
+    // bindings (DISPATCHER is already in NEXT for dispatch/provisioner/scheduler).
     const live = (key: string) => {
       const next = JSON.parse(NEXT[key] as string);
       next.result.observability = { enabled: false };
@@ -216,17 +216,6 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
           !b.name.startsWith("REDLINE_") &&
           b.name !== "DISPATCH_NAMESPACE_RETIRED",
       );
-      if (
-        key === "oa-p-dispatch" ||
-        key === "oa-p-provisioner" ||
-        key === "oa-p-scheduler"
-      ) {
-        next.result.bindings.push({
-          type: "dispatch_namespace",
-          name: "DISPATCHER",
-          namespace: "oa-prod",
-        });
-      }
       return JSON.stringify(next);
     };
     const tagLive = (app: "provisioner" | "provisioning" | "scheduler") => {
@@ -429,8 +418,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       vars: Record<string, string> = {},
     ) => {
       const p = env[0] as "s" | "p";
-      // Historical scheduler configs predate these bindings and still bind DISPATCHER.
-      const isLegacy = config.includes('"dispatch_namespaces"');
+      // Historical scheduler configs predate shared-runtime bindings.
+      const isLegacy = !config.includes('"SHARED_TASKS"');
       const live = JSON.parse(next);
       for (const name of [
         "BILLING",
@@ -450,13 +439,6 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
           live.result.bindings = live.result.bindings.filter(
             (b: { name: string }) => b.name !== name,
           );
-      }
-      if (isLegacy) {
-        live.result.bindings.push({
-          type: "dispatch_namespace",
-          name: "DISPATCHER",
-          namespace: `oa-${env}`,
-        });
       }
       const s = setup({
         exists: [...SCHED_DEPS(p), `oa-${p}-provisioning`],

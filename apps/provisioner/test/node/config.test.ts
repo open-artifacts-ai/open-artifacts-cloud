@@ -68,7 +68,7 @@ describe("wrangler.jsonc bus switches (open-artifacts#2325)", () => {
 });
 
 describe("wrangler.jsonc", () => {
-  it("each env has the queue, its DLQ, both workflows and the token binding, with dispatch_namespaces retired (cloud #990)", () => {
+  it("each env has the queue, its DLQ, both workflows, the dispatcher and the token binding (design v7 2.4)", () => {
     expect(Object.keys(cfg.env).sort()).toEqual(["prod", "staging"]);
     for (const env of ENVS) {
       const e = cfg.env[env];
@@ -112,8 +112,10 @@ describe("wrangler.jsonc", () => {
           class_name: w.class_name,
         });
       }
-      // WfP dispatch_namespaces retired (cloud #990).
-      expect(e).not.toHaveProperty("dispatch_namespaces");
+      // Pre-route /healthz and the MCP selftest (5.2 f), redline_creds.
+      expect(e.dispatch_namespaces).toEqual([
+        { binding: "DISPATCHER", namespace: NAMESPACES[env] },
+      ]);
       expect(NAMESPACES[env]).toBe(`oa-${env}`);
       expect(e.secrets_store_secrets).toEqual([
         {
@@ -167,8 +169,6 @@ describe("wrangler.jsonc", () => {
         ...(env === "prod" ? { POSTHOG_HOST: "https://eu.i.posthog.com" } : {}),
         // Literal: the recheck's tier for self-serve rows (2.5), the API's.
         SELF_SERVE_TIER: "trial",
-        // Workers for Platforms retired (cloud #990).
-        DISPATCH_NAMESPACE_RETIRED: "1",
       });
       // The release is a job argument now (2.4), never a var.
       expect(JSON.stringify(e)).not.toMatch(/RELEASE_VERSION/);

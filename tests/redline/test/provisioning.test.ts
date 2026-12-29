@@ -249,7 +249,14 @@ describe("the probes on a conforming staging fake", () => {
 
     for (const [fault, match] of [
       ["p54_dedicated_allowed", /P54 dedicated create: want 409/],
-      ["p54_upgrade_allowed", /P54 upgrade_install on shared rl-a/],
+      [
+        "p54_delete_allowed",
+        /P54 delete_install on shared rl-a: want forbidden/,
+      ],
+      [
+        "p54_upgrade_allowed",
+        /P54 upgrade_install on shared rl-a: want forbidden/,
+      ],
       ["p45_extra_tool", /P54: tools\/list names differ/],
       ["p45_changed_install", /P54: get_install differs/],
     ] as const) {

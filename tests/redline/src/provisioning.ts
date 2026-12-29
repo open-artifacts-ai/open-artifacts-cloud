@@ -3298,7 +3298,7 @@ export const PROBES: readonly Probe[] = [
   {
     id: "P54",
     title:
-      "SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, delete_install refusal, shared upgrade_install refusal)",
+      "SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, shared write refusals)",
     run: async (run) => {
       // 1. Dedicated OIDC create is refused before admission with 409 invalid_state
       // and leaves the slug unreserved (cloud #990).
@@ -3315,8 +3315,9 @@ export const PROBES: readonly Probe[] = [
         );
 
       // 2. OIDC on /mcp: initialize, tools/list, get_world, get_install (rl-a and
-      // non-rl scoping), delete_install confirm_mismatch, and upgrade_install
-      // invalid_state refusal on shared rl-a.
+      // non-rl scoping), and sharedRunWrite refusals on shared test-hooks rl-a
+      // (both delete_install and upgrade_install are rejected with forbidden
+      // before confirm_mismatch / R5 planning; rl-a stays active).
       const init = await mcp(run, "initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
@@ -3363,8 +3364,10 @@ export const PROBES: readonly Probe[] = [
         requestId: run.rid("p54-del"),
         confirmSlug: "rl-wrong",
       });
-      if (!del.isError || toolCode(del) !== "confirm_mismatch")
-        throw new ProbeFail(`P54 delete_install: ${toolCode(del) ?? "ok"}`);
+      if (!del.isError || toolCode(del) !== "forbidden")
+        throw new ProbeFail(
+          `P54 delete_install on shared rl-a: want forbidden, got ${toolCode(del) ?? "ok"}`,
+        );
       if (
         ((await ownDetail(run, run.c.rlA.id)).json as InstallDetail).state !==
         "active"
@@ -3376,10 +3379,15 @@ export const PROBES: readonly Probe[] = [
         version: run.c.version,
         nonAdditive: true,
       });
-      if (!up.isError || toolCode(up) !== "invalid_state")
+      if (!up.isError || toolCode(up) !== "forbidden")
         throw new ProbeFail(
-          `P54 upgrade_install on shared rl-a: want invalid_state, got ${toolCode(up) ?? "ok"}`,
+          `P54 upgrade_install on shared rl-a: want forbidden, got ${toolCode(up) ?? "ok"}`,
         );
+      if (
+        ((await ownDetail(run, run.c.rlA.id)).json as InstallDetail).state !==
+        "active"
+      )
+        throw new ProbeFail("P54: upgrade_install changed rl-a");
       return pass();
     },
   },

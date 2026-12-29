@@ -25,7 +25,7 @@ const ENVS = ["staging", "prod"] as const;
 const ROUTING = ["route", "routes", "custom_domain", "custom_domains"];
 
 describe("wrangler.jsonc", () => {
-  it("names each env's Worker, cron and PLATFORM_DB binding (dispatch_namespaces retired in cloud #990)", () => {
+  it("names each env's Worker, cron, namespace and PLATFORM_DB binding", () => {
     expect(Object.keys(cfg.env).sort()).toEqual(["prod", "staging"]);
     for (const env of ENVS) {
       const e = cfg.env[env];
@@ -164,8 +164,9 @@ describe("wrangler.jsonc", () => {
       expect(e.vars).not.toHaveProperty("EMAIL_QUOTA_TOKEN");
       // The nightly run, and H-DV's directory revoke tick every 2 minutes.
       expect(e.triggers).toEqual({ crons: ["17 3 * * *", "*/2 * * * *"] });
-      // WfP dispatch_namespaces retired (cloud #990).
-      expect(e).not.toHaveProperty("dispatch_namespaces");
+      expect(e.dispatch_namespaces).toEqual([
+        { binding: "DISPATCHER", namespace: NAMESPACES[env] },
+      ]);
       // One placeholder per env, so filling one env can't bind the other's DB.
       expect(e.d1_databases).toEqual([
         {

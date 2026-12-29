@@ -254,6 +254,85 @@ describe("OIDC on staging /mcp (9A.10)", () => {
     expect(res.status).toBe(401);
   });
 
+  it("SHARED_ONLY=1 (P54 contract): refuses dedicated OIDC create with 409 invalid_state leaving slug ok, and sharedRunWrite rejects OIDC delete_install and upgrade_install on shared rl-a with forbidden", async () => {
+    const env = envOf({ SHARED_ONLY: "1", SHARED_NEW_SIGNUPS: "1" });
+    const bearer = await jwt();
+    const client = await connect(env, bearer);
+    const rl = await seedInstall({ slug: "rl-a", testHooks: true });
+    await env.PLATFORM_DB.prepare(
+      "UPDATE installs SET topology = 'shared' WHERE id = ?",
+    )
+      .bind(rl.id)
+      .run();
+
+    // 1. Dedicated OIDC create is refused 409 invalid_state and leaves slug unreserved.
+    const slug = "rl-n-d-1234";
+    const createRes = await fetchWorker(
+      new Request(`${BASE}/v1/installs`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${bearer}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          requestId: requestId(),
+          slug,
+          ownerEmail: "redline-owner@oa-redline-a.fyi",
+          tier: "team",
+          auth: { providers: ["email"], domains: [] },
+          testHooks: true,
+          version: "1.42.0",
+        }),
+      }),
+      env,
+    );
+    expect(createRes.status).toBe(409);
+    expect(
+      ((await createRes.json()) as { error?: { code?: string } }).error?.code,
+    ).toBe("invalid_state");
+    const slugRes = await fetchWorker(
+      new Request(`${BASE}/v1/slugs/${slug}`, {
+        headers: { authorization: `Bearer ${bearer}` },
+      }),
+      env,
+    );
+    expect(slugRes.status).toBe(200);
+    expect(await slugRes.json()).toMatchObject({ slug, status: "ok" });
+
+    // 2. OIDC MCP delete_install and upgrade_install on shared test-hooks rl-a
+    // both hit sharedRunWrite first and return forbidden without mutating rl-a.
+    for (const [name, args] of [
+      [
+        "delete_install",
+        { id: rl.id, requestId: requestId(), confirmSlug: "rl-wrong" },
+      ],
+      [
+        "upgrade_install",
+        {
+          id: rl.id,
+          requestId: requestId(),
+          version: "1.42.0",
+          nonAdditive: true,
+        },
+      ],
+    ] as const) {
+      const m = (await client.callTool({ name, arguments: args })) as {
+        isError?: boolean;
+        structuredContent?: { error?: { code?: string } };
+      };
+      expect(m.isError, name).toBe(true);
+      expect(m.structuredContent?.error?.code, name).toBe("forbidden");
+    }
+    const after = await fetchWorker(
+      new Request(`${BASE}/v1/installs/${rl.id}`, {
+        headers: { authorization: `Bearer ${bearer}` },
+      }),
+      env,
+    );
+    expect(after.status).toBe(200);
+    expect(((await after.json()) as { state?: string }).state).toBe("active");
+  });
+
   it("an x-oa-test-user caller is a self-serve user: 401 on /mcp", async () => {
     const env = envOf();
     const res = await fetchWorker(

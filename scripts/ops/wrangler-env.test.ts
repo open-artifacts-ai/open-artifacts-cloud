@@ -46,10 +46,10 @@ describe("wrangler-env.ts", () => {
       env: { prod: { vars: { SHARED_ONLY: "1" } } },
     });
     expect(() => dedicatedConfig(tag, "prod")).toThrow(/shared runtime/);
-    // All active wranglers have retired dispatch_namespaces (cloud #990).
+    // Step 2a keeps DISPATCHER bound until live provisioning serves SHARED_ONLY=1 (cloud #990).
     for (const app of ["dispatch", "mcp-gateway", "provisioner", "scheduler"])
       for (const env of ["staging", "prod"] as const)
-        expect(committedDispatcher(cfg(app), env), `${app} ${env}`).toBe(false);
+        expect(committedDispatcher(cfg(app), env), `${app} ${env}`).toBe(true);
   });
 
   it("binds the red-line Worker on staging alone, with the run switch equal on both sides", () => {

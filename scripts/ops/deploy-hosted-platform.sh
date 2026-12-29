@@ -557,13 +557,23 @@ committed() { node --experimental-strip-types --no-warnings "$root/scripts/ops/w
 # accident must never authorize a deployment without dedicated routing.
 dispatcher_pre() {
   DISPATCH_BINDING=""
-  local declared
+  local declared prov_settings live_shared_only
   declared="$(committed "$1" dispatcher)" || exit 1
   case "$declared" in
     true) DISPATCH_BINDING=DISPATCHER ;;
     false)
       [ -n "$SHARED" ] && [ "$(committed provisioning shared-only)" = true ] ||
         { echo "$1 without DISPATCHER requires shared runtime and SHARED_ONLY=1" >&2; exit 1; }
+      # deploy-env.sh promotes provisioner before provisioning (and rolls back
+      # provisioning before provisioner). Require live oa-$P-provisioning to
+      # already serve SHARED_ONLY=1 before any Worker drops DISPATCHER so
+      # dedicated admissions can never race a missing dispatch namespace.
+      worker_exists "oa-$P-provisioning" ||
+        { echo "$1 without DISPATCHER requires live oa-$P-provisioning with SHARED_ONLY=1" >&2; exit 1; }
+      prov_settings="$(settings "oa-$P-provisioning")" || exit 1
+      live_shared_only="$(jq -r '[.result.bindings[] | select(.type == "plain_text" and .name == "SHARED_ONLY") | .text] | join(",")' <<< "$prov_settings")"
+      [ "$live_shared_only" = "1" ] ||
+        { echo "$1 without DISPATCHER requires live oa-$P-provisioning with SHARED_ONLY=1 (got '$live_shared_only')" >&2; exit 1; }
       ;;
     *) echo "can't read $1 DISPATCHER declaration" >&2; exit 1 ;;
   esac

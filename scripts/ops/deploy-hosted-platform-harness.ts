@@ -290,6 +290,11 @@ export function schedulerBindings(
     ...wiring,
     { type: "d1", name: "PLATFORM_DB", id: DB },
     {
+      type: "dispatch_namespace",
+      name: "DISPATCHER",
+      namespace: p === "s" ? "oa-staging" : "oa-prod",
+    },
+    {
       type: "service",
       name: "SHARED_TASKS",
       service: `oa-${p}-shared-app`,
@@ -393,6 +398,7 @@ export const NEXT: Record<string, string> = {
   ]),
   "oa-p-dispatch": settings([
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
+    { type: "dispatch_namespace", name: "DISPATCHER", namespace: "oa-prod" },
     {
       type: "service",
       name: "SHARED_APP",
@@ -422,6 +428,7 @@ export const NEXT: Record<string, string> = {
   ]),
   "oa-s-dispatch": settings([
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
+    { type: "dispatch_namespace", name: "DISPATCHER", namespace: "oa-staging" },
     {
       type: "service",
       name: "SHARED_APP",
@@ -499,6 +506,11 @@ export const provisionerSettings = (
 ) =>
   settings([
     { type: "d1", name: "PLATFORM_DB", id: DB },
+    {
+      type: "dispatch_namespace",
+      name: "DISPATCHER",
+      namespace: `oa-${env}`,
+    },
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
     { type: "kv_namespace", name: "BROKER_REGISTRY", namespace_id: REG },
     { type: "kv_namespace", name: "DIRECTORY_REGISTRY", namespace_id: DIRREG },
@@ -697,6 +709,7 @@ for (const [p, env] of [
     { type: "d1", name: "GATEWAY_DB", id: GDB },
     { type: "d1", name: "PLATFORM_DB", id: DB },
     { type: "kv_namespace", name: "HOSTS", namespace_id: HOSTS },
+    { type: "dispatch_namespace", name: "DISPATCHER", namespace: `oa-${env}` },
     { type: "send_email", name: "WELCOME_EMAIL" },
     {
       type: "service",

@@ -3,7 +3,8 @@
 // nothing but the MCP gateway can build them, and the gateway is one of the
 // few Workers that can reach an install's script at all. Three static rules:
 //
-//   1. No active wrangler binds `dispatch_namespaces` (retired in cloud #990).
+//   1. `dispatch_namespaces` appears only in the dispatch, provisioner,
+//      scheduler and mcp-gateway wranglers.
 //   2. The literal `mcpGateway` appears in no source file outside
 //      apps/mcp-gateway/src (tests and docs aside).
 //   3. `.fetch` on a namespace stub (`<ns>.get(script, ...).fetch(...)`, or on
@@ -23,7 +24,12 @@ import { describe, expect, it } from "vitest";
 import { cloudFiles } from "../ci/cloud-owned.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const NAMESPACE_APPS: string[] = [];
+const NAMESPACE_APPS = [
+  "apps/dispatch",
+  "apps/mcp-gateway",
+  "apps/provisioner",
+  "apps/scheduler",
+];
 const FETCH_APPS = ["apps/dispatch", "apps/mcp-gateway"];
 // The provisioner reaches an install through directFetch (design v7 5.2 f):
 // `dispatcher.get(script).fetch(req)`, no props, host-checked.
@@ -46,7 +52,7 @@ const strip = (s: string) =>
   );
 
 describe("dispatch namespace access (cloud #849 invariant 1)", () => {
-  it("no active wrangler binds dispatch_namespaces (retired in cloud #990)", () => {
+  it("dispatch_namespaces appears only in the dispatch, provisioner, scheduler and mcp-gateway wranglers", () => {
     const holders = new Set(
       wranglers()
         .filter((f) =>

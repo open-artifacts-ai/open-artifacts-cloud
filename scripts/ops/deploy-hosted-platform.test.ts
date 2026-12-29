@@ -50,11 +50,16 @@ describe("deploy-hosted-platform.sh", () => {
           const key = `oa-${p}-${app}`;
           const settings = JSON.parse(NEXT[key] as string);
           const bindings = settings.result.bindings;
-          const deploy = (configs?: Record<string, string>, runtime = stage) =>
+          const deploy = (
+            configs?: Record<string, string>,
+            runtime = stage,
+            extraSetup: Parameters<typeof setup>[0] = {},
+          ) =>
             setup({
               configs,
               exists,
               next: { [key]: JSON.stringify(settings) },
+              ...extraSetup,
             }).run(app, runtime, env);
           return { bindings, deploy };
         }
@@ -140,16 +145,75 @@ describe("deploy-hosted-platform.sh", () => {
         });
 
         if (app === "provisioning") continue;
-        it(`verifies ${app} without a namespace only on a shared-only tag`, () => {
+        it(`verifies ${app} without a namespace only when live provisioning already serves SHARED_ONLY=1`, () => {
           const { bindings, deploy } = readback();
-          const ok = deploy();
-          expect(ok.code, ok.err).toBe(0);
-          bindings.push({
-            type: "dispatch_namespace",
-            name: "STALE",
-            namespace: `oa-${env}`,
+          const source = readFileSync(
+            join(root, "apps", app, "wrangler.jsonc"),
+            "utf8",
+          );
+          const tag = JSON.parse(stripJsonc(source));
+          delete tag.env[env].dispatch_namespaces;
+          const configs = {
+            [app]: JSON.stringify(tag),
+            provisioning: JSON.stringify({
+              env: { [env]: { vars: { SHARED_ONLY: "1" } } },
+            }),
+          };
+          const index = bindings.findIndex(
+            (b: { name: string }) => b.name === "DISPATCHER",
+          );
+          expect(index).toBeGreaterThanOrEqual(0);
+          const [old] = bindings.splice(index, 1);
+
+          // Live provisioning missing SHARED_ONLY=1 refuses BEFORE deploying (prevents
+          // deploy-env.sh promoting provisioner without DISPATCHER while provisioning
+          // still allows dedicated admissions).
+          const provWithoutSharedOnly = JSON.parse(
+            NEXT[`oa-${p}-provisioning`] as string,
+          );
+          provWithoutSharedOnly.result.bindings =
+            provWithoutSharedOnly.result.bindings.filter(
+              (b: { name: string }) => b.name !== "SHARED_ONLY",
+            );
+          const notLiveYet = deploy(configs, stage, {
+            exists: [...exists, `oa-${p}-provisioning`],
+            files: {
+              [`oa-${p}-provisioning.settings.json`]: JSON.stringify(
+                provWithoutSharedOnly,
+              ),
+            },
           });
-          const drift = deploy();
+          expect(notLiveYet.code).not.toBe(0);
+          expect(notLiveYet.err).toContain(
+            `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
+          );
+          expect(notLiveYet.writes).toEqual([]);
+          expect(
+            notLiveYet.log.some((line) => line.startsWith("wrapper ")),
+          ).toBe(false);
+
+          // Missing live provisioning Worker also refuses before deploying.
+          const missingProv = deploy(configs, stage, {
+            exists: exists.filter((w) => w !== `oa-${p}-provisioning`),
+            noProvisioning: true,
+          });
+          expect(missingProv.code).not.toBe(0);
+          expect(missingProv.err).toContain(
+            `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
+          );
+          expect(
+            missingProv.log.some((line) => line.startsWith("wrapper ")),
+          ).toBe(false);
+
+          // Live provisioning already serving SHARED_ONLY=1 succeeds cleanly.
+          const ok = deploy(configs, stage, {
+            exists: [...exists, `oa-${p}-provisioning`],
+          });
+          expect(ok.code, ok.err).toBe(0);
+          bindings.push({ ...old, name: "STALE" });
+          const drift = deploy(configs, stage, {
+            exists: [...exists, `oa-${p}-provisioning`],
+          });
           expect(drift.code).not.toBe(0);
           expect(drift.err).toContain("DISPATCHER");
         });
@@ -164,6 +228,7 @@ describe("deploy-hosted-platform.sh", () => {
                 ),
               ),
             );
+            delete tag.env[env].dispatch_namespaces;
             for (const enabled of ["0", "1"]) {
               const refusal = deploy(
                 {
@@ -181,14 +246,13 @@ describe("deploy-hosted-platform.sh", () => {
                 refusal.log.some((line) => line.startsWith("wrapper ")),
               ).toBe(false);
             }
-            // A tag that still declares DISPATCHER fails read-back when absent live.
-            tag.env[env].dispatch_namespaces = [
-              { binding: "DISPATCHER", namespace: `oa-${env}` },
-            ];
-            expect(
-              bindings.some((b: { name: string }) => b.name === "DISPATCHER"),
-            ).toBe(false);
-            const missing = deploy({ dispatch: JSON.stringify(tag) });
+            bindings.splice(
+              bindings.findIndex(
+                (b: { name: string }) => b.name === "DISPATCHER",
+              ),
+              1,
+            );
+            const missing = deploy();
             expect(missing.code).not.toBe(0);
             expect(missing.err).toContain("DISPATCHER");
           });

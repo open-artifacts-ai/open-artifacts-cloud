@@ -193,7 +193,9 @@ export type Fault =
   | "p53_fast_retry_silent"
   /** P54: dedicated OIDC create is accepted even in sharedOnly mode. */
   | "p54_dedicated_allowed"
-  /** P54: shared rl-a upgrade is accepted instead of refused invalid_state. */
+  /** P54: shared rl-a delete bypasses sharedRunWrite forbidden refusal. */
+  | "p54_delete_allowed"
+  /** P54: shared rl-a upgrade bypasses sharedRunWrite forbidden refusal. */
   | "p54_upgrade_allowed";
 
 export interface FakeApi {
@@ -774,8 +776,10 @@ export function fakeApi(opts: { sharedOnly?: boolean } = {}): FakeApi {
     const confirm = () => body.confirmSlug === i.slug;
     switch (op) {
       case "upgrade": {
-        if (sharedOnly && !faults.has("p54_upgrade_allowed"))
-          return err(409, "invalid_state");
+        // Matches real apps/provisioning lifecycleWrite -> sharedRunWrite (writes.ts:530, jobs.ts:658):
+        // OIDC writes other than R26 on shared test-hooks installs fail closed with 403 forbidden.
+        if (sharedOnly && i.testHooks && !faults.has("p54_upgrade_allowed"))
+          return err(403, "forbidden");
         const to = (body.version as string | undefined) ?? PLATFORM;
         if (ahead(to)) return err(409, "release_ahead_of_platform");
         if (i.version && to <= i.version) return err(409, "downgrade_refused");
@@ -864,6 +868,10 @@ export function fakeApi(opts: { sharedOnly?: boolean } = {}): FakeApi {
         return ok({ job: jobView(j, false), install: summary(i) }, 202);
       }
       case "delete": {
+        // Matches real apps/provisioning lifecycleWrite -> sharedRunWrite (writes.ts:530, jobs.ts:658):
+        // OIDC delete on shared test-hooks installs fails closed with 403 forbidden before confirm_mismatch.
+        if (sharedOnly && i.testHooks && !faults.has("p54_delete_allowed"))
+          return err(403, "forbidden");
         if (!confirm()) return err(400, "confirm_mismatch");
         const j = startJob(i, "delete", p, {
           onDone: () => {

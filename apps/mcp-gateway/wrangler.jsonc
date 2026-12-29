@@ -79,6 +79,9 @@
       ],
       "send_email": [{ "name": "WELCOME_EMAIL" }],
       "observability": { "enabled": false },
+      "dispatch_namespaces": [
+        { "binding": "DISPATCHER", "namespace": "oa-staging" }
+      ],
       "kv_namespaces": [
         { "binding": "HOSTS", "id": "{{HOSTS_KV_ID_STAGING}}" }
       ],
@@ -167,6 +170,9 @@
       ],
       "send_email": [{ "name": "WELCOME_EMAIL" }],
       "observability": { "enabled": false },
+      "dispatch_namespaces": [
+        { "binding": "DISPATCHER", "namespace": "oa-prod" }
+      ],
       "kv_namespaces": [{ "binding": "HOSTS", "id": "{{HOSTS_KV_ID_PROD}}" }],
       "d1_databases": [
         {

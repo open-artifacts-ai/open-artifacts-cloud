@@ -114,7 +114,7 @@
     },
     {
       "file": "live/provisioning.test.ts",
-      "name": "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, delete_install refusal, shared upgrade_install refusal)"
+      "name": "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, shared write refusals)"
     },
     {
       "file": "live/provisioning.test.ts",

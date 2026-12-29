@@ -19,7 +19,7 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
     // cloud #990: WfP retired (SHARED_ONLY="1"); proves dedicated refusal and OIDC /mcp on shared rl-a.
     {
       file: "live/provisioning.test.ts",
-      name: "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, delete_install refusal, shared upgrade_install refusal)",
+      name: "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, shared write refusals)",
     },
     // #3847 (#1217): /mcp and /memory/mcp OAuth tokens do not cross endpoints.
     {

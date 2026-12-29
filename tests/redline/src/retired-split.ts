@@ -554,11 +554,24 @@ export const RETIRED_PROBES: Readonly<Partial<Record<ProbeId, Citation[]>>> =
         "replays the same requestId and body: same job, one Workflow, oa-idempotent-replay",
       ),
     ],
+    // Dedicated async pre-route creates are retired under SHARED_ONLY="1".
+    // Unmapped hosts returning 404 before routing and inventory reporting
+    // mode: null for unmapped hosts remain covered in dispatch and inventory tests.
     P15: [
       c(
-        "apps/provisioner/test/node/shared.test.ts",
-        "shared installs",
-        "serves immediately with no release, CF REST, WfP, PAT, D1 or bucket provisioning",
+        `${PROV}/writes.test.ts`,
+        "R4 topology selection",
+        "refuses a dedicated create and lifecycle write before admission on a shared-only platform",
+      ),
+      c(
+        "apps/dispatch/test/dispatch.test.ts",
+        "dispatch",
+        "unmapped host → 404 with a generic body and nothing dispatched",
+      ),
+      c(
+        "apps/inventory/test/hosts.test.ts",
+        "GET /hosts?host=",
+        "unparseable values, platform principals and a miss are null",
       ),
     ],
     P20: [
@@ -674,7 +687,9 @@ const PROBE_CASES: Retired[] = PROBES.filter((p) =>
     `provisioning > ${p.id}: ${p.title}`,
     p.id === "P51"
       ? `${DELETED}: repeats the bus file's suspend case; the bus is off on rl-l (HOSTED_BUS_LIFTED false)`
-      : `${PR_CI}: a rule in code`,
+      : p.id === "P15"
+        ? "retired under SHARED_ONLY (cloud #990): dedicated async pre-route creates are disabled; unmapped host 404 and inventory mode null remain covered in PR CI"
+        : `${PR_CI}: a rule in code`,
     RETIRED_PROBES[p.id] ?? [],
   ),
 );

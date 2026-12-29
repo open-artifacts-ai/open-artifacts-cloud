@@ -23,6 +23,7 @@ const provisioning = read("../provisioning/wrangler.jsonc");
 const dispatch = read("../dispatch/wrangler.jsonc");
 const ENVS = ["staging", "prod"] as const;
 const ROUTING = ["route", "routes", "custom_domain", "custom_domains"];
+const NS = { staging: "oa-staging", prod: "oa-prod" } as const;
 const ORIGIN = {
   staging: "https://mcp.open-artifacts-staging.app",
   prod: "https://mcp.open-artifacts.app",
@@ -33,7 +34,7 @@ const APP = {
 } as const;
 
 describe("wrangler.jsonc", () => {
-  it("names each env's Worker, GATEWAY_DB and the platform D1 (dispatch_namespaces retired in cloud #990)", () => {
+  it("names each env's Worker, its dispatch namespace, GATEWAY_DB and the platform D1", () => {
     expect(cfg.compatibility_flags).toContain("global_fetch_strictly_public");
     expect(Object.keys(cfg.env).sort()).toEqual(["prod", "staging"]);
     for (const env of ENVS) {
@@ -53,8 +54,9 @@ describe("wrangler.jsonc", () => {
         DIRECTORY_BROKER_ORIGIN: `https://directory.${APP[env]}`,
         WELCOME_FROM: `{{WELCOME_FROM_${up}}}`,
       });
-      // WfP dispatch_namespaces retired (cloud #990).
-      expect(e).not.toHaveProperty("dispatch_namespaces");
+      expect(e.dispatch_namespaces).toEqual([
+        { binding: "DISPATCHER", namespace: NS[env] },
+      ]);
       // Same HOSTS KV placeholder dispatch binds, so SharingGate can verify
       // custom-subdomain targets (cloud #1090 / #869).
       expect(e.kv_namespaces).toEqual([

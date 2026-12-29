@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOSTED_DOMAINS, platformNames } from "@oa/provision";
+import { HOSTED_DOMAINS, NAMESPACES, platformNames } from "@oa/provision";
 import { describe, expect, it } from "vitest";
 
 const app = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -23,7 +23,7 @@ const ENVS = ["staging", "prod"] as const;
 const ROUTING = ["route", "routes", "custom_domain", "custom_domains"];
 
 describe("wrangler.jsonc", () => {
-  it("names each env's Worker and HOSTS binding (dispatch_namespaces retired in cloud #990)", () => {
+  it("names each env's Worker, namespace and HOSTS binding", () => {
     expect(Object.keys(cfg.env).sort()).toEqual(["prod", "staging"]);
     for (const env of ENVS) {
       const e = cfg.env[env];
@@ -74,8 +74,9 @@ describe("wrangler.jsonc", () => {
           entrypoint: "LoginChangeGate",
         },
       ]);
-      // WfP dispatch_namespaces retired (cloud #990).
-      expect(e).not.toHaveProperty("dispatch_namespaces");
+      expect(e.dispatch_namespaces).toEqual([
+        { binding: "DISPATCHER", namespace: NAMESPACES[env] },
+      ]);
       // One placeholder per env, so filling one env can't bind the other's HOSTS.
       expect(e.kv_namespaces).toEqual([
         { binding: "HOSTS", id: `{{HOSTS_KV_ID_${env.toUpperCase()}}}` },
