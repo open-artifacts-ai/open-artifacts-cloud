@@ -7,6 +7,8 @@ import {
   type RevokeSelftestTokensInput,
   type RevokeSelftestTokensResult,
   type TenantConfig,
+  WORKSPACE_MODE_HEADER,
+  WorkspaceUnavailableError,
   workspaceId,
 } from "@oa/provision/shared";
 import {
@@ -236,7 +238,15 @@ export async function workspace(
     row.serving_mode === "serving" &&
     row.suspended_at === null &&
     row.deleted_at === null;
-  if (access === "serve" && !active) throw unavailable();
+  if (access === "serve" && !active) {
+    if (row.topology === "shared" && row.state !== "deleted") {
+      if (row.deleted_at !== null || row.serving_mode === "closed")
+        throw new WorkspaceUnavailableError("closed");
+      if (row.suspended_at !== null || row.serving_mode === "paused")
+        throw new WorkspaceUnavailableError("paused");
+    }
+    throw unavailable();
+  }
   const data = await open(env, ctx, id, row.sealed);
   const v = data.tenant.vars;
   // Teardown still needs the last authenticated config after a failed login
@@ -350,7 +360,13 @@ async function lookup(
         );
       }
       return Response.json(data.tenant, { headers });
-    } catch {
+    } catch (e) {
+      if (access === "serve" && e instanceof WorkspaceUnavailableError) {
+        return new Response(null, {
+          status: 404,
+          headers: { ...headers, [WORKSPACE_MODE_HEADER]: e.mode },
+        });
+      }
       /* No errors, identifiers or config in logs or responses. */
     }
   }
