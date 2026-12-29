@@ -255,10 +255,15 @@ export async function fulfillPaidSignupIntent(
   }
 
   if (bindRes?.ok !== true) {
-    if (bindRes?.ok === false && bindRes.error === "subscription_inactive") {
-      // Never cancel a paid order on an uncertain pre-bind Stripe read:
-      // only transition to a terminal unpaid status if Billing positively
-      // confirms `{ ok: true, terminal: true, status: "cancelled"|"expired"|"failed" }`.
+    if (
+      bindRes?.ok === false &&
+      (bindRes.error === "subscription_inactive" ||
+        bindRes.error === "not_paid")
+    ) {
+      // Never cancel a paid order on an uncertain pre-bind Stripe read or
+      // unconfirmed `not_paid` response: only transition to a terminal unpaid
+      // status if Billing positively confirms
+      // `{ ok: true, terminal: true, status: "cancelled"|"expired"|"failed" }`.
       let terminalStatus: "cancelled" | "expired" | "failed" | null = null;
       if (typeof env.BILLING.getPaidSignupStatus === "function") {
         try {
@@ -307,7 +312,9 @@ export async function fulfillPaidSignupIntent(
         }
         return baseView(latest ?? row, latest?.status ?? terminalStatus);
       }
-      console.error("paid_signup_bind_subscription_inactive_unconfirmed");
+      console.error("paid_signup_bind_terminal_unconfirmed", {
+        error: bindRes.error,
+      });
       return { ...baseView(row, "paid"), installId: row.installId };
     }
     console.error("paid_signup_bind_refused", {

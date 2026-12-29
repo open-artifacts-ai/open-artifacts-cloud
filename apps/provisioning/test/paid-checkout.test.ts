@@ -2407,4 +2407,404 @@ describe("Audit round 2 fixes: #1118 topology, Admin R12 recovery, referral remo
       error: { code: "slug_taken" },
     });
   });
+
+  it("Audit R2: recovers via poll and cron when first bind reply is lost and retry receives not_paid with confirmed terminal cancelled status", async () => {
+    for (const retryMode of ["poll", "cron"] as const) {
+      await resetDb();
+      let bindCalls = 0;
+      let statusCalls = 0;
+      const statusOpts: Array<{ reconcile?: boolean } | undefined> = [];
+      const e = makePaidEnv({
+        BILLING: makeBilling({
+          getPaidSignupStatus: async (_intentId, opts) => {
+            statusCalls++;
+            statusOpts.push(opts);
+            if (statusCalls === 1) {
+              // Initial poll observes 'paid' before bind transitions Billing to 'cancelled'.
+              return {
+                ok: true,
+                status: "paid",
+                terminal: false,
+                tier: "solo",
+                interval: "month",
+                seatCount: 1,
+                installId: null,
+                cardFingerprintHash: "fp_lost_bind",
+                paidAt: Date.now(),
+              };
+            }
+            return {
+              ok: true,
+              status: "cancelled",
+              terminal: true,
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+              installId: null,
+              cardFingerprintHash: null,
+              paidAt: null,
+            };
+          },
+          bindPaidSignupInstall: async () => {
+            bindCalls++;
+            if (bindCalls === 1) {
+              // Simulate lost `subscription_inactive` reply after Billing already cancelled.
+              throw new Error("RPC connection reset after Billing cancelled");
+            }
+            return { ok: false, error: "not_paid" };
+          },
+        }),
+      });
+      const ownerSub = `u-lost-bind-${retryMode}`;
+      const ownerAuth = await mintSignupAuth(e.env, {
+        sub: ownerSub,
+        email: `lost-bind-${retryMode}@acme.test`,
+      });
+      const rivalAuth = await mintSignupAuth(e.env, {
+        sub: `u-rival-lost-bind-${retryMode}`,
+        email: `rival-lost-bind-${retryMode}@acme.test`,
+      });
+      const slug = `lost-bind-${retryMode}-ws`;
+
+      const created = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        ownerAuth,
+        { ip: "192.0.2.160" },
+      );
+      expect(created.status).toBe(201);
+      const { intentId } = (await created.json()) as { intentId: string };
+
+      // 1st poll: transitions to 'paid', bind throws -> intent stays 'paid', slug stays held.
+      const firstPoll = await getIntent(e.env, intentId, ownerAuth);
+      expect(firstPoll.status).toBe(200);
+      expect((await firstPoll.json()) as unknown).toMatchObject({
+        intentId,
+        status: "paid",
+      });
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(true);
+
+      // Retry via poll or cron: bind returns not_paid -> status check with reconcile:true
+      // confirms terminal cancelled -> intent transitions to 'cancelled' and slug is released.
+      if (retryMode === "poll") {
+        const retryRes = await getIntent(e.env, intentId, ownerAuth);
+        expect(retryRes.status).toBe(200);
+        expect((await retryRes.json()) as unknown).toEqual({
+          intentId,
+          status: "cancelled",
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        });
+      } else {
+        const rec = await reconcilePaidSignups(e.env, Date.now() + 60_000);
+        expect(rec).toEqual({ fulfilled: 0, ready: 0 });
+      }
+
+      expect(bindCalls).toBe(2);
+      expect(statusCalls).toBe(2);
+      expect(statusOpts[1]).toEqual({ reconcile: true });
+      expect(
+        (await getPaidIntentForOwner(e.env, intentId, ownerSub))?.status,
+      ).toBe("cancelled");
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(false);
+
+      // Slug is genuinely released: another buyer can reserve it cleanly.
+      const rivalRes = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        rivalAuth,
+        { ip: "192.0.2.161" },
+      );
+      expect(rivalRes.status).toBe(201);
+
+      expect(
+        (
+          await db
+            .prepare("SELECT COUNT(*) AS n FROM jobs")
+            .first<{ n: number }>()
+        )?.n,
+      ).toBe(0);
+      expect(
+        (
+          await db
+            .prepare("SELECT COUNT(*) AS n FROM signups")
+            .first<{ n: number }>()
+        )?.n,
+      ).toBe(0);
+      expect(
+        (
+          await db
+            .prepare("SELECT COUNT(*) AS n FROM install_lifecycle")
+            .first<{ n: number }>()
+        )?.n,
+      ).toBe(0);
+      expect(e.provisionInstall.created).toHaveLength(0);
+    }
+  });
+
+  it("Audit R2: recovers via poll and cron when first subscription_inactive status read throws and retry receives not_paid", async () => {
+    for (const retryMode of ["poll", "cron"] as const) {
+      await resetDb();
+      let bindCalls = 0;
+      let statusCalls = 0;
+      const statusOpts: Array<{ reconcile?: boolean } | undefined> = [];
+      const e = makePaidEnv({
+        BILLING: makeBilling({
+          getPaidSignupStatus: async (_intentId, opts) => {
+            statusCalls++;
+            statusOpts.push(opts);
+            if (statusCalls === 1) {
+              return {
+                ok: true,
+                status: "paid",
+                terminal: false,
+                tier: "solo",
+                interval: "month",
+                seatCount: 1,
+                installId: null,
+                cardFingerprintHash: "fp_status_outage",
+                paidAt: Date.now(),
+              };
+            }
+            if (statusCalls === 2) {
+              throw new Error("Billing status RPC transient outage");
+            }
+            return {
+              ok: true,
+              status: "cancelled",
+              terminal: true,
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+              installId: null,
+              cardFingerprintHash: null,
+              paidAt: null,
+            };
+          },
+          bindPaidSignupInstall: async () => {
+            bindCalls++;
+            if (bindCalls === 1) {
+              return { ok: false, error: "subscription_inactive" };
+            }
+            return { ok: false, error: "not_paid" };
+          },
+        }),
+      });
+      const ownerSub = `u-status-outage-${retryMode}`;
+      const ownerAuth = await mintSignupAuth(e.env, {
+        sub: ownerSub,
+        email: `status-outage-${retryMode}@acme.test`,
+      });
+      const rivalAuth = await mintSignupAuth(e.env, {
+        sub: `u-rival-outage-${retryMode}`,
+        email: `rival-outage-${retryMode}@acme.test`,
+      });
+      const slug = `status-outage-${retryMode}-ws`;
+
+      const created = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        ownerAuth,
+        { ip: "192.0.2.162" },
+      );
+      expect(created.status).toBe(201);
+      const { intentId } = (await created.json()) as { intentId: string };
+
+      // 1st poll: bind returns subscription_inactive, status read throws -> stays 'paid' & held.
+      const firstPoll = await getIntent(e.env, intentId, ownerAuth);
+      expect(firstPoll.status).toBe(200);
+      expect((await firstPoll.json()) as unknown).toMatchObject({
+        intentId,
+        status: "paid",
+      });
+      expect(
+        (await getPaidIntentForOwner(e.env, intentId, ownerSub))?.status,
+      ).toBe("paid");
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(true);
+
+      // Rival is still blocked while unconfirmed.
+      const blockedRival = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        rivalAuth,
+        { ip: "192.0.2.163" },
+      );
+      expect(blockedRival.status).toBe(409);
+
+      // Retry via poll or cron: bind returns not_paid, status read succeeds with cancelled -> releases slug.
+      if (retryMode === "poll") {
+        const retryRes = await getIntent(e.env, intentId, ownerAuth);
+        expect(retryRes.status).toBe(200);
+        expect((await retryRes.json()) as unknown).toEqual({
+          intentId,
+          status: "cancelled",
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        });
+      } else {
+        const rec = await reconcilePaidSignups(e.env, Date.now() + 60_000);
+        expect(rec).toEqual({ fulfilled: 0, ready: 0 });
+      }
+
+      expect(bindCalls).toBe(2);
+      expect(statusCalls).toBe(3);
+      expect(statusOpts[1]).toEqual({ reconcile: true });
+      expect(statusOpts[2]).toEqual({ reconcile: true });
+      expect(
+        (await getPaidIntentForOwner(e.env, intentId, ownerSub))?.status,
+      ).toBe("cancelled");
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(false);
+
+      // Slug is now available to another buyer.
+      const unblockedRival = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        rivalAuth,
+        { ip: "192.0.2.164" },
+      );
+      expect(unblockedRival.status).toBe(201);
+      expect(e.provisionInstall.created).toHaveLength(0);
+    }
+  });
+
+  it("Audit R2: preserves paid status and exclusive slug hold when bind returns not_paid while status read is non-terminal", async () => {
+    for (const nonTerminalStatus of ["payment_pending", "paid"] as const) {
+      await resetDb();
+      let statusCalls = 0;
+      const statusOpts: Array<{ reconcile?: boolean } | undefined> = [];
+      const e = makePaidEnv({
+        BILLING: makeBilling({
+          getPaidSignupStatus: async (_intentId, opts) => {
+            statusCalls++;
+            statusOpts.push(opts);
+            if (statusCalls === 1) {
+              return {
+                ok: true,
+                status: "paid",
+                terminal: false,
+                tier: "solo",
+                interval: "month",
+                seatCount: 1,
+                installId: null,
+                cardFingerprintHash: "fp_non_terminal_ctrl",
+                paidAt: Date.now(),
+              };
+            }
+            return {
+              ok: true,
+              status: nonTerminalStatus,
+              terminal: false,
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+              installId: null,
+              cardFingerprintHash: "fp_non_terminal_ctrl",
+              paidAt: nonTerminalStatus === "paid" ? Date.now() : null,
+            };
+          },
+          bindPaidSignupInstall: async () => ({
+            ok: false,
+            error: "not_paid",
+          }),
+        }),
+      });
+      const ownerSub = `u-nonterm-${nonTerminalStatus}`;
+      const ownerAuth = await mintSignupAuth(e.env, {
+        sub: ownerSub,
+        email: `nonterm-${nonTerminalStatus}@acme.test`,
+      });
+      const rivalAuth = await mintSignupAuth(e.env, {
+        sub: `u-rival-nonterm-${nonTerminalStatus}`,
+        email: `rival-nonterm-${nonTerminalStatus}@acme.test`,
+      });
+      const slug = `nonterm-${nonTerminalStatus.replace("_", "-")}-ws`;
+
+      const created = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        ownerAuth,
+        { ip: "192.0.2.165" },
+      );
+      expect(created.status).toBe(201);
+      const { intentId } = (await created.json()) as { intentId: string };
+
+      const pollRes = await getIntent(e.env, intentId, ownerAuth);
+      expect(pollRes.status).toBe(200);
+      const pollBody = (await pollRes.json()) as {
+        status: string;
+        installId: string;
+      };
+      expect(pollBody.status).toBe("paid");
+      expect(pollBody.installId).toMatch(/^i[a-z0-9]{11}$/);
+      expect(statusCalls).toBe(2);
+      expect(statusOpts[1]).toEqual({ reconcile: true });
+
+      const after = await getPaidIntentForOwner(e.env, intentId, ownerSub);
+      expect(after).toMatchObject({
+        status: "paid",
+        installId: pollBody.installId,
+      });
+      expect(after?.jobId).toBeTruthy();
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(true);
+
+      // Slug MUST remain exclusively held against rival checkouts.
+      const rivalRes = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        rivalAuth,
+        { ip: "192.0.2.166" },
+      );
+      expect(rivalRes.status).toBe(409);
+      expect((await rivalRes.json()) as unknown).toMatchObject({
+        error: { code: "slug_taken" },
+      });
+      expect(e.provisionInstall.created).toHaveLength(0);
+    }
+  });
 });
